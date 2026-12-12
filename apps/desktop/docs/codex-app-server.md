@@ -45,9 +45,15 @@ configured third-party endpoints, or write to profile storage. An offline or
 disabled first-party runtime sends no request.
 
 Background failures retry after 5, 10, 20, 40, and then 60 minutes. A failed
-explicit refresh retains the previous list and its background deadline. An
-explicit refresh or generation change supersedes an outstanding background
-read. The owner publishes only changes to the model options, and
+explicit refresh of a verified catalog leaves defaults and admission on the
+published list and keeps its background deadline. A provider-only fallback
+updates the saved provider rows in both the summary and admission cache
+without changing the time of the last successful OpenAI read.
+
+An explicit refresh or generation change supersedes an outstanding background
+read. If the account or plan changes during the read, the owner and helper
+cache discard the reply. A failure from that read cannot delay the next
+heartbeat. The owner publishes only changes to the model options, and
 selection still follows the saved preferences and existing defaults. Codex
 and the signed-in account determine which models are available to advertise.
 

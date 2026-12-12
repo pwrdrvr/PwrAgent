@@ -12371,12 +12371,18 @@ export class CodexAppServerClient {
   }
 
   /** Background discovery must never wake Codex or reset its idle time. */
-  async listModelsIfRunning(diagnostics?: JsonRpcObserverDiagnostics): Promise<BackendModelOption[] | undefined> {
+  async listModelsIfRunning(
+    diagnostics?: JsonRpcObserverDiagnostics,
+    sameAccount?: () => boolean,
+  ): Promise<BackendModelOption[] | undefined> {
     if (!this.initialized || !this.hasAppServerProcess() || this.isAuthenticationRequired()) return undefined;
-    return withCodexRequestActivity({ countsAsActivity: false }, () => this.requestModelCatalog(diagnostics));
+    return withCodexRequestActivity({ countsAsActivity: false }, () => this.requestModelCatalog(diagnostics, sameAccount));
   }
 
-  private async requestModelCatalog(diagnostics?: JsonRpcObserverDiagnostics): Promise<BackendModelOption[]> {
+  private async requestModelCatalog(
+    diagnostics?: JsonRpcObserverDiagnostics,
+    sameAccount?: () => boolean,
+  ): Promise<BackendModelOption[]> {
     const startedAt = performance.now();
     const generation = this.closeGeneration;
     const revision = ++this.modelCatalogRequestRevision;
@@ -12398,7 +12404,7 @@ export class CodexAppServerClient {
     const models = parsed ? extractGeneratedModelOptions(parsed) : extractModelOptions(result);
     // A later successful read supersedes this one. A failed overlapping
     // request must not prevent the last good catalog from reaching helpers.
-    if (revision > this.modelCatalogSuccessRevision) {
+    if (revision > this.modelCatalogSuccessRevision && (sameAccount?.() ?? true)) {
       this.modelCatalogSuccessRevision = revision;
       this.modelCatalog = models;
       this.hasReadModelCatalog = true;

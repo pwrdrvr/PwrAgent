@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { BackendModelOption } from "@pwragent/shared/contracts/backend";
+import type { CodexModelProviderSettings } from "@pwragent/shared/codex-model-providers";
 import { createDesktopBackendRegistry, registryModules } from "../app-server/backend-registry-wiring";
 import { createCodexAppServerGenerationPool } from "../codex-app-server/app-server-generation-pool";
 import type { CodexAppServerClient } from "../codex-app-server/desktop-client";
@@ -23,9 +24,11 @@ const astra = {
   supportsImage: true,
 };
 
-async function createFixture() {
+async function createFixture(providers: CodexModelProviderSettings[] = []) {
   let models: BackendModelOption[] = [sol];
   let running = true;
+  const readAccount = vi.fn(async () => ({ type: "chatgpt", planType: "pro" }));
+  const providerFetch = vi.fn(async () => Response.json({ data: [] }));
   const getInitializeResult = vi.fn(async () => ({
     serverInfo: { name: "Codex App Server", version: "0.177.0" },
     userAgent: "codex_cli_rs/0.177.0 (fixture)",
@@ -38,7 +41,7 @@ async function createFixture() {
     listModels,
     listModelsIfRunning,
     hasAppServerProcess: () => running,
-    readAccount: async () => ({ type: "chatgpt", planType: "pro" }),
+    readAccount,
     readRateLimits: async () => [],
     listThreads: async () => [],
     close: async () => { running = false; },
@@ -54,6 +57,9 @@ async function createFixture() {
     codexClient: pool,
     overlayStore: createOverlayStoreMock(),
     discoverLocalAcpAgents: async () => [],
+    resolveCodexModelProviders: () => providers,
+    resolveCodexModelProviderKeys: async () => ({}),
+    codexModelProviderFetch: providerFetch,
     isBootstrapMode: () => false,
     isCodexBootstrapDeferred: () => false,
     resolveCodexDiscoveryPending: () => false,
@@ -69,6 +75,15 @@ async function createFixture() {
   return {
     registry,
     readModels,
+    readAccount,
+    providerFetch,
+    async readCatalogs() {
+      const admission = await registry.constructionPorts().getBackendLaunchpadOptions("codex", "thread-admission");
+      return {
+        picker: (await readModels())?.map(({ id }) => id),
+        admission: admission?.models?.map(({ id }) => id),
+      };
+    },
     listModels,
     listModelsIfRunning,
     statusUpdate,
@@ -79,6 +94,101 @@ async function createFixture() {
 }
 
 describe("the live Codex model catalog", () => {
+  it("serves the last published catalog to defaults while a failed Settings refresh recovers", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "performance"] });
+    const fixture = await createFixture();
+    try {
+      fixture.listModels.mockRejectedValueOnce(new Error("settings offline"));
+      await expect(fixture.registry.listBackends(
+        { refreshModels: "codex" }, issueProviderDiscoveryPermit("settings-user-action"),
+      )).rejects.toThrow("settings offline");
+      const heartbeat = Promise.withResolvers<BackendModelOption[]>();
+      fixture.listModelsIfRunning.mockReturnValueOnce(heartbeat.promise);
+      await vi.advanceTimersByTimeAsync(hour);
+      expect(fixture.listModelsIfRunning).toHaveBeenCalledOnce();
+      await fixture.registry.constructionPorts().readCodexDefaultModelsOnce("thread-start-defaults");
+      heartbeat.resolve([sol, astra]);
+      await vi.advanceTimersByTimeAsync(0);
+      const recovered = [sol.id, astra.id];
+      expect(await fixture.readCatalogs()).toEqual({ picker: recovered, admission: recovered });
+      expect(fixture.listModels).toHaveBeenCalledTimes(2);
+      expect(fixture.statusUpdate).toHaveBeenCalledOnce();
+    } finally {
+      await fixture.registry.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["success", "failure"])("ignores a late heartbeat %s across a plan change and retries on the next tick", async (outcome) => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "performance"] });
+    const fixture = await createFixture();
+    try {
+      const heartbeat = Promise.withResolvers<BackendModelOption[]>();
+      fixture.listModelsIfRunning.mockReturnValueOnce(heartbeat.promise);
+      await vi.advanceTimersByTimeAsync(hour);
+      expect(fixture.listModelsIfRunning).toHaveBeenCalledOnce();
+      fixture.readAccount.mockResolvedValue({ type: "chatgpt", planType: "plus" });
+      const refreshed = await fixture.registry.listBackends({ refreshRateLimits: true });
+      expect(refreshed.backends.find(({ kind }) => kind === "codex")?.account?.planType).toBe("plus");
+      const updates = fixture.statusUpdate.mock.calls.length;
+      if (outcome === "success") heartbeat.resolve([{ id: "previous-plan" }]);
+      else heartbeat.reject(new Error("previous account offline"));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await fixture.readCatalogs()).toEqual({ picker: [sol.id], admission: [sol.id] });
+      expect(fixture.statusUpdate).toHaveBeenCalledTimes(updates);
+      fixture.setModels([astra]);
+      await vi.advanceTimersByTimeAsync(minute);
+      expect(await fixture.readCatalogs()).toEqual({ picker: [astra.id], admission: [astra.id] });
+      expect(fixture.listModelsIfRunning).toHaveBeenCalledTimes(2);
+    } finally {
+      await fixture.registry.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["before", "after"])("keeps saved provider rows when a heartbeat completes %s fallback publication", async (order) => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "performance"] });
+    const provider = { id: "mathos", name: "MathOS", baseUrl: "http://127.0.0.1:18080/v1", models: ["old"] };
+    const fixture = await createFixture([provider]);
+    try {
+      await vi.advanceTimersByTimeAsync(hour - minute);
+      const heartbeat = Promise.withResolvers<BackendModelOption[]>();
+      fixture.listModelsIfRunning.mockReturnValueOnce(heartbeat.promise);
+      const endpoint = Promise.withResolvers<Response>();
+      fixture.providerFetch.mockReturnValueOnce(endpoint.promise);
+      fixture.listModels.mockRejectedValueOnce(new Error("model/list unavailable"));
+      provider.models = ["saved"];
+      const publication = fixture.registry.applyCodexModelProviderConfigChange();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fixture.providerFetch).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(minute);
+      expect(fixture.listModelsIfRunning).toHaveBeenCalledOnce();
+      if (order === "before") {
+        heartbeat.resolve([astra]);
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      endpoint.resolve(Response.json({ data: [{ id: "discovered" }] }));
+      await publication;
+      if (order === "after") {
+        heartbeat.resolve([{ id: "superseded" }]);
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      const saved = ["@mathos/saved", "@mathos/discovered"];
+      const expected = [order === "before" ? astra.id : sol.id, ...saved];
+      expect(await fixture.readCatalogs()).toEqual({ picker: expected, admission: expected });
+      // The endpoint alone cannot make the first-party catalog fresh.
+      fixture.setModels([astra]);
+      await vi.advanceTimersByTimeAsync(minute);
+      expect(await fixture.readCatalogs()).toEqual({ picker: [astra.id, ...saved], admission: [astra.id, ...saved] });
+      expect(fixture.listModelsIfRunning).toHaveBeenCalledTimes(order === "before" ? 1 : 2);
+      expect(fixture.listModels).toHaveBeenCalledTimes(2);
+      expect(fixture.providerFetch).toHaveBeenCalledTimes(2);
+    } finally {
+      await fixture.registry.close();
+      vi.useRealTimers();
+    }
+  });
+
   it("updates a healthy owner once at the deadline and shares the catalog with all readers", async () => {
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "performance"] });
     const fixture = await createFixture();

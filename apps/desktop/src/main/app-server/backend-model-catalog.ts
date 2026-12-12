@@ -42,6 +42,7 @@ export class BackendModelCatalog {
   readModels(
     backend: BackendModelCatalogBackend,
     callerReason: BackendModelCatalogCallerReason,
+    options?: { retainOnFailure: boolean },
   ): Promise<BackendModelOption[]> {
     const state = this.states[backend];
     if (state.snapshot && !state.invalidated) {
@@ -71,6 +72,9 @@ export class BackendModelCatalog {
       })
       .catch((error) => {
         state.promise = undefined;
+        // A failed refresh of a verified catalog leaves ordinary callers on
+        // the published snapshot. Keep its age so the heartbeat can recover.
+        if (options?.retainOnFailure && state.snapshot) state.invalidated = false;
         throw error;
       });
 
@@ -88,10 +92,11 @@ export class BackendModelCatalog {
     backend: BackendModelCatalogBackend,
     previous: CatalogSnapshot,
     models: BackendModelOption[],
+    checkedAt = performance.now(),
   ): boolean {
     const state = this.states[backend];
     if (state.promise || state.snapshot !== previous) return false;
-    state.snapshot = { models, checkedAt: performance.now() };
+    state.snapshot = { models, checkedAt };
     state.invalidated = false;
     return true;
   }

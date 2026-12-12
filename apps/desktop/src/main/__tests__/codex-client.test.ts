@@ -4792,7 +4792,7 @@ describe("CodexAppServerClient", () => {
     }
   });
 
-  it.each(["succeeds", "fails"] as const)("keeps the newest successful helper catalog when an overlapping foreground read %s", async (outcome) => {
+  it.each(["succeeds", "fails", "changes account"] as const)("keeps the newest successful helper catalog when an overlapping foreground read %s", async (outcome) => {
     MockTransport.serverVersion = "0.177.0";
     MockTransport.modelListResult = createModelListResponse([createCodexModel({ id: "gpt-6.2-sol" })]);
     const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
@@ -4803,10 +4803,13 @@ describe("CodexAppServerClient", () => {
       const sent = new Promise<string>((resolve) => {
         vi.spyOn(transport, "send").mockImplementationOnce(resolve);
       });
-      const background = client.listModelsIfRunning();
+      let accountRevision = 1;
+      const background = client.listModelsIfRunning(undefined, () => accountRevision === 1);
       const delayed = JSON.parse(await sent);
       expect(delayed.method).toBe("model/list");
-      if (outcome === "succeeds") {
+      if (outcome === "changes account") {
+        accountRevision += 1;
+      } else if (outcome === "succeeds") {
         MockTransport.modelListResult = createModelListResponse([createCodexModel({ id: "gpt-6.3-astra" })]);
         await client.listModels();
       } else {
@@ -4820,8 +4823,9 @@ describe("CodexAppServerClient", () => {
         })]),
       });
       await background;
-      await expect(client.resolveHelperModelSelection({ helper: "thread_titles", model: "gpt-6.3-astra" }))
-        .resolves.toMatchObject({ model: "gpt-6.3-astra", source: "requested" });
+      const model = outcome === "changes account" ? "gpt-6.2-sol" : "gpt-6.3-astra";
+      await expect(client.resolveHelperModelSelection({ helper: "thread_titles", model }))
+        .resolves.toMatchObject({ model, source: "requested" });
     } finally {
       await client.close();
     }

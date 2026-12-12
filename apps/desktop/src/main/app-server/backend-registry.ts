@@ -21583,7 +21583,9 @@ export class DesktopBackendRegistry {
     }
     this.invalidateCodexModelCatalog();
     const catalogRevision = this.codexModelCatalogRevision;
-    const result = await this.modelCatalog.readModels("codex", reread ? "settings-refresh" : "provider-catalog-retry").then(
+    const result = await this.modelCatalog.readModels("codex", reread ? "settings-refresh" : "provider-catalog-retry", {
+      retainOnFailure: this.codexSummaryDiscovered,
+    }).then(
       (models) => ({ models }),
       (error: unknown) => ({ error }),
     );
@@ -21723,11 +21725,19 @@ export class DesktopBackendRegistry {
       || refreshRevision !== this.codexModelProviderRefreshRevision
     ) return;
     const { codexModelProviders: _previousStates, ...rest } = summary;
-    const ownModels = (summary.launchpadOptions?.models ?? []).filter((model) => !model.providerId);
     const known = this.codexModelProviderCatalog?.knownCatalog() ?? { models: [], states: [] };
+    // A heartbeat can finish while the provider endpoints are pending. Join
+    // the saved rows to the latest OpenAI snapshot without renewing its age.
+    // Changing snapshot identity also fences a heartbeat still in flight.
+    const snapshot = this.modelCatalog.readSnapshot("codex");
+    const ownModels = (snapshot?.models ?? summary.launchpadOptions?.models ?? []).filter((model) => !model.providerId);
+    const models = [...ownModels, ...known.models];
+    if (snapshot) {
+      this.modelCatalog.replaceSnapshot("codex", snapshot, models, snapshot.checkedAt);
+    }
     this.codexBackendSummary = {
       ...rest,
-      launchpadOptions: this.buildCodexLaunchpadOptions([...ownModels, ...known.models]),
+      launchpadOptions: this.buildCodexLaunchpadOptions(models),
       ...(known.states.length ? { codexModelProviders: known.states } : {}),
     };
     // The failed model list read never observed these states; a provider
@@ -21760,10 +21770,12 @@ export class DesktopBackendRegistry {
       || now - snapshot.checkedAt < 60 * 60_000
     ) return;
     this.codexModelRevalidationRunning = true;
+    const accountRevision = this.codexAccountRevision;
+    const sameAccount = () => accountRevision === this.codexAccountRevision;
     const stillRunning = () => !this.closed && !this.shutdownRequested && this.codexOpenAiProviderEnabled
-      && this.codexClient.hasAppServerProcess?.();
+      && sameAccount() && this.codexClient.hasAppServerProcess?.();
     try {
-      const ownModels = await this.codexClient.listModelsIfRunning?.({ callerReason: "live-catalog-revalidation" });
+      const ownModels = await this.codexClient.listModelsIfRunning?.({ callerReason: "live-catalog-revalidation" }, sameAccount);
       const currentSummary = this.codexBackendSummary;
       if (!ownModels || !stillRunning() || !currentSummary) return;
       const providerModels = currentSummary.launchpadOptions?.models?.filter((model) => model.providerId) ?? [];
@@ -21804,7 +21816,9 @@ export class DesktopBackendRegistry {
   ): Promise<BackendModelOption[]> {
     const catalogRevision = this.codexModelCatalogRevision;
     const backendGeneration = this.codexBackendGeneration;
-    const models = await this.modelCatalog.readModels("codex", callerReason);
+    const models = await this.modelCatalog.readModels("codex", callerReason, {
+      retainOnFailure: this.codexSummaryDiscovered,
+    });
     if (
       !this.closed
       && catalogRevision === this.codexModelCatalogRevision
