@@ -1,3 +1,5 @@
+import type { AcpBackendId } from "@pwragent/shared/contracts/normalized-app-server";
+import { AcpAssistantReply, AcpAssistantTextError, acpAssistantTextError } from "./acp-assistant-text-error.js";
 import { readAcpClientInfo } from "./acp-client-info.js";
 import { foldAcpTurnUsage, readAcpUsageEnvelope, type AcpTokenUsage } from "./acp-usage.js";
 import type { AcpJsonRpcTransport } from "./acp-client.js";
@@ -70,7 +72,7 @@ const CLEANUP_REQUEST_TIMEOUT_MS = 5_000;
 
 export async function runAcpEphemeralPrompt(
   transport: AcpJsonRpcTransport,
-  request: AcpEphemeralPromptRequest,
+  request: AcpEphemeralPromptRequest & { backend: AcpBackendId },
 ): Promise<AcpEphemeralPromptResult> {
   if (request.signal?.aborted) throw new AcpEphemeralPromptError("stopped", "The helper was cancelled.");
   if (!transport.onRequest) {
@@ -87,7 +89,7 @@ export async function runAcpEphemeralPrompt(
   let tokenUsage: AcpTokenUsage | undefined;
   let usageModel: string | undefined;
   let collecting = false;
-  let text = "";
+  const reply = new AcpAssistantReply();
   // Set once the race is lost, so a late `session/new` goes no further.
   let abandoned = false;
   let sessionSettled: () => void = () => undefined;
@@ -125,8 +127,8 @@ export async function runAcpEphemeralPrompt(
     if (content?.type !== "text" || typeof content.text !== "string") {
       return;
     }
-    text += content.text;
-    if (text.length > request.maxOutputChars) {
+    reply.appendHelperChunk(update, content.text);
+    if (reply.text.length > request.maxOutputChars) {
       fail(new AcpEphemeralPromptError(
         "output_limit",
         `The answer passed ${request.maxOutputChars.toLocaleString("en-US")} characters.`,
@@ -225,9 +227,11 @@ export async function runAcpEphemeralPrompt(
         `The agent stopped the turn (${typeof stopReason === "string" ? stopReason : "no reason"}).`,
       );
     }
+    const error = acpAssistantTextError(request.backend, reply.finalMessage);
+    if (error) throw error;
     const reportedModel = asRecord(prompted?._meta)?.modelId ?? usageModel;
     return {
-      text: text.trim(),
+      text: reply.text.trim(),
       ...(tokenUsage ? { tokenUsage } : {}),
       ...(typeof reportedModel === "string" && reportedModel
         ? { model: reportedModel }
@@ -255,12 +259,12 @@ export async function runAcpEphemeralPrompt(
     ) {
       await bounded(transport.notify?.("session/cancel", { sessionId }));
     }
-    throw error instanceof AcpEphemeralPromptError || error instanceof AcpQuotaRpcError
-      ? error
-      : new AcpEphemeralPromptError(
-          "protocol",
-          error instanceof Error ? error.message : String(error),
-        );
+    if (
+      error instanceof AcpEphemeralPromptError
+      || error instanceof AcpQuotaRpcError
+      || error instanceof AcpAssistantTextError
+    ) throw error;
+    throw new AcpEphemeralPromptError("protocol", error instanceof Error ? error.message : String(error));
   } finally {
     request.signal?.removeEventListener("abort", abort);
     clearTimeout(timer);
