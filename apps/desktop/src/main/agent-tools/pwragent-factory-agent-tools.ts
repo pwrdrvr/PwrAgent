@@ -18,6 +18,7 @@ import {
   type PwrAgentFactoryResponse,
   type ReadFactoryPrEvidenceToolArgs,
   type ReadFactoryStateToolArgs,
+  type ReviewFactoryPrToolArgs,
   type ScheduleFactoryMergeAfterReadyToolArgs,
 } from "@pwragent/shared/contracts/factory-tools";
 import {
@@ -177,6 +178,8 @@ function descriptionForOperation(operation: PwrAgentFactoryOperationName): strin
       return "Merge the focused Factory PR at expectedHeadSha after verifying focus, green CI, and settled independent review.";
     case "schedule_factory_merge_after_ready":
       return "Dispatch PR follow-up instructions or skills and arm a durable post-CI, post-review conditional merge gate.";
+    case "review_factory_pr":
+      return "Start a managed review of a Factory PR in its owning thread, local or peer, updating review coverage. Never starts a thread.";
   }
 }
 
@@ -276,6 +279,17 @@ function inputSchemaForOperation(operation: PwrAgentFactoryOperationName): Recor
           skills: { type: "array", items: { type: "string", minLength: 1, maxLength: 120 }, maxItems: 10 },
           method: { type: "string", enum: [...FACTORY_MERGE_METHODS] },
           createIsolatedWorktree: { type: "boolean" },
+        },
+      };
+    case "review_factory_pr":
+      return {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          projectKey: { type: "string" },
+          repository: { type: "string" },
+          prNumber: { type: "integer", minimum: 1 },
+          expectedHeadSha: { type: "string", minLength: 40, maxLength: 64 },
         },
       };
   }
@@ -567,6 +581,28 @@ async function parseArgs(
         ...(skills.value !== undefined ? { skills: skills.value } : {}),
         ...(method.value !== undefined ? { method: method.value } : {}),
         ...(createIsolatedWorktree.value !== undefined ? { createIsolatedWorktree: createIsolatedWorktree.value } : {}),
+      };
+      return { args: parsed };
+    }
+    case "review_factory_pr": {
+      const unknown = rejectUnknownKeys(obj, ["projectKey", "repository", "prNumber", "expectedHeadSha"]);
+      if (unknown) return { error: unknown };
+      const projectKey = optionalText(obj.projectKey, "projectKey");
+      if ("error" in projectKey) return projectKey;
+      const repository = optionalText(obj.repository, "repository");
+      if ("error" in repository) return repository;
+      const prNumber = optionalPositiveInt(obj.prNumber, "prNumber");
+      if ("error" in prNumber) return prNumber;
+      const expectedHeadSha = optionalText(obj.expectedHeadSha, "expectedHeadSha", 64);
+      if ("error" in expectedHeadSha) return expectedHeadSha;
+      if (expectedHeadSha.value && (!isGitObjectId(expectedHeadSha.value) || /^0+$/.test(expectedHeadSha.value))) {
+        return { error: "expectedHeadSha must be a full non-zero Git commit SHA." };
+      }
+      const parsed: ReviewFactoryPrToolArgs = {
+        ...(projectKey.value !== undefined ? { projectKey: projectKey.value } : {}),
+        ...(repository.value !== undefined ? { repository: repository.value } : {}),
+        ...(prNumber.value !== undefined ? { prNumber: prNumber.value } : {}),
+        ...(expectedHeadSha.value !== undefined ? { expectedHeadSha: expectedHeadSha.value.toLowerCase() } : {}),
       };
       return { args: parsed };
     }

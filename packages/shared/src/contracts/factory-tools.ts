@@ -21,6 +21,7 @@ export const PWRAGENT_FACTORY_OPERATION_NAMES = [
   "prepare_factory_pr",
   "merge_factory_pr",
   "schedule_factory_merge_after_ready",
+  "review_factory_pr",
 ] as const;
 
 export type PwrAgentFactoryOperationName =
@@ -117,6 +118,17 @@ export type ScheduleFactoryMergeAfterReadyToolArgs = {
   createIsolatedWorktree?: boolean;
 };
 
+/**
+ * Start a managed independent review of a Factory PR in the thread that owns
+ * it, locally or on a connected peer. It never starts a new thread.
+ */
+export type ReviewFactoryPrToolArgs = {
+  projectKey?: string;
+  repository?: string;
+  prNumber?: number;
+  expectedHeadSha?: string;
+};
+
 export type ConfigureFactoryProjectWorkflowArgs =
   | { projectKey: string; action: "assign_workflow"; workflowId: string; steps?: FactoryWorkflowStep[];
       openPrAuthority?: import("../factory-workflow").FactoryOpenPrAuthority }
@@ -151,6 +163,7 @@ export type PwrAgentFactoryToolArgsByOperation = {
   prepare_factory_pr: PrepareFactoryPrToolArgs;
   merge_factory_pr: MergeFactoryPrToolArgs;
   schedule_factory_merge_after_ready: ScheduleFactoryMergeAfterReadyToolArgs;
+  review_factory_pr: ReviewFactoryPrToolArgs;
 };
 
 export type PwrAgentFactoryToolArgs<
