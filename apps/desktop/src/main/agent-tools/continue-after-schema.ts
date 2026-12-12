@@ -33,7 +33,7 @@ export function buildInitialContinueAfterInputSchema(description: string): Recor
             headSha: { type: "string" },
             title: { type: "string" },
             subject: { type: "string" },
-            target: { type: "object" },
+            target: { type: "object", description: "{scope: remote, instanceId} for turn_completed or marked_done." },
             ciRun: { type: "object" },
           },
         },

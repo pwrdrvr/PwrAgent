@@ -6,6 +6,7 @@ import type { FederationCapability } from "@pwragent/shared/contracts/federation
 const FEDERATION_CAPABILITY_LABELS: Record<FederationCapability, string> = {
   peer_roles_v1: "receiver-enforced peer access",
   member_role_declaration_v1: "declare its own containment",
+  outpost_model_sync_v1: "sync host proxy providers to Outposts",
   outpost_host_policy_v1: "show Outpost host policy",
   contained_messaging_upload_v1: "send scoped messaging attachments",
   remote_window: "open a remote workspace",
@@ -83,6 +84,7 @@ const FEDERATION_CAPABILITY_LABELS: Record<FederationCapability, string> = {
   thread_dependency_provenance_v1: "",
   // Recording a prerequisite's notice rides on thread_dependencies_v1 and turn_control.
   thread_dependency_notices_v1: "",
+  thread_dependency_turns_v1: "",
   project_forge_automation: "pause project forge activity",
   thread_pull_request_auto_fix_v1: "switch Auto-fix for one pull request",
   thread_research: "view and control Research runs",

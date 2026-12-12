@@ -2321,8 +2321,8 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke(FEDERATION_READ_OUTPOST_HOST_POLICY_CHANNEL, request),
   readOutpostModelProxies: async (): Promise<ReadOutpostModelProxiesResponse> =>
     await ipcRenderer.invoke(FEDERATION_READ_OUTPOST_MODEL_PROXIES_CHANNEL),
-  reconcileOutpostModelProxies: async (): Promise<ReadOutpostModelProxiesResponse> =>
-    await ipcRenderer.invoke(FEDERATION_RECONCILE_OUTPOST_MODEL_PROXIES_CHANNEL),
+  reconcileOutpostModelProxies: async (options?: { retry: boolean }): Promise<ReadOutpostModelProxiesResponse> =>
+    await ipcRenderer.invoke(FEDERATION_RECONCILE_OUTPOST_MODEL_PROXIES_CHANNEL, options),
   setOutpostModelProxyPlaceholder: async (
     request: SetOutpostModelProxyPlaceholderRequest,
   ): Promise<SetOutpostModelProxyPlaceholderResponse> =>

@@ -17,10 +17,10 @@ const dependency = (id: string, patch: Partial<ThreadDependency> = {}): ThreadDe
   ...patch,
 });
 
-async function withStore(run: (store: ThreadDependencyStore) => void | Promise<void>) {
+async function withStore(run: (store: ThreadDependencyStore, db: StateDb) => void | Promise<void>) {
   const { tempDir, dbPath } = createTempStateDb("dependency-registration-");
   const db = StateDb.open(dbPath);
-  try { await run(new ThreadDependencyStore(db.raw)); }
+  try { await run(new ThreadDependencyStore(db.raw), db); }
   finally { db.close(); removeTempStateDbDir(tempDir); }
 }
 
@@ -76,19 +76,24 @@ describe("dependency registration admission", () => {
 
   it("retires reviewed uncertain deliveries together, never replays them, and then admits the held waits", async () => {
     vi.stubEnv("PWRAGENT_DEV_SQLITE_WRITE_METRICS", "1");
-    await fc.assert(fc.asyncProperty(
-      fc.integer({ min: 1, max: 31 }), fc.integer({ min: 0, max: 3 }), fc.boolean(),
-      async (claims, held, includeStranger) => {
-        await withStore(async (store) => {
+    await withStore(async (store, db) => {
+      await fc.assert(fc.asyncProperty(
+        fc.integer({ min: 1, max: 31 }), fc.integer({ min: 0, max: 3 }), fc.boolean(),
+        async (claims, held, includeStranger) => {
           const uncertainIds = Array.from({ length: claims }, (_, index) => `claim-${index}`);
           // Waits registered before the claims went uncertain, now held behind them.
           const heldIds = Array.from({ length: Math.min(held, 32 - claims) }, (_, index) => `held-${index}`);
-          const registered = [...uncertainIds, ...heldIds].map((id) => store.register(dependency(id)));
-          for (const item of registered) {
-            store.replace(item, uncertainIds.includes(item.id)
-              ? { ...item, status: "dispatching", dispatchOwnerPid: 1, error: "Continuation delivery needs review: provider error" }
-              : { ...item, status: "ready", outcome: "success" });
-          }
+          // Reset this fixture for every generated case, including shrink attempts.
+          // Only setup shares a transaction. Dismissal still commits on its own.
+          store.transaction(() => {
+            db.raw.prepare("DELETE FROM thread_dependencies").run();
+            const registered = [...uncertainIds, ...heldIds].map((id) => store.register(dependency(id)));
+            for (const item of registered) {
+              store.replace(item, uncertainIds.includes(item.id)
+                ? { ...item, status: "dispatching", dispatchOwnerPid: 1, error: "Continuation delivery needs review: provider error" }
+                : { ...item, status: "ready", outcome: "success" });
+            }
+          });
           const submit = vi.fn(async () => ({ status: "started" as const, turnId: "continued" }));
           const coordinator = new ThreadDependencyCoordinator({
             store, submit, changed: async () => {}, now: () => 5,
@@ -113,9 +118,9 @@ describe("dependency registration admission", () => {
           for (const call of submit.mock.calls as unknown as [{ messageOrigin: { dependencyId: string } }][]) {
             expect(uncertainIds).not.toContain(call[0].messageOrigin.dependencyId);
           }
-        });
-      },
-    ), { numRuns: 25 });
+        },
+      ), { numRuns: 25 });
+    });
   });
 
   it("budgets one commit to dismiss 32 reviewed deliveries", async () => {

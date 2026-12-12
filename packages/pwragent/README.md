@@ -201,7 +201,7 @@ For contained Docker Outposts that must not hold real upstream model API keys,
 host PwrAgent serves the model key proxy directly in-process as part of its
 Federation runtime (`[[federation.outpost_model_proxies]]` in the host
 profile's `config.toml`, configured in **Settings → Federation → Outpost
-Proxies**):
+model access**):
 
 - **Host Secure Storage ownership:** Upstream API keys are stored in host
   PwrAgent's API Key Vault (with the `outpost_model_proxy` feature allowed and
@@ -212,13 +212,20 @@ Proxies**):
 - **Durable lifecycle:** Listeners start and reconcile automatically with the
   host profile's Federation lease, survive removal of source/development
   worktrees, and recover automatically after host PwrAgent or Outpost restarts.
-- **Per-Outpost authorization:** Every HTTP request and WebSocket upgrade
-  checks the configured `authorized_peer_id` against live Federation enrollment
-  and revocation state; revoking the Outpost peer immediately returns `403` and
-  tears down active upgraded sockets.
+- **Provider sharing** uses `codex_provider_id` to resolve the host provider’s
+  endpoint and key. Named keys must allow both Codex and Outpost proxies.
+  Standalone proxies retain their existing URL and vault binding.
+- **Per-Outpost authorization** uses the existing `authorized_peer_id` plus
+  optional `additional_peer_ids`, or explicit `all_outposts = true` for a linked
+  provider. Each grant has a separate encrypted token on the shared listener.
+  Revocation cuts off that grant’s HTTP, SSE and WebSocket traffic.
+- **Provisioning** sends only the provider ID, name, listener port and that
+  Outpost’s placeholder over the direct Federation connection. The pinned
+  gateway replaces its own managed entries on reconnect. Model traffic still
+  goes through the Docker egress service. Older peers can use manual setup.
 - **Migration:** Existing manual or worktree-launched `model-key-proxy.mjs`
   deployments can be imported directly in **Settings → Federation → Outpost
-  Proxies** (**Migrate existing proxy**) by pasting the legacy `.env`, Outpost
+  model access** (**Migrate existing proxy**) by pasting the legacy `.env`, Outpost
   `[[models.codex.providers]]` block, or `base_url`, reusing the existing
   placeholder so the Outpost's `config.toml` needs no edits. Plaintext
   `MODEL_PROXY_API_KEY` lines are ignored with a warning so the real key is

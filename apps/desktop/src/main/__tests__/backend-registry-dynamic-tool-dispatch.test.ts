@@ -130,6 +130,7 @@ describe("Codex catalog dynamic tool dispatch", () => {
     const guide = await internals.performServerRequest("codex", request("pwragent", "read_tool_guide"));
     expect(guide.success).toBe(true);
     expect(JSON.parse((guide.contentItems[0] as { text: string }).text)).toEqual({ guide: PWRAGENT_TOOL_GUIDE });
+    expect(PWRAGENT_TOOL_GUIDE).toContain('queueStatus: "queued"');
     expect(checkDynamicToolPermission).not.toHaveBeenCalled();
 
     const management = await internals.performServerRequest("codex", request("pwragent", "manage_pwragent"));

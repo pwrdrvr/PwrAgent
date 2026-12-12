@@ -187,7 +187,7 @@ export function buildBindFeaturesPatch(
         const index = outpostProxies.findIndex((entry) => entry.id === target.targetId);
         if (index === -1) break;
         const proxy = outpostProxies[index]!;
-        if (!evaluateApiKeyEligibility(key, "outpost_model_proxy", proxy.upstreamUrl).eligible) break;
+        if (proxy.codexProviderId || !evaluateApiKeyEligibility(key, "outpost_model_proxy", proxy.upstreamUrl).eligible) break;
         const alreadyBound = Boolean(proxy.apiKeyId);
         if (!force && alreadyBound) break;
         outpostProxies[index] = { ...proxy, apiKeyId: key.id };

@@ -333,12 +333,12 @@ function inputSchemaForOperation(
           title: {
             type: "string",
             description:
-              "Short title for the child thread.",
+              "Short child title.",
           },
           context: {
             type: "string",
             description:
-              "Brief context for the child's first prompt.",
+              "Bounded context for the child's first prompt.",
           },
           seedMode: {
             type: "string",

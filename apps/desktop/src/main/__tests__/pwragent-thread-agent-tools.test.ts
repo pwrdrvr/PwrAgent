@@ -63,6 +63,22 @@ describe("PwrAgent thread agent tools", () => {
     expect(buildPwrAgentThreadToolRouter(handler, { namespace: "pwragent_threads" }).buildMcpTools().some((tool) => tool.name === "manage_thread_dependencies")).toBe(false);
   });
 
+  it("advertises and forwards a pinned peer turn without changing its owner", async () => {
+    const handler = vi.fn(async () => ({ ok: true as const, data: { threadDependencies: { dependencies: [] } } }));
+    const router = buildPwrAgentThreadToolRouter(handler);
+    const tool = router.buildMcpTools().find((candidate) => candidate.name === "manage_thread_dependencies");
+    expect(tool?.description).toContain('target: { scope: "remote", instanceId } with turn_completed');
+    expect(tool?.inputSchema).toMatchObject({ properties: { conditions: { items: { properties: {
+      target: { description: expect.stringContaining("turn_completed") },
+    } } } } });
+    const args = { action: "create", continuation: "Read the result.", conditions: [{
+      backend: "codex", threadId: "worker", when: "turn_completed", turnId: "turn-1",
+      target: { scope: "remote", instanceId: "lab" },
+    }] };
+    await router.handleMcpToolCall({ backend: "codex", threadId: "waiting", tool: "manage_thread_dependencies", args });
+    expect(handler).toHaveBeenCalledWith(expect.objectContaining({ args }));
+  });
+
   it("keeps the retired Wait Until Done tool callable for old threads, pointing at Continue After", async () => {
     const handler = vi.fn();
     const router = buildPwrAgentThreadToolRouter(handler);

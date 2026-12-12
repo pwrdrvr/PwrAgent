@@ -38,11 +38,11 @@ const validConditionArb: fc.Arbitrary<InitialThreadDependencyCondition> = fc.one
     threadId: fc.string({ minLength: 1, maxLength: 24 }).filter((s) => s.trim().length > 0),
     when: fc.constantFrom("turn_completed", "pr_attached", "ci_passed", "pr_merged", "pr_terminal", "merge_build", "marked_done" as const),
   }),
-  // Remote marked_done condition
+  // Remote thread condition
   fc.record({
     backend: fc.constantFrom(...BACKENDS),
     threadId: fc.string({ minLength: 1, maxLength: 24 }).filter((s) => s.trim().length > 0),
-    when: fc.constant("marked_done" as const),
+    when: fc.constantFrom("marked_done" as const, "turn_completed" as const),
     target: fc.record({
       scope: fc.constant("remote" as const),
       instanceId: fc.constantFrom("pwr_peer_1", "pwr_peer_2"),

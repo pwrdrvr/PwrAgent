@@ -261,6 +261,7 @@ export type DesktopSettingsConfig = {
     hotCpuProfilingCaptureChromiumTrace?: boolean;
     hotCpuProfilingCaptureHeapSnapshot?: boolean;
     hotCpuProfilingHeapSnapshotLimit?: number;
+    diagnosticCaptureRetentionHours?: number;
     notificationsEnabled?: boolean;
     /** Legacy location used by Token Miser development builds. */
     tokenMiserEnabled?: boolean;
@@ -2964,6 +2965,7 @@ function normalizeDesktopConfig(
       hotCpuProfilingHeapSnapshotLimit: readNumber(
         general?.hot_cpu_profiling_heap_snapshot_limit,
       ),
+      diagnosticCaptureRetentionHours: readNumber(general?.diagnostic_capture_retention_hours),
       notificationsEnabled: readBoolean(general?.notifications_enabled),
       toolOutputAlerts: {
         outputCapHitsEnabled: readBoolean(
@@ -3688,6 +3690,7 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
     config.general?.hotCpuProfilingCaptureHeapSnapshot;
   const hotCpuProfilingHeapSnapshotLimit =
     config.general?.hotCpuProfilingHeapSnapshotLimit;
+  const diagnosticCaptureRetentionHours = config.general?.diagnosticCaptureRetentionHours;
   const confirmQuitWithInProgressThreads =
     config.general?.confirmQuitWithInProgressThreads;
   const attentionPromoteOnTurnEnd = config.general?.attentionPromoteOnTurnEnd;
@@ -3724,6 +3727,7 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
     hotCpuProfilingCaptureChromiumTrace !== undefined ||
     hotCpuProfilingCaptureHeapSnapshot !== undefined ||
     hotCpuProfilingHeapSnapshotLimit !== undefined ||
+    diagnosticCaptureRetentionHours !== undefined ||
     confirmQuitWithInProgressThreads !== undefined ||
     attentionPromoteOnTurnEnd !== undefined ||
     pinnedThreadsOnTop !== undefined ||
@@ -3773,6 +3777,9 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
     if (hotCpuProfilingHeapSnapshotLimit !== undefined) {
       pruned.general.hotCpuProfilingHeapSnapshotLimit =
         hotCpuProfilingHeapSnapshotLimit;
+    }
+    if (diagnosticCaptureRetentionHours !== undefined) {
+      pruned.general.diagnosticCaptureRetentionHours = diagnosticCaptureRetentionHours;
     }
     if (confirmQuitWithInProgressThreads !== undefined) {
       pruned.general.confirmQuitWithInProgressThreads =
@@ -5320,6 +5327,7 @@ function readCodexModelProviders(
       id,
       name: entry.name,
       baseUrl: entry.base_url,
+      managedByGateway: entry.managed_by_gateway,
       ...(entry.models === undefined ? {} : { models: entry.models }),
       ...(entry.discover_models === undefined ? {} : { discoverModels: entry.discover_models }),
       ...(entry.local === undefined ? {} : { local: entry.local }),
@@ -5433,6 +5441,7 @@ function codexModelProviderTableEdits(
     id: provider.id,
     name: provider.name,
     base_url: provider.baseUrl,
+    ...(provider.managedByGateway ? { managed_by_gateway: provider.managedByGateway } : {}),
     ...(provider.models?.length ? { models: provider.models } : {}),
     ...(provider.discoverModels === undefined ? {} : { discover_models: provider.discoverModels }),
     ...(provider.local ? { local: true } : {}),
@@ -5489,6 +5498,9 @@ function readOutpostModelProxies(
       name: entry.name,
       ...(entry.enabled === undefined ? {} : { enabled: entry.enabled }),
       authorizedPeerId: entry.authorized_peer_id,
+      additionalPeerIds: entry.additional_peer_ids,
+      allOutposts: entry.all_outposts,
+      codexProviderId: entry.codex_provider_id,
       upstreamUrl: entry.upstream_url,
       ...(entry.listen_host === undefined ? {} : { listenHost: entry.listen_host }),
       ...(entry.listen_port === undefined ? {} : { listenPort: entry.listen_port }),
@@ -5508,8 +5520,9 @@ function outpostModelProxyTableEdits(
     id: proxy.id,
     name: proxy.name,
     ...(proxy.enabled === false ? { enabled: false } : {}),
-    authorized_peer_id: proxy.authorizedPeerId,
-    upstream_url: proxy.upstreamUrl,
+    ...(proxy.allOutposts ? { all_outposts: true } : { authorized_peer_id: proxy.authorizedPeerId }),
+    ...(proxy.additionalPeerIds?.length ? { additional_peer_ids: proxy.additionalPeerIds } : {}),
+    ...(proxy.codexProviderId ? { codex_provider_id: proxy.codexProviderId } : { upstream_url: proxy.upstreamUrl }),
     ...(proxy.listenHost ? { listen_host: proxy.listenHost } : {}),
     ...(proxy.listenPort !== undefined ? { listen_port: proxy.listenPort } : {}),
     ...(proxy.apiKeyId ? { api_key_id: proxy.apiKeyId } : {}),

@@ -11,6 +11,7 @@ import { getAutomationStorage } from "../storage/desktop-automation-storage";
 import { canonicalOutpostPath, OUTPOST_PERMISSION_PROFILE_IDS } from "../headless/outpost-codex-sandbox";
 import { GrokTurnTargetChanged, isGrokWakePrompt } from "../acp/grok-native-turn";
 import { discoverAntigravitySkillCatalog } from "../acp/antigravity-skills";
+import { transcriptRelativeLinkBase } from "../transcript-files";
 import { resolveScratchProjectsRoot } from "./scratch-projects";
 import {
   buildSandboxedGitConfigTodo,
@@ -10636,6 +10637,12 @@ export class DesktopBackendRegistry {
         }
       }
     }
+    // A relative image link resolves against this directory, which the
+    // file-link resolver already trusts, so its images must be approved too.
+    const relativeLinkBase = thread ? transcriptRelativeLinkBase(thread) : undefined;
+    if (relativeLinkBase) {
+      roots.add(path.resolve(relativeLinkBase));
+    }
 
     if (params.backend === "acp:antigravity") {
       const session = this.acpBackend.getSession("acp:antigravity", params.threadId);
@@ -10649,6 +10656,24 @@ export class DesktopBackendRegistry {
     }
 
     return [...roots];
+  }
+
+  /**
+   * The directory a relative Markdown image link resolves against: the first
+   * of the thread's directories, as for relative transcript file links.
+   */
+  async getThreadTranscriptRelativeLinkBase(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+  }): Promise<string | undefined> {
+    this.assertNotBootstrap("getThreadTranscriptRelativeLinkBase");
+    const thread = await this.findThreadForWorkspaceHandoff({
+      backend: params.backend,
+      callerReason: "transcript-image-roots",
+      freshness: "last-known",
+      threadId: params.threadId,
+    });
+    return thread ? transcriptRelativeLinkBase(thread) : undefined;
   }
 
   withLiveTokenMiserNavigationSnapshot(
@@ -28006,6 +28031,9 @@ export class DesktopBackendRegistry {
       const materialized = materializeImages ? await materializeTranscriptImageEventForRenderer(event, {}, {
         includeTemporaryImageRoots: true,
         resolveApprovedLocalImageRoots: async () => await this.getThreadTranscriptImageRoots({
+          backend: event.backend, threadId,
+        }),
+        resolveRelativeImageLinkBase: async () => await this.getThreadTranscriptRelativeLinkBase({
           backend: event.backend, threadId,
         }),
       }).catch((error) => {

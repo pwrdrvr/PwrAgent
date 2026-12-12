@@ -22,6 +22,11 @@ export function transcriptThreadDirectories(thread: AppServerThreadSummary): str
   ].filter((directory): directory is string => Boolean(directory && path.isAbsolute(directory))))];
 }
 
+/** The directory a relative transcript link, file or image, resolves against. */
+export function transcriptRelativeLinkBase(thread: AppServerThreadSummary): string | undefined {
+  return transcriptThreadDirectories(thread)[0];
+}
+
 /**
  * Whether a file is the thread's own work: inside one of its directories, or
  * in a scratchpad Claude Code kept for a session run in one of them. Claude

@@ -16,6 +16,7 @@
  *   is never accidentally exposed to an untrusted LAN.
  */
 
+import { isValidCodexModelProviderId } from "./codex-model-providers";
 import { isValidApiKeyId } from "./api-keys";
 import { isFederationInstanceId, type FederationPeerRole } from "./contracts/federation";
 
@@ -53,8 +54,12 @@ export type OutpostModelProxyConfig = {
   name: string;
   /** Whether host PwrAgent should serve this proxy. Defaults to true. */
   enabled?: boolean;
-  /** Federation instance ID of the single authorized Outpost. */
+  /** First grant. Kept as a scalar so existing single-peer profiles need no conversion. */
   authorizedPeerId: string;
+  additionalPeerIds?: string[];
+  allOutposts?: boolean;
+  /** Resolve both endpoint and key on the host. Never persist copies of either binding. */
+  codexProviderId?: string;
   /** Upstream OpenAI Responses-compatible base URL (no credentials/query/hash). */
   upstreamUrl: string;
   /** Host bind address (loopback or explicit non-wildcard interface IP; default `127.0.0.1`). */
@@ -97,6 +102,9 @@ export type OutpostModelProxyStatusEntry = {
   authorizedPeerLabel?: string;
   authorizedPeerRole?: FederationPeerRole;
   authorizedPeerConnected?: boolean;
+  provisioning?: "offline" | "manual" | "pending" | "synced" | "failed" | "conflict";
+  provisionedAt?: number;
+  provisioningError?: string;
   upstreamOrigin: string;
   listenHost: string;
   listenPort: number;
@@ -133,7 +141,7 @@ export function suggestOutpostModelProxyId(
     .replace(/-+$/u, "")
     .slice(0, 32)
     .replace(/-+$/u, "") || "proxy";
-  const free = (id: string) => isValidOutpostModelProxyId(id) && !taken.has(id);
+  const free = (id: string) => isValidCodexModelProviderId(id) && !taken.has(id);
   if (free(stem)) return stem;
   for (let suffix = 2; ; suffix += 1) {
     const tail = `-${suffix}`;
@@ -366,11 +374,21 @@ export function validateOutpostModelProxyPlaceholder(value: unknown): string {
   return trimmed;
 }
 
+export function outpostProxyPeers(proxy: OutpostModelProxyConfig, enrolled: readonly string[] = []): string[] {
+  return proxy.allOutposts ? [...enrolled] : [proxy.authorizedPeerId, ...proxy.additionalPeerIds ?? []];
+}
+
+// Neither component permits a colon. Moving a grant within a list preserves its identity.
+export function outpostProxyGrantId(proxyId: string, peerId: string): string {
+  return `${proxyId}:${peerId}`;
+}
+
 export function validateOutpostModelProxies(value: unknown): OutpostModelProxyConfig[] {
   if (!Array.isArray(value) || value.length > OUTPOST_MODEL_PROXY_LIMIT) {
     throw new Error(`federation.outpost_model_proxies must contain at most ${OUTPOST_MODEL_PROXY_LIMIT} proxies.`);
   }
   const seen = new Set<string>();
+  const linkedProviders = new Set<string>();
   return value.map((raw, index) => {
     const label = `federation.outpost_model_proxies[${index}]`;
     const entry = raw && typeof raw === "object" && !Array.isArray(raw)
@@ -388,10 +406,25 @@ export function validateOutpostModelProxies(value: unknown): OutpostModelProxyCo
       : id;
     const enabled = entry.enabled === undefined ? true : Boolean(entry.enabled);
     const authorizedPeerId = typeof entry.authorizedPeerId === "string" ? entry.authorizedPeerId.trim() : "";
-    if (!isFederationInstanceId(authorizedPeerId)) {
+    const allOutposts = entry.allOutposts === true;
+    if (!allOutposts && !isFederationInstanceId(authorizedPeerId)) {
       throw new Error(`${label}.authorizedPeerId must be a valid Federation instance ID.`);
     }
-    const upstreamUrl = validateOutpostModelProxyUpstreamUrl(entry.upstreamUrl);
+    const additional = entry.additionalPeerIds === undefined ? [] : entry.additionalPeerIds;
+    if (!Array.isArray(additional) || (allOutposts && (additional.length || authorizedPeerId || !entry.codexProviderId)) || additional.length > 63 || !additional.every(isFederationInstanceId)
+      || new Set([authorizedPeerId, ...additional]).size !== additional.length + 1) {
+      throw new Error(`${label} needs 1–64 distinct Federation peer IDs.`);
+    }
+    const codexProviderId = entry.codexProviderId;
+    if (codexProviderId !== undefined && (typeof codexProviderId !== "string"
+      || !isValidCodexModelProviderId(codexProviderId) || entry.apiKeyId)) {
+      throw new Error(`${label} needs a valid Codex provider without a separate API key.`);
+    }
+    if (codexProviderId) {
+      if (linkedProviders.has(codexProviderId)) throw new Error("Edit the existing proxy for this provider to add Outposts.");
+      linkedProviders.add(codexProviderId);
+    }
+    const upstreamUrl = codexProviderId ? "" : validateOutpostModelProxyUpstreamUrl(entry.upstreamUrl);
     const listenHost = validateOutpostModelProxyListenHost(entry.listenHost);
     const listenPort = validateOutpostModelProxyListenPort(entry.listenPort);
     const apiKeyId = typeof entry.apiKeyId === "string" ? entry.apiKeyId.trim() : undefined;
@@ -409,6 +442,9 @@ export function validateOutpostModelProxies(value: unknown): OutpostModelProxyCo
       name,
       enabled,
       authorizedPeerId,
+      ...(allOutposts ? { allOutposts } : {}),
+      ...(additional.length ? { additionalPeerIds: [...additional] } : {}),
+      ...(codexProviderId ? { codexProviderId } : {}),
       upstreamUrl,
       listenHost,
       listenPort,

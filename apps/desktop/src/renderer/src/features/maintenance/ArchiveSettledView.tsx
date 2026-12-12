@@ -15,7 +15,7 @@ import {
   ARCHIVE_SETTLED_AGE_OPTIONS,
   type ArchiveSettledAgeOptionId,
 } from "../navigation/archive-settled";
-import type { ArchiveSettledDirectory } from "../navigation/ArchiveSettledDialog";
+import type { ArchiveSettledDirectory } from "../navigation/ArchiveSettledMenu";
 import { formatRelativeTime } from "../navigation/thread-time";
 import {
   ARCHIVE_OUTCOME_LABELS,

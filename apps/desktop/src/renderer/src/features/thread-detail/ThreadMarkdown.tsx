@@ -2414,7 +2414,9 @@ function resolvedFileHref(file: ResolvedTranscriptFile): string {
       : file.column !== undefined
         ? `#L${file.line}C${file.column}`
         : `#L${file.line}`;
-  return `${normalizeMarkdownUrlValue(file.path)}${location}`;
+  // The owner answers with a filesystem path, not a Markdown destination:
+  // a literal `%` in a name such as `a%00.svg` must not read as an escape.
+  return `${normalizeMarkdownUrlValue(file.path.replace(/%/g, "%25"))}${location}`;
 }
 
 function windowsMarkdownDestinationFromSource(source: string | undefined): string | undefined {
