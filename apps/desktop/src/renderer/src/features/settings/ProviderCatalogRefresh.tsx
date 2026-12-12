@@ -132,7 +132,7 @@ export function ProviderCatalogRefreshControl(props: {
         <RefreshIcon size={14} />
         Refresh all providers
       </span>
-      {controller.running ? <span>Cancel</span> : null}
+      {controller.running ? <span>Cancel refresh</span> : null}
     </button>
   );
 }
@@ -154,13 +154,24 @@ export function ProviderCatalogRefreshResults(props: {
   const failure = controller.error
     ?? (props.catalogError ? `Last refresh failed: ${props.catalogError}` : undefined)
     ?? (failed?.length ? `Refresh failed for ${failed.map((provider) => provider.label).join(", ")}.` : undefined);
+  const localError = controller.error;
   const alertRef = useRef<HTMLParagraphElement>(null);
+  const watchedRunRef = useRef(false);
 
-  // A run can finish after the user has scrolled past the page header.
+  // A run can finish after the user has scrolled past the page header. Only
+  // a failure this view caused or watched a run end in earns a notice: one it
+  // read on mount, from main or the catalog, waits on the page.
   useEffect(() => {
+    if (running) {
+      watchedRunRef.current = true;
+      if (!localError) return;
+    }
+    const runEnded = !running && watchedRunRef.current;
+    if (!running) watchedRunRef.current = false;
     const alert = alertRef.current;
     const pane = alert?.closest(".settings-content");
     if (!failure || !alert || !pane || !onShowNotice) return;
+    if (!localError && !runEnded) return;
     if (alert.getBoundingClientRect().top >= pane.getBoundingClientRect().top) return;
     onShowNotice({
       id: "provider-refresh-failure",
@@ -169,7 +180,7 @@ export function ProviderCatalogRefreshResults(props: {
       tone: "error",
       autoDismiss: true,
     });
-  }, [failure, onShowNotice]);
+  }, [failure, localError, onShowNotice, running]);
 
   return (
     <>
