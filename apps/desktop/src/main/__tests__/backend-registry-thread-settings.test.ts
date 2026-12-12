@@ -3347,6 +3347,69 @@ describe("DesktopBackendRegistry", () => {
     });
   });
 
+  it("ignores a stale Persistent observation whose overlay read finishes after a fixed effort", async () => {
+    const thread = { backend: "codex" as const, threadId: "astra" };
+    const model = "gpt-6.3-astra";
+    const codexClient = new MockBackendClient({ threads: [] });
+    const overlayStore = createOverlayStoreMock();
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore });
+    const read = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const observe = (reasoningEffort: string) => codexClient.emit({
+      method: "thread/codexSettings/observed",
+      params: { threadId: thread.threadId, model, reasoningEffort },
+    });
+    try {
+      vi.spyOn(overlayStore, "getThreadOverlayState").mockImplementationOnce(async () => {
+        read.resolve();
+        await release.promise;
+        return undefined;
+      });
+      const late = observe("persistent");
+      await Promise.race([read.promise, late]);
+      await observe("high");
+      release.resolve();
+      await late;
+      expect(await overlayStore.getThreadOverlayState(thread)).toMatchObject({ model, reasoningEffort: "high" });
+    } finally {
+      release.resolve();
+      await registry.close();
+    }
+  });
+
+  it("persists an applied fixed effort once when Codex downgrades Persistent and repeats the observation", async () => {
+    const thread = { backend: "codex" as const, threadId: "astra" };
+    const model = "gpt-6.3-astra";
+    const codexClient = new MockBackendClient({ threads: [] });
+    const overlayStore = createOverlayStoreMock({
+      overlays: {
+        "codex:astra": {
+          ...thread, model, reasoningEffort: "persistent", executionMode: "default", extraLinkedDirectories: [],
+        },
+      },
+    });
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore });
+    const persist = vi.spyOn(overlayStore, "setThreadModelSettings");
+    const events: AgentEvent[] = [];
+    const unsubscribe = registry.onEvent((event) => {
+      if (event.notification.method === "thread/modelSettings/updated") events.push(event);
+    });
+    try {
+      for (let i = 0; i < 2; i++) {
+        await codexClient.emit({
+          method: "thread/codexSettings/observed",
+          params: { threadId: thread.threadId, model, reasoningEffort: "high" },
+        });
+      }
+      expect(await overlayStore.getThreadOverlayState(thread)).toMatchObject({ model, reasoningEffort: "high" });
+      expect(persist).toHaveBeenCalledTimes(1);
+      expect(events).toHaveLength(1);
+    } finally {
+      unsubscribe();
+      await registry.close();
+    }
+  });
+
   it("persists observed Codex model settings for later thread snapshots", async () => {
     const codexClient = new MockBackendClient({
       threads: [

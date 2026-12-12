@@ -22127,12 +22127,15 @@ export class DesktopBackendRegistry {
         backend: "codex",
         threadId: params.threadId,
       });
+      // A newer observation may have arrived during the overlay read.
+      if (this.observedCodexSettingsByThread.get(params.threadId) !== observed) return;
       const modelSettings = {
         model: observedModel ?? current?.model,
         reasoningEffort: observedReasoningEffort ?? current?.reasoningEffort,
         serviceTier: current?.serviceTier,
         fastMode: current?.fastMode,
       };
+      if (current?.model === modelSettings.model && current?.reasoningEffort === modelSettings.reasoningEffort) return;
       await this.overlayStore.setThreadModelSettings({
         backend: "codex",
         threadId: params.threadId,
