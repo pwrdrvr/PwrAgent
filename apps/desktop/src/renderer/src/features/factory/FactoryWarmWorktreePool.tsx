@@ -4,7 +4,10 @@ import {
   type FactoryWorktreePoolSlotState,
   type FactoryWorktreePoolSnapshot,
 } from "@pwragent/shared/factory-delivery-loop";
+import { MoreHorizontalIcon } from "../../icons";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
+import { useDismissOnOutsidePointer } from "../../lib/useDismissOnOutsidePointer";
+import { useMenuNavigation } from "../../lib/useMenuNavigation";
 import "./factory-warm-worktree-pool.css";
 
 const labels: Record<FactoryWorktreePoolSlotState | "empty", string> = {
@@ -48,6 +51,7 @@ export function FactoryWarmWorktreePool({ size, slots, cleanupWarning, busy, rep
   onPurge: () => Promise<unknown> | void;
 }) {
   const labelId = useId();
+  const confirmTitleId = useId();
   const [confirming, setConfirming] = useState(false);
   const [failure, setFailure] = useState<string>();
   const [running, setRunning] = useState(false);
@@ -71,7 +75,14 @@ export function FactoryWarmWorktreePool({ size, slots, cleanupWarning, busy, rep
       setRunning(false);
     }
   }
-  const purgeButton = useRef<HTMLButtonElement>(null);
+  // Purge lives in the pool's actions menu; its confirmation hands focus back
+  // to the menu's trigger, the control the operator started from.
+  const menuTrigger = useRef<HTMLButtonElement>(null);
+  const menu = useRef<HTMLDivElement>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const closeMenu = () => setMenuOpen(false);
+  useMenuNavigation({ open: menuOpen, menuRef: menu, triggerRef: menuTrigger, onClose: closeMenu });
+  useDismissOnOutsidePointer(menuOpen, menu, closeMenu, menuTrigger);
   const cancelButton = useRef<HTMLButtonElement>(null);
   const confirmation = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -79,13 +90,20 @@ export function FactoryWarmWorktreePool({ size, slots, cleanupWarning, busy, rep
   }, [confirming]);
   function cancelPurge() {
     setConfirming(false);
-    requestAnimationFrame(() => purgeButton.current?.focus());
+    requestAnimationFrame(() => menuTrigger.current?.focus());
   }
-  useDismissableLayer({ open: confirming, surfaceRef: confirmation, triggerRef: purgeButton, onDismiss: cancelPurge });
+  useDismissableLayer({ open: confirming, surfaceRef: confirmation, triggerRef: menuTrigger, onDismiss: cancelPurge });
   const tiles = Array.from({ length: Math.max(size, Math.min(slots.length, MAX_FACTORY_WORKTREE_POOL_SIZE)) }, (_, index) => (
     slots[index]?.state ?? "empty"
   ));
-  const purgeableCount = slots.filter((slot) => slot.state !== "leased").length;
+  // Purge removes every slot not leased to an item: idle and quarantined
+  // ones, and a resetting one once its reset finishes.
+  const purgeable = slots.flatMap((slot, index) => (slot.state === "leased" ? [] : [{ slot, number: index + 1 }]));
+  const purgeableCount = purgeable.length;
+  const purgeableBytes = purgeable.every(({ slot }) => slot.bytes !== undefined)
+    ? purgeable.reduce((total, { slot }) => total + (slot.bytes ?? 0), 0)
+    : undefined;
+  const leasedCount = slots.length - purgeableCount;
   const bytes = slots.every((slot) => slot.bytes !== undefined)
     ? slots.reduce((total, slot) => total + (slot.bytes ?? 0), 0)
     : undefined;
@@ -139,10 +157,35 @@ export function FactoryWarmWorktreePool({ size, slots, cleanupWarning, busy, rep
           </ul>
         ) : null}
         {confirming ? (
-          <div className="factory-ap-pool__confirm" role="group" aria-label="Confirm purge" ref={confirmation}>
-            <b className="factory-ap-pool__confirm-title">Purge available worktrees?</b>
+          <div className="factory-ap-pool__confirm" role="group" aria-labelledby={confirmTitleId} ref={confirmation}>
+            <b className="factory-ap-pool__confirm-title" id={confirmTitleId} data-testid="factory-pool-purge-summary">
+              Purge deletes {purgeableCount} idle checkout{purgeableCount === 1 ? "" : "s"}
+              {" · "}
+              {purgeableBytes === undefined ? "size not measured" : formatBytes(purgeableBytes)}
+            </b>
+            <ul className="factory-ap-pool__confirm-slots" aria-label="Checkouts Purge deletes">
+              {purgeable.map(({ slot, number }) => (
+                <li key={slot.path}>
+                  <span className="factory-ap-pool__confirm-slot">
+                    Slot {number} · {labels[slot.state]}{slot.bytes === undefined ? "" : ` · ${formatBytes(slot.bytes)}`}
+                  </span>
+                  <code
+                    className="factory-ap-pool__slot-detail tooltip-target"
+                    data-tooltip={slot.path}
+                    data-tooltip-format="identifier"
+                    data-tooltip-if-clipped=""
+                    data-tooltip-clip=""
+                  >
+                    {slot.path}
+                  </code>
+                </li>
+              ))}
+            </ul>
             <p className="factory-ap-pool__confirm-body">
-              Delete available idle and quarantined checkouts and the build caches they contain. Active work keeps its checkout.
+              The build caches inside them go too.
+              {leasedCount > 0
+                ? ` ${leasedCount} leased checkout${leasedCount === 1 ? " keeps its" : "s keep their"} work.`
+                : null}
             </p>
             <div className="factory-ap-pool__confirm-actions">
               <button type="button" className="button button--secondary factory-btn--sm"
@@ -153,7 +196,10 @@ export function FactoryWarmWorktreePool({ size, slots, cleanupWarning, busy, rep
                   // Move focus before the pending request disables the focused button.
                   if (event.currentTarget === document.activeElement) cancelButton.current?.focus();
                   void run(onPurge, "Could not purge worktrees.").then((purged) => {
-                    if (purged) setConfirming(false);
+                    if (purged) {
+                      setConfirming(false);
+                      requestAnimationFrame(() => menuTrigger.current?.focus());
+                    }
                   });
                 }}>Purge worktrees</button>
             </div>
@@ -166,8 +212,40 @@ export function FactoryWarmWorktreePool({ size, slots, cleanupWarning, busy, rep
                 <button type="button" className="button button--ghost factory-btn--sm" disabled={disabled} onClick={() => void run(onMeasure, "Could not measure disk usage.")}>Measure disk</button>
               ) : <span><b>{formatBytes(bytes)}</b> on disk</span>}
             </span>
-            <button type="button" className="button button--ghost factory-btn--sm" ref={purgeButton}
-              disabled={disabled || !purgeableCount} onClick={() => setConfirming(true)}>Purge…</button>
+            <div className="factory-ap-pool__menu-wrap">
+              <button
+                ref={menuTrigger}
+                type="button"
+                className="factory-icon-btn"
+                aria-label="Worktree pool actions"
+                aria-haspopup="menu"
+                aria-expanded={menuOpen}
+                data-testid="factory-pool-menu"
+                disabled={disabled}
+                onClick={() => setMenuOpen((open) => !open)}
+              >
+                <MoreHorizontalIcon size={14} />
+              </button>
+              {menuOpen ? (
+                <div ref={menu} className="factory-method-menu factory-ap-pool__menu" data-align="end"
+                  role="menu" aria-label="Worktree pool actions" tabIndex={-1}>
+                  <button type="button" role="menuitem"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      void run(onMeasure, "Could not measure disk usage.");
+                    }}>
+                    {bytes === undefined ? "Measure disk" : "Measure disk again"}
+                  </button>
+                  <button type="button" role="menuitem" disabled={!purgeableCount}
+                    onClick={() => {
+                      setMenuOpen(false);
+                      setConfirming(true);
+                    }}>
+                    Purge…
+                  </button>
+                </div>
+              ) : null}
+            </div>
           </div>
         ) : null}
       </div>

@@ -40,7 +40,7 @@ export type NativeVoiceTarget = { sessionId: string };
  * so "voice ended" always names a control, a rule, or a failure.
  */
 export const NATIVE_VOICE_STOP_CAUSES = [
-  "end-button", "close-button", "masthead-mic", "composer-mic", "shortcut",
+  "end-button", "close-button", "retry-button", "masthead-mic", "composer-mic", "shortcut",
   "thread-left", "muted-idle", "away", "failure", "backend-closed", "window-closed",
 ] as const;
 export type NativeVoiceStopCause = typeof NATIVE_VOICE_STOP_CAUSES[number];

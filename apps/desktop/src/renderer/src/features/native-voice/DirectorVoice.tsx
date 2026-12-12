@@ -306,6 +306,11 @@ function DirectorRequestCard({ controller, request, sessionId }: {
 
 const PANEL_LIMITS: FloatingPanelLimits = { minWidth: 300, minHeight: 240, topReserve: 44 };
 const PANEL_EDGE = 16;
+/** A docked panel's gap to the window edges and to what it docks above. */
+const DOCK_EDGE = 8;
+const DOCK_MAX_HEIGHT = 360;
+/** Connecting this long, the panel offers Retry instead of a silent spinner. */
+export const DIRECTOR_VOICE_SLOW_CONNECT_MS = 8_000;
 
 type DirectorVoicePanelProps = {
   api: NativeVoiceApi;
@@ -313,6 +318,14 @@ type DirectorVoicePanelProps = {
   focus?: DirectorFocusThread;
   launchpad?: Pick<NavigationLaunchpadDraft, "directoryLabel">;
   factoryFocus?: OperatorFocusFactory;
+  /**
+   * Docked across the bottom of a narrow window instead of floating: full
+   * width, its bottom `bottomInset` pixels above the window's bottom edge so
+   * it never covers a pinned action bar. No drag and no resize.
+   */
+  dock?: { bottomInset: number };
+  /** Opens voice settings; offered beside Retry when connecting stalls. */
+  onOpenSettings?: () => void;
 };
 
 /**
@@ -335,6 +348,10 @@ export function DirectorVoicePanel(props: DirectorVoicePanelProps) {
   const { controller, view } = useNativeVoice(props.api);
   const [shown, setShown] = useState<ShownDirectorVoice>();
   const closing = useRef(false);
+  // A Retry waits for main to acknowledge the stuck session's stop before it
+  // starts again. Close, or the panel going away, cancels that start.
+  const pendingRetry = useRef<object | undefined>(undefined);
+  useEffect(() => () => { pendingRetry.current = undefined; }, []);
   useEffect(() => controller.subscribe((next) => {
     const live = next.mode === "director" && isVoiceActive(next) && next.sessionId !== undefined;
     if (live) {
@@ -368,6 +385,7 @@ export function DirectorVoicePanel(props: DirectorVoicePanelProps) {
       // Another session (thread voice) is open: starting again would be refused.
       otherVoiceActive={isVoiceActive(view)}
       onClose={() => {
+        pendingRetry.current = undefined;
         if (shown.endedAt !== undefined) {
           setShown(undefined);
           return;
@@ -377,6 +395,18 @@ export function DirectorVoicePanel(props: DirectorVoicePanelProps) {
       }}
       onEnd={() => {
         if (view.status !== "stopping") void controller.stop("end-button");
+      }}
+      onRetry={() => {
+        const retry = {};
+        pendingRetry.current = retry;
+        void controller.stop("retry-button").then(() => {
+          // Closed meanwhile, or a newer Retry owns the restart; and never
+          // toggle off a session something else started in the meantime.
+          if (pendingRetry.current !== retry) return;
+          pendingRetry.current = undefined;
+          if (isVoiceActive(controller.getView())) return;
+          return toggleDirectorVoice(props.api, controller);
+        });
       }}
       sessionId={shown.view.sessionId}
       view={shown.endedAt === undefined ? shown.view : { ...shown.view, status: "idle", muted: false }}
@@ -431,13 +461,15 @@ function DirectorVoiceState({ action, controller, ended, view }: {
 const PANEL_TOOLTIP_CLASS = "viewport-tooltip director-voice-panel__tooltip";
 
 function OpenDirectorVoicePanel({
-  api, controller, desktopApi, endedAt, factoryFocus, focus, launchpad, onClose, onEnd, otherVoiceActive, sessionId, view,
+  api, controller, desktopApi, dock, endedAt, factoryFocus, focus, launchpad, onClose, onEnd, onOpenSettings, onRetry, otherVoiceActive, sessionId, view,
 }: DirectorVoicePanelProps & {
   controller: NativeVoiceController;
   endedAt?: number;
   onClose: () => void;
   /** Ends the session and keeps the panel, with its transcript. */
   onEnd: () => void;
+  /** Ends a stuck session and starts a fresh one, unless the panel closes first. */
+  onRetry: () => void;
   otherVoiceActive: boolean;
   sessionId: string;
   view: VoiceView;
@@ -458,6 +490,17 @@ function OpenDirectorVoicePanel({
   const ended = endedAt !== undefined;
   const listening = view.status === "listening";
   const endHadFocus = useRef(false);
+  const retryHadFocus = useRef(false);
+  // Still checking or connecting after a while: say so and offer Retry. The
+  // flag is keyed to the session, so a retried session starts unflagged.
+  const connectingSession = !ended && (view.status === "checking" || view.status === "connecting") ? sessionId : undefined;
+  const [slowSession, setSlowSession] = useState<string>();
+  useEffect(() => {
+    if (connectingSession === undefined) return undefined;
+    const timer = window.setTimeout(() => setSlowSession(connectingSession), DIRECTOR_VOICE_SLOW_CONNECT_MS);
+    return () => window.clearTimeout(timer);
+  }, [connectingSession]);
+  const slow = connectingSession !== undefined && slowSession === connectingSession;
   // What "this" means to the voice, so it describes the window, never an
   // action. It follows the window live, so it goes when the session ends.
   const looking = ended ? undefined : factoryFocus
@@ -474,11 +517,18 @@ function OpenDirectorVoicePanel({
     .join("\n");
   return (
     <section
-      className="director-voice-panel"
+      className={dock ? "director-voice-panel director-voice-panel--docked" : "director-voice-panel"}
       aria-label="Director voice"
-      style={{ left: rect.x, top: rect.y, width: rect.width, height: rect.height }}
+      style={dock
+        ? {
+          left: DOCK_EDGE,
+          right: DOCK_EDGE,
+          bottom: dock.bottomInset + DOCK_EDGE,
+          height: `min(${DOCK_MAX_HEIGHT}px, calc(100vh - ${dock.bottomInset + DOCK_EDGE * 2 + PANEL_LIMITS.topReserve}px))`,
+        }
+        : { left: rect.x, top: rect.y, width: rect.width, height: rect.height }}
     >
-      <header className="director-voice-panel__head" {...moveHandleProps}>
+      <header className="director-voice-panel__head" {...(dock ? {} : moveHandleProps)}>
         <p className="director-voice-panel__title">Director voice</p>
         <VoiceElapsed since={view.liveSince} until={view.audioEndedAt ?? endedAt} />
         <div className="director-voice-panel__actions">
@@ -529,6 +579,12 @@ function OpenDirectorVoicePanel({
           )
         ) : (
           <button
+            ref={(node) => {
+              if (node && retryHadFocus.current) {
+                retryHadFocus.current = false;
+                node.focus();
+              }
+            }}
             className="button button--ghost director-voice-panel__session"
             type="button"
             aria-label="End director voice"
@@ -551,7 +607,31 @@ function OpenDirectorVoicePanel({
         ended={ended}
         view={view}
       />
-      {looking ? <p className="director-voice-panel__focus">{looking}</p> : null}
+      {slow ? (
+        <p className="director-voice-panel__slow" data-testid="director-voice-slow">
+          <span className="director-voice-panel__slow-text">Still connecting.</span>
+          <button
+            className="button button--secondary director-voice-panel__slow-action"
+            type="button"
+            onClick={(event) => {
+              retryHadFocus.current = event.currentTarget === document.activeElement;
+              onRetry();
+            }}
+          >
+            Retry
+          </button>
+          {onOpenSettings ? (
+            <button className="button button--ghost director-voice-panel__slow-action" type="button" onClick={onOpenSettings}>
+              Voice settings
+            </button>
+          ) : null}
+        </p>
+      ) : null}
+      {looking ? (
+        // One line: a long PR title ends in an ellipsis, and the whole scope
+        // is in the tooltip.
+        <p className="director-voice-panel__focus" {...tooltipHandlers(tooltip, looking)}>{looking}</p>
+      ) : null}
       {!ended && request ? (
         <DirectorRequestCard
           key={`${sessionId}:${request.params.requestId}`}
@@ -572,13 +652,15 @@ function OpenDirectorVoicePanel({
         view={view}
       />
       {listening ? <VoiceTextInput controller={controller} recipient="director" sendLabel="Send" /> : null}
-      <button
-        className="director-voice-panel__grip"
-        type="button"
-        aria-label="Resize director voice"
-        {...tooltipHandlers(tooltip, "Drag, or use the arrow keys, to resize")}
-        {...resizeHandleProps}
-      />
+      {dock ? null : (
+        <button
+          className="director-voice-panel__grip"
+          type="button"
+          aria-label="Resize director voice"
+          {...tooltipHandlers(tooltip, "Drag, or use the arrow keys, to resize")}
+          {...resizeHandleProps}
+        />
+      )}
       {tooltip.tooltipNode}
     </section>
   );

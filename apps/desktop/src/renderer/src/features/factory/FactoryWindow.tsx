@@ -104,6 +104,13 @@ import {
   type FactorySetupProgress,
   type FactorySetupStepId,
 } from "@pwragent/shared/factory-guided-setup";
+import {
+  FactoryLayoutProvider,
+  FactoryNarrowDetailBar,
+  useFactoryActionBarInset,
+  useFactoryNarrow,
+  useFactoryNarrowWidth,
+} from "./FactoryActionBar";
 import { FactoryActionReceipt, useFactoryActionReceipts } from "./FactoryActionReceipt";
 import { FactoryAttemptHistory } from "./FactoryAuthoritySummary";
 import { FactoryFirstWork } from "./FactoryFirstWork";
@@ -437,6 +444,9 @@ export function FactoryWindow() {
   const mode = titlebarSnapshot?.policy.autopilot.mode ?? "off";
   const unsaved = useUnsavedSettingsGuard();
 
+  const windowRef = useRef<HTMLElement>(null);
+  const narrow = useFactoryNarrowWidth(windowRef);
+
   const closeOverlay = useCallback(() => {
     if (overlay === "policy") {
       unsaved.confirmLeave(() => setOverlay(null));
@@ -471,93 +481,111 @@ export function FactoryWindow() {
   }, []);
 
   return unsaved.provide(
-    <main className="document-window factory-window" aria-label="Factory" data-testid="factory-window">
-      <header className="activity-titlebar">
-        <BrandLockup variant="activity-titlebar" />
-        <div className="activity-titlebar__breadcrumb">
-          <span className="activity-titlebar__eyebrow">Factory</span>
-        </div>
-        <div className="activity-titlebar__spacer" />
-        {registeredProjects.length > 0 ? (
-          <div className="factory-titlebar-status">
-            {anyAutopilotActive && titlebarSnapshot ? (
-              <span className="factory-titlebar-spend" data-testid="factory-titlebar-spend">
-                Today ${titlebarSnapshot.todaySpendUsd.toFixed(2)} of ${titlebarSnapshot.dailySpendCapUsd.toFixed(0)}
-              </span>
-            ) : null}
-            {titlebarSetup ? (
-              <FactorySetupPill
-                progress={titlebarSetup.progress}
-                projectName={titlebarSetup.projectName}
-                onOpen={titlebarSetup.onOpen}
-              />
-            ) : null}
-            <button
-              type="button"
-              className="factory-mode-pill"
-              data-mode={mode}
-              aria-haspopup="dialog"
-              aria-expanded={overlay === "policy"}
-              data-testid="factory-autopilot-pill"
-              onClick={() => openPolicyOverlay()}
-            >
-              <span className="factory-mode-dot" aria-hidden="true" />
-              Autopilot · {MODE_LABELS[mode]}
-            </button>
+    <main
+      ref={windowRef}
+      className="document-window factory-window"
+      aria-label="Factory"
+      data-testid="factory-window"
+      data-narrow={narrow ? "true" : undefined}
+    >
+      <FactoryLayoutProvider narrow={narrow}>
+        <header className="activity-titlebar">
+          <BrandLockup variant="activity-titlebar" />
+          <div className="activity-titlebar__breadcrumb">
+            <span className="activity-titlebar__eyebrow">Factory</span>
           </div>
+          <div className="activity-titlebar__spacer" />
+          {registeredProjects.length > 0 ? (
+            <div className="factory-titlebar-status">
+              {anyAutopilotActive && titlebarSnapshot ? (
+                <span className="factory-titlebar-spend" data-testid="factory-titlebar-spend">
+                  Today ${titlebarSnapshot.todaySpendUsd.toFixed(2)} of ${titlebarSnapshot.dailySpendCapUsd.toFixed(0)}
+                </span>
+              ) : null}
+              {titlebarSetup ? (
+                <FactorySetupPill
+                  progress={titlebarSetup.progress}
+                  projectName={titlebarSetup.projectName}
+                  onOpen={titlebarSetup.onOpen}
+                />
+              ) : null}
+              <button
+                type="button"
+                className="factory-mode-pill"
+                data-mode={mode}
+                aria-haspopup="dialog"
+                aria-expanded={overlay === "policy"}
+                data-testid="factory-autopilot-pill"
+                onClick={() => openPolicyOverlay()}
+              >
+                <span className="factory-mode-dot" aria-hidden="true" />
+                Autopilot · {MODE_LABELS[mode]}
+              </button>
+            </div>
+          ) : null}
+          {directorVoiceApi ? <DirectorVoiceButton api={directorVoiceApi} /> : null}
+        </header>
+
+        {!list || !api?.readFactoryProject || !api.openFactoryThread ? (
+          <p className="factory-initial" role="status">Factory is unavailable in this window.</p>
+        ) : projects?.length ? (
+          <FactoryWorkspace
+            projects={registeredProjects}
+            pickerProjects={projects}
+            read={api.readFactoryProject}
+            readBatch={api.readFactoryProjectsBatch}
+            mergePr={api.mergeFactoryPullRequest}
+            markReadyPr={api.markFactoryPullRequestReady}
+            submit={api.submitThreadReply}
+            autopilot={api.factoryAutopilot}
+            deliveryLoop={api.factoryDeliveryLoop}
+            openThread={api.openFactoryThread}
+            listError={listError}
+            adding={adding}
+            added={added}
+            overlay={overlay}
+            autopilotTargetProjectKey={autopilotTargetProjectKey}
+            setOverlay={setOverlay}
+            closeOverlay={closeOverlay}
+            openPolicyOverlay={openPolicyOverlay}
+            onRefreshProjects={refreshProjects}
+            onMarkProjectTracked={markProjectTracked}
+            onMarkProjectUntracked={markProjectUntracked}
+            onAutopilotSnapshot={(snapshot, anyOn) => {
+              setTitlebarSnapshot(snapshot);
+              setAnyAutopilotActive(anyOn);
+            }}
+            onTitlebarSetupChange={setTitlebarSetup}
+            onFactoryFocusChange={setFactoryFocus}
+            onRegisterCommandRunner={registerBoardCommandRunner}
+          />
+        ) : projects || listError ? (
+          <FirstRun listError={listError} listing={listing} adding={adding} onRetry={refreshProjects} />
+        ) : (
+          <p className="factory-initial" role="status">Loading registered projects…</p>
+        )}
+
+        {unsaved.dialog}
+        {directorVoiceApi ? (
+          <FactoryDirectorVoicePanel
+            api={directorVoiceApi}
+            desktopApi={api ?? undefined}
+            factoryFocus={factoryFocus.factory}
+          />
         ) : null}
-        {directorVoiceApi ? <DirectorVoiceButton api={directorVoiceApi} /> : null}
-      </header>
-
-      {!list || !api?.readFactoryProject || !api.openFactoryThread ? (
-        <p className="factory-initial" role="status">Factory is unavailable in this window.</p>
-      ) : projects?.length ? (
-        <FactoryWorkspace
-          projects={registeredProjects}
-          pickerProjects={projects}
-          read={api.readFactoryProject}
-          readBatch={api.readFactoryProjectsBatch}
-          mergePr={api.mergeFactoryPullRequest}
-          markReadyPr={api.markFactoryPullRequestReady}
-          submit={api.submitThreadReply}
-          autopilot={api.factoryAutopilot}
-          deliveryLoop={api.factoryDeliveryLoop}
-          openThread={api.openFactoryThread}
-          listError={listError}
-          adding={adding}
-          added={added}
-          overlay={overlay}
-          autopilotTargetProjectKey={autopilotTargetProjectKey}
-          setOverlay={setOverlay}
-          closeOverlay={closeOverlay}
-          openPolicyOverlay={openPolicyOverlay}
-          onRefreshProjects={refreshProjects}
-          onMarkProjectTracked={markProjectTracked}
-          onMarkProjectUntracked={markProjectUntracked}
-          onAutopilotSnapshot={(snapshot, anyOn) => {
-            setTitlebarSnapshot(snapshot);
-            setAnyAutopilotActive(anyOn);
-          }}
-          onTitlebarSetupChange={setTitlebarSetup}
-          onFactoryFocusChange={setFactoryFocus}
-          onRegisterCommandRunner={registerBoardCommandRunner}
-        />
-      ) : projects || listError ? (
-        <FirstRun listError={listError} listing={listing} adding={adding} onRetry={refreshProjects} />
-      ) : (
-        <p className="factory-initial" role="status">Loading registered projects…</p>
-      )}
-
-      {unsaved.dialog}
-      {directorVoiceApi ? (
-        <DirectorVoicePanel
-          api={directorVoiceApi}
-          desktopApi={api ?? undefined}
-          factoryFocus={factoryFocus.factory}
-        />
-      ) : null}
+      </FactoryLayoutProvider>
     </main>,
   );
+}
+
+/**
+ * Director voice in the Factory window. Narrow, it docks across the bottom,
+ * above the open sheet's pinned action bar, so it never covers the action.
+ */
+function FactoryDirectorVoicePanel(props: Omit<Parameters<typeof DirectorVoicePanel>[0], "dock">) {
+  const narrow = useFactoryNarrow();
+  const actionBarInset = useFactoryActionBarInset();
+  return <DirectorVoicePanel {...props} dock={narrow ? { bottomInset: actionBarInset ?? 0 } : undefined} />;
 }
 
 function useAddProject(onAdded: (key: string) => void): AddProjectState | undefined {
@@ -705,6 +733,11 @@ function FactoryWorkspace(props: {
   const [selectedProblemKey, setSelectedProblemKey] = useState<string | undefined>(undefined);
   const [lastViewedProblem, setLastViewedProblem] = useState<FactoryProblem | undefined>(undefined);
   const [selectedSetupStep, setSelectedSetupStep] = useState<FactorySetupStepId | undefined>(undefined);
+  // At 760px or less the Queue and the selected item take turns in one
+  // column. Until the operator picks a side it opens on the Queue, or on the
+  // setup step Factory surfaces while the Queue is empty.
+  const narrow = useFactoryNarrow();
+  const [narrowPane, setNarrowPane] = useState<"list" | "detail" | undefined>(undefined);
   const receiptMetaByIdRef = useRef<Map<string, {
     projectKey: string;
     threadRef?: string;
@@ -2807,6 +2840,7 @@ function FactoryWorkspace(props: {
     setSelectedProblemKey(undefined);
     setSelectedSetupStep(undefined);
     setSelectedQueueId(id);
+    setNarrowPane("detail");
     setFeedbackOpen(false);
     // Lock rail ordering on first interaction so refreshes never shift items above selection.
     setPinnedRailOrder((prev) => prev ?? partition.railOrder.map((item) => item.id));
@@ -2814,6 +2848,26 @@ function FactoryWorkspace(props: {
       requestAnimationFrame(() => titleRef.current?.focus({ preventScroll: true }));
     }
   }, [activeQueueItem, clearArmed, partition.railOrder]);
+
+  // Choosing a receipt, problem, or setup step in the Queue opens it.
+  const lastRailSelectionRef = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    const selection = selectedReceiptId !== undefined
+      ? `receipt:${selectedReceiptId}`
+      : selectedProblemKey !== undefined
+        ? `problem:${selectedProblemKey}`
+        : selectedSetupStep !== undefined ? `setup:${selectedSetupStep}` : undefined;
+    if (selection !== undefined && selection !== lastRailSelectionRef.current) setNarrowPane("detail");
+    lastRailSelectionRef.current = selection;
+  }, [selectedProblemKey, selectedReceiptId, selectedSetupStep]);
+
+  const showNarrowQueue = useCallback(() => {
+    // Leaving a receipt, problem, or setup step lets choosing it again reopen it.
+    setSelectedReceiptId(undefined);
+    setSelectedProblemKey(undefined);
+    setSelectedSetupStep(undefined);
+    setNarrowPane("list");
+  }, []);
 
   const stepQueue = useCallback((delta: 1 | -1) => {
     const order = visibleRailOrder;
@@ -2836,6 +2890,56 @@ function FactoryWorkspace(props: {
       rowEl.scrollIntoView?.({ block: "nearest" });
     }
   }, [activeQueueItem, clearArmed, visibleRailOrder]);
+
+  // The narrow detail steps through the Queue without the hidden rail taking focus.
+  const stepNarrowDetail = useCallback((delta: 1 | -1) => {
+    const order = visibleRailOrder;
+    const currentIndex = activeQueueItem ? order.findIndex((item) => item.id === activeQueueItem.id) : -1;
+    const nextItem = order[Math.max(0, Math.min(order.length - 1, currentIndex + delta))];
+    if (nextItem && nextItem.id !== activeQueueItem?.id) handleSelectQueueItem(nextItem.id, true);
+  }, [activeQueueItem, handleSelectQueueItem, visibleRailOrder]);
+
+  // With nothing selected the detail is only a placeholder, so the Queue
+  // (and its first-use and setup rows) keeps the narrow column.
+  const narrowHasDetail = Boolean(
+    activeSelectedReceipt
+    || activeSelectedProblem
+    || activeSetupStepPane
+    || activeQueueItem
+    || (receiptHoldsQueueDrawer && acceptedActionReceipt),
+  );
+  const effectiveNarrowPane = !narrowHasDetail
+    ? "list"
+    : narrowPane ?? (queueIsEmpty && activeSetupStepPane !== undefined ? "detail" : "list");
+
+  // At ≤760px the Queue and the detail take turns in one column, and the
+  // hidden side is display:none, so it cannot keep focus. Opening a detail
+  // from the Queue focuses the detail; going back returns focus to the Queue
+  // control that opened it, or to the selected row.
+  const splitRef = useRef<HTMLDivElement>(null);
+  const detailPaneRef = useRef<HTMLElement>(null);
+  const railFocusRef = useRef<HTMLElement | null>(null);
+  const shownNarrowPane = narrow && homeView === "queue" ? effectiveNarrowPane : undefined;
+  const prevShownNarrowPaneRef = useRef(shownNarrowPane);
+  useLayoutEffect(() => {
+    const previous = prevShownNarrowPaneRef.current;
+    prevShownNarrowPaneRef.current = shownNarrowPane;
+    const split = splitRef.current;
+    if (!split || shownNarrowPane === undefined || previous === shownNarrowPane) return;
+    const rail = split.querySelector<HTMLElement>("[data-testid='factory-queue-rail']");
+    const active = document.activeElement;
+    const focusLost = !active || active === document.body;
+    if (shownNarrowPane === "detail") {
+      if (!focusLost && !(rail && rail.contains(active))) return;
+      (detailPaneRef.current ?? titleRef.current)?.focus({ preventScroll: true });
+      return;
+    }
+    if (!focusLost && !(split.contains(active) && !(rail && rail.contains(active)))) return;
+    const origin = railFocusRef.current;
+    const selectedRow = activeQueueItem ? rowRefs.current[activeQueueItem.id] : undefined;
+    const target = origin?.isConnected && rail?.contains(origin) ? origin : selectedRow;
+    target?.focus({ preventScroll: true });
+  }, [activeQueueItem, shownNarrowPane]);
 
   const handleSelectScope = useCallback((nextScope: "all" | string) => {
     const picked = props.pickerProjects.find((p) => p.key === nextScope);
@@ -3098,6 +3202,8 @@ function FactoryWorkspace(props: {
 
   const handleSelectHomeView = useCallback((nextView: FactoryHomeView) => {
     if (nextView !== "queue") setShowQuiet(false);
+    // Choosing Queue, even from inside a narrow decision, shows the Queue.
+    else setNarrowPane("list");
     homeViewRef.current = nextView;
     setHomeView(nextView);
     writeFactoryViewPreferences({ homeView: nextView });
@@ -4079,7 +4185,16 @@ function FactoryWorkspace(props: {
 
         <div className="factory-v3-body">
           {homeView === "queue" ? (
-            <div className="factory-split">
+            <div
+              ref={splitRef}
+              className="factory-split"
+              data-narrow-pane={narrow ? effectiveNarrowPane : undefined}
+              onFocus={(event) => {
+                // The Queue control the operator last stood on, to return to.
+                const target = event.target as HTMLElement;
+                if (target.closest("[data-testid='factory-queue-rail']")) railFocusRef.current = target;
+              }}
+            >
               <FactoryQueueRail
                 partition={partition}
                 showRepo={hasMultipleVisibleRepos}
@@ -4188,8 +4303,18 @@ function FactoryWorkspace(props: {
                   : undefined}
                 onRetryLocalItems={() => setLocalRefreshNonce((n) => n + 1)}
               />
+              {narrow && effectiveNarrowPane === "detail" ? (
+                <FactoryNarrowDetailBar
+                  queueCount={visibleRailOrder.length}
+                  position={activeQueueItem && !activeSelectedReceipt && !activeSelectedProblem && !activeSetupStepPane
+                    ? visibleRailOrder.findIndex((item) => item.id === activeQueueItem.id)
+                    : -1}
+                  onBack={showNarrowQueue}
+                  onStep={stepNarrowDetail}
+                />
+              ) : null}
               {activeSelectedReceipt ? (
-                <section className="factory-drawer" aria-label="Action progress">
+                <section ref={detailPaneRef} className="factory-drawer" aria-label="Action progress" tabIndex={-1}>
                   <div className="factory-drawer-v3__scroll">
                     <div className="factory-setup-step">
                       <header className="factory-setup-step__head">
@@ -4234,7 +4359,7 @@ function FactoryWorkspace(props: {
                   </div>
                 </section>
               ) : activeSelectedProblem ? (
-                <section className="factory-drawer" aria-label="Problem details">
+                <section ref={detailPaneRef} className="factory-drawer" aria-label="Problem details" tabIndex={-1}>
                   <div className="factory-drawer-v3__scroll">
                     <FactoryProblemDetail
                       problem={activeSelectedProblem}
@@ -4310,7 +4435,7 @@ function FactoryWorkspace(props: {
                   </div>
                 </section>
               ) : activeSetupStepPane && primaryProject && guided.setupReceipt && guided.setupPlan ? (
-                <section className="factory-drawer" aria-label="Factory setup">
+                <section ref={detailPaneRef} className="factory-drawer" aria-label="Factory setup" tabIndex={-1}>
                   <div className="factory-drawer-v3__scroll">
                     <FactorySetupStepPane
                       key={primaryProject.key}
@@ -4864,7 +4989,21 @@ function FactoryWorkspace(props: {
             titleId="factory-brief-title"
             testId="factory-brief"
             onClose={props.closeOverlay}
-            footer={<span>Lands in Board → Draft / Building</span>}
+            footer={(
+              <span>
+                Lands in{" "}
+                <button
+                  type="button"
+                  className="factory-link-btn"
+                  onClick={() => {
+                    props.closeOverlay();
+                    handleSelectHomeView("board");
+                  }}
+                >
+                  Board → Draft / Building
+                </button>
+              </span>
+            )}
           >
             <FactoryProjectBrief
               project={briefProject}
@@ -4878,6 +5017,10 @@ function FactoryWorkspace(props: {
               onOpenDecisions={() => {
                 props.closeOverlay();
                 handleSelectHomeView("backlog");
+              }}
+              onOpenBoard={() => {
+                props.closeOverlay();
+                handleSelectHomeView("board");
               }}
             />
           </FactorySlideover>

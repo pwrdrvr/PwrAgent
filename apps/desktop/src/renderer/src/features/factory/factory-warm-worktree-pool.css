@@ -249,6 +249,21 @@
   font-weight: 600;
 }
 
+/* Measure and Purge, behind the foot's actions button. */
+.factory-ap-pool__menu-wrap {
+  position: relative;
+  margin-inline-start: auto;
+}
+
+.factory-ap-pool__menu {
+  min-width: 176px;
+}
+
+.factory-ap-pool__menu button:disabled {
+  color: var(--text-muted);
+  cursor: default;
+}
+
 /* ---- Empty pool (size > 0, nothing warmed yet) */
 
 .factory-ap-pool__empty {
@@ -274,6 +289,32 @@
   color: var(--text-primary);
   font-size: 12.5px;
   font-weight: 650;
+}
+
+/* Every checkout Purge deletes, by slot, before the operator confirms. */
+.factory-ap-pool__confirm-slots {
+  display: grid;
+  gap: 4px;
+  max-height: 168px;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.factory-ap-pool__confirm-slots li {
+  display: grid;
+  min-width: 0;
+}
+
+.factory-ap-pool__confirm-slots .factory-ap-pool__slot-detail {
+  color: var(--text-secondary);
+}
+
+.factory-ap-pool__confirm-slot {
+  color: var(--text-primary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
 }
 
 .factory-ap-pool__confirm-body {

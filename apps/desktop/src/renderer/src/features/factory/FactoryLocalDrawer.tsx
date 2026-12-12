@@ -1,4 +1,4 @@
-import { useMemo, useState, type RefObject } from "react";
+import { useId, useMemo, useRef, useState, type RefObject } from "react";
 import type { FactoryContinuationControlAction } from "@pwragent/shared/factory-continuation";
 import {
   inspectOpenPrNowOverride,
@@ -11,7 +11,9 @@ import {
   type FactoryPromptSnippet,
 } from "@pwragent/shared/factory-workflow";
 import { BranchIcon, CloseIcon, ThreadIcon } from "../../icons";
+import { nextRovingIndex } from "../../lib/roving-index";
 import { formatRelativeTime } from "../navigation/thread-time";
+import { FactoryActionBarHost, FactoryActionBarScope, FactoryActionBarSlot } from "./FactoryActionBar";
 import { FactoryPromptInlinePreview } from "./FactorySkillPromptComposer";
 import { FactoryRepoPill } from "./FactoryQueueView";
 import {
@@ -19,7 +21,22 @@ import {
   resolveFactoryPrePrItemHostLabel,
 } from "./factory-prepr-state";
 
-export function FactoryLocalDrawer(props: {
+/**
+ * At 760px or less the drawer is a full-width sheet: its decision row pins to
+ * an action bar below the scroller (FactoryActionBar).
+ */
+type LocalDrawerTab = "overview" | "log";
+const LOCAL_DRAWER_TABS: readonly LocalDrawerTab[] = ["overview", "log"];
+
+export function FactoryLocalDrawer(props: Parameters<typeof FactoryLocalDrawerSheet>[0]) {
+  return (
+    <FactoryActionBarScope label="Thread actions">
+      <FactoryLocalDrawerSheet {...props} />
+    </FactoryActionBarScope>
+  );
+}
+
+function FactoryLocalDrawerSheet(props: {
   item: FactoryLocalItem;
   showRepo: boolean;
   closable?: boolean;
@@ -69,7 +86,9 @@ export function FactoryLocalDrawer(props: {
     onControlContinuation,
   } = props;
 
-  const [activeTab, setActiveTab] = useState<"overview" | "log">("overview");
+  const [activeTab, setActiveTab] = useState<LocalDrawerTab>("overview");
+  const tabIdPrefix = useId();
+  const tabRefs = useRef<Partial<Record<LocalDrawerTab, HTMLButtonElement | null>>>({});
   const [commitDialogOpen, setCommitDialogOpen] = useState(false);
   const [commitMessage, setCommitMessage] = useState("");
   const [confirmOpenPrNow, setConfirmOpenPrNow] = useState(false);
@@ -498,70 +517,72 @@ export function FactoryLocalDrawer(props: {
             </p>
             {item.localLandingWarning && <p className="factory-field__help" role="status">{item.localLandingWarning}</p>}
           </div>}
-          <div className="factory-decision-card__actions">
-            <button
-              type="button"
-              className="button button--primary"
-              disabled={busy || (isLanding && (!landingHead || !landingBase || totalDirty > 0 || nextStep.status !== "current"))}
-              onClick={primaryAction.onClick}
-            >
-              {primaryAction.label}
-            </button>
-
-            {nextStep?.step.kind === "commit" && (!localOnly || item.git.localDeliveryBranchReady !== false) && totalDirty > 0 && !item.agentRunning ? (
+          <FactoryActionBarSlot>
+            <div className="factory-decision-card__actions">
               <button
                 type="button"
-                className="button button--secondary"
-                disabled={busy}
-                onClick={() => setCommitDialogOpen((open) => !open)}
+                className="button button--primary"
+                disabled={busy || (isLanding && (!landingHead || !landingBase || totalDirty > 0 || nextStep.status !== "current"))}
+                onClick={primaryAction.onClick}
               >
-                Commit…
+                {primaryAction.label}
               </button>
-            ) : null}
 
-            {!localOnly && nextStep?.step.kind === "prompt" && !item.agentRunning ? (
-              <button
-                type="button"
-                className="button button--secondary"
-                disabled={busy}
-                onClick={() => onAdvanceStep({ stepId: nextStep.step.id, override: "skip" })}
-              >
-                Skip step
-              </button>
-            ) : null}
+              {nextStep?.step.kind === "commit" && (!localOnly || item.git.localDeliveryBranchReady !== false) && totalDirty > 0 && !item.agentRunning ? (
+                <button
+                  type="button"
+                  className="button button--secondary"
+                  disabled={busy}
+                  onClick={() => setCommitDialogOpen((open) => !open)}
+                >
+                  Commit…
+                </button>
+              ) : null}
 
-            {!localOnly && nextStep?.step.kind === "review" && nextStep.status === "blocked" ? (
-              <button
-                type="button"
-                className="button button--secondary"
-                disabled={busy}
-                onClick={() => onAdvanceStep({ stepId: nextStep.step.id, override: "continue_without_fixing" })}
-              >
-                Continue without fixing
-              </button>
-            ) : null}
+              {!localOnly && nextStep?.step.kind === "prompt" && !item.agentRunning ? (
+                <button
+                  type="button"
+                  className="button button--secondary"
+                  disabled={busy}
+                  onClick={() => onAdvanceStep({ stepId: nextStep.step.id, override: "skip" })}
+                >
+                  Skip step
+                </button>
+              ) : null}
 
-            {nextStep?.step.kind === "rebase" && (item.git.rebaseInProgress || item.git.conflictedFiles && item.git.conflictedFiles.length > 0) ? (
-              <button
-                type="button"
-                className="button button--secondary"
-                disabled={busy}
-                onClick={() => onAdvanceStep({ stepId: nextStep.step.id, override: "abort_rebase" })}
-              >
-                Abort rebase
-              </button>
-            ) : null}
+              {!localOnly && nextStep?.step.kind === "review" && nextStep.status === "blocked" ? (
+                <button
+                  type="button"
+                  className="button button--secondary"
+                  disabled={busy}
+                  onClick={() => onAdvanceStep({ stepId: nextStep.step.id, override: "continue_without_fixing" })}
+                >
+                  Continue without fixing
+                </button>
+              ) : null}
 
-            {primaryAction.label !== "Open thread" ? (
-              <button
-                type="button"
-                className="button button--ghost"
-                onClick={() => onOpenThread(item.threadRef)}
-              >
-                <ThreadIcon size={13} /> Open thread
-              </button>
-            ) : null}
-          </div>
+              {nextStep?.step.kind === "rebase" && (item.git.rebaseInProgress || item.git.conflictedFiles && item.git.conflictedFiles.length > 0) ? (
+                <button
+                  type="button"
+                  className="button button--secondary"
+                  disabled={busy}
+                  onClick={() => onAdvanceStep({ stepId: nextStep.step.id, override: "abort_rebase" })}
+                >
+                  Abort rebase
+                </button>
+              ) : null}
+
+              {primaryAction.label !== "Open thread" ? (
+                <button
+                  type="button"
+                  className="button button--ghost"
+                  onClick={() => onOpenThread(item.threadRef)}
+                >
+                  <ThreadIcon size={13} /> Open thread
+                </button>
+              ) : null}
+            </div>
+          </FactoryActionBarSlot>
 
           {commitDialogOpen && (!localOnly || item.git.localDeliveryBranchReady !== false) ? (
             <div className="factory-local-commit-box">
@@ -693,53 +714,76 @@ export function FactoryLocalDrawer(props: {
           </div>
         </section>
 
-        <div className="factory-drawer-tabs" role="tablist" aria-label={ownerCopy.tabsAriaLabel}>
+        <div
+          className="factory-drawer-tabs"
+          role="tablist"
+          aria-label={ownerCopy.tabsAriaLabel}
+          onKeyDown={(event) => {
+            const next = nextRovingIndex(LOCAL_DRAWER_TABS.indexOf(activeTab), LOCAL_DRAWER_TABS.length, event.key);
+            const tab = next === undefined ? undefined : LOCAL_DRAWER_TABS[next];
+            if (!tab) return;
+            event.preventDefault();
+            setActiveTab(tab);
+            tabRefs.current[tab]?.focus();
+          }}
+        >
           <button
+            ref={(element) => { tabRefs.current.overview = element; }}
+            id={`${tabIdPrefix}-tab-overview`}
             type="button"
             role="tab"
             aria-selected={activeTab === "overview"}
+            aria-controls={`${tabIdPrefix}-panel`}
+            tabIndex={activeTab === "overview" ? 0 : -1}
             onClick={() => setActiveTab("overview")}
           >
             Overview
           </button>
           <button
+            ref={(element) => { tabRefs.current.log = element; }}
+            id={`${tabIdPrefix}-tab-log`}
             type="button"
             role="tab"
             aria-selected={activeTab === "log"}
+            aria-controls={`${tabIdPrefix}-panel`}
+            tabIndex={activeTab === "log" ? 0 : -1}
             onClick={() => setActiveTab("log")}
           >
             Workflow log ({item.run?.log?.length ?? 0})
           </button>
         </div>
 
-        {activeTab === "overview" ? (
-          <div className="factory-local-overview">
-            <div className="factory-ap-field__label">{ownerCopy.overviewHeading}</div>
-            <ul className="factory-local-overview__list">
-              <li>Branch: <code>{branchLabel}</code> targeting <code>{item.baseBranch}</code></li>
-              <li>Working tree: {workingTreeTile.value}</li>
-              <li>Commits: ↑{ahead} ahead · ↓{behind} behind {item.baseBranch}</li>
-              <li>Workflow: {item.workflowName} ({localOnly ? "Local delivery" : item.prMode === "late" ? "PR late" : "PR early"})</li>
-            </ul>
-          </div>
-        ) : (
-          <div className="factory-local-log">
-            {item.run?.log && item.run.log.length > 0 ? (
-              <ul className="factory-local-log__list">
-                {[...item.run.log].reverse().map((entry, idx) => (
-                  <li key={`${entry.at}-${idx}`} className="factory-local-log__entry">
-                    <span className="factory-mono">{entry.stepLabel}</span>
-                    <span>{entry.event}{entry.badge ? ` · ✓ ${entry.badge}` : ""}{entry.detail ? ` · ${entry.detail}` : ""}</span>
-                    {entry.headOid ? <span className="factory-mono">{entry.headOid.slice(0, 7)}</span> : null}
-                  </li>
-                ))}
+        <div id={`${tabIdPrefix}-panel`} role="tabpanel" aria-labelledby={`${tabIdPrefix}-tab-${activeTab}`}>
+          {activeTab === "overview" ? (
+            <div className="factory-local-overview">
+              <div className="factory-ap-field__label">{ownerCopy.overviewHeading}</div>
+              <ul className="factory-local-overview__list">
+                <li>Branch: <code>{branchLabel}</code> targeting <code>{item.baseBranch}</code></li>
+                <li>Working tree: {workingTreeTile.value}</li>
+                <li>Commits: ↑{ahead} ahead · ↓{behind} behind {item.baseBranch}</li>
+                <li>Workflow: {item.workflowName} ({localOnly ? "Local delivery" : item.prMode === "late" ? "PR late" : "PR early"})</li>
               </ul>
-            ) : (
-              <p className="factory-ap-help">No workflow transitions recorded yet for this branch.</p>
-            )}
-          </div>
-        )}
+            </div>
+          ) : (
+            <div className="factory-local-log">
+              {item.run?.log && item.run.log.length > 0 ? (
+                <ul className="factory-local-log__list">
+                  {[...item.run.log].reverse().map((entry, idx) => (
+                    <li key={`${entry.at}-${idx}`} className="factory-local-log__entry">
+                      <span className="factory-mono">{entry.stepLabel}</span>
+                      <span>{entry.event}{entry.badge ? ` · ✓ ${entry.badge}` : ""}{entry.detail ? ` · ${entry.detail}` : ""}</span>
+                      {entry.headOid ? <span className="factory-mono">{entry.headOid.slice(0, 7)}</span> : null}
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="factory-ap-help">No workflow transitions recorded yet for this branch.</p>
+              )}
+            </div>
+          )}
+        </div>
       </div>
+      <FactoryActionBarHost />
     </aside>
   );
 }

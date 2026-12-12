@@ -129,6 +129,34 @@ describe("FactoryProjectBrief", () => {
     ]);
   });
 
+  // Rule (PWR-549 P2-09): once the brief is delivered there is exactly one
+  // primary next step, Open planning thread; Board and Project to-dos are
+  // links, and View on Board really opens the Board.
+  it("offers one primary next step after delivery and a real Board link", async () => {
+    const { api } = briefApi({ backend: "codex", executionMode: "default", workMode: "local", model: "gpt-5.5" });
+    const onOpenBoard = vi.fn();
+    const { container } = render(
+      <FactoryProjectBrief project={aster} api={api as never} backends={backends}
+        onOpenBoard={onOpenBoard} onOpenDecisions={() => {}} />,
+    );
+    await waitFor(() => expect(modelSettingsPill(PILL)).toBeVisible());
+    fireEvent.change(screen.getByRole("textbox", { name: "What should Aster deliver?" }), {
+      target: { value: "Validate upload checksums while streaming" },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Draft specification" }));
+    });
+    expect(await screen.findByText("Brief delivered to the planning thread.")).toBeVisible();
+
+    const primaries = container.querySelectorAll(".button--primary");
+    expect([...primaries].map((button) => button.textContent)).toEqual(["Open planning thread"]);
+    for (const name of ["View on Board", "View Project to-dos", "Another brief"]) {
+      expect(screen.getByRole("button", { name })).toHaveClass("factory-link-btn");
+    }
+    fireEvent.click(screen.getByRole("button", { name: "View on Board" }));
+    expect(onOpenBoard).toHaveBeenCalledOnce();
+  });
+
   it("switches provider through the launchpad rules and keeps the project's local checkout by default", async () => {
     const { api, materializeDirectoryLaunchpad } = briefApi({
       backend: "codex", executionMode: "default", workMode: "local", model: "gpt-5.5", reasoningEffort: "high",

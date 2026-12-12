@@ -58,6 +58,27 @@
   gap: 8px;
 }
 
+.factory-preparation-confirm {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 10px 0 14px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-panel-elevated);
+}
+
+.factory-preparation-confirm__count {
+  min-width: 0;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+
 .factory-preparation-hint {
   margin-inline-start: 4px;
 }
@@ -89,8 +110,11 @@
   background: var(--accent-soft);
 }
 
-.factory-preparation-item[data-disabled="true"] {
-  opacity: 0.65;
+/* An ineligible PR recedes by its title only. The target and the reason it
+   cannot run stay at full contrast: they are what the operator reads. */
+.factory-preparation-item[data-disabled="true"] .factory-preparation-label {
+  color: var(--text-secondary);
+  font-weight: var(--font-weight-medium);
 }
 
 .factory-preparation-row {
@@ -213,6 +237,11 @@
 
 .sidebar-preparation-dialog .factory-preparation {
   padding: 0;
+}
+
+/* The pinned confirm shares the dialog's surface rather than the drawer's. */
+.sidebar-preparation-dialog .factory-preparation-confirm {
+  background: var(--bg-panel);
 }
 
 .sidebar-preparation-dialog__header {
