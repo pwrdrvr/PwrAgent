@@ -10,7 +10,8 @@ import type {
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { ARCHIVE_SETTLED_AGE_OPTIONS } from "../../navigation/archive-settled";
 import { ArchiveSettledLedger } from "../archive-settled-run";
-import { ArchiveSettledFrame } from "../ArchiveSettledView";
+import { ArchiveSettledFrame, archiveSettledStatus } from "../ArchiveSettledView";
+import { ThreadMaintenanceMinimizedNotice } from "../ThreadMaintenanceMinimizedNotice";
 import { ThreadMaintenanceDialog } from "../ThreadMaintenanceDialog";
 import type { ArchiveSettledController, ArchiveSettledState } from "../useArchiveSettledRun";
 
@@ -31,7 +32,7 @@ function controller(state: ArchiveSettledState): ArchiveSettledController {
   };
 }
 
-function running(finish: boolean): ArchiveSettledState {
+function running(finish: boolean): Extract<ArchiveSettledState, { phase: "running" }> {
   const ledger = new ArchiveSettledLedger(3);
   ledger.archived({ id: "a", source: "codex", title: "Fence archive reconciliation" }, { key: "codex:a", cleanup: [], cleanupPending: true });
   ledger.archived({ id: "b", source: "codex", title: "MCP bearer token stored flag" }, {
@@ -49,15 +50,49 @@ function running(finish: boolean): ArchiveSettledState {
   };
 }
 
-function frame(state: ArchiveSettledState) {
+function frame(state: ArchiveSettledState, compact = true) {
   const onClose = vi.fn();
   const onMinimize = vi.fn();
   const view = render(
-    <ArchiveSettledFrame dialogRef={() => {}} compact controller={controller(state)} directories={[PROJECT]}
+    <ArchiveSettledFrame dialogRef={() => {}} compact={compact} controller={controller(state)} directories={[PROJECT]}
       defaultProject={PROJECT} onClose={onClose} onMinimize={onMinimize} />,
   );
   return { onClose, onMinimize, dialog: within(view.getByRole("dialog")) };
 }
+
+it("makes no age claim when no project has an available tray", () => {
+  const { dialog } = frame({
+    phase: "review", scope: { option: ARCHIVE_SETTLED_AGE_OPTIONS[1]!, directories: [PROJECT] },
+    projects: [], selected: new Set(),
+  }, false);
+  expect(dialog.getByText("No settled threads available to archive.")).toBeInTheDocument();
+  expect(dialog.queryByRole("alert")).toBeNull();
+});
+
+it("lists unconfirmed threads without calling them failed or still in Settled", () => {
+  const ledger = new ArchiveSettledLedger(1);
+  ledger.failed("remote:peer:codex:a", { id: "a", source: "codex", title: "Harbor" }, "Federation peer peer disconnected.");
+  ledger.finishArchiving();
+  const { dialog } = frame({ ...running(true), run: ledger.view() });
+  expect(dialog.queryByRole("alert")).toBeNull();
+  expect(dialog.queryAllByText(/not archived|stayed in Settled/i)).toHaveLength(0);
+  fireEvent.click(dialog.getByRole("button", { name: /Unconfirmed/ }));
+  expect(dialog.getByText("Harbor")).toBeInTheDocument();
+});
+
+it("keeps a minimized run neutral when the archive reply was lost", () => {
+  const ledger = new ArchiveSettledLedger(1);
+  ledger.failed("remote:peer:codex:a", { id: "a", source: "codex", title: "Harbor" }, "Federation peer “Studio” is not connected.");
+  ledger.finishArchiving();
+  const settled = controller({ ...running(true), run: ledger.view() });
+  const view = render(<ThreadMaintenanceMinimizedNotice settled={settled} controller={{
+    session: { id: 1, minimized: true, noticeHidden: false },
+    status: archiveSettledStatus(settled),
+    report: vi.fn(), launch: vi.fn(), expand: vi.fn(), minimize: vi.fn(), restore: vi.fn(), hideNotice: vi.fn(), discard: vi.fn(),
+  }} />);
+  expect(view.container).toHaveTextContent("1 unconfirmed");
+  expect(view.container.querySelector(".app-notice-toast__dot")).toHaveClass("status-dot--neutral");
+});
 
 it("does not claim an ineligible age match is too young or running", () => {
   const { dialog } = frame({

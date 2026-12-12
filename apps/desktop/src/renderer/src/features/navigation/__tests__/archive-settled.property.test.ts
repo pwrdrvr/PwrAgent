@@ -245,7 +245,7 @@ describe("discoverArchiveSettledPlan (paged discovery)", () => {
   // The viewer may still list a child after its owner disconnects. A tray is
   // indivisible, but its failure must not veto unrelated settled roots.
   const peerId = "pwr_00000000-0000-4000-8000-000000000001";
-  type Owner = "connected" | "offline" | "lost" | "denied" | "busy" | "rootQueued" | "missing" | "broken";
+  type Owner = "connected" | "offline" | "lost" | "gateway" | "wrappedGateway" | "otherGateway" | "denied" | "busy" | "rootQueued" | "missing" | "broken";
   async function replay(owners: Owner[]) {
     const root = (id: string, index: number) => makeThread(id, {
       linkedDirectories: LINKED, settledAt: NOW - (30 - index) * DAY_MS,
@@ -268,6 +268,10 @@ describe("discoverArchiveSettledPlan (paged discovery)", () => {
         ? owners[children.findIndex((child) => child.id === query.roots[0]?.threadId)] : undefined;
       if (owner === "offline") throw new Error(`Federation peer ${peerId} is not connected.`);
       if (owner === "lost") throw new Error(`Error invoking remote method 'navigation:get-query-page': FederationPeerUnavailableError: Federation peer ${peerId} disconnected.`);
+      const gateway = "target_unavailable: Target federation peer is not connected.";
+      if (owner === "gateway") throw new Error(gateway);
+      if (owner === "wrappedGateway") throw new Error(`Error invoking remote method 'navigation:get-query-page': Error: ${gateway}`);
+      if (owner === "otherGateway") throw new Error("target_unavailable: Unknown target.");
       if (owner === "broken") throw new Error(`Invalid page quoting Federation peer ${peerId} is not connected.`);
       const threads = request.inventory === "viewer" ? [...local, ...children]
         : !remote ? local : owner === "missing" ? [] : children;
@@ -307,6 +311,11 @@ describe("discoverArchiveSettledPlan (paged discovery)", () => {
   it("honors a new queue on the owner root after directory discovery", () => replay(["rootQueued"]));
   it("silently omits a disconnected tray and keeps the rest of the project", () => replay(["offline"]));
   it("keeps independent roots when an owner disconnects during group discovery", () => replay(["lost"]));
+  it("keeps independent trays after a gateway loses the target", () => replay(["gateway", "connected"]));
+  it("recognizes a relayed disconnect across Electron IPC", () => replay(["wrappedGateway"]));
+  it("preserves unrelated gateway errors", async () => {
+    await expect(replay(["otherGateway"])).rejects.toThrow("Unknown target");
+  });
   it("leaves a tray without turn control in Settled", () => replay(["denied"]));
   it("never archives a parent with a missing owner row for its child", () => replay(["missing"]));
   it("preserves unexpected errors quoting an offline message", async () => {
@@ -314,7 +323,7 @@ describe("discoverArchiveSettledPlan (paged discovery)", () => {
   });
   it("only offers complete controllable idle trays across changing owner responses", async () => {
     await fc.assert(fc.asyncProperty(fc.array(
-      fc.constantFrom<Owner>("connected", "offline", "lost", "denied", "busy", "rootQueued", "missing"),
+      fc.constantFrom<Owner>("connected", "offline", "lost", "gateway", "wrappedGateway", "denied", "busy", "rootQueued", "missing"),
       { minLength: 1, maxLength: 6, size: "max" },
     ), replay), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
   });

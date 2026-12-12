@@ -18,6 +18,7 @@ import {
 import type { ArchiveSettledDirectory } from "../navigation/ArchiveSettledDialog";
 import { formatRelativeTime } from "../navigation/thread-time";
 import {
+  ARCHIVE_OUTCOME_LABELS,
   archiveSettledRunText,
   groupOutcomes,
   outcomeAsMaintenanceItem,
@@ -75,10 +76,12 @@ export function archiveSettledStatus(controller: ArchiveSettledController): Thre
       const totals = selectedTotals(state.projects, state.selected);
       return { phase: "threads", detail: `${totals.threads} found`, settled: true };
     }
-    case "running":
-      return state.run.finished
-        ? { phase: "finished", detail: `${state.run.archived} archived`, settled: true }
-        : { phase: "running", detail: `${state.run.archived} / ${state.run.total}`, settled: true };
+    case "running": {
+      const { archived, total, finished, unconfirmed } = state.run;
+      if (!finished) return { phase: "running", detail: `${archived} / ${total}`, settled: true };
+      const detail = unconfirmed ? `${archived} confirmed · ${unconfirmed} unconfirmed` : `${archived} archived`;
+      return { phase: "finished", detail, settled: true };
+    }
   }
 }
 
@@ -86,13 +89,18 @@ export function archiveSettledStatus(controller: ArchiveSettledController): Thre
 export function archiveSettledCounts(run: ArchiveSettledRunView): { status: string; message: string } {
   const kept = run.kept;
   const parts = [
-    run.archivingDone ? `${run.cleaned.toLocaleString()} of ${run.archived.toLocaleString()} cleaned up` : `${run.cleaned.toLocaleString()} cleaned up`,
+    ...(!run.archivingDone ? [`${run.cleaned.toLocaleString()} cleaned up`]
+      : run.archived ? [`${run.cleaned.toLocaleString()} of ${run.archived.toLocaleString()} cleaned up`] : []),
     ...(kept ? [`${kept} kept`] : []),
     ...(run.unreported ? [`${plural(run.unreported, "cleanup result")} not received`] : []),
+    ...(run.unconfirmed ? [`${run.unconfirmed} unconfirmed`] : []),
     ...(run.failed ? [`${run.failed} not archived`] : []),
     ...(run.notArchived ? [`${run.notArchived} stayed in Settled`] : []),
   ];
-  return { status: `${run.archived.toLocaleString()} of ${run.total.toLocaleString()} archived`, message: parts.join(" · ") };
+  const status = run.unconfirmed
+    ? `${run.archived.toLocaleString()} of ${run.total.toLocaleString()} confirmed`
+    : `${run.archived.toLocaleString()} of ${run.total.toLocaleString()} archived`;
+  return { status, message: parts.join(" · ") };
 }
 
 export type ArchiveSettledViewParts = {
@@ -244,7 +252,7 @@ export function useArchiveSettledView(props: {
           {one || compact ? (
             <SingleProjectReview project={one ?? projects[0]} scope={scope} />
           ) : projects.length === 0 ? (
-            <p className="thread-maintenance__lead">{`No project has settled threads ${scope.option.minAgeMs !== undefined ? scope.option.label : "to archive"}.`}</p>
+            <p className="thread-maintenance__lead">No settled threads available to archive.</p>
           ) : (
             projects.map((project) => (
               <ProjectGroup key={project.directory.key} project={project} checked={selected.has(project.directory.key)}
@@ -275,24 +283,26 @@ export function useArchiveSettledView(props: {
 
   const { run, scope } = state;
   const counts = archiveSettledCounts(run);
-  const archivePercent = run.total ? Math.round(((run.archived + run.failed) / run.total) * 100) : 100;
+  const archivePercent = run.total ? Math.round((run.processed / run.total) * 100) : 100;
   const cleanupPercent = run.archived ? Math.round(((run.cleaned + run.unreported) / run.archived) * 100) : run.archivingDone ? 100 : 0;
   const rows = props.cleanup && !run.finished
     ? archiveCleanupSlotRows(props.cleanup.progress, { slots: props.cleanup.slots })
     : [undefined, undefined, undefined, undefined];
   const archiving = !run.archivingDone;
+  const archiveCount = run.unconfirmed ? run.processed : run.archived;
+  const archiveLabel = run.unconfirmed ? "Processed" : "Archived";
   return {
     title: run.finished
-      ? `Archived ${plural(run.archived, "settled thread")}`
+      ? run.unconfirmed ? `${plural(run.archived, "archive")} confirmed` : `Archived ${plural(run.archived, "settled thread")}`
       : archiving ? "Archiving settled threads" : "Cleaning up archived worktrees",
     subtitle: `${scopeLabel(scope)} · ${ageText(scope.option.id)}`,
     chip: `${run.archived.toLocaleString()} / ${run.total.toLocaleString()}`,
     body: (
       <div className="archive-settled__run">
         <div className="archive-settled__progress">
-          <span className="archive-settled__progress-name">Archive</span>
-          <span className="archive-settled__progress-count">{`${run.archived.toLocaleString()} of ${run.total.toLocaleString()}`}</span>
-          <span aria-label={`Archived ${run.archived} of ${run.total}`} aria-valuemax={100} aria-valuemin={0} aria-valuenow={archivePercent}
+          <span className="archive-settled__progress-name">{run.unconfirmed ? "Processed" : "Archive"}</span>
+          <span className="archive-settled__progress-count">{`${archiveCount.toLocaleString()} of ${run.total.toLocaleString()}`}</span>
+          <span aria-label={`${archiveLabel} ${archiveCount} of ${run.total}`} aria-valuemax={100} aria-valuemin={0} aria-valuenow={archivePercent}
             className="progress-strip__track archive-settled__track" role="progressbar"><i style={{ width: `${archivePercent}%` }} /></span>
           {run.stopRequested && archiving ? <span className="archive-settled__progress-note">Stopping after the thread in progress…</span> : null}
         </div>
@@ -541,7 +551,7 @@ function useArchiveSettledUnlock(
   return { available: Boolean(remove) && Boolean(run?.finished), isPending, itemFor, start };
 }
 
-/** Kept and failed threads, grouped by reason, closed until opened. A count
+/** Archive outcomes, grouped by reason, closed until opened. A count
  * goes up as results arrive; nothing else moves. */
 function Outcomes(props: {
   run: ArchiveSettledRunView;
@@ -549,7 +559,11 @@ function Outcomes(props: {
   unlock?: ArchiveSettledUnlock;
 }) {
   const errorText = useFederationErrorText();
-  const groups = [...groupOutcomes(props.run, "failed"), ...groupOutcomes(props.run, "kept")];
+  const groups = [
+    ...groupOutcomes(props.run, "failed"),
+    ...groupOutcomes(props.run, "unconfirmed"),
+    ...groupOutcomes(props.run, "kept"),
+  ];
   const [open, setOpen] = useState<ReadonlySet<string>>(new Set());
   if (!groups.length && !props.run.notArchived && !props.run.otherGroups.groups) return null;
   return (
@@ -567,7 +581,7 @@ function Outcomes(props: {
               })}>
               <span aria-hidden="true" className={`archive-settled__caret${isOpen ? " is-open" : ""}`} />
               <span aria-hidden="true" className={`archive-settled__dot is-${group.kind}`} />
-              <b>{group.kind === "kept" ? "Worktree kept" : "Not archived"}</b>
+              <b>{ARCHIVE_OUTCOME_LABELS[group.kind]}</b>
               <span className="archive-settled__outcome-reason" title={errorText(group.reason)}>{errorText(group.reason)}</span>
               <span className="archive-settled__outcome-count">{group.count}</span>
             </button>
@@ -624,10 +638,8 @@ function OutcomeRow(props: {
 }) {
   const errorText = useFederationErrorText();
   const { item, onOpenThread, unlock } = props;
-  const { current, resolved } = unlock
-    ? unlock.itemFor(item)
-    : { current: outcomeAsMaintenanceItem(item), resolved: undefined };
-  const unlockable = unlock?.available && offersUnlockAndRemove(current) ? current : undefined;
+  const { current, resolved } = item.kind === "kept" && unlock ? unlock.itemFor(item) : {};
+  const unlockable = current && unlock?.available && offersUnlockAndRemove(current) ? current : undefined;
   const unlocking = unlockable ? unlock!.isPending(item.order) : false;
   const showPath = Boolean(item.worktreePath && (item.locked || resolved));
   return (

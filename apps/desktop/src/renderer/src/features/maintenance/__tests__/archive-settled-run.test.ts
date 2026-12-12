@@ -16,26 +16,44 @@ import { itemAfterUnlockAndRemove, offersUnlockAndRemove } from "../thread-maint
 
 const KEPT = { removedWorktree: false, deletedBranch: false, worktreePath: "/contrived/kept", skippedReason: "Uncommitted changes over the snapshot limit." };
 
-type Plan = { key: string; archived: boolean; pending: boolean; kept: boolean };
+type Plan = { key: string; archived: boolean; lostReply: boolean; pending: boolean; kept: boolean };
 
 /** Every report a thread can send, each possibly twice, in any order; a
  * pending completion may land before the reply that announces it. */
 const plans = fc.uniqueArray(fc.nat({ max: 40 }), { minLength: 1, maxLength: 20 }).chain((ids) =>
   fc.tuple(...ids.map((id) => fc.record({
-    key: fc.constant(`codex:t${id}`), archived: fc.boolean(), pending: fc.boolean(), kept: fc.boolean(),
+    key: fc.constant(`codex:t${id}`), archived: fc.boolean(), lostReply: fc.boolean(), pending: fc.boolean(), kept: fc.boolean(),
   }))));
 
 describe("ArchiveSettledLedger", () => {
-  it("counts a peer lost after confirmation as staying, without a failure group", () => {
-    const ledger = new ArchiveSettledLedger(1);
-    ledger.failed("remote:peer:codex:a", { id: "a", source: "codex", title: "A" }, "Federation peer peer disconnected.");
+  it("retains an unconfirmed archive when the owner commits before the connection drops", () => {
+    const ledger = new ArchiveSettledLedger(2);
+    const thread = { id: "a", source: "codex" as const, title: "Harbor" };
+    const key = "remote:peer:codex:a";
+    // The owner archived the child, but its reply was lost. The parent was never sent.
+    ledger.failed(key, thread, "Federation peer “Studio” is not connected.");
     ledger.finishArchiving();
-    expect(ledger.view()).toMatchObject({ failed: 0, notArchived: 1, groups: [] });
+    const view = ledger.view();
+    expect(view).toMatchObject({ archived: 0, failed: 0, unconfirmed: 1, notArchived: 1, finished: true });
+    expect(allOutcomes(view)).toMatchObject([{ key, threadId: "a", title: "Harbor", kind: "unconfirmed", reason: expect.any(String) }]);
+    const text = archiveSettledRunText(view, "Project");
+    expect(text).toContain("1 stayed in Settled");
+    expect(text).toContain("1 unconfirmed");
+    expect(text).toContain("Harbor");
+    expect(text).toContain("codex:a");
+  });
+
+  it("counts a gateway refusal before forwarding as skipped", () => {
+    const ledger = new ArchiveSettledLedger(1);
+    ledger.failed("remote:peer:codex:a", { id: "a", source: "codex", title: "A" },
+      "target_unavailable: Target federation peer is not connected.");
+    ledger.finishArchiving();
+    expect(ledger.view()).toMatchObject({ failed: 0, unconfirmed: 0, notArchived: 1, groups: [] });
   });
 
   it("counts each thread once however its reports interleave or repeat", () => {
     fc.assert(fc.property(plans.chain((threads) => {
-      const events = threads.flatMap((plan): { plan: Plan; kind: "reply" | "completion" | "failure" }[] => plan.archived
+      const events = threads.flatMap((plan): { plan: Plan; kind: "reply" | "completion" | "failure" }[] => plan.archived && !plan.lostReply
         ? [{ plan, kind: "reply" }, ...(plan.pending ? [{ plan, kind: "completion" as const }] : [])]
         : [{ plan, kind: "failure" }]);
       return fc.tuple(fc.constant(threads), fc.shuffledSubarray([...events, ...events], { minLength: events.length * 2 }));
@@ -46,13 +64,18 @@ describe("ArchiveSettledLedger", () => {
         const cleanup = plan.kept ? [KEPT] : [];
         if (kind === "reply") ledger.archived(thread, { key: plan.key, cleanup: plan.pending ? [] : cleanup, cleanupPending: plan.pending });
         else if (kind === "completion") ledger.cleanupCompleted(plan.key, { cleanup });
-        else ledger.failed(plan.key, thread, "Provider refused the archive.");
+        else ledger.failed(plan.key, thread, plan.lostReply ? "Federation peer peer disconnected." : "Provider refused the archive.");
       }
       ledger.finishArchiving();
       const view = ledger.view();
-      const archived = threads.filter((plan) => plan.archived);
+      const archived = threads.filter((plan) => plan.archived && !plan.lostReply);
+      const unknown = threads.filter((plan) => plan.lostReply);
+      expect(view.processed).toBe(threads.length);
+      expect(view.unconfirmed).toBe(unknown.length);
+      expect(allOutcomes(view).filter((item) => item.kind === "unconfirmed").map((item) => item.key).sort())
+        .toEqual(unknown.map((plan) => plan.key).sort());
       expect(view.archived).toBe(archived.length);
-      expect(view.failed).toBe(threads.length - archived.length);
+      expect(view.failed).toBe(threads.length - archived.length - unknown.length);
       expect(view.cleaned).toBe(archived.length);
       expect(view.cleaning).toBe(0);
       expect(view.finished).toBe(true);

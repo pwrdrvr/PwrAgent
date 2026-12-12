@@ -6,10 +6,11 @@ import { offlinePeerFailure } from "../../lib/federation-error";
 import { outcomeText } from "./thread-maintenance-run-items";
 
 /** A thread the run could not finish cleanly. `kept`: archived, but its
- * worktree stayed on disk. `failed`: not archived. */
+ * worktree stayed on disk. `failed`: not archived. `unconfirmed`: the
+ * connection closed without an archive reply. */
 export type ArchiveSettledOutcome = {
   key: string;
-  kind: "kept" | "failed";
+  kind: "kept" | "failed" | "unconfirmed";
   title: string;
   backend: string;
   threadId: string;
@@ -24,6 +25,12 @@ export type ArchiveSettledOutcome = {
   /** Arrival order across the whole run. */
   order: number;
 };
+
+export const ARCHIVE_OUTCOME_LABELS = {
+  failed: "Not archived",
+  unconfirmed: "Unconfirmed",
+  kept: "Worktree kept",
+} as const;
 
 /** Outcomes sharing a kind and a reason. `items` is the ledger's own list,
  * which only grows: read its first `count` entries. */
@@ -52,6 +59,9 @@ export type ArchiveSettledRunView = {
   total: number;
   archived: number;
   failed: number;
+  unconfirmed: number;
+  /** Threads with an archive reply or a lost connection after dispatch. */
+  processed: number;
   /** Archived threads whose cleanup has finished. */
   cleaned: number;
   /** Archived threads whose cleanup the owner is still running. */
@@ -64,7 +74,7 @@ export type ArchiveSettledRunView = {
   stopRequested: boolean;
   /** Archiving is done and every pending cleanup has reported. */
   finished: boolean;
-  /** Left unarchived once archiving is done: a stop, a lost owner,
+  /** Left unarchived once archiving is done: a stop, a skipped request,
    * or a tray whose sub-thread failed. Zero while archiving. */
   notArchived: number;
   /** Archived threads whose worktree stayed on disk. */
@@ -111,7 +121,8 @@ type Completion = { cleanup: readonly ArchiveThreadCleanupResult[]; error?: stri
  */
 export class ArchiveSettledLedger {
   private readonly archivedKeys = new Set<string>();
-  private readonly failedKeys = new Set<string>();
+  private readonly rejectedKeys = new Set<string>();
+  private unconfirmedCount = 0;
   private readonly pending = new Set<string>();
   private readonly early = new Map<string, Completion>();
   /** Cleanups given up on before their archive's reply. */
@@ -140,7 +151,7 @@ export class ArchiveSettledLedger {
 
   archived(thread: ThreadRef, result: { key: string; cleanup: readonly ArchiveThreadCleanupResult[]; cleanupPending: boolean }): void {
     const { key } = result;
-    if (this.archivedKeys.has(key)) return;
+    if (this.archivedKeys.has(key) || this.rejectedKeys.has(key)) return;
     this.archivedKeys.add(key);
     this.titles.set(key, thread);
     const abandoned = this.abandonedEarly.delete(key);
@@ -177,11 +188,18 @@ export class ArchiveSettledLedger {
   failed(key: string, thread: ThreadRef, message: string): void {
     // A thread the owner already archived stays archived; a later step
     // failing (a viewer pin, a refresh) is not a failed archive.
-    if (this.archivedKeys.has(key) || this.failedKeys.has(key)) return;
-    // A disconnected owner counts toward "stayed in Settled" at finish.
-    if (offlinePeerFailure(message)) return;
-    this.failedKeys.add(key);
-    this.record({ key, kind: "failed", title: thread.title || thread.id, backend: thread.source, threadId: thread.id, reason: message });
+    if (this.archivedKeys.has(key) || this.rejectedKeys.has(key)) return;
+    const offline = offlinePeerFailure(message);
+    if (offline?.notForwarded) return;
+    // Losing a reply can happen after the owner commits. The caller cannot
+    // infer whether the thread is still in Settled from a disconnect.
+    this.rejectedKeys.add(key);
+    if (offline) this.unconfirmedCount += 1;
+    this.record({
+      key, title: thread.title || thread.id, backend: thread.source, threadId: thread.id,
+      kind: offline ? "unconfirmed" : "failed",
+      reason: offline ? "Connection closed before confirmation." : message,
+    });
   }
 
   stop(): void {
@@ -230,18 +248,20 @@ export class ArchiveSettledLedger {
 
   view(): ArchiveSettledRunView {
     const archived = this.archivedKeys.size;
-    const failed = this.failedKeys.size;
+    const processed = archived + this.rejectedKeys.size;
     return {
       total: this.total,
       archived,
-      failed,
+      failed: this.rejectedKeys.size - this.unconfirmedCount,
+      unconfirmed: this.unconfirmedCount,
+      processed,
       cleaned: this.settledKeys.size,
       cleaning: this.pending.size,
       unreported: this.unreportedKeys.size,
       archivingDone: this.archivingDone,
       stopRequested: this.stopRequested,
       finished: this.archivingDone && this.pending.size === 0,
-      notArchived: this.archivingDone ? Math.max(0, this.total - archived - failed) : 0,
+      notArchived: this.archivingDone ? Math.max(0, this.total - processed) : 0,
       kept: Math.max(0, this.keptCount - this.removedUnlockCount),
       groups: this.top.map(({ kind, reason, items, count }) => ({ kind, reason, count, items })),
       otherGroups: {
@@ -350,18 +370,23 @@ export function allOutcomes(view: Pick<ArchiveSettledRunView, "allGroups">): Arc
 export function archiveSettledRunText(view: ArchiveSettledRunView, scope: string): string {
   const lines = [
     `Archive settled threads · ${scope}`,
-    `${view.archived} of ${view.total} archived · ${view.cleaned} cleaned up`,
+    `${view.archived} of ${view.total} ${view.unconfirmed ? "confirmed" : "archived"} · ${view.cleaned} cleaned up`,
   ];
   if (view.unreported) {
     lines.push(view.unreported === 1
       ? "1 cleanup result not received; its worktree may still be on disk"
       : `${view.unreported} cleanup results not received; their worktrees may still be on disk`);
   }
+  if (view.unconfirmed) lines.push(`${view.unconfirmed} unconfirmed`);
   if (view.notArchived) lines.push(`${view.notArchived} stayed in Settled`);
-  for (const kind of ["failed", "kept"] as const) {
+  for (const kind of ["failed", "unconfirmed", "kept"] as const) {
     for (const group of groupOutcomes({ groups: view.allGroups }, kind)) {
-      lines.push("", `${kind === "kept" ? "Worktree kept" : "Not archived"}: ${group.reason}`);
+      lines.push("", `${ARCHIVE_OUTCOME_LABELS[kind]}: ${group.reason}`);
       for (const item of group.items.slice(0, group.count)) {
+        if (item.kind === "unconfirmed") {
+          lines.push(`  ${item.title} (${item.backend}:${item.threadId})`);
+          continue;
+        }
         const unlocked = view.unlocked?.get(item.order);
         const status = unlocked
           ? ` — ${outcomeText(unlocked)}${unlocked.detail ? `: ${unlocked.detail}` : ""}${

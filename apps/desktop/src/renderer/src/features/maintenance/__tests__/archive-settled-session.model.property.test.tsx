@@ -27,7 +27,7 @@ afterEach(cleanup);
  * - No archive notice or archive error is raised for a batch thread.
  * - A run that is still archiving is never dropped: no launch, find, reset
  *   or close takes it out of "running", and its session stays alive.
- * - Counts only grow, archived + failed never pass the total, and cleaned
+ * - Counts only grow, archived + failed + unconfirmed never pass the total, and cleaned
  *   never passes archived.
  * - The owner is asked to archive only threads of the selected projects,
  *   each at most once, never a settled parent after its sub-thread failed,
@@ -70,7 +70,7 @@ const THREADS: NavigationThreadSummary[] = PROJECTS.flatMap((_, p) => [
 const PROJECT_OF = new Map(THREADS.map((entry) => [entry.id, Number(entry.id[1])]));
 const PARENT_OF = new Map(THREADS.flatMap((entry) => entry.parentThreadId ? [[entry.id, entry.parentThreadId] as const] : []));
 
-type Fate = "clean" | "skipped" | "pending" | "pendingSkipped" | "pendingError" | "throws";
+type Fate = "clean" | "skipped" | "pending" | "pendingSkipped" | "pendingError" | "throws" | "lostReply";
 type Command =
   | { kind: "launchSettled"; project: number; age: ArchiveSettledAgeOptionId }
   | { kind: "launchPlain" }
@@ -94,7 +94,7 @@ const command: fc.Arbitrary<Command> = fc.oneof(
   { arbitrary: fc.constant({ kind: "start" as const }), weight: 3 },
   fc.constant({ kind: "stop" as const }),
   { arbitrary: fc.record({ kind: fc.constant("reply" as const),
-    fate: fc.constantFrom<Fate>("clean", "skipped", "pending", "pendingSkipped", "pendingError", "throws"), early: fc.boolean() }), weight: 6 },
+    fate: fc.constantFrom<Fate>("clean", "skipped", "pending", "pendingSkipped", "pendingError", "throws", "lostReply"), early: fc.boolean() }), weight: 6 },
   { arbitrary: fc.record({ kind: fc.constant("complete" as const), pick: fc.nat({ max: 7 }) }), weight: 3 },
   fc.record({ kind: fc.constant("progress" as const), active: fc.nat({ max: 4 }), queued: fc.nat({ max: 3 }) }),
   fc.constant({ kind: "minimize" as const }),
@@ -116,6 +116,7 @@ async function replay(commands: readonly Command[]): Promise<void> {
   const completions: { threadId: string; fate: Fate }[] = [];
   const requested: string[] = [];
   const failed = new Set<string>();
+  const lostReplies = new Set<string>();
   const onThreadActionError = vi.fn<(event: ThreadActionErrorEvent) => void>();
   const api: DesktopApi = {
     onAgentEvent: (listener) => { receive = listener; return () => {}; },
@@ -155,7 +156,8 @@ async function replay(commands: readonly Command[]): Promise<void> {
       `${label}: an archive error reached the error channel`).toEqual([]);
     if (started && state.phase === "running") {
       const { run } = state;
-      expect(run.archived + run.failed, label).toBeLessThanOrEqual(run.total);
+      expect(run.unconfirmed, label).toBe(lostReplies.size);
+      expect(run.archived + run.failed + run.unconfirmed, label).toBeLessThanOrEqual(run.total);
       expect(run.cleaned, label).toBeLessThanOrEqual(run.archived);
       expect(run.archived >= last.archived && run.failed >= last.failed && run.cleaned >= last.cleaned,
         `${label}: counts went backwards`).toBe(true);
@@ -175,7 +177,7 @@ async function replay(commands: readonly Command[]): Promise<void> {
         expect(id.endsWith("-active"), `${label}: an unsettled thread was archived`).toBe(false);
       }
       for (const [child, parent] of PARENT_OF) {
-        if (failed.has(child)) expect(requested, `${label}: ${parent} archived after its sub-thread ${child} failed`).not.toContain(parent);
+        if (failed.has(child) || lostReplies.has(child)) expect(requested, `${label}: ${parent} archived after its sub-thread ${child} failed`).not.toContain(parent);
       }
       if (stoppedAfter !== undefined) {
         expect(requested.length, `${label}: archived past Stop`).toBeLessThanOrEqual(stoppedAfter + 1);
@@ -230,7 +232,10 @@ async function replay(commands: readonly Command[]): Promise<void> {
         case "reply": {
           const next = inFlight.shift();
           if (!next) break;
-          if (cmd.fate === "throws") {
+          if (cmd.fate === "lostReply") {
+            lostReplies.add(next.threadId);
+            next.reject(new Error("Federation peer “Studio” is not connected."));
+          } else if (cmd.fate === "throws") {
             failed.add(next.threadId);
             next.reject(new Error("Provider refused the archive."));
           } else if (cmd.fate === "clean" || cmd.fate === "skipped") {
@@ -292,6 +297,16 @@ async function replay(commands: readonly Command[]): Promise<void> {
     hook.unmount();
   }
 }
+
+it("preserves the lost reply count across minimizing and restoring the archive session", async () => {
+  await replay([
+    { kind: "launchSettled", project: 0, age: "7d" },
+    { kind: "start" },
+    { kind: "minimize" },
+    { kind: "reply", fate: "lostReply", early: false },
+    { kind: "restore" },
+  ]);
+});
 
 it("starts, stops and finishes a run while the session is closed and relaunched under it", async () => {
   await replay([
