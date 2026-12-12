@@ -997,7 +997,7 @@ describe("SettingsScreen", () => {
       screen.queryByRole("button", { name: "Refresh all providers" }),
     ).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel refresh" }));
     await waitFor(() => {
       expect(catalog.cancelProviderCatalogRefresh).toHaveBeenCalledWith({
         runId: 1,
@@ -1066,7 +1066,7 @@ describe("SettingsScreen", () => {
     expect(
       await screen.findByText("Reading models and account"),
     ).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Cancel refresh" })).toBeInTheDocument();
 
     // A snapshot older than the one on screen must not replace it.
     act(() => {

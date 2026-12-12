@@ -1,5 +1,6 @@
 import { createRoot } from "react-dom/client";
 import { DESKTOP_CHAT_REPLY_COMPOSER_DEFAULT } from "@pwragent/shared/contracts/settings";
+import type { ProviderCatalogRefreshState } from "@pwragent/shared/contracts/backend";
 import type { McpConnectionStatus } from "@pwragent/shared/contracts/mcp-connections";
 import { SettingsScreen, type SettingsSection } from "../src/renderer/src/features/settings/SettingsScreen";
 import type { DesktopSettingsState } from "../src/renderer/src/features/settings/useDesktopSettings";
@@ -85,6 +86,12 @@ const connections: McpConnectionStatus[] = params.get("mcp") === "rows"
   ? managedRows
   : params.get("linear") === "1" ? [linear] : [];
 const refreshFailure = params.get("refreshFailure");
+function failedRun(revision: number): ProviderCatalogRefreshState {
+  return {
+    runId: 1, revision, status: "completed", startedAt: Date.now(), finishedAt: Date.now(),
+    providers: [{ id: "codex", label: "Codex", status: "failed", error: "Discovery timed out" }],
+  };
+}
 const platforms = ["telegram", "discord", "mattermost", "slack", "feishu", "line"] as const;
 const desktopApi: DesktopApi = {
   platform: "darwin",
@@ -95,18 +102,23 @@ const desktopApi: DesktopApi = {
     })),
     onMessagingPlatformStatusEvent: () => () => undefined,
   } : {}),
+  // `delayed`: main reports the failure in a broadcast once the test calls
+  // `finishDiscovery`. `persisted`: the mount read returns an earlier failed
+  // run once the test calls `finishRead`.
+  onProviderCatalogRefresh: (listener: (state: ProviderCatalogRefreshState) => void) => {
+    window.finishDiscovery = () => listener(failedRun(2));
+    return () => undefined;
+  },
+  ...(refreshFailure === "persisted" ? {
+    readProviderCatalogRefresh: async () => {
+      await new Promise<void>((resolve) => { window.finishRead = resolve; });
+      return { state: failedRun(1) };
+    },
+  } : {}),
   startProviderCatalogRefresh: async () => {
     if (refreshFailure === "start") throw new Error("Cannot start discovery");
     const run = { runId: 1, revision: 1, startedAt: Date.now() };
-    if (refreshFailure === "delayed") {
-      await new Promise<void>((resolve) => { window.finishDiscovery = resolve; });
-    }
-    if (refreshFailure === "provider" || refreshFailure === "delayed") {
-      return {
-        ...run, status: "completed", finishedAt: Date.now(),
-        providers: [{ id: "codex", label: "Codex", status: "failed", error: "Discovery timed out" }],
-      };
-    }
+    if (refreshFailure === "provider") return failedRun(1);
     return {
       ...run, status: "running",
       providers: [{ id: "codex", label: "Codex", status: "running" }],
@@ -252,6 +264,7 @@ function checkProviderHeader() {
 declare global {
   interface Window {
     finishDiscovery?: () => void;
+    finishRead?: () => void;
     noticeMessage?: string;
     checkProviderHeader: typeof checkProviderHeader;
     mcpGatewayInvariants?: { check: typeof checkMcpGatewayInvariants };
