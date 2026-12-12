@@ -82,7 +82,7 @@ describe("ResourcesScreen", () => {
     await renderScreen(source);
     const notice = screen.getByTestId("resources-agent-tools-off");
     expect(notice).toHaveTextContent(`Agents on the ${base.viewer.profile} profile can't find or reserve resources.`);
-    expect(notice).toHaveTextContent("Settings › Experimental");
+    expect(notice).toHaveTextContent("Settings › Federation › Resource checkouts");
 
     expect(notice).toHaveTextContent("You can still request a checkout yourself.");
 
@@ -105,7 +105,7 @@ describe("ResourcesScreen", () => {
     };
     await renderScreen(liveSource(blocked).source);
     const notice = screen.getByTestId("resources-agent-tools-off");
-    expect(notice).toHaveTextContent("Settings › Experimental.");
+    expect(notice).toHaveTextContent("Settings › Federation › Resource checkouts.");
     expect(notice).not.toHaveTextContent("request a checkout yourself");
   });
 
