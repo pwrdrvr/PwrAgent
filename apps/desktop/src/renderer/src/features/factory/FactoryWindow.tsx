@@ -2937,7 +2937,13 @@ function FactoryWorkspace(props: {
     if (!focusLost && !(split.contains(active) && !(rail && rail.contains(active)))) return;
     const origin = railFocusRef.current;
     const selectedRow = activeQueueItem ? rowRefs.current[activeQueueItem.id] : undefined;
-    const target = origin?.isConnected && rail?.contains(origin) ? origin : selectedRow;
+    // A Queue row that opened the detail is only the way back while it is
+    // still the selection; after stepping in the detail, focus the row the
+    // operator stepped to.
+    const originIsOtherRow = Boolean(origin?.closest("[data-testid='factory-queue-row']")) && origin !== selectedRow;
+    const target = origin?.isConnected && rail?.contains(origin) && !(originIsOtherRow && selectedRow)
+      ? origin
+      : selectedRow;
     target?.focus({ preventScroll: true });
   }, [activeQueueItem, shownNarrowPane]);
 

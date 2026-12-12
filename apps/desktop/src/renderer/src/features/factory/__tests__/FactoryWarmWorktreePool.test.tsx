@@ -101,3 +101,34 @@ it("keeps Purge unavailable when every checkout is leased", () => {
   fireEvent.click(screen.getByRole("button", { name: "Worktree pool actions" }));
   expect(screen.getByRole("menuitem", { name: "Purge…" })).toBeDisabled();
 });
+
+// Rule: no pool action starts while another pool request is pending. The
+// trigger disables while busy, but an already-open menu kept its items live.
+it("disables the open menu's actions when a pool request starts", () => {
+  const onMeasure = vi.fn();
+  const slots = [{ path: "/fixture/worktrees/slot-one", state: "idle" as const }];
+  const { rerender } = render(<FactoryWarmWorktreePool {...props} onMeasure={onMeasure} slots={slots} />);
+
+  fireEvent.click(screen.getByRole("button", { name: "Worktree pool actions" }));
+  rerender(<FactoryWarmWorktreePool {...props} onMeasure={onMeasure} slots={slots} busy />);
+  expect(screen.getByRole("menuitem", { name: "Measure disk" })).toBeDisabled();
+  expect(screen.getByRole("menuitem", { name: "Purge…" })).toBeDisabled();
+  fireEvent.click(screen.getByRole("menuitem", { name: "Measure disk" }));
+  expect(onMeasure).not.toHaveBeenCalled();
+});
+
+// Rule: Purge is confirmable only while it would delete something. A refresh
+// that leases the last idle checkout left the confirm's Purge button enabled.
+it("disables the confirmation's Purge when a refresh leaves nothing to delete", () => {
+  const onPurge = vi.fn();
+  const slots = [{ path: "/fixture/worktrees/slot-one", state: "idle" as const }];
+  const { rerender } = render(<FactoryWarmWorktreePool {...props} onPurge={onPurge} slots={slots} />);
+
+  openPurge();
+  rerender(<FactoryWarmWorktreePool {...props} onPurge={onPurge}
+    slots={[{ path: "/fixture/worktrees/slot-one", state: "leased" as const }]} />);
+  const purge = screen.getByRole("button", { name: "Purge worktrees" });
+  expect(purge).toBeDisabled();
+  fireEvent.click(purge);
+  expect(onPurge).not.toHaveBeenCalled();
+});

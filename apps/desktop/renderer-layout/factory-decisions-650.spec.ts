@@ -159,6 +159,29 @@ test.describe("Factory decision surfaces at 650px", () => {
     await expect(row).toBeFocused();
   });
 
+  // Rule: Back focuses the selected Queue row. Counterexample found by a
+  // model-based search: open the first row, step to the next item, then go
+  // Back. Focus returned to the first row while the second was selected.
+  test("Back after stepping in the narrow detail focuses the row stepped to", async ({ page }) => {
+    await open(page, "&local=1");
+    const back = page.getByTestId("factory-narrow-back");
+    if (await back.isVisible()) await back.click();
+    const rows = page.locator("[data-testid='factory-queue-row']");
+    await rows.first().locator(".factory-rail-row__select").focus();
+    await page.keyboard.press("Enter");
+    await settle(page);
+    const next = page.getByRole("button", { name: "Next in Queue" });
+    await next.focus();
+    await page.keyboard.press("Enter");
+    await settle(page);
+    await back.focus();
+    await page.keyboard.press("Enter");
+    await settle(page);
+    const selected = page.locator("[data-testid='factory-queue-row'][data-selected='true']");
+    await expect(selected).toHaveAttribute("data-item-id", (await rows.nth(1).getAttribute("data-item-id"))!);
+    await expect(selected.locator(".factory-rail-row__select")).toBeFocused();
+  });
+
   test("batch preparation is a bounded list with a count and a pinned confirm", async ({ page }) => {
     await open(page, "&local=1&spec=1");
     await page.locator("[data-testid='factory-views'] [role='tab']", { hasText: "Board" }).click();

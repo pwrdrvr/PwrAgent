@@ -191,7 +191,7 @@ export function FactoryWarmWorktreePool({ size, slots, cleanupWarning, busy, rep
               <button type="button" className="button button--secondary factory-btn--sm"
                 ref={cancelButton}
                 onClick={cancelPurge}>Cancel</button>
-              <button type="button" className="button button--danger factory-btn--sm" disabled={disabled}
+              <button type="button" className="button button--danger factory-btn--sm" disabled={disabled || !purgeableCount}
                 onClick={(event) => {
                   // Move focus before the pending request disables the focused button.
                   if (event.currentTarget === document.activeElement) cancelButton.current?.focus();
@@ -229,14 +229,14 @@ export function FactoryWarmWorktreePool({ size, slots, cleanupWarning, busy, rep
               {menuOpen ? (
                 <div ref={menu} className="factory-method-menu factory-ap-pool__menu" data-align="end"
                   role="menu" aria-label="Worktree pool actions" tabIndex={-1}>
-                  <button type="button" role="menuitem"
+                  <button type="button" role="menuitem" disabled={disabled}
                     onClick={() => {
                       setMenuOpen(false);
                       void run(onMeasure, "Could not measure disk usage.");
                     }}>
                     {bytes === undefined ? "Measure disk" : "Measure disk again"}
                   </button>
-                  <button type="button" role="menuitem" disabled={!purgeableCount}
+                  <button type="button" role="menuitem" disabled={disabled || !purgeableCount}
                     onClick={() => {
                       setMenuOpen(false);
                       setConfirming(true);
