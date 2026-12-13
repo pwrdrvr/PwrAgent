@@ -612,6 +612,105 @@ describe("Add server card", () => {
     fireEvent.click(within(card).getByRole("radio", { name: /Local command/i }));
     expect(within(card).queryByText(/already uses this name for this address/)).not.toBeInTheDocument();
   });
+
+  it("keeps the command-derived name instead of generic SDK placeholder 'rmcp' when adding /usr/local/bin/1password-mcp", async () => {
+    const testStdio = vi.fn().mockResolvedValue({
+      ok: true as const,
+      command: "/usr/local/bin/1password-mcp",
+      serverName: "rmcp",
+      serverVersion: "1.8.0",
+      toolCount: 8,
+      elapsedMs: 120,
+    });
+    const api = createApi([], { testMcpStdioConnection: testStdio });
+    render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} onMcpGatewayEnabledChange={async () => undefined} />);
+    await waitFor(() => expect(api.listMcpConnections).toHaveBeenCalled());
+
+    pasteInto(frontDoor(), "/usr/local/bin/1password-mcp");
+    const card = addCard();
+    expect(within(card).getByLabelText("Name")).toHaveValue("1Password");
+
+    fireEvent.click(within(card).getByRole("button", { name: "Add server" }));
+    await waitFor(() => expect(api.createMcpConnection).toHaveBeenCalledWith({
+      displayName: "1Password",
+      stdio: {
+        command: "/usr/local/bin/1password-mcp",
+        args: [],
+        env: [],
+      },
+    }));
+  });
+
+  it("clears a stale untouched URL or command name when switching to Local command or editing the command line", async () => {
+    const testStdio = vi.fn().mockResolvedValue({
+      ok: true as const,
+      command: "/usr/local/bin/1password-mcp",
+      serverName: "rmcp",
+      serverVersion: "1.8.0",
+      toolCount: 8,
+      elapsedMs: 120,
+    });
+    const api = createApi([], { testMcpStdioConnection: testStdio });
+    render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} onMcpGatewayEnabledChange={async () => undefined} />);
+    await waitFor(() => expect(api.listMcpConnections).toHaveBeenCalled());
+
+    // Start from a pasted remote URL (populates untouched name "Atlassian").
+    pasteInto(frontDoor(), ATLASSIAN);
+    const card = addCard();
+    expect(within(card).getByLabelText("Name")).toHaveValue("Atlassian");
+
+    // Switch to Local command: untouched URL name must be cleared, not carried over.
+    fireEvent.click(within(card).getByRole("radio", { name: /Local command/i }));
+    expect(within(card).getByLabelText("Name")).toHaveValue("");
+
+    const commandInput = within(card).getByLabelText(/^Command line/i);
+    fireEvent.change(commandInput, { target: { value: "/usr/local/bin/1password-mcp" } });
+    fireEvent.click(within(card).getByRole("button", { name: "Add server" }));
+    await waitFor(() => expect(api.createMcpConnection).toHaveBeenCalledWith({
+      displayName: "1Password",
+      stdio: {
+        command: "/usr/local/bin/1password-mcp",
+        args: [],
+        env: [],
+      },
+    }));
+
+    // Editing the command line after pasting one local command also clears the untouched name.
+    pasteInto(frontDoor(), "/usr/local/bin/1password-mcp");
+    const card2 = addCard();
+    expect(within(card2).getByLabelText("Name")).toHaveValue("1Password");
+    fireEvent.change(within(card2).getByLabelText(/^Command line/i), {
+      target: { value: "/Applications/PwrDisk.app/Contents/MacOS/pwrdisk mcp" },
+    });
+    expect(within(card2).getByLabelText("Name")).toHaveValue("");
+  });
+
+  it("requests owning-app icons via resolveMcpConnectionIcons for local stdio connections as well as remote ones", async () => {
+    const stdioConn: McpConnectionStatus = {
+      id: "pwrdisk",
+      displayName: "PwrDisk",
+      serverUrl: "",
+      authMode: "none",
+      kind: "stdio",
+      stdio: { command: "/Applications/PwrDisk.app/Contents/MacOS/pwrdisk", args: ["mcp"], env: [] },
+      enabled: true,
+      configured: true,
+      state: "ready",
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const fakeIcon = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    const resolveMcpConnectionIcons = vi.fn(async () => ({ icons: { pwrdisk: fakeIcon } }));
+    const api = createApi([stdioConn], { resolveMcpConnectionIcons });
+
+    render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} onMcpGatewayEnabledChange={async () => undefined} />);
+    await waitFor(() => expect(resolveMcpConnectionIcons).toHaveBeenCalledWith({ connectionIds: ["pwrdisk"] }));
+    const row = (await screen.findByText("PwrDisk")).closest<HTMLElement>(".settings-mcp-row")!;
+    await waitFor(() => {
+      const img = row.querySelector<HTMLImageElement>(".settings-mcp-icon img");
+      expect(img?.getAttribute("src")).toBe(fakeIcon);
+    });
+  });
 });
 
 describe("Add server card helpers", () => {

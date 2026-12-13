@@ -5,6 +5,7 @@ import {
   McpServerIconCache,
   registrableDomain,
   sanitizeInlineIconDataUrl,
+  stdioIconCacheKey,
 } from "../mcp-connections/mcp-server-icons";
 
 const TINY_PNG_BASE64 =
@@ -121,5 +122,74 @@ describe("mcp-server-icons", () => {
 
     cache.forget("https://mcp.acme.example/mcp");
     expect(cache.peek("https://mcp.acme.example/mcp")).toBeUndefined();
+  });
+
+  it("resolves local stdio, IPC, and loopback app icons with caching, deduplication, and forget-epoch safety", async () => {
+    const appIcon = `data:image/png;base64,${TINY_PNG_BASE64}`;
+    let stdioCalls = 0;
+    let loopbackCalls = 0;
+    let ipcCalls = 0;
+    let releaseRace!: () => void;
+
+    const cache = new McpServerIconCache({
+      fetchFn: async () => new Response("not found", { status: 404 }),
+      localAppIcons: {
+        resolveForStdioCommand: async (command) => {
+          stdioCalls += 1;
+          if (command === "/Applications/Race.app/Contents/MacOS/race") {
+            await new Promise<void>((resolve) => {
+              releaseRace = resolve;
+            });
+            return appIcon;
+          }
+          return command.includes("PwrDisk.app") ? appIcon : undefined;
+        },
+        resolveForLoopbackUrl: async (url) => {
+          loopbackCalls += 1;
+          return url.port === "51733" ? appIcon : undefined;
+        },
+        resolveForIpcUrl: async () => {
+          ipcCalls += 1;
+          return appIcon;
+        },
+      },
+    });
+
+    const pwrDiskKey = stdioIconCacheKey("/Applications/PwrDisk.app/Contents/MacOS/pwrdisk", ["mcp"]);
+    const [first, second] = await Promise.all([
+      cache.resolveLocalCommandIcon(pwrDiskKey, "/Applications/PwrDisk.app/Contents/MacOS/pwrdisk", ["mcp"]),
+      cache.resolveLocalCommandIcon(pwrDiskKey, "/Applications/PwrDisk.app/Contents/MacOS/pwrdisk", ["mcp"]),
+    ]);
+    expect(first).toBe(appIcon);
+    expect(second).toBe(appIcon);
+    expect(stdioCalls).toBe(1);
+    expect(cache.peek(pwrDiskKey)).toBe(appIcon);
+
+    // Loopback URLs fall back to local listener app icon when favicon returns 404.
+    expect(await cache.resolveFavicon("http://127.0.0.1:51733/mcp")).toBe(appIcon);
+    expect(loopbackCalls).toBe(1);
+
+    // Non-loopback URLs never invoke local loopback process discovery.
+    expect(await cache.resolveFavicon("https://no-icon.example/mcp")).toBeUndefined();
+    expect(loopbackCalls).toBe(1);
+
+    // Local IPC endpoints resolve through localAppIcons.
+    expect(await cache.resolveLocalIpcIcon("unix:///tmp/pwrsnap-mcp-501/mcp.sock")).toBe(appIcon);
+    expect(ipcCalls).toBe(1);
+
+    // Inline advertised icon works on stdio keys without network I/O.
+    const inlineKey = stdioIconCacheKey("/usr/local/bin/custom-mcp");
+    expect(await cache.rememberAdvertisedIcon(inlineKey, appIcon)).toBe(appIcon);
+    expect(cache.peek(inlineKey)).toBe(appIcon);
+
+    // Forgetting an in-flight local icon lookup never resurrects it.
+    const raceKey = stdioIconCacheKey("/Applications/Race.app/Contents/MacOS/race");
+    const pending = cache.resolveLocalCommandIcon(raceKey, "/Applications/Race.app/Contents/MacOS/race");
+    await Promise.resolve();
+    cache.forget(raceKey);
+    releaseRace();
+    await pending;
+    expect(cache.peek(raceKey)).toBeUndefined();
+    expect(cache.hasFresh(raceKey)).toBe(false);
   });
 });

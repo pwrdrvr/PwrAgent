@@ -146,6 +146,14 @@ import { getHomeDir } from "../../lib/tildify-path";
 import { PLUGINS_CODEX_MCP_SECTION_ID, PLUGINS_MCP_GATEWAY_SECTION_ID } from "./settings-nav";
 
 
+function mcpConnectionIconRequestKey(connection: McpConnectionStatus): string | undefined {
+  if (connection.kind === "remote") return `remote:${connection.serverUrl}`;
+  if (connection.kind === "stdio" && connection.stdio?.command) {
+    return `stdio:${connection.stdio.command}\0${connection.stdio.args.join("\0")}`;
+  }
+  return undefined;
+}
+
 type ActionNotice = {
   kind: "error" | "info" | "success" | "working";
   text: string;
@@ -758,21 +766,23 @@ export function PluginsSettings(props: {
     void loadConnections();
   }, [loadConnections, loadServers]);
 
-  // Resolve favicons for remote HTTP connections on demand (never during
-  // headless status listing), once per server URL in this session.
-  const iconRequestedUrlsRef = useRef<Set<string>>(new Set());
+  // Resolve favicons and owning desktop app icons for managed connections on
+  // demand (never during headless status listing), once per server target in
+  // this session.
+  const iconRequestedKeysRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     const resolveIcons = props.desktopApi?.resolveMcpConnectionIcons;
     if (!resolveIcons) return;
     const pendingIds: string[] = [];
     for (const connection of connections) {
+      const targetKey = mcpConnectionIconRequestKey(connection);
+      const requestKey = targetKey ? `${connection.id}\0${targetKey}` : undefined;
       if (
-        connection.kind === "remote"
-        && !isMcpIpcUrl(connection.serverUrl)
+        requestKey
         && !connection.iconDataUrl
-        && !iconRequestedUrlsRef.current.has(connection.serverUrl)
+        && !iconRequestedKeysRef.current.has(requestKey)
       ) {
-        iconRequestedUrlsRef.current.add(connection.serverUrl);
+        iconRequestedKeysRef.current.add(requestKey);
         pendingIds.push(connection.id);
       }
     }

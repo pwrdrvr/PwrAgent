@@ -1,5 +1,10 @@
 import type { FetchLike } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { parseTrustedOAuthUrl } from "./mcp-oauth-client-policy";
+import {
+  createLocalMcpAppIconResolver,
+  isLoopbackHostname,
+  type LocalMcpAppIconResolver,
+} from "./mcp-local-app-icons";
 
 const MAX_ICON_BYTES = 24 * 1024;
 const MAX_INLINE_DATA_URL_CHARS = Math.ceil((MAX_ICON_BYTES * 4) / 3) + 128;
@@ -105,6 +110,11 @@ export function extractServerInfoIconSrc(serverInfo: unknown): string | undefine
   return undefined;
 }
 
+/** Stable cache key for a local stdio MCP server's resolved icon. */
+export function stdioIconCacheKey(command: string, args: readonly string[] = []): string {
+  return `stdio:${command}\0${args.join("\0")}`;
+}
+
 type CacheEntry = {
   at: number;
   icon?: string;
@@ -127,15 +137,18 @@ export class McpServerIconCache {
   private readonly fetchFn: FetchLike;
   private readonly now: () => number;
   private readonly timeoutMs: number;
+  private readonly localAppIcons: LocalMcpAppIconResolver;
 
   constructor(options: {
     fetchFn?: FetchLike;
     now?: () => number;
     timeoutMs?: number;
+    localAppIcons?: LocalMcpAppIconResolver;
   } = {}) {
     this.fetchFn = options.fetchFn ?? globalThis.fetch.bind(globalThis);
     this.now = options.now ?? Date.now;
     this.timeoutMs = options.timeoutMs ?? LOOKUP_TIMEOUT_MS;
+    this.localAppIcons = options.localAppIcons ?? createLocalMcpAppIconResolver();
   }
 
   /** Return a fresh cached icon synchronously without starting network I/O. */
@@ -227,6 +240,15 @@ export class McpServerIconCache {
             return this.keyEpoch(serverUrl) === epoch ? icon : undefined;
           }
         }
+        if (isLoopbackHostname(destination.hostname)) {
+          const localIcon = await this.localAppIcons.resolveForLoopbackUrl(destination);
+          if (localIcon) {
+            if (this.keyEpoch(serverUrl) === epoch) {
+              this.store(this.cache, serverUrl, localIcon);
+            }
+            return this.keyEpoch(serverUrl) === epoch ? localIcon : undefined;
+          }
+        }
         if (this.keyEpoch(serverUrl) === epoch) {
           this.store(this.cache, serverUrl, undefined);
         }
@@ -244,6 +266,63 @@ export class McpServerIconCache {
     } finally {
       if (this.inFlight.get(serverUrl) === promise) {
         this.inFlight.delete(serverUrl);
+      }
+    }
+  }
+
+  /**
+   * Look up a cached icon or resolve the desktop app icon associated with a
+   * local stdio MCP command. Deduplicates concurrent lookups and respects
+   * `forget()` epochs.
+   */
+  async resolveLocalCommandIcon(
+    cacheKey: string,
+    command: string,
+    args: readonly string[] = [],
+  ): Promise<string | undefined> {
+    return await this.resolveCachedKey(cacheKey, async () =>
+      await this.localAppIcons.resolveForStdioCommand(command, args));
+  }
+
+  /**
+   * Look up a cached icon or resolve the desktop app icon associated with a
+   * local `unix://` / `pipe://` IPC MCP endpoint.
+   */
+  async resolveLocalIpcIcon(serverUrl: string): Promise<string | undefined> {
+    return await this.resolveCachedKey(serverUrl, async () =>
+      await this.localAppIcons.resolveForIpcUrl(serverUrl));
+  }
+
+  private async resolveCachedKey(
+    cacheKey: string,
+    loader: () => Promise<string | undefined>,
+  ): Promise<string | undefined> {
+    const fresh = this.readFresh(this.cache, cacheKey);
+    if (fresh !== undefined) return fresh.icon;
+    const existing = this.inFlight.get(cacheKey);
+    if (existing) return await existing;
+
+    const epoch = this.keyEpoch(cacheKey);
+    const promise = (async () => {
+      try {
+        const icon = await loader();
+        if (this.keyEpoch(cacheKey) === epoch) {
+          this.store(this.cache, cacheKey, icon);
+        }
+        return this.keyEpoch(cacheKey) === epoch ? icon : undefined;
+      } catch {
+        if (this.keyEpoch(cacheKey) === epoch) {
+          this.store(this.cache, cacheKey, undefined);
+        }
+        return undefined;
+      }
+    })();
+    this.inFlight.set(cacheKey, promise);
+    try {
+      return await promise;
+    } finally {
+      if (this.inFlight.get(cacheKey) === promise) {
+        this.inFlight.delete(cacheKey);
       }
     }
   }

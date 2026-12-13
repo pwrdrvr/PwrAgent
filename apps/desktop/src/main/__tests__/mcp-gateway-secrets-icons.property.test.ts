@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { McpConnectionRecord } from "@pwragent/shared/contracts/mcp-connections";
 import { McpConnectionGatewayService } from "../mcp-connections/mcp-connection-gateway-service";
 import { McpConnectionRegistry } from "../mcp-connections/mcp-connection-registry";
-import { McpServerIconCache } from "../mcp-connections/mcp-server-icons";
+import { McpServerIconCache, stdioIconCacheKey } from "../mcp-connections/mcp-server-icons";
 
 const tempDirs: string[] = [];
 
@@ -408,6 +408,72 @@ describe("MCP gateway secrets & icon cache MBT + scaling probes", () => {
       // Removing the final connection at sharedUrl must evict the cached icon.
       await service.removeConnection(work.id);
       expect(iconCache.peek(sharedUrl)).toBeUndefined();
+    } finally {
+      await service.close();
+    }
+  });
+
+  it("resolves, exposes, and evicts local stdio app icons through McpConnectionGatewayService", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "pwragent-mbt-icons-stdio-"));
+    tempDirs.push(dir);
+    const fakeIcon = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    const iconCache = new McpServerIconCache({
+      localAppIcons: {
+        resolveForStdioCommand: async (command) =>
+          command.includes("PwrDisk.app") ? fakeIcon : undefined,
+        resolveForLoopbackUrl: async () => undefined,
+        resolveForIpcUrl: async () => undefined,
+      },
+    });
+    const registry = new McpConnectionRegistry({ configPath: path.join(dir, "config.toml") });
+    registry.setSandboxerTransport("local_cli");
+    const service = new McpConnectionGatewayService({
+      sandboxer: {
+        readStatus: async () => ({ configured: false, state: "disconnected" as const }),
+        onStatusChanged: () => () => undefined,
+        startSignIn: async () => { throw new Error("unused"); },
+        cancelSignIn: async () => undefined,
+        disconnect: async () => undefined,
+        createTransport: async () => { throw new Error("unused"); },
+        getCleanupOnPrClose: () => true,
+        setCleanupOnPrClose: async () => true,
+      } as never,
+      registry,
+      settings: {
+        getCodexSandboxMode: () => "workspace-write" as const,
+        getMcpGatewayEnabled: () => true,
+        getMcpGatewayConnections: () => [],
+        setMcpGatewayConnections: () => undefined,
+        resolveMcpConnectionCredentials: async () => undefined,
+        saveMcpConnectionCredentials: async () => undefined,
+        clearMcpConnectionCredentials: async () => undefined,
+        resolveMcpRemoteConnectionSecrets: async () => undefined,
+        saveMcpRemoteConnectionSecrets: async () => undefined,
+        clearMcpRemoteConnectionSecrets: async () => undefined,
+        resolveMcpStdioConnectionSecrets: async () => undefined,
+        saveMcpStdioConnectionSecrets: async () => undefined,
+        clearMcpStdioConnectionSecrets: async () => undefined,
+      } as never,
+      serverIcons: iconCache,
+      leaseManager: null,
+    });
+    try {
+      const pwrDisk = registry.createStdio({
+        displayName: "PwrDisk",
+        launch: { command: "/Applications/PwrDisk.app/Contents/MacOS/pwrdisk", args: ["mcp"], env: [] },
+      });
+      const resolved = await service.resolveConnectionIcons({ connectionIds: [pwrDisk.id] });
+      expect(resolved.icons[pwrDisk.id]).toBe(fakeIcon);
+
+      const listed = await service.listConnections();
+      const row = listed.find((entry) => entry.id === pwrDisk.id);
+      expect(row?.iconDataUrl).toBe(fakeIcon);
+
+      const cacheKey = stdioIconCacheKey("/Applications/PwrDisk.app/Contents/MacOS/pwrdisk", ["mcp"]);
+      expect(iconCache.peek(cacheKey)).toBe(fakeIcon);
+
+      await service.removeConnection(pwrDisk.id);
+      expect(iconCache.peek(cacheKey)).toBeUndefined();
     } finally {
       await service.close();
     }
