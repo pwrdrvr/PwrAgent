@@ -915,7 +915,6 @@ export class NavigationWindowQueries {
       || (notification?.method === "navigation/invalidated" && (method === "navigation/directoryGitStatus/updated" || reconciledBackend !== undefined))
       ? readDirectoryGitRevisions(notification.params?.directoryGitRevisions) : undefined;
     const directoryGit = gitRevisions && typeof params?.directoryKey === "string" && params.directoryKey
-      && params.directoryKey.length <= DIRECTORY_GIT_PROOF_MAX_KEY_LENGTH
       ? { key: params.directoryKey, revisions: gitRevisions } : undefined;
     for (const resource of this.resources.values()) {
       if (id && resource.value.id !== id) continue;
@@ -928,7 +927,9 @@ export class NavigationWindowQueries {
       if (!affected) continue;
       if (correlatedPinPublication) resource.pinPublicationPending = true;
       count++;
-      if (git && event && resource.directoryGitRead && !resource.invalidated
+      // A complete settled proof can exclude a longer key. Bound only the
+      // keys we keep while waiting for a transport response.
+      if (git && git.key.length <= DIRECTORY_GIT_PROOF_MAX_KEY_LENGTH && event && resource.directoryGitRead && !resource.invalidated
         && federationTargetsEqual(request.federationTarget, event.federationTarget)) {
         const { notice } = resource.directoryGitRead;
         if (!notice || (notice.key === git.key && notice.revisions.repository === git.revisions.repository

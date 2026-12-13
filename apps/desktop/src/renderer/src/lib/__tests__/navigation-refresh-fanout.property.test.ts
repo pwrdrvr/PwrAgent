@@ -389,11 +389,30 @@ it("evicts directory Git proofs before mount proofs when visible pages fill the 
   } finally { queries.dispose(); }
 });
 
+it.each([257, 1_024])("uses settled directory Git proofs for a %i-character notice key", async (length) => {
+  const read = vi.fn(async (sent: NavigationQueryRequest) => ({ ...page(sent),
+    ...(sent.query.kind === "children" && sent.query.parent.threadId === "parent-0"
+      ? { directoryGitProof: { version: 1 as const, directories: [] } } : {}) }));
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: read });
+  const prefix = "directory:/";
+  const directoryKey = prefix + "x".repeat(length - prefix.length);
+  try {
+    queries.setDemand(new Map([["unrelated", request(0)], ["unproven", request(1)]]));
+    await until(() => idle(queries));
+    read.mockClear();
+    queries.invalidate(undefined, undefined, { backend: "codex", notification: { method: "navigation/invalidated",
+      params: { sourceMethod: "navigation/directoryGitStatus/updated", directoryKey,
+        directoryGitRevisions: { version: 1, repository: "a".repeat(43), descriptor: "b".repeat(43) } } } });
+    await queries.refresh(undefined, undefined, true);
+    expect(read.mock.calls.map(([sent]) => sent.query)).toEqual([request(1).query]);
+  } finally { queries.dispose(); }
+});
+
 it.each([
   ["covered", 1], ["unrelated", 1], ["old revision", 2], ["missing proof", 2], ["invalid proof", 2],
-  ["membership change", 2], ["different notices", 2], ["federated", 1],
+  ["membership change", 2], ["different notices", 2], ["long key", 2], ["federated", 1],
 ] as const)("settles directory Git notices against the in-flight owner proof (%s)", async (mode, expectedReads) => {
-  const key = "directory:/changed";
+  const key = mode === "long key" ? `directory:/${"x".repeat(257)}` : "directory:/changed";
   const repository = "a".repeat(43);
   const descriptor = "b".repeat(43);
   const federationTarget = mode === "federated" ? { scope: "remote" as const, instanceId: "peer" } : undefined;
@@ -404,7 +423,7 @@ it.each([
     if (revision !== "refresh") return response;
     await reply.promise;
     if (mode === "missing proof") return response;
-    const directories = mode === "unrelated" ? [] : [[key, mode === "old revision" ? "c".repeat(43)
+    const directories = mode === "unrelated" || mode === "long key" ? [] : [[key, mode === "old revision" ? "c".repeat(43)
       : mode === "invalid proof" ? "invalid" : repository] as const];
     return { ...response, directoryGitProof: { version: 1 as const, directories } };
   });
