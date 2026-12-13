@@ -54,6 +54,7 @@ import {
 } from "../factory/factory-local-authority";
 import type { FactoryRun } from "@pwragent/shared/factory-autopilot";
 import { readFactoryDeliveryRemote, readFactoryGitCheckout } from "../factory/factory-branch-evidence";
+import { readFactoryContinuationWorktreeHead } from "../factory/factory-continuation-worktree-head";
 import { landFactoryLocalDelivery, localDeliveryGit, readFactoryLocalBaseRef, readLocalDeliveryTargetWarning, verifyFactoryLocalDelivery } from "../factory/factory-local-delivery";
 import type {
   FactoryMergeRequest,
@@ -5864,14 +5865,10 @@ class DesktopAppServerService {
         }
       },
       readProjectPolicy: async (projectKey) => await this.readEffectiveFactoryContinuationPolicy(projectKey),
-      readHeadOid: async (cwd) => {
-        try {
-          const out = (await defaultThreadGitRunner(cwd, ["rev-parse", "HEAD"], { timeoutMs: 5_000 })).trim();
-          return /^[0-9a-f]{7,64}$/i.test(out) ? out : undefined;
-        } catch {
-          return undefined;
-        }
-      },
+      readWorktreeHead: async (cwd) => await readFactoryContinuationWorktreeHead(
+        cwd,
+        (args) => defaultThreadGitRunner(cwd, args, { timeoutMs: 5_000 }),
+      ),
       submitThreadReply: async ({ backend, threadId, prompt }) => {
         const result = await getDesktopBackendRegistry().submitThreadReply(
           {

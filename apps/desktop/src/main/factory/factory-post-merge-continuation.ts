@@ -26,6 +26,7 @@ import {
   type FactoryPostMergeContinuationProjection,
   type FactoryThreadContinuationRecord,
 } from "@pwragent/shared/factory-continuation";
+import type { FactoryContinuationWorktreeHead } from "./factory-continuation-worktree-head";
 import { normalizeFactoryLocalProjectKey } from "./factory-local-threads";
 
 export interface FactoryPostMergeContinuationPorts {
@@ -44,7 +45,14 @@ export interface FactoryPostMergeContinuationPorts {
       autopilotMode: FactoryAutopilotMode;
       autoContinueAfterMerge: boolean;
     };
-  readHeadOid?: (cwd: string) => Promise<string | undefined> | string | undefined;
+  /**
+   * HEAD and the dirty state from one Git read. Dispatch makes this its last read
+   * before submitting, so a change while it runs cannot hide one behind the other.
+   */
+  readWorktreeHead?: (cwd: string) =>
+    | Promise<FactoryContinuationWorktreeHead | undefined>
+    | FactoryContinuationWorktreeHead
+    | undefined;
   submitThreadReply: (params: {
     backend: AppServerBackendKind;
     threadId: string;
@@ -220,16 +228,19 @@ export function createFactoryPostMergeContinuationCoordinator(
 
     const policy = await readCachedProjectPolicy(projectKey, options?.policyCache);
     const primaryDir = thread.linkedDirectories[0];
-    const headOid = primaryDir?.path && ports.readHeadOid && needsHeadOidCheck(thread, mergedPr)
-      ? await Promise.resolve(ports.readHeadOid(primaryDir.path)).catch(() => undefined)
+    const head = primaryDir?.path && ports.readWorktreeHead && needsHeadOidCheck(thread, mergedPr)
+      ? await Promise.resolve(ports.readWorktreeHead(primaryDir.path)).catch(() => undefined)
       : undefined;
+    if (head?.dirty) {
+      return { projectKey, record };
+    }
 
     const projection = evaluateFactoryPostMergeContinuation({
       mergedPr,
       hasOpenPr,
       agentRunning,
       reviewRunning,
-      headOid,
+      headOid: head?.headOid,
       git: thread.gitWorkingState,
       plan,
       record,
@@ -492,15 +503,21 @@ export function createFactoryPostMergeContinuationCoordinator(
     try {
       // Re-check dirty-worktree / new-wave-work guards inside the per-thread lock
       // so we never inject a fresh-branch prompt on top of local edits or new commits.
+      // The HEAD probe yields, and the worktree can change while it runs, so the
+      // thread snapshot's clean state is stale once it returns. The probe reports
+      // the dirty state with HEAD, and nothing else awaits before the submit.
       const primaryDir = thread.linkedDirectories[0];
-      const headOid = primaryDir?.path && ports.readHeadOid && needsHeadOidCheck(thread, attachedMergedPr)
-        ? await Promise.resolve(ports.readHeadOid(primaryDir.path)).catch(() => undefined)
+      const head = primaryDir?.path && ports.readWorktreeHead && needsHeadOidCheck(thread, attachedMergedPr)
+        ? await Promise.resolve(ports.readWorktreeHead(primaryDir.path)).catch(() => undefined)
         : undefined;
-      if (hasNewWorkAfterMergedPr({
-        git: thread.gitWorkingState,
-        headOid,
-        mergedPrHeadSha: attachedMergedPr.headSha,
-      })) {
+      if (
+        head?.dirty
+        || hasNewWorkAfterMergedPr({
+          git: thread.gitWorkingState,
+          headOid: head?.headOid,
+          mergedPrHeadSha: attachedMergedPr.headSha,
+        })
+      ) {
         return {
           ok: true,
           action: "dispatch",
