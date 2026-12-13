@@ -29,6 +29,9 @@ export const NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD = "navigation/threadSummar
 // The owner has already published the new observation. Viewers still need to refetch.
 export const NAVIGATION_LIVE_INDEX_RECONCILED_METHOD = "navigation/liveIndex/reconciled";
 
+/** Maximum length of an identity carried by a compact navigation invalidation. */
+export const NAVIGATION_INVALIDATION_IDENTITY_MAX_LENGTH = 1_024;
+
 export const NAVIGATION_DIRECTORY_SCOPE_MAX_KEYS = 100;
 export const NAVIGATION_DIRECTORY_SCOPE_MAX_BYTES = 16 * 1024;
 

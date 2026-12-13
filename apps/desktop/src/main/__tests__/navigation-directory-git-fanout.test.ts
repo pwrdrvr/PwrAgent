@@ -3,13 +3,13 @@ import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
 import type { NavigationDirectoryGitStatus, NavigationQueryRequest, NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { buildDirectorySummaries } from "@pwragent/shared/directory-navigation";
-import { readDirectoryGitRevisions } from "@pwragent/shared/navigation-metadata-dependencies";
 import { NAVIGATION_LIVE_INDEX_RECONCILED_METHOD } from "@pwragent/shared/navigation-query-events";
 import { NavigationQueryStore } from "@pwragent/owner-core/navigation-query-store";
 import { NavigationWindowQueries } from "../../renderer/src/lib/navigation-window-queries";
 import { DesktopDirectoryGitStatus } from "../app-server/desktop-directory-git-status";
 import { LiveNavigationIndex } from "../app-server/live-navigation-index";
 import { appendViewerNavigationPins } from "../app-server/navigation-viewer-pins";
+import { navigationInvalidationForLocalEvent } from "../federation/federation-runtime";
 
 const directoryCount = 2;
 const peerCount = 2;
@@ -17,17 +17,29 @@ const projectLink = (i: number) => ({ id: String(i), label: `Project ${i}`, kind
 const root = (i: number): NavigationThreadSummary => ({ id: String(i), source: "codex", title: `Thread ${i}`,
   titleSource: "explicit", updatedAt: 2, inbox: { inInbox: false }, linkedDirectories: [projectLink(i)] });
 
-it.each(["local", "federated", "filtered", "mounted", "off-page secondary", "concurrent row change"] as const)("settles directory Git reconciliation (%s)", async (mode) => {
+it.each([
+  "local", "federated", "filtered", "mounted", "off-page secondary", "concurrent row change",
+  "long local key", "long federated key", "overlong reconciliation key",
+] as const)("settles directory Git reconciliation (%s)", async (mode) => {
   const threads = Array.from({ length: directoryCount }, (_, i) => root(i));
+  const keyLength = mode === "long local key" ? 257 : mode === "long federated key" ? 1_024
+    : mode === "overlong reconciliation key" ? 1_025 : undefined;
+  if (keyLength) {
+    const prefix = "/fixture/0/";
+    const tailLength = keyLength - "directory:".length - prefix.length;
+    const path = prefix + "segment/".repeat(Math.ceil(tailLength / 8)).slice(0, tailLength - 1) + "x";
+    threads[0] = { ...root(0), linkedDirectories: [{ ...projectLink(0), path }] };
+  }
   if (mode === "off-page secondary") {
     threads.push({ ...root(1), id: "visible", parentThreadId: "1", updatedAt: 3 },
       { ...root(1), id: "off-page", parentThreadId: "1", updatedAt: 1,
         linkedDirectories: [projectLink(1), projectLink(0)] });
   }
   const directories = buildDirectorySummaries({ threads });
-  const changedKey = directories[0]!.key;
+  const changedKey = directories.find((directory) => directory.path === threads[0]!.linkedDirectories[0]!.path)!.key;
+  if (keyLength) expect(changedKey).toHaveLength(keyLength);
   const store = new NavigationQueryStore();
-  const target = mode === "federated" ? { scope: "remote" as const, instanceId: "tested-owner" } : undefined;
+  const target = mode === "federated" || mode === "long federated key" ? { scope: "remote" as const, instanceId: "tested-owner" } : undefined;
   const owners = [target ?? { scope: "local" as const }];
   const coverage = { state: "complete" as const };
   const reads: NavigationQueryRequest[] = [];
@@ -39,13 +51,10 @@ it.each(["local", "federated", "filtered", "mounted", "off-page secondary", "con
     publishLocalEvent: async (event) => {
       live.event(event);
       if (!target) window.invalidate(undefined, owners, event);
-      else if (event.notification.method === "navigation/directoryGitStatus/updated") {
-        const { directoryKey, directoryGitRevisions } = event.notification.params;
-        window.invalidate(undefined, owners, { backend: event.backend, federationTarget: target, notification: {
-          method: "navigation/invalidated", params: { sourceMethod: event.notification.method,
-            directoryKey: typeof directoryKey === "string" ? directoryKey : undefined,
-            directoryGitRevisions: readDirectoryGitRevisions(directoryGitRevisions) },
-        } });
+      else {
+        const compact = navigationInvalidationForLocalEvent(event);
+        if (!compact) throw new Error("Expected a compact Git status notice");
+        window.invalidate(undefined, owners, { ...compact, federationTarget: target });
       }
     },
     getOverlayStore: () => ({ readDirectoryGitStatusCache: async () => ({}), writeDirectoryGitStatusCacheEntry: async () => { version++; } }),
@@ -125,7 +134,8 @@ it.each(["local", "federated", "filtered", "mounted", "off-page secondary", "con
         : mode === "concurrent row change" && i === 1 ? [changedKey, directories[1]!.key] : [changedKey];
       expect(changed).toEqual(published);
       expect(reads.filter(({ federationTarget }) => federationTarget?.scope === "remote" && federationTarget.instanceId.startsWith("peer-"))).toEqual([]);
-      const expectedReads = mode === "mounted" ? directoryCount : published.length + Number(mode === "filtered");
+      const expectedReads = mode === "mounted" || mode === "overlong reconciliation key" ? directoryCount
+        : keyLength ? 1 : published.length + Number(mode === "filtered");
       expect(reads).toHaveLength(expectedReads);
     }
     reads.length = 0;

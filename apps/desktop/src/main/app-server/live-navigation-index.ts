@@ -3,8 +3,7 @@ import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { normalizeRenamedTitleSource } from "@pwragent/shared/contracts/normalized-app-server";
 import type { AppServerBackendKind, AppServerBackendScope, AppServerThreadSummary, CodexNativeSubAgentSummary } from "@pwragent/shared/contracts/normalized-app-server";
 import { buildThreadIdentityKey, parseThreadIdentityKey, type NavigationDirectoryGitRevisions, type NavigationDirectorySummary, type NavigationThreadSummary, type NavigationIdentity } from "@pwragent/shared/contracts/navigation";
-import { DIRECTORY_GIT_PROOF_MAX_KEY_LENGTH } from "@pwragent/shared/navigation-metadata-dependencies";
-import { NAVIGATION_LIVE_INDEX_RECONCILED_METHOD, NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD, navigationInvalidationMayChangeMembership, navigationQueryEventRequiresRefresh } from "@pwragent/shared/navigation-query-events";
+import { NAVIGATION_INVALIDATION_IDENTITY_MAX_LENGTH, NAVIGATION_LIVE_INDEX_RECONCILED_METHOD, NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD, navigationInvalidationMayChangeMembership, navigationQueryEventRequiresRefresh } from "@pwragent/shared/navigation-query-events";
 import { isThreadExecutionMode } from "@pwragent/shared/thread-execution-mode";
 import { compactNavigationProviderRow } from "@pwragent/shared/navigation-state";
 import { createNavigationQuerySnapshot, replaceNavigationQueryMember, replaceNavigationQueryRows, navigationDirectoryGitRevisions, navigationQuerySnapshotAuxiliaryBytes, navigationSettledThreadKeys, setNavigationQuerySnapshotTrayBudget,
@@ -114,7 +113,7 @@ function reconcileDirectories(before: readonly NavigationDirectorySummary[], aft
     const previous = before[i]!;
     const next = after[i]!;
     if (previous === next || JSON.stringify(previous) === JSON.stringify(next)) continue;
-    if (changed || !next.key || next.key.length > DIRECTORY_GIT_PROOF_MAX_KEY_LENGTH) return true;
+    if (changed || !next.key || next.key.length > NAVIGATION_INVALIDATION_IDENTITY_MAX_LENGTH) return true;
     const { gitStatus: previousStatus, ...previousDirectory } = previous;
     const { gitStatus, ...directory } = next;
     if (isDeepStrictEqual(previousStatus, gitStatus) || !isDeepStrictEqual(previousDirectory, directory)) return true;
