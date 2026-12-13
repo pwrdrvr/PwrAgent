@@ -36,7 +36,8 @@ permissions:
 
 jobs:
   # Keep the pull_request trigger path-unfiltered so the required check jobs
-  # exist on every PR. Docs and agent-skill-only PRs skip expensive jobs below.
+  # exist on every PR. Docs and agent-skill-only PRs and release metadata-only
+  # pushes to main skip expensive jobs below.
   changes:
     name: Classify Changes
     runs-on: ubuntu-latest
@@ -118,10 +119,49 @@ jobs:
               || path.startsWith("patches/")
               || /(?:^|\/)package\.json$/.test(path);
 
+            // pnpm release:prepare versions these two manifests. Only a
+            // top-level version replacement is exempt from product CI.
+            const releaseManifests = new Set(["apps/desktop/package.json", "packages/pwragent/package.json"]);
+            const isReleasePath = (path) => path === "CHANGELOG.md" || releaseManifests.has(path);
+            const releaseVersionLine = /^(  "version": )"((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:alpha|beta|rc|prerelease)\.(?:0|[1-9]\d*))?)"(?=,?$)/m;
+            const withoutReleaseVersion = (text) => {
+              const match = text.match(releaseVersionLine);
+              if (!match || JSON.parse(text)?.version !== match[2]) return undefined;
+              return text.replace(releaseVersionLine, '$1""');
+            };
+            const isReleaseMetadataOnly = (before, after) => {
+              const sha = /^[a-f0-9]{40}$/;
+              if (!sha.test(before) || !sha.test(after)) return false;
+              const { execFileSync } = require("node:child_process");
+              const git = (...args) => execFileSync("git", args);
+              // The API comparison is a cheap path filter. Prove the skip
+              // against the exact endpoint trees and complete manifest blobs.
+              git("fetch", "--no-tags", "--depth=1", "--filter=blob:none", "origin", before);
+              const fields = git("diff", "--raw", "--no-abbrev", "--no-renames", "--ignore-submodules=none",
+                "-z", before, after, "--")
+                .toString("utf8").split("\0");
+              if (fields.pop() !== "" || fields.length === 0 || fields.length % 2 !== 0) return false;
+              const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+              for (let i = 0; i < fields.length; i += 2) {
+                const path = fields[i + 1];
+                const edit = fields[i].match(/^:100644 100644 ([a-f0-9]{40}) ([a-f0-9]{40}) M$/);
+                if (!edit || !isReleasePath(path)) return false;
+                if (path === "CHANGELOG.md") continue;
+                const oldText = utf8.decode(git("cat-file", "blob", edit[1]));
+                const newText = utf8.decode(git("cat-file", "blob", edit[2]));
+                const oldRest = withoutReleaseVersion(oldText);
+                if (oldText === newText || oldRest === undefined || oldRest !== withoutReleaseVersion(newText)) {
+                  return false;
+                }
+              }
+              return true;
+            };
+
             if (context.eventName !== "pull_request") {
               const main = context.eventName === "push" && context.ref === "refs/heads/main";
               if (main) {
                 let depsChanged = true;
+                let skipProduct = false;
                 const before = context.payload.before;
                 const after = context.payload.after;
                 if (before && after && !/^0+$/.test(before)) {
@@ -135,24 +175,31 @@ jobs:
                     if (comparedFiles.length > 0 && comparedFiles.length < 300) {
                       depsChanged = comparedFiles.some((file) =>
                         [file.filename, file.previous_filename].filter(Boolean).some(isDepsPath));
+                      if (!context.payload.forced && comparedFiles.every((file) =>
+                        file.status === "modified" && !file.previous_filename && isReleasePath(file.filename))) {
+                        skipProduct = isReleaseMetadataOnly(before, after);
+                        depsChanged = !skipProduct;
+                      }
                     }
                   } catch {
                     depsChanged = true;
                   }
                 }
-                core.setOutput("code_impacting", "true");
-                core.setOutput("docs_only", "false");
+                core.setOutput("code_impacting", String(!skipProduct));
+                core.setOutput("docs_only", String(skipProduct));
                 core.setOutput("full_platforms", "false");
-                core.setOutput("macos_native", "true");
-                core.setOutput("windows_native", "true");
-                core.setOutput("deps_changed", String(depsChanged));
-                core.setOutput("e2e_needs_plan", "true");
+                core.setOutput("macos_native", String(!skipProduct));
+                core.setOutput("windows_native", String(!skipProduct));
+                core.setOutput("deps_changed", String(!skipProduct && depsChanged));
+                core.setOutput("e2e_needs_plan", String(!skipProduct));
                 core.setOutput("main_push", "true");
-                core.setOutput("plan_tests", "true");
-                core.setOutput("a11y", "true");
+                core.setOutput("plan_tests", String(!skipProduct));
+                core.setOutput("a11y", String(!skipProduct));
                 core.setOutput("windows_e2e", "false");
                 core.setOutput("e2e_only", "false");
-                core.notice("Plan tests with native platform scoping for this main push");
+                core.notice(skipProduct
+                  ? "Skipping product CI for a changelog or release version-only main push"
+                  : "Plan tests with native platform scoping for this main push");
                 return;
               }
               fullCi(`Running full CI for ${context.eventName}`, false);
