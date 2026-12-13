@@ -1760,7 +1760,7 @@ describe("archived checkouts removal can actually remove", () => {
       ...candidate("settled-newer", { daysIdle: 10 }),
       overlay: { backend: "codex", threadId: "settled-newer", extraLinkedDirectories: [], settledAt: NOW - 3 * DAY },
     };
-    // Sub-thread inside settledOlder's tray inherits settled priority.
+    // Sub-thread settled together with settledOlder keeps the same settledAt priority.
     const settledTrayChild: ThreadArchiveCandidate = {
       ...candidate("settled-tray-child", { daysIdle: 18 }),
       overlay: {
@@ -1769,6 +1769,7 @@ describe("archived checkouts removal can actually remove", () => {
         extraLinkedDirectories: [],
         parentThreadId: "settled-older",
         parentThreadBackend: "codex",
+        settledAt: NOW - 15 * DAY,
       },
     };
 

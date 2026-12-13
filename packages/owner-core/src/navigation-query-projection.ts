@@ -961,17 +961,19 @@ type DirectorySectionKind = "active" | "snoozed" | "settled";
 
 /**
  * Where Settle and Snooze file each thread of one project. Each thread belongs
- * to exactly one section: Settled, Snoozed, or active (Pinned / Unpinned). A
- * thread inherits its nearest settled or actively snoozed ancestor unless it
- * has its own settle or active snooze. Detached children render as top-level
- * rows of their section without editing `parentThreadId`, so unsettling or
- * waking returns them to the tray they left with zero writes.
+ * to exactly one section: Settled, Snoozed, or active (Pinned / Unpinned).
+ * Settlement lives on each thread (`settledAt` with no `pinnedRank`), so a
+ * thread enters or leaves Settled independently of its parent. Snooze still
+ * inherits from an actively snoozed ancestor unless the thread is settled.
+ * Detached children render as top-level rows of their section without editing
+ * `parentThreadId`, so unsettling or waking returns them to the tray they left
+ * with zero writes.
  */
 type DirectoryThreadSections = {
   sectionOf: (thread: NavigationThreadSummary) => DirectorySectionKind;
   inSettled: (thread: NavigationThreadSummary) => boolean;
   inSnoozed: (thread: NavigationThreadSummary) => boolean;
-  /** Settled while its parent in the project is not. */
+  /** Settled state differs from its parent in the project (settled under unsettled, or unsettled under settled). */
   detachedSettled: (thread: NavigationThreadSummary) => boolean;
   /** Snoozed while its parent in the project is not. */
   detachedSnoozed: (thread: NavigationThreadSummary) => boolean;
@@ -992,7 +994,7 @@ function directoryThreadSections(
     const parent = parentOf(thread);
     return parent ? byKey.get(identityKey(parent)) : undefined;
   };
-  const inSettled = settledThreadResolver(parentThreadOf);
+  const inSettled = (thread: NavigationThreadSummary): boolean => isSettledDirectoryRoot(thread);
   const snoozedCache = new Map<NavigationThreadSummary, boolean>();
   const inSnoozed = (thread: NavigationThreadSummary): boolean => {
     if (inSettled(thread)) return false;
@@ -1000,6 +1002,7 @@ function directoryThreadSections(
     let current: NavigationThreadSummary | undefined = thread;
     let snoozed = false;
     while (current && chain.size < 32 && !chain.has(current)) {
+      if (inSettled(current)) break;
       const known = snoozedCache.get(current);
       if (known !== undefined) {
         snoozed = known;
@@ -1018,14 +1021,14 @@ function directoryThreadSections(
   const sectionOf = (thread: NavigationThreadSummary): DirectorySectionKind =>
     inSettled(thread) ? "settled" : inSnoozed(thread) ? "snoozed" : "active";
   const detachedSettled = (thread: NavigationThreadSummary): boolean => {
-    if (!isSettledDirectoryRoot(thread)) return false;
+    if (!isOrdinaryThread(thread)) return false;
     const parent = parentThreadOf(thread);
-    return parent !== undefined && !inSettled(parent);
+    return parent !== undefined && inSettled(thread) !== inSettled(parent);
   };
   const detachedSnoozed = (thread: NavigationThreadSummary): boolean => {
-    if (!isThreadSnoozed(thread, now) || inSettled(thread)) return false;
+    if (!isOrdinaryThread(thread) || !isThreadSnoozed(thread, now) || inSettled(thread)) return false;
     const parent = parentThreadOf(thread);
-    return parent !== undefined && !inSnoozed(parent) && !inSettled(parent);
+    return parent !== undefined && !inSnoozed(parent);
   };
   return {
     sectionOf,
@@ -1042,50 +1045,10 @@ function directoryThreadSections(
   };
 }
 
-function settledThreadResolver(parentThreadOf: (thread: NavigationThreadSummary) => NavigationThreadSummary | undefined) {
-  const depthLimit = 32;
-  const settledDistance = new Map<NavigationThreadSummary, number>();
-  return (thread: NavigationThreadSummary): boolean => {
-    const chain = new Set<NavigationThreadSummary>();
-    let current: NavigationThreadSummary | undefined = thread;
-    let distance: number | undefined;
-    while (current && chain.size <= depthLimit && !chain.has(current)) {
-      distance = settledDistance.get(current);
-      if (distance !== undefined) break;
-      if (isSettledDirectoryRoot(current)) {
-        distance = 0;
-        settledDistance.set(current, distance);
-        break;
-      }
-      chain.add(current);
-      current = parentThreadOf(current);
-    }
-    // Exhausting the budget says nothing about the ancestors near the end
-    // of this walk. A later read of one of them has its own full budget.
-    if (distance === undefined && current && !chain.has(current)) return false;
-    distance ??= Infinity;
-    for (const visited of [...chain].reverse()) settledDistance.set(visited, ++distance);
-    return distance <= depthLimit;
-  };
-}
-
-/** The caller certified a single leaf and at most one project for this edit.
- * Only a chain that reaches a settle needs its project boundary checked. */
-function isolatedMemberIsFiled(row: NavigationThreadSummary, directory: NavigationDirectorySummary | undefined,
-  index: NavigationQueryIndex, projection: ProjectionIndex): boolean {
-  if (isSettledDirectoryRoot(row)) return true;
-  if (!row.parentThreadId || !projection.filedThreads.size) return false;
-  const ancestors: string[] = [];
-  const reachesSettle = settledThreadResolver((thread) => {
-    const parent = parentIdentity(thread, projection.parentCandidates);
-    const ancestor = parent && projection.threadsByIdentity.get(identityKey(parent));
-    if (ancestor) ancestors.push(directoryThreadKey(ancestor));
-    return ancestor;
-  })(row);
-  if (!reachesSettle) return false;
-  return directory
-    ? ancestors.every((key) => directory.threadKeys.includes(key))
-    : !index.directories.some((project) => ancestors.some((key) => project.threadKeys.includes(key)));
+/** Settlement is per-thread, so a single row's own fields decide whether it is filed. */
+function isolatedMemberIsFiled(row: NavigationThreadSummary, _directory: NavigationDirectorySummary | undefined,
+  _index: NavigationQueryIndex, _projection: ProjectionIndex): boolean {
+  return isSettledDirectoryRoot(row);
 }
 
 function adjustChildCount(map: Map<string, number>, key: string, sign: number): number {
@@ -1113,29 +1076,16 @@ function adjustFiledMember(projection: Pick<ProjectionIndex, "filedThreads" | "f
   return bytes;
 }
 
-/** A thread stays eligible when any project presents it outside Settled. */
+/** Each thread carries its own settlement (`settledAt` without `pinnedRank`). */
 function buildSidebarFiling(index: NavigationQueryIndex, projection: Pick<ProjectionIndex,
   "threadsByIdentity" | "threadsByLegacyKey" | "parentCandidates">) {
   const filedThreads = new Set<string>();
   const filedChildren = new Map<string, number>();
   const filedViewerChildren = new Map<string, number>();
   const filing = { filedThreads, filedChildren, filedViewerChildren, parentCandidates: projection.parentCandidates };
-  if (index.threads.some(isSettledDirectoryRoot)) {
-    const placement = new Map<NavigationThreadSummary, boolean>();
-    for (const directory of index.directories) {
-      const members = directoryMemberThreads(directory, projection.threadsByLegacyKey);
-      const sections = directoryThreadSections(members, directoryParentResolver(members, projection.parentCandidates), indexNow(index));
-      for (const row of members) placement.set(row, placement.get(row) !== false && sections.inSettled(row));
-    }
-    const unassigned = settledThreadResolver((row) => {
-      const parent = parentIdentity(row, projection.parentCandidates);
-      const ancestor = parent && projection.threadsByIdentity.get(identityKey(parent));
-      return ancestor && !placement.has(ancestor) ? ancestor : undefined;
-    });
-    for (const row of index.threads) {
-      if (!(placement.get(row) ?? unassigned(row))) continue;
-      adjustFiledMember(filing, row, 1);
-    }
+  for (const row of index.threads) {
+    if (!isSettledDirectoryRoot(row)) continue;
+    adjustFiledMember(filing, row, 1);
   }
   return { filedThreads, filedChildren, filedViewerChildren };
 }
@@ -1162,16 +1112,10 @@ export function sidebarThreadIsFiled(index: NavigationQueryIndex) {
   return sidebarSettledResolver(snapshots.get(index)?.acceleration.projection ?? buildProjectionIndex(index));
 }
 
-/** The local trays Settle files away, independent of pages and project filters. */
+/** The local threads Settle files away, independent of pages and project filters. */
 export function navigationSettledThreadResolver(index: { threads: readonly NavigationThreadSummary[]; localInstanceId?: string }) {
   if (!index.threads.some((thread) => !thread.federation && isSettledDirectoryRoot(thread))) return () => false;
-  const candidates = buildParentCandidates(index);
-  const local = new Map(index.threads.filter((thread) => !thread.federation).map((thread) => [threadKey(thread), thread]));
-  const inSettled = settledThreadResolver((thread) => {
-    const parent = parentIdentity(thread, candidates);
-    return parent && !parent.ownerInstanceId ? local.get(identityKey(parent)) : undefined;
-  });
-  return (thread: NavigationThreadSummary) => !thread.federation && inSettled(thread);
+  return (thread: NavigationThreadSummary) => !thread.federation && isSettledDirectoryRoot(thread);
 }
 
 /** In a partial listing a visible row can clear an old inherited placement
@@ -1235,14 +1179,18 @@ function collectDetachedSections(
   const snoozedChildCounts = new Map<string, number>();
   for (const member of members) {
     if (!isOrdinaryThread(member)) continue;
-    if (sections.detachedSettled(member)) {
+    const isDetachedSettled = sections.detachedSettled(member);
+    if (isDetachedSettled) {
       detachedSettled.add(member);
       const key = identityKey(parentOf(member)!);
       settledChildCounts.set(key, (settledChildCounts.get(key) ?? 0) + 1);
-    } else if (sections.detachedSnoozed(member)) {
+    }
+    if (sections.detachedSnoozed(member)) {
       detachedSnoozed.add(member);
-      const key = identityKey(parentOf(member)!);
-      snoozedChildCounts.set(key, (snoozedChildCounts.get(key) ?? 0) + 1);
+      if (!isDetachedSettled) {
+        const key = identityKey(parentOf(member)!);
+        snoozedChildCounts.set(key, (snoozedChildCounts.get(key) ?? 0) + 1);
+      }
     }
   }
   return {
@@ -1287,9 +1235,11 @@ export function listNavigationDirectoryUnpinnedRoots(
   const members = directoryMemberThreads(directory, buildThreadsByLegacyKey(index));
   const parentOf = directoryParentResolver(members, buildParentCandidates(index));
   const now = indexNow(index);
+  const sections = directoryThreadSections(members, parentOf, now);
   return members
-    .filter((thread) => !thread.federation && isOrdinaryThread(thread) && !parentOf(thread)
-      && thread.pinnedRank === undefined && thread.settledAt === undefined && !isThreadSnoozed(thread, now))
+    .filter((thread) => !thread.federation && isOrdinaryThread(thread)
+      && !sections.displayParent(thread)
+      && thread.pinnedRank === undefined && !sections.inSettled(thread) && !sections.inSnoozed(thread))
     .sort(compareDirectoryMembers);
 }
 
@@ -1826,6 +1776,33 @@ function buildDirectoryRows(params: {
         else if (sections?.inSnoozed(thread)) snoozedUnpinnedThreadCount += 1;
       }
       pending.push(...children.get(key) ?? []);
+    }
+    // An unsettled thread under a settled child of a pinned root detaches into
+    // Unpinned (its display root is neither pinned, settled, nor snoozed).
+    // Include its subtree in unpinnedThreadCount so the Unpinned count matches
+    // the exact rows drawn in Unpinned.
+    if (sections) {
+      const detachedUnpinnedPending = memberThreads.filter((thread) =>
+        !visited.has(threadKey(thread))
+        && isOrdinaryThread(thread)
+        && !sections.inSettled(thread)
+        && !sections.inSnoozed(thread)
+        && !sections.displayParent(thread)
+        && thread.pinnedRank === undefined);
+      while (detachedUnpinnedPending.length) {
+        const thread = detachedUnpinnedPending.pop()!;
+        const key = threadKey(thread);
+        if (visited.has(key)) continue;
+        visited.add(key);
+        if (isOrdinaryThread(thread) && !sections.inSettled(thread) && !sections.inSnoozed(thread)) {
+          unpinnedThreadCount += 1;
+          for (const child of children.get(key) ?? []) {
+            if (!sections.detachedSettled(child) && !sections.detachedSnoozed(child)) {
+              detachedUnpinnedPending.push(child);
+            }
+          }
+        }
+      }
     }
     // Settled and Snoozed each draw a thread whose parent stays out as its own
     // row, including a sub-thread filed from a pinned tray.

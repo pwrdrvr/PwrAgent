@@ -21,6 +21,8 @@ export type NavigationArchiveMember = Pick<NavigationThreadSummary, "id" | "sour
   | "hasActiveSubAgent"
   | "hasBackgroundTasks"
   | "archivedAt"
+  | "pinnedRank"
+  | "settledAt"
   | "codexNativeSubAgent"
   | "parentThreadId"
   | "parentThreadBackend"
@@ -36,6 +38,8 @@ type MemberMetadata = Partial<Pick<
   | "hasActiveSubAgent"
   | "hasBackgroundTasks"
   | "archivedAt"
+  | "pinnedRank"
+  | "settledAt"
   | "codexNativeSubAgent"
   | "parentThreadId"
   | "parentThreadBackend"
@@ -170,6 +174,8 @@ export async function readNavigationArchiveGroup(params: {
       ...(entry.row.hasBackgroundTasks !== undefined ? { hasBackgroundTasks: entry.row.hasBackgroundTasks } : {}),
       ...(entry.row.queueCount > 0 ? { hasQueuedTurns: true } : {}),
       ...(entry.row.archivedAt !== undefined ? { archivedAt: entry.row.archivedAt } : {}),
+      ...(entry.row.pinnedRank !== undefined ? { pinnedRank: entry.row.pinnedRank } : {}),
+      ...(entry.row.settledAt !== undefined ? { settledAt: entry.row.settledAt } : {}),
       ...(entry.row.parentThreadId !== undefined ? { parentThreadId: entry.row.parentThreadId } : {}),
       ...(entry.row.parentThreadBackend !== undefined ? { parentThreadBackend: entry.row.parentThreadBackend } : {}),
       ...(entry.row.parentThreadInstanceId !== undefined ? { parentThreadInstanceId: entry.row.parentThreadInstanceId } : {}),

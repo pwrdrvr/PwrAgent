@@ -6845,6 +6845,7 @@ describe("Sidebar", () => {
       title: "Tray Child",
       updatedAt: sharedThread.updatedAt - 1,
       parentThreadId: parent.id,
+      settledAt: parent.settledAt,
       inbox: { inInbox: false },
     };
     const threads = [parent, child];

@@ -10916,20 +10916,38 @@ export class DesktopBackendRegistry {
     created: { backend: AppServerBackendKind; threadId: string },
   ): Promise<boolean> {
     const now = Date.now();
-    const localRootsByBackend = new Map<AppServerBackendKind, CreatedThreadVisibilityRow[]>();
+    const isCreated = (row: CreatedThreadVisibilityRow): boolean =>
+      !row.remote && row.backend === created.backend && row.threadId === created.threadId;
+    const localRowsByBackend = new Map<AppServerBackendKind, Map<string, CreatedThreadVisibilityRow>>();
+    const queueLocalOverlay = (threadKey: string, row: CreatedThreadVisibilityRow): void => {
+      if (row.remote || isCreated(row)) return;
+      let byKey = localRowsByBackend.get(row.backend);
+      if (!byKey) {
+        byKey = new Map();
+        localRowsByBackend.set(row.backend, byKey);
+      }
+      byKey.set(threadKey, row);
+    };
+
+    const childEntries: Array<[string, CreatedThreadVisibilityRow]> = [];
+    const localRootKeys = new Set<string>();
     let hasPin = false;
-    for (const row of directory.rowsByThreadKey.values()) {
-      if (row.parentKey) continue;
+    for (const [threadKey, row] of directory.rowsByThreadKey) {
+      if (row.parentKey) {
+        childEntries.push([threadKey, row]);
+        const parent = directory.rowsByThreadKey.get(row.parentKey);
+        if (parent) queueLocalOverlay(row.parentKey, parent);
+        continue;
+      }
       if (row.remote) {
         if (row.pinned) hasPin = true;
         else if (row.settledAt === undefined && !isThreadSnoozed(row, now)) return false;
         continue;
       }
       // The provider can list the new root before creation finishes.
-      if (row.backend === created.backend && row.threadId === created.threadId) continue;
-      const roots = localRootsByBackend.get(row.backend);
-      if (roots) roots.push(row);
-      else localRootsByBackend.set(row.backend, [row]);
+      if (isCreated(row)) continue;
+      localRootKeys.add(threadKey);
+      queueLocalOverlay(threadKey, row);
     }
 
     // Membership comes from the last complete directory read. A placement
@@ -10937,22 +10955,83 @@ export class DesktopBackendRegistry {
     // acceptance. In particular, an absent snooze on a saved overlay is awake.
     const readOverlays = this.overlayStore.getThreadListingOverlayStates ?? this.overlayStore.getThreadOverlayStates;
     const batchSize = 100;
-    for (const [backend, roots] of localRootsByBackend) {
-      for (let offset = 0; offset < roots.length; offset += batchSize) {
-        const batch = roots.slice(offset, offset + batchSize);
-        const overlays = await readOverlays.call(this.overlayStore, { backend, threadIds: batch.map((row) => row.threadId) });
-        for (const row of batch) {
-          const overlay = overlays[row.threadId];
-          if (overlay?.archiveTombstonedAt !== undefined || overlay?.archiveRetentionStartedAt !== undefined) continue;
-          if (overlay ? Boolean(overlay.pinnedRank) : row.pinned) {
-            hasPin = true;
-            continue;
+    const overlaysByThreadKey = new Map<string, ThreadOverlayState | undefined>();
+    const loadLocalOverlays = async (
+      targetsByBackend: ReadonlyMap<AppServerBackendKind, ReadonlyMap<string, CreatedThreadVisibilityRow>>,
+    ): Promise<void> => {
+      for (const [backend, rowsByKey] of targetsByBackend) {
+        const entries = [...rowsByKey.entries()];
+        for (let offset = 0; offset < entries.length; offset += batchSize) {
+          const batch = entries.slice(offset, offset + batchSize);
+          const overlays = await readOverlays.call(this.overlayStore, {
+            backend,
+            threadIds: batch.map(([, row]) => row.threadId),
+          });
+          for (const [threadKey, row] of batch) {
+            overlaysByThreadKey.set(threadKey, overlays[row.threadId]);
           }
-          const placement = overlay ?? row;
-          if (placement.settledAt === undefined && !isThreadSnoozed(placement, now)) return false;
         }
       }
+    };
+
+    await loadLocalOverlays(localRowsByBackend);
+
+    for (const threadKey of localRootKeys) {
+      const row = directory.rowsByThreadKey.get(threadKey)!;
+      const overlay = overlaysByThreadKey.get(threadKey);
+      if (overlay?.archiveTombstonedAt !== undefined || overlay?.archiveRetentionStartedAt !== undefined) continue;
+      if (overlay ? Boolean(overlay.pinnedRank) : row.pinned) {
+        hasPin = true;
+        continue;
+      }
+      const placement = overlay ?? row;
+      if (placement.settledAt === undefined && !isThreadSnoozed(placement, now)) return false;
     }
+
+    // An unsettled, unsnoozed child whose direct parent is settled detaches
+    // into Unpinned (matching `directoryThreadSections` and
+    // `paged-directory-presentation.ts`), so Unpinned is not empty.
+    if (childEntries.length > 0) {
+      const isRowSettled = (threadKey: string, row: CreatedThreadVisibilityRow): boolean => {
+        if (row.remote) return !row.pinned && row.settledAt !== undefined;
+        const overlay = overlaysByThreadKey.get(threadKey);
+        if (overlay?.archiveTombstonedAt !== undefined || overlay?.archiveRetentionStartedAt !== undefined) return false;
+        const pinned = overlay ? Boolean(overlay.pinnedRank) : row.pinned;
+        const settledAt = overlay ? overlay.settledAt : row.settledAt;
+        return !pinned && settledAt !== undefined;
+      };
+      const localChildrenToLoad = new Map<AppServerBackendKind, Map<string, CreatedThreadVisibilityRow>>();
+      const childrenOfSettledParents: Array<[string, CreatedThreadVisibilityRow]> = [];
+      for (const [threadKey, row] of childEntries) {
+        if (!row.parentKey || isCreated(row)) continue;
+        const parent = directory.rowsByThreadKey.get(row.parentKey);
+        if (!parent || !isRowSettled(row.parentKey, parent)) continue;
+        if (row.remote) {
+          if (!row.pinned && row.settledAt === undefined && !isThreadSnoozed(row, now)) return false;
+          continue;
+        }
+        childrenOfSettledParents.push([threadKey, row]);
+        if (!overlaysByThreadKey.has(threadKey)) {
+          let byKey = localChildrenToLoad.get(row.backend);
+          if (!byKey) {
+            byKey = new Map();
+            localChildrenToLoad.set(row.backend, byKey);
+          }
+          byKey.set(threadKey, row);
+        }
+      }
+      if (localChildrenToLoad.size > 0) {
+        await loadLocalOverlays(localChildrenToLoad);
+      }
+      for (const [threadKey, row] of childrenOfSettledParents) {
+        const overlay = overlaysByThreadKey.get(threadKey);
+        if (overlay?.archiveTombstonedAt !== undefined || overlay?.archiveRetentionStartedAt !== undefined) continue;
+        if (overlay ? Boolean(overlay.pinnedRank) : row.pinned) continue;
+        const placement = overlay ?? row;
+        if (placement.settledAt === undefined && !isThreadSnoozed(placement, now)) return false;
+      }
+    }
+
     return hasPin;
   }
 
@@ -14308,37 +14387,26 @@ export class DesktopBackendRegistry {
 
   /**
    * Any turn start returns a settled thread to its project's sidebar, whoever
-   * starts it. A sub-thread's turn also returns each settled ancestor, so the
-   * working thread is never filed away in a settled tray; a working thread
-   * moved under a settled one does the same. The walk follows
-   * this owner's parent links, stops at a peer's parent, a cycle or the
-   * 32-level group budget, and clears every flag in one commit.
+   * starts it. Because settlement is per thread, unsettling the working thread
+   * alone brings it into Attention and Unpinned without pulling its finished
+   * settled parent or siblings out of Settled.
    */
   async unsettleThreadAndAncestors(backend: AppServerBackendKind, threadId: string): Promise<void> {
     try {
-      const settled: Array<{ backend: AppServerBackendKind; threadId: string }> = [];
-      const seen = new Set<string>();
-      let current: { backend: AppServerBackendKind; threadId: string } | undefined = { backend, threadId };
-      while (current && seen.size < 32 && !seen.has(buildThreadIdentityKey(current.backend, current.threadId))) {
-        seen.add(buildThreadIdentityKey(current.backend, current.threadId));
-        const overlay = await this.overlayStore.getThreadOverlayState(current);
-        if (overlay?.settledAt !== undefined) settled.push(current);
-        current = overlay?.parentThreadId && !overlay.parentThreadInstanceId
-          ? { backend: overlay.parentThreadBackend ?? current.backend, threadId: overlay.parentThreadId }
-          : undefined;
-      }
-      if (!settled.length) return;
-      const changed = this.overlayStore.setThreadsSettled({ threads: settled, settled: false, at: Date.now() });
-      // One commit, one announcement per provider for the whole tray.
-      for (const changedBackend of new Set(changed.map((thread) => thread.backend))) {
-        const threadIds = changed.filter((thread) => thread.backend === changedBackend).map((thread) => thread.threadId);
-        await this.publishLocalEvent({ backend: changedBackend, notification: {
-          method: "thread/settled/updated",
-          params: { threadId: threadIds[0]!, ...(threadIds.length > 1 ? { threadIds } : {}) },
-        } });
-      }
+      const overlay = await this.overlayStore.getThreadOverlayState({ backend, threadId });
+      if (overlay?.settledAt === undefined) return;
+      const changed = this.overlayStore.setThreadsSettled({
+        threads: [{ backend, threadId }],
+        settled: false,
+        at: Date.now(),
+      });
+      if (!changed.length) return;
+      await this.publishLocalEvent({ backend, notification: {
+        method: "thread/settled/updated",
+        params: { threadId },
+      } });
     } catch (error) {
-      backendRegistryLog.warn("unsettling a working thread's tray failed", {
+      backendRegistryLog.warn("unsettling a working thread failed", {
         backend, threadId, error: error instanceof Error ? error.message : String(error),
       });
     }

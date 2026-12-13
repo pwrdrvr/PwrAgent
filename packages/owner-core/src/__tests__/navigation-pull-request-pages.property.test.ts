@@ -92,8 +92,13 @@ it("uses verified membership for a Star Map PR filter before choosing its first 
   expect(loadPullRequests).toHaveBeenCalledWith(threads.map((row) => row.prs));
 });
 
-it("passes inherited settled attachment demand to a cold Star Map and a retained cursor", async () => {
-  const threads = [thread(0), { ...thread(1), settledAt: 2 }, { ...thread(2), parentThreadId: "thread-1" }];
+it("passes per-thread settled attachment demand to a cold Star Map and a retained cursor", async () => {
+  const threads = [
+    thread(0),
+    { ...thread(1), settledAt: 2 },
+    { ...thread(2), parentThreadId: "thread-1", settledAt: 2 },
+    { ...thread(3), parentThreadId: "thread-1" },
+  ];
   const seen = new Map<string, boolean>();
   const pullRequests: NavigationPullRequestProjection = {
     read: async (refs, settled) => refs.map(({ backend, threadId }) => {
@@ -111,7 +116,7 @@ it("passes inherited settled attachment demand to a cold Star Map and a retained
   await store.readPage({ scopeKey: "owner", loadIndex, pullRequests, request: {
     protocol: 2, consumer: "star-map", pageSize: 1, query: { kind: "star-map", filters: {} },
   } });
-  expect([...seen]).toEqual([["thread-0", false], ["thread-1", true], ["thread-2", true]]);
+  expect([...seen]).toEqual([["thread-0", false], ["thread-1", true], ["thread-2", true], ["thread-3", false]]);
   seen.clear();
   const page = (cursor?: string) => store.readPage({ scopeKey: "owner", loadIndex, pullRequests, request: {
     protocol: 2, consumer: "remote-window", pageSize: 2, query: { kind: "search", text: "Thread" }, cursor,

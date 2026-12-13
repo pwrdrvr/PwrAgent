@@ -1648,7 +1648,7 @@ it("serves stored PRs that need no checkout validation without scheduling enrich
   expect(publish).not.toHaveBeenCalled();
 });
 
-it("honors a cold backend-filtered child's cross-provider settlement without listing providers", async () => {
+it("honors a cold backend-filtered child's per-thread settlement without listing providers", async () => {
   const source = createSource();
   const pr: PrSummary = { provider: "github.com", org: "fixture", repo: "project", number: 7,
     state: "pending", url: "https://github.com/fixture/project/pull/7", linkedDirectoryPaths: ["/fixture/project"] };
@@ -1656,17 +1656,23 @@ it("honors a cold backend-filtered child's cross-provider settlement without lis
   source.registry.canonicalizeNavigationPullRequests = verify;
   const placements = mocks.store.readThreadSettlementPlacement;
   placements.mockImplementation(({ backend, threadId }) => backend === "codex" && threadId === "child"
-    ? { parentThreadBackend: "claude", parentThreadId: "parent" }
-    : backend === "claude" && threadId === "parent" ? { settledAt: 1 } : undefined);
+    ? { parentThreadBackend: "claude", parentThreadId: "parent", settledAt: 1 }
+    : backend === "codex" && threadId === "unsettled-child"
+      ? { parentThreadBackend: "claude", parentThreadId: "parent" }
+      : backend === "claude" && threadId === "parent" ? { settledAt: 1 } : undefined);
   try {
     const refs = [{ backend: "codex", threadId: "child" }] as const;
     const passive = navigationPullRequestProjection({ kind: "star-map", backend: "codex", registry: source.registry });
     await expect(passive.verify([[pr]], [...refs])).resolves.toEqual([[pr]]);
     expect(verify).toHaveBeenCalledWith([pr], expect.anything(), false);
-    expect(placements.mock.calls.map(([ref]) => ref.threadId)).toEqual(["child", "parent"]);
+    expect(placements.mock.calls.map(([ref]) => ref.threadId)).toEqual(["child"]);
     verify.mockClear();
     const explicit = navigationPullRequestProjection({ kind: "exact", backend: "codex", registry: source.registry, explicitSettledDemand: true });
     await expect(explicit.verify([[pr]], [...refs])).resolves.toEqual([[pr]]);
+    expect(verify).toHaveBeenCalledExactlyOnceWith([pr], expect.anything());
+    verify.mockClear();
+    // An unsettled child under a settled cross-provider parent is not filed away.
+    await expect(passive.verify([[pr]], [{ backend: "codex", threadId: "unsettled-child" }])).resolves.toEqual([[pr]]);
     expect(verify).toHaveBeenCalledExactlyOnceWith([pr], expect.anything());
   } finally {
     placements.mockReset();

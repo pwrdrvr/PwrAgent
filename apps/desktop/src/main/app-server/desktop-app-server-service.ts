@@ -9878,24 +9878,30 @@ class DesktopAppServerService {
   }
 
   /**
-   * The thread or a local ancestor is settled. Follows this owner's parent
-   * links, as un-settling a working tray does, up to the 32-level budget.
+   * Whether the thread itself is settled. Settlement lives on each thread;
+   * optionally records local ancestors when requested for peer compatibility.
    */
   private async isFiledAway(thread: { backend: AppServerBackendKind; threadId: string },
     ancestors?: DependencyTurnSnapshot["ancestors"]): Promise<boolean> {
     const store = this.getOverlayStore();
-    const seen = new Set<string>();
-    let current: { backend: AppServerBackendKind; threadId: string } | undefined = thread;
-    while (current && seen.size < 32 && !seen.has(buildThreadIdentityKey(current.backend, current.threadId))) {
-      if (seen.size) ancestors?.push(current);
-      seen.add(buildThreadIdentityKey(current.backend, current.threadId));
-      const overlay = await store.getThreadOverlayState(current);
-      if (overlay?.settledAt !== undefined) return true;
-      current = overlay?.parentThreadId && !overlay.parentThreadInstanceId
-        ? { backend: overlay.parentThreadBackend ?? current.backend, threadId: overlay.parentThreadId }
-        : undefined;
+    const overlay = await store.getThreadOverlayState(thread);
+    const settled = overlay?.settledAt !== undefined && overlay.pinnedRank === undefined;
+    if (ancestors && overlay?.parentThreadId && !overlay.parentThreadInstanceId) {
+      const seen = new Set<string>([buildThreadIdentityKey(thread.backend, thread.threadId)]);
+      let current: { backend: AppServerBackendKind; threadId: string } | undefined = {
+        backend: overlay.parentThreadBackend ?? thread.backend,
+        threadId: overlay.parentThreadId,
+      };
+      while (current && seen.size < 32 && !seen.has(buildThreadIdentityKey(current.backend, current.threadId))) {
+        ancestors.push(current);
+        seen.add(buildThreadIdentityKey(current.backend, current.threadId));
+        const parentOverlay = await store.getThreadOverlayState(current);
+        current = parentOverlay?.parentThreadId && !parentOverlay.parentThreadInstanceId
+          ? { backend: parentOverlay.parentThreadBackend ?? current.backend, threadId: parentOverlay.parentThreadId }
+          : undefined;
+      }
     }
-    return false;
+    return settled;
   }
 
   /** Each wake source's own stop, for a thread this instance owns. */

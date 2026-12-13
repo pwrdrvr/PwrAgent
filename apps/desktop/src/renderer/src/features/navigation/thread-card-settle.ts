@@ -67,8 +67,6 @@ export type ThreadCardSettleOptions = {
   canSnooze?: boolean;
   /** Loaded descendants of the thread, checked for in-flight tray work. */
   descendants?: Iterable<ThreadCardSettleDescendant>;
-  /** True when an ancestor is already settled so this sub-thread is already in Settled. */
-  hasSettledAncestor?: boolean;
 };
 
 function activeStatusNote(refusal: ThreadSettleRefusal): string {
@@ -139,19 +137,6 @@ export function resolveThreadCardSettleButtonState(
       primaryTooltip: threadSettleRefusalText(refusal),
       statusNote: activeStatusNote(refusal),
       refusal,
-      snoozeEnabled: snoozeSupported,
-      snoozeTooltip: "Snooze choices",
-    };
-  }
-
-  if (options.hasSettledAncestor) {
-    return {
-      kind: "settled",
-      primaryLabel: "Settle",
-      primaryAction: "settle",
-      primaryDisabled: true,
-      primaryTooltip: "Already inside a settled thread",
-      statusNote: "In settled tray",
       snoozeEnabled: snoozeSupported,
       snoozeTooltip: "Snooze choices",
     };

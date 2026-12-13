@@ -43,7 +43,7 @@ export function navigationQueryFixture(
     directories?: readonly FixtureDirectory[];
     threads?: readonly NavigationThreadSummary[];
   },
-  options?: { ownerLensOrder?: boolean; now?: number },
+  options?: { ownerLensOrder?: boolean; now?: number; localInstanceId?: string },
 ): NavigationQueryPage {
   const now = options?.now ?? Date.now();
   const query = request.query;
@@ -57,7 +57,12 @@ export function navigationQueryFixture(
   const byKey = new Map(all.map((thread) => [key(thread), thread]));
   const resolveParentKey = (thread: NavigationThreadSummary) => {
     const declared = parentKey(thread);
-    if (!declared || thread.parentThreadBackend || byKey.has(declared)) return declared;
+    if (!declared || byKey.has(declared)) return declared;
+    if (options?.localInstanceId && thread.parentThreadInstanceId === options.localInstanceId && thread.parentThreadId) {
+      const localKey = navigationThreadSelectionKey({ backend: thread.parentThreadBackend ?? thread.source, threadId: thread.parentThreadId });
+      if (byKey.has(localKey)) return localKey;
+    }
+    if (thread.parentThreadBackend) return declared;
     const owner = thread.parentThreadInstanceId ?? (thread.federation?.ref.target.scope === "remote" ? thread.federation.ref.target.instanceId : undefined);
     const candidates = all.filter((candidate) => candidate.id === thread.parentThreadId
       && (candidate.federation?.ref.target.scope === "remote" ? candidate.federation.ref.target.instanceId : undefined) === owner);
@@ -81,13 +86,15 @@ export function navigationQueryFixture(
     };
     const ownSettled = (thread: NavigationThreadSummary) => !thread.pinnedRank && thread.settledAt !== undefined;
     const ownSnoozed = (thread: NavigationThreadSummary) => isThreadSnoozed(thread, now);
-    const inSettled = (thread: NavigationThreadSummary, depth = 0): boolean => ownSettled(thread)
-      || (depth < 32 && parentOf(thread) !== undefined && inSettled(parentOf(thread)!, depth + 1));
+    const inSettled = (thread: NavigationThreadSummary): boolean => ownSettled(thread);
     const inSnoozed = (thread: NavigationThreadSummary, depth = 0): boolean => !inSettled(thread)
-      && (ownSnoozed(thread) || (depth < 32 && parentOf(thread) !== undefined && inSnoozed(parentOf(thread)!, depth + 1)));
-    const detachedSettled = (thread: NavigationThreadSummary) => ownSettled(thread) && parentOf(thread) !== undefined && !inSettled(parentOf(thread)!);
-    const detachedSnoozed = (thread: NavigationThreadSummary) => ownSnoozed(thread) && !inSettled(thread)
-      && parentOf(thread) !== undefined && !inSnoozed(parentOf(thread)!) && !inSettled(parentOf(thread)!);
+      && (ownSnoozed(thread) || (depth < 32 && parentOf(thread) !== undefined && !inSettled(parentOf(thread)!) && inSnoozed(parentOf(thread)!, depth + 1)));
+    const detachedSettled = (thread: NavigationThreadSummary) => !thread.codexNativeSubAgent
+      && parentOf(thread) !== undefined
+      && inSettled(thread) !== inSettled(parentOf(thread)!);
+    const detachedSnoozed = (thread: NavigationThreadSummary) => !thread.codexNativeSubAgent
+      && ownSnoozed(thread) && !inSettled(thread)
+      && parentOf(thread) !== undefined && !inSnoozed(parentOf(thread)!);
     return { parentOf, inSettled, inSnoozed, detachedSettled, detachedSnoozed };
   };
   let threads = all;
@@ -212,8 +219,23 @@ export function navigationQueryFixture(
         }
         return root;
       };
-      const unpinnedThreadCount = members.filter((thread) => !rootInDirectory(thread).pinnedRank && !thread.codexNativeSubAgent).length;
       const sections = threadSections(members);
+      const displayRootInDirectory = (thread: NavigationPresentedThread) => {
+        let root = thread;
+        const visited = new Set<string>();
+        while (!visited.has(key(root))) {
+          visited.add(key(root));
+          if (sections.detachedSettled(root) || sections.detachedSnoozed(root)) break;
+          const parent = sections.parentOf(root);
+          if (!parent) break;
+          root = parent;
+        }
+        return root;
+      };
+      const unpinnedThreadCount = members.filter((thread) =>
+        !thread.codexNativeSubAgent
+        && (!rootInDirectory(thread).pinnedRank
+          || (!sections.inSettled(thread) && !sections.inSnoozed(thread) && !displayRootInDirectory(thread).pinnedRank))).length;
       const ordinarySettled = members.filter((thread) => !thread.codexNativeSubAgent && sections.inSettled(thread));
       const settledRootCount = ordinarySettled.filter((thread) => !sections.parentOf(thread) || sections.detachedSettled(thread)).length;
       const settledThreadCount = ordinarySettled.length;
@@ -303,8 +325,8 @@ export function navigationQueryFixture(
         ...(scopedSections && splitSettled && all.some((child) => scopedSections.detachedSettled(child) && resolveParentKey(child) === key(thread))
           ? { settledChildCount: all.filter((child) => scopedSections.detachedSettled(child) && resolveParentKey(child) === key(thread)).length }
           : {}),
-        ...(scopedSections && splitSnoozed && all.some((child) => scopedSections.detachedSnoozed(child) && resolveParentKey(child) === key(thread))
-          ? { snoozedChildCount: all.filter((child) => scopedSections.detachedSnoozed(child) && resolveParentKey(child) === key(thread)).length }
+        ...(scopedSections && splitSnoozed && all.some((child) => scopedSections.detachedSnoozed(child) && !(splitSettled && scopedSections.detachedSettled(child)) && resolveParentKey(child) === key(thread))
+          ? { snoozedChildCount: all.filter((child) => scopedSections.detachedSnoozed(child) && !(splitSettled && scopedSections.detachedSettled(child)) && resolveParentKey(child) === key(thread)).length }
           : {}),
         nativeSubAgentGroupPresent: Boolean(thread.codexNativeSubAgents?.length), nativeSubAgentCount: thread.codexNativeSubAgents?.length,
         queueCount: 0, queueState: "unknown",

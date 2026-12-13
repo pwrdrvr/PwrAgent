@@ -3087,7 +3087,7 @@ describe("app server ipc", () => {
       ...options,
     });
     const root = { ...row("filed-root", 101, { settledAt: 1 }), prAutoDispatchEnabled: true };
-    const child = row("filed-child", 102, { parentThreadId: root.id, terminal: true });
+    const child = row("filed-child", 102, { parentThreadId: root.id, settledAt: 1, terminal: true });
     const active = row("active-thread", 103);
     const rows = [root, child, active];
     overlayStoreFixture.stable = getDesktopOverlayStore();
@@ -3128,7 +3128,7 @@ describe("app server ipc", () => {
     appServerService["backgroundPrPollingEnabled"] = true;
     expect.soft(appServerService["collectPrPollTargets"]().map(({ prKey }) => prKey)).toContain(openKey);
 
-    listThreads.mockResolvedValue([moved, child, active] as never);
+    listThreads.mockResolvedValue([moved, { ...child, settledAt: undefined }, active] as never);
     emitRegistryEvent({ backend: "codex", notification: { method: "navigation/providerThreads/refreshed", params: {} } });
     await startAppServerOwnerNavigation();
     expect.soft(appServerService.isPullRequestLocallyMonitored(childKey)).toBe(true);
@@ -5521,7 +5521,7 @@ describe("app server ipc", () => {
     const store = new SqliteOverlayStore(db);
     const root = { backend: "codex" as const, threadId: "settled-root" };
     const child = { backend: "codex" as const, threadId: "settled-child" };
-    store.setThreadsSettled({ threads: [root], settled: true, at: 1 });
+    store.setThreadsSettled({ threads: [root, child], settled: true, at: 1 });
     await store.setThreadParent({ ...child, parentThreadId: root.threadId, parentThreadBackend: "codex" });
     const empty = async () => [];
     const service = appServerService as unknown as {
@@ -5546,7 +5546,7 @@ describe("app server ipc", () => {
       await appServerService.releaseSettledThreads([root, child, { backend: "codex", threadId: "never-settled" }]);
       expect(markSettledPrerequisitesDone).toHaveBeenCalledExactlyOnceWith([root, child]);
       // An Undo or turn start before the release ran un-settled the tray: it keeps everything.
-      store.setThreadsSettled({ threads: [root], settled: false, at: 2 });
+      store.setThreadsSettled({ threads: [root, child], settled: false, at: 2 });
       markSettledPrerequisitesDone.mockClear();
       readers.mockClear();
       await appServerService.releaseSettledThreads([root, child]);
@@ -5565,7 +5565,14 @@ describe("app server ipc", () => {
     const { openInMemoryStateDb } = await import("./sqlite-test-utils");
     const db = openInMemoryStateDb();
     const store = new SqliteOverlayStore(db);
-    store.setThreadsSettled({ threads: [{ backend: "codex", threadId: "settled-root" }], settled: true, at: 1 });
+    store.setThreadsSettled({
+      threads: [
+        { backend: "codex", threadId: "settled-root" },
+        { backend: "codex", threadId: "settled-child" },
+      ],
+      settled: true,
+      at: 1,
+    });
     await store.setThreadParent({ backend: "codex", threadId: "settled-child", parentThreadId: "settled-root", parentThreadBackend: "codex" });
     store.observeArchivedThreads([{ backend: "codex", threadId: "archived-worker" }], 2);
     const { THREAD_DEPENDENCY_ARCHIVED_REASON, THREAD_DEPENDENCY_SETTLED_REASON } = await import("../app-server/thread-dependency-coordinator");
@@ -13259,7 +13266,7 @@ describe("app server ipc", () => {
           expect(runtime.setEventSubscriptions).toHaveBeenLastCalledWith("continue-after-turns", [{
             sourceInstanceId: "worker", eventClasses: ["navigation"], threadSelection: { kind: "threads", threads: [child, ancestor] },
           }]);
-          store.setThreadsSettled({ threads: [ancestor], settled: true, at: 1 });
+          store.setThreadsSettled({ threads: [ancestor, child], settled: true, at: 1 });
           await appServerService.handlePeerEventForDependencies({ backend: ancestor.backend, federationTarget: target,
             notification: { method: "navigation/invalidated", params: { threadId: ancestor.threadId, sourceMethod: "thread/settled/updated" } } });
           expect((await list()).dependencies[0]?.evidence[0]?.reason).toMatch(/settled/i);

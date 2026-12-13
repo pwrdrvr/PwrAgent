@@ -74,30 +74,32 @@ function model(nodes: readonly NodeSpec[], now: number) {
   const ownSettled = (index: number) => nodes[index]!.settled && !(nodes[index]!.root && nodes[index]!.pinned);
   const ownSnoozed = (index: number) =>
     nodes[index]!.snoozedUntil !== undefined && now < nodes[index]!.snoozedUntil! && !ownSettled(index);
-  const inSettled = (index: number): boolean =>
-    ownSettled(index) || (nodes[index]!.parent >= 0 && inSettled(nodes[index]!.parent));
+  const inSettled = (index: number): boolean => ownSettled(index);
   const inSnoozed = (index: number): boolean =>
-    !inSettled(index) && (ownSnoozed(index) || (nodes[index]!.parent >= 0 && inSnoozed(nodes[index]!.parent)));
-  const rootOf = (index: number): number => (nodes[index]!.parent >= 0 ? rootOf(nodes[index]!.parent) : index);
+    !inSettled(index) && (ownSnoozed(index) || (nodes[index]!.parent >= 0 && !inSettled(nodes[index]!.parent) && inSnoozed(nodes[index]!.parent)));
   const detachedSettled = (index: number) =>
-    ownSettled(index) && nodes[index]!.parent >= 0 && !inSettled(nodes[index]!.parent);
+    nodes[index]!.parent >= 0 && inSettled(index) !== inSettled(nodes[index]!.parent);
   const detachedSnoozed = (index: number) =>
     ownSnoozed(index) && !inSettled(index) && nodes[index]!.parent >= 0
-    && !inSnoozed(nodes[index]!.parent) && !inSettled(nodes[index]!.parent);
+    && !inSnoozed(nodes[index]!.parent);
+  const displayParentIndex = (index: number): number =>
+    detachedSettled(index) || detachedSnoozed(index) ? -1 : nodes[index]!.parent;
+  const displayRootOf = (index: number): number => {
+    const parent = displayParentIndex(index);
+    return parent >= 0 ? displayRootOf(parent) : index;
+  };
   const section = (index: number): "pinned" | "unpinned" | "snoozed" | "settled" =>
     inSettled(index)
       ? "settled"
       : inSnoozed(index)
         ? "snoozed"
-        : nodes[rootOf(index)]!.pinned
+        : nodes[displayRootOf(index)]!.root && nodes[displayRootOf(index)]!.pinned
           ? "pinned"
           : "unpinned";
-  const displayParent = (index: number) =>
-    detachedSettled(index) || detachedSnoozed(index)
-      ? undefined
-      : nodes[index]!.parent >= 0
-        ? id(nodes[index]!.parent)
-        : undefined;
+  const displayParent = (index: number) => {
+    const parent = displayParentIndex(index);
+    return parent >= 0 ? id(parent) : undefined;
+  };
   return { inSettled, inSnoozed, detachedSettled, detachedSnoozed, section, displayParent };
 }
 

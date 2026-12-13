@@ -19,17 +19,19 @@ vi.mock("../codex-app-server/stdio-transport", async () => ({
 }));
 
 /**
- * Settle files a thread with its whole tray, so a working thread must never
- * sit in a settled tray. Through the owner's real registry, store and Codex
+ * Settle files a thread and its local descendants away, so a working thread
+ * must never sit in Settled. Through the owner's real registry, store and Codex
  * client, any sequence of Settle, Unsettle, turn starts and ends, and moves
  * between trays keeps that promise:
  *
- * - Settle is refused exactly while the thread or a thread in its tray works.
- * - A turn start un-settles the thread and every settled thread above it.
- * - Moving a working thread, or one whose tray works, under a settled thread
- *   un-settles the threads above it.
+ * - Settle is refused exactly while the thread or a thread in its tray works,
+ *   and otherwise settles the thread and every local descendant in its tray.
+ * - Unsettle clears the thread and its settled local descendants while leaving
+ *   settled ancestors and siblings settled.
+ * - A turn start un-settles the working thread without disturbing finished
+ *   settled ancestors or siblings.
  * - Settle and a turn start racing each other never leave the working thread
- *   filed away.
+ *   settled.
  */
 
 const THREADS = 4;
@@ -112,8 +114,8 @@ async function replay(input: Scenario): Promise<void> {
     expect({ label, settled: actual }).toEqual({ label, settled: expected });
     // The promise itself, independent of the model's bookkeeping.
     for (const thread of busy) {
-      expect({ label, working: thread, filedBy: [thread, ...ancestors(thread)].filter((other) => actual[other]) })
-        .toEqual({ label, working: thread, filedBy: [] });
+      expect({ label, working: thread, settled: actual[thread] })
+        .toEqual({ label, working: thread, settled: false });
     }
   };
 
@@ -123,15 +125,17 @@ async function replay(input: Scenario): Promise<void> {
       const response = await setLocalThreadSettled({ backend: "codex", threadId: ids[cmd.thread]!, settled: true });
       const refused = busy.has(cmd.thread) || tray(cmd.thread).some((other) => busy.has(other));
       expect({ label, refused: response.refusal !== undefined }).toEqual({ label, refused });
-      if (!refused) settled.add(cmd.thread);
+      if (!refused) {
+        for (const member of [cmd.thread, ...tray(cmd.thread)]) settled.add(member);
+      }
     } else if (cmd.kind === "unsettle") {
       await setLocalThreadSettled({ backend: "codex", threadId: ids[cmd.thread]!, settled: false });
-      settled.delete(cmd.thread);
+      for (const member of [cmd.thread, ...tray(cmd.thread)]) settled.delete(member);
     } else if (cmd.kind === "start") {
       if (busy.has(cmd.thread)) continue;
       await turn(cmd.thread, true);
       busy.add(cmd.thread);
-      for (const other of [cmd.thread, ...ancestors(cmd.thread)]) settled.delete(other);
+      settled.delete(cmd.thread);
     } else if (cmd.kind === "end") {
       if (!busy.has(cmd.thread)) continue;
       await turn(cmd.thread, false);
@@ -144,25 +148,25 @@ async function replay(input: Scenario): Promise<void> {
         parentThreadId: cmd.parent >= 0 ? ids[cmd.parent]! : null, parentThreadBackend: cmd.parent >= 0 ? "codex" : null });
       await afterLocalThreadParentChanged({ backend: "codex", threadId });
       parents[cmd.thread] = cmd.parent;
-      if ([cmd.thread, ...tray(cmd.thread)].some((other) => busy.has(other))) {
-        for (const other of [cmd.thread, ...ancestors(cmd.thread)]) settled.delete(other);
-      }
+      if (busy.has(cmd.thread)) settled.delete(cmd.thread);
     } else {
       if (busy.has(cmd.starts)) continue;
       const pending = setLocalThreadSettled({ backend: "codex", threadId: ids[cmd.thread]!, settled: true });
       await turn(cmd.starts, true);
       busy.add(cmd.starts);
       const response = await pending;
-      // Either order is allowed; the working thread is never left filed.
-      if (response.refusal === undefined) settled.add(cmd.thread);
-      for (const other of [cmd.starts, ...ancestors(cmd.starts)]) settled.delete(other);
+      // Either order is allowed; the working thread is never left settled.
+      if (response.refusal === undefined) {
+        for (const member of [cmd.thread, ...tray(cmd.thread)]) settled.add(member);
+      }
+      settled.delete(cmd.starts);
     }
     await check(label);
   }
 }
 
 describe("Settle keeps working threads out of settled trays", () => {
-  it("refuses a parent's Settle while a moved-in child works, and un-settles a tray a working thread moves into", async () => {
+  it("refuses a parent's Settle while a moved-in child works, and keeps a working moved-in child unsettled", async () => {
     // Shrunk: settle thread 1, start a turn on thread 2 (a root), move it under 1.
     await replay({ parents: [-1, -1, -1, -1], commands: [
       { kind: "settle", thread: 1 }, { kind: "start", thread: 2 }, { kind: "move", thread: 2, parent: 1 },

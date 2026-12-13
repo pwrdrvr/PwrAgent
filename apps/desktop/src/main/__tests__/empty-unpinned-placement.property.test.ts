@@ -63,6 +63,70 @@ it("pins a new root when only pins and Snoozed roots remain", () => checkPlaceme
 
 it("keeps a new root in Unpinned when a snoozed root has since woken", () => checkPlacement(["pinned", "woken"], false));
 
+it.each([
+  { label: "unsettled child of settled root", childSettled: false, underPinned: false, expectPin: false },
+  { label: "unsettled grandchild under settled child of pinned root", childSettled: false, underPinned: true, expectPin: false },
+  { label: "settled child of settled root", childSettled: true, underPinned: false, expectPin: true },
+])("matches Unpinned visibility for $label", async ({ childSettled, underPinned, expectPin }) => {
+  const cwd = expectedDir(path.join(os.tmpdir(), "pwragent-empty-unpinned-child"));
+  const directoryKey = `directory:${cwd}`;
+  const newThreadId = "new-thread";
+  const now = Date.now();
+  const summary = (id: string): AppServerThreadSummary => ({
+    id, source: "codex", title: id, titleSource: "explicit", updatedAt: now,
+    linkedDirectories: [{ id: directoryKey, kind: "local", label: "Project", path: cwd }],
+  });
+  const threads = [summary("pin-root"), summary("settled-parent"), summary("child-thread")];
+  const overlays: Record<string, ThreadOverlayState> = {
+    "codex:pin-root": {
+      backend: "codex", threadId: "pin-root", executionMode: "default", extraLinkedDirectories: [],
+      pinnedRank: "1024",
+    },
+    "codex:settled-parent": {
+      backend: "codex", threadId: "settled-parent", executionMode: "default", extraLinkedDirectories: [],
+      settledAt: now - 10,
+      ...(underPinned ? { parentThreadId: "pin-root", parentThreadBackend: "codex" as const } : {}),
+    },
+    "codex:child-thread": {
+      backend: "codex", threadId: "child-thread", executionMode: "default", extraLinkedDirectories: [],
+      parentThreadId: "settled-parent", parentThreadBackend: "codex",
+      ...(childSettled ? { settledAt: now - 10 } : {}),
+    },
+  };
+  const overlayStore = createOverlayStoreMock({ overlays });
+  const registry = createDesktopBackendRegistry({
+    codexClient: new MockBackendClient({ threads, startThreadResult: { threadId: newThreadId } }),
+    overlayStore,
+  });
+  try {
+    const snapshot = buildNavigationSnapshot({
+      backend: "all", fetchedAt: now - 2, firstSnapshot: false,
+      directoryOverlayByKey: { [directoryKey]: { directoryKey, directoryThreadsCollapsed: false } },
+      overlayByThreadKey: overlays, previousKnownThreadKeys: Object.keys(overlays), unchanged: false,
+      threads,
+    });
+    // Retain immediate parent links just like `overlay-store-sqlite.ts` does for
+    // live navigation query snapshots (legacy `buildNavigationSnapshot` flattens).
+    registry.rememberCompleteNavigationSnapshot({
+      ...snapshot,
+      threads: snapshot.threads.map((thread) => {
+        const overlay = overlays[`${thread.source}:${thread.id}`];
+        return {
+          ...thread,
+          parentThreadId: overlay?.parentThreadId,
+          parentThreadBackend: overlay?.parentThreadBackend,
+        };
+      }),
+    });
+    const { pinnedRank } = await registry.startThread({ backend: "codex", cwd });
+    const saved = await overlayStore.getThreadOverlayState({ backend: "codex", threadId: newThreadId });
+    expect({ returnedPin: pinnedRank !== undefined, savedPin: saved?.pinnedRank !== undefined })
+      .toEqual({ returnedPin: expectPin, savedPin: expectPin });
+  } finally {
+    await registry.close();
+  }
+});
+
 it("places new roots according to the sections that would show the existing roots", async () => {
   const placement = fc.constantFrom<Root>("pinned", "unpinned", "settled", "snoozed", "woken");
   await fc.assert(fc.asyncProperty(

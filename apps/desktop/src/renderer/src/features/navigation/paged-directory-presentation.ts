@@ -124,7 +124,7 @@ function selectedDirectoryFiling(
   directoryRows: ReadonlyMap<string, number>,
   now: number,
 ) {
-  let settled = isSettledThread(root);
+  const settled = isSettledThread(root);
   let snoozed = isThreadSnoozed(root, now);
   let hasParent = false;
   let child: NavigationThreadSummary | undefined = root;
@@ -145,10 +145,14 @@ function selectedDirectoryFiling(
       };
       if (!directoryRows.has(navigationThreadSelectionKey(ref))) break;
     }
+    const parent = threadsByKey.get(navigationThreadSelectionKey(ref));
+    // An unsettled thread detached from a settled parent is its own root in
+    // Unpinned/Snoozed, not hidden inside that parent's settled tray.
+    if (depth === 0 && !settled && parent && isSettledThread(parent)) break;
     hasParent = true;
-    child = threadsByKey.get(navigationThreadSelectionKey(ref));
+    child = parent;
     if (child) {
-      settled ||= isSettledThread(child);
+      if (isSettledThread(child)) break;
       snoozed ||= isThreadSnoozed(child, now);
     }
   }
@@ -247,12 +251,17 @@ export function buildPagedDirectoryPresentation(params: {
   // An all-pinned project has no Unpinned disclosure. Keep a new
   // starting row with the pins, matching the owner's automatic pin decision.
   const snoozedUnpinnedRootCount = directorySnoozedRootCount > 0 ? (params.directory.snoozedUnpinnedRootCount ?? 0) : 0;
+  const directoryUnpinnedThreadCount = Math.max(0,
+    (params.directory.unpinnedThreadCount ?? params.directory.unpinnedRootCount ?? 0)
+    - (directorySettledRootCount > 0 ? params.directory.settledUnpinnedThreadCount ?? directorySettledThreadCount : 0)
+    - (directorySnoozedRootCount > 0 ? params.directory.snoozedUnpinnedThreadCount ?? 0 : 0));
   const directoryThreadsCollapsed = params.directory.directoryThreadsCollapsed === true
     || ((params.directory.pinnedRootCount ?? 0) > 0
       && params.directory.unpinnedRootCount !== undefined
       && params.directory.unpinnedRootCount
         - (params.directory.settledUnpinnedRootCount ?? directorySettledRootCount)
-        - snoozedUnpinnedRootCount <= 0);
+        - snoozedUnpinnedRootCount <= 0
+      && directoryUnpinnedThreadCount <= 0);
   const unpinnedBase = roots.filter((thread) => !isPinnedThread(thread) && !isSettledThread(thread) && !isThreadSnoozed(thread, now));
   const unpinnedThreads = directoryThreadsCollapsed ? [] : unpinnedBase;
   if (!directoryThreadsCollapsed) {
@@ -325,13 +334,21 @@ export function buildPagedDirectoryPresentation(params: {
     inSnoozed.add(key);
     for (const child of childThreadsByParentKey.get(key) ?? []) pendingSnoozed.push(threadSummaryIdentityKey(child));
   }
+  const settledTrayFilter = (rows: NavigationThreadSummary[]): NavigationThreadSummary[] => {
+    // Preserve trays from older remote owners whose children never carry
+    // `settledAt`, while immediately removing unsettled local (or per-thread
+    // settled remote) children before the next owner page arrives.
+    const legacyRemoteTray = rows.every((row) => row.federation !== undefined && !isSettledThread(row));
+    return legacyRemoteTray ? rows : rows.filter(isSettledThread);
+  };
   if ([...childThreadsByParentKey].some(([parentKey, rows]) =>
-    (!inSettled.has(parentKey) && rows.some(isSettledThread))
+    (inSettled.has(parentKey) && settledTrayFilter(rows).length !== rows.length)
+    || (!inSettled.has(parentKey) && rows.some(isSettledThread))
     || (!inSnoozed.has(parentKey) && !inSettled.has(parentKey) && rows.some((row) => isThreadSnoozed(row, now))))) {
     childThreadsByParentKey = new Map([...childThreadsByParentKey].map(([parentKey, rows]) => [
       parentKey,
       inSettled.has(parentKey)
-        ? rows
+        ? settledTrayFilter(rows)
         : inSnoozed.has(parentKey)
           ? rows.filter((row) => !isSettledThread(row))
           : rows.filter((row) => !isSettledThread(row) && !isThreadSnoozed(row, now)),
@@ -340,10 +357,7 @@ export function buildPagedDirectoryPresentation(params: {
   return {
     directoryPinnedThreads, unpinnedThreads, selectedUnpinnedThreads, childThreadsByParentKey,
     ownerChildOrder: children.ownerChildOrder, ordinaryChildCounts, directoryThreadsCollapsed,
-    directoryUnpinnedThreadCount: Math.max(0,
-      (params.directory.unpinnedThreadCount ?? params.directory.unpinnedRootCount ?? 0)
-      - (directorySettledRootCount > 0 ? params.directory.settledUnpinnedThreadCount ?? directorySettledThreadCount : 0)
-      - (directorySnoozedRootCount > 0 ? params.directory.snoozedUnpinnedThreadCount ?? 0 : 0)),
+    directoryUnpinnedThreadCount,
     snoozedThreads, selectedSnoozedThreads, snoozedCollapsed, directorySnoozedThreadCount,
     ...(nextSnoozeWakeAt !== undefined ? { nextSnoozeWakeAt } : {}),
     settledThreads, selectedSettledThreads, settledCollapsed, directorySettledThreadCount,

@@ -63,16 +63,15 @@ function buildThreads(nodes: readonly NodeSpec[], allowSettled: boolean): Naviga
 
 /** The rule as a model, written without the implementation's helpers. */
 function model(nodes: readonly NodeSpec[]) {
-  const ownSettled = (index: number) => nodes[index]!.settled && !(nodes[index]!.root && nodes[index]!.pinned);
-  const inSettled = (index: number): boolean =>
-    ownSettled(index) || (nodes[index]!.parent >= 0 && inSettled(nodes[index]!.parent));
+  const inSettled = (index: number): boolean => nodes[index]!.settled && !(nodes[index]!.root && nodes[index]!.pinned);
+  const detached = (index: number) => nodes[index]!.parent >= 0 && inSettled(index) !== inSettled(nodes[index]!.parent);
+  const displayParentIndex = (index: number): number => detached(index) ? -1 : nodes[index]!.parent;
+  const displayRootOf = (index: number): number => displayParentIndex(index) >= 0 ? displayRootOf(displayParentIndex(index)) : index;
   const rootOf = (index: number): number => nodes[index]!.parent >= 0 ? rootOf(nodes[index]!.parent) : index;
-  const detached = (index: number) => ownSettled(index) && nodes[index]!.parent >= 0 && !inSettled(nodes[index]!.parent);
   const section = (index: number) => inSettled(index) ? "settled"
-    : nodes[rootOf(index)]!.pinned ? "pinned" : "unpinned";
-  const displayParent = (index: number) => detached(index) ? undefined
-    : nodes[index]!.parent >= 0 ? id(nodes[index]!.parent) : undefined;
-  return { inSettled, rootOf, detached, section, displayParent };
+    : (nodes[displayRootOf(index)]!.root && nodes[displayRootOf(index)]!.pinned) ? "pinned" : "unpinned";
+  const displayParent = (index: number) => displayParentIndex(index) >= 0 ? id(displayParentIndex(index)) : undefined;
+  return { inSettled, rootOf, displayRootOf, detached, section, displayParent };
 }
 
 function index(threads: NavigationThreadSummary[]): NavigationSnapshot {
@@ -137,13 +136,13 @@ function draw(snapshot: NavigationQueryIndex, trayQuery: { settled?: "exclude" }
 }
 
 describe("Settled sections in a project", () => {
-  it("keeps the 32-edge tray boundary independent of which row is read first", () => {
+  it("resolves per-thread settlement in O(1) without inheriting from ancestors", () => {
     const threads = buildThreads(Array.from({ length: 34 }, (_, index) =>
       ({ parent: index - 1, root: index === 0, pinned: false, settled: index === 0 })), true);
     const inSettled = navigationSettledThreadResolver(index(threads));
+    expect(inSettled(threads[0]!)).toBe(true);
+    expect(inSettled(threads[1]!)).toBe(false);
     expect(inSettled(threads[33]!)).toBe(false);
-    expect(inSettled(threads[32]!)).toBe(true);
-    expect(inSettled(threads[1]!)).toBe(true);
   });
 
   it("draws each thread once, in its section, under the parent that section shows", () => {
@@ -168,9 +167,11 @@ describe("Settled sections in a project", () => {
       for (const row of drawn) {
         expect(trayCounts.get(row.thread)).toBe(drawn.filter((child) => child.parent === row.thread).length);
       }
-      // A settled thread keeps its whole tray, its own settled children included.
+      // A settled child stays inside its settled parent's tray; an unsettled
+      // child detaches out of a settled parent's tray into Unpinned.
       for (const [i, node] of nodes.entries()) {
-        if (node.parent >= 0 && inSettled(node.parent)) expect(displayParent(i)).toBe(id(node.parent));
+        if (node.parent >= 0 && inSettled(node.parent) && inSettled(i)) expect(displayParent(i)).toBe(id(node.parent));
+        if (node.parent >= 0 && inSettled(node.parent) !== inSettled(i)) expect(displayParent(i)).toBeUndefined();
       }
       // Cached per-directory tray projections must match uncertified projection exactly.
       expect(draw(createNavigationQuerySnapshot(snapshot), { settled: "exclude" }))
@@ -179,12 +180,12 @@ describe("Settled sections in a project", () => {
   });
 
   it("projects settledAt and advances rowRevision on settled root and ancestry rows", () => {
-    // Shrunk counterexample: a settled parent with a child in Settled had
+    // Shrunk counterexample: a settled parent with a settled child in Settled had
     // settledAt stripped by projectNavigationRow, so the renderer filtered out
     // every row under an expanded Settled divider.
     const nodes: NodeSpec[] = [
       { parent: -1, root: true, pinned: false, settled: true },
-      { parent: 0, root: false, pinned: false, settled: false },
+      { parent: 0, root: false, pinned: false, settled: true },
     ];
     const settledThreads = buildThreads(nodes, true);
     const unsettledThreads = buildThreads(nodes, false);
@@ -202,7 +203,7 @@ describe("Settled sections in a project", () => {
     });
     expect(ancestry.map((entry) => ({ id: entry.row.id, settledAt: entry.row.settledAt }))).toEqual([
       { id: "t0", settledAt: settledThreads[0]!.settledAt },
-      { id: "t1", settledAt: undefined },
+      { id: "t1", settledAt: settledThreads[1]!.settledAt },
     ]);
   });
 
@@ -210,12 +211,13 @@ describe("Settled sections in a project", () => {
     fc.assert(fc.property(forests, (nodes) => {
       const snapshot = index(buildThreads(nodes, true));
       const row = directoryRow(snapshot);
-      const { inSettled, rootOf, displayParent } = model(nodes);
+      const { inSettled, rootOf, section, displayParent } = model(nodes);
       const all = nodes.map((_, i) => i);
       const underUnpinned = all.filter((i) => !nodes[rootOf(i)]!.pinned);
+      const detachedUnpinnedUnderPinned = all.filter((i) => nodes[rootOf(i)]!.pinned && section(i) === "unpinned");
       const settledRoots = all.filter((i) => inSettled(i) && !displayParent(i));
       expect(row.unpinnedRootCount).toBe(all.filter((i) => nodes[i]!.root && !nodes[i]!.pinned).length);
-      expect(row.unpinnedThreadCount).toBe(underUnpinned.length);
+      expect(row.unpinnedThreadCount).toBe(underUnpinned.length + detachedUnpinnedUnderPinned.length);
       if (settledRoots.length === 0) {
         expect(row).not.toHaveProperty("settledRootCount");
         expect(row).not.toHaveProperty("settledThreadCount");
@@ -271,12 +273,12 @@ describe("Settled sections in a project", () => {
     }));
   });
 
-  it("returns a settled sub-thread to its tray on Unsettle, with its parent link untouched", () => {
-    // Root r → child c → grandchild g; settle the child, then unsettle it.
+  it("returns a settled sub-thread and its settled grandchild to its tray on Unsettle, with its parent link untouched", () => {
+    // Root r → child c → grandchild g; settle c and g together, then unsettle them.
     const nodes: NodeSpec[] = [
       { parent: -1, root: true, pinned: false, settled: false },
       { parent: 0, root: false, pinned: false, settled: true },
-      { parent: 1, root: false, pinned: false, settled: false },
+      { parent: 1, root: false, pinned: false, settled: true },
     ];
     const settled = draw(index(buildThreads(nodes, true)), { settled: "exclude" }).drawn;
     expect(settled).toEqual([
@@ -345,17 +347,18 @@ function spreadIndex(nodes: readonly SpreadNode[]): NavigationSnapshot {
 
 function spreadModel(nodes: readonly SpreadNode[], dir: 0 | 1) {
   const parentIn = (index: number) => nodes[index]!.parent >= 0 && nodes[nodes[index]!.parent]!.dir === dir ? nodes[index]!.parent : -1;
-  const ownSettled = (index: number) => nodes[index]!.settled && !(nodes[index]!.root && nodes[index]!.pinned);
-  const inSettled = (index: number): boolean => ownSettled(index) || (parentIn(index) >= 0 && inSettled(parentIn(index)));
+  const inSettled = (index: number): boolean => nodes[index]!.settled && !(nodes[index]!.root && nodes[index]!.pinned);
+  const detached = (index: number) => parentIn(index) >= 0 && inSettled(index) !== inSettled(parentIn(index));
+  const displayParentIn = (index: number): number => detached(index) ? -1 : parentIn(index);
+  const displayRootIn = (index: number): number => displayParentIn(index) >= 0 ? displayRootIn(displayParentIn(index)) : index;
   const rootIn = (index: number): number => parentIn(index) >= 0 ? rootIn(parentIn(index)) : index;
   const pinnedRoot = (index: number) => nodes[index]!.root && nodes[index]!.pinned;
-  const detached = (index: number) => ownSettled(index) && parentIn(index) >= 0 && !inSettled(parentIn(index));
   const members = nodes.flatMap((node, index) => node.dir === dir ? [index] : []);
   const ordinary = members.filter((index) => !nodes[index]!.native);
   return {
-    parentIn, inSettled, rootIn, pinnedRoot, members, ordinary,
-    section: (index: number) => inSettled(index) ? "settled" : pinnedRoot(rootIn(index)) ? "pinned" : "unpinned",
-    displayParent: (index: number) => detached(index) || parentIn(index) < 0 ? undefined : id(parentIn(index)),
+    parentIn, inSettled, rootIn, displayRootIn, pinnedRoot, members, ordinary,
+    section: (index: number) => inSettled(index) ? "settled" : pinnedRoot(displayRootIn(index)) ? "pinned" : "unpinned",
+    displayParent: (index: number) => displayParentIn(index) < 0 ? undefined : id(displayParentIn(index)),
   };
 }
 
@@ -381,12 +384,15 @@ function drawSpread(snapshot: NavigationSnapshot, dir: 0 | 1) {
 }
 
 describe("Settled sections across projects", () => {
-  it("keeps an unread child visible when a second project lists it outside its settled parent's tray", () => {
+  it("keeps an unsettled unread child visible in every project and lens even when its parent is settled", () => {
     const root = { dir: 0 as const, root: true, parent: -1, native: false, pinned: false, settled: true };
     const snapshot = spreadIndex([root, { ...root, dir: 1, root: false, parent: 0, settled: false }]);
     snapshot.directories[0]!.threadKeys.push("codex:t1");
     snapshot.threads[1]!.inbox = { inInbox: true };
-    expect(drawSpread(snapshot, 0).drawn.map((row) => row.section)).toEqual(["settled", "settled"]);
+    expect(drawSpread(snapshot, 0).drawn.map((row) => ({ thread: row.thread, section: row.section }))).toEqual([
+      { thread: "t1", section: "unpinned" },
+      { thread: "t0", section: "settled" },
+    ]);
     expect(drawSpread(snapshot, 1).drawn.map((row) => row.section)).toEqual(["unpinned"]);
     for (const lens of ["inbox", "recents", "attention"] as const) {
       const page = projectNavigationQuery({ index: snapshot, request: request({ kind: "lens", lens }) });
@@ -420,7 +426,7 @@ describe("Settled sections across projects", () => {
           settledUnpinnedRootCount: directoryRow?.settledUnpinnedRootCount, settledUnpinnedThreadCount: directoryRow?.settledUnpinnedThreadCount,
         }).toEqual({ dir,
           unpinnedRootCount: roots.filter((index) => !m.pinnedRoot(index)).length,
-          unpinnedThreadCount: m.ordinary.filter((index) => !m.pinnedRoot(m.rootIn(index))).length,
+          unpinnedThreadCount: m.ordinary.filter((index) => !m.pinnedRoot(m.rootIn(index)) || (m.pinnedRoot(m.rootIn(index)) && m.section(index) === "unpinned")).length,
           ...(settledRoots.length ? {
             settledRootCount: settledRoots.length,
             settledThreadCount: m.ordinary.filter(m.inSettled).length,
@@ -435,7 +441,7 @@ describe("Settled sections across projects", () => {
 
 it("keeps a settled, unread tray out of ordinary sidebar pages and their Attention badge", () => {
   const root = { root: true, parent: -1, pinned: false, settled: true };
-  const nodes = [root, { ...root, root: false, parent: 0, settled: false }, { ...root, settled: false }];
+  const nodes = [root, { ...root, root: false, parent: 0, settled: true }, { ...root, settled: false }];
   const snapshot = index(buildThreads(nodes, true).map((row) => ({ ...row, inbox: { inInbox: true } })));
   const identities = snapshot.threads.map((thread) => ({ backend: thread.source, threadId: thread.id }));
   const queries: NavigationQuery[] = [

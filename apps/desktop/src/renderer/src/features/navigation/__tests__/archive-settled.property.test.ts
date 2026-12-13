@@ -253,6 +253,7 @@ describe("discoverArchiveSettledPlan (paged discovery)", () => {
     const local = [...owners.map((_, index) => root(`root-${index}`, index)), root("independent", owners.length)];
     const children = owners.map((owner, index) => makeThread(`child-${index}`, {
       parentThreadId: local[index]!.id, parentThreadBackend: "codex", parentThreadInstanceId: "local-id",
+      settledAt: NOW - (30 - index) * DAY_MS,
       linkedDirectories: LINKED,
       federation: {
         instanceLabel: "Studio", peerStatus: owner === "offline" ? "disconnected" : "connected",
@@ -275,7 +276,7 @@ describe("discoverArchiveSettledPlan (paged discovery)", () => {
       if (owner === "broken") throw new Error(`Invalid page quoting Federation peer ${peerId} is not connected.`);
       const threads = request.inventory === "viewer" ? [...local, ...children]
         : !remote ? local : owner === "missing" ? [] : children;
-      const page = navigationQueryFixture(request, { directories: [PROJECT_DIR], threads }, { now: NOW });
+      const page = navigationQueryFixture(request, { directories: [PROJECT_DIR], threads }, { now: NOW, localInstanceId: "local-id" });
       if (query.kind === "directory") return {
         ...page, entries: page.entries.map((entry) => entry.row.id.startsWith("root-")
           ? { ...entry, row: { ...entry.row, viewerChildCount: 1 } } : entry),
@@ -361,6 +362,7 @@ describe("discoverArchiveSettledPlan (paged discovery)", () => {
       parentThreadId: "idle-parent",
       parentThreadBackend: "codex",
       parentThreadInstanceId: "local-id",
+      settledAt: NOW - 20 * DAY_MS,
       linkedDirectories: LINKED,
       federation: {
         instanceLabel: "Peer A",
@@ -380,6 +382,7 @@ describe("discoverArchiveSettledPlan (paged discovery)", () => {
     const unloadedActiveChild = makeThread("active-child", {
       parentThreadId: "busy-tray-parent",
       parentThreadBackend: "codex",
+      settledAt: NOW - 25 * DAY_MS,
       threadStatus: "active",
       linkedDirectories: LINKED,
     });
@@ -390,6 +393,7 @@ describe("discoverArchiveSettledPlan (paged discovery)", () => {
     const unloadedQueuedChild = makeThread("queued-child", {
       parentThreadId: "queued-tray-parent",
       parentThreadBackend: "codex",
+      settledAt: NOW - 30 * DAY_MS,
       queuedTurns: [{
         queueEntryId: "q1",
         origin: "manual",
@@ -422,7 +426,7 @@ describe("discoverArchiveSettledPlan (paged discovery)", () => {
         expect(request.inventory).toBe("viewer");
         expect(request.query.roots).toBe("unpinned");
         expect(request.query.settled).toBe("only");
-        const page = navigationQueryFixture(request, { directories: [PROJECT_DIR], threads: viewerThreads }, { now: NOW });
+        const page = navigationQueryFixture(request, { directories: [PROJECT_DIR], threads: viewerThreads }, { now: NOW, localInstanceId: "local-id" });
         // Simulate viewer-mounted remote child count when local owner has no ordinary children.
         return {
           ...page,
@@ -438,7 +442,7 @@ describe("discoverArchiveSettledPlan (paged discovery)", () => {
         : request.federationTarget?.scope === "remote"
           ? remoteOwnerThreads
           : localOwnerThreads;
-      const page = navigationQueryFixture(request, { directories: [PROJECT_DIR], threads }, { now: NOW });
+      const page = navigationQueryFixture(request, { directories: [PROJECT_DIR], threads }, { now: NOW, localInstanceId: "local-id" });
       // Production `projectNavigationQuery` projects `queueCount` (omitting `queuedTurns`).
       return {
         ...page,
@@ -475,6 +479,84 @@ describe("discoverArchiveSettledPlan (paged discovery)", () => {
     // Both busy-tray-parent (unloaded active child) and queued-tray-parent (unloaded queued child) are skipped.
     expect(plan.skippedCount).toBe(2);
     expect(releaseNavigationQuery).toHaveBeenCalled();
+  });
+
+  it("never archives an unsettled child detached from a settled parent", async () => {
+    const settledParent = makeThread("settled-parent", {
+      settledAt: NOW - 20 * DAY_MS,
+      linkedDirectories: LINKED,
+    });
+    const settledChild = makeThread("settled-child", {
+      parentThreadId: "settled-parent",
+      parentThreadBackend: "codex",
+      settledAt: NOW - 20 * DAY_MS,
+      linkedDirectories: LINKED,
+    });
+    const unsettledChild = makeThread("unsettled-child", {
+      parentThreadId: "settled-parent",
+      parentThreadBackend: "codex",
+      linkedDirectories: LINKED,
+    });
+    const allThreads = [settledParent, settledChild, unsettledChild];
+    const plan = await discoverArchiveSettledPlan({
+      api: {
+        getNavigationQueryPage: async (request) =>
+          navigationQueryFixture(request, { directories: [PROJECT_DIR], threads: allThreads }, { now: NOW }),
+        releaseNavigationQuery: async () => undefined,
+        readFederationHealth: async () => ({
+          health: { instanceId: "local-id", enabled: true, role: "gateway", status: "connected", peers: [] },
+        }),
+      },
+      directoryKey: PROJECT_KEY,
+      option: optionById("7d"),
+      now: NOW,
+      loadedThreads: [],
+      canArchive: () => true,
+    });
+    expect(plan.archiveOrder.map((thread) => thread.id)).toEqual(["settled-child", "settled-parent"]);
+  });
+
+  it("never archives loaded unsettled remote children when all children are detached from a remote settled root", async () => {
+    const remoteFederation = (threadId: string) => ({
+      instanceLabel: "Peer A",
+      peerStatus: "connected" as const,
+      capabilities: ["turn_control" as const],
+      ref: {
+        backend: "codex" as const,
+        threadId,
+        target: { scope: "remote" as const, instanceId: "peer-a" },
+      },
+    });
+    const remoteSettledParent = makeThread("remote-settled-parent", {
+      settledAt: NOW - 20 * DAY_MS,
+      linkedDirectories: LINKED,
+      federation: remoteFederation("remote-settled-parent"),
+    });
+    const remoteUnsettledChild = makeThread("remote-unsettled-child", {
+      parentThreadId: "remote-settled-parent",
+      parentThreadBackend: "codex",
+      parentThreadInstanceId: "peer-a",
+      linkedDirectories: LINKED,
+      federation: remoteFederation("remote-unsettled-child"),
+    });
+    const allThreads = [remoteSettledParent, remoteUnsettledChild];
+    const plan = await discoverArchiveSettledPlan({
+      api: {
+        getNavigationQueryPage: async (request) =>
+          navigationQueryFixture(request, { directories: [PROJECT_DIR], threads: allThreads }, { now: NOW }),
+        releaseNavigationQuery: async () => undefined,
+        readFederationHealth: async () => ({
+          health: { instanceId: "local-id", enabled: true, role: "gateway", status: "connected", peers: [] },
+        }),
+      },
+      directoryKey: PROJECT_KEY,
+      option: optionById("7d"),
+      now: NOW,
+      // Both rows are loaded in the sidebar (e.g., the unsettled child sits in Unpinned).
+      loadedThreads: allThreads,
+      canArchive: remoteCapable,
+    });
+    expect(plan.archiveOrder.map((thread) => thread.id)).toEqual(["remote-settled-parent"]);
   });
 
   it("uses owner inventory in remote windows and viewer inventory in local windows", async () => {
