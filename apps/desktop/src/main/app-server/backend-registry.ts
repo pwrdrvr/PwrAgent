@@ -89,7 +89,11 @@ import { SELF_STARTED_TURN_ENTRY_PREFIX } from "./thread-pending-wakes";
 import type { LaunchpadCreationRequest, LaunchpadCreationResponse } from "@pwragent/shared/contracts/agent";
 import type { ThreadTodoMessageTarget } from "@pwragent/shared/contracts/thread-todos";
 import { formatUnavailableModelMessage } from "@pwragent/shared/unavailable-model";
-import { ClaudeBackend, ClaudeTurnActiveError } from "../claude/claude-backend";
+import {
+  ClaudeBackend,
+  ClaudeTurnActiveError,
+  isClaudeCompactTurnInput,
+} from "../claude/claude-backend";
 import {
   findAdvertisedAcpCompactCommand,
   formatAcpCompactCommandPrompt,
@@ -1536,6 +1540,7 @@ export class DesktopBackendRegistry {
     admitCheckout: (identity, cwd) => this.threadWorkspaceService.admitTurnCheckout(identity, cwd),
   });
   private readonly pendingClaudeCompactions = new Set<string>();
+  private readonly activeClaudeCompactionTurns = new Map<string, string>();
   private readonly transcriptRepairs = new Map<string, Promise<void>>();
   private readonly pendingTranscriptRepairReplays = new Map<string, AppServerThreadReplay>();
   private readonly taskMonitorWatchdogTimer?: NodeJS.Timeout;
@@ -14328,7 +14333,14 @@ export class DesktopBackendRegistry {
     if (isAcpBackendId(params.backend) && this.acpBackend.isActiveTurnCompacting(params.backend, params.threadId)) {
       return true;
     }
-    if (params.backend === "claude" && this.pendingClaudeCompactions.has(params.threadId)) {
+    if (
+      params.backend === "claude"
+      && (
+        this.pendingClaudeCompactions.has(params.threadId)
+        || this.claudeBackend.isSessionCompacting?.(params.threadId) === true
+        || this.activeClaudeCompactionTurns.get(params.threadId) === active.turnId
+      )
+    ) {
       return true;
     }
     if (
@@ -15110,8 +15122,10 @@ export class DesktopBackendRegistry {
           const instructions = providerDeliveredAgentInstructions(await this.getThreadAgentMetadata(params));
           const orientation = await owned?.readCapabilityOrientation?.();
           const messageOrigin = resolveThreadMessageOrigin(params);
+          const claudeCompactTurn = params.isCompactCommand === true || isClaudeCompactTurnInput(params.input);
           prepared = {
             ...params, input, model: modelSettings.model, reasoningEffort: modelSettings.reasoningEffort,
+            ...(claudeCompactTurn ? { isCompactCommand: true } : {}),
             messageOrigin,
             executionMode: params.executionMode ?? overlay?.executionMode,
             instructions: [orientation, instructions].filter(Boolean).join("\n\n") || undefined,
@@ -15138,8 +15152,15 @@ export class DesktopBackendRegistry {
           reviewFix: params.reviewFix, input: params.input,
         }),
         submit: async (onSessionClosed) => {
-          try { return await this.claudeBackend.startTurn({ ...prepared, onSessionClosed }); }
-          catch (error) {
+          try {
+            const started = await this.claudeBackend.startTurn({ ...prepared, onSessionClosed });
+            if (prepared.isCompactCommand) {
+              this.activeClaudeCompactionTurns.set(params.threadId, started.turnId);
+            } else {
+              this.activeClaudeCompactionTurns.delete(params.threadId);
+            }
+            return started;
+          } catch (error) {
             if (error instanceof ClaudeTurnActiveError) throw new ThreadAlreadyActiveError(error.message);
             throw error;
           }
@@ -29046,6 +29067,9 @@ export class DesktopBackendRegistry {
         threadId: notification.params.threadId,
         turnId,
       });
+      if (event.backend === "claude" && this.activeClaudeCompactionTurns.get(notification.params.threadId) === turnId) {
+        this.activeClaudeCompactionTurns.delete(notification.params.threadId);
+      }
     }
     if ((event.backend === "claude" && hadMatchingGenericActiveTurn) || retiredAcpTurn) {
       await this.adoptThreadBranchChangeFromActiveTurn({

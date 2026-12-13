@@ -542,6 +542,8 @@ type RunningTurn = {
   /** Claude did not answer the interrupt in time; the turn ends without it. */
   abandoned?: boolean;
   /** Settles once the turn has reported its end. */
+  /** True while this turn is running a `/compact` command. */
+  isCompactCommand?: boolean;
   ended: ClaudeDeferred;
 };
 
@@ -666,9 +668,17 @@ type LiveSession = {
 /** A turn is already open for the thread, so the message must wait in the queue. */
 export class ClaudeTurnActiveError extends Error {}
 
+/** Whether a Claude turn input invokes the native `/compact` slash command. */
+export function isClaudeCompactTurnInput(input: readonly AppServerTurnInputItem[]): boolean {
+  if (input.length === 0 || !input.every((item) => item.type === "text")) return false;
+  const text = input.map((item) => item.text).join("\n").trim();
+  return /^\/compact(?:\s|$)/i.test(text);
+}
+
 type ClaudeTurnParams = {
   threadId: string; input: AppServerTurnInputItem[]; model?: string; reasoningEffort?: string;
   executionMode?: ThreadExecutionMode; instructions?: string;
+  isCompactCommand?: boolean;
   readAgentMemory?: () => Promise<string | undefined>;
   mcpServers?: Options["mcpServers"];
   strictMcpConfig?: boolean;
@@ -1677,6 +1687,10 @@ export class ClaudeBackend {
     });
   }
 
+  isSessionCompacting(threadId: string): boolean {
+    return this.sessions.get(threadId)?.turn?.isCompactCommand === true;
+  }
+
   async startTurn(params: ClaudeTurnParams & {
     /**
      * Runs when the session the turn joins closes, which can be turns later.
@@ -1759,6 +1773,9 @@ export class ClaudeBackend {
     const controller = new AbortController();
     this.starting.set(threadId, controller);
     const turn = claudeTurn(threadId, ++this.authSequence);
+    if (params.isCompactCommand === true || isClaudeCompactTurnInput(params.input)) {
+      turn.isCompactCommand = true;
+    }
     let live: LiveSession | undefined;
     try {
       const { executable, version } = await this.requireInstallation();
@@ -2033,6 +2050,9 @@ export class ClaudeBackend {
     if (live.turn) throw new ClaudeTurnActiveError("A Claude turn is already active for this thread.");
     if (live.closing || this.sessions.get(threadId) !== live) return undefined;
     const turn = claudeTurn(threadId, ++this.authSequence, live.session);
+    if (params.isCompactCommand === true || isClaudeCompactTurnInput(params.input)) {
+      turn.isCompactCommand = true;
+    }
     live.turn = turn;
     live.lastTurnId = turn.turnId;
     // Claude runs prompts in order, so a dropped prompt's result comes before
