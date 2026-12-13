@@ -80,6 +80,14 @@ export function directoryFilterMatchedKeys(
   return new Set(directories.flatMap((directory) => (directory.threadFilterMatchCount ?? 0) > 0 ? [directory.key] : []));
 }
 
+/**
+ * The Directories filter's own directory index: only the projects with a
+ * match, each with its match count. A separate resource, so the shared
+ * `directory-index` (every lens's counts and every app consumer of the
+ * project list) never narrows.
+ */
+export const DIRECTORY_FILTER_INDEX_RESOURCE_ID = "directory-filter-index";
+
 /** The Settled section starts folded: open only by an explicit choice, here or saved on the owner. */
 export function directorySettledOpen(
   directory: Pick<NavigationDirectoryRow, "key" | "settledCollapsed">,
@@ -139,6 +147,8 @@ export function buildNavigationWindowDemand(params: {
    * every other lens.
    */
   directoryFilter?: NavigationThreadFilter;
+  /** The rows of the `DIRECTORY_FILTER_INDEX_RESOURCE_ID` page for this filter, once loaded. */
+  filterDirectories?: readonly NavigationDirectoryRow[];
 }): Map<string, NavigationQueryRequest> {
   const demand = new Map<string, NavigationQueryRequest>();
   const request = (query: NavigationQueryRequest["query"], pageSize = 10): NavigationQueryRequest => ({
@@ -151,8 +161,9 @@ export function buildNavigationWindowDemand(params: {
   const reactions = reactionFilter ? { reactions: reactionFilter } : {};
   const threadFilter = params.browseMode === "directories" ? normalizeNavigationThreadFilter(params.directoryFilter) : undefined;
   // Descriptors provide authoritative counts for collapsed directories and all lenses.
-  // A Directories filter lists only projects with a match; counts stay whole.
-  demand.set("directory-index", request({ kind: "directory-index", ...(threadFilter ? { threadFilter } : {}) }, 100));
+  demand.set("directory-index", request({ kind: "directory-index" }, 100));
+  // A Directories filter reads its matching projects on their own.
+  if (threadFilter) demand.set(DIRECTORY_FILTER_INDEX_RESOURCE_ID, request({ kind: "directory-index", threadFilter }, 100));
   if (params.selectedRef) {
     demand.set("selected-context", { ...request({ kind: "exact", identities: [params.selectedRef], includeAncestry: true,
       ...(params.browseMode === "directories" ? { ancestryScope: "directory" as const } : {}) }, 100),
@@ -173,8 +184,9 @@ export function buildNavigationWindowDemand(params: {
     // lists its matches flat: no Settled or Snoozed section, no trays. An
     // owner that predates the filter sends no match counts, so its projects
     // keep their folds and the viewer filters their rows.
-    const matched = directoryFilterMatchedKeys(params.directories);
-    for (const directory of params.directories) {
+    const filterDirectories = params.filterDirectories ?? [];
+    const matched = filterDirectories.length === 0 ? undefined : directoryFilterMatchedKeys(filterDirectories);
+    for (const directory of matched ? filterDirectories : params.directories) {
       if (params.removedDirectoryKeys?.includes(directory.key)) continue;
       const expanded = matched ? matched.has(directory.key)
         : params.expandedByKey[directory.key] ?? params.selectedDirectoryKeys?.includes(directory.key) ?? false;

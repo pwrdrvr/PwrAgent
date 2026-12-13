@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type SyntheticEvent } from "react";
-import { navigationThreadHasUnreadTurnFailure, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { navigationThreadInAttentionScope, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import {
   formatSnoozeWakeTime,
   isThreadSnoozed,
@@ -452,9 +452,9 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
 
       {thread.agent ? <AgentThreadChip threadRow /> : null}
 
-      {navigationThreadHasUnreadTurnFailure(thread) ? (
-        // Until the thread is read: the same rule as the Attention card's
-        // Failed row, so the chip and the count agree.
+      {navigationThreadInAttentionScope(thread, "failed", { now: snoozeClockNow ?? Date.now() }) ? (
+        // Until the thread is read, and through Snooze only for a failure
+        // since it was snoozed: the Failed count's own rule, so they agree.
         <span
           aria-label="A turn failed"
           role="img"

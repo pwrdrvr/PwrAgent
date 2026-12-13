@@ -92,6 +92,7 @@ import type {
   MessagingThreadBindingSummary,
   NavigationAttentionScope,
   NavigationCounts,
+  NavigationDirectoryRow,
   NavigationReactionFacet,
   NavigationReactionFilter,
   NavigationRelativePinMove,
@@ -1690,6 +1691,7 @@ function SidebarContent(props: SidebarProps) {
     filter: props.directoryFilter,
     resources: props.pagedNavigation?.resources,
     directories: props.directories,
+    fromRow: directoryRowAsSummary,
     now: props.snoozeClockNow,
     approvalRequestThreadKeys: props.approvalRequestThreadKeys,
     inputRequestThreadKeys: props.inputRequestThreadKeys,
@@ -6683,6 +6685,11 @@ function promoteChildrenOfFilteredParents(
       ? { ...entry, placement: { kind: "root" } } : entry));
   }
   return result;
+}
+
+/** A filter-index row the window's list does not hold yet, as the list draws it. */
+function directoryRowAsSummary(row: NavigationDirectoryRow): NavigationDirectorySummary {
+  return row;
 }
 
 /**

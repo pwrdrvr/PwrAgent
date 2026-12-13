@@ -1,11 +1,17 @@
 import "@testing-library/jest-dom/vitest";
 import axe from "axe-core";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, renderHook, screen, within } from "@testing-library/react";
 import type { ComponentProps } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
-import type { NavigationDirectorySummary, NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import type { NavigationDirectorySummary, NavigationQueryRequest, NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { DIRECTORY_FILTER_INDEX_RESOURCE_ID } from "../../../lib/navigation-window-demand";
+import { createNavigationPageState } from "../../../lib/navigation-query-state";
+import type { NavigationWindowResource } from "../../../lib/navigation-window-queries";
+import { navigationQueryFixture } from "../../../test/navigation-query-fixture";
 import { FixtureSidebar as Sidebar } from "../../../test/navigation-presentation-fixture";
+import { ThreadMetaChips } from "../ThreadMetaChips";
+import { useDirectoryThreadFilter } from "../useDirectoryThreadFilter";
 
 // The operator's report: an Antigravity thread sat Held behind a Continuing
 // dependency and could only be found by scrolling. Attention's card had no
@@ -217,5 +223,47 @@ describe("Continue After delivery to review", () => {
     expect(within(browser).getByText("Delivery to review · 1 project")).toBeInTheDocument();
     expect(within(browser).getByText("Bring-up continuation")).toBeInTheDocument();
     expect(within(browser).queryByText("Quiet thread")).toBeNull();
+  });
+});
+
+describe("review fixes", () => {
+  it("draws a matching project the window's own list does not hold", () => {
+    // The shared index's page held only dormer; the filter's own index also names riser.
+    const riserHeld = thread("riser-held", "riser", { queueHeld: true });
+    const population = [...threads, riserHeld];
+    const owned = ["dormer", "pwragnt", "riser"].map((name) => project(name, population));
+    const request: NavigationQueryRequest = { protocol: 2, consumer: "main-sidebar", pageSize: 100,
+      query: { kind: "directory-index", threadFilter: { state: "held" } } };
+    const page = navigationQueryFixture(request, { directories: owned, threads: population }, { now: NOW });
+    const resources = new Map<string, NavigationWindowResource>([[DIRECTORY_FILTER_INDEX_RESOURCE_ID,
+      { id: DIRECTORY_FILTER_INDEX_RESOURCE_ID, loading: false, state: { ...createNavigationPageState(request), page, stale: false } }]]);
+    const dormer: Array<{ key: string; fromRow?: true }> = [{ key: "directory:/repos/dormer" }];
+    const { result } = renderHook(() => useDirectoryThreadFilter({
+      active: true, filter: { state: "held" }, resources, directories: dormer, fromRow: (row) => ({ key: row.key, fromRow: true as const }),
+    }));
+    expect(result.current.directories.map((directory) => directory.key)).toEqual(
+      ["directory:/repos/dormer", "directory:/repos/pwragnt", "directory:/repos/riser"]);
+    // The window's own row wins where it has one.
+    expect(result.current.directories[0]).toBe(dormer[0]);
+    expect(result.current.directories[2]).toEqual({ key: "directory:/repos/riser", fromRow: true });
+    expect(result.current.matches?.total).toBe(3);
+  });
+
+  it("keeps an owner-matched read thread that waits on an approval this window cannot see", () => {
+    const { result } = renderHook(() => useDirectoryThreadFilter({
+      active: true, filter: { state: "review" }, directories: [], fromRow: (row) => row, now: NOW,
+    }));
+    const awaitingApproval = { ...thread("approval", "riser"), needsInput: true } as NavigationThreadSummary;
+    expect(result.current.matcher?.matches(awaitingApproval)).toBe(true);
+    expect(result.current.matcher?.matches(thread("plain", "riser"))).toBe(false);
+  });
+
+  it("marks a snoozed thread Failed only for a failure since it was snoozed, as its count does", () => {
+    const beforeSnooze = thread("snoozed", "riser", { lastTurnFailedAt: 200, snoozedAt: 300, snoozedUntil: NOW + 1_000 });
+    const { unmount } = render(<ThreadMetaChips thread={beforeSnooze} snoozeClockNow={NOW} />);
+    expect(screen.queryByRole("img", { name: "A turn failed" })).toBeNull();
+    unmount();
+    render(<ThreadMetaChips thread={{ ...beforeSnooze, lastTurnFailedAt: 400 }} snoozeClockNow={NOW} />);
+    expect(screen.getByRole("img", { name: "A turn failed" })).toBeInTheDocument();
   });
 });

@@ -77,10 +77,11 @@ function usePresentationOwner(props: FixtureProps) {
     return page;
   };
   const mode = props.browseMode ?? "directories";
-  // As the real demand: a Directories filter rides the index and each
-  // matching project's Pinned and Unpinned pages.
+  // As the real demand: a Directories filter reads its own directory index
+  // beside the shared one, then each matching project's Pinned and Unpinned pages.
   const threadFilter = mode === "directories" ? normalizeNavigationThreadFilter(props.directoryFilter) : undefined;
-  const index = add("directory-index", { kind: "directory-index", ...(threadFilter ? { threadFilter } : {}) });
+  const index = add("directory-index", { kind: "directory-index" });
+  const filterIndex = threadFilter ? add("directory-filter-index", { kind: "directory-index", threadFilter }) : undefined;
   if (selectedThread) add("selected-context", { kind: "exact", includeAncestry: true,
     ...((props.browseMode ?? "directories") === "directories" ? { ancestryScope: "directory" as const } : {}), identities: [{
     backend: selectedThread.source, threadId: selectedThread.id,
@@ -129,7 +130,7 @@ function usePresentationOwner(props: FixtureProps) {
       add(`directory-settled:${directory.key}`, { kind: "directory", directoryKey: directory.key, roots: "unpinned", settled: "only" });
     }
   }
-  for (const directory of threadFilter ? index.directories ?? [] : []) {
+  for (const directory of filterIndex?.directories ?? []) {
     add(`directory-pins:${directory.key}`, { kind: "directory", directoryKey: directory.key, roots: "pinned", threadFilter });
     add(`directory:${directory.key}`, { kind: "directory", directoryKey: directory.key, roots: "unpinned", threadFilter });
   }
