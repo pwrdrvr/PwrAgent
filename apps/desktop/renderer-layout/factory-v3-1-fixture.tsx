@@ -591,7 +591,6 @@ const localItems: FactoryLocalItem[] = [
 ];
 
 const api: Partial<DesktopApi> = {
-  platform,
   getNavigationLaunchpadConfig: async () => ({
     protocol: NAVIGATION_QUERY_PROTOCOL_VERSION,
     revision: "fixture",
