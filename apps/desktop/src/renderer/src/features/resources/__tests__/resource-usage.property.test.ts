@@ -9,10 +9,17 @@ import { usageChart } from "../resource-usage";
  * - Bars are fixed and clock-aligned: the last one holds `now` (or the
  *   newest point, when a snapshot lands between clock ticks), and each
  *   covers exactly one bucket, so the chart only moves a whole bar at a time.
- * - A bar is the busiest single moment of its bucket — the most held plus
- *   waiting, then the most held — evaluated on the step function from the
- *   bucket's start (or `observedSince`) through the bucket's end or now.
+ * - A finished bar is the busiest single moment of its bucket — the most
+ *   held plus waiting, then the most held — evaluated on the step function
+ *   from the bucket's start (or `observedSince`) through the bucket's end.
  *   Held and waiting therefore never come from two different moments.
+ * - The bar holding now is live while reads are still answered: it shows
+ *   the value in force at now, so it moves with the data and agrees with
+ *   the holder and queue beside it. An earlier, busier moment in the same
+ *   bucket must not stand in for now (6 held + 48 waiting outranked the
+ *   18 held + 30 waiting in force once a queued request was granted). When
+ *   reads stopped inside the current bucket, nothing is known at now, so it
+ *   keeps the busiest observed moment and is not live.
  * - A bar wholly before `observedSince`, or wholly from `unobservedSince`
  *   on, is unobserved and empty; a bar that straddles either draws only
  *   what was observed.
@@ -47,7 +54,7 @@ function valueAt(usage: ResourceUsageHistory, at: number) {
 }
 
 describe("usageChart", () => {
-  it("draws each bucket's busiest observed moment", () => {
+  it("draws each finished bucket's busiest observed moment and the current bucket live", () => {
     fc.assert(fc.property(history, ({ observedOffset, steps, lag, unobservedAfter, sharing }) => {
       let at = T0;
       const points = steps.map(({ gap, held, waiting }) => ({ at: (at += gap), held, waiting }));
@@ -92,13 +99,41 @@ describe("usageChart", () => {
           if (!seen || total > 0 || (total === 0 && value.held > best.held)) best = value;
           seen = true;
         }
-        expect({ held: bar.held, waiting: bar.waiting }).toEqual({ held: best.held, waiting: best.waiting });
+        const live = index === chart.bars.length - 1 && observedEnd > now && now >= usage.observedSince
+          ? valueAt(usage, now)
+          : undefined;
+        const expected = live ?? best;
+        expect({ bar: index, held: bar.held, waiting: bar.waiting, live: bar.live === true })
+          .toEqual({ bar: index, held: expected.held, waiting: expected.waiting, live: live !== undefined });
         expect(chart.scaleMax).toBeGreaterThanOrEqual(bar.held + bar.waiting);
       }
       expect({ held: chart.peakHeld, waiting: chart.peakWaiting }).toEqual(peaks);
       expect(chart.scaleMax).toBeGreaterThanOrEqual(chart.capacity);
       expect(chart.capacity).toBe(sharing.mode === "counted" ? sharing.capacity : 1);
     }));
+  });
+
+  // The reported screen: a 4-slot holder ended and an 18-slot request was
+  // granted inside the current bucket. The busier moment before the grant
+  // (54 units) outranked the 48 in force, so "Now" read 6 held beside a
+  // holder of 18 while the machine ran at 18 busy CPUs.
+  it("shows the value in force now, not an earlier busier moment, on the current bar", () => {
+    const sharing: ResourceSharing = { mode: "counted", capacity: 18, inUse: 18, unitLabel: "CPU slot" };
+    const usage: ResourceUsageHistory = {
+      observedSince: T0 - 60_000,
+      points: [
+        { at: T0 - 60_000, held: 6, waiting: 40 },
+        { at: T0 + 1_000, held: 6, waiting: 48 },
+        { at: T0 + 5_000, held: 18, waiting: 30 },
+      ],
+    };
+    const chart = usageChart({ sharing, usage }, T0 + 10_000)!;
+    const current = chart.bars[chart.bars.length - 1];
+    expect({ held: current.held, waiting: current.waiting, live: current.live }).toEqual({ held: 18, waiting: 30, live: true });
+    expect({ held: chart.peakHeld, waiting: chart.peakWaiting }).toEqual({ held: 18, waiting: 48 });
+    // The finished bucket before it is still its busiest moment.
+    const previous = chart.bars[chart.bars.length - 2];
+    expect({ held: previous.held, waiting: previous.waiting, live: previous.live }).toEqual({ held: 6, waiting: 40, live: undefined });
   });
 
   it("draws nothing without history", () => {
