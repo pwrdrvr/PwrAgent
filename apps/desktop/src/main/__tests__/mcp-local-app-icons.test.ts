@@ -8,6 +8,7 @@ import { encodeRgbaPng } from "../settings/local-app-icon-formats";
 import {
   createLocalMcpAppIconResolver,
   extractDesktopExecCommand,
+  extractLinuxWrapperTargets,
   extractMacAppBundlesFromText,
   extractOwningAppStem,
   extractWindowsCommandLinePaths,
@@ -156,6 +157,9 @@ describe("mcp-local-app-icons pure parsers", () => {
       noDisplay: false,
     });
     expect(extractDesktopExecCommand('env -u DISPLAY /usr/bin/code --new-window %F')).toBe("/usr/bin/code");
+    expect(
+      extractLinuxWrapperTargets('#!/bin/sh\nexec "/opt/1Password/1password-mcp" "$@"\n'),
+    ).toEqual(["/opt/1Password/1password-mcp"]);
 
     const procTcp = [
       "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode",
@@ -186,7 +190,12 @@ describe("mcp-local-app-icons pure parsers", () => {
 });
 
 describe("createLocalMcpAppIconResolver across macOS, Windows, and Linux", () => {
-  it("macOS: resolves direct .app binaries, symlinks, inode-matched binaries, wrapper scripts, and loopback/IPC listeners", async () => {
+  // POSIX-filesystem integration tests: macOS `.app` bundle/wrapper parsers and
+  // Linux FreeDesktop `.desktop` / `XDG_DATA_DIRS` / `#!` wrapper parsers
+  // require POSIX `/`-rooted temp paths rather than Windows `C:\...` paths.
+  it.skipIf(process.platform === "win32")(
+    "macOS: resolves direct .app binaries, symlinks, inode-matched binaries, wrapper scripts, and loopback/IPC listeners",
+    async () => {
     const appsRoot = path.join(tempDir, "Applications");
     const pwrDiskApp = path.join(appsRoot, "PwrDisk.app");
     const pwrDiskBin = path.join(pwrDiskApp, "Contents", "MacOS", "pwrdisk");
@@ -375,7 +384,9 @@ describe("createLocalMcpAppIconResolver across macOS, Windows, and Linux", () =>
     expect(readWindowsFileIcon).not.toHaveBeenCalled();
   });
 
-  it("Linux: resolves .desktop -> XDG hicolor icon for symlinked /opt app binaries and rejects scripted SVGs", async () => {
+  it.skipIf(process.platform === "win32")(
+    "Linux: resolves .desktop -> XDG hicolor icon for symlinked /opt app binaries and rejects scripted SVGs",
+    async () => {
     const xdgData = path.join(tempDir, "xdg-share");
     const desktopDir = path.join(xdgData, "applications");
     const iconDir = path.join(xdgData, "icons", "hicolor", "128x128", "apps");
