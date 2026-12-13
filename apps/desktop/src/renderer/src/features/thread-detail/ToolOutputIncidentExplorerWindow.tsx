@@ -439,7 +439,19 @@ export function ToolOutputIncidentExplorerWindow() {
   }, [desktopApi, latest, reportError, route, selected]);
 
   if (!route) {
-    return <p className="incident-explorer__error">Invalid incident explorer route.</p>;
+    return (
+      <div className="incident-explorer">
+        <header className="activity-titlebar">
+          <BrandLockup variant="activity-titlebar" />
+          <div className="activity-titlebar__breadcrumb">
+            <span className="activity-titlebar__current">Tool Output Incidents</span>
+          </div>
+          <div className="activity-titlebar__spacer" />
+          <WindowControls />
+        </header>
+        <p className="incident-explorer__error">Invalid incident explorer route.</p>
+      </div>
+    );
   }
 
   const activeTurnId = findActiveTurnId(latest);

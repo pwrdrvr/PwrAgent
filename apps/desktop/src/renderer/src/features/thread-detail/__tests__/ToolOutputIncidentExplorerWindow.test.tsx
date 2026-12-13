@@ -1865,6 +1865,23 @@ describe("ToolOutputIncidentExplorerWindow federation", () => {
       expect.objectContaining({ federationTarget: expect.anything() }),
     );
   });
+
+  it("keeps activity-titlebar and Linux WindowControls on an invalid route", async () => {
+    const runWindowControl = vi.fn(async () => undefined);
+    installApi({ platform: "linux", runWindowControl });
+    window.location.hash = "#tool-output-incidents/invalid";
+    await renderExplorer();
+
+    expect(screen.getByText("Invalid incident explorer route.")).toBeInTheDocument();
+    const header = document.querySelector("header.activity-titlebar");
+    expect(header).not.toBeNull();
+    expect(header?.querySelector(".brand-lockup")).not.toBeNull();
+    expect(header?.querySelector(".activity-titlebar__spacer")).not.toBeNull();
+    expect(screen.getByRole("button", { name: "Minimize" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Maximize" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(runWindowControl).toHaveBeenCalledWith("close");
+  });
 });
 
 describe("turn selection is shared across both turn controls", () => {
