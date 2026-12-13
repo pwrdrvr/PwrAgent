@@ -1093,6 +1093,11 @@ export class ThreadTurnQueue {
     return this.admissions.has(this.keyFor(params));
   }
 
+  /** The turn currently running through this queue is a `/compact` turn. */
+  isRunningCompaction(params: { backend: AppServerBackendKind; threadId: ThreadIdentifier }): boolean {
+    return this.runningEntries.get(this.keyFor(params))?.entry.isCompactCommand === true;
+  }
+
   /** Dispatch on this thread is temporarily paused across a boundary or handoff. */
   isDispatchSuspended(params: { backend: AppServerBackendKind; threadId: ThreadIdentifier }): boolean {
     return (this.dispatchSuspensions.get(this.keyFor(params)) ?? 0) > 0;

@@ -124,6 +124,10 @@ export interface RegistryHostPorts {
     backend: AppServerBackendKind;
     threadId: string;
   }): { backend: AppServerBackendKind; threadId: string; turnId: string } | undefined;
+  isActiveTurnCompacting(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+  }): boolean;
   getBackendLaunchpadOptions(
     backend: AppServerBackendKind,
     callerReason: BackendModelCatalogCallerReason,

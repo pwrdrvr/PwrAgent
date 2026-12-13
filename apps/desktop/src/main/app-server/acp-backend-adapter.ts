@@ -367,6 +367,7 @@ export type AcpRuntimeClient = Pick<
       | "hasOpenSessions"
       | "hasRetainableSessions"
       | "listRewindPoints"
+      | "isSessionCompacting"
       | "offersThoughtLevel"
       | "ownsSession"
       | "readProviderStatus"
@@ -3008,11 +3009,20 @@ export class AcpBackendAdapter {
       && owner.client.supportsTurnSteering?.() === true;
   }
 
+  isActiveTurnCompacting(backend: AcpBackendId, sessionId: string): boolean {
+    const owner = this.findSessionOwner(backend, sessionId) ?? this.acpClients.get(backend);
+    return owner !== undefined
+      && !owner.disposalStarted
+      && !owner.client.disconnected
+      && owner.client.isSessionCompacting?.(sessionId) === true;
+  }
+
   async steerSession(params: {
     backend: AcpBackendId;
     content: AcpPromptContentBlock[];
     interjectionId: string;
     expectedTurnId?: string;
+    rejectIfCompacting?: boolean;
     parts?: AppServerThreadMessagePart[];
     prompt?: string;
     sessionId: string;
@@ -3049,6 +3059,7 @@ export class AcpBackendAdapter {
       sessionId: params.sessionId,
       text: params.text,
       ...(params.expectedTurnId ? { expectedTurnId: params.expectedTurnId } : {}),
+      ...(params.rejectIfCompacting ? { rejectIfCompacting: true } : {}),
       ...(params.prompt !== undefined ? { prompt: params.prompt } : {}),
       ...(params.parts?.length ? { parts: params.parts } : {}),
       content: params.content,

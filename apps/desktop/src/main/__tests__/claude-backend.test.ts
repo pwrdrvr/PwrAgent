@@ -1349,6 +1349,36 @@ describe("Claude SDK backend", () => {
     await expect(f.backend.steerTurn({ threadId, expectedTurnId: started.turnId, input: [] })).rejects.toThrow("no active turn");
   });
 
+  it("tracks active /compact turns in isSessionCompacting until the turn completes", async () => {
+    const compactDone = Promise.withResolvers<void>();
+    const f = await fixture(async function* () {
+      await compactDone.promise;
+      yield { type: "result", subtype: "success", is_error: false } as unknown as SDKMessage;
+    });
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    expect(f.backend.isSessionCompacting(threadId)).toBe(false);
+
+    const started = await f.backend.startTurn({
+      threadId,
+      input: [{ type: "text", text: "/compact keep release checklist" }],
+    });
+    try {
+      expect(f.backend.isSessionCompacting(threadId)).toBe(true);
+      await expect(f.backend.steerTurn({
+        threadId,
+        expectedTurnId: started.turnId,
+        input: [{ type: "text", text: "Follow up while compacting" }],
+        rejectIfCompacting: true,
+      })).rejects.toThrow(
+        "The Claude turn is compacting and cannot accept steering",
+      );
+    } finally {
+      compactDone.resolve();
+    }
+    await f.waitForTurn();
+    expect(f.backend.isSessionCompacting(threadId)).toBe(false);
+  });
+
   it("interrupts with priority now and keeps the turn open past the cut response", async () => {
     // Shapes measured from CLI 0.3.301: the cut response ends in a success
     // result with terminal_reason "aborted_streaming" that does not
