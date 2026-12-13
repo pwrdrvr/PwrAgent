@@ -19,11 +19,21 @@ describe("parseWorktreeHeadStatus", () => {
     ["rename", `2 R. N... 100644 100644 100644 ${HEAD} ${HEAD} R100 src/b.ts\0src/a.ts`],
     ["conflict", `u UU N... 100644 100644 100644 100644 ${HEAD} ${HEAD} ${HEAD} src/a.ts`],
     ["untracked file", "? notes.txt"],
+    ["submodule at a new commit", `1 .M SC.. 160000 160000 160000 ${HEAD} ${HEAD} sub`],
+    ["submodule with tracked changes", `1 .M S.M. 160000 160000 160000 ${HEAD} ${HEAD} sub`],
   ])("reports a dirty worktree for an %s", (_label, record) => {
     expect(parseWorktreeHeadStatus(`# branch.oid ${HEAD}\0${record}\0`)).toEqual({
       headOid: HEAD,
       dirty: true,
     });
+  });
+
+  // `git diff --numstat HEAD` omits a submodule whose only change is untracked
+  // content, so the thread's working-state summary shows it clean.
+  it("keeps a submodule with only untracked content clean", () => {
+    expect(parseWorktreeHeadStatus(
+      `# branch.oid ${HEAD}\x001 .M S..U 160000 160000 160000 ${HEAD} ${HEAD} sub\0`,
+    )).toEqual({ headOid: HEAD, dirty: false });
   });
 
   it("omits HEAD on an unborn branch", () => {

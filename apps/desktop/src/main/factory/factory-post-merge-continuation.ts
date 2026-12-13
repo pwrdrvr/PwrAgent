@@ -505,13 +505,16 @@ export function createFactoryPostMergeContinuationCoordinator(
       // so we never inject a fresh-branch prompt on top of local edits or new commits.
       // The HEAD probe yields, and the worktree can change while it runs, so the
       // thread snapshot's clean state is stale once it returns. The probe reports
-      // the dirty state with HEAD, and nothing else awaits before the submit.
+      // the dirty state with HEAD, and nothing else awaits before the submit. A
+      // probe that fails or reports no HEAD leaves both unverified, so it blocks.
       const primaryDir = thread.linkedDirectories[0];
-      const head = primaryDir?.path && ports.readWorktreeHead && needsHeadOidCheck(thread, attachedMergedPr)
+      const probeHead = Boolean(primaryDir?.path && ports.readWorktreeHead && needsHeadOidCheck(thread, attachedMergedPr));
+      const head = probeHead && primaryDir?.path && ports.readWorktreeHead
         ? await Promise.resolve(ports.readWorktreeHead(primaryDir.path)).catch(() => undefined)
         : undefined;
       if (
-        head?.dirty
+        (probeHead && !head?.headOid)
+        || head?.dirty
         || hasNewWorkAfterMergedPr({
           git: thread.gitWorkingState,
           headOid: head?.headOid,

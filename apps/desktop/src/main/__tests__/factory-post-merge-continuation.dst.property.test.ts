@@ -498,7 +498,12 @@ describe("factory post-merge continuation DST, scaling, and boundary audits", ()
       prNumber: 41,
       automatic: true,
     });
-    await started;
+    // Fail with a message, not a timeout, if the dispatch settles without probing.
+    const firstSettled = await Promise.race([
+      started.then(() => "probe" as const),
+      dispatch.then(() => "dispatch" as const),
+    ]);
+    expect(firstSettled).toBe("probe");
     dirtyFiles = 1;
     unpushedCommits = 0;
     finishProbe();
@@ -506,6 +511,49 @@ describe("factory post-merge continuation DST, scaling, and boundary audits", ()
     await expect(dispatch).resolves.toMatchObject({ status: "ineligible" });
     expect(submitThreadReply).not.toHaveBeenCalled();
     expect(records.get("codex:thr-dst")?.handledPrs ?? []).toEqual([]);
+  });
+
+  it.each([
+    ["fails", () => Promise.reject(new Error("git status timed out"))],
+    ["returns nothing", () => undefined],
+    ["reports no HEAD", () => ({ dirty: false })],
+  ])("does not dispatch when the HEAD probe %s", async (_label, readWorktreeHead) => {
+    const submitThreadReply = vi.fn(async () => ({ turnId: "turn-1" }));
+    const coordinator = createFactoryPostMergeContinuationCoordinator({
+      listLocalThreads: () => [
+        makeThread("thr-dst", {
+          gitWorkingState: {
+            dirtyFiles: 0,
+            dirtyAdditions: 0,
+            dirtyDeletions: 0,
+            untrackedFiles: 0,
+            unpushedCommits: 1,
+            baseAheadCommitCount: 1,
+            baseBranch: "main",
+          },
+          prs: [makeMergedPr(41, BASE_NOW - 120_000)],
+        }),
+      ],
+      listOpenThreadTodos: () => [makePlanTodo("thr-dst", 2)],
+      readContinuation: () => undefined,
+      saveContinuation: (rec) => ({ changed: true, record: rec }),
+      hasActiveTurn: () => false,
+      isLiveReviewRunning: () => false,
+      readProjectPolicy: () => ({ autopilotMode: "semi_auto", autoContinueAfterMerge: true }),
+      readWorktreeHead,
+      submitThreadReply,
+      now: () => BASE_NOW,
+    });
+
+    await expect(coordinator.controlThreadContinuation({
+      projectKey: OWNER_PROJECT_KEY,
+      backend: "codex",
+      threadId: "thr-dst",
+      action: "dispatch",
+      prKey: `${REPO_KEY}#41`,
+      prNumber: 41,
+    })).resolves.toMatchObject({ status: "ineligible" });
+    expect(submitThreadReply).not.toHaveBeenCalled();
   });
 
   it("scaling audit: prevents single-PR starvation, deduplicates policy reads to O(projects), skips the Git HEAD probe on clean worktrees, and lists threads once per sweep", async () => {

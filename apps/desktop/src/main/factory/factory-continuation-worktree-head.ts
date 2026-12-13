@@ -24,6 +24,10 @@ export function parseWorktreeHeadStatus(output: string): FactoryContinuationWork
       const value = record.slice(BRANCH_OID_HEADER.length).trim();
       if (/^[0-9a-f]{7,64}$/i.test(value)) headOid = value;
     } else if (/^[12u?] /.test(record)) {
+      // A submodule whose only change is untracked content inside it (`S..U`) is
+      // not a change in the thread's working-state summary (`git diff --numstat`
+      // omits it), so it does not count here either.
+      if (/^[12] /.test(record) && record.split(" ")[2] === "S..U") continue;
       dirty = true;
     }
   }

@@ -5865,9 +5865,10 @@ class DesktopAppServerService {
         }
       },
       readProjectPolicy: async (projectKey) => await this.readEffectiveFactoryContinuationPolicy(projectKey),
+      // `git status` walks the worktree, so it keeps the runner's default read timeout.
       readWorktreeHead: async (cwd) => await readFactoryContinuationWorktreeHead(
         cwd,
-        (args) => defaultThreadGitRunner(cwd, args, { timeoutMs: 5_000 }),
+        (args) => defaultThreadGitRunner(cwd, args),
       ),
       submitThreadReply: async ({ backend, threadId, prompt }) => {
         const result = await getDesktopBackendRegistry().submitThreadReply(
