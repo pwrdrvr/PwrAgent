@@ -180,13 +180,14 @@ export function ThreadTodosPanel(props: ThreadTodosPanelProps) {
     rememberedScope = next;
     setScopeState(next);
   };
-  // The chip names one thread, so its cards show under the Thread lens.
+  // The chip names one thread, so its open items show under the Thread lens.
   const revealRequest = props.revealRequest;
   useEffect(() => {
     if (!consumeThreadTodoReveal(revealRequest, threadKey)) return;
     rememberedScope = "thread";
     setScopeState("thread");
-    // The chip asked to see these cards; a folded group would hide them.
+    setShowResolved(false);
+    // The chip asked to see these items; a folded group would hide them.
     setCollapsed([collapseKey("thread", threadKey)], false);
   }, [revealRequest, threadKey, setCollapsed]);
 

@@ -176,14 +176,18 @@ export function ThreadTodoStack(props: ThreadTodoStackProps) {
     setRisingId(undefined);
   }, [threadKey]);
   // Collapse state is per thread, so a request waits until its thread is
-  // the one on screen.
+  // the one on screen — and only consumes when the stack has active cards to
+  // show, so an empty stack (e.g. a thread with only async questions) leaves
+  // the request intact for the rail's To-dos panel.
   const revealRequest = props.revealRequest;
+  const hasRevealableCard = todos.length > 0;
   useEffect(() => {
+    if (!hasRevealableCard) return;
     if (!consumeThreadTodoReveal(revealRequest, threadKey)) return;
     if (collapsedIdsByThreadKey.delete(threadKey)) {
       setCollapseVersion((current) => current + 1);
     }
-  }, [revealRequest, threadKey]);
+  }, [hasRevealableCard, revealRequest, threadKey]);
 
   const collapsedIds = collapsedIdsByThreadKey.get(threadKey);
   const collapsed = collapsedIds !== undefined

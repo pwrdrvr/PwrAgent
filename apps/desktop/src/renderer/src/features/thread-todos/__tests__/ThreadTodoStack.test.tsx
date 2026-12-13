@@ -1705,6 +1705,110 @@ describe("ThreadTodosPanel group disclosure", () => {
     expect(screen.getByRole("heading", { level: 3, name: "Revealed card" })).toBeTruthy();
   });
 
+  it("does not swallow a reveal request in an empty stack before the rail panel mounts", () => {
+    const questions = buildOperatorWaits({
+      serverRequests: [],
+      seenKeys: [],
+      questions: [
+        {
+          backend: "codex",
+          threadId: "questions-only",
+          messageId: "call_q1",
+          questions: [{ title: "Keep tracing optional?", options: [] }],
+          createdAt: 100,
+        },
+        {
+          backend: "codex",
+          threadId: "questions-only",
+          messageId: "call_q2",
+          questions: [{ title: "Enable lock-screen pairing?", options: [] }],
+          createdAt: 200,
+        },
+      ],
+    });
+    const otherCard = todo({ id: "other-card", threadId: "other-thread", title: "Unrelated card" });
+    const view = createView([otherCard], {
+      waits: questions,
+      waitsByThreadKey: new Map([["codex:questions-only", questions]]),
+      threadTitleForKey: (key) => (key === "codex:questions-only" ? "PWR-544" : "Other"),
+    });
+    const request = { threadKey: "codex:questions-only" };
+
+    // First leave the panel on All, then unmount it to mimic a collapsed rail.
+    const initialPanel = render(
+      <ThreadTodosPanel view={view} threadKey="codex:questions-only" onStartReview={vi.fn()} />,
+    );
+    fireEvent.click(screen.getByRole("tab", { name: /^All/ }));
+    initialPanel.unmount();
+
+    // While the rail is closed, the empty stack must not consume the reveal click.
+    const stack = render(
+      <ThreadTodoStack
+        threadKey="codex:questions-only"
+        todos={[]}
+        view={view}
+        onStartReview={vi.fn()}
+        revealRequest={request}
+      />,
+    );
+    expect(stack.container.firstChild).toBeNull();
+    stack.unmount();
+
+    // Opening the rail panel must still receive the unconsumed reveal request.
+    render(
+      <ThreadTodosPanel
+        view={view}
+        threadKey="codex:questions-only"
+        onStartReview={vi.fn()}
+        revealRequest={request}
+      />,
+    );
+    expect(screen.getByRole("tab", { name: /^Thread/ }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByText("Keep tracing optional?")).toBeTruthy();
+    expect(screen.getByText("Enable lock-screen pairing?")).toBeTruthy();
+    expect(screen.queryByText("Unrelated card")).toBeNull();
+  });
+
+  it("leaves Resolved view when a thread row's chip reveals open items", async () => {
+    const [question] = buildOperatorWaits({
+      serverRequests: [],
+      seenKeys: [],
+      questions: [{
+        backend: "codex",
+        threadId: "resolved-reveal",
+        messageId: "call_open",
+        questions: [{ title: "Need your decision on tracing", options: [] }],
+        createdAt: 100,
+      }],
+    });
+    const done = todo({ id: "done-1", threadId: "resolved-reveal", status: "done", title: "Finished work", resolvedAt: 50 });
+    const view = createView([], {
+      waits: [question!],
+      waitsByThreadKey: new Map([["codex:resolved-reveal", [question!]]]),
+      listResolved: vi.fn(async () => ({ todos: [done] })),
+      threadTitleForKey: () => "PWR-544",
+    });
+
+    const { rerender } = render(
+      <ThreadTodosPanel view={view} threadKey="codex:resolved-reveal" onStartReview={vi.fn()} />,
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Resolved" }));
+    });
+    expect(screen.queryByText("Need your decision on tracing")).toBeNull();
+
+    rerender(
+      <ThreadTodosPanel
+        view={view}
+        threadKey="codex:resolved-reveal"
+        onStartReview={vi.fn()}
+        revealRequest={{ threadKey: "codex:resolved-reveal" }}
+      />,
+    );
+    expect(screen.getByRole("tab", { name: /^Thread/ }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByText("Need your decision on tracing")).toBeTruthy();
+  });
+
   it("clears merge confirmation when viewerCanMerge flips to false and shows merge train running copy", () => {
     const prUrl = "https://gitlab.com/acme/orbit/-/merge_requests/42";
     const card = todo({
