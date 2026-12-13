@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.6.21 - 2026-12-13
+
+- Threads - Filter by Held, Waiting, or Failed state or by directory. Settle and unsettle individual threads in sub-thread groups, and open the To-dos rail when revealing waits or empty stacks.
+- Forge and Sidebar - Show dedicated chips for linked issues and stacks and stop polling them as pull requests. Refresh only the affected sidebar entries after a checkout's Git state changes.
+- Composer and Turn Queue - Keep the composer height and scroll position steady while editing. Queued steers no longer get held when they race with turn completion or /compact.
+- Resources - Keep CPU checkout requests in line when the initial wait ends without an explicit deadline. Show live usage on the chart's current bar.
+- Settings - Open AI Providers on the provider list with Refresh and Set up an agent in reach. Show local owning-app icons for MCP servers when available, and clear old Antigravity billing attestations when saving without one.
+- Linux - Keep Factory and Incident Explorer controls reachable and use frameless chrome for secondary windows.
+- Factory and Continue After - Prevent repeated reviews after a repair and check the checkout's commit and dirty state together before continuing after a merge.
+
 ## v1.6.20 - 2026-12-12
 
 - Federation and Outposts - Share Codex providers with authorized peers and configure federated Outposts from Settings. Federation resource checkouts are enabled by default for new configurations, and saved checkout definitions become available without a restart.
