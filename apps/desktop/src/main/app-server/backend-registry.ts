@@ -1841,7 +1841,9 @@ export class DesktopBackendRegistry {
     this.context.turnState.bindStartingOrigin(entry, turn);
     const identity = { ...turn, backend: entry.backend };
     const isPendingCodexTurn = entry.backend === "codex" && isPendingTurnId(turn.threadId, turn.turnId);
-    if (!entry.reviewFix && !isPendingCodexTurn && !this.isReviewFixTurn(identity)) {
+    if (entry.reviewFix || this.isReviewFixTurn(identity)) {
+      this.managedReviewService.observeRepairReviewInput(identity);
+    } else if (!isPendingCodexTurn) {
       this.managedReviewService.observeOperatorReviewInput(identity, entry.turnInputSource);
     }
     if ((entry.turnInputSource !== undefined || entry.reviewFix) && !terminalObserved
@@ -2156,6 +2158,9 @@ export class DesktopBackendRegistry {
     | ((args: import("@pwragent/shared/contracts/thread-dependencies").ManageThreadDependenciesRequest, provenance?: Pick<AppServerThreadMessageOrigin, "causalMessagingSource" | "causalMessagingAmbiguous">, actor?: string) => Promise<PwrAgentThreadInspectionResponse>)
     | undefined;
   private agentFollowUpToolHandler: import("./backend-registry-handlers").AgentFollowUpToolHandler | undefined;
+  private markTurnFollowUpsReviewFixHandler:
+    | ((turn: { backend: AppServerBackendKind; threadId: string; turnId: string }) => void)
+    | undefined;
   private agentNotificationToolHandler: import("./backend-registry-handlers").AgentNotificationToolHandler | undefined;
   private directoryGitStatusWriter: DirectoryGitStatusWriter | undefined;
   private readonly pendingDirectoryGitStatusKeys = new Set<string>();
@@ -3505,12 +3510,13 @@ export class DesktopBackendRegistry {
             beforeAddressingFinding: () => {
               // Both writes share the review transaction in the profile database.
               if (this.isLiveDynamicToolCall(turn.backend, turn)) {
-                this.managedReviewService.preserveReviewBudgetForRepair(turn, this.currentTurnInputSource(turn));
+                this.managedReviewService.recordReviewRepairInTransaction(turn);
               }
             },
           });
           if (outcome.addressedFinding && turn
             && this.isLiveDynamicToolCall(turn.backend, turn) && this.context.turnState.markTurnReviewFix(turn)) {
+            this.markTurnFollowUpsReviewFixHandler?.(turn);
             const cancelledReview = this.managedReviewService.cancelAgentReviewAfterFix(turn);
             if (cancelledReview) return { ...outcome, cancelledReview };
           }
@@ -4009,6 +4015,16 @@ export class DesktopBackendRegistry {
 
   setAgentFollowUpToolHandler(handler: import("./backend-registry-handlers").AgentFollowUpToolHandler | undefined): void {
     this.agentFollowUpToolHandler = handler;
+  }
+
+  setMarkTurnFollowUpsReviewFixHandler(
+    handler: ((turn: { backend: AppServerBackendKind; threadId: string; turnId: string }) => void) | undefined,
+  ): void {
+    this.markTurnFollowUpsReviewFixHandler = handler;
+  }
+
+  markQueuedTurnReviewFix(queueEntryId: string): boolean {
+    return this.threadTurnQueue.markEntryReviewFix(queueEntryId);
   }
 
   // The app-server service needs the registry before it can supply this owner binding.
@@ -12672,7 +12688,7 @@ export class DesktopBackendRegistry {
       // running turn, or start one when the thread is idle, and share that
       // delivery with whatever waits beside them. An operator's or a
       // messaging app's send keeps its own turn.
-      const result = await (isSteerableAgentTraffic(entry.messageOrigin) && delivery !== "new_turn" && !hasTurnSettings
+      const result = await (isSteerableAgentTraffic(entry.messageOrigin) && delivery !== "new_turn" && !hasTurnSettings && !entry.reviewFix
         ? this.threadTurnQueue.submitSteer(prepared, { onAdmission })
         : this.threadTurnQueue.submit(prepared, { onAdmission, queueIndex }));
       if ((turnInputSource === "desktop" || turnInputSource === "federation") && entry.messageOrigin === undefined) {
@@ -12771,6 +12787,7 @@ export class DesktopBackendRegistry {
     reasoningSummary?: AppServerReasoningSummary;
     fastMode?: boolean;
     messageOrigin?: AppServerThreadMessageOrigin;
+    reviewFix?: boolean;
     /** Names the entry in the queue and Waiting for, in place of its text. */
     title?: string;
   }, turnInputSource?: TurnInputSource): Promise<Extract<ThreadTurnQueueSubmissionResult, { status: "queued" }>> {
@@ -28845,7 +28862,9 @@ export class DesktopBackendRegistry {
         const canTransferPending = this.context.turnState.transferPendingCodexTurnInputSource(threadId, turnId, observedTurnSequence);
         if (canTransferPending) {
           const turn = { backend: "codex" as const, threadId, turnId };
-          if (pendingSource !== undefined && !pendingReviewFix && !this.isReviewFixTurn(turn)) {
+          if (pendingReviewFix || this.isReviewFixTurn(turn)) {
+            this.managedReviewService.observeRepairReviewInput(turn);
+          } else if (pendingSource !== undefined) {
             this.managedReviewService.observeOperatorReviewInput(turn, pendingSource);
           }
           this.bindCodexTurnToolAvailability(threadId, turnId);

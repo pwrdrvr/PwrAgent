@@ -701,6 +701,47 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
     }
   }
 
+  markTurnReviewFix(id: string, now: number): ScheduledThreadAction | undefined {
+    const current = this.get(id);
+    if (
+      !current
+      || current.kind !== "turn"
+      || !current.turn
+      || current.turn.reviewFix
+      || (current.status !== "scheduled"
+        && current.status !== "dispatching"
+        && current.status !== "queued"
+        && current.status !== "held")
+    ) {
+      return undefined;
+    }
+    const updated: ScheduledThreadAction = {
+      ...current,
+      turn: { ...current.turn, reviewFix: true },
+      updatedAt: now,
+    };
+    const previousRef = this.readPayloadRef(id);
+    const nextRef = this.payloadStore.write(id, payloadFromAction(updated));
+    try {
+      const result = this.stateDb.raw.prepare(
+        `UPDATE scheduled_thread_actions
+         SET updated_at = ?, payload_ref = ?
+         WHERE action_id = ?
+           AND status IN ('scheduled', 'dispatching', 'queued', 'held')
+           AND payload_ref = ?`,
+      ).run(updated.updatedAt, nextRef, id, previousRef);
+      if (result.changes !== 1) {
+        this.payloadStore.delete(nextRef);
+        return undefined;
+      }
+      this.payloadStore.delete(previousRef);
+      return updated;
+    } catch (error) {
+      this.payloadStore.delete(nextRef);
+      throw error;
+    }
+  }
+
   cancel(id: string, now: number): ScheduledThreadAction | undefined {
     return this.transition(id, ["held", "scheduled"], { status: "cancelled" }, now);
   }

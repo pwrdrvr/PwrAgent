@@ -140,6 +140,11 @@ export interface ScheduledThreadActionStorage {
     id: string,
     patch: UpdateScheduledThreadActionRecord,
   ): ScheduledThreadAction | undefined;
+  /**
+   * Retroactively marks an unstarted turn action (`scheduled`, `dispatching`,
+   * `queued`, or `held`) as `reviewFix: true` on disk.
+   */
+  markTurnReviewFix(id: string, now: number): ScheduledThreadAction | undefined;
   cancel(id: string, now: number): ScheduledThreadAction | undefined;
   dismissFailed(id: string, now: number): ScheduledThreadAction | undefined;
   claim(id: string, params: ScheduledThreadActionClaim): ScheduledThreadAction | undefined;

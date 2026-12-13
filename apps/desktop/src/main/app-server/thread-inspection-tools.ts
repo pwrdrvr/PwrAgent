@@ -150,7 +150,7 @@ export interface ThreadInspectionToolsDependencies {
  * imports the registry.
  */
 export interface ThreadInspectionToolsHost extends Pick<RegistryHostPorts,
-  "dynamicToolPermissionDenied" | "listThreads" | "ownerRelativeInstanceId" | "readCausalMessagingContext"
+  "dynamicToolPermissionDenied" | "isReviewFixTurn" | "listThreads" | "ownerRelativeInstanceId" | "readCausalMessagingContext"
   | "readThread" | "renameThread" | "resolveAgentCallerExecutionMode"
   | "threadHasActiveTurn"
   | "archiveThread"
@@ -601,11 +601,16 @@ export class ThreadInspectionTools {
       }
       // The thread is the caller's. Arguments cannot name another thread,
       // an actor or a role; the turn's stored origin supplies the contact.
-      return await host.agentFollowUpToolHandler(
-        request.args,
-        { backend: request.context.backend, threadId: request.context.threadId },
-        await host.readCausalMessagingContext(request.context),
-      );
+      const provenance = await host.readCausalMessagingContext(request.context);
+      const targetThread = { backend: request.context.backend, threadId: request.context.threadId };
+      const reviewFix = host.isReviewFixTurn(request.context);
+      const invokingTurnId = request.context.turnId?.trim() || undefined;
+      return reviewFix || invokingTurnId
+        ? await host.agentFollowUpToolHandler(request.args, targetThread, provenance, {
+            ...(reviewFix ? { reviewFix: true } : {}),
+            ...(invokingTurnId ? { invokingTurnId } : {}),
+          })
+        : await host.agentFollowUpToolHandler(request.args, targetThread, provenance);
     }
 
     if (request.operation === "notify_operator") {
