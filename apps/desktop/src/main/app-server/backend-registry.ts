@@ -4023,6 +4023,10 @@ export class DesktopBackendRegistry {
     this.markTurnFollowUpsReviewFixHandler = handler;
   }
 
+  markQueuedTurnReviewFix(queueEntryId: string): boolean {
+    return this.threadTurnQueue.markEntryReviewFix(queueEntryId);
+  }
+
   // The app-server service needs the registry before it can supply this owner binding.
   setThreadDependencyToolHandler(
     handler: ((args: import("@pwragent/shared/contracts/thread-dependencies").ManageThreadDependenciesRequest, provenance?: Pick<AppServerThreadMessageOrigin, "causalMessagingSource" | "causalMessagingAmbiguous">, actor?: string) => Promise<PwrAgentThreadInspectionResponse>) | undefined,
@@ -12684,7 +12688,7 @@ export class DesktopBackendRegistry {
       // running turn, or start one when the thread is idle, and share that
       // delivery with whatever waits beside them. An operator's or a
       // messaging app's send keeps its own turn.
-      const result = await (isSteerableAgentTraffic(entry.messageOrigin) && delivery !== "new_turn" && !hasTurnSettings
+      const result = await (isSteerableAgentTraffic(entry.messageOrigin) && delivery !== "new_turn" && !hasTurnSettings && !entry.reviewFix
         ? this.threadTurnQueue.submitSteer(prepared, { onAdmission })
         : this.threadTurnQueue.submit(prepared, { onAdmission, queueIndex }));
       if ((turnInputSource === "desktop" || turnInputSource === "federation") && entry.messageOrigin === undefined) {

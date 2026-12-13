@@ -193,6 +193,8 @@ export class ScheduledThreadActionService {
   private readonly notLockHolds = new Set<string>();
   /** Untainted follow-ups created during still-live turns, so addressing a finding taints them. */
   private readonly agentFollowUpIdsByTurn = new Map<string, Set<string>>();
+  /** Follow-up action IDs retroactively tainted while an action may be dispatching. */
+  private readonly taintedFollowUpIds = new Set<string>();
   private projectionObservationError?: string;
   private unsubscribeRegistryEvents?: () => void;
   private unsubscribeRestartGate?: () => void;
@@ -239,6 +241,7 @@ export class ScheduledThreadActionService {
     this.unsubscribeRestartGate?.();
     this.unsubscribeRestartGate = undefined;
     this.agentFollowUpIdsByTurn.clear();
+    this.taintedFollowUpIds.clear();
     // Claims intentionally expire through their lease. Releasing a queued
     // claim here is unsafe unless the registry is already quiescent, because
     // its in-memory FIFO may still start the same action during shutdown.
@@ -344,7 +347,8 @@ export class ScheduledThreadActionService {
 
   /**
    * When a live turn becomes a review-fix turn after already scheduling a
-   * follow-up, propagate `reviewFix: true` to those pending follow-ups.
+   * follow-up, propagate `reviewFix: true` to those pending, dispatching,
+   * queued, or held follow-ups and any matching in-memory queue entries.
    */
   markTurnFollowUpsReviewFix(turn: FollowUpThread & { turnId: string }): void {
     const turnKey = `${turn.backend}:${turn.threadId}:${turn.turnId}`;
@@ -353,12 +357,14 @@ export class ScheduledThreadActionService {
     this.agentFollowUpIdsByTurn.delete(turnKey);
     const now = this.now();
     for (const id of ids) {
-      const current = this.options.store.get(id);
-      if (!current || current.status !== "scheduled" || !current.turn || current.turn.reviewFix) continue;
-      this.options.store.update(id, {
-        turn: { ...current.turn, reviewFix: true },
-        now,
-      });
+      this.taintedFollowUpIds.add(id);
+      const before = this.options.store.get(id);
+      const updated = this.options.store.markTurnReviewFix(id, now);
+      const queueEntryId = updated?.queueEntryId ?? before?.queueEntryId ?? scheduledTurnQueueEntryId(id);
+      this.options.registry.markQueuedTurnReviewFix?.(queueEntryId);
+      if (updated?.status === "scheduled" || before?.status === "started" || before?.status === "cancelled" || before?.status === "failed") {
+        this.taintedFollowUpIds.delete(id);
+      }
     }
   }
 
@@ -801,9 +807,11 @@ export class ScheduledThreadActionService {
       const queueEntryId =
         action.queueEntryId ?? scheduledTurnQueueEntryId(action.id);
       const { steerFallbackInputSource, ...payload } = action.turn;
+      const reviewFix = Boolean(payload.reviewFix) || this.taintedFollowUpIds.has(action.id);
       const sourceArgs: [] | [SteerFallbackInputSource] = steerFallbackInputSource ? [steerFallbackInputSource] : [];
       const turn = {
         ...payload,
+        ...(reviewFix ? { reviewFix: true } : {}),
         backend: action.backend,
         threadId: action.threadId,
         origin: "scheduled" as const,
@@ -856,9 +864,13 @@ export class ScheduledThreadActionService {
           );
           if (stillHeld) await this.publish(stillHeld);
         }
+        this.taintedFollowUpIds.delete(action.id);
         return;
       }
-      const response = await this.options.registry.submitTurn(turn, ...sourceArgs)
+      const response = await this.options.registry.submitTurn(
+        reviewFix ? { ...turn, delivery: "new_turn" } : turn,
+        ...sourceArgs,
+      )
         .catch(async (error: unknown) => {
           const message = error instanceof Error ? error.message : String(error);
           if (!isThreadLockRefusal(message)) throw error;
@@ -866,6 +878,9 @@ export class ScheduledThreadActionService {
           // thread's queue, it starts when the thread is unlocked.
           return await this.options.registry.submitHeldTurn({ ...turn, holdReason: message }, ...sourceArgs);
         });
+      if (response.status === "queued" && !reviewFix && this.taintedFollowUpIds.has(action.id)) {
+        this.options.registry.markQueuedTurnReviewFix?.(response.entry.id);
+      }
       const updated = response.status === "queued" && response.entry.holdReason
         ? this.options.store.markHeld(
             action.id,
@@ -892,7 +907,9 @@ export class ScheduledThreadActionService {
         await this.clearScheduledStartIfBorn(updated);
         await this.publish(updated);
       }
+      this.taintedFollowUpIds.delete(action.id);
     } catch (error) {
+      this.taintedFollowUpIds.delete(action.id);
       const failed = this.options.store.markFailed(
         action.id,
         error instanceof Error ? error.message : String(error),

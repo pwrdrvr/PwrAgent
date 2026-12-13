@@ -3,6 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { planQueuedDeliveries, type ThreadTurnQueueEntry } from "@pwragent/owner-core/thread-turn-queue";
 import { claimAgentReviewBudget, type AgentReviewBudget } from "@pwragent/owner-core/agent-review-admission";
 import type {
   AppServerPendingRequestNotification,
@@ -1242,34 +1243,224 @@ describe("agent review submission", () => {
     }
   });
 
-  it("matches snapshot-less PR targets via attached PR headSha (Claude Code review parity)", () => {
-    const head = commit(20).sha;
-    const fix = commit(21).sha;
-    const handled = {
-      status: "handled" as const,
-      context: { workspacePath: "/repo", headCommit: head, pullRequest },
-      fixedThroughCommit: fix,
+  it("covers combined multi-PR reviews via context.pullRequestSnapshots and never refuses snapshot-less PR targets on stale cache", () => {
+    const head1 = commit(20).sha;
+    const head2 = commit(21).sha;
+    const fresh = commit(22).sha;
+    const pr1 = {
+      provider: "github.com", org: "example", repo: "project", number: 1,
+      url: "https://github.com/example/project/pull/1", baseRefName: "main", headRefName: "pr-1",
     };
-    const attachedPrs = [{
-      provider: pullRequest.provider,
-      org: pullRequest.org,
-      repo: pullRequest.repo,
-      number: pullRequest.number,
-      url: pullRequest.url,
-      prKey: pullRequest.prKey,
-      headSha: fix,
-      state: "passing" as const,
-    }];
-    expect(isTargetCoveredByRecordedReviews(
-      { target: { type: "pullRequest", url: `${pullRequest.url}/` } },
-      [handled],
-      attachedPrs,
-    )).toBe(true);
-    expect(isTargetCoveredByRecordedReviews(
-      { target: { type: "pullRequest", url: pullRequest.url } },
-      [handled],
-      [{ ...attachedPrs[0]!, headSha: commit(22).sha }],
-    )).toBe(false);
+    const pr2 = {
+      provider: "github.com", org: "example", repo: "project", number: 2,
+      url: "https://github.com/example/project/pull/2", baseRefName: "main", headRefName: "pr-2",
+    };
+    const snap1: AppServerReviewPullRequestSnapshot = {
+      pullRequest: pr1, capturedAt: 1, baseCommit: commit(1).sha, mergeBaseCommit: commit(1).sha, headCommit: head1,
+    };
+    const snap2: AppServerReviewPullRequestSnapshot = {
+      pullRequest: pr2, capturedAt: 1, baseCommit: commit(1).sha, mergeBaseCommit: commit(1).sha, headCommit: head2,
+    };
+    // Combined pullRequests reviews intentionally omit context.headCommit and store snapshots in context.pullRequestSnapshots.
+    const multiPrReview = {
+      status: "handled" as const,
+      context: {
+        workspacePath: "/repo",
+        pullRequest: pr1,
+        pullRequests: [pr1, pr2],
+        pullRequestSnapshots: [snap1, snap2],
+      },
+    };
+    expect(isTargetCoveredByRecordedReviews({
+      target: { type: "pullRequests", pullRequests: [{ url: pr1.url, snapshot: snap1 }, { url: pr2.url, snapshot: snap2 }] },
+    }, [multiPrReview])).toBe(true);
+    expect(isTargetCoveredByRecordedReviews({
+      target: { type: "pullRequest", url: pr2.url, snapshot: snap2 },
+    }, [multiPrReview])).toBe(true);
+    expect(isTargetCoveredByRecordedReviews({
+      target: { type: "commit", sha: head2.slice(0, 7), title: null },
+    }, [multiPrReview])).toBe(true);
+    expect(isTargetCoveredByRecordedReviews({
+      target: { type: "pullRequest", url: pr2.url, snapshot: { ...snap2, headCommit: fresh } },
+    }, [multiPrReview])).toBe(false);
+    // Snapshot-less PR target is never refused pre-preparation (prevents stale overlay headSha false refusals).
+    expect(isTargetCoveredByRecordedReviews({
+      target: { type: "pullRequest", url: pr1.url },
+    }, [multiPrReview])).toBe(false);
+  });
+
+  it("isolates reviewFix follow-ups from steering into an active operator turn or batching behind untainted steerable entries", async () => {
+    const untaintedWake: ThreadTurnQueueEntry = {
+      id: "wake-1",
+      backend: "codex",
+      threadId: thread.threadId,
+      input: [{ type: "text", text: "CI passed" }],
+      origin: "automation",
+      delivery: "queued-steer",
+      messageOrigin: { kind: "pwragent" },
+      createdAt: 1,
+    };
+    const taintedFollowUp: ThreadTurnQueueEntry = {
+      id: "fu-1",
+      backend: "codex",
+      threadId: thread.threadId,
+      input: [{ type: "text", text: "Start review on fresh turn" }],
+      origin: "scheduled",
+      delivery: "queued-steer",
+      messageOrigin: { kind: "pwragent" },
+      reviewFix: true,
+      createdAt: 2,
+    };
+    const groups = planQueuedDeliveries([untaintedWake, taintedFollowUp]);
+    expect(groups).toEqual([
+      { entryIds: ["wake-1"], steerable: true },
+      { entryIds: ["fu-1"], steerable: false, boundary: "own-turn" },
+    ]);
+
+    const { dbPath, tempDir } = createTempStateDb("review-follow-up-no-steer-");
+    const stateDb = StateDb.open(dbPath);
+    let now = 1_797_174_500_000;
+    try {
+      await withReviewOwner(async (owner) => {
+        const actionStore = new ScheduledThreadActionStore(stateDb);
+        const actionService = new ScheduledThreadActionService({
+          registry: owner.registry,
+          store: actionStore,
+          now: () => now,
+          setTimer: () => ({ unref() {} }) as unknown as ReturnType<typeof setTimeout>,
+          clearTimer: () => undefined,
+          setLeaseTimer: () => ({ unref() {} }) as unknown as ReturnType<typeof setInterval>,
+          clearLeaseTimer: () => undefined,
+        });
+        actionService.start();
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        try {
+          const created = await actionService.createAgentFollowUp({
+            ...thread,
+            scheduledFor: now + 60_000,
+            prompt: "Start another review",
+            reviewFix: true,
+          });
+          // Start an active operator turn before the tainted follow-up comes due.
+          const operatorTurn = await owner.start("desktop");
+          const queuedStarted = createDeferred<string>();
+          owner.registry.onEvent(({ notification }) => {
+            if (
+              notification.method === "thread/turnQueue/updated"
+              && notification.params.status === "started"
+              && notification.params.queueEntryId === `scheduled-turn:${created.id}`
+              && typeof notification.params.turnId === "string"
+            ) {
+              queuedStarted.resolve(notification.params.turnId);
+            }
+          });
+          now += 65_000;
+          await actionService.evaluateDueActions();
+          // Must queue behind the operator turn, never steer into it.
+          expect(actionStore.get(created.id)?.status).toBe("queued");
+          expect(await owner.ask(operatorTurn, commit(1), "op-allowed")).toBe(true);
+          await owner.complete(operatorTurn);
+          await owner.complete("review-1");
+
+          const followUpTurn = await queuedStarted.promise;
+          await owner.emitStarted(followUpTurn);
+          const refused = await owner.askDetail(followUpTurn, commit(2), "tainted-after-op");
+          expect(refused.accepted).toBe(false);
+          expect(refused.text).toContain("does not schedule another review from a review-fix turn");
+          await owner.complete(followUpTurn);
+          expect(owner.providerStarts()).toBe(1);
+        } finally {
+          actionService.dispose();
+        }
+      }, { overlayStore: new SqliteOverlayStore(stateDb) });
+    } finally {
+      stateDb.close();
+      removeTempStateDbDir(tempDir);
+    }
+  });
+
+  it("retroactively taints a follow-up that already moved to queued while the invoking turn was still running", async () => {
+    const { dbPath, tempDir } = createTempStateDb("review-follow-up-queued-taint-");
+    const stateDb = StateDb.open(dbPath);
+    const reviews = new ThreadReviewService(new SqliteThreadReviewStorage(stateDb));
+    let now = 1_797_175_000_000;
+    try {
+      await withReviewOwner(async (owner) => {
+        const review = installReviewFinding(owner.registry, reviews);
+        const actionStore = new ScheduledThreadActionStore(stateDb);
+        const actionService = new ScheduledThreadActionService({
+          registry: owner.registry,
+          store: actionStore,
+          now: () => now,
+          setTimer: () => ({ unref() {} }) as unknown as ReturnType<typeof setTimeout>,
+          clearTimer: () => undefined,
+          setLeaseTimer: () => ({ unref() {} }) as unknown as ReturnType<typeof setInterval>,
+          clearLeaseTimer: () => undefined,
+        });
+        owner.registry.setAgentFollowUpToolHandler(buildAgentFollowUpToolHandler(actionService, () => now));
+        owner.registry.setMarkTurnFollowUpsReviewFixHandler((turn) => actionService.markTurnFollowUpsReviewFix(turn));
+        actionService.start();
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        try {
+          const watchTurn = await owner.start("automation");
+          const server = owner.registry as unknown as {
+            handleServerRequest(
+              backend: "codex",
+              request: AppServerPendingRequestNotification,
+            ): Promise<{ success: boolean; contentItems: Array<{ text?: string }> }>;
+          };
+          const scheduled = await server.handleServerRequest(thread.backend, {
+            method: "item/tool/call",
+            params: {
+              threadId: thread.threadId,
+              turnId: watchTurn,
+              requestId: "schedule-then-queue",
+              callId: "schedule-then-queue",
+              namespace: "pwragent",
+              tool: "schedule_follow_up",
+              arguments: { action: "create", delayMinutes: 1, prompt: "Start another review" },
+            },
+          });
+          expect(scheduled.success).toBe(true);
+          const actionId = actionStore.list({ ...thread })[0]!.id;
+
+          // 1+ minute elapses while watchTurn is still running -> follow-up moves to queued.
+          now += 65_000;
+          await actionService.evaluateDueActions();
+          expect(actionStore.get(actionId)?.status).toBe("queued");
+
+          const queuedStarted = createDeferred<string>();
+          owner.registry.onEvent(({ notification }) => {
+            if (
+              notification.method === "thread/turnQueue/updated"
+              && notification.params.status === "started"
+              && notification.params.queueEntryId === `scheduled-turn:${actionId}`
+              && typeof notification.params.turnId === "string"
+            ) {
+              queuedStarted.resolve(notification.params.turnId);
+            }
+          });
+
+          // Now watchTurn addresses the finding -> retroactively taints BOTH persisted action and queued FIFO entry.
+          expect(await owner.settleFinding(watchTurn, review.id, review.items[0]!.id)).toBe(true);
+          expect(actionStore.get(actionId)?.turn?.reviewFix).toBe(true);
+          await owner.complete(watchTurn);
+
+          const firedTurnId = await queuedStarted.promise;
+          await owner.emitStarted(firedTurnId);
+          const refused = await owner.askDetail(firedTurnId, commit(5), "queued-tainted-review");
+          expect(refused.accepted).toBe(false);
+          expect(refused.text).toContain("does not schedule another review from a review-fix turn");
+          await owner.complete(firedTurnId);
+          expect(owner.providerStarts()).toBe(0);
+        } finally {
+          actionService.dispose();
+        }
+      }, { overlayStore: new SqliteOverlayStore(stateDb) });
+    } finally {
+      stateDb.close();
+      removeTempStateDbDir(tempDir);
+    }
   });
 
   it("keeps post-repair and already-reviewed refusals isolated from unrelated threads with zero Git or write amplification", async () => {
