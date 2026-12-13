@@ -306,9 +306,8 @@ export function ThreadTodosPanel(props: ThreadTodosPanelProps) {
           setStaleError(`Could not tidy ${result.failed.length} ${result.failed.length === 1 ? "card" : "cards"}: ${result.failed[0]!.error}`);
         }
       } else {
-        for (const item of batchItems) {
-          const target = scopedStaleEntries.find((entry) => entry.todo.id === item.id)?.todo;
-          if (target) await view.resolve(target, item.status, undefined, { allowOpenItems: true });
+        for (const { todo, assessment } of scopedStaleEntries) {
+          await view.resolve(todo, assessment.suggestedResolution, undefined, { allowOpenItems: true });
         }
       }
     } catch (error) {
@@ -973,17 +972,29 @@ function groupItems(
  */
 function nameMachinesOnSharedTitles(groups: TodoGroup[], view: ThreadTodosView): void {
   const byTitle = new Map<string, TodoGroup[]>();
-  for (const group of groups) byTitle.set(group.title, [...(byTitle.get(group.title) ?? []), group]);
+  for (const group of groups) {
+    const bucket = byTitle.get(group.title);
+    if (bucket) bucket.push(group);
+    else byTitle.set(group.title, [group]);
+  }
+  let instanceLabels: Map<string, string> | undefined;
   for (const shared of byTitle.values()) {
     if (shared.length < 2) continue;
+    const ownerCounts = new Map<string | undefined, number>();
     for (const group of shared) {
-      const others = shared.filter((other) => other !== group);
-      const machine = others.some((other) => other.ownerInstanceId !== group.ownerInstanceId)
+      ownerCounts.set(group.ownerInstanceId, (ownerCounts.get(group.ownerInstanceId) ?? 0) + 1);
+    }
+    const hasMultipleMachines = ownerCounts.size > 1;
+    if (hasMultipleMachines && !instanceLabels) {
+      instanceLabels = new Map(view.instances.map((instance) => [instance.instanceId, instance.label]));
+    }
+    for (const group of shared) {
+      const machine = hasMultipleMachines
         ? group.ownerInstanceId
-          ? view.instances.find((instance) => instance.instanceId === group.ownerInstanceId)?.label
+          ? instanceLabels?.get(group.ownerInstanceId)
           : view.localMachine?.label
         : undefined;
-      const directory = others.some((other) => other.ownerInstanceId === group.ownerInstanceId)
+      const directory = (ownerCounts.get(group.ownerInstanceId) ?? 0) > 1
         ? directoryTail(group.path)
         : undefined;
       const suffix = [machine, directory].filter(Boolean).join(" · ");

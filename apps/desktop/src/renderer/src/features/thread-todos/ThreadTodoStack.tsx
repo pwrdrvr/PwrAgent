@@ -100,12 +100,11 @@ export function ThreadTodoStack(props: ThreadTodoStackProps) {
   const [staleError, setStaleError] = useState<string>();
 
   // A started card is in the tray, not the deck, until its row is closed.
-  const unlaunchedTodos = useMemo(
-    () => (launches.length === 0
-      ? props.todos
-      : props.todos.filter((entry) => !launches.some((launch) => launch.id === entry.id))),
-    [launches, props.todos],
-  );
+  const unlaunchedTodos = useMemo(() => {
+    if (launches.length === 0) return props.todos;
+    const launchedIds = new Set(launches.map((launch) => launch.id));
+    return props.todos.filter((entry) => !launchedIds.has(entry.id));
+  }, [launches, props.todos]);
   // Separate likely-stale cards out of the active corner deck so completed
   // plans and locked-thread leftovers never clutter the transcript corner.
   const { active: todos, stale: staleEntries } = useMemo(() => {
@@ -143,9 +142,8 @@ export function ThreadTodoStack(props: ThreadTodoStackProps) {
           setStaleError(result.failed[0]!.error);
         }
       } else {
-        for (const item of batchItems) {
-          const target = staleEntries.find((entry) => entry.todo.id === item.id)?.todo;
-          if (target) await view.resolve(target, item.status, undefined, { allowOpenItems: true });
+        for (const { todo: staleTodo, assessment } of staleEntries) {
+          await view.resolve(staleTodo, assessment.suggestedResolution, undefined, { allowOpenItems: true });
         }
       }
     } catch (error) {
