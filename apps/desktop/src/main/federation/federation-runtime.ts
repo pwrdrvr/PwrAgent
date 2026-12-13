@@ -351,6 +351,7 @@ import {
   type FederationTarget,
 } from "@pwragent/shared/contracts/federation";
 import {
+  NAVIGATION_INVALIDATION_IDENTITY_MAX_LENGTH,
   navigationInvalidationMayChangeMembership,
   navigationQueryEventRequiresRefresh,
 } from "@pwragent/shared/navigation-query-events";
@@ -1162,7 +1163,7 @@ export function navigationInvalidationForLocalEvent(event: AgentEvent): AgentEve
   const thread = params.thread as Record<string, unknown> | undefined;
   const action = params.action as Record<string, unknown> | undefined;
   const identity = (value: unknown): string | undefined =>
-    typeof value === "string" && value.length <= 1_024 ? value : undefined;
+    typeof value === "string" && value.length <= NAVIGATION_INVALIDATION_IDENTITY_MAX_LENGTH ? value : undefined;
   return {
     backend: event.backend,
     ...(event.navigationDirectoryScope ? { navigationDirectoryScope: event.navigationDirectoryScope } : {}),

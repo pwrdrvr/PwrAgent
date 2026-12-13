@@ -67,6 +67,7 @@ import {
   formatDirectoryDisplayLabel,
   SCRATCH_WORKSPACE_LABEL,
 } from "@pwragent/shared/directory-navigation";
+import { potentialRemoteCheckoutHomes } from "@pwragent/shared/federation-project-match";
 import {
   countNavigationStarMapFacets,
   passesNavigationStarMapFilters,
@@ -152,6 +153,8 @@ type ProjectionIndex = {
   localPositionByLegacyKey: Map<string, number>;
   parentCandidates: Map<string, NavigationThreadSummary[]>;
   repositories: ReturnType<typeof repositoryIdentitiesByPath>;
+  directoryPositionsByPath: ReadonlyMap<string, readonly number[]>;
+  mountedDirectoryKeys: ReadonlySet<string>;
   checkoutProjects: ReadonlyMap<string, NavigationDirectorySummary>;
   workspaceProjects: ReadonlyMap<string, NavigationDirectorySummary>;
   childCountByParent: Map<string, number>;
@@ -2726,7 +2729,16 @@ function buildProjectionIndex(index: NavigationQueryIndex, onWork?: NavigationPr
   const workspaceProjects = new Map<string, NavigationDirectorySummary>();
   const foldedProjects = new Map<string, NavigationDirectorySummary>();
   const caseProjects = new Map<string, NavigationDirectorySummary>();
-  for (const directory of index.directories) {
+  const directoryPositionsByPath = new Map<string, number[]>();
+  const threadsByLegacyKey = buildThreadsByLegacyKey(index);
+  const mountedDirectoryKeys = potentialRemoteCheckoutHomes(index.directories, index.threads);
+  for (const [position, directory] of index.directories.entries()) {
+    if (directory.path) {
+      const positions = directoryPositionsByPath.get(directory.path);
+      if (positions) positions.push(position);
+      else directoryPositionsByPath.set(directory.path, [position]);
+    }
+    if (directory.threadKeys.some((key) => threadsByLegacyKey.get(key)?.federation)) mountedDirectoryKeys.add(directory.key);
     if (directory.checkoutPaths) {
       for (const key of directory.threadKeys) checkoutProjects.set(key, directory);
     }
@@ -2759,7 +2771,9 @@ function buildProjectionIndex(index: NavigationQueryIndex, onWork?: NavigationPr
   }
   const maps = {
     threadsByIdentity: new Map(index.threads.map((thread) => [threadKey(thread), thread])),
-    threadsByLegacyKey: buildThreadsByLegacyKey(index),
+    threadsByLegacyKey,
+    directoryPositionsByPath,
+    mountedDirectoryKeys,
     localPositionByLegacyKey,
     parentCandidates: buildParentCandidates(index),
     repositories: repositoryIdentitiesByPath(index),
@@ -2938,18 +2952,18 @@ function collectionDirectoryGitProof(params: {
       if (paths.size > 64) return undefined;
     }
   }
-  return finishDirectoryGitProof(index, dirs, paths);
+  return finishDirectoryGitProof(index, projection.directoryPositionsByPath, dirs, paths);
 }
 
-function finishDirectoryGitProof(index: NavigationQueryIndex,
+function finishDirectoryGitProof(index: NavigationQueryIndex, directoryPositionsByPath: ReadonlyMap<string, readonly number[]>,
   dirs: Map<NavigationDirectorySummary, "descriptor" | "repository">, paths: ReadonlySet<string>,
   checkouts?: ReadonlyMap<string, string>): NavigationDirectoryGitProof | undefined {
   // Mirror both path lookups in withRepositoryIdentities, even for a
   // checkout whose first origin may be added after this page is served.
-  if (paths.size) {
-    if (index.directories.length > 512) return undefined;
-    for (const dir of index.directories) {
-      if (dir.path && paths.has(dir.path) && !dirs.has(dir)) dirs.set(dir, "repository");
+  for (const path of paths) {
+    for (const position of directoryPositionsByPath.get(path) ?? []) {
+      const dir = index.directories[position]!;
+      if (!dirs.has(dir)) dirs.set(dir, "repository");
       if (dirs.size > DIRECTORY_GIT_PROOF_MAX_KEYS) return undefined;
     }
   }
@@ -3060,7 +3074,7 @@ export function projectRetainedAttention(params: {
   }
   const rows = retained ?? NavigationAttentionPageRows.from(initial);
   const git = needsGitProof ? rows.gitInputs : undefined;
-  const directoryGitProof = git && finishDirectoryGitProof(index, new Map(), git.paths, git.checkouts);
+  const directoryGitProof = git && finishDirectoryGitProof(index, projection.directoryPositionsByPath, new Map(), git.paths, git.checkouts);
   const counts = snapshot?.counts ?? countsForThreads(index.threads, { index, inSettled });
   if (snapshot) snapshot.counts = counts;
   return { rows, directoryGitProof,
@@ -3374,11 +3388,15 @@ export function projectNavigationQuery(params: {
       })
       : selectIndexedDirectories(params.index, query)
     : undefined;
-  // A mixed viewer can place remote pins using local project metadata. Its
-  // authored row set alone cannot exclude a change to that placement.
+  // A scoped page outside all current and potential pin destinations can
+  // only gain a checkout match by changing its own descriptor. Include that
+  // descriptor in the proof even for empty directories and child trays.
+  const isolatedDirectory = (query.kind === "directory" || query.kind === "children")
+    && scopedDirectory?.kind === "directory" && scopedDirectory.localAvailability !== "unconfigured"
+    && !prepared.mountedDirectoryKeys.has(scopedDirectory.key);
   const directoryGitProof = params.includeDirectoryGitProof && snapshot && params.index.coverage?.state === "complete"
     && params.request.consumer === "main-sidebar"
-    && (inventory === "owner" || (snapshot.rowOwners?.length === 0
+    && (inventory === "owner" || (snapshot.rowOwners && isolatedDirectory) || (snapshot.rowOwners?.length === 0
       && !(query.kind === "exact" && query.resolveFromOwners)))
     && (query.kind === "directory" || query.kind === "children" || query.kind === "exact" || query.kind === "lens"
       || (inventory === "owner" && query.kind === "group-members") || indexedDirectories)

@@ -1,4 +1,5 @@
-import { isAppServerBackendKind, type NavigationIdentity } from "./contracts/navigation";
+import { isAppServerBackendKind, type NavigationDirectoryGitRevisions, type NavigationIdentity } from "./contracts/navigation";
+import { readDirectoryGitRevisions } from "./navigation-metadata-dependencies";
 
 /**
  * An owner's directory identity set (key, kind, label, path, origin and
@@ -29,8 +30,25 @@ export const NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD = "navigation/threadSummar
 // The owner has already published the new observation. Viewers still need to refetch.
 export const NAVIGATION_LIVE_INDEX_RECONCILED_METHOD = "navigation/liveIndex/reconciled";
 
+/** Maximum length of an identity carried by a compact navigation invalidation. */
+export const NAVIGATION_INVALIDATION_IDENTITY_MAX_LENGTH = 1_024;
+
 export const NAVIGATION_DIRECTORY_SCOPE_MAX_KEYS = 100;
 export const NAVIGATION_DIRECTORY_SCOPE_MAX_BYTES = 16 * 1024;
+
+/** Never use a partial reconciliation to exclude a page. Charge keys to the
+ * ordinary directory scope budget and allow one fixed-size revision pair per key. */
+export function readReconciledDirectoryGit(value: unknown): ReadonlyMap<string, NavigationDirectoryGitRevisions> | undefined {
+  if (!Array.isArray(value) || !value.length || value.length > NAVIGATION_DIRECTORY_SCOPE_MAX_KEYS) return undefined;
+  const changes = new Map<string, NavigationDirectoryGitRevisions>();
+  for (const change of value) {
+    const revisions = readDirectoryGitRevisions(change?.revisions);
+    if (!revisions || typeof change.key !== "string" || !change.key
+      || change.key.length > NAVIGATION_INVALIDATION_IDENTITY_MAX_LENGTH || changes.has(change.key)) return undefined;
+    changes.set(change.key, revisions);
+  }
+  return readNavigationDirectoryScope({ version: 1, directoryKeys: [...changes.keys()] }) ? changes : undefined;
+}
 
 /** Validate once per event, before a viewer uses an owner's exclusion proof. */
 export function readNavigationDirectoryScope(value: unknown): readonly string[] | undefined {
@@ -40,7 +58,7 @@ export function readNavigationDirectoryScope(value: unknown): readonly string[] 
     || scope.directoryKeys.length > NAVIGATION_DIRECTORY_SCOPE_MAX_KEYS) return undefined;
   let characters = 0;
   for (const key of scope.directoryKeys) {
-    if (typeof key !== "string" || !key || key.length > 1_024) return undefined;
+    if (typeof key !== "string" || !key || key.length > NAVIGATION_INVALIDATION_IDENTITY_MAX_LENGTH) return undefined;
     characters += key.length;
   }
   if (characters > NAVIGATION_DIRECTORY_SCOPE_MAX_BYTES) return undefined;
