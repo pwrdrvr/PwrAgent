@@ -63,6 +63,8 @@ const ROW_CHANGE_METHODS = new Set([
   "thread/checkoutHibernation/updated",
   "thread/pin/added", "thread/pin/removed", "thread/pin/reordered", "thread/settled/updated", "thread/snooze/updated",
   "thread/agent/updated", "thread/parent/set", "thread/parent/cleared", "thread/turnQueue/updated",
+  // A row's Waiting mark (`dependencyWaiting`) follows its registrations.
+  "thread/dependencies/updated",
   "thread/subthreadOrder/updated", "thread/subthreadsCollapsed/updated", "thread/subAgents/updated",
   "thread/backgroundTasks/updated", "thread/modelSettings/updated", "thread/executionMode/updated", "thread/executionMode/queued",
   "thread/executionMode/queueCleared", "thread/prAutoDispatch/updated", "thread/prAutoDispatch/pendingUpdated",

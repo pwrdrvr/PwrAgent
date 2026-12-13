@@ -36,7 +36,8 @@ import type { AppNoticeToastNotice } from "../features/notifications/AppNoticeTo
 export type { ArchiveThreadNotice } from "./archive-cleanup-notice";
 import type { NavigationDiagnosticCause, NavigationRefreshCaller } from "../../../shared/navigation-diagnostic-cause";
 import type { CodexEnvironmentStartupFailure, LaunchpadCreationStatus, ThreadStartupStage } from "@pwragent/shared/contracts/agent";
-import type { NavigationAttentionScope, NavigationReactionFilter, RemoteThreadPin, RemoteThreadPinPublication } from "@pwragent/shared/contracts/navigation";
+import type { NavigationAttentionScope, NavigationReactionFilter, NavigationThreadFilter, RemoteThreadPin, RemoteThreadPinPublication } from "@pwragent/shared/contracts/navigation";
+import { normalizeNavigationThreadFilter } from "@pwragent/shared/navigation-thread-filter";
 import { materializeObservableLaunchpad, LaunchpadFirstTurnError, LaunchpadStartupCancelledError } from "./launchpad-creation-client";
 import {
   formatDirectoryDisplayLabel,
@@ -1284,6 +1285,9 @@ function threadSummariesEqual(
     left.snoozedAt === right.snoozedAt &&
     left.lastTurnFailedAt === right.lastTurnFailedAt &&
     left.hasOpenQuestion === right.hasOpenQuestion &&
+    left.queueHeld === right.queueHeld &&
+    left.dependencyWaiting === right.dependencyWaiting &&
+    left.dependencyReview === right.dependencyReview &&
     left.parentThreadId === right.parentThreadId &&
     left.parentThreadBackend === right.parentThreadBackend &&
     left.parentThreadInstanceId === right.parentThreadInstanceId &&
@@ -3705,6 +3709,10 @@ export function useThreadNavigation(
   reactionFilter?: NavigationReactionFilter;
   /** Opens `lens` narrowed by `filter`, or clears the selection when undefined. */
   setReactionFilter: (lens: ReactionFilterLens, filter: NavigationReactionFilter | undefined) => void;
+  /** The Directories lens's thread filter, while Directories is shown. */
+  directoryFilter?: NavigationThreadFilter;
+  /** Opens Directories filtered by `filter`, or shows every project when undefined. */
+  setDirectoryFilter: (filter: NavigationThreadFilter | undefined) => void;
   selectThread: (thread: NavigationThreadSummary) => void;
   markThreadsSeen: (threads: NavigationThreadSummary[]) => Promise<void>;
   markThreadUnread: (thread: NavigationThreadSummary) => Promise<void>;
@@ -3941,6 +3949,10 @@ export function useThreadNavigation(
     "navigation.reactionSelection", undefined);
   const reactionFilterFor = (lens: BrowseMode): NavigationReactionFilter | undefined =>
     reactionSelection?.lens === lens ? reactionSelection.filter : undefined;
+  // Directories' card filter: a state kind and emoji, window-local and never
+  // persisted like Attention's scope, and cleared by choosing a lens.
+  const [directoryFilterState, setDirectoryFilterState] = useRecoverableState<NavigationThreadFilter | undefined>(
+    "navigation.directoryFilter", undefined);
   const [pinnedGroupCollapsed, setPinnedGroupCollapsedState] = useRecoverableState<boolean>(
     "navigation.pinnedGroupCollapsed", readBridgedPinnedGroupCollapsed);
   const [bridgedPinnedThreadsOnTop] = useState(readBridgedPinnedThreadsOnTop);
@@ -4380,10 +4392,11 @@ export function useThreadNavigation(
     setBrowseMode(normalized);
     setAttentionScopeState(undefined);
     setReactionSelection(undefined);
+    setDirectoryFilterState(undefined);
     void setNavigationBrowseModeRequestRef.current?.({
       browseMode: normalized,
     }).catch(() => undefined);
-  }, [setAttentionScopeState, setBrowseMode, setReactionSelection]);
+  }, [setAttentionScopeState, setBrowseMode, setDirectoryFilterState, setReactionSelection]);
 
   // Already on Attention, only the scope moves: the lens is persisted
   // (a state.db meta write), and re-sending the same lens on every pick
@@ -4400,6 +4413,13 @@ export function useThreadNavigation(
     if (browseMode !== lens) updateBrowseMode(lens);
     setReactionSelection(filter ? { lens, filter } : undefined);
   }, [browseMode, setReactionSelection, updateBrowseMode]);
+
+  // Like a scope row, the Directories card works from any lens: it opens
+  // Directories with the filter.
+  const selectDirectoryFilter = useCallback((filter: NavigationThreadFilter | undefined): void => {
+    if (browseMode !== "directories") updateBrowseMode("directories");
+    setDirectoryFilterState(normalizeNavigationThreadFilter(filter));
+  }, [browseMode, setDirectoryFilterState, updateBrowseMode]);
 
   // One write per change: a reveal that finds the group already open, or a
   // repeated toggle to the same value, must not commit.
@@ -4525,6 +4545,7 @@ export function useThreadNavigation(
     browseMode, target: rendererFederationTarget, attentionView,
     attentionScope: browseMode === "attention" ? attentionScope : undefined,
     reactionFilter: lensFiltersByReaction(browseMode) ? reactionFilterFor(browseMode) : undefined,
+    directoryFilter: browseMode === "directories" ? directoryFilterState : undefined,
     pinnedThreadsOnTop,
     expandedByKey: directoryDisclosure.expandedByKey, unpinnedExpandedByKey: directoryDisclosure.unpinnedExpandedByKey,
     settledExpandedByKey: directoryDisclosure.settledExpandedByKey,
@@ -12394,6 +12415,8 @@ export function useThreadNavigation(
     setAttentionScope: selectAttentionScope,
     reactionFilter: lensFiltersByReaction(shownBrowseMode) ? reactionFilterFor(shownBrowseMode) : undefined,
     setReactionFilter: selectReactionFilter,
+    directoryFilter: shownBrowseMode === "directories" ? directoryFilterState : undefined,
+    setDirectoryFilter: selectDirectoryFilter,
     pinnedThreadsOnTop,
     pinnedGroupCollapsed,
     setPinnedGroupCollapsed,

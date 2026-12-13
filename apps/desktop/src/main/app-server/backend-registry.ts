@@ -382,6 +382,7 @@ import {
   isAcpBackendId,
   isAppServerBackendKind,
   isSubthreadLaunchpadKey,
+  isNavigationQueuedTurnHeld,
 } from "@pwragent/shared/contracts/navigation";
 import {
   type PreviewThreadRewindRequest,
@@ -18296,6 +18297,22 @@ export class DesktopBackendRegistry {
   getQueuedExecutionModeForThread(ref: { backend: AppServerBackendKind; threadId: string }) {
     const entry = this.queuedExecutionModes.get(buildThreadIdentityKey(ref.backend, ref.threadId));
     return entry ? projectQueuedExecutionMode(entry) : undefined;
+  }
+
+  /**
+   * Threads whose queue holds a message that waits on the operator
+   * (`isNavigationQueuedTurnHeld`), keyed by thread identity. Navigation rows
+   * carry it as `queueHeld`, which makes the thread an Attention member.
+   */
+  getHeldQueuedTurnThreadKeys(): Set<string> {
+    const keys = new Set<string>();
+    for (const entry of this.threadTurnQueue.getAllQueuedEntries()) {
+      if (isGoalActivationEntry(entry.id)) continue;
+      if (isNavigationQueuedTurnHeld({ manualReleaseRequired: entry.manualReleaseRequired, paused: entry.paused, holdReason: entry.holdReason })) {
+        keys.add(buildThreadIdentityKey(entry.backend, entry.threadId));
+      }
+    }
+    return keys;
   }
 
   getQueuedTurnsSnapshot(): Record<string, ThreadQueuedTurnSummary[]> {

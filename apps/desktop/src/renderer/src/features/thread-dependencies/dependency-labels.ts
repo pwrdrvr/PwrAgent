@@ -6,6 +6,7 @@ import type {
 import {
   isRepairableDependencyFailure,
   threadDependencyConditionName,
+  threadDependencyNeedsDeliveryReview,
 } from "@pwragent/shared/contracts/thread-dependencies";
 import { formatTranscriptTime } from "../../lib/transcript-time";
 
@@ -42,7 +43,7 @@ export function evidenceFor(dependency: ThreadDependency, index: number): Thread
 
 /** An admitted continuation whose delivery cannot be confirmed; only the operator can retire it. */
 export const needsDeliveryReview = (dependency: ThreadDependency): boolean =>
-  dependency.status === "dispatching" && Boolean(dependency.error);
+  threadDependencyNeedsDeliveryReview(dependency);
 
 /** Uncertain deliveries that share one exact error, which is how the operator reviews them. */
 export type DeliveryReviewGroup = {
