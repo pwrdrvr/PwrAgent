@@ -929,6 +929,47 @@ export class ThreadDependencyCoordinator {
     });
   }
 
+  /** Whether a live continuation will wake this thread when this request is granted. */
+  hasResourceCheckoutContinuation(target: Pick<ThreadDependency, "backend" | "threadId">, resourceId: string, requestKey: string): boolean {
+    return this.options.store.list(target.backend, target.threadId).some((item) => {
+      const checkout = item.conditions[0]?.resourceCheckout;
+      return (item.status === "waiting" || item.status === "ready" || item.status === "dispatching")
+        && checkout?.resourceId === resourceId && checkout.requestKey === requestKey;
+    });
+  }
+
+  /**
+   * The thread cancelled or released its own request on this resource. A
+   * continuation for a request that has ended now has no grant to wake for:
+   * withdraw it rather than wake the thread to report its own action. That
+   * includes a wake already admitted behind the thread's running turn; its
+   * queue guard sees the claim end and drops it before it starts.
+   */
+  async withdrawEndedResourceCheckouts(target: Pick<ThreadDependency, "backend" | "threadId">, resourceId: string): Promise<void> {
+    const observe = this.options.observeResourceCheckout;
+    if (!observe) return;
+    const withdrawable = (item: ThreadDependency | undefined): item is ThreadDependency => item !== undefined
+      && (isPendingResourceCheckout(item) || (item.status === "dispatching" && item.conditions[0]?.resourceCheckout !== undefined))
+      && item.conditions[0]!.resourceCheckout!.resourceId === resourceId;
+    const candidates = this.options.store.list(target.backend, target.threadId).filter(withdrawable);
+    for (const item of candidates) {
+      if ((await observe(item))?.state !== "failed") continue;
+      await this.serialize(async () => {
+        const current = this.options.store.get(item.backend, item.threadId, item.id);
+        if (!withdrawable(current)) return;
+        let changed: ThreadDependency;
+        if (current.status === "dispatching") {
+          changed = { ...current, status: "cancelled", updatedAt: this.now() };
+          if (!this.options.store.replace(current, changed)) return;
+        } else {
+          changed = this.options.store.cancel(current.backend, current.threadId, current.id, this.now());
+        }
+        this.forgetDelivery(changed);
+        await this.changed(changed);
+      });
+    }
+  }
+
   async checkResourceCheckouts(): Promise<void> {
     const observe = this.options.observeResourceCheckout;
     if (!observe) return;
@@ -1620,6 +1661,10 @@ export class ThreadDependencyCoordinator {
             && !this.options.store.isConsumerLocked(claim)
             && !this.currentDeliveryHold(claim, endedCi)
             && ownsClaim(),
+        } : claim.conditions[0]?.resourceCheckout ? {
+          // The thread may end its own checkout while this wake waits behind
+          // its turn; withdrawal ends the claim, and the queue drops the wake.
+          stillCurrent: ownsClaim,
         } : {}),
         input: [{ type: "text", text: buildDependencyPrompt(claim) }],
         origin: "automation", messageOrigin: { kind: "pwragent", dependencyId: claim.id,

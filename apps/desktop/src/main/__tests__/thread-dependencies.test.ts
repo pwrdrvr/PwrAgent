@@ -1356,6 +1356,119 @@ describe("resource checkout continuations", () => {
     }), { numRuns: 25 });
   });
 
+  /**
+   * A thread that cancels or releases its own request has nothing to wake
+   * for. Threads were woken with "Checkout verification failed" after their
+   * own cancel, spending a turn to learn what they just did. The model: at
+   * most one wake; a failure wake only for an ending the thread did not cause;
+   * no wake at all once the thread ended the request before PwrAgent saw it.
+   */
+  type CheckoutStep = "granted" | "ownEnd" | "expire" | "check" | "restart";
+  const ownCancelThenCheck: CheckoutStep[] = ["ownEnd", "check"];
+  async function replayOwnEnding(steps: CheckoutStep[]) {
+    const threadId = "own-end-" + crypto.randomUUID();
+    snapshots.set(threadId, { turns: [], prs: [] });
+    const wake = vi.fn<CoordinatorOptions["submit"]>().mockResolvedValue({ status: "started", turnId: "continued" });
+    let observation: "granted" | "ended" | undefined;
+    const makeOwner = () => coordinator(store, async () => {}, {
+      submit: wake,
+      observeResourceCheckout: async (item) => item.threadId !== threadId ? undefined
+        : observation === "granted" ? { state: "satisfied", reason: "Promoted" }
+          : observation === "ended" ? { state: "failed", reason: "Ended" } : undefined,
+    });
+    let owner = makeOwner();
+    await owner.manage({ ...registration, conditions: [checkout], threadId }, undefined, "owner:resource-checkout");
+    let settled: "success" | "failure" | "withdrawn" | undefined;
+    try {
+      for (const [index, step] of steps.entries()) {
+        if (step === "restart") {
+          owner = makeOwner();
+          await owner.reconcile();
+        } else if (step === "ownEnd") {
+          // Only a live request can be cancelled or released by its thread.
+          if (observation === "ended") continue;
+          observation = "ended";
+          await owner.withdrawEndedResourceCheckouts({ backend: "codex", threadId }, checkout.resourceCheckout!.resourceId);
+          settled ??= "withdrawn";
+        } else if (step === "check") {
+          await owner.checkResourceCheckouts();
+        } else {
+          if (observation === "ended") continue;
+          observation = step === "granted" ? "granted" : "ended";
+          await owner.checkResourceCheckouts();
+          settled ??= step === "granted" ? "success" : "failure";
+        }
+        const prompts = wake.mock.calls.map(([request]) => request.input[0]!.text);
+        expect({ index, step, prompts: prompts.map((text) => text.includes("prerequisite failed") ? "failure" : "success") })
+          .toEqual({ index, step, prompts: settled === "success" || settled === "failure" ? [settled] : [] });
+      }
+    } finally {
+      snapshots.delete(threadId);
+      const item = store.list("codex", threadId)[0];
+      if (item?.status === "waiting") store.cancel("codex", threadId, item.id, now);
+    }
+  }
+
+  it("never wakes a thread for a checkout it ended itself (pinned: cancel, then the poll)", async () => {
+    await replayOwnEnding(ownCancelThenCheck);
+  });
+
+  it("never wakes a thread for its own ending, across grants, expiry, polls, and restarts", async () => {
+    await fc.assert(fc.asyncProperty(fc.array(fc.constantFrom<CheckoutStep>("granted", "ownEnd", "expire", "check", "restart"), {
+      minLength: 1, maxLength: 8,
+    }), replayOwnEnding), { numRuns: 5 });
+  });
+
+  /**
+   * The grant can arrive mid-turn, so its wake waits behind that turn. If
+   * the thread then ends its own checkout in that same turn, the waiting wake
+   * must not start: nothing is left to do. An ending it did not cause (expiry)
+   * still reaches it, and a live grant still runs the plan.
+   */
+  it.each(["own ending", "expiry", "still granted"] as const)("settles a wake admitted behind a running turn after %s", async (ending) => {
+    let occupied = true;
+    let observation: "granted" | "ended" = "granted";
+    const provider = vi.fn(async (entry) => ({ backend: entry.backend, threadId: entry.threadId, turnId: "continued" }));
+    const queue = new ThreadTurnQueue({
+      isThreadActive: () => occupied,
+      canSteerThread: () => !occupied,
+      steerTurn: provider,
+      prepareInput: (entry) => entry.messageOrigin?.dependencyId
+        ? owner.resourceCheckoutDeliveryText(entry, entry.messageOrigin.dependencyId).then((text) => text ? [{ type: "text", text }] : entry.input)
+        : undefined,
+      startTurn: provider,
+    });
+    // As the registry does: a wake that names stillCurrent is guarded in the queue.
+    const owner = coordinator(store, async () => {}, {
+      submit: ({ stillCurrent, canAdmit: _canAdmit, ...entry }) => queue.submitSteer(entry,
+        stillCurrent ? { guard: { prepare: async () => true, current: stillCurrent } } : undefined),
+      observeResourceCheckout: async () => observation === "granted" ? { state: "satisfied", reason: "Promoted" }
+        : { state: "failed", reason: "Ended" },
+    });
+    await register(owner);
+    await owner.checkResourceCheckouts();
+    expect(queue.getQueuedEntries(registration)).toHaveLength(1);
+    const { resourceId, requestKey } = checkout.resourceCheckout!;
+    expect(owner.hasResourceCheckoutContinuation(registration, resourceId, requestKey)).toBe(true);
+    expect(owner.hasResourceCheckoutContinuation(registration, resourceId, "another-request")).toBe(false);
+
+    if (ending !== "still granted") observation = "ended";
+    if (ending === "own ending") await owner.withdrawEndedResourceCheckouts(registration, checkout.resourceCheckout!.resourceId);
+    occupied = false;
+    await queue.releaseThread(registration);
+
+    const prompts = provider.mock.calls.map(([{ input }]) => input[0].text as string);
+    const [item] = store.list("codex", "dependencies");
+    if (ending === "own ending") {
+      expect({ prompts, status: item?.status }).toEqual({ prompts: [], status: "cancelled" });
+      expect(owner.hasResourceCheckoutContinuation(registration, resourceId, requestKey)).toBe(false);
+    } else {
+      expect(prompts).toHaveLength(1);
+      expect(prompts[0]).toContain(ending === "expiry" ? "Do not bypass the dependency" : registration.continuation);
+    }
+    queue.close();
+  });
+
   it.each((["start", "steer"] as const).flatMap((route) =>
     (["granted", "expired", "unreachable"] as const).map((state) => ({ route, state })),
   ))("checks the authority again before queued $route with a $state grant", async ({ route, state }) => {
