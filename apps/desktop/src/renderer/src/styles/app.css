@@ -10802,6 +10802,9 @@ button.stack-display__thread,
   font-weight: 600;
   letter-spacing: 0.08em;
   text-transform: uppercase;
+  /* A machine or forge host name with no break opportunity ("Project on
+     <machine>", "On <host>") wraps inside the card instead of running out. */
+  overflow-wrap: anywhere;
 }
 
 .pr-status-card__phase {

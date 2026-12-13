@@ -20,6 +20,8 @@ const cases: Array<{ id: string; branch: string; ahead?: number; path?: string; 
     path: "/Users/fixture-user/some/deeply/nested/workspace/folder/with-a-long-project-folder-name" },
   { id: "remote", branch: "agent/remote-machine-checkout-on-a-long-branch-name", ahead: 1,
     remote: "Build box / studio" },
+  // A machine label with no break opportunity still has to wrap in the eyebrow.
+  { id: "remote-unbroken", branch: "main", remote: "BUILDBOXRUNNER0042.CORP.EXAMPLE.INTERNAL" },
 ];
 
 const options = (remote?: string): ProjectHeaderCardOptions => ({
@@ -34,13 +36,13 @@ const options = (remote?: string): ProjectHeaderCardOptions => ({
   onOpenForgeLink: () => {},
 });
 
-const directory = (entry: (typeof cases)[number]) => ({
+const directory = (entry: (typeof cases)[number]): NavigationDirectoryView => ({
   key: `directory:${entry.id}`,
   kind: "directory",
   label: "dormer",
   path: entry.path ?? "/Users/fixture-user/pwrdrvr/dormer",
   gitStatus: { currentBranch: entry.branch, ahead: entry.ahead ?? 0 },
-}) as unknown as NavigationDirectoryView;
+});
 
 function Fixture() {
   return <main style={{ background: "var(--bg-sidebar)", minHeight: "100vh", padding: 24,
@@ -99,6 +101,45 @@ Object.assign(window, {
       }
     }
     return { checked, escapes };
+  },
+  /**
+   * Containment alone passes when the row is clipped to nothing or never
+   * rendered, so each card must show its branch row: some of the name's head,
+   * and the whole tail and ahead count, inside the row's box.
+   */
+  checkProjectCardBranchVisible(): Array<{ case: string; problem: string }> {
+    const problems: Array<{ case: string; problem: string }> = [];
+    for (const card of document.querySelectorAll<HTMLElement>("[data-case]")) {
+      const id = card.dataset.case!;
+      const row = card.querySelector<HTMLElement>(".project-card__branch");
+      if (!row) {
+        problems.push({ case: id, problem: "no branch row" });
+        continue;
+      }
+      const rowRect = row.getBoundingClientRect();
+      if (rowRect.width < 1 || rowRect.height < 1) {
+        problems.push({ case: id, problem: "branch row not laid out" });
+        continue;
+      }
+      const head = row.querySelector<HTMLElement>(".pr-status-card__branch-head");
+      // A short head shows whole; a truncated one keeps a couple of characters.
+      const headTruncated = head ? head.scrollWidth > head.clientWidth + 1 : false;
+      if (!head?.textContent || (headTruncated && head.getBoundingClientRect().width < 16)) {
+        problems.push({ case: id, problem: "branch head shrank to nothing" });
+      }
+      for (const part of row.querySelectorAll<HTMLElement>(
+        ".pr-status-card__branch-tail, .project-card__branch-ahead",
+      )) {
+        if (!part.textContent) continue;
+        const rect = part.getBoundingClientRect();
+        // A fixed part must be laid out at its full text width, inside the row.
+        if (rect.width < 1 || part.scrollWidth > Math.ceil(rect.width) + 1
+          || rect.right > rowRect.right + 0.5) {
+          problems.push({ case: id, problem: `${part.className} clipped` });
+        }
+      }
+    }
+    return problems;
   },
   /** The header row holds the eyebrow alone: no branch beside "Project". */
   readProjectCardHeaders(): Array<{ case: string; header: string }> {
