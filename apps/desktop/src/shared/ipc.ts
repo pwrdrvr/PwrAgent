@@ -605,6 +605,8 @@ export const NAVIGATION_SET_PR_POLLING_FOCUS_CHANNEL =
   "navigation:set-pr-polling-focus";
 export const TRANSCRIPT_SET_PULL_REQUESTS_CHANNEL = "transcript:set-pull-requests";
 export const TRANSCRIPT_PULL_REQUEST_STATUSES_CHANNEL = "transcript:pull-request-statuses";
+export const TRANSCRIPT_SET_FORGE_REFERENCES_CHANNEL = "transcript:set-forge-references";
+export const TRANSCRIPT_FORGE_REFERENCE_STATUSES_CHANNEL = "transcript:forge-reference-statuses";
 export const NAVIGATION_PROBE_PR_POLLING_AFTER_RECONNECT_CHANNEL =
   "navigation:probe-pr-polling-after-reconnect";
 export const NAVIGATION_DETACH_THREAD_PR_CHANNEL =

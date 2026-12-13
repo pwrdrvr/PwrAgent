@@ -38,6 +38,7 @@ import {
 import type { GithubTerminalNode } from "./pr-terminal-details";
 import { githubMergeQueueStatus } from "./pr-merge-queue";
 import { isMergeQueueRepository, noteMergeQueueRepository } from "./merge-queue-repositories";
+import { getForgeNumberKinds } from "./forge-number-kinds";
 import { readsHandsOffLabels } from "./hands-off-label-repositories";
 import {
   hasForgeRepositoryName,
@@ -426,7 +427,7 @@ export type GraphqlPrNode = {
 };
 
 /** A single aliased `repository { pullRequest }` selection in the response. */
-type BatchedPrResponse = Record<
+export type BatchedPrResponse = Record<
   string,
   { pullRequest?: GraphqlPrNode | null } | null
 >;
@@ -1684,6 +1685,7 @@ export class GithubGraphqlPrClient {
             error: error instanceof Error ? error.message : String(error),
           });
           data = partial;
+          recordNumbersThatAreNotPullRequests(refs, host, partial, error);
           break;
         }
 
@@ -1968,6 +1970,38 @@ export class GithubGraphqlPrClient {
       return null;
     }
   }
+}
+
+/**
+ * GitHub numbers issues, PRs and stacks from one sequence, so a PR link can
+ * name an issue or a stack. `pullRequest(number)` then answers NOT_FOUND under
+ * a repository that resolved. Only that exact pair is evidence: a missing
+ * repository, a SAML refusal or an incomplete batch says nothing about the
+ * number. The poll still treats the alias as a coverage gap; transcript PR
+ * subscriptions read the recorded kind and stop polling it.
+ */
+export function recordNumbersThatAreNotPullRequests(
+  refs: readonly PrRef[],
+  host: string,
+  data: BatchedPrResponse,
+  error: unknown,
+): void {
+  const errors = (error as { errors?: unknown } | null)?.errors;
+  if (!Array.isArray(errors)) return;
+  const notFound = new Set<string>();
+  for (const entry of errors as Array<{ type?: unknown; path?: unknown } | null>) {
+    const path = entry?.path;
+    if (entry?.type !== "NOT_FOUND" || !Array.isArray(path) || path.length !== 2 || path[1] !== "pullRequest") continue;
+    if (typeof path[0] === "string") notFound.add(path[0]);
+  }
+  if (!notFound.size) return;
+  const kinds = getForgeNumberKinds();
+  refs.forEach((ref, index) => {
+    const alias = `r${index}`;
+    const repository = data[alias];
+    if (!notFound.has(alias) || !repository || repository.pullRequest) return;
+    kinds.record({ forge: "github", host: normalizeGithubHost(ref.host ?? host), owner: ref.owner, repo: ref.repo, number: ref.number }, "not_pull_request");
+  });
 }
 
 function chunk<T>(items: T[], size: number): T[][] {

@@ -286,6 +286,7 @@ import type {
   KeybindingsSnapshot,
 } from "../shared/keybindings";
 import type { NavigationAttentionViewReleaseRequest } from "@pwragent/shared/contracts/navigation";
+import type { SetTranscriptForgeReferencesRequest, TranscriptForgeReferenceStatuses } from "@pwragent/shared/contracts/forge-references";
 import type {
   MarkNavigationDirectorySeenRequest,
   MarkNavigationDirectorySeenResponse,
@@ -1513,6 +1514,8 @@ import {
   NAVIGATION_SET_PR_POLLING_FOCUS_CHANNEL,
   TRANSCRIPT_SET_PULL_REQUESTS_CHANNEL,
   TRANSCRIPT_PULL_REQUEST_STATUSES_CHANNEL,
+  TRANSCRIPT_SET_FORGE_REFERENCES_CHANNEL,
+  TRANSCRIPT_FORGE_REFERENCE_STATUSES_CHANNEL,
   NAVIGATION_REFRESH_DIRECTORY_GIT_STATUSES_CHANNEL,
   NAVIGATION_RESOLVE_EDIT_COMMIT_STATES_CHANNEL,
   NAVIGATION_LIST_WORKTREE_OTHER_CHANGES_CHANNEL,
@@ -4125,6 +4128,20 @@ const desktopApi = Object.freeze({
     ) => callback(statuses);
     ipcRenderer.on(TRANSCRIPT_PULL_REQUEST_STATUSES_CHANNEL, listener);
     return () => ipcRenderer.off(TRANSCRIPT_PULL_REQUEST_STATUSES_CHANNEL, listener);
+  },
+  setTranscriptForgeReferences: async (
+    request: SetTranscriptForgeReferencesRequest,
+  ): Promise<TranscriptForgeReferenceStatuses> =>
+    await ipcRenderer.invoke(TRANSCRIPT_SET_FORGE_REFERENCES_CHANNEL, request),
+  onTranscriptForgeReferenceStatuses: (
+    callback: (statuses: TranscriptForgeReferenceStatuses) => void,
+  ): (() => void) => {
+    const listener = (
+      _event: Electron.IpcRendererEvent,
+      statuses: TranscriptForgeReferenceStatuses,
+    ) => callback(statuses);
+    ipcRenderer.on(TRANSCRIPT_FORGE_REFERENCE_STATUSES_CHANNEL, listener);
+    return () => ipcRenderer.off(TRANSCRIPT_FORGE_REFERENCE_STATUSES_CHANNEL, listener);
   },
   probePullRequestPollingAfterReconnect: async (): Promise<void> =>
     await ipcRenderer.invoke(

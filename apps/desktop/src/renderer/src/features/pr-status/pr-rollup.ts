@@ -147,7 +147,11 @@ export function prStackTimeLabel(pr: PrSummary): string | undefined {
   if (typeof at !== "number" || !Number.isFinite(at) || at <= 0) {
     return undefined;
   }
-  const verb = lifecycle === "open" ? "opened" : lifecycle;
+  return ageLabel(lifecycle === "open" ? "opened" : lifecycle, at);
+}
+
+/** `opened 2h ago`, `closed Aug 16`, `merged just now`: the sidebar's age vocabulary after a verb. */
+export function ageLabel(verb: string, at: number): string {
   const age = formatRelativeTime(at);
   if (age === "now") {
     return `${verb} just now`;
