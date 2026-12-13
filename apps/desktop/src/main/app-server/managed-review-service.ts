@@ -3348,10 +3348,32 @@ export class ManagedReviewService {
       if (!validatedModel.ok) {
         return threadOrchestrationFailure(validatedModel.code, validatedModel.message);
       }
+      const isAlreadyReviewed = async (candidateTarget: AppServerReviewTarget): Promise<boolean> => {
+        if (isOperatorTurn()) return false;
+        if (
+          candidateTarget.type !== "commit"
+          && candidateTarget.type !== "pullRequest"
+          && candidateTarget.type !== "pullRequests"
+        ) {
+          return false;
+        }
+        const recordedReviews = this.host().threadTodoHandler?.reviews?.list({ backend, threadId }, "all") ?? [];
+        if (recordedReviews.length === 0) return false;
+        const needsAttachedPrs =
+          (candidateTarget.type === "pullRequest" && !candidateTarget.snapshot)
+          || (candidateTarget.type === "pullRequests" && candidateTarget.pullRequests.some((member) => !member.snapshot));
+        const attachedPrs = needsAttachedPrs
+          ? (await this.context.stores.threads.getThreadOverlayState({ backend, threadId }))?.prs
+          : undefined;
+        return isTargetCoveredByRecordedReviews({ target: candidateTarget }, recordedReviews, attachedPrs);
+      };
       // Re-check turn liveness and concurrent admission after async model/overlay
       // validation so a dead turn cannot create a require_human_dispatch To-Do card.
       const postValidationAdmission = checkAdmission();
       if (postValidationAdmission) return postValidationAdmission;
+      if (await isAlreadyReviewed(target)) {
+        return this.agentReviewRefused("already_reviewed");
+      }
       const reviewPolicy = evaluateDesktopProviderAutomationPolicy({
         provider: reviewBackend,
         callerOrigin: "review_agent",
@@ -3464,17 +3486,14 @@ export class ManagedReviewService {
       }
       const prepared = preparedResult.value;
       const diff = await this.resolveAgentReviewDiff(prepared);
+      if (await isAlreadyReviewed(prepared.target)) {
+        return this.agentReviewRefused("already_reviewed");
+      }
       // Resolution yields to other calls and terminal events. Check and claim
-      // together, before any new request can consume the same admission.
+      // together synchronously, before any new request can consume the same admission.
       const concurrent = checkAdmission();
       if (concurrent) return concurrent;
       const operatorTurn = isOperatorTurn();
-      if (!operatorTurn) {
-        const recordedReviews = this.host().threadTodoHandler?.reviews?.list({ backend, threadId }, "all") ?? [];
-        if (isTargetCoveredByRecordedReviews(prepared, recordedReviews)) {
-          return this.agentReviewRefused("already_reviewed");
-        }
-      }
       this.host().assertThreadOwnership();
       const claimRefusal = this.context.stores.reviews.claimAgentReview({
         ...turn, isOperatorTurn: operatorTurn, diff,

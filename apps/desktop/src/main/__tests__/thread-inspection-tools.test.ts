@@ -208,7 +208,22 @@ describe("ThreadInspectionTools", () => {
     expect(isResearchWorker).toHaveBeenCalledWith(expect.objectContaining({ backend: callContext.backend, threadId: callContext.threadId }));
     // The thread and the contact come from the call's context, not its arguments.
     expect(agentFollowUpToolHandler).toHaveBeenCalledExactlyOnceWith(
-      args, { backend: callContext.backend, threadId: callContext.threadId }, provenance,
+      args, { backend: callContext.backend, threadId: callContext.threadId }, provenance, { invokingTurnId: callContext.turnId },
+    );
+
+    agentFollowUpToolHandler.mockClear();
+    const repairTurn = createTools({ host: {
+      agentFollowUpToolHandler,
+      isResearchWorker: () => false,
+      isReviewFixTurn: () => true,
+      readCausalMessagingContext: async () => provenance,
+    } });
+    await expect(inspect(repairTurn.tools, { operation: "schedule_follow_up", args })).resolves.toMatchObject({ ok: true });
+    expect(agentFollowUpToolHandler).toHaveBeenCalledExactlyOnceWith(
+      args,
+      { backend: callContext.backend, threadId: callContext.threadId },
+      provenance,
+      { reviewFix: true, invokingTurnId: callContext.turnId },
     );
   });
 

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { TurnInputSource } from "@pwragent/owner-core/turn-input-source";
 import type { StartReviewRequest } from "@pwragent/shared/contracts/agent";
+import type { PrSummary } from "@pwragent/shared/contracts/navigation";
 import type {
   AppServerReviewPullRequestSnapshot,
   AppServerThreadMessageOrigin,
@@ -94,6 +95,29 @@ function reviewCoversCommit(
   return false;
 }
 
+function normalizePrUrl(url: string): string {
+  return url.trim().replace(/\/+$/, "").toLowerCase();
+}
+
+function findAttachedPullRequestByUrl(
+  url: string,
+  attachedPrs: readonly PrSummary[] | undefined,
+): { headCommit: string; pullRequest: { provider: string; org: string; repo: string; number: number } } | undefined {
+  if (!attachedPrs?.length) return undefined;
+  const normalized = normalizePrUrl(url);
+  const match = attachedPrs.find((pr) => pr.url && normalizePrUrl(pr.url) === normalized);
+  if (!match?.headSha || !FULL_SHA_RE.test(match.headSha)) return undefined;
+  return {
+    headCommit: match.headSha,
+    pullRequest: {
+      provider: match.provider,
+      org: match.org,
+      repo: match.repo,
+      number: match.number,
+    },
+  };
+}
+
 /**
  * True when recorded thread reviews already cover the exact commit or pull
  * request head(s) being requested, either because that commit was already
@@ -102,6 +126,7 @@ function reviewCoversCommit(
 export function isTargetCoveredByRecordedReviews(
   request: Pick<StartReviewRequest, "target">,
   reviews: readonly Pick<ThreadReview, "status" | "couldNotRun" | "context" | "fixedThroughCommit">[],
+  attachedPrs?: readonly PrSummary[],
 ): boolean {
   if (reviews.length === 0) return false;
   if (request.target.type === "commit") {
@@ -110,18 +135,21 @@ export function isTargetCoveredByRecordedReviews(
     return reviews.some((review) => reviewCoversCommit(review, sha, true));
   }
   if (request.target.type === "pullRequest") {
-    const snapshot = request.target.snapshot;
-    if (!snapshot || !FULL_SHA_RE.test(snapshot.headCommit)) return false;
-    return reviews.some((review) => reviewCoversCommit(review, snapshot.headCommit, false, snapshot.pullRequest));
+    const resolved = request.target.snapshot && FULL_SHA_RE.test(request.target.snapshot.headCommit)
+      ? { headCommit: request.target.snapshot.headCommit, pullRequest: request.target.snapshot.pullRequest }
+      : findAttachedPullRequestByUrl(request.target.url, attachedPrs);
+    if (!resolved) return false;
+    return reviews.some((review) => reviewCoversCommit(review, resolved.headCommit, false, resolved.pullRequest));
   }
   if (request.target.type === "pullRequests") {
     if (request.target.pullRequests.length === 0) return false;
     return request.target.pullRequests.every((member) => {
-      const snapshot = member.snapshot;
+      const resolved = member.snapshot && FULL_SHA_RE.test(member.snapshot.headCommit)
+        ? { headCommit: member.snapshot.headCommit, pullRequest: member.snapshot.pullRequest }
+        : findAttachedPullRequestByUrl(member.url, attachedPrs);
       return Boolean(
-        snapshot
-        && FULL_SHA_RE.test(snapshot.headCommit)
-        && reviews.some((review) => reviewCoversCommit(review, snapshot.headCommit, false, snapshot.pullRequest)),
+        resolved
+        && reviews.some((review) => reviewCoversCommit(review, resolved.headCommit, false, resolved.pullRequest)),
       );
     });
   }

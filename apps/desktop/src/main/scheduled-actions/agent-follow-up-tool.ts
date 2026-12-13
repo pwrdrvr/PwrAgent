@@ -32,6 +32,7 @@ export type AgentFollowUpToolService = {
     prompt: string;
     provenance?: Pick<AppServerThreadMessageOrigin, "causalMessagingSource" | "causalMessagingAmbiguous">;
     reviewFix?: boolean;
+    invokingTurnId?: string;
   }): Promise<ScheduledThreadAction>;
   list(request: FollowUpThread): { actions: ScheduledThreadAction[] };
 };
@@ -89,6 +90,7 @@ export function buildAgentFollowUpToolHandler(
           prompt: typeof args.prompt === "string" ? args.prompt : "",
           provenance,
           ...(options?.reviewFix ? { reviewFix: true } : {}),
+          ...(options?.invokingTurnId ? { invokingTurnId: options.invokingTurnId } : {}),
         });
         return status({ followUp: summarize(action) });
       }

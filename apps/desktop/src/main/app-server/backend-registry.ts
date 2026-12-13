@@ -2158,6 +2158,9 @@ export class DesktopBackendRegistry {
     | ((args: import("@pwragent/shared/contracts/thread-dependencies").ManageThreadDependenciesRequest, provenance?: Pick<AppServerThreadMessageOrigin, "causalMessagingSource" | "causalMessagingAmbiguous">, actor?: string) => Promise<PwrAgentThreadInspectionResponse>)
     | undefined;
   private agentFollowUpToolHandler: import("./backend-registry-handlers").AgentFollowUpToolHandler | undefined;
+  private markTurnFollowUpsReviewFixHandler:
+    | ((turn: { backend: AppServerBackendKind; threadId: string; turnId: string }) => void)
+    | undefined;
   private agentNotificationToolHandler: import("./backend-registry-handlers").AgentNotificationToolHandler | undefined;
   private directoryGitStatusWriter: DirectoryGitStatusWriter | undefined;
   private readonly pendingDirectoryGitStatusKeys = new Set<string>();
@@ -3513,6 +3516,7 @@ export class DesktopBackendRegistry {
           });
           if (outcome.addressedFinding && turn
             && this.isLiveDynamicToolCall(turn.backend, turn) && this.context.turnState.markTurnReviewFix(turn)) {
+            this.markTurnFollowUpsReviewFixHandler?.(turn);
             const cancelledReview = this.managedReviewService.cancelAgentReviewAfterFix(turn);
             if (cancelledReview) return { ...outcome, cancelledReview };
           }
@@ -4011,6 +4015,12 @@ export class DesktopBackendRegistry {
 
   setAgentFollowUpToolHandler(handler: import("./backend-registry-handlers").AgentFollowUpToolHandler | undefined): void {
     this.agentFollowUpToolHandler = handler;
+  }
+
+  setMarkTurnFollowUpsReviewFixHandler(
+    handler: ((turn: { backend: AppServerBackendKind; threadId: string; turnId: string }) => void) | undefined,
+  ): void {
+    this.markTurnFollowUpsReviewFixHandler = handler;
   }
 
   // The app-server service needs the registry before it can supply this owner binding.
@@ -12773,6 +12783,7 @@ export class DesktopBackendRegistry {
     reasoningSummary?: AppServerReasoningSummary;
     fastMode?: boolean;
     messageOrigin?: AppServerThreadMessageOrigin;
+    reviewFix?: boolean;
     /** Names the entry in the queue and Waiting for, in place of its text. */
     title?: string;
   }, turnInputSource?: TurnInputSource): Promise<Extract<ThreadTurnQueueSubmissionResult, { status: "queued" }>> {

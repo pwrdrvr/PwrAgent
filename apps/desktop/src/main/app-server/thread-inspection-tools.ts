@@ -604,8 +604,13 @@ export class ThreadInspectionTools {
       // an actor or a role; the turn's stored origin supplies the contact.
       const provenance = await host.readCausalMessagingContext(request.context);
       const targetThread = { backend: request.context.backend, threadId: request.context.threadId };
-      return host.isReviewFixTurn?.(request.context)
-        ? await host.agentFollowUpToolHandler(request.args, targetThread, provenance, { reviewFix: true })
+      const reviewFix = Boolean(host.isReviewFixTurn?.(request.context));
+      const invokingTurnId = request.context.turnId?.trim() || undefined;
+      return reviewFix || invokingTurnId
+        ? await host.agentFollowUpToolHandler(request.args, targetThread, provenance, {
+            ...(reviewFix ? { reviewFix: true } : {}),
+            ...(invokingTurnId ? { invokingTurnId } : {}),
+          })
         : await host.agentFollowUpToolHandler(request.args, targetThread, provenance);
     }
 

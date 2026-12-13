@@ -115,5 +115,5 @@ export type AgentFollowUpToolHandler = (
   args: import("@pwragent/shared/contracts/scheduled-thread-actions").ScheduleFollowUpToolArgs,
   thread: { backend: AppServerBackendKind; threadId: string },
   provenance: Pick<AppServerThreadMessageOrigin, "causalMessagingSource" | "causalMessagingAmbiguous">,
-  options?: { reviewFix?: boolean },
+  options?: { reviewFix?: boolean; invokingTurnId?: string },
 ) => Promise<PwrAgentThreadInspectionResponse>;

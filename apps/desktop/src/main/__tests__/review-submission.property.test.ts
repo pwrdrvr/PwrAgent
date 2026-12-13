@@ -1164,4 +1164,424 @@ describe("agent review submission", () => {
       vi.unstubAllEnvs();
     }
   });
+
+  it("retroactively taints a follow-up scheduled earlier in a turn that later addresses a finding", async () => {
+    const { dbPath, tempDir } = createTempStateDb("review-follow-up-before-address-");
+    const stateDb = StateDb.open(dbPath);
+    const reviews = new ThreadReviewService(new SqliteThreadReviewStorage(stateDb));
+    let now = 1_797_174_000_000;
+    try {
+      await withReviewOwner(async (owner) => {
+        const review = installReviewFinding(owner.registry, reviews);
+        const actionStore = new ScheduledThreadActionStore(stateDb);
+        const actionService = new ScheduledThreadActionService({
+          registry: owner.registry,
+          store: actionStore,
+          now: () => now,
+          setTimer: () => ({ unref() {} }) as unknown as ReturnType<typeof setTimeout>,
+          clearTimer: () => undefined,
+          setLeaseTimer: () => ({ unref() {} }) as unknown as ReturnType<typeof setInterval>,
+          clearLeaseTimer: () => undefined,
+        });
+        owner.registry.setAgentFollowUpToolHandler(buildAgentFollowUpToolHandler(actionService, () => now));
+        owner.registry.setMarkTurnFollowUpsReviewFixHandler((turn) => actionService.markTurnFollowUpsReviewFix(turn));
+        actionService.start();
+        try {
+          const watchTurn = await owner.start("automation");
+          const server = owner.registry as unknown as {
+            handleServerRequest(
+              backend: "codex",
+              request: AppServerPendingRequestNotification,
+            ): Promise<{ success: boolean; contentItems: Array<{ text?: string }> }>;
+          };
+          // Schedule follow-up BEFORE calling update_review_item in the same turn.
+          const scheduled = await server.handleServerRequest(thread.backend, {
+            method: "item/tool/call",
+            params: {
+              threadId: thread.threadId,
+              turnId: watchTurn,
+              requestId: "schedule-before-address",
+              callId: "schedule-before-address",
+              namespace: "pwragent",
+              tool: "schedule_follow_up",
+              arguments: { action: "create", delayMinutes: 1, prompt: "Start another review on this fresh turn." },
+            },
+          });
+          expect(scheduled.success).toBe(true);
+          const actionId = actionStore.list({ ...thread })[0]!.id;
+          expect(actionStore.get(actionId)?.turn?.reviewFix).toBeUndefined();
+
+          // Addressing the finding in the same turn retroactively taints the follow-up.
+          expect(await owner.settleFinding(watchTurn, review.id, review.items[0]!.id)).toBe(true);
+          expect(actionStore.get(actionId)?.turn?.reviewFix).toBe(true);
+          await owner.complete(watchTurn);
+
+          // Even after an unrelated operator turn clears lockedAfterRepair, the
+          // follow-up scheduled by the repair turn still cannot start a review.
+          const operatorAck = await owner.start("desktop");
+          await owner.complete(operatorAck);
+
+          now += 65_000;
+          await actionService.evaluateDueActions();
+          const fired = actionStore.get(actionId);
+          expect(fired?.status).toBe("started");
+          await owner.emitStarted(fired!.turnId!);
+
+          const refused = await owner.askDetail(fired!.turnId!, commit(4), "retroactively-tainted-review");
+          expect(refused.accepted).toBe(false);
+          expect(refused.text).toContain("does not schedule another review from a review-fix turn");
+          await owner.complete(fired!.turnId!);
+          expect(owner.providerStarts()).toBe(0);
+        } finally {
+          actionService.dispose();
+        }
+      }, { overlayStore: new SqliteOverlayStore(stateDb) });
+    } finally {
+      stateDb.close();
+      removeTempStateDbDir(tempDir);
+    }
+  });
+
+  it("matches snapshot-less PR targets via attached PR headSha (Claude Code review parity)", () => {
+    const head = commit(20).sha;
+    const fix = commit(21).sha;
+    const handled = {
+      status: "handled" as const,
+      context: { workspacePath: "/repo", headCommit: head, pullRequest },
+      fixedThroughCommit: fix,
+    };
+    const attachedPrs = [{
+      provider: pullRequest.provider,
+      org: pullRequest.org,
+      repo: pullRequest.repo,
+      number: pullRequest.number,
+      url: pullRequest.url,
+      prKey: pullRequest.prKey,
+      headSha: fix,
+      state: "passing" as const,
+    }];
+    expect(isTargetCoveredByRecordedReviews(
+      { target: { type: "pullRequest", url: `${pullRequest.url}/` } },
+      [handled],
+      attachedPrs,
+    )).toBe(true);
+    expect(isTargetCoveredByRecordedReviews(
+      { target: { type: "pullRequest", url: pullRequest.url } },
+      [handled],
+      [{ ...attachedPrs[0]!, headSha: commit(22).sha }],
+    )).toBe(false);
+  });
+
+  it("keeps post-repair and already-reviewed refusals isolated from unrelated threads with zero Git or write amplification", async () => {
+    vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+    const { dbPath, tempDir } = createTempStateDb("review-scaling-probe-");
+    const stateDb = StateDb.open(dbPath);
+    const reviews = new ThreadReviewService(new SqliteThreadReviewStorage(stateDb));
+    const runGit = vi.spyOn(gitExecutable, "runGitCommand");
+    try {
+      // Populate 200 unrelated threads with reviews + 10 reviews on the target thread.
+      for (let i = 0; i < 200; i++) {
+        reviews.record(
+          { backend: "codex", threadId: `unrelated-thread-${i}` },
+          { sourceKey: `unrelated-${i}`, title: "Unrelated", items: [], clean: true, context: { workspacePath: "/repo", headCommit: commit(100 + i).sha } },
+        );
+      }
+      for (let i = 0; i < 9; i++) {
+        reviews.record(
+          thread,
+          { sourceKey: `prior-${i}`, title: `Prior ${i}`, items: [], clean: true, context: { workspacePath: "/repo", headCommit: commit(50 + i).sha } },
+        );
+      }
+      await withReviewOwner(async (owner) => {
+        const listSpy = vi.spyOn(reviews, "list");
+        const review = installReviewFinding(owner.registry, reviews);
+        const settled = reviews.update(
+          { id: review.id, itemId: review.items[0]!.id, status: "addressed", note: "Fixed." },
+          "user",
+          thread,
+        );
+        const fix = commit(2);
+        reviews.recordFixedThrough(review.id, fix.sha, settled.resolution!.at);
+        listSpy.mockClear();
+
+        // 1. already_reviewed refusal: scans only target thread's 10 reviews, 0 writes, 0 Git.
+        const ciWatch = await owner.start("automation");
+        const coveredRefusal = await measureSqliteWrites(() => owner.askDetail(ciWatch, fix, "scaled-covered"));
+        expect(coveredRefusal.result.accepted).toBe(false);
+        expect(coveredRefusal.writes.commits).toBe(0);
+        expect(listSpy).toHaveBeenCalledTimes(1);
+        expect(listSpy.mock.results[0]?.value).toHaveLength(10);
+        await owner.complete(ciWatch);
+
+        // 2. after_repair refusal: short-circuits on durable budget before reading thread_reviews!
+        const repairTurn = await owner.registry.startTurn({
+          ...thread,
+          input: [{ type: "text", text: "Fix review findings" }],
+          reviewFix: true,
+        }, "desktop");
+        await owner.emitStarted(repairTurn.turnId);
+        await owner.complete(repairTurn.turnId);
+
+        listSpy.mockClear();
+        const postRepairWake = await owner.start("automation");
+        const lockedRefusal = await measureSqliteWrites(() => owner.askDetail(postRepairWake, commit(99), "scaled-after-repair"));
+        expect(lockedRefusal.result.accepted).toBe(false);
+        expect(lockedRefusal.writes.commits).toBe(0);
+        expect(listSpy).not.toHaveBeenCalled();
+        await owner.complete(postRepairWake);
+
+        expect(runGit).not.toHaveBeenCalled();
+      }, { overlayStore: new SqliteOverlayStore(stateDb) });
+    } finally {
+      runGit.mockRestore();
+      stateDb.close();
+      removeTempStateDbDir(tempDir);
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("matches the cross-layer review-loop oracle across turns, repairs, follow-ups, and restarts", async () => {
+    type Step =
+      | { kind: "operator"; commitId: number; askReview: boolean; addressFinding: boolean }
+      | { kind: "automation"; commitId: number; askReview: boolean; addressFinding: boolean; scheduleBeforeAddress: boolean }
+      | { kind: "declared_repair"; commitId: number; askReview: boolean; scheduleFollowUp: boolean }
+      | { kind: "fire_follow_ups"; commitId: number }
+      | { kind: "restart" };
+
+    const stepArb: fc.Arbitrary<Step> = fc.oneof(
+      fc.record({
+        kind: fc.constant("operator" as const),
+        commitId: fc.integer({ min: 1, max: 6 }),
+        askReview: fc.boolean(),
+        addressFinding: fc.boolean(),
+      }),
+      fc.record({
+        kind: fc.constant("automation" as const),
+        commitId: fc.integer({ min: 1, max: 6 }),
+        askReview: fc.boolean(),
+        addressFinding: fc.boolean(),
+        scheduleBeforeAddress: fc.boolean(),
+      }),
+      fc.record({
+        kind: fc.constant("declared_repair" as const),
+        commitId: fc.integer({ min: 1, max: 6 }),
+        askReview: fc.boolean(),
+        scheduleFollowUp: fc.boolean(),
+      }),
+      fc.record({
+        kind: fc.constant("fire_follow_ups" as const),
+        commitId: fc.integer({ min: 1, max: 6 }),
+      }),
+      fc.constant({ kind: "restart" as const }),
+    );
+
+    await fc.assert(
+      fc.asyncProperty(fc.array(stepArb, { minLength: 2, maxLength: 10, size: "max" }), async (steps) => {
+        const { dbPath, tempDir } = createTempStateDb("review-mbt-");
+        let now = 1_797_180_000_000;
+        let findingCounter = 0;
+        let expectedLocked = false;
+        let expectedAttempts = 0;
+        const expectedDiffs = new Set<number>();
+        const pendingFollowUps: Array<{ id: string; tainted: boolean }> = [];
+        let callCounter = 0;
+        let restartIndex = 0;
+
+        try {
+          const openSegment = async (segmentSteps: Step[]) => {
+            const db = StateDb.open(dbPath);
+            const reviews = new ThreadReviewService(new SqliteThreadReviewStorage(db));
+            try {
+              await withReviewOwner(async (owner) => {
+                owner.registry.setPwrAgentThreadTodoHandler({
+                  add: vi.fn(), update: vi.fn(), list: vi.fn(), resolve: vi.fn(),
+                  reviews: {
+                    record: (identity, input) => reviews.record(identity, input),
+                    list: (identity, status) => reviews.list({ ...identity, status }),
+                    update: (identity, request, context) => reviews.updateWithOutcome(request, "agent", identity, undefined, context?.beforeAddressingFinding),
+                  },
+                });
+                const actionStore = new ScheduledThreadActionStore(db);
+                const actionService = new ScheduledThreadActionService({
+                  registry: owner.registry,
+                  store: actionStore,
+                  now: () => now,
+                  setTimer: () => ({ unref() {} }) as unknown as ReturnType<typeof setTimeout>,
+                  clearTimer: () => undefined,
+                  setLeaseTimer: () => ({ unref() {} }) as unknown as ReturnType<typeof setInterval>,
+                  clearLeaseTimer: () => undefined,
+                });
+                owner.registry.setAgentFollowUpToolHandler(buildAgentFollowUpToolHandler(actionService, () => now));
+                owner.registry.setMarkTurnFollowUpsReviewFixHandler((turn) => actionService.markTurnFollowUpsReviewFix(turn));
+                actionService.start();
+                await new Promise<void>((resolve) => setImmediate(resolve));
+                const server = owner.registry as unknown as {
+                  handleServerRequest(
+                    backend: "codex",
+                    request: AppServerPendingRequestNotification,
+                  ): Promise<{ success: boolean; contentItems: Array<{ text?: string }> }>;
+                };
+                const makeOpenFinding = () => reviews.record(thread, {
+                  sourceKey: `mbt-finding-${++findingCounter}`,
+                  title: "Review finding",
+                  items: [{ title: "Fix issue" }],
+                  context: { workspacePath: "/repo", headCommit: commit(500 + findingCounter).sha },
+                });
+                const scheduleFollowUp = async (turnId: string): Promise<string | undefined> => {
+                  const callId = `fu-${++callCounter}`;
+                  const res = await server.handleServerRequest(thread.backend, {
+                    method: "item/tool/call",
+                    params: {
+                      threadId: thread.threadId, turnId, requestId: callId, callId,
+                      namespace: "pwragent", tool: "schedule_follow_up",
+                      arguments: { action: "create", delayMinutes: 1, prompt: `Follow up ${callId}` },
+                    },
+                  });
+                  if (!res.success) return undefined;
+                  const created = actionStore.list({ ...thread }).find((a) => a.status === "scheduled" && !pendingFollowUps.some((p) => p.id === a.id));
+                  return created?.id;
+                };
+                try {
+                  for (const step of segmentSteps) {
+                    if (step.kind === "operator") {
+                      const prevAttempts = expectedAttempts;
+                      const prevDiffs = new Set(expectedDiffs);
+                      const turnId = await owner.start("desktop");
+                      expectedLocked = false;
+                      expectedAttempts = 0;
+                      expectedDiffs.clear();
+                      let queuedInTurn = false;
+                      if (step.askReview) {
+                        const accepted = await owner.ask(turnId, commit(step.commitId), `op-${++callCounter}`);
+                        expect(accepted).toBe(true);
+                        queuedInTurn = true;
+                        expectedAttempts = 1;
+                        expectedDiffs.add(step.commitId);
+                      }
+                      if (step.addressFinding) {
+                        const rec = makeOpenFinding();
+                        expect(await owner.settleFinding(turnId, rec.id, rec.items[0]!.id)).toBe(true);
+                        queuedInTurn = false;
+                        expectedLocked = true;
+                        expectedAttempts = prevAttempts;
+                        expectedDiffs.clear();
+                        for (const d of prevDiffs) expectedDiffs.add(d);
+                      }
+                      await owner.complete(turnId);
+                      if (queuedInTurn) await owner.complete(`review-${owner.providerStarts()}`);
+                    } else if (step.kind === "automation") {
+                      const turnId = await owner.start("automation");
+                      let createdFuId: string | undefined;
+                      if (step.scheduleBeforeAddress) {
+                        createdFuId = await scheduleFollowUp(turnId);
+                      }
+                      let queuedInTurn = false;
+                      if (step.askReview) {
+                        const shouldAccept = !expectedLocked && expectedAttempts < 3 && !expectedDiffs.has(step.commitId);
+                        const accepted = await owner.ask(turnId, commit(step.commitId), `auto-${++callCounter}`);
+                        expect(accepted).toBe(shouldAccept);
+                        if (accepted) {
+                          queuedInTurn = true;
+                          expectedAttempts += 1;
+                          expectedDiffs.add(step.commitId);
+                        }
+                      }
+                      if (step.addressFinding) {
+                        const rec = makeOpenFinding();
+                        expect(await owner.settleFinding(turnId, rec.id, rec.items[0]!.id)).toBe(true);
+                        queuedInTurn = false;
+                        expectedLocked = true;
+                      }
+                      if (createdFuId) {
+                        pendingFollowUps.push({ id: createdFuId, tainted: step.addressFinding });
+                      }
+                      await owner.complete(turnId);
+                      if (queuedInTurn) await owner.complete(`review-${owner.providerStarts()}`);
+                    } else if (step.kind === "declared_repair") {
+                      const turn = await owner.registry.startTurn({
+                        ...thread, input: [{ type: "text", text: "Fix review findings" }], reviewFix: true,
+                      }, "desktop");
+                      await owner.emitStarted(turn.turnId);
+                      expectedLocked = true;
+                      if (step.scheduleFollowUp) {
+                        const id = await scheduleFollowUp(turn.turnId);
+                        if (id) pendingFollowUps.push({ id, tainted: true });
+                      }
+                      if (step.askReview) {
+                        expect(await owner.ask(turn.turnId, commit(step.commitId), `rep-${++callCounter}`)).toBe(false);
+                      }
+                      await owner.complete(turn.turnId);
+                    } else if (step.kind === "fire_follow_ups") {
+                      const due = pendingFollowUps.splice(0);
+                      if (due.length === 0) continue;
+                      const startedTurns = new Map<string, ReturnType<typeof createDeferred<string>>>();
+                      const unsubscribe = owner.registry.onEvent(({ notification }) => {
+                        if (
+                          notification.method === "thread/turnQueue/updated"
+                          && notification.params.status === "started"
+                          && typeof notification.params.queueEntryId === "string"
+                          && typeof notification.params.turnId === "string"
+                        ) {
+                          const actionId = notification.params.queueEntryId.replace(/^scheduled-turn:/, "");
+                          startedTurns.get(actionId)?.resolve(notification.params.turnId);
+                        }
+                      });
+                      try {
+                        for (const fu of due) startedTurns.set(fu.id, createDeferred<string>());
+                        now += 65_000;
+                        await actionService.evaluateDueActions();
+                        for (const fu of due) {
+                          const action = actionStore.get(fu.id);
+                          const turnId = action?.status === "started" && action.turnId
+                            ? action.turnId
+                            : action?.status === "queued"
+                              ? await startedTurns.get(fu.id)!.promise
+                              : undefined;
+                          if (!turnId) continue;
+                          await owner.emitStarted(turnId);
+                          const shouldAccept = !fu.tainted && !expectedLocked && expectedAttempts < 3 && !expectedDiffs.has(step.commitId);
+                          const accepted = await owner.ask(turnId, commit(step.commitId), `fu-rev-${++callCounter}`);
+                          expect(accepted).toBe(shouldAccept);
+                          if (accepted) {
+                            expectedAttempts += 1;
+                            expectedDiffs.add(step.commitId);
+                          }
+                          if (fu.tainted) expectedLocked = true;
+                          await owner.complete(turnId);
+                          if (accepted) await owner.complete(`review-${owner.providerStarts()}`);
+                        }
+                      } finally {
+                        unsubscribe();
+                      }
+                    }
+                  }
+                } finally {
+                  actionService.dispose();
+                }
+              }, { overlayStore: new SqliteOverlayStore(db), turnPrefix: `seg-${++restartIndex}` });
+            } finally {
+              db.close();
+            }
+          };
+
+          // Split steps at restart boundaries to exercise real SQLite persistence across owners.
+          let currentSegment: Step[] = [];
+          for (const step of steps) {
+            if (step.kind === "restart") {
+              if (currentSegment.length > 0) {
+                await openSegment(currentSegment);
+                currentSegment = [];
+              }
+            } else {
+              currentSegment.push(step);
+            }
+          }
+          if (currentSegment.length > 0) await openSegment(currentSegment);
+        } finally {
+          removeTempStateDbDir(tempDir);
+        }
+      }),
+      { numRuns: Number(process.env.MBT_RUNS ?? 5) },
+    );
+  });
 });
