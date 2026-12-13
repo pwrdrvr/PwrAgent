@@ -131,6 +131,14 @@ describe("resource checkout tools: waiting for a grant", () => {
       }
       await handler("resource_checkout_wait", { resourceId: RESOURCE, idempotencyKey: "a", timeoutMs: 45_000, continuation: "Run it." }, context);
       expect(registered).toEqual(["a"]);
+      // An interrupted wait does not use up the request's bounded wait.
+      const stopped = new AbortController();
+      stopped.abort(new Error("Stopped"));
+      await expect(handler("resource_checkout_wait", { resourceId: RESOURCE, idempotencyKey: "fresh", timeoutMs: 1 },
+        { ...context, signal: stopped.signal } as AgentToolCallContext)).rejects.toThrow("Stopped");
+      reads.length = 0;
+      await handler("resource_checkout_wait", { resourceId: RESOURCE, idempotencyKey: "fresh", timeoutMs: 1 }, context);
+      expect(reads.length).toBeGreaterThan(1);
     }), { numRuns: 20 });
   });
 

@@ -1215,9 +1215,10 @@ describe("resource_checkout_acquire (blocking Code Mode checkout)", () => {
    * rounds that each cost a turn. The rule, checked over every deadline and
    * ending: only an explicit waitTimeoutMs or an abort ends the request; a
    * block that ends without a grant otherwise leaves the request queued and
-   * names the continuation step.
+   * names the continuation step. A hold too short for a continuation cannot
+   * be handed off, so it ends as if it had a deadline.
    */
-  it.each((["none", "explicit"] as const).flatMap((deadline) =>
+  it.each((["none", "explicit", "short hold"] as const).flatMap((deadline) =>
     (["granted", "still queued", "aborted"] as const).map((ending) => ({ deadline, ending })),
   ))("keeps the queue place unless the caller set a deadline ($deadline deadline, $ending)", async ({ deadline, ending }) => {
     const { service, close } = openRealService(8);
@@ -1238,7 +1239,9 @@ describe("resource_checkout_acquire (blocking Code Mode checkout)", () => {
       }, holder) as { releaseAction: unknown };
       vi.useFakeTimers({ toFake: ["performance"] });
       const pending = handle("resource_checkout_acquire", {
-        ...acquireArgs, units: 4, idempotencyKey: key, ...(deadline === "explicit" ? { waitTimeoutMs: 60_000 } : {}),
+        ...acquireArgs, units: 4, idempotencyKey: key,
+        expectedDurationMs: deadline === "short hold" ? 4_999 : 60_000,
+        ...(deadline === "explicit" ? { waitTimeoutMs: 60_000 } : {}),
       }, { ...caller, signal: controller.signal });
       void pending.catch(() => undefined);
       await subscribed.promise;
@@ -1258,7 +1261,7 @@ describe("resource_checkout_acquire (blocking Code Mode checkout)", () => {
         expect(await service.status(actor, service.localMachineResourceId(), key)).toMatchObject({ state: "ended" });
       } else if (ending === "granted") {
         expect(await pending).toMatchObject({ outcome: "granted", idempotencyKey: key });
-      } else if (deadline === "explicit") {
+      } else if (deadline !== "none") {
         expect(await pending).toMatchObject({ outcome: "timed_out", cancelled: true });
         expect(await service.status(actor, service.localMachineResourceId(), key)).toMatchObject({ state: "ended" });
       } else {
@@ -1332,6 +1335,13 @@ describe("resource_checkout_acquire (blocking Code Mode checkout)", () => {
       expect(await handle("resource_checkout_action", { action: held.releaseAction }, holder)).toMatchObject({ outcome: "accepted" });
       expect(ended).toHaveBeenLastCalledWith(expect.objectContaining({ threadId: holder.threadId }), resourceId);
       expect(ended).toHaveBeenCalledTimes(2);
+      // Acquire's own cleanup past an explicit deadline ends the request too.
+      await handle("resource_checkout_acquire", { ...acquireArgs, units: 8, expectedDurationMs: 3_600_000 }, holder);
+      expect(await handle("resource_checkout_acquire", {
+        ...acquireArgs, units: 4, expectedDurationMs: 60_000, waitTimeoutMs: 20,
+      }, caller)).toMatchObject({ outcome: "timed_out", cancelled: true });
+      expect(ended).toHaveBeenLastCalledWith(expect.objectContaining({ threadId: caller.threadId }), resourceId);
+      expect(ended).toHaveBeenCalledTimes(3);
     } finally {
       await close();
     }

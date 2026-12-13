@@ -173,6 +173,7 @@ async function acquireCheckout(
   actor: ReturnType<DesktopResourceCheckoutService["threadActor"]>,
   args: Record<string, unknown>,
   signal?: AbortSignal,
+  cleanedUp?: (resourceId: string) => Promise<void>,
 ) {
   signal?.throwIfAborted();
   const resourceId = args.resourceId === undefined ? service.localMachineResourceId() : text(args.resourceId, "resource ID");
@@ -185,9 +186,10 @@ async function acquireCheckout(
   const idempotencyKey = args.idempotencyKey === undefined ? `rco-${randomUUID()}` : text(args.idempotencyKey, "idempotency key");
   // Only an explicit waitTimeoutMs is a deadline after which the work is
   // worthless. Without one, the call blocks for a while and then hands the
-  // still-queued request to a continuation: it keeps its place in line.
-  const hasDeadline = args.waitTimeoutMs !== undefined;
-  const waitTimeoutMs = hasDeadline
+  // still-queued request to a continuation: it keeps its place in line. A
+  // hold too short for a continuation cannot be handed off, so it still ends.
+  const hasDeadline = args.waitTimeoutMs !== undefined || expectedDurationMs < MIN_CHECKOUT_CONTINUATION_HOLD_MS;
+  const waitTimeoutMs = args.waitTimeoutMs !== undefined
     ? positiveInt(args.waitTimeoutMs, "wait timeout", MAX_ACQUIRE_WAIT_MS)
     : DEFAULT_ACQUIRE_WAIT_MS;
   const deadline = performance.now() + waitTimeoutMs;
@@ -232,6 +234,7 @@ async function acquireCheckout(
     }
   } else if (interrupted()) {
     const cancelled = await cleanupInterruptedAcquire(service, actor, resourceId, idempotencyKey, status).catch(() => false);
+    if (cancelled) await cleanedUp?.(resourceId).catch(() => undefined);
     if (signal?.aborted) {
       if (!cancelled) {
         throw new Error(`Checkout interrupted and cleanup could not be confirmed. Check status for ${resourceId} with key ${idempotencyKey}.`,
@@ -412,7 +415,10 @@ function createCheckoutOperationHandler(
         });
     }
     if (op === "resource_checkout_discover") return await service.discover(actor);
-    if (op === "resource_checkout_acquire") return await acquireCheckout(service, actor, args, context.signal);
+    if (op === "resource_checkout_acquire") {
+      return await acquireCheckout(service, actor, args, context.signal,
+        ownCheckoutEnded && ((resourceId) => ownCheckoutEnded(context, resourceId)));
+    }
     if (op === "resource_checkout_status" || op === "resource_checkout_wait") {
       const resourceId = text(args.resourceId, "resource ID");
       const key = text(args.idempotencyKey, "idempotency key");
@@ -451,6 +457,10 @@ function createCheckoutOperationHandler(
         }
         if (status?.state !== "queued") boundedWaits.delete(waitKey);
         return withQueuedNextStep(status, resourceId, key);
+      } catch (error) {
+        // An interrupted wait did not use the request's one bounded wait.
+        boundedWaits.delete(waitKey);
+        throw error;
       } finally {
         waiter.close();
       }
