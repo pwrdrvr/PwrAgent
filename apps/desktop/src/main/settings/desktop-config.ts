@@ -4720,7 +4720,6 @@ function appendProviderAutomationPolicyEdits(
   antigravityPatch: NonNullable<DesktopSettingsConfigPatch["acpAgents"]>["antigravity"],
   currentTables: TomlTables,
 ): void {
-  const wasAllowed = isAntigravityCurrentlyAllowed(currentTables);
   const sanitized: ProviderAutomationPolicyTable = { ...policies };
   const rawAntigravity = sanitized["acp:antigravity"];
   if (
@@ -4767,13 +4766,10 @@ function appendProviderAutomationPolicyEdits(
       path: ["acp_agents", "antigravity", "automation_restriction_disabled"],
       value: true,
     });
-    if (antigravityEntry.attestation) {
-      pushAntigravityAttestationEdits(edits, antigravityEntry.attestation);
-    } else if (!wasAllowed) {
-      // Never inherit an orphaned on-disk attestation when transitioning from
-      // restricted to allow without a new attestation in the patch.
-      pushAntigravityAttestationEdits(edits, null);
-    }
+    // The patched row is authoritative for the attestation. Clearing the
+    // legacy mirror when the row has none stops the parser re-hydrating a
+    // revoked attestation, whether or not Antigravity was already allowed.
+    pushAntigravityAttestationEdits(edits, antigravityEntry.attestation ?? null);
     return;
   }
   if (
