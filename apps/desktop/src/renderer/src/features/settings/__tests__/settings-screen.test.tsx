@@ -872,7 +872,7 @@ describe("SettingsScreen", () => {
     expect(screen.getByText("1 discovered model")).toBeInTheDocument();
     expect(modelSettingsOptionNames("Model", "OpenAI default model")).toContain("GPT-5.6-Sol");
     fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
-    expect(screen.queryByText("No provider has reported a model catalog yet."))
+    expect(screen.queryByText(/^No provider has reported a model catalog yet\./))
       .not.toBeInTheDocument();
     await waitFor(() => {
       expect(listBackends).toHaveBeenCalledWith({
@@ -923,6 +923,55 @@ describe("SettingsScreen", () => {
       expect(screen.getByRole("button", { name: "Refresh all providers" }))
         .toBeDisabled();
     });
+  });
+
+  it("opens AI providers with the Providers list, Refresh and Set up an agent at its top", async () => {
+    const listBackends = vi.fn(async () => ({ fetchedAt: 1000, backends: [] }));
+    render(
+      <SettingsScreen
+        desktopApi={{ listBackends, ...createCatalogRefreshApi().api }}
+        initialSection="models"
+        settings={createSettingsState()}
+        onClose={() => undefined}
+      />,
+    );
+
+    const providers = await screen.findByRole("region", { name: "Providers" });
+    const head = screen.getByRole("heading", { level: 1, name: "AI providers" })
+      .closest(".settings-head");
+    expect(head).not.toBeNull();
+    // Only the section controls every Settings pane shares.
+    expect(
+      within(head as HTMLElement).queryAllByRole("button").map((button) => button.textContent),
+    ).toEqual(["Collapse all", "Expand all"]);
+
+    // The first card under the heading, above every defaults section.
+    const cards = Array.from(
+      head!.parentElement!.querySelectorAll(":scope > .settings-panel"),
+    );
+    expect(cards[0]).toBe(providers);
+
+    // Refresh, then the primary Set up an agent, before the first provider row.
+    const index = within(providers).getByLabelText("Provider index");
+    const actions = within(providers).getAllByRole("button")
+      .filter((button) => !index.contains(button))
+      .filter((button) => !button.closest(".settings-panel__header"));
+    expect(actions.map((button) => button.textContent)).toEqual([
+      "Refresh all providers",
+      "Set up an agent",
+    ]);
+    expect(actions[1]).toHaveClass("button--primary");
+    for (const action of actions) {
+      expect(
+        action.compareDocumentPosition(index) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+    }
+    expect(within(index).queryByRole("button", { name: /Set up an agent/ }))
+      .not.toBeInTheDocument();
+
+    fireEvent.click(actions[1]!);
+    expect(await screen.findByRole("dialog", { name: "Set up an agent" }))
+      .toBeInTheDocument();
   });
 
   it("runs the Models hub refresh in main and shows each provider's progress", async () => {
@@ -997,7 +1046,7 @@ describe("SettingsScreen", () => {
       screen.queryByRole("button", { name: "Refresh all providers" }),
     ).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel refresh" }));
     await waitFor(() => {
       expect(catalog.cancelProviderCatalogRefresh).toHaveBeenCalledWith({
         runId: 1,
@@ -1066,7 +1115,7 @@ describe("SettingsScreen", () => {
     expect(
       await screen.findByText("Reading models and account"),
     ).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Cancel refresh" })).toBeInTheDocument();
 
     // A snapshot older than the one on screen must not replace it.
     act(() => {
@@ -12968,6 +13017,21 @@ describe("SettingsScreen search", () => {
     expect(first).toHaveAttribute("aria-selected", "true");
     expect(searchField()).toHaveAttribute("aria-activedescendant", first.id);
     expect(screen.getByRole("status")).toHaveTextContent(/^\d+ results?$/);
+  });
+
+  it("finds the Providers list's actions by their names and former catalog labels", () => {
+    render(<SettingsScreen initialSection="about" settings={createSettingsState()} onClose={() => undefined} />);
+    for (const query of ["discovered models", "model catalog", "refresh all providers", "set up an agent"]) {
+      typeSearch(query);
+      expect(options()[0]).toHaveTextContent("Providers");
+      expect(options()[0]).toHaveTextContent("AI Providers");
+    }
+    fireEvent.click(options()[0]!);
+    const providers = screen.getByRole("region", { name: "Providers" });
+    expect(within(providers).getByRole("button", { name: "Refresh all providers" }))
+      .toBeInTheDocument();
+    expect(within(providers).getByRole("button", { name: /Set up an agent/ }))
+      .toBeInTheDocument();
   });
 
   it("says so when nothing matches", () => {

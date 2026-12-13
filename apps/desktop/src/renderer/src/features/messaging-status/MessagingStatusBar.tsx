@@ -162,6 +162,7 @@ export function MessagingStatusBar(props: {
   const summary = !messagingOn && disabledReason
     ? disabledReason
     : buildStatusSummary(displayStatuses, messagingOn, activePlatforms.length);
+  const controllerText = messagingOn ? "Msg" : "Off";
   const controllerLabel = displayStatuses
     .map(
       (status) =>
@@ -359,7 +360,7 @@ export function MessagingStatusBar(props: {
         }${hasDegradation ? " has-warning" : ""}`}
         aria-controls={open ? popoverId : undefined}
         aria-expanded={open}
-        aria-label={`${controllerLabel}. ${summary}. Click to ${
+        aria-label={`${controllerText}. ${controllerLabel}. ${summary}. Click to ${
           pinned ? "close" : "pin"
         } messaging status.`}
         onClick={() => {
@@ -374,7 +375,7 @@ export function MessagingStatusBar(props: {
         }}
       >
         <span className="messaging-status-controller__label">
-          {messagingOn ? "Msg" : "Off"}
+          {controllerText}
         </span>
         <span className="messaging-status-controller__platforms">
           {displayStatuses.map((status) => (
