@@ -13806,7 +13806,7 @@ export class DesktopBackendRegistry {
     try {
       return await this.admitThreadAttachments(entry, async (input, onAdmission): Promise<JoinedSubmissionResult> => {
         // Attachment preparation can yield to a new stack or archive observation.
-        if (join && canAdmit) {
+        if (join && (canAdmit || stillCurrent)) {
           return this.threadTurnQueue.submitSteer({ ...entry, input, origin }, {
             onAdmission,
             guard: { prepare: passesAdmission, current: () => !isArchived() && stillCurrent?.() !== false },
