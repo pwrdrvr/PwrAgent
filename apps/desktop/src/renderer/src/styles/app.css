@@ -41212,6 +41212,38 @@ ul.transcript-message__list > li::marker {
   flex: 0 1 auto;
 }
 
+@media (max-width: 680px) {
+  /* Page zoom can make the Linux caption and the explorer actions wider than
+     the drag strip. Give the explorer actions a row below the caption. */
+  :root[data-platform="linux"] .incident-explorer > .activity-titlebar {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr) max-content;
+    grid-template-rows: var(--chrome-band-h) auto;
+    gap: 0 8px;
+    padding-bottom: 8px;
+    reading-flow: grid-rows;
+  }
+
+  :root[data-platform="linux"] .incident-explorer > .activity-titlebar > .activity-titlebar__spacer {
+    display: none;
+  }
+
+  :root[data-platform="linux"] .incident-explorer > .activity-titlebar > .app-titlebar__controls {
+    grid-area: 1 / 3;
+    margin-left: 0;
+  }
+
+  :root[data-platform="linux"] .incident-explorer > .activity-titlebar > .chip--backend {
+    grid-area: 2 / 1;
+    justify-self: start;
+  }
+
+  :root[data-platform="linux"] .incident-explorer > .activity-titlebar > .incident-explorer__actions {
+    grid-column: 2 / -1;
+    justify-self: end;
+  }
+}
+
 .incident-explorer h2 {
   margin: 0;
   color: var(--text-primary);

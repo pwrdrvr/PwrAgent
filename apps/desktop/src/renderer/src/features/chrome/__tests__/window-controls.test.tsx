@@ -131,12 +131,11 @@ describe("Linux caption buttons", () => {
 
   it("is mounted inside every auxiliary window activity-titlebar", () => {
     // Structural contract: Linux auxiliary windows are frameless, so any
-    // `.activity-titlebar` that omits `<WindowControls` (or omits the
-    // `.activity-titlebar__spacer` that pushes controls to the right edge)
-    // leaves the user with no window buttons or misplaced chrome.
+    // `.activity-titlebar` needs WindowControls and a layout that keeps them
+    // at the right edge. Factory uses its own grid and auto margin.
     const missingControls: string[] = [];
-    const missingSpacer: string[] = [];
-    let activityTitlebarCount = 0;
+    const missingAlignment: string[] = [];
+    const titlebars: string[] = [];
 
     const walk = (dir: string) => {
       for (const entry of readdirSync(dir)) {
@@ -147,22 +146,25 @@ describe("Linux caption buttons", () => {
         }
         if (!full.endsWith(".tsx") || full.endsWith(".test.tsx")) continue;
         const source = readFileSync(full, "utf8");
-        if (!source.includes('className="activity-titlebar"')) continue;
-        activityTitlebarCount += 1;
         const relative = path.relative(featuresDir, full);
-        if (!source.includes("<WindowControls")) {
-          missingControls.push(relative);
-        }
-        if (!source.includes("activity-titlebar__spacer")) {
-          missingSpacer.push(relative);
+        for (const [, className, contents] of source.matchAll(/<header\s+className="([^"]+)"[^>]*>([\s\S]*?)<\/header>/g)) {
+          const classes = className!.split(/\s+/);
+          if (!classes.includes("activity-titlebar")) continue;
+          titlebars.push(relative);
+          if (!contents!.includes("<WindowControls")) missingControls.push(relative);
+          const alignment = classes.includes("factory-titlebar")
+            ? "factory-titlebar-actions"
+            : "activity-titlebar__spacer";
+          if (!contents!.includes(alignment)) missingAlignment.push(relative);
         }
       }
     };
 
     walk(featuresDir);
-    expect(activityTitlebarCount).toBeGreaterThanOrEqual(15);
+    expect(titlebars.length).toBeGreaterThanOrEqual(15);
+    expect(titlebars).toContain(path.join("factory", "FactoryWindow.tsx"));
     expect(missingControls).toEqual([]);
-    expect(missingSpacer).toEqual([]);
+    expect(missingAlignment).toEqual([]);
 
     // StarMapWindow gates its `.activity-titlebar` on platform; it must paint
     // the strip on both strip platforms (`paintsAppTitleBar`), not win32-only.
