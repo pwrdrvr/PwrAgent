@@ -15,7 +15,6 @@ import { isNavigationPeerUnavailable, navigationThreadSelectionKey } from "../..
 import {
   DRAFT_REACTIONS_RESOURCE_PREFIX,
   PINNED_GROUP_RESOURCE_ID,
-  directoryFilterMatchedKeys,
   lensFiltersByReaction,
   lensHasPinnedGroup,
   type ReactionFilterLens,
@@ -92,6 +91,7 @@ import type {
 import type {
   MessagingThreadBindingSummary,
   NavigationAttentionScope,
+  NavigationCounts,
   NavigationReactionFacet,
   NavigationReactionFilter,
   NavigationRelativePinMove,
@@ -122,7 +122,8 @@ import {
 } from "@pwragent/shared/thread-pins";
 import { isRemoteFederationTarget } from "@pwragent/shared/contracts/federation";
 import { isSubthreadLaunchpadKey, navigationThreadInAttentionScope } from "@pwragent/shared/contracts/navigation";
-import { normalizeNavigationThreadFilter, passesNavigationThreadFilter } from "@pwragent/shared/navigation-thread-filter";
+import { normalizeNavigationThreadFilter } from "@pwragent/shared/navigation-thread-filter";
+import { useDirectoryThreadFilter } from "./useDirectoryThreadFilter";
 import { resolveThreadParentKey } from "@pwragent/shared/subthreads";
 import {
   isFederationViewerWindow,
@@ -1683,47 +1684,17 @@ function SidebarContent(props: SidebarProps) {
     }
     return countNavigationReactionFacets(reactionLists);
   }, [props.pagedNavigation?.resources, props.draftThreadKeys, rowsByKey]);
-  const directoryFilter = props.browseMode === "directories" && props.onDirectoryFilterChange
-    ? normalizeNavigationThreadFilter(props.directoryFilter) : undefined;
-  // The projects the owner says match, once the index read for this filter
-  // lands. An owner that predates the filter lists every project with no
-  // match count: then each keeps its fold and its rows are filtered here.
-  const directoryFilterMatches = useMemo(() => {
-    if (!directoryFilter) return undefined;
-    const index = props.pagedNavigation?.resources.get("directory-index");
-    const query = index?.state.request.query;
-    const page = index?.state.page;
-    if (!page || query?.kind !== "directory-index"
-      || JSON.stringify(normalizeNavigationThreadFilter(query.threadFilter)) !== JSON.stringify(directoryFilter)) return undefined;
-    const directories = page.directories ?? [];
-    const keys = directories.length === 0 ? new Set<string>() : directoryFilterMatchedKeys(directories);
-    return keys && {
-      keys,
-      total: directories.reduce((total, directory) => total + (directory.threadFilterMatchCount ?? 0), 0),
-    };
-  }, [directoryFilter, props.pagedNavigation?.resources]);
-  const directoryFilterOpenKeys = directoryFilterMatches?.keys;
-  // The owner filtered each project's pages; this re-applies the rule to a
-  // page from an owner that predates the filter. Approval and input come
-  // only from the owner's own pending requests, so its answer stands.
-  const snoozeNowForFilter = props.snoozeClockNow;
-  const directoryFilterMatcher = useMemo(() => directoryFilter ? {
-    openKeys: directoryFilterOpenKeys,
-    matches: (thread: NavigationThreadSummary) => {
-      if (directoryFilter.state === "approval" || directoryFilter.state === "input") {
-        return passesNavigationThreadFilter(thread, { reactions: directoryFilter.reactions });
-      }
-      const key = threadSummaryIdentityKey(thread);
-      return passesNavigationThreadFilter(thread, directoryFilter, {
-        ...(snoozeNowForFilter !== undefined ? { now: snoozeNowForFilter } : {}),
-        needsInput: props.approvalRequestThreadKeys?.[key] === true || props.inputRequestThreadKeys?.[key] === true,
-      });
-    },
-  } : undefined, [directoryFilter, directoryFilterOpenKeys, props.approvalRequestThreadKeys, props.inputRequestThreadKeys, snoozeNowForFilter]);
-  const sidebarDirectories = useMemo(
-    () => directoryFilterOpenKeys ? props.directories.filter((directory) => directoryFilterOpenKeys.has(directory.key)) : props.directories,
-    [directoryFilterOpenKeys, props.directories],
-  );
+  const directoryFilterView = useDirectoryThreadFilter({
+    active: props.browseMode === "directories" && Boolean(props.onDirectoryFilterChange),
+    filter: props.directoryFilter,
+    resources: props.pagedNavigation?.resources,
+    directories: props.directories,
+    now: props.snoozeClockNow,
+    approvalRequestThreadKeys: props.approvalRequestThreadKeys,
+    inputRequestThreadKeys: props.inputRequestThreadKeys,
+  });
+  const directoryFilter = directoryFilterView.filter;
+  const sidebarDirectories = directoryFilterView.directories;
   const sidebarSnapshot = useMemo(
     () => ({
       directories: sidebarDirectories,
@@ -1754,12 +1725,7 @@ function SidebarContent(props: SidebarProps) {
         refreshThreadPinRanks: !lensShowsPinOrder(props.browseMode, pinnedThreadsOnTop),
         removeMissingThreads: props.browseMode === "attention",
       }),
-    // A narrowed Attention is its own list: rows frozen under the pointer
-    // must not carry over from the whole queue, or the reverse.
-    // So is an emoji-filtered lens.
-    scope: `${attentionScope ? `attention:${attentionScope}` : props.browseMode}${
-      reactionFilter ? `\0${JSON.stringify(reactionFilter)}` : ""}${
-      directoryFilter ? `\0${JSON.stringify(directoryFilter)}` : ""}`,
+    scope: hoverStableScope(props.browseMode, attentionScope, reactionFilter, directoryFilter),
     // A pin or reorder settles with its pages invalidated; their re-read,
     // not the command's reply, carries the new order. A failed read stays
     // stale, so it counts as landed: waiting on it would leave the list
@@ -2111,18 +2077,7 @@ function SidebarContent(props: SidebarProps) {
   // Coverage reports discovery progress separately. Suppressing the owner's
   // known counts while checking would make accepted running turns look idle.
   const ownerCounts = ownerCountPage?.counts;
-  const activeRemote = federationTarget ? 0 : ownerCounts?.activeRemote ?? 0;
-  const attentionCounts = {
-    activeLocal: (ownerCounts?.active ?? 0) - activeRemote,
-    activeRemote,
-    review: ownerCounts?.review ?? 0,
-    approval: ownerCounts?.approval ?? 0,
-    input: ownerCounts?.input ?? 0,
-    question: ownerCounts?.question ?? 0,
-    failed: ownerCounts?.failed ?? 0,
-    held: ownerCounts?.held ?? 0,
-    waiting: ownerCounts?.waiting ?? 0,
-  };
+  const attentionCounts = readAttentionCounts(ownerCounts, Boolean(federationTarget));
   const remoteSignalVisible = useLingeringRemoteActiveSignal(
     attentionCounts.activeRemote,
   );
@@ -4981,9 +4936,8 @@ function SidebarContent(props: SidebarProps) {
             {directoryFilter && props.onDirectoryFilterChange ? (
               <DirectoryFilterStrip
                 filter={directoryFilter}
-                count={directoryFilterMatches?.total
-                  ?? (directoryFilter.state ? ownerCounts?.threadStates?.[directoryFilter.state] : undefined)}
-                projectCount={directoryFilterOpenKeys?.size}
+                matches={directoryFilterView.matches}
+                stateCounts={ownerCounts?.threadStates}
                 facets={sidebarPageState.lensReactionFacets}
                 onChange={props.onDirectoryFilterChange}
               />
@@ -4996,22 +4950,11 @@ function SidebarContent(props: SidebarProps) {
                 {listStatus}
                 {lensPager}
               </>
-            ) : directoryFilter && directoryFilterOpenKeys?.size === 0 ? (
-              <p className="sidebar-empty">
-                {directoryFilter.state
-                  ? `No ${directoryFilterStateLabel(directoryFilter.state).toLowerCase()} threads in any project.`
-                  : "No threads in any project match these emoji."}{" "}
-                <button
-                  type="button"
-                  className="sidebar-empty__action"
-                  onClick={() => props.onDirectoryFilterChange?.(undefined)}
-                >
-                  Show All
-                </button>
-              </p>
+            ) : directoryFilter && directoryFilterView.matches?.keys.size === 0 ? (
+              <DirectoryFilterEmpty filter={directoryFilter} onChange={props.onDirectoryFilterChange} />
             ) : props.browseMode === "directories" ? (
               <DirectoriesList
-                threadFilter={directoryFilterMatcher}
+                threadFilter={directoryFilterView.matcher}
                 // A start the filter would hide waits until it is cleared.
                 startingThreads={directoryFilter ? NO_STARTING_THREADS : startingThreads}
                 onSelectStartingThread={props.onSelectPendingLaunchpad}
@@ -6742,6 +6685,41 @@ function promoteChildrenOfFilteredParents(
   return result;
 }
 
+/**
+ * The Attention tab's and card's numbers, from the owner's counts. A remote
+ * window's turns are all on its one owner, so none count as elsewhere.
+ */
+function readAttentionCounts(ownerCounts: NavigationCounts | undefined, remoteWindow: boolean) {
+  const activeRemote = remoteWindow ? 0 : ownerCounts?.activeRemote ?? 0;
+  return {
+    activeLocal: (ownerCounts?.active ?? 0) - activeRemote,
+    activeRemote,
+    review: ownerCounts?.review ?? 0,
+    approval: ownerCounts?.approval ?? 0,
+    input: ownerCounts?.input ?? 0,
+    question: ownerCounts?.question ?? 0,
+    failed: ownerCounts?.failed ?? 0,
+    held: ownerCounts?.held ?? 0,
+    waiting: ownerCounts?.waiting ?? 0,
+  };
+}
+
+/**
+ * The hover-stable snapshot's scope. A narrowed Attention is its own list:
+ * rows frozen under the pointer must not carry over from the whole queue, or
+ * the reverse. So is an emoji-filtered lens, and a filtered Directories.
+ */
+function hoverStableScope(
+  browseMode: BrowseMode,
+  attentionScope: NavigationAttentionScope | undefined,
+  reactionFilter: NavigationReactionFilter | undefined,
+  directoryFilter: NavigationThreadFilter | undefined,
+): string {
+  return `${attentionScope ? `attention:${attentionScope}` : browseMode}${
+    reactionFilter ? `\0${JSON.stringify(reactionFilter)}` : ""}${
+    directoryFilter ? `\0${JSON.stringify(directoryFilter)}` : ""}`;
+}
+
 /** The card's number for `scope`: what the narrowed list holds. */
 function attentionScopeCount(
   scope: NavigationAttentionScope,
@@ -6968,23 +6946,27 @@ function directoryFilterStateLabel(state: NavigationAttentionScope): string {
  */
 function DirectoryFilterStrip(props: {
   filter: NavigationThreadFilter;
-  count?: number;
-  projectCount?: number;
+  /** The owner's matching projects and match total, once its filtered index lands. */
+  matches?: { keys: ReadonlySet<string>; total: number };
+  /** The card's per-state counts, the strip's number until the matches land. */
+  stateCounts?: Partial<Record<NavigationAttentionScope, number>>;
   facets: readonly NavigationReactionFacet[];
   onChange: (filter: NavigationThreadFilter | undefined) => void;
 }) {
   const { filter, onChange } = props;
-  const projects = props.projectCount === undefined ? undefined
-    : `${props.projectCount} project${props.projectCount === 1 ? "" : "s"}`;
+  const count = props.matches?.total ?? (filter.state ? props.stateCounts?.[filter.state] : undefined);
+  const projectCount = props.matches?.keys.size;
+  const projects = projectCount === undefined ? undefined
+    : `${projectCount} project${projectCount === 1 ? "" : "s"}`;
   return (
     <>
       {filter.state ? (
         <div className="attention-scope" data-directory-filter-state={filter.state}>
-          <AttentionIndicator kind={attentionScopeIndicator(filter.state)} count={props.count ?? 0} />
+          <AttentionIndicator kind={attentionScopeIndicator(filter.state)} count={count ?? 0} />
           <span className="attention-scope__label">
             {directoryFilterStateLabel(filter.state)}{projects ? ` · ${projects}` : ""}
           </span>
-          {props.count !== undefined ? <span className="attention-scope__count">{props.count}</span> : null}
+          {count !== undefined ? <span className="attention-scope__count">{count}</span> : null}
           <button type="button" className="attention-scope__show-all" onClick={() => onChange(undefined)}>
             Show All
           </button>
@@ -6998,6 +6980,23 @@ function DirectoryFilterStrip(props: {
         />
       ) : null}
     </>
+  );
+}
+
+/** No project has a match: what the filter shows, and the way back. */
+function DirectoryFilterEmpty(props: {
+  filter: NavigationThreadFilter;
+  onChange?: (filter: NavigationThreadFilter | undefined) => void;
+}) {
+  return (
+    <p className="sidebar-empty">
+      {props.filter.state
+        ? `No ${directoryFilterStateLabel(props.filter.state).toLowerCase()} threads in any project.`
+        : "No threads in any project match these emoji."}{" "}
+      <button type="button" className="sidebar-empty__action" onClick={() => props.onChange?.(undefined)}>
+        Show All
+      </button>
+    </p>
   );
 }
 
