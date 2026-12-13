@@ -215,28 +215,42 @@ async function expectProviderCatalogToFit(page: Page, platforms: number) {
   await waitForSettingsLayout(page);
   const report = await page.evaluate(() => window.checkProviderCatalog());
   expect(report.violations).toEqual([]);
-  expect(report.checked).toBeGreaterThanOrEqual(platforms ? 2 : 1);
+  expect(report.checked).toBeGreaterThanOrEqual(platforms ? 3 : 2);
+  expect(report.actions).toBe(2);
 }
 
-test("provider refresh opens the Providers list, out of the page heading and window chrome", async ({ page }) => {
+/** Scrolls the page to its end, past the Providers card at its top. */
+async function scrollPastProviders(page: Page) {
+  await page.locator(".settings-content").evaluate((node) => { node.scrollTop = node.scrollHeight; });
+  await waitForSettingsLayout(page);
+}
+
+test("AI providers opens on the Providers list with Refresh and Set up an agent in view", async ({ page }) => {
   for (const [width, theme, platforms] of [[650, "dark", 6], [960, "light", 6], [1440, "dark", 0]] as const) {
     await page.setViewportSize({ width, height: 540 });
     await page.goto(`/settings-nav.html?pane=models&theme=${theme}${platforms ? "&messaging" : ""}`);
     const pane = page.getByRole("region", { name: "Model settings" });
     const providers = pane.getByRole("region", { name: "Providers" });
     const refresh = page.getByRole("button", { name: "Refresh all providers" });
+    const setUp = providers.getByRole("button", { name: "Set up an agent" });
     await expect(refresh).toBeEnabled();
     expect(await pane.locator(".settings-head").first().getByRole("button")
       .allTextContents()).toEqual(["Collapse all", "Expand all"]);
     expect(await page.locator(".settings-titlebar").getByRole("button", { name: /Refresh/ }).count()).toBe(0);
-    expect(await providers.locator(".provider-catalog__bar")
-      .getByRole("button", { name: "Refresh all providers" }).count()).toBe(1);
-    // The bar comes before the first provider row.
+    expect(await providers.locator(".provider-catalog__actions").getByRole("button")
+      .allTextContents()).toEqual(["Refresh all providers", "Set up an agent"]);
+    // Providers is the first card, and its bar comes before the first
+    // provider row: both actions are on screen without scrolling.
+    expect(await providers.evaluate((card) =>
+      card.parentElement!.querySelector(":scope > .settings-panel") === card)).toBe(true);
     expect(await refresh.evaluate((button) => {
       const index = document.querySelector("[aria-label='Provider index']")!;
       return Boolean(button.compareDocumentPosition(index) & Node.DOCUMENT_POSITION_FOLLOWING);
     })).toBe(true);
-    await refresh.scrollIntoViewIfNeeded();
+    await waitForSettingsLayout(page);
+    expect(await page.locator(".settings-content").evaluate((node) => node.scrollTop)).toBe(0);
+    await expect(refresh).toBeInViewport({ ratio: 1 });
+    await expect(setUp).toBeInViewport({ ratio: 1 });
     await expectProviderCatalogToFit(page, platforms);
     const refreshBox = await refresh.boundingBox();
     await refresh.click();
@@ -278,8 +292,7 @@ test("provider refresh sends a notice if the user scrolls away before failure", 
   await page.goto("/settings-nav.html?pane=models&refreshFailure=delayed");
   await page.getByRole("button", { name: "Refresh all providers" }).click();
   await expect(page.getByRole("button", { name: "Cancel refresh" })).toBeVisible();
-  await page.locator(".settings-content").evaluate((node) => { node.scrollTop = 0; });
-  await waitForSettingsLayout(page);
+  await scrollPastProviders(page);
   await page.evaluate(() => window.finishDiscovery!());
   const detail = page.getByText("Discovery timed out");
   await expect(detail).toBeAttached();
@@ -293,8 +306,7 @@ test("provider refresh sends a notice when the catalog read after it fails", asy
   await page.goto("/settings-nav.html?pane=models&refreshFailure=catalog");
   await page.getByRole("button", { name: "Refresh all providers" }).click();
   await expect(page.getByRole("button", { name: "Cancel refresh" })).toBeVisible();
-  await page.locator(".settings-content").evaluate((node) => { node.scrollTop = 0; });
-  await waitForSettingsLayout(page);
+  await scrollPastProviders(page);
   await page.evaluate(() => {
     window.catalogFails = true;
     window.finishDiscovery!();
@@ -306,8 +318,7 @@ test("provider refresh leaves an earlier failure on the page without a notice", 
   await page.setViewportSize({ width: 960, height: 540 });
   await page.goto("/settings-nav.html?pane=models&refreshFailure=persisted");
   await expect(page.getByRole("button", { name: "Refresh all providers" })).toBeAttached();
-  await page.locator(".settings-content").evaluate((node) => { node.scrollTop = 0; });
-  await waitForSettingsLayout(page);
+  await scrollPastProviders(page);
   await page.evaluate(() => window.finishRead!());
   const pane = page.getByRole("region", { name: "Model settings" });
   await expect(pane.getByRole("alert")).toContainText("Refresh failed for Codex");

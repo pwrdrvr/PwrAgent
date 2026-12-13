@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import type {
   ProviderCatalogRefreshProviderState,
   ProviderCatalogRefreshState,
@@ -140,17 +140,20 @@ function ProviderCatalogRefreshControl(props: {
 const IDLE_HINT = "Re-read every provider's models after you install or upgrade a CLI.";
 
 /**
- * The model catalog bar at the top of the AI Providers page's Providers
- * list: what the last refresh did, the Refresh all providers button, and,
- * under them, the running count, failures and per-provider results. It sits
- * with the providers it refreshes, so the page heading and the defaults
- * sections above it carry no buttons.
+ * The bar that opens the AI Providers page's Providers list, the first card
+ * on the page: what the last refresh did, Refresh all providers, the page's
+ * primary action (Set up an agent) and, under them, the running count,
+ * failures and per-provider results. Both actions sit with the providers
+ * they refresh and add to, so the page heading and the defaults sections
+ * carry no buttons.
  */
 export function ProviderCatalogRefreshPanel(props: {
   controller: ProviderCatalogRefreshController;
   disabled: boolean;
   catalogError?: string;
   onShowNotice?: (notice: AppNoticeToastNotice) => void;
+  /** The list's primary action, after Refresh at the trailing edge. */
+  action?: ReactNode;
 }) {
   const { controller, onShowNotice } = props;
   const { state, running } = controller;
@@ -206,10 +209,13 @@ export function ProviderCatalogRefreshPanel(props: {
             </>
           ) : state ? summarize(state) : IDLE_HINT}
         </p>
-        <ProviderCatalogRefreshControl
-          controller={controller}
-          disabled={props.disabled}
-        />
+        <div className="provider-catalog__actions">
+          <ProviderCatalogRefreshControl
+            controller={controller}
+            disabled={props.disabled}
+          />
+          {props.action}
+        </div>
       </div>
       {failure ? (
         <p className="settings-row__error" role="alert" ref={alertRef}>{failure}</p>

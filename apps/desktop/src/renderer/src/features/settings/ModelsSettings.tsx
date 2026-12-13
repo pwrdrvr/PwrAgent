@@ -142,7 +142,7 @@ import {
   openAIDecisionsKeyState,
 } from "./OpenAIDecisionsSettings";
 import { ProfileDecisionsSettings } from "./ProfileDecisionsSettings";
-import { useGuidedSetupLauncher } from "./guided-setup/GuidedSetupLauncher";
+import { GuidedSetupButton } from "./guided-setup/GuidedSetupLauncher";
 import { PlusIcon } from "../../icons/PlusIcon";
 import {
   AUDIO_TRANSCRIPTION_FOCUS,
@@ -1265,46 +1265,6 @@ export function ModelsSettings(props: {
         help="Choose models for new threads and for work PwrAgent starts on its own, inspect discovered models, and configure provider credentials."
       />
 
-      <ProviderModelDefaultsSettings
-        backends={backends}
-        desktopApi={props.desktopApi}
-        defaults={props.snapshot.models.providerDefaults ?? {}}
-        migrations={props.snapshot.models.providerThreadMigrations ?? {}}
-        codexFastAllowed={props.snapshot.models.codex.allowFast?.value ?? true}
-        saving={props.saving}
-        onSave={props.onSaveProviderDefaults}
-        onSaveMigrations={props.onSaveProviderThreadMigrations}
-        onSaveCodexFastAllowed={props.onSaveCodexFastAllowed}
-      />
-
-      {props.onSaveProviderAutomationDefault || props.onSaveProviderAutomationPolicies ? (
-        <AgentDispatchDefaultsSettings
-          globalDefault={props.snapshot.models.providerAutomationDefault}
-          policies={props.snapshot.models.providerAutomationPolicies ?? {}}
-          statuses={props.snapshot.models.providerAutomationStatus}
-          saving={props.saving}
-          onSaveGlobalDefault={props.onSaveProviderAutomationDefault}
-          onSavePolicies={props.onSaveProviderAutomationPolicies}
-          onOpenProvider={props.onFocusChange}
-        />
-      ) : null}
-
-      <HelperModelSettings
-        backends={backends}
-        settings={props.snapshot.models.helperModels ?? { helpers: {} }}
-        catalogReading={refreshingCatalog}
-        saving={props.saving}
-        onSave={async (helperModels) => await props.onSaveHelperModels?.(helperModels)}
-      />
-
-      <DecisionModelDefaults
-        snapshot={props.snapshot}
-        saving={props.saving}
-        onSave={saveDecisionModels}
-      />
-
-      <ProfileDecisionsSettings desktopApi={props.desktopApi} />
-
       <SettingsSection
         eyebrow="Models"
         title="Providers"
@@ -1317,6 +1277,12 @@ export function ModelsSettings(props: {
           disabled={refreshingCatalog || props.saving}
           catalogError={catalogError}
           onShowNotice={props.onShowNotice}
+          action={
+            <GuidedSetupButton request={{ flow: "agents" }} variant="primary">
+              <PlusIcon size={14} />
+              Set up an agent
+            </GuidedSetupButton>
+          }
         />
         <div className="settings-index" aria-label="Provider index">
           <ProviderKindGroup kind={PROVIDER_KINDS[0]}>
@@ -1363,7 +1329,6 @@ export function ModelsSettings(props: {
                       : "Discovering AI providers…")}
               </p>
             ) : null}
-            <SetUpAgentIndexRow />
           </ProviderKindGroup>
           {modelServicesByKind(props.snapshot).map((group) => (
             <ProviderKindGroup key={group.kind.kind} kind={group.kind}>
@@ -1401,32 +1366,48 @@ export function ModelsSettings(props: {
           })()}
         </div>
       </SettingsSection>
-    </SettingsSectionStack>
-  );
-}
 
-/** The Harnesses group's last row: the guided setup that installs, signs in
- *  and turns on a harness, beside the harnesses it adds to. Renders nothing
- *  outside SettingsScreen, where there is no dialog to open. */
-function SetUpAgentIndexRow() {
-  const launch = useGuidedSetupLauncher();
-  if (!launch) return null;
-  return (
-    <button
-      className="settings-index__row settings-index__row--add"
-      type="button"
-      onClick={() => launch({ flow: "agents" })}
-    >
-      <span aria-hidden="true" className="settings-index__glyph">
-        <PlusIcon size={14} />
-      </span>
-      <span className="settings-index__main">
-        <span className="settings-index__name">Set up an agent</span>
-        <span className="settings-index__hint">
-          Install a harness, sign in, and turn it on.
-        </span>
-      </span>
-    </button>
+      <ProviderModelDefaultsSettings
+        backends={backends}
+        desktopApi={props.desktopApi}
+        defaults={props.snapshot.models.providerDefaults ?? {}}
+        migrations={props.snapshot.models.providerThreadMigrations ?? {}}
+        codexFastAllowed={props.snapshot.models.codex.allowFast?.value ?? true}
+        saving={props.saving}
+        onSave={props.onSaveProviderDefaults}
+        onSaveMigrations={props.onSaveProviderThreadMigrations}
+        onSaveCodexFastAllowed={props.onSaveCodexFastAllowed}
+      />
+
+      {props.onSaveProviderAutomationDefault || props.onSaveProviderAutomationPolicies ? (
+        <AgentDispatchDefaultsSettings
+          globalDefault={props.snapshot.models.providerAutomationDefault}
+          policies={props.snapshot.models.providerAutomationPolicies ?? {}}
+          statuses={props.snapshot.models.providerAutomationStatus}
+          saving={props.saving}
+          onSaveGlobalDefault={props.onSaveProviderAutomationDefault}
+          onSavePolicies={props.onSaveProviderAutomationPolicies}
+          onOpenProvider={props.onFocusChange}
+        />
+      ) : null}
+
+      <HelperModelSettings
+        backends={backends}
+        settings={props.snapshot.models.helperModels ?? { helpers: {} }}
+        catalogReading={refreshingCatalog}
+        saving={props.saving}
+        onSave={async (helperModels) => await props.onSaveHelperModels?.(helperModels)}
+      />
+
+      <DecisionModelDefaults
+        snapshot={props.snapshot}
+        saving={props.saving}
+        onSave={saveDecisionModels}
+      />
+
+      <ProfileDecisionsSettings desktopApi={props.desktopApi} />
+
+    </SettingsSectionStack>
   );
 }
 

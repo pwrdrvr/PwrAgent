@@ -261,9 +261,10 @@ function checkMcpGatewayInvariants() {
 }
 
 /**
- * The window title bar and the Providers list's model catalog bar: nothing
- * overflows, every control is the topmost element at its corners, and the
- * Refresh button never covers the status line beside it.
+ * The window title bar and the bar that opens the Providers list: nothing
+ * overflows, every control is the topmost element at its corners, and
+ * neither Refresh all providers nor Set up an agent covers the status line
+ * beside them.
  */
 function checkProviderCatalog() {
   const violations: Array<InvariantViolation | { invariant: "action-covers-text"; surface: string; target: string; detail: string }> = [];
@@ -277,18 +278,20 @@ function checkProviderCatalog() {
     checked += hits.checked;
   }
   const status = document.querySelector<HTMLElement>(".provider-catalog__status")!;
-  const button = document.querySelector<HTMLElement>(".provider-catalog__bar > button")!;
   const s = status.getBoundingClientRect();
-  const b = button.getBoundingClientRect();
-  if (b.left < s.right && s.left < b.right && b.top < s.bottom && s.top < b.bottom) {
-    violations.push({
-      invariant: "action-covers-text",
-      surface: "provider-catalog__bar",
-      target: describeElement(button),
-      detail: `button covers ${describeElement(status)}`,
-    });
+  const buttons = document.querySelectorAll<HTMLElement>(".provider-catalog__actions > button");
+  for (const button of buttons) {
+    const b = button.getBoundingClientRect();
+    if (b.left < s.right && s.left < b.right && b.top < s.bottom && s.top < b.bottom) {
+      violations.push({
+        invariant: "action-covers-text",
+        surface: "provider-catalog__bar",
+        target: describeElement(button),
+        detail: `button covers ${describeElement(status)}`,
+      });
+    }
   }
-  return { checked, violations };
+  return { checked, actions: buttons.length, violations };
 }
 
 /**
