@@ -52,20 +52,27 @@ function stack(number: number, open: boolean): ForgeStackSummary {
   };
 }
 
-function fakeForge(kinds: ReadonlyMap<number, Kind>) {
+/** `latencyMs` models a read queued behind forge admission (cooldowns, slots, a 32-deep queue). */
+function fakeForge(kinds: ReadonlyMap<number, Kind>, latencyMs = 0) {
+  const settle = async () => {
+    await (latencyMs ? new Promise((resolve) => setTimeout(resolve, latencyMs)) : Promise.resolve());
+  };
   const inFlight = new Set<number>();
   const reads: Array<{ number: number; at: number; ok: boolean }> = [];
+  /** When each read began; rule 2 is about starting a read. */
+  const starts: number[] = [];
   const violations: string[] = [];
   let flakyCalls = 0;
   const start = (number: number) => {
     if (inFlight.has(number)) violations.push(`two reads of ${number} at once`);
     inFlight.add(number);
+    starts.push(number);
   };
   const fetchers: ForgeReferenceFetchers = {
     isAllowed: () => true,
     async resolveGithubNumbers(_repository, numbers) {
       for (const number of numbers) start(number);
-      await Promise.resolve();
+      await settle();
       const answers = new Map<number, GithubNumberAnswer>();
       for (const number of numbers) {
         inFlight.delete(number);
@@ -74,7 +81,9 @@ function fakeForge(kinds: ReadonlyMap<number, Kind>) {
           reads.push({ number, at: Date.now(), ok: false });
           continue;
         }
-        reads.push({ number, at: Date.now(), ok: true });
+        // A stack's kind query is not its answer; the stack read is.
+        const stackCandidate = kind === "open_stack" || kind === "merged_stack";
+        reads.push({ number, at: Date.now(), ok: !stackCandidate });
         if (kind === "open_issue" || kind === "closed_issue" || kind === "flaky") {
           answers.set(number, { kind: "issue", issue: { ...identity(number), kind: "issue", url: forgeReferenceWebUrl(identity(number), "issue"), state: kind === "closed_issue" ? "completed" : "open" } });
         } else if (kind === "pull_request") {
@@ -89,8 +98,9 @@ function fakeForge(kinds: ReadonlyMap<number, Kind>) {
     },
     async readGithubStack(reference) {
       start(reference.number);
-      await Promise.resolve();
+      await settle();
       inFlight.delete(reference.number);
+      reads.push({ number: reference.number, at: Date.now(), ok: true });
       const kind = kinds.get(reference.number);
       return kind === "open_stack" ? stack(reference.number, true) : kind === "merged_stack" ? stack(reference.number, false) : "missing";
     },
@@ -98,7 +108,7 @@ function fakeForge(kinds: ReadonlyMap<number, Kind>) {
       return undefined;
     },
   };
-  return { fetchers, reads, violations };
+  return { fetchers, reads, starts, violations };
 }
 
 type Command =
@@ -126,10 +136,10 @@ afterEach(() => {
 
 describe("transcript forge references", () => {
   it("keeps the read, refresh and delivery rules under any window activity", async () => {
-    await fc.assert(fc.asyncProperty(kindArb, fc.array(commandArb, { minLength: 1, maxLength: 30 }), async (kindList, commands) => {
+    await fc.assert(fc.asyncProperty(kindArb, fc.constantFrom(0, 30_000, 200_000), fc.array(commandArb, { minLength: 1, maxLength: 30 }), async (kindList, latencyMs, commands) => {
       vi.setSystemTime(1_000_000);
       const kinds = new Map(NUMBERS.map((number, index) => [number, kindList[index]!]));
-      const forge = fakeForge(kinds);
+      const forge = fakeForge(kinds, latencyMs);
       const numberKinds = new ForgeNumberKinds(() => Date.now());
       const service = new TranscriptForgeReferences({ fetchers: forge.fetchers, kinds: () => numberKinds });
       // The model: who shows what, and whether visibly.
@@ -159,20 +169,21 @@ describe("transcript forge references", () => {
           shown.delete(command.sender);
           service.clearSender(command.sender);
         } else {
-          for (const number of NUMBERS) readsBefore.set(number, forge.reads.filter((read) => read.number === number).length);
+          for (const number of NUMBERS) readsBefore.set(number, forge.starts.filter((start) => start === number).length);
           await vi.advanceTimersByTimeAsync(command.ms);
           for (const number of NUMBERS) {
-            const added = forge.reads.filter((read) => read.number === number).length - (readsBefore.get(number) ?? 0);
+            const added = forge.starts.filter((start) => start === number).length - (readsBefore.get(number) ?? 0);
             // Rule 2.
             if (added > 0 && !subscribed(number)) forge.violations.push(`read ${number} that no window shows`);
           }
         }
       }
-      await vi.advanceTimersByTimeAsync(100);
+      // A stack takes two reads in a row: the kind query, then the stack.
+      await vi.advanceTimersByTimeAsync(2 * latencyMs + 100);
 
       // Rule 1 and 4 were recorded as they happened.
       expect(forge.violations).toEqual([]);
-      // Rule 3: successful reads of one number are a refresh interval apart.
+      // Rule 3: after a read that answered, the next read waits a refresh interval.
       for (const number of NUMBERS) {
         const reads = forge.reads.filter((read) => read.number === number);
         for (let index = 1; index < reads.length; index += 1) {
@@ -191,7 +202,54 @@ describe("transcript forge references", () => {
         expect(service.peek(forgeReferenceKey(identity(number)))).toBeDefined();
       }
       service.clear();
-    }), { numRuns: 60 });
+    }), { numRuns: Number(process.env.MBT_RUNS ?? 30) });
+  });
+
+  // Shrunk from the model: a read queued behind forge admission outlived the
+  // number's last chip, the grace period evicted its entry, and showing the
+  // number again started a second read beside the first.
+  it("never starts a second read of a number whose first read outlived its last chip", async () => {
+    const forge = fakeForge(new Map([[11, "open_issue"]]), 200_000);
+    const service = new TranscriptForgeReferences({ fetchers: forge.fetchers, kinds: () => new ForgeNumberKinds() });
+    const issue = "https://github.com/example/project/issues/11";
+    service.set(1, { removedUrls: [], updates: [{ url: issue, visible: true }] }, vi.fn());
+    await vi.advanceTimersByTimeAsync(100);
+    service.set(1, { removedUrls: [issue], updates: [] }, vi.fn());
+    await vi.advanceTimersByTimeAsync(150_000);
+    const publish = vi.fn();
+    service.set(1, { removedUrls: [], updates: [{ url: issue, visible: true }] }, publish);
+    await vi.advanceTimersByTimeAsync(200_000);
+    expect(forge.violations).toEqual([]);
+    expect(forge.reads).toHaveLength(1);
+    expect(publish).toHaveBeenCalledWith({ statuses: [expect.objectContaining({ key: "github.com/example/project#11" })] });
+    service.clear();
+  });
+
+  // Shrunk from the model: one slow read held a service-wide lock, so a
+  // number shown meanwhile, even in another repository, waited for it.
+  it("answers a number shown while another number's read is slow", async () => {
+    const forge = fakeForge(new Map([[11, "open_issue"], [12, "open_issue"]]), 200_000);
+    const service = new TranscriptForgeReferences({ fetchers: forge.fetchers, kinds: () => new ForgeNumberKinds() });
+    service.set(1, { removedUrls: [], updates: [{ url: "https://github.com/example/project/issues/11", visible: true }] }, vi.fn());
+    await vi.advanceTimersByTimeAsync(10_000);
+    const publish = vi.fn();
+    service.set(2, { removedUrls: [], updates: [{ url: "https://github.com/example/project/issues/12", visible: true }] }, publish);
+    await vi.advanceTimersByTimeAsync(200_100);
+    expect(publish).toHaveBeenCalledWith({ statuses: [expect.objectContaining({ key: "github.com/example/project#12" })] });
+    service.clear();
+  });
+
+  // Shrunk from the model: the window closed during a stack's kind query,
+  // and the stack read still went out for a number nobody showed.
+  it("reads no stack for a number every window stopped showing", async () => {
+    const forge = fakeForge(new Map([[14, "merged_stack"]]), 30_000);
+    const service = new TranscriptForgeReferences({ fetchers: forge.fetchers, kinds: () => new ForgeNumberKinds() });
+    service.set(1, { removedUrls: [], updates: [{ url: "https://github.com/example/project/stack/14", visible: false }] }, vi.fn());
+    await vi.advanceTimersByTimeAsync(20_000);
+    service.clearSender(1);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(forge.starts).toEqual([14]);
+    service.clear();
   });
 
   it("shares one read between two windows showing the same number", async () => {

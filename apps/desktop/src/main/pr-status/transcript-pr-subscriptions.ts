@@ -5,7 +5,7 @@ import {
   type TranscriptPullRequestStatuses,
 } from "@pwragent/shared/contracts/navigation";
 import { getForgeHostRegistry } from "./forge-host-registry";
-import { getForgeNumberKinds, isKnownNonPullRequest, type ForgeNumberKinds } from "./forge-number-kinds";
+import { getForgeNumberKinds, isKnownNonPullRequest, type ForgeNumberKind, type ForgeNumberKinds } from "./forge-number-kinds";
 import { parseForgePrRefFromUrl } from "./forge-pr-ref";
 import type { PrPollTarget } from "./pr-polling-scheduler";
 import { getMainLogger } from "../log";
@@ -90,15 +90,26 @@ export class TranscriptPrSubscriptions {
   /**
    * Re-read the learned kinds of these subscribed PRs (all of them by
    * default). Each one now known to be an issue or a stack leaves polling, and
-   * its windows are told once. Returns the keys that changed.
+   * its windows are told once. Returns those keys. A link set aside before its
+   * number was allocated returns to polling once the number is a PR; its
+   * first status tells its windows.
    */
   applyKnownKinds(prKeys?: Iterable<string>): Set<string> {
     const changed = new Set<string>();
+    let returned = false;
     for (const key of prKeys ?? this.active.keys()) {
       const cached = this.active.get(key);
-      if (!cached || cached.notPullRequest || !this.learnNotPullRequest(cached)) continue;
-      changed.add(key);
+      if (!cached) continue;
+      if (cached.notPullRequest) {
+        if (this.readKind(cached) !== "pull_request") continue;
+        cached.notPullRequest = false;
+        this.pendingKeys.add(key);
+        returned = true;
+        continue;
+      }
+      if (this.learnNotPullRequest(cached)) changed.add(key);
     }
+    if (returned && this.refresh) this.scheduleRefresh(50);
     if (!changed.size) return changed;
     this.markHandled([...changed]);
     const updates = new Map<number, string[]>();
@@ -121,12 +132,15 @@ export class TranscriptPrSubscriptions {
   private learnNotPullRequest(cached: CachedPr): boolean {
     if (cached.notPullRequest) return true;
     if (cached.fetchedAt > 0) return false;
-    const host = cached.pr.provider.toLowerCase();
-    if (host !== "github.com") return false;
-    const kind = this.kinds().read({ forge: "github", host, owner: cached.pr.org, repo: cached.pr.repo, number: cached.pr.number });
-    if (!isKnownNonPullRequest(kind)) return false;
+    if (!isKnownNonPullRequest(this.readKind(cached))) return false;
     cached.notPullRequest = true;
     return true;
+  }
+
+  private readKind(cached: CachedPr): ForgeNumberKind | undefined {
+    const host = cached.pr.provider.toLowerCase();
+    if (host !== "github.com") return undefined;
+    return this.kinds().read({ forge: "github", host, owner: cached.pr.org, repo: cached.pr.repo, number: cached.pr.number });
   }
 
   clearSender(sender: number): void {

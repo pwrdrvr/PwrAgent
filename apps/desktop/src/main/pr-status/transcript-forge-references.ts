@@ -71,7 +71,6 @@ export class TranscriptForgeReferences {
   private readonly entries = new Map<string, Entry>();
   private timer: ReturnType<typeof setTimeout> | undefined;
   private timerAt = Number.POSITIVE_INFINITY;
-  private running = false;
 
   constructor(private readonly options: {
     fetchers: ForgeReferenceFetchers;
@@ -190,21 +189,24 @@ export class TranscriptForgeReferences {
     if (Number.isFinite(next)) this.schedule(Math.max(1_000, next - this.now));
   }
 
-  /** Read every due number: one query per GitHub repository, one read per stack or GitLab issue. */
+  /**
+   * Read every due number: one query per GitHub repository, one read per
+   * stack or GitLab issue. A read can wait behind forge admission for
+   * minutes, so ticks never wait for each other: an entry's `inFlight` is
+   * the only exclusion, and other numbers keep their schedule meanwhile.
+   */
   async tick(): Promise<void> {
-    if (this.running) return;
-    this.running = true;
+    const now = this.now;
+    const due: Entry[] = [];
+    for (const entry of this.entries.values()) {
+      const at = this.dueAt(entry);
+      if (at !== undefined && at <= now) due.push(entry);
+    }
+    for (const entry of due) entry.inFlight = true;
+    this.scheduleNext();
     try {
-      const now = this.now;
-      const due: Entry[] = [];
-      for (const entry of this.entries.values()) {
-        const at = this.dueAt(entry);
-        if (at !== undefined && at <= now) due.push(entry);
-      }
-      for (const entry of due) entry.inFlight = true;
       await this.read(due);
     } finally {
-      this.running = false;
       this.scheduleNext();
     }
   }
@@ -276,6 +278,11 @@ export class TranscriptForgeReferences {
       } else {
         // Not an issue or a PR: in GitHub's one sequence, that leaves a stack.
         this.recordKind(identity, "not_pull_request", learned);
+        if (!entry.subscribers.size) {
+          // Every chip went away while the kind query ran: read nothing more.
+          entry.inFlight = false;
+          continue;
+        }
         stacks.push(this.readSingle(entry, () => this.options.fetchers.readGithubStack(identity), learned));
       }
     }
@@ -342,8 +349,19 @@ export class TranscriptForgeReferences {
     if (entry.subscribers.get(sender)) entry.visibleCount -= 1;
     entry.subscribers.delete(sender);
     if (entry.subscribers.size) return;
+    this.armEviction(key, entry);
+  }
+
+  /**
+   * Forget an unwatched entry after the grace period, but never while its
+   * read is in flight: a new chip for the number would start a second read.
+   */
+  private armEviction(key: string, entry: Entry): void {
     entry.eviction = (this.options.setTimer ?? setTimeout)(() => {
-      if (this.entries.get(key) === entry && !entry.subscribers.size) this.entries.delete(key);
+      entry.eviction = undefined;
+      if (this.entries.get(key) !== entry || entry.subscribers.size) return;
+      if (entry.inFlight) this.armEviction(key, entry);
+      else this.entries.delete(key);
     }, REFERENCE_CACHE_GRACE_MS);
     (entry.eviction as { unref?: () => void }).unref?.();
   }

@@ -5,10 +5,11 @@ import { forgeReferenceKey, type ForgeReferenceIdentity } from "@pwragent/shared
  * read that answered it: the PR status poll, a transcript issue or stack read.
  *
  * GitHub allocates issue, PR and stack numbers from one sequence per
- * repository, and a number never changes kind, so a learned kind is final.
- * `not_pull_request` is what a PR read alone proves: GitHub answered
- * NOT_FOUND for `pullRequest(number)` in a repository it resolved. A missing
- * number can still be allocated later, so it expires.
+ * repository, and a number never changes kind, so a learned issue, PR or
+ * stack is final. `not_pull_request` is what a PR read alone shows: GitHub
+ * answered NOT_FOUND for `pullRequest(number)` in a repository it resolved.
+ * That is also the answer for a number not allocated yet, which agents link
+ * when they name the next PR before opening it, so it expires like `missing`.
  *
  * Memory only, bounded. A restart learns kinds again on first view.
  */
@@ -35,7 +36,7 @@ export class ForgeNumberKinds {
     const key = forgeReferenceKey(identity);
     const entry = this.entries.get(key);
     if (!entry) return undefined;
-    if (entry.kind === "missing" && this.now() - entry.at >= FORGE_MISSING_NUMBER_TTL_MS) {
+    if (!isFinal(entry.kind) && this.now() - entry.at >= FORGE_MISSING_NUMBER_TTL_MS) {
       this.entries.delete(key);
       return undefined;
     }
