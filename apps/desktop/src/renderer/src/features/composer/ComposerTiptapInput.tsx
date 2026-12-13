@@ -18,7 +18,15 @@ import { recordRendererUpdate, RendererUpdateEvent } from "../../lib/renderer-up
 import Mention from "@tiptap/extension-mention";
 import StarterKit from "@tiptap/starter-kit";
 import { closeHistory } from "prosemirror-history";
-import { Plugin, PluginKey, Selection, TextSelection, type Transaction } from "prosemirror-state";
+import {
+  NodeSelection,
+  Plugin,
+  PluginKey,
+  Selection,
+  TextSelection,
+  type EditorState,
+  type Transaction,
+} from "prosemirror-state";
 import { Decoration, DecorationSet } from "prosemirror-view";
 import {
   EditorContent,
@@ -453,11 +461,16 @@ const MarkdownStarterKit = StarterKit.configure({
   // The class lets the block-gap rule in app.css skip the block after a rule
   // with a class-keyed sibling selector (see `.composer-tiptap-input__editor`).
   code: { HTMLAttributes: { dir: "ltr" } },
-  codeBlock: { HTMLAttributes: { dir: "ltr" } },
+  codeBlock: {
+    HTMLAttributes: { dir: "ltr" },
+    exitOnArrowDown: false,
+    exitOnArrowUp: false,
+  },
   heading: { HTMLAttributes: { dir: "auto" } },
   horizontalRule: { HTMLAttributes: { class: "composer-tiptap-input__hr" } },
   link: false,
   paragraph: { HTMLAttributes: { dir: "auto" } },
+  trailingNode: false,
   underline: false,
   undoRedo: {
     depth: 500,
@@ -476,6 +489,7 @@ const PlainTextStarterKit = StarterKit.configure({
   listItem: false,
   orderedList: false,
   paragraph: { HTMLAttributes: { dir: "auto" } },
+  trailingNode: false,
   underline: false,
   undoRedo: {
     depth: 500,
@@ -1839,7 +1853,24 @@ function readTiptapContent(
 }
 
 function insertWysiwygLineBreak(editor: TiptapEditor): boolean {
-  if (editor.state.selection.$from.parent.type.name === "codeBlock") {
+  const { selection, doc, schema } = editor.state;
+  if (selection.$from.parent.type.name === "codeBlock") {
+    const { $from, empty } = selection;
+    const isAtEnd = empty && $from.parentOffset === $from.parent.content.size;
+    // Mirror Tiptap's triple-Enter code-block exit on Shift+Enter, since bare
+    // Enter submits the composer.
+    if (isAtEnd && $from.parent.textContent.endsWith("\n\n")) {
+      const paragraph = schema.nodes.paragraph?.createAndFill();
+      if (paragraph) {
+        const afterPos = $from.after();
+        const tr = editor.state.tr.delete($from.pos - 2, $from.pos);
+        const mappedAfter = tr.mapping.map(afterPos);
+        tr.insert(mappedAfter, paragraph);
+        tr.setSelection(TextSelection.create(tr.doc, mappedAfter + 1)).scrollIntoView();
+        editor.view.dispatch(tr);
+        return true;
+      }
+    }
     return editor.commands.newlineInCode();
   }
 
@@ -1850,6 +1881,10 @@ function insertWysiwygLineBreak(editor: TiptapEditor): boolean {
       () => commands.liftEmptyBlock(),
       () => commands.splitBlock({ keepMarks: false }),
     ]);
+  }
+
+  if (selection instanceof NodeSelection && doc.lastChild && selection.to === doc.content.size) {
+    return insertParagraphAfterTrailingBlock(editor);
   }
 
   return editor.commands.first(({ commands }) => [
@@ -1916,19 +1951,59 @@ function insertPlainSpaceAtTextblockEnd(editor: TiptapEditor): boolean {
   return true;
 }
 
-function insertParagraphBeforeInitialCodeBlock(editor: TiptapEditor): boolean {
-  const { selection, schema } = editor.state;
+function isSelectionAtDocumentStart(state: EditorState): boolean {
+  const { selection } = state;
+  if (selection instanceof NodeSelection) {
+    return selection.from === 0;
+  }
   if (!selection.empty) {
     return false;
   }
+  const { $from } = selection;
+  if ($from.pos === 0) {
+    return true;
+  }
+  if ($from.parentOffset !== 0) {
+    return false;
+  }
+  for (let depth = $from.depth; depth >= 1; depth -= 1) {
+    if ($from.index(depth - 1) !== 0) {
+      return false;
+    }
+  }
+  return true;
+}
 
-  const currentPos = selection.$from;
-  if (
-    currentPos.depth !== 1 ||
-    currentPos.parent.type.name !== "codeBlock" ||
-    currentPos.parentOffset !== 0 ||
-    currentPos.before(currentPos.depth) !== 0
-  ) {
+function isSelectionAtDocumentEnd(state: EditorState): boolean {
+  const { doc, selection } = state;
+  if (selection instanceof NodeSelection) {
+    return selection.to === doc.content.size;
+  }
+  if (!selection.empty) {
+    return false;
+  }
+  const { $to } = selection;
+  if ($to.pos === doc.content.size) {
+    return true;
+  }
+  if ($to.parentOffset !== $to.parent.content.size) {
+    return false;
+  }
+  for (let depth = $to.depth; depth >= 1; depth -= 1) {
+    if ($to.index(depth - 1) !== $to.node(depth - 1).childCount - 1) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function insertParagraphBeforeInitialBlock(editor: TiptapEditor): boolean {
+  const { doc, schema } = editor.state;
+  const firstChild = doc.firstChild;
+  if (!firstChild || firstChild.type.name === "paragraph") {
+    return false;
+  }
+  if (!isSelectionAtDocumentStart(editor.state)) {
     return false;
   }
 
@@ -1938,8 +2013,30 @@ function insertParagraphBeforeInitialCodeBlock(editor: TiptapEditor): boolean {
   }
 
   const transaction = editor.state.tr.insert(0, paragraph);
+  transaction.setSelection(TextSelection.create(transaction.doc, 1)).scrollIntoView();
   editor.view.dispatch(transaction);
-  editor.commands.setTextSelection(1);
+  return true;
+}
+
+function insertParagraphAfterTrailingBlock(editor: TiptapEditor): boolean {
+  const { doc, schema } = editor.state;
+  const lastChild = doc.lastChild;
+  if (!lastChild || lastChild.type.name === "paragraph") {
+    return false;
+  }
+  if (!isSelectionAtDocumentEnd(editor.state)) {
+    return false;
+  }
+
+  const paragraph = schema.nodes.paragraph?.createAndFill();
+  if (!paragraph) {
+    return false;
+  }
+
+  const endPos = doc.content.size;
+  const transaction = editor.state.tr.insert(endPos, paragraph);
+  transaction.setSelection(TextSelection.create(transaction.doc, endPos + 1)).scrollIntoView();
+  editor.view.dispatch(transaction);
   return true;
 }
 
@@ -2459,6 +2556,11 @@ export function getPositionAtDocumentDraftIndex(
         return false;
       }
       if (mode === "markdown" && node.type.name === "horizontalRule") {
+        if (draftIndex <= index) {
+          position = pos;
+          found = true;
+          return false;
+        }
         if (draftIndex <= index + 3) {
           position = pos + node.nodeSize;
           found = true;
@@ -2651,6 +2753,22 @@ function getContentSignature(params: {
 
 function closeEditorHistory(editor: TiptapEditor): void {
   editor.view.dispatch(closeHistory(editor.state.tr));
+}
+
+function setEditorSelectionAtDraftRange(
+  editor: TiptapEditor,
+  start: number,
+  end: number,
+  readMode: TiptapReadMode,
+): void {
+  if (start === 0 && end === 0) {
+    const startSelection = Selection.atStart(editor.state.doc);
+    editor.view.dispatch(
+      editor.state.tr.setSelection(startSelection).setMeta("addToHistory", false),
+    );
+    return;
+  }
+  editor.commands.setTextSelection(getDraftRangePositions(editor, start, end, readMode));
 }
 
 function getSelectionDraftRange(
@@ -3340,6 +3458,7 @@ export const ComposerTiptapInput = forwardRef<
   const applyingControlledHistoryRef = useRef(false);
   const controlledChangeInProgressRef = useRef(false);
   const imeComposingKeyRef = useRef(false);
+  const handledCaptureKeyEventsRef = useRef(new WeakSet<Event>());
   const readMode: TiptapReadMode = props.markdownConversion ? "markdown" : "text";
   const propsSignature = getContentSignature({
     value: props.value,
@@ -3522,9 +3641,7 @@ export const ComposerTiptapInput = forwardRef<
     appliedSelectionRequestIdRef.current = request.id;
     selectionIndexRef.current = request.index;
     currentEditor.commands.focus();
-    currentEditor.commands.setTextSelection(
-      getPositionAtDraftIndex(currentEditor, request.index, readMode),
-    );
+    setEditorSelectionAtDraftRange(currentEditor, request.index, request.index, readMode);
   };
   const runUndoOrRedo = useCallback((
     currentEditor: TiptapEditor,
@@ -3772,17 +3889,29 @@ export const ComposerTiptapInput = forwardRef<
 
           if (
             propsRef.current.markdownConversion &&
-            (event.key === "ArrowLeft" || event.key === "ArrowUp") &&
+            event.key === "ArrowLeft" &&
             !event.metaKey &&
             !event.ctrlKey &&
             !event.altKey &&
             !event.shiftKey
           ) {
+            propsRef.current.onKeyDown?.(event as unknown as KeyboardEvent<HTMLDivElement>);
+            if (event.defaultPrevented) {
+              return true;
+            }
             const currentEditor = editorRef.current;
-            if (currentEditor && insertParagraphBeforeInitialCodeBlock(currentEditor)) {
+            if (currentEditor && insertParagraphBeforeInitialBlock(currentEditor)) {
               event.preventDefault();
               return true;
             }
+            return false;
+          }
+
+          if (
+            (event.key === "ArrowUp" || event.key === "ArrowDown")
+            && handledCaptureKeyEventsRef.current.has(event)
+          ) {
+            return false;
           }
 
           if (
@@ -4118,9 +4247,7 @@ export const ComposerTiptapInput = forwardRef<
       value: (start: number, end = start) => {
         selectionIndexRef.current = start;
         try {
-          editor.commands.setTextSelection(
-            getDraftRangePositions(editor, start, end, readMode),
-          );
+          setEditorSelectionAtDraftRange(editor, start, end, readMode);
         } catch {
           // jsdom does not implement the layout APIs ProseMirror uses when
           // scrolling selections; the stored selection index is enough there.
@@ -4278,8 +4405,11 @@ export const ComposerTiptapInput = forwardRef<
     appliedSelectionRequestIdRef.current = props.selectionRequest.id;
     selectionIndexRef.current = props.selectionRequest.index;
     editor.commands.focus();
-    editor.commands.setTextSelection(
-      getPositionAtDraftIndex(editor, props.selectionRequest.index, readMode),
+    setEditorSelectionAtDraftRange(
+      editor,
+      props.selectionRequest.index,
+      props.selectionRequest.index,
+      readMode,
     );
   }, [editor, props.selectionRequest, readMode]);
 
@@ -4439,6 +4569,11 @@ export const ComposerTiptapInput = forwardRef<
       }
       return insertMentionTokenAtSelection({ editor, readMode, token });
     },
+    get isSelectionAtStart() {
+      return editor
+        ? isSelectionAtDocumentStart(editor.state)
+        : selectionIndexRef.current === 0;
+    },
     replaceEmojiTrigger: (emoji) => {
       if (editor?.isEditable && !propsRef.current.readOnly) {
         replaceEditorEmojiTrigger(editor, emoji);
@@ -4480,7 +4615,7 @@ export const ComposerTiptapInput = forwardRef<
         return;
       }
       selectionIndexRef.current = start;
-      editor.commands.setTextSelection(getDraftRangePositions(editor, start, end, readMode));
+      setEditorSelectionAtDraftRange(editor, start, end, readMode);
     },
   }));
 
@@ -4552,22 +4687,32 @@ export const ComposerTiptapInput = forwardRef<
           }
         }
         if (event.key === "ArrowUp" || event.key === "ArrowDown") {
-          if (
-            props.markdownConversion &&
-            event.key === "ArrowUp" &&
-            !event.metaKey &&
-            !event.ctrlKey &&
-            !event.altKey &&
-            !event.shiftKey &&
-            insertParagraphBeforeInitialCodeBlock(editor)
-          ) {
-            event.preventDefault();
-            event.stopPropagation();
-            return;
+          if (event.nativeEvent) {
+            handledCaptureKeyEventsRef.current.add(event.nativeEvent);
           }
+          // Let Composer handle autocomplete and active prior-prompt recovery
+          // cycling BEFORE block-boundary escapes so ArrowUp/ArrowDown on a
+          // recalled prompt starting with a block keeps cycling history.
           propsRef.current.onKeyDown?.(event as unknown as KeyboardEvent<HTMLDivElement>);
           if (event.defaultPrevented) {
             event.stopPropagation();
+            return;
+          }
+          if (
+            props.markdownConversion &&
+            !event.metaKey &&
+            !event.ctrlKey &&
+            !event.altKey &&
+            !event.shiftKey
+          ) {
+            const escaped = event.key === "ArrowUp"
+              ? insertParagraphBeforeInitialBlock(editor)
+              : insertParagraphAfterTrailingBlock(editor);
+            if (escaped) {
+              event.preventDefault();
+              event.stopPropagation();
+              return;
+            }
           }
           return;
         }

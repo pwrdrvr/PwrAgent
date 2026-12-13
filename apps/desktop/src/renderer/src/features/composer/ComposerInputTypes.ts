@@ -78,6 +78,8 @@ export type ComposerInputHandle = {
   getEmojiTrigger: () => ComposerReferenceTrigger | undefined;
   getReferenceTriggers: () => Partial<Record<ComposerReferenceSigil, ComposerReferenceTrigger>>;
   insertMentionToken: (token: ComposerSkillToken) => boolean;
+  /** True when the caret is collapsed at the start of the document, regardless of Markdown block/mark prefixes. */
+  readonly isSelectionAtStart?: boolean;
   replaceEmojiTrigger: (emoji: string) => void;
   replaceReference: (sigil: ComposerReferenceSigil, tokens: ComposerSkillToken[]) => void;
   readonly selectionEnd: number;

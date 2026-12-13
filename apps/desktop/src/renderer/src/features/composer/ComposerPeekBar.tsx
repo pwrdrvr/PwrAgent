@@ -41,10 +41,31 @@ export function ComposerPeekBar({ inputWrapRef, attachmentCount, onExpand }: {
   useLayoutEffect(() => {
     const wrap = inputWrapRef.current;
     // Only the thread column folds its draft.
-    if (!wrap?.closest(".thread-view__primary") || typeof ResizeObserver === "undefined") return;
+    const column = wrap?.closest<HTMLElement>(".thread-view__primary");
+    if (!wrap || !column || typeof ResizeObserver === "undefined") return;
     let editor: HTMLElement | null = null;
+    const isPeeking = () =>
+      (column.getAttribute("data-column-fit") ?? "").split(/\s+/).includes("peek");
     const recount = () => {
-      const lines = editor ? countDraftLines(editor) : 0;
+      if (!editor) return;
+      if (!isPeeking()) {
+        // While the pill is hidden (`display: none`), only track whether the
+        // draft exceeds two lines so the pill is already mounted on the frame
+        // `peek` activates, without an O(blocks) layout walk or React render on
+        // every newline typed.
+        const style = getComputedStyle(editor);
+        const lineHeight = Number.parseFloat(style.lineHeight);
+        if (!Number.isFinite(lineHeight) || lineHeight <= 0) return;
+        const padding = (Number.parseFloat(style.paddingTop) || 0)
+          + (Number.parseFloat(style.paddingBottom) || 0);
+        const hasHidden = editor.getBoundingClientRect().height - padding > lineHeight * (PEEK_LINES + 0.5);
+        const nextHidden = hasHidden ? Math.max(1, hiddenRef.current) : 0;
+        if (nextHidden === hiddenRef.current) return;
+        hiddenRef.current = nextHidden;
+        setHiddenLines(nextHidden);
+        return;
+      }
+      const lines = countDraftLines(editor);
       if (lines === undefined) return;
       const hidden = Math.max(0, lines - PEEK_LINES);
       if (hidden === hiddenRef.current) return;
@@ -65,7 +86,12 @@ export function ComposerPeekBar({ inputWrapRef, attachmentCount, onExpand }: {
     bind();
     const remounts = new MutationObserver(bind);
     remounts.observe(wrap, { childList: true, subtree: true });
+    const peekObserver = new MutationObserver(() => {
+      if (isPeeking()) recount();
+    });
+    peekObserver.observe(column, { attributes: true, attributeFilter: ["data-column-fit"] });
     return () => {
+      peekObserver.disconnect();
       remounts.disconnect();
       resize.disconnect();
     };
