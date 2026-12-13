@@ -3315,6 +3315,8 @@ export type AppServerNotification =
         ciWatchMarksChanged?: false;
         directoryKey?: string;
         directoryGitRevisions?: NavigationDirectoryGitRevisions;
+        /** Provider scope of a live reconciliation limited to one directory's Git status. */
+        directoryGitBackend?: AppServerBackendScope;
         threadId?: string;
         threadIds?: string[];
         settled?: boolean;

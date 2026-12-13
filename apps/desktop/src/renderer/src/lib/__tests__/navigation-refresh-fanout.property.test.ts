@@ -389,6 +389,54 @@ it("evicts directory Git proofs before mount proofs when visible pages fill the 
   } finally { queries.dispose(); }
 });
 
+it.each([
+  ["covered", 1], ["unrelated", 1], ["old revision", 2], ["missing proof", 2], ["invalid proof", 2],
+  ["membership change", 2], ["different notices", 2], ["federated", 1],
+] as const)("settles directory Git notices against the in-flight owner proof (%s)", async (mode, expectedReads) => {
+  const key = "directory:/changed";
+  const repository = "a".repeat(43);
+  const descriptor = "b".repeat(43);
+  const federationTarget = mode === "federated" ? { scope: "remote" as const, instanceId: "peer" } : undefined;
+  const reply = Promise.withResolvers<void>();
+  let revision = "initial";
+  const read = vi.fn(async (sent: NavigationQueryRequest) => {
+    const response = page(sent, revision);
+    if (revision !== "refresh") return response;
+    await reply.promise;
+    if (mode === "missing proof") return response;
+    const directories = mode === "unrelated" ? [] : [[key, mode === "old revision" ? "c".repeat(43)
+      : mode === "invalid proof" ? "invalid" : repository] as const];
+    return { ...response, directoryGitProof: { version: 1 as const, directories } };
+  });
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: read });
+  try {
+    queries.setDemand(new Map([["children", { ...request(0), federationTarget }]]));
+    await until(() => idle(queries));
+    read.mockClear();
+    revision = "refresh";
+    const refresh = queries.refresh();
+    await until(() => read.mock.calls.length === 1);
+    const rawNotice: AgentEvent["notification"] = {
+      method: "navigation/directoryGitStatus/updated", params: { directoryKey: key, fetchedAt: 1,
+        gitStatus: { currentBranch: "new" }, directoryGitRevisions: { version: 1, repository, descriptor } },
+    };
+    const notification: AgentEvent["notification"] = federationTarget ? { method: "navigation/invalidated", params: {
+      sourceMethod: rawNotice.method, directoryKey: key, directoryGitRevisions: rawNotice.params.directoryGitRevisions,
+    } } : rawNotice;
+    const invalidate = (notification: AgentEvent["notification"]) =>
+      queries.invalidate(undefined, undefined, { backend: "codex", federationTarget, notification });
+    invalidate(notification);
+    invalidate(mode === "membership change" ? { method: "thread/parent/set", params: { threadId: "child", parentThreadId: "parent-0" } }
+      : mode === "different notices" ? { ...rawNotice, params: { ...rawNotice.params, directoryKey: "directory:/other" } } : notification);
+    const drain = queries.refresh(undefined, undefined, true);
+    revision = "replacement";
+    reply.resolve();
+    await Promise.all([refresh, drain]);
+    expect({ reads: read.mock.calls.length, revision: queries.getSnapshot().resources.get("children")?.state.page?.countsRevision })
+      .toEqual({ reads: expectedReads, revision: expectedReads === 1 ? "refresh" : "replacement" });
+  } finally { reply.resolve(); queries.dispose(); }
+});
+
 it("admits remote rows independently of optional proof volume and still refreshes off-page counts", async () => {
   // Each tray carries a complete dependency set for the same directory-wide
   // descriptor. Those optional bytes must yield to visible rows in the view.

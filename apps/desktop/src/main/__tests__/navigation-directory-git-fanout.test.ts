@@ -1,0 +1,134 @@
+import { expect, it } from "vitest";
+import type { AgentEvent } from "@pwragent/shared/contracts/agent";
+import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
+import type { NavigationDirectoryGitStatus, NavigationQueryRequest, NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { buildDirectorySummaries } from "@pwragent/shared/directory-navigation";
+import { NAVIGATION_LIVE_INDEX_RECONCILED_METHOD } from "@pwragent/shared/navigation-query-events";
+import { NavigationQueryStore } from "@pwragent/owner-core/navigation-query-store";
+import { NavigationWindowQueries } from "../../renderer/src/lib/navigation-window-queries";
+import { DesktopDirectoryGitStatus } from "../app-server/desktop-directory-git-status";
+import { LiveNavigationIndex } from "../app-server/live-navigation-index";
+import { appendViewerNavigationPins } from "../app-server/navigation-viewer-pins";
+
+const directoryCount = 2;
+const peerCount = 2;
+const projectLink = (i: number) => ({ id: String(i), label: `Project ${i}`, kind: "local" as const, path: `/fixture/${i}` });
+const root = (i: number): NavigationThreadSummary => ({ id: String(i), source: "codex", title: `Thread ${i}`,
+  titleSource: "explicit", updatedAt: 2, inbox: { inInbox: false }, linkedDirectories: [projectLink(i)] });
+
+it.each(["local", "federated", "filtered", "mounted", "off-page secondary", "concurrent row change"] as const)("settles directory Git reconciliation (%s)", async (mode) => {
+  const threads = Array.from({ length: directoryCount }, (_, i) => root(i));
+  if (mode === "off-page secondary") {
+    threads.push({ ...root(1), id: "visible", parentThreadId: "1", updatedAt: 3 },
+      { ...root(1), id: "off-page", parentThreadId: "1", updatedAt: 1,
+        linkedDirectories: [projectLink(1), projectLink(0)] });
+  }
+  const directories = buildDirectorySummaries({ threads });
+  const changedKey = directories[0]!.key;
+  const store = new NavigationQueryStore();
+  const target = mode === "federated" ? { scope: "remote" as const, instanceId: "tested-owner" } : undefined;
+  const owners = [target ?? { scope: "local" as const }];
+  const coverage = { state: "complete" as const };
+  const reads: NavigationQueryRequest[] = [];
+  let reconciliations = 0;
+  let providerReads = 0;
+  let reconciled: Promise<void> | undefined;
+  let version = 0;
+  const status = new DesktopDirectoryGitStatus({
+    publishLocalEvent: async (event) => {
+      live.event(event);
+      if (!target) window.invalidate(undefined, owners, event);
+      else if (event.notification.method === "navigation/directoryGitStatus/updated") {
+        const { directoryKey, directoryGitRevisions } = event.notification.params;
+        window.invalidate(undefined, owners, { backend: event.backend, federationTarget: target, notification: {
+          method: "navigation/invalidated", params: { sourceMethod: event.notification.method, directoryKey, directoryGitRevisions },
+        } });
+      }
+    },
+    getOverlayStore: () => ({ readDirectoryGitStatusCache: async () => ({}), writeDirectoryGitStatusCacheEntry: async () => { version++; } }),
+    getNavigationQueryPage: async () => { throw new Error("Unexpected Git target lookup"); },
+    releaseNavigationPage: () => {}, findDirectory: () => undefined,
+    readDirectoryStatusEntries: async function* () {}, logDebug: () => {},
+  });
+  const live = new LiveNavigationIndex({ backend: "all", version: () => `1:${version}`,
+    changedKeys: () => undefined, list: async () => { providerReads++; return { rows: threads, coverage }; },
+    sqlite: async (rows) => rows, cached: () => undefined, inputKeys: () => new Set(),
+    join: async () => {
+      reconciliations++;
+      return { threads, coverage, directories: directories.map((directory) => status.applyCachedStatus(directory)) };
+    },
+    projectRows: async () => threads, directories: async () => ({ directories }),
+    notify: (_, options) => {
+      const event: AgentEvent = { backend: "codex", federationTarget: target, notification: { method: "navigation/invalidated",
+        params: { sourceMethod: NAVIGATION_LIVE_INDEX_RECONCILED_METHOD, ...options?.directoryGit } } };
+      window.invalidate(undefined, owners, event);
+      reconciled = window.refresh(undefined, owners, true);
+    },
+    failed: (error) => { throw error; },
+  });
+  const remoteLink = { id: "remote", kind: "local" as const, path: "/other/machine", label: "Remote checkout", repositoryKey: "github.com/fixture/first" };
+  const pins = { source: {}, appendsPins: true as const, prepare: async () => (index: Awaited<ReturnType<typeof live.read>>) =>
+    appendViewerNavigationPins({ ...index, localInstanceId: "viewer" }, [{ ...root(1), id: "mount", pinnedRank: "100",
+      linkedDirectories: [remoteLink], checkoutProject: { key: "directory:/other/machine", label: remoteLink.label, repositoryKey: remoteLink.repositoryKey },
+      federation: { ref: buildFederatedThreadRef({ backend: "codex", threadId: "mount", instanceId: "mounted-owner" }), instanceLabel: "Mounted" } }]) };
+  const window = new NavigationWindowQueries({ getNavigationQueryPage: (request) => {
+    reads.push(request);
+    const instanceId = request.federationTarget?.scope === "remote" ? request.federationTarget.instanceId : undefined;
+    return store.readPage({ scopeKey: instanceId ?? "viewer", loadIndex: async () => {
+      const index = await live.read(undefined, { federated: Boolean(instanceId) });
+      return mode === "mounted" && !instanceId ? live.viewer(index, pins, "viewer") : index;
+    }, request });
+  } });
+  try {
+    await live.read();
+    const demand = new Map<string, NavigationQueryRequest>(directories.map(({ key }) => [key, { protocol: 2, consumer: "main-sidebar",
+      inventory: target ? "owner" : "viewer", federationTarget: target, query: { kind: "directory", directoryKey: key } }]));
+    for (let peer = 0; peer < peerCount; peer++) demand.set(`peer-${peer}`, { protocol: 2, consumer: "main-sidebar", inventory: "owner",
+      federationTarget: { scope: "remote", instanceId: `peer-${peer}` }, query: { kind: "directory", directoryKey: changedKey } });
+    if (mode === "filtered") demand.set("filtered", { ...demand.get(directories[1]!.key)!, backend: "codex" });
+    if (mode === "off-page secondary") {
+      demand.set("children", { protocol: 2, consumer: "main-sidebar", inventory: "viewer", pageSize: 1,
+        query: { kind: "children", directoryKey: directories[1]!.key, parent: { backend: "codex", threadId: "1" } } });
+      demand.set("selection", { protocol: 2, consumer: "main-sidebar", inventory: "viewer",
+        query: { kind: "exact", identities: [{ backend: "codex", threadId: "off-page" }] } });
+    }
+    window.setDemand(demand);
+    await window.refresh();
+    expect([...window.getSnapshot().resources.values()].every(({ state }) => state.page)).toBe(true);
+    if (mode === "off-page secondary") {
+      expect(window.getSnapshot().resources.get("children")?.state.page?.entries.map(({ row }) => row.id)).toEqual(["visible"]);
+    }
+    expect(providerReads).toBe(1);
+    const states: NavigationDirectoryGitStatus[] = [
+      { currentBranch: "topic", originRepository: "github.com/fixture/first" },
+      { currentBranch: "main", originRepository: "github.com/fixture/second" },
+      { currentBranch: "main", originRepository: "github.com/fixture/second", branches: ["main", "topic"] },
+    ];
+    for (const [i, gitStatus] of states.entries()) {
+      reads.length = 0;
+      reconciled = undefined;
+      const before = new Map([...window.getSnapshot().resources].map(([id, { state }]) => [id, state.page?.countsRevision]));
+      if (mode === "concurrent row change" && i === 1) threads[1] = { ...threads[1]!, title: "Renamed during reconciliation" };
+      await status.writeDirectoryGitStatusEntry({ directoryKey: changedKey, fetchedAt: i + 1, gitStatus });
+      expect(reads).toEqual([]);
+      for (let turn = 0; turn < 8 && !reconciled; turn++) await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(reconciled).toBeDefined();
+      await reconciled;
+      const selection = window.getSnapshot().resources.get(changedKey)?.state.page?.selectionDirectory;
+      expect(selection?.gitStatus?.currentBranch).toBe(gitStatus.currentBranch);
+      if (mode === "mounted") expect(selection?.counts.total).toBe(i === 0 ? 2 : 1);
+      const changed = [...window.getSnapshot().resources].filter(([id, { state }]) => before.get(id) !== state.page?.countsRevision).map(([id]) => id);
+      const published = i === 2 ? [] : mode === "off-page secondary" ? [changedKey, "children", "selection"]
+        : mode === "concurrent row change" && i === 1 ? [changedKey, directories[1]!.key] : [changedKey];
+      expect(changed).toEqual(published);
+      expect(reads.filter(({ federationTarget }) => federationTarget?.scope === "remote" && federationTarget.instanceId.startsWith("peer-"))).toEqual([]);
+      const expectedReads = mode === "mounted" ? directoryCount : published.length + Number(mode === "filtered");
+      expect(reads).toHaveLength(expectedReads);
+    }
+    reads.length = 0;
+    await status.writeDirectoryGitStatusEntry({ directoryKey: changedKey, fetchedAt: 4, gitStatus: states[2] });
+    expect(reads).toEqual([]);
+    expect(reconciliations).toBe(4);
+    expect(providerReads).toBe(1);
+  } finally { window.dispose(); live.close(); }
+});

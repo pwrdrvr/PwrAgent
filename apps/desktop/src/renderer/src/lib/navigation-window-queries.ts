@@ -12,6 +12,7 @@ import {
 import { navigationQueryPageBudgetBytes } from "@pwragent/shared/navigation-remote-owner";
 import {
   navigationInvalidationMayChangeMembership,
+  NAVIGATION_LIVE_INDEX_RECONCILED_METHOD,
   NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD,
   NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD,
   navigationPullRequestKeysMayMatch,
@@ -20,7 +21,7 @@ import {
   readNavigationDirectoryScope,
   readNavigationSidebarEnrichmentRows,
 } from "@pwragent/shared/navigation-query-events";
-import { NAVIGATION_WINDOW_PROJECT_PROOF_LIMIT, navigationThreadKeyBytes, readDirectoryGitProof, readDirectoryGitRevisions, readNavigationMetadataDependencies, sharedNavigationThreadKeyBytes } from "@pwragent/shared/navigation-metadata-dependencies";
+import { DIRECTORY_GIT_PROOF_MAX_KEY_LENGTH, NAVIGATION_WINDOW_PROJECT_PROOF_LIMIT, navigationThreadKeyBytes, readDirectoryGitProof, readDirectoryGitRevisions, readNavigationMetadataDependencies, sharedNavigationThreadKeyBytes } from "@pwragent/shared/navigation-metadata-dependencies";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { federationTargetKey, type FederationTarget } from "@pwragent/shared/contracts/federation";
 import type {
@@ -189,6 +190,7 @@ type Resource = {
     trigger?: string;
     seen?: { batches: Map<string, number>; count: number; diagnosticGeneration?: number };
   };
+  directoryGitRead?: { notice?: DirectoryGitNotice & { batch: number; trigger?: string } };
   /** A correlated viewer pin publication is waiting for this resource. */
   pinPublicationPending?: boolean;
   refreshAfterPending: boolean;
@@ -230,7 +232,13 @@ type OwnerPageProof = {
   gitBytes: number;
   bytes: number;
 };
+type DirectoryGitNotice = { key: string; revisions: NavigationDirectoryGitRevisions };
 type RetainableState = { state: NavigationPageState; ownerProof?: OwnerPageProof };
+
+function directoryGitChanged(proof: NonNullable<NavigationQueryPage["directoryGitProof"]>, { key, revisions }: DirectoryGitNotice): boolean {
+  const revision = proof.directories.find(([directory]) => directory === key)?.[1];
+  return revision !== undefined && revision !== revisions.repository && revision !== revisions.descriptor;
+}
 type WindowProjectProof = { keys?: readonly string[]; lookup?: PromiseWithResolvers<void> };
 type ReplyDiagnostic = ReturnType<typeof navigationDiagnosticPageShape> & {
   generation: number;
@@ -772,7 +780,7 @@ export class NavigationWindowQueries {
       } else {
         // Replace the lifetime rather than revive a released token or pending read.
         const next: Resource = { ...resource, token: `${this.prefix}:${++this.nextResource}`,
-          released: false, pending: undefined, refreshCompletion: undefined, refreshAfterPending: false,
+          released: false, pending: undefined, refreshCompletion: undefined, refreshAfterPending: false, directoryGitRead: undefined,
           invalidated: false, membershipUncertain: true };
         // Hiding the window ends a restore early. Showing it is a new opening.
         if (!next.resumeExpansion) budget = this.armResume(next, budget);
@@ -805,7 +813,7 @@ export class NavigationWindowQueries {
     const batch = ++this.nextDiagnosticBatch;
     const forceRead = (resource: Resource) => !invalidatedOnly || (includeDirectoryIndex && resource.value.id === "directory-index");
     const owesPinRead = (resource: Resource) => trigger === "action/remote-pin-add" && resource.pinPublicationPending;
-    const selected = resources.filter((resource) => (forceRead(resource) || resource.invalidated || owesPinRead(resource))
+    const selected = resources.filter((resource) => (forceRead(resource) || resource.invalidated || resource.directoryGitRead?.notice || owesPinRead(resource))
       && (!owners || owners.some((owner) => federationTargetsEqual(owner, resource.value.state.request.federationTarget))));
     navigationListingDiagnostics.record({ ...this.diagnostic, phase: "refresh", batch, count: selected.length, invalidatedOnly,
       caller: safeNavigationDiagnosticTrigger(trigger), trigger: safeNavigationDiagnosticTrigger(trigger), cause });
@@ -888,7 +896,7 @@ export class NavigationWindowQueries {
     const batch = ++this.nextDiagnosticBatch;
     const directoryScope = event ? readNavigationDirectoryScope(event.navigationDirectoryScope) : undefined;
     const notification = event?.notification;
-    const params = notification?.params as { sourceMethod?: unknown; threadId?: unknown; worktreePath?: unknown; rowChanges?: unknown;
+    const params = notification?.params as { sourceMethod?: unknown; threadId?: unknown; worktreePath?: unknown; directoryKey?: unknown; rowChanges?: unknown;
       sidebarEnrichmentRows?: unknown } | undefined;
     const method = notification?.method === "navigation/invalidated" ? params?.sourceMethod : notification?.method;
     const enrichmentRows = method === NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD
@@ -901,17 +909,36 @@ export class NavigationWindowQueries {
     const workingState = method === "navigation/threadGitWorkingState/updated";
     const activityIndex = !id && (method === "turn/started" || method === "navigation/thread/seen")
       ? activityDirectoryIndex(this.resources.get("directory-index")?.value.state, this.activityDirectoryKeys) : undefined;
+    const reconciledBackend = notification?.method === "navigation/invalidated" && method === NAVIGATION_LIVE_INDEX_RECONCILED_METHOD
+      ? notification.params.directoryGitBackend : undefined;
     const gitRevisions = notification?.method === "navigation/directoryGitStatus/updated"
-      || (notification?.method === "navigation/invalidated" && notification.params?.sourceMethod === "navigation/directoryGitStatus/updated")
+      || (notification?.method === "navigation/invalidated" && (method === "navigation/directoryGitStatus/updated" || reconciledBackend !== undefined))
       ? readDirectoryGitRevisions(notification.params?.directoryGitRevisions) : undefined;
+    const directoryGit = gitRevisions && typeof params?.directoryKey === "string" && params.directoryKey
+      && params.directoryKey.length <= DIRECTORY_GIT_PROOF_MAX_KEY_LENGTH
+      ? { key: params.directoryKey, revisions: gitRevisions } : undefined;
     for (const resource of this.resources.values()) {
       if (id && resource.value.id !== id) continue;
-      if (owners && !owners.some((owner) => federationTargetsEqual(owner, resource.value.state.request.federationTarget))) continue;
+      const request = resource.value.state.request;
+      if (owners && !owners.some((owner) => federationTargetsEqual(owner, request.federationTarget))) continue;
+      // Project keys can differ between the full inventory and a provider filter.
+      const git = reconciledBackend === undefined || reconciledBackend === (request.backend ?? "all") ? directoryGit : undefined;
       const affected = enrichment ? this.sidebarEnrichmentAffectsResource(resource, enrichment, enrichmentOwner)
-        : event ? this.eventAffectsResource(resource, event, directoryScope, gitRevisions, activityIndex) : true;
+        : event ? this.eventAffectsResource(resource, event, directoryScope, git, activityIndex) : true;
       if (!affected) continue;
       if (correlatedPinPublication) resource.pinPublicationPending = true;
       count++;
+      if (git && event && resource.directoryGitRead && !resource.invalidated
+        && federationTargetsEqual(request.federationTarget, event.federationTarget)) {
+        const { notice } = resource.directoryGitRead;
+        if (!notice || (notice.key === git.key && notice.revisions.repository === git.revisions.repository
+          && notice.revisions.descriptor === git.revisions.descriptor)) {
+          // Only the returning generation can establish its dependencies.
+          // Keep one observation. A different write uses the ordinary fence.
+          resource.directoryGitRead.notice ??= { ...git, batch, trigger: navigationDiagnosticTrigger(event) };
+          continue;
+        }
+      }
       if (workingState) {
         // A queued read already includes this observation. A discarded read
         // already owes a replacement, regardless of later Git notifications.
@@ -1006,6 +1033,10 @@ export class NavigationWindowQueries {
   }
 
   private fenceBaseline(resource: Resource): void {
+    if (resource.directoryGitRead?.notice) {
+      resource.diagnosticInvalidations = (resource.diagnosticInvalidations ?? 0) + 1;
+    }
+    resource.directoryGitRead = undefined;
     const read = resource.membershipRead;
     if (read?.seen) {
       // The replacement consumes these notices even when a different event
@@ -1020,6 +1051,21 @@ export class NavigationWindowQueries {
     if (resource.pending) resource.refreshAfterPending = true;
     const { state } = resource.value;
     resource.value = { ...resource.value, state: { ...state, stale: true, pendingSequence: state.pendingSequence + 1 } };
+  }
+
+  private needsDirectoryGitReplacement(resource: Resource, candidate?: RetainableState): boolean {
+    const notice = resource.directoryGitRead?.notice;
+    resource.directoryGitRead = undefined;
+    if (!notice || resource.invalidated) return false;
+    const page = candidate?.state.page;
+    const proof = page?.coverage.state === "complete" ? candidate?.ownerProof?.directoryGitProof ?? this.ownerPageProofs.get(page)?.directoryGitProof : undefined;
+    if (proof && !directoryGitChanged(proof, notice)) return false;
+    resource.diagnosticBatch = notice.batch;
+    resource.diagnosticCause = "metadata";
+    resource.diagnosticTrigger = notice.trigger;
+    resource.diagnosticInvalidations = (resource.diagnosticInvalidations ?? 0) + 1;
+    this.fenceBaseline(resource);
+    return true;
   }
 
   private deferSeenDuringMembershipRead(resource: Resource, event: AgentEvent, threadId: string, batch: number): boolean {
@@ -1193,7 +1239,7 @@ export class NavigationWindowQueries {
   }
 
   private eventAffectsResource(resource: Resource, event: AgentEvent, directoryScope?: readonly string[],
-    gitRevisions?: NavigationDirectoryGitRevisions, activityIndex?: ActivityDirectoryIndex): boolean | NavigationSeenReason {
+    directoryGit?: DirectoryGitNotice, activityIndex?: ActivityDirectoryIndex): boolean | NavigationSeenReason {
     const request = resource.value.state.request;
     const params = event.notification.params as { sourceMethod?: unknown; threadId?: unknown; worktreePath?: unknown; directoryKey?: unknown; instanceId?: string;
       rowChanges?: Array<{ backend: AgentEvent["backend"]; threadId: string; ownerInstanceId: string }> };
@@ -1226,7 +1272,8 @@ export class NavigationWindowQueries {
       // A pinned row's directory identity comes from the published pin
       // summary. A peer's Git notice refreshes its direct pages; a subsequent
       // local pin-summary publication refreshes this delegated projection.
-      if (!resolvesPeer && gitRevisions && !resource.pending && !resource.value.state.stale) return false;
+      if (!resolvesPeer && directoryGit && method === "navigation/directoryGitStatus/updated"
+        && !resource.pending && !resource.value.state.stale) return false;
     }
     const childRows = request.query.kind === "children" && page ? this.ownerPageProofs.get(page)?.childRowDependencies : undefined;
     const completeChildSet = Boolean((page?.complete && (page.rangeStart ?? 0) === 0) || childRows);
@@ -1251,14 +1298,10 @@ export class NavigationWindowQueries {
       // cannot rule out a status change that makes that attachment visible.
       return true;
     }
-    if (gitRevisions && typeof params?.directoryKey === "string" && params.directoryKey
-      && federationTargetsEqual(request.federationTarget, event.federationTarget)
+    if (directoryGit && federationTargetsEqual(request.federationTarget, event.federationTarget)
       && !resource.membershipUncertain && !resource.pending && !resource.value.state.stale && page?.coverage.state === "complete") {
       const proof = this.ownerPageProofs.get(page)?.directoryGitProof;
-      if (proof) {
-        const revision = proof.directories.find(([key]) => key === params.directoryKey)?.[1];
-        return revision !== undefined && revision !== gitRevisions.repository && revision !== gitRevisions.descriptor;
-      }
+      if (proof) return directoryGitChanged(proof, directoryGit);
     }
     const trayCoveredByIndex = indexCoversTrayActivity(activityIndex, request, page, Boolean(childRows));
     const scopedActivity = method === "turn/started" && directoryScope !== undefined && request.query.kind === "children"
@@ -1737,6 +1780,9 @@ export class NavigationWindowQueries {
         if (started.request.consumer === "main-sidebar" && resource.membershipUncertain) {
           resource.membershipRead = { paths: new Set() };
         }
+        if (started.request.consumer === "main-sidebar" && !anchor && !explicitLoadMore && !fromStart && !resuming) {
+          resource.directoryGitRead = {};
+        }
         const diagnostic = { ...this.diagnostic, origin: navigationDiagnosticOrigin(), logical: ++this.nextLogical, attempt: 0,
           cause: continuation ? "continuation" as const : explicitAnchor || fromStart ? "rebaseline" as const : resource.diagnosticCause ?? reason ?? "refresh",
           invalidations: resource.diagnosticInvalidations ?? 0, trigger: resource.diagnosticTrigger, caller: resource.diagnosticCaller };
@@ -1835,7 +1881,7 @@ export class NavigationWindowQueries {
                 || navigationPagePredates(page, previous))) {
               // A discarded reply cannot settle metadata notices received
               // during its read. Carry their replacement across the fence.
-              if (!this.needsSeenReplacement(resource)) this.needsWorkingStateReplacement(resource);
+              if (!this.needsDirectoryGitReplacement(resource) && !this.needsSeenReplacement(resource)) this.needsWorkingStateReplacement(resource);
               resource.membershipUncertain = true;
               resource.value = { ...resource.value, state: { ...resource.value.state, stale: true } };
               throw READ_OVERTAKEN;
@@ -2035,6 +2081,7 @@ export class NavigationWindowQueries {
           }
         }
         assertRetained(next.state);
+        if (this.needsDirectoryGitReplacement(resource, next)) return;
         // A complete-baseline acknowledgment reuses the previous page.
         // Only a response with fresh dependency proof can exclude this notice.
         if (this.needsSeenReplacement(resource, page.unchanged ? undefined : next)) return;
@@ -2104,11 +2151,13 @@ export class NavigationWindowQueries {
           resource.expandedRows = previousExpandedRows;
         }
         // An overtaken cursor cannot establish a new rebaseline requirement.
-        if (this.isCurrent(resource) && !this.needsSeenReplacement(resource) && !this.needsWorkingStateReplacement(resource)) resource.value = { ...resource.value,
+        if (this.isCurrent(resource) && !this.needsDirectoryGitReplacement(resource)
+          && !this.needsSeenReplacement(resource) && !this.needsWorkingStateReplacement(resource)) resource.value = { ...resource.value,
           state: failNavigationPageRead(resource.value.state, started.pendingSequence, error) };
       } finally {
         discardReply();
         resource.membershipRead = undefined;
+        resource.directoryGitRead = undefined;
         // An invalidation can discard the opening page before it is accepted.
         // Its coalesced replacement still owes the saved depth. Carry the same
         // budget into that read; a fenced response has not finished restoring.
