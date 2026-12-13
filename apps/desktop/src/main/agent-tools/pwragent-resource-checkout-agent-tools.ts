@@ -14,8 +14,13 @@ export type CheckoutToolMode = "enabled" | "cleanup" | "hidden";
 
 type CheckoutHandoff = Extract<ResourceCheckoutActionRequest, { kind: "delegate_execution" }>;
 type SendHandoff = (context: AgentToolCallContext, executor: CheckoutHandoff["executor"], prompt: string, bind: () => Promise<void>) => Promise<unknown>;
-/** The thread cancelled or released its own checkout on this resource. */
-type OwnCheckoutEnded = (context: AgentToolCallContext, resourceId: string) => Promise<void>;
+/** How the tools see this thread's checkout continuations. */
+export type CheckoutContinuationHooks = {
+  /** The thread cancelled or released its own checkout on this resource. */
+  ended?: (context: AgentToolCallContext, resourceId: string) => Promise<void>;
+  /** Whether a continuation will wake this thread when this request is granted. */
+  registered?: (context: AgentToolCallContext, resourceId: string, requestKey: string) => boolean;
+};
 
 /** Frozen upper bound for native catalogs created before checkout names were recorded. */
 export const LEGACY_RESOURCE_CHECKOUT_TOOL_NAMES = [
@@ -55,8 +60,8 @@ const descriptions: Record<CheckoutToolName, string> = {
     + " Returns releaseAction ready to pass to resource_checkout_action in a try/finally block immediately after the command finishes. Cancels the request (or releases a racing grant) when aborted or past an explicit waitTimeoutMs.",
   resource_checkout_action: "Request a checkout (kind=request, resourceId, purpose, expectedDurationMs, units), cancel a queued request (kind=cancel_request, resourceId, queueEntryId), extend or release a grant (kind=extend or release, resourceId, allocationId, generation), or submit a definition draft (kind=register_definition, draft with displayName, canonicalKey, kindLabel, allocationScope, sharing and optional instructionsSource). Always pass explicit units on counted resources. "
     + machineCpuCheckoutGuidance
-    + " Wait for the grant before launching a reserved job and release it when the job exits. In Code Mode or scripts, prefer resource_checkout_acquire with try/finally releaseAction. Definition drafts require operator policy and stay unpublished. Use resource_checkout_publish for saved operator definitions. Include idempotencyKey and reuse it after an unknown result. Set expectedDurationMs to the job's real length: a grant ends at it, and on a backfill resource a short honest estimate lets a request start ahead of a larger one. While this thread holds part of a resource, a request for more is refused unless it can start at once; release first, then request the total. A queued request is granted by the resource's queue order (fifo or backfill, shown by resource_checkout_discover): call resource_checkout_wait with its resourceId, idempotencyKey and a continuation, then end the turn. PwrAgent starts a turn when it is granted. Never sleep, loop, or poll status for a grant.",
-  resource_checkout_wait: "Wait for a queued request to be granted. Use the same resourceId and idempotencyKey. Pass continuation, saying what this thread does once granted, and end the turn: it returns at once, and PwrAgent starts a turn on this thread when the grant arrives. This is the way to wait for a queue outside Code Mode. A queued request keeps its place until granted however long that takes: never cancel it to request again or wait in timed rounds. Without continuation it blocks event-driven for at most timeoutMs (45 seconds), once per request, only for a grant expected within that time. A request still queued after it stays queued. Then register a continuation; never sleep, loop, or poll status. Automatic continuation requires a hold of at least five seconds.",
+    + " Wait for the grant before launching a reserved job and release it when the job exits. In Code Mode or scripts, prefer resource_checkout_acquire with try/finally releaseAction. Definition drafts require operator policy and stay unpublished. Use resource_checkout_publish for saved operator definitions. Include idempotencyKey and reuse it after an unknown result. Set expectedDurationMs to the job's real length: a grant ends at it, and on a backfill resource a short honest estimate lets a request start ahead of a larger one. While this thread holds part of a resource, a request for more is refused unless it can start at once; release first, then request the total. A queued request is granted by the resource's queue order (fifo or backfill, shown by resource_checkout_discover): call resource_checkout_wait with its resourceId, idempotencyKey and a continuation, then continue other work or end the turn. PwrAgent starts a turn or steers the running one when it is granted. Never sleep, loop, or poll status for a grant.",
+  resource_checkout_wait: "Wait for a queued request to be granted. Use the same resourceId and idempotencyKey. Pass continuation, saying what this thread does once granted, then continue other work or end the turn: it returns at once, and PwrAgent starts a turn on this thread, or steers the running one, when the grant arrives. This is the way to wait for a queue outside Code Mode. A queued request keeps its place until granted however long that takes: never cancel it to request again or wait in timed rounds. Without continuation it blocks event-driven for at most timeoutMs (45 seconds), once per request, only for a grant expected within that time. A request still queued after it stays queued. Then register a continuation; never sleep, loop, or poll status. Automatic continuation requires a hold of at least five seconds.",
   resource_checkout_status: "Read the authority's durable receipt and the latest checkout or queue status for a prior action from this thread. Use the same resourceId and idempotencyKey as the original request. Read it once, for example to verify a grant before use. Do not call it repeatedly to wait for a grant; use resource_checkout_wait with a continuation.",
 };
 
@@ -266,8 +271,11 @@ async function acquireCheckout(
 
 /** What a thread does next when its request is still queued. */
 export function queuedCheckoutNextStep(resourceId: string, idempotencyKey: string): string {
-  return `Queued. Call resource_checkout_wait with resourceId ${JSON.stringify(resourceId)}, idempotencyKey ${JSON.stringify(idempotencyKey)} and a continuation describing the work to do once granted, then end the turn. PwrAgent starts a turn when the grant arrives. Do not sleep, loop, or poll resource_checkout_status.`;
+  return `Queued. Call resource_checkout_wait with resourceId ${JSON.stringify(resourceId)}, idempotencyKey ${JSON.stringify(idempotencyKey)} and a continuation describing the work to do once granted, then continue other work or end the turn. PwrAgent starts a turn or steers this one when the grant arrives. Do not sleep, loop, or poll resource_checkout_status.`;
 }
+
+/** A request whose continuation is registered answers checks with this. */
+export const REGISTERED_CONTINUATION_NEXT_STEP = "A continuation is registered for async notification via turn start or steer. Do not poll for this resource to be ready.";
 
 /** A second bounded wait for the same request returns at once with this. */
 export function repeatedWaitNextStep(resourceId: string, idempotencyKey: string): string {
@@ -351,9 +359,9 @@ export function createResourceCheckoutToolHandler(
   service: DesktopResourceCheckoutService,
   registerContinuation?: (context: AgentToolCallContext, resourceId: string, key: string, continuation: string) => Promise<unknown>,
   sendHandoff?: SendHandoff,
-  ownCheckoutEnded?: OwnCheckoutEnded,
+  continuations: CheckoutContinuationHooks = {},
 ): CheckoutToolHandler {
-  const handle = createCheckoutOperationHandler(service, registerContinuation, sendHandoff, ownCheckoutEnded);
+  const handle = createCheckoutOperationHandler(service, registerContinuation, sendHandoff, continuations);
   return async (op, args, context) => {
     const result = await handle(op, args, context);
     if (!REPORTING_TOOLS.has(op) || !result || typeof result !== "object" || Array.isArray(result)
@@ -377,8 +385,9 @@ function createCheckoutOperationHandler(
   service: DesktopResourceCheckoutService,
   registerContinuation?: (context: AgentToolCallContext, resourceId: string, key: string, continuation: string) => Promise<unknown>,
   sendHandoff?: SendHandoff,
-  ownCheckoutEnded?: OwnCheckoutEnded,
+  continuations: CheckoutContinuationHooks = {},
 ): CheckoutToolHandler {
+  const ownCheckoutEnded = continuations.ended;
   // Requests that already had their one bounded wait. Agents waited in 45s
   // rounds, a turn each, instead of registering a continuation.
   const boundedWaits = new Set<string>();
@@ -423,7 +432,15 @@ function createCheckoutOperationHandler(
       const resourceId = text(args.resourceId, "resource ID");
       const key = text(args.idempotencyKey, "idempotency key");
       const read = async () => (await service.status(actor, resourceId, key)) ?? null;
-      if (op === "resource_checkout_status") return withQueuedNextStep(await read(), resourceId, key);
+      // A request with a registered continuation needs no further checks:
+      // its grant arrives as a turn start or steer.
+      const registered = () => continuations.registered?.(context, resourceId, key) === true;
+      if (op === "resource_checkout_status") {
+        const status = await read();
+        return status?.state === "queued" && registered()
+          ? { ...status, next: REGISTERED_CONTINUATION_NEXT_STEP }
+          : withQueuedNextStep(status, resourceId, key);
+      }
       if (args.continuation !== undefined) {
         if (!registerContinuation) throw new Error("Checkout continuations are unavailable.");
         // A continuation replaces the bounded wait, so a timeoutMs sent with it is moot.
@@ -439,6 +456,10 @@ function createCheckoutOperationHandler(
         return await registerContinuation(context, resourceId, key, continuation);
       }
       const timeout = args.timeoutMs === undefined ? 30_000 : positiveInt(args.timeoutMs, "wait timeout", 45_000);
+      if (registered()) {
+        const status = await read();
+        return status?.state === "queued" ? { ...status, next: REGISTERED_CONTINUATION_NEXT_STEP } : status;
+      }
       const waitKey = JSON.stringify([actor.key, resourceId, key]);
       if (boundedWaits.has(waitKey)) {
         const status = await read();

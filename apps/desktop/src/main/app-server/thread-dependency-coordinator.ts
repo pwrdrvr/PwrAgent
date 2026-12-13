@@ -929,6 +929,15 @@ export class ThreadDependencyCoordinator {
     });
   }
 
+  /** Whether a live continuation will wake this thread when this request is granted. */
+  hasResourceCheckoutContinuation(target: Pick<ThreadDependency, "backend" | "threadId">, resourceId: string, requestKey: string): boolean {
+    return this.options.store.list(target.backend, target.threadId).some((item) => {
+      const checkout = item.conditions[0]?.resourceCheckout;
+      return (item.status === "waiting" || item.status === "ready" || item.status === "dispatching")
+        && checkout?.resourceId === resourceId && checkout.requestKey === requestKey;
+    });
+  }
+
   /**
    * The thread cancelled or released its own request on this resource. A
    * continuation for a request that has ended now has no grant to wake for:

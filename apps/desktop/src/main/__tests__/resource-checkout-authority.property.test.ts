@@ -1317,7 +1317,7 @@ describe("resource_checkout_acquire (blocking Code Mode checkout)", () => {
   it("reports a thread's own accepted cancel or release, and nothing else, so its continuation can be withdrawn", async () => {
     const { service, close } = openRealService(8);
     const ended = vi.fn(async () => {});
-    const handle = createResourceCheckoutToolHandler(service, undefined, undefined, ended);
+    const handle = createResourceCheckoutToolHandler(service, undefined, undefined, { ended });
     const resourceId = service.localMachineResourceId();
     try {
       const held = await handle("resource_checkout_acquire", { ...acquireArgs, units: 8 }, holder) as { releaseAction: unknown };

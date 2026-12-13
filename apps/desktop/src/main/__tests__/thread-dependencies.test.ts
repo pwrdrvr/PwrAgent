@@ -1448,6 +1448,9 @@ describe("resource checkout continuations", () => {
     await register(owner);
     await owner.checkResourceCheckouts();
     expect(queue.getQueuedEntries(registration)).toHaveLength(1);
+    const { resourceId, requestKey } = checkout.resourceCheckout!;
+    expect(owner.hasResourceCheckoutContinuation(registration, resourceId, requestKey)).toBe(true);
+    expect(owner.hasResourceCheckoutContinuation(registration, resourceId, "another-request")).toBe(false);
 
     if (ending !== "still granted") observation = "ended";
     if (ending === "own ending") await owner.withdrawEndedResourceCheckouts(registration, checkout.resourceCheckout!.resourceId);
@@ -1458,6 +1461,7 @@ describe("resource checkout continuations", () => {
     const [item] = store.list("codex", "dependencies");
     if (ending === "own ending") {
       expect({ prompts, status: item?.status }).toEqual({ prompts: [], status: "cancelled" });
+      expect(owner.hasResourceCheckoutContinuation(registration, resourceId, requestKey)).toBe(false);
     } else {
       expect(prompts).toHaveLength(1);
       expect(prompts[0]).toContain(ending === "expiry" ? "Do not bypass the dependency" : registration.continuation);

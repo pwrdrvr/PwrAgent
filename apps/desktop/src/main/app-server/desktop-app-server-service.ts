@@ -15278,6 +15278,14 @@ class DesktopAppServerService {
     await this.getThreadDependencyCoordinator().withdrawEndedResourceCheckouts(target, resourceId);
   }
 
+  hasResourceCheckoutContinuation(
+    target: { backend: AppServerBackendKind; threadId: string },
+    resourceId: string,
+    requestKey: string,
+  ): boolean {
+    return this.getThreadDependencyCoordinator().hasResourceCheckoutContinuation(target, resourceId, requestKey);
+  }
+
   async registerResourceCheckoutContinuation(
     context: { backend: AppServerBackendKind; threadId: string; turnId?: string },
     resourceId: string,
