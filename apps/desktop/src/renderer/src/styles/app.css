@@ -10776,6 +10776,11 @@ button.stack-display__thread,
   color: var(--status-suspended);
 }
 
+/* Loading: the dashed ring in the unknown gray a PR chip's dot uses. */
+.pr-chip--issue-unknown .pr-chip__mark {
+  color: var(--status-suspended);
+}
+
 .pr-chip--issue-open .pr-chip__mark,
 .pr-status-card .pr-status-card__mark--issue-open {
   color: var(--status-ok);
