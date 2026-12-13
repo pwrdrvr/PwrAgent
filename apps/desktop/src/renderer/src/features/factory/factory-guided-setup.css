@@ -2280,8 +2280,9 @@
 }
 
 @media (max-width: 480px) {
-  /* Below 480px the titlebar holds Brand + Autopilot pill cleanly; Setup stays in the rail checklist/strip. */
-  .factory-setup-pill {
+  /* Linux has a dedicated Factory controls row at this width. On the
+     other platforms Setup is available in the rail checklist/strip. */
+  :root:not([data-platform="linux"]) .factory-setup-pill {
     display: none;
   }
 
