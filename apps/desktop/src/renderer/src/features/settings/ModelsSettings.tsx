@@ -1406,7 +1406,6 @@ export function ModelsSettings(props: {
       />
 
       <ProfileDecisionsSettings desktopApi={props.desktopApi} />
-
     </SettingsSectionStack>
   );
 }
@@ -1882,7 +1881,9 @@ function ProviderModelDefaultsSettings(props: {
           );
         })}
         {providers.length === 0 ? (
-          <p className="settings-empty">No provider has reported a model catalog yet.</p>
+          <p className="settings-empty">
+            No provider has reported a model catalog yet. Refresh all providers in the Providers list to read them.
+          </p>
         ) : null}
         {status ? <p className="settings-empty">{status}</p> : null}
       </div>

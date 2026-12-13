@@ -872,7 +872,7 @@ describe("SettingsScreen", () => {
     expect(screen.getByText("1 discovered model")).toBeInTheDocument();
     expect(modelSettingsOptionNames("Model", "OpenAI default model")).toContain("GPT-5.6-Sol");
     fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
-    expect(screen.queryByText("No provider has reported a model catalog yet."))
+    expect(screen.queryByText(/^No provider has reported a model catalog yet\./))
       .not.toBeInTheDocument();
     await waitFor(() => {
       expect(listBackends).toHaveBeenCalledWith({
