@@ -3934,6 +3934,12 @@ export type SetTranscriptPullRequestsRequest = {
 
 export type TranscriptPullRequestStatuses = {
   statuses: { pr: PrSummary; fetchedAt: number }[];
+  /**
+   * Status keys of subscribed PR links whose number the forge says is not a
+   * pull request (on GitHub, an issue or a stack). The chip resolves them as
+   * forge references instead, and nothing polls them as PRs again.
+   */
+  notPullRequests?: string[];
 };
 
 export type RefreshThreadPullRequestsRequest = {

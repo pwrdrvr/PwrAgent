@@ -77,9 +77,11 @@ import { useModalDialog } from "../../lib/useModalDialog";
 import { useFilePreviewRead } from "./useFilePreviewRead";
 import { SkillChip } from "../composer/SkillChip";
 import {
+  ForgeReferenceLinkChip,
   PullRequestLinkChip,
   PullRequestNumberLinkChip,
 } from "../pr-status/PullRequestLinkChip";
+import { parseForgeReferenceUrl } from "@pwragent/shared/contracts/forge-references";
 import { ThreadChip } from "./ThreadChip";
 import { useRegisterPlacedImage } from "./placed-image-store";
 import { TranscriptImage } from "./TranscriptImage";
@@ -724,6 +726,27 @@ function MarkdownExternalAnchor(anchorProps: MarkdownAnchorProps & { href: strin
   const pullRequest = resolvePullRequestHref(href, pullRequestLinks);
   if (pullRequest) {
     return <PullRequestLinkChip pr={pullRequest} />;
+  }
+
+  // github.com issues and stacks, gitlab.com issues. PR paths matched above.
+  const forgeReference = parseForgeReferenceUrl(href);
+  if (forgeReference && forgeReference.pathKind !== "pull_request") {
+    return (
+      <ForgeReferenceLinkChip reference={forgeReference}>
+        <a
+          className="transcript-message__link"
+          href={href}
+          onClick={(event) => {
+            openLocalFileLink(event, href, label);
+          }}
+          rel="noopener noreferrer"
+          target="_blank"
+          title={href}
+        >
+          {linkedChildren}
+        </a>
+      </ForgeReferenceLinkChip>
+    );
   }
 
   if (linkedImage && openImage) {

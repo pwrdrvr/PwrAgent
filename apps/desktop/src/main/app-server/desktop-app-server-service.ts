@@ -192,7 +192,17 @@ import {
 import { createInventoryRemoteConfigReader } from "../pr-status/git-remote-inventory";
 import { prGitSubprocessCaller, type StackCheckoutSource } from "../diagnostics/git-subprocess-diagnostics";
 import { getDesktopStackReader, StackReadObservation, stackMemberships, type StackReader, type StackThreadActivity } from "../stacks/stack-reader";
-import { GithubForgeStackDiscovery, githubForgeStackRepository, type GithubForgeStack } from "../stacks/github-forge-stacks";
+import {
+  GithubForgeStackDiscovery,
+  githubForgeStackRepository,
+  parseGithubForgeStack,
+  recordGithubForgeStack,
+  type GithubForgeStack,
+} from "../stacks/github-forge-stacks";
+import type {
+  SetTranscriptForgeReferencesRequest,
+  TranscriptForgeReferenceStatuses,
+} from "@pwragent/shared/contracts/forge-references";
 import { StackOperationsService } from "../stacks/stack-operations-service";
 import { StackOperationError } from "@pwragent/owner-core/stacks/stack-coordinator";
 import { PrStatusRegistry, type PrStatusRegistryEntry } from "../pr-status/pr-status-registry";
@@ -421,6 +431,7 @@ import {
   type SetPullRequestPollingFocusRequest,
   type SetTranscriptPullRequestsRequest,
   type TranscriptPullRequestStatuses,
+  buildPullRequestStatusKey,
   type RefreshThreadPullRequestsResponse,
   type MarkThreadSeenRequest,
   type MarkThreadSeenResponse,
@@ -700,6 +711,8 @@ import type { BranchRef } from "../pr-status/github-graphql-client";
 import { primaryCheckoutKey, readStoredPrimaryThreadRepository, resolvePrimaryThreadRepoKey, resolvePullRequestDirectoryPath } from "../pr-status/primary-thread-repository";
 import { PrPollingScheduler } from "../pr-status/pr-polling-scheduler";
 import { TranscriptPrSubscriptions } from "../pr-status/transcript-pr-subscriptions";
+import { TranscriptForgeReferences } from "../pr-status/transcript-forge-references";
+import { createForgeReferenceFetchers } from "../pr-status/forge-reference-fetchers";
 import { PrThreadIndex } from "../pr-status/pr-thread-index";
 import type { PrPollTarget } from "../pr-status/pr-polling-scheduler";
 import { PrPollingFocusTracker } from "../pr-status/pr-polling-focus";
@@ -1654,6 +1667,26 @@ class DesktopAppServerService {
   private readonly githubForgeStackDiscovery = new GithubForgeStackDiscovery({
     read: async (repository, path) => await this.getForgeCiClient().requestGithub(repository, { path }),
     learned: (stack) => this.publishGithubForgeStackLearned(stack),
+  });
+  /** Issue and stack chips' status; PR links stay with `transcriptPrSubscriptions`. */
+  private readonly transcriptForgeReferences = new TranscriptForgeReferences({
+    fetchers: createForgeReferenceFetchers({
+      requestGithub: async (repository, request) => await this.getForgeCiClient().requestGithub(repository, request),
+      readGitlab: async (repository, endpoint) => await this.getForgeCiClient().readGitlab(repository, endpoint),
+      isAllowed: (identity) => getForgeHostRegistry().isTranscriptHostAllowed(identity.forge, identity.host),
+      onGithubStack: (identity, raw) => {
+        const stack = parseGithubForgeStack(identity, identity.number, raw);
+        if (!stack) return;
+        recordGithubForgeStack(stack);
+        this.publishGithubForgeStackLearned(stack);
+      },
+    }),
+    // A number learned to be an issue or a stack leaves the PR poll at once.
+    onKindsLearned: (identities) => {
+      this.transcriptPrSubscriptions.applyKnownKinds(identities.map((identity) => buildPullRequestStatusKey({
+        provider: identity.host, org: identity.owner, repo: identity.repo, number: identity.number,
+      })));
+    },
   });
   private readonly prActivity = new PrActivityJournal();
   /** Repository renames the forge has answered with. See its class. */
@@ -11127,6 +11160,16 @@ class DesktopAppServerService {
 
   clearTranscriptPullRequestsForSender(senderKey: number): void {
     this.transcriptPrSubscriptions.clearSender(senderKey);
+    this.transcriptForgeReferences.clearSender(senderKey);
+  }
+
+  setTranscriptForgeReferences(
+    request: SetTranscriptForgeReferencesRequest,
+    senderKey: number,
+    publish: (statuses: TranscriptForgeReferenceStatuses) => void,
+  ): TranscriptForgeReferenceStatuses {
+    if (this.prPollingShuttingDown) return { statuses: [] };
+    return this.transcriptForgeReferences.set(senderKey, request, publish);
   }
 
   async probePullRequestPollingAfterReconnect(): Promise<void> {
@@ -11535,7 +11578,12 @@ class DesktopAppServerService {
         getOwnerHostServices().ui.isWindowVisible(),
       // GitLab takes this token when its first request actually starts.
       onPollUnavailable: (targets, failed) => {
-        for (const target of targets) this.prActivity.record({
+        // A transcript link whose number GitHub says is an issue or a stack
+        // is not an unavailable provider; it leaves the poll here.
+        const notPullRequests = failed
+          ? new Set<string>()
+          : this.transcriptPrSubscriptions.applyKnownKinds(targets.map((target) => target.prKey));
+        for (const target of targets) if (!notPullRequests.has(target.prKey)) this.prActivity.record({
           category: "check", source: "background poll", threadKeys: target.threadKeys, prKeys: [target.prKey],
           tone: failed ? "error" : "warning",
           message: failed ? "PR check failed; retry on next poll" : "No fresh status returned; provider may be unavailable or cooling down",
@@ -14709,6 +14757,7 @@ class DesktopAppServerService {
     this.githubSamlBlockedRepositories.clear();
     this.prPollingFocus.clear();
     this.transcriptPrSubscriptions.clear();
+    this.transcriptForgeReferences.clear();
     this.prPollBackendByKey.clear();
     this.prStatusTransitionListeners.clear();
     this.factoryContinuationCoordinator = undefined;

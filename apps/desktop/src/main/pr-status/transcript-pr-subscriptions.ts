@@ -5,6 +5,7 @@ import {
   type TranscriptPullRequestStatuses,
 } from "@pwragent/shared/contracts/navigation";
 import { getForgeHostRegistry } from "./forge-host-registry";
+import { getForgeNumberKinds, isKnownNonPullRequest, type ForgeNumberKinds } from "./forge-number-kinds";
 import { parseForgePrRefFromUrl } from "./forge-pr-ref";
 import type { PrPollTarget } from "./pr-polling-scheduler";
 import { getMainLogger } from "../log";
@@ -18,6 +19,8 @@ type CachedPr = {
   subscribers: Map<number, boolean>;
   visibleCount: number;
   eviction?: ReturnType<typeof setTimeout>;
+  /** The forge says this number is an issue or a stack: never polled as a PR. */
+  notPullRequest?: boolean;
 };
 
 /** Main-process, memory-only cache. Windows own interest, never PR attachments. */
@@ -33,7 +36,10 @@ export class TranscriptPrSubscriptions {
   private refreshing = false;
   private refresh: (() => Promise<void>) | undefined;
 
-  constructor(private readonly onInactive?: (prKey: string) => void) {}
+  constructor(
+    private readonly onInactive?: (prKey: string) => void,
+    private readonly kinds: () => ForgeNumberKinds = getForgeNumberKinds,
+  ) {}
 
   get hasSubscribers(): boolean {
     return this.active.size > 0;
@@ -49,6 +55,7 @@ export class TranscriptPrSubscriptions {
     owner.publish = publish;
     this.senders.set(sender, owner);
     const statuses: TranscriptPullRequestStatuses["statuses"] = [];
+    const notPullRequests: string[] = [];
     for (const url of request.removedUrls) {
       const pr = parseTranscriptPullRequest(url);
       if (pr) this.release(sender, buildPullRequestStatusKey(pr));
@@ -69,11 +76,57 @@ export class TranscriptPrSubscriptions {
       cached.subscribers.set(sender, subscription.visible);
       owner.keys.add(key);
       this.active.set(key, cached);
+      if (this.learnNotPullRequest(cached)) {
+        notPullRequests.push(key);
+        continue;
+      }
       this.pendingKeys.add(key);
       if (cached.fetchedAt) statuses.push({ pr: cached.pr, fetchedAt: cached.fetchedAt });
     }
     if (!owner.keys.size) this.senders.delete(sender);
-    return { statuses };
+    return notPullRequests.length ? { statuses, notPullRequests } : { statuses };
+  }
+
+  /**
+   * Re-read the learned kinds of these subscribed PRs (all of them by
+   * default). Each one now known to be an issue or a stack leaves polling, and
+   * its windows are told once. Returns the keys that changed.
+   */
+  applyKnownKinds(prKeys?: Iterable<string>): Set<string> {
+    const changed = new Set<string>();
+    for (const key of prKeys ?? this.active.keys()) {
+      const cached = this.active.get(key);
+      if (!cached || cached.notPullRequest || !this.learnNotPullRequest(cached)) continue;
+      changed.add(key);
+    }
+    if (!changed.size) return changed;
+    this.markHandled([...changed]);
+    const updates = new Map<number, string[]>();
+    for (const key of changed) {
+      for (const sender of this.active.get(key)!.subscribers.keys()) {
+        const keys = updates.get(sender) ?? [];
+        keys.push(key);
+        updates.set(sender, keys);
+      }
+    }
+    for (const [sender, keys] of updates) this.senders.get(sender)?.publish({ statuses: [], notPullRequests: keys });
+    return changed;
+  }
+
+  /** Whether a subscribed PR link is known to name an issue or a stack. */
+  isNotPullRequest(prKey: string): boolean {
+    return this.cache.get(prKey)?.notPullRequest === true;
+  }
+
+  private learnNotPullRequest(cached: CachedPr): boolean {
+    if (cached.notPullRequest) return true;
+    if (cached.fetchedAt > 0) return false;
+    const host = cached.pr.provider.toLowerCase();
+    if (host !== "github.com") return false;
+    const kind = this.kinds().read({ forge: "github", host, owner: cached.pr.org, repo: cached.pr.repo, number: cached.pr.number });
+    if (!isKnownNonPullRequest(kind)) return false;
+    cached.notPullRequest = true;
+    return true;
   }
 
   clearSender(sender: number): void {
@@ -84,7 +137,8 @@ export class TranscriptPrSubscriptions {
   }
 
   hasTarget(prKey: string): boolean {
-    return this.active.has(prKey);
+    const cached = this.active.get(prKey);
+    return cached !== undefined && !cached.notPullRequest;
   }
 
   /** Read-only view of the latest mention-cached status, without subscribing or polling. */
@@ -95,14 +149,18 @@ export class TranscriptPrSubscriptions {
 
   /** The scheduler's normal linear pass over distinct active PRs, never DOM nodes. */
   targets(): PrPollTarget[] {
-    return [...this.active].map(([prKey, cached]) => this.target(prKey, cached));
+    const targets: PrPollTarget[] = [];
+    for (const [prKey, cached] of this.active) {
+      if (!cached.notPullRequest) targets.push(this.target(prKey, cached));
+    }
+    return targets;
   }
 
   pendingTargets(): PrPollTarget[] {
     const targets: PrPollTarget[] = [];
     for (const key of this.pendingKeys) {
       const cached = this.active.get(key);
-      if (cached) targets.push(this.target(key, cached));
+      if (cached && !cached.notPullRequest) targets.push(this.target(key, cached));
     }
     return targets;
   }

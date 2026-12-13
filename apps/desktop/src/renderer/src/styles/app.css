@@ -10762,6 +10762,97 @@ button.stack-display__thread,
   color: var(--danger-text);
 }
 
+/* Issue and stack chips are PR chips whose lead mark says what the number
+   names: a dot is a PR, a ring is an issue, layers are a stack. The mark takes
+   the dot's place, so the pill keeps its height, label and baseline strut.
+   The ring is hollow, so an open issue never reads as a PR whose checks
+   passed. */
+.pr-chip__mark {
+  display: inline-block;
+  flex: 0 0 auto;
+  width: 10px;
+  height: 10px;
+  margin-inline: -1px;
+  color: var(--status-suspended);
+}
+
+.pr-chip--issue-open .pr-chip__mark,
+.pr-status-card .pr-status-card__mark--issue-open {
+  color: var(--status-ok);
+}
+
+/* Done, in the violet a merged PR wears. */
+.pr-chip--issue-completed .pr-chip__mark,
+.pr-status-card .pr-status-card__mark--issue-completed {
+  color: var(--brand-purple);
+}
+
+/* Not planned or a duplicate: closed without the work. */
+.pr-chip--issue-not-planned .pr-chip__mark,
+.pr-status-card .pr-status-card__mark--issue-not-planned {
+  color: var(--text-muted);
+}
+
+.pr-chip--stack .pr-chip__mark {
+  color: var(--text-secondary);
+}
+
+/* A stack chip's layers, bottom first, after the number, in the stack
+   popover's node tones and shapes (a merged layer is a diamond) at the size of
+   the chip's dot. The rule before them is the stack tag's. */
+.pr-chip__layers {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 100%;
+  padding-inline-start: 6px;
+}
+
+.pr-chip__layers::before {
+  position: absolute;
+  inset-block: 5px;
+  inset-inline-start: 0;
+  border-inline-start: 1px solid var(--border-strong);
+  content: "";
+}
+
+.pr-chip__layers .stack-display__node {
+  width: 6px;
+  height: 6px;
+  margin-top: 0;
+  align-self: center;
+}
+
+.pr-chip__layers .stack-display__node[data-tone="merged"] {
+  width: 5px;
+  height: 5px;
+}
+
+.pr-chip__layers-more {
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* The issue card's status line carries the chip's mark at the card dot's size. */
+.pr-status-card__mark {
+  flex: 0 0 auto;
+  align-self: center;
+  width: 9px;
+  height: 9px;
+  color: var(--status-suspended);
+}
+
+/* A stack card lists its layers on the stack popover's spine; each opens its PR. */
+.pr-status-card.pr-status-card--stack {
+  width: 300px;
+}
+
+.pr-status-card--stack .stack-display__list {
+  margin: 8px -8px 0 -6px;
+  padding: 0;
+}
+
 /* A CI watch waits to wake the thread. Muted, and not a target: the dot
    carries status, the row keeps one accent, and the card explains it. */
 .pr-chip__watch {
