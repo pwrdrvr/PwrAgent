@@ -75,12 +75,16 @@ selection independently resolves its local viewer mount and remote configuration
   the matching provider scope or falls back to a broad refresh. The key list is
   limited to 100 keys and 16 KiB, plus one fixed-size revision pair per key.
   A pending read can settle one notice with its returned generation's complete
-  proof. Conflicting notices, missing proofs and failed reads retain the fence.
+  proof. While a reconciliation or its replacement is pending, the prior
+  membership cannot exclude updates to newly arriving pins. Conflicting
+  notices, missing proofs and failed reads retain the fence.
   Mounted pins use their owner's group-members proof to recheck placement when
   a checkout changes repository. A viewer directory or child tray can exclude a
   local write elsewhere only outside both current mounts and possible checkout
-  destinations, including name and fetch-remote fallbacks. Its own descriptor
-  remains a dependency. Optional Git proofs yield to retained rows and owner
+  destinations, including name and fetch-remote fallbacks. A disappearing
+  placeholder can send a legacy pin to a later linked directory, so those
+  names count too. The page's own descriptor remains a dependency.
+  Optional Git proofs yield to retained rows and owner
   cursors under memory pressure.
 - Counts and pages identify their generation. Do not combine counts from one
   generation with rows from another and call the result complete.

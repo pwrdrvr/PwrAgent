@@ -507,6 +507,52 @@ it.each([
   } finally { reply.resolve(); queries.dispose(); }
 });
 
+it("retains a newly arriving pin's row update during a deferred Git replacement", async () => {
+  const metadata = Promise.withResolvers<void>();
+  const replacement = Promise.withResolvers<void>();
+  const pin = { backend: "codex" as const, threadId: "incoming", ownerInstanceId: "peer" };
+  const key = "directory:/checkout";
+  let title = "before";
+  const read = vi.fn(async (sent: NavigationQueryRequest) => {
+    const response = page(sent, title);
+    if (title === "metadata") await metadata.promise;
+    else if (title !== "before") {
+      const entry = response.entries[0]!;
+      response.entries.push({ ...entry, orderKey: "1", row: { ...entry.row, id: pin.threadId, ref: pin } });
+      response.counts.total++;
+      if (title === "arrived") await replacement.promise;
+    }
+    return response;
+  });
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: read });
+  try {
+    queries.setDemand(new Map([["tray", { ...request(0), inventory: "viewer", query: { kind: "children", directoryKey: key,
+      parent: { backend: "codex", threadId: "parent-0" } } }]]));
+    await until(() => idle(queries));
+    read.mockClear();
+    title = "metadata";
+    queries.invalidate(undefined, undefined, event(0));
+    const refreshing = queries.refresh(undefined, undefined, true);
+    await until(() => read.mock.calls.length === 1);
+    queries.invalidate(undefined, undefined, { backend: "codex", notification: { method: "navigation/invalidated",
+      params: { sourceMethod: "navigation/liveIndex/reconciled", directoryGitBackend: "all",
+        directoryGitChanges: [{ key, revisions: { version: 1, repository: "a".repeat(43), descriptor: "b".repeat(43) } }] } } });
+    const drain = queries.refresh(undefined, undefined, true);
+    title = "arrived";
+    metadata.resolve();
+    await until(() => read.mock.calls.length === 2);
+    // The owner has already captured the new membership, but its reply is still in transit.
+    title = "renamed";
+    queries.invalidate(undefined, undefined, { backend: "codex", notification: { method: "navigation/remoteThreadPins/changed",
+      params: { instanceId: "peer", rowChanges: [pin] } } });
+    replacement.resolve();
+    await Promise.all([refreshing, drain, queries.refresh(undefined, undefined, true)]);
+    const entries = queries.getSnapshot().resources.get("tray")?.state.page?.entries;
+    expect(entries?.find(({ row }) => row.id === pin.threadId)?.row.title).toBe("renamed");
+    expect(read).toHaveBeenCalledTimes(3);
+  } finally { metadata.resolve(); replacement.resolve(); queries.dispose(); }
+});
+
 it("admits remote rows independently of optional proof volume and still refreshes off-page counts", async () => {
   // Each tray carries a complete dependency set for the same directory-wide
   // descriptor. Those optional bytes must yield to visible rows in the view.

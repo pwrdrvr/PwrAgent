@@ -19,9 +19,10 @@ const root = (i: number): NavigationThreadSummary => ({ id: String(i), source: "
 it.each([
   "local", "federated", "filtered", "mounted", "off-page secondary", "concurrent row change",
   "long local key", "long federated key", "overlong reconciliation key",
-  "coalesced writes", "large inventory", "mounted name fallback", "mounted remote fallback",
+  "coalesced writes", "large inventory", "mounted name fallback", "mounted remote fallback", "legacy pin fallback",
 ] as const)("settles directory Git reconciliation (%s)", async (mode) => {
-  const fallback = mode === "mounted name fallback" || mode === "mounted remote fallback";
+  const legacy = mode === "legacy pin fallback";
+  const fallback = mode === "mounted name fallback" || mode === "mounted remote fallback" || legacy;
   const directoryCount = mode === "coalesced writes" || fallback ? 3 : 2;
   const mounted = mode === "mounted" || fallback;
   const threads = Array.from({ length: mode === "large inventory" ? 513 : directoryCount }, (_, i) => root(i));
@@ -86,10 +87,14 @@ it.each([
   });
   const remoteLink = { id: "remote", kind: "local" as const, path: "/other/machine",
     label: mode === "mounted name fallback" ? "Project 1" : "Remote checkout", repositoryKey: "github.com/fixture/first" };
+  const mount = (id: string, pinnedRank: string): NavigationThreadSummary => ({ ...root(1), id, pinnedRank,
+    federation: { ref: buildFederatedThreadRef({ backend: "codex", threadId: id, instanceId: "mounted-owner" }), instanceLabel: "Mounted" } });
+  const pinnedRows: NavigationThreadSummary[] = [{ ...mount("mount", "100"), linkedDirectories: [remoteLink],
+    checkoutProject: { key: "directory:/other/machine", label: remoteLink.label, repositoryKey: remoteLink.repositoryKey } }];
+  // The first pin creates a placeholder that wins ahead of the legacy pin's second link.
+  if (legacy) pinnedRows.push({ ...mount("legacy", "200"), linkedDirectories: [remoteLink, projectLink(1)] });
   const pins = { source: {}, appendsPins: true as const, prepare: async () => (index: Awaited<ReturnType<typeof live.read>>) =>
-    appendViewerNavigationPins({ ...index, localInstanceId: "viewer" }, [{ ...root(1), id: "mount", pinnedRank: "100",
-      linkedDirectories: [remoteLink], checkoutProject: { key: "directory:/other/machine", label: remoteLink.label, repositoryKey: remoteLink.repositoryKey },
-      federation: { ref: buildFederatedThreadRef({ backend: "codex", threadId: "mount", instanceId: "mounted-owner" }), instanceLabel: "Mounted" } }]) };
+    appendViewerNavigationPins({ ...index, localInstanceId: "viewer" }, pinnedRows) };
   const window = new NavigationWindowQueries({ getNavigationQueryPage: (request) => {
     reads.push(request);
     const instanceId = request.federationTarget?.scope === "remote" ? request.federationTarget.instanceId : undefined;
@@ -137,7 +142,11 @@ it.each([
       const selection = window.getSnapshot().resources.get(changedKey)?.state.page?.selectionDirectory;
       expect(selection?.gitStatus?.currentBranch).toBe(gitStatus.currentBranch);
       if (mounted) expect(selection?.counts.total).toBe(i === 0 ? 2 : 1);
-      if (fallback) {
+      if (legacy) {
+        const secondary = window.getSnapshot().resources.get(directories[1]!.key)?.state.page;
+        expect(secondary?.entries.some(({ row }) => row.id === "legacy")).toBe(i === 0);
+        expect(secondary?.selectionDirectory?.counts.total).toBe(i === 0 ? 2 : 1);
+      } else if (fallback) {
         // An origin match overrides the old name or fetch-remote match, then releases it.
         expect(window.getSnapshot().resources.get(directories[1]!.key)?.state.page?.selectionDirectory?.counts.total).toBe(i === 0 ? 1 : 2);
       }

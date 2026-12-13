@@ -150,16 +150,26 @@ function matchCheckoutHome(home: LinkedDirectorySummary, directories: readonly R
 
 /** A Git write elsewhere can remove the winning checkout and expose a
  * runner-up, including a name fallback. Index the union of candidates once
- * per viewer inventory. Legacy home matching never consults Git metadata. */
+ * per viewer inventory. A checkout placeholder can disappear and send a
+ * legacy pin to a later linked directory even though it matches by name. */
 export function potentialRemoteCheckoutHomes(directories: readonly RemoteHomeCandidate[],
   threads: readonly NavigationThreadSummary[]): Set<string> {
   const names = new Set<string>();
   const repositories = new Set<string>();
   for (const thread of threads) {
-    if (!thread.federation || !thread.checkoutProject) continue;
-    const home = remoteLinkedDirectoriesByHomePreference(thread)[0]!;
-    for (const name of directoryIdentityNames(home)) names.add(name);
-    for (const repo of repositoryIdentities(home)) repositories.add(repo);
+    if (!thread.federation) continue;
+    const links = remoteLinkedDirectoriesByHomePreference(thread);
+    for (const [position, link] of links.entries()) {
+      // A workspace home matches by kind. Secondary scratch links never match.
+      if (!thread.checkoutProject && classifyDirectory(link).kind === "workspace") {
+        if (position === 0) break;
+        continue;
+      }
+      for (const name of directoryIdentityNames(link)) names.add(name);
+      if (thread.checkoutProject) {
+        for (const repo of repositoryIdentities(link)) repositories.add(repo);
+      }
+    }
   }
   const candidates = new Set<string>();
   if (!names.size && !repositories.size) return candidates;

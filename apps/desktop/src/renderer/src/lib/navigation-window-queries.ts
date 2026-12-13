@@ -945,6 +945,9 @@ export class NavigationWindowQueries {
           && notice.revisions.descriptor === revisions.descriptor)) {
           // Only the returning generation can establish its dependencies.
           // Keep one observation. A different write uses the ordinary fence.
+          // A reconciliation can move a mounted pin. Its old membership
+          // cannot exclude row updates while this read or its replacement runs.
+          if (navigationInvalidationMayChangeMembership(method)) resource.membershipUncertain = true;
           resource.directoryGitRead.notice ??= { key, revisions, batch, trigger: navigationDiagnosticTrigger(event) };
           continue;
         }
