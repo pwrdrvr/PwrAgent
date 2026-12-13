@@ -833,6 +833,8 @@ import type {
   ReadOutpostModelProxiesResponse,
   SetOutpostModelProxyPlaceholderRequest,
   SetOutpostModelProxyPlaceholderResponse,
+  TriggerOutpostUpdateRequest,
+  TriggerOutpostUpdateResponse,
   ReadFederationPinImpactRequest,
   ReadFederationPinImpactResponse,
   ReadFederationTailscaleStatusRequest,
@@ -1314,6 +1316,9 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   setOutpostModelProxyPlaceholder?: (
     request: SetOutpostModelProxyPlaceholderRequest,
   ) => Promise<SetOutpostModelProxyPlaceholderResponse>;
+  triggerOutpostUpdate?: (
+    request: TriggerOutpostUpdateRequest,
+  ) => Promise<TriggerOutpostUpdateResponse>;
   readFederationHealth?: (
     request?: ReadFederationHealthRequest,
   ) => Promise<ReadFederationHealthResponse>;

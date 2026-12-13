@@ -318,4 +318,129 @@ describe("OutpostModelProxiesSettings", () => {
     await waitFor(() => expect(setPlaceholder).toHaveBeenCalledTimes(2));
     expect(screen.queryByRole("alert")).toBeNull();
   });
+
+  it("alerts on Client-mode topology, outdated gateway/Outpost, and HTTP 403 rejections and offers Switch to Dual mode", async () => {
+    const onWriteConfig = vi.fn().mockResolvedValue(true);
+    const onSettingsChanged = vi.fn().mockResolvedValue(undefined);
+    const reconcile = vi.fn().mockResolvedValue({ proxies: [] });
+    const snapshot = makeSnapshot({
+      mode: { value: "client", source: "config" },
+      outpostModelProxies: [{
+        id: "refuseless",
+        name: "Refuseless",
+        enabled: true,
+        allOutposts: true,
+        authorizedPeerId: "",
+        codexProviderId: "refuseless",
+        upstreamUrl: "",
+        listenHost: "127.0.0.1",
+        listenPort: 8787,
+        hasApiKey: true,
+        hasPlaceholder: true,
+      }],
+    });
+    render(
+      <OutpostModelProxiesSettings
+        desktopApi={{
+          reconcileOutpostModelProxies: reconcile,
+          readAppMetadata: vi.fn().mockResolvedValue({ applicationVersion: "1.6.21" }),
+        }}
+        snapshot={snapshot}
+        gatewayId="pwr_gateway_1"
+        peers={[
+          {
+            id: "pwr_gateway_1",
+            label: "Harold-Mac-Mini-M4",
+            role: "gateway",
+            status: "connected",
+            capabilities: ["thread_navigation"],
+            canRevoke: false,
+          },
+          {
+            id: PEER_ID,
+            label: "Docker smoke outpost",
+            role: "client",
+            permissionRole: "contained",
+            status: "connected",
+            capabilities: ["thread_navigation"],
+            canRevoke: false,
+          },
+        ]}
+        initialRuntime={{
+          proxies: [],
+          listenerRejections: [{
+            listenHost: "127.0.0.1",
+            listenPort: 8787,
+            rejectedCount: 3,
+            lastReason: "bad_placeholder_or_path",
+            lastRejectedAt: 1_700_000_000_000,
+          }],
+        }}
+        saving={false}
+        onWriteConfig={onWriteConfig}
+        onSettingsChanged={onSettingsChanged}
+      />,
+    );
+
+    expect(screen.getByText(/Client mode cannot auto-configure Outposts/i)).toBeTruthy();
+    expect(screen.getByText(/rejected 3 requests \(HTTP 403\)/i)).toBeTruthy();
+    expect(screen.getByText(/Gateway Harold-Mac-Mini-M4 needs an update/i)).toBeTruthy();
+    expect(screen.getByText(/Outpost Docker smoke outpost is outdated/i)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Switch to Dual mode" }));
+    await waitFor(() => expect(onWriteConfig).toHaveBeenCalledWith({ federation: { mode: "dual" } }));
+    expect(onSettingsChanged).toHaveBeenCalled();
+  });
+
+  it("offers Update Outpost for directly enrolled writable npm Outposts with outpost_self_update_v1", async () => {
+    const triggerOutpostUpdate = vi.fn().mockResolvedValue({
+      status: "updated",
+      currentVersion: "1.6.20",
+      targetVersion: "1.6.21",
+      restarting: true,
+      message: "Installed pwragent@1.6.21. Outpost is restarting now.",
+    });
+    render(
+      <OutpostModelProxiesSettings
+        desktopApi={{
+          readAppMetadata: vi.fn().mockResolvedValue({ applicationVersion: "1.6.21" }),
+          triggerOutpostUpdate,
+        }}
+        snapshot={makeSnapshot({ mode: { value: "dual", source: "config" } })}
+        peers={[
+          {
+            id: PEER_ID,
+            label: "Linux VM Outpost",
+            role: "client",
+            permissionRole: "contained",
+            status: "connected",
+            capabilities: ["outpost_model_sync_v1", "outpost_self_update_v1"],
+            canRevoke: true,
+            host: {
+              appVersion: "1.6.20",
+              outpost: {
+                kind: "outpost",
+                role: "remote_agent",
+                persistence: "disk_only",
+                retainUntil: null,
+                threadStorage: "owner",
+                installKind: "npm",
+                selfUpdateSupported: true,
+              },
+            },
+          },
+        ]}
+        saving={false}
+        onWriteConfig={vi.fn().mockResolvedValue(true)}
+        onSettingsChanged={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+
+    const updateButton = await screen.findByRole("button", { name: "Update Outpost" });
+    fireEvent.click(updateButton);
+    await waitFor(() =>
+      expect(triggerOutpostUpdate).toHaveBeenCalledWith({ peerId: PEER_ID, targetVersion: "1.6.21" }),
+    );
+    expect(await screen.findByText(/Installed pwragent@1.6.21/i)).toBeTruthy();
+  });
 });

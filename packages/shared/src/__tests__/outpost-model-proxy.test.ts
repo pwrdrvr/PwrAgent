@@ -3,6 +3,9 @@ import { describe, expect, it } from "vitest";
 import {
   DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_HOST,
   DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_PORT,
+  compareOutpostVersions,
+  diagnoseOutpostModelProxySetup,
+  isValidOutpostUpdateTargetVersion,
   parseLegacyOutpostModelProxyInput,
   redactOutpostModelProxyPath,
   validateOutpostModelProxies,
@@ -10,7 +13,9 @@ import {
   validateOutpostModelProxyListenPort,
   validateOutpostModelProxyPlaceholder,
   validateOutpostModelProxyUpstreamUrl,
+  type OutpostDiagnosticPeer,
 } from "../outpost-model-proxy";
+import { describeCodexModelProviderEntry } from "../provider-picker";
 
 describe("outpost-model-proxy validation", () => {
   it("defaults listen host and port to loopback 127.0.0.1:8787", () => {
@@ -216,5 +221,212 @@ describe("parseLegacyOutpostModelProxyInput", () => {
       placeholder: "ph_onlyplaceholder99",
       warnings: [],
     });
+  });
+});
+
+describe("outpost version comparison and update target validation", () => {
+  it("validates strict semver and 'latest' while rejecting flags and shell syntax", () => {
+    expect(isValidOutpostUpdateTargetVersion("latest")).toBe(true);
+    expect(isValidOutpostUpdateTargetVersion("1.6.20")).toBe(true);
+    expect(isValidOutpostUpdateTargetVersion("1.6.21-beta.1")).toBe(true);
+    for (const bad of ["", "--global", "1.6", "v1.6.20", "https://evil.invalid/pkg.tgz", "1.6.20; rm -rf /", "file:../pkg"]) {
+      expect(isValidOutpostUpdateTargetVersion(bad)).toBe(false);
+    }
+  });
+
+  it("satisfies reflexivity, antisymmetry, and transitivity on generated semver tuples", () => {
+    const ver = fc.tuple(fc.nat({ max: 20 }), fc.nat({ max: 20 }), fc.nat({ max: 20 }))
+      .map(([a, b, c]) => `${a}.${b}.${c}`);
+    fc.assert(fc.property(ver, ver, ver, (a, b, c) => {
+      expect(compareOutpostVersions(a, a)).toBe(0);
+      const ab = compareOutpostVersions(a, b)!;
+      const ba = compareOutpostVersions(b, a)!;
+      expect(ab).toBe(-ba === 0 ? 0 : -ba);
+      const bc = compareOutpostVersions(b, c)!;
+      const ac = compareOutpostVersions(a, c)!;
+      if (ab <= 0 && bc <= 0) expect(ac).toBeLessThanOrEqual(0);
+    }));
+    expect(compareOutpostVersions("1.6.20-beta.1", "1.6.20")).toBe(-1);
+    expect(compareOutpostVersions("1.6.15", "1.6.20")).toBe(-1);
+  });
+});
+
+describe("diagnoseOutpostModelProxySetup", () => {
+  const gatewayId = "pwr_3d822fab-1b7c-4f8e-9d5a-c765d818ad97";
+  const outpostId = "4f9b407d-2bb9-4893-9b98-28b88952a3de";
+
+  it("flags client-mode topology, outdated gateway, legacy Docker Outpost, and HTTP 403 placeholder rejections", () => {
+    const peers: OutpostDiagnosticPeer[] = [
+      {
+        id: gatewayId,
+        label: "Harold-Mac-Mini-M4",
+        role: "gateway",
+        status: "connected",
+        capabilities: ["thread_navigation"],
+        canRevoke: false,
+      },
+      {
+        id: outpostId,
+        label: "Docker smoke outpost",
+        role: "client",
+        permissionRole: "contained",
+        status: "connected",
+        capabilities: ["thread_navigation", "outpost_host_policy_v1"],
+        canRevoke: false,
+      },
+    ];
+    const diagnostics = diagnoseOutpostModelProxySetup({
+      federationMode: "client",
+      localAppVersion: "1.6.20",
+      localMemberRole: "full",
+      gatewayId,
+      peers,
+      proxies: [{
+        id: "refuseless",
+        name: "Refuseless",
+        enabled: true,
+        allOutposts: true,
+        authorizedPeerId: "",
+        listenHost: "127.0.0.1",
+        listenPort: 8787,
+      }],
+      runtime: {
+        proxies: [],
+        listenerRejections: [{
+          listenHost: "127.0.0.1",
+          listenPort: 8787,
+          rejectedCount: 12,
+          lastReason: "bad_placeholder_or_path",
+          lastRejectedAt: 1_700_000_000_000,
+        }],
+      },
+    });
+
+    const codes = diagnostics.map((d) => d.code);
+    expect(codes).toContain("unmatched_placeholder_rejection");
+    expect(codes).toContain("client_mode_topology");
+    expect(codes).toContain("gateway_outdated");
+    expect(codes).toContain("outpost_outdated");
+
+    const clientDiag = diagnostics.find((d) => d.code === "client_mode_topology")!;
+    expect(clientDiag.action).toBe("switch_to_dual");
+    expect(clientDiag.remediation).toMatch(/Dual mode/i);
+
+    const outpostDiag = diagnostics.find((d) => d.code === "outpost_outdated")!;
+    expect(outpostDiag.action).toBeUndefined();
+    expect(outpostDiag.upgradeCommand).toContain("pwragent@1.6.20");
+  });
+
+  it("offers remote self-update only for directly enrolled writable npm Outposts with outpost_self_update_v1", () => {
+    const npmOutpost: OutpostDiagnosticPeer = {
+      id: outpostId,
+      label: "Linux VM Outpost",
+      role: "client",
+      permissionRole: "contained",
+      status: "connected",
+      capabilities: ["outpost_model_sync_v1", "outpost_self_update_v1"],
+      canRevoke: true,
+      host: {
+        appVersion: "1.6.20",
+        outpost: { kind: "outpost", installKind: "npm", selfUpdateSupported: true },
+      },
+    };
+    const dockerOutpost: OutpostDiagnosticPeer = {
+      ...npmOutpost,
+      id: "88888888-2bb9-4893-9b98-28b88952a3de",
+      label: "Docker Outpost",
+      capabilities: ["outpost_model_sync_v1"],
+      host: {
+        appVersion: "1.6.20",
+        outpost: { kind: "outpost", installKind: "docker", selfUpdateSupported: false },
+      },
+    };
+    const diagnostics = diagnoseOutpostModelProxySetup({
+      federationMode: "dual",
+      localAppVersion: "1.6.21",
+      localMemberRole: "full",
+      peers: [npmOutpost, dockerOutpost],
+      proxies: [],
+    });
+
+    const npmDiag = diagnostics.find((d) => d.peerId === npmOutpost.id)!;
+    expect(npmDiag.code).toBe("outpost_outdated");
+    expect(npmDiag.action).toBe("update_outpost");
+    expect(npmDiag.targetVersion).toBe("1.6.21");
+
+    const dockerDiag = diagnostics.find((d) => d.peerId === dockerOutpost.id)!;
+    expect(dockerDiag.code).toBe("outpost_outdated");
+    expect(dockerDiag.action).toBeUndefined();
+    expect(dockerDiag.remediation).toMatch(/Containerized Outposts/i);
+  });
+
+  it("returns zero diagnostics for a healthy up-to-date gateway/dual setup", () => {
+    const healthyOutpost: OutpostDiagnosticPeer = {
+      id: outpostId,
+      label: "Docker Outpost",
+      role: "client",
+      permissionRole: "contained",
+      status: "connected",
+      capabilities: ["outpost_model_sync_v1"],
+      canRevoke: true,
+      host: {
+        appVersion: "1.6.21",
+        outpost: { kind: "outpost", installKind: "docker", selfUpdateSupported: false },
+      },
+    };
+    const diagnostics = diagnoseOutpostModelProxySetup({
+      federationMode: "dual",
+      localAppVersion: "1.6.21",
+      localMemberRole: "full",
+      peers: [healthyOutpost],
+      proxies: [{
+        id: "refuseless",
+        name: "Refuseless",
+        enabled: true,
+        allOutposts: true,
+        authorizedPeerId: "",
+        listenHost: "127.0.0.1",
+        listenPort: 8787,
+      }],
+      runtime: {
+        proxies: [{
+          id: "refuseless",
+          name: "Refuseless",
+          authorizedPeerId: outpostId,
+          upstreamOrigin: "https://api.refuseless.com",
+          listenHost: "127.0.0.1",
+          listenPort: 8787,
+          boundPort: 8787,
+          state: "listening",
+          code: "listening",
+          provisioning: "synced",
+          actionableMessage: "Listening",
+          requestCount: 4,
+          rejectedCount: 0,
+        }],
+      },
+    });
+    expect(diagnostics).toEqual([]);
+  });
+
+  it("explains HTTP 403 model key proxy rejections directly in the provider picker", () => {
+    const described = describeCodexModelProviderEntry({
+      value: "codex-provider:refuseless",
+      backend: "codex",
+      codexModelProviderId: "refuseless",
+      label: "Refuseless (gateway proxy)",
+      models: [],
+      catalog: {
+        id: "refuseless",
+        name: "Refuseless (gateway proxy)",
+        status: "unavailable",
+        listedCount: 0,
+        error: "HTTP 403: Rejected by the model key proxy.",
+      },
+    });
+    expect(described.disabled).toBe(true);
+    expect(described.description).toMatch(/HTTP 403/i);
+    expect(described.description).toMatch(/Outpost model access/i);
+    expect(described.tooltip).toMatch(/placeholder token/i);
   });
 });

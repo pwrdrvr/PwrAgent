@@ -15,6 +15,7 @@ export const FEDERATION_READ_OUTPOST_HOST_POLICY_CHANNEL = "federation:read-outp
 export const FEDERATION_READ_OUTPOST_MODEL_PROXIES_CHANNEL = "federation:read-outpost-model-proxies";
 export const FEDERATION_RECONCILE_OUTPOST_MODEL_PROXIES_CHANNEL = "federation:reconcile-outpost-model-proxies";
 export const FEDERATION_SET_OUTPOST_MODEL_PROXY_PLACEHOLDER_CHANNEL = "federation:set-outpost-model-proxy-placeholder";
+export const FEDERATION_TRIGGER_OUTPOST_UPDATE_CHANNEL = "federation:trigger-outpost-update";
 export const FEDERATION_REMOTE_PROJECT_CHANNEL = "federation:remote-project";
 export const FEDERATION_READ_INSTANCE_LOAD_CHANNEL =
   "federation:read-instance-load";

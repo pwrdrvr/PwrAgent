@@ -3,6 +3,7 @@ import {
   DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_HOST,
   DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_PORT,
   OUTPOST_MODEL_PROXY_LIMIT,
+  diagnoseOutpostModelProxySetup,
   isValidOutpostModelProxyId,
   outpostProxyPeers,
   parseLegacyOutpostModelProxyInput,
@@ -13,12 +14,15 @@ import {
   validateOutpostModelProxyUpstreamUrl,
   type DesktopOutpostModelProxySnapshotEntry,
   type OutpostModelProxyConfig,
+  type OutpostModelProxyProvisioningReason,
   type OutpostModelProxyRuntimeSnapshot,
   type OutpostModelProxyStatusEntry,
+  type OutpostSetupDiagnostic,
 } from "@pwragent/shared/outpost-model-proxy";
 import {
   formatFederationPeerDisplayLabel,
   isFederationInstanceId,
+  type FederationPeerRole,
   type FederationPeerSummary,
 } from "@pwragent/shared/contracts/federation";
 import type {
@@ -43,7 +47,15 @@ const syncLabels = {
   pending: "Configuring Outpost…",
   synced: "Configured",
   failed: "Sync failed · retry listeners",
-  conflict: "Provider ID in use on Outpost · choose another ID",
+  conflict: "Provider ID in use on Outpost · remove manual entry or choose another ID",
+};
+
+const manualReasonLabels: Record<OutpostModelProxyProvisioningReason, string> = {
+  outpost_outdated: "Outpost needs PwrAgent 1.6.20+ for automatic sync · upgrade or use manual setup",
+  legacy_outpost_identity: "Outpost is on an older build without Outpost metadata · upgrade or use manual setup",
+  not_enrolled_gateway: "Enrolled on another gateway · automatic sync runs from its gateway, or use manual setup",
+  gateway_outdated: "Gateway needs PwrAgent 1.6.20+ for automatic sync · upgrade or use manual setup",
+  contained_host: "Contained host cannot auto-provision Outposts",
 };
 
 type ProxyDraft = {
@@ -135,6 +147,8 @@ function proxyChips(
     chips.push({ label: "Disabled" });
   } else if (status?.code === "standby") {
     chips.push({ label: "Standby" });
+  } else if (entry.allOutposts) {
+    chips.push({ label: "Action needed", tone: "err" });
   } else {
     chips.push({ label: "Stopped" });
   }
@@ -144,7 +158,7 @@ function proxyChips(
   if (!entry.hasApiKey) {
     chips.push({ label: "No key", tone: "err" });
   }
-  if (!entry.hasPlaceholder) {
+  if (!entry.hasPlaceholder && !entry.allOutposts) {
     chips.push({ label: "No placeholder", tone: "err" });
   }
   return chips;
@@ -165,6 +179,7 @@ export function OutpostModelProxiesSettings(props: {
   snapshot: DesktopSettingsSnapshot;
   peers: readonly FederationPeerSummary[];
   gatewayId?: string;
+  memberRole?: FederationPeerRole;
   initialRuntime?: OutpostModelProxyRuntimeSnapshot;
   saving: boolean;
   onWriteConfig: (patch: DesktopSettingsConfigPatch) => Promise<boolean>;
@@ -177,6 +192,11 @@ export function OutpostModelProxiesSettings(props: {
   const [runtime, setRuntime] = useState<OutpostModelProxyRuntimeSnapshot | undefined>(
     props.initialRuntime,
   );
+  const [localAppVersion, setLocalAppVersion] = useState<string | undefined>();
+  const [updatingPeerIds, setUpdatingPeerIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [updateFeedback, setUpdateFeedback] = useState<Record<string, { ok: boolean; message: string }>>({});
+  const [copiedCommandId, setCopiedCommandId] = useState<string | undefined>();
+  const [switchingToDual, setSwitchingToDual] = useState(false);
   const [draft, setDraft] = useState<ProxyDraft>();
   const [busy, setBusy] = useState(false);
   const [retrying, setRetrying] = useState(false);
@@ -237,6 +257,20 @@ export function OutpostModelProxiesSettings(props: {
       active = false;
     };
   }, [readRuntime, proxies]);
+
+  const readAppMetadata = props.desktopApi?.readAppMetadata;
+  useEffect(() => {
+    if (!readAppMetadata) return;
+    let active = true;
+    void readAppMetadata()
+      .then((meta) => {
+        if (active && meta?.applicationVersion) setLocalAppVersion(meta.applicationVersion);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [readAppMetadata]);
 
   useUnsavedSettingsChanges(
     draft
@@ -485,8 +519,80 @@ export function OutpostModelProxiesSettings(props: {
     });
   }
 
+  async function switchToDualMode(): Promise<void> {
+    setSwitchingToDual(true);
+    setError(undefined);
+    try {
+      const ok = await props.onWriteConfig({ federation: { mode: "dual" } });
+      if (!ok) {
+        setError("Could not switch Federation to Dual mode.");
+        return;
+      }
+      await props.onSettingsChanged();
+      if (props.desktopApi?.reconcileOutpostModelProxies) {
+        setRuntime(await props.desktopApi.reconcileOutpostModelProxies({ retry: true }));
+      }
+    } catch (switchError) {
+      setError(switchError instanceof Error ? switchError.message : String(switchError));
+    } finally {
+      setSwitchingToDual(false);
+    }
+  }
+
+  async function triggerOutpostSelfUpdate(diagnostic: OutpostSetupDiagnostic): Promise<void> {
+    const peerId = diagnostic.peerId;
+    if (!peerId || !props.desktopApi?.triggerOutpostUpdate) return;
+    setUpdatingPeerIds((prev) => new Set([...prev, peerId]));
+    setUpdateFeedback((prev) => {
+      const next = { ...prev };
+      delete next[peerId];
+      return next;
+    });
+    try {
+      const res = await props.desktopApi.triggerOutpostUpdate({
+        peerId,
+        ...(diagnostic.targetVersion ? { targetVersion: diagnostic.targetVersion } : {}),
+      });
+      setUpdateFeedback((prev) => ({
+        ...prev,
+        [peerId]: { ok: res.status === "updated" || res.status === "up_to_date", message: res.message },
+      }));
+    } catch (updateError) {
+      setUpdateFeedback((prev) => ({
+        ...prev,
+        [peerId]: {
+          ok: false,
+          message: updateError instanceof Error ? updateError.message : "Could not trigger Outpost update.",
+        },
+      }));
+    } finally {
+      setUpdatingPeerIds((prev) => {
+        const next = new Set(prev);
+        next.delete(peerId);
+        return next;
+      });
+    }
+  }
+
+  const federationMode = props.snapshot.federation.mode?.value ?? "disabled";
+  const setupDiagnostics = useMemo(
+    () =>
+      diagnoseOutpostModelProxySetup({
+        federationMode,
+        localAppVersion,
+        localMemberRole: props.memberRole,
+        gatewayId: props.gatewayId,
+        peers: props.peers,
+        proxies,
+        runtime,
+      }),
+    [federationMode, localAppVersion, props.memberRole, props.gatewayId, props.peers, proxies, runtime],
+  );
+  const errorDiagnosticCount = setupDiagnostics.filter((item) => item.severity === "error").length;
+
   const degradedCount = (runtime?.proxies ?? []).filter((entry) => entry.state === "degraded"
-    || entry.provisioning === "failed" || entry.provisioning === "conflict").length;
+    || entry.provisioning === "failed" || entry.provisioning === "conflict").length
+    + errorDiagnosticCount;
   const listeningCount = new Set(runtime?.proxies.filter((entry) => entry.state === "listening")
     .map((entry) => entry.id)).size;
 
@@ -623,10 +729,17 @@ export function OutpostModelProxiesSettings(props: {
       ) : null}
 
       <p className="settings-field__help">
-        {peerIds.length ? "Authorized Outposts" : "Enroll an Outpost in Federation to grant access."}
+        {peerIds.length
+          ? "Authorized Outposts"
+          : federationMode === "client"
+            ? "This machine is in Client mode, so Outposts are enrolled on your gateway. Switch to Dual mode to enroll local Outposts here."
+            : "Enroll an Outpost in Federation to grant access."}
       </p>
       {draft.codexProviderId ? (
-        <SettingsField label="All enrolled Outposts" layout="trailing" help="Includes future Outposts."
+        <SettingsField label="All enrolled Outposts" layout="trailing"
+          help={federationMode === "client"
+            ? "Requires Gateway or Dual mode. In Client mode no Outposts are enrolled here, so the listener stays stopped."
+            : "Includes future Outposts."}
           control={<SettingsSwitch label="All enrolled Outposts" checked={Boolean(draft.allOutposts)}
             onChange={(allOutposts) => setDraft({ ...draft, allOutposts, placeholderMode: "keep", placeholderInput: "" })} />}
         />
@@ -828,6 +941,75 @@ export function OutpostModelProxiesSettings(props: {
         : "Share a host provider with selected Outposts. The upstream API key stays in host Secure Storage."}
     >
       <div className="settings-paths" aria-label="Outpost model proxies" role="group" ref={listRef}>
+        {setupDiagnostics.length > 0 ? (
+          <div className="outpost-proxy-diagnostics" role="region" aria-label="Outpost setup diagnostics">
+            {setupDiagnostics.map((item) => {
+              const updating = Boolean(item.peerId && updatingPeerIds.has(item.peerId));
+              const feedback = item.peerId ? updateFeedback[item.peerId] : undefined;
+              return (
+                <div
+                  key={item.id}
+                  className={item.severity === "error"
+                    ? "outpost-proxy-diagnostic outpost-proxy-diagnostic--error"
+                    : "outpost-proxy-diagnostic"}
+                  data-outpost-diagnostic={item.code}
+                >
+                  <p className="outpost-proxy-diagnostic__title">{item.title}</p>
+                  <p className="outpost-proxy-diagnostic__detail">{item.detail}</p>
+                  {item.remediation ? (
+                    <p className="outpost-proxy-diagnostic__remediation">{item.remediation}</p>
+                  ) : null}
+                  {item.upgradeCommand && item.action !== "update_outpost" ? (
+                    <pre className="outpost-proxy-snippet" aria-label={`Upgrade command for ${item.peerLabel ?? "Outpost"}`}>
+                      {item.upgradeCommand}
+                    </pre>
+                  ) : null}
+                  <div className="settings-inline-actions">
+                    {item.action === "switch_to_dual" ? (
+                      <button
+                        type="button"
+                        className="button button--secondary"
+                        disabled={disabled || switchingToDual}
+                        onClick={() => void switchToDualMode()}
+                      >
+                        {switchingToDual ? "Switching…" : "Switch to Dual mode"}
+                      </button>
+                    ) : null}
+                    {item.action === "update_outpost" && props.desktopApi?.triggerOutpostUpdate ? (
+                      <button
+                        type="button"
+                        className="button button--secondary"
+                        disabled={disabled || updating}
+                        onClick={() => void triggerOutpostSelfUpdate(item)}
+                      >
+                        {updating ? "Updating Outpost…" : "Update Outpost"}
+                      </button>
+                    ) : null}
+                    {item.upgradeCommand && item.action !== "update_outpost" ? (
+                      <button
+                        type="button"
+                        className="button button--ghost"
+                        onClick={() => {
+                          void copyText(item.upgradeCommand!).then(() => {
+                            setCopiedCommandId(item.id);
+                          });
+                        }}
+                      >
+                        {copiedCommandId === item.id ? "Copied" : "Copy upgrade command"}
+                      </button>
+                    ) : null}
+                  </div>
+                  {feedback ? (
+                    <p className={feedback.ok ? "outpost-proxy-diagnostic__remediation" : "settings-error"} role="status">
+                      {feedback.message}
+                    </p>
+                  ) : null}
+                </div>
+              );
+            })}
+          </div>
+        ) : null}
+
         {proxies.length === 0 && !draft ? (
           <p className="settings-empty">
             No host-owned Outpost model proxies configured. Add one or migrate an existing proxy
@@ -869,15 +1051,18 @@ export function OutpostModelProxiesSettings(props: {
             const state = grant.provisioning;
             const failed = grant.state === "degraded" || state === "failed" || state === "conflict";
             const manual = grant.state === "listening" && (state === "offline" || state === "manual" || state === "failed");
-            const label = grant.authorizedPeerLabel ?? grant.authorizedPeerId;
+            const label = grant.authorizedPeerLabel ?? (grant.authorizedPeerId || entry.name);
+            const manualLabel = state === "manual" && grant.provisioningReason
+              ? manualReasonLabels[grant.provisioningReason]
+              : state ? syncLabels[state] : undefined;
             return (
-              <div key={grant.authorizedPeerId}
+              <div key={grant.authorizedPeerId || grant.id}
                 className={failed ? "outpost-proxy-entry__status settings-error" : "outpost-proxy-entry__status"}
                 role={failed ? "alert" : undefined}
               >
                 {grant.state !== "listening" || !state
                   ? grant.actionableMessage
-                  : `${label} · ${grant.provisioningError ?? syncLabels[state]}`}
+                  : `${label} · ${grant.provisioningError ?? manualLabel}`}
                 {state === "synced" && grant.provisionedAt ? ` at ${new Date(grant.provisionedAt).toLocaleTimeString()}` : ""}
                 {grant.requestCount > 0 ? ` · ${grant.requestCount} forwarded` : ""}
                 {grant.rejectedCount > 0 ? ` · ${grant.rejectedCount} rejected` : ""}

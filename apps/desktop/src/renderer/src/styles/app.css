@@ -23463,6 +23463,50 @@ button.stack-display__thread,
   background: var(--bg-panel-elevated);
 }
 
+.outpost-proxy-diagnostics {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.outpost-proxy-diagnostic {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--bg-panel-elevated);
+}
+
+.outpost-proxy-diagnostic--error {
+  border-color: var(--danger-border);
+}
+
+.outpost-proxy-diagnostic__title {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.outpost-proxy-diagnostic--error > .outpost-proxy-diagnostic__title {
+  color: var(--danger-text);
+}
+
+.outpost-proxy-diagnostic__detail,
+.outpost-proxy-diagnostic__remediation {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.outpost-proxy-diagnostic__remediation {
+  color: var(--text-muted);
+}
+
 .outpost-proxy-entry > .settings-pathrow {
   border: 0;
   background: transparent;

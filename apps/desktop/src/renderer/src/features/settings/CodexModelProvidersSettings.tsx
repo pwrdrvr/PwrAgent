@@ -26,9 +26,9 @@ import type { DesktopApi } from "../../lib/desktop-api";
 import { cleanComposerErrorMessage } from "../composer/composer-error-message";
 import { formatRelativeTime } from "../navigation/thread-time";
 import { ApiKeyPicker } from "./ApiKeyPicker";
-import { validateOutpostModelProxies, type OutpostModelProxyConfig } from "@pwragent/shared/outpost-model-proxy";
+import { isOutpostDiagnosticPeer, validateOutpostModelProxies, type OutpostModelProxyConfig } from "@pwragent/shared/outpost-model-proxy";
 import { formatFederationPeerDisplayLabel, type FederationHealthStatus } from "@pwragent/shared/contracts/federation";
-import { readSharing, selectableOutposts, updateSharing, type OutpostSharing } from "./codex-outpost-sharing";
+import { readSharing, updateSharing, type OutpostSharing } from "./codex-outpost-sharing";
 import { SegmentedControl, SettingsField, SettingsSection } from "./SettingsLayout";
 import { SettingsPathRow, type SettingsPathRowChip } from "./SettingsPathRow";
 import { SettingsSwitch } from "./SettingsSwitch";
@@ -503,6 +503,7 @@ const FALLBACK_KEY_SNAPSHOT = {
 
 function ProviderOutposts(props: {
   api: DesktopApi;
+  federationMode?: "disabled" | "client" | "gateway" | "dual";
   proxy?: OutpostModelProxyConfig;
   sharing: OutpostSharing;
   onChange: (sharing: OutpostSharing) => void;
@@ -517,13 +518,28 @@ function ProviderOutposts(props: {
     return () => { active = false; };
   }, [api]);
   const { mode, ids } = props.sharing;
-  const peers = new Map(selectableOutposts(health?.peers ?? [], health?.clientEnrollment?.gatewayInstanceId)
-    .map((peer) => [peer.id, peer]));
+  const gatewayId = health?.clientEnrollment?.gatewayInstanceId;
+  let gatewayLabel = "your gateway";
+  const peers = new Map<string, NonNullable<FederationHealthStatus["peers"]>[number]>();
+  const unavailable: NonNullable<FederationHealthStatus["peers"]>[number][] = [];
+  for (const peer of health?.peers ?? []) {
+    if ((gatewayId && peer.id === gatewayId) || peer.role === "gateway") {
+      gatewayLabel = peer.label;
+      continue;
+    }
+    if (peer.status === "revoked" || peer.revokedAt) continue;
+    if (peer.canRevoke && peer.host?.outpost?.kind === "outpost") {
+      peers.set(peer.id, peer);
+    } else if (isOutpostDiagnosticPeer(peer)) {
+      unavailable.push(peer);
+    }
+  }
   const grants = new Map(health?.outpostModelProxies
     ?.filter((grant) => grant.id === props.proxy?.id)
     .map((grant) => [grant.authorizedPeerId, grant]));
   const selected = new Set(mode === "selected" ? ids : []);
   const listed = [...new Set([...peers.keys(), ...selected])];
+  const isClientMode = props.federationMode === "client" || (props.federationMode === undefined && health?.role === "client");
   return (
     <>
       <p className="codex-provider-editor__group">Outposts</p>
@@ -535,7 +551,28 @@ function ProviderOutposts(props: {
             onChange={(value) => props.onChange({ mode: value, ids })} />
         )}
       />
-      {mode === "selected" && !listed.length ? <p className="settings-field__help">Enroll an Outpost in Federation first.</p> : null}
+      {isClientMode && (mode !== "off" || unavailable.length > 0) ? (
+        <p className="settings-error" role="alert">
+          This machine is in Federation Client mode, so Outposts are enrolled on {gatewayLabel} instead of here.
+          {mode === "all" ? " \"All enrolled\" matches zero peers here and stops the local proxy." : ""}{" "}
+          Switch to Dual mode in Settings → Federation to enroll local Docker Outposts on this host, or share this provider from {gatewayLabel}.
+        </p>
+      ) : null}
+      {mode === "selected" && !listed.length && !isClientMode ? (
+        <p className="settings-field__help">Enroll an Outpost in Federation first.</p>
+      ) : null}
+      {unavailable.length > 0 ? (
+        <p className="settings-field__help">
+          Not directly auto-configurable here:{" "}
+          {unavailable.map((peer) => {
+            const label = formatFederationPeerDisplayLabel(peer);
+            const reasons: string[] = [];
+            if (!peer.canRevoke) reasons.push(`enrolled on ${gatewayLabel}`);
+            if (!(peer.capabilities ?? []).includes("outpost_model_sync_v1")) reasons.push("update Outpost to 1.6.20+");
+            return `${label}${reasons.length ? ` (${reasons.join(", ")})` : ""}`;
+          }).join("; ")}.
+        </p>
+      ) : null}
       {mode !== "off" && listed.map((id) => {
         const peer = peers.get(id);
         const label = peer ? formatFederationPeerDisplayLabel(peer) : id;
@@ -750,6 +787,7 @@ function ProviderEditor(props: {
       {props.desktopApi?.readFederationHealth && props.snapshot?.federation?.memberRole?.value === "full" ? (
         <ProviderOutposts
           api={props.desktopApi}
+          federationMode={props.snapshot?.federation?.mode?.value}
           proxy={props.linked}
           sharing={draft.sharing ?? readSharing(props.linked)}
           onChange={(sharing) => props.onChange({ sharing })}

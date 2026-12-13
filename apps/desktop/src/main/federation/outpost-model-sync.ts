@@ -1,6 +1,9 @@
 import { isDeepStrictEqual } from "node:util";
 import type { FederationRouter } from "@pwragent/federation/federation-router";
-import type { OutpostModelProxyStatusEntry } from "@pwragent/shared/outpost-model-proxy";
+import type {
+  OutpostModelProxyProvisioningReason,
+  OutpostModelProxyStatusEntry,
+} from "@pwragent/shared/outpost-model-proxy";
 
 export const OUTPOST_SYNC_METHOD = "federation.outpostModels.replace.v1";
 export const OUTPOST_SYNC_CAPABILITY = "outpost_model_sync_v1";
@@ -12,7 +15,7 @@ export type ProxyDeclaration = {
   models?: string[];
   discoverModels?: boolean;
 };
-const conflict = "Codex reserves this ID or a local provider uses it. Choose another proxy ID.";
+const conflict = "Codex reserves this ID or a manual [[models.codex.providers]] entry already uses it on the Outpost. Remove the manual entry on the Outpost or choose another proxy ID.";
 const failure = "The Outpost could not save the provider list. Check its config and provider limit.";
 type SyncResult = "synced" | { conflicts: string[] };
 type SyncState = {
@@ -25,6 +28,7 @@ type SyncState = {
   time?: number;
   conflicts?: Set<string>;
   reason?: string;
+  provisioningReason?: OutpostModelProxyProvisioningReason;
 };
 type SyncStatus = NonNullable<OutpostModelProxyStatusEntry["provisioning"]>;
 
@@ -69,6 +73,7 @@ export class OutpostModelSync {
     }
     return {
       provisioning: state?.status,
+      ...(state?.provisioningReason ? { provisioningReason: state.provisioningReason } : {}),
       provisionedAt: state?.time,
       provisioningError: state?.reason,
     };
@@ -82,9 +87,17 @@ export class OutpostModelSync {
     for (const state of this.states.values()) state.force = true;
   }
 
-  update(peer: string, rows: ProxyDeclaration[] | "offline" | "manual", connection?: object): void {
+  update(
+    peer: string,
+    rows: ProxyDeclaration[] | "offline" | "manual",
+    connection?: object,
+    manualReason?: OutpostModelProxyProvisioningReason,
+  ): void {
     if (typeof rows === "string") {
-      this.states.set(peer, { status: rows });
+      this.states.set(peer, {
+        status: rows,
+        ...(rows === "manual" && manualReason ? { provisioningReason: manualReason } : {}),
+      });
       return;
     }
     const previous = this.states.get(peer);
