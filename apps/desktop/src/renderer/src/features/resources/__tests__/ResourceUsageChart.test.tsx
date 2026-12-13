@@ -71,3 +71,35 @@ describe("ResourceUsageChart busy CPUs", () => {
     expect(screen.getByTestId("resources-usage-readout")).not.toHaveTextContent("busy");
   });
 });
+
+/**
+ * Rule: "Now" means the state in force now. The current bar is live while
+ * reads are answered, so the readout agrees with the holder and queue beside
+ * it; an earlier, busier moment in the same 30 seconds never stands in for
+ * now. When reads stopped inside the current bucket the readout says what it
+ * shows instead of calling it now.
+ */
+describe("ResourceUsageChart readout now", () => {
+  const sharing = { mode: "counted" as const, capacity: 18, inUse: 18, unitLabel: "CPU slot" };
+  const bucketStart = Math.floor(NOW / 30_000) * 30_000;
+  const points = [
+    { at: bucketStart - 60_000, held: 6, waiting: 40 },
+    { at: bucketStart + 1_000, held: 6, waiting: 48 },
+    { at: bucketStart + 5_000, held: 18, waiting: 30 },
+  ];
+
+  it("reads out the value in force now", () => {
+    const chart = usageChart({ sharing, usage: { observedSince: bucketStart - 60_000, points } }, bucketStart + 10_000)!;
+    render(<ResourceUsageChart chart={chart} unitLabel="CPU slot" />);
+    expect(screen.getByTestId("resources-usage-readout")).toHaveTextContent(/^Now18 held30 waitingcapacity 18$/);
+  });
+
+  it("does not call a stopped bucket now", () => {
+    const chart = usageChart({
+      sharing,
+      usage: { observedSince: bucketStart - 60_000, unobservedSince: bucketStart + 3_000, points: points.slice(0, 2) },
+    }, bucketStart + 10_000)!;
+    render(<ResourceUsageChart chart={chart} unitLabel="CPU slot" />);
+    expect(screen.getByTestId("resources-usage-readout")).toHaveTextContent(/^Last seen6 held48 waiting/);
+  });
+});

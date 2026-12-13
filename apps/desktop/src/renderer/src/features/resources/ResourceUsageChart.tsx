@@ -14,8 +14,9 @@ const SEGMENT_GAP = 0.8;
  * Held and waiting units over the last 30 minutes, one stacked bar per
  * 30 seconds, against the resource's capacity. On this machine's CPU pool a
  * line shows the whole machine's busy CPUs, so held but idle capacity
- * stands out. Pointing at a bar reads it out below the chart; the readout
- * otherwise shows the current bar. Ages are measured from `chart.now`, on
+ * stands out. The current bar is live: it shows the state in force now and
+ * moves as the data changes. Pointing at a bar reads it out below the chart;
+ * the readout otherwise shows the current bar. Ages are measured from `chart.now`, on
  * the same clock as the bars.
  */
 export function ResourceUsageChart(props: { chart: UsageChart; unitLabel: string }): ReactElement {
@@ -103,7 +104,7 @@ export function ResourceUsageChart(props: { chart: UsageChart; unitLabel: string
       </div>
       <figcaption className="resources-usage__readout" data-testid="resources-usage-readout">
         <span className="resources-usage__when resources-mono">
-          {pointed === undefined || pointed === count - 1 ? "Now" : ago(shown.endAt, chart.now)}
+          {readoutWhen(shown, pointed === undefined || pointed === count - 1, chart.now)}
         </span>
         {shown.observed ? (
           <>
@@ -158,6 +159,16 @@ function busyLine(bars: readonly UsageBar[], y: (units: number) => number): stri
     drawing = true;
   }
   return path || undefined;
+}
+
+/**
+ * The readout's time label. The current bar is "Now" only while it is
+ * live; when reads stopped inside it, it shows the busiest moment last
+ * seen, not the state now.
+ */
+function readoutWhen(bar: UsageBar, current: boolean, now: number): string {
+  if (!current) return ago(bar.endAt, now);
+  return bar.live || !bar.observed ? "Now" : "Last seen";
 }
 
 /** "just now" under a minute, else "4m ago". */
