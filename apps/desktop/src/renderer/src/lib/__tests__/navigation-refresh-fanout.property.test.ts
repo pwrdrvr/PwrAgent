@@ -412,6 +412,34 @@ it.each([true, false])("preserves mounted and direct reads for a peer Git notice
   } finally { queries.dispose(); }
 });
 
+it("requires the entire reconciled Git delta before excluding a page", async () => {
+  const revisions = { version: 1 as const, repository: "a".repeat(43), descriptor: "b".repeat(43) };
+  const read = vi.fn(async (sent: NavigationQueryRequest) => ({ ...page(sent),
+    directoryGitProof: { version: 1 as const, directories: [["second", "c".repeat(43)] as const] } }));
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: read });
+  const first = { key: "first", revisions };
+  const second = { key: "second", revisions };
+  const unrelated = { key: "other", revisions };
+  try {
+    queries.setDemand(new Map([["children", request(0)]]));
+    await until(() => idle(queries));
+    const check = async (directoryGitChanges: typeof first[], expected: number) => {
+      read.mockClear();
+      queries.invalidate(undefined, undefined, { backend: "codex", notification: { method: "navigation/invalidated",
+        params: { sourceMethod: "navigation/liveIndex/reconciled", directoryGitBackend: "all", directoryGitChanges } } });
+      await queries.refresh(undefined, undefined, true);
+      expect(read).toHaveBeenCalledTimes(expected);
+    };
+    await check([first, unrelated], 0);
+    await check([first, second], 1);
+    await check([first, { key: "other", revisions: { ...revisions, descriptor: "" } }], 1);
+    await check([first, first], 1);
+    await check([], 1);
+    await check(Array.from({ length: 101 }, (_, i) => ({ key: String(i), revisions })), 1);
+    await check(Array.from({ length: 10 }, (_, i) => ({ key: String(i) + "界".repeat(600), revisions })), 1);
+  } finally { queries.dispose(); }
+});
+
 it.each([257, 1_024])("uses settled directory Git proofs for a %i-character notice key", async (length) => {
   const read = vi.fn(async (sent: NavigationQueryRequest) => ({ ...page(sent),
     ...(sent.query.kind === "children" && sent.query.parent.threadId === "parent-0"

@@ -133,14 +133,44 @@ function rememberHomeNames(names: Map<string, number>, directories: readonly Rem
   }
 }
 
-function matchCheckoutHome(home: LinkedDirectorySummary, directories: readonly RemoteHomeCandidate[], positions?: number[]): number | undefined {
-  const candidate = (directory: RemoteHomeCandidate, index: number) => directory.kind === "directory" ? [{
-    ...directory, kind: directory.kind, index,
+function checkoutRepositories(directory: RemoteHomeCandidate): ProjectRepositoryIdentity {
+  return {
     repositoryKey: directory.gitStatus?.originRepository ?? directory.repositoryKey,
     repositoryKeys: directory.gitStatus?.remoteRepositories ?? directory.repositoryKeys,
+  };
+}
+
+function matchCheckoutHome(home: LinkedDirectorySummary, directories: readonly RemoteHomeCandidate[], positions?: number[]): number | undefined {
+  const candidate = (directory: RemoteHomeCandidate, index: number) => directory.kind === "directory" ? [{
+    ...directory, kind: directory.kind, index, ...checkoutRepositories(directory),
   }] : [];
   const candidates = positions ? positions.flatMap((index) => candidate(directories[index]!, index)) : directories.flatMap(candidate);
   return findPeerCounterpartDirectory({ ...home, kind: "directory" }, candidates)?.index;
+}
+
+/** A Git write elsewhere can remove the winning checkout and expose a
+ * runner-up, including a name fallback. Index the union of candidates once
+ * per viewer inventory. Legacy home matching never consults Git metadata. */
+export function potentialRemoteCheckoutHomes(directories: readonly RemoteHomeCandidate[],
+  threads: readonly NavigationThreadSummary[]): Set<string> {
+  const names = new Set<string>();
+  const repositories = new Set<string>();
+  for (const thread of threads) {
+    if (!thread.federation || !thread.checkoutProject) continue;
+    const home = remoteLinkedDirectoriesByHomePreference(thread)[0]!;
+    for (const name of directoryIdentityNames(home)) names.add(name);
+    for (const repo of repositoryIdentities(home)) repositories.add(repo);
+  }
+  const candidates = new Set<string>();
+  if (!names.size && !repositories.size) return candidates;
+  for (const directory of directories) {
+    if (directory.kind !== "directory" || directory.localAvailability === "unconfigured") continue;
+    if (directoryIdentityNames(directory).some((name) => names.has(name))
+      || repositoryIdentities(checkoutRepositories(directory)).some((repo) => repositories.has(repo))) {
+      candidates.add(directory.key);
+    }
+  }
+  return candidates;
 }
 
 /** One lookup for a batch of mounted pins. Newly created placeholders can win
@@ -166,8 +196,7 @@ export function indexRemoteHomeDirectories(directories: readonly RemoteHomeCandi
       else map.set(key, [index]);
     };
     for (const name of labels) add(checkoutNames, name);
-    for (const repo of repositoryIdentities({ repositoryKey: directory.gitStatus?.originRepository ?? directory.repositoryKey,
-      repositoryKeys: directory.gitStatus?.remoteRepositories ?? directory.repositoryKeys })) add(repositories, repo);
+    for (const repo of repositoryIdentities(checkoutRepositories(directory))) add(repositories, repo);
   }
   directories.forEach((_, i) => append(i));
   return { append, byKey, names, get workspace() { return workspace; },

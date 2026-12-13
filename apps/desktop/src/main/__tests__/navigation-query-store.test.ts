@@ -1048,6 +1048,19 @@ it("keeps both owner cursors when only Git proofs exceed the shared generation b
   }
 });
 
+it("keeps both Git dependencies when two directory keys supply the same linked path", async () => {
+  const row = thread("1");
+  row.linkedDirectories = [{ id: "1", kind: "local", label: "Project", path: "/checkout" }];
+  const data = snapshot([row]);
+  data.directories = ["a", "b"].map((key) => ({ key, label: key, kind: "directory", path: "/checkout",
+    needsAttentionCount: 0, threadKeys: key === "a" ? ["codex:1"] : [] }));
+  const index = createNavigationQuerySnapshot({ ...data, coverage: { state: "complete" } });
+  const page = await new NavigationQueryStore().readPage({ scopeKey: "owner", loadIndex: async () => index,
+    request: request({ inventory: "owner", query: { kind: "directory", directoryKey: "a" } }) });
+  expect(page.entries).toHaveLength(1);
+  expect(page.directoryGitProof?.directories.map(([key]) => key)).toEqual(["a", "b"]);
+});
+
 it("keeps directory Git dependencies immutable across an owner cursor", async () => {
   const key = "directory:/fixture";
   const data = snapshot([thread("1"), thread("2")]);

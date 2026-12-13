@@ -11,7 +11,6 @@ import { LiveNavigationIndex } from "../app-server/live-navigation-index";
 import { appendViewerNavigationPins } from "../app-server/navigation-viewer-pins";
 import { navigationInvalidationForLocalEvent } from "../federation/federation-runtime";
 
-const directoryCount = 2;
 const peerCount = 2;
 const projectLink = (i: number) => ({ id: String(i), label: `Project ${i}`, kind: "local" as const, path: `/fixture/${i}` });
 const root = (i: number): NavigationThreadSummary => ({ id: String(i), source: "codex", title: `Thread ${i}`,
@@ -20,8 +19,12 @@ const root = (i: number): NavigationThreadSummary => ({ id: String(i), source: "
 it.each([
   "local", "federated", "filtered", "mounted", "off-page secondary", "concurrent row change",
   "long local key", "long federated key", "overlong reconciliation key",
+  "coalesced writes", "large inventory", "mounted name fallback", "mounted remote fallback",
 ] as const)("settles directory Git reconciliation (%s)", async (mode) => {
-  const threads = Array.from({ length: directoryCount }, (_, i) => root(i));
+  const fallback = mode === "mounted name fallback" || mode === "mounted remote fallback";
+  const directoryCount = mode === "coalesced writes" || fallback ? 3 : 2;
+  const mounted = mode === "mounted" || fallback;
+  const threads = Array.from({ length: mode === "large inventory" ? 513 : directoryCount }, (_, i) => root(i));
   const keyLength = mode === "long local key" ? 257 : mode === "long federated key" ? 1_024
     : mode === "overlong reconciliation key" ? 1_025 : undefined;
   if (keyLength) {
@@ -36,6 +39,9 @@ it.each([
         linkedDirectories: [projectLink(1), projectLink(0)] });
   }
   const directories = buildDirectorySummaries({ threads });
+  if (mode === "mounted remote fallback") {
+    directories[1]!.gitStatus = { originRepository: "github.com/fork/other", remoteRepositories: ["github.com/fixture/first"] };
+  }
   const changedKey = directories.find((directory) => directory.path === threads[0]!.linkedDirectories[0]!.path)!.key;
   if (keyLength) expect(changedKey).toHaveLength(keyLength);
   const store = new NavigationQueryStore();
@@ -78,7 +84,8 @@ it.each([
     },
     failed: (error) => { throw error; },
   });
-  const remoteLink = { id: "remote", kind: "local" as const, path: "/other/machine", label: "Remote checkout", repositoryKey: "github.com/fixture/first" };
+  const remoteLink = { id: "remote", kind: "local" as const, path: "/other/machine",
+    label: mode === "mounted name fallback" ? "Project 1" : "Remote checkout", repositoryKey: "github.com/fixture/first" };
   const pins = { source: {}, appendsPins: true as const, prepare: async () => (index: Awaited<ReturnType<typeof live.read>>) =>
     appendViewerNavigationPins({ ...index, localInstanceId: "viewer" }, [{ ...root(1), id: "mount", pinnedRank: "100",
       linkedDirectories: [remoteLink], checkoutProject: { key: "directory:/other/machine", label: remoteLink.label, repositoryKey: remoteLink.repositoryKey },
@@ -88,12 +95,12 @@ it.each([
     const instanceId = request.federationTarget?.scope === "remote" ? request.federationTarget.instanceId : undefined;
     return store.readPage({ scopeKey: instanceId ?? "viewer", loadIndex: async () => {
       const index = await live.read(undefined, { federated: Boolean(instanceId) });
-      return mode === "mounted" && !instanceId ? live.viewer(index, pins, "viewer") : index;
+      return mounted && !instanceId ? live.viewer(index, pins, "viewer") : index;
     }, request });
   } });
   try {
     await live.read();
-    const demand = new Map<string, NavigationQueryRequest>(directories.map(({ key }) => [key, { protocol: 2, consumer: "main-sidebar",
+    const demand = new Map<string, NavigationQueryRequest>(directories.slice(0, directoryCount).map(({ key }) => [key, { protocol: 2, consumer: "main-sidebar",
       inventory: target ? "owner" : "viewer", federationTarget: target, query: { kind: "directory", directoryKey: key } }]));
     for (let peer = 0; peer < peerCount; peer++) demand.set(`peer-${peer}`, { protocol: 2, consumer: "main-sidebar", inventory: "owner",
       federationTarget: { scope: "remote", instanceId: `peer-${peer}` }, query: { kind: "directory", directoryKey: changedKey } });
@@ -121,20 +128,25 @@ it.each([
       reconciled = undefined;
       const before = new Map([...window.getSnapshot().resources].map(([id, { state }]) => [id, state.page?.countsRevision]));
       if (mode === "concurrent row change" && i === 1) threads[1] = { ...threads[1]!, title: "Renamed during reconciliation" };
-      await status.writeDirectoryGitStatusEntry({ directoryKey: changedKey, fetchedAt: i + 1, gitStatus });
+      const keys = mode === "coalesced writes" ? [changedKey, directories[1]!.key] : [changedKey];
+      await Promise.all(keys.map((directoryKey) => status.writeDirectoryGitStatusEntry({ directoryKey, fetchedAt: i + 1, gitStatus })));
       expect(reads).toEqual([]);
       for (let turn = 0; turn < 8 && !reconciled; turn++) await new Promise<void>((resolve) => setImmediate(resolve));
       expect(reconciled).toBeDefined();
       await reconciled;
       const selection = window.getSnapshot().resources.get(changedKey)?.state.page?.selectionDirectory;
       expect(selection?.gitStatus?.currentBranch).toBe(gitStatus.currentBranch);
-      if (mode === "mounted") expect(selection?.counts.total).toBe(i === 0 ? 2 : 1);
+      if (mounted) expect(selection?.counts.total).toBe(i === 0 ? 2 : 1);
+      if (fallback) {
+        // An origin match overrides the old name or fetch-remote match, then releases it.
+        expect(window.getSnapshot().resources.get(directories[1]!.key)?.state.page?.selectionDirectory?.counts.total).toBe(i === 0 ? 1 : 2);
+      }
       const changed = [...window.getSnapshot().resources].filter(([id, { state }]) => before.get(id) !== state.page?.countsRevision).map(([id]) => id);
       const published = i === 2 ? [] : mode === "off-page secondary" ? [changedKey, "children", "selection"]
-        : mode === "concurrent row change" && i === 1 ? [changedKey, directories[1]!.key] : [changedKey];
+        : (mode === "concurrent row change" && i === 1) || fallback ? [changedKey, directories[1]!.key] : keys;
       expect(changed).toEqual(published);
       expect(reads.filter(({ federationTarget }) => federationTarget?.scope === "remote" && federationTarget.instanceId.startsWith("peer-"))).toEqual([]);
-      const expectedReads = mode === "mounted" || mode === "overlong reconciliation key" ? directoryCount
+      const expectedReads = fallback ? (i === 2 ? 1 : 2) : mode === "overlong reconciliation key" ? directoryCount
         : keyLength ? 1 : published.length + Number(mode === "filtered");
       expect(reads).toHaveLength(expectedReads);
     }

@@ -19,6 +19,7 @@ import {
   navigationQueryEventRequiresRefresh,
   navigationWorkingStatePath,
   readNavigationDirectoryScope,
+  readReconciledDirectoryGit,
   readNavigationSidebarEnrichmentRows,
 } from "@pwragent/shared/navigation-query-events";
 import { DIRECTORY_GIT_PROOF_MAX_KEY_LENGTH, NAVIGATION_WINDOW_PROJECT_PROOF_LIMIT, navigationThreadKeyBytes, readDirectoryGitProof, readDirectoryGitRevisions, readNavigationMetadataDependencies, sharedNavigationThreadKeyBytes } from "@pwragent/shared/navigation-metadata-dependencies";
@@ -190,7 +191,7 @@ type Resource = {
     trigger?: string;
     seen?: { batches: Map<string, number>; count: number; diagnosticGeneration?: number };
   };
-  directoryGitRead?: { notice?: DirectoryGitNotice & { key: string; batch: number; trigger?: string } };
+  directoryGitRead?: { notice?: { key: string; revisions: NavigationDirectoryGitRevisions; batch: number; trigger?: string } };
   /** A correlated viewer pin publication is waiting for this resource. */
   pinPublicationPending?: boolean;
   refreshAfterPending: boolean;
@@ -232,12 +233,14 @@ type OwnerPageProof = {
   gitBytes: number;
   bytes: number;
 };
-type DirectoryGitNotice = { key?: string; revisions: NavigationDirectoryGitRevisions };
+type DirectoryGitChanges = ReadonlyMap<string, NavigationDirectoryGitRevisions>;
 type RetainableState = { state: NavigationPageState; ownerProof?: OwnerPageProof };
 
-function directoryGitChanged(proof: NonNullable<NavigationQueryPage["directoryGitProof"]>, key: string, revisions: NavigationDirectoryGitRevisions): boolean {
-  const revision = proof.directories.find(([directory]) => directory === key)?.[1];
-  return revision !== undefined && revision !== revisions.repository && revision !== revisions.descriptor;
+function directoryGitChanged(proof: NonNullable<NavigationQueryPage["directoryGitProof"]>, changes: DirectoryGitChanges): boolean {
+  return proof.directories.some(([key, revision]) => {
+    const revisions = changes.get(key);
+    return revisions && revision !== revisions.repository && revision !== revisions.descriptor;
+  });
 }
 type WindowProjectProof = { keys?: readonly string[]; lookup?: PromiseWithResolvers<void> };
 type ReplyDiagnostic = ReturnType<typeof navigationDiagnosticPageShape> & {
@@ -912,10 +915,15 @@ export class NavigationWindowQueries {
     const reconciledBackend = notification?.method === "navigation/invalidated" && method === NAVIGATION_LIVE_INDEX_RECONCILED_METHOD
       ? notification.params.directoryGitBackend : undefined;
     const gitRevisions = notification?.method === "navigation/directoryGitStatus/updated"
-      || (notification?.method === "navigation/invalidated" && (method === "navigation/directoryGitStatus/updated" || reconciledBackend !== undefined))
+      || (notification?.method === "navigation/invalidated" && method === "navigation/directoryGitStatus/updated")
       ? readDirectoryGitRevisions(notification.params?.directoryGitRevisions) : undefined;
-    const directoryGit: DirectoryGitNotice | undefined = gitRevisions
-      ? { key: typeof params?.directoryKey === "string" ? params.directoryKey : undefined, revisions: gitRevisions } : undefined;
+    // An empty map is a revision-only peer notice. It can defer to the
+    // pin-summary cache, but cannot exclude a direct owner dependency.
+    const directoryGit: DirectoryGitChanges | undefined = gitRevisions
+      ? new Map(params?.directoryKey && typeof params.directoryKey === "string" ? [[params.directoryKey, gitRevisions]] : [])
+      : reconciledBackend !== undefined && notification?.method === "navigation/invalidated"
+        ? readReconciledDirectoryGit(notification.params.directoryGitChanges) : undefined;
+    const single = directoryGit?.size === 1 ? directoryGit.entries().next().value : undefined;
     for (const resource of this.resources.values()) {
       if (id && resource.value.id !== id) continue;
       const request = resource.value.state.request;
@@ -929,14 +937,15 @@ export class NavigationWindowQueries {
       count++;
       // A complete settled proof can exclude a longer key. Bound only the
       // keys we keep while waiting for a transport response.
-      if (git?.key && git.key.length <= DIRECTORY_GIT_PROOF_MAX_KEY_LENGTH && event && resource.directoryGitRead && !resource.invalidated
+      if (git && single && single[0].length <= DIRECTORY_GIT_PROOF_MAX_KEY_LENGTH && event && resource.directoryGitRead && !resource.invalidated
         && federationTargetsEqual(request.federationTarget, event.federationTarget)) {
+        const [key, revisions] = single;
         const { notice } = resource.directoryGitRead;
-        if (!notice || (notice.key === git.key && notice.revisions.repository === git.revisions.repository
-          && notice.revisions.descriptor === git.revisions.descriptor)) {
+        if (!notice || (notice.key === key && notice.revisions.repository === revisions.repository
+          && notice.revisions.descriptor === revisions.descriptor)) {
           // Only the returning generation can establish its dependencies.
           // Keep one observation. A different write uses the ordinary fence.
-          resource.directoryGitRead.notice ??= { key: git.key, revisions: git.revisions, batch, trigger: navigationDiagnosticTrigger(event) };
+          resource.directoryGitRead.notice ??= { key, revisions, batch, trigger: navigationDiagnosticTrigger(event) };
           continue;
         }
       }
@@ -1060,7 +1069,7 @@ export class NavigationWindowQueries {
     if (!notice || resource.invalidated) return false;
     const page = candidate?.state.page;
     const proof = page?.coverage.state === "complete" ? candidate?.ownerProof?.directoryGitProof ?? this.ownerPageProofs.get(page)?.directoryGitProof : undefined;
-    if (proof && !directoryGitChanged(proof, notice.key, notice.revisions)) return false;
+    if (proof && !directoryGitChanged(proof, new Map([[notice.key, notice.revisions]]))) return false;
     resource.diagnosticBatch = notice.batch;
     resource.diagnosticCause = "metadata";
     resource.diagnosticTrigger = notice.trigger;
@@ -1240,7 +1249,7 @@ export class NavigationWindowQueries {
   }
 
   private eventAffectsResource(resource: Resource, event: AgentEvent, directoryScope?: readonly string[],
-    directoryGit?: DirectoryGitNotice, activityIndex?: ActivityDirectoryIndex): boolean | NavigationSeenReason {
+    directoryGit?: DirectoryGitChanges, activityIndex?: ActivityDirectoryIndex): boolean | NavigationSeenReason {
     const request = resource.value.state.request;
     const params = event.notification.params as { sourceMethod?: unknown; threadId?: unknown; worktreePath?: unknown; directoryKey?: unknown; instanceId?: string;
       rowChanges?: Array<{ backend: AgentEvent["backend"]; threadId: string; ownerInstanceId: string }> };
@@ -1300,10 +1309,10 @@ export class NavigationWindowQueries {
       // cannot rule out a status change that makes that attachment visible.
       return true;
     }
-    if (directoryGit?.key && federationTargetsEqual(request.federationTarget, event.federationTarget)
+    if (directoryGit?.size && federationTargetsEqual(request.federationTarget, event.federationTarget)
       && !resource.membershipUncertain && !resource.pending && !resource.value.state.stale && page?.coverage.state === "complete") {
       const proof = this.ownerPageProofs.get(page)?.directoryGitProof;
-      if (proof) return directoryGitChanged(proof, directoryGit.key, directoryGit.revisions);
+      if (proof) return directoryGitChanged(proof, directoryGit);
     }
     const trayCoveredByIndex = indexCoversTrayActivity(activityIndex, request, page, Boolean(childRows));
     const scopedActivity = method === "turn/started" && directoryScope !== undefined && request.query.kind === "children"

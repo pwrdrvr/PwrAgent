@@ -3,7 +3,7 @@ import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { normalizeRenamedTitleSource } from "@pwragent/shared/contracts/normalized-app-server";
 import type { AppServerBackendKind, AppServerBackendScope, AppServerThreadSummary, CodexNativeSubAgentSummary } from "@pwragent/shared/contracts/normalized-app-server";
 import { buildThreadIdentityKey, parseThreadIdentityKey, type NavigationDirectoryGitRevisions, type NavigationDirectorySummary, type NavigationThreadSummary, type NavigationIdentity } from "@pwragent/shared/contracts/navigation";
-import { NAVIGATION_INVALIDATION_IDENTITY_MAX_LENGTH, NAVIGATION_LIVE_INDEX_RECONCILED_METHOD, NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD, navigationInvalidationMayChangeMembership, navigationQueryEventRequiresRefresh } from "@pwragent/shared/navigation-query-events";
+import { NAVIGATION_DIRECTORY_SCOPE_MAX_KEYS, NAVIGATION_LIVE_INDEX_RECONCILED_METHOD, NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD, navigationInvalidationMayChangeMembership, navigationQueryEventRequiresRefresh, readReconciledDirectoryGit } from "@pwragent/shared/navigation-query-events";
 import { isThreadExecutionMode } from "@pwragent/shared/thread-execution-mode";
 import { compactNavigationProviderRow } from "@pwragent/shared/navigation-state";
 import { createNavigationQuerySnapshot, replaceNavigationQueryMember, replaceNavigationQueryRows, navigationDirectoryGitRevisions, navigationQuerySnapshotAuxiliaryBytes, navigationSettledThreadKeys, setNavigationQuerySnapshotTrayBudget,
@@ -20,7 +20,10 @@ type ProviderRow = AppServerThreadSummary & {
   liveNativeSubAgents?: CompactLiveNativeSubAgent[];
 };
 type ApplyViewer = (index: NavigationQueryIndex) => NavigationQueryIndex;
-type ReconciledDirectoryGit = { directoryKey: string; directoryGitRevisions: NavigationDirectoryGitRevisions; directoryGitBackend: AppServerBackendScope };
+type ReconciledDirectoryGit = {
+  directoryGitChanges: { key: string; revisions: NavigationDirectoryGitRevisions }[];
+  directoryGitBackend: AppServerBackendScope;
+};
 export type NavigationViewerProjection = {
   source: object;
   /** Local rows and directory positions precede all mounted peers. */
@@ -104,24 +107,25 @@ type Source = {
   failed(error: unknown): void;
 };
 
-/** Certify one changed descriptor only when every other directory input stayed equal. */
+/** Certify coalesced writes only when every other directory input stayed equal. */
 function reconcileDirectories(before: readonly NavigationDirectorySummary[], after: readonly NavigationDirectorySummary[],
   backend: AppServerBackendScope): boolean | ReconciledDirectoryGit {
   if (before.length !== after.length) return true;
-  let changed: ReconciledDirectoryGit | undefined;
+  const changes: ReconciledDirectoryGit["directoryGitChanges"] = [];
   for (let i = 0; i < before.length; i++) {
     const previous = before[i]!;
     const next = after[i]!;
     if (previous === next || JSON.stringify(previous) === JSON.stringify(next)) continue;
-    if (changed || !next.key || next.key.length > NAVIGATION_INVALIDATION_IDENTITY_MAX_LENGTH) return true;
+    if (changes.length === NAVIGATION_DIRECTORY_SCOPE_MAX_KEYS) return true;
     const { gitStatus: previousStatus, ...previousDirectory } = previous;
     const { gitStatus, ...directory } = next;
     if (isDeepStrictEqual(previousStatus, gitStatus) || !isDeepStrictEqual(previousDirectory, directory)) return true;
     const revisions = navigationDirectoryGitRevisions(gitStatus);
     if (!revisions) return true;
-    changed = { directoryKey: directory.key, directoryGitRevisions: revisions, directoryGitBackend: backend };
+    changes.push({ key: directory.key, revisions });
   }
-  return changed ?? false;
+  if (!changes.length) return false;
+  return readReconciledDirectoryGit(changes) ? { directoryGitChanges: changes, directoryGitBackend: backend } : true;
 }
 
 function setsEqual(left: ReadonlySet<string> | undefined, right: ReadonlySet<string> | undefined): boolean {

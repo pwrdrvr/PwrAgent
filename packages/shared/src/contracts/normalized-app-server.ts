@@ -3315,8 +3315,9 @@ export type AppServerNotification =
         ciWatchMarksChanged?: false;
         directoryKey?: string;
         directoryGitRevisions?: NavigationDirectoryGitRevisions;
-        /** Provider scope of a live reconciliation limited to one directory's Git status. */
+        /** Complete Git-only delta of one provider's reconciled inventory. */
         directoryGitBackend?: AppServerBackendScope;
+        directoryGitChanges?: readonly { key: string; revisions: NavigationDirectoryGitRevisions }[];
         threadId?: string;
         threadIds?: string[];
         settled?: boolean;
