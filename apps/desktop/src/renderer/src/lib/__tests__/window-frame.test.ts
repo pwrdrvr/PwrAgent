@@ -1,3 +1,4 @@
+import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   __resetWindowFrameForTests,
@@ -46,7 +47,49 @@ afterEach(() => {
   });
 });
 
+function replayFramePushes(pushes: readonly boolean[]): void {
+  const api = stubDesktopApi();
+  startWindowFrameSync("linux");
+  const listener = vi.fn();
+  const unsubscribe = subscribeWindowFrame(listener);
+  const root = document.documentElement;
+  const observer = new MutationObserver(() => {});
+  observer.observe(root, { attributes: true, attributeFilter: ["data-window-frame"] });
+  let previous = false;
+  let transitions = 0;
+  let writes = 0;
+  try {
+    for (const next of pushes) {
+      api.emit(next);
+      if (next !== previous) transitions += 1;
+      previous = next;
+      writes += observer.takeRecords().length;
+      expect(isWindowMaximized()).toBe(next);
+      expect(root.dataset.windowFrame).toBe(next ? "maximized" : "restored");
+    }
+    expect({ writes, notifications: listener.mock.calls.length })
+      .toEqual({ writes: transitions, notifications: transitions });
+  } finally {
+    observer.disconnect();
+    unsubscribe();
+    __resetWindowFrameForTests();
+  }
+}
+
 describe("window frame state", () => {
+  it.each([
+    { state: "restored", pushes: [false] },
+    { state: "maximized", pushes: [true, true] },
+  ])("leaves the frame attribute untouched when a load repeats the $state state", ({ pushes }) => {
+    replayFramePushes(pushes);
+  });
+
+  it("writes the frame attribute once per transition for arbitrary report sequences", () => {
+    fc.assert(fc.property(fc.array(fc.boolean(), { minLength: 1, maxLength: 24, size: "max" }), replayFramePushes), {
+      numRuns: Number(process.env.MBT_RUNS ?? 5),
+    });
+  });
+
   it("stamps the restored default before anything arrives", () => {
     // The hairline paints on the first frame, so the attribute cannot wait
     // for an IPC round trip.

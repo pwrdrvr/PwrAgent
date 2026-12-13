@@ -413,7 +413,7 @@ const snapshots: Record<string, FactoryAutopilotProjectSnapshot> = {
     repoPolicyFound: false,
     policy: {
       source: { ref: "refs/remotes/origin/main", commitOid: BASE_OID, path: ".pwragent/FACTORY.md", found: false },
-      autopilot: { mode: "off", dailySpendUsd: 60, maxConcurrentRuns: 3 },
+      autopilot: { mode: params.get("autopilot") === "semi-auto" ? "semi_auto" : "off", dailySpendUsd: 60, maxConcurrentRuns: 3 },
       intake: { label: "factory", redMain: true, linearTeam: "PWR" },
       triage: { specNeededThreshold: 0.65, sensitiveForcesHuman: true },
       verify: { commands: [], uiPaths: [] },

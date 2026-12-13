@@ -25,6 +25,13 @@ export type ControllableWindow = Pick<
   isMinimizable?: () => boolean;
 };
 
+const minimizeAndCloseOnly = new WeakSet<ControllableWindow>();
+
+/** Apply a fixed window's control policy even when Electron reports it as maximizable on Linux. */
+export function restrictWindowToMinimizeAndClose(window: ControllableWindow): void {
+  minimizeAndCloseOnly.add(window);
+}
+
 /**
  * Run one control action.
  *
@@ -40,6 +47,7 @@ export function applyWindowControl(
   action: unknown,
 ): void {
   if (window.isDestroyed()) return;
+  if (minimizeAndCloseOnly.has(window) && action !== "minimize" && action !== "close") return;
 
   switch (action) {
     case "minimize":
