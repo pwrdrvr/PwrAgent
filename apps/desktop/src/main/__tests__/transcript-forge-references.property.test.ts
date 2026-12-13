@@ -294,6 +294,33 @@ describe("transcript forge references", () => {
     service.clear();
   });
 
+  // Review: with no gh login or the forge switched off, every read failed and
+  // the chip loaded forever where the author's plain link used to be.
+  it("falls back to the authored link after repeated failures, and recovers", async () => {
+    let up = false;
+    const kinds = new ForgeNumberKinds();
+    const service = new TranscriptForgeReferences({
+      kinds: () => kinds,
+      fetchers: {
+        isAllowed: () => true,
+        resolveGithubNumbers: async (_repository, numbers) => up
+          ? new Map(numbers.map((number) => [number, { kind: "issue", issue: { ...identity(number), kind: "issue", url: forgeReferenceWebUrl(identity(number), "issue"), state: "open" } } as GithubNumberAnswer]))
+          : undefined,
+        readGithubStack: async () => undefined,
+        readGitlabIssue: async () => undefined,
+      },
+    });
+    const publish = vi.fn();
+    service.set(1, { removedUrls: [], updates: [{ url: "https://github.com/example/project/issues/11", visible: true }] }, publish);
+    await vi.advanceTimersByTimeAsync(100 + 15_000 + 30_000 + 1_000);
+    expect(publish).toHaveBeenLastCalledWith({ statuses: [expect.objectContaining({ reference: expect.objectContaining({ kind: "missing" }) })] });
+    expect(kinds.read(identity(11))).toBeUndefined();
+    up = true;
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(publish).toHaveBeenLastCalledWith({ statuses: [expect.objectContaining({ reference: expect.objectContaining({ kind: "issue" }) })] });
+    service.clear();
+  });
+
   it("shares one read between two windows showing the same number", async () => {
     const forge = fakeForge(new Map([[11, "open_issue"]]));
     const service = new TranscriptForgeReferences({ fetchers: forge.fetchers, kinds: () => new ForgeNumberKinds() });

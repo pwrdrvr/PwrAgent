@@ -4,7 +4,7 @@ import {
   type ParsedForgeReference,
 } from "@pwragent/shared/contracts/forge-references";
 import { buildPullRequestStatusKey, type PrSummary } from "@pwragent/shared/contracts/navigation";
-import { useCallback, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { useTranscriptForgeReference } from "../../lib/transcript-forge-references";
 import { useTranscriptPullRequestState } from "../../lib/transcript-pr-status";
 import { parsePullRequestUrl, useLivePullRequestNumber } from "../../lib/pull-request-links";
@@ -12,7 +12,11 @@ import { ForgeReferenceChip } from "./ForgeReferenceChip";
 import { PrChip } from "./PrChip";
 import { useTranscriptPrContext } from "./transcript-pr-context";
 
-export function PullRequestLinkChip(props: { pr: PrSummary }) {
+export function PullRequestLinkChip(props: {
+  pr: PrSummary;
+  /** The authored link, shown if the number turns out to name nothing. */
+  fallback?: ReactNode;
+}) {
   const key = buildPullRequestStatusKey(props.pr);
   const [interest, setInterest] = useState({ key, seen: false, visible: false });
   const onVisibilityChange = useCallback((visible: boolean) => {
@@ -28,13 +32,22 @@ export function PullRequestLinkChip(props: { pr: PrSummary }) {
   // GitHub numbers issues and stacks in the PR sequence, so a PR link can
   // name either. Main found that this one does: resolve it as what it is.
   const reference = notPullRequest ? parseForgeReferenceUrl(props.pr.url) : undefined;
+  // The PR chip and its visibility observer are gone while the forge chip
+  // stands in: stop claiming the PR is on screen, or a number that becomes a
+  // PR later would poll at the focused rate.
+  const handedOver = Boolean(reference);
+  useEffect(() => {
+    if (handedOver) onVisibilityChange(false);
+  }, [handedOver, onVisibilityChange]);
   if (reference) {
     return (
       <ForgeReferenceLinkChip reference={reference} fromPullRequest>
-        <a className="transcript-message__link" href={props.pr.url} onClick={(event) => {
-          event.preventDefault();
-          openPullRequest(props.pr.url);
-        }} title={props.pr.url}>{`${props.pr.org}/${props.pr.repo}#${props.pr.number}`}</a>
+        {props.fallback ?? (
+          <a className="transcript-message__link" href={props.pr.url} onClick={(event) => {
+            event.preventDefault();
+            openPullRequest(props.pr.url);
+          }} title={props.pr.url}>{props.pr.url}</a>
+        )}
       </ForgeReferenceLinkChip>
     );
   }

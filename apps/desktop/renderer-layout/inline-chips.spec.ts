@@ -18,6 +18,9 @@ const CHIPS: Record<InlineChipKind, { chip: string; label: string }> = {
   pullRequest: { chip: ".pr-chip", label: ".pr-chip__label" },
   skill: { chip: ".skill-chip", label: ".skill-chip__label" },
   directory: { chip: ".directory-chip", label: ".skill-chip__label" },
+  issue: { chip: ".pr-chip", label: ".pr-chip__label" },
+  closedIssue: { chip: ".pr-chip", label: ".pr-chip__label" },
+  stack: { chip: ".pr-chip", label: ".pr-chip__label" },
 };
 
 const TEXT_SIZES = { xs: "12px", md: "14px", xl: "16px" } as const;
@@ -36,6 +39,10 @@ async function open(page: Page, textSize: keyof typeof TEXT_SIZES) {
     // Anything the render itself requested settles before measuring.
     await document.fonts.ready;
   }, textSize);
+  // Issue and stack chips answer after they are first seen.
+  await page.waitForFunction(() => document.querySelectorAll("[data-forge-reference] .pr-chip__mark").length === 3
+    && !document.querySelector(".pr-chip--issue-unknown")
+    && Boolean(document.querySelector(".pr-chip__layers")));
 }
 
 for (const textSize of Object.keys(TEXT_SIZES) as Array<keyof typeof TEXT_SIZES>) {

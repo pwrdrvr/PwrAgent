@@ -170,6 +170,15 @@ describe("issue and stack chips in a transcript", () => {
     expect(screen.getByRole("link")).toHaveAttribute("href", pullUrl);
   });
 
+  it("keeps the authored text when a PR link names nothing", async () => {
+    const h = harness();
+    const pullUrl = "https://github.com/pwrdrvr/PwrSnap/pull/9999";
+    render(<PullRequestLinkProvider threads={[]}><ThreadMarkdown text={`[the signing follow-up](${pullUrl})`} /></PullRequestLinkProvider>);
+    h.notPullRequest("github.com/pwrdrvr/pwrsnap#9999");
+    h.answer("github.com/pwrdrvr/pwrsnap#9999", { ...identity, number: 9999, kind: "missing" });
+    expect(screen.getByRole("link", { name: "the signing follow-up" })).toHaveAttribute("href", pullUrl);
+  });
+
   it.each([
     "https://gitlab.example.com/group/project/-/issues/3",
     "https://github.example.com/o/r/issues/3",

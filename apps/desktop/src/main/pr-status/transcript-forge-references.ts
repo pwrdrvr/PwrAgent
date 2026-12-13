@@ -26,6 +26,11 @@ export const SETTLED_REFRESH_MS = 30 * 60_000;
  */
 export const REFRESH_BATCH_WINDOW_MS = 30_000;
 const FIRST_RETRY_MS = 15_000;
+/**
+ * Failed reads before a chip with no answer falls back to the authored link
+ * (no gh login, the forge switched off, offline). Reads continue on backoff.
+ */
+export const FAILURES_BEFORE_FALLBACK = 3;
 const MAX_RETRY_MS = 10 * 60_000;
 /** Numbers per GitHub kind query: one repository, one aliased document. */
 export const GITHUB_KIND_QUERY_LIMIT = 25;
@@ -346,6 +351,14 @@ export class TranscriptForgeReferences {
     entry.inFlight = false;
     entry.failures += 1;
     entry.retryAt = this.now + Math.min(FIRST_RETRY_MS * 2 ** (entry.failures - 1), MAX_RETRY_MS);
+    if (entry.reference || entry.failures < FAILURES_BEFORE_FALLBACK) return;
+    // Nothing answered: show the authored link instead of a chip that loads
+    // forever. No kind is recorded, so the PR poll learns nothing from it.
+    const failures = entry.failures;
+    const retryAt = entry.retryAt;
+    this.settle(entry, { ...identityOf(entry.identity), kind: "missing" });
+    entry.failures = failures;
+    entry.retryAt = retryAt;
   }
 
   private settle(entry: Entry, reference: ForgeReferenceResolution): void {
