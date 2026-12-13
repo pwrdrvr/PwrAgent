@@ -7,8 +7,10 @@ import type {
   NavigationIdentity,
   NavigationQueryRequest,
   NavigationReactionFilter,
+  NavigationThreadFilter,
 } from "@pwragent/shared/contracts/navigation";
 import { normalizeNavigationReactionFilter } from "@pwragent/shared/navigation-reaction-filter";
+import { normalizeNavigationThreadFilter } from "@pwragent/shared/navigation-thread-filter";
 import { navigationIdentityKey } from "./navigation-query-state";
 import type { NavigationPresentedThread } from "./navigation-loaded-rows";
 
@@ -51,8 +53,8 @@ export type ReactionFilterLens = "attention" | "drafts" | "inbox" | "recents";
 
 /**
  * The lenses an emoji selection narrows: each has an Emoji section on its
- * lens card. Directories has none until projects, trays and their counts
- * have rules for a filter.
+ * lens card. Directories' chips belong to its own thread filter
+ * (`directoryFilter`), which keeps projects as the grouping.
  */
 export function lensFiltersByReaction(browseMode: string): browseMode is ReactionFilterLens {
   return browseMode === "attention" || browseMode === "drafts" || browseMode === "inbox" || browseMode === "recents";
@@ -64,6 +66,19 @@ export function lensFiltersByReaction(browseMode: string): browseMode is Reactio
  * list treats them as one, and the list waits for none of them.
  */
 export const DRAFT_REACTIONS_RESOURCE_PREFIX = "draft-reactions:";
+
+/**
+ * Under a Directories filter, the projects the owner says have a match, or
+ * `undefined` when no listed project carries a match count: an owner that
+ * predates the filter, which lists every project and leaves the viewer to
+ * filter each one's rows.
+ */
+export function directoryFilterMatchedKeys(
+  directories: readonly Pick<NavigationDirectoryRow, "key" | "threadFilterMatchCount">[],
+): ReadonlySet<string> | undefined {
+  if (!directories.some((directory) => directory.threadFilterMatchCount !== undefined)) return undefined;
+  return new Set(directories.flatMap((directory) => (directory.threadFilterMatchCount ?? 0) > 0 ? [directory.key] : []));
+}
 
 /** The Settled section starts folded: open only by an explicit choice, here or saved on the owner. */
 export function directorySettledOpen(
@@ -118,6 +133,12 @@ export function buildNavigationWindowDemand(params: {
    * itself; Directories ignores it.
    */
   reactionFilter?: NavigationReactionFilter;
+  /**
+   * The Directories lens's thread filter, from its card. Sent with the
+   * directory index and each project's Pinned and Unpinned pages; ignored by
+   * every other lens.
+   */
+  directoryFilter?: NavigationThreadFilter;
 }): Map<string, NavigationQueryRequest> {
   const demand = new Map<string, NavigationQueryRequest>();
   const request = (query: NavigationQueryRequest["query"], pageSize = 10): NavigationQueryRequest => ({
@@ -128,8 +149,10 @@ export function buildNavigationWindowDemand(params: {
   const reactionFilter = lensFiltersByReaction(params.browseMode)
     ? normalizeNavigationReactionFilter(params.reactionFilter) : undefined;
   const reactions = reactionFilter ? { reactions: reactionFilter } : {};
+  const threadFilter = params.browseMode === "directories" ? normalizeNavigationThreadFilter(params.directoryFilter) : undefined;
   // Descriptors provide authoritative counts for collapsed directories and all lenses.
-  demand.set("directory-index", request({ kind: "directory-index" }, 100));
+  // A Directories filter lists only projects with a match; counts stay whole.
+  demand.set("directory-index", request({ kind: "directory-index", ...(threadFilter ? { threadFilter } : {}) }, 100));
   if (params.selectedRef) {
     demand.set("selected-context", { ...request({ kind: "exact", identities: [params.selectedRef], includeAncestry: true,
       ...(params.browseMode === "directories" ? { ancestryScope: "directory" as const } : {}) }, 100),
@@ -145,7 +168,21 @@ export function buildNavigationWindowDemand(params: {
   if (missingSelectedDirectories.length) {
     demand.set("selected-directories", request({ kind: "directory-index", keys: missingSelectedDirectories }, 100));
   }
-  if (params.browseMode === "directories") {
+  if (params.browseMode === "directories" && threadFilter) {
+    // A filtered project opens for the view, without its saved fold, and
+    // lists its matches flat: no Settled or Snoozed section, no trays. An
+    // owner that predates the filter sends no match counts, so its projects
+    // keep their folds and the viewer filters their rows.
+    const matched = directoryFilterMatchedKeys(params.directories);
+    for (const directory of params.directories) {
+      if (params.removedDirectoryKeys?.includes(directory.key)) continue;
+      const expanded = matched ? matched.has(directory.key)
+        : params.expandedByKey[directory.key] ?? params.selectedDirectoryKeys?.includes(directory.key) ?? false;
+      if (!expanded) continue;
+      demand.set(`directory-pins:${directory.key}`, request({ kind: "directory", directoryKey: directory.key, roots: "pinned", threadFilter }));
+      demand.set(`directory:${directory.key}`, request({ kind: "directory", directoryKey: directory.key, roots: "unpinned", threadFilter }));
+    }
+  } else if (params.browseMode === "directories") {
     const orderedDirectories = [...params.directories].sort((left, right) => Number(params.selectedDirectoryKeys?.includes(right.key) ?? false) - Number(params.selectedDirectoryKeys?.includes(left.key) ?? false));
     for (const directory of orderedDirectories) {
       if (params.removedDirectoryKeys?.includes(directory.key)) continue;
@@ -235,7 +272,8 @@ export function buildNavigationWindowDemand(params: {
     .filter((directory) => (directory.settledRootCount ?? 0) > 0).map((directory) => directory.key));
   const snoozedDirectoryKeys = new Set(params.directories
     .filter((directory) => (directory.snoozedRootCount ?? 0) > 0).map((directory) => directory.key));
-  for (const parent of params.disclosedParents ?? []) {
+  // A filtered Directories draws each match as its own row, with no tray.
+  for (const parent of threadFilter ? [] : params.disclosedParents ?? []) {
     const directoryKey = params.browseMode === "directories"
       ? params.disclosedParentDirectoryKeys?.get(navigationIdentityKey(parent)) : undefined;
     if (directoryKey) {

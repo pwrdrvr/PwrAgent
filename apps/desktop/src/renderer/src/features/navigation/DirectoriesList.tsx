@@ -4,7 +4,7 @@ import type { NavigationPresentationOrder } from "./navigation-presentation-orde
 import { navigationThreadSelectionKey } from "../../lib/navigation-query-state";
 import type { NavigationPresentedThread } from "../../lib/navigation-loaded-rows";
 import type { useBoundedNavigationWindow } from "../../lib/useBoundedNavigationWindow";
-import { buildPagedDirectoryPresentation, type PagedDirectoryPresentation } from "./paged-directory-presentation";
+import { buildFilteredDirectoryPresentation, buildPagedDirectoryPresentation, type PagedDirectoryPresentation } from "./paged-directory-presentation";
 import { usePagedDirectoryChildren } from "./usePagedDirectoryChildren";
 import { settledSectionOf, useSettledAutoFold } from "./useSettledAutoFold";
 import { shouldShowUnpinnedDivider } from "./unpinned-divider";
@@ -153,6 +153,17 @@ const PROJECT_REVEAL_FLASH_MS = 1200;
 
 type DirectoriesListProps = {
   presentationOrder?: NavigationPresentationOrder;
+  /**
+   * The Directories thread filter, while one is on: every listed project
+   * opens for the view (its saved fold untouched) and draws only the threads
+   * `matches` accepts, each as its own row, with no Unpinned, Snoozed or
+   * Settled section. `openKeys` are the projects the owner says match; absent
+   * (an owner that predates the filter), each project keeps its fold.
+   */
+  threadFilter?: {
+    matches: (thread: NavigationThreadSummary) => boolean;
+    openKeys?: ReadonlySet<string>;
+  };
   /**
    * Threads still starting, and sub-threads still being written. Each
    * renders in the slot its thread will take: under its parent, or in its
@@ -1508,9 +1519,11 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
       props.selectedDirectoryKeys?.has(directory.key),
     );
     const selectedThreadInDirectory = props.selectedThreadDirectoryKeys?.includes(directory.key) ?? false;
-    const expanded =
-      expandedByKey[directory.key] ??
-      (selectedLaunchpad || selectedThreadInDirectory || selectedStartingDirectoryKeys.has(directory.key));
+    const threadFilter = props.threadFilter;
+    const expanded = threadFilter?.openKeys
+      ? threadFilter.openKeys.has(directory.key)
+      : expandedByKey[directory.key] ??
+        (selectedLaunchpad || selectedThreadInDirectory || selectedStartingDirectoryKeys.has(directory.key));
     const { local: activeThreadCount, remote: remoteActiveThreadCount } =
       splitProjectTurnCounts(directory.counts, isFederationViewerWindow());
     const activeThreadLabel = remoteActiveThreadCount > 0
@@ -1554,8 +1567,10 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
     ]
       .filter((label): label is string => Boolean(label))
       .join(", ");
-    const expandedThreadModel =
-      expanded ? buildPagedDirectoryPresentation({ directory, selectionAncestry: props.pagedNavigation?.selectionAncestry, presentationOrder: props.presentationOrder, resources: props.pagedNavigation?.resources ?? new Map(), threadsByKey, children: pagedChildren, now: props.snoozeClockNow }) : EMPTY_EXPANDED_DIRECTORY_THREAD_MODEL;
+    const expandedThreadModel = !expanded ? EMPTY_EXPANDED_DIRECTORY_THREAD_MODEL
+      : threadFilter ? buildFilteredDirectoryPresentation({ directory, presentationOrder: props.presentationOrder,
+        resources: props.pagedNavigation?.resources ?? new Map(), threadsByKey, matches: threadFilter.matches })
+      : buildPagedDirectoryPresentation({ directory, selectionAncestry: props.pagedNavigation?.selectionAncestry, presentationOrder: props.presentationOrder, resources: props.pagedNavigation?.resources ?? new Map(), threadsByKey, children: pagedChildren, now: props.snoozeClockNow });
     const { childThreadsByParentKey, ownerChildOrder, ordinaryChildCounts } = expandedThreadModel;
     // One tray per top-level row, holding its whole descendant subtree in
     // depth-first order. The owner keys each child under its *true* parent, so
@@ -1810,7 +1825,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
     const startingRootSlot = !directoryThreadsCollapsed
       ? "unpinned"
       : (directory.pinnedRootCount ?? 0) > 0 ? "pinned" : "selected";
-    const unpinnedDividerShown = shouldShowUnpinnedDivider({
+    const unpinnedDividerShown = !threadFilter && shouldShowUnpinnedDivider({
       kind: directory.kind,
       hasUnpinnedRows: directoryUnpinnedThreadCount > 0
         || (startingRootSlot === "unpinned" && startingRootThreads.length > 0),

@@ -311,3 +311,26 @@ it("reads draft rows on every lens, as the list on Drafts and for the Drafts car
   // No drafts, no read.
   expect(draftIds(buildNavigationWindowDemand({ ...base, browseMode: "inbox" }))).toEqual([]);
 });
+
+it("filters Directories on the owner: the index, then each matching project's flat pages", () => {
+  const threadFilter = { state: "held" as const };
+  // Before the filtered index lands, no project carries a match count, so
+  // folds stand and an explicitly opened project reads filtered pages.
+  const cold = buildNavigationWindowDemand({ ...base, directoryFilter: threadFilter, expandedByKey: { "directory:7": true },
+    disclosedParents: [{ backend: "codex", threadId: "parent" }], disclosedParentDirectoryKeys: new Map([["codex:parent", "directory:7"]]) });
+  expect(cold.get("directory-index")?.query).toEqual({ kind: "directory-index", threadFilter });
+  expect([...cold.keys()]).toEqual(["directory-index", "directory-pins:directory:7", "directory:directory:7"]);
+  // Once the owner names the matching projects, every one opens regardless
+  // of its fold, and none pages Settled, Snoozed or a tray.
+  const matched = directories.slice(0, 3).map((directory, index) => ({ ...directory, threadFilterMatchCount: index === 1 ? 0 : 2,
+    settledRootCount: 4, snoozedRootCount: 1 }));
+  const demand = buildNavigationWindowDemand({ ...base, directories: matched, directoryFilter: threadFilter,
+    expandedByKey: { "directory:2": false } });
+  expect([...demand.keys()]).toEqual(["directory-index", "directory-pins:directory:0", "directory:directory:0",
+    "directory-pins:directory:2", "directory:directory:2"]);
+  expect(demand.get("directory-pins:directory:2")?.query).toEqual({ kind: "directory", directoryKey: "directory:2", roots: "pinned", threadFilter });
+  expect(demand.get("directory:directory:0")?.query).toEqual({ kind: "directory", directoryKey: "directory:0", roots: "unpinned", threadFilter });
+  // Another lens ignores a stale Directories filter.
+  expect(buildNavigationWindowDemand({ ...base, browseMode: "inbox", directoryFilter: threadFilter }).get("directory-index")?.query)
+    .toEqual({ kind: "directory-index" });
+});

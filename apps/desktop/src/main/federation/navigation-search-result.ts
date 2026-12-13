@@ -90,6 +90,8 @@ export const NAVIGATION_SEARCH_RESULT_POLICY = {
   snoozedAt: "strip",
   lastTurnFailedAt: "strip",
   hasOpenQuestion: "strip",
+  queueHeld: "strip",
+  dependencyWaiting: "strip",
   parentThreadId: "strip",
   parentThreadBackend: "strip",
   parentThreadInstanceId: "strip",

@@ -7142,6 +7142,19 @@ body.is-project-index-resizing {
   white-space: nowrap;
 }
 
+/* A filtered Directories tab: an accent dot tucked against the folder's
+   corner. Inline rather than positioned, since the button clips overflow. */
+.lens-switch__filter-dot {
+  flex: 0 0 auto;
+  align-self: flex-start;
+  width: 6px;
+  height: 6px;
+  margin-top: 5px;
+  margin-left: -6px;
+  border-radius: 50%;
+  background: var(--accent-bright);
+}
+
 /* The Attention tab's two live readouts. It is wider than an icon tab by
    construction, so it gets its own inner gap rather than the shared one. */
 .lens-switch__button--attention {
@@ -7730,6 +7743,16 @@ button.attention-card__row--pick:hover .attention-card__row-label,
 
 .signal-count--failed {
   color: var(--status-error);
+}
+
+/* A held message waits on the operator: the Held chip's danger tone. */
+.signal-count--held {
+  color: var(--danger-text);
+}
+
+/* Waiting threads resume by themselves, so the readout stays neutral. */
+.signal-count--waiting {
+  color: var(--text-secondary);
 }
 
 /* Zero is still shown — an idle tab has to read as "nothing running, nothing
@@ -10189,6 +10212,15 @@ button.stack-display__thread,
   background: var(--accent-soft);
   color: var(--accent-bright);
   font-weight: 600;
+}
+
+/* "Failed": a turn failed and the thread has not been read since. The Held
+   chip's danger outline, for the same reason: it needs the operator. */
+.thread-row__chip--failed {
+  border: 1px solid var(--danger-border);
+  background: transparent;
+  color: var(--danger-text);
+  font-weight: 650;
 }
 
 /* "Held": a queued message that waits on the operator to retry or delete

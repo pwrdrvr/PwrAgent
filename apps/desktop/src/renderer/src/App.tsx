@@ -4632,6 +4632,8 @@ function DesktopAppShell(props: {
             onAttentionScopeChange={navigation.setAttentionScope}
             reactionFilter={navigation.reactionFilter}
             onReactionFilterChange={navigation.setReactionFilter}
+            directoryFilter={navigation.directoryFilter}
+            onDirectoryFilterChange={navigation.setDirectoryFilter}
             pinnedThreadsOnTop={navigation.pinnedThreadsOnTop}
             pinnedGroupCollapsed={navigation.pinnedGroupCollapsed}
             onSetPinnedGroupCollapsed={navigation.setPinnedGroupCollapsed}

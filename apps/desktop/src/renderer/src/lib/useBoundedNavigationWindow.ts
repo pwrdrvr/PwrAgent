@@ -132,12 +132,13 @@ export function useBoundedNavigationWindow(params: Demand & {
     selectedRef: params.selectedRef, removedDirectoryKeys: params.removedDirectoryKeys, draftRefs: params.draftRefs,
     startingAttentionRefs: params.startingAttentionRefs,
     pinnedThreadsOnTop: params.pinnedThreadsOnTop, attentionScope: params.attentionScope, reactionFilter: params.reactionFilter,
+    directoryFilter: params.directoryFilter,
     directories, selectedDirectoryKeys,
     selectedRootRef: selectedRoot?.row.ref, selectedContextReady,
     indexedDirectoryKeys: new Set((indexedDirectories ?? []).map((directory) => directory.key)),
   }), [params.browseMode, params.target, params.attentionView, params.expandedByKey, params.unpinnedExpandedByKey,
     params.settledExpandedByKey, params.snoozedExpandedByKey, params.selectedRef, params.removedDirectoryKeys, params.draftRefs, params.startingAttentionRefs, params.pinnedThreadsOnTop, params.attentionScope,
-    params.reactionFilter,
+    params.reactionFilter, params.directoryFilter,
     directories, selectedDirectoryKeys, selectedRoot?.row.ref, selectedContextReady, indexedDirectories]);
   const baseCollections = useMemo(
     () => buildNavigationWindowDemand({ ...baseDemandParams, disclosedParents: [] }),

@@ -30,6 +30,8 @@ type Spec = {
   input: boolean;
   question: boolean;
   failed: boolean;
+  held: boolean;
+  waiting: boolean;
   updatedAt: number;
 };
 
@@ -43,6 +45,8 @@ const spec = fc.record({
   input: fc.boolean(),
   question: fc.boolean(),
   failed: fc.boolean(),
+  held: fc.boolean(),
+  waiting: fc.boolean(),
   updatedAt: fc.integer({ min: 1, max: 50 }),
 });
 
@@ -57,6 +61,8 @@ function thread(node: Spec, index: number): NavigationThreadSummary {
     inbox: { inInbox: node.unread, lastSeenAt: seenAt },
     ...(node.question ? { hasOpenQuestion: true } : {}),
     ...(node.failed ? { lastTurnFailedAt: seenAt + 5 } : {}),
+    ...(node.held ? { queueHeld: true as const } : {}),
+    ...(node.waiting ? { dependencyWaiting: true as const } : {}),
     ...(node.remote ? { federation: { ref: buildFederatedThreadRef({ backend: "codex", threadId: `thread-${index}`,
       instanceId: "peer" }), instanceLabel: "Peer" } } : {}),
   };
@@ -67,7 +73,9 @@ function inScope(node: Spec, scope: NavigationAttentionScope): boolean {
   const running = node.turn || node.subAgent || node.backgroundTasks;
   const localApproval = node.approval && !node.remote;
   const localInput = node.input && !node.remote;
-  const inAttention = running || node.unread || localApproval || localInput;
+  // A held message waits on the operator, so it keeps a read thread in
+  // Attention like an approval does. Waiting on Continue After does not.
+  const inAttention = running || node.unread || localApproval || localInput || node.held;
   if (!inAttention) return false;
   switch (scope) {
     case "review":
@@ -86,6 +94,10 @@ function inScope(node: Spec, scope: NavigationAttentionScope): boolean {
       return node.question;
     case "failed":
       return node.failed;
+    case "held":
+      return node.held;
+    case "waiting":
+      return node.waiting;
   }
 }
 
@@ -109,6 +121,10 @@ function cardCount(counts: NavigationCounts, scope: NavigationAttentionScope): n
       return counts.question ?? 0;
     case "failed":
       return counts.failed ?? 0;
+    case "held":
+      return counts.held ?? 0;
+    case "waiting":
+      return counts.waiting ?? 0;
   }
 }
 
@@ -158,10 +174,24 @@ function checkScopes(nodes: Spec[]): void {
 
 it("lists a running unread thread as in progress, not as to review", () => {
   checkScopes([
-    { turn: true, subAgent: false, backgroundTasks: false, unread: true, remote: false, approval: true, input: false, question: false, failed: false, updatedAt: 3 },
-    { turn: false, subAgent: false, backgroundTasks: false, unread: true, remote: false, approval: false, input: true, question: true, failed: true, updatedAt: 2 },
-    { turn: false, subAgent: true, backgroundTasks: false, unread: false, remote: true, approval: false, input: false, question: false, failed: false, updatedAt: 1 },
+    { turn: true, subAgent: false, backgroundTasks: false, unread: true, remote: false, approval: true, input: false, question: false, failed: false, held: false, waiting: false, updatedAt: 3 },
+    { turn: false, subAgent: false, backgroundTasks: false, unread: true, remote: false, approval: false, input: true, question: true, failed: true, held: false, waiting: false, updatedAt: 2 },
+    { turn: false, subAgent: true, backgroundTasks: false, unread: false, remote: true, approval: false, input: false, question: false, failed: false, held: false, waiting: false, updatedAt: 1 },
   ]);
+});
+
+// The dispatch race that started this: an Antigravity turn finished before
+// steering was accepted, so the steer sat "Held for retry" behind a
+// Continuing dependency. Once read, the thread left Attention entirely.
+it("keeps a read thread with a held message in Attention, counted to review and held", () => {
+  const held = { turn: false, subAgent: false, backgroundTasks: false, unread: false, remote: false, approval: false,
+    input: false, question: false, failed: false, held: true, waiting: true, updatedAt: 4 };
+  const quietWait = { ...held, held: false, updatedAt: 3 };
+  checkScopes([held, quietWait]);
+  const index: NavigationQueryIndex = { threads: [thread(held, 0), thread(quietWait, 1)], directories: [] };
+  const counts = read(index, { kind: "directory-index" }).counts;
+  expect(counts).toMatchObject({ review: 1, held: 1, waiting: 1 });
+  expect(read(index, { kind: "lens", lens: "attention" }).entries.map((entry) => entry.row.ref.threadId)).toEqual(["thread-0"]);
 });
 
 it("narrows Attention to exactly the threads each card row counts", () => {

@@ -73,6 +73,17 @@ export class ThreadDependencyStore {
   }
 
   /**
+   * The threads with an active registration, as `[backend, threadId]` pairs,
+   * read through the active-status index. Navigation rows carry it as
+   * `dependencyWaiting`.
+   */
+  activeConsumers(): Array<{ backend: string; threadId: string }> {
+    return (this.db.prepare(
+      "SELECT DISTINCT backend, thread_id AS threadId FROM thread_dependencies WHERE status IN ('waiting', 'ready', 'dispatching')",
+    ).all() as Array<{ backend: string; threadId: string }>);
+  }
+
+  /**
    * Whether a claim on this consumer has an uncertain delivery, read through
    * the consumer index. Delivery asks this once per wait, so a whole-table
    * scan here made ending many waits at once (a Settle) quadratic.

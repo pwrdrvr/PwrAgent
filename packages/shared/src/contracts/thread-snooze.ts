@@ -1,5 +1,5 @@
 import type { FederationCapability, FederationTarget } from "./federation";
-import { isAppServerBackendKind, isNavigationThreadRunning, type NavigationThreadSummary } from "./navigation";
+import { isAppServerBackendKind, isNavigationThreadRunning, navigationThreadQueueHeld, type NavigationThreadSummary } from "./navigation";
 import type { AppServerBackendKind, ThreadIdentifier } from "./normalized-app-server";
 
 /**
@@ -80,37 +80,43 @@ export function hasSnoozeBreakingTurnFailure(
 
 /**
  * Whether an actively snoozed thread has an urgent signal that keeps it in
- * Attention: a pending approval, a pending question, or a failed turn.
+ * Attention: a pending approval, a pending question, a held message, or a
+ * failed turn.
  */
 export function snoozedThreadBreaksIntoAttention(
-  thread: Pick<NavigationThreadSummary, "snoozedAt" | "lastTurnFailedAt" | "turnFailureLog" | "inbox" | "hasOpenQuestion">,
+  thread: Pick<NavigationThreadSummary, "snoozedAt" | "lastTurnFailedAt" | "turnFailureLog" | "inbox" | "hasOpenQuestion" | "queueHeld">
+    & { queuedTurns?: NavigationThreadSummary["queuedTurns"] },
   options: { needsInput?: boolean; hasOpenQuestion?: boolean } = {},
 ): boolean {
   return options.needsInput === true
     || options.hasOpenQuestion === true
     || thread.hasOpenQuestion === true
+    || navigationThreadQueueHeld(thread)
     || hasSnoozeBreakingTurnFailure(thread);
 }
 
 /**
  * Whether a thread belongs in the Attention lens at `now`.
- * Filed threads stay out of Attention. Other ordinary threads enter when live or unread; actively snoozed
- * threads leave Attention except for approvals, questions, and failed turns.
+ * Filed threads stay out of Attention. Other ordinary threads enter when live,
+ * unread, waiting on input, or holding a message that waits on the operator;
+ * actively snoozed threads leave Attention except for approvals, questions,
+ * held messages, and failed turns.
  */
 export function isNavigationThreadInAttention(
   thread: Pick<
     NavigationThreadSummary,
     "codexNativeSubAgent" | "threadStatus" | "hasActiveSubAgent" | "hasBackgroundTasks"
     | "inbox" | "snoozedUntil" | "snoozedAt" | "settledAt" | "pinnedRank" | "lastTurnFailedAt" | "turnFailureLog"
-    | "hasOpenQuestion"
-  >,
+    | "hasOpenQuestion" | "queueHeld"
+  > & { queuedTurns?: NavigationThreadSummary["queuedTurns"] },
   options: { now: number; needsInput?: boolean; hasOpenQuestion?: boolean },
 ): boolean {
   if (thread.codexNativeSubAgent !== undefined || (thread.settledAt !== undefined && thread.pinnedRank === undefined)) return false;
   if (isThreadSnoozed(thread, options.now)) {
     return snoozedThreadBreaksIntoAttention(thread, options);
   }
-  return isNavigationThreadRunning(thread) || thread.inbox.inInbox || options.needsInput === true;
+  return isNavigationThreadRunning(thread) || thread.inbox.inInbox || options.needsInput === true
+    || navigationThreadQueueHeld(thread);
 }
 
 /** Earliest future wake timestamp (`> now`) among `timestamps`, or undefined. */

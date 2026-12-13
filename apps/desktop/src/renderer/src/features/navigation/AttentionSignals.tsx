@@ -2,7 +2,7 @@ import { useMemo, useRef, type ReactNode } from "react";
 import type { NavigationAttentionScope } from "@pwragent/shared/contracts/navigation";
 import { isNavigationReactionFilterActive } from "@pwragent/shared/navigation-reaction-filter";
 import { SignalCount } from "../../components/SignalCount";
-import { BanIcon, HelpCircleIcon, PlanIcon, ShieldIcon } from "../../icons";
+import { BanIcon, ContinueAfterIcon, HelpCircleIcon, PauseIcon, PlanIcon, ShieldIcon } from "../../icons";
 import { useViewportTooltip } from "../../lib/useViewportTooltip";
 import { ThinkingScanner } from "../thread-detail/ThinkingScanner";
 import {
@@ -134,6 +134,17 @@ export const ATTENTION_SCOPE_LABELS: Record<NavigationAttentionScope, string> = 
   input: "Input needed",
   question: "Question",
   failed: "Failed",
+  held: "Held",
+  waiting: "Waiting",
+};
+
+/**
+ * A card row's second line, where the label alone does not say why the row
+ * matters. Turn rows carry their quitting consequence instead.
+ */
+const ATTENTION_SCOPE_NOTES: Partial<Record<NavigationAttentionScope, string>> = {
+  held: "A message waits for Retry or Delete",
+  waiting: "Continues after other work",
 };
 
 export type AttentionIndicatorKind =
@@ -143,7 +154,9 @@ export type AttentionIndicatorKind =
   | "approval"
   | "input"
   | "question"
-  | "failed";
+  | "failed"
+  | "held"
+  | "waiting";
 
 /** The mark a scope's readout wears: scanner, cookie, or conditional wait/failure icon. */
 export function attentionScopeIndicator(scope: NavigationAttentionScope): AttentionIndicatorKind {
@@ -160,6 +173,10 @@ export function attentionScopeIndicator(scope: NavigationAttentionScope): Attent
       return "question";
     case "failed":
       return "failed";
+    case "held":
+      return "held";
+    case "waiting":
+      return "waiting";
     default:
       return "turn";
   }
@@ -179,6 +196,10 @@ function attentionIndicatorTone(kind: AttentionIndicatorKind): string {
       return "question";
     case "failed":
       return "failed";
+    case "held":
+      return "held";
+    case "waiting":
+      return "waiting";
     default:
       return "active";
   }
@@ -207,6 +228,12 @@ export function AttentionIndicator(props: { kind: AttentionIndicatorKind; count:
       break;
     case "failed":
       glyph = <BanIcon size={12} />;
+      break;
+    case "held":
+      glyph = <PauseIcon size={12} strokeWidth={2.5} />;
+      break;
+    case "waiting":
+      glyph = <ContinueAfterIcon size={12} />;
       break;
     default:
       glyph = <AttentionTurnScanner count={zero ? 0 : props.count} />;
@@ -306,6 +333,10 @@ export type AttentionCardCounts = {
   question?: number;
   /** Attention threads with an unread turn failure. Menu-only when > 0. */
   failed?: number;
+  /** Attention threads holding a message that waits on the operator. Menu-only when > 0. */
+  held?: number;
+  /** Attention threads with an active Continue After registration. Menu-only when > 0. */
+  waiting?: number;
 };
 
 export type AttentionCardOptions = {
@@ -339,6 +370,18 @@ export type AttentionCardOptions = {
   reactions?: LensCardReactions;
 };
 
+/** The card rows shown only while non-zero, in the card's order. */
+const ATTENTION_CONDITIONAL_SCOPES = [
+  "approval",
+  "input",
+  "held",
+  "question",
+  "failed",
+  "waiting",
+] as const satisfies readonly NavigationAttentionScope[];
+
+type AttentionConditionalScope = (typeof ATTENTION_CONDITIONAL_SCOPES)[number];
+
 /**
  * The scope a turn row narrows to. "In progress" without the split is every
  * turn; with it, the first row is this machine's alone.
@@ -365,11 +408,13 @@ function AttentionCard(props: AttentionCardCounts & AttentionCardOptions) {
   // lens narrowed to either marks the one turn row the card still has.
   const isSelected = (scope: NavigationAttentionScope) => scopes?.selected === scope
     || (scope === "active" && scopes?.selected === "active-local");
-  const conditionalRows: Array<{ scope: "approval" | "input" | "question" | "failed"; count: number }> = [];
-  if (props.approval && props.approval > 0) conditionalRows.push({ scope: "approval", count: props.approval });
-  if (props.input && props.input > 0) conditionalRows.push({ scope: "input", count: props.input });
-  if (props.question && props.question > 0) conditionalRows.push({ scope: "question", count: props.question });
-  if (props.failed && props.failed > 0) conditionalRows.push({ scope: "failed", count: props.failed });
+  // What waits on the operator first, then Waiting, which only informs:
+  // those threads resume by themselves.
+  const conditionalRows: Array<{ scope: AttentionConditionalScope; count: number }> = [];
+  for (const scope of ATTENTION_CONDITIONAL_SCOPES) {
+    const count = props[scope];
+    if (count && count > 0) conditionalRows.push({ scope, count });
+  }
   return (
     <LensCardBody
       title={props.title}
@@ -426,6 +471,7 @@ function AttentionCard(props: AttentionCardCounts & AttentionCardOptions) {
               selected={isSelected(scope)}
               indicator={attentionScopeIndicator(scope)}
               label={ATTENTION_SCOPE_LABELS[scope]}
+              note={ATTENTION_SCOPE_NOTES[scope]}
             />
           ))}
         </div>
@@ -471,6 +517,8 @@ export function useAttentionCardElement(props: AttentionCardCounts & AttentionCa
     input,
     question,
     failed,
+    held,
+    waiting,
     unknownLocal,
     unknownRemote,
     unknownReview,
@@ -500,6 +548,8 @@ export function useAttentionCardElement(props: AttentionCardCounts & AttentionCa
         input={input}
         question={question}
         failed={failed}
+        held={held}
+        waiting={waiting}
         unknownLocal={unknownLocal}
         unknownRemote={unknownRemote}
         unknownReview={unknownReview}
@@ -526,6 +576,8 @@ export function useAttentionCardElement(props: AttentionCardCounts & AttentionCa
       input,
       question,
       failed,
+      held,
+      waiting,
       unknownLocal,
       unknownRemote,
       unknownReview,

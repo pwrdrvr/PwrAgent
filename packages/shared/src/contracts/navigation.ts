@@ -243,6 +243,19 @@ export type NavigationThreadSummary = AppServerThreadSummary & {
   /** Whether the thread has an open operator question (async or interactive). */
   hasOpenQuestion?: boolean;
   /**
+   * The owner's turn queue holds a message for this thread that waits on the
+   * operator (`isNavigationQueuedTurnHeld`): it never sends until they retry
+   * or delete it. Set by the owner on navigation rows; absent from owners
+   * that predate it. A held thread is an Attention member, like an approval.
+   */
+  queueHeld?: true;
+  /**
+   * The thread has an active Continue After registration on its owner: it
+   * resumes itself once its prerequisites are met. Set by the owner on
+   * navigation rows; absent from owners that predate it.
+   */
+  dependencyWaiting?: true;
+  /**
    * UI-only sub-thread relationship. The child remains an independent
    * agent thread; this only controls sidebar grouping.
    */
@@ -956,6 +969,16 @@ export const DEFAULT_NAVIGATION_BROWSE_MODE: NavigationBrowseMode = "inbox";
  *   when non-zero.
  * - `failed`: has an unread turn failure. Shown in the card only when
  *   non-zero.
+ * - `held`: a queued message waits on the operator (`queueHeld`). Held
+ *   threads are Attention members even once read. Shown in the card only
+ *   when non-zero.
+ * - `waiting`: has an active Continue After registration
+ *   (`dependencyWaiting`). Waiting adds no thread to Attention; on Attention
+ *   it narrows to members that also wait. Shown in the card only when
+ *   non-zero.
+ *
+ * The Directories lens filters by the same kinds (`NavigationThreadFilter`)
+ * over every thread outside Settled, without the Attention membership test.
  */
 export type NavigationAttentionScope =
   | "active"
@@ -965,7 +988,9 @@ export type NavigationAttentionScope =
   | "approval"
   | "input"
   | "question"
-  | "failed";
+  | "failed"
+  | "held"
+  | "waiting";
 
 export const NAVIGATION_ATTENTION_SCOPES = [
   "active",
@@ -976,7 +1001,20 @@ export const NAVIGATION_ATTENTION_SCOPES = [
   "input",
   "question",
   "failed",
+  "held",
+  "waiting",
 ] as const satisfies readonly NavigationAttentionScope[];
+
+/**
+ * The Directories lens's thread filter: one state kind and an emoji
+ * selection, ANDed. Each project lists only its matching threads outside
+ * Settled, and a project with none is left out. Window-local view state:
+ * never persisted, never federated as a preference.
+ */
+export type NavigationThreadFilter = {
+  state?: NavigationAttentionScope;
+  reactions?: NavigationReactionFilter;
+};
 
 /**
  * The sidebar's emoji filter over a lens. With nothing listed every thread
@@ -1055,6 +1093,26 @@ export function classifyPendingServerRequestAttentionKind(
   return "approval";
 }
 
+/**
+ * Whether a queued turn waits on the operator: held for retry
+ * (`manualReleaseRequired`), or paused by its owner with a reason (such as a
+ * wake held while its project's forge activity is paused). A turn the
+ * operator paused without a reason, or one waiting for a provider slot, is
+ * not held: it sends once they resume it or the slot frees.
+ */
+export function isNavigationQueuedTurnHeld(
+  turn: Pick<ThreadQueuedTurnSummary, "manualReleaseRequired" | "paused" | "holdReason">,
+): boolean {
+  return turn.manualReleaseRequired === true || (turn.paused === true && Boolean(turn.holdReason));
+}
+
+/** The row's own mark, or a full snapshot's queue, says a message is held. */
+export function navigationThreadQueueHeld(
+  thread: Pick<NavigationThreadSummary, "queueHeld"> & { queuedTurns?: NavigationThreadSummary["queuedTurns"] },
+): boolean {
+  return thread.queueHeld === true || (thread.queuedTurns?.some(isNavigationQueuedTurnHeld) ?? false);
+}
+
 /** Whether a thread has a recorded turn failure newer than its last-seen mark. */
 export function navigationThreadHasUnreadTurnFailure(
   thread: Pick<NavigationThreadSummary, "lastTurnFailedAt" | "turnFailureLog" | "inbox">,
@@ -1087,7 +1145,8 @@ export function navigationThreadInAttentionScope(
     NavigationThreadSummary,
     "threadStatus" | "hasActiveSubAgent" | "hasBackgroundTasks" | "inbox" | "federation"
     | "snoozedUntil" | "snoozedAt" | "settledAt" | "lastTurnFailedAt" | "turnFailureLog" | "hasOpenQuestion"
-  >,
+    | "queueHeld" | "dependencyWaiting"
+  > & { queuedTurns?: NavigationThreadSummary["queuedTurns"] },
   scope: NavigationAttentionScope,
   options?: {
     now?: number;
@@ -1101,6 +1160,8 @@ export function navigationThreadInAttentionScope(
   const hasApproval = options?.hasApproval === true;
   const hasInputRequest = options?.hasInputRequest === true;
   const hasOpenQuestion = options?.hasOpenQuestion === true || thread.hasOpenQuestion === true;
+  const held = navigationThreadQueueHeld(thread);
+  const waiting = thread.dependencyWaiting === true;
   const snoozed = options?.now !== undefined
     && thread.snoozedUntil !== undefined
     && Number.isFinite(thread.snoozedUntil)
@@ -1115,6 +1176,7 @@ export function navigationThreadInAttentionScope(
       || hasApproval
       || hasInputRequest
       || hasOpenQuestion
+      || held
       || failedBreakthrough;
     if (!breaksThrough) return false;
     switch (scope) {
@@ -1134,6 +1196,10 @@ export function navigationThreadInAttentionScope(
         return hasOpenQuestion;
       case "failed":
         return failedBreakthrough;
+      case "held":
+        return held;
+      case "waiting":
+        return waiting;
     }
   }
   switch (scope) {
@@ -1144,7 +1210,7 @@ export function navigationThreadInAttentionScope(
     case "active-remote":
       return running && thread.federation?.ref.target.scope === "remote";
     case "review":
-      return !running && (thread.inbox.inInbox || options?.needsInput === true || hasApproval || hasInputRequest);
+      return !running && (thread.inbox.inInbox || options?.needsInput === true || hasApproval || hasInputRequest || held);
     case "approval":
       return hasApproval;
     case "input":
@@ -1153,6 +1219,10 @@ export function navigationThreadInAttentionScope(
       return hasOpenQuestion;
     case "failed":
       return navigationThreadHasUnreadTurnFailure(thread);
+    case "held":
+      return held;
+    case "waiting":
+      return waiting;
   }
 }
 
@@ -2641,6 +2711,17 @@ export type NavigationCounts = {
   question?: number;
   /** Attention threads with an unread turn failure. Omitted when zero. */
   failed?: number;
+  /** Attention threads holding a message that waits on the operator. Omitted when zero. */
+  held?: number;
+  /** Attention threads with an active Continue After registration. Omitted when zero. */
+  waiting?: number;
+  /**
+   * The Directories lens card's counts: for each state kind, the ordinary
+   * threads outside Settled that match it (`navigationThreadMatchesState`),
+   * without the Attention membership test. Zero kinds are omitted. Set only
+   * on the directory index; absent from older owners.
+   */
+  threadStates?: Partial<Record<NavigationAttentionScope, number>>;
   /**
    * Distinct providers among the counted threads, sorted. Set only on the
    * directory index and the whole-map Star Map page, which count every
@@ -2732,6 +2813,10 @@ export type NavigationRow = {
   lastTurnFailedAt?: number;
   /** Whether the thread has an open operator question. */
   hasOpenQuestion?: boolean;
+  /** A queued message waits on the operator. Absent from older owners. */
+  queueHeld?: true;
+  /** An active Continue After registration. Absent from older owners. */
+  dependencyWaiting?: true;
   parentThreadId?: ThreadIdentifier;
   parentThreadBackend?: AppServerBackendKind;
   parentThreadInstanceId?: FederationInstanceId;
@@ -2802,6 +2887,11 @@ export type NavigationRow = {
 export type NavigationDirectoryRow = {
   key: string;
   kind: DirectorySummaryKind;
+  /**
+   * Under a `directory-index` thread filter: how many of this project's
+   * threads match it. Absent without a filter and from older owners.
+   */
+  threadFilterMatchCount?: number;
   label: string;
   path?: string;
   checkoutPaths?: string[];
@@ -2936,6 +3026,13 @@ export type NavigationQuery =
       keys?: string[];
       /** Exact owner paths for a path-only link; never a fuzzy path match. */
       paths?: string[];
+      /**
+       * The Directories lens's thread filter: list only projects with a
+       * matching thread outside Settled, each with `threadFilterMatchCount`.
+       * Counts stay unfiltered. An older owner ignores the field and lists
+       * every project, without match counts.
+       */
+      threadFilter?: NavigationThreadFilter;
     }
   | {
       kind: "lens";
@@ -2988,6 +3085,14 @@ export type NavigationQuery =
       snoozed?: "exclude" | "only";
       /** Parent rows whose children are explicitly disclosed by the viewer. */
       disclosedParentThreadKeys?: string[];
+      /**
+       * The Directories lens's thread filter: list only the project's
+       * matching threads outside Settled and Snoozed (Snooze breakthroughs
+       * still match), each as its own row with no tray, split by `roots`
+       * on its own pin. An older owner ignores the field; the viewer then
+       * filters the page itself.
+       */
+      threadFilter?: NavigationThreadFilter;
     }
   | {
       kind: "children";

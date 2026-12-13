@@ -9,6 +9,7 @@ import type {
   LinkedDirectorySummary,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
+  NavigationAttentionScope,
   NavigationCounts,
   NavigationReactionFacet,
   NavigationStarMapFacetCounts,
@@ -45,6 +46,7 @@ import {
   NAVIGATION_QUERY_MAX_PAGE_ROWS,
   buildPullRequestStatusKey,
   navigationThreadInAttentionScope,
+  navigationThreadQueueHeld,
 } from "@pwragent/shared/contracts/navigation";
 import {
   earliestNextSnoozeWakeAt,
@@ -74,6 +76,11 @@ import {
   normalizeNavigationReactionFilter,
   passesNavigationReactionFilter,
 } from "@pwragent/shared/navigation-reaction-filter";
+import {
+  addNavigationThreadStateCounts,
+  normalizeNavigationThreadFilter,
+  passesNavigationThreadFilter,
+} from "@pwragent/shared/navigation-thread-filter";
 import { rankDirectoryMentionMatches } from "@pwragent/shared/directory-mention-match";
 import { rankThreadJumpMatches } from "@pwragent/shared/thread-jump-match";
 import { textMatchesJumpQuery } from "@pwragent/shared/jump-search-text";
@@ -645,6 +652,12 @@ function adjustThreadCounts(
     }
     if (navigationThreadInAttentionScope(member, "failed", scopeOptions)) {
       counts.failed = (counts.failed ?? 0) + sign;
+    }
+    if (navigationThreadInAttentionScope(member, "held", scopeOptions)) {
+      counts.held = (counts.held ?? 0) + sign;
+    }
+    if (navigationThreadInAttentionScope(member, "waiting", scopeOptions)) {
+      counts.waiting = (counts.waiting ?? 0) + sign;
     }
   }
   if (member.pinnedRank && !snoozed) counts.pinned = (counts.pinned ?? 0) + sign;
@@ -1326,7 +1339,7 @@ function isActive(thread: NavigationThreadSummary): boolean {
 }
 
 /** Use the same optional fields and JSON field order for fresh and patched counts. */
-function compactThreadCounts({ total, active, activeRemote, pinned, unread, review, approval, input, question, failed }: NavigationCounts): NavigationCounts {
+function compactThreadCounts({ total, active, activeRemote, pinned, unread, review, approval, input, question, failed, held, waiting }: NavigationCounts): NavigationCounts {
   return {
     total,
     active,
@@ -1338,6 +1351,8 @@ function compactThreadCounts({ total, active, activeRemote, pinned, unread, revi
     ...(input ? { input } : {}),
     ...(question ? { question } : {}),
     ...(failed ? { failed } : {}),
+    ...(held ? { held } : {}),
+    ...(waiting ? { waiting } : {}),
   };
 }
 
@@ -1347,6 +1362,8 @@ function countsForThreads(
     backends?: boolean;
     inSettled?: (thread: NavigationThreadSummary) => boolean;
     index?: AttentionCountIndexContext;
+    /** Also tally the Directories card's state counts (the directory index). */
+    threadStates?: boolean;
   } = {},
 ): NavigationCounts {
   const distinct = new Map<string, NavigationThreadSummary>();
@@ -1366,6 +1383,9 @@ function countsForThreads(
   let input = 0;
   let question = 0;
   let failed = 0;
+  let held = 0;
+  let waiting = 0;
+  const threadStates: Partial<Record<NavigationAttentionScope, number>> | undefined = options.threadStates ? {} : undefined;
   for (const thread of distinct.values()) {
     const hasApproval = options.index ? threadHasApprovalRequest(thread, options.index) : false;
     const hasInputRequest = options.index ? threadHasUserInputRequest(thread, options.index) : false;
@@ -1386,6 +1406,11 @@ function countsForThreads(
       if (navigationThreadInAttentionScope(thread, "input", scopeOptions)) input += 1;
       if (navigationThreadInAttentionScope(thread, "question", scopeOptions)) question += 1;
       if (navigationThreadInAttentionScope(thread, "failed", scopeOptions)) failed += 1;
+      if (navigationThreadInAttentionScope(thread, "held", scopeOptions)) held += 1;
+      if (navigationThreadInAttentionScope(thread, "waiting", scopeOptions)) waiting += 1;
+    }
+    if (threadStates && !options.inSettled?.(thread)) {
+      addNavigationThreadStateCounts(threadStates, thread, { now, needsInput, hasApproval, hasInputRequest, hasOpenQuestion });
     }
   }
   // Provider chips need to know whether every thread shares one provider.
@@ -1400,7 +1425,8 @@ function countsForThreads(
     ? [...new Set([...distinct.values()].map((thread) => threadProviderIdentity(thread.source, thread.model)))].sort()
     : undefined;
   return {
-    ...compactThreadCounts({ total: distinct.size, active, activeRemote, pinned, unread, review, approval, input, question, failed }),
+    ...compactThreadCounts({ total: distinct.size, active, activeRemote, pinned, unread, review, approval, input, question, failed, held, waiting }),
+    ...(threadStates ? { threadStates } : {}),
     ...(backends ? { backends } : {}),
     ...(providers ? { providers } : {}),
   };
@@ -1601,6 +1627,8 @@ function projectNavigationRow(params: {
     ...(thread.snoozedAt !== undefined ? { snoozedAt: thread.snoozedAt } : {}),
     ...(thread.lastTurnFailedAt !== undefined ? { lastTurnFailedAt: thread.lastTurnFailedAt } : {}),
     ...(params.hasOpenQuestion || thread.hasOpenQuestion ? { hasOpenQuestion: true } : {}),
+    ...(navigationThreadQueueHeld(thread) ? { queueHeld: true as const } : {}),
+    ...(thread.dependencyWaiting ? { dependencyWaiting: true as const } : {}),
     ...(thread.parentThreadId ? { parentThreadId: thread.parentThreadId } : {}),
     ...(thread.parentThreadBackend
       ? { parentThreadBackend: thread.parentThreadBackend }
@@ -2053,6 +2081,7 @@ function normalizeQuery(query: NavigationQuery): NavigationQuery {
     return {
       ...query,
       ...(query.kind === "lens" ? { reactions } : {}),
+      ...(query.kind === "directory-index" ? { threadFilter: normalizeNavigationThreadFilter(query.threadFilter) } : {}),
       ...(query.kind === "directory-index" && query.keys ? { keys: [...new Set(query.keys)].sort() } : {}),
       ...(query.kind === "directory-index" && query.paths ? { paths: [...new Set(query.paths)].sort() } : {}),
       ...(query.filter?.trim().toLowerCase()
@@ -2066,6 +2095,7 @@ function normalizeQuery(query: NavigationQuery): NavigationQuery {
   if (query.kind === "directory") {
     return {
       ...query,
+      threadFilter: normalizeNavigationThreadFilter(query.threadFilter),
       roots: query.roots ?? "all",
       disclosedParentThreadKeys: [
         ...new Set(query.disclosedParentThreadKeys ?? []),
@@ -2319,6 +2349,18 @@ function selectQueryThreads(params: {
     if (!directory) return [];
     const disclosedParents = new Set(query.disclosedParentThreadKeys ?? []);
     const members = params.directoryMembers ?? directoryMemberThreads(directory, params.threadsByLegacyKey);
+    const threadFilter = normalizeNavigationThreadFilter(query.threadFilter);
+    if (threadFilter) {
+      // A filtered project lists each match as its own row, split by its own
+      // pin, with Settled and Snoozed left out (a Snooze breakthrough still
+      // matches): the count the card showed is the rows the project lists.
+      return members
+        .filter((thread) => !inSettled(thread)
+          && (query.roots === "pinned" ? thread.pinnedRank !== undefined
+            : query.roots === "unpinned" ? thread.pinnedRank === undefined : true)
+          && threadMatchesFilter(thread, threadFilter, params.index))
+        .sort(compareDirectoryMembers);
+    }
     const parentOf = params.directoryParentOf ?? directoryParentResolver(members, params.parentCandidates);
     const splitSettled = query.settled !== undefined;
     const splitSnoozed = query.snoozed !== undefined;
@@ -2396,6 +2438,28 @@ function selectQueryThreads(params: {
     if (thread && !(query.settled === "exclude" && inSettled(thread))) addWithAncestry(thread);
   }
   return [...selected.values()];
+}
+
+function withThreadFilterMatchCounts(rows: NavigationDirectoryRow[], counts: ReadonlyMap<string, number> | undefined): NavigationDirectoryRow[] {
+  return counts ? rows.map((row) => ({ ...row, threadFilterMatchCount: counts.get(row.key) ?? 0 })) : rows;
+}
+
+/** The Directories thread filter with the owner's pending-request signals. */
+function threadMatchesFilter(
+  thread: NavigationThreadSummary,
+  filter: NonNullable<ReturnType<typeof normalizeNavigationThreadFilter>>,
+  index: NavigationQueryIndex,
+): boolean {
+  if (!isOrdinaryThread(thread)) return false;
+  const hasApproval = threadHasApprovalRequest(thread, index);
+  const hasInputRequest = threadHasUserInputRequest(thread, index);
+  return passesNavigationThreadFilter(thread, filter, {
+    now: indexNow(index),
+    needsInput: threadNeedsInput(thread, index) || hasApproval || hasInputRequest,
+    hasApproval,
+    hasInputRequest,
+    hasOpenQuestion: threadHasOpenQuestion(thread, index),
+  });
 }
 
 function lensTextFilter(query: Extract<NavigationQuery, { kind: "lens" }>): string | undefined {
@@ -3194,11 +3258,14 @@ export function projectNavigationQuery(params: {
   // disclosure count, independently of the page owning lens membership.
   const activeChildCount = activeTray || (params.request.consumer === "main-sidebar"
     && ((query.kind === "exact" && !query.ancestryScope) || (query.kind === "children" && !query.directoryKey)));
+  // A filtered project draws each match as its own row with no tray: a tray
+  // would list children the filter left out, or a match a second time.
+  const flatDirectory = query.kind === "directory" && normalizeNavigationThreadFilter(query.threadFilter) !== undefined;
   const entries = selectedThreads.map((thread, index): NavigationQueryEntry => {
     const defer = params.deferPullRequests && !omitPullRequests && !thread.federation && Boolean(thread.prs?.length);
     if (defer) pullRequestPositions.push(index);
     const parent = parentIdentity(thread, parentCandidates);
-    const placementParent = parent && ((activeTray && prepared.filedThreads.has(identityKey(parent)))
+    const placementParent = flatDirectory ? undefined : parent && ((activeTray && prepared.filedThreads.has(identityKey(parent)))
       || (attentionMemberKeys && !attentionMemberKeys.has(identityKey(parent))))
       ? undefined
       : directoryParentOf
@@ -3208,7 +3275,8 @@ export function projectNavigationQuery(params: {
       : query.kind === "exact" && query.includeAncestry
       ? availableParentIdentity(thread, parentCandidates, params.index.coverage) : parent;
     const identity = threadKey(thread);
-    const childCount = (childCountByParent.get(identity) ?? 0) - (activeChildCount ? prepared.filedChildren.get(identity) ?? 0 : 0);
+    const childCount = flatDirectory ? 0
+      : (childCountByParent.get(identity) ?? 0) - (activeChildCount ? prepared.filedChildren.get(identity) ?? 0 : 0);
     const settledChildCount = settledChildCounts.get(identity)
       ?? (placementParent === undefined ? pinnedSettledChildCounts?.get(identity) : undefined);
     const snoozedChildCount = snoozedChildCounts.get(identity);
@@ -3281,7 +3349,24 @@ export function projectNavigationQuery(params: {
   const exactDescriptor = query.kind === "exact" && selectedThreads.length && !threadLink
     ? params.index.directories.find((directory) => directory.threadKeys.some((key) => selectedThreads[0] === threadsByLegacyKey.get(key))) : undefined;
   const descriptor = query.kind === "exact" ? exactDescriptor : scopedDirectory;
-  const indexedDirectories = query.kind === "directory-index" ? selectIndexedDirectories(params.index, query) : undefined;
+  const indexThreadFilter = query.kind === "directory-index" ? normalizeNavigationThreadFilter(query.threadFilter) : undefined;
+  const directoryMatchCounts = indexThreadFilter ? new Map<string, number>() : undefined;
+  const filterInSettled = indexThreadFilter ? sidebarSettledResolver(prepared) : undefined;
+  const indexedDirectories = query.kind === "directory-index"
+    ? directoryMatchCounts && indexThreadFilter && filterInSettled
+      ? selectIndexedDirectories(params.index, query).filter((directory) => {
+        // The same members and rule as the project's own filtered query, so a
+        // listed project always has a row to show.
+        const inSettled = filterInSettled;
+        let matches = 0;
+        for (const thread of directoryMemberThreads(directory, threadsByLegacyKey)) {
+          if (!inSettled(thread) && threadMatchesFilter(thread, indexThreadFilter, params.index)) matches += 1;
+        }
+        if (matches) directoryMatchCounts.set(directory.key, matches);
+        return matches > 0;
+      })
+      : selectIndexedDirectories(params.index, query)
+    : undefined;
   // A mixed viewer can place remote pins using local project metadata. Its
   // authored row set alone cannot exclude a change to that placement.
   const directoryGitProof = params.includeDirectoryGitProof && snapshot && params.index.coverage?.state === "complete"
@@ -3310,6 +3395,7 @@ export function projectNavigationQuery(params: {
       index: params.index,
       backends: query.kind === "directory-index"
         || (query.kind === "star-map" && query.projectKey === undefined),
+      threadStates: query.kind === "directory-index",
     }),
     ...(descriptor ? { selectionDirectory: scopedTray?.descriptor ?? buildDirectoryRows({ snapshot: { ...params.index, directories: [descriptor] },
       threadsByLegacyKey, parentCandidates,
@@ -3332,12 +3418,12 @@ export function projectNavigationQuery(params: {
     ...(includeDirectories ? { collectionKind: "directories" as const } : {}),
     ...(query.kind === "directory-index" && query.match === "mention" ? { directoryMatch: "mention" as const } : {}),
     directories: query.kind === "star-map-geometry" ? buildProjectGeometry(params.index, prepared)
-      : indexedDirectories ? buildDirectoryRows({
+      : indexedDirectories ? withThreadFilterMatchCounts(buildDirectoryRows({
         snapshot: { ...params.index, directories: indexedDirectories },
         threadsByLegacyKey,
         parentCandidates,
         includeMembershipRevision: params.request.consumer === "main-sidebar",
-      }) : [],
+      }), directoryMatchCounts) : [],
     entries,
     ...(pullRequestPositions.length ? { pullRequestPositions } : {}),
     queryKey: navigationQueryKey(params.request),

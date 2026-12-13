@@ -142,6 +142,10 @@ function scopeCount(counts: NavigationCounts, scope: NavigationAttentionScope): 
       return counts.question ?? 0;
     case "failed":
       return counts.failed ?? 0;
+    case "held":
+      return counts.held ?? 0;
+    case "waiting":
+      return counts.waiting ?? 0;
   }
 }
 
