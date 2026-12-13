@@ -121,6 +121,7 @@ describe("Archive Settled menu and session", () => {
     oldParent.title = "Old settled parent";
     oldChild.parentThreadId = oldParent.id;
     oldChild.parentThreadBackend = oldParent.source;
+    oldChild.settledAt = oldParent.settledAt;
     oldChild.title = "Old settled child";
     recentSettled.settledAt = BASE_NOW - 2 * DAY_MS;
     recentSettled.title = "Recent settled thread";

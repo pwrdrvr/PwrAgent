@@ -25,11 +25,14 @@ async function replay(archivedProjectSize: number, operations: readonly Operatio
   let index = createNavigationQuerySnapshot({ observedAt: tick, threads: [{ ...row("parent"), ...(initiallyFiled ? { settledAt: 1 } : {}) }, ...unrelated],
     directories: [directory("working", ["parent"]), directory("archive", unrelated.map((item) => item.id))] });
   const store = new NavigationQueryStore();
-  const children: string[] = [];
+  const children: Array<{ id: string; settled: boolean }> = [];
   let filed = initiallyFiled;
   const check = async () => {
     const page = await store.readPage({ incremental: true, scopeKey: "owner", request, loadIndex: async () => index });
-    const ids = filed ? [] : ["parent", ...children].sort();
+    const ids = [
+      ...(filed ? [] : ["parent"]),
+      ...children.filter((child) => !child.settled).map((child) => child.id),
+    ].sort();
     expect({ ids: page.entries.map((item) => item.row.id).sort(), review: page.counts.review }).toEqual({ ids, review: ids.length });
   };
   await check();
@@ -45,16 +48,26 @@ async function replay(archivedProjectSize: number, operations: readonly Operatio
       tick++;
       if (command === "file" || command === "restore") {
         filed = command === "file";
-        index = replaceNavigationQueryRows(index, new Map([[0, { ...row("parent"), ...(filed ? { settledAt: tick } : {}) }]]),
-          new Set(), tick, new Map());
+        const updates = new Map<number, NavigationThreadSummary>([
+          [0, { ...row("parent"), ...(filed ? { settledAt: tick } : {}) }],
+        ]);
+        for (const [idx, child] of children.entries()) {
+          child.settled = filed;
+          updates.set(1 + archivedProjectSize + idx, {
+            ...row(child.id),
+            parentThreadId: "parent",
+            ...(filed ? { settledAt: tick } : {}),
+          });
+        }
+        index = replaceNavigationQueryRows(index, updates, new Set(), tick, new Map());
       } else {
         if (command === "remove" && !children.length) continue;
         const adding = command === "add";
-        const id = adding ? "child-" + tick : children.pop()!;
-        if (adding) children.push(id);
-        const child = { ...row(id), parentThreadId: "parent" };
+        const entry = adding ? { id: "child-" + tick, settled: filed } : children.pop()!;
+        if (adding) children.push(entry);
+        const child = { ...row(entry.id), parentThreadId: "parent", ...(entry.settled ? { settledAt: tick } : {}) };
         index = replaceNavigationQueryMember(index, child, adding ? undefined : index.threads.length - 1,
-          { position: 0, row: directory("working", ["parent", ...children]) }, new Set(), tick);
+          { position: 0, row: directory("working", ["parent", ...children.map((c) => c.id)]) }, new Set(), tick);
       }
       await check();
     }
@@ -77,21 +90,17 @@ it("matches the unread tray model across membership edits, filing, and repeated 
 });
 
 it.each([
-  { parentProject: "working", childProject: "working", filed: true },
-  { parentProject: "other", childProject: "working", filed: false },
-  { parentProject: "working", childProject: undefined, filed: false },
-  { parentProject: undefined, childProject: "working", filed: false },
-  { parentProject: undefined, childProject: undefined, filed: true },
-])("inherits filing on insertion only within the parent's tray ($parentProject → $childProject)", async ({
-  parentProject, childProject, filed,
+  { childSettled: true, filed: true },
+  { childSettled: false, filed: false },
+])("tracks per-thread filing on insertion independently of a settled parent (childSettled: $childSettled)", async ({
+  childSettled, filed,
 }) => {
   const parent = { ...row("parent"), settledAt: 1 };
-  const index = createNavigationQuerySnapshot({ observedAt: 1, threads: [parent], directories:
-    ["working", "other"].map((project) => directory(project, project === parentProject ? ["parent"] : [])) });
-  const child = { ...row("child"), parentThreadId: parent.id };
-  const next = replaceNavigationQueryMember(index, child, undefined, childProject ? {
-    position: 0, row: directory(childProject, childProject === parentProject ? ["parent", "child"] : ["child"]),
-  } : undefined, new Set(), 2);
+  const index = createNavigationQuerySnapshot({ observedAt: 1, threads: [parent], directories: [directory("working", ["parent"])] });
+  const child = { ...row("child"), parentThreadId: parent.id, ...(childSettled ? { settledAt: 2 } : {}) };
+  const next = replaceNavigationQueryMember(index, child, undefined, {
+    position: 0, row: directory("working", ["parent", "child"]),
+  }, new Set(), 2);
   const page = await new NavigationQueryStore().readPage({ incremental: true, scopeKey: "owner", request, loadIndex: async () => next });
   expect(page.entries.map((entry) => entry.row.id)).toEqual(filed ? [] : ["child"]);
   expect(page.counts.review).toBe(Number(!filed));

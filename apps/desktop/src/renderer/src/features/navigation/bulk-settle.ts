@@ -102,31 +102,29 @@ export function bulkSettleTargets(
     }
     return chain;
   };
-  const unsettle: NavigationThreadSummary[] = [];
-  const unsettleKeys = new Set<string>();
-  const settledTrayAncestors: string[][] = [];
+  const settledCandidates: Array<[string, NavigationThreadSummary, string[]]> = [];
+  const settledCandidateKeys = new Set<string>();
   const candidates: Array<[string, NavigationThreadSummary, string[]]> = [];
   for (const [key, thread] of live) {
     if (!offered(thread)) continue;
-    if (isSettled(thread)) {
-      unsettle.push(thread);
-      unsettleKeys.add(key);
-      continue;
-    }
     const chain = ancestors(key, thread);
-    const settledAncestors = chain.filter((ancestor) => {
-      const parent = getThread(ancestor);
-      return parent !== undefined && isSettled(parent);
-    });
-    if (settledAncestors.length > 0) {
-      settledTrayAncestors.push(settledAncestors);
+    if (isSettled(thread)) {
+      settledCandidates.push([key, thread, chain]);
+      settledCandidateKeys.add(key);
       continue;
     }
     candidates.push([key, thread, chain]);
   }
-  const unsettleCount = unsettle.length + settledTrayAncestors.filter((settledAncestors) =>
-    settledAncestors.every((ancestor) => unsettleKeys.has(ancestor)),
-  ).length;
+  // Unsettling a settled ancestor unsettles its settled tray too, so only send
+  // one request for the highest selected settled ancestor while counting every
+  // selected settled thread in `unsettleCount`.
+  const unsettle: NavigationThreadSummary[] = [];
+  for (const [, thread, chain] of settledCandidates) {
+    if (!chain.some((ancestor) => settledCandidateKeys.has(ancestor))) {
+      unsettle.push(thread);
+    }
+  }
+  const unsettleCount = settledCandidates.length;
   if (candidates.length === 0) {
     return { settle: [], settleCount: 0, unsettle, unsettleCount, working: 0, held: new Map() };
   }

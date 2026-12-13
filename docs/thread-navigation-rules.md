@@ -203,21 +203,28 @@ Read this before changing thread lenses, Attention membership/order, unread stat
   - A thread is pinned, settled, or neither. Settle clears the pin and marks
     the thread read in one commit, up to the update the operator saw.
     Pinning un-settles; archive and restore clear it.
-  - Any turn start un-settles, wherever the turn came from, and also
-    un-settles each settled ancestor, so a working thread is never filed away
-    in a settled tray. The owner's registry does it as the harness reports
-    the turn, in one commit. Moving a working thread, or one whose tray
-    works, under a settled thread un-settles the threads above it the same
-    way. Nothing settles a thread on its own.
+  - Any turn start un-settles the working thread, wherever the turn came from,
+    so a working thread is never filed away in Settled. Because settlement is
+    stored per thread, unsettling the working thread brings it back to
+    Attention and Unpinned without pulling finished settled ancestors or
+    siblings out of Settled. The owner's registry does it as the harness
+    reports the turn, in one commit. Nothing settles a thread on its own.
   - Settle is refused, never forced, while the thread or any thread in its
     tray works (a live turn, which is also where an approval waits, a
     running sub-agent or a background task) or has a queued send. The menu
     checks the loaded sub-threads; the owner checks the whole tray.
-  - A settled thread's tray goes with it, its own settled sub-threads
-    included. A sub-thread settled while its parent is not leaves that tray
-    and heads its own row at the top of Settled. Its parent link is never
-    edited, so Unsettle returns it to the tray it left, as long as that
-    parent still exists and is not settled.
+  - Settling a thread settles the thread and every local descendant in its
+    tray in one SQLite commit (`settledAt` written, pin and snooze cleared,
+    and marked read on each), releasing live sessions, messaging bindings,
+    wakes, and dependent waits for the whole tray. Unsettling a thread
+    unsettles that thread and its settled local descendants in one commit,
+    while leaving any settled ancestors and siblings settled. A sub-thread
+    whose settlement differs from its parent renders at the top of its own
+    section (settled under an unsettled parent in Settled, or unsettled under
+    a settled parent in Unpinned) without editing its parent link, so
+    unsettling or re-settling returns them to the same tray. Unlinking a
+    settled sub-thread from its parent preserves its `settledAt` so it stays
+    in Settled.
   - While a thread or its tray is filed away, passive navigation serves
     saved PR summaries and uses observations that other active requests have
     already made. It does not validate attachments, refresh checkout status,
@@ -246,10 +253,12 @@ Read this before changing thread lenses, Attention membership/order, unread stat
     waits on threads that are still filed away. A peer that does not grant
     this owner turn control keeps its wait until someone marks it done.
   - A settled thread's checkout skips Hibernate idle checkouts' idle window
-    ten minutes after Settle, so the next sweep can hibernate it. Only the
-    thread that holds `settledAt` skips it; a sub-thread in its tray with its
-    own checkout keeps the idle window. Every other hibernation protection
-    still applies, and the restore-on-send setting brings it back.
+    ten minutes after Settle, so the next sweep can hibernate it. Because
+    settling a parent sets `settledAt` on its local descendants too (and an
+    upgrade backfill stamps existing live settled trays once), sub-threads in
+    a settled tray with their own checkouts qualify for the same ten-minute
+    grace. Every other hibernation protection still applies, and the
+    restore-on-send setting brings it back.
   - The release runs after Settle answers. A thread an Undo, Unsettle or
     turn start has un-settled by then keeps its wakes and its dependents'
     waits. Settle keeps three kinds of wait. A compaction-recovery hook

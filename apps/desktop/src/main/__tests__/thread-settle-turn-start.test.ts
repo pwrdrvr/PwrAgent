@@ -79,9 +79,10 @@ it("un-settles a settled thread when a turn starts, and leaves an unsettled one 
   expect(settledEvents().map((event) => event.notification.params)).toEqual([{ threadId: settled }]);
 });
 
-it("un-settles every settled ancestor when a sub-thread's turn starts, in one commit", async () => {
-  // A settled tray holds its sub-threads, so a sub-thread that starts work
-  // must bring each settled thread above it back, or it works out of sight.
+it("un-settles only the working sub-thread when its turn starts, leaving settled ancestors and siblings in Settled", async () => {
+  // Settlement is stored per thread, so a sub-thread starting work detaches
+  // back into Attention and Unpinned without pulling finished settled ancestors
+  // or siblings out of Settled.
   ScriptedCodexTransport.reset();
   const fixture = await startDesktopOwnerFixture({ tempPrefix: "pwragent-settle-tray", runtimeInstanceId: "settle-tray-desktop" });
   close = fixture.close;
@@ -90,7 +91,7 @@ it("un-settles every settled ancestor when a sub-thread's turn starts, in one co
   const events: AgentEvent[] = [];
   registry.onEvent((event) => { events.push(event); });
 
-  // root (settled) → child → grandchild (settled) → leaf, plus a settled bystander.
+  // root (settled) → child (settled) → grandchild (settled) → leaf (settled), plus a settled bystander.
   const ids: string[] = [];
   for (let count = 0; count < 5; count += 1) ids.push((await registry.startThread({ backend: "codex", cwd: workspace })).threadId);
   const [root, child, grandchild, leaf, bystander] = ids as [string, string, string, string, string];
@@ -98,7 +99,7 @@ it("un-settles every settled ancestor when a sub-thread's turn starts, in one co
     await overlayStore.setThreadParent({ backend: "codex", threadId, parentThreadId, parentThreadBackend: "codex" });
   }
   overlayStore.setThreadsSettled({
-    threads: [root, grandchild, bystander].map((threadId) => ({ backend: "codex" as const, threadId })), settled: true, at: 5,
+    threads: [root, child, grandchild, leaf, bystander].map((threadId) => ({ backend: "codex" as const, threadId })), settled: true, at: 5,
   });
 
   const writes = vi.spyOn(overlayStore, "setThreadsSettled");
@@ -106,18 +107,16 @@ it("un-settles every settled ancestor when a sub-thread's turn starts, in one co
     threadId: leaf, turn: { id: "turn-leaf", status: "inProgress", items: [], error: null },
   });
   const settledEvents = () => events.filter((event) => event.notification.method === "thread/settled/updated");
-  await until(async () => (await overlayStore.getThreadOverlayState({ backend: "codex", threadId: root }))?.settledAt === undefined
-    && (await overlayStore.getThreadOverlayState({ backend: "codex", threadId: grandchild }))?.settledAt === undefined);
+  await until(async () => (await overlayStore.getThreadOverlayState({ backend: "codex", threadId: leaf }))?.settledAt === undefined);
   const state = async (threadId: string) => (await overlayStore.getThreadOverlayState({ backend: "codex", threadId }))?.settledAt;
-  expect(await state(root)).toBeUndefined();
-  expect(await state(grandchild)).toBeUndefined();
-  // A thread outside the leaf's line stays settled.
+  expect(await state(leaf)).toBeUndefined();
+  expect(await state(root)).toBe(5);
+  expect(await state(child)).toBe(5);
+  expect(await state(grandchild)).toBe(5);
   expect(await state(bystander)).toBe(5);
   await delay(50);
-  // One commit, announced once with every thread it changed.
   expect(settledEvents()).toHaveLength(1);
-  expect(settledEvents().flatMap((event) => (event.notification.params as { threadIds?: string[] }).threadIds ?? []).sort())
-    .toEqual([root, grandchild].sort());
+  expect(settledEvents()[0]!.notification.params).toEqual({ threadId: leaf });
   expect(writes).toHaveBeenCalledTimes(1);
 });
 

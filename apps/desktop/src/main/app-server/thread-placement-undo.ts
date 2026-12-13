@@ -45,8 +45,11 @@ export async function undoLocalThreadPlacement(tokens: readonly string[]): Promi
   const history = ownerHistory.get(store);
   if (!history) return { restored: [], skipped: tokens.length };
   const uniqueTokens = [...new Set(tokens)];
+  if (uniqueTokens.length > SETTLE_DIRECTORY_UNPINNED_MAX_THREADS) {
+    throw new Error("Too many threads to undo together.");
+  }
   const receipts = uniqueTokens.map((token) => history.receipts.get(token));
-  if (receipts.reduce((count, receipt) => count + (receipt?.count ?? 1), 0) > SETTLE_DIRECTORY_UNPINNED_MAX_THREADS) {
+  if (receipts.reduce((count, receipt) => count + (receipt?.count ?? 1), 0) > MAX_RETAINED_CHANGES) {
     throw new Error("Too many threads to undo together.");
   }
   const registry = getDesktopBackendRegistry();
@@ -93,11 +96,10 @@ export async function undoLocalThreadPlacement(tokens: readonly string[]): Promi
   // Save results before awaiting publication, so a lost reply or overlapping
   // request receives the committed outcome without rerunning the mutation.
   await announcePlacementRestore(restored);
-  // Undo of an Unsettle settles the tray again, so its wakes stop as Settle's do.
+  // Undo of an Unsettle settles the threads again, so their wakes stop as Settle's do.
   releaseSettledThreads(restored.flatMap(({ backend, threadId, before, after }) =>
     before.settledAt === undefined && after.settledAt !== undefined
-      ? [{ backend, threadId }, ...(descendantsOf?.({ backend, threadId }) ?? [])
-        .flatMap((row) => row.federation ? [] : [{ backend: row.source, threadId: row.id }])]
+      ? [{ backend, threadId }]
       : []));
   const ordered = uniqueTokens.map((token) => results.get(token)!);
   return {

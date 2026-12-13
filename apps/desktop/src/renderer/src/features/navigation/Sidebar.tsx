@@ -302,24 +302,6 @@ type ThreadContextMenuPosition = AnchoredMenuRequest;
  * decide whether to render the affordance at all, and a wrapper whose backing
  * prop has gone away must no-op rather than call `undefined`.
  */
-/** Whether a loaded ancestor is settled, so the row is already filed in Settled with that ancestor's tray. */
-function hasSettledAncestor(
-  thread: NavigationThreadSummary,
-  threadsByKey: ReadonlyMap<string, NavigationThreadSummary>,
-): boolean {
-  const seen = new Set([threadSummaryIdentityKey(thread)]);
-  let current = thread;
-  for (let depth = 0; depth < 32 && current.parentThreadId; depth += 1) {
-    const parentKey = resolveThreadParentKey(current, threadsByKey);
-    const parent = parentKey ? threadsByKey.get(parentKey) : undefined;
-    if (!parent || seen.has(parentKey!)) return false;
-    if (parent.settledAt !== undefined && !parent.pinnedRank) return true;
-    seen.add(parentKey!);
-    current = parent;
-  }
-  return false;
-}
-
 /**
  * A stacked Archive menu item. A busy thread holds it back, as Settle is held
  * back, and its reason takes the place of the detail line. An item shown only
@@ -3712,7 +3694,6 @@ function SidebarContent(props: SidebarProps) {
         handled = single
           && threadCanSettle(thread)
           && (thread.settledAt === undefined || Boolean(thread.pinnedRank))
-          && !hasSettledAncestor(thread, navigationThreadByKey)
           && threadSettleRefusal(thread, loadedDescendants(thread, navigationThreadByKey)) === undefined;
         if (handled) setThreadSettled(thread, true);
         break;
@@ -4544,7 +4525,6 @@ function SidebarContent(props: SidebarProps) {
         canSettle: Boolean(props.onSetThreadSettled),
         canSnooze: Boolean(props.onSetThreadSnooze),
         descendants: loadedDescendants(live, navigationThreadByKey),
-        hasSettledAncestor: hasSettledAncestor(live, navigationThreadByKey),
       },
       {
         onSetSettled: (target, settled) => {
@@ -5122,9 +5102,7 @@ function SidebarContent(props: SidebarProps) {
             contextMenuPinThread && contextMenuPinThread.settledAt !== undefined && !contextMenuPinThread.pinnedRank,
           );
           const contextMenuCanSettle = Boolean(
-            contextMenuPinThread && !contextMenuIsBulk && threadCanSettle(contextMenuPinThread)
-              && (contextMenuThreadSettled
-                || !hasSettledAncestor(contextMenuPinThread, navigationThreadByKey)),
+            contextMenuPinThread && !contextMenuIsBulk && threadCanSettle(contextMenuPinThread),
           );
           const contextMenuSettleRefusal = contextMenuCanSettle && !contextMenuThreadSettled
             ? threadSettleRefusal(contextMenuPinThread!, loadedDescendants(contextMenuPinThread!, navigationThreadByKey))
