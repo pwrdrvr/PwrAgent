@@ -150,7 +150,7 @@ export interface ThreadInspectionToolsDependencies {
  * imports the registry.
  */
 export interface ThreadInspectionToolsHost extends Pick<RegistryHostPorts,
-  "dynamicToolPermissionDenied" | "listThreads" | "ownerRelativeInstanceId" | "readCausalMessagingContext"
+  "dynamicToolPermissionDenied" | "isReviewFixTurn" | "listThreads" | "ownerRelativeInstanceId" | "readCausalMessagingContext"
   | "readThread" | "renameThread" | "resolveAgentCallerExecutionMode"
   | "threadHasActiveTurn"
   | "archiveThread"
@@ -168,7 +168,6 @@ export interface ThreadInspectionToolsHost extends Pick<RegistryHostPorts,
   readonly agentNotificationToolHandler: RegistryHandlers["agentNotificationToolHandler"];
   /** A managed Research worker, which works to its run's deadline and no later. */
   isResearchWorker(thread: { backend: AppServerBackendKind; threadId: string }): boolean;
-  isReviewFixTurn?(context: { backend: AppServerBackendKind; threadId: string; turnId?: string }): boolean;
   readonly threadPrAutoDispatchHandler: RegistryHandlers["threadPrAutoDispatchHandler"];
   readonly threadTurnQueue: ThreadTurnQueue;
   readonly gitWorkingStateService: GitWorkingStateService;
@@ -604,7 +603,7 @@ export class ThreadInspectionTools {
       // an actor or a role; the turn's stored origin supplies the contact.
       const provenance = await host.readCausalMessagingContext(request.context);
       const targetThread = { backend: request.context.backend, threadId: request.context.threadId };
-      const reviewFix = Boolean(host.isReviewFixTurn?.(request.context));
+      const reviewFix = host.isReviewFixTurn(request.context);
       const invokingTurnId = request.context.turnId?.trim() || undefined;
       return reviewFix || invokingTurnId
         ? await host.agentFollowUpToolHandler(request.args, targetThread, provenance, {

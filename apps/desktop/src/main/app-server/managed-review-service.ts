@@ -206,7 +206,7 @@ type ReviewSubAgentCardPatch = Partial<
  */
 export interface ManagedReviewServiceHost extends Pick<RegistryHostPorts,
   "assertNotBootstrap" | "assertThreadNotLocked" | "assertThreadOwnership" | "getActiveTurnForThread" | "getBackendLaunchpadOptions" | "getClient"
-  | "invalidateThreadListCache" | "isLiveDynamicToolCall" | "readCodexDefaultModelsOnce"
+  | "invalidateThreadListCache" | "isLiveDynamicToolCall" | "isReviewFixTurn" | "readCodexDefaultModelsOnce"
   | "readDelegatedTurnAncestry" | "readThread" | "resolveCodexThreadExecutionModeForActiveTurn"
   | "readTurnCausalMessagingOrigin"
   | "resolveModelSettings" | "resolveThreadEnvironmentCwd" | "startAcpSession"
@@ -217,7 +217,6 @@ export interface ManagedReviewServiceHost extends Pick<RegistryHostPorts,
   /** Admits review turns against a Git action holding their checkout. */
   readonly threadStarts: Pick<ThreadTurnStartLifecycle, "admit">;
   currentTurnInputSource(context: { backend: AppServerBackendKind; threadId: string; turnId: string }): TurnInputSource;
-  isReviewFixTurn(context: { backend: AppServerBackendKind; threadId: string; turnId: string }): boolean;
   readonly registrySessionId: string;
   readonly reservedAcpStartThreadKeys: Set<string>;
   readonly runtimeInstanceId: string;

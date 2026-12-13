@@ -141,6 +141,7 @@ export interface RegistryHostPorts {
     paths?: readonly string[],
   ): void;
   isLiveDynamicToolCall(backend: AppServerBackendKind, call: { threadId: string; turnId?: string }): boolean;
+  isReviewFixTurn(context: { backend: AppServerBackendKind; threadId: string; turnId?: string }): boolean;
   isTaskMonitorThread(context: { backend: AppServerBackendKind; threadId: string }): boolean;
   listThreads(params?: RegistryThreadListParams): Promise<AppServerThreadSummary[]>;
   liveProfileRuntimeInstanceIds(): string[] | undefined;

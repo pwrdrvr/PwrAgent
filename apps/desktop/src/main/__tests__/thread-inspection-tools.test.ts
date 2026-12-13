@@ -201,7 +201,10 @@ describe("ThreadInspectionTools", () => {
     // The coordinating thread is not a worker, so it may.
     const isResearchWorker = vi.fn(() => false);
     const coordinator = createTools({ host: {
-      agentFollowUpToolHandler, isResearchWorker, readCausalMessagingContext: async () => provenance,
+      agentFollowUpToolHandler,
+      isResearchWorker,
+      isReviewFixTurn: () => false,
+      readCausalMessagingContext: async () => provenance,
     } });
     const args = { action: "create" as const, delayMinutes: 5, prompt: "Check" };
     await expect(inspect(coordinator.tools, { operation: "schedule_follow_up", args })).resolves.toMatchObject({ ok: true });
