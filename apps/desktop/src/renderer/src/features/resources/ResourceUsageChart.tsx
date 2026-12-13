@@ -15,9 +15,9 @@ const SEGMENT_GAP = 0.8;
  * 30 seconds, against the resource's capacity. On this machine's CPU pool a
  * line shows the whole machine's busy CPUs, so held but idle capacity
  * stands out. The current bar is live: it shows the state in force now and
- * moves as the data changes. Pointing at a bar reads it out below the chart;
- * the readout otherwise shows the current bar. Ages are measured from `chart.now`, on
- * the same clock as the bars.
+ * moves as the data changes. Pointing at a bar reads it out below the
+ * chart; the readout otherwise shows the current bar. Ages are measured
+ * from `chart.now`, on the same clock as the bars.
  */
 export function ResourceUsageChart(props: { chart: UsageChart; unitLabel: string }): ReactElement {
   const { chart } = props;
