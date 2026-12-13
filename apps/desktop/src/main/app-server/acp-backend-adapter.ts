@@ -367,6 +367,7 @@ export type AcpRuntimeClient = Pick<
       | "hasOpenSessions"
       | "hasRetainableSessions"
       | "listRewindPoints"
+      | "isSessionCompacting"
       | "offersThoughtLevel"
       | "ownsSession"
       | "readProviderStatus"
@@ -3006,6 +3007,14 @@ export class AcpBackendAdapter {
       && !owner.client.disconnected
       && owner.client.steerSession !== undefined
       && owner.client.supportsTurnSteering?.() === true;
+  }
+
+  isActiveTurnCompacting(backend: AcpBackendId, sessionId: string): boolean {
+    const owner = this.findSessionOwner(backend, sessionId) ?? this.acpClients.get(backend);
+    return owner !== undefined
+      && !owner.disposalStarted
+      && !owner.client.disconnected
+      && owner.client.isSessionCompacting?.(sessionId) === true;
   }
 
   async steerSession(params: {

@@ -1,4 +1,5 @@
 import { usesManagedAcpConnectionGateway } from "../acp/acp-agent-capabilities";
+import { GrokTurnTargetChanged } from "../acp/grok-native-turn";
 import {
   ProviderConcurrencyScheduler,
   type ProviderConcurrencyWaitEntry,
@@ -206,6 +207,23 @@ const registryModulesByRegistry = new WeakMap<DesktopBackendRegistry, RegistryMo
  * into the registry. Production code calls the registry's facade members;
  * backend-registry-wiring.property.test.ts holds that rule.
  */
+/**
+ * Steer rejections that mean the target turn ended, changed, is compacting, or
+ * cannot take another mid-turn steer right now. The provider did not accept the
+ * message, so the turn queue keeps the entry queued to run on the next opening
+ * instead of placing the thread in `Held` state.
+ */
+export function isRetryableQueuedSteerError(error: unknown): boolean {
+  if (error instanceof GrokTurnTargetChanged) return true;
+  const message = error instanceof Error ? error.message : String(error);
+  return /no active turn|expected active turn id/i.test(message)
+    || /\bturn (?:finished|was cancelled) before steering was accepted\b/i.test(message)
+    || /running prompt is being cancelled/i.test(message)
+    || /another antigravity steering request is already in flight/i.test(message)
+    || /too many pending steer messages/i.test(message)
+    || /is compacting and cannot accept steering/i.test(message);
+}
+
 export function registryModules(registry: DesktopBackendRegistry): RegistryModules {
   const modules = registryModulesByRegistry.get(registry);
   if (!modules) throw new Error("This registry was not built by createDesktopBackendRegistry.");
@@ -1766,25 +1784,27 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     canSteerThread: (entry) => !ports.stoppingRunningTurnsForShutdown
       && !ports.threadHasBlockingWorkspaceMove(entry)
       && ports.getActiveTurnForThread(entry) !== undefined
+      && !ports.isActiveTurnCompacting(entry)
       && ports.findReviewForParentTurn({
         backend: entry.backend,
         parentThreadId: entry.threadId,
       })?.mode !== "native",
     prepareSteer: async (entry) => {
       const active = ports.getActiveTurnForThread(entry);
-      if (!active) return undefined;
+      if (!active || ports.isActiveTurnCompacting(entry)) return undefined;
       const supportsSteering = entry.backend === "acp:antigravity"
         ? acpBackend.supportsActiveAntigravitySteering(entry.threadId)
         : (await ports.listBackends({ includeUnavailable: true })).backends
           .find((candidate) => candidate.kind === entry.backend)?.capabilities.steerTurn;
       if (!supportsSteering) return undefined;
-      // Review ownership can change while backend discovery is pending.
-      if (ports.findReviewForParentTurn({
+      // Review ownership or compaction can start while backend discovery is pending.
+      if (ports.isActiveTurnCompacting(entry) || ports.findReviewForParentTurn({
         backend: entry.backend,
         parentThreadId: entry.threadId,
       })?.mode === "native") return undefined;
       return async (delivery) => {
         if (ports.getActiveTurnForThread(entry)?.turnId !== active.turnId) return "retry";
+        if (ports.isActiveTurnCompacting(entry)) return undefined;
         try {
           const result = await ports.steerTurn({
             backend: delivery.backend,
@@ -1795,8 +1815,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
           }, delivery.messageOrigin);
           return { backend: result.backend, threadId: result.threadId, turnId: result.turnId };
         } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          if (/no active turn|expected active turn id/.test(message)) {
+          if (isRetryableQueuedSteerError(error)) {
             const current = ports.getActiveTurnForThread(entry);
             return current?.turnId !== active.turnId ? "retry" : undefined;
           }

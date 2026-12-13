@@ -2223,6 +2223,12 @@ export class AcpAgentClient {
     });
   }
 
+  isSessionCompacting(sessionId: string): boolean {
+    const activeTurn = this.activeTurns.get(sessionId);
+    return activeTurn?.isCompactCommand === true
+      || activeTurn?.pendingSteerHandoff?.compactUsage !== undefined;
+  }
+
   /**
    * Antigravity (`agy acp`) steers a running turn by accepting a concurrent
    * `session/prompt`: it immediately detaches the in-flight prompt with
@@ -2234,6 +2240,7 @@ export class AcpAgentClient {
    */
   private async steerAntigravitySession(params: {
     sessionId: string;
+    expectedTurnId?: string;
     text: string;
     prompt?: string;
     parts?: AppServerThreadMessagePart[];
@@ -2244,6 +2251,11 @@ export class AcpAgentClient {
     if (!activeTurn || !activeTurn.promptDispatched) {
       throw new Error("The Antigravity turn finished before steering was accepted");
     }
+    if (params.expectedTurnId && activeTurn.turnId !== params.expectedTurnId) {
+      throw new Error(
+        `expected active turn id \`${params.expectedTurnId}\` but found \`${activeTurn.turnId}\``,
+      );
+    }
     if (activeTurn.pendingSteerHandoff) {
       throw new Error("Another Antigravity steering request is already in flight");
     }
@@ -2252,6 +2264,9 @@ export class AcpAgentClient {
       params.content,
       session?.availableCommands,
     );
+    if (activeTurn.isCompactCommand && !isCompactCommand) {
+      throw new Error("The Antigravity turn is compacting and cannot accept steering");
+    }
     const compactUsage: AcpCompactPromptUsage | undefined = isCompactCommand
       ? { followsOrdinaryPrompt: !activeTurn.isCompactCommand }
       : undefined;

@@ -2651,6 +2651,7 @@ export class DesktopBackendRegistry {
       get gatedForgeReadHandler() { return current().forgeToolBridge.gatedForgeReadHandler; },
       generateStructuredObject: (...args: Parameters<typeof this.generateStructuredObject>) => this.generateStructuredObject(...args),
       getActiveTurnForThread: (...args: Parameters<typeof this.getActiveTurnForThread>) => this.getActiveTurnForThread(...args),
+      isActiveTurnCompacting: (...args: Parameters<typeof this.isActiveTurnCompacting>) => this.isActiveTurnCompacting(...args),
       getBackendLaunchpadOptions: (...args: Parameters<typeof this.getBackendLaunchpadOptions>) => this.getBackendLaunchpadOptions(...args),
       getPendingRequestForThread: (...args: Parameters<typeof this.getPendingRequestForThread>) => this.getPendingRequestForThread(...args),
       projectOutpostLaunchpadSettings: <T extends NavigationLaunchpadDefaults>(settings: T, options?: BackendLaunchpadOptions) =>
@@ -14019,7 +14020,7 @@ export class DesktopBackendRegistry {
       // The queue's live-owner check is optimistic. Confirm provider support
       // before Retry clears review holds, then recheck the live FIFO after IO.
       const head = this.threadTurnQueue.getQueuedEntries(entry).find((candidate) => !candidate.paused);
-      if (!supportsSteering && head?.id === entryId
+      if (head?.id === entryId && (!supportsSteering || this.isActiveTurnCompacting(head))
         && head.manualReleaseRequired && this.getActiveTurnForThread(head)) {
         return { queueEntryId: entryId, disposition: "busy" };
       }
@@ -14315,6 +14316,43 @@ export class DesktopBackendRegistry {
     }
     const turnId = this.context.turnState.activeTurnIdForThread(params);
     return turnId === undefined ? undefined : { backend: params.backend, threadId: params.threadId, turnId };
+  }
+
+  isActiveTurnCompacting(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+  }): boolean {
+    const active = this.getActiveTurnForThread(params);
+    if (!active) return false;
+    if (this.threadTurnQueue.isRunningCompaction(params)) return true;
+    if (isAcpBackendId(params.backend) && this.acpBackend.isActiveTurnCompacting(params.backend, params.threadId)) {
+      return true;
+    }
+    if (params.backend === "claude" && this.pendingClaudeCompactions.has(params.threadId)) {
+      return true;
+    }
+    if (
+      params.backend === "codex"
+      && (
+        this.context.turnState.retryOperation(params.threadId)?.kind === "compact"
+        || active.turnId.startsWith("compact:")
+        || active.turnId.startsWith("pending:compact:")
+      )
+    ) {
+      return true;
+    }
+    const autoCompaction = this.readThreadAutoCompaction?.(params.backend, params.threadId);
+    if (!autoCompaction) return false;
+    if (autoCompaction.phase === "steering") {
+      return autoCompaction.turnId === undefined || autoCompaction.turnId === active.turnId;
+    }
+    if (autoCompaction.phase === "starting") {
+      return true;
+    }
+    if (autoCompaction.phase === "compacting") {
+      return autoCompaction.turnId !== undefined && autoCompaction.turnId === active.turnId;
+    }
+    return false;
   }
 
   isThreadTurnOccupied(params: {
@@ -16415,7 +16453,7 @@ export class DesktopBackendRegistry {
         if (/unsupported|does not support/i.test(message)) {
           return failure("unsupported_capability", message);
         }
-        if (/no active turn/i.test(message)) {
+        if (/no active turn|\bturn (?:finished|was cancelled) before steering was accepted\b/i.test(message)) {
           return failure("no_active_turn", message);
         }
         if (/active|expected turn|stale|in progress/i.test(message)) {
@@ -16963,6 +17001,7 @@ export class DesktopBackendRegistry {
       backend: params.backend,
       threadId: params.threadId,
       input: [{ type: "text", text: "/compact" }],
+      isCompactCommand: true,
       messageOrigin: params.messageOrigin,
     });
     return result.status === "started" ? { status: "started", turnId: result.turnId } : { status: "busy" };
@@ -17585,7 +17624,9 @@ export class DesktopBackendRegistry {
             backend: acpBackend,
             content: promptPayload.promptContent,
             interjectionId: params.requestId,
-            ...(acpBackend === "acp:grok" ? { expectedTurnId: params.expectedTurnId } : {}),
+            ...(acpBackend === "acp:grok" || acpBackend === "acp:antigravity"
+              ? { expectedTurnId: params.expectedTurnId }
+              : {}),
             prompt: promptPayload.prompt,
             ...(promptPayload.parts.length > 0 ? { parts: promptPayload.parts } : {}),
             sessionId: params.threadId,
