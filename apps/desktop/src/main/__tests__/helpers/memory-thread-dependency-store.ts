@@ -18,6 +18,14 @@ export class MemoryThreadDependencyStore implements ThreadDependencyStorage {
     return `${backend}:${threadId}`;
   }
 
+  deliveryReviewConsumers(): Array<{ backend: string; threadId: string }> {
+    const seen = new Map<string, { backend: string; threadId: string }>();
+    for (const item of this.active()) {
+      if (item.status === "dispatching" && item.error) seen.set(JSON.stringify([item.backend, item.threadId]), { backend: item.backend, threadId: item.threadId });
+    }
+    return [...seen.values()];
+  }
+
   activeConsumers(): Array<{ backend: string; threadId: string }> {
     const seen = new Map<string, { backend: string; threadId: string }>();
     for (const item of this.active()) seen.set(JSON.stringify([item.backend, item.threadId]), { backend: item.backend, threadId: item.threadId });

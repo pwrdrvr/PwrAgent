@@ -1584,38 +1584,45 @@ async function buildLocalNavigationQueryIndex(params: {
 
 const NO_KEYS: ReadonlySet<string> = new Set();
 
-function readDependencyWaitingKeys(): ReadonlySet<string> {
+function readDependencyRowKeys(): { waiting: ReadonlySet<string>; review: ReadonlySet<string> } {
+  const keys = (rows: Array<{ backend: string; threadId: string }>) => new Set(rows
+    .flatMap(({ backend, threadId }) => isAppServerBackendKind(backend) ? [buildThreadIdentityKey(backend, threadId)] : []));
   try {
-    return new Set(createThreadDependencyStorage().activeConsumers()
-      .flatMap(({ backend, threadId }) => isAppServerBackendKind(backend) ? [buildThreadIdentityKey(backend, threadId)] : []));
+    const store = createThreadDependencyStorage();
+    return { waiting: keys(store.activeConsumers()), review: keys(store.deliveryReviewConsumers()) };
   } catch (error) {
-    // Rows keep no Waiting mark rather than failing the listing; the next
-    // dependency update re-reads.
+    // Rows keep no Continue After marks rather than failing the listing; the
+    // next dependency update re-reads.
     navigationQueryLog.warn("Continue After row marks unavailable", { error: String(error) });
-    return NO_KEYS;
+    return { waiting: NO_KEYS, review: NO_KEYS };
   }
 }
 
 /**
- * Marks this owner's rows with its turn queue's held messages and its active
- * Continue After registrations. A peer's row keeps the marks its owner set.
- * Rows whose marks are unchanged stay the same object.
+ * Marks this owner's rows with its turn queue's held messages, its active
+ * Continue After registrations, and its deliveries to review. A peer's row
+ * keeps the marks its owner set. Rows whose marks are unchanged stay the same
+ * object.
  */
 function markHeldAndWaitingRows(rows: NavigationThreadSummary[], registry: DesktopBackendRegistry): NavigationThreadSummary[] {
   const held = registry.getHeldQueuedTurnThreadKeys?.() ?? NO_KEYS;
-  const waiting = readDependencyWaitingKeys();
-  if (!held.size && !waiting.size && !rows.some((thread) => thread.queueHeld || thread.dependencyWaiting)) return rows;
+  const { waiting, review } = readDependencyRowKeys();
+  if (!held.size && !waiting.size && !review.size
+    && !rows.some((thread) => thread.queueHeld || thread.dependencyWaiting || thread.dependencyReview)) return rows;
   return rows.map((thread) => {
     if (thread.federation) return thread;
     const key = buildThreadIdentityKey(thread.source, thread.id);
     const queueHeld = held.has(key);
     const dependencyWaiting = waiting.has(key);
-    if (queueHeld === (thread.queueHeld === true) && dependencyWaiting === (thread.dependencyWaiting === true)) return thread;
-    const { queueHeld: _held, dependencyWaiting: _waiting, ...rest } = thread;
+    const dependencyReview = review.has(key);
+    if (queueHeld === (thread.queueHeld === true) && dependencyWaiting === (thread.dependencyWaiting === true)
+      && dependencyReview === (thread.dependencyReview === true)) return thread;
+    const { queueHeld: _held, dependencyWaiting: _waiting, dependencyReview: _review, ...rest } = thread;
     return {
       ...rest,
       ...(queueHeld ? { queueHeld: true as const } : {}),
       ...(dependencyWaiting ? { dependencyWaiting: true as const } : {}),
+      ...(dependencyReview ? { dependencyReview: true as const } : {}),
     };
   });
 }

@@ -256,6 +256,13 @@ export type NavigationThreadSummary = AppServerThreadSummary & {
    */
   dependencyWaiting?: true;
   /**
+   * An active Continue After delivery for this thread cannot be confirmed
+   * (`threadDependencyNeedsDeliveryReview`): only the operator can retire it.
+   * Set by the owner on navigation rows; absent from owners that predate it.
+   * Like a held message, it makes the thread an Attention member.
+   */
+  dependencyReview?: true;
+  /**
    * UI-only sub-thread relationship. The child remains an independent
    * agent thread; this only controls sidebar grouping.
    */
@@ -972,6 +979,9 @@ export const DEFAULT_NAVIGATION_BROWSE_MODE: NavigationBrowseMode = "inbox";
  * - `held`: a queued message waits on the operator (`queueHeld`). Held
  *   threads are Attention members even once read. Shown in the card only
  *   when non-zero.
+ * - `delivery`: a Continue After delivery needs the operator's review
+ *   (`dependencyReview`). Like `held`, such threads are Attention members
+ *   even once read. Shown in the card only when non-zero.
  * - `waiting`: has an active Continue After registration
  *   (`dependencyWaiting`). Waiting adds no thread to Attention; on Attention
  *   it narrows to members that also wait. Shown in the card only when
@@ -990,6 +1000,7 @@ export type NavigationAttentionScope =
   | "question"
   | "failed"
   | "held"
+  | "delivery"
   | "waiting";
 
 export const NAVIGATION_ATTENTION_SCOPES = [
@@ -1002,6 +1013,7 @@ export const NAVIGATION_ATTENTION_SCOPES = [
   "question",
   "failed",
   "held",
+  "delivery",
   "waiting",
 ] as const satisfies readonly NavigationAttentionScope[];
 
@@ -1106,6 +1118,17 @@ export function isNavigationQueuedTurnHeld(
   return turn.manualReleaseRequired === true || (turn.paused === true && Boolean(turn.holdReason));
 }
 
+/**
+ * The thread waits on the operator outside a turn: a held message, or a
+ * Continue After delivery to review. Either makes it an Attention member,
+ * even once read and through Snooze, as an approval does.
+ */
+export function navigationThreadWaitsOnOperator(
+  thread: Pick<NavigationThreadSummary, "queueHeld" | "dependencyReview"> & { queuedTurns?: NavigationThreadSummary["queuedTurns"] },
+): boolean {
+  return thread.dependencyReview === true || navigationThreadQueueHeld(thread);
+}
+
 /** The row's own mark, or a full snapshot's queue, says a message is held. */
 export function navigationThreadQueueHeld(
   thread: Pick<NavigationThreadSummary, "queueHeld"> & { queuedTurns?: NavigationThreadSummary["queuedTurns"] },
@@ -1145,7 +1168,7 @@ export function navigationThreadInAttentionScope(
     NavigationThreadSummary,
     "threadStatus" | "hasActiveSubAgent" | "hasBackgroundTasks" | "inbox" | "federation"
     | "snoozedUntil" | "snoozedAt" | "settledAt" | "lastTurnFailedAt" | "turnFailureLog" | "hasOpenQuestion"
-    | "queueHeld" | "dependencyWaiting"
+    | "queueHeld" | "dependencyWaiting" | "dependencyReview"
   > & { queuedTurns?: NavigationThreadSummary["queuedTurns"] },
   scope: NavigationAttentionScope,
   options?: {
@@ -1161,6 +1184,7 @@ export function navigationThreadInAttentionScope(
   const hasInputRequest = options?.hasInputRequest === true;
   const hasOpenQuestion = options?.hasOpenQuestion === true || thread.hasOpenQuestion === true;
   const held = navigationThreadQueueHeld(thread);
+  const delivery = thread.dependencyReview === true;
   const waiting = thread.dependencyWaiting === true;
   const snoozed = options?.now !== undefined
     && thread.snoozedUntil !== undefined
@@ -1177,6 +1201,7 @@ export function navigationThreadInAttentionScope(
       || hasInputRequest
       || hasOpenQuestion
       || held
+      || delivery
       || failedBreakthrough;
     if (!breaksThrough) return false;
     switch (scope) {
@@ -1198,6 +1223,8 @@ export function navigationThreadInAttentionScope(
         return failedBreakthrough;
       case "held":
         return held;
+      case "delivery":
+        return delivery;
       case "waiting":
         return waiting;
     }
@@ -1210,7 +1237,7 @@ export function navigationThreadInAttentionScope(
     case "active-remote":
       return running && thread.federation?.ref.target.scope === "remote";
     case "review":
-      return !running && (thread.inbox.inInbox || options?.needsInput === true || hasApproval || hasInputRequest || held);
+      return !running && (thread.inbox.inInbox || options?.needsInput === true || hasApproval || hasInputRequest || held || delivery);
     case "approval":
       return hasApproval;
     case "input":
@@ -1221,6 +1248,8 @@ export function navigationThreadInAttentionScope(
       return navigationThreadHasUnreadTurnFailure(thread);
     case "held":
       return held;
+    case "delivery":
+      return delivery;
     case "waiting":
       return waiting;
   }
@@ -2713,6 +2742,8 @@ export type NavigationCounts = {
   failed?: number;
   /** Attention threads holding a message that waits on the operator. Omitted when zero. */
   held?: number;
+  /** Attention threads with a Continue After delivery to review. Omitted when zero. */
+  delivery?: number;
   /** Attention threads with an active Continue After registration. Omitted when zero. */
   waiting?: number;
   /**
@@ -2817,6 +2848,8 @@ export type NavigationRow = {
   queueHeld?: true;
   /** An active Continue After registration. Absent from older owners. */
   dependencyWaiting?: true;
+  /** A Continue After delivery needs the operator's review. Absent from older owners. */
+  dependencyReview?: true;
   parentThreadId?: ThreadIdentifier;
   parentThreadBackend?: AppServerBackendKind;
   parentThreadInstanceId?: FederationInstanceId;

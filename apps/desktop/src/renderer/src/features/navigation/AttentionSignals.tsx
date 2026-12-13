@@ -135,6 +135,7 @@ export const ATTENTION_SCOPE_LABELS: Record<NavigationAttentionScope, string> = 
   question: "Question",
   failed: "Failed",
   held: "Held",
+  delivery: "Delivery to review",
   waiting: "Waiting",
 };
 
@@ -144,6 +145,7 @@ export const ATTENTION_SCOPE_LABELS: Record<NavigationAttentionScope, string> = 
  */
 const ATTENTION_SCOPE_NOTES: Partial<Record<NavigationAttentionScope, string>> = {
   held: "A message waits for Retry or Delete",
+  delivery: "Delivery could not be confirmed",
   waiting: "Continues after other work",
 };
 
@@ -156,6 +158,7 @@ export type AttentionIndicatorKind =
   | "question"
   | "failed"
   | "held"
+  | "delivery"
   | "waiting";
 
 /** The mark a scope's readout wears: scanner, cookie, or conditional wait/failure icon. */
@@ -175,6 +178,8 @@ export function attentionScopeIndicator(scope: NavigationAttentionScope): Attent
       return "failed";
     case "held":
       return "held";
+    case "delivery":
+      return "delivery";
     case "waiting":
       return "waiting";
     default:
@@ -198,6 +203,8 @@ function attentionIndicatorTone(kind: AttentionIndicatorKind): string {
       return "failed";
     case "held":
       return "held";
+    case "delivery":
+      return "delivery";
     case "waiting":
       return "waiting";
     default:
@@ -232,6 +239,7 @@ export function AttentionIndicator(props: { kind: AttentionIndicatorKind; count:
     case "held":
       glyph = <PauseIcon size={12} strokeWidth={2.5} />;
       break;
+    case "delivery":
     case "waiting":
       glyph = <ContinueAfterIcon size={12} />;
       break;
@@ -335,6 +343,8 @@ export type AttentionCardCounts = {
   failed?: number;
   /** Attention threads holding a message that waits on the operator. Menu-only when > 0. */
   held?: number;
+  /** Attention threads with a Continue After delivery to review. Menu-only when > 0. */
+  delivery?: number;
   /** Attention threads with an active Continue After registration. Menu-only when > 0. */
   waiting?: number;
 };
@@ -375,6 +385,7 @@ const ATTENTION_CONDITIONAL_SCOPES = [
   "approval",
   "input",
   "held",
+  "delivery",
   "question",
   "failed",
   "waiting",
@@ -518,6 +529,7 @@ export function useAttentionCardElement(props: AttentionCardCounts & AttentionCa
     question,
     failed,
     held,
+    delivery,
     waiting,
     unknownLocal,
     unknownRemote,
@@ -549,6 +561,7 @@ export function useAttentionCardElement(props: AttentionCardCounts & AttentionCa
         question={question}
         failed={failed}
         held={held}
+        delivery={delivery}
         waiting={waiting}
         unknownLocal={unknownLocal}
         unknownRemote={unknownRemote}
@@ -577,6 +590,7 @@ export function useAttentionCardElement(props: AttentionCardCounts & AttentionCa
       question,
       failed,
       held,
+      delivery,
       waiting,
       unknownLocal,
       unknownRemote,

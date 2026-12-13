@@ -31,6 +31,7 @@ type Spec = {
   question: boolean;
   failed: boolean;
   held: boolean;
+  delivery: boolean;
   waiting: boolean;
   reactions: number[];
 };
@@ -46,6 +47,7 @@ const spec = fc.record({
   question: fc.boolean(),
   failed: fc.boolean(),
   held: fc.boolean(),
+  delivery: fc.boolean(),
   waiting: fc.boolean(),
   reactions: fc.uniqueArray(fc.integer({ min: 0, max: EMOJI.length - 1 }), { maxLength: 2 }),
 });
@@ -68,6 +70,7 @@ function thread(node: Spec, index: number, nodes: readonly Spec[]): NavigationTh
     ...(node.question ? { hasOpenQuestion: true } : {}),
     ...(node.failed ? { lastTurnFailedAt: 20 } : {}),
     ...(node.held ? { queueHeld: true as const } : {}),
+    ...(node.delivery ? { dependencyReview: true as const } : {}),
     ...(node.waiting ? { dependencyWaiting: true as const } : {}),
     ...(node.reactions.length ? { reactions: node.reactions.map((at) => EMOJI[at]!) } : {}),
   };
@@ -79,18 +82,20 @@ function matchesState(node: Spec, kind: NavigationAttentionScope): boolean {
   const running = node.turn;
   // A snoozed thread shows only through a breakthrough: a question, a held
   // message, or a failure recorded at or after it was snoozed (all are, here).
-  if (node.snoozed && !(node.question || node.held || node.failed)) return false;
+  if (node.snoozed && !(node.question || node.held || node.delivery || node.failed)) return false;
   switch (kind) {
     case "active":
       return running;
     case "review":
-      return !running && (node.snoozed || node.unread || node.held);
+      return !running && (node.snoozed || node.unread || node.held || node.delivery);
     case "question":
       return node.question;
     case "failed":
       return node.failed;
     case "held":
       return node.held;
+    case "delivery":
+      return node.delivery;
     case "waiting":
       return node.waiting;
     default:
@@ -181,7 +186,7 @@ describe("Directories thread filter", () => {
 
   it("finds a read, quiet Held thread that Attention alone would have hidden before", () => {
     const quiet: Spec = { directory: 1, parent: -1, pinned: false, settled: false, snoozed: false, turn: false,
-      unread: false, question: false, failed: false, held: true, waiting: true, reactions: [] };
+      unread: false, question: false, failed: false, held: true, delivery: false, waiting: true, reactions: [] };
     check([quiet, { ...quiet, held: false, waiting: false }], { state: "held" });
     check([quiet], { state: "waiting" });
   });

@@ -1,5 +1,5 @@
 import type { FederationCapability, FederationTarget } from "./federation";
-import { isAppServerBackendKind, isNavigationThreadRunning, navigationThreadQueueHeld, type NavigationThreadSummary } from "./navigation";
+import { isAppServerBackendKind, isNavigationThreadRunning, navigationThreadWaitsOnOperator, type NavigationThreadSummary } from "./navigation";
 import type { AppServerBackendKind, ThreadIdentifier } from "./normalized-app-server";
 
 /**
@@ -80,34 +80,35 @@ export function hasSnoozeBreakingTurnFailure(
 
 /**
  * Whether an actively snoozed thread has an urgent signal that keeps it in
- * Attention: a pending approval, a pending question, a held message, or a
- * failed turn.
+ * Attention: a pending approval, a pending question, a held message, a
+ * Continue After delivery to review, or a failed turn.
  */
 export function snoozedThreadBreaksIntoAttention(
-  thread: Pick<NavigationThreadSummary, "snoozedAt" | "lastTurnFailedAt" | "turnFailureLog" | "inbox" | "hasOpenQuestion" | "queueHeld">
+  thread: Pick<NavigationThreadSummary, "snoozedAt" | "lastTurnFailedAt" | "turnFailureLog" | "inbox" | "hasOpenQuestion" | "queueHeld" | "dependencyReview">
     & { queuedTurns?: NavigationThreadSummary["queuedTurns"] },
   options: { needsInput?: boolean; hasOpenQuestion?: boolean } = {},
 ): boolean {
   return options.needsInput === true
     || options.hasOpenQuestion === true
     || thread.hasOpenQuestion === true
-    || navigationThreadQueueHeld(thread)
+    || navigationThreadWaitsOnOperator(thread)
     || hasSnoozeBreakingTurnFailure(thread);
 }
 
 /**
  * Whether a thread belongs in the Attention lens at `now`.
  * Filed threads stay out of Attention. Other ordinary threads enter when live,
- * unread, waiting on input, or holding a message that waits on the operator;
- * actively snoozed threads leave Attention except for approvals, questions,
- * held messages, and failed turns.
+ * unread, waiting on input, or waiting on the operator outside a turn (a held
+ * message or a Continue After delivery to review); actively snoozed threads
+ * leave Attention except for approvals, questions, those operator waits, and
+ * failed turns.
  */
 export function isNavigationThreadInAttention(
   thread: Pick<
     NavigationThreadSummary,
     "codexNativeSubAgent" | "threadStatus" | "hasActiveSubAgent" | "hasBackgroundTasks"
     | "inbox" | "snoozedUntil" | "snoozedAt" | "settledAt" | "pinnedRank" | "lastTurnFailedAt" | "turnFailureLog"
-    | "hasOpenQuestion" | "queueHeld"
+    | "hasOpenQuestion" | "queueHeld" | "dependencyReview"
   > & { queuedTurns?: NavigationThreadSummary["queuedTurns"] },
   options: { now: number; needsInput?: boolean; hasOpenQuestion?: boolean },
 ): boolean {
@@ -116,7 +117,7 @@ export function isNavigationThreadInAttention(
     return snoozedThreadBreaksIntoAttention(thread, options);
   }
   return isNavigationThreadRunning(thread) || thread.inbox.inInbox || options.needsInput === true
-    || navigationThreadQueueHeld(thread);
+    || navigationThreadWaitsOnOperator(thread);
 }
 
 /** Earliest future wake timestamp (`> now`) among `timestamps`, or undefined. */

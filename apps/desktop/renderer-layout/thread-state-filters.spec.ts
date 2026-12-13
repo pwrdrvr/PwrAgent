@@ -62,6 +62,7 @@ for (const theme of ["dark", "light"] as const) {
     const card = page.getByRole("tooltip");
     await expect(card.getByRole("button", { name: /^Held/ })).toContainText("A message waits for Retry or Delete");
     await expect(card.getByRole("button", { name: /^Waiting/ })).toBeVisible();
+    await expect(card.getByRole("button", { name: /^Delivery to review/ })).toContainText("1");
     await settle(page);
     await page.screenshot({ path: testInfo.outputPath(`attention-card-${theme}.png`) });
     expect((await runAxeAudit(page, '[role="tooltip"]')).violations).toEqual([]);

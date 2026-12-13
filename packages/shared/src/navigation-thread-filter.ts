@@ -28,6 +28,7 @@ export const NAVIGATION_DIRECTORY_STATE_KINDS = [
   "approval",
   "input",
   "held",
+  "delivery",
   "question",
   "failed",
   "waiting",

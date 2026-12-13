@@ -7750,6 +7750,12 @@ button.attention-card__row--pick:hover .attention-card__row-label,
   color: var(--danger-text);
 }
 
+/* A Continue After delivery to review waits on the operator, like a held
+   message: the dependency chip's alert tone. */
+.signal-count--delivery {
+  color: var(--danger-text);
+}
+
 /* Waiting threads resume by themselves, so the readout stays neutral. */
 .signal-count--waiting {
   color: var(--text-secondary);

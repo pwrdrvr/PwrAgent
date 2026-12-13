@@ -29,7 +29,7 @@ function thread(id: string, project: string, title: string, extra: Partial<Navig
 const threads = [
   thread("prd", "dormer", "Dormer: Linear PRD, Architecture & Build Coordination",
     { queueHeld: true, dependencyWaiting: true, inbox: { inInbox: true, lastSeenAt: now - 120_000 } }),
-  thread("deploy", "dormer", "Deploy Pushed Dormer Build", { dependencyWaiting: true }),
+  thread("deploy", "dormer", "Deploy Pushed Dormer Build", { dependencyWaiting: true, dependencyReview: true }),
   thread("release", "pwragnt", "Release 1.9 checklist", { queueHeld: true, pinnedRank: "1" }),
   thread("wave", "pwragnt", "Wave 4C (Opus 5.5 1M)", { lastTurnFailedAt: now - 30_000, inbox: { inInbox: true, lastSeenAt: now - 120_000 } }),
   thread("scroll", "pwragnt", "Composer scroll fix", { queueHeld: true }),

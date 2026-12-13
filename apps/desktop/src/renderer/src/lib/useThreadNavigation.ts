@@ -1287,6 +1287,7 @@ function threadSummariesEqual(
     left.hasOpenQuestion === right.hasOpenQuestion &&
     left.queueHeld === right.queueHeld &&
     left.dependencyWaiting === right.dependencyWaiting &&
+    left.dependencyReview === right.dependencyReview &&
     left.parentThreadId === right.parentThreadId &&
     left.parentThreadBackend === right.parentThreadBackend &&
     left.parentThreadInstanceId === right.parentThreadInstanceId &&

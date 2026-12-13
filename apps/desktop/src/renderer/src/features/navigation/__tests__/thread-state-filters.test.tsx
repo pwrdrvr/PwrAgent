@@ -190,3 +190,32 @@ describe("Directories filter", () => {
     expect(onDirectoryFilterChange).toHaveBeenLastCalledWith(undefined);
   });
 });
+
+describe("Continue After delivery to review", () => {
+  // A continuation was admitted but its delivery could not be confirmed:
+  // only the operator can retire it, so the read thread stays in Attention.
+  const delivery = thread("delivery", "riser", { dependencyReview: true, dependencyWaiting: true, title: "Bring-up continuation" });
+  const population = [...threads, delivery];
+  const projects = ["dormer", "pwragnt", "riser"].map((name) => project(name, population));
+
+  it("keeps the read thread in Attention behind its own card row", () => {
+    const onAttentionScopeChange = vi.fn();
+    renderSidebar({ browseMode: "attention", threads: population, directories: projects, onAttentionScopeChange });
+    const browser = screen.getByRole("region", { name: "Thread browser" });
+    expect(within(browser).getByText("Bring-up continuation")).toBeInTheDocument();
+    fireEvent.focus(screen.getByRole("tab", { name: /^Attention,/ }));
+    const row = within(screen.getByRole("tooltip")).getByRole("button", { name: /^Delivery to review/ });
+    expect(row).toHaveTextContent("Delivery could not be confirmed");
+    expect(row).toHaveTextContent("1");
+    fireEvent.click(row);
+    expect(onAttentionScopeChange).toHaveBeenLastCalledWith("delivery");
+  });
+
+  it("filters Directories to it", () => {
+    renderSidebar({ threads: population, directories: projects, directoryFilter: { state: "delivery" } });
+    const browser = screen.getByRole("region", { name: "Thread browser" });
+    expect(within(browser).getByText("Delivery to review · 1 project")).toBeInTheDocument();
+    expect(within(browser).getByText("Bring-up continuation")).toBeInTheDocument();
+    expect(within(browser).queryByText("Quiet thread")).toBeNull();
+  });
+});

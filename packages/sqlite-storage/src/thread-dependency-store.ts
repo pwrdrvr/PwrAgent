@@ -84,6 +84,18 @@ export class ThreadDependencyStore {
   }
 
   /**
+   * The threads with a delivery to review (`threadDependencyNeedsDeliveryReview`:
+   * dispatching with an error), as `[backend, threadId]` pairs, read through
+   * the active-status index. Navigation rows carry it as `dependencyReview`.
+   */
+  deliveryReviewConsumers(): Array<{ backend: string; threadId: string }> {
+    return (this.db.prepare(
+      "SELECT DISTINCT backend, thread_id AS threadId FROM thread_dependencies"
+      + " WHERE status = 'dispatching' AND json_extract(payload, '$.error') IS NOT NULL AND json_extract(payload, '$.error') <> ''",
+    ).all() as Array<{ backend: string; threadId: string }>);
+  }
+
+  /**
    * Whether a claim on this consumer has an uncertain delivery, read through
    * the consumer index. Delivery asks this once per wait, so a whole-table
    * scan here made ending many waits at once (a Settle) quadratic.

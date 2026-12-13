@@ -417,6 +417,15 @@ export const REPAIRABLE_THREAD_DEPENDENCY_FAILURES: readonly string[] = ["CI fai
  * True when `onFailure: "wait"` keeps this failed registration waiting:
  * every failed prerequisite is a CI failure or conflict a repair can clear.
  */
+/**
+ * An admitted continuation whose delivery cannot be confirmed: only the
+ * operator can retire it. Rows mark it (`dependencyReview`), the thread is
+ * an Attention member, and the dependency chip turns to its alert tone.
+ */
+export function threadDependencyNeedsDeliveryReview(dependency: Pick<ThreadDependency, "status" | "error">): boolean {
+  return dependency.status === "dispatching" && Boolean(dependency.error);
+}
+
 export function isRepairableDependencyFailure(dependency: Pick<ThreadDependency, "onFailure" | "evidence">): boolean {
   return dependency.onFailure === "wait"
     && dependency.evidence

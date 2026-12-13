@@ -656,6 +656,9 @@ function adjustThreadCounts(
     if (navigationThreadInAttentionScope(member, "held", scopeOptions)) {
       counts.held = (counts.held ?? 0) + sign;
     }
+    if (navigationThreadInAttentionScope(member, "delivery", scopeOptions)) {
+      counts.delivery = (counts.delivery ?? 0) + sign;
+    }
     if (navigationThreadInAttentionScope(member, "waiting", scopeOptions)) {
       counts.waiting = (counts.waiting ?? 0) + sign;
     }
@@ -1339,7 +1342,7 @@ function isActive(thread: NavigationThreadSummary): boolean {
 }
 
 /** Use the same optional fields and JSON field order for fresh and patched counts. */
-function compactThreadCounts({ total, active, activeRemote, pinned, unread, review, approval, input, question, failed, held, waiting }: NavigationCounts): NavigationCounts {
+function compactThreadCounts({ total, active, activeRemote, pinned, unread, review, approval, input, question, failed, held, delivery, waiting }: NavigationCounts): NavigationCounts {
   return {
     total,
     active,
@@ -1352,6 +1355,7 @@ function compactThreadCounts({ total, active, activeRemote, pinned, unread, revi
     ...(question ? { question } : {}),
     ...(failed ? { failed } : {}),
     ...(held ? { held } : {}),
+    ...(delivery ? { delivery } : {}),
     ...(waiting ? { waiting } : {}),
   };
 }
@@ -1384,6 +1388,7 @@ function countsForThreads(
   let question = 0;
   let failed = 0;
   let held = 0;
+  let delivery = 0;
   let waiting = 0;
   const threadStates: Partial<Record<NavigationAttentionScope, number>> | undefined = options.threadStates ? {} : undefined;
   for (const thread of distinct.values()) {
@@ -1407,6 +1412,7 @@ function countsForThreads(
       if (navigationThreadInAttentionScope(thread, "question", scopeOptions)) question += 1;
       if (navigationThreadInAttentionScope(thread, "failed", scopeOptions)) failed += 1;
       if (navigationThreadInAttentionScope(thread, "held", scopeOptions)) held += 1;
+      if (navigationThreadInAttentionScope(thread, "delivery", scopeOptions)) delivery += 1;
       if (navigationThreadInAttentionScope(thread, "waiting", scopeOptions)) waiting += 1;
     }
     if (threadStates && !options.inSettled?.(thread)) {
@@ -1425,7 +1431,7 @@ function countsForThreads(
     ? [...new Set([...distinct.values()].map((thread) => threadProviderIdentity(thread.source, thread.model)))].sort()
     : undefined;
   return {
-    ...compactThreadCounts({ total: distinct.size, active, activeRemote, pinned, unread, review, approval, input, question, failed, held, waiting }),
+    ...compactThreadCounts({ total: distinct.size, active, activeRemote, pinned, unread, review, approval, input, question, failed, held, delivery, waiting }),
     ...(threadStates ? { threadStates } : {}),
     ...(backends ? { backends } : {}),
     ...(providers ? { providers } : {}),
@@ -1629,6 +1635,7 @@ function projectNavigationRow(params: {
     ...(params.hasOpenQuestion || thread.hasOpenQuestion ? { hasOpenQuestion: true } : {}),
     ...(navigationThreadQueueHeld(thread) ? { queueHeld: true as const } : {}),
     ...(thread.dependencyWaiting ? { dependencyWaiting: true as const } : {}),
+    ...(thread.dependencyReview ? { dependencyReview: true as const } : {}),
     ...(thread.parentThreadId ? { parentThreadId: thread.parentThreadId } : {}),
     ...(thread.parentThreadBackend
       ? { parentThreadBackend: thread.parentThreadBackend }

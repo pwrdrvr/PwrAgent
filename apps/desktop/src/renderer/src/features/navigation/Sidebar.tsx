@@ -1003,6 +1003,7 @@ const attentionScopeEmptyMessages: Record<NavigationAttentionScope, string> = {
   question: "No open questions.",
   failed: "No failed turns.",
   held: "No held messages.",
+  delivery: "No deliveries to review.",
   waiting: "Nothing waiting to continue.",
 };
 
@@ -4822,8 +4823,7 @@ function SidebarContent(props: SidebarProps) {
                     inputThreadCount={attentionCounts.input}
                     questionThreadCount={attentionCounts.question}
                     failedThreadCount={attentionCounts.failed}
-                    heldThreadCount={attentionCounts.held}
-                    waitingThreadCount={attentionCounts.waiting}
+                    operatorWaitCounts={attentionCounts}
                     disabled={props.threadLensesEmpty}
                     onSelect={() => props.onBrowseModeChange(mode)}
                     scope={attentionScope}
@@ -6700,6 +6700,7 @@ function readAttentionCounts(ownerCounts: NavigationCounts | undefined, remoteWi
     question: ownerCounts?.question ?? 0,
     failed: ownerCounts?.failed ?? 0,
     held: ownerCounts?.held ?? 0,
+    delivery: ownerCounts?.delivery ?? 0,
     waiting: ownerCounts?.waiting ?? 0,
   };
 }
@@ -6732,6 +6733,7 @@ function attentionScopeCount(
     question: number;
     failed: number;
     held: number;
+    delivery: number;
     waiting: number;
   },
 ): number {
@@ -6754,6 +6756,8 @@ function attentionScopeCount(
       return counts.failed;
     case "held":
       return counts.held;
+    case "delivery":
+      return counts.delivery;
     case "waiting":
       return counts.waiting;
   }
@@ -6822,8 +6826,8 @@ function AttentionLensTab(props: {
   inputThreadCount?: number;
   questionThreadCount?: number;
   failedThreadCount?: number;
-  heldThreadCount?: number;
-  waitingThreadCount?: number;
+  /** Held, Delivery to review and Waiting, by the same names as the owner's counts. */
+  operatorWaitCounts?: { held?: number; delivery?: number; waiting?: number };
   /** No threads exist, so the lens would be empty. See `LensTab`'s `disabled`. */
   disabled?: boolean;
   onSelect: () => void;
@@ -6852,8 +6856,9 @@ function AttentionLensTab(props: {
     input: props.inputThreadCount,
     question: props.questionThreadCount,
     failed: props.failedThreadCount,
-    held: props.heldThreadCount,
-    waiting: props.waitingThreadCount,
+    held: props.operatorWaitCounts?.held,
+    delivery: props.operatorWaitCounts?.delivery,
+    waiting: props.operatorWaitCounts?.waiting,
   };
   const pickable = Boolean(props.onSelectScope) && !props.disabled;
   const onSelectScope = props.onSelectScope;
@@ -7045,6 +7050,7 @@ function DirectoriesLensTab(props: {
     question: counts?.question,
     failed: counts?.failed,
     held: counts?.held,
+    delivery: counts?.delivery,
     waiting: counts?.waiting,
     unknownLocal: pickable && !counts,
     unknownReview: pickable && !counts,
