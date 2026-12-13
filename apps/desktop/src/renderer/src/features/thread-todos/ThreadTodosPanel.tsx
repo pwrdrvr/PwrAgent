@@ -39,7 +39,11 @@ import { ThreadTodoCard, formatTodoAge, type ThreadTodoReviewSetup } from "./Thr
 import { threadTodoCiApprovals, threadTodoCiApprovalTitle } from "./thread-todo-ci-approval";
 import type { ThreadTodoDoHereOptions, ThreadTodoResolveOptions, ThreadTodosView } from "./thread-todos-view";
 import { keepBusyThreadTodos } from "./busy-thread-todos";
-import { consumeThreadTodoReveal, type ThreadTodoRevealRequest } from "./thread-todo-reveal";
+import {
+  consumeThreadTodoReveal,
+  isThreadTodoRevealPending,
+  type ThreadTodoRevealRequest,
+} from "./thread-todo-reveal";
 import { operatorWaitMatchesFilter, threadTodoMatchesFilter, type ThreadTodoFilter } from "./thread-todo-filters";
 import { tooltipHandlers, useViewportTooltip } from "../../lib/useViewportTooltip";
 import { useMenuNavigation } from "../../lib/useMenuNavigation";
@@ -147,9 +151,17 @@ export type ThreadTodosPanelProps = {
  * as the panel is open, so the operator can still tell what was new.
  */
 export function ThreadTodosPanel(props: ThreadTodosPanelProps) {
-  const { view, threadKey, projectKey } = props;
-  const [scope, setScopeState] = useState<ThreadTodoScope>(rememberedScope);
-  const [collapsed, setCollapsedState] = useState<ReadonlySet<string>>(() => new Set(rememberedCollapsed));
+  const { view, threadKey, projectKey, revealRequest } = props;
+  const revealPendingForThread = isThreadTodoRevealPending(revealRequest, "rail", threadKey);
+  const revealPendingForRail = isThreadTodoRevealPending(revealRequest, "rail");
+  const [scope, setScopeState] = useState<ThreadTodoScope>(() =>
+    revealPendingForThread ? "thread" : rememberedScope,
+  );
+  const [collapsed, setCollapsedState] = useState<ReadonlySet<string>>(() => {
+    const next = new Set(rememberedCollapsed);
+    if (revealPendingForThread) next.delete(collapseKey("thread", threadKey));
+    return next;
+  });
   const setCollapsed = useCallback((keys: readonly string[], fold: boolean): void => {
     for (const key of keys) {
       if (fold) rememberedCollapsed.add(key);
@@ -181,9 +193,8 @@ export function ThreadTodosPanel(props: ThreadTodosPanelProps) {
     setScopeState(next);
   };
   // The chip names one thread, so its open items show under the Thread lens.
-  const revealRequest = props.revealRequest;
   useEffect(() => {
-    if (!consumeThreadTodoReveal(revealRequest, threadKey)) return;
+    if (!consumeThreadTodoReveal(revealRequest, threadKey, "rail")) return;
     rememberedScope = "thread";
     setScopeState("thread");
     setShowResolved(false);
@@ -316,8 +327,13 @@ export function ThreadTodosPanel(props: ThreadTodosPanelProps) {
 
   // Rows on screen in a focused window are seen. The panel is mounted only
   // while the rail shows it, so being rendered here is being on screen. A
-  // folded group's rows are not, so they stay unread until it opens.
-  const unseenKeys = showResolved || !groups
+  // folded group's rows are not, so they stay unread until it opens. Hold off
+  // while a rail-targeted reveal is still settling onto its target thread and
+  // Thread lens so off-thread items are never marked seen on an intermediate
+  // Project/All or previous-thread render.
+  const awaitingRevealSettle = revealPendingForRail
+    && (activeScope !== "thread" || revealRequest?.threadKey !== threadKey || showResolved);
+  const unseenKeys = showResolved || awaitingRevealSettle || !groups
     ? []
     : groups
       .filter((group) => !isCollapsed(group))

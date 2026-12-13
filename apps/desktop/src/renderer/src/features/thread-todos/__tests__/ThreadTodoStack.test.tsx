@@ -1809,6 +1809,179 @@ describe("ThreadTodosPanel group disclosure", () => {
     expect(screen.getByText("Need your decision on tracing")).toBeTruthy();
   });
 
+  it("does not mark off-thread items seen when mounting or transitioning with a reveal request", () => {
+    const [myQuestion] = buildOperatorWaits({
+      serverRequests: [],
+      seenKeys: [],
+      questions: [{
+        backend: "codex",
+        threadId: "reveal-seen-target",
+        messageId: "call_seen_1",
+        questions: [{ title: "Target thread question", options: [] }],
+        createdAt: 100,
+      }],
+    });
+    const otherCard = todo({ id: "off-thread-unseen", threadId: "other-unseen-thread", title: "Other thread card" });
+    const markSeen = vi.fn();
+    const view = createView([otherCard], {
+      waits: [myQuestion!],
+      waitsByThreadKey: new Map([["codex:reveal-seen-target", [myQuestion!]]]),
+      seenKeys: new Set(),
+      markSeen,
+      threadTitleForKey: (key) => (key === "codex:reveal-seen-target" ? "Target" : "Other"),
+    });
+    const hasFocusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    try {
+      // Leave rememberedScope on All, then unmount to mimic a collapsed rail.
+      const setup = render(
+        <ThreadTodosPanel view={view} threadKey="codex:other-unseen-thread" onStartReview={vi.fn()} />,
+      );
+      fireEvent.click(screen.getByRole("tab", { name: /^All/ }));
+      setup.unmount();
+      markSeen.mockClear();
+
+      // Fresh mount for a thread reveal must switch to Thread before markSeen runs,
+      // and must never mark the off-thread item seen during mount or transition.
+      const request = { threadKey: "codex:reveal-seen-target" };
+      const panel = render(
+        <ThreadTodosPanel
+          view={view}
+          threadKey="codex:other-unseen-thread"
+          onStartReview={vi.fn()}
+          revealRequest={request}
+        />,
+      );
+      const seenDuringTransition = markSeen.mock.calls.flatMap(([keys]) => keys as string[]);
+      expect(seenDuringTransition).not.toContain(operatorTodoItemKey(otherCard.id));
+
+      panel.rerender(
+        <ThreadTodosPanel
+          view={view}
+          threadKey="codex:reveal-seen-target"
+          onStartReview={vi.fn()}
+          revealRequest={request}
+        />,
+      );
+      const seenAfterLanding = markSeen.mock.calls.flatMap(([keys]) => keys as string[]);
+      expect(seenAfterLanding).not.toContain(operatorTodoItemKey(otherCard.id));
+      expect(seenAfterLanding).toContain(myQuestion!.key);
+      panel.unmount();
+
+      // Also verify a direct fresh mount on the target thread from rememberedScope = All.
+      const setup2 = render(
+        <ThreadTodosPanel view={view} threadKey="codex:other-unseen-thread" onStartReview={vi.fn()} />,
+      );
+      fireEvent.click(screen.getByRole("tab", { name: /^All/ }));
+      setup2.unmount();
+      markSeen.mockClear();
+
+      render(
+        <ThreadTodosPanel
+          view={view}
+          threadKey="codex:reveal-seen-target"
+          onStartReview={vi.fn()}
+          revealRequest={{ threadKey: "codex:reveal-seen-target" }}
+        />,
+      );
+      const seenOnFreshMount = markSeen.mock.calls.flatMap(([keys]) => keys as string[]);
+      expect(seenOnFreshMount).not.toContain(operatorTodoItemKey(otherCard.id));
+      expect(seenOnFreshMount).toContain(myQuestion!.key);
+    } finally {
+      hasFocusSpy.mockRestore();
+    }
+  });
+
+  it("consumes stack-targeted reveals even when no active cards remain in the deck, without hijacking a later rail open", () => {
+    const otherCard = todo({ id: "rail-other", threadId: "other-rail-thread", title: "Other thread card" });
+    const view = createView([otherCard], {
+      threadTitleForKey: (key) => (key === "codex:stack-empty" ? "Launch Tray Thread" : "Other"),
+    });
+
+    // Leave the panel on All, then unmount to mimic a collapsed rail.
+    const setup = render(
+      <ThreadTodosPanel view={view} threadKey="codex:stack-empty" onStartReview={vi.fn()} />,
+    );
+    fireEvent.click(screen.getByRole("tab", { name: /^All/ }));
+    setup.unmount();
+
+    // A stack-targeted reveal when the deck is empty (e.g. cards in launch tray
+    // or resolved before commit) is consumed by the stack and never hijacks a
+    // later manual open of the rail panel.
+    const stackRequest = { threadKey: "codex:stack-empty", target: "stack" as const };
+    const stack = render(
+      <ThreadTodoStack
+        threadKey="codex:stack-empty"
+        todos={[]}
+        view={view}
+        onStartReview={vi.fn()}
+        revealRequest={stackRequest}
+      />,
+    );
+    stack.unmount();
+
+    render(
+      <ThreadTodosPanel
+        view={view}
+        threadKey="codex:stack-empty"
+        onStartReview={vi.fn()}
+        revealRequest={stackRequest}
+      />,
+    );
+    expect(screen.getByRole("tab", { name: /^All/ }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByText("Other thread card")).toBeTruthy();
+  });
+
+  it("does not let a non-empty stack consume a rail-targeted reveal request", () => {
+    const activeCard = todo({ id: "rail-targeted-card", threadId: "mixed-thread", title: "Active card" });
+    const [question] = buildOperatorWaits({
+      serverRequests: [],
+      seenKeys: [],
+      questions: [{
+        backend: "codex",
+        threadId: "mixed-thread",
+        messageId: "call_mixed",
+        questions: [{ title: "Mixed thread question", options: [] }],
+        createdAt: 100,
+      }],
+    });
+    const otherCard = todo({ id: "mixed-other", threadId: "other-mixed", title: "Unrelated card" });
+    const view = createView([activeCard, otherCard], {
+      waits: [question!],
+      waitsByThreadKey: new Map([["codex:mixed-thread", [question!]]]),
+      threadTitleForKey: (key) => (key === "codex:mixed-thread" ? "Mixed" : "Other"),
+    });
+
+    const setup = render(
+      <ThreadTodosPanel view={view} threadKey="codex:mixed-thread" onStartReview={vi.fn()} />,
+    );
+    fireEvent.click(screen.getByRole("tab", { name: /^All/ }));
+    setup.unmount();
+
+    const railRequest = { threadKey: "codex:mixed-thread", target: "rail" as const };
+    const stack = render(
+      <ThreadTodoStack
+        threadKey="codex:mixed-thread"
+        todos={[activeCard]}
+        view={view}
+        onStartReview={vi.fn()}
+        revealRequest={railRequest}
+      />,
+    );
+    stack.unmount();
+
+    render(
+      <ThreadTodosPanel
+        view={view}
+        threadKey="codex:mixed-thread"
+        onStartReview={vi.fn()}
+        revealRequest={railRequest}
+      />,
+    );
+    expect(screen.getByRole("tab", { name: /^Thread/ }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByText("Mixed thread question")).toBeTruthy();
+    expect(screen.queryByText("Unrelated card")).toBeNull();
+  });
+
   it("clears merge confirmation when viewerCanMerge flips to false and shows merge train running copy", () => {
     const prUrl = "https://gitlab.com/acme/orbit/-/merge_requests/42";
     const card = todo({

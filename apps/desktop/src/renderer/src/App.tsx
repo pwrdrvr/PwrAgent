@@ -2756,7 +2756,7 @@ function DesktopAppShell(props: {
       waitCount,
       activeTodoCount,
     });
-    setThreadTodoRevealRequest({ threadKey });
+    setThreadTodoRevealRequest({ threadKey, target });
     setMainView("thread");
     if (target === "rail") {
       if (!contextRailPinned) setContextRailPinnedPersisted(true);

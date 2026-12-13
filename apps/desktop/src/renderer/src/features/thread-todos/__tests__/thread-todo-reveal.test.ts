@@ -2,6 +2,7 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
   consumeThreadTodoReveal,
+  isThreadTodoRevealPending,
   resolveThreadTodoRevealTarget,
 } from "../thread-todo-reveal";
 
@@ -14,6 +15,26 @@ describe("consumeThreadTodoReveal", () => {
     // The rail panel mounting after the stack took it does not act again.
     expect(consumeThreadTodoReveal(request, "codex:a")).toBe(false);
     expect(consumeThreadTodoReveal({ threadKey: "codex:a" }, "codex:a")).toBe(true);
+  });
+
+  it("isolates targeted requests to their intended surface without mutating pending checks", () => {
+    const stackRequest = { threadKey: "codex:a", target: "stack" as const };
+    expect(isThreadTodoRevealPending(stackRequest, "rail")).toBe(false);
+    expect(isThreadTodoRevealPending(stackRequest, "rail", "codex:a")).toBe(false);
+    expect(isThreadTodoRevealPending(stackRequest, "stack", "codex:a")).toBe(true);
+    expect(consumeThreadTodoReveal(stackRequest, "codex:a", "rail")).toBe(false);
+    expect(isThreadTodoRevealPending(stackRequest, "stack", "codex:a")).toBe(true);
+    expect(consumeThreadTodoReveal(stackRequest, "codex:a", "stack")).toBe(true);
+    expect(isThreadTodoRevealPending(stackRequest, "stack", "codex:a")).toBe(false);
+
+    const railRequest = { threadKey: "codex:a", target: "rail" as const };
+    expect(isThreadTodoRevealPending(railRequest, "stack")).toBe(false);
+    expect(isThreadTodoRevealPending(railRequest, "rail", "codex:b")).toBe(false);
+    expect(isThreadTodoRevealPending(railRequest, "rail")).toBe(true);
+    expect(isThreadTodoRevealPending(railRequest, "rail", "codex:a")).toBe(true);
+    expect(consumeThreadTodoReveal(railRequest, "codex:a", "stack")).toBe(false);
+    expect(consumeThreadTodoReveal(railRequest, "codex:a", "rail")).toBe(true);
+    expect(isThreadTodoRevealPending(railRequest, "rail", "codex:a")).toBe(false);
   });
 });
 
