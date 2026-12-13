@@ -166,9 +166,9 @@ export function chooseColumnFit({
           const upper = kept.transcript < floor
             ? Math.ceil(kept.draft)
             : Math.ceil(draftPreferred!);
-          let cap = Math.min(
-            upper,
-            Math.max(draftMin, Math.floor(kept.draft - (floor - kept.transcript) + 0.5)),
+          let cap = Math.max(
+            draftMin,
+            Math.min(upper, Math.floor(kept.draft - (floor - kept.transcript) + 0.5)),
           );
           let fit: ColumnFit = { steps, draftCap: cap };
           let measured = probe(fit);
@@ -257,21 +257,27 @@ export function chooseColumnFit({
   if (holds(result.transcript, floor)) {
     while (count > 0) {
       const lastStep = order[count - 1];
+      const previousStep = count >= 2 ? order[count - 2] : undefined;
       const cap = result.fit.terminalCap;
       if (lastStep === "terminal" && cap !== undefined && terminalPreferred !== undefined
         && !holds(result.transcript - Math.max(0, terminalPreferred - cap), floor + hysteresis)) break;
       if (lastStep === "draft" && result.fit.draftCap !== undefined && draftPreferred !== undefined
         && !holds(result.transcript - Math.max(0, draftPreferred - result.draft), floor + hysteresis)) break;
-      // Dropping `peek` restores at least `min(draftPreferred, draftMin)` of draft height
-      // (plus any hidden tray strip), so check the tightest `draft` cap first before
-      // measuring uncapped.
-      if (lastStep === "peek") {
-        if (draftPreferred !== undefined
+      // Stepping down from `terminal` or `peek` into `draft`: test whether the
+      // tightest `draft` cap (`draftMin`) reaches `floor + hysteresis`. We
+      // cannot test `evaluate(count - 1)` against `floor + hysteresis` directly
+      // because its continuous `draftCap` intentionally absorbs surplus height
+      // back down to `floor`.
+      if ((lastStep === "terminal" || lastStep === "peek") && previousStep === "draft") {
+        if (lastStep === "peek" && draftPreferred !== undefined
           && !holds(result.transcript - Math.max(0, Math.min(draftPreferred, draftMin) - result.draft), floor + hysteresis)) {
           break;
         }
         const tightest = probe({ steps: order.slice(0, count - 1), draftCap: draftMin });
         if (!holds(tightest.transcript, floor + hysteresis)) break;
+        count -= 1;
+        result = evaluate(count);
+        continue;
       }
       const lower = evaluate(count - 1);
       if (!holds(lower.transcript, floor + hysteresis)) break;

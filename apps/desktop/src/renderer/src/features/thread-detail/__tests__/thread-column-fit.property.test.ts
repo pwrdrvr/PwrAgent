@@ -261,6 +261,25 @@ describe("thread column fit", () => {
     }));
   });
 
+  it("never sets draftCap below draftMin even when the draft shrinks under an existing cap", () => {
+    fc.assert(
+      fc.property(
+        columnArb,
+        fc.integer({ min: 48, max: 320 }),
+        fc.constantFrom<ColumnFitFocus>("composer", "other"),
+        lineHeightArb,
+        (col1, nextDraftNatural, focus, lineHeight) => {
+          const fit1 = choose(col1, focus, lineHeight).fit;
+          const col2: Column = { ...col1, draftNatural: nextDraftNatural };
+          const fit2 = choose(col2, focus, lineHeight, fit1).fit;
+          if (fit2.draftCap !== undefined) {
+            expect(fit2.draftCap).toBeGreaterThanOrEqual(col2.draftMin);
+          }
+        },
+      ),
+    );
+  });
+
   it("keeps the terminal step only when dropping it would fall short", () => {
     fc.assert(fc.property(columnArb, lineHeightArb, fc.integer({ min: 1, max: 200 }), (column, lineHeight, grow) => {
       const { fit } = choose(column, "composer", lineHeight);
@@ -270,13 +289,20 @@ describe("thread column fit", () => {
       const next = choose(taller, "composer", lineHeight, fit).fit;
       if (!next.steps.includes("terminal")) return;
       const floor = columnFitFloor(taller.available, lineHeight);
-      // Without the terminal step, evaluate what `["tray", "draft"]` paints at `taller`.
-      const withoutDraft = paint(taller, { steps: ["tray"] });
-      const draftCapAtTaller = Math.min(
-        Math.ceil(withoutDraft.draft),
-        Math.max(taller.draftMin, Math.floor(withoutDraft.draft - Math.max(0, floor - withoutDraft.transcript) + 0.5)),
-      );
-      const dropped = paint(taller, { steps: ["tray", "draft"], draftCap: draftCapAtTaller });
+      const dropped = paint(taller, { steps: ["tray", "draft"], draftCap: taller.draftMin });
+      expect(dropped.transcript).toBeLessThan(floor + lineHeight - 0.5);
+    }));
+  });
+
+  it("keeps the peek step only when dropping it would fall short", () => {
+    fc.assert(fc.property(columnArb, lineHeightArb, fc.integer({ min: 1, max: 200 }), (column, lineHeight, grow) => {
+      const { fit } = choose(column, "terminal", lineHeight);
+      if (!fit.steps.includes("peek")) return;
+      const taller = { ...column, available: column.available + grow };
+      const next = choose(taller, "terminal", lineHeight, fit).fit;
+      if (!next.steps.includes("peek")) return;
+      const floor = columnFitFloor(taller.available, lineHeight);
+      const dropped = paint(taller, { steps: ["tray", "draft"], draftCap: taller.draftMin });
       expect(dropped.transcript).toBeLessThan(floor + lineHeight - 0.5);
     }));
   });
@@ -290,7 +316,13 @@ describe("thread column fit", () => {
       const next = choose(taller, focus, lineHeight, fit).fit;
       if (next.steps.length >= fit.steps.length) return;
       const tallerFloor = columnFitFloor(taller.available, lineHeight);
-      const lower = paint(taller, next);
+      // When stepping down into `draft`, the continuous cap intentionally
+      // reclaims surplus room back down to `floor`; hysteresis is measured at
+      // the tightest cap (`draftMin`) of the stepped-down level.
+      const tightestFit: ColumnFit = next.steps.at(-1) === "draft"
+        ? { steps: next.steps, draftCap: taller.draftMin }
+        : next;
+      const lower = paint(taller, tightestFit);
       expect(lower.transcript).toBeGreaterThanOrEqual(tallerFloor + lineHeight - 0.5);
     }));
   });

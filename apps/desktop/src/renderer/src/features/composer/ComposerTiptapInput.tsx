@@ -1853,7 +1853,7 @@ function readTiptapContent(
 }
 
 function insertWysiwygLineBreak(editor: TiptapEditor): boolean {
-  const { selection, doc, schema } = editor.state;
+  const { selection, schema } = editor.state;
   if (selection.$from.parent.type.name === "codeBlock") {
     const { $from, empty } = selection;
     const isAtEnd = empty && $from.parentOffset === $from.parent.content.size;
@@ -1883,7 +1883,7 @@ function insertWysiwygLineBreak(editor: TiptapEditor): boolean {
     ]);
   }
 
-  if (selection instanceof NodeSelection && doc.lastChild && selection.to === doc.content.size) {
+  if (selection instanceof NodeSelection && isSelectionAtDocumentEnd(editor.state)) {
     return insertParagraphAfterTrailingBlock(editor);
   }
 
@@ -1954,9 +1954,10 @@ function insertPlainSpaceAtTextblockEnd(editor: TiptapEditor): boolean {
 function isSelectionAtDocumentStart(state: EditorState): boolean {
   const { selection } = state;
   if (selection instanceof NodeSelection) {
-    return selection.from === 0;
-  }
-  if (!selection.empty) {
+    if (!selection.node.isBlock) {
+      return false;
+    }
+  } else if (!selection.empty) {
     return false;
   }
   const { $from } = selection;
@@ -1977,9 +1978,10 @@ function isSelectionAtDocumentStart(state: EditorState): boolean {
 function isSelectionAtDocumentEnd(state: EditorState): boolean {
   const { doc, selection } = state;
   if (selection instanceof NodeSelection) {
-    return selection.to === doc.content.size;
-  }
-  if (!selection.empty) {
+    if (!selection.node.isBlock) {
+      return false;
+    }
+  } else if (!selection.empty) {
     return false;
   }
   const { $to } = selection;
@@ -2502,6 +2504,7 @@ export function getPositionAtDocumentDraftIndex(
   let index = 0;
   let position = doc.content.size;
   let found = false;
+  let allowZero = false;
 
   doc.descendants((node, pos, parent, childIndex) => {
     if (found) {
@@ -2558,6 +2561,9 @@ export function getPositionAtDocumentDraftIndex(
       if (mode === "markdown" && node.type.name === "horizontalRule") {
         if (draftIndex <= index) {
           position = pos;
+          if (pos === 0) {
+            allowZero = true;
+          }
           found = true;
           return false;
         }
@@ -2628,7 +2634,7 @@ export function getPositionAtDocumentDraftIndex(
     return true;
   });
 
-  return Math.max(1, position);
+  return allowZero ? position : Math.max(1, position);
 }
 
 function getPositionAtDraftIndex(
@@ -4373,9 +4379,7 @@ export const ComposerTiptapInput = forwardRef<
       pendingSelectionIndexRef.current = undefined;
       pendingSelectionEndRef.current = undefined;
       selectionIndexRef.current = nextSelectionIndex;
-      editor.commands.setTextSelection(
-        getDraftRangePositions(editor, nextSelectionIndex, nextSelectionEnd, readMode),
-      );
+      setEditorSelectionAtDraftRange(editor, nextSelectionIndex, nextSelectionEnd, readMode);
     } else {
       applySelectionRequest(editor, props.selectionRequest);
     }

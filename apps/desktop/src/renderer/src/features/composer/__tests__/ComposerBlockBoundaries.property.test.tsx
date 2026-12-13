@@ -1,9 +1,14 @@
+import { createRef } from "react";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { Editor } from "@tiptap/react";
 import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
 import { Composer } from "../Composer";
-import { ComposerTiptapInput } from "../ComposerTiptapInput";
+import {
+  ComposerTiptapInput,
+  getPositionAtDocumentDraftIndex,
+} from "../ComposerTiptapInput";
+import type { ComposerInputHandle } from "../ComposerInputTypes";
 import type { ComposerDraftRecoveryCandidate } from "@pwragent/shared/contracts/composer-drafts";
 import {
   buildThreadComposerScopeKey,
@@ -87,7 +92,8 @@ type SpecialBlockKind =
   | "orderedList"
   | "heading"
   | "horizontalRule"
-  | "nestedQuoteList";
+  | "nestedQuoteList"
+  | "nestedQuoteRule";
 
 const SPECIAL_BLOCK_SAMPLES: Record<SpecialBlockKind, { markdown: string; topNodeType: string }> = {
   codeBlock: { markdown: "```ts\nconst answer = 42;\n```", topNodeType: "codeBlock" },
@@ -97,6 +103,7 @@ const SPECIAL_BLOCK_SAMPLES: Record<SpecialBlockKind, { markdown: string; topNod
   heading: { markdown: "## Section title", topNodeType: "heading" },
   horizontalRule: { markdown: "---", topNodeType: "horizontalRule" },
   nestedQuoteList: { markdown: "> - Nested quoted bullet", topNodeType: "blockquote" },
+  nestedQuoteRule: { markdown: "> ---", topNodeType: "blockquote" },
 };
 
 const ALL_SPECIAL_BLOCKS: readonly SpecialBlockKind[] = [
@@ -107,6 +114,7 @@ const ALL_SPECIAL_BLOCKS: readonly SpecialBlockKind[] = [
   "heading",
   "horizontalRule",
   "nestedQuoteList",
+  "nestedQuoteRule",
 ];
 
 const TEXT_CONTAINING_SPECIAL_BLOCKS: readonly SpecialBlockKind[] = [
@@ -236,6 +244,7 @@ describe("Composer block boundaries", () => {
     { kind: "codeBlock" as const, presses: 3 },
     { kind: "heading" as const, presses: 1 },
     { kind: "horizontalRule" as const, presses: 1 },
+    { kind: "nestedQuoteRule" as const, presses: 1 },
   ])(
     "Shift+Enter exits a trailing $kind to a deletable paragraph below it",
     ({ kind, presses }) => {
@@ -266,6 +275,47 @@ describe("Composer block boundaries", () => {
     },
   );
 
+  it("maps draftIndex 0 on an initial horizontalRule to 0 and preserves isSelectionAtStart on deferred pending selection", () => {
+    const inputRef = createRef<ComposerInputHandle>();
+    const onChange = vi.fn();
+    const { rerender } = render(
+      <ComposerTiptapInput
+        ref={inputRef}
+        id="hr-pending-selection"
+        label="Reply"
+        markdownConversion
+        onChange={onChange}
+        placeholder="Reply"
+        skillTokens={[]}
+        value=""
+      />,
+    );
+    const textbox = screen.getByRole("textbox", { name: "Reply" });
+    const editor = (textbox as HTMLElement & { editor: Editor }).editor;
+
+    // Update props to a draft starting with a horizontal rule followed by a
+    // paragraph and request selection (0, 0) via setSelectionRange.
+    const nextValue = "---\n\nFollow-up";
+    rerender(
+      <ComposerTiptapInput
+        ref={inputRef}
+        id="hr-pending-selection"
+        label="Reply"
+        markdownConversion
+        onChange={onChange}
+        placeholder="Reply"
+        skillTokens={[]}
+        value={nextValue}
+      />,
+    );
+    expect(getPositionAtDocumentDraftIndex(editor.state.doc, 0, "markdown")).toBe(0);
+    act(() => {
+      inputRef.current?.setSelectionRange(0, 0);
+    });
+    expect(inputRef.current?.isSelectionAtStart).toBe(true);
+    expect(editor.state.selection.from).toBe(0);
+  });
+
   it("prior-prompt ArrowUp/ArrowDown recovery cycles cleanly through prompts starting with any special block", async () => {
     const draftStore = createTestDraftStore();
     const prompts = [
@@ -275,6 +325,8 @@ describe("Composer block boundaries", () => {
       "- Bullet list prior prompt",
       "## Heading prior prompt",
       "---",
+      "---\n\nRule with follow-up",
+      "> ---",
       "**Bold** prior prompt",
       "Plain prior prompt",
     ];
