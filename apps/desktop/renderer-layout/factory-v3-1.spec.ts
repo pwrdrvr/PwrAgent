@@ -122,6 +122,66 @@ test("queue rail section headers hold their controls and cover scrolled rows", a
   expect(result.failures, `${result.failureCount} failures; first ${result.failures.length} shown`).toEqual([]);
 });
 
+// Rule: at Factory's 420px minWidth (and wider), every visible titlebar
+// control stays inside the viewport — especially Linux's painted Minimize /
+// Maximize / Close buttons, which are a frameless window's only window
+// controls, and macOS/Windows controls that must clear OS chrome gutters.
+for (const platform of ["linux", "darwin", "win32"] as const) {
+  test(`Factory titlebar keeps all controls inside the viewport on ${platform} down to 420px`, async ({ page }) => {
+    await page.setViewportSize({ width: 420, height: 760 });
+    await page.goto(`/factory-v3-1.html?theme=dark&platform=${platform}&voice=connecting`);
+    await expect(page.getByTestId("factory-autopilot-pill")).toBeVisible();
+
+    const metrics = await page.evaluate((currentPlatform) => {
+      const header = document.querySelector<HTMLElement>("header.activity-titlebar")!;
+      const headerRect = header.getBoundingClientRect();
+      const viewportWidth = window.innerWidth;
+      const rightLimit = currentPlatform === "win32" ? viewportWidth - 140 : viewportWidth;
+      const controls = [...header.querySelectorAll<HTMLElement>("button")].filter(
+        (button) => button.getClientRects().length > 0,
+      );
+      const violations: string[] = [];
+      for (const button of controls) {
+        const rect = button.getBoundingClientRect();
+        const label = button.getAttribute("aria-label") || button.textContent?.trim() || button.className;
+        if (rect.left < 0 || rect.right > rightLimit + 0.5) {
+          violations.push(`${label} extends [${rect.left.toFixed(1)}, ${rect.right.toFixed(1)}] past allowed [0, ${rightLimit}]`);
+        }
+        if (rect.top < headerRect.top - 0.5 || rect.bottom > headerRect.bottom + 0.5) {
+          violations.push(`${label} vertical [${rect.top.toFixed(1)}, ${rect.bottom.toFixed(1)}] outside titlebar [${headerRect.top.toFixed(1)}, ${headerRect.bottom.toFixed(1)}]`);
+        }
+        const cx = Math.min(viewportWidth - 1, Math.max(0, rect.left + rect.width / 2));
+        const cy = rect.top + rect.height / 2;
+        const hit = document.elementFromPoint(cx, cy);
+        if (!hit || !button.contains(hit)) {
+          violations.push(`${label} hit-test at (${cx.toFixed(1)}, ${cy.toFixed(1)}) landed on ${hit?.className || hit?.tagName || "nothing"}`);
+        }
+      }
+      const captionCount = header.querySelectorAll(".app-titlebar__control").length;
+      const brandLeft = header.querySelector<HTMLElement>(".brand-lockup")?.getBoundingClientRect().left ?? -1;
+      return {
+        currentPlatform,
+        viewportWidth,
+        headerScrollWidth: header.scrollWidth,
+        headerClientWidth: header.clientWidth,
+        captionCount,
+        brandLeft,
+        violations,
+      };
+    }, platform);
+
+    if (platform === "linux") {
+      expect(metrics.captionCount).toBe(3);
+    } else {
+      expect(metrics.captionCount).toBe(0);
+    }
+    if (platform === "darwin") {
+      expect(metrics.brandLeft).toBeGreaterThanOrEqual(95.5);
+    }
+    expect(metrics.violations).toEqual([]);
+  });
+}
+
 type IconButtonMetrics = {
   label: string;
   width: number;

@@ -1719,6 +1719,13 @@ export function bootstrapApp(): void {
         bootMode,
       },
     });
+    // Linux: back the caption buttons the renderer paints, and tell every
+    // window's renderer when the window manager maximizes it. Wire these
+    // before `startOwnerServices` so startup auxiliary windows (such as
+    // Storage Maintenance) already have working window controls and frame
+    // sync when they open.
+    wireWindowControlsBridge();
+    installWindowFrameSync(app);
     const ownerServices = await startOwnerServices(createDesktopOwnerHostServices(), {
       bootMode,
       startedAt: mainProcessStartedAt,
@@ -1748,10 +1755,6 @@ export function bootstrapApp(): void {
     onKeybindingsChanged(() => {
       installApplicationMenu();
     });
-    // Linux: back the caption buttons the renderer paints, and tell every
-    // window's renderer when the window manager maximizes it.
-    wireWindowControlsBridge();
-    installWindowFrameSync(app);
     wireOwnerBoundIpcHandlers(ownerServices);
     if (bootMode === "active-profile") {
       // Projects checked on Get started, handed over by the bootstrap

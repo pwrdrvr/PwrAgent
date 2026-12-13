@@ -5,10 +5,11 @@ import {
 } from "../shell/window-controls-bridge";
 
 function windowStub(
-  overrides: Partial<{ destroyed: boolean; maximized: boolean }> = {},
+  overrides: Partial<{ destroyed: boolean; maximizable: boolean; maximized: boolean }> = {},
 ) {
   return {
     isDestroyed: () => overrides.destroyed ?? false,
+    isMaximizable: () => overrides.maximizable ?? true,
     isMaximized: () => overrides.maximized ?? false,
     minimize: vi.fn<() => void>(),
     maximize: vi.fn<() => void>(),
@@ -40,6 +41,13 @@ describe("window controls bridge", () => {
     applyWindowControl(maximized, "toggle-maximize");
     expect(maximized.unmaximize).toHaveBeenCalledTimes(1);
     expect(maximized.maximize).not.toHaveBeenCalled();
+  });
+
+  it("ignores toggle-maximize on a non-maximizable window", () => {
+    const fixed = windowStub({ maximizable: false, maximized: false });
+    applyWindowControl(fixed, "toggle-maximize");
+    expect(fixed.maximize).not.toHaveBeenCalled();
+    expect(fixed.unmaximize).not.toHaveBeenCalled();
   });
 
   it("closes", () => {

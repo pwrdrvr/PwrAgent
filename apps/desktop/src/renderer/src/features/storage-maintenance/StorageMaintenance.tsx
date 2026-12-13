@@ -1,10 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import type { StorageMaintenanceCommand, StorageMaintenanceStatus } from "../../../../shared/storage-maintenance";
 import { BrandLockup } from "../chrome/BrandLockup";
+import { WindowControls } from "../chrome/WindowControls";
 
 export type StorageMaintenanceBridge = {
+  platform?: string;
   command(command: StorageMaintenanceCommand): Promise<StorageMaintenanceStatus>;
   subscribe(listener: (status: StorageMaintenanceStatus) => void): () => void;
+  windowControl?(action: "minimize" | "close"): Promise<void>;
 };
 const size = (bytes: number) => `${(bytes / 1024 / 1024).toFixed(1)} MiB`;
 /** How long a finished window stays up with the pointer elsewhere. */
@@ -73,6 +76,17 @@ export function StorageMaintenance(props: { api: StorageMaintenanceBridge }) {
         <span aria-hidden="true" className="activity-titlebar__separator">›</span>
         <span className="activity-titlebar__current">Storage</span>
       </div>
+      <div className="activity-titlebar__spacer" />
+      <WindowControls
+        maximizable={false}
+        platform={api.platform}
+        onControl={(action) => {
+          if (action === "minimize" || action === "close") {
+            return api.windowControl?.(action);
+          }
+          return undefined;
+        }}
+      />
     </header>
     <main className="storage-maintenance__body">
       <h1>{status ? headings[status.phase] : "Checking storage"}</h1>

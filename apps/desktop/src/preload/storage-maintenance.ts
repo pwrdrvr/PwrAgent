@@ -27,4 +27,8 @@ contextBridge.exposeInMainWorld("storageMaintenance", {
     ipcRenderer.on(STORAGE_MAINTENANCE_EVENT, receive);
     return () => ipcRenderer.removeListener(STORAGE_MAINTENANCE_EVENT, receive);
   },
+  // Inline the channel literal rather than importing `shared/ipc` — see the
+  // sandboxed-preload chunk-splitting note above. Verified against
+  // `WINDOW_CONTROL_CHANNEL` in `storage-maintenance-window.test.ts`.
+  windowControl: (action: "minimize" | "close"): Promise<void> => ipcRenderer.invoke("window:control", action),
 });

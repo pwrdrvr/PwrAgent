@@ -21,9 +21,9 @@
 .storage-maintenance__count { display: inline-block; text-align: right; }
 .storage-maintenance footer { display: flex; gap: 8px; align-items: center; }
 .storage-maintenance footer span { flex: 1; font-size: 11px; color: var(--text-muted); }
-.storage-maintenance button { background: var(--bg-panel-hover); border: 1px solid var(--border-strong); color: var(--text-primary); padding: 8px 12px; border-radius: 8px; cursor: pointer; }
-.storage-maintenance button:focus-visible { outline: 2px solid var(--focus-ring); }
-.storage-maintenance .storage-maintenance__primary { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); }
+.storage-maintenance footer button { background: var(--bg-panel-hover); border: 1px solid var(--border-strong); color: var(--text-primary); padding: 8px 12px; border-radius: 8px; cursor: pointer; }
+.storage-maintenance footer button:focus-visible { outline: 2px solid var(--focus-ring); }
+.storage-maintenance footer .storage-maintenance__primary { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); }
 /* The toast countdown (`.app-notice-toast__timer`) along the window's bottom
    edge. Its duration is set inline from STORAGE_MAINTENANCE_AUTO_CLOSE_MS. */
 .storage-maintenance__timer {

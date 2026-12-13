@@ -83,6 +83,7 @@ import {
   summarizeIncidents,
 } from "./tool-output-incident-insights";
 import { BrandLockup } from "../chrome/BrandLockup";
+import { WindowControls } from "../chrome/WindowControls";
 
 const HISTORY_PAGE_LIMIT = 100;
 const DEFAULT_MODEL_VISIBLE_TOOL_OUTPUT_CAP_CHARACTERS = 40_000;
@@ -438,7 +439,19 @@ export function ToolOutputIncidentExplorerWindow() {
   }, [desktopApi, latest, reportError, route, selected]);
 
   if (!route) {
-    return <p className="incident-explorer__error">Invalid incident explorer route.</p>;
+    return (
+      <div className="incident-explorer">
+        <header className="activity-titlebar">
+          <BrandLockup variant="activity-titlebar" />
+          <div className="activity-titlebar__breadcrumb">
+            <span className="activity-titlebar__current">Tool Output Incidents</span>
+          </div>
+          <div className="activity-titlebar__spacer" />
+          <WindowControls />
+        </header>
+        <p className="incident-explorer__error">Invalid incident explorer route.</p>
+      </div>
+    );
   }
 
   const activeTurnId = findActiveTurnId(latest);
@@ -596,6 +609,7 @@ export function ToolOutputIncidentExplorerWindow() {
             Refresh
           </button>
         </div>
+        <WindowControls />
       </header>
 
       {showSavingsLens ? (

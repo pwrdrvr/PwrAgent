@@ -1,9 +1,12 @@
 import fc from "fast-check";
 import type { EventEmitter } from "node:events";
+import { readFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import type { StorageMaintenanceStorage } from "@pwragent/owner-core/storage-maintenance-storage";
+import { WINDOW_CONTROL_CHANNEL } from "../../shared/ipc";
 import type { StorageMaintenanceCommand, StorageMaintenanceStatus } from "../../shared/storage-maintenance";
 import { STORAGE_MAINTENANCE_CHANNEL } from "../../shared/storage-maintenance";
 import { app, utilityProcess } from "electron";
@@ -393,4 +396,14 @@ it("a noninteractive host preserves an undecided manual cleanup without prompts 
     expect(write).not.toHaveBeenCalled();
     expect(fixture.record).toEqual({});
   }));
+});
+
+it("keeps the storage-maintenance preload window-control channel aligned with WINDOW_CONTROL_CHANNEL", () => {
+  const preloadPath = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "../../preload/storage-maintenance.ts",
+  );
+  const preloadSource = readFileSync(preloadPath, "utf8");
+  expect(preloadSource).toContain(`"${WINDOW_CONTROL_CHANNEL}"`);
+  expect(preloadSource).not.toContain("../shared/ipc");
 });

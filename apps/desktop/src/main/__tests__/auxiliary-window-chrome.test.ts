@@ -1,5 +1,11 @@
+import { readdirSync, readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BrowserWindow } from "electron";
+
+const testDir = path.dirname(fileURLToPath(import.meta.url));
+const shellDir = path.resolve(testDir, "../shell");
 
 const originalPlatform = process.platform;
 
@@ -115,7 +121,7 @@ describe("auxiliary window chrome", () => {
     expect(e2eLargerThanScreenOption(unpackaged)).toEqual({ enableLargerThanScreen: false });
   });
 
-  it("does not constrain fullscreen/maximize on Linux secondary windows", async () => {
+  it("gives Linux secondary windows a square frameless chrome without constraining fullscreen/maximize", async () => {
     setPlatform("linux");
     const { auxiliaryWindowChromeOptions } = await import(
       "../shell/auxiliary-window-chrome"
@@ -123,8 +129,40 @@ describe("auxiliary window chrome", () => {
 
     const options = auxiliaryWindowChromeOptions();
 
+    expect(options).toEqual({
+      titleBarStyle: "hidden",
+      roundedCorners: false,
+    });
     expect(options.fullscreenable).toBeUndefined();
     expect(options.maximizable).toBeUndefined();
+  });
+
+  it("wires every auxiliary window creator through auxiliaryWindowChromeOptions", () => {
+    // Structural contract: every secondary BrowserWindow in shell/ shares one
+    // per-platform chrome helper so none can drift back into a native OS frame
+    // wrapping a painted `.activity-titlebar`.
+    const windowFiles = readdirSync(shellDir)
+      .filter((entry) => entry.endsWith("-window.ts"))
+      .sort();
+    expect(windowFiles.length).toBeGreaterThan(0);
+
+    const missingChrome: string[] = [];
+    for (const file of windowFiles) {
+      const source = readFileSync(path.join(shellDir, file), "utf8");
+      if (!source.includes("new BrowserWindow(")) continue;
+      if (!source.includes("...auxiliaryWindowChromeOptions()")) {
+        missingChrome.push(file);
+      }
+    }
+    expect(missingChrome).toEqual([]);
+
+    // The frameless quit confirmation dialog draws its own square 1px border
+    // and must also keep roundedCorners off on Linux Electron 43+.
+    const quitDialogSource = readFileSync(
+      path.join(shellDir, "quit-confirmation-dialog.ts"),
+      "utf8",
+    );
+    expect(quitDialogSource).toContain("roundedCorners: false");
   });
 
   it("retries Linux raises after the window has had time to map", async () => {
