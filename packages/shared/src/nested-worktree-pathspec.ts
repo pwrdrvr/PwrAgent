@@ -91,14 +91,14 @@ export function nestedWorktreePathspecArgs(excludes: string[]): string[] {
 }
 
 /**
- * True when porcelain v1 output (with or without `-z`) reports an untracked
- * directory. A nested worktree only ever appears that way, as `?? dir/`,
- * under `-unormal` and `-uall` alike.
+ * True when porcelain v1 or v2 output (with or without `-z`) reports an
+ * untracked directory. A nested worktree only ever appears that way, as
+ * `?? dir/` (v1) or `? dir/` (v2), under `-unormal` and `-uall` alike.
  */
-export function statusReportsUntrackedDirectory(porcelainV1: string): boolean {
-  const records = porcelainV1.includes("\0") ? porcelainV1.split("\0") : porcelainV1.split(/\r?\n/);
+export function statusReportsUntrackedDirectory(porcelain: string): boolean {
+  const records = porcelain.includes("\0") ? porcelain.split("\0") : porcelain.split(/\r?\n/);
   // Without -z, Git quotes a path with unusual characters: `?? "a b/"`.
-  return records.some((record) => record.startsWith("?? ") && /\/"?$/.test(record));
+  return records.some((record) => /^\?\?? /.test(record) && /\/"?$/.test(record));
 }
 
 type GitTextRunner = (args: string[]) => Promise<string>;
