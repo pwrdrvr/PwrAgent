@@ -20,6 +20,7 @@ import {
 import { ForgeReadError } from "../pr-status/forge-tool-contract";
 import {
   OPEN_STACK_REFRESH_MS,
+  REFRESH_BATCH_WINDOW_MS,
   TranscriptForgeReferences,
   type ForgeReferenceFetchers,
   type GithubNumberAnswer,
@@ -32,7 +33,8 @@ import {
  * 1. One read per number at a time, however many windows and chips show it.
  * 2. A number nobody shows is never read.
  * 3. A number that has an answer refreshes only while some window shows it,
- *    and no sooner than its state's interval (a failed read retries sooner).
+ *    and no sooner than its state's interval, less the batching window that
+ *    lets refreshes share a query (a failed read retries sooner).
  * 4. An answer reaches only windows subscribed to that number.
  * 5. Every number a window shows gets an answer once its read succeeds.
  * 6. A number learned to be a PR costs no further read.
@@ -188,7 +190,7 @@ describe("transcript forge references", () => {
         const reads = forge.reads.filter((read) => read.number === number);
         for (let index = 1; index < reads.length; index += 1) {
           if (!reads[index - 1]!.ok) continue;
-          expect(reads[index]!.at - reads[index - 1]!.at).toBeGreaterThanOrEqual(OPEN_STACK_REFRESH_MS);
+          expect(reads[index]!.at - reads[index - 1]!.at).toBeGreaterThanOrEqual(OPEN_STACK_REFRESH_MS - REFRESH_BATCH_WINDOW_MS);
         }
         // Rule 6. A missing number may be allocated later, so it expires.
         if (kinds.get(number) === "pull_request") {
@@ -249,6 +251,46 @@ describe("transcript forge references", () => {
     service.clearSender(1);
     await vi.advanceTimersByTimeAsync(60_000);
     expect(forge.starts).toEqual([14]);
+    service.clear();
+  });
+
+  // Scaling audit: numbers first seen at different moments each refreshed
+  // with a request of their own, so a long thread's visible issue links cost
+  // one request per number per interval (50 links: 300 requests in 30
+  // minutes). Refreshes now align and share one query per repository.
+  it("shares refresh queries between issue links seen at different times", async () => {
+    let requests = 0;
+    const answer = (number: number): GithubNumberAnswer => ({ kind: "issue", issue: { ...identity(number), kind: "issue", url: forgeReferenceWebUrl(identity(number), "issue"), state: "open" } });
+    const service = new TranscriptForgeReferences({
+      kinds: () => new ForgeNumberKinds(),
+      fetchers: {
+        isAllowed: () => true,
+        async resolveGithubNumbers(_repository, numbers) {
+          requests += 1;
+          return new Map(numbers.map((number) => [number, answer(number)]));
+        },
+        readGithubStack: async () => undefined,
+        readGitlabIssue: async () => undefined,
+      },
+    });
+    for (let number = 1; number <= 50; number += 1) {
+      service.set(1, { removedUrls: [], updates: [{ url: `https://github.com/example/project/issues/${number}`, visible: true }] }, () => {});
+      await vi.advanceTimersByTimeAsync(2_000);
+    }
+    requests = 0;
+    await vi.advanceTimersByTimeAsync(30 * 60_000);
+    expect(requests).toBeLessThanOrEqual(30);
+    service.clear();
+  });
+
+  it("sends one message per window for a batch of answers", async () => {
+    const forge = fakeForge(new Map(NUMBERS.map((number) => [number, "open_issue" as const])));
+    const service = new TranscriptForgeReferences({ fetchers: forge.fetchers, kinds: () => new ForgeNumberKinds() });
+    const publish = vi.fn();
+    service.set(1, { removedUrls: [], updates: NUMBERS.map((number) => ({ url: `https://github.com/example/project/issues/${number}`, visible: true })) }, publish);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(publish).toHaveBeenCalledTimes(1);
+    expect(publish.mock.calls[0]![0].statuses).toHaveLength(NUMBERS.length);
     service.clear();
   });
 

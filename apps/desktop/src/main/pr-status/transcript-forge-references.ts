@@ -18,6 +18,13 @@ export const REFERENCE_CACHE_GRACE_MS = 120_000;
 export const OPEN_ISSUE_REFRESH_MS = 5 * 60_000;
 export const OPEN_STACK_REFRESH_MS = 2 * 60_000;
 export const SETTLED_REFRESH_MS = 30 * 60_000;
+/**
+ * A tick also refreshes answers due within this window. Numbers first seen
+ * at different moments then share one query per repository instead of one
+ * request each, and stay aligned on later refreshes: a refresh interval
+ * holds at most interval/window queries per repository, whatever the count.
+ */
+export const REFRESH_BATCH_WINDOW_MS = 30_000;
 const FIRST_RETRY_MS = 15_000;
 const MAX_RETRY_MS = 10 * 60_000;
 /** Numbers per GitHub kind query: one repository, one aliased document. */
@@ -71,6 +78,8 @@ export class TranscriptForgeReferences {
   private readonly entries = new Map<string, Entry>();
   private timer: ReturnType<typeof setTimeout> | undefined;
   private timerAt = Number.POSITIVE_INFINITY;
+  /** Answers settled in this task, one message per window when it ends. */
+  private readonly outbox = new Map<number, TranscriptForgeReferenceStatuses["statuses"]>();
 
   constructor(private readonly options: {
     fetchers: ForgeReferenceFetchers;
@@ -152,6 +161,7 @@ export class TranscriptForgeReferences {
     if (this.timer) this.clearTimer(this.timer);
     this.timer = undefined;
     this.timerAt = Number.POSITIVE_INFINITY;
+    this.outbox.clear();
     for (const entry of this.entries.values()) if (entry.eviction) this.clearTimer(entry.eviction);
     this.entries.clear();
     this.senders.clear();
@@ -198,10 +208,20 @@ export class TranscriptForgeReferences {
   async tick(): Promise<void> {
     const now = this.now;
     const due: Entry[] = [];
+    let anyDue = false;
+    const early: Entry[] = [];
     for (const entry of this.entries.values()) {
       const at = this.dueAt(entry);
-      if (at !== undefined && at <= now) due.push(entry);
+      if (at === undefined) continue;
+      if (at <= now) {
+        due.push(entry);
+        anyDue = true;
+      } else if (entry.reference && entry.failures === 0 && at - now <= REFRESH_BATCH_WINDOW_MS) {
+        early.push(entry);
+      }
     }
+    // Ride along only with a read that is going out anyway.
+    if (anyDue) due.push(...early);
     for (const entry of due) entry.inFlight = true;
     this.scheduleNext();
     try {
@@ -338,8 +358,16 @@ export class TranscriptForgeReferences {
     const key = forgeReferenceKey(entry.identity);
     // Inverted index: touch only windows subscribed to this number.
     for (const sender of entry.subscribers.keys()) {
-      this.senders.get(sender)?.publish({ statuses: [{ key, reference, fetchedAt }] });
+      const statuses = this.outbox.get(sender);
+      if (statuses) statuses.push({ key, reference, fetchedAt });
+      else this.outbox.set(sender, [{ key, reference, fetchedAt }]);
     }
+    if (this.outbox.size) queueMicrotask(() => this.flush());
+  }
+
+  private flush(): void {
+    for (const [sender, statuses] of this.outbox) this.senders.get(sender)?.publish({ statuses });
+    this.outbox.clear();
   }
 
   private release(sender: number, key: string): void {
