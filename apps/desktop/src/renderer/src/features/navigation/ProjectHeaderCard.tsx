@@ -35,6 +35,7 @@ import type { FederationThreadTarget } from "../chrome/federation-thread-targets
 import { splitPrBranch } from "../pr-status/pr-branch-split";
 import { useProjectForgeLinks } from "./project-forge-links-store";
 import {
+  AHEAD_ROW_TAIL_CHARS,
   projectForgeLinkState,
   projectForgeLinksTitle,
   rankProjectCardPeers,
@@ -268,8 +269,12 @@ export function ProjectHeaderCard(props: {
     ? options.remoteMachineLabel ? path : tildifyPath(path)
     : undefined;
   const parts = displayPath ? splitProjectPath(displayPath) : undefined;
-  const branch = unconfigured ? undefined : splitPrBranch(directory.gitStatus?.currentBranch);
   const ahead = directory.gitStatus?.ahead ?? 0;
+  // The ahead count shares the branch row, so the name's fixed tail is
+  // shorter beside it: twelve wide glyphs plus the count leave no head.
+  const branch = unconfigured
+    ? undefined
+    : splitPrBranch(directory.gitStatus?.currentBranch, ahead > 0 ? AHEAD_ROW_TAIL_CHARS : undefined);
   const { peers, more } = options.onStartOnPeer
     ? rankProjectCardPeers(options.peers, options.threads)
     : { peers: [], more: false };

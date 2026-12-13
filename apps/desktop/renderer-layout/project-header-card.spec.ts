@@ -6,14 +6,18 @@ type ContainmentWindow = typeof window & {
     checked: number;
     escapes: Array<{ case: string; target: string; overflowPx: number }>;
   };
-  checkProjectCardBranchVisible: () => Array<{ case: string; problem: string }>;
+  checkProjectCardVisibility: () => Array<{ case: string; problem: string }>;
   readProjectCardHeaders: () => Array<{ case: string; header: string }>;
 };
 
 for (const theme of ["dark", "light"] as const) {
   test(`project card keeps a long checkout branch inside the card in ${theme}`, async ({ page }) => {
     await page.goto(`/project-header-card.html?theme=${theme}`);
-    await expect(page.locator("[data-case]")).toHaveCount(7);
+    await expect(page.locator("[data-case]")).toHaveCount(11);
+    // Forge rows answer asynchronously, as they do from main.
+    await expect(page.locator('[data-case="forge-fork"] .project-card__target-state').first()).toHaveText("Fork");
+    await expect(page.locator('[data-case="forge-unbroken-host"] .project-card__section-title').first())
+      .toHaveText("On scm0042.engineering.corp.example.internal");
     await page.evaluate(async () => {
       await document.fonts.ready;
       await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
@@ -23,7 +27,7 @@ for (const theme of ["dark", "light"] as const) {
     expect(containment.checked).toBeGreaterThan(30);
     expect(containment.escapes).toEqual([]);
     // Containment also passes for a row clipped away, so the row must show.
-    const hidden = await page.evaluate(() => (window as ContainmentWindow).checkProjectCardBranchVisible());
+    const hidden = await page.evaluate(() => (window as ContainmentWindow).checkProjectCardVisibility());
     expect(hidden).toEqual([]);
 
     // The eyebrow names the card; the branch has its own row under the path.

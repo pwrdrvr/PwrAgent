@@ -11268,12 +11268,20 @@ button.stack-display__thread,
   white-space: nowrap;
 }
 
+/* Secondary text beside a row's name: the local machine's name, a fork's
+   role. The name gives way first, so a short state shows whole; a long one
+   stops at half the row with an ellipsis instead of pushing the name out or
+   the row past the card. */
 .project-card__target-state {
   flex: 0 0 auto;
+  max-width: 50%;
   margin-left: auto;
   padding-left: 8px;
+  overflow: hidden;
   color: var(--text-muted);
   font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .pr-status-card__section-title {
