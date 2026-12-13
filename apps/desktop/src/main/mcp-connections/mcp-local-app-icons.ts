@@ -24,6 +24,7 @@ const MAX_SVG_BYTES = 24 * 1024;
 const MAX_RAW_IMAGE_BYTES = 2 * 1024 * 1024;
 const PROBE_TIMEOUT_MS = 2_000;
 const MAX_PARENT_PROCESS_HOPS = 4;
+const MAX_WRAPPER_DEPTH = 3;
 
 const RUNNER_BASENAMES: ReadonlySet<string> = new Set([
   "bash",
@@ -504,29 +505,24 @@ export function extractDesktopExecCommand(execLine: string): string | undefined 
   return command;
 }
 
-/** Extract referenced absolute executable paths inside Linux non-system app dirs from a `#!` script. */
+/** Extract referenced absolute executable paths from a Linux `#!` wrapper script (ignoring the shebang line and shells/runners). */
 export function extractLinuxWrapperTargets(scriptContent: string): string[] {
+  const body = scriptContent.startsWith("#!")
+    ? scriptContent.slice(scriptContent.indexOf("\n") + 1)
+    : scriptContent;
   const results: string[] = [];
   const seen = new Set<string>();
   const add = (candidate: string) => {
     const trimmed = candidate.trim().replace(/^["']+|["']+$/g, "");
-    if (!trimmed.startsWith("/") || seen.has(trimmed)) return;
-    if (
-      trimmed.startsWith("/opt/")
-      || trimmed.startsWith("/usr/lib/")
-      || trimmed.startsWith("/usr/libexec/")
-      || trimmed.startsWith("/usr/share/")
-      || trimmed.startsWith("/app/")
-      || trimmed.startsWith("/snap/")
-    ) {
-      seen.add(trimmed);
-      results.push(trimmed);
-    }
+    if (!trimmed.startsWith("/") || trimmed.length < 3 || seen.has(trimmed)) return;
+    if (isRunnerCommand(trimmed)) return;
+    seen.add(trimmed);
+    results.push(trimmed);
   };
-  for (const match of scriptContent.matchAll(/["'](\/[^"'\r\n]{3,240})["']/g)) {
+  for (const match of body.matchAll(/["'](\/[^"'\r\n]{2,240})["']/g)) {
     add(match[1]!);
   }
-  for (const match of scriptContent.matchAll(/(?:^|[\s=])(\/(?:opt|usr\/lib|usr\/libexec|usr\/share|app|snap)\/[^\s"'`;|&<>]{1,220})/gm)) {
+  for (const match of body.matchAll(/(?:^|[\s=])(\/(?:opt|usr\/lib|usr\/libexec|usr\/share|app|snap)\/[^\s"'`;|&<>]{1,220})/gm)) {
     add(match[1]!);
   }
   return results;
@@ -646,8 +642,6 @@ function isGenericSystemDir(dirPath: string, platform: NodeJS.Platform, homeDir:
       || base === "local"
       || base === "roaming"
       || base === "users"
-      || base === "bin"
-      || base === "scripts"
       || base === "node_modules"
     ) {
       return true;
@@ -695,7 +689,14 @@ function findOwningAppDirectory(
   for (let hop = 0; hop < 3; hop += 1) {
     if (isGenericSystemDir(dir, platform, homeDir)) return undefined;
     const base = pathMod.basename(dir).toLowerCase();
-    if (base === "resources" || base === "bin" || base === "helpers" || base === "mcp" || base === "libexec") {
+    if (
+      base === "resources"
+      || base === "bin"
+      || base === "scripts"
+      || base === "helpers"
+      || base === "mcp"
+      || base === "libexec"
+    ) {
       const parent = pathMod.dirname(dir);
       if (parent === dir) return undefined;
       dir = parent;
@@ -754,6 +755,11 @@ export function createLocalMcpAppIconResolver(
   const platform = options.platform ?? process.platform;
   const homeDir = options.homeDir ?? os.homedir();
   const baseEnv = options.env ?? process.env;
+  let canonicalHomeDirPromise: Promise<string> | undefined;
+  const getCanonicalHomeDir = async (): Promise<string> => {
+    canonicalHomeDirPromise ??= realpath(homeDir).catch(() => homeDir);
+    return await canonicalHomeDirPromise;
+  };
   const allowOsProcessProbes = options.allowOsProcessProbes ?? (process.env.VITEST === undefined);
   const decodeImage = options.decodeImage ?? ((buffer: Buffer) => imageCodec.createFromBuffer(buffer));
   const readMacAppIcon = options.readMacAppIcon ?? readCachedApplicationIconDataUrl;
@@ -948,10 +954,17 @@ export function createLocalMcpAppIconResolver(
     return await encodeImageBufferToDataUrl(png);
   }
 
-  async function resolveWindowsIconForPath(candidatePath: string): Promise<string | undefined> {
-    if (!isSafeWindowsIconPath(candidatePath)) return undefined;
+  async function resolveWindowsIconForPath(
+    candidatePath: string,
+    visited: Set<string> = new Set(),
+    depth = 0,
+  ): Promise<string | undefined> {
+    if (depth > MAX_WRAPPER_DEPTH || !isSafeWindowsIconPath(candidatePath)) return undefined;
     const real = await realpath(candidatePath).catch(() => candidatePath);
     if (!isSafeWindowsIconPath(real)) return undefined;
+    const visitKey = real.toLowerCase();
+    if (visited.has(visitKey)) return undefined;
+    visited.add(visitKey);
     const ext = path.extname(real).toLowerCase();
 
     // `.cmd` / `.bat` / `.ps1` shims: inspect referenced `.exe` targets first.
@@ -959,16 +972,17 @@ export function createLocalMcpAppIconResolver(
       const script = await readSmallTextFile(real, MAX_SCRIPT_BYTES);
       if (script) {
         for (const targetExe of extractWindowsShimExeTargets(script, path.dirname(real))) {
-          const icon = await resolveWindowsIconForPath(targetExe);
+          const icon = await resolveWindowsIconForPath(targetExe, visited, depth + 1);
           if (icon) return icon;
         }
       }
     }
 
     // Check MSIX `AppxManifest.xml` in ancestor directories (up to 3 levels).
+    const effectiveHomeDir = await getCanonicalHomeDir();
     let dir = path.dirname(real);
     for (let hop = 0; hop < 3; hop += 1) {
-      if (isGenericSystemDir(dir, "win32", homeDir)) break;
+      if (isGenericSystemDir(dir, "win32", homeDir) || isGenericSystemDir(dir, "win32", effectiveHomeDir)) break;
       const msixIcon = await readMsixManifestIcon(dir);
       if (msixIcon) return msixIcon;
       const parent = path.dirname(dir);
@@ -984,7 +998,7 @@ export function createLocalMcpAppIconResolver(
 
     // Walk up into the owning app directory (e.g. `App\resources\helper-mcp.exe` -> `App\App.exe`
     // or standalone `.ico` / `.png`).
-    const appDir = findOwningAppDirectory(real, "win32", homeDir);
+    const appDir = findOwningAppDirectory(real, "win32", effectiveHomeDir);
     if (appDir) {
       const dirName = path.basename(appDir);
       const stem = extractOwningAppStem(real);
@@ -1191,19 +1205,27 @@ export function createLocalMcpAppIconResolver(
     return undefined;
   }
 
-  async function resolveLinuxIconForPath(candidatePath: string): Promise<string | undefined> {
+  async function resolveLinuxIconForPath(
+    candidatePath: string,
+    visited: Set<string> = new Set(),
+    depth = 0,
+  ): Promise<string | undefined> {
+    if (depth > MAX_WRAPPER_DEPTH) return undefined;
     const real = await realpath(candidatePath).catch(() => candidatePath);
+    if (visited.has(real)) return undefined;
+    visited.add(real);
     const scriptText = await readSmallTextFile(real, MAX_SCRIPT_BYTES);
     if (scriptText?.startsWith("#!")) {
       for (const wrapped of extractLinuxWrapperTargets(scriptText)) {
         if (wrapped !== real && await isRegularFile(wrapped)) {
-          const icon = await resolveLinuxIconForPath(wrapped);
+          const icon = await resolveLinuxIconForPath(wrapped, visited, depth + 1);
           if (icon) return icon;
         }
       }
     }
 
-    const appDir = findOwningAppDirectory(real, "linux", homeDir);
+    const effectiveHomeDir = await getCanonicalHomeDir();
+    const appDir = findOwningAppDirectory(real, "linux", effectiveHomeDir);
     const stem = extractOwningAppStem(real) ?? extractOwningAppStem(candidatePath);
 
     const desktopIcon = await findLinuxDesktopIcon(candidatePath, real, appDir, stem);
@@ -1286,6 +1308,16 @@ export function createLocalMcpAppIconResolver(
       if (proc.args && proc.args.length > 0) {
         const icon = await resolveForCommandAndArgs(proc.args[0]!, proc.args.slice(1));
         if (icon) return icon;
+      } else if (platform === "darwin" && proc.commandLine) {
+        // When `ps -o args=` has no literal `.app` path (e.g. a symlink like
+        // `/usr/local/bin/1password-mcp`, hardlink, or `#!` wrapper), still run
+        // the executable and path-like args through `resolveForCommandAndArgs`
+        // so `realpath()`, wrapper inspection, and `(dev, ino)` matching apply.
+        const tokens = proc.commandLine.trim().split(/\s+/).filter(Boolean);
+        if (tokens.length > 0) {
+          const icon = await resolveForCommandAndArgs(tokens[0]!, tokens.slice(1));
+          if (icon) return icon;
+        }
       }
 
       if (platform === "win32" && proc.commandLine && (!proc.executablePath || isRunnerCommand(proc.executablePath))) {

@@ -1,3 +1,4 @@
+import { inflateSync } from "node:zlib";
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
@@ -46,7 +47,35 @@ function buildIco(entries: Array<{ width: number; height: number; bitCount: numb
   return Buffer.concat([header, dir, ...entries.map((entry) => entry.payload)]);
 }
 
-function buildDib32(width: number, height: number, alphaByte: number, andMaskByte = 0x00): Buffer {
+function decodePngRgba(png: Buffer): { width: number; height: number; rgba: Buffer } {
+  const width = png.readUInt32BE(16);
+  const height = png.readUInt32BE(20);
+  const idatChunks: Buffer[] = [];
+  let offset = 8;
+  while (offset + 12 <= png.length) {
+    const length = png.readUInt32BE(offset);
+    const type = png.toString("ascii", offset + 4, offset + 8);
+    const data = png.subarray(offset + 8, offset + 8 + length);
+    if (type === "IDAT") idatChunks.push(data);
+    offset += 12 + length;
+    if (type === "IEND") break;
+  }
+  const inflated = inflateSync(Buffer.concat(idatChunks));
+  const stride = width * 4;
+  const rgba = Buffer.alloc(width * height * 4);
+  for (let y = 0; y < height; y += 1) {
+    expect(inflated[y * (stride + 1)]).toBe(0); // filter None
+    inflated.copy(rgba, y * stride, y * (stride + 1) + 1, (y + 1) * (stride + 1));
+  }
+  return { width, height, rgba };
+}
+
+function buildDib32(
+  width: number,
+  height: number,
+  alphaByte: number,
+  andMaskByte = 0x00,
+): Buffer {
   const header = Buffer.alloc(40);
   header.writeUInt32LE(40, 0);
   header.writeInt32LE(width, 4);
@@ -67,7 +96,7 @@ function buildDib32(width: number, height: number, alphaByte: number, andMaskByt
   return Buffer.concat([header, xorData, andData]);
 }
 
-function buildDib24(width: number, height: number): Buffer {
+function buildDib24(width: number, height: number, andMaskByte = 0x00): Buffer {
   const header = Buffer.alloc(40);
   header.writeUInt32LE(40, 0);
   header.writeInt32LE(width, 4);
@@ -77,9 +106,17 @@ function buildDib24(width: number, height: number): Buffer {
   header.writeUInt32LE(0, 16);
 
   const xorStride = Math.floor((width * 24 + 31) / 32) * 4;
-  const xorData = Buffer.alloc(xorStride * height, 0x7f);
+  const xorData = Buffer.alloc(xorStride * height);
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const idx = y * xorStride + x * 3;
+      xorData[idx] = 10; // B
+      xorData[idx + 1] = 20; // G
+      xorData[idx + 2] = 30; // R
+    }
+  }
   const andStride = Math.floor((width + 31) / 32) * 4;
-  const andData = Buffer.alloc(andStride * height, 0x00);
+  const andData = Buffer.alloc(andStride * height, andMaskByte);
   return Buffer.concat([header, xorData, andData]);
 }
 
@@ -220,26 +257,38 @@ describe("local-app-icon-formats", () => {
     expect(extracted!.readUInt32BE(16)).toBe(128);
   });
 
-  it("converts 32-bit BGRA (including legacy 0-alpha with AND mask) and 24-bit BGR ICO DIBs to PNG", () => {
-    const dib32 = buildDib32(48, 48, 255);
+  it("converts 32-bit BGRA (including legacy 0-alpha with AND mask) and 24-bit BGR ICO DIBs to PNG with exact RGBA pixels", () => {
+    const dib32 = buildDib32(48, 48, 180);
     const ico32 = buildIco([{ width: 48, height: 48, bitCount: 32, payload: dib32 }]);
     const png32 = extractIcoPng(ico32);
     expect(png32).toBeDefined();
     expect(isPngBuffer(png32!)).toBe(true);
-    expect(png32!.readUInt32BE(16)).toBe(48);
-    expect(png32!.readUInt32BE(20)).toBe(48);
+    const decoded32 = decodePngRgba(png32!);
+    expect(decoded32.width).toBe(48);
+    expect(decoded32.height).toBe(48);
+    // BGRA (200, 100, 50, 180) -> RGBA (50, 100, 200, 180)
+    expect([...decoded32.rgba.subarray(0, 4)]).toEqual([50, 100, 200, 180]);
 
-    const dib32Legacy = buildDib32(32, 32, 0, 0x00);
+    // Legacy 32-bit 0-alpha with non-uniform AND mask: 0b01010101 (0x55) makes
+    // even x opaque (bit=0 -> alpha=255) and odd x transparent (bit=1 -> alpha=0).
+    const dib32Legacy = buildDib32(32, 32, 0, 0x55);
     const icoLegacy = buildIco([{ width: 32, height: 32, bitCount: 32, payload: dib32Legacy }]);
     const pngLegacy = extractIcoPng(icoLegacy);
     expect(pngLegacy).toBeDefined();
-    expect(pngLegacy!.readUInt32BE(16)).toBe(32);
+    const decodedLegacy = decodePngRgba(pngLegacy!);
+    expect(decodedLegacy.width).toBe(32);
+    expect([...decodedLegacy.rgba.subarray(0, 4)]).toEqual([50, 100, 200, 255]);
+    expect([...decodedLegacy.rgba.subarray(4, 8)]).toEqual([50, 100, 200, 0]);
 
-    const dib24 = buildDib24(64, 64);
-    const ico24 = buildIco([{ width: 64, height: 64, bitCount: 24, payload: dib24 }]);
+    // 24-bit BGR (10, 20, 30) with non-uniform AND mask 0x55 -> RGBA (30, 20, 10, 255/0).
+    const dib24 = buildDib24(16, 16, 0x55);
+    const ico24 = buildIco([{ width: 16, height: 16, bitCount: 24, payload: dib24 }]);
     const png24 = extractIcoPng(ico24);
     expect(png24).toBeDefined();
-    expect(png24!.readUInt32BE(16)).toBe(64);
+    const decoded24 = decodePngRgba(png24!);
+    expect(decoded24.width).toBe(16);
+    expect([...decoded24.rgba.subarray(0, 4)]).toEqual([30, 20, 10, 255]);
+    expect([...decoded24.rgba.subarray(4, 8)]).toEqual([30, 20, 10, 0]);
   });
 
   it.each([false, true])("extracts RT_GROUP_ICON -> RT_ICON from PE (pePlus=%s) using bounded slice reads", async (pePlus) => {

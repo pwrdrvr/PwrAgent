@@ -244,7 +244,16 @@ describe("createLocalMcpAppIconResolver across macOS, Windows, and Linux", () =>
                 commandLine: path.join(labApp, "Contents", "MacOS", "PwrSuiteLabControl"),
               },
             ]
-          : []
+          : port === 51734
+            ? [
+                {
+                  pid: 2048,
+                  ppid: 1,
+                  // No `.app` path in `ps -o args=`; must fall through to inode matching.
+                  commandLine: `${hardlinkPath} --port 51734`,
+                },
+              ]
+            : []
       ),
       findUnixSocketListenerProcess: async () => [
         { pid: 400, ppid: 1, commandLine: pwrDiskBin },
@@ -269,6 +278,9 @@ describe("createLocalMcpAppIconResolver across macOS, Windows, and Linux", () =>
     expect(await resolver.resolveForLoopbackUrl(new URL("http://127.0.0.1:51733/mcp"))).toBe(
       `data:image/png;base64,${Buffer.from("mac:PwrSuiteLab Control").toString("base64")}`,
     );
+    expect(await resolver.resolveForLoopbackUrl(new URL("http://127.0.0.1:51734/mcp"))).toBe(
+      `data:image/png;base64,${Buffer.from("mac:1Password").toString("base64")}`,
+    );
     expect(await resolver.resolveForIpcUrl("unix:///tmp/pwrdisk-mcp.sock")).toBe(
       `data:image/png;base64,${Buffer.from("mac:PwrDisk").toString("base64")}`,
     );
@@ -288,12 +300,28 @@ describe("createLocalMcpAppIconResolver across macOS, Windows, and Linux", () =>
     const msixExe = path.join(msixRoot, "1password-mcp.exe");
     writeFileSync(msixExe, "stub");
 
+    const msixBinDir = path.join(msixRoot, "bin");
+    mkdirSync(msixBinDir, { recursive: true });
+    const msixBinExe = path.join(msixBinDir, "helper-mcp.exe");
+    writeFileSync(msixBinExe, "stub");
+
     const classicApp = path.join(tempDir, "PwrDisk");
     const resourcesDir = path.join(classicApp, "resources");
+    const binDir = path.join(classicApp, "bin");
     mkdirSync(resourcesDir, { recursive: true });
+    mkdirSync(binDir, { recursive: true });
     const classicHelper = path.join(resourcesDir, "pwrdisk-mcp.exe");
+    const classicBinHelper = path.join(binDir, "pwrdisk-cli.exe");
     writeFileSync(classicHelper, "stub");
+    writeFileSync(classicBinHelper, "stub");
     writeFileSync(path.join(classicApp, "app.ico"), buildIcoWithPng(pngBytes));
+
+    // A generic `<homeDir>/bin` helper must NOT treat `homeDir` itself as an owning app.
+    const homeBinDir = path.join(tempDir, "bin");
+    mkdirSync(homeBinDir, { recursive: true });
+    const homeBinExe = path.join(homeBinDir, "orphan-mcp.exe");
+    writeFileSync(homeBinExe, "stub");
+    writeFileSync(path.join(tempDir, "app.ico"), buildIcoWithPng(pngBytes));
 
     const aliasDir = path.join(tempDir, "WindowsApps");
     mkdirSync(aliasDir, { recursive: true });
@@ -312,9 +340,26 @@ describe("createLocalMcpAppIconResolver across macOS, Windows, and Linux", () =>
     expect(msixIcon).toMatch(/^data:image\/png;base64,/);
     expect(readWindowsFileIcon).not.toHaveBeenCalled();
 
+    // Helpers nested under `<PackageRoot>/bin` and `<App>/bin` must walk up to the app root.
+    const msixBinIcon = await resolver.resolveForStdioCommand(msixBinExe);
+    expect(msixBinIcon).toMatch(/^data:image\/png;base64,/);
+    expect(readWindowsFileIcon).not.toHaveBeenCalled();
+
     const classicIcon = await resolver.resolveForStdioCommand(classicHelper);
     expect(classicIcon).toMatch(/^data:image\/png;base64,/);
     expect(readWindowsFileIcon).not.toHaveBeenCalled();
+
+    const classicBinIcon = await resolver.resolveForStdioCommand(classicBinHelper);
+    expect(classicBinIcon).toMatch(/^data:image\/png;base64,/);
+    expect(readWindowsFileIcon).not.toHaveBeenCalled();
+
+    // `<homeDir>/bin` must stop at `homeDir` instead of reading `homeDir/app.ico`,
+    // falling through cleanly to the shell fallback when available.
+    expect(await resolver.resolveForStdioCommand(homeBinExe)).toBe(
+      makeFakeHostImage("win-shell-alias").toDataURL(),
+    );
+    expect(readWindowsFileIcon).toHaveBeenCalledWith(homeBinExe);
+    readWindowsFileIcon.mockClear();
 
     const aliasIcon = await resolver.resolveForStdioCommand(aliasExe);
     expect(aliasIcon).toBe(makeFakeHostImage("win-shell-alias").toDataURL());
@@ -380,5 +425,23 @@ describe("createLocalMcpAppIconResolver across macOS, Windows, and Linux", () =>
 
     expect(await resolver.resolveForStdioCommand("/opt/evil/evil-mcp")).toBeUndefined();
     expect(await resolver.resolveForStdioCommand("/opt/clean/clean-mcp")).toMatch(/^data:image\/svg\+xml;base64,/);
+
+    // Self-referencing symlinked wrapper and mutually cyclic wrappers must terminate without hanging,
+    // while a real `#!` wrapper pointing to `1password-mcp` still resolves its owning app icon.
+    const cycleDir = path.join(tempDir, "cycle");
+    mkdirSync(cycleDir, { recursive: true });
+    const selfReal = path.join(cycleDir, "self-real");
+    const selfLink = path.join(cycleDir, "self-link");
+    const wrapperA = path.join(cycleDir, "wrap-a");
+    const wrapperB = path.join(cycleDir, "wrap-b");
+    const goodWrapper = path.join(cycleDir, "good-wrapper");
+    writeFileSync(selfReal, `#!/bin/sh\n# SELF="${selfLink}"\nexec "${selfLink}" "$@"\n`);
+    symlinkSync(selfReal, selfLink);
+    writeFileSync(wrapperA, `#!/bin/sh\nexec "${wrapperB}" "$@"\n`);
+    writeFileSync(wrapperB, `#!/bin/sh\nexec "${wrapperA}" "$@"\n`);
+    writeFileSync(goodWrapper, `#!/bin/sh\nexec "${realMcp}" "$@"\n`);
+    expect(await resolver.resolveForStdioCommand(selfLink)).toBeUndefined();
+    expect(await resolver.resolveForStdioCommand(wrapperA)).toBeUndefined();
+    expect(await resolver.resolveForStdioCommand(goodWrapper)).toMatch(/^data:image\/png;base64,/);
   });
 });

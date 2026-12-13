@@ -641,6 +641,50 @@ describe("Add server card", () => {
     }));
   });
 
+  it("clears a stale untouched URL or command name when switching to Local command or editing the command line", async () => {
+    const testStdio = vi.fn().mockResolvedValue({
+      ok: true as const,
+      command: "/usr/local/bin/1password-mcp",
+      serverName: "rmcp",
+      serverVersion: "1.8.0",
+      toolCount: 8,
+      elapsedMs: 120,
+    });
+    const api = createApi([], { testMcpStdioConnection: testStdio });
+    render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} onMcpGatewayEnabledChange={async () => undefined} />);
+    await waitFor(() => expect(api.listMcpConnections).toHaveBeenCalled());
+
+    // Start from a pasted remote URL (populates untouched name "Atlassian").
+    pasteInto(frontDoor(), ATLASSIAN);
+    const card = addCard();
+    expect(within(card).getByLabelText("Name")).toHaveValue("Atlassian");
+
+    // Switch to Local command: untouched URL name must be cleared, not carried over.
+    fireEvent.click(within(card).getByRole("radio", { name: /Local command/i }));
+    expect(within(card).getByLabelText("Name")).toHaveValue("");
+
+    const commandInput = within(card).getByLabelText(/^Command line/i);
+    fireEvent.change(commandInput, { target: { value: "/usr/local/bin/1password-mcp" } });
+    fireEvent.click(within(card).getByRole("button", { name: "Add server" }));
+    await waitFor(() => expect(api.createMcpConnection).toHaveBeenCalledWith({
+      displayName: "1Password",
+      stdio: {
+        command: "/usr/local/bin/1password-mcp",
+        args: [],
+        env: [],
+      },
+    }));
+
+    // Editing the command line after pasting one local command also clears the untouched name.
+    pasteInto(frontDoor(), "/usr/local/bin/1password-mcp");
+    const card2 = addCard();
+    expect(within(card2).getByLabelText("Name")).toHaveValue("1Password");
+    fireEvent.change(within(card2).getByLabelText(/^Command line/i), {
+      target: { value: "/Applications/PwrDisk.app/Contents/MacOS/pwrdisk mcp" },
+    });
+    expect(within(card2).getByLabelText("Name")).toHaveValue("");
+  });
+
   it("requests owning-app icons via resolveMcpConnectionIcons for local stdio connections as well as remote ones", async () => {
     const stdioConn: McpConnectionStatus = {
       id: "pwrdisk",

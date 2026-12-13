@@ -1307,9 +1307,11 @@ export function McpAddServerCard(props: {
                 if (next === "local" && kind !== "local") {
                   clearProbeTimer();
                   probeQueue.cancelAll();
+                  if (!nameTouched) setName("");
                   if (source.trim() && !looksLikeUrlText(source)) convertToLocal(source);
                   else setKind("local");
-                } else if (next === "remote") {
+                } else if (next === "remote" && kind !== "remote") {
+                  if (!nameTouched) setName("");
                   setKind("remote");
                 }
               }}
@@ -1328,6 +1330,9 @@ export function McpAddServerCard(props: {
               resolvedCommand={localTest?.ok ? localTest.command : undefined}
               onChange={(next) => {
                 setError(undefined);
+                if (!nameTouched && next.commandLine !== localDraft.commandLine) {
+                  setName("");
+                }
                 setLocalDraft(next);
                 // A test describes one launch, as a probe does one URL.
                 setLocalTest(undefined);
