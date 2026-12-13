@@ -33,7 +33,8 @@ test("Linux Factory title bar keeps its label and controls clear at minimum widt
 
   // The Factory label keeps its full box and each visible control owns its
   // pointer target inside the title bar, including when setup or spend appears.
-  for (const width of [420, 480, 481, 640, 641, 900, 901, 1440]) {
+  // At the 420px native minimum, 200% page zoom gives a 210 CSS px viewport.
+  for (const width of [210, 280, 340, 341, 420, 480, 481, 640, 641, 900, 901, 1440, 420, 210]) {
     await page.setViewportSize({ width, height: 760 });
     await page.evaluate(() => window.factoryInvariants!.waitSettled());
     await expect.soft(setup).toBeVisible({ timeout: 500 });

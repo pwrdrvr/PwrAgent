@@ -26,9 +26,9 @@ let release: (() => void) | undefined;
 const listeners = new Set<() => void>();
 
 function apply(next: boolean): void {
-  document.documentElement.dataset.windowFrame = next
-    ? "maximized"
-    : "restored";
+  const dataset = document.documentElement.dataset;
+  const frame = next ? "maximized" : "restored";
+  if (dataset.windowFrame !== frame) dataset.windowFrame = frame;
   if (next === maximized) return;
   maximized = next;
   for (const listener of [...listeners]) listener();

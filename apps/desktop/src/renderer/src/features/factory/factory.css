@@ -873,6 +873,37 @@
   margin-inline-end: 8px;
 }
 
+@media (max-width: 340px) {
+  /* Page zoom can leave less room than the identity and caption need
+     together. Keep the caption in the top strip and let actions wrap. */
+  :root[data-platform="linux"] .factory-titlebar {
+    grid-template-columns: max-content minmax(0, 1fr);
+    grid-template-rows: var(--chrome-band-h) var(--chrome-band-h);
+  }
+
+  :root[data-platform="linux"] .factory-titlebar .app-titlebar__controls {
+    grid-area: 1 / 1 / auto / -1;
+  }
+
+  :root[data-platform="linux"] .factory-titlebar > .brand-lockup {
+    grid-area: 2 / 1;
+  }
+
+  :root[data-platform="linux"] .factory-titlebar .activity-titlebar__breadcrumb {
+    grid-area: 2 / 2;
+  }
+
+  :root[data-platform="linux"] .factory-titlebar-actions {
+    grid-row: 3;
+  }
+
+  :root[data-platform="linux"] .factory-titlebar-status {
+    flex: 0 1 auto;
+    flex-wrap: wrap;
+    justify-content: end;
+  }
+}
+
 .factory-titlebar-spend {
   color: var(--text-muted);
   font-family: var(--font-mono);
