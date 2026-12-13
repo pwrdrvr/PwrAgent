@@ -389,6 +389,29 @@ it("evicts directory Git proofs before mount proofs when visible pages fill the 
   } finally { queries.dispose(); }
 });
 
+it.each([true, false])("preserves mounted and direct reads for a peer Git notice without a key (revisions=%s)", async (validRevisions) => {
+  const federationTarget = { scope: "remote" as const, instanceId: "mounted-owner" };
+  const read = vi.fn(async (sent: NavigationQueryRequest) => ({ ...page(sent), viewerRowOwners: [federationTarget.instanceId],
+    directoryGitProof: { version: 1 as const, directories: [] } }));
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: read });
+  const mounted = { ...request(0), inventory: "viewer" as const };
+  const direct = { ...request(1), federationTarget };
+  const selected = { ...mounted, query: { kind: "exact", resolveFromOwners: true,
+    identities: [{ backend: "codex", threadId: "selected", ownerInstanceId: federationTarget.instanceId }] } } satisfies NavigationQueryRequest;
+  try {
+    queries.setDemand(new Map<string, NavigationQueryRequest>([["mounted", mounted], ["direct", direct], ["selected", selected]]));
+    await until(() => idle(queries));
+    read.mockClear();
+    // Federation strips an overlong identity, leaving its revision hashes.
+    queries.invalidate(undefined, undefined, { backend: "codex", federationTarget, notification: { method: "navigation/invalidated",
+      params: { sourceMethod: "navigation/directoryGitStatus/updated",
+        ...(validRevisions ? { directoryGitRevisions: { version: 1, repository: "a".repeat(43), descriptor: "b".repeat(43) } } : {}) } } });
+    await queries.refresh(undefined, undefined, true);
+    expect(read.mock.calls.map(([sent]) => sent.query))
+      .toEqual(validRevisions ? [direct.query, selected.query] : [mounted.query, direct.query, selected.query]);
+  } finally { queries.dispose(); }
+});
+
 it.each([257, 1_024])("uses settled directory Git proofs for a %i-character notice key", async (length) => {
   const read = vi.fn(async (sent: NavigationQueryRequest) => ({ ...page(sent),
     ...(sent.query.kind === "children" && sent.query.parent.threadId === "parent-0"
