@@ -20,13 +20,26 @@ import { WINDOW_FRAME_SYNC_CHANNEL, type WindowFrameState } from "../../shared/i
  * window, including the auxiliary ones, and a window whose state never
  * arrives would keep its hairline while maximized.
  */
+const attachedWindows = new WeakSet<BrowserWindow>();
+const installedApps = new WeakSet<WindowCreatingApp>();
+
 export function attachWindowFrameSync(window: BrowserWindow): void {
   if (typeof window.on !== "function") {
     return;
   }
+  if (attachedWindows.has(window)) {
+    return;
+  }
+  attachedWindows.add(window);
 
   const send = (): void => {
     if (typeof window.isDestroyed === "function" && window.isDestroyed()) {
+      return;
+    }
+    if (
+      typeof window.webContents?.isDestroyed === "function"
+      && window.webContents.isDestroyed()
+    ) {
       return;
     }
     if (typeof window.webContents?.send !== "function") {
@@ -93,6 +106,8 @@ export function installWindowFrameSync(
   platform: NodeJS.Platform = process.platform,
 ): void {
   if (!WINDOW_EDGE_PLATFORMS.has(platform)) return;
+  if (installedApps.has(app)) return;
+  installedApps.add(app);
 
   app.on("browser-window-created", (_event, window) => {
     attachWindowFrameSync(window);

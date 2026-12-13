@@ -897,6 +897,27 @@
   }
 }
 
+/* At Factory's 420px minimum width, shed the brand mark and tighten titlebar
+   gaps so the Autopilot pill, Director voice button, and Linux caption buttons
+   (or Windows WCO caption gutter) all stay inside the strip. */
+@media (max-width: 520px) {
+  .factory-window .activity-titlebar {
+    gap: 8px;
+  }
+
+  .factory-window .activity-titlebar .brand-lockup__mark {
+    display: none;
+  }
+
+  .factory-window .activity-titlebar .factory-titlebar-status {
+    margin-inline-end: 0;
+  }
+
+  .factory-window .activity-titlebar .app-titlebar__controls {
+    margin-left: 0;
+  }
+}
+
 /* Active role chip in Agents working rows */
 .factory-role-chip {
   display: inline-flex;
