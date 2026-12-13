@@ -122,6 +122,37 @@ const PLACEHOLDER_WRAPPED_PATTERN =
 
 const URL_WITH_USERINFO_PATTERN = /^[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:[^/\s@]+@/i;
 
+const GENERIC_SERVER_INFO_NAMES = new Set([
+  "default",
+  "fastmcp",
+  "mcp",
+  "mcp server",
+  "mcp-server",
+  "mcp_server",
+  "modelcontextprotocol",
+  "rmcp",
+  "server",
+  "unknown",
+  "unnamed",
+]);
+
+/**
+ * True when an MCP `initialize` `serverInfo.name` is a generic SDK default
+ * (for example Rust `rmcp`'s `Implementation::default().name === "rmcp"`)
+ * rather than a meaningful server display name.
+ */
+export function isGenericMcpServerInfoName(name: string | undefined): boolean {
+  const normalized = name?.trim().toLowerCase().replace(/\s+/g, " ") ?? "";
+  return normalized.length === 0 || GENERIC_SERVER_INFO_NAMES.has(normalized);
+}
+
+/** Return `name` trimmed when it is a meaningful `serverInfo.name`, otherwise `undefined`. */
+export function usableMcpServerInfoName(name: string | undefined): string | undefined {
+  const trimmed = name?.trim();
+  if (!trimmed || isGenericMcpServerInfoName(trimmed)) return undefined;
+  return trimmed;
+}
+
 const GENERIC_PACKAGE_SEGMENTS = new Set([
   "index",
   "main",
@@ -429,6 +460,7 @@ function humanizeSlug(raw: string): string {
     .split(/[-_./\s]+/)
     .filter(Boolean)
     .map((word) => {
+      if (word.toLowerCase() === "1password") return "1Password";
       if (word.toLowerCase() === "github") return "GitHub";
       if (word.toLowerCase() === "gitlab") return "GitLab";
       if (word.toLowerCase() === "openai") return "OpenAI";

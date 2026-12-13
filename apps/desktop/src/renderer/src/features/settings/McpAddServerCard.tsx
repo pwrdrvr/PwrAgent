@@ -14,7 +14,9 @@ import type { GithubSetupPrefill } from "./GithubConnectionForm";
 import { isMcpIpcUrl, parseMcpIpcUrl } from "@pwragent/shared/mcp-ipc-url";
 import {
   parseMcpPaste,
+  suggestMcpConnectionNameFromCommand,
   suggestMcpConnectionNameFromUrl,
+  usableMcpServerInfoName,
   type McpPasteSourceFormat,
   type ParsedMcpConnectionDraft,
 } from "@pwragent/shared/mcp-paste-parser";
@@ -195,8 +197,22 @@ export function deriveRemoteConnectionName(
   serverUrl: string,
   serverName?: string,
 ): string {
-  const base = serverName?.trim() || suggestMcpConnectionNameFromUrl(serverUrl);
+  const base = usableMcpServerInfoName(serverName) || suggestMcpConnectionNameFromUrl(serverUrl);
   return suggestDistinctConnectionName(base, connectionsAtAddress(connections, serverUrl));
+}
+
+/** Auto-derived name for a local command when the operator has not typed one. */
+export function deriveLocalConnectionName(
+  command: string,
+  args: readonly string[],
+  serverName?: string,
+  existingSuggestedName?: string,
+): string {
+  const usable = usableMcpServerInfoName(serverName);
+  if (usable) return usable;
+  const existing = existingSuggestedName?.trim();
+  if (existing) return existing;
+  return suggestMcpConnectionNameFromCommand(command, args);
 }
 
 /**
@@ -889,10 +905,19 @@ export function McpAddServerCard(props: {
     setPending("test");
     setError(undefined);
     try {
-      const result = await api({ stdio: localCommandLaunchInput(localDraft) });
+      const launch = localCommandLaunchInput(localDraft);
+      const result = await api({ stdio: launch });
       if (submitSeq !== submitSeqRef.current) return undefined;
       setLocalTest(result);
-      if (result.ok && !nameTouched && result.serverName) setName(result.serverName);
+      if (result.ok && !nameTouched) {
+        const derived = deriveLocalConnectionName(
+          launch.command,
+          launch.args,
+          result.serverName,
+          name,
+        );
+        if (derived) setName(derived);
+      }
       return result;
     } catch (caught) {
       if (submitSeq !== submitSeqRef.current) return undefined;
@@ -940,7 +965,14 @@ export function McpAddServerCard(props: {
     const submitSeq = ++submitSeqRef.current;
     const tested = localTest?.ok ? localTest : await testLocal(submitSeq);
     if (submitSeq !== submitSeqRef.current || !tested?.ok) return;
-    await createLocal(tested.serverName, submitSeq);
+    const launch = localCommandLaunchInput(localDraft);
+    const derived = deriveLocalConnectionName(
+      launch.command,
+      launch.args,
+      tested.serverName,
+      name,
+    );
+    await createLocal(derived, submitSeq);
   };
 
   const submitBatch = async () => {

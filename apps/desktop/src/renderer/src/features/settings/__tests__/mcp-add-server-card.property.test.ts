@@ -9,6 +9,7 @@ import { parseMcpIpcUrl } from "@pwragent/shared/mcp-ipc-url";
 import {
   connectionsAtAddress,
   createProbeWaiterQueue,
+  deriveLocalConnectionName,
   deriveRemoteConnectionName,
   indexRemoteConnectionsByAddress,
   mcpAddressKey,
@@ -149,6 +150,19 @@ describe("McpAddServerCard pure invariants", () => {
         },
       ),
     );
+  });
+
+  it("ignores generic SDK placeholder serverInfo names (like rmcp) when deriving local or remote names", () => {
+    const genericArb = fc.constantFrom("rmcp", "RMCP", "fastmcp", "mcp", "mcp-server", "mcp_server", "server", "default");
+    fc.assert(
+      fc.property(genericArb, (genericName) => {
+        expect(deriveLocalConnectionName("/usr/local/bin/1password-mcp", [], genericName)).toBe("1Password");
+        expect(deriveLocalConnectionName("/usr/local/bin/1password-mcp", [], genericName, "1Password")).toBe("1Password");
+        expect(deriveRemoteConnectionName([], "https://mcp.example.com/mcp", genericName)).toBe("Example");
+      }),
+      { numRuns: 20 },
+    );
+    expect(deriveLocalConnectionName("/usr/local/bin/1password-mcp", [], "Project files", "1Password")).toBe("Project files");
   });
 
   it("never auto-converts a single bare non-path token from stdio_command, while converting structured commands", () => {

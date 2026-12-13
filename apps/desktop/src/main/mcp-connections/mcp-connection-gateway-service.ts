@@ -61,6 +61,7 @@ import {
 import {
   extractServerInfoIconSrc,
   McpServerIconCache,
+  stdioIconCacheKey,
 } from "./mcp-server-icons";
 import {
   ConnectionRpcClient,
@@ -2590,6 +2591,12 @@ export class McpConnectionGatewayService {
       await this.closeConnectionSessions(existing.id);
       this.discoveryHealth.delete(existing.id);
     }
+    if (launchChanged) {
+      const previousIconKey = mcpConnectionIconCacheKey(existing);
+      if (previousIconKey && !this.hasOtherConnectionAtIconKey(previousIconKey, connection.id)) {
+        this.serverIcons.forget(previousIconKey);
+      }
+    }
     return await this.connectionStatus(connection);
   }
 
@@ -2655,8 +2662,7 @@ export class McpConnectionGatewayService {
     }
     const filter = request.connectionIds ? new Set(request.connectionIds) : undefined;
     const targets = this.registry.list().filter((connection) =>
-      connection.kind === "remote"
-      && !isMcpIpcUrl(connection.serverUrl)
+      mcpConnectionIconCacheKey(connection) !== undefined
       && (!filter || filter.has(connection.id)));
 
     const icons: Record<string, string> = {};
@@ -2667,8 +2673,18 @@ export class McpConnectionGatewayService {
     const worker = async (): Promise<void> => {
       while (cursor < targets.length) {
         const connection = targets[cursor++]!;
-        const before = this.serverIcons.peek(connection.serverUrl);
-        const icon = await this.serverIcons.resolveFavicon(connection.serverUrl);
+        const iconKey = mcpConnectionIconCacheKey(connection);
+        if (!iconKey) continue;
+        const before = this.serverIcons.peek(iconKey);
+        const icon = connection.kind === "stdio"
+          ? await this.serverIcons.resolveLocalCommandIcon(
+              iconKey,
+              connection.stdio!.command,
+              connection.stdio!.args,
+            )
+          : isMcpIpcUrl(connection.serverUrl)
+            ? await this.serverIcons.resolveLocalIpcIcon(connection.serverUrl)
+            : await this.serverIcons.resolveFavicon(connection.serverUrl);
         if (icon) {
           icons[connection.id] = icon;
           if (icon !== before) {
@@ -3159,10 +3175,19 @@ export class McpConnectionGatewayService {
       // tried again, rather than leaving a token with no row to reach it.
       await this.stdioSecrets.delete(connectionId);
       const removed = this.registry.remove(connectionId);
+      const stdioIconKey = mcpConnectionIconCacheKey(connection);
+      if (stdioIconKey && !this.hasOtherConnectionAtIconKey(stdioIconKey, connectionId)) {
+        this.serverIcons.forget(stdioIconKey);
+      }
       this.announceChanged([connectionId]);
       return removed;
     }
-    if (isMcpIpcUrl(connection.serverUrl)) await this.credentialVault.delete(connection.id);
+    if (isMcpIpcUrl(connection.serverUrl)) {
+      await this.credentialVault.delete(connection.id);
+      if (!this.hasOtherConnectionAtIconKey(connection.serverUrl, connectionId)) {
+        this.serverIcons.forget(connection.serverUrl);
+      }
+    }
     if (connection.authMode === "oauth") {
       await (await this.ensureCoordinatorFor(connection, { allowMissingClientSecret: true })).disconnect();
     }
@@ -3187,6 +3212,12 @@ export class McpConnectionGatewayService {
       entry.id !== excludeConnectionId
       && entry.kind === "remote"
       && entry.serverUrl === serverUrl);
+  }
+
+  private hasOtherConnectionAtIconKey(iconKey: string, excludeConnectionId: string): boolean {
+    return this.registry.list().some((entry) =>
+      entry.id !== excludeConnectionId
+      && mcpConnectionIconCacheKey(entry) === iconKey);
   }
 
   async registerBridge(
@@ -4084,8 +4115,10 @@ export class McpConnectionGatewayService {
     sandboxerStatusMaxAgeMs?: number,
   ): Promise<McpConnectionStatus> {
     if (isMcpIpcUrl(connection.serverUrl)) {
+      const iconDataUrl = this.serverIcons.peek(connection.serverUrl);
       return {
         ...connection, configured: true, state: "ready",
+        ...(iconDataUrl ? { iconDataUrl } : {}),
         discovery: this.discoveryHealth.get(connection.id) ?? { state: "untested" },
       };
     }
@@ -4307,11 +4340,14 @@ export class McpConnectionGatewayService {
       }
     }
     const running = this.stdioProcessCounts.get(connection.id) ?? 0;
+    const iconKey = mcpConnectionIconCacheKey(connection);
+    const iconDataUrl = iconKey ? this.serverIcons.peek(iconKey) : undefined;
     return {
       ...connection,
       configured: detail === undefined,
       state: "ready",
       ...(detail ? { detail } : {}),
+      ...(iconDataUrl ? { iconDataUrl } : {}),
       ...(running > 0 ? { localProcesses: running } : {}),
       discovery: this.discoveryHealth.get(connection.id) ?? { state: "untested" },
     };
@@ -4741,7 +4777,7 @@ export class McpConnectionGatewayService {
       if (observed.initialization) {
         this.initializations.set(client, observed.initialization);
         const advertisedIcon = extractServerInfoIconSrc(observed.initialization.serverInfo);
-        if (advertisedIcon && connection.kind === "remote" && !isMcpIpcUrl(connection.serverUrl)) {
+        if (advertisedIcon && connection.kind === "remote") {
           const previousIcon = this.serverIcons.peek(connection.serverUrl);
           void this.serverIcons.rememberAdvertisedIcon(connection.serverUrl, advertisedIcon).then((resolved) => {
             if (resolved && resolved !== previousIcon) {
@@ -4828,7 +4864,19 @@ export class McpConnectionGatewayService {
       await client.connect(observed, {
         timeout: options.discovery.remaining(), signal: options.discovery.signal,
       });
-      if (observed.initialization) this.initializations.set(client, observed.initialization);
+      if (observed.initialization) {
+        this.initializations.set(client, observed.initialization);
+        const advertisedIcon = extractServerInfoIconSrc(observed.initialization.serverInfo);
+        const iconKey = mcpConnectionIconCacheKey(connection);
+        if (advertisedIcon && iconKey) {
+          const previousIcon = this.serverIcons.peek(iconKey);
+          void this.serverIcons.rememberAdvertisedIcon(iconKey, advertisedIcon).then((resolved) => {
+            if (resolved && resolved !== previousIcon) {
+              this.announceChanged([connection.id]);
+            }
+          }).catch(() => undefined);
+        }
+      }
       options.discovery.remaining();
       return { client, transport };
     } catch (error) {
@@ -6915,6 +6963,14 @@ function requiredUrlElicitationIds(error: McpError): string[] {
 function grantRootsKey(grant: BridgeGrant): string | undefined {
   const scope = threadRootsScope(grant.threadId, grant.backend);
   return scope ? buildThreadIdentityKey(scope.backend, scope.threadId) : undefined;
+}
+
+function mcpConnectionIconCacheKey(connection: McpConnectionRecord): string | undefined {
+  if (connection.kind === "remote") return connection.serverUrl;
+  if (connection.kind === "stdio" && connection.stdio?.command) {
+    return stdioIconCacheKey(connection.stdio.command, connection.stdio.args);
+  }
+  return undefined;
 }
 
 function sameSecretValues(

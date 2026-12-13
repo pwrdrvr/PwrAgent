@@ -55,7 +55,15 @@ export function createDesktopOwnerHostServices(): OwnerHostServices {
       showItemInFolder: (path) => shell.showItemInFolder(path),
       trashItem: (path) => shell.trashItem(path),
     },
-    images: { createFromBuffer: async (buffer) => nativeImage.createFromBuffer(buffer) },
+    images: {
+      createFromBuffer: async (buffer) => nativeImage.createFromBuffer(buffer),
+      ...(process.platform === "win32"
+        ? {
+            readWindowsFileIcon: async (filePath: string) =>
+              await app.getFileIcon(filePath, { size: "normal" }).catch(() => undefined),
+          }
+        : {}),
+    },
     renderer: { subscribers: subscribersForChannel, agentEvent: (...args) => broadcastAgentEvent(...args), environmentSetupProgress: (event) => broadcastCodexEnvironmentSetupProgress(event), inboundPreview: (message) => broadcastInboundPreview(message), managedRuntimeProgress: (event) => broadcastManagedRuntimeProgress(event) },
     appearance: { broadcast: broadcastAppearanceChange, syncDock: syncThemedDockIcon },
     threads: { showThread: requestShowThread, openMaintenance: requestOpenThreadMaintenance, openThread: createOpenThreadInUi({ localInstanceId: async () => (await getDesktopFederationRuntime().health()).instanceId }) },
