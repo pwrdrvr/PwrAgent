@@ -136,11 +136,12 @@ for (const { name, windowHeight, scenario, focus, maximize } of cases) {
   });
 }
 
-test("the floor holds as the draft grows line by line while typing", async ({ page }) => {
+test("the floor holds as the draft grows line by line while typing and never shrinks the box", async ({ page }) => {
   const pageErrors = await openFixture(page);
-  await mount(page, 810, { terminalHeight: 300, draftLines: 1, attachments: 3, fit: true });
+  await mount(page, 810, { terminalHeight: 260, draftLines: 1, attachments: 0, fit: true });
   await page.evaluate(() => window.columnFit.focus("composer"));
-  for (const lines of [2, 4, 6, 8, 10, 12, 8, 4, 1]) {
+  let previousEditorHeight = 0;
+  for (const lines of [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 15]) {
     await page.evaluate((value) => window.columnFit.setDraftLines(value), lines);
     const layout = await page.evaluate(() => window.columnFit.measure());
     if (layout.fit !== ORDER.composer || (layout.terminal?.height ?? 0) > 141) {
@@ -148,9 +149,52 @@ test("the floor holds as the draft grows line by line while typing", async ({ pa
         .toBeGreaterThanOrEqual(layout.floor - 1);
     }
     expect(layout.composerClipped, `the composer shows all of its box at ${lines} lines`).toBeLessThanOrEqual(1);
+    expect(layout.editorHeight, `editor height must never shrink at ${lines} lines (was ${previousEditorHeight})`)
+      .toBeGreaterThanOrEqual(previousEditorHeight - 1);
+    previousEditorHeight = layout.editorHeight;
   }
+  await page.evaluate(() => window.columnFit.setDraftLines(1));
   const settled = await page.evaluate(() => window.columnFit.measure());
-  expect(settled.fit, "back to one line, the tray and draft come back").not.toContain("draft");
+  expect(settled.fit, "back to one line, the draft cap comes back off").not.toContain("draft");
+  expect(pageErrors).toEqual([]);
+});
+
+test("typing more lines or clicking into a scrolled capped draft preserves scrollTop with zero column writes or peek commits", async ({ page }) => {
+  const pageErrors = await openFixture(page);
+  await mount(page, 810, { terminalHeight: 300, draftLines: 14, attachments: 0, fit: true });
+  await page.evaluate(() => window.columnFit.focus("composer"));
+  const initial = await page.evaluate(() => window.columnFit.measure());
+  expect(initial.fit).toContain("draft");
+  expect(initial.draftMaxScrollTop).toBeGreaterThan(40);
+
+  // Scroll to the bottom of the capped draft.
+  await page.evaluate((top) => window.columnFit.setDraftScrollTop(top), initial.draftMaxScrollTop);
+  const scrolled = await page.evaluate(() => window.columnFit.measure());
+  expect(scrolled.draftScrollTop).toBeGreaterThan(40);
+
+  // Focus away (to transcript, not terminal so no peek) and click into the
+  // bottom visible line of the scrolled composer.
+  await page.evaluate(() => window.columnFit.takeCounters());
+  await page.evaluate(() => window.columnFit.focus("other"));
+  await page.locator(".composer-tiptap-input__editor p").last().click();
+  const afterRefocus = await page.evaluate(() => window.columnFit.measure());
+  const refocusWork = await page.evaluate(() => window.columnFit.takeCounters());
+  expect(afterRefocus.draftScrollTop, "clicking into the bottom of a scrolled capped draft must not jump to top")
+    .toBeCloseTo(scrolled.draftScrollTop, 0);
+  expect(refocusWork.columnWrites, "settled refocus performs zero column writes").toBe(0);
+
+  // Add 10 more lines while scrolled at the bottom (simulating Shift+Enter newlines).
+  await page.evaluate(() => window.columnFit.takeCounters());
+  for (let lines = 15; lines <= 24; lines += 1) {
+    await page.evaluate((value) => window.columnFit.setDraftLines(value), lines);
+  }
+  const afterTyping = await page.evaluate(() => window.columnFit.measure());
+  const typingWork = await page.evaluate(() => window.columnFit.takeCounters());
+  expect(afterTyping.draftScrollTop, "adding newlines in a capped draft must not reset scrollTop to top")
+    .toBeCloseTo(scrolled.draftScrollTop, 0);
+  expect(typingWork.columnWrites, "overflowing newlines trigger zero column writes").toBe(0);
+  expect(typingWork.commits.peek ?? 0, "overflowing newlines trigger zero ComposerPeekBar renders").toBe(0);
+  await expectIdle(page, "after typing in capped draft");
   expect(pageErrors).toEqual([]);
 });
 

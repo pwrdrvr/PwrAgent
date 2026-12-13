@@ -71289,7 +71289,11 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 }
 
 .thread-view__primary[data-column-fit~="draft"] .composer-tiptap-input {
-  max-height: min(280px, 34vh, calc(round(down, var(--editor-text-size) * 1.6, 1px) * 5 + 26px));
+  max-height: min(
+    280px,
+    34vh,
+    var(--composer-draft-fit-max, calc(round(down, var(--editor-text-size) * 1.6, 1px) * 5 + 26px))
+  );
 }
 
 .thread-view__primary[data-column-fit~="terminal"] .thread-terminal-panel {

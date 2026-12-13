@@ -190,6 +190,10 @@ const columnFit = {
     return taken;
   },
   setDraftLines: (lines: number) => flushSync(() => setDraftLines(lines)),
+  setDraftScrollTop(value: number) {
+    const draft = document.querySelector<HTMLElement>(".composer-tiptap-input");
+    if (draft) draft.scrollTop = value;
+  },
   write: (sessionId: string, data: string) => bridge.write(sessionId, data),
   toggleMaximized: () => flushSync(() => toggleMaximized()),
   focus(target: "composer" | "terminal" | "other") {
@@ -230,6 +234,9 @@ const columnFit = {
       composerBottom: composer.getBoundingClientRect().bottom,
       composerClipped: composer.scrollHeight - composer.clientHeight,
       editorHeight: editor.getBoundingClientRect().height,
+      draftScrollTop: editor.scrollTop,
+      draftMaxScrollTop: Math.max(0, editor.scrollHeight - editor.clientHeight),
+      draftCap: column.style.getPropertyValue("--composer-draft-fit-max"),
       trayHeight: rect(".composer__attachments")?.height ?? 0,
       terminal,
       // The pill stays mounted; what counts is whether it shows.
