@@ -111,6 +111,7 @@ function stubClaudeRegistry(): {
     }),
     overlayStore: createOverlayStoreMock(),
     threadTitleGenerationService: null,
+    runningTurnShutdownStopTimeoutMs: 5,
   });
   registries.push(registry);
   vi.spyOn(registry, "listBackends").mockResolvedValue({
@@ -866,6 +867,7 @@ describe("queued-steer and compaction dispatch races", () => {
       text: "Follow up while compacting",
       content: [{ type: "text", text: "Follow up while compacting" }],
       interjectionId: "steer-followup",
+      rejectIfCompacting: true,
     })).rejects.toThrow("The Antigravity turn is compacting and cannot accept steering");
     expect(promptCalls).toBe(2);
     expect(client.isSessionCompacting(SESSION_ID)).toBe(true);
@@ -964,4 +966,615 @@ describe("queued-steer and compaction dispatch races", () => {
     await waitForCondition(() => steeredPrompts.length === 1);
     expect(steeredPrompts).toEqual(["Steer into normal turn"]);
   });
+
+  it("refuses queued Grok steering in AcpAgentClient while a /compact prompt is active", async () => {
+    const session = sessionFixture(GROK, {
+      agentSessionId: "grok-proto-1",
+      availableCommands: [{ name: "compact", backend: GROK, scope: "session", source: "provider" }],
+    });
+    const store = createAcpSessionStoreMock([session]);
+
+    const compactPrompt = createDeferred<{ stopReason: string }>();
+    let interjectCalls = 0;
+    const transport = new FakeAcpAgentTransport({
+      initialize: {
+        protocolVersion: 1,
+        agentInfo: { name: "grok", version: "0.1.0" },
+        agentCapabilities: { loadSession: true },
+      },
+    });
+    const baseRequest = transport.request.bind(transport);
+    transport.request = async (method, params, timeoutMs) => {
+      if (method === "session/prompt") {
+        return await compactPrompt.promise;
+      }
+      if (method === "_x.ai/interject") {
+        interjectCalls += 1;
+        return { status: "queued" };
+      }
+      return await baseRequest(method, params, timeoutMs);
+    };
+
+    const client = new AcpAgentClient({
+      backendId: GROK,
+      transport,
+      store,
+      supportsTurnSteering: true,
+    });
+    clients.push(client);
+    await client.initialize();
+
+    await client.startPrompt({
+      sessionId: SESSION_ID,
+      turnId: "grok-compact-1",
+      prompt: "/compact",
+    });
+    expect(client.isSessionCompacting(SESSION_ID)).toBe(true);
+
+    await expect(client.steerSession({
+      sessionId: SESSION_ID,
+      expectedTurnId: "grok-compact-1",
+      text: "Follow up during Grok compaction",
+      content: [{ type: "text", text: "Follow up during Grok compaction" }],
+      interjectionId: "grok-steer-1",
+      rejectIfCompacting: true,
+    })).rejects.toThrow("The Grok turn is compacting and cannot accept steering");
+    expect(interjectCalls).toBe(0);
+
+    compactPrompt.resolve({ stopReason: "end_turn" });
+    await waitForCondition(() => store.getSession(GROK, SESSION_ID)?.status === "idle");
+    expect(client.isSessionCompacting(SESSION_ID)).toBe(false);
+  });
+
+  it("does not leak activeClaudeCompactionTurns when a Claude /compact turn finishes before startTurn resolves or on close", async () => {
+    const { registry, claudeBackend } = stubClaudeRegistry();
+    const compactionMap = (
+      registry as unknown as { activeClaudeCompactionTurns: Map<string, string> }
+    ).activeClaudeCompactionTurns;
+
+    // Fast-completing turns across n = 10, 20, 40 threads: turn/completed arrives
+    // before claudeBackend.startTurn resolves.
+    for (const n of [10, 20, 40]) {
+      for (let i = 0; i < n; i += 1) {
+        const threadId = `claude-fast-${n}-${i}`;
+        const turnId = `claude-compact-turn-${n}-${i}`;
+        claudeBackend.startTurn = vi.fn(async () => {
+          void registry.publishLocalEvent({
+            backend: "claude",
+            notification: {
+              method: "turn/started",
+              params: { threadId, turn: { id: turnId } },
+            },
+          });
+          void registry.publishLocalEvent({
+            backend: "claude",
+            notification: {
+              method: "turn/completed",
+              params: { threadId, turnId, turn: { id: turnId, status: "completed", output: [] } },
+            },
+          });
+          await flushAsync();
+          return { backend: "claude" as const, threadId, turnId };
+        });
+
+        await registry.startTurn({
+          backend: "claude",
+          threadId,
+          input: [{ type: "text", text: "/compact" }],
+        });
+      }
+      expect(compactionMap.size).toBe(0);
+    }
+
+    // Active compaction turn still running when registry closes must also clear.
+    claudeBackend.startTurn = vi.fn(async ({ threadId }) => {
+      const turnId = `claude-live-compact-${threadId}`;
+      void registry.publishLocalEvent({
+        backend: "claude",
+        notification: {
+          method: "turn/started",
+          params: { threadId, turn: { id: turnId } },
+        },
+      });
+      return { backend: "claude" as const, threadId, turnId };
+    });
+    await registry.startTurn({
+      backend: "claude",
+      threadId: "claude-close-check",
+      input: [{ type: "text", text: "/compact" }],
+    });
+    expect(compactionMap.size).toBe(1);
+    await registry.close();
+    expect(compactionMap.size).toBe(0);
+  });
+
+  it("short-circuits listBackends and steerSession while compacting at n = 10, 20, 40 queued wakes and retries", async () => {
+    for (const n of [10, 20, 40]) {
+      const { registry, claudeBackend } = stubClaudeRegistry();
+      const listBackendsSpy = vi.spyOn(registry, "listBackends");
+      const steerSpy = vi.spyOn(claudeBackend, "steerTurn");
+      const threadId = `claude-scale-${n}`;
+      const turnId = `claude-compact-${n}`;
+      claudeBackend.startTurn = vi.fn(async () => {
+        void registry.publishLocalEvent({
+          backend: "claude",
+          notification: {
+            method: "turn/started",
+            params: { threadId, turn: { id: turnId } },
+          },
+        });
+        return { backend: "claude" as const, threadId, turnId };
+      });
+      await registry.startTurn({
+        backend: "claude",
+        threadId,
+        input: [{ type: "text", text: "/compact" }],
+      });
+      listBackendsSpy.mockClear();
+      steerSpy.mockClear();
+
+      for (let i = 0; i < n; i += 1) {
+        await registry.submitTurnIfIdle({
+          backend: "claude",
+          threadId,
+          input: [{ type: "text", text: `Wake ${i}` }],
+          origin: "automation",
+          joinRunningTurn: true,
+          messageOrigin: { kind: "pwragent", dependencyId: `dep-${i}` },
+        });
+      }
+      await flushAsync();
+      expect(listBackendsSpy).toHaveBeenCalledTimes(0);
+      expect(steerSpy).toHaveBeenCalledTimes(0);
+
+      // Held queued-steer retry while compacting must also short-circuit before listBackends.
+      const queue = registryTurnQueue(registry);
+      const held = await queue.submitHeld(
+        {
+          backend: "claude",
+          threadId,
+          input: [{ type: "text", text: "Previously held wake" }],
+          origin: "automation",
+          delivery: "queued-steer",
+        },
+        "Prior hard failure",
+      );
+      for (let i = 0; i < Math.min(n, 10); i += 1) {
+        const result = await registry.releaseQueuedTurnWithDisposition(held.entry.id);
+        expect(result).toEqual({ queueEntryId: held.entry.id, disposition: "busy" });
+      }
+      expect(listBackendsSpy).toHaveBeenCalledTimes(0);
+      expect(steerSpy).toHaveBeenCalledTimes(0);
+
+      await registry.publishLocalEvent({
+        backend: "claude",
+        notification: {
+          method: "turn/completed",
+          params: { threadId, turnId, turn: { id: turnId, status: "completed", output: [] } },
+        },
+      });
+      await registry.close();
+      registries.pop();
+    }
+  });
+
+  it("matches the naive join/trim oracle for isClaudeCompactTurnInput across arbitrary multi-part inputs", () => {
+    const naiveOracle = (input: ReadonlyArray<{ type: "text"; text: string } | { type: "image"; url: string }>): boolean => {
+      if (input.length === 0 || !input.every((item) => item.type === "text")) return false;
+      const text = input.map((item) => item.text).join("\n").trim();
+      return /^\/compact(?:\s|$)/i.test(text);
+    };
+
+    const textToken = fc.oneof(
+      fc.constant(""),
+      fc.constant("   "),
+      fc.constant("\n\t "),
+      fc.constant("/compact"),
+      fc.constant("/COMPACT"),
+      fc.constant("  /compact"),
+      fc.constant("/compact focus"),
+      fc.constant("/comp"),
+      fc.constant("act"),
+      fc.constant("/compactness"),
+      fc.string({ maxLength: 24 }),
+    );
+    const inputArb = fc.array(
+      fc.oneof(
+        textToken.map((text) => ({ type: "text" as const, text })),
+        fc.constant({ type: "image" as const, url: "pwragent-image:test" }),
+      ),
+      { maxLength: 6 },
+    );
+
+    fc.assert(
+      fc.property(inputArb, (input) => {
+        expect(isClaudeCompactTurnInput(input)).toBe(naiveOracle(input));
+      }),
+      { numRuns: 50 },
+    );
+  });
+
+  it("model-based stateful hunt: never steers into active compaction, never holds on retryable steer races, and drains all queued wakes", async () => {
+    type Action =
+      | { kind: "start-normal" }
+      | { kind: "start-compact"; fastComplete: boolean }
+      | { kind: "enter-steered-compact" }
+      | {
+          kind: "submit-queued-steer";
+          outcome:
+            | "succeed"
+            | "turn-finished"
+            | "turn-cancelled"
+            | "in-flight"
+            | "compacting"
+            | "too-many"
+            | "cancelling"
+            | "hard-error";
+        }
+      | { kind: "submit-queued-normal" }
+      | { kind: "complete-active"; terminal: "completed" | "cancelled" }
+      | { kind: "duplicate-stale-terminal" }
+      | { kind: "release-held" };
+
+    const actionArb: fc.Arbitrary<Action> = fc.oneof(
+      fc.constant<Action>({ kind: "start-normal" }),
+      fc.boolean().map<Action>((fastComplete) => ({ kind: "start-compact", fastComplete })),
+      fc.constant<Action>({ kind: "enter-steered-compact" }),
+      fc.constantFrom<Extract<Action, { kind: "submit-queued-steer" }>["outcome"]>(
+        "succeed",
+        "turn-finished",
+        "turn-cancelled",
+        "in-flight",
+        "compacting",
+        "too-many",
+        "cancelling",
+        "hard-error",
+      ).map<Action>((outcome) => ({ kind: "submit-queued-steer", outcome })),
+      fc.constant<Action>({ kind: "submit-queued-normal" }),
+      fc.constantFrom<"completed" | "cancelled">("completed", "cancelled").map<Action>((terminal) => ({
+        kind: "complete-active",
+        terminal,
+      })),
+      fc.constant<Action>({ kind: "duplicate-stale-terminal" }),
+      fc.constant<Action>({ kind: "release-held" }),
+    );
+
+    const scenarioArb = fc.record({
+      backend: fc.constantFrom<"acp:antigravity" | "claude">("acp:antigravity", "claude"),
+      actions: fc.array(actionArb, { minLength: 4, maxLength: 14 }),
+    });
+
+    await fc.assert(
+      fc.asyncProperty(scenarioArb, async ({ backend, actions }) => {
+        let turnSeq = 0;
+        let wakeSeq = 0;
+        let activeTurnId: string | undefined;
+        let activeCompacting = false;
+        let lastCompletedTurnId: string | undefined;
+        let injectedHardError = false;
+        let steeredWhileCompacting = 0;
+        let nextSteerBehavior: Extract<Action, { kind: "submit-queued-steer" }>["outcome"] = "succeed";
+        const deliveredTexts: string[] = [];
+        const submittedTexts: string[] = [];
+        const threadId = SESSION_ID;
+
+        const throwForOutcome = (outcome: typeof nextSteerBehavior): never => {
+          switch (outcome) {
+            case "turn-finished":
+              throw new Error("The Antigravity turn finished before steering was accepted");
+            case "turn-cancelled":
+              throw new Error("The active Antigravity turn was cancelled before steering was accepted");
+            case "in-flight":
+              throw new Error("Another Antigravity steering request is already in flight");
+            case "compacting":
+              throw new Error("The Antigravity turn is compacting and cannot accept steering");
+            case "too-many":
+              throw new Error("Claude has too many pending steer messages. Queue this message instead.");
+            case "cancelling":
+              throw new Error("The running prompt is being cancelled");
+            case "hard-error":
+              injectedHardError = true;
+              throw new Error("Thread workspace is unavailable: /tmp/missing");
+            default:
+              throw new Error(`Unexpected outcome ${outcome}`);
+          }
+        };
+
+        let registry: DesktopBackendRegistry;
+        let finishTurnAtBackend: (terminal: "completed" | "cancelled") => Promise<void>;
+        let claudeBackendStub: ClaudeBackendStub | undefined;
+        let sessions: AcpSessionMetadata[] | undefined;
+
+        if (backend === "acp:antigravity") {
+          sessions = [sessionFixture("acp:antigravity", { availableCommands: COMPACT_COMMANDS })];
+          const fixture = createKimiAcpRegistry({
+            acpBackendId: "acp:antigravity",
+            installedAgent: steerableAcpAgent("acp:antigravity"),
+            sessionId: threadId,
+            sessions,
+            supportsTurnSteering: true,
+            startPrompt: vi.fn((params: { turnId?: string; prompt?: string | Array<{ type: string; text?: string }> }) => {
+              const turnId = params.turnId ?? `ag-turn-${++turnSeq}`;
+              sessions![0]!.status = "active";
+              activeTurnId = turnId;
+              const promptText = typeof params.prompt === "string"
+                ? params.prompt
+                : (params.prompt?.map((p) => p.text ?? "").join("\n") ?? "");
+              activeCompacting = promptText.trim().startsWith("/compact");
+              if (!activeCompacting) deliveredTexts.push(promptText);
+              return { sessionId: threadId, turnId };
+            }),
+            steerSession: vi.fn(async (params: { text: string; expectedTurnId?: string }) => {
+              if (activeCompacting) steeredWhileCompacting += 1;
+              const behavior = nextSteerBehavior;
+              nextSteerBehavior = "succeed";
+              if (behavior !== "succeed") {
+                throwForOutcome(behavior);
+              }
+              deliveredTexts.push(params.text);
+              return { delivery: "currentTurn" as const };
+            }),
+          });
+          registry = fixture.registry;
+          registries.push(registry);
+          const acpClient = fixture.acpClient as unknown as {
+            isSessionCompacting?: (sessionId: string) => boolean;
+          };
+          acpClient.isSessionCompacting = (sid) => sid === threadId && activeCompacting;
+          finishTurnAtBackend = async (terminal) => {
+            if (!activeTurnId) return;
+            const endedTurnId = activeTurnId;
+            sessions![0]!.status = "idle";
+            activeTurnId = undefined;
+            activeCompacting = false;
+            lastCompletedTurnId = endedTurnId;
+            await registry.publishLocalEvent({
+              backend: ANTIGRAVITY,
+              notification: terminal === "completed"
+                ? {
+                    method: "turn/completed",
+                    params: { threadId, turnId: endedTurnId, turn: { id: endedTurnId, status: "completed", output: [] } },
+                  }
+                : {
+                    method: "turn/cancelled",
+                    params: { threadId, turnId: endedTurnId, turn: { id: endedTurnId, status: "cancelled" } },
+                  },
+            });
+            await flushAsync();
+          };
+        } else {
+          const stubbed = stubClaudeRegistry();
+          registry = stubbed.registry;
+          claudeBackendStub = stubbed.claudeBackend;
+          claudeBackendStub.isSessionCompacting = (tid) => tid === threadId && activeCompacting;
+          claudeBackendStub.startTurn = vi.fn(async (params: Parameters<ClaudeBackendStub["startTurn"]>[0]) => {
+            const turnId = `cl-turn-${++turnSeq}`;
+            const promptText = params.input.map((p) => p.text ?? "").join("\n");
+            const compact = params.isCompactCommand === true || isClaudeCompactTurnInput(params.input as never);
+            activeTurnId = turnId;
+            activeCompacting = compact;
+            if (!compact) deliveredTexts.push(promptText);
+            void registry.publishLocalEvent({
+              backend: "claude",
+              notification: {
+                method: "turn/started",
+                params: { threadId, turn: { id: turnId } },
+              },
+            });
+            return { backend: "claude" as const, threadId, turnId };
+          });
+          claudeBackendStub.steerTurn = vi.fn(async (params: unknown) => {
+            const typed = params as { input: Array<{ type: string; text?: string }>; expectedTurnId: string };
+            if (activeCompacting) steeredWhileCompacting += 1;
+            const behavior = nextSteerBehavior;
+            nextSteerBehavior = "succeed";
+            if (behavior !== "succeed") {
+              throwForOutcome(behavior);
+            }
+            deliveredTexts.push(typed.input.map((p) => p.text ?? "").join("\n"));
+            return { threadId, turnId: typed.expectedTurnId, messageId: `msg-${++wakeSeq}` };
+          });
+          finishTurnAtBackend = async (terminal) => {
+            if (!activeTurnId) return;
+            const endedTurnId = activeTurnId;
+            activeTurnId = undefined;
+            activeCompacting = false;
+            lastCompletedTurnId = endedTurnId;
+            await registry.publishLocalEvent({
+              backend: "claude",
+              notification: terminal === "completed"
+                ? {
+                    method: "turn/completed",
+                    params: { threadId, turnId: endedTurnId, turn: { id: endedTurnId, status: "completed", output: [] } },
+                  }
+                : {
+                    method: "turn/cancelled",
+                    params: { threadId, turnId: endedTurnId, turn: { id: endedTurnId, status: "cancelled" } },
+                  },
+            });
+            await flushAsync();
+          };
+        }
+
+        const queue = registryTurnQueue(registry);
+        const compactionMap = (
+          registry as unknown as { activeClaudeCompactionTurns: Map<string, string> }
+        ).activeClaudeCompactionTurns;
+
+        const assertInvariants = () => {
+          expect(steeredWhileCompacting).toBe(0);
+          const queued = queue.getQueuedEntries({ backend, threadId });
+          if (!injectedHardError) {
+            expect(queued.every((entry) => !entry.manualReleaseRequired)).toBe(true);
+          }
+          if (backend === "claude" && !activeCompacting) {
+            expect(compactionMap.size).toBe(0);
+          }
+        };
+
+        for (const action of actions) {
+          switch (action.kind) {
+            case "start-normal": {
+              if (!activeTurnId && queue.getQueuedEntries({ backend, threadId }).length === 0) {
+                await registry.startTurn({
+                  backend,
+                  threadId,
+                  input: [{ type: "text", text: `normal-${turnSeq + 1}` }],
+                });
+                await flushAsync();
+              }
+              break;
+            }
+            case "start-compact": {
+              if (!activeTurnId && queue.getQueuedEntries({ backend, threadId }).length === 0) {
+                if (backend === "claude" && action.fastComplete && claudeBackendStub) {
+                  const prevStart = claudeBackendStub.startTurn;
+                  claudeBackendStub.startTurn = vi.fn(async () => {
+                    const turnId = `cl-fast-compact-${++turnSeq}`;
+                    await registry.publishLocalEvent({
+                      backend: "claude",
+                      notification: {
+                        method: "turn/started",
+                        params: { threadId, turn: { id: turnId } },
+                      },
+                    });
+                    await registry.publishLocalEvent({
+                      backend: "claude",
+                      notification: {
+                        method: "turn/completed",
+                        params: { threadId, turnId, turn: { id: turnId, status: "completed", output: [] } },
+                      },
+                    });
+                    lastCompletedTurnId = turnId;
+                    await flushAsync();
+                    return { backend: "claude" as const, threadId, turnId };
+                  });
+                  await registry.startTurn({
+                    backend: "claude",
+                    threadId,
+                    input: [{ type: "text", text: "/compact" }],
+                  });
+                  claudeBackendStub.startTurn = prevStart;
+                } else {
+                  await registry.startTurn({
+                    backend,
+                    threadId,
+                    input: [{ type: "text", text: "/compact" }],
+                  });
+                }
+                await flushAsync();
+              }
+              break;
+            }
+            case "enter-steered-compact": {
+              if (backend === ANTIGRAVITY && activeTurnId && !activeCompacting) {
+                activeCompacting = true;
+              }
+              break;
+            }
+            case "submit-queued-steer": {
+              const text = `wake-${++wakeSeq}`;
+              submittedTexts.push(text);
+              nextSteerBehavior = action.outcome;
+              await registry.submitTurnIfIdle({
+                backend,
+                threadId,
+                input: [{ type: "text", text }],
+                origin: "automation",
+                joinRunningTurn: true,
+                messageOrigin: { kind: "pwragent", dependencyId: `dep-${wakeSeq}` },
+              });
+              await waitForCondition(() => !queue.hasDispatchInFlight({ backend, threadId }));
+              await flushAsync();
+              break;
+            }
+            case "submit-queued-normal": {
+              const text = `queued-${++wakeSeq}`;
+              submittedTexts.push(text);
+              await queue.submit({
+                backend,
+                threadId,
+                input: [{ type: "text", text }],
+                origin: "manual",
+              });
+              await waitForCondition(() => !queue.hasDispatchInFlight({ backend, threadId }));
+              await flushAsync();
+              break;
+            }
+            case "complete-active": {
+              await finishTurnAtBackend(action.terminal);
+              await waitForCondition(() => !queue.hasDispatchInFlight({ backend, threadId }));
+              await flushAsync();
+              break;
+            }
+            case "duplicate-stale-terminal": {
+              if (lastCompletedTurnId) {
+                await registry.publishLocalEvent({
+                  backend,
+                  notification: {
+                    method: "turn/completed",
+                    params: {
+                      threadId,
+                      turnId: lastCompletedTurnId,
+                      turn: { id: lastCompletedTurnId, status: "completed", output: [] },
+                    },
+                  },
+                });
+                await flushAsync();
+              }
+              break;
+            }
+            case "release-held": {
+              const held = queue.getQueuedEntries({ backend, threadId }).find((e) => e.manualReleaseRequired);
+              if (held) {
+                nextSteerBehavior = "succeed";
+                const res = await registry.releaseQueuedTurnWithDisposition(held.id);
+                if (activeCompacting && held.delivery === "queued-steer") {
+                  expect(res.disposition).toBe("busy");
+                }
+                await waitForCondition(() => !queue.hasDispatchInFlight({ backend, threadId }));
+                await flushAsync();
+              }
+              break;
+            }
+          }
+          assertInvariants();
+        }
+
+        // Drain everything to idle and verify eventual liveness (no stuck entries).
+        nextSteerBehavior = "succeed";
+        for (let guard = 0; guard < 30; guard += 1) {
+          if (activeTurnId) {
+            await finishTurnAtBackend("completed");
+          }
+          const held = queue.getQueuedEntries({ backend, threadId }).find((e) => e.manualReleaseRequired);
+          if (held) {
+            await registry.releaseQueuedTurnWithDisposition(held.id);
+          }
+          await waitForCondition(() => !queue.hasDispatchInFlight({ backend, threadId }));
+          await flushAsync();
+          if (!activeTurnId && queue.getQueuedEntries({ backend, threadId }).length === 0) {
+            break;
+          }
+        }
+
+        expect(activeTurnId).toBeUndefined();
+        expect(queue.getQueuedEntries({ backend, threadId })).toEqual([]);
+        expect(steeredWhileCompacting).toBe(0);
+        if (backend === "claude") {
+          expect(compactionMap.size).toBe(0);
+        }
+        // Every submitted wake/queued text must appear in at least one delivered prompt
+        // (queued entries may be combined into a single prompt).
+        const allDelivered = deliveredTexts.join("\n");
+        for (const text of submittedTexts) {
+          expect(allDelivered).toContain(text);
+        }
+
+        await registry.close();
+        registries.pop();
+      }),
+      { numRuns: Number(process.env.MBT_RUNS ?? 5) },
+    );
+  }, process.env.MBT_RUNS ? 60_000 : 15_000);
 });

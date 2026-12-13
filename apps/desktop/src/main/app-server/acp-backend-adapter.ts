@@ -3022,6 +3022,7 @@ export class AcpBackendAdapter {
     content: AcpPromptContentBlock[];
     interjectionId: string;
     expectedTurnId?: string;
+    rejectIfCompacting?: boolean;
     parts?: AppServerThreadMessagePart[];
     prompt?: string;
     sessionId: string;
@@ -3058,6 +3059,7 @@ export class AcpBackendAdapter {
       sessionId: params.sessionId,
       text: params.text,
       ...(params.expectedTurnId ? { expectedTurnId: params.expectedTurnId } : {}),
+      ...(params.rejectIfCompacting ? { rejectIfCompacting: true } : {}),
       ...(params.prompt !== undefined ? { prompt: params.prompt } : {}),
       ...(params.parts?.length ? { parts: params.parts } : {}),
       content: params.content,

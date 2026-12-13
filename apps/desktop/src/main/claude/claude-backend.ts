@@ -670,9 +670,22 @@ export class ClaudeTurnActiveError extends Error {}
 
 /** Whether a Claude turn input invokes the native `/compact` slash command. */
 export function isClaudeCompactTurnInput(input: readonly AppServerTurnInputItem[]): boolean {
-  if (input.length === 0 || !input.every((item) => item.type === "text")) return false;
-  const text = input.map((item) => item.text).join("\n").trim();
-  return /^\/compact(?:\s|$)/i.test(text);
+  if (input.length === 0) return false;
+  let firstNonWhitespaceText: string | undefined;
+  let firstNonWhitespaceIndex = -1;
+  for (const item of input) {
+    if (item.type !== "text") return false;
+    if (firstNonWhitespaceIndex < 0) {
+      const index = item.text.search(/\S/);
+      if (index >= 0) {
+        firstNonWhitespaceText = item.text;
+        firstNonWhitespaceIndex = index;
+      }
+    }
+  }
+  if (firstNonWhitespaceText === undefined) return false;
+  const prefix = firstNonWhitespaceText.slice(firstNonWhitespaceIndex, firstNonWhitespaceIndex + 9);
+  return /^\/compact(?:\s|$)/i.test(prefix);
 }
 
 type ClaudeTurnParams = {
@@ -4781,6 +4794,7 @@ export class ClaudeBackend {
   async steerTurn(params: {
     threadId: string; expectedTurnId: string; input: AppServerTurnInputItem[]; delivery?: SteerTurnDelivery;
     messageOrigin?: AppServerThreadMessageOrigin;
+    rejectIfCompacting?: boolean;
   }): Promise<{
     threadId: string; turnId: string; messageId: string;
   }> {
@@ -4794,6 +4808,9 @@ export class ClaudeBackend {
         throw new Error("Claude has no active turn. Queue the message instead.");
       }
       if (turn.turnId !== params.expectedTurnId) throw new Error("Claude expected active turn id has changed.");
+      if (params.rejectIfCompacting && turn.isCompactCommand) {
+        throw new Error("The Claude turn is compacting and cannot accept steering");
+      }
       // Before the query launches, the input stream buffers the steer; the
       // prompt generator sends it right after the first prompt.
     };

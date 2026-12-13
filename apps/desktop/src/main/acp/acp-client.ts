@@ -2089,6 +2089,7 @@ export class AcpAgentClient {
   async steerSession(params: {
     sessionId: string;
     expectedTurnId?: string;
+    rejectIfCompacting?: boolean;
     text: string;
     prompt?: string;
     parts?: AppServerThreadMessagePart[];
@@ -2120,6 +2121,12 @@ export class AcpAgentClient {
       const target = this.activeTurns.get(params.sessionId);
       if (target?.grokTerminalDeferred || (params.expectedTurnId && params.expectedTurnId !== target?.turnId)) {
         throw new GrokTurnTargetChanged("steering was accepted", target?.grokTerminalDeferred ? undefined : target?.turnId);
+      }
+      if (params.rejectIfCompacting && target?.isCompactCommand) {
+        const session = this.options.store.getSession(this.options.backendId, params.sessionId);
+        if (!isAcpCompactPromptBlocks(params.content, session?.availableCommands)) {
+          throw new Error("The Grok turn is compacting and cannot accept steering");
+        }
       }
       if (target?.grokWakeEvents) {
         wakeTarget = target;
@@ -2241,6 +2248,7 @@ export class AcpAgentClient {
   private async steerAntigravitySession(params: {
     sessionId: string;
     expectedTurnId?: string;
+    rejectIfCompacting?: boolean;
     text: string;
     prompt?: string;
     parts?: AppServerThreadMessagePart[];
@@ -2264,7 +2272,7 @@ export class AcpAgentClient {
       params.content,
       session?.availableCommands,
     );
-    if (activeTurn.isCompactCommand && !isCompactCommand) {
+    if (params.rejectIfCompacting && activeTurn.isCompactCommand && !isCompactCommand) {
       throw new Error("The Antigravity turn is compacting and cannot accept steering");
     }
     const compactUsage: AcpCompactPromptUsage | undefined = isCompactCommand

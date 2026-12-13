@@ -1358,13 +1358,23 @@ describe("Claude SDK backend", () => {
     const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
     expect(f.backend.isSessionCompacting(threadId)).toBe(false);
 
-    await f.backend.startTurn({
+    const started = await f.backend.startTurn({
       threadId,
       input: [{ type: "text", text: "/compact keep release checklist" }],
     });
-    expect(f.backend.isSessionCompacting(threadId)).toBe(true);
-
-    compactDone.resolve();
+    try {
+      expect(f.backend.isSessionCompacting(threadId)).toBe(true);
+      await expect(f.backend.steerTurn({
+        threadId,
+        expectedTurnId: started.turnId,
+        input: [{ type: "text", text: "Follow up while compacting" }],
+        rejectIfCompacting: true,
+      })).rejects.toThrow(
+        "The Claude turn is compacting and cannot accept steering",
+      );
+    } finally {
+      compactDone.resolve();
+    }
     await f.waitForTurn();
     expect(f.backend.isSessionCompacting(threadId)).toBe(false);
   });
