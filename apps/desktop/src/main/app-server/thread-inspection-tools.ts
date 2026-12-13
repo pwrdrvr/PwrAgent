@@ -168,6 +168,7 @@ export interface ThreadInspectionToolsHost extends Pick<RegistryHostPorts,
   readonly agentNotificationToolHandler: RegistryHandlers["agentNotificationToolHandler"];
   /** A managed Research worker, which works to its run's deadline and no later. */
   isResearchWorker(thread: { backend: AppServerBackendKind; threadId: string }): boolean;
+  isReviewFixTurn?(context: { backend: AppServerBackendKind; threadId: string; turnId?: string }): boolean;
   readonly threadPrAutoDispatchHandler: RegistryHandlers["threadPrAutoDispatchHandler"];
   readonly threadTurnQueue: ThreadTurnQueue;
   readonly gitWorkingStateService: GitWorkingStateService;
@@ -601,11 +602,11 @@ export class ThreadInspectionTools {
       }
       // The thread is the caller's. Arguments cannot name another thread,
       // an actor or a role; the turn's stored origin supplies the contact.
-      return await host.agentFollowUpToolHandler(
-        request.args,
-        { backend: request.context.backend, threadId: request.context.threadId },
-        await host.readCausalMessagingContext(request.context),
-      );
+      const provenance = await host.readCausalMessagingContext(request.context);
+      const targetThread = { backend: request.context.backend, threadId: request.context.threadId };
+      return host.isReviewFixTurn?.(request.context)
+        ? await host.agentFollowUpToolHandler(request.args, targetThread, provenance, { reviewFix: true })
+        : await host.agentFollowUpToolHandler(request.args, targetThread, provenance);
     }
 
     if (request.operation === "notify_operator") {

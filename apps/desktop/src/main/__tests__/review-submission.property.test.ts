@@ -13,7 +13,10 @@ import type {
 import { buildPendingTurnId } from "@pwragent/shared/turn-placeholder";
 import { createDesktopBackendRegistry, registryModules } from "../app-server/backend-registry-wiring";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
-import { immutableReviewDiffHash } from "../app-server/agent-review-submission";
+import { immutableReviewDiffHash, isTargetCoveredByRecordedReviews } from "../app-server/agent-review-submission";
+import { buildAgentFollowUpToolHandler } from "../scheduled-actions/agent-follow-up-tool";
+import { ScheduledThreadActionService } from "../scheduled-actions/scheduled-thread-action-service";
+import { ScheduledThreadActionStore } from "../storage/scheduled-thread-action-store";
 import { autoFixReviewFindingsPrompt, fixReviewFindingsPrompt, isReviewFixPromptText } from "../../shared/review-fix-prompts";
 import * as gitExecutable from "../app-server/git-executable";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
@@ -349,13 +352,13 @@ describe("agent review submission", () => {
     const overlayStore = new SqliteOverlayStore(db);
     try {
       await withReviewOwner(async (owner) => {
-        const review = installReviewFinding(owner.registry, new ThreadReviewService(new SqliteThreadReviewStorage(db)));
         for (const value of [1, 2, 3]) {
           const automated = await owner.start("automation");
           expect(await owner.ask(automated, commit(value), `spend-${value}`)).toBe(true);
           await owner.complete(automated);
           await owner.complete(`review-${value}`);
         }
+        const review = installReviewFinding(owner.registry, new ThreadReviewService(new SqliteThreadReviewStorage(db)));
         const prior = overlayStore.readAgentReviewBudget(thread);
         const operator = await owner.start("desktop");
         if (queued) expect(await owner.ask(operator, commit(4), "review-before-repair")).toBe(true);
@@ -367,7 +370,7 @@ describe("agent review submission", () => {
         await owner.complete(wake);
         if (accepted) await owner.complete("review-4");
         expect(accepted).toBe(false);
-        expect(overlayStore.readAgentReviewBudget(thread)).toEqual(prior);
+        expect(overlayStore.readAgentReviewBudget(thread)).toEqual({ ...prior, lockedAfterRepair: true });
         expectSqliteWriteBudget({ scenario: "agent-review-operator-reclassified", writes: settlement.writes,
           note: "The owner settles the finding and restores the prior review budget together in one commit. At 100 reclassifications/day, about 1.65 MB/day total." });
       }, { overlayStore });
@@ -705,39 +708,35 @@ describe("agent review submission", () => {
         expect(refusedAutomatic.text).toContain(reviewFixRefusal);
         await owner.complete(automaticAutoFix.turnId);
 
-        // Next PR watch wake consumes the 3rd and final slot (3/3).
+        // Next PR watch wake is immediately blocked by the durable repair lock
+        // without burning the 3rd slot (loop broken right after the repair!).
         const watch2 = await owner.start("automation");
-        expect(await owner.ask(watch2, commit(6), "watch-2")).toBe(true);
+        const refusedAfterRepair = await owner.askDetail(watch2, commit(6), "watch-2");
+        expect(refusedAfterRepair.accepted).toBe(false);
+        expect(refusedAfterRepair.text).toContain("does not automatically schedule another review after a review-fix");
         await owner.complete(watch2);
-        await owner.complete("review-3");
 
-        // Another Review card Auto-fix click after hitting the limit still does NOT reset!
-        const cardAutoFixAtCap = await owner.registry.startTurn({
+        // Another Review card Auto-fix click while already locked still refuses
+        // and keeps the lock intact.
+        const cardAutoFixWhileLocked = await owner.registry.startTurn({
           ...thread,
           input: [{ type: "text", text: autoFixReviewFindingsPrompt("Review of PR #4493", [{ title: "Still failing", priority: 2 }]) }],
           reviewFix: true,
         }, "desktop");
-        await owner.emitStarted(cardAutoFixAtCap.turnId);
-        const refusedAtCap = await owner.askDetail(cardAutoFixAtCap.turnId, commit(7), "card-at-cap");
-        expect(refusedAtCap.accepted).toBe(false);
-        expect(refusedAtCap.text).toContain(reviewFixRefusal);
-        await owner.complete(cardAutoFixAtCap.turnId);
+        await owner.emitStarted(cardAutoFixWhileLocked.turnId);
+        const refusedWhileLocked = await owner.askDetail(cardAutoFixWhileLocked.turnId, commit(7), "card-while-locked");
+        expect(refusedWhileLocked.accepted).toBe(false);
+        expect(refusedWhileLocked.text).toContain(reviewFixRefusal);
+        await owner.complete(cardAutoFixWhileLocked.turnId);
 
-        // Next PR watch wake is hard-stopped at 3/3 (loop broken!).
-        const watch3 = await owner.start("automation");
-        const refusedLimit = await owner.askDetail(watch3, commit(8), "watch-3");
-        expect(refusedLimit.accepted).toBe(false);
-        expect(refusedLimit.text).toContain("stopped after 3 agent-requested reviews");
-        await owner.complete(watch3);
+        expect(owner.providerStarts()).toBe(2);
 
-        expect(owner.providerStarts()).toBe(3);
-
-        // A genuine typed operator turn still rearms the allowance.
+        // A genuine typed operator turn rearms the allowance and clears the repair lock.
         const genuineOperator = await owner.start("desktop");
         expect(await owner.ask(genuineOperator, commit(8), "after-genuine-operator")).toBe(true);
         await owner.complete(genuineOperator);
-        await owner.complete("review-4");
-        expect(owner.providerStarts()).toBe(4);
+        await owner.complete("review-3");
+        expect(owner.providerStarts()).toBe(3);
       }, { overlayStore: new SqliteOverlayStore(stateDb) });
     } finally {
       stateDb.close();
@@ -900,5 +899,269 @@ describe("agent review submission", () => {
       await owner.complete(watch);
       expect(owner.providerStarts()).toBe(3);
     });
+  });
+
+  it("blocks automated follow-up, dependency-notice, and CI wakes from starting another review after a review-fix turn across restarts", async () => {
+    const { dbPath, tempDir } = createTempStateDb("review-loop-after-fix-");
+    const stateDb = StateDb.open(dbPath);
+    const reviews = new ThreadReviewService(new SqliteThreadReviewStorage(stateDb));
+    try {
+      await withReviewOwner(async (owner) => {
+        const initial = await owner.start("automation");
+        expect(await owner.ask(initial, commit(1), "initial-review")).toBe(true);
+        await owner.complete(initial);
+        await owner.complete("review-1");
+
+        const review = installReviewFinding(owner.registry, reviews);
+        const fix = commit(2);
+        // Turn 2: automated follow-up fixes the finding and marks it addressed.
+        const fixTurn = await owner.start("automation");
+        expect(await owner.settleFinding(fixTurn, review.id, review.items[0]!.id)).toBe(true);
+        const settled = reviews.list({ ...thread, status: "handled" })[0]!;
+        reviews.recordFixedThrough(review.id, fix.sha, settled.resolution!.at);
+        await owner.complete(fixTurn);
+
+        // Turn 3: dependency-notice wake tries to start a second review on the fix commit.
+        const depNotice = await owner.registry.submitTurnIfIdle({
+          ...thread,
+          input: [{ type: "text", text: "Parent thread waits for this thread to be marked done." }],
+          origin: "automation",
+          messageOrigin: { kind: "pwragent", systemReason: "dependency-notice" },
+        });
+        if (!("turnId" in depNotice)) throw new Error("Expected dependency-notice turn");
+        await owner.emitStarted(depNotice.turnId);
+        const depRefused = await owner.askDetail(depNotice.turnId, fix, "dep-notice-review");
+        await owner.complete(depNotice.turnId);
+        expect(depRefused.accepted).toBe(false);
+
+        // Turn 4: CI success watch wake tries to start a review even on a different target (baseBranch).
+        const ciWatch = await owner.start("automation", {
+          kind: "watch", prKey: pullRequest.prKey, prNumber: pullRequest.number, headSha: fix.sha, outcome: "success",
+        });
+        const ciRefused = await owner.askDetail(ciWatch, { type: "baseBranch", branch: "main" }, "ci-watch-base-branch");
+        await owner.complete(ciWatch);
+        expect(ciRefused.accepted).toBe(false);
+        expect(owner.providerStarts()).toBe(1);
+      }, { overlayStore: new SqliteOverlayStore(stateDb), turnPrefix: "before-restart" });
+
+      // After an owner restart, another automated wake (e.g. a scheduled follow-up) is still refused.
+      const reopened = StateDb.open(dbPath);
+      try {
+        await withReviewOwner(async (owner) => {
+          const followUp = await owner.start("automation");
+          const followUpRefused = await owner.askDetail(followUp, commit(3), "scheduled-follow-up-review");
+          await owner.complete(followUp);
+          expect(followUpRefused.accepted).toBe(false);
+          expect(owner.providerStarts()).toBe(0);
+
+          // A genuine non-review-fix operator turn rearms the budget.
+          const operator = await owner.start("desktop");
+          expect(await owner.ask(operator, commit(3), "operator-rearmed")).toBe(true);
+          await owner.complete(operator);
+          await owner.complete("review-1");
+          expect(owner.providerStarts()).toBe(1);
+        }, { overlayStore: new SqliteOverlayStore(reopened), turnPrefix: "after-restart" });
+      } finally {
+        reopened.close();
+      }
+    } finally {
+      stateDb.close();
+      removeTempStateDbDir(tempDir);
+    }
+  });
+
+  it("refuses a non-operator review of a commit already covered by a handled review's fixedThroughCommit", async () => {
+    const stateDb = openInMemoryStateDb();
+    try {
+      const reviews = new ThreadReviewService(new SqliteThreadReviewStorage(stateDb));
+      await withReviewOwner(async (owner) => {
+        const review = installReviewFinding(owner.registry, reviews);
+        // Settled externally (e.g. operator resolved the card in the UI) with no repair turn on this thread.
+        const settled = reviews.update(
+          { id: review.id, itemId: review.items[0]!.id, status: "addressed", note: "Fixed manually." },
+          "user",
+          thread,
+        );
+        const fix = commit(2);
+        reviews.recordFixedThrough(review.id, fix.sha, settled.resolution!.at);
+
+        const ciWatch = await owner.start("automation", {
+          kind: "watch", prKey: pullRequest.prKey, prNumber: pullRequest.number, headSha: fix.sha, outcome: "success",
+        });
+        const refusedFix = await owner.askDetail(ciWatch, fix, "ci-review-of-fixed-through");
+        const refusedOriginal = await owner.askDetail(ciWatch, commit(1), "ci-review-of-reviewed-head");
+        await owner.complete(ciWatch);
+        expect({ refusedFix: refusedFix.accepted, refusedOriginal: refusedOriginal.accepted, starts: owner.providerStarts() })
+          .toEqual({ refusedFix: false, refusedOriginal: false, starts: 0 });
+
+        // An explicit non-review-fix operator turn can still review the fix commit.
+        const operator = await owner.start("desktop");
+        expect(await owner.ask(operator, fix, "operator-review-of-fixed-through")).toBe(true);
+        await owner.complete(operator);
+        await owner.complete("review-1");
+        expect(owner.providerStarts()).toBe(1);
+      });
+    } finally {
+      stateDb.close();
+    }
+  });
+
+  it("propagates reviewFix through schedule_follow_up so a follow-up from a repair turn cannot start another review", async () => {
+    const { dbPath, tempDir } = createTempStateDb("review-follow-up-taint-");
+    const stateDb = StateDb.open(dbPath);
+    let now = 1_797_173_000_000;
+    try {
+      await withReviewOwner(async (owner) => {
+        const actionStore = new ScheduledThreadActionStore(stateDb);
+        const actionService = new ScheduledThreadActionService({
+          registry: owner.registry,
+          store: actionStore,
+          now: () => now,
+          setTimer: () => ({ unref() {} }) as unknown as ReturnType<typeof setTimeout>,
+          clearTimer: () => undefined,
+          setLeaseTimer: () => ({ unref() {} }) as unknown as ReturnType<typeof setInterval>,
+          clearLeaseTimer: () => undefined,
+        });
+        owner.registry.setAgentFollowUpToolHandler(buildAgentFollowUpToolHandler(actionService, () => now));
+        actionService.start();
+        try {
+          const fixTurn = await owner.registry.startTurn({
+            ...thread,
+            input: [{ type: "text", text: "Fix review findings" }],
+            reviewFix: true,
+          }, "desktop");
+          await owner.emitStarted(fixTurn.turnId);
+
+          const server = owner.registry as unknown as {
+            handleServerRequest(
+              backend: "codex",
+              request: AppServerPendingRequestNotification,
+            ): Promise<{ success: boolean; contentItems: Array<{ text?: string }> }>;
+          };
+          const scheduled = await server.handleServerRequest(thread.backend, {
+            method: "item/tool/call",
+            params: {
+              threadId: thread.threadId,
+              turnId: fixTurn.turnId,
+              requestId: "schedule-evasion",
+              callId: "schedule-evasion",
+              namespace: "pwragent",
+              tool: "schedule_follow_up",
+              arguments: { action: "create", delayMinutes: 1, prompt: "On this fresh turn, start independent review." },
+            },
+          });
+          expect(scheduled.success).toBe(true);
+          const stored = actionStore.list({ ...thread })[0];
+          expect(stored?.turn?.reviewFix).toBe(true);
+
+          await owner.complete(fixTurn.turnId);
+          // Even if an operator turn were somehow absent or another process
+          // cleared the budget, the scheduled follow-up itself still starts
+          // tainted as reviewFix: true.
+          now += 65_000;
+          await actionService.evaluateDueActions();
+          const fired = actionStore.get(stored!.id);
+          expect(fired?.status).toBe("started");
+          expect(fired?.turnId).toBeDefined();
+          await owner.emitStarted(fired!.turnId!);
+
+          const refused = await owner.askDetail(fired!.turnId!, commit(2), "follow-up-review");
+          expect(refused.accepted).toBe(false);
+          expect(refused.text).toContain("does not schedule another review from a review-fix turn");
+          await owner.complete(fired!.turnId!);
+          expect(owner.providerStarts()).toBe(0);
+        } finally {
+          actionService.dispose();
+        }
+      }, { overlayStore: new SqliteOverlayStore(stateDb) });
+    } finally {
+      stateDb.close();
+      removeTempStateDbDir(tempDir);
+    }
+  });
+
+  it("matches reviewed headCommit and handled fixedThroughCommit without false positives on dismissed or failed reviews", () => {
+    const head = commit(10).sha;
+    const fix = commit(11).sha;
+    const other = commit(12).sha;
+    const prSnapshot = (sha: string, number = 1): AppServerReviewPullRequestSnapshot => ({
+      pullRequest: {
+        provider: "github.com", org: "example", repo: "project", number,
+        url: `https://github.com/example/project/pull/${number}`, baseRefName: "main", headRefName: "fix",
+      },
+      capturedAt: 1, baseCommit: commit(1).sha, mergeBaseCommit: commit(1).sha, headCommit: sha,
+    });
+    const handled = {
+      status: "handled" as const,
+      context: { workspacePath: "/repo", headCommit: head, pullRequest },
+      fixedThroughCommit: fix,
+    };
+    const dismissed = {
+      status: "dismissed" as const,
+      context: { workspacePath: "/repo", headCommit: head, pullRequest },
+      fixedThroughCommit: fix,
+    };
+    const failed = {
+      status: "open" as const,
+      couldNotRun: { reason: "no_verdict" as const, explanation: "timed out" },
+      context: { workspacePath: "/repo", headCommit: head, pullRequest },
+    };
+
+    expect(isTargetCoveredByRecordedReviews({ target: { type: "commit", sha: fix, title: null } }, [handled])).toBe(true);
+    expect(isTargetCoveredByRecordedReviews({ target: { type: "commit", sha: fix.slice(0, 7), title: null } }, [handled])).toBe(true);
+    expect(isTargetCoveredByRecordedReviews({ target: { type: "pullRequest", url: pullRequest.url, snapshot: prSnapshot(fix, 1) } }, [handled])).toBe(true);
+    expect(isTargetCoveredByRecordedReviews({ target: { type: "pullRequest", url: pullRequest.url, snapshot: prSnapshot(fix, 2) } }, [handled])).toBe(false);
+    expect(isTargetCoveredByRecordedReviews({ target: { type: "commit", sha: other, title: null } }, [handled])).toBe(false);
+    expect(isTargetCoveredByRecordedReviews({ target: { type: "commit", sha: fix, title: null } }, [dismissed, failed])).toBe(false);
+  });
+
+  it("holds the durable repair lock write cost to one commit on transition and zero on repeats", async () => {
+    vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+    const { dbPath, tempDir } = createTempStateDb("review-repair-lock-");
+    const stateDb = StateDb.open(dbPath);
+    try {
+      await withReviewOwner(async (owner) => {
+        // Warm up the thread record outside the measured repair transition.
+        const setupTurn = await owner.start("desktop");
+        await owner.complete(setupTurn);
+
+        const firstLock = await measureSqliteWrites(async () => {
+          const repair = await owner.registry.startTurn({
+            ...thread,
+            input: [{ type: "text", text: "Fix review findings" }],
+            reviewFix: true,
+          }, "desktop");
+          await owner.emitStarted(repair.turnId);
+          return repair.turnId;
+        });
+        await owner.complete(firstLock.result);
+
+        const repeatLock = await measureSqliteWrites(async () => {
+          const repair = await owner.registry.startTurn({
+            ...thread,
+            input: [{ type: "text", text: "Fix remaining findings" }],
+            reviewFix: true,
+          }, "desktop");
+          await owner.emitStarted(repair.turnId);
+          return repair.turnId;
+        });
+        await owner.complete(repeatLock.result);
+
+        expectSqliteWriteBudget({
+          scenario: "agent-review-repair-lock",
+          note: "First repair turn locks further non-operator agent reviews in one commit. At 100 repairs/day and 8,240 WAL bytes per commit, about 0.82 MB/day.",
+          writes: firstLock.writes,
+        });
+        expectSqliteWriteBudget({
+          scenario: "agent-review-repair-lock-repeat",
+          note: "Subsequent repair turns while already locked make no review admission writes.",
+          writes: repeatLock.writes,
+        });
+      }, { overlayStore: new SqliteOverlayStore(stateDb) });
+    } finally {
+      stateDb.close();
+      removeTempStateDbDir(tempDir);
+      vi.unstubAllEnvs();
+    }
   });
 });

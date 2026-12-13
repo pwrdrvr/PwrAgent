@@ -126,6 +126,17 @@ The `update_review_item` result includes `cancelledReview` with its pending
 ID and reason. A review the operator queues separately still runs. PR review
 readiness can still offer the operator a review for a materially changed patch.
 
+A repair turn also locks further non-operator `start_review` calls durably in
+the thread's admission record (`lockedAfterRepair`), so a later scheduled
+follow-up, dependency notice, CI watch wake, or owner restart cannot start
+another review loop until a genuine non-review-fix operator turn rearms the
+thread. Agent follow-ups scheduled with `schedule_follow_up` during a
+review-fix turn also inherit `reviewFix: true` on their persisted turn payload.
+In addition, non-operator `start_review` calls are refused without writes when
+recorded thread reviews already cover the requested commit or pull request
+head, either as a reviewed `headCommit` or as a handled review's
+`fixedThroughCommit`.
+
 A matching retry returns the pending review. Across turns, the
 owner refuses another agent review of the same full commit or captured PR diff,
 and admits at most three agent requests on a thread between genuine
@@ -133,9 +144,12 @@ non-review-fix operator turns. New commits, CI wakes, review-fix turns and call
 IDs do not reset the limit. The owner records the claim before scheduling it,
 so a restart cannot replay that admission. Even a failed start counts as an
 attempt. A new non-review-fix turn started by the operator clears used attempts
-durably, independent of wall-clock ordering. If that turn later addresses a
-finding, settling the finding restores the previous budget in the same
-transaction. The operator can also start an individual review directly.
+and any repair lock durably, independent of wall-clock ordering. If that turn
+later addresses a finding, settling the finding restores the previous budget
+and re-applies the repair lock in the same transaction. Recording a repair lock
+when a declared review-fix turn starts costs one commit (~8 KB WAL, about
+0.82 MB/day at 100 repairs/day); repeated repair turns while already locked
+write nothing. The operator can also start an individual review directly.
 
 ## Import and the queue
 

@@ -123,7 +123,11 @@ import { localMemberRole } from "../member-containment";
 import { prepareClaudeCodeReview, validateClaudeCodeReview } from "./claude-code-review-start";
 import { resolvePullRequestReview, resolvePullRequestSetReview } from "./pull-request-review";
 import type { RegistryContext, RegistryHost } from "./registry-context";
-import { immutableReviewDiffHash, isOperatorReviewInput } from "./agent-review-submission";
+import {
+  immutableReviewDiffHash,
+  isOperatorReviewInput,
+  isTargetCoveredByRecordedReviews,
+} from "./agent-review-submission";
 import { refreshReviewBaseBranch } from "./review-base-branch";
 import { resolveReviewProvenance } from "./review-provenance";
 import {
@@ -149,7 +153,9 @@ import {
 
 // The registry's logger name, so moved log lines read as they did.
 const backendRegistryLog = getMainLogger("pwragent:backend-registry");
-const REPAIR_REVIEW_REFUSAL = "PwrAgent does not schedule another review from a review-fix turn or a merge-conflict repair turn. Settle any open findings, report the outcome, and wait for the operator to request another review.";
+const REPAIR_REVIEW_REFUSAL = "PwrAgent does not schedule another review from a review-fix turn or a merge-conflict repair turn. Settle any open findings, report the outcome, and wait for the operator to request another review. Do not schedule a follow-up turn or wait for a CI wake to request another review.";
+const AFTER_REPAIR_REVIEW_REFUSAL = "PwrAgent does not automatically schedule another review after a review-fix or merge-conflict repair turn. Report the current review and CI status, and wait for the operator to request another review. Do not schedule a follow-up turn or wait for a CI wake to request another review.";
+const ALREADY_REVIEWED_REFUSAL = "This commit or pull request head is already covered by an existing review or its review fixes. Report the current review and CI status, and wait for the operator to request another review.";
 
 /** The fields a review card write may change; the rest come from the record. */
 function pinnedBranchVerdict(
@@ -310,8 +316,18 @@ export class ManagedReviewService {
     }
   }
 
-  preserveReviewBudgetForRepair(turn: { backend: AppServerBackendKind; threadId: string; turnId: string }, source: TurnInputSource): void {
-    if (isOperatorReviewInput(source)) this.context.stores.reviews.preserveAgentReviewBudgetForRepair(turn, turn.turnId);
+  observeRepairReviewInput(turn: { backend: AppServerBackendKind; threadId: string; turnId?: string }): void {
+    try {
+      this.context.stores.reviews.recordAgentReviewRepair(turn, turn.turnId);
+    } catch (error) {
+      backendRegistryLog.warn("could not persist review repair lock", {
+        backend: turn.backend, threadId: turn.threadId, error: String(error),
+      });
+    }
+  }
+
+  recordReviewRepairInTransaction(turn: { backend: AppServerBackendKind; threadId: string; turnId: string }): void {
+    this.context.stores.reviews.recordAgentReviewRepair(turn, turn.turnId);
   }
 
   turnEventObservers(): Record<"forwarding" | "output" | "terminal" | "boundary" | "metadata", TurnEventObserver> {
@@ -3452,9 +3468,16 @@ export class ManagedReviewService {
       // together, before any new request can consume the same admission.
       const concurrent = checkAdmission();
       if (concurrent) return concurrent;
+      const operatorTurn = isOperatorTurn();
+      if (!operatorTurn) {
+        const recordedReviews = this.host().threadTodoHandler?.reviews?.list({ backend, threadId }, "all") ?? [];
+        if (isTargetCoveredByRecordedReviews(prepared, recordedReviews)) {
+          return this.agentReviewRefused("already_reviewed");
+        }
+      }
       this.host().assertThreadOwnership();
       const claimRefusal = this.context.stores.reviews.claimAgentReview({
-        ...turn, isOperatorTurn: isOperatorTurn(), diff,
+        ...turn, isOperatorTurn: operatorTurn, diff,
       });
       if (claimRefusal) return this.agentReviewRefused(claimRefusal);
       const pending = this.scheduleReviewStart({
@@ -3490,6 +3513,10 @@ export class ManagedReviewService {
         );
       case "review_fix_turn":
         return threadOrchestrationFailure("forbidden", REPAIR_REVIEW_REFUSAL);
+      case "after_repair":
+        return threadOrchestrationFailure("forbidden", AFTER_REPAIR_REVIEW_REFUSAL);
+      case "already_reviewed":
+        return threadOrchestrationFailure("forbidden", ALREADY_REVIEWED_REFUSAL);
     }
   }
 

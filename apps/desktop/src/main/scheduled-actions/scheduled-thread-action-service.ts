@@ -267,6 +267,7 @@ export class ScheduledThreadActionService {
     scheduledFor: number;
     prompt: string;
     provenance?: Pick<AppServerThreadMessageOrigin, "causalMessagingSource" | "causalMessagingAmbiguous">;
+    reviewFix?: boolean;
   }): Promise<ScheduledThreadAction> {
     const now = this.now();
     const prompt = request.prompt.trim();
@@ -314,6 +315,7 @@ export class ScheduledThreadActionService {
       turn: {
         input: [{ type: "text", text: prompt }],
         messageOrigin: { kind: "pwragent", ...request.provenance },
+        ...(request.reviewFix ? { reviewFix: true } : {}),
       },
       now,
     }, AGENT_FOLLOW_UP_MAX_ACTIVE_PER_THREAD);
@@ -441,7 +443,7 @@ export class ScheduledThreadActionService {
     if (request.kind === "notification") {
       throw new Error("Agent notices are created with notify_operator.");
     }
-    if (request.turn) request = { ...request, turn: withSteerFallbackSource(request.turn, options?.steerFallbackInputSource) };
+    if (request.turn) request = { ...request, turn: withOwnerTurnFlags(request.turn, options?.steerFallbackInputSource) };
     validateScheduledActionRequest(request);
     // The desktop, messaging and peer surfaces share this path. Only
     // createAgentFollowUp, which applies the agent limits, writes this origin.
@@ -487,7 +489,7 @@ export class ScheduledThreadActionService {
     request: UpdateScheduledThreadActionRequest,
   ): Promise<ScheduledThreadActionMutationResponse> {
     const current = this.requireAction(request.id);
-    if (request.turn) request = { ...request, turn: withSteerFallbackSource(request.turn, current.turn?.steerFallbackInputSource) };
+    if (request.turn) request = { ...request, turn: withOwnerTurnFlags(request.turn, current.turn?.steerFallbackInputSource, current.turn?.reviewFix) };
     if (request.review) request = { ...request, review: { ...request.review, todo: current.review?.todo } };
     const candidate = {
       ...current,
@@ -1285,9 +1287,17 @@ function holdVersion(hold: ScheduledThreadActionHold): string {
   return `${hold.id}@${hold.updatedAt}`;
 }
 
-function withSteerFallbackSource(turn: ScheduledThreadTurnPayload, source?: SteerFallbackInputSource): ScheduledThreadTurnPayload {
-  const { steerFallbackInputSource: _claimedSource, ...payload } = turn;
-  return source ? { ...payload, steerFallbackInputSource: source } : payload;
+function withOwnerTurnFlags(
+  turn: ScheduledThreadTurnPayload,
+  source?: SteerFallbackInputSource,
+  reviewFix?: boolean,
+): ScheduledThreadTurnPayload {
+  const { steerFallbackInputSource: _claimedSource, reviewFix: _claimedReviewFix, ...payload } = turn;
+  return {
+    ...payload,
+    ...(source ? { steerFallbackInputSource: source } : {}),
+    ...(reviewFix ? { reviewFix: true } : {}),
+  };
 }
 
 function matchesCreateRequest(

@@ -31,6 +31,7 @@ export type AgentFollowUpToolService = {
     scheduledFor: number;
     prompt: string;
     provenance?: Pick<AppServerThreadMessageOrigin, "causalMessagingSource" | "causalMessagingAmbiguous">;
+    reviewFix?: boolean;
   }): Promise<ScheduledThreadAction>;
   list(request: FollowUpThread): { actions: ScheduledThreadAction[] };
 };
@@ -43,7 +44,7 @@ export function buildAgentFollowUpToolHandler(
   service: AgentFollowUpToolService,
   now: () => number = Date.now,
 ): AgentFollowUpToolHandler {
-  return async (args, thread, provenance): Promise<PwrAgentThreadInspectionResponse> => {
+  return async (args, thread, provenance, options): Promise<PwrAgentThreadInspectionResponse> => {
     const allowed = new Set(["action", "delayMinutes", "at", "prompt", "followUpId"]);
     if (!args || typeof args !== "object" || Object.keys(args).some((key) => !allowed.has(key))) {
       return failure("invalid_arguments", "schedule_follow_up takes action, delayMinutes, at, prompt and followUpId only. It always acts on the calling thread.");
@@ -87,6 +88,7 @@ export function buildAgentFollowUpToolHandler(
           scheduledFor,
           prompt: typeof args.prompt === "string" ? args.prompt : "",
           provenance,
+          ...(options?.reviewFix ? { reviewFix: true } : {}),
         });
         return status({ followUp: summarize(action) });
       }

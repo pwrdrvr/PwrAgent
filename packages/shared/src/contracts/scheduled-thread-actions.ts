@@ -248,6 +248,8 @@ export type ScheduledThreadTurnPayload = {
   reasoningEffort?: string;
   fastMode?: boolean;
   messageOrigin?: AppServerThreadMessageOrigin;
+  /** True when scheduled from a review-fix or merge-conflict repair turn. */
+  reviewFix?: boolean;
   /** Set by the owner when a live composer send has to wait for a new turn. */
   steerFallbackInputSource?: SteerFallbackInputSource;
 };
