@@ -3,6 +3,7 @@ import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
 import type { NavigationDirectoryGitStatus, NavigationQueryRequest, NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { buildDirectorySummaries } from "@pwragent/shared/directory-navigation";
+import { readDirectoryGitRevisions } from "@pwragent/shared/navigation-metadata-dependencies";
 import { NAVIGATION_LIVE_INDEX_RECONCILED_METHOD } from "@pwragent/shared/navigation-query-events";
 import { NavigationQueryStore } from "@pwragent/owner-core/navigation-query-store";
 import { NavigationWindowQueries } from "../../renderer/src/lib/navigation-window-queries";
@@ -41,7 +42,9 @@ it.each(["local", "federated", "filtered", "mounted", "off-page secondary", "con
       else if (event.notification.method === "navigation/directoryGitStatus/updated") {
         const { directoryKey, directoryGitRevisions } = event.notification.params;
         window.invalidate(undefined, owners, { backend: event.backend, federationTarget: target, notification: {
-          method: "navigation/invalidated", params: { sourceMethod: event.notification.method, directoryKey, directoryGitRevisions },
+          method: "navigation/invalidated", params: { sourceMethod: event.notification.method,
+            directoryKey: typeof directoryKey === "string" ? directoryKey : undefined,
+            directoryGitRevisions: readDirectoryGitRevisions(directoryGitRevisions) },
         } });
       }
     },
