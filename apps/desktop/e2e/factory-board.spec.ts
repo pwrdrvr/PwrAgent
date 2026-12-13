@@ -62,7 +62,9 @@ test("starts a planning thread and an isolated PR worktree through the owner and
     await factory.getByRole("button", { name: "Draft specification" }).click();
     await expect(factory.getByText("Brief delivered to the planning thread.")).toBeVisible();
     await expect(factory.getByRole("button", { name: "Open planning thread" })).toBeEnabled();
-    await factory.getByRole("button", { name: "Close", exact: true }).click();
+    const brief = factory.getByTestId("factory-brief");
+    await brief.getByRole("button", { name: "Close", exact: true }).click();
+    await expect(brief).toBeHidden();
     const repository = { host: "github.com", owner: repositoryOwner, name: factoryRepositoryName, id: "R_factory" } as const;
     await retryTransientRpcCall(() => app.electronApp.evaluate(({ ipcMain }, input) => {
       ipcMain.removeHandler(input.channel);
@@ -80,7 +82,9 @@ test("starts a planning thread and an isolated PR worktree through the owner and
     await factory.getByRole("checkbox", { name: "#42 Fix import cancellation" }).check();
     await factory.getByRole("button", { name: "Send 1 next step" }).click();
     await expect(factory.getByText("Started in new worktree")).toBeVisible();
-    await factory.getByRole("button", { name: "Close", exact: true }).click();
+    const preparation = factory.getByTestId("factory-prepare-sheet");
+    await preparation.getByRole("button", { name: "Close", exact: true }).click();
+    await expect(preparation).toBeHidden();
     await factory.getByTestId("factory-views").getByRole("tab", { name: /^Backlog/ }).click();
     await expect(factory.getByTestId("factory-backlog")).toBeVisible();
   } finally {
