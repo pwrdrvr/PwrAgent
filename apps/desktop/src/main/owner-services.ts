@@ -673,6 +673,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       (context, { instanceId, ...target }, prompt, bind) => registry.sendResourceCheckoutHandoff(context, {
         ...target, ...(instanceId === resourceCheckouts.handoffInstanceId() ? {} : { instanceId }),
       }, prompt, bind),
+      (context, resourceId) => service.withdrawEndedResourceCheckoutContinuations(context, resourceId),
     ),
     (entry, id) => service.prepareResourceCheckoutWakeup(entry, id),
     resourceCheckoutsEnabled,

@@ -1208,6 +1208,135 @@ describe("resource_checkout_acquire (blocking Code Mode checkout)", () => {
     }
   });
 
+  /**
+   * A thread that only needs CPUs should wait for them, however long. Agents
+   * that hit acquire's default five-minute block lost their place in line:
+   * the request was cancelled and they re-requested at the back, in timed
+   * rounds that each cost a turn. The rule, checked over every deadline and
+   * ending: only an explicit waitTimeoutMs or an abort ends the request; a
+   * block that ends without a grant otherwise leaves the request queued and
+   * names the continuation step.
+   */
+  it.each((["none", "explicit"] as const).flatMap((deadline) =>
+    (["granted", "still queued", "aborted"] as const).map((ending) => ({ deadline, ending })),
+  ))("keeps the queue place unless the caller set a deadline ($deadline deadline, $ending)", async ({ deadline, ending }) => {
+    const { service, close } = openRealService(8);
+    const handle = createResourceCheckoutToolHandler(service);
+    const controller = new AbortController();
+    const subscribed = Promise.withResolvers<void>();
+    const subscribe = service.subscribe.bind(service);
+    vi.spyOn(service, "subscribe").mockImplementation((listener) => {
+      subscribed.resolve();
+      return subscribe(listener);
+    });
+    const key = `acquire-${deadline}-${ending}`;
+    const actor = service.threadActor(caller.backend, caller.threadId);
+    try {
+      // The holder outlasts every simulated block, so only the deadline rule decides.
+      const first = await handle("resource_checkout_acquire", {
+        ...acquireArgs, units: 8, expectedDurationMs: 4 * 3_600_000,
+      }, holder) as { releaseAction: unknown };
+      vi.useFakeTimers({ toFake: ["performance"] });
+      const pending = handle("resource_checkout_acquire", {
+        ...acquireArgs, units: 4, idempotencyKey: key, ...(deadline === "explicit" ? { waitTimeoutMs: 60_000 } : {}),
+      }, { ...caller, signal: controller.signal });
+      void pending.catch(() => undefined);
+      await subscribed.promise;
+      if (ending === "granted") await handle("resource_checkout_action", { action: first.releaseAction }, holder);
+      else if (ending === "aborted") controller.abort(new Error("Caller stopped"));
+      else {
+        vi.advanceTimersByTime(30 * 60_000);
+        // An unrelated request publishes a revision, so the waiter checks its clock now.
+        await handle("resource_checkout_action", { action: {
+          kind: "request", resourceId: service.localMachineResourceId(), idempotencyKey: `bystander-${key}`,
+          purpose: "Bystander", expectedDurationMs: 60_000, units: 1,
+        } }, { ...caller, threadId: "bystander" });
+      }
+
+      if (ending === "aborted") {
+        await expect(pending).rejects.toThrow("Caller stopped");
+        expect(await service.status(actor, service.localMachineResourceId(), key)).toMatchObject({ state: "ended" });
+      } else if (ending === "granted") {
+        expect(await pending).toMatchObject({ outcome: "granted", idempotencyKey: key });
+      } else if (deadline === "explicit") {
+        expect(await pending).toMatchObject({ outcome: "timed_out", cancelled: true });
+        expect(await service.status(actor, service.localMachineResourceId(), key)).toMatchObject({ state: "ended" });
+      } else {
+        expect(await pending).toMatchObject({
+          outcome: "queued", idempotencyKey: key, position: 1, queueEntryId: expect.any(String),
+          next: expect.stringContaining("resource_checkout_wait"),
+        });
+        expect(await service.status(actor, service.localMachineResourceId(), key)).toMatchObject({ state: "queued", position: 1 });
+        // The kept request is the one granted when capacity frees up.
+        await handle("resource_checkout_action", { action: first.releaseAction }, holder);
+        expect(await service.status(actor, service.localMachineResourceId(), key)).toMatchObject({ state: "granted" });
+      }
+    } finally {
+      vi.useRealTimers();
+      await close();
+    }
+  });
+
+  /**
+   * Scaling: every blocked acquire re-read its status, a SQLite transaction
+   * that parses the whole pool record, every 500ms whether or not anything
+   * changed. N waiters cost 2N reads a second of a record that grows with N.
+   * Waiters now read on authority revisions, with a slow fallback, so an
+   * idle queue costs at most one read per waiter in this window.
+   */
+  it("reads nothing for idle queued acquires until the authority changes", async () => {
+    const { service, close } = openRealService(8);
+    const handle = createResourceCheckoutToolHandler(service);
+    const controller = new AbortController();
+    const waiters = 3;
+    try {
+      const first = await handle("resource_checkout_acquire", {
+        ...acquireArgs, units: 8, expectedDurationMs: 3_600_000,
+      }, holder) as { releaseAction: unknown };
+      const status = vi.spyOn(service, "status");
+      const pending = Array.from({ length: waiters }, (_, index) => handle("resource_checkout_acquire", {
+        ...acquireArgs, units: 1, idempotencyKey: `idle-${index}`,
+      }, { ...caller, threadId: `idle-${index}`, signal: controller.signal }).catch(() => undefined));
+      await expect.poll(() => service.read().resources[0].queue.length).toBe(waiters);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      status.mockClear();
+      await new Promise((resolve) => setTimeout(resolve, 1_100));
+      expect(status.mock.calls.length).toBeLessThanOrEqual(waiters);
+      // A change still reaches every waiter at once.
+      await handle("resource_checkout_action", { action: first.releaseAction }, holder);
+      expect(await Promise.all(pending)).toEqual(Array.from({ length: waiters }, () => expect.objectContaining({ outcome: "granted" })));
+    } finally {
+      controller.abort();
+      await close();
+    }
+  });
+
+  it("reports a thread's own accepted cancel or release, and nothing else, so its continuation can be withdrawn", async () => {
+    const { service, close } = openRealService(8);
+    const ended = vi.fn(async () => {});
+    const handle = createResourceCheckoutToolHandler(service, undefined, undefined, ended);
+    const resourceId = service.localMachineResourceId();
+    try {
+      const held = await handle("resource_checkout_acquire", { ...acquireArgs, units: 8 }, holder) as { releaseAction: unknown };
+      const queued = await handle("resource_checkout_action", { action: {
+        kind: "request", resourceId, idempotencyKey: "queued", purpose: "Fixture work", expectedDurationMs: 60_000, units: 4,
+      } }, caller) as { queueEntryId: string };
+      expect(ended).not.toHaveBeenCalled();
+      const cancel = { kind: "cancel_request", resourceId: ` ${resourceId}`, queueEntryId: queued.queueEntryId, idempotencyKey: "cancel" };
+      expect(await handle("resource_checkout_action", { action: cancel }, caller)).toMatchObject({ outcome: "accepted" });
+      expect(ended).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ threadId: caller.threadId }), resourceId);
+      // A refused action ended nothing.
+      expect(await handle("resource_checkout_action", { action: { ...cancel, idempotencyKey: "cancel-again" } }, caller))
+        .toMatchObject({ outcome: "rejected" });
+      expect(ended).toHaveBeenCalledOnce();
+      expect(await handle("resource_checkout_action", { action: held.releaseAction }, holder)).toMatchObject({ outcome: "accepted" });
+      expect(ended).toHaveBeenLastCalledWith(expect.objectContaining({ threadId: holder.threadId }), resourceId);
+      expect(ended).toHaveBeenCalledTimes(2);
+    } finally {
+      await close();
+    }
+  });
+
   it("requires explicit units on counted resources and returns releaseAction for immediate try/finally release", async () => {
     const { service, close } = openRealService(8);
     try {

@@ -15271,6 +15271,13 @@ class DesktopAppServerService {
     return text ? [{ type: "text", text }] : entry.input;
   }
 
+  async withdrawEndedResourceCheckoutContinuations(
+    target: { backend: AppServerBackendKind; threadId: string },
+    resourceId: string,
+  ): Promise<void> {
+    await this.getThreadDependencyCoordinator().withdrawEndedResourceCheckouts(target, resourceId);
+  }
+
   async registerResourceCheckoutContinuation(
     context: { backend: AppServerBackendKind; threadId: string; turnId?: string },
     resourceId: string,
@@ -15298,7 +15305,9 @@ class DesktopAppServerService {
     if (!this.ownerNavigationActive) return;
     const coordinator = this.getThreadDependencyCoordinator();
     this.resourceCheckoutPoller ??= new LocalFilePoller({
-      intervalMs: 500,
+      // Every checkout revision checks at once (below); this interval only
+      // bounds a missed one. Each check reads one status per pending wait.
+      intervalMs: 5_000,
       hasPending: () => coordinator.hasPendingResourceCheckouts(),
       check: () => coordinator.checkResourceCheckouts(),
       onError: (error) => appServerLog.warn("Resource checkout check failed", { error: String(error) }),

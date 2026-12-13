@@ -6,6 +6,7 @@ import {
   buildResourceCheckoutToolDefinitions,
   createResourceCheckoutToolHandler,
   queuedCheckoutNextStep,
+  repeatedWaitNextStep,
 } from "../pwragent-resource-checkout-agent-tools";
 
 /**
@@ -95,6 +96,42 @@ describe("resource checkout tools: waiting for a grant", () => {
         }
       }
     }));
+  });
+
+  /**
+   * Agents waited for CPUs in 45-second rounds, a turn each, instead of
+   * registering a continuation. Each queued request gets one bounded wait;
+   * a repeat answers at once with the continuation step, and a continuation
+   * sent with a timeoutMs is registered rather than refused.
+   */
+  it("gives each queued request one bounded wait", async () => {
+    await fc.assert(fc.asyncProperty(fc.array(fc.constantFrom("a", "b", "c"), { minLength: 1, maxLength: 8 }), async (keys) => {
+      const reads: string[] = [];
+      const registered: string[] = [];
+      const service = {
+        threadActor: () => ({ key: "thread:claude:t1" }),
+        status: async (_actor: unknown, _resource: string, key: string) => {
+          reads.push(key);
+          return { receipt: { outcome: "queued", queueEntryId: key, position: 2 }, state: "queued", position: 2, durationMs: 60_000 };
+        },
+      } as unknown as DesktopResourceCheckoutService;
+      const handler = createResourceCheckoutToolHandler(service, async (_context, _resource, key) => { registered.push(key); });
+      const waited = new Set<string>();
+      for (const key of keys) {
+        reads.length = 0;
+        const answer = await handler("resource_checkout_wait", { resourceId: RESOURCE, idempotencyKey: key, timeoutMs: 1 }, context);
+        const repeat = waited.has(key);
+        waited.add(key);
+        expect({ key, repeat, blocked: reads.length > 1, next: (answer as { next?: string }).next }).toEqual({
+          key, repeat,
+          // The first wait reads, waits, and reads again; a repeat reads once.
+          blocked: !repeat,
+          next: repeat ? repeatedWaitNextStep(RESOURCE, key) : queuedCheckoutNextStep(RESOURCE, key),
+        });
+      }
+      await handler("resource_checkout_wait", { resourceId: RESOURCE, idempotencyKey: "a", timeoutMs: 45_000, continuation: "Run it." }, context);
+      expect(registered).toEqual(["a"]);
+    }), { numRuns: 20 });
   });
 
   it("never tells an agent to poll for a grant", () => {

@@ -929,6 +929,28 @@ export class ThreadDependencyCoordinator {
     });
   }
 
+  /**
+   * The thread cancelled or released its own request on this resource. A
+   * continuation for a request that has ended now has no grant to wake for:
+   * withdraw it rather than wake the thread to report its own action.
+   */
+  async withdrawEndedResourceCheckouts(target: Pick<ThreadDependency, "backend" | "threadId">, resourceId: string): Promise<void> {
+    const observe = this.options.observeResourceCheckout;
+    if (!observe) return;
+    const candidates = this.options.store.list(target.backend, target.threadId)
+      .filter((item) => isPendingResourceCheckout(item) && item.conditions[0]!.resourceCheckout!.resourceId === resourceId);
+    for (const item of candidates) {
+      if ((await observe(item))?.state !== "failed") continue;
+      await this.serialize(async () => {
+        const current = this.options.store.get(item.backend, item.threadId, item.id);
+        if (!current || !isPendingResourceCheckout(current)) return;
+        const changed = this.options.store.cancel(current.backend, current.threadId, current.id, this.now());
+        this.forgetDelivery(changed);
+        await this.changed(changed);
+      });
+    }
+  }
+
   async checkResourceCheckouts(): Promise<void> {
     const observe = this.options.observeResourceCheckout;
     if (!observe) return;
