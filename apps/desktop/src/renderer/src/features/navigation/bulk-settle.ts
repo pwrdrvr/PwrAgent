@@ -31,6 +31,12 @@ function isSettled(thread: NavigationThreadSummary): boolean {
   return thread.settledAt !== undefined && !thread.pinnedRank;
 }
 
+function ownerInstanceIdOf(thread: NavigationThreadSummary): string | undefined {
+  return thread.federation?.ref.target.scope === "remote"
+    ? thread.federation.ref.target.instanceId
+    : undefined;
+}
+
 /**
  * What a menu for several threads can Settle and Unsettle.
  *
@@ -115,12 +121,24 @@ export function bulkSettleTargets(
     }
     candidates.push([key, thread, chain]);
   }
-  // Unsettling a settled ancestor unsettles its settled tray too, so only send
-  // one request for the highest selected settled ancestor while counting every
-  // selected settled thread in `unsettleCount`.
+  // Unsettling a settled ancestor cascades only to descendants on the same
+  // owner, so suppress a selected settled descendant only when an unbroken
+  // same-owner chain reaches a selected settled ancestor.
+  const hasSameOwnerSettledAncestor = (
+    thread: NavigationThreadSummary,
+    chain: readonly string[],
+  ): boolean => {
+    const ownerId = ownerInstanceIdOf(thread);
+    for (const ancestorKey of chain) {
+      const ancestor = getThread(ancestorKey);
+      if (!ancestor || ownerInstanceIdOf(ancestor) !== ownerId) return false;
+      if (settledCandidateKeys.has(ancestorKey)) return true;
+    }
+    return false;
+  };
   const unsettle: NavigationThreadSummary[] = [];
   for (const [, thread, chain] of settledCandidates) {
-    if (!chain.some((ancestor) => settledCandidateKeys.has(ancestor))) {
+    if (!hasSameOwnerSettledAncestor(thread, chain)) {
       unsettle.push(thread);
     }
   }

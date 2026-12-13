@@ -494,7 +494,8 @@ export async function discoverArchiveSettledPlan(params: {
   for (const { root } of preliminary.matchedRoots) {
     const rootKey = threadSummaryIdentityKey(root);
     const mayHaveChildren = rootsWithOwnerChildren.has(rootKey);
-    if (api?.getNavigationQueryPage && mayHaveChildren) {
+    if (api?.getNavigationQueryPage) {
+      if (!mayHaveChildren) continue;
       let members: NavigationArchiveMember[];
       try {
         members = await readNavigationArchiveGroup({ api, thread: root, windowTarget });

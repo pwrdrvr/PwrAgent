@@ -15,7 +15,7 @@ import {
   setLocalThreadsSettled,
   settleLocalDirectoryUnpinned,
 } from "../app-server/thread-settle-service";
-import { undoLocalThreadPlacement } from "../app-server/thread-placement-undo";
+import { capturePlacementUndo, undoLocalThreadPlacement } from "../app-server/thread-placement-undo";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { StateDb } from "../state/state-db";
@@ -378,6 +378,34 @@ describe("Settle and Unsettle across thread groups", () => {
       db.close();
       removeTempStateDbDir(temp.tempDir);
     }
+  });
+
+  it("refuses to mint an undo token above MAX_RETAINED_CHANGES and preserves prior receipts", async () => {
+    ScriptedCodexTransport.reset();
+    fixture = await startDesktopOwnerFixture({
+      tempPrefix: "pwragent-settle-undo-cap",
+      runtimeInstanceId: "settle-undo-cap",
+    });
+    owner.registry = fixture.registry;
+    owner.overlayStore = fixture.overlayStore;
+
+    const threadId = (await fixture.registry.startThread({ backend: "codex", cwd: fixture.workspace })).threadId;
+    const valid = await setLocalThreadSettled({ backend: "codex", threadId, settled: true });
+    expect(valid.undoToken).toBeDefined();
+
+    const oversized = Array.from({ length: 4_001 }, (_, index) => ({
+      undo: {
+        backend: "codex" as const,
+        threadId: `oversized-${index}`,
+        before: { placementRevision: "0" },
+        after: { settledAt: 1, placementRevision: "1" },
+      },
+    }));
+    expect(capturePlacementUndo(oversized)).toBeUndefined();
+
+    // The earlier valid receipt was not evicted by the rejected oversized capture.
+    const restored = await undoLocalThreadPlacement([valid.undoToken!]);
+    expect(restored.restored).toEqual([{ backend: "codex", threadId }]);
   });
 });
 

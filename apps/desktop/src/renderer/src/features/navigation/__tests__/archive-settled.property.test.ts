@@ -516,6 +516,49 @@ describe("discoverArchiveSettledPlan (paged discovery)", () => {
     expect(plan.archiveOrder.map((thread) => thread.id)).toEqual(["settled-child", "settled-parent"]);
   });
 
+  it("never archives loaded unsettled remote children when all children are detached from a remote settled root", async () => {
+    const remoteFederation = (threadId: string) => ({
+      instanceLabel: "Peer A",
+      peerStatus: "connected" as const,
+      capabilities: ["turn_control" as const],
+      ref: {
+        backend: "codex" as const,
+        threadId,
+        target: { scope: "remote" as const, instanceId: "peer-a" },
+      },
+    });
+    const remoteSettledParent = makeThread("remote-settled-parent", {
+      settledAt: NOW - 20 * DAY_MS,
+      linkedDirectories: LINKED,
+      federation: remoteFederation("remote-settled-parent"),
+    });
+    const remoteUnsettledChild = makeThread("remote-unsettled-child", {
+      parentThreadId: "remote-settled-parent",
+      parentThreadBackend: "codex",
+      parentThreadInstanceId: "peer-a",
+      linkedDirectories: LINKED,
+      federation: remoteFederation("remote-unsettled-child"),
+    });
+    const allThreads = [remoteSettledParent, remoteUnsettledChild];
+    const plan = await discoverArchiveSettledPlan({
+      api: {
+        getNavigationQueryPage: async (request) =>
+          navigationQueryFixture(request, { directories: [PROJECT_DIR], threads: allThreads }, { now: NOW }),
+        releaseNavigationQuery: async () => undefined,
+        readFederationHealth: async () => ({
+          health: { instanceId: "local-id", enabled: true, role: "gateway", status: "connected", peers: [] },
+        }),
+      },
+      directoryKey: PROJECT_KEY,
+      option: optionById("7d"),
+      now: NOW,
+      // Both rows are loaded in the sidebar (e.g., the unsettled child sits in Unpinned).
+      loadedThreads: allThreads,
+      canArchive: remoteCapable,
+    });
+    expect(plan.archiveOrder.map((thread) => thread.id)).toEqual(["remote-settled-parent"]);
+  });
+
   it("uses owner inventory in remote windows and viewer inventory in local windows", async () => {
     const remoteSettled = makeThread("remote-settled", {
       settledAt: NOW - 15 * DAY_MS,

@@ -22,7 +22,7 @@ const ownerHistory = new WeakMap<DesktopOwnerStorage, OwnerUndo>();
 
 export function capturePlacementUndo(changed: readonly { undo?: ThreadPlacementChange }[]): string | undefined {
   const changes = changed.flatMap(({ undo }) => undo ? [undo] : []);
-  if (!changes.length) return undefined;
+  if (!changes.length || changes.length > MAX_RETAINED_CHANGES) return undefined;
   const store = getDesktopOverlayStore();
   let history = ownerHistory.get(store);
   if (!history) {

@@ -217,6 +217,49 @@ it("stays linear in threadsByKey when threads have unloaded legacy parent links"
   expect(byKey.iterSteps).toBeLessThanOrEqual(2 * n);
 });
 
+it("does not suppress selected settled children owned by a different instance during bulk Unsettle", () => {
+  const remoteRef = (instanceId: string, threadId: string) => ({
+    instanceLabel: instanceId,
+    peerStatus: "connected" as const,
+    capabilities: ["turn_control" as const],
+    ref: { backend: "codex" as const, threadId, target: { scope: "remote" as const, instanceId } },
+  });
+  // Local settled parent -> remote settled child -> local settled grandchild.
+  const localParent: NavigationThreadSummary = {
+    id: "local-parent", title: "Local Parent", titleSource: "explicit", source: "codex", updatedAt: 3,
+    inbox: { inInbox: false }, linkedDirectories: [], threadStatus: "idle", settledAt: 1_000,
+  };
+  const remoteChild: NavigationThreadSummary = {
+    id: "remote-child", title: "Remote Child", titleSource: "explicit", source: "codex", updatedAt: 2,
+    inbox: { inInbox: false }, linkedDirectories: [], threadStatus: "idle", settledAt: 1_000,
+    parentThreadId: localParent.id, parentThreadBackend: "codex",
+    federation: remoteRef("peer-a", "remote-child"),
+  };
+  const remoteSameOwnerGrandchild: NavigationThreadSummary = {
+    id: "remote-grandchild", title: "Remote Grandchild", titleSource: "explicit", source: "codex", updatedAt: 1,
+    inbox: { inInbox: false }, linkedDirectories: [], threadStatus: "idle", settledAt: 1_000,
+    parentThreadId: remoteChild.id, parentThreadBackend: "codex", parentThreadInstanceId: "peer-a",
+    federation: remoteRef("peer-a", "remote-grandchild"),
+  };
+  const localGrandchildUnderRemote: NavigationThreadSummary = {
+    id: "local-grandchild", title: "Local Grandchild", titleSource: "explicit", source: "codex", updatedAt: 1,
+    inbox: { inInbox: false }, linkedDirectories: [], threadStatus: "idle", settledAt: 1_000,
+    parentThreadId: remoteChild.id, parentThreadBackend: "codex", parentThreadInstanceId: "peer-a",
+  };
+  const all = [localParent, remoteChild, remoteSameOwnerGrandchild, localGrandchildUnderRemote];
+  const byKey = new Map(all.map((thread) => [threadSummaryIdentityKey(thread), thread]));
+  const result = bulkSettleTargets(all, byKey, () => true);
+  // remoteSameOwnerGrandchild is covered by remoteChild (same owner peer-a),
+  // whereas remoteChild and localGrandchildUnderRemote cross an owner boundary
+  // and must each receive their own Unsettle request.
+  expect(result.unsettle.map((thread) => thread.id)).toEqual([
+    "local-parent",
+    "remote-child",
+    "local-grandchild",
+  ]);
+  expect(result.unsettleCount).toBe(4);
+});
+
 it("keeps Settle's promises for any selection", () => {
   fc.assert(fc.property(scenario, check), { numRuns: Number(process.env.MBT_RUNS ?? 100) });
 });
