@@ -18,29 +18,67 @@ export type OutpostInstallEnvironment = {
   installKind: "docker" | "npm" | "unknown";
   selfUpdateSupported: boolean;
   installPrefix?: string;
+  globalInstall?: boolean;
+};
+
+export type NpmInstallTarget = {
+  installPrefix: string;
+  globalInstall: boolean;
+  nodeModulesDir: string;
+  binDir?: string;
 };
 
 const NODE_MODULES_PWRAGENT_SUFFIX = `${path.sep}node_modules${path.sep}pwragent`;
 
-export function resolveNpmInstallPrefixFromPath(scriptPath: string | undefined): string | undefined {
+export function resolveNpmInstallTargetFromPath(
+  scriptPath: string | undefined,
+  existsSync: (target: string) => boolean = fs.existsSync,
+): NpmInstallTarget | undefined {
   if (!scriptPath) return undefined;
   const normalized = path.resolve(scriptPath);
   const markerIndex = normalized.lastIndexOf(NODE_MODULES_PWRAGENT_SUFFIX);
   if (markerIndex <= 0) return undefined;
   const afterMarker = normalized.slice(markerIndex + NODE_MODULES_PWRAGENT_SUFFIX.length);
   if (afterMarker.length > 0 && !afterMarker.startsWith(path.sep)) return undefined;
-  return normalized.slice(0, markerIndex);
+  const parentDir = normalized.slice(0, markerIndex);
+  const nodeModulesDir = path.join(parentDir, "node_modules");
+  // Standard POSIX `npm install --global --prefix <prefix>` places packages under `<prefix>/lib/node_modules`
+  // with no `<prefix>/lib/package.json` and CLI shims under `<prefix>/bin`.
+  if (
+    path.basename(parentDir) === "lib"
+    && path.dirname(parentDir) !== parentDir
+    && !existsSync(path.join(parentDir, "package.json"))
+  ) {
+    const globalPrefix = path.dirname(parentDir);
+    return {
+      installPrefix: globalPrefix,
+      globalInstall: true,
+      nodeModulesDir,
+      binDir: path.join(globalPrefix, "bin"),
+    };
+  }
+  return {
+    installPrefix: parentDir,
+    globalInstall: false,
+    nodeModulesDir,
+  };
+}
+
+export function resolveNpmInstallPrefixFromPath(scriptPath: string | undefined): string | undefined {
+  return resolveNpmInstallTargetFromPath(scriptPath)?.installPrefix;
 }
 
 export function detectOutpostInstallEnvironment(options?: {
   env?: NodeJS.ProcessEnv;
   argv?: readonly string[];
   existsSync?: (target: string) => boolean;
+  realpathSync?: (target: string) => string;
   isWritable?: (target: string) => boolean;
 }): OutpostInstallEnvironment {
   const env = options?.env ?? process.env;
   const argv = options?.argv ?? process.argv;
   const exists = options?.existsSync ?? fs.existsSync;
+  const realpath = options?.realpathSync ?? fs.realpathSync;
   const isWritable = options?.isWritable ?? ((target: string) => {
     try {
       fs.accessSync(target, fs.constants.W_OK);
@@ -51,36 +89,59 @@ export function detectOutpostInstallEnvironment(options?: {
   });
 
   const entryPath = argv[1];
+  let resolvedEntryPath = entryPath;
+  if (entryPath) {
+    try {
+      resolvedEntryPath = realpath(entryPath);
+    } catch {
+      resolvedEntryPath = entryPath;
+    }
+  }
   const isDocker = exists("/.dockerenv")
     || Boolean(env.container)
-    || Boolean(entryPath && entryPath.startsWith("/opt/outpost-tools/"));
+    || Boolean(entryPath && entryPath.startsWith("/opt/outpost-tools/"))
+    || Boolean(resolvedEntryPath && resolvedEntryPath.startsWith("/opt/outpost-tools/"));
   if (isDocker) {
     return { installKind: "docker", selfUpdateSupported: false };
   }
 
-  const installPrefix = resolveNpmInstallPrefixFromPath(entryPath);
-  if (!installPrefix) {
+  const target = resolveNpmInstallTargetFromPath(resolvedEntryPath, exists);
+  if (!target) {
     return { installKind: "unknown", selfUpdateSupported: false };
   }
 
   if (env.PWRAGENT_OUTPOST_SELF_UPDATE === "off") {
-    return { installKind: "npm", selfUpdateSupported: false, installPrefix };
+    return {
+      installKind: "npm",
+      selfUpdateSupported: false,
+      installPrefix: target.installPrefix,
+      globalInstall: target.globalInstall,
+    };
   }
 
-  const nodeModulesDir = path.join(installPrefix, "node_modules");
-  const writable = isWritable(installPrefix) && isWritable(nodeModulesDir);
+  const writable = target.globalInstall
+    ? isWritable(target.nodeModulesDir) && (!target.binDir || !exists(target.binDir) || isWritable(target.binDir))
+    : isWritable(target.installPrefix) && isWritable(target.nodeModulesDir);
   return {
     installKind: "npm",
     selfUpdateSupported: writable,
-    installPrefix,
+    installPrefix: target.installPrefix,
+    globalInstall: target.globalInstall,
   };
 }
 
-async function defaultRunNpmInstall(installPrefix: string, targetVersion: string): Promise<void> {
+async function defaultRunNpmInstall(
+  installPrefix: string,
+  targetVersion: string,
+  globalInstall = false,
+): Promise<void> {
   const npmBin = process.platform === "win32" ? "npm.cmd" : "npm";
+  const args = globalInstall
+    ? ["install", "--global", "--prefix", installPrefix, "--no-fund", `pwragent@${targetVersion}`]
+    : ["install", "--prefix", installPrefix, "--omit=dev", "--no-fund", `pwragent@${targetVersion}`];
   await execFileAsync(
     npmBin,
-    ["install", "--prefix", installPrefix, "--omit=dev", "--no-fund", `pwragent@${targetVersion}`],
+    args,
     {
       timeout: 120_000,
       maxBuffer: 1024 * 1024,
@@ -94,12 +155,13 @@ export function registerOutpostSelfUpdate(
     pinnedGatewayOnOutpost: () => string | undefined;
     currentVersion: () => string | undefined;
     detectEnvironment?: () => OutpostInstallEnvironment;
-    runNpmInstall?: (installPrefix: string, targetVersion: string) => Promise<void>;
+    runNpmInstall?: (installPrefix: string, targetVersion: string, globalInstall?: boolean) => Promise<void>;
     requestRestart: () => void;
     restartDelayMs?: number;
   },
 ): void {
   let updating = false;
+  let restarting = false;
 
   router.registerHandler(OUTPOST_SELF_UPDATE_METHOD, async (envelope, source): Promise<TriggerOutpostUpdateResponse> => {
     const gateway = options.pinnedGatewayOnOutpost();
@@ -145,6 +207,15 @@ export function registerOutpostSelfUpdate(
       };
     }
 
+    if (restarting) {
+      return {
+        status: "failed",
+        currentVersion,
+        targetVersion,
+        message: "Outpost is already restarting to apply an update.",
+      };
+    }
+
     if (updating) {
       return {
         status: "failed",
@@ -156,7 +227,12 @@ export function registerOutpostSelfUpdate(
 
     updating = true;
     try {
-      await (options.runNpmInstall ?? defaultRunNpmInstall)(environment.installPrefix, targetVersion);
+      await (options.runNpmInstall ?? defaultRunNpmInstall)(
+        environment.installPrefix,
+        targetVersion,
+        environment.globalInstall ?? false,
+      );
+      restarting = true;
       const delayMs = options.restartDelayMs ?? 500;
       const timer = setTimeout(() => {
         options.requestRestart();

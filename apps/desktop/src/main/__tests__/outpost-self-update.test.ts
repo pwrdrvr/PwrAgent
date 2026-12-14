@@ -53,16 +53,17 @@ describe("Outpost host metadata and gateway-pinned self-update", () => {
     expect(desktopHost.outpost).toBeUndefined();
   });
 
-  it("distinguishes Docker images from writable npm installs", () => {
+  it("distinguishes Docker images from local and global npm installs (including bin symlinks)", () => {
     expect(resolveNpmInstallPrefixFromPath("/opt/outpost-tools/node_modules/pwragent/bin/pwragent.js"))
       .toBe("/opt/outpost-tools");
     expect(resolveNpmInstallPrefixFromPath("/home/user/.npm-global/lib/node_modules/pwragent/bin/pwragent.js"))
-      .toBe("/home/user/.npm-global/lib");
+      .toBe("/home/user/.npm-global");
 
     expect(detectOutpostInstallEnvironment({
       env: {},
       argv: ["node", "/opt/outpost-tools/node_modules/pwragent/bin/pwragent.js"],
       existsSync: () => false,
+      realpathSync: (target) => target,
       isWritable: () => true,
     })).toEqual({ installKind: "docker", selfUpdateSupported: false });
 
@@ -70,6 +71,7 @@ describe("Outpost host metadata and gateway-pinned self-update", () => {
       env: {},
       argv: ["node", "/home/user/.npm/node_modules/pwragent/bin/pwragent.js"],
       existsSync: (target) => target === "/.dockerenv",
+      realpathSync: (target) => target,
       isWritable: () => true,
     })).toEqual({ installKind: "docker", selfUpdateSupported: false });
 
@@ -77,22 +79,39 @@ describe("Outpost host metadata and gateway-pinned self-update", () => {
       env: {},
       argv: ["node", "/home/user/.npm/node_modules/pwragent/bin/pwragent.js"],
       existsSync: () => false,
+      realpathSync: (target) => target,
       isWritable: () => true,
     })).toEqual({
       installKind: "npm",
       selfUpdateSupported: true,
       installPrefix: "/home/user/.npm",
+      globalInstall: false,
+    });
+
+    expect(detectOutpostInstallEnvironment({
+      env: {},
+      argv: ["node", "/home/user/.npm-global/bin/pwragent"],
+      existsSync: (target) => target === "/home/user/.npm-global/bin",
+      realpathSync: () => "/home/user/.npm-global/lib/node_modules/pwragent/bin/pwragent.js",
+      isWritable: () => true,
+    })).toEqual({
+      installKind: "npm",
+      selfUpdateSupported: true,
+      installPrefix: "/home/user/.npm-global",
+      globalInstall: true,
     });
 
     expect(detectOutpostInstallEnvironment({
       env: {},
       argv: ["node", "/usr/local/lib/node_modules/pwragent/bin/pwragent.js"],
       existsSync: () => false,
+      realpathSync: (target) => target,
       isWritable: () => false,
     })).toEqual({
       installKind: "npm",
       selfUpdateSupported: false,
-      installPrefix: "/usr/local/lib",
+      installPrefix: "/usr/local",
+      globalInstall: true,
     });
   });
 
@@ -140,7 +159,7 @@ describe("Outpost host metadata and gateway-pinned self-update", () => {
         });
         expect(runNpmInstall.mock.calls).toEqual(
           full && direct && granted && pinned === "gateway"
-            ? [["/home/outpost/.npm", "1.6.21"]]
+            ? [["/home/outpost/.npm", "1.6.21", false]]
             : [],
         );
       }
@@ -196,6 +215,6 @@ describe("Outpost host metadata and gateway-pinned self-update", () => {
 
     envKind = "npm";
     expect(await invoke({ targetVersion: "1.6.22" })).toMatchObject({ status: "updated", restarting: true });
-    expect(runNpmInstall).toHaveBeenCalledWith("/tmp/npm", "1.6.22");
+    expect(runNpmInstall).toHaveBeenCalledWith("/tmp/npm", "1.6.22", false);
   });
 });

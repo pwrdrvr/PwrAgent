@@ -3035,16 +3035,17 @@ export class DesktopFederationRuntime {
       };
     }
     const localVersion = app.getVersion();
-    const targetVersion = request.targetVersion !== undefined
+    const rawTargetVersion = request.targetVersion !== undefined
       ? request.targetVersion
       : isValidOutpostUpdateTargetVersion(localVersion) ? localVersion : "latest";
-    if (!isValidOutpostUpdateTargetVersion(targetVersion)) {
+    if (!isValidOutpostUpdateTargetVersion(rawTargetVersion)) {
       return {
         status: "failed",
         currentVersion: peer.host?.appVersion,
         message: "Target version must be a valid semver string or 'latest'.",
       };
     }
+    const targetVersion = rawTargetVersion.trim();
     try {
       const reply = await this.rpcFor({ scope: "remote", instanceId: request.peerId }).request({
         method: OUTPOST_SELF_UPDATE_METHOD,

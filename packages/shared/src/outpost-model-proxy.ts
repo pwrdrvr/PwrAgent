@@ -717,6 +717,7 @@ export type OutpostDiagnosticPeer = {
   revokedAt?: number;
   host?: {
     appVersion?: string;
+    platform?: string;
     outpost?: {
       kind: "outpost";
       installKind?: "docker" | "npm" | "unknown";
@@ -728,14 +729,16 @@ export type OutpostDiagnosticPeer = {
 /**
  * Older Outposts (prior to advertising `host.outpost`) still identify themselves
  * by declaring containment (`permissionRole === "contained"`) while lacking
- * `outpost_model_sync_v1`. Never use this to grant auto-sync — only to surface
- * upgrade and setup diagnostics to the operator.
+ * `outpost_model_sync_v1`. Require an active connection (offline directory entries
+ * may omit capabilities) and exclude Windows (headless Outposts support Linux/macOS).
+ * Never use this to grant auto-sync — only to surface upgrade and setup diagnostics.
  */
 export function isLikelyLegacyOutpostPeer(peer: OutpostDiagnosticPeer): boolean {
   return (
     peer.role !== "gateway"
     && !peer.revokedAt
-    && peer.status !== "revoked"
+    && peer.status === "connected"
+    && peer.host?.platform !== "win32"
     && peer.host?.outpost?.kind !== "outpost"
     && peer.permissionRole === "contained"
     && !(peer.capabilities ?? []).includes("outpost_model_sync_v1")
@@ -821,10 +824,16 @@ export function diagnoseOutpostModelProxySetup(input: {
       severity: activeProxies.length > 0 ? "error" : "warning",
       title: "Client mode cannot auto-configure Outposts",
       detail: `This PwrAgent instance is in Federation Client mode, so Outposts are enrolled on ${gatewayLabel} instead of here. Automatic model sync only runs from an Outpost's enrolled gateway${hasAllOutpostsProxy ? ", and \"All enrolled Outposts\" resolves to zero peers here (the local proxy listener is stopped)" : ""}.`,
-      remediation: `If Docker runs on this machine, switch this machine to Dual mode (stays connected to ${gatewayLabel} while accepting local Outposts), generate an invite here, and re-enroll the Outpost to connect to this host (host.docker.internal). Note: Outposts enrolled directly on a Dual host are managed from this host rather than relayed through ${gatewayLabel}. Alternatively, keep the Outpost enrolled on ${gatewayLabel}, share the provider from ${gatewayLabel}, and point the Outpost egress relay's port 8787 to ${gatewayLabel}.`,
-      action: "switch_to_dual",
+      remediation: input.localMemberRole === "contained"
+        ? `This instance is also contained, so it cannot host Outpost model proxies. Share the provider from a full Federation gateway (${gatewayLabel}).`
+        : `If Docker runs on this machine, switch this machine to Dual mode (stays connected to ${gatewayLabel} while accepting local Outposts), generate an invite here, and re-enroll the Outpost to connect to this host (host.docker.internal). Note: Outposts enrolled directly on a Dual host are managed from this host rather than relayed through ${gatewayLabel}. Alternatively, keep the Outpost enrolled on ${gatewayLabel}, share the provider from ${gatewayLabel}, and point the Outpost egress relay's port 8787 to ${gatewayLabel}.`,
+      ...(input.localMemberRole !== "contained" ? { action: "switch_to_dual" as const } : {}),
     });
-  } else if (hasAllOutpostsProxy && enrolledOutposts.length === 0) {
+  } else if (
+    (input.federationMode === "gateway" || input.federationMode === "dual")
+    && hasAllOutpostsProxy
+    && enrolledOutposts.length === 0
+  ) {
     // 3. Gateway/Dual mode with `all_outposts = true` but zero enrolled modern Outposts.
     const hasLegacyEnrolled = outpostPeers.some((peer) => peer.canRevoke === true && isLikelyLegacyOutpostPeer(peer));
     diagnostics.push({
@@ -879,8 +888,11 @@ export function diagnoseOutpostModelProxySetup(input: {
 
     const installKind = peer.host?.outpost?.installKind ?? "unknown";
     const canSelfUpdate = Boolean(
-      peer.canRevoke
+      input.localMemberRole !== "contained"
+      && peer.canRevoke
       && peer.status === "connected"
+      && !legacyIdentity
+      && installKind !== "docker"
       && caps.includes("outpost_self_update_v1")
       && peer.host?.outpost?.selfUpdateSupported !== false,
     );

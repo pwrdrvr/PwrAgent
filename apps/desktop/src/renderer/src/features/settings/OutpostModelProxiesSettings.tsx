@@ -588,11 +588,18 @@ export function OutpostModelProxiesSettings(props: {
       }),
     [federationMode, localAppVersion, props.memberRole, props.gatewayId, props.peers, proxies, runtime],
   );
-  const errorDiagnosticCount = setupDiagnostics.filter((item) => item.severity === "error").length;
+  const runtimeDegradedCount = (runtime?.proxies ?? []).filter((entry) => entry.state === "degraded"
+    || entry.provisioning === "failed" || entry.provisioning === "conflict").length;
+  const hasRuntimeNoEnrolled = (runtime?.proxies ?? []).some((entry) => entry.code === "no_enrolled_outposts");
+  const hasRuntimeConflict = (runtime?.proxies ?? []).some((entry) => entry.provisioning === "conflict");
+  const extraDiagnosticErrors = setupDiagnostics.filter((item) =>
+    item.severity === "error"
+    && !(item.code === "all_outposts_no_enrolled_peers" && hasRuntimeNoEnrolled)
+    && !(item.code === "client_mode_topology" && hasRuntimeNoEnrolled)
+    && !(item.code === "provider_id_conflict" && hasRuntimeConflict),
+  ).length;
 
-  const degradedCount = (runtime?.proxies ?? []).filter((entry) => entry.state === "degraded"
-    || entry.provisioning === "failed" || entry.provisioning === "conflict").length
-    + errorDiagnosticCount;
+  const degradedCount = runtimeDegradedCount + extraDiagnosticErrors;
   const listeningCount = new Set(runtime?.proxies.filter((entry) => entry.state === "listening")
     .map((entry) => entry.id)).size;
 

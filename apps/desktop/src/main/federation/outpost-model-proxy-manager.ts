@@ -202,6 +202,7 @@ function formatBindError(host: string, port: number, error: unknown): string {
  */
 export class OutpostModelProxyManager {
   private readonly listeners = new Map<string, OutpostModelProxyListenerHandle>();
+  private readonly listenerRouteDigests = new Map<string, string>();
   private readonly metricsByProxyId = new Map<string, ProxyMetrics>();
   private readonly listenerRejectionsByEndpoint = new Map<string, OutpostModelProxyListenerRejection>();
   private statusByProxyId = new Map<string, OutpostModelProxyStatusEntry>();
@@ -221,7 +222,7 @@ export class OutpostModelProxyManager {
    */
   activeAndConfiguredPorts(): number[] {
     const ports = new Set<number>();
-    for (const config of this.deps.readConfigs()) {
+    for (const config of [...this.deps.readConfigs(), ...(this.deps.readRawConfigs?.() ?? [])]) {
       const port = config.listenPort ?? DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_PORT;
       if (port > 0) ports.add(port);
     }
@@ -436,6 +437,7 @@ export class OutpostModelProxyManager {
   private async stopAllListeners(): Promise<void> {
     const active = [...this.listeners.entries()];
     this.listeners.clear();
+    this.listenerRouteDigests.clear();
     this.listenerRejectionsByEndpoint.clear();
     await Promise.all(active.map(([, listener]) => listener.stop().catch(() => undefined)));
     for (const [id, entry] of this.statusByProxyId) {
@@ -712,13 +714,21 @@ export class OutpostModelProxyManager {
     }
 
     for (const config of unexpandedAllOutposts) {
-      let listenHost = config.listenHost || DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_HOST;
+      const listenPort = config.listenPort ?? DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_PORT;
+      let listenHost: string;
       try {
         listenHost = validateOutpostModelProxyListenHost(config.listenHost);
-      } catch {
-        // Keep raw host string for display.
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const rawHost = config.listenHost || DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_HOST;
+        nextStatus.set(config.id, makeStatus(config, rawHost, listenPort, undefined, {
+          state: config.enabled === false ? "stopped" : "degraded",
+          code: config.enabled === false ? "disabled" : "bind_failed",
+          actionableMessage: config.enabled === false ? "Proxy is disabled in settings." : message,
+          ...(config.enabled === false ? {} : { lastError: message }),
+        }));
+        continue;
       }
-      const listenPort = config.listenPort ?? DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_PORT;
       if (config.enabled === false) {
         nextStatus.set(config.id, makeStatus(config, listenHost, listenPort, undefined, {
           state: "stopped",
@@ -783,6 +793,7 @@ export class OutpostModelProxyManager {
     for (const [key, listener] of [...this.listeners.entries()]) {
       if (!runnableByEndpoint.has(key)) {
         this.listeners.delete(key);
+        this.listenerRouteDigests.delete(key);
         this.listenerRejectionsByEndpoint.delete(key);
         await listener.stop().catch(() => undefined);
         if (runGeneration !== this.generation) {
@@ -790,6 +801,17 @@ export class OutpostModelProxyManager {
         }
       }
     }
+
+    const digestRoutes = (routes: readonly ActiveOutpostProxyRoute[]): string =>
+      crypto
+        .createHash("sha256")
+        .update(
+          routes
+            .map((route) => `${route.id}\0${route.authorizedPeerId}\0${route.placeholder}`)
+            .sort()
+            .join("\n"),
+        )
+        .digest("hex");
 
     // Start or update listeners for each endpoint with runnable routes.
     for (const [key, entries] of runnableByEndpoint) {
@@ -799,9 +821,15 @@ export class OutpostModelProxyManager {
       if (this.pendingTasks.length) return this.snapshot();
       const { listenHost, listenPort } = entries[0]!;
       const routes = entries.map((entry) => entry.route);
+      const nextRouteDigest = digestRoutes(routes);
       let listener = this.listeners.get(key);
       if (listener && listener.boundPort !== undefined) {
+        const previousDigest = this.listenerRouteDigests.get(key);
         listener.updateRoutes(routes);
+        this.listenerRouteDigests.set(key, nextRouteDigest);
+        if (previousDigest !== nextRouteDigest) {
+          this.listenerRejectionsByEndpoint.delete(key);
+        }
         for (const entry of entries) {
           const metrics = this.metricsFor(entry.config.id);
           metrics.lastStartedAt ??= this.now();
@@ -875,6 +903,7 @@ export class OutpostModelProxyManager {
           return this.snapshot();
         }
         this.listeners.set(key, listener);
+        this.listenerRouteDigests.set(key, nextRouteDigest);
         const startedAt = this.now();
         for (const entry of entries) {
           const metrics = this.metricsFor(entry.config.id);
