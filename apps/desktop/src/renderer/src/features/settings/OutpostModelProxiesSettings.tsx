@@ -223,7 +223,24 @@ export function OutpostModelProxiesSettings(props: {
       : undefined;
     const target = entry ?? list.querySelector<HTMLElement>("[data-outpost-proxy-actions]");
     if (!target) return;
-    scrollUnderPinnedHeader(target);
+    // When diagnostics sit above the revealed proxy and both fit below the pinned
+    // section header, scroll to the top of the list so diagnostic controls are not
+    // left partially occluded behind the sticky header.
+    const firstChild = list.firstElementChild instanceof HTMLElement ? list.firstElementChild : undefined;
+    let scrollTarget = target;
+    if (firstChild && firstChild !== target) {
+      const scrollContainer = list.closest<HTMLElement>(".settings-main")
+        ?? list.closest<HTMLElement>(".settings-content");
+      const header = list.closest(".settings-panel")
+        ?.querySelector<HTMLElement>(":scope > .settings-section__header-button");
+      const containerHeight = scrollContainer?.getBoundingClientRect().height ?? window.innerHeight;
+      const headerHeight = (header?.getBoundingClientRect().height ?? 0) + 12;
+      const combinedHeight = target.getBoundingClientRect().bottom - firstChild.getBoundingClientRect().top;
+      if (combinedHeight > 0 && combinedHeight <= containerHeight - headerHeight) {
+        scrollTarget = firstChild;
+      }
+    }
+    scrollUnderPinnedHeader(scrollTarget);
     // The snippet's Copy button when a save made one, else the entry's Edit,
     // else the first action that can take focus (Add is disabled at the limit).
     const focusTarget = target.querySelector<HTMLElement>("[data-outpost-proxy-focus]:enabled")
