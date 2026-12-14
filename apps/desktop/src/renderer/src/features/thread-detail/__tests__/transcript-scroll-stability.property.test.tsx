@@ -662,6 +662,44 @@ describe("Transcript scroll stability when scrolled up during active appends", (
     });
   });
 
+  // Shrunk MBT counterexample (seed -1852606359): the first streamed chunk
+  // rebuilt the transcript rows and dropped the mounted window. The new window
+  // mounted a row above the reader whose measured 48px replaced its 88px
+  // estimate, so the reading anchor moved scrollTop 32px. It fails at
+  // streamPending; the later commands are kept as shrunk.
+  it("holds scrollTop when the first streamed chunk lands after concurrent append-and-scroll steps", () => {
+    replay({
+      useWindow: false,
+      initialCount: 30,
+      viewportHeight: 320,
+      commands: [
+        { kind: "concurrentAppendAndScrollUp", method: "wheel", fraction: 0.12, height: 80 },
+        { kind: "concurrentAppendAndScrollUp", method: "wheel", fraction: 0.06, height: 80 },
+        { kind: "flushRaf" },
+        { kind: "streamPending", height: 60 },
+        { kind: "appendToolUpdate" },
+        { kind: "scrollUp", method: "wheel", fraction: 0, settle: false },
+      ],
+    });
+  });
+
+  // Shrunk MBT counterexample (seed -1699226320), same cause through
+  // useTranscriptWindow: after the first streamed chunk rebuilt the rows,
+  // measured heights replaced estimates above the reader and moved scrollTop
+  // 272px.
+  it("holds scrollTop when the first streamed chunk rebuilds the windowed rows", () => {
+    replay({
+      useWindow: true,
+      initialCount: 60,
+      viewportHeight: 320,
+      commands: [
+        { kind: "concurrentAppendAndScrollUp", method: "wheel", fraction: 0.63, height: 320 },
+        { kind: "scrollUp", method: "wheel", fraction: 0.61, settle: false },
+        { kind: "streamPending", height: 60 },
+      ],
+    });
+  });
+
   // Scaling audit: live appends through useTranscriptWindow + TranscriptList
   // above DEFAULT_RENDERED_TRANSCRIPT_ENTRY_LIMIT must remain O(1) per append
   // (no revisiting settled history) and keep mounted DOM nodes bounded.
