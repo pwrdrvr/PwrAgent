@@ -129,8 +129,10 @@ it("a read-ahead that loses the tie for a slot does not come back as an opened t
 });
 
 it("reading ahead never pushes an opened thread out of the window", async () => {
+  // Renders the hook, so CI keeps the five-run budget; the counterexample
+  // that run found is pinned above.
   await fc.assert(fc.asyncProperty(fc.array(step, { minLength: 1, maxLength: 40 }), replay), {
-    numRuns: Number(process.env.MBT_RUNS ?? 5),
+    numRuns: 5,
   });
 });
 

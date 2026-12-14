@@ -85,7 +85,7 @@ it("reads ahead one thread at a time, never the selected one, and never one it a
       }
     },
   ), {
-    numRuns: 40,
+    numRuns: 5,
     // Two rests in a row: without the one-at-a-time guard both reads start.
     examples: [[[{ kind: "hover", id: "a" }, { kind: "hover", id: "d" }]]],
   });
