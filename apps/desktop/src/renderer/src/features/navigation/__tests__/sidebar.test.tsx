@@ -2507,7 +2507,7 @@ describe("Sidebar", () => {
     ]);
   });
 
-  it("hides every sub-agent group while the parent's tray is collapsed", () => {
+  it("keeps the parent's sub-agent group while its child threads are folded", () => {
     const collapsedParent: NavigationThreadSummary = {
       ...nativeParentThread,
       subthreadsCollapsed: true,
@@ -2528,10 +2528,12 @@ describe("Sidebar", () => {
       />,
     );
 
-    // A child's group hangs off the child row, so it goes away with the row.
-    // Collapsing must not become a way to reach sub-agents without children.
-    expect(container.querySelector(".subthread-list")).toBeNull();
-    expect(container.querySelectorAll(".native-subagents")).toHaveLength(0);
+    // The fold hides child threads only. The parent's Sub-agents line has its
+    // own disclosure, so folding is not a second way to hide it. A child's
+    // group hangs off the child row, so it goes away with the row.
+    expect(subthreadTrayItems(container)).toEqual([
+      `sub-agents:${threadSummaryIdentityKey(collapsedParent)}`,
+    ]);
     expect(
       screen.queryByRole("button", { name: "Review the rollout" }),
     ).not.toBeInTheDocument();
