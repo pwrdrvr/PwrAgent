@@ -46,10 +46,7 @@ export async function startHeadlessHost(runtime = readNodeRuntimeMetadata(), opt
     process.on("SIGTERM", signal);
   }
   process.once("exit", () => { if (isAppStateInitialized()) { try { disposeOwnerServicesSync(); } finally { disposeAppState(); } } });
-  const host = createHeadlessOwnerHostServices({
-    runtime, profileDirectory, onQuit: options.onQuit ?? (() => signal("owner-request")),
-    ...(options.onRelaunch ? { onRelaunch: options.onRelaunch } : {}), runtimePolicy,
-  });
+  const host = createHeadlessOwnerHostServices({ runtime, profileDirectory, onQuit: options.onQuit ?? (() => signal("owner-request")), onRelaunch: options.onRelaunch, runtimePolicy });
   try {
     const services = await startOwnerServices(host, { bootMode: "active-profile", startedAt: Date.now() });
     for (const error of await services.settings.readFederationKeyAccessErrors()) {

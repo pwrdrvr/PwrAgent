@@ -76,7 +76,7 @@ export async function buildOwnerFixture(
         source = replaceOnce(args.path, source, 'import { createHeadlessOwnerHostServices, initializeOutpostPolicyDefaults, readOutpostRuntimePolicy } from "./owner-host-services";',
           'import { initializeOutpostPolicyDefaults, readOutpostRuntimePolicy } from "./owner-host-services";\n'
           + 'import { createDesktopOwnerHostServices } from "../shell/owner-host-services";');
-        source = replaceOnce(args.path, source, 'createHeadlessOwnerHostServices({ runtime, profileDirectory, onQuit: options.onQuit ?? (() => signal("owner-request")), runtimePolicy })', "({ ...createDesktopOwnerHostServices(), runtimePolicy })");
+        source = replaceOnce(args.path, source, 'createHeadlessOwnerHostServices({ runtime, profileDirectory, onQuit: options.onQuit ?? (() => signal("owner-request")), onRelaunch: options.onRelaunch, runtimePolicy })', "({ ...createDesktopOwnerHostServices(), runtimePolicy })");
       }
       return { contents: source + "\n" + extraExports, loader: "ts" };
     });
