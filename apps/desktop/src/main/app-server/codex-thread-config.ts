@@ -467,7 +467,9 @@ export function isConfigRecord(value: unknown): value is Record<string, unknown>
 export const TOKEN_MISER_CODE_MODE_TOOL_DESCRIPTION_GUIDANCE = [
   "Run independent operations concurrently with `Promise.all`. ",
   "Nested tool results remain complete inside the cell; inspect or transform ",
-  "them there and emit the information needed for the next decision.",
+  "them there and emit the information needed for the next decision. ",
+  "When waiting on a running cell or session with `wait` or `write_stdin`, ",
+  "pass a large `yield_time_ms` (60000-300000 ms) instead of short yields (<=5000 ms).",
 ].join("");
 
 export function hasTokenMiserModelGuidance(

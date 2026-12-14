@@ -38,8 +38,10 @@ const ACCOUNTED_TOOL_ITEM_TYPES = new Set([
   "commandExecution",
   "dynamicToolCall",
   "functionCall",
+  "functionCallOutput",
   "imageView",
   "mcpToolCall",
+  "sleep",
   "toolCall",
 ]);
 const FILE_READ_TOOL_NAMES = new Set([
@@ -66,6 +68,21 @@ const FILE_MUTATION_TOOL_NAMES = new Set([
   "write_to_file",
 ]);
 const IMAGE_FILE_EXTENSION_RE = /\.(?:png|jpe?g|webp|gif|bmp|tiff?|heic)$/i;
+
+const SHORT_POLL_YIELD_THRESHOLD_MS = 5_000;
+const CODE_MODE_POLLING_SCRIPT_MAX_CHARS = 4_096;
+const MAX_INCIDENT_RETAINED_CASES = 64;
+const MAX_INCIDENT_TRACKED_CASES = 4_096;
+const terminalInteractionSequences = new WeakMap<object, number>();
+let nextTerminalInteractionSequence = 1;
+
+export type PollingObservationMetadata = {
+  emptyPollOutput?: boolean;
+  yieldTimeMs?: number;
+};
+
+export type PollingToolInvocationRecord =
+  ThreadToolInvocationRecord & PollingObservationMetadata;
 
 export type ToolInvocationOutputMetrics = {
   debugLines: number;
@@ -148,6 +165,11 @@ export type ToolOutputIncidentAggregate = {
     outputChars: number;
     severity: ThreadToolInvocationAlert["severity"];
   }>;
+  /** Turn-scoped exact deduplication index (bounded separately from the 64-entry UI preview). */
+  trackedCases?: Map<string, {
+    outputChars: number;
+    severity: ThreadToolInvocationAlert["severity"];
+  }>;
 };
 
 export function mergeLargeToolOutputIncident(params: {
@@ -160,41 +182,77 @@ export function mergeLargeToolOutputIncident(params: {
 } {
   const incoming = params.detection.alert;
   const previousCases = params.current?.cases ?? {};
-  const newInvocationIds = params.detection.invocationIds.filter(
-    (invocationId) => !previousCases[invocationId],
-  );
-  const escalated = params.detection.invocationIds.some((invocationId) =>
-    previousCases[invocationId]?.severity === "warning"
-    && incoming.severity === "critical"
-  );
+  const previousCaseCount = params.current?.alert.invocationCount
+    ?? Object.keys(previousCases).length;
+  const trackedCases =
+    params.current?.trackedCases ?? new Map(Object.entries(previousCases));
   const cases = { ...previousCases };
+  const seenInCall = new Set<string>();
+  let newCount = 0;
+  let escalated = false;
+  let totalOutputChars = params.current?.alert.totalOutputChars ?? 0;
+  let worstInvocationId = params.current?.alert.worstInvocationId;
+  let worstOutputChars = params.current?.alert.worstOutputChars ?? -1;
   for (const invocationId of params.detection.invocationIds) {
+    if (seenInCall.has(invocationId)) continue;
+    seenInCall.add(invocationId);
     const incidentCase = params.detection.cases[invocationId];
-    cases[invocationId] = {
-      outputChars: incidentCase?.outputChars ?? 0,
-      severity: incoming.severity,
-    };
+    const nextChars = incidentCase?.outputChars ?? 0;
+    const existing = trackedCases.get(invocationId);
+    if (!existing) {
+      newCount += 1;
+      totalOutputChars += nextChars;
+      const entry = { outputChars: nextChars, severity: incoming.severity };
+      trackedCases.set(invocationId, entry);
+      cases[invocationId] = entry;
+    } else {
+      if (existing.severity === "warning" && incoming.severity === "critical") {
+        escalated = true;
+      }
+      const nextSeverity =
+        existing.severity === "critical" || incoming.severity === "critical"
+          ? "critical" as const
+          : "warning" as const;
+      const charsChanged = nextChars !== existing.outputChars;
+      const severityChanged = nextSeverity !== existing.severity;
+      if (charsChanged) {
+        totalOutputChars += nextChars - existing.outputChars;
+      }
+      if (charsChanged || severityChanged) {
+        const entry = { outputChars: nextChars, severity: nextSeverity };
+        trackedCases.set(invocationId, entry);
+        cases[invocationId] = entry;
+      }
+    }
+    if (worstInvocationId === undefined || nextChars > worstOutputChars) {
+      worstInvocationId = invocationId;
+      worstOutputChars = nextChars;
+    }
   }
-  const entries = Object.entries(cases);
-  const totalOutputChars = entries.reduce(
-    (sum, [, incidentCase]) => sum + incidentCase.outputChars,
-    0,
-  );
-  const [worstInvocationId, worstCase] = entries.reduce(
-    (worst, entry) => entry[1].outputChars > worst[1].outputChars ? entry : worst,
-  );
-  const severity = entries.some(([, incidentCase]) => incidentCase.severity === "critical")
-    ? "critical" as const
-    : "warning" as const;
+  while (trackedCases.size > MAX_INCIDENT_TRACKED_CASES) {
+    trackedCases.delete(trackedCases.keys().next().value!);
+  }
+  const caseKeys = Object.keys(cases);
+  if (caseKeys.length > MAX_INCIDENT_RETAINED_CASES) {
+    const excess = caseKeys.length - MAX_INCIDENT_RETAINED_CASES;
+    for (let index = 0; index < excess; index += 1) {
+      delete cases[caseKeys[index]!];
+    }
+  }
+  const retainedIds = Object.keys(cases);
+  const severity =
+    params.current?.alert.severity === "critical" || incoming.severity === "critical"
+      ? "critical" as const
+      : "warning" as const;
   const estimatedOutputTokens = Math.ceil(totalOutputChars / OUTPUT_TOKEN_CHAR_RATIO);
-  const caseCount = entries.length;
-  const previousCaseCount = Object.keys(previousCases).length;
+  const caseCount = previousCaseCount + newCount;
   const minimumWarningInvocationCount =
     params.minimumWarningInvocationCount ?? 1;
   const subject = incoming.kind === "noisy-polling"
     ? `repeated queued check${caseCount === 1 ? "" : "s"}`
     : `noisy tool-output case${caseCount === 1 ? "" : "s"}`;
-  const message = `${caseCount.toLocaleString()} ${subject} in this turn produced ${totalOutputChars.toLocaleString()} characters (~${estimatedOutputTokens.toLocaleString()} tokens). The worst case produced ${worstCase.outputChars.toLocaleString()} characters.`;
+  const effectiveWorstOutputChars = Math.max(0, worstOutputChars);
+  const message = `${caseCount.toLocaleString()} ${subject} in this turn produced ${totalOutputChars.toLocaleString()} characters (~${estimatedOutputTokens.toLocaleString()} tokens). The worst case produced ${effectiveWorstOutputChars.toLocaleString()} characters.`;
   const alert: ThreadToolInvocationAlert = {
     ...(params.current?.alert ?? incoming),
     alertId: incoming.alertId,
@@ -204,7 +262,7 @@ export function mergeLargeToolOutputIncident(params: {
       incoming.firstObservedAt,
     ),
     invocationCount: caseCount,
-    invocationIds: entries.map(([id]) => id),
+    invocationIds: retainedIds,
     lastObservedAt: Math.max(
       params.current?.alert.lastObservedAt ?? incoming.lastObservedAt,
       incoming.lastObservedAt,
@@ -214,18 +272,18 @@ export function mergeLargeToolOutputIncident(params: {
     suggestedPrompt: incoming.suggestedPrompt,
     totalOutputChars,
     updatedAt: incoming.updatedAt,
-    worstInvocationId,
-    worstOutputChars: worstCase.outputChars,
+    ...(worstInvocationId !== undefined ? { worstInvocationId } : {}),
+    worstOutputChars: effectiveWorstOutputChars,
   };
   return {
-    aggregate: { alert, cases },
+    aggregate: { alert, cases, trackedCases },
     shouldNotify:
       severity === "critical"
-        ? newInvocationIds.length > 0 || escalated
+        ? newCount > 0 || escalated
         : caseCount >= minimumWarningInvocationCount
           && (
             previousCaseCount < minimumWarningInvocationCount
-            || newInvocationIds.length > 0
+            || newCount > 0
           ),
   };
 }
@@ -248,9 +306,63 @@ export function toolInvocationFromNotification(params: {
   if (
     params.notification.method !== "item/started" &&
     params.notification.method !== "item/completed" &&
-    params.notification.method !== "item/commandExecution/outputDelta"
+    params.notification.method !== "item/commandExecution/outputDelta" &&
+    params.notification.method !== "item/commandExecution/terminalInteraction"
   ) {
     return undefined;
+  }
+
+  if (params.notification.method === "item/commandExecution/terminalInteraction") {
+    const notificationParams = params.notification.params as {
+      itemId: string;
+      processId?: string;
+      stdin?: string;
+      threadId: string;
+      turnId?: string;
+    };
+    const isPollingRead =
+      notificationParams.stdin === undefined
+      || notificationParams.stdin.length === 0;
+    if (!isPollingRead && !params.includeSmallTools) {
+      return undefined;
+    }
+    let sequence = terminalInteractionSequences.get(params.notification);
+    if (sequence === undefined) {
+      sequence = nextTerminalInteractionSequence;
+      nextTerminalInteractionSequence += 1;
+      terminalInteractionSequences.set(params.notification, sequence);
+    }
+    const targetId = notificationParams.processId || notificationParams.itemId;
+    const metrics = buildToolOutputMetrics("");
+    return {
+      ...emptyInvocationMetrics(metrics),
+      backend: params.backend,
+      category: isPollingRead ? "polling" : "shell",
+      completedAt: now,
+      invocationId: buildToolInvocationId({
+        backend: params.backend,
+        itemId: `${notificationParams.itemId}:stdin:${sequence}`,
+        threadId: notificationParams.threadId,
+        turnId: notificationParams.turnId,
+      }),
+      itemId: notificationParams.itemId,
+      normalizedCommand: isPollingRead
+        ? `poll session ${targetId}`
+        : `write stdin session ${targetId}`,
+      observedAt: now,
+      outputTruncated: false,
+      ...(notificationParams.processId
+        ? { processId: notificationParams.processId }
+        : {}),
+      sessionId: targetId,
+      status: "completed",
+      threadId: notificationParams.threadId,
+      toolName: "write_stdin",
+      ...(notificationParams.turnId
+        ? { turnId: notificationParams.turnId }
+        : {}),
+      updatedAt: now,
+    };
   }
 
   if (params.notification.method === "item/commandExecution/outputDelta") {
@@ -337,6 +449,7 @@ export function toolInvocationFromNotification(params: {
     command,
     isImageRead,
     itemType,
+    outputText: output.text,
     ...(readString(item, "server") ? { server: readString(item, "server") } : {}),
     ...(targetPath ? { targetPath } : {}),
     toolName,
@@ -527,6 +640,7 @@ export function normalizeToolInvocationCommand(params: {
   command?: string;
   isImageRead?: boolean;
   itemType?: string;
+  outputText?: string;
   server?: string;
   targetPath?: string;
   toolName: string;
@@ -542,6 +656,12 @@ export function normalizeToolInvocationCommand(params: {
       normalizedCommand: params.server
         ? `${params.server}/${toolName}`
         : toolName,
+    };
+  }
+  if (params.itemType === "sleep" || toolName === "sleep") {
+    return {
+      category: "polling",
+      normalizedCommand: "sleep",
     };
   }
   const lowerTool = toolName.toLowerCase();
@@ -566,7 +686,8 @@ export function normalizeToolInvocationCommand(params: {
   }
   if (toolName === "write_stdin") {
     const sessionId = readString(params.args, "session_id") ??
-      readString(params.args, "sessionId");
+      readString(params.args, "sessionId") ??
+      extractSessionIdFromOutput(params.outputText);
     const chars = readString(params.args, "chars");
     const isPollingRead = chars === undefined || chars.length === 0;
     return {
@@ -581,7 +702,8 @@ export function normalizeToolInvocationCommand(params: {
   if (toolName === "wait") {
     const cellId =
       readString(params.args, "cell_id")
-      ?? readString(params.args, "cellId");
+      ?? readString(params.args, "cellId")
+      ?? extractCellIdFromOutput(params.outputText);
     return {
       category: "polling",
       normalizedCommand: `wait cell ${cellId ?? "unknown"}`,
@@ -589,11 +711,30 @@ export function normalizeToolInvocationCommand(params: {
   }
 
   if (toolName === "exec") {
-    const nestedPolling = normalizeCodeModePollingCommand(
-      readString(params.args, "input") ?? readString(params.args, "code"),
-    );
+    const script = readString(params.args, "input") ?? readString(params.args, "code");
+    const nestedPolling = normalizeCodeModePollingCommand(script, params.outputText);
     if (nestedPolling) {
       return nestedPolling;
+    }
+    if (
+      !script
+      && (params.itemType === "functionCallOutput" || params.itemType === "functionCall")
+      && isEmptyPollingOutput(params.outputText)
+    ) {
+      const sessionId = extractSessionIdFromOutput(params.outputText);
+      if (sessionId) {
+        return {
+          category: "polling",
+          normalizedCommand: `poll session ${sessionId}`,
+        };
+      }
+      const cellId = extractCellIdFromOutput(params.outputText);
+      if (cellId) {
+        return {
+          category: "polling",
+          normalizedCommand: `wait cell ${cellId}`,
+        };
+      }
     }
   }
 
@@ -630,37 +771,65 @@ export function normalizeToolInvocationCommand(params: {
  */
 export function normalizeCodeModePollingCommand(
   input: string | undefined,
+  outputText?: string,
 ): NormalizedToolCommand | undefined {
-  if (!input) return undefined;
-  const nestedToolCalls = input.match(/tools\.[A-Za-z0-9_]+\s*\(/g) ?? [];
-  if (nestedToolCalls.length !== 1) return undefined;
-  const writeStdin = input.match(/tools\.write_stdin\s*\(\s*\{([\s\S]*?)\}\s*\)/);
-  if (writeStdin) {
-    const body = writeStdin[1] ?? "";
-    const chars = readJavascriptLiteralProperty(body, "chars");
-    const hasChars = hasJavascriptProperty(body, "chars");
-    if (!hasChars || chars === "") {
-      const sessionId = readJavascriptLiteralProperty(body, "session_id")
-        ?? readJavascriptLiteralProperty(body, "sessionId");
-      if (!sessionId) return undefined;
-      return {
-        category: "polling",
-        normalizedCommand: `poll session ${sessionId}`,
-      };
+  if (!input || input.length > CODE_MODE_POLLING_SCRIPT_MAX_CHARS) return undefined;
+  const nestedToolNames = [...input.matchAll(/tools\.([A-Za-z0-9_]+)\s*\(/g)]
+    .map((match) => match[1]!);
+  if (nestedToolNames.length === 0) return undefined;
+
+  if (nestedToolNames.every((name) => name === "write_stdin")) {
+    const calls = [...input.matchAll(/tools\.write_stdin\s*\(\s*\{([\s\S]*?)\}\s*\)/g)];
+    if (calls.length === nestedToolNames.length) {
+      let sharedSessionId: string | undefined;
+      for (const call of calls) {
+        const body = call[1] ?? "";
+        // Reject object spreads and computed keys because they may carry non-empty stdin.
+        if (/(?:^|,)\s*(?:\.\.\.|\[)/.test(body)) return undefined;
+        const chars = readJavascriptLiteralProperty(body, "chars");
+        const hasChars = hasJavascriptProperty(body, "chars");
+        if (hasChars && chars !== "") return undefined;
+        const sessionId = readJavascriptLiteralProperty(body, "session_id")
+          ?? readJavascriptLiteralProperty(body, "sessionId")
+          ?? (calls.length === 1 ? extractSessionIdFromOutput(outputText) : undefined);
+        if (!sessionId) return undefined;
+        if (sharedSessionId !== undefined && sharedSessionId !== sessionId) return undefined;
+        sharedSessionId = sessionId;
+      }
+      if (sharedSessionId) {
+        return {
+          category: "polling",
+          normalizedCommand: `poll session ${sharedSessionId}`,
+        };
+      }
     }
+    return undefined;
   }
 
-  const wait = input.match(/tools\.wait\s*\(\s*\{([\s\S]*?)\}\s*\)/);
-  if (wait) {
-    const body = wait[1] ?? "";
-    const cellId = readJavascriptLiteralProperty(body, "cell_id")
-      ?? readJavascriptLiteralProperty(body, "cellId");
-    if (!cellId) return undefined;
-    return {
-      category: "polling",
-      normalizedCommand: `wait cell ${cellId}`,
-    };
+  if (nestedToolNames.every((name) => name === "wait")) {
+    const calls = [...input.matchAll(/tools\.wait\s*\(\s*\{([\s\S]*?)\}\s*\)/g)];
+    if (calls.length === nestedToolNames.length) {
+      let sharedCellId: string | undefined;
+      for (const call of calls) {
+        const body = call[1] ?? "";
+        const cellId = readJavascriptLiteralProperty(body, "cell_id")
+          ?? readJavascriptLiteralProperty(body, "cellId")
+          ?? (calls.length === 1 ? extractCellIdFromOutput(outputText) : undefined);
+        if (!cellId) return undefined;
+        if (sharedCellId !== undefined && sharedCellId !== cellId) return undefined;
+        sharedCellId = cellId;
+      }
+      if (sharedCellId) {
+        return {
+          category: "polling",
+          normalizedCommand: `wait cell ${sharedCellId}`,
+        };
+      }
+    }
+    return undefined;
   }
+
+  if (nestedToolNames.length !== 1) return undefined;
 
   const nestedExecCommand = input.match(
     /tools\.exec_command\s*\(\s*\{([\s\S]*?)\}\s*\)/,
@@ -676,6 +845,125 @@ export function normalizeCodeModePollingCommand(
     };
   }
   return undefined;
+}
+
+/**
+ * Recognizes Codex `wait` / `write_stdin` responses that yielded without
+ * producing any new command or cell output (for example empty strings or
+ * `"Script running with cell ID <id>\nOutput:\n(empty)"`).
+ */
+export function isEmptyPollingOutput(output: string | undefined): boolean {
+  if (output === undefined) return true;
+  const trimmed = output.trim();
+  if (!trimmed || trimmed.toLowerCase() === "(empty)") return true;
+  if (/\b(?:Process exited with code|Script completed|Script failed)\b/i.test(trimmed)) {
+    return false;
+  }
+  const hasRunningBanner =
+    /\bScript running with cell ID\s+\S+/i.test(trimmed)
+    || /\bProcess running with session ID\s+\S+/i.test(trimmed);
+  if (!hasRunningBanner) return false;
+  const outputSection = trimmed.match(/\bOutput\s*:\s*([\s\S]*)$/i);
+  if (outputSection) {
+    const body = (outputSection[1] ?? "").trim().toLowerCase();
+    return body.length === 0 || body === "(empty)";
+  }
+  const nonMetadataLines = trimmed
+    .split(/\r\n|\r|\n/)
+    .map((line) => line.trim())
+    .filter((line) =>
+      line.length > 0
+      && !/^(?:Chunk ID|Wall time|Original token count)\s*:/i.test(line)
+      && !/^Script running with cell ID\s+\S+\.?$/i.test(line)
+      && !/^Process running with session ID\s+\S+\.?$/i.test(line),
+    );
+  return nonMetadataLines.length === 0;
+}
+
+export function extractCellIdFromOutput(
+  output: string | undefined,
+): string | undefined {
+  return output?.match(/\bScript running with cell ID\s+[`"'(]*([^\s.,:;`"'()]+)/i)?.[1];
+}
+
+export function extractSessionIdFromOutput(
+  output: string | undefined,
+): string | undefined {
+  return output?.match(/\bProcess running with session ID\s+[`"'(]*([^\s.,:;`"'()]+)/i)?.[1];
+}
+
+export function extractPollingYieldTimeMs(params: {
+  args?: Record<string, unknown>;
+  toolName: string;
+}): number | undefined {
+  const direct =
+    readNonNegativeNumber(params.args, "yield_time_ms")
+    ?? readNonNegativeNumber(params.args, "yieldTimeMs");
+  if (direct !== undefined) {
+    return direct;
+  }
+  if (params.toolName !== "exec") {
+    return undefined;
+  }
+  const input = readString(params.args, "input") ?? readString(params.args, "code");
+  if (!input || input.length > CODE_MODE_POLLING_SCRIPT_MAX_CHARS) {
+    return undefined;
+  }
+  const calls = [
+    ...input.matchAll(/tools\.(?:write_stdin|wait)\s*\(\s*\{([\s\S]*?)\}\s*\)/g),
+  ];
+  let maxYield: number | undefined;
+  for (const call of calls) {
+    const body = call[1] ?? "";
+    const raw =
+      readJavascriptLiteralProperty(body, "yield_time_ms")
+      ?? readJavascriptLiteralProperty(body, "yieldTimeMs");
+    if (raw === undefined) continue;
+    const parsed = Number(raw.replaceAll("_", ""));
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      maxYield = maxYield === undefined ? Math.floor(parsed) : Math.max(maxYield, Math.floor(parsed));
+    }
+  }
+  return maxYield;
+}
+
+export function pollingMetadataFromNotification(params: {
+  notification: AppServerNotification;
+  hadOutputDeltaSinceLastPoll?: boolean;
+}): PollingObservationMetadata | undefined {
+  if (params.notification.method === "item/commandExecution/terminalInteraction") {
+    const notificationParams = params.notification.params as { stdin?: string };
+    const isPollingRead =
+      notificationParams.stdin === undefined
+      || notificationParams.stdin.length === 0;
+    if (!isPollingRead) return undefined;
+    return {
+      emptyPollOutput: params.hadOutputDeltaSinceLastPoll !== true,
+    };
+  }
+  if (params.notification.method !== "item/completed") {
+    return undefined;
+  }
+  const notificationParams = readRecord(params.notification.params);
+  const item = readRecord(notificationParams?.item);
+  if (!item) return undefined;
+  const itemType = readString(item, "type");
+  if (!itemType || !ACCOUNTED_TOOL_ITEM_TYPES.has(itemType)) return undefined;
+  const args = readToolArguments(item);
+  const registeredToolName =
+    readString(item, "toolName")
+    ?? readString(item, "tool_name")
+    ?? readString(item, "tool")
+    ?? readString(item, "name")
+    ?? itemType;
+  const toolName = gatewayInvocationName(registeredToolName, args) ?? registeredToolName;
+  const output = readToolOutput(item);
+  const yieldTimeMs = extractPollingYieldTimeMs({ args, toolName });
+  const emptyPollOutput = isEmptyPollingOutput(output.text);
+  return {
+    emptyPollOutput,
+    ...(yieldTimeMs !== undefined ? { yieldTimeMs } : {}),
+  };
 }
 
 /** Bounded, redacted evidence for the optional Luna polling review. */
@@ -709,14 +997,18 @@ function readJavascriptLiteralProperty(
 ): string | undefined {
   const escapedProperty = property.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const match = objectBody.match(
-    new RegExp(`(?:^|[,\\s])${escapedProperty}\\s*:\\s*(?:(["'\x60])([\\s\\S]*?)\\1|(-?\\d+(?:\\.\\d+)?))`),
+    new RegExp(
+      `(?:^|[,\\s])(?:["'])?${escapedProperty}(?:["'])?\\s*:\\s*(?:(["'\x60])([\\s\\S]*?)\\1|(-?\\d+(?:_\\d+)*(?:\\.\\d+)?))`,
+    ),
   );
   return match?.[2] ?? match?.[3];
 }
 
 function hasJavascriptProperty(objectBody: string, property: string): boolean {
   const escapedProperty = property.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`(?:^|[,\\s])${escapedProperty}\\s*:`).test(objectBody);
+  return new RegExp(
+    `(?:^|,)\\s*(?:(["'])${escapedProperty}\\1\\s*:|${escapedProperty}\\s*(?::|,|$))`,
+  ).test(objectBody);
 }
 
 function pollingTargetIdFromNormalizedCommand(
@@ -726,8 +1018,8 @@ function pollingTargetIdFromNormalizedCommand(
 }
 
 export function detectNoisyPolling(params: {
-  current: ThreadToolInvocationRecord;
-  recent: ThreadToolInvocationRecord[];
+  current: PollingToolInvocationRecord;
+  recent: PollingToolInvocationRecord[];
   now?: number;
 }): NoisyPollingDetection | undefined {
   const current = params.current;
@@ -739,7 +1031,11 @@ export function detectNoisyPolling(params: {
     || current.normalizedCommand?.startsWith("wait cell ") === true;
   const isShellDelay =
     current.category === "polling"
-    && current.normalizedCommand?.startsWith("sleep ") === true;
+    && (
+      current.toolName === "sleep"
+      || current.normalizedCommand === "sleep"
+      || current.normalizedCommand?.startsWith("sleep ") === true
+    );
   const isTurnScopedPolling = isDeferredWait || isShellDelay;
   if (
     (!isSessionPoll && !isTurnScopedPolling) ||
@@ -753,7 +1049,7 @@ export function detectNoisyPolling(params: {
 
   const now = params.now ?? current.observedAt;
   const lookbackSince = now - NOISY_POLL_LOOKBACK_MS;
-  const uniqueRecords = new Map<string, ThreadToolInvocationRecord>();
+  const uniqueRecords = new Map<string, PollingToolInvocationRecord>();
   for (const record of [...params.recent, current]) {
     uniqueRecords.set(record.invocationId, record);
   }
@@ -784,11 +1080,34 @@ export function detectNoisyPolling(params: {
       interval >= NOISY_POLL_MIN_INTERVAL_MS &&
       interval <= NOISY_POLL_MAX_INTERVAL_MS,
   );
+  const recentFive = records.slice(-NOISY_POLL_MIN_INVOCATIONS);
+  const recentFiveIntervals = recentFive
+    .slice(1)
+    .map((record, index) => record.observedAt - recentFive[index]!.observedAt);
+  const isShortEmptyPollBurst =
+    (isSessionPoll || isDeferredWait)
+    && recentFive.every((record) =>
+      record.emptyPollOutput === true
+      || (record.emptyPollOutput === undefined && record.outputChars === 0)
+      || (record.yieldTimeMs !== undefined && record.yieldTimeMs <= SHORT_POLL_YIELD_THRESHOLD_MS),
+    )
+    && recentFiveIntervals.every(
+      (interval) => interval >= 0 && interval <= NOISY_POLL_MAX_INTERVAL_MS,
+    )
+    && (
+      recentFive[recentFive.length - 1]!.observedAt - recentFive[0]!.observedAt > 0
+      || recentFive.some(
+        (record) => record.yieldTimeMs !== undefined && record.yieldTimeMs <= SHORT_POLL_YIELD_THRESHOLD_MS,
+      )
+    );
   const totalOutputChars = records.reduce(
     (sum, record) => sum + record.outputChars,
     0,
   );
-  if (pollLikeIntervals.length < NOISY_POLL_MIN_INVOCATIONS - 1) {
+  if (
+    pollLikeIntervals.length < NOISY_POLL_MIN_INVOCATIONS - 1
+    && !isShortEmptyPollBurst
+  ) {
     return undefined;
   }
 
@@ -807,6 +1126,10 @@ export function detectNoisyPolling(params: {
     invocation: current,
     reason: "repeated queued checks are waking the model and replaying accumulated context",
   });
+
+  const retainedRecords = records.length > MAX_INCIDENT_RETAINED_CASES
+    ? records.slice(-MAX_INCIDENT_RETAINED_CASES)
+    : records;
 
   return {
     alert: {
@@ -835,11 +1158,11 @@ export function detectNoisyPolling(params: {
       totalOutputChars,
       updatedAt: now,
     },
-    cases: Object.fromEntries(records.map((record) => [
+    cases: Object.fromEntries(retainedRecords.map((record) => [
       record.invocationId,
       { outputChars: record.outputChars },
     ])),
-    invocationIds: records.map((record) => record.invocationId),
+    invocationIds: retainedRecords.map((record) => record.invocationId),
     lookbackSince,
   };
 }
@@ -1745,6 +2068,9 @@ function serializeToolOutputValue(value: unknown): string | undefined {
   if (value === undefined || value === null) {
     return undefined;
   }
+  if (Array.isArray(value) && value.length > 0 && value.every(isTextContentItem)) {
+    return value.map((item) => item.text).join("\n");
+  }
   try {
     return JSON.stringify(value);
   } catch {
@@ -1753,6 +2079,21 @@ function serializeToolOutputValue(value: unknown): string | undefined {
     // unserializable result, skip accounting instead of breaking event fanout.
     return undefined;
   }
+}
+
+function isTextContentItem(
+  value: unknown,
+): value is { type: "input_text" | "output_text" | "text"; text: string } {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return false;
+  }
+  const record = value as Record<string, unknown>;
+  return (
+    (record.type === "input_text"
+      || record.type === "output_text"
+      || record.type === "text")
+    && typeof record.text === "string"
+  );
 }
 
 function readExitCode(
@@ -1807,6 +2148,14 @@ function readNumber(
   return typeof value === "number" && Number.isFinite(value)
     ? Math.floor(value)
     : undefined;
+}
+
+function readNonNegativeNumber(
+  record: Record<string, unknown> | undefined,
+  key: string,
+): number | undefined {
+  const value = readNumber(record, key);
+  return value !== undefined && value >= 0 ? value : undefined;
 }
 
 function readBoolean(
