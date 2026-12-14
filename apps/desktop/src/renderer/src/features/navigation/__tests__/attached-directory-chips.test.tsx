@@ -32,3 +32,17 @@ it.each([false, true])("merges attachment metadata before rendering unique direc
   view.rerender(<ThreadMetaChips thread={materialize(true)} includeLinkedDirectories />);
   expect(error.mock.calls.filter((args) => args.some((arg) => String(arg).includes("same key")))).toEqual([]);
 });
+
+// The owner sends at most 16 folders and flags the rest as cut. A 17-folder
+// thread drew 16 folder chips and nothing to say one was missing.
+it.each([false, true])("ends a cut folder list with a more chip (truncated=%s)", (truncated) => {
+  const linkedDirectories: LinkedDirectorySummary[] = Array.from({ length: 16 }, (_, index) => (
+    { id: `/repos/repo-${index}`, path: `/repos/repo-${index}`, label: `repo-${index}`, kind: "local" }));
+  const thread = { id: "cut", source: "codex", title: "Cut", titleSource: "explicit", inbox: { unread: false },
+    linkedDirectories, ...(truncated ? { linkedDirectoriesTruncated: true } : {}) } as unknown as NavigationThreadSummary;
+  const view = render(<ThreadMetaChips thread={thread} includeLinkedDirectories />);
+  const folderChips = [...view.container.querySelectorAll("[data-card-fact='folder']")];
+  expect(folderChips.filter((chip) => chip.matches(".path-copy-target"))).toHaveLength(16);
+  const last = folderChips.at(-1);
+  expect(last?.textContent).toBe(truncated ? "+ more" : "repo-15");
+});

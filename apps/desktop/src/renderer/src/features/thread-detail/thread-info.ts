@@ -100,7 +100,7 @@ export function threadInfoFacts(row: ThreadLinkRow): ThreadInfoFacts {
  * An owner sends at most 16 folders per row and marks the rest as cut, so a
  * card counts what it lists as a floor, never as the thread's total.
  */
-function folderListTruncated(thread: object): boolean {
+export function folderListTruncated(thread: object): boolean {
   return "linkedDirectoriesTruncated" in thread && thread.linkedDirectoriesTruncated === true;
 }
 

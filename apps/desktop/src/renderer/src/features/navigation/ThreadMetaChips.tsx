@@ -48,6 +48,7 @@ import {
   extractThreadWorkProgress,
   resolveHeldValue,
 } from "./thread-row-work-progress";
+import { folderListTruncated } from "../thread-detail/thread-info";
 
 const NO_WAITS: OperatorWait[] = [];
 
@@ -387,7 +388,7 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
               ]),
             ).values(),
           ]
-        : thread.linkedDirectories.map((directory) => {
+        : [...thread.linkedDirectories.map((directory) => {
             const copyPath =
               directory.kind === "worktree"
                 ? directory.worktreePath ?? directory.path
@@ -411,7 +412,18 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
                 <span className="thread-row__chip-label">{directory.label}</span>
               </CopyableThreadChip>
             );
-          })
+          }),
+          // The owner sends at most 16 folders; say that the row lists only some.
+          ...(folderListTruncated(thread) ? [(
+            <span
+              key={`${thread.id}:more-folders`}
+              className="thread-row__chip thread-row__chip--muted"
+              data-card-fact="folder"
+            >
+              <span aria-hidden="true" className="thread-row__chip-icon"><FolderIcon size={12} /></span>
+              <span className="thread-row__chip-label">+ more</span>
+            </span>
+          )] : [])]
       : (
           <span className="thread-row__chip thread-row__chip--muted">
             No linked directory
