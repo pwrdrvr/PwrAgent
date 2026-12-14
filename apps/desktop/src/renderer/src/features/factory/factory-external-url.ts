@@ -80,6 +80,42 @@ export function factoryExternalTrackerName(origin: string | undefined): string |
   }
 }
 
+export interface FactoryIssueTrackerClassificationInput {
+  key: string;
+  source?: string;
+  kind?: string;
+  redMain?: unknown;
+}
+
+/**
+ * Resolves the canonical human-readable tracker name for a delivery-loop issue,
+ * matching Backlog intake and Dry-run plan classification when `source` or
+ * `kind` is omitted.
+ */
+export function factoryIssueExternalTrackerName(
+  issue: FactoryIssueTrackerClassificationInput | undefined,
+): string | undefined {
+  if (!issue) return undefined;
+  if (issue.kind === "red_main" || issue.redMain) {
+    return factoryExternalTrackerName("github-ci");
+  }
+  if (
+    issue.source === "local_todo"
+    || issue.source === "local_brief"
+    || issue.kind === "todo"
+    || issue.kind === "brief"
+  ) {
+    return undefined;
+  }
+  if (issue.source === "github" || /^#\d+$/.test(issue.key)) {
+    return factoryExternalTrackerName("github");
+  }
+  if (issue.source === "atlassian") {
+    return factoryExternalTrackerName("atlassian");
+  }
+  return factoryExternalTrackerName(issue.source ?? "linear");
+}
+
 /**
  * Builds an accessible label for a direct tracker link while strictly preserving
  * the visible label text as a contiguous whole-word subsequence (WCAG 2.5.3).

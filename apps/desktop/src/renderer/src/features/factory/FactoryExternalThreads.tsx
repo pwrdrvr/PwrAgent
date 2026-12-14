@@ -5,10 +5,11 @@ import type {
   FactoryDeliveryLoopSnapshot,
 } from "@pwragent/shared/factory-delivery-loop";
 import { HandoffIcon, JumpToIcon, LightningIcon, ThreadIcon } from "../../icons";
+import { openExternalUrl } from "../../lib/open-external-url";
 import { useModalDialog } from "../../lib/useModalDialog";
 import { FactoryChip } from "./FactoryPrimitives";
 import { FactoryTrackerLink } from "./FactoryTrackerLink";
-import { factoryExternalTrackerName, openSafeFactoryExternalUrl } from "./factory-external-url";
+import { factoryIssueExternalTrackerName, parseSafeFactoryExternalUrl } from "./factory-external-url";
 import "./factory-external-threads.css";
 
 export interface FactoryAdoptTarget {
@@ -49,9 +50,7 @@ function IssueKey({
     <FactoryTrackerLink
       url={externalUrl}
       label={issueKey}
-      trackerName={factoryExternalTrackerName(
-        issue?.kind === "red_main" ? "github-ci" : (issue?.source ?? "linear"),
-      )}
+      trackerName={factoryIssueExternalTrackerName(issue)}
       prefix={mark}
       statusDetail={label}
       fallbackTitle={label}
@@ -150,6 +149,9 @@ export function FactoryExternalRows(props: {
       )),
       ...issuesWithoutThreads.map((issue) => {
         const hold = snapshot.dispatchHoldsByIssueId?.[issue.id];
+        const safePrUrl = hold?.kind === "open_pr" && hold.prUrl
+          ? parseSafeFactoryExternalUrl(hold.prUrl)
+          : undefined;
         return (
           <div
             key={`${snapshot.projectKey}:${issue.id}`}
@@ -169,11 +171,11 @@ export function FactoryExternalRows(props: {
               <div className="factory-brow__title">{issue.title}</div>
               <div className="factory-brow__owner"><HandoffIcon size={12} /> <span>{hold?.reason}</span></div>
             </div>
-            {hold?.kind === "open_pr" && (onJumpToPr || hold.prUrl) ? (
+            {hold?.kind === "open_pr" && (onJumpToPr || safePrUrl) ? (
               <div className="factory-brow__act">
                 <button type="button" className="button button--secondary factory-btn--sm" onClick={() => {
-                  if (onJumpToPr) onJumpToPr(hold.prNumber, snapshot.projectKey, hold.prUrl);
-                  else if (hold.prUrl) openSafeFactoryExternalUrl(hold.prUrl);
+                  if (onJumpToPr) onJumpToPr(hold.prNumber, snapshot.projectKey, safePrUrl);
+                  else if (safePrUrl) openExternalUrl(safePrUrl);
                 }}>
                   <JumpToIcon size={12} /> Open PR
                 </button>

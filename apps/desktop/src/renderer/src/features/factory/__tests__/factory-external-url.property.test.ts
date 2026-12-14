@@ -2,6 +2,7 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
   buildFactoryTrackerLinkLabel,
+  factoryIssueExternalTrackerName,
   parseSafeFactoryExternalUrl,
   resolveBacklogRowActions,
 } from "../factory-external-url";
@@ -239,6 +240,37 @@ describe("factory-external-url properties", () => {
         },
       ),
       { numRuns: 50 },
+    );
+  });
+
+  it("classifies #N GitHub issues and redMain-carrying issues as GitHub regardless of omitted source or kind", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 1, max: 99_999 }),
+        fc.option(fc.constantFrom("linear", "github", "atlassian", "local_todo", "local_brief"), { nil: undefined }),
+        fc.boolean(),
+        (num, source, hasRedMain) => {
+          // Any redMain-carrying issue is always classified as GitHub, even without kind: "red_main" or source.
+          if (hasRedMain) {
+            expect(
+              factoryIssueExternalTrackerName({
+                key: `CI-${num}`,
+                source,
+                redMain: { repository: "org/repo", workflowName: "ci", runId: String(num) },
+              }),
+            ).toBe("GitHub");
+          }
+
+          // Any #N issue with omitted source is always classified as GitHub, never Linear.
+          expect(
+            factoryIssueExternalTrackerName({
+              key: `#${num}`,
+              source: undefined,
+            }),
+          ).toBe("GitHub");
+        },
+      ),
+      { numRuns: 100 },
     );
   });
 });

@@ -56,6 +56,7 @@ import { FactoryConfluencePrdRow } from "./FactoryTrackerRows";
 import { FactoryTrackerLink } from "./FactoryTrackerLink";
 import {
   factoryExternalTrackerName,
+  factoryIssueExternalTrackerName,
   parseSafeFactoryExternalUrl,
   resolveBacklogRowActions,
   type SafeFactoryExternalUrl,
@@ -1112,7 +1113,8 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
             continue;
           }
           const isLocal = issue.source === "local_todo" || issue.source === "local_brief";
-          const isGithub = !isLocal && (issue.source === "github" || /^#\d+$/.test(issue.key) || issue.kind === "red_main");
+          const isRedMain = issue.kind === "red_main" || Boolean(issue.redMain);
+          const isGithub = !isLocal && (issue.source === "github" || /^#\d+$/.test(issue.key) || isRedMain);
           const isJira = !isLocal && !isGithub && issue.source === "atlassian";
           const origin: UnifiedBacklogRow["origin"] = isLocal ? "todo" : isGithub ? "github" : isJira ? "jira" : "linear";
           const firstBlocker = issue.blockedBy?.find((blocker) => {
@@ -1129,7 +1131,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
           const originLabel = isLocal
             ? `Local ${issue.key}`
             : isGithub
-              ? (issue.kind === "red_main"
+              ? (isRedMain
                 ? `GitHub CI · ${issue.redMain?.workflowName ?? issue.key}`
                 : `Issue ${issue.key}`)
               : isJira
@@ -2166,9 +2168,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                             <FactoryTrackerLink
                               url={issue.externalUrl ?? issue.redMain?.url}
                               label={issue.key}
-                              trackerName={factoryExternalTrackerName(
-                                issue.kind === "red_main" ? "github-ci" : (issue.source ?? "linear"),
-                              )}
+                              trackerName={factoryIssueExternalTrackerName(issue)}
                               className="factory-mono factory-loop-pipe__id"
                             />
                             <span className="factory-loop-pipe__title">{issue.title}</span>

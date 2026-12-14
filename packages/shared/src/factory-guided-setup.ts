@@ -1025,7 +1025,7 @@ function mapIssueSource(issue: FactoryDeliveryLoopIssueInput): FactoryDryRunSour
   if (issue.source === "local_todo" || issue.source === "local_brief" || issue.kind === "todo" || issue.kind === "brief") {
     return "todo";
   }
-  if (issue.source === "github") return "github";
+  if (issue.source === "github" || /^#\d+$/.test(issue.key)) return "github";
   if (issue.source === "atlassian") return "jira";
   return "linear";
 }

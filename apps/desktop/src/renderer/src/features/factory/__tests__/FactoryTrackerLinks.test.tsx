@@ -516,4 +516,149 @@ describe("Factory direct tracker links", () => {
       "https://acme.atlassian.net/wiki/pages/123/Spec",
     );
   });
+
+  it("fails closed on unsafe hold.prUrl in FactoryExternalRows both with and without onJumpToPr", () => {
+    const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
+    const unsafeHoldSnapshot = makeSnapshot(
+      [
+        makeIssue({
+          id: "ext-pr-unsafe",
+          key: "PWR-810",
+          source: "linear",
+          state: "in_progress",
+          title: "External open PR with hostile URL",
+          externalUrl: "https://linear.app/pwrdrvr/issue/PWR-810",
+        }),
+        makeIssue({
+          id: "ext-pr-safe",
+          key: "PWR-811",
+          source: "linear",
+          state: "in_progress",
+          title: "External open PR with valid URL",
+          externalUrl: "https://linear.app/pwrdrvr/issue/PWR-811",
+        }),
+      ],
+      {
+        dispatchHoldsByIssueId: {
+          "ext-pr-unsafe": {
+            kind: "open_pr",
+            reason: "Open PR #701 already tracks this issue",
+            prNumber: 701,
+            prUrl: "javascript:alert(1)",
+          },
+          "ext-pr-safe": {
+            kind: "open_pr",
+            reason: "Open PR #702 already tracks this issue",
+            prNumber: 702,
+            prUrl: "https://github.com/pwrdrvr/PwrAgnt/pull/702",
+          },
+        },
+      },
+    );
+
+    // Without onJumpToPr: unsafe PR URL hides the Open PR button (no dead control); safe PR URL opens directly.
+    const withoutJump = render(
+      <FactoryExternalRows
+        snapshots={[unsafeHoldSnapshot]}
+        projectLabels={new Map([[PROJECT.key, PROJECT.label]])}
+        onOpenThread={vi.fn()}
+      />,
+    );
+    const unsafeRow = screen.getByText("External open PR with hostile URL").closest("[role='listitem']") as HTMLElement;
+    expect(within(unsafeRow).queryByRole("button", { name: /Open PR/i })).toBeNull();
+    const safeRow = screen.getByText("External open PR with valid URL").closest("[role='listitem']") as HTMLElement;
+    fireEvent.click(within(safeRow).getByRole("button", { name: /Open PR/i }));
+    expect(openSpy).toHaveBeenLastCalledWith(
+      "https://github.com/pwrdrvr/PwrAgnt/pull/702",
+      "_blank",
+      "noopener,noreferrer",
+    );
+    withoutJump.unmount();
+
+    // With onJumpToPr: unsafe PR URL is stripped to undefined (never passed raw); safe PR URL is passed validated.
+    const onJumpToPr = vi.fn();
+    const withJump = render(
+      <FactoryExternalRows
+        snapshots={[unsafeHoldSnapshot]}
+        projectLabels={new Map([[PROJECT.key, PROJECT.label]])}
+        onOpenThread={vi.fn()}
+        onJumpToPr={onJumpToPr}
+      />,
+    );
+    const unsafeRowWithJump = screen.getByText("External open PR with hostile URL").closest("[role='listitem']") as HTMLElement;
+    fireEvent.click(within(unsafeRowWithJump).getByRole("button", { name: /Open PR/i }));
+    expect(onJumpToPr).toHaveBeenLastCalledWith(701, PROJECT.key, undefined);
+    const safeRowWithJump = screen.getByText("External open PR with valid URL").closest("[role='listitem']") as HTMLElement;
+    fireEvent.click(within(safeRowWithJump).getByRole("button", { name: /Open PR/i }));
+    expect(onJumpToPr).toHaveBeenLastCalledWith(
+      702,
+      PROJECT.key,
+      "https://github.com/pwrdrvr/PwrAgnt/pull/702",
+    );
+    withJump.unmount();
+  });
+
+  it("labels #N GitHub issues and redMain-only issues as GitHub (not Linear) in pipeline and external threads when source is omitted", () => {
+    const omittedSourceIssues = [
+      makeIssue({
+        id: "gh-omitted",
+        key: "#123",
+        source: undefined,
+        state: "in_progress",
+        title: "GitHub issue with omitted source",
+        externalUrl: "https://github.com/pwrdrvr/PwrAgnt/issues/123",
+      }),
+      makeIssue({
+        id: "red-main-only",
+        key: "CI-99",
+        source: undefined,
+        kind: undefined,
+        state: "in_progress",
+        title: "Red main failure carrying redMain metadata without kind",
+        externalUrl: undefined,
+        redMain: {
+          repository: "pwrdrvr/PwrAgnt",
+          workflowName: "desktop-ci",
+          runId: "99",
+          url: "https://github.com/pwrdrvr/PwrAgnt/actions/runs/99",
+        },
+      }),
+    ];
+
+    // 1. Delivery loop pipeline in FactoryBacklogView
+    const pipeRender = render(
+      <FactoryBacklogView
+        scope={PROJECT.key}
+        projects={[PROJECT]}
+        todos={[]}
+        startHostOptions={[]}
+        deliveryLoopProject={PROJECT}
+        deliveryLoopSnapshot={makeSnapshot(omittedSourceIssues)}
+        onDeliveryLoopCommand={vi.fn(async () => true)}
+        onOpenThread={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Open #123 in GitHub" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Open CI-99 in GitHub" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: /in Linear/i })).toBeNull();
+    pipeRender.unmount();
+
+    // 2. External threads rows in FactoryExternalRows
+    const externalRender = render(
+      <FactoryExternalRows
+        snapshots={[makeSnapshot(omittedSourceIssues, {
+          dispatchHoldsByIssueId: {
+            "gh-omitted": { kind: "tracker_in_progress", reason: "In progress externally" },
+            "red-main-only": { kind: "tracker_in_progress", reason: "In progress externally" },
+          },
+        })]}
+        projectLabels={new Map([[PROJECT.key, PROJECT.label]])}
+        onOpenThread={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Open #123 in GitHub (In Progress)" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Open CI-99 in GitHub (In Progress)" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: /in Linear/i })).toBeNull();
+    externalRender.unmount();
+  });
 });

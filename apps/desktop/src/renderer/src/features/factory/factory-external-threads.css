@@ -79,7 +79,7 @@
   border-radius: 4px;
 }
 
-.factory-outside__key.factory-tracker-link {
+:where(.factory-outside__key).factory-tracker-link {
   margin: 0;
   padding: 1px 5px;
   border: 1px solid var(--border-subtle);

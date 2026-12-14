@@ -854,6 +854,28 @@ test.describe("FactoryWindow & FactoryViewBar geometric, popover, and a11y invar
         const linearRow = linearLink.locator("xpath=ancestor::*[@role='listitem']");
         await expect(linearRow.locator(".factory-brow-menu-wrap")).toHaveCount(0);
 
+        // Monospace typography and hover color transitions must not be clobbered by .factory-tracker-link cascade rules.
+        const pipeStyleRest = await pipeLink.evaluate((el) => {
+          const probe = document.createElement("span");
+          probe.className = "factory-mono";
+          probe.style.color = "var(--text-primary)";
+          document.body.appendChild(probe);
+          const expectedMono = getComputedStyle(probe).fontFamily;
+          const expectedPrimary = getComputedStyle(probe).color;
+          probe.remove();
+          const style = getComputedStyle(el);
+          return {
+            fontFamily: style.fontFamily,
+            restColor: style.color,
+            expectedMono,
+            expectedPrimary,
+          };
+        });
+        expect(pipeStyleRest.fontFamily).toBe(pipeStyleRest.expectedMono);
+        expect(pipeStyleRest.restColor).not.toBe(pipeStyleRest.expectedPrimary);
+        await pipeLink.hover();
+        await expect.poll(async () => pipeLink.evaluate((el) => getComputedStyle(el).color)).toBe(pipeStyleRest.expectedPrimary);
+
         // Clicking opens externalUrl directly without opening any menu.
         await linearLink.click();
         await githubLink.click();

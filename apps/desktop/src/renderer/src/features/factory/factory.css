@@ -6730,7 +6730,6 @@
   border: 0;
   border-radius: 4px;
   background: transparent;
-  font-family: inherit;
   line-height: inherit;
   letter-spacing: inherit;
   text-align: left;
@@ -8839,7 +8838,7 @@
   justify-self: start;
 }
 
-.factory-loop-pipe__id.factory-tracker-link {
+:where(.factory-loop-pipe__id).factory-tracker-link {
   color: var(--text-secondary);
 }
 
