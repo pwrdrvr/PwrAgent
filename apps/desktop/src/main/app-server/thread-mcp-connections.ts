@@ -240,11 +240,13 @@ export class ThreadMcpConnections {
     connectionIds?: readonly string[];
     inheritedNames?: readonly string[];
     cwd?: string;
+    isolateFromInherited?: boolean;
   }): Promise<string[]> {
     const inheritedNames = params.inheritedNames;
-    if (!inheritedNames?.length) return [];
+    if (params.isolateFromInherited || !inheritedNames?.length) return [];
+    const inheritedSet = new Set(inheritedNames);
     const disabled = new Set<string>(
-      this.codexAuthFailedTracker.disabledServerNames().filter((name) => inheritedNames.includes(name)),
+      this.codexAuthFailedTracker.disabledServerNames().filter((name) => inheritedSet.has(name)),
     );
     const selectedIds = params.connectionIds?.filter(Boolean) ?? [];
     if (selectedIds.length > 0) {
@@ -389,6 +391,7 @@ export class ThreadMcpConnections {
         connectionIds: registrations.map(({ connectionId }) => connectionId),
         inheritedNames,
         cwd: params.cwd,
+        isolateFromInherited: !providerEnabled,
       });
       const baseConfig = buildCodexConnectionMcpConfig(bridgeRegistrations, inheritedNames, {
         isolateFromInherited: !providerEnabled,

@@ -1047,11 +1047,66 @@ export async function resolveAgentMcpCopyRequests(
   return results;
 }
 
+const MAX_PROVIDER_MCP_CONFIG_CACHE_ENTRIES = 64;
+
+type CachedProviderMcpConfigFile = {
+  mtimeMs: number;
+  size: number;
+  entries: DiscoveredAgentMcpEntry[];
+};
+
+const providerMcpConfigFileCache = new Map<string, CachedProviderMcpConfigFile>();
+
+async function readCachedProviderMcpConfigEntries(
+  spec: ConfigSourceSpec,
+  onConfigFileRead?: (configPath: string) => void,
+): Promise<readonly DiscoveredAgentMcpEntry[]> {
+  const cacheKey = JSON.stringify([spec.configPath, spec.claudeProjectDirectories ?? []]);
+  let info;
+  try {
+    info = await stat(spec.configPath);
+  } catch {
+    providerMcpConfigFileCache.delete(cacheKey);
+    return [];
+  }
+  if (!info.isFile() || info.size > MAX_CONFIG_FILE_BYTES) {
+    providerMcpConfigFileCache.delete(cacheKey);
+    return [];
+  }
+  const cached = providerMcpConfigFileCache.get(cacheKey);
+  if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
+    // Refresh LRU order.
+    providerMcpConfigFileCache.delete(cacheKey);
+    providerMcpConfigFileCache.set(cacheKey, cached);
+    return cached.entries;
+  }
+  onConfigFileRead?.(spec.configPath);
+  const readResult = await readBoundedConfigFile(spec.configPath);
+  if (readResult.status !== "ok") {
+    providerMcpConfigFileCache.delete(cacheKey);
+    return [];
+  }
+  const entries = extractEntriesFromConfigText(spec, readResult.text).entries;
+  providerMcpConfigFileCache.delete(cacheKey);
+  providerMcpConfigFileCache.set(cacheKey, {
+    mtimeMs: info.mtimeMs,
+    size: info.size,
+    entries,
+  });
+  while (providerMcpConfigFileCache.size > MAX_PROVIDER_MCP_CONFIG_CACHE_ENTRIES) {
+    const oldest = providerMcpConfigFileCache.keys().next().value;
+    if (oldest === undefined) break;
+    providerMcpConfigFileCache.delete(oldest);
+  }
+  return entries;
+}
+
 /**
  * Read active (non-disabled) MCP servers configured directly for a specific
  * provider CLI (`claude_code` or `codex`) from allowlisted user and project
- * config files. Used for deduplicating PwrAgent managed bridges against
- * servers the provider already loads directly; never touches auth files.
+ * config files. Uses a bounded stat-validated cache so repeated turns do not
+ * re-read unchanged multi-MB config files, and applies project-over-user scope
+ * precedence so project-level disabled entries shadow user-level servers.
  */
 export async function readProviderConfiguredMcpServers(options: {
   sourceId: "claude_code" | "codex";
@@ -1059,6 +1114,7 @@ export async function readProviderConfiguredMcpServers(options: {
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
   projectDirectories?: readonly string[];
+  onConfigFileRead?: (configPath: string) => void;
 }): Promise<DiscoveredAgentMcpEntry[]> {
   const specs = buildAgentMcpConfigSources(options).filter(
     (spec) => spec.sourceId === options.sourceId,
@@ -1078,22 +1134,24 @@ export async function readProviderConfiguredMcpServers(options: {
       });
     }
   }
-  const readResults = await Promise.all(
-    specs.map(async (spec) => ({
-      spec,
-      readResult: await readBoundedConfigFile(spec.configPath),
-    })),
+  // Evaluate user-scoped configs before project-scoped configs so a disabled
+  // entry in a higher-precedence project config shadows an active user server.
+  const orderedSpecs = [
+    ...specs.filter((spec) => spec.scope !== "project"),
+    ...specs.filter((spec) => spec.scope === "project"),
+  ];
+  const fileEntries = await Promise.all(
+    orderedSpecs.map((spec) => readCachedProviderMcpConfigEntries(spec, options.onConfigFileRead)),
   );
-  const entries: DiscoveredAgentMcpEntry[] = [];
-  const seenImportIds = new Set<string>();
-  for (const { spec, readResult } of readResults) {
-    if (readResult.status !== "ok") continue;
-    const extracted = extractEntriesFromConfigText(spec, readResult.text);
-    for (const entry of extracted.entries) {
-      if (entry.draft.disabled || seenImportIds.has(entry.importId)) continue;
-      seenImportIds.add(entry.importId);
-      entries.push(entry);
+  const activeByServerName = new Map<string, DiscoveredAgentMcpEntry>();
+  for (const entries of fileEntries) {
+    for (const entry of entries) {
+      if (entry.draft.disabled) {
+        activeByServerName.delete(entry.serverName);
+      } else {
+        activeByServerName.set(entry.serverName, entry);
+      }
     }
   }
-  return entries;
+  return [...activeByServerName.values()];
 }

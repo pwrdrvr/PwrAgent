@@ -11642,6 +11642,7 @@ export class DesktopBackendRegistry {
           connectionIds: preparedMcpRegistrations.map(({ server }) => server.name),
           inheritedNames: inheritedCodexMcpServerNames,
           cwd,
+          isolateFromInherited,
         })
       : undefined;
     const connectionMcpConfig = buildCodexConnectionMcpConfig(
@@ -17228,6 +17229,7 @@ export class DesktopBackendRegistry {
       connectionIds: registrations.map(({ server }) => server.name),
       inheritedNames,
       cwd: resolvedCwd,
+      isolateFromInherited,
     });
     return buildCodexConnectionMcpConfig(registrations, inheritedNames, {
       isolateFromInherited,

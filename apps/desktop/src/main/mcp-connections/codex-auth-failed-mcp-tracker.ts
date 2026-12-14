@@ -3,6 +3,8 @@ import { PWRAGENT_MCP_SERVER_PREFIX } from "../../shared/tool-activity";
 
 /** How long a known auth-failed inherited Codex MCP server stays gated before retrying. */
 export const CODEX_AUTH_FAILED_MCP_COOLDOWN_MS = 30 * 60_000;
+/** Hard cap on tracked failed server names so pathological churn cannot leak memory. */
+export const MAX_TRACKED_AUTH_FAILED_SERVERS = 512;
 
 const AUTH_FAILURE_PATTERNS: readonly RegExp[] = [
   /\bnot[_\s-]?logged[_\s-]?in\b/iu,
@@ -56,6 +58,26 @@ export class CodexAuthFailedMcpTracker {
     this.now = options.now ?? Date.now;
   }
 
+  private recordFailure(name: string, reason: string): void {
+    const currentNow = this.now();
+    this.pruneExpired(currentNow);
+    this.entries.delete(name);
+    this.entries.set(name, { recordedAt: currentNow, reason });
+    while (this.entries.size > MAX_TRACKED_AUTH_FAILED_SERVERS) {
+      const oldest = this.entries.keys().next().value;
+      if (oldest === undefined) break;
+      this.entries.delete(oldest);
+    }
+  }
+
+  private pruneExpired(currentNow: number): void {
+    for (const [name, entry] of this.entries) {
+      if (currentNow - entry.recordedAt >= this.cooldownMs) {
+        this.entries.delete(name);
+      }
+    }
+  }
+
   observeStartupStatus(name: string, status: string, error?: string): void {
     const trimmed = name.trim();
     if (!trimmed || isPwrAgentOwnedServerName(trimmed)) return;
@@ -64,10 +86,7 @@ export class CodexAuthFailedMcpTracker {
       return;
     }
     if (status === "failed" && isMcpAuthFailureMessage(error)) {
-      this.entries.set(trimmed, {
-        recordedAt: this.now(),
-        reason: error!.trim(),
-      });
+      this.recordFailure(trimmed, error!.trim());
     }
   }
 
@@ -85,20 +104,17 @@ export class CodexAuthFailedMcpTracker {
     for (const server of servers) {
       const trimmed = server.name.trim();
       if (!trimmed || isPwrAgentOwnedServerName(trimmed)) continue;
-      if (server.startupStatus === "ready" || server.authStatus === "oAuth" || server.authStatus === "bearerToken") {
+      if (server.startupStatus === "ready") {
         this.entries.delete(trimmed);
         continue;
       }
-      if (server.authStatus === "notLoggedIn") {
-        this.entries.set(trimmed, {
-          recordedAt: this.now(),
-          reason: server.startupError?.trim() || "notLoggedIn",
-        });
-      } else if (server.startupStatus === "failed" && isMcpAuthFailureMessage(server.startupError)) {
-        this.entries.set(trimmed, {
-          recordedAt: this.now(),
-          reason: server.startupError!.trim(),
-        });
+      // Do not clear a failed server merely because authStatus is "oAuth" or
+      // "bearerToken": stale/expired credentials on disk still report those
+      // auth modes even after startup failed with 401/reauth-required.
+      if (server.startupStatus === "failed" && isMcpAuthFailureMessage(server.startupError)) {
+        this.recordFailure(trimmed, server.startupError!.trim());
+      } else if (server.authStatus === "notLoggedIn") {
+        this.recordFailure(trimmed, server.startupError?.trim() || "notLoggedIn");
       }
     }
   }
@@ -112,15 +128,7 @@ export class CodexAuthFailedMcpTracker {
   }
 
   disabledServerNames(): string[] {
-    const currentNow = this.now();
-    const active: string[] = [];
-    for (const [name, entry] of this.entries) {
-      if (currentNow - entry.recordedAt >= this.cooldownMs) {
-        this.entries.delete(name);
-      } else {
-        active.push(name);
-      }
-    }
-    return active.sort();
+    this.pruneExpired(this.now());
+    return [...this.entries.keys()].sort();
   }
 }

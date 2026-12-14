@@ -210,11 +210,11 @@ describe("MCP deduplication, auth-failure gating, and compaction properties", ()
                 startupError: step.startupError,
               }]);
               if (!isOwned(step.name)) {
-                if (step.startupStatus === "ready" || step.authStatus === "oAuth") {
+                if (step.startupStatus === "ready") {
                   model.delete(step.name);
                 } else if (
-                  step.authStatus === "notLoggedIn"
-                  || (step.startupStatus === "failed" && isMcpAuthFailureMessage(step.startupError))
+                  (step.startupStatus === "failed" && isMcpAuthFailureMessage(step.startupError))
+                  || step.authStatus === "notLoggedIn"
                 ) {
                   model.set(step.name, now);
                 }
