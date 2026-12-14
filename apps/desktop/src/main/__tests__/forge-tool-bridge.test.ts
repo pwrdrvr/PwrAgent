@@ -15,8 +15,12 @@ import {
   FORGE_TOOL_REQUEST_ID_PREFIX,
 } from "../app-server/backend-registry-runtime-helpers";
 import type { PendingServerRequest } from "../app-server/backend-registry-types";
+import { buildPendingTurnId } from "@pwragent/shared/turn-placeholder";
 import {
+  AbortedForgeApprovalTracker,
   ForgeToolBridge,
+  isTurnEndedWithoutOperator,
+  mergeUniqueForgeApprovals,
   type ForgeToolBridgeHandlers,
   type ForgeToolBridgeHost,
 } from "../app-server/forge-tool-bridge";
@@ -314,7 +318,7 @@ describe("ForgeToolBridge", () => {
         comments: ["add_issue_comment", { number: 9, body: "Looks good." }],
         issues: ["create_issue", { title: "Flaky test" }],
         ci: ["rerun_failed_ci_jobs", { runId: 42 }],
-        approve_merge: ["merge_pull_request", { number: 9 }],
+        approve_merge: ["submit_pull_request_review", { number: 9, event: "APPROVE" }],
       } as const;
       await fc.assert(fc.asyncProperty(
         fc.constantFrom(...Object.keys(calls) as Array<keyof typeof calls>),
@@ -360,6 +364,46 @@ describe("ForgeToolBridge", () => {
           }
         },
       ), { numRuns: 32 });
+    });
+
+    it("routes Auto merge_pull_request straight through only in Full Access, and to a durable Merge card otherwise", async () => {
+      for (const executionMode of ["default", "auto", "full-access", undefined] as const) {
+        for (const automation of [false, true]) {
+          const policy = structuredClone(DEFAULT_FORGE_AGENT_TOOL_POLICY);
+          policy.access.approve_merge = "auto";
+          const github = vi.fn<ForgePrToolHandler>(async () => ({ merged: true, number: 9 }));
+          const addTodo = vi.fn(async () => ({ todo: { id: "todo-merge-9" } as never, created: true }));
+          const { bridge, pendingServerRequests } = createBridge({
+            handlers: {
+              forgePrToolHandler: github,
+              forgePrToolPreflight: async (_operation, args) => ({ repository, args }),
+              forgeToolPolicyResolver: () => policy,
+            },
+            host: {
+              threadTodoHandler: { add: addTodo } as never,
+              resolveCodexToolCallExecutionMode: async () => executionMode,
+              findHeadlessAutomationTurnForRequest: () => automation ? { executionMode: executionMode ?? "default" } : undefined,
+            },
+          });
+          if (executionMode === "full-access") {
+            const res = await bridge.gatedForgePrToolHandler("merge_pull_request", { number: 9, expectedHeadSha: "a".repeat(40) }, callContext);
+            expect(res).toMatchObject({ merged: true, number: 9 });
+            expect(github).toHaveBeenCalledOnce();
+            expect(addTodo).not.toHaveBeenCalled();
+          } else if (automation) {
+            await expect(bridge.gatedForgePrToolHandler("merge_pull_request", { number: 9, expectedHeadSha: "a".repeat(40) }, callContext))
+              .rejects.toMatchObject({ code: "approval_required" });
+            expect(github).not.toHaveBeenCalled();
+            expect(addTodo).not.toHaveBeenCalled();
+          } else {
+            const res = await bridge.gatedForgePrToolHandler("merge_pull_request", { number: 9, expectedHeadSha: "a".repeat(40) }, callContext);
+            expect(res).toMatchObject({ status: "approval_requested", merged: false, queued: false, todoId: "todo-merge-9" });
+            expect(github).not.toHaveBeenCalled();
+            expect(addTodo).toHaveBeenCalledOnce();
+          }
+          expect(pendingServerRequests.size).toBe(0);
+        }
+      }
     });
   });
 
@@ -465,6 +509,192 @@ describe("ForgeToolBridge", () => {
       await expect(bridge.raiseWithdrawnForgeApprovalTodo("codex", "thread-1", [withdrawn])).resolves.toBeUndefined();
       const silent = createBridge();
       await expect(silent.bridge.raiseWithdrawnForgeApprovalTodo("codex", "thread-1", [withdrawn])).resolves.toBeUndefined();
+    });
+
+    it("promotes pending-turn aborted approvals, treats turn/completed failed as non-operator, and deduplicates requestIds", async () => {
+      const add = vi.fn(async (_context: unknown, _input: Record<string, unknown>) => ({ todo: { id: "todo-1" } as never, created: true }));
+      const { bridge } = createBridge({
+        handlers: {
+          forgeToolPolicyResolver: () => ({ ...DEFAULT_FORGE_AGENT_TOOL_POLICY, access: { ...DEFAULT_FORGE_AGENT_TOOL_POLICY.access, pull_requests: "ask" } }),
+        },
+        host: { threadTodoHandler: { add } as never },
+      });
+      const controller = new AbortController();
+      const pendingTurnId = buildPendingTurnId("thread-1");
+      const pending = bridge.gatedForgePrToolHandler(
+        "create_pull_request",
+        { title: "fix: stack", head: "fix/stack", repository },
+        { backend: "codex", threadId: "thread-1", turnId: pendingTurnId, transport: "mcp", signal: controller.signal },
+      );
+      await vi.waitFor(() => expect(bridge.turnEventObserver().name).toBe("forge-terminal"));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      controller.abort(new DOMException("MCP tool timed out", "TimeoutError"));
+      await expect(pending).rejects.toBeDefined();
+
+      // Real turn id arrives on turn/completed with status "failed" (non-operator failure).
+      bridge.turnEventObserver().onTurnTerminal?.({
+        event: {
+          backend: "codex",
+          notification: {
+            method: "turn/completed",
+            params: { threadId: "thread-1", turnId: "real-turn-1", turn: { id: "real-turn-1", status: "failed", output: [] } },
+          },
+        } as unknown as AgentEvent,
+        withdrawnForgeApprovals: [],
+      } as never);
+      await vi.waitFor(() => expect(add).toHaveBeenCalledTimes(1));
+      expect(add.mock.calls[0]?.[1]).toMatchObject({
+        key: FORGE_APPROVAL_WITHDRAWN_TODO_KEY,
+        detail: expect.stringContaining("open a pull request"),
+      });
+    });
+
+    it("matches the state-machine oracle across pending promotion, duplicates, eviction, and terminal events", () => {
+      const makeReq = (threadId: string, turnId: string, requestId: string): AppServerPendingRequestNotification => ({
+        method: "mcpServer/elicitation/request",
+        params: {
+          threadId,
+          turnId,
+          requestId,
+          serverName: "GitHub",
+          mode: "form",
+          message: `Request ${requestId}`,
+          requestedSchema: { type: "object", properties: {} },
+        },
+      } as AppServerPendingRequestNotification);
+
+      const stepArb = fc.oneof(
+        fc.record({
+          kind: fc.constant("record" as const),
+          threadId: fc.constantFrom("t1", "t2"),
+          pending: fc.boolean(),
+          turnSlot: fc.constantFrom("turn-a", "turn-b"),
+          reqId: fc.constantFrom("r1", "r2", "r3"),
+        }),
+        fc.record({
+          kind: fc.constant("terminal" as const),
+          threadId: fc.constantFrom("t1", "t2"),
+          turnSlot: fc.constantFrom("turn-a", "turn-b", undefined),
+          terminal: fc.constantFrom("completed" as const, "completed_failed" as const, "interrupted" as const, "failed" as const, "cancelled" as const),
+          overlapReqId: fc.constantFrom(undefined, "r1", "r2"),
+        }),
+      );
+
+      fc.assert(fc.property(
+        fc.array(stepArb, { minLength: 1, maxLength: 30 }),
+        (steps) => {
+          const tracker = new AbortedForgeApprovalTracker();
+          // Oracle: Map<`${threadId}\0${turnId}`, string[]> of unique requestIds.
+          const oracle = new Map<string, string[]>();
+          const keyOf = (threadId: string, turnId: string) => `${threadId}\u0000${turnId}`;
+
+          for (const step of steps) {
+            if (step.kind === "record") {
+              const turnId = step.pending ? buildPendingTurnId(step.threadId) : step.turnSlot;
+              tracker.record("codex", step.threadId, turnId, makeReq(step.threadId, turnId, step.reqId));
+              const k = keyOf(step.threadId, turnId);
+              const list = oracle.get(k) ?? [];
+              if (!list.includes(step.reqId)) list.push(step.reqId);
+              oracle.set(k, list);
+              continue;
+            }
+            const notification = step.terminal === "failed"
+              ? { method: "turn/failed", params: { threadId: step.threadId, turnId: step.turnSlot } }
+              : step.terminal === "cancelled"
+                ? { method: "turn/cancelled", params: { threadId: step.threadId, turnId: step.turnSlot } }
+                : {
+                  method: "turn/completed",
+                  params: {
+                    threadId: step.threadId,
+                    turnId: step.turnSlot,
+                    turn: { id: step.turnSlot ?? "x", status: step.terminal === "completed_failed" ? "failed" : step.terminal },
+                  },
+                };
+            const endedWithoutOperator = isTurnEndedWithoutOperator(notification);
+            const expectedNonOperator = step.terminal === "completed" || step.terminal === "completed_failed" || step.terminal === "failed";
+            expect(endedWithoutOperator).toBe(expectedNonOperator);
+
+            const consumed = tracker.consume("codex", step.threadId, step.turnSlot);
+            let expectedConsumed: string[] = [];
+            if (step.turnSlot) {
+              const pendingKey = keyOf(step.threadId, buildPendingTurnId(step.threadId));
+              const exactKey = keyOf(step.threadId, step.turnSlot);
+              const promoted = oracle.get(pendingKey) ?? [];
+              const exact = oracle.get(exactKey) ?? [];
+              oracle.delete(pendingKey);
+              oracle.delete(exactKey);
+              expectedConsumed = [...new Set([...promoted, ...exact])];
+            } else {
+              const prefix = `${step.threadId}\u0000`;
+              for (const [k, list] of [...oracle.entries()]) {
+                if (k.startsWith(prefix)) {
+                  expectedConsumed = [...new Set([...expectedConsumed, ...list])];
+                  oracle.delete(k);
+                }
+              }
+            }
+            expect(consumed.map((item) => String(item.params.requestId))).toEqual(expectedConsumed);
+
+            const primary = step.overlapReqId ? [makeReq(step.threadId, step.turnSlot ?? "turn-a", step.overlapReqId)] : [];
+            const merged = mergeUniqueForgeApprovals(primary, endedWithoutOperator ? consumed : []);
+            const expectedMerged = [...new Set([
+              ...(step.overlapReqId ? [step.overlapReqId] : []),
+              ...(expectedNonOperator ? expectedConsumed : []),
+            ])];
+            expect(merged.map((item) => String(item.params.requestId))).toEqual(expectedMerged);
+          }
+          expect(tracker.trackedTurnCount).toBe(oracle.size);
+        },
+      ), { numRuns: Number(process.env.MBT_RUNS ?? 40) });
+
+      // Retention stays bounded even if turns never emit terminal notifications.
+      const bounded = new AbortedForgeApprovalTracker();
+      for (let i = 0; i < 300; i++) {
+        bounded.record("codex", `thread-${i}`, `turn-${i}`, makeReq(`thread-${i}`, `turn-${i}`, `req-${i}`));
+      }
+      expect(bounded.trackedTurnCount).toBe(256);
+    });
+
+    it("arms the optional merge watch when an immediate stack async merge returns pending: true", async () => {
+      const watchTool = vi.fn(async () => ({
+        ok: true,
+        data: { pullRequestWatch: { armed: true, watchId: "watch-pending-1" } },
+      }));
+      const handler = vi.fn<ForgePrToolHandler>(async () => ({
+        merged: false,
+        pending: true,
+        number: 42,
+        url: "https://github.com/fixture/project/pull/42",
+      }));
+      const { bridge } = createBridge({
+        handlers: {
+          forgePrToolHandler: handler,
+          forgeToolPolicyResolver: () => ({
+            ...DEFAULT_FORGE_AGENT_TOOL_POLICY,
+            access: { ...DEFAULT_FORGE_AGENT_TOOL_POLICY.access, approve_merge: "allow" },
+          }),
+          threadPullRequestWatchToolHandler: watchTool as never,
+        },
+      });
+      const result = await bridge.gatedForgePrToolHandler(
+        "merge_pull_request",
+        { number: 42, repository, notifyOnMerge: true },
+        callContext,
+      );
+      expect(watchTool).toHaveBeenCalledWith({
+        backend: "codex",
+        threadId: "thread-1",
+        action: "watch",
+        url: "https://github.com/fixture/project/pull/42",
+        notifyOn: ["merged", "closed"],
+      });
+      expect(result).toMatchObject({
+        merged: false,
+        pending: true,
+        notifyOnMerge: true,
+        watchArmed: true,
+        watchId: "watch-pending-1",
+      });
     });
   });
 

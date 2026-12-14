@@ -129,6 +129,8 @@ import { buildActiveTurnKey, buildPendingRequestKey } from "./thread-turn-keys";
 // The registry's logger name, so moved log lines read as they did.
 const backendRegistryLog = getMainLogger("pwragent:backend-registry");
 const FORGE_MERGE_TODO_KEY_MAX_LENGTH = 80;
+const MAX_TRACKED_ABORTED_APPROVAL_TURNS = 256;
+const MAX_ABORTED_APPROVALS_PER_TURN = 16;
 
 /** Stable, bounded to-do key per (repository, PR number) so retries update one Merge card. */
 function buildForgeMergeTodoKey(repository: ForgeRepository | undefined, number: number): string {
@@ -136,6 +138,98 @@ function buildForgeMergeTodoKey(repository: ForgeRepository | undefined, number:
   if (raw.length <= FORGE_MERGE_TODO_KEY_MAX_LENGTH) return raw;
   const digest = createHash("sha256").update(raw).digest("hex").slice(0, 16);
   return `forge-merge:${digest}#${number}`;
+}
+
+/** Whether a terminal turn notification ended on its own (not stopped by the operator). */
+export function isTurnEndedWithoutOperator(notification: { method: string; params?: unknown }): boolean {
+  if (notification.method === "turn/failed") return true;
+  if (notification.method !== "turn/completed") return false;
+  const status = readRecord(readRecord(notification.params)?.turn)?.status;
+  return status === "completed" || status === "failed";
+}
+
+/** Deduplicates withdrawn forge approval notifications by `requestId`, preserving first-seen order. */
+export function mergeUniqueForgeApprovals(
+  primary: readonly AppServerPendingRequestNotification[],
+  secondary: readonly AppServerPendingRequestNotification[],
+): AppServerPendingRequestNotification[] {
+  const seen = new Set<string>();
+  const merged: AppServerPendingRequestNotification[] = [];
+  for (const request of [...primary, ...secondary]) {
+    const id = String(request.params.requestId);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    merged.push(request);
+  }
+  return merged;
+}
+
+/**
+ * Tracks forge write approvals whose MCP tool call aborted or timed out
+ * mid-turn while still waiting on the operator, until the turn reaches a
+ * terminal state. Handles `pending:<threadId>` -> real `turnId` promotion,
+ * deduplicates by `requestId`, and bounds retained turn keys.
+ */
+export class AbortedForgeApprovalTracker {
+  private readonly byTurn = new Map<string, AppServerPendingRequestNotification[]>();
+
+  private turnKey(backend: AppServerBackendKind, threadId: string, turnId: string): string {
+    return `${backend}\u0000${threadId}\u0000${turnId}`;
+  }
+
+  get trackedTurnCount(): number {
+    return this.byTurn.size;
+  }
+
+  record(
+    backend: AppServerBackendKind,
+    threadId: string,
+    turnId: string,
+    notification: AppServerPendingRequestNotification,
+  ): void {
+    const key = this.turnKey(backend, threadId, turnId);
+    const existing = this.byTurn.get(key) ?? [];
+    const requestId = String(notification.params.requestId);
+    if (!existing.some((item) => String(item.params.requestId) === requestId)
+      && existing.length < MAX_ABORTED_APPROVALS_PER_TURN) {
+      existing.push(notification);
+    }
+    if (!this.byTurn.has(key)) {
+      this.byTurn.set(key, existing);
+    }
+    while (this.byTurn.size > MAX_TRACKED_ABORTED_APPROVAL_TURNS) {
+      const oldest = this.byTurn.keys().next().value;
+      if (oldest === undefined) break;
+      this.byTurn.delete(oldest);
+    }
+  }
+
+  consume(
+    backend: AppServerBackendKind,
+    threadId: string,
+    turnId: string | undefined,
+  ): AppServerPendingRequestNotification[] {
+    if (turnId) {
+      const exactKey = this.turnKey(backend, threadId, turnId);
+      const exact = this.byTurn.get(exactKey) ?? [];
+      this.byTurn.delete(exactKey);
+      const pendingTurnId = buildPendingTurnId(threadId);
+      if (turnId === pendingTurnId) return exact;
+      const pendingKey = this.turnKey(backend, threadId, pendingTurnId);
+      const promoted = this.byTurn.get(pendingKey) ?? [];
+      this.byTurn.delete(pendingKey);
+      return mergeUniqueForgeApprovals(promoted, exact);
+    }
+    const prefix = `${backend}\u0000${threadId}\u0000`;
+    let collected: AppServerPendingRequestNotification[] = [];
+    for (const [key, list] of this.byTurn) {
+      if (key.startsWith(prefix)) {
+        collected = mergeUniqueForgeApprovals(collected, list);
+        this.byTurn.delete(key);
+      }
+    }
+    return collected;
+  }
 }
 
 /** The forge and PR bindings the composition root supplies at construction. */
@@ -224,14 +318,12 @@ export class ForgeToolBridge {
         : typeof readRecord(params?.turn)?.id === "string"
           ? String(readRecord(params?.turn)?.id)
           : undefined;
-      const aborted = this.consumeAbortedForgeApprovals(event.backend, event.notification.params.threadId, turnId);
-      const endedWithoutOperator = event.notification.method === "turn/failed"
-        || (event.notification.method === "turn/completed"
-          && readRecord(params?.turn)?.status === "completed");
-      const allWithdrawn = [
-        ...(withdrawnForgeApprovals ?? []),
-        ...(endedWithoutOperator ? aborted : []),
-      ];
+      const aborted = this.abortedForgeApprovals.consume(event.backend, event.notification.params.threadId, turnId);
+      const endedWithoutOperator = isTurnEndedWithoutOperator(event.notification);
+      const allWithdrawn = mergeUniqueForgeApprovals(
+        withdrawnForgeApprovals ?? [],
+        endedWithoutOperator ? aborted : [],
+      );
       if (allWithdrawn.length > 0) {
         // Off the terminal path: the card is a notice, not turn state.
         void this.raiseWithdrawnForgeApprovalTodo(
@@ -265,7 +357,7 @@ export class ForgeToolBridge {
    * turn ends without operator cancellation, so a 60-minute timeout never
    * silently erases the request.
    */
-  private readonly abortedForgeApprovalsByTurn = new Map<string, AppServerPendingRequestNotification[]>();
+  private readonly abortedForgeApprovals = new AbortedForgeApprovalTracker();
 
   /**
    * `preflight` names the repository on an approval card, fills in what the
@@ -952,7 +1044,7 @@ export class ForgeToolBridge {
   ): Promise<unknown> {
     const record = readRecord(result);
     if (!record || record.merged === true) return result;
-    if (record.queued !== true && record.autoMergeEnabled !== true) return result;
+    if (record.queued !== true && record.autoMergeEnabled !== true && record.pending !== true) return result;
     const prUrl = typeof record.url === "string"
       ? record.url
       : repository && args.number
@@ -971,14 +1063,6 @@ export class ForgeToolBridge {
     };
   }
 
-  private abortedForgeApprovalTurnKey(
-    backend: AppServerBackendKind,
-    threadId: string,
-    turnId: string,
-  ): string {
-    return `${backend}\u0000${threadId}\u0000${turnId}`;
-  }
-
   private recordAbortedForgeApproval(
     backend: AppServerBackendKind,
     threadId: string,
@@ -989,34 +1073,7 @@ export class ForgeToolBridge {
       void this.raiseWithdrawnForgeApprovalTodo(backend, threadId, [notification]);
       return;
     }
-    const turnKey = this.abortedForgeApprovalTurnKey(backend, threadId, turnId);
-    const list = this.abortedForgeApprovalsByTurn.get(turnKey) ?? [];
-    if (list.length < 16) {
-      list.push(notification);
-      this.abortedForgeApprovalsByTurn.set(turnKey, list);
-    }
-  }
-
-  private consumeAbortedForgeApprovals(
-    backend: AppServerBackendKind,
-    threadId: string,
-    turnId: string | undefined,
-  ): AppServerPendingRequestNotification[] {
-    if (turnId) {
-      const turnKey = this.abortedForgeApprovalTurnKey(backend, threadId, turnId);
-      const list = this.abortedForgeApprovalsByTurn.get(turnKey) ?? [];
-      this.abortedForgeApprovalsByTurn.delete(turnKey);
-      return list;
-    }
-    const prefix = `${backend}\u0000${threadId}\u0000`;
-    const collected: AppServerPendingRequestNotification[] = [];
-    for (const [key, list] of this.abortedForgeApprovalsByTurn) {
-      if (key.startsWith(prefix)) {
-        collected.push(...list);
-        this.abortedForgeApprovalsByTurn.delete(key);
-      }
-    }
-    return collected;
+    this.abortedForgeApprovals.record(backend, threadId, turnId, notification);
   }
 
   /**

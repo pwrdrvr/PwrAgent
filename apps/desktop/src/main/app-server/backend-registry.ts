@@ -29161,9 +29161,10 @@ export class DesktopBackendRegistry {
       // turn ends. Retaining it lets a later read resurrect the ended turn.
       // A turn the operator did not stop ended on the agent's own word, so
       // they may still be looking for a card the agent pointed them at.
+      const completedTurnStatus = readRecord(readRecord(event.notification.params)?.turn)?.status;
       const endedWithoutOperator = event.notification.method === "turn/failed"
         || (event.notification.method === "turn/completed"
-          && readRecord(readRecord(event.notification.params)?.turn)?.status === "completed");
+          && (completedTurnStatus === "completed" || completedTurnStatus === "failed"));
       const withdrawnForgeApprovals: AppServerPendingRequestNotification[] = [];
       const withdrawn = this.pendingServerRequests.forEndedTurn(event.backend, event.notification.params.threadId, completedTurnId);
       if (withdrawn) {

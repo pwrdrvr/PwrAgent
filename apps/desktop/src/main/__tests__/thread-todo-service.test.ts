@@ -1329,4 +1329,58 @@ describe("ThreadTodoService", () => {
       expect(service.list({ ...CHILD, status: "open" })).toHaveLength(1);
     });
   });
+
+  it("persists and updates expectedHeadSha, commitTitle, and commitMessage on merge_pull_request cards in place", async () => {
+    const mergePullRequest = vi.fn(async () => ({ summary: "Merged #42" }));
+    const service = createService({ mergePullRequest, startThread: vi.fn() });
+    const sha1 = "a".repeat(40);
+    const sha2 = "b".repeat(40);
+    const first = service.add({
+      ...THREAD,
+      input: {
+        key: "forge-merge:github:fixture/project#42",
+        title: "Merge #42",
+        action: {
+          type: "merge_pull_request",
+          pullRequest: "https://github.com/fixture/project/pull/42",
+          expectedHeadSha: sha1,
+          commitTitle: "fix: initial title",
+        },
+      },
+    });
+    expect(first.created).toBe(true);
+    const second = service.add({
+      ...THREAD,
+      input: {
+        key: "forge-merge:github:fixture/project#42",
+        title: "Merge #42",
+        action: {
+          type: "merge_pull_request",
+          pullRequest: "https://github.com/fixture/project/pull/42",
+          expectedHeadSha: sha2,
+          commitTitle: "fix: updated title",
+          commitMessage: "Detailed body",
+        },
+      },
+    });
+    expect(second.created).toBe(false);
+    expect(second.todo.id).toBe(first.todo.id);
+    // Reload from SQLite to confirm round-trip preserves all merge action fields.
+    const reloaded = service.get(first.todo.id);
+    expect(reloaded?.action).toEqual({
+      type: "merge_pull_request",
+      pullRequest: "https://github.com/fixture/project/pull/42",
+      expectedHeadSha: sha2,
+      commitTitle: "fix: updated title",
+      commitMessage: "Detailed body",
+    });
+    await service.runAction(first.todo.id, { mergeMethod: "squash" });
+    expect(mergePullRequest).toHaveBeenCalledWith(expect.objectContaining({
+      pullRequest: "https://github.com/fixture/project/pull/42",
+      method: "squash",
+      expectedHeadSha: sha2,
+      commitTitle: "fix: updated title",
+      commitMessage: "Detailed body",
+    }));
+  });
 });

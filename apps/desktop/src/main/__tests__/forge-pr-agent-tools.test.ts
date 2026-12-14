@@ -13,6 +13,7 @@ import type { GhRunner } from "../pr-status/github-pr-tool-client";
 import { validateForgeAttachments } from "../pr-status/forge-pr-tool-shared";
 import { FORGE_PR_WRITE_OPERATIONS, forgePrToolGroup, validateForgePrToolArgs } from "../pr-status/forge-pr-tool-contract";
 import { ForgePrToolService } from "../pr-status/forge-pr-tool-service";
+import { forgetGithubForgeStacks } from "../stacks/github-forge-stacks";
 import * as gitExecutable from "../app-server/git-executable";
 import { buildForgeToolDefinitions, buildForgePrToolDefinitions } from "../agent-tools/pwragent-forge-pr-agent-tools";
 import { resolveAgentToolCatalogs } from "../agent-tools/agent-tool-catalog-registry";
@@ -22,6 +23,9 @@ import { ctx, harness, json, pull, repo } from "./github-pr-tool-test-fixture";
 const stackHistory = (baseRefName: string) => json({ data: { repository: { pullRequest: {
   headRefOid: "a".repeat(40), baseRefName, timelineItems: { pageInfo: { hasPreviousPage: false }, nodes: [] },
 } } } });
+
+beforeEach(() => forgetGithubForgeStacks());
+afterEach(() => forgetGithubForgeStacks());
 
 describe("GitHub tool contract", () => {
   it("rejects unknown fields, missing requirements and cross-repository search", () => {
