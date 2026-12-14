@@ -31,9 +31,9 @@ import type { DesktopAutomaticArchiveRetiredNotice } from "@pwragent/shared/thre
 import { remoteTurnHint, type RemoteTurnSelection } from "./thread-dependency-remote-turns";
 import { assertMergeNotHeld, blockingMergeDependencies, resolveMergePullRequest } from "./thread-dependency-merge-hold";
 import {
-  appendPeerDependents, collectPeerActiveDependencies, hasPeerNoticeOwners, hintPeerPrerequisiteOwners,
+  appendPeerDependents, collectPeerActiveDependencies, compactAgentDependencyResponse, hasPeerNoticeOwners, hintPeerPrerequisiteOwners,
   invalidatePeerActiveDependencies, manageRemoteThreadDependencies, markPeerWaitsOnSettledThreadsDone, notePeerNoticesSent,
-  PeerNamedThreads, peerNoticeWaitsToTell, SentPeerNotices, untoldThreadsNamedByPeer,
+  PeerNamedThreads, peerNoticeWaitsToTell, SentPeerNotices, stripContinuationField, untoldThreadsNamedByPeer,
   dependencyTurnSnapshot, readFederationThreadDependenciesRequest, readRemoteDependencyTurn,
 } from "./thread-dependencies-federation";
 import { detachOwnedThreadDirectory } from "../app-server/thread-directory-detach";
@@ -15403,7 +15403,7 @@ class DesktopAppServerService {
     continuation: string,
   ): Promise<ManageThreadDependenciesResponse> {
     return await this.getThreadDependencyCoordinator().manage({
-      action: "create", backend: context.backend, threadId: context.threadId, continuation,
+      action: "create", backend: context.backend, threadId: context.threadId, continuation, brief: true,
       conditions: [{ backend: context.backend, threadId: "", when: "resource_checkout", resourceCheckout: { resourceId, requestKey } }],
     }, await getDesktopBackendRegistry().readCausalMessagingContext(context), "owner:resource-checkout");
   }
@@ -15971,25 +15971,51 @@ class DesktopAppServerService {
     if (Object.keys(request).some((key) => ![
       "action", "backend", "threadId", "conditions", "mode", "onFailure", "continuation", "deliver", "handoff",
       "steps", "holdMerge", "dependencyId", "dependencyIds", "conditionIndex", "note", "pullRequest", "federationTarget", "repeat",
-      "wakeOn", "coalesceWindowMs", "includeActivity", "brief",
+      "wakeOn", "coalesceWindowMs", "includeActivity", "includeHistory", "limit", "brief",
     ].includes(key))) throw new Error("Unknown dependency request field.");
+    if (request.includeHistory !== undefined && typeof request.includeHistory !== "boolean") {
+      throw new Error("includeHistory must be true or false.");
+    }
+    if (request.limit !== undefined && (!Number.isSafeInteger(request.limit) || request.limit < 1 || request.limit > 100)) {
+      throw new Error("limit must be an integer from 1 to 100.");
+    }
     // Reviewed cleanup is the operator's: an agent dismisses one claim it was told about.
     if (request.dependencyIds !== undefined && actor.startsWith("agent:")) {
       throw new Error("dependencyIds is for the operator's reviewed cleanup. Dismiss one reviewed delivery with dependencyId.");
     }
     const { federationTarget, ...owned } = request;
+    const isAgent = actor.startsWith("agent:");
     const runtime = getDesktopFederationRuntime();
     const localInstanceId = (await runtime.health().catch(() => undefined))?.instanceId;
     if (federationTarget && isRemoteFederationTarget(federationTarget) && federationTarget.instanceId !== localInstanceId) {
       // The owner sends the contact's tool calls back here for authorization.
       const source = provenance?.causalMessagingSource;
-      return await manageRemoteThreadDependencies(owned, federationTarget, localInstanceId, runtime, {
+      const remoteOwned: ManageThreadDependenciesRequest = isAgent
+        ? owned.action === "list"
+          ? { ...owned, includeHistory: owned.includeHistory ?? false }
+          : owned.action === "create" || owned.action === "cancel" || owned.action === "dismiss" || owned.action === "mark_done"
+            ? { ...owned, brief: true }
+            : owned
+        : owned;
+      const remoteResponse = await manageRemoteThreadDependencies(remoteOwned, federationTarget, localInstanceId, runtime, {
         ...provenance,
         ...(source ? { causalMessagingSource: { ...source, instanceId: source.instanceId ?? runtime.messagingSourceInstanceId() } } : {}),
       });
+      return isAgent ? compactAgentDependencyResponse(remoteResponse, remoteOwned) : remoteResponse;
     }
     const response = await this.manageLocalThreadDependencies(owned, provenance, actor);
-    return owned.action === "list" ? await appendPeerDependents(response, owned as { backend: string; threadId: string }, localInstanceId, runtime) : response;
+    if (owned.action !== "list") return response;
+    const withPeers = await appendPeerDependents(response, owned as { backend: string; threadId: string }, localInstanceId, runtime);
+    if ((owned.brief === true || isAgent) && withPeers.peerDependents?.length) {
+      return {
+        ...withPeers,
+        peerDependents: withPeers.peerDependents.map((entry) => ({
+          ...entry,
+          dependency: stripContinuationField(entry.dependency),
+        })),
+      };
+    }
+    return withPeers;
   }
 
   private async readDependencyTurnForPeer(request: ManageThreadDependenciesRequest): Promise<ManageThreadDependenciesResponse> {

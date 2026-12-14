@@ -18,6 +18,7 @@ import {
   THREAD_DEPENDENCIES_FEDERATION_CAPABILITY,
   THREAD_DEPENDENCY_NOTICES_FEDERATION_CAPABILITY,
   THREAD_DEPENDENCY_PROVENANCE_FEDERATION_CAPABILITY,
+  threadDependencyCiRunOutcomes,
 } from "@pwragent/shared/contracts/thread-dependencies";
 
 /** What a viewer hears when a contact's create would reach an owner that drops the contact. */
@@ -42,7 +43,7 @@ const REQUEST_FIELDS = {
   action: true, backend: true, threadId: true, turnId: true, compareTurnIds: true, conditions: true, mode: true,
   onFailure: true, continuation: true, deliver: true, handoff: true, steps: true, holdMerge: true,
   dependencyId: true, dependencyIds: true, conditionIndex: true, note: true, pullRequest: true,
-  repeat: true, wakeOn: true, coalesceWindowMs: true, includeActivity: true, brief: true, federationTarget: false,
+  repeat: true, wakeOn: true, coalesceWindowMs: true, includeActivity: true, includeHistory: true, limit: true, brief: true, federationTarget: false,
 } satisfies Record<keyof ManageThreadDependenciesRequest, boolean>;
 const FIELDS = Object.entries(REQUEST_FIELDS).filter(([, forward]) => forward).map(([field]) => field);
 
@@ -572,5 +573,171 @@ export class PeerNamedThreads {
 
 function namedThreadKey(thread: { backend: string; threadId: string }): string {
   return JSON.stringify([thread.backend, thread.threadId]);
+}
+
+export function stripContinuationField(item: ThreadDependency): ThreadDependency {
+  if (item.continuation === undefined) return item;
+  const { continuation: _continuation, ...rest } = item;
+  return rest;
+}
+
+function isActiveDependencyRow(item: ThreadDependency): boolean {
+  return item.status === "waiting" || item.status === "ready" || item.status === "dispatching";
+}
+
+function canonicalCiRunUrl(url: string): string {
+  return url.replace(/\/attempts\/\d+\/?$/, "").replace(/\/+$/, "");
+}
+
+function normalizedCiRunKey(ciRun: NonNullable<ThreadDependencyCondition["ciRun"]>): string {
+  return JSON.stringify({
+    url: canonicalCiRunUrl(ciRun.url),
+    on: threadDependencyCiRunOutcomes(ciRun),
+    environments: [...new Set((ciRun.environments ?? []).map((name) => name.trim().toLowerCase()))].sort(),
+  });
+}
+
+function conditionMatchesCreateRequest(actual: ThreadDependencyCondition, requested: ThreadDependencyCondition): boolean {
+  if (actual.when !== requested.when || actual.backend !== requested.backend || actual.threadId !== requested.threadId) {
+    return false;
+  }
+  if (requested.turnId !== undefined && actual.turnId !== requested.turnId) return false;
+  if (requested.prUrl !== undefined && actual.prUrl !== requested.prUrl) return false;
+  if (requested.headSha !== undefined && actual.headSha !== requested.headSha) return false;
+  if (requested.subject !== undefined && actual.subject !== requested.subject) return false;
+  if ((actual.target?.instanceId ?? "") !== (requested.target?.instanceId ?? "")) return false;
+  if (requested.ciRun) {
+    if (!actual.ciRun || normalizedCiRunKey(actual.ciRun) !== normalizedCiRunKey(requested.ciRun)) return false;
+  }
+  if (requested.localFile) {
+    if (!actual.localFile || actual.localFile.path !== requested.localFile.path) return false;
+  }
+  if (requested.resourceCheckout) {
+    if (!actual.resourceCheckout
+      || actual.resourceCheckout.resourceId !== requested.resourceCheckout.resourceId
+      || actual.resourceCheckout.requestKey !== requested.resourceCheckout.requestKey) return false;
+  }
+  return true;
+}
+
+function conditionsMatchCreateRequest(
+  actual: readonly ThreadDependencyCondition[],
+  requested: readonly ThreadDependencyCondition[],
+): boolean {
+  if (actual.length !== requested.length) return false;
+  const used = new Array<boolean>(actual.length).fill(false);
+  const search = (reqIndex: number): boolean => {
+    if (reqIndex === requested.length) return true;
+    const reqCondition = requested[reqIndex]!;
+    for (let i = 0; i < actual.length; i++) {
+      if (used[i] || !conditionMatchesCreateRequest(actual[i]!, reqCondition)) continue;
+      used[i] = true;
+      if (search(reqIndex + 1)) return true;
+      used[i] = false;
+    }
+    return false;
+  };
+  return search(0);
+}
+
+function matchesCreateRequest(candidate: ThreadDependency, request: ManageThreadDependenciesRequest): boolean {
+  if (!request.conditions?.length) return false;
+  if (!conditionsMatchCreateRequest(candidate.conditions, request.conditions)) return false;
+  if (candidate.backend !== request.backend || candidate.threadId !== request.threadId) return false;
+  if ((candidate.deliver ?? "agent") !== (request.deliver ?? "agent")) return false;
+  if (candidate.onFailure !== (request.onFailure ?? "notify")) return false;
+  if ((candidate.holdMerge ?? false) !== (request.holdMerge ?? false)) return false;
+  if ((candidate.wakeOn ?? "") !== (request.wakeOn ?? "")) return false;
+  if (candidate.coalesceWindowMs !== request.coalesceWindowMs) return false;
+  if ((candidate.repeat ?? false) !== (request.repeat ?? false)) return false;
+  if ((candidate.handoff ?? false) !== (request.handoff ?? false)) return false;
+  if (candidate.conditions.length > 1 && candidate.mode !== (request.mode ?? "all")) return false;
+  const requestedSteps = request.steps ? request.steps.map((step) => step.trim()) : [];
+  if (JSON.stringify(candidate.steps ?? []) !== JSON.stringify(requestedSteps)) return false;
+  return true;
+}
+
+function pickNewestDependency(items: readonly ThreadDependency[]): ThreadDependency | undefined {
+  return items.reduce<ThreadDependency | undefined>((best, candidate) => {
+    if (!best) return candidate;
+    if (candidate.updatedAt !== best.updatedAt) return candidate.updatedAt > best.updatedAt ? candidate : best;
+    return candidate.createdAt > best.createdAt ? candidate : best;
+  }, undefined);
+}
+
+function matchOlderPeerCreate(
+  dependencies: readonly ThreadDependency[],
+  request: ManageThreadDependenciesRequest,
+): ThreadDependency | undefined {
+  const nonCancelled = dependencies.filter((item) => item.status !== "cancelled" && item.status !== "dismissed");
+  const pool = nonCancelled.length > 0 ? nonCancelled : dependencies;
+  const conditionMatches = request.conditions?.length
+    ? pool.filter((item) => matchesCreateRequest(item, request))
+    : [];
+  const candidates = conditionMatches.length > 0 ? conditionMatches : pool;
+  const expectedContinuation = request.continuation?.trim();
+  const continuationMatches = expectedContinuation !== undefined
+    ? candidates.filter((item) => (item.continuation ?? "").trim() === expectedContinuation)
+    : [];
+  const narrowed = continuationMatches.length > 0 ? continuationMatches : candidates;
+  const active = narrowed.filter(isActiveDependencyRow);
+  return pickNewestDependency(active.length > 0 ? active : narrowed);
+}
+
+/**
+ * Defensively bounds a remote peer's dependency reply for agent calls, in case
+ * the peer runs an older version that ignored `brief`, `includeHistory`, or `limit`.
+ */
+export function compactAgentDependencyResponse(
+  response: ManageThreadDependenciesResponse,
+  request: ManageThreadDependenciesRequest,
+): ManageThreadDependenciesResponse {
+  if (request.action === "list") {
+    const includeHistory = request.includeHistory === true;
+    const brief = request.brief === true;
+    const all = response.dependencies;
+    let selected: ThreadDependency[];
+    if (!includeHistory) {
+      selected = all.filter(isActiveDependencyRow);
+      if (request.limit !== undefined) selected = selected.slice(0, request.limit);
+    } else if (request.limit !== undefined) {
+      selected = all.slice(0, request.limit);
+    } else {
+      const active = all.filter(isActiveDependencyRow);
+      const history = all.filter((item) => !isActiveDependencyRow(item)).slice(0, 20);
+      selected = [...active, ...history];
+    }
+    const dependencies = selected.map((item) =>
+      brief || !isActiveDependencyRow(item) ? stripContinuationField(item) : item);
+    return {
+      ...response,
+      dependencies,
+      ...(response.dependents ? { dependents: response.dependents.map(stripContinuationField) } : {}),
+      ...(response.peerDependents ? {
+        peerDependents: response.peerDependents.map((entry) => ({
+          ...entry,
+          dependency: stripContinuationField(entry.dependency),
+        })),
+      } : {}),
+    };
+  }
+  if (request.action === "create" || request.action === "cancel" || request.action === "dismiss" || request.action === "mark_done") {
+    let matched: ThreadDependency | undefined;
+    if (request.dependencyId) {
+      matched = response.dependencies.find((item) => item.id === request.dependencyId);
+    } else if (response.dependencies.length <= 1) {
+      matched = response.dependencies[0];
+    } else if (request.action === "create") {
+      matched = matchOlderPeerCreate(response.dependencies, request);
+    } else {
+      matched = pickNewestDependency(response.dependencies);
+    }
+    return {
+      dependencies: matched ? [stripContinuationField(matched)] : [],
+      ...(response.recoveryProtection && matched?.conditions[0]?.when === "compaction_completed"
+        ? { recoveryProtection: response.recoveryProtection } : {}),
+    };
+  }
+  return response;
 }
 
