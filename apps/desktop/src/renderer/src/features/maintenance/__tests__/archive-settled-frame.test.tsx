@@ -474,3 +474,22 @@ describe("Unlock and Remove in Archive Settled outcomes", () => {
     expect(dialogEl.queryByRole("button", { name: /Unlock and remove/i })).toBeNull();
   });
 });
+
+it("offers Try again when discovery reports an error and re-runs the same scope", () => {
+  const scope = { option: ARCHIVE_SETTLED_AGE_OPTIONS[1]!, directories: [PROJECT], project: PROJECT };
+  const ctrl = controller({
+    phase: "review",
+    scope,
+    projects: [{ directory: PROJECT, error: "Reading settled threads timed out. No threads were archived." }],
+    selected: new Set(),
+  });
+  const view = render(
+    <ArchiveSettledFrame dialogRef={() => {}} compact controller={ctrl} directories={[PROJECT]}
+      defaultProject={PROJECT} onClose={vi.fn()} />,
+  );
+  const dialogEl = within(view.getByRole("dialog"));
+  expect(dialogEl.getByRole("alert")).toHaveTextContent(/timed out/i);
+  fireEvent.click(dialogEl.getByRole("button", { name: "Try again" }));
+  expect(ctrl.find).toHaveBeenCalledTimes(1);
+  expect(ctrl.find).toHaveBeenCalledWith(scope);
+});

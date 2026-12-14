@@ -686,7 +686,7 @@ import {
 import { getDesktopNavigationQueryStore } from "../app-server/navigation-query-store";
 import { searchNavigationOwners } from "../app-server/navigation-jump-search";
 import { appendViewerNavigationPins, archivedRemoteThreadPinMounts, attachRemoteThreadsToLocalDirectories, loadViewerNavigationPins, loadViewerWatchedNavigationRows } from "../app-server/navigation-viewer-pins";
-import { awaitStartupProviderCoverage, isSidebarDisplayQuery, nonLiveNavigationSummaryRevision, loadLocalNavigationQueryIndex, loadSidebarNavigationQueryIndex, navigationPullRequestProjection, isExplicitSettledPrRequest, navigationQueryShowsStacks } from "../app-server/navigation-query-source";
+import { awaitStartupProviderCoverage, isArchivePlanningQuery, isSidebarDisplayQuery, nonLiveNavigationSummaryRevision, loadLocalNavigationQueryIndex, loadSidebarNavigationQueryIndex, navigationPullRequestProjection, isExplicitSettledPrRequest, navigationQueryShowsStacks } from "../app-server/navigation-query-source";
 import { reconcileWindowsDirectoryAliases } from "../app-server/navigation-windows-directory-aliases";
 import { navigationDirectoriesWithActiveDemand, navigationLocalAncestryKnown, navigationSettledThreadResolver, type NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import { createThreadSettlementReader } from "./thread-settlement-placement";
@@ -2660,7 +2660,7 @@ class DesktopAppServerService {
         explicitSettledDemand: isExplicitSettledPrRequest(request) }),
       loadIndex: async () => {
         rpcOptions?.signal.throwIfAborted();
-        await awaitStartupProviderCoverage({ query: request.query, readReason: request.readReason,
+        await awaitStartupProviderCoverage({ query: request.query, consumer: request.consumer, readReason: request.readReason,
           deadlineAt: rpcOptions?.deadlineAt ?? request.deadlineAt, signal: rpcOptions?.signal });
         const summaries = request.inventory === "viewer"
           ? getDesktopFederationRuntime().remoteThreadSummaries() : undefined;
@@ -2669,18 +2669,20 @@ class DesktopAppServerService {
           const localInstanceId = pins.length ? (await getDesktopFederationRuntime().health()).instanceId : undefined;
           return (local: NavigationQueryIndex) => pins.length ? appendViewerNavigationPins({ ...local, localInstanceId }, pins) : local;
         };
+        const archivePlanning = request.query.kind === "group-members" || isArchivePlanningQuery(request);
         const params = {
           backend: request.backend,
           callerReason: "renderer-navigation-query",
           archiveDisplay: true,
-          useSavedStartupInventory: request.query.kind === "group-members",
-          reuseSettledLive: request.query.kind === "group-members",
+          useSavedStartupInventory: archivePlanning,
+          reuseSettledLive: archivePlanning,
           includeStacks: navigationQueryShowsStacks(request.query, request.consumer),
           signal: rpcOptions?.signal,
         };
+        const viewerPins = summaries && { source: summaries, prepare, appendsPins: true as const };
         const index = sidebar
-          ? await loadSidebarNavigationQueryIndex({ ...params, viewerPins: summaries && { source: summaries, prepare, appendsPins: true } })
-          : await loadLocalNavigationQueryIndex({ ...params, viewer: summaries && { source: summaries,
+          ? await loadSidebarNavigationQueryIndex({ ...params, viewerPins })
+          : await loadLocalNavigationQueryIndex({ ...params, viewerPins, viewer: summaries && { source: summaries,
             project: async (local) => (await prepare())(local) } });
         rpcOptions?.signal.throwIfAborted();
         if (summaries) {

@@ -261,8 +261,10 @@ describe("discoverArchiveSettledPlan (paged discovery)", () => {
         ref: { backend: "codex", threadId: `child-${index}`, target: { scope: "remote", instanceId: peerId } },
       },
     }));
+    const opened = new Set<string>();
     const released: string[] = [];
-    const getNavigationQueryPage = async (request: NavigationQueryRequest) => {
+    const getNavigationQueryPage = async (request: NavigationQueryRequest, token?: string) => {
+      if (token) opened.add(token);
       const query = request.query;
       const remote = request.federationTarget?.scope === "remote";
       const owner = remote && query.kind === "group-members"
@@ -306,7 +308,7 @@ describe("discoverArchiveSettledPlan (paged discovery)", () => {
       "independent",
     ]);
     expect(plan.skippedCount).toBe(owners.filter((owner) => owner === "busy" || owner === "denied" || owner === "rootQueued").length);
-    expect(new Set(released).size).toBe(owners.length + 1);
+    expect(new Set(released)).toEqual(opened);
   }
 
   it("honors a new queue on the owner root after directory discovery", () => replay(["rootQueued"]));

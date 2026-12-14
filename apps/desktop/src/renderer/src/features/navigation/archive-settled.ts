@@ -11,6 +11,7 @@ import { offlinePeerFailure } from "../../lib/federation-error";
 import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
 import {
   ArchiveGroupUnavailableError,
+  readLocalNavigationArchiveGroups,
   readNavigationArchiveGroup,
   type NavigationArchiveMember,
 } from "../../lib/navigation-archive-group";
@@ -389,83 +390,102 @@ export async function discoverArchiveSettledPlan(params: {
   const rootsWithOwnerChildren = new Set<string>();
   const rootsWithDetachedSettledChildren = new Set<string>();
   if (api?.getNavigationQueryPage) {
-    const token = `archive-settled:${++nextSettledScan}`;
     const deadlineAt = Date.now() + 10_000;
-    const discovered: NavigationThreadSummary[] = [];
-    const seenCursors = new Set<string>();
-    let cursor: string | undefined;
-    let generation: string | undefined;
-    let epoch: string | undefined;
-    try {
-      do {
-        if (Date.now() >= deadlineAt) {
-          throw new Error("Reading settled threads timed out. No threads were archived.");
-        }
-        const page = await api.getNavigationQueryPage(
-          {
-            protocol: 2,
-            consumer: "main-sidebar",
-            inventory: windowTarget?.scope === "remote" ? "owner" : "viewer",
-            query: { kind: "directory", directoryKey, roots: "unpinned", settled: "only" },
-            pageSize: 100,
-            ...(windowTarget ? { federationTarget: windowTarget } : {}),
-            ...(cursor ? { cursor } : {}),
-            deadlineAt,
-          },
-          token,
-        );
-        if (page.coverage.state === "degraded") {
-          throw new Error("Settled thread list is incomplete: a provider did not list its threads. No threads were archived.");
-        }
-        if (page.coverage.state === "checking") {
-          throw new Error("PwrAgent is still listing threads from its providers. Try again in a moment.");
-        }
-        if (
-          page.protocol !== 2
-          || page.unchanged
-          || page.coverage.state !== "complete"
-          || (generation && (generation !== page.generation || epoch !== page.ownerEpoch))
-        ) {
-          throw new Error("Settled threads changed while reading them. Try again.");
-        }
-        generation = page.generation;
-        epoch = page.ownerEpoch;
-        for (const entry of page.entries) {
-          if (discovered.length >= ARCHIVE_SETTLED_MAX_ROOTS) {
+    const isRetryableCursorError = (error: unknown): boolean => {
+      const message = error instanceof Error ? error.message : String(error);
+      return message.includes("[navigation_cursor_expired]")
+        || message === "Settled threads changed while reading them. Try again.";
+    };
+    const scanDirectory = async (): Promise<NavigationThreadSummary[]> => {
+      const token = `archive-settled:${++nextSettledScan}`;
+      const discovered: NavigationThreadSummary[] = [];
+      const seenCursors = new Set<string>();
+      const localOwnerChildren = new Set<string>();
+      const localDetachedSettledChildren = new Set<string>();
+      let cursor: string | undefined;
+      let generation: string | undefined;
+      let epoch: string | undefined;
+      try {
+        do {
+          if (Date.now() >= deadlineAt) {
+            throw new Error("Reading settled threads timed out. No threads were archived.");
+          }
+          const page = await api.getNavigationQueryPage!(
+            {
+              protocol: 2,
+              consumer: "settings",
+              inventory: windowTarget?.scope === "remote" ? "owner" : "viewer",
+              query: { kind: "directory", directoryKey, roots: "unpinned", settled: "only" },
+              pageSize: 100,
+              ...(windowTarget ? { federationTarget: windowTarget } : {}),
+              ...(cursor ? { cursor } : {}),
+              deadlineAt,
+            },
+            token,
+          );
+          if (page.coverage.state === "degraded") {
+            throw new Error("Settled thread list is incomplete: a provider did not list its threads. No threads were archived.");
+          }
+          if (page.coverage.state === "checking") {
+            throw new Error("PwrAgent is still listing threads from its providers. Try again in a moment.");
+          }
+          if (
+            page.protocol !== 2
+            || page.unchanged
+            || page.coverage.state !== "complete"
+            || (generation && (generation !== page.generation || epoch !== page.ownerEpoch))
+          ) {
+            throw new Error("Settled threads changed while reading them. Try again.");
+          }
+          generation = page.generation;
+          epoch = page.ownerEpoch;
+          for (const entry of page.entries) {
+            if (discovered.length >= ARCHIVE_SETTLED_MAX_ROOTS) {
+              throw new Error(
+                `This project has more than ${ARCHIVE_SETTLED_MAX_ROOTS.toLocaleString()} settled threads. Choose an older age to archive them in batches.`,
+              );
+            }
+            discovered.push(entry.row);
+            if ((entry.row.settledChildCount ?? 0) > 0) {
+              localDetachedSettledChildren.add(threadSummaryIdentityKey(entry.row));
+            }
+            if (entry.row.ordinaryChildCount - (entry.row.settledChildCount ?? 0) > 0 || (entry.row.viewerChildCount ?? 0) > 0) {
+              localOwnerChildren.add(threadSummaryIdentityKey(entry.row));
+            }
+          }
+          cursor = page.nextCursor;
+          if (!cursor && !page.complete) {
+            throw new Error("Settled thread list is incomplete. No threads were archived.");
+          }
+          if (cursor && discovered.length >= ARCHIVE_SETTLED_MAX_ROOTS) {
             throw new Error(
               `This project has more than ${ARCHIVE_SETTLED_MAX_ROOTS.toLocaleString()} settled threads. Choose an older age to archive them in batches.`,
             );
           }
-          discovered.push(entry.row);
-          if ((entry.row.settledChildCount ?? 0) > 0) {
-            rootsWithDetachedSettledChildren.add(threadSummaryIdentityKey(entry.row));
+          if (cursor && (seenCursors.has(cursor) || page.entries.length === 0)) {
+            throw new Error("Settled thread cursor did not advance.");
           }
-          if (entry.row.ordinaryChildCount - (entry.row.settledChildCount ?? 0) > 0 || (entry.row.viewerChildCount ?? 0) > 0) {
-            rootsWithOwnerChildren.add(threadSummaryIdentityKey(entry.row));
-          }
-        }
-        cursor = page.nextCursor;
-        if (!cursor && !page.complete) {
-          throw new Error("Settled thread list is incomplete. No threads were archived.");
-        }
-        if (cursor && discovered.length >= ARCHIVE_SETTLED_MAX_ROOTS) {
-          throw new Error(
-            `This project has more than ${ARCHIVE_SETTLED_MAX_ROOTS.toLocaleString()} settled threads. Choose an older age to archive them in batches.`,
-          );
-        }
-        if (cursor && (seenCursors.has(cursor) || page.entries.length === 0)) {
-          throw new Error("Settled thread cursor did not advance.");
-        }
-        if (cursor) seenCursors.add(cursor);
-      } while (cursor);
+          if (cursor) seenCursors.add(cursor);
+        } while (cursor);
+      } finally {
+        await api.releaseNavigationQuery?.(token).catch(() => undefined);
+      }
+      for (const key of localDetachedSettledChildren) rootsWithDetachedSettledChildren.add(key);
+      for (const key of localOwnerChildren) rootsWithOwnerChildren.add(key);
+      return discovered;
+    };
+    try {
+      try {
+        roots = await scanDirectory();
+      } catch (error) {
+        if (!isRetryableCursorError(error) || Date.now() >= deadlineAt) throw error;
+        roots = await scanDirectory();
+      }
     } catch (error) {
       if (!offlinePeerFailure(error)) throw error;
       // A lost directory cursor cannot certify even the first page.
       return selectArchiveSettledCandidates({ roots: [], now, option, canArchive });
-    } finally {
-      await api.releaseNavigationQuery?.(token).catch(() => undefined);
     }
-    roots = discovered;
   } else {
     const directoryMembers = loadedThreads.filter((thread) => threadBelongsToDirectory(thread, directoryKey));
     const directoryByKey = new Map(directoryMembers.map((thread) => [threadSummaryIdentityKey(thread), thread]));
@@ -491,45 +511,77 @@ export async function discoverArchiveSettledPlan(params: {
   const unavailable = new Set<string>();
   const blocked = new Set<string>();
   const descendantsByRootKey = new Map<string, NavigationThreadSummary[]>();
-  for (const { root } of preliminary.matchedRoots) {
-    const rootKey = threadSummaryIdentityKey(root);
-    const mayHaveChildren = rootsWithOwnerChildren.has(rootKey);
-    if (api?.getNavigationQueryPage) {
-      if (!mayHaveChildren) continue;
-      let members: NavigationArchiveMember[];
-      try {
-        members = await readNavigationArchiveGroup({ api, thread: root, windowTarget });
-      } catch (error) {
-        if (error instanceof ArchiveGroupUnavailableError && error.reason === "denied") {
-          blocked.add(rootKey);
-        } else if (error instanceof ArchiveGroupUnavailableError || offlinePeerFailure(error)) {
-          unavailable.add(rootKey);
-        } else {
-          throw error;
+  const recordGroupMembers = (root: NavigationThreadSummary, rootKey: string, members: NavigationArchiveMember[]): void => {
+    // The owner may have started work since the directory read. Check
+    // its root as well as its children before offering this tray.
+    const ownerRoot = members.find((member) => threadSummaryIdentityKey(member) === rootKey);
+    if (ownerRoot && (ownerRoot.hasQueuedTurns || ownerRoot.archivedAt !== undefined || isNavigationThreadRunning(ownerRoot))) {
+      blocked.add(rootKey);
+      return;
+    }
+    const descendantSummaries = members
+      .filter((member) => threadSummaryIdentityKey(member) !== rootKey)
+      .map((member) => archiveMemberToSummary(member, loadedByKey));
+    // On owners with per-thread settlement, never archive an unsettled
+    // descendant that was detached out of a settled parent's tray. Keep
+    // legacy remote owners (where descendants lack `settledAt`) working.
+    const ownerTracksPerThreadSettle = !root.federation
+      || rootsWithDetachedSettledChildren.has(rootKey)
+      || descendantSummaries.some((member) => member.settledAt !== undefined);
+    const settledDescendants = ownerTracksPerThreadSettle
+      ? filterSettledTrayDescendants(root, descendantSummaries)
+      : descendantSummaries;
+    descendantsByRootKey.set(rootKey, settledDescendants);
+  };
+
+  if (api?.getNavigationQueryPage) {
+    const rootsToExpand = preliminary.matchedRoots
+      .map(({ root }) => root)
+      .filter((root) => rootsWithOwnerChildren.has(threadSummaryIdentityKey(root)));
+    if (rootsToExpand.length > 0) {
+      // Read federation health once per discovery pass instead of once per root.
+      const federationHealth = (await api.readFederationHealth?.())?.health;
+      const localInstanceId = federationHealth?.instanceId;
+      const isLocalRoot = (root: NavigationThreadSummary): boolean => {
+        const target = root.federation?.ref.target ?? windowTarget;
+        return !target || target.scope !== "remote" || target.instanceId === localInstanceId;
+      };
+      const localRoots = rootsToExpand.filter(isLocalRoot);
+      const individualRoots = rootsToExpand.filter((root) => !isLocalRoot(root));
+
+      if (localRoots.length >= 2) {
+        const batched = await readLocalNavigationArchiveGroups({ api, roots: localRoots, federationHealth });
+        for (const root of localRoots) {
+          const rootKey = threadSummaryIdentityKey(root);
+          const members = batched.resolved.get(rootKey);
+          if (members) recordGroupMembers(root, rootKey, members);
         }
-        continue;
+        individualRoots.push(...batched.needsIndividual);
+      } else {
+        individualRoots.push(...localRoots);
       }
-      // The owner may have started work since the directory read. Check
-      // its root as well as its children before offering this tray.
-      const ownerRoot = members.find((member) => threadSummaryIdentityKey(member) === rootKey);
-      if (ownerRoot && (ownerRoot.hasQueuedTurns || ownerRoot.archivedAt !== undefined || isNavigationThreadRunning(ownerRoot))) {
-        blocked.add(rootKey);
-        continue;
+
+      for (const root of individualRoots) {
+        const rootKey = threadSummaryIdentityKey(root);
+        let members: NavigationArchiveMember[];
+        try {
+          members = await readNavigationArchiveGroup({ api, thread: root, windowTarget, federationHealth });
+        } catch (error) {
+          if (error instanceof ArchiveGroupUnavailableError && error.reason === "denied") {
+            blocked.add(rootKey);
+          } else if (error instanceof ArchiveGroupUnavailableError || offlinePeerFailure(error)) {
+            unavailable.add(rootKey);
+          } else {
+            throw error;
+          }
+          continue;
+        }
+        recordGroupMembers(root, rootKey, members);
       }
-      const descendantSummaries = members
-        .filter((member) => threadSummaryIdentityKey(member) !== rootKey)
-        .map((member) => archiveMemberToSummary(member, loadedByKey));
-      // On owners with per-thread settlement, never archive an unsettled
-      // descendant that was detached out of a settled parent's tray. Keep
-      // legacy remote owners (where descendants lack `settledAt`) working.
-      const ownerTracksPerThreadSettle = !root.federation
-        || rootsWithDetachedSettledChildren.has(rootKey)
-        || descendantSummaries.some((member) => member.settledAt !== undefined);
-      const settledDescendants = ownerTracksPerThreadSettle
-        ? filterSettledTrayDescendants(root, descendantSummaries)
-        : descendantSummaries;
-      descendantsByRootKey.set(rootKey, settledDescendants);
-    } else {
+    }
+  } else {
+    for (const { root } of preliminary.matchedRoots) {
+      const rootKey = threadSummaryIdentityKey(root);
       const loadedDescendants = collectLoadedDescendantsPostOrder(root, loadedIndex);
       const ownerTracksPerThreadSettle = !root.federation
         || loadedDescendants.some((member) => member.settledAt !== undefined);

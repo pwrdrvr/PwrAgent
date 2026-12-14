@@ -6,7 +6,7 @@ import { buildThreadIdentityKey, parseThreadIdentityKey, type NavigationDirector
 import { NAVIGATION_DIRECTORY_SCOPE_MAX_KEYS, NAVIGATION_LIVE_INDEX_RECONCILED_METHOD, NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD, navigationInvalidationMayChangeMembership, navigationQueryEventRequiresRefresh, readReconciledDirectoryGit } from "@pwragent/shared/navigation-query-events";
 import { isThreadExecutionMode } from "@pwragent/shared/thread-execution-mode";
 import { compactNavigationProviderRow } from "@pwragent/shared/navigation-state";
-import { createNavigationQuerySnapshot, replaceNavigationQueryMember, replaceNavigationQueryRows, navigationDirectoryGitRevisions, navigationQuerySnapshotAuxiliaryBytes, navigationSettledThreadKeys, setNavigationQuerySnapshotTrayBudget,
+import { createNavigationQuerySnapshot, replaceNavigationQueryMember, replaceNavigationQueryRows, navigationDirectoryGitRevisions, navigationQuerySnapshotAuxiliaryBytes, navigationQuerySnapshotSharedThreads, navigationSettledThreadKeys, setNavigationQuerySnapshotTrayBudget,
   type NavigationDirectoryActivity, type NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import { retainedIndexBytes } from "./navigation-index-read-pool";
 import { nextNavigationObservation } from "./navigation-observation-clock";
@@ -241,13 +241,15 @@ export class LiveNavigationIndex {
   private readonly snapshotBytes = new WeakMap<NavigationQueryIndex, number>();
 
   private charge(index: NavigationQueryIndex, previous?: NavigationQueryIndex,
-    changes?: { rows: number[]; directories: number[] }): number {
+    changes?: { rows: number[]; directories: number[] }, sharedRows = 0): number {
     let bytes = this.snapshotBytes.get(index);
     if (bytes === undefined) {
       const before = previous && this.snapshotBytes.get(previous);
       if (before !== undefined && previous && changes) {
         bytes = before;
-        for (const i of changes.rows) bytes += jsonBytes(index.threads[i]) - jsonBytes(previous.threads[i]);
+        for (const i of changes.rows) {
+          if (i >= sharedRows) bytes += jsonBytes(index.threads[i]) - jsonBytes(previous.threads[i]);
+        }
         for (const i of changes.directories) bytes += directoryActivityBytes(index.directories[i]!) - directoryActivityBytes(previous.directories[i]!);
         if (index.inputRequestThreadKeys !== previous.inputRequestThreadKeys) {
           bytes += jsonBytes([...(index.inputRequestThreadKeys ?? [])]) - jsonBytes([...(previous.inputRequestThreadKeys ?? [])]);
@@ -261,10 +263,16 @@ export class LiveNavigationIndex {
         if (index.openQuestionThreadKeys !== previous.openQuestionThreadKeys) {
           bytes += jsonBytes([...(index.openQuestionThreadKeys ?? [])]) - jsonBytes([...(previous.openQuestionThreadKeys ?? [])]);
         }
-      } else bytes = retainedIndexBytes(index, 0, Infinity);
+      } else bytes = retainedIndexBytes(index, sharedRows, Infinity);
       this.snapshotBytes.set(index, bytes);
     }
     return bytes + navigationQuerySnapshotAuxiliaryBytes(index);
+  }
+
+  private viewerSharedRows(owner: NavigationQueryIndex, index: NavigationQueryIndex, appendsPins?: boolean): number {
+    const ownerShared = navigationQuerySnapshotSharedThreads(owner);
+    if (ownerShared && navigationQuerySnapshotSharedThreads(index) === ownerShared) return ownerShared.length;
+    return appendsPins && owner.threads.length <= index.threads.length ? owner.threads.length : 0;
   }
 
   private reportRetention(): void {
@@ -512,6 +520,40 @@ export class LiveNavigationIndex {
     return index;
   }
 
+  /**
+   * Return an up-to-date complete snapshot when the live index already owns a
+   * complete inventory, draining lightweight incremental row patches (such as
+   * status updates on non-settled threads) in place instead of forcing callers
+   * into a full provider scan. Returns undefined when the live index is cold,
+   * degraded, checking, or has structural gaps so callers fall back directly
+   * to a fresh complete read.
+   */
+  async readComplete(displayCaller?: string): Promise<NavigationQueryIndex | undefined> {
+    if (this.disposed) return undefined;
+    this.observeVersion();
+    const now = Date.now();
+    if (this.hasExpiredSnooze(now)) this.markExpiredSnoozes(now);
+    const current = this.snapshot;
+    if (!current || current.coverage?.state !== "complete" || this.needsRetry) return undefined;
+    if (this.source.recheckMs && now - this.lastDiscovery >= this.source.recheckMs) return undefined;
+    if (this.summaryCheckpoint !== this.source.summaryCheckpoint?.()) return undefined;
+    if (this.gaps.size || this.reconciling) return undefined;
+    if (displayCaller) this.archiveObservation?.request(displayCaller);
+    if (!this.pending && !this.changes.size) return current;
+    try {
+      const pending = this.start();
+      await Promise.race([pending, this.background!.promise]);
+    } catch {
+      return undefined;
+    }
+    const settled = this.snapshot;
+    if (!settled || settled.coverage?.state !== "complete" || this.disposed || this.needsRetry
+      || this.gaps.size || this.reconciling) return undefined;
+    if (this.summaryCheckpoint !== this.source.summaryCheckpoint?.()) return undefined;
+    if (this.version !== this.source.version() || this.hasExpiredSnooze(Date.now())) return undefined;
+    return settled;
+  }
+
   publishedRow(ref: NavigationIdentity): NavigationThreadSummary | undefined {
     const position = this.publishedPositions.get(buildThreadIdentityKey(ref.backend, ref.threadId));
     return position === undefined ? undefined : this.snapshot?.threads[position];
@@ -566,7 +608,7 @@ export class LiveNavigationIndex {
           const index = this.projectViewerSnapshot(currentOwner, applied, observation, former?.index);
           observation.page = { owner: currentOwner, index };
           if (this.source.retentionChanged) {
-            this.viewerBytes = index === currentOwner ? 0 : this.charge(index);
+            this.viewerBytes = index === currentOwner ? 0 : this.charge(index, undefined, undefined, this.viewerSharedRows(currentOwner, index, viewer.appendsPins));
             this.reportRetention();
           }
           // Viewer-mounted remote pins only affect this host's local sidebar projection.
@@ -610,7 +652,7 @@ export class LiveNavigationIndex {
       state.page = { owner, index: wokenViewer };
       if (priorViewer !== wokenViewer && priorViewer !== this.snapshot) setNavigationQuerySnapshotTrayBudget(priorViewer, 0);
       if (this.source.retentionChanged && this.viewers.get(viewer.source) === state) {
-        this.viewerBytes = wokenViewer === owner ? 0 : this.charge(wokenViewer, priorViewer);
+        this.viewerBytes = wokenViewer === owner ? 0 : this.charge(wokenViewer, priorViewer, undefined, this.viewerSharedRows(owner, wokenViewer, viewer.appendsPins));
         this.reportRetention();
       }
       return wokenViewer;
@@ -648,7 +690,7 @@ export class LiveNavigationIndex {
     if (page && page.index !== index && page.index !== this.snapshot) setNavigationQuerySnapshotTrayBudget(page.index, 0);
     if (this.source.retentionChanged && this.viewers.get(viewer.source) === state) {
       const changed = viewer.appendsPins && page && patch?.to === owner && patch.from.deref() === page.owner ? patch : undefined;
-      this.viewerBytes = index === owner ? 0 : this.charge(index, page?.index, changed);
+      this.viewerBytes = index === owner ? 0 : this.charge(index, page?.index, changed, this.viewerSharedRows(owner, index, viewer.appendsPins));
       this.reportRetention();
     }
     return index;
@@ -779,7 +821,15 @@ export class LiveNavigationIndex {
           else for (const [id, row] of this.providers) if (row.source === scope) this.providers.delete(id);
         }
         for (const row of listing.rows) this.providers.set(key(row), compact(row));
-        coverage = listing.coverage;
+        if (providerScope === this.source.backend || listing.coverage?.state !== "complete") {
+          coverage = listing.coverage;
+        }
+        // A scoped provider listing cannot certify the whole owner scope when
+        // prior coverage was incomplete (checking or degraded).
+        if (providerScope !== this.source.backend && (listing.coverage?.state !== "complete" || coverage?.state !== "complete")) {
+          this.gaps.add(this.source.backend);
+          this.unannouncedGap = true;
+        }
         if (!prior) {
           const verify = listing.verifyAfterSeed ? this.source.backend : listing.checkoutsAfterSeed ? "checkout" : undefined;
           if (verify) {
@@ -817,7 +867,6 @@ export class LiveNavigationIndex {
       }
       index = this.replaceInventory({ ...joined, coverage, observedAt }, prior);
     }
-    if (prior) this.seedCoverage = undefined;
     const patch: RowPatch = { rows: new Map(), directories: new Map() };
     const replays = new Set<string>();
     // Point reads may span several waves of notices before readers get a new
@@ -840,7 +889,9 @@ export class LiveNavigationIndex {
     const overtakenDiscovery = gaps.length > 0 && providerRefreshRevision !== this.providerRefreshRevision;
     if (prior && this.gaps.size && (this.directoryReconciliation || overtakenDiscovery)) {
       // A gap discovered while staging this observation has no authority to
-      // publish a partial result. Rebuild the writer's staged maps as well.
+      // publish a partial result. Preserve uncompleted gaps from this pass and
+      // keep `seedCoverage` intact so coverage cannot remain trapped in checking.
+      for (const gap of gaps) this.gaps.add(gap);
       if (unannouncedGap) this.unannouncedGap = true;
       if (index !== prior || patch.rows.size || patch.directories.size) {
         this.gaps.add("overlay");
@@ -848,6 +899,7 @@ export class LiveNavigationIndex {
       }
       return;
     }
+    if (prior) this.seedCoverage = undefined;
     if (index) index = this.publishRowPatch(index, patch);
     if (this.lastPatch?.to !== index) this.lastPatch = undefined;
     if (index) this.advancePositions(index, true);

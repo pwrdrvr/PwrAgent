@@ -530,23 +530,31 @@ function sourceId(value: object): number {
 /** Time kept back from a caller's deadline to read and return the page. */
 export const STARTUP_COVERAGE_WAIT_MARGIN_MS = 1_000;
 
+export function isArchivePlanningQuery(
+  request: { query: { kind: string; settled?: string }; consumer?: NavigationQueryRequest["consumer"]; readReason?: NavigationQueryRequest["readReason"] },
+): boolean {
+  return (request.query.kind === "group-members" && request.readReason !== "pins")
+    || (request.query.kind === "directory" && request.query.settled === "only" && request.consumer === "settings");
+}
+
 /**
- * Group-member reads plan an archive, and their callers accept only complete
- * coverage. While the startup provider check runs, every index reports
- * `checking`, so a read made in the first seconds after launch was refused as
- * incomplete. Such a read waits for the check to end, within the caller's
- * deadline less a margin. After that it answers as before, with `checking`
- * when the check is still running. Pin refreshes and sidebar queries draw
- * `checking` and can refresh on `navigation/providerThreads/refreshed`.
+ * Archive planning reads (`group-members` and settings `settled: "only"` scans)
+ * accept only complete coverage. While the startup provider check runs, every
+ * index reports `checking`, so a read made in the first seconds after launch
+ * was refused as incomplete. Such a read waits for the check to end, within
+ * the caller's deadline less a margin. After that it answers as before, with
+ * `checking` when the check is still running. Pin refreshes and sidebar queries
+ * draw `checking` and can refresh on `navigation/providerThreads/refreshed`.
  */
 export async function awaitStartupProviderCoverage(params: {
-  query: { kind: string };
+  query: { kind: string; settled?: string };
+  consumer?: NavigationQueryRequest["consumer"];
   readReason?: NavigationQueryRequest["readReason"];
   deadlineAt?: number;
   registry?: Pick<DesktopBackendRegistry, "getStartupProviderRefreshStatus" | "onEvent">;
   signal?: AbortSignal;
 }): Promise<void> {
-  if (params.query.kind !== "group-members" || params.readReason === "pins" || params.deadlineAt === undefined) return;
+  if (!isArchivePlanningQuery(params) || params.deadlineAt === undefined) return;
   const registry = params.registry ?? getDesktopBackendRegistry();
   const checking = () => registry.getStartupProviderRefreshStatus?.()?.state === "checking";
   const waitMs = params.deadlineAt - STARTUP_COVERAGE_WAIT_MARGIN_MS - Date.now();
@@ -669,7 +677,7 @@ export function subscribedThreadsMayReferencePullRequest(params: {
   return false;
 }
 
-export function loadLocalNavigationQueryIndex(params: {
+export async function loadLocalNavigationQueryIndex(params: {
   backend?: AppServerBackendScope;
   callerReason: string;
   /** A page reader requests archive enrichment on whichever index observation serves it. */
@@ -678,7 +686,7 @@ export function loadLocalNavigationQueryIndex(params: {
   refreshProviders?: boolean;
   /** Display and coverage checks can use saved membership while discovery runs. */
   useSavedStartupInventory?: boolean;
-  /** Reuse an already-settled complete LiveNavigationIndex snapshot in O(1) when available. */
+  /** Reuse an already-complete LiveNavigationIndex snapshot in O(1) when available. */
   reuseSettledLive?: boolean;
   /** Actions that use checkout membership as authority need live Git verification. */
   requireVerifiedDirectories?: boolean;
@@ -692,10 +700,12 @@ export function loadLocalNavigationQueryIndex(params: {
    * that source must publish a navigation invalidation through the registry.
    */
   viewer?: { source: object; project: (index: NavigationQueryIndex) => Promise<NavigationQueryIndex> };
+  /** Cached live-index viewer projection used when `reuseSettledLive` hits. */
+  viewerPins?: NavigationViewerProjection;
   /** Internal scope to keep a viewer's native stack lease independent of the owner's without re-scanning on remote pin churn. */
   stackLeaseScope?: object;
 }): Promise<NavigationQueryIndex> {
-  if (params.reuseSettledLive && !params.requireVerifiedDirectories && !params.refreshProviders && !params.includeStacks && !params.viewer) {
+  if (params.reuseSettledLive && !params.requireVerifiedDirectories && !params.refreshProviders && !params.includeStacks) {
     params.signal?.throwIfAborted();
     const registry = params.registry ?? getDesktopBackendRegistry();
     const overlayStore = getDesktopOverlayStore();
@@ -703,8 +713,22 @@ export function loadLocalNavigationQueryIndex(params: {
     if (registry.getStartupProviderRefreshStatus?.()?.state !== "checking") {
       const owner = liveOwners.get(registry);
       const live = owner?.overlay === overlayStore ? owner.scopes.get(backend)?.reference.deref() : undefined;
-      const settled = live?.readSettled(params.archiveDisplay ? params.callerReason : undefined);
-      if (settled) return Promise.resolve(stripSidebarStackFields(settled));
+      const settled = live
+        ? await waitForSidebarRead(live.readComplete(params.archiveDisplay ? params.callerReason : undefined), params.signal)
+        : undefined;
+      if (settled) {
+        const plain = stripSidebarStackFields(settled);
+        if (params.viewerPins) {
+          return await waitForSidebarRead(
+            live!.viewer(plain, params.viewerPins, overlayStore.readViewerNavigationSourceVersion?.() ?? overlayStore.readNavigationSourceVersion?.() ?? ""),
+            params.signal,
+          );
+        }
+        if (params.viewer) {
+          return createNavigationQuerySnapshot(await waitForSidebarRead(params.viewer.project(plain), params.signal), undefined, plain);
+        }
+        return plain;
+      }
     }
   }
   return readNavigationQueryIndex(params, params.archiveDisplay ? new ArchiveDisplayDemand(params.callerReason) : undefined);
