@@ -46746,6 +46746,10 @@ div.composer-error-row__toggle {
 
 .transcript-loading__status {
   gap: 10px;
+  /* Reserve the Retry button's 24px plus the row's 2px top padding (the row
+     is border-box), so the placeholders do not jump when the stall copy and
+     Retry arrive. */
+  min-height: 26px;
   margin-top: 10px;
 }
 
