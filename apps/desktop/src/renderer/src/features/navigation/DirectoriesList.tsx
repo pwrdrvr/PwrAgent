@@ -259,6 +259,7 @@ type DirectoriesListProps = {
   ) => void;
   onPrefetchPullRequests?: (thread: NavigationThreadSummary) => void;
   onPrefetchGitWorkingState?: (thread: NavigationThreadSummary) => void;
+  onPrefetchTranscript?: (thread: NavigationThreadSummary) => void;
   /** One PR from its chip, or every PR from Detach all. */
   onDetachPullRequests?: (
     thread: NavigationThreadSummary,
@@ -1736,6 +1737,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
                 onDetachPullRequests={props.onDetachPullRequests}
                 onPrefetchPullRequests={props.onPrefetchPullRequests}
                 onPrefetchGitWorkingState={props.onPrefetchGitWorkingState}
+                onPrefetchTranscript={props.onPrefetchTranscript}
                 onRevealSelectedThreadComplete={
                   props.onRevealSelectedThreadComplete
                 }
@@ -1944,6 +1946,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
             onDetachPullRequests={props.onDetachPullRequests}
             onPrefetchPullRequests={props.onPrefetchPullRequests}
             onPrefetchGitWorkingState={props.onPrefetchGitWorkingState}
+            onPrefetchTranscript={props.onPrefetchTranscript}
             onRevealSelectedThreadComplete={props.onRevealSelectedThreadComplete}
             onSelectThread={selectThread}
             onSetReaction={props.onSetReaction}
@@ -2495,6 +2498,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
                           onDetachPullRequests={props.onDetachPullRequests}
                           onPrefetchPullRequests={props.onPrefetchPullRequests}
                           onPrefetchGitWorkingState={props.onPrefetchGitWorkingState}
+                          onPrefetchTranscript={props.onPrefetchTranscript}
                           onRevealSelectedThreadComplete={
                             props.onRevealSelectedThreadComplete
                           }

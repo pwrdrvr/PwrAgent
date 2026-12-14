@@ -4882,6 +4882,7 @@ function DesktopAppShell(props: {
               : (repository) => openSettingsSection("git", encodeForgeRulesRoute(repository))}
             onPrefetchPullRequests={pullRequests.prefetch}
             onPrefetchGitWorkingState={gitWorkingState.prefetch}
+            onPrefetchTranscript={session.prefetch}
             onDetachPullRequest={sidebarThreadActions.detachPullRequest}
             onUnbindMessagingBinding={unbindMessagingBinding}
             onCopyThreadDiagnostics={

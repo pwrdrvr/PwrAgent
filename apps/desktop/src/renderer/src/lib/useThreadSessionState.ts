@@ -231,6 +231,8 @@ type ThreadSessionEntry = ThreadActiveTurnState & ThreadPendingInteractionState 
   error?: string;
   expectOwnUpdate: boolean;
   failedHydrationVersion?: string;
+  /** Read ahead of selection by a sidebar hover and not opened since. */
+  prefetched?: boolean;
   hydratedEnvironmentSetupVersion?: string;
   hydratedInitialHistoryLimit?: number;
   hydratedUpdatedAt?: number;
@@ -8028,6 +8030,12 @@ export function useThreadSessionState(params: {
   loadingMore: boolean;
   loadOlder: () => Promise<void>;
   reload: () => Promise<void>;
+  /**
+   * Reads a thread's transcript ahead of selection, as a sidebar hover does,
+   * so opening it draws the transcript at once. Does nothing for the selected
+   * thread, a thread already cached or loading, or while a read-ahead runs.
+   */
+  prefetch: (thread: NavigationThreadSummary) => void;
   messages: AppServerThreadMessage[];
   autoCompaction?: ThreadAutoCompactionStatus;
   turnRecovery?: AppServerThreadTurnRecoveryStatus;
@@ -8957,6 +8965,23 @@ export function useThreadSessionState(params: {
     }
   }, [loadLatest, thread]);
 
+  const prefetchInFlightRef = useRef(false);
+  const prefetch = useCallback((target: NavigationThreadSummary): void => {
+    if (suspended || prefetchInFlightRef.current) return;
+    const targetKey = threadSummaryIdentityKey(target);
+    // Anything already cached or loading, and the open thread, has its own
+    // reads; a read-ahead only ever starts a thread's first one.
+    if (targetKey === selectedThreadKeyRef.current || sessionCache.get(targetKey)) return;
+    if (hydrationsRef.current.get(targetKey)?.phase === "loading") return;
+    const peerStatus = target.federation?.peerStatus;
+    if (peerStatus !== undefined && peerStatus !== "connected") return;
+    updateSession(targetKey, (current) => ({ ...current, prefetched: true, lastTouchedAt: Date.now() }));
+    prefetchInFlightRef.current = true;
+    void loadLatest(target).finally(() => {
+      prefetchInFlightRef.current = false;
+    });
+  }, [loadLatest, sessionCache, suspended, updateSession]);
+
   useEffect(() => {
     if (!threadKey) {
       return;
@@ -8971,6 +8996,8 @@ export function useThreadSessionState(params: {
       // have changed, such as a Federation peer reconnecting.
       failedHydrationVersion: undefined,
       lastTouchedAt: Date.now(),
+      // Opened now: it joins the viewed threads' pool.
+      prefetched: undefined,
     }));
   }, [threadKey, updateSession]);
 
@@ -12918,6 +12945,7 @@ export function useThreadSessionState(params: {
     loadingMore: selectedSession?.loadingMore ?? false,
     loadOlder,
     reload,
+    prefetch,
     messages,
     autoCompaction,
     turnRecovery: selectedSession?.turnRecovery,

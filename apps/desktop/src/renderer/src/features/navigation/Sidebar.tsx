@@ -869,6 +869,8 @@ type SidebarProps = {
    */
   onPrefetchPullRequests?: (thread: NavigationThreadSummary) => void;
   onPrefetchGitWorkingState?: (thread: NavigationThreadSummary) => void;
+  /** Reads a row's transcript ahead of the click (hover rest or pointerdown). */
+  onPrefetchTranscript?: (thread: NavigationThreadSummary) => void;
   onDetachPullRequest?: (
     thread: NavigationThreadSummary,
     pr: PrSummary,
@@ -1185,6 +1187,9 @@ function useSidebarRowHandlers(
   const forwardedPrefetchGitWorkingState = useStableRowCallback(
     props.onPrefetchGitWorkingState,
   );
+  const forwardedPrefetchTranscript = useStableRowCallback(
+    props.onPrefetchTranscript,
+  );
   const forwardedRevealSelectedThreadComplete = useStableRowCallback(
     props.onRevealSelectedThreadComplete,
   );
@@ -1216,6 +1221,7 @@ function useSidebarRowHandlers(
     revealPinChange,
     forwardedPrefetchPullRequests,
     forwardedPrefetchGitWorkingState,
+    forwardedPrefetchTranscript,
     forwardedRevealSelectedThreadComplete,
     forwardedSetThreadReaction,
     forwardedUnbindMessagingBinding,
@@ -2067,6 +2073,7 @@ function SidebarContent(props: SidebarProps) {
     revealPinChange,
     forwardedPrefetchPullRequests,
     forwardedPrefetchGitWorkingState,
+    forwardedPrefetchTranscript,
     forwardedRevealSelectedThreadComplete,
     forwardedSetThreadReaction,
     forwardedUnbindMessagingBinding,
@@ -4999,6 +5006,7 @@ function SidebarContent(props: SidebarProps) {
                 projectCardRef={projectCardRef}
                 onPrefetchPullRequests={forwardedPrefetchPullRequests}
                 onPrefetchGitWorkingState={forwardedPrefetchGitWorkingState}
+                onPrefetchTranscript={forwardedPrefetchTranscript}
                 onRevealSelectedThreadComplete={
                   forwardedRevealSelectedThreadComplete
                 }
@@ -5098,6 +5106,7 @@ function SidebarContent(props: SidebarProps) {
                   onOpenPullRequestContextMenu={openPullRequestContextMenu}
                   onPrefetchPullRequests={forwardedPrefetchPullRequests}
                   onPrefetchGitWorkingState={forwardedPrefetchGitWorkingState}
+                  onPrefetchTranscript={forwardedPrefetchTranscript}
                   onRevealSelectedThreadComplete={
                     forwardedRevealSelectedThreadComplete
                   }

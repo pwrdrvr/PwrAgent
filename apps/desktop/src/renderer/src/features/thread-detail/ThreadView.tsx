@@ -3711,6 +3711,10 @@ export function ThreadView(props: ThreadViewProps) {
               error={props.transcriptError}
               fileViewerContext={fileViewerContext}
               loading={props.loading}
+              loadingSourceLabel={transcriptThreadLinkTarget?.scope === "remote"
+                ? selectedThread!.federation?.instanceLabel ?? props.activeFederationOwnerLabel
+                : undefined}
+              onRetryLoad={props.onReloadThread}
               loadingMore={props.loadingMore}
               linkedMessageId={props.linkedMessageId}
               linkedMessageRequestKey={props.linkedMessageRequestKey}

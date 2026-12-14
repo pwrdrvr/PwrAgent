@@ -1,0 +1,108 @@
+import { act, renderHook } from "@testing-library/react";
+import fc from "fast-check";
+import { expect, it } from "vitest";
+import type { AppServerReadThreadResponse } from "@pwragent/shared/contracts/normalized-app-server";
+import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import type { DesktopApi } from "../desktop-api";
+import { useThreadSessionState } from "../useThreadSessionState";
+
+function thread(id: string): NavigationThreadSummary {
+  return {
+    id,
+    title: `Thread ${id}`,
+    titleSource: "explicit",
+    summary: "",
+    source: "claude",
+    inbox: { inInbox: false },
+    linkedDirectories: [],
+    updatedAt: 1,
+  };
+}
+
+function readResponse(threadId: string): AppServerReadThreadResponse {
+  const messages = [{ type: "message" as const, id: `answer-${threadId}`, role: "assistant" as const, phase: "final" as const, text: `Answer ${threadId}` }];
+  return {
+    backend: "claude",
+    threadId,
+    fetchedAt: 2,
+    replay: {
+      entries: messages,
+      messages,
+      pagination: { supportsPagination: false, hasPreviousPage: false },
+    },
+  };
+}
+
+/** A desktop API whose reads of anything but the selected thread wait to be released. */
+function heldReads(selectedId: string) {
+  const reads: string[] = [];
+  const pending: Array<() => void> = [];
+  const desktopApi: DesktopApi = {
+    onAgentEvent: () => () => undefined,
+    readThread: ({ threadId }) => {
+      reads.push(threadId);
+      if (threadId === selectedId) return Promise.resolve(readResponse(threadId));
+      return new Promise((resolve) => { pending.push(() => resolve(readResponse(threadId))); });
+    },
+  };
+  return { desktopApi, reads, pending };
+}
+
+const SELECTED = "selected";
+// No more read-ahead threads than the cache keeps, so nothing is evicted and
+// a second read of the same thread is always a bug.
+const CANDIDATES = [SELECTED, "a", "b", "c", "d"];
+
+type Step = { kind: "hover"; id: string } | { kind: "settle" };
+
+it("reads ahead one thread at a time, never the selected one, and never one it already holds", async () => {
+  await fc.assert(fc.asyncProperty(
+    fc.array(fc.oneof(
+      fc.constantFrom(...CANDIDATES).map((id): Step => ({ kind: "hover", id })),
+      fc.constant<Step>({ kind: "settle" }),
+    ), { maxLength: 24 }),
+    async (steps) => {
+      const { desktopApi, reads, pending } = heldReads(SELECTED);
+      const view = renderHook(() => useThreadSessionState({ desktopApi, thread: thread(SELECTED) }));
+      try {
+        await act(async () => {});
+        expect(reads).toEqual([SELECTED]);
+        for (const step of steps) {
+          if (step.kind === "hover") {
+            act(() => view.result.current.prefetch(thread(step.id)));
+          } else {
+            await act(async () => { pending.shift()?.(); });
+          }
+          expect(pending.length).toBeLessThanOrEqual(1);
+        }
+        const readAhead = reads.slice(1);
+        expect(readAhead).not.toContain(SELECTED);
+        expect(new Set(readAhead).size).toBe(readAhead.length);
+      } finally {
+        view.unmount();
+      }
+    },
+  ), {
+    numRuns: 40,
+    // Two rests in a row: without the one-at-a-time guard both reads start.
+    examples: [[[{ kind: "hover", id: "a" }, { kind: "hover", id: "d" }]]],
+  });
+});
+
+it("opens a read-ahead thread with its transcript already in place", async () => {
+  const { desktopApi, pending } = heldReads(SELECTED);
+  const view = renderHook(
+    ({ selected }) => useThreadSessionState({ desktopApi, thread: selected }),
+    { initialProps: { selected: thread(SELECTED) } },
+  );
+  try {
+    await act(async () => {});
+    act(() => view.result.current.prefetch(thread("a")));
+    await act(async () => { pending.shift()?.(); });
+    view.rerender({ selected: thread("a") });
+    expect(view.result.current.loading).toBe(false);
+    expect(view.result.current.entries.map(({ id }) => id)).toEqual(["answer-a"]);
+  } finally {
+    view.unmount();
+  }
+});
