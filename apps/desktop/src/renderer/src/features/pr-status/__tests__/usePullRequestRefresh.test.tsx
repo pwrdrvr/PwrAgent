@@ -508,4 +508,88 @@ describe("usePullRequestRefresh", () => {
       });
     });
   });
+
+  it.each(["thread_not_found", "no_refresh_context", "remote_refresh_unsupported"] as const)(
+    "stops the 60s scheduled polling loop when main reports permanent skip: %s",
+    async (skippedReason) => {
+      vi.useFakeTimers();
+      try {
+        const refreshThreadPullRequests = vi.fn(async () =>
+          buildResponse({
+            ghAvailable: false,
+            prs: [],
+            refreshStarted: false,
+            skippedReason,
+          }),
+        );
+        const desktopApi = {
+          refreshThreadPullRequests,
+        } satisfies DesktopApi;
+
+        renderHook(() =>
+          usePullRequestRefresh({
+            desktopApi,
+            selectedThread: buildThread({ id: "missing-thread", prs: [] }),
+          }),
+        );
+
+        await vi.advanceTimersByTimeAsync(0);
+        expect(refreshThreadPullRequests).toHaveBeenCalledTimes(1);
+
+        // Advancing 5 minutes must not fire repeated 60s polls for the same key.
+        await vi.advanceTimersByTimeAsync(5 * 60_000);
+        expect(refreshThreadPullRequests).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("stops the 60s loop on permanent owner refresh-context errors and resumes when branch changes", async () => {
+    vi.useFakeTimers();
+    try {
+      const refreshThreadPullRequests = vi.fn(async (req: { branch: string }) => {
+        if (req.branch === "feat/missing") {
+          throw new Error("No owner PR refresh context is available for acp:antigravity:thread-1.");
+        }
+        return buildResponse({ prs: [] });
+      });
+      const desktopApi = {
+        refreshThreadPullRequests,
+      } satisfies DesktopApi;
+
+      const { rerender } = renderHook(
+        ({ selectedThread }: { selectedThread: NavigationThreadSummary }) =>
+          usePullRequestRefresh({ desktopApi, selectedThread }),
+        {
+          initialProps: {
+            selectedThread: buildThread({
+              source: "acp:antigravity",
+              gitBranch: "feat/missing",
+              prs: [],
+            }),
+          },
+        },
+      );
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(refreshThreadPullRequests).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      expect(refreshThreadPullRequests).toHaveBeenCalledTimes(1);
+
+      // Changing branch changes the request key and resumes polling.
+      rerender({
+        selectedThread: buildThread({
+          source: "acp:antigravity",
+          gitBranch: "feat/active",
+          prs: [],
+        }),
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(refreshThreadPullRequests).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

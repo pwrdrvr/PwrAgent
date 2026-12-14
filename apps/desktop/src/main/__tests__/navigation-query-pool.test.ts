@@ -825,3 +825,80 @@ it("logs a diagnostic warning when a navigation read is slow or hits navigation_
     vi.useRealTimers();
   }
 });
+
+it("reserves local sidebar slots even when stalled remote peers saturate remote capacity", async () => {
+  const pool = new NavigationQueryPool({ onDiagnosticWarning: () => {} });
+  const remoteResolvers: Array<() => void> = [];
+  const remoteReads = Array.from({ length: 8 }, (_, index) =>
+    pool.read({
+      consumerId: `remote-sidebar-${index}`,
+      request: {
+        ...request,
+        federationTarget: { scope: "remote", instanceId: `stalled-peer-${index % 3}` },
+        query: { kind: "search", text: `remote-${index}` },
+      },
+      load: () => new Promise<NavigationQueryPage>((resolve) => {
+        remoteResolvers.push(() => resolve(page));
+      }),
+    }),
+  );
+  try {
+    // Even when 8 stalled remote queries saturate the 8 remote slots, local
+    // sidebar reads still admit immediately via reserved local headroom.
+    expect(remoteResolvers.length).toBe(8);
+    const localLoad = vi.fn(async () => page);
+    const localSidebar = pool.read({
+      consumerId: "local-main-sidebar",
+      request,
+      load: localLoad,
+    });
+    expect(localLoad).toHaveBeenCalledOnce();
+    await expect(localSidebar).resolves.toEqual(page);
+  } finally {
+    for (const resolve of remoteResolvers) resolve();
+    for (let i = 0; i < 8; i++) pool.release(`remote-sidebar-${i}`);
+    pool.release("local-main-sidebar");
+    await Promise.allSettled(remoteReads);
+  }
+});
+
+it("cancelOwner immediately aborts disconnected remote peer reads without slow-query warnings", async () => {
+  vi.useFakeTimers();
+  const warnings: Array<{ message: string; fields: Record<string, unknown> }> = [];
+  const pool = new NavigationQueryPool({
+    slowReadThresholdMs: 2_000,
+    onDiagnosticWarning: (message, fields) => warnings.push({ message, fields }),
+  });
+  const signals: AbortSignal[] = [];
+  const target = { scope: "remote" as const, instanceId: "peer-disconnecting" };
+  try {
+    const reads = Array.from({ length: 4 }, (_, index) =>
+      pool.read({
+        consumerId: `remote-${index}`,
+        request: {
+          ...request,
+          federationTarget: target,
+          query: { kind: "search", text: `q-${index}` },
+        },
+        load: ({ signal }) => {
+          signals.push(signal);
+          return new Promise<NavigationQueryPage>((_resolve, reject) => {
+            signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+          });
+        },
+      }),
+    );
+    expect(pool.getBudgetUsage().activeReads).toBe(4);
+    await vi.advanceTimersByTimeAsync(2_500);
+    const disconnectError = new Error("Peer disconnected");
+    pool.cancelOwner(target, disconnectError);
+    const results = await Promise.allSettled(reads);
+    expect(results.every((r) => r.status === "rejected" && r.reason === disconnectError)).toBe(true);
+    expect(signals.every((s) => s.aborted)).toBe(true);
+    expect(pool.getBudgetUsage().activeReads).toBe(0);
+    expect(warnings).toEqual([]);
+  } finally {
+    for (let i = 0; i < 4; i++) pool.release(`remote-${i}`);
+    vi.useRealTimers();
+  }
+});

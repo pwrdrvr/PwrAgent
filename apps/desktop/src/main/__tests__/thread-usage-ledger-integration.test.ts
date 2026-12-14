@@ -1281,6 +1281,120 @@ describe("DesktopBackendRegistry", () => {
     }
   });
 
+  it("persists deterministic noisy flags for 902 KB MCP payloads and duplicate image reads even when live alert banners are off", async () => {
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["thread/start", "turn/start"] },
+    });
+    const upsertThreadToolInvocation = vi.fn(
+      async (params: { invocation: unknown }) => params.invocation,
+    );
+    const persistThreadToolInvocationBoundary = vi.fn(
+      async (params: { invocation: unknown }) => params.invocation,
+    );
+    const overlayStore = {
+      ...createOverlayStoreMock(),
+      persistThreadToolInvocationBoundary,
+      upsertThreadToolInvocation,
+    };
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      overlayStore: overlayStore as never,
+      // Default policy: live operator banners disabled, accounting still classifies noisy rows.
+      resolveToolOutputAlertPolicy: () => ({
+        outputCapHitsEnabled: false,
+        repeatedLargeOutputsEnabled: false,
+        repeatedLargeOutputMinimumCalls: 5,
+        repeatedLargeOutputMinimumPercent: 50,
+        repeatedQueuedChecksEnabled: false,
+      }),
+    });
+
+    try {
+      const record = registryModules(registry).threadUsageLedger.recordToolInvocationAccounting.bind(
+        registryModules(registry).threadUsageLedger,
+      );
+      // 1. Ordinary single small file read -> zero persistence commits.
+      await record({
+        backend: "acp:antigravity",
+        notification: {
+          method: "item/completed",
+          params: {
+            threadId: "thread-noisy-default",
+            turnId: "turn-1",
+            item: {
+              id: "small-read-1",
+              type: "toolCall",
+              toolName: "read_file",
+              status: "completed",
+              arguments: { Path: "/repo/README.md" },
+              output: "# Hello",
+            },
+          },
+        } as AppServerNotification,
+      });
+      expect(persistThreadToolInvocationBoundary).not.toHaveBeenCalled();
+
+      // 2. 902 KB Claude MCP payload via contentItems -> persisted with noisy = true.
+      await record({
+        backend: "claude",
+        notification: {
+          method: "item/completed",
+          params: {
+            threadId: "thread-noisy-default",
+            turnId: "turn-1",
+            item: {
+              id: "mcp-902k",
+              type: "dynamicToolCall",
+              toolName: "mcp__datadog__search_logs",
+              status: "completed",
+              contentItems: [{ type: "inputText", text: "x".repeat(902_000) }],
+            },
+          },
+        } as AppServerNotification,
+      });
+      expect(persistThreadToolInvocationBoundary).toHaveBeenCalledTimes(1);
+      expect(persistThreadToolInvocationBoundary).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          alerts: [],
+          invocation: expect.objectContaining({
+            category: "mcp",
+            noisy: true,
+            noisyReason: "large-output-critical",
+            outputChars: 902_000,
+          }),
+        }),
+      );
+
+      // 3. First Codex imageView of chart.png -> 0 persistence commits; 2nd -> flagged duplicate-image-read.
+      const makeImageView = (id: string) => ({
+        backend: "codex" as const,
+        notification: {
+          method: "item/completed",
+          params: {
+            threadId: "thread-noisy-default",
+            turnId: "turn-1",
+            item: { id, type: "imageView", status: "completed", path: "/repo/chart.png" },
+          },
+        } as AppServerNotification,
+      });
+      await record(makeImageView("view-img-1"));
+      expect(persistThreadToolInvocationBoundary).toHaveBeenCalledTimes(1);
+      await record(makeImageView("view-img-2"));
+      expect(persistThreadToolInvocationBoundary).toHaveBeenCalledTimes(2);
+      expect(persistThreadToolInvocationBoundary).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          invocation: expect.objectContaining({
+            noisy: true,
+            noisyReason: "duplicate-image-read",
+            normalizedCommand: "view_image /repo/chart.png",
+          }),
+        }),
+      );
+    } finally {
+      await registry.close();
+    }
+  });
+
   it("flushes buffered command output on the timer, without a lifecycle event", async () => {
     // A command can stream for minutes before it completes. Nothing else in
     // this suite exercises the timer — every other case flushes through

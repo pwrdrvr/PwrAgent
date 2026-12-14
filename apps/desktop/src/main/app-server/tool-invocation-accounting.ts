@@ -25,15 +25,47 @@ const NOISY_POLL_LOOKBACK_MS = 5 * 60 * 1000;
 const NOISY_POLL_MIN_INVOCATIONS = 5;
 const NOISY_POLL_MIN_INTERVAL_MS = 15_000;
 const NOISY_POLL_MAX_INTERVAL_MS = 75_000;
+const FILE_READ_POLL_MIN_INTERVAL_MS = 2_000;
+const DUPLICATE_EXACT_FILE_READ_THRESHOLD = 3;
+const DUPLICATE_ANY_FILE_READ_THRESHOLD = 8;
+const DUPLICATE_IMAGE_READ_THRESHOLD = 2;
+export const OVERSIZED_IMAGE_READ_CHARS = 200_000;
+const MAX_TRACKED_READ_THREADS = 256;
+const MAX_TRACKED_PATHS_PER_THREAD = 128;
 const LARGE_OUTPUT_WARNING_CHARS = TOOL_OUTPUT_WARNING_CHARS;
 const LARGE_OUTPUT_CRITICAL_CHARS = TOOL_OUTPUT_CAP_CHARS;
 const ACCOUNTED_TOOL_ITEM_TYPES = new Set([
   "commandExecution",
   "dynamicToolCall",
   "functionCall",
+  "imageView",
   "mcpToolCall",
   "toolCall",
 ]);
+const FILE_READ_TOOL_NAMES = new Set([
+  "read",
+  "read_file",
+  "readfile",
+  "view_file",
+]);
+const IMAGE_READ_TOOL_NAMES = new Set([
+  "imageview",
+  "read_image",
+  "readimage",
+  "view_image",
+]);
+const FILE_MUTATION_TOOL_NAMES = new Set([
+  "apply_patch",
+  "edit",
+  "edit_file",
+  "multi_replace_file_content",
+  "notebookedit",
+  "replace_file_content",
+  "write",
+  "write_file",
+  "write_to_file",
+]);
+const IMAGE_FILE_EXTENSION_RE = /\.(?:png|jpe?g|webp|gif|bmp|tiff?|heic)$/i;
 
 export type ToolInvocationOutputMetrics = {
   debugLines: number;
@@ -65,6 +97,50 @@ export type LargeToolOutputDetection = {
   cases: Record<string, { outputChars: number }>;
   invocationIds: string[];
 };
+
+export type ReadBloatReason =
+  | "duplicate-file-read"
+  | "duplicate-image-read"
+  | "oversized-image-read"
+  | "repeat-file-read-polling";
+
+export type ReadBloatDetection = {
+  alert: ThreadToolInvocationAlert;
+  cases: Record<string, { outputChars: number }>;
+  invocation: ThreadToolInvocationRecord;
+  invocationIds: string[];
+  kind: ThreadToolInvocationAlert["kind"];
+  noisyReason: ReadBloatReason;
+  targetPath: string;
+};
+
+export function classifyDeterministicNoisyReason(params: {
+  category: ThreadToolInvocationCategory;
+  isImageRead?: boolean;
+  largeOutputThresholdChars?: number;
+  outputChars: number;
+  outputState?: ThreadToolInvocationRecord["outputState"];
+}): string | undefined {
+  if (params.isImageRead && params.outputChars >= OVERSIZED_IMAGE_READ_CHARS) {
+    return "oversized-image-read";
+  }
+  if (params.outputChars >= LARGE_OUTPUT_CRITICAL_CHARS) {
+    return "large-output-critical";
+  }
+  const threshold = params.largeOutputThresholdChars ?? LARGE_OUTPUT_WARNING_CHARS;
+  if (params.outputChars < threshold) {
+    return undefined;
+  }
+  if (params.category === "file-io") return "broad-file-read";
+  if (params.category === "search") return "broad-search";
+  if (params.category === "build-test" || params.category === "package-manager") {
+    return "verbose-build-test";
+  }
+  if (params.category === "mcp") return "broad-mcp-result";
+  return params.outputState === "truncated"
+    ? "large-truncated-output"
+    : "large-output";
+}
 
 export type ToolOutputIncidentAggregate = {
   alert: ThreadToolInvocationAlert;
@@ -231,12 +307,14 @@ export function toolInvocationFromNotification(params: {
   const itemId = readString(item, "id") ?? `tool:${now}`;
   const args = readToolArguments(item);
   const registeredToolName =
-    readString(item, "toolName") ??
-    readString(item, "tool_name") ??
-    readString(item, "tool") ??
-    readString(item, "name") ??
-    readString(item, "type") ??
-    "commandExecution";
+    itemType === "imageView"
+      ? "view_image"
+      : readString(item, "toolName") ??
+        readString(item, "tool_name") ??
+        readString(item, "tool") ??
+        readString(item, "name") ??
+        readString(item, "type") ??
+        "commandExecution";
   const toolName = gatewayInvocationName(registeredToolName, args) ?? registeredToolName;
   const command =
     readString(item, "command") ??
@@ -244,13 +322,23 @@ export function toolInvocationFromNotification(params: {
     readString(args, "command");
   const output = readToolOutput(item);
   const metrics = buildToolOutputMetrics(output.text, {
+    extraOutputChars: output.imageChars,
     outputTruncated: output.truncated,
+  });
+  const targetPath = extractTargetPath(item, args);
+  const isImageRead = isImageReadItem({
+    imageCount: output.imageCount,
+    itemType,
+    targetPath,
+    toolName,
   });
   const normalized = normalizeToolInvocationCommand({
     args,
     command,
+    isImageRead,
     itemType,
     ...(readString(item, "server") ? { server: readString(item, "server") } : {}),
+    ...(targetPath ? { targetPath } : {}),
     toolName,
   });
   if (
@@ -259,6 +347,7 @@ export function toolInvocationFromNotification(params: {
     && toolName !== "wait"
     && toolName !== "write_stdin"
     && normalized.category !== "polling"
+    && !(isImageRead && metrics.outputChars >= OVERSIZED_IMAGE_READ_CHARS)
     && metrics.outputChars
       < (params.largeOutputThresholdChars ?? LARGE_OUTPUT_WARNING_CHARS)
   ) {
@@ -326,9 +415,11 @@ export function toolInvocationFromNotification(params: {
 
 export function buildToolOutputMetrics(
   output: string | undefined,
-  options?: { outputTruncated?: boolean },
+  options?: { extraOutputChars?: number; outputTruncated?: boolean },
 ): ToolInvocationOutputMetrics {
   const text = output ?? "";
+  const extraOutputChars = Math.max(0, Math.floor(options?.extraOutputChars ?? 0));
+  const totalOutputChars = text.length + extraOutputChars;
   const lines = splitOutputLines(text);
   let debugLines = 0;
   let errorLines = 0;
@@ -352,9 +443,9 @@ export function buildToolOutputMetrics(
   return {
     debugLines,
     errorLines,
-    estimatedOutputTokens: Math.ceil(text.length / OUTPUT_TOKEN_CHAR_RATIO),
+    estimatedOutputTokens: Math.ceil(totalOutputChars / OUTPUT_TOKEN_CHAR_RATIO),
     infoLines,
-    outputChars: text.length,
+    outputChars: totalOutputChars,
     outputLines: lines.length,
     outputTruncated:
       Boolean(options?.outputTruncated) ||
@@ -434,8 +525,10 @@ export function mergeToolInvocationLifecycleWithStreamedOutput(
 export function normalizeToolInvocationCommand(params: {
   args?: Record<string, unknown>;
   command?: string;
+  isImageRead?: boolean;
   itemType?: string;
   server?: string;
+  targetPath?: string;
   toolName: string;
 }): NormalizedToolCommand {
   const toolName = params.toolName.trim() || "unknown";
@@ -448,6 +541,26 @@ export function normalizeToolInvocationCommand(params: {
       category: "mcp",
       normalizedCommand: params.server
         ? `${params.server}/${toolName}`
+        : toolName,
+    };
+  }
+  const lowerTool = toolName.toLowerCase();
+  if (params.isImageRead || IMAGE_READ_TOOL_NAMES.has(lowerTool) || params.itemType === "imageView") {
+    const targetPath = params.targetPath ?? extractTargetPath(undefined, params.args);
+    return {
+      category: "file-io",
+      normalizedCommand: targetPath
+        ? `view_image ${redactCommandText(targetPath)}`
+        : "view_image",
+    };
+  }
+  if (FILE_READ_TOOL_NAMES.has(lowerTool)) {
+    const targetPath = params.targetPath ?? extractTargetPath(undefined, params.args);
+    const rangeSuffix = formatReadRangeSuffix(params.args);
+    return {
+      category: "file-io",
+      normalizedCommand: targetPath
+        ? `read_file ${redactCommandText(targetPath)}${rangeSuffix}`
         : toolName,
     };
   }
@@ -898,15 +1011,17 @@ function categoryForToolName(toolName: string): ThreadToolInvocationCategory {
   if (/^mcp(?:__|ToolCall$)/i.test(toolName) || toolName.includes("mcp")) {
     return "mcp";
   }
+  const lower = toolName.toLowerCase();
   if (
-    toolName === "read_file" ||
-    toolName === "list_files" ||
-    toolName === "edit_file" ||
-    toolName === "write_file"
+    FILE_READ_TOOL_NAMES.has(lower)
+    || IMAGE_READ_TOOL_NAMES.has(lower)
+    || FILE_MUTATION_TOOL_NAMES.has(lower)
+    || lower === "list_files"
+    || lower === "list_dir"
   ) {
     return "file-io";
   }
-  if (toolName === "search_code" || toolName === "grep") {
+  if (lower === "search_code" || lower === "grep" || lower === "glob") {
     return "search";
   }
   if (toolName === "exec_command" || toolName === "commandExecution") {
@@ -977,7 +1092,7 @@ function readToolArguments(
 
 function readToolOutput(
   item: Record<string, unknown> | undefined,
-): { text?: string; truncated?: boolean } {
+): { text?: string; truncated?: boolean; imageCount: number; imageChars: number } {
   const data = readRecord(item?.data);
   const value = [
     item?.aggregatedOutput,
@@ -993,7 +1108,35 @@ function readToolOutput(
     item?.stdout,
     item?.stderr,
   ].find((candidate) => candidate !== undefined && candidate !== null);
-  const text = serializeToolOutputValue(value);
+  let text = serializeToolOutputValue(value);
+  let imageCount = 0;
+  let imageChars = 0;
+
+  const contentCandidate =
+    item?.contentItems
+    ?? item?.content_items
+    ?? item?.content
+    ?? data?.contentItems
+    ?? data?.content_items
+    ?? data?.content;
+  if (Array.isArray(contentCandidate)) {
+    const extracted = extractContentBlocksPayload(contentCandidate);
+    imageCount += extracted.imageCount;
+    imageChars += extracted.imageChars;
+    if (text === undefined && extracted.text !== undefined) {
+      text = extracted.text;
+    }
+  }
+  const imagesCandidate = item?.images ?? data?.images;
+  if (Array.isArray(imagesCandidate)) {
+    for (const entry of imagesCandidate) {
+      const record = readRecord(entry);
+      if (!record) continue;
+      imageCount += 1;
+      const url = readString(record, "url") ?? readString(record, "imageUrl");
+      imageChars += measureImagePayloadChars(url, readString(record, "data"));
+    }
+  }
   const truncated =
     readBoolean(data, "outputTruncated") ??
     readBoolean(data, "output_truncated") ??
@@ -1001,7 +1144,436 @@ function readToolOutput(
     readBoolean(item, "outputTruncated") ??
     readBoolean(item, "output_truncated") ??
     readBoolean(item, "truncated");
-  return { text, truncated };
+  return { text, truncated, imageCount, imageChars };
+}
+
+function extractContentBlocksPayload(blocks: unknown[]): {
+  text?: string;
+  imageCount: number;
+  imageChars: number;
+} {
+  const textParts: string[] = [];
+  let imageCount = 0;
+  let imageChars = 0;
+  for (const entry of blocks) {
+    const block = readRecord(entry);
+    if (!block) continue;
+    const type = readString(block, "type")?.toLowerCase();
+    if (type === "inputtext" || type === "text") {
+      const blockText = readString(block, "text");
+      if (blockText !== undefined) {
+        textParts.push(blockText);
+      }
+      continue;
+    }
+    if (type === "inputimage" || type === "image") {
+      imageCount += 1;
+      const source = readRecord(block.source);
+      const imageUrl =
+        readString(block, "imageUrl")
+        ?? readString(block, "image_url")
+        ?? readString(block, "url");
+      const rawData =
+        readString(block, "data")
+        ?? readString(source, "data");
+      imageChars += measureImagePayloadChars(imageUrl, rawData);
+    }
+  }
+  return {
+    ...(textParts.length > 0 ? { text: textParts.join("\n") } : {}),
+    imageCount,
+    imageChars,
+  };
+}
+
+function measureImagePayloadChars(
+  url: string | undefined,
+  data: string | undefined,
+): number {
+  if (data && data.length > 0) {
+    return data.length;
+  }
+  if (url && url.startsWith("data:")) {
+    return url.length;
+  }
+  return 0;
+}
+
+function extractTargetPath(
+  item: Record<string, unknown> | undefined,
+  args: Record<string, unknown> | undefined,
+): string | undefined {
+  const candidate =
+    readString(args, "file_path")
+    ?? readString(args, "filePath")
+    ?? readString(args, "path")
+    ?? readString(args, "Path")
+    ?? readString(args, "TargetFile")
+    ?? readString(args, "target_file")
+    ?? readString(item, "path")
+    ?? readString(item, "filePath")
+    ?? readString(item, "file_path");
+  const trimmed = candidate?.trim();
+  return trimmed || undefined;
+}
+
+function formatReadRangeSuffix(args: Record<string, unknown> | undefined): string {
+  if (!args) return "";
+  const startLine =
+    readNumber(args, "StartLine")
+    ?? readNumber(args, "start_line")
+    ?? readNumber(args, "startLine")
+    ?? readNumber(args, "offset");
+  const endLine =
+    readNumber(args, "EndLine")
+    ?? readNumber(args, "end_line")
+    ?? readNumber(args, "endLine");
+  const limit = readNumber(args, "limit");
+  if (startLine !== undefined && endLine !== undefined) {
+    return `#L${startLine}-L${endLine}`;
+  }
+  if (startLine !== undefined && limit !== undefined) {
+    return `#L${startLine}+${limit}`;
+  }
+  if (startLine !== undefined) {
+    return `#L${startLine}`;
+  }
+  if (limit !== undefined) {
+    return `#N${limit}`;
+  }
+  return "";
+}
+
+function isImageReadItem(params: {
+  imageCount: number;
+  itemType: string;
+  targetPath?: string;
+  toolName: string;
+}): boolean {
+  if (params.itemType === "imageView") return true;
+  const lower = params.toolName.toLowerCase();
+  if (IMAGE_READ_TOOL_NAMES.has(lower)) return true;
+  if (params.imageCount > 0) return true;
+  if (
+    FILE_READ_TOOL_NAMES.has(lower)
+    && params.targetPath
+    && IMAGE_FILE_EXTENSION_RE.test(params.targetPath)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+type TrackedReadEntry = {
+  invocationId: string;
+  observedAt: number;
+  outputChars: number;
+  rangeKey: string;
+};
+
+type TrackedThreadReadState = {
+  fileReadsByPath: Map<string, TrackedReadEntry[]>;
+  imageReadsByPath: Map<string, TrackedReadEntry[]>;
+};
+
+/**
+ * Lightweight, bounded in-memory detector for duplicate file reads, repeated
+ * file-read polling (e.g. reading a log every 5s), and duplicate/oversized
+ * image reads. Keeps ordinary single reads in memory with zero SQLite writes
+ * and emits a detection only when a bloat threshold is crossed.
+ */
+export class FileAndImageReadTracker {
+  private readonly threads = new Map<string, TrackedThreadReadState>();
+
+  clear(backend: AppServerBackendKind, threadId: string): void {
+    this.threads.delete(`${backend}:${threadId}`);
+  }
+
+  observeNotification(params: {
+    backend: AppServerBackendKind;
+    largeOutputThresholdChars?: number;
+    notification: AppServerNotification;
+    now?: number;
+  }): ReadBloatDetection | undefined {
+    if (params.notification.method !== "item/completed") {
+      return undefined;
+    }
+    const notificationParams = params.notification.params as {
+      item?: Record<string, unknown>;
+      threadId?: string;
+      turnId?: string;
+    };
+    const item = readRecord(notificationParams.item);
+    const threadId = notificationParams.threadId;
+    if (!item || !threadId) {
+      return undefined;
+    }
+    const itemType = readString(item, "type");
+    if (!itemType || !ACCOUNTED_TOOL_ITEM_TYPES.has(itemType)) {
+      return undefined;
+    }
+    const args = readToolArguments(item);
+    const rawToolName =
+      itemType === "imageView"
+        ? "view_image"
+        : readString(item, "toolName")
+          ?? readString(item, "tool_name")
+          ?? readString(item, "tool")
+          ?? readString(item, "name")
+          ?? itemType;
+    const lowerTool = rawToolName.toLowerCase();
+    const targetPath = extractTargetPath(item, args);
+    const threadKey = `${params.backend}:${threadId}`;
+
+    // An edit or write invalidates prior reads of that path so reading before
+    // and after modifying a file is never flagged as a duplicate read.
+    if (FILE_MUTATION_TOOL_NAMES.has(lowerTool) && targetPath) {
+      const state = this.threads.get(threadKey);
+      if (state) {
+        const normalizedPath = normalizeTrackedPath(targetPath);
+        state.fileReadsByPath.delete(normalizedPath);
+        state.imageReadsByPath.delete(normalizedPath);
+      }
+      return undefined;
+    }
+
+    const output = readToolOutput(item);
+    const isImageRead = isImageReadItem({
+      imageCount: output.imageCount,
+      itemType,
+      targetPath,
+      toolName: rawToolName,
+    });
+    const isFileRead = FILE_READ_TOOL_NAMES.has(lowerTool);
+    if (!isImageRead && !isFileRead) {
+      return undefined;
+    }
+    const now = params.now ?? Date.now();
+    const invocation = toolInvocationFromNotification({
+      backend: params.backend,
+      includeSmallTools: true,
+      largeOutputThresholdChars: params.largeOutputThresholdChars,
+      notification: params.notification,
+      now,
+    });
+    if (!invocation) {
+      return undefined;
+    }
+
+    const trackedPath = normalizeTrackedPath(targetPath ?? invocation.normalizedCommand ?? rawToolName);
+    const state = this.getOrCreateThreadState(threadKey);
+    const entry: TrackedReadEntry = {
+      invocationId: invocation.invocationId,
+      observedAt: now,
+      outputChars: invocation.outputChars,
+      rangeKey: formatReadRangeSuffix(args) || "full",
+    };
+
+    if (isImageRead) {
+      const history = this.appendPathEntry(state.imageReadsByPath, trackedPath, entry);
+      if (history.length >= DUPLICATE_IMAGE_READ_THRESHOLD) {
+        return this.buildReadBloatDetection({
+          history,
+          invocation,
+          kind: "large-output",
+          noisyReason: "duplicate-image-read",
+          now,
+          severity: invocation.outputChars >= OVERSIZED_IMAGE_READ_CHARS ? "critical" : "warning",
+          targetPath: trackedPath,
+        });
+      }
+      if (invocation.outputChars >= OVERSIZED_IMAGE_READ_CHARS) {
+        return this.buildReadBloatDetection({
+          history: [entry],
+          invocation,
+          kind: "large-output",
+          noisyReason: "oversized-image-read",
+          now,
+          severity: "critical",
+          targetPath: trackedPath,
+        });
+      }
+      return undefined;
+    }
+
+    const history = this.appendPathEntry(state.fileReadsByPath, trackedPath, entry);
+    const lookbackSince = now - NOISY_POLL_LOOKBACK_MS;
+    const recentWindow = history
+      .filter((record) => record.observedAt >= lookbackSince)
+      .sort((left, right) => left.observedAt - right.observedAt);
+    if (recentWindow.length >= NOISY_POLL_MIN_INVOCATIONS) {
+      const intervals = recentWindow
+        .slice(1)
+        .map((record, index) => record.observedAt - recentWindow[index]!.observedAt);
+      const pollLikeIntervals = intervals.filter(
+        (interval) =>
+          interval >= FILE_READ_POLL_MIN_INTERVAL_MS
+          && interval <= NOISY_POLL_MAX_INTERVAL_MS,
+      );
+      if (pollLikeIntervals.length >= NOISY_POLL_MIN_INVOCATIONS - 1) {
+        const averageIntervalMs = Math.round(
+          intervals.reduce((sum, value) => sum + value, 0) / intervals.length,
+        );
+        return this.buildReadBloatDetection({
+          averageIntervalMs,
+          history: recentWindow,
+          invocation,
+          kind: "noisy-polling",
+          noisyReason: "repeat-file-read-polling",
+          now,
+          severity: "warning",
+          targetPath: trackedPath,
+        });
+      }
+    }
+
+    const sameRangeReads = history.filter((record) => record.rangeKey === entry.rangeKey);
+    if (
+      sameRangeReads.length >= DUPLICATE_EXACT_FILE_READ_THRESHOLD
+      || history.length >= DUPLICATE_ANY_FILE_READ_THRESHOLD
+    ) {
+      const matched = sameRangeReads.length >= DUPLICATE_EXACT_FILE_READ_THRESHOLD
+        ? sameRangeReads
+        : history;
+      return this.buildReadBloatDetection({
+        history: matched,
+        invocation,
+        kind: "large-output",
+        noisyReason: "duplicate-file-read",
+        now,
+        severity: "warning",
+        targetPath: trackedPath,
+      });
+    }
+    return undefined;
+  }
+
+  private getOrCreateThreadState(threadKey: string): TrackedThreadReadState {
+    const existing = this.threads.get(threadKey);
+    if (existing) {
+      this.threads.delete(threadKey);
+      this.threads.set(threadKey, existing);
+      return existing;
+    }
+    const created: TrackedThreadReadState = {
+      fileReadsByPath: new Map(),
+      imageReadsByPath: new Map(),
+    };
+    this.threads.set(threadKey, created);
+    while (this.threads.size > MAX_TRACKED_READ_THREADS) {
+      const oldest = this.threads.keys().next().value;
+      if (oldest === undefined) break;
+      this.threads.delete(oldest);
+    }
+    return created;
+  }
+
+  private appendPathEntry(
+    map: Map<string, TrackedReadEntry[]>,
+    targetPath: string,
+    entry: TrackedReadEntry,
+  ): TrackedReadEntry[] {
+    const existing = map.get(targetPath) ?? [];
+    const next = existing.some((item) => item.invocationId === entry.invocationId)
+      ? existing.map((item) => (item.invocationId === entry.invocationId ? entry : item))
+      : [...existing.slice(-49), entry];
+    map.delete(targetPath);
+    map.set(targetPath, next);
+    while (map.size > MAX_TRACKED_PATHS_PER_THREAD) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+    return next;
+  }
+
+  private buildReadBloatDetection(params: {
+    averageIntervalMs?: number;
+    history: TrackedReadEntry[];
+    invocation: ThreadToolInvocationRecord;
+    kind: ThreadToolInvocationAlert["kind"];
+    noisyReason: ReadBloatReason;
+    now: number;
+    severity: ThreadToolInvocationAlert["severity"];
+    targetPath: string;
+  }): ReadBloatDetection {
+    const totalOutputChars = params.history.reduce((sum, item) => sum + item.outputChars, 0);
+    const estimatedOutputTokens = Math.ceil(totalOutputChars / OUTPUT_TOKEN_CHAR_RATIO);
+    const worst = params.history.reduce(
+      (best, item) => (item.outputChars > best.outputChars ? item : best),
+      params.history[0]!,
+    );
+    const reasonText =
+      params.noisyReason === "repeat-file-read-polling"
+        ? `repeated file-read polling on ${params.targetPath}`
+        : params.noisyReason === "duplicate-image-read"
+          ? `duplicate image read of ${params.targetPath} (${params.history.length}x in thread)`
+          : params.noisyReason === "oversized-image-read"
+            ? `oversized image read of ${params.targetPath} (${params.invocation.outputChars.toLocaleString()} chars)`
+            : `duplicate file read of ${params.targetPath} (${params.history.length}x without edit)`;
+    const flaggedInvocation: ThreadToolInvocationRecord = {
+      ...params.invocation,
+      noisy: true,
+      noisyReason: params.noisyReason,
+    };
+    const suggestedPrompt = buildToolInvocationSteeringPrompt({
+      invocation: flaggedInvocation,
+      reason: reasonText,
+    });
+    const message =
+      params.noisyReason === "repeat-file-read-polling"
+        ? `${params.history.length.toLocaleString()} repeated file-read polls on ${params.targetPath} are repeatedly waking the model and replaying accumulated context (${totalOutputChars.toLocaleString()} chars, ~${estimatedOutputTokens.toLocaleString()} tokens).`
+        : params.noisyReason === "duplicate-image-read"
+          ? `Image ${params.targetPath} was read ${params.history.length.toLocaleString()} times in this thread (${totalOutputChars.toLocaleString()} chars, ~${estimatedOutputTokens.toLocaleString()} tokens), inflating context replay.`
+          : params.noisyReason === "oversized-image-read"
+            ? `Oversized image read on ${params.targetPath} produced ${params.invocation.outputChars.toLocaleString()} characters (~${params.invocation.estimatedOutputTokens.toLocaleString()} tokens) that replay on subsequent inference items.`
+            : `${params.targetPath} was read ${params.history.length.toLocaleString()} times in this thread without intervening edits (${totalOutputChars.toLocaleString()} chars, ~${estimatedOutputTokens.toLocaleString()} tokens).`;
+    const alertId = [
+      params.kind,
+      params.invocation.backend,
+      params.invocation.threadId,
+      params.invocation.turnId ?? "no-turn",
+    ].join(":");
+    return {
+      alert: {
+        alertId,
+        ...(params.averageIntervalMs !== undefined ? { averageIntervalMs: params.averageIntervalMs } : {}),
+        backend: params.invocation.backend,
+        createdAt: params.now,
+        estimatedOutputTokens,
+        firstObservedAt: params.history[0]!.observedAt,
+        invocationCount: params.history.length,
+        invocationIds: params.history.map((item) => item.invocationId),
+        kind: params.kind,
+        lastObservedAt: params.history[params.history.length - 1]!.observedAt,
+        message,
+        severity: params.severity,
+        suggestedPrompt,
+        threadId: params.invocation.threadId,
+        ...(params.invocation.turnId ? { turnId: params.invocation.turnId } : {}),
+        toolName: params.invocation.toolName,
+        totalOutputChars,
+        updatedAt: params.now,
+        worstInvocationId: worst.invocationId,
+        worstOutputChars: worst.outputChars,
+      },
+      cases: Object.fromEntries(
+        params.history.map((item) => [item.invocationId, { outputChars: item.outputChars }]),
+      ),
+      invocation: {
+        ...flaggedInvocation,
+        suggestedPrompt,
+      },
+      invocationIds: params.history.map((item) => item.invocationId),
+      kind: params.kind,
+      noisyReason: params.noisyReason,
+      targetPath: params.targetPath,
+    };
+  }
+}
+
+function normalizeTrackedPath(rawPath: string): string {
+  return redactCommandText(rawPath.replace(/\\/g, "/").trim());
 }
 
 function serializeToolOutputValue(value: unknown): string | undefined {

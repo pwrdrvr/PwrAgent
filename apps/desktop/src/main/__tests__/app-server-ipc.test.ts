@@ -10164,6 +10164,94 @@ describe("app server ipc", () => {
     );
   });
 
+  it("degrades legacy remote no-owner-PR-refresh-context errors into a clean skip instead of failing IPC", async () => {
+    const { NAVIGATION_REFRESH_THREAD_PRS_CHANNEL } = await import("../../shared/ipc");
+    const federationTarget = {
+      scope: "remote" as const,
+      instanceId: "pwr_owner",
+    };
+    federationMock.runtime.connectedPeerTargets.mockReturnValueOnce([
+      {
+        target: federationTarget,
+        label: "Mac-Mini-M4 / default",
+        capabilities: ["thread_navigation"],
+      },
+    ]);
+    federationMock.remoteBackend.refreshThreadPullRequests.mockRejectedValueOnce(
+      new Error("No owner PR refresh context is available for acp:antigravity:thread-ag."),
+    );
+    registerAppServerIpcHandlers();
+
+    const response = await handlers.get(NAVIGATION_REFRESH_THREAD_PRS_CHANNEL)?.(
+      { sender: { id: 999 } },
+      {
+        backend: "acp:antigravity",
+        threadId: "thread-ag",
+        trigger: "scheduled",
+        branch: "main",
+        directoryPaths: ["/remote/repo"],
+        federationTarget,
+      },
+    );
+
+    expect(response).toMatchObject({
+      backend: "acp:antigravity",
+      threadId: "thread-ag",
+      ghAvailable: false,
+      prs: [],
+      refreshStarted: false,
+      skippedReason: "no_refresh_context",
+    });
+  });
+
+  it("returns thread_not_found or no_refresh_context from refreshOwnedThreadPullRequests instead of throwing", async () => {
+    const { appServerService } = await import("../app-server/desktop-app-server-service");
+    const { getDesktopBackendRegistry } = await import("../app-server/backend-registry");
+    const registry = getDesktopBackendRegistry() as unknown as {
+      getThreadInfo: (ref: { backend: string; threadId: string }) => unknown;
+    };
+    const previousInfo = registry.getThreadInfo;
+    try {
+      registry.getThreadInfo = () => undefined;
+      await expect(
+        appServerService.refreshOwnedThreadPullRequests({
+          backend: "claude",
+          threadId: "deleted-38b9a621",
+          trigger: "scheduled",
+        }),
+      ).resolves.toMatchObject({
+        backend: "claude",
+        threadId: "deleted-38b9a621",
+        ghAvailable: false,
+        prs: [],
+        refreshStarted: false,
+        skippedReason: "thread_not_found",
+      });
+
+      registry.getThreadInfo = () => ({
+        backend: "acp:antigravity",
+        id: "ag-thread-1",
+        archived: false,
+      });
+      await expect(
+        appServerService.refreshOwnedThreadPullRequests({
+          backend: "acp:antigravity",
+          threadId: "ag-thread-1",
+          trigger: "scheduled",
+        }),
+      ).resolves.toMatchObject({
+        backend: "acp:antigravity",
+        threadId: "ag-thread-1",
+        ghAvailable: false,
+        prs: [],
+        refreshStarted: false,
+        skippedReason: "no_refresh_context",
+      });
+    } finally {
+      registry.getThreadInfo = previousInfo;
+    }
+  });
+
   it("routes remote working-state hover refreshes to the thread-owning instance", async () => {
     const {
       NAVIGATION_REFRESH_THREAD_GIT_WORKING_STATE_CHANNEL,

@@ -2,13 +2,17 @@ import type {
   AppServerNotification,
   ThreadToolInvocationRecord,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
   buildToolOutputMetrics,
+  classifyDeterministicNoisyReason,
   detectLargeToolOutput,
   detectNoisyPolling,
+  FileAndImageReadTracker,
   mergeLargeToolOutputIncident,
   normalizeToolInvocationCommand,
+  OVERSIZED_IMAGE_READ_CHARS,
   toolInvocationFromNotification,
   toolInvocationReviewInputFromNotification,
 } from "../app-server/tool-invocation-accounting";
@@ -871,5 +875,269 @@ describe("mcp invocation identity", () => {
       itemType: "mcpToolCall",
       toolName: "query-docs",
     })).toEqual({ category: "mcp", normalizedCommand: "query-docs" });
+  });
+});
+
+describe("media, duplicate-read, and deterministic noisy-tool classification", () => {
+  it("extracts text and base64 image payload sizes from Claude dynamicToolCall contentItems", () => {
+    const largeMcp = toolInvocationFromNotification({
+      backend: "claude",
+      now: 1_800_000_000_000,
+      notification: {
+        method: "item/completed",
+        params: {
+          threadId: "thread-mcp",
+          turnId: "turn-1",
+          item: {
+            id: "mcp-902k",
+            type: "dynamicToolCall",
+            toolName: "mcp__github__list_runs",
+            status: "completed",
+            contentItems: [{ type: "inputText", text: "x".repeat(902_000) }],
+          },
+        },
+      } as AppServerNotification,
+    });
+    expect(largeMcp).toMatchObject({
+      category: "mcp",
+      outputChars: 902_000,
+      toolName: "mcp__github__list_runs",
+    });
+    expect(classifyDeterministicNoisyReason({
+      category: largeMcp!.category,
+      outputChars: largeMcp!.outputChars,
+    })).toBe("large-output-critical");
+
+    const imageDataUrl = `data:image/png;base64,${"A".repeat(642_000)}`;
+    const claudeImage = toolInvocationFromNotification({
+      backend: "claude",
+      now: 1_800_000_001_000,
+      notification: {
+        method: "item/completed",
+        params: {
+          threadId: "thread-img",
+          turnId: "turn-1",
+          item: {
+            id: "read-img-1",
+            type: "dynamicToolCall",
+            toolName: "Read",
+            status: "completed",
+            arguments: { file_path: "/tmp/screenshot.png" },
+            contentItems: [{ type: "inputImage", imageUrl: imageDataUrl }],
+          },
+        },
+      } as AppServerNotification,
+    });
+    expect(claudeImage).toMatchObject({
+      category: "file-io",
+      normalizedCommand: "view_image /tmp/screenshot.png",
+      outputChars: imageDataUrl.length,
+    });
+  });
+
+  it("accounts Codex imageView items and flags duplicate image reads across turns", () => {
+    const tracker = new FileAndImageReadTracker();
+    const makeImageView = (id: string): AppServerNotification => ({
+      method: "item/completed",
+      params: {
+        threadId: "thread-codex",
+        turnId: "turn-1",
+        item: {
+          id,
+          type: "imageView",
+          status: "completed",
+          path: "/repo/chart.png",
+        },
+      },
+    } as AppServerNotification);
+
+    expect(tracker.observeNotification({
+      backend: "codex",
+      notification: makeImageView("img-1"),
+      now: 1_000,
+    })).toBeUndefined();
+
+    const second = tracker.observeNotification({
+      backend: "codex",
+      notification: makeImageView("img-2"),
+      now: 5_000,
+    });
+    expect(second).toMatchObject({
+      noisyReason: "duplicate-image-read",
+      invocation: {
+        category: "file-io",
+        noisy: true,
+        noisyReason: "duplicate-image-read",
+        normalizedCommand: "view_image /repo/chart.png",
+        toolName: "view_image",
+      },
+    });
+    expect(second?.alert.invocationCount).toBe(2);
+    expect(second?.alert.suggestedPrompt).toContain("duplicate images");
+  });
+
+  it("flags single oversized image reads above the media threshold", () => {
+    const tracker = new FileAndImageReadTracker();
+    const oversizedUrl = `data:image/png;base64,${"B".repeat(OVERSIZED_IMAGE_READ_CHARS)}`;
+    const detection = tracker.observeNotification({
+      backend: "claude",
+      now: 1_000,
+      notification: {
+        method: "item/completed",
+        params: {
+          threadId: "thread-big-img",
+          turnId: "turn-1",
+          item: {
+            id: "img-big",
+            type: "dynamicToolCall",
+            toolName: "Read",
+            status: "completed",
+            arguments: { file_path: "/tmp/big.png" },
+            contentItems: [{ type: "inputImage", imageUrl: oversizedUrl }],
+          },
+        },
+      } as AppServerNotification,
+    });
+    expect(detection).toMatchObject({
+      noisyReason: "oversized-image-read",
+      alert: { severity: "critical" },
+    });
+  });
+
+  it("catches 5s file-read polling loops and duplicate file reads without intervening edits", () => {
+    const tracker = new FileAndImageReadTracker();
+    const makeRead = (id: string, path: string, range?: { StartLine: number; EndLine: number }) => ({
+      method: "item/completed",
+      params: {
+        threadId: "thread-poll",
+        turnId: "turn-1",
+        item: {
+          id,
+          type: "toolCall",
+          toolName: "read_file",
+          status: "completed",
+          arguments: { Path: path, ...(range ?? {}) },
+          output: "status: running\n",
+        },
+      },
+    } as AppServerNotification);
+
+    // 5s polling on scratchpad/out.txt (5 reads at 5s intervals).
+    let lastDetection;
+    for (let i = 0; i < 5; i += 1) {
+      const now = 1_800_000_000_000 + i * 5_000;
+      lastDetection = tracker.observeNotification({
+        backend: "claude",
+        notification: makeRead(`poll-${i}`, "/tmp/scratchpad/out.txt", { StartLine: i + 1, EndLine: i + 10 }),
+        now,
+      });
+    }
+    expect(lastDetection).toMatchObject({
+      kind: "noisy-polling",
+      noisyReason: "repeat-file-read-polling",
+      alert: {
+        kind: "noisy-polling",
+        averageIntervalMs: 5_000,
+        invocationCount: 5,
+      },
+    });
+    expect(lastDetection?.alert.suggestedPrompt).toContain("create_monitor_delegation");
+  });
+
+  it("resets duplicate-read tracking whenever the file is edited between reads (property)", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 1, max: 6 }),
+        (cycles) => {
+          const tracker = new FileAndImageReadTracker();
+          let now = 1_800_000_000_000;
+          for (let cycle = 0; cycle < cycles; cycle += 1) {
+            // Two reads of the same file/range followed by an edit must never flag.
+            for (let readIdx = 0; readIdx < 2; readIdx += 1) {
+              now += 1_000;
+              const detection = tracker.observeNotification({
+                backend: "acp:antigravity",
+                now,
+                notification: {
+                  method: "item/completed",
+                  params: {
+                    threadId: "thread-prop",
+                    turnId: "turn-1",
+                    item: {
+                      id: `read-${cycle}-${readIdx}`,
+                      type: "toolCall",
+                      toolName: "read_file",
+                      status: "completed",
+                      arguments: { Path: "/repo/src/app.ts", StartLine: 1, EndLine: 50 },
+                      output: "const x = 1;\n",
+                    },
+                  },
+                } as AppServerNotification,
+              });
+              expect(detection).toBeUndefined();
+            }
+            now += 1_000;
+            tracker.observeNotification({
+              backend: "acp:antigravity",
+              now,
+              notification: {
+                method: "item/completed",
+                params: {
+                  threadId: "thread-prop",
+                  turnId: "turn-1",
+                  item: {
+                    id: `edit-${cycle}`,
+                    type: "toolCall",
+                    toolName: "edit_file",
+                    status: "completed",
+                    arguments: { Path: "/repo/src/app.ts" },
+                    output: "ok",
+                  },
+                },
+              } as AppServerNotification,
+            });
+          }
+          // Third consecutive read without an edit DOES flag duplicate-file-read.
+          let thirdDetection;
+          for (let r = 0; r < 3; r += 1) {
+            now += 1_000;
+            thirdDetection = tracker.observeNotification({
+              backend: "acp:antigravity",
+              now,
+              notification: {
+                method: "item/completed",
+                params: {
+                  threadId: "thread-prop",
+                  turnId: "turn-1",
+                  item: {
+                    id: `dup-${r}`,
+                    type: "toolCall",
+                    toolName: "read_file",
+                    status: "completed",
+                    arguments: { Path: "/repo/src/app.ts", StartLine: 1, EndLine: 50 },
+                    output: "const x = 1;\n",
+                  },
+                },
+              } as AppServerNotification,
+            });
+          }
+          expect(thirdDetection?.noisyReason).toBe("duplicate-file-read");
+        },
+      ),
+      { numRuns: 20 },
+    );
+  });
+
+  it("always flags cap-exceeding outputs deterministically regardless of category (property)", () => {
+    fc.assert(
+      fc.property(
+        fc.constantFrom("mcp", "file-io", "shell", "search", "build-test", "unknown") as fc.Arbitrary<ThreadToolInvocationRecord["category"]>,
+        fc.integer({ min: 40_000, max: 1_000_000 }),
+        (category, outputChars) => {
+          expect(classifyDeterministicNoisyReason({ category, outputChars })).toBe("large-output-critical");
+        },
+      ),
+      { numRuns: 30 },
+    );
   });
 });

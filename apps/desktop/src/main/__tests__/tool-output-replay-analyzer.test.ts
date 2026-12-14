@@ -118,6 +118,90 @@ describe("normalized tool-output replay analyzer", () => {
     expect(second.invocations[0]?.invocationId)
       .toBe(first.invocations[0]?.invocationId);
   });
+
+  it("flags duplicate image reads, duplicate file reads, and 5s file-read polling in replay history", () => {
+    const baseTime = 1_700_000_000_000;
+    const imageUrl = `data:image/png;base64,${"C".repeat(250_000)}`;
+    const page: AppServerThreadReplay = {
+      entries: [
+        // Two identical image reads (oversized + duplicate).
+        {
+          type: "activity",
+          id: "img-1",
+          createdAt: baseTime,
+          status: "completed",
+          summary: "Read chart.png",
+          details: [{
+            id: "d-img-1",
+            kind: "read",
+            label: "Read chart.png",
+            path: "/repo/chart.png",
+            images: [{ type: "image", url: imageUrl, alt: "chart.png" }],
+          }],
+        },
+        {
+          type: "activity",
+          id: "img-2",
+          createdAt: baseTime + 10_000,
+          status: "completed",
+          summary: "Read chart.png",
+          details: [{
+            id: "d-img-2",
+            kind: "read",
+            label: "Read chart.png",
+            path: "/repo/chart.png",
+            images: [{ type: "image", url: imageUrl, alt: "chart.png" }],
+          }],
+        },
+        // 5s file-read polling on scratchpad/out.txt.
+        ...Array.from({ length: 5 }, (_, index) => ({
+          type: "activity" as const,
+          id: `poll-${index}`,
+          createdAt: baseTime + 20_000 + index * 5_000,
+          status: "completed" as const,
+          summary: "Read out.txt",
+          details: [{
+            id: `d-poll-${index}`,
+            kind: "read" as const,
+            label: `lines ${index * 10 + 1}-${index * 10 + 10}`,
+            path: "/tmp/scratchpad/out.txt",
+            markdown: "still waiting",
+          }],
+        })),
+        // 3 identical file reads without an intervening write.
+        ...Array.from({ length: 3 }, (_, index) => ({
+          type: "activity" as const,
+          id: `dup-${index}`,
+          createdAt: baseTime + 100_000 + index * 1_000,
+          status: "completed" as const,
+          summary: "Read app.ts",
+          details: [{
+            id: `d-dup-${index}`,
+            kind: "read" as const,
+            label: "Read app.ts",
+            path: "/repo/src/app.ts",
+            markdown: "export const ok = true;",
+          }],
+        })),
+      ],
+      messages: [],
+      pagination: { hasPreviousPage: false, supportsPagination: true },
+    };
+
+    const analysis = analyzeNormalizedToolReplay({
+      analyzedAt: baseTime + 200_000,
+      backend: "claude",
+      complete: true,
+      pages: [page],
+      threadId: "thread-bloat-replay",
+    });
+
+    const byItem = new Map(analysis.invocations.map((inv) => [inv.itemId, inv]));
+    expect(byItem.get("d-img-1")).toMatchObject({ noisy: true, noisyReason: "duplicate-image-read" });
+    expect(byItem.get("d-img-2")).toMatchObject({ noisy: true, noisyReason: "duplicate-image-read" });
+    expect(byItem.get("d-poll-4")).toMatchObject({ noisy: true, noisyReason: "repeat-file-read-polling" });
+    expect(byItem.get("d-dup-2")).toMatchObject({ noisy: true, noisyReason: "duplicate-file-read" });
+  });
 });
 
 function replayWithDetail(params: {
