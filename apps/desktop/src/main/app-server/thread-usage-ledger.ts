@@ -127,7 +127,6 @@ import {
   USAGE_TURN_REPAIR_PEER_QUIET_MS,
 } from "./backend-registry-runtime-helpers";
 import {
-  buildReviewSubAgentKey,
   parseActiveTurnKey,
   taskMonitorThreadKey,
 } from "./thread-turn-keys";
@@ -152,6 +151,7 @@ import {
   foldLiveThreadRequestUsage,
   foldObservedContextReplay,
   formatTaskMonitorNumber,
+  isEmptyTaskMonitorTokenUsage,
   mergeThreadPricingLines,
   priceBoundedCommandDelivery,
   readTaskMonitorTokenUsageRecords,
@@ -598,6 +598,11 @@ export class ThreadUsageLedger {
   }
 
   private readonly liveThreadUsageBaselines = new Map<
+    string,
+    TaskMonitorTokenUsageBreakdown
+  >();
+
+  private readonly liveThreadUsageCarriedUsage = new Map<
     string,
     TaskMonitorTokenUsageBreakdown
   >();
@@ -1587,24 +1592,77 @@ export class ThreadUsageLedger {
       params.backend === "codex" && observationSequence !== undefined
         ? this.liveCodexThreadCumulativeUsage.get(cumulativeKey)
         : undefined;
+    const nonEmptyLatestUsage =
+      records.latestUsage && !isEmptyTaskMonitorTokenUsage(records.latestUsage)
+        ? records.latestUsage
+        : undefined;
+    let counterResetObserved = false;
+
+    // A mid-turn cumulative counter reset (for example after compaction or a
+    // runtime reconnect) drops totalUsage below this turn's baseline. Preserve
+    // the already-accumulated turn work in liveThreadUsageCarriedUsage and
+    // re-anchor the baseline so subsequent requests stay additive instead of
+    // clamping to zero.
+    const baselineNonZero = baseline !== undefined && !isEmptyTaskMonitorTokenUsage(baseline);
+    if (
+      baseline
+      && (
+        !canSubtractTaskMonitorTokenUsage(records.totalUsage, baseline)
+        || (
+          baselineNonZero
+          && nonEmptyLatestUsage !== undefined
+          && taskMonitorTokenUsageEqual(records.totalUsage, nonEmptyLatestUsage)
+        )
+      )
+    ) {
+      counterResetObserved = true;
+      const priorAggregate = this.liveThreadUsageAggregates.get(key)?.usage;
+      if (priorAggregate && !isEmptyTaskMonitorTokenUsage(priorAggregate)) {
+        this.liveThreadUsageCarriedUsage.set(key, priorAggregate);
+      }
+      const resetBaseline =
+        nonEmptyLatestUsage
+        && canSubtractTaskMonitorTokenUsage(records.totalUsage, nonEmptyLatestUsage)
+          ? subtractTaskMonitorTokenUsage(records.totalUsage, nonEmptyLatestUsage)
+          : undefined;
+      baseline = resetBaseline ?? {
+        cacheWriteInputTokens: 0,
+        cachedInputTokens: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        reasoningOutputTokens: 0,
+        totalTokens: 0,
+        uncachedInputTokens: 0,
+      };
+      this.liveThreadUsageBaselines.set(key, baseline);
+    }
+
     if (
       !baseline
       && priorCumulative
       && priorCumulative.turnId !== params.turnId
       && observationSequence !== undefined
       && priorCumulative.observationSequence < observationSequence
-      && canSubtractTaskMonitorTokenUsage(
-        records.totalUsage,
-        priorCumulative.usage,
-      )
     ) {
-      baseline = priorCumulative.usage;
-      this.liveThreadUsageBaselines.set(key, baseline);
+      if (
+        canSubtractTaskMonitorTokenUsage(
+          records.totalUsage,
+          priorCumulative.usage,
+        )
+      ) {
+        baseline = priorCumulative.usage;
+        this.liveThreadUsageBaselines.set(key, baseline);
+      } else {
+        // Cumulative counter reset between turns: re-anchor the thread cursor
+        // below instead of leaving liveCodexThreadCumulativeUsage stuck at the
+        // pre-reset watermark.
+        counterResetObserved = true;
+      }
     }
-    if (!baseline && records.latestUsage) {
+    if (!baseline && nonEmptyLatestUsage) {
       baseline = subtractTaskMonitorTokenUsage(
         records.totalUsage,
-        records.latestUsage,
+        nonEmptyLatestUsage,
       );
       if (baseline) {
         this.liveThreadUsageBaselines.set(key, baseline);
@@ -1623,9 +1681,12 @@ export class ThreadUsageLedger {
         !priorCumulative
         || (
           observationSequence > priorCumulative.observationSequence
-          && canSubtractTaskMonitorTokenUsage(
-            records.totalUsage,
-            priorCumulative.usage,
+          && (
+            counterResetObserved
+            || canSubtractTaskMonitorTokenUsage(
+              records.totalUsage,
+              priorCumulative.usage,
+            )
           )
         )
       )
@@ -1638,7 +1699,12 @@ export class ThreadUsageLedger {
           "live-token-usage",
         ].join(":");
         if (!this.liveCodexThreadUsageCeilings.has(priorTurnKey)) {
-          this.liveCodexThreadUsageCeilings.set(priorTurnKey, priorCumulative.usage);
+          const priorCeiling =
+            baseline
+            && canSubtractTaskMonitorTokenUsage(baseline, priorCumulative.usage)
+              ? baseline
+              : priorCumulative.usage;
+          this.liveCodexThreadUsageCeilings.set(priorTurnKey, priorCeiling);
         }
       }
       this.liveCodexThreadCumulativeUsage.set(cumulativeKey, {
@@ -1648,22 +1714,38 @@ export class ThreadUsageLedger {
       });
     }
 
-    const derivedTurnUsage = baseline
+    const rawDerivedTurnUsage = baseline
       ? subtractTaskMonitorTokenUsage(records.totalUsage, baseline)
       : undefined;
-    const turnTokenUsage =
+    const carriedUsage = this.liveThreadUsageCarriedUsage.get(key);
+    const derivedTurnUsage =
+      rawDerivedTurnUsage && carriedUsage
+        ? addTaskMonitorTokenUsage(carriedUsage, rawDerivedTurnUsage)
+        : rawDerivedTurnUsage;
+    const nonEmptyCurrentUsage =
+      records.currentUsage && !isEmptyTaskMonitorTokenUsage(records.currentUsage)
+        ? records.currentUsage
+        : undefined;
+    let turnTokenUsage =
       derivedTurnUsage
-      ?? records.latestUsage
-      ?? records.currentUsage
+      ?? nonEmptyLatestUsage
+      ?? nonEmptyCurrentUsage
       ?? records.totalUsage;
+    const priorAggregate = this.liveThreadUsageAggregates.get(key)?.usage;
+    if (
+      priorAggregate
+      && (turnTokenUsage.totalTokens ?? 0) < (priorAggregate.totalTokens ?? 0)
+    ) {
+      turnTokenUsage = priorAggregate;
+    }
     this.liveThreadUsageAggregates.set(key, {
-      ...(records.latestUsage ? { latestUsage: records.latestUsage } : {}),
+      ...(nonEmptyLatestUsage ? { latestUsage: nonEmptyLatestUsage } : {}),
       usage: turnTokenUsage,
     });
     return {
       // Attributed when we computed a per-turn delta or have this request's
       // "last" snapshot; not when we fall back to the whole cumulative total.
-      attributed: Boolean(derivedTurnUsage) || Boolean(records.latestUsage),
+      attributed: Boolean(derivedTurnUsage) || Boolean(nonEmptyLatestUsage),
       cumulativeTokenUsage: records.totalUsage,
       turnTokenUsage,
       ...(seededBaselineTokenUsage ? { seededBaselineTokenUsage } : {}),
@@ -1979,16 +2061,24 @@ export class ThreadUsageLedger {
       this.finishLiveThreadUsageDerivation(work);
       return;
     }
-    const explicitTurnId = notification.params.turnId ?? undefined;
+    const explicitTurnId = notification.params.turnId?.trim() || undefined;
+    const rawActiveTurnId = !explicitTurnId
+      ? this.findActiveTurnIdForThread(event.backend, threadId)
+      : undefined;
+    const activeTurnId =
+      rawActiveTurnId && !rawActiveTurnId.startsWith("pending:")
+        ? rawActiveTurnId
+        : undefined;
     const rememberedCompletedTurn = this.recentlyCompletedThreadUsageTurns.get(
       [event.backend, threadId].join(":"),
     );
     const recentlyCompletedTurn =
-      rememberedCompletedTurn
+      !activeTurnId
+      && rememberedCompletedTurn
       && (!explicitTurnId || explicitTurnId === rememberedCompletedTurn.turnId)
       ? rememberedCompletedTurn
       : undefined;
-    const turnId = explicitTurnId ?? recentlyCompletedTurn?.turnId;
+    const turnId = explicitTurnId ?? activeTurnId ?? recentlyCompletedTurn?.turnId;
     await work.precedingDerivation;
     let derivedUsage: DerivedLiveThreadTokenUsage | undefined;
     let contextDrop: ObservedContextWindowDrop | undefined;
@@ -1999,25 +2089,24 @@ export class ThreadUsageLedger {
     try {
       if (
         event.backend === "codex"
-        && this.subAgentMonitorService.codexNativeSubAgentParentRecords.has(threadId)
+        && (
+          this.subAgentMonitorService.codexNativeSubAgentParentRecords.has(threadId)
+          || this.subAgentMonitorService.isCodexInternalSubAgentThread?.(threadId) === true
+        )
       ) {
         return;
       }
       if (this.subAgentMonitorService.isTaskMonitorThread({ backend: event.backend, threadId })) {
         return;
       }
-      if (turnId) {
-        const reviewKey = buildReviewSubAgentKey(
-          event.backend,
+      if (
+        this.managedReviewService.findReviewSubAgentForUsage?.({
+          backend: event.backend,
           threadId,
           turnId,
-        );
-        if (
-          this.managedReviewService.activeReviewSubAgentRecords.has(reviewKey)
-          || this.managedReviewService.historicalReviewForTurn(reviewKey)
-        ) {
-          return;
-        }
+        })
+      ) {
+        return;
       }
 
       const tokenUsage = notification.params.tokenUsage;
@@ -2237,6 +2326,22 @@ export class ThreadUsageLedger {
       });
     }
     return pricingAt;
+  }
+
+  discardPendingLiveUsageForThreadTurn(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    turnId?: string;
+  }): void {
+    for (const [usageLineId, pending] of this.pendingLiveThreadUsageLines) {
+      if (
+        pending.backend === params.backend
+        && pending.line.threadId === params.threadId
+        && (params.turnId === undefined || pending.line.turnId === params.turnId)
+      ) {
+        this.pendingLiveThreadUsageLines.delete(usageLineId);
+      }
+    }
   }
 
   private bufferLiveThreadUsageLine(
@@ -4228,6 +4333,22 @@ export class ThreadUsageLedger {
   async handleThreadCompactionReplayBoundary(
     event: AgentEvent,
   ): Promise<void> {
+    const boundary = readThreadCompactionBoundary(event);
+    if (boundary) {
+      let hasPendingThreadUsage = false;
+      for (const pending of this.pendingLiveThreadUsageLines.values()) {
+        if (
+          pending.backend === event.backend
+          && pending.line.threadId === boundary.threadId
+        ) {
+          hasPendingThreadUsage = true;
+          break;
+        }
+      }
+      if (hasPendingThreadUsage) {
+        await this.flushLiveThreadUsageLines();
+      }
+    }
     const observedAt = await this.recordThreadCompaction(event);
     if (observedAt !== undefined) {
       await this.stopTokenMiserReplayTrackingAtCompaction(event, observedAt);
@@ -4913,6 +5034,7 @@ export class ThreadUsageLedger {
           "live-token-usage",
         ].join(":");
         this.liveThreadUsageAggregates.delete(completedTurnUsageKey);
+        this.liveThreadUsageCarriedUsage.delete(completedTurnUsageKey);
         this.liveThreadRequestUsage.delete(completedTurnUsageKey);
       }
       this.recentlyCompletedThreadUsageTurns.delete(key);

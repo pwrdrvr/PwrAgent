@@ -1003,6 +1003,34 @@ const OPENAI_PRICING_CATALOG: readonly PricingCatalogEntry[] = [
     cachedInputUsdPerMillion: 0.15,
     outputUsdPerMillion: 9,
   },
+  // Codex Guardian / auto-approval review runs OpenAI's internal
+  // `codex-auto-review` model, which is included at no separate API token cost.
+  {
+    catalogId: OPENAI_PRICING_CATALOG_ID,
+    catalogVersion: OPENAI_PRICING_CATALOG_VERSION,
+    model: "codex-auto-review",
+    displayModel: "Codex Auto-review",
+    displayTier: "Included",
+    effectiveFrom: OPENAI_PRICING_EFFECTIVE_FROM,
+    provider: "openai",
+    serviceTier: "standard",
+    inputUsdPerMillion: 0,
+    cachedInputUsdPerMillion: 0,
+    outputUsdPerMillion: 0,
+  },
+  {
+    catalogId: OPENAI_PRICING_CATALOG_ID,
+    catalogVersion: OPENAI_PRICING_CATALOG_VERSION,
+    model: "codex-auto-review",
+    displayModel: "Codex Auto-review",
+    displayTier: "Fast (Included)",
+    effectiveFrom: OPENAI_PRICING_EFFECTIVE_FROM,
+    provider: "openai",
+    serviceTier: "priority",
+    inputUsdPerMillion: 0,
+    cachedInputUsdPerMillion: 0,
+    outputUsdPerMillion: 0,
+  },
 ];
 
 const XAI_PRICING_CATALOG: readonly PricingCatalogEntry[] = [

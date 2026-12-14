@@ -651,24 +651,34 @@ export function foldLiveThreadRequestUsage(params: {
   ) {
     return params.current;
   }
+  const latestTokens = normalizeTaskMonitorPricingTokens(latestUsage);
+  // Codex recomputes context size using an empty last-request breakdown
+  // while retaining cumulative billed usage (for example around compaction).
+  // Rate-limit notifications can also repeat it. Never record a phantom zero
+  // request or clobber the prior measured request.
+  const latestIsEmpty =
+    latestTokens.inputTokens === 0
+    && latestTokens.cachedInputTokens === 0
+    && latestTokens.cacheWriteInputTokens === 0
+    && latestTokens.outputTokens === 0
+    && latestTokens.reasoningOutputTokens === 0;
+  if (latestIsEmpty) {
+    if (!params.current) {
+      return undefined;
+    }
+    if (normalizedCumulativeInputTokens > params.current.cumulativeInputTokens) {
+      return {
+        ...params.current,
+        cumulativeInputTokens: normalizedCumulativeInputTokens,
+      };
+    }
+    return params.current;
+  }
   if (
     params.current
     && normalizedCumulativeInputTokens === params.current.cumulativeInputTokens
   ) {
     const priorRequest = params.current.latestRequest;
-    const latestTokens = normalizeTaskMonitorPricingTokens(latestUsage);
-    // Codex recomputes context size using an empty last-request breakdown
-    // while retaining cumulative billed usage. Rate-limit notifications can
-    // repeat it. It is not a correction to the last measured model request.
-    if (
-      latestTokens.inputTokens === 0
-      && latestTokens.cachedInputTokens === 0
-      && latestTokens.cacheWriteInputTokens === 0
-      && latestTokens.outputTokens === 0
-      && latestTokens.reasoningOutputTokens === 0
-    ) {
-      return params.current;
-    }
     if (taskMonitorTokenUsageEqual(priorRequest.tokens, latestUsage)) {
       return params.current;
     }
@@ -758,6 +768,20 @@ export function subtractTaskMonitorTokenUsage(
     }
   }
   return Object.keys(result).length > 0 ? result : undefined;
+}
+
+export function isEmptyTaskMonitorTokenUsage(
+  usage: TaskMonitorTokenUsageBreakdown | undefined,
+): boolean {
+  if (!usage) {
+    return true;
+  }
+  const normalized = normalizeTaskMonitorPricingTokens(usage);
+  return normalized.inputTokens === 0
+    && normalized.cachedInputTokens === 0
+    && normalized.cacheWriteInputTokens === 0
+    && normalized.outputTokens === 0
+    && normalized.reasoningOutputTokens === 0;
 }
 
 export function addTaskMonitorTokenUsage(

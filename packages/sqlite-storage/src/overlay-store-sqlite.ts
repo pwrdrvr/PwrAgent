@@ -14130,8 +14130,15 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       && line.cumulativeTotalTokens !== undefined
       && line.cumulativeTotalTokens <= row.usage_ceiling
       && line.cumulativeTotalTokens >= (row.cumulative_total_tokens ?? 0)
-      && line.cumulativeTotalTokens - line.totalTokens
-        === (row.cumulative_total_tokens ?? 0) - row.total_tokens
+      && (
+        line.cumulativeTotalTokens - line.totalTokens
+          === (row.cumulative_total_tokens ?? 0) - row.total_tokens
+        || (
+          line.totalTokens > 0
+          && line.cumulativeTotalTokens - line.totalTokens
+            === (row.cumulative_total_tokens ?? 0)
+        )
+      )
     ) {
       return undefined;
     }
@@ -14870,42 +14877,128 @@ function mergeThreadUsageLineForUpsert(
   line: ThreadUsageLineRecord,
   existing: ThreadUsageLineRecord,
 ): ThreadUsageLineRecord {
+  let effectiveLine = line;
+  if (
+    line.scope === "turn"
+    && existing.scope === "turn"
+    && existing.turnUsageAttributed !== false
+    && line.cumulativeTotalTokens !== undefined
+    && existing.cumulativeTotalTokens !== undefined
+  ) {
+    const deltaCumTotal = line.cumulativeTotalTokens - existing.cumulativeTotalTokens;
+    const deltaCumInput = (line.cumulativeInputTokens ?? 0) - (existing.cumulativeInputTokens ?? 0);
+    const deltaCumCached =
+      (line.cumulativeCachedInputTokens ?? 0) - (existing.cumulativeCachedInputTokens ?? 0);
+    const deltaCumOutput =
+      (line.cumulativeOutputTokens ?? 0) - (existing.cumulativeOutputTokens ?? 0);
+    const deltaCumReasoning =
+      (line.cumulativeReasoningOutputTokens ?? 0) - (existing.cumulativeReasoningOutputTokens ?? 0);
+    if (
+      deltaCumTotal >= 0
+      && deltaCumInput >= 0
+      && deltaCumCached >= 0
+      && deltaCumOutput >= 0
+      && deltaCumReasoning >= 0
+    ) {
+      const existingBaselineTotal = existing.cumulativeTotalTokens - existing.totalTokens;
+      const lineBaselineTotal = line.cumulativeTotalTokens - line.totalTokens;
+      // After a restart or cold in-memory baseline, a multi-request turn can
+      // re-seed its baseline from only the latest request (lineBaselineTotal >
+      // existingBaselineTotal). Preserve the durable baseline by adding only
+      // the verified cumulative advance onto the persisted turn totals.
+      if (lineBaselineTotal > existingBaselineTotal) {
+        const inputTokens = existing.inputTokens + deltaCumInput;
+        const cachedInputTokens = Math.min(
+          inputTokens,
+          existing.cachedInputTokens + deltaCumCached,
+        );
+        const cacheWriteInputTokens = Math.max(
+          existing.cacheWriteInputTokens ?? 0,
+          line.cacheWriteInputTokens ?? 0,
+        );
+        const uncachedInputTokens = Math.max(0, inputTokens - cachedInputTokens);
+        const outputTokens = existing.outputTokens + deltaCumOutput;
+        const reasoningOutputTokens = existing.reasoningOutputTokens + deltaCumReasoning;
+        const totalTokens = existing.totalTokens + deltaCumTotal;
+        effectiveLine = {
+          ...line,
+          cachedInputTokens,
+          cacheWriteInputTokens,
+          inputTokens,
+          outputTokens,
+          pricingBasis: undefined,
+          reasoningOutputTokens,
+          requestPricing: undefined,
+          totalTokens,
+          uncachedInputTokens,
+        };
+      }
+    } else if (deltaCumTotal < 0 && line.totalTokens < existing.totalTokens) {
+      // Out-of-order stale snapshot from earlier in the same turn: keep the
+      // monotonic durable token and cumulative totals while allowing status
+      // or metadata updates (such as completedAt) to land.
+      effectiveLine = {
+        ...line,
+        cachedInputTokens: existing.cachedInputTokens,
+        cacheWriteInputTokens: existing.cacheWriteInputTokens,
+        cumulativeCachedInputTokens: existing.cumulativeCachedInputTokens,
+        cumulativeCacheWriteInputTokens: existing.cumulativeCacheWriteInputTokens,
+        cumulativeInputTokens: existing.cumulativeInputTokens,
+        cumulativeOutputTokens: existing.cumulativeOutputTokens,
+        cumulativeReasoningOutputTokens: existing.cumulativeReasoningOutputTokens,
+        cumulativeTotalTokens: existing.cumulativeTotalTokens,
+        cumulativeUncachedInputTokens: existing.cumulativeUncachedInputTokens,
+        inputTokens: existing.inputTokens,
+        outputTokens: existing.outputTokens,
+        pricingBasis: undefined,
+        reasoningOutputTokens: existing.reasoningOutputTokens,
+        requestPricing: undefined,
+        totalTokens: existing.totalTokens,
+        uncachedInputTokens: existing.uncachedInputTokens,
+      };
+    }
+  }
+
   const merged: ThreadUsageLineRecord = {
-    ...line,
-    ...(existing.accountKey || line.accountKey
-      ? { accountKey: existing.accountKey ?? line.accountKey }
+    ...effectiveLine,
+    ...(existing.accountKey || effectiveLine.accountKey
+      ? { accountKey: existing.accountKey ?? effectiveLine.accountKey }
       : {}),
-    createdAt: Math.min(existing.createdAt, line.createdAt),
-    ...(line.fastMode !== undefined
-      ? { fastMode: line.fastMode }
+    createdAt: Math.min(existing.createdAt, effectiveLine.createdAt),
+    ...(effectiveLine.fastMode !== undefined
+      ? { fastMode: effectiveLine.fastMode }
       : existing.fastMode !== undefined
         ? { fastMode: existing.fastMode }
         : {}),
-    ...(existing.model ? { model: existing.model } : line.model ? { model: line.model } : {}),
-    ...(line.reasoningEffort
-      ? { reasoningEffort: line.reasoningEffort }
+    ...(existing.model
+      ? { model: existing.model }
+      : effectiveLine.model
+        ? { model: effectiveLine.model }
+        : {}),
+    ...(effectiveLine.reasoningEffort
+      ? { reasoningEffort: effectiveLine.reasoningEffort }
       : existing.reasoningEffort
         ? { reasoningEffort: existing.reasoningEffort }
         : {}),
-    ...(line.serviceTier
-      ? { serviceTier: line.serviceTier }
+    ...(effectiveLine.serviceTier
+      ? { serviceTier: effectiveLine.serviceTier }
       : existing.serviceTier
         ? { serviceTier: existing.serviceTier }
         : {}),
-    ...(line.startedAt !== undefined || existing.startedAt !== undefined
+    ...(effectiveLine.startedAt !== undefined || existing.startedAt !== undefined
       ? {
           startedAt: Math.min(
-            existing.startedAt ?? line.startedAt ?? line.createdAt,
-            line.startedAt ?? existing.startedAt ?? existing.createdAt,
+            existing.startedAt ?? effectiveLine.startedAt ?? effectiveLine.createdAt,
+            effectiveLine.startedAt ?? existing.startedAt ?? existing.createdAt,
           ),
         }
       : {}),
     settingsConfidence: mergeUsageSettingValue(
-      line.settingsConfidence,
+      effectiveLine.settingsConfidence,
       existing.settingsConfidence,
     ),
     settingsSource: mergeUsageSettingValue(
-      line.settingsSource,
+      effectiveLine.settingsSource,
       existing.settingsSource,
     ),
   };

@@ -387,6 +387,7 @@ const APP_SERVER_THREAD_SUMMARY_ARBITRARY: SchemaArbitrary<AppServerThreadSummar
   }),
   worktreeSnapshots: fc.constant([]),
   codexNativeSubAgent: fc.constant({ parentThreadId: "parent-1" }),
+  codexInternalSubAgent: fc.constant({ kind: "guardian_review" as const, parentThreadId: "parent-1" }),
   codexNativeSubAgents: fc.constant([]),
 };
 
