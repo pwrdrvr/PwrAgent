@@ -9,7 +9,8 @@ import {
   type AppServerThreadSummary,
   type LinkedDirectorySummary,
 } from "@pwragent/shared/contracts/normalized-app-server";
-import { type ThreadSearchFilters, type ThreadSearchResult } from "@pwragent/shared/contracts/thread-search";
+import { type ThreadSearchFilters, type ThreadSearchMatchReason, type ThreadSearchResult } from "@pwragent/shared/contracts/thread-search";
+import { threadSearchAlternatives, threadSearchTextTerms } from "@pwragent/shared/thread-search-query";
 import type { ThreadSearchProjectionSearchRequest, ThreadSearchStorage } from "@pwragent/owner-core/thread-search-storage";
 import type { StateDb } from "./state-db";
 import {
@@ -330,11 +331,14 @@ export class ThreadSearchStore implements ThreadSearchStorage {
     // Each MATCH/ranking pass must have one cursor for the whole result set. Driving
     // FTS by inventory rowid restarts its corpus statistics for every identity.
     // Membership stays in WHERE, before ranking and LIMIT.
+    // Column weights match thread_search_fts column order:
+    // identity_key (UNINDEXED), title, summary, project_key, directory_labels,
+    // directory_paths, git_branch, git_origin_url, model, backend, thread_id.
     const ranked = this.db
       .prepare(
         `SELECT d.*,
-                bm25(thread_search_fts) AS rank_value,
-                snippet(thread_search_fts, 1, '', '', '...', 16) AS snippet_text
+                bm25(thread_search_fts, 0.0, 10.0, 4.0, 3.0, 2.0, 1.0, 3.0, 1.0, 1.5, 1.0, 8.0) AS rank_value,
+                snippet(thread_search_fts, -1, '', '', '...', 16) AS snippet_text
            FROM thread_search_fts
            CROSS JOIN thread_search_documents d ON d.identity_key = thread_search_fts.identity_key
           WHERE thread_search_fts MATCH @query`
@@ -351,18 +355,27 @@ export class ThreadSearchStore implements ThreadSearchStorage {
         query,
       }) as ThreadSearchFtsRow[];
     const toResult = (row: ThreadSearchFtsRow, relaxation = 0): ThreadSearchResult => {
-      const bm25 = -(row.rank_value ?? 0);
-      // Exact matches keep the score that older peers already send and sort
-      // by. Relaxed matches occupy disjoint negative bands, even for a viewer
-      // that only knows how to compare numeric scores.
-      const score = relaxation === 0 ? bm25 : bm25 / (1 + bm25) - relaxation;
-      return this.rowToResult(row, score, row.snippet_text, request.query);
+      const bm25 = Math.max(0, -(row.rank_value ?? 0));
+      const bm25Norm = bm25 / (1 + bm25);
+      // Exact matches receive corpus-independent quality tiers plus bounded
+      // BM25 so a small peer's exact title match outranks a large peer's weak
+      // path or content hit. Relaxed matches remain in disjoint negative bands.
+      if (relaxation === 0) {
+        const match = classifyExactMetadataMatch(row, request.query);
+        return this.rowToResult(row, match.tier + bm25Norm, row.snippet_text, request.query, match);
+      }
+      return this.rowToResult(row, bm25Norm - relaxation, row.snippet_text, request.query);
     };
     // A second process can update the index between passes. One deferred
     // read transaction keeps MATCH and its exclusions on the same snapshot.
     return this.db.transaction(() => {
       const exact = runMatch(ftsQuery, request.limit);
-      const results = exact.map((row) => toResult(row));
+      const results = exact
+        .map((row) => toResult(row))
+        .sort((left, right) =>
+          right.score - left.score
+          || (right.updatedAt ?? right.createdAt ?? 0) - (left.updatedAt ?? left.createdAt ?? 0),
+        );
       if (results.length >= request.limit) return results;
 
       const correctedQuery = exact.length === 0 ? buildTypoThreadSearchFtsQuery(request.query) : undefined;
@@ -389,8 +402,23 @@ export class ThreadSearchStore implements ThreadSearchStorage {
     score: number,
     snippetText: string | null | undefined,
     query?: string,
+    exactMatch?: ExactMetadataMatch,
   ): ThreadSearchResult {
     const threadIdMatch = queryMatchesIdentifier(query, row.thread_id);
+    const confidence: ThreadSearchResult["confidence"] =
+      threadIdMatch || exactMatch?.confidence === "high"
+        ? "high"
+        : score > 0
+          ? "medium"
+          : "low";
+    const matchReasons: ThreadSearchMatchReason[] =
+      score === 0
+        ? []
+        : threadIdMatch
+          ? [{ kind: "thread_id_match", field: "thread_id" }]
+          : exactMatch
+            ? [exactMatch.reason]
+            : [{ kind: "summary_match", field: "projection" }];
     return {
       backend: row.backend,
       threadId: row.thread_id,
@@ -408,20 +436,151 @@ export class ThreadSearchStore implements ThreadSearchStorage {
       ...(row.git_branch ? { gitBranch: row.git_branch } : {}),
       ...(row.model ? { model: row.model } : {}),
       score,
-      confidence: threadIdMatch ? "high" : score !== 0 ? "medium" : "low",
-      matchReasons:
-        score !== 0
-          ? [
-              threadIdMatch
-                ? { kind: "thread_id_match", field: "thread_id" }
-                : { kind: "summary_match", field: "projection" },
-            ]
-          : [],
+      confidence,
+      matchReasons,
       snippets: snippetText
         ? [{ scope: "projection", field: "summary", text: snippetText }]
         : [],
     };
   }
+}
+
+type ExactMetadataMatch = {
+  tier: number;
+  confidence: ThreadSearchResult["confidence"];
+  reason: ThreadSearchMatchReason;
+};
+
+function isAlphaNumChar(text: string, index: number): boolean {
+  if (index < 0 || index >= text.length) return false;
+  const code = text.charCodeAt(index);
+  if (code < 128) {
+    return (code >= 48 && code <= 57)
+      || (code >= 65 && code <= 90)
+      || (code >= 97 && code <= 122);
+  }
+  return /[\p{L}\p{N}]/u.test(text[index]!);
+}
+
+function containsBoundedPhrase(haystack: string, phrase: string): boolean {
+  if (!phrase || !haystack) return false;
+  const needLeft = isAlphaNumChar(phrase, 0);
+  const needRight = isAlphaNumChar(phrase, phrase.length - 1);
+  let from = 0;
+  while (from <= haystack.length - phrase.length) {
+    const pos = haystack.indexOf(phrase, from);
+    if (pos < 0) return false;
+    const leftOk = !needLeft || !isAlphaNumChar(haystack, pos - 1);
+    const rightOk = !needRight || !isAlphaNumChar(haystack, pos + phrase.length);
+    if (leftOk && rightOk) return true;
+    from = pos + 1;
+  }
+  return false;
+}
+
+function containsAllMetadataTerms(haystack: string, terms: readonly { text: string; isNumeric: boolean }[]): boolean {
+  if (!terms.length || !haystack) return false;
+  return terms.every((term) => {
+    let from = 0;
+    while (from <= haystack.length - term.text.length) {
+      const pos = haystack.indexOf(term.text, from);
+      if (pos < 0) return false;
+      const leftOk = !isAlphaNumChar(term.text, 0) || !isAlphaNumChar(haystack, pos - 1);
+      const rightOk = !term.isNumeric || !isAlphaNumChar(haystack, pos + term.text.length);
+      if (leftOk && rightOk) return true;
+      from = pos + 1;
+    }
+    return false;
+  });
+}
+
+function classifyExactMetadataMatch(
+  row: ThreadSearchDocumentRow,
+  rawQuery: string | undefined,
+): ExactMetadataMatch {
+  if (queryMatchesIdentifier(rawQuery, row.thread_id)) {
+    return {
+      tier: 120,
+      confidence: "high",
+      reason: { kind: "thread_id_match", field: "thread_id" },
+    };
+  }
+  const title = row.title.trim().toLowerCase();
+  const summary = row.summary?.toLowerCase() ?? "";
+  const gitBranch = row.git_branch?.toLowerCase() ?? "";
+  const projectKey = row.project_key?.toLowerCase() ?? "";
+  const alternatives = threadSearchAlternatives(rawQuery ?? "");
+  let best: ExactMetadataMatch = {
+    tier: 40,
+    confidence: "medium",
+    reason: { kind: "summary_match", field: "projection" },
+  };
+  const consider = (candidate: ExactMetadataMatch): void => {
+    if (candidate.tier > best.tier) best = candidate;
+  };
+  for (const alternative of alternatives) {
+    const rawTerms = threadSearchTextTerms(alternative);
+    const phrase = rawTerms.map((term) => term.text).join(" ").trim().toLowerCase();
+    const barePhrase = rawTerms
+      .flatMap((term) => term.text.match(/[\p{L}\p{N}_./:-]+/gu) ?? [])
+      .join(" ")
+      .toLowerCase();
+    const terms = rawTerms.flatMap((term) =>
+      (term.text.match(/[\p{L}\p{N}_./:-]+/gu) ?? []).map((word) => ({
+        text: word.toLowerCase(),
+        isNumeric: /^\d+$/.test(word),
+      })),
+    );
+    if (!phrase && !barePhrase) continue;
+    if (title === phrase || (barePhrase && title === barePhrase)) {
+      return {
+        tier: 110,
+        confidence: "high",
+        reason: { kind: "exact_title", field: "title" },
+      };
+    }
+    if (containsBoundedPhrase(title, phrase)) {
+      consider({
+        tier: 95,
+        confidence: "high",
+        reason: { kind: "title_token_overlap", field: "title" },
+      });
+    } else if (barePhrase && barePhrase !== phrase && containsBoundedPhrase(title, barePhrase)) {
+      consider({
+        tier: 90,
+        confidence: "high",
+        reason: { kind: "title_token_overlap", field: "title" },
+      });
+    } else if (containsAllMetadataTerms(title, terms)) {
+      consider({
+        tier: 80,
+        confidence: "high",
+        reason: { kind: "title_token_overlap", field: "title" },
+      });
+    }
+    if (containsBoundedPhrase(summary, phrase) || (barePhrase && containsBoundedPhrase(summary, barePhrase))) {
+      consider({
+        tier: 65,
+        confidence: "medium",
+        reason: { kind: "summary_match", field: "summary" },
+      });
+    }
+    if (containsBoundedPhrase(gitBranch, phrase) || (barePhrase && containsBoundedPhrase(gitBranch, barePhrase))) {
+      consider({
+        tier: 65,
+        confidence: "medium",
+        reason: { kind: "branch_match", field: "git_branch" },
+      });
+    }
+    if (containsBoundedPhrase(projectKey, phrase) || (barePhrase && containsBoundedPhrase(projectKey, barePhrase))) {
+      consider({
+        tier: 65,
+        confidence: "medium",
+        reason: { kind: "project_match", field: "project_key" },
+      });
+    }
+  }
+  return best;
 }
 
 function queryMatchesIdentifier(query: string | undefined, identifier: string): boolean {

@@ -11,7 +11,12 @@ function buildFtsTerms(raw: string | undefined): FtsTerm[] {
     const words = term.text.match(/[\p{L}\p{N}_./:-]+/gu) ?? [];
     return term.quoted
       ? words.length ? [{ expression: `"${words.join(" ")}"` }] : []
-      : words.map((word) => ({ expression: `"${word}"*`, word }));
+      : words.map((word) => ({
+          // Pure numeric tokens (e.g. #9, #889) match whole numbers rather than
+          // prefixes so #9 does not match #90 and #889 does not match #8890.
+          expression: /^\d+$/.test(word) ? `"${word}"` : `"${word}"*`,
+          word,
+        }));
   });
   return [...new Map(tokens.map((token) => [token.expression, token])).values()].slice(0, MAX_FTS_TOKENS);
 }
