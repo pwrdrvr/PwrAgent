@@ -341,6 +341,9 @@ describe("action → permission lookup tables", () => {
     expect(permissionForDynamicTool("thread_inspection", "mark_project_read")).toBe(
       "thread.control.organize",
     );
+    expect(permissionForDynamicTool("thread_inspection", "manage_thread_reactions")).toBe(
+      "thread.control.organize",
+    );
     // The agent's own /schedule: a contact who may not schedule cannot have
     // the agent schedule for them.
     expect(permissionForDynamicTool("thread_inspection", "schedule_follow_up")).toBe(

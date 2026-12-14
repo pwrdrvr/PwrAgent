@@ -1,6 +1,11 @@
 import { getResourceCheckoutService } from "../resource-checkouts/checkout-runtime";
 import { evaluateDesktopProviderAutomationPolicy } from "../settings/provider-automation-policy-service";
 import { navigationPathIdentity } from "@pwragent/shared/directory-navigation";
+import {
+  applyThreadReactionMutation,
+  diffThreadReactionsForRemoteSync,
+  type ThreadReactionMutation,
+} from "@pwragent/shared/thread-reactions";
 import { IterableMapper } from "@shutterstock/p-map-iterable";
 import type { AgentMemoryRequest, AgentMemoryResult } from "@pwragent/shared/contracts/agent-memory";
 import { DesktopDirectoryGitStatus } from "./desktop-directory-git-status";
@@ -12902,6 +12907,149 @@ class DesktopAppServerService {
       backend,
       threadId: request.threadId,
       reactions,
+    };
+  }
+
+  async mutateThreadReactions(request: {
+    backend?: AppServerBackendKind;
+    threadId: string;
+    mutation: ThreadReactionMutation;
+    dryRun?: boolean;
+    maxReactions?: number;
+  }): Promise<
+    | {
+        ok: true;
+        backend: AppServerBackendKind;
+        threadId: string;
+        previousReactions: string[];
+        reactions: string[];
+        changed: boolean;
+        added: string[];
+        removed: string[];
+      }
+    | {
+        ok: false;
+        code: "max_reactions_exceeded";
+        message: string;
+      }
+  > {
+    const backend = request.backend ?? "codex";
+    const store = this.getOverlayStore();
+    if (request.dryRun) {
+      const overlay = await store.getThreadOverlayState({
+        backend,
+        threadId: request.threadId,
+      });
+      const preview = applyThreadReactionMutation(overlay?.reactions, request.mutation, {
+        maxReactions: request.maxReactions,
+      });
+      if (!preview.ok) {
+        return {
+          ok: false,
+          code: preview.code,
+          message: preview.message,
+        };
+      }
+      return {
+        ok: true,
+        backend,
+        threadId: request.threadId,
+        previousReactions: preview.previousReactions,
+        reactions: preview.reactions,
+        changed: preview.changed,
+        added: preview.added,
+        removed: preview.removed,
+      };
+    }
+
+    let previousReactions: string[];
+    let reactions: string[];
+    let changed: boolean;
+    let added: string[];
+    let removed: string[];
+
+    if (store.mutateThreadReactions) {
+      const applied = await store.mutateThreadReactions({
+        backend,
+        threadId: request.threadId,
+        mutation: request.mutation,
+        maxReactions: request.maxReactions,
+      });
+      if (!applied.ok) {
+        return {
+          ok: false,
+          code: applied.code,
+          message: applied.message,
+        };
+      }
+      previousReactions = applied.previousReactions;
+      reactions = applied.reactions;
+      changed = applied.changed;
+      added = applied.added;
+      removed = applied.removed;
+    } else {
+      const overlay = await store.getThreadOverlayState({
+        backend,
+        threadId: request.threadId,
+      });
+      const planned = applyThreadReactionMutation(overlay?.reactions, request.mutation, {
+        maxReactions: request.maxReactions,
+      });
+      if (!planned.ok) {
+        return {
+          ok: false,
+          code: planned.code,
+          message: planned.message,
+        };
+      }
+      previousReactions = planned.previousReactions;
+      reactions = planned.reactions;
+      changed = planned.changed;
+      added = planned.added;
+      removed = planned.removed;
+      if (changed) {
+        const steps = diffThreadReactionsForRemoteSync(previousReactions, reactions);
+        for (const step of steps) {
+          const updated = await store.setThreadReaction({
+            backend,
+            threadId: request.threadId,
+            emoji: step.emoji,
+            present: step.present,
+          });
+          reactions = updated.reactions ?? [];
+        }
+      }
+    }
+
+    if (changed) {
+      logDebug("mutateThreadReactions", {
+        backend,
+        threadId: request.threadId,
+        action: request.mutation.action,
+        reactionCount: reactions.length,
+      });
+
+      await getDesktopBackendRegistry().publishLocalEvent({
+        backend,
+        notification: {
+          method: "thread/reactions/updated",
+          params: {
+            threadId: request.threadId,
+            reactions,
+          },
+        },
+      });
+    }
+
+    return {
+      ok: true,
+      backend,
+      threadId: request.threadId,
+      previousReactions,
+      reactions,
+      changed,
+      added,
+      removed,
     };
   }
 

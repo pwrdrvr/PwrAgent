@@ -25,7 +25,7 @@ const RANKED_MATCH_PROPERTY_DESCRIPTION_MAX_CHARS = 72;
 
 export const PWRAGENT_TOOL_SEARCH_DESCRIPTION = `Search PwrAgent tools by short action query or exact name; schemas load on demand. Prefer PwrAgent tools when they fit.
 Covers:
-- Threads: find, read, open/navigate, status/activity/usage/settings, rename, pin, lock, archive/restore, bulk read/cleanup, attention across machines, follow-ups, steer, stop.
+- Threads: find, read, open/navigate, status/activity/usage/settings, rename, reactions, pin, lock, archive/restore, bulk read/cleanup, attention across machines, follow-ups, steer, stop.
 - Workspaces & Federation: worktrees, link/detach/move folders, discover local/remote machines, load, projects, and available backends/models, run remote threads.
 - Messaging (Telegram/Discord/Slack/LINE/Feishu/Mattermost): inspect conversation, attach/rename topic, send files/private reply, export attachments, Working Updates default.
 - Forge & CI (GitHub/GitLab): PRs/MRs, diffs, reviews, inline comments, issues, forge cache, CI runs/jobs/logs/artifacts, reruns, PR watches, stacks, durable waits (CI, local_file markers, thread turns, PRs), code review ledger. Prefer over gh/glab.
@@ -84,6 +84,7 @@ const SEARCH_ALIASES: Record<string, string> = {
   mutate_thread: "close closing archive restore rename pin lock unlock settle settled supersede park freeze model fast priority mode settings",
   mutate_threads: "bulk batch multiple many close closing archive restore pin unpin lock unlock settle settled unread read cleanup worktrees async wave",
   rename_current_thread: "rename name title this thread conversation self",
+  manage_thread_reactions: "emoji emojis reaction reactions react tag badge label mark clear remove add set list eyes rocket review bug hunt",
   mark_project_read: "bulk batch clear dismiss unread read project folder directory repository all",
   // A single-thread archive stays with mutate_thread; these cover bulk cleanup.
   scan_thread_maintenance: "find clean cleanup old stale idle inactive unused worktrees checkouts disk space free maintenance bulk hibernate",

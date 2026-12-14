@@ -408,6 +408,7 @@ export function toThreadInspectionSummary(
     ...(messagingBindings?.length ? { messagingBindings } : {}),
     linkedDirectories,
     linkedRepositories: summarizeLinkedRepositories(linkedDirectories),
+    ...(overlay?.reactions?.length ? { reactions: [...overlay.reactions] } : {}),
     ...(overlay?.prs?.length ? { pullRequests: overlay.prs } : {}),
   };
 }
@@ -419,6 +420,7 @@ export function toThreadInspectionSummaryFromNavigation(
     ...toThreadInspectionSummary(thread, undefined, thread.messagingBindings),
     agent: thread.agent,
     handoffOrigin: thread.handoffOrigin,
+    ...(thread.reactions?.length ? { reactions: [...thread.reactions] } : {}),
     ...(thread.prs?.length ? { pullRequests: thread.prs } : {}),
   };
 }
@@ -454,6 +456,7 @@ export function toThreadInspectionSummaryFromSearchResult(
     model: result.model,
     linkedDirectories,
     linkedRepositories: summarizeLinkedRepositories(linkedDirectories),
+    ...(overlay?.reactions?.length ? { reactions: [...overlay.reactions] } : {}),
     ...(overlay?.prs?.length ? { pullRequests: overlay.prs } : {}),
     ...(messagingBindings?.length ? { messagingBindings } : {}),
     score: result.score,

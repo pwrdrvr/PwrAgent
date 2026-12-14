@@ -385,6 +385,7 @@ describe("shared RBAC & contained-Outpost exhaustive matrices", () => {
       ["thread_inspection", "read_thread", "tools.thread_inspection"],
       ["thread_inspection", "rename_current_thread", "thread.settings.name"],
       ["thread_inspection", "mark_project_read", "thread.control.organize"],
+      ["thread_inspection", "manage_thread_reactions", "thread.control.organize"],
       ["thread_inspection", "apply_thread_maintenance", "thread.control.archive"],
       ["thread_inspection", "mutate_thread", undefined],
       ["thread_inspection", "schedule_follow_up", "thread.control.schedule"],

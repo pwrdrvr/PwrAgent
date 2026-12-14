@@ -177,6 +177,7 @@ import { readGithubAuthToken } from "./pr-status/github-graphql-client";
 import { discoverGhCommands } from "./settings/gh-discovery";
 import { createFederatedThreadInspectionHandler } from "./federation/federated-thread-inspection-service";
 import { createFederatedThreadMutationHandler } from "./federation/federated-thread-mutation-service";
+import { createFederatedThreadReactionsHandler } from "./federation/federated-thread-reactions-service";
 import { createFederatedThreadControlHandler, createFederatedThreadMessageHandler } from "./federation/federated-thread-message-service";
 import { getDesktopFederationRuntime } from "./federation/federation-runtime";
 import { applyFederationConfigPatch, subscribeFederationConfig } from "./federation/federation-config-subscription";
@@ -1925,6 +1926,11 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       targetStore: getDesktopOverlayStore(),
     }),
   );
+  getDesktopBackendRegistry().setFederatedThreadReactionsHandler(
+    createFederatedThreadReactionsHandler({
+      targetStore: getDesktopOverlayStore(),
+    }),
+  );
   getDesktopBackendRegistry().setFederatedThreadControlHandler(
     createFederatedThreadControlHandler({
       targetStore: getDesktopOverlayStore(),
@@ -1951,6 +1957,8 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       await appServerService.setThreadsPin(request),
     markThreadsSeen: async (request) =>
       await appServerService.markThreadsSeen(request),
+    mutateThreadReactions: async (request) =>
+      await appServerService.mutateThreadReactions(request),
   });
 
 wireAppServerOwnerServices();

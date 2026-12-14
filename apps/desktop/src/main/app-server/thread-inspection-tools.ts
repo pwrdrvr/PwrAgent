@@ -1,5 +1,7 @@
 import type { RegistryHostPorts } from "./registry-host-ports";
 import { randomUUID } from "node:crypto";
+import { parseManageThreadReactionsToolArgs } from "@pwragent/agent-tools/pwragent-thread-reaction-tools";
+import { MAX_THREAD_REACTIONS } from "@pwragent/shared/thread-reactions";
 import { threadArchiveRefusalText } from "@pwragent/shared/contracts/thread-settle";
 import type { ThreadTurnQueue } from "@pwragent/owner-core/thread-turn-queue";
 import {
@@ -9,6 +11,7 @@ import {
   MAX_THREAD_INSPECTION_SEARCH_LIMIT,
   type BulkThreadMutationTargetResult,
   type GetThreadStatusToolArgs,
+  type ManageThreadReactionsToolArgs,
   type MutateThreadParentV1Request,
   type MutateThreadToolArgs,
   type MutateThreadsToolArgs,
@@ -70,6 +73,8 @@ import type {
   PwrAgentFederatedThreadInspectionResult,
   PwrAgentFederatedThreadMutationHandler,
   PwrAgentFederatedThreadMutationResult,
+  PwrAgentFederatedThreadReactionsHandler,
+  PwrAgentFederatedThreadReactionsResult,
 } from "../agent-tools/pwragent-thread-agent-tools";
 import {
   planThreadMaintenanceApply,
@@ -134,6 +139,7 @@ const backendRegistryLog = getMainLogger("pwragent:backend-registry");
 /** The inspection bindings the composition root supplies at construction. */
 export type ThreadInspectionToolsHandlers = Pick<RegistryHandlers,
   | "federatedThreadMutationHandler"
+  | "federatedThreadReactionsHandler"
   | "threadMaintenanceToolHandler"
 >;
 
@@ -219,7 +225,7 @@ export interface ThreadInspectionToolsHost extends Pick<RegistryHostPorts,
  * resolves this instance's own id itself.
  */
 const ROUTED_OPERATIONS: ReadonlySet<PwrAgentThreadInspectionRequest["operation"]> = new Set([
-  "search_threads", "get_thread_status", "read_thread", "mutate_thread",
+  "search_threads", "get_thread_status", "read_thread", "manage_thread_reactions", "mutate_thread",
 ]);
 
 /**
@@ -243,6 +249,7 @@ export class ThreadInspectionTools {
     this.host = host;
     this.forgeToolBridge = dependencies.forgeToolBridge;
     this.federatedThreadMutationHandler = handlers.federatedThreadMutationHandler;
+    this.federatedThreadReactionsHandler = handlers.federatedThreadReactionsHandler;
     this.threadMaintenanceToolHandler = handlers.threadMaintenanceToolHandler;
     this.threadMaintenanceToolScans = dependencies.threadMaintenanceToolScans;
     this.threadInspectionSearchService = dependencies.threadInspectionSearchService;
@@ -250,6 +257,9 @@ export class ThreadInspectionTools {
 
   private federatedThreadMutationHandler:
     | PwrAgentFederatedThreadMutationHandler
+    | undefined;
+  private federatedThreadReactionsHandler:
+    | PwrAgentFederatedThreadReactionsHandler
     | undefined;
   private threadMaintenanceToolHandler: ThreadMaintenanceToolHandler | undefined;
   private threadMaintenanceToolScans: ThreadMaintenanceToolScans | undefined;
@@ -261,6 +271,13 @@ export class ThreadInspectionTools {
     handler: PwrAgentFederatedThreadMutationHandler | null | undefined,
   ): void {
     this.federatedThreadMutationHandler = handler ?? undefined;
+  }
+
+  // Federation needs the registry before it can supply routed owner bindings.
+  setFederatedThreadReactionsHandler(
+    handler: PwrAgentFederatedThreadReactionsHandler | null | undefined,
+  ): void {
+    this.federatedThreadReactionsHandler = handler ?? undefined;
   }
 
   // The app-server service needs the registry before it can supply this owner binding.
@@ -667,6 +684,13 @@ export class ThreadInspectionTools {
         includeRemote: false,
         title: args.title,
       }, request.context);
+    }
+
+    if (request.operation === "manage_thread_reactions") {
+      return await this.handleManageThreadReactionsRequest(
+        request.args,
+        request.context,
+      );
     }
 
     if (request.operation === "mutate_thread") {
@@ -1171,6 +1195,179 @@ export class ThreadInspectionTools {
     return threadInspectionFailure(
       "not_found",
       `Thread ${args.backend}:${threadId} was not found${
+        includeRemote ? " locally or on a connected Federation peer" : " locally"
+      }.`,
+    );
+  }
+
+  private async handleManageThreadReactionsRequest(
+    rawArgs: ManageThreadReactionsToolArgs,
+    context: PwrAgentThreadInspectionRequest["context"],
+  ): Promise<PwrAgentThreadInspectionResponse> {
+    const parsed = parseManageThreadReactionsToolArgs(rawArgs, {
+      backend: context.backend,
+      threadId: context.threadId,
+    });
+    if (!parsed.ok) {
+      return threadInspectionFailure("invalid_arguments", parsed.message);
+    }
+    const {
+      action,
+      backend,
+      threadId,
+      targetsCaller,
+      instanceId,
+      includeRemote,
+      dryRun,
+      mutation,
+    } = parsed.value;
+
+    let localError: unknown;
+    let localSummary: ThreadInspectionSummary | undefined;
+    let localOverlay: ThreadOverlayState | undefined;
+    let handleLocally = false;
+
+    if (!instanceId) {
+      if (targetsCaller) {
+        handleLocally = true;
+      } else {
+        try {
+          localSummary = await this.readThreadInspectionSummaryForMutation({
+            backend,
+            threadId,
+          });
+        } catch (error) {
+          localError = error;
+        }
+        if (!localSummary) {
+          localOverlay = await this.context.stores.threads.getThreadOverlayState({
+            backend,
+            threadId,
+          });
+        }
+        handleLocally = Boolean(localSummary || localOverlay);
+      }
+    }
+
+    if (handleLocally) {
+      if (!mutation) {
+        const overlay = localOverlay ?? await this.context.stores.threads.getThreadOverlayState({
+          backend,
+          threadId,
+        });
+        return {
+          ok: true,
+          data: {
+            threadReactions: {
+              action: "get",
+              backend,
+              threadId,
+              reactions: [...(overlay?.reactions ?? [])],
+              changed: false,
+              dryRun: false,
+            },
+          },
+        };
+      }
+      const mutateThreadReactions = this.host().agentThreadActions?.mutateThreadReactions;
+      if (!mutateThreadReactions) {
+        return threadInspectionFailure(
+          "unsupported_operation",
+          "Thread reaction mutations are not available in this PwrAgent host.",
+        );
+      }
+      const result = await mutateThreadReactions({
+        backend,
+        threadId,
+        mutation,
+        dryRun,
+        maxReactions: MAX_THREAD_REACTIONS,
+      });
+      if (!result.ok) {
+        return threadInspectionFailure("invalid_arguments", result.message);
+      }
+      return {
+        ok: true,
+        data: {
+          threadReactions: {
+            action,
+            backend,
+            threadId,
+            reactions: result.reactions,
+            previousReactions: result.previousReactions,
+            changed: result.changed,
+            dryRun,
+            ...(result.added.length ? { added: result.added } : {}),
+            ...(result.removed.length ? { removed: result.removed } : {}),
+          },
+        },
+      };
+    }
+
+    let remoteResult: PwrAgentFederatedThreadReactionsResult | undefined;
+    if (includeRemote && this.federatedThreadReactionsHandler) {
+      // An omitted instanceId can still resolve to a connected peer. Recheck
+      // remote-control scope against the trusted invoking turn before touching
+      // any peer.
+      const denied = await this.host().dynamicToolPermissionDenied(
+        context.backend,
+        "thread_inspection",
+        {
+          threadId: context.threadId,
+          turnId: context.turnId,
+          tool: "manage_thread_reactions",
+          arguments: { ...rawArgs, includeRemote: true },
+        },
+      );
+      if (denied) {
+        return threadInspectionFailure(
+          "forbidden",
+          messagingSourceDenialMessage(denied) ?? `Missing permission: ${denied}.`,
+        );
+      }
+      try {
+        remoteResult = await this.federatedThreadReactionsHandler({
+          backend,
+          threadId,
+          ...(instanceId ? { instanceId } : {}),
+          ...(mutation ? { mutation } : {}),
+          dryRun,
+        });
+      } catch (error) {
+        return federatedThreadInspectionFailure(error);
+      }
+    }
+
+    if (remoteResult) {
+      return {
+        ok: true,
+        data: {
+          threadReactions: {
+            action,
+            backend,
+            threadId,
+            instanceId: remoteResult.instanceId,
+            instanceLabel: remoteResult.instanceLabel,
+            reactions: remoteResult.reactions,
+            ...(remoteResult.previousReactions !== undefined
+              ? { previousReactions: remoteResult.previousReactions }
+              : {}),
+            changed: remoteResult.changed,
+            dryRun,
+            ...(remoteResult.added?.length ? { added: remoteResult.added } : {}),
+            ...(remoteResult.removed?.length ? { removed: remoteResult.removed } : {}),
+          },
+        },
+      };
+    }
+
+    if (localError) {
+      return federatedThreadInspectionFailure(localError);
+    }
+
+    return threadInspectionFailure(
+      "not_found",
+      `Thread ${backend}:${threadId} was not found${
         includeRemote ? " locally or on a connected Federation peer" : " locally"
       }.`,
     );
