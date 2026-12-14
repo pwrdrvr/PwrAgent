@@ -38,6 +38,9 @@ import { MESSAGING_PLATFORM_ICONS } from "../../lib/messaging-platform-branding"
 import { formatRelativeTime } from "../navigation/thread-time";
 import { prStatusLabel, resolveChipState, resolveLifecycleState } from "../pr-status/pr-chip-state";
 import {
+  folderAside,
+  folderCountLabel,
+  folderTooltipText,
   formatCompactTokens,
   readThreadInfoCost,
   readThreadInfoRow,
@@ -174,7 +177,8 @@ export function ThreadInfoCard(props: {
   const model = facts?.model;
   const cost = info.cost;
   // The project leads the facts, as it does on the sidebar row's card.
-  const [project, ...attached] = missing ? [] : facts?.folders ?? [];
+  const [project] = missing ? [] : facts?.folders ?? [];
+  const projectAside = project ? folderAside(facts?.folders ?? [], facts?.foldersTruncated) : undefined;
   const ProjectGlyph = project?.kind === "worktree" ? WorktreeIcon : FolderIcon;
 
   if (props.row) {
@@ -220,11 +224,7 @@ export function ThreadInfoCard(props: {
           <ProjectGlyph aria-hidden="true" className="thread-info-card__project-icon" size={12} />
           <span className="thread-info-card__project-name">
             {project.label}
-            {attached.length ? (
-              <span className="thread-info-card__aside">
-                {" "}+ {attached[0].label}{attached.length > 1 ? ` +${(attached.length - 1).toLocaleString()}` : ""}
-              </span>
-            ) : null}
+            {projectAside ? <span className="thread-info-card__aside">{projectAside}</span> : null}
           </span>
         </div>
       ) : null}
@@ -494,15 +494,11 @@ function ThreadInfoRowLayout(props: {
           <FactTarget
             {...fact("folder")}
             tooltip={{
-              text: row.folders.map((folder) => tildifyPath(folder.path)).join("\n"),
+              text: folderTooltipText(row.folders.map((folder) => tildifyPath(folder.path)), row.foldersTruncated),
               format: "identifier",
             }}
             shows={`${primary.label}${attached.length ? ` + ${attached[0].label}` : ""}, ${
-              copied === "folder"
-                ? "Copied"
-                : row.folders.length === 1
-                  ? "1 folder"
-                  : `${row.folders.length} folders`
+              copied === "folder" ? "Copied" : folderCountLabel(row.folders.length, row.foldersTruncated)
             }`}
             action={`Copy ${primary.kind === "worktree" ? "worktree path" : "path"} ${primary.path}`}
             onActivate={copyFrom("folder", props.onCopyFolder)}
@@ -516,7 +512,7 @@ function ThreadInfoRowLayout(props: {
             <span className="thread-info-card__fact-meta">
               {copied === "folder" ? "Copied" : (
                 <>
-                  {row.folders.length === 1 ? "1 folder" : `${row.folders.length} folders`}
+                  {folderCountLabel(row.folders.length, row.foldersTruncated)}
                   {/* Shown on hover or focus: the row copies the path. */}
                   {props.onCopyFolder ? (
                     <CopyIcon aria-hidden="true" className="thread-info-card__copy-hint" size={11} />
