@@ -8,14 +8,18 @@ import {
   takeUtf8Suffix,
   tokenMiserProviderModelVisibleCapBytes,
   utf8ByteLength,
+  type TokenMiserGateScores,
+  type TokenMiserHelperRouteReason,
   type TokenMiserHelperUsage,
   type TokenMiserObjectMetadata,
+  type TokenMiserSummarySource,
 } from "./token-miser-types.js";
 import {
   TOKEN_MISER_OUTPUT_ENTRY_BYTES,
 } from "./token-miser-output-cache.js";
 import {
   AUTOMATIC_HELPER_INPUT_MAX_BYTES,
+  AUTOMATIC_HELPER_ROUTING_THRESHOLD_BYTES,
   AUTOMATIC_HELPER_TIMEOUT_MS,
   GATE_TIMEOUT_MS,
   type BoundedCommandHelper,
@@ -59,9 +63,10 @@ const MAX_STORED_ORIGINAL_BYTES = Math.floor(TOKEN_MISER_OUTPUT_ENTRY_BYTES / 4)
 const ANSI_ESCAPE_PATTERN = /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\))/gu;
 const INSTRUCTION_FILE_PATTERN = /(?:^|[/\\\s"'`])(?:(?:AGENTS|CLAUDE|SKILL|UI-THEME|pr-style|pull_request_template|[^/\\\s"'`]*style-guide)\.md|action\.ya?ml|(?:\.github[/\\]+(?:PULL_REQUEST_TEMPLATE|ISSUE_TEMPLATE|workflows)|(?:\.github[/\\]+)?workflow-templates)[/\\]+[^\s"'`;&|]+\.(?:md|ya?ml))(?=$|[\s"'`\\;,)}\]])/i;
 const PROTECTED_READ_PATTERN = /\b(?:cat|head|tail|sed|nl|bat|less|more)\b[^;\n|&]*/gi;
-const LITERAL_FILE_READ_PATTERN = /^(?:cat|(?:head|tail)(?:\s+(?:-[nc]\s+\d+|-\d+))?|sed\s+-n\s+(?:'[^']+'|"[^"]+"|\d+(?:,\d+)?p)|nl(?:\s+-(?:[a-z]+(?:\s+\d+)?|[a-z]+\s+[a-z0-9_]+))*|bat(?:\s+--[a-z-]+(?:=\S+)?)*)\s+(?:--\s+)?(?:"[^"\\$`]+"|'[^']+'|[^\s"'\\$`;&|<>*?{}[\]()]+)\s*$/;
-const LEADING_ENV_ASSIGNMENTS_PATTERN = /^(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|"[^"]*"|\S+)\s+)*/;
+const LITERAL_FILE_READ_PATTERN = /^(?:cat(?:\s+-[nb]+)?|(?:head|tail)(?:\s+(?:-[nc]\s+\d+|-\d+))?|sed\s+-n\s+(?:'[^']+'|"[^"]+"|\d+(?:,\d+)?p)|nl(?:\s+-(?:[a-z]+(?:\s+\d+)?|[a-z]+\s+[a-z0-9_]+))*|bat(?:\s+--[a-z-]+(?:=\S+)?)*)\s+(?:--\s+)?(?:"[^"\\$`]+"|'[^']+'|[^\s"'\\$`;&|<>*?{}[\]()]+)\s*$/;
+const LITERAL_FILE_READ_SLICER_PATTERN = /^(?:(?:head|tail)(?:\s+(?:-[nc]\s+\d+|-\d+))?|sed\s+-n\s+(?:'[^']+'|"[^"]+"|\d+(?:,\d+)?p)|nl(?:\s+-(?:[a-z]+(?:\s+\d+)?|[a-z]+\s+[a-z0-9_]+))*)\s*$/;
 const INSPECTION_SEGMENT_PATTERN = /^(?:git\s+(?:(?:-[Cc]|--git-dir|--work-tree)(?:\s+\S+|=\S+)\s+)*(?:diff|show|status|log|branch|blame|ls-files|rev-parse|shortlog)\b|(?:rg|grep|egrep|fgrep|ag|ack|fd|find|ls|tree|sed|awk|nl|wc|stat|file|which|type|cat|head|tail|bat)\b)/;
+const GIT_DIFF_SEGMENT_PATTERN = /^git\s+(?:(?:-[Cc]|--git-dir|--work-tree)(?:\s+\S+|=\S+)\s+)*diff\b/;
 const SIMPLE_CD_SEGMENT_PATTERN = /^cd(?:\s+(?:'[^']*'|"[^"]*"|[^\s;&|]+))?\s*$/;
 const ZERO_TESTS_PATTERN = /\b(?:0\s+(?:tests?|passed|specs?)\b|no tests? (?:found|matched|ran|run))/i;
 const INTERACTIVE_COMMAND_PATTERN = /^(?:sudo\s+)?(?:vim|nvim|vi|nano|emacs|less|more|top|htop|man|ssh|tmux|screen|irb|pry|sqlite3)\b/i;
@@ -110,7 +115,7 @@ export function classifyAutomaticCommandEligibility(params: {
   if (containsProtectedFileRead(trimmed)) {
     return { eligible: false, reason: "protected_file_read" };
   }
-  if (LITERAL_FILE_READ_PATTERN.test(trimmed)) {
+  if (isLiteralFileReadCommand(trimmed)) {
     return { eligible: false, reason: "literal_file_read" };
   }
   if (params.backend === "claude") {
@@ -160,13 +165,41 @@ function isEligibleForPostToolBashReduction(command: string): boolean {
   if (containsProtectedFileRead(trimmed)) {
     return false;
   }
-  if (LITERAL_FILE_READ_PATTERN.test(trimmed)) {
+  if (isLiteralFileReadCommand(trimmed)) {
     return false;
   }
   if (SHELL_STATE_ONLY_PATTERN.test(trimmed) && !/[;&|\n]/.test(trimmed)) {
     return false;
   }
   return true;
+}
+
+export function isLiteralFileReadCommand(command: string): boolean {
+  const trimmed = command.trim();
+  if (!trimmed) return false;
+  const segments = splitShellControlSegments(trimmed);
+  if (segments.length === 0) return false;
+  let sawLiteralRead = false;
+  for (const segment of segments) {
+    if (isSimpleEnvSetupSegment(segment)) {
+      continue;
+    }
+    const withoutEnv = stripLeadingInlineEnvAssignments(segment);
+    if (!withoutEnv || SIMPLE_CD_SEGMENT_PATTERN.test(withoutEnv)) {
+      continue;
+    }
+    const pipeSegments = splitUnquotedPipeSegments(withoutEnv);
+    if (pipeSegments.length === 0 || !LITERAL_FILE_READ_PATTERN.test(pipeSegments[0]!)) {
+      return false;
+    }
+    for (let i = 1; i < pipeSegments.length; i++) {
+      if (!LITERAL_FILE_READ_SLICER_PATTERN.test(pipeSegments[i]!)) {
+        return false;
+      }
+    }
+    sawLiteralRead = true;
+  }
+  return sawLiteralRead;
 }
 
 export function isInspectionCommand(command: string): boolean {
@@ -176,7 +209,10 @@ export function isInspectionCommand(command: string): boolean {
   if (segments.length === 0) return false;
   let sawInspection = false;
   for (const segment of segments) {
-    const withoutEnv = segment.replace(LEADING_ENV_ASSIGNMENTS_PATTERN, "").trim();
+    if (isSimpleEnvSetupSegment(segment)) {
+      continue;
+    }
+    const withoutEnv = stripLeadingInlineEnvAssignments(segment);
     if (!withoutEnv || SIMPLE_CD_SEGMENT_PATTERN.test(withoutEnv)) {
       continue;
     }
@@ -226,6 +262,7 @@ export function buildAutomaticCommandWrapper(params: {
       "else",
       `  command cat ${out}`,
       "fi",
+      `command rm -f ${out} 2>/dev/null || true`,
       '(exit "$__tm_rc")',
     ].join("\n");
   }
@@ -259,6 +296,7 @@ export function buildAutomaticCommandWrapper(params: {
     "  else",
     `    command cat ${out}`,
     "  fi",
+    `  command rm -f ${out} 2>/dev/null || true`,
     "fi",
     '(exit "$__tm_rc")',
   ].join("\n");
@@ -297,7 +335,7 @@ function extractCommandDigestData(command: string, output: string): ExtractedCom
     rawLines.pop();
   }
   const totalLines = rawLines.length;
-  const isDiff = /^\s*git\s+diff\b/.test(command);
+  const isDiff = isGitDiffCommand(command);
   const head: string[] = [];
   const diffHeaders: string[] = [];
   const failures: string[] = [];
@@ -905,6 +943,9 @@ export class AutomaticCommandTokenMiser {
 
       let digest = baseDigest;
       let helperUsage: TokenMiserHelperUsage | undefined;
+      let summarySource: TokenMiserSummarySource = "deterministic_digest";
+      let gateScores: TokenMiserGateScores | undefined;
+      let helperRouteReason: TokenMiserHelperRouteReason | undefined;
       const helper = this.options.resolveHelper?.({
         backend: slot.backend,
         threadId: slot.threadId,
@@ -943,6 +984,8 @@ export class AutomaticCommandTokenMiser {
           await decision?.recordStandaloneUsage?.().catch(() => undefined);
           return;
         }
+        gateScores = decision?.scores;
+        helperRouteReason = decision?.helperRouteReason;
         if (decision?.action === "pass_through") {
           helperUsage = decision.helperUsage;
           unbilledHelperUsage = decision.recordStandaloneUsage;
@@ -976,6 +1019,9 @@ export class AutomaticCommandTokenMiser {
             baselineParentTokenCap: estimateTokenCount(providerCapBytes),
             replacementCharacters: visibleCharacters,
             summary: { summary: passSummary, usefulDetails: [] },
+            summarySource: helperUsage ? "helper_pass_through" : "gate_pass_through",
+            ...(helperRouteReason ? { helperRouteReason } : {}),
+            ...(gateScores ? { gateScores } : {}),
             disposition: "passed_through",
             ...(parentCumulativeInputTokens !== undefined ? { parentCumulativeInputTokens } : {}),
             ...(helperUsage ? { helperUsage } : {}),
@@ -1008,13 +1054,16 @@ export class AutomaticCommandTokenMiser {
             originalBytes,
             handle,
             providerCapBytes,
-            maxDigestBytes: originalBytes > providerCapBytes
+            maxDigestBytes: originalBytes > providerCapBytes || originalBytes >= AUTOMATIC_HELPER_ROUTING_THRESHOLD_BYTES
               ? OVER_CAP_DIGEST_TARGET_BYTES
               : undefined,
             prefixNote,
           });
           if (enrichedDigest) {
             digest = enrichedDigest;
+            if (decision?.action === "summarize" && decision.summary?.trim()) {
+              summarySource = "helper_summary";
+            }
           }
         }
       }
@@ -1048,6 +1097,9 @@ export class AutomaticCommandTokenMiser {
           summary: digest.summary,
           usefulDetails: digest.usefulDetails,
         },
+        summarySource,
+        ...(helperRouteReason ? { helperRouteReason } : {}),
+        ...(gateScores ? { gateScores } : {}),
         disposition: "summarized",
         ...(parentCumulativeInputTokens !== undefined ? { parentCumulativeInputTokens } : {}),
         ...(helperUsage ? { helperUsage } : {}),
@@ -1073,6 +1125,11 @@ export class AutomaticCommandTokenMiser {
         unbilledHelperUsage = undefined;
         return;
       }
+
+      // Remove the raw temp output before waking the shell wrapper so agents
+      // (e.g. Antigravity `read_file`) cannot read `pwragent-tm-*.out` directly
+      // after `run_command` returns.
+      await unlink(slot.outPath).catch(() => {});
 
       slot.handle = handle;
       slot.staged = staged;
@@ -1237,6 +1294,9 @@ export class AutomaticCommandTokenMiser {
       }
       let digest = baseDigest;
       let helperUsage: TokenMiserHelperUsage | undefined;
+      let summarySource: TokenMiserSummarySource = "deterministic_digest";
+      let gateScores: TokenMiserGateScores | undefined;
+      let helperRouteReason: TokenMiserHelperRouteReason | undefined;
       const helper = this.options.resolveHelper?.({
         backend: params.backend,
         threadId: params.threadId,
@@ -1267,6 +1327,8 @@ export class AutomaticCommandTokenMiser {
           await decision?.recordStandaloneUsage?.().catch(() => undefined);
           return undefined;
         }
+        gateScores = decision?.scores;
+        helperRouteReason = decision?.helperRouteReason;
         if (decision?.action === "pass_through") {
           const parentModel = await this.options.resolveParentModel?.(
             params.backend,
@@ -1293,6 +1355,9 @@ export class AutomaticCommandTokenMiser {
                 summary: decision.summary?.trim() || "Passed through unchanged after model evaluation.",
                 usefulDetails: [],
               },
+              summarySource: decision.helperUsage ? "helper_pass_through" : "gate_pass_through",
+              ...(helperRouteReason ? { helperRouteReason } : {}),
+              ...(gateScores ? { gateScores } : {}),
               disposition: "passed_through",
               ...(decision.helperUsage ? { helperUsage: decision.helperUsage } : {}),
               ...(parentModel?.model ? { parentModel: parentModel.model } : {}),
@@ -1326,13 +1391,16 @@ export class AutomaticCommandTokenMiser {
             originalBytes,
             handle,
             providerCapBytes,
-            maxDigestBytes: originalBytes > providerCapBytes
+            maxDigestBytes: originalBytes > providerCapBytes || originalBytes >= AUTOMATIC_HELPER_ROUTING_THRESHOLD_BYTES
               ? OVER_CAP_DIGEST_TARGET_BYTES
               : undefined,
             prefixNote,
           });
           if (enrichedDigest) {
             digest = enrichedDigest;
+            if (decision?.action === "summarize" && decision.summary?.trim()) {
+              summarySource = "helper_summary";
+            }
           }
         }
       }
@@ -1362,6 +1430,9 @@ export class AutomaticCommandTokenMiser {
             summary: digest.summary,
             usefulDetails: digest.usefulDetails,
           },
+          summarySource,
+          ...(helperRouteReason ? { helperRouteReason } : {}),
+          ...(gateScores ? { gateScores } : {}),
           disposition: "summarized",
           ...(helperUsage ? { helperUsage } : {}),
           ...(parentModel?.model ? { parentModel: parentModel.model } : {}),
@@ -1581,6 +1652,211 @@ function splitShellControlSegments(command: string): string[] {
   }
   if (current.trim()) segments.push(current.trim());
   return segments;
+}
+
+function isAsciiWhitespace(ch: string): boolean {
+  return ch === " " || ch === "\t" || ch === "\r" || ch === "\n";
+}
+
+function isIdentStart(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95;
+}
+
+function isIdentContinue(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return isIdentStart(ch) || (code >= 48 && code <= 57);
+}
+
+/**
+ * Parses one shell env assignment token (`NAME=VALUE`, or bare `NAME` when
+ * `allowBareName` is true for `export`). Rejects command substitutions (`$(...)`
+ * and backticks) and unquoted shell control/redirection metacharacters.
+ */
+function parseSimpleEnvAssignmentAt(
+  segment: string,
+  start: number,
+  allowBareName: boolean,
+): number | undefined {
+  const len = segment.length;
+  if (start >= len || !isIdentStart(segment[start]!)) {
+    return undefined;
+  }
+  let pos = start + 1;
+  while (pos < len && isIdentContinue(segment[pos]!)) {
+    pos++;
+  }
+  if (pos >= len || isAsciiWhitespace(segment[pos]!)) {
+    return allowBareName ? pos : undefined;
+  }
+  if (segment[pos] !== "=") {
+    return undefined;
+  }
+  pos++; // consume '='
+  while (pos < len && !isAsciiWhitespace(segment[pos]!)) {
+    const ch = segment[pos]!;
+    if (ch === "'") {
+      pos++;
+      while (pos < len && segment[pos] !== "'") {
+        pos++;
+      }
+      if (pos >= len) return undefined;
+      pos++; // closing "'"
+      continue;
+    }
+    if (ch === '"') {
+      pos++;
+      while (pos < len && segment[pos] !== '"') {
+        const inner = segment[pos]!;
+        if (inner === "\\") {
+          if (pos + 1 >= len) return undefined;
+          pos += 2;
+          continue;
+        }
+        if (inner === "`" || (inner === "$" && segment[pos + 1] === "(")) {
+          return undefined;
+        }
+        pos++;
+      }
+      if (pos >= len) return undefined;
+      pos++; // closing '"'
+      continue;
+    }
+    if (ch === "\\") {
+      if (pos + 1 >= len) return undefined;
+      pos += 2;
+      continue;
+    }
+    if (
+      ch === "`"
+      || (ch === "$" && segment[pos + 1] === "(")
+      || ch === ";"
+      || ch === "&"
+      || ch === "|"
+      || ch === "<"
+      || ch === ">"
+      || ch === "("
+      || ch === ")"
+    ) {
+      return undefined;
+    }
+    pos++;
+  }
+  return pos;
+}
+
+function isSimpleEnvSetupSegment(segment: string): boolean {
+  const trimmed = segment.trim();
+  if (!trimmed) return false;
+  let pos = 0;
+  let allowBareName = false;
+  if (trimmed.startsWith("export") && trimmed.length > 6 && isAsciiWhitespace(trimmed[6]!)) {
+    pos = 6;
+    allowBareName = true;
+    while (pos < trimmed.length && isAsciiWhitespace(trimmed[pos]!)) {
+      pos++;
+    }
+  }
+  if (pos >= trimmed.length) {
+    return false;
+  }
+  let tokenCount = 0;
+  while (pos < trimmed.length) {
+    const end = parseSimpleEnvAssignmentAt(trimmed, pos, allowBareName);
+    if (end === undefined) {
+      return false;
+    }
+    tokenCount++;
+    pos = end;
+    while (pos < trimmed.length && isAsciiWhitespace(trimmed[pos]!)) {
+      pos++;
+    }
+  }
+  return tokenCount > 0;
+}
+
+function stripLeadingInlineEnvAssignments(segment: string): string {
+  const trimmed = segment.trim();
+  let pos = 0;
+  while (pos < trimmed.length) {
+    const end = parseSimpleEnvAssignmentAt(trimmed, pos, false);
+    if (end === undefined) {
+      break;
+    }
+    if (end >= trimmed.length) {
+      return "";
+    }
+    if (!isAsciiWhitespace(trimmed[end]!)) {
+      break;
+    }
+    pos = end;
+    while (pos < trimmed.length && isAsciiWhitespace(trimmed[pos]!)) {
+      pos++;
+    }
+  }
+  return trimmed.slice(pos).trim();
+}
+
+function splitUnquotedPipeSegments(segment: string): string[] {
+  const parts: string[] = [];
+  let current = "";
+  let quote: "'" | '"' | undefined;
+  let escaped = false;
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i]!;
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+    if (quote === "'") {
+      current += ch;
+      if (ch === "'") quote = undefined;
+      continue;
+    }
+    if (ch === "\\") {
+      current += ch;
+      escaped = true;
+      continue;
+    }
+    if (quote === '"') {
+      current += ch;
+      if (ch === '"') quote = undefined;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      current += ch;
+      quote = ch;
+      continue;
+    }
+    if (ch === "|") {
+      if (!current.trim()) return [];
+      parts.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  if (quote !== undefined || escaped || !current.trim()) return [];
+  parts.push(current.trim());
+  return parts;
+}
+
+function isGitDiffCommand(command: string): boolean {
+  const segments = splitShellControlSegments(command.trim());
+  for (const segment of segments) {
+    if (isSimpleEnvSetupSegment(segment)) {
+      continue;
+    }
+    const withoutEnv = stripLeadingInlineEnvAssignments(segment);
+    if (!withoutEnv || SIMPLE_CD_SEGMENT_PATTERN.test(withoutEnv)) {
+      continue;
+    }
+    if (GIT_DIFF_SEGMENT_PATTERN.test(firstUnquotedPipeSegment(withoutEnv).trim())) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function firstUnquotedPipeSegment(segment: string): string {

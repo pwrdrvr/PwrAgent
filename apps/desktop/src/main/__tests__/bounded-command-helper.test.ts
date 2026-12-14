@@ -220,6 +220,7 @@ it("evaluateAutomatic supports Stage 1 and Stage 2 pass_through, summarize with 
     fetch.mockResolvedValueOnce(Response.json({
       answers: [
         { type: "predicate", name: "miss", probability: 0.05 },
+        { type: "predicate", name: "needs_exact_text", probability: 0.45 },
         { type: "predicate", name: "summary", probability: 0.2 },
         { type: "score", name: "noise", score: 0.25 },
       ],
@@ -235,6 +236,7 @@ it("evaluateAutomatic supports Stage 1 and Stage 2 pass_through, summarize with 
     fetch.mockResolvedValueOnce(Response.json({
       answers: [
         { type: "predicate", name: "miss", probability: 0.0 },
+        { type: "predicate", name: "needs_exact_text", probability: 0.2 },
         { type: "predicate", name: "summary", probability: 0.85 },
         { type: "score", name: "noise", score: 0.6 },
       ],
@@ -252,7 +254,9 @@ it("evaluateAutomatic supports Stage 1 and Stage 2 pass_through, summarize with 
     expect(helperPassDecision).toMatchObject({
       action: "pass_through",
       summary: "Coherent diff lines needed verbatim.",
+      helperRouteReason: "size_threshold",
       helperUsage: {
+        helperBackend: "claude",
         model: "claude-haiku-4-5",
         tokenUsage: { inputTokens: 600, outputTokens: 25, totalTokens: 625 },
       },
@@ -263,6 +267,7 @@ it("evaluateAutomatic supports Stage 1 and Stage 2 pass_through, summarize with 
     fetch.mockResolvedValueOnce(Response.json({
       answers: [
         { type: "predicate", name: "miss", probability: 0.0 },
+        { type: "predicate", name: "needs_exact_text", probability: 0.1 },
         { type: "predicate", name: "summary", probability: 0.9 },
         { type: "score", name: "noise", score: 0.85 },
       ],
@@ -280,14 +285,16 @@ it("evaluateAutomatic supports Stage 1 and Stage 2 pass_through, summarize with 
     expect(sumDecision).toMatchObject({
       action: "summarize",
       summary: "Summary: 3 tests failed in parser.test.ts.",
+      helperRouteReason: "over_cap",
       helperUsage: {
+        helperBackend: "claude",
         model: "claude-haiku-4-5",
         tokenUsage: { inputTokens: 800, outputTokens: 40, totalTokens: 840 },
       },
     });
     expect(onUsage).not.toHaveBeenCalled();
     await sumDecision?.recordStandaloneUsage?.();
-    expect(onUsage).toHaveBeenCalledOnce();
+    expect(onUsage).toHaveBeenCalledWith(expect.objectContaining({ model: "claude-haiku-4-5" }), "claude");
 
     // 4. With no decision model (gate="none"), helper reviews 5.5 KB outputs directly without waiting for 8 KB.
     const noGate = fixture("none", true);
@@ -309,6 +316,7 @@ it("evaluateAutomatic supports Stage 1 and Stage 2 pass_through, summarize with 
     fetch.mockResolvedValueOnce(Response.json({
       answers: [
         { type: "predicate", name: "miss", probability: 0.1 },
+        { type: "predicate", name: "needs_exact_text", probability: 0.2 },
         { type: "predicate", name: "summary", probability: 0.35 },
         { type: "score", name: "noise", score: 0.4 },
       ],
@@ -341,6 +349,7 @@ it("evaluateAutomatic supports Stage 1 and Stage 2 pass_through, summarize with 
     fetch.mockResolvedValueOnce(Response.json({
       answers: [
         { type: "predicate", name: "miss", probability: 0.05 },
+        { type: "predicate", name: "needs_exact_text", probability: 0.2 },
         { type: "predicate", name: "summary", probability: 0.4 },
         { type: "score", name: "noise", score: 0.3 },
       ],
@@ -357,6 +366,107 @@ it("evaluateAutomatic supports Stage 1 and Stage 2 pass_through, summarize with 
     );
     expect(blockedPass?.action).toBe("digest");
   } finally { fetch.mockRestore(); }
+});
+
+it("decouples >=10 KiB helper routing from providerCapBytes across Codex, Claude, and Antigravity and honors needs_exact_text pass-through", async () => {
+  await fc.assert(
+    fc.asyncProperty(
+      fc.constantFrom<"codex" | "claude" | "acp:antigravity">("codex", "claude", "acp:antigravity"),
+      fc.integer({ min: 10_240, max: 39_500 }),
+      fc.double({ min: 0.29, max: 0.64, noNaN: true }),
+      async (origin, bytes, jevSummaryScore) => {
+        const providerCapBytes = origin === "acp:antigravity" ? 10_240 : origin === "claude" ? 30_000 : 40_000;
+        const f = fixture("jev", true);
+        const codex = {
+          generateStructuredObject: vi.fn<NonNullable<BackendClient["generateStructuredObject"]>>(
+            async () => ({
+              status: "ok",
+              model: "gpt-6-luna",
+              object: { disposition: "summarize", summary: "Real helper summary preserving failures and filenames." },
+              tokenUsage: { inputTokens: 2_500, outputTokens: 80, totalTokens: 2_580 },
+            }),
+          ),
+        };
+        const settings = {
+          ...f.settings,
+          resolveTokenMiserSummarizer: () => "helper" as const,
+          resolveDecisionModelSettings: () => ({
+            model: "jev" as const,
+            local: { model: "clef-test", endpoint: "http://localhost:8040" },
+            jev: { model: "jev-1.14.0" },
+          }),
+        };
+        const helper = boundedCommandHelper(settings, codex, undefined, { ...f.route, origin })!;
+        const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json({
+          model: "jev-1.14.0",
+          answers: {
+            miss: { noul: 0.05 },
+            needs_exact_text: { noul: 0.1 },
+            summary: { noul: jevSummaryScore },
+            noise: { probabilities: { clear: 0.25, noisy: 0.75 } },
+          },
+        }));
+        try {
+          const decision = await helper.evaluateAutomatic!(
+            {
+              ...evidence,
+              command: "cargo test",
+              bytes,
+              providerCapBytes,
+              helperInput: "x".repeat(Math.min(bytes, 16_000)),
+            },
+            new AbortController().signal,
+          );
+          expect(codex.generateStructuredObject).toHaveBeenCalledTimes(1);
+          expect(decision?.action).toBe("summarize");
+          expect(decision?.summary).toContain("Real helper summary");
+          expect(decision?.helperUsage).toMatchObject({
+            helperBackend: "codex",
+            model: "gpt-6-luna",
+          });
+          expect(decision?.helperRouteReason).toBe(bytes > providerCapBytes ? "over_cap" : "size_threshold");
+        } finally {
+          fetchSpy.mockRestore();
+        }
+      },
+    ),
+    { numRuns: 15 },
+  );
+
+  // Clean source/diff under provider cap with high needs_exact_text passes through directly without invoking helper.
+  const f = fixture("jev", true);
+  const codex = {
+    generateStructuredObject: vi.fn<NonNullable<BackendClient["generateStructuredObject"]>>(),
+  };
+  const settings = {
+    ...f.settings,
+    resolveTokenMiserSummarizer: () => "helper" as const,
+    resolveDecisionModelSettings: () => ({
+      model: "jev" as const,
+      local: { model: "clef-test", endpoint: "http://localhost:8040" },
+      jev: { model: "jev-1.14.0" },
+    }),
+  };
+  const helper = boundedCommandHelper(settings, codex, undefined, { ...f.route, origin: "codex" })!;
+  const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json({
+    model: "jev-1.14.0",
+    answers: {
+      miss: { noul: 0.02 },
+      needs_exact_text: { noul: 0.85 },
+      summary: { noul: 0.45 },
+      noise: { probabilities: { clear: 0.45, noisy: 0.55 } },
+    },
+  }));
+  try {
+    const decision = await helper.evaluateAutomatic!(
+      { ...evidence, command: "git diff", bytes: 18_000, providerCapBytes: 40_000 },
+      new AbortController().signal,
+    );
+    expect(decision?.action).toBe("pass_through");
+    expect(codex.generateStructuredObject).not.toHaveBeenCalled();
+  } finally {
+    fetchSpy.mockRestore();
+  }
 });
 
 it("gives automatic helper summarization at least a 30s budget and emits at most one warning per outcome", async () => {

@@ -16,11 +16,14 @@ import {
   tokenMiserMetadataBackend,
   tokenMiserProviderModelVisibleCapBytes,
   utf8ByteLength,
+  type TokenMiserGateScores,
+  type TokenMiserHelperRouteReason,
   type TokenMiserHelperUsage,
   type TokenMiserCodeModeObservation,
   type TokenMiserGroupMemberSummary,
   type TokenMiserObjectMetadata,
   type TokenMiserSummary,
+  type TokenMiserSummarySource,
 } from "./token-miser-types.js";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 
@@ -264,6 +267,11 @@ export type TokenMiserStoreParams = {
   /** UTF-8 bytes; the legacy field name is retained in persisted metadata. */
   replacementCharacters: number;
   summary: TokenMiserSummary;
+  summarySource?: TokenMiserSummarySource;
+  summaryCharacters?: number;
+  usefulDetailCount?: number;
+  helperRouteReason?: TokenMiserHelperRouteReason;
+  gateScores?: TokenMiserGateScores;
   disposition?: "summarized" | "passed_through";
   groupId?: string;
   groupMembers?: TokenMiserGroupMemberSummary[];
@@ -434,6 +442,19 @@ export class TokenMiserStore {
           }
         : {}),
       summary: { summary: params.disposition === "passed_through" ? "Output passed through." : "Output summarized.", usefulDetails: [] },
+      ...(params.summarySource ? { summarySource: params.summarySource } : {}),
+      ...(params.summaryCharacters !== undefined
+        ? { summaryCharacters: normalizePositiveInteger(params.summaryCharacters, 0) }
+        : params.summary.summary.trim()
+          ? { summaryCharacters: utf8ByteLength(params.summary.summary.trim()) }
+          : {}),
+      ...(params.usefulDetailCount !== undefined
+        ? { usefulDetailCount: normalizePositiveInteger(params.usefulDetailCount, 0) }
+        : params.summary.usefulDetails.length > 0
+          ? { usefulDetailCount: params.summary.usefulDetails.length }
+          : {}),
+      ...(params.helperRouteReason ? { helperRouteReason: params.helperRouteReason } : {}),
+      ...(params.gateScores ? { gateScores: safeGateScores(params.gateScores) } : {}),
       ...(params.disposition ? { disposition: params.disposition } : {}),
       ...(params.groupId ? { groupId: params.groupId } : {}),
       ...(params.groupMembers ? { groupMembers: params.groupMembers.map((member) => ({ objectId: member.objectId, toolCallId: member.toolCallId, toolName: member.toolName, summary: "Output summarized." })) } : {}),
@@ -1854,12 +1875,46 @@ export class TokenMiserStore {
 function safeHelperUsage(value: TokenMiserHelperUsage): TokenMiserHelperUsage {
   return {
     ...(value.accountKey ? { accountKey: value.accountKey } : {}),
+    ...(typeof value.helperBackend === "string" && value.helperBackend.trim()
+      ? { helperBackend: value.helperBackend }
+      : {}),
     helperThreadId: value.helperThreadId,
     helperTurnId: value.helperTurnId,
     model: value.model,
     reasoningEffort: value.reasoningEffort,
     serviceTier: value.serviceTier,
     tokenUsage: safeTokenUsage(value.tokenUsage),
+  };
+}
+
+const VALID_SUMMARY_SOURCES = new Set<TokenMiserSummarySource>([
+  "helper_summary",
+  "deterministic_digest",
+  "gate_pass_through",
+  "helper_pass_through",
+  "policy_pass_through",
+]);
+const VALID_HELPER_ROUTE_REASONS = new Set<TokenMiserHelperRouteReason>([
+  "over_cap",
+  "size_threshold",
+  "gate_summary",
+  "ungated",
+]);
+
+function safeGateScores(value: TokenMiserGateScores | undefined): TokenMiserGateScores | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const finiteScore = (n: unknown): number | undefined =>
+    typeof n === "number" && Number.isFinite(n) && n >= 0 && n <= 1 ? n : undefined;
+  const miss = finiteScore(value.miss);
+  const summary = finiteScore(value.summary);
+  const noise = finiteScore(value.noise);
+  if (miss === undefined || summary === undefined || noise === undefined) return undefined;
+  const needsExactText = finiteScore(value.needsExactText);
+  return {
+    miss,
+    summary,
+    noise,
+    ...(needsExactText !== undefined ? { needsExactText } : {}),
   };
 }
 
@@ -1883,6 +1938,20 @@ function safeMetadata(value: TokenMiserObjectMetadata): TokenMiserObjectMetadata
     Object.assign(result, { [key]: value[key] });
   }
   result.summary = { summary: value.disposition === "passed_through" ? "Output passed through." : "Output summarized.", usefulDetails: [] };
+  if (value.summarySource && VALID_SUMMARY_SOURCES.has(value.summarySource)) {
+    result.summarySource = value.summarySource;
+  }
+  if (typeof value.summaryCharacters === "number" && Number.isFinite(value.summaryCharacters) && value.summaryCharacters >= 0) {
+    result.summaryCharacters = Math.floor(value.summaryCharacters);
+  }
+  if (typeof value.usefulDetailCount === "number" && Number.isFinite(value.usefulDetailCount) && value.usefulDetailCount >= 0) {
+    result.usefulDetailCount = Math.floor(value.usefulDetailCount);
+  }
+  if (value.helperRouteReason && VALID_HELPER_ROUTE_REASONS.has(value.helperRouteReason)) {
+    result.helperRouteReason = value.helperRouteReason;
+  }
+  const safeScores = safeGateScores(value.gateScores);
+  if (safeScores) result.gateScores = safeScores;
   if (value.helperUsage) result.helperUsage = safeHelperUsage(value.helperUsage);
   if (value.groupMembers) result.groupMembers = value.groupMembers.map((member) => ({
     objectId: member.objectId, toolCallId: member.toolCallId, toolName: member.toolName, summary: "Output summarized.",

@@ -138,12 +138,33 @@ export type TokenMiserGroupMemberSummary = {
 
 export type TokenMiserHelperUsage = {
   accountKey?: string;
+  helperBackend?: AppServerBackendKind;
   helperThreadId?: string;
   helperTurnId?: string;
   model?: string;
   reasoningEffort?: string;
   serviceTier?: string;
   tokenUsage?: unknown;
+};
+
+export type TokenMiserSummarySource =
+  | "helper_summary"
+  | "deterministic_digest"
+  | "gate_pass_through"
+  | "helper_pass_through"
+  | "policy_pass_through";
+
+export type TokenMiserHelperRouteReason =
+  | "over_cap"
+  | "size_threshold"
+  | "gate_summary"
+  | "ungated";
+
+export type TokenMiserGateScores = {
+  miss: number;
+  summary: number;
+  noise: number;
+  needsExactText?: number;
 };
 
 export type TokenMiserObjectMetadata = {
@@ -184,6 +205,12 @@ export type TokenMiserObjectMetadata = {
   replayTrackingStoppedAt?: number;
   parentRequestEpoch?: string;
   summary: TokenMiserSummary;
+  /** Content-free quality/routing telemetry for fleet audits (never stores raw output text). */
+  summarySource?: TokenMiserSummarySource;
+  summaryCharacters?: number;
+  usefulDetailCount?: number;
+  helperRouteReason?: TokenMiserHelperRouteReason;
+  gateScores?: TokenMiserGateScores;
   /** Whether the parent received a summary or the ordinary original result. */
   disposition?: "summarized" | "passed_through";
   /** Code Mode cell identity for a grouped parallel reduction. */

@@ -202,6 +202,7 @@ describe("Antigravity sanitized 56-request turn replay harness", () => {
         model: "jev-1.14.0",
         answers: {
           miss: { noul: scores.miss },
+          needs_exact_text: { noul: 0.1 },
           summary: { noul: scores.summary },
           noise: { probabilities: { clear: 1 - scores.noise, noisy: scores.noise } },
         },

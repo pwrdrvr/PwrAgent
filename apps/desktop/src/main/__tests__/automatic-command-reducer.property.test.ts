@@ -5,6 +5,7 @@ import {
   buildAutomaticHelperInput,
   buildDeterministicCommandDigest,
   classifyAutomaticCommandEligibility,
+  isInspectionCommand,
   type AutomaticCommandBackend,
 } from "../token-miser/automatic-command-reducer";
 import {
@@ -128,6 +129,71 @@ describe("automatic command Token Miser properties", () => {
       command: "cd apps/desktop && pnpm test",
       platform: "darwin",
     })).toEqual({ eligible: true, shellMode: "subshell" });
+  });
+
+  it("recognizes export/env-prefixed literal file reads and inspection commands across backends without misclassifying non-reads or command substitution", () => {
+    const backendArb = fc.constantFrom<AutomaticCommandBackend>("codex", "claude", "acp:antigravity");
+    const envPreambleArb = fc.constantFrom(
+      "export RUSTC_WRAPPER=sccache CARGO_BUILD_JOBS=4",
+      "export RUSTC_WRAPPER=sccache CARGO_BUILD_JOBS=4 PATH=\"$HOME/.cargo/bin:$PATH\"",
+      "export FOO='bar baz' QUX=1",
+      "RUSTC_WRAPPER=sccache CARGO_BUILD_JOBS=4",
+      "export A=1; cd apps/desktop",
+    );
+    const sepArb = fc.constantFrom("; ", " && ", "\n");
+    const readCmdArb = fc.constantFrom(
+      "sed -n '1,200p' src/main.rs",
+      "cat src/app.ts",
+      "cat -n src/app.ts",
+      "head -n 80 src/app.ts",
+      "tail -n 80 src/app.ts",
+      "nl -ba src/main.rs",
+      "nl -ba src/main.rs | sed -n '1,200p'",
+      "sed -n '1,120p' src/a.rs; sed -n '1,120p' src/b.rs",
+    );
+    const inspectionTailArb = fc.constantFrom(
+      "sed -n '1,200p' src/main.rs; rg -n foo src/",
+      "git diff HEAD~1",
+      "rg -n \"tokenMiser\" apps/desktop/src/",
+      "git status && git log -n 5 --oneline",
+    );
+
+    fc.assert(
+      fc.property(backendArb, envPreambleArb, sepArb, readCmdArb, (backend, preamble, sep, readCmd) => {
+        const command = `${preamble}${sep}${readCmd}`;
+        expect(classifyAutomaticCommandEligibility({
+          backend,
+          command,
+          platform: "darwin",
+        })).toEqual({ eligible: false, reason: "literal_file_read" });
+        expect(isInspectionCommand(command)).toBe(true);
+      }),
+      { numRuns: 60 },
+    );
+
+    fc.assert(
+      fc.property(envPreambleArb, sepArb, inspectionTailArb, (preamble, sep, inspection) => {
+        const command = `${preamble}${sep}${inspection}`;
+        expect(isInspectionCommand(command)).toBe(true);
+      }),
+      { numRuns: 40 },
+    );
+
+    // Non-read commands with export prefixes remain eligible and are NOT inspection commands.
+    for (const nonRead of [
+      "export RUSTC_WRAPPER=sccache CARGO_BUILD_JOBS=4; cargo test",
+      "RUSTC_WRAPPER=sccache; pnpm test",
+      "export X=$(cat huge.log); sed -n '1,20p' src/app.ts",
+      "export X=`date`; cat src/app.ts",
+      "export -p; cat src/app.ts",
+    ]) {
+      expect(classifyAutomaticCommandEligibility({
+        backend: "codex",
+        command: nonRead,
+        platform: "darwin",
+      })).toEqual({ eligible: true, shellMode: "subshell" });
+      expect(isInspectionCommand(nonRead)).toBe(false);
+    }
   });
 
   it("caps digests at each provider's model-visible cap, preserves failure details, and guarantees strict net savings", () => {
