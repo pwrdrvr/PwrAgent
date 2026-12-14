@@ -43,10 +43,41 @@ describe("TranscriptList cold open", () => {
 
   it("draws nothing for a read that finishes inside the grace window", () => {
     const view = renderLoading({ loadingSourceLabel: "M2 Max" });
-    expect(screen.queryByRole("status")).toBeNull();
+    // The live region is already mounted, but empty and unstyled.
+    expect(screen.getByRole("status")).toBeEmptyDOMElement();
+    expect(screen.getByRole("status")).not.toHaveAttribute("class");
     expect(view.container.textContent).toBe("");
+    expect(view.container.querySelector(".transcript-loading__ghosts")).toBeNull();
     advance(TRANSCRIPT_LOADING_GRACE_MS - 1);
-    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.getByRole("status")).toBeEmptyDOMElement();
+    expect(view.container.textContent).toBe("");
+  });
+
+  // Some screen readers (VoiceOver with Chromium) announce only changes to a
+  // live region that already exists. The status must therefore be one node,
+  // mounted empty during grace and filled in place, never re-created.
+  it("keeps one status node from grace through waiting, stall, and Retry", () => {
+    renderLoading({ loadingSourceLabel: "M2 Max", onRetryLoad: vi.fn() });
+    const region = screen.getByRole("status");
+    expect(region).toBeEmptyDOMElement();
+    // AT may hold back announcements from a live region inside a busy subtree.
+    expect(region.closest("[aria-busy='true']")).toBeNull();
+
+    advance(TRANSCRIPT_LOADING_GRACE_MS);
+    expect(screen.getByRole("status")).toBe(region);
+    expect(region).toHaveTextContent("Loading from M2 Max");
+
+    advance(TRANSCRIPT_LOADING_ELAPSED_MS);
+    expect(screen.getByRole("status")).toBe(region);
+
+    advance(TRANSCRIPT_LOADING_STALL_MS);
+    expect(screen.getByRole("status")).toBe(region);
+    expect(region).toHaveTextContent("M2 Max hasn’t answered");
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(screen.getByRole("status")).toBe(region);
+    expect(region).toHaveTextContent("Loading from M2 Max");
+    expect(screen.getAllByRole("status")).toHaveLength(1);
   });
 
   it("names the owning machine inside the transcript gutter, then reports a stall with Retry", () => {
@@ -93,7 +124,7 @@ describe("TranscriptList cold open", () => {
         onLoadOlder={async () => undefined} loadingKey="thread-b" loadingSourceLabel="Studio" onRetryLoad={vi.fn()} />,
     );
     // Thread B has been loading for no time at all: nothing yet, then its own source.
-    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.getByRole("status")).toBeEmptyDOMElement();
     advance(TRANSCRIPT_LOADING_GRACE_MS);
     expect(screen.getByRole("status")).toHaveTextContent("Loading from Studio");
     expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();

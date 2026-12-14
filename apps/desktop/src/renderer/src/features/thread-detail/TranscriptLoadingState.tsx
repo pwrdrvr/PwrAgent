@@ -59,50 +59,59 @@ export function TranscriptLoadingState(props: {
     return () => window.clearTimeout(timer);
   }, [elapsed]);
 
-  if (phase.kind === "grace") {
-    return <div className="transcript-loading" aria-busy="true" />;
-  }
-
+  const grace = phase.kind === "grace";
   const stalled = phase.kind === "stalled";
+  const seconds = phase.kind === "grace" ? undefined : phase.seconds;
   const source = props.source ? <span className="transcript-loading__source">{props.source}</span> : null;
   const retry = props.onRetry;
+  // No `aria-busy` here: assistive technology may hold back a live region's
+  // announcements while an ancestor is busy, which would silence the status.
   return (
-    <div
-      className={`transcript-loading${stalled ? " transcript-loading--stalled" : ""}`}
-      aria-busy="true"
-    >
-      <div className="transcript-loading__ghosts" aria-hidden="true">
-        <div className="transcript-loading__user">
-          <span className="transcript-loading__bar" />
-          <span className="transcript-loading__bar transcript-loading__bar--62" />
+    <div className={`transcript-loading${stalled ? " transcript-loading--stalled" : ""}`}>
+      {grace ? null : (
+        <div key="ghosts" className="transcript-loading__ghosts" aria-hidden="true">
+          <div className="transcript-loading__user">
+            <span className="transcript-loading__bar" />
+            <span className="transcript-loading__bar transcript-loading__bar--62" />
+          </div>
+          <div className="transcript-loading__group">
+            <span className="transcript-loading__chevron" />
+            <span className="transcript-loading__bar transcript-loading__bar--label" />
+          </div>
+          <div className="transcript-loading__assistant">
+            <span className="transcript-loading__bar transcript-loading__bar--94" />
+            <span className="transcript-loading__bar transcript-loading__bar--86" />
+            <span className="transcript-loading__bar transcript-loading__bar--58" />
+          </div>
+          <div className="transcript-loading__user transcript-loading__user--short">
+            <span className="transcript-loading__bar" />
+          </div>
+          <div className="transcript-loading__assistant">
+            <span className="transcript-loading__bar transcript-loading__bar--78" />
+            <span className="transcript-loading__bar transcript-loading__bar--40" />
+          </div>
         </div>
-        <div className="transcript-loading__group">
-          <span className="transcript-loading__chevron" />
-          <span className="transcript-loading__bar transcript-loading__bar--label" />
-        </div>
-        <div className="transcript-loading__assistant">
-          <span className="transcript-loading__bar transcript-loading__bar--94" />
-          <span className="transcript-loading__bar transcript-loading__bar--86" />
-          <span className="transcript-loading__bar transcript-loading__bar--58" />
-        </div>
-        <div className="transcript-loading__user transcript-loading__user--short">
-          <span className="transcript-loading__bar" />
-        </div>
-        <div className="transcript-loading__assistant">
-          <span className="transcript-loading__bar transcript-loading__bar--78" />
-          <span className="transcript-loading__bar transcript-loading__bar--40" />
-        </div>
-      </div>
-      <div className="transcript-list__pending transcript-loading__status" role="status">
-        <ThinkingScanner />
-        <span>
-          {stalled
-            ? source ? <>{source} hasn&rsquo;t answered</> : "No answer yet"
-            : source ? <>Loading from {source}</> : "Loading"}
-        </span>
-        {phase.seconds !== undefined ? (
+      )}
+      {/* The live region is mounted, empty and unstyled, from the first render
+          and keeps its node through every phase. Some screen readers (VoiceOver
+          with Chromium) announce only changes to a region that already exists,
+          so a region inserted already holding its text may never be spoken. */}
+      <div
+        key="status"
+        className={grace ? undefined : "transcript-list__pending transcript-loading__status"}
+        role="status"
+      >
+        {grace ? null : <ThinkingScanner />}
+        {grace ? null : (
+          <span>
+            {stalled
+              ? source ? <>{source} hasn&rsquo;t answered</> : "No answer yet"
+              : source ? <>Loading from {source}</> : "Loading"}
+          </span>
+        )}
+        {seconds !== undefined ? (
           // Hidden from the live region so it is not re-announced every second.
-          <span className="transcript-loading__elapsed" aria-hidden="true">{phase.seconds}s</span>
+          <span className="transcript-loading__elapsed" aria-hidden="true">{seconds}s</span>
         ) : null}
         {stalled && retry ? (
           <button
