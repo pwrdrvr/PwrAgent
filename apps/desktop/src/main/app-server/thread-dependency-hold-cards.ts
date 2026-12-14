@@ -1,5 +1,6 @@
 import {
   threadDependencyConditionName,
+  threadDependencyOperatorHeldIndexes,
   type ThreadDependency,
 } from "@pwragent/shared/contracts/thread-dependencies";
 import {
@@ -36,13 +37,11 @@ function clip(text: string, max: number): string {
  * ended asks for none, so its cards are withdrawn.
  */
 export function dependencyHoldCards(dependency: ThreadDependency): DependencyHoldCard[] {
-  if (dependency.status !== "waiting") return [];
-  return dependency.conditions.flatMap((condition, conditionIndex) => {
-    if (condition.when !== "marked_done") return [];
+  return threadDependencyOperatorHeldIndexes(dependency).flatMap((conditionIndex) => {
+    const condition = dependency.conditions[conditionIndex]!;
     const key = JSON.stringify(condition);
-    const evidence = dependency.evidence.find((entry) => JSON.stringify(entry.condition) === key);
-    const hold = evidence?.state === "waiting" ? evidence.hold : undefined;
-    if (hold?.blockedOn !== "operator") return [];
+    const hold = dependency.evidence.find((entry) => JSON.stringify(entry.condition) === key)?.hold;
+    if (!hold) return [];
     const name = threadDependencyConditionName(condition) || condition.threadId || "A prerequisite";
     return [{
       dependencyId: `${dependencyHoldCardPrefix(dependency.id)}${conditionIndex}:${hold.heldAt}`,

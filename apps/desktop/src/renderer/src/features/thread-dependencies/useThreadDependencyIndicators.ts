@@ -7,6 +7,7 @@ import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import {
   threadDependencyConditionPhrase,
   threadDependencyDeliveryTarget,
+  threadDependencyOperatorHeldIndexes,
 } from "@pwragent/shared/contracts/thread-dependencies";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { ownMergeBuildWaits } from "../pr-watches/merge-build-watches";
@@ -182,6 +183,8 @@ export function summarizeThreadDependencies(
     items.sort((left, right) => left.createdAt - right.createdAt);
     const reviewCount = items.filter(needsDeliveryReview).length;
     const alert = reviewCount > 0;
+    // A prerequisite held on the operator: the row says so before anything that only informs.
+    const blocked = items.some((item) => threadDependencyOperatorHeldIndexes(item).length > 0);
     const mergeHeld = items.some(holdsMerge);
     const mergeBuildWaits = ownMergeBuildWaits(items, { backend: items[0]!.backend, threadId: items[0]!.threadId });
     indicators.set(key, {
@@ -191,7 +194,9 @@ export function summarizeThreadDependencies(
       ...(mergeBuildWaits.length
         ? { mergeBuildWaits, mergeBuildSignature: signMergeBuildWaits(mergeBuildWaits) }
         : {}),
-      label: alert ? `Check delivery${reviewCount > 1 ? ` · ${reviewCount}` : ""}` : mergeHeld ? "Merge held" : items.length > 1 ? `${items.length} waiting` : progressLabel(items[0]!),
+      label: alert ? `Check delivery${reviewCount > 1 ? ` · ${reviewCount}` : ""}`
+        : blocked ? "Waiting on you"
+        : mergeHeld ? "Merge held" : items.length > 1 ? `${items.length} waiting` : progressLabel(items[0]!),
       tooltip: describeRegistrations(items, reviewCount),
       card: describeCardLead(items, reviewCount),
     });

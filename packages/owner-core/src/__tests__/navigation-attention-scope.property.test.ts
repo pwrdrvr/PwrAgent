@@ -32,6 +32,8 @@ type Spec = {
   failed: boolean;
   held: boolean;
   delivery: boolean;
+  /** A Continue After prerequisite held on the operator. Optional so examples written before it stay as they were. */
+  blocked?: boolean;
   waiting: boolean;
   updatedAt: number;
 };
@@ -48,6 +50,7 @@ const spec = fc.record({
   failed: fc.boolean(),
   held: fc.boolean(),
   delivery: fc.boolean(),
+  blocked: fc.boolean(),
   waiting: fc.boolean(),
   updatedAt: fc.integer({ min: 1, max: 50 }),
 });
@@ -65,6 +68,7 @@ function thread(node: Spec, index: number): NavigationThreadSummary {
     ...(node.failed ? { lastTurnFailedAt: seenAt + 5 } : {}),
     ...(node.held ? { queueHeld: true as const } : {}),
     ...(node.delivery ? { dependencyReview: true as const } : {}),
+    ...(node.blocked ? { dependencyBlocked: true as const } : {}),
     ...(node.waiting ? { dependencyWaiting: true as const } : {}),
     ...(node.remote ? { federation: { ref: buildFederatedThreadRef({ backend: "codex", threadId: `thread-${index}`,
       instanceId: "peer" }), instanceLabel: "Peer" } } : {}),
@@ -78,8 +82,9 @@ function inScope(node: Spec, scope: NavigationAttentionScope): boolean {
   const localInput = node.input && !node.remote;
   // A held message waits on the operator, so it keeps a read thread in
   // Attention like an approval does. Waiting on Continue After does not.
-  // So does a Continue After delivery only the operator can retire.
-  const inAttention = running || node.unread || localApproval || localInput || node.held || node.delivery;
+  // So does a Continue After delivery only the operator can retire, and a
+  // prerequisite held on the operator.
+  const inAttention = running || node.unread || localApproval || localInput || node.held || node.delivery || node.blocked === true;
   if (!inAttention) return false;
   switch (scope) {
     case "review":
@@ -102,6 +107,8 @@ function inScope(node: Spec, scope: NavigationAttentionScope): boolean {
       return node.held;
     case "delivery":
       return node.delivery;
+    case "blocked":
+      return node.blocked === true;
     case "waiting":
       return node.waiting;
   }
@@ -131,6 +138,8 @@ function cardCount(counts: NavigationCounts, scope: NavigationAttentionScope): n
       return counts.held ?? 0;
     case "delivery":
       return counts.delivery ?? 0;
+    case "blocked":
+      return counts.blocked ?? 0;
     case "waiting":
       return counts.waiting ?? 0;
   }
@@ -170,6 +179,9 @@ function checkScopes(nodes: Spec[]): void {
   };
   const ids = (page: ReturnType<typeof read>) => page.entries.map((entry) => entry.row.ref.threadId);
   const whole = ids(read(index, { kind: "lens", lens: "attention" }));
+  // Membership itself follows the oracle: In progress and To review split it.
+  expect([...whole].sort(), "Attention members").toEqual(nodes.flatMap((node, idx) =>
+    inScope(node, "active") || inScope(node, "review") ? [`thread-${idx}`] : []).sort());
   const counts = read(index, { kind: "directory-index" }).counts;
   for (const scope of NAVIGATION_ATTENTION_SCOPES) {
     const narrowed = ids(read(index, { kind: "lens", lens: "attention", attention: scope }));
@@ -277,5 +289,18 @@ it("keeps a read thread with a Continue After delivery to review in Attention", 
   const index: NavigationQueryIndex = { threads: [thread(review, 0)], directories: [] };
   expect(read(index, { kind: "directory-index" }).counts).toMatchObject({ review: 1, delivery: 1, waiting: 1 });
   expect(read(index, { kind: "lens", lens: "attention", attention: "delivery" }).entries.map((entry) => entry.row.ref.threadId))
+    .toEqual(["thread-0"]);
+});
+
+// 2026-12-13: a child held its parent's wait for a review only the operator
+// could start. The parent was read and idle, so it sat outside Attention
+// with nothing to say it was waiting on the operator.
+it("keeps a read thread whose prerequisite is held on the operator in Attention", () => {
+  const blocked = { turn: false, subAgent: false, backgroundTasks: false, unread: false, remote: false, approval: false,
+    input: false, question: false, failed: false, held: false, delivery: false, blocked: true, waiting: true, updatedAt: 4 };
+  checkScopes([blocked, { ...blocked, blocked: false, updatedAt: 3 }]);
+  const index: NavigationQueryIndex = { threads: [thread(blocked, 0)], directories: [] };
+  expect(read(index, { kind: "directory-index" }).counts).toMatchObject({ review: 1, blocked: 1, waiting: 1 });
+  expect(read(index, { kind: "lens", lens: "attention", attention: "blocked" }).entries.map((entry) => entry.row.ref.threadId))
     .toEqual(["thread-0"]);
 });

@@ -7756,6 +7756,12 @@ button.attention-card__row--pick:hover .attention-card__row-label,
   color: var(--danger-text);
 }
 
+/* A prerequisite held on the operator waits for them, but nothing failed:
+   the warning tone its Continue After line uses. */
+.signal-count--blocked {
+  color: var(--status-warning-text);
+}
+
 /* Waiting threads resume by themselves, so the readout stays neutral. */
 .signal-count--waiting {
   color: var(--text-secondary);

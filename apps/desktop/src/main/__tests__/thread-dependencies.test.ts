@@ -1,10 +1,11 @@
 import { ThreadTurnQueue } from "@pwragent/owner-core/thread-turn-queue";
 import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type {
-  ManageThreadDependenciesRequest,
-  ThreadDependency,
-  ThreadDependencyCondition,
+import {
+  threadDependencyOperatorHeldIndexes,
+  type ManageThreadDependenciesRequest,
+  type ThreadDependency,
+  type ThreadDependencyCondition,
 } from "@pwragent/shared/contracts/thread-dependencies";
 import type { PrSummary } from "@pwragent/shared/contracts/navigation";
 import type { ThreadTodosChangedEvent } from "@pwragent/shared/contracts/thread-todos";
@@ -1265,6 +1266,44 @@ describe("marked-done prerequisites", () => {
     });
     expect(cards()).toHaveLength(1);
     expectSqliteWriteBudget({ scenario: "thread-dependency-marked-done", note: "One marked-done wait: registration, mark done, and its reminder card; PR events in between write nothing. Operator-paced, so ~0 MB/day idle.", writes });
+  });
+
+  // Differential: the row mark's SQL against the shared rule the cards and chips use.
+  it("marks exactly the threads whose waiting prerequisite is held on the operator", async () => {
+    const agent = coordinator(store);
+    snapshots.set("worker", { turns: [], prs: [] });
+    const wait = async (threadId: string, mode: "all" | "any" = "all") => {
+      snapshots.set(threadId, { turns: [], prs: [] });
+      return (await create(agent, [condition("worker", "marked_done"), condition("foundation", "marked_done")],
+        { threadId, mode, continuation: `Continue ${threadId}.` })).dependencies[0]!;
+    };
+    const hold = (item: ThreadDependency, conditionIndex: number, blockedOn?: "operator") => agent.manage({
+      action: "hold", backend: "codex", threadId: item.threadId, dependencyId: item.id, conditionIndex,
+      note: "Waiting for review", ...blockedOn ? { blockedOn } : {},
+    }, undefined, "agent:codex:worker");
+    const markDone = (item: ThreadDependency, conditionIndex: number) => agent.manage({
+      action: "mark_done", backend: "codex", threadId: item.threadId, dependencyId: item.id, conditionIndex,
+    }, undefined, "agent:codex:worker");
+    await hold(await wait("blocked"), 0, "operator");
+    await hold(await wait("held-quietly"), 0);
+    const lifted = await wait("lifted");
+    await hold(lifted, 1, "operator");
+    await hold(lifted, 1);
+    const marked = await wait("marked");
+    await hold(marked, 0, "operator");
+    await markDone(marked, 0);
+    // Mode any: the other prerequisite fired it, so it no longer waits on anyone.
+    const fired = await wait("fired", "any");
+    await hold(fired, 0, "operator");
+    await markDone(fired, 1);
+    const cancelled = await wait("cancelled");
+    await hold(cancelled, 0, "operator");
+    await agent.manage({ action: "cancel", backend: "codex", threadId: "cancelled", dependencyId: cancelled.id });
+    await wait("plain");
+    const fromRule = [...new Set(store.active().filter((item) => threadDependencyOperatorHeldIndexes(item).length)
+      .map((item) => item.threadId))].sort();
+    expect(store.operatorBlockedConsumers().map((row) => row.threadId).sort()).toEqual(fromRule);
+    expect(fromRule).toEqual(["blocked"]);
   });
 
   it("budgets holding a marked-done prerequisite: one write per changed hold, none for repeats or later turns", async () => {

@@ -339,6 +339,13 @@ its parent waits on the child, deadlocks silently.
   Mark Done, Settle or an ended wait withdraws it. The owner syncs the cards
   from the wait's change notification; agents can neither raise nor edit one,
   and messaging offers its Mark done under `message.reply`.
+- **In Attention.** The owner marks the waiting thread's row
+  `dependencyBlocked` (`operatorBlockedConsumers`), so it stays an Attention
+  member once read and through Snooze, under its own Waiting on you card row
+  and Directories filter, and its Continue After chip says "Waiting on you".
+  See [Attention lens](thread-navigation-rules.md#attention-lens). The card,
+  the row mark and the chip share one rule,
+  `threadDependencyOperatorHeldIndexes`.
 
 The rules are a model test, `thread-dependency-hold.property.test.ts`, over
 holds, Mark Done, Settle, turn ends and cancels on waits of either mode, and

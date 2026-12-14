@@ -587,6 +587,24 @@ export function isChildReportOrTerminalPrWait({ mode, conditions }: Pick<ThreadD
     && report.backend === pr.backend && report.threadId === pr.threadId);
 }
 
+/**
+ * A waiting wait's open `marked_done` prerequisites whose latest hold says
+ * only the operator can unblock them, by condition index. The owner raises
+ * a Waiting on you card for each, and marks the thread's row
+ * `dependencyBlocked` while there is one.
+ */
+export function threadDependencyOperatorHeldIndexes(
+  dependency: Pick<ThreadDependency, "status" | "conditions" | "evidence">,
+): number[] {
+  if (dependency.status !== "waiting") return [];
+  return dependency.conditions.flatMap((condition, index) => {
+    if (condition.when !== "marked_done") return [];
+    const key = JSON.stringify(condition);
+    const evidence = dependency.evidence.find((entry) => JSON.stringify(entry.condition) === key);
+    return evidence?.state === "waiting" && evidence.hold?.blockedOn === "operator" ? [index] : [];
+  });
+}
+
 /** The first `marked_done` prerequisite still open, or the requested one. */
 export function threadDependencyMarkDoneIndex(dependency: Pick<ThreadDependency, "conditions" | "evidence">, requested?: number): number | undefined {
   const open = (index: number) => dependency.conditions[index]?.when === "marked_done"
