@@ -15622,6 +15622,9 @@ class DesktopAppServerService {
     const registry = getDesktopBackendRegistry();
     const project = this.resolveThreadForgeProject(request);
     if (request.canAdmit && (!this.backgroundPrPollingEnabled || !projectAllowsPrWatches(this.threadForgeAutomation(request)))) {
+      // Let canAdmit record per-claim PR dispatch blocks so mixed coalesced batches
+      // isolate only the blocked CI wait(s) instead of latching busyConsumers.
+      await request.canAdmit();
       return { status: "busy" };
     }
     // A lock already holds every source, so it wins: the dependency waits
@@ -16275,10 +16278,8 @@ class DesktopAppServerService {
       );
       // A continuation that waited in the queue is delivered by its own event.
       if (dependencyIds.length && status === "cancelled" && notification.params.recheck) {
-        // The queue never sent these members. Only their waits need another look.
-        task = Promise.all(dependencyIds.map((dependencyId) =>
-          coordinator.handleDeliveryProgress({ backend: event.backend, threadId, dependencyId, status: "recheck" }),
-        )).then(() => undefined);
+        // The queue never sent these members. Re-evaluate them together so unheld siblings re-coalesce.
+        task = coordinator.handleDeliveryRecheck({ backend: event.backend, threadId }, dependencyIds);
       } else {
         const progress = dependencyIds.length && (status === "started" || status === "cancelled")
           ? Promise.all(dependencyIds.map((dependencyId) =>

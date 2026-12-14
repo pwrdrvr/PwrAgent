@@ -543,4 +543,251 @@ describe("ThreadDependencyCoordinator delivery coalescing", () => {
     expect(store.rows.get("dep-stale-ci")?.status).toBe("ready");
     coordinator.dispose();
   });
+
+  it("ignores numbered [failed] lines inside free-form continuations when summarizing coalesced prompts", () => {
+    const claims = [
+      sampleDependency("dep-ok-1", {
+        outcome: "success",
+        continuation: "Checklist:\n\n1. [failed] check old retry note\n2. [failed] ignore me too",
+      }),
+      sampleDependency("dep-ok-2", {
+        outcome: "success",
+        continuation: "Ship the release.",
+      }),
+    ];
+    const prompt = buildCoalescedDependencyPrompt(claims, buildDependencyPrompt);
+    expect(summarizeThreadDependencyPrompt(prompt)).toEqual(expect.objectContaining({
+      outcome: "success",
+      summary: "2 dependencies ready together",
+    }));
+  });
+
+  it("re-evaluates buffered CI waits on early flush, isolates multiple held CI waits in one pass, and avoids latching busyConsumers on PR watch blocks", async () => {
+    let now = 10_000;
+    const timers = new Map<number, () => void>();
+    let nextTimer = 1;
+    const pr1Url = "https://github.com/pwrdrvr/PwrAgent/pull/601";
+    const pr2Url = "https://github.com/pwrdrvr/PwrAgent/pull/602";
+    const pr3Url = "https://github.com/pwrdrvr/PwrAgent/pull/603";
+    const prState: Record<string, { passing: boolean; fetchedAt: number }> = {
+      [pr1Url]: { passing: true, fetchedAt: 10_000 },
+      [pr2Url]: { passing: true, fetchedAt: 100_000 },
+      [pr3Url]: { passing: true, fetchedAt: 100_000 },
+    };
+    const workerTurns: Record<string, "in_progress" | "completed"> = {
+      w1: "in_progress",
+      w2: "in_progress",
+    };
+    const refreshPrStatus = vi.fn(async () => []);
+    let prWatchesAllowed = true;
+    let holdPr2AndPr3InCanAdmit = false;
+    let insideSubmit = false;
+    const store = new MemoryThreadDependencyStore();
+    const submit = vi.fn(async (request: {
+      input: { type: "text"; text: string }[];
+      messageOrigin: AppServerThreadMessageOrigin;
+      canAdmit?: () => Promise<boolean>;
+    }) => {
+      if (request.canAdmit) {
+        insideSubmit = true;
+        try {
+          const ok = await request.canAdmit();
+          if (!ok) return { status: "busy" as const };
+        } finally {
+          insideSubmit = false;
+        }
+      }
+      return { status: "started" as const, turnId: `wake-${submit.mock.calls.length}` };
+    });
+    const coordinator = new ThreadDependencyCoordinator({
+      store,
+      coalesceWindowMs: 120_000,
+      now: () => now,
+      setTimer: (callback) => {
+        const id = nextTimer++;
+        timers.set(id, callback);
+        return id;
+      },
+      clearTimer: (timer) => {
+        timers.delete(timer as number);
+      },
+      canDispatch: (dep) => prWatchesAllowed || !dep.conditions.some((c) => c.when === "ci_passed"),
+      describeDispatchBlock: () => "PR watches are off.",
+      stackHold: async (dep) => (
+        insideSubmit && holdPr2AndPr3InCanAdmit && dep.conditions.some((c) => c.prUrl === pr2Url || c.prUrl === pr3Url)
+          ? `Stack hold on ${dep.id}`
+          : undefined
+      ),
+      refreshPrStatus,
+      readThread: async ({ threadId }) => {
+        const prByOwner: Record<string, { number: number; url: string; sha: string }> = {
+          "pr-owner-1": { number: 601, url: pr1Url, sha: "1".repeat(40) },
+          "pr-owner-2": { number: 602, url: pr2Url, sha: "2".repeat(40) },
+          "pr-owner-3": { number: 603, url: pr3Url, sha: "3".repeat(40) },
+        };
+        const owned = prByOwner[threadId];
+        if (owned) {
+          const s = prState[owned.url]!;
+          return {
+            turns: [],
+            prs: [{
+              pr: {
+                provider: "github.com", org: "pwrdrvr", repo: "PwrAgent", number: owned.number, url: owned.url,
+                lifecycleState: "open", state: s.passing ? "passing" : "pending", checkState: s.passing ? "passing" : "pending",
+                headSha: owned.sha,
+              },
+              fetchedAt: s.fetchedAt,
+            }],
+          };
+        }
+        return {
+          activeTurnId: workerTurns[threadId] === "in_progress" ? `t-${threadId}` : undefined,
+          turns: workerTurns[threadId] ? [{ id: `t-${threadId}`, status: workerTurns[threadId]! }] : [],
+          prs: [],
+        };
+      },
+      submit,
+      changed: async () => undefined,
+    });
+
+    // Register 2 waiting worker barriers first so CI waits enter the coalescing buffer.
+    await coordinator.manage({
+      action: "create", ...PARENT, continuation: "Worker 1",
+      conditions: [{ backend: PARENT.backend, threadId: "w1", when: "turn_completed" }],
+    });
+    await coordinator.manage({
+      action: "create", ...PARENT, continuation: "Worker 2",
+      conditions: [{ backend: PARENT.backend, threadId: "w2", when: "turn_completed" }],
+    });
+    // Register CI 1 (fresh & unheld at t=10_000 -> buffered while w1, w2 wait).
+    await coordinator.manage({
+      action: "create", ...PARENT, continuation: "CI 1",
+      conditions: [{ backend: PARENT.backend, threadId: "pr-owner-1", when: "ci_passed", prUrl: pr1Url }],
+    });
+    expect(submit).not.toHaveBeenCalled();
+
+    // Advance 90s so CI 1's snapshot (fetchedAt=10_000) is stale (> 60s), while CI 2 & CI 3 are fresh at t=100_000.
+    now = 100_000;
+    await coordinator.manage({
+      action: "create", ...PARENT, continuation: "CI 2",
+      conditions: [{ backend: PARENT.backend, threadId: "pr-owner-2", when: "ci_passed", prUrl: pr2Url }],
+    });
+    await coordinator.manage({
+      action: "create", ...PARENT, continuation: "CI 3",
+      conditions: [{ backend: PARENT.backend, threadId: "pr-owner-3", when: "ci_passed", prUrl: pr3Url }],
+    });
+
+    // Stack holds land on BOTH CI 2 and CI 3 right at canAdmit when w1 & w2 trigger an early flush.
+    holdPr2AndPr3InCanAdmit = true;
+    workerTurns.w1 = "completed";
+    await coordinator.handleThreadEvent({ backend: PARENT.backend, threadId: "w1" }, { id: "t-w1", status: "completed" });
+    workerTurns.w2 = "completed";
+    await coordinator.handleThreadEvent({ backend: PARENT.backend, threadId: "w2" }, { id: "t-w2", status: "completed" });
+
+    // 1) Early flush re-evaluated stale CI 1 and requested an on-demand PR refresh.
+    expect(refreshPrStatus).toHaveBeenCalled();
+    // 2) BOTH CI 2 and CI 3 were isolated in ONE single restore/retry pass (total submits = 2, not 3!).
+    expect(submit).toHaveBeenCalledTimes(2);
+    const deliveredPrompt = submit.mock.calls[1]![0].input[0]!.text;
+    expect(deliveredPrompt).toContain("Worker 1");
+    expect(deliveredPrompt).toContain("Worker 2");
+    expect(deliveredPrompt).not.toContain("CI 1");
+    expect(deliveredPrompt).not.toContain("CI 2");
+    expect(deliveredPrompt).not.toContain("CI 3");
+
+    // 3) Mixed batch with PR watches turned off inside canAdmit isolates CI without latching busyConsumers.
+    holdPr2AndPr3InCanAdmit = false;
+    prWatchesAllowed = true;
+    workerTurns.w3 = "in_progress";
+    await coordinator.manage({
+      action: "create", ...PARENT, continuation: "Worker 3",
+      conditions: [{ backend: PARENT.backend, threadId: "w3", when: "turn_completed" }],
+    });
+    // Re-admit CI 2 as fresh, then toggle prWatchesAllowed=false right inside submit's canAdmit check.
+    await coordinator.handlePrEvent(pr2Url);
+    prWatchesAllowed = false;
+    workerTurns.w3 = "completed";
+    await coordinator.handleThreadEvent({ backend: PARENT.backend, threadId: "w3" }, { id: "t-w3", status: "completed" });
+    expect(submit.mock.calls.at(-1)![0].input[0]!.text).toContain("Worker 3");
+
+    coordinator.dispose();
+  });
+
+  it("re-coalesces unheld siblings into a single turn on handleDeliveryRecheck and cleans readyEndedCi on settlement", async () => {
+    const store = new MemoryThreadDependencyStore();
+    const workerTurns: Record<string, "in_progress" | "completed"> = {
+      w1: "in_progress",
+      w2: "in_progress",
+    };
+    let queueSubmissions = true;
+    const submit = vi.fn(async (_request: {
+      input: { type: "text"; text: string }[];
+      messageOrigin: AppServerThreadMessageOrigin;
+    }) => (queueSubmissions
+      ? { status: "queued" as const }
+      : { status: "started" as const, turnId: `wake-${submit.mock.calls.length}` }));
+    const coordinator = new ThreadDependencyCoordinator({
+      store,
+      coalesceWindowMs: 15_000,
+      now: () => 1_000,
+      readThread: async ({ threadId }) => ({
+        activeTurnId: workerTurns[threadId] === "in_progress" ? `t-${threadId}` : undefined,
+        turns: workerTurns[threadId] ? [{ id: `t-${threadId}`, status: workerTurns[threadId]! }] : [],
+        prs: [],
+      }),
+      submit,
+      changed: async () => undefined,
+    });
+
+    const w1Res = await coordinator.manage({
+      action: "create", ...PARENT, continuation: "Sibling A",
+      conditions: [{ backend: PARENT.backend, threadId: "w1", when: "turn_completed" }],
+    });
+    const w2Res = await coordinator.manage({
+      action: "create", ...PARENT, continuation: "Sibling B",
+      conditions: [{ backend: PARENT.backend, threadId: "w2", when: "turn_completed" }],
+    });
+    const w1Id = w1Res.dependencies.find((d) => d.continuation === "Sibling A")!.id;
+    const w2Id = w2Res.dependencies.find((d) => d.continuation === "Sibling B")!.id;
+
+    // Both finish and get queued together as one coalesced batch.
+    workerTurns.w1 = "completed";
+    await coordinator.handleThreadEvent({ backend: PARENT.backend, threadId: "w1" }, { id: "t-w1", status: "completed" });
+    workerTurns.w2 = "completed";
+    await coordinator.handleThreadEvent({ backend: PARENT.backend, threadId: "w2" }, { id: "t-w2", status: "completed" });
+    expect(submit).toHaveBeenCalledTimes(1);
+
+    // Seed readyEndedCi to verify handleDeliveryProgress cleanup on settlement.
+    const w1DeliveryKey = JSON.stringify([PARENT.backend, PARENT.threadId, w1Id]);
+    coordinator["readyEndedCi"].set(w1DeliveryKey, new Map());
+
+    // Queue withdraws the batch for recheck; both unheld siblings must re-coalesce into ONE submit call (not 2!).
+    queueSubmissions = false;
+    await coordinator.handleDeliveryRecheck(PARENT, [w1Id, w2Id]);
+    expect(submit).toHaveBeenCalledTimes(2);
+    const recheckedPrompt = submit.mock.calls[1]![0].input[0]!.text;
+    expect(recheckedPrompt).toContain("Sibling A");
+    expect(recheckedPrompt).toContain("Sibling B");
+    expect(coordinator["readyEndedCi"].has(w1DeliveryKey)).toBe(false);
+
+    // Also verify handleDeliveryProgress("started") cleans readyEndedCi for queued deliveries.
+    queueSubmissions = true;
+    workerTurns.w3 = "completed";
+    const w3Res = await coordinator.manage({
+      action: "create", ...PARENT, continuation: "Queued C",
+      conditions: [{ backend: PARENT.backend, threadId: "w3", when: "turn_completed" }],
+    });
+    const w3Id = w3Res.dependencies.find((d) => d.continuation === "Queued C")!.id;
+    const w3DeliveryKey = JSON.stringify([PARENT.backend, PARENT.threadId, w3Id]);
+    coordinator["readyEndedCi"].set(w3DeliveryKey, new Map());
+    await coordinator.handleDeliveryProgress({
+      backend: PARENT.backend,
+      threadId: PARENT.threadId,
+      dependencyId: w3Id,
+      status: "started",
+      turnId: "queued-turn-9",
+    });
+    expect(coordinator["readyEndedCi"].has(w3DeliveryKey)).toBe(false);
+    coordinator.dispose();
+  });
 });

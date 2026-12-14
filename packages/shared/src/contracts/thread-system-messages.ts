@@ -183,7 +183,18 @@ export function summarizeThreadDependencyPrompt(
   const coalescedMatch = /^(\d+) dependencies were ready together/.exec(reason);
   if (coalescedMatch) {
     const count = Number(coalescedMatch[1]);
-    const failedCount = lines.filter((line) => /^\d+\.\s+\[failed\]/.test(line)).length;
+    const failedHeaderSuffix = `. [failed] ${THREAD_DEPENDENCY_PROMPT_FAILED}:`;
+    const failedIndices = new Set<number>();
+    for (let index = 1; index < lines.length; index += 1) {
+      if (lines[index - 1] !== "") continue;
+      const line = lines[index]!;
+      if (!line.endsWith(failedHeaderSuffix)) continue;
+      const prefix = line.slice(0, line.length - failedHeaderSuffix.length);
+      if (!/^\d+$/.test(prefix)) continue;
+      const sectionIndex = Number(prefix);
+      if (sectionIndex >= 1 && sectionIndex <= count) failedIndices.add(sectionIndex);
+    }
+    const failedCount = failedIndices.size;
     const outcome = failedCount > 0 ? "failure" : "success";
     const planIndex = lines.findIndex(
       (line) => line === THREAD_DEPENDENCY_PROMPT_PLAN_LEAD || line === THREAD_DEPENDENCY_PROMPT_UNSTARTED_PLAN_LEAD,

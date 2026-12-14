@@ -336,6 +336,9 @@ export class ThreadDependencyCoordinator {
   private readonly admissibleReady = new Map<string, Map<string, ThreadDependency>>();
   /** Latest in-memory ended-CI observation per ready wait, for batch admission checks. */
   private readonly readyEndedCi = new Map<string, EndedCiPrerequisites>();
+  /** Monotonic counter incremented on every `serialize()` turn, for detecting stale buffered waits on early flush. */
+  private serializeEpoch = 0;
+  private readonly admissibleReadyEpoch = new Map<string, number>();
   private disposed = false;
 
   constructor(private readonly options: Options) {
@@ -346,6 +349,7 @@ export class ThreadDependencyCoordinator {
     this.disposed = true;
     for (const key of [...this.coalesceTimers.keys()]) this.clearCoalesceTimer(key);
     this.admissibleReady.clear();
+    this.admissibleReadyEpoch.clear();
     this.readyEndedCi.clear();
   }
 
@@ -363,11 +367,13 @@ export class ThreadDependencyCoordinator {
       this.admissibleReady.set(key, bucket);
     }
     bucket.set(item.id, item);
+    this.admissibleReadyEpoch.set(deliveryIdentity(item), this.serializeEpoch);
   }
 
   private unmarkAdmissibleReady(item: Pick<ThreadDependency, "backend" | "threadId" | "id">): void {
     const key = identity(item);
     const bucket = this.admissibleReady.get(key);
+    this.admissibleReadyEpoch.delete(deliveryIdentity(item));
     if (!bucket) return;
     bucket.delete(item.id);
     if (bucket.size === 0) this.admissibleReady.delete(key);
@@ -486,7 +492,10 @@ export class ThreadDependencyCoordinator {
 
   /** All local events serialize; SQLite compare-and-swap owns cross-process admission. */
   private serialize<T>(fn: () => Promise<T>): Promise<T> {
-    const result = this.work.then(fn).finally(() => this.remoteTurns.flush());
+    const result = this.work.then(() => {
+      this.serializeEpoch += 1;
+      return fn();
+    }).finally(() => this.remoteTurns.flush());
     this.work = result.then(() => undefined, () => undefined);
     return result;
   }
@@ -1181,15 +1190,20 @@ export class ThreadDependencyCoordinator {
     turnId?: string;
   }): Promise<void> {
     return this.serialize(async () => {
-      const admittedHere = this.queuedDeliveries.delete(deliveryIdentity({
+      const key = deliveryIdentity({
         backend: progress.backend,
         threadId: progress.threadId,
         id: progress.dependencyId,
-      }));
+      });
+      const admittedHere = this.queuedDeliveries.delete(key);
       const item = this.options.store.get(progress.backend, progress.threadId, progress.dependencyId);
-      if (!item || item.status !== "dispatching") return;
+      if (!item || item.status !== "dispatching") {
+        this.readyEndedCi.delete(key);
+        return;
+      }
       if (progress.status === "recheck") {
         if (!admittedHere && this.options.hasDeliveryReceipt?.(item)) {
+          this.readyEndedCi.delete(key);
           await this.save(item, { ...item, status: "delivered", error: undefined });
           return;
         }
@@ -1198,12 +1212,46 @@ export class ThreadDependencyCoordinator {
       }
       const hadError = Boolean(item.error);
       if (progress.status === "started") {
+        this.readyEndedCi.delete(key);
         const saved = await this.save(item, { ...item, status: "delivered", turnId: progress.turnId, error: undefined });
         if (saved && hadError) await this.admitAfterReview(progress);
       } else if (admittedHere) {
+        this.readyEndedCi.delete(key);
         const saved = await this.save(item, { ...item, status: "cancelled", error: undefined });
         if (saved) await this.admitAfterReview(progress);
       }
+    });
+  }
+
+  /**
+   * Re-evaluates all members of a withdrawn queued delivery together inside one
+   * serialized pass so unheld siblings re-coalesce into a single wake turn.
+   */
+  handleDeliveryRecheck(
+    target: { backend: AppServerBackendKind; threadId: string },
+    dependencyIds: readonly string[],
+  ): Promise<void> {
+    if (!dependencyIds.length) return Promise.resolve();
+    return this.serialize(async () => {
+      let deferred = false;
+      for (const dependencyId of dependencyIds) {
+        const key = deliveryIdentity({ backend: target.backend, threadId: target.threadId, id: dependencyId });
+        const admittedHere = this.queuedDeliveries.delete(key);
+        const item = this.options.store.get(target.backend, target.threadId, dependencyId);
+        if (!item || item.status !== "dispatching") {
+          this.readyEndedCi.delete(key);
+          continue;
+        }
+        if (!admittedHere && this.options.hasDeliveryReceipt?.(item)) {
+          this.readyEndedCi.delete(key);
+          await this.save(item, { ...item, status: "delivered", error: undefined });
+          continue;
+        }
+        const defer = this.shouldCoalesce(item);
+        if (defer) deferred = true;
+        await this.evaluate(item, { withdrawn: true, deferDispatch: defer });
+      }
+      if (deferred) await this.flushReadyConsumers([target]);
     });
   }
 
@@ -1803,7 +1851,7 @@ export class ThreadDependencyCoordinator {
 
   private async dispatchConsumerReadyWaits(
     target: { backend: AppServerBackendKind; threadId: string },
-    options: { bypassDebounce?: boolean; waitingSiblingsCount?: number } = {},
+    options: { bypassDebounce?: boolean; waitingSiblingsCount?: number; reevaluated?: boolean } = {},
   ): Promise<void> {
     const key = identity(target);
     const bucket = this.admissibleReady.get(key);
@@ -1868,11 +1916,24 @@ export class ThreadDependencyCoordinator {
       }
     }
     this.clearCoalesceTimer(key);
+    if (!options.reevaluated) {
+      const staleBuffered = readyWaits.filter((item) =>
+        this.admissibleReadyEpoch.get(deliveryIdentity(item)) !== this.serializeEpoch);
+      if (staleBuffered.length) {
+        for (const item of staleBuffered) {
+          const current = this.options.store.get(item.backend, item.threadId, item.id);
+          if (current?.status === "ready") await this.evaluate(current, { deferDispatch: true });
+          else this.unmarkAdmissibleReady(item);
+        }
+        await this.dispatchConsumerReadyWaits(target, { ...options, bypassDebounce: true, reevaluated: true });
+        return;
+      }
+    }
     const batch = selectCoalescedDeliveryBatch(readyWaits, (item) => buildDependencyPrompt(item).length);
     for (const item of batch) this.unmarkAdmissibleReady(item);
     const status = await this.submitAgentClaimBatch(batch, this.readyEndedCi);
     if ((readyWaits.length > batch.length && status !== "busy") || status === "held") {
-      await this.dispatchConsumerReadyWaits(target, { bypassDebounce: true });
+      await this.dispatchConsumerReadyWaits(target, { bypassDebounce: true, reevaluated: true });
     }
   }
 
@@ -1897,12 +1958,6 @@ export class ThreadDependencyCoordinator {
       this.coalesceTimers.delete(key);
       void this.serialize(async () => {
         if (this.disposed) return;
-        const ready = [...(this.admissibleReady.get(key)?.values() ?? [])];
-        for (const item of ready) {
-          const current = this.options.store.get(item.backend, item.threadId, item.id);
-          if (current?.status === "ready") await this.evaluate(current, { deferDispatch: true });
-          else this.unmarkAdmissibleReady(item);
-        }
         await this.dispatchConsumerReadyWaits(target, { bypassDebounce: true });
       }).catch(() => undefined);
     }, delayMs);
@@ -1950,25 +2005,25 @@ export class ThreadDependencyCoordinator {
     const endedFor = (claim: ThreadDependency): EndedCiPrerequisites =>
       endedCiByDelivery?.get(deliveryIdentity(claim)) ?? EMPTY_ENDED_CI;
     try {
-      let admissionHold: string | undefined;
-      let heldClaimId: string | undefined;
+      const heldClaims = new Map<string, string>();
       const result = await this.options.submit({
         backend: target.backend, threadId: target.threadId,
         ...(ciClaims.length && this.options.stackHold ? {
           canAdmit: async () => {
-            heldClaimId = undefined;
+            heldClaims.clear();
             for (const claim of ciClaims) {
+              if (this.options.canDispatch?.(claim) === false) {
+                heldClaims.set(claim.id, this.admissionBlock(claim) ?? BUSY_ADMISSION);
+                continue;
+              }
               const endedCi = endedFor(claim);
-              admissionHold = await this.options.stackHold?.(claim, endedCi);
-              if (!admissionHold && endedCi.size) {
-                admissionHold = await this.settlementHold(claim, endedCi) ?? this.currentDeliveryHold(claim, endedCi);
+              let hold = await this.options.stackHold?.(claim, endedCi);
+              if (!hold && endedCi.size) {
+                hold = await this.settlementHold(claim, endedCi) ?? this.currentDeliveryHold(claim, endedCi);
               }
-              if (admissionHold) {
-                heldClaimId = claim.id;
-                return false;
-              }
+              if (hold) heldClaims.set(claim.id, hold);
             }
-            return true;
+            return heldClaims.size === 0;
           },
           // A sibling's stack read can outlive this member's validation.
           stillCurrent: () => liveClaims.every((claim) => {
@@ -1997,13 +2052,14 @@ export class ThreadDependencyCoordinator {
       }
       if (result.status === "busy") {
         const restored = await this.saveBatch(liveClaims.map((claim) => [claim, { ...claim, status: "ready" as const }]));
-        if (restored.length && admissionHold && heldClaimId && liveClaims.length > 1) {
-          // One CI wait in the batch hit a stack/settlement hold; keep it held
-          // and return the unheld siblings to admissibleReady so they dispatch immediately.
+        if (restored.length && heldClaims.size > 0) {
+          // Isolate every held CI wait in one pass; return all unheld siblings to
+          // admissibleReady so they dispatch immediately in a single retry.
           let rearmed = false;
           for (const item of restored) {
-            if (item.id === heldClaimId) {
-              await this.noteAdmission(item, admissionHold);
+            const holdReason = heldClaims.get(item.id);
+            if (holdReason !== undefined) {
+              await this.noteAdmission(item, holdReason);
             } else {
               this.markAdmissibleReady(item);
               rearmed = true;
@@ -2013,9 +2069,8 @@ export class ThreadDependencyCoordinator {
         }
         // A refusal holds the consumer until its terminal or idle event, or
         // the owner confirming idle, admits the next ready wait.
-        if (restored.length && !admissionHold) this.busyConsumers.add(identity(target));
-        // A stack that changed at admission holds it; the next evaluation rechecks.
-        for (const item of restored) await this.noteAdmission(item, admissionHold ?? BUSY_ADMISSION);
+        if (restored.length) this.busyConsumers.add(identity(target));
+        for (const item of restored) await this.noteAdmission(item, BUSY_ADMISSION);
         return "busy";
       }
       await this.saveBatch(liveClaims.map((claim) => [claim, { ...claim, status: "delivered" as const, turnId: result.turnId }]));

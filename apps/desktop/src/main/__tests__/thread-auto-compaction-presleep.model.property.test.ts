@@ -1,6 +1,10 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import type { DesktopAutoCompactionRule } from "@pwragent/shared/auto-compaction";
+import {
+  effectiveAutoCompactionRules,
+  resolveAutoCompactionThreshold,
+  type DesktopAutoCompactionRule,
+} from "@pwragent/shared/auto-compaction";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import { ThreadAutoCompactionMonitor } from "../app-server/thread-auto-compaction-monitor";
@@ -201,26 +205,36 @@ async function replayPreSleepScenario(scenario: Scenario): Promise<void> {
           await emit({ method, params: { threadId, turnId: endedId } } as AgentEvent["notification"]);
 
           // Oracle: if a non-compaction turn completed cleanly while armed, rule enabled,
-          // wait registered during the turn (after any earlier compaction), and fill >= preSleepTriggerTokens,
-          // pre-sleep compaction must attempt to start!
-          const preSleepTrigger = backend === "codex" ? 190_400 : 358_400;
+          // wait registered during the turn (after any earlier compaction), check both
+          // positive (fill >= preSleepTriggerTokens) and negative (fill < preSleepTriggerTokens) bounds.
+          const resolvedThreshold = resolveAutoCompactionThreshold({
+            rules: effectiveAutoCompactionRules(rules()),
+            backend,
+            model,
+            reportedContextWindow: windowTokens,
+          });
+          const preSleepTrigger = resolvedThreshold?.preSleepTriggerTokens;
           if (
             cmd.outcome === "completed"
             && ruleEnabled
             && waitPendingInTurn
             && beforeState?.phase === "armed"
             && lastFill !== undefined
-            && lastFill >= preSleepTrigger
+            && preSleepTrigger !== undefined
             && lastFill < thresholdTrigger
           ) {
-            expect(startCalls.length, `expected pre-sleep start after wait registered (lastFill=${lastFill})`).toBeGreaterThan(beforeStarts);
-            // If pre-sleep compaction was transiently deferred (busy), lastActivityAt must still be anchored
-            // so the thread's warm idle-cache-expiry fallback remains armed!
-            if (startMode === "busy") {
-              expect(
-                monitor.stateFor(backend, threadId)?.lastActivityAt,
-                "transient busy pre-sleep must preserve lastActivityAt for warm idle fallback",
-              ).toBe(now);
+            if (lastFill >= preSleepTrigger) {
+              expect(startCalls.length, `expected pre-sleep start after wait registered (lastFill=${lastFill}, preSleepTrigger=${preSleepTrigger})`).toBeGreaterThan(beforeStarts);
+              // If pre-sleep compaction was transiently deferred (busy), lastActivityAt must still be anchored
+              // so the thread's warm idle-cache-expiry fallback remains armed!
+              if (startMode === "busy") {
+                expect(
+                  monitor.stateFor(backend, threadId)?.lastActivityAt,
+                  "transient busy pre-sleep must preserve lastActivityAt for warm idle fallback",
+                ).toBe(now);
+              }
+            } else {
+              expect(startCalls.length, `unexpected pre-sleep start below threshold (lastFill=${lastFill}, preSleepTrigger=${preSleepTrigger})`).toBe(beforeStarts);
             }
           }
           waitPendingInTurn = false;

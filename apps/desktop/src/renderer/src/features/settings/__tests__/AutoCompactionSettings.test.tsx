@@ -76,6 +76,10 @@ describe("AutoCompactionSettings", () => {
         enabled: true,
         contextWindowTokens: 300_000,
         compactAtPercent: 70,
+        idleBeforeCacheExpiry: true,
+        idleCacheTtlMinutes: 5,
+        idleLeadMinutes: 2,
+        idleMinTokens: 150_000,
       },
     ]);
   });
