@@ -192,3 +192,32 @@ it("reads ahead the newest hover once the read-ahead pool is full", async () => 
     view.unmount();
   }
 });
+
+it("does not read ahead a thread whose read failed", async () => {
+  // A failed read leaves a session with neither a transcript nor a read in
+  // flight. Reopening the thread is the retry; a hover must not hit the
+  // failing owner again.
+  const reads: string[] = [];
+  const desktopApi: DesktopApi = {
+    onAgentEvent: () => () => undefined,
+    readThread: async ({ threadId }) => {
+      reads.push(threadId);
+      if (threadId === "broken") throw new Error("owner unavailable");
+      return readResponse(threadId);
+    },
+  };
+  const view = renderHook(
+    ({ selected }) => useThreadSessionState({ desktopApi, thread: selected }),
+    { initialProps: { selected: thread("broken") } },
+  );
+  try {
+    await act(async () => {});
+    view.rerender({ selected: thread("open") });
+    await act(async () => {});
+    vi.advanceTimersByTime(200);
+    await act(async () => { view.result.current.prefetch(thread("broken")); });
+    expect(reads).toEqual(["broken", "open"]);
+  } finally {
+    view.unmount();
+  }
+});
