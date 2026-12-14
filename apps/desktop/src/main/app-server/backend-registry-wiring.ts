@@ -1300,7 +1300,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
               checkoutHandler: ports.checkoutHandler,
               checkoutMode: ports.resourceCheckoutToolMode(context),
             }, {
-              taskMonitorRole: "all",
+              taskMonitorRole: "parent",
               antigravityMcpContext: usesManagedAcpConnectionGateway(context.backend) && context.stdioFallback !== true,
             }),
           authorizeToolCall: (params) =>
@@ -2257,10 +2257,10 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       try {
         const origin = caller.backend;
         if (origin !== "codex" && origin !== "claude" && origin !== "acp:antigravity") return;
-        return boundedCommandHelper(settingsService ?? getDesktopSettingsService(), codexClient, async (usage) => {
+        return boundedCommandHelper(settingsService ?? getDesktopSettingsService(), codexClient, async (usage, helperBackend) => {
           if (caller.turnId) await threadUsageLedger.recordTokenMiserHelperInference({
             threadId: caller.threadId, turnId: caller.turnId, inferenceId: randomUUID(), usage,
-          }, caller.backend);
+          }, caller.backend, helperBackend);
         }, {
           origin, threadId: caller.threadId,
           decisions: { profileId: resolveActiveProfileName(), recordUsage: recordBoundedCommandDecisionsUsage },

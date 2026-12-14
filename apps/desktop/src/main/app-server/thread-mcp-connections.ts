@@ -73,6 +73,12 @@ import { claudePlanTurnRefusal } from "../claude/claude-permissions";
 import { listingDiagnostics } from "../diagnostics/listing-diagnostics";
 import { getMainLogger } from "../log";
 import { buildMcpToolApprovalConsent } from "../mcp-connections/mcp-approval-consent";
+import { readProviderConfiguredMcpServers } from "../mcp-connections/agent-mcp-import";
+import { CodexAuthFailedMcpTracker } from "../mcp-connections/codex-auth-failed-mcp-tracker";
+import {
+  findClaudeDuplicateManagedConnections,
+  findCodexDuplicateInheritedServerNames,
+} from "../mcp-connections/mcp-connection-dedup";
 import type { McpConnectionBridgeRegistration } from "../mcp-connections/mcp-connection-gateway-service";
 import {
   elicitationUnavailable,
@@ -177,6 +183,31 @@ export class ThreadMcpConnections {
     this.forgeToolBridge = dependencies.forgeToolBridge;
   }
 
+  observeCodexProtocolEvent(event: {
+    backend: AppServerBackendKind;
+    notification: { method: string; params?: unknown };
+  }): void {
+    if (event.backend !== "codex") return;
+    const method = event.notification.method;
+    if (method === "mcpServer/startupStatus/updated") {
+      const params = readRecord(event.notification.params);
+      const name = typeof params?.name === "string" ? params.name : undefined;
+      const status = typeof params?.status === "string" ? params.status : undefined;
+      const error = typeof params?.error === "string" ? params.error : undefined;
+      if (name && status) {
+        this.codexAuthFailedTracker.observeStartupStatus(name, status, error);
+      }
+      return;
+    }
+    if (method === "mcpServer/oauthLogin/completed") {
+      const params = readRecord(event.notification.params);
+      const name = typeof params?.name === "string" ? params.name : undefined;
+      if (name) {
+        this.codexAuthFailedTracker.observeOAuthLoginCompleted(name, params?.success === true);
+      }
+    }
+  }
+
   turnEventObserver(): TurnEventObserver {
     return { name: "mcp-terminal", onTurnTerminal: ({ event }) => {
       if (event.notification.method !== "turn/completed"
@@ -194,6 +225,112 @@ export class ThreadMcpConnections {
   // Process-local conversation grants. A source's revision also includes the
   // broker's authorization generation, so reauthorization needs fresh consent.
   private readonly mcpGatewaySessionApprovals = new Map<string, Map<string, McpGatewayConversationConsent>>();
+  private readonly codexAuthFailedTracker = new CodexAuthFailedMcpTracker();
+
+  knownAuthFailedCodexMcpServerNames(): string[] {
+    return this.codexAuthFailedTracker.disabledServerNames();
+  }
+
+  /**
+   * Returns inherited Codex MCP server names that should be disabled for a
+   * thread start/turn: inherited servers duplicating any selected PwrAgent
+   * managed connection under a different name, plus inherited servers known to
+   * be unauthenticated or failing auth discovery.
+   */
+  async resolveCodexExtraDisabledServerNames(params: {
+    connectionIds?: readonly string[];
+    inheritedNames?: readonly string[];
+    cwd?: string;
+    isolateFromInherited?: boolean;
+  }): Promise<string[]> {
+    const inheritedNames = params.inheritedNames;
+    if (params.isolateFromInherited || !inheritedNames?.length) return [];
+    const inheritedSet = new Set(inheritedNames);
+    const disabled = new Set<string>(
+      this.codexAuthFailedTracker.disabledServerNames().filter((name) => inheritedSet.has(name)),
+    );
+    const selectedIds = params.connectionIds?.filter(Boolean) ?? [];
+    if (selectedIds.length > 0) {
+      try {
+        const statuses = await this.host().mcpConnectionService?.listConnections?.({ cachedLocalStatus: true });
+        if (statuses?.length) {
+          const selectedSet = new Set(selectedIds);
+          const selectedConnections = statuses.filter((connection) => selectedSet.has(connection.id));
+          if (selectedConnections.length > 0) {
+            const directServers = await readProviderConfiguredMcpServers({
+              sourceId: "codex",
+              env: this.host().codexEnvironmentCommandEnv ?? process.env,
+              includeDisabled: true,
+              ...(params.cwd ? { projectDirectories: [params.cwd] } : {}),
+            });
+            for (const duplicateName of findCodexDuplicateInheritedServerNames(
+              selectedConnections,
+              directServers,
+              inheritedNames,
+            )) {
+              disabled.add(duplicateName);
+            }
+          }
+        }
+      } catch (error) {
+        backendRegistryLog.warn("connection_mcp_codex_dedup_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    return [...disabled].sort();
+  }
+
+  /**
+   * Removes managed connections from Claude's native stdio bridge list when
+   * Claude Code already loads the same MCP server directly from `~/.claude.json`
+   * or `<project>/.mcp.json`, avoiding duplicate tool catalogs and instructions.
+   */
+  async filterClaudeDirectDuplicateConnections(
+    connectionIds: readonly string[] | undefined,
+    threadId: string,
+    extraProjectDirectories?: readonly string[],
+  ): Promise<string[] | undefined> {
+    if (!connectionIds?.length) return connectionIds ? [...connectionIds] : undefined;
+    const service = this.host().mcpConnectionService;
+    if (!service?.listConnections) return [...connectionIds];
+    try {
+      const [statuses, rootDirs] = await Promise.all([
+        service.listConnections({ cachedLocalStatus: true }),
+        this.resolveThreadMcpRootDirectories({ backend: "claude", threadId }).catch(() => []),
+      ]);
+      if (!statuses.length) return [...connectionIds];
+      const selectedSet = new Set(connectionIds);
+      const selectedConnections = statuses.filter((connection) => selectedSet.has(connection.id));
+      if (selectedConnections.length === 0) return [...connectionIds];
+      const projectDirectories = [
+        ...rootDirs.map((dir) => dir.path),
+        ...(extraProjectDirectories ?? []),
+      ];
+      const directServers = await readProviderConfiguredMcpServers({
+        sourceId: "claude_code",
+        ...(projectDirectories.length > 0 ? { projectDirectories } : {}),
+      });
+      if (directServers.length === 0) return [...connectionIds];
+      const duplicates = findClaudeDuplicateManagedConnections(selectedConnections, directServers);
+      if (duplicates.size === 0) return [...connectionIds];
+      for (const [connectionId, directServerName] of duplicates) {
+        backendRegistryLog.info("connection_mcp_bridge_deduplicated_direct", {
+          backend: "claude",
+          connectionId,
+          directServerName,
+          threadId,
+        });
+      }
+      return connectionIds.filter((id) => !duplicates.has(id));
+    } catch (error) {
+      backendRegistryLog.warn("connection_mcp_claude_dedup_failed", {
+        error: error instanceof Error ? error.message : String(error),
+        threadId,
+      });
+      return [...connectionIds];
+    }
+  }
 
   async prepareAutomationMcp(params: {
     client: BackendClient;
@@ -252,7 +389,16 @@ export class ThreadMcpConnections {
         inventory = await params.client.listMcpServers({ threadId: params.agentThreadId, detail: "toolsAndAuthOnly" });
       }
       const bridgeRegistrations = registrations.map(({ registration }) => registration);
-      const baseConfig = buildCodexConnectionMcpConfig(bridgeRegistrations, inheritedNames, { isolateFromInherited: !providerEnabled });
+      const extraDisabledServerNames = await this.resolveCodexExtraDisabledServerNames({
+        connectionIds: registrations.map(({ connectionId }) => connectionId),
+        inheritedNames,
+        cwd: params.cwd,
+        isolateFromInherited: !providerEnabled,
+      });
+      const baseConfig = buildCodexConnectionMcpConfig(bridgeRegistrations, inheritedNames, {
+        isolateFromInherited: !providerEnabled,
+        extraDisabledServerNames,
+      });
       const baseServers = readRecord(baseConfig?.mcp_servers) ?? {};
       const servers: AutomationMcpServer[] = (inheritedNames ?? [])
         .filter((name) => providerEnabled && readRecord(baseServers[name])?.enabled !== false)
@@ -418,6 +564,7 @@ export class ThreadMcpConnections {
         });
       },
     );
+    this.codexAuthFailedTracker.observeInventory(servers);
     return {
       backend: params.backend,
       threadId: params.threadId,
@@ -438,6 +585,7 @@ export class ThreadMcpConnections {
       }
       await client.reloadMcpConfig();
     });
+    this.codexAuthFailedTracker.clear();
     return {
       backend: params.backend,
       threadId: params.threadId,
@@ -453,10 +601,12 @@ export class ThreadMcpConnections {
     }
     const detail = params.detail ?? "toolsAndAuthOnly";
     const codexHome = await this.readActiveCodexMcpHome();
+    const servers = await this.context.providers.codex.listMcpServers({ detail });
+    this.codexAuthFailedTracker.observeInventory(servers);
     return {
       codexHome,
       detail,
-      servers: await this.context.providers.codex.listMcpServers({ detail }),
+      servers,
     };
   }
 
@@ -468,12 +618,14 @@ export class ThreadMcpConnections {
       throw new Error("Selected Codex version does not support MCP config reload");
     }
     await this.context.providers.codex.reloadMcpConfig();
+    this.codexAuthFailedTracker.clear();
     return { codexHome, queued: true };
   }
 
   async signInThreadMcpServer(params: SignInThreadMcpServerRequest): Promise<void> {
     await this.host().withCodexThreadClient(params.threadId, async (client) =>
       await signInCodexThreadServer(client, params, (url) => externalLinks.openExternal(url)));
+    this.codexAuthFailedTracker.clear(params.name);
   }
 
   async startCodexMcpServerLogin(
@@ -486,6 +638,7 @@ export class ThreadMcpConnections {
     const result = await this.context.providers.codex.startMcpServerOAuthLogin({
       name: params.name,
     });
+    this.codexAuthFailedTracker.clear(params.name);
     return {
       codexHome,
       name: params.name,
@@ -502,6 +655,7 @@ export class ThreadMcpConnections {
       throw new Error("Selected Codex version does not support MCP removal");
     }
     await this.context.providers.codex.removeMcpServer({ name: params.name });
+    this.codexAuthFailedTracker.clear(params.name);
     return { codexHome, name: params.name, removed: true };
   }
 
