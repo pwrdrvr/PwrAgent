@@ -220,7 +220,7 @@ describe("PwrAgent tool discovery", () => {
         expect(searchPwrAgentTools(catalog, `tools.pwragent__${original.name}`, 1)).toEqual([{
           namespace: "pwragent", name: original.name,
           codeModeName: `pwragent__${original.name}`,
-          description: compactSearchDescription(original.description, 480),
+          description: compactSearchDescription(original.description, 700),
           inputSchema: compactSearchSchema(original.inputSchema as Record<string, unknown>, 100),
         }]);
       }

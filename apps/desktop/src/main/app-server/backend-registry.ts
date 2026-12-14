@@ -28806,6 +28806,7 @@ export class DesktopBackendRegistry {
       || method === "turn/cancelled"
         ? this.threadUsageLedger.waitForLiveThreadUsageEmitWork()
         : undefined;
+    this.threadMcpConnections.observeCodexProtocolEvent(event);
     const emitted = this.turnEventObservers.run(
       event,
       liveThreadUsageWork,

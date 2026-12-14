@@ -183,41 +183,42 @@ export class ThreadMcpConnections {
     this.forgeToolBridge = dependencies.forgeToolBridge;
   }
 
+  observeCodexProtocolEvent(event: {
+    backend: AppServerBackendKind;
+    notification: { method: string; params?: unknown };
+  }): void {
+    if (event.backend !== "codex") return;
+    const method = event.notification.method;
+    if (method === "mcpServer/startupStatus/updated") {
+      const params = readRecord(event.notification.params);
+      const name = typeof params?.name === "string" ? params.name : undefined;
+      const status = typeof params?.status === "string" ? params.status : undefined;
+      const error = typeof params?.error === "string" ? params.error : undefined;
+      if (name && status) {
+        this.codexAuthFailedTracker.observeStartupStatus(name, status, error);
+      }
+      return;
+    }
+    if (method === "mcpServer/oauthLogin/completed") {
+      const params = readRecord(event.notification.params);
+      const name = typeof params?.name === "string" ? params.name : undefined;
+      if (name) {
+        this.codexAuthFailedTracker.observeOAuthLoginCompleted(name, params?.success === true);
+      }
+    }
+  }
+
   turnEventObserver(): TurnEventObserver {
-    return {
-      name: "mcp-terminal",
-      onEvent: ({ event }) => {
-        if (event.backend === "codex") {
-          const method = event.notification.method;
-          if (method === "mcpServer/startupStatus/updated") {
-            const params = readRecord(event.notification.params);
-            const name = typeof params?.name === "string" ? params.name : undefined;
-            const status = typeof params?.status === "string" ? params.status : undefined;
-            const error = typeof params?.error === "string" ? params.error : undefined;
-            if (name && status) {
-              this.codexAuthFailedTracker.observeStartupStatus(name, status, error);
-            }
-            return;
-          }
-          if (method === "mcpServer/oauthLogin/completed") {
-            const params = readRecord(event.notification.params);
-            const name = typeof params?.name === "string" ? params.name : undefined;
-            if (name) {
-              this.codexAuthFailedTracker.observeOAuthLoginCompleted(name, params?.success === true);
-            }
-            return;
-          }
-        }
-        if (event.notification.method !== "turn/completed"
-          && event.notification.method !== "turn/failed"
-          && event.notification.method !== "turn/cancelled") return;
-        this.host().mcpGatewayTools?.cancel(
-          event.backend,
-          event.notification.params.threadId,
-          turnIdFromTerminalNotification(event.notification),
-        );
-      },
-    };
+    return { name: "mcp-terminal", onTurnTerminal: ({ event }) => {
+      if (event.notification.method !== "turn/completed"
+        && event.notification.method !== "turn/failed"
+        && event.notification.method !== "turn/cancelled") return;
+      this.host().mcpGatewayTools?.cancel(
+        event.backend,
+        event.notification.params.threadId,
+        turnIdFromTerminalNotification(event.notification),
+      );
+    } };
   }
 
 
