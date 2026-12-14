@@ -650,6 +650,7 @@ describe("PwrAgent profiles", () => {
         "acp_agents.gemini": false,
         "acp_agents.grok": false,
         "acp_agents.kimi": false,
+        "acp_agents.opencode": false,
         "acp_agents.qwen": false,
       });
       expect(fs.existsSync(path.join(root, ".bootstrap", "state"))).toBe(true);
