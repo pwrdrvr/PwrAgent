@@ -1,12 +1,17 @@
-import { realpath } from "node:fs/promises";
+import * as fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import fc from "fast-check";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { landFactoryLocalDelivery } from "../factory/factory-local-delivery";
 import { drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
 
+vi.mock("node:fs/promises", { spy: true });
+
 it("publishes only when the worktree and local base are still cleared at transaction preparation", async () => {
-  const common = await realpath(tmpdir());
+  const common = tmpdir();
+  // The simulated Git worktrees already report canonical paths. Keep realpath
+  // off the filesystem so its completion is independent of the scheduler's drain.
+  using _realpath = vi.spyOn(fs, "realpath").mockImplementation(async (file) => String(file));
   const originalHead = "a".repeat(40);
   const originalBase = "b".repeat(40);
   const moved = "c".repeat(40);
