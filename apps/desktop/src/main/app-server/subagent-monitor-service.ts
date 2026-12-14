@@ -889,6 +889,10 @@ export class SubAgentMonitorService {
     return this.codexInternalSubAgents.has(threadId);
   }
 
+  hasBufferedEarlyReviewUsage(backend: AppServerBackendKind, threadId: string): boolean {
+    return this.earlyReviewUsageBuffer.has(buildThreadIdentityKey(backend, threadId));
+  }
+
   private monitorIdsForCodexSubAgentThread(threadId: string): Set<string> {
     const ids = new Set<string>([codexNativeSubAgentId(threadId)]);
     const internal = this.codexInternalSubAgents.get(threadId);
@@ -902,6 +906,12 @@ export class SubAgentMonitorService {
   }
 
   private readonly codexInternalSubAgents = new Map<string, CodexInternalSubAgentRecord>();
+  private readonly reconciledCodexInternalSubAgentVersions = new Map<
+    string,
+    { updatedAt?: number; totalTokens: number }
+  >();
+  private readonly liveCodexInternalSubAgentObservedAt = new Map<string, number>();
+  private readonly inFlightCodexInternalReconciliations = new Map<string, Promise<void>>();
   private readonly earlyReviewUsageBuffer = new Map<string, BufferedEarlyReviewUsageEvent[]>();
 
   /** Forgets finished monitor delegations; the registry calls it on close. */
@@ -2194,6 +2204,10 @@ export class SubAgentMonitorService {
       turnId: params.turnId,
     });
     const monitorId = reviewSubAgentId(reviewRecord.turnId);
+    const inlineCumulativeUsage =
+      reviewRecord.reviewThreadId === reviewRecord.parentThreadId
+        ? readTaskMonitorTokenUsageRecords(params.tokenUsage)?.totalUsage
+        : undefined;
     const batchesLiveUsage =
       typeof this.context.stores.usage.upsertThreadUsageLines === "function";
     if (!batchesLiveUsage) {
@@ -2208,6 +2222,7 @@ export class SubAgentMonitorService {
             params.threadId,
             params.turnId,
           ),
+          ...(inlineCumulativeUsage ? { cumulativeTokenUsage: inlineCumulativeUsage } : {}),
           fastMode: params.fastMode,
           model: params.model,
           monitorId,
@@ -2237,6 +2252,7 @@ export class SubAgentMonitorService {
     const line = buildTaskMonitorUsageLine({
       backend: reviewRecord.parentBackend,
       accountKey,
+      ...(inlineCumulativeUsage ? { cumulativeTokenUsage: inlineCumulativeUsage } : {}),
       fastMode: params.fastMode,
       model: params.model,
       monitorId,
@@ -2343,6 +2359,10 @@ export class SubAgentMonitorService {
         typeof this.context.stores.usage.upsertThreadUsageLine === "function"
         || typeof this.context.stores.usage.upsertThreadUsageLines === "function"
       ) {
+        const inlineCumulativeUsage =
+          reviewThreadId === parentThreadId
+            ? readTaskMonitorTokenUsageRecords(params.tokenUsage)?.totalUsage
+            : undefined;
         const line = buildTaskMonitorUsageLine({
           backend: parentBackend,
           accountKey: await this.host().usageAccountForTurn(
@@ -2350,6 +2370,7 @@ export class SubAgentMonitorService {
             params.threadId,
             params.turnId,
           ),
+          ...(inlineCumulativeUsage ? { cumulativeTokenUsage: inlineCumulativeUsage } : {}),
           fastMode: params.fastMode,
           model: params.model,
           monitorId,
@@ -3370,6 +3391,20 @@ export class SubAgentMonitorService {
       usage: usageSnapshot,
     });
     logUnpricedThreadUsageLine(line);
+    if (this.reconciledCodexInternalSubAgentVersions.size >= 4096) {
+      this.reconciledCodexInternalSubAgentVersions.clear();
+    }
+    const existingReconciled = this.reconciledCodexInternalSubAgentVersions.get(childThreadId);
+    this.reconciledCodexInternalSubAgentVersions.set(childThreadId, {
+      ...(existingReconciled?.updatedAt !== undefined
+        ? { updatedAt: existingReconciled.updatedAt }
+        : {}),
+      totalTokens: line.totalTokens,
+    });
+    if (this.liveCodexInternalSubAgentObservedAt.size >= 4096) {
+      this.liveCodexInternalSubAgentObservedAt.clear();
+    }
+    this.liveCodexInternalSubAgentObservedAt.set(childThreadId, Date.now());
     if (typeof this.context.stores.usage.upsertThreadUsageLines === "function") {
       const lives = this.liveCodexNativeSubAgentUsage.get(visibleParentId) ?? new Map();
       const previous = lives.get(monitorId);
@@ -3430,6 +3465,26 @@ export class SubAgentMonitorService {
     if (!this.context.providers.codex.listNativeSubAgentThreads) {
       return;
     }
+    const existing = this.inFlightCodexInternalReconciliations.get(parentThreadId);
+    if (existing) {
+      await existing;
+      return;
+    }
+    const run = this.runReconcileCodexInternalSubAgentsForParent(parentThreadId);
+    this.inFlightCodexInternalReconciliations.set(parentThreadId, run);
+    try {
+      await run;
+    } finally {
+      if (this.inFlightCodexInternalReconciliations.get(parentThreadId) === run) {
+        this.inFlightCodexInternalReconciliations.delete(parentThreadId);
+      }
+    }
+  }
+
+  private async runReconcileCodexInternalSubAgentsForParent(parentThreadId: string): Promise<void> {
+    if (!this.context.providers.codex.listNativeSubAgentThreads) {
+      return;
+    }
     const discovered = await this.context.providers.codex.listNativeSubAgentThreads({
       ancestorThreadId: parentThreadId,
       includeInternalSubAgents: true,
@@ -3470,6 +3525,25 @@ export class SubAgentMonitorService {
       ) {
         continue;
       }
+      // Avoid O(K^2) repeated readThreadPricingSnapshot + SQLite rewrites for
+      // already-reconciled internal sub-agents whose updatedAt has not advanced.
+      const prevVersion = this.reconciledCodexInternalSubAgentVersions.get(child.id);
+      const liveObservedAt = this.liveCodexInternalSubAgentObservedAt.get(child.id);
+      if (
+        prevVersion
+        && (
+          (child.updatedAt !== undefined
+            && prevVersion.updatedAt !== undefined
+            && child.updatedAt <= prevVersion.updatedAt)
+          || (child.updatedAt !== undefined
+            && liveObservedAt !== undefined
+            && liveObservedAt >= child.updatedAt
+            && prevVersion.totalTokens > 0)
+          || (child.updatedAt === undefined && prevVersion.totalTokens > 0)
+        )
+      ) {
+        continue;
+      }
       const snapshot = await this.context.providers.codex.readThreadPricingSnapshot?.(
         child.id,
         "full",
@@ -3506,7 +3580,16 @@ export class SubAgentMonitorService {
         usage: usageSnapshot,
       });
       logUnpricedThreadUsageLine(line);
-      linesToPersist.push(line);
+      if (this.reconciledCodexInternalSubAgentVersions.size >= 4096) {
+        this.reconciledCodexInternalSubAgentVersions.clear();
+      }
+      this.reconciledCodexInternalSubAgentVersions.set(child.id, {
+        ...(child.updatedAt !== undefined ? { updatedAt: child.updatedAt } : {}),
+        totalTokens: line.totalTokens,
+      });
+      if (!prevVersion || line.totalTokens !== prevVersion.totalTokens) {
+        linesToPersist.push(line);
+      }
     }
     if (linesToPersist.length === 0) {
       return;

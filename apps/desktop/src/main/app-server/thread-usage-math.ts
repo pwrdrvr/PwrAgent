@@ -1236,6 +1236,7 @@ export function collectThreadUsageLinesFromReplay(
 export function buildTaskMonitorUsageLine(params: {
   backend: AppServerBackendKind;
   accountKey?: string;
+  cumulativeTokenUsage?: TaskMonitorTokenUsageBreakdown;
   fastMode?: boolean;
   model?: string;
   monitorId: string;
@@ -1293,6 +1294,42 @@ export function buildTaskMonitorUsageLine(params: {
           uncachedInputTokens,
         });
 
+  const cumulativeInputTokens =
+    params.cumulativeTokenUsage?.inputTokens !== undefined
+      ? Math.max(0, params.cumulativeTokenUsage.inputTokens)
+      : undefined;
+  const cumulativeCachedInputTokens =
+    params.cumulativeTokenUsage?.cachedInputTokens !== undefined
+      ? cumulativeInputTokens !== undefined
+        ? Math.min(
+            cumulativeInputTokens,
+            Math.max(0, params.cumulativeTokenUsage.cachedInputTokens),
+          )
+        : Math.max(0, params.cumulativeTokenUsage.cachedInputTokens)
+      : undefined;
+  const cumulativeCacheWriteInputTokens =
+    params.cumulativeTokenUsage?.cacheWriteInputTokens !== undefined
+      ? Math.max(0, params.cumulativeTokenUsage.cacheWriteInputTokens)
+      : undefined;
+  const cumulativeUncachedInputTokens =
+    params.cumulativeTokenUsage?.uncachedInputTokens !== undefined
+      ? Math.max(0, params.cumulativeTokenUsage.uncachedInputTokens)
+      : cumulativeInputTokens !== undefined && cumulativeCachedInputTokens !== undefined
+        ? Math.max(0, cumulativeInputTokens - cumulativeCachedInputTokens)
+        : undefined;
+  const cumulativeOutputTokens =
+    params.cumulativeTokenUsage?.outputTokens !== undefined
+      ? Math.max(0, params.cumulativeTokenUsage.outputTokens)
+      : undefined;
+  const cumulativeReasoningOutputTokens =
+    params.cumulativeTokenUsage?.reasoningOutputTokens !== undefined
+      ? Math.max(0, params.cumulativeTokenUsage.reasoningOutputTokens)
+      : undefined;
+  const cumulativeTotalTokens =
+    params.cumulativeTokenUsage?.totalTokens !== undefined
+      ? Math.max(0, params.cumulativeTokenUsage.totalTokens)
+      : undefined;
+
   return {
     backend: params.backend,
     cacheWriteInputCostMicros: cost?.cacheWriteInputCostMicros ?? 0,
@@ -1301,6 +1338,21 @@ export function buildTaskMonitorUsageLine(params: {
     cachedInputCostMicros: cost?.cachedInputCostMicros ?? 0,
     cachedInputTokens,
     createdAt: Date.now(),
+    ...(cumulativeCacheWriteInputTokens !== undefined
+      ? { cumulativeCacheWriteInputTokens }
+      : {}),
+    ...(cumulativeCachedInputTokens !== undefined
+      ? { cumulativeCachedInputTokens }
+      : {}),
+    ...(cumulativeInputTokens !== undefined ? { cumulativeInputTokens } : {}),
+    ...(cumulativeOutputTokens !== undefined ? { cumulativeOutputTokens } : {}),
+    ...(cumulativeReasoningOutputTokens !== undefined
+      ? { cumulativeReasoningOutputTokens }
+      : {}),
+    ...(cumulativeTotalTokens !== undefined ? { cumulativeTotalTokens } : {}),
+    ...(cumulativeUncachedInputTokens !== undefined
+      ? { cumulativeUncachedInputTokens }
+      : {}),
     currency: cost?.currency ?? "USD",
     ...(params.fastMode !== undefined ? { fastMode: params.fastMode } : {}),
     inputTokens,

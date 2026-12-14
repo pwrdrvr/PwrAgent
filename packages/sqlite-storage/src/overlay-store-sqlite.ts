@@ -4600,6 +4600,71 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     return lines;
   }
 
+  /** Latest non-superseded turn cumulative high-water mark for cold restart hydration. */
+  async readThreadLatestCumulativeUsage(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+  }): Promise<{
+    turnId: string;
+    inputTokens: number;
+    cachedInputTokens: number;
+    uncachedInputTokens: number;
+    outputTokens: number;
+    reasoningOutputTokens: number;
+    totalTokens: number;
+  } | undefined> {
+    const rows = prepareSqliteRead(
+      this.stateDb.raw,
+      `SELECT turn_id,
+              cumulative_input_tokens,
+              cumulative_cached_input_tokens,
+              cumulative_uncached_input_tokens,
+              cumulative_output_tokens,
+              cumulative_reasoning_output_tokens,
+              cumulative_total_tokens
+         FROM thread_usage_lines INDEXED BY idx_thread_usage_lines_read_thread
+        WHERE backend = @backend
+          AND thread_id = @threadId
+          AND status != 'superseded'
+          AND (
+            (scope = 'turn' AND parent_thread_id IS NULL)
+            OR (scope = 'monitor' AND parent_thread_id = @threadId)
+          )
+          AND turn_id IS NOT NULL
+          AND cumulative_total_tokens IS NOT NULL
+          AND cumulative_input_tokens IS NOT NULL
+        ORDER BY created_at DESC, usage_line_id DESC
+        LIMIT 8`,
+    ).all(params) as Array<{
+      turn_id: string;
+      cumulative_input_tokens: number;
+      cumulative_cached_input_tokens: number | null;
+      cumulative_uncached_input_tokens: number | null;
+      cumulative_output_tokens: number | null;
+      cumulative_reasoning_output_tokens: number | null;
+      cumulative_total_tokens: number;
+    }>;
+    let best: (typeof rows)[number] | undefined;
+    for (const row of rows) {
+      if (!best || row.cumulative_total_tokens > best.cumulative_total_tokens) {
+        best = row;
+      }
+    }
+    if (!best) return undefined;
+    const cachedInputTokens = best.cumulative_cached_input_tokens ?? 0;
+    const inputTokens = best.cumulative_input_tokens;
+    return {
+      turnId: best.turn_id,
+      inputTokens,
+      cachedInputTokens,
+      uncachedInputTokens: best.cumulative_uncached_input_tokens
+        ?? Math.max(0, inputTokens - cachedInputTokens),
+      outputTokens: best.cumulative_output_tokens ?? 0,
+      reasoningOutputTokens: best.cumulative_reasoning_output_tokens ?? 0,
+      totalTokens: best.cumulative_total_tokens,
+    };
+  }
+
   /** Transcript anchors need only the parent turns' persisted timestamps. */
   async readThreadTurnTimings(params: {
     backend: AppServerBackendKind;
@@ -14893,7 +14958,30 @@ function mergeThreadUsageLineForUpsert(
       (line.cumulativeOutputTokens ?? 0) - (existing.cumulativeOutputTokens ?? 0);
     const deltaCumReasoning =
       (line.cumulativeReasoningOutputTokens ?? 0) - (existing.cumulativeReasoningOutputTokens ?? 0);
-    if (
+    if (deltaCumTotal <= 0 && line.totalTokens < existing.totalTokens) {
+      // Out-of-order stale snapshot (or post-reset redelivery at the same
+      // cumulative watermark): keep the monotonic durable token and cumulative
+      // totals while allowing status or metadata updates (such as completedAt).
+      effectiveLine = {
+        ...line,
+        cachedInputTokens: existing.cachedInputTokens,
+        cacheWriteInputTokens: existing.cacheWriteInputTokens,
+        cumulativeCachedInputTokens: existing.cumulativeCachedInputTokens,
+        cumulativeCacheWriteInputTokens: existing.cumulativeCacheWriteInputTokens,
+        cumulativeInputTokens: existing.cumulativeInputTokens,
+        cumulativeOutputTokens: existing.cumulativeOutputTokens,
+        cumulativeReasoningOutputTokens: existing.cumulativeReasoningOutputTokens,
+        cumulativeTotalTokens: existing.cumulativeTotalTokens,
+        cumulativeUncachedInputTokens: existing.cumulativeUncachedInputTokens,
+        inputTokens: existing.inputTokens,
+        outputTokens: existing.outputTokens,
+        pricingBasis: undefined,
+        reasoningOutputTokens: existing.reasoningOutputTokens,
+        requestPricing: undefined,
+        totalTokens: existing.totalTokens,
+        uncachedInputTokens: existing.uncachedInputTokens,
+      };
+    } else if (
       deltaCumTotal >= 0
       && deltaCumInput >= 0
       && deltaCumCached >= 0
@@ -14906,7 +14994,11 @@ function mergeThreadUsageLineForUpsert(
       // re-seed its baseline from only the latest request (lineBaselineTotal >
       // existingBaselineTotal). Preserve the durable baseline by adding only
       // the verified cumulative advance onto the persisted turn totals.
-      if (lineBaselineTotal > existingBaselineTotal) {
+      if (
+        existingBaselineTotal >= 0
+        && lineBaselineTotal >= 0
+        && lineBaselineTotal > existingBaselineTotal
+      ) {
         const inputTokens = existing.inputTokens + deltaCumInput;
         const cachedInputTokens = Math.min(
           inputTokens,
@@ -14933,29 +15025,6 @@ function mergeThreadUsageLineForUpsert(
           uncachedInputTokens,
         };
       }
-    } else if (deltaCumTotal < 0 && line.totalTokens < existing.totalTokens) {
-      // Out-of-order stale snapshot from earlier in the same turn: keep the
-      // monotonic durable token and cumulative totals while allowing status
-      // or metadata updates (such as completedAt) to land.
-      effectiveLine = {
-        ...line,
-        cachedInputTokens: existing.cachedInputTokens,
-        cacheWriteInputTokens: existing.cacheWriteInputTokens,
-        cumulativeCachedInputTokens: existing.cumulativeCachedInputTokens,
-        cumulativeCacheWriteInputTokens: existing.cumulativeCacheWriteInputTokens,
-        cumulativeInputTokens: existing.cumulativeInputTokens,
-        cumulativeOutputTokens: existing.cumulativeOutputTokens,
-        cumulativeReasoningOutputTokens: existing.cumulativeReasoningOutputTokens,
-        cumulativeTotalTokens: existing.cumulativeTotalTokens,
-        cumulativeUncachedInputTokens: existing.cumulativeUncachedInputTokens,
-        inputTokens: existing.inputTokens,
-        outputTokens: existing.outputTokens,
-        pricingBasis: undefined,
-        reasoningOutputTokens: existing.reasoningOutputTokens,
-        requestPricing: undefined,
-        totalTokens: existing.totalTokens,
-        uncachedInputTokens: existing.uncachedInputTokens,
-      };
     }
   }
 

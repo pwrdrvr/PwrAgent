@@ -976,6 +976,7 @@ export class ManagedReviewService {
     let reviewContext: AppServerReviewContext | undefined;
     let legacyTokenMiserEnabled = false;
     let codexTokenMiserEnabled = false;
+    this.inFlightReviewStarts += 1;
     try {
       if (params.backend === "codex" && !pinnedBranchReview) {
         await this.host().flushQueuedAgentChange(params.threadId, true);
@@ -1168,7 +1169,6 @@ export class ManagedReviewService {
         }), cwd);
       };
 
-      this.inFlightReviewStarts += 1;
       result = managedMode
         ? await this.startManagedReviewChild({
             agentAntigravityAccess,

@@ -607,6 +607,26 @@ export class ThreadUsageLedger {
     TaskMonitorTokenUsageBreakdown
   >();
 
+  private readonly liveThreadUsageCompactionResetPending = new Set<string>();
+
+  // Pre-reset cumulative intervals [baselineTotal, ceilingTotal] for turns
+  // that observed a mid-turn counter reset, so a reordered pre-reset snapshot
+  // cannot be misread as a giant jump against the post-reset zero baseline.
+  private readonly liveThreadUsagePreResetRanges = new Map<
+    string,
+    Array<{ baselineTotal: number; ceilingTotal: number }>
+  >();
+
+  // Durable cumulative total high-water mark loaded once per cold Codex turn
+  // after an owner restart so a stale redelivery cannot seed
+  // liveCodexThreadCumulativeUsage below what SQLite already persisted.
+  private readonly persistedCodexTurnCumulativeHighWater = new Map<
+    string,
+    { completed: boolean; cumulativeTotalTokens: number }
+  >();
+
+  private readonly hydratedCodexCumulativeThreads = new Set<string>();
+
   // Codex `total` usage is cumulative for the thread, while `last` is only the
   // latest upstream model request. Keep the preceding turn's cumulative high-
   // water mark so a snapshot first observed after a long multi-request turn
@@ -1604,19 +1624,42 @@ export class ThreadUsageLedger {
     // re-anchor the baseline so subsequent requests stay additive instead of
     // clamping to zero.
     const baselineNonZero = baseline !== undefined && !isEmptyTaskMonitorTokenUsage(baseline);
+    const existingAggregateBeforeDerive = this.liveThreadUsageAggregates.get(key)?.usage;
+    const compactionResetPending = this.liveThreadUsageCompactionResetPending.has(key);
     if (
       baseline
       && (
         !canSubtractTaskMonitorTokenUsage(records.totalUsage, baseline)
         || (
-          baselineNonZero
-          && nonEmptyLatestUsage !== undefined
+          nonEmptyLatestUsage !== undefined
           && taskMonitorTokenUsageEqual(records.totalUsage, nonEmptyLatestUsage)
+          && (
+            baselineNonZero
+            || (
+              compactionResetPending
+              && existingAggregateBeforeDerive !== undefined
+              && !isEmptyTaskMonitorTokenUsage(existingAggregateBeforeDerive)
+            )
+          )
         )
       )
     ) {
+      this.liveThreadUsageCompactionResetPending.delete(key);
       counterResetObserved = true;
       const priorAggregate = this.liveThreadUsageAggregates.get(key)?.usage;
+      const preResetBaselineTotal = baseline.totalTokens ?? 0;
+      const preResetCeilingTotal = Math.max(
+        priorCumulative?.usage.totalTokens ?? 0,
+        preResetBaselineTotal + (priorAggregate?.totalTokens ?? 0),
+      );
+      if (preResetCeilingTotal > 0) {
+        const ranges = this.liveThreadUsagePreResetRanges.get(key) ?? [];
+        ranges.push({
+          baselineTotal: preResetBaselineTotal,
+          ceilingTotal: preResetCeilingTotal,
+        });
+        this.liveThreadUsagePreResetRanges.set(key, ranges);
+      }
       if (priorAggregate && !isEmptyTaskMonitorTokenUsage(priorAggregate)) {
         this.liveThreadUsageCarriedUsage.set(key, priorAggregate);
       }
@@ -1635,6 +1678,11 @@ export class ThreadUsageLedger {
         uncachedInputTokens: 0,
       };
       this.liveThreadUsageBaselines.set(key, baseline);
+    } else if (compactionResetPending && nonEmptyLatestUsage !== undefined) {
+      // The first post-compaction request advanced monotonically without
+      // resetting the cumulative counter; consume the pending reset flag so a
+      // later stale redelivery cannot trigger a false counter reset.
+      this.liveThreadUsageCompactionResetPending.delete(key);
     }
 
     if (
@@ -1644,7 +1692,20 @@ export class ThreadUsageLedger {
       && observationSequence !== undefined
       && priorCumulative.observationSequence < observationSequence
     ) {
-      if (
+      const hydratedPriorOnly = priorCumulative.observationSequence === 0;
+      const latestImpliedBaseline = nonEmptyLatestUsage
+        ? subtractTaskMonitorTokenUsage(records.totalUsage, nonEmptyLatestUsage)
+        : undefined;
+      const hydratedHasUnobservedGap =
+        hydratedPriorOnly
+        && latestImpliedBaseline !== undefined
+        && (latestImpliedBaseline.totalTokens ?? 0) > (priorCumulative.usage.totalTokens ?? 0);
+      if (hydratedHasUnobservedGap) {
+        // After a cold restart, the hydrated turn row may be missing a late
+        // pre-compaction request that belongs to that earlier turn. Let the
+        // new turn seed from total - last so the earlier turn's protected gap
+        // remains claimable when its late snapshot arrives.
+      } else if (
         canSubtractTaskMonitorTokenUsage(
           records.totalUsage,
           priorCumulative.usage,
@@ -1732,6 +1793,15 @@ export class ThreadUsageLedger {
       ?? nonEmptyCurrentUsage
       ?? records.totalUsage;
     const priorAggregate = this.liveThreadUsageAggregates.get(key)?.usage;
+    let effectiveCumulativeUsage = records.totalUsage;
+    if (
+      !counterResetObserved
+      && priorCumulative
+      && priorCumulative.turnId === params.turnId
+      && !canSubtractTaskMonitorTokenUsage(records.totalUsage, priorCumulative.usage)
+    ) {
+      effectiveCumulativeUsage = priorCumulative.usage;
+    }
     if (
       priorAggregate
       && (turnTokenUsage.totalTokens ?? 0) < (priorAggregate.totalTokens ?? 0)
@@ -1746,7 +1816,7 @@ export class ThreadUsageLedger {
       // Attributed when we computed a per-turn delta or have this request's
       // "last" snapshot; not when we fall back to the whole cumulative total.
       attributed: Boolean(derivedTurnUsage) || Boolean(nonEmptyLatestUsage),
-      cumulativeTokenUsage: records.totalUsage,
+      cumulativeTokenUsage: effectiveCumulativeUsage,
       turnTokenUsage,
       ...(seededBaselineTokenUsage ? { seededBaselineTokenUsage } : {}),
     };
@@ -2078,7 +2148,15 @@ export class ThreadUsageLedger {
       && (!explicitTurnId || explicitTurnId === rememberedCompletedTurn.turnId)
       ? rememberedCompletedTurn
       : undefined;
-    const turnId = explicitTurnId ?? activeTurnId ?? recentlyCompletedTurn?.turnId;
+    const resumedCodexTurnId =
+      !explicitTurnId && !activeTurnId && !recentlyCompletedTurn
+        ? this.resumedCodexTurnIdForThread(event.backend, threadId)
+        : undefined;
+    const turnId =
+      explicitTurnId
+      ?? activeTurnId
+      ?? recentlyCompletedTurn?.turnId
+      ?? resumedCodexTurnId;
     await work.precedingDerivation;
     let derivedUsage: DerivedLiveThreadTokenUsage | undefined;
     let contextDrop: ObservedContextWindowDrop | undefined;
@@ -2110,10 +2188,11 @@ export class ThreadUsageLedger {
       }
 
       const tokenUsage = notification.params.tokenUsage;
-      const usageCeiling = event.backend === "codex" && turnId
-        ? this.liveCodexThreadUsageCeilings.get(
-            [event.backend, threadId, turnId, "live-token-usage"].join(":"),
-          )
+      const turnUsageKey = event.backend === "codex" && turnId
+        ? [event.backend, threadId, turnId, "live-token-usage"].join(":")
+        : undefined;
+      const usageCeiling = turnUsageKey
+        ? this.liveCodexThreadUsageCeilings.get(turnUsageKey)
         : undefined;
       const usageRecords = readTaskMonitorTokenUsageRecords(tokenUsage);
       const cumulativeUsage = usageRecords?.totalUsage;
@@ -2126,6 +2205,299 @@ export class ThreadUsageLedger {
         // own a thread snapshot that already includes a subsequent turn.
         // Reject before advancing pricing, request, and replay cursors.
         return;
+      }
+      if (
+        event.backend === "codex"
+        && cumulativeUsage
+      ) {
+        const cumulativeKey = [event.backend, threadId].join(":");
+        if (!this.hydratedCodexCumulativeThreads.has(cumulativeKey)) {
+          if (this.hydratedCodexCumulativeThreads.size >= 4096) {
+            this.hydratedCodexCumulativeThreads.clear();
+          }
+          this.hydratedCodexCumulativeThreads.add(cumulativeKey);
+          if (
+            !this.liveCodexThreadCumulativeUsage.has(cumulativeKey)
+            && typeof this.context.stores.usage.readThreadLatestCumulativeUsage === "function"
+          ) {
+            try {
+              const latest = await this.context.stores.usage.readThreadLatestCumulativeUsage({
+                backend: event.backend,
+                threadId,
+              });
+              if (latest) {
+                this.liveCodexThreadCumulativeUsage.set(cumulativeKey, {
+                  observationSequence: 0,
+                  turnId: latest.turnId,
+                  usage: {
+                    cachedInputTokens: latest.cachedInputTokens,
+                    inputTokens: latest.inputTokens,
+                    outputTokens: latest.outputTokens,
+                    reasoningOutputTokens: latest.reasoningOutputTokens,
+                    totalTokens: latest.totalTokens,
+                    uncachedInputTokens: latest.uncachedInputTokens,
+                  },
+                });
+              }
+            } catch {
+              // Fail open if store lookup is unavailable.
+            }
+          }
+        }
+      }
+      if (
+        turnUsageKey
+        && turnId
+        && cumulativeUsage
+        && !this.liveThreadUsageBaselines.has(turnUsageKey)
+      ) {
+        let persistedMeta = this.persistedCodexTurnCumulativeHighWater.get(turnUsageKey);
+        let hydratedPersistedLine: ThreadUsageLineRecord | undefined;
+        if (
+          persistedMeta === undefined
+          && typeof this.context.stores.usage.readThreadTurnUsageLines === "function"
+        ) {
+          try {
+            const persistedRows = await this.context.stores.usage.readThreadTurnUsageLines({
+              backend: event.backend,
+              threadId,
+              turnIds: [turnId],
+            });
+            let maxCumulative = 0;
+            let completed = false;
+            for (const row of persistedRows) {
+              if (
+                row.threadId === threadId
+                && row.parentThreadId === undefined
+                && row.scope === "turn"
+                && row.turnId === turnId
+                && row.cumulativeTotalTokens !== undefined
+                && row.cumulativeTotalTokens > maxCumulative
+              ) {
+                maxCumulative = row.cumulativeTotalTokens;
+                completed = row.completedAt !== undefined;
+                hydratedPersistedLine = row;
+              }
+            }
+            persistedMeta = { completed, cumulativeTotalTokens: maxCumulative };
+            if (this.persistedCodexTurnCumulativeHighWater.size >= 4096) {
+              this.persistedCodexTurnCumulativeHighWater.clear();
+            }
+            this.persistedCodexTurnCumulativeHighWater.set(turnUsageKey, persistedMeta);
+          } catch {
+            persistedMeta = undefined;
+          }
+        }
+        const persistedCumulative = persistedMeta?.cumulativeTotalTokens;
+        const cumulativeKey = [event.backend, threadId].join(":");
+        const threadHighWater = this.liveCodexThreadCumulativeUsage.get(cumulativeKey);
+        const incomingTotalForGuard = cumulativeUsage.totalTokens ?? 0;
+        const incomingLastForGuard =
+          usageRecords?.latestUsage && !isEmptyTaskMonitorTokenUsage(usageRecords.latestUsage)
+            ? usageRecords.latestUsage.totalTokens ?? 0
+            : undefined;
+        const contiguousGapTailBelowSuccessor =
+          persistedCumulative !== undefined
+          && threadHighWater !== undefined
+          && incomingLastForGuard !== undefined
+          && incomingTotalForGuard > persistedCumulative
+          && incomingTotalForGuard < (threadHighWater.usage.totalTokens ?? 0)
+          && incomingTotalForGuard - incomingLastForGuard === persistedCumulative;
+        if (
+          threadHighWater
+          && threadHighWater.turnId !== turnId
+          && persistedCumulative !== undefined
+          && persistedCumulative > 0
+          && (
+            (
+              persistedMeta?.completed === true
+              && threadHighWater.observationSequence > 0
+              && !contiguousGapTailBelowSuccessor
+            )
+            || (
+              persistedCumulative <= (threadHighWater.usage.totalTokens ?? 0)
+              && incomingTotalForGuard <= persistedCumulative
+            )
+          )
+        ) {
+          // A post-restart stale redelivery for an already-completed or
+          // already-superseded prior turn must not overwrite the thread's
+          // newer cumulative high-water mark or over-charge turns.
+          return;
+        }
+        if (
+          hydratedPersistedLine
+          && hydratedPersistedLine.totalTokens > 0
+          && hydratedPersistedLine.cumulativeTotalTokens !== undefined
+          && hydratedPersistedLine.cumulativeInputTokens !== undefined
+        ) {
+          const persistedTurn: TaskMonitorTokenUsageBreakdown = {
+            cachedInputTokens: hydratedPersistedLine.cachedInputTokens,
+            inputTokens: hydratedPersistedLine.inputTokens,
+            outputTokens: hydratedPersistedLine.outputTokens,
+            reasoningOutputTokens: hydratedPersistedLine.reasoningOutputTokens,
+            totalTokens: hydratedPersistedLine.totalTokens,
+            uncachedInputTokens: hydratedPersistedLine.uncachedInputTokens,
+          };
+          const persistedCum: TaskMonitorTokenUsageBreakdown = {
+            cachedInputTokens: hydratedPersistedLine.cumulativeCachedInputTokens ?? 0,
+            inputTokens: hydratedPersistedLine.cumulativeInputTokens,
+            outputTokens: hydratedPersistedLine.cumulativeOutputTokens ?? 0,
+            reasoningOutputTokens: hydratedPersistedLine.cumulativeReasoningOutputTokens ?? 0,
+            totalTokens: hydratedPersistedLine.cumulativeTotalTokens,
+            uncachedInputTokens: hydratedPersistedLine.cumulativeUncachedInputTokens
+              ?? Math.max(
+                0,
+                hydratedPersistedLine.cumulativeInputTokens
+                  - (hydratedPersistedLine.cumulativeCachedInputTokens ?? 0),
+              ),
+          };
+          const persistedBaseline = canSubtractTaskMonitorTokenUsage(persistedCum, persistedTurn)
+            ? subtractTaskMonitorTokenUsage(persistedCum, persistedTurn)
+            : undefined;
+          const existingCumulative = this.liveCodexThreadCumulativeUsage.get(cumulativeKey);
+          if (
+            !existingCumulative
+            || canSubtractTaskMonitorTokenUsage(persistedCum, existingCumulative.usage)
+            || (
+              !persistedBaseline
+              && (cumulativeUsage.totalTokens ?? 0) > hydratedPersistedLine.cumulativeTotalTokens
+            )
+          ) {
+            this.liveCodexThreadCumulativeUsage.set(cumulativeKey, {
+              observationSequence: 0,
+              turnId,
+              usage: persistedCum,
+            });
+          }
+          this.liveThreadUsageAggregates.set(turnUsageKey, { usage: persistedTurn });
+          if (persistedBaseline) {
+            this.liveThreadUsageBaselines.set(turnUsageKey, persistedBaseline);
+          } else {
+            const persistedCarried = subtractTaskMonitorTokenUsage(persistedTurn, persistedCum);
+            if (persistedCarried) {
+              this.liveThreadUsageCarriedUsage.set(turnUsageKey, persistedCarried);
+            }
+            if (persistedCarried && (persistedCarried.totalTokens ?? 0) > 0) {
+              const ranges = this.liveThreadUsagePreResetRanges.get(turnUsageKey) ?? [];
+              ranges.push({
+                baselineTotal: 0,
+                ceilingTotal: persistedCarried.totalTokens ?? 0,
+              });
+              if (
+                existingCumulative
+                && (existingCumulative.usage.totalTokens ?? 0) >= (persistedCum.totalTokens ?? 0)
+              ) {
+                const preResetBase = existingCumulative.usage.totalTokens ?? 0;
+                ranges.push({
+                  baselineTotal: preResetBase,
+                  ceilingTotal: preResetBase + (persistedCarried.totalTokens ?? 0),
+                });
+                this.liveCodexThreadCumulativeUsage.set(cumulativeKey, {
+                  observationSequence: 0,
+                  turnId,
+                  usage: persistedCum,
+                });
+              }
+              this.liveThreadUsagePreResetRanges.set(turnUsageKey, ranges);
+            }
+            this.liveThreadUsageBaselines.set(turnUsageKey, {
+              cachedInputTokens: 0,
+              inputTokens: 0,
+              outputTokens: 0,
+              reasoningOutputTokens: 0,
+              totalTokens: 0,
+              uncachedInputTokens: 0,
+            });
+          }
+        }
+        if (
+          persistedMeta?.completed === true
+          && persistedCumulative !== undefined
+          && (cumulativeUsage.totalTokens ?? 0) > persistedCumulative
+        ) {
+          // This turn advanced past its shutdown-completed watermark, so it is
+          // actively running in the resumed session.
+          persistedMeta = {
+            completed: false,
+            cumulativeTotalTokens: persistedMeta.cumulativeTotalTokens,
+          };
+          this.persistedCodexTurnCumulativeHighWater.set(turnUsageKey, persistedMeta);
+        }
+        const hydratedBaselineTotal =
+          this.liveThreadUsageBaselines.get(turnUsageKey)?.totalTokens ?? 0;
+        if (
+          !this.liveThreadUsageCompactionResetPending.has(turnUsageKey)
+          && persistedCumulative !== undefined
+          && persistedCumulative > 0
+          && (
+            (
+              (cumulativeUsage.totalTokens ?? 0) >= hydratedBaselineTotal
+              && (cumulativeUsage.totalTokens ?? 0) < persistedCumulative
+            )
+            || (
+              persistedMeta?.completed === true
+              && (cumulativeUsage.totalTokens ?? 0) === persistedCumulative
+            )
+          )
+        ) {
+          // A post-restart stale redelivery of an earlier snapshot within this
+          // turn's pre-reset range (or an exact duplicate of an already-
+          // completed persisted turn) must not regress or overwrite live state.
+          return;
+        }
+      }
+      if (
+        turnUsageKey
+        && cumulativeUsage
+        && usageRecords?.latestUsage
+        && !isEmptyTaskMonitorTokenUsage(usageRecords.latestUsage)
+      ) {
+        const preResetRanges = this.liveThreadUsagePreResetRanges.get(turnUsageKey);
+        if (preResetRanges && preResetRanges.length > 0) {
+          const priorCum = this.liveCodexThreadCumulativeUsage.get(
+            [event.backend, threadId].join(":"),
+          )?.usage;
+          const incomingTotal = cumulativeUsage.totalTokens ?? 0;
+          const incomingBase = incomingTotal - (usageRecords.latestUsage.totalTokens ?? 0);
+          const incomingBaseBreakdown = canSubtractTaskMonitorTokenUsage(
+            cumulativeUsage,
+            usageRecords.latestUsage,
+          )
+            ? subtractTaskMonitorTokenUsage(cumulativeUsage, usageRecords.latestUsage)
+            : undefined;
+          const isCompactionResetToZero =
+            incomingBase === 0
+            && this.liveThreadUsageCompactionResetPending.has(turnUsageKey);
+          const contiguousPostResetAdvance =
+            priorCum !== undefined
+            && incomingBaseBreakdown !== undefined
+            && (incomingBaseBreakdown.inputTokens ?? 0) === (priorCum.inputTokens ?? 0)
+            && (incomingBaseBreakdown.cachedInputTokens ?? 0) === (priorCum.cachedInputTokens ?? 0)
+            && (incomingBaseBreakdown.outputTokens ?? 0) === (priorCum.outputTokens ?? 0)
+            && (incomingBaseBreakdown.reasoningOutputTokens ?? 0)
+              === (priorCum.reasoningOutputTokens ?? 0)
+            && (incomingBaseBreakdown.totalTokens ?? 0) === (priorCum.totalTokens ?? 0);
+          const nonMonotonicOverPostResetCum =
+            this.liveThreadUsageCarriedUsage.has(turnUsageKey)
+            && priorCum !== undefined
+            && incomingTotal > (priorCum.totalTokens ?? 0)
+            && !canSubtractTaskMonitorTokenUsage(cumulativeUsage, priorCum);
+          if (
+            !isCompactionResetToZero
+            && !contiguousPostResetAdvance
+            && (
+              nonMonotonicOverPostResetCum
+              || preResetRanges.some(
+                (range) =>
+                  incomingBase >= range.baselineTotal
+                  && incomingTotal <= range.ceilingTotal,
+              )
+            )
+          ) {
+            return;
+          }
+        }
       }
       derivedUsage = this.deriveLiveThreadTokenUsage({
         appendLatestUsage: Boolean(recentlyCompletedTurn),
@@ -2380,7 +2752,12 @@ export class ThreadUsageLedger {
    * its later writes.
    */
   flushLiveThreadUsageLines(
-    options: { deferPricingFor?: { backend: AppServerBackendKind; threadId: string }; durabilityOnly?: boolean } = {},
+    options: {
+      deferPricingFor?: { backend: AppServerBackendKind; threadId: string };
+      durabilityOnly?: boolean;
+      filterThread?: { backend: AppServerBackendKind; threadId: string };
+      force?: boolean;
+    } = {},
   ): Promise<DeferredThreadPricing | undefined> {
     const flushed = this.liveThreadUsageFlushChain.then(() =>
       this.writePendingLiveThreadUsageLines(options),
@@ -2415,7 +2792,11 @@ export class ThreadUsageLedger {
   }
 
   private async writePendingLiveThreadUsageLines(
-    options: { deferPricingFor?: { backend: AppServerBackendKind; threadId: string } } = {},
+    options: {
+      deferPricingFor?: { backend: AppServerBackendKind; threadId: string };
+      filterThread?: { backend: AppServerBackendKind; threadId: string };
+      force?: boolean;
+    } = {},
   ): Promise<LiveThreadUsageBatch | undefined> {
     if (this.pendingLiveThreadUsageTimer) {
       clearTimeout(this.pendingLiveThreadUsageTimer);
@@ -2428,8 +2809,40 @@ export class ThreadUsageLedger {
       return undefined;
     }
 
-    const pending = [...this.pendingLiveThreadUsageLines.values()];
-    this.pendingLiveThreadUsageLines.clear();
+    const deferEarlyReviewCandidates =
+      !options.force && this.managedReviewService.hasPendingReviewStart?.() === true;
+    const pending: PendingLiveThreadUsageLine[] = [];
+    for (const [usageLineId, entry] of this.pendingLiveThreadUsageLines) {
+      if (
+        options.filterThread
+        && (
+          entry.backend !== options.filterThread.backend
+          || (
+            entry.line.threadId !== options.filterThread.threadId
+            && entry.line.parentThreadId !== options.filterThread.threadId
+          )
+        )
+      ) {
+        continue;
+      }
+      if (
+        deferEarlyReviewCandidates
+        && this.subAgentMonitorService.hasBufferedEarlyReviewUsage?.(
+          entry.backend,
+          entry.line.threadId,
+        ) === true
+      ) {
+        continue;
+      }
+      pending.push(entry);
+      this.pendingLiveThreadUsageLines.delete(usageLineId);
+    }
+    if (this.pendingLiveThreadUsageLines.size > 0) {
+      this.scheduleLiveThreadUsageFlush();
+    }
+    if (pending.length === 0) {
+      return undefined;
+    }
     try {
       const acpCompletions = pending.flatMap(({ acpCompletion }) => acpCompletion ? [acpCompletion] : []);
       const limitObservationEntries = pending.flatMap((entry) =>
@@ -4256,6 +4669,30 @@ export class ThreadUsageLedger {
     return undefined;
   }
 
+  private resumedCodexTurnIdForThread(
+    backend: AppServerBackendKind,
+    threadId: string,
+  ): string | undefined {
+    if (backend !== "codex") {
+      return undefined;
+    }
+    const threadKey = [backend, threadId].join(":");
+    if (this.recentlyCompletedThreadUsageTurns.has(threadKey)) {
+      return undefined;
+    }
+    const candidate = this.liveCodexThreadCumulativeUsage.get(threadKey)?.turnId;
+    if (
+      !candidate
+      || candidate.startsWith("pending:")
+      || this.liveCodexThreadUsageCeilings.has(
+        [backend, threadId, candidate, "live-token-usage"].join(":"),
+      )
+    ) {
+      return undefined;
+    }
+    return candidate;
+  }
+
   private async stopTokenMiserReplayTrackingAtCompaction(
     event: AgentEvent,
     observedAt: number,
@@ -4346,7 +4783,28 @@ export class ThreadUsageLedger {
         }
       }
       if (hasPendingThreadUsage) {
-        await this.flushLiveThreadUsageLines();
+        await this.flushLiveThreadUsageLines({
+          filterThread: {
+            backend: event.backend,
+            threadId: boundary.threadId,
+          },
+        });
+      }
+      const activeTurnId =
+        boundary.turnId
+        ?? this.findActiveTurnIdForThread(event.backend, boundary.threadId)
+        ?? (() => {
+          const resumed = this.resumedCodexTurnIdForThread(event.backend, boundary.threadId);
+          if (!resumed) return undefined;
+          const resumedKey = [event.backend, boundary.threadId, resumed, "live-token-usage"].join(":");
+          return this.persistedCodexTurnCumulativeHighWater.get(resumedKey)?.completed === true
+            ? undefined
+            : resumed;
+        })();
+      if (activeTurnId && !activeTurnId.startsWith("pending:")) {
+        this.liveThreadUsageCompactionResetPending.add(
+          [event.backend, boundary.threadId, activeTurnId, "live-token-usage"].join(":"),
+        );
       }
     }
     const observedAt = await this.recordThreadCompaction(event);
@@ -4829,12 +5287,6 @@ export class ThreadUsageLedger {
     metadata: readonly TokenMiserObjectMetadata[],
     options: TokenMiserLedgerWriteOptions,
   ): Promise<Array<{ backend: AppServerBackendKind; threadId: string }>> {
-    // Finalized helper usage joins the same one-second bulk-write window as
-    // parent usage. Drain that window before terminal reconciliation so the
-    // stable helper line is found instead of inserted a second time.
-    // A historical read can arrive mid-turn. Leave that window alone and
-    // let the live owner settle its own gates at the terminal boundary.
-    if (!options.historical) await this.flushLiveThreadUsageLines();
     const byThread = new Map<string, { backend: AppServerBackendKind; threadId: string; entries: TokenMiserObjectMetadata[] }>();
     for (const entry of metadata) {
       if (entry.captureBackend) continue;
@@ -4846,6 +5298,15 @@ export class ThreadUsageLedger {
       group.entries.push(entry);
       byThread.set(key, group);
     }
+    if (byThread.size === 0) {
+      return [];
+    }
+    // Finalized helper usage joins the same one-second bulk-write window as
+    // parent usage. Drain that window before terminal reconciliation so the
+    // stable helper line is found instead of inserted a second time.
+    // A historical read can arrive mid-turn. Leave that window alone and
+    // let the live owner settle its own gates at the terminal boundary.
+    if (!options.historical) await this.flushLiveThreadUsageLines();
 
     const pricingChanged: Array<{ backend: AppServerBackendKind; threadId: string }> = [];
     for (const { backend, threadId, entries } of byThread.values()) {
@@ -5035,6 +5496,8 @@ export class ThreadUsageLedger {
         ].join(":");
         this.liveThreadUsageAggregates.delete(completedTurnUsageKey);
         this.liveThreadUsageCarriedUsage.delete(completedTurnUsageKey);
+        this.liveThreadUsageCompactionResetPending.delete(completedTurnUsageKey);
+        this.liveThreadUsagePreResetRanges.delete(completedTurnUsageKey);
         this.liveThreadRequestUsage.delete(completedTurnUsageKey);
       }
       this.recentlyCompletedThreadUsageTurns.delete(key);
@@ -5051,6 +5514,9 @@ export class ThreadUsageLedger {
     if (!turnId) {
       return;
     }
+    this.liveThreadUsageCompactionResetPending.delete(
+      [event.backend, event.notification.params.threadId, turnId, "live-token-usage"].join(":"),
+    );
     const turn = readRecord(event.notification.params.turn);
     const completedAt = completedAtFromTerminalNotification(event.notification);
     const startedAt = normalizeNotificationTimestamp(

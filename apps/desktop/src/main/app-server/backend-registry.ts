@@ -20673,7 +20673,7 @@ export class DesktopBackendRegistry {
     await liveThreadUsageEmitBarrier;
     await this.threadUsageLedger.drainTokenMiserLedgerWork();
     this.subAgentMonitorService.clearCompletedTaskMonitors();
-    await this.threadUsageLedger.flushLiveThreadUsageLines();
+    await this.threadUsageLedger.flushLiveThreadUsageLines({ force: true });
     await this.subAgentMonitorService.persistLiveCodexNativeSubAgentUsage();
     await this.subAgentMonitorService.persistLiveTaskMonitorUsage?.();
     await this.usageTurnStartupRepair;
