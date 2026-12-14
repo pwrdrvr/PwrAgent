@@ -604,6 +604,7 @@ import { getDesktopNavigationQueryPool } from "../app-server/navigation-query-po
 import {
   awaitStartupProviderCoverage,
   getNavigationDirectorySetAnnouncer,
+  isArchivePlanningQuery,
   loadLocalNavigationQueryIndex,
   loadSidebarNavigationQueryIndex,
   isSidebarDisplayQuery,
@@ -9535,12 +9536,13 @@ function localBackendOperations(
             pullRequests: navigationPullRequestProjection({ kind: request.query.kind, signal, backgroundValidation: sidebar, backend: request.backend,
         explicitSettledDemand: isExplicitSettledPrRequest(request) }),
             loadIndex: async () => {
-              await awaitStartupProviderCoverage({ query: request.query, readReason: request.readReason, deadlineAt, signal });
+              await awaitStartupProviderCoverage({ query: request.query, consumer: request.consumer, readReason: request.readReason, deadlineAt, signal });
               const load = sidebar ? loadSidebarNavigationQueryIndex : loadLocalNavigationQueryIndex;
+              const archivePlanning = request.query.kind === "group-members" || isArchivePlanningQuery(request);
               return load({ backend: request.backend,
                 ...(sidebar ? { federated: true } : {}),
-                useSavedStartupInventory: request.query.kind === "group-members",
-                reuseSettledLive: request.query.kind === "group-members",
+                useSavedStartupInventory: archivePlanning,
+                reuseSettledLive: archivePlanning,
                 callerReason: "federation-navigation-query", archiveDisplay: true, includeStacks: navigationQueryShowsStacks(request.query, request.consumer), signal });
             },
             request, scopeKey,

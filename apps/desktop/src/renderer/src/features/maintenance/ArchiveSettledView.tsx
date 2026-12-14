@@ -241,6 +241,8 @@ export function useArchiveSettledView(props: {
     const totals = selectedTotals(projects, selected);
     const one = compact && scope.project ? projects[0] : undefined;
     const refind = (age: ArchiveSettledAgeOptionId) => controller.find({ ...scope, option: ARCHIVE_SETTLED_AGE_OPTIONS.find((option) => option.id === age)! });
+    const retry = () => controller.find(scope);
+    const hasError = projects.some((project) => Boolean(project.error));
     const archiveLabel = totals.threads ? `Archive ${plural(totals.threads, "thread")}` : "Archive";
     return {
       title: "Archive settled threads",
@@ -272,6 +274,7 @@ export function useArchiveSettledView(props: {
           </span>
           <span className="thread-maintenance__actions">
             {compact ? null : button("Back", controller.reset)}
+            {hasError ? button("Try again", retry) : null}
             {button(compact ? "Cancel" : "Close", props.onClose)}
             {button(archiveLabel, controller.start, { primary: true, disabled: totals.threads === 0 })}
           </span>

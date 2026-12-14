@@ -17,7 +17,7 @@ import { navigationQueryPageBudgetBytes } from "@pwragent/shared/navigation-remo
 import { isExplicitSettledPrRequest, navigationQueryKey } from "@pwragent/owner-core/navigation-query-projection";
 import { getMainLogger } from "../log";
 import { NavigationQueryError } from "./navigation-query-store";
-import { navigationQueryShowsStacks } from "./navigation-query-stack-demand";
+import { isArchivePlanningQuery, navigationQueryShowsStacks } from "./navigation-query-stack-demand";
 
 const MAX_QUERIES = 8;
 const LOCAL_RESERVED_QUERIES = 2;
@@ -152,7 +152,7 @@ export class NavigationQueryPool {
         admission === "outbound-demand",
         isExplicitSettledPrRequest(params.request),
         navigationQueryShowsStacks(params.request.query, params.request.consumer),
-        params.request.query.kind === "group-members" && params.request.readReason === "pins",
+        isArchivePlanningQuery(params.request),
         navigationQueryKey(params.request)]),
       operationKey: JSON.stringify([params.request.cursor ?? null, params.request.anchor ?? null,
         params.request.completeBaselineRevision ?? null, params.request.retainedRange ?? null, params.request.pageSize ?? 100]),
