@@ -198,6 +198,11 @@ type TranscriptListProps = {
    * thread. Without it the local backend's name is used.
    */
   loadingSourceLabel?: string;
+  /**
+   * The thread being loaded. A different thread restarts the cold-open
+   * clock, so it never inherits another thread's elapsed time or stall.
+   */
+  loadingKey?: string;
   /** Re-reads the transcript when a cold open has stalled. */
   onRetryLoad?: () => void | Promise<void>;
   loadingMore: boolean;
@@ -2051,6 +2056,7 @@ export function TranscriptList(props: TranscriptListProps) {
     return (
       <TranscriptPlaceholderFrame>
         <TranscriptLoadingState
+          key={props.loadingKey}
           source={props.loadingSourceLabel
             ?? (props.parentThreadBackend ? localTranscriptSourceLabel(props.parentThreadBackend) : undefined)}
           onRetry={props.onRetryLoad}

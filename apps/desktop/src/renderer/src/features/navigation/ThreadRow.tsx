@@ -475,7 +475,11 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
       onPointerDown={
         onPointerDownThreadProp || onPrefetchTranscript
           ? (event) => {
-              if (onPrefetchTranscript && event.button === 0) {
+              // Pressing the row's own controls (pin, chips, actions) does not
+              // open the thread, so it reads nothing; the open button does.
+              const control = (event.target as HTMLElement).closest("button, [role='button'], a");
+              if (onPrefetchTranscript && event.button === 0
+                && (!control || control.classList.contains("thread-row__open"))) {
                 cancelTranscriptPrefetch();
                 onPrefetchTranscript(props.thread);
               }

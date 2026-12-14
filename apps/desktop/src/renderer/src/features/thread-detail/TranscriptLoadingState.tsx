@@ -114,7 +114,11 @@ export function TranscriptLoadingState(props: {
               const restartedNow = performance.now();
               setStartedAt(restartedNow - TRANSCRIPT_LOADING_GRACE_MS);
               setNow(restartedNow);
-              void retry();
+              // A failed read reports itself through the transcript's error
+              // state; this only keeps a rejection from going unhandled.
+              void Promise.resolve(retry()).catch((error: unknown) => {
+                console.warn("Retrying the transcript read failed.", error);
+              });
             }}
           >
             Retry

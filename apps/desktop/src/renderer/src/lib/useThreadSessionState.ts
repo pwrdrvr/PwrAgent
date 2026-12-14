@@ -8965,9 +8965,13 @@ export function useThreadSessionState(params: {
     }
   }, [loadLatest, thread]);
 
-  const prefetchInFlightRef = useRef(false);
+  const prefetchInFlightRef = useRef<string | undefined>(undefined);
   const prefetch = useCallback((target: NavigationThreadSummary): void => {
-    if (suspended || prefetchInFlightRef.current) return;
+    if (suspended) return;
+    // One read-ahead at a time. Once the operator opens the thread being read
+    // ahead, that read is the open thread's own, so others may start.
+    const inFlight = prefetchInFlightRef.current;
+    if (inFlight !== undefined && inFlight !== selectedThreadKeyRef.current) return;
     const targetKey = threadSummaryIdentityKey(target);
     // Anything already cached or loading, and the open thread, has its own
     // reads; a read-ahead only ever starts a thread's first one.
@@ -8975,10 +8979,14 @@ export function useThreadSessionState(params: {
     if (hydrationsRef.current.get(targetKey)?.phase === "loading") return;
     const peerStatus = target.federation?.peerStatus;
     if (peerStatus !== undefined && peerStatus !== "connected") return;
+    // The transcript is held from here on, so live items must land in it the
+    // way they do for an opened one; dropping them would leave a running
+    // thread's read-ahead stale when it is opened mid-turn.
+    openedTranscriptsRef.current.add(targetKey);
     updateSession(targetKey, (current) => ({ ...current, prefetched: true, lastTouchedAt: Date.now() }));
-    prefetchInFlightRef.current = true;
+    prefetchInFlightRef.current = targetKey;
     void loadLatest(target).finally(() => {
-      prefetchInFlightRef.current = false;
+      if (prefetchInFlightRef.current === targetKey) prefetchInFlightRef.current = undefined;
     });
   }, [loadLatest, sessionCache, suspended, updateSession]);
 

@@ -1,6 +1,7 @@
 import { act, renderHook } from "@testing-library/react";
 import fc from "fast-check";
 import { expect, it } from "vitest";
+import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { AppServerReadThreadResponse } from "@pwragent/shared/contracts/normalized-app-server";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import type { DesktopApi } from "../desktop-api";
@@ -37,15 +38,16 @@ function readResponse(threadId: string): AppServerReadThreadResponse {
 function heldReads(selectedId: string) {
   const reads: string[] = [];
   const pending: Array<() => void> = [];
+  let emit: (event: AgentEvent) => void = () => { throw new Error("missing subscription"); };
   const desktopApi: DesktopApi = {
-    onAgentEvent: () => () => undefined,
+    onAgentEvent: (listener) => { emit = listener; return () => undefined; },
     readThread: ({ threadId }) => {
       reads.push(threadId);
       if (threadId === selectedId) return Promise.resolve(readResponse(threadId));
       return new Promise((resolve) => { pending.push(() => resolve(readResponse(threadId))); });
     },
   };
-  return { desktopApi, reads, pending };
+  return { desktopApi, reads, pending, emit: (event: AgentEvent) => emit(event) };
 }
 
 const SELECTED = "selected";
@@ -102,6 +104,33 @@ it("opens a read-ahead thread with its transcript already in place", async () =>
     view.rerender({ selected: thread("a") });
     expect(view.result.current.loading).toBe(false);
     expect(view.result.current.entries.map(({ id }) => id)).toEqual(["answer-a"]);
+  } finally {
+    view.unmount();
+  }
+});
+
+it("keeps a read-ahead transcript live, so a thread opened mid-turn shows what it said since", async () => {
+  const { desktopApi, pending, emit } = heldReads(SELECTED);
+  const view = renderHook(
+    ({ selected }) => useThreadSessionState({ desktopApi, thread: selected }),
+    { initialProps: { selected: thread(SELECTED) } },
+  );
+  try {
+    await act(async () => {});
+    act(() => view.result.current.prefetch(thread("a")));
+    await act(async () => { pending.shift()?.(); });
+    // A turn runs after the read-ahead and before the click.
+    act(() => {
+      emit({ backend: "claude", notification: { method: "turn/started", params: {
+        threadId: "a", turn: { id: "turn-a", status: "in_progress" },
+      } } });
+      emit({ backend: "claude", notification: { method: "item/completed", params: {
+        threadId: "a", turnId: "turn-a", item: { id: "live-a", type: "agentMessage", phase: "final_answer", text: "Said since" },
+      } } });
+    });
+    view.rerender({ selected: thread("a") });
+    await act(async () => {});
+    expect(view.result.current.entries.map(({ id }) => id)).toContain("live-a");
   } finally {
     view.unmount();
   }

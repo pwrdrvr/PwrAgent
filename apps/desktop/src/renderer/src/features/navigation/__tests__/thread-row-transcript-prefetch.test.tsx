@@ -64,6 +64,18 @@ describe("ThreadRow transcript read-ahead", () => {
     expect(onPrefetchTranscript).toHaveBeenCalledOnce();
   });
 
+  it("reads on a press of the open button but not of the row's other controls", () => {
+    const { container, onPrefetchTranscript } = renderRow();
+    const open = container.querySelector<HTMLElement>(".thread-row__open")!;
+    const others = [...container.querySelectorAll<HTMLElement>("button, [role='button'], a")]
+      .filter((control) => !control.classList.contains("thread-row__open"));
+    expect(others.length).toBeGreaterThan(0);
+    for (const control of others) fireEvent.pointerDown(control, { button: 0 });
+    expect(onPrefetchTranscript).not.toHaveBeenCalled();
+    fireEvent.pointerDown(open, { button: 0 });
+    expect(onPrefetchTranscript).toHaveBeenCalledExactlyOnceWith(thread);
+  });
+
   it("does not read on a secondary-button pointerdown", () => {
     const { row, onPrefetchTranscript } = renderRow();
     fireEvent.pointerDown(row, { button: 2 });

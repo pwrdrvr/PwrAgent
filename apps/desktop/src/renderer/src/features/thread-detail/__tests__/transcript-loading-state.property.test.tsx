@@ -113,4 +113,24 @@ describe("TranscriptList cold open", () => {
     advance(TRANSCRIPT_LOADING_GRACE_MS);
     expect(screen.getByRole("status")).toHaveTextContent("Loading from Codex");
   });
+
+  it("starts a fresh clock when another still-loading thread is opened", () => {
+    const view = renderLoading({ loadingSourceLabel: "M2 Max" });
+    view.rerender(
+      <TranscriptList entries={[]} parentThreadBackend="codex" loading loadingMore={false}
+        onLoadOlder={async () => undefined} loadingKey="thread-a" loadingSourceLabel="M2 Max" onRetryLoad={vi.fn()} />,
+    );
+    advance(TRANSCRIPT_LOADING_STALL_MS);
+    expect(screen.getByRole("status")).toHaveTextContent("M2 Max hasn’t answered");
+
+    view.rerender(
+      <TranscriptList entries={[]} parentThreadBackend="codex" loading loadingMore={false}
+        onLoadOlder={async () => undefined} loadingKey="thread-b" loadingSourceLabel="Studio" onRetryLoad={vi.fn()} />,
+    );
+    // Thread B has been loading for no time at all: nothing yet, then its own source.
+    expect(screen.queryByRole("status")).toBeNull();
+    advance(TRANSCRIPT_LOADING_GRACE_MS);
+    expect(screen.getByRole("status")).toHaveTextContent("Loading from Studio");
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  });
 });
