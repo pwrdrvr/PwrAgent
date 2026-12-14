@@ -9581,7 +9581,8 @@ function localBackendOperations(
           detailResource: request.collection?.name === "stackLayers" ? "stackLayers" : undefined,
           identity: JSON.stringify([request.ref.backend, request.ref.threadId]),
           operation: JSON.stringify([request.knownRevision ?? null, request.probeWorkingStates === true,
-            request.includeWorkspaceConfiguration === true, request.collection ?? null, request.lookup ?? null, inlineEnvironmentActionRuns]), deadlineAt: rpcOptions?.deadlineAt,
+            request.includeWorkspaceConfiguration === true, request.workspaceDirectoryScope ?? "all",
+            request.collection ?? null, request.lookup ?? null, inlineEnvironmentActionRuns]), deadlineAt: rpcOptions?.deadlineAt,
           load: ({ signal }) => getDesktopNavigationDetailService().readSelectedDetail(request, { includePendingWakes: true,
             inlineEnvironmentActionRuns, signal }),
         }));

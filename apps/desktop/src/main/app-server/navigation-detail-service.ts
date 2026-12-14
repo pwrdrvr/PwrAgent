@@ -11,6 +11,7 @@ import type {
   NavigationLaunchpadConfigResponse,
   NavigationSelectedDetailRequest,
   NavigationSelectedDetailResponse,
+  NavigationWorkspaceDirectory,
   ThreadActiveSubAgent,
   ThreadSubAgentSummary,
 } from "@pwragent/shared/contracts/navigation";
@@ -35,7 +36,6 @@ import { redactLaunchpadAgentDraft } from "@pwragent/shared/contracts/navigation
 import { describeHibernatedThreadWorkspace, detectMissingThreadWorkspace, primaryThreadWorktree } from "./missing-thread-workspace";
 import { normalizeWorktreePathForComparison, resolveThreadWorkspaceCwd } from "./linked-directory-identity";
 import { readMergedSubAgentPage } from "./thread-display";
-import { collectConcurrent } from "../../shared/concurrent-work";
 import { listingDiagnostics } from "../diagnostics/listing-diagnostics";
 import { resolvePrimaryThreadRepoKey } from "../pr-status/primary-thread-repository";
 import { PR_METADATA_PRIORITY, type PrMetadataDemand } from "../pr-status/pr-metadata-process";
@@ -48,6 +48,104 @@ const SELECTED_COLLECTION_PAGE_RECORDS = 100;
 const ACTIVE_SUB_AGENT_PREVIEW_ROWS = 32;
 const ACTIVE_SUB_AGENT_PREVIEW_BYTES = 32 * 1024;
 const ACTIVE_SUB_AGENT_TASK_PREVIEW_CHARS = 512;
+const REVISION_PLACEHOLDER = "0".repeat(43);
+const ACTIVE_SUB_AGENT_INCOMPLETE_FLAG_BYTES = Buffer.byteLength(
+  ",\"activeSubAgentsIncomplete\":true,\"activeSubAgentsMoreInPanel\":true",
+  "utf8",
+);
+const PENDING_WAKES_INCOMPLETE_FLAG_BYTES = Buffer.byteLength(",\"pendingWakesIncomplete\":true", "utf8");
+const WORKSPACE_DIRECTORIES_INCOMPLETE_FLAG_BYTES = Buffer.byteLength(",\"workspaceDirectoriesIncomplete\":true", "utf8");
+
+function primaryWorkspaceDirectory(
+  thread: Pick<AppServerThreadSummary, "linkedDirectories" | "projectKey">,
+) {
+  return thread.linkedDirectories.find(
+    (directory) => (directory.worktreePath ?? directory.path) === thread.projectKey,
+  ) ?? thread.linkedDirectories[0];
+}
+
+/** Put the thread's primary workspace first when `projectKey` matches a later link. */
+function orderWorkspaceDirectories(
+  thread: Pick<AppServerThreadSummary, "linkedDirectories" | "projectKey">,
+): AppServerThreadSummary["linkedDirectories"] {
+  const directories = thread.linkedDirectories;
+  if (directories.length <= 1) return directories;
+  const primary = primaryWorkspaceDirectory(thread);
+  if (!primary || primary === directories[0]) return directories;
+  return [primary, ...directories.filter((directory) => directory !== primary)];
+}
+
+/** Primary directory (plus `linkedDirectories[0]` when distinct) for O(1) detail refreshes. */
+function selectPrimaryWorkspaceDirectories(
+  thread: Pick<AppServerThreadSummary, "linkedDirectories" | "projectKey">,
+): AppServerThreadSummary["linkedDirectories"] {
+  const directories = thread.linkedDirectories;
+  if (directories.length <= 1) return directories;
+  const primary = primaryWorkspaceDirectory(thread);
+  if (!primary || primary === directories[0]) return [directories[0]!];
+  return [primary, directories[0]!];
+}
+
+/**
+ * Probe linked workspace directories with bounded concurrency (4), stopping
+ * new probes once the contiguous prefix already exceeds `maxBytes`.
+ */
+async function probeWorkspaceDirectoriesBounded(
+  directories: AppServerThreadSummary["linkedDirectories"],
+  maxBytes: number,
+  readStatus: (directoryPath: string) => Promise<NavigationWorkspaceDirectory["gitStatus"]>,
+): Promise<NavigationWorkspaceDirectory[]> {
+  if (directories.length === 0) return [];
+  const results = new Array<NavigationWorkspaceDirectory | undefined>(directories.length);
+  let nextIndex = 0;
+  let contiguousEnd = 0;
+  let contiguousBytes = 0;
+  let stopProbing = false;
+  let firstError: { index: number; error: unknown } | undefined;
+
+  const advanceContiguous = (): void => {
+    while (contiguousEnd < results.length && results[contiguousEnd] !== undefined) {
+      contiguousBytes += responseBytes(results[contiguousEnd]) + (contiguousEnd > 0 ? 1 : 0);
+      contiguousEnd += 1;
+      if (contiguousBytes > maxBytes) {
+        stopProbing = true;
+      }
+    }
+  };
+
+  const worker = async (): Promise<void> => {
+    while (!stopProbing) {
+      const index = nextIndex;
+      if (index >= directories.length) return;
+      nextIndex += 1;
+      const directory = directories[index]!;
+      try {
+        const gitStatus = directory.path ? await readStatus(directory.path) : undefined;
+        results[index] = {
+          key: directory.id,
+          label: directory.label,
+          path: directory.path,
+          gitStatus,
+        };
+        advanceContiguous();
+      } catch (error) {
+        if (!firstError || index < firstError.index) {
+          firstError = { index, error };
+        }
+        stopProbing = true;
+        return;
+      }
+    }
+  };
+
+  await Promise.all(
+    Array.from({ length: Math.min(4, directories.length) }, () => worker()),
+  );
+  if (firstError && (contiguousEnd <= firstError.index && contiguousBytes <= maxBytes)) {
+    throw firstError.error;
+  }
+  return results.slice(0, contiguousEnd) as NavigationWorkspaceDirectory[];
+}
 
 function revision(value: unknown): string {
   return createHash("sha256")
@@ -363,6 +461,14 @@ export class NavigationDetailService {
         `Navigation query protocol ${NAVIGATION_QUERY_PROTOCOL_VERSION} is required.`,
       );
     }
+    if (request.workspaceDirectoryScope !== undefined
+      && request.workspaceDirectoryScope !== "primary"
+      && request.workspaceDirectoryScope !== "all") {
+      throw new NavigationQueryError(
+        "navigation_invalid_request",
+        "Invalid selected-detail workspace directory scope.",
+      );
+    }
     if (request.lookup === "thread-link") return await this.readThreadLinkDetail(request);
     let summary = this.registry.getCachedThreadSummary({
       backend: request.ref.backend,
@@ -390,12 +496,14 @@ export class NavigationDetailService {
     const prDemand: PrMetadataDemand = { priority: () => PR_METADATA_PRIORITY.selected, signal: options.signal };
     if (request.collection) {
       const name = request.collection.name;
-      if (name !== "prs" && name !== "stackLayers" && name !== "environmentActionRuns" && !NAVIGATION_DETAIL_COLLECTION_NAMES.includes(name)) {
+      if (name !== "prs" && name !== "stackLayers" && name !== "environmentActionRuns"
+        && name !== "workspaceDirectories" && !NAVIGATION_DETAIL_COLLECTION_NAMES.includes(name)) {
         throw new NavigationQueryError("navigation_invalid_request", "Unknown selected-detail collection.");
       }
       const store = getDesktopOverlayStore();
       let all: unknown[] | undefined;
       let stackCollection: Awaited<ReturnType<typeof readNavigationStackLayers>> | undefined;
+      let workspaceOrder: AppServerThreadSummary["linkedDirectories"] | undefined;
       let count: number;
       let manifestRevision: string;
       if (name === "subAgents") {
@@ -414,6 +522,22 @@ export class NavigationDetailService {
         all = history.values;
         count = all.length;
         manifestRevision = history.revision;
+      } else if (name === "workspaceDirectories") {
+        const projected = await store.projectNavigationThreadDetail({
+          thread: summary,
+          workspaceRoots: resolveScratchProjectsRoots(),
+        });
+        workspaceOrder = orderWorkspaceDirectories(projected ?? summary);
+        count = workspaceOrder.length;
+        manifestRevision = revision({
+          ref: request.ref,
+          name,
+          directories: workspaceOrder.map((directory) => ({
+            id: directory.id,
+            label: directory.label,
+            path: directory.path,
+          })),
+        });
       } else {
         const overlay = await store.getThreadOverlayState({ backend: summary.source, threadId: summary.id });
         if (name === "prs") {
@@ -441,11 +565,20 @@ export class NavigationDetailService {
       const offset = cursor?.offset ?? 0;
       if (offset > count) throw new NavigationQueryError("navigation_invalid_request", "Selected collection cursor is outside its revision.");
       const limit = Math.min(SELECTED_COLLECTION_PAGE_RECORDS, count - offset);
-      const values = stackCollection ? stackCollection.page(offset, limit) : all ? all.slice(offset, offset + limit)
+      const values = stackCollection ? stackCollection.page(offset, limit)
+        : workspaceOrder
+          ? await probeWorkspaceDirectoriesBounded(
+            workspaceOrder.slice(offset, offset + limit),
+            NAVIGATION_QUERY_MAX_RESULT_BYTES,
+            (directoryPath) => this.registry.readSelectedWorkspaceGitStatus(directoryPath),
+          )
+        : all ? all.slice(offset, offset + limit)
         : await this.readSubAgentCollectionPage(summary, { offset, limit, count });
       // A stored card that does not parse is counted but never read. A short
       // read is the collection's end, so a viewer is never left without one.
-      const end = values.length < limit ? offset + values.length : count;
+      // Workspace directory probes stop early at the byte ceiling rather than
+      // at end-of-collection, so `count` remains the authoritative end there.
+      const end = !workspaceOrder && values.length < limit ? offset + values.length : count;
       const response: NavigationSelectedDetailResponse = {
         protocol: 2, ref: request.ref, revision: manifest.revision, readiness: "ready", identity,
         collectionPage: { name: manifest.name, revision: manifest.revision,
@@ -504,9 +637,14 @@ export class NavigationDetailService {
         identity: "unresolved",
       };
     }
-    if (request.includeWorkspaceConfiguration && thread.linkedDirectories.length > 100) {
-      throw new NavigationQueryError("navigation_item_too_large", "Selected workspace configuration exceeds the 100-directory detail budget.");
-    }
+    const allWorkspaceDirectories = request.includeWorkspaceConfiguration
+      ? orderWorkspaceDirectories(thread)
+      : [];
+    const candidateWorkspaceDirectories = request.includeWorkspaceConfiguration
+      ? (request.workspaceDirectoryScope === "primary"
+        ? selectPrimaryWorkspaceDirectories(thread)
+        : allWorkspaceDirectories.slice(0, SELECTED_COLLECTION_PAGE_RECORDS))
+      : [];
     // Ancillary reads and directory probes overlap. Peer wake projection
     // reuses the active-watch read. SQLite wrappers still execute synchronously;
     // GitReadCache continues to own physical Git admission.
@@ -523,7 +661,7 @@ export class NavigationDetailService {
     const environmentCwd = thread.codexEnvironmentOptions === undefined
       ? resolveThreadWorkspaceCwd(thread)
       : undefined;
-    const [subAgentCollection, codexNativeSubAgents, workspaceMissing, activeCards, activePrWatches, pendingWakes, workspaceDirectories, primaryGitRepository, environmentOptions] = await Promise.all([
+    const [subAgentCollection, codexNativeSubAgents, workspaceMissing, activeCards, activePrWatches, pendingWakes, probedWorkspaceDirectories, primaryGitRepository, environmentOptions] = await Promise.all([
       this.subAgentCollectionManifest(request.ref, summary),
       this.registry.resolveNativeSubAgentsForThread
         ? this.registry.resolveNativeSubAgentsForThread(summary)
@@ -540,10 +678,11 @@ export class NavigationDetailService {
         ? activePrWatchesRead.then((watches) => readPendingWakesForDetail({ backend: summary.source, threadId: summary.id }, watches))
         : undefined,
       request.includeWorkspaceConfiguration
-        ? collectConcurrent(thread.linkedDirectories, 4, async (directory) => ({
-            key: directory.id, label: directory.label, path: directory.path,
-            gitStatus: directory.path ? await this.registry.readSelectedWorkspaceGitStatus(directory.path) : undefined,
-          }))
+        ? probeWorkspaceDirectoriesBounded(
+          candidateWorkspaceDirectories,
+          NAVIGATION_QUERY_MAX_RESULT_BYTES,
+          (directoryPath) => this.registry.readSelectedWorkspaceGitStatus(directoryPath),
+        )
         : undefined,
       thread.primaryGitRepository ?? resolvePrimaryThreadRepoKey(thread, undefined, { demand: prDemand }),
       environmentCwd ? listCodexEnvironmentOptions(environmentCwd).catch(() => undefined) : undefined,
@@ -603,23 +742,108 @@ export class NavigationDetailService {
       if (pendingWakes.followUpsSuspended) configuration.pendingWakesFollowUpsSuspended = true;
       if (pendingWakes.monitorWakesSuspended) configuration.pendingWakesMonitorWakesSuspended = true;
     }
+    const hasWorkspaceConfig = Boolean(request.includeWorkspaceConfiguration);
+    const workspaceDirectories: NavigationWorkspaceDirectory[] | undefined = hasWorkspaceConfig ? [] : undefined;
+    const emptyEnvelope: NavigationSelectedDetailResponse = {
+      protocol: NAVIGATION_QUERY_PROTOCOL_VERSION,
+      ref: request.ref,
+      revision: REVISION_PLACEHOLDER,
+      readiness: "ready",
+      identity,
+      thread: configuration,
+      collections,
+      ...(workspaceDirectories ? { workspaceDirectories } : {}),
+    };
+    let usedBytes = responseBytes(emptyEnvelope);
+    const previewFlagReserve = (composerCards.length ? ACTIVE_SUB_AGENT_INCOMPLETE_FLAG_BYTES : 0)
+      + (pendingWakes?.wakes.length ? PENDING_WAKES_INCOMPLETE_FLAG_BYTES : 0);
+
+    // 1. Keep all probed workspace directories inline when they fit with the
+    //    envelope and preview-flag reserve (zero extra round trips on small
+    //    multi-repo threads). Otherwise prioritize the primary directory first
+    //    so live stop controls and branch switching stay ready on large
+    //    multi-repo threads while remaining directories page cleanly.
+    const allProbedBytes = workspaceDirectories && probedWorkspaceDirectories?.length
+      ? responseBytes(probedWorkspaceDirectories) - 2
+      : 0;
+    const allProbedCoverAll = Boolean(
+      probedWorkspaceDirectories && probedWorkspaceDirectories.length === allWorkspaceDirectories.length,
+    );
+    const allProbedIncompleteFlag = allProbedCoverAll ? 0 : WORKSPACE_DIRECTORIES_INCOMPLETE_FLAG_BYTES;
+    const allProbedFit = Boolean(
+      workspaceDirectories
+      && probedWorkspaceDirectories
+      && probedWorkspaceDirectories.length > 0
+      && usedBytes + allProbedBytes + previewFlagReserve + allProbedIncompleteFlag <= NAVIGATION_QUERY_MAX_RESULT_BYTES,
+    );
+    if (workspaceDirectories && probedWorkspaceDirectories && probedWorkspaceDirectories.length > 0) {
+      if (allProbedFit) {
+        workspaceDirectories.push(...probedWorkspaceDirectories);
+        usedBytes += allProbedBytes;
+      } else {
+        const primary = probedWorkspaceDirectories[0]!;
+        const primaryBytes = responseBytes(primary);
+        const needsIncompleteFlag = allWorkspaceDirectories.length > 1 ? WORKSPACE_DIRECTORIES_INCOMPLETE_FLAG_BYTES : 0;
+        if (usedBytes + primaryBytes + previewFlagReserve + needsIncompleteFlag <= NAVIGATION_QUERY_MAX_RESULT_BYTES) {
+          workspaceDirectories.push(primary);
+          usedBytes += primaryBytes;
+        }
+      }
+    }
+
+    // 2. Allocate independent live previews (`activeSubAgents`, `pendingWakes`)
+    //    from the exact remaining envelope bytes, reserving flag bytes upfront.
     if (composerCards.length || pendingWakes?.wakes.length) {
-      // Leave room for the envelope and incomplete flags before allocating
-      // the remaining capacity between the independent previews.
-      const baseBytes = responseBytes({ ref: request.ref, thread: configuration, collections, workspaceDirectories }) + 512;
-      const previewBytes = Math.max(0, NAVIGATION_QUERY_MAX_RESULT_BYTES - baseBytes);
-      // The base already includes the two brackets of each empty array.
+      const workspaceIncompleteReserve = workspaceDirectories && workspaceDirectories.length < allWorkspaceDirectories.length
+        ? WORKSPACE_DIRECTORIES_INCOMPLETE_FLAG_BYTES
+        : 0;
+      const previewBytes = Math.max(
+        0,
+        NAVIGATION_QUERY_MAX_RESULT_BYTES - usedBytes - previewFlagReserve - workspaceIncompleteReserve,
+      );
+      // The empty envelope already includes the two brackets of each empty array.
       const active = boundActiveSubAgents(composerCards, Math.min(ACTIVE_SUB_AGENT_PREVIEW_BYTES - 2, previewBytes));
       configuration.activeSubAgents = active.rows;
       if (active.incomplete) configuration.activeSubAgentsIncomplete = true;
       if (active.moreInPanel) configuration.activeSubAgentsMoreInPanel = true;
       if (pendingWakes) {
-        const wakes = boundThreadPendingWakes(pendingWakes, previewBytes - active.addedBytes + 2);
+        const wakes = boundThreadPendingWakes(pendingWakes, Math.max(0, previewBytes - active.addedBytes) + 2);
         configuration.pendingWakes = wakes.wakes;
         if (wakes.incomplete) configuration.pendingWakesIncomplete = true;
       }
+      usedBytes = responseBytes({
+        ...emptyEnvelope,
+        thread: configuration,
+        ...(workspaceDirectories ? { workspaceDirectories } : {}),
+      });
     }
-    const detailRevision = revision({ identity, thread: configuration, workspaceDirectories });
+
+    // 3. Fill remaining inline workspaceDirectories in order up to the exact
+    //    result budget. Omitted directories remain retrievable via the
+    //    `workspaceDirectories` collection without loss.
+    if (workspaceDirectories && probedWorkspaceDirectories && probedWorkspaceDirectories.length > workspaceDirectories.length) {
+      for (let index = workspaceDirectories.length; index < probedWorkspaceDirectories.length; index += 1) {
+        const entry = probedWorkspaceDirectories[index]!;
+        const entryBytes = responseBytes(entry) + (workspaceDirectories.length > 0 ? 1 : 0);
+        const completesAll = workspaceDirectories.length + 1 === allWorkspaceDirectories.length;
+        const incompleteFlagBytes = completesAll ? 0 : WORKSPACE_DIRECTORIES_INCOMPLETE_FLAG_BYTES;
+        if (usedBytes + entryBytes + incompleteFlagBytes > NAVIGATION_QUERY_MAX_RESULT_BYTES) {
+          break;
+        }
+        workspaceDirectories.push(entry);
+        usedBytes += entryBytes;
+      }
+    }
+    const workspaceDirectoriesIncomplete = workspaceDirectories && workspaceDirectories.length < allWorkspaceDirectories.length
+      ? true as const
+      : undefined;
+
+    const detailRevision = revision({
+      identity,
+      thread: configuration,
+      workspaceDirectories,
+      ...(workspaceDirectoriesIncomplete ? { workspaceDirectoriesIncomplete } : {}),
+    });
     if (request.knownRevision === detailRevision) {
       return {
         protocol: NAVIGATION_QUERY_PROTOCOL_VERSION,
@@ -640,6 +864,7 @@ export class NavigationDetailService {
       thread: configuration,
       collections,
       ...(workspaceDirectories ? { workspaceDirectories } : {}),
+      ...(workspaceDirectoriesIncomplete ? { workspaceDirectoriesIncomplete } : {}),
     };
     const bytes = responseBytes(response);
     if (bytes > NAVIGATION_QUERY_MAX_RESULT_BYTES) {
@@ -723,18 +948,26 @@ export class NavigationDetailService {
         `Navigation query protocol ${NAVIGATION_QUERY_PROTOCOL_VERSION} is required.`,
       );
     }
-    // Hash one compact summary at a time. The independent FIFO may outlive
-    // every navigation page; do not clone/stringify its complete population.
+    const cursor = request.cursor ? decodeQueueCursor(request.cursor) : undefined;
+    const requestedOffset = cursor?.offset ?? 0;
+    // Hash one compact summary at a time and capture only the requested page
+    // slice with its already-measured UTF-8 byte lengths (single O(N) pass,
+    // avoiding both a second iteration and O(k²) per-entry re-serialization).
     const hash = createHash("sha256");
     let entryCount = 0;
     let projectionBytes = 0;
+    const pageSlice: Array<{ entry: ReturnType<NavigationDetailRegistry["iterateQueuedTurnSummaries"]> extends Iterable<infer E> ? E : never; bytes: number }> = [];
     for (const entry of this.registry.iterateQueuedTurnSummaries(request.ref)) {
       const encoded = JSON.stringify(entry);
-      projectionBytes += Buffer.byteLength(encoded, "utf8");
+      const entryBytes = Buffer.byteLength(encoded, "utf8");
+      projectionBytes += entryBytes;
       if (projectionBytes > 8 * 1024 * 1024) {
         throw new NavigationQueryError("navigation_busy", "Queue projection exceeds its 8 MiB admission budget.");
       }
       hash.update(encoded).update("\n");
+      if (entryCount >= requestedOffset && pageSlice.length < 100) {
+        pageSlice.push({ entry, bytes: entryBytes });
+      }
       entryCount += 1;
     }
     const queuedAccess = this.registry.getQueuedExecutionModeForThread(request.ref);
@@ -752,14 +985,13 @@ export class NavigationDetailService {
         unchanged: true,
       };
     }
-    const cursor = request.cursor ? decodeQueueCursor(request.cursor) : undefined;
     if (cursor && cursor.revision !== queueRevision) {
       throw new NavigationQueryError(
         "navigation_cursor_expired",
         "Queue changed while paging; restart from its current revision.",
       );
     }
-    const offset = cursor?.offset ?? 0;
+    const offset = requestedOffset;
     if (offset > entryCount) {
       throw new NavigationQueryError(
         "navigation_invalid_request",
@@ -776,22 +1008,20 @@ export class NavigationDetailService {
       ...(queuedExecutionMode ? { queuedExecutionMode } : {}),
       ...(queuedNativeMode !== undefined ? { queuedNativeMode } : {}),
     };
+    const envelopeBytes = responseBytes(response);
+    let entriesBytes = 0;
     let nextOffset = offset;
-    let position = 0;
-    for (const entry of this.registry.iterateQueuedTurnSummaries(request.ref)) {
-      if (position++ < offset) continue;
-      if (nextOffset - offset >= 100) break;
-      const candidate = {
-        ...response,
-        entries: [...response.entries, entry],
-        complete: nextOffset + 1 >= entryCount,
-        ...(nextOffset + 1 < entryCount ? { nextCursor: encodeQueueCursor({
-          offset: nextOffset + 1,
-          revision: queueRevision,
-        }) } : {}),
-      };
-      if (responseBytes(candidate) > NAVIGATION_QUERY_MAX_RESULT_BYTES) {
-        if (nextOffset === offset) {
+    for (let taken = 1; taken <= pageSlice.length; taken += 1) {
+      const item = pageSlice[taken - 1]!;
+      const next = offset + taken;
+      const complete = next >= entryCount;
+      const nextCursor = complete ? undefined : encodeQueueCursor({ offset: next, revision: queueRevision });
+      entriesBytes += item.bytes + (taken > 1 ? 1 : 0);
+      // Empty response starts with `"complete":false`; `true` is 1 byte shorter.
+      const candidateBytes = envelopeBytes + entriesBytes - (complete ? 1 : 0)
+        + (nextCursor === undefined ? 0 : ",\"nextCursor\":\"\"".length + nextCursor.length);
+      if (candidateBytes > NAVIGATION_QUERY_MAX_RESULT_BYTES) {
+        if (taken === 1) {
           throw new NavigationQueryError(
             "navigation_item_too_large",
             "One queue entry exceeds the result budget.",
@@ -799,8 +1029,8 @@ export class NavigationDetailService {
         }
         break;
       }
-      response.entries.push(entry);
-      nextOffset += 1;
+      response.entries.push(item.entry);
+      nextOffset = next;
     }
     response.complete = nextOffset >= entryCount;
     if (!response.complete) {

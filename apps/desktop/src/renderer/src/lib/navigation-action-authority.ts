@@ -5,9 +5,10 @@ import type {
   NavigationDetailCollectionName,
   NavigationSelectedDetailResponse,
   NavigationThreadSummary,
+  NavigationWorkspaceDirectory,
 } from "@pwragent/shared/contracts/navigation";
 import type { DesktopApi } from "./desktop-api";
-import { applyNavigationSelectedDetail, hydrateSelectedCollections, selectNavigationIdentity } from "./navigation-query-state";
+import { applyNavigationSelectedDetail, hydrateSelectedCollections, isNavigationCursorExpired, selectNavigationIdentity } from "./navigation-query-state";
 
 let nextCollectionRead = 0;
 
@@ -24,6 +25,7 @@ export async function readNavigationActionDetail(params: {
   target?: FederationTarget;
   signal?: AbortSignal;
   includeWorkspaceConfiguration?: boolean;
+  workspaceDirectoryScope?: "primary" | "all";
   collections?: NavigationDetailCollectionName[];
 }): Promise<NavigationSelectedDetailResponse & { thread: NavigationThreadSummary }> {
   params.signal?.throwIfAborted();
@@ -36,7 +38,11 @@ export async function readNavigationActionDetail(params: {
   };
   const started = selectNavigationIdentity(undefined, ref);
   const detail = await params.api.getNavigationSelectedDetail({ protocol: 2, ref, federationTarget: target,
-    ...(params.includeWorkspaceConfiguration ? { includeWorkspaceConfiguration: true, probeWorkingStates: true } : {}) });
+    ...(params.includeWorkspaceConfiguration ? {
+      includeWorkspaceConfiguration: true,
+      ...(params.workspaceDirectoryScope ? { workspaceDirectoryScope: params.workspaceDirectoryScope } : {}),
+      probeWorkingStates: true,
+    } : {}) });
   params.signal?.throwIfAborted();
   const state = applyNavigationSelectedDetail({ state: started, sequence: started.pendingSequence, detail });
   if (detail.readiness === "ready" && detail.identity !== "present") throw new NavigationActionIdentityError(detail.identity);
@@ -51,44 +57,107 @@ export async function readNavigationActionDetail(params: {
   if (params.includeWorkspaceConfiguration && !detail.workspaceDirectories) {
     throw new Error("Upgrade the owning instance to load exact workspace configuration before performing this action.");
   }
+  let workspaceDirectories = detail.workspaceDirectories;
+  let workspaceDirectoriesIncomplete = detail.workspaceDirectoriesIncomplete;
+  const needsPagedWorkspaces = Boolean(
+    params.includeWorkspaceConfiguration
+    && params.workspaceDirectoryScope !== "primary"
+    && detail.workspaceDirectoriesIncomplete,
+  );
   const values: NavigationDetailCollections = {};
   const token = `navigation-action-collections:${++nextCollectionRead}`;
   let retainedBytes = 0;
+  let leasedToken = false;
   try {
+    if (needsPagedWorkspaces) {
+      leasedToken = true;
+      const encoder = new TextEncoder();
+      let pagedWorkspaces: NavigationWorkspaceDirectory[] | undefined;
+      for (let restart = 0; restart < 2; restart += 1) {
+        let cursor: string | undefined;
+        let revision: string | undefined;
+        let pages = 0;
+        let workspaceBytes = 0;
+        const seen = new Set<string>();
+        const collected: NavigationWorkspaceDirectory[] = [];
+        try {
+          do {
+            params.signal?.throwIfAborted();
+            if (++pages > 100) throw new Error("Workspace directory collection exceeds its page budget.");
+            const response = await params.api.getNavigationSelectedDetail({
+              protocol: 2,
+              ref,
+              federationTarget: target,
+              collection: { name: "workspaceDirectories", cursor },
+            }, token);
+            params.signal?.throwIfAborted();
+            const page = response.collectionPage;
+            if (response.ref.backend !== ref.backend || response.ref.threadId !== ref.threadId
+              || response.ref.ownerInstanceId !== ref.ownerInstanceId
+              || response.readiness !== "ready" || response.identity !== "present"
+              || !page || page.name !== "workspaceDirectories"
+              || (revision !== undefined && page.revision !== revision)
+              || page.complete === Boolean(page.nextCursor)
+              || (page.nextCursor && seen.has(page.nextCursor))) {
+              throw new Error("Workspace directory collection changed while loading. Refresh before retrying.");
+            }
+            revision = page.revision;
+            const batch = page.values.workspaceDirectories ?? [];
+            workspaceBytes += encoder.encode(JSON.stringify(batch)).byteLength;
+            if (workspaceBytes > 8 * 1024 * 1024) {
+              throw new Error("Workspace directory collection exceeds its retained budget.");
+            }
+            collected.push(...batch);
+            cursor = page.nextCursor;
+            if (cursor) seen.add(cursor);
+          } while (cursor);
+          pagedWorkspaces = collected;
+          break;
+        } catch (error) {
+          if (restart === 0 && isNavigationCursorExpired(error)) continue;
+          throw error;
+        }
+      }
+      workspaceDirectories = pagedWorkspaces;
+      workspaceDirectoriesIncomplete = undefined;
+    }
     for (const name of params.collections ?? []) {
       const manifest = detail.collections?.find((entry) => entry.name === name);
       if (!manifest) continue;
       let cursor: string | undefined;
       const seen = new Set<string>();
       const items: unknown[] = [];
-      if (manifest.count) do {
-        params.signal?.throwIfAborted();
-        const response = await params.api.getNavigationSelectedDetail({ protocol: 2, ref,
-          federationTarget: target, collection: { name, cursor } }, token);
-        params.signal?.throwIfAborted();
-        const page = response.collectionPage;
-        if (response.ref.backend !== ref.backend || response.ref.threadId !== ref.threadId
-          || response.ref.ownerInstanceId !== ref.ownerInstanceId
-          || response.readiness !== "ready" || response.identity !== "present"
-          || !page || page.name !== name || page.revision !== manifest.revision
-          || page.complete === Boolean(page.nextCursor)
-          || (page.nextCursor && seen.has(page.nextCursor))) {
-          throw new Error("Thread action collection changed while loading. Refresh before retrying.");
-        }
-        const batch = page.values[name] ?? [];
-        retainedBytes += new TextEncoder().encode(JSON.stringify(batch)).byteLength;
-        if (retainedBytes > 1024 * 1024 || items.length + batch.length > manifest.count) {
-          throw new Error("Thread action collection exceeds its retained budget.");
-        }
-        items.push(...batch);
-        cursor = page.nextCursor;
-        if (cursor) seen.add(cursor);
-      } while (cursor);
+      if (manifest.count) {
+        leasedToken = true;
+        do {
+          params.signal?.throwIfAborted();
+          const response = await params.api.getNavigationSelectedDetail({ protocol: 2, ref,
+            federationTarget: target, collection: { name, cursor } }, token);
+          params.signal?.throwIfAborted();
+          const page = response.collectionPage;
+          if (response.ref.backend !== ref.backend || response.ref.threadId !== ref.threadId
+            || response.ref.ownerInstanceId !== ref.ownerInstanceId
+            || response.readiness !== "ready" || response.identity !== "present"
+            || !page || page.name !== name || page.revision !== manifest.revision
+            || page.complete === Boolean(page.nextCursor)
+            || (page.nextCursor && seen.has(page.nextCursor))) {
+            throw new Error("Thread action collection changed while loading. Refresh before retrying.");
+          }
+          const batch = page.values[name] ?? [];
+          retainedBytes += new TextEncoder().encode(JSON.stringify(batch)).byteLength;
+          if (retainedBytes > 1024 * 1024 || items.length + batch.length > manifest.count) {
+            throw new Error("Thread action collection exceeds its retained budget.");
+          }
+          items.push(...batch);
+          cursor = page.nextCursor;
+          if (cursor) seen.add(cursor);
+        } while (cursor);
+      }
       if (items.length !== manifest.count) throw new Error("Thread action collection is incomplete.");
       Object.assign(values, { [name]: items });
     }
   } finally {
-    if (params.collections?.some((name) => detail.collections?.some((entry) => entry.name === name && entry.count))) {
+    if (leasedToken) {
       await params.api.releaseNavigationQuery?.(token).catch(() => undefined);
     }
   }
@@ -98,7 +167,7 @@ export async function readNavigationActionDetail(params: {
     instanceLabel: detail.thread.federation?.instanceLabel ?? params.thread.federation?.instanceLabel ?? target.instanceId,
     ref: buildFederatedThreadRef({ backend: ref.backend, threadId: ref.threadId, instanceId: target.instanceId }),
   } } : hydratedThread;
-  return { ...detail, thread };
+  return { ...detail, thread, workspaceDirectories, workspaceDirectoriesIncomplete };
 }
 
 export async function readNavigationActionThread(params: Parameters<typeof readNavigationActionDetail>[0]): Promise<NavigationThreadSummary> {

@@ -552,9 +552,13 @@ describe("NavigationDetailService", () => {
     read.mockRejectedValueOnce(new Error("git failed"));
     await expect(service.readSelectedDetail(request, options)).rejects.toThrow("git failed");
     read.mockClear();
-    selected.linkedDirectories = Array.from({ length: 101 }, () => selected.linkedDirectories[0]!);
-    await expect(service.readSelectedDetail(request, options)).rejects.toMatchObject({ code: "navigation_item_too_large" });
-    expect(read).not.toHaveBeenCalled();
+    selected.linkedDirectories = Array.from({ length: 101 }, (_, index) => ({
+      id: String(index), kind: "local" as const, label: String(index), path: `/repo/${index}`,
+    }));
+    const bounded = await service.readSelectedDetail(request, options);
+    expect(bounded.workspaceDirectories).toHaveLength(100);
+    expect(bounded.workspaceDirectoriesIncomplete).toBe(true);
+    expect(read).toHaveBeenCalledTimes(100);
   });
 
   it.each([

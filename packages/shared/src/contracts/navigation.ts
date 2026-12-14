@@ -3487,6 +3487,8 @@ export type NavigationLaunchpadConfigResponse = {
   unchanged?: boolean;
 };
 
+export type NavigationWorkspaceDirectory = Pick<NavigationDirectorySummary, "key" | "label" | "path" | "gitStatus">;
+
 export type NavigationSelectedDetailRequest = {
   /** Federation viewers advertise that they can load retained action logs separately. */
   supportsPagedEnvironmentActionRuns?: boolean;
@@ -3497,11 +3499,13 @@ export type NavigationSelectedDetailRequest = {
   probeWorkingStates?: boolean;
   /** Explicit review/handoff demand for only this thread's linked workspaces. */
   includeWorkspaceConfiguration?: boolean;
+  /** Narrow inline workspace probes to the primary directory when callers do not inspect every repo. */
+  workspaceDirectoryScope?: "primary" | "all";
   ref: NavigationIdentity;
   federationTarget?: FederationTarget;
   knownRevision?: string;
   /** Collections have independent paging and never gate composer configuration. */
-  collection?: { name: NavigationDetailCollectionName | "prs" | "stackLayers"; cursor?: string };
+  collection?: { name: NavigationDetailCollectionName | "prs" | "stackLayers" | "workspaceDirectories"; cursor?: string };
 };
 
 export const NAVIGATION_DETAIL_COLLECTION_NAMES = [
@@ -3527,15 +3531,18 @@ export type NavigationSelectedDetailResponse = {
   thread?: NavigationThreadSummary;
   collections?: Array<{ name: NavigationDetailCollectionName; revision: string; count: number }>;
   collectionPage?: {
-    name: NavigationDetailCollectionName | "prs" | "stackLayers";
+    name: NavigationDetailCollectionName | "prs" | "stackLayers" | "workspaceDirectories";
     revision: string;
     values: NavigationDetailCollections & Pick<NavigationThreadSummary, "prs"> & {
       stackLayers?: import("../stacks/stack-status").SelectedStackLayer[];
+      workspaceDirectories?: NavigationWorkspaceDirectory[];
     };
     complete: boolean;
     nextCursor?: string;
   };
-  workspaceDirectories?: Array<Pick<NavigationDirectorySummary, "key" | "label" | "path" | "gitStatus">>;
+  workspaceDirectories?: NavigationWorkspaceDirectory[];
+  /** Inline `workspaceDirectories` omitted additional linked directories; page the `workspaceDirectories` collection for the full list. */
+  workspaceDirectoriesIncomplete?: true;
   unchanged?: boolean;
 };
 

@@ -26,11 +26,24 @@ export async function searchNavigationOwners(params: {
   const groups = new Map<string, NavigationRow[]>();
   let completedPeerCount = 0;
   const response = (): FederationJumpSearchResponse => {
-    const results = sortThreadJumpMatches([...groups.values()].flat(), text).slice(0, limit);
+    const candidates = sortThreadJumpMatches([...groups.values()].flat(), text).slice(0, limit);
     const resultNotes = [...notes];
-    while (Buffer.byteLength(JSON.stringify({ results, notes: resultNotes })) > NAVIGATION_QUERY_MAX_RESULT_BYTES) {
-      results.pop();
-      if (!resultNotes.includes("Search results reached the response size limit.")) resultNotes.push("Search results reached the response size limit.");
+    const limitNote = "Search results reached the response size limit.";
+    const withNotesBytes = (rows: NavigationRow[], noteList: string[]): number =>
+      Buffer.byteLength(JSON.stringify({ results: rows, notes: noteList }), "utf8");
+    let results = candidates;
+    if (withNotesBytes(results, resultNotes) > NAVIGATION_QUERY_MAX_RESULT_BYTES) {
+      if (!resultNotes.includes(limitNote)) resultNotes.push(limitNote);
+      const baseBytes = withNotesBytes([], resultNotes);
+      const admitted: NavigationRow[] = [];
+      let rowsBytes = 0;
+      for (const row of candidates) {
+        const size = Buffer.byteLength(JSON.stringify(row), "utf8") + (admitted.length > 0 ? 1 : 0);
+        if (baseBytes + rowsBytes + size > NAVIGATION_QUERY_MAX_RESULT_BYTES) break;
+        admitted.push(row);
+        rowsBytes += size;
+      }
+      results = admitted;
     }
     return { results, ...(resultNotes.length ? { notes: resultNotes, incomplete: true } : {}) };
   };

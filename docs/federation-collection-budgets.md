@@ -223,6 +223,15 @@ query pool and queue reader measure the owner's content
 against 252 KiB while capping the viewer stamp at 32 KiB and charging the full
 serialized bytes to retained backing.
 
+Selected thread detail bounds inline `workspaceDirectories` to the 252 KiB
+owner budget (putting the primary directory first and stopping Git probes once
+the contiguous prefix fills the ceiling). Routine selection refreshes request
+`workspaceDirectoryScope: "primary"` (`O(1)` Git probe). When any linked
+directories are omitted inline, the owner sets
+`workspaceDirectoriesIncomplete: true`, and callers needing every linked
+directory page `collection: { name: "workspaceDirectories" }` in bounded 100-row
+/ 252 KiB pages with zero silent truncation.
+
 ### Owner directory read action
 
 `markNavigationDirectorySeen` resolves directory membership and per-thread seen
