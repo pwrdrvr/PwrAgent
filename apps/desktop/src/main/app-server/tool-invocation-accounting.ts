@@ -38,6 +38,8 @@ const ACCOUNTED_TOOL_ITEM_TYPES = new Set([
 ]);
 
 const SHORT_POLL_YIELD_THRESHOLD_MS = 5_000;
+const CODE_MODE_POLLING_SCRIPT_MAX_CHARS = 4_096;
+const MAX_INCIDENT_RETAINED_CASES = 64;
 const terminalInteractionSequences = new WeakMap<object, number>();
 let nextTerminalInteractionSequence = 1;
 
@@ -98,6 +100,8 @@ export function mergeLargeToolOutputIncident(params: {
 } {
   const incoming = params.detection.alert;
   const previousCases = params.current?.cases ?? {};
+  const previousCaseCount = params.current?.alert.invocationCount
+    ?? Object.keys(previousCases).length;
   const newInvocationIds = params.detection.invocationIds.filter(
     (invocationId) => !previousCases[invocationId],
   );
@@ -106,33 +110,48 @@ export function mergeLargeToolOutputIncident(params: {
     && incoming.severity === "critical"
   );
   const cases = { ...previousCases };
+  let totalOutputChars = params.current?.alert.totalOutputChars ?? 0;
+  let worstInvocationId = params.current?.alert.worstInvocationId;
+  let worstOutputChars = params.current?.alert.worstOutputChars ?? -1;
   for (const invocationId of params.detection.invocationIds) {
     const incidentCase = params.detection.cases[invocationId];
+    const nextChars = incidentCase?.outputChars ?? 0;
+    const existing = cases[invocationId];
+    if (existing) {
+      totalOutputChars += nextChars - existing.outputChars;
+    } else {
+      totalOutputChars += nextChars;
+    }
     cases[invocationId] = {
-      outputChars: incidentCase?.outputChars ?? 0,
+      outputChars: nextChars,
       severity: incoming.severity,
     };
+    if (worstInvocationId === undefined || nextChars > worstOutputChars) {
+      worstInvocationId = invocationId;
+      worstOutputChars = nextChars;
+    }
   }
-  const entries = Object.entries(cases);
-  const totalOutputChars = entries.reduce(
-    (sum, [, incidentCase]) => sum + incidentCase.outputChars,
-    0,
-  );
-  const [worstInvocationId, worstCase] = entries.reduce(
-    (worst, entry) => entry[1].outputChars > worst[1].outputChars ? entry : worst,
-  );
-  const severity = entries.some(([, incidentCase]) => incidentCase.severity === "critical")
-    ? "critical" as const
-    : "warning" as const;
+  const caseKeys = Object.keys(cases);
+  if (caseKeys.length > MAX_INCIDENT_RETAINED_CASES) {
+    const excess = caseKeys.length - MAX_INCIDENT_RETAINED_CASES;
+    for (let index = 0; index < excess; index += 1) {
+      delete cases[caseKeys[index]!];
+    }
+  }
+  const retainedIds = Object.keys(cases);
+  const severity =
+    params.current?.alert.severity === "critical" || incoming.severity === "critical"
+      ? "critical" as const
+      : "warning" as const;
   const estimatedOutputTokens = Math.ceil(totalOutputChars / OUTPUT_TOKEN_CHAR_RATIO);
-  const caseCount = entries.length;
-  const previousCaseCount = Object.keys(previousCases).length;
+  const caseCount = previousCaseCount + newInvocationIds.length;
   const minimumWarningInvocationCount =
     params.minimumWarningInvocationCount ?? 1;
   const subject = incoming.kind === "noisy-polling"
     ? `repeated queued check${caseCount === 1 ? "" : "s"}`
     : `noisy tool-output case${caseCount === 1 ? "" : "s"}`;
-  const message = `${caseCount.toLocaleString()} ${subject} in this turn produced ${totalOutputChars.toLocaleString()} characters (~${estimatedOutputTokens.toLocaleString()} tokens). The worst case produced ${worstCase.outputChars.toLocaleString()} characters.`;
+  const effectiveWorstOutputChars = Math.max(0, worstOutputChars);
+  const message = `${caseCount.toLocaleString()} ${subject} in this turn produced ${totalOutputChars.toLocaleString()} characters (~${estimatedOutputTokens.toLocaleString()} tokens). The worst case produced ${effectiveWorstOutputChars.toLocaleString()} characters.`;
   const alert: ThreadToolInvocationAlert = {
     ...(params.current?.alert ?? incoming),
     alertId: incoming.alertId,
@@ -142,7 +161,7 @@ export function mergeLargeToolOutputIncident(params: {
       incoming.firstObservedAt,
     ),
     invocationCount: caseCount,
-    invocationIds: entries.map(([id]) => id),
+    invocationIds: retainedIds,
     lastObservedAt: Math.max(
       params.current?.alert.lastObservedAt ?? incoming.lastObservedAt,
       incoming.lastObservedAt,
@@ -152,8 +171,8 @@ export function mergeLargeToolOutputIncident(params: {
     suggestedPrompt: incoming.suggestedPrompt,
     totalOutputChars,
     updatedAt: incoming.updatedAt,
-    worstInvocationId,
-    worstOutputChars: worstCase.outputChars,
+    ...(worstInvocationId !== undefined ? { worstInvocationId } : {}),
+    worstOutputChars: effectiveWorstOutputChars,
   };
   return {
     aggregate: { alert, cases },
@@ -605,7 +624,7 @@ export function normalizeToolInvocationCommand(params: {
 export function normalizeCodeModePollingCommand(
   input: string | undefined,
 ): NormalizedToolCommand | undefined {
-  if (!input) return undefined;
+  if (!input || input.length > CODE_MODE_POLLING_SCRIPT_MAX_CHARS) return undefined;
   const nestedToolNames = [...input.matchAll(/tools\.([A-Za-z0-9_]+)\s*\(/g)]
     .map((match) => match[1]!);
   if (nestedToolNames.length === 0) return undefined;
@@ -711,13 +730,13 @@ export function isEmptyPollingOutput(output: string | undefined): boolean {
 export function extractCellIdFromOutput(
   output: string | undefined,
 ): string | undefined {
-  return output?.match(/\bScript running with cell ID\s+([^\s.,:;]+)/i)?.[1];
+  return output?.match(/\bScript running with cell ID\s+[`"'(]*([^\s.,:;`"'()]+)/i)?.[1];
 }
 
 export function extractSessionIdFromOutput(
   output: string | undefined,
 ): string | undefined {
-  return output?.match(/\bProcess running with session ID\s+([^\s.,:;]+)/i)?.[1];
+  return output?.match(/\bProcess running with session ID\s+[`"'(]*([^\s.,:;`"'()]+)/i)?.[1];
 }
 
 export function extractPollingYieldTimeMs(params: {
@@ -734,7 +753,7 @@ export function extractPollingYieldTimeMs(params: {
     return undefined;
   }
   const input = readString(params.args, "input") ?? readString(params.args, "code");
-  if (!input) {
+  if (!input || input.length > CODE_MODE_POLLING_SCRIPT_MAX_CHARS) {
     return undefined;
   }
   const calls = [
@@ -747,7 +766,7 @@ export function extractPollingYieldTimeMs(params: {
       readJavascriptLiteralProperty(body, "yield_time_ms")
       ?? readJavascriptLiteralProperty(body, "yieldTimeMs");
     if (raw === undefined) continue;
-    const parsed = Number(raw);
+    const parsed = Number(raw.replaceAll("_", ""));
     if (Number.isFinite(parsed) && parsed >= 0) {
       maxYield = maxYield === undefined ? Math.floor(parsed) : Math.max(maxYield, Math.floor(parsed));
     }
@@ -825,14 +844,16 @@ function readJavascriptLiteralProperty(
 ): string | undefined {
   const escapedProperty = property.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const match = objectBody.match(
-    new RegExp(`(?:^|[,\\s])${escapedProperty}\\s*:\\s*(?:(["'\x60])([\\s\\S]*?)\\1|(-?\\d+(?:\\.\\d+)?))`),
+    new RegExp(
+      `(?:^|[,\\s])(?:["'])?${escapedProperty}(?:["'])?\\s*:\\s*(?:(["'\x60])([\\s\\S]*?)\\1|(-?\\d+(?:_\\d+)*(?:\\.\\d+)?))`,
+    ),
   );
   return match?.[2] ?? match?.[3];
 }
 
 function hasJavascriptProperty(objectBody: string, property: string): boolean {
   const escapedProperty = property.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`(?:^|[,\\s])${escapedProperty}\\s*:`).test(objectBody);
+  return new RegExp(`(?:^|[,\\s])(?:["'])?${escapedProperty}(?:["'])?\\s*:`).test(objectBody);
 }
 
 function pollingTargetIdFromNormalizedCommand(
@@ -947,6 +968,10 @@ export function detectNoisyPolling(params: {
     reason: "repeated queued checks are waking the model and replaying accumulated context",
   });
 
+  const retainedRecords = records.length > MAX_INCIDENT_RETAINED_CASES
+    ? records.slice(-MAX_INCIDENT_RETAINED_CASES)
+    : records;
+
   return {
     alert: {
       alertId: [
@@ -974,11 +999,11 @@ export function detectNoisyPolling(params: {
       totalOutputChars,
       updatedAt: now,
     },
-    cases: Object.fromEntries(records.map((record) => [
+    cases: Object.fromEntries(retainedRecords.map((record) => [
       record.invocationId,
       { outputChars: record.outputChars },
     ])),
-    invocationIds: records.map((record) => record.invocationId),
+    invocationIds: retainedRecords.map((record) => record.invocationId),
     lookbackSince,
   };
 }

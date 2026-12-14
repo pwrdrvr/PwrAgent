@@ -1036,6 +1036,80 @@ describe("DesktopBackendRegistry", () => {
     }
   });
 
+  it("keeps SQLite reads O(1) and IPC broadcasts O(log n) across 200 rapid empty wait polls", async () => {
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["turn/start", "turn/steer"] },
+    });
+    const readRecentThreadToolInvocations = vi.fn(() => []);
+    const upsertThreadToolInvocation = vi.fn(
+      async (params: { invocation: ThreadToolInvocationRecord }) => params.invocation,
+    );
+    const upsertThreadToolInvocationAlert = vi.fn(
+      async (params: { alert: ThreadToolInvocationAlert }) => params.alert,
+    );
+    const claim = vi.fn(() => true);
+    const overlayStore = {
+      ...createOverlayStoreMock({ executionMode: "full-access" }),
+      claimMonitorJobSuggestion: claim,
+      readRecentThreadToolInvocations,
+      upsertThreadToolInvocation,
+      upsertThreadToolInvocationAlert,
+    };
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      overlayStore: overlayStore as never,
+      resolveToolOutputAlertPolicy: () => ({
+        outputCapHitsEnabled: false,
+        repeatedLargeOutputsEnabled: false,
+        repeatedLargeOutputMinimumCalls: 5,
+        repeatedLargeOutputMinimumPercent: 50,
+        repeatedQueuedChecksEnabled: true,
+        monitorJobSuggestionsEnabled: true,
+      }),
+    });
+    const ledger = registryModules(registry).threadUsageLedger;
+    const emitSpy = vi.spyOn(ledger, "emitThreadToolAccountingUpdated");
+    const now = vi.spyOn(Date, "now");
+    try {
+      const turn = await registry.startTurn({
+        backend: "codex",
+        threadId: "thread-1",
+        input: [{ type: "text", text: "Wait for long job" }],
+      });
+      const steer = vi.spyOn(registry, "steerTurn");
+      for (let index = 0; index < 200; index += 1) {
+        now.mockReturnValue(1_000_000 + index * 500);
+        await ledger.recordToolInvocationAccounting({
+          backend: "codex",
+          notification: {
+            method: "item/completed",
+            params: {
+              threadId: "thread-1",
+              turnId: turn.turnId,
+              item: {
+                id: `wait-${index}`,
+                type: "functionCallOutput",
+                name: "wait",
+                namespace: null,
+                output: "Script running with cell ID 42\nOutput:\n(empty)",
+              },
+            },
+          },
+        } as unknown as AgentEvent);
+      }
+      await vi.waitFor(() => expect(steer).toHaveBeenCalledTimes(1));
+      expect(upsertThreadToolInvocation).not.toHaveBeenCalled();
+      // SQLite lookback is only needed before the in-memory volatile window fills.
+      expect(readRecentThreadToolInvocations.mock.calls.length).toBeLessThanOrEqual(5);
+      // Doubling alert boundaries (5, 10, 20, 40, 80, 160) keep both SQLite alerts and IPC broadcasts O(log n).
+      expect(upsertThreadToolInvocationAlert.mock.calls.length).toBeLessThanOrEqual(8);
+      expect(emitSpy.mock.calls.length).toBeLessThanOrEqual(8);
+    } finally {
+      now.mockRestore();
+      await registry.close();
+    }
+  });
+
   it("replays total spend until renderer acknowledgement, then suppresses it", async () => {
     const activeLine: ThreadUsageLineRecord = {
       backend: "codex",

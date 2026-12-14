@@ -186,7 +186,16 @@ export class MonitorJobSuggestionDetector {
     const signal = pollingSignal(record);
     if (!signal && !ciWait) {
       // Productive non-polling work breaks a consecutive empty-poll streak.
-      state.emptyStreaks.clear();
+      // Do not clear on a bare empty unknown `exec` item, because a Code Mode
+      // `functionCallOutput` (omitting script arguments) can race ahead of
+      // `observeCodexCodeModeOutput` for the same cell.
+      const isBareEmptyExec =
+        record.toolName === "exec"
+        && record.category === "unknown"
+        && (record.emptyPollOutput === true || record.outputChars === 0);
+      if (!isBareEmptyExec) {
+        state.emptyStreaks.clear();
+      }
       return undefined;
     }
     if (ciWait) {

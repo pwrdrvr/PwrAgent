@@ -21,6 +21,7 @@ import {
   detectNoisyPolling,
   extractPollingYieldTimeMs,
   isEmptyPollingOutput,
+  mergeLargeToolOutputIncident,
   normalizeCodeModePollingCommand,
   pollingMetadataFromNotification,
   toolInvocationFromNotification,
@@ -482,5 +483,124 @@ describe("Codex empty and short-lived wait/write_stdin polling detection propert
     expect(acpOrientation).not.toContain("write_stdin");
     expect(TOKEN_MISER_CODE_MODE_TOOL_DESCRIPTION_GUIDANCE).toContain("yield_time_ms");
     expect(TIGHT_POLLING_SUGGESTION).toContain("60000-300000 ms");
+  });
+
+  it("handles JSON-quoted keys, numeric separators, and non-empty quoted chars in Code Mode exec scripts", () => {
+    const quotedPoll = 'const r = await tools.write_stdin({ "session_id": 27324, "chars": "", "yield_time_ms": 1_000 }); text(r.output);';
+    expect(normalizeCodeModePollingCommand(quotedPoll)).toEqual({
+      category: "polling",
+      normalizedCommand: "poll session 27324",
+    });
+    expect(extractPollingYieldTimeMs({
+      toolName: "exec",
+      args: { input: quotedPoll },
+    })).toBe(1_000);
+
+    // Pinned MBT counterexample: quoted `"chars": "q"` is a stdin write, never a read-only poll.
+    const quotedWrite = 'const r = await tools.write_stdin({ session_id: 27324, "chars": "q", "yield_time_ms": 1000 }); text(r.output);';
+    expect(normalizeCodeModePollingCommand(quotedWrite)).toBeUndefined();
+  });
+
+  it("does not lose an empty-poll streak when an empty unknown exec item/completed arrives before observeCodexCodeModeOutput", () => {
+    const detector = new MonitorJobSuggestionDetector();
+    // Call 0 arrives from observeCodexCodeModeOutput with full script + yield_time_ms=1000.
+    expect(detector.observeWithReason({
+      backend: "codex",
+      threadId: "thread-1",
+      turnId: "turn-1",
+      invocationId: "tool:codex:thread-1:turn-1:call-0",
+      toolName: "exec",
+      category: "polling",
+      normalizedCommand: "poll session 27324",
+      observedAt: 1_000_000,
+      outputChars: 0,
+      emptyPollOutput: true,
+      yieldTimeMs: 1_000,
+    })).toBeUndefined();
+
+    // Call 1's bare item/completed (functionCallOutput without script args) races ahead of HTTP reducer observation.
+    expect(detector.observeWithReason({
+      backend: "codex",
+      threadId: "thread-1",
+      turnId: "turn-1",
+      invocationId: "tool:codex:thread-1:turn-1:call-1",
+      toolName: "exec",
+      category: "unknown",
+      normalizedCommand: "exec",
+      observedAt: 1_001_000,
+      outputChars: 0,
+      emptyPollOutput: true,
+    })).toBeUndefined();
+
+    // Call 1's observeCodexCodeModeOutput arrives 5ms later with full script args and must still trigger tight-poll!
+    expect(detector.observeWithReason({
+      backend: "codex",
+      threadId: "thread-1",
+      turnId: "turn-1",
+      invocationId: "tool:codex:thread-1:turn-1:call-1",
+      toolName: "exec",
+      category: "polling",
+      normalizedCommand: "poll session 27324",
+      observedAt: 1_001_005,
+      outputChars: 0,
+      emptyPollOutput: true,
+      yieldTimeMs: 1_000,
+    })).toBe("tight-poll");
+  });
+
+  it("keeps noisy-polling alert invocationIds bounded and counts exact without double-counting across 400 rapid polls", () => {
+    let aggregate: ReturnType<typeof mergeLargeToolOutputIncident>["aggregate"] | undefined;
+    let totalReturnedIds = 0;
+    let expectedTotalChars = 0;
+    const recent: Array<ThreadToolInvocationRecord & { emptyPollOutput?: boolean; yieldTimeMs?: number }> = [];
+    for (let i = 0; i < 400; i += 1) {
+      const outputChars = 48 + (i % 7);
+      expectedTotalChars += outputChars;
+      const record: ThreadToolInvocationRecord & { emptyPollOutput?: boolean; yieldTimeMs?: number } = {
+        backend: "codex",
+        category: "polling",
+        debugLines: 0,
+        emptyPollOutput: true,
+        errorLines: 0,
+        estimatedOutputTokens: 0,
+        infoLines: 0,
+        invocationId: `wait-${i}`,
+        itemId: `wait-${i}`,
+        noisy: false,
+        normalizedCommand: "wait cell 42",
+        observedAt: 1_800_000_000_000 + i * 500,
+        outputChars,
+        outputLines: 0,
+        outputTruncated: false,
+        sessionId: "42",
+        status: "completed",
+        threadId: "thread-1",
+        toolName: "wait",
+        turnId: "turn-1",
+        updatedAt: 1_800_000_000_000 + i * 500,
+        warningLines: 0,
+        yieldTimeMs: 500,
+      };
+      const detection = detectNoisyPolling({
+        current: record,
+        now: record.observedAt,
+        recent,
+      });
+      recent.push(record);
+      if (detection) {
+        const merged = mergeLargeToolOutputIncident({
+          current: aggregate,
+          detection,
+        });
+        aggregate = merged.aggregate;
+        totalReturnedIds += merged.aggregate.alert.invocationIds?.length ?? 0;
+      }
+    }
+    expect(aggregate?.alert.invocationCount).toBe(400);
+    expect(aggregate?.alert.totalOutputChars).toBe(expectedTotalChars);
+    expect(aggregate?.alert.worstOutputChars).toBe(54);
+    // Bounded retained IDs prevent O(n^2) case-map growth and IPC payload blowup.
+    expect(aggregate?.alert.invocationIds?.length ?? 0).toBeLessThanOrEqual(64);
+    expect(totalReturnedIds).toBeLessThanOrEqual(400 * 64);
   });
 });

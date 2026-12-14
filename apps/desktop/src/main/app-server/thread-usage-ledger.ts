@@ -2805,6 +2805,7 @@ export class ThreadUsageLedger {
       notification: event.notification,
       hadOutputDeltaSinceLastPoll,
     });
+    let observedForAccounting: ThreadToolInvocationRecord | undefined;
     if (
       (event.notification.method === "item/completed"
         || event.notification.method === "item/commandExecution/terminalInteraction")
@@ -2827,6 +2828,7 @@ export class ThreadUsageLedger {
         includeSmallTools: true,
         now,
       });
+      observedForAccounting = observed;
       if (observed) {
         const suggestionKind = this.monitorJobSuggestionDetector.observeWithReason({
           ...observed,
@@ -2902,12 +2904,30 @@ export class ThreadUsageLedger {
     const largeOutputThresholdChars = toolOutputWarningChars(
       toolOutputAlertPolicy.repeatedLargeOutputMinimumPercent,
     );
-    const invocation = toolInvocationFromNotification({
-      backend: event.backend,
-      largeOutputThresholdChars,
-      notification: event.notification,
-      now,
-    });
+    const observedItemType = event.notification.method === "item/completed"
+      ? readNotificationItemType(event.notification)
+      : undefined;
+    const invocation = observedForAccounting
+      ? (
+          (
+            observedItemType === "commandExecution"
+            || (event.notification.method === "item/commandExecution/terminalInteraction"
+              && observedForAccounting.category === "polling")
+            || observedForAccounting.toolName === "wait"
+            || (observedForAccounting.toolName === "write_stdin"
+              && event.notification.method !== "item/commandExecution/terminalInteraction")
+            || observedForAccounting.category === "polling"
+            || observedForAccounting.outputChars >= largeOutputThresholdChars
+          )
+            ? observedForAccounting
+            : undefined
+        )
+      : toolInvocationFromNotification({
+          backend: event.backend,
+          largeOutputThresholdChars,
+          notification: event.notification,
+          now,
+        });
     if (!invocation) {
       return;
     }
@@ -3015,6 +3035,8 @@ export class ThreadUsageLedger {
     const volatileRecent = isVolatileDeferredCheck
       ? this.readVolatileDeferredChecks(invocationWithStreamedOutput, now)
       : [];
+    const shouldReadPersistedRecent =
+      !isVolatileDeferredCheck || volatileRecent.length < 5;
     const rawPollingDetection =
       toolOutputAlertPolicy.repeatedQueuedChecksEnabled
       && typeof this.context.stores.toolAccounting.readRecentThreadToolInvocations === "function"
@@ -3023,22 +3045,24 @@ export class ThreadUsageLedger {
           now,
           recent: [
             ...volatileRecent,
-            ...this.context.stores.toolAccounting.readRecentThreadToolInvocations({
-              backend: invocationWithStreamedOutput.backend,
-              limit:
-                invocationWithStreamedOutput.toolName === "commandExecution"
-                  ? 50
-                  : 12,
-              ...(invocationWithStreamedOutput.toolName === "wait"
-                ? {}
-                : {
-                    processId: invocationWithStreamedOutput.processId,
-                    sessionId: invocationWithStreamedOutput.sessionId,
-                  }),
-              since: toolAccountingLookbackSince(now),
-              threadId: invocationWithStreamedOutput.threadId,
-              toolName: invocationWithStreamedOutput.toolName,
-            }),
+            ...(shouldReadPersistedRecent
+              ? this.context.stores.toolAccounting.readRecentThreadToolInvocations({
+                  backend: invocationWithStreamedOutput.backend,
+                  limit:
+                    invocationWithStreamedOutput.toolName === "commandExecution"
+                      ? 50
+                      : 12,
+                  ...(invocationWithStreamedOutput.toolName === "wait"
+                    ? {}
+                    : {
+                        processId: invocationWithStreamedOutput.processId,
+                        sessionId: invocationWithStreamedOutput.sessionId,
+                      }),
+                  since: toolAccountingLookbackSince(now),
+                  threadId: invocationWithStreamedOutput.threadId,
+                  toolName: invocationWithStreamedOutput.toolName,
+                })
+              : []),
           ],
         })
       : undefined;
@@ -3116,7 +3140,7 @@ export class ThreadUsageLedger {
           pollingDetection.alert.invocationCount,
         );
       }
-      if (pollingDetection && pollingIncident?.shouldNotify) {
+      if (pollingDetection && shouldPersistPollingAlert && pollingIncident?.shouldNotify) {
         await this.emitThreadToolAccountingUpdated({
           backend: invocationWithStreamedOutput.backend,
           threadId: invocationWithStreamedOutput.threadId,
@@ -3338,6 +3362,7 @@ export class ThreadUsageLedger {
       this.volatileDeferredCheckInvocations.get(key) ?? []
     ).filter((record) => record.observedAt >= toolAccountingLookbackSince(now));
     if (recent.length > 0) {
+      this.volatileDeferredCheckInvocations.delete(key);
       this.volatileDeferredCheckInvocations.set(key, recent);
     } else {
       this.volatileDeferredCheckInvocations.delete(key);
@@ -3350,8 +3375,16 @@ export class ThreadUsageLedger {
     now: number,
   ): void {
     const key = [invocation.backend, invocation.threadId].join(":");
-    const recent = this.readVolatileDeferredChecks(invocation, now);
-    this.volatileDeferredCheckInvocations.set(key, [...recent, invocation]);
+    const recent = this.readVolatileDeferredChecks(invocation, now)
+      .filter((record) => record.invocationId !== invocation.invocationId);
+    const next = [...recent, invocation].slice(-64);
+    this.volatileDeferredCheckInvocations.delete(key);
+    this.volatileDeferredCheckInvocations.set(key, next);
+    if (this.volatileDeferredCheckInvocations.size > 128) {
+      this.volatileDeferredCheckInvocations.delete(
+        this.volatileDeferredCheckInvocations.keys().next().value!,
+      );
+    }
   }
 
   private scheduleStreamedToolInvocationFlush(): void {
