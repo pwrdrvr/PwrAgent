@@ -114,6 +114,8 @@ type ThreadEntry = {
   lastFill?: ContextFill;
   /** Most recent turnId whose `turn-ended` event was applied on `entry.chain`. */
   lastEndedTurnId?: string;
+  /** Monotonic count of `turn-ended` events applied on `entry.chain`, disambiguating unnamed turn-ends. */
+  turnEndedSeq: number;
   published?: string;
 };
 
@@ -209,17 +211,22 @@ export class ThreadAutoCompactionMonitor {
    */
   notePendingWait(target: { backend: AppServerBackendKind; threadId: string }): void {
     const capturedTurnId = this.host.activeTurnId(target);
+    const capturedEndedSeq = this.threads.get(this.key(target.backend, target.threadId))?.turnEndedSeq ?? 0;
     const work = async (entry: ThreadEntry) => {
-      if (entry.state.phase !== "armed") return;
       const liveTurnId = this.host.activeTurnId(entry);
       // If a turn was active when notePendingWait was called and its turn-ended has not
       // yet run on entry.chain, keep treating this wait as registered during that turn
       // even if activeTurnId cleared before work ran or while awaiting model resolution.
       const capturedEnded = capturedTurnId !== undefined
+        && entry.turnEndedSeq !== capturedEndedSeq
         && (entry.lastEndedTurnId === "*" || entry.lastEndedTurnId === capturedTurnId);
       const effectiveTurnId = liveTurnId
         ?? (capturedTurnId !== undefined && !capturedEnded ? capturedTurnId : undefined);
       const running = effectiveTurnId !== undefined;
+      if (
+        entry.state.phase !== "armed"
+        && !(running && (entry.state.phase === "verifying" || entry.state.phase === "due"))
+      ) return;
       if (!running && (entry.state.lastActivityAt === undefined || entry.state.lastFill === undefined)) {
         return;
       }
@@ -232,7 +239,13 @@ export class ThreadAutoCompactionMonitor {
         return;
       }
       const rules = this.resolveRules();
-      if (entry.state.phase !== "armed") return;
+      if (
+        entry.state.phase !== "armed"
+        && !(running && (entry.state.phase === "verifying" || entry.state.phase === "due"))
+      ) return;
+      if (!running && (entry.state.lastActivityAt === undefined || entry.state.lastFill === undefined)) {
+        return;
+      }
       if (running && entry.state.preSleepPending && entry.state.preSleepTriggerTokens !== undefined) {
         return;
       }
@@ -245,7 +258,15 @@ export class ThreadAutoCompactionMonitor {
         reportedContextWindow: entry.lastFill.reportedContextWindow,
       });
       const preSleepTriggerTokens = entry.threshold?.preSleepTriggerTokens;
-      if (preSleepTriggerTokens === undefined) return;
+      if (preSleepTriggerTokens === undefined) {
+        if (running && !model) {
+          await this.apply(entry, {
+            kind: "wait-registered",
+            context: await this.context(entry, { includeSupport: false, forcedRunningTurnId: effectiveTurnId }),
+          });
+        }
+        return;
+      }
       if (running) {
         await this.apply(entry, {
           kind: "wait-registered",
@@ -317,9 +338,9 @@ export class ThreadAutoCompactionMonitor {
       case "turn/started": {
         const started = (notification as Notification<"turn/started">).params;
         const turnId = compactionTurnId(event.backend, threadId, started.turn?.id ?? started.turnId);
-        if (!turnId) return;
         this.enqueueKnown(event.backend, threadId, (entry) => {
           entry.lastEndedTurnId = undefined;
+          if (!turnId) return;
           return this.apply(entry, { kind: "turn-started", turnId });
         });
         return;
@@ -336,6 +357,7 @@ export class ThreadAutoCompactionMonitor {
             ? "failed"
             : "cancelled";
         const work = async (entry: ThreadEntry) => {
+          entry.turnEndedSeq += 1;
           entry.lastEndedTurnId = rawEndedTurnId ?? "*";
           if (outcome === "completed") await this.refreshIdlePolicy(entry);
           const preSleepReady = outcome === "completed"
@@ -392,7 +414,7 @@ export class ThreadAutoCompactionMonitor {
     const key = this.key(backend, threadId);
     let entry = this.threads.get(key);
     if (!entry) {
-      entry = { backend, threadId, state: INITIAL_AUTO_COMPACTION_STATE, chain: Promise.resolve() };
+      entry = { backend, threadId, state: INITIAL_AUTO_COMPACTION_STATE, chain: Promise.resolve(), turnEndedSeq: 0 };
       this.threads.set(key, entry);
     }
     const target = entry;
@@ -476,7 +498,9 @@ export class ThreadAutoCompactionMonitor {
       ? options.model
       : entry.lastModel ?? await this.host.resolveThreadModel(entry);
     if (model) entry.lastModel = model;
-    const promptCacheTier = await this.host.resolvePromptCacheTier?.(entry);
+    const promptCacheTier = entry.backend === "claude"
+      ? await this.host.resolvePromptCacheTier?.(entry)
+      : undefined;
     entry.idlePolicy = resolveIdleAutoCompactionPolicy({
       rules,
       backend: entry.backend,
@@ -539,8 +563,12 @@ export class ThreadAutoCompactionMonitor {
       reportedContextWindow: fill.reportedContextWindow,
     });
     await this.refreshIdlePolicy(entry, { rules, model });
+    const inOwnCompactionTurn = entry.state.phase === "armed"
+      && entry.state.ignoreTurnEndCompactionTurn === true
+      && this.host.activeTurnId(entry) !== undefined;
     const canDispatchOnFill =
       !entry.startReadiness
+      && !inOwnCompactionTurn
       && entry.threshold !== undefined
       && fill.usedTokens >= entry.threshold.triggerTokens
       && (

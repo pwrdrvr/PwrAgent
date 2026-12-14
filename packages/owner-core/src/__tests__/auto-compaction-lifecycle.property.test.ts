@@ -1514,38 +1514,140 @@ describe("pre-sleep compaction on wait registration", () => {
     expect(step.state.lastActivityAt).toBeUndefined();
   });
 
+  // Shrunk MBT counterexample (seed 2129446331): on a deferred-fill provider, a fill arriving
+  // during `starting` or `compacting` (e.g. summarization usage slightly below dispatchedAtTokens)
+  // must not settle compaction early or leave stale pre-compaction lastFill after turn-ended.
+  it("ignores deferred-fill summarization fills during starting and compacting so lastFill stays cleared on completion", () => {
+    const agyIdle: AutoCompactionContext = { turnRunning: false, canSteer: false, canStart: "yes", reportsFillOnNextTurn: true };
+    const agyRunning: AutoCompactionContext = { turnRunning: true, turnId: "c-1", canSteer: false, canStart: "yes", reportsFillOnNextTurn: true };
+    let step = stepAutoCompaction(INITIAL_AUTO_COMPACTION_STATE, { kind: "turn-started", turnId: "u-1" });
+    step = stepAutoCompaction(step.state, { kind: "fill", usedTokens: 180_000, threshold, context: { ...agyRunning, turnId: "u-1" } });
+    step = stepAutoCompaction(step.state, { kind: "wait-registered", preSleepTriggerTokens: preSleepTrigger, context: { ...agyRunning, turnId: "u-1" } });
+    step = stepAutoCompaction(step.state, { kind: "turn-ended", turnId: "u-1", outcome: "completed", now: 10_000, context: agyIdle });
+    expect(step.command).toEqual({ kind: "start-compact", usedTokens: 180_000, triggerTokens: preSleepTrigger, reason: "pre-sleep" });
+    // Summarization call usage slightly below 180,000 during starting and compacting must not settle early.
+    step = stepAutoCompaction(step.state, { kind: "fill", usedTokens: 179_000, threshold, context: agyIdle });
+    expect(step.state.evidence).toBeUndefined();
+    step = stepAutoCompaction(step.state, { kind: "turn-started", turnId: "c-1" });
+    step = stepAutoCompaction(step.state, { kind: "dispatch-accepted", turnId: "c-1", context: agyRunning });
+    expect(step.state.phase).toBe("compacting");
+    step = stepAutoCompaction(step.state, { kind: "fill", usedTokens: 178_000, threshold, context: agyRunning });
+    expect(step.state.phase).toBe("compacting");
+    step = stepAutoCompaction(step.state, { kind: "turn-ended", turnId: "c-1", outcome: "completed", now: 12_000, context: agyIdle });
+    expect(step.state.phase).toBe("armed");
+    expect(step.state.lastFill).toBeUndefined();
+    expect(step.state.lastActivityAt).toBeUndefined();
+  });
+
+  // Shrunk MBT counterexample (seed 1708183519): compaction-observed + fill during starting
+  // on a deferred-fill provider must still leave lastFill cleared when dispatch-accepted settles.
+  it("clears lastFill when compaction-observed and a trailing fill precede dispatch-accepted on a deferred-fill provider", () => {
+    const agyIdle: AutoCompactionContext = { turnRunning: false, canSteer: false, canStart: "yes", reportsFillOnNextTurn: true };
+    const agyRunning: AutoCompactionContext = { turnRunning: true, turnId: "c-1", canSteer: false, canStart: "yes", reportsFillOnNextTurn: true };
+    let step = stepAutoCompaction(INITIAL_AUTO_COMPACTION_STATE, { kind: "fill", usedTokens: 415_000, threshold, context: agyIdle });
+    expect(step.command?.kind).toBe("start-compact");
+    step = stepAutoCompaction(step.state, { kind: "compaction-observed", context: agyIdle });
+    step = stepAutoCompaction(step.state, { kind: "fill", usedTokens: 180_000, threshold, context: agyIdle });
+    step = stepAutoCompaction(step.state, { kind: "turn-started", turnId: "c-1" });
+    step = stepAutoCompaction(step.state, { kind: "dispatch-accepted", turnId: "c-1", context: agyRunning });
+    expect(step.state.phase).toBe("armed");
+    expect(step.state.lastFill).toBeUndefined();
+    step = stepAutoCompaction(step.state, { kind: "turn-ended", turnId: "c-1", outcome: "completed", now: 12_000, context: agyIdle });
+    expect(step.state.lastFill).toBeUndefined();
+    expect(step.state.lastActivityAt).toBeUndefined();
+  });
+
+  // Shrunk MBT counterexample (seed 2121416): preSleepPending armed during a running turn must
+  // survive a brief excursion into `due` and back to `armed` before turn end.
+  it("preserves preSleepPending when a running turn briefly enters due and then dips below threshold", () => {
+    const runningCtx: AutoCompactionContext = { turnRunning: true, turnId: "u-1", canSteer: false, canStart: "yes" };
+    const idleCtx: AutoCompactionContext = { turnRunning: false, canSteer: false, canStart: "yes" };
+    let step = stepAutoCompaction(INITIAL_AUTO_COMPACTION_STATE, { kind: "turn-started", turnId: "u-1" });
+    step = stepAutoCompaction(step.state, { kind: "fill", usedTokens: 20_000, threshold, context: runningCtx });
+    step = stepAutoCompaction(step.state, { kind: "wait-registered", preSleepTriggerTokens: preSleepTrigger, context: runningCtx });
+    step = stepAutoCompaction(step.state, { kind: "fill", usedTokens: 415_000, threshold, context: runningCtx });
+    expect(step.state.phase).toBe("due");
+    step = stepAutoCompaction(step.state, { kind: "fill", usedTokens: 408_000, threshold, context: runningCtx });
+    expect(step.state.phase).toBe("armed");
+    expect(step.state.preSleepPending).toBe(true);
+    step = stepAutoCompaction(step.state, { kind: "turn-ended", turnId: "u-1", outcome: "completed", now: 10_000, context: idleCtx });
+    expect(step.command).toEqual({ kind: "start-compact", usedTokens: 408_000, triggerTokens: preSleepTrigger, reason: "pre-sleep" });
+  });
+
+  // Running-turn wait-registered while verifying a prior deferred-fill compaction must still
+  // fire pre-sleep if the turn's fresh fill confirms shrink yet exceeds preSleepTriggerTokens.
+  it("keeps running-turn wait-registered across verifying -> armed while ignoring idle waits in verifying", () => {
+    const agyIdle: AutoCompactionContext = { turnRunning: false, canSteer: false, canStart: "yes", reportsFillOnNextTurn: true };
+    const agyRunning: AutoCompactionContext = { turnRunning: true, turnId: "c-1", canSteer: false, canStart: "yes", reportsFillOnNextTurn: true };
+    let step = stepAutoCompaction(INITIAL_AUTO_COMPACTION_STATE, { kind: "fill", usedTokens: 415_000, threshold, context: agyIdle });
+    step = stepAutoCompaction(step.state, { kind: "turn-started", turnId: "c-1" });
+    step = stepAutoCompaction(step.state, { kind: "dispatch-accepted", turnId: "c-1", context: agyRunning });
+    step = stepAutoCompaction(step.state, { kind: "turn-ended", turnId: "c-1", outcome: "completed", now: 10_000, context: agyIdle });
+    expect(step.state.phase).toBe("verifying");
+    // Late trailing idle fill and idle wait in verifying must neither pollute lastFill nor compact.
+    step = stepAutoCompaction(step.state, { kind: "fill", usedTokens: 420_000, threshold, context: agyIdle });
+    expect(step.state.phase).toBe("verifying");
+    expect(step.state.lastFill).toBeUndefined();
+    step = stepAutoCompaction(step.state, { kind: "wait-registered", preSleepTriggerTokens: preSleepTrigger, now: 10_500, warmCacheWindowMs: 5 * 60_000, context: agyIdle });
+    expect(step.command).toBeUndefined();
+    // Next user turn registers a wait before its first fill, then reports 195,000 (< 409,600, >= 150,000).
+    step = stepAutoCompaction(step.state, { kind: "turn-started", turnId: "u-2" });
+    step = stepAutoCompaction(step.state, { kind: "wait-registered", preSleepTriggerTokens: preSleepTrigger, context: { ...agyRunning, turnId: "u-2" } });
+    expect(step.state.preSleepPending).toBe(true);
+    step = stepAutoCompaction(step.state, { kind: "fill", usedTokens: 195_000, threshold, context: { ...agyRunning, turnId: "u-2" } });
+    expect(step.state.phase).toBe("armed");
+    expect(step.state.preSleepPending).toBe(true);
+    step = stepAutoCompaction(step.state, { kind: "turn-ended", turnId: "u-2", outcome: "completed", now: 20_000, context: agyIdle });
+    expect(step.command).toEqual({ kind: "start-compact", usedTokens: 195_000, triggerTokens: preSleepTrigger, reason: "pre-sleep" });
+  });
+
   type UnifiedOp =
     | { kind: "fill"; used: number }
     | { kind: "start-turn" }
-    | { kind: "end-turn"; outcome: "completed" | "failed" | "cancelled" }
+    | { kind: "end-turn"; outcome: "completed" | "failed" | "cancelled"; omitTurnId?: boolean }
     | { kind: "advance-clock"; ms: number }
     | { kind: "idle-tick" }
     | { kind: "wait-registered" }
-    | { kind: "provider-compaction" }
+    | { kind: "provider-compaction"; omitTurnId?: boolean }
     | { kind: "accept" }
     | { kind: "refuse" }
     | { kind: "defer" }
     | { kind: "settle-timeout" }
     | { kind: "reset" }
+    | { kind: "set-rule-enabled"; enabled: boolean }
     | { kind: "set-start"; canStart: AutoCompactionContext["canStart"] };
 
   const unifiedOpArb: fc.Arbitrary<UnifiedOp> = fc.oneof(
-    { weight: 5, arbitrary: fc.constantFrom(20_000, 100_000, 150_000, 180_000, 360_000, 415_000).map((used) => ({ kind: "fill" as const, used })) },
+    {
+      weight: 6,
+      arbitrary: fc.constantFrom(20_000, 100_000, 150_000, 179_000, 180_000, 360_000, 408_000, 415_000)
+        .map((used) => ({ kind: "fill" as const, used })),
+    },
     { weight: 4, arbitrary: fc.constant({ kind: "start-turn" as const }) },
     {
       weight: 4,
-      arbitrary: fc.constantFrom<"completed" | "failed" | "cancelled">("completed", "completed", "failed", "cancelled")
-        .map((outcome) => ({ kind: "end-turn" as const, outcome })),
+      arbitrary: fc.record({
+        kind: fc.constant("end-turn" as const),
+        outcome: fc.constantFrom<"completed" | "failed" | "cancelled">("completed", "completed", "failed", "cancelled"),
+        omitTurnId: fc.boolean(),
+      }),
     },
     { weight: 4, arbitrary: fc.constantFrom(-30_000, 10_000, 180_000, 120_000, 300_000, 2_600_000).map((ms) => ({ kind: "advance-clock" as const, ms })) },
     { weight: 3, arbitrary: fc.constant({ kind: "idle-tick" as const }) },
     { weight: 5, arbitrary: fc.constant({ kind: "wait-registered" as const }) },
-    { weight: 3, arbitrary: fc.constant({ kind: "provider-compaction" as const }) },
+    {
+      weight: 3,
+      arbitrary: fc.record({
+        kind: fc.constant("provider-compaction" as const),
+        omitTurnId: fc.boolean(),
+      }),
+    },
     { weight: 5, arbitrary: fc.constant({ kind: "accept" as const }) },
     { weight: 2, arbitrary: fc.constant({ kind: "refuse" as const }) },
     { weight: 2, arbitrary: fc.constant({ kind: "defer" as const }) },
     { weight: 2, arbitrary: fc.constant({ kind: "settle-timeout" as const }) },
     { weight: 1, arbitrary: fc.constant({ kind: "reset" as const }) },
+    { weight: 1, arbitrary: fc.boolean().map((enabled) => ({ kind: "set-rule-enabled" as const, enabled })) },
     {
       weight: 1,
       arbitrary: fc.constantFrom<AutoCompactionContext["canStart"]>("yes", "blocked", "unsupported")
@@ -1574,12 +1676,15 @@ describe("pre-sleep compaction on wait registration", () => {
         let turnId: string | undefined;
         let nextTurn = 1;
         let canStart: AutoCompactionContext["canStart"] = "yes";
+        let ruleEnabled = true;
         let open: (AutoCompactionCommand & { kind: "steer-compact" | "start-compact" }) | undefined;
         let awaitingFreshFill = false;
+        let userTurnRegisteredWait = false;
+        let userTurnStartedInVerifyingOrArmed = false;
 
-        const ctx = (): AutoCompactionContext => ({
+        const ctx = (omitTurnId = false): AutoCompactionContext => ({
           turnRunning,
-          ...(turnId ? { turnId } : {}),
+          ...(!omitTurnId && turnId ? { turnId } : {}),
           canSteer,
           canStart,
           ...(reportsFillOnNextTurn ? { reportsFillOnNextTurn: true } : {}),
@@ -1587,7 +1692,8 @@ describe("pre-sleep compaction on wait registration", () => {
 
         const feed = (input: AutoCompactionInput) => {
           const before = state;
-          if (input.kind === "fill") {
+          const inCompactionTurn = turnRunning && turnId?.startsWith("c-") === true;
+          if (input.kind === "fill" && !(reportsFillOnNextTurn && (inCompactionTurn || before.phase === "starting" || before.phase === "compacting"))) {
             awaitingFreshFill = false;
           }
           const step = stepAutoCompaction(state, input);
@@ -1623,6 +1729,7 @@ describe("pre-sleep compaction on wait registration", () => {
           // Track when a compaction completed without a fresh post-compaction fill.
           if (input.kind === "compaction-observed") {
             awaitingFreshFill = true;
+            userTurnRegisteredWait = false;
           } else if (
             input.kind === "turn-ended"
             && input.outcome === "completed"
@@ -1641,6 +1748,8 @@ describe("pre-sleep compaction on wait registration", () => {
           } else if (input.kind === "reset") {
             awaitingFreshFill = false;
             open = undefined;
+            userTurnRegisteredWait = false;
+            userTurnStartedInVerifyingOrArmed = false;
           }
 
           return step;
@@ -1649,15 +1758,18 @@ describe("pre-sleep compaction on wait registration", () => {
         for (const op of ops) {
           switch (op.kind) {
             case "fill":
+              if (!ruleEnabled) userTurnRegisteredWait = false;
               feed({
                 kind: "fill",
                 usedTokens: op.used,
-                threshold: { ...threshold, duringTurn, preSleepTriggerTokens: preSleepTrigger },
+                ...(ruleEnabled ? { threshold: { ...threshold, duringTurn, preSleepTriggerTokens: preSleepTrigger } } : {}),
                 context: ctx(),
               });
               break;
             case "start-turn":
               if (!turnRunning && !open) {
+                userTurnRegisteredWait = false;
+                userTurnStartedInVerifyingOrArmed = state.phase === "armed" || state.phase === "verifying";
                 turnRunning = true;
                 turnId = `u-${nextTurn++}`;
                 feed({ kind: "turn-started", turnId });
@@ -1667,18 +1779,42 @@ describe("pre-sleep compaction on wait registration", () => {
               if (turnRunning) {
                 const ended = turnId;
                 const wasCompactionTurn = ended?.startsWith("c-") === true;
+                const beforeEnd = state;
                 turnRunning = false;
                 turnId = undefined;
-                feed({
+                const step = feed({
                   kind: "turn-ended",
-                  ...(ended ? { turnId: ended } : {}),
+                  ...(!op.omitTurnId && ended ? { turnId: ended } : {}),
                   outcome: op.outcome,
                   now,
                   context: ctx(),
                 });
                 if (wasCompactionTurn) {
                   expect(state.lastActivityAt, "compaction turn end must never arm lastActivityAt").toBeUndefined();
+                  if (reportsFillOnNextTurn && op.outcome === "completed") {
+                    awaitingFreshFill = true;
+                    expect(state.lastFill, "deferred-fill compaction turn end must not leave stale pre-compaction lastFill").toBeUndefined();
+                  }
+                } else if (
+                  op.outcome === "completed"
+                  && ruleEnabled
+                  && userTurnStartedInVerifyingOrArmed
+                  && userTurnRegisteredWait
+                  && beforeEnd.phase === "armed"
+                  && beforeEnd.ignoreTurnEndId === undefined
+                  && beforeEnd.lastFill !== undefined
+                  && beforeEnd.lastFill >= preSleepTrigger
+                  && canStart === "yes"
+                ) {
+                  expect(step.command, "running-turn wait-registered must fire pre-sleep on clean turn end").toEqual({
+                    kind: "start-compact",
+                    usedTokens: beforeEnd.lastFill,
+                    triggerTokens: preSleepTrigger,
+                    reason: "pre-sleep",
+                  });
                 }
+                userTurnRegisteredWait = false;
+                userTurnStartedInVerifyingOrArmed = false;
               }
               break;
             case "advance-clock":
@@ -1688,6 +1824,9 @@ describe("pre-sleep compaction on wait registration", () => {
               feed({ kind: "idle-tick", now, policy, context: ctx() });
               break;
             case "wait-registered":
+              if (turnRunning && !turnId?.startsWith("c-") && (state.phase === "armed" || state.phase === "verifying")) {
+                userTurnRegisteredWait = true;
+              }
               feed({
                 kind: "wait-registered",
                 preSleepTriggerTokens: preSleepTrigger,
@@ -1697,7 +1836,7 @@ describe("pre-sleep compaction on wait registration", () => {
               });
               break;
             case "provider-compaction":
-              feed({ kind: "compaction-observed", context: ctx() });
+              feed({ kind: "compaction-observed", context: ctx(op.omitTurnId) });
               break;
             case "accept": {
               if (!open) break;
@@ -1737,6 +1876,9 @@ describe("pre-sleep compaction on wait registration", () => {
               if (turnRunning || open) break;
               feed({ kind: "reset" });
               break;
+            case "set-rule-enabled":
+              ruleEnabled = op.enabled;
+              break;
             case "set-start":
               canStart = op.canStart;
               break;
@@ -1763,7 +1905,7 @@ describe("pre-sleep compaction on wait registration", () => {
         feed({ kind: "settle-timeout", context: ctx() });
         drainOpen();
         turnRunning = true;
-        turnId = `u-${nextTurn++}`;
+        turnId = `u-${nextTurn}`;
         feed({ kind: "turn-started", turnId });
         feed({
           kind: "fill",

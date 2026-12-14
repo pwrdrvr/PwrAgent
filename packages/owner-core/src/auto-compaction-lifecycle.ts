@@ -359,8 +359,8 @@ function dispatch(state: AutoCompactionState, context: AutoCompactionContext): A
     ...state,
     phase: "due",
     lastActivityAt: undefined,
-    preSleepPending: undefined,
-    preSleepTriggerTokens: undefined,
+    preSleepPending: context.turnRunning ? state.preSleepPending : undefined,
+    preSleepTriggerTokens: context.turnRunning && state.preSleepPending ? state.preSleepTriggerTokens : undefined,
     ignoreTurnEndId: undefined,
     ignoreTurnEndCompactionTurn: undefined,
     reason: undefined,
@@ -380,6 +380,8 @@ function dispatch(state: AutoCompactionState, context: AutoCompactionContext): A
       return {
         state: {
           ...due,
+          preSleepPending: undefined,
+          preSleepTriggerTokens: undefined,
           phase: "steering",
           reason: "threshold",
           via: "steer",
@@ -401,6 +403,8 @@ function dispatch(state: AutoCompactionState, context: AutoCompactionContext): A
   return {
     state: {
       ...due,
+      preSleepPending: undefined,
+      preSleepTriggerTokens: undefined,
       phase: "starting",
       reason: "threshold",
       via: "start",
@@ -461,10 +465,10 @@ function finishDeferredCompaction(
     // Proactive pre-expiry / pre-sleep compactions never retry or hold on
     // no-shrink; re-arm immediately so a later user turn above the threshold
     // compacts normally.
-    return { state: armed(state, { clearFill: true, clearActivity: true, clearPreSleep: true }) };
+    return { state: armed(state, { clearFill: true, clearActivity: true, clearPreSleep: true, clearIgnoreTurnEnd: true }) };
   }
   const next: AutoCompactionState = {
-    ...armed(state, { clearFill: true, clearActivity: true, clearPreSleep: true }),
+    ...armed(state, { clearFill: true, clearActivity: true, clearPreSleep: true, clearIgnoreTurnEnd: true }),
     phase: "verifying",
     ...(state.reason ? { reason: state.reason } : {}),
     ...(state.via ? { via: state.via } : {}),
@@ -502,11 +506,15 @@ export function stepAutoCompaction(
         // answer is still recorded; idle cache-expiry compactions settle on
         // drop; anything else rests while keeping the idle activity anchor.
         if (state.phase === "steering" || state.phase === "starting") {
-          return { state: { ...state, lastFill: input.usedTokens } };
+          const keepPriorFill = input.context.reportsFillOnNextTurn === true && state.evidence === true;
+          return { state: keepPriorFill ? state : { ...state, lastFill: input.usedTokens } };
         }
         if (state.phase === "compacting") {
           const next = { ...state, lastFill: input.usedTokens };
           if (isProactiveCompactionReason(state.reason)) {
+            if (input.context.reportsFillOnNextTurn && !state.turnEnded) {
+              return { state: next };
+            }
             if (state.dispatchedAtTokens !== undefined && input.usedTokens < state.dispatchedAtTokens) {
               return completed(next, input.context);
             }
@@ -517,6 +525,7 @@ export function stepAutoCompaction(
             : undefined;
           return {
             state: armed(next, {
+              clearFill: input.context.reportsFillOnNextTurn && !state.turnEnded && state.via === "start",
               clearActivity: true,
               clearPreSleep: true,
               ...(ignoreTurnEndId !== undefined
@@ -525,10 +534,13 @@ export function stepAutoCompaction(
             }),
           };
         }
+        const keepPriorFill = isOwnRunningCompactionTurn(state, input.context) && input.context.reportsFillOnNextTurn;
         return {
           state: {
             phase: "armed",
-            lastFill: input.usedTokens,
+            ...(keepPriorFill
+              ? (state.lastFill !== undefined ? { lastFill: state.lastFill } : {})
+              : { lastFill: input.usedTokens }),
             ...(state.lastActivityAt !== undefined ? { lastActivityAt: state.lastActivityAt } : {}),
             ...(state.ignoreTurnEndId !== undefined ? { ignoreTurnEndId: state.ignoreTurnEndId } : {}),
             ...(state.ignoreTurnEndCompactionTurn ? { ignoreTurnEndCompactionTurn: true } : {}),
@@ -549,13 +561,19 @@ export function stepAutoCompaction(
       switch (state.phase) {
         case "armed":
           if (isOwnRunningCompactionTurn(state, input.context)) {
-            return { state: armed(next) };
+            const keepPriorFill = input.context.reportsFillOnNextTurn || !below;
+            return {
+              state: armed(keepPriorFill ? { ...next, lastFill: state.lastFill } : next),
+            };
           }
           return below ? { state: armed(next) } : dispatch(next, input.context);
         case "due":
           return below ? { state: armed(next) } : dispatch(next, input.context);
         case "steering":
         case "starting": {
+          if (input.context.reportsFillOnNextTurn) {
+            return { state: state.evidence ? { ...next, lastFill: state.lastFill } : next };
+          }
           const shrunk = isProactiveCompactionReason(state.reason)
             ? state.dispatchedAtTokens !== undefined && input.usedTokens < state.dispatchedAtTokens
             : below;
@@ -564,6 +582,9 @@ export function stepAutoCompaction(
         case "resume":
           return { state: next };
         case "compacting":
+          if (input.context.reportsFillOnNextTurn && !next.turnEnded) {
+            return { state: next };
+          }
           if (isProactiveCompactionReason(state.reason)) {
             if (state.dispatchedAtTokens !== undefined && input.usedTokens < state.dispatchedAtTokens) {
               return completed(next, input.context);
@@ -576,7 +597,7 @@ export function stepAutoCompaction(
           if (below) return { state: armed(next, { clearActivity: true }) };
           return state.sawNextTurn || input.context.turnRunning
             ? { state: held(next, "no-shrink") }
-            : { state: next };
+            : { state: { ...next, lastFill: state.lastFill } };
         case "held":
           return input.usedTokens < threshold.rearmTokens ? { state: armed(next) } : { state: next };
       }
@@ -589,7 +610,15 @@ export function stepAutoCompaction(
         return { state: armed(state, { clearActivity: true, clearIgnoreTurnEnd: true }) };
       }
       if (state.phase === "verifying") {
-        return { state: { ...state, sawNextTurn: true, lastActivityAt: undefined } };
+        return {
+          state: {
+            ...state,
+            sawNextTurn: true,
+            lastActivityAt: undefined,
+            preSleepPending: undefined,
+            preSleepTriggerTokens: undefined,
+          },
+        };
       }
       if (
         (state.phase === "starting" || state.phase === "compacting")
@@ -598,6 +627,9 @@ export function stepAutoCompaction(
       ) {
         // The compaction turn, before its request was answered with an id.
         return { state: { ...state, turnId: input.turnId, turnEnded: false } };
+      }
+      if (state.phase === "due" && state.preSleepPending) {
+        return { state: { ...state, preSleepPending: undefined, preSleepTriggerTokens: undefined } };
       }
       if (state.phase === "armed" && (state.lastActivityAt !== undefined || state.ignoreTurnEndId !== undefined || state.preSleepPending)) {
         // A new turn makes the thread active; clear the previous idle anchor,
@@ -692,6 +724,10 @@ export function stepAutoCompaction(
           }
           return { state: { ...state, turnEnded: true, turnEndOutcome: outcome } };
         }
+        case "verifying":
+          return state.preSleepPending
+            ? { state: { ...state, preSleepPending: undefined, preSleepTriggerTokens: undefined } }
+            : { state };
         default:
           return { state };
       }
@@ -742,7 +778,10 @@ export function stepAutoCompaction(
       const validTrigger = triggerTokens !== undefined && Number.isFinite(triggerTokens) && triggerTokens > 0
         ? triggerTokens
         : undefined;
-      if (state.phase !== "armed") {
+      if (
+        state.phase !== "armed"
+        && !((state.phase === "verifying" || state.phase === "due") && input.context.turnRunning)
+      ) {
         return { state };
       }
       if (input.context.turnRunning) {
@@ -853,7 +892,9 @@ export function stepAutoCompaction(
         evidence: undefined,
       };
       // Evidence that came first settles it now.
-      if (state.evidence) return completed(accepted, input.context);
+      if (state.evidence) {
+        return completed(accepted, input.context, { clearFill: input.context.reportsFillOnNextTurn === true });
+      }
       if (accepted.turnEnded) {
         if (accepted.turnEndOutcome !== undefined && accepted.turnEndOutcome !== "completed") {
           return { state: armed(accepted, { clearActivity: true }) };

@@ -13,28 +13,36 @@ import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized
 import { ThreadAutoCompactionMonitor } from "../app-server/thread-auto-compaction-monitor";
 
 type Command =
-  | { kind: "turn-started" }
+  | { kind: "turn-started"; pendingId?: boolean }
   | { kind: "fill"; tokens: number }
   | { kind: "wait-registered" }
+  | { kind: "wait-and-end-turn"; outcome: "completed" | "failed" | "cancelled"; activeClearsFirst: boolean; omitTurnId: boolean }
   | { kind: "compaction-observed" }
-  | { kind: "turn-ended"; outcome: "completed" | "failed" | "cancelled"; activeStillVisible?: boolean }
+  | { kind: "turn-ended"; outcome: "completed" | "failed" | "cancelled"; activeStillVisible?: boolean; omitTurnId?: boolean }
   | { kind: "advance-clock"; ms: number }
   | { kind: "set-start-mode"; mode: "started" | "busy" | "busy-ready-rejects" | "refuse" }
   | { kind: "set-rule-enabled"; enabled: boolean }
   | { kind: "restart-monitor" };
 
 const commandArb: fc.Arbitrary<Command> = fc.oneof(
-  fc.constant({ kind: "turn-started" as const }),
+  fc.record({ kind: fc.constant("turn-started" as const), pendingId: fc.boolean() }),
   fc.record({
     kind: fc.constant("fill" as const),
-    tokens: fc.constantFrom(40_000, 140_000, 195_000, 230_000, 370_000, 420_000),
+    tokens: fc.constantFrom(40_000, 140_000, 179_000, 195_000, 230_000, 370_000, 408_000, 420_000),
   }),
   fc.constant({ kind: "wait-registered" as const }),
+  fc.record({
+    kind: fc.constant("wait-and-end-turn" as const),
+    outcome: fc.constantFrom<"completed" | "failed" | "cancelled">("completed", "failed", "cancelled"),
+    activeClearsFirst: fc.boolean(),
+    omitTurnId: fc.boolean(),
+  }),
   fc.constant({ kind: "compaction-observed" as const }),
   fc.record({
     kind: fc.constant("turn-ended" as const),
     outcome: fc.constantFrom<"completed" | "failed" | "cancelled">("completed", "failed", "cancelled"),
     activeStillVisible: fc.boolean(),
+    omitTurnId: fc.boolean(),
   }),
   fc.record({
     kind: fc.constant("advance-clock" as const),
@@ -83,6 +91,7 @@ async function replayPreSleepScenario(scenario: Scenario): Promise<void> {
   let nextTimerId = 1;
   let steerCalls = 0;
   let supportCalls = 0;
+  let tierCalls = 0;
   const startCalls: { at: number; reason?: string }[] = [];
 
   const rules = (): readonly DesktopAutoCompactionRule[] => {
@@ -111,7 +120,10 @@ async function replayPreSleepScenario(scenario: Scenario): Promise<void> {
     },
     resolveSavedRules: rules,
     resolveThreadModel: async () => model,
-    resolvePromptCacheTier: async () => (backend === "claude" ? claudeTier : undefined),
+    resolvePromptCacheTier: async () => {
+      tierCalls += 1;
+      return backend === "claude" ? claudeTier : undefined;
+    },
     activeTurnId: () => activeTurnId,
     support: () => {
       supportCalls += 1;
@@ -185,14 +197,19 @@ async function replayPreSleepScenario(scenario: Scenario): Promise<void> {
       switch (cmd.kind) {
         case "turn-started": {
           if (activeTurnId) continue;
-          activeTurnId = `turn-${++turnSeq}`;
+          activeTurnId = cmd.pendingId && backend !== "acp:antigravity"
+            ? `pending:turn-${++turnSeq}`
+            : `turn-${++turnSeq}`;
           waitPendingInTurn = false;
           await emit({ method: "turn/started", params: { threadId, turnId: activeTurnId, turn: { id: activeTurnId } } });
           break;
         }
         case "fill": {
-          lastFill = cmd.tokens;
-          awaitingFreshFill = false;
+          const inCompactionTurn = activeTurnId?.startsWith("compact-") === true;
+          if (!(backend === "acp:antigravity" && inCompactionTurn)) {
+            lastFill = cmd.tokens;
+            awaitingFreshFill = false;
+          }
           if (ruleEnabled && cmd.tokens >= thresholdTrigger) sawThresholdExceed = true;
           if (backend === "codex") {
             await emit({
@@ -222,7 +239,7 @@ async function replayPreSleepScenario(scenario: Scenario): Promise<void> {
           const beforeStarts = startCalls.length;
           const beforeSupport = supportCalls;
           const beforeState = monitor.stateFor(backend, threadId);
-          if (activeTurnId) waitPendingInTurn = true;
+          if (activeTurnId && !activeTurnId.startsWith("compact-")) waitPendingInTurn = true;
           monitor.notePendingWait({ backend, threadId });
           await monitor.idle();
           const newPreSleepStarts = startCalls.slice(beforeStarts).filter((call) => call.reason === "pre-sleep");
@@ -248,6 +265,85 @@ async function replayPreSleepScenario(scenario: Scenario): Promise<void> {
           }
           break;
         }
+        case "wait-and-end-turn": {
+          if (!activeTurnId) continue;
+          const endedId = activeTurnId;
+          const wasCompactionTurn = endedId.startsWith("compact-");
+          const beforeState = monitor.stateFor(backend, threadId);
+          const beforeStarts = startCalls.length;
+          if (!wasCompactionTurn) waitPendingInTurn = true;
+          // Queue wait-registered while turn is active, then finish the turn BEFORE monitor.idle() drains!
+          monitor.notePendingWait({ backend, threadId });
+          if (cmd.activeClearsFirst) {
+            activeTurnId = undefined;
+          }
+          const method = cmd.outcome === "completed"
+            ? "turn/completed"
+            : cmd.outcome === "failed"
+              ? "turn/failed"
+              : "turn/cancelled";
+          await listener?.({
+            backend,
+            notification: {
+              method,
+              params: { threadId, ...(!cmd.omitTurnId ? { turnId: endedId } : {}) },
+            },
+          } as AgentEvent);
+          if (!cmd.activeClearsFirst && activeTurnId === endedId) {
+            activeTurnId = undefined;
+          }
+          await monitor.idle();
+
+          if (wasCompactionTurn && cmd.outcome === "completed" && backend === "acp:antigravity") {
+            lastFill = undefined;
+            awaitingFreshFill = true;
+          }
+          if (wasCompactionTurn) {
+            expect(
+              monitor.stateFor(backend, threadId)?.lastActivityAt,
+              "compaction turn end must never arm lastActivityAt",
+            ).toBeUndefined();
+            if (cmd.outcome === "completed" && backend === "acp:antigravity") {
+              expect(
+                monitor.stateFor(backend, threadId)?.lastFill,
+                "deferred-fill compaction turn end must not keep stale pre-compaction fill",
+              ).toBeUndefined();
+            }
+          }
+          const resolvedThreshold = resolveAutoCompactionThreshold({
+            rules: effectiveAutoCompactionRules(rules()),
+            backend,
+            model,
+            reportedContextWindow: windowTokens,
+          });
+          const preSleepTrigger = resolvedThreshold?.preSleepTriggerTokens;
+          if (
+            !wasCompactionTurn
+            && cmd.outcome === "completed"
+            && ruleEnabled
+            && waitPendingInTurn
+            && beforeState?.phase === "armed"
+            && beforeState.ignoreTurnEndId === undefined
+            && lastFill !== undefined
+            && !awaitingFreshFill
+            && preSleepTrigger !== undefined
+            && lastFill < thresholdTrigger
+          ) {
+            if (lastFill >= preSleepTrigger) {
+              expect(
+                startCalls.length,
+                `concurrent wait-and-end-turn must still fire pre-sleep (lastFill=${lastFill}, preSleepTrigger=${preSleepTrigger})`,
+              ).toBeGreaterThan(beforeStarts);
+            } else {
+              expect(startCalls.length).toBe(beforeStarts);
+            }
+          }
+          if (awaitingFreshFill && startCalls.length > beforeStarts) {
+            throw new Error("wait-and-end-turn started compaction while awaiting fresh post-compaction fill");
+          }
+          waitPendingInTurn = false;
+          break;
+        }
         case "compaction-observed": {
           await emit({ method: "thread/compacted", params: { threadId } });
           lastFill = undefined;
@@ -269,7 +365,10 @@ async function replayPreSleepScenario(scenario: Scenario): Promise<void> {
               : "turn/cancelled";
           const beforeState = monitor.stateFor(backend, threadId);
           const beforeStarts = startCalls.length;
-          await emit({ method, params: { threadId, turnId: endedId } } as AgentEvent["notification"]);
+          await emit({
+            method,
+            params: { threadId, ...(!cmd.omitTurnId ? { turnId: endedId } : {}) },
+          } as AgentEvent["notification"]);
           if (cmd.activeStillVisible && activeTurnId === endedId) {
             activeTurnId = undefined;
           }
@@ -283,6 +382,12 @@ async function replayPreSleepScenario(scenario: Scenario): Promise<void> {
               monitor.stateFor(backend, threadId)?.lastActivityAt,
               "compaction turn end must never arm lastActivityAt",
             ).toBeUndefined();
+            if (cmd.outcome === "completed" && backend === "acp:antigravity") {
+              expect(
+                monitor.stateFor(backend, threadId)?.lastFill,
+                "deferred-fill compaction turn end must not keep stale pre-compaction fill",
+              ).toBeUndefined();
+            }
           }
 
           // Oracle: if a non-compaction turn completed cleanly while armed, rule enabled,
@@ -301,6 +406,7 @@ async function replayPreSleepScenario(scenario: Scenario): Promise<void> {
             && ruleEnabled
             && waitPendingInTurn
             && beforeState?.phase === "armed"
+            && beforeState.ignoreTurnEndId === undefined
             && lastFill !== undefined
             && !awaitingFreshFill
             && preSleepTrigger !== undefined
@@ -335,7 +441,15 @@ async function replayPreSleepScenario(scenario: Scenario): Promise<void> {
           startMode = cmd.mode;
           break;
         case "set-rule-enabled":
-          ruleEnabled = cmd.enabled;
+          if (ruleEnabled !== cmd.enabled) {
+            ruleEnabled = cmd.enabled;
+            // Rule changes reset non-in-flight monitor state until a fresh fill arrives.
+            const currentPhase = monitor.stateFor(backend, threadId)?.phase;
+            if (currentPhase !== "steering" && currentPhase !== "starting" && currentPhase !== "compacting") {
+              lastFill = undefined;
+              waitPendingInTurn = false;
+            }
+          }
           break;
         case "restart-monitor": {
           if (activeTurnId) continue;
@@ -362,6 +476,10 @@ async function replayPreSleepScenario(scenario: Scenario): Promise<void> {
       // Invariant 3: When starting/compacting, via is always defined.
       if (state?.phase === "starting" || state?.phase === "compacting") {
         expect(state.via).toBeDefined();
+      }
+      // Invariant 4: Non-Claude backends never query Claude prompt cache tier.
+      if (backend !== "claude") {
+        expect(tierCalls, "non-Claude backends must never call resolvePromptCacheTier").toBe(0);
       }
     }
   } finally {

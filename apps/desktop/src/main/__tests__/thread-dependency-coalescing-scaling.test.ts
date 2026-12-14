@@ -364,4 +364,154 @@ describe("dependency coalescing and pre-sleep auto-compaction scaling bounds", (
     expect(r100).toEqual({ modelCalls: 0, supportCalls: 0, publishCalls: 0 });
     expect(r200).toEqual({ modelCalls: 0, supportCalls: 0, publishCalls: 0 });
   });
+
+  it("avoids redundant profile-wide store.active() scans during dependency creation across n, 2n, 4n unrelated waiting threads", async () => {
+    async function measureCreateScans(unrelatedThreads: number): Promise<{ activeCalls: number; listCalls: number }> {
+      const store = new MemoryThreadDependencyStore();
+      const coordinator = new ThreadDependencyCoordinator({
+        store,
+        coalesceWindowMs: 15_000,
+        now: () => 1_000,
+        readThread: async ({ threadId }) => ({
+          activeTurnId: `t-${threadId}`,
+          turns: [{ id: `t-${threadId}`, status: "in_progress" }],
+          prs: [],
+        }),
+        submit: async () => ({ status: "started", turnId: "wake-1" }),
+        changed: async () => undefined,
+      });
+
+      for (let i = 0; i < unrelatedThreads; i += 1) {
+        await coordinator.manage({
+          action: "create",
+          backend: "acp:antigravity",
+          threadId: `unrelated-${i}`,
+          continuation: `Wait ${i}`,
+          conditions: [{ backend: "acp:antigravity", threadId: `worker-${i}`, when: "turn_completed" }],
+        });
+      }
+
+      const activeSpy = vi.spyOn(store, "active");
+      const listSpy = vi.spyOn(store, "list");
+      await coordinator.manage({
+        action: "create",
+        backend: "acp:antigravity",
+        threadId: "target-thread",
+        continuation: "Target wait",
+        conditions: [{ backend: "acp:antigravity", threadId: "target-worker", when: "turn_completed" }],
+      });
+      const result = { activeCalls: activeSpy.mock.calls.length, listCalls: listSpy.mock.calls.length };
+      coordinator.dispose();
+      return result;
+    }
+
+    const r50 = await measureCreateScans(50);
+    const r100 = await measureCreateScans(100);
+    const r200 = await measureCreateScans(200);
+
+    // Pre-fix createLocked called store.active() a second time outside registerReplacing just
+    // to find the target thread's own superseded waits (activeCalls === 2). Using store.list()
+    // removes that redundant profile-wide scan (activeCalls === 1, solely inside
+    // registerReplacing for global cap/cycle validation) and keeps list calls O(1) across n, 2n, 4n.
+    expect(r50.activeCalls).toBe(1);
+    expect(r100.activeCalls).toBe(1);
+    expect(r200.activeCalls).toBe(1);
+    expect(r100.listCalls).toBe(r50.listCalls);
+    expect(r200.listCalls).toBe(r50.listCalls);
+  });
+
+  it("keeps non-Claude prompt-cache tier lookups and own-compaction-turn support() probes at zero across n, 2n, 4n", async () => {
+    async function measureNonClaudeAndCompactionTurnIo(count: number): Promise<{
+      tierCalls: number;
+      compactionTurnSupportCalls: number;
+    }> {
+      let listener: ((event: AgentEvent) => void | Promise<void>) | undefined;
+      let activeTurnId: string | undefined;
+      let tierCalls = 0;
+      let supportCalls = 0;
+      const monitor = new ThreadAutoCompactionMonitor({
+        onEvent: (cb) => {
+          listener = cb;
+          return () => { listener = undefined; };
+        },
+        resolveSavedRules: () => [],
+        resolveThreadModel: async () => "gemini-4-neon-high",
+        resolvePromptCacheTier: async () => {
+          tierCalls += 1;
+          return "api" as const;
+        },
+        activeTurnId: () => activeTurnId,
+        support: () => {
+          supportCalls += 1;
+          return { canSteer: false, canStart: "yes", reportsFillOnNextTurn: true };
+        },
+        steerCompact: async () => "steered",
+        startCompact: async () => {
+          activeTurnId = "compact-1";
+          return { status: "started", turnId: "compact-1" };
+        },
+        startContinuation: async () => undefined,
+        publish: async () => undefined,
+        log: { info: () => undefined, warn: () => undefined },
+      });
+      monitor.start();
+
+      // 1) Non-Claude fills + turn completions across `count` threads must never call resolvePromptCacheTier.
+      for (let i = 0; i < count; i += 1) {
+        await listener?.({
+          backend: "acp:antigravity",
+          notification: {
+            method: "thread/contextWindow/updated",
+            params: { threadId: `t-${i}`, usedTokens: 180_000, modelContextWindow: 1_048_576 },
+          },
+        } as AgentEvent);
+        await listener?.({
+          backend: "acp:antigravity",
+          notification: {
+            method: "turn/completed",
+            params: { threadId: `t-${i}`, turnId: `u-${i}`, turn: { id: `u-${i}`, status: "completed", output: [] } },
+          },
+        } as AgentEvent);
+      }
+      await monitor.idle();
+
+      // 2) After our own compaction turn settles via thread/compacted while still running,
+      // `count` trailing high fills must never call support() or start a second compaction.
+      await listener?.({
+        backend: "acp:antigravity",
+        notification: {
+          method: "thread/contextWindow/updated",
+          params: { threadId: "compacting-thread", usedTokens: 420_000, modelContextWindow: 1_048_576 },
+        },
+      } as AgentEvent);
+      await monitor.idle();
+      await listener?.({
+        backend: "acp:antigravity",
+        notification: { method: "thread/compacted", params: { threadId: "compacting-thread" } },
+      } as AgentEvent);
+      await monitor.idle();
+
+      const beforeCompactionFillsSupport = supportCalls;
+      for (let i = 0; i < count; i += 1) {
+        await listener?.({
+          backend: "acp:antigravity",
+          notification: {
+            method: "thread/contextWindow/updated",
+            params: { threadId: "compacting-thread", usedTokens: 420_000 + i, modelContextWindow: 1_048_576 },
+          },
+        } as AgentEvent);
+      }
+      await monitor.idle();
+      const compactionTurnSupportCalls = supportCalls - beforeCompactionFillsSupport;
+      monitor.dispose();
+      return { tierCalls, compactionTurnSupportCalls };
+    }
+
+    const r10 = await measureNonClaudeAndCompactionTurnIo(10);
+    const r20 = await measureNonClaudeAndCompactionTurnIo(20);
+    const r40 = await measureNonClaudeAndCompactionTurnIo(40);
+    expect(r10).toEqual({ tierCalls: 0, compactionTurnSupportCalls: 0 });
+    expect(r20).toEqual({ tierCalls: 0, compactionTurnSupportCalls: 0 });
+    expect(r40).toEqual({ tierCalls: 0, compactionTurnSupportCalls: 0 });
+  });
 });
