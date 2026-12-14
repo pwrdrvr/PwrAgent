@@ -1,4 +1,5 @@
 export { AccessShieldIcon } from "./AccessShieldIcon";
+export { AlertCircleIcon } from "./AlertCircleIcon";
 export { ArchiveIcon } from "./ArchiveIcon";
 export { ArrowLeftToLineIcon } from "./ArrowLeftToLineIcon";
 export { ArrowRightToLineIcon } from "./ArrowRightToLineIcon";

@@ -26,7 +26,13 @@ import type { DesktopApi } from "../../lib/desktop-api";
 import { cleanComposerErrorMessage } from "../composer/composer-error-message";
 import { formatRelativeTime } from "../navigation/thread-time";
 import { ApiKeyPicker } from "./ApiKeyPicker";
-import { isOutpostDiagnosticPeer, validateOutpostModelProxies, type OutpostModelProxyConfig } from "@pwragent/shared/outpost-model-proxy";
+import {
+  isOutpostDiagnosticPeer,
+  MIN_OUTPOST_MODEL_SYNC_VERSION,
+  validateOutpostModelProxies,
+  type OutpostModelProxyConfig,
+  type OutpostModelProxyStatusEntry,
+} from "@pwragent/shared/outpost-model-proxy";
 import { formatFederationPeerDisplayLabel, type FederationHealthStatus } from "@pwragent/shared/contracts/federation";
 import { readSharing, updateSharing, type OutpostSharing } from "./codex-outpost-sharing";
 import { SegmentedControl, SettingsField, SettingsSection } from "./SettingsLayout";
@@ -501,6 +507,16 @@ const FALLBACK_KEY_SNAPSHOT = {
   models: {},
 } as unknown as DesktopSettingsSnapshot;
 
+/** A grant's sync state in words, for the help line under its Outpost. */
+const OUTPOST_SHARING_STATES: Record<NonNullable<OutpostModelProxyStatusEntry["provisioning"]>, string> = {
+  offline: "Waiting · syncs when it reconnects",
+  manual: "Manual setup · automatic sync is unavailable",
+  pending: "Syncing…",
+  synced: "Synced",
+  failed: "Sync failed",
+  conflict: "ID conflict · a manual provider entry on the Outpost uses this ID",
+};
+
 function ProviderOutposts(props: {
   api: DesktopApi;
   federationMode?: "disabled" | "client" | "gateway" | "dual";
@@ -551,39 +567,51 @@ function ProviderOutposts(props: {
             onChange={(value) => props.onChange({ mode: value, ids })} />
         )}
       />
-      {isClientMode && (mode !== "off" || unavailable.length > 0) ? (
-        <p className="settings-error" role="alert">
-          This machine is in Federation Client mode, so Outposts are enrolled on {gatewayLabel} instead of here.
-          {mode === "all" ? " \"All enrolled\" matches zero peers here and stops the local proxy." : ""}{" "}
-          Switch to Dual mode in Settings → Federation to enroll local Docker Outposts on this host, or share this provider from {gatewayLabel}.
-        </p>
-      ) : null}
-      {mode === "selected" && !listed.length && !isClientMode ? (
-        <p className="settings-field__help">Enroll an Outpost in Federation first.</p>
-      ) : null}
-      {unavailable.length > 0 ? (
+      {isClientMode && mode !== "off" ? (
         <p className="settings-field__help">
-          Not directly auto-configurable here:{" "}
-          {unavailable.map((peer) => {
-            const label = formatFederationPeerDisplayLabel(peer);
-            const reasons: string[] = [];
-            if (!peer.canRevoke) reasons.push(`enrolled on ${gatewayLabel}`);
-            if (!(peer.capabilities ?? []).includes("outpost_model_sync_v1")) reasons.push("update Outpost to 1.6.20+");
-            return `${label}${reasons.length ? ` (${reasons.join(", ")})` : ""}`;
-          }).join("; ")}.
+          This machine is a Federation client, so its Outposts enroll on {gatewayLabel}
+          {mode === "all" ? " and \"All enrolled\" matches none here" : ""}. Share this provider
+          from {gatewayLabel}, or switch this machine to Dual mode under Federation.
         </p>
+      ) : null}
+      {mode === "selected" && !listed.length && !unavailable.length && !isClientMode ? (
+        <p className="settings-field__help">Enroll an Outpost in Federation first.</p>
       ) : null}
       {mode !== "off" && listed.map((id) => {
         const peer = peers.get(id);
         const label = peer ? formatFederationPeerDisplayLabel(peer) : id;
         const grant = grants.get(id);
+        const status = grant?.provisioningError
+          ?? (grant?.state === "degraded"
+            ? grant.actionableMessage
+            : grant?.provisioning
+              ? OUTPOST_SHARING_STATES[grant.provisioning]
+              : peer
+                ? peer.status === "connected" ? "Connected" : "Offline"
+                : "No longer enrolled · turn off to remove");
         return (
           <SettingsField key={id} layout="trailing" label={label}
-            help={grant?.provisioningError ?? (grant?.state === "degraded" ? grant.actionableMessage : grant?.provisioning ?? peer?.status)}
+            help={status}
             control={(
               <SettingsSwitch label={label} disabled={mode === "all"} checked={mode === "all" || selected.has(id)}
                 onChange={(checked) => props.onChange({ mode, ids: checked ? [...ids, id] : ids.filter((value) => value !== id) })} />
             )}
+          />
+        );
+      })}
+      {/* Outposts this machine can see but not configure: listed so the
+          operator knows why they are missing, with no switch to try. */}
+      {mode !== "off" && unavailable.map((peer) => {
+        const label = formatFederationPeerDisplayLabel(peer);
+        const reasons: string[] = [];
+        if (!peer.canRevoke) reasons.push(`Enrolled on ${gatewayLabel}; share from there.`);
+        if (!(peer.capabilities ?? []).includes("outpost_model_sync_v1")) {
+          reasons.push(`Update it to PwrAgent ${MIN_OUTPOST_MODEL_SYNC_VERSION}+ to share with it.`);
+        }
+        return (
+          <SettingsField key={peer.id} layout="trailing" label={label}
+            help={reasons.join(" ") || "Not available here."}
+            control={<span className="settings-pathrow__chip">Unavailable</span>}
           />
         );
       })}

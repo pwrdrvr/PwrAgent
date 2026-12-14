@@ -1752,10 +1752,10 @@ export function FederationSettings(props: FederationSettingsProps) {
                     {peer.host?.appVersion ? ` · v${peer.host.appVersion}` : ""}
                   </span>
                   {missingModelSync ? (
-                    <span className="settings-error" role="status">
+                    <span className="settings-warning">
                       {isOutpost
-                        ? `Outdated Outpost · upgrade to PwrAgent ${MIN_OUTPOST_MODEL_SYNC_VERSION}+ for automatic model sync.`
-                        : `Outdated gateway · update to PwrAgent ${MIN_OUTPOST_MODEL_SYNC_VERSION}+ for automatic Outpost model sync.`}
+                        ? `Can't sync models · update to PwrAgent ${MIN_OUTPOST_MODEL_SYNC_VERSION}+`
+                        : `Can't sync Outpost models · update to PwrAgent ${MIN_OUTPOST_MODEL_SYNC_VERSION}+`}
                     </span>
                   ) : null}
                   <span>

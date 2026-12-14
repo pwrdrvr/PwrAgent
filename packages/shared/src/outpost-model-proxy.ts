@@ -781,6 +781,8 @@ export type OutpostSetupDiagnostic = {
   peerLabel?: string;
   action?: "switch_to_dual" | "update_outpost";
   upgradeCommand?: string;
+  /** Longer how-to, shown behind a disclosure so the summary stays one line. */
+  steps?: string[];
   targetVersion?: string;
 };
 
@@ -807,9 +809,9 @@ export function diagnoseOutpostModelProxySetup(input: {
       id: `unmatched:${endpoint}`,
       code: "unmatched_placeholder_rejection",
       severity: "error",
-      title: `Proxy listener ${endpoint} rejected ${rejection.rejectedCount} request${rejection.rejectedCount === 1 ? "" : "s"} (HTTP 403)`,
-      detail: `An Outpost sent an unrecognized placeholder token (${rejection.lastReason}). Its config.toml has a stale or mismatched token compared to host Secure Storage.`,
-      remediation: "Import the Outpost's existing token via Migrate existing proxy, or rotate the token and copy the updated [[models.codex.providers]] snippet into the Outpost's config.toml.",
+      title: `${endpoint} rejected ${rejection.rejectedCount} request${rejection.rejectedCount === 1 ? "" : "s"} (HTTP 403)`,
+      detail: "An Outpost called with a placeholder token this host doesn't recognize. Its config.toml likely holds an old or mistyped token.",
+      remediation: "Import the Outpost's current token, or rotate the token and copy the new provider entry to the Outpost.",
     });
   }
 
@@ -826,16 +828,27 @@ export function diagnoseOutpostModelProxySetup(input: {
     input.federationMode === "client"
     && (activeProxies.length > 0 || siblingOutposts.length > 0)
   ) {
+    const contained = input.localMemberRole === "contained";
     diagnostics.push({
       id: "topology:client-mode",
       code: "client_mode_topology",
       severity: activeProxies.length > 0 ? "error" : "warning",
-      title: "Client mode cannot auto-configure Outposts",
-      detail: `This PwrAgent instance is in Federation Client mode, so Outposts are enrolled on ${gatewayLabel} instead of here. Automatic model sync only runs from an Outpost's enrolled gateway${hasAllOutpostsProxy ? ", and \"All enrolled Outposts\" resolves to zero peers here (the local proxy listener is stopped)" : ""}.`,
-      remediation: input.localMemberRole === "contained"
-        ? `This instance is also contained, so it cannot host Outpost model proxies. Share the provider from a full Federation gateway (${gatewayLabel}).`
-        : `If Docker runs on this machine, switch this machine to Dual mode (stays connected to ${gatewayLabel} while accepting local Outposts), generate an invite here, and re-enroll the Outpost to connect to this host (host.docker.internal). Note: Outposts enrolled directly on a Dual host are managed from this host rather than relayed through ${gatewayLabel}. Alternatively, keep the Outpost enrolled on ${gatewayLabel}, share the provider from ${gatewayLabel}, and point the Outpost egress relay's port 8787 to ${gatewayLabel}.`,
-      ...(input.localMemberRole !== "contained" ? { action: "switch_to_dual" as const } : {}),
+      title: "Client mode can't configure Outposts",
+      detail: `This machine is a Federation client, so its Outposts enroll on ${gatewayLabel} and only ${gatewayLabel} can sync models to them.${hasAllOutpostsProxy ? " \"All enrolled Outposts\" matches none here, so the proxy port is closed." : ""}`,
+      remediation: contained
+        ? `This machine is also contained, so it can't host Outpost model proxies. Share the provider from ${gatewayLabel}.`
+        : `Switch to Dual mode to enroll local Outposts here while staying connected to ${gatewayLabel}, or share the provider from ${gatewayLabel}.`,
+      ...(contained
+        ? {}
+        : {
+            action: "switch_to_dual" as const,
+            steps: [
+              `Switch to Dual mode. This machine stays connected to ${gatewayLabel}.`,
+              "Create an invite here and re-enroll the Outpost against this machine (host.docker.internal from Docker).",
+              `Outposts enrolled here are managed from here, not through ${gatewayLabel}.`,
+              `To keep the Outpost on ${gatewayLabel} instead, share the provider from ${gatewayLabel} and point the Outpost egress relay's port 8787 at it.`,
+            ],
+          }),
     });
   } else if (
     (input.federationMode === "gateway" || input.federationMode === "dual")
@@ -848,13 +861,13 @@ export function diagnoseOutpostModelProxySetup(input: {
       id: "topology:all-outposts-empty",
       code: "all_outposts_no_enrolled_peers",
       severity: "error",
-      title: "\"All enrolled Outposts\" is not listening yet",
+      title: hasLegacyEnrolled ? "Enrolled Outposts are too old to sync" : "No Outposts enrolled here yet",
       detail: hasLegacyEnrolled
-        ? "No enrolled Outposts advertise Outpost identity yet (enrolled peer appears to be on an older Outpost version), so the proxy listener has no active routes."
-        : "No Outposts are directly enrolled on this host yet, so the model proxy port is not listening.",
+        ? "\"All enrolled Outposts\" serves only Outposts that report their identity, and the one enrolled here runs an older build. The proxy port is closed."
+        : "\"All enrolled Outposts\" has nothing to serve, so the proxy port is closed.",
       remediation: hasLegacyEnrolled
-        ? `Upgrade the Outpost to PwrAgent ${input.localAppVersion ?? MIN_OUTPOST_MODEL_SYNC_VERSION}+ (or switch this proxy to an explicit manual grant).`
-        : "Enroll an Outpost on this host in Federation to start serving and auto-configuring models.",
+        ? `Update the Outpost to PwrAgent ${input.localAppVersion ?? MIN_OUTPOST_MODEL_SYNC_VERSION}+, or grant it to this proxy by hand.`
+        : "Enroll an Outpost on this machine and it is configured automatically.",
     });
   }
 
@@ -877,9 +890,9 @@ export function diagnoseOutpostModelProxySetup(input: {
       id: `gateway-outdated:${gatewayPeer.id}`,
       code: "gateway_outdated",
       severity: "warning",
-      title: `Gateway ${gatewayLabel} needs an update for automatic Outpost sync`,
-      detail: `${gatewayLabel}${gwVersion ? ` (v${gwVersion})` : ""} does not advertise automatic Outpost model sync (outpost_model_sync_v1), which requires PwrAgent ${MIN_OUTPOST_MODEL_SYNC_VERSION}+.`,
-      remediation: `Update PwrAgent on ${gatewayLabel} to ${targetVersion ? `v${targetVersion}` : `v${MIN_OUTPOST_MODEL_SYNC_VERSION}+`} before sharing providers from the gateway.`,
+      title: `Update ${gatewayLabel} to sync Outposts`,
+      detail: `${gatewayLabel} ${gwVersion ? `runs v${gwVersion}` : "runs an older build"}. Automatic Outpost model sync needs PwrAgent ${MIN_OUTPOST_MODEL_SYNC_VERSION} or later.`,
+      remediation: `Update PwrAgent on ${gatewayLabel} to ${targetVersion ? `v${targetVersion}` : `v${MIN_OUTPOST_MODEL_SYNC_VERSION}+`} before sharing providers from it.`,
       peerId: gatewayPeer.id,
       peerLabel: gatewayLabel,
     });
@@ -914,27 +927,34 @@ export function diagnoseOutpostModelProxySetup(input: {
       ? `npm pack ${npmSpec} && docker build -t pwragent-outpost:${targetVersion ?? "latest"} .`
       : `npm install -g ${npmSpec}`;
     const whyNoSelfUpdate = installKind === "docker"
-      ? "Containerized Outposts cannot self-update in place (root-owned image filesystem / isolated network); rebuild or pull the container image on the Docker host and recreate the container while keeping its volume."
+      ? "Docker Outposts can't update in place. Rebuild the image on its Docker host, then recreate the container with the same volume."
       : input.localMemberRole === "contained"
-        ? "Remote updates must be triggered from a full Federation gateway host."
+        ? "Remote updates must be started from a full Federation gateway host."
         : !peer.canRevoke
-          ? `Remote updates must be triggered from the Outpost's enrolled gateway (${gatewayLabel}).`
+          ? `Remote updates must be started from ${gatewayLabel}, where it is enrolled.`
           : peer.status !== "connected"
-            ? `Wait for ${peer.label} to reconnect before triggering a remote update, or upgrade it directly on its host.`
+            ? `Wait for ${peer.label} to reconnect, or upgrade it on its host.`
             : peer.host?.outpost?.selfUpdateSupported === false
-              ? "Automatic self-update is disabled or the npm install prefix is not writable by the Outpost service user; upgrade it manually on its host."
-              : "This Outpost build predates remote self-update; upgrade it once on its host so future updates can run automatically.";
+              ? "Remote update is off on this Outpost, or the service user can't write its npm prefix. Upgrade it on its host."
+              : "This build predates remote update. Upgrade it once on its host; later updates can run from here.";
+    const cannotSync = missingSync || legacyIdentity;
+    // A build at or past the sync release that still withholds sync is not
+    // "too old"; say what is missing instead of naming a version it already has.
+    const atSyncRelease = peerVersion !== undefined
+      && (compareOutpostVersions(peerVersion, MIN_OUTPOST_MODEL_SYNC_VERSION) ?? -1) >= 0;
 
     diagnostics.push({
       id: `outpost-outdated:${peer.id}`,
       code: "outpost_outdated",
-      severity: missingSync || legacyIdentity ? "error" : "warning",
-      title: `Outpost ${peer.label} is outdated${peerVersion ? ` (v${peerVersion})` : ""}`,
-      detail: missingSync || legacyIdentity
-        ? `${peer.label} does not support automatic model sync (outpost_model_sync_v1${legacyIdentity ? " / Outpost host metadata" : ""}), which requires PwrAgent ${desiredLabel}.`
-        : `${peer.label} is running v${peerVersion} while this host is on ${desiredLabel}.`,
+      severity: cannotSync ? "error" : "warning",
+      title: cannotSync ? `${peer.label} can't sync models` : `Update available for ${peer.label}`,
+      detail: cannotSync
+        ? atSyncRelease
+          ? `It runs v${peerVersion} but doesn't offer automatic model sync.`
+          : `${peerVersion ? `It runs v${peerVersion}. ` : ""}Automatic model sync needs PwrAgent ${MIN_OUTPOST_MODEL_SYNC_VERSION} or later.`
+        : `It runs v${peerVersion}; this host runs ${desiredLabel}.`,
       remediation: canSelfUpdate
-        ? `Update ${peer.label} to ${desiredLabel} now. It will install the new package and restart.`
+        ? `Update installs PwrAgent ${desiredLabel} on ${peer.label} and restarts it.`
         : whyNoSelfUpdate,
       peerId: peer.id,
       peerLabel: peer.label,
@@ -951,9 +971,13 @@ export function diagnoseOutpostModelProxySetup(input: {
         id: `sibling:${peer.id}`,
         code: "sibling_outpost_not_directly_enrolled",
         severity: "warning",
-        title: `${peer.label} is enrolled on ${gatewayLabel}, not this host`,
-        detail: `Automatic model sync only provisions Outposts directly enrolled on this host. Because ${peer.label} is enrolled on ${gatewayLabel}, this host will not auto-configure it.`,
-        remediation: `To auto-configure ${peer.label} from this host, generate a Federation invite here and re-enroll ${peer.label} to connect to this Dual-mode host (pointing egress port 47833 and 8787 at host.docker.internal).`,
+        title: `${peer.label} is managed by ${gatewayLabel}`,
+        detail: `It is enrolled on ${gatewayLabel}, so this machine won't configure it automatically.`,
+        remediation: "To manage it here, re-enroll it with an invite from this machine.",
+        steps: [
+          "Create an invite on this machine.",
+          `Re-enroll ${peer.label} with it, pointing its egress ports 47833 and 8787 at host.docker.internal.`,
+        ],
         peerId: peer.id,
         peerLabel: peer.label,
       });
@@ -968,9 +992,9 @@ export function diagnoseOutpostModelProxySetup(input: {
       id: `conflict:${grant.id}:${grant.authorizedPeerId}`,
       code: "provider_id_conflict",
       severity: "error",
-      title: `Provider ID "${grant.id}" conflicts on ${label}`,
-      detail: `${label} already defines a manual [[models.codex.providers]] entry for "${grant.id}" with a different URL (or Codex reserves this ID), so automatic sync refused to overwrite it.`,
-      remediation: `Remove the manual [[models.codex.providers]] block for "${grant.id}" from ${label}'s config.toml and click Sync now (or choose a different Proxy ID).`,
+      title: `Provider "${grant.id}" is taken on ${label}`,
+      detail: "Its config.toml already defines a provider with this ID (or Codex reserves it), so sync won't overwrite it.",
+      remediation: "Remove that [[models.codex.providers]] entry from the Outpost, then choose Sync now. Or give this proxy a different ID.",
       peerId: grant.authorizedPeerId,
       peerLabel: label,
     });

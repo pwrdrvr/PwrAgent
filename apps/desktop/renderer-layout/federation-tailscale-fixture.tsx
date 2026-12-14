@@ -46,7 +46,15 @@ export type TailscaleFixtureScenario =
   | "sticky-jump"
   // One host-owned model proxy for a contained Outpost, in a pane that scrolls
   // like Settings: saving it collapses a tall form above the Activity card.
-  | "outpost-proxies";
+  | "outpost-proxies"
+  // A gateway whose Outposts need attention: one can update itself, one is a
+  // Docker image that must be rebuilt, a stale token draws HTTP 403s, and a
+  // manual provider entry blocks sync.
+  | "outpost-diagnostics"
+  // A Client-mode laptop sharing a provider with "All enrolled Outposts":
+  // nothing is enrolled here, the gateway predates sync, and a sibling Outpost
+  // enrolled on the gateway is visible but not configurable from here.
+  | "outpost-diagnostics-client";
 
 export type TailscaleFixtureConfig = {
   theme: "dark" | "light";
@@ -91,6 +99,14 @@ const SETTINGS_CARD_FULL_BLEED = [
 
 const LONG_DNS = "engineering-workstation-01.tail9c1f8a2b.ts.net";
 const OUTPOST_PROXY_PEER_ID = "pwr_33333333-3333-4333-8333-333333333333";
+const OUTPOST_DOCKER_PEER_ID = "pwr_44444444-4444-4444-8444-444444444444";
+const OUTPOST_GATEWAY_PEER_ID = "pwr_55555555-5555-4555-8555-555555555555";
+const OUTPOST_SIBLING_PEER_ID = "pwr_66666666-6666-4666-8666-666666666666";
+/** The version this fixture's host reports, so Outposts behind it read as outdated. */
+const FIXTURE_APP_VERSION = "1.6.22";
+const OUTPOST_HOST_FIELDS = {
+  kind: "outpost", role: "remote_agent", persistence: "disk_only", retainUntil: null, threadStorage: "owner",
+} as const;
 const LONG_SERVE_URL = `wss://${LONG_DNS}/pwragent-federation`;
 
 function buildScenarioData(scenario: TailscaleFixtureScenario): {
@@ -106,6 +122,7 @@ function buildScenarioData(scenario: TailscaleFixtureScenario): {
     scenario === "client"
     || scenario === "pairing-join"
     || scenario === "pairing-join-prefill"
+    || scenario === "outpost-diagnostics-client"
       ? "client"
       : scenario === "pairing-host-route"
         ? "disabled"
@@ -170,8 +187,55 @@ function buildScenarioData(scenario: TailscaleFixtureScenario): {
               },
             ],
           }
-        : {}),
+        : scenario === "outpost-diagnostics"
+          ? {
+              outpostModelProxies: [
+                {
+                  id: "refuseless",
+                  name: "Refuseless",
+                  enabled: true,
+                  authorizedPeerId: OUTPOST_PROXY_PEER_ID,
+                  additionalPeerIds: [OUTPOST_DOCKER_PEER_ID],
+                  upstreamUrl: "https://api.refuseless.com/v1",
+                  listenHost: "127.0.0.1",
+                  listenPort: 8787,
+                  apiKeyId: "refuseless-key",
+                  hasPlaceholder: true,
+                  hasApiKey: true,
+                },
+              ],
+            }
+          : scenario === "outpost-diagnostics-client"
+            ? {
+                outpostModelProxies: [
+                  {
+                    id: "studio-lm",
+                    name: "Studio LM",
+                    enabled: true,
+                    authorizedPeerId: "",
+                    allOutposts: true,
+                    codexProviderId: "studio-lm",
+                    upstreamUrl: "",
+                    listenHost: "127.0.0.1",
+                    listenPort: 8787,
+                    hasPlaceholder: false,
+                    hasApiKey: true,
+                  },
+                ],
+              }
+            : {}),
     },
+    ...(scenario === "outpost-diagnostics-client"
+      ? {
+          models: {
+            codex: {
+              providers: [
+                { id: "studio-lm", name: "Studio LM", baseUrl: "http://127.0.0.1:1234/v1", apiKeyId: "studio-lm-key" },
+              ],
+            },
+          },
+        }
+      : {}),
   } as unknown as DesktopSettingsSnapshot;
 
   if (scenario === "macos-tcc") {
@@ -446,19 +510,20 @@ window.tailscaleAuditFixture = {
       config.scenario === "client-unreachable" ? "client" : config.scenario,
     );
     const unreachable = config.scenario === "client-unreachable";
+    const diagnosticsClient = config.scenario === "outpost-diagnostics-client";
 
     const peerId =
       "pwr_22222222-2222-4222-8222-222222222222" as FederationHealthStatus["peers"][number]["id"];
     const health: FederationHealthStatus = {
       enabled: config.scenario !== "pairing-host-route",
       role:
-        config.scenario === "client" || config.scenario === "pairing-join" || unreachable
+        config.scenario === "client" || config.scenario === "pairing-join" || unreachable || diagnosticsClient
           ? "client"
           : "gateway",
       status:
         unreachable
           ? "connecting"
-          : config.scenario === "client" || config.scenario === "pairing-join"
+          : config.scenario === "client" || config.scenario === "pairing-join" || diagnosticsClient
             ? "connected"
             : config.scenario === "pairing-host-route"
               ? "disabled"
@@ -493,6 +558,25 @@ window.tailscaleAuditFixture = {
               capabilities: ["remote_window"], permissionRole: "contained", host: { outpost: {
                 kind: "outpost", role: "remote_agent", persistence: "disk_only", retainUntil: null, threadStorage: "owner",
               } } },
+          ] : config.scenario === "outpost-diagnostics" ? [
+            // Current enough to sync, one release behind, and able to update itself.
+            { id: OUTPOST_PROXY_PEER_ID, label: "Juniper build runner", canRevoke: true, role: "client", status: "connected",
+              capabilities: ["remote_window", "outpost_model_sync_v1", "outpost_self_update_v1"], permissionRole: "contained",
+              host: { appVersion: "1.6.20", platform: "linux",
+                outpost: { ...OUTPOST_HOST_FIELDS, installKind: "npm", selfUpdateSupported: true } } },
+            // A Docker image from before sync: it must be rebuilt on its host.
+            { id: OUTPOST_DOCKER_PEER_ID, label: "Docker smoke outpost", canRevoke: true, role: "client", status: "connected",
+              capabilities: ["remote_window"], permissionRole: "contained",
+              host: { appVersion: "1.6.18", platform: "linux",
+                outpost: { ...OUTPOST_HOST_FIELDS, installKind: "docker", selfUpdateSupported: false } } },
+          ] : diagnosticsClient ? [
+            { id: OUTPOST_GATEWAY_PEER_ID, label: "Studio gateway", role: "gateway", status: "connected",
+              capabilities: ["remote_window"], permissionRole: "full", host: { appVersion: "1.6.17", platform: "darwin" } },
+            // Enrolled on the gateway, so this laptop sees it but cannot configure it.
+            { id: OUTPOST_SIBLING_PEER_ID, label: "Docker smoke outpost", canRevoke: false, role: "client", status: "connected",
+              capabilities: ["remote_window", "outpost_model_sync_v1"], permissionRole: "contained",
+              host: { appVersion: "1.6.20", platform: "linux",
+                outpost: { ...OUTPOST_HOST_FIELDS, installKind: "docker", selfUpdateSupported: false } } },
           ] : config.scenario === "peer-capabilities" ? [
             // A current Outpost advertises every capability this build knows.
             { id: "pwr_example_outpost", label: "Juniper build runner", role: "client", status: "connected",
@@ -528,6 +612,9 @@ window.tailscaleAuditFixture = {
               },
             ]
           : [],
+      ...(diagnosticsClient
+        ? { clientEnrollment: { gatewayInstanceId: OUTPOST_GATEWAY_PEER_ID, pendingInvite: false } }
+        : {}),
       ...(unreachable
         ? {
             unavailableReason:
@@ -552,7 +639,70 @@ window.tailscaleAuditFixture = {
             : [],
     };
 
-    const proxyRuntime = {
+    const proxyRuntime = config.scenario === "outpost-diagnostics" ? {
+      proxies: [
+        {
+          id: "refuseless",
+          name: "Refuseless",
+          authorizedPeerId: OUTPOST_PROXY_PEER_ID,
+          authorizedPeerLabel: "Juniper build runner",
+          authorizedPeerRole: "contained" as const,
+          authorizedPeerConnected: true,
+          provisioning: "conflict" as const,
+          upstreamOrigin: "https://api.refuseless.com",
+          listenHost: "127.0.0.1",
+          listenPort: 8787,
+          boundPort: 8787,
+          state: "listening" as const,
+          code: "listening" as const,
+          actionableMessage: "Listening on 127.0.0.1:8787 for Juniper build runner.",
+          requestCount: 0,
+          rejectedCount: 0,
+        },
+        {
+          id: "refuseless",
+          name: "Refuseless",
+          authorizedPeerId: OUTPOST_DOCKER_PEER_ID,
+          authorizedPeerLabel: "Docker smoke outpost",
+          authorizedPeerRole: "contained" as const,
+          authorizedPeerConnected: true,
+          provisioning: "manual" as const,
+          provisioningReason: "outpost_outdated" as const,
+          upstreamOrigin: "https://api.refuseless.com",
+          listenHost: "127.0.0.1",
+          listenPort: 8787,
+          boundPort: 8787,
+          state: "listening" as const,
+          code: "listening" as const,
+          actionableMessage: "Listening on 127.0.0.1:8787 for Docker smoke outpost.",
+          requestCount: 0,
+          rejectedCount: 0,
+        },
+      ],
+      listenerRejections: [{
+        listenHost: "127.0.0.1",
+        listenPort: 8787,
+        rejectedCount: 3,
+        lastReason: "bad_placeholder_or_path",
+        lastRejectedAt: Date.now() - 60_000,
+      }],
+    } : diagnosticsClient ? {
+      proxies: [
+        {
+          id: "studio-lm",
+          name: "Studio LM",
+          authorizedPeerId: "",
+          upstreamOrigin: "http://127.0.0.1:1234",
+          listenHost: "127.0.0.1",
+          listenPort: 8787,
+          state: "degraded" as const,
+          code: "no_enrolled_outposts" as const,
+          actionableMessage: "Federation is in Client mode, so no Outposts are directly enrolled here and port 8787 is not listening. Switch to Dual mode and enroll local Outposts here, or share this provider from your gateway.",
+          requestCount: 0,
+          rejectedCount: 0,
+        },
+      ],
+    } : {
       proxies: [
         {
           id: "refuseless",
@@ -654,6 +804,14 @@ window.tailscaleAuditFixture = {
       }),
       readOutpostModelProxies: async () => proxyRuntime,
       reconcileOutpostModelProxies: async () => proxyRuntime,
+      readAppMetadata: async () => ({ applicationVersion: FIXTURE_APP_VERSION }),
+      triggerOutpostUpdate: async () => ({
+        status: "updated",
+        currentVersion: "1.6.20",
+        targetVersion: FIXTURE_APP_VERSION,
+        restarting: true,
+        message: `Installed PwrAgent ${FIXTURE_APP_VERSION}. The Outpost is restarting.`,
+      }),
       setOutpostModelProxyPlaceholder: async () => ({
         runtime: proxyRuntime,
         generatedPlaceholder: "ph_0f1e2d3c4b5a69788796a5b4c3d2e1f0",
@@ -678,8 +836,9 @@ window.tailscaleAuditFixture = {
       root.unmount();
     }
     root = createRoot(container);
-    // Both scenarios scroll inside `.settings-content`, as Settings does.
-    const isSticky = config.scenario === "sticky-jump" || config.scenario === "outpost-proxies";
+    // These scenarios scroll inside `.settings-content`, as Settings does.
+    const isSticky = config.scenario === "sticky-jump" || config.scenario === "outpost-proxies"
+      || config.scenario === "outpost-diagnostics" || diagnosticsClient;
     root.render(
       <GuidedSetupLaunchProvider launch={() => undefined}>
         <div

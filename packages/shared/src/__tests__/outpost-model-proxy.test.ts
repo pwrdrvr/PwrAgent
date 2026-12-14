@@ -6,6 +6,7 @@ import {
   compareOutpostVersions,
   diagnoseOutpostModelProxySetup,
   isValidOutpostUpdateTargetVersion,
+  MIN_OUTPOST_MODEL_SYNC_VERSION,
   parseLegacyOutpostModelProxyInput,
   redactOutpostModelProxyPath,
   validateOutpostModelProxies,
@@ -311,6 +312,15 @@ describe("diagnoseOutpostModelProxySetup", () => {
     const clientDiag = diagnostics.find((d) => d.code === "client_mode_topology")!;
     expect(clientDiag.action).toBe("switch_to_dual");
     expect(clientDiag.remediation).toMatch(/Dual mode/i);
+    // The summary stays short; the re-enroll walkthrough is behind "How to fix".
+    expect(clientDiag.steps?.length).toBeGreaterThan(1);
+    expect(clientDiag.steps?.join(" ")).toMatch(/host\.docker\.internal/);
+
+    // Operator copy names the behavior, never the protocol identifiers.
+    for (const diagnostic of diagnostics) {
+      const copy = [diagnostic.title, diagnostic.detail, diagnostic.remediation ?? ""].join(" ");
+      expect(copy).not.toMatch(/outpost_model_sync_v1|bad_placeholder_or_path/);
+    }
 
     const outpostDiag = diagnostics.find((d) => d.code === "outpost_outdated")!;
     expect(outpostDiag.action).toBeUndefined();
@@ -357,7 +367,71 @@ describe("diagnoseOutpostModelProxySetup", () => {
     const dockerDiag = diagnostics.find((d) => d.peerId === dockerOutpost.id)!;
     expect(dockerDiag.code).toBe("outpost_outdated");
     expect(dockerDiag.action).toBeUndefined();
-    expect(dockerDiag.remediation).toMatch(/Containerized Outposts/i);
+    expect(dockerDiag.remediation).toMatch(/Docker Outposts can't update in place/i);
+  });
+
+  it("names the sync release as the requirement, never the host's own version", () => {
+    // Before: an Outpost without sync read "requires PwrAgent v1.6.22" when
+    // the host ran 1.6.22, while its proxy row said "needs 1.6.20+". The
+    // requirement is the sync release; the host's version is only the target.
+    const ver = fc.tuple(fc.integer({ min: 1, max: 2 }), fc.nat({ max: 8 }), fc.nat({ max: 30 }))
+      .map(([a, b, c]) => `${a}.${b}.${c}`);
+    fc.assert(fc.property(ver, fc.option(ver, { nil: undefined }), fc.boolean(), (local, peerVersion, hasSync) => {
+      const diagnostics = diagnoseOutpostModelProxySetup({
+        federationMode: "gateway",
+        localAppVersion: local,
+        localMemberRole: "full",
+        peers: [{
+          id: outpostId,
+          label: "Build runner",
+          role: "client",
+          permissionRole: "contained",
+          status: "connected",
+          capabilities: hasSync ? ["outpost_model_sync_v1"] : [],
+          canRevoke: true,
+          host: {
+            ...(peerVersion ? { appVersion: peerVersion } : {}),
+            outpost: { kind: "outpost", installKind: "npm", selfUpdateSupported: false },
+          },
+        }],
+        proxies: [],
+      });
+      for (const diagnostic of diagnostics) {
+        // Whatever the wording, a version stated as a requirement is the sync release.
+        for (const match of diagnostic.detail.matchAll(/(?:needs|requires) PwrAgent v?(\d+\.\d+\.\d+)/gu)) {
+          expect(match[1]).toBe(MIN_OUTPOST_MODEL_SYNC_VERSION);
+        }
+        // A build already at the sync release is never told it is too old.
+        if (peerVersion && (compareOutpostVersions(peerVersion, MIN_OUTPOST_MODEL_SYNC_VERSION) ?? -1) >= 0) {
+          expect(diagnostic.detail).not.toMatch(/(?:needs|requires) PwrAgent/);
+        }
+      }
+    }));
+
+    // The shrunk counterexample, and the case the operator hit.
+    for (const [local, peerVersion] of [["1.0.0", undefined], ["1.6.22", "1.6.18"]] as const) {
+      const [diagnostic] = diagnoseOutpostModelProxySetup({
+        federationMode: "gateway",
+        localAppVersion: local,
+        localMemberRole: "full",
+        peers: [{
+          id: outpostId,
+          label: "Build runner",
+          role: "client",
+          permissionRole: "contained",
+          status: "connected",
+          capabilities: [],
+          canRevoke: true,
+          host: {
+            ...(peerVersion ? { appVersion: peerVersion } : {}),
+            outpost: { kind: "outpost", installKind: "docker", selfUpdateSupported: false },
+          },
+        }],
+        proxies: [],
+      });
+      expect(diagnostic!.detail).toContain(`needs PwrAgent ${MIN_OUTPOST_MODEL_SYNC_VERSION} or later`);
+      expect(diagnostic!.detail).not.toContain(`PwrAgent v${local}`);
+    }
   });
 
   it("returns zero diagnostics for a healthy up-to-date gateway/dual setup", () => {
@@ -426,7 +500,7 @@ describe("diagnoseOutpostModelProxySetup", () => {
     });
     expect(described.disabled).toBe(true);
     expect(described.description).toMatch(/HTTP 403/i);
-    expect(described.description).toMatch(/Outpost model access/i);
+    expect(described.tooltip).toMatch(/Outpost model access/i);
     expect(described.tooltip).toMatch(/placeholder token/i);
   });
 
@@ -453,7 +527,7 @@ describe("diagnoseOutpostModelProxySetup", () => {
     expect(nonWritable).toHaveLength(1);
     expect(nonWritable[0]!.targetVersion).toBe("1.6.21");
     expect(nonWritable[0]!.upgradeCommand).toBe("npm install -g pwragent@1.6.21");
-    expect(nonWritable[0]!.remediation).toMatch(/disabled or the npm install prefix is not writable/i);
+    expect(nonWritable[0]!.remediation).toMatch(/Remote update is off on this Outpost, or the service user can't write its npm prefix/i);
 
     const offline = diagnoseOutpostModelProxySetup({
       federationMode: "gateway",

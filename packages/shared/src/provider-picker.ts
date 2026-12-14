@@ -284,7 +284,7 @@ export function describeCodexModelProviderEntry(entry: ProviderPickerEntry): {
     return {
       description: catalog?.status === "unavailable" && catalog.error
         ? proxyRejected
-          ? "No models. Proxy rejected token (HTTP 403) — check Settings → Federation → Outpost model access."
+          ? "No models. The host proxy refused this Outpost's token (HTTP 403)."
           : `No models. Catalog unavailable: ${catalog.error}`
         : catalog?.status === "pending"
           ? "No models yet. Reading its catalog."
@@ -292,7 +292,7 @@ export function describeCodexModelProviderEntry(entry: ProviderPickerEntry): {
       disabled: true,
       ...(proxyRejected
         ? {
-            tooltip: `${catalog.error} The Outpost's placeholder token does not match the host proxy, or this Outpost is not authorized. Check Settings → Federation → Outpost model access.`,
+            tooltip: `${catalog.error} This Outpost's placeholder token doesn't match the host's, or the host hasn't granted it access. Fix it on the host under Settings → Federation → Outpost model access.`,
           }
         : {}),
     };
