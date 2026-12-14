@@ -569,7 +569,7 @@ importers:
         version: 4.14.1
       electron:
         specifier: ^44.9.3
-        version: 44.11.6(supports-color@7.2.0)
+        version: 44.12.1(supports-color@7.2.0)
       electron-builder:
         specifier: 26.18.0
         version: 26.18.0(electron-builder-squirrel-windows@26.18.0)(supports-color@7.2.0)
@@ -3687,8 +3687,8 @@ packages:
     resolution: {integrity: sha512-bO3y10YikuUwUuDUQRM4KfwNkKhnpVO7IPdbsrejwN9/AABJzzTQ4GeHwyzNSrVO+tEH3/Np255a3sVZpZDjvg==}
     engines: {node: '>=8.0.0'}
 
-  electron@44.11.6:
-    resolution: {integrity: sha512-ntR909wtKzZhmxmJXONDfoEC0rzVm1LPtC8TKhwPgpY9dhaET1eS1If7HseDo6ALbd2jyWxqgJ1QcQ67dhZNfw==}
+  electron@44.12.1:
+    resolution: {integrity: sha512-27svWq8o0RcqbF/QcAQNmSTB6DCUJJJ7Im889F1DpHQlENaV2lbQMXcn2KTS+YbY5L2pzx5pTkq5HxrqAlLFrQ==}
     engines: {node: '>= 22.12.0'}
     hasBin: true
 
@@ -6646,7 +6646,7 @@ snapshots:
       env-paths: 3.0.0
       graceful-fs: 4.2.11
       progress: 2.0.3
-      semver: 7.8.5
+      semver: 7.8.6
       sumchecker: 3.0.1(supports-color@7.2.0)
     optionalDependencies:
       undici: 7.30.1
@@ -9118,7 +9118,7 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
-  electron@44.11.6(supports-color@7.2.0):
+  electron@44.12.1(supports-color@7.2.0):
     dependencies:
       '@electron-internal/extract-zip': 1.0.5
       '@electron/get': 5.1.0(supports-color@7.2.0)
