@@ -1602,7 +1602,7 @@ describe("remote exact viewer-stamp budgets", () => {
         fc.array(stepArb, { minLength: 10, maxLength: 32, size: "max" }),
         async (scheduler, steps) => {
           const pool = new NavigationQueryPool({ onDiagnosticWarning: () => {} });
-          const pending: Array<Promise<unknown>> = [];
+          let inFlightReads = 0;
           const activeConsumerQuery = new Map<string, string>();
           let remoteCancelEpoch = 0;
           const loadViolations: string[] = [];
@@ -1611,7 +1611,8 @@ describe("remote exact viewer-stamp budgets", () => {
             const logicalKey = `${remote ? "r" : "l"}:${queryId}`;
             const startRemoteEpoch = remoteCancelEpoch;
             activeConsumerQuery.set(consumerId, logicalKey);
-            const readPromise = pool.read({
+            inFlightReads += 1;
+            void pool.read({
               consumerId,
               request: {
                 ...request,
@@ -1627,7 +1628,7 @@ describe("remote exact viewer-stamp budgets", () => {
                 if (!someoneStillOwns) {
                   loadViolations.push(`load started for abandoned query ${logicalKey}`);
                 }
-                if (remote && remoteCancelEpoch > startRemoteEpoch && !someoneStillOwns) {
+                if (remote && remoteCancelEpoch > startRemoteEpoch) {
                   loadViolations.push(`remote load started after cancelOwner for ${logicalKey}`);
                 }
                 return await scheduler.schedule(Promise.resolve(page), `load:${logicalKey}:${cursor}`).then((res) => {
@@ -1635,12 +1636,14 @@ describe("remote exact viewer-stamp budgets", () => {
                   return res;
                 });
               },
-            }).catch(() => undefined);
-            pending.push(readPromise);
+            }).catch(() => undefined).finally(() => {
+              inFlightReads -= 1;
+            });
           };
 
-          for (const [index, step] of steps.entries()) {
-            scheduler.scheduleFunction(async () => {
+          const stepErrors: unknown[] = [];
+          for (const step of steps) {
+            void scheduler.scheduleFunction(async () => {
               if (step.kind === "read") {
                 startRead(`c-${step.consumer}`, step.query, step.remote, step.cursor);
               } else if (step.kind === "switch") {
@@ -1656,24 +1659,25 @@ describe("remote exact viewer-stamp budgets", () => {
                 pool.invalidateQueryOwner(step.remote ? remoteOwner : undefined);
               }
               expect(pool.getBudgetUsage().retainedBytes).toBe(0);
-            })().catch(() => undefined);
-            void index;
+            })().catch((error: unknown) => {
+              stepErrors.push(error);
+            });
           }
 
-          let allPendingSettled = false;
-          const allSettled = Promise.allSettled(pending).then(() => { allPendingSettled = true; });
-          while (scheduler.count() > 0 || !allPendingSettled) {
+          while (scheduler.count() > 0 || inFlightReads > 0) {
             if (scheduler.count() > 0) {
               await scheduler.waitOne();
             } else {
               await new Promise<void>((resolve) => setImmediate(resolve));
             }
           }
-          await allSettled;
           // Flush any aborted load's completion.finally() microtasks.
           await new Promise<void>((resolve) => setImmediate(resolve));
           for (let consumer = 0; consumer <= 11; consumer += 1) {
             pool.release(`c-${consumer}`);
+          }
+          if (stepErrors.length > 0) {
+            throw stepErrors[0];
           }
           expect(loadViolations).toEqual([]);
           expect(pool.getBudgetUsage()).toEqual({
