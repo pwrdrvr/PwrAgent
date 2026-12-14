@@ -90,7 +90,11 @@ export interface OwnerHostServices {
   application: { getVersion(): string; isPackaged: boolean; getPath(name: "downloads"): string; relaunch(): void; quit(): void };
   secrets: SettingsSecretEncryption<Buffer>;
   links: { openExternal(url: string): Promise<void>; openPath(path: string): Promise<string>; showItemInFolder(path: string): void; trashItem(path: string): Promise<void> };
-  images: { createFromBuffer(buffer: Buffer): Promise<HostImage> };
+  images: {
+    createFromBuffer(buffer: Buffer): Promise<HostImage>;
+    /** Windows-only Shell icon lookup (e.g. MSIX App Execution Aliases); never implemented on macOS. */
+    readWindowsFileIcon?(filePath: string): Promise<HostImage | undefined>;
+  };
   renderer: RendererEventSink;
   appearance: { broadcast(value: BootstrapAppearance): void; syncDock(value: Pick<BootstrapAppearance, "theme" | "darkTheme" | "lightTheme"> & { themedDockIcon: boolean }): void };
   threads: ThreadPresenter;
@@ -168,6 +172,8 @@ export const externalLinks: OwnerHostServices["links"] = {
 
 export const imageCodec: OwnerHostServices["images"] = {
   createFromBuffer: (buffer) => getOwnerHostServices().images.createFromBuffer(buffer),
+  readWindowsFileIcon: async (filePath) =>
+    await getOwnerHostServices().images.readWindowsFileIcon?.(filePath),
 };
 
 export const rendererSubscribers = (channel: string): RendererEventTarget[] => getOwnerHostServices().renderer.subscribers(channel);

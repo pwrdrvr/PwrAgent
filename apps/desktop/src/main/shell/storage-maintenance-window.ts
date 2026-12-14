@@ -6,6 +6,7 @@ import { readBootstrapAppearance, themedWindowAdditionalArguments } from "../set
 import { themedWindowBackgroundColor } from "./native-appearance";
 import { auxiliaryWindowChromeOptions } from "./auxiliary-window-chrome";
 import { describeWebContentsLoad } from "./window-load-diagnostics";
+import { restrictWindowToMinimizeAndClose } from "./window-controls-bridge";
 
 export function createStorageMaintenanceView(): StorageMaintenanceView {
   const appearance = readBootstrapAppearance();
@@ -21,6 +22,7 @@ export function createStorageMaintenanceView(): StorageMaintenanceView {
       additionalArguments: themedWindowAdditionalArguments(appearance),
     },
   });
+  restrictWindowToMinimizeAndClose(window);
   const loaded = process.env.ELECTRON_RENDERER_URL
     ? window.loadURL(`${process.env.ELECTRON_RENDERER_URL}/storage-maintenance.html`)
     : window.loadFile(join(__dirname, "../renderer/storage-maintenance.html"));

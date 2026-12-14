@@ -65,7 +65,7 @@ function harness(origins: Map<string, Provenance>, host: Partial<ThreadInspectio
     (context.turnId ? origins.get(context.turnId) : undefined) ?? {};
   const fullHost = {
     messagingStore: null, pendingServerRequests: new Map(), isResearchWorker: () => false,
-    readCausalMessagingContext, ...host,
+    isReviewFixTurn: () => false, readCausalMessagingContext, ...host,
   } as unknown as ThreadInspectionToolsHost;
   const context = {
     ...registryContextStandIn(),

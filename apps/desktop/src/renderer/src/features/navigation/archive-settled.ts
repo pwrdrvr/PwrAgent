@@ -243,6 +243,8 @@ function archiveMemberToSummary(
       ...(member.hasBackgroundTasks !== undefined ? { hasBackgroundTasks: member.hasBackgroundTasks } : {}),
       ...(queuedTurns ? { queuedTurns } : {}),
       ...(member.archivedAt !== undefined ? { archivedAt: member.archivedAt } : {}),
+      ...(member.pinnedRank !== undefined ? { pinnedRank: member.pinnedRank } : {}),
+      ...(member.settledAt !== undefined ? { settledAt: member.settledAt } : {}),
       ...(member.codexNativeSubAgent !== undefined ? { codexNativeSubAgent: member.codexNativeSubAgent } : {}),
       ...(member.parentThreadId !== undefined ? { parentThreadId: member.parentThreadId } : {}),
       ...(member.parentThreadBackend !== undefined ? { parentThreadBackend: member.parentThreadBackend } : {}),
@@ -266,6 +268,8 @@ function archiveMemberToSummary(
     ...(member.hasBackgroundTasks !== undefined ? { hasBackgroundTasks: member.hasBackgroundTasks } : {}),
     ...(queuedTurns ? { queuedTurns } : {}),
     ...(member.archivedAt !== undefined ? { archivedAt: member.archivedAt } : {}),
+    ...(member.pinnedRank !== undefined ? { pinnedRank: member.pinnedRank } : {}),
+    ...(member.settledAt !== undefined ? { settledAt: member.settledAt } : {}),
     ...(member.codexNativeSubAgent !== undefined ? { codexNativeSubAgent: member.codexNativeSubAgent } : {}),
     ...(member.parentThreadId !== undefined ? { parentThreadId: member.parentThreadId } : {}),
     ...(member.parentThreadBackend !== undefined ? { parentThreadBackend: member.parentThreadBackend } : {}),
@@ -326,6 +330,35 @@ function collectLoadedDescendantsPostOrder(
   return result;
 }
 
+function filterSettledTrayDescendants(
+  root: NavigationThreadSummary,
+  descendants: readonly NavigationThreadSummary[],
+): NavigationThreadSummary[] {
+  const rootKey = threadSummaryIdentityKey(root);
+  const byKey = new Map<string, NavigationThreadSummary>([[rootKey, root]]);
+  for (const member of descendants) byKey.set(threadSummaryIdentityKey(member), member);
+  const isSettled = (thread: NavigationThreadSummary): boolean =>
+    thread.pinnedRank === undefined && thread.settledAt !== undefined;
+  const memo = new Map<string, boolean>([[rootKey, true]]);
+  const inSettledTray = (thread: NavigationThreadSummary): boolean => {
+    const key = threadSummaryIdentityKey(thread);
+    const cached = memo.get(key);
+    if (cached !== undefined) return cached;
+    if (!isSettled(thread)) {
+      memo.set(key, false);
+      return false;
+    }
+    const parentKey = resolveThreadParentKey(thread, byKey);
+    const parent = parentKey ? byKey.get(parentKey) : undefined;
+    // Mark false before recursing to guard against parent cycles.
+    memo.set(key, false);
+    const ok = parent !== undefined && inSettledTray(parent);
+    memo.set(key, ok);
+    return ok;
+  };
+  return descendants.filter(inSettledTray);
+}
+
 let nextSettledScan = 0;
 
 /**
@@ -354,6 +387,7 @@ export async function discoverArchiveSettledPlan(params: {
 
   let roots: NavigationThreadSummary[];
   const rootsWithOwnerChildren = new Set<string>();
+  const rootsWithDetachedSettledChildren = new Set<string>();
   if (api?.getNavigationQueryPage) {
     const token = `archive-settled:${++nextSettledScan}`;
     const deadlineAt = Date.now() + 10_000;
@@ -403,7 +437,10 @@ export async function discoverArchiveSettledPlan(params: {
             );
           }
           discovered.push(entry.row);
-          if (entry.row.ordinaryChildCount > 0 || (entry.row.viewerChildCount ?? 0) > 0) {
+          if ((entry.row.settledChildCount ?? 0) > 0) {
+            rootsWithDetachedSettledChildren.add(threadSummaryIdentityKey(entry.row));
+          }
+          if (entry.row.ordinaryChildCount - (entry.row.settledChildCount ?? 0) > 0 || (entry.row.viewerChildCount ?? 0) > 0) {
             rootsWithOwnerChildren.add(threadSummaryIdentityKey(entry.row));
           }
         }
@@ -432,22 +469,13 @@ export async function discoverArchiveSettledPlan(params: {
   } else {
     const directoryMembers = loadedThreads.filter((thread) => threadBelongsToDirectory(thread, directoryKey));
     const directoryByKey = new Map(directoryMembers.map((thread) => [threadSummaryIdentityKey(thread), thread]));
-    const hasSettledParentInDirectory = (thread: NavigationThreadSummary): boolean => {
-      let current: NavigationThreadSummary | undefined = thread;
-      const seen = new Set<string>();
-      for (let depth = 0; depth < 32 && current; depth += 1) {
-        const parentKey = resolveThreadParentKey(current, directoryByKey);
-        if (!parentKey || seen.has(parentKey)) return false;
-        seen.add(parentKey);
-        const parent = directoryByKey.get(parentKey);
-        if (!parent) return false;
-        if (parent.pinnedRank === undefined && parent.settledAt !== undefined) return true;
-        current = parent;
-      }
-      return false;
+    const hasSettledDirectParentInDirectory = (thread: NavigationThreadSummary): boolean => {
+      const parentKey = resolveThreadParentKey(thread, directoryByKey);
+      const parent = parentKey ? directoryByKey.get(parentKey) : undefined;
+      return parent !== undefined && parent.pinnedRank === undefined && parent.settledAt !== undefined;
     };
     roots = directoryMembers.filter(
-      (thread) => thread.pinnedRank === undefined && thread.settledAt !== undefined && !hasSettledParentInDirectory(thread),
+      (thread) => thread.pinnedRank === undefined && thread.settledAt !== undefined && !hasSettledDirectParentInDirectory(thread),
     );
   }
 
@@ -466,7 +494,8 @@ export async function discoverArchiveSettledPlan(params: {
   for (const { root } of preliminary.matchedRoots) {
     const rootKey = threadSummaryIdentityKey(root);
     const mayHaveChildren = rootsWithOwnerChildren.has(rootKey);
-    if (api?.getNavigationQueryPage && mayHaveChildren) {
+    if (api?.getNavigationQueryPage) {
+      if (!mayHaveChildren) continue;
       let members: NavigationArchiveMember[];
       try {
         members = await readNavigationArchiveGroup({ api, thread: root, windowTarget });
@@ -487,16 +516,28 @@ export async function discoverArchiveSettledPlan(params: {
         blocked.add(rootKey);
         continue;
       }
-      descendantsByRootKey.set(
-        rootKey,
-        members
-          .filter((member) => threadSummaryIdentityKey(member) !== rootKey)
-          .map((member) => archiveMemberToSummary(member, loadedByKey)),
-      );
+      const descendantSummaries = members
+        .filter((member) => threadSummaryIdentityKey(member) !== rootKey)
+        .map((member) => archiveMemberToSummary(member, loadedByKey));
+      // On owners with per-thread settlement, never archive an unsettled
+      // descendant that was detached out of a settled parent's tray. Keep
+      // legacy remote owners (where descendants lack `settledAt`) working.
+      const ownerTracksPerThreadSettle = !root.federation
+        || rootsWithDetachedSettledChildren.has(rootKey)
+        || descendantSummaries.some((member) => member.settledAt !== undefined);
+      const settledDescendants = ownerTracksPerThreadSettle
+        ? filterSettledTrayDescendants(root, descendantSummaries)
+        : descendantSummaries;
+      descendantsByRootKey.set(rootKey, settledDescendants);
     } else {
       const loadedDescendants = collectLoadedDescendantsPostOrder(root, loadedIndex);
-      if (loadedDescendants.length > 0) {
-        descendantsByRootKey.set(rootKey, loadedDescendants);
+      const ownerTracksPerThreadSettle = !root.federation
+        || loadedDescendants.some((member) => member.settledAt !== undefined);
+      const settledLoadedDescendants = ownerTracksPerThreadSettle
+        ? filterSettledTrayDescendants(root, loadedDescendants)
+        : loadedDescendants;
+      if (settledLoadedDescendants.length > 0) {
+        descendantsByRootKey.set(rootKey, settledLoadedDescendants);
       }
     }
   }

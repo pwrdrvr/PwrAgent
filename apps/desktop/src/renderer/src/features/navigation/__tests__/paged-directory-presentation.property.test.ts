@@ -303,7 +303,7 @@ it.each([true, false])("retains a selected viewer root at its wake deadline (Unp
   expect(awake.unpinnedThreads).toEqual(folded ? [] : [root]);
 });
 
-it.each([true, false])("moves a selected snoozed child to its parent's live Settled section (Snoozed folded: %s)", (snoozedCollapsed) => {
+it.each([true, false])("moves a selected snoozed child to Settled when its tray settles (Snoozed folded: %s)", (snoozedCollapsed) => {
   const data = fixture([0, 0], [-1, 0]);
   const [parent, child] = data.rows;
   child!.snoozedUntil = 100;
@@ -312,12 +312,8 @@ it.each([true, false])("moves a selected snoozed child to its parent's live Sett
   const entry: NavigationQueryEntry = { row: child!, placement: { kind: "root" }, orderKey: "0" };
   data.resources.clear();
   if (snoozedCollapsed) {
-    // All directory pages can be folded. The exact read still knows the
-    // parent belongs here, even while its updated summary is only in a lens.
     entry.placement = { kind: "root", directoryAncestors: [parent!.ref] };
   } else {
-    // A viewer of an older owner can establish the parent's membership
-    // from the scoped directory page while the snoozed page still has the child.
     data.resources.set(collection.id, collection);
     const id = `directory-snoozed:${directory.key}`;
     data.resources.set(id, { id, loading: false, state: {
@@ -327,9 +323,11 @@ it.each([true, false])("moves a selected snoozed child to its parent's live Sett
     } });
   }
   const selected = { ...collection.state.page!, selectionDirectory: directory, entries: [entry] };
-  // The live parent changed after both the scoped root page and exact read.
+  // Settling the parent settles its local descendants too, clearing their snooze.
+  const settledChild = { ...child!, settledAt: 50, snoozedUntil: undefined };
   data.threadsByKey.set(`codex:${parent!.id}`, { ...parent!, settledAt: 50 });
+  data.threadsByKey.set(`codex:${child!.id}`, settledChild);
   const model = buildPagedDirectoryPresentation({ ...data, directory: { ...directory, settledRootCount: 1 }, selectionAncestry: selected, now: 60 });
-  expect(model.selectedSettledThreads).toEqual([child]);
+  expect(model.selectedSettledThreads).toEqual([settledChild]);
   expect([...model.selectedSnoozedThreads, ...model.snoozedThreads]).toEqual([]);
 });

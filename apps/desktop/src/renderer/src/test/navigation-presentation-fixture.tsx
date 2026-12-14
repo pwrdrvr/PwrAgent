@@ -7,6 +7,7 @@ import {
   type NavigationThreadSummary,
 } from "@pwragent/shared/contracts/navigation";
 import { isNavigationThreadInAttention, isThreadSnoozed } from "@pwragent/shared/contracts/thread-snooze";
+import { normalizeNavigationThreadFilter } from "@pwragent/shared/navigation-thread-filter";
 import { Sidebar } from "../features/navigation/Sidebar";
 import { DirectoriesList } from "../features/navigation/DirectoriesList";
 import { createAttentionOrderState, reconcileAttentionOrder } from "../features/navigation/attention-order";
@@ -24,6 +25,7 @@ type FixtureProps = {
   thinkingThreadKeys?: Record<string, boolean>;
   attentionPromoteOnTurnEnd?: boolean;
   attentionScope?: ComponentProps<typeof Sidebar>["attentionScope"];
+  directoryFilter?: ComponentProps<typeof Sidebar>["directoryFilter"];
   pinnedThreadsOnTop?: boolean;
   draftThreadKeys?: Record<string, boolean>;
   /**
@@ -74,13 +76,17 @@ function usePresentationOwner(props: FixtureProps) {
     resources.set(id, { id, loading: false, state: { ...createNavigationPageState(request), page, stale: false } });
     return page;
   };
+  const mode = props.browseMode ?? "directories";
+  // As the real demand: a Directories filter reads its own directory index
+  // beside the shared one, then each matching project's Pinned and Unpinned pages.
+  const threadFilter = mode === "directories" ? normalizeNavigationThreadFilter(props.directoryFilter) : undefined;
   const index = add("directory-index", { kind: "directory-index" });
+  const filterIndex = threadFilter ? add("directory-filter-index", { kind: "directory-index", threadFilter }) : undefined;
   if (selectedThread) add("selected-context", { kind: "exact", includeAncestry: true,
     ...((props.browseMode ?? "directories") === "directories" ? { ancestryScope: "directory" as const } : {}), identities: [{
     backend: selectedThread.source, threadId: selectedThread.id,
     ownerInstanceId: selectedThread.federation?.ref.target.scope === "remote" ? selectedThread.federation.ref.target.instanceId : undefined,
   }] });
-  const mode = props.browseMode ?? "directories";
   if (mode === "drafts") add("drafts:0", { kind: "exact", identities: ownerThreads
     .filter((thread) => props.draftThreadKeys?.[threadSummaryIdentityKey(thread)])
     .map((thread) => ({ backend: thread.source, threadId: thread.id })), includeAncestry: true });
@@ -92,7 +98,7 @@ function usePresentationOwner(props: FixtureProps) {
   } else if (mode === "attention") {
     add("lens", { kind: "lens", lens: mode, ...(props.attentionScope ? { attention: props.attentionScope } : {}) }, attention.threads);
   } else if (mode !== "directories") add("lens", { kind: "lens", lens: mode }, ownerThreads);
-  for (const directory of props.directories) {
+  for (const directory of threadFilter ? [] : props.directories) {
     // As the real demand: Snoozed and Settled page on their own while open;
     // Pinned and Unpinned exclude snoozed/settled roots.
     const descriptor = index.directories?.find((row) => row.key === directory.key);
@@ -124,9 +130,13 @@ function usePresentationOwner(props: FixtureProps) {
       add(`directory-settled:${directory.key}`, { kind: "directory", directoryKey: directory.key, roots: "unpinned", settled: "only" });
     }
   }
+  for (const directory of filterIndex?.directories ?? []) {
+    add(`directory-pins:${directory.key}`, { kind: "directory", directoryKey: directory.key, roots: "pinned", threadFilter });
+    add(`directory:${directory.key}`, { kind: "directory", directoryKey: directory.key, roots: "unpinned", threadFilter });
+  }
   const byKey = new Map(ownerThreads.map((thread) => [threadSummaryIdentityKey(thread), thread]));
   const parents = new Set(ownerThreads.map((thread) => resolveThreadParentKey(thread, byKey)).filter(Boolean));
-  for (const thread of ownerThreads) {
+  for (const thread of threadFilter ? [] : ownerThreads) {
     if (thread.subthreadsCollapsed || !parents.has(threadSummaryIdentityKey(thread))) continue;
     const parent = { backend: thread.source, threadId: thread.id,
       ownerInstanceId: thread.federation?.ref.target.scope === "remote" ? thread.federation.ref.target.instanceId : undefined };

@@ -428,6 +428,7 @@ function isCombinableEntry(entry: ThreadTurnQueueEntry): boolean {
     && entry.agentMessages === undefined
     && !entry.restartContinuation
     && !entry.projectHold
+    && !entry.reviewFix
     && isSteerableAgentTraffic(entry.messageOrigin);
 }
 
@@ -489,7 +490,11 @@ export function planQueuedDeliveries(
     const boundary = boundaryFor(entry);
     if (boundary) {
       if (full()) break;
-      groups.push({ entryIds: [entry.id], steerable: isSteerableAgentTraffic(entry.messageOrigin), boundary });
+      groups.push({
+        entryIds: [entry.id],
+        steerable: !entry.reviewFix && isSteerableAgentTraffic(entry.messageOrigin),
+        boundary,
+      });
       run = undefined;
       previousBoundary = boundary;
       continue;
@@ -559,6 +564,7 @@ function combineQueuedDelivery(members: readonly ThreadTurnQueueEntry[]): Thread
   const { title: _title, ...base } = head!;
   return {
     ...base,
+    ...(members.some((member) => member.reviewFix) ? { reviewFix: true } : {}),
     input: combinedDeliveryInput(members),
     turnInputSource: combinedTurnInputSource(members),
     messageOrigin: combinedOrigin(members),
@@ -1087,6 +1093,11 @@ export class ThreadTurnQueue {
     return this.admissions.has(this.keyFor(params));
   }
 
+  /** The turn currently running through this queue is a `/compact` turn. */
+  isRunningCompaction(params: { backend: AppServerBackendKind; threadId: ThreadIdentifier }): boolean {
+    return this.runningEntries.get(this.keyFor(params))?.entry.isCompactCommand === true;
+  }
+
   /** Dispatch on this thread is temporarily paused across a boundary or handoff. */
   isDispatchSuspended(params: { backend: AppServerBackendKind; threadId: ThreadIdentifier }): boolean {
     return (this.dispatchSuspensions.get(this.keyFor(params)) ?? 0) > 0;
@@ -1215,6 +1226,22 @@ export class ThreadTurnQueue {
 
   getAllQueuedEntries(): ThreadTurnQueueEntry[] {
     return [...this.queuedEntries.values()].flatMap((fifo) => fifo.entries);
+  }
+
+  /**
+   * Retroactively marks a waiting queued or held entry as `reviewFix: true`
+   * and isolates it as a `new_turn` so it cannot steer or combine with
+   * untainted neighbors when dispatched.
+   */
+  markEntryReviewFix(entryId: string): boolean {
+    for (const fifo of this.queuedEntries.values()) {
+      const entry = fifo.entries.find((candidate) => candidate.id === entryId);
+      if (!entry) continue;
+      entry.reviewFix = true;
+      delete entry.delivery;
+      return true;
+    }
+    return false;
   }
 
   hasDispatchInProgress(): boolean {

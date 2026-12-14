@@ -823,7 +823,7 @@ async function exerciseAntigravityCapabilities({
     (parts ?? []).flatMap(({ functionResponse }) => functionResponse ?? []));
   const searchResult = (result?: GeminiResult) => {
     const output = result?.response.output ?? "";
-    const json = output.match(/(?:^|\n)(\{[\s\S]*?\n\})(?:\n|$)/u)?.[1];
+    const json = output.match(/(?:^|\n)(\{[\s\S]*?\})(?:\n|$)/u)?.[1];
     expect(json, "the provider received a structured discovery result").toBeDefined();
     return JSON.parse(json!) as { tools: Array<{ name: string; inputSchema: unknown }> };
   };

@@ -87,6 +87,7 @@ import { useDesktopApi } from "../../lib/desktop-api";
 import { openExternalUrl } from "../../lib/open-external-url";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import { BrandLockup } from "../chrome/BrandLockup";
+import { WindowControls } from "../chrome/WindowControls";
 import {
   DirectorVoiceButton,
   DirectorVoicePanel,
@@ -493,41 +494,43 @@ export function FactoryWindow() {
       data-narrow={narrow ? "true" : undefined}
     >
       <FactoryLayoutProvider narrow={narrow}>
-        <header className="activity-titlebar">
+        <header className="activity-titlebar factory-titlebar">
           <BrandLockup variant="activity-titlebar" />
           <div className="activity-titlebar__breadcrumb">
             <span className="activity-titlebar__eyebrow">Factory</span>
           </div>
-          <div className="activity-titlebar__spacer" />
-          {registeredProjects.length > 0 ? (
-            <div className="factory-titlebar-status">
-              {anyAutopilotActive && titlebarSnapshot ? (
-                <span className="factory-titlebar-spend" data-testid="factory-titlebar-spend">
-                  Today ${titlebarSnapshot.todaySpendUsd.toFixed(2)} of ${titlebarSnapshot.dailySpendCapUsd.toFixed(0)}
-                </span>
-              ) : null}
-              {titlebarSetup ? (
-                <FactorySetupPill
-                  progress={titlebarSetup.progress}
-                  projectName={titlebarSetup.projectName}
-                  onOpen={titlebarSetup.onOpen}
-                />
-              ) : null}
-              <button
-                type="button"
-                className="factory-mode-pill"
-                data-mode={mode}
-                aria-haspopup="dialog"
-                aria-expanded={overlay === "policy"}
-                data-testid="factory-autopilot-pill"
-                onClick={() => openPolicyOverlay()}
-              >
-                <span className="factory-mode-dot" aria-hidden="true" />
-                Autopilot · {MODE_LABELS[mode]}
-              </button>
-            </div>
-          ) : null}
-          {directorVoiceApi ? <DirectorVoiceButton api={directorVoiceApi} /> : null}
+          <div className="factory-titlebar-actions">
+            {registeredProjects.length > 0 ? (
+              <div className="factory-titlebar-status">
+                {anyAutopilotActive && titlebarSnapshot ? (
+                  <span className="factory-titlebar-spend" data-testid="factory-titlebar-spend">
+                    Today ${titlebarSnapshot.todaySpendUsd.toFixed(2)} of ${titlebarSnapshot.dailySpendCapUsd.toFixed(0)}
+                  </span>
+                ) : null}
+                {titlebarSetup ? (
+                  <FactorySetupPill
+                    progress={titlebarSetup.progress}
+                    projectName={titlebarSetup.projectName}
+                    onOpen={titlebarSetup.onOpen}
+                  />
+                ) : null}
+                <button
+                  type="button"
+                  className="factory-mode-pill"
+                  data-mode={mode}
+                  aria-haspopup="dialog"
+                  aria-expanded={overlay === "policy"}
+                  data-testid="factory-autopilot-pill"
+                  onClick={() => openPolicyOverlay()}
+                >
+                  <span className="factory-mode-dot" aria-hidden="true" />
+                  Autopilot · {MODE_LABELS[mode]}
+                </button>
+              </div>
+            ) : null}
+            {directorVoiceApi ? <DirectorVoiceButton api={directorVoiceApi} /> : null}
+          </div>
+          <WindowControls />
         </header>
 
         {!list || !api?.readFactoryProject || !api.openFactoryThread ? (

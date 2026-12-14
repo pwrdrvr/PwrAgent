@@ -98,6 +98,8 @@ describe("desktop build processes", () => {
         expect(options.env.ROLLDOWN_WORKER_THREADS).toBe("6");
         expect(options.env.TOKIO_WORKER_THREADS).toBe("6");
         expect(options.env.RAYON_NUM_THREADS).toBe("6");
+        expect(options.env.CARGO_BUILD_JOBS).toBe("6");
+        expect(options.env.RUST_TEST_THREADS).toBe("6");
         expect(options.env.UV_THREADPOOL_SIZE).toBe("4");
         expect(options.env.GOMAXPROCS).toBe("6");
       }

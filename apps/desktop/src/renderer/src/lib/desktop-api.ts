@@ -208,6 +208,7 @@ import type {
   PushComposerFileResult,
 } from "@pwragent/shared/contracts/composer-file-push";
 import type { NavigationAttentionViewReleaseRequest } from "@pwragent/shared/contracts/navigation";
+import type { SetTranscriptForgeReferencesRequest, TranscriptForgeReferenceStatuses } from "@pwragent/shared/contracts/forge-references";
 import type {
   MarkNavigationDirectorySeenRequest,
   MarkNavigationDirectorySeenResponse,
@@ -2407,6 +2408,12 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   setTranscriptPullRequests?: (
     request: SetTranscriptPullRequestsRequest,
   ) => Promise<TranscriptPullRequestStatuses>;
+  setTranscriptForgeReferences?: (
+    request: SetTranscriptForgeReferencesRequest,
+  ) => Promise<TranscriptForgeReferenceStatuses>;
+  onTranscriptForgeReferenceStatuses?: (
+    callback: (statuses: TranscriptForgeReferenceStatuses) => void,
+  ) => () => void;
   onTranscriptPullRequestStatuses?: (
     callback: (statuses: TranscriptPullRequestStatuses) => void,
   ) => () => void;

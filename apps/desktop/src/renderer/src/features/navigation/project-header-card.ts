@@ -21,6 +21,13 @@ export function splitProjectPath(path: string): ProjectPathParts {
   return { head: display.slice(0, cut + 1), tail: display.slice(cut + 1) };
 }
 
+/**
+ * Branch-name clusters the project card keeps whole beside an ahead count.
+ * Twelve wide glyphs and a seven-digit count left the name's start 0-12px of
+ * the 244px content column; eight leave it visible.
+ */
+export const AHEAD_ROW_TAIL_CHARS = 8;
+
 /** What the OS calls its file manager, as a "Show in …" action. */
 export function revealInFileManagerLabel(platform: string | undefined): string {
   if (platform === "win32") return "Show in File Explorer";

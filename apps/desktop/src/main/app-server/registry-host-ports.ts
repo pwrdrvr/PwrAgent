@@ -124,6 +124,10 @@ export interface RegistryHostPorts {
     backend: AppServerBackendKind;
     threadId: string;
   }): { backend: AppServerBackendKind; threadId: string; turnId: string } | undefined;
+  isActiveTurnCompacting(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+  }): boolean;
   getBackendLaunchpadOptions(
     backend: AppServerBackendKind,
     callerReason: BackendModelCatalogCallerReason,
@@ -141,6 +145,7 @@ export interface RegistryHostPorts {
     paths?: readonly string[],
   ): void;
   isLiveDynamicToolCall(backend: AppServerBackendKind, call: { threadId: string; turnId?: string }): boolean;
+  isReviewFixTurn(context: { backend: AppServerBackendKind; threadId: string; turnId?: string }): boolean;
   isTaskMonitorThread(context: { backend: AppServerBackendKind; threadId: string }): boolean;
   listThreads(params?: RegistryThreadListParams): Promise<AppServerThreadSummary[]>;
   liveProfileRuntimeInstanceIds(): string[] | undefined;

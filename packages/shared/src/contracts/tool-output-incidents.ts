@@ -225,12 +225,35 @@ export function buildThreadToolIncidentPrompt(params: {
   return [
     "Reduce the replay-amplifying tool use identified below.",
     evidence,
-    guidanceForInvocation(invocation),
+    guidanceForInvocation(invocation, params.reason),
     "Report the exact command/tool identity, exit state, concise result, failures or warnings, and only a bounded tail or targeted fields needed for the next decision.",
   ].join("\n\n");
 }
 
-function guidanceForInvocation(invocation: ThreadToolInvocationRecord): string {
+function guidanceForInvocation(
+  invocation: ThreadToolInvocationRecord,
+  reason = "",
+): string {
+  const lowerReason = reason.toLowerCase();
+  if (
+    invocation.noisyReason === "repeat-file-read-polling"
+    || lowerReason.includes("polling")
+  ) {
+    return "Stop polling in the main thread. Use PwrAgent's create_monitor_delegation tool with the durable command, cwd, log/status files, cadence, and terminal success/failure conditions.";
+  }
+  if (
+    invocation.noisyReason === "duplicate-image-read"
+    || invocation.noisyReason === "oversized-image-read"
+    || lowerReason.includes("image")
+  ) {
+    return "Avoid attaching large or duplicate images repeatedly across turns or sub-agents. Reuse prior observations in text, downscale screenshots before reading, and inspect each image once.";
+  }
+  if (
+    invocation.noisyReason === "duplicate-file-read"
+    || lowerReason.includes("duplicate file read")
+  ) {
+    return "Avoid re-reading the same file or line range repeatedly when it has not changed. Keep targeted notes from the first read and request only unread line ranges.";
+  }
   if (invocation.category === "file-io") {
     return "For file reads, narrow the file set and request only the specific line ranges needed.";
   }

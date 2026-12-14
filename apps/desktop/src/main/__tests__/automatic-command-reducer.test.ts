@@ -25,7 +25,10 @@ import { claudeTokenMiserHooks } from "../claude/claude-token-miser-hooks";
 import { buildTokenMiserToolDefinitions } from "../agent-tools/token-miser-agent-tools";
 import { TokenMiserHookBridge } from "../token-miser/token-miser-hook-bridge";
 import { TokenMiserService } from "../token-miser/token-miser-service";
-import { buildTokenMiserSubAgentAccounting } from "../app-server/thread-usage-math";
+import {
+  buildTaskMonitorUsageLine,
+  buildTokenMiserSubAgentAccounting,
+} from "../app-server/thread-usage-math";
 import { TestTokenMiserStore } from "./token-miser-test-store";
 
 const execFileAsync = promisify(execFile);
@@ -733,10 +736,12 @@ describe.skipIf(process.platform === "win32")("automatic command Token Miser end
       "cat() { echo SHADOWED_CAT; }",
       "wc() { echo SHADOWED_WC; }",
       "tr() { echo SHADOWED_TR; }",
+      "rm() { echo SHADOWED_RM; }",
       wrapped,
     ].join("\n");
     const { stdout } = await execFileAsync("/bin/sh", ["-c", script]);
     expect(stdout.trim()).toBe("日本語 العربية 👨‍👩‍👧‍👦 𠮷");
+    await expect(fs.stat(outPath)).rejects.toThrow();
   });
 
   it.skipIf(process.platform === "win32")("preserves valid UTF-8 without U+FFFD on >1MiB CJK/Arabic/emoji captures, rejects o1/o10 collisions, and races safely with endTurn", async () => {
@@ -777,6 +782,8 @@ describe.skipIf(process.platform === "win32")("automatic command Token Miser end
     const respText = await fs.readFile(respPath, "utf8");
     const handle = respText.match(/Output reference: (o\d+) \(/)?.[1];
     expect(handle).toBeDefined();
+    // Node must not prematurely unlink outPath while the shell may still race into fail-open `cat ${out}`.
+    expect((await fs.stat(outPath)).size).toBeGreaterThan(0);
 
     // Prefix collision check: handle "o1" must not confirm against "o10".
     const prefixCollision = await reducer.prepareCommand({
@@ -1800,5 +1807,158 @@ describe.skipIf(process.platform === "win32")("automatic command Token Miser end
       tty: true,
       platform: "darwin",
     })).toEqual({ eligible: false, reason: "interactive_tty" });
+  });
+
+  it("unlinks raw pwragent-tm-*.out before returning to the agent and records content-free quality telemetry and helper provider attribution", async () => {
+    const dir = await makeTempDir("tm-telemetry-unlink-");
+    const store = new TestTokenMiserStore(dir);
+    const reducer = new AutomaticCommandTokenMiser({
+      store,
+      isEnabledForThread: async () => true,
+      resolveHelper: () => ({
+        identity: "telemetry-fixture",
+        label: "telemetry fixture helper",
+        enrich: async () => undefined,
+        evaluateAutomatic: async () => ({
+          action: "summarize",
+          summary: `Summary: PRIVATE_SUMMARY_TEXT 2 failures in alpha.test.ts. ${"detail ".repeat(80)}`,
+          scores: { miss: 0.04, summary: 0.48, noise: 0.82, needsExactText: 0.12 },
+          helperRouteReason: "size_threshold",
+          helperUsage: {
+            helperBackend: "codex",
+            model: "gpt-6-luna",
+            tokenUsage: { inputTokens: 3_000, outputTokens: 90, totalTokens: 3_090 },
+          },
+        }),
+      }),
+    });
+    cleanups.push(() => reducer.close());
+
+    store.startTurn("t-tel", "turn-1", "acp:antigravity");
+    const fixturePath = path.join(dir, "noisy-tel.mjs");
+    await fs.writeFile(
+      fixturePath,
+      [
+        "for (let i = 1; i <= 320; i++) console.log(`ok ${i} - noisy line padding 0123456789abcdef0123456789`);",
+        "console.error('AssertionError: expected 1 to equal 2 at alpha.test.ts:12');",
+        "process.exit(1);",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const prepared = await reducer.prepareCommand({
+      backend: "acp:antigravity",
+      threadId: "t-tel",
+      turnId: "turn-1",
+      toolUseId: "call-tel",
+      toolName: "run_command",
+      command: `node ${JSON.stringify(fixturePath)}`,
+    });
+    expect(prepared).toBeDefined();
+    const outPath = prepared!.wrappedCommand.match(/'([^']+\.out)'/)![1]!;
+
+    let stdout = "";
+    try {
+      const res = await execFileAsync("/bin/sh", ["-c", prepared!.wrappedCommand], { encoding: "utf8" });
+      stdout = res.stdout;
+    } catch (error) {
+      stdout = (error as { stdout?: string }).stdout ?? "";
+    }
+    // Raw temp .out file MUST already be gone before confirmToolCompletion even runs,
+    // preventing Antigravity `read_file` from bypassing Token Miser via `/tmp/pwragent-tm-*.out`.
+    await expect(fs.stat(outPath)).rejects.toThrow();
+    expect(stdout).toContain("Summary: PRIVATE_SUMMARY_TEXT 2 failures in alpha.test.ts.");
+
+    expect(await reducer.confirmToolCompletion({
+      backend: "acp:antigravity",
+      threadId: "t-tel",
+      toolUseId: "call-tel",
+      output: stdout,
+    })).toBe(true);
+
+    const [meta] = await store.listMetadata("t-tel");
+    expect(meta).toBeDefined();
+    // Persistence rule: no raw summary prose stored in SQLite metadata.
+    expect(JSON.stringify(meta)).not.toContain("PRIVATE_SUMMARY_TEXT");
+    expect(meta!.summary).toEqual({ summary: "Output summarized.", usefulDetails: [] });
+    // Content-free quality & routing telemetry IS persisted for fleet audits,
+    // and summaryCharacters reflects the full helper summary (>320 B, unclamped).
+    expect(meta!.summarySource).toBe("helper_summary");
+    expect(meta!.summaryCharacters).toBeGreaterThan(500);
+    expect(meta!.usefulDetailCount).toBeGreaterThan(0);
+    expect(meta!.helperRouteReason).toBe("size_threshold");
+    expect(meta!.gateScores).toEqual({ miss: 0.04, summary: 0.48, noise: 0.82, needsExactText: 0.12 });
+    expect(meta!.helperUsage?.helperBackend).toBe("codex");
+
+    // safeHelperUsage must reject arbitrary untrusted helperBackend strings.
+    const invalidBackendStaged = await store.store({
+      backend: "codex",
+      threadId: "t-tel",
+      turnId: "turn-1",
+      toolUseId: "call-bad-backend",
+      toolName: "Bash",
+      output: "x",
+      replacementCharacters: 1,
+      summary: { summary: "ok", usefulDetails: [] },
+      helperUsage: {
+        helperBackend: "PRIVATE_BACKEND_LEAK" as never,
+        model: "gpt-6-luna",
+      },
+    });
+    expect(invalidBackendStaged.helperUsage?.helperBackend).toBeUndefined();
+    expect(JSON.stringify(await store.readMetadata(invalidBackendStaged.objectId, "t-tel"))).not.toContain("PRIVATE_BACKEND_LEAK");
+
+    // Usage line attribution: keep parent backend for thread cost rollup, but resolve
+    // fallback provider from helperBackend rather than parent backend when uncatalogued.
+    const uncataloguedHelperLine = buildTaskMonitorUsageLine({
+      backend: "acp:antigravity",
+      helperBackend: "codex",
+      model: "uncatalogued-codex-helper-v9",
+      monitorId: "system:token-miser-capture:test",
+      monitorThreadId: "token-miser-capture:test",
+      parentThreadId: "t-tel",
+      source: "monitor",
+      usage: {
+        tokenUsage: { inputTokens: 1_000, outputTokens: 50, totalTokens: 1_050 },
+      },
+    });
+    expect(uncataloguedHelperLine.backend).toBe("acp:antigravity");
+    expect(uncataloguedHelperLine.provider).toBe("openai");
+
+    // Helper pass_through without tokenUsage (e.g., ACP helper omitting usage)
+    // must still record summarySource="helper_pass_through", never "gate_pass_through".
+    const noUsagePassReducer = new AutomaticCommandTokenMiser({
+      store,
+      isEnabledForThread: async () => true,
+      resolveHelper: () => ({
+        identity: "no-usage-pass-fixture",
+        label: "no-usage pass fixture",
+        enrich: async () => undefined,
+        evaluateAutomatic: async () => ({
+          action: "pass_through",
+          decidedBy: "helper",
+          helperRouteReason: "ungated",
+          summary: "Coherent source output without provider tokenUsage.",
+        }),
+      }),
+    });
+    cleanups.push(() => noUsagePassReducer.close());
+
+    const bigSource = "export const line = 'coherent source code 0123456789';\n".repeat(240);
+    expect(await noUsagePassReducer.reducePostToolUseOutput({
+      backend: "claude",
+      threadId: "t-tel-pass",
+      turnId: "turn-1",
+      toolUseId: "call-no-usage-pass",
+      toolName: "Bash",
+      commandLabel: "node emit-source.mjs",
+      output: bigSource,
+    })).toBeUndefined();
+    const [passMeta] = await store.listMetadata("t-tel-pass");
+    expect(passMeta).toMatchObject({
+      disposition: "passed_through",
+      summarySource: "helper_pass_through",
+      helperRouteReason: "ungated",
+    });
   });
 });

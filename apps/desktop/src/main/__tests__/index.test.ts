@@ -1939,20 +1939,40 @@ describe("bootstrapApp", async () => {
     });
   });
 
-  it("wires the Linux window chrome bridges during bootstrap", async () => {
+  it("wires the Linux window chrome bridges before startOwnerServices during bootstrap", async () => {
     // Both are mocked above so they never reach `ipcMain` / `app.on`, which
     // means nothing else in this file would notice either call going away.
     // Drop `installWindowFrameSync(app)` and every Linux window boots with no
     // maximize state: the caption glyph freezes on the restored icon and the
-    // painted window hairline stays on over a maximized window.
+    // painted window hairline stays on over a maximized window. Moving either
+    // call after `startOwnerServices` breaks Linux caption controls and frame
+    // sync on startup auxiliary windows such as Storage Maintenance.
+    const { app } = await import("electron");
+    let controlsWiredBeforeMaintenance = false;
+    let frameSyncWiredBeforeMaintenance = false;
+    runStartupStorageMaintenanceMock.mockImplementationOnce(async () => {
+      controlsWiredBeforeMaintenance =
+        wireWindowControlsBridgeMock.mock.calls.length === 1;
+      frameSyncWiredBeforeMaintenance =
+        installWindowFrameSyncMock.mock.calls.some(([target]) => target === app);
+    });
     startupProfilerInstance.start.mockResolvedValue();
 
     await import("../shell/index");
     await flushMicrotasks();
 
-    const { app } = await import("electron");
     expect(wireWindowControlsBridgeMock).toHaveBeenCalledTimes(1);
     expect(installWindowFrameSyncMock).toHaveBeenCalledWith(app);
+    expect(initializeAppStateMock).toHaveBeenCalled();
+    expect(runStartupStorageMaintenanceMock).toHaveBeenCalledTimes(1);
+    expect(controlsWiredBeforeMaintenance).toBe(true);
+    expect(frameSyncWiredBeforeMaintenance).toBe(true);
+    const ownerInitOrder = initializeAppStateMock.mock.invocationCallOrder[0];
+    const maintenanceOrder = runStartupStorageMaintenanceMock.mock.invocationCallOrder[0];
+    expect(wireWindowControlsBridgeMock.mock.invocationCallOrder[0]).toBeLessThan(ownerInitOrder);
+    expect(installWindowFrameSyncMock.mock.invocationCallOrder[0]).toBeLessThan(ownerInitOrder);
+    expect(wireWindowControlsBridgeMock.mock.invocationCallOrder[0]).toBeLessThan(maintenanceOrder);
+    expect(installWindowFrameSyncMock.mock.invocationCallOrder[0]).toBeLessThan(maintenanceOrder);
   });
 
   it.each(["oom", "crashed", "killed", "abnormal-exit", "launch-failed", "integrity-failure", "memory-eviction", "clean-exit"])(
@@ -4160,6 +4180,7 @@ vi.mock("../app-server/desktop-app-server-service", () => {
     setThreadPin: appServerSetThreadPinMock,
     markThreadSeen: appServerMarkThreadSeenMock,
     setThreadParent: vi.fn(),
+    setThreadDependencyWaitRegisteredHook: vi.fn(),
     preparePrPollingShutdown: preparePrPollingShutdownMock,
     close: vi.fn(async () => {}),
   };

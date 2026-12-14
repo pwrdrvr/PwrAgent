@@ -10,6 +10,7 @@ import {
   formatRunStatus,
 } from "./automation-format";
 import { BrandLockup } from "../chrome/BrandLockup";
+import { WindowControls } from "../chrome/WindowControls";
 
 type AutomationRunTarget = {
   automationId: string;
@@ -96,6 +97,7 @@ export function AutomationRunWindow() {
             </span>
           </div>
           <div className="activity-titlebar__spacer" />
+          <WindowControls />
         </header>
 
         <main className="automation-run-window__content">

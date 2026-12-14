@@ -3087,7 +3087,7 @@ describe("app server ipc", () => {
       ...options,
     });
     const root = { ...row("filed-root", 101, { settledAt: 1 }), prAutoDispatchEnabled: true };
-    const child = row("filed-child", 102, { parentThreadId: root.id, terminal: true });
+    const child = row("filed-child", 102, { parentThreadId: root.id, settledAt: 1, terminal: true });
     const active = row("active-thread", 103);
     const rows = [root, child, active];
     overlayStoreFixture.stable = getDesktopOverlayStore();
@@ -3128,7 +3128,7 @@ describe("app server ipc", () => {
     appServerService["backgroundPrPollingEnabled"] = true;
     expect.soft(appServerService["collectPrPollTargets"]().map(({ prKey }) => prKey)).toContain(openKey);
 
-    listThreads.mockResolvedValue([moved, child, active] as never);
+    listThreads.mockResolvedValue([moved, { ...child, settledAt: undefined }, active] as never);
     emitRegistryEvent({ backend: "codex", notification: { method: "navigation/providerThreads/refreshed", params: {} } });
     await startAppServerOwnerNavigation();
     expect.soft(appServerService.isPullRequestLocallyMonitored(childKey)).toBe(true);
@@ -5521,7 +5521,7 @@ describe("app server ipc", () => {
     const store = new SqliteOverlayStore(db);
     const root = { backend: "codex" as const, threadId: "settled-root" };
     const child = { backend: "codex" as const, threadId: "settled-child" };
-    store.setThreadsSettled({ threads: [root], settled: true, at: 1 });
+    store.setThreadsSettled({ threads: [root, child], settled: true, at: 1 });
     await store.setThreadParent({ ...child, parentThreadId: root.threadId, parentThreadBackend: "codex" });
     const empty = async () => [];
     const service = appServerService as unknown as {
@@ -5546,7 +5546,7 @@ describe("app server ipc", () => {
       await appServerService.releaseSettledThreads([root, child, { backend: "codex", threadId: "never-settled" }]);
       expect(markSettledPrerequisitesDone).toHaveBeenCalledExactlyOnceWith([root, child]);
       // An Undo or turn start before the release ran un-settled the tray: it keeps everything.
-      store.setThreadsSettled({ threads: [root], settled: false, at: 2 });
+      store.setThreadsSettled({ threads: [root, child], settled: false, at: 2 });
       markSettledPrerequisitesDone.mockClear();
       readers.mockClear();
       await appServerService.releaseSettledThreads([root, child]);
@@ -5565,7 +5565,14 @@ describe("app server ipc", () => {
     const { openInMemoryStateDb } = await import("./sqlite-test-utils");
     const db = openInMemoryStateDb();
     const store = new SqliteOverlayStore(db);
-    store.setThreadsSettled({ threads: [{ backend: "codex", threadId: "settled-root" }], settled: true, at: 1 });
+    store.setThreadsSettled({
+      threads: [
+        { backend: "codex", threadId: "settled-root" },
+        { backend: "codex", threadId: "settled-child" },
+      ],
+      settled: true,
+      at: 1,
+    });
     await store.setThreadParent({ backend: "codex", threadId: "settled-child", parentThreadId: "settled-root", parentThreadBackend: "codex" });
     store.observeArchivedThreads([{ backend: "codex", threadId: "archived-worker" }], 2);
     const { THREAD_DEPENDENCY_ARCHIVED_REASON, THREAD_DEPENDENCY_SETTLED_REASON } = await import("../app-server/thread-dependency-coordinator");
@@ -10157,6 +10164,199 @@ describe("app server ipc", () => {
     );
   });
 
+  it("degrades legacy remote no-owner-PR-refresh-context errors into a clean skip instead of failing IPC", async () => {
+    const { NAVIGATION_REFRESH_THREAD_PRS_CHANNEL } = await import("../../shared/ipc");
+    const federationTarget = {
+      scope: "remote" as const,
+      instanceId: "pwr_owner",
+    };
+    federationMock.runtime.connectedPeerTargets.mockReturnValueOnce([
+      {
+        target: federationTarget,
+        label: "Mac-Mini-M4 / default",
+        capabilities: ["thread_navigation"],
+      },
+    ]);
+    federationMock.remoteBackend.refreshThreadPullRequests.mockRejectedValueOnce(
+      new Error("No owner PR refresh context is available for acp:antigravity:thread-ag."),
+    );
+    registerAppServerIpcHandlers();
+
+    const response = await handlers.get(NAVIGATION_REFRESH_THREAD_PRS_CHANNEL)?.(
+      { sender: { id: 999 } },
+      {
+        backend: "acp:antigravity",
+        threadId: "thread-ag",
+        trigger: "scheduled",
+        branch: "main",
+        directoryPaths: ["/remote/repo"],
+        federationTarget,
+      },
+    );
+
+    expect(response).toMatchObject({
+      backend: "acp:antigravity",
+      threadId: "thread-ag",
+      ghAvailable: false,
+      prs: [],
+      refreshStarted: false,
+      skippedReason: "no_refresh_context",
+    });
+  });
+
+  it("routes federated remote thread PR refresh to the owning peer when it has no local owner context and skips cleanly without treating it as deleted", async () => {
+    const {
+      NAVIGATION_REFRESH_THREAD_PRS_CHANNEL,
+    } = await import("../../shared/ipc");
+    const { getDesktopBackendRegistry } = await import("../app-server/backend-registry");
+    const registry = getDesktopBackendRegistry() as unknown as {
+      getThreadInfo: (ref: { backend: string; threadId: string }) => unknown;
+    };
+    const previousInfo = registry.getThreadInfo;
+    const ownerTarget = { scope: "remote" as const, instanceId: "pwr_m5_max" };
+    try {
+      // Non-owning peer has no local thread row or PR refresh context for this remote thread.
+      registry.getThreadInfo = () => undefined;
+      federationMock.runtime.connectedPeerTargets.mockReturnValue([
+        {
+          target: ownerTarget,
+          label: "Harold-MBP-M5-Max / default",
+          capabilities: ["thread_navigation"],
+        },
+      ]);
+      registerAppServerIpcHandlers();
+
+      // 1. Connected owner with PR context answers via Federation RPC.
+      federationMock.remoteBackend.refreshThreadPullRequests.mockResolvedValueOnce({
+        backend: "claude",
+        threadId: "38b9a621-44ce-41bd-a9ce-2e9ccf685777",
+        provider: "github.com",
+        ghAvailable: true,
+        prs: [],
+      });
+      await expect(
+        handlers.get(NAVIGATION_REFRESH_THREAD_PRS_CHANNEL)?.(
+          { sender: { id: 101 } },
+          {
+            backend: "claude",
+            threadId: "38b9a621-44ce-41bd-a9ce-2e9ccf685777",
+            trigger: "scheduled",
+            branch: "feat/dormer-v3",
+            directoryPaths: ["/Users/harold/pwrdrvr/PwrAgnt"],
+            federationTarget: ownerTarget,
+          },
+        ),
+      ).resolves.toMatchObject({
+        backend: "claude",
+        threadId: "38b9a621-44ce-41bd-a9ce-2e9ccf685777",
+        ghAvailable: true,
+      });
+      expect(federationMock.remoteBackend.refreshThreadPullRequests).toHaveBeenCalledWith({
+        backend: "claude",
+        threadId: "38b9a621-44ce-41bd-a9ce-2e9ccf685777",
+        trigger: "scheduled",
+      });
+
+      // 2. Connected owner throwing legacy missing-context error degrades to no_refresh_context (not thread_not_found).
+      federationMock.remoteBackend.refreshThreadPullRequests.mockRejectedValueOnce(
+        new Error("No owner PR refresh context is available for claude:38b9a621-44ce-41bd-a9ce-2e9ccf685777."),
+      );
+      await expect(
+        handlers.get(NAVIGATION_REFRESH_THREAD_PRS_CHANNEL)?.(
+          { sender: { id: 101 } },
+          {
+            backend: "claude",
+            threadId: "38b9a621-44ce-41bd-a9ce-2e9ccf685777",
+            trigger: "scheduled",
+            branch: "feat/dormer-v3",
+            directoryPaths: ["/Users/harold/pwrdrvr/PwrAgnt"],
+            federationTarget: ownerTarget,
+          },
+        ),
+      ).resolves.toMatchObject({
+        backend: "claude",
+        threadId: "38b9a621-44ce-41bd-a9ce-2e9ccf685777",
+        ghAvailable: false,
+        prs: [],
+        refreshStarted: false,
+        skippedReason: "no_refresh_context",
+      });
+
+      // 3. Disconnected owner skips transiently as remote_peer_unavailable without throwing or marking deleted.
+      federationMock.runtime.connectedPeerTargets.mockReturnValue([]);
+      await expect(
+        handlers.get(NAVIGATION_REFRESH_THREAD_PRS_CHANNEL)?.(
+          { sender: { id: 101 } },
+          {
+            backend: "claude",
+            threadId: "38b9a621-44ce-41bd-a9ce-2e9ccf685777",
+            trigger: "scheduled",
+            branch: "feat/dormer-v3",
+            directoryPaths: ["/Users/harold/pwrdrvr/PwrAgnt"],
+            federationTarget: ownerTarget,
+          },
+        ),
+      ).resolves.toMatchObject({
+        backend: "claude",
+        threadId: "38b9a621-44ce-41bd-a9ce-2e9ccf685777",
+        ghAvailable: false,
+        prs: [],
+        refreshStarted: false,
+        skippedReason: "remote_peer_unavailable",
+      });
+    } finally {
+      registry.getThreadInfo = previousInfo;
+    }
+  });
+
+  it("returns thread_not_found or no_refresh_context from refreshOwnedThreadPullRequests instead of throwing", async () => {
+    const { appServerService } = await import("../app-server/desktop-app-server-service");
+    const { getDesktopBackendRegistry } = await import("../app-server/backend-registry");
+    const registry = getDesktopBackendRegistry() as unknown as {
+      getThreadInfo: (ref: { backend: string; threadId: string }) => unknown;
+    };
+    const previousInfo = registry.getThreadInfo;
+    try {
+      registry.getThreadInfo = () => undefined;
+      await expect(
+        appServerService.refreshOwnedThreadPullRequests({
+          backend: "claude",
+          threadId: "deleted-38b9a621",
+          trigger: "scheduled",
+        }),
+      ).resolves.toMatchObject({
+        backend: "claude",
+        threadId: "deleted-38b9a621",
+        ghAvailable: false,
+        prs: [],
+        refreshStarted: false,
+        skippedReason: "thread_not_found",
+      });
+
+      registry.getThreadInfo = () => ({
+        backend: "acp:antigravity",
+        id: "ag-thread-1",
+        archived: false,
+      });
+      await expect(
+        appServerService.refreshOwnedThreadPullRequests({
+          backend: "acp:antigravity",
+          threadId: "ag-thread-1",
+          trigger: "scheduled",
+        }),
+      ).resolves.toMatchObject({
+        backend: "acp:antigravity",
+        threadId: "ag-thread-1",
+        ghAvailable: false,
+        prs: [],
+        refreshStarted: false,
+        skippedReason: "no_refresh_context",
+      });
+    } finally {
+      registry.getThreadInfo = previousInfo;
+    }
+  });
+
   it("routes remote working-state hover refreshes to the thread-owning instance", async () => {
     const {
       NAVIGATION_REFRESH_THREAD_GIT_WORKING_STATE_CHANNEL,
@@ -13259,7 +13459,7 @@ describe("app server ipc", () => {
           expect(runtime.setEventSubscriptions).toHaveBeenLastCalledWith("continue-after-turns", [{
             sourceInstanceId: "worker", eventClasses: ["navigation"], threadSelection: { kind: "threads", threads: [child, ancestor] },
           }]);
-          store.setThreadsSettled({ threads: [ancestor], settled: true, at: 1 });
+          store.setThreadsSettled({ threads: [ancestor, child], settled: true, at: 1 });
           await appServerService.handlePeerEventForDependencies({ backend: ancestor.backend, federationTarget: target,
             notification: { method: "navigation/invalidated", params: { threadId: ancestor.threadId, sourceMethod: "thread/settled/updated" } } });
           expect((await list()).dependencies[0]?.evidence[0]?.reason).toMatch(/settled/i);

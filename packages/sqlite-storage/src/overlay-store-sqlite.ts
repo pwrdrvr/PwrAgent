@@ -27,7 +27,7 @@ export type {
 } from "@pwragent/owner-core/pr-status-storage";
 import { canonicalizeDetachedPrKeys, normalizeDetachedPrKeys } from "@pwragent/owner-core/detached-pr-keys";
 import { patchOwnerThreadMetadata, type OwnerThreadIdentity, type OwnerThreadMetadataPatch, type OwnerThreadRecord, type OwnerThreadRegistry } from "@pwragent/owner-core/thread-storage";
-import { claimAgentReviewBudget, preserveAgentReviewBudgetForRepair, rearmAgentReviewBudget, type AgentReviewAdmission, type AgentReviewBudget, type AgentReviewRefusal, type OperatorReviewInput } from "@pwragent/owner-core/agent-review-admission";
+import { claimAgentReviewBudget, rearmAgentReviewBudget, recordAgentReviewRepair, type AgentReviewAdmission, type AgentReviewBudget, type AgentReviewRefusal, type OperatorReviewInput } from "@pwragent/owner-core/agent-review-admission";
 import { buildLegacyEncodedThreadIdentityKey, pullRequestAttachmentIntent } from "@pwragent/shared/contracts/navigation";
 import { mergeCausalMessagingContext } from "@pwragent/shared/messaging-causal-context";
 import { threadContextWindowReading } from "@pwragent/shared/thread-context-window";
@@ -7822,11 +7822,11 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     }).immediate();
   }
 
-  preserveAgentReviewBudgetForRepair(thread: OwnerThreadIdentity, turnId: string): void {
-    if (!preserveAgentReviewBudgetForRepair(this.readAgentReviewBudget(thread), turnId)) return;
+  recordAgentReviewRepair(thread: OwnerThreadIdentity, turnId?: string): void {
+    if (!recordAgentReviewRepair(this.readAgentReviewBudget(thread), turnId)) return;
     this.stateDb.raw.transaction(() => {
-      const previous = preserveAgentReviewBudgetForRepair(this.readAgentReviewBudget(thread), turnId);
-      if (previous) this.stateDb.setMeta(this.agentReviewBudgetKey(thread), JSON.stringify(previous));
+      const next = recordAgentReviewRepair(this.readAgentReviewBudget(thread), turnId);
+      if (next) this.stateDb.setMeta(this.agentReviewBudgetKey(thread), JSON.stringify(next));
     }).immediate();
   }
 
@@ -15805,7 +15805,7 @@ export type OverlayStoreLike = Pick<
   | "readAgentReviewBudget"
   | "claimAgentReview"
   | "rearmAgentReviews"
-  | "preserveAgentReviewBudgetForRepair"
+  | "recordAgentReviewRepair"
   | "consumeManagedReviewContexts"
   | "upsertThreadUsageLine"
   | "readThreadPricing"

@@ -13724,8 +13724,9 @@ function useComposerController(props: ComposerProps) {
           fileAttachments.length > 0;
         const recoveryCycle = recoveryCycleRef.current;
         const liveSelectionAtStart =
-          (inputRef.current?.selectionStart ?? 0) === 0 &&
-          (inputRef.current?.selectionEnd ?? 0) === 0;
+          inputRef.current?.isSelectionAtStart
+          ?? ((inputRef.current?.selectionStart ?? 0) === 0
+            && (inputRef.current?.selectionEnd ?? 0) === 0);
         const canCycleActiveRecovery =
           recoveryCycle?.scopeKey === composerScopeKey && liveSelectionAtStart;
         if (recoveryCycle && !canCycleActiveRecovery) {

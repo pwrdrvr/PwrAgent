@@ -283,13 +283,18 @@ it("keeps Settled reachable while Unpinned is folded", () => {
   expect(order()).toEqual(["thread 1", "[unpinned]", "[settled]", "thread 4", "thread 5"]);
 });
 
-it("moves a settled sub-thread out of its parent's tray and draws it with its own tray in Settled", () => {
-  const { order } = renderProject({ settled: 0, settledCollapsed: false, tray: { settle: [3] } });
+it("moves a settled sub-thread out of its parent's tray and draws it with its own settled tray in Settled", () => {
+  const { order } = renderProject({ settled: 0, settledCollapsed: false, tray: { settle: [3, 4] } });
   expect(order()).toEqual(["thread 1", "[unpinned]", "thread 2", "thread 5", "[settled]", "thread 3", "›thread 4"]);
 });
 
+it("detaches an unsettled sub-thread out of its settled parent's tray into Unpinned", () => {
+  const { order } = renderProject({ settled: 0, settledCollapsed: false, tray: { settle: [3] } });
+  expect(order()).toEqual(["thread 1", "[unpinned]", "thread 2", "thread 4", "thread 5", "[settled]", "thread 3"]);
+});
+
 it("files a settled thread's tray with it, its own settled sub-threads included", () => {
-  const { order } = renderProject({ settled: 0, settledCollapsed: false, tray: { settle: [2, 3] } });
+  const { order } = renderProject({ settled: 0, settledCollapsed: false, tray: { settle: [2, 3, 4] } });
   expect(order()).toEqual(["thread 1", "[unpinned]", "thread 5", "[settled]", "thread 2", "›thread 3", "››thread 4"]);
 });
 

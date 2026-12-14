@@ -62,8 +62,9 @@ const stalledLocalItem = params.get("stall") === "1";
 const failedReceipt = params.get("receipt") === "failed";
 // Director voice is available, but the call never connects.
 const voiceConnecting = params.get("voice") === "connecting";
+const platform = params.get("platform") || "darwin";
 document.documentElement.setAttribute("data-theme", theme);
-document.documentElement.setAttribute("data-platform", "darwin");
+document.documentElement.setAttribute("data-platform", platform);
 window.localStorage.clear();
 
 const pwrAgnt: FactoryProjectOption = {
@@ -412,7 +413,7 @@ const snapshots: Record<string, FactoryAutopilotProjectSnapshot> = {
     repoPolicyFound: false,
     policy: {
       source: { ref: "refs/remotes/origin/main", commitOid: BASE_OID, path: ".pwragent/FACTORY.md", found: false },
-      autopilot: { mode: "off", dailySpendUsd: 60, maxConcurrentRuns: 3 },
+      autopilot: { mode: params.get("autopilot") === "semi-auto" ? "semi_auto" : "off", dailySpendUsd: 60, maxConcurrentRuns: 3 },
       intake: { label: "factory", redMain: true, linearTeam: "PWR" },
       triage: { specNeededThreshold: 0.65, sensitiveForcesHuman: true },
       verify: { commands: [], uiPaths: [] },
@@ -869,6 +870,8 @@ const api: Partial<DesktopApi> = {
     mergeMethods: { defaultMethod: "squash", byProject: {} },
   }),
   copyText: async () => undefined,
+  platform,
+  runWindowControl: async () => undefined,
 };
 
 const host = window as unknown as {

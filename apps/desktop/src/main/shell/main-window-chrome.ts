@@ -35,11 +35,12 @@ export type MainWindowChromeOptions = Pick<
  * `RootView::SetMenu` returns before constructing `menu_bar_` when the window
  * has no frame, and it registers that menu's accelerators BEFORE the early
  * return, so Ctrl+N and Ctrl+, keep working with no bar to hang them on.
- * The inverse is load bearing and lives in `auxiliaryWindowChromeOptions`:
- * a window that KEEPS its frame does need `autoHideMenuBar: true`, because
- * for a framed window `SetMenu` calls `SetMenuBarVisibility(true)` unless
- * auto-hide is set — so every `Menu.setApplicationMenu` rebuild would pop the
- * bar back. Do not make the two "consistent" by dropping it there.
+ * The inverse is load bearing and lives in `auxiliaryWindowChromeOptions`'s
+ * fallback for platforms that KEEP their frame: a framed window does need
+ * `autoHideMenuBar: true`, because for a framed window `SetMenu` calls
+ * `SetMenuBarVisibility(true)` unless auto-hide is set — so every
+ * `Menu.setApplicationMenu` rebuild would pop the bar back. Do not make the
+ * two "consistent" by dropping it there.
  */
 export function mainWindowChromeOptions(
   appearance: BootstrapAppearance,

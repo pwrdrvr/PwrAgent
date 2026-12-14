@@ -107,10 +107,10 @@ import {
   useManagedRuntimeProgress,
 } from "./ManagedRuntimeProgress";
 import { useOpenAiCodexInstall } from "./useOpenAiCodexInstall";
+import type { AppNoticeToastNotice } from "../notifications/AppNoticeToast";
 import {
-  ProviderCatalogRefreshControl,
+  ProviderCatalogRefreshPanel,
   useProviderCatalogRefresh,
-  type ProviderCatalogRefreshController,
 } from "./ProviderCatalogRefresh";
 import {
   acpRelativeTime,
@@ -143,6 +143,7 @@ import {
 } from "./OpenAIDecisionsSettings";
 import { ProfileDecisionsSettings } from "./ProfileDecisionsSettings";
 import { GuidedSetupButton } from "./guided-setup/GuidedSetupLauncher";
+import { PlusIcon } from "../../icons/PlusIcon";
 import {
   AUDIO_TRANSCRIPTION_FOCUS,
   modelServicesByKind,
@@ -202,6 +203,7 @@ function migrationMatchesSelection(
 }
 
 export function ModelsSettings(props: {
+  onShowNotice?: (notice: AppNoticeToastNotice) => void;
   skillProfileDirectories?: readonly SkillProfileDirectory[];
   skillProfileThreads?: readonly NavigationThreadSummary[];
   onSaveCodexSkillProfiles?: (profiles: CodexSkillProfile[]) => Promise<boolean>;
@@ -540,7 +542,8 @@ export function ModelsSettings(props: {
   useEffect(() => {
     void refreshCatalog();
     // Mount is a cache-only read. Provider discovery belongs to the explicit
-    // all-provider Refresh action below, not navigation into Settings.
+    // all-provider Refresh action at the top of the Providers list, not
+    // navigation into Settings.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.desktopApi]);
 
@@ -1260,62 +1263,27 @@ export function ModelsSettings(props: {
         eyebrow="Models"
         title="AI providers"
         help="Choose models for new threads and for work PwrAgent starts on its own, inspect discovered models, and configure provider credentials."
-        action={
-          <GuidedSetupButton request={{ flow: "agents" }} variant="primary">
-            Set up an agent
-          </GuidedSetupButton>
-        }
       />
-
-      <ProviderModelDefaultsSettings
-        backends={backends}
-        desktopApi={props.desktopApi}
-        defaults={props.snapshot.models.providerDefaults ?? {}}
-        migrations={props.snapshot.models.providerThreadMigrations ?? {}}
-        codexFastAllowed={props.snapshot.models.codex.allowFast?.value ?? true}
-        error={catalogError}
-        catalogRefresh={catalogRefresh}
-        catalogReading={refreshingCatalog}
-        saving={props.saving}
-        onSave={props.onSaveProviderDefaults}
-        onSaveMigrations={props.onSaveProviderThreadMigrations}
-        onSaveCodexFastAllowed={props.onSaveCodexFastAllowed}
-      />
-
-      {props.onSaveProviderAutomationDefault || props.onSaveProviderAutomationPolicies ? (
-        <AgentDispatchDefaultsSettings
-          globalDefault={props.snapshot.models.providerAutomationDefault}
-          policies={props.snapshot.models.providerAutomationPolicies ?? {}}
-          statuses={props.snapshot.models.providerAutomationStatus}
-          saving={props.saving}
-          onSaveGlobalDefault={props.onSaveProviderAutomationDefault}
-          onSavePolicies={props.onSaveProviderAutomationPolicies}
-          onOpenProvider={props.onFocusChange}
-        />
-      ) : null}
-
-      <HelperModelSettings
-        backends={backends}
-        settings={props.snapshot.models.helperModels ?? { helpers: {} }}
-        catalogReading={refreshingCatalog}
-        saving={props.saving}
-        onSave={async (helperModels) => await props.onSaveHelperModels?.(helperModels)}
-      />
-
-      <DecisionModelDefaults
-        snapshot={props.snapshot}
-        saving={props.saving}
-        onSave={saveDecisionModels}
-      />
-
-      <ProfileDecisionsSettings desktopApi={props.desktopApi} />
 
       <SettingsSection
         eyebrow="Models"
         title="Providers"
         sectionId="provider-index"
         description="Each provider has its own screen for paths, auth, and connection checks."
+        searchKeywords={["refresh all providers", "model catalog", "discovered models", "set up an agent"]}
       >
+        <ProviderCatalogRefreshPanel
+          controller={catalogRefresh}
+          disabled={refreshingCatalog || props.saving}
+          catalogError={catalogError}
+          onShowNotice={props.onShowNotice}
+          action={
+            <GuidedSetupButton request={{ flow: "agents" }} variant="primary">
+              <PlusIcon size={14} />
+              Set up an agent
+            </GuidedSetupButton>
+          }
+        />
         <div className="settings-index" aria-label="Provider index">
           <ProviderKindGroup kind={PROVIDER_KINDS[0]}>
             <SettingsIndexRow
@@ -1398,6 +1366,46 @@ export function ModelsSettings(props: {
           })()}
         </div>
       </SettingsSection>
+
+      <ProviderModelDefaultsSettings
+        backends={backends}
+        desktopApi={props.desktopApi}
+        defaults={props.snapshot.models.providerDefaults ?? {}}
+        migrations={props.snapshot.models.providerThreadMigrations ?? {}}
+        codexFastAllowed={props.snapshot.models.codex.allowFast?.value ?? true}
+        saving={props.saving}
+        onSave={props.onSaveProviderDefaults}
+        onSaveMigrations={props.onSaveProviderThreadMigrations}
+        onSaveCodexFastAllowed={props.onSaveCodexFastAllowed}
+      />
+
+      {props.onSaveProviderAutomationDefault || props.onSaveProviderAutomationPolicies ? (
+        <AgentDispatchDefaultsSettings
+          globalDefault={props.snapshot.models.providerAutomationDefault}
+          policies={props.snapshot.models.providerAutomationPolicies ?? {}}
+          statuses={props.snapshot.models.providerAutomationStatus}
+          saving={props.saving}
+          onSaveGlobalDefault={props.onSaveProviderAutomationDefault}
+          onSavePolicies={props.onSaveProviderAutomationPolicies}
+          onOpenProvider={props.onFocusChange}
+        />
+      ) : null}
+
+      <HelperModelSettings
+        backends={backends}
+        settings={props.snapshot.models.helperModels ?? { helpers: {} }}
+        catalogReading={refreshingCatalog}
+        saving={props.saving}
+        onSave={async (helperModels) => await props.onSaveHelperModels?.(helperModels)}
+      />
+
+      <DecisionModelDefaults
+        snapshot={props.snapshot}
+        saving={props.saving}
+        onSave={saveDecisionModels}
+      />
+
+      <ProfileDecisionsSettings desktopApi={props.desktopApi} />
     </SettingsSectionStack>
   );
 }
@@ -1556,10 +1564,6 @@ function ProviderModelDefaultsSettings(props: {
   defaults: Record<string, DesktopProviderModelDefaults>;
   migrations: Record<string, DesktopProviderThreadModelMigration>;
   codexFastAllowed: boolean;
-  error?: string;
-  catalogRefresh: ProviderCatalogRefreshController;
-  /** A cache read or Codex-only refresh is out. */
-  catalogReading: boolean;
   saving: boolean;
   onSave: (
     defaults: Record<string, DesktopProviderModelDefaults>,
@@ -1877,34 +1881,10 @@ function ProviderModelDefaultsSettings(props: {
           );
         })}
         {providers.length === 0 ? (
-          <SettingsField
-            layout="trailing"
-            label="Discovered models"
-            sub={props.error ?? "No provider has reported a model catalog yet."}
-            control={
-              <ProviderCatalogRefreshControl
-                controller={props.catalogRefresh}
-                disabled={props.catalogReading || props.saving}
-              />
-            }
-          />
-        ) : (
-          <SettingsField
-            layout="trailing"
-            label="Model catalog"
-            sub={
-              props.error
-                ? `Last refresh failed: ${props.error}`
-                : "Refresh every provider after installing or upgrading a CLI."
-            }
-            control={
-              <ProviderCatalogRefreshControl
-                controller={props.catalogRefresh}
-                disabled={props.catalogReading || props.saving}
-              />
-            }
-          />
-        )}
+          <p className="settings-empty">
+            No provider has reported a model catalog yet. Refresh all providers in the Providers list to read them.
+          </p>
+        ) : null}
         {status ? <p className="settings-empty">{status}</p> : null}
       </div>
       {pendingMigration ? (

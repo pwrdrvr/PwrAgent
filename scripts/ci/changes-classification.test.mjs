@@ -14,7 +14,7 @@ async function classify(files, {
   event = "pull_request", ref, reportedCount = files.length, lookupError, labels = [], labelError,
   before = "1111111111111111111111111111111111111111",
   after = "2222222222222222222222222222222222222222",
-  compareError,
+  compareError, forced, git = () => { throw new Error("unexpected Git lookup"); },
 } = {}) {
   const outputs = {};
   let lookupCalls = 0;
@@ -31,9 +31,9 @@ async function classify(files, {
     if (compareError) throw compareError;
     return { data: { files } };
   };
-  await new AsyncFunction("core", "context", "github", source)(
+  await new AsyncFunction("core", "context", "github", "require", source)(
     { setOutput: (name, value) => { outputs[name] = value; }, notice() {}, summary },
-    { eventName: event, ref, payload: { pull_request: { changed_files: reportedCount }, before, after },
+    { eventName: event, ref, payload: { pull_request: { changed_files: reportedCount }, before, after, forced },
       repo: { owner: "fixture", repo: "fixture" }, issue: { number: 1 } },
     { rest: { pulls: { listFiles }, issues: { listLabelsOnIssue }, repos: { compareCommitsWithBasehead } }, paginate: async (method) => {
       lookupCalls++;
@@ -45,6 +45,10 @@ async function classify(files, {
       if (lookupError) throw lookupError;
       return files;
     } },
+    (name) => {
+      expect(name).toBe("node:child_process");
+      return { execFileSync: git };
+    },
   );
   for (const name of [
     "code_impacting", "plan_tests", "docs_only", "full_platforms",
@@ -132,6 +136,85 @@ it("plans main pushes with native platform scoping and keeps release pushes full
   expect(mainCompareFailed.depsChanged).toBe(true);
   const release = await classify([], { event: "push", ref: "refs/heads/releases/next" });
   expect(release).toMatchObject({ planTests: false, fullPlatforms: true, macosNative: true, windowsNative: true, a11y: true, windowsE2e: true });
+});
+
+// A main push can skip product CI only when every changed path is an
+// ordinary changelog edit or a release manifest with only its version edited.
+const releasePaths = ["CHANGELOG.md", "apps/desktop/package.json", "packages/pwragent/package.json"];
+const oldBlob = "a".repeat(40);
+const newBlob = "b".repeat(40);
+const ordinaryEdit = `:100644 100644 ${oldBlob} ${newBlob} M`;
+const manifest = (version, fields = {}) => JSON.stringify({ version, ...fields }, null, 2) + "\n";
+
+function classifyReleasePush(paths, options = {}) {
+  const {
+    header = ordinaryEdit, beforeText = manifest("1.6.19"), afterText = manifest("1.6.20"),
+    ref = "refs/heads/main", reportedPaths = paths, forced, gitError,
+  } = options;
+  const git = (_program, [command, ...args]) => {
+    if (gitError) throw gitError;
+    if (command === "fetch") return Buffer.alloc(0);
+    if (command === "diff") {
+      return Buffer.from(paths.map((path) => `${header}\0${path}\0`).join(""));
+    }
+    if (command === "cat-file") {
+      expect(args).toEqual(["blob", args[1]]);
+      expect([oldBlob, newBlob]).toContain(args[1]);
+      return Buffer.from(args[1] === oldBlob ? beforeText : afterText);
+    }
+    throw new Error(`unexpected Git command: ${command}`);
+  };
+  return classify(reportedPaths.map((filename) => ({ filename, status: "modified" })), {
+    event: "push", ref, forced, git,
+  });
+}
+
+it("skips product jobs for every nonempty combination of main release metadata edits", async () => {
+  for (const mask of [1, 2, 3, 4, 5, 6, 7]) {
+    const paths = releasePaths.filter((_path, index) => mask & (1 << index));
+    expect(await classifyReleasePush(paths), paths.join(", ")).toMatchObject({
+      fullCi: false, planTests: false, fullPlatforms: false, depsChanged: false,
+      macosNative: false, windowsNative: false, mainPush: true, a11y: false,
+    });
+  }
+  expect((await classifyReleasePush(releasePaths, {
+    beforeText: manifest("1.7.0-alpha.0", { publishConfig: { tag: "next" } }),
+    afterText: manifest("1.7.0-beta.0", { publishConfig: { tag: "next" } }),
+  })).fullCi).toBe(false);
+});
+
+it("runs main product jobs if the release metadata proof finds another edit or is unavailable", async () => {
+  const paths = releasePaths;
+  const cases = [
+    { afterText: manifest("1.6.20", { dependencies: { example: "2.0.0" } }) },
+    { afterText: manifest("1.6.20", { scripts: { build: "new-command" } }) },
+    { afterText: manifest("1.6.20", { publishConfig: { tag: "latest" } }) },
+    { afterText: manifest("not a version") },
+    { afterText: '{\n  "version": "1.6.20",\n' },
+    { header: `:100644 100755 ${oldBlob} ${newBlob} M` },
+    { forced: true },
+    { gitError: new Error("base commit unavailable") },
+  ];
+  for (const options of cases) {
+    expect(await classifyReleasePush(paths, options), JSON.stringify(options)).toMatchObject({
+      fullCi: true, planTests: true, depsChanged: true, macosNative: true, windowsNative: true,
+    });
+  }
+  const hiddenSource = [...paths, "apps/desktop/src/main/index.ts"];
+  expect((await classifyReleasePush(hiddenSource)).fullCi).toBe(true);
+  expect(await classifyReleasePush(hiddenSource, { reportedPaths: ["CHANGELOG.md"] })).toMatchObject({
+    fullCi: true, depsChanged: true,
+  });
+  expect((await classifyReleasePush([], { reportedPaths: paths })).fullCi).toBe(true);
+  expect((await classifyReleasePush(paths, { reportedPaths: Array(300).fill(paths[0]) })).fullCi).toBe(true);
+});
+
+it("runs full CI for release refs even when the only edits are release metadata", async () => {
+  for (const ref of ["refs/heads/releases/1.6", "refs/tags/v1.6.20", "refs/tags/v1.6.21-beta.0"]) {
+    expect(await classifyReleasePush(releasePaths, { ref })).toMatchObject({
+      fullCi: true, fullPlatforms: true, macosNative: true, windowsNative: true,
+    });
+  }
 });
 
 // Policy model for platform-specific paths: macOS-only paths set `macos_native`

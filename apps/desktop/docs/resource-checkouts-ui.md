@@ -170,6 +170,15 @@ that is held but idle stands out.
   bucket's busiest moment, by held plus waiting then by held, so a bar's
   two segments come from the same instant. The heading's peaks are each
   series' own maximum over every observed moment, not the bars' maxima.
+- **The current bar is live.** The bar holding now is still filling, so
+  while reads are answered it shows the value in force now, marked `live`,
+  and moves as revisions arrive; the readout calls it **Now** and agrees
+  with the holder and queue beside it. An earlier, busier moment in the
+  same 30 seconds must not stand in for now: a grant that moves units from
+  waiting to held lowers the total, and the busiest-moment rule kept
+  showing the pre-grant holder. When reads stopped inside the current
+  bucket, the bar keeps its busiest observed moment and the readout says
+  **Last seen**.
   `__tests__/resource-usage.property.test.ts` and
   `src/main/__tests__/resource-checkout-usage-history.property.test.ts`
   hold these rules.

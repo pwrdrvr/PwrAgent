@@ -13,12 +13,20 @@ export type UsageBar = {
   startAt: number;
   endAt: number;
   /**
-   * The busiest moment in the bucket (most held plus waiting, then most
+   * A finished bucket's busiest moment (most held plus waiting, then most
    * held), so a stacked bar is one state that actually happened rather than
-   * two peaks from different moments.
+   * two peaks from different moments. A live bar holds the value in force
+   * now instead.
    */
   held: number;
   waiting: number;
+  /**
+   * The bucket holding now, while reads are still answered: its values are
+   * the state in force now, so it moves as the data changes and agrees with
+   * the holder and queue shown beside it. It becomes the busiest moment once
+   * the bucket is finished.
+   */
+  live?: true;
   /**
    * False before this viewer's process first saw the resource, and from
    * when its reads stopped being answered.
@@ -48,8 +56,10 @@ export type UsageChart = {
 /**
  * Buckets a step-function history into fixed, clock-aligned bars ending at
  * the bucket that holds `now`. The last point holds until `now`: the
- * serving process publishes a new revision whenever a value changes. One
- * pass over points and bars.
+ * serving process publishes a new revision whenever a value changes. That
+ * last bucket is still filling, so while reads are answered its bar is the
+ * value in force at `now`, not the bucket's busiest moment so far. One pass
+ * over points and bars.
  *
  * `clock` must be on the serving process's clock, the one that stamped the
  * points and the snapshot's `observedAt`, not the renderer's `Date.now()`:
@@ -102,11 +112,19 @@ export function usageChart(
       if (!best || busier(current, best)) best = current;
     }
     const observed = endAt > observedSince && startAt < observedEnd;
+    // Every point is at or before `now`, so `current` is the value in force
+    // at now. Peaks above still count the bucket's earlier moments.
+    const live = index === count - 1 && observedEnd > now && now >= observedSince && current !== undefined;
+    if (live) best = current;
     const held = observed && best ? best.held : 0;
     const waiting = observed && best ? best.waiting : 0;
     const busyCpus = busy.get(startAt);
     if (busyCpus !== undefined) peakBusy = Math.max(peakBusy ?? 0, busyCpus);
-    bars.push({ startAt, endAt, held, waiting, observed, ...(busyCpus === undefined ? {} : { busyCpus }) });
+    bars.push({
+      startAt, endAt, held, waiting, observed,
+      ...(live ? { live: true as const } : {}),
+      ...(busyCpus === undefined ? {} : { busyCpus }),
+    });
   }
   const capacity = resource.sharing.mode === "counted" ? resource.sharing.capacity : 1;
   const scaleMax = Math.max(capacity, ...bars.map((bar) => Math.max(bar.held + bar.waiting, bar.busyCpus ?? 0)), 1);

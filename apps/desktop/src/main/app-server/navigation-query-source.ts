@@ -6,7 +6,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import type { AppServerBackendScope, AppServerThreadSummary, LinkedDirectorySummary } from "@pwragent/shared/contracts/normalized-app-server";
 import type { NavigationDirectorySummary, NavigationIdentity, NavigationQueryRequest, NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
-import { buildPullRequestStatusKey, buildThreadIdentityKey, NAVIGATION_INDEX_MAX_INPUT_BYTES, parseThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
+import { buildPullRequestStatusKey, buildThreadIdentityKey, isAppServerBackendKind, NAVIGATION_INDEX_MAX_INPUT_BYTES, parseThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import { navigationPathIdentity } from "@pwragent/shared/directory-navigation";
 import { isWorkspaceHandoffDirectory } from "@pwragent/shared/navigation-state";
 import {
@@ -23,6 +23,7 @@ import {
 import { getDesktopBackendRegistry, type DesktopBackendRegistry } from "./backend-registry";
 import { getLocalOpenQuestionThreadKeys } from "../operator-requests/operator-request-runtime";
 import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
+import { createThreadDependencyStorage } from "../storage/desktop-runtime-storage";
 import { createThreadSettlementReader } from "./thread-settlement-placement";
 export { isExplicitSettledPrRequest } from "@pwragent/owner-core/navigation-query-projection";
 import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
@@ -1581,11 +1582,57 @@ async function buildLocalNavigationQueryIndex(params: {
   };
 }
 
+const NO_KEYS: ReadonlySet<string> = new Set();
+
+function readDependencyRowKeys(): { waiting: ReadonlySet<string>; review: ReadonlySet<string> } {
+  const keys = (rows: Array<{ backend: string; threadId: string }>) => new Set(rows
+    .flatMap(({ backend, threadId }) => isAppServerBackendKind(backend) ? [buildThreadIdentityKey(backend, threadId)] : []));
+  try {
+    const store = createThreadDependencyStorage();
+    return { waiting: keys(store.activeConsumers()), review: keys(store.deliveryReviewConsumers()) };
+  } catch (error) {
+    // Rows keep no Continue After marks rather than failing the listing; the
+    // next dependency update re-reads.
+    navigationQueryLog.warn("Continue After row marks unavailable", { error: String(error) });
+    return { waiting: NO_KEYS, review: NO_KEYS };
+  }
+}
+
+/**
+ * Marks this owner's rows with its turn queue's held messages, its active
+ * Continue After registrations, and its deliveries to review. A peer's row
+ * keeps the marks its owner set. Rows whose marks are unchanged stay the same
+ * object.
+ */
+function markHeldAndWaitingRows(rows: NavigationThreadSummary[], registry: DesktopBackendRegistry): NavigationThreadSummary[] {
+  const held = registry.getHeldQueuedTurnThreadKeys?.() ?? NO_KEYS;
+  const { waiting, review } = readDependencyRowKeys();
+  if (!held.size && !waiting.size && !review.size
+    && !rows.some((thread) => thread.queueHeld || thread.dependencyWaiting || thread.dependencyReview)) return rows;
+  return rows.map((thread) => {
+    if (thread.federation) return thread;
+    const key = buildThreadIdentityKey(thread.source, thread.id);
+    const queueHeld = held.has(key);
+    const dependencyWaiting = waiting.has(key);
+    const dependencyReview = review.has(key);
+    if (queueHeld === (thread.queueHeld === true) && dependencyWaiting === (thread.dependencyWaiting === true)
+      && dependencyReview === (thread.dependencyReview === true)) return thread;
+    const { queueHeld: _held, dependencyWaiting: _waiting, dependencyReview: _review, ...rest } = thread;
+    return {
+      ...rest,
+      ...(queueHeld ? { queueHeld: true as const } : {}),
+      ...(dependencyWaiting ? { dependencyWaiting: true as const } : {}),
+      ...(dependencyReview ? { dependencyReview: true as const } : {}),
+    };
+  });
+}
+
 async function decorateNavigationRows(rows: NavigationThreadSummary[], registry: DesktopBackendRegistry, signal?: AbortSignal) {
   const overlayStore = getDesktopOverlayStore();
   const bindings = await buildNavigationIndexMessagingBindings(rows);
   signal?.throwIfAborted();
-  const boundThreads = bindings.size === 0 ? rows : rows.map((thread) => {
+  const markedRows = markHeldAndWaitingRows(rows, registry);
+  const boundThreads = bindings.size === 0 ? markedRows : markedRows.map((thread) => {
     const messagingBindings = bindings.get(buildThreadIdentityKey(thread.source, thread.id));
     return messagingBindings ? { ...thread, messagingBindings } : thread;
   });
@@ -1914,7 +1961,7 @@ function liveOwnerIndex(registry: DesktopBackendRegistry, backend: AppServerBack
         notification: {
           method: "navigation/invalidated", params: row
             ? { sourceMethod: NAVIGATION_THREAD_SUMMARY_UPDATED_METHOD, threadId: row.threadId }
-            : { sourceMethod: NAVIGATION_LIVE_INDEX_RECONCILED_METHOD },
+            : { sourceMethod: NAVIGATION_LIVE_INDEX_RECONCILED_METHOD, ...options?.directoryGit },
         },
       }).catch((error: unknown) => navigationQueryLog.warn("navigation reconciliation notification failed", { error: String(error) }));
     },

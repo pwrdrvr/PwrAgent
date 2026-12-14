@@ -15,6 +15,7 @@ import { FACTORY_DELIVERY_LOOP_SCHEMA } from "./factory-delivery-loop-store";
 import { FACTORY_WORK_ITEM_DAG_SCHEMA } from "./factory-work-item-dag-store";
 import { removeUsageActivityIndex } from "./usage-activity-index";
 import { hasSubthreadGroupIndexes, SUBTHREAD_GROUP_INDEXES } from "./subthread-group-sqlite";
+import { ensureSettledTrayDescendantsBackfilled } from "./settled-tray-backfill";
 import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
@@ -2471,6 +2472,7 @@ export class StateDb {
         db.exec(`CREATE INDEX IF NOT EXISTS idx_threads_pending_spend_alert
           ON threads(thread_id)
           WHERE CASE WHEN json_valid(payload) THEN json_type(payload, '$.threadSpendAlertPending') END = 'object'`);
+        ensureSettledTrayDescendantsBackfilled(db);
       }
 
     };

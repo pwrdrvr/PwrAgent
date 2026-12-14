@@ -389,6 +389,170 @@ it("evicts directory Git proofs before mount proofs when visible pages fill the 
   } finally { queries.dispose(); }
 });
 
+it.each([true, false])("preserves mounted and direct reads for a peer Git notice without a key (revisions=%s)", async (validRevisions) => {
+  const federationTarget = { scope: "remote" as const, instanceId: "mounted-owner" };
+  const read = vi.fn(async (sent: NavigationQueryRequest) => ({ ...page(sent), viewerRowOwners: [federationTarget.instanceId],
+    directoryGitProof: { version: 1 as const, directories: [] } }));
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: read });
+  const mounted = { ...request(0), inventory: "viewer" as const };
+  const direct = { ...request(1), federationTarget };
+  const selected = { ...mounted, query: { kind: "exact", resolveFromOwners: true,
+    identities: [{ backend: "codex", threadId: "selected", ownerInstanceId: federationTarget.instanceId }] } } satisfies NavigationQueryRequest;
+  try {
+    queries.setDemand(new Map<string, NavigationQueryRequest>([["mounted", mounted], ["direct", direct], ["selected", selected]]));
+    await until(() => idle(queries));
+    read.mockClear();
+    // Federation strips an overlong identity, leaving its revision hashes.
+    queries.invalidate(undefined, undefined, { backend: "codex", federationTarget, notification: { method: "navigation/invalidated",
+      params: { sourceMethod: "navigation/directoryGitStatus/updated",
+        ...(validRevisions ? { directoryGitRevisions: { version: 1, repository: "a".repeat(43), descriptor: "b".repeat(43) } } : {}) } } });
+    await queries.refresh(undefined, undefined, true);
+    expect(read.mock.calls.map(([sent]) => sent.query))
+      .toEqual(validRevisions ? [direct.query, selected.query] : [mounted.query, direct.query, selected.query]);
+  } finally { queries.dispose(); }
+});
+
+it("requires the entire reconciled Git delta before excluding a page", async () => {
+  const revisions = { version: 1 as const, repository: "a".repeat(43), descriptor: "b".repeat(43) };
+  const read = vi.fn(async (sent: NavigationQueryRequest) => ({ ...page(sent),
+    directoryGitProof: { version: 1 as const, directories: [["second", "c".repeat(43)] as const] } }));
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: read });
+  const first = { key: "first", revisions };
+  const second = { key: "second", revisions };
+  const unrelated = { key: "other", revisions };
+  try {
+    queries.setDemand(new Map([["children", request(0)]]));
+    await until(() => idle(queries));
+    const check = async (directoryGitChanges: typeof first[], expected: number) => {
+      read.mockClear();
+      queries.invalidate(undefined, undefined, { backend: "codex", notification: { method: "navigation/invalidated",
+        params: { sourceMethod: "navigation/liveIndex/reconciled", directoryGitBackend: "all", directoryGitChanges } } });
+      await queries.refresh(undefined, undefined, true);
+      expect(read).toHaveBeenCalledTimes(expected);
+    };
+    await check([first, unrelated], 0);
+    await check([first, second], 1);
+    await check([first, { key: "other", revisions: { ...revisions, descriptor: "" } }], 1);
+    await check([first, first], 1);
+    await check([], 1);
+    await check(Array.from({ length: 101 }, (_, i) => ({ key: String(i), revisions })), 1);
+    await check(Array.from({ length: 10 }, (_, i) => ({ key: String(i) + "界".repeat(600), revisions })), 1);
+  } finally { queries.dispose(); }
+});
+
+it.each([257, 1_024])("uses settled directory Git proofs for a %i-character notice key", async (length) => {
+  const read = vi.fn(async (sent: NavigationQueryRequest) => ({ ...page(sent),
+    ...(sent.query.kind === "children" && sent.query.parent.threadId === "parent-0"
+      ? { directoryGitProof: { version: 1 as const, directories: [] } } : {}) }));
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: read });
+  const prefix = "directory:/";
+  const directoryKey = prefix + "x".repeat(length - prefix.length);
+  try {
+    queries.setDemand(new Map([["unrelated", request(0)], ["unproven", request(1)]]));
+    await until(() => idle(queries));
+    read.mockClear();
+    queries.invalidate(undefined, undefined, { backend: "codex", notification: { method: "navigation/invalidated",
+      params: { sourceMethod: "navigation/directoryGitStatus/updated", directoryKey,
+        directoryGitRevisions: { version: 1, repository: "a".repeat(43), descriptor: "b".repeat(43) } } } });
+    await queries.refresh(undefined, undefined, true);
+    expect(read.mock.calls.map(([sent]) => sent.query)).toEqual([request(1).query]);
+  } finally { queries.dispose(); }
+});
+
+it.each([
+  ["covered", 1], ["unrelated", 1], ["old revision", 2], ["missing proof", 2], ["invalid proof", 2],
+  ["membership change", 2], ["different notices", 2], ["long key", 2], ["federated", 1],
+] as const)("settles directory Git notices against the in-flight owner proof (%s)", async (mode, expectedReads) => {
+  const key = mode === "long key" ? `directory:/${"x".repeat(257)}` : "directory:/changed";
+  const repository = "a".repeat(43);
+  const descriptor = "b".repeat(43);
+  const federationTarget = mode === "federated" ? { scope: "remote" as const, instanceId: "peer" } : undefined;
+  const reply = Promise.withResolvers<void>();
+  let revision = "initial";
+  const read = vi.fn(async (sent: NavigationQueryRequest) => {
+    const response = page(sent, revision);
+    if (revision !== "refresh") return response;
+    await reply.promise;
+    if (mode === "missing proof") return response;
+    const directories = mode === "unrelated" || mode === "long key" ? [] : [[key, mode === "old revision" ? "c".repeat(43)
+      : mode === "invalid proof" ? "invalid" : repository] as const];
+    return { ...response, directoryGitProof: { version: 1 as const, directories } };
+  });
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: read });
+  try {
+    queries.setDemand(new Map([["children", { ...request(0), federationTarget }]]));
+    await until(() => idle(queries));
+    read.mockClear();
+    revision = "refresh";
+    const refresh = queries.refresh();
+    await until(() => read.mock.calls.length === 1);
+    const rawNotice: AgentEvent["notification"] = {
+      method: "navigation/directoryGitStatus/updated", params: { directoryKey: key, fetchedAt: 1,
+        gitStatus: { currentBranch: "new" }, directoryGitRevisions: { version: 1, repository, descriptor } },
+    };
+    const notification: AgentEvent["notification"] = federationTarget ? { method: "navigation/invalidated", params: {
+      sourceMethod: rawNotice.method, directoryKey: key, directoryGitRevisions: rawNotice.params.directoryGitRevisions,
+    } } : rawNotice;
+    const invalidate = (notification: AgentEvent["notification"]) =>
+      queries.invalidate(undefined, undefined, { backend: "codex", federationTarget, notification });
+    invalidate(notification);
+    invalidate(mode === "membership change" ? { method: "thread/parent/set", params: { threadId: "child", parentThreadId: "parent-0" } }
+      : mode === "different notices" ? { ...rawNotice, params: { ...rawNotice.params, directoryKey: "directory:/other" } } : notification);
+    const drain = queries.refresh(undefined, undefined, true);
+    revision = "replacement";
+    reply.resolve();
+    await Promise.all([refresh, drain]);
+    expect({ reads: read.mock.calls.length, revision: queries.getSnapshot().resources.get("children")?.state.page?.countsRevision })
+      .toEqual({ reads: expectedReads, revision: expectedReads === 1 ? "refresh" : "replacement" });
+  } finally { reply.resolve(); queries.dispose(); }
+});
+
+it("retains a newly arriving pin's row update during a deferred Git replacement", async () => {
+  const metadata = Promise.withResolvers<void>();
+  const replacement = Promise.withResolvers<void>();
+  const pin = { backend: "codex" as const, threadId: "incoming", ownerInstanceId: "peer" };
+  const key = "directory:/checkout";
+  let title = "before";
+  const read = vi.fn(async (sent: NavigationQueryRequest) => {
+    const response = page(sent, title);
+    if (title === "metadata") await metadata.promise;
+    else if (title !== "before") {
+      const entry = response.entries[0]!;
+      response.entries.push({ ...entry, orderKey: "1", row: { ...entry.row, id: pin.threadId, ref: pin } });
+      response.counts.total++;
+      if (title === "arrived") await replacement.promise;
+    }
+    return response;
+  });
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: read });
+  try {
+    queries.setDemand(new Map([["tray", { ...request(0), inventory: "viewer", query: { kind: "children", directoryKey: key,
+      parent: { backend: "codex", threadId: "parent-0" } } }]]));
+    await until(() => idle(queries));
+    read.mockClear();
+    title = "metadata";
+    queries.invalidate(undefined, undefined, event(0));
+    const refreshing = queries.refresh(undefined, undefined, true);
+    await until(() => read.mock.calls.length === 1);
+    queries.invalidate(undefined, undefined, { backend: "codex", notification: { method: "navigation/invalidated",
+      params: { sourceMethod: "navigation/liveIndex/reconciled", directoryGitBackend: "all",
+        directoryGitChanges: [{ key, revisions: { version: 1, repository: "a".repeat(43), descriptor: "b".repeat(43) } }] } } });
+    const drain = queries.refresh(undefined, undefined, true);
+    title = "arrived";
+    metadata.resolve();
+    await until(() => read.mock.calls.length === 2);
+    // The owner has already captured the new membership, but its reply is still in transit.
+    title = "renamed";
+    queries.invalidate(undefined, undefined, { backend: "codex", notification: { method: "navigation/remoteThreadPins/changed",
+      params: { instanceId: "peer", rowChanges: [pin] } } });
+    replacement.resolve();
+    await Promise.all([refreshing, drain, queries.refresh(undefined, undefined, true)]);
+    const entries = queries.getSnapshot().resources.get("tray")?.state.page?.entries;
+    expect(entries?.find(({ row }) => row.id === pin.threadId)?.row.title).toBe("renamed");
+    expect(read).toHaveBeenCalledTimes(3);
+  } finally { metadata.resolve(); replacement.resolve(); queries.dispose(); }
+});
+
 it("admits remote rows independently of optional proof volume and still refreshes off-page counts", async () => {
   // Each tray carries a complete dependency set for the same directory-wide
   // descriptor. Those optional bytes must yield to visible rows in the view.

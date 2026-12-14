@@ -36,6 +36,17 @@ describe("splitPrBranch properties", () => {
     }));
   });
 
+  it("bounds the tail by a caller's smaller limit the same way", () => {
+    fc.assert(fc.property(displayText(), fc.integer({ min: 0, max: BRANCH_TAIL_CHARS }), (name, limit) => {
+      const trimmed = name.trim();
+      fc.pre(trimmed.length > 0);
+      const split = splitPrBranch(name, limit)!;
+      expect(split.head + split.tail).toBe(trimmed);
+      expect(clusterBoundaries(trimmed).has(split.head.length)).toBe(true);
+      expect(clusterCount(split.tail)).toBe(Math.min(limit, Math.floor(clusterCount(trimmed) / 2)));
+    }));
+  });
+
   it("keeps an NFD accent and a ZWJ emoji whole", () => {
     // NFD, as macOS stores a loose ref: `e` + U+0301, `a` + U+0300.
     const nfd = "chore/de\u0301ja\u0300-vu-dedupe";

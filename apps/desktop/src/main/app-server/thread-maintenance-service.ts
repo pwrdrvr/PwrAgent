@@ -218,30 +218,17 @@ export function lockedWorktreesKeptBy(cleanup: readonly ArchiveThreadCleanupResu
 }
 
 /**
- * Effective `settledAt` for a candidate: its own `overlay.settledAt`, or its
- * nearest settled local ancestor's `settledAt` (a settled parent files its
- * whole tray away). Bounded to 32 levels so a parent loop cannot spin.
+ * Effective `settledAt` for a candidate: its own `overlay.settledAt` when not
+ * pinned. Settlement is stored per thread, so an unsettled child of a settled
+ * parent is not treated as settled.
  */
 export function effectiveCandidateSettledAt(
   candidate: Pick<ThreadArchiveCandidate, "thread" | "overlay">,
-  byKey: ReadonlyMap<string, Pick<ThreadArchiveCandidate, "thread" | "overlay">>,
+  _byKey?: ReadonlyMap<string, Pick<ThreadArchiveCandidate, "thread" | "overlay">>,
 ): number | undefined {
-  let current: Pick<ThreadArchiveCandidate, "thread" | "overlay"> | undefined = candidate;
-  const seen = new Set<string>();
-  for (let depth = 0; depth < 32 && current; depth += 1) {
-    const settledAt = current.overlay?.settledAt;
-    if (settledAt !== undefined && Number.isFinite(settledAt)) return settledAt;
-    const parentId = current.overlay?.parentThreadId?.trim();
-    if (!parentId || current.overlay?.parentThreadInstanceId) return undefined;
-    const parentKey = buildThreadIdentityKey(
-      current.overlay?.parentThreadBackend ?? current.thread.source,
-      parentId,
-    );
-    if (seen.has(parentKey)) return undefined;
-    seen.add(parentKey);
-    current = byKey.get(parentKey);
-  }
-  return undefined;
+  if (candidate.overlay?.pinnedRank !== undefined) return undefined;
+  const settledAt = candidate.overlay?.settledAt;
+  return settledAt !== undefined && Number.isFinite(settledAt) ? settledAt : undefined;
 }
 
 /**

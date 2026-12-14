@@ -822,12 +822,86 @@
 }
 
 /* Autopilot titlebar status & mode pill */
+.factory-titlebar-actions {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  margin-inline-start: auto;
+}
+
+:root[data-platform="linux"] .factory-titlebar .activity-titlebar__breadcrumb {
+  flex-shrink: 0;
+}
+
+@media (max-width: 900px) {
+  /* Leave the window caption in the drag strip and give Factory controls
+     their own row as the available width changes. */
+  :root[data-platform="linux"] .factory-titlebar {
+    display: grid;
+    grid-template-columns: max-content max-content minmax(0, 1fr);
+    grid-template-rows: var(--chrome-band-h);
+    row-gap: 0;
+    reading-flow: grid-rows;
+  }
+
+  :root[data-platform="linux"] .factory-titlebar .app-titlebar__controls {
+    grid-area: 1 / 3;
+    justify-self: end;
+    margin-left: 0;
+  }
+
+  :root[data-platform="linux"] .factory-titlebar-actions {
+    grid-row: 2;
+    grid-column: 1 / -1;
+    flex-wrap: wrap;
+    justify-content: end;
+    gap: 8px;
+    margin-inline-start: 0;
+    padding-bottom: 8px;
+  }
+
+  :root[data-platform="linux"] .factory-titlebar-actions:empty {
+    display: none;
+  }
+}
+
 .factory-titlebar-status {
   display: inline-flex;
   align-items: center;
   gap: 10px;
   flex: 0 0 auto;
   margin-inline-end: 8px;
+}
+
+@media (max-width: 340px) {
+  /* Page zoom can leave less room than the identity and caption need
+     together. Keep the caption in the top strip and let actions wrap. */
+  :root[data-platform="linux"] .factory-titlebar {
+    grid-template-columns: max-content minmax(0, 1fr);
+    grid-template-rows: var(--chrome-band-h) var(--chrome-band-h);
+  }
+
+  :root[data-platform="linux"] .factory-titlebar .app-titlebar__controls {
+    grid-area: 1 / 1 / auto / -1;
+  }
+
+  :root[data-platform="linux"] .factory-titlebar > .brand-lockup {
+    grid-area: 2 / 1;
+  }
+
+  :root[data-platform="linux"] .factory-titlebar .activity-titlebar__breadcrumb {
+    grid-area: 2 / 2;
+  }
+
+  :root[data-platform="linux"] .factory-titlebar-actions {
+    grid-row: 3;
+  }
+
+  :root[data-platform="linux"] .factory-titlebar-status {
+    flex: 0 1 auto;
+    flex-wrap: wrap;
+    justify-content: end;
+  }
 }
 
 .factory-titlebar-spend {
@@ -894,6 +968,27 @@
 
   .factory-mode-pill {
     padding: 0 8px;
+  }
+}
+
+/* At Factory's 420px minimum width, shed the brand mark and tighten titlebar
+   gaps so the Autopilot pill, Director voice button, and Linux caption buttons
+   (or Windows WCO caption gutter) all stay inside the strip. */
+@media (max-width: 520px) {
+  .factory-window .activity-titlebar {
+    gap: 8px;
+  }
+
+  .factory-window .activity-titlebar .brand-lockup__mark {
+    display: none;
+  }
+
+  .factory-window .activity-titlebar .factory-titlebar-status {
+    margin-inline-end: 0;
+  }
+
+  .factory-window .activity-titlebar .app-titlebar__controls {
+    margin-left: 0;
   }
 }
 

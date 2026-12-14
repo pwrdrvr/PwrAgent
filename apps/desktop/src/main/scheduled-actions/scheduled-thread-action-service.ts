@@ -161,6 +161,7 @@ export function initializeScheduledThreadActionService(
       nextService.create(request, options),
     );
     registry.setAgentFollowUpToolHandler(buildAgentFollowUpToolHandler(nextService));
+    registry.setMarkTurnFollowUpsReviewFixHandler((turn) => nextService.markTurnFollowUpsReviewFix(turn));
     registry.setAgentNotificationToolHandler(buildAgentNotificationToolHandler(nextService));
     service = nextService;
     serviceRegistry = registry;
@@ -173,6 +174,7 @@ export function disposeScheduledThreadActionService(): void {
   notificationCenter = null;
   serviceRegistry?.setScheduledThreadActionCreator(undefined);
   serviceRegistry?.setAgentFollowUpToolHandler(undefined);
+  serviceRegistry?.setMarkTurnFollowUpsReviewFixHandler(undefined);
   serviceRegistry?.setAgentNotificationToolHandler(undefined);
   service = null;
   serviceRegistry = null;
@@ -189,6 +191,10 @@ export class ScheduledThreadActionService {
   private readonly unconfirmedOwnersSince = new Map<string, number>();
   /** Held rows already found not to be lock holds, keyed by id and version. */
   private readonly notLockHolds = new Set<string>();
+  /** Untainted follow-ups created during still-live turns, so addressing a finding taints them. */
+  private readonly agentFollowUpIdsByTurn = new Map<string, Set<string>>();
+  /** Follow-up action IDs retroactively tainted while an action may be dispatching. */
+  private readonly taintedFollowUpIds = new Set<string>();
   private projectionObservationError?: string;
   private unsubscribeRegistryEvents?: () => void;
   private unsubscribeRestartGate?: () => void;
@@ -234,6 +240,8 @@ export class ScheduledThreadActionService {
     this.unsubscribeRegistryEvents = undefined;
     this.unsubscribeRestartGate?.();
     this.unsubscribeRestartGate = undefined;
+    this.agentFollowUpIdsByTurn.clear();
+    this.taintedFollowUpIds.clear();
     // Claims intentionally expire through their lease. Releasing a queued
     // claim here is unsafe unless the registry is already quiescent, because
     // its in-memory FIFO may still start the same action during shutdown.
@@ -267,6 +275,8 @@ export class ScheduledThreadActionService {
     scheduledFor: number;
     prompt: string;
     provenance?: Pick<AppServerThreadMessageOrigin, "causalMessagingSource" | "causalMessagingAmbiguous">;
+    reviewFix?: boolean;
+    invokingTurnId?: string;
   }): Promise<ScheduledThreadAction> {
     const now = this.now();
     const prompt = request.prompt.trim();
@@ -314,15 +324,48 @@ export class ScheduledThreadActionService {
       turn: {
         input: [{ type: "text", text: prompt }],
         messageOrigin: { kind: "pwragent", ...request.provenance },
+        ...(request.reviewFix ? { reviewFix: true } : {}),
       },
       now,
     }, AGENT_FOLLOW_UP_MAX_ACTIVE_PER_THREAD);
     if ("refused" in created) {
       throw new AgentFollowUpRefusal("forbidden", `This thread already has ${created.active} follow-ups waiting; the limit is ${AGENT_FOLLOW_UP_MAX_ACTIVE_PER_THREAD}. Cancel one first, or let one fire.`);
     }
+    if (!request.reviewFix && request.invokingTurnId) {
+      const turnKey = `${request.backend}:${request.threadId}:${request.invokingTurnId}`;
+      let ids = this.agentFollowUpIdsByTurn.get(turnKey);
+      if (!ids) {
+        ids = new Set();
+        this.agentFollowUpIdsByTurn.set(turnKey, ids);
+      }
+      ids.add(created.action.id);
+    }
     await this.publish(created.action);
     this.scheduleNextTimer();
     return created.action;
+  }
+
+  /**
+   * When a live turn becomes a review-fix turn after already scheduling a
+   * follow-up, propagate `reviewFix: true` to those pending, dispatching,
+   * queued, or held follow-ups and any matching in-memory queue entries.
+   */
+  markTurnFollowUpsReviewFix(turn: FollowUpThread & { turnId: string }): void {
+    const turnKey = `${turn.backend}:${turn.threadId}:${turn.turnId}`;
+    const ids = this.agentFollowUpIdsByTurn.get(turnKey);
+    if (!ids?.size) return;
+    this.agentFollowUpIdsByTurn.delete(turnKey);
+    const now = this.now();
+    for (const id of ids) {
+      this.taintedFollowUpIds.add(id);
+      const before = this.options.store.get(id);
+      const updated = this.options.store.markTurnReviewFix(id, now);
+      const queueEntryId = updated?.queueEntryId ?? before?.queueEntryId ?? scheduledTurnQueueEntryId(id);
+      this.options.registry.markQueuedTurnReviewFix?.(queueEntryId);
+      if (updated?.status === "scheduled" || before?.status === "started" || before?.status === "cancelled" || before?.status === "failed") {
+        this.taintedFollowUpIds.delete(id);
+      }
+    }
   }
 
   /**
@@ -441,7 +484,7 @@ export class ScheduledThreadActionService {
     if (request.kind === "notification") {
       throw new Error("Agent notices are created with notify_operator.");
     }
-    if (request.turn) request = { ...request, turn: withSteerFallbackSource(request.turn, options?.steerFallbackInputSource) };
+    if (request.turn) request = { ...request, turn: withOwnerTurnFlags(request.turn, options?.steerFallbackInputSource) };
     validateScheduledActionRequest(request);
     // The desktop, messaging and peer surfaces share this path. Only
     // createAgentFollowUp, which applies the agent limits, writes this origin.
@@ -487,7 +530,7 @@ export class ScheduledThreadActionService {
     request: UpdateScheduledThreadActionRequest,
   ): Promise<ScheduledThreadActionMutationResponse> {
     const current = this.requireAction(request.id);
-    if (request.turn) request = { ...request, turn: withSteerFallbackSource(request.turn, current.turn?.steerFallbackInputSource) };
+    if (request.turn) request = { ...request, turn: withOwnerTurnFlags(request.turn, current.turn?.steerFallbackInputSource, current.turn?.reviewFix) };
     if (request.review) request = { ...request, review: { ...request.review, todo: current.review?.todo } };
     const candidate = {
       ...current,
@@ -764,9 +807,11 @@ export class ScheduledThreadActionService {
       const queueEntryId =
         action.queueEntryId ?? scheduledTurnQueueEntryId(action.id);
       const { steerFallbackInputSource, ...payload } = action.turn;
+      const reviewFix = Boolean(payload.reviewFix) || this.taintedFollowUpIds.has(action.id);
       const sourceArgs: [] | [SteerFallbackInputSource] = steerFallbackInputSource ? [steerFallbackInputSource] : [];
       const turn = {
         ...payload,
+        ...(reviewFix ? { reviewFix: true } : {}),
         backend: action.backend,
         threadId: action.threadId,
         origin: "scheduled" as const,
@@ -819,9 +864,13 @@ export class ScheduledThreadActionService {
           );
           if (stillHeld) await this.publish(stillHeld);
         }
+        this.taintedFollowUpIds.delete(action.id);
         return;
       }
-      const response = await this.options.registry.submitTurn(turn, ...sourceArgs)
+      const response = await this.options.registry.submitTurn(
+        reviewFix ? { ...turn, delivery: "new_turn" } : turn,
+        ...sourceArgs,
+      )
         .catch(async (error: unknown) => {
           const message = error instanceof Error ? error.message : String(error);
           if (!isThreadLockRefusal(message)) throw error;
@@ -829,6 +878,9 @@ export class ScheduledThreadActionService {
           // thread's queue, it starts when the thread is unlocked.
           return await this.options.registry.submitHeldTurn({ ...turn, holdReason: message }, ...sourceArgs);
         });
+      if (response.status === "queued" && !reviewFix && this.taintedFollowUpIds.has(action.id)) {
+        this.options.registry.markQueuedTurnReviewFix?.(response.entry.id);
+      }
       const updated = response.status === "queued" && response.entry.holdReason
         ? this.options.store.markHeld(
             action.id,
@@ -855,7 +907,9 @@ export class ScheduledThreadActionService {
         await this.clearScheduledStartIfBorn(updated);
         await this.publish(updated);
       }
+      this.taintedFollowUpIds.delete(action.id);
     } catch (error) {
+      this.taintedFollowUpIds.delete(action.id);
       const failed = this.options.store.markFailed(
         action.id,
         error instanceof Error ? error.message : String(error),
@@ -876,6 +930,20 @@ export class ScheduledThreadActionService {
   }
 
   private async handleRegistryEvent(event: AgentEvent): Promise<void> {
+    if (
+      event.notification.method === "turn/completed"
+      || event.notification.method === "turn/failed"
+      || event.notification.method === "turn/cancelled"
+    ) {
+      const params = event.notification.params as { threadId?: unknown; turnId?: unknown; turn?: { id?: unknown } };
+      const turnId = typeof params.turnId === "string"
+        ? params.turnId
+        : typeof params.turn?.id === "string" ? params.turn.id : undefined;
+      if (typeof params.threadId === "string" && turnId) {
+        this.agentFollowUpIdsByTurn.delete(`${event.backend}:${params.threadId}:${turnId}`);
+      }
+      return;
+    }
     if (event.notification.method === "thread/reviewStart/updated") {
       await this.handleReviewRegistryEvent(event);
       return;
@@ -1285,9 +1353,17 @@ function holdVersion(hold: ScheduledThreadActionHold): string {
   return `${hold.id}@${hold.updatedAt}`;
 }
 
-function withSteerFallbackSource(turn: ScheduledThreadTurnPayload, source?: SteerFallbackInputSource): ScheduledThreadTurnPayload {
-  const { steerFallbackInputSource: _claimedSource, ...payload } = turn;
-  return source ? { ...payload, steerFallbackInputSource: source } : payload;
+function withOwnerTurnFlags(
+  turn: ScheduledThreadTurnPayload,
+  source?: SteerFallbackInputSource,
+  reviewFix?: boolean,
+): ScheduledThreadTurnPayload {
+  const { steerFallbackInputSource: _claimedSource, reviewFix: _claimedReviewFix, ...payload } = turn;
+  return {
+    ...payload,
+    ...(source ? { steerFallbackInputSource: source } : {}),
+    ...(reviewFix ? { reviewFix: true } : {}),
+  };
 }
 
 function matchesCreateRequest(

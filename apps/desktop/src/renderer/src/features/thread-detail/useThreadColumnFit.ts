@@ -2,6 +2,7 @@ import { useEffect, useRef } from "react";
 import {
   chooseColumnFit,
   columnFitFloor,
+  COLUMN_FIT_DRAFT_LINES,
   COLUMN_FIT_SHORT_TRANSCRIPT_LINES,
   NO_COLUMN_FIT,
   sameColumnFit,
@@ -13,15 +14,22 @@ import {
 const FIT_ATTRIBUTE = "data-column-fit";
 const SHORT_ATTRIBUTE = "data-transcript-short";
 const MAXIMIZED_ATTRIBUTE = "data-terminal-maximized";
+const DRAFT_CAP_PROPERTY = "--composer-draft-fit-max";
 const TERMINAL_CAP_PROPERTY = "--thread-terminal-fit-max";
 
 const TRANSCRIPT_SELECTOR = ".transcript-panel";
+const TRANSCRIPT_LIST_SELECTOR = ".transcript-list";
+const DRAFT_SCROLLER_SELECTOR = ".composer-tiptap-input";
+const DRAFT_EDITOR_SELECTOR = ".composer-tiptap-input__editor";
 const TERMINAL_SELECTOR = ".thread-terminal-panel:not([hidden])";
+// Observe the draft box (`.composer-tiptap-input`) rather than the scrolling
+// inner editor so typing new lines inside an already-capped draft does not
+// re-run the column fit on every newline.
 const OBSERVED_SELECTORS = [
   TRANSCRIPT_SELECTOR,
   ".composer",
   ".composer__attachments",
-  ".composer-tiptap-input__editor",
+  DRAFT_SCROLLER_SELECTOR,
   TERMINAL_SELECTOR,
 ];
 
@@ -29,6 +37,27 @@ const OBSERVED_SELECTORS = [
 function transcriptLineHeight(column: HTMLElement): number {
   const size = Number.parseFloat(getComputedStyle(column).getPropertyValue("--transcript-text-size"));
   return (Number.isFinite(size) && size > 0 ? size : 14) * 1.6;
+}
+
+/** Five-line draft floor matching `.composer-tiptap-input` in `app.css`. */
+function draftMinHeight(column: HTMLElement): number {
+  const size = Number.parseFloat(getComputedStyle(column).getPropertyValue("--editor-text-size"));
+  const line = Math.floor((Number.isFinite(size) && size > 0 ? size : 14) * 1.6);
+  return line * COLUMN_FIT_DRAFT_LINES + 26;
+}
+
+/** The height `.composer-tiptap-input` would paint uncapped (bounded by CSS
+ *  `min(280px, 34vh)`), read without removing any cap from the DOM. */
+function draftPreferredHeight(draftScroller: Element | null, draftEditor: Element | null): number | undefined {
+  if (!draftScroller || !draftEditor) return undefined;
+  const style = getComputedStyle(draftScroller);
+  const borders = (Number.parseFloat(style.borderTopWidth) || 0)
+    + (Number.parseFloat(style.borderBottomWidth) || 0);
+  const natural = draftEditor.getBoundingClientRect().height + borders;
+  const viewportCap = typeof window !== "undefined" && window.innerHeight > 0
+    ? window.innerHeight * 0.34
+    : 280;
+  return Math.min(280, viewportCap, natural);
 }
 
 function focusWithin(column: HTMLElement): ColumnFitFocus {
@@ -49,12 +78,24 @@ function setAttribute(column: HTMLElement, name: string, value: string | undefin
   }
 }
 
-function applyFit(column: HTMLElement, fit: ColumnFit): void {
+function setStyleProperty(column: HTMLElement, name: string, value: string): void {
+  if (column.style.getPropertyValue(name) === value) return;
+  if (value) column.style.setProperty(name, value);
+  else column.style.removeProperty(name);
+}
+
+function applyFit(column: HTMLElement, fit: ColumnFit, draftMin?: number): void {
   setAttribute(column, FIT_ATTRIBUTE, fit.steps.length ? fit.steps.join(" ") : undefined);
-  const cap = fit.terminalCap === undefined ? "" : `${fit.terminalCap}px`;
-  if (column.style.getPropertyValue(TERMINAL_CAP_PROPERTY) === cap) return;
-  if (cap) column.style.setProperty(TERMINAL_CAP_PROPERTY, cap);
-  else column.style.removeProperty(TERMINAL_CAP_PROPERTY);
+  // When `draftCap` is at or below the five-line floor (including whenever
+  // `terminal` is active), app.css's fallback already applies that exact cap,
+  // so leaving `--composer-draft-fit-max` unset avoids redundant style writes.
+  const draftCapValue = fit.draftCap === undefined
+    || fit.steps.includes("terminal")
+    || (draftMin !== undefined && fit.draftCap <= draftMin)
+    ? ""
+    : `${fit.draftCap}px`;
+  setStyleProperty(column, DRAFT_CAP_PROPERTY, draftCapValue);
+  setStyleProperty(column, TERMINAL_CAP_PROPERTY, fit.terminalCap === undefined ? "" : `${fit.terminalCap}px`);
 }
 
 /** The terminal's remembered height, which `ThreadTerminalPanel` puts on its
@@ -72,10 +113,10 @@ function height(element: Element | null): number {
  * Keeps the thread column's transcript readable beside the thread terminal.
  *
  * It measures `.thread-view__primary` and writes `data-column-fit` (the steps
- * from `thread-column-fit.ts`) and `--thread-terminal-fit-max` on it; app.css
- * does the rest. It also marks a short transcript (`data-transcript-short`),
- * terminal or not, so rows pinned over the text stand down when they would
- * cover a large share of it.
+ * from `thread-column-fit.ts`), `--composer-draft-fit-max`, and
+ * `--thread-terminal-fit-max` on it; app.css does the rest. It also marks a
+ * short transcript (`data-transcript-short`), terminal or not, so rows pinned
+ * over the text stand down when they would cover a large share of it.
  *
  * Work runs once per animation frame, scheduled by ResizeObserver and focus
  * changes, never inside the observer's callback: the fit resizes observed
@@ -130,21 +171,38 @@ export function useThreadColumnFit(column: HTMLElement | null, {
       if (disposed) return;
       syncObserved();
       const lineHeight = transcriptLineHeight(column);
+      const minDraft = draftMinHeight(column);
       const transcript = column.querySelector(TRANSCRIPT_SELECTOR);
+      const transcriptList = column.querySelector<HTMLElement>(TRANSCRIPT_LIST_SELECTOR);
+      const draftScroller = column.querySelector<HTMLElement>(DRAFT_SCROLLER_SELECTOR);
+      const draftEditor = column.querySelector(DRAFT_EDITOR_SELECTOR);
       const terminal = column.querySelector(TERMINAL_SELECTOR);
       const focus = focusWithin(column);
+      const savedDraftScrollTop = draftScroller?.scrollTop;
+      const savedTranscriptScrollTop = transcriptList?.scrollTop;
+      let applied = fitRef.current;
+      let probedDom = false;
       let fit: ColumnFit = NO_COLUMN_FIT;
       // The transcript height each probed fit painted, so the short-transcript
       // check reuses the chosen fit's measurement instead of forcing a layout.
       const painted = new Map<string, number>();
-      const key = (candidate: ColumnFit) => `${candidate.steps.join(" ")}|${candidate.terminalCap ?? ""}`;
+      const key = (candidate: ColumnFit) =>
+        `${candidate.steps.join(" ")}|${candidate.draftCap ?? ""}|${candidate.terminalCap ?? ""}`;
       if (terminal && maximized) {
         const steps: ColumnFitStep[] = focus === "composer" ? ["tray", "draft"] : ["tray", "draft", "peek"];
         fit = { steps };
       } else if (terminal && terminalOpen && transcript) {
         const probe = (candidate: ColumnFit) => {
-          applyFit(column, candidate);
-          const measured = { transcript: height(transcript), terminal: height(terminal) };
+          if (!sameColumnFit(applied, candidate)) {
+            applyFit(column, candidate, minDraft);
+            applied = candidate;
+            probedDom = true;
+          }
+          const measured = {
+            transcript: height(transcript),
+            draft: height(draftScroller),
+            terminal: height(terminal),
+          };
           painted.set(key(candidate), measured.transcript);
           return measured;
         };
@@ -154,16 +212,33 @@ export function useThreadColumnFit(column: HTMLElement | null, {
           focus,
           current: fitRef.current,
           hysteresis: lineHeight,
+          draftMin: minDraft,
+          draftPreferred: draftPreferredHeight(draftScroller, draftEditor),
           terminalPreferred: rememberedHeight(terminal),
         });
       }
-      // The peek shows the draft's opening, not wherever the five-line cap
-      // had it scrolled; focus scrolls the caret back into view on the way out.
-      if (fit.steps.includes("peek") && !fitRef.current.steps.includes("peek")) {
-        const draft = column.querySelector(".composer-tiptap-input");
-        if (draft) draft.scrollTop = 0;
+      if (!sameColumnFit(applied, fit)) {
+        applyFit(column, fit, minDraft);
+        applied = fit;
       }
-      applyFit(column, fit);
+      // The peek shows the draft's opening, not wherever the cap had it
+      // scrolled; focus scrolls the caret back into view on the way out.
+      // Otherwise restore scroll positions that a DOM-mutating probe could
+      // have clamped when temporarily lifting a cap.
+      if (fit.steps.includes("peek") && !fitRef.current.steps.includes("peek")) {
+        if (draftScroller) draftScroller.scrollTop = 0;
+      } else if (probedDom) {
+        if (draftScroller && savedDraftScrollTop !== undefined && draftScroller.scrollTop !== savedDraftScrollTop) {
+          draftScroller.scrollTop = savedDraftScrollTop;
+        }
+        if (
+          transcriptList
+          && savedTranscriptScrollTop !== undefined
+          && transcriptList.scrollTop !== savedTranscriptScrollTop
+        ) {
+          transcriptList.scrollTop = savedTranscriptScrollTop;
+        }
+      }
       fitRef.current = fit;
       setAttribute(column, MAXIMIZED_ATTRIBUTE, terminal && maximized ? "" : undefined);
       const transcriptHeight = painted.get(key(fit)) ?? height(transcript);

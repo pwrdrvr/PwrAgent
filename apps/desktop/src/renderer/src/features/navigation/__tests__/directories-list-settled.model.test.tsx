@@ -38,8 +38,8 @@ const scenario: fc.Arbitrary<Scenario> = fc.record({
 });
 
 function model(parents: readonly number[], settled: readonly boolean[]) {
-  const inSettled = (index: number): boolean => settled[index]! || (parents[index]! >= 0 && inSettled(parents[index]!));
-  const detached = (index: number) => settled[index]! && parents[index]! >= 0 && !inSettled(parents[index]!);
+  const inSettled = (index: number): boolean => settled[index]!;
+  const detached = (index: number) => parents[index]! >= 0 && inSettled(index) !== inSettled(parents[index]!);
   return {
     section: (index: number) => inSettled(index) ? "settled" : "active",
     parent: (index: number) => parents[index]! < 0 || detached(index) ? undefined : parents[index]!,

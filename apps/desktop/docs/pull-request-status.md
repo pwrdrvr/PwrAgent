@@ -233,6 +233,31 @@ have:
   watch. The thread that confirmed the merge gets first choice. Locked
   threads are ineligible, including when the lock lands during registration.
 
+### Issue and stack chips, and numbers that are not PRs
+
+GitHub numbers issues, PRs and stacks from one sequence per repository. A
+transcript link to a github.com issue (`/issues/N`) or stack (`/stack/N`), or
+to a gitlab.com issue (`/-/issues/N`, `/-/work_items/N`), renders as a chip
+built from the PR chip's face and card (`ForgeReferenceChip`). The owner
+serves its state through `TranscriptForgeReferences`, using the same window
+interest model and exact-origin allowlist as transcript PRs. It reads each
+number once, through the forge client's admission and the shared PR budget.
+Visible answers refresh in batches (`REFRESH_BATCH_WINDOW_MS`), and nothing
+is persisted.
+
+- One `issueOrPullRequest` query per GitHub repository resolves a batch of
+  numbers. NOT_FOUND under a repository that resolved means a stack or
+  nothing, and only then does the owner read `GET /repos/…/stacks/N`. A stack
+  read also feeds the status poll's stack cache.
+- `ForgeNumberKinds` records what each number is. Issues, PRs and stacks are
+  final. `not_pull_request` (NOT_FOUND from a PR poll) and `missing` expire
+  after 30 minutes, because an unallocated number answers the same way. Agents
+  link the next PR before they open it.
+- A transcript `/pull/N` link whose number is not a PR leaves the PR poll and
+  logs no provider outage. Its windows receive `notPullRequests`, and the chip
+  resolves as a forge reference. If the number later turns out to be a PR, the
+  link returns to polling.
+
 ### Hands-off pull requests
 
 A project's Forge Automation can list hands-off rules: a destination

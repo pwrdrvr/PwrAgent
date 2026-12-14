@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { CloseIcon, EyeIcon, MergeQueueIcon } from "../../icons";
 import { statusPulseRef } from "../../lib/status-pulse";
 import type { PrChipQueueBadge } from "./pr-chip-state";
@@ -24,18 +25,24 @@ export function PrChipFace(props: {
   hideDot?: boolean;
   /** An open draft (`PrChipPresentation.isDraft`): draw the draft bar. */
   draft?: boolean;
+  /**
+   * Drawn in the dot's place: an issue's ring or a stack's layers glyph. The
+   * mark says what kind of number the chip names; the rest of the face is
+   * the PR chip's.
+   */
+  mark?: ReactNode;
 }) {
   const { label, repoPrefix, queueBadge } = props;
   return (
     <>
       <span className="pr-chip__lead">
-        {props.hideDot ? null : (
+        {props.mark ?? (props.hideDot ? null : (
           <span
             className="pr-chip__dot"
             aria-hidden="true"
             ref={props.pulse ? statusPulseRef : undefined}
           />
-        )}
+        ))}
         <span className="pr-chip__label">
           {/* A long `org/repo` prefix ellipsizes; the number it names stays. */}
           {repoPrefix ? <span className="pr-chip__repo">{repoPrefix}</span> : null}

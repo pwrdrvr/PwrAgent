@@ -77,9 +77,11 @@ import { useModalDialog } from "../../lib/useModalDialog";
 import { useFilePreviewRead } from "./useFilePreviewRead";
 import { SkillChip } from "../composer/SkillChip";
 import {
+  ForgeReferenceLinkChip,
   PullRequestLinkChip,
   PullRequestNumberLinkChip,
 } from "../pr-status/PullRequestLinkChip";
+import { parseForgeReferenceUrl } from "@pwragent/shared/contracts/forge-references";
 import { ThreadChip } from "./ThreadChip";
 import { useRegisterPlacedImage } from "./placed-image-store";
 import { TranscriptImage } from "./TranscriptImage";
@@ -721,9 +723,30 @@ function MarkdownExternalAnchor(anchorProps: MarkdownAnchorProps & { href: strin
     );
   }
 
+  // What an issue, stack or PR link falls back to when its number names nothing.
+  const plainForgeLink = (
+    <a
+      className="transcript-message__link"
+      href={href}
+      onClick={(event) => {
+        openLocalFileLink(event, href, label);
+      }}
+      rel="noopener noreferrer"
+      target="_blank"
+      title={href}
+    >
+      {linkedChildren}
+    </a>
+  );
   const pullRequest = resolvePullRequestHref(href, pullRequestLinks);
   if (pullRequest) {
-    return <PullRequestLinkChip pr={pullRequest} />;
+    return <PullRequestLinkChip pr={pullRequest} fallback={plainForgeLink} />;
+  }
+
+  // github.com issues and stacks, gitlab.com issues. PR paths matched above.
+  const forgeReference = parseForgeReferenceUrl(href);
+  if (forgeReference && forgeReference.pathKind !== "pull_request") {
+    return <ForgeReferenceLinkChip reference={forgeReference}>{plainForgeLink}</ForgeReferenceLinkChip>;
   }
 
   if (linkedImage && openImage) {

@@ -16,6 +16,7 @@ import { federationTargetsEqual } from "./federated-thread-events";
 import {
   addVisibleMountedOwnerDemand,
   buildNavigationWindowDemand,
+  DIRECTORY_FILTER_INDEX_RESOURCE_ID,
   DRAFT_REACTIONS_RESOURCE_PREFIX,
   visibleDisclosedNavigationParents,
 } from "./navigation-window-demand";
@@ -23,7 +24,7 @@ import { navigationIdentitiesEqual, navigationIdentityKey, navigationPageContain
 import { navigationQueryEventRequiresRefresh } from "./navigation-query-events";
 import { prepareNavigationDemand, NavigationWindowQueries, type NavigationWindowQueriesState } from "./navigation-window-queries";
 
-type Demand = Omit<Parameters<typeof buildNavigationWindowDemand>[0], "directories">;
+type Demand = Omit<Parameters<typeof buildNavigationWindowDemand>[0], "directories" | "filterDirectories">;
 const EMPTY: NavigationWindowQueriesState = { resources: new Map() };
 
 /** Window-owned demand/readiness. No row set represents the complete owner population. */
@@ -123,6 +124,9 @@ export function useBoundedNavigationWindow(params: Demand & {
       ? selectedRoot.row.linkedDirectories.map((directory) => classifyDirectory(directory).key) : params.selectedDirectoryKeys,
   [selectedHome?.key, remoteViewerSelection, selectedRoot?.row.linkedDirectories, params.selectedDirectoryKeys]);
   const indexedDirectories = state.resources.get("directory-index")?.state.page?.directories;
+  const filterIndex = state.resources.get(DIRECTORY_FILTER_INDEX_RESOURCE_ID);
+  const filterDirectories = federationTargetsEqual(filterIndex?.state.request.federationTarget, params.target)
+    ? filterIndex?.state.page?.directories : undefined;
   const selectedContextReady = Boolean(presentedSelection);
   const baseDemandParams = useMemo(() => ({
     browseMode: params.browseMode, target: params.target, attentionView: params.attentionView,
@@ -132,12 +136,13 @@ export function useBoundedNavigationWindow(params: Demand & {
     selectedRef: params.selectedRef, removedDirectoryKeys: params.removedDirectoryKeys, draftRefs: params.draftRefs,
     startingAttentionRefs: params.startingAttentionRefs,
     pinnedThreadsOnTop: params.pinnedThreadsOnTop, attentionScope: params.attentionScope, reactionFilter: params.reactionFilter,
+    directoryFilter: params.directoryFilter, filterDirectories,
     directories, selectedDirectoryKeys,
     selectedRootRef: selectedRoot?.row.ref, selectedContextReady,
     indexedDirectoryKeys: new Set((indexedDirectories ?? []).map((directory) => directory.key)),
   }), [params.browseMode, params.target, params.attentionView, params.expandedByKey, params.unpinnedExpandedByKey,
     params.settledExpandedByKey, params.snoozedExpandedByKey, params.selectedRef, params.removedDirectoryKeys, params.draftRefs, params.startingAttentionRefs, params.pinnedThreadsOnTop, params.attentionScope,
-    params.reactionFilter,
+    params.reactionFilter, params.directoryFilter, filterDirectories,
     directories, selectedDirectoryKeys, selectedRoot?.row.ref, selectedContextReady, indexedDirectories]);
   const baseCollections = useMemo(
     () => buildNavigationWindowDemand({ ...baseDemandParams, disclosedParents: [] }),

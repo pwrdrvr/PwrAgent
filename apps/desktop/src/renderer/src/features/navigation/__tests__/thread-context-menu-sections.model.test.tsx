@@ -189,6 +189,61 @@ it("sets Settle apart from Remove from My List on a peer's row with no pin item"
     handlers: { ...none, settle: true, removeRemotePin: true } });
 });
 
+it("offers Unsettle on a settled sub-thread inside a settled parent, and Settle on an unsettled sub-thread", async () => {
+  const done = async () => undefined;
+  const parent: NavigationThreadSummary = {
+    id: "thread-parent", title: "Settled parent", titleSource: "explicit", source: "codex", updatedAt: 3,
+    settledAt: 1, inbox: { inInbox: false }, linkedDirectories: [directory],
+  };
+  const settledChild: NavigationThreadSummary = {
+    id: "thread-child-settled", title: "Settled child", titleSource: "explicit", source: "codex", updatedAt: 2,
+    settledAt: 1, parentThreadId: "thread-parent", parentThreadBackend: "codex",
+    inbox: { inInbox: false }, linkedDirectories: [directory],
+  };
+  const unsettledChild: NavigationThreadSummary = {
+    id: "thread-child-unsettled", title: "Unsettled child", titleSource: "explicit", source: "codex", updatedAt: 1,
+    parentThreadId: "thread-parent", parentThreadBackend: "codex",
+    inbox: { inInbox: false }, linkedDirectories: [directory],
+  };
+  const threads = [parent, settledChild, unsettledChild];
+  const project: NavigationDirectorySummary = {
+    key: "directory:/fixture/PwrAgent", kind: "directory", label: directory.label, path: directory.path,
+    threadKeys: threads.map(threadSummaryIdentityKey), needsAttentionCount: 0, latestUpdatedAt: 3, settledCollapsed: false,
+  };
+  render(
+    <Sidebar
+      backends={backends}
+      browseMode="directories"
+      directories={[project]}
+      inboxThreads={threads}
+      loading={false}
+      selectedItemKey={threadSummaryIdentityKey(settledChild)}
+      threads={threads}
+      onBrowseModeChange={() => undefined}
+      onCreateThread={done}
+      onOpenLaunchpad={done}
+      onSelectThread={() => undefined}
+      onSetThreadSettled={done}
+      onArchiveThread={done}
+      onSetThreadParent={done}
+    />,
+  );
+  await act(async () => {
+    fireEvent.contextMenu(screen.getByRole("button", { name: /^Settled child/ }), { clientX: 48, clientY: 64 });
+  });
+  const settledChildItems = drawnMenu(screen.getByRole("menu"))
+    .flatMap((part) => part.kind === "section" ? part.items : []);
+  expect(settledChildItems).toContain("Unsettle");
+  expect(settledChildItems).toContain("Unlink from Parent");
+
+  await act(async () => {
+    fireEvent.contextMenu(screen.getByRole("button", { name: /^Unsettled child/ }), { clientX: 48, clientY: 96 });
+  });
+  const unsettledChildItems = drawnMenu(screen.getByRole("menu"))
+    .flatMap((part) => part.kind === "section" ? part.items : []);
+  expect(unsettledChildItems).toContain("Settle");
+});
+
 it("keeps one separator between every pair of sections, whatever the row offers", async () => {
   await fc.assert(fc.asyncProperty(scenario, replay), {
     numRuns: 5,

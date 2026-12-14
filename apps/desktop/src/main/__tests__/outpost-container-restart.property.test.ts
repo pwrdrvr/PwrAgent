@@ -1,7 +1,6 @@
 import fc from "fast-check";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { tmpdir } from "node:os";
 import { afterEach, expect, it } from "vitest";
 import { StateDb } from "@pwragent/sqlite-storage/state-db";
 import { AppRuntimeInstanceStore } from "@pwragent/sqlite-storage/app-runtime-instance-store";
@@ -11,10 +10,11 @@ import {
   HEADLESS_OWNER_LOCK_MARKER,
   type HeadlessOwnerLock,
 } from "../headless/owner-lock";
+import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 
 const roots: string[] = [];
 afterEach(() => {
-  for (const root of roots.splice(0)) rmSync(root, { force: true, recursive: true });
+  for (const root of roots.splice(0)) removeTempStateDbDir(root);
 });
 
 const OWNER_KINDS = ["federation", "messaging"] as const satisfies readonly RuntimeLeaseKind[];
@@ -44,10 +44,10 @@ it("starts a replacement Outpost exactly when no live owner holds the profile", 
     delta: fc.integer({ min: 0, max: 20_000 }),
   });
   fc.assert(fc.property(fc.boolean(), fc.array(operation, { minLength: 1, maxLength: 30 }), (containers, operations) => {
-    const root = mkdtempSync(path.join(tmpdir(), "outpost-restart-"));
+    const { dbPath, tempDir: root } = createTempStateDb("outpost-restart-");
     roots.push(root);
     const lockDirectory = path.join(root, "headless");
-    const db = StateDb.open(path.join(root, "state.db"), { profileName: "outpost" });
+    const db = StateDb.open(dbPath, { profileName: "outpost" });
     const store = new AppRuntimeInstanceStore(db);
     let now = 1_000_000;
     let generation = 0;

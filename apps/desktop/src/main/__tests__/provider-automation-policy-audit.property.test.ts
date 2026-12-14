@@ -192,6 +192,18 @@ describe("PWR-270 model-based bug hunt & scaling audit", () => {
     ]);
   });
 
+  // Pinned counterexample (fast-check seed -1155176102, path "0:5:4:7:7"):
+  // re-saving an allowed Antigravity row without its attestation revokes it.
+  // The legacy [acp_agents.antigravity.api_billing_attestation] mirror must be
+  // cleared too, or the parser re-hydrates the revoked attestation from it.
+  it("drops a revoked attestation when re-saving an allowed Antigravity row unattested", () => {
+    replayTomlPolicySequence([
+      { kind: "set", provider: "acp:antigravity", mode: "allow", attested: true, policyVersion: 1 },
+      { kind: "set", provider: "acp:antigravity", mode: "allow", attested: false, policyVersion: 1 },
+      { kind: "set_global_default", mode: "allow" },
+    ]);
+  });
+
   it("allows an unattested Antigravity override followed by clearing policies", () => {
     replayTomlPolicySequence([
       { kind: "set", provider: "acp:antigravity", mode: "allow", attested: false, policyVersion: 1 },

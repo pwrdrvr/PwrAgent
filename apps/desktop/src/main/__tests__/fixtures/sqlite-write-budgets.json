@@ -1,4 +1,6 @@
 {
+  "agent-review-repair-lock-repeat": {"commits": 0, "note": "Subsequent repair turns while already locked make no review admission writes.", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
+  "agent-review-repair-lock": {"commits": 1, "note": "First repair turn locks further non-operator agent reviews in one commit. At 100 repairs/day and 8,240 WAL bytes per commit, about 0.82 MB/day.", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
   "thread-dependency-remote-turn": {"commits": 6, "note": "Two continuations on one peer completion, including an unrelated event and duplicate reconnect. No idle writes.", "observedWalBytes": 49440, "rowsChanged": 6, "statements": 6},
   "outpost-grant-retire-last": {"commits": 1, "note": "Retire the final dynamic grant", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
   "outpost-grant-retire": {"commits": 1, "note": "Retire one dynamic grant", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},

@@ -267,6 +267,7 @@ import { StackNavigationContext } from "./features/stacks/StackBody";
 import { createStackThreadFinder } from "./features/stacks/stack-pr-data";
 import { readReviewTranscriptEntryId } from "./features/thread-todos/review-tracking";
 import {
+  resolveThreadTodoRevealTarget,
   ThreadTodoRevealContext,
   type ThreadTodoRevealRequest,
 } from "./features/thread-todos/thread-todo-reveal";
@@ -2670,14 +2671,6 @@ function DesktopAppShell(props: {
       }).catch((error) => console.warn("Opening the stack thread failed.", error));
     },
   }), [navigation.threads, setMainView, showStackThread]);
-  const revealThreadTodos = useCallback((thread: NavigationThreadSummary) => {
-    const threadKey = threadSummaryIdentityKey(thread);
-    setThreadTodoRevealRequest({ threadKey });
-    setMainView("thread");
-    // Already selected: selecting it again would refresh its git status
-    // and clear its errors for nothing.
-    if (threadKey !== selectedThreadKeyRef.current) selectThreadNavigation(thread);
-  }, [selectThreadNavigation, setMainView]);
   // A request whose thread never came on screen must not fire when the
   // operator opens that thread some other way later.
   useEffect(() => {
@@ -2749,6 +2742,30 @@ function DesktopAppShell(props: {
     threadTodoController.openTodos,
     threadTodoController.openByThreadKey,
   );
+  // A thread row's to-do/items chip: open the thread as its row would, then
+  // show its items — in the rail's To-dos panel when it is already open or
+  // when the thread has waits/questions or no active stack cards, else in the
+  // transcript's stack, expanded.
+  const revealThreadTodos = useEventCallback((thread: NavigationThreadSummary) => {
+    const threadKey = threadSummaryIdentityKey(thread);
+    const waitCount = operatorRequests.waitsByThreadKey.get(threadKey)?.length ?? 0;
+    const activeTodoCount = todoStaleness.activeOpenByThreadKey.get(threadKey)?.length ?? 0;
+    const target = resolveThreadTodoRevealTarget({
+      contextRailPinned,
+      activeContextTab,
+      waitCount,
+      activeTodoCount,
+    });
+    setThreadTodoRevealRequest({ threadKey, target });
+    setMainView("thread");
+    if (target === "rail") {
+      if (!contextRailPinned) setContextRailPinnedPersisted(true);
+      if (activeContextTab !== "todos") setActiveContextTabPersisted("todos");
+    }
+    // Already selected: selecting it again would refresh its git status
+    // and clear its errors for nothing.
+    if (threadKey !== selectedThreadKeyRef.current) selectThreadNavigation(thread);
+  });
   const threadTodosView = useMemo<ThreadTodosView | undefined>(() => {
     if (!listThreadTodos) return undefined;
     const showTodoThread = (todo: ThreadTodo): void => {
@@ -4615,6 +4632,8 @@ function DesktopAppShell(props: {
             onAttentionScopeChange={navigation.setAttentionScope}
             reactionFilter={navigation.reactionFilter}
             onReactionFilterChange={navigation.setReactionFilter}
+            directoryFilter={navigation.directoryFilter}
+            onDirectoryFilterChange={navigation.setDirectoryFilter}
             pinnedThreadsOnTop={navigation.pinnedThreadsOnTop}
             pinnedGroupCollapsed={navigation.pinnedGroupCollapsed}
             onSetPinnedGroupCollapsed={navigation.setPinnedGroupCollapsed}

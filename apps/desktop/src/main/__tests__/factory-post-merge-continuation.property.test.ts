@@ -387,7 +387,7 @@ describe("factory post-merge continuation state machine & properties", () => {
       hasActiveTurn: () => false,
       isLiveReviewRunning: () => false,
       readProjectPolicy: () => ({ autopilotMode: "semi_auto", autoContinueAfterMerge: true }),
-      readHeadOid: () => HEAD_MERGED,
+      readWorktreeHead: () => ({ headOid: HEAD_MERGED, dirty: false }),
       submitThreadReply: submitTurn,
       now: () => NOW,
     });
@@ -466,7 +466,7 @@ describe("factory post-merge continuation state machine & properties", () => {
       hasActiveTurn: () => false,
       isLiveReviewRunning: () => false,
       readProjectPolicy: () => ({ autopilotMode: "semi_auto", autoContinueAfterMerge: true }),
-      readHeadOid: () => HEAD_MERGED,
+      readWorktreeHead: () => ({ headOid: HEAD_MERGED, dirty: false }),
       submitThreadReply: submitTurn,
       now: () => NOW,
     });
@@ -531,7 +531,7 @@ describe("factory post-merge continuation state machine & properties", () => {
       hasActiveTurn: () => false,
       isLiveReviewRunning: () => false,
       readProjectPolicy: () => ({ autopilotMode: "off", autoContinueAfterMerge: false }),
-      readHeadOid: () => HEAD_MERGED,
+      readWorktreeHead: () => ({ headOid: HEAD_MERGED, dirty: false }),
       submitThreadReply: ownerSubmit,
       now: () => NOW,
     });
@@ -685,7 +685,7 @@ describe("factory post-merge continuation state machine & properties", () => {
       hasActiveTurn: () => false,
       isLiveReviewRunning: () => false,
       readProjectPolicy: () => ({ autopilotMode: "semi_auto", autoContinueAfterMerge: true }),
-      readHeadOid: () => currentHeadOid,
+      readWorktreeHead: () => ({ headOid: currentHeadOid, dirty: false }),
       submitThreadReply,
       now: () => NOW,
     });

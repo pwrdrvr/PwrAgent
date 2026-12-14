@@ -6,6 +6,8 @@ import {
   buildResourceCheckoutToolDefinitions,
   createResourceCheckoutToolHandler,
   queuedCheckoutNextStep,
+  REGISTERED_CONTINUATION_NEXT_STEP,
+  repeatedWaitNextStep,
 } from "../pwragent-resource-checkout-agent-tools";
 
 /**
@@ -89,12 +91,89 @@ describe("resource checkout tools: waiting for a grant", () => {
         const next = (answer as { next?: string } | null)?.next;
         if (isQueued(source)) {
           expect(next).toBe(queuedCheckoutNextStep(RESOURCE, key));
-          expect(next).toMatch(/resource_checkout_wait .*continuation.*end the turn/);
+          expect(next).toMatch(/resource_checkout_wait .*continuation.*continue other work or end the turn/);
         } else {
           expect(next).toBeUndefined();
         }
       }
     }));
+  });
+
+  /**
+   * Agents waited for CPUs in 45-second rounds, a turn each, instead of
+   * registering a continuation. Each queued request gets one bounded wait;
+   * a repeat answers at once with the continuation step, and a continuation
+   * sent with a timeoutMs is registered rather than refused.
+   */
+  it("gives each queued request one bounded wait", async () => {
+    await fc.assert(fc.asyncProperty(fc.array(fc.constantFrom("a", "b", "c"), { minLength: 1, maxLength: 8 }), async (keys) => {
+      const reads: string[] = [];
+      const registered: string[] = [];
+      const service = {
+        threadActor: () => ({ key: "thread:claude:t1" }),
+        status: async (_actor: unknown, _resource: string, key: string) => {
+          reads.push(key);
+          return { receipt: { outcome: "queued", queueEntryId: key, position: 2 }, state: "queued", position: 2, durationMs: 60_000 };
+        },
+      } as unknown as DesktopResourceCheckoutService;
+      const handler = createResourceCheckoutToolHandler(service, async (_context, _resource, key) => { registered.push(key); });
+      const waited = new Set<string>();
+      for (const key of keys) {
+        reads.length = 0;
+        const answer = await handler("resource_checkout_wait", { resourceId: RESOURCE, idempotencyKey: key, timeoutMs: 1 }, context);
+        const repeat = waited.has(key);
+        waited.add(key);
+        expect({ key, repeat, blocked: reads.length > 1, next: (answer as { next?: string }).next }).toEqual({
+          key, repeat,
+          // The first wait reads, waits, and reads again; a repeat reads once.
+          blocked: !repeat,
+          next: repeat ? repeatedWaitNextStep(RESOURCE, key) : queuedCheckoutNextStep(RESOURCE, key),
+        });
+      }
+      await handler("resource_checkout_wait", { resourceId: RESOURCE, idempotencyKey: "a", timeoutMs: 45_000, continuation: "Run it." }, context);
+      expect(registered).toEqual(["a"]);
+      // An interrupted wait does not use up the request's bounded wait.
+      const stopped = new AbortController();
+      stopped.abort(new Error("Stopped"));
+      await expect(handler("resource_checkout_wait", { resourceId: RESOURCE, idempotencyKey: "fresh", timeoutMs: 1 },
+        { ...context, signal: stopped.signal } as AgentToolCallContext)).rejects.toThrow("Stopped");
+      reads.length = 0;
+      await handler("resource_checkout_wait", { resourceId: RESOURCE, idempotencyKey: "fresh", timeoutMs: 1 }, context);
+      expect(reads.length).toBeGreaterThan(1);
+    }), { numRuns: 20 });
+  });
+
+  /**
+   * Threads that had registered a continuation kept calling status (one, 44
+   * times) for a grant that would arrive on its own. Once a continuation is
+   * registered, status and the bounded wait answer at once that the grant
+   * arrives as a turn start or steer. They do not say to end the turn: the
+   * thread may have other work to finish first.
+   */
+  it("answers checks on a request with a registered continuation without blocking or ending the turn", async () => {
+    await fc.assert(fc.asyncProperty(fc.boolean(), fc.constantFrom("queued", "granted", "ended"), async (registered, state) => {
+      let reads = 0;
+      const status = { receipt: { outcome: "queued", queueEntryId: "q1", position: 2 }, state, position: 2, durationMs: 60_000 };
+      const service = {
+        threadActor: () => ({ key: "thread:claude:t1" }),
+        status: async () => { reads++; return status; },
+      } as unknown as DesktopResourceCheckoutService;
+      const handler = createResourceCheckoutToolHandler(service, undefined, undefined, {
+        registered: (_context, resourceId, key) => registered && resourceId === RESOURCE && key === "k",
+      });
+      for (const op of ["resource_checkout_status", "resource_checkout_wait"] as const) {
+        reads = 0;
+        const answer = await handler(op, { resourceId: RESOURCE, idempotencyKey: "k", timeoutMs: 1 }, context) as { next?: string };
+        const expected = state !== "queued" ? undefined
+          : registered ? REGISTERED_CONTINUATION_NEXT_STEP : queuedCheckoutNextStep(RESOURCE, "k");
+        expect({ op, next: answer.next, blocked: reads > 1 }).toEqual({
+          op, next: expected,
+          // Only an unregistered queued request gets the bounded wait.
+          blocked: op === "resource_checkout_wait" && state === "queued" && !registered,
+        });
+      }
+    }), { numRuns: 12 });
+    expect(REGISTERED_CONTINUATION_NEXT_STEP).not.toMatch(/end the turn/i);
   });
 
   it("never tells an agent to poll for a grant", () => {
@@ -103,10 +182,10 @@ describe("resource checkout tools: waiting for a grant", () => {
     for (const tool of tools) {
       expect(tool.description).not.toMatch(/inspect status .* to see a queued request/i);
     }
-    expect(description("resource_checkout_action")).toMatch(/resource_checkout_wait .*continuation, then end the turn/);
+    expect(description("resource_checkout_action")).toMatch(/resource_checkout_wait .*continuation, then continue other work or end the turn/);
     expect(description("resource_checkout_action")).not.toMatch(/omit units to reserve the full machine pool/i);
     expect(description("resource_checkout_acquire")).toMatch(/try\/finally/i);
-    expect(description("resource_checkout_wait")).toMatch(/Pass continuation.*end the turn/);
+    expect(description("resource_checkout_wait")).toMatch(/Pass continuation.*continue other work or end the turn/);
     expect(description("resource_checkout_status")).toMatch(/Do not call it repeatedly to wait for a grant/);
   });
 });

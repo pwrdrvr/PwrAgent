@@ -2,7 +2,11 @@ import { describe, expect, it } from "vitest";
 import fc from "fast-check";
 import type { DynamicToolSpec } from "@pwrdrvr/codex-app-server-protocol/v2";
 import { resolveAgentToolCatalogs } from "../agent-tools/agent-tool-catalog-registry";
-import { buildPwrAgentToolSearchDefinition, searchPwrAgentTools } from "../agent-tools/pwragent-tool-search";
+import {
+  buildPwrAgentToolSearchDefinition,
+  PWRAGENT_TOOL_SEARCH_RANKED_BUDGET,
+  searchPwrAgentTools,
+} from "../agent-tools/pwragent-tool-search";
 import { CLAUDE_MONITOR_JOB_SUGGESTION, MONITOR_JOB_SUGGESTION } from "../app-server/monitor-job-suggestion";
 
 const catalog: DynamicToolSpec[] = [{
@@ -194,7 +198,7 @@ describe("PwrAgent tool search relevance and delivery properties", () => {
     expect(searchPwrAgentTools(catalog, "change current thread model settings").map((tool) => tool.name)).toContain("mutate_thread");
   });
 
-  // Ranked results have an 8,000-character JSON budget. A single oversized
+  // Ranked results have a bounded JSON budget. A single oversized
   // definition remains callable; further candidates cannot make it larger.
   it("bounds ranked output without truncating any returned definition", () => {
     fc.assert(fc.property(
@@ -203,7 +207,9 @@ describe("PwrAgent tool search relevance and delivery properties", () => {
         const source = syntheticCatalog(sizes);
         const results = searchPwrAgentTools(source, "inspect item", 5);
         expect(results.length).toBeGreaterThan(0);
-        if (results.length > 1) expect(JSON.stringify({ tools: results }).length).toBeLessThanOrEqual(8_000);
+        if (results.length > 1) {
+          expect(JSON.stringify({ tools: results }).length).toBeLessThanOrEqual(PWRAGENT_TOOL_SEARCH_RANKED_BUDGET);
+        }
         for (const result of results) {
           const index = Number(result.name.split("_").at(-1));
           expect(result.inputSchema).toEqual({ type: "object", description: "x".repeat(sizes[index]) });
@@ -213,7 +219,7 @@ describe("PwrAgent tool search relevance and delivery properties", () => {
   });
 
   it("excludes the next ranked definition when it would exceed the budget by one character", () => {
-    fc.assert(fc.property(fc.integer({ min: 500, max: 3_500 }), (firstSize) => {
+    fc.assert(fc.property(fc.integer({ min: 500, max: 2_500 }), (firstSize) => {
       const definitions = [firstSize, 0].map((size, index) => ({
         namespace: "pwragent",
         name: `inspect_item_${index}`,
@@ -221,7 +227,7 @@ describe("PwrAgent tool search relevance and delivery properties", () => {
         description: "Inspect an item.",
         inputSchema: { type: "object", description: "x".repeat(size) },
       }), { numRuns: 32 });
-      const secondSize = 8_001 - JSON.stringify({ tools: definitions }).length;
+      const secondSize = PWRAGENT_TOOL_SEARCH_RANKED_BUDGET + 1 - JSON.stringify({ tools: definitions }).length;
       const results = searchPwrAgentTools(syntheticCatalog([firstSize, secondSize]), "inspect item", 5);
       expect(results).toEqual([definitions[0]]);
     }), { numRuns: 32 });

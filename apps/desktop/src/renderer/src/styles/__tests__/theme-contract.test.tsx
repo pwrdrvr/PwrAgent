@@ -2601,6 +2601,31 @@ describe("Tangerine Terminal theme contract", () => {
     expect(css).toMatch(
       /:root\[data-platform="win32"\]\s*\.activity-titlebar\s*\{[\s\S]*?padding-left:\s*14px;[\s\S]*?padding-right:\s*var\(--win-caption-w[\s\S]*?\}/,
     );
+    // On Linux the aux windows are frameless too, painting WindowControls as
+    // flex children at the right edge — 10px right inset and --bg-sidebar fill
+    // matching the main window's `.app-titlebar`.
+    expect(css).toMatch(
+      /:root\[data-platform="linux"\]\s*\.activity-titlebar\s*\{[\s\S]*?padding-left:\s*14px;[\s\S]*?padding-right:\s*10px;[\s\S]*?background:\s*var\(--bg-sidebar\);[\s\S]*?\}/,
+    );
+    // Caption controls must never squish when a narrow auxiliary window has a
+    // long breadcrumb.
+    expect(extractRuleBody(css, ".app-titlebar__controls")).toContain(
+      "flex: 0 0 auto;",
+    );
+    // Star Map renders `.activity-titlebar` on both strip platforms, so hide
+    // its duplicate in-sky BrandLockup there.
+    expect(css).toMatch(
+      new RegExp(
+        `${STRIP_PLATFORMS}\\s*\\.star-map__chrome\\s+\\.brand-lockup\\s*\\{[\\s\\S]*?display:\\s*none;[\\s\\S]*?\\}`,
+      ),
+    );
+    // Storage Maintenance must not style every descendant `<button>` broadly
+    // or it overrides `.app-titlebar__control` in the frameless Linux strip.
+    const storageCss = readFileSync(
+      path.resolve(testDir, "../../features/storage-maintenance/storage-maintenance.css"),
+      "utf8",
+    );
+    expect(storageCss).not.toMatch(/\.storage-maintenance\s+button\s*\{/);
     // The main sidebar masthead drops the stoplight gutter on every non-macOS
     // platform: there are no stoplights to clear. On the strip platforms it is
     // hidden outright (its wordmark + action buttons moved into the custom

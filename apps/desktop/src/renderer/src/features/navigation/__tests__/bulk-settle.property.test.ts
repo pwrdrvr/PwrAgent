@@ -63,13 +63,11 @@ function check(input: Scenario) {
   const works = (i: number) => [i, ...tray(i)].some((j) => input.working[j]);
   const settle = new Set(result.settle.map(index));
   const unsettle = new Set(result.unsettle.map(index));
-  const after = (i: number) => settledNow(i) || settle.has(i);
-  const inSettledBefore = (i: number) => settledNow(i) || ancestors(i).some(settledNow);
-  const inSettledAfter = (i: number) => after(i) || ancestors(i).some(after);
-  const stillSettledAfterUnsettle = (i: number) => settledNow(i) && !unsettle.has(i);
-  const inSettledAfterUnsettle = (i: number) =>
-    stillSettledAfterUnsettle(i) || ancestors(i).some(stillSettledAfterUnsettle);
-  // Could be settled on its own: offered, not settled, not inside a settled tray, nothing in its tray working.
+  const after = (i: number) => settledNow(i) || settle.has(i) || ancestors(i).some((a) => settle.has(a));
+  const inSettledBefore = (i: number) => settledNow(i);
+  const inSettledAfter = (i: number) => after(i);
+  const unsettledBySelection = (i: number) => settledNow(i) && (unsettle.has(i) || ancestors(i).some((a) => unsettle.has(a)));
+  // Could be settled on its own: offered, not settled, nothing in its tray working.
   const eligible = (i: number) => input.selected[i]! && input.offered[i]! && !inSettledBefore(i);
 
   const label = JSON.stringify({ settle: [...settle], unsettle: result.unsettle.map(index), working: result.working });
@@ -77,11 +75,13 @@ function check(input: Scenario) {
     if (eligible(i) && !works(i)) expect({ label, thread: i, inSettled: inSettledAfter(i) }).toEqual({ label, thread: i, inSettled: true });
   }
   for (const i of settle) {
-    expect({ label, thread: i, selected: input.selected[i], redundant: ancestors(i).some(after), works: works(i) })
+    expect({ label, thread: i, selected: input.selected[i], redundant: ancestors(i).some((a) => settle.has(a)), works: works(i) })
       .toEqual({ label, thread: i, selected: true, redundant: false, works: false });
   }
+  const selectedSettled = [...Array(COUNT).keys()].filter((i) => input.selected[i] && input.offered[i] && settledNow(i));
+  const selectedSettledSet = new Set(selectedSettled);
   expect({ label, unsettle: result.unsettle.map(index).sort() })
-    .toEqual({ label, unsettle: [...Array(COUNT).keys()].filter((i) => input.selected[i] && input.offered[i] && settledNow(i)) });
+    .toEqual({ label, unsettle: selectedSettled.filter((i) => !ancestors(i).some((a) => selectedSettledSet.has(a))) });
   expect({ label, working: result.working })
     .toEqual({ label, working: [...Array(COUNT).keys()].filter((i) => eligible(i) && works(i)).length });
   // Label counts reflect every selected thread affected (including selected
@@ -97,8 +97,7 @@ function check(input: Scenario) {
     .toEqual({
       label,
       unsettleCount: [...Array(COUNT).keys()].filter(
-        (i) => input.selected[i] && input.offered[i]
-          && (unsettle.has(i) || (inSettledBefore(i) && !inSettledAfterUnsettle(i))),
+        (i) => input.selected[i] && input.offered[i] && unsettledBySelection(i),
       ).length,
     });
 
@@ -147,7 +146,7 @@ it("counts all 7 selected threads when 2 selected parents carry 5 selected sub-t
 it("counts selected sub-threads inside a selected settled parent's tray for Unsettle", () => {
   check({
     parents: [-1, 0, 0, -1, 3, 3, 3],
-    settled: [true, false, false, true, false, false, false],
+    settled: [true, true, true, true, true, true, true],
     pinned: Array(COUNT).fill(false),
     working: Array(COUNT).fill(false),
     offered: Array(COUNT).fill(true),
@@ -162,7 +161,7 @@ it("resolves parent-child settle and working state even when selected rows are a
   };
   const childOfSettled: NavigationThreadSummary = {
     id: "sc", title: "Settled Child", titleSource: "explicit", source: "codex", updatedAt: 2,
-    inbox: { inInbox: false }, linkedDirectories: [], threadStatus: "idle",
+    inbox: { inInbox: false }, linkedDirectories: [], threadStatus: "idle", settledAt: 1_000,
     parentThreadId: "sp", parentThreadBackend: "codex",
   };
   const settledResult = bulkSettleTargets([settledParent, childOfSettled], new Map(), () => true);
@@ -216,6 +215,49 @@ it("stays linear in threadsByKey when threads have unloaded legacy parent links"
   expect(result.settleCount).toBe(2);
   // Pre-fix O(n^2) fallback scanned 39,800 entries here; linear indexing visits at most 2n.
   expect(byKey.iterSteps).toBeLessThanOrEqual(2 * n);
+});
+
+it("does not suppress selected settled children owned by a different instance during bulk Unsettle", () => {
+  const remoteRef = (instanceId: string, threadId: string) => ({
+    instanceLabel: instanceId,
+    peerStatus: "connected" as const,
+    capabilities: ["turn_control" as const],
+    ref: { backend: "codex" as const, threadId, target: { scope: "remote" as const, instanceId } },
+  });
+  // Local settled parent -> remote settled child -> local settled grandchild.
+  const localParent: NavigationThreadSummary = {
+    id: "local-parent", title: "Local Parent", titleSource: "explicit", source: "codex", updatedAt: 3,
+    inbox: { inInbox: false }, linkedDirectories: [], threadStatus: "idle", settledAt: 1_000,
+  };
+  const remoteChild: NavigationThreadSummary = {
+    id: "remote-child", title: "Remote Child", titleSource: "explicit", source: "codex", updatedAt: 2,
+    inbox: { inInbox: false }, linkedDirectories: [], threadStatus: "idle", settledAt: 1_000,
+    parentThreadId: localParent.id, parentThreadBackend: "codex",
+    federation: remoteRef("peer-a", "remote-child"),
+  };
+  const remoteSameOwnerGrandchild: NavigationThreadSummary = {
+    id: "remote-grandchild", title: "Remote Grandchild", titleSource: "explicit", source: "codex", updatedAt: 1,
+    inbox: { inInbox: false }, linkedDirectories: [], threadStatus: "idle", settledAt: 1_000,
+    parentThreadId: remoteChild.id, parentThreadBackend: "codex", parentThreadInstanceId: "peer-a",
+    federation: remoteRef("peer-a", "remote-grandchild"),
+  };
+  const localGrandchildUnderRemote: NavigationThreadSummary = {
+    id: "local-grandchild", title: "Local Grandchild", titleSource: "explicit", source: "codex", updatedAt: 1,
+    inbox: { inInbox: false }, linkedDirectories: [], threadStatus: "idle", settledAt: 1_000,
+    parentThreadId: remoteChild.id, parentThreadBackend: "codex", parentThreadInstanceId: "peer-a",
+  };
+  const all = [localParent, remoteChild, remoteSameOwnerGrandchild, localGrandchildUnderRemote];
+  const byKey = new Map(all.map((thread) => [threadSummaryIdentityKey(thread), thread]));
+  const result = bulkSettleTargets(all, byKey, () => true);
+  // remoteSameOwnerGrandchild is covered by remoteChild (same owner peer-a),
+  // whereas remoteChild and localGrandchildUnderRemote cross an owner boundary
+  // and must each receive their own Unsettle request.
+  expect(result.unsettle.map((thread) => thread.id)).toEqual([
+    "local-parent",
+    "remote-child",
+    "local-grandchild",
+  ]);
+  expect(result.unsettleCount).toBe(4);
 });
 
 it("keeps Settle's promises for any selection", () => {

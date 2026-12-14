@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type SyntheticEvent } from "react";
-import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { navigationThreadInAttentionScope, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import {
   formatSnoozeWakeTime,
   isThreadSnoozed,
@@ -8,6 +8,7 @@ import {
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { operatorTodoItemKey } from "@pwragent/shared/contracts/operator-requests";
 import {
+  BanIcon,
   BellIcon,
   BranchIcon,
   ClockIcon,
@@ -451,7 +452,25 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
 
       {thread.agent ? <AgentThreadChip threadRow /> : null}
 
-      {queuedMessageState === "held" ? (
+      {navigationThreadInAttentionScope(thread, "failed", { now: snoozeClockNow ?? Date.now() }) ? (
+        // Until the thread is read, and through Snooze only for a failure
+        // since it was snoozed: the Failed count's own rule, so they agree.
+        <span
+          aria-label="A turn failed"
+          role="img"
+          className="thread-row__chip thread-row__chip--failed thread-row__chip--persistent thread-row__chip--essential"
+          // The thread card carries no failure fact, so the chip keeps its own tooltip there too.
+          onMouseEnter={(event) => showTooltip(event.currentTarget, "A turn failed. Open the thread to see the error.")}
+          onMouseLeave={leaveTooltip}
+        >
+          <BanIcon size={11} strokeWidth={2.5} />
+          Failed
+        </span>
+      ) : null}
+
+      {/* The owner's mark covers a peer's held message and one this window
+          never queued; the window's own queue covers a failed send. */}
+      {queuedMessageState === "held" || thread.queueHeld === true ? (
         <span
           aria-label="A message is held"
           role="img"

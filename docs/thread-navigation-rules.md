@@ -8,7 +8,7 @@ Read this before changing thread lenses, Attention membership/order, unread stat
 - Attention, Drafts, Inbox, Recents, and Directories use one thread lens switch.
 - Each lens tab contains only an icon or status indicators.
 - Put the lens name in the `aria-label` and the tab's lens card.
-- Every lens tab opens the same enterable lens card under the switch (`LensCard.tsx`): the lens name, one line on what it lists, the lens's own rows (Attention's scopes, Drafts' thread count), an Emoji section on Attention, Drafts, Updated and Created, and a closing line that opens the lens. A lens with no threads says "No threads yet" there instead. Directories' card has its description and no Emoji section.
+- Every lens tab opens the same enterable lens card under the switch (`LensCard.tsx`): the lens name, one line on what it lists, the lens's own rows (Attention's scopes, Drafts' thread count), an Emoji section on Attention, Drafts, Updated and Created, and a closing line that opens the lens. A lens with no threads says "No threads yet" there instead. Directories' card has its description, its filter's state rows and an Emoji section ([Directories filter](#directories-filter)).
 - The card lines up under its own tab, slid back inside the lens row. All five share the sidebar's hover-card bridge, so at most one card is up. The first card opens after the pointer rests 300 ms on a tab, so a pass over the switch opens none; with a card up, another tab's card takes over after the bridge's swap rest, so a sweep across the tabs does not open a card for each one. Focus opens a card at once, and a card opened from the keyboard stays while its tab holds that focus, though the pointer crosses the tab or the card. Focus leaving a tab does not close a card the pointer is on. `lens-card-hover.model.test.tsx` states these rules over random pointer, focus and clock sequences. The card's controls stay out of the Tab order.
 - A thread can have links to multiple Git directories.
 - The open thread's identity drives the transcript, the active row, and the dock. Keep the active row's accent on that thread during batch selection and while using another row's menu. A dashed border marks rows included in an explicit batch.
@@ -28,19 +28,20 @@ Read this before changing thread lenses, Attention membership/order, unread stat
 - Use Attention as the work queue.
 - Include threads with a live turn.
 - Include threads that wait for review.
+- Include threads that wait on the operator outside a turn, even once read and through Snooze, as an approval is: a held message (`queueHeld`: held for retry, or paused by the owner with a reason), or a Continue After delivery to review (`dependencyReview`: an admitted continuation whose delivery cannot be confirmed). Such a thread counts to review. A message the operator paused without a reason, or one waiting for a provider slot, is not held: it sends by itself.
 - Use two count indicators instead of a tab icon:
   - A scanner for turns in progress.
   - An orange cookie for unread threads.
 - Show zero for each empty count.
 - Make an indicator grey when its count is zero.
 - Do not hide a zero indicator. A missing indicator makes an idle tab appear broken.
-- The tab's hover card is enterable. Each row with a count narrows the lens to that kind of member: in progress (here or elsewhere once peer work runs), to review, or — shown in the card only when non-zero, never on the tab itself — approval needed (including MCP approvals), input needed (questionnaires and MCP input), open questions, and unread turn failures.
+- The tab's hover card is enterable. Each row with a count narrows the lens to that kind of member: in progress (here or elsewhere once peer work runs), to review, or — shown in the card only when non-zero, never on the tab itself — approval needed (including MCP approvals), input needed (questionnaires and MCP input), held messages, Continue After deliveries to review, open questions, unread turn failures, and waiting (an active Continue After registration, `dependencyWaiting`). Waiting adds no thread to Attention: it narrows to members that also wait. Each row's thread wears the matching row mark; an unread turn failure wears a Failed chip until the thread is read, the rule its count uses.
 - A narrowed lens lists exactly the threads its card row counted. The owner filters with the count's own predicate (`navigationThreadInAttentionScope` in the shared navigation contract), so paging is unchanged. The viewer applies the same predicate to a page from an older owner that ignores the scope. Ranks still come from the whole queue, so narrowing never moves a thread.
 - A narrowed lens is window-local and never persisted. Choosing any lens tab, or pressing its hotkey, shows the whole lens again, as does the strip's Show All.
 
 ### Emoji filter
 
-- The lens cards of Attention, Drafts, Updated and Created offer the emoji their lens's threads carry, as chips (on Attention, under its scope rows). Directories has none until someone decides how projects, trays and project counts behave under a filter.
+- The lens cards of Attention, Drafts, Updated and Created offer the emoji their lens's threads carry, as chips (on Attention, under its scope rows). Directories' chips are part of its own filter ([Directories filter](#directories-filter)), counted with Updated's, since both cover every thread outside Settled.
 - Each chip cycles neutral → include → exclude → neutral, like the Star Map chips. Includes OR together; an exclude always hides; nothing selected shows the whole lens. The card's Clear drops the selection, and Show All Attention drops it along with any scope. The rules live in `navigation-reaction-filter.ts` in the shared package; the owner, the viewer, and the chips all use them.
 - A window holds one selection, for one lens. A chip works from any lens, like a scope row: it opens its card's lens with the selection. Unlike a scope row, it leaves the card open, so a selection can take several clicks. A card shows the selection only while its lens is the one shown. Each card shows its four most-used emoji, then `+N`; a selected emoji always keeps a chip, at 0 if no thread carries it.
 - The counts are taken before any scope or emoji filter, so a click never changes a count:
@@ -52,6 +53,13 @@ Read this before changing thread lenses, Attention membership/order, unread stat
 - While a selection is active, a line over the list shows the selected chips and Clear, and the tab's name says it is filtered. The line is the keyboard's way to the filter, since the card's controls stay out of the Tab order.
 - The selection is window-local and never persisted or federated. Choosing any lens tab, or pressing its hotkey, clears it, as it clears a scope. A start the filter excludes is hidden until the filter changes.
 - An emoji with and without the variation selector (U+FE0F) is one emoji.
+
+### Directories filter
+
+- The Directories card offers the Attention card's state rows (In progress, To review, then Approval needed, Input needed, Held, Delivery to review, Question, Failed and Waiting while each is non-zero) and emoji chips. Its counts cover every ordinary thread outside Settled, with no Attention membership test (`threadStates` on the directory index), so Held and Waiting find quiet threads too. A state and an emoji selection AND together (`navigation-thread-filter.ts` in the shared package; the owner, the viewer and the card use it).
+- Under a filter, projects stay the grouping. The filter reads its own directory index (`directory-filter-index`), which lists only projects with a match (`threadFilterMatchCount`); the shared directory index, which every lens's counts and the app's project list read, never narrows. Each listed project opens for the view without saving its fold. A project lists its matches as flat rows, pins first, with no tray and no Unpinned, Snoozed or Settled section; Settled threads never match, and a snoozed thread matches only through an Attention breakthrough. Pins do not reorder while a filter hides part of the project, and a start the filter would hide waits until it clears.
+- A line over the list names the state, the projects and the match total, shows the emoji selection, and offers Show All. The tab wears a dot and its name says what it shows. The card's footer and the line clear the filter; choosing any lens tab or its hotkey clears it as well. The filter is window-local and never persisted or federated.
+- An owner that predates the filter ignores it: it lists every project without match counts, so each keeps its fold, and the viewer filters each project's rows with the same rule (approval and input pass through, since only the owner sees its pending requests).
 
 ### Attention order
 
@@ -203,21 +211,28 @@ Read this before changing thread lenses, Attention membership/order, unread stat
   - A thread is pinned, settled, or neither. Settle clears the pin and marks
     the thread read in one commit, up to the update the operator saw.
     Pinning un-settles; archive and restore clear it.
-  - Any turn start un-settles, wherever the turn came from, and also
-    un-settles each settled ancestor, so a working thread is never filed away
-    in a settled tray. The owner's registry does it as the harness reports
-    the turn, in one commit. Moving a working thread, or one whose tray
-    works, under a settled thread un-settles the threads above it the same
-    way. Nothing settles a thread on its own.
+  - Any turn start un-settles the working thread, wherever the turn came from,
+    so a working thread is never filed away in Settled. Because settlement is
+    stored per thread, unsettling the working thread brings it back to
+    Attention and Unpinned without pulling finished settled ancestors or
+    siblings out of Settled. The owner's registry does it as the harness
+    reports the turn, in one commit. Nothing settles a thread on its own.
   - Settle is refused, never forced, while the thread or any thread in its
     tray works (a live turn, which is also where an approval waits, a
     running sub-agent or a background task) or has a queued send. The menu
     checks the loaded sub-threads; the owner checks the whole tray.
-  - A settled thread's tray goes with it, its own settled sub-threads
-    included. A sub-thread settled while its parent is not leaves that tray
-    and heads its own row at the top of Settled. Its parent link is never
-    edited, so Unsettle returns it to the tray it left, as long as that
-    parent still exists and is not settled.
+  - Settling a thread settles the thread and every local descendant in its
+    tray in one SQLite commit (`settledAt` written, pin and snooze cleared,
+    and marked read on each), releasing live sessions, messaging bindings,
+    wakes, and dependent waits for the whole tray. Unsettling a thread
+    unsettles that thread and its settled local descendants in one commit,
+    while leaving any settled ancestors and siblings settled. A sub-thread
+    whose settlement differs from its parent renders at the top of its own
+    section (settled under an unsettled parent in Settled, or unsettled under
+    a settled parent in Unpinned) without editing its parent link, so
+    unsettling or re-settling returns them to the same tray. Unlinking a
+    settled sub-thread from its parent preserves its `settledAt` so it stays
+    in Settled.
   - While a thread or its tray is filed away, passive navigation serves
     saved PR summaries and uses observations that other active requests have
     already made. It does not validate attachments, refresh checkout status,
@@ -246,10 +261,12 @@ Read this before changing thread lenses, Attention membership/order, unread stat
     waits on threads that are still filed away. A peer that does not grant
     this owner turn control keeps its wait until someone marks it done.
   - A settled thread's checkout skips Hibernate idle checkouts' idle window
-    ten minutes after Settle, so the next sweep can hibernate it. Only the
-    thread that holds `settledAt` skips it; a sub-thread in its tray with its
-    own checkout keeps the idle window. Every other hibernation protection
-    still applies, and the restore-on-send setting brings it back.
+    ten minutes after Settle, so the next sweep can hibernate it. Because
+    settling a parent sets `settledAt` on its local descendants too (and an
+    upgrade backfill stamps existing live settled trays once), sub-threads in
+    a settled tray with their own checkouts qualify for the same ten-minute
+    grace. Every other hibernation protection still applies, and the
+    restore-on-send setting brings it back.
   - The release runs after Settle answers. A thread an Undo, Unsettle or
     turn start has un-settled by then keeps its wakes and its dependents'
     waits. Settle keeps three kinds of wait. A compaction-recovery hook

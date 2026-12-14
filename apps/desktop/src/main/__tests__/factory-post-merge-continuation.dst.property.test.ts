@@ -224,8 +224,12 @@ describe("factory post-merge continuation DST, scaling, and boundary audits", ()
                   autopilotMode: "semi_auto" as const,
                   autoContinueAfterMerge: true,
                 })),
-              readHeadOid: () =>
-                scheduler.schedule(Promise.resolve(), "readHeadOid").then(() => headOid),
+              // One `git status` reports HEAD and the dirty state as of the same moment.
+              readWorktreeHead: () =>
+                scheduler.schedule(Promise.resolve(), "readWorktreeHead").then(() => ({
+                  headOid,
+                  dirty: dirtyFiles > 0,
+                })),
               submitThreadReply: async ({ prompt }) => {
                 activeSubmits++;
                 maxConcurrentSubmits = Math.max(maxConcurrentSubmits, activeSubmits);
@@ -432,7 +436,127 @@ describe("factory post-merge continuation DST, scaling, and boundary audits", ()
     );
   });
 
-  it("scaling audit: prevents single-PR starvation, deduplicates policy reads to O(projects), skips Git rev-parse on clean worktrees, and lists threads once per sweep", async () => {
+  // Shrunk counterexample from seed -510852294 (main CI run 49152553439): the
+  // dispatch read a clean thread with one unpushed commit, so it probed HEAD.
+  // The worktree became dirty while the probe ran, and the dispatch still went
+  // out because it judged the thread snapshot it read before the probe.
+  it("does not dispatch when the worktree becomes dirty while the HEAD probe runs", async () => {
+    let dirtyFiles = 0;
+    let unpushedCommits = 1;
+    const records = new Map<string, FactoryThreadContinuationRecord>();
+    let probeStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      probeStarted = resolve;
+    });
+    let finishProbe!: () => void;
+    const probeGate = new Promise<void>((resolve) => {
+      finishProbe = resolve;
+    });
+    const submitThreadReply = vi.fn(async () => ({ turnId: "turn-1" }));
+    const coordinator = createFactoryPostMergeContinuationCoordinator({
+      listLocalThreads: () => [
+        makeThread("thr-dst", {
+          gitWorkingState: {
+            dirtyFiles,
+            dirtyAdditions: dirtyFiles * 4,
+            dirtyDeletions: 0,
+            untrackedFiles: 0,
+            unpushedCommits,
+            baseAheadCommitCount: unpushedCommits,
+            baseBranch: "main",
+          },
+          prs: [
+            makeMergedPr(41, BASE_NOW - 120_000),
+            makeMergedPr(42, BASE_NOW - 60_000),
+          ],
+        }),
+      ],
+      listOpenThreadTodos: () => [makePlanTodo("thr-dst", 2)],
+      readContinuation: (b, id) => records.get(`${b}:${id}`),
+      saveContinuation: (rec) => {
+        records.set(`${rec.backend}:${rec.threadId}`, rec);
+        return { changed: true, record: rec };
+      },
+      hasActiveTurn: () => false,
+      isLiveReviewRunning: () => false,
+      readProjectPolicy: () => ({ autopilotMode: "semi_auto", autoContinueAfterMerge: true }),
+      readWorktreeHead: async () => {
+        probeStarted();
+        await probeGate;
+        return { headOid: HEAD_MERGED, dirty: dirtyFiles > 0 };
+      },
+      submitThreadReply,
+      now: () => BASE_NOW,
+    });
+
+    const dispatch = coordinator.controlThreadContinuation({
+      projectKey: OWNER_PROJECT_KEY,
+      backend: "codex",
+      threadId: "thr-dst",
+      action: "dispatch",
+      prKey: `${REPO_KEY}#41`,
+      prNumber: 41,
+      automatic: true,
+    });
+    // Fail with a message, not a timeout, if the dispatch settles without probing.
+    const firstSettled = await Promise.race([
+      started.then(() => "probe" as const),
+      dispatch.then(() => "dispatch" as const),
+    ]);
+    expect(firstSettled).toBe("probe");
+    dirtyFiles = 1;
+    unpushedCommits = 0;
+    finishProbe();
+
+    await expect(dispatch).resolves.toMatchObject({ status: "ineligible" });
+    expect(submitThreadReply).not.toHaveBeenCalled();
+    expect(records.get("codex:thr-dst")?.handledPrs ?? []).toEqual([]);
+  });
+
+  it.each([
+    ["fails", () => Promise.reject(new Error("git status timed out"))],
+    ["returns nothing", () => undefined],
+    ["reports no HEAD", () => ({ dirty: false })],
+  ])("does not dispatch when the HEAD probe %s", async (_label, readWorktreeHead) => {
+    const submitThreadReply = vi.fn(async () => ({ turnId: "turn-1" }));
+    const coordinator = createFactoryPostMergeContinuationCoordinator({
+      listLocalThreads: () => [
+        makeThread("thr-dst", {
+          gitWorkingState: {
+            dirtyFiles: 0,
+            dirtyAdditions: 0,
+            dirtyDeletions: 0,
+            untrackedFiles: 0,
+            unpushedCommits: 1,
+            baseAheadCommitCount: 1,
+            baseBranch: "main",
+          },
+          prs: [makeMergedPr(41, BASE_NOW - 120_000)],
+        }),
+      ],
+      listOpenThreadTodos: () => [makePlanTodo("thr-dst", 2)],
+      readContinuation: () => undefined,
+      saveContinuation: (rec) => ({ changed: true, record: rec }),
+      hasActiveTurn: () => false,
+      isLiveReviewRunning: () => false,
+      readProjectPolicy: () => ({ autopilotMode: "semi_auto", autoContinueAfterMerge: true }),
+      readWorktreeHead,
+      submitThreadReply,
+      now: () => BASE_NOW,
+    });
+
+    await expect(coordinator.controlThreadContinuation({
+      projectKey: OWNER_PROJECT_KEY,
+      backend: "codex",
+      threadId: "thr-dst",
+      action: "dispatch",
+      prKey: `${REPO_KEY}#41`,
+      prNumber: 41,
+    })).resolves.toMatchObject({ status: "ineligible" });
+    expect(submitThreadReply).not.toHaveBeenCalled();
+  });
+
+  it("scaling audit: prevents single-PR starvation, deduplicates policy reads to O(projects), skips the Git HEAD probe on clean worktrees, and lists threads once per sweep", async () => {
     for (const noiseCount of [20, 40, 80]) {
       const records = new Map<string, FactoryThreadContinuationRecord>();
       const todos = new Map<string, ThreadTodo[]>();
@@ -477,7 +601,7 @@ describe("factory post-merge continuation DST, scaling, and boundary audits", ()
         autopilotMode: "semi_auto" as const,
         autoContinueAfterMerge: true,
       }));
-      const readHeadOid = vi.fn(async () => HEAD_MERGED);
+      const readWorktreeHead = vi.fn(async () => ({ headOid: HEAD_MERGED, dirty: false }));
       const submitThreadReply = vi.fn(async () => ({ turnId: "turn-scaled" }));
 
       const coordinator = createFactoryPostMergeContinuationCoordinator({
@@ -491,7 +615,7 @@ describe("factory post-merge continuation DST, scaling, and boundary audits", ()
         hasActiveTurn: () => false,
         isLiveReviewRunning: () => false,
         readProjectPolicy,
-        readHeadOid,
+        readWorktreeHead,
         submitThreadReply,
         now: () => BASE_NOW,
       });
@@ -506,7 +630,7 @@ describe("factory post-merge continuation DST, scaling, and boundary audits", ()
       // Scaling invariants (constant / O(uniqueProjects) regardless of noiseCount):
       expect(listLocalThreads).toHaveBeenCalledTimes(1 + FACTORY_CONTINUATION_MAX_AUTO_DISPATCH_PER_SWEEP);
       expect(readProjectPolicy).toHaveBeenCalledTimes(2);
-      expect(readHeadOid).toHaveBeenCalledTimes(0);
+      expect(readWorktreeHead).toHaveBeenCalledTimes(0);
       expect(result.scanned).toBeLessThanOrEqual(FACTORY_CONTINUATION_STRANDED_SCAN_LIMIT);
     }
   });

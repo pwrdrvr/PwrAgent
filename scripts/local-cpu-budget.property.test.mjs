@@ -241,12 +241,18 @@ describe("local CPU budget resolution", () => {
         expect(goMaxProcs).toBe(1);
       }
 
-      const overrides = buildBudgetThreadEnv(units, { GOMAXPROCS: "99" });
+      const overrides = buildBudgetThreadEnv(units, { GOMAXPROCS: "99", CARGO_BUILD_JOBS: "2" });
       expect(overrides.GOMAXPROCS).toBeUndefined();
+      expect(overrides.CARGO_BUILD_JOBS).toBeUndefined();
       expect(overrides.ROLLDOWN_WORKER_THREADS).toBe(String(units));
       expect(overrides.TOKIO_WORKER_THREADS).toBe(String(units));
       expect(overrides.RAYON_NUM_THREADS).toBe(String(units));
+      expect(overrides.RUST_TEST_THREADS).toBe(String(units));
       expect(overrides.UV_THREADPOOL_SIZE).toBe(String(Math.min(4, units)));
+
+      const rustDefaults = buildBudgetThreadEnv(units, {});
+      expect(rustDefaults.CARGO_BUILD_JOBS).toBe(String(units));
+      expect(rustDefaults.RUST_TEST_THREADS).toBe(String(units));
     }));
   });
 

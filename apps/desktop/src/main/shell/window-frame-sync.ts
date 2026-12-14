@@ -20,13 +20,26 @@ import { WINDOW_FRAME_SYNC_CHANNEL, type WindowFrameState } from "../../shared/i
  * window, including the auxiliary ones, and a window whose state never
  * arrives would keep its hairline while maximized.
  */
+const attachedWindows = new WeakSet<BrowserWindow>();
+const installedApps = new WeakSet<WindowCreatingApp>();
+
 export function attachWindowFrameSync(window: BrowserWindow): void {
   if (typeof window.on !== "function") {
     return;
   }
+  if (attachedWindows.has(window)) {
+    return;
+  }
+  attachedWindows.add(window);
 
   const send = (): void => {
     if (typeof window.isDestroyed === "function" && window.isDestroyed()) {
+      return;
+    }
+    if (
+      typeof window.webContents?.isDestroyed === "function"
+      && window.webContents.isDestroyed()
+    ) {
       return;
     }
     if (typeof window.webContents?.send !== "function") {
@@ -60,8 +73,8 @@ export type WindowCreatingApp = Pick<App, "on">;
  * The platforms whose windows paint their own edge hairline (`#root::after`
  * in app.css) and so need to know when the window is maximized.
  *
- * - **Linux** gives a frameless window no edge at all, and the auxiliary
- *   windows' GTK border vanishes against our own dark surfaces.
+ * - **Linux** gives frameless windows (both the main shell and the auxiliary
+ *   windows) no border edge at all.
  * - **Windows** draws a 1px DWM border, but with "Show accent color on title
  *   bars and window borders" off (the default) it is a dark grey that
  *   disappears where one of our dark windows overlaps another.
@@ -93,6 +106,8 @@ export function installWindowFrameSync(
   platform: NodeJS.Platform = process.platform,
 ): void {
   if (!WINDOW_EDGE_PLATFORMS.has(platform)) return;
+  if (installedApps.has(app)) return;
+  installedApps.add(app);
 
   app.on("browser-window-created", (_event, window) => {
     attachWindowFrameSync(window);

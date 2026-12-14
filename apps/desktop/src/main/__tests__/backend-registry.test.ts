@@ -12661,6 +12661,7 @@ command = "pnpm dev"
     });
     expect(steerSession).toHaveBeenCalledWith({
       sessionId: "agy-session-1",
+      expectedTurnId: pendingTurnId,
       text: "Reply ONLY with PINEAPPLE",
       prompt: "Reply ONLY with PINEAPPLE",
       parts: [{ type: "text", text: "Reply ONLY with PINEAPPLE" }],

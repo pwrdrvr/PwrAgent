@@ -1,18 +1,22 @@
 import fc from "fast-check";
 import type { EventEmitter } from "node:events";
+import { readFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import type { StorageMaintenanceStorage } from "@pwragent/owner-core/storage-maintenance-storage";
+import { WINDOW_CONTROL_CHANNEL } from "../../shared/ipc";
 import type { StorageMaintenanceCommand, StorageMaintenanceStatus } from "../../shared/storage-maintenance";
 import { STORAGE_MAINTENANCE_CHANNEL } from "../../shared/storage-maintenance";
 import { app, utilityProcess } from "electron";
 import { getOwnerHostServices } from "../owner-host";
 import { createStorageMaintenanceView } from "../shell/storage-maintenance-window";
+import { applyWindowControl, type ControllableWindow } from "../shell/window-controls-bridge";
 import { createTemporaryTestDirectory } from "../shell/testing/test-harness";
 import * as storagePolicy from "@pwragent/owner-core/storage-maintenance-storage";
 
-type FakeWindow = EventEmitter & {
+type FakeWindow = EventEmitter & ControllableWindow & {
   webContents: { send: (...args: unknown[]) => void };
   close: () => void;
   setAlwaysOnTop: (value: boolean) => void;
@@ -35,6 +39,11 @@ vi.mock("electron", async () => {
     destroyed = false;
     setAlwaysOnTop = vi.fn();
     show = vi.fn();
+    isMaximizable = () => true;
+    isMaximized = () => false;
+    maximize = vi.fn();
+    unmaximize = vi.fn();
+    minimize = vi.fn();
     close = vi.fn(() => { this.destroyed = true; this.emit("closed"); });
     isDestroyed = () => this.destroyed;
     loadFile = () => fixture.load();
@@ -393,4 +402,28 @@ it("a noninteractive host preserves an undecided manual cleanup without prompts 
     expect(write).not.toHaveBeenCalled();
     expect(fixture.record).toEqual({});
   }));
+});
+
+it("permits only minimize and close on the fixed storage window, even when Linux reports it as maximizable", () => {
+  createStorageMaintenanceView();
+  const window = fixture.windows[0]!;
+
+  applyWindowControl(window, "toggle-maximize");
+  applyWindowControl(window, "minimize");
+  applyWindowControl(window, "close");
+
+  expect(window.maximize).not.toHaveBeenCalled();
+  expect(window.unmaximize).not.toHaveBeenCalled();
+  expect(window.minimize).toHaveBeenCalledTimes(1);
+  expect(window.close).toHaveBeenCalledTimes(1);
+});
+
+it("keeps the storage-maintenance preload window-control channel aligned with WINDOW_CONTROL_CHANNEL", () => {
+  const preloadPath = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "../../preload/storage-maintenance.ts",
+  );
+  const preloadSource = readFileSync(preloadPath, "utf8");
+  expect(preloadSource).toContain(`"${WINDOW_CONTROL_CHANNEL}"`);
+  expect(preloadSource).not.toContain("../shared/ipc");
 });

@@ -126,11 +126,12 @@ function misplacedRows(rows: CompactRow[]) {
 
 // One SettingsScreen load, switching panes in-process instead of reloading the
 // page and waiting for networkidle 22 times.
-test("every switch and segmented row ends at its control at each window width, and the column stops at 880px", async ({ page }) => {
+test("every switch and segmented row ends at its control at each window width, the column stops at 880px, and page headings keep their help readable", async ({ page }) => {
   test.setTimeout(150_000);
   const widestFirst = [...WINDOW_WIDTHS].sort((a, b) => b - a);
   const rows = new Map<number, CompactRow[]>(widestFirst.map((width) => [width, []]));
   const wideColumns: Array<{ pane: string; width: number }> = [];
+  const headings: Array<{ pane: string; width: number } & ReturnType<Window["checkSettingsHeading"]>> = [];
 
   await openPane(page, PANES[0], widestFirst[0]!);
 
@@ -161,6 +162,7 @@ test("every switch and segmented row ends at its control at each window width, a
         )) wideColumns.push({ pane: id, width: columnWidth });
       }
       rows.get(width)!.push(...await measureCompactRows(page, id));
+      headings.push({ pane: id, width, ...await page.evaluate(() => window.checkSettingsHeading(340)) });
     }
   }
 
@@ -169,6 +171,23 @@ test("every switch and segmented row ends at its control at each window width, a
   // hide the others.
   expect.soft(wideColumns.length).toBeGreaterThanOrEqual(PANES.length);
   expect.soft(wideColumns.filter((column) => column.width > 880), "columns wider than 880px").toEqual([]);
+
+  // The page heading's help text keeps 340px beside the heading's buttons,
+  // or the buttons drop below it. Plugins' four buttons once squeezed it into
+  // a column under 300px at the 960px window minimum, and only AI Providers
+  // wrapped.
+  expect.soft(headings.length).toBe(PANES.length * WINDOW_WIDTHS.length);
+  expect.soft(headings.filter((heading) => heading.width === 960 && heading.wrapped).length, "headings wrapped at 960px").toBeGreaterThan(0);
+  expect.soft(
+    headings.filter((heading) => heading.violations.length).map(({ pane, width, helpWidth, headWidth, violations }) => ({
+      pane,
+      width,
+      helpWidth: Math.round(helpWidth),
+      headWidth,
+      violations: violations.map((violation) => `${violation.invariant}: ${violation.detail}`),
+    })),
+    "page headings",
+  ).toEqual([]);
 
   for (const width of widestFirst) {
     const measured = rows.get(width)!.filter((row) => !EXEMPT_LABELS.has(row.label));

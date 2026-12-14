@@ -9,6 +9,7 @@ import {
   NAVIGATION_REACTION_FILTER_MAX_EMOJI,
   NAVIGATION_REACTION_MAX_LENGTH,
 } from "@pwragent/shared/contracts/navigation";
+import { isNavigationDirectoryStateKind } from "@pwragent/shared/navigation-thread-filter";
 import { sharedNavigationThreadKeyBytes } from "@pwragent/shared/navigation-metadata-dependencies";
 import { navigationQueryPageBudgetBytes } from "@pwragent/shared/navigation-remote-owner";
 import {
@@ -357,6 +358,21 @@ function validateRequest(request: NavigationQueryRequest): void {
     && (request.query.lens !== "attention"
       || !(NAVIGATION_ATTENTION_SCOPES as readonly string[]).includes(request.query.attention))) {
     throw new NavigationQueryError("navigation_invalid_request", "Invalid Attention scope.");
+  }
+  if ((request.query.kind === "directory" || request.query.kind === "directory-index")
+    && request.query.threadFilter !== undefined) {
+    const { threadFilter } = request.query;
+    const reactions = threadFilter?.reactions;
+    const lists = [reactions?.include, reactions?.exclude];
+    if (typeof threadFilter !== "object" || threadFilter === null || Array.isArray(threadFilter)
+      || (threadFilter.state !== undefined && !isNavigationDirectoryStateKind(threadFilter.state))
+      || (reactions !== undefined && (typeof reactions !== "object" || reactions === null || Array.isArray(reactions)))
+      || lists.some((list) => list !== undefined && !Array.isArray(list))
+      || lists.reduce((total, list) => total + (list?.length ?? 0), 0) > NAVIGATION_REACTION_FILTER_MAX_EMOJI
+      || lists.some((list) => list?.some((emoji) => typeof emoji !== "string" || !emoji
+        || emoji.length > NAVIGATION_REACTION_MAX_LENGTH))) {
+      throw new NavigationQueryError("navigation_invalid_request", "Invalid Directories thread filter.");
+    }
   }
   if (request.query.kind === "exact" && request.query.identities.length > 100) {
     throw new NavigationQueryError(

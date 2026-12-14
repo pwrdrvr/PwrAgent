@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { readResourceCheckoutsWindowFocus } from "@pwragent/shared/contracts/resource-checkouts";
 import { useDesktopApi } from "../../lib/desktop-api";
 import { BrandLockup } from "../chrome/BrandLockup";
+import { WindowControls } from "../chrome/WindowControls";
 import { createDesktopResourceCheckoutsSource } from "./resource-checkouts-source";
 import { ResourcesScreen, type ResourceFocusRequest } from "./ResourcesScreen";
 
@@ -36,6 +37,8 @@ export function ResourcesWindow() {
         <div className="activity-titlebar__breadcrumb">
           <span className="activity-titlebar__eyebrow">Resources</span>
         </div>
+        <div className="activity-titlebar__spacer" />
+        <WindowControls />
       </header>
       {source ? (
         <ResourcesScreen

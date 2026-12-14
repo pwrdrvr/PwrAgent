@@ -61,6 +61,7 @@ import {
 import {
   extractServerInfoIconSrc,
   McpServerIconCache,
+  stdioIconCacheKey,
 } from "./mcp-server-icons";
 import {
   ConnectionRpcClient,
@@ -104,6 +105,7 @@ import {
   type BoatSignInMethod,
   type OpenBoatLinkResponse,
   isBuiltInMcpConnectionId,
+  isActiveDiscoveryAuthFailure,
   isMcpConnectionToolApproval,
   type CreateMcpConnectionRequest,
   type McpHttpHeaderInput,
@@ -196,6 +198,7 @@ import {
   McpCredentialVault,
 } from "./mcp-credential-vault";
 import { McpBrowserSignIn } from "./mcp-browser-sign-in";
+import { isMcpAuthFailureMessage } from "./codex-auth-failed-mcp-tracker";
 import { McpOAuthSessionCoordinator, McpReauthorizationRequiredError } from "./mcp-oauth-session-coordinator";
 import {
   PWRSUITE_RELAY_MIN_VERSION,
@@ -946,7 +949,16 @@ export class McpConnectionGatewayService {
     this.openExternal = options.openExternal ?? ((url) => shell.openExternal(url));
     this.sandboxer = options.sandboxer
       ?? new SandboxerConnection(undefined, { openExternal: this.openExternal });
-    this.sandboxer.onStatusChanged(() => this.announceChanged([SANDBOXER_MCP_CONNECTION_ID]));
+    this.sandboxer.onStatusChanged(() => {
+      if (this.sandboxer.cachedStatus().state === "ready") {
+        const previous = this.discoveryHealth.get(SANDBOXER_MCP_CONNECTION_ID);
+        if (previous?.authFailed) {
+          const { authFailed: _authFailed, ...rest } = previous;
+          this.discoveryHealth.set(SANDBOXER_MCP_CONNECTION_ID, rest);
+        }
+      }
+      this.announceChanged([SANDBOXER_MCP_CONNECTION_ID]);
+    });
     this.openPath = options.openPath ?? ((path) => shell.openPath(path));
     this.resolveInstallPaths =
       options.resolveInstallPaths ?? (() => defaultPwrSuiteInstallPaths("pwrsnap"));
@@ -2590,6 +2602,12 @@ export class McpConnectionGatewayService {
       await this.closeConnectionSessions(existing.id);
       this.discoveryHealth.delete(existing.id);
     }
+    if (launchChanged) {
+      const previousIconKey = mcpConnectionIconCacheKey(existing);
+      if (previousIconKey && !this.hasOtherConnectionAtIconKey(previousIconKey, connection.id)) {
+        this.serverIcons.forget(previousIconKey);
+      }
+    }
     return await this.connectionStatus(connection);
   }
 
@@ -2655,8 +2673,7 @@ export class McpConnectionGatewayService {
     }
     const filter = request.connectionIds ? new Set(request.connectionIds) : undefined;
     const targets = this.registry.list().filter((connection) =>
-      connection.kind === "remote"
-      && !isMcpIpcUrl(connection.serverUrl)
+      mcpConnectionIconCacheKey(connection) !== undefined
       && (!filter || filter.has(connection.id)));
 
     const icons: Record<string, string> = {};
@@ -2667,8 +2684,18 @@ export class McpConnectionGatewayService {
     const worker = async (): Promise<void> => {
       while (cursor < targets.length) {
         const connection = targets[cursor++]!;
-        const before = this.serverIcons.peek(connection.serverUrl);
-        const icon = await this.serverIcons.resolveFavicon(connection.serverUrl);
+        const iconKey = mcpConnectionIconCacheKey(connection);
+        if (!iconKey) continue;
+        const before = this.serverIcons.peek(iconKey);
+        const icon = connection.kind === "stdio"
+          ? await this.serverIcons.resolveLocalCommandIcon(
+              iconKey,
+              connection.stdio!.command,
+              connection.stdio!.args,
+            )
+          : isMcpIpcUrl(connection.serverUrl)
+            ? await this.serverIcons.resolveLocalIpcIcon(connection.serverUrl)
+            : await this.serverIcons.resolveFavicon(connection.serverUrl);
         if (icon) {
           icons[connection.id] = icon;
           if (icon !== before) {
@@ -3073,7 +3100,10 @@ export class McpConnectionGatewayService {
 
   private evictConnectionToolInventory(connectionId: string): void {
     const health = this.discoveryHealth.get(connectionId);
-    if (health) this.discoveryHealth.set(connectionId, { ...health, state: "untested" });
+    if (health) {
+      const { authFailed: _authFailed, ...rest } = health;
+      this.discoveryHealth.set(connectionId, { ...rest, state: "untested" });
+    }
     this.observedToolNames.delete(connectionId);
     this.toolInventories.delete(connectionId);
     this.toolInventoryReads.delete(connectionId);
@@ -3159,10 +3189,19 @@ export class McpConnectionGatewayService {
       // tried again, rather than leaving a token with no row to reach it.
       await this.stdioSecrets.delete(connectionId);
       const removed = this.registry.remove(connectionId);
+      const stdioIconKey = mcpConnectionIconCacheKey(connection);
+      if (stdioIconKey && !this.hasOtherConnectionAtIconKey(stdioIconKey, connectionId)) {
+        this.serverIcons.forget(stdioIconKey);
+      }
       this.announceChanged([connectionId]);
       return removed;
     }
-    if (isMcpIpcUrl(connection.serverUrl)) await this.credentialVault.delete(connection.id);
+    if (isMcpIpcUrl(connection.serverUrl)) {
+      await this.credentialVault.delete(connection.id);
+      if (!this.hasOtherConnectionAtIconKey(connection.serverUrl, connectionId)) {
+        this.serverIcons.forget(connection.serverUrl);
+      }
+    }
     if (connection.authMode === "oauth") {
       await (await this.ensureCoordinatorFor(connection, { allowMissingClientSecret: true })).disconnect();
     }
@@ -3187,6 +3226,12 @@ export class McpConnectionGatewayService {
       entry.id !== excludeConnectionId
       && entry.kind === "remote"
       && entry.serverUrl === serverUrl);
+  }
+
+  private hasOtherConnectionAtIconKey(iconKey: string, excludeConnectionId: string): boolean {
+    return this.registry.list().some((entry) =>
+      entry.id !== excludeConnectionId
+      && mcpConnectionIconCacheKey(entry) === iconKey);
   }
 
   async registerBridge(
@@ -3230,14 +3275,8 @@ export class McpConnectionGatewayService {
     // the wrong control.
     const connection = this.requireAvailableConnection(connectionId);
     const status = await this.connectionStatus(connection);
-    const configured = status.configured;
     signal?.throwIfAborted();
-    if (!configured && !connection.autoReauthorize) {
-      throw new Error(
-        connection.authMode !== "oauth" ? status.detail
-          : `${connection.displayName} is not connected to PwrAgent. Reauthorize it in Settings → Plugins & MCPs.`,
-      );
-    }
+    assertConnectionReadyForBridge(connection, status);
     const registrationKey = threadId && !isolated
       ? `${connectionId}:${threadId}`
       : undefined;
@@ -4063,17 +4102,25 @@ export class McpConnectionGatewayService {
 
   private recordDiscoverySuccess(connectionId: string, names: readonly string[] | undefined): void {
     if (names) this.observedToolNames.set(connectionId, names);
+    const previous = this.discoveryHealth.get(connectionId);
+    const { authFailed: _authFailed, ...rest } = previous ?? {};
     this.discoveryHealth.set(connectionId, {
-      ...this.discoveryHealth.get(connectionId), state: "ready", lastSuccessAt: Date.now(),
+      ...rest, state: "ready", lastSuccessAt: Date.now(),
     });
   }
 
   private recordDiscoveryFailure(connectionId: string, error: unknown): void {
     if (!isMcpDiscoveryError(error)) return;
-    const data = error.data as { kind?: string };
+    const data = error.data as { kind?: string; status?: number };
     if (data.kind === "cancelled") return;
+    const authFailed = data.kind === "authorization"
+      || data.status === 401
+      || isMcpAuthFailureMessage(error.message);
+    const { authFailed: _previousAuthFailed, ...rest } = this.discoveryHealth.get(connectionId) ?? {};
     this.discoveryHealth.set(connectionId, {
-      ...this.discoveryHealth.get(connectionId), state: "failed",
+      ...rest,
+      state: "failed",
+      ...(authFailed ? { authFailed: true } : {}),
       lastFailure: { at: Date.now(), message: error.message },
     });
   }
@@ -4084,8 +4131,10 @@ export class McpConnectionGatewayService {
     sandboxerStatusMaxAgeMs?: number,
   ): Promise<McpConnectionStatus> {
     if (isMcpIpcUrl(connection.serverUrl)) {
+      const iconDataUrl = this.serverIcons.peek(connection.serverUrl);
       return {
         ...connection, configured: true, state: "ready",
+        ...(iconDataUrl ? { iconDataUrl } : {}),
         discovery: this.discoveryHealth.get(connection.id) ?? { state: "untested" },
       };
     }
@@ -4307,11 +4356,14 @@ export class McpConnectionGatewayService {
       }
     }
     const running = this.stdioProcessCounts.get(connection.id) ?? 0;
+    const iconKey = mcpConnectionIconCacheKey(connection);
+    const iconDataUrl = iconKey ? this.serverIcons.peek(iconKey) : undefined;
     return {
       ...connection,
       configured: detail === undefined,
       state: "ready",
       ...(detail ? { detail } : {}),
+      ...(iconDataUrl ? { iconDataUrl } : {}),
       ...(running > 0 ? { localProcesses: running } : {}),
       discovery: this.discoveryHealth.get(connection.id) ?? { state: "untested" },
     };
@@ -4741,7 +4793,7 @@ export class McpConnectionGatewayService {
       if (observed.initialization) {
         this.initializations.set(client, observed.initialization);
         const advertisedIcon = extractServerInfoIconSrc(observed.initialization.serverInfo);
-        if (advertisedIcon && connection.kind === "remote" && !isMcpIpcUrl(connection.serverUrl)) {
+        if (advertisedIcon && connection.kind === "remote") {
           const previousIcon = this.serverIcons.peek(connection.serverUrl);
           void this.serverIcons.rememberAdvertisedIcon(connection.serverUrl, advertisedIcon).then((resolved) => {
             if (resolved && resolved !== previousIcon) {
@@ -4828,7 +4880,19 @@ export class McpConnectionGatewayService {
       await client.connect(observed, {
         timeout: options.discovery.remaining(), signal: options.discovery.signal,
       });
-      if (observed.initialization) this.initializations.set(client, observed.initialization);
+      if (observed.initialization) {
+        this.initializations.set(client, observed.initialization);
+        const advertisedIcon = extractServerInfoIconSrc(observed.initialization.serverInfo);
+        const iconKey = mcpConnectionIconCacheKey(connection);
+        if (advertisedIcon && iconKey) {
+          const previousIcon = this.serverIcons.peek(iconKey);
+          void this.serverIcons.rememberAdvertisedIcon(iconKey, advertisedIcon).then((resolved) => {
+            if (resolved && resolved !== previousIcon) {
+              this.announceChanged([connection.id]);
+            }
+          }).catch(() => undefined);
+        }
+      }
       options.discovery.remaining();
       return { client, transport };
     } catch (error) {
@@ -4846,9 +4910,13 @@ export class McpConnectionGatewayService {
           || (isMcpError(error) && error.code === loadedMcpTypes().ErrorCode.RequestTimeout),
       });
       if (options.recordFailure === false || !connection.id) throw failure;
+      const authFailed = isMcpAuthFailureMessage(failure.message)
+        || isMcpAuthFailureMessage(failure.output);
+      const { authFailed: _previousAuthFailed, ...rest } = this.discoveryHealth.get(connection.id) ?? {};
       this.discoveryHealth.set(connection.id, {
-        ...this.discoveryHealth.get(connection.id),
+        ...rest,
         state: "failed",
+        ...(authFailed ? { authFailed: true } : {}),
         lastFailure: {
           at: Date.now(),
           message: failure.message,
@@ -5973,13 +6041,7 @@ export class McpConnectionGatewayService {
       }
       const connection = this.requireAvailableConnection(values.connectionId);
       const status = await this.connectionStatus(connection);
-      if (!status.configured && !connection.autoReauthorize) {
-        throw new Error(
-          connection.authMode !== "oauth"
-            ? status.detail
-            : `${connection.displayName} is not connected to PwrAgent. Reauthorize it in Settings → Plugins & MCPs.`,
-        );
-      }
+      assertConnectionReadyForBridge(connection, status);
       const threadId = typeof values.threadId === "string"
         ? values.threadId
         : undefined;
@@ -6520,9 +6582,11 @@ export class McpConnectionGatewayService {
               serverInfo: client.getServerVersion?.(),
               // The index tells the agent to read each SKILL.md as a
               // resource, so it is built only when the bridge can serve one.
+              // Bound raw upstream instructions so verbose servers do not bloat
+              // Turn-1 mcp_instructions on every Claude/Codex session.
               instructions: skills && capabilities?.resources && !instructions?.trim()
                 ? skillsAwareInstructions({ instructions, listed: await this.listSkillsForIndex(grant, client, discovery, signal) })
-                : instructions,
+                : boundNativeBridgeInstructions(instructions),
               metadata: this.initializations.get(client)?._meta,
             };
           }
@@ -6917,6 +6981,14 @@ function grantRootsKey(grant: BridgeGrant): string | undefined {
   return scope ? buildThreadIdentityKey(scope.backend, scope.threadId) : undefined;
 }
 
+function mcpConnectionIconCacheKey(connection: McpConnectionRecord): string | undefined {
+  if (connection.kind === "remote") return connection.serverUrl;
+  if (connection.kind === "stdio" && connection.stdio?.command) {
+    return stdioIconCacheKey(connection.stdio.command, connection.stdio.args);
+  }
+  return undefined;
+}
+
 function sameSecretValues(
   previous: Record<string, string> | undefined,
   next: Record<string, string>,
@@ -7100,4 +7172,47 @@ function boatThreadSandbox(value: unknown): BoatThreadSandbox[] {
     ...(typeof sandbox.ttlSeconds === "number" ? { ttlSeconds: sandbox.ttlSeconds } : {}),
     ...(Number.isFinite(stopsAt) ? { stopsAt } : {}),
   }];
+}
+
+function assertConnectionReadyForBridge(
+  connection: Pick<McpConnectionRecord, "displayName" | "authMode" | "autoReauthorize">,
+  status: Pick<McpConnectionStatus, "configured" | "state" | "detail" | "discovery">,
+): void {
+  const needsAuth = !status.configured
+    || status.state === "reauthorization_required"
+    || status.state === "disconnected"
+    || isActiveDiscoveryAuthFailure(status.discovery);
+  if (!needsAuth || connection.autoReauthorize) return;
+  if (connection.authMode !== "oauth") {
+    throw new Error(
+      status.detail
+      ?? status.discovery?.lastFailure?.message
+      ?? `${connection.displayName} requires authentication.`,
+    );
+  }
+  throw new Error(
+    status.state === "reauthorization_required"
+      ? `${connection.displayName} needs to be reauthorized in Settings → Plugins & MCPs.`
+      : `${connection.displayName} is not connected to PwrAgent. Reauthorize it in Settings → Plugins & MCPs.`,
+  );
+}
+
+/**
+ * Bound upstream MCP server instructions relayed through native stdio bridges
+ * so verbose third-party servers do not bloat Turn-1 `mcp_instructions` across
+ * every Claude or Codex session.
+ */
+export function boundNativeBridgeInstructions(
+  instructions: string | undefined,
+  maxChars = MAX_SERVER_INSTRUCTIONS_CHARS,
+): string | undefined {
+  if (typeof instructions !== "string") return undefined;
+  const trimmed = instructions.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.length <= maxChars) return trimmed;
+  const budget = Math.max(1, maxChars - 1);
+  const slice = trimmed.slice(0, budget);
+  const lastSpace = slice.search(/\s+\S*$/u);
+  const cut = lastSpace > Math.floor(budget * 0.6) ? slice.slice(0, lastSpace) : slice;
+  return `${cut.trimEnd()}…`;
 }

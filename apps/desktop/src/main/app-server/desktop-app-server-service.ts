@@ -54,6 +54,7 @@ import {
 } from "../factory/factory-local-authority";
 import type { FactoryRun } from "@pwragent/shared/factory-autopilot";
 import { readFactoryDeliveryRemote, readFactoryGitCheckout } from "../factory/factory-branch-evidence";
+import { readFactoryContinuationWorktreeHead } from "../factory/factory-continuation-worktree-head";
 import { landFactoryLocalDelivery, localDeliveryGit, readFactoryLocalBaseRef, readLocalDeliveryTargetWarning, verifyFactoryLocalDelivery } from "../factory/factory-local-delivery";
 import type {
   FactoryMergeRequest,
@@ -192,7 +193,17 @@ import {
 import { createInventoryRemoteConfigReader } from "../pr-status/git-remote-inventory";
 import { prGitSubprocessCaller, type StackCheckoutSource } from "../diagnostics/git-subprocess-diagnostics";
 import { getDesktopStackReader, StackReadObservation, stackMemberships, type StackReader, type StackThreadActivity } from "../stacks/stack-reader";
-import { GithubForgeStackDiscovery, githubForgeStackRepository, type GithubForgeStack } from "../stacks/github-forge-stacks";
+import {
+  GithubForgeStackDiscovery,
+  githubForgeStackRepository,
+  parseGithubForgeStack,
+  recordGithubForgeStack,
+  type GithubForgeStack,
+} from "../stacks/github-forge-stacks";
+import type {
+  SetTranscriptForgeReferencesRequest,
+  TranscriptForgeReferenceStatuses,
+} from "@pwragent/shared/contracts/forge-references";
 import { StackOperationsService } from "../stacks/stack-operations-service";
 import { StackOperationError } from "@pwragent/owner-core/stacks/stack-coordinator";
 import { PrStatusRegistry, type PrStatusRegistryEntry } from "../pr-status/pr-status-registry";
@@ -226,6 +237,7 @@ import {
 } from "@pwragent/shared/contracts/thread-pr-watches";
 import { type WatchThreadPullRequestReason } from "@pwragent/shared/contracts/thread-tools";
 import {
+  DEFAULT_DEPENDENCY_COALESCE_WINDOW_MS,
   isThreadDependencyLocalThreadCondition,
   threadDependencyDeliveryKey,
   type DependencyTurnSnapshot,
@@ -274,6 +286,7 @@ import {
   canTellPrerequisiteNow, evaluateCondition, evaluateEndedPr, isPrDependencyCondition, THREAD_DEPENDENCY_ARCHIVED_REASON, THREAD_DEPENDENCY_SETTLED_REASON, ThreadDependencyCoordinator,
   validateDependencyCreate, type DependencyThreadSnapshot, type EndedCiPrerequisites, type ThreadDependencyUnreadablePr,
 } from "../app-server/thread-dependency-coordinator";
+import { extractDeliveryDependencyIds } from "./thread-dependency-coalescing";
 import { authorizeLocalFile, LocalFilePoller, readLocalFile } from "./thread-dependency-local-files";
 import { CI_RUN_URL_FORMS, ciApprovalSettled, parseCiRunUrl, readCiRun, readGithubRunGates, ThreadDependencyCiRunPoller, type CiRunUrlOptions } from "../app-server/thread-dependency-ci-runs";
 import { approveGithubCiDeployment, CiDeploymentReviewRefusal } from "../thread-todos/ci-deployment-review";
@@ -421,6 +434,7 @@ import {
   type SetPullRequestPollingFocusRequest,
   type SetTranscriptPullRequestsRequest,
   type TranscriptPullRequestStatuses,
+  buildPullRequestStatusKey,
   type RefreshThreadPullRequestsResponse,
   type MarkThreadSeenRequest,
   type MarkThreadSeenResponse,
@@ -700,6 +714,8 @@ import type { BranchRef } from "../pr-status/github-graphql-client";
 import { primaryCheckoutKey, readStoredPrimaryThreadRepository, resolvePrimaryThreadRepoKey, resolvePullRequestDirectoryPath } from "../pr-status/primary-thread-repository";
 import { PrPollingScheduler } from "../pr-status/pr-polling-scheduler";
 import { TranscriptPrSubscriptions } from "../pr-status/transcript-pr-subscriptions";
+import { TranscriptForgeReferences } from "../pr-status/transcript-forge-references";
+import { createForgeReferenceFetchers } from "../pr-status/forge-reference-fetchers";
 import { PrThreadIndex } from "../pr-status/pr-thread-index";
 import type { PrPollTarget } from "../pr-status/pr-polling-scheduler";
 import { PrPollingFocusTracker } from "../pr-status/pr-polling-focus";
@@ -1655,6 +1671,26 @@ class DesktopAppServerService {
     read: async (repository, path) => await this.getForgeCiClient().requestGithub(repository, { path }),
     learned: (stack) => this.publishGithubForgeStackLearned(stack),
   });
+  /** Issue and stack chips' status; PR links stay with `transcriptPrSubscriptions`. */
+  private readonly transcriptForgeReferences = new TranscriptForgeReferences({
+    fetchers: createForgeReferenceFetchers({
+      requestGithub: async (repository, request) => await this.getForgeCiClient().requestGithub(repository, request),
+      readGitlab: async (repository, endpoint) => await this.getForgeCiClient().readGitlab(repository, endpoint),
+      isAllowed: (identity) => getForgeHostRegistry().isTranscriptHostAllowed(identity.forge, identity.host),
+      onGithubStack: (identity, raw) => {
+        const stack = parseGithubForgeStack(identity, identity.number, raw);
+        if (!stack) return;
+        recordGithubForgeStack(stack);
+        this.publishGithubForgeStackLearned(stack);
+      },
+    }),
+    // A number learned to be an issue or a stack leaves the PR poll at once.
+    onKindsLearned: (identities) => {
+      this.transcriptPrSubscriptions.applyKnownKinds(identities.map((identity) => buildPullRequestStatusKey({
+        provider: identity.host, org: identity.owner, repo: identity.repo, number: identity.number,
+      })));
+    },
+  });
   private readonly prActivity = new PrActivityJournal();
   /** Repository renames the forge has answered with. See its class. */
   private readonly prRepositoryAliases = new PullRequestRepositoryAliases();
@@ -1741,6 +1777,7 @@ class DesktopAppServerService {
     requestedAt: number;
   }>();
   private threadDependencyCoordinator: ThreadDependencyCoordinator | undefined;
+  private onDependencyAgentWaitRegistered: ((target: { backend: AppServerBackendKind; threadId: string }) => void) | undefined;
   // Terminal events can lead the provider's replay. Keep only bounded metadata
   // for peer reads during that gap. Restart catch-up uses provider history.
   private readonly dependencyTerminals = new Map<string, { thread: string; turn: AppServerThreadTurnMetadata }>();
@@ -4533,17 +4570,55 @@ class DesktopAppServerService {
     return this.threadPullRequestLookup.refreshThreadPullRequests(request);
   }
 
+  private evictThreadPullRequestRefreshTarget(threadKey: string): void {
+    this.prRefreshContextByThreadKey.delete(threadKey);
+    this.prDiscoveryAccessByThreadKey.delete(threadKey);
+    this.prDiscoveryLastRefreshedAt.delete(threadKey);
+  }
+
   async refreshOwnedThreadPullRequests(
     request: RefreshOwnedThreadPullRequestsRequest,
   ): Promise<RefreshThreadPullRequestsResponse> {
     const backend = request.backend ?? "codex";
+    const provider = request.provider ?? DEFAULT_PULL_REQUEST_PROVIDER;
     const threadKey = buildThreadIdentityKey(backend, request.threadId);
     const [firstContext, ...remainingContexts] =
       this.prRefreshContextByThreadKey.get(threadKey) ?? [];
     if (!firstContext) {
-      throw new Error(
-        `No owner PR refresh context is available for ${threadKey}.`,
-      );
+      const threadInfo = getDesktopBackendRegistry().getThreadInfo({
+        backend,
+        threadId: request.threadId,
+      });
+      if (!threadInfo || threadInfo.archived) {
+        this.evictThreadPullRequestRefreshTarget(threadKey);
+        logDebug("refreshOwnedThreadPullRequests:skipped-missing-thread", {
+          backend,
+          threadId: request.threadId,
+          archived: Boolean(threadInfo?.archived),
+        });
+        return {
+          backend,
+          threadId: request.threadId,
+          provider,
+          ghAvailable: false,
+          prs: [],
+          refreshStarted: false,
+          skippedReason: "thread_not_found",
+        };
+      }
+      logDebug("refreshOwnedThreadPullRequests:skipped-no-context", {
+        backend,
+        threadId: request.threadId,
+      });
+      return {
+        backend,
+        threadId: request.threadId,
+        provider,
+        ghAvailable: false,
+        prs: [],
+        refreshStarted: false,
+        skippedReason: "no_refresh_context",
+      };
     }
     const refreshContext = async (
       context: ThreadPrRefreshContext,
@@ -5831,14 +5906,11 @@ class DesktopAppServerService {
         }
       },
       readProjectPolicy: async (projectKey) => await this.readEffectiveFactoryContinuationPolicy(projectKey),
-      readHeadOid: async (cwd) => {
-        try {
-          const out = (await defaultThreadGitRunner(cwd, ["rev-parse", "HEAD"], { timeoutMs: 5_000 })).trim();
-          return /^[0-9a-f]{7,64}$/i.test(out) ? out : undefined;
-        } catch {
-          return undefined;
-        }
-      },
+      // `git status` walks the worktree, so it keeps the runner's default read timeout.
+      readWorktreeHead: async (cwd) => await readFactoryContinuationWorktreeHead(
+        cwd,
+        (args) => defaultThreadGitRunner(cwd, args),
+      ),
       submitThreadReply: async ({ backend, threadId, prompt }) => {
         const result = await getDesktopBackendRegistry().submitThreadReply(
           {
@@ -9878,24 +9950,30 @@ class DesktopAppServerService {
   }
 
   /**
-   * The thread or a local ancestor is settled. Follows this owner's parent
-   * links, as un-settling a working tray does, up to the 32-level budget.
+   * Whether the thread itself is settled. Settlement lives on each thread;
+   * optionally records local ancestors when requested for peer compatibility.
    */
   private async isFiledAway(thread: { backend: AppServerBackendKind; threadId: string },
     ancestors?: DependencyTurnSnapshot["ancestors"]): Promise<boolean> {
     const store = this.getOverlayStore();
-    const seen = new Set<string>();
-    let current: { backend: AppServerBackendKind; threadId: string } | undefined = thread;
-    while (current && seen.size < 32 && !seen.has(buildThreadIdentityKey(current.backend, current.threadId))) {
-      if (seen.size) ancestors?.push(current);
-      seen.add(buildThreadIdentityKey(current.backend, current.threadId));
-      const overlay = await store.getThreadOverlayState(current);
-      if (overlay?.settledAt !== undefined) return true;
-      current = overlay?.parentThreadId && !overlay.parentThreadInstanceId
-        ? { backend: overlay.parentThreadBackend ?? current.backend, threadId: overlay.parentThreadId }
-        : undefined;
+    const overlay = await store.getThreadOverlayState(thread);
+    const settled = overlay?.settledAt !== undefined && overlay.pinnedRank === undefined;
+    if (ancestors && overlay?.parentThreadId && !overlay.parentThreadInstanceId) {
+      const seen = new Set<string>([buildThreadIdentityKey(thread.backend, thread.threadId)]);
+      let current: { backend: AppServerBackendKind; threadId: string } | undefined = {
+        backend: overlay.parentThreadBackend ?? thread.backend,
+        threadId: overlay.parentThreadId,
+      };
+      while (current && seen.size < 32 && !seen.has(buildThreadIdentityKey(current.backend, current.threadId))) {
+        ancestors.push(current);
+        seen.add(buildThreadIdentityKey(current.backend, current.threadId));
+        const parentOverlay = await store.getThreadOverlayState(current);
+        current = parentOverlay?.parentThreadId && !parentOverlay.parentThreadInstanceId
+          ? { backend: parentOverlay.parentThreadBackend ?? current.backend, threadId: parentOverlay.parentThreadId }
+          : undefined;
+      }
     }
-    return false;
+    return settled;
   }
 
   /** Each wake source's own stop, for a thread this instance owns. */
@@ -11121,6 +11199,16 @@ class DesktopAppServerService {
 
   clearTranscriptPullRequestsForSender(senderKey: number): void {
     this.transcriptPrSubscriptions.clearSender(senderKey);
+    this.transcriptForgeReferences.clearSender(senderKey);
+  }
+
+  setTranscriptForgeReferences(
+    request: SetTranscriptForgeReferencesRequest,
+    senderKey: number,
+    publish: (statuses: TranscriptForgeReferenceStatuses) => void,
+  ): TranscriptForgeReferenceStatuses {
+    if (this.prPollingShuttingDown) return { statuses: [] };
+    return this.transcriptForgeReferences.set(senderKey, request, publish);
   }
 
   async probePullRequestPollingAfterReconnect(): Promise<void> {
@@ -11529,7 +11617,12 @@ class DesktopAppServerService {
         getOwnerHostServices().ui.isWindowVisible(),
       // GitLab takes this token when its first request actually starts.
       onPollUnavailable: (targets, failed) => {
-        for (const target of targets) this.prActivity.record({
+        // A transcript link whose number GitHub says is an issue or a stack
+        // is not an unavailable provider; it leaves the poll here.
+        const notPullRequests = failed
+          ? new Set<string>()
+          : this.transcriptPrSubscriptions.applyKnownKinds(targets.map((target) => target.prKey));
+        for (const target of targets) if (!notPullRequests.has(target.prKey)) this.prActivity.record({
           category: "check", source: "background poll", threadKeys: target.threadKeys, prKeys: [target.prKey],
           tone: failed ? "error" : "warning",
           message: failed ? "PR check failed; retry on next poll" : "No fresh status returned; provider may be unavailable or cooling down",
@@ -11654,6 +11747,15 @@ class DesktopAppServerService {
     }
 
     const now = Date.now();
+    const registry = getDesktopBackendRegistry();
+    for (const threadKey of [...this.prRefreshContextByThreadKey.keys()]) {
+      const identity = parseThreadIdentityKey(threadKey);
+      if (!identity) continue;
+      const info = registry.getThreadInfo(identity);
+      if (info?.archived) {
+        this.evictThreadPullRequestRefreshTarget(threadKey);
+      }
+    }
     const threadKeys = [...this.prRefreshContextByThreadKey.keys()];
     this.prunePrDiscoveryState(threadKeys);
 
@@ -14684,6 +14786,9 @@ class DesktopAppServerService {
     this.unsubscribeResourceCheckouts = undefined;
     this.threadDependencyCiRunPoller?.dispose();
     this.threadDependencyCiRunPoller = undefined;
+    this.threadDependencyCoordinator?.dispose();
+    this.threadDependencyCoordinator = undefined;
+    this.onDependencyAgentWaitRegistered = undefined;
     this.threadDependencyMergeBuildPoller?.dispose();
     this.threadDependencyMergeBuildPoller = undefined;
     this.mergeBuildReadCache.clear();
@@ -14703,6 +14808,7 @@ class DesktopAppServerService {
     this.githubSamlBlockedRepositories.clear();
     this.prPollingFocus.clear();
     this.transcriptPrSubscriptions.clear();
+    this.transcriptForgeReferences.clear();
     this.prPollBackendByKey.clear();
     this.prStatusTransitionListeners.clear();
     this.factoryContinuationCoordinator = undefined;
@@ -15144,11 +15250,21 @@ class DesktopAppServerService {
     return this.prStatusWatchCoordinator;
   }
 
+  setThreadDependencyWaitRegisteredHook(
+    listener: ((target: { backend: AppServerBackendKind; threadId: string }) => void) | undefined,
+  ): void {
+    this.onDependencyAgentWaitRegistered = listener;
+  }
+
   private getThreadDependencyCoordinator(): ThreadDependencyCoordinator {
     if (!this.threadDependencyCoordinator) {
       const store = createThreadDependencyStorage();
       this.threadDependencyCoordinator = new ThreadDependencyCoordinator({
         store,
+        coalesceWindowMs: DEFAULT_DEPENDENCY_COALESCE_WINDOW_MS,
+        onAgentWaitRegistered: (target) => {
+          this.onDependencyAgentWaitRegistered?.(target);
+        },
         hasDeliveryReceipt: (dependency) => store.hasDeliveryReceipt(dependency),
         operatorTodos: {
           prepare: (dependency) => readThreadTodoPlacement(getDesktopBackendRegistry(), dependency),
@@ -15265,6 +15381,21 @@ class DesktopAppServerService {
     return text ? [{ type: "text", text }] : entry.input;
   }
 
+  async withdrawEndedResourceCheckoutContinuations(
+    target: { backend: AppServerBackendKind; threadId: string },
+    resourceId: string,
+  ): Promise<void> {
+    await this.getThreadDependencyCoordinator().withdrawEndedResourceCheckouts(target, resourceId);
+  }
+
+  hasResourceCheckoutContinuation(
+    target: { backend: AppServerBackendKind; threadId: string },
+    resourceId: string,
+    requestKey: string,
+  ): boolean {
+    return this.getThreadDependencyCoordinator().hasResourceCheckoutContinuation(target, resourceId, requestKey);
+  }
+
   async registerResourceCheckoutContinuation(
     context: { backend: AppServerBackendKind; threadId: string; turnId?: string },
     resourceId: string,
@@ -15292,7 +15423,9 @@ class DesktopAppServerService {
     if (!this.ownerNavigationActive) return;
     const coordinator = this.getThreadDependencyCoordinator();
     this.resourceCheckoutPoller ??= new LocalFilePoller({
-      intervalMs: 500,
+      // Every checkout revision checks at once (below); this interval only
+      // bounds a missed one. Each check reads one status per pending wait.
+      intervalMs: 5_000,
       hasPending: () => coordinator.hasPendingResourceCheckouts(),
       check: () => coordinator.checkResourceCheckouts(),
       onError: (error) => appServerLog.warn("Resource checkout check failed", { error: String(error) }),
@@ -15536,6 +15669,9 @@ class DesktopAppServerService {
     const registry = getDesktopBackendRegistry();
     const project = this.resolveThreadForgeProject(request);
     if (request.canAdmit && (!this.backgroundPrPollingEnabled || !projectAllowsPrWatches(this.threadForgeAutomation(request)))) {
+      // Let canAdmit record per-claim PR dispatch blocks so mixed coalesced batches
+      // isolate only the blocked CI wait(s) instead of latching busyConsumers.
+      await request.canAdmit();
       return { status: "busy" };
     }
     // A lock already holds every source, so it wins: the dependency waits
@@ -15835,7 +15971,7 @@ class DesktopAppServerService {
     if (Object.keys(request).some((key) => ![
       "action", "backend", "threadId", "conditions", "mode", "onFailure", "continuation", "deliver", "handoff",
       "steps", "holdMerge", "dependencyId", "dependencyIds", "conditionIndex", "note", "pullRequest", "federationTarget", "repeat",
-      "wakeOn", "includeActivity", "brief",
+      "wakeOn", "coalesceWindowMs", "includeActivity", "brief",
     ].includes(key))) throw new Error("Unknown dependency request field.");
     // Reviewed cleanup is the operator's: an agent dismisses one claim it was told about.
     if (request.dependencyIds !== undefined && actor.startsWith("agent:")) {
@@ -16184,15 +16320,21 @@ class DesktopAppServerService {
       if (notification.params.status === "terminal" && notification.params.moreMembers) return;
       const coordinator = this.getThreadDependencyCoordinator();
       const { status, threadId, turnId } = notification.params;
-      const dependencyId = (notification.params.messageOrigin as import("@pwragent/shared/contracts/normalized-app-server").AppServerThreadMessageOrigin | undefined)?.dependencyId;
+      const dependencyIds = extractDeliveryDependencyIds(
+        notification.params.messageOrigin as import("@pwragent/shared/contracts/normalized-app-server").AppServerThreadMessageOrigin | undefined,
+      );
       // A continuation that waited in the queue is delivered by its own event.
-      if (dependencyId && status === "cancelled" && notification.params.recheck) {
-        // The queue never sent this member. Only its wait needs another look.
-        task = coordinator.handleDeliveryProgress({ backend: event.backend, threadId, dependencyId, status: "recheck" });
+      if (dependencyIds.length && status === "cancelled" && notification.params.recheck) {
+        // The queue never sent these members. Re-evaluate them together so unheld siblings re-coalesce.
+        task = coordinator.handleDeliveryRecheck({ backend: event.backend, threadId }, dependencyIds);
       } else {
-        const progress = dependencyId && (status === "started" || status === "cancelled")
-          ? coordinator.handleDeliveryProgress({ backend: event.backend, threadId, dependencyId, status,
-            ...(typeof turnId === "string" ? { turnId } : {}) })
+        const progress = dependencyIds.length && (status === "started" || status === "cancelled")
+          ? Promise.all(dependencyIds.map((dependencyId) =>
+              coordinator.handleDeliveryProgress({
+                backend: event.backend, threadId, dependencyId, status,
+                ...(typeof turnId === "string" ? { turnId } : {}),
+              }),
+            )).then(() => undefined)
           : Promise.resolve();
         task = status === "started" ? progress
           : progress.then(async () => await coordinator.handleThreadEvent({ backend: event.backend, threadId }, undefined, true));

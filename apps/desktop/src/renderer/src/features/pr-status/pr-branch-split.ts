@@ -31,8 +31,14 @@ export type PrBranch = { full: string; head: string; tail: string };
  * Clusters also bound the tail's WIDTH, which the fixed `flex: 0 0 auto` tail
  * depends on: an arbitrarily long ZWJ sequence is still one glyph, so 12
  * clusters can never exceed roughly 12em.
+ *
+ * `tailChars` lowers that bound for a row that shares its width with more
+ * fixed text, such as the project card's ahead count.
  */
-export function splitPrBranch(headRefName: string | undefined): PrBranch | undefined {
+export function splitPrBranch(
+  headRefName: string | undefined,
+  tailChars: number = BRANCH_TAIL_CHARS,
+): PrBranch | undefined {
   const branch = headRefName?.trim();
   if (!branch) {
     return undefined;
@@ -40,7 +46,7 @@ export function splitPrBranch(headRefName: string | undefined): PrBranch | undef
   const clusters = splitGraphemes(branch);
   // The tail never truncates, so never hand it more than half the name — on a
   // short branch a fixed 12 would swallow the whole string.
-  const tailLength = Math.min(BRANCH_TAIL_CHARS, Math.floor(clusters.length / 2));
+  const tailLength = Math.min(tailChars, Math.floor(clusters.length / 2));
   if (tailLength <= 0) {
     return { full: branch, head: branch, tail: "" };
   }
