@@ -467,6 +467,45 @@ it("decouples >=10 KiB helper routing from providerCapBytes across Codex, Claude
   } finally {
     fetchSpy.mockRestore();
   }
+
+  // Transient gate failure (503 / timeout) on >=10 KiB output must fall through to the
+  // configured helper instead of degrading into a raw head/tail digest.
+  const fFail = fixture("jev", true);
+  const codexFallback = {
+    generateStructuredObject: vi.fn<NonNullable<BackendClient["generateStructuredObject"]>>(
+      async () => ({
+        status: "ok",
+        model: "gpt-6-luna",
+        object: { disposition: "summarize", summary: "Recovered helper summary after gate 503." },
+        tokenUsage: { inputTokens: 2_000, outputTokens: 60, totalTokens: 2_060 },
+      }),
+    ),
+  };
+  const fallbackSettings = {
+    ...fFail.settings,
+    resolveTokenMiserSummarizer: () => "helper" as const,
+    resolveDecisionModelSettings: () => ({
+      model: "jev" as const,
+      local: { model: "clef-test", endpoint: "http://localhost:8040" },
+      jev: { model: "jev-1.14.0" },
+    }),
+  };
+  const fallbackHelper = boundedCommandHelper(fallbackSettings, codexFallback, undefined, { ...fFail.route, origin: "codex" })!;
+  const failFetch = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+    Response.json({ error: { code: "overloaded" } }, { status: 503 }),
+  );
+  try {
+    const recovered = await fallbackHelper.evaluateAutomatic!(
+      { ...evidence, command: "cargo test", bytes: 18_000, providerCapBytes: 40_000, helperInput: "x".repeat(18_000) },
+      new AbortController().signal,
+    );
+    expect(codexFallback.generateStructuredObject).toHaveBeenCalledTimes(1);
+    expect(recovered?.action).toBe("summarize");
+    expect(recovered?.helperRouteReason).toBe("size_threshold");
+    expect(recovered?.summary).toContain("Recovered helper summary");
+  } finally {
+    failFetch.mockRestore();
+  }
 });
 
 it("gives automatic helper summarization at least a 30s budget and emits at most one warning per outcome", async () => {

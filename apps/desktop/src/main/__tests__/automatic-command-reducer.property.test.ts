@@ -135,6 +135,7 @@ describe("automatic command Token Miser properties", () => {
     const backendArb = fc.constantFrom<AutomaticCommandBackend>("codex", "claude", "acp:antigravity");
     const envPreambleArb = fc.constantFrom(
       "export RUSTC_WRAPPER=sccache CARGO_BUILD_JOBS=4",
+      "export RUSTC_WRAPPER=sccache \\\n  CARGO_BUILD_JOBS=4",
       "export RUSTC_WRAPPER=sccache CARGO_BUILD_JOBS=4 PATH=\"$HOME/.cargo/bin:$PATH\"",
       "export FOO='bar baz' QUX=1",
       "RUSTC_WRAPPER=sccache CARGO_BUILD_JOBS=4",
@@ -146,13 +147,17 @@ describe("automatic command Token Miser properties", () => {
       "cat src/app.ts",
       "cat -n src/app.ts",
       "head -n 80 src/app.ts",
+      "head -n80 src/app.ts",
       "tail -n 80 src/app.ts",
+      "tail -n+20 src/app.ts",
       "nl -ba src/main.rs",
       "nl -ba src/main.rs | sed -n '1,200p'",
       "sed -n '1,120p' src/a.rs; sed -n '1,120p' src/b.rs",
     );
     const inspectionTailArb = fc.constantFrom(
       "sed -n '1,200p' src/main.rs; rg -n foo src/",
+      "rg -n foo src/ || true",
+      "grep -n bar src/app.ts || :",
       "git diff HEAD~1",
       "rg -n \"tokenMiser\" apps/desktop/src/",
       "git status && git log -n 5 --oneline",
@@ -186,6 +191,12 @@ describe("automatic command Token Miser properties", () => {
       "export X=$(cat huge.log); sed -n '1,20p' src/app.ts",
       "export X=`date`; cat src/app.ts",
       "export -p; cat src/app.ts",
+      "sed -n \"$(noisy_cmd)\" src/app.ts",
+      "sed -n \"`noisy_cmd`\" src/app.ts",
+      "cd \"$(noisy_cmd)\" && cat src/app.ts",
+      "cd `noisy_cmd` && sed -n '1,20p' src/app.ts",
+      "true",
+      ":",
     ]) {
       expect(classifyAutomaticCommandEligibility({
         backend: "codex",
@@ -194,6 +205,17 @@ describe("automatic command Token Miser properties", () => {
       })).toEqual({ eligible: true, shellMode: "subshell" });
       expect(isInspectionCommand(nonRead)).toBe(false);
     }
+
+    // Scaling guard: repeated `nl` flags with a non-matching tail must stay strictly linear
+    // (pre-fix overlapping `nl` flag alternations triggered O(2^k) catastrophic backtracking).
+    const adversarialNl = `nl${" -a 1".repeat(26)} $x`;
+    const t0 = performance.now();
+    expect(classifyAutomaticCommandEligibility({
+      backend: "codex",
+      command: adversarialNl,
+      platform: "darwin",
+    })).toEqual({ eligible: true, shellMode: "subshell" });
+    expect(performance.now() - t0).toBeLessThan(50);
   });
 
   it("caps digests at each provider's model-visible cap, preserves failure details, and guarantees strict net savings", () => {

@@ -1872,10 +1872,16 @@ export class TokenMiserStore {
   }
 }
 
+function isValidHelperBackend(value: unknown): value is AppServerBackendKind {
+  return value === "codex"
+    || value === "claude"
+    || (typeof value === "string" && /^acp:[a-z0-9-]+$/u.test(value));
+}
+
 function safeHelperUsage(value: TokenMiserHelperUsage): TokenMiserHelperUsage {
   return {
     ...(value.accountKey ? { accountKey: value.accountKey } : {}),
-    ...(typeof value.helperBackend === "string" && value.helperBackend.trim()
+    ...(isValidHelperBackend(value.helperBackend)
       ? { helperBackend: value.helperBackend }
       : {}),
     helperThreadId: value.helperThreadId,

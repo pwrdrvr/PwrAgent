@@ -394,62 +394,74 @@ export function boundedCommandHelper(settings: Settings, codex: HelperClient,
         signal,
         { questions: automaticQuestions, promptCacheKey: "pwragent-token-miser-auto-gate-v2" },
       ));
-      if (!scores || lifetime.aborted || !stillApproved()) {
-        tokenMiserLog.warn("Token Miser decision gate did not produce scores; falling back to digest", {
-          gate: gate.label, backend: route.origin, threadId: route.threadId,
-          bytes, elapsedMs: Date.now() - gateStartedAt, aborted: lifetime.aborted,
-        });
+      if (lifetime.aborted || !stillApproved()) {
         return;
       }
-      if (scores.miss >= 0.7) {
-        tokenMiserLog.info("Token Miser gate flagged miss", {
-          gate: gate.label, backend: route.origin, threadId: route.threadId, bytes, ...scores,
-        });
-        return {
-          action: "digest",
-          scores,
-          note: `This tool invocation may have missed its mark (miss=${scores.miss.toFixed(2)}, summary=${scores.summary.toFixed(2)}, noise=${scores.noise.toFixed(2)}). Inspect the exact output using the handle or re-issue a corrected command.`,
-        };
-      }
-      const needsExactText = scores.needsExactText;
-      const shouldPassThrough = !exceedsProviderCap && (
-        (needsExactText !== undefined && needsExactText >= 0.6 && scores.noise < 0.7)
-        || (scores.noise < 0.5 && scores.summary < 0.7 && (needsExactText === undefined || needsExactText >= 0.3))
-      );
-      if (shouldPassThrough) {
-        tokenMiserLog.info("Token Miser gate chose pass_through", {
-          gate: gate.label, backend: route.origin, threadId: route.threadId, bytes, ...scores,
-        });
-        return {
-          action: "pass_through",
-          summary: `Passed through after decision check (noise=${scores.noise.toFixed(2)}, summary=${scores.summary.toFixed(2)}${needsExactText !== undefined ? `, needsExactText=${needsExactText.toFixed(2)}` : ""}).`,
-          scores,
-        };
-      }
-      const shouldRouteToHelper = exceedsProviderCap
-        || meetsHelperRoutingThreshold
-        || scores.summary >= 0.55;
-      if (!shouldRouteToHelper) {
-        tokenMiserLog.info("Token Miser gate chose deterministic digest (below helper routing threshold)", {
-          gate: gate.label, backend: route.origin, threadId: route.threadId, bytes, ...scores,
-        });
-        return { action: "digest", scores };
-      }
-      helperRouteReason = exceedsProviderCap
-        ? "over_cap"
-        : meetsHelperRoutingThreshold
-          ? "size_threshold"
-          : "gate_summary";
-      if ((exceedsProviderCap || meetsHelperRoutingThreshold) && scores.summary < 0.55 && target?.client.generateStructuredObject) {
-        tokenMiserLog.info(
-          exceedsProviderCap
-            ? "Token Miser routing over-cap output to helper summarizer"
-            : "Token Miser routing >=10 KiB output to helper summarizer",
-          {
+      if (!scores) {
+        if ((exceedsProviderCap || meetsHelperRoutingThreshold) && target?.client.generateStructuredObject) {
+          helperRouteReason = exceedsProviderCap ? "over_cap" : "size_threshold";
+          tokenMiserLog.warn("Token Miser decision gate did not produce scores; falling through to helper summarizer", {
             gate: gate.label, backend: route.origin, threadId: route.threadId,
-            bytes, providerCapBytes, helperRouteReason, ...scores,
-          },
+            bytes, providerCapBytes, helperRouteReason, elapsedMs: Date.now() - gateStartedAt,
+          });
+        } else {
+          tokenMiserLog.warn("Token Miser decision gate did not produce scores; falling back to digest", {
+            gate: gate.label, backend: route.origin, threadId: route.threadId,
+            bytes, elapsedMs: Date.now() - gateStartedAt, aborted: lifetime.aborted,
+          });
+          return;
+        }
+      } else {
+        if (scores.miss >= 0.7) {
+          tokenMiserLog.info("Token Miser gate flagged miss", {
+            gate: gate.label, backend: route.origin, threadId: route.threadId, bytes, ...scores,
+          });
+          return {
+            action: "digest",
+            scores,
+            note: `This tool invocation may have missed its mark (miss=${scores.miss.toFixed(2)}, summary=${scores.summary.toFixed(2)}, noise=${scores.noise.toFixed(2)}). Inspect the exact output using the handle or re-issue a corrected command.`,
+          };
+        }
+        const needsExactText = scores.needsExactText;
+        const shouldPassThrough = !exceedsProviderCap && (
+          (needsExactText !== undefined && needsExactText >= 0.6 && scores.noise < 0.7)
+          || (scores.noise < 0.5 && scores.summary < 0.7 && (needsExactText === undefined || needsExactText >= 0.3))
         );
+        if (shouldPassThrough) {
+          tokenMiserLog.info("Token Miser gate chose pass_through", {
+            gate: gate.label, backend: route.origin, threadId: route.threadId, bytes, ...scores,
+          });
+          return {
+            action: "pass_through",
+            summary: `Passed through after decision check (noise=${scores.noise.toFixed(2)}, summary=${scores.summary.toFixed(2)}${needsExactText !== undefined ? `, needsExactText=${needsExactText.toFixed(2)}` : ""}).`,
+            scores,
+          };
+        }
+        const shouldRouteToHelper = exceedsProviderCap
+          || meetsHelperRoutingThreshold
+          || scores.summary >= 0.55;
+        if (!shouldRouteToHelper) {
+          tokenMiserLog.info("Token Miser gate chose deterministic digest (below helper routing threshold)", {
+            gate: gate.label, backend: route.origin, threadId: route.threadId, bytes, ...scores,
+          });
+          return { action: "digest", scores };
+        }
+        helperRouteReason = exceedsProviderCap
+          ? "over_cap"
+          : meetsHelperRoutingThreshold
+            ? "size_threshold"
+            : "gate_summary";
+        if ((exceedsProviderCap || meetsHelperRoutingThreshold) && scores.summary < 0.55 && target?.client.generateStructuredObject) {
+          tokenMiserLog.info(
+            exceedsProviderCap
+              ? "Token Miser routing over-cap output to helper summarizer"
+              : "Token Miser routing >=10 KiB output to helper summarizer",
+            {
+              gate: gate.label, backend: route.origin, threadId: route.threadId,
+              bytes, providerCapBytes, helperRouteReason, ...scores,
+            },
+          );
+        }
       }
     } else {
       helperRouteReason = exceedsProviderCap ? "over_cap" : "ungated";

@@ -63,11 +63,12 @@ const MAX_STORED_ORIGINAL_BYTES = Math.floor(TOKEN_MISER_OUTPUT_ENTRY_BYTES / 4)
 const ANSI_ESCAPE_PATTERN = /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\))/gu;
 const INSTRUCTION_FILE_PATTERN = /(?:^|[/\\\s"'`])(?:(?:AGENTS|CLAUDE|SKILL|UI-THEME|pr-style|pull_request_template|[^/\\\s"'`]*style-guide)\.md|action\.ya?ml|(?:\.github[/\\]+(?:PULL_REQUEST_TEMPLATE|ISSUE_TEMPLATE|workflows)|(?:\.github[/\\]+)?workflow-templates)[/\\]+[^\s"'`;&|]+\.(?:md|ya?ml))(?=$|[\s"'`\\;,)}\]])/i;
 const PROTECTED_READ_PATTERN = /\b(?:cat|head|tail|sed|nl|bat|less|more)\b[^;\n|&]*/gi;
-const LITERAL_FILE_READ_PATTERN = /^(?:cat(?:\s+-[nb]+)?|(?:head|tail)(?:\s+(?:-[nc]\s+\d+|-\d+))?|sed\s+-n\s+(?:'[^']+'|"[^"]+"|\d+(?:,\d+)?p)|nl(?:\s+-(?:[a-z]+(?:\s+\d+)?|[a-z]+\s+[a-z0-9_]+))*|bat(?:\s+--[a-z-]+(?:=\S+)?)*)\s+(?:--\s+)?(?:"[^"\\$`]+"|'[^']+'|[^\s"'\\$`;&|<>*?{}[\]()]+)\s*$/;
-const LITERAL_FILE_READ_SLICER_PATTERN = /^(?:(?:head|tail)(?:\s+(?:-[nc]\s+\d+|-\d+))?|sed\s+-n\s+(?:'[^']+'|"[^"]+"|\d+(?:,\d+)?p)|nl(?:\s+-(?:[a-z]+(?:\s+\d+)?|[a-z]+\s+[a-z0-9_]+))*)\s*$/;
+const LITERAL_FILE_READ_PATTERN = /^(?:cat(?:\s+-[nb]+)?|(?:head|tail)(?:\s+(?:-[nc]\s*[+]?\d+|-\d+))?|sed\s+-n\s+(?:'[^']+'|"[^"\\$`]+"|\d+(?:,\d+)?p)|nl(?:\s+-[a-z]+(?:\s+[a-z0-9_]+)?)*|bat(?:\s+--[a-z-]+(?:=\S+)?)*)\s+(?:--\s+)?(?:"[^"\\$`]+"|'[^']+'|[^\s"'\\$`;&|<>*?{}[\]()]+)\s*$/;
+const LITERAL_FILE_READ_SLICER_PATTERN = /^(?:(?:head|tail)(?:\s+(?:-[nc]\s*[+]?\d+|-\d+))?|sed\s+-n\s+(?:'[^']+'|"[^"\\$`]+"|\d+(?:,\d+)?p)|nl(?:\s+-[a-z]+(?:\s+[a-z0-9_]+)?)*)\s*$/;
 const INSPECTION_SEGMENT_PATTERN = /^(?:git\s+(?:(?:-[Cc]|--git-dir|--work-tree)(?:\s+\S+|=\S+)\s+)*(?:diff|show|status|log|branch|blame|ls-files|rev-parse|shortlog)\b|(?:rg|grep|egrep|fgrep|ag|ack|fd|find|ls|tree|sed|awk|nl|wc|stat|file|which|type|cat|head|tail|bat)\b)/;
 const GIT_DIFF_SEGMENT_PATTERN = /^git\s+(?:(?:-[Cc]|--git-dir|--work-tree)(?:\s+\S+|=\S+)\s+)*diff\b/;
 const SIMPLE_CD_SEGMENT_PATTERN = /^cd(?:\s+(?:'[^']*'|"[^"]*"|[^\s;&|]+))?\s*$/;
+const SIMPLE_NOOP_FALLBACK_SEGMENT_PATTERN = /^(?:true|:)\s*$/;
 const ZERO_TESTS_PATTERN = /\b(?:0\s+(?:tests?|passed|specs?)\b|no tests? (?:found|matched|ran|run))/i;
 const INTERACTIVE_COMMAND_PATTERN = /^(?:sudo\s+)?(?:vim|nvim|vi|nano|emacs|less|more|top|htop|man|ssh|tmux|screen|irb|pry|sqlite3)\b/i;
 const SHELL_STATE_ONLY_PATTERN = /^(?:cd|export|unset|alias|unalias|source|\.)(?:\s|$)/;
@@ -185,7 +186,7 @@ export function isLiteralFileReadCommand(command: string): boolean {
       continue;
     }
     const withoutEnv = stripLeadingInlineEnvAssignments(segment);
-    if (!withoutEnv || SIMPLE_CD_SEGMENT_PATTERN.test(withoutEnv)) {
+    if (!withoutEnv || isSimpleCdSegment(withoutEnv)) {
       continue;
     }
     const pipeSegments = splitUnquotedPipeSegments(withoutEnv);
@@ -213,8 +214,11 @@ export function isInspectionCommand(command: string): boolean {
       continue;
     }
     const withoutEnv = stripLeadingInlineEnvAssignments(segment);
-    if (!withoutEnv || SIMPLE_CD_SEGMENT_PATTERN.test(withoutEnv)) {
+    if (!withoutEnv || isSimpleCdSegment(withoutEnv) || SIMPLE_NOOP_FALLBACK_SEGMENT_PATTERN.test(withoutEnv)) {
       continue;
+    }
+    if (hasCommandSubstitution(withoutEnv)) {
+      return false;
     }
     const pipelineHead = firstUnquotedPipeSegment(withoutEnv).trim();
     if (!INSPECTION_SEGMENT_PATTERN.test(pipelineHead)) {
@@ -944,6 +948,7 @@ export class AutomaticCommandTokenMiser {
       let digest = baseDigest;
       let helperUsage: TokenMiserHelperUsage | undefined;
       let summarySource: TokenMiserSummarySource = "deterministic_digest";
+      let summaryCharacters = utf8ByteLength(baseDigest.summary);
       let gateScores: TokenMiserGateScores | undefined;
       let helperRouteReason: TokenMiserHelperRouteReason | undefined;
       const helper = this.options.resolveHelper?.({
@@ -1063,6 +1068,9 @@ export class AutomaticCommandTokenMiser {
             digest = enrichedDigest;
             if (decision?.action === "summarize" && decision.summary?.trim()) {
               summarySource = "helper_summary";
+              summaryCharacters = utf8ByteLength(decision.summary.trim());
+            } else {
+              summaryCharacters = utf8ByteLength(enrichedDigest.summary);
             }
           }
         }
@@ -1098,6 +1106,7 @@ export class AutomaticCommandTokenMiser {
           usefulDetails: digest.usefulDetails,
         },
         summarySource,
+        summaryCharacters,
         ...(helperRouteReason ? { helperRouteReason } : {}),
         ...(gateScores ? { gateScores } : {}),
         disposition: "summarized",
@@ -1295,6 +1304,7 @@ export class AutomaticCommandTokenMiser {
       let digest = baseDigest;
       let helperUsage: TokenMiserHelperUsage | undefined;
       let summarySource: TokenMiserSummarySource = "deterministic_digest";
+      let summaryCharacters = utf8ByteLength(baseDigest.summary);
       let gateScores: TokenMiserGateScores | undefined;
       let helperRouteReason: TokenMiserHelperRouteReason | undefined;
       const helper = this.options.resolveHelper?.({
@@ -1400,6 +1410,9 @@ export class AutomaticCommandTokenMiser {
             digest = enrichedDigest;
             if (decision?.action === "summarize" && decision.summary?.trim()) {
               summarySource = "helper_summary";
+              summaryCharacters = utf8ByteLength(decision.summary.trim());
+            } else {
+              summaryCharacters = utf8ByteLength(enrichedDigest.summary);
             }
           }
         }
@@ -1431,6 +1444,7 @@ export class AutomaticCommandTokenMiser {
             usefulDetails: digest.usefulDetails,
           },
           summarySource,
+          summaryCharacters,
           ...(helperRouteReason ? { helperRouteReason } : {}),
           ...(gateScores ? { gateScores } : {}),
           disposition: "summarized",
@@ -1658,6 +1672,66 @@ function isAsciiWhitespace(ch: string): boolean {
   return ch === " " || ch === "\t" || ch === "\r" || ch === "\n";
 }
 
+function skipWhitespaceOrLineContinuation(text: string, pos: number): number {
+  const len = text.length;
+  while (pos < len) {
+    if (isAsciiWhitespace(text[pos]!)) {
+      pos++;
+      continue;
+    }
+    if (text[pos] === "\\" && text[pos + 1] === "\n") {
+      pos += 2;
+      continue;
+    }
+    if (text[pos] === "\\" && text[pos + 1] === "\r" && text[pos + 2] === "\n") {
+      pos += 3;
+      continue;
+    }
+    break;
+  }
+  return pos;
+}
+
+function hasCommandSubstitution(segment: string): boolean {
+  let quote: "'" | '"' | undefined;
+  let escaped = false;
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i]!;
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (quote === "'") {
+      if (ch === "'") quote = undefined;
+      continue;
+    }
+    if (ch === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') {
+        quote = undefined;
+      } else if (ch === "`" || (ch === "$" && segment[i + 1] === "(")) {
+        return true;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === "`" || (ch === "$" && segment[i + 1] === "(")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isSimpleCdSegment(segment: string): boolean {
+  return SIMPLE_CD_SEGMENT_PATTERN.test(segment) && !hasCommandSubstitution(segment);
+}
+
 function isIdentStart(ch: string): boolean {
   const code = ch.charCodeAt(0);
   return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95;
@@ -1750,12 +1824,16 @@ function isSimpleEnvSetupSegment(segment: string): boolean {
   if (!trimmed) return false;
   let pos = 0;
   let allowBareName = false;
-  if (trimmed.startsWith("export") && trimmed.length > 6 && isAsciiWhitespace(trimmed[6]!)) {
-    pos = 6;
+  if (
+    trimmed.startsWith("export")
+    && trimmed.length > 6
+    && (
+      isAsciiWhitespace(trimmed[6]!)
+      || (trimmed[6] === "\\" && (trimmed[7] === "\n" || (trimmed[7] === "\r" && trimmed[8] === "\n")))
+    )
+  ) {
+    pos = skipWhitespaceOrLineContinuation(trimmed, 6);
     allowBareName = true;
-    while (pos < trimmed.length && isAsciiWhitespace(trimmed[pos]!)) {
-      pos++;
-    }
   }
   if (pos >= trimmed.length) {
     return false;
@@ -1767,10 +1845,7 @@ function isSimpleEnvSetupSegment(segment: string): boolean {
       return false;
     }
     tokenCount++;
-    pos = end;
-    while (pos < trimmed.length && isAsciiWhitespace(trimmed[pos]!)) {
-      pos++;
-    }
+    pos = skipWhitespaceOrLineContinuation(trimmed, end);
   }
   return tokenCount > 0;
 }
@@ -1786,13 +1861,11 @@ function stripLeadingInlineEnvAssignments(segment: string): string {
     if (end >= trimmed.length) {
       return "";
     }
-    if (!isAsciiWhitespace(trimmed[end]!)) {
+    const next = skipWhitespaceOrLineContinuation(trimmed, end);
+    if (next === end) {
       break;
     }
-    pos = end;
-    while (pos < trimmed.length && isAsciiWhitespace(trimmed[pos]!)) {
-      pos++;
-    }
+    pos = next;
   }
   return trimmed.slice(pos).trim();
 }
@@ -1849,7 +1922,7 @@ function isGitDiffCommand(command: string): boolean {
       continue;
     }
     const withoutEnv = stripLeadingInlineEnvAssignments(segment);
-    if (!withoutEnv || SIMPLE_CD_SEGMENT_PATTERN.test(withoutEnv)) {
+    if (!withoutEnv || isSimpleCdSegment(withoutEnv)) {
       continue;
     }
     if (GIT_DIFF_SEGMENT_PATTERN.test(firstUnquotedPipeSegment(withoutEnv).trim())) {

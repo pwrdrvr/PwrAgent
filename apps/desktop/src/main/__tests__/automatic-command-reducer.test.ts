@@ -1819,7 +1819,7 @@ describe.skipIf(process.platform === "win32")("automatic command Token Miser end
         enrich: async () => undefined,
         evaluateAutomatic: async () => ({
           action: "summarize",
-          summary: "Summary: PRIVATE_SUMMARY_TEXT 2 failures in alpha.test.ts.",
+          summary: `Summary: PRIVATE_SUMMARY_TEXT 2 failures in alpha.test.ts. ${"detail ".repeat(80)}`,
           scores: { miss: 0.04, summary: 0.48, noise: 0.82, needsExactText: 0.12 },
           helperRouteReason: "size_threshold",
           helperUsage: {
@@ -1879,13 +1879,32 @@ describe.skipIf(process.platform === "win32")("automatic command Token Miser end
     // Persistence rule: no raw summary prose stored in SQLite metadata.
     expect(JSON.stringify(meta)).not.toContain("PRIVATE_SUMMARY_TEXT");
     expect(meta!.summary).toEqual({ summary: "Output summarized.", usefulDetails: [] });
-    // Content-free quality & routing telemetry IS persisted for fleet audits.
+    // Content-free quality & routing telemetry IS persisted for fleet audits,
+    // and summaryCharacters reflects the full helper summary (>320 B, unclamped).
     expect(meta!.summarySource).toBe("helper_summary");
-    expect(meta!.summaryCharacters).toBeGreaterThan(20);
+    expect(meta!.summaryCharacters).toBeGreaterThan(500);
     expect(meta!.usefulDetailCount).toBeGreaterThan(0);
     expect(meta!.helperRouteReason).toBe("size_threshold");
     expect(meta!.gateScores).toEqual({ miss: 0.04, summary: 0.48, noise: 0.82, needsExactText: 0.12 });
     expect(meta!.helperUsage?.helperBackend).toBe("codex");
+
+    // safeHelperUsage must reject arbitrary untrusted helperBackend strings.
+    const invalidBackendStaged = await store.store({
+      backend: "codex",
+      threadId: "t-tel",
+      turnId: "turn-1",
+      toolUseId: "call-bad-backend",
+      toolName: "Bash",
+      output: "x",
+      replacementCharacters: 1,
+      summary: { summary: "ok", usefulDetails: [] },
+      helperUsage: {
+        helperBackend: "PRIVATE_BACKEND_LEAK" as never,
+        model: "gpt-6-luna",
+      },
+    });
+    expect(invalidBackendStaged.helperUsage?.helperBackend).toBeUndefined();
+    expect(JSON.stringify(await store.readMetadata(invalidBackendStaged.objectId, "t-tel"))).not.toContain("PRIVATE_BACKEND_LEAK");
 
     // Usage line attribution: keep parent backend for thread cost rollup, but resolve
     // fallback provider from helperBackend rather than parent backend when uncatalogued.
