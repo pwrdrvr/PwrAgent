@@ -319,7 +319,8 @@ its parent waits on the child, deadlocks silently.
   heldBy, heldAt }`, beside `notifiedAt`. Re-evaluation keeps it; turn ends,
   availability and notices never rewrite it.
 - **Never satisfies the wait.** A later hold replaces the earlier one; the
-  same hold again writes nothing. `mark_done`, Settle and archive replace
+  same hold again writes nothing. A rolling re-registration of the same plan
+  keeps the newest hold, as it keeps a notice record. `mark_done`, Settle and archive replace
   the waiting evidence, so the hold ends with it. A finished prerequisite
   or a wait no longer waiting refuses a hold.
 - **Across machines.** A hold on a peer's wait crosses like `mark_done`,
@@ -335,7 +336,9 @@ its parent waits on the child, deadlocks silently.
   thread hosts it because the wait, and so the hold, lives with that thread's
   owner, whichever machine the prerequisite runs on. Each card names one hold
   (`marked-done-hold:<wait>:<condition>:<heldAt>`), so a dismissed card stays
-  dismissed until the prerequisite holds on the operator again. A lifted hold,
+  dismissed until the prerequisite holds on the operator again. A rolling
+  re-registration carries the hold into the replacement wait, whose new id
+  raises the card again. A lifted hold,
   Mark Done, Settle or an ended wait withdraws it. The owner syncs the cards
   from the wait's change notification; agents can neither raise nor edit one,
   and messaging offers its Mark done under `message.reply`.

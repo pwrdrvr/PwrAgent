@@ -47,7 +47,7 @@ export function dependencyHoldCards(dependency: ThreadDependency): DependencyHol
       dependencyId: `${dependencyHoldCardPrefix(dependency.id)}${conditionIndex}:${hold.heldAt}`,
       key: `${dependencyHoldCardPrefix(dependency.id)}${conditionIndex}`,
       title: clip(`${name} is waiting on you`, THREAD_TODO_TITLE_MAX_LENGTH),
-      detail: clip(`${hold.note}\n\nThis thread's wait ends when ${name} is marked done. Do what it asks, or mark it done here.`,
+      detail: clip(`${hold.note}\n\nThis thread is waiting for ${name} to be marked done. Do what it asks, or mark it done here.`,
         THREAD_TODO_DETAIL_MAX_LENGTH),
       action: { type: "mark_dependency_done", dependencyId: dependency.id, conditionIndex },
     }];

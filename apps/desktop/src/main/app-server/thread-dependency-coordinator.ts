@@ -14,6 +14,7 @@ import type {
   ThreadDependencyCiRunObservation,
   ThreadDependencyCondition,
   ThreadDependencyEvidence,
+  ThreadDependencyHold,
   ThreadDependencyLocalFile,
   ThreadDependencyMergeBuildObservation,
   ThreadDependencyPrerequisiteActivity,
@@ -2577,8 +2578,9 @@ const MARKED_DONE_WAITING_REASON = "Waiting to be marked done";
 
 /**
  * The `marked_done` evidence a replacement keeps from the waits it replaces:
- * a Mark Done, or else a recorded notice. Matched as supersession matches
- * conditions, and re-keyed to the replacement's own condition.
+ * a Mark Done, or else a recorded notice and the newest hold. Matched as
+ * supersession matches conditions, and re-keyed to the replacement's own
+ * condition.
  */
 function carriedMarkedDoneEvidence(replaced: readonly ThreadDependency[],
   conditions: readonly ThreadDependencyCondition[]): ThreadDependencyEvidence[] {
@@ -2588,9 +2590,15 @@ function carriedMarkedDoneEvidence(replaced: readonly ThreadDependency[],
   return conditions.flatMap((condition) => {
     if (condition.when !== "marked_done") return [];
     const older = replaced.flatMap((item) => item.evidence.filter((entry) => same(entry.condition, condition)));
-    const kept = older.find((entry) => entry.state === "satisfied")
-      ?? older.find((entry) => entry.notifiedAt !== undefined);
-    return kept ? [{ ...kept, condition }] : [];
+    const satisfied = older.find((entry) => entry.state === "satisfied");
+    if (satisfied) return [{ ...satisfied, condition }];
+    // A hold says what the plan still waits on; a child told only by its
+    // handoff prompt, or a peer's thread, can hold without a notice record.
+    const told = older.find((entry) => entry.notifiedAt !== undefined);
+    const hold = older.reduce<ThreadDependencyHold | undefined>((newest, entry) =>
+      entry.hold && (!newest || entry.hold.heldAt > newest.heldAt) ? entry.hold : newest, undefined);
+    const kept = told ?? (hold ? older.find((entry) => entry.hold === hold) : undefined);
+    return kept ? [{ ...kept, condition, ...hold ? { hold } : {} }] : [];
   });
 }
 

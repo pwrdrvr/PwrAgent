@@ -14021,10 +14021,12 @@ class DesktopAppServerService {
   private async syncDependencyHoldCards(dependency: ThreadDependency): Promise<void> {
     try {
       const desired = dependencyHoldCards(dependency);
-      const placement = desired.length
+      const todos = getThreadTodoService();
+      // Only a card still to raise needs the thread's workspace.
+      const placement = desired.some((card) => !todos.findByDependency(card.dependencyId))
         ? await readThreadTodoPlacement(getDesktopBackendRegistry(), dependency).catch(() => ({}))
         : {};
-      getThreadTodoService().syncDependencyHoldCards({
+      todos.syncDependencyHoldCards({
         backend: dependency.backend, threadId: dependency.threadId,
         dependencyPrefix: dependencyHoldCardPrefix(dependency.id),
         desired: desired.map((card) => ({ ...card, ...placement })),

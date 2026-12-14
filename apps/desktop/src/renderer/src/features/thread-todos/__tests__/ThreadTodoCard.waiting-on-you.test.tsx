@@ -14,7 +14,7 @@ function held(error?: string): ThreadTodo {
     kind: "reminder",
     status: "open",
     title: "Sidebar fix is waiting on you",
-    detail: "Waiting for an operator-started review of c23096db8\n\nThis thread's wait ends when Sidebar fix is marked done.",
+    detail: "Waiting for an operator-started review of c23096db8\n\nThis thread is waiting for Sidebar fix to be marked done.",
     action: { type: "mark_dependency_done", dependencyId: "wait-1", conditionIndex: 0 },
     dependencyId: "marked-done-hold:wait-1:0:1000",
     ...(error ? { error } : {}),
