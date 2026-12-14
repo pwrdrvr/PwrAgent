@@ -720,6 +720,7 @@ import {
   FEDERATION_CLOSE_REVOKED_CODE,
   FederationGatewayWebSocketServer,
   type FederationClientWebSocketClient,
+  type FederationEnvelopeSendCallbacks,
   type FederationGatewayConnection,
 } from "./federation-transport";
 import {
@@ -2060,11 +2061,21 @@ export class DesktopFederationRuntime {
     onStatusChanged: () => this.publishHealthChanged(),
   });
   private readonly serviceViews = new Map<number, { viewId: string; instanceId: string; thread: ServiceThread }>();
-  private readonly serviceWatchAborts = new Map<number, AbortController>();
-  private readonly pendingRemoteServiceLists = new Map<string, {
+  private readonly pendingServiceLists = new Map<string, {
+    key: string;
+    instanceId: string;
+    thread: ServiceThread;
+    abort: AbortController;
     promise: Promise<ThreadService[]>;
-    controller: AbortController;
-    callers: number;
+    waiters: Set<{ windowId: number; viewId: string; cancel: () => void }>;
+  }>();
+  private readonly activeServiceLists = new Set<{
+    key: string;
+    instanceId: string;
+    thread: ServiceThread;
+    abort: AbortController;
+    promise: Promise<ThreadService[]>;
+    waiters: Set<{ windowId: number; viewId: string; cancel: () => void }>;
   }>();
   private releaseWorktreeTerminalOwner?: () => void;
   private filePushReceiver?: FederationFilePushReceiver;
@@ -2662,11 +2673,16 @@ export class DesktopFederationRuntime {
     this.threadHandoffService = undefined;
     this.handoffFileReceipts.clear();
     this.messagingFileReceipts.clear();
-    for (const controller of this.serviceWatchAborts.values()) controller.abort();
-    this.serviceWatchAborts.clear();
-    for (const entry of this.pendingRemoteServiceLists.values()) entry.controller.abort();
-    this.pendingRemoteServiceLists.clear();
     this.serviceViews.clear();
+    for (const entry of [...this.activeServiceLists]) {
+      for (const waiter of [...entry.waiters]) {
+        entry.waiters.delete(waiter);
+        waiter.cancel();
+      }
+      entry.abort.abort(new Error("Federation runtime stopped."));
+    }
+    this.activeServiceLists.clear();
+    this.pendingServiceLists.clear();
     this.serviceForwarder.dispose();
     this.services?.dispose();
     this.services = undefined;
@@ -4280,74 +4296,87 @@ export class DesktopFederationRuntime {
 
   leaveThreadServices(windowId: number, thread?: ServiceThread, instanceId?: string): void {
     this.serviceForwarder.leave(windowId, thread, instanceId);
-    if (!thread) {
-      this.serviceWatchAborts.get(windowId)?.abort();
-      this.serviceWatchAborts.delete(windowId);
-      this.serviceViews.delete(windowId);
+    if (!thread) this.serviceViews.delete(windowId);
+    for (const entry of [...this.activeServiceLists]) {
+      if (instanceId && entry.instanceId !== instanceId) continue;
+      if (thread && (entry.thread.backend !== thread.backend || entry.thread.threadId !== thread.threadId)) continue;
+      for (const waiter of [...entry.waiters]) {
+        if (waiter.windowId !== windowId) continue;
+        entry.waiters.delete(waiter);
+        waiter.cancel();
+      }
+      if (entry.waiters.size === 0) {
+        this.activeServiceLists.delete(entry);
+        if (this.pendingServiceLists.get(entry.key) === entry) {
+          this.pendingServiceLists.delete(entry.key);
+        }
+        entry.abort.abort(new Error("Service viewer closed or changed thread."));
+      }
     }
   }
 
-  private listRemoteThreadServicesCoalesced(
+  private listRemoteThreadServices(
     rpc: FederationRpcEndpoint,
     instanceId: string,
     thread: ServiceThread,
-    signal?: AbortSignal,
+    windowId: number,
+    viewId: string,
   ): Promise<ThreadService[]> {
-    const key = `${instanceId}\0${thread.backend}\0${thread.threadId}`;
-    let pending = this.pendingRemoteServiceLists.get(key);
-    if (!pending) {
-      const controller = new AbortController();
-      const promise = rpc
-        .request<ThreadService[]>({
-          method: FEDERATION_SERVICE_METHODS.list,
-          params: thread,
-          timeoutMs: 5000,
-          signal: controller.signal,
-        })
-        .finally(() => {
-          if (this.pendingRemoteServiceLists.get(key)?.promise === promise) {
-            this.pendingRemoteServiceLists.delete(key);
-          }
-        });
-      pending = { promise, controller, callers: 0 };
-      this.pendingRemoteServiceLists.set(key, pending);
-    }
-    const active = pending;
-    active.callers += 1;
-    let released = false;
-    const releaseCaller = (): void => {
-      if (released) return;
-      released = true;
-      active.callers -= 1;
-      if (active.callers <= 0) {
-        if (this.pendingRemoteServiceLists.get(key) === active) {
-          this.pendingRemoteServiceLists.delete(key);
-        }
-        active.controller.abort();
-      }
-    };
-    if (!signal) {
-      return active.promise.finally(releaseCaller);
-    }
-    return new Promise<ThreadService[]>((resolve, reject) => {
-      const onAbort = (): void => {
-        releaseCaller();
-        reject(new Error("Service viewer closed or changed thread."));
+    const key = JSON.stringify([instanceId, thread.backend, thread.threadId]);
+    let entry = this.pendingServiceLists.get(key);
+    if (!entry) {
+      const abort = new AbortController();
+      const created = {
+        key,
+        instanceId,
+        thread,
+        abort,
+        promise: undefined as unknown as Promise<ThreadService[]>,
+        waiters: new Set<{ windowId: number; viewId: string; cancel: () => void }>(),
       };
-      if (signal.aborted) {
-        onAbort();
-        return;
-      }
-      signal.addEventListener("abort", onAbort, { once: true });
-      active.promise.then(
-        (result) => {
-          signal.removeEventListener("abort", onAbort);
-          releaseCaller();
-          resolve(result);
+      const promise = rpc.request<ThreadService[]>({
+        method: FEDERATION_SERVICE_METHODS.list,
+        params: thread,
+        timeoutMs: null,
+        signal: abort.signal,
+        singleFlightKey: `services.v1.list:${thread.backend}:${thread.threadId}`,
+      }).finally(() => {
+        this.activeServiceLists.delete(created);
+        if (this.pendingServiceLists.get(key) === created) {
+          this.pendingServiceLists.delete(key);
+        }
+      });
+      // Prevent unhandled rejections if every waiter leaves before a mock or late RPC settles.
+      void promise.catch(() => undefined);
+      created.promise = promise;
+      entry = created;
+      this.activeServiceLists.add(entry);
+      this.pendingServiceLists.set(key, entry);
+    }
+    const shared = entry;
+    return new Promise<ThreadService[]>((resolve, reject) => {
+      let settled = false;
+      const waiter = {
+        windowId,
+        viewId,
+        cancel: () => {
+          if (settled) return;
+          settled = true;
+          reject(new Error("Service viewer closed or changed thread."));
         },
-        (error) => {
-          signal.removeEventListener("abort", onAbort);
-          releaseCaller();
+      };
+      shared.waiters.add(waiter);
+      shared.promise.then(
+        (services) => {
+          shared.waiters.delete(waiter);
+          if (settled) return;
+          settled = true;
+          resolve(services);
+        },
+        (error: unknown) => {
+          shared.waiters.delete(waiter);
+          if (settled) return;
+          settled = true;
           reject(error);
         },
       );
@@ -4398,27 +4427,17 @@ export class DesktopFederationRuntime {
       if (rpc) {
         await rpc.request({ method: FEDERATION_SERVICE_METHODS.remove, params: { ...thread, serviceId: input.serviceId } });
         assertViewing();
+        const key = JSON.stringify([instanceId, thread.backend, thread.threadId]);
+        this.pendingServiceLists.delete(key);
+        rpc.invalidateSingleFlight?.(`services.v1.list:${thread.backend}:${thread.threadId}`);
       } else {
         this.threadServices().remove(thread, input.serviceId);
       }
     }
     let services: ThreadService[];
-    let watchController: AbortController | undefined;
-    if (rpc && input.action === "watch") {
-      // Reuse the active view's AbortController so concurrent watches for the
-      // same view coalesce onto one RPC instead of aborting each other. Only
-      // `leaveThreadServices` (view change / leave / window close) aborts it.
-      watchController = this.serviceWatchAborts.get(windowId);
-      if (!watchController || watchController.signal.aborted) {
-        watchController = new AbortController();
-        this.serviceWatchAborts.set(windowId, watchController);
-      }
-    }
     try {
       services = rpc
-        ? input.action === "watch"
-          ? await this.listRemoteThreadServicesCoalesced(rpc, instanceId, thread, watchController?.signal)
-          : await rpc.request<ThreadService[]>({ method: FEDERATION_SERVICE_METHODS.list, params: thread, timeoutMs: 5000 })
+        ? await this.listRemoteThreadServices(rpc, instanceId, thread, windowId, input.viewId)
         : await this.threadServices().list(thread);
     } catch (error) {
       if (input.action === "watch" && !isViewing()) {
@@ -4655,9 +4674,10 @@ export class DesktopFederationRuntime {
       rpc = new FederationRpcEndpoint({
         localInstanceId: this.ensureLocalInstanceId(),
         remoteInstanceId: target.instanceId,
-        sendEnvelope: (envelope) => {
-          this.sendEnvelopeToTarget(target.instanceId, envelope);
-        },
+        sendEnvelope: (envelope, callbacks) =>
+          this.sendEnvelopeToTarget(target.instanceId, envelope, callbacks),
+        cancelEnvelope: (envelopeId) =>
+          this.cancelEnvelopeToTarget(target.instanceId, envelopeId),
         sendOneWay: (envelope) => this.sendServiceFrame(target.instanceId, envelope),
       });
       this.rpcByPeer.set(target.instanceId, rpc);
@@ -6485,7 +6505,8 @@ export class DesktopFederationRuntime {
       peerDirectoryPaging: client.peerDirectoryPaging,
       resourceCheckoutProtocol: client.resourceCheckoutProtocol,
       navigationQueryProtocol: client.navigationQueryProtocol,
-      sendEnvelope: (envelope) => client.sendEnvelope(envelope),
+      sendEnvelope: (envelope, callbacks) => callbacks ? client.sendEnvelope(envelope, callbacks) : client.sendEnvelope(envelope),
+      cancelEnvelope: (envelopeId) => client.cancelEnvelope?.(envelopeId) ?? false,
       sendEnvelopeWithBackpressure: async (envelope) => {
         if (client.sendEnvelopeWithBackpressure) {
           await client.sendEnvelopeWithBackpressure(envelope);
@@ -6812,6 +6833,7 @@ export class DesktopFederationRuntime {
       resourceCheckoutProtocol: connection.resourceCheckoutProtocol,
       navigationQueryProtocol: connection.navigationQueryProtocol,
       sendEnvelope: connection.sendEnvelope,
+      cancelEnvelope: connection.cancelEnvelope,
       sendEnvelopeWithBackpressure: connection.sendEnvelopeWithBackpressure,
     });
     this.shutdown.connected(connection.peerId);
@@ -7132,6 +7154,7 @@ export class DesktopFederationRuntime {
   private sendEnvelopeToTarget(
     targetInstanceId: FederationInstanceId,
     envelope: FederationProtocolEnvelope,
+    callbacks?: FederationEnvelopeSendCallbacks,
   ): void {
     if (envelope.kind === "request" && (this.shutdown.draining
       || this.shutdown.peerDraining(targetInstanceId)
@@ -7141,7 +7164,7 @@ export class DesktopFederationRuntime {
         targetInstanceId, "Federation is preparing to shut down. Try again after it reconnects.",
       );
     }
-    if (this.router?.sendToPeer(targetInstanceId, envelope)) {
+    if (this.router?.sendToPeer(targetInstanceId, envelope, callbacks)) {
       return;
     }
 
@@ -7150,12 +7173,27 @@ export class DesktopFederationRuntime {
     if (
       gatewayInstanceId &&
       gatewayInstanceId !== targetInstanceId &&
-      this.router?.sendToPeer(gatewayInstanceId, envelope)
+      this.router?.sendToPeer(gatewayInstanceId, envelope, callbacks)
     ) {
       return;
     }
 
     throw this.peerUnavailable(targetInstanceId);
+  }
+
+  private cancelEnvelopeToTarget(
+    targetInstanceId: FederationInstanceId,
+    envelopeId: string,
+  ): boolean {
+    if (this.router?.cancelPeerEnvelope(targetInstanceId, envelopeId)) {
+      return true;
+    }
+    const gatewayInstanceId = this.gatewayInstanceId
+      ?? (isAppStateInitialized() ? desktopFederationState.read("gatewayInstanceId") : undefined);
+    if (gatewayInstanceId && gatewayInstanceId !== targetInstanceId) {
+      return this.router?.cancelPeerEnvelope(gatewayInstanceId, envelopeId) ?? false;
+    }
+    return false;
   }
 
   /**

@@ -803,8 +803,25 @@ it("logs a diagnostic warning when a navigation read is slow or hits navigation_
     await slowRead;
     expect(warnings).toContainEqual(expect.objectContaining({
       message: "slow navigation query",
-      fields: expect.objectContaining({ kind: "query", queryKind: "lens", consumer: "main-sidebar" }),
+      fields: expect.objectContaining({ kind: "query", queryKind: "lens", consumer: "main-sidebar", origin: "local", requester: "local" }),
     }));
+
+    warnings.length = 0;
+    let finishFederated!: (value: NavigationQueryPage) => void;
+    const federatedSlowRead = pool.read({
+      consumerId: "federation:peer_m5:read:1",
+      scopeKey: "federation:peer_m5",
+      request,
+      load: () => new Promise((resolve) => { finishFederated = resolve; }),
+    });
+    await vi.advanceTimersByTimeAsync(2_500);
+    finishFederated(page);
+    await federatedSlowRead;
+    expect(warnings).toContainEqual(expect.objectContaining({
+      message: "slow navigation query",
+      fields: expect.objectContaining({ kind: "query", queryKind: "lens", consumer: "main-sidebar", origin: "federation", requester: "peer_m5" }),
+    }));
+    pool.release("federation:peer_m5:read:1");
 
     warnings.length = 0;
     const deadlineRead = pool.read({

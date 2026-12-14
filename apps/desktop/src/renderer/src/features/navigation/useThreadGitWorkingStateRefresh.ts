@@ -27,6 +27,7 @@ export function useThreadGitWorkingStateRefresh(params: {
   const desktopApi = params.desktopApi;
   const federationWindowInstanceId =
     readRendererFederationTarget()?.instanceId;
+  const inFlightKeysRef = useRef(new Set<string>());
   const refresh = useCallback(
     (
       thread: NavigationThreadSummary,
@@ -34,10 +35,13 @@ export function useThreadGitWorkingStateRefresh(params: {
     ): void => {
       if (!desktopApi?.refreshThreadGitWorkingState) return;
       if (!resolveThreadWorkingStatePath(thread)) return;
+      const key = buildThreadOwnerKey(thread, federationWindowInstanceId);
+      if (inFlightKeysRef.current.has(key)) return;
       const federationTarget = resolveThreadOwnerFederationTarget(
         thread,
         federationWindowInstanceId,
       );
+      inFlightKeysRef.current.add(key);
       void desktopApi.refreshThreadGitWorkingState({
         backend: thread.source,
         threadId: thread.id,
@@ -45,6 +49,8 @@ export function useThreadGitWorkingStateRefresh(params: {
         ...(federationTarget ? { federationTarget } : {}),
       }).catch(() => {
         // Logged in main — keep the renderer silent.
+      }).finally(() => {
+        inFlightKeysRef.current.delete(key);
       });
     },
     [desktopApi, federationWindowInstanceId],

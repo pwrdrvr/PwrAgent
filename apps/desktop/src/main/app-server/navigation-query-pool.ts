@@ -194,6 +194,7 @@ export class NavigationQueryPool {
     kind: Query["kind"];
     queryKind?: Query["queryKind"];
     consumer?: string;
+    scopeKey?: string;
     summaryRevision?: number;
     threadLinkAdmission?: ThreadLinkAdmission;
     detailResource?: "stackLayers";
@@ -207,8 +208,13 @@ export class NavigationQueryPool {
   }): Promise<T> {
     const startedAt = Date.now();
     let observedRead: Read | undefined;
+    const fromFederation = params.scopeKey?.startsWith("federation:") === true;
+    const origin = fromFederation ? "federation" : "local";
+    const requester = fromFederation ? params.scopeKey!.slice("federation:".length) : "local";
     const diagnosticFields = (outcome: "ok" | "error", extra: Record<string, unknown> = {}): Record<string, unknown> => ({
       kind: params.kind,
+      origin,
+      requester,
       ...(params.queryKind ? { queryKind: params.queryKind } : {}),
       ...(params.consumer ? { consumer: params.consumer } : {}),
       ...(params.detailResource ? { detailResource: params.detailResource } : {}),

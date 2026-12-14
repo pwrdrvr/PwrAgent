@@ -11,12 +11,28 @@ import type {
 import type { ServiceStreamData } from "@pwragent/shared/contracts/federation-services";
 import { FEDERATION_PROTOCOL_VERSION } from "@pwragent/shared/contracts/federation";
 import { serviceDataEnvelope } from "./federation-service-envelope";
+import type { FederationEnvelopeSendCallbacks } from "./federation-outbound-queue";
+
+type WaiterDeadlineSpec =
+  | { kind: "none" }
+  | { kind: "absolute"; deadlineAt: number }
+  | { kind: "relative"; timeoutMs: number };
+
+type RequestWaiter = {
+  resolve: (value: unknown) => void;
+  reject: (error: Error) => void;
+  cleanup: () => void;
+  deadline: WaiterDeadlineSpec;
+  armRelativeTimer: () => void;
+  timeoutNow: () => void;
+};
 
 type PendingRequest = {
-  cleanupAbort: () => void;
-  reject: (error: Error) => void;
-  resolve: (value: unknown) => void;
-  timer?: ReturnType<typeof setTimeout>;
+  id: string;
+  method: string;
+  singleFlightKey?: string;
+  dispatched: boolean;
+  waiters: Set<RequestWaiter>;
 };
 
 export type FederationRpcRequestOptions = {
@@ -50,6 +66,7 @@ export function hasFederationErrorCode(
 
 export class FederationRpcEndpoint {
   private readonly pending = new Map<string, PendingRequest>();
+  private readonly singleFlight = new Map<string, PendingRequest>();
   private readonly notificationPrefix = `federation-notification:${randomUUID()}:`;
   private notificationCount = 0;
 
@@ -57,7 +74,12 @@ export class FederationRpcEndpoint {
     private readonly options: {
       localInstanceId: FederationInstanceId;
       remoteInstanceId: FederationInstanceId;
-      sendEnvelope: (envelope: FederationProtocolEnvelope) => void;
+      sendEnvelope: (
+        envelope: FederationProtocolEnvelope,
+        callbacks?: FederationEnvelopeSendCallbacks,
+      ) => void;
+      /** Drop an unsent envelope from the local outbound send queue when callers give up. */
+      cancelEnvelope?: (envelopeId: string) => boolean;
       /** One-way path that may wait for transport capacity. Defaults to `sendEnvelope`. */
       sendOneWay?: (
         envelope: FederationNotificationEnvelope | FederationServiceDataEnvelope,
@@ -74,20 +96,53 @@ export class FederationRpcEndpoint {
     timeoutMs?: number | null;
     deadlineAt?: number;
     signal?: AbortSignal;
+    /**
+     * Coalesce concurrent requests with the same key on this peer endpoint.
+     * While a request for this key is still queued or awaiting its response,
+     * later callers join it instead of sending another envelope.
+     */
+    singleFlightKey?: string;
   }): Promise<Result> {
     if (params.signal?.aborted) return Promise.reject(params.signal.reason);
-    const id = `federation-request:${randomUUID()}`;
     const now = this.now();
-    const deadlineAt = params.timeoutMs === null
-      ? undefined
-      : params.deadlineAt
-        ?? now + (params.timeoutMs ?? this.options.defaultTimeoutMs ?? 30_000);
-    const timeoutMs = deadlineAt === undefined ? undefined : deadlineAt - now;
-    if (timeoutMs !== undefined && timeoutMs <= 0) {
-      return Promise.reject(
-        new Error(`Federation request timed out: ${params.method}`),
-      );
+
+    let deadline: WaiterDeadlineSpec;
+    if (params.timeoutMs === null) {
+      deadline = { kind: "none" };
+    } else if (params.deadlineAt !== undefined) {
+      if (params.deadlineAt <= now) {
+        return Promise.reject(
+          new Error(`Federation request timed out: ${params.method}`),
+        );
+      }
+      deadline = { kind: "absolute", deadlineAt: params.deadlineAt };
+    } else {
+      const timeoutMs = params.timeoutMs ?? this.options.defaultTimeoutMs ?? 30_000;
+      if (timeoutMs <= 0) {
+        return Promise.reject(
+          new Error(`Federation request timed out: ${params.method}`),
+        );
+      }
+      deadline = { kind: "relative", timeoutMs };
     }
+
+    if (params.singleFlightKey !== undefined) {
+      const existing = this.singleFlight.get(params.singleFlightKey);
+      if (existing && this.pending.get(existing.id) === existing) {
+        return this.attachWaiter<Result>(existing, {
+          signal: params.signal,
+          deadline,
+        });
+      }
+    }
+
+    const id = `federation-request:${randomUUID()}`;
+    const initialDeadlineAt = deadline.kind === "absolute"
+      ? deadline.deadlineAt
+      : deadline.kind === "relative"
+        ? now + deadline.timeoutMs
+        : undefined;
+
     const envelope: FederationRequestEnvelope = {
       id,
       kind: "request",
@@ -97,47 +152,91 @@ export class FederationRpcEndpoint {
       sourceInstanceId: this.options.localInstanceId,
       targetInstanceId: this.options.remoteInstanceId,
       createdAt: now,
-      ...(deadlineAt === undefined ? {} : { deadlineAt }),
+      ...(initialDeadlineAt === undefined ? {} : { deadlineAt: initialDeadlineAt }),
     };
 
-    const promise = new Promise<Result>((resolve, reject) => {
-      const abort = (): void => {
-        const pending = this.pending.get(id);
-        if (!pending) return;
-        clearTimeout(pending.timer);
-        pending.cleanupAbort();
-        this.pending.delete(id);
-        reject(params.signal?.reason ?? new Error("Federation request cancelled."));
-      };
-      const cleanupAbort = (): void => params.signal?.removeEventListener("abort", abort);
-      const timer = timeoutMs === undefined ? undefined : setTimeout(() => {
-        cleanupAbort();
-        this.pending.delete(id);
-        reject(new Error(`Federation request timed out: ${params.method}`));
-      }, timeoutMs);
-      if (timer?.unref) timer.unref();
-      this.pending.set(id, {
-        cleanupAbort,
-        resolve: resolve as (value: unknown) => void,
-        reject,
-        timer,
-      });
-      params.signal?.addEventListener("abort", abort, { once: true });
+    const entry: PendingRequest = {
+      id,
+      method: params.method,
+      singleFlightKey: params.singleFlightKey,
+      dispatched: false,
+      waiters: new Set(),
+    };
+    this.pending.set(id, entry);
+    if (params.singleFlightKey !== undefined) {
+      this.singleFlight.set(params.singleFlightKey, entry);
+    }
+
+    const promise = this.attachWaiter<Result>(entry, {
+      signal: params.signal,
+      deadline,
     });
+
+    let queued = false;
     try {
-      this.options.sendEnvelope(envelope);
+      this.options.sendEnvelope(envelope, {
+        onQueued: () => {
+          queued = true;
+        },
+        beforeWrite: (outbound) => {
+          if (this.pending.get(id) !== entry) {
+            return undefined;
+          }
+          const writeNow = this.now();
+          for (const waiter of [...entry.waiters]) {
+            if (waiter.deadline.kind === "absolute" && waiter.deadline.deadlineAt <= writeNow) {
+              waiter.timeoutNow();
+            }
+          }
+          if (this.pending.get(id) !== entry || entry.waiters.size === 0) {
+            this.detachPending(entry, false);
+            return undefined;
+          }
+          if (outbound.kind !== "request") {
+            return outbound;
+          }
+          const effectiveDeadlineAt = this.computeEffectiveWireDeadline(entry, writeNow);
+          if (effectiveDeadlineAt === undefined) {
+            if (outbound.deadlineAt === undefined) {
+              return outbound;
+            }
+            const { deadlineAt: _dropped, ...withoutDeadline } = outbound;
+            return withoutDeadline;
+          }
+          return {
+            ...outbound,
+            deadlineAt: effectiveDeadlineAt,
+          };
+        },
+        onDispatched: () => {
+          this.markDispatched(entry);
+        },
+        onSendError: (error) => {
+          this.failPending(entry, error);
+        },
+      });
     } catch (error) {
-      const pending = this.pending.get(id);
-      if (pending) {
-        pending.cleanupAbort();
-        clearTimeout(pending.timer);
-        this.pending.delete(id);
-        pending.reject(
-          error instanceof Error ? error : new Error(String(error)),
-        );
-      }
+      this.failPending(
+        entry,
+        error instanceof Error ? error : new Error(String(error)),
+      );
+      return promise;
+    }
+
+    // Legacy transports neither call `onQueued` nor `onDispatched`; treat
+    // those as dispatched immediately so relative timeouts still run.
+    if (this.pending.get(id) === entry && !queued && !entry.dispatched) {
+      this.markDispatched(entry);
     }
     return promise;
+  }
+
+  /**
+   * Detach a single-flight key after a mutation so subsequent reads observe
+   * post-mutation state while existing waiters still receive their response.
+   */
+  invalidateSingleFlight(key: string): void {
+    this.singleFlight.delete(key);
   }
 
   /** One-way message to the remote instance. A returned promise is transport backpressure. */
@@ -152,7 +251,10 @@ export class FederationRpcEndpoint {
       targetInstanceId: this.options.remoteInstanceId,
       createdAt: this.now(),
     };
-    return (this.options.sendOneWay ?? this.options.sendEnvelope)(envelope);
+    if (this.options.sendOneWay) {
+      return this.options.sendOneWay(envelope);
+    }
+    this.options.sendEnvelope(envelope);
   }
 
   /** One binary service stream frame. A returned promise is transport backpressure. */
@@ -163,7 +265,10 @@ export class FederationRpcEndpoint {
       targetInstanceId: this.options.remoteInstanceId,
       createdAt: this.now(),
     });
-    return (this.options.sendOneWay ?? this.options.sendEnvelope)(envelope);
+    if (this.options.sendOneWay) {
+      return this.options.sendOneWay(envelope);
+    }
+    this.options.sendEnvelope(envelope);
   }
 
   receiveEnvelope(envelope: FederationProtocolEnvelope): boolean {
@@ -177,21 +282,163 @@ export class FederationRpcEndpoint {
   }
 
   rejectAll(error: Error): void {
-    for (const [id, pending] of this.pending) {
-      pending.cleanupAbort();
-      clearTimeout(pending.timer);
-      this.pending.delete(id);
-      pending.reject(error);
+    for (const entry of [...this.pending.values()]) {
+      this.detachPending(entry, true);
+      this.rejectWaiters(entry, error);
     }
+  }
+
+  private attachWaiter<Result>(
+    entry: PendingRequest,
+    options: { signal?: AbortSignal; deadline: WaiterDeadlineSpec },
+  ): Promise<Result> {
+    return new Promise<Result>((resolve, reject) => {
+      let settled = false;
+      let waiterTimer: ReturnType<typeof setTimeout> | undefined;
+      const cleanup = (): void => {
+        if (waiterTimer !== undefined) {
+          clearTimeout(waiterTimer);
+          waiterTimer = undefined;
+        }
+        options.signal?.removeEventListener("abort", onAbort);
+      };
+      const removeWaiterAndReject = (error: Error): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        entry.waiters.delete(waiter);
+        if (entry.waiters.size === 0 && this.pending.get(entry.id) === entry) {
+          // If the envelope is still queued locally (not yet on the wire), drop
+          // it from the send queue now. If a single-flight request is ALREADY
+          // on the wire, keep tracking it until its response or disconnect so a
+          // later caller for the same key joins the in-flight wire request
+          // instead of issuing a duplicate.
+          if (!entry.dispatched || entry.singleFlightKey === undefined) {
+            this.detachPending(entry, true);
+          }
+        }
+        reject(error);
+      };
+      const timeoutNow = (): void => {
+        removeWaiterAndReject(
+          new Error(`Federation request timed out: ${entry.method}`),
+        );
+      };
+      const armTimer = (delayMs: number): void => {
+        if (settled || waiterTimer !== undefined) return;
+        waiterTimer = setTimeout(timeoutNow, Math.max(0, delayMs));
+        if (waiterTimer.unref) waiterTimer.unref();
+      };
+      const armRelativeTimer = (): void => {
+        if (options.deadline.kind === "relative") {
+          armTimer(options.deadline.timeoutMs);
+        }
+      };
+      const onAbort = (): void => {
+        const reason = options.signal?.reason;
+        removeWaiterAndReject(
+          reason instanceof Error
+            ? reason
+            : reason !== undefined
+              ? reason as Error
+              : new Error("Federation request cancelled."),
+        );
+      };
+      const waiter: RequestWaiter = {
+        resolve: (value) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(value as Result);
+        },
+        reject: (error) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(error);
+        },
+        cleanup,
+        deadline: options.deadline,
+        armRelativeTimer,
+        timeoutNow,
+      };
+      entry.waiters.add(waiter);
+      options.signal?.addEventListener("abort", onAbort, { once: true });
+      if (options.deadline.kind === "absolute") {
+        armTimer(options.deadline.deadlineAt - this.now());
+      } else if (options.deadline.kind === "relative" && entry.dispatched) {
+        armRelativeTimer();
+      }
+    });
+  }
+
+  private markDispatched(entry: PendingRequest): void {
+    entry.dispatched = true;
+    if (this.pending.get(entry.id) !== entry) {
+      return;
+    }
+    for (const waiter of [...entry.waiters]) {
+      waiter.armRelativeTimer();
+    }
+  }
+
+  private computeEffectiveWireDeadline(
+    entry: PendingRequest,
+    writeNow: number,
+  ): number | undefined {
+    let latest: number | undefined;
+    for (const waiter of entry.waiters) {
+      if (waiter.deadline.kind === "none") {
+        return undefined;
+      }
+      const waiterDeadline = waiter.deadline.kind === "absolute"
+        ? waiter.deadline.deadlineAt
+        : writeNow + waiter.deadline.timeoutMs;
+      if (latest === undefined || waiterDeadline > latest) {
+        latest = waiterDeadline;
+      }
+    }
+    return latest;
+  }
+
+  private detachPending(entry: PendingRequest, cancelQueued: boolean): void {
+    if (this.pending.get(entry.id) === entry) {
+      this.pending.delete(entry.id);
+    }
+    if (
+      entry.singleFlightKey !== undefined
+      && this.singleFlight.get(entry.singleFlightKey) === entry
+    ) {
+      this.singleFlight.delete(entry.singleFlightKey);
+    }
+    if (cancelQueued && !entry.dispatched) {
+      this.options.cancelEnvelope?.(entry.id);
+    }
+  }
+
+  private rejectWaiters(entry: PendingRequest, error: Error): void {
+    const waiters = [...entry.waiters];
+    entry.waiters.clear();
+    for (const waiter of waiters) {
+      waiter.reject(error);
+    }
+  }
+
+  private failPending(entry: PendingRequest, error: Error): void {
+    if (this.pending.get(entry.id) !== entry) return;
+    this.detachPending(entry, true);
+    this.rejectWaiters(entry, error);
   }
 
   private resolveResponse(envelope: FederationResponseEnvelope): boolean {
     const pending = this.pending.get(envelope.requestId);
     if (!pending) return false;
-    pending.cleanupAbort();
-    clearTimeout(pending.timer);
-    this.pending.delete(envelope.requestId);
-    pending.resolve(envelope.result);
+    this.detachPending(pending, false);
+    const waiters = [...pending.waiters];
+    pending.waiters.clear();
+    for (const waiter of waiters) {
+      waiter.resolve(envelope.result);
+    }
     return true;
   }
 
@@ -199,9 +446,7 @@ export class FederationRpcEndpoint {
     if (!envelope.requestId) return false;
     const pending = this.pending.get(envelope.requestId);
     if (!pending) return false;
-    pending.cleanupAbort();
-    clearTimeout(pending.timer);
-    this.pending.delete(envelope.requestId);
+    this.detachPending(pending, false);
     // Keep the remote's human-readable message; the bare code alone is
     // what surfaces in settings and toasts otherwise. The code stays
     // available on the error for programmatic callers.
@@ -211,7 +456,7 @@ export class FederationRpcEndpoint {
         : envelope.error.code;
     const error = new Error(message) as Error & { code?: string };
     error.code = envelope.error.code;
-    pending.reject(error);
+    this.rejectWaiters(pending, error);
     return true;
   }
 

@@ -14,6 +14,7 @@ import type {
 import { FEDERATION_PROTOCOL_VERSION } from "@pwragent/shared/contracts/federation";
 import { PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE } from "@pwragent/shared/provider-automation-policy";
 import { DurableTurnRequestError } from "./errors";
+import type { FederationEnvelopeSendCallbacks } from "./federation-outbound-queue";
 
 export type FederationRouterConnection = {
   peerDirectoryPaging?: boolean;
@@ -23,7 +24,11 @@ export type FederationRouterConnection = {
   capabilities: readonly FederationCapability[];
   /** Authenticated protocol support before the receiver's role restriction. */
   relaySupported?: boolean;
-  sendEnvelope: (envelope: FederationProtocolEnvelope) => void;
+  sendEnvelope: (
+    envelope: FederationProtocolEnvelope,
+    callbacks?: FederationEnvelopeSendCallbacks,
+  ) => void;
+  cancelEnvelope?: (envelopeId: string) => boolean;
   sendEnvelopeWithBackpressure?: (
     envelope: FederationProtocolEnvelope,
   ) => Promise<void>;
@@ -110,11 +115,21 @@ export class FederationRouter {
   sendToPeer(
     peerId: FederationInstanceId,
     envelope: FederationProtocolEnvelope,
+    callbacks?: FederationEnvelopeSendCallbacks,
   ): boolean {
     const connection = this.connections.get(peerId);
     if (!connection) return false;
-    connection.sendEnvelope(envelope);
+    if (callbacks) connection.sendEnvelope(envelope, callbacks);
+    else connection.sendEnvelope(envelope);
     return true;
+  }
+
+  cancelPeerEnvelope(
+    peerId: FederationInstanceId,
+    envelopeId: string,
+  ): boolean {
+    const connection = this.connections.get(peerId);
+    return connection?.cancelEnvelope?.(envelopeId) ?? false;
   }
 
   async sendToPeerWithBackpressure(

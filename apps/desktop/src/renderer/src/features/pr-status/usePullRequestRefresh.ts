@@ -68,6 +68,7 @@ export function usePullRequestRefresh(params: {
     onRefreshNavigationRef.current = onRefreshNavigation;
   }, [onRefreshNavigation]);
 
+  const inFlightKeysRef = useRef(new Set<string>());
   const suppressedRefreshKeysRef = useRef<Set<string>>(new Set());
   const scheduledFailureCountsRef = useRef<Map<string, number>>(new Map());
   const activeIntervalRef = useRef<{ key: string; id: number } | undefined>(undefined);
@@ -87,7 +88,6 @@ export function usePullRequestRefresh(params: {
       activeIntervalRef.current = undefined;
     }
   }, []);
-
   const refresh = useCallback(
     (
       thread: NavigationThreadSummary,
@@ -97,6 +97,7 @@ export function usePullRequestRefresh(params: {
       const target = resolvePullRequestLookupTarget(thread);
       if (!target) return;
       const requestKey = buildRefreshRequestKey(thread, federationWindowInstanceId);
+      if (requestKey && inFlightKeysRef.current.has(requestKey)) return;
       if (
         trigger === "scheduled"
         && requestKey
@@ -108,6 +109,7 @@ export function usePullRequestRefresh(params: {
         thread,
         federationWindowInstanceId,
       );
+      if (requestKey) inFlightKeysRef.current.add(requestKey);
       void desktopApi
         .refreshThreadPullRequests({
           backend: thread.source,
@@ -152,6 +154,9 @@ export function usePullRequestRefresh(params: {
             }
           }
           // Logged in main — keep the renderer silent.
+        })
+        .finally(() => {
+          if (requestKey) inFlightKeysRef.current.delete(requestKey);
         });
     },
     [desktopApi, federationWindowInstanceId, suppressRefreshKey],

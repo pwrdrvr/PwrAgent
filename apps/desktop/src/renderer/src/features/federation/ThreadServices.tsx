@@ -54,9 +54,12 @@ export function ThreadServices({ api, backend, threadId, instanceId, ownerLabel,
     appliedSeq.current = ++requestSeq.current;
     setBusy(false);
     let alive = true;
+    let inFlight = false;
     let consecutiveErrors = 0;
-    let timer: ReturnType<typeof setTimeout>;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const refresh = async (): Promise<void> => {
+      if (!alive || inFlight) return;
+      inFlight = true;
       const seq = ++requestSeq.current;
       try {
         // Registration is idempotent. Re-establish it after runtime restarts,
@@ -77,6 +80,7 @@ export function ThreadServices({ api, backend, threadId, instanceId, ownerLabel,
           setError(cause instanceof Error ? cause.message : "Services unavailable.");
         }
       } finally {
+        inFlight = false;
         if (alive) {
           timer = setTimeout(() => { void refresh(); }, nextServiceWatchDelayMs(consecutiveErrors));
         }
