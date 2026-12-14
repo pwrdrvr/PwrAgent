@@ -26,7 +26,7 @@ const RANKED_MATCH_PROPERTY_DESCRIPTION_MAX_CHARS = 72;
 export const PWRAGENT_TOOL_SEARCH_DESCRIPTION = `Search PwrAgent tools by short action query or exact name; schemas load on demand. Prefer PwrAgent tools when they fit.
 Covers:
 - Threads: find, read, open/navigate, status/activity/usage/settings, rename, pin, lock, archive/restore, bulk read/cleanup, attention across machines, follow-ups, steer, stop.
-- Workspaces & Federation: worktrees, link/detach/move folders, discover remote machines/load/projects, run remote threads.
+- Workspaces & Federation: worktrees, link/detach/move folders, discover local/remote machines, load, projects, and available backends/models, run remote threads.
 - Messaging (Telegram/Discord/Slack/LINE/Feishu/Mattermost): inspect conversation, attach/rename topic, send files/private reply, export attachments, Working Updates default.
 - Forge & CI (GitHub/GitLab): PRs/MRs, diffs, reviews, inline comments, issues, forge cache, CI runs/jobs/logs/artifacts, reruns, PR watches, stacks, durable waits (CI, local_file markers, thread turns, PRs), code review ledger. Prefer over gh/glab.
 - Automations, PwrAgent app status/updates, MCP connections & live gateway (search_mcp_tools / call_mcp_tool), Star Map, Factory PRs/workflows, thread terminals, Token Miser output retrieval.
@@ -73,7 +73,7 @@ const SEARCH_ALIASES: Record<string, string> = {
   publish_stack_layer: "stack publish leased atomic push restack sync retarget merge parent layer",
   create_pull_request_stack: "github native register registration link associate existing open branch chain stacked PR pull requests gh stack forge",
   manage_stack_operation: "stack undo abort status local stack operation",
-  handoff_task: "delegate delegation child subagent split parallel tasks worktree",
+  handoff_task: "delegate delegation child subagent worker workers spawn split parallel tasks worktree",
   start_review: "review code review run start launch trigger schedule reviewer sub agent pwragent codex claude model reasoning effort auto fix autofix pr pull request branch commit uncommitted changes",
   create_monitor_delegation: "job monitor polling long running command parallel tasks collect results",
   watch_thread_pull_request: "wake notify stop cancel list watches watching",
@@ -92,8 +92,8 @@ const SEARCH_ALIASES: Record<string, string> = {
   attach_thread_directory: "link repository project folder worktree",
   move_thread_workspace: "move project folder checkout worktree",
   register_thread_worktree: "register authorize adopt ownership external existing outside checkout worktree maintenance snapshot cleanup revoke unregister",
-  list_federation_instances: "federation machines computers hosts load capacity",
-  list_instance_projects: "federation remote machine projects folders",
+  list_federation_instances: "federation local machines computers hosts instances load capacity",
+  list_instance_projects: "federation local remote machine projects folders backend backends provider providers model models modelOptions available runtime subscription",
   create_instance_thread: "federation run work another remote machine computer",
   list_attention_threads: "attention needs waiting unread running review queue summarize overview",
   get_current_messaging_surface: "telegram discord slack line lark feishu mattermost messaging conversation",
@@ -208,7 +208,7 @@ function words(text: string): string[] {
 
 function exactToolNames(query: string): string[] {
   return (query.toLowerCase().match(/[a-z0-9_.]+/g) ?? [])
-    .map((token) => token.replace(/^tools\./, "").replace(/^pwragent(?:__|\.)/, ""));
+    .map((token) => token.replace(/^(?:tools\.|mcp__)/, "").replace(/^pwragent(?:__|\.)/, ""));
 }
 
 function hasAnyWord(terms: ReadonlySet<string>, text: string): boolean {
@@ -250,25 +250,26 @@ function isRuntimeModelDiscoveryQuery(query: string): boolean {
   // context for the original request to inspect available runtime models.
   const requestsThreads = /\b(?:list|find|search|show|get|read|inspect|discover|enumerate)\s+(?:(?:all|my|our|the|current|recent|running|archived|coding|agent)\s+)*threads\b/.test(normalized)
     || /\bthreads?\s+(?:by|using|with|running|on|matching|filtered)\b/.test(normalized);
-  return !requestsThreads && (
-    hasAnyWord(terms, "model models")
-    || (hasAnyWord(terms, "provider providers") && hasAnyWord(terms, "agent agents runtime subscription subscriptions"))
-  )
+  const nonAgentProviderDomain = !hasAnyWord(terms, "model models modeloptions backend backends agent agents runtime subscription subscriptions")
+    && hasAnyWord(terms, "git github gitlab forge pr prs mr mrs pull merge ci pipeline pipelines mcp checkout checkouts messaging telegram discord slack line lark feishu mattermost");
+  const requestsFederationDiscovery = hasAnyWord(terms, "machine machines host hosts peer peers instances load capacity");
+  return !requestsThreads && !nonAgentProviderDomain && !requestsFederationDiscovery
+    && hasAnyWord(terms, "model models modeloptions backend backends provider providers")
     && (
       hasAnyWord(terms, "available availability list supported options enumerate catalog")
-      || (hasAnyWord(terms, "models providers") && hasAnyWord(terms, "show inspect read get find discover which"))
+      || (hasAnyWord(terms, "models modeloptions providers backends") && hasAnyWord(terms, "show inspect read get find discover which what check"))
     )
     && !hasAnyWord(terms, "change set switch select configure update register create delete remove")
     && !hasAnyWord(terms, "decision decisions classifier classifiers rubric rubrics judge evaluator");
 }
 
 function describesRuntimeModelDiscovery(tool: { name: string; description: string }): boolean {
-  const name = new Set(words(tool.name));
+  const action = words(tool.name)[0] ?? "";
   // A mention in an example, optional setting, or cross-reference is not a
-  // capability. Use the tool's own name and opening purpose statement.
+  // capability. Use the tool's own leading verb and opening purpose statement.
   const purpose = new Set(words(`${tool.name} ${tool.description.split(/[.!?](?:\s|$)/, 1)[0]}`));
-  return hasAnyWord(name, "list get read inspect search discover enumerate")
-    && hasAnyWord(purpose, "model models provider providers")
+  return hasAnyWord(new Set([action]), "list get read inspect search discover enumerate")
+    && hasAnyWord(purpose, "model models provider providers backend backends")
     && !hasAnyWord(purpose, "decision decisions");
 }
 
@@ -317,14 +318,15 @@ function rankPwrAgentTools<T extends { name: string; description: string }, Defi
   const runtimeModelDiscovery = isRuntimeModelDiscoveryQuery(query);
   const preferred = preferredWaitTool(query);
   const ranked = remaining.filter((tool) => !runtimeModelDiscovery || describesRuntimeModelDiscovery(tool)).map((tool) => {
-    const name = new Set(words(tool.name));
-    const aliases = new Set(words(SEARCH_ALIASES[tool.name] ?? ""));
+    const toolName = tool.name;
+    const name = new Set(words(toolName));
+    const aliases = new Set(words(SEARCH_ALIASES[toolName] ?? ""));
     const description = new Set(words(tool.description));
     const score = terms.reduce((total, term) =>
       total + (name.has(term) ? 8 : aliases.has(term) ? 6 : description.has(term) ? 1 : 0), 0);
-    return { tool, score, preferred: tool.name === preferred };
+    return { tool, toolName, score, preferred: toolName === preferred };
   }).filter((match) => match.preferred || match.score > 0)
-    .sort((a, b) => Number(b.preferred) - Number(a.preferred) || b.score - a.score || a.tool.name.localeCompare(b.tool.name))
+    .sort((a, b) => Number(b.preferred) - Number(a.preferred) || b.score - a.score || a.toolName.localeCompare(b.toolName))
     .map(({ tool }) => tool);
   // Explicit names are requests, including their complete schemas. Only
   // ranked fill is budgeted, and its first result must remain callable even
