@@ -369,7 +369,11 @@ export class CodexModelProviderCatalog {
     } finally {
       await runtime?.close();
     }
-    if (provider.toolDiscovery === "portable") {
+    const autoVerifyPortable = !responsesError
+      && discovery?.ok !== true
+      && provider.compatibility !== "bonsai"
+      && Boolean(this.options.verifyPortable);
+    if (provider.toolDiscovery === "portable" || autoVerifyPortable) {
       try {
         if (!this.options.verifyPortable) throw new Error("Portable discovery testing is unavailable on this instance.");
         const checked = await this.options.verifyPortable({ ...provider, models: [probeModel],

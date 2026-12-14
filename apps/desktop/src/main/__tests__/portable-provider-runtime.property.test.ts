@@ -5,6 +5,7 @@ import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import {
   type CodexModelProviderSettings,
+  usesPortableCodexToolDiscovery,
   validateCodexModelProviders,
 } from "@pwragent/shared/codex-model-providers";
 import { desktopSettingsPatchToEdits, parseDesktopSettingsToml } from "../settings/desktop-config";
@@ -317,4 +318,79 @@ it("refuses eager third-party catalogs and an oversized core bootstrap before co
     }
     expect(send).not.toHaveBeenCalled();
   } finally { await runtime.close(); }
+});
+
+it("defaults every non-Bonsai custom provider without full native search verification to portable discovery", () => {
+  fc.assert(fc.property(
+    fc.array(fc.record({
+      id: fc.constantFrom("glm-5.3-abliterated", "deepseek-v4.1-flash-fast", "kimi-k3.1-pro", "qwen4-35b"),
+      supportsSearchTool: fc.option(fc.boolean(), { nil: undefined }),
+      supportsPortableDiscovery: fc.option(fc.boolean(), { nil: undefined }),
+    }), { minLength: 0, maxLength: 4 }),
+    fc.array(fc.constantFrom("glm-5.3-abliterated", "deepseek-v4.1-flash-fast", "kimi-k3.1-pro"), { minLength: 0, maxLength: 3 }),
+    (metadata, listed) => {
+      const uniqueMeta = [...new Map(metadata.map((entry) => [entry.id, entry])).values()];
+      const defaultProvider: CodexModelProviderSettings = {
+        id: "refuseless", name: "Refuseless", baseUrl: "https://api.refuseless.com/v1",
+        ...(listed.length ? { models: [...new Set(listed)] } : {}),
+        ...(uniqueMeta.length ? { modelMetadata: uniqueMeta } : {}),
+      };
+      const known = [...new Set([...(defaultProvider.models ?? []), ...uniqueMeta.map((entry) => entry.id)])];
+      const allNative = known.length > 0 && known.every((id) => uniqueMeta.find((entry) => entry.id === id)?.supportsSearchTool === true);
+      expect(usesPortableCodexToolDiscovery(defaultProvider)).toBe(!allNative);
+      expect(usesPortableCodexToolDiscovery({ ...defaultProvider, toolDiscovery: "portable" })).toBe(true);
+      expect(usesPortableCodexToolDiscovery({ ...defaultProvider, compatibility: "bonsai" })).toBe(false);
+      expect(usesPortableCodexToolDiscovery({ ...defaultProvider, compatibility: "bonsai", toolDiscovery: "portable" })).toBe(true);
+    },
+  ), {
+    numRuns: 50,
+    examples: [
+      [[], []],
+      [[{ id: "glm-5.3-abliterated", supportsSearchTool: false, supportsPortableDiscovery: true }, { id: "deepseek-v4.1-flash-fast", supportsSearchTool: undefined, supportsPortableDiscovery: undefined }], []],
+      [[{ id: "kimi-k3.1-pro", supportsSearchTool: true, supportsPortableDiscovery: undefined }], ["kimi-k3.1-pro"]],
+    ],
+  });
+});
+
+it("enables Code Mode search in models.json even when portable runtime is auto-selected from default provider settings", async () => {
+  const defaultRefuseless: CodexModelProviderSettings = {
+    id: "refuseless", name: "Refuseless", baseUrl: "https://api.refuseless.com/v1",
+    modelMetadata: [
+      { id: "glm-5.3-abliterated", contextWindow: 1048576, supportsSearchTool: false, supportsPortableDiscovery: true },
+      { id: "deepseek-v4.1-flash-fast", contextWindow: 1048576 },
+    ],
+  };
+  const send = vi.fn<typeof fetch>();
+  const runtime = await preparePortableProviderRuntime(defaultRefuseless, undefined, { fetch: send });
+  const file = JSON.parse(runtime.overrides.find((value) => value.startsWith("model_catalog_json="))!.slice("model_catalog_json=".length)) as string;
+  try {
+    const catalog = JSON.parse(await readFile(file, "utf8")) as { models: Array<{ slug: string; tool_mode?: string; supports_search_tool?: boolean }> };
+    expect(catalog.models).toEqual([
+      expect.objectContaining({ slug: "glm-5.3-abliterated", tool_mode: "code_mode_only", supports_search_tool: true }),
+      expect.objectContaining({ slug: "deepseek-v4.1-flash-fast", tool_mode: "code_mode_only", supports_search_tool: true }),
+    ]);
+  } finally { await runtime.close(); }
+});
+
+it("automatically verifies portable discovery on a default provider test when native tool_search is unsupported", async () => {
+  const verifyPortable = vi.fn(async () => ({ requests: 3, initialToolBytes: 14_434, initialRequestBytes: 29_530 }));
+  const defaultProvider: CodexModelProviderSettings = {
+    id: "refuseless", name: "Refuseless", baseUrl: "https://api.refuseless.com/v1", models: ["deepseek-v4.1-flash-fast"],
+  };
+  const catalog = new CodexModelProviderCatalog({
+    resolveProviders: () => [defaultProvider], resolveKeys: async () => ({}), verifyPortable,
+    fetch: async (url, init) => {
+      if (url.endsWith("/models")) return new Response(JSON.stringify({ data: [{ id: "deepseek-v4.1-flash-fast" }] }));
+      const body = JSON.parse(init?.body as string);
+      return body.tools[0].type === "tool_search"
+        ? new Response("unsupported tool_search", { status: 400 })
+        : new Response(JSON.stringify({ status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: "OK" }] }] }));
+    },
+  });
+  expect(await catalog.test(defaultProvider, "fixture-key")).toMatchObject({
+    responses: { ok: true },
+    discovery: { ok: false, model: "deepseek-v4.1-flash-fast" },
+    portableDiscovery: { ok: true, model: "deepseek-v4.1-flash-fast", requests: 3 },
+  });
+  expect(verifyPortable).toHaveBeenCalledOnce();
 });

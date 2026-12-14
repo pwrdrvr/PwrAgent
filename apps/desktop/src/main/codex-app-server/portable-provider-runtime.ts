@@ -18,9 +18,10 @@ export async function preparePortableProviderRuntime(
     maxRequests?: number;
   } = {},
 ): Promise<{ overrides: string[]; baseUrl: string; close: () => Promise<void> }> {
-  const base = provider.compatibility === "bonsai"
-    ? await prepareBonsaiRuntime(provider, apiKey)
-    : await prepareProviderModelRuntime(provider);
+  const portableProvider: CodexModelProviderSettings = { ...provider, toolDiscovery: "portable" };
+  const base = portableProvider.compatibility === "bonsai"
+    ? await prepareBonsaiRuntime(portableProvider, apiKey)
+    : await prepareProviderModelRuntime(portableProvider);
   let transport: Awaited<ReturnType<typeof startPortableCodeModeTransport>> | undefined;
   const close = async () => {
     try {

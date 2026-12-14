@@ -455,7 +455,7 @@ export type CodexClientOptions = {
   /** A host can constrain ephemeral helpers independently of interactive turns. */
   helperExecutionPolicy?: { approvalPolicy: "never"; sandbox: "read-only" };
   /** Identify ephemeral titles to a host-owned Responses transport. */
-  tagTitleHelperThread?: boolean;
+  tagTitleHelperThread?: boolean | (() => boolean);
   /** The host admits ownership before a mutating protocol request. */
   assertOwnerAdmission?: () => void;
   /** Restore owner-scoped configuration on any operation that loads a thread. */
@@ -14001,7 +14001,11 @@ export class CodexAppServerClient {
       helper: "thread_titles",
       model: params.model,
       // Codex's TUI uses this source for its own temporary title turns.
-      threadSource: this.options.tagTitleHelperThread ? "thread_title" : undefined,
+      threadSource: (
+        typeof this.options.tagTitleHelperThread === "function"
+          ? this.options.tagTitleHelperThread()
+          : this.options.tagTitleHelperThread
+      ) ? "thread_title" : undefined,
       prompt: params.prompt,
       schema: params.schema,
       isMatch: TITLE_RECORD_PREDICATE,

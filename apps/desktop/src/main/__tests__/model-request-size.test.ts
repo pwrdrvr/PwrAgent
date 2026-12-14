@@ -45,6 +45,12 @@ const kimi = "codex:kimi-k3";
 const kimiModel = "moonshotai/kimi-k3";
 const kimiProvider = "fixture-kimi";
 const kimiRoute = "/kimi/v1";
+const customDefault = "codex:custom-default";
+const customDefaultModel = "deepseek-v4.1-flash-fast";
+const customDefaultProvider = "fixture-default";
+const customDefaultRoute = "/default/v1";
+const isCustomCodex = (scenario: BenchmarkCase): scenario is typeof kimi | typeof customDefault =>
+  scenario === kimi || scenario === customDefault;
 const helperTitle = "Inspect checkout wait condition";
 const guideMarker = "# Waiting on work";
 const configuredInstructions = "codex-fixture-configured-provider-rule";
@@ -119,7 +125,7 @@ type AdditionalAcp = typeof geminiCli | typeof kimiCode;
 const antigravityUsesGateway = true;
 const providers = ["codex", "claude", antigravity] as const;
 type Provider = typeof providers[number];
-const catalogCases = [...providers, kimi] as const;
+const catalogCases = [...providers, kimi, customDefault] as const;
 type CatalogCase = typeof catalogCases[number];
 type BenchmarkCase = CatalogCase | AdditionalAcp;
 type GeminiCall = { id: string; name: string; args: Record<string, unknown> };
@@ -373,11 +379,14 @@ async function startModelEndpoint(provider: BenchmarkCase) {
   const scriptedRequests: Sample[] = [];
   let modelReply: ((body: RequestBody) => ModelReply | undefined) | undefined;
   let scriptError: unknown;
-  const responsesApi = provider === "codex" || provider === kimi;
+  const responsesApi = provider === "codex" || isCustomCodex(provider);
   const server = createServer(async (request, response) => {
     const route = request.url?.split("?")[0] ?? "";
     paths.push(route);
-    const isModelRequest = responsesApi ? route === "/v1/responses" || (provider === kimi && route === kimiRoute + "/responses")
+    const isModelRequest = responsesApi
+      ? route === "/v1/responses"
+        || (provider === kimi && route === kimiRoute + "/responses")
+        || (provider === customDefault && route === customDefaultRoute + "/responses")
       : provider === "claude" ? route === "/v1/messages"
         : provider === kimiCode ? route === "/v1/chat/completions"
           : /^\/v1beta\/models\/[^/]+:streamGenerateContent$/.test(route);
@@ -973,7 +982,7 @@ async function exerciseCodexAndClaudeTools(
   mcp: Awaited<ReturnType<typeof createLargeMcpCatalog>>,
   runTurn: () => Promise<Capture>,
 ) {
-  const provider = scenario === kimi ? "codex" : scenario;
+  const provider = isCustomCodex(scenario) ? "codex" : scenario;
   const approvals: unknown[] = [];
   const stop = registry.onEvent(async ({ backend, notification }) => {
     if (backend !== provider || !("threadId" in notification.params) || notification.params.threadId !== threadId) return;
@@ -1005,7 +1014,7 @@ async function exerciseCodexAndClaudeTools(
     if (!JSON.stringify(body).includes(toolPrompt)) return undefined;
     expect(step).toBeLessThan(3);
     const index = step++;
-    if (scenario === kimi) return kimiMcpReply(body, index);
+    if (isCustomCodex(scenario)) return kimiMcpReply(body, index);
     if (scenario === "codex") return nativeCodexReply(body, index);
     claudeName ??= advertisedToolName(body);
     return claudeMcpReply(body, index, claudeName);
@@ -1032,6 +1041,7 @@ const reuseCeilings: Record<BenchmarkCase, { requests: readonly number[]; tools:
   claude: { requests: [87_000, 91_000, 92_000, 96_000, 97_000], tools: 43_000 },
   [antigravity]: { requests: [59_000, 64_000, 65_000, 70_000, 72_000], tools: 42_000 },
   [kimi]: { requests: [40_000, 44_000, 45_000, 49_000, 51_000], tools: 29_000 },
+  [customDefault]: { requests: [40_000, 44_000, 45_000, 49_000, 51_000], tools: 29_000 },
   [geminiCli]: { requests: [63_000, 67_000, 68_000, 72_000, 73_000], tools: 40_000 },
   [kimiCode]: { requests: [93_000, 97_000, 98_000, 102_000, 103_000], tools: 88_000 },
 };
@@ -1048,7 +1058,7 @@ async function exerciseToolReuse({
   mcp: Awaited<ReturnType<typeof createLargeMcpCatalog>>;
   measureTurn: (index: number, text: string) => Promise<Capture>;
 }): Promise<Capture[]> {
-  const provider = scenario === kimi ? "codex" : scenario;
+  const provider = isCustomCodex(scenario) ? "codex" : scenario;
   const gatewayRoute = scenario === antigravity || scenario === geminiCli || scenario === kimiCode;
   const approvals: unknown[] = [];
   const geminiGenericApprovals: unknown[] = [];
@@ -1090,7 +1100,7 @@ async function exerciseToolReuse({
         const phase = step++;
         expect(phase).toBeLessThanOrEqual(2);
         if (scenario === "codex") return nativeCodexReply(body, phase, invocation);
-        if (scenario === kimi) return kimiMcpReply(body, phase, invocation);
+        if (isCustomCodex(scenario)) return kimiMcpReply(body, phase, invocation);
         if (scenario === "claude") {
           return claudeMcpReply(body, phase, advertisedToolName(body, invocation.tool), invocation);
         }
@@ -1178,7 +1188,7 @@ async function captureModelRequests(
   { comparison, extraAcpExecutable, largeMcpCatalog, projectInstructionsCwd, workspaceIsolation, capabilities,
     legacyCodexCatalog }: BenchmarkOptions = {},
 ): Promise<Capture[]> {
-  const provider = scenario === kimi ? "codex" : scenario;
+  const provider = isCustomCodex(scenario) ? "codex" : scenario;
   const home = await mkdtemp(path.join(os.tmpdir(), "pwragent-model-request-"));
   const cwd = projectInstructionsCwd ?? comparison?.cwd ?? home;
   const codexPolicy = comparison && provider === "codex"
@@ -1322,7 +1332,7 @@ async function captureModelRequests(
     const mcp = largeMcpCatalog || includeFixtureResource || scopedAntigravity
       ? await createLargeMcpCatalog(home, includeFixtureResource)
       : undefined;
-    if (scenario === kimi || legacyCodexCatalog) {
+    if (isCustomCodex(scenario) || legacyCodexCatalog) {
       const configPath = path.join(home, "pwragent.toml");
       await writeFile(configPath, [
         ...(legacyCodexCatalog ? ["[experimental]", "codex_tool_discovery = false"] : []),
@@ -1333,6 +1343,14 @@ async function captureModelRequests(
           "[[models.codex.provider_model_metadata]]",
           `provider = "${kimiProvider}"`, `base_url = "${endpoint.origin}${kimiRoute}"`,
           `model = "${kimiModel}"`, "context_window = 262144", "supports_portable_discovery = true",
+        ] : []),
+        ...(scenario === customDefault ? [
+          "[[models.codex.providers]]",
+          `id = "${customDefaultProvider}"`, 'name = "Default custom fixture"', `base_url = "${endpoint.origin}${customDefaultRoute}"`,
+          `models = ["${customDefaultModel}"]`, "discover_models = false",
+          "[[models.codex.provider_model_metadata]]",
+          `provider = "${customDefaultProvider}"`, `base_url = "${endpoint.origin}${customDefaultRoute}"`,
+          `model = "${customDefaultModel}"`, "context_window = 1048576",
         ] : []),
       ].join("\n"));
       settings = new DesktopSettingsService({
@@ -1348,12 +1366,16 @@ async function captureModelRequests(
         id: kimiProvider, models: [kimiModel], toolDiscovery: "portable",
         modelMetadata: [expect.objectContaining({ id: kimiModel, contextWindow: 262144 })],
       })]);
+      if (scenario === customDefault) expect(settings.resolveCodexModelProviders()).toEqual([expect.objectContaining({
+        id: customDefaultProvider, models: [customDefaultModel],
+        modelMetadata: [expect.objectContaining({ id: customDefaultModel, contextWindow: 1048576 })],
+      })]);
     }
     const overlayStore = new SqliteOverlayStore(db);
     const acpSessionLifecycle: string[] = [];
     const acpTransports: AcpStdioJsonRpcTransport[] = [];
     registry = createDesktopBackendRegistry({
-      ...(scenario === kimi || legacyCodexCatalog ? {} : { codexClient }), overlayStore, messagingStore: null,
+      ...(isCustomCodex(scenario) || legacyCodexCatalog ? {} : { codexClient }), overlayStore, messagingStore: null,
       ...(capabilities ? { acpSessionIdleCloseMs: 0 } : {}),
       ...(workspaceIsolation ? { createScratchProjectDirectory: async () => scratch } : {}),
       mcpConnectionService: mcp?.service ?? null,
@@ -1395,7 +1417,15 @@ async function captureModelRequests(
     const startThread = (workspace: string | undefined, persona: string | null = instructions) => registry!.startThread({
       backend: provider, cwd: workspace, ...codexPolicy,
       ...(mcp ? { mcpConnectionIds: mcp.connectionIds } : {}),
-      ...(provider === "codex" ? { model: scenario === kimi ? `@${kimiProvider}/${kimiModel}` : codexModel } : provider === "claude" ? { model: "sonnet" } : {}),
+      ...(provider === "codex"
+        ? {
+            model: scenario === kimi
+              ? `@${kimiProvider}/${kimiModel}`
+              : scenario === customDefault
+              ? `@${customDefaultProvider}/${customDefaultModel}`
+              : codexModel,
+          }
+        : provider === "claude" ? { model: "sonnet" } : {}),
       ...(comparison || persona === null ? {} : { agent: { name: "Checkout test fixture", instructions: persona } }),
     });
     if (workspaceIsolation) {
@@ -1514,12 +1544,14 @@ async function captureModelRequests(
       expect(terminal[index]!.method, JSON.stringify({ terminal: terminal[index], paths: endpoint.paths })).toBe("turn/completed");
       await registry!.whenThreadTitleGenerationSettledForTests();
       const requests = endpoint.requests.slice(start);
-      if (scenario === kimi) {
+      if (isCustomCodex(scenario)) {
+        const expectedRoute = scenario === kimi ? kimiRoute : customDefaultRoute;
+        const expectedModel = scenario === kimi ? kimiModel : customDefaultModel;
         const conversation = requests.filter(({ body }) => !isTitleRequest(body));
         expect(conversation.length).toBeGreaterThan(0);
         for (const { route, body } of conversation) {
-          expect(route).toBe(kimiRoute + "/responses");
-          expect(body).toMatchObject({ model: kimiModel, stream: true });
+          expect(route).toBe(expectedRoute + "/responses");
+          expect(body).toMatchObject({ model: expectedModel, stream: true });
           kimiExecTool(body);
           expect(JSON.stringify(body.input)).not.toContain('"type":"additional_tools"');
         }
@@ -1684,6 +1716,7 @@ const mcpCeilings: Record<CatalogCase, CatalogMetrics> = {
     ? { firstBytes: 56_000, nextBytes: 56_000, firstToolBytes: 34_000, nextToolBytes: 34_000, firstCalls: 1, nextCalls: 1 }
     : { firstBytes: 124_000, nextBytes: 124_000, firstToolBytes: 100_000, nextToolBytes: 100_000, firstCalls: 1, nextCalls: 1 },
   [kimi]: { firstBytes: 39_000, nextBytes: 39_000, firstToolBytes: 23_000, nextToolBytes: 23_000, firstCalls: 1, nextCalls: 1 },
+  [customDefault]: { firstBytes: 39_000, nextBytes: 39_000, firstToolBytes: 23_000, nextToolBytes: 23_000, firstCalls: 1, nextCalls: 1 },
 };
 
 type ToolUseMetrics = { bytes: number; primaryBytes: number; toolBytes: number; continuationBytes: number; calls: number; roundTripCalls: number };
@@ -1694,6 +1727,7 @@ const toolUseCeilings: Record<CatalogCase, ToolUseMetrics> = {
     ? { bytes: 300_000 - antigravityFirstTitleByteCeiling, primaryBytes: 62_000, toolBytes: 36_500, continuationBytes: 239_000, calls: 5, roundTripCalls: 4 }
     : { bytes: 240_000, primaryBytes: 120_000, toolBytes: 100_000, continuationBytes: 120_000, calls: 2, roundTripCalls: 1 },
   [kimi]: { bytes: 120_000, primaryBytes: 42_000, toolBytes: 25_500, continuationBytes: 81_000, calls: 3, roundTripCalls: 2 },
+  [customDefault]: { bytes: 120_000, primaryBytes: 42_000, toolBytes: 25_500, continuationBytes: 81_000, calls: 3, roundTripCalls: 2 },
 };
 
 function budget<T extends Record<string, number>>(description: string, observed: T, limits: T) {
@@ -2033,7 +2067,7 @@ it.runIf(Boolean(artifactPath || (codexExecutable && antigravityExecutable)))(
               const definitions = modelToolDefinitions(first);
               expect.soft(dispatcher.test(definitions), `${workspace} ${phase} keeps the PwrAgent MCP namespace`).toBe(true);
             }
-            const configuredCodex = (provider === "codex" || provider === kimi) && workspace === "scratch";
+            const configuredCodex = (provider === "codex" || isCustomCodex(provider)) && workspace === "scratch";
             expect.soft(wire.includes(configuredInstructions), `${provider} configured developer instructions`).toBe(configuredCodex);
             for (const name of Object.keys(workspaces)) {
               expect.soft(wire.includes(`fixture-persona-${name}`), `${provider} ${workspace} ${phase} persona: ${name}`)
@@ -2119,7 +2153,7 @@ it.runIf(Boolean(artifactPath || (codexExecutable && antigravityExecutable)))(
         const delivered = projectRulesInRequest(first, { root, child });
         const files = alias ? `AGENTS.md + ${alias} symlinks` : "AGENTS.md";
         rows.push(`| ${provider} | ${files} | ${Buffer.byteLength(delivered.root)} | ${Buffer.byteLength(delivered.child)} |`);
-        const childLimit = provider === "codex" || provider === kimi ? 12 * 1024 : 20 * 1024;
+        const childLimit = provider === "codex" || isCustomCodex(provider) ? 12 * 1024 : 20 * 1024;
         // Compare content as well as size to catch missing, repeated or reordered rules.
         expect.soft(delivered.root === root, `${provider} ${files} root rules`).toBe(true);
         expect.soft(delivered.child === child.slice(0, childLimit), `${provider} ${files} child rules`).toBe(true);

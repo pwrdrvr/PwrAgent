@@ -42,6 +42,7 @@ import { preparePortableProviderRuntime } from "../codex-app-server/portable-pro
 import { verifyPortableProvider } from "../codex-app-server/portable-provider-probe";
 import {
   codexModelProviderApiKeyEnv,
+  usesPortableCodexToolDiscovery,
   type CodexModelProviderSettings,
 } from "@pwragent/shared/codex-model-providers";
 import { ThreadCorrespondenceStore } from "./thread-correspondence-store";
@@ -715,12 +716,13 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       });
       return cleanup;
     };
+    let portableDiscovery = provider ? usesPortableCodexToolDiscovery(provider) : false;
     const client = new CodexAppServerClient({
       assertOwnerAdmission: () => ports.assertThreadOwnership(),
       resolveThreadResumeConfig: (threadId, config) => ports.resolveCodexAgentToolsMcpResumeConfig(threadId, config),
       args: settingsService ? undefined : buildCodexClientArgs(codexEnv, [], [], getOwnerHostServices().runtimePolicy),
       command: codexCommand,
-      portableDiscovery: provider?.toolDiscovery === "portable",
+      portableDiscovery: () => portableDiscovery,
       connectionObserver: codexObserver,
       env: codexSpawnEnv,
       resolveArgs: async (env, command) => {
@@ -745,15 +747,17 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
         }
         if (!provider) return args;
         await cleanup;
-        resources ??= ports.codexModelProviderCatalog.resolveRuntimeProvider(provider).then((configured) =>
-          configured.toolDiscovery === "portable"
+        resources ??= ports.codexModelProviderCatalog.resolveRuntimeProvider(provider).then((configured) => {
+          portableDiscovery = usesPortableCodexToolDiscovery(configured);
+          return portableDiscovery
             ? preparePortableProviderRuntime(configured, env?.[codexModelProviderApiKeyEnv(configured.id)])
             : configured.compatibility === "bonsai"
             ? prepareBonsaiRuntime(configured, env?.[codexModelProviderApiKeyEnv(configured.id)])
-            : prepareProviderModelRuntime(configured));
+            : prepareProviderModelRuntime(configured);
+        });
         try {
           const prepared = await resources;
-          const nativeMcpNames = provider.compatibility === "bonsai" && provider.toolDiscovery !== "portable"
+          const nativeMcpNames = provider.compatibility === "bonsai" && !portableDiscovery
             ? await ports.codexClient.readConfiguredMcpServerNames?.() ?? [] : [];
           return [
             ...args,
