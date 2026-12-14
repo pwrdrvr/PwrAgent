@@ -61,6 +61,9 @@ describe("navigation error classification against real producers", () => {
         "Office (Linux)",
         "Upgrade this instance",
         "retained budget host",
+        "Target federation peer is not connected.",
+        "FEDERATION_PEER_UNAVAILABLE",
+        "Federation peer alpha is not connected.",
       ),
     );
     fc.assert(
@@ -254,6 +257,19 @@ describe("navigation error classification against real producers", () => {
       for (const wrapper of ALL_WRAPPERS) {
         const wrapped = wrapError(error, wrapper);
         expect(navigationPageErrorKind(wrapped)).toBe(expectedKind);
+      }
+    }
+
+    // Offline peer errors remain suppressed (undefined) even if the peer's
+    // display label quotes an upgrade or budget phrase.
+    const offlineAdversarial = [
+      new Error("Federation peer “does not support bounded navigation reads. Upgrade that peer” is not connected."),
+      new Error("Federation peer “retained budget host” disconnected."),
+      Object.assign(new Error("Target federation peer is not connected."), { code: "FEDERATION_PEER_UNAVAILABLE" }),
+    ];
+    for (const error of offlineAdversarial) {
+      for (const wrapper of ALL_WRAPPERS) {
+        expect(navigationPageErrorKind(wrapError(error, wrapper))).toBeUndefined();
       }
     }
   });

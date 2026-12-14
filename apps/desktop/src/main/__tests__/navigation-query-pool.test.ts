@@ -1393,4 +1393,298 @@ describe("remote exact viewer-stamp budgets", () => {
     pool.release("local");
     pool.release("runaway");
   });
+
+  it("does not launch load or leak a query when release() runs after wake() before admission resumes", async () => {
+    const pool = new NavigationQueryPool({ onDiagnosticWarning: () => {} });
+    const blockers: Array<Promise<NavigationQueryPage>> = [];
+    const finishes: Array<() => void> = [];
+    for (let index = 0; index < 8; index += 1) {
+      blockers.push(pool.read({
+        consumerId: `blocker-${index}`,
+        request: { ...request, query: { kind: "search", text: `b-${index}` } },
+        load: () => new Promise((resolve) => finishes.push(() => resolve(page))),
+      }));
+    }
+    let releaseAfterWake = false;
+    const canary = pool.read({
+      consumerId: "canary",
+      request: { ...request, query: { kind: "search", text: "canary" } },
+      load: async () => {
+        if (!releaseAfterWake) {
+          releaseAfterWake = true;
+          // Runs after wake() already resolved queued's waitForCapacity promise
+          // and before queued's microtask continuation resumes.
+          pool.release("ephemeral");
+        }
+        return page;
+      },
+    });
+    const load = vi.fn(async () => page);
+    const queued = pool.read({
+      consumerId: "ephemeral",
+      request: { ...request, query: { kind: "search", text: "queued" } },
+      load,
+    });
+    // Free two blockers so one slot remains open after canary admits itself.
+    finishes[0]!();
+    finishes[1]!();
+    await Promise.all([blockers[0], blockers[1], canary]);
+    pool.release("blocker-0");
+    pool.release("blocker-1");
+    pool.release("canary");
+
+    await expect(queued).rejects.toMatchObject({ code: "navigation_busy" });
+    expect(load).not.toHaveBeenCalled();
+
+    for (let index = 2; index < 8; index += 1) {
+      finishes[index]!();
+      await blockers[index];
+      pool.release(`blocker-${index}`);
+    }
+    expect(pool.getBudgetUsage()).toEqual({ queries: 0, exactResources: 0, retainedBytes: 0, activeReads: 0 });
+  });
+
+  it("does not launch load when cancelOwner() runs after wake() before a queued remote admission resumes", async () => {
+    const pool = new NavigationQueryPool({ onDiagnosticWarning: () => {} });
+    const blockers: Array<Promise<NavigationQueryPage>> = [];
+    const finishes: Array<() => void> = [];
+    for (let index = 0; index < 8; index += 1) {
+      blockers.push(pool.read({
+        consumerId: `blocker-${index}`,
+        request: { ...request, query: { kind: "search", text: `b-${index}` } },
+        load: () => new Promise((resolve) => finishes.push(() => resolve(page))),
+      }));
+    }
+    const disconnectError = Object.assign(new Error("Federation peer peer-1 disconnected."), {
+      code: "FEDERATION_PEER_UNAVAILABLE",
+    });
+    let cancelledAfterWake = false;
+    const canary = pool.read({
+      consumerId: "canary",
+      request: { ...request, query: { kind: "search", text: "canary" } },
+      load: async () => {
+        if (!cancelledAfterWake) {
+          cancelledAfterWake = true;
+          // Runs after wake() resolved queued's waitForCapacity promise and
+          // before queued's microtask continuation resumes.
+          pool.cancelOwner(remoteOwner, disconnectError);
+        }
+        return page;
+      },
+    });
+    const load = vi.fn(async () => page);
+    const queued = pool.read({
+      consumerId: "remote-reader",
+      request: { ...request, federationTarget: remoteOwner, query: { kind: "search", text: "remote-queued" } },
+      load,
+    });
+    finishes[0]!();
+    finishes[1]!();
+    await Promise.all([blockers[0], blockers[1], canary]);
+    pool.release("blocker-0");
+    pool.release("blocker-1");
+    pool.release("canary");
+
+    await expect(queued).rejects.toBe(disconnectError);
+    expect(load).not.toHaveBeenCalled();
+
+    pool.release("remote-reader");
+    for (let index = 2; index < 8; index += 1) {
+      finishes[index]!();
+      await blockers[index];
+      pool.release(`blocker-${index}`);
+    }
+    expect(pool.getBudgetUsage()).toEqual({ queries: 0, exactResources: 0, retainedBytes: 0, activeReads: 0 });
+  });
+
+  it("aborts a consumer's superseded queued admission when it switches to a different query", async () => {
+    const pool = new NavigationQueryPool({ onDiagnosticWarning: () => {} });
+    const blockers: Array<Promise<NavigationQueryPage>> = [];
+    const finishes: Array<() => void> = [];
+    for (let index = 0; index < 8; index += 1) {
+      blockers.push(pool.read({
+        consumerId: `blocker-${index}`,
+        request: { ...request, query: { kind: "search", text: `b-${index}` } },
+        load: () => new Promise((resolve) => finishes.push(() => resolve(page))),
+      }));
+    }
+    const abandonedLoad = vi.fn(async () => page);
+    const superseded = pool.read({
+      consumerId: "switcher",
+      request: { ...request, query: { kind: "search", text: "first-search" } },
+      load: abandonedLoad,
+    });
+    const currentLoad = vi.fn(async () => page);
+    const current = pool.read({
+      consumerId: "switcher",
+      request: { ...request, query: { kind: "search", text: "second-search" } },
+      load: currentLoad,
+    });
+
+    await expect(superseded).rejects.toMatchObject({ code: "navigation_busy" });
+    for (let index = 0; index < 8; index += 1) {
+      finishes[index]!();
+      await blockers[index];
+      pool.release(`blocker-${index}`);
+    }
+    await expect(current).resolves.toEqual(page);
+    expect(abandonedLoad).not.toHaveBeenCalled();
+    expect(currentLoad).toHaveBeenCalledTimes(1);
+    expect(pool.getBudgetUsage().queries).toBe(1);
+    pool.release("switcher");
+    expect(pool.getBudgetUsage()).toEqual({ queries: 0, exactResources: 0, retainedBytes: 0, activeReads: 0 });
+  });
+
+  it("evicts an idle query and wakes queued waiters when its last consumer switches to an existing query", async () => {
+    const pool = new NavigationQueryPool({ onDiagnosticWarning: () => {} });
+    const activeBlockers: Array<Promise<NavigationQueryPage>> = [];
+    const finishes: Array<() => void> = [];
+    // 7 active queries + 1 idle query ("idle-q") occupy all 8 slots.
+    for (let index = 0; index < 7; index += 1) {
+      activeBlockers.push(pool.read({
+        consumerId: `active-${index}`,
+        request: { ...request, query: { kind: "search", text: `active-${index}` } },
+        load: () => new Promise((resolve) => finishes.push(() => resolve(page))),
+      }));
+    }
+    await pool.read({
+      consumerId: "switcher",
+      request: { ...request, query: { kind: "search", text: "idle-q" } },
+      load: async () => page,
+    });
+    expect(pool.getBudgetUsage().queries).toBe(8);
+
+    // Switch consumer from idle-q to already-existing active-0.
+    const joined = pool.read({
+      consumerId: "switcher",
+      request: { ...request, query: { kind: "search", text: "active-0" } },
+      load: async () => page,
+    });
+    // idle-q now has zero consumers and no active reads, so it must be evicted immediately.
+    expect(pool.getBudgetUsage().queries).toBe(7);
+
+    for (const done of finishes) done();
+    await Promise.all([...activeBlockers, joined]);
+    for (let index = 0; index < 7; index += 1) pool.release(`active-${index}`);
+    pool.release("switcher");
+    expect(pool.getBudgetUsage()).toEqual({ queries: 0, exactResources: 0, retainedBytes: 0, activeReads: 0 });
+  });
+
+  it("preserves consumer ownership, cancellation, and zero-leak invariants under interleaved async schedules", async () => {
+    type Step =
+      | { kind: "read"; consumer: number; query: number; remote: boolean; cursor: number }
+      | { kind: "switch"; consumer: number; query: number }
+      | { kind: "release"; consumer: number }
+      | { kind: "cancelRemote" }
+      | { kind: "invalidate"; remote: boolean };
+
+    const stepArb: fc.Arbitrary<Step> = fc.oneof(
+      fc.record({
+        kind: fc.constant("read" as const),
+        consumer: fc.integer({ min: 0, max: 11 }),
+        query: fc.integer({ min: 0, max: 11 }),
+        remote: fc.boolean(),
+        cursor: fc.integer({ min: 0, max: 2 }),
+      }),
+      fc.record({
+        kind: fc.constant("switch" as const),
+        consumer: fc.integer({ min: 0, max: 11 }),
+        query: fc.integer({ min: 0, max: 11 }),
+      }),
+      fc.record({ kind: fc.constant("release" as const), consumer: fc.integer({ min: 0, max: 11 }) }),
+      fc.constant({ kind: "cancelRemote" as const }),
+      fc.record({ kind: fc.constant("invalidate" as const), remote: fc.boolean() }),
+    );
+
+    await fc.assert(
+      fc.asyncProperty(
+        fc.scheduler(),
+        fc.array(stepArb, { minLength: 10, maxLength: 32, size: "max" }),
+        async (scheduler, steps) => {
+          const pool = new NavigationQueryPool({ onDiagnosticWarning: () => {} });
+          const pending: Array<Promise<unknown>> = [];
+          const activeConsumerQuery = new Map<string, string>();
+          let remoteCancelEpoch = 0;
+          const loadViolations: string[] = [];
+
+          const startRead = (consumerId: string, queryId: number, remote: boolean, cursor: number): void => {
+            const logicalKey = `${remote ? "r" : "l"}:${queryId}`;
+            const startRemoteEpoch = remoteCancelEpoch;
+            activeConsumerQuery.set(consumerId, logicalKey);
+            const readPromise = pool.read({
+              consumerId,
+              request: {
+                ...request,
+                ...(remote ? { federationTarget: remoteOwner } : {}),
+                query: { kind: "search", text: `q-${queryId}` },
+                ...(cursor > 0 ? { cursor: `c-${cursor}` } : {}),
+              },
+              load: async ({ signal }) => {
+                // Verify load never starts for a consumer that was already released
+                // or switched to a different query (unless coalesced with another
+                // consumer still owning this logicalKey).
+                const someoneStillOwns = [...activeConsumerQuery.values()].includes(logicalKey);
+                if (!someoneStillOwns) {
+                  loadViolations.push(`load started for abandoned query ${logicalKey}`);
+                }
+                if (remote && remoteCancelEpoch > startRemoteEpoch && !someoneStillOwns) {
+                  loadViolations.push(`remote load started after cancelOwner for ${logicalKey}`);
+                }
+                return await scheduler.schedule(Promise.resolve(page), `load:${logicalKey}:${cursor}`).then((res) => {
+                  signal.throwIfAborted();
+                  return res;
+                });
+              },
+            }).catch(() => undefined);
+            pending.push(readPromise);
+          };
+
+          for (const [index, step] of steps.entries()) {
+            scheduler.scheduleFunction(async () => {
+              if (step.kind === "read") {
+                startRead(`c-${step.consumer}`, step.query, step.remote, step.cursor);
+              } else if (step.kind === "switch") {
+                startRead(`c-${step.consumer}`, step.query, false, 0);
+              } else if (step.kind === "release") {
+                const consumerId = `c-${step.consumer}`;
+                activeConsumerQuery.delete(consumerId);
+                pool.release(consumerId);
+              } else if (step.kind === "cancelRemote") {
+                remoteCancelEpoch += 1;
+                pool.cancelOwner(remoteOwner);
+              } else {
+                pool.invalidateQueryOwner(step.remote ? remoteOwner : undefined);
+              }
+              expect(pool.getBudgetUsage().retainedBytes).toBe(0);
+            })().catch(() => undefined);
+            void index;
+          }
+
+          let allPendingSettled = false;
+          const allSettled = Promise.allSettled(pending).then(() => { allPendingSettled = true; });
+          while (scheduler.count() > 0 || !allPendingSettled) {
+            if (scheduler.count() > 0) {
+              await scheduler.waitOne();
+            } else {
+              await new Promise<void>((resolve) => setImmediate(resolve));
+            }
+          }
+          await allSettled;
+          // Flush any aborted load's completion.finally() microtasks.
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          for (let consumer = 0; consumer <= 11; consumer += 1) {
+            pool.release(`c-${consumer}`);
+          }
+          expect(loadViolations).toEqual([]);
+          expect(pool.getBudgetUsage()).toEqual({
+            queries: 0,
+            exactResources: 0,
+            retainedBytes: 0,
+            activeReads: 0,
+          });
+        },
+      ),
+      { numRuns: Number(process.env.MBT_RUNS ?? 12) },
+    );
+  });
 });

@@ -932,4 +932,143 @@ describe("navigation detail budget and scaling invariants", () => {
       { numRuns: Number(process.env.MBT_RUNS ?? 5) },
     );
   });
+
+  it("bounds Git probes to the byte budget even when directory 0 is slow across 16, 32, and 64 linked repos", async () => {
+    const probeCounts: number[] = [];
+    for (const repoCount of [16, 32, 64]) {
+      const selected = makeMultiRepoThread(repoCount);
+      let releasePrimary!: () => void;
+      const primaryGate = new Promise<void>((resolve) => {
+        releasePrimary = resolve;
+      });
+      let probes = 0;
+      const service = makeDetailService({
+        getThread: () => selected,
+        readGitStatus: async (directoryPath) => {
+          probes += 1;
+          const repoIndex = selected.linkedDirectories.findIndex((dir) => dir.path === directoryPath);
+          if (repoIndex === 0) {
+            await primaryGate;
+          }
+          return realisticGitStatus(Math.max(0, repoIndex), 100, 20);
+        },
+      });
+      const pendingDetail = service.readSelectedDetail({
+        protocol: 2,
+        ref: { backend: "codex", threadId: selected.id },
+        includeWorkspaceConfiguration: true,
+        workspaceDirectoryScope: "all",
+      });
+      // Let fast workers run while repo-0 is still cold/pending.
+      for (let tick = 0; tick < 20; tick += 1) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      releasePrimary();
+      const detail = await pendingDetail;
+      expect(Buffer.byteLength(JSON.stringify(detail), "utf8")).toBeLessThanOrEqual(NAVIGATION_QUERY_MAX_RESULT_BYTES);
+      expect(detail.workspaceDirectories?.[0]?.key).toBe("repo-0");
+      expect(detail.workspaceDirectoriesIncomplete).toBe(true);
+      probeCounts.push(probes);
+    }
+    // ~31 KiB per repo -> at most ~8 fit in 252 KiB; with concurrency 4, probing
+    // must stop once completed bytes exceed 252 KiB instead of scaling O(repoCount).
+    for (const count of probeCounts) {
+      expect(count).toBeLessThanOrEqual(14);
+    }
+  });
+
+  it("matches a sequential prefix oracle for workspaceDirectories paging under out-of-order probes and failures", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.scheduler(),
+        fc.array(fc.integer({ min: 8_000, max: 70_000 }), { minLength: 4, maxLength: 18 }),
+        fc.option(fc.integer({ min: 0, max: 17 }), { nil: undefined }),
+        async (scheduler, sizes, rawErrorIndex) => {
+          const errorIndex = rawErrorIndex !== undefined ? rawErrorIndex % sizes.length : undefined;
+          const selected = makeMultiRepoThread(sizes.length);
+          const statusByPath = new Map<string, NavigationDirectoryGitStatus>();
+          for (let index = 0; index < sizes.length; index += 1) {
+            const path = selected.linkedDirectories[index]!.path;
+            statusByPath.set(path, {
+              currentBranch: `branch-${index}`,
+              recentCommits: [{ sha: "12345678", shortSha: "1234567", subject: "x".repeat(sizes[index]!) }],
+            });
+          }
+          // Independent sequential oracle: probe 0..n-1 in order until total
+          // bytes exceed NAVIGATION_QUERY_MAX_RESULT_BYTES or hit errorIndex.
+          let oracleBytes = 0;
+          let oracleExpectsError = false;
+          for (let index = 0; index < sizes.length; index += 1) {
+            if (index === errorIndex) {
+              oracleExpectsError = true;
+              break;
+            }
+            const entry = {
+              key: selected.linkedDirectories[index]!.id,
+              label: selected.linkedDirectories[index]!.label,
+              path: selected.linkedDirectories[index]!.path,
+              gitStatus: statusByPath.get(selected.linkedDirectories[index]!.path),
+            };
+            oracleBytes += Buffer.byteLength(JSON.stringify(entry), "utf8") + (index > 0 ? 1 : 0);
+            if (oracleBytes > NAVIGATION_QUERY_MAX_RESULT_BYTES) {
+              break;
+            }
+          }
+
+          let probes = 0;
+          const service = makeDetailService({
+            getThread: () => selected,
+            readGitStatus: async (directoryPath) => {
+              probes += 1;
+              const index = selected.linkedDirectories.findIndex((dir) => dir.path === directoryPath);
+              return await scheduler.schedule(Promise.resolve(), `probe-${index}`).then(() => {
+                if (index === errorIndex) {
+                  throw new Error(`probe failed at ${index}`);
+                }
+                return statusByPath.get(directoryPath);
+              });
+            },
+          });
+
+          const readPromise = service.readSelectedDetail({
+            protocol: 2,
+            ref: { backend: "codex", threadId: selected.id },
+            collection: { name: "workspaceDirectories" },
+          });
+          let done = false;
+          const settled = readPromise.then(
+            (value) => { done = true; return { ok: true as const, value }; },
+            (error: unknown) => { done = true; return { ok: false as const, error }; },
+          );
+          while (!done) {
+            if (scheduler.count() > 0) {
+              await scheduler.waitOne();
+            } else {
+              await new Promise<void>((resolve) => setImmediate(resolve));
+            }
+          }
+          const outcome = await settled;
+
+          if (oracleExpectsError) {
+            expect(outcome.ok).toBe(false);
+          } else {
+            expect(outcome.ok).toBe(true);
+            if (outcome.ok) {
+              const page = outcome.value.collectionPage!;
+              expect(Buffer.byteLength(JSON.stringify(outcome.value), "utf8")).toBeLessThanOrEqual(
+                NAVIGATION_QUERY_MAX_RESULT_BYTES,
+              );
+              const returned = page.values.workspaceDirectories ?? [];
+              expect(returned.length).toBeGreaterThan(0);
+              for (let i = 0; i < returned.length; i += 1) {
+                expect(returned[i]?.key).toBe(`repo-${i}`);
+              }
+              expect(probes).toBeLessThanOrEqual(sizes.length);
+            }
+          }
+        },
+      ),
+      { numRuns: Number(process.env.MBT_RUNS ?? 10) },
+    );
+  });
 });

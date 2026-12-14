@@ -113,7 +113,7 @@ function navigationReadCancelled(): NavigationQueryError {
 export class NavigationQueryPool {
   private readonly queries = new Map<string, Query>();
   private readonly wakeups = new Set<() => void>();
-  private readonly admissions = new Map<string, Set<AbortController>>();
+  private readonly admissions = new Map<string, Set<{ key: string; controller: AbortController }>>();
   private readonly admissionsByOwner = new Map<string, Set<AbortController>>();
   private readonly consumerKeys = new Map<string, string>();
   private readonly slowReadThresholdMs: number;
@@ -122,6 +122,7 @@ export class NavigationQueryPool {
   private activeReads = 0;
   private remoteActiveReads = 0;
   private pendingReads = 0;
+  private pendingAdmissions = 0;
 
   constructor(options: NavigationQueryPoolOptions = {}) {
     this.slowReadThresholdMs = options.slowReadThresholdMs ?? DEFAULT_SLOW_READ_THRESHOLD_MS;
@@ -247,12 +248,10 @@ export class NavigationQueryPool {
         }
         throw error;
       });
-    const consumers = new Set(this.consumerKeys.keys());
-    const pendingAdmissions = [...this.admissions.values()].reduce((count, entries) => count + entries.size, 0);
     const reserve = params.threadLinkAdmission === "passive" ? NON_LINK_ADMISSION_RESERVE
       : params.threadLinkAdmission === "incoming" ? INTERACTIVE_ADMISSION_RESERVE : 0;
-    if ((!consumers.has(params.consumerId) && consumers.size >= MAX_CONSUMERS - reserve)
-      || this.pendingReads + pendingAdmissions >= MAX_PENDING_READS - reserve) {
+    if ((!this.consumerKeys.has(params.consumerId) && this.consumerKeys.size >= MAX_CONSUMERS - reserve)
+      || this.pendingReads + this.pendingAdmissions >= MAX_PENDING_READS - reserve) {
       const error = new NavigationQueryError("navigation_busy", "Navigation demand budget is occupied.");
       this.reportDiagnostic("navigation query busy", diagnosticFields("error", { reason: error.message }));
       throw error;
@@ -266,26 +265,43 @@ export class NavigationQueryPool {
       this.reportDiagnostic("navigation query busy", diagnosticFields("error", { reason: error.message }));
       throw error;
     }
-    const admission = new AbortController();
-    const admissions = this.admissions.get(params.consumerId) ?? new Set<AbortController>();
-    admissions.add(admission);
-    this.admissions.set(params.consumerId, admissions);
-    const ownerAdmissions = this.admissionsByOwner.get(params.ownerKey) ?? new Set<AbortController>();
-    ownerAdmissions.add(admission);
-    this.admissionsByOwner.set(params.ownerKey, ownerAdmissions);
     const key = params.key;
     this.consumerKeys.set(params.consumerId, key);
     // One consumer token owns one canonical query. Changing a search or exact
-    // selection releases the previous query instead of retaining every edit.
+    // selection cancels superseded queued admissions and releases the previous
+    // query instead of retaining every edit.
+    const existingAdmissions = this.admissions.get(params.consumerId);
+    if (existingAdmissions) {
+      for (const pendingAdmission of existingAdmissions) {
+        if (pendingAdmission.key !== key) {
+          pendingAdmission.controller.abort(navigationReadCancelled());
+        }
+      }
+    }
+    let releasedOther = false;
     for (const [otherKey, other] of this.queries) {
       if (otherKey === key || !other.consumers.delete(params.consumerId)) continue;
       if (other.consumers.size === 0) {
+        releasedOther = true;
         for (const read of readsOf(other)) {
           if (other.kind === "query" && !read.controller.signal.aborted) listingDiagnostics.link("owner-page", "cancel", read.promise);
           read.controller.abort(navigationReadCancelled());
         }
       }
     }
+    if (releasedOther) {
+      this.evictUnused();
+      this.wake();
+    }
+    const admission = new AbortController();
+    const admissionEntry = { key, controller: admission };
+    const admissions = this.admissions.get(params.consumerId) ?? new Set<{ key: string; controller: AbortController }>();
+    admissions.add(admissionEntry);
+    this.admissions.set(params.consumerId, admissions);
+    this.pendingAdmissions += 1;
+    const ownerAdmissions = this.admissionsByOwner.get(params.ownerKey) ?? new Set<AbortController>();
+    ownerAdmissions.add(admission);
+    this.admissionsByOwner.set(params.ownerKey, ownerAdmissions);
     let query = this.queries.get(key);
     try {
       while (!query) {
@@ -337,6 +353,10 @@ export class NavigationQueryPool {
         }
         try {
           await this.waitForCapacity(deadlineAt, admission.signal);
+          // Re-check cancellation after waking: release(), cancelOwner(), or a
+          // consumer query switch may have aborted this admission in the same
+          // turn after wake() resolved the waiter promise.
+          admission.signal.throwIfAborted();
         } catch (error) {
           if (error instanceof NavigationQueryError && error.code === "navigation_busy" && !admission.signal.aborted) {
             this.reportDiagnostic("navigation query busy", diagnosticFields("error", { reason: error.message }));
@@ -346,7 +366,8 @@ export class NavigationQueryPool {
         query = this.queries.get(key);
       }
     } finally {
-      admissions.delete(admission);
+      admissions.delete(admissionEntry);
+      this.pendingAdmissions -= 1;
       if (admissions.size === 0) this.admissions.delete(params.consumerId);
       ownerAdmissions.delete(admission);
       if (ownerAdmissions.size === 0) this.admissionsByOwner.delete(params.ownerKey);
@@ -461,7 +482,7 @@ export class NavigationQueryPool {
 
   release(consumerId: string): void {
     this.consumerKeys.delete(consumerId);
-    for (const admission of this.admissions.get(consumerId) ?? []) admission.abort(navigationReadCancelled());
+    for (const admission of this.admissions.get(consumerId) ?? []) admission.controller.abort(navigationReadCancelled());
     for (const query of this.queries.values()) {
       query.consumers.delete(consumerId);
       if (query.consumers.size === 0) {
@@ -576,9 +597,9 @@ export class NavigationQueryPool {
     });
   }
 
-  private evictUnused(except?: Query): void {
+  private evictUnused(): void {
     for (const [key, query] of this.queries) {
-      if (query === except || query.consumers.size > 0 || query.reads.size > 0 || query.overtaken.size > 0 || query.active) continue;
+      if (query.consumers.size > 0 || query.reads.size > 0 || query.overtaken.size > 0 || query.active) continue;
       this.queries.delete(key);
     }
   }

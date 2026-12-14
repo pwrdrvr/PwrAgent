@@ -359,8 +359,9 @@ export function navigationPageErrorKind(
     ? error.code
     : undefined;
   if (!message && !code) return undefined;
-  if (code === "FEDERATION_PEER_UNAVAILABLE" || isNavigationPeerUnavailable(message)) return undefined;
+  if (code === "FEDERATION_PEER_UNAVAILABLE" || offlinePeerFailure(message)) return undefined;
   if (code === "navigation_upgrade_required" || OWNER_UPGRADE_CODE_PATTERN.test(message)) return "owner-upgrade";
+  if (isNavigationPeerUnavailable(message)) return undefined;
   if (RETAINED_BUDGET_PATTERN.test(message)) return "page-budget";
   if (VIEWER_UPGRADE_PATTERN.test(message)) return "viewer-upgrade";
   if (OWNER_UPGRADE_PATTERN.test(message)) return "owner-upgrade";
