@@ -972,6 +972,8 @@ export type McpConnectionStatus = McpConnectionRecord & {
   /** In-memory live catalog health, independent of stored authorization. */
   discovery?: {
     state: "untested" | "ready" | "failed";
+    /** True when the last discovery or startup failure was an auth/sign-in error. */
+    authFailed?: boolean;
     lastSuccessAt?: number;
     lastFailure?: {
       at: number;
@@ -1231,10 +1233,13 @@ export function mcpConnectionIdsForNewThread(
 }
 
 export function canSeedNewThreadMcpConnection(
-  connection: Pick<McpConnectionStatus, "enabled" | "configured" | "state" | "autoReauthorize">,
+  connection: Pick<McpConnectionStatus, "enabled" | "configured" | "state" | "autoReauthorize" | "discovery">,
 ): boolean {
   return connection.enabled && (connection.autoReauthorize === true || (
-    connection.configured && connection.state !== "disconnected" && connection.state !== "reauthorization_required"
+    connection.configured
+    && connection.state !== "disconnected"
+    && connection.state !== "reauthorization_required"
+    && !(connection.discovery?.state === "failed" && connection.discovery.authFailed === true)
   ));
 }
 

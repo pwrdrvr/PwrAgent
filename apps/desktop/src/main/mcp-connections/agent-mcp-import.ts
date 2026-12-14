@@ -1046,3 +1046,54 @@ export async function resolveAgentMcpCopyRequests(
 
   return results;
 }
+
+/**
+ * Read active (non-disabled) MCP servers configured directly for a specific
+ * provider CLI (`claude_code` or `codex`) from allowlisted user and project
+ * config files. Used for deduplicating PwrAgent managed bridges against
+ * servers the provider already loads directly; never touches auth files.
+ */
+export async function readProviderConfiguredMcpServers(options: {
+  sourceId: "claude_code" | "codex";
+  homeDir?: string;
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  projectDirectories?: readonly string[];
+}): Promise<DiscoveredAgentMcpEntry[]> {
+  const specs = buildAgentMcpConfigSources(options).filter(
+    (spec) => spec.sourceId === options.sourceId,
+  );
+  const env = options.env ?? process.env;
+  if (options.sourceId === "claude_code" && env.CLAUDE_CONFIG_DIR?.trim()) {
+    const claudeConfigFile = path.join(path.resolve(env.CLAUDE_CONFIG_DIR.trim()), ".claude.json");
+    if (!specs.some((spec) => path.resolve(spec.configPath) === path.resolve(claudeConfigFile))) {
+      const projectDirs = normalizeProjectDirectories(options.projectDirectories);
+      specs.push({
+        sourceId: "claude_code",
+        sourceLabel: "Claude Code",
+        scope: "user",
+        configPath: claudeConfigFile,
+        format: "json_mcp_servers",
+        ...(projectDirs.length > 0 ? { claudeProjectDirectories: projectDirs } : {}),
+      });
+    }
+  }
+  const readResults = await Promise.all(
+    specs.map(async (spec) => ({
+      spec,
+      readResult: await readBoundedConfigFile(spec.configPath),
+    })),
+  );
+  const entries: DiscoveredAgentMcpEntry[] = [];
+  const seenImportIds = new Set<string>();
+  for (const { spec, readResult } of readResults) {
+    if (readResult.status !== "ok") continue;
+    const extracted = extractEntriesFromConfigText(spec, readResult.text);
+    for (const entry of extracted.entries) {
+      if (entry.draft.disabled || seenImportIds.has(entry.importId)) continue;
+      seenImportIds.add(entry.importId);
+      entries.push(entry);
+    }
+  }
+  return entries;
+}

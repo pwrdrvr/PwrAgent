@@ -5,6 +5,8 @@ import { buildPwrAgentMcpInstructions } from "../agent-tools/agent-tool-mcp-serv
 import { PWRAGENT_IMAGE_REPLY_GUIDANCE } from "../agent-tools/agent-tool-router";
 import {
   buildPwrAgentToolSearchDefinition,
+  compactSearchDescription,
+  compactSearchSchema,
   MESSAGING_EAGER_TOOLS,
   PWRAGENT_TOOL_SEARCH_DESCRIPTION,
   searchPwrAgentTools,
@@ -211,14 +213,15 @@ describe("PwrAgent tool discovery", () => {
     expect(results.length).toBeLessThanOrEqual(3);
   });
 
-  it("returns exact schemas and usage instructions for exact tool names", () => {
+  it("returns exact schemas and compacted usage instructions for exact tool names", () => {
     for (const spec of catalog) {
       if (spec.type !== "namespace") continue;
       for (const original of spec.tools) {
         expect(searchPwrAgentTools(catalog, `tools.pwragent__${original.name}`, 1)).toEqual([{
           namespace: "pwragent", name: original.name,
           codeModeName: `pwragent__${original.name}`,
-          description: original.description, inputSchema: original.inputSchema,
+          description: compactSearchDescription(original.description, 480),
+          inputSchema: compactSearchSchema(original.inputSchema as Record<string, unknown>, 100),
         }]);
       }
     }
