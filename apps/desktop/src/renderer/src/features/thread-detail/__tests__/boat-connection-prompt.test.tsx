@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   BOAT_MCP_CONNECTION_ID,
   DEFAULT_BOAT_SANDBOX_POLICY,
-  SANDBOXER_MCP_CONNECTION_ID,
+  PWRSNAP_MCP_CONNECTION_ID,
   type McpConnectionStatus,
 } from "@pwragent/shared/contracts/mcp-connections";
 import type { DesktopApi } from "../../../lib/desktop-api";
@@ -113,10 +113,10 @@ describe("BoatConnectionPrompt", () => {
   });
 
   it("composes onto the thread's other connections", () => {
-    expect(boatConnectionIds([SANDBOXER_MCP_CONNECTION_ID], true))
-      .toEqual([SANDBOXER_MCP_CONNECTION_ID, BOAT_MCP_CONNECTION_ID]);
-    expect(boatConnectionIds([SANDBOXER_MCP_CONNECTION_ID, BOAT_MCP_CONNECTION_ID], false))
-      .toEqual([SANDBOXER_MCP_CONNECTION_ID]);
+    expect(boatConnectionIds([PWRSNAP_MCP_CONNECTION_ID], true))
+      .toEqual([PWRSNAP_MCP_CONNECTION_ID, BOAT_MCP_CONNECTION_ID]);
+    expect(boatConnectionIds([PWRSNAP_MCP_CONNECTION_ID, BOAT_MCP_CONNECTION_ID], false))
+      .toEqual([PWRSNAP_MCP_CONNECTION_ID]);
   });
 });
 

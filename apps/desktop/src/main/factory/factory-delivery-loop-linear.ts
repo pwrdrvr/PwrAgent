@@ -16,7 +16,7 @@ import type {
 } from "@pwragent/shared/factory-delivery-loop";
 import { isLinearMcpServerUrl } from "@pwragent/shared/linear-paste";
 import type { McpConnectionRecord, McpConnectionStatus } from "@pwragent/shared/contracts/mcp-connections";
-import type { SandboxerCleanupTransport } from "../mcp-connections/sandboxer-pr-cleanup";
+import type { SandboxCleanupTransport } from "../mcp-connections/sandbox-pr-cleanup";
 
 const LINEAR_SCOPE_NAME = "pwragent-factory-delivery-loop";
 const STATUS_CACHE_TTL_MS = 5 * 60_000;
@@ -64,7 +64,7 @@ export interface FactoryDeliveryLoopLinearSessionProvider {
     connectionId: string;
     scopeKey: string;
     signal: AbortSignal;
-  }): Promise<SandboxerCleanupTransport>;
+  }): Promise<SandboxCleanupTransport>;
 }
 
 export interface FactoryDeliveryLoopLinearClient {
@@ -852,7 +852,7 @@ export function createFactoryDeliveryLoopLinearClient(
   }
 
   async function resolveExternalBlockerStates(
-    session: SandboxerCleanupTransport,
+    session: SandboxCleanupTransport,
     getIssueTool: string,
     unresolvedRefs: readonly FactoryDeliveryLoopBlockingIssueRef[],
     byId: Map<string, Pick<HydratedLinearIssue, "id" | "key" | "state">>,
@@ -959,7 +959,7 @@ export function createFactoryDeliveryLoopLinearClient(
   }
 
   async function hydrateBlockedByRelations(
-    session: SandboxerCleanupTransport,
+    session: SandboxCleanupTransport,
     toolNames: readonly string[],
     issues: HydratedLinearIssue[],
     rawListPayload: unknown,
@@ -1251,7 +1251,7 @@ export function createFactoryDeliveryLoopLinearClient(
 
   async function withLinearSession<T>(
     signal: AbortSignal,
-    fn: (session: SandboxerCleanupTransport, toolNames: string[]) => Promise<T>,
+    fn: (session: SandboxCleanupTransport, toolNames: string[]) => Promise<T>,
     selectedConnectionIds?: string[],
   ): Promise<T> {
     const connectionIds = selectedConnectionIds ?? selectLinearMcpConnectionIds(await provider.listConnections());
@@ -1260,7 +1260,7 @@ export function createFactoryDeliveryLoopLinearClient(
     }
     let lastError: unknown;
     for (const connectionId of connectionIds) {
-      let session: SandboxerCleanupTransport | undefined;
+      let session: SandboxCleanupTransport | undefined;
       try {
         // Give each session a UUID so concurrent calls within or across
         // instances sharing a profile's MCP broker close only themselves.
@@ -1323,7 +1323,7 @@ export function createFactoryDeliveryLoopLinearClient(
   }
 
   async function loadTeamStatuses(
-    session: SandboxerCleanupTransport,
+    session: SandboxCleanupTransport,
     toolNames: readonly string[],
     teamKey: string | undefined,
   ): Promise<LinearWorkflowStatus[]> {

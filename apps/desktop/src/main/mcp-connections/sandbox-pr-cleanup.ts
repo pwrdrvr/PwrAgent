@@ -9,28 +9,22 @@ import {
 } from "@pwragent/shared/contracts/mcp-connections";
 
 /**
- * Releases the Sandboxer sandboxes a thread created, once every PR attached
- * to the thread has merged or closed.
+ * Releases the compute sandboxes a thread created (for example through Boat),
+ * once every PR attached to the thread has merged or closed.
  *
- * Sandboxer is driven only through its MCP tools, over the gateway's tool-call
- * path, so this works the same whether the connection is the local `sbx mcp`
- * process or a hosted endpoint. The capability comes from the connection's
- * tool list, not a version: `delete_sandbox` when listed, otherwise
- * `stop_sandbox`, which ends compute billing but keeps the snapshot. A
- * stopped sandbox stays pending, and a later cleanup deletes it once the
- * connection lists `delete_sandbox`.
- *
- * Boat's sandboxes are released the same way, through PwrAgent's own Boat
- * server, which lists the same two tool names. Each connection has its own
- * cleanup switch.
+ * Cleanup runs through the connection's MCP tools over the gateway's tool-call
+ * path. The capability comes from the connection's tool list, not a version:
+ * `delete_sandbox` when listed, otherwise `stop_sandbox`, which ends compute
+ * billing but keeps the snapshot. A stopped sandbox stays pending, and a later
+ * cleanup deletes it once the connection lists `delete_sandbox`.
  *
  * Only ids recorded from this thread's own `create_sandbox` results are ever
  * touched. "Not found" counts as already gone. Any other failure leaves the
  * sandbox in place, and it is reported, never thrown.
  */
 
-export const SANDBOXER_DELETE_TOOL = "delete_sandbox";
-export const SANDBOXER_STOP_TOOL = "stop_sandbox";
+export const SANDBOX_DELETE_TOOL = "delete_sandbox";
+export const SANDBOX_STOP_TOOL = "stop_sandbox";
 const CLEANUP_TIMEOUT_MS = 60_000;
 /** How long a tool list without delete_sandbox is trusted before relisting. */
 const NO_DELETE_TOOL_TTL_MS = 60 * 60_000;
@@ -62,20 +56,20 @@ export type SandboxCleanupReport = {
 };
 
 /** One gateway session for PwrAgent's own calls; closed after cleanup. */
-export type SandboxerCleanupTransport = {
+export type SandboxCleanupTransport = {
   listToolNames(): Promise<string[]>;
   callTool(name: string, args: Record<string, unknown>): Promise<CallToolResult>;
   close(): void | Promise<void>;
 };
 
-export type SandboxerPrCleanupOptions = {
+export type SandboxPrCleanupOptions = {
   store: Pick<ThreadSandboxStorage, "pendingForThread" | "markOutcome" | "threadIdsWithPending">;
   openTransport: (params: {
     connectionId: string;
     backend: string;
     threadId: string;
     signal: AbortSignal;
-  }) => Promise<SandboxerCleanupTransport>;
+  }) => Promise<SandboxCleanupTransport>;
   /** The operator's switch for that connection in Settings → Plugins & MCPs. */
   isEnabled: (connectionId: string) => boolean;
   onReport?: (report: SandboxCleanupReport) => void;
@@ -83,7 +77,7 @@ export type SandboxerPrCleanupOptions = {
   timeoutMs?: number;
 };
 
-export class SandboxerPrCleanupService {
+export class SandboxPrCleanupService {
   private readonly inFlight = new Map<string, Promise<SandboxCleanupReport>>();
   /** Per connection: until when its last tool list had no delete_sandbox. */
   private readonly noDeleteToolUntil = new Map<string, number>();
@@ -92,7 +86,7 @@ export class SandboxerPrCleanupService {
   /** Per thread: the last run that did or reported something. */
   private readonly lastReports = new Map<string, SandboxCleanupReport>();
 
-  constructor(private readonly options: SandboxerPrCleanupOptions) {}
+  constructor(private readonly options: SandboxPrCleanupOptions) {}
 
   /** Thread ids that still hold a sandbox, for the startup sweep. */
   threadIdsWithPending(): string[] {
@@ -125,7 +119,7 @@ export class SandboxerPrCleanupService {
    * after a delete, nothing is pending, and the wake must still say what was
    * deleted. A failed thread waits `FAILURE_RETRY_MS`, and a stopped
    * sandbox waits until the connection may list delete_sandbox, so neither
-   * opens a Sandboxer session on every lookup.
+   * opens a sandbox session on every lookup.
    */
   private async run(params: {
     backend: string;
@@ -212,7 +206,7 @@ export class SandboxerPrCleanupService {
     records: ThreadSandboxRecord[];
     signal: AbortSignal;
   }): Promise<SandboxCleanupEntry[]> {
-    let transport: SandboxerCleanupTransport;
+    let transport: SandboxCleanupTransport;
     let tools: string[];
     const service = serviceName(params.connectionId);
     try {
@@ -228,8 +222,8 @@ export class SandboxerPrCleanupService {
       return params.records.map((record) => entry(record, "failed",
         `${service}'s tools could not be listed (${describeError(error)}); left in place.`));
     }
-    const canDelete = tools.includes(SANDBOXER_DELETE_TOOL);
-    const canStop = tools.includes(SANDBOXER_STOP_TOOL);
+    const canDelete = tools.includes(SANDBOX_DELETE_TOOL);
+    const canStop = tools.includes(SANDBOX_STOP_TOOL);
     if (canDelete) {
       this.noDeleteToolUntil.delete(params.connectionId);
     } else {
@@ -260,14 +254,14 @@ export class SandboxerPrCleanupService {
   }
 
   private async release(
-    transport: SandboxerCleanupTransport,
+    transport: SandboxCleanupTransport,
     record: ThreadSandboxRecord,
     mode: "delete" | "stop",
   ): Promise<SandboxCleanupEntry> {
     let result: CallToolResult;
     try {
       result = await transport.callTool(
-        mode === "delete" ? SANDBOXER_DELETE_TOOL : SANDBOXER_STOP_TOOL,
+        mode === "delete" ? SANDBOX_DELETE_TOOL : SANDBOX_STOP_TOOL,
         { sandboxId: record.sandboxId },
       );
     } catch (error) {
@@ -355,9 +349,9 @@ const ACTION_LABELS: Record<SandboxCleanupAction, string> = {
 };
 
 /**
- * The sandbox in a successful `create_sandbox` result. Sandboxer answers
- * with one JSON text block (`{"id":"sb_…","name":…}`); structured content is
- * read first in case it moves there. Anything else records nothing.
+ * The sandbox in a successful `create_sandbox` result (structured content or
+ * one JSON text block such as `{"id":"sb_…","name":…}`). Anything else records
+ * nothing.
  */
 export function readCreatedSandbox(
   result: CallToolResult,
@@ -426,7 +420,7 @@ function describeError(error: unknown): string {
   return truncate(error instanceof Error ? error.message : String(error));
 }
 
-async function closeQuietly(transport: SandboxerCleanupTransport): Promise<void> {
+async function closeQuietly(transport: SandboxCleanupTransport): Promise<void> {
   try {
     await transport.close();
   } catch {

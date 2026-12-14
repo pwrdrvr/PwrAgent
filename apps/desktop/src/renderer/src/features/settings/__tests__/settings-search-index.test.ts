@@ -36,7 +36,7 @@ describe("the Settings search index", () => {
       sectionSlug: "managed-mcp-connections",
       requires: "linear-connection",
     },
-    { kind: "field", label: "Clean up Sandboxer sandboxes when PRs close", section: "plugins", requires: "sandboxer-connection" },
+    { kind: "field", label: "Clean up Boat sandboxes when PRs close", section: "plugins", requires: "boat-connection" },
     { kind: "section", label: "Codex-managed servers", section: "plugins", requires: "codex" },
     // A messaging platform's own page, from `focus === "telegram"`.
     { kind: "field", label: "Bot Token", section: "messaging", page: "telegram" },

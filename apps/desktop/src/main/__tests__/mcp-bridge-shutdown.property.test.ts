@@ -7,7 +7,6 @@ import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { McpConnectionGatewayService } from "../mcp-connections/mcp-connection-gateway-service";
 import { McpConnectionRegistry } from "../mcp-connections/mcp-connection-registry";
-import { sandboxerStub } from "./helpers/sandboxer-stub";
 
 const fixture = vi.hoisted(() => ({
   pause: undefined as ((socketPath: string) => Promise<void>) | undefined,
@@ -28,7 +27,6 @@ it.skipIf(process.platform === "win32")("joins bridge startup before reporting s
   await fc.assert(fc.asyncProperty(fc.integer({ min: 1, max: 5 }), async (turns) => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "pwragent-bridge-close-"));
     const service = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
       leaseManager: null,
       settings: {
         resolvePwrGitMcpCredential: async () => undefined,

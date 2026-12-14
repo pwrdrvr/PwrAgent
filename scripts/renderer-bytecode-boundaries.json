@@ -174,7 +174,6 @@
   "features/thread-detail/McpInventoryPanel.tsx",
   "features/thread-detail/PwrGitConnectionPrompt.tsx",
   "features/thread-detail/PwrSnapConnectionPrompt.tsx",
-  "features/thread-detail/SandboxerConnectionPrompt.tsx",
   "features/thread-detail/ThreadContextPanel.tsx",
   "features/thread-detail/ThreadFindBar.tsx",
   "features/thread-detail/ThreadHeader.tsx",

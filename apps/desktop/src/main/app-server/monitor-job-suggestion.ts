@@ -96,7 +96,7 @@ export const MONITOR_JOB_SUGGESTION =
   + "Use schedule_follow_up when only a time determines the next check. "
   + "For work without a built-in wait, consider using create_monitor_delegation to avoid repeatedly waking this parent model and paying for its accumulated context. "
   + "Give the monitor the target, check interval, completion conditions, and problems to watch for. "
-  + "For a cloud task, include the selected MCP connectionId, sandbox/process IDs, durable paths, and exact read-only status tools (Sandboxer command_status/read_file, never exec). The worker uses search_mcp_tools/call_mcp_tool for those selected connections; verify that the needed tools are discoverable before delegating. "
+  + "For a cloud task, include the selected MCP connectionId, sandbox/process IDs, durable paths, and exact read-only status tools (for example Boat list_sandboxes/read_file, never exec). The worker uses search_mcp_tools/call_mcp_tool for those selected connections; verify that the needed tools are discoverable before delegating. "
   + "It will stop and report back when the task finishes or a specified problem occurs. "
   + "After the monitor, PR watch, or dependency starts, end this turn if no unrelated work remains. "
   + "A monitor cannot inherit a parent-local session or cell ID; give it durable process, log, or status identifiers. "
@@ -124,7 +124,7 @@ export const CLAUDE_MONITOR_JOB_SUGGESTION =
   + "For this thread's PR, call PwrAgent's watch_thread_pull_request instead; it wakes this thread once, on success or failure. "
   + DEPENDENCY_WAIT_GUIDANCE
   + "Use schedule_follow_up when only a time determines the next check. "
-  + "For work without a built-in wait, call create_monitor_delegation. For cloud work, first verify read-only status tools through search_mcp_tools (Sandboxer command_status/read_file, never exec), then include the selected connectionId and durable cloud identifiers in the task. "
+  + "For work without a built-in wait, call create_monitor_delegation. For cloud work, first verify read-only status tools through search_mcp_tools (for example Boat list_sandboxes/read_file, never exec), then include the selected connectionId and durable cloud identifiers in the task. "
   + `Load them with ToolSearch: select:mcp__${PWRAGENT_TOOL_NAMESPACE}__watch_thread_pull_request,`
   + `mcp__${PWRAGENT_TOOL_NAMESPACE}__manage_thread_dependencies,mcp__${PWRAGENT_TOOL_NAMESPACE}__schedule_follow_up,`
   + `mcp__${PWRAGENT_TOOL_NAMESPACE}__create_monitor_delegation. `

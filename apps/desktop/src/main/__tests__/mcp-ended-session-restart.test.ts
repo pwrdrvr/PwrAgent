@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { endedLocalSessionRestart } from "../mcp-connections/mcp-connection-gateway-service";
 
 const RELAY_KINDS = ["pwrsnap", "pwrgit"] as const;
-const KINDS: McpConnectionKind[] = ["remote", ...RELAY_KINDS, "sandboxer", "stdio"];
+const KINDS: McpConnectionKind[] = ["remote", ...RELAY_KINDS, "boat", "stdio"];
 const REFERENCE_OPERATION = "tools/call";
 // Every request a bridge can send for a grant, plus shapes it never sends.
 const OTHER_OPERATIONS: unknown[] = [

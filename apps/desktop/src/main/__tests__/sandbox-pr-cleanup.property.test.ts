@@ -4,7 +4,7 @@ import type { ThreadSandboxRecord } from "@pwragent/owner-core/mcp-connection-st
 import type { StateDb } from "../state/state-db";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { createThreadSandboxStorage } from "../storage/desktop-runtime-storage";
-import { SandboxerPrCleanupService } from "../mcp-connections/sandboxer-pr-cleanup";
+import { SandboxPrCleanupService } from "../mcp-connections/sandbox-pr-cleanup";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
 
 const active = vi.hoisted(() => ({ db: undefined as StateDb | undefined }));
@@ -61,7 +61,7 @@ it("releases only the first creator's eligible resources and shares concurrent c
             else model.set(key, { ...row, status: "stopped", updatedAt: 100 });
           }
         }
-        const service = new SandboxerPrCleanupService({
+        const service = new SandboxPrCleanupService({
           store,
           isEnabled: () => enabled,
           now: () => 100,

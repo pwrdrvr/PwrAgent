@@ -5,7 +5,7 @@ import {
   type FetchLinearPastedImagesResponse,
   type LinearPastedImageData,
 } from "@pwragent/shared/contracts/mcp-connections";
-import type { SandboxerCleanupTransport } from "./sandboxer-pr-cleanup";
+import type { SandboxCleanupTransport } from "./sandbox-pr-cleanup";
 
 /**
  * Fetch the images in text pasted from Linear. Loaded on the first paste that
@@ -39,7 +39,7 @@ export type LinearPastedImagesOptions = {
     connectionId: string;
     scopeKey: string;
     signal: AbortSignal;
-  }) => Promise<Pick<SandboxerCleanupTransport, "callTool" | "close">>;
+  }) => Promise<Pick<SandboxCleanupTransport, "callTool" | "close">>;
   fetch?: typeof globalThis.fetch;
   now?: () => number;
   timeoutMs?: number;

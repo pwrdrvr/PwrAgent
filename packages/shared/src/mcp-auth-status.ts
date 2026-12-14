@@ -1,8 +1,5 @@
 import type { CodexMcpAuthStatus } from "./contracts/agent";
-import {
-  isSandboxerAccountLimited,
-  type McpConnectionStatus,
-} from "./contracts/mcp-connections";
+import type { McpConnectionStatus } from "./contracts/mcp-connections";
 import { isMcpIpcUrl } from "./mcp-ipc-url";
 import {
   describeGithubMcpAccount,
@@ -100,7 +97,7 @@ export function formatMcpAuthStatus(status: CodexMcpAuthStatus): string {
  * PwrAgent here, Codex there.
  */
 export function describeMcpConnectionAuth(
-  connection: Pick<McpConnectionStatus, "configured" | "state"> & Partial<Pick<McpConnectionStatus, "authMode" | "kind" | "serverUrl" | "headers" | "oauthClient" | "sandboxerCliState" | "detail" | "github" | "githubAccount" | "githubSetupProblem">>,
+  connection: Pick<McpConnectionStatus, "configured" | "state"> & Partial<Pick<McpConnectionStatus, "authMode" | "kind" | "serverUrl" | "headers" | "oauthClient" | "detail" | "github" | "githubAccount" | "githubSetupProblem">>,
 ): McpAuthStatusPresentation {
   if (connection.kind === "pwrsnap" || connection.kind === "pwrgit") {
     // PwrAgent starts the app's bundled relay, and the app asks the operator
@@ -223,20 +220,6 @@ export function describeMcpConnectionAuth(
           tone: "warn",
           canSignIn: false,
         };
-  }
-  if (connection.authMode === "local_cli") {
-    // An account that can't start a machine is still signed in. Its own
-    // chip names what the account lacks; this one says the login is fine.
-    const cliState = connection.sandboxerCliState;
-    const signedIn = connection.configured || isSandboxerAccountLimited(cliState);
-    return {
-      label: cliState === "cli_missing" ? "CLI missing"
-        : cliState === "unavailable" ? "Status unavailable"
-        : signedIn ? "Signed in" : "Not signed in",
-      description: connection.detail ?? "Uses the Sandboxer CLI login on this machine.",
-      tone: signedIn ? "ok" : "warn",
-      canSignIn: false,
-    };
   }
   const signedIn =
     connection.configured

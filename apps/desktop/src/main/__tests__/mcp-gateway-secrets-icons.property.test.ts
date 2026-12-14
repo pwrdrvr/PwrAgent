@@ -83,21 +83,6 @@ async function replayGatewaySecretsModel(commands: readonly GatewayCmd[]): Promi
     },
   };
 
-  const sandboxer = {
-    readStatus: async () => ({ configured: false, state: "disconnected" as const }),
-    onStatusChanged: () => () => undefined,
-    startSignIn: async () => {
-      throw new Error("unused");
-    },
-    cancelSignIn: async () => undefined,
-    disconnect: async () => undefined,
-    createTransport: async () => {
-      throw new Error("unused");
-    },
-    getCleanupOnPrClose: () => true,
-    setCleanupOnPrClose: async () => true,
-  };
-
   const fetchFn = async (input: string | URL, init?: RequestInit): Promise<Response> => {
     const url = new URL(input);
     const apiKey = new Headers(init?.headers).get("x-api-key");
@@ -111,11 +96,9 @@ async function replayGatewaySecretsModel(commands: readonly GatewayCmd[]): Promi
   const configPath = path.join(dir, "config.toml");
   const makeService = () => {
     const registry = new McpConnectionRegistry({ configPath });
-    registry.setSandboxerTransport("local_cli");
     return {
       registry,
       service: new McpConnectionGatewayService({
-        sandboxer: sandboxer as never,
         registry,
         settings: settings as never,
         fetchFn,
@@ -361,18 +344,7 @@ describe("MCP gateway secrets & icon cache MBT + scaling probes", () => {
         }),
     });
     const registry = new McpConnectionRegistry({ configPath: path.join(dir, "config.toml") });
-    registry.setSandboxerTransport("local_cli");
     const service = new McpConnectionGatewayService({
-      sandboxer: {
-        readStatus: async () => ({ configured: false, state: "disconnected" as const }),
-        onStatusChanged: () => () => undefined,
-        startSignIn: async () => { throw new Error("unused"); },
-        cancelSignIn: async () => undefined,
-        disconnect: async () => undefined,
-        createTransport: async () => { throw new Error("unused"); },
-        getCleanupOnPrClose: () => true,
-        setCleanupOnPrClose: async () => true,
-      } as never,
       registry,
       settings: {
         getCodexSandboxMode: () => "workspace-write" as const,
@@ -426,18 +398,7 @@ describe("MCP gateway secrets & icon cache MBT + scaling probes", () => {
       },
     });
     const registry = new McpConnectionRegistry({ configPath: path.join(dir, "config.toml") });
-    registry.setSandboxerTransport("local_cli");
     const service = new McpConnectionGatewayService({
-      sandboxer: {
-        readStatus: async () => ({ configured: false, state: "disconnected" as const }),
-        onStatusChanged: () => () => undefined,
-        startSignIn: async () => { throw new Error("unused"); },
-        cancelSignIn: async () => undefined,
-        disconnect: async () => undefined,
-        createTransport: async () => { throw new Error("unused"); },
-        getCleanupOnPrClose: () => true,
-        setCleanupOnPrClose: async () => true,
-      } as never,
       registry,
       settings: {
         getCodexSandboxMode: () => "workspace-write" as const,

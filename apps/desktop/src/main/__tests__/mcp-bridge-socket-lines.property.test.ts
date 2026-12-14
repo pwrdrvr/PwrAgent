@@ -1,4 +1,3 @@
-import { sandboxerStub } from "./helpers/sandboxer-stub";
 import { connect } from "node:net";
 import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -36,7 +35,6 @@ describe("ElicitationWireChannel.receive", () => {
 describe.skipIf(process.platform === "win32")("the gateway bridge socket", () => {
   it("answers every first line exactly once, whatever it holds", async () => {
     const service = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
       bridgeEntryPath: "/test/mcp-connection-bridge.js",
       settings: {
         clearMcpConnectionCredentials: vi.fn(async () => undefined),
@@ -79,7 +77,6 @@ describe.skipIf(process.platform === "win32")("the gateway bridge socket", () =>
 
   it("lets go of a socket that sent an over-limit request once its peer closes", async () => {
     const service = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
       bridgeEntryPath: "/test/mcp-connection-bridge.js",
       settings: {
         clearMcpConnectionCredentials: vi.fn(async () => undefined),

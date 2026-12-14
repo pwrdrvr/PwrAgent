@@ -8,8 +8,7 @@ import type { SettingsSection } from "./settings-nav";
 export type SettingsSearchRequirement =
   | "boat-connection"
   | "codex"
-  | "linear-connection"
-  | "sandboxer-connection";
+  | "linear-connection";
 
 /**
  * One row of `settings-search-index.generated.ts`: a setting or a card, as

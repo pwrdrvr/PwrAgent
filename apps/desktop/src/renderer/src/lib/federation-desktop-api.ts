@@ -134,8 +134,6 @@ export function scopeDesktopApiToFederationTarget(
     connectPwrGit: undefined,
     openPwrGit: undefined,
     openPwrGitDownload: undefined,
-    // The dashboard link signs in with the viewer's own CLI login.
-    openSandboxerLink: undefined,
     // A Boat key is stored on the machine whose threads use it.
     connectBoat: undefined,
     startBoatSignIn: undefined,
