@@ -1024,7 +1024,9 @@ export class AutomaticCommandTokenMiser {
             baselineParentTokenCap: estimateTokenCount(providerCapBytes),
             replacementCharacters: visibleCharacters,
             summary: { summary: passSummary, usefulDetails: [] },
-            summarySource: helperUsage ? "helper_pass_through" : "gate_pass_through",
+            summarySource: decision.decidedBy === "helper" || Boolean(helperUsage || helperRouteReason)
+              ? "helper_pass_through"
+              : "gate_pass_through",
             ...(helperRouteReason ? { helperRouteReason } : {}),
             ...(gateScores ? { gateScores } : {}),
             disposition: "passed_through",
@@ -1135,11 +1137,9 @@ export class AutomaticCommandTokenMiser {
         return;
       }
 
-      // Remove the raw temp output before waking the shell wrapper so agents
-      // (e.g. Antigravity `read_file`) cannot read `pwragent-tm-*.out` directly
-      // after `run_command` returns.
-      await unlink(slot.outPath).catch(() => {});
-
+      // Leave slot.outPath intact until the shell wrapper removes it
+      // synchronously after `cat` completes (with disposeSlot as backstop)
+      // so a racing shell timeout fail-open read of `${out}` cannot ENOENT.
       slot.handle = handle;
       slot.staged = staged;
       slot.deliveredText = digest.text;
@@ -1365,7 +1365,9 @@ export class AutomaticCommandTokenMiser {
                 summary: decision.summary?.trim() || "Passed through unchanged after model evaluation.",
                 usefulDetails: [],
               },
-              summarySource: decision.helperUsage ? "helper_pass_through" : "gate_pass_through",
+              summarySource: decision.decidedBy === "helper" || Boolean(decision.helperUsage || helperRouteReason)
+                ? "helper_pass_through"
+                : "gate_pass_through",
               ...(helperRouteReason ? { helperRouteReason } : {}),
               ...(gateScores ? { gateScores } : {}),
               disposition: "passed_through",

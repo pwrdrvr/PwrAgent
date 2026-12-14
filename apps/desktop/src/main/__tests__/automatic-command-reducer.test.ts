@@ -782,6 +782,8 @@ describe.skipIf(process.platform === "win32")("automatic command Token Miser end
     const respText = await fs.readFile(respPath, "utf8");
     const handle = respText.match(/Output reference: (o\d+) \(/)?.[1];
     expect(handle).toBeDefined();
+    // Node must not prematurely unlink outPath while the shell may still race into fail-open `cat ${out}`.
+    expect((await fs.stat(outPath)).size).toBeGreaterThan(0);
 
     // Prefix collision check: handle "o1" must not confirm against "o10".
     const prefixCollision = await reducer.prepareCommand({
@@ -1922,5 +1924,41 @@ describe.skipIf(process.platform === "win32")("automatic command Token Miser end
     });
     expect(uncataloguedHelperLine.backend).toBe("acp:antigravity");
     expect(uncataloguedHelperLine.provider).toBe("openai");
+
+    // Helper pass_through without tokenUsage (e.g., ACP helper omitting usage)
+    // must still record summarySource="helper_pass_through", never "gate_pass_through".
+    const noUsagePassReducer = new AutomaticCommandTokenMiser({
+      store,
+      isEnabledForThread: async () => true,
+      resolveHelper: () => ({
+        identity: "no-usage-pass-fixture",
+        label: "no-usage pass fixture",
+        enrich: async () => undefined,
+        evaluateAutomatic: async () => ({
+          action: "pass_through",
+          decidedBy: "helper",
+          helperRouteReason: "ungated",
+          summary: "Coherent source output without provider tokenUsage.",
+        }),
+      }),
+    });
+    cleanups.push(() => noUsagePassReducer.close());
+
+    const bigSource = "export const line = 'coherent source code 0123456789';\n".repeat(240);
+    expect(await noUsagePassReducer.reducePostToolUseOutput({
+      backend: "claude",
+      threadId: "t-tel-pass",
+      turnId: "turn-1",
+      toolUseId: "call-no-usage-pass",
+      toolName: "Bash",
+      commandLabel: "node emit-source.mjs",
+      output: bigSource,
+    })).toBeUndefined();
+    const [passMeta] = await store.listMetadata("t-tel-pass");
+    expect(passMeta).toMatchObject({
+      disposition: "passed_through",
+      summarySource: "helper_pass_through",
+      helperRouteReason: "ungated",
+    });
   });
 });

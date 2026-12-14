@@ -73,6 +73,7 @@ export type AutomaticHelperScores = {
 };
 export type AutomaticHelperDecision = {
   action: "pass_through" | "digest" | "summarize";
+  decidedBy?: "gate" | "helper";
   summary?: string;
   note?: string;
   scores?: AutomaticHelperScores;
@@ -418,6 +419,7 @@ export function boundedCommandHelper(settings: Settings, codex: HelperClient,
           });
           return {
             action: "digest",
+            decidedBy: "gate",
             scores,
             note: `This tool invocation may have missed its mark (miss=${scores.miss.toFixed(2)}, summary=${scores.summary.toFixed(2)}, noise=${scores.noise.toFixed(2)}). Inspect the exact output using the handle or re-issue a corrected command.`,
           };
@@ -433,6 +435,7 @@ export function boundedCommandHelper(settings: Settings, codex: HelperClient,
           });
           return {
             action: "pass_through",
+            decidedBy: "gate",
             summary: `Passed through after decision check (noise=${scores.noise.toFixed(2)}, summary=${scores.summary.toFixed(2)}${needsExactText !== undefined ? `, needsExactText=${needsExactText.toFixed(2)}` : ""}).`,
             scores,
           };
@@ -444,7 +447,7 @@ export function boundedCommandHelper(settings: Settings, codex: HelperClient,
           tokenMiserLog.info("Token Miser gate chose deterministic digest (below helper routing threshold)", {
             gate: gate.label, backend: route.origin, threadId: route.threadId, bytes, ...scores,
           });
-          return { action: "digest", scores };
+          return { action: "digest", decidedBy: "gate", scores };
         }
         helperRouteReason = exceedsProviderCap
           ? "over_cap"
@@ -551,6 +554,7 @@ export function boundedCommandHelper(settings: Settings, codex: HelperClient,
       if (parsed?.disposition === "pass_through" && !exceedsProviderCap) {
         return {
           action: "pass_through" as const,
+          decidedBy: "helper" as const,
           summary: summaryText
             ? takeUtf8Prefix(summaryText, 320)
             : "Passed through unchanged after helper evaluation.",
@@ -563,6 +567,7 @@ export function boundedCommandHelper(settings: Settings, codex: HelperClient,
       if (parsed?.disposition === "summarize" && summaryText) {
         return {
           action: "summarize" as const,
+          decidedBy: "helper" as const,
           summary: "Summary: " + takeUtf8Prefix(summaryText, summaryMaxBytes),
           ...(scores ? { scores } : {}),
           ...(helperRouteReason ? { helperRouteReason } : {}),
