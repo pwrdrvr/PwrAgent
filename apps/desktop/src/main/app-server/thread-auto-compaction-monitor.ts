@@ -203,8 +203,18 @@ export class ThreadAutoCompactionMonitor {
    * full-context replay when the dependency fires later.
    */
   notePendingWait(target: { backend: AppServerBackendKind; threadId: string }): void {
-    this.enqueueKnown(target.backend, target.threadId, async (entry) => {
-      if (entry.state.phase !== "armed" || !entry.lastFill) return;
+    const runningNow = this.host.activeTurnId(target) !== undefined;
+    const work = async (entry: ThreadEntry) => {
+      if (entry.state.phase !== "armed") return;
+      const running = this.host.activeTurnId(entry) !== undefined;
+      if (!entry.lastFill) {
+        if (!running) return;
+        await this.apply(entry, {
+          kind: "wait-registered",
+          context: await this.context(entry, { includeSupport: false }),
+        });
+        return;
+      }
       const rules = this.resolveRules();
       const model = entry.lastFill.model ?? entry.lastModel ?? await this.host.resolveThreadModel(entry);
       if (model) entry.lastModel = model;
@@ -216,7 +226,6 @@ export class ThreadAutoCompactionMonitor {
       });
       const preSleepTriggerTokens = entry.threshold?.preSleepTriggerTokens;
       if (preSleepTriggerTokens === undefined) return;
-      const running = this.host.activeTurnId(entry) !== undefined;
       const includeSupport = !running
         && !entry.startReadiness
         && entry.state.lastFill !== undefined
@@ -226,7 +235,9 @@ export class ThreadAutoCompactionMonitor {
         preSleepTriggerTokens,
         context: await this.context(entry, { includeSupport }),
       });
-    });
+    };
+    if (runningNow) this.enqueue(target.backend, target.threadId, work);
+    else this.enqueueKnown(target.backend, target.threadId, work);
   }
 
   observe(event: AgentEvent): void {
@@ -494,6 +505,7 @@ export class ThreadAutoCompactionMonitor {
               triggerTokens: entry.threshold.triggerTokens,
               rearmTokens: entry.threshold.rearmTokens,
               duringTurn: entry.threshold.duringTurn,
+              preSleepTriggerTokens: entry.threshold.preSleepTriggerTokens,
             },
           }
         : {}),

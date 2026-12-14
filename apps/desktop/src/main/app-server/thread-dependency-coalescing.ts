@@ -211,13 +211,21 @@ export function buildCoalescedMessageOrigin(claims: readonly ThreadDependency[])
   };
 }
 
-/** Extracts every unique dependency id carried by a wake message origin (single or coalesced). */
+/**
+ * Extracts every unique dependency id carried by a wake message origin,
+ * including coalesced batches that were subsequently combined inside the
+ * thread turn queue (nested `deliveredMessages`).
+ */
 export function extractDeliveryDependencyIds(origin: AppServerThreadMessageOrigin | undefined): string[] {
   if (!origin) return [];
   const ids = new Set<string>();
-  if (origin.dependencyId) ids.add(origin.dependencyId);
-  for (const member of origin.deliveredMessages ?? []) {
-    if (member.origin.dependencyId) ids.add(member.origin.dependencyId);
-  }
+  const visit = (current: AppServerThreadMessageOrigin | undefined, depth: number): void => {
+    if (!current || depth > 4) return;
+    if (current.dependencyId) ids.add(current.dependencyId);
+    for (const member of current.deliveredMessages ?? []) {
+      visit(member.origin, depth + 1);
+    }
+  };
+  visit(origin, 0);
   return [...ids];
 }

@@ -178,6 +178,8 @@ export type AutoCompactionThresholdInput = {
   rearmTokens: number;
   /** `wait` never steers. */
   duringTurn: "steer" | "wait";
+  /** Live pre-sleep threshold for pending wait barriers, updated as rules or models change. */
+  preSleepTriggerTokens?: number;
 };
 
 export type AutoCompactionInput =
@@ -440,6 +442,9 @@ export function stepAutoCompaction(
         triggerTokens: threshold.triggerTokens,
         rearmTokens: threshold.rearmTokens,
         allowSteer: threshold.duringTurn !== "wait",
+        ...(state.preSleepPending && threshold.preSleepTriggerTokens !== undefined
+          ? { preSleepTriggerTokens: threshold.preSleepTriggerTokens }
+          : {}),
       };
       const below = input.usedTokens < threshold.triggerTokens;
       switch (state.phase) {
@@ -536,6 +541,7 @@ export function stepAutoCompaction(
               return {
                 state: {
                   ...armed(cleared, { clearActivity: true, clearIgnoreTurnEnd: true }),
+                  ...(activityTimestamp !== undefined ? { lastActivityAt: activityTimestamp } : {}),
                   phase: "starting",
                   reason: "pre-sleep",
                   via: "start",
@@ -630,27 +636,32 @@ export function stepAutoCompaction(
 
     case "wait-registered": {
       const triggerTokens = input.preSleepTriggerTokens;
-      if (state.phase !== "armed" || triggerTokens === undefined || !Number.isFinite(triggerTokens) || triggerTokens <= 0) {
+      const validTrigger = triggerTokens !== undefined && Number.isFinite(triggerTokens) && triggerTokens > 0
+        ? triggerTokens
+        : undefined;
+      if (state.phase !== "armed") {
         return { state };
       }
       if (input.context.turnRunning) {
         return {
           state: {
             ...state,
+            ignoreTurnEndId: undefined,
             preSleepPending: true,
-            preSleepTriggerTokens: triggerTokens,
+            ...(validTrigger !== undefined ? { preSleepTriggerTokens: validTrigger } : {}),
           },
         };
       }
       const usedTokens = state.lastFill;
       if (
-        usedTokens !== undefined
-        && usedTokens >= triggerTokens
+        validTrigger !== undefined
+        && usedTokens !== undefined
+        && usedTokens >= validTrigger
         && input.context.canStart === "yes"
       ) {
         return {
           state: {
-            ...armed(state, { clearActivity: true, clearPreSleep: true, clearIgnoreTurnEnd: true }),
+            ...armed(state, { clearPreSleep: true, clearIgnoreTurnEnd: true }),
             phase: "starting",
             reason: "pre-sleep",
             via: "start",
@@ -659,7 +670,7 @@ export function stepAutoCompaction(
           command: {
             kind: "start-compact",
             usedTokens,
-            triggerTokens,
+            triggerTokens: validTrigger,
             reason: "pre-sleep",
           },
         };
@@ -765,11 +776,11 @@ export function stepAutoCompaction(
       }
       if (isProactiveCompactionReason(state.reason)) {
         // If another turn started while our proactive compaction was in flight,
-        // drop the stale idle anchor. For idle-cache-expiry, keep `lastActivityAt`
-        // intact so a backed-off retry can run if the gate opens while warm.
+        // drop the stale idle anchor. Otherwise keep `lastActivityAt` intact so
+        // warm idle-cache-expiry compaction can still run if the gate opens.
         return {
           state: armed(state, {
-            clearActivity: state.reason === "pre-sleep" || state.turnId !== undefined,
+            clearActivity: state.turnId !== undefined,
             clearPreSleep: true,
           }),
         };

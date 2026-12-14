@@ -53,4 +53,29 @@ describe("ThreadDependencyStore coalesced delivery receipts", () => {
       db.close();
     }
   });
+
+  it("recognizes every member dependency id even when ThreadTurnQueue combines two coalesced batches", () => {
+    const db = openInMemoryStateDb();
+    try {
+      const store = new ThreadDependencyStore(db.raw);
+      const batch1 = [sampleDependency("dep-1a"), sampleDependency("dep-1b")];
+      const batch2 = [sampleDependency("dep-2a"), sampleDependency("dep-2b")];
+      const combined = {
+        kind: "pwragent" as const,
+        deliveredMessages: [
+          { origin: buildCoalescedMessageOrigin(batch1), receivedAt: 1_000, inputItemCount: 1 },
+          { origin: buildCoalescedMessageOrigin(batch2), receivedAt: 2_000, inputItemCount: 1 },
+        ],
+      };
+      db.raw.prepare(
+        "INSERT INTO thread_message_origins(backend, thread_id, message_id, created_at, payload) VALUES (?, ?, ?, ?, ?)",
+      ).run(PARENT.backend, PARENT.threadId, "msg-nested-coalesced-1", 2_000, JSON.stringify(combined));
+      for (const claim of [...batch1, ...batch2]) {
+        expect(store.hasDeliveryReceipt(claim), `missing receipt for ${claim.id}`).toBe(true);
+      }
+      expect(store.hasDeliveryReceipt(sampleDependency("dep-missing"))).toBe(false);
+    } finally {
+      db.close();
+    }
+  });
 });

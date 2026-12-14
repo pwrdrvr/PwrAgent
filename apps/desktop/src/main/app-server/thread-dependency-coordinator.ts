@@ -1091,18 +1091,26 @@ export class ThreadDependencyCoordinator {
         return undefined;
       }).catch(() => ({ state: "failed", reason: "The watcher marker could not be safely inspected" })));
     }
-    await Promise.all(waits.map(async (item) => {
-      const observation = item.status === "waiting"
+    const resolved = await Promise.all(waits.map(async (item) => ({
+      item,
+      observation: item.status === "waiting"
         ? await reads.get(JSON.stringify(item.conditions[0]!.localFile))
-        : undefined;
-      if (item.status === "waiting" && !observation) return;
-      await this.serialize(async () => {
+        : undefined,
+    })));
+    const readyToEvaluate = resolved.filter(({ item, observation }) => item.status !== "waiting" || observation !== undefined);
+    if (!readyToEvaluate.length) return;
+    await this.serialize(async () => {
+      const consumers = new Map<string, { backend: AppServerBackendKind; threadId: string }>();
+      for (const { item, observation } of readyToEvaluate) {
         const current = this.options.store.get(item.backend, item.threadId, item.id);
         if (current?.status === "ready" || (current?.status === "waiting" && observation)) {
-          await this.evaluate(current, { localFileObservation: observation });
+          const defer = this.shouldCoalesce(current);
+          await this.evaluate(current, { localFileObservation: observation, deferDispatch: defer });
+          if (defer) consumers.set(identity(current), { backend: current.backend, threadId: current.threadId });
         }
-      });
-    }));
+      }
+      if (consumers.size) await this.flushReadyConsumers(consumers.values());
+    });
   }
 
   async reconcile(): Promise<void> {
@@ -1772,15 +1780,17 @@ export class ThreadDependencyCoordinator {
       || list.some((consumer) =>
         [...(this.admissibleReady.get(identity(consumer))?.values() ?? [])].some((item) => (item.coalesceWindowMs ?? 0) > 0));
     if (mayDebounce) {
+      const targetKeys = new Set(list.map(identity));
       waitingCounts = new Map();
       const rows = activeSnapshot ?? this.options.store.active();
       for (const row of rows) {
+        const k = identity(row);
+        if (!targetKeys.has(k)) continue;
         if (!isCoalesceableAgentDependency(row)) continue;
-        // Re-check live status via admissibleReady/store only for candidate rows that started waiting.
+        // Re-check live status only for candidate waiting rows belonging to flushed consumers.
         if (row.status !== "waiting") continue;
         const live = this.options.store.get(row.backend, row.threadId, row.id);
         if (live?.status !== "waiting") continue;
-        const k = identity(row);
         waitingCounts.set(k, (waitingCounts.get(k) ?? 0) + 1);
       }
     }
@@ -1861,7 +1871,7 @@ export class ThreadDependencyCoordinator {
     const batch = selectCoalescedDeliveryBatch(readyWaits, (item) => buildDependencyPrompt(item).length);
     for (const item of batch) this.unmarkAdmissibleReady(item);
     const status = await this.submitAgentClaimBatch(batch, this.readyEndedCi);
-    if (readyWaits.length > batch.length && status !== "busy") {
+    if ((readyWaits.length > batch.length && status !== "busy") || status === "held") {
       await this.dispatchConsumerReadyWaits(target, { bypassDebounce: true });
     }
   }
@@ -1941,17 +1951,22 @@ export class ThreadDependencyCoordinator {
       endedCiByDelivery?.get(deliveryIdentity(claim)) ?? EMPTY_ENDED_CI;
     try {
       let admissionHold: string | undefined;
+      let heldClaimId: string | undefined;
       const result = await this.options.submit({
         backend: target.backend, threadId: target.threadId,
         ...(ciClaims.length && this.options.stackHold ? {
           canAdmit: async () => {
+            heldClaimId = undefined;
             for (const claim of ciClaims) {
               const endedCi = endedFor(claim);
               admissionHold = await this.options.stackHold?.(claim, endedCi);
               if (!admissionHold && endedCi.size) {
                 admissionHold = await this.settlementHold(claim, endedCi) ?? this.currentDeliveryHold(claim, endedCi);
               }
-              if (admissionHold) return false;
+              if (admissionHold) {
+                heldClaimId = claim.id;
+                return false;
+              }
             }
             return true;
           },
@@ -1982,6 +1997,20 @@ export class ThreadDependencyCoordinator {
       }
       if (result.status === "busy") {
         const restored = await this.saveBatch(liveClaims.map((claim) => [claim, { ...claim, status: "ready" as const }]));
+        if (restored.length && admissionHold && heldClaimId && liveClaims.length > 1) {
+          // One CI wait in the batch hit a stack/settlement hold; keep it held
+          // and return the unheld siblings to admissibleReady so they dispatch immediately.
+          let rearmed = false;
+          for (const item of restored) {
+            if (item.id === heldClaimId) {
+              await this.noteAdmission(item, admissionHold);
+            } else {
+              this.markAdmissibleReady(item);
+              rearmed = true;
+            }
+          }
+          return rearmed ? "held" : "busy";
+        }
         // A refusal holds the consumer until its terminal or idle event, or
         // the owner confirming idle, admits the next ready wait.
         if (restored.length && !admissionHold) this.busyConsumers.add(identity(target));
