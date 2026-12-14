@@ -4571,7 +4571,6 @@ class DesktopAppServerService {
     this.prRefreshContextByThreadKey.delete(threadKey);
     this.prDiscoveryAccessByThreadKey.delete(threadKey);
     this.prDiscoveryLastRefreshedAt.delete(threadKey);
-    this.worktreePathByThreadKey.delete(threadKey);
   }
 
   async refreshOwnedThreadPullRequests(

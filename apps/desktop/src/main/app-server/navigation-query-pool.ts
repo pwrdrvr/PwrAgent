@@ -292,27 +292,31 @@ export class NavigationQueryPool {
         // occupy the entire pool and starve local sidebar reads.
         const remoteCount = entries.filter((entry) => isRemoteOwnerKey(entry.ownerKey)).length;
         const localCount = entries.length - remoteCount;
+        const localLimitReached = isQuery && !isRemote && localCount >= MAX_QUERIES;
         const queryLimitReached = isQuery
           ? isRemote
             ? entries.length >= MAX_QUERIES
-            : localCount >= MAX_QUERIES
+            : localLimitReached
               || entries.length >= MAX_QUERIES + Math.min(remoteCount, LOCAL_RESERVED_QUERIES)
           : entries.length >= MAX_EXACT_RESOURCES;
-        let atLimit = linkLimitReached || queryLimitReached;
+        const atLimit = linkLimitReached || queryLimitReached;
         if (atLimit) {
           // Mounted views own their displayed pages and owner cursors. An idle
           // process cache entry must not reserve admission for their lifetime.
           // Preserve consumer leases separately so eviction cannot bypass the
           // consumer budget or cancel physical work still in progress.
+          let evicted = false;
           for (const [idleKey, idle] of this.queries) {
             if ((idle.kind === "query") !== isQuery
               || (linkLimitReached && idle.threadLinkAdmission !== linkAdmission)
+              || (localLimitReached && isRemoteOwnerKey(idle.ownerKey))
               || idle.active || idle.reads.size || idle.overtaken.size) continue;
             for (const page of idle.pages.values()) this.retainedBytes -= page.bytes;
             this.queries.delete(idleKey);
-            atLimit = false;
+            evicted = true;
             break;
           }
+          if (evicted) continue;
         }
         if (!atLimit) {
           query = { kind: params.kind, queryKind: params.queryKind, threadLinkAdmission: linkAdmission,

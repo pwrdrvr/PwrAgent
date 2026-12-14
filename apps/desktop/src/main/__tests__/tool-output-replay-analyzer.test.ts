@@ -202,6 +202,78 @@ describe("normalized tool-output replay analyzer", () => {
     expect(byItem.get("d-poll-4")).toMatchObject({ noisy: true, noisyReason: "repeat-file-read-polling" });
     expect(byItem.get("d-dup-2")).toMatchObject({ noisy: true, noisyReason: "duplicate-file-read" });
   });
+
+  it("keeps suggestedPrompt bounded when deduplicating raw data: image URLs and preserves polling priority after late reads", () => {
+    const baseTime = 1_750_000_000_000;
+    const dataUrl = `data:image/png;base64,${"A".repeat(220_000)}`;
+    const page: AppServerThreadReplay = {
+      entries: [
+        {
+          type: "activity",
+          id: "inline-img-1",
+          createdAt: baseTime,
+          status: "completed",
+          summary: "Image",
+          details: [{ id: "d-inline-1", kind: "read", label: "Image", images: [{ type: "image", url: dataUrl }] }],
+        },
+        {
+          type: "activity",
+          id: "inline-img-2",
+          createdAt: baseTime + 1_000,
+          status: "completed",
+          summary: "Image",
+          details: [{ id: "d-inline-2", kind: "read", label: "Image", images: [{ type: "image", url: dataUrl }] }],
+        },
+        // 5-read polling burst followed by a single read 10 minutes later on the same range.
+        ...Array.from({ length: 5 }, (_, index) => ({
+          type: "activity" as const,
+          id: `burst-${index}`,
+          createdAt: baseTime + 10_000 + index * 5_000,
+          status: "completed" as const,
+          summary: "Read out.txt",
+          details: [{
+            id: `d-burst-${index}`,
+            kind: "read" as const,
+            label: "Read out.txt",
+            path: "/tmp/out.txt",
+            markdown: "running",
+          }],
+        })),
+        {
+          type: "activity",
+          id: "burst-late",
+          createdAt: baseTime + 10 * 60 * 1_000,
+          status: "completed",
+          summary: "Read out.txt",
+          details: [{
+            id: "d-burst-late",
+            kind: "read",
+            label: "Read out.txt",
+            path: "/tmp/out.txt",
+            markdown: "done",
+          }],
+        },
+      ],
+      messages: [],
+      pagination: { hasPreviousPage: false, supportsPagination: true },
+    };
+
+    const analysis = analyzeNormalizedToolReplay({
+      analyzedAt: baseTime + 11 * 60 * 1_000,
+      backend: "claude",
+      complete: true,
+      pages: [page],
+      threadId: "thread-data-url-and-priority",
+    });
+
+    const byItem = new Map(analysis.invocations.map((inv) => [inv.itemId, inv]));
+    expect(byItem.get("d-inline-1")?.noisyReason).toBe("duplicate-image-read");
+    expect((byItem.get("d-inline-1")?.suggestedPrompt ?? "").length).toBeLessThan(2_000);
+    expect(byItem.get("d-inline-1")?.suggestedPrompt).not.toContain("data:image/png;base64");
+    expect(byItem.get("d-burst-0")?.noisyReason).toBe("repeat-file-read-polling");
+    expect(byItem.get("d-burst-4")?.noisyReason).toBe("repeat-file-read-polling");
+    expect(byItem.get("d-burst-late")?.noisyReason).toBe("duplicate-file-read");
+  });
 });
 
 function replayWithDetail(params: {

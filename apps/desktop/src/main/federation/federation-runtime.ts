@@ -4275,9 +4275,14 @@ export class DesktopFederationRuntime {
     let services: ThreadService[];
     let watchController: AbortController | undefined;
     if (rpc && input.action === "watch") {
-      this.serviceWatchAborts.get(windowId)?.abort();
-      watchController = new AbortController();
-      this.serviceWatchAborts.set(windowId, watchController);
+      // Reuse the active view's AbortController so concurrent watches for the
+      // same view coalesce onto one RPC instead of aborting each other. Only
+      // `leaveThreadServices` (view change / leave / window close) aborts it.
+      watchController = this.serviceWatchAborts.get(windowId);
+      if (!watchController || watchController.signal.aborted) {
+        watchController = new AbortController();
+        this.serviceWatchAborts.set(windowId, watchController);
+      }
     }
     try {
       services = rpc
@@ -4286,12 +4291,10 @@ export class DesktopFederationRuntime {
           : await rpc.request<ThreadService[]>({ method: FEDERATION_SERVICE_METHODS.list, params: thread, timeoutMs: 5000 })
         : await this.threadServices().list(thread);
     } catch (error) {
-      if (input.action === "watch" && !isViewing()) return { services: [], forwards: [], cancelled: true };
-      throw error;
-    } finally {
-      if (watchController && this.serviceWatchAborts.get(windowId) === watchController) {
-        this.serviceWatchAborts.delete(windowId);
+      if (input.action === "watch" && !isViewing()) {
+        return { services: [], forwards: [], cancelled: true };
       }
+      throw error;
     }
     if (input.action === "watch" && !isViewing()) return { services: [], forwards: [], cancelled: true };
     assertViewing();
@@ -6763,6 +6766,10 @@ export class DesktopFederationRuntime {
       if (peer.status === "connected") {
         this.ptyService?.notifyPeerDisconnected(peerId);
       }
+      getDesktopNavigationQueryPool().cancelOwner(
+        { scope: "remote", instanceId: peerId },
+        new FederationPeerUnavailableError(peerId, reason),
+      );
 
       this.publishPeerStatus(
         peerId,
@@ -7316,8 +7323,10 @@ export class DesktopFederationRuntime {
               || (peer.lastConnectedAt !== undefined && peer.lastConnectedAt !== previous.lastConnectedAt))) {
             policyReadInvalidated = true;
           }
-        } else if (previous?.status === "connected") {
-          this.ptyService?.notifyPeerDisconnected(peer.id);
+        } else if (previous?.status === "connected" || this.rpcByPeer.has(peer.id)) {
+          if (previous?.status === "connected") {
+            this.ptyService?.notifyPeerDisconnected(peer.id);
+          }
           this.disconnectRelayedPeer(peer.id, peer.unavailableReason);
         }
         previousPeers.delete(peer.id);

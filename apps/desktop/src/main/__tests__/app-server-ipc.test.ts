@@ -10204,6 +10204,111 @@ describe("app server ipc", () => {
     });
   });
 
+  it("routes federated remote thread PR refresh to the owning peer when it has no local owner context and skips cleanly without treating it as deleted", async () => {
+    const {
+      NAVIGATION_REFRESH_THREAD_PRS_CHANNEL,
+    } = await import("../../shared/ipc");
+    const { getDesktopBackendRegistry } = await import("../app-server/backend-registry");
+    const registry = getDesktopBackendRegistry() as unknown as {
+      getThreadInfo: (ref: { backend: string; threadId: string }) => unknown;
+    };
+    const previousInfo = registry.getThreadInfo;
+    const ownerTarget = { scope: "remote" as const, instanceId: "pwr_m5_max" };
+    try {
+      // Non-owning peer has no local thread row or PR refresh context for this remote thread.
+      registry.getThreadInfo = () => undefined;
+      federationMock.runtime.connectedPeerTargets.mockReturnValue([
+        {
+          target: ownerTarget,
+          label: "Harold-MBP-M5-Max / default",
+          capabilities: ["thread_navigation"],
+        },
+      ]);
+      registerAppServerIpcHandlers();
+
+      // 1. Connected owner with PR context answers via Federation RPC.
+      federationMock.remoteBackend.refreshThreadPullRequests.mockResolvedValueOnce({
+        backend: "claude",
+        threadId: "38b9a621-44ce-41bd-a9ce-2e9ccf685777",
+        provider: "github.com",
+        ghAvailable: true,
+        prs: [],
+      });
+      await expect(
+        handlers.get(NAVIGATION_REFRESH_THREAD_PRS_CHANNEL)?.(
+          { sender: { id: 101 } },
+          {
+            backend: "claude",
+            threadId: "38b9a621-44ce-41bd-a9ce-2e9ccf685777",
+            trigger: "scheduled",
+            branch: "feat/dormer-v3",
+            directoryPaths: ["/Users/harold/pwrdrvr/PwrAgnt"],
+            federationTarget: ownerTarget,
+          },
+        ),
+      ).resolves.toMatchObject({
+        backend: "claude",
+        threadId: "38b9a621-44ce-41bd-a9ce-2e9ccf685777",
+        ghAvailable: true,
+      });
+      expect(federationMock.remoteBackend.refreshThreadPullRequests).toHaveBeenCalledWith({
+        backend: "claude",
+        threadId: "38b9a621-44ce-41bd-a9ce-2e9ccf685777",
+        trigger: "scheduled",
+      });
+
+      // 2. Connected owner throwing legacy missing-context error degrades to no_refresh_context (not thread_not_found).
+      federationMock.remoteBackend.refreshThreadPullRequests.mockRejectedValueOnce(
+        new Error("No owner PR refresh context is available for claude:38b9a621-44ce-41bd-a9ce-2e9ccf685777."),
+      );
+      await expect(
+        handlers.get(NAVIGATION_REFRESH_THREAD_PRS_CHANNEL)?.(
+          { sender: { id: 101 } },
+          {
+            backend: "claude",
+            threadId: "38b9a621-44ce-41bd-a9ce-2e9ccf685777",
+            trigger: "scheduled",
+            branch: "feat/dormer-v3",
+            directoryPaths: ["/Users/harold/pwrdrvr/PwrAgnt"],
+            federationTarget: ownerTarget,
+          },
+        ),
+      ).resolves.toMatchObject({
+        backend: "claude",
+        threadId: "38b9a621-44ce-41bd-a9ce-2e9ccf685777",
+        ghAvailable: false,
+        prs: [],
+        refreshStarted: false,
+        skippedReason: "no_refresh_context",
+      });
+
+      // 3. Disconnected owner skips transiently as remote_peer_unavailable without throwing or marking deleted.
+      federationMock.runtime.connectedPeerTargets.mockReturnValue([]);
+      await expect(
+        handlers.get(NAVIGATION_REFRESH_THREAD_PRS_CHANNEL)?.(
+          { sender: { id: 101 } },
+          {
+            backend: "claude",
+            threadId: "38b9a621-44ce-41bd-a9ce-2e9ccf685777",
+            trigger: "scheduled",
+            branch: "feat/dormer-v3",
+            directoryPaths: ["/Users/harold/pwrdrvr/PwrAgnt"],
+            federationTarget: ownerTarget,
+          },
+        ),
+      ).resolves.toMatchObject({
+        backend: "claude",
+        threadId: "38b9a621-44ce-41bd-a9ce-2e9ccf685777",
+        ghAvailable: false,
+        prs: [],
+        refreshStarted: false,
+        skippedReason: "remote_peer_unavailable",
+      });
+    } finally {
+      registry.getThreadInfo = previousInfo;
+    }
+  });
+
   it("returns thread_not_found or no_refresh_context from refreshOwnedThreadPullRequests instead of throwing", async () => {
     const { appServerService } = await import("../app-server/desktop-app-server-service");
     const { getDesktopBackendRegistry } = await import("../app-server/backend-registry");

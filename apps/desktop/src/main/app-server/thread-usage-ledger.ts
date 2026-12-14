@@ -2783,12 +2783,14 @@ export class ThreadUsageLedger {
       notification: event.notification,
       now,
     });
-    const invocation = toolInvocationFromNotification({
-      backend: event.backend,
-      largeOutputThresholdChars,
-      notification: event.notification,
-      now,
-    }) ?? readBloatDetection?.invocation;
+    const invocation =
+      readBloatDetection?.invocation
+      ?? toolInvocationFromNotification({
+        backend: event.backend,
+        largeOutputThresholdChars,
+        notification: event.notification,
+        now,
+      });
     if (!invocation) {
       return;
     }
@@ -2967,7 +2969,9 @@ export class ThreadUsageLedger {
       event.notification.method === "item/completed"
         ? classifyDeterministicNoisyReason({
             category: invocationWithStreamedOutput.category,
-            isImageRead: invocationWithStreamedOutput.normalizedCommand?.startsWith("view_image ") === true,
+            isImageRead:
+              invocationWithStreamedOutput.normalizedCommand === "view_image"
+              || invocationWithStreamedOutput.normalizedCommand?.startsWith("view_image ") === true,
             largeOutputThresholdChars,
             outputChars: invocationWithStreamedOutput.outputChars,
             outputState: invocationWithStreamedOutput.outputTruncated ? "truncated" : "available",

@@ -1092,7 +1092,14 @@ function readToolArguments(
 
 function readToolOutput(
   item: Record<string, unknown> | undefined,
-): { text?: string; truncated?: boolean; imageCount: number; imageChars: number } {
+  options?: { computeImageFingerprint?: boolean },
+): {
+  text?: string;
+  truncated?: boolean;
+  imageCount: number;
+  imageChars: number;
+  imageFingerprint?: string;
+} {
   const data = readRecord(item?.data);
   const value = [
     item?.aggregatedOutput,
@@ -1111,6 +1118,7 @@ function readToolOutput(
   let text = serializeToolOutputValue(value);
   let imageCount = 0;
   let imageChars = 0;
+  const imagePayloads: string[] = [];
 
   const contentCandidate =
     item?.contentItems
@@ -1120,9 +1128,12 @@ function readToolOutput(
     ?? data?.content_items
     ?? data?.content;
   if (Array.isArray(contentCandidate)) {
-    const extracted = extractContentBlocksPayload(contentCandidate);
+    const extracted = extractContentBlocksPayload(contentCandidate, options?.computeImageFingerprint === true);
     imageCount += extracted.imageCount;
     imageChars += extracted.imageChars;
+    if (extracted.imagePayloads.length > 0) {
+      imagePayloads.push(...extracted.imagePayloads);
+    }
     if (text === undefined && extracted.text !== undefined) {
       text = extracted.text;
     }
@@ -1134,7 +1145,14 @@ function readToolOutput(
       if (!record) continue;
       imageCount += 1;
       const url = readString(record, "url") ?? readString(record, "imageUrl");
-      imageChars += measureImagePayloadChars(url, readString(record, "data"));
+      const rawData = readString(record, "data");
+      imageChars += measureImagePayloadChars(url, rawData);
+      if (options?.computeImageFingerprint) {
+        const payload = rawData || url;
+        if (payload) {
+          imagePayloads.push(payload);
+        }
+      }
     }
   }
   const truncated =
@@ -1144,15 +1162,30 @@ function readToolOutput(
     readBoolean(item, "outputTruncated") ??
     readBoolean(item, "output_truncated") ??
     readBoolean(item, "truncated");
-  return { text, truncated, imageCount, imageChars };
+  const imageFingerprint =
+    options?.computeImageFingerprint && imagePayloads.length > 0
+      ? fingerprintStrings(imagePayloads)
+      : undefined;
+  return {
+    text,
+    truncated,
+    imageCount,
+    imageChars,
+    ...(imageFingerprint ? { imageFingerprint } : {}),
+  };
 }
 
-function extractContentBlocksPayload(blocks: unknown[]): {
+function extractContentBlocksPayload(
+  blocks: unknown[],
+  collectImagePayloads: boolean,
+): {
   text?: string;
   imageCount: number;
   imageChars: number;
+  imagePayloads: string[];
 } {
   const textParts: string[] = [];
+  const imagePayloads: string[] = [];
   let imageCount = 0;
   let imageChars = 0;
   for (const entry of blocks) {
@@ -1177,13 +1210,35 @@ function extractContentBlocksPayload(blocks: unknown[]): {
         readString(block, "data")
         ?? readString(source, "data");
       imageChars += measureImagePayloadChars(imageUrl, rawData);
+      if (collectImagePayloads) {
+        const payload = rawData || imageUrl;
+        if (payload) {
+          imagePayloads.push(payload);
+        }
+      }
     }
   }
   return {
     ...(textParts.length > 0 ? { text: textParts.join("\n") } : {}),
     imageCount,
     imageChars,
+    imagePayloads,
   };
+}
+
+function fingerprintStrings(parts: string[]): string {
+  let hash = 2166136261;
+  let totalLength = 0;
+  for (const part of parts) {
+    totalLength += part.length;
+    for (let i = 0; i < part.length; i += 1) {
+      hash ^= part.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+    hash ^= 0x1f;
+    hash = Math.imul(hash, 16777619);
+  }
+  return `${(hash >>> 0).toString(16).padStart(8, "0")}:${totalLength}`;
 }
 
 function measureImagePayloadChars(
@@ -1309,6 +1364,23 @@ export class FileAndImageReadTracker {
       return undefined;
     }
     const itemType = readString(item, "type");
+    const threadKey = `${params.backend}:${threadId}`;
+
+    // Codex emits file edits as `item.type === "fileChange"` (outside
+    // ACCOUNTED_TOOL_ITEM_TYPES). Invalidate tracked reads before the tool-item
+    // gate so read -> edit -> read sequences are never flagged as duplicates.
+    if (itemType === "fileChange") {
+      const state = this.threads.get(threadKey);
+      if (state) {
+        for (const mutatedPath of extractMutationPaths(item, undefined)) {
+          const normalizedPath = normalizeTrackedPath(mutatedPath);
+          state.fileReadsByPath.delete(normalizedPath);
+          state.imageReadsByPath.delete(normalizedPath);
+        }
+      }
+      return undefined;
+    }
+
     if (!itemType || !ACCOUNTED_TOOL_ITEM_TYPES.has(itemType)) {
       return undefined;
     }
@@ -1323,21 +1395,22 @@ export class FileAndImageReadTracker {
           ?? itemType;
     const lowerTool = rawToolName.toLowerCase();
     const targetPath = extractTargetPath(item, args);
-    const threadKey = `${params.backend}:${threadId}`;
 
     // An edit or write invalidates prior reads of that path so reading before
     // and after modifying a file is never flagged as a duplicate read.
-    if (FILE_MUTATION_TOOL_NAMES.has(lowerTool) && targetPath) {
+    if (FILE_MUTATION_TOOL_NAMES.has(lowerTool)) {
       const state = this.threads.get(threadKey);
       if (state) {
-        const normalizedPath = normalizeTrackedPath(targetPath);
-        state.fileReadsByPath.delete(normalizedPath);
-        state.imageReadsByPath.delete(normalizedPath);
+        for (const mutatedPath of extractMutationPaths(item, args)) {
+          const normalizedPath = normalizeTrackedPath(mutatedPath);
+          state.fileReadsByPath.delete(normalizedPath);
+          state.imageReadsByPath.delete(normalizedPath);
+        }
       }
       return undefined;
     }
 
-    const output = readToolOutput(item);
+    const output = readToolOutput(item, { computeImageFingerprint: !targetPath });
     const isImageRead = isImageReadItem({
       imageCount: output.imageCount,
       itemType,
@@ -1349,40 +1422,76 @@ export class FileAndImageReadTracker {
       return undefined;
     }
     const now = params.now ?? Date.now();
-    const invocation = toolInvocationFromNotification({
+    const itemId = readString(item, "id") ?? `tool:${now}`;
+    const invocationId = buildToolInvocationId({
       backend: params.backend,
-      includeSmallTools: true,
-      largeOutputThresholdChars: params.largeOutputThresholdChars,
-      notification: params.notification,
-      now,
+      itemId,
+      threadId,
+      turnId: notificationParams.turnId,
     });
-    if (!invocation) {
-      return undefined;
-    }
+    const outputChars = (output.text?.length ?? 0) + output.imageChars;
 
-    const trackedPath = normalizeTrackedPath(targetPath ?? invocation.normalizedCommand ?? rawToolName);
-    const state = this.getOrCreateThreadState(threadKey);
+    // For pathless image outputs (e.g. MCP screenshots), key duplicate tracking
+    // by content fingerprint so two distinct screenshots are never falsely
+    // flagged as duplicates while two identical ones still are.
+    const trackedPath = targetPath
+      ? normalizeTrackedPath(targetPath)
+      : isImageRead
+        ? output.imageFingerprint
+          ? `inline-image:${output.imageFingerprint}`
+          : undefined
+        : undefined;
+    const buildInvocation = (): ThreadToolInvocationRecord | undefined =>
+      toolInvocationFromNotification({
+        backend: params.backend,
+        includeSmallTools: true,
+        largeOutputThresholdChars: params.largeOutputThresholdChars,
+        notification: params.notification,
+        now,
+      });
+
     const entry: TrackedReadEntry = {
-      invocationId: invocation.invocationId,
+      invocationId,
       observedAt: now,
-      outputChars: invocation.outputChars,
+      outputChars,
       rangeKey: formatReadRangeSuffix(args) || "full",
     };
 
     if (isImageRead) {
+      if (!trackedPath) {
+        if (outputChars >= OVERSIZED_IMAGE_READ_CHARS) {
+          const invocation = buildInvocation();
+          if (!invocation) return undefined;
+          return this.buildReadBloatDetection({
+            history: [entry],
+            invocation,
+            kind: "large-output",
+            noisyReason: "oversized-image-read",
+            now,
+            severity: "critical",
+            targetPath: invocation.normalizedCommand ?? rawToolName,
+          });
+        }
+        return undefined;
+      }
+      const state = this.getOrCreateThreadState(threadKey);
       const history = this.appendPathEntry(state.imageReadsByPath, trackedPath, entry);
       if (history.length >= DUPLICATE_IMAGE_READ_THRESHOLD) {
+        const invocation = buildInvocation();
+        if (!invocation) return undefined;
         return this.buildReadBloatDetection({
           history,
           invocation,
           kind: "large-output",
           noisyReason: "duplicate-image-read",
           now,
-          severity: invocation.outputChars >= OVERSIZED_IMAGE_READ_CHARS ? "critical" : "warning",
+          severity: outputChars >= OVERSIZED_IMAGE_READ_CHARS ? "critical" : "warning",
           targetPath: trackedPath,
         });
       }
-      if (invocation.outputChars >= OVERSIZED_IMAGE_READ_CHARS) {
+      if (outputChars >= OVERSIZED_IMAGE_READ_CHARS) {
+        const invocation = buildInvocation();
+        if (!invocation) return undefined;
         return this.buildReadBloatDetection({
           history: [entry],
           invocation,
@@ -1396,6 +1505,10 @@ export class FileAndImageReadTracker {
       return undefined;
     }
 
+    if (!trackedPath) {
+      return undefined;
+    }
+    const state = this.getOrCreateThreadState(threadKey);
     const history = this.appendPathEntry(state.fileReadsByPath, trackedPath, entry);
     const lookbackSince = now - NOISY_POLL_LOOKBACK_MS;
     const recentWindow = history
@@ -1411,6 +1524,8 @@ export class FileAndImageReadTracker {
           && interval <= NOISY_POLL_MAX_INTERVAL_MS,
       );
       if (pollLikeIntervals.length >= NOISY_POLL_MIN_INVOCATIONS - 1) {
+        const invocation = buildInvocation();
+        if (!invocation) return undefined;
         const averageIntervalMs = Math.round(
           intervals.reduce((sum, value) => sum + value, 0) / intervals.length,
         );
@@ -1432,6 +1547,8 @@ export class FileAndImageReadTracker {
       sameRangeReads.length >= DUPLICATE_EXACT_FILE_READ_THRESHOLD
       || history.length >= DUPLICATE_ANY_FILE_READ_THRESHOLD
     ) {
+      const invocation = buildInvocation();
+      if (!invocation) return undefined;
       const matched = sameRangeReads.length >= DUPLICATE_EXACT_FILE_READ_THRESHOLD
         ? sameRangeReads
         : history;
@@ -1534,6 +1651,14 @@ export class FileAndImageReadTracker {
       params.invocation.threadId,
       params.invocation.turnId ?? "no-turn",
     ].join(":");
+    const firstObservedAt = params.history.reduce(
+      (min, item) => Math.min(min, item.observedAt),
+      params.history[0]!.observedAt,
+    );
+    const lastObservedAt = params.history.reduce(
+      (max, item) => Math.max(max, item.observedAt),
+      params.history[0]!.observedAt,
+    );
     return {
       alert: {
         alertId,
@@ -1541,11 +1666,11 @@ export class FileAndImageReadTracker {
         backend: params.invocation.backend,
         createdAt: params.now,
         estimatedOutputTokens,
-        firstObservedAt: params.history[0]!.observedAt,
+        firstObservedAt,
         invocationCount: params.history.length,
         invocationIds: params.history.map((item) => item.invocationId),
         kind: params.kind,
-        lastObservedAt: params.history[params.history.length - 1]!.observedAt,
+        lastObservedAt,
         message,
         severity: params.severity,
         suggestedPrompt,
@@ -1574,6 +1699,43 @@ export class FileAndImageReadTracker {
 
 function normalizeTrackedPath(rawPath: string): string {
   return redactCommandText(rawPath.replace(/\\/g, "/").trim());
+}
+
+function extractMutationPaths(
+  item: Record<string, unknown>,
+  args: Record<string, unknown> | undefined,
+): string[] {
+  const paths = new Set<string>();
+  const direct = extractTargetPath(item, args);
+  if (direct) {
+    paths.add(direct);
+  }
+  const changes = item.changes ?? readRecord(item.data)?.changes;
+  if (Array.isArray(changes)) {
+    for (const change of changes) {
+      const record = readRecord(change);
+      const changePath =
+        readString(record, "path")
+        ?? readString(record, "filePath")
+        ?? readString(record, "file_path");
+      if (changePath?.trim()) {
+        paths.add(changePath.trim());
+      }
+    }
+  }
+  const patchText =
+    readString(args, "patch")
+    ?? readString(args, "input")
+    ?? readString(item, "patch");
+  if (patchText) {
+    for (const match of patchText.matchAll(/^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s+(.+)$/gm)) {
+      const patchPath = match[1]?.trim();
+      if (patchPath) {
+        paths.add(patchPath);
+      }
+    }
+  }
+  return [...paths];
 }
 
 function serializeToolOutputValue(value: unknown): string | undefined {

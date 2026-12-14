@@ -289,8 +289,15 @@ function extractReplayReadTarget(
     };
   }
   if (isImageRead && detail.images?.[0]?.url) {
+    const alt = detail.images[0].alt?.trim();
+    const url = detail.images[0].url;
+    const safeTarget = alt
+      ? normalizeReplayPath(alt)
+      : url.startsWith("data:")
+        ? `inline-image:${deterministicFindingId([url]).slice("history-tool:".length)}:${url.length}`
+        : normalizeReplayPath(url);
     return {
-      targetPath: detail.images[0].alt?.trim() || detail.images[0].url,
+      targetPath: safeTarget,
       rangeKey: "full",
     };
   }
@@ -303,6 +310,147 @@ function extractReplayReadTarget(
     };
   }
   return undefined;
+}
+
+type ReplayFileReadEvent = {
+  invocationId: string;
+  observedAt: number;
+  rangeKey: string;
+};
+
+type ReplayImageReadEvent = {
+  invocationId: string;
+  observedAt: number;
+};
+
+function isPollLikeFileReadInterval(intervalMs: number): boolean {
+  return (
+    intervalMs >= FILE_READ_POLL_MIN_INTERVAL_MS
+    && intervalMs <= FILE_READ_POLL_MAX_INTERVAL_MS
+  );
+}
+
+function flushFileReadSegment(
+  targetPath: string,
+  segment: ReplayFileReadEvent[],
+  flag: (invocationId: string, noisyReason: string, reasonText: string) => void,
+): void {
+  if (segment.length === 0) return;
+
+  let sorted = true;
+  for (let i = 1; i < segment.length; i += 1) {
+    if (segment[i]!.observedAt < segment[i - 1]!.observedAt) {
+      sorted = false;
+      break;
+    }
+  }
+  const ordered = sorted
+    ? segment
+    : [...segment].sort((left, right) => left.observedAt - right.observedAt);
+
+  // Two-pointer sliding window + difference array flags every invocation in a
+  // 5-read polling burst in O(k) without downgrading earlier bursts when later
+  // reads happen outside the 5-minute window.
+  const pollingIds = new Set<string>();
+  if (ordered.length >= POLLING_MIN_CASES) {
+    const pollDiff = new Int32Array(ordered.length + 1);
+    let left = 0;
+    let pollIntervalsInWindow = 0;
+    for (let right = 1; right < ordered.length; right += 1) {
+      if (isPollLikeFileReadInterval(ordered[right]!.observedAt - ordered[right - 1]!.observedAt)) {
+        pollIntervalsInWindow += 1;
+      }
+      while (
+        left < right
+        && ordered[right]!.observedAt - ordered[left]!.observedAt > FILE_READ_POLL_LOOKBACK_MS
+      ) {
+        if (isPollLikeFileReadInterval(ordered[left + 1]!.observedAt - ordered[left]!.observedAt)) {
+          pollIntervalsInWindow -= 1;
+        }
+        left += 1;
+      }
+      if (
+        right - left + 1 >= POLLING_MIN_CASES
+        && pollIntervalsInWindow >= POLLING_MIN_CASES - 1
+      ) {
+        pollDiff[left] += 1;
+        pollDiff[right + 1] -= 1;
+      }
+    }
+    let activeDepth = 0;
+    for (let i = 0; i < ordered.length; i += 1) {
+      activeDepth += pollDiff[i]!;
+      if (activeDepth > 0) {
+        const id = ordered[i]!.invocationId;
+        if (!pollingIds.has(id)) {
+          pollingIds.add(id);
+          flag(
+            id,
+            "repeat-file-read-polling",
+            `repeated file-read polling on ${targetPath}`,
+          );
+        }
+      }
+    }
+  }
+
+  const rangeCounts = new Map<string, number>();
+  for (const item of segment) {
+    rangeCounts.set(item.rangeKey, (rangeCounts.get(item.rangeKey) ?? 0) + 1);
+  }
+  const flaggedDuplicates = new Set<string>();
+  for (const item of segment) {
+    if (pollingIds.has(item.invocationId) || flaggedDuplicates.has(item.invocationId)) {
+      continue;
+    }
+    const rangeCount = rangeCounts.get(item.rangeKey) ?? 0;
+    if (rangeCount >= DUPLICATE_EXACT_FILE_READ_THRESHOLD) {
+      flaggedDuplicates.add(item.invocationId);
+      flag(
+        item.invocationId,
+        "duplicate-file-read",
+        `duplicate file read of ${targetPath} (${rangeCount}x without edit)`,
+      );
+    } else if (segment.length >= DUPLICATE_ANY_FILE_READ_THRESHOLD) {
+      flaggedDuplicates.add(item.invocationId);
+      flag(
+        item.invocationId,
+        "duplicate-file-read",
+        `duplicate file read of ${targetPath} (${segment.length}x without edit)`,
+      );
+    }
+  }
+}
+
+function flushImageReadSegment(
+  targetPath: string,
+  segment: ReplayImageReadEvent[],
+  invocationsById: Map<string, ThreadToolInvocationRecord>,
+  flag: (invocationId: string, noisyReason: string, reasonText: string) => void,
+): void {
+  if (segment.length === 0) return;
+  if (segment.length >= DUPLICATE_IMAGE_READ_THRESHOLD) {
+    const flagged = new Set<string>();
+    for (const item of segment) {
+      if (flagged.has(item.invocationId)) continue;
+      flagged.add(item.invocationId);
+      flag(
+        item.invocationId,
+        "duplicate-image-read",
+        `duplicate image read of ${targetPath} (${segment.length}x in thread)`,
+      );
+    }
+    return;
+  }
+  const sole = segment[0]!;
+  const record = invocationsById.get(sole.invocationId);
+  if (record && record.outputChars >= OVERSIZED_IMAGE_READ_CHARS && !record.noisyReason) {
+    flag(
+      sole.invocationId,
+      "oversized-image-read",
+      `oversized image read of ${targetPath}`,
+    );
+  }
 }
 
 function markDuplicateAndPollingReads(
@@ -319,8 +467,8 @@ function markDuplicateAndPollingReads(
       }
   >,
 ): void {
-  const fileReads = new Map<string, Array<{ invocationId: string; observedAt: number; rangeKey: string }>>();
-  const imageReads = new Map<string, Array<{ invocationId: string; observedAt: number }>>();
+  const fileReads = new Map<string, ReplayFileReadEvent[]>();
+  const imageReads = new Map<string, ReplayImageReadEvent[]>();
   const flag = (invocationId: string, noisyReason: string, reasonText: string): void => {
     const record = invocationsById.get(invocationId);
     if (!record) return;
@@ -333,78 +481,46 @@ function markDuplicateAndPollingReads(
   };
   for (const event of events) {
     if (event.kind === "mutation") {
-      fileReads.delete(event.targetPath);
-      imageReads.delete(event.targetPath);
+      const pendingFiles = fileReads.get(event.targetPath);
+      if (pendingFiles) {
+        flushFileReadSegment(event.targetPath, pendingFiles, flag);
+        fileReads.delete(event.targetPath);
+      }
+      const pendingImages = imageReads.get(event.targetPath);
+      if (pendingImages) {
+        flushImageReadSegment(event.targetPath, pendingImages, invocationsById, flag);
+        imageReads.delete(event.targetPath);
+      }
       continue;
     }
     if (event.isImage) {
-      const list = [...(imageReads.get(event.targetPath) ?? []), {
+      let list = imageReads.get(event.targetPath);
+      if (!list) {
+        list = [];
+        imageReads.set(event.targetPath, list);
+      }
+      list.push({
         invocationId: event.invocationId,
         observedAt: event.observedAt,
-      }];
-      imageReads.set(event.targetPath, list);
-      const record = invocationsById.get(event.invocationId);
-      if (record && record.outputChars >= OVERSIZED_IMAGE_READ_CHARS && !record.noisyReason) {
-        flag(
-          event.invocationId,
-          "oversized-image-read",
-          `oversized image read of ${event.targetPath}`,
-        );
-      }
-      if (list.length >= DUPLICATE_IMAGE_READ_THRESHOLD) {
-        for (const item of list) {
-          flag(
-            item.invocationId,
-            "duplicate-image-read",
-            `duplicate image read of ${event.targetPath} (${list.length}x in thread)`,
-          );
-        }
-      }
+      });
       continue;
     }
-    const list = [...(fileReads.get(event.targetPath) ?? []), {
+    let list = fileReads.get(event.targetPath);
+    if (!list) {
+      list = [];
+      fileReads.set(event.targetPath, list);
+    }
+    list.push({
       invocationId: event.invocationId,
       observedAt: event.observedAt,
       rangeKey: event.rangeKey,
-    }];
-    fileReads.set(event.targetPath, list);
-    const recent = list
-      .filter((item) => item.observedAt >= event.observedAt - FILE_READ_POLL_LOOKBACK_MS)
-      .sort((left, right) => left.observedAt - right.observedAt);
-    if (recent.length >= POLLING_MIN_CASES) {
-      const intervals = recent
-        .slice(1)
-        .map((item, idx) => item.observedAt - recent[idx]!.observedAt);
-      const pollLike = intervals.filter(
-        (interval) =>
-          interval >= FILE_READ_POLL_MIN_INTERVAL_MS
-          && interval <= FILE_READ_POLL_MAX_INTERVAL_MS,
-      );
-      if (pollLike.length >= POLLING_MIN_CASES - 1) {
-        for (const item of recent) {
-          flag(
-            item.invocationId,
-            "repeat-file-read-polling",
-            `repeated file-read polling on ${event.targetPath}`,
-          );
-        }
-        continue;
-      }
-    }
-    const sameRange = list.filter((item) => item.rangeKey === event.rangeKey);
-    if (
-      sameRange.length >= DUPLICATE_EXACT_FILE_READ_THRESHOLD
-      || list.length >= DUPLICATE_ANY_FILE_READ_THRESHOLD
-    ) {
-      const matched = sameRange.length >= DUPLICATE_EXACT_FILE_READ_THRESHOLD ? sameRange : list;
-      for (const item of matched) {
-        flag(
-          item.invocationId,
-          "duplicate-file-read",
-          `duplicate file read of ${event.targetPath} (${matched.length}x without edit)`,
-        );
-      }
-    }
+    });
+  }
+  for (const [targetPath, segment] of fileReads) {
+    flushFileReadSegment(targetPath, segment, flag);
+  }
+  for (const [targetPath, segment] of imageReads) {
+    flushImageReadSegment(targetPath, segment, invocationsById, flag);
   }
 }
 
@@ -426,7 +542,12 @@ function markRepeatedPolling(invocations: ThreadToolInvocationRecord[]): void {
   for (const invocation of invocations) {
     if (invocation.category !== "polling") continue;
     const key = invocation.turnId ?? "no-turn";
-    byTurn.set(key, [...(byTurn.get(key) ?? []), invocation]);
+    let list = byTurn.get(key);
+    if (!list) {
+      list = [];
+      byTurn.set(key, list);
+    }
+    list.push(invocation);
   }
   for (const records of byTurn.values()) {
     if (records.length < POLLING_MIN_CASES) continue;

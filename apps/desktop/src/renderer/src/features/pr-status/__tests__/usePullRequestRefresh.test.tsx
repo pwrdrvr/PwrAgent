@@ -592,4 +592,83 @@ describe("usePullRequestRefresh", () => {
       vi.useRealTimers();
     }
   });
+
+  it("routes federated remote thread PR refresh to the owning instance, stops 60s retries on no_refresh_context, and retries transient disconnects", async () => {
+    vi.useFakeTimers();
+    try {
+      const ownerTarget = { scope: "remote" as const, instanceId: "pwr_m5_max" };
+      const remoteThread = buildThread({
+        id: "38b9a621-44ce-41bd-a9ce-2e9ccf685777",
+        source: "claude",
+        gitBranch: "feat/dormer-v3",
+        prs: [],
+        federation: {
+          instanceLabel: "Harold-MBP-M5-Max",
+          ref: {
+            target: ownerTarget,
+            backend: "claude",
+            threadId: "38b9a621-44ce-41bd-a9ce-2e9ccf685777",
+          },
+        },
+      });
+      const onRefreshNavigation = vi.fn(async () => undefined);
+      let calls = 0;
+      const refreshThreadPullRequests = vi.fn(async () => {
+        calls += 1;
+        // First call: owning peer temporarily offline (transient — must NOT suppress).
+        if (calls === 1) {
+          return buildResponse({
+            backend: "claude",
+            threadId: remoteThread.id,
+            ghAvailable: false,
+            prs: [],
+            refreshStarted: false,
+            skippedReason: "remote_peer_unavailable",
+          });
+        }
+        // Second call: owning peer online but thread has no owner PR refresh context.
+        return buildResponse({
+          backend: "claude",
+          threadId: remoteThread.id,
+          ghAvailable: false,
+          prs: [],
+          refreshStarted: false,
+          skippedReason: "no_refresh_context",
+        });
+      });
+      const desktopApi = {
+        refreshThreadPullRequests,
+      } satisfies DesktopApi;
+
+      renderHook(() =>
+        usePullRequestRefresh({
+          desktopApi,
+          onRefreshNavigation,
+          selectedThread: remoteThread,
+        }),
+      );
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(refreshThreadPullRequests).toHaveBeenCalledTimes(1);
+      expect(refreshThreadPullRequests).toHaveBeenLastCalledWith({
+        backend: "claude",
+        threadId: remoteThread.id,
+        trigger: "scheduled",
+        branch: "feat/dormer-v3",
+        directoryPaths: ["/repo"],
+        federationTarget: ownerTarget,
+      });
+
+      // After 60s, retries because remote_peer_unavailable is transient, then receives no_refresh_context.
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(refreshThreadPullRequests).toHaveBeenCalledTimes(2);
+
+      // Subsequent 5 minutes must NOT keep polling every minute.
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      expect(refreshThreadPullRequests).toHaveBeenCalledTimes(2);
+      expect(onRefreshNavigation).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

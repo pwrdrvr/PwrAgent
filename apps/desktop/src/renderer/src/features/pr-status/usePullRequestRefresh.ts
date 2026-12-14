@@ -73,7 +73,9 @@ export function usePullRequestRefresh(params: {
   const activeIntervalRef = useRef<{ key: string; id: number } | undefined>(undefined);
 
   const suppressRefreshKey = useCallback((requestKey: string): void => {
+    scheduledFailureCountsRef.current.delete(requestKey);
     const suppressed = suppressedRefreshKeysRef.current;
+    suppressed.delete(requestKey);
     suppressed.add(requestKey);
     while (suppressed.size > MAX_SUPPRESSED_REFRESH_KEYS) {
       const oldest = suppressed.values().next().value;
@@ -135,10 +137,18 @@ export function usePullRequestRefresh(params: {
         })
         .catch((error: unknown) => {
           if (trigger === "scheduled" && requestKey) {
-            const failures = (scheduledFailureCountsRef.current.get(requestKey) ?? 0) + 1;
-            scheduledFailureCountsRef.current.set(requestKey, failures);
+            const counts = scheduledFailureCountsRef.current;
+            const failures = (counts.get(requestKey) ?? 0) + 1;
             if (isPermanentRefreshError(error) || failures >= MAX_CONSECUTIVE_SCHEDULED_FAILURES) {
               suppressRefreshKey(requestKey);
+            } else {
+              counts.delete(requestKey);
+              counts.set(requestKey, failures);
+              while (counts.size > MAX_SUPPRESSED_REFRESH_KEYS) {
+                const oldest = counts.keys().next().value;
+                if (oldest === undefined) break;
+                counts.delete(oldest);
+              }
             }
           }
           // Logged in main — keep the renderer silent.

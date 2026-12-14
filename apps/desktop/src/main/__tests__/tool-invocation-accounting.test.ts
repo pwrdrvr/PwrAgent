@@ -1140,4 +1140,93 @@ describe("media, duplicate-read, and deterministic noisy-tool classification", (
       { numRuns: 30 },
     );
   });
+
+  it("fingerprints pathless inline MCP screenshots so distinct captures are not flagged while identical ones are", () => {
+    const tracker = new FileAndImageReadTracker();
+    const screenshot = (id: string, data: string, now: number) =>
+      tracker.observeNotification({
+        backend: "codex",
+        now,
+        notification: {
+          method: "item/completed",
+          params: {
+            threadId: "thread-mcp-screenshots",
+            turnId: "turn-1",
+            item: {
+              id,
+              type: "mcpToolCall",
+              server: "playwright",
+              toolName: "browser_take_screenshot",
+              contentItems: [{ type: "image", data }],
+            },
+          },
+        } as AppServerNotification,
+      });
+
+    expect(screenshot("s1", "A".repeat(12_000), 1_000)).toBeUndefined();
+    expect(screenshot("s2", "B".repeat(12_000), 2_000)).toBeUndefined();
+    const duplicate = screenshot("s3", "A".repeat(12_000), 3_000);
+    expect(duplicate?.noisyReason).toBe("duplicate-image-read");
+    expect((duplicate?.invocation.suggestedPrompt ?? "").length).toBeLessThan(2_000);
+  });
+
+  it("invalidates tracked reads when Codex emits a fileChange item or apply_patch", () => {
+    const tracker = new FileAndImageReadTracker();
+    const readApp = (id: string, now: number) =>
+      tracker.observeNotification({
+        backend: "codex",
+        now,
+        notification: {
+          method: "item/completed",
+          params: {
+            threadId: "thread-codex-filechange",
+            turnId: "turn-1",
+            item: {
+              id,
+              type: "dynamicToolCall",
+              toolName: "read_file",
+              arguments: { path: "/repo/src/app.ts" },
+              result: "const x = 1;\n",
+            },
+          },
+        } as AppServerNotification,
+      });
+
+    expect(readApp("r1", 1_000)).toBeUndefined();
+    tracker.observeNotification({
+      backend: "codex",
+      now: 2_000,
+      notification: {
+        method: "item/completed",
+        params: {
+          threadId: "thread-codex-filechange",
+          turnId: "turn-1",
+          item: {
+            id: "fc1",
+            type: "fileChange",
+            changes: [{ path: "/repo/src/app.ts", kind: "update" }],
+          },
+        },
+      } as AppServerNotification,
+    });
+    expect(readApp("r2", 3_000)).toBeUndefined();
+    tracker.observeNotification({
+      backend: "codex",
+      now: 4_000,
+      notification: {
+        method: "item/completed",
+        params: {
+          threadId: "thread-codex-filechange",
+          turnId: "turn-1",
+          item: {
+            id: "ap1",
+            type: "dynamicToolCall",
+            toolName: "apply_patch",
+            arguments: { input: "*** Begin Patch\n*** Update File: /repo/src/app.ts\n@@\n-const x = 1;\n+const x = 2;\n*** End Patch" },
+          },
+        },
+      } as AppServerNotification,
+    });
+    expect(readApp("r3", 5_000)).toBeUndefined();
+  });
 });

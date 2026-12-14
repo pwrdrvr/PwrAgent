@@ -15,6 +15,7 @@ import {
 } from "@pwragent/shared/contracts/federation-services";
 import { FEDERATION_SERVICES_CHANNEL } from "../../shared/ipc";
 import type { DesktopFederationRuntime } from "../federation/federation-runtime";
+import { getDesktopNavigationQueryPool, resetDesktopNavigationQueryPool } from "../app-server/navigation-query-pool";
 
 type MockSender = EventEmitter & {
   id: number;
@@ -155,6 +156,7 @@ function createHarness() {
         forwards.delete(forwardId);
       }
     }),
+    disconnectPeer: vi.fn((): void => undefined),
     dispose: vi.fn((): void => {
       forwards.clear();
     }),
@@ -979,6 +981,73 @@ describe("federation thread-services IPC cancellation", () => {
       // Linear Map construction reads each peer.id once (P = 32), vs O(S × H × P) = ~1000 scans with peers.find().
       expect(peerIdReads).toBe(P);
     } finally {
+      await harness.close();
+    }
+  });
+
+  it("coalesces concurrent watches on the same viewId onto one RPC without cancelling or throwing", async () => {
+    const harness = createHarness();
+    try {
+      const event = makeSender(101);
+      const firstWatch = harness.handleCall(event, {
+        action: "watch",
+        viewId: "view-same",
+        backend: "codex",
+        threadId: "thread-1",
+        instanceId: REMOTE_OWNER,
+      });
+      const secondWatch = harness.handleCall(event, {
+        action: "watch",
+        viewId: "view-same",
+        backend: "codex",
+        threadId: "thread-1",
+        instanceId: REMOTE_OWNER,
+      });
+      expect(harness.listRpcCount()).toBe(1);
+      while (harness.pendingLists.length > 0) {
+        harness.resolveList(0, []);
+      }
+      const [firstResult, secondResult] = await Promise.all([firstWatch, secondWatch]);
+      expect(firstResult.cancelled).toBeUndefined();
+      expect(firstResult.services).toEqual([]);
+      expect(secondResult.cancelled).toBeUndefined();
+      expect(secondResult.services).toEqual([]);
+    } finally {
+      await harness.close();
+    }
+  });
+
+  it("cancels NavigationQueryPool reads for relayed peers on disconnectAdvertisedPeers even without an rpcByPeer entry", async () => {
+    resetDesktopNavigationQueryPool();
+    const harness = createHarness();
+    const pool = getDesktopNavigationQueryPool();
+    try {
+      const internals = harness.runtime as unknown as {
+        remotePeerDirectory: Map<string, unknown>;
+        disconnectAdvertisedPeers: (reason: string) => void;
+      };
+      internals.remotePeerDirectory.set("relayed-peer-1", {
+        id: "relayed-peer-1",
+        status: "connected",
+        capabilities: [],
+      });
+      const read = pool.read({
+        consumerId: "relayed-nav-consumer",
+        request: {
+          protocol: 2,
+          consumer: "main-sidebar",
+          query: { kind: "lens", lens: "inbox" },
+          federationTarget: { scope: "remote", instanceId: "relayed-peer-1" },
+        },
+        load: ({ signal }) => new Promise((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        }),
+      });
+      internals.disconnectAdvertisedPeers("gateway disconnected");
+      await expect(read).rejects.toThrow("gateway disconnected");
+    } finally {
+      pool.release("relayed-nav-consumer");
+      resetDesktopNavigationQueryPool();
       await harness.close();
     }
   });
