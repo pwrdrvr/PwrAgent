@@ -2,6 +2,10 @@ import {
   NAVIGATION_QUERY_MAX_PAGE_ROWS,
   NAVIGATION_QUERY_MAX_RESULT_BYTES,
 } from "@pwragent/shared/contracts/navigation";
+import {
+  NAVIGATION_REMOTE_OWNER_MAX_BYTES,
+  navigationQueueProjectionBudgetBytes,
+} from "@pwragent/shared/navigation-remote-owner";
 import type { ComposerThreadOwner } from "@pwragent/shared/contracts/composer-drafts";
 import type {
   NavigationQueueProjection,
@@ -52,7 +56,10 @@ export async function readCompleteNavigationQueue(params: {
         if (params.isCancelled()) throw new Error("Queue read cancelled.");
         if (Date.now() >= deadlineAt) throw new Error("Queue read deadline expired.");
         const pageBytes = new TextEncoder().encode(JSON.stringify(page)).byteLength;
-        if (pageBytes > NAVIGATION_QUERY_MAX_RESULT_BYTES || page.entries.length > NAVIGATION_QUERY_MAX_PAGE_ROWS) {
+        const ownerBytes = navigationQueueProjectionBudgetBytes(page);
+        if (ownerBytes > NAVIGATION_QUERY_MAX_RESULT_BYTES
+          || pageBytes - ownerBytes > NAVIGATION_REMOTE_OWNER_MAX_BYTES
+          || page.entries.length > NAVIGATION_QUERY_MAX_PAGE_ROWS) {
           throw new Error("Queue page exceeds the bounded protocol budget.");
         }
         if (page.protocol !== 2 || page.readiness !== "ready"

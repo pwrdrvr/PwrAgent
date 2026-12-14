@@ -8,12 +8,16 @@ import {
   NAVIGATION_QUERY_MAX_RESULT_BYTES,
   type NavigationQueryPage,
   type NavigationQueryRequest,
+  type NavigationQueueProjection,
   type NavigationRemoteOwner,
+  type NavigationSelectedDetailResponse,
   type NavigationSnapshot,
   type NavigationThreadSummary,
 } from "@pwragent/shared/contracts/navigation";
-import { type FederationCapability } from "@pwragent/shared/contracts/federation";
+import { FEDERATION_CAPABILITIES, type FederationCapability } from "@pwragent/shared/contracts/federation";
 import { NavigationQueryStore } from "@pwragent/owner-core/navigation-query-store";
+import { NavigationQueryPool } from "../app-server/navigation-query-pool";
+import { DesktopFederationRuntime } from "../federation/federation-runtime";
 import {
   navigationRequestForOwner,
   readRemoteNavigationPageWithinBudget,
@@ -158,4 +162,115 @@ it("reports a single row that cannot fit instead of asking again", async () => {
     read: async (sent) => { reads += 1; return { ...await owner(sent), remoteOwner }; },
   })).rejects.toMatchObject({ code: "navigation_item_too_large" });
   expect(reads).toBe(1);
+});
+
+it("admits a 252 KiB remote detail and queue through FederationRuntime + NavigationQueryPool, and rejects oversized owner payloads before stamping", async () => {
+  const ownerRef = { backend: "acp:antigravity" as const, threadId: "27a0dd74-2a82-4b49-9728-122d43d94094" };
+  let ownerDetailReply!: NavigationSelectedDetailResponse;
+  let ownerQueueReply!: NavigationQueueProjection;
+  const runtime = Object.create(DesktopFederationRuntime.prototype) as DesktopFederationRuntime;
+  Object.assign(runtime, {
+    assertRemoteNavigationQueryProtocol: () => undefined,
+    remoteBackend: () => ({
+      getNavigationSelectedDetail: async () => ownerDetailReply,
+      getNavigationQueueProjection: async () => ownerQueueReply,
+    }),
+    connectedPeerTargets: () => [{ target, label: "Harold-MBP-M5-Max" }],
+    visiblePeers: () => [{ id: target.instanceId, status: "connected" }],
+    viewerCapabilitiesFor: () => [...FEDERATION_CAPABILITIES],
+  });
+  const pool = new NavigationQueryPool();
+
+  const detailBase: NavigationSelectedDetailResponse = {
+    protocol: 2,
+    ref: ownerRef,
+    revision: "rev-detail",
+    readiness: "ready",
+    identity: "present",
+    thread: {
+      id: ownerRef.threadId,
+      source: ownerRef.backend,
+      title: "",
+      titleSource: "derived",
+      createdAt: 1,
+      updatedAt: 2,
+      linkedDirectories: [],
+      inbox: { inInbox: false },
+    },
+  };
+  const detailPad = NAVIGATION_QUERY_MAX_RESULT_BYTES - Buffer.byteLength(JSON.stringify(detailBase), "utf8");
+  ownerDetailReply = { ...detailBase, thread: { ...detailBase.thread!, title: "d".repeat(detailPad) } };
+  expect(Buffer.byteLength(JSON.stringify(ownerDetailReply), "utf8")).toBe(NAVIGATION_QUERY_MAX_RESULT_BYTES);
+
+  const admittedDetail = await pool.readExact({
+    kind: "detail",
+    consumerId: "selected-detail:1",
+    owner: target,
+    ref: { ...ownerRef, ownerInstanceId: target.instanceId },
+    identity: JSON.stringify([ownerRef.backend, ownerRef.threadId]),
+    operation: "full",
+    load: (options) => runtime.remoteNavigationSelectedDetail(target, {
+      protocol: 2,
+      ref: { ...ownerRef, ownerInstanceId: target.instanceId },
+      includeWorkspaceConfiguration: true,
+    }, options),
+  });
+  expect(admittedDetail.ref.ownerInstanceId).toBe(target.instanceId);
+  expect(admittedDetail.thread?.federation?.capabilities).toEqual([...FEDERATION_CAPABILITIES]);
+  expect(Buffer.byteLength(JSON.stringify(admittedDetail), "utf8")).toBeGreaterThan(NAVIGATION_QUERY_MAX_RESULT_BYTES);
+
+  // An owner cannot hide oversized bytes inside fields the viewer overwrites.
+  ownerDetailReply = {
+    ...detailBase,
+    thread: {
+      ...detailBase.thread!,
+      federation: {
+        instanceLabel: "x".repeat(NAVIGATION_QUERY_MAX_RESULT_BYTES),
+        ref: { target, backend: ownerRef.backend, threadId: ownerRef.threadId },
+      },
+    },
+  };
+  await expect(runtime.remoteNavigationSelectedDetail(target, {
+    protocol: 2,
+    ref: { ...ownerRef, ownerInstanceId: target.instanceId },
+  })).rejects.toMatchObject({ code: "navigation_item_too_large" });
+
+  const queueBase: NavigationQueueProjection = {
+    protocol: 2,
+    ref: ownerRef,
+    revision: "rev-queue",
+    readiness: "ready",
+    complete: true,
+    entries: [{ queueEntryId: "q-1", createdAt: 1, displayText: "", origin: "manual", position: 0 }],
+  };
+  const queuePad = NAVIGATION_QUERY_MAX_RESULT_BYTES - Buffer.byteLength(JSON.stringify(queueBase), "utf8");
+  ownerQueueReply = { ...queueBase, entries: [{ ...queueBase.entries[0]!, displayText: "q".repeat(queuePad) }] };
+  expect(Buffer.byteLength(JSON.stringify(ownerQueueReply), "utf8")).toBe(NAVIGATION_QUERY_MAX_RESULT_BYTES);
+
+  const admittedQueue = await pool.readExact({
+    kind: "queue",
+    consumerId: "queue:1",
+    owner: target,
+    ref: { ...ownerRef, ownerInstanceId: target.instanceId },
+    identity: JSON.stringify([ownerRef.backend, ownerRef.threadId]),
+    operation: "full",
+    load: (options) => runtime.remoteNavigationQueueProjection(target, {
+      protocol: 2,
+      ref: { ...ownerRef, ownerInstanceId: target.instanceId },
+    }, options),
+  });
+  expect(admittedQueue.ref.ownerInstanceId).toBe(target.instanceId);
+  expect(Buffer.byteLength(JSON.stringify(admittedQueue), "utf8")).toBeGreaterThan(NAVIGATION_QUERY_MAX_RESULT_BYTES);
+
+  ownerQueueReply = {
+    ...queueBase,
+    ref: { ...ownerRef, ownerInstanceId: "x".repeat(NAVIGATION_QUERY_MAX_RESULT_BYTES) },
+  };
+  await expect(runtime.remoteNavigationQueueProjection(target, {
+    protocol: 2,
+    ref: { ...ownerRef, ownerInstanceId: target.instanceId },
+  })).rejects.toMatchObject({ code: "navigation_item_too_large" });
+
+  pool.release("selected-detail:1");
+  pool.release("queue:1");
 });

@@ -214,6 +214,15 @@ viewer refused it on every refresh. `readRemoteNavigationPageWithinBudget` still
 asks for fewer rows when an owner sends more than the budget or the block is
 over its cap.
 
+The same rule applies to remote exact reads: `remoteNavigationSelectedDetail`
+stamps `ref.ownerInstanceId` and `thread.federation`, and
+`remoteNavigationQueueProjection` stamps `ref.ownerInstanceId`. The viewer
+checks the owner's raw wire payload against 252 KiB before stamping, and the
+query pool and queue reader measure the owner's content
+(`navigationSelectedDetailBudgetBytes`, `navigationQueueProjectionBudgetBytes`)
+against 252 KiB while capping the viewer stamp at 32 KiB and charging the full
+serialized bytes to retained backing.
+
 ### Owner directory read action
 
 `markNavigationDirectorySeen` resolves directory membership and per-thread seen
