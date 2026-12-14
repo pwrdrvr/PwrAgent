@@ -5,9 +5,11 @@ import type {
   FactoryDeliveryLoopSnapshot,
 } from "@pwragent/shared/factory-delivery-loop";
 import { HandoffIcon, JumpToIcon, LightningIcon, ThreadIcon } from "../../icons";
-import { useModalDialog } from "../../lib/useModalDialog";
 import { openExternalUrl } from "../../lib/open-external-url";
+import { useModalDialog } from "../../lib/useModalDialog";
 import { FactoryChip } from "./FactoryPrimitives";
+import { FactoryTrackerLink } from "./FactoryTrackerLink";
+import { factoryIssueExternalTrackerName, parseSafeFactoryExternalUrl } from "./factory-external-url";
 import "./factory-external-threads.css";
 
 export interface FactoryAdoptTarget {
@@ -30,14 +32,30 @@ function ThreadStatus({ thread }: { thread: FactoryDeliveryLoopExternalThread })
   );
 }
 
-function IssueKey({ issueKey, issue }: { issueKey: string; issue?: FactoryDeliveryLoopIssueInput }) {
+function IssueKey({
+  issueKey,
+  issue,
+  interactive = true,
+}: {
+  issueKey: string;
+  issue?: FactoryDeliveryLoopIssueInput;
+  interactive?: boolean;
+}) {
   const label = issue?.state === "in_progress" ? "In Progress" : issue?.state === "todo" ? "Todo" : undefined;
+  const mark = label
+    ? <span className="factory-outside__key-mark" data-state={issue?.state} aria-hidden="true" />
+    : null;
+  const externalUrl = interactive ? (issue?.externalUrl ?? issue?.redMain?.url) : undefined;
   return (
-    <span className="factory-outside__key factory-mono" title={label}>
-      {label ? <span className="factory-outside__key-mark" data-state={issue?.state} aria-hidden="true" /> : null}
-      {issueKey}
-      {label ? <span className="factory-sr"> {label}</span> : null}
-    </span>
+    <FactoryTrackerLink
+      url={externalUrl}
+      label={issueKey}
+      trackerName={factoryIssueExternalTrackerName(issue)}
+      prefix={mark}
+      statusDetail={label}
+      fallbackTitle={label}
+      className="factory-outside__key factory-mono"
+    />
   );
 }
 
@@ -54,10 +72,19 @@ function externalGroups(snapshots: readonly FactoryDeliveryLoopSnapshot[]) {
 
 /** Rows the Backlog's External filter lists: outside threads, then issues held by a tracker or an open PR. */
 export function countFactoryExternalRows(snapshots: readonly FactoryDeliveryLoopSnapshot[]): number {
-  return externalGroups(snapshots).reduce(
-    (count, { snapshot, issuesWithoutThreads }) => count + (snapshot.externalThreads?.length ?? 0) + issuesWithoutThreads.length,
-    0,
-  );
+  let count = 0;
+  for (const snapshot of snapshots) {
+    count += snapshot.externalThreads?.length ?? 0;
+    const holds = snapshot.dispatchHoldsByIssueId;
+    if (!holds) continue;
+    for (const issue of snapshot.issues) {
+      const hold = holds[issue.id];
+      if (hold?.kind === "tracker_in_progress" || hold?.kind === "open_pr") {
+        count += 1;
+      }
+    }
+  }
+  return count;
 }
 
 function ExternalChip() {
@@ -99,7 +126,7 @@ export function FactoryExternalRows(props: {
             {thread.issueKeys.length > 0 ? (
               <div className="factory-outside__issues">
                 <span className="factory-outside__issues-label">Owns</span>
-                {thread.issueKeys.map((key) => <IssueKey key={key} issueKey={key} issue={issuesByKey.get(key)} />)}
+                {thread.issueKeys.map((key) => <IssueKey key={key} issueKey={key} issue={issuesByKey.get(key.toUpperCase())} />)}
               </div>
             ) : null}
           </div>
@@ -122,6 +149,9 @@ export function FactoryExternalRows(props: {
       )),
       ...issuesWithoutThreads.map((issue) => {
         const hold = snapshot.dispatchHoldsByIssueId?.[issue.id];
+        const safePrUrl = hold?.kind === "open_pr" && hold.prUrl
+          ? parseSafeFactoryExternalUrl(hold.prUrl)
+          : undefined;
         return (
           <div
             key={`${snapshot.projectKey}:${issue.id}`}
@@ -141,11 +171,11 @@ export function FactoryExternalRows(props: {
               <div className="factory-brow__title">{issue.title}</div>
               <div className="factory-brow__owner"><HandoffIcon size={12} /> <span>{hold?.reason}</span></div>
             </div>
-            {hold?.kind === "open_pr" && (onJumpToPr || hold.prUrl) ? (
+            {hold?.kind === "open_pr" && (onJumpToPr || safePrUrl) ? (
               <div className="factory-brow__act">
                 <button type="button" className="button button--secondary factory-btn--sm" onClick={() => {
-                  if (onJumpToPr) onJumpToPr(hold.prNumber, snapshot.projectKey, hold.prUrl);
-                  else if (hold.prUrl) openExternalUrl(hold.prUrl);
+                  if (onJumpToPr) onJumpToPr(hold.prNumber, snapshot.projectKey, safePrUrl);
+                  else if (safePrUrl) openExternalUrl(safePrUrl);
                 }}>
                   <JumpToIcon size={12} /> Open PR
                 </button>
@@ -228,7 +258,7 @@ export function FactoryAdoptThreadDialog(props: {
                         });
                       }}
                     />
-                    <IssueKey issueKey={issue.key} issue={issue} />
+                    <IssueKey issueKey={issue.key} issue={issue} interactive={false} />
                     <span>{issue.title}</span>
                   </label>
                 </li>

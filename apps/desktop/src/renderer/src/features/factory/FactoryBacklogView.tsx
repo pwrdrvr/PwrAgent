@@ -53,6 +53,14 @@ import { FactoryDryRunPlan, FactoryGoLiveConfirm, FactoryPlanChip } from "./Fact
 import { countFactoryExternalRows, FactoryAdoptThreadDialog, FactoryExternalRows, type FactoryAdoptTarget } from "./FactoryExternalThreads";
 import { FactorySafeguardsSummary, FactoryTrackersCard } from "./FactoryBacklogAside";
 import { FactoryConfluencePrdRow } from "./FactoryTrackerRows";
+import { FactoryTrackerLink } from "./FactoryTrackerLink";
+import {
+  factoryExternalTrackerName,
+  factoryIssueExternalTrackerName,
+  parseSafeFactoryExternalUrl,
+  resolveBacklogRowActions,
+  type SafeFactoryExternalUrl,
+} from "./factory-external-url";
 import {
   deriveFactoryBacklogWhoActs,
   FACTORY_BACKLOG_WHO_ACTS_LABELS,
@@ -127,6 +135,7 @@ export interface UnifiedBacklogRow {
   todo?: ThreadTodo;
   issue?: FactoryDeliveryLoopIssueInput;
   externalUrl?: string;
+  safeExternalUrl?: SafeFactoryExternalUrl;
 }
 
 function findVerticalClipAncestor(element: HTMLElement): HTMLElement | null {
@@ -509,6 +518,14 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
   const projectLabelByKey = useMemo(
     () => new Map(projects.map((p) => [p.key, p.label])),
     [projects],
+  );
+  const startHostOptionKeys = useMemo(
+    () => new Set(startHostOptions.map((opt) => opt.key)),
+    [startHostOptions],
+  );
+  const startHostSelectOptions = useMemo(
+    () => startHostOptions.map((opt) => ({ value: opt.key, label: opt.label })),
+    [startHostOptions],
   );
 
   const selectedRepoKeys = useMemo(() => {
@@ -1096,7 +1113,8 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
             continue;
           }
           const isLocal = issue.source === "local_todo" || issue.source === "local_brief";
-          const isGithub = !isLocal && (issue.source === "github" || /^#\d+$/.test(issue.key) || issue.kind === "red_main");
+          const isRedMain = issue.kind === "red_main" || Boolean(issue.redMain);
+          const isGithub = !isLocal && (issue.source === "github" || /^#\d+$/.test(issue.key) || isRedMain);
           const isJira = !isLocal && !isGithub && issue.source === "atlassian";
           const origin: UnifiedBacklogRow["origin"] = isLocal ? "todo" : isGithub ? "github" : isJira ? "jira" : "linear";
           const firstBlocker = issue.blockedBy?.find((blocker) => {
@@ -1113,13 +1131,14 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
           const originLabel = isLocal
             ? `Local ${issue.key}`
             : isGithub
-              ? (issue.kind === "red_main"
+              ? (isRedMain
                 ? `GitHub CI · ${issue.redMain?.workflowName ?? issue.key}`
                 : `Issue ${issue.key}`)
               : isJira
                 ? `Jira ${issue.key}`
                 : `Linear ${issue.key}`;
           const externalUrl = issue.externalUrl ?? issue.redMain?.url;
+          const safeExternalUrl = parseSafeFactoryExternalUrl(externalUrl);
           list.push({
             id: `loop:${snapshot.projectKey}:${issue.id}`,
             origin,
@@ -1133,6 +1152,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
             stopLine,
             issue,
             ...(externalUrl ? { externalUrl } : {}),
+            ...(safeExternalUrl ? { safeExternalUrl } : {}),
           });
         }
       }
@@ -1159,6 +1179,25 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
     () => rows.filter((row) => filter === "all" || row.origin === filter),
     [filter, rows],
   );
+
+  const canPromoteTodo = Boolean(onPromoteToBrief);
+  const canDismissTodo = Boolean(desktopApi?.resolveThreadTodo);
+  const { visibleRowMeta, anyVisibleRowHasMenu } = useMemo(() => {
+    let anyMenu = false;
+    const meta = visibleRows.map((row) => {
+      const sourceThreadUrl = row.todo ? threadTodoUrl(row.todo) : row.issue?.sourceThreadUrl;
+      const actions = resolveBacklogRowActions({
+        hasTodo: Boolean(row.todo),
+        canPromote: canPromoteTodo,
+        canDismiss: canDismissTodo,
+        hasSourceThread: Boolean(sourceThreadUrl),
+        safeExternalUrl: row.safeExternalUrl,
+      });
+      if (actions.hasMenu) anyMenu = true;
+      return { row, sourceThreadUrl, actions };
+    });
+    return { visibleRowMeta: meta, anyVisibleRowHasMenu: anyMenu };
+  }, [canDismissTodo, canPromoteTodo, visibleRows]);
 
   async function dispatchTodo(card: ThreadTodo) {
     if (!desktopApi?.runThreadTodoAction || busyId) return;
@@ -1547,12 +1586,15 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                           {snapshot.linearIssueCounts
                             ? <FactoryLinearStatusCounts counts={snapshot.linearIssueCounts} />
                             : <p>{deliveryLoopBusy ? "Checking Linear issues…" : "Waiting for Linear issue counts."}</p>}
-                          {matchedProject?.url ? (
-                            <button type="button" className="button button--ghost factory-btn--sm"
-                              onClick={() => { if (matchedProject.url) void openExternalUrl(matchedProject.url); }}>
-                              Open {matchedProject.name} in Linear
-                            </button>
-                          ) : null}
+                          {(() => {
+                            const safeProjectUrl = parseSafeFactoryExternalUrl(matchedProject?.url);
+                            return safeProjectUrl && matchedProject ? (
+                              <button type="button" className="button button--ghost factory-btn--sm"
+                                onClick={() => openExternalUrl(safeProjectUrl)}>
+                                Open {matchedProject.name} in Linear
+                              </button>
+                            ) : null;
+                          })()}
                         </>
                       );
                     };
@@ -1662,7 +1704,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                 })()}
               </div>
             ) : (
-              visibleRows.map((row) => {
+              visibleRowMeta.map(({ row, sourceThreadUrl, actions: rowActions }) => {
                 const dispatched = Boolean(
                   dispatchedIds[row.id]
                   || (row.issue && (row.issue.liveTask?.status === "running" || row.issue.state === "in_progress")),
@@ -1682,7 +1724,6 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                     : rowMeta?.dispatchNote)
                   : undefined;
                 const isBusy = busyId === row.id || Boolean(row.issue && deliveryLoopBusy);
-                const sourceThreadUrl = row.todo ? threadTodoUrl(row.todo) : row.issue?.sourceThreadUrl;
                 const rowSnapshot = (row.projectKey ? snapshotByProject.get(row.projectKey) : undefined) ?? activeLoopSnapshot;
                 const ownerHold = row.issue ? rowSnapshot?.dispatchHoldsByIssueId?.[row.issue.id] : undefined;
                 const rowAdoptTarget = row.issue && rowSnapshot
@@ -1719,8 +1760,12 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                   <div key={row.id} className="factory-brow factory-brow--who" role="listitem" data-who-acts={whoActs}>
                     <div className="factory-brow__main">
                       <div className="factory-brow__meta">
-                        <span className="factory-brow__origin">
-                          {row.origin === "todo" ? (
+                        <FactoryTrackerLink
+                          safeUrl={rowActions.directExternalUrl}
+                          label={row.originLabel}
+                          trackerName={factoryExternalTrackerName(row.origin)}
+                          className="factory-brow__origin"
+                          icon={row.origin === "todo" ? (
                             <TodoIcon size={12} />
                           ) : row.origin === "linear" ? (
                             <LightningIcon size={12} />
@@ -1729,8 +1774,7 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                           ) : (
                             <GitHubIcon size={12} />
                           )}
-                          {row.originLabel}
-                        </span>
+                        />
                         {showMultiRepoPills && row.projectLabel ? <FactoryRepoPill label={row.projectLabel} /> : null}
                         {row.ageMs ? <span className="factory-num">{formatRelativeTime(row.ageMs)}</span> : null}
                         <span className="factory-brow__dep" data-ready={row.ready && !dispatchBlockedByIsolation && !ownerHold ? "true" : "false"}>
@@ -1781,13 +1825,13 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                           aria-label={`Start host for ${row.title}`}
                           value={
                             selectedHostByTodoId[row.todo.id]
-                            && startHostOptions.some((opt) => opt.key === selectedHostByTodoId[row.todo!.id])
+                            && startHostOptionKeys.has(selectedHostByTodoId[row.todo!.id]!)
                               ? selectedHostByTodoId[row.todo.id]!
-                              : (startHostOptions.some((opt) => opt.key === todoOwnerKey(row.todo!))
+                              : (startHostOptionKeys.has(todoOwnerKey(row.todo!))
                                 ? todoOwnerKey(row.todo!)
                                 : startHostOptions[0]?.key ?? "")
                           }
-                          options={startHostOptions.map((opt) => ({ value: opt.key, label: opt.label }))}
+                          options={startHostSelectOptions}
                           onChange={(val) => {
                             setSelectedHostByTodoId((prev) => ({ ...prev, [row.todo!.id]: val }));
                           }}
@@ -1840,14 +1884,17 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                           {isBusy ? "Dispatching…" : dispatchBlockedByIsolation ? "Waiting" : nextInLoop ? "Dispatch now" : row.ready ? "Dispatch" : "Waiting"}
                         </button>
                       )}
-                      <BacklogRowMenu
-                        row={row}
-                        onPromote={row.todo && onPromoteToBrief ? () => onPromoteToBrief(row.todo!) : undefined}
-                        onDismiss={row.todo && desktopApi?.resolveThreadTodo ? () => void resolveTodo(row.todo!, "dismissed") : undefined}
-                        onOpenThread={sourceThreadUrl ? () => onOpenThread(sourceThreadUrl) : undefined}
-                        onOpenExternal={row.externalUrl ? () => openExternalUrl(row.externalUrl!) : undefined}
-                      />
-                      {!row.todo && !row.externalUrl && !sourceThreadUrl ? <span className="factory-brow__menu-spacer" aria-hidden="true" /> : null}
+                      {rowActions.hasMenu ? (
+                        <BacklogRowMenu
+                          row={row}
+                          onPromote={rowActions.menuItems.promote && row.todo && onPromoteToBrief ? () => onPromoteToBrief(row.todo!) : undefined}
+                          onDismiss={rowActions.menuItems.dismiss && row.todo && desktopApi?.resolveThreadTodo ? () => void resolveTodo(row.todo!, "dismissed") : undefined}
+                          onOpenThread={rowActions.menuItems.openThread && sourceThreadUrl ? () => onOpenThread(sourceThreadUrl) : undefined}
+                          onOpenExternal={rowActions.menuItems.openExternal && rowActions.directExternalUrl ? () => openExternalUrl(rowActions.directExternalUrl!) : undefined}
+                        />
+                      ) : anyVisibleRowHasMenu ? (
+                        <span className="factory-brow__menu-spacer" aria-hidden="true" />
+                      ) : null}
                     </div>
                   </div>
                 );
@@ -1888,15 +1935,14 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                       }
                     } else {
                       const succeeded: string[] = [];
-                      for (const item of items) {
-                        const card = stalenessPartition.stale.find((entry) => entry.todo.id === item.id)?.todo;
+                      for (const { todo: card, assessment } of stalenessPartition.stale) {
                         await desktopApi.resolveThreadTodo!({
-                          id: item.id,
-                          status: item.status,
+                          id: card.id,
+                          status: assessment.suggestedResolution,
                           allowOpenItems: true,
-                          ...(card?.federationTarget?.scope === "remote" ? { federationTarget: card.federationTarget } : {}),
+                          ...(card.federationTarget?.scope === "remote" ? { federationTarget: card.federationTarget } : {}),
                         });
-                        succeeded.push(item.id);
+                        succeeded.push(card.id);
                       }
                       setDoneIds((prev) => {
                         const next = { ...prev };
@@ -2119,7 +2165,12 @@ export function FactoryBacklogView(props: FactoryBacklogViewProps) {
                             role="listitem"
                             data-blocked={blockDisplay ? "true" : undefined}
                           >
-                            <span className="factory-mono factory-loop-pipe__id">{issue.key}</span>
+                            <FactoryTrackerLink
+                              url={issue.externalUrl ?? issue.redMain?.url}
+                              label={issue.key}
+                              trackerName={factoryIssueExternalTrackerName(issue)}
+                              className="factory-mono factory-loop-pipe__id"
+                            />
                             <span className="factory-loop-pipe__title">{issue.title}</span>
                             <span className="factory-loop-pipe__meta">
                               {issue.adoptedThread && issue.owningThreadId ? (

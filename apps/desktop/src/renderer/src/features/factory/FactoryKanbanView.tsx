@@ -9,6 +9,8 @@ import { ThreadIcon } from "../../icons/ThreadIcon";
 import { formatFullTimestamp, formatRelativeTime } from "../navigation/thread-time";
 import { factoryPrSummary } from "./factory-pr-summary";
 import { FactoryPrChip, isFactoryCardControlClick } from "./FactoryPrChip";
+import { FactoryTrackerLink } from "./FactoryTrackerLink";
+import { factoryExternalTrackerName } from "./factory-external-url";
 import { FactoryRepoPill } from "./FactoryQueueView";
 import { FactoryTrackView } from "./FactoryTrackView";
 import {
@@ -457,7 +459,19 @@ function FactoryKanbanCard(props: {
           {row.pr ? (
             <FactoryPrChip url={row.pr.url} number={row.pr.number} summary={prSummary} />
           ) : (
-            <span className="factory-card-ref">{cardReferenceBadge(row)}</span>
+            <FactoryTrackerLink
+              url={row.run?.source.kind === "issue" || row.run?.source.kind === "red_main" ? row.run.source.url : undefined}
+              label={cardReferenceBadge(row)}
+              trackerName={
+                row.run?.source.kind === "issue"
+                  ? factoryExternalTrackerName(row.run.source.workItem.provider)
+                  : row.run?.source.kind === "red_main"
+                    ? "GitHub"
+                    : undefined
+              }
+              className="factory-card-ref"
+              stopPropagation
+            />
           )}{" "}
           <span className="factory-card-pill" data-tone={status.tone} id={`${factsId}-status`}>
             {agentActive ? <span className="factory-card-live-dot" aria-hidden="true" /> : null}

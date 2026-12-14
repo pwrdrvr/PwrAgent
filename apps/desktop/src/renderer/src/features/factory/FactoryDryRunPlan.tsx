@@ -25,6 +25,8 @@ import {
 import { useModalDialog } from "../../lib/useModalDialog";
 import { FactoryChip, type FactoryChipTone } from "./FactoryPrimitives";
 import { FactoryGateLine, FactoryGrantTable, FactoryStatusMark } from "./FactoryAuthoritySummary";
+import { FactoryTrackerLink } from "./FactoryTrackerLink";
+import { factoryExternalTrackerName } from "./factory-external-url";
 
 
 function SourceGlyph({ source }: { source: FactoryDryRunPlanRow["source"] }) {
@@ -240,10 +242,13 @@ export function FactoryDryRunPlan(props: FactoryDryRunPlanProps) {
                 return (
                 <tr key={row.key} data-decision={row.decision}>
                   <th scope="row" className="factory-plan__item">
-                    <span className="factory-plan__ref">
-                      <SourceGlyph source={row.source} />
-                      <span>{row.ref}</span>
-                    </span>
+                    <FactoryTrackerLink
+                      url={row.externalUrl}
+                      label={row.ref}
+                      trackerName={factoryExternalTrackerName(row.source)}
+                      icon={<SourceGlyph source={row.source} />}
+                      className="factory-plan__ref"
+                    />
                     <span className="factory-plan__title">{row.title}</span>
                   </th>
                   <td>
@@ -382,8 +387,15 @@ export function FactoryGoLiveConfirm(props: FactoryGoLiveConfirmProps) {
   const planChangedNote = useMemo(() => {
     const initial = initialKeysRef.current;
     if (!initial) return undefined;
-    const added = dispatchRows.filter((r) => !initial.has(r.key)).length;
-    const removed = [...initial].filter((k) => !dispatchRows.some((r) => r.key === k)).length;
+    const currentKeys = new Set(dispatchRows.map((r) => r.key));
+    let added = 0;
+    for (const key of currentKeys) {
+      if (!initial.has(key)) added += 1;
+    }
+    let removed = 0;
+    for (const key of initial) {
+      if (!currentKeys.has(key)) removed += 1;
+    }
     if (added === 0 && removed === 0) return undefined;
     if (added > 0 && removed === 0) {
       return `Plan changed · ${added} new ${added === 1 ? "item" : "items"}`;
@@ -456,8 +468,14 @@ export function FactoryGoLiveConfirm(props: FactoryGoLiveConfirmProps) {
                 <span className="factory-golive__n">{row.order ?? index + 1}</span>
                 <span className="factory-golive__text">
                   <b>{row.title}</b>
-                  <span>
-                    {row.ref} · {row.runsOn ?? effectiveOwnerLabel}
+                  <span className="factory-golive__meta">
+                    <FactoryTrackerLink
+                      url={row.externalUrl}
+                      label={row.ref}
+                      trackerName={factoryExternalTrackerName(row.source)}
+                      className="factory-golive__ref"
+                    />
+                    <span> · {row.runsOn ?? effectiveOwnerLabel}</span>
                   </span>
                 </span>
               </li>

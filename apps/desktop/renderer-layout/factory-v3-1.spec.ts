@@ -820,4 +820,86 @@ test.describe("FactoryWindow & FactoryViewBar geometric, popover, and a11y invar
     expect(occluded.violations.some((v) => v.invariant === "interactive-hit-test")).toBe(true);
     await runFault("none");
   });
+
+  test("Factory Backlog direct tracker links keep geometry, hit-tests, and a11y clean at 1440px and 650px in Dark and Light", async ({ page }) => {
+    for (const theme of ["dark", "light"] as const) {
+      for (const width of [1440, 650]) {
+        await page.setViewportSize({ width, height: 840 });
+        await page.goto(`/factory-v3-1.html?theme=${theme}`);
+        await page.evaluate(() => {
+          (window as unknown as { __openedUrls?: Array<[string, string, string]> }).__openedUrls = [];
+          window.open = ((url?: string | URL, target?: string, features?: string) => {
+            (window as unknown as { __openedUrls?: Array<[string, string, string]> }).__openedUrls!.push([
+              String(url ?? ""),
+              String(target ?? ""),
+              String(features ?? ""),
+            ]);
+            return null;
+          }) as typeof window.open;
+        });
+
+        await page.getByTestId("factory-views").getByRole("tab", { name: /^Backlog/ }).click();
+        await expect(page.getByTestId("factory-delivery-loop")).toBeVisible();
+        await page.evaluate(() => window.factoryInvariants!.waitSettled());
+
+        const intakeList = page.getByRole("list", { name: "Intake" });
+        const linearLink = intakeList.getByRole("button", { name: /Linear PWR-422/i }).first();
+        const githubLink = intakeList.getByRole("button", { name: /Issue #123/i }).first();
+        const pipeLink = page.getByTestId("factory-delivery-loop").getByRole("button", { name: /Open PWR-418 in Linear/i }).first();
+        await expect(linearLink).toBeVisible();
+        await expect(githubLink).toBeVisible();
+        await expect(pipeLink).toBeVisible();
+
+        // Tracker-only rows must not render a redundant 1-item kebab menu.
+        const linearRow = linearLink.locator("xpath=ancestor::*[@role='listitem']");
+        await expect(linearRow.locator(".factory-brow-menu-wrap")).toHaveCount(0);
+
+        // Monospace typography and hover color transitions must not be clobbered by .factory-tracker-link cascade rules.
+        const pipeStyleRest = await pipeLink.evaluate((el) => {
+          const probe = document.createElement("span");
+          probe.className = "factory-mono";
+          probe.style.color = "var(--text-primary)";
+          document.body.appendChild(probe);
+          const expectedMono = getComputedStyle(probe).fontFamily;
+          const expectedPrimary = getComputedStyle(probe).color;
+          probe.remove();
+          const style = getComputedStyle(el);
+          return {
+            fontFamily: style.fontFamily,
+            restColor: style.color,
+            expectedMono,
+            expectedPrimary,
+          };
+        });
+        expect(pipeStyleRest.fontFamily).toBe(pipeStyleRest.expectedMono);
+        expect(pipeStyleRest.restColor).not.toBe(pipeStyleRest.expectedPrimary);
+        await pipeLink.hover();
+        await expect.poll(async () => pipeLink.evaluate((el) => getComputedStyle(el).color)).toBe(pipeStyleRest.expectedPrimary);
+
+        // Clicking opens externalUrl directly without opening any menu.
+        await linearLink.click();
+        await githubLink.click();
+        await pipeLink.click();
+        const opened = await page.evaluate(
+          () => (window as unknown as { __openedUrls?: Array<[string, string, string]> }).__openedUrls ?? [],
+        );
+        expect(opened).toEqual([
+          ["https://linear.app/pwrdrvr/issue/PWR-422", "_blank", "noopener,noreferrer"],
+          ["https://github.com/pwrdrvr/PwrAgnt/issues/123", "_blank", "noopener,noreferrer"],
+          ["https://linear.app/pwrdrvr/issue/PWR-418", "_blank", "noopener,noreferrer"],
+        ]);
+        await expect(page.locator(".factory-brow-menu")).toHaveCount(0);
+
+        // Zero overlap, zero unintended clipping, zero horizontal overflow.
+        const check = await page.evaluate(
+          (surface) => window.factoryInvariants!.checkSurface({ surface }),
+          `factory-backlog-tracker-links-${theme}-${width}`,
+        );
+        expect(check.violations, `Backlog tracker links ${theme} at ${width}px`).toEqual([]);
+
+        const audit = await runAxeAudit(page, "[data-testid='factory-backlog']");
+        expect(audit.violations, `Backlog axe ${theme} at ${width}px`).toEqual([]);
+      }
+    }
+  });
 });

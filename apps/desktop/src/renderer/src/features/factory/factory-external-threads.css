@@ -79,6 +79,19 @@
   border-radius: 4px;
 }
 
+:where(.factory-outside__key).factory-tracker-link {
+  margin: 0;
+  padding: 1px 5px;
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+.factory-outside__key.factory-tracker-link:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-overlay-hover);
+  color: var(--text-primary);
+}
+
 .factory-outside__key-mark[data-state="in_progress"] {
   background: linear-gradient(to right, currentColor 50%, transparent 50%);
 }
