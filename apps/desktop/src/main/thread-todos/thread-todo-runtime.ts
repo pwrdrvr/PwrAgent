@@ -798,7 +798,7 @@ export function installThreadTodoRuntime(params: {
         throw new ThreadTodoError("invalid_arguments", "Only Director can propose a machine-pinned start card. Report the blocked launch in the requesting thread so the operator can select the named machine and project.");
       }
       let input = await settleAddInput(context, rawInput);
-      if (input.action?.type === "merge_pull_request" && mergeOfferGate) {
+      if (input.action?.type === "merge_pull_request" && mergeOfferGate && !context.bypassMergeOfferGate) {
         // A gate that cannot read the PR does not block the card.
         const refusal = await mergeOfferGate(
           { backend: context.backend, threadId: context.threadId },

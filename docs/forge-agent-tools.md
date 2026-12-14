@@ -21,7 +21,7 @@ Agent forge tools**:
 | --- | --- | --- | --- |
 | `enabled` | `true`, `false` | `true` | The whole family, including CI reads |
 | `read` | `allow`, `off` | `allow` | Every read tool below |
-| `pull_requests` | `allow`, `auto`, `ask`, `off` | `auto` | `create_pull_request`, `update_pull_request` |
+| `pull_requests` | `allow`, `auto`, `ask`, `off` | `auto` | `create_pull_request`, `update_pull_request`, `create_pull_request_stack` |
 | `comments` | same | `auto` | `add_issue_comment`, `reply_to_review_comment`, `resolve_review_thread`, a `COMMENT` review |
 | `issues` | same | `auto` | `create_issue`, `update_issue` |
 | `ci` | same | `auto` | `rerun_failed_ci_jobs` |
@@ -181,13 +181,16 @@ Writes:
   an unpushed branch is refused before the card instead of after approval.
   Base defaults to the repository's default branch. Draft, labels and
   reviewers are optional. The new PR/MR is attached to the calling thread
-  (`attachedToThread`).
+  (`attachedToThread`). On GitHub, when `base` targets another open PR's
+  branch, PwrAgent automatically creates or extends the native GitHub stack
+  (`githubStack`) unless `registerStack` is `false`.
 - `create_pull_request_stack`: register existing open GitHub pull requests in
-  one repository. Supply `pullRequests` in order from the trunk-facing PR to
-  the top. The tool returns the confirmed stack number and members. If GitHub
-  confirms membership after an ambiguous write, `created` is `null`. This
-  write follows the **Stack publishing** policy. Merging a layer on GitHub can
-  also merge the open layers below it.
+  one repository, or append upper layers to an existing open stack via
+  `POST /repos/{owner}/{repo}/stacks/{number}/add`. Supply `pullRequests` in
+  order from the trunk-facing PR to the top. The tool returns the confirmed
+  stack number and members. If GitHub confirms membership after an ambiguous
+  write, `created` is `null`. This write follows the **Pull requests** policy.
+  Merging a layer on GitHub can also merge the open layers below it.
 - `update_pull_request`: title, body, base, open or closed, draft or ready,
   labels and reviewers.
 - `add_issue_comment`, `reply_to_review_comment` (by `reviewThreadId` or a
@@ -196,7 +199,12 @@ Writes:
 - `create_issue`, `update_issue`.
 - `merge_pull_request`: requires `expectedHeadSha`, sent as the merge `sha`,
   so a later push fails with `head_changed`. The method defaults to Settings →
-  Git → Default merge method. The branch is not deleted.
+  Git → Default merge method. The branch is not deleted. When operator approval
+  is required (`ask`, or `auto` outside Full Access), it does not block the
+  turn on an ephemeral elicitation: it raises a durable Merge to-do card and
+  returns `status: "approval_requested"` immediately. Pass `notifyOnMerge: true`
+  to opt in to waking the thread (turn start or steer) when the PR merges or
+  closes.
 
 Attachments (`create_pull_request`, `update_pull_request`, `add_issue_comment`,
 `create_issue`, `update_issue`) accept only png, jpg, gif, webp, mp4, mov and

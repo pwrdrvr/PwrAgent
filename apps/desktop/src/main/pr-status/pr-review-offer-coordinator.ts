@@ -547,7 +547,7 @@ export class PrReviewOfferCoordinator {
       headSha: assessment.headSha,
       reviewed: assessment.headCovered,
       ...(assessment.openFindings !== undefined ? { openFindings: assessment.openFindings } : {}),
-    })} This card was not raised. If the operator asks to merge now, use the merge_pull_request tool, which asks for their approval.`;
+    })} This card was not raised. If the operator asks to merge now, use the merge_pull_request tool, which raises an operator merge request card (or merges immediately if allowed by Settings).`;
   }
 
   /**

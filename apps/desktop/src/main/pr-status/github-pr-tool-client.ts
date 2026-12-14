@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 import { buildPwrAgentChildProcessEnv } from "../child-process-env";
 import { discoverGhCommands } from "../settings/gh-discovery";
 import { getDesktopSettingsService } from "../settings/desktop-settings-singleton";
-import { parseGithubForgeStack } from "../stacks/github-forge-stacks";
+import { parseGithubForgeStack, recordGithubForgeStack } from "../stacks/github-forge-stacks";
 import { assertStackMergeBaseUnchanged, checkGithubStackMerge, githubStackLayersAboveNote, recheckDetachedMergeBase, type GithubNativeStack } from "../stacks/stack-merge-guard";
 import { GITHUB_ASYNC_MERGE_REQUIRED, runGithubAsyncMerge } from "./github-async-merge";
 import { redactForgeLog, type ForgeCiClient } from "./forge-ci-client";
@@ -127,6 +127,41 @@ export function createGithubPullRequest(
   }, options?.signal);
 }
 
+function readGithubPullStackNumber(p: Payload): number | undefined {
+  const stack = p.stack && typeof p.stack === "object" && !Array.isArray(p.stack) ? p.stack as Payload : undefined;
+  const stackNumber = num(stack?.number);
+  return stackNumber !== undefined && Number.isSafeInteger(stackNumber) && stackNumber >= 1 ? stackNumber : undefined;
+}
+
+/**
+ * Given an existing GitHub stack's bottom-first PR numbers and a requested
+ * bottom-first sequence, computes the non-empty suffix delta to append via
+ * `POST /stacks/{n}/add`, or `undefined` if `requested` does not strictly
+ * extend the top of `existing`. Exact-match replays are confirmed separately
+ * by `confirmedGithubStack`.
+ */
+export function computeGithubStackExtensionDelta(
+  existing: readonly number[],
+  requested: readonly number[],
+): number[] | undefined {
+  if (existing.length === 0 || requested.length < 2) return undefined;
+  // Find the longest non-empty prefix of `requested` that matches a suffix of `existing`.
+  const maxOverlap = Math.min(existing.length, requested.length - 1);
+  for (let overlap = maxOverlap; overlap >= 1; overlap--) {
+    let matches = true;
+    for (let i = 0; i < overlap; i++) {
+      if (existing[existing.length - overlap + i] !== requested[i]) { matches = false; break; }
+    }
+    if (!matches) continue;
+    const delta = requested.slice(overlap);
+    const existingSet = new Set(existing);
+    if (delta.length > 0 && delta.every((pr) => !existingSet.has(pr))) {
+      return [...delta];
+    }
+  }
+  return undefined;
+}
+
 function confirmedGithubStack(repository: ForgeRepository, value: unknown, requested: readonly number[]) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const { open, number: rawNumber } = value as Payload;
@@ -136,7 +171,22 @@ function confirmedGithubStack(repository: ForgeRepository, value: unknown, reque
   if (!stack || stack.layers.length !== requested.length) return undefined;
   const pullRequests = stack.layers.map((layer) => layer.number);
   if (pullRequests.some((pr, index) => pr !== requested[index])) return undefined;
-  return { number, base: stack.trunk, pullRequests };
+  return { number, base: stack.trunk, pullRequests, parsed: stack };
+}
+
+function confirmedGithubStackEndingWith(repository: ForgeRepository, value: unknown, suffix: readonly number[]) {
+  if (!value || typeof value !== "object" || Array.isArray(value) || suffix.length === 0) return undefined;
+  const { open, number: rawNumber } = value as Payload;
+  const number = num(rawNumber);
+  if (open !== true || number === undefined || !Number.isSafeInteger(number) || number < 1) return undefined;
+  const stack = parseGithubForgeStack(repository, number, value);
+  if (!stack || stack.layers.length < suffix.length) return undefined;
+  const pullRequests = stack.layers.map((layer) => layer.number);
+  const offset = pullRequests.length - suffix.length;
+  for (let i = 0; i < suffix.length; i++) {
+    if (pullRequests[offset + i] !== suffix[i]) return undefined;
+  }
+  return { number, base: stack.trunk, pullRequests, parsed: stack };
 }
 
 export class GithubPrToolClient {
@@ -202,12 +252,16 @@ export class GithubPrToolClient {
       const requested = args.pullRequests!;
       const pullUrl = `${repositoryUrl(r)}/pull/${requested[0]}`;
       const verifyBeforeRetry = `GitHub did not confirm the requested stack membership. Check the PR on GitHub for the native stack before retrying. ${pullUrl}`;
+      const summarize = (confirmed: NonNullable<ReturnType<typeof confirmedGithubStack>>) => {
+        recordGithubForgeStack(confirmed.parsed);
+        return { number: confirmed.number, base: confirmed.base, pullRequests: confirmed.pullRequests };
+      };
       let failure: ForgeReadError | undefined;
       let created: boolean | null = true;
       try {
         const response = await call("POST", "/stacks", { pull_requests: requested });
         const stack = confirmedGithubStack(r, response, requested);
-        if (stack) return done({ created: true, stack });
+        if (stack) return done({ created: true, action: "created", stack: summarize(stack) });
       } catch (error) {
         if (!(error instanceof ForgeReadError)) throw error;
         if (error.code === "forbidden" || error.code === "unauthenticated") {
@@ -223,13 +277,31 @@ export class GithubPrToolClient {
           throw error;
         }
       }
-      // A replay or an incomplete receipt can leave the requested stack on GitHub.
+      // A replay, an incomplete receipt, or extending an existing open stack
+      // can explain why POST /stacks did not create a brand-new stack.
       const existing = await call("GET", `/stacks?pull_request=${requested[0]}`)
         .then(items).catch(() => []);
       ctx.signal?.throwIfAborted();
       for (const candidate of existing) {
-        const stack = confirmedGithubStack(r, candidate, requested);
-        if (stack) return done({ created, stack });
+        const exact = confirmedGithubStack(r, candidate, requested);
+        if (exact) return done({ created, action: created === null ? "created" : "existing", stack: summarize(exact) });
+        if (created === false && candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+          const candidateNumber = num((candidate as Payload).number);
+          const candidateOpen = (candidate as Payload).open === true;
+          const parsed = candidateOpen && candidateNumber !== undefined && Number.isSafeInteger(candidateNumber) && candidateNumber >= 1
+            ? parseGithubForgeStack(r, candidateNumber, candidate)
+            : undefined;
+          if (!parsed) continue;
+          const existingNumbers = parsed.layers.map((layer) => layer.number);
+          const delta = computeGithubStackExtensionDelta(existingNumbers, requested);
+          if (delta) {
+            const addedResponse = await call("POST", `/stacks/${candidateNumber}/add`, { pull_requests: delta });
+            const confirmedAdded = confirmedGithubStackEndingWith(r, addedResponse, delta);
+            if (confirmedAdded) {
+              return done({ created: true, action: "added", stack: summarize(confirmedAdded) });
+            }
+          }
+        }
       }
       throw failure ?? new ForgeReadError("invalid_response", verifyBeforeRetry);
     }
@@ -345,6 +417,74 @@ export class GithubPrToolClient {
       }
     };
     const writeResult = <T extends Record<string, unknown>>(result: T) => done({ ...result, ...(followUps.length ? { followUpErrors: followUps } : {}) });
+    const autoRegisterGithubStack = async (
+      prNumber: number,
+      baseRef: string | undefined,
+      prState: string | undefined,
+    ): Promise<{
+      githubStack?: { number: number; base: string; pullRequests: number[]; action: "created" | "added" };
+      stackWarning?: string;
+    }> => {
+      if (args.registerStack === false || prState !== "open" || !baseRef) return {};
+      try {
+        const MAX_AUTO_STACK_DEPTH = 16;
+        const chainTopDown: number[] = [prNumber];
+        const visitedPrs = new Set<number>([prNumber]);
+        const visitedBranches = new Set<string>([baseRef]);
+        let targetBranch = baseRef;
+        let parentStackNumber: number | undefined;
+        for (let depth = 0; depth < MAX_AUTO_STACK_DEPTH; depth++) {
+          const rows = items(await call("GET", `/pulls?${new URLSearchParams({
+            head: `${r.owner}:${targetBranch}`, state: "open", sort: "updated", direction: "desc", per_page: "5",
+          })}`));
+          const parent = rows.find((row) => {
+            const rowHead = row.head && typeof row.head === "object" ? row.head as Payload : undefined;
+            const rowNumber = num(row.number);
+            return rowNumber !== undefined && Number.isSafeInteger(rowNumber) && rowNumber >= 1
+              && str(rowHead?.ref, 255) === targetBranch;
+          });
+          if (!parent) break;
+          const parentNumber = positive(parent.number, "pull request number");
+          if (visitedPrs.has(parentNumber)) break;
+          const existingStack = readGithubPullStackNumber(parent);
+          if (existingStack !== undefined) {
+            parentStackNumber = existingStack;
+            break;
+          }
+          visitedPrs.add(parentNumber);
+          chainTopDown.push(parentNumber);
+          const parentBase = parent.base && typeof parent.base === "object" ? str((parent.base as Payload).ref, 255) : undefined;
+          if (!parentBase || visitedBranches.has(parentBase)) break;
+          visitedBranches.add(parentBase);
+          targetBranch = parentBase;
+        }
+        if (parentStackNumber !== undefined) {
+          const delta = [...chainTopDown].reverse();
+          const response = await call("POST", `/stacks/${parentStackNumber}/add`, { pull_requests: delta });
+          const confirmed = confirmedGithubStackEndingWith(r, response, delta);
+          if (!confirmed) return {};
+          recordGithubForgeStack(confirmed.parsed);
+          return {
+            githubStack: { number: confirmed.number, base: confirmed.base, pullRequests: confirmed.pullRequests, action: "added" },
+          };
+        }
+        if (chainTopDown.length < 2) return {};
+        const requested = [...chainTopDown].reverse();
+        const response = await call("POST", "/stacks", { pull_requests: requested });
+        const confirmed = confirmedGithubStack(r, response, requested);
+        if (!confirmed) return {};
+        recordGithubForgeStack(confirmed.parsed);
+        return {
+          githubStack: { number: confirmed.number, base: confirmed.base, pullRequests: confirmed.pullRequests, action: "created" },
+        };
+      } catch (error) {
+        // Stacks disabled on this repository (404) is normal; stay silent.
+        if (error instanceof ForgeReadError && error.code === "not_found") return {};
+        return {
+          stackWarning: `Automatic GitHub stack registration did not complete: ${error instanceof ForgeReadError ? error.message : "request failed"}`,
+        };
+      }
+    };
 
     switch (operation) {
       case "get_pull_request": {
@@ -461,7 +601,12 @@ export class GithubPrToolClient {
         }
         await applyLabelsAndReviewers(number, true);
         const pr = withoutNode(await readPullRequest(number, false));
-        return writeResult({ created: true, pullRequest: pr, url: pr.url, ...(warning ? { attachmentWarning: warning } : {}) });
+        const stackResult = args.base !== undefined ? await autoRegisterGithubStack(number, pr.base.ref ?? base, pr.state) : {};
+        return writeResult({
+          created: true, pullRequest: pr, url: pr.url,
+          ...(warning ? { attachmentWarning: warning } : {}),
+          ...stackResult,
+        });
       }
       case "update_pull_request": {
         const current = await readPullRequest(args.number!, false);
@@ -481,7 +626,12 @@ export class GithubPrToolClient {
         }
         await applyLabelsAndReviewers(args.number!, true);
         const pr = withoutNode(await readPullRequest(args.number!, false));
-        return writeResult({ updated: true, pullRequest: pr, url: pr.url, ...(warning ? { attachmentWarning: warning } : {}) });
+        const stackResult = args.base !== undefined ? await autoRegisterGithubStack(args.number!, pr.base.ref ?? args.base, pr.state) : {};
+        return writeResult({
+          updated: true, pullRequest: pr, url: pr.url,
+          ...(warning ? { attachmentWarning: warning } : {}),
+          ...stackResult,
+        });
       }
       case "add_issue_comment": {
         if (args.attachments?.length) {

@@ -71,6 +71,8 @@ export type ForgePrToolArgs = StackToolArgs & {
   expectedHeadSha?: string;
   commitTitle?: string;
   commitMessage?: string;
+  notifyOnMerge?: boolean;
+  registerStack?: boolean;
 };
 
 export const FORGE_BODY_MAX_CHARS = 65_000;
@@ -95,15 +97,15 @@ const FIELDS: Record<ForgePrToolOperation, string[]> = {
   get_issue: ["number"],
   list_issue_comments: ["number", "kind", "page", "perPage"],
   search_issues: ["query", "kind", "state", "page", "perPage"],
-  create_pull_request: ["title", "body", "head", "base", "draft", "attachments", "addLabels", "reviewers"],
-  update_pull_request: ["number", "title", "body", "base", "state", "draft", "attachments", "addLabels", "removeLabels", "reviewers"],
+  create_pull_request: ["title", "body", "head", "base", "draft", "attachments", "addLabels", "reviewers", "registerStack"],
+  update_pull_request: ["number", "title", "body", "base", "state", "draft", "attachments", "addLabels", "removeLabels", "reviewers", "registerStack"],
   add_issue_comment: ["number", "kind", "body", "attachments"],
   reply_to_review_comment: ["number", "commentId", "reviewThreadId", "body"],
   submit_pull_request_review: ["number", "event", "body", "comments", "commitId"],
   resolve_review_thread: ["reviewThreadId", "resolved", "number"],
   create_issue: ["title", "body", "attachments", "addLabels"],
   update_issue: ["number", "title", "body", "state", "stateReason", "attachments", "addLabels", "removeLabels"],
-  merge_pull_request: ["number", "method", "expectedHeadSha", "commitTitle", "commitMessage"],
+  merge_pull_request: ["number", "method", "expectedHeadSha", "commitTitle", "commitMessage", "notifyOnMerge"],
   rerun_failed_ci_jobs: ["runId"],
 };
 const REQUIRED: Partial<Record<ForgePrToolOperation, string[]>> = {
@@ -242,7 +244,7 @@ export function validateForgePrToolArgs(operation: string, value: unknown): asse
   oneOf(args, "stateReason", ["completed", "not_planned", "reopened"]);
   oneOf(args, "event", ["COMMENT", "APPROVE", "REQUEST_CHANGES"]);
   oneOf(args, "method", ["merge", "squash", "rebase"]);
-  for (const key of ["draft", "includePatch", "unresolvedOnly", "resolved"]) bool(args, key);
+  for (const key of ["draft", "includePatch", "unresolvedOnly", "resolved", "notifyOnMerge", "registerStack"]) bool(args, key);
   for (const key of ["addLabels", "removeLabels", "reviewers"]) names(args, key);
   if (typeof args.query === "string" && /(^|\s)-?(?:repo|org|user|owner):/i.test(args.query)) fail("query searches this thread's repository only; remove repo:, org:, user: and owner: qualifiers.");
   if (args.attachments !== undefined) {

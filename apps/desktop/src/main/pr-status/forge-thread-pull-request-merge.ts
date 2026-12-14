@@ -25,6 +25,9 @@ export async function mergeForgePullRequest(params: {
   thread?: ThreadPullRequestMergeTarget;
   assertCanMerge?: (url: string) => void;
   checkStackOrder?: boolean;
+  expectedHeadSha?: string;
+  commitTitle?: string;
+  commitMessage?: string;
   deadlineAt?: number;
   mergeOpenLayersBelow?: readonly number[];
 }): Promise<ThreadPullRequestMergeResult> {
@@ -37,6 +40,9 @@ export async function mergeForgePullRequest(params: {
       ...(params.thread ? { thread: params.thread } : {}),
       ...(params.assertCanMerge ? { assertCanMerge: params.assertCanMerge } : {}),
       ...(params.checkStackOrder !== undefined ? { checkStackOrder: params.checkStackOrder } : {}),
+      ...(params.expectedHeadSha ? { expectedHeadSha: params.expectedHeadSha } : {}),
+      ...(params.commitTitle ? { commitTitle: params.commitTitle } : {}),
+      ...(params.commitMessage !== undefined ? { commitMessage: params.commitMessage } : {}),
       ...(params.deadlineAt !== undefined ? { deadlineAt: params.deadlineAt } : {}),
     });
   }

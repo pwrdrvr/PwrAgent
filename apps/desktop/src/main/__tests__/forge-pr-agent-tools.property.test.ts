@@ -2,6 +2,7 @@ import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
 import { buildForgePrToolDefinitions } from "../agent-tools/pwragent-forge-pr-agent-tools";
 import { ForgePrToolService } from "../pr-status/forge-pr-tool-service";
+import { computeGithubStackExtensionDelta } from "../pr-status/github-pr-tool-client";
 import { ctx, harness, json, pull, repo } from "./github-pr-tool-test-fixture";
 
 const nativeStack = (numbers: number[]) => ({
@@ -26,6 +27,11 @@ async function replayStackRegistration(numbers: number[], attempts: readonly Sta
       return json(registered ? [nativeStack(registered)] : []);
     }
     expect(call.method).toBe("POST");
+    if (call.url.endsWith("/stacks/42/add")) {
+      const added = (call.body as { pull_requests: number[] }).pull_requests;
+      registered = [...(registered ?? []), ...added];
+      return json(nativeStack(registered), 200);
+    }
     expect(call.body).toEqual({ pull_requests: chains[attempt.chain] });
     if (registered) return json({ message: "PRs already stacked" }, 422);
     registered = chains[attempt.chain];
@@ -37,6 +43,7 @@ async function replayStackRegistration(numbers: number[], attempts: readonly Sta
   const definition = buildForgePrToolDefinitions((operation, args) => client.execute(operation, args, ctx()))
     .find((tool) => tool.name === "create_pull_request_stack")!;
   const winner = attempts[0]!;
+  let expectedMembers: number[] | undefined = winner.receipt === "disconnect" ? undefined : chains[winner.chain];
   let attempt: StackAttempt;
   for (const [index, step] of attempts.entries()) {
     attempt = step;
@@ -47,7 +54,15 @@ async function replayStackRegistration(numbers: number[], attempts: readonly Sta
       // The shared transport's cooldown stops all subsequent HTTP calls.
       expect(context).toMatchObject(index === 0 ? { calls: ["POST"], result: { ok: false, code: "provider_error" } }
         : { calls: [], result: { ok: false, code: "rate_limited" } });
-    } else if (step.chain !== winner.chain) {
+    } else if (expectedMembers && chains[step.chain].length > expectedMembers.length) {
+      // Extending the existing stack appends the new top layer via POST /stacks/42/add.
+      expectedMembers = chains[step.chain];
+      expect(context).toMatchObject({
+        calls: ["POST", "GET", "POST"],
+        result: { ok: true, data: { created: true, action: "added", providerRequests: 3, stack: { number: 42, pullRequests: expectedMembers } } },
+      });
+    } else if (expectedMembers && chains[step.chain].length < expectedMembers.length) {
+      // A shorter request does not match the longer existing stack and preserves the rejection.
       expect(context).toMatchObject({ calls: ["POST", "GET"], result: { ok: false, code: "rejected" } });
     } else {
       const needsReadback = index !== 0 || step.receipt !== "complete";
@@ -58,7 +73,7 @@ async function replayStackRegistration(numbers: number[], attempts: readonly Sta
       });
     }
   }
-  expect(registered).toEqual(chains[winner.chain]);
+  if (winner.receipt !== "disconnect") expect(registered).toEqual(expectedMembers);
 }
 
 describe("GitHub stack registration", () => {
@@ -117,6 +132,10 @@ describe("GitHub stack registration", () => {
     const pair = [4658, 4665];
     const { calls, client } = harness((call) => {
       if (call.method === "GET") return json([nativeStack(pair)]);
+      if (call.url.endsWith("/stacks/42/add")) {
+        const added = (call.body as { pull_requests: number[] }).pull_requests;
+        return json(nativeStack([...pair, ...added]), 200);
+      }
       if (calls.length > 1) return json({ message: "PRs already stacked" }, 422);
       firstCommitted.resolve();
       return firstReceipt.promise;
@@ -128,13 +147,13 @@ describe("GitHub stack registration", () => {
       if (sameChain) {
         await expect(create(pair)).resolves.toMatchObject({ created: false, stack: { number: 42, pullRequests: pair } });
       } else {
-        await expect(create([...pair, 4680])).rejects.toMatchObject({ code: "rejected" });
+        await expect(create([...pair, 4680])).resolves.toMatchObject({ created: true, action: "added", stack: { number: 42, pullRequests: [...pair, 4680] } });
       }
     } finally {
       firstReceipt.resolve(new Response(null, { status: 201 }));
     }
     await expect(winner).resolves.toMatchObject({ created: true, stack: { number: 42, pullRequests: pair } });
-    expect(calls.map((call) => call.method)).toEqual(["POST", "POST", "GET", "GET"]);
+    expect(calls.map((call) => call.method)).toEqual(sameChain ? ["POST", "POST", "GET", "GET"] : ["POST", "POST", "GET", "POST", "GET"]);
   });
 
   it("confirms an already registered chain after GitHub rejects a repeat", async () => {
@@ -169,6 +188,25 @@ describe("GitHub stack registration", () => {
     await expect(client.execute("create_pull_request_stack", { pullRequests: [4658, 4665] }, ctx()))
       .rejects.toMatchObject({ code: "invalid_response" });
     expect(calls.map((call) => call.method)).toEqual(["POST", "GET"]);
+  });
+
+  it("computes stack extension deltas strictly for non-forking top extensions", () => {
+    fc.assert(fc.property(
+      fc.uniqueArray(fc.integer({ min: 1, max: 10000 }), { minLength: 2, maxLength: 6 }),
+      fc.uniqueArray(fc.integer({ min: 10001, max: 20000 }), { minLength: 1, maxLength: 4 }),
+      fc.integer({ min: 1, max: 6 }),
+      (existing, additions, suffixLen) => {
+        const overlap = Math.min(existing.length, suffixLen);
+        const requested = [...existing.slice(existing.length - overlap), ...additions];
+        expect(computeGithubStackExtensionDelta(existing, requested)).toEqual(additions);
+        // Forking from below the top layer must never produce an extension delta.
+        if (existing.length >= 2) {
+          expect(computeGithubStackExtensionDelta(existing, [existing[0]!, additions[0]!])).toBeUndefined();
+        }
+        // Shorter subset of existing must not produce a delta.
+        expect(computeGithubStackExtensionDelta(existing, existing.slice(0, existing.length - 1))).toBeUndefined();
+      },
+    ), { numRuns: 50 });
   });
 
   it("points an uncertain stack write with no checkout to the live GitHub PR", async () => {

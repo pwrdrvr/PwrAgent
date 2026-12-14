@@ -82,6 +82,8 @@ type ThreadTodoToolContext = {
   turnId?: string;
   backend: AppServerBackendKind;
   threadId: string;
+  /** Internal-only: set by ForgeToolBridge when merge_pull_request raises a durable approval card. */
+  bypassMergeOfferGate?: boolean;
 };
 
 /**
