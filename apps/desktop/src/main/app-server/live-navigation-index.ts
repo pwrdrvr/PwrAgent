@@ -582,13 +582,19 @@ export class LiveNavigationIndex {
     return this.publishedPositions.has(buildThreadIdentityKey(ref.backend, ref.threadId));
   }
 
-  async viewer(owner: NavigationQueryIndex, viewer: NavigationViewerProjection, version: string): Promise<NavigationQueryIndex> {
+  async viewer(
+    owner: NavigationQueryIndex,
+    viewer: NavigationViewerProjection,
+    version: string,
+    options?: { allowStale?: boolean },
+  ): Promise<NavigationQueryIndex> {
+    const allowStale = options?.allowStale ?? true;
     let state = this.viewers.get(viewer.source);
     const epoch = this.viewerEpoch;
     if (!state || state.epoch !== epoch || state.version !== version) {
       const externalChange = state && state.version.split(":", 1)[0] !== version.split(":", 1)[0];
       const previous = state;
-      const serveStale = Boolean(state?.apply && ((state.epoch !== epoch && epoch === this.viewerGapEpoch) || externalChange));
+      const serveStale = allowStale && Boolean(state?.apply && ((state.epoch !== epoch && epoch === this.viewerGapEpoch) || externalChange));
       state = { epoch, version, serveStale, apply: state?.apply, observation: state?.observation, page: state?.page };
       this.viewers.clear();
       this.viewers.set(viewer.source, state);
@@ -624,11 +630,16 @@ export class LiveNavigationIndex {
       });
       if (serveStale) void observation.prepare.catch((error: unknown) => this.source.failed(error));
     }
-    if (!state.serveStale) await state.prepare;
+    if (!allowStale || !state.serveStale) await state.prepare;
     const current = this.viewers.get(viewer.source);
-    if (current && current !== state) return this.viewer(this.snapshot ?? owner, viewer, current.version);
+    if (current && current !== state) {
+      const nextOwner = this.snapshot && (allowStale || this.snapshot.coverage?.state === "complete") ? this.snapshot : owner;
+      return this.viewer(nextOwner, viewer, current.version, options);
+    }
     const published = this.snapshot;
-    if (published && (published.observedAt ?? 0) > (owner.observedAt ?? 0)) owner = published;
+    if (published && (published.observedAt ?? 0) > (owner.observedAt ?? 0) && (allowStale || published.coverage?.state === "complete")) {
+      owner = published;
+    }
     const now = Date.now();
     if (state.page?.owner === owner) {
       if (!this.hasExpiredSnoozeIn(state.page.index, now)) return state.page.index;
@@ -656,6 +667,12 @@ export class LiveNavigationIndex {
         this.reportRetention();
       }
       return wokenViewer;
+    }
+    if (!allowStale && this.snapshot && owner !== this.snapshot) {
+      // The live snapshot moved on to an incomplete state while fresh pins were
+      // being prepared. Project the verified-complete owner without replacing
+      // the sidebar's cached viewer page or evicting its tray budget.
+      return this.projectViewerSnapshot(owner, state.apply!(owner), state);
     }
     const page = state.page;
     const patch = this.lastPatch;
@@ -731,6 +748,7 @@ export class LiveNavigationIndex {
       this.drainingArchiveDisplay = undefined;
       this.background = undefined;
       this.reconciling = false;
+      this.directoryReconciliation = false;
       if (!this.needsRetry && (this.gaps.size || this.changes.size)) this.schedule();
     });
     return this.pending;

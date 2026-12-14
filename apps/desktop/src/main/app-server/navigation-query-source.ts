@@ -590,7 +590,8 @@ const plainSettledSnapshots = new WeakMap<NavigationQueryIndex, NavigationQueryI
 function stripSidebarStackFields(index: NavigationQueryIndex): NavigationQueryIndex {
   const cached = plainSettledSnapshots.get(index);
   if (cached) return cached;
-  const hasStackFields = index.threads.some((row) => row.stackMemberships !== undefined || row.stackLeadPrKey !== undefined);
+  const hasStackFields = index.stacks !== undefined
+    || index.threads.some((row) => row.stackMemberships !== undefined || row.stackLeadPrKey !== undefined);
   const plain = hasStackFields
     ? createNavigationQuerySnapshot({
         ...index,
@@ -717,13 +718,19 @@ export async function loadLocalNavigationQueryIndex(params: {
         ? await waitForSidebarRead(live.readComplete(params.archiveDisplay ? params.callerReason : undefined), params.signal)
         : undefined;
       if (settled) {
-        const plain = stripSidebarStackFields(settled);
         if (params.viewerPins) {
-          return await waitForSidebarRead(
-            live!.viewer(plain, params.viewerPins, overlayStore.readViewerNavigationSourceVersion?.() ?? overlayStore.readNavigationSourceVersion?.() ?? ""),
+          const projected = await waitForSidebarRead(
+            live!.viewer(
+              settled,
+              params.viewerPins,
+              overlayStore.readViewerNavigationSourceVersion?.() ?? overlayStore.readNavigationSourceVersion?.() ?? "",
+              { allowStale: false },
+            ),
             params.signal,
           );
+          return stripSidebarStackFields(projected);
         }
+        const plain = stripSidebarStackFields(settled);
         if (params.viewer) {
           return createNavigationQuerySnapshot(await waitForSidebarRead(params.viewer.project(plain), params.signal), undefined, plain);
         }

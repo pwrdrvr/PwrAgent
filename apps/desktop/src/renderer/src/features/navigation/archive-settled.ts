@@ -334,13 +334,19 @@ function collectLoadedDescendantsPostOrder(
 function filterSettledTrayDescendants(
   root: NavigationThreadSummary,
   descendants: readonly NavigationThreadSummary[],
+  localInstanceId?: string,
 ): NavigationThreadSummary[] {
   const rootKey = threadSummaryIdentityKey(root);
-  const byKey = new Map<string, NavigationThreadSummary>([[rootKey, root]]);
+  const canonicalRootKey = root.federation?.ref.target.scope === "remote"
+    && localInstanceId
+    && root.federation.ref.target.instanceId === localInstanceId
+    ? `${root.source}:${root.id}`
+    : rootKey;
+  const byKey = new Map<string, NavigationThreadSummary>([[rootKey, root], [canonicalRootKey, root]]);
   for (const member of descendants) byKey.set(threadSummaryIdentityKey(member), member);
   const isSettled = (thread: NavigationThreadSummary): boolean =>
     thread.pinnedRank === undefined && thread.settledAt !== undefined;
-  const memo = new Map<string, boolean>([[rootKey, true]]);
+  const memo = new Map<string, boolean>([[rootKey, true], [canonicalRootKey, true]]);
   const inSettledTray = (thread: NavigationThreadSummary): boolean => {
     const key = threadSummaryIdentityKey(thread);
     const cached = memo.get(key);
@@ -511,16 +517,30 @@ export async function discoverArchiveSettledPlan(params: {
   const unavailable = new Set<string>();
   const blocked = new Set<string>();
   const descendantsByRootKey = new Map<string, NavigationThreadSummary[]>();
-  const recordGroupMembers = (root: NavigationThreadSummary, rootKey: string, members: NavigationArchiveMember[]): void => {
+  const recordGroupMembers = (
+    root: NavigationThreadSummary,
+    rootKey: string,
+    members: NavigationArchiveMember[],
+    localInstanceId?: string,
+  ): void => {
+    const canonicalRootKey = root.federation?.ref.target.scope === "remote"
+      && localInstanceId
+      && root.federation.ref.target.instanceId === localInstanceId
+      ? `${root.source}:${root.id}`
+      : rootKey;
+    const isRootMember = (member: NavigationArchiveMember): boolean => {
+      const memberKey = threadSummaryIdentityKey(member);
+      return memberKey === rootKey || memberKey === canonicalRootKey;
+    };
     // The owner may have started work since the directory read. Check
     // its root as well as its children before offering this tray.
-    const ownerRoot = members.find((member) => threadSummaryIdentityKey(member) === rootKey);
+    const ownerRoot = members.find(isRootMember);
     if (ownerRoot && (ownerRoot.hasQueuedTurns || ownerRoot.archivedAt !== undefined || isNavigationThreadRunning(ownerRoot))) {
       blocked.add(rootKey);
       return;
     }
     const descendantSummaries = members
-      .filter((member) => threadSummaryIdentityKey(member) !== rootKey)
+      .filter((member) => !isRootMember(member))
       .map((member) => archiveMemberToSummary(member, loadedByKey));
     // On owners with per-thread settlement, never archive an unsettled
     // descendant that was detached out of a settled parent's tray. Keep
@@ -529,7 +549,7 @@ export async function discoverArchiveSettledPlan(params: {
       || rootsWithDetachedSettledChildren.has(rootKey)
       || descendantSummaries.some((member) => member.settledAt !== undefined);
     const settledDescendants = ownerTracksPerThreadSettle
-      ? filterSettledTrayDescendants(root, descendantSummaries)
+      ? filterSettledTrayDescendants(root, descendantSummaries, localInstanceId)
       : descendantSummaries;
     descendantsByRootKey.set(rootKey, settledDescendants);
   };
@@ -542,10 +562,10 @@ export async function discoverArchiveSettledPlan(params: {
       // Read federation health once per discovery pass instead of once per root.
       const federationHealth = (await api.readFederationHealth?.())?.health;
       const localInstanceId = federationHealth?.instanceId;
-      const isLocalRoot = (root: NavigationThreadSummary): boolean => {
-        const target = root.federation?.ref.target ?? windowTarget;
-        return !target || target.scope !== "remote" || target.instanceId === localInstanceId;
-      };
+      const isLocalRoot = (root: NavigationThreadSummary): boolean => (
+        !root.federation
+        && (!windowTarget || windowTarget.scope !== "remote" || windowTarget.instanceId === localInstanceId)
+      );
       const localRoots = rootsToExpand.filter(isLocalRoot);
       const individualRoots = rootsToExpand.filter((root) => !isLocalRoot(root));
 
@@ -554,7 +574,7 @@ export async function discoverArchiveSettledPlan(params: {
         for (const root of localRoots) {
           const rootKey = threadSummaryIdentityKey(root);
           const members = batched.resolved.get(rootKey);
-          if (members) recordGroupMembers(root, rootKey, members);
+          if (members) recordGroupMembers(root, rootKey, members, localInstanceId);
         }
         individualRoots.push(...batched.needsIndividual);
       } else {
@@ -576,7 +596,7 @@ export async function discoverArchiveSettledPlan(params: {
           }
           continue;
         }
-        recordGroupMembers(root, rootKey, members);
+        recordGroupMembers(root, rootKey, members, localInstanceId);
       }
     }
   } else {

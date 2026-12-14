@@ -302,8 +302,17 @@ export async function readLocalNavigationArchiveGroups(params: {
     parent: entry.placement.kind === "child" ? normalize(entry.placement.parent) : undefined,
   });
 
-  const token = `archive-group-batch:${++nextGroupRead}`;
-  const readBatchPages = async (roots: NavigationIdentity[], viewer: boolean): Promise<NavigationQueryEntry[]> => {
+  class BatchCursorDriftError extends Error {
+    constructor() {
+      super("Thread group membership changed while paginating batch.");
+    }
+  }
+  const isRetryableCursorDrift = (error: unknown): boolean => (
+    error instanceof BatchCursorDriftError
+    || (error instanceof Error && error.message.includes("[navigation_cursor_expired]"))
+  );
+
+  const readBatchPages = async (roots: NavigationIdentity[], viewer: boolean, token: string): Promise<NavigationQueryEntry[]> => {
     const entries: NavigationQueryEntry[] = [];
     const seenCursors = new Set<string>();
     let cursor: string | undefined;
@@ -326,12 +335,14 @@ export async function readLocalNavigationArchiveGroups(params: {
       if (page.coverage.state === "checking") {
         throw new Error("PwrAgent is still listing threads from its providers. No threads were archived. Try again in a moment.");
       }
+      if (generation && (generation !== page.generation || epoch !== page.ownerEpoch)) {
+        throw new BatchCursorDriftError();
+      }
       if (
         page.protocol !== 2
         || page.unchanged
         || page.coverage.state !== "complete"
         || page.entries.length > 100
-        || (generation && (generation !== page.generation || epoch !== page.ownerEpoch))
       ) {
         throw new Error("Thread group membership is incomplete or changed during discovery. Refresh and try again.");
       }
@@ -346,126 +357,141 @@ export async function readLocalNavigationArchiveGroups(params: {
     return entries;
   };
 
-  try {
-    // 50 local roots -> at most 100 viewer roots when localInstanceId aliases are appended.
-    for (let offset = 0; offset < params.roots.length; offset += 50) {
-      const batch = params.roots.slice(offset, offset + 50);
-      const batchRefs = batch.map((root): NavigationIdentity => ({ backend: root.source, threadId: root.id }));
-      const viewerRefs = localInstanceId
-        ? [...batchRefs, ...batchRefs.map((ref) => ({ ...ref, ownerInstanceId: localInstanceId }))]
-        : batchRefs;
-      const ownerEntries = await readBatchPages(batchRefs, false);
-      const viewerEntries = await readBatchPages(viewerRefs, true);
+  // 50 local roots -> at most 100 viewer roots when localInstanceId aliases are appended.
+  for (let offset = 0; offset < params.roots.length; offset += 50) {
+    const batch = params.roots.slice(offset, offset + 50);
+    const batchRefs = batch.map((root): NavigationIdentity => ({ backend: root.source, threadId: root.id }));
+    const viewerRefs = localInstanceId
+      ? [...batchRefs, ...batchRefs.map((ref) => ({ ...ref, ownerInstanceId: localInstanceId }))]
+      : batchRefs;
 
-      const ownerByKey = new Map<string, Member>();
-      const ownerChildren = new Map<string, Member[]>();
-      const viewerEdges = new Map<string, Set<string>>();
-      const remoteKeys = new Set<string>();
-      const addViewerEdge = (parentKey: string, childKey: string): void => {
-        let children = viewerEdges.get(parentKey);
-        if (!children) {
-          children = new Set();
-          viewerEdges.set(parentKey, children);
-        }
-        children.add(childKey);
-      };
-
-      for (const entry of ownerEntries) {
-        const ref = normalize(entry.row.ref);
-        if (ref.backend !== entry.row.source || ref.threadId !== entry.row.id || ref.ownerInstanceId !== undefined) {
-          throw new Error("Thread group response belongs to a different owner.");
-        }
-        const member = toMember(entry, ref);
-        const id = key(ref);
-        ownerByKey.set(id, member);
-        if (member.parent) {
-          const parentKey = key(member.parent);
-          const siblings = ownerChildren.get(parentKey) ?? [];
-          siblings.push(member);
-          ownerChildren.set(parentKey, siblings);
-          addViewerEdge(parentKey, id);
-        }
-      }
-
-      for (const entry of viewerEntries) {
-        const ref = normalize(entry.row.ref);
-        if (ref.backend !== entry.row.source || ref.threadId !== entry.row.id) {
-          throw new Error("Thread group response belongs to a different owner.");
-        }
-        const id = key(ref);
-        if (ref.ownerInstanceId !== undefined) remoteKeys.add(id);
-        if (entry.placement.kind === "child") {
-          addViewerEdge(key(entry.placement.parent), id);
-        } else if (entry.row.parentThreadId) {
-          addViewerEdge(key({
-            backend: entry.row.parentThreadBackend ?? entry.row.source,
-            threadId: entry.row.parentThreadId,
-            ...(entry.row.parentThreadInstanceId ? { ownerInstanceId: entry.row.parentThreadInstanceId } : {}),
-          }), id);
-        }
-      }
-
-      for (const root of batch) {
-        const rootRef: NavigationIdentity = { backend: root.source, threadId: root.id };
-        const rootKey = key(rootRef);
-        const reachable = new Set<string>();
-        const queue = [rootKey];
-        let fallback = false;
-        while (queue.length > 0) {
-          const current = queue.shift()!;
-          if (reachable.has(current)) continue;
-          reachable.add(current);
-          if (remoteKeys.has(current) || !ownerByKey.has(current) || reachable.size > 1_000) {
-            fallback = true;
-            break;
-          }
-          for (const child of viewerEdges.get(current) ?? []) {
-            if (!reachable.has(child)) queue.push(child);
-          }
-        }
-        if (fallback) {
-          needsIndividual.push(root);
-          continue;
-        }
-        const result: NavigationArchiveMember[] = [];
-        const visiting = new Set<string>();
-        const visited = new Set<string>();
-        const visit = (value: Member, depth: number): boolean => {
-          const id = key(value.ref);
-          if (visited.has(id)) return true;
-          if (visiting.has(id) || depth > 32) return false;
-          visiting.add(id);
-          for (const child of ownerChildren.get(id) ?? []) {
-            if (reachable.has(key(child.ref)) && !visit(child, depth + 1)) return false;
-          }
-          visiting.delete(id);
-          visited.add(id);
-          result.push({
-            ...value.metadata,
-            source: value.ref.backend,
-            id: value.ref.threadId,
-            federationTarget: { scope: "local" },
-          });
-          return true;
-        };
-        let ok = true;
-        for (const id of reachable) {
-          if (id === rootKey) continue;
-          if (!visit(ownerByKey.get(id)!, 0)) {
-            ok = false;
-            break;
-          }
-        }
-        if (ok) ok = visit(ownerByKey.get(rootKey)!, 0);
-        if (!ok) {
-          needsIndividual.push(root);
-          continue;
-        }
-        resolved.set(`${root.source}:${root.id}`, result);
+    let ownerEntries: NavigationQueryEntry[] | undefined;
+    let viewerEntries: NavigationQueryEntry[] | undefined;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const token = `archive-group-batch:${++nextGroupRead}`;
+      try {
+        ownerEntries = await readBatchPages(batchRefs, false, token);
+        viewerEntries = await readBatchPages(viewerRefs, true, token);
+        break;
+      } catch (error) {
+        if (!isRetryableCursorDrift(error) || Date.now() >= deadlineAt) throw error;
+        ownerEntries = undefined;
+        viewerEntries = undefined;
+      } finally {
+        await params.api.releaseNavigationQuery?.(token).catch(() => undefined);
       }
     }
-    return { resolved, needsIndividual };
-  } finally {
-    await params.api.releaseNavigationQuery?.(token).catch(() => undefined);
+    if (!ownerEntries || !viewerEntries) {
+      needsIndividual.push(...batch);
+      continue;
+    }
+
+    const ownerByKey = new Map<string, Member>();
+    const ownerChildren = new Map<string, Member[]>();
+    const viewerEdges = new Map<string, Set<string>>();
+    const remoteKeys = new Set<string>();
+    const addViewerEdge = (parentKey: string, childKey: string): void => {
+      let children = viewerEdges.get(parentKey);
+      if (!children) {
+        children = new Set();
+        viewerEdges.set(parentKey, children);
+      }
+      children.add(childKey);
+    };
+
+    for (const entry of ownerEntries) {
+      const ref = normalize(entry.row.ref);
+      if (ref.backend !== entry.row.source || ref.threadId !== entry.row.id || ref.ownerInstanceId !== undefined) {
+        throw new Error("Thread group response belongs to a different owner.");
+      }
+      const member = toMember(entry, ref);
+      const id = key(ref);
+      ownerByKey.set(id, member);
+      if (member.parent) {
+        const parentKey = key(member.parent);
+        const siblings = ownerChildren.get(parentKey) ?? [];
+        siblings.push(member);
+        ownerChildren.set(parentKey, siblings);
+        addViewerEdge(parentKey, id);
+      }
+    }
+
+    for (const entry of viewerEntries) {
+      const ref = normalize(entry.row.ref);
+      if (ref.backend !== entry.row.source || ref.threadId !== entry.row.id) {
+        throw new Error("Thread group response belongs to a different owner.");
+      }
+      const id = key(ref);
+      if (ref.ownerInstanceId !== undefined) remoteKeys.add(id);
+      if (entry.placement.kind === "child") {
+        addViewerEdge(key(entry.placement.parent), id);
+      } else if (entry.row.parentThreadId) {
+        addViewerEdge(key({
+          backend: entry.row.parentThreadBackend ?? entry.row.source,
+          threadId: entry.row.parentThreadId,
+          ...(entry.row.parentThreadInstanceId ? { ownerInstanceId: entry.row.parentThreadInstanceId } : {}),
+        }), id);
+      }
+    }
+
+    for (const root of batch) {
+      const rootRef: NavigationIdentity = { backend: root.source, threadId: root.id };
+      const rootKey = key(rootRef);
+      const reachable = new Set<string>();
+      const queue = [rootKey];
+      let fallback = false;
+      while (queue.length > 0) {
+        const current = queue.shift()!;
+        if (reachable.has(current)) continue;
+        reachable.add(current);
+        if (remoteKeys.has(current) || !ownerByKey.has(current) || reachable.size > 1_000) {
+          fallback = true;
+          break;
+        }
+        for (const child of viewerEdges.get(current) ?? []) {
+          if (!reachable.has(child)) queue.push(child);
+        }
+      }
+      if (fallback) {
+        needsIndividual.push(root);
+        continue;
+      }
+      const result: NavigationArchiveMember[] = [];
+      const visiting = new Set<string>();
+      const visited = new Set<string>();
+      const visit = (value: Member, depth: number): boolean => {
+        const id = key(value.ref);
+        if (visited.has(id)) return true;
+        if (visiting.has(id) || depth > 32) return false;
+        visiting.add(id);
+        for (const child of ownerChildren.get(id) ?? []) {
+          if (reachable.has(key(child.ref)) && !visit(child, depth + 1)) return false;
+        }
+        visiting.delete(id);
+        visited.add(id);
+        result.push({
+          ...value.metadata,
+          source: value.ref.backend,
+          id: value.ref.threadId,
+          federationTarget: { scope: "local" },
+        });
+        return true;
+      };
+      let ok = true;
+      for (const id of reachable) {
+        if (id === rootKey) continue;
+        if (!visit(ownerByKey.get(id)!, 0)) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) ok = visit(ownerByKey.get(rootKey)!, 0);
+      if (!ok) {
+        needsIndividual.push(root);
+        continue;
+      }
+      resolved.set(`${root.source}:${root.id}`, result);
+    }
   }
+  return { resolved, needsIndividual };
 }

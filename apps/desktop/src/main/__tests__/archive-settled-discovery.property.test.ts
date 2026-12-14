@@ -16,8 +16,10 @@ import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query
 import { NavigationQueryStore } from "@pwragent/owner-core/navigation-query-store";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { LiveNavigationIndex } from "../app-server/live-navigation-index";
+import { NavigationQueryPool } from "../app-server/navigation-query-pool";
 import { NAVIGATION_RETAINED_BYTE_BUDGET } from "../app-server/navigation-index-read-pool";
 import { appendViewerNavigationPins } from "../app-server/navigation-viewer-pins";
+import { readLocalNavigationArchiveGroups } from "../../renderer/src/lib/navigation-archive-group";
 
 const mocks = vi.hoisted(() => {
   const overlays = new Map<string, Partial<NavigationThreadSummary>>();
@@ -28,6 +30,7 @@ const mocks = vi.hoisted(() => {
   });
   return {
     version: "v0",
+    viewerVersion: "viewer:0",
     overlays,
     store: {
       readNavigationPullRequests: vi.fn((): PrSummary[][] => []),
@@ -37,7 +40,7 @@ const mocks = vi.hoisted(() => {
       readNavigationQueryDirectories: (threads: NavigationThreadSummary[]) => ({ directories: buildDirectorySummaries({ threads }) }),
       readNavigationSourceVersion: vi.fn(() => mocks.version),
       readOwnerNavigationSourceVersion: vi.fn(() => mocks.version),
-      readViewerNavigationSourceVersion: vi.fn(() => "viewer:0"),
+      readViewerNavigationSourceVersion: vi.fn(() => mocks.viewerVersion),
       readChangedNavigationThreadKeys: vi.fn((): string[] | undefined => undefined),
       readNavigationQueryIndex: vi.fn(({ threads }: { threads: NavigationThreadSummary[] }): NavigationQueryIndex => {
         const rows = threads.map(applyOverlay);
@@ -737,5 +740,452 @@ describe("Archive Settled discovery isolation and scaling", () => {
     expect(plan.totalCount).toBe(120);
     expect(cursorAttempts).toBe(2);
     expect(released).toEqual(opened);
+  });
+
+  it("resets directoryReconciliation after an early drain abort so the retry pass does not spuriously re-abort", async () => {
+    const activeA = makeThread("active-a", { updatedAt: NOW - 100 });
+    const activeB = makeThread("active-b", { updatedAt: NOW - 200 });
+    const settled = makeThread("settled-1", { settledAt: NOW - 10 * DAY_MS });
+    let rows: NavigationThreadSummary[] = [activeA, activeB, settled];
+    let version = "v0:0";
+    let listAllCalls = 0;
+    const secondListGate = Promise.withResolvers<void>();
+    const thirdListGate = Promise.withResolvers<void>();
+
+    const live = new LiveNavigationIndex({
+      backend: "all",
+      version: () => version,
+      changedKeys: () => undefined,
+      sqlite: async () => [],
+      list: async (scope, saved) => {
+        const snap = structuredClone(rows);
+        if (saved) return { rows: snap, coverage: { state: "checking" }, verifyAfterSeed: true };
+        if (scope === "all") listAllCalls += 1;
+        if (listAllCalls === 1) await secondListGate.promise;
+        else if (listAllCalls === 2) await thirdListGate.promise;
+        return { rows: snap, coverage: { state: "complete" } };
+      },
+      join: async (threads, coverage) => {
+        const enriched = threads.map((row) => ({ ...row, inbox: { inInbox: false as const } }));
+        return { threads: enriched, directories: buildDirectorySummaries({ threads: enriched }), coverage };
+      },
+      cached: () => undefined,
+      projectRows: async (threads) => threads.map((row) => ({ ...row, inbox: { inInbox: false as const } })),
+      directories: async (threads) => ({ directories: buildDirectorySummaries({ threads }) }),
+      inputKeys: () => new Set(),
+      notify: () => {},
+      failed: (error) => { throw error; },
+    });
+
+    try {
+      // Seed snapshot with verifyAfterSeed -> kicks off listAllCalls=1 in background.
+      const seeded = await live.read();
+      expect(seeded.coverage).toEqual({ state: "checking" });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(listAllCalls).toBe(1);
+
+      // While listAllCalls=1 is resolving, archive active-a and active-b (triggering
+      // directoryReconciliation inside apply()) and add an overlay gap so drain() aborts early.
+      rows = [settled];
+      live.event({ backend: "codex", notification: { method: "thread/archived", params: { threadId: "active-a" } } });
+      live.event({ backend: "codex", notification: { method: "thread/archived", params: { threadId: "active-b" } } });
+      version = "v0:1";
+      live.event({ backend: "codex", notification: { method: "navigation/invalidated", params: { sourceMethod: "thread/pin/reordered" } } });
+
+      secondListGate.resolve();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(listAllCalls).toBe(2);
+
+      // Now on the retry pass (listAllCalls=2), NO directory reconciliation happens.
+      // An unrelated overlay gap arrives while listAllCalls=2 is in flight.
+      // Because directoryReconciliation must have been reset after the early abort,
+      // listAllCalls=2 publishes complete coverage without re-aborting to a 3rd full scan.
+      version = "v0:2";
+      live.event({ backend: "codex", notification: { method: "navigation/invalidated", params: { sourceMethod: "thread/pin/reordered" } } });
+      thirdListGate.resolve();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await new Promise<void>((resolve) => setImmediate(resolve));
+
+      const final = await live.read();
+      expect(final.coverage).toEqual({ state: "complete" });
+      expect(listAllCalls).toBe(2);
+    } finally {
+      live.close();
+    }
+  });
+
+  it("awaits fresh viewer pins, strips stack fields, and avoids sidebar viewer cache thrashing in loadLocalNavigationQueryIndex", async () => {
+    const settled = makeThread("settled-1", {
+      settledAt: NOW - 10 * DAY_MS,
+      stackMemberships: [{
+        key: "stack:1",
+        name: "stack-1",
+        inferred: false,
+        position: 1,
+        count: 1,
+        health: "in_sync",
+      }],
+      stackLeadPrKey: "pr:1",
+    });
+    const remotePinV1 = makeThread("remote-pin-v1", {
+      pinnedRank: "0",
+      federation: {
+        instanceLabel: "M2 Max",
+        ref: buildFederatedThreadRef({ backend: "codex", instanceId: "peer-1", threadId: "remote-pin-v1" }),
+      },
+    });
+    const remotePinV2 = makeThread("remote-pin-v2", {
+      pinnedRank: "0",
+      federation: {
+        instanceLabel: "M2 Max",
+        ref: buildFederatedThreadRef({ backend: "codex", instanceId: "peer-1", threadId: "remote-pin-v2" }),
+      },
+    });
+    mocks.overlays.clear();
+    mocks.overlays.set("codex:settled-1", {
+      settledAt: settled.settledAt,
+      stackMemberships: settled.stackMemberships,
+      stackLeadPrKey: settled.stackLeadPrKey,
+    });
+    mocks.viewerVersion = "ext0:0";
+
+    const listeners = new Set<(event: AgentEvent) => void>();
+    const registry = {
+      listThreads: vi.fn(async () => [structuredClone(settled)]),
+      isIncompleteThreadList: () => false,
+      getStartupProviderRefreshStatus: () => ({ state: "ready" as const }),
+      onEvent: (listener: (event: AgentEvent) => void) => {
+        listeners.add(listener);
+        return () => { listeners.delete(listener); };
+      },
+      withNavigationPrimaryGitRepositories: (rows: NavigationThreadSummary[]) => rows,
+      hydrateThreadGitWorkingStates: async (rows: NavigationThreadSummary[]) => rows,
+      withNavigationSubAgentActivity: (rows: NavigationThreadSummary[]) => rows,
+      getNavigationInputRequestThreadKeys: () => new Set<string>(),
+      getCachedNavigationThread: () => undefined,
+    } as unknown as DesktopBackendRegistry;
+
+    const viewerSource = {};
+    let activePin = remotePinV1;
+    let applyCount = 0;
+    let prepareGate: ReturnType<typeof Promise.withResolvers<void>> | undefined;
+    const viewerPins = {
+      source: viewerSource,
+      appendsPins: true as const,
+      prepare: async () => {
+        if (prepareGate) await prepareGate.promise;
+        const pin = activePin;
+        return (local: NavigationQueryIndex) => {
+          applyCount += 1;
+          return appendViewerNavigationPins(local, [pin]);
+        };
+      },
+    };
+
+    // Warm up sidebar viewer index once and let initial checkout verification settle.
+    let sidebarFirst = await loadSidebarNavigationQueryIndex({
+      registry,
+      callerReason: "renderer-navigation-query",
+      includeStacks: true,
+      viewerPins,
+    });
+    for (let i = 0; i < 10 && sidebarFirst.coverage?.state !== "complete"; i += 1) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      sidebarFirst = await loadSidebarNavigationQueryIndex({
+        registry,
+        callerReason: "renderer-navigation-query",
+        includeStacks: true,
+        viewerPins,
+      });
+    }
+    expect(sidebarFirst.coverage).toEqual({ state: "complete" });
+    expect(sidebarFirst.threads.some((row) => row.id === "remote-pin-v1")).toBe(true);
+    const baselineApplyCount = applyCount;
+
+    // Alternating Archive Settled + sidebar reads on the same owner snapshot must
+    // reuse the cached viewer page without thrashing apply() and must strip stack fields.
+    const archiveFirst = await loadLocalNavigationQueryIndex({
+      registry,
+      callerReason: "renderer-navigation-query",
+      reuseSettledLive: true,
+      viewerPins,
+    });
+    const sidebarSecond = await loadSidebarNavigationQueryIndex({
+      registry,
+      callerReason: "renderer-navigation-query",
+      includeStacks: true,
+      viewerPins,
+    });
+    expect(applyCount).toBe(baselineApplyCount);
+    expect(archiveFirst.threads.find((row) => row.id === "settled-1")?.stackMemberships).toBeUndefined();
+    expect(archiveFirst.threads.find((row) => row.id === "settled-1")?.stackLeadPrKey).toBeUndefined();
+    expect(sidebarSecond.threads.some((row) => row.id === "remote-pin-v1")).toBe(true);
+
+    // External viewer version bump: sidebar may serve stale while prepare runs,
+    // but Archive Settled must await fresh pins instead of returning stale remotePinV1.
+    activePin = remotePinV2;
+    mocks.viewerVersion = "ext1:1";
+    prepareGate = Promise.withResolvers<void>();
+    const staleSidebar = await loadSidebarNavigationQueryIndex({
+      registry,
+      callerReason: "renderer-navigation-query",
+      viewerPins,
+    });
+    expect(staleSidebar.threads.some((row) => row.id === "remote-pin-v1")).toBe(true);
+
+    let archiveResolved = false;
+    const archiveFreshPromise = loadLocalNavigationQueryIndex({
+      registry,
+      callerReason: "renderer-navigation-query",
+      reuseSettledLive: true,
+      viewerPins,
+    }).then((result) => {
+      archiveResolved = true;
+      return result;
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(archiveResolved).toBe(false);
+    prepareGate.resolve();
+    const archiveFresh = await archiveFreshPromise;
+    expect(archiveFresh.coverage).toEqual({ state: "complete" });
+    expect(archiveFresh.threads.some((row) => row.id === "remote-pin-v2")).toBe(true);
+    expect(archiveFresh.threads.some((row) => row.id === "remote-pin-v1")).toBe(false);
+    expect(archiveFresh.threads.find((row) => row.id === "settled-1")?.stackMemberships).toBeUndefined();
+  });
+
+  it("partitions NavigationQueryPool keys between main-sidebar and settings settled-only directory scans", async () => {
+    const pool = new NavigationQueryPool();
+    const sidebarGate = Promise.withResolvers<void>();
+    let sidebarLoads = 0;
+    let settingsLoads = 0;
+    const makePage = (state: "checking" | "complete") => ({
+      protocol: 2 as const,
+      queryKey: "q",
+      generation: state === "checking" ? "gen-checking" : "gen-complete",
+      ownerEpoch: "epoch-1",
+      countsRevision: "rev",
+      coverage: { state },
+      counts: { total: 0, active: 0, unread: 0, review: 0 },
+      entries: [],
+      complete: true,
+    });
+
+    const query = { kind: "directory" as const, directoryKey: PROJECT_KEY, roots: "unpinned" as const, settled: "only" as const };
+    const sidebarRead = pool.read({
+      consumerId: "sidebar-1",
+      request: { protocol: 2, consumer: "main-sidebar", inventory: "viewer", query, pageSize: 100 },
+      load: async () => {
+        sidebarLoads += 1;
+        await sidebarGate.promise;
+        return makePage("checking");
+      },
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    // Archive Settled (`consumer: "settings"`) with identical query and pageSize must
+    // NOT coalesce onto or serialize behind the sidebar's in-flight checking read.
+    const settingsPage = await pool.read({
+      consumerId: "archive-settled-1",
+      request: { protocol: 2, consumer: "settings", inventory: "viewer", query, pageSize: 100 },
+      load: async () => {
+        settingsLoads += 1;
+        return makePage("complete");
+      },
+    });
+    expect(settingsLoads).toBe(1);
+    expect(settingsPage.coverage).toEqual({ state: "complete" });
+
+    sidebarGate.resolve();
+    const sidebarPage = await sidebarRead;
+    expect(sidebarLoads).toBe(1);
+    expect(sidebarPage.coverage).toEqual({ state: "checking" });
+  });
+
+  it("does not drop sub-threads when 2+ settled roots carry self-federated metadata", async () => {
+    const roots = [0, 1].map((i) => makeThread(`self-root-${i}`, {
+      settledAt: NOW - (10 + i) * DAY_MS,
+      federation: {
+        instanceLabel: "Local Host",
+        ref: buildFederatedThreadRef({ backend: "codex", instanceId: "local-id", threadId: `self-root-${i}` }),
+      },
+    }));
+    const children = [0, 1].map((i) => makeThread(`self-child-${i}`, {
+      settledAt: NOW - (10 + i) * DAY_MS,
+      parentThreadId: `self-root-${i}`,
+      parentThreadBackend: "codex",
+      federation: {
+        instanceLabel: "Local Host",
+        ref: buildFederatedThreadRef({ backend: "codex", instanceId: "local-id", threadId: `self-child-${i}` }),
+      },
+    }));
+
+    const plan = await discoverArchiveSettledPlan({
+      api: {
+        readFederationHealth: async () => ({
+          health: { instanceId: "local-id", enabled: true, role: "gateway", status: "connected", peers: [] },
+        }),
+        getNavigationQueryPage: async (request) => {
+          if (request.query.kind === "directory") {
+            return {
+              protocol: 2,
+              queryKey: "q",
+              generation: "gen-1",
+              ownerEpoch: "epoch-1",
+              countsRevision: "rev",
+              coverage: { state: "complete" },
+              counts: { total: roots.length, active: 0, unread: 0, review: 0 },
+              entries: roots.map((row, idx) => ({
+                row: {
+                  ...row,
+                  ref: { backend: row.source, threadId: row.id },
+                  rowRevision: `r-${idx}`,
+                  ordinaryChildCount: 1,
+                  nativeSubAgentGroupPresent: false,
+                  queueCount: 0,
+                  queueState: "ready" as const,
+                },
+                orderKey: String(idx),
+                placement: { kind: "root" as const },
+              })),
+              complete: true,
+            };
+          }
+          // group-members query
+          const requestedIds = new Set(request.query.kind === "group-members" ? request.query.roots.map((r) => r.threadId) : []);
+          const entries = [];
+          for (let i = 0; i < roots.length; i += 1) {
+            if (!requestedIds.has(roots[i]!.id)) continue;
+            entries.push({
+              row: {
+                ...roots[i]!,
+                ref: { backend: "codex" as const, threadId: roots[i]!.id },
+                rowRevision: `g-r-${i}`,
+                ordinaryChildCount: 1,
+                nativeSubAgentGroupPresent: false,
+                queueCount: 0,
+                queueState: "ready" as const,
+              },
+              orderKey: `r-${i}`,
+              placement: { kind: "root" as const },
+            });
+            entries.push({
+              row: {
+                ...children[i]!,
+                ref: { backend: "codex" as const, threadId: children[i]!.id },
+                rowRevision: `g-c-${i}`,
+                ordinaryChildCount: 0,
+                nativeSubAgentGroupPresent: false,
+                queueCount: 0,
+                queueState: "ready" as const,
+              },
+              orderKey: `c-${i}`,
+              placement: { kind: "child" as const, parent: { backend: "codex" as const, threadId: roots[i]!.id }, depth: 1 },
+            });
+          }
+          return {
+            protocol: 2,
+            queryKey: "g",
+            generation: "gen-1",
+            ownerEpoch: "epoch-1",
+            countsRevision: "rev",
+            coverage: { state: "complete" },
+            counts: { total: entries.length, active: 0, unread: 0, review: 0 },
+            entries,
+            complete: true,
+          };
+        },
+        releaseNavigationQuery: async () => undefined,
+      },
+      directoryKey: PROJECT_KEY,
+      option: ARCHIVE_SETTLED_AGE_OPTIONS[1]!,
+      now: NOW,
+      loadedThreads: [],
+      canArchive: () => true,
+    });
+
+    expect(plan.matchedRoots).toHaveLength(2);
+    expect(plan.descendantCount).toBe(2);
+    expect(plan.totalCount).toBe(4);
+  });
+
+  it("retries batched local archive-group pagination on navigation_cursor_expired and falls back safely if it persists", async () => {
+    const roots = [makeThread("root-0", { settledAt: NOW - 10 * DAY_MS }), makeThread("root-1", { settledAt: NOW - 11 * DAY_MS })];
+    const children = [
+      makeThread("child-0", { parentThreadId: "root-0", parentThreadBackend: "codex", settledAt: NOW - 10 * DAY_MS }),
+      makeThread("child-1", { parentThreadId: "root-1", parentThreadBackend: "codex", settledAt: NOW - 11 * DAY_MS }),
+    ];
+
+    const runScenario = async (expireLimit: number) => {
+      let expiredCount = 0;
+      const opened = new Set<string>();
+      const released = new Set<string>();
+      const result = await readLocalNavigationArchiveGroups({
+        api: {
+          getNavigationQueryPage: async (request, token) => {
+            if (token) opened.add(token);
+            if (request.cursor && expiredCount < expireLimit) {
+              expiredCount += 1;
+              throw new Error("[navigation_cursor_expired] Navigation cursor expired; rebaseline around the visible anchor.");
+            }
+            const idx = request.cursor ? 1 : 0;
+            return {
+              protocol: 2,
+              queryKey: "g",
+              generation: `gen-${expiredCount}`,
+              ownerEpoch: "epoch-1",
+              countsRevision: "rev",
+              coverage: { state: "complete" },
+              counts: { total: 4, active: 0, unread: 0, review: 0 },
+              entries: [
+                {
+                  row: {
+                    ...roots[idx]!,
+                    ref: { backend: "codex", threadId: roots[idx]!.id },
+                    rowRevision: `r-${idx}`,
+                    ordinaryChildCount: 1,
+                    nativeSubAgentGroupPresent: false,
+                    queueCount: 0,
+                    queueState: "ready" as const,
+                  },
+                  orderKey: `r-${idx}`,
+                  placement: { kind: "root" as const },
+                },
+                {
+                  row: {
+                    ...children[idx]!,
+                    ref: { backend: "codex", threadId: children[idx]!.id },
+                    rowRevision: `c-${idx}`,
+                    ordinaryChildCount: 0,
+                    nativeSubAgentGroupPresent: false,
+                    queueCount: 0,
+                    queueState: "ready" as const,
+                  },
+                  orderKey: `c-${idx}`,
+                  placement: { kind: "child" as const, parent: { backend: "codex", threadId: roots[idx]!.id }, depth: 1 },
+                },
+              ],
+              complete: idx === 1,
+              ...(idx === 0 ? { nextCursor: "page-2" } : {}),
+            };
+          },
+          releaseNavigationQuery: async (token) => { released.add(token); },
+        },
+        roots,
+        federationHealth: { instanceId: "local-id", enabled: true, role: "gateway", status: "connected", peers: [] },
+      });
+      expect(released).toEqual(opened);
+      return result;
+    };
+
+    // One transient cursor expiry retries cleanly and resolves both roots in batch.
+    const retried = await runScenario(1);
+    expect(retried.needsIndividual).toHaveLength(0);
+    expect(retried.resolved.get("codex:root-0")).toHaveLength(2);
+    expect(retried.resolved.get("codex:root-1")).toHaveLength(2);
+
+    // Persistent cursor expiry falls back cleanly to needsIndividual instead of failing discovery.
+    const fallback = await runScenario(10);
+    expect(fallback.needsIndividual.map((r) => r.id)).toEqual(["root-0", "root-1"]);
   });
 });
