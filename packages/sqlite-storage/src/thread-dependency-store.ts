@@ -34,6 +34,7 @@ function signature(dependency: ThreadDependency): string {
     dependency.steps ?? [], dependency.holdMerge ?? false,
     dependency.repeat ?? false,
     dependency.wakeOn ?? "",
+    ...(dependency.coalesceWindowMs !== undefined ? [dependency.coalesceWindowMs] : []),
     dependency.conditions.map((condition) => JSON.stringify([
       condition.backend, condition.threadId, condition.when,
       condition.turnId ?? "", condition.prUrl ?? "", condition.headSha ?? "",
@@ -166,9 +167,11 @@ export class ThreadDependencyStore {
       `SELECT 1 FROM thread_message_origins WHERE backend = ? AND thread_id = ? AND (
          json_extract(payload, '$.dependencyId') = ?
          OR EXISTS (SELECT 1 FROM json_each(payload, '$.deliveredMessages') AS member
-           WHERE json_extract(member.value, '$.origin.dependencyId') = ?)
+           WHERE json_extract(member.value, '$.origin.dependencyId') = ?
+              OR EXISTS (SELECT 1 FROM json_each(member.value, '$.origin.deliveredMessages') AS nested
+                WHERE json_extract(nested.value, '$.origin.dependencyId') = ?))
        ) LIMIT 1`,
-    ).get(item.backend, item.threadId, key, key));
+    ).get(item.backend, item.threadId, key, key, key));
   }
 
   private recoveryGuard(target: Pick<ThreadDependency, "backend" | "threadId">): RecoveryGuard {

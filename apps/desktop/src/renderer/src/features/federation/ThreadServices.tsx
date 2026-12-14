@@ -23,6 +23,16 @@ type Props = {
 
 const LIFETIME_NOTE = "Forwarding stops when you leave this thread or close the window.";
 const REMOVE_NOTE = "Withdraw this port for every viewer. Ends their forwards.";
+const SERVICE_WATCH_BASE_POLL_MS = 3_000;
+const SERVICE_WATCH_MAX_ERROR_BACKOFF_MS = 30_000;
+
+function nextServiceWatchDelayMs(consecutiveErrors: number): number {
+  if (consecutiveErrors <= 0) return SERVICE_WATCH_BASE_POLL_MS;
+  return Math.min(
+    SERVICE_WATCH_BASE_POLL_MS * 2 ** consecutiveErrors,
+    SERVICE_WATCH_MAX_ERROR_BACKOFF_MS,
+  );
+}
 
 /** Key the mounted component by owner/backend/thread, so stale async results
  * never populate the next thread and unmount releases only its own forwards. */
@@ -45,6 +55,7 @@ export function ThreadServices({ api, backend, threadId, instanceId, ownerLabel,
     setBusy(false);
     let alive = true;
     let inFlight = false;
+    let consecutiveErrors = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const refresh = async (): Promise<void> => {
       if (!alive || inFlight) return;
@@ -54,6 +65,7 @@ export function ThreadServices({ api, backend, threadId, instanceId, ownerLabel,
         // Registration is idempotent. Re-establish it after runtime restarts,
         // which clear watches and forwards without remounting this component.
         const result = await api({ action: "watch", viewId: currentViewId, backend, threadId, instanceId });
+        consecutiveErrors = 0;
         if (alive && !result.cancelled && seq >= appliedSeq.current) {
           appliedSeq.current = seq;
           setState(result);
@@ -61,6 +73,7 @@ export function ThreadServices({ api, backend, threadId, instanceId, ownerLabel,
           if (result.services.length) setHadServices(true);
         }
       } catch (cause) {
+        consecutiveErrors += 1;
         if (alive && seq >= appliedSeq.current) {
           appliedSeq.current = seq;
           setState({ services: [], forwards: [] });
@@ -68,7 +81,9 @@ export function ThreadServices({ api, backend, threadId, instanceId, ownerLabel,
         }
       } finally {
         inFlight = false;
-        if (alive) timer = setTimeout(() => { void refresh(); }, 3000);
+        if (alive) {
+          timer = setTimeout(() => { void refresh(); }, nextServiceWatchDelayMs(consecutiveErrors));
+        }
       }
     };
     void refresh();

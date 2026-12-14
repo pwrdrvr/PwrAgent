@@ -4296,7 +4296,9 @@ export class DesktopFederationRuntime {
         ? await this.listRemoteThreadServices(rpc, instanceId, thread, windowId, input.viewId)
         : await this.threadServices().list(thread);
     } catch (error) {
-      if (input.action === "watch" && !isViewing()) return { services: [], forwards: [], cancelled: true };
+      if (input.action === "watch" && !isViewing()) {
+        return { services: [], forwards: [], cancelled: true };
+      }
       throw error;
     }
     if (input.action === "watch" && !isViewing()) return { services: [], forwards: [], cancelled: true };
@@ -6737,9 +6739,22 @@ export class DesktopFederationRuntime {
     // Remote PTY sessions this peer opened get the 10s reap grace; if the
     // peer reconnects first, registerGatewayConnection cancels the reap.
     this.ptyService?.notifyPeerDisconnected(peerId);
-    this.rpcByPeer.get(peerId)?.rejectAll(this.peerUnavailable(peerId));
+    const peerUnavailable = this.peerUnavailable(peerId);
+    this.rpcByPeer.get(peerId)?.rejectAll(peerUnavailable);
     this.rpcByPeer.delete(peerId);
+    getDesktopNavigationQueryPool().cancelOwner({ scope: "remote", instanceId: peerId }, peerUnavailable);
+  }
 
+  private disconnectRelayedPeer(peerId: FederationInstanceId, reason?: string): void {
+    if (this.router?.getConnection(peerId)) return;
+    this.services?.disconnect(peerId);
+    this.serviceForwarder.disconnectPeer(peerId);
+    const error = reason
+      ? new FederationPeerUnavailableError(peerId, reason)
+      : this.peerUnavailable(peerId);
+    this.rpcByPeer.get(peerId)?.rejectAll(error);
+    this.rpcByPeer.delete(peerId);
+    getDesktopNavigationQueryPool().cancelOwner({ scope: "remote", instanceId: peerId }, error);
   }
 
   private disconnectAdvertisedPeers(reason: string): void {
@@ -6759,6 +6774,7 @@ export class DesktopFederationRuntime {
       if (peer.status === "connected") {
         this.ptyService?.notifyPeerDisconnected(peerId);
       }
+      this.disconnectRelayedPeer(peerId, reason);
 
       this.publishPeerStatus(
         peerId,
@@ -6768,9 +6784,13 @@ export class DesktopFederationRuntime {
     }
     for (const [peerId, rpc] of this.rpcByPeer) {
       if (this.router?.getConnection(peerId)) continue;
-      rpc.rejectAll(new FederationPeerUnavailableError(peerId, reason));
+      const error = new FederationPeerUnavailableError(peerId, reason);
+      rpc.rejectAll(error);
       this.rpcByPeer.delete(peerId);
-      void this.filePushReceiver?.disconnect(peerId).catch((error) => log.warn("Unable to suspend incoming blobs", { error }));
+      this.services?.disconnect(peerId);
+      this.serviceForwarder.disconnectPeer(peerId);
+      getDesktopNavigationQueryPool().cancelOwner({ scope: "remote", instanceId: peerId }, error);
+      void this.filePushReceiver?.disconnect(peerId).catch((err) => log.warn("Unable to suspend incoming blobs", { error: err }));
     }
   }
 
@@ -7324,8 +7344,11 @@ export class DesktopFederationRuntime {
               || (peer.lastConnectedAt !== undefined && peer.lastConnectedAt !== previous.lastConnectedAt))) {
             policyReadInvalidated = true;
           }
-        } else if (previous?.status === "connected") {
-          this.ptyService?.notifyPeerDisconnected(peer.id);
+        } else if (previous?.status === "connected" || this.rpcByPeer.has(peer.id)) {
+          if (previous?.status === "connected") {
+            this.ptyService?.notifyPeerDisconnected(peer.id);
+          }
+          this.disconnectRelayedPeer(peer.id, peer.unavailableReason);
         }
         previousPeers.delete(peer.id);
       }
@@ -7347,6 +7370,7 @@ export class DesktopFederationRuntime {
       if (previousPeers.get(peerId)?.status === "connected") {
         this.ptyService?.notifyPeerDisconnected(peerId);
       }
+      this.disconnectRelayedPeer(peerId, "Federation peer is no longer advertised by the gateway.");
       this.publishPeerStatus(
         peerId,
         "disconnected",

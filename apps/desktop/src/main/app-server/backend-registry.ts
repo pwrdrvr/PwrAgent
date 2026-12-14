@@ -11609,9 +11609,13 @@ export class DesktopBackendRegistry {
       ? this.threadMcpConnections.registerMcpConnections(mcpConnectionIds, undefined, backend, true)
       : Promise.resolve([]));
     const isolateFromInherited = backend === "codex" && mcpProviderServersEnabled === false;
-    const inventoryPreparation = resources.track(backend === "codex" && (mcpConnectionIds?.length || isolateFromInherited)
-      ? this.threadMcpConnections.readConfiguredCodexMcpServerNames(cwd)
-      : Promise.resolve(undefined));
+    const hasAuthFailedInheritedCodexServers = backend === "codex"
+      && this.threadMcpConnections.knownAuthFailedCodexMcpServerNames().length > 0;
+    const inventoryPreparation = resources.track(
+      backend === "codex" && (mcpConnectionIds?.length || isolateFromInherited || hasAuthFailedInheritedCodexServers)
+        ? this.threadMcpConnections.readConfiguredCodexMcpServerNames(cwd)
+        : Promise.resolve(undefined),
+    );
     const startEagerTools = request.agent?.name === VOICE_MANAGER_AGENT_NAME
       ? VOICE_MANAGER_EAGER_TOOLS
       : undefined;
@@ -11633,10 +11637,18 @@ export class DesktopBackendRegistry {
     if (isolateFromInherited && inheritedCodexMcpServerNames === undefined) {
       throw codexMcpIsolationUnavailableError();
     }
+    const extraDisabledServerNames = backend === "codex"
+      ? await this.threadMcpConnections.resolveCodexExtraDisabledServerNames({
+          connectionIds: preparedMcpRegistrations.map(({ server }) => server.name),
+          inheritedNames: inheritedCodexMcpServerNames,
+          cwd,
+          isolateFromInherited,
+        })
+      : undefined;
     const connectionMcpConfig = buildCodexConnectionMcpConfig(
       preparedMcpRegistrations,
       inheritedCodexMcpServerNames,
-      { isolateFromInherited },
+      { isolateFromInherited, extraDisabledServerNames },
     );
     const tokenMiserConfig = client
       ? await this.buildSupportedCodexTokenMiserConfig({
@@ -15104,7 +15116,17 @@ export class DesktopBackendRegistry {
       const input = await ownThreadInputAttachments(await enrichLocalFileInputs(params.input, {
         privateStorageRoots: this.localFilePrivateStorageRoots,
       }), params, this.localFilePrivateStorageRoots);
-      const registrations = await this.threadMcpConnections.registerMcpConnections(overlay?.mcpConnectionIds, params.threadId, params.backend);
+      const isClaudeTaskMonitor = Boolean(this.subAgentMonitorService.taskMonitorForThread(params));
+      const claudeExtraDirs = overlay?.extraLinkedDirectories?.map((directory) =>
+        directory.kind === "worktree" && directory.worktreePath ? directory.worktreePath : directory.path);
+      const claudeConnectionIds = isClaudeTaskMonitor
+        ? []
+        : await this.threadMcpConnections.filterClaudeDirectDuplicateConnections(
+            overlay?.mcpConnectionIds,
+            params.threadId,
+            claudeExtraDirs,
+          );
+      const registrations = await this.threadMcpConnections.registerMcpConnections(claudeConnectionIds, params.threadId, params.backend);
       let prepared!: Parameters<ClaudeBackend["startTurn"]>[0];
       return await this.threadStarts.startClaude({
         prepare: async () => {
@@ -17195,13 +17217,24 @@ export class DesktopBackendRegistry {
 
   private async prepareCodexMcpConnections(threadId: string, overlay: ThreadOverlayState | undefined, cwd: Promise<string | undefined>) {
     const isolateFromInherited = overlay?.mcpProviderServersEnabled === false;
-    if (!overlay?.mcpConnectionIds?.length && !isolateFromInherited) return undefined;
-    const [registrations, inheritedNames] = await joinConcurrent([
+    const hasAuthFailedInherited = this.threadMcpConnections.knownAuthFailedCodexMcpServerNames().length > 0;
+    if (!overlay?.mcpConnectionIds?.length && !isolateFromInherited && !hasAuthFailedInherited) return undefined;
+    const [registrations, inheritedNames, resolvedCwd] = await joinConcurrent([
       this.threadMcpConnections.registerMcpConnections(overlay?.mcpConnectionIds ?? [], threadId, "codex"),
-      cwd.then(path => this.threadMcpConnections.readConfiguredCodexMcpServerNames(path)),
+      cwd.then((dir) => this.threadMcpConnections.readConfiguredCodexMcpServerNames(dir)),
+      cwd,
     ]);
     if (isolateFromInherited && inheritedNames === undefined) throw codexMcpIsolationUnavailableError();
-    return buildCodexConnectionMcpConfig(registrations, inheritedNames, { isolateFromInherited });
+    const extraDisabledServerNames = await this.threadMcpConnections.resolveCodexExtraDisabledServerNames({
+      connectionIds: registrations.map(({ server }) => server.name),
+      inheritedNames,
+      cwd: resolvedCwd,
+      isolateFromInherited,
+    });
+    return buildCodexConnectionMcpConfig(registrations, inheritedNames, {
+      isolateFromInherited,
+      extraDisabledServerNames,
+    });
   }
 
   // MCP members the registry's importers use. ThreadMcpConnections owns the
@@ -28773,6 +28806,7 @@ export class DesktopBackendRegistry {
       || method === "turn/cancelled"
         ? this.threadUsageLedger.waitForLiveThreadUsageEmitWork()
         : undefined;
+    this.threadMcpConnections.observeCodexProtocolEvent(event);
     const emitted = this.turnEventObservers.run(
       event,
       liveThreadUsageWork,

@@ -842,3 +842,213 @@ it("logs a diagnostic warning when a navigation read is slow or hits navigation_
     vi.useRealTimers();
   }
 });
+
+it("reserves local sidebar slots even when stalled remote peers saturate remote capacity", async () => {
+  const pool = new NavigationQueryPool({ onDiagnosticWarning: () => {} });
+  const remoteResolvers: Array<() => void> = [];
+  const remoteReads = Array.from({ length: 8 }, (_, index) =>
+    pool.read({
+      consumerId: `remote-sidebar-${index}`,
+      request: {
+        ...request,
+        federationTarget: { scope: "remote", instanceId: `stalled-peer-${index % 3}` },
+        query: { kind: "search", text: `remote-${index}` },
+      },
+      load: () => new Promise<NavigationQueryPage>((resolve) => {
+        remoteResolvers.push(() => resolve(page));
+      }),
+    }),
+  );
+  try {
+    // Even when 8 stalled remote queries saturate the 8 remote slots, local
+    // sidebar reads still admit immediately via reserved local headroom.
+    expect(remoteResolvers.length).toBe(8);
+    const localLoad = vi.fn(async () => page);
+    const localSidebar = pool.read({
+      consumerId: "local-main-sidebar",
+      request,
+      load: localLoad,
+    });
+    expect(localLoad).toHaveBeenCalledOnce();
+    await expect(localSidebar).resolves.toEqual(page);
+  } finally {
+    for (const resolve of remoteResolvers) resolve();
+    for (let i = 0; i < 8; i++) pool.release(`remote-sidebar-${i}`);
+    pool.release("local-main-sidebar");
+    await Promise.allSettled(remoteReads);
+  }
+});
+
+it("cancelOwner immediately aborts disconnected remote peer reads without slow-query warnings", async () => {
+  vi.useFakeTimers();
+  const warnings: Array<{ message: string; fields: Record<string, unknown> }> = [];
+  const pool = new NavigationQueryPool({
+    slowReadThresholdMs: 2_000,
+    onDiagnosticWarning: (message, fields) => warnings.push({ message, fields }),
+  });
+  const signals: AbortSignal[] = [];
+  const target = { scope: "remote" as const, instanceId: "peer-disconnecting" };
+  try {
+    const reads = Array.from({ length: 4 }, (_, index) =>
+      pool.read({
+        consumerId: `remote-${index}`,
+        request: {
+          ...request,
+          federationTarget: target,
+          query: { kind: "search", text: `q-${index}` },
+        },
+        load: ({ signal }) => {
+          signals.push(signal);
+          return new Promise<NavigationQueryPage>((_resolve, reject) => {
+            signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+          });
+        },
+      }),
+    );
+    expect(pool.getBudgetUsage().activeReads).toBe(4);
+    await vi.advanceTimersByTimeAsync(2_500);
+    const disconnectError = new Error("Peer disconnected");
+    pool.cancelOwner(target, disconnectError);
+    const results = await Promise.allSettled(reads);
+    expect(results.every((r) => r.status === "rejected" && r.reason === disconnectError)).toBe(true);
+    expect(signals.every((s) => s.aborted)).toBe(true);
+    expect(pool.getBudgetUsage().activeReads).toBe(0);
+    expect(warnings).toEqual([]);
+  } finally {
+    for (let i = 0; i < 4; i++) pool.release(`remote-${i}`);
+    vi.useRealTimers();
+  }
+});
+
+it("never lets local queries exceed MAX_QUERIES by evicting an idle remote query", async () => {
+  const pool = new NavigationQueryPool({ onDiagnosticWarning: () => {} });
+  await pool.read({
+    consumerId: "remote-idle",
+    request: {
+      ...request,
+      federationTarget: { scope: "remote", instanceId: "peer-a" },
+      query: { kind: "directory", directoryKey: "directory:remote-0" },
+    },
+    load: async () => page,
+  });
+  const resolvers: Array<() => void> = [];
+  const locals = Array.from({ length: 8 }, (_, index) =>
+    pool.read({
+      consumerId: `local-${index}`,
+      request: { ...request, query: { kind: "directory", directoryKey: `directory:local-${index}` } },
+      load: () => new Promise<NavigationQueryPage>((resolve) => {
+        resolvers.push(() => resolve(page));
+      }),
+    }),
+  );
+  let ninthStarted = false;
+  const ninth = pool.read({
+    consumerId: "local-8",
+    request: { ...request, query: { kind: "directory", directoryKey: "directory:local-8" } },
+    load: async () => {
+      ninthStarted = true;
+      return page;
+    },
+  });
+  try {
+    await Promise.resolve();
+    expect(pool.getBudgetUsage().activeReads).toBe(8);
+    expect(ninthStarted).toBe(false);
+  } finally {
+    resolvers.forEach((resolve) => resolve());
+    await Promise.allSettled([...locals, ninth]);
+    pool.release("remote-idle");
+    for (let i = 0; i <= 8; i++) pool.release(`local-${i}`);
+  }
+});
+
+it("maintains local/remote query and active-read bounds across randomized pool operations", async () => {
+  type Op =
+    | { kind: "read"; consumer: number; dir: number; remote?: string }
+    | { kind: "release"; consumer: number }
+    | { kind: "cancelOwner"; remote: string }
+    | { kind: "invalidate"; remote?: string }
+    | { kind: "settleOne"; idx: number; ok: boolean };
+
+  const opArb: fc.Arbitrary<Op> = fc.oneof(
+    fc.record({
+      kind: fc.constant("read" as const),
+      consumer: fc.integer({ min: 0, max: 11 }),
+      dir: fc.integer({ min: 0, max: 11 }),
+      remote: fc.option(fc.constantFrom("peer-a", "peer-b"), { nil: undefined }),
+    }),
+    fc.record({ kind: fc.constant("release" as const), consumer: fc.integer({ min: 0, max: 11 }) }),
+    fc.record({ kind: fc.constant("cancelOwner" as const), remote: fc.constantFrom("peer-a", "peer-b") }),
+    fc.record({
+      kind: fc.constant("invalidate" as const),
+      remote: fc.option(fc.constantFrom("peer-a", "peer-b"), { nil: undefined }),
+    }),
+    fc.record({
+      kind: fc.constant("settleOne" as const),
+      idx: fc.integer({ min: 0, max: 15 }),
+      ok: fc.boolean(),
+    }),
+  );
+
+  await fc.assert(
+    fc.asyncProperty(fc.array(opArb, { minLength: 8, maxLength: 32 }), async (ops) => {
+      const pool = new NavigationQueryPool({ onDiagnosticWarning: () => {} });
+      const pendingLoads: Array<{ resolve: (p: NavigationQueryPage) => void; reject: (e: Error) => void }> = [];
+      const promises: Array<Promise<unknown>> = [];
+
+      const assertInvariants = (): void => {
+        const usage = pool.getBudgetUsage();
+        expect(usage.queries).toBeLessThanOrEqual(10);
+        expect(usage.activeReads).toBeGreaterThanOrEqual(0);
+        expect(usage.activeReads).toBeLessThanOrEqual(10);
+      };
+
+      try {
+        for (const op of ops) {
+          if (op.kind === "read") {
+            const p = pool.read({
+              consumerId: `c-${op.consumer}`,
+              request: {
+                ...request,
+                query: { kind: "directory", directoryKey: `directory:d-${op.dir}` },
+                ...(op.remote ? { federationTarget: { scope: "remote" as const, instanceId: op.remote } } : {}),
+              },
+              load: ({ signal }) => new Promise<NavigationQueryPage>((resolve, reject) => {
+                if (signal.aborted) {
+                  reject(signal.reason instanceof Error ? signal.reason : new Error("aborted"));
+                  return;
+                }
+                const onAbort = (): void => reject(signal.reason instanceof Error ? signal.reason : new Error("aborted"));
+                signal.addEventListener("abort", onAbort, { once: true });
+                pendingLoads.push({
+                  resolve: (value) => { signal.removeEventListener("abort", onAbort); resolve(value); },
+                  reject: (error) => { signal.removeEventListener("abort", onAbort); reject(error); },
+                });
+              }),
+            });
+            p.catch(() => undefined);
+            promises.push(p);
+          } else if (op.kind === "release") {
+            pool.release(`c-${op.consumer}`);
+          } else if (op.kind === "cancelOwner") {
+            pool.cancelOwner({ scope: "remote", instanceId: op.remote }, new Error("peer offline"));
+          } else if (op.kind === "invalidate") {
+            pool.invalidateQueryOwner(op.remote ? { scope: "remote", instanceId: op.remote } : undefined);
+          } else if (op.kind === "settleOne" && pendingLoads.length > 0) {
+            const chosen = pendingLoads.splice(op.idx % pendingLoads.length, 1)[0]!;
+            if (op.ok) chosen.resolve(page);
+            else chosen.reject(new Error("load failed"));
+          }
+          await Promise.resolve();
+          assertInvariants();
+        }
+      } finally {
+        for (const pendingLoad of pendingLoads.splice(0)) pendingLoad.resolve(page);
+        for (let c = 0; c < 12; c++) pool.release(`c-${c}`);
+        await Promise.allSettled(promises);
+      }
+      expect(pool.getBudgetUsage().activeReads).toBe(0);
+    }),
+    { numRuns: Number(process.env.MBT_RUNS ?? 10) },
+  );
+});

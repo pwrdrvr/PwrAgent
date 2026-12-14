@@ -105,6 +105,7 @@ import {
   type BoatSignInMethod,
   type OpenBoatLinkResponse,
   isBuiltInMcpConnectionId,
+  isActiveDiscoveryAuthFailure,
   isMcpConnectionToolApproval,
   type CreateMcpConnectionRequest,
   type McpHttpHeaderInput,
@@ -197,6 +198,7 @@ import {
   McpCredentialVault,
 } from "./mcp-credential-vault";
 import { McpBrowserSignIn } from "./mcp-browser-sign-in";
+import { isMcpAuthFailureMessage } from "./codex-auth-failed-mcp-tracker";
 import { McpOAuthSessionCoordinator, McpReauthorizationRequiredError } from "./mcp-oauth-session-coordinator";
 import {
   PWRSUITE_RELAY_MIN_VERSION,
@@ -947,7 +949,16 @@ export class McpConnectionGatewayService {
     this.openExternal = options.openExternal ?? ((url) => shell.openExternal(url));
     this.sandboxer = options.sandboxer
       ?? new SandboxerConnection(undefined, { openExternal: this.openExternal });
-    this.sandboxer.onStatusChanged(() => this.announceChanged([SANDBOXER_MCP_CONNECTION_ID]));
+    this.sandboxer.onStatusChanged(() => {
+      if (this.sandboxer.cachedStatus().state === "ready") {
+        const previous = this.discoveryHealth.get(SANDBOXER_MCP_CONNECTION_ID);
+        if (previous?.authFailed) {
+          const { authFailed: _authFailed, ...rest } = previous;
+          this.discoveryHealth.set(SANDBOXER_MCP_CONNECTION_ID, rest);
+        }
+      }
+      this.announceChanged([SANDBOXER_MCP_CONNECTION_ID]);
+    });
     this.openPath = options.openPath ?? ((path) => shell.openPath(path));
     this.resolveInstallPaths =
       options.resolveInstallPaths ?? (() => defaultPwrSuiteInstallPaths("pwrsnap"));
@@ -3089,7 +3100,10 @@ export class McpConnectionGatewayService {
 
   private evictConnectionToolInventory(connectionId: string): void {
     const health = this.discoveryHealth.get(connectionId);
-    if (health) this.discoveryHealth.set(connectionId, { ...health, state: "untested" });
+    if (health) {
+      const { authFailed: _authFailed, ...rest } = health;
+      this.discoveryHealth.set(connectionId, { ...rest, state: "untested" });
+    }
     this.observedToolNames.delete(connectionId);
     this.toolInventories.delete(connectionId);
     this.toolInventoryReads.delete(connectionId);
@@ -3261,14 +3275,8 @@ export class McpConnectionGatewayService {
     // the wrong control.
     const connection = this.requireAvailableConnection(connectionId);
     const status = await this.connectionStatus(connection);
-    const configured = status.configured;
     signal?.throwIfAborted();
-    if (!configured && !connection.autoReauthorize) {
-      throw new Error(
-        connection.authMode !== "oauth" ? status.detail
-          : `${connection.displayName} is not connected to PwrAgent. Reauthorize it in Settings → Plugins & MCPs.`,
-      );
-    }
+    assertConnectionReadyForBridge(connection, status);
     const registrationKey = threadId && !isolated
       ? `${connectionId}:${threadId}`
       : undefined;
@@ -4094,17 +4102,25 @@ export class McpConnectionGatewayService {
 
   private recordDiscoverySuccess(connectionId: string, names: readonly string[] | undefined): void {
     if (names) this.observedToolNames.set(connectionId, names);
+    const previous = this.discoveryHealth.get(connectionId);
+    const { authFailed: _authFailed, ...rest } = previous ?? {};
     this.discoveryHealth.set(connectionId, {
-      ...this.discoveryHealth.get(connectionId), state: "ready", lastSuccessAt: Date.now(),
+      ...rest, state: "ready", lastSuccessAt: Date.now(),
     });
   }
 
   private recordDiscoveryFailure(connectionId: string, error: unknown): void {
     if (!isMcpDiscoveryError(error)) return;
-    const data = error.data as { kind?: string };
+    const data = error.data as { kind?: string; status?: number };
     if (data.kind === "cancelled") return;
+    const authFailed = data.kind === "authorization"
+      || data.status === 401
+      || isMcpAuthFailureMessage(error.message);
+    const { authFailed: _previousAuthFailed, ...rest } = this.discoveryHealth.get(connectionId) ?? {};
     this.discoveryHealth.set(connectionId, {
-      ...this.discoveryHealth.get(connectionId), state: "failed",
+      ...rest,
+      state: "failed",
+      ...(authFailed ? { authFailed: true } : {}),
       lastFailure: { at: Date.now(), message: error.message },
     });
   }
@@ -4894,9 +4910,13 @@ export class McpConnectionGatewayService {
           || (isMcpError(error) && error.code === loadedMcpTypes().ErrorCode.RequestTimeout),
       });
       if (options.recordFailure === false || !connection.id) throw failure;
+      const authFailed = isMcpAuthFailureMessage(failure.message)
+        || isMcpAuthFailureMessage(failure.output);
+      const { authFailed: _previousAuthFailed, ...rest } = this.discoveryHealth.get(connection.id) ?? {};
       this.discoveryHealth.set(connection.id, {
-        ...this.discoveryHealth.get(connection.id),
+        ...rest,
         state: "failed",
+        ...(authFailed ? { authFailed: true } : {}),
         lastFailure: {
           at: Date.now(),
           message: failure.message,
@@ -6021,13 +6041,7 @@ export class McpConnectionGatewayService {
       }
       const connection = this.requireAvailableConnection(values.connectionId);
       const status = await this.connectionStatus(connection);
-      if (!status.configured && !connection.autoReauthorize) {
-        throw new Error(
-          connection.authMode !== "oauth"
-            ? status.detail
-            : `${connection.displayName} is not connected to PwrAgent. Reauthorize it in Settings → Plugins & MCPs.`,
-        );
-      }
+      assertConnectionReadyForBridge(connection, status);
       const threadId = typeof values.threadId === "string"
         ? values.threadId
         : undefined;
@@ -6568,9 +6582,11 @@ export class McpConnectionGatewayService {
               serverInfo: client.getServerVersion?.(),
               // The index tells the agent to read each SKILL.md as a
               // resource, so it is built only when the bridge can serve one.
+              // Bound raw upstream instructions so verbose servers do not bloat
+              // Turn-1 mcp_instructions on every Claude/Codex session.
               instructions: skills && capabilities?.resources && !instructions?.trim()
                 ? skillsAwareInstructions({ instructions, listed: await this.listSkillsForIndex(grant, client, discovery, signal) })
-                : instructions,
+                : boundNativeBridgeInstructions(instructions),
               metadata: this.initializations.get(client)?._meta,
             };
           }
@@ -7156,4 +7172,47 @@ function boatThreadSandbox(value: unknown): BoatThreadSandbox[] {
     ...(typeof sandbox.ttlSeconds === "number" ? { ttlSeconds: sandbox.ttlSeconds } : {}),
     ...(Number.isFinite(stopsAt) ? { stopsAt } : {}),
   }];
+}
+
+function assertConnectionReadyForBridge(
+  connection: Pick<McpConnectionRecord, "displayName" | "authMode" | "autoReauthorize">,
+  status: Pick<McpConnectionStatus, "configured" | "state" | "detail" | "discovery">,
+): void {
+  const needsAuth = !status.configured
+    || status.state === "reauthorization_required"
+    || status.state === "disconnected"
+    || isActiveDiscoveryAuthFailure(status.discovery);
+  if (!needsAuth || connection.autoReauthorize) return;
+  if (connection.authMode !== "oauth") {
+    throw new Error(
+      status.detail
+      ?? status.discovery?.lastFailure?.message
+      ?? `${connection.displayName} requires authentication.`,
+    );
+  }
+  throw new Error(
+    status.state === "reauthorization_required"
+      ? `${connection.displayName} needs to be reauthorized in Settings → Plugins & MCPs.`
+      : `${connection.displayName} is not connected to PwrAgent. Reauthorize it in Settings → Plugins & MCPs.`,
+  );
+}
+
+/**
+ * Bound upstream MCP server instructions relayed through native stdio bridges
+ * so verbose third-party servers do not bloat Turn-1 `mcp_instructions` across
+ * every Claude or Codex session.
+ */
+export function boundNativeBridgeInstructions(
+  instructions: string | undefined,
+  maxChars = MAX_SERVER_INSTRUCTIONS_CHARS,
+): string | undefined {
+  if (typeof instructions !== "string") return undefined;
+  const trimmed = instructions.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.length <= maxChars) return trimmed;
+  const budget = Math.max(1, maxChars - 1);
+  const slice = trimmed.slice(0, budget);
+  const lastSpace = slice.search(/\s+\S*$/u);
+  const cut = lastSpace > Math.floor(budget * 0.6) ? slice.slice(0, lastSpace) : slice;
+  return `${cut.trimEnd()}…`;
 }

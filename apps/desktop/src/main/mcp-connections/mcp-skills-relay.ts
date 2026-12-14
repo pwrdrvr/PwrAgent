@@ -30,12 +30,11 @@ export function offersMcpSkills(capabilities: { extensions?: Record<string, unkn
 }
 
 /**
- * The index is read on every session start, so it stays small. GitHub's 18
- * skills take about 5.7 KB of names and descriptions.
+ * The index is read on every session start, so it stays compact.
  */
-export const MAX_SKILLS_INDEX_CHARS = 8_000;
+export const MAX_SKILLS_INDEX_CHARS = 3_000;
 const MAX_NAME_CHARS = 64;
-const MAX_DESCRIPTION_CHARS = 240;
+const MAX_DESCRIPTION_CHARS = 120;
 const MAX_URI_CHARS = 512;
 
 const INDEX_HEADER =

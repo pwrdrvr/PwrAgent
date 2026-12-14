@@ -4305,9 +4305,14 @@ export type RefreshThreadPullRequestsResponse = {
   refreshStarted?: boolean;
   /**
    * Present when main intentionally skipped the refresh because the attached
-   * remote instance is disconnected or does not support this operation.
+   * remote instance is disconnected/unsupported, the thread no longer exists,
+   * or the owner has no PR refresh context for the thread.
    */
-  skippedReason?: "remote_refresh_unsupported" | "remote_peer_unavailable";
+  skippedReason?:
+    | "remote_refresh_unsupported"
+    | "remote_peer_unavailable"
+    | "thread_not_found"
+    | "no_refresh_context";
   /** GitHub CLI availability; use providerAvailable for provider-neutral callers. */
   ghAvailable: boolean;
   /**

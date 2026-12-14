@@ -20,9 +20,11 @@ import { NavigationQueryError } from "./navigation-query-store";
 import { navigationQueryShowsStacks } from "./navigation-query-stack-demand";
 
 const MAX_QUERIES = 8;
+const LOCAL_RESERVED_QUERIES = 2;
 const MAX_EXACT_RESOURCES = 32;
 const MAX_RETAINED_BYTES = 64 * 1024 * 1024;
 const MAX_ACTIVE_READS = 8;
+const LOCAL_RESERVED_ACTIVE_READS = 2;
 // Each query can hold one physical slot. A viewer can spend four slots on
 // passive links and two more on explicit remote cards. Those six outbound
 // waits must leave room for owner reads when two peers call each other.
@@ -56,6 +58,7 @@ type Read = {
   startedAt?: number;
   /** The invalidation sequence its load began under; unset while it waits for admission. */
   loadedAt?: number;
+  ownerCancelled?: boolean;
 };
 
 type Query = {
@@ -83,6 +86,12 @@ function ownerKey(target?: FederationTarget): string {
   return JSON.stringify(target?.scope === "remote" ? ["remote", target.instanceId] : ["local"]);
 }
 
+const LOCAL_OWNER_KEY = ownerKey(undefined);
+
+function isRemoteOwnerKey(key: string): boolean {
+  return key !== LOCAL_OWNER_KEY;
+}
+
 function threadLinkAdmission(request: NavigationQueryRequest, fromPeer: boolean): ThreadLinkAdmission | undefined {
   if (!isThreadLinkNavigationQuery(request)) return undefined;
   if (request.readReason === "demand") {
@@ -102,11 +111,13 @@ export class NavigationQueryPool {
   private readonly queries = new Map<string, Query>();
   private readonly wakeups = new Set<() => void>();
   private readonly admissions = new Map<string, Set<AbortController>>();
+  private readonly admissionsByOwner = new Map<string, Set<AbortController>>();
   private readonly consumerKeys = new Map<string, string>();
   private readonly slowReadThresholdMs: number;
   private readonly onDiagnosticWarning: (message: string, fields: Record<string, unknown>) => void;
   private lastBusyWarningAt = Number.NEGATIVE_INFINITY;
   private activeReads = 0;
+  private remoteActiveReads = 0;
   private pendingReads = 0;
   private retainedBytes = 0;
 
@@ -224,6 +235,9 @@ export class NavigationQueryPool {
         return value;
       }, (error: unknown) => {
         const elapsedMs = Date.now() - startedAt;
+        if (observedRead?.ownerCancelled) {
+          throw error;
+        }
         if (error instanceof NavigationQueryError && error.code === "navigation_busy" && !wasCancelledByConsumer()) {
           this.reportDiagnostic("navigation query busy", diagnosticFields("error", { reason: error.message }));
         } else if (elapsedMs >= this.slowReadThresholdMs && !wasCancelledByConsumer()) {
@@ -254,6 +268,9 @@ export class NavigationQueryPool {
     const admissions = this.admissions.get(params.consumerId) ?? new Set<AbortController>();
     admissions.add(admission);
     this.admissions.set(params.consumerId, admissions);
+    const ownerAdmissions = this.admissionsByOwner.get(params.ownerKey) ?? new Set<AbortController>();
+    ownerAdmissions.add(admission);
+    this.admissionsByOwner.set(params.ownerKey, ownerAdmissions);
     const key = params.key;
     this.consumerKeys.set(params.consumerId, key);
     // One consumer token owns one canonical query. Changing a search or exact
@@ -272,24 +289,40 @@ export class NavigationQueryPool {
       while (!query) {
         this.evictUnused();
         const isQuery = params.kind === "query";
+        const isRemote = isRemoteOwnerKey(params.ownerKey);
         const entries = [...this.queries.values()].filter((entry) => (entry.kind === "query") === isQuery);
         const linkAdmission = params.threadLinkAdmission;
         const linkLimitReached = linkAdmission !== undefined
           && entries.filter((entry) => entry.threadLinkAdmission === linkAdmission).length >= THREAD_LINK_QUERY_LIMITS[linkAdmission];
-        let atLimit = linkLimitReached || entries.length >= (isQuery ? MAX_QUERIES : MAX_EXACT_RESOURCES);
+        // Local queries keep reserved headroom so stalled remote peers cannot
+        // occupy the entire pool and starve local sidebar reads.
+        const remoteCount = entries.filter((entry) => isRemoteOwnerKey(entry.ownerKey)).length;
+        const localCount = entries.length - remoteCount;
+        const localLimitReached = isQuery && !isRemote && localCount >= MAX_QUERIES;
+        const queryLimitReached = isQuery
+          ? isRemote
+            ? entries.length >= MAX_QUERIES
+            : localLimitReached
+              || entries.length >= MAX_QUERIES + Math.min(remoteCount, LOCAL_RESERVED_QUERIES)
+          : entries.length >= MAX_EXACT_RESOURCES;
+        const atLimit = linkLimitReached || queryLimitReached;
         if (atLimit) {
           // Mounted views own their displayed pages and owner cursors. An idle
           // process cache entry must not reserve admission for their lifetime.
           // Preserve consumer leases separately so eviction cannot bypass the
           // consumer budget or cancel physical work still in progress.
+          let evicted = false;
           for (const [idleKey, idle] of this.queries) {
-            if ((idle.kind === "query") !== isQuery || (linkLimitReached && idle.threadLinkAdmission !== linkAdmission)
+            if ((idle.kind === "query") !== isQuery
+              || (linkLimitReached && idle.threadLinkAdmission !== linkAdmission)
+              || (localLimitReached && isRemoteOwnerKey(idle.ownerKey))
               || idle.active || idle.reads.size || idle.overtaken.size) continue;
             for (const page of idle.pages.values()) this.retainedBytes -= page.bytes;
             this.queries.delete(idleKey);
-            atLimit = false;
+            evicted = true;
             break;
           }
+          if (evicted) continue;
         }
         if (!atLimit) {
           query = { kind: params.kind, queryKind: params.queryKind, threadLinkAdmission: linkAdmission,
@@ -314,6 +347,8 @@ export class NavigationQueryPool {
     } finally {
       admissions.delete(admission);
       if (admissions.size === 0) this.admissions.delete(params.consumerId);
+      ownerAdmissions.delete(admission);
+      if (ownerAdmissions.size === 0) this.admissionsByOwner.delete(params.ownerKey);
     }
     if (params.summaryRevision !== undefined && params.summaryRevision > (query.summaryRevision ?? 0)) {
       query.summaryRevision = params.summaryRevision;
@@ -403,6 +438,33 @@ export class NavigationQueryPool {
     this.wake();
   }
 
+  /**
+   * Immediately abort all in-flight and queued reads for a disconnected remote
+   * owner so they release admission slots instead of blocking until deadline.
+   */
+  cancelOwner(target: FederationTarget, reason?: Error): void {
+    const owner = ownerKey(target);
+    const abortReason = reason ?? navigationReadCancelled();
+    for (const admission of this.admissionsByOwner.get(owner) ?? []) {
+      admission.abort(abortReason);
+    }
+    for (const query of this.queries.values()) {
+      if (query.ownerKey !== owner) continue;
+      query.invalidationSequence += 1;
+      for (const page of query.pages.values()) this.retainedBytes -= page.bytes;
+      query.pages.clear();
+      for (const read of readsOf(query)) {
+        read.ownerCancelled = true;
+        if (query.kind === "query" && !read.controller.signal.aborted) {
+          listingDiagnostics.link("owner-page", "cancel", read.promise);
+        }
+        read.controller.abort(abortReason);
+      }
+    }
+    this.evictUnused();
+    this.wake();
+  }
+
   release(consumerId: string): void {
     this.consumerKeys.delete(consumerId);
     for (const admission of this.admissions.get(consumerId) ?? []) admission.abort(navigationReadCancelled());
@@ -432,12 +494,23 @@ export class NavigationQueryPool {
     query: Query;
   }): Promise<T> {
     const { signal } = params.read.controller;
+    const isRemote = isRemoteOwnerKey(params.query.ownerKey);
     // A query has one owner read, including requests for different pages.
-    while (this.activeReads >= MAX_ACTIVE_READS || params.query.active) {
+    // Local reads keep reserved headroom above stalled remote reads so remote
+    // 10s deadlines cannot starve local sidebar navigation.
+    const capacityBlocked = (): boolean => {
+      if (params.query.active) return true;
+      if (isRemote) return this.activeReads >= MAX_ACTIVE_READS;
+      const localActiveReads = this.activeReads - this.remoteActiveReads;
+      return localActiveReads >= MAX_ACTIVE_READS
+        || this.activeReads >= MAX_ACTIVE_READS + Math.min(this.remoteActiveReads, LOCAL_RESERVED_ACTIVE_READS);
+    };
+    while (capacityBlocked()) {
       await this.waitForCapacity(params.deadlineAt, signal);
     }
     signal.throwIfAborted();
     this.activeReads += 1;
+    if (isRemote) this.remoteActiveReads += 1;
     params.query.active = true;
     const timer = setTimeout(() => {
       if (params.query.kind === "query") listingDiagnostics.record("owner-page", "cancel");
@@ -484,6 +557,7 @@ export class NavigationQueryPool {
     })().finally(() => {
       clearTimeout(timer);
       this.activeReads -= 1;
+      if (isRemote) this.remoteActiveReads -= 1;
       params.query.active = false;
       this.evictUnused();
       this.wake();
@@ -499,7 +573,11 @@ export class NavigationQueryPool {
     signal?: AbortSignal,
   ): Promise<T> {
     return new Promise((resolve, reject) => {
-      const cancel = (): void => reject(navigationReadCancelled());
+      const cancel = (): void => reject(
+        signal?.aborted && signal.reason instanceof Error
+          ? signal.reason
+          : navigationReadCancelled(),
+      );
       const timer = setTimeout(cancel, Math.max(0, deadlineAt - Date.now()));
       signal?.addEventListener("abort", cancel, { once: true });
       if (signal?.aborted) cancel();
