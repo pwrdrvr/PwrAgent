@@ -122,19 +122,27 @@ export function createProviderRuntimeResourceController(options: {
     preparedApiKey = undefined;
     hasPreparedApiKey = false;
     portableDiscovery = defaultPortable;
-    cleanup = cleanup.then(async () => {
+    const next = cleanup.catch(() => undefined).then(async () => {
       const runtime = await previous?.catch(() => undefined);
       await runtime?.close();
     });
-    return cleanup;
+    cleanup = next.catch(() => undefined);
+    return next;
   };
 
   const acquire = async (apiKey?: string): Promise<PreparedProviderRuntime> => {
-    if (resources && hasPreparedApiKey && preparedApiKey !== apiKey) {
-      await release();
+    let activeGeneration: number;
+    for (;;) {
+      if (resources && hasPreparedApiKey && preparedApiKey !== apiKey) {
+        await release();
+      }
+      const pendingCleanup = cleanup;
+      await pendingCleanup;
+      if (cleanup !== pendingCleanup) continue;
+      if (resources && hasPreparedApiKey && preparedApiKey !== apiKey) continue;
+      activeGeneration = generation;
+      break;
     }
-    await cleanup;
-    const activeGeneration = generation;
     if (!resources) {
       hasPreparedApiKey = true;
       preparedApiKey = apiKey;

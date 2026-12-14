@@ -529,39 +529,60 @@ it("parses chunked SSE frames identically to a single-buffer oracle in linear sc
   expect(parser.scannedChars).toBeLessThanOrEqual(largeFrame.length);
 });
 
-it("handles trailing [DONE] with CR ending cleanly over live SSE transport without redundant request serialization", async () => {
+it("handles trailing [DONE] with CR ending cleanly over live SSE transport and skips diagnostic body serialization when unset", async () => {
   const execTool = { type: "custom", name: "exec", description: "Run Code Mode", format: { type: "grammar", syntax: "lark" } };
   const rawSse = `data: ${JSON.stringify({ type: "response.completed", response: { status: "completed", output: [] } })}\n\ndata: [DONE]\r`;
-  const transport = await startPortableCodeModeTransport({
-    requireNestedDiscovery: true,
-    send: async () => new Response(new ReadableStream({
-      start(controller) {
-        controller.enqueue(Buffer.from(rawSse, "utf8"));
-        controller.close();
-      },
-    }), { status: 200, headers: { "Content-Type": "text/event-stream" } }),
-  });
-  try {
-    const address = transport.address();
-    if (!address || typeof address === "string") throw new Error("Missing transport address");
-    const response = await fetch(`http://127.0.0.1:${address.port}/v1/responses`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ model: "fixture", stream: true, tools: [execTool], input: "hi" }),
+  const largeRequestBody = JSON.stringify({ model: "fixture", stream: true, tools: [execTool], input: "x".repeat(64 * 1024) });
+  const runRequest = async (withDiagnostic: boolean) => {
+    let largeStringifiesBeforeSend = 0;
+    let sendSeen = false;
+    const origStringify = JSON.stringify.bind(JSON);
+    const stringifySpy = vi.spyOn(JSON, "stringify");
+    stringifySpy.mockImplementation((...args: Parameters<typeof JSON.stringify>) => {
+      const out = origStringify(...args);
+      if (!sendSeen && typeof out === "string" && out.length > 50_000) largeStringifiesBeforeSend += 1;
+      return out;
     });
-    expect(response.status).toBe(200);
-    expect(await response.text()).toContain("response.completed");
-  } finally {
-    transport.closeAllConnections();
-    await new Promise<void>((resolve) => transport.close(() => resolve()));
-  }
+    const transport = await startPortableCodeModeTransport({
+      requireNestedDiscovery: true,
+      ...(withDiagnostic ? { onDiagnostic: () => {} } : {}),
+      send: async () => {
+        sendSeen = true;
+        return new Response(new ReadableStream({
+          start(controller) {
+            controller.enqueue(Buffer.from(rawSse, "utf8"));
+            controller.close();
+          },
+        }), { status: 200, headers: { "Content-Type": "text/event-stream" } });
+      },
+    });
+    try {
+      const address = transport.address();
+      if (!address || typeof address === "string") throw new Error("Missing transport address");
+      const response = await fetch(`http://127.0.0.1:${address.port}/v1/responses`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: largeRequestBody,
+      });
+      expect(response.status).toBe(200);
+      expect(await response.text()).toContain("response.completed");
+      return largeStringifiesBeforeSend;
+    } finally {
+      stringifySpy.mockRestore();
+      transport.closeAllConnections();
+      await new Promise<void>((resolve) => transport.close(() => resolve()));
+    }
+  };
+  expect(await runRequest(false)).toBe(0);
+  expect(await runRequest(true)).toBe(1);
 });
 
 it("keeps provider runtime portableDiscovery, failure rollback, key rotation, and cleanup aligned across lifecycles", async () => {
   type RuntimeCmd =
     | { kind: "acquire"; apiKey?: string; discoveredNativeOnly: boolean; failPrepare: boolean }
     | { kind: "release" }
-    | { kind: "concurrentReleaseDuringAcquire"; apiKey?: string };
+    | { kind: "concurrentReleaseDuringResolve"; apiKey?: string }
+    | { kind: "concurrentReleaseDuringPrepare"; apiKey?: string };
 
   const baseProvider: CodexModelProviderSettings = {
     id: "custom", name: "Custom", baseUrl: "https://custom.example/v1",
@@ -571,6 +592,7 @@ it("keeps provider runtime portableDiscovery, failure rollback, key rotation, an
 
   async function replay(commands: RuntimeCmd[]) {
     let openCount = 0;
+    let peakOpenDuringPrepareRelease = 0;
     let totalCreated = 0;
     let currentKey: string | undefined;
     let hasActive = false;
@@ -578,6 +600,7 @@ it("keeps provider runtime portableDiscovery, failure rollback, key rotation, an
     let nextDiscoveredNativeOnly = true;
     let nextFailPrepare = false;
     let pauseResolve: (() => void) | undefined;
+    let pausePrepare: (() => void) | undefined;
 
     const makePrepared = (key: string | undefined) => {
       openCount += 1;
@@ -608,7 +631,17 @@ it("keeps provider runtime portableDiscovery, failure rollback, key rotation, an
       },
       preparePortable: async (_target, key) => {
         if (nextFailPrepare) throw new Error("portable prepare failed");
-        return makePrepared(key);
+        const prepared = makePrepared(key);
+        if (pausePrepare) {
+          peakOpenDuringPrepareRelease = openCount;
+          await new Promise<void>((resolve) => {
+            const finish = pausePrepare!;
+            pausePrepare = undefined;
+            finish();
+            setImmediate(resolve);
+          });
+        }
+        return prepared;
       },
       prepareDirect: async () => {
         if (nextFailPrepare) throw new Error("direct prepare failed");
@@ -645,7 +678,7 @@ it("keeps provider runtime portableDiscovery, failure rollback, key rotation, an
             expect(controller.isPortableDiscovery()).toBe(expectedPortable);
             expect(openCount).toBe(1);
           }
-        } else {
+        } else if (cmd.kind === "concurrentReleaseDuringResolve") {
           await controller.release();
           hasActive = false;
           currentKey = undefined;
@@ -656,6 +689,20 @@ it("keeps provider runtime portableDiscovery, failure rollback, key rotation, an
           pauseResolve = () => { released = controller.release(); };
           await expect(controller.acquire(cmd.apiKey)).rejects.toThrow(/released during preparation/);
           await released;
+          expect({ openCount, portable: controller.isPortableDiscovery() }).toEqual({ openCount: 0, portable: false });
+        } else {
+          await controller.release();
+          hasActive = false;
+          currentKey = undefined;
+          expectedPortable = false;
+          nextDiscoveredNativeOnly = false;
+          nextFailPrepare = false;
+          peakOpenDuringPrepareRelease = 0;
+          let released!: Promise<void>;
+          pausePrepare = () => { released = controller.release(); };
+          await expect(controller.acquire(cmd.apiKey)).rejects.toThrow(/released during preparation/);
+          await released;
+          expect(peakOpenDuringPrepareRelease).toBe(1);
           expect({ openCount, portable: controller.isPortableDiscovery() }).toEqual({ openCount: 0, portable: false });
         }
       }
@@ -674,8 +721,10 @@ it("keeps provider runtime portableDiscovery, failure rollback, key rotation, an
     { kind: "acquire", apiKey: "k1", discoveredNativeOnly: false, failPrepare: false },
     { kind: "acquire", apiKey: "k2", discoveredNativeOnly: false, failPrepare: false },
   ]);
-  // Pinned counterexample 3: concurrent release during in-flight acquire must close runtime and never leave stale flag.
-  await replay([{ kind: "concurrentReleaseDuringAcquire", apiKey: "k1" }]);
+  // Pinned counterexample 3: concurrent release during resolveProvider must reject and skip prepare.
+  await replay([{ kind: "concurrentReleaseDuringResolve", apiKey: "k1" }]);
+  // Pinned counterexample 4: concurrent release during preparePortable must close the prepared runtime and reset state.
+  await replay([{ kind: "concurrentReleaseDuringPrepare", apiKey: "k1" }]);
 
   const cmdArb: fc.Arbitrary<RuntimeCmd> = fc.oneof(
     fc.record({
@@ -685,9 +734,74 @@ it("keeps provider runtime portableDiscovery, failure rollback, key rotation, an
       failPrepare: fc.boolean(),
     }),
     fc.constant({ kind: "release" as const }),
-    fc.record({ kind: fc.constant("concurrentReleaseDuringAcquire" as const), apiKey: fc.constantFrom("k1", "k2") }),
+    fc.record({ kind: fc.constant("concurrentReleaseDuringResolve" as const), apiKey: fc.constantFrom("k1", "k2") }),
+    fc.record({ kind: fc.constant("concurrentReleaseDuringPrepare" as const), apiKey: fc.constantFrom("k1", "k2") }),
   );
   await fc.assert(fc.asyncProperty(fc.array(cmdArb, { minLength: 1, maxLength: 15, size: "max" }), replay), {
     numRuns: Number(process.env.MBT_RUNS ?? 20),
   });
+});
+
+it("recovers cleanly after a rejected runtime.close() and re-checks API keys across pending cleanup", async () => {
+  const defaultProvider: CodexModelProviderSettings = {
+    id: "refuseless", name: "Refuseless", baseUrl: "https://api.refuseless.com/v1", models: ["m1"],
+  };
+  let openCount = 0;
+  let failFirstClose = true;
+  let releaseBlocker: (() => void) | undefined;
+  let blockNextClose = false;
+  const controller = createProviderRuntimeResourceController({
+    provider: defaultProvider,
+    resolveProvider: async (target) => target,
+    preparePortable: async (_target, key) => {
+      openCount += 1;
+      let closed = false;
+      return {
+        overrides: [`key=${key ?? "none"}`],
+        close: async () => {
+          if (closed) return;
+          closed = true;
+          openCount -= 1;
+          if (failFirstClose) {
+            failFirstClose = false;
+            throw new Error("transient close error");
+          }
+          if (blockNextClose) {
+            blockNextClose = false;
+            await new Promise<void>((resolve) => { releaseBlocker = resolve; });
+          }
+        },
+      };
+    },
+  });
+
+  // 1. A rejected runtime.close() surfaces to the failing release() caller without poisoning future acquires/releases.
+  await controller.acquire("k1");
+  expect(openCount).toBe(1);
+  await expect(controller.release()).rejects.toThrow(/transient close error/);
+  expect(openCount).toBe(0);
+  const recovered = await controller.acquire("k2");
+  expect(recovered.overrides).toEqual(["key=k2"]);
+  expect(openCount).toBe(1);
+
+  // 2. Concurrent acquire("k1") and acquire("k2") arriving during pending cleanup never hand k1's runtime to k2.
+  blockNextClose = true;
+  const releasing = controller.release();
+  const first = controller.acquire("k1").then(
+    (value) => ({ status: "fulfilled" as const, value }),
+    (reason: unknown) => ({ status: "rejected" as const, reason }),
+  );
+  const second = controller.acquire("k2").then(
+    (value) => ({ status: "fulfilled" as const, value }),
+    (reason: unknown) => ({ status: "rejected" as const, reason }),
+  );
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  releaseBlocker?.();
+  await releasing;
+  const [firstOutcome, secondOutcome] = await Promise.all([first, second]);
+  if (firstOutcome.status === "fulfilled") expect(firstOutcome.value.overrides).toEqual(["key=k1"]);
+  if (secondOutcome.status === "fulfilled") expect(secondOutcome.value.overrides).toEqual(["key=k2"]);
+  expect(secondOutcome.status === "fulfilled" || firstOutcome.status === "fulfilled").toBe(true);
+  await controller.release();
+  expect(openCount).toBe(0);
 });

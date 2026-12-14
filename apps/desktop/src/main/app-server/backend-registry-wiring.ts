@@ -739,13 +739,18 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
         }
         if (!provider || !providerRuntime) return args;
         const prepared = await providerRuntime.acquire(env?.[codexModelProviderApiKeyEnv(provider.id)]);
-        const nativeMcpNames = provider.compatibility === "bonsai" && !prepared.portableDiscovery
-          ? await ports.codexClient.readConfiguredMcpServerNames?.() ?? [] : [];
-        return [
-          ...args,
-          ...bonsaiNativeMcpOverrides(nativeMcpNames).flatMap((override) => ["-c", override]),
-          ...prepared.overrides.flatMap((override) => ["-c", override]),
-        ];
+        try {
+          const nativeMcpNames = provider.compatibility === "bonsai" && !prepared.portableDiscovery
+            ? await ports.codexClient.readConfiguredMcpServerNames?.() ?? [] : [];
+          return [
+            ...args,
+            ...bonsaiNativeMcpOverrides(nativeMcpNames).flatMap((override) => ["-c", override]),
+            ...prepared.overrides.flatMap((override) => ["-c", override]),
+          ];
+        } catch (error) {
+          await providerRuntime.release().catch(() => undefined);
+          throw error;
+        }
       },
       resolveCommand: settingsService
         ? async () => {

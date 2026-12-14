@@ -14001,7 +14001,8 @@ export class CodexAppServerClient {
       helper: "thread_titles",
       model: params.model,
       // Codex's TUI uses this source for its own temporary title turns.
-      threadSource: (
+      // Evaluate lazily after ensureInitialized() so dynamic provider setup can update it.
+      threadSource: () => (
         typeof this.options.tagTitleHelperThread === "function"
           ? this.options.tagTitleHelperThread()
           : this.options.tagTitleHelperThread
@@ -14145,7 +14146,7 @@ export class CodexAppServerClient {
     model?: string;
     reasoningEffort?: string;
     prompt: string;
-    threadSource?: CodexThreadStartParams["threadSource"];
+    threadSource?: CodexThreadStartParams["threadSource"] | (() => CodexThreadStartParams["threadSource"]);
     /** Omitted by a tool turn, whose product is its tool calls. */
     schema?: Record<string, unknown>;
     system?: string;
@@ -14221,6 +14222,9 @@ export class CodexAppServerClient {
         mcpServerNames,
         params.disableExecution,
       );
+      const threadSource = typeof params.threadSource === "function"
+        ? params.threadSource()
+        : params.threadSource;
       const threadStartResult = await this.startHelperThread({
         client: this.connection,
         methods: ["thread/start"],
@@ -14234,7 +14238,7 @@ export class CodexAppServerClient {
               model: helperModel,
               serviceTier: null,
               ephemeral: true,
-              threadSource: params.threadSource,
+              threadSource,
               config: helperConfig,
               ...this.options.helperExecutionPolicy,
               ...(params.dynamicTools ? { dynamicTools: params.dynamicTools } : {}),
@@ -14250,7 +14254,7 @@ export class CodexAppServerClient {
               model: helperModel,
               serviceTier: null,
               ephemeral: true,
-              threadSource: params.threadSource,
+              threadSource,
               config: legacyHelperConfig,
               ...this.options.helperExecutionPolicy,
               ...(params.dynamicTools ? { dynamicTools: params.dynamicTools } : {}),
