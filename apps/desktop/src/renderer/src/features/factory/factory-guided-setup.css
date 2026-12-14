@@ -1697,9 +1697,15 @@
 .factory-plan__ref {
   display: inline-flex;
   align-items: center;
+  justify-self: start;
   gap: 4px;
   color: var(--text-muted);
   font-size: 11.5px;
+}
+
+.factory-plan__ref.factory-tracker-link {
+  color: var(--text-secondary);
+  margin: -1px 0 -1px -4px;
 }
 
 .factory-plan__title {
@@ -1855,6 +1861,20 @@
 .factory-golive__text span {
   color: var(--text-muted);
   font-size: 12px;
+}
+
+.factory-golive__meta {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px;
+}
+
+.factory-golive__ref.factory-tracker-link {
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: var(--font-weight-medium);
+  margin: -1px 0 -1px -4px;
 }
 
 .factory-golive__note {

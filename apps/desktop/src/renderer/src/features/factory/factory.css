@@ -6719,6 +6719,71 @@
   font-weight: 600;
 }
 
+.factory-tracker-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 1px 4px;
+  margin: -1px -4px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  font-family: inherit;
+  line-height: inherit;
+  letter-spacing: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.factory-tracker-link__label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.factory-tracker-link__ext {
+  flex: none;
+  opacity: 0.68;
+  transition: opacity 120ms ease;
+}
+
+.factory-tracker-link:hover {
+  background: var(--surface-overlay-hover);
+  color: var(--text-primary);
+}
+
+.factory-tracker-link:hover .factory-tracker-link__label {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.factory-tracker-link:hover .factory-tracker-link__ext,
+.factory-tracker-link:focus-visible .factory-tracker-link__ext {
+  opacity: 1;
+}
+
+.factory-tracker-link:focus-visible {
+  color: var(--text-primary);
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.factory-brow__origin.factory-tracker-link {
+  color: var(--text-primary);
+}
+
+.factory-brow__origin.factory-tracker-link:hover {
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+}
+
+.factory-brow__origin.factory-tracker-link:focus-visible {
+  color: var(--accent-bright);
+}
+
 .factory-brow__dep[data-ready="true"] {
   color: var(--success-text);
 }
@@ -8757,7 +8822,7 @@
 
 .factory-loop-pipe__row {
   display: grid;
-  grid-template-columns: 82px minmax(0, 1fr) auto;
+  grid-template-columns: minmax(82px, auto) minmax(0, 1fr) auto;
   gap: 4px 12px;
   align-items: center;
   padding: 9px 14px;
@@ -8771,6 +8836,11 @@
 .factory-loop-pipe__id {
   color: var(--text-muted);
   font-size: 12px;
+  justify-self: start;
+}
+
+.factory-loop-pipe__id.factory-tracker-link {
+  color: var(--text-secondary);
 }
 
 .factory-loop-pipe__title {
@@ -10486,7 +10556,7 @@
   }
 
   .factory-loop-pipe__row {
-    grid-template-columns: 64px minmax(0, 1fr);
+    grid-template-columns: minmax(64px, auto) minmax(0, 1fr);
   }
 
   .factory-loop-pipe__meta {

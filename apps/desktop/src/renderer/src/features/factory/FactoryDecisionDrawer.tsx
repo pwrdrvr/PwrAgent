@@ -83,6 +83,7 @@ import {
 import { factoryPrSummary } from "./factory-pr-summary";
 import { FactoryActionBarHost, FactoryActionBarScope } from "./FactoryActionBar";
 import { FactoryPrChip } from "./FactoryPrChip";
+import { FactoryTrackerLink } from "./FactoryTrackerLink";
 import { FactoryDecisionCard } from "./FactoryDecisionCard";
 import { FactoryProofStrip } from "./FactoryProofStrip";
 import { FactoryRepoPill } from "./FactoryQueueView";
@@ -718,7 +719,15 @@ function FactoryDecisionDrawerSheet(props: {
           {currentHeadOid ? (
             <span className="factory-mono" title={currentHeadOid}>@ {currentHeadOid.slice(0, 7)}</span>
           ) : null}
-          {contextInfo.issueKey ? <code className="factory-mono">{contextInfo.issueKey}</code> : null}
+          {contextInfo.issueKey ? (
+            <FactoryTrackerLink
+              safeUrl={contextInfo.issueUrl}
+              label={contextInfo.issueKey}
+              trackerName={contextInfo.issueTrackerName}
+              className="factory-mono"
+              fallbackAs="code"
+            />
+          ) : null}
           {derivedQueueItem.isBot ? (
             <span className="factory-bot-pill">
               bot{derivedQueueItem.author ? ` · ${derivedQueueItem.author.replace(/\[bot\]$/i, "")}` : ""}

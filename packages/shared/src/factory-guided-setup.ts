@@ -203,6 +203,8 @@ export interface FactoryDryRunPlanRow {
   source: FactoryDryRunSourceKind;
   ref: string;
   title: string;
+  /** Optional external tracker or CI run URL for opening in Linear, Jira, or GitHub. */
+  externalUrl?: string;
   decision: FactoryDryRunDecision;
   runsOn?: string;
   stopsAt?: string;
@@ -1162,9 +1164,11 @@ export function deriveFactoryDryRunPlan(input: FactoryDryRunPlanInput): FactoryD
     if (!dispatchHold && (issue.state === "in_progress" || issue.liveTask?.status === "running")) continue;
     const source = mapIssueSource(issue);
     const ref = formatIssueRef(issue);
+    const externalUrl = issue.externalUrl ?? issue.redMain?.url;
     if (dispatchHold) {
       holdRows.push({
         key: issue.id, order: null, source, ref, title: issue.title,
+        ...(externalUrl ? { externalUrl } : {}),
         decision: "hold", why: dispatchHold.reason, dispatchHold,
       });
       continue;
@@ -1203,6 +1207,7 @@ export function deriveFactoryDryRunPlan(input: FactoryDryRunPlanInput): FactoryD
         source,
         ref,
         title: issue.title,
+        ...(externalUrl ? { externalUrl } : {}),
         decision: "blocked",
         runsOn: "—",
         stopsAt: "—",
@@ -1227,6 +1232,7 @@ export function deriveFactoryDryRunPlan(input: FactoryDryRunPlanInput): FactoryD
         source,
         ref,
         title: issue.title,
+        ...(externalUrl ? { externalUrl } : {}),
         decision: "dispatch",
         runsOn: planned.reuseOwningThreadId
           ? `Existing worktree · ${input.ownerLabel}`
@@ -1248,6 +1254,7 @@ export function deriveFactoryDryRunPlan(input: FactoryDryRunPlanInput): FactoryD
       source,
       ref,
       title: issue.title,
+      ...(externalUrl ? { externalUrl } : {}),
       decision: "hold",
       runsOn: `New worktree · ${input.ownerLabel}`,
       stopsAt: humanGate,
