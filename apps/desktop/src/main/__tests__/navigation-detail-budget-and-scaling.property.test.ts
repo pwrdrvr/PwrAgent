@@ -14,6 +14,7 @@ import { expandNavigationRemoteOwner, navigationQueryPageBudgetBytes } from "@pw
 import { findPrimaryThreadLinkedDirectory } from "@pwragent/shared/navigation-state";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { NavigationDetailService, setNavigationDetailPendingWakesProjector } from "../app-server/navigation-detail-service";
+import { NavigationQueryPool } from "../app-server/navigation-query-pool";
 import { NavigationWindowPageDeltas } from "../app-server/navigation-window-page-deltas";
 import { NavigationQueryError } from "../app-server/navigation-query-store";
 import { searchNavigationOwners } from "../app-server/navigation-jump-search";
@@ -54,12 +55,23 @@ vi.mock("../pr-status/primary-thread-repository", () => ({
   resolvePrimaryThreadRepoKey: vi.fn(async () => undefined),
 }));
 
-function realisticGitStatus(repoIndex: number, branchCount = 100): NavigationDirectoryGitStatus {
+function realisticGitStatus(repoIndex: number, branchCount = 100, commitCount = 0): NavigationDirectoryGitStatus {
   const branches = Array.from(
     { length: branchCount },
     (_, index) => `feature/repo-${repoIndex}-branch-metadata-${index}`,
   );
   const baseBranches = branches.map((branch) => `origin/${branch}`);
+  const recentCommits = commitCount > 0
+    ? Array.from({ length: commitCount }, (_, index) => {
+      const hex = `${repoIndex.toString(16).padStart(4, "0")}${index.toString(16).padStart(4, "0")}`.repeat(5);
+      return {
+        sha: hex,
+        shortSha: hex.slice(0, 7),
+        committedAt: 1_800_000_000 - index * 3_600,
+        subject: `feat(repo-${repoIndex}): realistic commit summary number ${index} for branch history`,
+      };
+    })
+    : undefined;
   return {
     currentBranch: "main",
     defaultBranch: "main",
@@ -68,6 +80,7 @@ function realisticGitStatus(repoIndex: number, branchCount = 100): NavigationDir
     baseBranches,
     branchDetails: branches.map((name) => ({ name, lastCommitAt: 1_800_000_000 })),
     baseBranchDetails: baseBranches.map((name) => ({ name, lastCommitAt: 1_800_000_000 })),
+    ...(recentCommits ? { recentCommits } : {}),
   };
 }
 
@@ -184,6 +197,135 @@ describe("navigation detail budget and scaling invariants", () => {
     expect(actionDetail.workspaceDirectories?.map((entry) => entry.key)).toEqual(
       selected.linkedDirectories.map((directory) => directory.id),
     );
+  });
+
+  it("opens a remote thread with 25 linked repos (100 branches and 20 commits each) without navigation_item_too_large", async () => {
+    const selected = makeMultiRepoThread(25);
+    const statuses = new Map(
+      selected.linkedDirectories.map((directory, index) => [directory.path!, realisticGitStatus(index, 100, 20)]),
+    );
+    const readGitStatus = vi.fn(async (cwd: string) => statuses.get(cwd));
+    const service = makeDetailService({ getThread: () => selected, readGitStatus });
+    const pool = new NavigationQueryPool({ onDiagnosticWarning: () => {} });
+    const remoteOwner = { scope: "remote" as const, instanceId: "pwr_remote_25repos" };
+    const viewerRef = { backend: "codex" as const, threadId: selected.id, ownerInstanceId: remoteOwner.instanceId };
+
+    const stampRemoteDetail = (ownerDetail: NavigationSelectedDetailResponse): NavigationSelectedDetailResponse => ({
+      ...ownerDetail,
+      ref: viewerRef,
+      ...(ownerDetail.thread ? {
+        thread: {
+          ...ownerDetail.thread,
+          federation: {
+            instanceLabel: "Harold-MBP-M5-Max",
+            capabilities: [...FEDERATION_CAPABILITIES],
+            peerStatus: "connected",
+            ref: { target: remoteOwner, backend: ownerDetail.thread.source, threadId: ownerDetail.thread.id },
+          },
+        },
+      } : {}),
+    });
+
+    const singleRepoBytes = Buffer.byteLength(JSON.stringify(statuses.get(selected.linkedDirectories[0]!.path!)), "utf8");
+    expect(singleRepoBytes).toBeGreaterThan(25_000);
+    expect(singleRepoBytes * 25).toBeGreaterThan(NAVIGATION_QUERY_MAX_RESULT_BYTES * 2);
+
+    // 1. Primary-scoped detail read probes 1 repo and admits cleanly through NavigationQueryPool.
+    const primaryOwner = await service.readSelectedDetail({
+      protocol: 2,
+      ref: { backend: "codex", threadId: selected.id },
+      includeWorkspaceConfiguration: true,
+      workspaceDirectoryScope: "primary",
+    });
+    expect(Buffer.byteLength(JSON.stringify(primaryOwner), "utf8")).toBeLessThanOrEqual(NAVIGATION_QUERY_MAX_RESULT_BYTES);
+    expect(readGitStatus).toHaveBeenCalledTimes(1);
+    const primaryStamped = await pool.readExact({
+      kind: "detail",
+      consumerId: "remote-primary",
+      owner: remoteOwner,
+      ref: viewerRef,
+      identity: selected.id,
+      operation: "primary",
+      load: async () => stampRemoteDetail(primaryOwner),
+    });
+    expect(primaryStamped.workspaceDirectories).toHaveLength(1);
+    expect(primaryStamped.workspaceDirectories?.[0]?.gitStatus?.branches).toHaveLength(100);
+    expect(primaryStamped.workspaceDirectories?.[0]?.gitStatus?.recentCommits).toHaveLength(20);
+    expect(primaryStamped.workspaceDirectoriesIncomplete).toBe(true);
+
+    // 2. Default detail read admits a bounded prefix within 252 KiB and passes viewer stamping.
+    const defaultOwner = await service.readSelectedDetail({
+      protocol: 2,
+      ref: { backend: "codex", threadId: selected.id },
+      includeWorkspaceConfiguration: true,
+    });
+    expect(Buffer.byteLength(JSON.stringify(defaultOwner), "utf8")).toBeLessThanOrEqual(NAVIGATION_QUERY_MAX_RESULT_BYTES);
+    expect(defaultOwner.workspaceDirectoriesIncomplete).toBe(true);
+    expect(defaultOwner.workspaceDirectories!.length).toBeGreaterThanOrEqual(1);
+    expect(defaultOwner.workspaceDirectories!.length).toBeLessThan(25);
+    await expect(pool.readExact({
+      kind: "detail",
+      consumerId: "remote-default",
+      owner: remoteOwner,
+      ref: viewerRef,
+      identity: selected.id,
+      operation: "default",
+      load: async () => stampRemoteDetail(defaultOwner),
+    })).resolves.toMatchObject({ identity: "present", workspaceDirectoriesIncomplete: true });
+
+    // 3. Paged workspaceDirectories collection recovers all 25 repos (100 branches + 20 commits each) losslessly.
+    const paged: NonNullable<NavigationSelectedDetailResponse["workspaceDirectories"]> = [];
+    let cursor: string | undefined;
+    let pageCount = 0;
+    do {
+      pageCount += 1;
+      const ownerPage = await service.readSelectedDetail({
+        protocol: 2,
+        ref: { backend: "codex", threadId: selected.id },
+        collection: { name: "workspaceDirectories", cursor },
+      });
+      expect(Buffer.byteLength(JSON.stringify(ownerPage), "utf8")).toBeLessThanOrEqual(NAVIGATION_QUERY_MAX_RESULT_BYTES);
+      const stampedPage = await pool.readExact({
+        kind: "detail",
+        consumerId: "remote-paged",
+        owner: remoteOwner,
+        ref: viewerRef,
+        identity: selected.id,
+        operation: `page-${pageCount}`,
+        load: async () => stampRemoteDetail(ownerPage),
+      });
+      paged.push(...(stampedPage.collectionPage?.values.workspaceDirectories ?? []));
+      cursor = stampedPage.collectionPage?.nextCursor;
+    } while (cursor);
+
+    expect(pageCount).toBeGreaterThanOrEqual(3);
+    expect(paged).toHaveLength(25);
+    expect(paged.map((entry) => entry.key)).toEqual(selected.linkedDirectories.map((directory) => directory.id));
+    expect(paged.map((entry) => entry.gitStatus)).toEqual(
+      selected.linkedDirectories.map((directory) => statuses.get(directory.path!)),
+    );
+
+    // 4. Action-authority detail hydration recovers all 25 repos automatically.
+    const remoteThread: NavigationThreadSummary = {
+      ...selected,
+      federation: {
+        instanceLabel: "Harold-MBP-M5-Max",
+        capabilities: [...FEDERATION_CAPABILITIES],
+        peerStatus: "connected",
+        ref: { target: remoteOwner, backend: selected.source, threadId: selected.id },
+      },
+    };
+    const hydrated = await readNavigationActionDetail({
+      api: { getNavigationSelectedDetail: async (req) => stampRemoteDetail(await service.readSelectedDetail(req)) },
+      thread: remoteThread,
+      includeWorkspaceConfiguration: true,
+    });
+    expect(hydrated.workspaceDirectoriesIncomplete).toBeUndefined();
+    expect(hydrated.workspaceDirectories).toHaveLength(25);
+
+    pool.release("remote-primary");
+    pool.release("remote-default");
+    pool.release("remote-paged");
   });
 
   it("scales primary workspace configuration probes in O(1) across 4, 8, 16, and 32 linked directories", async () => {

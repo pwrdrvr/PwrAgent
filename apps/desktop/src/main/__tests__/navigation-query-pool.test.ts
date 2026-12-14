@@ -215,12 +215,12 @@ describe("NavigationQueryPool", () => {
     pool.release("same-window");
   });
 
-  it("replaces exact backing across conditional revisions instead of retaining the window's read history", async () => {
+  it("does not retain settled exact responses across conditional revisions", async () => {
     const pool = new NavigationQueryPool();
     const value: NavigationLaunchpadConfigResponse = { protocol: 2, revision: "config" };
     for (let revision = 0; revision < 20; revision++) {
       await pool.readExact({ kind: "launchpad", consumerId: "window", identity: "directory", operation: String(revision), load: async () => value });
-      expect(pool.getBudgetUsage().retainedBytes).toBe(Buffer.byteLength(JSON.stringify(value)));
+      expect(pool.getBudgetUsage().retainedBytes).toBe(0);
     }
     pool.release("window");
     expect(pool.getBudgetUsage().retainedBytes).toBe(0);
@@ -325,15 +325,14 @@ describe("NavigationQueryPool", () => {
     await expect(remote).resolves.toEqual(page);
     expect(remoteLoad).toHaveBeenCalledTimes(1);
     await expect(first).resolves.toEqual(page);
-    // An overtaken page is served, never kept as the query's current backing.
-    expect(pool.getBudgetUsage().retainedBytes).toBe(Buffer.byteLength(JSON.stringify(page)));
+    // An overtaken page is served, never retained in the pool.
+    expect(pool.getBudgetUsage().retainedBytes).toBe(0);
     await vi.waitFor(() => expect(load).toHaveBeenCalledTimes(2));
     finishStarted(started);
     await expect(Promise.all([refreshed, joined])).resolves.toEqual([started, started]);
     expect(load).toHaveBeenCalledTimes(2);
     expect(load.mock.calls[0]![0].signal).not.toBe(load.mock.calls[1]![0].signal);
-    expect(pool.getBudgetUsage().retainedBytes)
-      .toBe(Buffer.byteLength(JSON.stringify(page)) + Buffer.byteLength(JSON.stringify(started)));
+    expect(pool.getBudgetUsage().retainedBytes).toBe(0);
     pool.release("sidebar");
     pool.release("map");
     pool.release("star-map");
@@ -378,8 +377,8 @@ describe("NavigationQueryPool", () => {
     expect((await Promise.all(reads)).map((result) => result.generation))
       .toEqual(["load-0", "load-1", "load-1", "load-2", "load-2", "load-3", "load-3"]);
     expect(load).toHaveBeenCalledTimes(4);
-    // Only the page no change overtook is the query's current backing.
-    expect(pool.getBudgetUsage().retainedBytes).toBe(Buffer.byteLength(JSON.stringify({ ...page, generation: "load-3" })));
+    // Settled pages are owned by callers, never retained in the pool.
+    expect(pool.getBudgetUsage().retainedBytes).toBe(0);
     for (const consumer of ["reader-0", "reader-1", "joined-1", "reader-2", "joined-2", "reader-3", "joined-3"]) pool.release(consumer);
     expect(pool.getBudgetUsage()).toEqual({ queries: 0, exactResources: 0, retainedBytes: 0, activeReads: 0 });
   });
@@ -527,7 +526,7 @@ describe("NavigationQueryPool", () => {
     resolve(page);
     expect(await a).toEqual(page);
     expect(await b).toEqual(page);
-    expect(pool.getBudgetUsage().retainedBytes).toBe(Buffer.byteLength(JSON.stringify(page)));
+    expect(pool.getBudgetUsage().retainedBytes).toBe(0);
   });
 
   it("shares physical admission but never shares results across authenticated requester scopes", async () => {
@@ -565,6 +564,144 @@ describe("NavigationQueryPool", () => {
     expect(ownerSignal.aborted).toBe(true);
     expect((await settled).every((result) => result.status === "rejected")).toBe(true);
     expect(pool.getBudgetUsage().activeReads).toBe(0);
+  });
+
+  it("never exhausts the 64 MiB pool budget across long-running mounted cursor reads or blocks another mounted query", async () => {
+    const pool = new NavigationQueryPool({ onDiagnosticWarning: () => {} });
+    const paddedTitle = "x".repeat(250_000);
+    const largePage: NavigationQueryPage = {
+      ...page,
+      entries: [{
+        orderKey: "0",
+        placement: { kind: "root" },
+        row: {
+          id: "t-1",
+          source: "codex",
+          ref: { backend: "codex", threadId: "t-1" },
+          rowRevision: "r-1",
+          ordinaryChildCount: 0,
+          nativeSubAgentGroupPresent: false,
+          queueCount: 0,
+          queueState: "ready",
+          title: paddedTitle,
+          titleSource: "explicit",
+          linkedDirectories: [],
+          inbox: { inInbox: false },
+        },
+      }],
+    };
+    expect(Buffer.byteLength(JSON.stringify(largePage), "utf8")).toBeGreaterThan(250_000);
+    expect(Buffer.byteLength(JSON.stringify(largePage), "utf8")).toBeLessThanOrEqual(NAVIGATION_QUERY_MAX_RESULT_BYTES);
+
+    // 270 sequential cursor reads (~67.5 MiB cumulative) on a single mounted
+    // query without releasing or invalidating must never trip navigation_busy.
+    for (let cursor = 0; cursor < 270; cursor += 1) {
+      const result = await pool.read({
+        consumerId: "mounted-sidebar",
+        request: { ...request, cursor: `cursor-${cursor}` },
+        load: async () => largePage,
+      });
+      expect(result).toBe(largePage);
+    }
+    // A second mounted consumer on a different query must also succeed cleanly.
+    await expect(pool.read({
+      consumerId: "mounted-secondary",
+      request: { ...request, query: { kind: "search", text: "second" } },
+      load: async () => largePage,
+    })).resolves.toBe(largePage);
+    expect(pool.getBudgetUsage().retainedBytes).toBe(0);
+    pool.release("mounted-sidebar");
+    pool.release("mounted-secondary");
+  });
+
+  it("never leaks retained bytes across mounted query cursor, anchor, baseline, and retained-range operations", async () => {
+    type PoolOp =
+      | { kind: "cursor"; consumer: number; cursor: string }
+      | { kind: "anchor"; consumer: number; threadId: string }
+      | { kind: "baseline"; consumer: number; revision: string }
+      | { kind: "retainedRange"; consumer: number; revision: string; count: number }
+      | { kind: "exact"; consumer: number; operation: string }
+      | { kind: "invalidate" }
+      | { kind: "release"; consumer: number };
+
+    const opArb: fc.Arbitrary<PoolOp> = fc.oneof(
+      fc.record({ kind: fc.constant("cursor" as const), consumer: fc.integer({ min: 0, max: 3 }), cursor: fc.string({ minLength: 1, maxLength: 12 }) }),
+      fc.record({ kind: fc.constant("anchor" as const), consumer: fc.integer({ min: 0, max: 3 }), threadId: fc.string({ minLength: 1, maxLength: 12 }) }),
+      fc.record({ kind: fc.constant("baseline" as const), consumer: fc.integer({ min: 0, max: 3 }), revision: fc.string({ minLength: 1, maxLength: 12 }) }),
+      fc.record({
+        kind: fc.constant("retainedRange" as const),
+        consumer: fc.integer({ min: 0, max: 3 }),
+        revision: fc.string({ minLength: 1, maxLength: 8 }),
+        count: fc.integer({ min: 1, max: 100 }),
+      }),
+      fc.record({ kind: fc.constant("exact" as const), consumer: fc.integer({ min: 0, max: 3 }), operation: fc.string({ minLength: 1, maxLength: 12 }) }),
+      fc.constant({ kind: "invalidate" as const }),
+      fc.record({ kind: fc.constant("release" as const), consumer: fc.integer({ min: 0, max: 3 }) }),
+    );
+
+    const ref = { backend: "codex" as const, threadId: "exact-thread" };
+    const exactDetail: NavigationSelectedDetailResponse = {
+      protocol: 2,
+      ref,
+      revision: "rev-1",
+      readiness: "ready",
+      identity: "present",
+    };
+
+    await fc.assert(
+      fc.asyncProperty(fc.array(opArb, { minLength: 2, maxLength: 24 }), async (ops) => {
+        const pool = new NavigationQueryPool({ onDiagnosticWarning: () => {} });
+        for (const op of ops) {
+          if (op.kind === "cursor") {
+            await pool.read({
+              consumerId: `c-${op.consumer}`,
+              request: { ...request, cursor: op.cursor },
+              load: async () => page,
+            });
+          } else if (op.kind === "anchor") {
+            await pool.read({
+              consumerId: `c-${op.consumer}`,
+              request: { ...request, anchor: { kind: "thread", ref: { backend: "codex", threadId: op.threadId } } },
+              load: async () => page,
+            });
+          } else if (op.kind === "baseline") {
+            await pool.read({
+              consumerId: `c-${op.consumer}`,
+              request: { ...request, completeBaselineRevision: op.revision },
+              load: async () => page,
+            });
+          } else if (op.kind === "retainedRange") {
+            await pool.read({
+              consumerId: `c-${op.consumer}`,
+              request: { ...request, retainedRange: { revision: op.revision, ownerEpoch: "owner", start: 0, count: op.count } },
+              load: async () => page,
+            });
+          } else if (op.kind === "exact") {
+            await pool.readExact({
+              kind: "detail",
+              consumerId: `exact-${op.consumer}`,
+              ref,
+              identity: ref.threadId,
+              operation: op.operation,
+              load: async () => exactDetail,
+            });
+          } else if (op.kind === "invalidate") {
+            pool.invalidateQueryOwner();
+            pool.invalidateExactOwner();
+          } else {
+            pool.release(`c-${op.consumer}`);
+            pool.release(`exact-${op.consumer}`);
+          }
+          expect(pool.getBudgetUsage().retainedBytes).toBe(0);
+        }
+        for (let i = 0; i < 4; i += 1) {
+          pool.release(`c-${i}`);
+          pool.release(`exact-${i}`);
+        }
+        expect(pool.getBudgetUsage()).toEqual({ queries: 0, exactResources: 0, retainedBytes: 0, activeReads: 0 });
+      }),
+      { numRuns: Number(process.env.MBT_RUNS ?? 20) },
+    );
   });
 
   it("admits a ninth mounted query by evicting idle backing without requiring a view to close", async () => {
@@ -1133,7 +1270,7 @@ describe("remote exact viewer-stamp budgets", () => {
       load: async () => stamped,
     });
     expect(result).toBe(stamped);
-    expect(pool.getBudgetUsage().retainedBytes).toBe(stampedBytes);
+    expect(pool.getBudgetUsage().retainedBytes).toBe(0);
     pool.release("selected-detail:1");
   });
 

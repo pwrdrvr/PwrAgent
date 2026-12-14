@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
-import type {
-  FederationJumpSearchProgress,
-  NavigationQueryRequest,
+import {
+  NAVIGATION_QUERY_MAX_RESULT_BYTES,
+  type FederationJumpSearchProgress,
+  type NavigationQueryRequest,
 } from "@pwragent/shared/contracts/navigation";
 import { NavigationQueryStore } from "../app-server/navigation-query-store";
 import { stampRemoteNavigationQueryPage } from "../federation/federation-navigation-query";
@@ -94,5 +95,54 @@ describe("bounded navigation jump search", () => {
     };
 
     expect(await runOrder("alpha")).toEqual(await runOrder("beta"));
+  });
+
+  it("terminates cleanly under maximal multi-byte error notes and oversized candidate rows without looping", async () => {
+    const owners = Array.from({ length: 12 }, (_, index) => ({
+      label: `peer-${index}-${"💡".repeat(80)}`,
+      target: { scope: "remote" as const, instanceId: `peer-${index}` },
+    }));
+    const result = await searchNavigationOwners({
+      request: { query: "Navigation", limit: 50 },
+      owners,
+      readPage: async (request) => {
+        const id = request.federationTarget?.scope === "remote" ? request.federationTarget.instanceId : "";
+        if (id !== "peer-0") {
+          throw new Error(`${"\"\\\n🚀".repeat(10_000)} huge failure from ${id}`);
+        }
+        return {
+          protocol: 2,
+          queryKey: "search:peer-0",
+          ownerEpoch: "epoch-1",
+          generation: "g-1",
+          countsRevision: "c-1",
+          counts: { total: 1, unread: 0, active: 0, review: 0 },
+          complete: true,
+          coverage: { state: "complete" },
+          entries: [{
+            orderKey: "0",
+            placement: { kind: "root" as const },
+            row: {
+              ref: { backend: "codex" as const, threadId: "oversized", ownerInstanceId: "peer-0" },
+              id: "oversized",
+              source: "codex" as const,
+              title: `Navigation ${"z".repeat(NAVIGATION_QUERY_MAX_RESULT_BYTES)}`,
+              titleSource: "explicit" as const,
+              linkedDirectories: [],
+              inbox: { inInbox: false },
+              rowRevision: "rev-0",
+              ordinaryChildCount: 0,
+              nativeSubAgentGroupPresent: false,
+              queueCount: 0,
+              queueState: "ready" as const,
+            },
+          }],
+        };
+      },
+    });
+    expect(result.results).toEqual([]);
+    expect(result.incomplete).toBe(true);
+    expect(result.notes).toContain("Search results reached the response size limit.");
+    expect(Buffer.byteLength(JSON.stringify(result), "utf8")).toBeLessThanOrEqual(NAVIGATION_QUERY_MAX_RESULT_BYTES);
   });
 });
