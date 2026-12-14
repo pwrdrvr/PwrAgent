@@ -53,6 +53,20 @@ function isProactiveCompactionReason(reason: AutoCompactionReason | undefined): 
   return reason === "idle-cache-expiry" || reason === "pre-sleep";
 }
 
+function isOwnRunningCompactionTurn(
+  state: AutoCompactionState,
+  context: AutoCompactionContext,
+): boolean {
+  return context.turnRunning
+    && state.ignoreTurnEndCompactionTurn === true
+    && state.ignoreTurnEndId !== undefined
+    && (
+      state.ignoreTurnEndId === "*"
+      || context.turnId === undefined
+      || context.turnId === state.ignoreTurnEndId
+    );
+}
+
 export type IdleCompactionWindow =
   | { kind: "disabled" }
   | { kind: "too-small" }
@@ -103,6 +117,46 @@ export function evaluateIdleCompactionWindow(params: {
   return { kind: "due", compactAt, expiresAt, remainingWarmMs: expiresAt - now };
 }
 
+export type PreSleepWarmWindow =
+  | { kind: "no-activity" }
+  | { kind: "warm"; expiresAt: number; remainingWarmMs: number }
+  | { kind: "expired"; expiresAt: number }
+  | { kind: "clock-skew" };
+
+/**
+ * Evaluates whether an idle thread's prompt cache is still warm enough for
+ * immediate `pre-sleep` compaction when a wait barrier is registered.
+ *
+ * Pre-sleep compaction while idle is allowed only when a completed turn
+ * anchored `lastActivityAt` and `now` lies within `[lastActivityAt, lastActivityAt + warmCacheWindowMs)`.
+ */
+export function evaluatePreSleepWarmWindow(params: {
+  lastActivityAt: number | undefined;
+  now: number | undefined;
+  warmCacheWindowMs: number | undefined;
+}): PreSleepWarmWindow {
+  const { lastActivityAt, now, warmCacheWindowMs } = params;
+  if (
+    lastActivityAt === undefined
+    || !Number.isFinite(lastActivityAt)
+    || now === undefined
+    || !Number.isFinite(now)
+    || warmCacheWindowMs === undefined
+    || !Number.isFinite(warmCacheWindowMs)
+    || warmCacheWindowMs <= 0
+  ) {
+    return { kind: "no-activity" };
+  }
+  if (now < lastActivityAt) {
+    return { kind: "clock-skew" };
+  }
+  const expiresAt = lastActivityAt + warmCacheWindowMs;
+  if (now >= expiresAt) {
+    return { kind: "expired", expiresAt };
+  }
+  return { kind: "warm", expiresAt, remainingWarmMs: expiresAt - now };
+}
+
 export type AutoCompactionState = {
   phase: AutoCompactionPhase;
   /** The last fill reported, in tokens. */
@@ -119,6 +173,8 @@ export type AutoCompactionState = {
    * `"*"` matches an unnamed running compaction turn until the next turn start or end.
    */
   ignoreTurnEndId?: string;
+  /** True when `ignoreTurnEndId` is our own started compaction turn (must never arm pre-sleep). */
+  ignoreTurnEndCompactionTurn?: boolean;
   triggerTokens?: number;
   rearmTokens?: number;
   /** False when the rule says to wait for the turn instead of steering. */
@@ -211,6 +267,10 @@ export type AutoCompactionInput =
       kind: "wait-registered";
       /** Minimum context tokens before pre-sleep compaction triggers while warm. */
       preSleepTriggerTokens?: number;
+      /** Wall-clock timestamp for verifying the prompt cache is still warm when idle. */
+      now?: number;
+      /** Prompt-cache TTL window (ms) within which an idle thread is still warm. */
+      warmCacheWindowMs?: number;
       context: AutoCompactionContext;
     }
   | { kind: "compaction-observed"; context: AutoCompactionContext }
@@ -243,9 +303,11 @@ export const INITIAL_AUTO_COMPACTION_STATE: AutoCompactionState = { phase: "arme
 function armed(
   state: AutoCompactionState,
   options: {
+    clearFill?: boolean;
     clearActivity?: boolean;
     clearPreSleep?: boolean;
     ignoreTurnEndId?: string;
+    ignoreTurnEndCompactionTurn?: boolean;
     clearIgnoreTurnEnd?: boolean;
   } = {},
 ): AutoCompactionState {
@@ -254,9 +316,14 @@ function armed(
     : options.clearIgnoreTurnEnd
       ? undefined
       : state.ignoreTurnEndId;
+  const ignoreTurnEndCompactionTurn = ignoreTurnEndId !== undefined
+    ? (options.ignoreTurnEndId !== undefined
+        ? options.ignoreTurnEndCompactionTurn === true
+        : state.ignoreTurnEndCompactionTurn === true)
+    : false;
   return {
     phase: "armed",
-    ...(state.lastFill !== undefined ? { lastFill: state.lastFill } : {}),
+    ...(!options.clearFill && state.lastFill !== undefined ? { lastFill: state.lastFill } : {}),
     ...(!options.clearActivity && state.lastActivityAt !== undefined
       ? { lastActivityAt: state.lastActivityAt }
       : {}),
@@ -269,6 +336,7 @@ function armed(
         }
       : {}),
     ...(ignoreTurnEndId !== undefined ? { ignoreTurnEndId } : {}),
+    ...(ignoreTurnEndCompactionTurn ? { ignoreTurnEndCompactionTurn: true } : {}),
     ...(state.triggerTokens !== undefined ? { triggerTokens: state.triggerTokens } : {}),
     ...(state.rearmTokens !== undefined ? { rearmTokens: state.rearmTokens } : {}),
     ...(state.allowSteer !== undefined ? { allowSteer: state.allowSteer } : {}),
@@ -294,6 +362,7 @@ function dispatch(state: AutoCompactionState, context: AutoCompactionContext): A
     preSleepPending: undefined,
     preSleepTriggerTokens: undefined,
     ignoreTurnEndId: undefined,
+    ignoreTurnEndCompactionTurn: undefined,
     reason: undefined,
     via: undefined,
     turnId: undefined,
@@ -342,14 +411,22 @@ function dispatch(state: AutoCompactionState, context: AutoCompactionContext): A
 }
 
 /** The fill came down, or the provider reported a compaction. */
-function completed(state: AutoCompactionState, context: AutoCompactionContext): AutoCompactionStep {
+function completed(
+  state: AutoCompactionState,
+  context: AutoCompactionContext,
+  options: { clearFill?: boolean } = {},
+): AutoCompactionStep {
   const ignoreTurnEndId = !state.turnEnded
     ? (state.turnId ?? (context.turnRunning ? (context.turnId ?? "*") : undefined))
     : undefined;
+  const ignoreTurnEndCompactionTurn = ignoreTurnEndId !== undefined && state.via === "start";
   const done = armed(state, {
+    clearFill: options.clearFill,
     clearActivity: true,
     clearPreSleep: true,
-    ...(ignoreTurnEndId !== undefined ? { ignoreTurnEndId } : { clearIgnoreTurnEnd: true }),
+    ...(ignoreTurnEndId !== undefined
+      ? { ignoreTurnEndId, ignoreTurnEndCompactionTurn }
+      : { clearIgnoreTurnEnd: true }),
   });
   if (state.via !== "steer") return { state: done };
   if (state.turnEnded && state.turnEndOutcome !== undefined && state.turnEndOutcome !== "completed") {
@@ -362,12 +439,19 @@ function completed(state: AutoCompactionState, context: AutoCompactionContext): 
   // turn carries the work on, so nothing is sent.
   return state.turnEnded
     ? { state: done }
-    : { state: { ...armed(state, { clearActivity: true, clearIgnoreTurnEnd: true }), phase: "resume" } };
+    : {
+        state: {
+          ...armed(state, { clearFill: options.clearFill, clearActivity: true, clearPreSleep: true, clearIgnoreTurnEnd: true }),
+          phase: "resume",
+        },
+      };
 }
 
 /**
  * A deferred-fill provider completed `/compact` cleanly. Continue a steered
  * turn right away, then verify the actual compacted fill on the next turn.
+ * Always clears the stale pre-compaction / summarization `lastFill` so no
+ * subsequent trigger can fire using pre-compaction tokens before a fresh fill arrives.
  */
 function finishDeferredCompaction(
   state: AutoCompactionState,
@@ -377,10 +461,10 @@ function finishDeferredCompaction(
     // Proactive pre-expiry / pre-sleep compactions never retry or hold on
     // no-shrink; re-arm immediately so a later user turn above the threshold
     // compacts normally.
-    return { state: armed(state, { clearActivity: true, clearPreSleep: true }) };
+    return { state: armed(state, { clearFill: true, clearActivity: true, clearPreSleep: true }) };
   }
   const next: AutoCompactionState = {
-    ...armed(state, { clearActivity: true, clearPreSleep: true }),
+    ...armed(state, { clearFill: true, clearActivity: true, clearPreSleep: true }),
     phase: "verifying",
     ...(state.reason ? { reason: state.reason } : {}),
     ...(state.via ? { via: state.via } : {}),
@@ -420,12 +504,26 @@ export function stepAutoCompaction(
         if (state.phase === "steering" || state.phase === "starting") {
           return { state: { ...state, lastFill: input.usedTokens } };
         }
-        if (state.phase === "compacting" && isProactiveCompactionReason(state.reason)) {
+        if (state.phase === "compacting") {
           const next = { ...state, lastFill: input.usedTokens };
-          if (state.dispatchedAtTokens !== undefined && input.usedTokens < state.dispatchedAtTokens) {
-            return completed(next, input.context);
+          if (isProactiveCompactionReason(state.reason)) {
+            if (state.dispatchedAtTokens !== undefined && input.usedTokens < state.dispatchedAtTokens) {
+              return completed(next, input.context);
+            }
+            return next.turnEnded ? { state: armed(next, { clearActivity: true, clearPreSleep: true }) } : { state: next };
           }
-          return next.turnEnded ? { state: armed(next, { clearActivity: true, clearPreSleep: true }) } : { state: next };
+          const ignoreTurnEndId = !state.turnEnded
+            ? (state.turnId ?? (input.context.turnRunning ? (input.context.turnId ?? "*") : undefined))
+            : undefined;
+          return {
+            state: armed(next, {
+              clearActivity: true,
+              clearPreSleep: true,
+              ...(ignoreTurnEndId !== undefined
+                ? { ignoreTurnEndId, ignoreTurnEndCompactionTurn: state.via === "start" }
+                : { clearIgnoreTurnEnd: true }),
+            }),
+          };
         }
         return {
           state: {
@@ -433,6 +531,7 @@ export function stepAutoCompaction(
             lastFill: input.usedTokens,
             ...(state.lastActivityAt !== undefined ? { lastActivityAt: state.lastActivityAt } : {}),
             ...(state.ignoreTurnEndId !== undefined ? { ignoreTurnEndId: state.ignoreTurnEndId } : {}),
+            ...(state.ignoreTurnEndCompactionTurn ? { ignoreTurnEndCompactionTurn: true } : {}),
           },
         };
       }
@@ -449,6 +548,10 @@ export function stepAutoCompaction(
       const below = input.usedTokens < threshold.triggerTokens;
       switch (state.phase) {
         case "armed":
+          if (isOwnRunningCompactionTurn(state, input.context)) {
+            return { state: armed(next) };
+          }
+          return below ? { state: armed(next) } : dispatch(next, input.context);
         case "due":
           return below ? { state: armed(next) } : dispatch(next, input.context);
         case "steering":
@@ -643,14 +746,30 @@ export function stepAutoCompaction(
         return { state };
       }
       if (input.context.turnRunning) {
+        if (isOwnRunningCompactionTurn(state, input.context)) {
+          // Do not arm pre-sleep on our own in-progress compaction turn.
+          return { state };
+        }
         return {
           state: {
             ...state,
             ignoreTurnEndId: undefined,
+            ignoreTurnEndCompactionTurn: undefined,
             preSleepPending: true,
             ...(validTrigger !== undefined ? { preSleepTriggerTokens: validTrigger } : {}),
           },
         };
+      }
+      const warmWindow = evaluatePreSleepWarmWindow({
+        lastActivityAt: state.lastActivityAt,
+        now: input.now,
+        warmCacheWindowMs: input.warmCacheWindowMs,
+      });
+      if (warmWindow.kind === "expired") {
+        return { state: armed(state, { clearActivity: true, clearPreSleep: true }) };
+      }
+      if (warmWindow.kind !== "warm") {
+        return { state };
       }
       const usedTokens = state.lastFill;
       if (
@@ -681,23 +800,33 @@ export function stepAutoCompaction(
     case "compaction-observed":
       switch (state.phase) {
         case "compacting":
-          return completed(state, input.context);
+          return completed(state, input.context, { clearFill: true });
         case "steering":
         case "starting":
           // Evidence can arrive before the request's answer, which settles it.
-          return { state: { ...state, evidence: true, lastActivityAt: undefined } };
+          // Clear stale pre-compaction fill until a fresh post-compaction reading arrives.
+          return { state: { ...state, lastFill: undefined, evidence: true, lastActivityAt: undefined } };
+        case "resume":
+          return { state: { ...state, lastFill: undefined } };
         case "armed":
         case "due":
         case "verifying":
         case "held": {
-          // The provider compacted on its own; disarm idle compaction until new
-          // activity, and suppress the current turn's own turn-ended if still running.
+          // The provider compacted on its own; clear stale pre-compaction fill,
+          // disarm idle compaction until new activity, and suppress the current
+          // turn's own turn-ended if still running.
           const ignoreTurnEndId = input.context.turnRunning ? (input.context.turnId ?? "*") : undefined;
+          const ignoreTurnEndCompactionTurn = ignoreTurnEndId !== undefined
+            && state.ignoreTurnEndCompactionTurn === true
+            && (state.ignoreTurnEndId === "*" || state.ignoreTurnEndId === ignoreTurnEndId);
           return {
             state: armed(state, {
+              clearFill: true,
               clearActivity: true,
               clearPreSleep: true,
-              ...(ignoreTurnEndId !== undefined ? { ignoreTurnEndId } : { clearIgnoreTurnEnd: true }),
+              ...(ignoreTurnEndId !== undefined
+                ? { ignoreTurnEndId, ignoreTurnEndCompactionTurn }
+                : { clearIgnoreTurnEnd: true }),
             }),
           };
         }
@@ -800,9 +929,11 @@ export function stepAutoCompaction(
     case "settle-timeout":
       if (state.phase !== "compacting" || !state.turnEnded) return { state };
       if (isProactiveCompactionReason(state.reason)) {
-        return { state: armed(state, { clearActivity: true, clearPreSleep: true }) };
+        return { state: armed(state, { clearFill: true, clearActivity: true, clearPreSleep: true }) };
       }
-      return (state.lastFill ?? 0) < (state.triggerTokens ?? 0)
+      return state.lastFill !== undefined
+        && state.triggerTokens !== undefined
+        && state.lastFill < state.triggerTokens
         ? completed(state, input.context)
         : retryOrHold(state, input.context);
   }

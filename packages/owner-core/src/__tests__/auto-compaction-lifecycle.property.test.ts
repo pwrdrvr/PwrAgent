@@ -4,6 +4,7 @@ import {
   AUTO_COMPACTION_MAX_REFUSALS,
   INITIAL_AUTO_COMPACTION_STATE,
   evaluateIdleCompactionWindow,
+  evaluatePreSleepWarmWindow,
   stepAutoCompaction,
   type AutoCompactionCommand,
   type AutoCompactionContext,
@@ -1233,18 +1234,30 @@ describe("pre-sleep compaction on wait registration", () => {
     ));
   });
 
-  it("compacts immediately when wait-registered arrives on an already-idle thread above preSleepTriggerTokens", () => {
+  it("compacts immediately when wait-registered arrives on an already-idle thread inside the warm cache window", () => {
+    const MINUTE = 60_000;
+    const runningCtx: AutoCompactionContext = { turnRunning: true, turnId: "t1", canSteer: false, canStart: "yes" };
     const idleCtx: AutoCompactionContext = { turnRunning: false, canSteer: false, canStart: "yes" };
-    let step = stepAutoCompaction(INITIAL_AUTO_COMPACTION_STATE, {
+    let step = stepAutoCompaction(INITIAL_AUTO_COMPACTION_STATE, { kind: "turn-started", turnId: "t1" });
+    step = stepAutoCompaction(step.state, {
       kind: "fill",
       usedTokens: 200_000,
       threshold,
+      context: runningCtx,
+    });
+    step = stepAutoCompaction(step.state, {
+      kind: "turn-ended",
+      turnId: "t1",
+      outcome: "completed",
+      now: 10_000,
       context: idleCtx,
     });
     expect(step.command).toBeUndefined();
     step = stepAutoCompaction(step.state, {
       kind: "wait-registered",
       preSleepTriggerTokens: preSleepTrigger,
+      now: 10_000 + 30_000,
+      warmCacheWindowMs: 5 * MINUTE,
       context: idleCtx,
     });
     expect(step.command).toEqual({
@@ -1254,5 +1267,505 @@ describe("pre-sleep compaction on wait registration", () => {
       reason: "pre-sleep",
     });
     expect(step.state.phase).toBe("starting");
+  });
+
+  it("never fires a second compaction from stale pre-compaction fill after a deferred-fill proactive compaction completes", () => {
+    const MINUTE = 60_000;
+    const agyRunning: AutoCompactionContext = {
+      turnRunning: true,
+      turnId: "t1",
+      canSteer: true,
+      canStart: "yes",
+      reportsFillOnNextTurn: true,
+    };
+    const agyIdle: AutoCompactionContext = {
+      turnRunning: false,
+      canSteer: true,
+      canStart: "yes",
+      reportsFillOnNextTurn: true,
+    };
+    const geminiIdlePolicy: IdleCompactionPolicy = {
+      cacheTtlMs: 5 * MINUTE,
+      leadMs: 2 * MINUTE,
+      minTokens: 150_000,
+    };
+
+    // Normal turn ends at 154,176 tokens.
+    let step = stepAutoCompaction(INITIAL_AUTO_COMPACTION_STATE, { kind: "turn-started", turnId: "t1" });
+    step = stepAutoCompaction(step.state, { kind: "fill", usedTokens: 154_176, threshold, context: agyRunning });
+    step = stepAutoCompaction(step.state, {
+      kind: "turn-ended",
+      turnId: "t1",
+      outcome: "completed",
+      now: 0,
+      context: agyIdle,
+    });
+
+    // Compaction #1 fires via idle-cache-expiry and completes cleanly on a deferred-fill provider.
+    step = stepAutoCompaction(step.state, {
+      kind: "idle-tick",
+      now: 3 * MINUTE + 15_000,
+      policy: geminiIdlePolicy,
+      context: agyIdle,
+    });
+    expect(step.command).toMatchObject({ kind: "start-compact", reason: "idle-cache-expiry", usedTokens: 154_176 });
+    step = stepAutoCompaction(step.state, { kind: "turn-started", turnId: "c1" });
+    step = stepAutoCompaction(step.state, {
+      kind: "dispatch-accepted",
+      turnId: "c1",
+      context: { ...agyRunning, turnId: "c1" },
+    });
+    step = stepAutoCompaction(step.state, {
+      kind: "turn-ended",
+      turnId: "c1",
+      outcome: "completed",
+      now: 3 * MINUTE + 44_000,
+      context: agyIdle,
+    });
+    expect(step.state.phase).toBe("armed");
+    expect(step.state.lastFill).toBeUndefined();
+    expect(step.state.lastActivityAt).toBeUndefined();
+
+    // Idle wait-registered right after (or 43 minutes later) must NOT fire a second compaction.
+    const idleWait = stepAutoCompaction(step.state, {
+      kind: "wait-registered",
+      preSleepTriggerTokens: preSleepTrigger,
+      now: 46 * MINUTE + 37_000,
+      warmCacheWindowMs: 5 * MINUTE,
+      context: agyIdle,
+    });
+    expect(idleWait.command).toBeUndefined();
+    expect(idleWait.state.phase).toBe("armed");
+
+    // Even a subsequent running turn that registers a wait and ends before any fresh fill arrives must NOT fire from stale fill.
+    let nextTurn = stepAutoCompaction(step.state, { kind: "turn-started", turnId: "t2" });
+    nextTurn = stepAutoCompaction(nextTurn.state, {
+      kind: "wait-registered",
+      preSleepTriggerTokens: preSleepTrigger,
+      now: 46 * MINUTE + 38_000,
+      warmCacheWindowMs: 5 * MINUTE,
+      context: { ...agyRunning, turnId: "t2" },
+    });
+    nextTurn = stepAutoCompaction(nextTurn.state, {
+      kind: "turn-ended",
+      turnId: "t2",
+      outcome: "completed",
+      now: 46 * MINUTE + 40_000,
+      context: agyIdle,
+    });
+    expect(nextTurn.command).toBeUndefined();
+    expect(nextTurn.state.phase).toBe("armed");
+  });
+
+  it("never fires a second compaction from stale fill after compaction-observed without a fresh fill", () => {
+    const runningCtx: AutoCompactionContext = { turnRunning: true, turnId: "t1", canSteer: false, canStart: "yes" };
+    const idleCtx: AutoCompactionContext = { turnRunning: false, canSteer: false, canStart: "yes" };
+    let step = stepAutoCompaction(INITIAL_AUTO_COMPACTION_STATE, { kind: "turn-started", turnId: "t1" });
+    step = stepAutoCompaction(step.state, { kind: "fill", usedTokens: 195_000, threshold, context: runningCtx });
+    step = stepAutoCompaction(step.state, { kind: "compaction-observed", context: runningCtx });
+    expect(step.state.lastFill).toBeUndefined();
+
+    // Wait registered in the same turn without any fresh fill after compaction must not compact again at turn end.
+    step = stepAutoCompaction(step.state, {
+      kind: "wait-registered",
+      preSleepTriggerTokens: preSleepTrigger,
+      context: runningCtx,
+    });
+    step = stepAutoCompaction(step.state, {
+      kind: "turn-ended",
+      turnId: "t1",
+      outcome: "completed",
+      now: 10_000,
+      context: idleCtx,
+    });
+    expect(step.command).toBeUndefined();
+    expect(step.state.phase).toBe("armed");
+  });
+
+  it("never fires idle pre-sleep compaction when lastActivityAt is absent or past the warm cache window", () => {
+    const MINUTE = 60_000;
+    const runningCtx: AutoCompactionContext = { turnRunning: true, turnId: "t1", canSteer: false, canStart: "yes" };
+    const idleCtx: AutoCompactionContext = { turnRunning: false, canSteer: false, canStart: "yes" };
+
+    // Case 1: lastActivityAt is absent (e.g. hydrated fill with no completed turn).
+    let step = stepAutoCompaction(INITIAL_AUTO_COMPACTION_STATE, {
+      kind: "fill",
+      usedTokens: 200_000,
+      threshold,
+      context: idleCtx,
+    });
+    step = stepAutoCompaction(step.state, {
+      kind: "wait-registered",
+      preSleepTriggerTokens: preSleepTrigger,
+      now: 10_000,
+      warmCacheWindowMs: 5 * MINUTE,
+      context: idleCtx,
+    });
+    expect(step.command).toBeUndefined();
+    expect(step.state.phase).toBe("armed");
+
+    // Case 2: lastActivityAt is present, but cache window expired (cold cache).
+    step = stepAutoCompaction(INITIAL_AUTO_COMPACTION_STATE, { kind: "turn-started", turnId: "t1" });
+    step = stepAutoCompaction(step.state, { kind: "fill", usedTokens: 200_000, threshold, context: runningCtx });
+    step = stepAutoCompaction(step.state, {
+      kind: "turn-ended",
+      turnId: "t1",
+      outcome: "completed",
+      now: 10_000,
+      context: idleCtx,
+    });
+    step = stepAutoCompaction(step.state, {
+      kind: "wait-registered",
+      preSleepTriggerTokens: preSleepTrigger,
+      now: 10_000 + 5 * MINUTE,
+      warmCacheWindowMs: 5 * MINUTE,
+      context: idleCtx,
+    });
+    expect(step.command).toBeUndefined();
+    expect(step.state.phase).toBe("armed");
+    expect(step.state.lastActivityAt).toBeUndefined();
+  });
+
+  it("partitions idle pre-sleep wall-clock time strictly into clock-skew, warm [0, ttl), expired [ttl, +inf), and no-activity", () => {
+    const MINUTE = 60_000;
+    fc.assert(fc.property(
+      fc.integer({ min: 0, max: 100_000 }),
+      fc.integer({ min: 1_000, max: 120 * MINUTE }),
+      fc.integer({ min: -5 * MINUTE, max: 150 * MINUTE }),
+      (lastActivityAt, warmCacheWindowMs, offsetMs) => {
+        const now = lastActivityAt + offsetMs;
+        const result = evaluatePreSleepWarmWindow({ lastActivityAt, now, warmCacheWindowMs });
+        if (offsetMs < 0) {
+          expect(result).toEqual({ kind: "clock-skew" });
+        } else if (offsetMs >= warmCacheWindowMs) {
+          expect(result).toEqual({ kind: "expired", expiresAt: lastActivityAt + warmCacheWindowMs });
+        } else {
+          expect(result).toEqual({
+            kind: "warm",
+            expiresAt: lastActivityAt + warmCacheWindowMs,
+            remainingWarmMs: warmCacheWindowMs - offsetMs,
+          });
+        }
+      },
+    ));
+    expect(evaluatePreSleepWarmWindow({ lastActivityAt: undefined, now: 1_000, warmCacheWindowMs: 5 * MINUTE }))
+      .toEqual({ kind: "no-activity" });
+    expect(evaluatePreSleepWarmWindow({ lastActivityAt: 1_000, now: undefined, warmCacheWindowMs: 5 * MINUTE }))
+      .toEqual({ kind: "no-activity" });
+    expect(evaluatePreSleepWarmWindow({ lastActivityAt: 1_000, now: 2_000, warmCacheWindowMs: 0 }))
+      .toEqual({ kind: "no-activity" });
+  });
+
+  // Shrunk MBT counterexample (seed 1121636016): a duplicate compaction-observed during our own
+  // running compaction turn must preserve compaction-turn suppression against out-of-band wait-registered.
+  it("keeps our own compaction turn suppressed against wait-registered even after a duplicate compaction-observed", () => {
+    const idleCtx: AutoCompactionContext = { turnRunning: false, canSteer: false, canStart: "yes" };
+    const compactRunningCtx: AutoCompactionContext = { turnRunning: true, turnId: "c-1", canSteer: false, canStart: "yes" };
+    let step = stepAutoCompaction(INITIAL_AUTO_COMPACTION_STATE, {
+      kind: "fill", usedTokens: 415_000, threshold, context: idleCtx,
+    });
+    expect(step.command?.kind).toBe("start-compact");
+    step = stepAutoCompaction(step.state, { kind: "fill", usedTokens: 20_000, threshold, context: idleCtx });
+    step = stepAutoCompaction(step.state, { kind: "turn-started", turnId: "c-1" });
+    step = stepAutoCompaction(step.state, { kind: "dispatch-accepted", turnId: "c-1", context: compactRunningCtx });
+    expect(step.state.phase).toBe("armed");
+    step = stepAutoCompaction(step.state, { kind: "compaction-observed", context: compactRunningCtx });
+    step = stepAutoCompaction(step.state, {
+      kind: "wait-registered",
+      preSleepTriggerTokens: preSleepTrigger,
+      now: 10_000,
+      warmCacheWindowMs: 5 * 60_000,
+      context: compactRunningCtx,
+    });
+    expect(step.state.preSleepPending).toBeUndefined();
+    step = stepAutoCompaction(step.state, {
+      kind: "turn-ended", turnId: "c-1", outcome: "completed", now: 10_000, context: idleCtx,
+    });
+    expect(step.command).toBeUndefined();
+    expect(step.state.lastActivityAt).toBeUndefined();
+  });
+
+  // Shrunk MBT counterexample (seed -402438562): a high fill emitted during our own already-settled
+  // compaction turn must neither dispatch a second compaction into it nor clear its turn-end suppression.
+  it("does not dispatch into or clear turn-end suppression on our own running compaction turn after a high fill", () => {
+    const idleCtx: AutoCompactionContext = { turnRunning: false, canSteer: false, canStart: "yes" };
+    const compactRunningCtx: AutoCompactionContext = { turnRunning: true, turnId: "c-1", canSteer: false, canStart: "yes" };
+    let step = stepAutoCompaction(INITIAL_AUTO_COMPACTION_STATE, {
+      kind: "fill", usedTokens: 415_000, threshold, context: idleCtx,
+    });
+    step = stepAutoCompaction(step.state, { kind: "fill", usedTokens: 20_000, threshold, context: idleCtx });
+    step = stepAutoCompaction(step.state, { kind: "turn-started", turnId: "c-1" });
+    step = stepAutoCompaction(step.state, { kind: "dispatch-accepted", turnId: "c-1", context: compactRunningCtx });
+    step = stepAutoCompaction(step.state, { kind: "fill", usedTokens: 415_000, threshold, context: compactRunningCtx });
+    expect(step.command).toBeUndefined();
+    expect(step.state.phase).toBe("armed");
+    step = stepAutoCompaction(step.state, { kind: "fill", usedTokens: 20_000, threshold, context: compactRunningCtx });
+    step = stepAutoCompaction(step.state, {
+      kind: "turn-ended", turnId: "c-1", outcome: "completed", now: 10_000, context: idleCtx,
+    });
+    expect(step.command).toBeUndefined();
+    expect(step.state.lastActivityAt).toBeUndefined();
+  });
+
+  type UnifiedOp =
+    | { kind: "fill"; used: number }
+    | { kind: "start-turn" }
+    | { kind: "end-turn"; outcome: "completed" | "failed" | "cancelled" }
+    | { kind: "advance-clock"; ms: number }
+    | { kind: "idle-tick" }
+    | { kind: "wait-registered" }
+    | { kind: "provider-compaction" }
+    | { kind: "accept" }
+    | { kind: "refuse" }
+    | { kind: "defer" }
+    | { kind: "settle-timeout" }
+    | { kind: "reset" }
+    | { kind: "set-start"; canStart: AutoCompactionContext["canStart"] };
+
+  const unifiedOpArb: fc.Arbitrary<UnifiedOp> = fc.oneof(
+    { weight: 5, arbitrary: fc.constantFrom(20_000, 100_000, 150_000, 180_000, 360_000, 415_000).map((used) => ({ kind: "fill" as const, used })) },
+    { weight: 4, arbitrary: fc.constant({ kind: "start-turn" as const }) },
+    {
+      weight: 4,
+      arbitrary: fc.constantFrom<"completed" | "failed" | "cancelled">("completed", "completed", "failed", "cancelled")
+        .map((outcome) => ({ kind: "end-turn" as const, outcome })),
+    },
+    { weight: 4, arbitrary: fc.constantFrom(-30_000, 10_000, 180_000, 120_000, 300_000, 2_600_000).map((ms) => ({ kind: "advance-clock" as const, ms })) },
+    { weight: 3, arbitrary: fc.constant({ kind: "idle-tick" as const }) },
+    { weight: 5, arbitrary: fc.constant({ kind: "wait-registered" as const }) },
+    { weight: 3, arbitrary: fc.constant({ kind: "provider-compaction" as const }) },
+    { weight: 5, arbitrary: fc.constant({ kind: "accept" as const }) },
+    { weight: 2, arbitrary: fc.constant({ kind: "refuse" as const }) },
+    { weight: 2, arbitrary: fc.constant({ kind: "defer" as const }) },
+    { weight: 2, arbitrary: fc.constant({ kind: "settle-timeout" as const }) },
+    { weight: 1, arbitrary: fc.constant({ kind: "reset" as const }) },
+    {
+      weight: 1,
+      arbitrary: fc.constantFrom<AutoCompactionContext["canStart"]>("yes", "blocked", "unsupported")
+        .map((canStart) => ({ kind: "set-start" as const, canStart })),
+    },
+  );
+
+  it("enforces stale-fill, warm-window, single-request, and no-stuck-phase invariants across unified multi-turn sequences", () => {
+    const MINUTE = 60_000;
+    const warmWindowMs = 5 * MINUTE;
+    const policy: IdleCompactionPolicy = {
+      cacheTtlMs: warmWindowMs,
+      leadMs: 2 * MINUTE,
+      minTokens: 150_000,
+    };
+    const runs = Number(process.env.MBT_RUNS ?? 100);
+    fc.assert(fc.property(
+      fc.boolean(),
+      fc.boolean(),
+      fc.constantFrom<"steer" | "wait">("steer", "wait"),
+      fc.array(unifiedOpArb, { minLength: 15, maxLength: 60, size: "max" }),
+      (reportsFillOnNextTurn, canSteer, duringTurn, ops) => {
+        let state = INITIAL_AUTO_COMPACTION_STATE;
+        let now = 1_000_000;
+        let turnRunning = false;
+        let turnId: string | undefined;
+        let nextTurn = 1;
+        let canStart: AutoCompactionContext["canStart"] = "yes";
+        let open: (AutoCompactionCommand & { kind: "steer-compact" | "start-compact" }) | undefined;
+        let awaitingFreshFill = false;
+
+        const ctx = (): AutoCompactionContext => ({
+          turnRunning,
+          ...(turnId ? { turnId } : {}),
+          canSteer,
+          canStart,
+          ...(reportsFillOnNextTurn ? { reportsFillOnNextTurn: true } : {}),
+        });
+
+        const feed = (input: AutoCompactionInput) => {
+          const before = state;
+          if (input.kind === "fill") {
+            awaitingFreshFill = false;
+          }
+          const step = stepAutoCompaction(state, input);
+          state = step.state;
+
+          if (step.command?.kind === "steer-compact" || step.command?.kind === "start-compact") {
+            expect(open, "never two open compaction requests at once").toBeUndefined();
+            expect(awaitingFreshFill, `compaction fired without fresh fill after prior compaction (input=${input.kind})`).toBe(false);
+            open = step.command;
+          }
+
+          if (input.kind === "wait-registered" && step.command?.kind === "start-compact") {
+            expect(turnRunning).toBe(false);
+            expect(step.command.reason).toBe("pre-sleep");
+            expect(before.lastActivityAt).toBeDefined();
+            expect(now).toBeGreaterThanOrEqual(before.lastActivityAt!);
+            expect(now - before.lastActivityAt!).toBeLessThan(warmWindowMs);
+            expect(before.lastFill ?? 0).toBeGreaterThanOrEqual(preSleepTrigger);
+            expect(canStart).toBe("yes");
+          }
+
+          if (input.kind === "idle-tick" && step.command?.kind === "start-compact") {
+            expect(turnRunning).toBe(false);
+            expect(step.command.reason).toBe("idle-cache-expiry");
+            expect(before.lastActivityAt).toBeDefined();
+            const elapsed = now - before.lastActivityAt!;
+            expect(elapsed).toBeGreaterThanOrEqual(policy.cacheTtlMs - policy.leadMs);
+            expect(elapsed).toBeLessThan(policy.cacheTtlMs);
+            expect(before.lastFill ?? 0).toBeGreaterThanOrEqual(policy.minTokens);
+            expect(canStart).toBe("yes");
+          }
+
+          // Track when a compaction completed without a fresh post-compaction fill.
+          if (input.kind === "compaction-observed") {
+            awaitingFreshFill = true;
+          } else if (
+            input.kind === "turn-ended"
+            && input.outcome === "completed"
+            && before.phase === "compacting"
+            && reportsFillOnNextTurn
+            && (input.turnId === undefined || before.turnId === undefined || input.turnId === before.turnId)
+          ) {
+            awaitingFreshFill = true;
+          } else if (
+            input.kind === "settle-timeout"
+            && before.phase === "compacting"
+            && before.turnEnded
+            && (before.reason === "idle-cache-expiry" || before.reason === "pre-sleep")
+          ) {
+            awaitingFreshFill = true;
+          } else if (input.kind === "reset") {
+            awaitingFreshFill = false;
+            open = undefined;
+          }
+
+          return step;
+        };
+
+        for (const op of ops) {
+          switch (op.kind) {
+            case "fill":
+              feed({
+                kind: "fill",
+                usedTokens: op.used,
+                threshold: { ...threshold, duringTurn, preSleepTriggerTokens: preSleepTrigger },
+                context: ctx(),
+              });
+              break;
+            case "start-turn":
+              if (!turnRunning && !open) {
+                turnRunning = true;
+                turnId = `u-${nextTurn++}`;
+                feed({ kind: "turn-started", turnId });
+              }
+              break;
+            case "end-turn":
+              if (turnRunning) {
+                const ended = turnId;
+                const wasCompactionTurn = ended?.startsWith("c-") === true;
+                turnRunning = false;
+                turnId = undefined;
+                feed({
+                  kind: "turn-ended",
+                  ...(ended ? { turnId: ended } : {}),
+                  outcome: op.outcome,
+                  now,
+                  context: ctx(),
+                });
+                if (wasCompactionTurn) {
+                  expect(state.lastActivityAt, "compaction turn end must never arm lastActivityAt").toBeUndefined();
+                }
+              }
+              break;
+            case "advance-clock":
+              now = Math.max(0, now + op.ms);
+              break;
+            case "idle-tick":
+              feed({ kind: "idle-tick", now, policy, context: ctx() });
+              break;
+            case "wait-registered":
+              feed({
+                kind: "wait-registered",
+                preSleepTriggerTokens: preSleepTrigger,
+                now,
+                warmCacheWindowMs: warmWindowMs,
+                context: ctx(),
+              });
+              break;
+            case "provider-compaction":
+              feed({ kind: "compaction-observed", context: ctx() });
+              break;
+            case "accept": {
+              if (!open) break;
+              const req = open;
+              open = undefined;
+              if (req.kind === "start-compact") {
+                if (turnRunning) {
+                  feed({ kind: "dispatch-refused", context: ctx() });
+                } else {
+                  turnRunning = true;
+                  turnId = `c-${nextTurn++}`;
+                  feed({ kind: "turn-started", turnId });
+                  feed({ kind: "dispatch-accepted", turnId, context: ctx() });
+                }
+              } else if (turnRunning && turnId === req.turnId) {
+                feed({ kind: "dispatch-accepted", context: ctx() });
+              } else {
+                feed({ kind: "dispatch-refused", context: ctx() });
+              }
+              break;
+            }
+            case "refuse":
+              if (!open) break;
+              open = undefined;
+              feed({ kind: "dispatch-refused", context: ctx() });
+              break;
+            case "defer":
+              if (!open) break;
+              open = undefined;
+              feed({ kind: "dispatch-deferred" });
+              break;
+            case "settle-timeout":
+              feed({ kind: "settle-timeout", context: ctx() });
+              break;
+            case "reset":
+              // Models app restart / state reset when idle (no in-flight turn or request).
+              if (turnRunning || open) break;
+              feed({ kind: "reset" });
+              break;
+            case "set-start":
+              canStart = op.canStart;
+              break;
+          }
+        }
+
+        // Liveness check: draining any open requests (up to max refusals), running turn,
+        // settle timeout, and a fresh low-fill turn must ALWAYS return the thread cleanly to `armed`.
+        const drainOpen = () => {
+          for (let attempt = 0; attempt < AUTO_COMPACTION_MAX_REFUSALS + 1 && open; attempt += 1) {
+            open = undefined;
+            feed({ kind: "dispatch-refused", context: ctx() });
+          }
+          expect(open, "open requests must drain within max refusals").toBeUndefined();
+        };
+        drainOpen();
+        if (turnRunning) {
+          const ended = turnId;
+          turnRunning = false;
+          turnId = undefined;
+          feed({ kind: "turn-ended", ...(ended ? { turnId: ended } : {}), outcome: "completed", now, context: ctx() });
+        }
+        drainOpen();
+        feed({ kind: "settle-timeout", context: ctx() });
+        drainOpen();
+        turnRunning = true;
+        turnId = `u-${nextTurn++}`;
+        feed({ kind: "turn-started", turnId });
+        feed({
+          kind: "fill",
+          usedTokens: 20_000,
+          threshold: { ...threshold, duringTurn, preSleepTriggerTokens: preSleepTrigger },
+          context: ctx(),
+        });
+        expect(state.phase, "thread must never get stuck in a non-armed phase after draining + low fill").toBe("armed");
+      },
+    ), { numRuns: runs });
   });
 });

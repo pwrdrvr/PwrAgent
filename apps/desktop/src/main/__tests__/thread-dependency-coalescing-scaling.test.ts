@@ -195,4 +195,173 @@ describe("dependency coalescing and pre-sleep auto-compaction scaling bounds", (
     expect(r100).toEqual({ supportCalls: 0, modelCalls: 0 });
     expect(r200).toEqual({ supportCalls: 0, modelCalls: 0 });
   });
+
+  it("keeps idle notePendingWait support/model/tier I/O at zero for cold or post-compaction threads across n, 2n, 4n threads", async () => {
+    const MINUTE = 60_000;
+    async function measureIdleWaitCost(threadCount: number): Promise<{
+      supportCalls: number;
+      modelCalls: number;
+      tierCalls: number;
+      startCalls: number;
+      activeTimers: number;
+    }> {
+      let now = 10_000;
+      let listener: ((event: AgentEvent) => void | Promise<void>) | undefined;
+      let supportCalls = 0;
+      let modelCalls = 0;
+      let tierCalls = 0;
+      let startCalls = 0;
+      const timers = new Map<number, () => void>();
+      let nextTimerId = 1;
+      const monitor = new ThreadAutoCompactionMonitor({
+        onEvent: (cb) => {
+          listener = cb;
+          return () => { listener = undefined; };
+        },
+        // Return a fresh array clone on every call to ensure resolveRules avoids O(N) churn.
+        resolveSavedRules: () => [],
+        resolveThreadModel: async () => {
+          modelCalls += 1;
+          return "gemini-4-neon-high";
+        },
+        resolvePromptCacheTier: async () => {
+          tierCalls += 1;
+          return "api" as const;
+        },
+        activeTurnId: () => undefined,
+        support: () => {
+          supportCalls += 1;
+          return { canSteer: false, canStart: "yes", reportsFillOnNextTurn: true };
+        },
+        steerCompact: async () => "steered",
+        startCompact: async () => {
+          startCalls += 1;
+          return { status: "started", turnId: `c-${startCalls}` };
+        },
+        startContinuation: async () => undefined,
+        publish: async () => undefined,
+        log: { info: () => undefined, warn: () => undefined },
+        now: () => now,
+        setTimer: (callback) => {
+          const id = nextTimerId++;
+          timers.set(id, callback);
+          return id;
+        },
+        clearTimer: (timer) => {
+          timers.delete(timer as number);
+        },
+      });
+      monitor.start();
+
+      // Seed `threadCount` threads with a completed turn above pre-sleep threshold.
+      for (let i = 0; i < threadCount; i += 1) {
+        await listener?.({
+          backend: "acp:antigravity",
+          notification: {
+            method: "thread/contextWindow/updated",
+            params: { threadId: `t-${i}`, usedTokens: 180_000, modelContextWindow: 1_048_576 },
+          },
+        } as AgentEvent);
+        await listener?.({
+          backend: "acp:antigravity",
+          notification: {
+            method: "turn/completed",
+            params: { threadId: `t-${i}`, turnId: `u-${i}`, turn: { id: `u-${i}`, status: "completed", output: [] } },
+          },
+        } as AgentEvent);
+      }
+      await monitor.idle();
+      // Strictly at most one idle timer per thread while warm.
+      expect(timers.size).toBe(threadCount);
+
+      // Jump 43 minutes into cold cache (without firing timers, e.g. laptop sleep).
+      now += 43 * MINUTE;
+      supportCalls = 0;
+      modelCalls = 0;
+      tierCalls = 0;
+      startCalls = 0;
+      for (let i = 0; i < threadCount; i += 1) {
+        monitor.notePendingWait({ backend: "acp:antigravity", threadId: `t-${i}` });
+      }
+      await monitor.idle();
+      // Second wave on the same threads must bail out immediately with zero lookups too.
+      for (let i = 0; i < threadCount; i += 1) {
+        monitor.notePendingWait({ backend: "acp:antigravity", threadId: `t-${i}` });
+      }
+      await monitor.idle();
+      const activeTimers = timers.size;
+      monitor.dispose();
+      expect(timers.size).toBe(0);
+      return { supportCalls, modelCalls, tierCalls, startCalls, activeTimers };
+    }
+
+    const r50 = await measureIdleWaitCost(50);
+    const r100 = await measureIdleWaitCost(100);
+    const r200 = await measureIdleWaitCost(200);
+
+    // Zero support probes, zero compactions, zero leaked timers after cold expiry across n, 2n, 4n!
+    expect(r50).toEqual({ supportCalls: 0, modelCalls: 0, tierCalls: 0, startCalls: 0, activeTimers: 0 });
+    expect(r100).toEqual({ supportCalls: 0, modelCalls: 0, tierCalls: 0, startCalls: 0, activeTimers: 0 });
+    expect(r200).toEqual({ supportCalls: 0, modelCalls: 0, tierCalls: 0, startCalls: 0, activeTimers: 0 });
+  });
+
+  it("keeps repeated notePendingWait calls during a single running turn O(1) in model/support/publish work", async () => {
+    async function measureRepeatedWaits(waitCount: number): Promise<{
+      modelCalls: number;
+      supportCalls: number;
+      publishCalls: number;
+    }> {
+      let listener: ((event: AgentEvent) => void | Promise<void>) | undefined;
+      let modelCalls = 0;
+      let supportCalls = 0;
+      let publishCalls = 0;
+      const monitor = new ThreadAutoCompactionMonitor({
+        onEvent: (cb) => {
+          listener = cb;
+          return () => { listener = undefined; };
+        },
+        resolveSavedRules: () => [],
+        resolveThreadModel: async () => {
+          modelCalls += 1;
+          return "gemini-4-neon-high";
+        },
+        activeTurnId: () => "turn-1",
+        support: () => {
+          supportCalls += 1;
+          return { canSteer: true, canStart: "yes", reportsFillOnNextTurn: true };
+        },
+        steerCompact: async () => "steered",
+        startCompact: async () => ({ status: "started", turnId: "c-1" }),
+        startContinuation: async () => undefined,
+        publish: async () => { publishCalls += 1; },
+        log: { info: () => undefined, warn: () => undefined },
+      });
+      monitor.start();
+      await listener?.({
+        backend: "acp:antigravity",
+        notification: {
+          method: "thread/contextWindow/updated",
+          params: { threadId: "coord", usedTokens: 180_000, modelContextWindow: 1_048_576 },
+        },
+      } as AgentEvent);
+      await monitor.idle();
+
+      modelCalls = 0;
+      supportCalls = 0;
+      publishCalls = 0;
+      for (let i = 0; i < waitCount; i += 1) {
+        monitor.notePendingWait({ backend: "acp:antigravity", threadId: "coord" });
+      }
+      await monitor.idle();
+      monitor.dispose();
+      return { modelCalls, supportCalls, publishCalls };
+    }
+
+    const r50 = await measureRepeatedWaits(50);
+    const r100 = await measureRepeatedWaits(100);
+    const r200 = await measureRepeatedWaits(200);
+    expect(r50).toEqual({ modelCalls: 0, supportCalls: 0, publishCalls: 0 });
+    expect(r100).toEqual({ modelCalls: 0, supportCalls: 0, publishCalls: 0 });
+    expect(r200).toEqual({ modelCalls: 0, supportCalls: 0, publishCalls: 0 });
+  });
 });
