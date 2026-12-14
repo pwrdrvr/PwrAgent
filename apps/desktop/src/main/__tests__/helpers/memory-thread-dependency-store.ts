@@ -1,6 +1,7 @@
-import type {
-  CompactionRecoveryProtection,
-  ThreadDependency,
+import {
+  threadDependencyOperatorHeldIndexes,
+  type CompactionRecoveryProtection,
+  type ThreadDependency,
 } from "@pwragent/shared/contracts/thread-dependencies";
 import type { ThreadDependencyStorage } from "../../storage/desktop-runtime-storage";
 
@@ -22,6 +23,16 @@ export class MemoryThreadDependencyStore implements ThreadDependencyStorage {
     const seen = new Map<string, { backend: string; threadId: string }>();
     for (const item of this.active()) {
       if (item.status === "dispatching" && item.error) seen.set(JSON.stringify([item.backend, item.threadId]), { backend: item.backend, threadId: item.threadId });
+    }
+    return [...seen.values()];
+  }
+
+  operatorBlockedConsumers(): Array<{ backend: string; threadId: string }> {
+    const seen = new Map<string, { backend: string; threadId: string }>();
+    for (const item of this.active()) {
+      if (threadDependencyOperatorHeldIndexes(item).length) {
+        seen.set(JSON.stringify([item.backend, item.threadId]), { backend: item.backend, threadId: item.threadId });
+      }
     }
     return [...seen.values()];
   }

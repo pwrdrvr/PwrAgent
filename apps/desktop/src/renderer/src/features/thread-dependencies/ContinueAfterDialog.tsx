@@ -35,6 +35,7 @@ import { ThreadSearchPicker } from "../thread-search/ThreadSearchPicker";
 import {
   ACTIVE_DEPENDENCY_STATUSES,
   conditionName,
+  describeMarkedDoneHold,
   describeMarkedDonePrerequisite,
   evidenceFor,
   groupDeliveryReviews,
@@ -952,6 +953,8 @@ function DependencyCard(props: {
           // working, so a stalled wait reads differently from a busy one.
           const reason = describeMarkedDonePrerequisite(evidence)
             ?? (evidence && (state !== "satisfied" || condition.when === "marked_done" || condition.ciRun || condition.when === "merge_build" || condition.when === "pr_terminal") ? evidence.reason : undefined);
+          // The prerequisite's own word on why it is not done yet.
+          const hold = describeMarkedDoneHold(evidence);
           // A waiting CI run carries its owner's latest check, in memory.
           const run = state === "waiting" ? evidence?.ciRun : undefined;
           const build = state === "waiting" ? evidence?.mergeBuild : undefined;
@@ -1017,6 +1020,11 @@ function DependencyCard(props: {
               {reason ? (
                 <span className="thread-dependencies__reason">
                   {reason}{evidence?.headSha ? ` · ${evidence.headSha.slice(0, 8)}` : ""}
+                </span>
+              ) : null}
+              {hold ? (
+                <span className={`thread-dependencies__reason thread-dependencies__hold${hold.blockedOnOperator ? " thread-dependencies__hold--operator" : ""}`}>
+                  <span className="thread-dependencies__hold-lead">{`${hold.lead}:`}</span> {hold.note}
                 </span>
               ) : null}
               {run ? <span className="thread-dependencies__reason">{summarizeThreadDependencyCiRun(run)}</span> : null}

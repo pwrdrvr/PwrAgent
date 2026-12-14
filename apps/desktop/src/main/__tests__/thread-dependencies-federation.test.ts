@@ -2,10 +2,14 @@ import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
 import type { FederationCapability, FederationRemoteTarget } from "@pwragent/shared/contracts/federation";
 import {
-  THREAD_DEPENDENCIES_FEDERATION_CAPABILITY, THREAD_DEPENDENCY_NOTICES_FEDERATION_CAPABILITY, type ThreadDependency,
+  THREAD_DEPENDENCIES_FEDERATION_CAPABILITY, THREAD_DEPENDENCY_HOLDS_FEDERATION_CAPABILITY, THREAD_DEPENDENCY_NOTICES_FEDERATION_CAPABILITY,
+  type ThreadDependency,
 } from "@pwragent/shared/contracts/thread-dependencies";
+import { ThreadDependencyCoordinator } from "../app-server/thread-dependency-coordinator";
+import { MemoryThreadDependencyStore } from "./helpers/memory-thread-dependency-store";
 import {
-  PEER_ACTIVE_TIMEOUT_MS, THREAD_DEPENDENCIES_UNSUPPORTED_MESSAGE, appendPeerDependents, collectPeerActiveDependencies,
+  PEER_ACTIVE_TIMEOUT_MS, THREAD_DEPENDENCIES_UNSUPPORTED_MESSAGE, THREAD_DEPENDENCY_HOLDS_UNSUPPORTED_MESSAGE,
+  appendPeerDependents, collectPeerActiveDependencies,
   manageRemoteThreadDependencies, markPeerWaitsOnSettledThreadsDone, qualifyPeerDependentOwners, readFederationThreadDependenciesRequest,
   readFederationThreadDependencyProvenance, THREAD_DEPENDENCY_PROVENANCE_UNSUPPORTED_MESSAGE,
   collectUntoldPeerNoticeWaits, recordPeerNotices, untoldPeerNoticeWaits,
@@ -111,6 +115,61 @@ describe("Continue After across machines", () => {
       federationTarget: lab, injected: true,
     })).toEqual({ action: "mark_done", backend: "codex", threadId: "waiting", dependencyId: "d", note: "done" });
     expect(readFederationThreadDependenciesRequest({ action: "drop_table" })).toBeUndefined();
+  });
+
+  // A peer's prerequisite thread holds the owner's wait the way it marks it
+  // done: through its own machine, which forwards to the wait's owner.
+  it("round-trips a hold from a peer's prerequisite thread to the wait's owner", async () => {
+    const store = new MemoryThreadDependencyStore();
+    const owner = new ThreadDependencyCoordinator({
+      store, now: () => 5_000,
+      readThread: async () => ({ turns: [], prs: [] }),
+      submit: async () => ({ status: "started", turnId: "continuation" }),
+      changed: async () => {},
+    });
+    const [created] = (await owner.manage({
+      action: "create", backend: "codex", threadId: "waiting", continuation: "Merge once the Windows run is checked.",
+      conditions: [{ backend: "codex", threadId: "prereq", when: "marked_done", target: { scope: "remote", instanceId: "mac" } }],
+    })).dependencies;
+    // The owner side of the wire: only named fields cross, and the actor is the peer.
+    const ownerAnswers = async (request: unknown) =>
+      await owner.manage(readFederationThreadDependenciesRequest(request) as Parameters<ThreadDependencyCoordinator["manage"]>[0], undefined, "peer:mac");
+    const peers = (capabilities: FederationCapability[]): ThreadDependenciesFederationRuntime => ({
+      connectedPeerTargets: () => [{ target: lab, capabilities }],
+      remoteTargetSupportsCapability: (_target, capability) => capabilities.includes(capability),
+      remoteBackend: () => ({ manageThreadDependencies: ownerAnswers }),
+    });
+    const hold = {
+      action: "hold" as const, backend: "codex" as const, threadId: "waiting", dependencyId: created!.id,
+      note: "Waiting for an operator-started review of c23096db", blockedOn: "operator" as const,
+      federationTarget: lab, brief: true,
+    };
+    // An owner that cannot record a hold is never sent one.
+    await expect(manageRemoteThreadDependencies(hold, lab, "mac", peers(["thread_dependencies_v1", "turn_control"])))
+      .rejects.toThrow(THREAD_DEPENDENCY_HOLDS_UNSUPPORTED_MESSAGE);
+    expect(store.active()[0]!.evidence[0]?.hold).toBeUndefined();
+
+    const response = await manageRemoteThreadDependencies(hold, lab, "mac",
+      peers(["thread_dependencies_v1", THREAD_DEPENDENCY_HOLDS_FEDERATION_CAPABILITY, "turn_control"]));
+    const expected = { note: hold.note, blockedOn: "operator", heldBy: "peer:mac", heldAt: 5_000 };
+    expect(response.dependencies[0]!.evidence[0]!.hold).toEqual(expected);
+    expect(store.active()[0]!.evidence[0]!.hold).toEqual(expected);
+    expect(store.active()[0]!.status).toBe("waiting");
+
+    // Marking done from the same peer ends the hold with the wait.
+    await manageRemoteThreadDependencies({ ...hold, action: "mark_done", note: "Review settled", blockedOn: undefined }, lab, "mac",
+      peers(["thread_dependencies_v1", THREAD_DEPENDENCY_HOLDS_FEDERATION_CAPABILITY, "turn_control"]));
+    const done = [...store.rows.values()][0]!;
+    expect(done.evidence[0]).toMatchObject({ state: "satisfied", markedDoneBy: "peer:mac" });
+    expect(done.evidence[0]!.hold).toBeUndefined();
+  });
+
+  it("forwards a hold's blocker and nothing the viewer added", () => {
+    expect(readFederationThreadDependenciesRequest({
+      action: "hold", backend: "codex", threadId: "waiting", dependencyId: "d", conditionIndex: 1,
+      note: "Waiting on you", blockedOn: "operator", federationTarget: lab, heldBy: "operator",
+    })).toEqual({ action: "hold", backend: "codex", threadId: "waiting", dependencyId: "d", conditionIndex: 1,
+      note: "Waiting on you", blockedOn: "operator" });
   });
 
   it("forwards a merge card's PR, so the owner answers its merge holds", () => {

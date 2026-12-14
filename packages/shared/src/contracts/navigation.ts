@@ -263,6 +263,14 @@ export type NavigationThreadSummary = AppServerThreadSummary & {
    */
   dependencyReview?: true;
   /**
+   * An active Continue After wait on this thread has a `marked_done`
+   * prerequisite whose thread holds it on the operator (`blockedOn:
+   * "operator"`): nothing moves until the operator acts or marks it done.
+   * Set by the owner on navigation rows; absent from owners that predate
+   * it. Like a held message, it makes the thread an Attention member.
+   */
+  dependencyBlocked?: true;
+  /**
    * UI-only sub-thread relationship. The child remains an independent
    * agent thread; this only controls sidebar grouping.
    */
@@ -982,6 +990,9 @@ export const DEFAULT_NAVIGATION_BROWSE_MODE: NavigationBrowseMode = "inbox";
  * - `delivery`: a Continue After delivery needs the operator's review
  *   (`dependencyReview`). Like `held`, such threads are Attention members
  *   even once read. Shown in the card only when non-zero.
+ * - `blocked`: a Continue After prerequisite is held on the operator
+ *   (`dependencyBlocked`). Like `held`, such threads are Attention members
+ *   even once read. Shown in the card only when non-zero.
  * - `waiting`: has an active Continue After registration
  *   (`dependencyWaiting`). Waiting adds no thread to Attention; on Attention
  *   it narrows to members that also wait. Shown in the card only when
@@ -1001,6 +1012,7 @@ export type NavigationAttentionScope =
   | "failed"
   | "held"
   | "delivery"
+  | "blocked"
   | "waiting";
 
 export const NAVIGATION_ATTENTION_SCOPES = [
@@ -1014,6 +1026,7 @@ export const NAVIGATION_ATTENTION_SCOPES = [
   "failed",
   "held",
   "delivery",
+  "blocked",
   "waiting",
 ] as const satisfies readonly NavigationAttentionScope[];
 
@@ -1119,14 +1132,16 @@ export function isNavigationQueuedTurnHeld(
 }
 
 /**
- * The thread waits on the operator outside a turn: a held message, or a
- * Continue After delivery to review. Either makes it an Attention member,
- * even once read and through Snooze, as an approval does.
+ * The thread waits on the operator outside a turn: a held message, a
+ * Continue After delivery to review, or a prerequisite held on the operator.
+ * Any makes it an Attention member, even once read and through Snooze, as
+ * an approval does.
  */
 export function navigationThreadWaitsOnOperator(
-  thread: Pick<NavigationThreadSummary, "queueHeld" | "dependencyReview"> & { queuedTurns?: NavigationThreadSummary["queuedTurns"] },
+  thread: Pick<NavigationThreadSummary, "queueHeld" | "dependencyReview" | "dependencyBlocked">
+    & { queuedTurns?: NavigationThreadSummary["queuedTurns"] },
 ): boolean {
-  return thread.dependencyReview === true || navigationThreadQueueHeld(thread);
+  return thread.dependencyReview === true || thread.dependencyBlocked === true || navigationThreadQueueHeld(thread);
 }
 
 /** The row's own mark, or a full snapshot's queue, says a message is held. */
@@ -1168,7 +1183,7 @@ export function navigationThreadInAttentionScope(
     NavigationThreadSummary,
     "threadStatus" | "hasActiveSubAgent" | "hasBackgroundTasks" | "inbox" | "federation"
     | "snoozedUntil" | "snoozedAt" | "settledAt" | "lastTurnFailedAt" | "turnFailureLog" | "hasOpenQuestion"
-    | "queueHeld" | "dependencyWaiting" | "dependencyReview"
+    | "queueHeld" | "dependencyWaiting" | "dependencyReview" | "dependencyBlocked"
   > & { queuedTurns?: NavigationThreadSummary["queuedTurns"] },
   scope: NavigationAttentionScope,
   options?: {
@@ -1185,6 +1200,7 @@ export function navigationThreadInAttentionScope(
   const hasOpenQuestion = options?.hasOpenQuestion === true || thread.hasOpenQuestion === true;
   const held = navigationThreadQueueHeld(thread);
   const delivery = thread.dependencyReview === true;
+  const blocked = thread.dependencyBlocked === true;
   const waiting = thread.dependencyWaiting === true;
   const snoozed = options?.now !== undefined
     && thread.snoozedUntil !== undefined
@@ -1202,6 +1218,7 @@ export function navigationThreadInAttentionScope(
       || hasOpenQuestion
       || held
       || delivery
+      || blocked
       || failedBreakthrough;
     if (!breaksThrough) return false;
     switch (scope) {
@@ -1225,6 +1242,8 @@ export function navigationThreadInAttentionScope(
         return held;
       case "delivery":
         return delivery;
+      case "blocked":
+        return blocked;
       case "waiting":
         return waiting;
     }
@@ -1237,7 +1256,7 @@ export function navigationThreadInAttentionScope(
     case "active-remote":
       return running && thread.federation?.ref.target.scope === "remote";
     case "review":
-      return !running && (thread.inbox.inInbox || options?.needsInput === true || hasApproval || hasInputRequest || held || delivery);
+      return !running && (thread.inbox.inInbox || options?.needsInput === true || hasApproval || hasInputRequest || held || delivery || blocked);
     case "approval":
       return hasApproval;
     case "input":
@@ -1250,6 +1269,8 @@ export function navigationThreadInAttentionScope(
       return held;
     case "delivery":
       return delivery;
+    case "blocked":
+      return blocked;
     case "waiting":
       return waiting;
   }
@@ -2744,6 +2765,8 @@ export type NavigationCounts = {
   held?: number;
   /** Attention threads with a Continue After delivery to review. Omitted when zero. */
   delivery?: number;
+  /** Attention threads with a Continue After prerequisite held on the operator. Omitted when zero. */
+  blocked?: number;
   /** Attention threads with an active Continue After registration. Omitted when zero. */
   waiting?: number;
   /**
@@ -2850,6 +2873,8 @@ export type NavigationRow = {
   dependencyWaiting?: true;
   /** A Continue After delivery needs the operator's review. Absent from older owners. */
   dependencyReview?: true;
+  /** A Continue After prerequisite is held on the operator. Absent from older owners. */
+  dependencyBlocked?: true;
   parentThreadId?: ThreadIdentifier;
   parentThreadBackend?: AppServerBackendKind;
   parentThreadInstanceId?: FederationInstanceId;

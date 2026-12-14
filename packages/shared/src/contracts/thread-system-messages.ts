@@ -89,6 +89,8 @@ export function buildDependencyPrerequisiteNotice(waits: readonly DependencyPrer
     ...lines,
     "If that work is finished, make the call with a short note, then end your turn with one sentence."
       + " If it is not, keep working and make the call when it is. Do not call it only to acknowledge this notice.",
+    "Waiting on something first? Use the same call with action \"hold\" and a note on what you wait for,"
+      + " plus blockedOn \"operator\" if only the operator can act. A turn ending with neither call leaves the waiting thread blind.",
   ].join("\n");
 }
 

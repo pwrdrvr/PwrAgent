@@ -809,7 +809,9 @@ function permissionForTodoActionId(
     case "todo:dispatch:merge_pull_request":
     case "todo:dispatch:add_forge_hands_off_rule":
       return "tools.forge_write";
+    // A review, or marking a held prerequisite done, resumes the card's own thread.
     case "todo:dispatch:start_review":
+    case "todo:dispatch:mark_dependency_done":
       return "message.reply";
     case "todo:full-access:accept":
     case "todo:full-access:dismiss":

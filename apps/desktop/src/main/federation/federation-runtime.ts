@@ -950,6 +950,7 @@ export const DEFAULT_CAPABILITIES: FederationCapability[] = [
   "thread_dependency_provenance_v1",
   "thread_dependency_notices_v1",
   "thread_dependency_turns_v1",
+  "thread_dependency_holds_v1",
   "thread_research",
   "agent_notifications",
   "thread_settle_snooze",

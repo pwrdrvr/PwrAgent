@@ -300,6 +300,7 @@ import {
   type ProjectForgeAutomationResolution,
 } from "../app-server/project-forge-automation-index";
 import { getThreadTodoService, readProjectMergeMethodPreference, readThreadTodoPlacement, setThreadTodoMergeOfferGate } from "../thread-todos/thread-todo-runtime";
+import { dependencyHoldCardPrefix, dependencyHoldCards } from "./thread-dependency-hold-cards";
 import { archiveCandidateProtectionReason } from "../app-server/thread-archive-sweeper";
 import { threadArtifactDirectory } from "../app-server/thread-assets";
 import { readFederatedThreadFamilyPricing } from "../app-server/thread-family-pricing";
@@ -13994,6 +13995,48 @@ class DesktopAppServerService {
   }
 
   /**
+   * A Waiting on you card's Mark done: the operator marks the held
+   * prerequisite done on this thread's own wait. The coordinator refuses one
+   * that is no longer open, and the card keeps that error.
+   */
+  async markHeldDependencyDone(request: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    dependencyId: string;
+    conditionIndex: number;
+  }): Promise<{ summary: string }> {
+    await this.manageLocalThreadDependencies({
+      action: "mark_done", backend: request.backend, threadId: request.threadId,
+      dependencyId: request.dependencyId, conditionIndex: request.conditionIndex,
+      note: "Marked done from its Waiting on you card", brief: true,
+    }, undefined, "operator");
+    return { summary: "Marked done" };
+  }
+
+  /**
+   * Raises a Waiting on you card for each prerequisite this wait holds on the
+   * operator, and withdraws the wait's other open ones. A card is a courtesy
+   * on top of the wait, so a failure is logged and never stops the wait.
+   */
+  private async syncDependencyHoldCards(dependency: ThreadDependency): Promise<void> {
+    try {
+      const desired = dependencyHoldCards(dependency);
+      const todos = getThreadTodoService();
+      // Only a card still to raise needs the thread's workspace.
+      const placement = desired.some((card) => !todos.findByDependency(card.dependencyId))
+        ? await readThreadTodoPlacement(getDesktopBackendRegistry(), dependency).catch(() => ({}))
+        : {};
+      todos.syncDependencyHoldCards({
+        backend: dependency.backend, threadId: dependency.threadId,
+        dependencyPrefix: dependencyHoldCardPrefix(dependency.id),
+        desired: desired.map((card) => ({ ...card, ...placement })),
+      });
+    } catch (error) {
+      appServerLog.warn("Continue After hold card sync failed", { threadId: dependency.threadId, error: String(error) });
+    }
+  }
+
+  /**
    * Add one hands-off rule to the thread's project, as the operator's click
    * on an agent's proposal card. A rule already there is a no-op; the list's
    * cap is a refusal, not a silent drop.
@@ -15355,6 +15398,8 @@ class DesktopAppServerService {
           if (dependency.conditions.some((condition) => condition.resourceCheckout)) {
             this.syncResourceCheckoutChecks(dependency.status === "waiting" ? 0 : undefined);
           }
+          // A hold on the operator raises its card; a lifted hold, a mark or an ended wait withdraws it.
+          if (dependency.conditions.some((condition) => condition.when === "marked_done")) await this.syncDependencyHoldCards(dependency);
           // Prerequisite threads list their dependents, so they refresh too.
           const targets = new Map<string, { backend: AppServerBackendKind; threadId: string }>();
           for (const target of [dependency, ...dependency.conditions.filter(isThreadDependencyLocalThreadCondition)]) {
@@ -15970,7 +16015,7 @@ class DesktopAppServerService {
     }
     if (Object.keys(request).some((key) => ![
       "action", "backend", "threadId", "conditions", "mode", "onFailure", "continuation", "deliver", "handoff",
-      "steps", "holdMerge", "dependencyId", "dependencyIds", "conditionIndex", "note", "pullRequest", "federationTarget", "repeat",
+      "steps", "holdMerge", "dependencyId", "dependencyIds", "conditionIndex", "note", "blockedOn", "pullRequest", "federationTarget", "repeat",
       "wakeOn", "coalesceWindowMs", "includeActivity", "includeHistory", "limit", "brief",
     ].includes(key))) throw new Error("Unknown dependency request field.");
     if (request.includeHistory !== undefined && typeof request.includeHistory !== "boolean") {
@@ -15994,6 +16039,7 @@ class DesktopAppServerService {
         ? owned.action === "list"
           ? { ...owned, includeHistory: owned.includeHistory ?? false }
           : owned.action === "create" || owned.action === "cancel" || owned.action === "dismiss" || owned.action === "mark_done"
+            || owned.action === "hold"
             ? { ...owned, brief: true }
             : owned
         : owned;

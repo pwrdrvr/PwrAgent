@@ -305,6 +305,58 @@ which the thread's next turn would pay anyway. A thread told after its cache
 went cold would pay its whole context uncached, which is why a cold thread
 waits for its next turn instead.
 
+### Holding a wait open
+
+A prerequisite thread that stops before its work is finished says why with
+`action: "hold"`: the same `dependencyId`, `conditionIndex` and
+`federationTarget` as `mark_done`, a required `note` of at most 500
+characters, and `blockedOn: "operator"` when only the operator can unblock
+it. Without it, the waiting thread and the operator see only "not marked
+done", and a child waiting on a review only the operator may start, while
+its parent waits on the child, deadlocks silently.
+
+- **Stored on the condition's evidence** as `hold: { note, blockedOn?,
+  heldBy, heldAt }`, beside `notifiedAt`. Re-evaluation keeps it; turn ends,
+  availability and notices never rewrite it.
+- **Never satisfies the wait.** A later hold replaces the earlier one; the
+  same hold again writes nothing. A rolling re-registration of the same plan
+  keeps the newest hold, as it keeps a notice record. `mark_done`, Settle and archive replace
+  the waiting evidence, so the hold ends with it. A finished prerequisite
+  or a wait no longer waiting refuses a hold.
+- **Across machines.** A hold on a peer's wait crosses like `mark_done`,
+  with `blockedOn` among the forwarded fields, but only to an owner that
+  advertises `thread_dependency_holds_v1`; an older owner is never sent one.
+- **Shown in Continue After** under the prerequisite's activity line: "Waiting
+  on you since 10:46 AM: …" when only the operator can unblock it, "Held
+  since 10:46 AM: …" otherwise.
+- **A Waiting on you card** on the waiting thread, for each prerequisite held
+  on the operator while the wait waits: "\<prerequisite\> is waiting on you",
+  with the hold's note. Its Mark done (`mark_dependency_done`) marks that
+  prerequisite done as the operator; Dismiss only hides it. The waiting
+  thread hosts it because the wait, and so the hold, lives with that thread's
+  owner, whichever machine the prerequisite runs on. Each card names one hold
+  (`marked-done-hold:<wait>:<condition>:<heldAt>`), so a dismissed card stays
+  dismissed until the prerequisite holds on the operator again. A rolling
+  re-registration carries the hold into the replacement wait, whose new id
+  raises the card again. A lifted hold,
+  Mark Done, Settle or an ended wait withdraws it. The owner syncs the cards
+  from the wait's change notification; agents can neither raise nor edit one,
+  and messaging offers its Mark done under `message.reply`.
+- **In Attention.** The owner marks the waiting thread's row
+  `dependencyBlocked` (`operatorBlockedConsumers`), so it stays an Attention
+  member once read and through Snooze, under its own Waiting on you card row
+  and Directories filter, and its Continue After chip says "Waiting on you".
+  See [Attention lens](thread-navigation-rules.md#attention-lens). The card,
+  the row mark and the chip share one rule,
+  `threadDependencyOperatorHeldIndexes`.
+
+The rules are a model test, `thread-dependency-hold.property.test.ts`, over
+holds, Mark Done, Settle, turn ends and cancels on waits of either mode, and
+`thread-dependency-hold-cards.test.ts` for the cards. The
+`thread-dependency-hold` write budget is one commit per changed hold, and
+`thread-dependency-hold-card` one commit to raise a card and one to withdraw
+it.
+
 When supervising a local child investigation, register `mode: "any"` with
 `marked_done` and `pr_terminal` on that child. After registration, check once for an explicit completion report
 the child made before the wait existed. Record it with `mark_done` if the

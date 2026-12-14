@@ -81,10 +81,11 @@ export function hasSnoozeBreakingTurnFailure(
 /**
  * Whether an actively snoozed thread has an urgent signal that keeps it in
  * Attention: a pending approval, a pending question, a held message, a
- * Continue After delivery to review, or a failed turn.
+ * Continue After delivery to review or prerequisite held on the operator, or
+ * a failed turn.
  */
 export function snoozedThreadBreaksIntoAttention(
-  thread: Pick<NavigationThreadSummary, "snoozedAt" | "lastTurnFailedAt" | "turnFailureLog" | "inbox" | "hasOpenQuestion" | "queueHeld" | "dependencyReview">
+  thread: Pick<NavigationThreadSummary, "snoozedAt" | "lastTurnFailedAt" | "turnFailureLog" | "inbox" | "hasOpenQuestion" | "queueHeld" | "dependencyReview" | "dependencyBlocked">
     & { queuedTurns?: NavigationThreadSummary["queuedTurns"] },
   options: { needsInput?: boolean; hasOpenQuestion?: boolean } = {},
 ): boolean {
@@ -108,7 +109,7 @@ export function isNavigationThreadInAttention(
     NavigationThreadSummary,
     "codexNativeSubAgent" | "threadStatus" | "hasActiveSubAgent" | "hasBackgroundTasks"
     | "inbox" | "snoozedUntil" | "snoozedAt" | "settledAt" | "pinnedRank" | "lastTurnFailedAt" | "turnFailureLog"
-    | "hasOpenQuestion" | "queueHeld" | "dependencyReview"
+    | "hasOpenQuestion" | "queueHeld" | "dependencyReview" | "dependencyBlocked"
   > & { queuedTurns?: NavigationThreadSummary["queuedTurns"] },
   options: { now: number; needsInput?: boolean; hasOpenQuestion?: boolean },
 ): boolean {

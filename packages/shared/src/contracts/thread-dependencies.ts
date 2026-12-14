@@ -203,12 +203,39 @@ export const THREAD_DEPENDENCY_PROVENANCE_FEDERATION_CAPABILITY = "thread_depend
  */
 export const THREAD_DEPENDENCY_NOTICES_FEDERATION_CAPABILITY = "thread_dependency_notices_v1" satisfies FederationCapability;
 
+/**
+ * Advertised by owners that take `hold`: a `marked_done` prerequisite's
+ * thread records on the wait why it is not done yet. A viewer refuses a
+ * hold toward an owner without it, which would reject the action.
+ */
+export const THREAD_DEPENDENCY_HOLDS_FEDERATION_CAPABILITY = "thread_dependency_holds_v1" satisfies FederationCapability;
+
 /** Reminder steps one registration may carry, and the length of each. */
 export const THREAD_DEPENDENCY_MAX_STEPS = 12;
 export const THREAD_DEPENDENCY_STEP_MAX_LENGTH = 200;
 /** "Something else": a prerequisite that is not a thread. */
 export const THREAD_DEPENDENCY_SUBJECT_MAX_LENGTH = 200;
 export const THREAD_DEPENDENCY_MARK_DONE_NOTE_MAX_LENGTH = 2000;
+/** A hold's reason is one line in Continue After and a card title. */
+export const THREAD_DEPENDENCY_HOLD_NOTE_MAX_LENGTH = 500;
+/** Who a held `marked_done` prerequisite is waiting on, when it names one. */
+export const THREAD_DEPENDENCY_HOLD_BLOCKERS = ["operator"] as const;
+export type ThreadDependencyHoldBlocker = (typeof THREAD_DEPENDENCY_HOLD_BLOCKERS)[number];
+
+/**
+ * Why a `marked_done` prerequisite is not done yet, in its thread's words.
+ * A hold never satisfies the wait: it only says what the prerequisite is
+ * waiting for. A later hold replaces it; marking done or settling ends it.
+ */
+export type ThreadDependencyHold = {
+  note: string;
+  /** `operator`: only the human can unblock it, so the operator is shown. */
+  blockedOn?: ThreadDependencyHoldBlocker;
+  /** Who recorded it: "operator", "agent:…" or "peer:…". */
+  heldBy: string;
+  /** Epoch ms. */
+  heldAt: number;
+};
 /** Default bounded debounce when a consumer has multiple active agent waits. */
 export const DEFAULT_DEPENDENCY_COALESCE_WINDOW_MS = 15_000;
 /** Maximum allowed per-registration coalescing window (5 minutes). */
@@ -330,6 +357,8 @@ export type ThreadDependencyEvidence = {
    * once, that this wait names it and only `mark_done` satisfies it.
    */
   notifiedAt?: number;
+  /** `marked_done` only, while it waits: why it is not done yet. */
+  hold?: ThreadDependencyHold;
   /**
    * `marked_done` on a local thread only, while it waits: whether the
    * prerequisite thread is working, and when its last turn ended. The owner
@@ -449,7 +478,7 @@ export type ManageThreadDependenciesRequest = {
    * status. It is a desktop-window read only, never an agent tool action.
    * `rearm_compaction` is also desktop-only and requires the local operator.
    */
-  action: "create" | "list" | "cancel" | "dismiss" | "active" | "mark_done" | "rearm_compaction" | "record_notice" | "check_notices" | "read_turn";
+  action: "create" | "list" | "cancel" | "dismiss" | "active" | "mark_done" | "hold" | "rearm_compaction" | "record_notice" | "check_notices" | "read_turn";
   /** Federation-only read_turn. Omit to ask for the active or latest turn. */
   turnId?: string;
   /** Prior pins needed to compare rolling registrations in provider order. */
@@ -485,10 +514,15 @@ export type ManageThreadDependenciesRequest = {
    * deliveries on this thread, retired together in one transaction.
    */
   dependencyIds?: string[];
-  /** `mark_done`: which `marked_done` prerequisite; the first open one when omitted. */
+  /** `mark_done`, `hold`: which `marked_done` prerequisite; the first open one when omitted. */
   conditionIndex?: number;
-  /** `mark_done`: what finished. Optional; the card says "Marked done" without it. */
+  /**
+   * `mark_done`: what finished. Optional; the card says "Marked done" without it.
+   * `hold`: why the prerequisite is not done yet. Required.
+   */
   note?: string;
+  /** `hold`: who must act before it can be done; `operator` shows the operator. */
+  blockedOn?: ThreadDependencyHoldBlocker;
   /**
    * `list`: a pull request this thread would merge. The response then
    * carries `mergeHolds`, the waits the owner would refuse that merge for.
@@ -551,6 +585,33 @@ export function isChildReportOrTerminalPrWait({ mode, conditions }: Pick<ThreadD
   const pr = conditions.find((condition) => condition.when === "pr_terminal");
   return Boolean(report && pr && !report.target && !pr.target && report.subject === undefined
     && report.backend === pr.backend && report.threadId === pr.threadId);
+}
+
+/**
+ * A waiting wait's open `marked_done` prerequisites whose latest hold says
+ * only the operator can unblock them, by condition index. The owner raises
+ * a Waiting on you card for each, and marks the thread's row
+ * `dependencyBlocked` while there is one.
+ */
+export function threadDependencyOperatorHeldIndexes(
+  dependency: Pick<ThreadDependency, "status" | "conditions" | "evidence">,
+): number[] {
+  if (dependency.status !== "waiting") return [];
+  // Most waits hold on no one; the sidebar runs this for every active wait.
+  const held = dependency.evidence.filter((entry) => entry.state === "waiting"
+    && entry.condition.when === "marked_done" && entry.hold?.blockedOn === "operator");
+  if (!held.length) return [];
+  // As evidenceFor does, the first entry for a condition wins.
+  const byCondition = new Map<string, ThreadDependencyEvidence>();
+  for (const entry of dependency.evidence) {
+    const key = JSON.stringify(entry.condition);
+    if (!byCondition.has(key)) byCondition.set(key, entry);
+  }
+  return dependency.conditions.flatMap((condition, index) => {
+    if (condition.when !== "marked_done") return [];
+    const evidence = byCondition.get(JSON.stringify(condition));
+    return evidence?.state === "waiting" && evidence.hold?.blockedOn === "operator" ? [index] : [];
+  });
 }
 
 /** The first `marked_done` prerequisite still open, or the requested one. */

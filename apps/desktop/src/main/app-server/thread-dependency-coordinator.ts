@@ -14,6 +14,7 @@ import type {
   ThreadDependencyCiRunObservation,
   ThreadDependencyCondition,
   ThreadDependencyEvidence,
+  ThreadDependencyHold,
   ThreadDependencyLocalFile,
   ThreadDependencyMergeBuildObservation,
   ThreadDependencyPrerequisiteActivity,
@@ -29,6 +30,8 @@ import {
   REPAIRABLE_THREAD_DEPENDENCY_FAILURES,
   THREAD_DEPENDENCY_CONDITIONS,
   THREAD_DEPENDENCY_DELIVERY_TARGETS,
+  THREAD_DEPENDENCY_HOLD_BLOCKERS,
+  THREAD_DEPENDENCY_HOLD_NOTE_MAX_LENGTH,
   THREAD_DEPENDENCY_MARK_DONE_NOTE_MAX_LENGTH,
   THREAD_DEPENDENCY_MAX_STEPS,
   THREAD_DEPENDENCY_STEP_MAX_LENGTH,
@@ -594,6 +597,11 @@ export class ThreadDependencyCoordinator {
         const marked = this.options.store.get(request.backend, request.threadId, request.dependencyId!);
         return this.mutationResponse(request, marked, actor);
       }
+      if (request.action === "hold") {
+        await this.hold(request, actor);
+        const held = this.options.store.get(request.backend, request.threadId, request.dependencyId!);
+        return this.mutationResponse(request, held, actor);
+      }
       if (request.action === "record_notice") {
         await this.recordPeerNotice(request, actor);
         return { dependencies: [] };
@@ -805,6 +813,49 @@ export class ThreadDependencyCoordinator {
       throw new Error("This wait changed while it was being marked done. Try again.");
     }
     await this.evaluate(saved);
+  }
+
+  /**
+   * Records why one open `marked_done` prerequisite is not done yet. It
+   * replaces an earlier hold and never satisfies the wait, so nothing is
+   * evaluated; marking it done or settling its thread drops the hold with
+   * the waiting evidence it rides on. Repeating the same hold writes nothing.
+   */
+  private async hold(request: ManageThreadDependenciesRequest & { backend: AppServerBackendKind; threadId: string }, actor: string): Promise<void> {
+    if (!request.dependencyId) throw new Error("dependencyId is required to hold a prerequisite.");
+    const note = typeof request.note === "string" ? request.note.trim() : "";
+    if (!note) throw new Error("note is required: say what this prerequisite is waiting for.");
+    if (note.length > THREAD_DEPENDENCY_HOLD_NOTE_MAX_LENGTH) {
+      throw new Error(`note is at most ${THREAD_DEPENDENCY_HOLD_NOTE_MAX_LENGTH} characters.`);
+    }
+    if (request.blockedOn !== undefined && !THREAD_DEPENDENCY_HOLD_BLOCKERS.includes(request.blockedOn)) {
+      throw new Error(`blockedOn must be ${THREAD_DEPENDENCY_HOLD_BLOCKERS.map((value) => `"${value}"`).join(" or ")}.`);
+    }
+    if (request.conditionIndex !== undefined && (!Number.isInteger(request.conditionIndex) || request.conditionIndex < 0)) {
+      throw new Error("conditionIndex must be a prerequisite's position, from 0.");
+    }
+    // Another process may write the row between the read and the swap; the
+    // hold is reapplied once to what it wrote.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const item = this.options.store.get(request.backend, request.threadId, request.dependencyId);
+      if (!item || (item.status !== "waiting" && item.status !== "ready")) throw new Error("This wait is no longer active. The hold was not recorded.");
+      const index = threadDependencyMarkDoneIndex(item, request.conditionIndex);
+      if (index === undefined) throw new Error("This wait has no prerequisite left to hold.");
+      const condition = item.conditions[index]!;
+      const key = JSON.stringify(condition);
+      const at = item.evidence.findIndex((entry) => JSON.stringify(entry.condition) === key);
+      const current = item.evidence[at];
+      if (current?.hold && current.hold.note === note && current.hold.blockedOn === request.blockedOn) return;
+      const entry: ThreadDependencyEvidence = {
+        ...current ?? { condition, state: "waiting", reason: MARKED_DONE_WAITING_REASON, observedAt: this.now() },
+        hold: { note, ...request.blockedOn ? { blockedOn: request.blockedOn } : {}, heldBy: actor, heldAt: this.now() },
+      };
+      const evidence = [...item.evidence];
+      if (at < 0) evidence.push(entry);
+      else evidence[at] = entry;
+      if (await this.save(item, { ...item, evidence })) return;
+    }
+    throw new Error("This wait changed while it was being held. Try again.");
   }
 
   /**
@@ -1714,7 +1765,8 @@ export class ThreadDependencyCoordinator {
         evidence.push(previous?.state === "satisfied"
           ? previous
           : { condition, state: "waiting", reason: MARKED_DONE_WAITING_REASON, observedAt: this.now(),
-            ...previous?.notifiedAt !== undefined ? { notifiedAt: previous.notifiedAt } : {} });
+            ...previous?.notifiedAt !== undefined ? { notifiedAt: previous.notifiedAt } : {},
+            ...previous?.hold ? { hold: previous.hold } : {} });
         continue;
       }
       // A pinned turn is immutable after completion. CI evidence is deliberately
@@ -2526,8 +2578,9 @@ const MARKED_DONE_WAITING_REASON = "Waiting to be marked done";
 
 /**
  * The `marked_done` evidence a replacement keeps from the waits it replaces:
- * a Mark Done, or else a recorded notice. Matched as supersession matches
- * conditions, and re-keyed to the replacement's own condition.
+ * a Mark Done, or else a recorded notice and the newest hold. Matched as
+ * supersession matches conditions, and re-keyed to the replacement's own
+ * condition.
  */
 function carriedMarkedDoneEvidence(replaced: readonly ThreadDependency[],
   conditions: readonly ThreadDependencyCondition[]): ThreadDependencyEvidence[] {
@@ -2537,9 +2590,15 @@ function carriedMarkedDoneEvidence(replaced: readonly ThreadDependency[],
   return conditions.flatMap((condition) => {
     if (condition.when !== "marked_done") return [];
     const older = replaced.flatMap((item) => item.evidence.filter((entry) => same(entry.condition, condition)));
-    const kept = older.find((entry) => entry.state === "satisfied")
-      ?? older.find((entry) => entry.notifiedAt !== undefined);
-    return kept ? [{ ...kept, condition }] : [];
+    const satisfied = older.find((entry) => entry.state === "satisfied");
+    if (satisfied) return [{ ...satisfied, condition }];
+    // A hold says what the plan still waits on; a child told only by its
+    // handoff prompt, or a peer's thread, can hold without a notice record.
+    const told = older.find((entry) => entry.notifiedAt !== undefined);
+    const hold = older.reduce<ThreadDependencyHold | undefined>((newest, entry) =>
+      entry.hold && (!newest || entry.hold.heldAt > newest.heldAt) ? entry.hold : newest, undefined);
+    const kept = told ?? (hold ? older.find((entry) => entry.hold === hold) : undefined);
+    return kept ? [{ ...kept, condition, ...hold ? { hold } : {} }] : [];
   });
 }
 

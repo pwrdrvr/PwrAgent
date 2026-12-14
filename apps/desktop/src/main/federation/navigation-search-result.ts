@@ -94,6 +94,7 @@ export const NAVIGATION_SEARCH_RESULT_POLICY = {
   queueHeld: "strip",
   dependencyWaiting: "strip",
   dependencyReview: "strip",
+  dependencyBlocked: "strip",
   parentThreadId: "strip",
   parentThreadBackend: "strip",
   parentThreadInstanceId: "strip",

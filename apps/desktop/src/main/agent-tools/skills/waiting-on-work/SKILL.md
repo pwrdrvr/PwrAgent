@@ -158,6 +158,31 @@ on it with `marked_done`, still say in the handoff prompt that it must call
 `mark_done` on your wait, with a note, when its work is finished. If you
 receive such a notice, mark the wait done only when that work is finished.
 
+### Holding a wait open
+
+A prerequisite thread that stops before its work is finished must say why,
+or the waiting thread and the operator see only "not marked done". Send
+`action: "hold"` on the same wait, with the `dependencyId` (and
+`conditionIndex` and `federationTarget` as for `mark_done`) and a `note`
+saying what you wait for, at most 500 characters. Add `blockedOn:
+"operator"` when only the operator can unblock it, such as starting a
+review you may not start, approving access, or making a decision. PwrAgent
+then shows the operator. A later hold replaces the earlier one, so update it
+when the reason changes. A hold never satisfies the wait; `mark_done` ends
+it when the work is finished.
+
+```json
+{
+  "action": "hold",
+  "backend": "codex",
+  "threadId": "<waiting-thread>",
+  "dependencyId": "<wait-id>",
+  "note": "Waiting for an operator-started independent review of c23096db8",
+  "blockedOn": "operator",
+  "brief": true
+}
+```
+
 ## Another thread's milestone
 
 "Rebase after PR #10 merges" and "continue after PRs #9, #10, and #11 all

@@ -7763,6 +7763,12 @@ button.attention-card__row--pick:hover .attention-card__row-label,
   color: var(--danger-text);
 }
 
+/* A prerequisite held on the operator waits for them, but nothing failed:
+   the warning tone its Continue After line uses. */
+.signal-count--blocked {
+  color: var(--status-warning-text);
+}
+
 /* Waiting threads resume by themselves, so the readout stays neutral. */
 .signal-count--waiting {
   color: var(--text-secondary);
@@ -50229,6 +50235,20 @@ div.composer-error-row__toggle {
   color: var(--text-muted);
   font-size: 11px;
   overflow-wrap: anywhere;
+}
+
+/* Why a marked-done prerequisite is held, in its thread's words. */
+.thread-dependencies__hold {
+  color: var(--text-secondary);
+}
+
+.thread-dependencies__hold-lead {
+  font-weight: 600;
+}
+
+/* Only the operator can unblock it: the label carries the tone. */
+.thread-dependencies__hold--operator .thread-dependencies__hold-lead {
+  color: var(--status-warning-text);
 }
 
 /* Who acts when the dependency fires, beside the status chip. */

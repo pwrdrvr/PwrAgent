@@ -136,6 +136,7 @@ export const ATTENTION_SCOPE_LABELS: Record<NavigationAttentionScope, string> = 
   failed: "Failed",
   held: "Held",
   delivery: "Delivery to review",
+  blocked: "Waiting on you",
   waiting: "Waiting",
 };
 
@@ -146,6 +147,7 @@ export const ATTENTION_SCOPE_LABELS: Record<NavigationAttentionScope, string> = 
 const ATTENTION_SCOPE_NOTES: Partial<Record<NavigationAttentionScope, string>> = {
   held: "A message waits for Retry or Delete",
   delivery: "Delivery could not be confirmed",
+  blocked: "A prerequisite needs you before it can finish",
   waiting: "Continues after other work",
 };
 
@@ -159,6 +161,7 @@ export type AttentionIndicatorKind =
   | "failed"
   | "held"
   | "delivery"
+  | "blocked"
   | "waiting";
 
 /** The mark a scope's readout wears: scanner, cookie, or conditional wait/failure icon. */
@@ -180,6 +183,8 @@ export function attentionScopeIndicator(scope: NavigationAttentionScope): Attent
       return "held";
     case "delivery":
       return "delivery";
+    case "blocked":
+      return "blocked";
     case "waiting":
       return "waiting";
     default:
@@ -205,6 +210,8 @@ function attentionIndicatorTone(kind: AttentionIndicatorKind): string {
       return "held";
     case "delivery":
       return "delivery";
+    case "blocked":
+      return "blocked";
     case "waiting":
       return "waiting";
     default:
@@ -240,6 +247,7 @@ export function AttentionIndicator(props: { kind: AttentionIndicatorKind; count:
       glyph = <PauseIcon size={12} strokeWidth={2.5} />;
       break;
     case "delivery":
+    case "blocked":
     case "waiting":
       glyph = <ContinueAfterIcon size={12} />;
       break;
@@ -345,6 +353,8 @@ export type AttentionCardCounts = {
   held?: number;
   /** Attention threads with a Continue After delivery to review. Menu-only when > 0. */
   delivery?: number;
+  /** Attention threads with a Continue After prerequisite held on the operator. Menu-only when > 0. */
+  blocked?: number;
   /** Attention threads with an active Continue After registration. Menu-only when > 0. */
   waiting?: number;
 };
@@ -386,6 +396,7 @@ const ATTENTION_CONDITIONAL_SCOPES = [
   "input",
   "held",
   "delivery",
+  "blocked",
   "question",
   "failed",
   "waiting",
@@ -530,6 +541,7 @@ export function useAttentionCardElement(props: AttentionCardCounts & AttentionCa
     failed,
     held,
     delivery,
+    blocked,
     waiting,
     unknownLocal,
     unknownRemote,
@@ -562,6 +574,7 @@ export function useAttentionCardElement(props: AttentionCardCounts & AttentionCa
         failed={failed}
         held={held}
         delivery={delivery}
+        blocked={blocked}
         waiting={waiting}
         unknownLocal={unknownLocal}
         unknownRemote={unknownRemote}
@@ -591,6 +604,7 @@ export function useAttentionCardElement(props: AttentionCardCounts & AttentionCa
       failed,
       held,
       delivery,
+      blocked,
       waiting,
       unknownLocal,
       unknownRemote,

@@ -451,6 +451,7 @@ const NAVIGATION_THREAD_SUMMARY_ARBITRARY: SchemaArbitrary<NavigationThreadSumma
   queueHeld: fc.constant(true as const),
   dependencyWaiting: fc.constant(true as const),
   dependencyReview: fc.constant(true as const),
+  dependencyBlocked: fc.constant(true as const),
   parentThreadId: arbSafeId,
   parentThreadBackend: arbBackend,
   parentThreadInstanceId: arbSafeId,

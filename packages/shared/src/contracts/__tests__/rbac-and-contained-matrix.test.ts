@@ -367,6 +367,7 @@ describe("shared RBAC & contained-Outpost exhaustive matrices", () => {
       ["todo:dispatch:merge_pull_request", "tools.forge_write"],
       ["todo:dispatch:add_forge_hands_off_rule", "tools.forge_write"],
       ["todo:dispatch:start_review", "message.reply"],
+      ["todo:dispatch:mark_dependency_done", "message.reply"],
       ["todo:full-access:accept", "thread.execution.full_access"],
       ["todo:full-access:dismiss", "thread.execution.full_access"],
       ["todo:unknown_view_action", "thread.status.view"],
