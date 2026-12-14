@@ -29,6 +29,7 @@ import {
   ACP_MCP_CONNECTION_INSTRUCTIONS,
   ACP_MCP_TOOL_DISCOVERY,
   ACP_MCP_TOOL_DISCOVERY_INSTRUCTIONS,
+  ANTIGRAVITY_HOT_DIRECT_MCP_TOOLS,
   CALL_PWRAGENT_TOOL,
   readPwrAgentCallTarget,
 } from "./antigravity-mcp-catalog.js";
@@ -50,7 +51,12 @@ import {
   FILE_OUTLINE,
   ORIENTED_PWRAGENT_TOOLS,
 } from "./pwragent-capability-orientation.js";
-import { PWRAGENT_TOOL_SEARCH, searchPwrAgentMcpTools } from "./pwragent-tool-search.js";
+import {
+  PWRAGENT_TOOL_SEARCH,
+  compactSearchDescription,
+  compactSearchSchema,
+  searchPwrAgentMcpTools,
+} from "./pwragent-tool-search.js";
 
 // The SDK's built-in request union does not yet include the skills extension.
 // The SDK loads with the first request, not with the owner.
@@ -602,7 +608,23 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
       const tools = [
         ...catalog.filter(({ name }) => deferTools
           ? directAcpTool(params.clientContext, name)
-          : !params.clientContext.stdioFallback || !ORIENTED_PWRAGENT_TOOLS.has(name)),
+          : !params.clientContext.stdioFallback || !ORIENTED_PWRAGENT_TOOLS.has(name))
+          .map((tool) => (
+            deferTools
+            && params.clientContext.backend === "acp:antigravity"
+              ? {
+                  ...tool,
+                  description: compactSearchDescription(
+                    tool.description,
+                    ANTIGRAVITY_HOT_DIRECT_MCP_TOOLS.has(tool.name) ? 140 : 180,
+                  ),
+                  inputSchema: compactSearchSchema(
+                    tool.inputSchema,
+                    ANTIGRAVITY_HOT_DIRECT_MCP_TOOLS.has(tool.name) ? 0 : 56,
+                  ),
+                }
+              : tool
+          )),
         ...discoveryTools,
       ];
       if (params.clientContext.backend === "codex" && this.contextsByToken.has(params.token)) {
@@ -1121,7 +1143,10 @@ function usesManagedAcpHttpCatalog(context: AgentToolMcpClientContext): boolean 
 function directAcpTool(context: AgentToolMcpClientContext, name: string): boolean {
   if (!usesManagedAcpHttpCatalog(context)) return !ORIENTED_PWRAGENT_TOOLS.has(name);
   // Gemini and Kimi expose the context route returned by search_mcp_tools directly.
+  // Antigravity lazy-loads listed MCP tools on demand, so its hottest tools are
+  // listed directly to avoid double-deferral via tool_search + call_pwragent_tool.
   return ACP_GATEWAY_DIRECT_MCP_TOOLS.has(name)
+    || (context.backend === "acp:antigravity" && ANTIGRAVITY_HOT_DIRECT_MCP_TOOLS.has(name))
     || (context.backend !== "acp:antigravity" && name === "read_mcp_context");
 }
 

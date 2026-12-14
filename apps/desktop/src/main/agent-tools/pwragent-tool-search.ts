@@ -17,25 +17,21 @@ export const PWRAGENT_TOOL_SEARCH_INPUT_SCHEMA = {
   },
 };
 
-export const PWRAGENT_TOOL_SEARCH_DESCRIPTION = `Search for PwrAgent tools before using PwrAgent capabilities. Full tool instructions and parameter schemas are loaded on demand. Prefer PwrAgent tools when they cover the task.
-Search when the user wants to:
-- Find, read, inspect, open/mount/navigate to threads in the graphical UI, rename, pin, lock/unlock, archive/close, restore, or change settings on threads; mark projects read in bulk; clean up old threads and worktrees; check status, activity, usage, model, fast mode, or reasoning effort; list which threads need attention on every machine.
-- Collect results, send follow-ups, steer active work, or urgently stop a thread.
-- Create or attach a worktree, link another project/repository directory, detach a directory, or move this thread into another project folder or existing checkout.
-- Run work on another machine or instance through Federation; discover connected machines, their load and projects; find remote threads or create work there.
-- Work with messaging in Telegram, Discord, Slack, LINE, Lark/Feishu, or Mattermost: inspect the current conversation, attach a thread or native child topic, rename a conversation, send a requested file or private response, list/export received original files for saving, or inspect/render PDF attachments. Search does not authorize sending messages.
-- Read or change the messaging profile's Working Updates default.
-- Open, edit, read back, comment on, review, approve or merge GitHub pull requests and GitLab merge requests, with screenshot or video attachments; read PR/MR diffs, changed files, reviews and inline review threads; reply to or resolve review comments; search, open, edit or comment on GitHub and GitLab issues.
-- Read forge cache, PR/MR status, GitHub Actions runs and GitLab pipelines, logs and artifacts; rerun failed jobs; attach or watch PRs; hold merges; wait durably for standalone CI, local watcher markers, thread turns, or PR prerequisites; request or record code reviews, list unresolved findings, and settle them as addressed, declined, or deferred. Prefer these tools to GitHub connectors and gh/glab.
-- Inspect automations, schedules, runs, alerts, artifacts, or failures; inspect PwrAgent version, updates, restart, or shutdown.
-- Manage PwrAgent MCP connections and app access; inspect what connections a thread received.
-- Discover or invoke live tools from this thread's selected MCP connections, including tools added after registration. Use search_mcp_tools and call_mcp_tool.
-- Read or navigate the Star Map, locate thread cards or project clouds, highlight threads, change the map lens or filters.
-- Inspect or drive Factory PRs, review staleness, factory_pr_review_v1 risk assessment, skills dispatch, and gated/conditional merges.
-- List or read output from the current thread's integrated terminals.
-- Retrieve exact output preserved by Token Miser (search, read lines, or grouped results).
-Use a short action query, or exact tool names. Each exact tool name is always returned. Search separately for unrelated tasks. Otherwise returns up to 3 matching tools (maximum 5), within an 8,000-character budget; a single larger definition stays complete. No match means the catalog lacks a matching capability. Follow returned instructions and permissions. Search performs no action.
-In Code Mode: text(await tools.pwragent__tool_search({query: "read thread"})). Emit the returned string directly so schemas stay intact. Then call the returned codeModeName on tools with arguments matching inputSchema. Deferred tools remain callable. Prefer a bulk tool when available; otherwise batch repeated calls in one cell and print compact aggregate results. Respect noMatchReason; do not invent tool names.`;
+export const PWRAGENT_TOOL_SEARCH_RANKED_BUDGET = 5_500;
+const EXACT_MATCH_DESCRIPTION_MAX_CHARS = 700;
+const RANKED_MATCH_DESCRIPTION_MAX_CHARS = 220;
+const EXACT_MATCH_PROPERTY_DESCRIPTION_MAX_CHARS = 100;
+const RANKED_MATCH_PROPERTY_DESCRIPTION_MAX_CHARS = 72;
+
+export const PWRAGENT_TOOL_SEARCH_DESCRIPTION = `Search PwrAgent tools by short action query or exact name; schemas load on demand. Prefer PwrAgent tools when they fit.
+Covers:
+- Threads: find, read, open/navigate, status/activity/usage/settings, rename, pin, lock, archive/restore, bulk read/cleanup, attention across machines, follow-ups, steer, stop.
+- Workspaces & Federation: worktrees, link/detach/move folders, discover remote machines/load/projects, run remote threads.
+- Messaging (Telegram/Discord/Slack/LINE/Feishu/Mattermost): inspect conversation, attach/rename topic, send files/private reply, export attachments, Working Updates default.
+- Forge & CI (GitHub/GitLab): PRs/MRs, diffs, reviews, inline comments, issues, forge cache, CI runs/jobs/logs/artifacts, reruns, PR watches, stacks, durable waits (CI, local_file markers, thread turns, PRs), code review ledger. Prefer over gh/glab.
+- Automations, PwrAgent app status/updates, MCP connections & live gateway (search_mcp_tools / call_mcp_tool), Star Map, Factory PRs/workflows, thread terminals, Token Miser output retrieval.
+Exact tool names are always returned. Ranked search returns up to 3 matches (max 5) within 5,500 chars (first match stays complete). Search performs no action.
+Code Mode: text(await tools.pwragent__tool_search({query: "read thread"})), then call the returned codeModeName matching inputSchema.`;
 
 // Small domain vocabulary supplies words users use that need not appear in a
 // tool's literal name. Ranking otherwise follows the live catalog, not a copy.
@@ -131,7 +127,80 @@ const SEARCH_ALIASES: Record<string, string> = {
 };
 
 const STOP_WORDS = new Set(["a", "an", "and", "can", "for", "i", "in", "is", "it", "me", "my", "of", "on", "or", "our", "please", "the", "to", "use", "want", "with"]);
-const RANKED_RESULT_CHARACTER_BUDGET = 8_000;
+
+/**
+ * Trim verbose tool/property prose on sentence or word boundaries without
+ * cutting mid-word, so `tool_search` results stay concise and scannable.
+ */
+export function compactSearchDescription(text: string, maxChars: number): string {
+  const normalized = text.replace(/\s+/gu, " ").trim();
+  if (normalized.length <= maxChars) return normalized;
+  const budget = Math.max(1, maxChars - 1);
+  const slice = normalized.slice(0, budget);
+  // Prefer a clean sentence end when it preserves enough context.
+  const sentenceEnd = Math.max(slice.lastIndexOf(". "), slice.lastIndexOf("! "), slice.lastIndexOf("? "));
+  if (sentenceEnd >= Math.floor(maxChars * 0.45)) {
+    return slice.slice(0, sentenceEnd + 1).trimEnd();
+  }
+  const lastSpace = slice.search(/\s+\S*$/u);
+  const cut = lastSpace > Math.floor(budget * 0.6) ? slice.slice(0, lastSpace) : slice;
+  return `${cut.trimEnd()}…`;
+}
+
+function compactSchemaNode(
+  node: unknown,
+  maxPropertyDescriptionChars: number,
+  isRoot: boolean,
+  propertyName?: string,
+): unknown {
+  if (Array.isArray(node)) {
+    return node.map((item) => compactSchemaNode(item, maxPropertyDescriptionChars, false));
+  }
+  if (!node || typeof node !== "object") return node;
+  const record = node as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(record)) {
+    if (!isRoot && key === "description" && typeof value === "string") {
+      if (maxPropertyDescriptionChars > 0) {
+        out[key] = compactSearchDescription(value, maxPropertyDescriptionChars);
+      }
+      continue;
+    }
+    if (!isRoot && key === "title" && typeof value === "string" && propertyName
+      && value.trim().toLowerCase().replace(/[^a-z0-9]+/gu, "") === propertyName.toLowerCase().replace(/[^a-z0-9]+/gu, "")) {
+      continue;
+    }
+    if (key === "properties" || key === "patternProperties" || key === "$defs" || key === "definitions") {
+      if (value && typeof value === "object" && !Array.isArray(value)) {
+        const mapped: Record<string, unknown> = {};
+        for (const [propName, propSchema] of Object.entries(value as Record<string, unknown>)) {
+          mapped[propName] = compactSchemaNode(propSchema, maxPropertyDescriptionChars, false, propName);
+        }
+        out[key] = mapped;
+        continue;
+      }
+    }
+    if (key === "items" || key === "prefixItems" || key === "anyOf" || key === "oneOf" || key === "allOf" || key === "not"
+      || (key === "additionalProperties" && value && typeof value === "object")) {
+      out[key] = compactSchemaNode(value, maxPropertyDescriptionChars, false);
+      continue;
+    }
+    out[key] = value;
+  }
+  return out;
+}
+
+/**
+ * Compact nested property/subschema prose descriptions while preserving 100%
+ * of structural JSON Schema validation keywords (types, required, enums,
+ * bounds, patterns, branches, additionalProperties).
+ */
+export function compactSearchSchema<T extends Record<string, unknown>>(
+  schema: T,
+  maxPropertyDescriptionChars = RANKED_MATCH_PROPERTY_DESCRIPTION_MAX_CHARS,
+): T {
+  return compactSchemaNode(schema, maxPropertyDescriptionChars, true) as T;
+}
 
 function words(text: string): string[] {
   return text.toLowerCase().split(/[^a-z0-9]+/).filter((word) => word && !STOP_WORDS.has(word));
@@ -209,12 +278,18 @@ export function searchPwrAgentTools(catalog: DynamicToolSpec[], query: string, l
       ? spec.tools.filter((tool) => tool.name !== PWRAGENT_TOOL_SEARCH)
       : []
   );
-  return rankPwrAgentTools(tools, query, limit, (tool) => ({
+  return rankPwrAgentTools(tools, query, limit, (tool, matchKind) => ({
     namespace: PWRAGENT_TOOL_NAMESPACE,
     name: tool.name,
     codeModeName: `${PWRAGENT_TOOL_NAMESPACE}__${tool.name}`,
-    description: tool.description,
-    inputSchema: tool.inputSchema,
+    description: compactSearchDescription(
+      tool.description,
+      matchKind === "exact" ? EXACT_MATCH_DESCRIPTION_MAX_CHARS : RANKED_MATCH_DESCRIPTION_MAX_CHARS,
+    ),
+    inputSchema: compactSearchSchema(
+      tool.inputSchema as Record<string, unknown>,
+      matchKind === "exact" ? EXACT_MATCH_PROPERTY_DESCRIPTION_MAX_CHARS : RANKED_MATCH_PROPERTY_DESCRIPTION_MAX_CHARS,
+    ),
   }));
 }
 
@@ -222,7 +297,7 @@ function rankPwrAgentTools<T extends { name: string; description: string }, Defi
   tools: readonly T[],
   query: string,
   limit: number,
-  definitionFor: (tool: T) => Definition,
+  definitionFor: (tool: T, matchKind: "exact" | "ranked") => Definition,
 ): Definition[] {
   // A named tool is a request, not a ranking hint. The 2026-10-01 Voice
   // manager turn asked for four names with limit 2, got two, then spent six
@@ -234,7 +309,7 @@ function rankPwrAgentTools<T extends { name: string; description: string }, Defi
     if (matches) matches.push(tool);
     else remaining.push(tool);
   }
-  const result = [...exact.values()].flatMap((matches) => matches.map(definitionFor));
+  const result = [...exact.values()].flatMap((matches) => matches.map((tool) => definitionFor(tool, "exact")));
   const bounded = Math.min(5, Math.max(1, Number.isFinite(limit) ? Math.trunc(limit) : 3));
   if (result.length >= bounded) return result;
 
@@ -257,9 +332,9 @@ function rankPwrAgentTools<T extends { name: string; description: string }, Defi
   let characters = JSON.stringify({ tools: result }).length;
   for (const tool of ranked) {
     if (result.length >= bounded) break;
-    const definition = definitionFor(tool);
+    const definition = definitionFor(tool, "ranked");
     const addedCharacters = JSON.stringify(definition).length + (result.length ? 1 : 0);
-    if (result.length && characters + addedCharacters > RANKED_RESULT_CHARACTER_BUDGET) break;
+    if (result.length && characters + addedCharacters > PWRAGENT_TOOL_SEARCH_RANKED_BUDGET) break;
     result.push(definition);
     characters += addedCharacters;
   }
@@ -288,7 +363,23 @@ function runPwrAgentToolSearch<T>(
 }
 
 export function searchPwrAgentMcpTools(catalog: AgentMcpTool[], args: Record<string, unknown>) {
-  return runPwrAgentToolSearch(args, (query, limit = 3) => rankPwrAgentTools(catalog, query, limit, (tool) => tool));
+  const result = runPwrAgentToolSearch(args, (query, limit = 3) =>
+    rankPwrAgentTools(catalog, query, limit, (tool, matchKind) => ({
+      ...tool,
+      description: compactSearchDescription(
+        tool.description,
+        matchKind === "exact" ? EXACT_MATCH_DESCRIPTION_MAX_CHARS : RANKED_MATCH_DESCRIPTION_MAX_CHARS,
+      ),
+      inputSchema: compactSearchSchema(
+        tool.inputSchema,
+        matchKind === "exact" ? EXACT_MATCH_PROPERTY_DESCRIPTION_MAX_CHARS : RANKED_MATCH_PROPERTY_DESCRIPTION_MAX_CHARS,
+      ),
+    })),
+  );
+  if (!result.ok) return result;
+  return agentToolSuccess(result.data, {
+    mcpContentItems: [{ type: "text", text: JSON.stringify(result.data) }],
+  });
 }
 
 export function buildPwrAgentToolSearchDefinition(
