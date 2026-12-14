@@ -1,8 +1,9 @@
 import fc from "fast-check";
 import { expect, it } from "vitest";
-import { ThreadSessionCache } from "../thread-session-cache";
+import { MAX_PREFETCHED_THREADS, MAX_VIEW_ONLY_THREADS, ThreadSessionCache } from "../thread-session-cache";
 
-const keys = Array.from({ length: 16 }, (_, index) => `codex:${index}`);
+// Enough threads to overflow both the viewed and the read-ahead pools.
+const keys = Array.from({ length: 24 }, (_, index) => `codex:${index}`);
 const idle = { interacted: false, lastTouchedAt: 0 };
 const session = fc.record({
   interacted: fc.boolean(),
@@ -57,8 +58,8 @@ it("matches full retention and indicator projections across updates, selection c
         // Read-ahead sessions have their own pool: they never take a viewed thread's slot.
         model = new Map([
           ...protectedKeys,
-          ...newest(viewOnly.filter(([, s]) => !s.prefetched), 10),
-          ...newest(viewOnly.filter(([, s]) => s.prefetched), 4),
+          ...newest(viewOnly.filter(([, s]) => !s.prefetched), MAX_VIEW_ONLY_THREADS),
+          ...newest(viewOnly.filter(([, s]) => s.prefetched), MAX_PREFETCHED_THREADS),
         ]);
       }
       const summary = cache.getSummary();
@@ -80,9 +81,9 @@ it("matches full retention and indicator projections across updates, selection c
 it("never evicts a viewed thread to keep a read-ahead one", () => {
   const cache = new ThreadSessionCache<Session>();
   for (const [index, id] of keys.slice(0, 10).entries()) cache.set(id, { ...idle, lastTouchedAt: index }, undefined, false);
-  for (const id of keys.slice(10, 16)) cache.set(id, { ...idle, lastTouchedAt: 100, prefetched: true }, undefined, false);
+  for (const id of keys.slice(10)) cache.set(id, { ...idle, lastTouchedAt: 100, prefetched: true }, undefined, false);
   expect(keys.slice(0, 10).every((id) => cache.get(id))).toBe(true);
-  expect(keys.slice(10).filter((id) => cache.get(id))).toHaveLength(4);
+  expect(keys.slice(10).filter((id) => cache.get(id))).toHaveLength(MAX_PREFETCHED_THREADS);
 });
 
 it("keeps the previously selected view ahead of equally recent idle sessions at the cap", () => {

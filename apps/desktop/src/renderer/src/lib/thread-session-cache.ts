@@ -22,9 +22,16 @@ type SessionIndicators = {
   staleThinkingRechecks: Record<string, number>;
 };
 
-const MAX_VIEW_ONLY_THREADS = 10;
-/** Read-ahead transcripts kept beyond the viewed ones, newest first. */
-const MAX_PREFETCHED_THREADS = 4;
+export const MAX_VIEW_ONLY_THREADS = 10;
+/**
+ * Read-ahead transcripts kept beyond the viewed ones, newest first. A memory
+ * guard, not a product rule: it matches the viewed pool, so reading ahead can
+ * at most double the transcripts a window holds. A smaller pool thrashed: one
+ * pass of the pointer up and down 8 rows re-read every transcript on every
+ * rest (32 reads for 4 passes), because each new read-ahead evicted the one
+ * the pointer would come back to.
+ */
+export const MAX_PREFETCHED_THREADS = MAX_VIEW_ONLY_THREADS;
 
 function isProtected(key: string, session: RetainedSession, selected?: string) {
   return key === selected || session.interacted || session.thinkingSinceAt !== undefined;

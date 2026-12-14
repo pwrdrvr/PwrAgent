@@ -8984,6 +8984,9 @@ export function useThreadSessionState(params: {
     // thread's read-ahead stale when it is opened mid-turn.
     openedTranscriptsRef.current.add(targetKey);
     updateSession(targetKey, (current) => ({ ...current, prefetched: true, lastTouchedAt: Date.now() }));
+    // Losing a tie for the read-ahead slots evicts it at once. Its read would
+    // then recreate it without the read-ahead mark, among the opened threads.
+    if (!sessionCache.get(targetKey)) return;
     prefetchInFlightRef.current = targetKey;
     void loadLatest(target).finally(() => {
       if (prefetchInFlightRef.current === targetKey) prefetchInFlightRef.current = undefined;
