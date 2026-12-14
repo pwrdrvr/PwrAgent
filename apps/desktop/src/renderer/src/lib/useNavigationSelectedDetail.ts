@@ -133,6 +133,7 @@ export function useNavigationSelectedDetail(params: {
           ref: selectedRef,
           federationTarget: currentParams.federationTarget,
           includeWorkspaceConfiguration: true,
+          workspaceDirectoryScope: "primary",
           knownRevision: canonical?.revision,
         }, consumerRef.current);
         if (sequenceRef.current !== sequence) return;

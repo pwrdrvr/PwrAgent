@@ -13,7 +13,12 @@ import type {
 import type { ListScheduledThreadActionsResponse } from "@pwragent/shared/contracts/scheduled-thread-actions";
 import { isThreadLinkNavigationQuery, NAVIGATION_QUERY_MAX_RESULT_BYTES } from "@pwragent/shared/contracts/navigation";
 import { NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD } from "@pwragent/shared/navigation-query-events";
-import { navigationQueryPageBudgetBytes } from "@pwragent/shared/navigation-remote-owner";
+import {
+  NAVIGATION_REMOTE_OWNER_MAX_BYTES,
+  navigationQueryPageBudgetBytes,
+  navigationQueueProjectionBudgetBytes,
+  navigationSelectedDetailBudgetBytes,
+} from "@pwragent/shared/navigation-remote-owner";
 import { isExplicitSettledPrRequest, navigationQueryKey } from "@pwragent/owner-core/navigation-query-projection";
 import { getMainLogger } from "../log";
 import { NavigationQueryError } from "./navigation-query-store";
@@ -526,10 +531,20 @@ export class NavigationQueryPool {
       const localPage = params.query.kind === "query" && !("remoteOwner" in page && page.remoteOwner);
       const bytes = localPage ? navigationQueryPageBudgetBytes(page as NavigationQueryPage)
         : Buffer.byteLength(JSON.stringify(page), "utf8");
-      // The budget is the owner's content. A viewer's `remoteOwner` block is
-      // retained and counted below, but it has its own cap.
-      if ((params.query.kind === "query" && !localPage ? navigationQueryPageBudgetBytes(page as NavigationQueryPage) : bytes)
-        > NAVIGATION_QUERY_MAX_RESULT_BYTES) {
+      // The budget is the owner's content. Viewer-stamped metadata (`remoteOwner`,
+      // remote `ref.ownerInstanceId`, and `thread.federation`) is retained and
+      // counted in `bytes` below, but has its own cap.
+      const ownerBytes = params.query.kind === "query"
+        ? (localPage ? bytes : navigationQueryPageBudgetBytes(page as NavigationQueryPage))
+        : isRemote && params.query.kind === "detail"
+          ? navigationSelectedDetailBudgetBytes(page as NavigationSelectedDetailResponse)
+          : isRemote && params.query.kind === "queue"
+            ? navigationQueueProjectionBudgetBytes(page as NavigationQueueProjection)
+            : bytes;
+      const viewerExactStampOverflow = isRemote
+        && (params.query.kind === "detail" || params.query.kind === "queue")
+        && bytes - ownerBytes > NAVIGATION_REMOTE_OWNER_MAX_BYTES;
+      if (ownerBytes > NAVIGATION_QUERY_MAX_RESULT_BYTES || viewerExactStampOverflow) {
         throw new NavigationQueryError("navigation_item_too_large", "Navigation page exceeds its result budget.");
       }
       if (params.read.loadedAt !== params.query.invalidationSequence) {

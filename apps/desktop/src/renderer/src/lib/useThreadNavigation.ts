@@ -7783,6 +7783,7 @@ export function useThreadNavigation(
       target: readRendererFederationTarget(),
       signal: actionAbortControllerRef.current.signal,
       includeWorkspaceConfiguration: true,
+      workspaceDirectoryScope: "primary",
     });
     const primary = getThreadPrimaryDirectory(detail.thread);
     const status = detail.workspaceDirectories?.find(

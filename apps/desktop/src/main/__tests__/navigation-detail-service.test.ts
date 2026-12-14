@@ -385,12 +385,13 @@ describe("NavigationDetailService", () => {
   async function checkLiveWorkerAtResponseBoundary(headroom: number, taskUnit: string) {
     const worker = { ...liveMonitor, task: taskUnit.repeat(512), monitorThreadId: "worker-thread", monitorTurnId: "worker-turn" };
     mocks.cards = [worker, ...failedMonitors(1, "Old alert")];
+    const primaryOnly = [{ id: "primary", kind: "local" as const, label: "primary", path: "/repo/primary" }];
     const status = { currentBranch: "main", recentCommits: [{ sha: "12345678", shortSha: "1234567", subject: "" }] };
-    const { detail } = await selectedWithSubAgents({ gitStatus: status });
+    const { detail } = await selectedWithSubAgents({ gitStatus: status, linkedDirectories: primaryOnly });
     const core = { ...detail, thread: { ...detail.thread, activeSubAgents: [] } };
     const coreBytes = Buffer.byteLength(JSON.stringify(core));
-    status.recentCommits[0]!.subject = "a".repeat(Math.floor((NAVIGATION_QUERY_MAX_RESULT_BYTES - coreBytes - headroom) / 3));
-    const { detail: nearLimit } = await selectedWithSubAgents({ gitStatus: status });
+    status.recentCommits[0]!.subject = "a".repeat(NAVIGATION_QUERY_MAX_RESULT_BYTES - coreBytes - headroom);
+    const { detail: nearLimit } = await selectedWithSubAgents({ gitStatus: status, linkedDirectories: primaryOnly });
     const shown = nearLimit.thread?.activeSubAgents?.[0];
     expect(shown).toMatchObject({ monitorId: worker.monitorId, monitorThreadId: worker.monitorThreadId, monitorTurnId: worker.monitorTurnId });
     expect(shown?.task.startsWith(taskUnit)).toBe(true);
@@ -552,9 +553,13 @@ describe("NavigationDetailService", () => {
     read.mockRejectedValueOnce(new Error("git failed"));
     await expect(service.readSelectedDetail(request, options)).rejects.toThrow("git failed");
     read.mockClear();
-    selected.linkedDirectories = Array.from({ length: 101 }, () => selected.linkedDirectories[0]!);
-    await expect(service.readSelectedDetail(request, options)).rejects.toMatchObject({ code: "navigation_item_too_large" });
-    expect(read).not.toHaveBeenCalled();
+    selected.linkedDirectories = Array.from({ length: 101 }, (_, index) => ({
+      id: String(index), kind: "local" as const, label: String(index), path: `/repo/${index}`,
+    }));
+    const bounded = await service.readSelectedDetail(request, options);
+    expect(bounded.workspaceDirectories).toHaveLength(100);
+    expect(bounded.workspaceDirectoriesIncomplete).toBe(true);
+    expect(read).toHaveBeenCalledTimes(100);
   });
 
   it.each([

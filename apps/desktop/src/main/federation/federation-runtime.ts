@@ -422,6 +422,7 @@ import {
   type NavigationLaunchpadConfigResponse,
   type NavigationSelectedDetailRequest,
   type NavigationSelectedDetailResponse,
+  NAVIGATION_QUERY_MAX_RESULT_BYTES,
   type NavigationSnapshot,
   type NavigationSnapshotTransportResponse,
   type NavigationThreadSummary,
@@ -599,7 +600,7 @@ import {
   recordRecentFileReferencePaths,
 } from "../storage/desktop-recents-service";
 import { DesktopMessagingBackendBridge } from "../messaging/desktop-backend-bridge";
-import { getDesktopNavigationQueryStore } from "../app-server/navigation-query-store";
+import { getDesktopNavigationQueryStore, NavigationQueryError } from "../app-server/navigation-query-store";
 import { getDesktopNavigationQueryPool } from "../app-server/navigation-query-pool";
 import {
   awaitStartupProviderCoverage,
@@ -4904,6 +4905,11 @@ export class DesktopFederationRuntime {
       }
       throw error;
     }
+    // Check the owner's raw payload before overwriting `ref.ownerInstanceId`
+    // and `thread.federation`, so an owner cannot hide bytes inside viewer-stamped fields.
+    if (Buffer.byteLength(JSON.stringify(response), "utf8") > NAVIGATION_QUERY_MAX_RESULT_BYTES) {
+      throw new NavigationQueryError("navigation_item_too_large", "Navigation page exceeds its result budget.");
+    }
     const instanceLabel = this.connectedPeerTargets().find(
       (peer) => peer.target.instanceId === target.instanceId,
     )?.label ?? target.instanceId;
@@ -4952,6 +4958,9 @@ export class DesktopFederationRuntime {
         { ...ownerRequest, ref: ownerRef },
         rpcOptions,
       );
+      if (Buffer.byteLength(JSON.stringify(response), "utf8") > NAVIGATION_QUERY_MAX_RESULT_BYTES) {
+        throw new NavigationQueryError("navigation_item_too_large", "Navigation page exceeds its result budget.");
+      }
       return {
         ...response,
         ref: { ...response.ref, ownerInstanceId: target.instanceId },
@@ -9996,7 +10005,8 @@ function localBackendOperations(
           detailResource: request.collection?.name === "stackLayers" ? "stackLayers" : undefined,
           identity: JSON.stringify([request.ref.backend, request.ref.threadId]),
           operation: JSON.stringify([request.knownRevision ?? null, request.probeWorkingStates === true,
-            request.includeWorkspaceConfiguration === true, request.collection ?? null, request.lookup ?? null, inlineEnvironmentActionRuns]), deadlineAt: rpcOptions?.deadlineAt,
+            request.includeWorkspaceConfiguration === true, request.workspaceDirectoryScope ?? "all",
+            request.collection ?? null, request.lookup ?? null, inlineEnvironmentActionRuns]), deadlineAt: rpcOptions?.deadlineAt,
           load: ({ signal }) => getDesktopNavigationDetailService().readSelectedDetail(request, { includePendingWakes: true,
             inlineEnvironmentActionRuns, signal }),
         }));

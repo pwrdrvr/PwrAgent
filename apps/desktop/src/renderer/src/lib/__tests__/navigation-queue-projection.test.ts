@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { NAVIGATION_QUERY_MAX_RESULT_BYTES } from "@pwragent/shared/contracts/navigation";
 import type { ComposerThreadOwner } from "@pwragent/shared/contracts/composer-drafts";
 import type { NavigationQueueProjection } from "@pwragent/shared/contracts/navigation";
 import type { ComposerQueuedTurnSnapshot } from "../../features/composer/useComposerDraftStore";
@@ -47,6 +48,25 @@ describe("independent complete FIFO projection", () => {
       entries: [{ ...entry, queueEntryId: `entry-${index}`, displayText: "x".repeat(200_000), position: index }] }));
     await expect(readCompleteNavigationQueue({ owner, read, isCancelled: () => false })).rejects.toThrow("memory budget");
     expect(read.mock.calls.length).toBeLessThan(NAVIGATION_QUEUE_MAX_PAGES);
+  });
+
+  it("admits a remote queue page whose owner content fills the 252 KiB budget before ownerInstanceId stamping", async () => {
+    const ownerBase: NavigationQueueProjection = {
+      protocol: 2,
+      ref: { backend: "codex", threadId: "thread" },
+      revision: "queue-revision",
+      readiness: "ready",
+      complete: true,
+      entries: [{ queueEntryId: "full", createdAt: 1, displayText: "", origin: "manual", position: 0 }],
+    };
+    const pad = NAVIGATION_QUERY_MAX_RESULT_BYTES - new TextEncoder().encode(JSON.stringify(ownerBase)).byteLength;
+    const stamped = projection({
+      entries: [{ ...ownerBase.entries[0]!, displayText: "q".repeat(pad) }],
+    });
+    expect(new TextEncoder().encode(JSON.stringify(stamped)).byteLength).toBeGreaterThan(NAVIGATION_QUERY_MAX_RESULT_BYTES);
+    const result = await readCompleteNavigationQueue({ owner, read: async () => stamped, isCancelled: () => false });
+    expect(result.entries).toHaveLength(1);
+    expect(result.entries[0]!.queueEntryId).toBe("full");
   });
 
   it("rejects duplicate entries across pages and another owner's unchanged baseline", async () => {
