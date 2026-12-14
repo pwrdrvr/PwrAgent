@@ -190,9 +190,7 @@ export class FederationRouter {
       const sourceRole = this.options.peerRole?.(params.sourcePeerId) ?? "full";
       const relayedContained =
         sourceRole !== "contained"
-        && Boolean(params.envelope.sourceInstanceId)
-        && params.envelope.sourceInstanceId !== params.sourcePeerId
-        && this.options.peerRole?.(params.envelope.sourceInstanceId) === "contained";
+        && this.isAuthenticatedContainedOrigin(params.envelope, params.sourcePeerId);
       this.options.auditRefusal?.({
         peerId: relayedContained ? params.envelope.sourceInstanceId : params.sourcePeerId,
         method: "method" in params.envelope ? params.envelope.method : params.envelope.kind,
@@ -204,6 +202,18 @@ export class FederationRouter {
     const result = roleFailure ?? await this.routeAuthorizedEnvelope({ ...params, beforeRefusalReply: audit });
     if (result.status === "rejected") audit();
     return result;
+  }
+
+  private isAuthenticatedContainedOrigin(
+    envelope: FederationProtocolEnvelope,
+    sourcePeerId: FederationInstanceId,
+  ): boolean {
+    return (
+      Boolean(envelope.sourceInstanceId)
+      && envelope.sourceInstanceId !== sourcePeerId
+      && this.authenticatesOrigin(envelope, sourcePeerId)
+      && this.options.peerRole?.(envelope.sourceInstanceId) === "contained"
+    );
   }
 
   /**
@@ -219,9 +229,7 @@ export class FederationRouter {
     const sourceContained = this.options.peerRole?.(sourcePeerId) === "contained";
     const originContained =
       !sourceContained
-      && Boolean(envelope.sourceInstanceId)
-      && envelope.sourceInstanceId !== sourcePeerId
-      && this.options.peerRole?.(envelope.sourceInstanceId) === "contained";
+      && this.isAuthenticatedContainedOrigin(envelope, sourcePeerId);
     if (!sourceContained && !originContained) return;
     const denied = envelope.kind === "request"
       ? originContained

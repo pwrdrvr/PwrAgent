@@ -1979,6 +1979,8 @@ export class DesktopFederationRuntime {
     FederationInstanceId,
     Map<FederationInstanceId, FederationPeerSummary>
   >();
+  /** Legacy test-harness directory sources injected without a transport sourcePeerId. */
+  private readonly syntheticPeerDirectorySources = new Set<FederationInstanceId>();
   /** Authenticated direct relay peer (`viaPeerId`) for each relayed peer in `remotePeerDirectory`. */
   private readonly remotePeerRoutes = new Map<
     FederationInstanceId,
@@ -2720,6 +2722,7 @@ export class DesktopFederationRuntime {
     this.connectedDefaultLabels = undefined;
     this.remotePeerDirectory.clear();
     this.remotePeerDirectoriesBySource.clear();
+    this.syntheticPeerDirectorySources.clear();
     this.remotePeerRoutes.clear();
     this.assignedRoles.clear();
     invalidatePeerActiveDependencies(this);
@@ -7032,10 +7035,24 @@ export class DesktopFederationRuntime {
     envelope: FederationProtocolEnvelope,
     sourcePeerId: FederationInstanceId,
   ): Promise<void> {
-    if (envelope.kind !== "request" && this.router?.checkPeerRole(envelope, sourcePeerId, () => appendFederationRefusalAudit(
-      path.join(resolveActiveProfileDir(), "state"), { peerId: sourcePeerId,
-        method: "method" in envelope ? envelope.method : envelope.kind,
-        role: "contained", createdAt: Date.now() }))) {
+    if (envelope.kind !== "request" && this.router?.checkPeerRole(envelope, sourcePeerId, () => {
+      const sourceRole = this.peerRole(sourcePeerId);
+      const relayedContained =
+        sourceRole !== "contained"
+        && Boolean(envelope.sourceInstanceId)
+        && envelope.sourceInstanceId !== sourcePeerId
+        && this.router?.authenticatesOrigin(envelope, sourcePeerId) === true
+        && this.peerRole(envelope.sourceInstanceId) === "contained";
+      appendFederationRefusalAudit(
+        path.join(resolveActiveProfileDir(), "state"),
+        {
+          peerId: relayedContained ? envelope.sourceInstanceId : sourcePeerId,
+          method: "method" in envelope ? envelope.method : envelope.kind,
+          role: relayedContained ? "contained" : sourceRole,
+          createdAt: Date.now(),
+        },
+      );
+    })) {
       return;
     }
     // Subscription relays authenticate their delegated subscriber and route
@@ -7668,6 +7685,21 @@ export class DesktopFederationRuntime {
     }
   }
 
+  private isAuthorizedPeerDirectorySource(
+    sourceId: FederationInstanceId,
+    requireConnectedNonGateway = true,
+  ): boolean {
+    if (this.isPeerLocallyRevoked(sourceId)) return false;
+    if (this.peerRole(sourceId) === "contained") return false;
+    const router = this.router;
+    if (!router) return true;
+    const gatewayId = this.configuredGatewayInstanceId();
+    if (sourceId === gatewayId) return true;
+    const sourceConnection = router.getConnection(sourceId);
+    if (!sourceConnection) return !requireConnectedNonGateway;
+    return sourceConnection.capabilities.includes("gateway_relay");
+  }
+
   private applyPeerDirectory(envelope: FederationProtocolEnvelope, sourcePeerId?: string): boolean {
     if (
       envelope.kind !== "notification" ||
@@ -7681,18 +7713,12 @@ export class DesktopFederationRuntime {
       throw new Error("Upgrade the PwrAgent gateway: legacy peer-directory snapshots are retired; bounded paging is required.");
     }
     if (sourcePeerId !== undefined) {
+      this.syntheticPeerDirectorySources.delete(sourcePeerId);
       if (sourcePeerId !== envelope.sourceInstanceId) return true;
-      const sourceConnection = this.router?.getConnection(sourcePeerId);
-      const unauthorizedSource =
-        this.peerRole(sourcePeerId) === "contained"
-        || (
-          sourceConnection !== undefined
-          && sourcePeerId !== this.gatewayInstanceId
-          && !sourceConnection.capabilities.includes("gateway_relay")
-        );
-      if (unauthorizedSource) {
+      if (!this.isAuthorizedPeerDirectorySource(sourcePeerId, true)) {
         if (this.remotePeerDirectoriesBySource.delete(sourcePeerId)) {
           this.reconcileRemotePeerDirectory({
+            changedSourcePeerId: sourcePeerId,
             disconnectReason: "Federation relay peer is no longer authorized to advertise peers.",
           });
         }
@@ -7700,6 +7726,9 @@ export class DesktopFederationRuntime {
       }
     }
     const source = sourcePeerId ?? envelope.sourceInstanceId;
+    if (sourcePeerId === undefined) {
+      this.syntheticPeerDirectorySources.add(source);
+    }
     let peers: FederationPeerSummary[];
     {
       let receiver = this.peerDirectoryReceivers.get(source);
@@ -7767,17 +7796,19 @@ export class DesktopFederationRuntime {
     }
 
     for (const [sourceId, entries] of orderedSources) {
-      if (this.peerRole(sourceId) === "contained") continue;
-      const sourceConnection = this.router?.getConnection(sourceId);
       if (
-        sourceConnection
-        && sourceId !== gatewayId
-        && !sourceConnection.capabilities.includes("gateway_relay")
+        !this.isAuthorizedPeerDirectorySource(
+          sourceId,
+          !this.syntheticPeerDirectorySources.has(sourceId),
+        )
       ) {
         continue;
       }
       for (const [peerId, candidate] of entries) {
         if (peerId === localInstanceId) continue;
+        if (this.isPeerLocallyRevoked(peerId)) continue;
+        const direct = Boolean(this.router?.getConnection(peerId));
+        if (direct && peerId !== sourceId) continue;
         const existing = nextPeers.get(peerId);
         const existingRoute = nextRoutes.get(peerId);
         const preferCandidate =
@@ -7802,7 +7833,7 @@ export class DesktopFederationRuntime {
           lastActivityAt: candidate.lastActivityAt ?? previous?.lastActivityAt,
           canRevoke: false,
         });
-        if (peerId !== sourceId && candidate.status === "connected") {
+        if (!direct && peerId !== sourceId && candidate.status === "connected") {
           nextRoutes.set(peerId, sourceId);
         } else {
           nextRoutes.delete(peerId);
@@ -7848,16 +7879,18 @@ export class DesktopFederationRuntime {
       this.remotePeerDirectory.set(peerId, peer);
       if (nextRoute) this.remotePeerRoutes.set(peerId, nextRoute);
 
+      const direct = Boolean(this.router?.getConnection(peerId));
       if (peer.status === "connected") {
-        if (previous?.status !== "connected") {
+        if (!direct && previous?.status !== "connected") {
           this.ptyService?.notifyPeerConnected(peerId);
           newlyRoutedPeers.push(peerId);
         } else {
-          if (previousRoutes.get(peerId) !== nextRoute) {
+          if (!direct && previousRoutes.get(peerId) !== nextRoute) {
             newlyRoutedPeers.push(peerId);
           }
           if (
-            peer.capabilities.includes(OUTPOST_HOST_POLICY_CAPABILITY)
+            previous?.status === "connected"
+            && peer.capabilities.includes(OUTPOST_HOST_POLICY_CAPABILITY)
             && (
               peer.permissionRole !== previous.permissionRole
               || (peer.lastConnectedAt !== undefined && peer.lastConnectedAt !== previous.lastConnectedAt)
@@ -7866,7 +7899,7 @@ export class DesktopFederationRuntime {
             policyReadInvalidated = true;
           }
         }
-      } else if (previous?.status === "connected" || this.rpcByPeer.has(peerId)) {
+      } else if (!direct && (previous?.status === "connected" || this.rpcByPeer.has(peerId))) {
         if (previous?.status === "connected") {
           this.ptyService?.notifyPeerDisconnected(peerId);
         }
@@ -7883,7 +7916,14 @@ export class DesktopFederationRuntime {
     // remain visible indefinitely.
     let labelsChanged = false;
     for (const peer of this.remotePeerDirectory.values()) {
-      if (this.publishPeerStatus(peer.id, peer.status, peer.unavailableReason, { deferLabelNotification: true })) {
+      if (this.router?.getConnection(peer.id)) {
+        if (this.publishPeerStatus(peer.id, "connected", undefined, { deferLabelNotification: true })) {
+          labelsChanged = true;
+        }
+        continue;
+      }
+      const status = this.isPeerLocallyRevoked(peer.id) ? "revoked" : peer.status;
+      if (this.publishPeerStatus(peer.id, status, peer.unavailableReason, { deferLabelNotification: true })) {
         labelsChanged = true;
       }
     }
@@ -7897,7 +7937,7 @@ export class DesktopFederationRuntime {
       this.disconnectRelayedPeer(peerId, options.disconnectReason);
       this.publishPeerStatus(
         peerId,
-        "disconnected",
+        this.isPeerLocallyRevoked(peerId) ? "revoked" : "disconnected",
         options.disconnectReason,
       );
     }
@@ -7906,13 +7946,17 @@ export class DesktopFederationRuntime {
       this.publishPeerLabelsChanged();
     }
     if (policyReadInvalidated) this.publishHealthChanged();
-    // Re-send any desired subscriptions for peers whose relayed route just came up.
+    // Re-send any desired and relayed subscriptions for peers whose relayed
+    // route just came up or changed.
     if (newlyRoutedPeers.length > 0) {
       const desired = this.aggregateDesiredEventSubscriptions();
       for (const peerId of newlyRoutedPeers) {
         const subscription = desired.get(peerId);
         if (subscription) {
           this.sendDesiredEventSubscription(peerId, subscription);
+        }
+        if (this.relayedEventSubscriptions?.size) {
+          this.replayRelayedEventSubscriptions(peerId);
         }
       }
     }

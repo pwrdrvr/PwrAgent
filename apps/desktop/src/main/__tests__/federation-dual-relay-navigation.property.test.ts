@@ -75,6 +75,7 @@ describe("Dual-mode cascading relay state-machine properties", () => {
             hubARelay: fc.boolean(),
             hubAContained: fc.boolean(),
             hubAAdvertises: fc.constantFrom("none" as const, "v2_full" as const, "v2_contained" as const, "legacy_full" as const, "disconnected" as const),
+            hubASendsLateFrameWhenOffline: fc.boolean(),
             hubBConnected: fc.boolean(),
             hubBAdvertises: fc.constantFrom("none" as const, "v2_full" as const, "disconnected" as const),
           }),
@@ -82,6 +83,7 @@ describe("Dual-mode cascading relay state-machine properties", () => {
         ),
         (steps) => {
           const stored = new Map<string, FederationPeerSummary>();
+          const publishedStatuses: Array<{ instanceId: string; status: string }> = [];
           const runtime = new DesktopFederationRuntime() as unknown as PropertyRuntime;
           const router = new FederationRouter({
             localInstanceId: LOCAL,
@@ -107,7 +109,10 @@ describe("Dual-mode cascading relay state-machine properties", () => {
               shortLabelFor: () => undefined,
             },
             scheduleOutpostModelProxyReconcileIfConfigured: () => {},
-            publishPeerStatus: () => false,
+            publishPeerStatus: (instanceId: string, status: string) => {
+              publishedStatuses.push({ instanceId, status });
+              return false;
+            },
             publishPeerLabelsChanged: () => {},
             publishHealthChanged: () => {},
           });
@@ -154,6 +159,7 @@ describe("Dual-mode cascading relay state-machine properties", () => {
           };
 
           for (const step of steps) {
+            publishedStatuses.length = 0;
             if (step.storedState === "none") {
               stored.delete(TARGET);
             } else {
@@ -182,7 +188,7 @@ describe("Dual-mode cascading relay state-machine properties", () => {
             registerHub(HUB_A, step.hubAConnected, step.hubARelay, step.hubAContained);
             registerHub(HUB_B, step.hubBConnected, true, false);
 
-            if (step.hubAConnected) {
+            if (step.hubAConnected || step.hubASendsLateFrameWhenOffline) {
               const entry = advertisedSummary(step.hubAAdvertises, "Via Hub A");
               runtime.applyPeerDirectory(
                 peerDirectoryEnvelope(HUB_A, LOCAL, entry ? [entry] : []),
@@ -209,12 +215,18 @@ describe("Dual-mode cascading relay state-machine properties", () => {
             const hubBLive = step.hubBConnected && step.hubBAdvertises === "v2_full";
 
             const visible = runtime.visiblePeers().find((peer) => peer.id === TARGET);
+            const targetPublished = publishedStatuses.filter((entry) => entry.instanceId === TARGET);
 
             if (step.directState !== "none") {
               expect(visible?.status).toBe("connected");
+              expect(targetPublished.every((entry) => entry.status === "connected")).toBe(true);
+              expect(runtime.buildPeerDirectory(HUB_A).some((peer) => peer.id === TARGET)).toBe(true);
+              expect(runtime.buildPeerDirectory(HUB_B).some((peer) => peer.id === TARGET)).toBe(true);
               if (step.directState === "v2") {
+                expect(visible?.navigationQueryProtocol).toBe(2);
                 expect(() => runtime.assertRemoteNavigationQueryProtocol({ scope: "remote", instanceId: TARGET })).not.toThrow();
               } else {
+                expect(visible?.navigationQueryProtocol).toBeUndefined();
                 expect(() => runtime.assertRemoteNavigationQueryProtocol({ scope: "remote", instanceId: TARGET }))
                   .toThrow(FederationNavigationUpgradeRequiredError);
               }
@@ -224,6 +236,7 @@ describe("Dual-mode cascading relay state-machine properties", () => {
               }, HUB_A)).toBe(false);
             } else if (locallyRevoked) {
               expect(visible?.status).toBe("revoked");
+              expect(targetPublished.some((entry) => entry.status === "connected")).toBe(false);
               expect(() => runtime.assertRemoteNavigationQueryProtocol({ scope: "remote", instanceId: TARGET }))
                 .toThrow(FederationPeerUnavailableError);
               expect(router.authenticatesOrigin({
@@ -236,15 +249,6 @@ describe("Dual-mode cascading relay state-machine properties", () => {
               }, HUB_B)).toBe(false);
             } else if (hubALive || hubBLive) {
               expect(visible?.status).toBe("connected");
-              if (step.storedState === "contained") {
-                expect(visible?.permissionRole).toBe("contained");
-              }
-              if (visible?.navigationQueryProtocol === 2) {
-                expect(() => runtime.assertRemoteNavigationQueryProtocol({ scope: "remote", instanceId: TARGET })).not.toThrow();
-              } else {
-                expect(() => runtime.assertRemoteNavigationQueryProtocol({ scope: "remote", instanceId: TARGET }))
-                  .toThrow(FederationNavigationUpgradeRequiredError);
-              }
               const authA = router.authenticatesOrigin({
                 id: "resp-a", kind: "response", requestId: "r", result: {},
                 protocolVersion: 1, sourceInstanceId: TARGET, targetInstanceId: LOCAL, hopCount: 1, createdAt: 1,
@@ -261,6 +265,23 @@ describe("Dual-mode cascading relay state-machine properties", () => {
               if (authB) {
                 expect(hubBLive).toBe(true);
                 expect(runtime.buildPeerDirectory(HUB_B).some((peer) => peer.id === TARGET)).toBe(false);
+              }
+              const expectedProtocol =
+                authA && step.hubAAdvertises === "legacy_full" ? undefined : 2;
+              const expectedContained =
+                step.storedState === "contained"
+                || (authA && step.hubAAdvertises === "v2_contained");
+              expect(visible?.navigationQueryProtocol).toBe(expectedProtocol);
+              if (expectedContained) {
+                expect(visible?.permissionRole).toBe("contained");
+              } else {
+                expect(visible?.permissionRole).not.toBe("contained");
+              }
+              if (expectedProtocol === 2) {
+                expect(() => runtime.assertRemoteNavigationQueryProtocol({ scope: "remote", instanceId: TARGET })).not.toThrow();
+              } else {
+                expect(() => runtime.assertRemoteNavigationQueryProtocol({ scope: "remote", instanceId: TARGET }))
+                  .toThrow(FederationNavigationUpgradeRequiredError);
               }
               expect(router.authenticatesOrigin({
                 id: "no-hop", kind: "response", requestId: "r", result: {},

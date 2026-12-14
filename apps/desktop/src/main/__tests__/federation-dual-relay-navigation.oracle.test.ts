@@ -1,5 +1,6 @@
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { FEDERATION_BACKEND_METHODS } from "@pwragent/federation/federation-backend-methods";
+import { appendFederationRefusalAudit } from "@pwragent/federation/federation-refusal-audit";
 import {
   FEDERATION_CAPABILITIES,
   FEDERATION_PROTOCOL_VERSION,
@@ -71,8 +72,10 @@ type RuntimeInternals = {
   unregisterGatewayConnection(connection: FederationGatewayConnection): void;
   buildPeerDirectory(recipientPeerId: string): FederationPeerSummary[];
   applyPeerDirectory(envelope: FederationProtocolEnvelope, sourcePeerId?: string): boolean;
+  unregisterPeer(peerId: string): void;
   visiblePeers(): FederationPeerSummary[];
   peerRole(peerId: string): FederationPeerRole;
+  onPeerStatusChanged: DesktopFederationRuntime["onPeerStatusChanged"];
   assertRemoteNavigationQueryProtocol: DesktopFederationRuntime["assertRemoteNavigationQueryProtocol"];
   remoteNavigationQueryPage: DesktopFederationRuntime["remoteNavigationQueryPage"];
   revokePeer: DesktopFederationRuntime["revokePeer"];
@@ -634,5 +637,442 @@ describe("Dual-mode cascading relay oracle", () => {
         M5_ID,
       ),
     ).toBe(false);
+  });
+
+  it("does not tear down a live direct peer when upstream broadcasts a stale disconnected entry, and does not resurrect revoked peers", async () => {
+    const db = openInMemoryStateDb();
+    onTestFinished(() => db.close());
+    const store = new FederationStore(db);
+    const outpostKeys = generateFederationIdentityKeyPair();
+    store.upsertPeer({
+      peer: {
+        id: OUTPOST_ID,
+        label: "Docker smoke outpost",
+        role: "client",
+        status: "connected",
+        capabilities: ["thread_navigation"],
+        pinnedPublicKeyPem: outpostKeys.publicKeyPem,
+      },
+      assignedRole: "contained",
+      updatedAt: 1,
+    });
+    const m5 = await createConfiguredRuntime(M5_ID, store, { mode: "dual", gatewayInstanceId: M4_ID });
+    m5.router!.registerConnection({
+      peerId: M4_ID,
+      capabilities: ["gateway_relay", "thread_navigation"],
+      peerDirectoryPaging: true,
+      navigationQueryProtocol: 2,
+      sendEnvelope: () => {},
+    });
+    m5.router!.registerConnection({
+      peerId: OUTPOST_ID,
+      capabilities: ["thread_navigation"],
+      peerDirectoryPaging: true,
+      navigationQueryProtocol: 2,
+      sendEnvelope: () => {},
+    });
+
+    const statuses: Array<{ instanceId: string; status: string }> = [];
+    const unsubscribe = m5.onPeerStatusChanged((instanceId, status) => {
+      statuses.push({ instanceId, status });
+    });
+    onTestFinished(unsubscribe);
+
+    // M4 still has a stale offline enrollment for Outpost and advertises it as disconnected.
+    m5.applyPeerDirectory(
+      peerDirectoryEnvelope(M4_ID, M5_ID, [
+        {
+          id: M4_ID,
+          label: "M4 Mini",
+          role: "gateway",
+          status: "connected",
+          capabilities: ["gateway_relay", "thread_navigation"],
+          navigationQueryProtocol: 2,
+        },
+        {
+          id: OUTPOST_ID,
+          label: "Linux / docker",
+          role: "client",
+          status: "disconnected",
+          capabilities: ["thread_navigation"],
+        },
+      ]),
+      M4_ID,
+    );
+
+    expect(statuses.filter((entry) => entry.instanceId === OUTPOST_ID)).toEqual([]);
+    expect(m5.visiblePeers().find((peer) => peer.id === OUTPOST_ID)?.status).toBe("connected");
+    expect(m5.buildPeerDirectory(M4_ID).some((peer) => peer.id === OUTPOST_ID && peer.status === "connected")).toBe(true);
+
+    // Locally revoking Outpost prevents a hub advertisement from publishing it as connected.
+    await m5.revokePeer(OUTPOST_ID);
+    statuses.length = 0;
+    m5.applyPeerDirectory(
+      peerDirectoryEnvelope(M4_ID, M5_ID, [
+        {
+          id: OUTPOST_ID,
+          label: "Docker smoke outpost",
+          role: "client",
+          status: "connected",
+          capabilities: ["thread_navigation"],
+          navigationQueryProtocol: 2,
+        },
+      ]),
+      M4_ID,
+    );
+    expect(statuses.filter((entry) => entry.instanceId === OUTPOST_ID && entry.status === "connected")).toEqual([]);
+    expect(m5.visiblePeers().find((peer) => peer.id === OUTPOST_ID)?.status).toBe("revoked");
+  });
+
+  it("authenticates relayed origin before contained enforcement and attributes refusal audits accurately", async () => {
+    const db = openInMemoryStateDb();
+    onTestFinished(() => db.close());
+    const store = new FederationStore(db);
+    const hubKeys = generateFederationIdentityKeyPair();
+    const siblingKeys = generateFederationIdentityKeyPair();
+    store.upsertPeer({
+      peer: {
+        id: M5_ID,
+        label: "M5 Dual Hub",
+        role: "dual",
+        status: "connected",
+        capabilities: ["gateway_relay", "thread_navigation"],
+        pinnedPublicKeyPem: hubKeys.publicKeyPem,
+      },
+      assignedRole: "full",
+      updatedAt: 1,
+    });
+    store.upsertPeer({
+      peer: {
+        id: SIBLING_ID,
+        label: "Sibling Client",
+        role: "client",
+        status: "connected",
+        capabilities: ["thread_navigation"],
+        pinnedPublicKeyPem: siblingKeys.publicKeyPem,
+      },
+      assignedRole: "full",
+      updatedAt: 1,
+    });
+
+    const m4 = await createConfiguredRuntime(M4_ID, store, { mode: "gateway" });
+    const siblingReplies: FederationProtocolEnvelope[] = [];
+    const hubReplies: FederationProtocolEnvelope[] = [];
+    m4.router!.registerConnection({
+      peerId: M5_ID,
+      capabilities: ["gateway_relay", "thread_navigation"],
+      relaySupported: true,
+      peerDirectoryPaging: true,
+      navigationQueryProtocol: 2,
+      sendEnvelope: (envelope) => hubReplies.push(envelope),
+    });
+    m4.router!.registerConnection({
+      peerId: SIBLING_ID,
+      capabilities: ["thread_navigation"],
+      peerDirectoryPaging: true,
+      navigationQueryProtocol: 2,
+      sendEnvelope: (envelope) => siblingReplies.push(envelope),
+    });
+    m4.applyPeerDirectory(
+      peerDirectoryEnvelope(M5_ID, M4_ID, [{
+        id: OUTPOST_ID,
+        label: "Docker smoke outpost",
+        role: "client",
+        status: "connected",
+        permissionRole: "contained",
+        capabilities: ["thread_navigation"],
+        navigationQueryProtocol: 2,
+      }]),
+      M5_ID,
+    );
+
+    const auditMock = vi.mocked(appendFederationRefusalAudit);
+    auditMock.mockClear();
+
+    // Unauthenticated spoof from full peer SIBLING claiming contained OUTPOST origin must fail
+    // with relay_origin_mismatch (not capability_denied) and audit SIBLING (role: full).
+    const spoofed = await m4.router!.routeEnvelope({
+      envelope: {
+        id: "spoof-req-1",
+        kind: "request",
+        method: FEDERATION_BACKEND_METHODS.getNavigationQueryPage,
+        params: { queryKey: "inbox" },
+        protocolVersion: FEDERATION_PROTOCOL_VERSION,
+        sourceInstanceId: OUTPOST_ID,
+        targetInstanceId: M4_ID,
+        hopCount: 0,
+        createdAt: Date.now(),
+      },
+      sourcePeerId: SIBLING_ID,
+    });
+    expect(spoofed.status).toBe("rejected");
+    if (spoofed.status === "rejected") {
+      expect(spoofed.code).toBe("relay_origin_mismatch");
+    }
+    expect(auditMock).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ peerId: SIBLING_ID, role: "full" }),
+    );
+
+    // Authenticated relayed disallowed notification from contained OUTPOST via full M5 must be
+    // refused and attributed to OUTPOST (role: contained), never M5.
+    auditMock.mockClear();
+    await m4.receiveEnvelope(
+      {
+        id: "relayed-bad-notif-1",
+        kind: "notification",
+        method: "federation.starMapArrangement",
+        params: {},
+        protocolVersion: FEDERATION_PROTOCOL_VERSION,
+        sourceInstanceId: OUTPOST_ID,
+        targetInstanceId: M4_ID,
+        hopCount: 1,
+        createdAt: Date.now(),
+      },
+      M5_ID,
+    );
+    expect(auditMock).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({
+        peerId: OUTPOST_ID,
+        method: "federation.starMapArrangement",
+        role: "contained",
+      }),
+    );
+  });
+
+  it("replays relayed event subscriptions onto the new next hop when a peer moves between dual hubs", async () => {
+    const HUB_B_ID = "pwr_bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const db = openInMemoryStateDb();
+    onTestFinished(() => db.close());
+    const store = new FederationStore(db);
+    const hubAKeys = generateFederationIdentityKeyPair();
+    const hubBKeys = generateFederationIdentityKeyPair();
+    const siblingKeys = generateFederationIdentityKeyPair();
+    for (const [id, label, role, pub] of [
+      [M5_ID, "Hub A", "dual", hubAKeys.publicKeyPem],
+      [HUB_B_ID, "Hub B", "dual", hubBKeys.publicKeyPem],
+      [SIBLING_ID, "Sibling", "client", siblingKeys.publicKeyPem],
+    ] as const) {
+      store.upsertPeer({
+        peer: {
+          id,
+          label,
+          role,
+          status: "connected",
+          capabilities: role === "dual" ? ["gateway_relay", "thread_navigation"] : ["thread_navigation"],
+          pinnedPublicKeyPem: pub,
+        },
+        assignedRole: "full",
+        updatedAt: 1,
+      });
+    }
+
+    const m4 = await createConfiguredRuntime(M4_ID, store, { mode: "gateway" });
+    const hubASent: FederationProtocolEnvelope[] = [];
+    const hubBSent: FederationProtocolEnvelope[] = [];
+    m4.router!.registerConnection({
+      peerId: M5_ID,
+      capabilities: ["gateway_relay", "thread_navigation"],
+      relaySupported: true,
+      peerDirectoryPaging: true,
+      navigationQueryProtocol: 2,
+      sendEnvelope: (envelope) => hubASent.push(envelope),
+    });
+    m4.router!.registerConnection({
+      peerId: HUB_B_ID,
+      capabilities: ["gateway_relay", "thread_navigation"],
+      relaySupported: true,
+      peerDirectoryPaging: true,
+      navigationQueryProtocol: 2,
+      sendEnvelope: (envelope) => hubBSent.push(envelope),
+    });
+    m4.router!.registerConnection({
+      peerId: SIBLING_ID,
+      capabilities: ["thread_navigation", "event_subscriptions"],
+      peerDirectoryPaging: true,
+      navigationQueryProtocol: 2,
+      sendEnvelope: () => {},
+    });
+
+    const outpostEntry: FederationPeerSummary = {
+      id: OUTPOST_ID,
+      label: "Docker smoke outpost",
+      role: "client",
+      status: "connected",
+      permissionRole: "contained",
+      capabilities: ["thread_navigation"],
+      navigationQueryProtocol: 2,
+    };
+    m4.applyPeerDirectory(peerDirectoryEnvelope(M5_ID, M4_ID, [outpostEntry]), M5_ID);
+
+    // Sibling subscribes to OUTPOST events via M4 while OUTPOST is behind Hub A.
+    await m4.receiveEnvelope(
+      {
+        id: "sub-1",
+        kind: "notification",
+        method: "federation.eventSubscription",
+        params: { eventClasses: ["navigation"], threadSelection: { kind: "all" } },
+        protocolVersion: FEDERATION_PROTOCOL_VERSION,
+        sourceInstanceId: SIBLING_ID,
+        targetInstanceId: OUTPOST_ID,
+        createdAt: Date.now(),
+      },
+      SIBLING_ID,
+    );
+    expect(hubASent.some((env) => env.kind === "notification" && env.method === "federation.eventSubscription" && env.targetInstanceId === OUTPOST_ID)).toBe(true);
+    expect(hubBSent.some((env) => env.kind === "notification" && env.method === "federation.eventSubscription" && env.targetInstanceId === OUTPOST_ID)).toBe(false);
+
+    // OUTPOST moves from Hub A to Hub B while staying connected.
+    m4.applyPeerDirectory(peerDirectoryEnvelope(HUB_B_ID, M4_ID, [outpostEntry]), HUB_B_ID);
+    m4.applyPeerDirectory(peerDirectoryEnvelope(M5_ID, M4_ID, []), M5_ID);
+
+    expect(
+      hubBSent.some(
+        (env) =>
+          env.kind === "notification"
+          && env.method === "federation.eventSubscription"
+          && env.sourceInstanceId === SIBLING_ID
+          && env.targetInstanceId === OUTPOST_ID,
+      ),
+    ).toBe(true);
+  });
+
+  it("rejects late peerDirectoryPage frames from disconnected or revoked non-gateway hubs and broadcasts unauthorized evictions", async () => {
+    const db = openInMemoryStateDb();
+    onTestFinished(() => db.close());
+    const store = new FederationStore(db);
+    const hubKeys = generateFederationIdentityKeyPair();
+    const siblingKeys = generateFederationIdentityKeyPair();
+    store.upsertPeer({
+      peer: {
+        id: M5_ID,
+        label: "M5 Dual Hub",
+        role: "dual",
+        status: "connected",
+        capabilities: ["gateway_relay", "thread_navigation"],
+        pinnedPublicKeyPem: hubKeys.publicKeyPem,
+      },
+      assignedRole: "full",
+      updatedAt: 1,
+    });
+    store.upsertPeer({
+      peer: {
+        id: SIBLING_ID,
+        label: "Sibling Client",
+        role: "client",
+        status: "connected",
+        capabilities: ["thread_navigation"],
+        pinnedPublicKeyPem: siblingKeys.publicKeyPem,
+      },
+      assignedRole: "full",
+      updatedAt: 1,
+    });
+
+    const m4 = await createConfiguredRuntime(M4_ID, store, { mode: "gateway" });
+    const siblingSent: FederationProtocolEnvelope[] = [];
+    m4.router!.registerConnection({
+      peerId: M5_ID,
+      capabilities: ["gateway_relay", "thread_navigation"],
+      relaySupported: true,
+      peerDirectoryPaging: true,
+      navigationQueryProtocol: 2,
+      sendEnvelope: () => {},
+    });
+    m4.router!.registerConnection({
+      peerId: SIBLING_ID,
+      capabilities: ["thread_navigation"],
+      peerDirectoryPaging: true,
+      navigationQueryProtocol: 2,
+      sendEnvelope: (envelope) => siblingSent.push(envelope),
+    });
+
+    const outpostPage = peerDirectoryEnvelope(M5_ID, M4_ID, [{
+      id: OUTPOST_ID,
+      label: "Docker smoke outpost",
+      role: "client",
+      status: "connected",
+      permissionRole: "contained",
+      capabilities: ["thread_navigation"],
+      navigationQueryProtocol: 2,
+    }]);
+
+    // Disconnect M5 first; a late buffered peerDirectoryPage must NOT resurrect OUTPOST.
+    m4.unregisterPeer(M5_ID);
+    m4.applyPeerDirectory(outpostPage, M5_ID);
+    expect(m4.visiblePeers().some((peer) => peer.id === OUTPOST_ID && peer.status === "connected")).toBe(false);
+
+    // Reconnect M5, advertise OUTPOST, then revoke M5; late frame must also be rejected.
+    m4.router!.registerConnection({
+      peerId: M5_ID,
+      capabilities: ["gateway_relay", "thread_navigation"],
+      relaySupported: true,
+      peerDirectoryPaging: true,
+      navigationQueryProtocol: 2,
+      sendEnvelope: () => {},
+    });
+    m4.applyPeerDirectory(outpostPage, M5_ID);
+    expect(m4.visiblePeers().some((peer) => peer.id === OUTPOST_ID && peer.status === "connected")).toBe(true);
+    await m4.revokePeer(M5_ID);
+    m4.applyPeerDirectory(outpostPage, M5_ID);
+    expect(m4.visiblePeers().some((peer) => peer.id === OUTPOST_ID && peer.status === "connected")).toBe(false);
+
+    // Also verify unauthorized source eviction broadcasts updated directory to remaining siblings.
+    const HUB_C_ID = "pwr_cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    const hubCKeys = generateFederationIdentityKeyPair();
+    store.upsertPeer({
+      peer: {
+        id: HUB_C_ID,
+        label: "Hub C",
+        role: "dual",
+        status: "connected",
+        capabilities: ["gateway_relay", "thread_navigation"],
+        pinnedPublicKeyPem: hubCKeys.publicKeyPem,
+      },
+      assignedRole: "full",
+      updatedAt: 1,
+    });
+    m4.router!.registerConnection({
+      peerId: HUB_C_ID,
+      capabilities: ["gateway_relay", "thread_navigation"],
+      relaySupported: true,
+      peerDirectoryPaging: true,
+      navigationQueryProtocol: 2,
+      sendEnvelope: () => {},
+    });
+    m4.server = {} as FederationGatewayWebSocketServer;
+    initializeAppState("bootstrap");
+    onTestFinished(() => disposeAppState());
+    m4.applyPeerDirectory(
+      peerDirectoryEnvelope(HUB_C_ID, M4_ID, [{
+        id: OUTPOST_ID,
+        label: "Docker smoke outpost",
+        role: "client",
+        status: "connected",
+        capabilities: ["thread_navigation"],
+        navigationQueryProtocol: 2,
+      }]),
+      HUB_C_ID,
+    );
+    siblingSent.length = 0;
+    // Strip gateway_relay from Hub C and deliver another frame; eviction must broadcast to SIBLING.
+    m4.router!.getConnection(HUB_C_ID)!.capabilities = ["thread_navigation"];
+    m4.applyPeerDirectory(
+      peerDirectoryEnvelope(HUB_C_ID, M4_ID, [{
+        id: OUTPOST_ID,
+        label: "Docker smoke outpost",
+        role: "client",
+        status: "connected",
+        capabilities: ["thread_navigation"],
+        navigationQueryProtocol: 2,
+      }]),
+      HUB_C_ID,
+    );
+    expect(m4.visiblePeers().some((peer) => peer.id === OUTPOST_ID && peer.status === "connected")).toBe(false);
+    expect(
+      siblingSent.some(
+        (env) => env.kind === "notification" && env.method === "federation.peerDirectoryPage",
+      ),
+    ).toBe(true);
   });
 });
