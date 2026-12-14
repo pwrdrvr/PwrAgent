@@ -923,8 +923,10 @@ export function diagnoseOutpostModelProxySetup(input: {
     );
     const desiredLabel = targetVersion ? `v${targetVersion}` : `v${MIN_OUTPOST_MODEL_SYNC_VERSION}+`;
     const npmSpec = targetVersion ? `pwragent@${targetVersion}` : "pwragent@latest";
+    // The Outpost Dockerfile copies `pwragent.tgz`; npm pack names the archive
+    // after the resolved version and prints that name last, so stage it.
     const upgradeCommand = installKind === "docker" || legacyIdentity
-      ? `npm pack ${npmSpec} && docker build -t pwragent-outpost:${targetVersion ?? "latest"} .`
+      ? `mv "$(npm pack ${npmSpec} | tail -n 1)" pwragent.tgz && docker build -t pwragent-outpost:${targetVersion ?? "latest"} .`
       : `npm install -g ${npmSpec}`;
     const whyNoSelfUpdate = installKind === "docker"
       ? "Docker Outposts can't update in place. Rebuild the image on its Docker host, then recreate the container with the same volume."
@@ -935,7 +937,7 @@ export function diagnoseOutpostModelProxySetup(input: {
           : peer.status !== "connected"
             ? `Wait for ${peer.label} to reconnect, or upgrade it on its host.`
             : peer.host?.outpost?.selfUpdateSupported === false
-              ? "Remote update is off on this Outpost, or the service user can't write its npm prefix. Upgrade it on its host."
+              ? "Remote update is off here, or the Outpost lacks a service manager that restarts it or a writable npm prefix. Upgrade it on its host."
               : "This build predates remote update. Upgrade it once on its host; later updates can run from here.";
     const cannotSync = missingSync || legacyIdentity;
     // A build at or past the sync release that still withholds sync is not

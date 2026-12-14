@@ -527,7 +527,7 @@ describe("diagnoseOutpostModelProxySetup", () => {
     expect(nonWritable).toHaveLength(1);
     expect(nonWritable[0]!.targetVersion).toBe("1.6.21");
     expect(nonWritable[0]!.upgradeCommand).toBe("npm install -g pwragent@1.6.21");
-    expect(nonWritable[0]!.remediation).toMatch(/Remote update is off on this Outpost, or the service user can't write its npm prefix/i);
+    expect(nonWritable[0]!.remediation).toMatch(/Remote update is off here, or the Outpost lacks a service manager that restarts it or a writable npm prefix/i);
 
     const offline = diagnoseOutpostModelProxySetup({
       federationMode: "gateway",

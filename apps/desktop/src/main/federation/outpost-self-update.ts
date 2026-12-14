@@ -113,7 +113,12 @@ export function detectOutpostInstallEnvironment(options?: {
     return { installKind: "unknown", selfUpdateSupported: false };
   }
 
-  if (env.PWRAGENT_OUTPOST_SELF_UPDATE === "off") {
+  // An update ends by exiting for a restart, so offer it only when something
+  // will start the process again: a systemd service (which sets INVOCATION_ID)
+  // or an operator who says their supervisor does. A hand-run Outpost would
+  // otherwise install, exit and stay down.
+  const supervised = env.PWRAGENT_OUTPOST_SELF_UPDATE === "on" || Boolean(env.INVOCATION_ID);
+  if (env.PWRAGENT_OUTPOST_SELF_UPDATE === "off" || !supervised) {
     return {
       installKind: "npm",
       selfUpdateSupported: false,
@@ -164,6 +169,22 @@ const VALID_OUTPOST_UPDATE_STATUSES = new Set<TriggerOutpostUpdateResponse["stat
  * Derives user-facing text strictly on the host from validated status/versions so
  * a compromised or malfunctioning Outpost cannot crash the renderer or spoof UI text.
  */
+/**
+ * Host-owned copy for an update request that ended without a reply. An error
+ * envelope from the Outpost carries its `code` and the Outpost's own text, so,
+ * like a reply's message, that text is never shown; a local timeout or send
+ * failure is described by what happened here.
+ */
+export function describeTriggerOutpostUpdateFailure(error: unknown): string {
+  if (error && typeof error === "object" && typeof (error as { code?: unknown }).code === "string") {
+    return "The Outpost refused the update request. Check that it is enrolled on this host and try again.";
+  }
+  if (error instanceof Error && /timed out/iu.test(error.message)) {
+    return "The Outpost didn't answer in time. It may still be installing; check its version once it reconnects.";
+  }
+  return "Could not reach the Outpost to start the update. Try again once it reconnects.";
+}
+
 export function normalizeTriggerOutpostUpdateReply(
   reply: unknown,
   fallback: { currentVersion?: string; targetVersion: string },
@@ -289,7 +310,7 @@ export function registerOutpostSelfUpdate(
         targetVersion,
         message: environment.installKind === "docker"
           ? "Containerized Outposts cannot self-update in place; rebuild or pull the container image on the Docker host."
-          : "This Outpost installation is not writable for automatic npm self-update.",
+          : "This Outpost can't update itself: it needs a writable npm prefix and a service manager that restarts it.",
       };
     }
 

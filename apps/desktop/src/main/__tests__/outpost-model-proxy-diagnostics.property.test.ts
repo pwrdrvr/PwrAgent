@@ -135,6 +135,10 @@ async function replayManagerScenario(commands: readonly ManagerCommand[]): Promi
 
   // Oracle state for unmatched listener rejections per endpoint key.
   const expectedRejections = new Map<string, number>();
+  // What each listening endpoint serves. A stale-token 403 describes the route
+  // set it was refused against; once that set changes (a peer enrolls or
+  // leaves, a token rotates), the alert no longer applies.
+  const servedRoutes = new Map<string, string>();
 
   for (const [step, cmd] of commands.entries()) {
     switch (cmd.kind) {
@@ -211,6 +215,19 @@ async function replayManagerScenario(commands: readonly ManagerCommand[]): Promi
     for (const key of [...expectedRejections.keys()]) {
       if (!listeners.get(key)?.active) expectedRejections.delete(key);
     }
+    for (const key of [...servedRoutes.keys()]) {
+      if (!listeners.get(key)?.active) servedRoutes.delete(key);
+    }
+    for (const [key, listener] of listeners) {
+      if (!listener.active) continue;
+      const served = listener.routes
+        .map((route) => `${route.id}\0${route.authorizedPeerId}\0${route.placeholder}`)
+        .sort()
+        .join("\n");
+      const previous = servedRoutes.get(key);
+      if (previous !== undefined && previous !== served) expectedRejections.delete(key);
+      servedRoutes.set(key, served);
+    }
 
     const snap = manager.snapshot();
 
@@ -249,6 +266,17 @@ describe("MBT: OutpostModelProxyManager rejections, ports, and all_outposts", ()
       ),
       { numRuns: MBT_RUNS },
     );
+  });
+
+  it("pinned counterexample: a new enrolled route clears the listener's stale-token 403s", async () => {
+    // Enrolling B changes who the listener serves, so A's earlier unmatched
+    // rejection no longer describes it; the manager drops it on the route change.
+    await replayManagerScenario([
+      { kind: "enroll", peer: PEER_A },
+      { kind: "allProxy", enabled: true, listenHost: "127.0.0.1", listenPort: 8787 },
+      { kind: "unmatched403", port: 8787 },
+      { kind: "enroll", peer: PEER_B },
+    ]);
   });
 
   it("pinned counterexample: reserves configured all_outposts port even when disabled with zero enrolled peers", async () => {
@@ -636,7 +664,7 @@ describe("MBT: registerOutpostSelfUpdate concurrency and restart window", () => 
     expect(result.replies.map((r) => r.status)).toEqual(["failed", "updated"]);
 
     const env = detectOutpostInstallEnvironment({
-      env: {},
+      env: { INVOCATION_ID: "systemd-unit" },
       argv: ["node", "/opt/homebrew/bin/pwragent"],
       existsSync: (target) => target === "/opt/homebrew/bin",
       realpathSync: () => "/opt/homebrew/lib/node_modules/pwragent/bin/pwragent.js",

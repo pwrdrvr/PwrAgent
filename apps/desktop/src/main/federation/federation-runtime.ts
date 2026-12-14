@@ -64,7 +64,11 @@ import {
 } from "./outpost-model-proxy-manager";
 import { OUTPOST_SYNC_CAPABILITY, OUTPOST_SYNC_METHOD, OutpostModelSync, registerOutpostModelSync,
   type ProxyDeclaration } from "./outpost-model-sync";
-import { normalizeTriggerOutpostUpdateReply, registerOutpostSelfUpdate } from "./outpost-self-update";
+import {
+  describeTriggerOutpostUpdateFailure,
+  normalizeTriggerOutpostUpdateReply,
+  registerOutpostSelfUpdate,
+} from "./outpost-self-update";
 import {
   isStrictOutpostSemver,
   isValidOutpostUpdateTargetVersion,
@@ -3062,7 +3066,7 @@ export class DesktopFederationRuntime {
         status: "failed",
         currentVersion: peer.host?.appVersion,
         targetVersion,
-        message: error instanceof Error ? error.message : "Could not trigger Outpost update.",
+        message: describeTriggerOutpostUpdateFailure(error),
       };
     }
   }
@@ -5590,7 +5594,12 @@ export class DesktopFederationRuntime {
     registerOutpostSelfUpdate(router, {
       pinnedGatewayOnOutpost,
       currentVersion: () => app.getVersion(),
-      requestRestart: () => app.quit(),
+      // A restart, not a stop: the headless host exits with its restart code
+      // so the supervisor starts the installed version.
+      requestRestart: () => {
+        app.relaunch();
+        app.quit();
+      },
     });
     router.registerNotificationHandler(FEDERATION_PEER_ROLE_CHANGED_METHOD, (envelope, sourcePeerId) =>
       this.receivePeerRoleChanged(envelope, sourcePeerId));

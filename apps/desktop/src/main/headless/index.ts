@@ -28,7 +28,7 @@ export async function shutdownHeadlessHost(source: string) {
 
 export async function startHeadlessHost(runtime = readNodeRuntimeMetadata(), options: {
   manageSignals?: boolean; exitedRuntimeInstanceIds?: readonly string[]; factoryBuilderWorkspaceRoot?: string;
-  remoteProjectWorkspaceRoot?: string; onQuit?: () => void;
+  remoteProjectWorkspaceRoot?: string; onQuit?: () => void; onRelaunch?: () => void;
 } = {}) {
   if (!runtime) throw new Error("The headless runtime manifest is missing. Run build:headless before starting the Node host.");
   const decision = resolveProfileBootDecision();
@@ -46,7 +46,10 @@ export async function startHeadlessHost(runtime = readNodeRuntimeMetadata(), opt
     process.on("SIGTERM", signal);
   }
   process.once("exit", () => { if (isAppStateInitialized()) { try { disposeOwnerServicesSync(); } finally { disposeAppState(); } } });
-  const host = createHeadlessOwnerHostServices({ runtime, profileDirectory, onQuit: options.onQuit ?? (() => signal("owner-request")), runtimePolicy });
+  const host = createHeadlessOwnerHostServices({
+    runtime, profileDirectory, onQuit: options.onQuit ?? (() => signal("owner-request")),
+    ...(options.onRelaunch ? { onRelaunch: options.onRelaunch } : {}), runtimePolicy,
+  });
   try {
     const services = await startOwnerServices(host, { bootMode: "active-profile", startedAt: Date.now() });
     for (const error of await services.settings.readFederationKeyAccessErrors()) {

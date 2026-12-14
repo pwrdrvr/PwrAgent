@@ -1,6 +1,7 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { FederationRouter } from "@pwragent/federation/federation-router";
 import {
@@ -8,6 +9,7 @@ import {
   OUTPOST_SELF_UPDATE_CAPABILITY,
   OUTPOST_SELF_UPDATE_METHOD,
 } from "@pwragent/shared/contracts/federation";
+import { diagnoseOutpostModelProxySetup } from "@pwragent/shared/outpost-model-proxy";
 import { collectFederationHostInfo } from "../federation/federation-host-info";
 import {
   detectOutpostInstallEnvironment,
@@ -80,7 +82,7 @@ describe("Outpost host metadata and gateway-pinned self-update", () => {
     })).toEqual({ installKind: "docker", selfUpdateSupported: false });
 
     expect(detectOutpostInstallEnvironment({
-      env: {},
+      env: { INVOCATION_ID: "systemd-unit" },
       argv: ["node", "/home/user/.npm/node_modules/pwragent/bin/pwragent.js"],
       existsSync: () => false,
       realpathSync: (target) => target,
@@ -92,8 +94,25 @@ describe("Outpost host metadata and gateway-pinned self-update", () => {
       globalInstall: false,
     });
 
+    // An update ends in an exit for restart. Run by hand, with nothing to start
+    // it again, the Outpost would stay down, so it does not offer the update;
+    // an operator can vouch for another supervisor.
+    for (const [env, supported] of [
+      [{}, false],
+      [{ PWRAGENT_OUTPOST_SELF_UPDATE: "on" }, true],
+      [{ INVOCATION_ID: "systemd-unit", PWRAGENT_OUTPOST_SELF_UPDATE: "off" }, false],
+    ] as const) {
+      expect(detectOutpostInstallEnvironment({
+        env,
+        argv: ["node", "/home/user/.npm/node_modules/pwragent/bin/pwragent.js"],
+        existsSync: () => false,
+        realpathSync: (target) => target,
+        isWritable: () => true,
+      }).selfUpdateSupported, JSON.stringify(env)).toBe(supported);
+    }
+
     expect(detectOutpostInstallEnvironment({
-      env: {},
+      env: { INVOCATION_ID: "systemd-unit" },
       argv: ["node", "/home/user/.npm-global/bin/pwragent"],
       existsSync: (target) => target === "/home/user/.npm-global/bin",
       realpathSync: () => "/home/user/.npm-global/lib/node_modules/pwragent/bin/pwragent.js",
@@ -300,5 +319,58 @@ describe("Outpost host metadata and gateway-pinned self-update", () => {
     });
     host.application.quit();
     expect(onQuit).toHaveBeenCalledTimes(1);
+  });
+
+  it("stages the packed archive under the name the Outpost Dockerfile copies", () => {
+    // Before: `npm pack pwragent@X && docker build .` left pwragent-X.tgz
+    // beside a Dockerfile that copies pwragent.tgz, so the build failed or
+    // rebuilt the old package.
+    const repoRoot = fileURLToPath(new URL("../../../../../", import.meta.url));
+    const dockerfile = readFileSync(path.join(repoRoot, "packages/pwragent/Dockerfile"), "utf8");
+    const copied = /^COPY\s+(\S+\.tgz)\s/mu.exec(dockerfile)?.[1];
+    expect(copied).toBeDefined();
+    for (const localAppVersion of ["1.6.22", undefined]) {
+      const [diagnostic] = diagnoseOutpostModelProxySetup({
+        federationMode: "gateway",
+        localMemberRole: "full",
+        ...(localAppVersion ? { localAppVersion } : {}),
+        peers: [{
+          id: "4f9b407d-2bb9-4893-9b98-28b88952a3de",
+          label: "Docker smoke outpost",
+          role: "client",
+          permissionRole: "contained",
+          status: "connected",
+          capabilities: [],
+          canRevoke: true,
+          host: { appVersion: "1.6.18", outpost: { kind: "outpost", installKind: "docker", selfUpdateSupported: false } },
+        }],
+        proxies: [],
+      });
+      const command = diagnostic!.upgradeCommand!;
+      const staged = command.split(" && docker build")[0]!;
+      expect(staged, command).toMatch(new RegExp(`^mv "\\$\\(npm pack pwragent@${localAppVersion ?? "latest"} \\| tail -n 1\\)" ${copied!.replace(".", "\\.")}$`, "u"));
+    }
+  });
+
+  it("hands an applied update a restart: relaunch marks the exit before quit stops the daemon", () => {
+    const profileDirectory = mkdtempSync(path.join(os.tmpdir(), "pwragent-headless-relaunch-"));
+    dirs.push(profileDirectory);
+    const runtime = { version: "1.6.21", isPackaged: true, appRoot: profileDirectory, resourcesPath: profileDirectory };
+    const calls: string[] = [];
+    const host = createHeadlessOwnerHostServices({
+      runtime,
+      profileDirectory,
+      onQuit: () => calls.push("quit"),
+      onRelaunch: () => calls.push("relaunch"),
+    });
+    // Before: self-update called quit() alone, the daemon exited 0, and the
+    // example unit's Restart=on-failure left the Outpost down.
+    host.application.relaunch();
+    host.application.quit();
+    expect(calls).toEqual(["relaunch", "quit"]);
+
+    // A host with no supervisor hook still refuses to pretend it can relaunch.
+    const bare = createHeadlessOwnerHostServices({ runtime, profileDirectory, onQuit: () => undefined });
+    expect(() => bare.application.relaunch()).toThrow(/requires the desktop host/);
   });
 });

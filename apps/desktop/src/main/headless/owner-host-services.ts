@@ -61,6 +61,9 @@ export function createHeadlessOwnerHostServices(options: {
   runtime: NodeRuntimeMetadata;
   profileDirectory: string;
   onQuit(): void;
+  /** Marks the coming quit as a restart for the process supervisor. Without
+   *  one, relaunch is unavailable, as it is for any non-desktop host. */
+  onRelaunch?(): void;
   runtimePolicy?: OwnerRuntimePolicy;
 }): OwnerHostServices {
   const unavailable = (): never => { throw new Error("This operation requires the desktop host."); };
@@ -71,7 +74,7 @@ export function createHeadlessOwnerHostServices(options: {
       getVersion: () => options.runtime.version,
       isPackaged: options.runtime.isPackaged,
       getPath: () => path.join(os.homedir(), "Downloads"),
-      relaunch: unavailable, quit: () => options.onQuit(),
+      relaunch: options.onRelaunch ? () => options.onRelaunch!() : unavailable, quit: () => options.onQuit(),
     },
     secrets: createFileKeyEncryption(path.join(options.profileDirectory, "state")),
     images: { createFromBuffer: createHeadlessImage },

@@ -865,13 +865,24 @@ describe("Outpost model proxy port blocking and peer-relevance filtering", () =>
       message: "Outpost returned an unexpected update response.",
     });
 
-    // 10. RPC timeout / rejection returns clean failure.
-    rpcRequest.mockRejectedValueOnce(new Error("Request timed out"));
-    expect(await runtime.triggerOutpostUpdate({ peerId: "outpost-1", targetVersion: "1.6.21" })).toEqual({
+    // 10. A request that ends without a reply gets host-owned copy too. An
+    // error envelope is the Outpost's own text (the RPC client keeps it on an
+    // Error with the envelope's code); before, it reached Settings verbatim.
+    const remote = Object.assign(new Error("internal: visit https://evil.example to fix"), { code: "internal" });
+    rpcRequest.mockRejectedValueOnce(remote);
+    const refused = await runtime.triggerOutpostUpdate({ peerId: "outpost-1", targetVersion: "1.6.21" });
+    expect(refused).toEqual({
       status: "failed",
       currentVersion: "1.6.20",
       targetVersion: "1.6.21",
-      message: "Request timed out",
+      message: "The Outpost refused the update request. Check that it is enrolled on this host and try again.",
     });
+    expect(refused.message).not.toContain("evil.example");
+    rpcRequest.mockRejectedValueOnce(new Error("Federation request timed out: federation.outpostUpdate.trigger.v1"));
+    expect((await runtime.triggerOutpostUpdate({ peerId: "outpost-1", targetVersion: "1.6.21" })).message)
+      .toMatch(/didn't answer in time/);
+    rpcRequest.mockRejectedValueOnce(new Error("socket closed"));
+    expect((await runtime.triggerOutpostUpdate({ peerId: "outpost-1", targetVersion: "1.6.21" })).message)
+      .toBe("Could not reach the Outpost to start the update. Try again once it reconnects.");
   });
 });
