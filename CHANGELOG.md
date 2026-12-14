@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.6.22 - 2026-12-14
+
+- Outposts - Diagnose model proxy setup from Settings with targeted fixes for version, provider, and token problems. Update compatible remote Outposts from the same screen.
+- Federation and Continue After - Cut duplicate requests on slow links, combine dependency wakeups, and show why a Mark Done wait is held or which prerequisite needs operator action.
+- Threads - Automatically archive orphaned Claude threads when their upstream session is deleted. Keep sub-agents out of child-thread folding controls and hide the Unpinned divider in projects without pins.
+- Codex and Token Miser - Improve usage accounting across requests, compaction, and reviews. Detect repeated short waits, reduce oversized tool output, and compact before context tier thresholds or sleep.
+- Git and MCP - Reduce redundant pull request refreshes and MCP mounts, and stop repeating launches that are blocked on authentication.
+
 ## v1.6.21 - 2026-12-13
 
 - Threads - Filter by Held, Waiting, or Failed state or by directory. Settle and unsettle individual threads in sub-thread groups, and open the To-dos rail when revealing waits or empty stacks.
