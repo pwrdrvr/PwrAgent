@@ -1120,3 +1120,139 @@ describe("prompt-cache-aware idle compaction", () => {
     expect(step.state.lastActivityAt).toBeUndefined();
   });
 });
+
+describe("pre-sleep compaction on wait registration", () => {
+  const preSleepTrigger = 150_000;
+  const threshold = { triggerTokens: 409_600, rearmTokens: 368_640, duringTurn: "steer" as const };
+
+  it("never steers mid-turn, compacts on clean turn end above preSleepTriggerTokens, and never holds threshold compaction on refusal/no-shrink", () => {
+    fc.assert(fc.property(
+      fc.integer({ min: 0, max: 409_599 }),
+      fc.integer({ min: 0, max: 409_599 }),
+      fc.constantFrom<"completed" | "failed" | "cancelled">("completed", "failed", "cancelled"),
+      fc.constantFrom<"yes" | "blocked" | "unsupported">("yes", "blocked", "unsupported"),
+      fc.constantFrom<"accept-shrink" | "accept-no-shrink" | "refuse" | "defer">("accept-shrink", "accept-no-shrink", "refuse", "defer"),
+      fc.boolean(),
+      (initialFill, finalFill, outcome, canStart, dispatchResult, reportsFillOnNextTurn) => {
+        const runningCtx: AutoCompactionContext = {
+          turnRunning: true,
+          turnId: "t1",
+          canSteer: true,
+          canStart,
+          ...(reportsFillOnNextTurn ? { reportsFillOnNextTurn: true } : {}),
+        };
+        const idleCtx: AutoCompactionContext = {
+          turnRunning: false,
+          canSteer: true,
+          canStart,
+          ...(reportsFillOnNextTurn ? { reportsFillOnNextTurn: true } : {}),
+        };
+        let step = stepAutoCompaction(INITIAL_AUTO_COMPACTION_STATE, { kind: "turn-started", turnId: "t1" });
+        step = stepAutoCompaction(step.state, {
+          kind: "fill",
+          usedTokens: initialFill,
+          threshold,
+          context: runningCtx,
+        });
+        step = stepAutoCompaction(step.state, {
+          kind: "wait-registered",
+          preSleepTriggerTokens: preSleepTrigger,
+          context: runningCtx,
+        });
+        // Never steers or starts mid-turn for pre-sleep.
+        expect(step.command).toBeUndefined();
+        expect(step.state.phase).toBe("armed");
+        expect(step.state.preSleepPending).toBe(true);
+
+        // A subsequent sub-threshold fill before turn end preserves preSleepPending.
+        step = stepAutoCompaction(step.state, {
+          kind: "fill",
+          usedTokens: finalFill,
+          threshold,
+          context: runningCtx,
+        });
+        expect(step.command).toBeUndefined();
+        expect(step.state.preSleepPending).toBe(true);
+
+        // Turn finishes.
+        step = stepAutoCompaction(step.state, {
+          kind: "turn-ended",
+          turnId: "t1",
+          outcome,
+          now: 10_000,
+          context: idleCtx,
+        });
+        const shouldStart = outcome === "completed" && canStart === "yes" && finalFill >= preSleepTrigger;
+        if (!shouldStart) {
+          expect(step.command).toBeUndefined();
+          expect(step.state.phase).toBe("armed");
+          expect(step.state.preSleepPending).toBeUndefined();
+          return;
+        }
+        expect(step.command).toEqual({
+          kind: "start-compact",
+          usedTokens: finalFill,
+          triggerTokens: preSleepTrigger,
+          reason: "pre-sleep",
+        });
+        expect(step.state.phase).toBe("starting");
+
+        if (dispatchResult === "refuse") {
+          step = stepAutoCompaction(step.state, { kind: "dispatch-refused", context: idleCtx });
+          expect(step.state.phase).toBe("armed");
+          expect(step.state.heldReason).toBeUndefined();
+        } else if (dispatchResult === "defer") {
+          step = stepAutoCompaction(step.state, { kind: "dispatch-deferred" });
+          expect(step.state.phase).toBe("armed");
+          expect(step.state.preSleepPending).toBeUndefined();
+        } else {
+          step = stepAutoCompaction(step.state, {
+            kind: "dispatch-accepted",
+            turnId: "c1",
+            context: { ...runningCtx, turnId: "c1" },
+          });
+          step = stepAutoCompaction(step.state, {
+            kind: "turn-ended",
+            turnId: "c1",
+            outcome: "completed",
+            now: 12_000,
+            context: idleCtx,
+          });
+          if (!reportsFillOnNextTurn) {
+            step = stepAutoCompaction(step.state, {
+              kind: "fill",
+              usedTokens: dispatchResult === "accept-shrink" ? Math.max(0, finalFill - 1) : finalFill,
+              threshold,
+              context: idleCtx,
+            });
+          }
+          expect(step.state.phase).toBe("armed");
+          expect(step.state.heldReason).toBeUndefined();
+        }
+      },
+    ));
+  });
+
+  it("compacts immediately when wait-registered arrives on an already-idle thread above preSleepTriggerTokens", () => {
+    const idleCtx: AutoCompactionContext = { turnRunning: false, canSteer: false, canStart: "yes" };
+    let step = stepAutoCompaction(INITIAL_AUTO_COMPACTION_STATE, {
+      kind: "fill",
+      usedTokens: 200_000,
+      threshold,
+      context: idleCtx,
+    });
+    expect(step.command).toBeUndefined();
+    step = stepAutoCompaction(step.state, {
+      kind: "wait-registered",
+      preSleepTriggerTokens: preSleepTrigger,
+      context: idleCtx,
+    });
+    expect(step.command).toEqual({
+      kind: "start-compact",
+      usedTokens: 200_000,
+      triggerTokens: preSleepTrigger,
+      reason: "pre-sleep",
+    });
+    expect(step.state.phase).toBe("starting");
+  });
+});

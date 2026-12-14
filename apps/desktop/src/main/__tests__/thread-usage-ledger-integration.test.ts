@@ -848,6 +848,344 @@ describe("DesktopBackendRegistry", () => {
     }
   });
 
+  it("steers an active Codex turn with tight-polling guidance on consecutive empty functionCallOutput waits", async () => {
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["turn/start", "turn/steer"] },
+    });
+    const upsertThreadToolInvocation = vi.fn(
+      async (params: { invocation: ThreadToolInvocationRecord }) => params.invocation,
+    );
+    const claim = vi.fn(() => true);
+    const overlayStore = {
+      ...createOverlayStoreMock({ executionMode: "full-access" }),
+      claimMonitorJobSuggestion: claim,
+      upsertThreadToolInvocation,
+    };
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      overlayStore: overlayStore as never,
+    });
+    const now = vi.spyOn(Date, "now");
+    try {
+      const turn = await registry.startTurn({
+        backend: "codex",
+        threadId: "thread-1",
+        input: [{ type: "text", text: "Wait for build" }],
+      });
+      const steer = vi.spyOn(registry, "steerTurn");
+      const record = registryModules(registry).threadUsageLedger.recordToolInvocationAccounting
+        .bind(registryModules(registry).threadUsageLedger);
+      for (let index = 0; index < 4; index += 1) {
+        now.mockReturnValue(1_000_000 + index * 1_000);
+        await record({
+          backend: "codex",
+          notification: {
+            method: "item/completed",
+            params: {
+              threadId: "thread-1",
+              turnId: turn.turnId,
+              item: {
+                id: `wait-${index}`,
+                type: "functionCallOutput",
+                name: "wait",
+                namespace: null,
+                output: "Script running with cell ID 42\nOutput:\n(empty)",
+              },
+            },
+          },
+        } as unknown as AgentEvent);
+      }
+      await vi.waitFor(() => expect(steer).toHaveBeenCalledTimes(1));
+      expect(steer.mock.calls[0]?.[0]).toMatchObject({
+        backend: "codex",
+        threadId: "thread-1",
+        expectedTurnId: turn.turnId,
+        input: [{
+          type: "text",
+          text: expect.stringContaining("yield_time_ms (60000-300000 ms)"),
+        }],
+      });
+      expect(claim).toHaveBeenCalledTimes(1);
+      expect(upsertThreadToolInvocation).not.toHaveBeenCalled();
+    } finally {
+      now.mockRestore();
+      await registry.close();
+    }
+  });
+
+  it("steers on empty terminalInteraction polling loops unless outputDelta arrived between polls", async () => {
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["turn/start", "turn/steer"] },
+    });
+    const claim = vi.fn(() => true);
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      overlayStore: { ...createOverlayStoreMock(), claimMonitorJobSuggestion: claim },
+    });
+    const now = vi.spyOn(Date, "now");
+    try {
+      const turn = await registry.startTurn({
+        backend: "codex",
+        threadId: "thread-1",
+        input: [{ type: "text", text: "Run command" }],
+      });
+      const steer = vi.spyOn(registry, "steerTurn");
+      const record = registryModules(registry).threadUsageLedger.recordToolInvocationAccounting
+        .bind(registryModules(registry).threadUsageLedger);
+
+      // Interleaved outputDelta means each poll observed real output, so no tight-poll steer.
+      for (let index = 0; index < 3; index += 1) {
+        now.mockReturnValue(1_000_000 + index * 1_000);
+        await record({
+          backend: "codex",
+          notification: {
+            method: "item/commandExecution/outputDelta",
+            params: {
+              threadId: "thread-1",
+              turnId: turn.turnId,
+              itemId: "cmd-1",
+              delta: `progress line ${index}\n`,
+            },
+          },
+        } as AgentEvent);
+        await record({
+          backend: "codex",
+          notification: {
+            method: "item/commandExecution/terminalInteraction",
+            params: {
+              threadId: "thread-1",
+              turnId: turn.turnId,
+              itemId: "cmd-1",
+              processId: "proc-7",
+              stdin: "",
+            },
+          },
+        } as AgentEvent);
+      }
+      expect(steer).not.toHaveBeenCalled();
+
+      // Three consecutive empty terminalInteraction polls without outputDelta trigger steering.
+      for (let index = 0; index < 3; index += 1) {
+        now.mockReturnValue(1_005_000 + index * 1_000);
+        await record({
+          backend: "codex",
+          notification: {
+            method: "item/commandExecution/terminalInteraction",
+            params: {
+              threadId: "thread-1",
+              turnId: turn.turnId,
+              itemId: "cmd-1",
+              processId: "proc-7",
+              stdin: "",
+            },
+          },
+        } as AgentEvent);
+      }
+      await vi.waitFor(() => expect(steer).toHaveBeenCalledTimes(1));
+      expect(steer.mock.calls[0]?.[0]?.input[0]).toMatchObject({
+        type: "text",
+        text: expect.stringContaining("Multiple consecutive wait or write_stdin calls"),
+      });
+    } finally {
+      now.mockRestore();
+      await registry.close();
+    }
+  });
+
+  it("steers via observeCodexCodeModeOutput on 2 consecutive empty JS exec write_stdin calls with yield_time_ms=1000", async () => {
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["turn/start", "turn/steer"] },
+    });
+    const claim = vi.fn(() => true);
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      overlayStore: { ...createOverlayStoreMock(), claimMonitorJobSuggestion: claim },
+    });
+    const now = vi.spyOn(Date, "now");
+    try {
+      const turn = await registry.startTurn({
+        backend: "codex",
+        threadId: "thread-1",
+        input: [{ type: "text", text: "Check session" }],
+      });
+      const steer = vi.spyOn(registry, "steerTurn");
+      const ledger = registryModules(registry).threadUsageLedger;
+      for (let index = 0; index < 2; index += 1) {
+        now.mockReturnValue(1_000_000 + index * 1_000);
+        ledger.observeCodexCodeModeOutput({
+          version: 1,
+          thread_id: "thread-1",
+          turn_id: turn.turnId,
+          call_id: `call-${index}`,
+          cell_id: `cell-${index}`,
+          script: 'const r = await tools.write_stdin({ session_id: 27324, chars: "", yield_time_ms: 1000 }); text(r.output);',
+          script_status: "Script completed",
+          max_output_tokens: 10_000,
+          model_visible_overhead_characters: 0,
+          content_items: [{ type: "input_text", text: "Process running with session ID 27324\nOutput:\n" }],
+        });
+      }
+      await vi.waitFor(() => expect(steer).toHaveBeenCalledTimes(1));
+      expect(steer.mock.calls[0]?.[0]?.input[0]).toMatchObject({
+        type: "text",
+        text: expect.stringContaining("yield_time_ms (60000-300000 ms)"),
+      });
+    } finally {
+      now.mockRestore();
+      await registry.close();
+    }
+  });
+
+  it("preserves tiny-yield steering when bare functionCallOutput races ahead of observeCodexCodeModeOutput", async () => {
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["turn/start", "turn/steer"] },
+    });
+    const overlayStore = createOverlayStoreMock({ executionMode: "full-access" });
+    const claim = vi.fn(() => true);
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      overlayStore: { ...overlayStore, claimMonitorJobSuggestion: claim },
+      resolveToolOutputAlertPolicy: () => ({
+        outputCapHitsEnabled: false,
+        repeatedLargeOutputsEnabled: false,
+        repeatedLargeOutputMinimumCalls: 5,
+        repeatedLargeOutputMinimumPercent: 50,
+        repeatedQueuedChecksEnabled: true,
+        monitorJobSuggestionsEnabled: true,
+      }),
+    });
+    const now = vi.spyOn(Date, "now");
+    try {
+      const turn = await registry.startTurn({
+        backend: "codex",
+        threadId: "thread-1",
+        input: [{ type: "text", text: "Poll build session" }],
+      });
+      const steer = vi.spyOn(registry, "steerTurn");
+      const ledger = registryModules(registry).threadUsageLedger;
+      for (let index = 0; index < 2; index += 1) {
+        const callId = `race-call-${index}`;
+        now.mockReturnValue(1_000_000 + index * 1_100);
+        // Bare functionCallOutput (without script args / yield_time_ms) arrives first.
+        await ledger.recordToolInvocationAccounting({
+          backend: "codex",
+          notification: {
+            method: "item/completed",
+            params: {
+              threadId: "thread-1",
+              turnId: turn.turnId,
+              item: {
+                id: callId,
+                type: "functionCallOutput",
+                name: "exec",
+                status: "completed",
+                output: "Process running with session ID 27324\nOutput:\n",
+              },
+            },
+          },
+        } as unknown as AgentEvent);
+        // Enriched Code Mode reducer payload arrives milliseconds later with yield_time_ms: 1000.
+        now.mockReturnValue(1_000_005 + index * 1_100);
+        ledger.observeCodexCodeModeOutput({
+          version: 1,
+          thread_id: "thread-1",
+          turn_id: turn.turnId,
+          call_id: callId,
+          cell_id: `race-cell-${index}`,
+          script: "await tools.write_stdin({ session_id: 27324, chars: \"\", yield_time_ms: 1000 });",
+          script_status: "Script completed",
+          max_output_tokens: 10_000,
+          model_visible_overhead_characters: 0,
+          content_items: [
+            { type: "input_text", text: "Process running with session ID 27324\nOutput:\n" },
+          ],
+        });
+      }
+      await vi.waitFor(() => expect(steer).toHaveBeenCalledTimes(1));
+      expect(steer.mock.calls[0]?.[0]?.input?.[0]).toEqual({
+        type: "text",
+        text: expect.stringContaining("yield_time_ms (60000-300000 ms)"),
+      });
+    } finally {
+      now.mockRestore();
+      await registry.close();
+    }
+  });
+
+  it("keeps SQLite reads O(1) and IPC broadcasts O(log n) across 200 rapid empty wait polls", async () => {
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["turn/start", "turn/steer"] },
+    });
+    const readRecentThreadToolInvocations = vi.fn(() => []);
+    const upsertThreadToolInvocation = vi.fn(
+      async (params: { invocation: ThreadToolInvocationRecord }) => params.invocation,
+    );
+    const upsertThreadToolInvocationAlert = vi.fn(
+      async (params: { alert: ThreadToolInvocationAlert }) => params.alert,
+    );
+    const claim = vi.fn(() => true);
+    const overlayStore = {
+      ...createOverlayStoreMock({ executionMode: "full-access" }),
+      claimMonitorJobSuggestion: claim,
+      readRecentThreadToolInvocations,
+      upsertThreadToolInvocation,
+      upsertThreadToolInvocationAlert,
+    };
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      overlayStore: overlayStore as never,
+      resolveToolOutputAlertPolicy: () => ({
+        outputCapHitsEnabled: false,
+        repeatedLargeOutputsEnabled: false,
+        repeatedLargeOutputMinimumCalls: 5,
+        repeatedLargeOutputMinimumPercent: 50,
+        repeatedQueuedChecksEnabled: true,
+        monitorJobSuggestionsEnabled: true,
+      }),
+    });
+    const ledger = registryModules(registry).threadUsageLedger;
+    const emitSpy = vi.spyOn(ledger, "emitThreadToolAccountingUpdated");
+    const now = vi.spyOn(Date, "now");
+    try {
+      const turn = await registry.startTurn({
+        backend: "codex",
+        threadId: "thread-1",
+        input: [{ type: "text", text: "Wait for long job" }],
+      });
+      const steer = vi.spyOn(registry, "steerTurn");
+      for (let index = 0; index < 200; index += 1) {
+        now.mockReturnValue(1_000_000 + index * 500);
+        await ledger.recordToolInvocationAccounting({
+          backend: "codex",
+          notification: {
+            method: "item/completed",
+            params: {
+              threadId: "thread-1",
+              turnId: turn.turnId,
+              item: {
+                id: `wait-${index}`,
+                type: "functionCallOutput",
+                name: "wait",
+                namespace: null,
+                output: "Script running with cell ID 42\nOutput:\n(empty)",
+              },
+            },
+          },
+        } as unknown as AgentEvent);
+      }
+      await vi.waitFor(() => expect(steer).toHaveBeenCalledTimes(1));
+      expect(upsertThreadToolInvocation).not.toHaveBeenCalled();
+      // SQLite lookback is only needed before the in-memory volatile window fills.
+      expect(readRecentThreadToolInvocations.mock.calls.length).toBeLessThanOrEqual(5);
+      // Doubling alert boundaries (5, 10, 20, 40, 80, 160) keep both SQLite alerts and IPC broadcasts O(log n).
+      expect(upsertThreadToolInvocationAlert.mock.calls.length).toBeLessThanOrEqual(8);
+      expect(emitSpy.mock.calls.length).toBeLessThanOrEqual(8);
+    } finally {
+      now.mockRestore();
+      await registry.close();
+    }
+  });
+
   it("replays total spend until renderer acknowledgement, then suppresses it", async () => {
     const activeLine: ThreadUsageLineRecord = {
       backend: "codex",
@@ -1278,6 +1616,228 @@ describe("DesktopBackendRegistry", () => {
       expect(upsertThreadToolInvocation.mock.calls.length).toBeGreaterThan(1);
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it("persists deterministic noisy flags for 902 KB MCP payloads and duplicate image reads even when live alert banners are off", async () => {
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["thread/start", "turn/start"] },
+    });
+    const upsertThreadToolInvocation = vi.fn(
+      async (params: { invocation: unknown }) => params.invocation,
+    );
+    const persistThreadToolInvocationBoundary = vi.fn(
+      async (params: { invocation: unknown }) => params.invocation,
+    );
+    const overlayStore = {
+      ...createOverlayStoreMock(),
+      persistThreadToolInvocationBoundary,
+      upsertThreadToolInvocation,
+    };
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      overlayStore: overlayStore as never,
+      // Default policy: live operator banners disabled, accounting still classifies noisy rows.
+      resolveToolOutputAlertPolicy: () => ({
+        outputCapHitsEnabled: false,
+        repeatedLargeOutputsEnabled: false,
+        repeatedLargeOutputMinimumCalls: 5,
+        repeatedLargeOutputMinimumPercent: 50,
+        repeatedQueuedChecksEnabled: false,
+      }),
+    });
+
+    try {
+      const record = registryModules(registry).threadUsageLedger.recordToolInvocationAccounting.bind(
+        registryModules(registry).threadUsageLedger,
+      );
+      // 1. Ordinary single small file read -> zero persistence commits.
+      await record({
+        backend: "acp:antigravity",
+        notification: {
+          method: "item/completed",
+          params: {
+            threadId: "thread-noisy-default",
+            turnId: "turn-1",
+            item: {
+              id: "small-read-1",
+              type: "toolCall",
+              toolName: "read_file",
+              status: "completed",
+              arguments: { Path: "/repo/README.md" },
+              output: "# Hello",
+            },
+          },
+        } as AppServerNotification,
+      });
+      expect(persistThreadToolInvocationBoundary).not.toHaveBeenCalled();
+
+      // 2. 902 KB Claude MCP payload via contentItems -> persisted with noisy = true.
+      await record({
+        backend: "claude",
+        notification: {
+          method: "item/completed",
+          params: {
+            threadId: "thread-noisy-default",
+            turnId: "turn-1",
+            item: {
+              id: "mcp-902k",
+              type: "dynamicToolCall",
+              toolName: "mcp__datadog__search_logs",
+              status: "completed",
+              contentItems: [{ type: "inputText", text: "x".repeat(902_000) }],
+            },
+          },
+        } as AppServerNotification,
+      });
+      expect(persistThreadToolInvocationBoundary).toHaveBeenCalledTimes(1);
+      expect(persistThreadToolInvocationBoundary).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          alerts: [],
+          invocation: expect.objectContaining({
+            category: "mcp",
+            noisy: true,
+            noisyReason: "large-output-critical",
+            outputChars: 902_000,
+          }),
+        }),
+      );
+
+      // 3. First Codex imageView of chart.png -> 0 persistence commits; 2nd -> flagged duplicate-image-read.
+      const makeImageView = (id: string) => ({
+        backend: "codex" as const,
+        notification: {
+          method: "item/completed",
+          params: {
+            threadId: "thread-noisy-default",
+            turnId: "turn-1",
+            item: { id, type: "imageView", status: "completed", path: "/repo/chart.png" },
+          },
+        } as AppServerNotification,
+      });
+      await record(makeImageView("view-img-1"));
+      expect(persistThreadToolInvocationBoundary).toHaveBeenCalledTimes(1);
+      await record(makeImageView("view-img-2"));
+      expect(persistThreadToolInvocationBoundary).toHaveBeenCalledTimes(2);
+      expect(persistThreadToolInvocationBoundary).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          invocation: expect.objectContaining({
+            noisy: true,
+            noisyReason: "duplicate-image-read",
+            normalizedCommand: "view_image /repo/chart.png",
+          }),
+        }),
+      );
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it("emits live read-bloat alerts when triggering reads are 20k-39k chars below the repeated large-output minimum call count", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-13T20:00:00Z"));
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["thread/start", "turn/start"] },
+    });
+    const upsertThreadToolInvocation = vi.fn(
+      async (params: { invocation: unknown }) => params.invocation,
+    );
+    const persistThreadToolInvocationBoundary = vi.fn(
+      async (params: { alerts: unknown[]; invocation: unknown }) => params.invocation,
+    );
+    const overlayStore = {
+      ...createOverlayStoreMock(),
+      persistThreadToolInvocationBoundary,
+      upsertThreadToolInvocation,
+    };
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      overlayStore: overlayStore as never,
+      resolveToolOutputAlertPolicy: () => ({
+        outputCapHitsEnabled: true,
+        repeatedLargeOutputsEnabled: true,
+        repeatedLargeOutputMinimumCalls: 5,
+        repeatedLargeOutputMinimumPercent: 50,
+        repeatedQueuedChecksEnabled: true,
+      }),
+    });
+
+    try {
+      const record = registryModules(registry).threadUsageLedger.recordToolInvocationAccounting.bind(
+        registryModules(registry).threadUsageLedger,
+      );
+      const emittedAlerts: unknown[] = [];
+      registry.onEvent((event) => {
+        if (event.notification.method === "thread/toolAccounting/updated") {
+          const alerts = (event.notification.params as { triggeredAlerts?: unknown[] }).triggeredAlerts ?? [];
+          emittedAlerts.push(...alerts);
+        }
+      });
+
+      // 3 duplicate reads of a 25k-char file (below the 5-call large-output minimum and 40k cap).
+      const chunk25k = "a".repeat(25_000);
+      for (let i = 1; i <= 3; i += 1) {
+        await record({
+          backend: "acp:antigravity",
+          notification: {
+            method: "item/completed",
+            params: {
+              threadId: "thread-25k-dup",
+              turnId: "turn-1",
+              item: {
+                id: `read-25k-${i}`,
+                type: "toolCall",
+                toolName: "read_file",
+                status: "completed",
+                arguments: { Path: "/repo/large.ts", StartLine: 1, EndLine: 200 },
+                output: chunk25k,
+              },
+            },
+          } as AppServerNotification,
+        });
+      }
+
+      const lastDupPersist = persistThreadToolInvocationBoundary.mock.calls.at(-1)?.[0];
+      expect(lastDupPersist?.alerts).toHaveLength(1);
+      expect(emittedAlerts).toHaveLength(1);
+      expect(emittedAlerts[0]).toMatchObject({
+        alertId: "large-output:acp:antigravity:thread-25k-dup:turn-1",
+        kind: "large-output",
+      });
+
+      // 5 polling reads every 5s whose 5th read grows to 25k chars must also fire noisy-polling alert.
+      for (let i = 1; i <= 5; i += 1) {
+        if (i > 1) vi.advanceTimersByTime(5_000);
+        await record({
+          backend: "claude",
+          notification: {
+            method: "item/completed",
+            params: {
+              threadId: "thread-25k-poll",
+              turnId: "turn-2",
+              item: {
+                id: `poll-25k-${i}`,
+                type: "toolCall",
+                toolName: "Read",
+                status: "completed",
+                arguments: { file_path: "/tmp/out.log", offset: i * 10, limit: 10 },
+                output: i === 5 ? chunk25k : "still running\n",
+              },
+            },
+          } as AppServerNotification,
+        });
+      }
+
+      const lastPollPersist = persistThreadToolInvocationBoundary.mock.calls.at(-1)?.[0];
+      expect(lastPollPersist?.alerts).toHaveLength(1);
+      expect(emittedAlerts).toHaveLength(2);
+      expect(emittedAlerts[1]).toMatchObject({
+        alertId: "noisy-polling:claude:thread-25k-poll:turn-2",
+        kind: "noisy-polling",
+      });
+    } finally {
+      vi.useRealTimers();
+      await registry.close();
     }
   });
 

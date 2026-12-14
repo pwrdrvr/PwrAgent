@@ -51,7 +51,10 @@ import type { AgentToolMcpCatalogId } from "../agent-tools/agent-tool-mcp-server
 import { buildManagedReviewLedgerToolRouter } from "../agent-tools/pwragent-managed-review-ledger-tools";
 import { isOnlyTaskMonitorWake, type SubAgentMonitorService } from "./subagent-monitor-service";
 import type { ThreadUsageLedger } from "./thread-usage-ledger";
-import type { ThreadArchiveCoordinator } from "./thread-archive-coordinator";
+import {
+  ClaudeOrphanArchiveStaleError,
+  type ThreadArchiveCoordinator,
+} from "./thread-archive-coordinator";
 import type { RegistryHostPorts, RegistryReadThreadRequest } from "./registry-host-ports";
 import type { ThreadWorkspaceService } from "./thread-workspace-service";
 import type { ThreadDirectoryService } from "./thread-directory-service";
@@ -93,6 +96,7 @@ import {
   ClaudeBackend,
   ClaudeTurnActiveError,
   isClaudeCompactTurnInput,
+  type ClaudeOwnSessionGoneEvent,
 } from "../claude/claude-backend";
 import {
   findAdvertisedAcpCompactCommand,
@@ -1651,6 +1655,7 @@ export class DesktopBackendRegistry {
   private messagingAgentToolService?: MessagingAgentToolService;
   private readonly changingCodexAgentThreadIds = new Set<string>();
   private readonly inFlightCodexAttachments = new Map<string, number>();
+  private readonly orphanClaudeArchives = new Map<string, Promise<boolean>>();
   private readonly messagingHandler: PwrAgentMessagingHandler =
     async (request) => {
       const pdfResponse = await handlePwrAgentPdfToolRequest({
@@ -2588,6 +2593,7 @@ export class DesktopBackendRegistry {
       approveGatewayInvocation: (...args: Parameters<ThreadMcpConnections["approveGatewayInvocation"]>) =>
         this.isFactoryBuilderCall(args[1].backend, args[1]) ? Promise.resolve(false) : this.threadMcpConnections.approveGatewayInvocation(...args),
       appendPermissionTransition: (...args: Parameters<typeof this.appendPermissionTransition>) => this.appendPermissionTransition(...args),
+      archiveOrphanedClaudeThread: (event: ClaudeOwnSessionGoneEvent) => this.archiveOrphanedClaudeThread(event),
       archiveThread: (...args: Parameters<ThreadArchiveCoordinator["archiveThread"]>) => this.threadArchiveCoordinator.archiveThread(...args),
       assertNotBootstrap: (...args: Parameters<typeof this.assertNotBootstrap>) => this.assertNotBootstrap(...args),
       assertThreadNotHandingOff: (...args: Parameters<typeof this.assertThreadNotHandingOff>) => this.assertThreadNotHandingOff(...args),
@@ -8729,7 +8735,11 @@ export class DesktopBackendRegistry {
 
   /** `refuseBusy` re-checks {@link threadArchiveBusy} at the archive's mutation. */
   archiveThread(
-    request: ArchiveThreadRequest & { preserveWorktrees?: boolean; refuseBusy?: true },
+    request: ArchiveThreadRequest & {
+      preserveWorktrees?: boolean;
+      refuseBusy?: true;
+      expectedClaudeSdkSessionId?: string;
+    },
   ): Promise<ArchiveThreadResponse> {
     const backend = request.backend ?? "codex";
     this.assertOrdinaryThread(backend, request.threadId);
@@ -11617,9 +11627,13 @@ export class DesktopBackendRegistry {
       ? this.threadMcpConnections.registerMcpConnections(mcpConnectionIds, undefined, backend, true)
       : Promise.resolve([]));
     const isolateFromInherited = backend === "codex" && mcpProviderServersEnabled === false;
-    const inventoryPreparation = resources.track(backend === "codex" && (mcpConnectionIds?.length || isolateFromInherited)
-      ? this.threadMcpConnections.readConfiguredCodexMcpServerNames(cwd)
-      : Promise.resolve(undefined));
+    const hasAuthFailedInheritedCodexServers = backend === "codex"
+      && this.threadMcpConnections.knownAuthFailedCodexMcpServerNames().length > 0;
+    const inventoryPreparation = resources.track(
+      backend === "codex" && (mcpConnectionIds?.length || isolateFromInherited || hasAuthFailedInheritedCodexServers)
+        ? this.threadMcpConnections.readConfiguredCodexMcpServerNames(cwd)
+        : Promise.resolve(undefined),
+    );
     const startEagerTools = request.agent?.name === VOICE_MANAGER_AGENT_NAME
       ? VOICE_MANAGER_EAGER_TOOLS
       : undefined;
@@ -11641,10 +11655,18 @@ export class DesktopBackendRegistry {
     if (isolateFromInherited && inheritedCodexMcpServerNames === undefined) {
       throw codexMcpIsolationUnavailableError();
     }
+    const extraDisabledServerNames = backend === "codex"
+      ? await this.threadMcpConnections.resolveCodexExtraDisabledServerNames({
+          connectionIds: preparedMcpRegistrations.map(({ server }) => server.name),
+          inheritedNames: inheritedCodexMcpServerNames,
+          cwd,
+          isolateFromInherited,
+        })
+      : undefined;
     const connectionMcpConfig = buildCodexConnectionMcpConfig(
       preparedMcpRegistrations,
       inheritedCodexMcpServerNames,
-      { isolateFromInherited },
+      { isolateFromInherited, extraDisabledServerNames },
     );
     const tokenMiserConfig = client
       ? await this.buildSupportedCodexTokenMiserConfig({
@@ -15112,7 +15134,17 @@ export class DesktopBackendRegistry {
       const input = await ownThreadInputAttachments(await enrichLocalFileInputs(params.input, {
         privateStorageRoots: this.localFilePrivateStorageRoots,
       }), params, this.localFilePrivateStorageRoots);
-      const registrations = await this.threadMcpConnections.registerMcpConnections(overlay?.mcpConnectionIds, params.threadId, params.backend);
+      const isClaudeTaskMonitor = Boolean(this.subAgentMonitorService.taskMonitorForThread(params));
+      const claudeExtraDirs = overlay?.extraLinkedDirectories?.map((directory) =>
+        directory.kind === "worktree" && directory.worktreePath ? directory.worktreePath : directory.path);
+      const claudeConnectionIds = isClaudeTaskMonitor
+        ? []
+        : await this.threadMcpConnections.filterClaudeDirectDuplicateConnections(
+            overlay?.mcpConnectionIds,
+            params.threadId,
+            claudeExtraDirs,
+          );
+      const registrations = await this.threadMcpConnections.registerMcpConnections(claudeConnectionIds, params.threadId, params.backend);
       let prepared!: Parameters<ClaudeBackend["startTurn"]>[0];
       return await this.threadStarts.startClaude({
         prepare: async () => {
@@ -17203,13 +17235,24 @@ export class DesktopBackendRegistry {
 
   private async prepareCodexMcpConnections(threadId: string, overlay: ThreadOverlayState | undefined, cwd: Promise<string | undefined>) {
     const isolateFromInherited = overlay?.mcpProviderServersEnabled === false;
-    if (!overlay?.mcpConnectionIds?.length && !isolateFromInherited) return undefined;
-    const [registrations, inheritedNames] = await joinConcurrent([
+    const hasAuthFailedInherited = this.threadMcpConnections.knownAuthFailedCodexMcpServerNames().length > 0;
+    if (!overlay?.mcpConnectionIds?.length && !isolateFromInherited && !hasAuthFailedInherited) return undefined;
+    const [registrations, inheritedNames, resolvedCwd] = await joinConcurrent([
       this.threadMcpConnections.registerMcpConnections(overlay?.mcpConnectionIds ?? [], threadId, "codex"),
-      cwd.then(path => this.threadMcpConnections.readConfiguredCodexMcpServerNames(path)),
+      cwd.then((dir) => this.threadMcpConnections.readConfiguredCodexMcpServerNames(dir)),
+      cwd,
     ]);
     if (isolateFromInherited && inheritedNames === undefined) throw codexMcpIsolationUnavailableError();
-    return buildCodexConnectionMcpConfig(registrations, inheritedNames, { isolateFromInherited });
+    const extraDisabledServerNames = await this.threadMcpConnections.resolveCodexExtraDisabledServerNames({
+      connectionIds: registrations.map(({ server }) => server.name),
+      inheritedNames,
+      cwd: resolvedCwd,
+      isolateFromInherited,
+    });
+    return buildCodexConnectionMcpConfig(registrations, inheritedNames, {
+      isolateFromInherited,
+      extraDisabledServerNames,
+    });
   }
 
   // MCP members the registry's importers use. ThreadMcpConnections owns the
@@ -17461,12 +17504,78 @@ export class DesktopBackendRegistry {
     return await this.claudeBackend.claudeGateway(request);
   }
 
+  /**
+   * Automatically archives a local Claude thread after Claude Code confirms
+   * that its own upstream session no longer exists (e.g. after
+   * `cleanupPeriodDays`). Preserves PwrAgent's transcript and any Git worktree
+   * on disk while retiring sidebar/Attention presence, PR watches, Auto-fix,
+   * dependency waits, scheduled follow-ups, and messaging bindings.
+   */
+  async archiveOrphanedClaudeThread(event: ClaudeOwnSessionGoneEvent): Promise<boolean> {
+    if (this.closed || this.shutdownRequested) return false;
+    const existing = this.orphanClaudeArchives.get(event.threadId);
+    if (existing) return await existing;
+    const operation = (async (): Promise<boolean> => {
+      if (
+        this.closed
+        || this.shutdownRequested
+        || this.threadHasActiveTurn(event.threadId, "claude")
+        || this.claudeBackend.hasActiveOperation(event.threadId)
+        || this.claudeBackend.backgroundTaskThreadIds().includes(event.threadId)
+      ) {
+        return false;
+      }
+      try {
+        await this.archiveThread({
+          backend: "claude",
+          threadId: event.threadId,
+          backgroundCleanup: true,
+          preserveWorktrees: true,
+          expectedClaudeSdkSessionId: event.sdkSessionId,
+        });
+        backendRegistryLog.info("automatically archived orphaned Claude thread", {
+          threadId: event.threadId,
+          sdkSessionId: event.sdkSessionId,
+          source: event.source,
+        });
+        return true;
+      } catch (error) {
+        if (error instanceof ClaudeOrphanArchiveStaleError) {
+          return false;
+        }
+        backendRegistryLog.warn("automatic archiving of orphaned Claude thread failed", {
+          threadId: event.threadId,
+          sdkSessionId: event.sdkSessionId,
+          source: event.source,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        return false;
+      }
+    })();
+    this.orphanClaudeArchives.set(event.threadId, operation);
+    try {
+      return await operation;
+    } finally {
+      if (this.orphanClaudeArchives.get(event.threadId) === operation) {
+        this.orphanClaudeArchives.delete(event.threadId);
+      }
+    }
+  }
+
   /** A Claude thread whose session Claude Code deleted continues in a new
    * one, primed with the thread's own record of the conversation. */
   async continueClaudeThreadInNewSession(request: { threadId: string }): Promise<{ threadId: string }> {
     await this.assertThreadNotLocked("claude", request.threadId);
+    while (this.orphanClaudeArchives.has(request.threadId)) {
+      await this.orphanClaudeArchives.get(request.threadId)?.catch(() => {});
+    }
     try {
-      return await this.claudeBackend.continueInNewSession(request.threadId);
+      const result = await this.claudeBackend.continueInNewSession(request.threadId);
+      const summary = await this.claudeBackend.readThreadSummary(request.threadId);
+      if (summary?.archivedAt !== undefined) {
+        await this.restoreThread({ backend: "claude", threadId: request.threadId });
+      }
+      return result;
     } finally {
       // A message queued behind the failed turn can go now.
       this.threadTurnQueue.scheduleThreadDrain({ backend: "claude", threadId: request.threadId });
@@ -20610,6 +20719,7 @@ export class DesktopBackendRegistry {
     this.threadMcpConnections.clearSessionApprovals();
     this.headlessAutomation.revokeRegistrations();
     this.closed = true;
+    await Promise.allSettled(this.orphanClaudeArchives.values());
     await Promise.all(this.transcriptRepairs.values());
     this.threadDirectoryService.flushCodexEnvironmentActionLiveOutputsForShutdown();
     this.threadTurnQueue.close();
@@ -28781,6 +28891,7 @@ export class DesktopBackendRegistry {
       || method === "turn/cancelled"
         ? this.threadUsageLedger.waitForLiveThreadUsageEmitWork()
         : undefined;
+    this.threadMcpConnections.observeCodexProtocolEvent(event);
     const emitted = this.turnEventObservers.run(
       event,
       liveThreadUsageWork,

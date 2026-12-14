@@ -25,10 +25,12 @@ import {
   MONITOR_JOB_HEURISTIC_SYSTEM,
   MonitorJobSuggestionDetector,
   MONITOR_JOB_SUGGESTION,
+  TIGHT_POLLING_SUGGESTION,
   CLAUDE_MONITOR_JOB_SUGGESTION,
   isCiWaitCommand,
   parseMonitorJobHeuristicDecision,
   type MonitorJobHeuristicEvidence,
+  type MonitorJobSuggestionKind,
 } from "./monitor-job-suggestion";
 import { TokenMiserPricingPage } from "./token-miser-pricing-page";
 import { LiveGatePricingLines, LivePricingLines, LivePricingMap } from "./live-pricing-lines";
@@ -75,21 +77,28 @@ import { type TokenMiserServiceOptions } from "../token-miser/token-miser-servic
 import type { TokenMiserStore } from "../token-miser/token-miser-store";
 import {
   tokenMiserMetadataBackend,
+  type TokenMiserCodeModeOutputPayload,
   type TokenMiserObjectMetadata,
 } from "../token-miser/token-miser-types";
 import {
   type ResolvedAgentToolMcpCallContext,
 } from "../agent-tools/agent-tool-mcp-server";
 import {
+  classifyDeterministicNoisyReason,
   detectLargeToolOutput,
   detectNoisyPolling,
+  FileAndImageReadTracker,
+  isEmptyPollingOutput,
   mergeLargeToolOutputIncident,
   mergeStreamedToolInvocationDeltas,
   mergeToolInvocationLifecycleWithStreamedOutput,
+  normalizeCodeModePollingCommand,
+  pollingMetadataFromNotification,
   toolAccountingLookbackSince,
   toolInvocationFromNotification,
   normalizeToolInvocationCommand,
   toolInvocationReviewInputFromNotification,
+  type PollingToolInvocationRecord,
   type ToolOutputIncidentAggregate,
 } from "./tool-invocation-accounting";
 import { detectUsageSpendAlerts, spendThresholdMicros } from "./usage-spend-alerts";
@@ -834,8 +843,15 @@ export class ThreadUsageLedger {
    */
   private readonly volatileDeferredCheckInvocations = new Map<
     string,
-    ThreadToolInvocationRecord[]
+    PollingToolInvocationRecord[]
   >();
+
+  /**
+   * Tracks active command items that produced non-empty output since the last
+   * `terminalInteraction` poll, so empty `write_stdin` polls can distinguish
+   * idle polling from commands actively streaming output.
+   */
+  private readonly terminalOutputDeltaSeen = new Set<string>();
 
   private readonly persistedToolInvocationAlertCounts = new Map<string, number>();
 
@@ -858,9 +874,14 @@ export class ThreadUsageLedger {
 
   private readonly monitorJobSuggestionDetector = new MonitorJobSuggestionDetector();
 
-  private readonly pendingAcpMonitorJobSuggestions = new Map<string, string>();
+  private readonly pendingAcpMonitorJobSuggestions = new Map<
+    string,
+    { turnId: string; kind: MonitorJobSuggestionKind }
+  >();
 
   private readonly monitorJobHeuristicDetector = new MonitorJobHeuristicDetector();
+
+  private readonly readBloatTracker = new FileAndImageReadTracker();
 
   /**
    * Repair ledger turn times once per profile. Two bugs left them wrong:
@@ -3066,22 +3087,31 @@ export class ThreadUsageLedger {
     );
   }
 
-  private async suggestMonitorJob(invocation: ThreadToolInvocationRecord): Promise<void> {
+  private async suggestMonitorJob(
+    invocation: ThreadToolInvocationRecord,
+    kind: MonitorJobSuggestionKind = "sustained-poll",
+  ): Promise<void> {
     const { backend, threadId, turnId } = invocation;
     if (isAcpBackendId(backend) && turnId) {
-      this.pendingAcpMonitorJobSuggestions.set(taskMonitorThreadKey(backend, threadId), turnId);
+      this.pendingAcpMonitorJobSuggestions.set(
+        taskMonitorThreadKey(backend, threadId),
+        { turnId, kind },
+      );
       return;
     }
     // Only Codex uses native active-turn steering. ACP reminders ride an
     // existing MCP response, because ACP steering may queue a new turn.
     if (backend !== "codex" || !turnId) return;
     if (!await this.claimEligibleMonitorJobSuggestion({ backend, threadId, turnId })) return;
+    const text = kind === "tight-poll"
+      ? TIGHT_POLLING_SUGGESTION
+      : MONITOR_JOB_SUGGESTION;
     await this.host().steerTurn({
       backend,
       threadId,
       expectedTurnId: turnId,
       requestId: `monitor-job-suggestion:${backend}:${threadId}:${turnId}`,
-      input: [{ type: "text", text: MONITOR_JOB_SUGGESTION }],
+      input: [{ type: "text", text }],
     }, { kind: "pwragent", systemReason: "monitor-job-suggestion" });
   }
 
@@ -3090,10 +3120,13 @@ export class ThreadUsageLedger {
   ): Promise<string | undefined> {
     const { backend, threadId, turnId } = context;
     const key = taskMonitorThreadKey(backend, threadId);
-    if (!isAcpBackendId(backend) || this.pendingAcpMonitorJobSuggestions.get(key) !== turnId) return;
+    const pending = this.pendingAcpMonitorJobSuggestions.get(key);
+    if (!isAcpBackendId(backend) || pending?.turnId !== turnId) return;
     if (!await this.claimEligibleMonitorJobSuggestion(context)) return;
     this.pendingAcpMonitorJobSuggestions.delete(key);
-    return MONITOR_JOB_SUGGESTION;
+    return pending.kind === "tight-poll"
+      ? TIGHT_POLLING_SUGGESTION
+      : MONITOR_JOB_SUGGESTION;
   }
 
   private async claimEligibleMonitorJobSuggestion(
@@ -3246,31 +3279,128 @@ export class ThreadUsageLedger {
     }
   }
 
+  /**
+   * Observe a Code Mode cell directly from the Token Miser reducer boundary so
+   * nested `write_stdin` / `wait` scripts are detected even when Codex omits
+   * script arguments on `item/completed` `functionCallOutput` notifications.
+   * Deduplication by `call_id` prevents double-counting when both paths fire.
+   */
+  observeCodexCodeModeOutput(payload: TokenMiserCodeModeOutputPayload): void {
+    if (!payload.thread_id || !payload.turn_id || !payload.call_id) return;
+    const outputText = payload.content_items.map((item) => item.text).join("\n");
+    const unwrapped = normalizeCodeModePollingCommand(payload.script, outputText);
+    const hasRunningEmptyOutput =
+      isEmptyPollingOutput(outputText)
+      && (/\bProcess running with session ID\s+\S+/i.test(outputText)
+        || /\bScript running with cell ID\s+\S+/i.test(outputText));
+    if (!unwrapped && !hasRunningEmptyOutput) return;
+    const syntheticEvent = {
+      backend: "codex" as const,
+      notification: {
+        method: "item/completed" as const,
+        params: {
+          threadId: payload.thread_id,
+          turnId: payload.turn_id,
+          item: {
+            id: payload.call_id,
+            type: "functionCall",
+            name: "exec",
+            status: "completed",
+            ...(payload.script ? { arguments: { input: payload.script } } : {}),
+            functionCallOutput: outputText,
+          },
+        },
+      },
+    } as AgentEvent;
+    void this.recordToolInvocationAccounting(syntheticEvent).catch(() => undefined);
+  }
+
   async recordToolInvocationAccounting(event: AgentEvent): Promise<void> {
     this.rememberMonitorJobHeuristicMessage(event);
-    if (event.notification.method === "item/completed"
-      && (event.backend === "codex" || isAcpBackendId(event.backend))) {
+    const now = Date.now();
+    if (event.notification.method === "item/commandExecution/outputDelta") {
+      const deltaParams = event.notification.params as {
+        delta?: string;
+        itemId?: string;
+        threadId?: string;
+      };
+      if (deltaParams.threadId && deltaParams.itemId && deltaParams.delta && deltaParams.delta.length > 0) {
+        const deltaKey = `${event.backend}:${deltaParams.threadId}:${deltaParams.itemId}`;
+        this.terminalOutputDeltaSeen.add(deltaKey);
+        if (this.terminalOutputDeltaSeen.size > 256) {
+          this.terminalOutputDeltaSeen.delete(this.terminalOutputDeltaSeen.values().next().value!);
+        }
+      }
+    }
+    let hadOutputDeltaSinceLastPoll: boolean | undefined;
+    if (event.notification.method === "item/commandExecution/terminalInteraction") {
+      const interactionParams = event.notification.params as {
+        itemId?: string;
+        stdin?: string;
+        threadId?: string;
+      };
+      if (
+        interactionParams.threadId
+        && interactionParams.itemId
+        && (!interactionParams.stdin || interactionParams.stdin.length === 0)
+      ) {
+        const deltaKey = `${event.backend}:${interactionParams.threadId}:${interactionParams.itemId}`;
+        hadOutputDeltaSinceLastPoll = this.terminalOutputDeltaSeen.delete(deltaKey);
+      }
+    }
+    const pollingMetadata = pollingMetadataFromNotification({
+      notification: event.notification,
+      hadOutputDeltaSinceLastPoll,
+    });
+    let observedForAccounting: ThreadToolInvocationRecord | undefined;
+    if (
+      (event.notification.method === "item/completed"
+        || event.notification.method === "item/commandExecution/terminalInteraction")
+      && (event.backend === "codex" || isAcpBackendId(event.backend))
+    ) {
+      if (event.notification.method === "item/completed") {
+        const completedParams = readRecord(event.notification.params);
+        const completedThreadId = readNonEmptyString(completedParams?.threadId);
+        const completedItem = readRecord(completedParams?.item);
+        const completedItemId = readNonEmptyString(completedItem?.id);
+        if (completedThreadId && completedItemId) {
+          this.terminalOutputDeltaSeen.delete(
+            `${event.backend}:${completedThreadId}:${completedItemId}`,
+          );
+        }
+      }
       const observed = toolInvocationFromNotification({
         backend: event.backend,
         notification: event.notification,
         includeSmallTools: true,
+        now,
       });
+      observedForAccounting = observed;
       if (observed) {
-        if (this.monitorJobSuggestionDetector.observe(observed)) {
+        const suggestionKind = this.monitorJobSuggestionDetector.observeWithReason({
+          ...observed,
+          ...pollingMetadata,
+        });
+        if (suggestionKind) {
           this.monitorJobHeuristicDetector.clear(observed.backend, observed.threadId);
-          void this.suggestMonitorJob(observed).catch((error) => {
+          void this.suggestMonitorJob(observed, suggestionKind).catch((error) => {
             backendRegistryLog.warn("monitor job suggestion was not delivered", {
               threadId: observed.threadId,
               turnId: observed.turnId,
               error: error instanceof Error ? error.message : String(error),
             });
           });
-        } else if (event.backend === "codex" && this.monitorJobHeuristicEnabled()) {
+        } else if (
+          event.backend === "codex"
+          && event.notification.method === "item/completed"
+          && this.monitorJobHeuristicEnabled()
+        ) {
           const evidence = this.monitorJobHeuristicDetector.observeInvocation({
             invocation: observed,
             inputPreview: toolInvocationReviewInputFromNotification(
               event.notification,
             ),
+            ...(pollingMetadata ?? {}),
           });
           if (evidence) {
             void this.reviewMonitorJobHeuristic(evidence, observed).catch((error) => {
@@ -3295,8 +3425,14 @@ export class ThreadUsageLedger {
       const turnId = readNonEmptyString(params?.turnId);
       if (threadId && turnId) {
         const key = taskMonitorThreadKey(event.backend, threadId);
-        if (this.pendingAcpMonitorJobSuggestions.get(key) === turnId) {
+        if (this.pendingAcpMonitorJobSuggestions.get(key)?.turnId === turnId) {
           this.pendingAcpMonitorJobSuggestions.delete(key);
+        }
+        const deltaPrefix = `${event.backend}:${threadId}:`;
+        for (const deltaKey of this.terminalOutputDeltaSeen) {
+          if (deltaKey.startsWith(deltaPrefix)) {
+            this.terminalOutputDeltaSeen.delete(deltaKey);
+          }
         }
         this.monitorJobSuggestionDetector.clear(event.backend, threadId);
         this.monitorJobHeuristicDetector.clear(event.backend, threadId);
@@ -3311,17 +3447,42 @@ export class ThreadUsageLedger {
     if (typeof this.context.stores.toolAccounting.upsertThreadToolInvocation !== "function") {
       return;
     }
-    const now = Date.now();
     const toolOutputAlertPolicy = this.host().toolOutputAlertPolicy;
     const largeOutputThresholdChars = toolOutputWarningChars(
       toolOutputAlertPolicy.repeatedLargeOutputMinimumPercent,
     );
-    const invocation = toolInvocationFromNotification({
+    const readBloatDetection = this.readBloatTracker.observeNotification({
       backend: event.backend,
       largeOutputThresholdChars,
       notification: event.notification,
       now,
     });
+    const observedItemType = event.notification.method === "item/completed"
+      ? readNotificationItemType(event.notification)
+      : undefined;
+    const invocation =
+      readBloatDetection?.invocation
+      ?? (observedForAccounting
+        ? (
+            (
+              observedItemType === "commandExecution"
+              || (event.notification.method === "item/commandExecution/terminalInteraction"
+                && observedForAccounting.category === "polling")
+              || observedForAccounting.toolName === "wait"
+              || (observedForAccounting.toolName === "write_stdin"
+                && event.notification.method !== "item/commandExecution/terminalInteraction")
+              || observedForAccounting.category === "polling"
+              || observedForAccounting.outputChars >= largeOutputThresholdChars
+            )
+              ? observedForAccounting
+              : undefined
+          )
+        : toolInvocationFromNotification({
+            backend: event.backend,
+            largeOutputThresholdChars,
+            notification: event.notification,
+            now,
+          }));
     if (!invocation) {
       return;
     }
@@ -3386,6 +3547,26 @@ export class ThreadUsageLedger {
     }
     let shouldNotify = event.notification.method === "item/completed";
     const triggeredAlerts: ThreadToolInvocationAlert[] = [];
+    const readBloatAlertEnabled = readBloatDetection
+      ? readBloatDetection.noisyReason === "repeat-file-read-polling"
+        ? toolOutputAlertPolicy.repeatedQueuedChecksEnabled
+        : toolOutputAlertPolicy.outputCapHitsEnabled
+          || toolOutputAlertPolicy.repeatedLargeOutputsEnabled
+      : false;
+    // Snapshot prior incident state before largeOutputIncident mutates
+    // liveToolOutputIncidents so an un-notified 20k-39k large-output match
+    // cannot pre-mark the invocation as already seen for read-bloat alerts.
+    const rawPreviousReadBloatIncident = readBloatDetection && readBloatAlertEnabled
+      ? this.liveToolOutputIncidents.get(readBloatDetection.alert.alertId)
+      : undefined;
+    const previousReadBloatIncident = rawPreviousReadBloatIncident
+      ? {
+          ...rawPreviousReadBloatIncident,
+          ...(rawPreviousReadBloatIncident.trackedCases
+            ? { trackedCases: new Map(rawPreviousReadBloatIncident.trackedCases) }
+            : {}),
+        }
+      : undefined;
     const rawLargeOutputDetection = detectLargeToolOutput({
       current: invocationWithStreamedOutput,
       now,
@@ -3420,34 +3601,55 @@ export class ThreadUsageLedger {
         invocationWithStreamedOutput.toolName === "wait"
         || invocationWithStreamedOutput.toolName === "write_stdin"
         || invocationWithStreamedOutput.toolName === "exec"
+        || invocationWithStreamedOutput.toolName === "sleep"
       );
+    const pollingRecord: PollingToolInvocationRecord = {
+      ...invocationWithStreamedOutput,
+      ...pollingMetadata,
+    };
     const volatileRecent = isVolatileDeferredCheck
       ? this.readVolatileDeferredChecks(invocationWithStreamedOutput, now)
       : [];
+    const existingVolatile = volatileRecent.find(
+      (record) => record.invocationId === pollingRecord.invocationId,
+    );
+    const mergedPollingRecord: PollingToolInvocationRecord = existingVolatile
+      ? {
+          ...pollingRecord,
+          emptyPollOutput:
+            pollingRecord.emptyPollOutput ?? existingVolatile.emptyPollOutput,
+          yieldTimeMs:
+            pollingRecord.yieldTimeMs ?? existingVolatile.yieldTimeMs,
+        }
+      : pollingRecord;
+    const shouldReadPersistedRecent =
+      !isVolatileDeferredCheck || volatileRecent.length < 5;
     const rawPollingDetection =
       toolOutputAlertPolicy.repeatedQueuedChecksEnabled
       && typeof this.context.stores.toolAccounting.readRecentThreadToolInvocations === "function"
       ? detectNoisyPolling({
-          current: invocationWithStreamedOutput,
+          current: mergedPollingRecord,
           now,
           recent: [
             ...volatileRecent,
-            ...this.context.stores.toolAccounting.readRecentThreadToolInvocations({
-              backend: invocationWithStreamedOutput.backend,
-              limit:
-                invocationWithStreamedOutput.toolName === "commandExecution"
-                  ? 50
-                  : 12,
-              ...(invocationWithStreamedOutput.toolName === "wait"
-                ? {}
-                : {
-                    processId: invocationWithStreamedOutput.processId,
-                    sessionId: invocationWithStreamedOutput.sessionId,
-                  }),
-              since: toolAccountingLookbackSince(now),
-              threadId: invocationWithStreamedOutput.threadId,
-              toolName: invocationWithStreamedOutput.toolName,
-            }),
+            ...(shouldReadPersistedRecent
+              ? this.context.stores.toolAccounting.readRecentThreadToolInvocations({
+                  backend: invocationWithStreamedOutput.backend,
+                  limit:
+                    invocationWithStreamedOutput.toolName === "commandExecution"
+                      ? 50
+                      : 12,
+                  ...(invocationWithStreamedOutput.toolName === "wait"
+                    ? {}
+                    : {
+                        processId: invocationWithStreamedOutput.processId,
+                        sessionId: invocationWithStreamedOutput.sessionId,
+                      }),
+                  since: toolAccountingLookbackSince(now),
+                  threadId: invocationWithStreamedOutput.threadId,
+                  toolName: invocationWithStreamedOutput.toolName,
+                })
+              : []),
           ],
         })
       : undefined;
@@ -3474,13 +3676,53 @@ export class ThreadUsageLedger {
         }
       : undefined;
     if (isVolatileDeferredCheck) {
-      this.rememberVolatileDeferredCheck(invocationWithStreamedOutput, now);
+      this.rememberVolatileDeferredCheck(mergedPollingRecord, now);
     }
+    const largeOutputNotifying = Boolean(
+      largeOutputDetection && largeOutputIncident?.shouldNotify,
+    );
+    const pollingNotifying = Boolean(
+      pollingDetection && pollingIncident?.shouldNotify,
+    );
+    const readBloatCoveredByNotifyingAlert = Boolean(
+      readBloatDetection
+      && (
+        (largeOutputNotifying && largeOutputDetection!.alert.alertId === readBloatDetection.alert.alertId)
+        || (pollingNotifying && pollingDetection!.alert.alertId === readBloatDetection.alert.alertId)
+      ),
+    );
+    const readBloatIncident =
+      readBloatDetection && readBloatAlertEnabled && !readBloatCoveredByNotifyingAlert
+        ? mergeLargeToolOutputIncident({
+            current: previousReadBloatIncident,
+            detection: readBloatDetection,
+          })
+        : undefined;
+    if (readBloatIncident) {
+      this.liveToolOutputIncidents.set(
+        readBloatIncident.aggregate.alert.alertId,
+        readBloatIncident.aggregate,
+      );
+    }
+    const deterministicNoisyReason =
+      event.notification.method === "item/completed"
+        ? classifyDeterministicNoisyReason({
+            category: invocationWithStreamedOutput.category,
+            isImageRead:
+              invocationWithStreamedOutput.normalizedCommand === "view_image"
+              || invocationWithStreamedOutput.normalizedCommand?.startsWith("view_image ") === true,
+            largeOutputThresholdChars,
+            outputChars: invocationWithStreamedOutput.outputChars,
+            outputState: invocationWithStreamedOutput.outputTruncated ? "truncated" : "available",
+          })
+        : undefined;
     const noisyReason = pollingDetection
       ? "repeat-polling-output"
-      : largeOutputDetection
-        ? "large-output"
-        : undefined;
+      : readBloatDetection
+        ? readBloatDetection.noisyReason
+        : largeOutputDetection
+          ? "large-output"
+          : deterministicNoisyReason;
 
     // Wait only if an earlier delta flush or alert-boundary write for THIS
     // invocation is queued or in flight, and absorb any still-buffered delta
@@ -3504,11 +3746,14 @@ export class ThreadUsageLedger {
       ),
     );
     const alertsToPersist = [
-      ...(largeOutputDetection && largeOutputIncident?.shouldNotify
-        ? [largeOutputDetection.alert]
+      ...(largeOutputNotifying
+        ? [largeOutputDetection!.alert]
         : []),
       ...(pollingDetection && shouldPersistPollingAlert
         ? [pollingDetection.alert]
+        : []),
+      ...(readBloatIncident?.shouldNotify
+        ? [readBloatIncident.aggregate.alert]
         : []),
     ];
     if (isVolatileDeferredCheck && !largeOutputDetection) {
@@ -3525,7 +3770,7 @@ export class ThreadUsageLedger {
           pollingDetection.alert.invocationCount,
         );
       }
-      if (pollingDetection && pollingIncident?.shouldNotify) {
+      if (pollingDetection && shouldPersistPollingAlert && pollingIncident?.shouldNotify) {
         await this.emitThreadToolAccountingUpdated({
           backend: invocationWithStreamedOutput.backend,
           threadId: invocationWithStreamedOutput.threadId,
@@ -3562,6 +3807,7 @@ export class ThreadUsageLedger {
           )
         : [];
     const suggestedPrompt = pollingDetection?.alert.suggestedPrompt
+      ?? readBloatDetection?.alert.suggestedPrompt
       ?? largeOutputDetection?.alert.suggestedPrompt;
     const invocationToPersist = {
       ...invocationWithUnflushedDelta,
@@ -3629,12 +3875,16 @@ export class ThreadUsageLedger {
         pollingDetection.alert.invocationCount,
       );
     }
-    if (largeOutputDetection && largeOutputIncident?.shouldNotify) {
-      triggeredAlerts.push(largeOutputDetection.alert);
+    if (largeOutputNotifying) {
+      triggeredAlerts.push(largeOutputDetection!.alert);
       shouldNotify = true;
     }
-    if (pollingDetection && pollingIncident?.shouldNotify) {
-      triggeredAlerts.push(pollingDetection.alert);
+    if (pollingNotifying) {
+      triggeredAlerts.push(pollingDetection!.alert);
+      shouldNotify = true;
+    }
+    if (readBloatIncident?.shouldNotify) {
+      triggeredAlerts.push(readBloatIncident.aggregate.alert);
       shouldNotify = true;
     }
 
@@ -3741,12 +3991,13 @@ export class ThreadUsageLedger {
   private readVolatileDeferredChecks(
     invocation: ThreadToolInvocationRecord,
     now: number,
-  ): ThreadToolInvocationRecord[] {
+  ): PollingToolInvocationRecord[] {
     const key = [invocation.backend, invocation.threadId].join(":");
     const recent = (
       this.volatileDeferredCheckInvocations.get(key) ?? []
     ).filter((record) => record.observedAt >= toolAccountingLookbackSince(now));
     if (recent.length > 0) {
+      this.volatileDeferredCheckInvocations.delete(key);
       this.volatileDeferredCheckInvocations.set(key, recent);
     } else {
       this.volatileDeferredCheckInvocations.delete(key);
@@ -3755,12 +4006,32 @@ export class ThreadUsageLedger {
   }
 
   private rememberVolatileDeferredCheck(
-    invocation: ThreadToolInvocationRecord,
+    invocation: PollingToolInvocationRecord,
     now: number,
   ): void {
     const key = [invocation.backend, invocation.threadId].join(":");
     const recent = this.readVolatileDeferredChecks(invocation, now);
-    this.volatileDeferredCheckInvocations.set(key, [...recent, invocation]);
+    const existing = recent.find(
+      (record) => record.invocationId === invocation.invocationId,
+    );
+    const merged: PollingToolInvocationRecord = existing
+      ? {
+          ...invocation,
+          emptyPollOutput: invocation.emptyPollOutput ?? existing.emptyPollOutput,
+          yieldTimeMs: invocation.yieldTimeMs ?? existing.yieldTimeMs,
+        }
+      : invocation;
+    const filtered = recent.filter(
+      (record) => record.invocationId !== invocation.invocationId,
+    );
+    const next = [...filtered, merged].slice(-64);
+    this.volatileDeferredCheckInvocations.delete(key);
+    this.volatileDeferredCheckInvocations.set(key, next);
+    if (this.volatileDeferredCheckInvocations.size > 128) {
+      this.volatileDeferredCheckInvocations.delete(
+        this.volatileDeferredCheckInvocations.keys().next().value!,
+      );
+    }
   }
 
   private scheduleStreamedToolInvocationFlush(): void {
@@ -3888,6 +4159,7 @@ export class ThreadUsageLedger {
   async recordTokenMiserHelperInference(
     params: Parameters<NonNullable<TokenMiserServiceOptions["onFocusedInference"]>>[0],
     boundedCaptureBackend?: AppServerBackendKind,
+    helperBackend?: AppServerBackendKind,
   ): Promise<void> {
     const { threadId, turnId, inferenceId, usage: result } = params;
     if (!result.tokenUsage) return;
@@ -3900,7 +4172,9 @@ export class ThreadUsageLedger {
     });
     if (!usage) return;
     const line = buildTaskMonitorUsageLine({
-      backend: boundedCaptureBackend ?? "codex", parentThreadId: threadId,
+      backend: boundedCaptureBackend ?? "codex",
+      helperBackend: helperBackend ?? "codex",
+      parentThreadId: threadId,
       accountKey: result.accountKey,
       monitorId: `system:token-miser-${boundedCaptureBackend ? "capture" : "focused"}:${inferenceId}`,
       monitorThreadId: result.helperThreadId ?? `token-miser-${boundedCaptureBackend ? "capture" : "focused"}:${inferenceId}`,

@@ -89,6 +89,12 @@ export type ScheduledThreadActionHold = {
   errorMessage?: string;
 };
 
+/** Action cancelled atomically when its thread archives, with its prior state. */
+export type CancelledArchivedThreadAction = {
+  action: ScheduledThreadAction;
+  previousStatus: "scheduled" | "held" | "queued";
+};
+
 /** Scheduled-action persistence without host database or payload-file handles. */
 export interface ScheduledThreadActionStorage {
   create(input: CreateScheduledThreadActionRecord): ScheduledThreadAction;
@@ -133,6 +139,16 @@ export interface ScheduledThreadActionStorage {
   list(request?: ListScheduledThreadActionsRequest): ScheduledThreadAction[];
   ownsPendingWake(thread: { backend: string; threadId: string }, id: string): boolean;
   listPendingWakes(thread: { backend: string; threadId: string; endedLimit: number }): PendingWakeScheduledActions;
+  /**
+   * Cancels all unstarted turn/review actions (`scheduled`, `held`, `queued`)
+   * for an archived thread in a single SQLite transaction, without truncating
+   * at a UI display cap. Excludes operator `notification` rows and performs
+   * zero writes when no matching rows exist.
+   */
+  cancelAllForArchivedThread?(
+    thread: { backend: string; threadId: string },
+    now: number,
+  ): CancelledArchivedThreadAction[];
   listProjectionPage(request: ListScheduledThreadActionsRequest): ListScheduledThreadActionsResponse;
   observeExternalProjectionChange(): boolean;
   nextScheduledAt(): number | undefined;

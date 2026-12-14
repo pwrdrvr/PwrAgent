@@ -2009,7 +2009,11 @@ wireOwnerRendererEvents();
     log: mainLog,
   });
   registry.setThreadAutoCompactionReader((backend, threadId) => autoCompaction.readStatus(backend, threadId));
+  getDesktopAppServerService().setThreadDependencyWaitRegisteredHook((target) => {
+    autoCompaction.notePendingWait(target);
+  });
   ownerSubscriptions.add(() => {
+    getDesktopAppServerService().setThreadDependencyWaitRegisteredHook(undefined);
     registry.setThreadAutoCompactionReader(undefined);
     autoCompaction.dispose();
   });

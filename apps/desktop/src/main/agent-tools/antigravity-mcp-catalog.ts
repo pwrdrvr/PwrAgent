@@ -25,6 +25,23 @@ export const ACP_GATEWAY_DIRECT_MCP_TOOLS: ReadonlySet<string> = new Set([
   "search_token_miser_output",
 ]);
 
+/**
+ * Antigravity natively lazy-loads MCP tool schemas on demand, so exposing the
+ * hottest everyday PwrAgent tools directly avoids unnecessary double-deferral
+ * (`tool_search` + `call_pwragent_tool`) while staying inside the 16 KiB
+ * bootstrap catalog ceiling. Gemini CLI and Kimi Code eagerly inline every
+ * listed tool schema on every turn, so they keep the smaller shared set above.
+ */
+export const ANTIGRAVITY_HOT_DIRECT_MCP_TOOLS: ReadonlySet<string> = new Set([
+  "add_todo",
+  "get_thread_status",
+  "manage_thread_dependencies",
+  "read_thread",
+  "search_threads",
+  "send_message_to_thread",
+  "watch_thread_pull_request",
+]);
+
 export const ACP_MCP_TOOL_DISCOVERY_INSTRUCTIONS =
   "For other PwrAgent actions, use tool_search for the exact schema and invoke it with call_pwragent_tool.";
 export const ACP_MCP_CONNECTION_INSTRUCTIONS =

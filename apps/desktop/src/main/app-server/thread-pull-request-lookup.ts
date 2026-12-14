@@ -264,6 +264,25 @@ type ThreadPullRequestLookupPorts = {
   isFederationMethodNotFoundError(error: unknown): boolean;
 };
 
+function classifyRemotePrRefreshSkipError(
+  error: unknown,
+): "thread_not_found" | "no_refresh_context" | undefined {
+  const code = typeof error === "object" && error !== null && "code" in error
+    ? (error as { code?: unknown }).code
+    : undefined;
+  if (code === "not_found") {
+    return "thread_not_found";
+  }
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  if (/No owner PR refresh context is available for/i.test(message)) {
+    return "no_refresh_context";
+  }
+  if (/thread\b.*\bnot found\b|does not exist/i.test(message)) {
+    return "thread_not_found";
+  }
+  return undefined;
+}
+
 /** Owns shared branch lookups and writes each subscriber's thread attachments. */
 export class ThreadPullRequestLookup {
   constructor(private readonly ports: ThreadPullRequestLookupPorts) {}
@@ -372,6 +391,18 @@ export class ThreadPullRequestLookup {
         }
         if (this.ports.isFederationMethodNotFoundError(error)) {
           return skippedResponse("remote-method-not-found");
+        }
+        const remoteSkip = classifyRemotePrRefreshSkipError(error);
+        if (remoteSkip) {
+          return {
+            backend: request.backend ?? "codex",
+            threadId: request.threadId,
+            provider: request.provider ?? DEFAULT_PULL_REQUEST_PROVIDER,
+            ghAvailable: false,
+            prs: [],
+            refreshStarted: false,
+            skippedReason: remoteSkip,
+          };
         }
         throw error;
       }

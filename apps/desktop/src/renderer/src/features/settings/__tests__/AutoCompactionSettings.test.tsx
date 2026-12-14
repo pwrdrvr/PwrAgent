@@ -76,6 +76,10 @@ describe("AutoCompactionSettings", () => {
         enabled: true,
         contextWindowTokens: 300_000,
         compactAtPercent: 70,
+        idleBeforeCacheExpiry: true,
+        idleCacheTtlMinutes: 5,
+        idleLeadMinutes: 2,
+        idleMinTokens: 150_000,
       },
     ]);
   });
@@ -124,9 +128,11 @@ describe("AutoCompactionSettings", () => {
     expect(screen.queryByRole("button", { name: "Reset to default" })).not.toBeInTheDocument();
   });
 
-  it("hides the Antigravity built-in default on other providers, such as Codex and Claude", () => {
+  it("shows only each provider's own built-in defaults without leaking across providers", () => {
     renderSection([], "codex");
     expect(screen.queryByText("Gemini models")).not.toBeInTheDocument();
+    expect(screen.getByText("GPT-6 models")).toBeInTheDocument();
+    expect(screen.getByText("272k budget · 80% · 218k")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Add a rule" })).toBeInTheDocument();
   });
 
@@ -151,14 +157,15 @@ describe("AutoCompactionSettings", () => {
     expect(screen.getByRole("button", { name: "Add a rule" })).toBeInTheDocument();
   });
 
-  it("hides an every-provider rule a provider rule replaces and scopes built-in defaults to Antigravity", () => {
+  it("hides an every-provider rule a provider rule replaces and scopes built-in defaults to their own provider", () => {
     const rules = autoCompactionRulesForProvider([
       { provider: "*", model: "gpt-*", enabled: true, contextWindowTokens: 512_000 },
       { provider: "codex", model: "gpt-*", enabled: true, contextWindowTokens: 300_000 },
     ], "codex");
-    expect(rules.map((rule) => rule.provider)).toEqual(["codex"]);
+    expect(rules.every((rule) => rule.provider === "codex")).toBe(true);
+    expect(rules.map((rule) => rule.model)).toEqual(["gpt-6*", "gpt-*"]);
     expect(autoCompactionRulesForProvider([], "acp:antigravity").map((rule) => rule.model)).toEqual(["gemini-*"]);
-    expect(autoCompactionRulesForProvider([], "codex")).toEqual([]);
+    expect(autoCompactionRulesForProvider([], "codex").map((rule) => rule.model)).toEqual(["gpt-6*"]);
     expect(autoCompactionRulesForProvider([], "claude")).toEqual([]);
     expect(autoCompactionRulesForProvider([], "acp:gemini")).toEqual([]);
   });
@@ -166,10 +173,11 @@ describe("AutoCompactionSettings", () => {
   it("shows only rules targeting the provider or all providers, without leaking another provider's default", () => {
     const ruleArb: fc.Arbitrary<DesktopAutoCompactionRule> = fc.record({
       provider: fc.constantFrom("*", "codex", "claude", "acp:antigravity", "acp:gemini"),
-      model: fc.constantFrom("*", "gemini-*", "gpt-*", "claude-*", "gpt-5.4", "gemini-4-neon"),
+      model: fc.constantFrom("*", "gemini-*", "gpt-*", "gpt-6*", "claude-*", "gpt-5.4", "gemini-4-neon"),
       enabled: fc.boolean(),
     });
     const backends = ["codex", "claude", "acp:antigravity", "acp:gemini", "acp:opencode"] as const;
+    const builtinBackends = new Set(["acp:antigravity", "codex"]);
     fc.assert(fc.property(
       fc.array(ruleArb, { maxLength: 6 }),
       (saved) => {
@@ -186,7 +194,7 @@ describe("AutoCompactionSettings", () => {
             }
             if (rule.source === "builtin" || rule.overridesBuiltin) {
               expect(rule.provider).toBe(backendId);
-              expect(backendId).toBe("acp:antigravity");
+              expect(builtinBackends.has(backendId)).toBe(true);
             }
           }
         }

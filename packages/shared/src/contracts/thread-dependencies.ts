@@ -209,6 +209,10 @@ export const THREAD_DEPENDENCY_STEP_MAX_LENGTH = 200;
 /** "Something else": a prerequisite that is not a thread. */
 export const THREAD_DEPENDENCY_SUBJECT_MAX_LENGTH = 200;
 export const THREAD_DEPENDENCY_MARK_DONE_NOTE_MAX_LENGTH = 2000;
+/** Default bounded debounce when a consumer has multiple active agent waits. */
+export const DEFAULT_DEPENDENCY_COALESCE_WINDOW_MS = 15_000;
+/** Maximum allowed per-registration coalescing window (5 minutes). */
+export const MAX_DEPENDENCY_COALESCE_WINDOW_MS = 5 * 60_000;
 export const COMPACTION_RECOVERY_COOLDOWN_MS = 5 * 60_000;
 export const COMPACTION_RECOVERY_WINDOW_MS = 30 * 60_000;
 export const COMPACTION_RECOVERY_MAX_ATTEMPTS = 3;
@@ -369,6 +373,12 @@ export type ThreadDependency = {
    * wait quietly as delivered, with no turn. Absent: both outcomes wake it.
    */
   wakeOn?: "failure";
+  /**
+   * Optional bounded coalescing window (ms) when other active agent waits
+   * target this same thread. `0` flushes immediately without waiting for
+   * siblings; absent uses the coordinator's default window.
+   */
+  coalesceWindowMs?: number;
   /** Armed by PwrAgent when it saw the PR merge, not by a person or an agent. */
   automatic?: boolean;
   status: "waiting" | "ready" | "dispatching" | "delivered" | "cancelled" | "dismissed";
@@ -464,6 +474,11 @@ export type ManageThreadDependenciesRequest = {
   holdMerge?: boolean;
   /** Only a failure wakes the thread; a success ends the wait quietly. */
   wakeOn?: "failure";
+  /**
+   * Optional bounded coalescing window in milliseconds (0..300000) when other
+   * active agent waits target this same thread. `0` disables debounce.
+   */
+  coalesceWindowMs?: number;
   dependencyId?: string;
   /**
    * `dismiss` from the desktop's reviewed cleanup: several uncertain
@@ -486,10 +501,18 @@ export type ManageThreadDependenciesRequest = {
    */
   includeActivity?: boolean;
   /**
-   * `mark_done`: answer with only the registration that was marked, without
-   * its plan, other registrations or dependents. A prerequisite thread's
-   * notice asks for it, so marking done adds little to that thread's context.
-   * A peer's read_turn asks for just the pinned turn during reconciliation.
+   * `list`: include historical delivered, cancelled, and dismissed registrations
+   * (without continuation text for agent callers). Agent calls default to false
+   * (active waits only); desktop UI calls default to true.
+   */
+  includeHistory?: boolean;
+  /** `list`: cap the number of returned dependencies (1–100). */
+  limit?: number;
+  /**
+   * `mark_done`, `create`, `cancel`, `dismiss`: answer with only the affected
+   * registration, without its continuation text, other registrations, or
+   * dependents. `list`: omit continuation text from active waits and dependents.
+   * A peer's `read_turn` asks for just the pinned turn during reconciliation.
    */
   brief?: boolean;
 };
@@ -592,6 +615,7 @@ export type InitialThreadContinueAfter = {
   steps?: string[];
   holdMerge?: boolean;
   wakeOn?: "failure";
+  coalesceWindowMs?: number;
 };
 
 /** One resolved prerequisite condition on an initial Continue After registration. */
@@ -615,6 +639,7 @@ const INITIAL_CONTINUE_AFTER_KEYS = new Set([
   "steps",
   "holdMerge",
   "wakeOn",
+  "coalesceWindowMs",
 ]);
 
 const INITIAL_CONTINUE_AFTER_CONDITION_KEYS = new Set([
@@ -736,6 +761,24 @@ export function parseInitialThreadContinueAfter(
   if (value.wakeOn === "failure" && value.deliver === "operator") {
     return { ok: false, message: `${field}.wakeOn: "failure" cannot be used with deliver: "operator".` };
   }
+  let coalesceWindowMs: number | undefined;
+  if (value.coalesceWindowMs !== undefined) {
+    if (
+      typeof value.coalesceWindowMs !== "number"
+      || !Number.isInteger(value.coalesceWindowMs)
+      || value.coalesceWindowMs < 0
+      || value.coalesceWindowMs > MAX_DEPENDENCY_COALESCE_WINDOW_MS
+    ) {
+      return {
+        ok: false,
+        message: `${field}.coalesceWindowMs must be an integer from 0 to ${MAX_DEPENDENCY_COALESCE_WINDOW_MS}.`,
+      };
+    }
+    if (value.deliver === "operator") {
+      return { ok: false, message: `${field}.coalesceWindowMs cannot be used with deliver: "operator".` };
+    }
+    coalesceWindowMs = value.coalesceWindowMs;
+  }
   let steps: string[] | undefined;
   if (value.steps !== undefined) {
     if (value.deliver !== "operator") {
@@ -781,6 +824,7 @@ export function parseInitialThreadContinueAfter(
       ...(steps && steps.length > 0 ? { steps } : {}),
       ...(value.holdMerge ? { holdMerge: true } : {}),
       ...(value.wakeOn === "failure" ? { wakeOn: "failure" as const } : {}),
+      ...(coalesceWindowMs !== undefined ? { coalesceWindowMs } : {}),
     },
   };
 }

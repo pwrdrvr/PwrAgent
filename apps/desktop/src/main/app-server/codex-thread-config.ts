@@ -298,12 +298,25 @@ export function codexMcpIsolationUnavailableError(): Error {
 export function buildCodexConnectionMcpConfig(
   registrations: McpConnectionBridgeRegistration[],
   inheritedServerNames?: readonly string[],
-  options: { isolateFromInherited?: boolean } = {},
+  options: {
+    isolateFromInherited?: boolean;
+    /**
+     * Additional inherited server names to disable (e.g., inherited Codex
+     * servers that duplicate a selected PwrAgent managed connection under a
+     * different config key, or inherited servers known to fail auth). Always
+     * intersected with `inheritedServerNames` so Codex never receives a
+     * transport-less `{ enabled: false }` entry.
+     */
+    extraDisabledServerNames?: readonly string[];
+  } = {},
 ): CodexThreadStartParams["config"] | undefined {
-  if (registrations.length === 0 && !options.isolateFromInherited) {
+  const inheritedNames = new Set(inheritedServerNames ?? []);
+  const extraDisables = (options.extraDisabledServerNames ?? [])
+    .filter((name) => inheritedNames.has(name))
+    .map((name) => [name, { enabled: false }] as const);
+  if (registrations.length === 0 && !options.isolateFromInherited && extraDisables.length === 0) {
     return undefined;
   }
-  const inheritedNames = new Set(inheritedServerNames ?? []);
   // "PwrAgent connections only" is expressed the same way a collision is:
   // an `{ enabled: false }` override for a server Codex actually inherited.
   // Naming a server Codex does not have would create a transport-less entry
@@ -315,6 +328,7 @@ export function buildCodexConnectionMcpConfig(
   return {
     mcp_servers: Object.fromEntries([
       ...isolationOverrides,
+      ...extraDisables,
       ...registrations.flatMap(({ server }) => {
         // Codex recursively merges thread config over the operator's global
         // config. Disable only aliases that were actually inherited: a new
@@ -453,7 +467,9 @@ export function isConfigRecord(value: unknown): value is Record<string, unknown>
 export const TOKEN_MISER_CODE_MODE_TOOL_DESCRIPTION_GUIDANCE = [
   "Run independent operations concurrently with `Promise.all`. ",
   "Nested tool results remain complete inside the cell; inspect or transform ",
-  "them there and emit the information needed for the next decision.",
+  "them there and emit the information needed for the next decision. ",
+  "When waiting on a running cell or session with `wait` or `write_stdin`, ",
+  "pass a large `yield_time_ms` (60000-300000 ms) instead of short yields (<=5000 ms).",
 ].join("");
 
 export function hasTokenMiserModelGuidance(

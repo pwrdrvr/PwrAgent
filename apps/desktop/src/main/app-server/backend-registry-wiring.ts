@@ -988,6 +988,9 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
         ports.tokenMiserCodeModeGroupingVersion,
       postToolUseExactOutputVersion: () =>
         ports.tokenMiserPostToolUseExactOutputVersion,
+      onCodeModeOutputObserved: (payload) => {
+        threadUsageLedger.observeCodexCodeModeOutput(payload);
+      },
       onFocusedInference: (params) => ports.recordTokenMiserHelperInference(params),
       generateSummary: async (params) => {
         if (!ports.codexClient.generateStructuredObject) {
@@ -1297,7 +1300,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
               checkoutHandler: ports.checkoutHandler,
               checkoutMode: ports.resourceCheckoutToolMode(context),
             }, {
-              taskMonitorRole: "all",
+              taskMonitorRole: "parent",
               antigravityMcpContext: usesManagedAcpConnectionGateway(context.backend) && context.stdioFallback !== true,
             }),
           authorizeToolCall: (params) =>
@@ -1350,6 +1353,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     }),
     emit: async (event) => { await ports.emit(event); },
     onFollowUpTurnStarted: (turn) => { context.turnState.rememberTurnInputSource({ ...turn, backend: "claude" }, "agent"); },
+    onOwnSessionGone: async (event) => { await ports.archiveOrphanedClaudeThread(event); },
     request: async (request, signal) => await ports.handleServerRequest("claude", request, signal),
     cancelRequest: async (threadId, turnId, requestId) => {
       const key = buildPendingRequestKey({ backend: "claude", threadId, requestId });
@@ -2255,10 +2259,10 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       try {
         const origin = caller.backend;
         if (origin !== "codex" && origin !== "claude" && origin !== "acp:antigravity") return;
-        return boundedCommandHelper(settingsService ?? getDesktopSettingsService(), codexClient, async (usage) => {
+        return boundedCommandHelper(settingsService ?? getDesktopSettingsService(), codexClient, async (usage, helperBackend) => {
           if (caller.turnId) await threadUsageLedger.recordTokenMiserHelperInference({
             threadId: caller.threadId, turnId: caller.turnId, inferenceId: randomUUID(), usage,
-          }, caller.backend);
+          }, caller.backend, helperBackend);
         }, {
           origin, threadId: caller.threadId,
           decisions: { profileId: resolveActiveProfileName(), recordUsage: recordBoundedCommandDecisionsUsage },

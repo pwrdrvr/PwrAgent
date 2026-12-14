@@ -1,4 +1,5 @@
 import { TokenMiserFocusedSummaries } from "./token-miser-focused";
+import { isLiteralFileReadCommand } from "./automatic-command-reducer";
 import { gatewayInvocationName } from "../mcp-connections/mcp-gateway-attribution";
 import { TokenMiserOutputCache } from "./token-miser-output-cache";
 import { diagnosticExcerpt, diagnosticInvocationIdentity, type TokenMiserDiagnostics, type TokenMiserDiagnosticGate, type TokenMiserDiagnosticContext } from "./token-miser-diagnostics";
@@ -186,6 +187,9 @@ export type TokenMiserServiceOptions = {
   onInterceptionStored?: (
     metadata: TokenMiserObjectMetadata,
   ) => void | Promise<void>;
+  onCodeModeOutputObserved?: (
+    payload: TokenMiserCodeModeOutputPayload,
+  ) => void;
   getParentCumulativeInputTokens?: (threadId: string) => number | undefined;
   /**
    * The model whose context the gate is protecting. Resolved at creation and
@@ -407,6 +411,11 @@ export class TokenMiserService {
     payload: TokenMiserCodeModeOutputPayload,
     options: { signal?: AbortSignal } = {},
   ): Promise<TokenMiserPreparedCodeModeReduction | undefined> {
+    try {
+      this.options.onCodeModeOutputObserved?.(payload);
+    } catch {
+      // Polling observation must never block or fail Code Mode reduction.
+    }
     const capturedGroup = this.takeCapturedGroup(payload);
     if (!await this.isEnabledForThread(payload.thread_id)) {
       return undefined;
@@ -1127,10 +1136,9 @@ const INSTRUCTION_FILE_PATTERN = /(?:^|[/\\\s"'`])(?:(?:AGENTS|CLAUDE|SKILL|UI-T
 const PROTECTED_READ_PATTERN = /\b(?:cat|head|tail|sed|readFile|read_text_file|read_file)\b[^;\n|&]*/gi;
 const AUDIT_READ_ACTION_PATTERN = /\b(?:read|inspect|review|audit|summarize)\b/i;
 const AUDIT_INPUT_PATTERN = /\b(?:archive|transcript|payload|chunk|historical records?)\b/i;
-// One literal file read, without shell expansion, pipelines, or companion
-// commands. Unsupported read forms still receive the helper's source policy.
-const LITERAL_FILE_READ_PATTERN = /^(?:cat|(?:head|tail)(?:\s+-[nc]\s+\d+)?|sed\s+-n\s+(?:'\d+(?:,\d+)?p'|"\d+(?:,\d+)?p"|\d+(?:,\d+)?p))\s+(?:--\s+)?(?:"[^"\\$`]+"|'[^']+'|[^\s"'\\$`;&|<>*?{}\[\]()]+)\s*$/;
-
+// One or more literal file reads (with optional env/export/cd preamble and
+// pure line-slicing tails). Unsupported read forms still receive the helper's
+// source policy.
 function isLiteralFileRead(invocation: { toolName: string; toolInput: string }): boolean {
   if (!["bash", "exec_command", "functions.exec_command", "functions_exec_command"].includes(invocation.toolName.toLowerCase())) {
     return false;
@@ -1140,7 +1148,7 @@ function isLiteralFileRead(invocation: { toolName: string; toolInput: string }):
     if (!input || typeof input !== "object" || Array.isArray(input)) return false;
     const fields = input as Record<string, unknown>;
     const command = fields.cmd ?? fields.command;
-    return typeof command === "string" && LITERAL_FILE_READ_PATTERN.test(command.trim());
+    return typeof command === "string" && isLiteralFileReadCommand(command);
   } catch {
     return false;
   }

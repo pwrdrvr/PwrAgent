@@ -15,6 +15,23 @@ const SELECTED_REFRESH_INTERVAL_MS = 60_000;
  * needs the resting value.
  */
 const POLLING_FOCUS_DEBOUNCE_MS = 400;
+const MAX_SUPPRESSED_REFRESH_KEYS = 256;
+const MAX_CONSECUTIVE_SCHEDULED_FAILURES = 2;
+
+function isPermanentSkipReason(
+  reason: string | undefined,
+): boolean {
+  return (
+    reason === "thread_not_found"
+    || reason === "no_refresh_context"
+    || reason === "remote_refresh_unsupported"
+  );
+}
+
+function isPermanentRefreshError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  return /No owner PR refresh context is available for|thread not found|does not exist/i.test(message);
+}
 
 type PullRequestLookupTarget = {
   branch: string;
@@ -51,6 +68,26 @@ export function usePullRequestRefresh(params: {
     onRefreshNavigationRef.current = onRefreshNavigation;
   }, [onRefreshNavigation]);
 
+  const suppressedRefreshKeysRef = useRef<Set<string>>(new Set());
+  const scheduledFailureCountsRef = useRef<Map<string, number>>(new Map());
+  const activeIntervalRef = useRef<{ key: string; id: number } | undefined>(undefined);
+
+  const suppressRefreshKey = useCallback((requestKey: string): void => {
+    scheduledFailureCountsRef.current.delete(requestKey);
+    const suppressed = suppressedRefreshKeysRef.current;
+    suppressed.delete(requestKey);
+    suppressed.add(requestKey);
+    while (suppressed.size > MAX_SUPPRESSED_REFRESH_KEYS) {
+      const oldest = suppressed.values().next().value;
+      if (oldest === undefined) break;
+      suppressed.delete(oldest);
+    }
+    if (activeIntervalRef.current?.key === requestKey) {
+      window.clearInterval(activeIntervalRef.current.id);
+      activeIntervalRef.current = undefined;
+    }
+  }, []);
+
   const refresh = useCallback(
     (
       thread: NavigationThreadSummary,
@@ -59,6 +96,14 @@ export function usePullRequestRefresh(params: {
       if (!desktopApi?.refreshThreadPullRequests) return;
       const target = resolvePullRequestLookupTarget(thread);
       if (!target) return;
+      const requestKey = buildRefreshRequestKey(thread, federationWindowInstanceId);
+      if (
+        trigger === "scheduled"
+        && requestKey
+        && suppressedRefreshKeysRef.current.has(requestKey)
+      ) {
+        return;
+      }
       const federationTarget = resolveThreadOwnerFederationTarget(
         thread,
         federationWindowInstanceId,
@@ -73,19 +118,43 @@ export function usePullRequestRefresh(params: {
           ...(federationTarget ? { federationTarget } : {}),
         })
         .then((response) => {
+          if (requestKey) {
+            scheduledFailureCountsRef.current.delete(requestKey);
+          }
           if (response.skippedReason) {
+            if (requestKey && isPermanentSkipReason(response.skippedReason)) {
+              suppressRefreshKey(requestKey);
+            }
             return;
+          }
+          if (requestKey) {
+            suppressedRefreshKeysRef.current.delete(requestKey);
           }
           if (prSummariesEqual(thread.prs, response.prs)) {
             return;
           }
           void onRefreshNavigationRef.current?.(thread);
         })
-        .catch(() => {
+        .catch((error: unknown) => {
+          if (trigger === "scheduled" && requestKey) {
+            const counts = scheduledFailureCountsRef.current;
+            const failures = (counts.get(requestKey) ?? 0) + 1;
+            if (isPermanentRefreshError(error) || failures >= MAX_CONSECUTIVE_SCHEDULED_FAILURES) {
+              suppressRefreshKey(requestKey);
+            } else {
+              counts.delete(requestKey);
+              counts.set(requestKey, failures);
+              while (counts.size > MAX_SUPPRESSED_REFRESH_KEYS) {
+                const oldest = counts.keys().next().value;
+                if (oldest === undefined) break;
+                counts.delete(oldest);
+              }
+            }
+          }
           // Logged in main — keep the renderer silent.
         });
     },
-    [desktopApi, federationWindowInstanceId],
+    [desktopApi, federationWindowInstanceId, suppressRefreshKey],
   );
 
   const selected = params.selectedThread;
@@ -127,6 +196,7 @@ export function usePullRequestRefresh(params: {
   // directories are unchanged.
   useEffect(() => {
     if (!selectedRefreshKey) return;
+    if (suppressedRefreshKeysRef.current.has(selectedRefreshKey)) return;
     const refreshSelected = (): void => {
       const currentSelected = selectedRef.current;
       if (!currentSelected) return;
@@ -134,6 +204,13 @@ export function usePullRequestRefresh(params: {
         buildRefreshRequestKey(currentSelected, federationWindowInstanceId)
         !== selectedRefreshKey
       ) return;
+      if (suppressedRefreshKeysRef.current.has(selectedRefreshKey)) {
+        if (activeIntervalRef.current?.key === selectedRefreshKey) {
+          window.clearInterval(activeIntervalRef.current.id);
+          activeIntervalRef.current = undefined;
+        }
+        return;
+      }
       refresh(currentSelected, "scheduled");
     };
 
@@ -141,8 +218,12 @@ export function usePullRequestRefresh(params: {
     const intervalId = window.setInterval(() => {
       refreshSelected();
     }, SELECTED_REFRESH_INTERVAL_MS);
+    activeIntervalRef.current = { key: selectedRefreshKey, id: intervalId };
     return () => {
       window.clearInterval(intervalId);
+      if (activeIntervalRef.current?.id === intervalId) {
+        activeIntervalRef.current = undefined;
+      }
     };
   }, [federationWindowInstanceId, selectedRefreshKey, refresh]);
 
