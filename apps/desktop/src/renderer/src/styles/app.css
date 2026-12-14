@@ -11532,7 +11532,33 @@ button.stack-display__thread,
 }
 
 /* A thread chip's hover card: the PR card's container and rows, plus the
-   thread's machine and id, a running dot and a cost headline. */
+   thread's project, machine and id, a running dot and a cost headline.
+   The project comes first under the title: the folder glyph and the primary
+   folder's name, then the first attached folder and a count of the rest,
+   muted. */
+.thread-info-card__project {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  margin-top: 4px;
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: var(--font-weight-medium);
+}
+
+.thread-info-card__project-icon {
+  flex: 0 0 auto;
+  color: var(--text-muted);
+}
+
+.thread-info-card__project-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .thread-info-card__machine {
   margin-top: 3px;
   overflow: hidden;

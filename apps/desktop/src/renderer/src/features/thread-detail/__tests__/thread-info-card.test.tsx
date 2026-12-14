@@ -268,6 +268,59 @@ describe("thread chip hover card", () => {
     expect(api.readThreadFamilyPricing).toHaveBeenCalledWith({ backend: "codex", threadId: THREAD_ID });
   });
 
+  it("shows the project first under the title", async () => {
+    renderChip({}, [summary({
+      projectKey: "/repos/PwrSuiteLab-wt",
+      linkedDirectories: [
+        { id: "docs", label: "docs.pwragent.ai", path: "/repos/docs", kind: "local" },
+        { id: "lab", label: "PwrSuiteLab", path: "/repos/PwrSuiteLab", worktreePath: "/repos/PwrSuiteLab-wt", kind: "worktree" },
+      ],
+    })]);
+    const card = await openCard();
+
+    const title = card.querySelector(".pr-status-card__title");
+    expect(title?.nextElementSibling).toHaveClass("thread-info-card__project");
+    expect(title?.nextElementSibling).toHaveTextContent(/^PwrSuiteLab \+ docs\.pwragent\.ai$/);
+  });
+
+  it("counts the folders past the first attached one", async () => {
+    renderChip({}, [summary({
+      projectKey: "/repos/PwrAgnt",
+      linkedDirectories: ["PwrAgnt", "docs.pwragent.ai", "PwrSnap", "PwrGit"].map((label) => (
+        { id: label, label, path: `/repos/${label}`, kind: "local" as const })),
+    })]);
+    const card = await openCard();
+
+    expect(card.querySelector(".thread-info-card__project"))
+      .toHaveTextContent(/^PwrAgnt \+ docs\.pwragent\.ai, 2 more$/);
+  });
+
+  it("marks a capped folder list on both cards", () => {
+    // The owner sends at most 16 folders. A 17-folder thread arrives with 16
+    // and the cut flag; neither card may present 16 as the total.
+    const labels = Array.from({ length: 16 }, (_, index) => `repo-${index}`);
+    const thread = {
+      ...summary({
+        projectKey: "/repos/repo-0",
+        linkedDirectories: labels.map((label) => ({ id: label, label, path: `/repos/${label}`, kind: "local" as const })),
+      }),
+      linkedDirectoriesTruncated: true,
+    } as NavigationThreadSummary;
+    const info = { facts: threadInfoFacts(thread), factsState: "ready" as const, cost: { state: "idle" as const } };
+    const link = { backend: "codex" as const, threadId: THREAD_ID, title: "" };
+
+    const chip = render(<ThreadInfoCard info={info} label="Chip" link={link} />);
+    expect(chip.container.querySelector(".thread-info-card__project"))
+      .toHaveTextContent(/^repo-0 \+ repo-1, 14\+ more$/);
+    chip.unmount();
+
+    const row = threadInfoRowFacts(thread, { backendLabel: "Codex", machine: { label: "M5 Max", local: true } });
+    const rowCard = render(<ThreadInfoCard info={info} label="Row" link={link} row={row} />);
+    const folder = rowCard.container.querySelector("[data-fact='folder']");
+    expect(folder).toHaveTextContent(/16\+ folders/);
+    expect(folder?.getAttribute("data-tooltip")?.split("\n").at(-1)).toBe("More folders not listed");
+  });
+
   it("reads a peer thread the window has not loaded from its owner", async () => {
     const ownerPage = { entries: [{ row: {
       ref: { backend: "codex", threadId: THREAD_ID, ownerInstanceId: "lab" },

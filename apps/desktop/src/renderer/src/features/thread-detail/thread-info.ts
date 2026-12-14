@@ -33,6 +33,10 @@ export type ThreadInfoFacts = {
   archived: boolean;
   running: boolean;
   subAgentWorking: boolean;
+  /** The thread's folders by name, its primary (the project) first. */
+  folders?: readonly { label: string; kind: "local" | "worktree" }[];
+  /** The owner capped the folders: the thread has more than `folders` lists. */
+  foldersTruncated?: true;
   gitBranch?: string;
   executionMode?: ThreadExecutionMode;
   model?: string;
@@ -63,6 +67,14 @@ const OFFLINE_PEER_STATES = new Set(["disabled", "rejected", "revoked", "disconn
 
 export function threadInfoFacts(row: ThreadLinkRow): ThreadInfoFacts {
   const peerStatus = row.federation?.peerStatus;
+  // A peer's row can predate linked directories; the card still opens.
+  const folders = Array.isArray(row.linkedDirectories) ? threadFolders(row) : [];
+  // An owner caps a row's folders. When the project's folder fell past the
+  // cap, the first listed folder is not the project, so name none.
+  const truncated = folderListTruncated(row);
+  const projectCut = truncated
+    && Boolean(row.projectKey)
+    && !folders.some((directory) => (directory.worktreePath ?? directory.path) === row.projectKey);
   return {
     ...(row.title.trim() ? { title: row.title } : {}),
     ...(row.createdAt ? { createdAt: row.createdAt } : {}),
@@ -72,12 +84,59 @@ export function threadInfoFacts(row: ThreadLinkRow): ThreadInfoFacts {
       || row.hasActiveSubAgent === true
       || row.hasBackgroundTasks === true,
     subAgentWorking: row.hasActiveSubAgent === true,
+    ...(folders.length && !projectCut ? {
+      folders: folders.map(({ label, kind }) => ({ label, kind })),
+      ...(truncated ? { foldersTruncated: true as const } : {}),
+    } : {}),
     ...(row.gitBranch ? { gitBranch: row.gitBranch } : {}),
     ...(row.executionMode ? { executionMode: row.executionMode } : {}),
     ...(row.model ? { model: row.model } : {}),
     ...(row.reasoningEffort ? { reasoningEffort: row.reasoningEffort } : {}),
     ownerOffline: peerStatus !== undefined && OFFLINE_PEER_STATES.has(peerStatus),
   };
+}
+
+/**
+ * An owner sends at most 16 folders per row and marks the rest as cut, so a
+ * card counts what it lists as a floor, never as the thread's total.
+ */
+export function folderListTruncated(thread: object): boolean {
+  return "linkedDirectoriesTruncated" in thread && thread.linkedDirectoriesTruncated === true;
+}
+
+/** "1 folder", "3 folders", or "16+ folders" when the owner cut the list. */
+export function folderCountLabel(count: number, truncated: boolean | undefined): string {
+  if (truncated) return `${count.toLocaleString()}+ folders`;
+  return count === 1 ? "1 folder" : `${count.toLocaleString()} folders`;
+}
+
+/**
+ * What follows the project's name on a chip's card: " + docs.pwragent.ai",
+ * then ", 2 more", or ", 14+ more" when the owner cut the list.
+ */
+export function folderAside(
+  folders: readonly { label: string }[],
+  truncated: boolean | undefined,
+): string | undefined {
+  const [, next, ...rest] = folders;
+  if (!next) return undefined;
+  const more = rest.length || truncated
+    ? `, ${rest.length.toLocaleString()}${truncated ? "+" : ""} more`
+    : "";
+  return ` + ${next.label}${more}`;
+}
+
+/** A row card's folder tooltip: each path, then a note when the owner cut the list. */
+export function folderTooltipText(paths: readonly string[], truncated: boolean | undefined): string {
+  return [...paths, ...(truncated ? ["More folders not listed"] : [])].join("\n");
+}
+
+/** The primary folder first, so the chip card and the row card lead with the same project. */
+function threadFolders(thread: Pick<NavigationThreadSummary, "linkedDirectories" | "projectKey">) {
+  const primary = getThreadPrimaryDirectory(thread);
+  return primary
+    ? [primary, ...thread.linkedDirectories.filter((directory) => directory !== primary)]
+    : [];
 }
 
 export function threadInfoCost(family: ReadThreadFamilyPricingResponse): ThreadInfoCost {
@@ -151,6 +210,8 @@ export function clearThreadInfoCostCache(): void {
 export type ThreadInfoRowFacts = {
   backendLabel: string;
   folders: readonly { label: string; path: string; kind: "local" | "worktree" }[];
+  /** The owner capped the folders: the thread has more than `folders` lists. */
+  foldersTruncated?: true;
   machine: { label: string; local: boolean };
   branch?: { name: string; kind: "local" | "worktree" };
   /**
@@ -249,10 +310,8 @@ export function threadInfoRowFacts(
     commandRunning?: boolean;
   },
 ): ThreadInfoRowFacts {
-  const primary = getThreadPrimaryDirectory(thread);
-  const folders = primary
-    ? [primary, ...thread.linkedDirectories.filter((directory) => directory !== primary)]
-    : [];
+  const folders = threadFolders(thread);
+  const primary = folders[0];
   const branchName = getThreadNamedBranch(thread);
   const git = thread.gitWorkingState;
   const ahead = git?.baseAheadCommitCount ?? 0;
@@ -278,6 +337,7 @@ export function threadInfoRowFacts(
       path: directory.worktreePath ?? directory.path,
       kind: directory.kind,
     })),
+    ...(folderListTruncated(thread) ? { foldersTruncated: true as const } : {}),
     machine: options.machine,
     ...(branchName ? { branch: { name: branchName, kind: primary?.kind ?? "local" } } : {}),
     ...(ahead > 0 || behind > 0 || upstreamBehind > 0 || unpushed > 0
