@@ -1837,7 +1837,6 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
       hasUnpinnedRows: directoryUnpinnedThreadCount > 0
         || (startingRootSlot === "unpinned" && startingRootThreads.length > 0),
       pinnedRootCount: directory.pinnedRootCount ?? 0,
-      hasLowerSection,
       collapsed: directory.directoryThreadsCollapsed,
       reopenedFromDivider: unpinnedReopenedKeysRef.current.has(directory.key),
     });
