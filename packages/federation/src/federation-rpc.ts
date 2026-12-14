@@ -13,22 +13,25 @@ import { FEDERATION_PROTOCOL_VERSION } from "@pwragent/shared/contracts/federati
 import { serviceDataEnvelope } from "./federation-service-envelope";
 import type { FederationEnvelopeSendCallbacks } from "./federation-outbound-queue";
 
+type WaiterDeadlineSpec =
+  | { kind: "none" }
+  | { kind: "absolute"; deadlineAt: number }
+  | { kind: "relative"; timeoutMs: number };
+
 type RequestWaiter = {
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
   cleanup: () => void;
+  deadline: WaiterDeadlineSpec;
+  armRelativeTimer: () => void;
+  timeoutNow: () => void;
 };
 
 type PendingRequest = {
   id: string;
   method: string;
   singleFlightKey?: string;
-  /** Relative wire timeout (ms) started only once dispatched onto the wire. */
-  relativeTimeoutMs?: number;
-  /** Caller-supplied absolute wall-clock deadline (ms). */
-  explicitDeadlineAt?: number;
   dispatched: boolean;
-  timer?: ReturnType<typeof setTimeout>;
   waiters: Set<RequestWaiter>;
 };
 
@@ -103,42 +106,42 @@ export class FederationRpcEndpoint {
     if (params.signal?.aborted) return Promise.reject(params.signal.reason);
     const now = this.now();
 
+    let deadline: WaiterDeadlineSpec;
+    if (params.timeoutMs === null) {
+      deadline = { kind: "none" };
+    } else if (params.deadlineAt !== undefined) {
+      if (params.deadlineAt <= now) {
+        return Promise.reject(
+          new Error(`Federation request timed out: ${params.method}`),
+        );
+      }
+      deadline = { kind: "absolute", deadlineAt: params.deadlineAt };
+    } else {
+      const timeoutMs = params.timeoutMs ?? this.options.defaultTimeoutMs ?? 30_000;
+      if (timeoutMs <= 0) {
+        return Promise.reject(
+          new Error(`Federation request timed out: ${params.method}`),
+        );
+      }
+      deadline = { kind: "relative", timeoutMs };
+    }
+
     if (params.singleFlightKey !== undefined) {
       const existing = this.singleFlight.get(params.singleFlightKey);
       if (existing && this.pending.get(existing.id) === existing) {
-        if (params.timeoutMs !== null && params.deadlineAt !== undefined && params.deadlineAt <= now) {
-          return Promise.reject(
-            new Error(`Federation request timed out: ${params.method}`),
-          );
-        }
         return this.attachWaiter<Result>(existing, {
           signal: params.signal,
-          deadlineAt: params.timeoutMs === null ? undefined : params.deadlineAt,
+          deadline,
         });
       }
     }
 
     const id = `federation-request:${randomUUID()}`;
-    const explicitDeadlineAt = params.timeoutMs === null ? undefined : params.deadlineAt;
-    const relativeTimeoutMs = params.timeoutMs === null || explicitDeadlineAt !== undefined
-      ? undefined
-      : params.timeoutMs ?? this.options.defaultTimeoutMs ?? 30_000;
-    const initialDeadlineAt = explicitDeadlineAt !== undefined
-      ? explicitDeadlineAt
-      : relativeTimeoutMs !== undefined
-        ? now + relativeTimeoutMs
+    const initialDeadlineAt = deadline.kind === "absolute"
+      ? deadline.deadlineAt
+      : deadline.kind === "relative"
+        ? now + deadline.timeoutMs
         : undefined;
-
-    if (explicitDeadlineAt !== undefined && explicitDeadlineAt <= now) {
-      return Promise.reject(
-        new Error(`Federation request timed out: ${params.method}`),
-      );
-    }
-    if (relativeTimeoutMs !== undefined && relativeTimeoutMs <= 0) {
-      return Promise.reject(
-        new Error(`Federation request timed out: ${params.method}`),
-      );
-    }
 
     const envelope: FederationRequestEnvelope = {
       id,
@@ -156,8 +159,6 @@ export class FederationRpcEndpoint {
       id,
       method: params.method,
       singleFlightKey: params.singleFlightKey,
-      relativeTimeoutMs,
-      explicitDeadlineAt,
       dispatched: false,
       waiters: new Set(),
     };
@@ -168,14 +169,8 @@ export class FederationRpcEndpoint {
 
     const promise = this.attachWaiter<Result>(entry, {
       signal: params.signal,
+      deadline,
     });
-
-    // An explicit wall-clock deadline bounds the whole operation including
-    // queue wait; if it expires while still queued, the unsent envelope is
-    // cancelled from the local send queue.
-    if (explicitDeadlineAt !== undefined) {
-      this.armTimer(entry, Math.max(0, explicitDeadlineAt - now));
-    }
 
     let queued = false;
     try {
@@ -188,23 +183,33 @@ export class FederationRpcEndpoint {
             return undefined;
           }
           const writeNow = this.now();
-          if (entry.explicitDeadlineAt !== undefined && entry.explicitDeadlineAt <= writeNow) {
-            this.timeoutPending(entry);
+          for (const waiter of [...entry.waiters]) {
+            if (waiter.deadline.kind === "absolute" && waiter.deadline.deadlineAt <= writeNow) {
+              waiter.timeoutNow();
+            }
+          }
+          if (this.pending.get(id) !== entry || entry.waiters.size === 0) {
+            this.detachPending(entry, false);
             return undefined;
           }
-          if (entry.relativeTimeoutMs !== undefined && outbound.kind === "request") {
-            return {
-              ...outbound,
-              deadlineAt: writeNow + entry.relativeTimeoutMs,
-            };
+          if (outbound.kind !== "request") {
+            return outbound;
           }
-          return outbound;
+          const effectiveDeadlineAt = this.computeEffectiveWireDeadline(entry, writeNow);
+          if (effectiveDeadlineAt === undefined) {
+            if (outbound.deadlineAt === undefined) {
+              return outbound;
+            }
+            const { deadlineAt: _dropped, ...withoutDeadline } = outbound;
+            return withoutDeadline;
+          }
+          return {
+            ...outbound,
+            deadlineAt: effectiveDeadlineAt,
+          };
         },
         onDispatched: () => {
-          entry.dispatched = true;
-          if (this.pending.get(id) === entry && entry.relativeTimeoutMs !== undefined) {
-            this.armTimer(entry, entry.relativeTimeoutMs);
-          }
+          this.markDispatched(entry);
         },
         onSendError: (error) => {
           this.failPending(entry, error);
@@ -220,11 +225,8 @@ export class FederationRpcEndpoint {
 
     // Legacy transports neither call `onQueued` nor `onDispatched`; treat
     // those as dispatched immediately so relative timeouts still run.
-    if (!queued && !entry.dispatched) {
-      entry.dispatched = true;
-      if (this.pending.get(id) === entry && entry.relativeTimeoutMs !== undefined) {
-        this.armTimer(entry, entry.relativeTimeoutMs);
-      }
+    if (this.pending.get(id) === entry && !queued && !entry.dispatched) {
+      this.markDispatched(entry);
     }
     return promise;
   }
@@ -288,7 +290,7 @@ export class FederationRpcEndpoint {
 
   private attachWaiter<Result>(
     entry: PendingRequest,
-    options: { signal?: AbortSignal; deadlineAt?: number },
+    options: { signal?: AbortSignal; deadline: WaiterDeadlineSpec },
   ): Promise<Result> {
     return new Promise<Result>((resolve, reject) => {
       let settled = false;
@@ -317,6 +319,21 @@ export class FederationRpcEndpoint {
         }
         reject(error);
       };
+      const timeoutNow = (): void => {
+        removeWaiterAndReject(
+          new Error(`Federation request timed out: ${entry.method}`),
+        );
+      };
+      const armTimer = (delayMs: number): void => {
+        if (settled || waiterTimer !== undefined) return;
+        waiterTimer = setTimeout(timeoutNow, Math.max(0, delayMs));
+        if (waiterTimer.unref) waiterTimer.unref();
+      };
+      const armRelativeTimer = (): void => {
+        if (options.deadline.kind === "relative") {
+          armTimer(options.deadline.timeoutMs);
+        }
+      };
       const onAbort = (): void => {
         const reason = options.signal?.reason;
         removeWaiterAndReject(
@@ -341,37 +358,50 @@ export class FederationRpcEndpoint {
           reject(error);
         },
         cleanup,
+        deadline: options.deadline,
+        armRelativeTimer,
+        timeoutNow,
       };
       entry.waiters.add(waiter);
       options.signal?.addEventListener("abort", onAbort, { once: true });
-      if (options.deadlineAt !== undefined) {
-        const delayMs = Math.max(0, options.deadlineAt - this.now());
-        waiterTimer = setTimeout(() => {
-          removeWaiterAndReject(
-            new Error(`Federation request timed out: ${entry.method}`),
-          );
-        }, delayMs);
-        if (waiterTimer.unref) waiterTimer.unref();
+      if (options.deadline.kind === "absolute") {
+        armTimer(options.deadline.deadlineAt - this.now());
+      } else if (options.deadline.kind === "relative" && entry.dispatched) {
+        armRelativeTimer();
       }
     });
   }
 
-  private armTimer(entry: PendingRequest, timeoutMs: number): void {
-    if (entry.timer !== undefined || this.pending.get(entry.id) !== entry) {
+  private markDispatched(entry: PendingRequest): void {
+    entry.dispatched = true;
+    if (this.pending.get(entry.id) !== entry) {
       return;
     }
-    const timer = setTimeout(() => {
-      this.timeoutPending(entry);
-    }, Math.max(0, timeoutMs));
-    if (timer.unref) timer.unref();
-    entry.timer = timer;
+    for (const waiter of [...entry.waiters]) {
+      waiter.armRelativeTimer();
+    }
+  }
+
+  private computeEffectiveWireDeadline(
+    entry: PendingRequest,
+    writeNow: number,
+  ): number | undefined {
+    let latest: number | undefined;
+    for (const waiter of entry.waiters) {
+      if (waiter.deadline.kind === "none") {
+        return undefined;
+      }
+      const waiterDeadline = waiter.deadline.kind === "absolute"
+        ? waiter.deadline.deadlineAt
+        : writeNow + waiter.deadline.timeoutMs;
+      if (latest === undefined || waiterDeadline > latest) {
+        latest = waiterDeadline;
+      }
+    }
+    return latest;
   }
 
   private detachPending(entry: PendingRequest, cancelQueued: boolean): void {
-    if (entry.timer !== undefined) {
-      clearTimeout(entry.timer);
-      entry.timer = undefined;
-    }
     if (this.pending.get(entry.id) === entry) {
       this.pending.delete(entry.id);
     }
@@ -392,12 +422,6 @@ export class FederationRpcEndpoint {
     for (const waiter of waiters) {
       waiter.reject(error);
     }
-  }
-
-  private timeoutPending(entry: PendingRequest): void {
-    if (this.pending.get(entry.id) !== entry) return;
-    this.detachPending(entry, true);
-    this.rejectWaiters(entry, new Error(`Federation request timed out: ${entry.method}`));
   }
 
   private failPending(entry: PendingRequest, error: Error): void {

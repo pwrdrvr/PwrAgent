@@ -2019,13 +2019,16 @@ export async function scheduleFederationBlob<T>(socket: object, send: () => Prom
 type FederationRawSocket = {
   once(event: "drain" | "close", listener: () => void): unknown;
   off(event: "drain" | "close", listener: () => void): unknown;
+  writableNeedDrain?: boolean;
 };
 
 /**
- * Wait until the WebSocket buffer is below the high-water mark. Past that mark
- * ws has written to a full TCP socket, so the socket emits `drain` as it
- * empties; wait for that rather than polling. A socket without one (a test
- * double) is polled.
+ * Wait until the WebSocket buffer is at or below the high-water mark. When the
+ * underlying socket has `writableNeedDrain !== false`, ws wrote to a full TCP
+ * socket that will emit `drain` as it empties; wait for that rather than
+ * polling. When buffered bytes sit below Node's `writableHighWaterMark`
+ * (`writableNeedDrain === false`, where `drain` will never fire) or `_socket`
+ * is absent (a test double), poll instead.
  */
 export async function waitForFederationSendCapacity(
   socket: Pick<WebSocket, "bufferedAmount" | "readyState"> & { _socket?: FederationRawSocket | null },
@@ -2036,7 +2039,7 @@ export async function waitForFederationSendCapacity(
     && socket.bufferedAmount > highWaterBytes
   ) {
     const raw = socket._socket;
-    if (raw) {
+    if (raw && raw.writableNeedDrain !== false) {
       await drainOf(raw);
       continue;
     }

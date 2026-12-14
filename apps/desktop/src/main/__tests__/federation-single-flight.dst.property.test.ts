@@ -232,6 +232,7 @@ function createRuntimeHarness() {
     const thread = envelope.params as ServiceThread;
     return [makeService(thread.threadId)];
   });
+  ownerRouter.registerHandler(FEDERATION_SERVICE_METHODS.remove, () => ({ ok: true }));
 
   const transport = new SlowBackedUpTransport(ownerRouter, (envelope) => {
     const rpc = internals.rpcByPeer.get(OWNER_ID);
@@ -662,6 +663,185 @@ describe("Federation single-flight & slow-transport DST", () => {
     expect(transport.wireDispatched).toHaveLength(3);
     expect(transport.droppedResponses).toBe(0);
     expect(transport.routerErrors).toEqual([]);
+  });
+
+  it("tracks per-waiter deadlines independently on single-flight joins and updates the wire deadline before write", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    vi.setSystemTime(10_000);
+    const ownerRouter = new FederationRouter({ localInstanceId: OWNER_ID });
+    ownerRouter.registerHandler("test.join", () => ({ value: 42 }));
+    let endpoint!: FederationRpcEndpoint;
+    const transport = new SlowBackedUpTransport(ownerRouter, (envelope) => endpoint.receiveEnvelope(envelope));
+    endpoint = new FederationRpcEndpoint({
+      localInstanceId: VIEWER_ID,
+      remoteInstanceId: OWNER_ID,
+      sendEnvelope: transport.sendEnvelope,
+      cancelEnvelope: transport.cancelEnvelope,
+    });
+
+    // Caller 1 starts with deadlineAt = 12_000; caller 2 joins with later deadlineAt = 20_000.
+    const first = endpoint.request<{ value: number }>({
+      method: "test.join",
+      params: { k: 1 },
+      deadlineAt: 12_000,
+      singleFlightKey: "join:deadline",
+    });
+    const second = endpoint.request<{ value: number }>({
+      method: "test.join",
+      params: { k: 1 },
+      deadlineAt: 20_000,
+      singleFlightKey: "join:deadline",
+    });
+    const firstResult = first.then(
+      () => "resolved",
+      (error: Error) => error.message,
+    );
+
+    // Caller 1's deadline expires while queued, but caller 2 keeps the queued request alive.
+    await vi.advanceTimersByTimeAsync(2_500);
+    await expect(firstResult).resolves.toMatch(/timed out/i);
+    expect(transport.outboundQueue).toHaveLength(1);
+
+    // Queue drains at t = 12_500: wire deadlineAt is updated to caller 2's 20_000 (not caller 1's expired 12_000).
+    await transport.flushOneOutbound();
+    expect(transport.wireDispatched[0]).toMatchObject({ deadlineAt: 20_000 });
+    expect(transport.routerErrors).toEqual([]);
+    transport.deliverOneReply();
+    await expect(second).resolves.toEqual({ value: 42 });
+
+    // Joining an unbounded single-flight request with a relative timeoutMs enforces the joiner's
+    // relative timeout after dispatch (and rejects non-positive timeoutMs) without killing the unbounded caller.
+    const unbounded = endpoint.request<{ value: number }>({
+      method: "test.join",
+      params: { k: 2 },
+      timeoutMs: null,
+      singleFlightKey: "join:relative",
+    });
+    await expect(endpoint.request({
+      method: "test.join",
+      params: { k: 2 },
+      timeoutMs: 0,
+      singleFlightKey: "join:relative",
+    })).rejects.toThrow(/timed out/i);
+    const boundedJoiner = endpoint.request<{ value: number }>({
+      method: "test.join",
+      params: { k: 2 },
+      timeoutMs: 3_000,
+      singleFlightKey: "join:relative",
+    });
+    const joinerResult = boundedJoiner.then(
+      () => "resolved",
+      (error: Error) => error.message,
+    );
+
+    // 5 seconds in the send queue does not expire the relative joiner.
+    await vi.advanceTimersByTimeAsync(5_000);
+    await transport.flushOneOutbound();
+    // Wire envelope has no deadlineAt because an unbounded waiter is still attached.
+    expect(transport.wireDispatched[1]?.deadlineAt).toBeUndefined();
+
+    // 3.5 seconds after dispatch expires only the bounded joiner; the unbounded caller still gets the reply.
+    await vi.advanceTimersByTimeAsync(3_500);
+    await expect(joinerResult).resolves.toMatch(/timed out/i);
+    transport.deliverOneReply();
+    await expect(unbounded).resolves.toEqual({ value: 42 });
+  });
+
+  it("fails RPC immediately instead of marking dispatched when FederationOutboundQueue sends on a closing or closed socket", async () => {
+    const socket = { readyState: 2 /* CLOSING */, bufferedAmount: 0 };
+    const written: FederationProtocolEnvelope[] = [];
+    const sendResults: string[] = [];
+    const queue = new FederationOutboundQueue(
+      socket,
+      (envelope) => { written.push(envelope); },
+      async () => undefined,
+    );
+    const endpoint = new FederationRpcEndpoint({
+      localInstanceId: VIEWER_ID,
+      remoteInstanceId: OWNER_ID,
+      sendEnvelope: (envelope, callbacks) => {
+        sendResults.push(queue.send(envelope, callbacks));
+      },
+      cancelEnvelope: (id) => queue.cancel(id),
+    });
+
+    await expect(endpoint.request({
+      method: FEDERATION_SERVICE_METHODS.list,
+      params: { backend: "codex", threadId: "t1" },
+      timeoutMs: null,
+      singleFlightKey: "services.v1.list:codex:t1",
+    })).rejects.toThrow(/closed while sending/i);
+    expect(sendResults).toEqual(["dropped"]);
+    expect(written).toHaveLength(0);
+
+    // Socket reopens: no dead entry was left behind in singleFlight.
+    socket.readyState = 1;
+    const retry = endpoint.request<{ ok: boolean }>({
+      method: FEDERATION_SERVICE_METHODS.list,
+      params: { backend: "codex", threadId: "t1" },
+      timeoutMs: null,
+      singleFlightKey: "services.v1.list:codex:t1",
+    });
+    expect(sendResults).toEqual(["dropped", "dispatched"]);
+    expect(written).toHaveLength(1);
+    endpoint.receiveEnvelope({
+      id: "resp-1",
+      kind: "response",
+      requestId: written[0]!.id,
+      protocolVersion: 1,
+      sourceInstanceId: OWNER_ID,
+      targetInstanceId: VIEWER_ID,
+      createdAt: Date.now(),
+      result: { ok: true },
+    });
+    await expect(retry).resolves.toEqual({ ok: true });
+  });
+
+  it("keeps pre-remove remote service list waiters tracked for leave cancellation and drops unsent queued frames", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    vi.setSystemTime(100_000);
+    const harness = createRuntimeHarness();
+    try {
+      // Window 1 starts watching t1; its services.v1.list envelope sits in the slow outbound queue.
+      const watch1 = harness.viewer.threadServiceAction(1, {
+        action: "watch", viewId: "v1", backend: "codex", threadId: "t1", instanceId: OWNER_ID,
+      });
+      // Window 2 joins the same watch, then triggers remove (which sends services.v1.remove first).
+      const watch2 = harness.viewer.threadServiceAction(2, {
+        action: "watch", viewId: "v2", backend: "codex", threadId: "t1", instanceId: OWNER_ID,
+      });
+      expect(harness.transport.outboundQueue).toHaveLength(1);
+
+      const removePromise = harness.viewer.threadServiceAction(2, {
+        action: "remove", viewId: "v2", backend: "codex", threadId: "t1", instanceId: OWNER_ID, serviceId: "svc-t1",
+      });
+      // Simulate services.v1.remove completing while the pre-remove services.v1.list
+      // is still queued on the slow link.
+      expect(harness.transport.outboundQueue).toHaveLength(2);
+      const removeQueued = harness.transport.outboundQueue.splice(1, 1)[0]!;
+      harness.transport.outboundQueue.unshift(removeQueued);
+      await harness.transport.flushOneOutbound();
+      harness.transport.deliverOneReply();
+      for (let tick = 0; tick < 6; tick += 1) await Promise.resolve();
+
+      // Now remove invalidated pendingServiceLists and queued a fresh post-remove services.v1.list.
+      // Window 1 and Window 2 both leave: the replaced pre-remove list MUST still be cancelled and
+      // dropped from the outbound queue (never orphaned).
+      await harness.viewer.threadServiceAction(1, {
+        action: "leave", viewId: "v1", backend: "codex", threadId: "t1", instanceId: OWNER_ID,
+      });
+      await harness.viewer.threadServiceAction(2, {
+        action: "leave", viewId: "v2", backend: "codex", threadId: "t1", instanceId: OWNER_ID,
+      });
+      await expect(watch1).resolves.toEqual({ services: [], forwards: [], cancelled: true });
+      await expect(watch2).resolves.toEqual({ services: [], forwards: [], cancelled: true });
+      await expect(removePromise).rejects.toThrow(/closed or changed thread/i);
+
+      // Both the replaced pre-remove list and the post-remove list were unsent and must be dropped.
+      expect(harness.transport.outboundQueue).toHaveLength(0);
+    } finally {
+      await harness.close();
+    }
   });
 
   it("preserves single-flight and late-response delivery across arbitrary slow-link interleavings", async () => {

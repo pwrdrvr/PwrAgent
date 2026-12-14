@@ -1,6 +1,6 @@
 import type { FederationProtocolEnvelope } from "@pwragent/shared/contracts/federation";
 
-export type FederationEnvelopeSendResult = "dispatched" | "queued";
+export type FederationEnvelopeSendResult = "dispatched" | "queued" | "dropped";
 
 export type FederationEnvelopeSendCallbacks = {
   /**
@@ -62,7 +62,10 @@ export class FederationOutboundQueue {
     callbacks?: FederationEnvelopeSendCallbacks,
   ): FederationEnvelopeSendResult {
     if (this.closed || this.socket.readyState !== WEBSOCKET_OPEN) {
-      return "dispatched";
+      callbacks?.onSendError?.(
+        new Error("Federation connection closed while sending."),
+      );
+      return "dropped";
     }
     if (
       this.queue.size === 0
@@ -73,7 +76,7 @@ export class FederationOutboundQueue {
         ? callbacks.beforeWrite(envelope)
         : envelope;
       if (!finalized) {
-        return "dispatched";
+        return "dropped";
       }
       this.writeFrame(finalized);
       callbacks?.onDispatched?.();

@@ -84,8 +84,17 @@ export function useBackendSummaries(
   }, []);
   const requestContext = useRef({ enabled, suspended, federationTarget });
   requestContext.current = { enabled, suspended, federationTarget };
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const quotaRequests = useRef(new Set<string | undefined>());
-  const inFlightReads = useRef(new Map<string, Promise<BackendSummary[]>>());
+  const inFlightReads = useRef(
+    new Map<string, { promise: Promise<BackendSummary[]>; dirty: boolean }>(),
+  );
   const acpRefreshPromiseRef =
     useRef<Promise<BackendSummary[]> | undefined>(undefined);
   // Reads overlap: an event refresh and a slower rate-limit refresh can
@@ -96,6 +105,7 @@ export function useBackendSummaries(
   const readSummaries = useCallback(async (
     refreshRateLimits = false,
     refreshAntigravityQuota = false,
+    readOptions?: { markDirty?: boolean },
   ): Promise<BackendSummary[]> => {
     if (!enabled) {
       setSnapshot({ ...PENDING_SUMMARIES, source: federationTarget });
@@ -122,7 +132,10 @@ export function useBackendSummaries(
     const readKey = `${federationTarget?.scope === "remote" ? federationTarget.instanceId : "local"}:${refreshRateLimits ? 1 : 0}:${refreshAntigravityQuota ? 1 : 0}`;
     const existing = inFlightReads.current.get(readKey);
     if (existing) {
-      return await existing;
+      if (readOptions?.markDirty !== false) {
+        existing.dirty = true;
+      }
+      return await existing.promise;
     }
 
     const requestIsCurrent = () => {
@@ -196,12 +209,16 @@ export function useBackendSummaries(
         return [];
       }
     })();
-    inFlightReads.current.set(readKey, promise);
+    const entry = { promise, dirty: false };
+    inFlightReads.current.set(readKey, entry);
     try {
       return await promise;
     } finally {
-      if (inFlightReads.current.get(readKey) === promise) {
+      if (inFlightReads.current.get(readKey) === entry) {
         inFlightReads.current.delete(readKey);
+        if (entry.dirty && mountedRef.current && requestIsCurrent()) {
+          void readSummaries(refreshRateLimits, refreshAntigravityQuota, { markDirty: false });
+        }
       }
     }
   }, [desktopApi, enabled, federationTarget, setSnapshot, suspended]);
@@ -224,17 +241,19 @@ export function useBackendSummaries(
 
   useEffect(() => {
     if (!enabled || suspended || !options.pollRateLimits) return;
-    const refreshVisible = (): void => {
-      if (document.visibilityState !== "hidden") void refreshRateLimits();
+    const pollVisible = (): void => {
+      if (document.visibilityState !== "hidden") {
+        void readSummaries(true, false, { markDirty: false });
+      }
     };
-    refreshVisible();
-    const timer = window.setInterval(refreshVisible, 30_000);
-    document.addEventListener("visibilitychange", refreshVisible);
+    pollVisible();
+    const timer = window.setInterval(pollVisible, 30_000);
+    document.addEventListener("visibilitychange", pollVisible);
     return () => {
       window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", refreshVisible);
+      document.removeEventListener("visibilitychange", pollVisible);
     };
-  }, [enabled, suspended, options.pollRateLimits, refreshRateLimits]);
+  }, [enabled, suspended, options.pollRateLimits, readSummaries]);
 
   const refreshAcpAgents = useCallback(async (): Promise<BackendSummary[]> => {
     if (federationTarget?.scope === "remote") {

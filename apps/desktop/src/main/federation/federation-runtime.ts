@@ -2035,6 +2035,15 @@ export class DesktopFederationRuntime {
   });
   private readonly serviceViews = new Map<number, { viewId: string; instanceId: string; thread: ServiceThread }>();
   private readonly pendingServiceLists = new Map<string, {
+    key: string;
+    instanceId: string;
+    thread: ServiceThread;
+    abort: AbortController;
+    promise: Promise<ThreadService[]>;
+    waiters: Set<{ windowId: number; viewId: string; cancel: () => void }>;
+  }>();
+  private readonly activeServiceLists = new Set<{
+    key: string;
     instanceId: string;
     thread: ServiceThread;
     abort: AbortController;
@@ -2638,13 +2647,14 @@ export class DesktopFederationRuntime {
     this.handoffFileReceipts.clear();
     this.messagingFileReceipts.clear();
     this.serviceViews.clear();
-    for (const entry of this.pendingServiceLists.values()) {
+    for (const entry of [...this.activeServiceLists]) {
       for (const waiter of [...entry.waiters]) {
         entry.waiters.delete(waiter);
         waiter.cancel();
       }
       entry.abort.abort(new Error("Federation runtime stopped."));
     }
+    this.activeServiceLists.clear();
     this.pendingServiceLists.clear();
     this.serviceForwarder.dispose();
     this.services?.dispose();
@@ -4157,7 +4167,7 @@ export class DesktopFederationRuntime {
   leaveThreadServices(windowId: number, thread?: ServiceThread, instanceId?: string): void {
     this.serviceForwarder.leave(windowId, thread, instanceId);
     if (!thread) this.serviceViews.delete(windowId);
-    for (const [key, entry] of [...this.pendingServiceLists.entries()]) {
+    for (const entry of [...this.activeServiceLists]) {
       if (instanceId && entry.instanceId !== instanceId) continue;
       if (thread && (entry.thread.backend !== thread.backend || entry.thread.threadId !== thread.threadId)) continue;
       for (const waiter of [...entry.waiters]) {
@@ -4166,8 +4176,9 @@ export class DesktopFederationRuntime {
         waiter.cancel();
       }
       if (entry.waiters.size === 0) {
-        if (this.pendingServiceLists.get(key) === entry) {
-          this.pendingServiceLists.delete(key);
+        this.activeServiceLists.delete(entry);
+        if (this.pendingServiceLists.get(entry.key) === entry) {
+          this.pendingServiceLists.delete(entry.key);
         }
         entry.abort.abort(new Error("Service viewer closed or changed thread."));
       }
@@ -4186,6 +4197,7 @@ export class DesktopFederationRuntime {
     if (!entry) {
       const abort = new AbortController();
       const created = {
+        key,
         instanceId,
         thread,
         abort,
@@ -4199,6 +4211,7 @@ export class DesktopFederationRuntime {
         signal: abort.signal,
         singleFlightKey: `services.v1.list:${thread.backend}:${thread.threadId}`,
       }).finally(() => {
+        this.activeServiceLists.delete(created);
         if (this.pendingServiceLists.get(key) === created) {
           this.pendingServiceLists.delete(key);
         }
@@ -4207,6 +4220,7 @@ export class DesktopFederationRuntime {
       void promise.catch(() => undefined);
       created.promise = promise;
       entry = created;
+      this.activeServiceLists.add(entry);
       this.pendingServiceLists.set(key, entry);
     }
     const shared = entry;
