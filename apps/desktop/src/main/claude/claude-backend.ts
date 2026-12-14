@@ -892,6 +892,8 @@ export class ClaudeBackend {
   private closeOperation?: Promise<void>;
   /** Threads a rewind is changing; a message for one waits in the queue. */
   private readonly rewinding = new Set<string>();
+  /** Threads recovering into a new session after their upstream Claude session was deleted. */
+  private readonly recovering = new Set<string>();
   /**
    * Control queries a rewind runs against a thread's session. A turn waits
    * for them to close, so two CLI processes never resume one session.
@@ -1502,7 +1504,8 @@ export class ClaudeBackend {
 
   private threadDeletionBusy(threadId: string): boolean {
     return this.sessions.has(threadId) || this.starting.has(threadId) || this.continuing.has(threadId)
-      || this.rewinding.has(threadId) || this.rewindQueries.has(threadId);
+      || this.rewinding.has(threadId) || this.rewindQueries.has(threadId)
+      || this.recovering.has(threadId);
   }
 
   /** Only a missing metadata file confirms absence; unreadable state retains recovery material. */
@@ -1672,6 +1675,23 @@ export class ClaudeBackend {
     options?: { expectedSdkSessionId?: string },
   ): Promise<boolean> {
     const live = this.sessions.get(threadId);
+    if (archived && options?.expectedSdkSessionId !== undefined) {
+      if (this.recovering.has(threadId)) {
+        return false;
+      }
+      if (
+        live
+        && (
+          live.session.ephemeral
+          || live.session.thread.archivedAt !== undefined
+          || live.session.sdkSessionId !== options.expectedSdkSessionId
+        )
+      ) {
+        return false;
+      }
+    } else if (this.recovering.has(threadId)) {
+      throw new Error("Wait for Claude to finish with this thread first.");
+    }
     // A fired wake runs Claude before its init opens the desktop turn.
     if (live?.turn || (live?.sessionState !== undefined && live.sessionState !== "idle")) {
       throw new Error("Interrupt the active Claude turn before archiving.");
@@ -1685,7 +1705,8 @@ export class ClaudeBackend {
       const session = await this.store.read(threadId);
       if (archived && options?.expectedSdkSessionId !== undefined) {
         if (
-          session.ephemeral
+          this.recovering.has(threadId)
+          || session.ephemeral
           || session.thread.archivedAt !== undefined
           || session.sdkSessionId !== options.expectedSdkSessionId
         ) {
@@ -3486,7 +3507,7 @@ export class ClaudeBackend {
     return this.sessions.has(threadId);
   }
 
-  /** Whether this thread has a running turn, session startup, or rewind in flight. */
+  /** Whether this thread has a running turn, session startup, rewind, or recovery in flight. */
   hasActiveOperation(threadId: string): boolean {
     const live = this.sessions.get(threadId);
     return Boolean(
@@ -3494,7 +3515,8 @@ export class ClaudeBackend {
       || this.continuing.has(threadId)
       || (!live && this.starting.has(threadId))
       || this.rewinding.has(threadId)
-      || this.rewindQueries.has(threadId),
+      || this.rewindQueries.has(threadId)
+      || this.recovering.has(threadId),
     );
   }
 
@@ -4755,32 +4777,39 @@ export class ClaudeBackend {
    * live conversation is never dropped.
    */
   async continueInNewSession(threadId: string): Promise<{ threadId: string }> {
-    const busy = () => this.sessions.has(threadId) || this.starting.has(threadId) || this.continuing.has(threadId)
+    const busyOther = () => this.sessions.has(threadId) || this.starting.has(threadId) || this.continuing.has(threadId)
       || this.rewinding.has(threadId) || this.rewindQueries.has(threadId);
-    if (busy()) throw new ClaudeTurnActiveError("Wait for Claude to finish with this thread first.");
-    const session = await this.store.read(threadId);
-    if (session.ephemeral) throw new Error("This thread has no Claude session to replace.");
-    const previous = session.sdkSessionId ?? session.forkFromSdkSessionId;
-    if (!previous) throw new Error("This thread has no Claude session to replace.");
-    if (!await this.withSessionReader(async (reader) => await claudeSessionGone(previous, reader))) {
-      throw new Error(CLAUDE_SESSION_STILL_PRESENT_MESSAGE);
+    if (busyOther() || this.recovering.has(threadId)) {
+      throw new ClaudeTurnActiveError("Wait for Claude to finish with this thread first.");
     }
-    await this.store.withMetadataMutation(threadId, async () => {
-      if (busy()) throw new ClaudeTurnActiveError("Wait for Claude to finish with this thread first.");
-      const current = await this.store.read(threadId);
-      if ((current.sdkSessionId ?? current.forkFromSdkSessionId) !== previous) {
-        throw new Error("This thread's Claude session changed. Send your message again.");
+    this.recovering.add(threadId);
+    try {
+      const session = await this.store.read(threadId);
+      if (session.ephemeral) throw new Error("This thread has no Claude session to replace.");
+      const previous = session.sdkSessionId ?? session.forkFromSdkSessionId;
+      if (!previous) throw new Error("This thread has no Claude session to replace.");
+      if (!await this.withSessionReader(async (reader) => await claudeSessionGone(previous, reader))) {
+        throw new Error(CLAUDE_SESSION_STILL_PRESENT_MESSAGE);
       }
-      current.sessionRestarts = [...current.sessionRestarts ?? [], { at: Date.now(), previousSdkSessionId: previous }];
-      current.primerPending = true;
-      delete current.sdkSessionId;
-      delete current.forkFromSdkSessionId;
-      delete current.resumeSessionAt;
-      delete current.sdkSessionDir;
-      await this.store.save(current);
-    });
-    claudeBackendLog.info("Claude thread continues in a new session", { threadId, previousSdkSessionId: previous });
-    return { threadId };
+      await this.store.withMetadataMutation(threadId, async () => {
+        if (busyOther()) throw new ClaudeTurnActiveError("Wait for Claude to finish with this thread first.");
+        const current = await this.store.read(threadId);
+        if ((current.sdkSessionId ?? current.forkFromSdkSessionId) !== previous) {
+          throw new Error("This thread's Claude session changed. Send your message again.");
+        }
+        current.sessionRestarts = [...current.sessionRestarts ?? [], { at: Date.now(), previousSdkSessionId: previous }];
+        current.primerPending = true;
+        delete current.sdkSessionId;
+        delete current.forkFromSdkSessionId;
+        delete current.resumeSessionAt;
+        delete current.sdkSessionDir;
+        await this.store.save(current);
+      });
+      claudeBackendLog.info("Claude thread continues in a new session", { threadId, previousSdkSessionId: previous });
+      return { threadId };
+    } finally {
+      this.recovering.delete(threadId);
+    }
   }
 
   private openSessionReader(env: NodeJS.ProcessEnv): ClaudeSessionReader {

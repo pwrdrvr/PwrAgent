@@ -20,7 +20,7 @@ import type { PendingWakeScheduledActions } from "@pwragent/shared/contracts/thr
 import type {
   AgentNotificationRefusal,
   AgentNotificationUsage,
-  ArchivedThreadScheduledActionTarget,
+  CancelledArchivedThreadAction,
   CreateScheduledThreadActionRecord,
   ScheduledThreadActionClaim as ClaimParams,
   ScheduledThreadActionHold,
@@ -426,30 +426,56 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
     ).get(id, thread.backend, thread.threadId));
   }
 
-  listCancellableForArchivedThread(thread: {
-    backend: string;
-    threadId: string;
-  }): ArchivedThreadScheduledActionTarget[] {
-    const rows = this.stateDb.raw
+  cancelAllForArchivedThread(
+    thread: { backend: string; threadId: string },
+    now: number,
+  ): CancelledArchivedThreadAction[] {
+    const existing = this.stateDb.raw
       .prepare(
-        `SELECT action_id, kind, status, queue_entry_id
+        `SELECT 1
          FROM scheduled_thread_actions
          WHERE backend = ? AND thread_id = ?
            AND status IN ('scheduled', 'held', 'queued')
            AND kind <> 'notification'
-         ORDER BY scheduled_for ASC, created_at ASC, action_id ASC`,
+         LIMIT 1`,
       )
-      .all(thread.backend, thread.threadId) as Array<{
-        action_id: string;
-        kind: ScheduledThreadActionKind;
-        status: "scheduled" | "held" | "queued";
-        queue_entry_id: string | null;
-      }>;
-    return rows.map((row) => ({
-      id: row.action_id,
-      kind: row.kind,
-      status: row.status,
-      ...(row.queue_entry_id ? { queueEntryId: row.queue_entry_id } : {}),
+      .get(thread.backend, thread.threadId);
+    if (!existing) return [];
+    const cancelledRows = this.stateDb.raw.transaction(() => {
+      const rows = this.stateDb.raw
+        .prepare(
+          `SELECT ` + ROW_COLUMNS + `
+           FROM scheduled_thread_actions
+           WHERE backend = ? AND thread_id = ?
+             AND status IN ('scheduled', 'held', 'queued')
+             AND kind <> 'notification'
+           ORDER BY scheduled_for ASC, created_at ASC, action_id ASC`,
+        )
+        .all(thread.backend, thread.threadId) as ScheduledThreadActionRow[];
+      if (rows.length === 0) return [];
+      this.stateDb.raw
+        .prepare(
+          `UPDATE scheduled_thread_actions
+           SET status = 'cancelled',
+               claim_owner = NULL,
+               claim_expires_at = NULL,
+               updated_at = ?
+           WHERE backend = ? AND thread_id = ?
+             AND status IN ('scheduled', 'held', 'queued')
+             AND kind <> 'notification'`,
+        )
+        .run(now, thread.backend, thread.threadId);
+      return rows;
+    }).immediate();
+    return cancelledRows.map((row) => ({
+      previousStatus: publicStatus(row.status) as "scheduled" | "held" | "queued",
+      action: this.actionFromRow({
+        ...row,
+        status: "cancelled",
+        claim_owner: null,
+        claim_expires_at: null,
+        updated_at: now,
+      }),
     }));
   }
 

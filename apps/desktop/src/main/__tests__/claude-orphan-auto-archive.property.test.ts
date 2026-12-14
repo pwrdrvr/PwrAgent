@@ -9,6 +9,7 @@ import { buildPullRequestStatusKey, type PrSummary } from "@pwragent/shared/cont
 import type { ThreadDependency } from "@pwragent/shared/contracts/thread-dependencies";
 import type { ThreadPullRequestWatchSummary } from "@pwragent/shared/contracts/thread-tools";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
+import { ClaudeOrphanArchiveStaleError } from "../app-server/thread-archive-coordinator";
 import {
   CLAUDE_FORK_SOURCE_GONE_MESSAGE,
   CLAUDE_SESSION_GONE_MESSAGE,
@@ -90,6 +91,7 @@ type Harness = {
 
 async function createHarness(options?: {
   beforeArchive?: () => Promise<void>;
+  beforeGetSessionInfo?: (sessionId: string) => Promise<void>;
 }): Promise<Harness> {
   const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-claude-orphan-"));
   const db = openInMemoryStateDb();
@@ -113,6 +115,9 @@ async function createHarness(options?: {
     discoverModels: vi.fn().mockResolvedValue([]),
     readCommands: vi.fn().mockResolvedValue([]),
     getSessionInfo: vi.fn(async (sessionId: string) => {
+      if (options?.beforeGetSessionInfo) {
+        await options.beforeGetSessionInfo(sessionId);
+      }
       if (harnessState.nextFault === "readerError") {
         harnessState.nextFault = "none";
         throw new ClaudeSessionReaderError("Claude session reader stopped.");
@@ -680,12 +685,152 @@ describe("automatic archiving of orphaned Claude threads", () => {
     }
   });
 
+  it("prevents ELOCKED race when late-starting orphan auto-archive arrives while continueClaudeThreadInNewSession checks the session reader", async () => {
+    const readerEntered = Promise.withResolvers<void>();
+    const readerGate = Promise.withResolvers<void>();
+    let gateNextInfo = false;
+    const h = await createHarness({
+      beforeGetSessionInfo: async () => {
+        if (!gateNextInfo) return;
+        gateNextInfo = false;
+        readerEntered.resolve();
+        await readerGate.promise;
+      },
+    });
+    try {
+      const { threadId } = await h.registry.startThread({ backend: "claude", cwd: h.root });
+      const beforeFirst = h.events.length;
+      await h.registry.startTurn({
+        backend: "claude",
+        threadId,
+        input: [{ type: "text", text: "Seed session before recovery race" }],
+      });
+      await h.waitForTerminal(threadId, beforeFirst);
+      const oldSdkId = (await h.claudeStore.read(threadId)).sdkSessionId!;
+      h.liveUpstreamSessions.delete(oldSdkId);
+
+      // Start operator recovery first (simulating the window before
+      // notifyOwnSessionGone registers orphanClaudeArchives) and pause it
+      // inside withSessionReader before store.withMetadataMutation runs.
+      gateNextInfo = true;
+      const beforeRecovery = h.events.length;
+      const recovery = h.registry.continueClaudeThreadInNewSession({ threadId });
+      await readerEntered.promise;
+
+      // Late-starting orphan auto-archive and direct guarded archive must both
+      // yield instead of acquiring store.withMutation and causing ELOCKED.
+      const archived = await h.registry.archiveOrphanedClaudeThread({
+        threadId,
+        sdkSessionId: oldSdkId,
+        source: "resume",
+      });
+      expect(archived).toBe(false);
+      await expect(h.registry.archiveThread({
+        backend: "claude",
+        threadId,
+        preserveWorktrees: true,
+        expectedClaudeSdkSessionId: oldSdkId,
+      })).rejects.toBeInstanceOf(ClaudeOrphanArchiveStaleError);
+
+      readerGate.resolve();
+      await expect(recovery).resolves.toEqual({ threadId });
+
+      const session = await h.claudeStore.read(threadId);
+      expect(session.thread.archivedAt).toBeUndefined();
+      expect(session.sdkSessionId).toBeUndefined();
+      expect(session.primerPending).toBe(true);
+      expect(
+        h.events.slice(beforeRecovery).filter((event) =>
+          event.backend === "claude" && event.notification.method === "thread/archived",
+        ),
+      ).toHaveLength(0);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("rejects stale expectedClaudeSdkSessionId archives after recovery clears or replaces sdkSessionId", async () => {
+    const h = await createHarness();
+    try {
+      const { threadId } = await h.registry.startThread({ backend: "claude", cwd: h.root });
+      const beforeFirst = h.events.length;
+      await h.registry.startTurn({
+        backend: "claude",
+        threadId,
+        input: [{ type: "text", text: "Original session turn" }],
+      });
+      await h.waitForTerminal(threadId, beforeFirst);
+      const oldSdkId = (await h.claudeStore.read(threadId)).sdkSessionId!;
+      h.liveUpstreamSessions.delete(oldSdkId);
+
+      // Case 1: recovery cleared sdkSessionId before a delayed orphan archive runs.
+      await h.registry.continueClaudeThreadInNewSession({ threadId });
+      expect((await h.claudeStore.read(threadId)).sdkSessionId).toBeUndefined();
+
+      const beforeClearedCheck = h.events.length;
+      await expect(h.registry.archiveOrphanedClaudeThread({
+        threadId,
+        sdkSessionId: oldSdkId,
+        source: "resume",
+      })).resolves.toBe(false);
+      await expect(h.registry.archiveThread({
+        backend: "claude",
+        threadId,
+        preserveWorktrees: true,
+        expectedClaudeSdkSessionId: oldSdkId,
+      })).rejects.toBeInstanceOf(ClaudeOrphanArchiveStaleError);
+      expect((await h.claudeStore.read(threadId)).thread.archivedAt).toBeUndefined();
+      expect(
+        h.events.slice(beforeClearedCheck).filter((event) =>
+          event.backend === "claude" && event.notification.method === "thread/archived",
+        ),
+      ).toHaveLength(0);
+
+      // Case 2: a fresh turn replaced sdkSessionId with a new live session ID.
+      const beforeNewTurn = h.events.length;
+      await h.registry.startTurn({
+        backend: "claude",
+        threadId,
+        input: [{ type: "text", text: "Recovered session turn" }],
+      });
+      await h.waitForTerminal(threadId, beforeNewTurn);
+      const newSdkId = (await h.claudeStore.read(threadId)).sdkSessionId!;
+      expect(newSdkId).not.toBe(oldSdkId);
+
+      const beforeReplacedCheck = h.events.length;
+      await expect(h.registry.archiveOrphanedClaudeThread({
+        threadId,
+        sdkSessionId: oldSdkId,
+        source: "rewind",
+      })).resolves.toBe(false);
+      await expect(h.registry.archiveThread({
+        backend: "claude",
+        threadId,
+        preserveWorktrees: true,
+        expectedClaudeSdkSessionId: oldSdkId,
+      })).rejects.toBeInstanceOf(ClaudeOrphanArchiveStaleError);
+      expect((await h.claudeStore.read(threadId)).thread.archivedAt).toBeUndefined();
+      expect(
+        h.events.slice(beforeReplacedCheck).filter((event) =>
+          event.backend === "claude" && event.notification.method === "thread/archived",
+        ),
+      ).toHaveLength(0);
+    } finally {
+      await h.close();
+    }
+  });
+
   it("cancels queued, held, and >100 scheduled actions on archive without cancelling operator notifications and rescans the timer at most once", async () => {
     const h = await createHarness();
     try {
+      // Stop the harness's default scheduler so this test measures one
+      // service instance deterministically with controlled spies and clock.
+      h.scheduledActions.dispose();
       const store = new ScheduledThreadActionStore(h.db);
       const nextScheduledAtSpy = vi.spyOn(store, "nextScheduledAt");
       const listPendingWakesSpy = vi.spyOn(store, "listPendingWakes");
+      const cancelQueuedTurnSpy = vi.spyOn(h.registry, "cancelQueuedTurn");
+      const cancelPendingReviewSpy = vi.spyOn(h.registry, "cancelPendingReview");
       const service = new ScheduledThreadActionService({
         store,
         registry: h.registry,
@@ -695,7 +840,8 @@ describe("automatic archiving of orphaned Claude threads", () => {
       await Promise.resolve();
       await service.evaluateDueActions();
       try {
-        // Seed 105 scheduled turns, 1 queued turn (with no in-memory queue entry), and 1 operator notification.
+        // Seed 105 scheduled turns, 1 held turn, 1 live queued turn, 1 live
+        // queued review, 1 orphaned queued turn, and 1 operator notification.
         const now = 10_000;
         for (let i = 0; i < 105; i += 1) {
           store.create({
@@ -711,6 +857,49 @@ describe("automatic archiving of orphaned Claude threads", () => {
           });
         }
         store.create({
+          id: "held-turn",
+          backend: "claude",
+          threadId: "bulk-thread",
+          kind: "turn",
+          origin: "desktop",
+          scheduledFor: now + 60_000,
+          displayText: "Held turn",
+          turn: { input: [{ type: "text", text: "Held turn" }] },
+          now,
+        });
+        store.claim("held-turn", { now, ownerId: "test-owner", leaseExpiresAt: now + 30_000 });
+        store.markQueued("held-turn", "scheduled-turn:held-turn", now, "test-owner");
+        store.markHeld("held-turn", "scheduled-turn:held-turn", "Previous turn failed", now + 1, "test-owner");
+
+        store.create({
+          id: "queued-live-turn",
+          backend: "claude",
+          threadId: "bulk-thread",
+          kind: "turn",
+          origin: "desktop",
+          scheduledFor: now + 60_000,
+          displayText: "Live queued turn",
+          turn: { input: [{ type: "text", text: "Live queued turn" }] },
+          now,
+        });
+        store.claim("queued-live-turn", { now, ownerId: "test-owner", leaseExpiresAt: now + 30_000 });
+        store.markQueued("queued-live-turn", "scheduled-turn:queued-live-turn", now, "test-owner");
+
+        store.create({
+          id: "queued-live-review",
+          backend: "claude",
+          threadId: "bulk-thread",
+          kind: "review",
+          origin: "desktop",
+          scheduledFor: now + 60_000,
+          displayText: "Live queued review",
+          review: { target: { type: "uncommittedChanges" } },
+          now,
+        });
+        store.claim("queued-live-review", { now, ownerId: "test-owner", leaseExpiresAt: now + 30_000 });
+        store.markQueued("queued-live-review", "pending-review:queued-live-review", now, "test-owner");
+
+        store.create({
           id: "queued-orphaned",
           backend: "claude",
           threadId: "bulk-thread",
@@ -723,6 +912,7 @@ describe("automatic archiving of orphaned Claude threads", () => {
         });
         store.claim("queued-orphaned", { now, ownerId: "test-owner", leaseExpiresAt: now + 30_000 });
         store.markQueued("queued-orphaned", "scheduled-turn:queued-orphaned", now, "test-owner");
+
         store.create({
           id: "operator-notice",
           backend: "claude",
@@ -737,6 +927,8 @@ describe("automatic archiving of orphaned Claude threads", () => {
 
         nextScheduledAtSpy.mockClear();
         listPendingWakesSpy.mockClear();
+        cancelQueuedTurnSpy.mockClear();
+        cancelPendingReviewSpy.mockClear();
 
         await h.registry.publishLocalEvent({
           backend: "claude",
@@ -744,16 +936,42 @@ describe("automatic archiving of orphaned Claude threads", () => {
         });
         await h.waitForSettled(
           () => store.get("sched-104")?.status === "cancelled"
-            && store.get("queued-orphaned")?.status === "cancelled",
-          "all >100 scheduled and queued actions cancelled on archive",
+            && store.get("held-turn")?.status === "cancelled"
+            && store.get("queued-live-turn")?.status === "cancelled"
+            && store.get("queued-live-review")?.status === "cancelled"
+            && store.get("queued-orphaned")?.status === "cancelled"
+            && nextScheduledAtSpy.mock.calls.length >= 1,
+          "all >100 scheduled, held, and queued actions cancelled on archive",
         );
 
-        // All 105 scheduled turns and the queued turn are cancelled; the operator notification stays scheduled.
+        // All 105 scheduled turns, the held turn, and all queued turn/review
+        // actions are cancelled; the operator notification stays scheduled.
         for (let i = 0; i < 105; i += 1) {
           expect(store.get(`sched-${i}`)?.status).toBe("cancelled");
         }
+        expect(store.get("held-turn")?.status).toBe("cancelled");
+        expect(store.get("queued-live-turn")?.status).toBe("cancelled");
+        expect(store.get("queued-live-review")?.status).toBe("cancelled");
         expect(store.get("queued-orphaned")?.status).toBe("cancelled");
         expect(store.get("operator-notice")?.status).toBe("scheduled");
+
+        // Live queue and review registry entries receive cancellation calls.
+        expect(cancelQueuedTurnSpy).toHaveBeenCalledWith(
+          "scheduled-turn:held-turn",
+          "Scheduled action cancelled.",
+        );
+        expect(cancelQueuedTurnSpy).toHaveBeenCalledWith(
+          "scheduled-turn:queued-live-turn",
+          "Scheduled action cancelled.",
+        );
+        expect(cancelQueuedTurnSpy).toHaveBeenCalledWith(
+          "scheduled-turn:queued-orphaned",
+          "Scheduled action cancelled.",
+        );
+        expect(cancelPendingReviewSpy).toHaveBeenCalledWith(
+          "pending-review:queued-live-review",
+          "Scheduled review cancelled.",
+        );
 
         // Scaling budget: O(1) timer rescan for the whole batch and 0 listPendingWakes payload scans.
         expect(nextScheduledAtSpy).toHaveBeenCalledTimes(1);

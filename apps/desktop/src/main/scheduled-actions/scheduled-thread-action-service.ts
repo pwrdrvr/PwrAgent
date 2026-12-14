@@ -933,57 +933,63 @@ export class ScheduledThreadActionService {
     backend: ScheduledThreadAction["backend"],
     threadId: string,
   ): Promise<void> {
-    const targets = this.options.store.listCancellableForArchivedThread
-      ? this.options.store.listCancellableForArchivedThread({ backend, threadId })
-      : this.options.store.list({ backend, threadId }).flatMap((action) =>
-          action.kind !== "notification"
-          && (action.status === "scheduled" || action.status === "held" || action.status === "queued")
-            ? [{
-                id: action.id,
-                kind: action.kind,
-                status: action.status,
-                ...(action.queueEntryId ? { queueEntryId: action.queueEntryId } : {}),
-              }]
-            : [],
-        );
-    if (targets.length === 0) return;
-    let changed = false;
-    for (const target of targets) {
-      try {
-        if (target.queueEntryId && (target.status === "held" || target.status === "queued")) {
-          if (target.kind === "review") {
-            this.options.registry.cancelPendingReview(
-              target.queueEntryId,
-              "Scheduled review cancelled.",
-            );
-          } else {
-            this.options.registry.cancelQueuedTurn(
-              target.queueEntryId,
-              "Scheduled action cancelled.",
-            );
+    const now = this.now();
+    const cancelledEntries = this.options.store.cancelAllForArchivedThread
+      ? this.options.store.cancelAllForArchivedThread({ backend, threadId }, now)
+      : this.options.store.list({ backend, threadId }).flatMap((action) => {
+          if (
+            action.kind === "notification"
+            || (action.status !== "scheduled" && action.status !== "held" && action.status !== "queued")
+          ) {
+            return [];
           }
+          const cancelled = action.status === "queued"
+            ? this.options.store.markCancelled(action.id, now)
+            : this.options.store.cancel(action.id, now)
+              ?? this.options.store.markCancelled(action.id, now);
+          return cancelled ? [{ action: cancelled, previousStatus: action.status }] : [];
+        });
+    if (cancelledEntries.length === 0) return;
+    // Release live in-memory queue/review entries synchronously before awaiting
+    // event publication so no queued turn or pending review can start while
+    // cancellation notifications drain.
+    for (const { action, previousStatus } of cancelledEntries) {
+      if (!action.queueEntryId || (previousStatus !== "held" && previousStatus !== "queued")) continue;
+      try {
+        if (action.kind === "review") {
+          this.options.registry.cancelPendingReview(
+            action.queueEntryId,
+            "Scheduled review cancelled.",
+          );
+        } else {
+          this.options.registry.cancelQueuedTurn(
+            action.queueEntryId,
+            "Scheduled action cancelled.",
+          );
         }
-        const now = this.now();
-        const cancelled = target.status === "queued"
-          ? this.options.store.markCancelled(target.id, now)
-          : this.options.store.cancel(target.id, now)
-            ?? this.options.store.markCancelled(target.id, now);
-        if (!cancelled) continue;
-        changed = true;
-        await this.clearScheduledStartIfBorn(cancelled);
-        await this.publish(cancelled);
       } catch (error) {
-        scheduledActionLog.warn("failed to cancel scheduled action for archived thread", {
-          actionId: target.id,
+        scheduledActionLog.warn("failed to cancel queued action for archived thread", {
+          actionId: action.id,
           backend,
           threadId,
           error: error instanceof Error ? error.message : String(error),
         });
       }
     }
-    if (changed) {
-      this.scheduleNextTimer();
+    for (const { action } of cancelledEntries) {
+      try {
+        await this.clearScheduledStartIfBorn(action);
+        await this.publish(action);
+      } catch (error) {
+        scheduledActionLog.warn("failed to publish cancelled scheduled action for archived thread", {
+          actionId: action.id,
+          backend,
+          threadId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
     }
+    this.scheduleNextTimer();
   }
 
   private async handleRegistryEvent(event: AgentEvent): Promise<void> {

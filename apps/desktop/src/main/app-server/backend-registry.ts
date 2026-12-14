@@ -17525,8 +17525,9 @@ export class DesktopBackendRegistry {
    * one, primed with the thread's own record of the conversation. */
   async continueClaudeThreadInNewSession(request: { threadId: string }): Promise<{ threadId: string }> {
     await this.assertThreadNotLocked("claude", request.threadId);
-    const pendingAutoArchive = this.orphanClaudeArchives.get(request.threadId);
-    if (pendingAutoArchive) await pendingAutoArchive.catch(() => {});
+    while (this.orphanClaudeArchives.has(request.threadId)) {
+      await this.orphanClaudeArchives.get(request.threadId)?.catch(() => {});
+    }
     try {
       const result = await this.claudeBackend.continueInNewSession(request.threadId);
       const summary = await this.claudeBackend.readThreadSummary(request.threadId);
