@@ -35,7 +35,8 @@ import { buildNavigationIndexMessagingBindings } from "../messaging/messaging-bi
 import { readMessagingBindingsRevision } from "../messaging/named-messaging-bindings";
 import { attachNavigationPrCiWatchMarks } from "./navigation-pr-watch-marks";
 import { NAVIGATION_RETAINED_BYTE_BUDGET, NavigationIndexReadPool, type NavigationIndexCheckpoint } from "./navigation-index-read-pool";
-export { navigationQueryShowsStacks } from "./navigation-query-stack-demand";
+import { isArchivePlanningQuery, navigationQueryShowsStacks } from "./navigation-query-stack-demand";
+export { isArchivePlanningQuery, navigationQueryShowsStacks };
 import { nextNavigationObservation } from "./navigation-observation-clock";
 import { resolveNavigationWorktreeProjects } from "./navigation-worktree-projects";
 import {
@@ -529,13 +530,6 @@ function sourceId(value: object): number {
 
 /** Time kept back from a caller's deadline to read and return the page. */
 export const STARTUP_COVERAGE_WAIT_MARGIN_MS = 1_000;
-
-export function isArchivePlanningQuery(
-  request: { query: { kind: string; settled?: string }; consumer?: NavigationQueryRequest["consumer"]; readReason?: NavigationQueryRequest["readReason"] },
-): boolean {
-  return (request.query.kind === "group-members" && request.readReason !== "pins")
-    || (request.query.kind === "directory" && request.query.settled === "only" && request.consumer === "settings");
-}
 
 /**
  * Archive planning reads (`group-members` and settings `settled: "only"` scans)

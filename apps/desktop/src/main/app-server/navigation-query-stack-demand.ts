@@ -1,5 +1,12 @@
 import { isThreadLinkNavigationQuery, type NavigationQueryRequest } from "@pwragent/shared/contracts/navigation";
 
+export function isArchivePlanningQuery(
+  request: { query: { kind: string; settled?: string }; consumer?: NavigationQueryRequest["consumer"]; readReason?: NavigationQueryRequest["readReason"] },
+): boolean {
+  return (request.query.kind === "group-members" && request.readReason !== "pins")
+    || (request.query.kind === "directory" && request.query.settled === "only" && request.consumer === "settings");
+}
+
 export function navigationQueryShowsStacks(
   query: NavigationQueryRequest["query"],
   consumer?: NavigationQueryRequest["consumer"],

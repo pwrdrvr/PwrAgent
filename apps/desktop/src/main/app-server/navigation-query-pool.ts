@@ -17,8 +17,7 @@ import { navigationQueryPageBudgetBytes } from "@pwragent/shared/navigation-remo
 import { isExplicitSettledPrRequest, navigationQueryKey } from "@pwragent/owner-core/navigation-query-projection";
 import { getMainLogger } from "../log";
 import { NavigationQueryError } from "./navigation-query-store";
-import { isArchivePlanningQuery } from "./navigation-query-source";
-import { navigationQueryShowsStacks } from "./navigation-query-stack-demand";
+import { isArchivePlanningQuery, navigationQueryShowsStacks } from "./navigation-query-stack-demand";
 
 const MAX_QUERIES = 8;
 const LOCAL_RESERVED_QUERIES = 2;
