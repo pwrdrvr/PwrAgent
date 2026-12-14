@@ -14,9 +14,9 @@ import { buildLargeDirectoryFixture } from "./fixtures/directory-performance";
  * or viewer, selection reveals and list remounts.
  *
  * The promises, from the navigation rules:
- * - the divider shows when the project has pins, a Snoozed or Settled section,
- *   or a folded Unpinned, and otherwise only after this list opened the
- *   section (from the divider or a reveal);
+ * - the divider shows when the project has pins or a folded Unpinned, and
+ *   otherwise only after this list opened the section (from the divider or a
+ *   reveal); a Snoozed or Settled section alone never draws it;
  * - folded unpinned rows are always reachable;
  * - a divider the section was opened from stays the same element, so focus
  *   and scroll stay on it.
@@ -104,7 +104,7 @@ function replay([initialFold, commands]: Scenario): void {
 
   const check = (label: string) => {
     const shown = divider();
-    const expected = model.pinned || model.lower !== "none" || model.fold === true || model.reopened;
+    const expected = model.pinned || model.fold === true || model.reopened;
     expect({
       label,
       divider: shown !== null,
@@ -174,6 +174,10 @@ it.each<[string, Scenario]>([
   // A saved open fold kept the divider with nothing to separate (the bug this
   // change fixes: dormer on a remote viewer).
   ["a saved open fold draws no divider", [true, [{ kind: "ownerFold", value: false }, { kind: "lower", to: "none" }]]],
+  // A Settled or Snoozed section kept a label over a project's only rows
+  // (#5361 drew it; the Settle and Snooze review draws none without pins).
+  ["a Settled section alone draws no divider", [undefined, [{ kind: "lower", to: "settled" }]]],
+  ["a Snoozed section alone draws no divider", [false, [{ kind: "lower", to: "snoozed" }]]],
   // Opening from the divider must keep it once the owner echoes the fold.
   ["the divider opened from stays after the echo", [true, [{ kind: "click" }, { kind: "echo" }]]],
   // A reveal into a folded section must keep the divider the same way.

@@ -114,10 +114,16 @@ it.each([true, false])("keeps Unpinned reachable after settling the last pin (fo
   expect(list().getByRole("button", { name: unpinnedLabel })).toBeInTheDocument();
 
   view.rerender(project(settled, folded));
-  const disclosure = list().getByRole("button", { name: unpinnedLabel });
-  expect(disclosure).toHaveAttribute("aria-expanded", String(!folded));
   expect(list().getByRole("button", { name: "Show settled threads for Project 1" })).toBeInTheDocument();
   expect(Boolean(list().queryByText(unpinned!.title))).toBe(!folded);
+  if (!folded) {
+    // No pins left: the open rows are the whole list and need no label.
+    expect(list().queryByRole("button", { name: /unpinned threads/i })).toBeNull();
+    return;
+  }
+  // Folded, the divider is the only way back to the rows.
+  const disclosure = list().getByRole("button", { name: unpinnedLabel });
+  expect(disclosure).toHaveAttribute("aria-expanded", "false");
 
   fireEvent.click(disclosure);
   expect(setCollapsed).toHaveBeenCalledWith(expect.objectContaining({ key: directories[0]!.key }), !folded);
@@ -155,6 +161,35 @@ it.each([false, undefined])("draws no Unpinned divider when nothing needs separa
   const { list, threads } = renderUnpinnedOnlyProject(collapsed);
   expect(list().getByText(threads[0]!.title)).toBeInTheDocument();
   expect(list().queryByRole("button", { name: /unpinned threads/i })).toBeNull();
+});
+
+// Without pins the unpinned rows are the project's whole list: they sit under
+// the project header and Settled draws its own divider below them, as in the
+// Settle and Snooze review (P3c). #5361 drew an "Unpinned" label above them.
+it.each([false, undefined])("draws no Unpinned divider over a project's only rows above Settled (saved fold: %s)", (collapsed) => {
+  const { directories, threads } = buildLargeDirectoryFixture({
+    pinnedThreadsPerDirectory: 0,
+    unpinnedThreadsPerDirectory: 3,
+    directoryThreadsCollapsed: false,
+  });
+  threads[2]!.settledAt = 1_000;
+  render(
+    <DirectoriesList
+      directories={directories.map(({ directoryThreadsCollapsed: _saved, ...directory }) => (
+        collapsed === undefined ? directory : { ...directory, directoryThreadsCollapsed: collapsed }))}
+      threads={threads}
+      onOpenLaunchpad={async () => undefined}
+      onOpenThreadContextMenu={() => undefined}
+      onSelectThread={() => undefined}
+      onSetDirectoryThreadsCollapsed={async () => undefined}
+      onSetDirectorySettledCollapsed={async () => undefined}
+    />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Project 1" }));
+  const list = within(screen.getByRole("list", { name: "Threads in Project 1" }));
+  expect(list.getByText(threads[0]!.title)).toBeInTheDocument();
+  expect(list.getByRole("button", { name: "Show settled threads for Project 1" })).toBeInTheDocument();
+  expect(list.queryByRole("button", { name: /unpinned threads/i })).toBeNull();
 });
 
 it("keeps a folded Unpinned divider, and keeps it after opening from it until the list remounts", () => {

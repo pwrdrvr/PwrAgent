@@ -13608,6 +13608,16 @@ button.stack-display__thread,
   --directory-thread-divider-margin: 2px;
 }
 
+/* Unpinned as the list's first item (a folded section in a project with no
+   pins) sits under the header the way a first row does: the details' 4px top
+   pad is the whole seam. Its own 4px top margin doubled that to 8px. The pin
+   drop boundary is zero-height and layout-neutral, so the divider still
+   counts as first after it. */
+.directory-row__threads > .directory-row__threads-slot[data-divider-section="unpinned"]:first-child,
+.directory-row__threads > .directory-row__pin-drop-boundary:first-child + .directory-row__threads-slot[data-divider-section="unpinned"] {
+  --directory-thread-divider-margin: 0px;
+}
+
 /* When an earlier section is folded and nothing renders between adjacent
    dividers, meet the preceding 24px box flush in normal flow too so stacked
    dividers hold the same 24px pitch whether scrolling in flow or stacked at
