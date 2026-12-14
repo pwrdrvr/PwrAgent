@@ -81,8 +81,10 @@ import {
   type ResolvedAgentToolMcpCallContext,
 } from "../agent-tools/agent-tool-mcp-server";
 import {
+  classifyDeterministicNoisyReason,
   detectLargeToolOutput,
   detectNoisyPolling,
+  FileAndImageReadTracker,
   mergeLargeToolOutputIncident,
   mergeStreamedToolInvocationDeltas,
   mergeToolInvocationLifecycleWithStreamedOutput,
@@ -835,6 +837,8 @@ export class ThreadUsageLedger {
   private readonly pendingAcpMonitorJobSuggestions = new Map<string, string>();
 
   private readonly monitorJobHeuristicDetector = new MonitorJobHeuristicDetector();
+
+  private readonly readBloatTracker = new FileAndImageReadTracker();
 
   /**
    * Repair ledger turn times once per profile. Two bugs left them wrong:
@@ -2773,12 +2777,20 @@ export class ThreadUsageLedger {
     const largeOutputThresholdChars = toolOutputWarningChars(
       toolOutputAlertPolicy.repeatedLargeOutputMinimumPercent,
     );
-    const invocation = toolInvocationFromNotification({
+    const readBloatDetection = this.readBloatTracker.observeNotification({
       backend: event.backend,
       largeOutputThresholdChars,
       notification: event.notification,
       now,
     });
+    const invocation =
+      readBloatDetection?.invocation
+      ?? toolInvocationFromNotification({
+        backend: event.backend,
+        largeOutputThresholdChars,
+        notification: event.notification,
+        now,
+      });
     if (!invocation) {
       return;
     }
@@ -2843,6 +2855,18 @@ export class ThreadUsageLedger {
     }
     let shouldNotify = event.notification.method === "item/completed";
     const triggeredAlerts: ThreadToolInvocationAlert[] = [];
+    const readBloatAlertEnabled = readBloatDetection
+      ? readBloatDetection.noisyReason === "repeat-file-read-polling"
+        ? toolOutputAlertPolicy.repeatedQueuedChecksEnabled
+        : toolOutputAlertPolicy.outputCapHitsEnabled
+          || toolOutputAlertPolicy.repeatedLargeOutputsEnabled
+      : false;
+    // Snapshot prior incident state before largeOutputIncident mutates
+    // liveToolOutputIncidents so an un-notified 20k-39k large-output match
+    // cannot pre-mark the invocation as already seen for read-bloat alerts.
+    const previousReadBloatIncident = readBloatDetection && readBloatAlertEnabled
+      ? this.liveToolOutputIncidents.get(readBloatDetection.alert.alertId)
+      : undefined;
     const rawLargeOutputDetection = detectLargeToolOutput({
       current: invocationWithStreamedOutput,
       now,
@@ -2933,11 +2957,51 @@ export class ThreadUsageLedger {
     if (isVolatileDeferredCheck) {
       this.rememberVolatileDeferredCheck(invocationWithStreamedOutput, now);
     }
+    const largeOutputNotifying = Boolean(
+      largeOutputDetection && largeOutputIncident?.shouldNotify,
+    );
+    const pollingNotifying = Boolean(
+      pollingDetection && pollingIncident?.shouldNotify,
+    );
+    const readBloatCoveredByNotifyingAlert = Boolean(
+      readBloatDetection
+      && (
+        (largeOutputNotifying && largeOutputDetection!.alert.alertId === readBloatDetection.alert.alertId)
+        || (pollingNotifying && pollingDetection!.alert.alertId === readBloatDetection.alert.alertId)
+      ),
+    );
+    const readBloatIncident =
+      readBloatDetection && readBloatAlertEnabled && !readBloatCoveredByNotifyingAlert
+        ? mergeLargeToolOutputIncident({
+            current: previousReadBloatIncident,
+            detection: readBloatDetection,
+          })
+        : undefined;
+    if (readBloatIncident) {
+      this.liveToolOutputIncidents.set(
+        readBloatIncident.aggregate.alert.alertId,
+        readBloatIncident.aggregate,
+      );
+    }
+    const deterministicNoisyReason =
+      event.notification.method === "item/completed"
+        ? classifyDeterministicNoisyReason({
+            category: invocationWithStreamedOutput.category,
+            isImageRead:
+              invocationWithStreamedOutput.normalizedCommand === "view_image"
+              || invocationWithStreamedOutput.normalizedCommand?.startsWith("view_image ") === true,
+            largeOutputThresholdChars,
+            outputChars: invocationWithStreamedOutput.outputChars,
+            outputState: invocationWithStreamedOutput.outputTruncated ? "truncated" : "available",
+          })
+        : undefined;
     const noisyReason = pollingDetection
       ? "repeat-polling-output"
-      : largeOutputDetection
-        ? "large-output"
-        : undefined;
+      : readBloatDetection
+        ? readBloatDetection.noisyReason
+        : largeOutputDetection
+          ? "large-output"
+          : deterministicNoisyReason;
 
     // Wait only if an earlier delta flush or alert-boundary write for THIS
     // invocation is queued or in flight, and absorb any still-buffered delta
@@ -2961,11 +3025,14 @@ export class ThreadUsageLedger {
       ),
     );
     const alertsToPersist = [
-      ...(largeOutputDetection && largeOutputIncident?.shouldNotify
-        ? [largeOutputDetection.alert]
+      ...(largeOutputNotifying
+        ? [largeOutputDetection!.alert]
         : []),
       ...(pollingDetection && shouldPersistPollingAlert
         ? [pollingDetection.alert]
+        : []),
+      ...(readBloatIncident?.shouldNotify
+        ? [readBloatIncident.aggregate.alert]
         : []),
     ];
     if (isVolatileDeferredCheck && !largeOutputDetection) {
@@ -3019,6 +3086,7 @@ export class ThreadUsageLedger {
           )
         : [];
     const suggestedPrompt = pollingDetection?.alert.suggestedPrompt
+      ?? readBloatDetection?.alert.suggestedPrompt
       ?? largeOutputDetection?.alert.suggestedPrompt;
     const invocationToPersist = {
       ...invocationWithUnflushedDelta,
@@ -3086,12 +3154,16 @@ export class ThreadUsageLedger {
         pollingDetection.alert.invocationCount,
       );
     }
-    if (largeOutputDetection && largeOutputIncident?.shouldNotify) {
-      triggeredAlerts.push(largeOutputDetection.alert);
+    if (largeOutputNotifying) {
+      triggeredAlerts.push(largeOutputDetection!.alert);
       shouldNotify = true;
     }
-    if (pollingDetection && pollingIncident?.shouldNotify) {
-      triggeredAlerts.push(pollingDetection.alert);
+    if (pollingNotifying) {
+      triggeredAlerts.push(pollingDetection!.alert);
+      shouldNotify = true;
+    }
+    if (readBloatIncident?.shouldNotify) {
+      triggeredAlerts.push(readBloatIncident.aggregate.alert);
       shouldNotify = true;
     }
 
