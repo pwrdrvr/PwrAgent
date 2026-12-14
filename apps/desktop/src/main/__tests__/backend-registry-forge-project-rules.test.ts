@@ -345,7 +345,7 @@ describe("forge project rules at the write gate", () => {
 
   it("ignores a remember choice the card did not offer", async () => {
     const prompt = nextApproval();
-    const pending = internals.handleServerRequest("codex", request("merge_pull_request", { number: 9, expectedHeadSha: "a".repeat(40) }, "call-merge-remember"));
+    const pending = internals.handleServerRequest("codex", request("submit_pull_request_review", { number: 9, event: "APPROVE", body: "Looks good." }, "call-approve-remember"));
     const notification = await prompt;
     expect(notification.params._meta).not.toHaveProperty(FORGE_APPROVAL_REMEMBER_OPTIONS_META_KEY);
     await answer(notification, "accept", { [FORGE_APPROVAL_REMEMBER_CHOICE_META_KEY]: "agent" });
