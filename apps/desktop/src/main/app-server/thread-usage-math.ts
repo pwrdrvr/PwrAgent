@@ -1211,6 +1211,8 @@ export function collectThreadUsageLinesFromReplay(
 
 export function buildTaskMonitorUsageLine(params: {
   backend: AppServerBackendKind;
+  /** Executing helper backend when different from the parent thread's backend. */
+  helperBackend?: AppServerBackendKind;
   accountKey?: string;
   fastMode?: boolean;
   model?: string;
@@ -1296,7 +1298,9 @@ export function buildTaskMonitorUsageLine(params: {
     parentThreadId: params.parentThreadId,
     priceStatus: cost || reportedCost !== undefined ? "priced" : "unpriced",
     ...(priceUnavailableReason ? { priceUnavailableReason } : {}),
-    provider: reportedCost !== undefined ? "anthropic" : cost?.provider ?? fallbackUsageProvider(params.backend),
+    provider: reportedCost !== undefined
+      ? "anthropic"
+      : cost?.provider ?? fallbackUsageProvider(params.helperBackend ?? params.backend),
     ...(reportedCost !== undefined ? { pricingBasis: "provider-reported" as const } : {}),
     ...(cost?.catalogId ? { pricingCatalogId: cost.catalogId } : {}),
     ...(cost?.catalogVersion ? { pricingCatalogVersion: cost.catalogVersion } : {}),
@@ -1552,6 +1556,7 @@ export function resolveTokenMiserGateAccounting(params: {
   if (!gateUsageLine && usage) {
     gateUsageLine = buildTaskMonitorUsageLine({
       backend: tokenMiserMetadataBackend(entry),
+      helperBackend: entry.helperUsage?.helperBackend,
       accountKey: entry.helperUsage?.accountKey,
       model: entry.helperUsage?.model,
       monitorId,

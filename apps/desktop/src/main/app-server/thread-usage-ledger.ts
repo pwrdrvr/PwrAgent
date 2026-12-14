@@ -3345,6 +3345,7 @@ export class ThreadUsageLedger {
   async recordTokenMiserHelperInference(
     params: Parameters<NonNullable<TokenMiserServiceOptions["onFocusedInference"]>>[0],
     boundedCaptureBackend?: AppServerBackendKind,
+    helperBackend?: AppServerBackendKind,
   ): Promise<void> {
     const { threadId, turnId, inferenceId, usage: result } = params;
     if (!result.tokenUsage) return;
@@ -3357,7 +3358,9 @@ export class ThreadUsageLedger {
     });
     if (!usage) return;
     const line = buildTaskMonitorUsageLine({
-      backend: boundedCaptureBackend ?? "codex", parentThreadId: threadId,
+      backend: boundedCaptureBackend ?? "codex",
+      helperBackend: helperBackend ?? "codex",
+      parentThreadId: threadId,
       accountKey: result.accountKey,
       monitorId: `system:token-miser-${boundedCaptureBackend ? "capture" : "focused"}:${inferenceId}`,
       monitorThreadId: result.helperThreadId ?? `token-miser-${boundedCaptureBackend ? "capture" : "focused"}:${inferenceId}`,
