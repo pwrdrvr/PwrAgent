@@ -31,7 +31,7 @@ const FRAME_BOXES = [
 type FrameReport = {
   /** Positioned boxes whose containing block lies outside the scrolling pane. */
   escaped: string[];
-  /** Each reveal that left a frame box (or the document) scrolled. */
+  /** Each reveal that scrolled a frame box or the document, or moved the chrome. */
   moved: string[];
   /** How many elements were revealed, so an empty pane cannot pass. */
   revealed: number;
@@ -39,15 +39,30 @@ type FrameReport = {
 
 async function revealEverything(page: Page): Promise<FrameReport> {
   return page.evaluate((frames) => {
+    const MAX_REVEALED = 400;
     const describe = (element: Element) =>
       `${element.tagName.toLowerCase()}.${String(element.getAttribute("class") ?? "").trim().split(/\s+/).join(".")}`;
     const layer = document.querySelector(".app-shell__settings-layer")!;
     const pane = document.querySelector(".settings-content")!;
-    const nav = document.querySelector(".settings-nav")!;
+    // Scroll containers that clip what resolves strictly inside them. The
+    // pane itself may also be the containing block: it is the box that scrolls.
+    const clips = [".settings-nav", ".settings-main"].map((selector) => document.querySelector(selector)!);
+    const chrome = [".settings-nav__masthead", ".settings-titlebar"].map((selector) => document.querySelector(selector)!);
 
-    // A positioned box resolves to its nearest positioned (or transformed or
-    // contained) ancestor. It is safe only when that ancestor sits inside a
-    // box that clips it: the pane, or the nav.
+    // What makes an ancestor the containing block of a `position: absolute`
+    // box (CSS Positioned Layout 3, plus the properties Chromium honors).
+    const formsContainingBlock = (style: CSSStyleDeclaration) =>
+      style.position !== "static"
+      || style.transform !== "none"
+      || style.perspective !== "none"
+      || style.filter !== "none"
+      || style.backdropFilter !== "none"
+      || /\b(transform|perspective|filter)\b/.test(style.willChange)
+      || /\b(layout|paint|strict|content)\b/.test(style.contain);
+
+    // A positioned box is safe only when its containing block sits where a
+    // clip applies to it: the pane or inside it, or strictly inside the nav
+    // or the right column.
     const escaped: string[] = [];
     for (const element of layer.querySelectorAll<HTMLElement>("*")) {
       const position = getComputedStyle(element).position;
@@ -57,18 +72,16 @@ async function revealEverything(page: Page): Promise<FrameReport> {
         continue;
       }
       let block: Element | null = element.parentElement;
-      while (block) {
-        const style = getComputedStyle(block);
-        if (style.position !== "static" || style.transform !== "none" || style.contain !== "none") break;
-        block = block.parentElement;
-      }
+      while (block && !formsContainingBlock(getComputedStyle(block))) block = block.parentElement;
       const contained = block !== null
-        && (pane.contains(block) || (nav.contains(block) && block !== nav));
+        && (pane.contains(block) || clips.some((clip) => clip !== block && clip.contains(block)));
       if (!contained) {
         escaped.push(`${describe(element)} resolves to ${block ? describe(block) : "the viewport"}`);
       }
     }
 
+    // Each reveal is checked before anything is reset: any frame box or the
+    // document scrolled, or the chrome drawn anywhere but the window's top.
     const moved: string[] = [];
     const settle = (how: string, element: Element) => {
       const scrolled: string[] = frames.filter((selector) => {
@@ -76,8 +89,12 @@ async function revealEverything(page: Page): Promise<FrameReport> {
         return box !== null && (box.scrollTop !== 0 || box.scrollLeft !== 0);
       });
       if ((document.scrollingElement?.scrollTop ?? 0) !== 0) scrolled.push("document");
+      for (const box of chrome) {
+        const top = box.getBoundingClientRect().top;
+        if (top !== 0) scrolled.push(`${describe(box)} to y=${top}`);
+      }
       if (scrolled.length === 0) return;
-      moved.push(`${how} on ${describe(element)} scrolled ${scrolled.join(", ")}`);
+      moved.push(`${how} on ${describe(element)} moved ${scrolled.join(", ")}`);
       for (const selector of frames) {
         const box = document.querySelector<HTMLElement>(selector);
         if (box) {
@@ -87,7 +104,12 @@ async function revealEverything(page: Page): Promise<FrameReport> {
       }
       document.scrollingElement!.scrollTop = 0;
     };
-    const elements = [...layer.querySelectorAll<HTMLElement>("*")];
+    // An even sample of the layer's elements, bounded so the sweep stays a
+    // second or two on CI. The reported case moved the frame on ~1,800 of
+    // ~4,400 reveals, spread over the whole pane.
+    const all = [...layer.querySelectorAll<HTMLElement>("*")];
+    const stride = Math.max(1, Math.ceil(all.length / MAX_REVEALED));
+    const elements = all.filter((_, index) => index % stride === 0);
     for (const element of elements) {
       for (const block of ["start", "center", "end", "nearest"] as const) {
         element.scrollIntoView({ block });
@@ -105,11 +127,8 @@ async function revealEverything(page: Page): Promise<FrameReport> {
 async function expectFrameHolds(page: Page) {
   const report = await revealEverything(page);
   expect(report.revealed, "the pane rendered something to reveal").toBeGreaterThan(100);
-  expect.soft(report.escaped, "positioned boxes clipped by the pane or nav").toEqual([]);
-  expect(report.moved, "reveals that scrolled the window frame").toEqual([]);
-  // The chrome is where the window draws it, under the stoplights' band.
-  await expect(page.locator(".settings-nav__masthead")).toHaveJSProperty("offsetTop", 0);
-  expect((await page.locator(".settings-titlebar").boundingBox())?.y).toBe(0);
+  expect.soft(report.escaped, "positioned boxes clipped by the pane, nav or right column").toEqual([]);
+  expect(report.moved, "reveals that moved the window frame or its chrome").toEqual([]);
 }
 
 test.beforeEach(async ({ page }) => {

@@ -864,6 +864,14 @@ window.tailscaleAuditFixture = {
               onClose={() => undefined}
             />
           </div>
+          {guidedRequest ? (
+            <GuidedSetupDialog
+              desktopApi={desktopApi}
+              request={guidedRequest}
+              settings={fullSettings}
+              onClose={() => undefined}
+            />
+          ) : null}
         </div>,
       );
       await waitTwoFrames();
