@@ -11,7 +11,7 @@ input schema for argument details and result semantics.
 | Waiting for | PwrAgent workflow |
 | --- | --- |
 | CI or merge of this thread's attached PR | `check_thread_pull_request_status`, follow `prAutomation.guidance`, then `watch_thread_pull_request` if a notification is needed. |
-| A local or connected peer thread's turn, or local passing CI or PR merge | `manage_thread_dependencies` (the **Continue After** UI) with `action: "create"`. Use `mode: "all"` for several prerequisites. |
+| A local or connected peer thread's turn, or local passing CI or PR merge | `manage_thread_dependencies` (the **Continue After** UI) with `action: "create"`. Prefer one `mode: "all"` barrier over a wave (or `wakeOn: "failure"` + one barrier) rather than N separate 1-condition waits. |
 | Work that finishes only when someone says so, before merging or before the operator acts, including a peer's thread or work outside PwrAgent | `manage_thread_dependencies` with a `marked_done` condition. |
 | An existing local watcher writes a result or exit marker in this workspace | `manage_thread_dependencies` with one `local_file` condition. Keep the watcher running and end the turn. |
 | A GitHub Actions run or GitLab pipeline with no PR, such as a tag-push release: its approval gate, a failed job, or its finish | `manage_thread_dependencies` with a `ci_run` condition. |
@@ -47,6 +47,32 @@ Auto-fix PR coordinates failure wake-ups with watches; avoid duplicate monitors.
 A success watch can still be needed when Auto-fix is active. Follow the status
 tool's description for `autoFixActive` monitoring ownership and repair-event
 semantics, and follow the returned `prAutomation.guidance` for this PR.
+
+## Coordinating waves of child threads
+
+When delegating a wave of N child threads or waiting on multiple PRs/runs,
+**do not register N separate 1-condition waits (`all of 1`)** unless each child
+truly requires an immediate independent decision the moment it finishes. Each
+separate wakeup after a 5-minute idle gap pays a full cold-cache context replay
+on the coordinator thread.
+
+Prefer one of these two patterns:
+
+1. **Single wave barrier (`mode: "all"`):** Register one wait listing every
+   child in `conditions` (up to 16) with `mode: "all"`. The coordinator sleeps
+   and wakes **once** when the whole wave finishes (or on the first failure if
+   `onFailure: "notify"`).
+2. **Failure early-warning + wave barrier:** If you need fast notification when
+   a single child fails while still waiting for the full wave on success, pair
+   `wakeOn: "failure"` waits per child (silent on success, immediate wake on
+   failure) with one `mode: "all"` barrier for the wave.
+
+When multiple independent agent waits do target the same thread, PwrAgent
+automatically coalesces ready waits that arrive together or within a bounded
+coalescing window into a single combined wake turn. You can tune that window
+with `coalesceWindowMs` (`0`–`300000` ms) on `create`, or pass
+`coalesceWindowMs: 0` when an urgent wait must wake immediately without waiting
+for sibling waits.
 
 ## Supervising a local investigation
 

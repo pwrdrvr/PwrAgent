@@ -49,6 +49,7 @@ export function buildInitialContinueAfterInputSchema(description: string): Recor
       steps: { type: "array", items: { type: "string" } },
       holdMerge: { type: "boolean" },
       wakeOn: { type: "string", enum: ["failure"] },
+      coalesceWindowMs: { type: "integer", minimum: 0, maximum: 300000 },
     },
   };
 }

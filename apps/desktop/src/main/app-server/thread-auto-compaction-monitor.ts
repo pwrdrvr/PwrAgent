@@ -194,6 +194,52 @@ export class ThreadAutoCompactionMonitor {
     await Promise.all([...this.threads.values()].map((entry) => entry.chain));
   }
 
+  /**
+   * Signals that this local thread registered a waiting agent dependency
+   * barrier. If an enabled auto-compaction rule covers the thread and its
+   * context fill is above the rule's pre-sleep threshold, PwrAgent compacts
+   * it while its prompt cache is still warm (right after the current turn
+   * completes, or immediately if already idle) rather than paying a cold
+   * full-context replay when the dependency fires later.
+   */
+  notePendingWait(target: { backend: AppServerBackendKind; threadId: string }): void {
+    const runningNow = this.host.activeTurnId(target) !== undefined;
+    const work = async (entry: ThreadEntry) => {
+      if (entry.state.phase !== "armed") return;
+      const running = this.host.activeTurnId(entry) !== undefined;
+      if (!entry.lastFill) {
+        if (!running) return;
+        await this.apply(entry, {
+          kind: "wait-registered",
+          context: await this.context(entry, { includeSupport: false }),
+        });
+        return;
+      }
+      const rules = this.resolveRules();
+      const model = entry.lastFill.model ?? entry.lastModel ?? await this.host.resolveThreadModel(entry);
+      if (model) entry.lastModel = model;
+      entry.threshold = resolveAutoCompactionThreshold({
+        rules,
+        backend: entry.backend,
+        model,
+        reportedContextWindow: entry.lastFill.reportedContextWindow,
+      });
+      const preSleepTriggerTokens = entry.threshold?.preSleepTriggerTokens;
+      if (preSleepTriggerTokens === undefined) return;
+      const includeSupport = !running
+        && !entry.startReadiness
+        && entry.state.lastFill !== undefined
+        && entry.state.lastFill >= preSleepTriggerTokens;
+      await this.apply(entry, {
+        kind: "wait-registered",
+        preSleepTriggerTokens,
+        context: await this.context(entry, { includeSupport }),
+      });
+    };
+    if (runningNow) this.enqueue(target.backend, target.threadId, work);
+    else this.enqueueKnown(target.backend, target.threadId, work);
+  }
+
   observe(event: AgentEvent): void {
     // Only the owner compacts. Events relayed from a peer belong to it.
     if (event.federationTarget?.scope === "remote") return;
@@ -242,6 +288,13 @@ export class ThreadAutoCompactionMonitor {
             : "cancelled";
         const work = async (entry: ThreadEntry) => {
           if (outcome === "completed") await this.refreshIdlePolicy(entry);
+          const preSleepReady = outcome === "completed"
+            && entry.state.phase === "armed"
+            && entry.state.preSleepPending === true
+            && !entry.startReadiness
+            && entry.state.lastFill !== undefined
+            && entry.state.preSleepTriggerTokens !== undefined
+            && entry.state.lastFill >= entry.state.preSleepTriggerTokens;
           await this.apply(entry, {
             kind: "turn-ended",
             ...(turnId ? { turnId } : {}),
@@ -249,7 +302,7 @@ export class ThreadAutoCompactionMonitor {
             now: this.now(),
             context: await this.context(entry, {
               ended: true,
-              includeSupport: entry.state.phase === "due",
+              includeSupport: entry.state.phase === "due" || preSleepReady,
             }),
           });
         };
@@ -452,6 +505,7 @@ export class ThreadAutoCompactionMonitor {
               triggerTokens: entry.threshold.triggerTokens,
               rearmTokens: entry.threshold.rearmTokens,
               duringTurn: entry.threshold.duringTurn,
+              preSleepTriggerTokens: entry.threshold.preSleepTriggerTokens,
             },
           }
         : {}),

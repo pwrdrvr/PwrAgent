@@ -1,9 +1,13 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
+  ANTIGRAVITY_GEMINI_CACHE_TTL_MS,
+  ANTIGRAVITY_GEMINI_IDLE_COMPACTION_MIN_TOKENS,
+  BUILTIN_AUTO_COMPACTION_RULES,
   CLAUDE_API_CACHE_TTL_MS,
   CLAUDE_IDLE_COMPACTION_LEAD_MS,
   CLAUDE_SUBSCRIPTION_CACHE_TTL_MS,
+  CODEX_GPT6_LONG_CONTEXT_CLIFF_TOKENS,
   DEFAULT_IDLE_COMPACTION_MIN_TOKENS,
   describeAutoCompactionModelPattern,
   effectiveAutoCompactionRules,
@@ -17,9 +21,10 @@ import {
 } from "../auto-compaction";
 
 describe("auto-compaction rules", () => {
-  it("gives Gemini 4 Neon on Antigravity a 512k budget that compacts at 409,600 tokens", () => {
+  it("gives Gemini 4 Neon on Antigravity a 512k budget, 409,600 trigger, 150k pre-sleep trigger, and 5m prompt-cache idle compaction", () => {
+    const rules = effectiveAutoCompactionRules(undefined);
     const threshold = resolveAutoCompactionThreshold({
-      rules: effectiveAutoCompactionRules(undefined),
+      rules,
       backend: "acp:antigravity",
       model: "gemini-4-neon-high",
       reportedContextWindow: 1_048_576,
@@ -29,8 +34,45 @@ describe("auto-compaction rules", () => {
       reportedContextWindow: 1_048_576,
       compactAtPercent: 80,
       triggerTokens: 409_600,
+      preSleepTriggerTokens: 150_000,
       duringTurn: "steer",
     });
+    expect(resolveIdleAutoCompactionPolicy({
+      rules,
+      backend: "acp:antigravity",
+      model: "gemini-4-neon-high",
+    })).toEqual({
+      cacheTtlMs: ANTIGRAVITY_GEMINI_CACHE_TTL_MS,
+      leadMs: CLAUDE_IDLE_COMPACTION_LEAD_MS,
+      minTokens: ANTIGRAVITY_GEMINI_IDLE_COMPACTION_MIN_TOKENS,
+    });
+  });
+
+  it("caps Codex GPT-6 models at the 272k long-context pricing cliff and compacts at 217,600 tokens", () => {
+    const rules = effectiveAutoCompactionRules(undefined);
+    for (const model of ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra", "gpt-6-sol", "gpt-6-luna"]) {
+      const threshold = resolveAutoCompactionThreshold({
+        rules,
+        backend: "codex",
+        model,
+        reportedContextWindow: 1_000_000,
+      });
+      expect(threshold).toMatchObject({
+        effectiveContextWindow: CODEX_GPT6_LONG_CONTEXT_CLIFF_TOKENS,
+        reportedContextWindow: 1_000_000,
+        compactAtPercent: 80,
+        triggerTokens: 217_600,
+        preSleepTriggerTokens: 150_000,
+      });
+      expect(threshold!.triggerTokens).toBeLessThan(CODEX_GPT6_LONG_CONTEXT_CLIFF_TOKENS);
+    }
+    // Non-GPT-6 Codex models (e.g. gpt-5) and GPT-6 on other providers are not covered by the Codex GPT-6 built-in.
+    expect(resolveAutoCompactionThreshold({
+      rules, backend: "codex", model: "gpt-5.4", reportedContextWindow: 1_000_000,
+    })).toBeUndefined();
+    expect(resolveAutoCompactionThreshold({
+      rules, backend: "acp:opencode", model: "gpt-6.2-sol", reportedContextWindow: 1_000_000,
+    })).toBeUndefined();
   });
 
   it("leaves models no rule names alone", () => {
@@ -55,8 +97,9 @@ describe("auto-compaction rules", () => {
 
   it("lets a saved rule with the default's key turn the default off", () => {
     const rules = effectiveAutoCompactionRules([{ provider: "acp:antigravity", model: "gemini-*", enabled: false }]);
-    expect(rules).toHaveLength(1);
-    expect(rules[0]).toMatchObject({ source: "settings", overridesBuiltin: true, enabled: false });
+    expect(rules).toHaveLength(BUILTIN_AUTO_COMPACTION_RULES.length);
+    const gemini = rules.find((rule) => rule.provider === "acp:antigravity" && rule.model === "gemini-*");
+    expect(gemini).toMatchObject({ source: "settings", overridesBuiltin: true, enabled: false });
     expect(resolveAutoCompactionThreshold({
       rules, backend: "acp:antigravity", model: "gemini-3-pro", reportedContextWindow: 1_000_000,
     })).toBeUndefined();
@@ -84,6 +127,8 @@ describe("auto-compaction rules", () => {
 
   it.each([
     ["gemini-*", "Gemini models"],
+    ["gpt-6*", "GPT-6 models"],
+    ["gpt-*", "GPT models"],
     ["claude-sonnet-5-5", "claude-sonnet-5-5"],
     ["*", "All models"],
   ])("names %s as %s", (pattern, label) => {
@@ -111,6 +156,7 @@ describe("auto-compaction rules", () => {
         if (!threshold) return;
         expect(threshold.effectiveContextWindow).toBeLessThanOrEqual(reportedContextWindow);
         expect(threshold.triggerTokens).toBeLessThanOrEqual(threshold.effectiveContextWindow);
+        expect(threshold.preSleepTriggerTokens).toBeLessThanOrEqual(threshold.triggerTokens);
         expect(threshold.rearmTokens).toBeLessThanOrEqual(threshold.triggerTokens);
       },
     ));
@@ -130,12 +176,14 @@ describe("auto-compaction rules", () => {
     ));
   });
 
-  it("never leaks built-in defaults onto providers other than Antigravity regardless of saved rules", () => {
+  it("never leaks built-in defaults onto providers they do not target regardless of saved rules", () => {
+    const builtinProviders = new Set(BUILTIN_AUTO_COMPACTION_RULES.map((rule) => rule.provider));
     fc.assert(fc.property(
       fc.array(ruleArb, { maxLength: 8 }),
-      fc.constantFrom("codex", "claude", "acp:gemini", "acp:opencode"),
-      fc.constantFrom("gemini-4-neon", "gemini-3-pro", "gpt-5", "claude-sonnet-5-5"),
+      fc.constantFrom("claude", "acp:gemini", "acp:opencode"),
+      fc.constantFrom("gemini-4-neon", "gemini-3-pro", "gpt-6.2-sol", "gpt-5", "claude-sonnet-5-5"),
       (saved, backend, model) => {
+        expect(builtinProviders.has(backend)).toBe(false);
         const matched = matchAutoCompactionRule(effectiveAutoCompactionRules(saved), { backend, model });
         if (!matched) return;
         expect(matched.source).not.toBe("builtin");

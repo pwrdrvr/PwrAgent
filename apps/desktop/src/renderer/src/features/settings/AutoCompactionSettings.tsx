@@ -257,6 +257,10 @@ function AutoCompactionRuleEditor(props: {
       ...(budget !== undefined && draft.values.budget.trim() ? { contextWindowTokens: budget } : {}),
       ...(percent !== undefined ? { compactAtPercent: percent } : {}),
       ...(props.canSteer && draft.values.duringTurn === "wait" ? { duringTurn: "wait" as const } : {}),
+      ...(props.rule.idleBeforeCacheExpiry !== undefined ? { idleBeforeCacheExpiry: props.rule.idleBeforeCacheExpiry } : {}),
+      ...(props.rule.idleCacheTtlMinutes !== undefined ? { idleCacheTtlMinutes: props.rule.idleCacheTtlMinutes } : {}),
+      ...(props.rule.idleLeadMinutes !== undefined ? { idleLeadMinutes: props.rule.idleLeadMinutes } : {}),
+      ...(props.rule.idleMinTokens !== undefined ? { idleMinTokens: props.rule.idleMinTokens } : {}),
     });
     if (ok) draft.discard();
     return ok;

@@ -1278,4 +1278,143 @@ describe("ACP registry cache fallback and shared /compact dispatch", () => {
       monitor.dispose();
     }
   });
+
+  it("compacts Codex gpt-6.2-sol proactively at 217,600 tokens before crossing the 272k long-context pricing cliff", async () => {
+    const world = fakeRegistry({
+      backend: "codex",
+      model: "gpt-6.2-sol",
+      canSteer: false,
+    });
+    const monitor = start(world);
+    onTestFinished(() => monitor.dispose());
+
+    world.turnStarted("turn-1");
+    world.emit({
+      method: "thread/tokenUsage/updated",
+      params: {
+        threadId: "thread-1",
+        model: "gpt-6.2-sol",
+        tokenUsage: {
+          last: { totalTokens: 220_000 },
+          modelContextWindow: 1_000_000,
+        },
+      },
+    } as AgentEvent["notification"]);
+    await monitor.idle();
+    // Codex waits until turn completion to compact.
+    expect(world.registry.startAutoCompaction).not.toHaveBeenCalled();
+    expect(monitor.stateFor("codex", "thread-1")?.phase).toBe("due");
+
+    world.turnCompleted("turn-1");
+    await monitor.idle();
+    expect(world.registry.startAutoCompaction).toHaveBeenCalledTimes(1);
+    expect(monitor.stateFor("codex", "thread-1")).toMatchObject({
+      phase: "compacting",
+      reason: "threshold",
+      dispatchedAtTokens: 220_000,
+    });
+  });
+
+  it("schedules Antigravity Gemini idle compaction at 3m before the 5m prompt-cache cliff when >= 150k tokens", async () => {
+    const MINUTE = 60_000;
+    let now = 5_000;
+    const scheduled = new Map<number, { fireAt: number; callback: () => void }>();
+    let nextTimerId = 1;
+    const world = fakeRegistry({
+      backend: "acp:antigravity",
+      model: "gemini-4-neon-high",
+      canSteer: true,
+      reportsFillOnNextTurn: true,
+    });
+    const monitor = createRegistryAutoCompactionMonitor({
+      registry: world.registry,
+      resolveSavedRules: () => [],
+      log: { info: vi.fn(), warn: vi.fn() },
+      now: () => now,
+      setTimer: (callback, ms) => {
+        const id = nextTimerId++;
+        scheduled.set(id, { fireAt: now + ms, callback });
+        return id;
+      },
+      clearTimer: (timer) => {
+        scheduled.delete(timer as number);
+      },
+    });
+    monitor.start();
+    onTestFinished(() => monitor.dispose());
+
+    // Below 150k -> no idle timer scheduled.
+    world.turnStarted("turn-small");
+    world.fill(100_000, NEON_WINDOW);
+    world.turnCompleted("turn-small");
+    await monitor.idle();
+    expect(scheduled.size).toBe(0);
+
+    // At 180k -> schedules warm compaction at +3m (2m before 5m Gemini TTL cliff).
+    world.turnStarted("turn-large");
+    world.fill(180_000, NEON_WINDOW);
+    world.turnCompleted("turn-large");
+    await monitor.idle();
+    expect(world.registry.startAutoCompaction).not.toHaveBeenCalled();
+    expect(scheduled.size).toBe(1);
+    const [[timerId, pending]] = [...scheduled.entries()];
+    expect(pending.fireAt).toBe(now + 3 * MINUTE);
+
+    now = pending.fireAt;
+    scheduled.delete(timerId);
+    pending.callback();
+    await monitor.idle();
+    expect(world.registry.startAutoCompaction).toHaveBeenCalledTimes(1);
+    expect(monitor.stateFor("acp:antigravity", "thread-1")).toMatchObject({
+      phase: "compacting",
+      reason: "idle-cache-expiry",
+      dispatchedAtTokens: 180_000,
+    });
+  });
+
+  it("compacts while warm on turn completion after notePendingWait when context is >= preSleepTriggerTokens", async () => {
+    const world = fakeRegistry({
+      backend: "acp:antigravity",
+      model: "gemini-4-neon-high",
+      canSteer: true,
+      reportsFillOnNextTurn: true,
+    });
+    const monitor = start(world);
+    onTestFinished(() => monitor.dispose());
+
+    // Register a wait while fill is 180k (above 150k pre-sleep trigger, below 409.6k threshold).
+    world.turnStarted("turn-coord");
+    world.fill(180_000, NEON_WINDOW);
+    await monitor.idle();
+    monitor.notePendingWait({ backend: "acp:antigravity", threadId: "thread-1" });
+    await monitor.idle();
+    // Never steers mid-turn.
+    expect(world.registry.steerTurn).not.toHaveBeenCalled();
+    expect(world.registry.startAutoCompaction).not.toHaveBeenCalled();
+
+    // Ending the turn compacts immediately while the prompt cache is hot.
+    world.turnCompleted("turn-coord");
+    await monitor.idle();
+    expect(world.registry.startAutoCompaction).toHaveBeenCalledTimes(1);
+    expect(monitor.stateFor("acp:antigravity", "thread-1")).toMatchObject({
+      phase: "compacting",
+      reason: "pre-sleep",
+      dispatchedAtTokens: 180_000,
+    });
+
+    // Compaction turn ends -> cleanly re-arms without verifying/no-shrink hold.
+    world.turnCompleted("turn-compact");
+    await monitor.idle();
+    expect(monitor.stateFor("acp:antigravity", "thread-1")?.phase).toBe("armed");
+
+    // Small context (80k < 150k) registering a wait does not trigger pre-sleep compaction.
+    world.turnStarted("turn-small");
+    world.fill(80_000, NEON_WINDOW);
+    await monitor.idle();
+    monitor.notePendingWait({ backend: "acp:antigravity", threadId: "thread-1" });
+    await monitor.idle();
+    world.turnCompleted("turn-small");
+    await monitor.idle();
+    expect(world.registry.startAutoCompaction).toHaveBeenCalledTimes(1);
+  });
 });

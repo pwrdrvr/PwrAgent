@@ -83,6 +83,16 @@ export const AUTO_COMPACTION_REARM_RATIO = 0.9;
 export const CLAUDE_SUBSCRIPTION_CACHE_TTL_MS = 60 * 60_000;
 /** Claude API billing prompt-cache TTL: 5 minutes. */
 export const CLAUDE_API_CACHE_TTL_MS = 5 * 60_000;
+/** Gemini on Antigravity prompt-cache TTL cliff: 5 minutes. */
+export const ANTIGRAVITY_GEMINI_CACHE_TTL_MS = 5 * 60_000;
+/** Minimum context tokens before Antigravity Gemini idle cache-expiry compaction triggers. */
+export const ANTIGRAVITY_GEMINI_IDLE_COMPACTION_MIN_TOKENS = 150_000;
+/** OpenAI GPT-6 long-context 2x pricing cliff: 272,000 input tokens. */
+export const CODEX_GPT6_LONG_CONTEXT_CLIFF_TOKENS = 272_000;
+/** Default minimum context tokens before pre-sleep compaction triggers when registering a wait. */
+export const DEFAULT_PRE_SLEEP_COMPACTION_MIN_TOKENS = 150_000;
+/** Maximum share of a rule's threshold trigger used for pre-sleep compaction. */
+export const PRE_SLEEP_COMPACTION_TRIGGER_RATIO = 0.7;
 /** Default lead time before prompt-cache expiry to compact while warm (2 minutes). */
 export const CLAUDE_IDLE_COMPACTION_LEAD_MINUTES = 2;
 export const CLAUDE_IDLE_COMPACTION_LEAD_MS = CLAUDE_IDLE_COMPACTION_LEAD_MINUTES * 60_000;
@@ -95,9 +105,13 @@ export const MAX_IDLE_COMPACTION_LEAD_MINUTES = 30;
 export const MIN_IDLE_COMPACTION_MIN_TOKENS = 1_000;
 
 /**
- * Gemini models on Antigravity: a 512k budget, compacting at 80% (409,600
- * tokens). Antigravity reports a 1,048,576-token window for Gemini 4 Neon and
- * has no setting for when it compacts; answers degrade well before that.
+ * Built-in auto-compaction defaults:
+ * - Gemini models on Antigravity: 512k budget, compacting at 80% (409,600
+ *   tokens), plus idle compaction before the 5-minute Gemini prompt-cache
+ *   TTL cliff (3m idle while warm, minimum 150k tokens).
+ * - GPT-6 models on Codex (`gpt-6*`): 272k budget, compacting at 80%
+ *   (217,600 tokens) so threads compact before crossing the 272,000-token
+ *   2x long-context pricing cliff or cold-resuming above it.
  */
 export const BUILTIN_AUTO_COMPACTION_RULES: readonly DesktopAutoCompactionRule[] = [
   {
@@ -105,6 +119,17 @@ export const BUILTIN_AUTO_COMPACTION_RULES: readonly DesktopAutoCompactionRule[]
     model: "gemini-*",
     enabled: true,
     contextWindowTokens: 512_000,
+    compactAtPercent: DEFAULT_AUTO_COMPACTION_PERCENT,
+    idleBeforeCacheExpiry: true,
+    idleCacheTtlMinutes: 5,
+    idleLeadMinutes: CLAUDE_IDLE_COMPACTION_LEAD_MINUTES,
+    idleMinTokens: ANTIGRAVITY_GEMINI_IDLE_COMPACTION_MIN_TOKENS,
+  },
+  {
+    provider: "codex",
+    model: "gpt-6*",
+    enabled: true,
+    contextWindowTokens: CODEX_GPT6_LONG_CONTEXT_CLIFF_TOKENS,
     compactAtPercent: DEFAULT_AUTO_COMPACTION_PERCENT,
   },
 ];
@@ -323,6 +348,8 @@ export type AutoCompactionThreshold = {
   compactAtPercent: number;
   /** Fill at or above this compacts. */
   triggerTokens: number;
+  /** Fill at or above this triggers pre-sleep compaction when going idle on a registered wait. */
+  preSleepTriggerTokens: number;
   /** A held thread re-arms below this fill. */
   rearmTokens: number;
   duringTurn: AutoCompactionDuringTurn;
@@ -347,12 +374,19 @@ export function resolveAutoCompactionThreshold(params: {
   const effectiveContextWindow = Math.min(budgetTokens ?? reported, reported);
   const compactAtPercent = rule.compactAtPercent ?? DEFAULT_AUTO_COMPACTION_PERCENT;
   const triggerTokens = Math.floor((effectiveContextWindow * compactAtPercent) / 100);
+  const preSleepTriggerTokens = rule.idleMinTokens !== undefined
+    ? Math.min(rule.idleMinTokens, triggerTokens)
+    : Math.min(
+        DEFAULT_PRE_SLEEP_COMPACTION_MIN_TOKENS,
+        Math.floor(triggerTokens * PRE_SLEEP_COMPACTION_TRIGGER_RATIO),
+      );
   return {
     effectiveContextWindow,
     reportedContextWindow: reported,
     ...(budgetTokens !== undefined ? { budgetTokens } : {}),
     compactAtPercent,
     triggerTokens,
+    preSleepTriggerTokens,
     rearmTokens: Math.floor(triggerTokens * AUTO_COMPACTION_REARM_RATIO),
     duringTurn: rule.duringTurn ?? "steer",
     rule,
@@ -446,10 +480,14 @@ export function resolveClaudePromptCacheTtlMs(tier: ClaudePromptCacheTier): numb
   return tier === "subscription" ? CLAUDE_SUBSCRIPTION_CACHE_TTL_MS : CLAUDE_API_CACHE_TTL_MS;
 }
 
+function isAntigravityGeminiModel(model: string | undefined): boolean {
+  return typeof model === "string" && /^gemini-/iu.test(model.trim());
+}
+
 /**
- * Resolves the opt-in prompt-cache-aware idle compaction policy for one
- * thread, or undefined when the matching rule does not enable it, the cache
- * TTL cannot be determined safely, or the lead window does not fit inside TTL.
+ * Resolves the prompt-cache-aware idle compaction policy for one thread, or
+ * undefined when the matching rule does not enable it, the cache TTL cannot
+ * be determined safely, or the lead window does not fit inside TTL.
  */
 export function resolveIdleAutoCompactionPolicy(params: {
   rules: readonly EffectiveAutoCompactionRule[];
@@ -463,7 +501,9 @@ export function resolveIdleAutoCompactionPolicy(params: {
     ? rule.idleCacheTtlMinutes * 60_000
     : params.backend === "claude" && params.promptCacheTier
       ? resolveClaudePromptCacheTtlMs(params.promptCacheTier)
-      : undefined;
+      : params.backend === "acp:antigravity" && isAntigravityGeminiModel(params.model)
+        ? ANTIGRAVITY_GEMINI_CACHE_TTL_MS
+        : undefined;
   if (cacheTtlMs === undefined || !Number.isFinite(cacheTtlMs) || cacheTtlMs <= 0) return undefined;
   const leadMs = (rule.idleLeadMinutes ?? CLAUDE_IDLE_COMPACTION_LEAD_MINUTES) * 60_000;
   if (!Number.isFinite(leadMs) || leadMs <= 0 || leadMs >= cacheTtlMs) return undefined;
@@ -471,11 +511,14 @@ export function resolveIdleAutoCompactionPolicy(params: {
   return { cacheTtlMs, leadMs, minTokens };
 }
 
-/** `gemini-*` reads "Gemini models"; an exact id reads as itself. */
+/** `gemini-*` reads "Gemini models"; `gpt-6*` reads "GPT-6 models"; an exact id reads as itself. */
 export function describeAutoCompactionModelPattern(model: string): string {
   if (model === AUTO_COMPACTION_ALL) return "All models";
   if (!model.endsWith("*")) return model;
   const family = model.slice(0, -1).replace(/[-_.\s]+$/u, "");
   if (!family) return "All models";
+  if (/^gpt(?:-|$)/iu.test(family)) {
+    return `${family.replace(/^gpt/iu, "GPT")} models`;
+  }
   return `${family.charAt(0).toUpperCase()}${family.slice(1)} models`;
 }
