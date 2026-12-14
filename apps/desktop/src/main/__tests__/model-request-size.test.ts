@@ -12,9 +12,12 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import { ANTIGRAVITY_ACP_STRATEGY } from "../acp/acp-local-strategies";
+import { usesManagedAcpConnectionGateway } from "../acp/acp-agent-capabilities";
 import { AcpRolloutStore } from "../acp/acp-rollout-store";
 import { AcpStdioJsonRpcTransport } from "../acp/acp-stdio-transport";
 import { MANAGED_ANTIGRAVITY_ENV } from "../acp/antigravity-runtime-retention";
+import { MANAGED_OPENCODE_ENV } from "../acp/opencode-managed-runtime";
+import { buildOpenCodeProviderConfig } from "../acp/opencode-provider-config";
 import type { BackendRegistryMcpConnectionService } from "../app-server/backend-registry-types";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
 import { resolveBundledClaudeExecutable } from "../claude/claude-bundled-executable";
@@ -120,7 +123,8 @@ const antigravity = "acp:antigravity";
 const antigravityFirstTitleByteCeiling = 2_000;
 const geminiCli = "acp:gemini";
 const kimiCode = "acp:kimi";
-type AdditionalAcp = typeof geminiCli | typeof kimiCode;
+const openCode = "acp:opencode";
+type AdditionalAcp = typeof geminiCli | typeof kimiCode | typeof openCode;
 // Keep the expected route explicit so a fallback to eager schemas cannot pass a gateway budget.
 const antigravityUsesGateway = true;
 const providers = ["codex", "claude", antigravity] as const;
@@ -358,7 +362,7 @@ function antigravityResponse(part: GeminiPart) {
   })}\n\n`;
 }
 
-type GatewayCall = { name: string; args: Record<string, unknown> };
+type GatewayCall = { name: string; args: Record<string, unknown>; reasoningContent?: string };
 type ModelReply = { text?: string; codex?: CodexToolCall; claude?: ClaudeToolCall; gemini?: GeminiPart; chat?: GatewayCall };
 
 function chatCompletionsResponse(index: number, model: string | undefined, text: string, call?: GatewayCall) {
@@ -369,7 +373,11 @@ function chatCompletionsResponse(index: number, model: string | undefined, text:
   } : undefined;
   const event = (delta: unknown, finish_reason: string | null) =>
     `data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta, finish_reason }] })}\n\n`;
-  return event({ role: "assistant", ...(tool ? { tool_calls: [tool] } : { content: text }) }, null)
+  const reasoningChunk = call?.reasoningContent
+    ? event({ role: "assistant", reasoning_content: call.reasoningContent }, null)
+    : "";
+  return reasoningChunk
+    + event({ role: "assistant", ...(tool ? { tool_calls: [tool] } : { content: text }) }, null)
     + event({}, tool ? "tool_calls" : "stop") + "data: [DONE]\n\n";
 }
 
@@ -380,6 +388,7 @@ async function startModelEndpoint(provider: BenchmarkCase) {
   let modelReply: ((body: RequestBody) => ModelReply | undefined) | undefined;
   let scriptError: unknown;
   const responsesApi = provider === "codex" || isCustomCodex(provider);
+  const chatCompletionsApi = provider === kimiCode || provider === openCode;
   const server = createServer(async (request, response) => {
     const route = request.url?.split("?")[0] ?? "";
     paths.push(route);
@@ -388,7 +397,7 @@ async function startModelEndpoint(provider: BenchmarkCase) {
         || (provider === kimi && route === kimiRoute + "/responses")
         || (provider === customDefault && route === customDefaultRoute + "/responses")
       : provider === "claude" ? route === "/v1/messages"
-        : provider === kimiCode ? route === "/v1/chat/completions"
+        : chatCompletionsApi ? route === "/v1/chat/completions"
           : /^\/v1beta\/models\/[^/]+:streamGenerateContent$/.test(route);
     if (request.method !== "POST" || !isModelRequest) {
       response.writeHead(404).end();
@@ -422,7 +431,7 @@ async function startModelEndpoint(provider: BenchmarkCase) {
       const replyText = scripted?.text ?? text;
       const reply = responsesApi ? codexResponse(requests.length, replyText, scripted?.codex)
         : provider === "claude" ? claudeResponse(requests.length, body.model, replyText, scripted?.claude)
-          : provider === kimiCode ? chatCompletionsResponse(requests.length, body.model, replyText, scripted?.chat)
+          : chatCompletionsApi ? chatCompletionsResponse(requests.length, body.model, replyText, scripted?.chat)
           : antigravityResponse(scripted?.gemini ?? { text: replyText });
       response.writeHead(200, { "Content-Type": "text/event-stream" });
       response.end(reply);
@@ -1044,6 +1053,7 @@ const reuseCeilings: Record<BenchmarkCase, { requests: readonly number[]; tools:
   [customDefault]: { requests: [40_000, 44_000, 45_000, 49_000, 51_000], tools: 29_000 },
   [geminiCli]: { requests: [63_000, 67_000, 68_000, 72_000, 73_000], tools: 40_000 },
   [kimiCode]: { requests: [93_000, 97_000, 98_000, 102_000, 103_000], tools: 88_000 },
+  [openCode]: { requests: [93_000, 97_000, 98_000, 102_000, 103_000], tools: 88_000 },
 };
 const secondInvocation = { tool: "fixture_reviews_lookup_78", searchId: searchId + "_b", callId: callId + "_b" };
 const reusedInvocation = { ...firstInvocation, callId: callId + "_reuse" };
@@ -1059,7 +1069,8 @@ async function exerciseToolReuse({
   measureTurn: (index: number, text: string) => Promise<Capture>;
 }): Promise<Capture[]> {
   const provider = isCustomCodex(scenario) ? "codex" : scenario;
-  const gatewayRoute = scenario === antigravity || scenario === geminiCli || scenario === kimiCode;
+  const gatewayRoute = scenario === antigravity || scenario === geminiCli || scenario === kimiCode || scenario === openCode;
+  const usesChatCompletions = scenario === kimiCode || scenario === openCode;
   const approvals: unknown[] = [];
   const geminiGenericApprovals: unknown[] = [];
   const stop = registry.onEvent(async ({ backend, notification }) => {
@@ -1077,11 +1088,22 @@ async function exerciseToolReuse({
     });
   });
   const identities = new Map<string, { connectionId: string; toolName: string; schemaRevision: string }>();
-  const gatewayPrefix = scenario === kimiCode ? "mcp__pwragent__" : "mcp_pwragent_";
-  const gatewaySearch = gatewayPrefix + "search_mcp_tools";
-  const gatewayCall = gatewayPrefix + "call_mcp_tool";
-  const sendGatewayCall = (name: string, args: Record<string, unknown>, toolSummary: string): ModelReply =>
-    scenario === kimiCode ? { chat: { name, args } }
+  const defaultGatewayPrefix = scenario === kimiCode ? "mcp__pwragent__" : scenario === openCode ? "pwragent_" : "mcp_pwragent_";
+  const resolveGatewayToolName = (body: RequestBody, tool: "search_mcp_tools" | "call_mcp_tool"): string => {
+    if (scenario !== openCode) return defaultGatewayPrefix + tool;
+    const match = JSON.stringify(body.tools ?? []).match(
+      new RegExp(`"name":"((?:mcp(?:__|_))?pwragent(?:__|_)${tool})"`, "u"),
+    );
+    return match?.[1] ?? (defaultGatewayPrefix + tool);
+  };
+  const openCodeReasoningSentinel = "Searching PwrAgent MCP gateway for the fixture tool.";
+  const sendGatewayCall = (
+    name: string,
+    args: Record<string, unknown>,
+    toolSummary: string,
+    reasoningContent?: string,
+  ): ModelReply =>
+    usesChatCompletions ? { chat: { name, args, ...(reasoningContent ? { reasoningContent } : {}) } }
       : { gemini: { functionCall: { name, args: scenario === antigravity ? { ...args, toolSummary } : args } } };
   const captures: Capture[] = [];
   try {
@@ -1104,13 +1126,26 @@ async function exerciseToolReuse({
         if (scenario === "claude") {
           return claudeMcpReply(body, phase, advertisedToolName(body, invocation.tool), invocation);
         }
-        const result = scenario === kimiCode
+        const result = usesChatCompletions
           ? array(body.messages).findLast((entry) => entry.role === "tool")?.content
           : (body.contents ?? []).flatMap(({ parts }) =>
             (parts ?? []).flatMap(({ functionResponse }) => functionResponse ?? [])).at(-1)?.response;
-        if (phase === 0) return sendGatewayCall(gatewaySearch, { query: invocation.tool, limit: 1 }, "Find the fixture lookup tool");
+        if (phase === 0) {
+          return sendGatewayCall(
+            resolveGatewayToolName(body, "search_mcp_tools"),
+            { query: invocation.tool, limit: 1 },
+            "Find the fixture lookup tool",
+            scenario === openCode ? openCodeReasoningSentinel : undefined,
+          );
+        }
         if (phase === 1) {
           if (!reuse) {
+            if (scenario === openCode) {
+              const preservedReasoning = array(body.messages).some(
+                (entry) => entry.role === "assistant" && entry.reasoning_content === openCodeReasoningSentinel,
+              );
+              expect(preservedReasoning, "OpenCode preserves reasoning_content across tool-call turns").toBe(true);
+            }
             const resultText = contentText(result);
             const candidates = [typeof result === "string" ? result : undefined,
               result && typeof result === "object" && "output" in result ? result.output : undefined, resultText];
@@ -1124,7 +1159,7 @@ async function exerciseToolReuse({
             const { connectionId, toolName, schemaRevision } = found;
             identities.set(invocation.tool, { connectionId, toolName, schemaRevision });
           }
-          return sendGatewayCall(gatewayCall, {
+          return sendGatewayCall(resolveGatewayToolName(body, "call_mcp_tool"), {
             ...identities.get(invocation.tool), arguments: approvedArguments,
           }, "Look up the fixture");
         }
@@ -1205,6 +1240,7 @@ async function captureModelRequests(
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", DISABLE_AUTOUPDATER: "1",
     GEMINI_API_KEY: "fixture-key", GOOGLE_GEMINI_BASE_URL: endpoint.origin,
     ...MANAGED_ANTIGRAVITY_ENV,
+    ...MANAGED_OPENCODE_ENV,
   };
   let registry: ReturnType<typeof createDesktopBackendRegistry> | undefined;
   let settings: DesktopSettingsService | undefined;
@@ -1274,7 +1310,32 @@ async function captureModelRequests(
         'capabilities = ["tool_use"]',
       ].join("\n"));
     }
-    if (comparison?.mode === "cli" && provider !== geminiCli && provider !== kimiCode) {
+    if (provider === openCode) {
+      const dir = path.join(home, "opencode-config");
+      await mkdir(dir, { recursive: true });
+      const built = buildOpenCodeProviderConfig({
+        providers: [
+          {
+            id: "fixture",
+            name: "Fixture OpenCode",
+            baseUrl: `${endpoint.origin}/v1`,
+            models: ["fixture-model"],
+            discoverModels: false,
+          },
+        ],
+        providerKeys: { fixture: "fixture-key" },
+      });
+      if (!built) throw new Error("Failed to build OpenCode fixture provider config.");
+      const configPath = path.join(dir, "opencode.json");
+      await writeFile(
+        configPath,
+        JSON.stringify({ ...built.config, model: "fixture/fixture-model" }, null, 2),
+        { mode: 0o600 },
+      );
+      env.OPENCODE_CONFIG = configPath;
+      Object.assign(env, built.env);
+    }
+    if (comparison?.mode === "cli" && provider !== geminiCli && provider !== kimiCode && provider !== openCode) {
       const cli = {
         codex: { executable: codexExecutable, args: ["exec", "--skip-git-repo-check", "--json", initialPrompt] },
         claude: { executable: claude, args: ["--print", "--output-format", "json", "--model", "sonnet", initialPrompt] },
@@ -1309,7 +1370,7 @@ async function captureModelRequests(
         },
       });
     }
-    if (provider === geminiCli || provider === kimiCode) {
+    if (provider === geminiCli || provider === kimiCode || provider === openCode) {
       if (!extraAcpExecutable) throw new Error(`Missing pinned executable for ${provider}`);
       const registryId = provider.slice(4);
       acpAgentStore.upsertInstalledAgent({
@@ -1567,14 +1628,14 @@ async function captureModelRequests(
       }
       return { metrics, requests };
     }
-    if (mcp && (scenario === antigravity || scenario === geminiCli || scenario === kimiCode)) {
+    if (mcp && (scenario === antigravity || scenario === geminiCli || scenario === kimiCode || scenario === openCode)) {
       const report = await registry.describeThreadMcpConnections({ backend: provider, threadId });
       expect(Boolean(report.managedConnectionsViaGateway)).toBe(scenario === antigravity ? antigravityUsesGateway : true);
       expect(report.connections.map(({ connectionId }) => connectionId)).toEqual(mcp.connectionIds);
       if (report.managedConnectionsViaGateway) expect(mcp.service.registerBridge).not.toHaveBeenCalled();
     }
     if (capabilities) {
-      if (scenario === geminiCli || scenario === kimiCode) throw new Error("Use the five-turn gateway scenario.");
+      if (scenario === geminiCli || scenario === kimiCode || scenario === openCode) throw new Error("Use the five-turn gateway scenario.");
       if (scenario === antigravity) {
         const captures = await exerciseAntigravityCapabilities({
           endpoint, registry, threadId, measureTurn,
@@ -1616,7 +1677,7 @@ async function captureModelRequests(
         const exercise = antigravityUsesGateway ? exerciseAntigravityGatewayTools : exerciseAntigravityNativeTools;
         return [await exercise(registry, threadId, endpoint, mcp, runTurn)];
       }
-      if (scenario === geminiCli || scenario === kimiCode) throw new Error("Use the five-turn gateway scenario.");
+      if (scenario === geminiCli || scenario === kimiCode || scenario === openCode) throw new Error("Use the five-turn gateway scenario.");
       return [await exerciseCodexAndClaudeTools(scenario, registry, threadId, endpoint, mcp, runTurn)];
     }
     if (legacyCodexCatalog === "refresh" && codexTurns) {
@@ -1791,7 +1852,7 @@ async function reportToolReuse(provider: BenchmarkCase, captures: Capture[]) {
       const fixture = declared.filter((tool) => /fixture_(inventory|reviews|support)_lookup_/u.test(name(tool)));
       const pwragent = declared.filter((tool) =>
         !fixture.includes(tool) && ((tool.type === "namespace" && tool.name === "pwragent")
-          || /^mcp(?:__|_)pwragent(?:__|_)/u.test(name(tool))));
+          || /^(?:mcp(?:__|_))?pwragent(?:__|_)/u.test(name(tool))));
       const native = declared.filter((tool) => !fixture.includes(tool) && !pwragent.includes(tool));
       const tools = toolDefinitionBytes(body);
       const discoveryBytes = tools - jsonBytes(body.tools ?? []);
@@ -1830,7 +1891,56 @@ async function reportToolReuse(provider: BenchmarkCase, captures: Capture[]) {
 const pinnedAdditionalAcp = [
   [geminiCli, process.env.PWRAGENT_MODEL_BENCH_GEMINI],
   [kimiCode, process.env.PWRAGENT_MODEL_BENCH_KIMI],
+  [openCode, process.env.PWRAGENT_MODEL_BENCH_OPENCODE],
 ] as const;
+
+describe("acp:opencode MCP gateway and Chat Completions accounting", () => {
+  it("routes acp:opencode through the managed MCP connection gateway", () => {
+    expect(usesManagedAcpConnectionGateway(openCode)).toBe(true);
+  });
+
+  it("charges Chat Completions gateway discovery outputs and preserves reasoning_content continuations", () => {
+    const installed = [
+      { type: "function", function: { name: "pwragent_search_mcp_tools", parameters: { type: "object" } } },
+      { type: "function", function: { name: "pwragent_call_mcp_tool", parameters: { type: "object" } } },
+    ];
+    const discoveryContent = JSON.stringify({
+      tools: [{ connectionId: "reviews", toolName: selectedTool, description: catalogMarker }],
+    });
+    const primaryBody: RequestBody = {
+      model: "fixture-model",
+      messages: [
+        { role: "system", content: instructions },
+        { role: "user", content: initialPrompt },
+      ],
+      tools: installed,
+    };
+    const continuationBody: RequestBody = {
+      model: "fixture-model",
+      messages: [
+        { role: "system", content: instructions },
+        { role: "user", content: initialPrompt },
+        {
+          role: "assistant",
+          reasoning_content: "Searching PwrAgent MCP gateway for the fixture tool.",
+          tool_calls: [{ id: "call_1", type: "function", function: { name: "pwragent_search_mcp_tools", arguments: "{}" } }],
+        },
+        { role: "tool", tool_call_id: "call_1", content: discoveryContent },
+      ],
+      tools: installed,
+    };
+    expect(toolDefinitionBytes(primaryBody)).toBe(jsonBytes(installed));
+    expect(toolDefinitionBytes(continuationBody) - jsonBytes(installed)).toBe(jsonBytes(discoveryContent));
+    const samples: Sample[] = [
+      { body: primaryBody, route: "/v1/chat/completions", bytes: jsonBytes(primaryBody) },
+      { body: continuationBody, route: "/v1/chat/completions", bytes: jsonBytes(continuationBody) },
+    ];
+    const metrics = turnMetrics(samples, initialPrompt, instructions);
+    expect(metrics.calls).toBe(2);
+    expect(metrics.bytes).toBe(samples[0]!.bytes + samples[1]!.bytes);
+    expect(metrics.toolBytes).toBe(toolDefinitionBytes(continuationBody));
+  });
+});
 for (const [provider, executable] of pinnedAdditionalAcp) {
   it.runIf(Boolean(executable))(`${provider} traces five turns from discovery through reuse`, async () => {
     const captures = await captureModelRequests(provider, codexExecutable ?? "codex", antigravityExecutable ?? "agy", {

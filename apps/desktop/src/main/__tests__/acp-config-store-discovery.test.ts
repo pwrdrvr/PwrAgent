@@ -51,7 +51,7 @@ describe("ACP config-store discovery", () => {
     expect(readDesktopSettingsConfigSafe).not.toHaveBeenCalled();
     expect(discoverLocalAcpAgentRecords).toHaveBeenCalledWith(
       expect.objectContaining({
-        enabledRegistryIds: ["kimi", "grok", "qwen", "antigravity"],
+        enabledRegistryIds: ["kimi", "grok", "qwen", "antigravity", "opencode"],
         useManagedGrok: true,
         preferences: {
           grok: { overridePath: "/opt/pwragent/grok" },

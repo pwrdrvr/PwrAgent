@@ -435,6 +435,10 @@ describe("desktop settings contracts", () => {
           cliPath: { value: "", source: "default" },
           enabled: true,
         },
+        opencode: {
+          cliPath: { value: "", source: "default" },
+          enabled: true,
+        },
         qwen: {
           cliPath: { value: "", source: "default" },
           enabled: true,

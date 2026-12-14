@@ -8,7 +8,12 @@ export type AcpAgentCapabilities = {
 
 /** These runtimes can put the selected MCP schemas directly in every prompt. */
 export function usesManagedAcpConnectionGateway(backend: string): boolean {
-  return backend === "acp:antigravity" || backend === "acp:gemini" || backend === "acp:kimi";
+  return (
+    backend === "acp:antigravity"
+    || backend === "acp:gemini"
+    || backend === "acp:kimi"
+    || backend === "acp:opencode"
+  );
 }
 
 const DEFAULT_ACP_AGENT_CAPABILITIES: AcpAgentCapabilities = {
@@ -44,6 +49,12 @@ const ACP_AGENT_CAPABILITY_CATALOG: Record<string, AcpAgentCapabilities> = {
     steerTurn: true,
   },
   qwen: {
+    conversationRewind: false,
+    liveWorkspaceHandoff: false,
+    managedReview: false,
+    steerTurn: false,
+  },
+  opencode: {
     conversationRewind: false,
     liveWorkspaceHandoff: false,
     managedReview: false,

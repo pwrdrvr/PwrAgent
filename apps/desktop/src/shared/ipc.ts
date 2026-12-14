@@ -235,6 +235,7 @@ export const BACKEND_LIST_CHANNEL = "backend:list";
 export const ACP_AGENTS_LIST_CHANNEL = "acp-agents:list";
 export const ANTIGRAVITY_SETUP_CHANNEL = "antigravity:setup";
 export const GROK_SETUP_CHANNEL = "grok:setup";
+export const OPENCODE_SETUP_CHANNEL = "opencode:setup";
 export const ACP_AGENT_UPDATE_ACKNOWLEDGE_CHANNEL =
   "acp-agents:acknowledge-update";
 export const PROVIDER_CATALOG_REFRESH_START_CHANNEL =

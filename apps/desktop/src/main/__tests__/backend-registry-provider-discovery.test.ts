@@ -2529,7 +2529,7 @@ describe("DesktopBackendRegistry", () => {
         localAcpDiscoveryMock.discoverLocalAcpAgentRecords,
       ).toHaveBeenCalledWith(
         expect.objectContaining({
-          enabledRegistryIds: ["kimi", "grok", "qwen", "antigravity"],
+          enabledRegistryIds: ["kimi", "grok", "qwen", "antigravity", "opencode"],
           preferences: {
             kimi: { overridePath: "/opt/pwragent/bin/kimi" },
           },

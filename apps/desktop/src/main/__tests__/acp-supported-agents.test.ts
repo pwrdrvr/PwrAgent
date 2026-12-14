@@ -19,10 +19,11 @@ const CONTRACT_ACP_AGENTS: Record<keyof DesktopSettingsSnapshot["acpAgents"], tr
   gemini: true,
   grok: true,
   kimi: true,
+  opencode: true,
   qwen: true,
 };
 
-const fallbackRoutes = ["gemini", "grok", "kimi", "qwen"] as const;
+const fallbackRoutes = ["gemini", "grok", "kimi", "opencode", "qwen"] as const;
 
 describe("supported ACP agents", () => {
   it("uses the same local agents for discovery and the settings contract", () => {

@@ -424,7 +424,7 @@ it("folds passing detail tables into details disclosures while keeping a compact
   const wireRequest = {
     bytes: 10_000, requestCeiling: 18_000, nativeBytes: 1_125, pwragentBytes: 0, toolBytes: 2_000, toolCeiling: 3_000,
   };
-  const wireProviders = ["codex", "claude", "acp:antigravity", "codex:kimi-k3", "acp:gemini", "acp:kimi", "acp:qwen", "acp:grok"];
+  const wireProviders = ["codex", "claude", "acp:antigravity", "codex:kimi-k3", "acp:gemini", "acp:kimi", "acp:opencode", "acp:qwen", "acp:grok"];
   const currentWire = wireProviders.map((provider) => ({ version: 1, provider, requests: Array(10).fill(wireRequest) }));
   const body = report.renderComment({
     current: { ...splitResult(100, 200), baseSha: mainSha },
@@ -521,11 +521,11 @@ it("keeps breaches, regressions, ceiling changes, and missing-case warnings visi
   expect(topLevel).toContain("❌ **Default** · Codex · First turn conversation bytes: 301 B > 300 B");
   expect(topLevel).toContain("❌ **240 MCP tools** · Claude · First turn conversation bytes: 350 B > 300 B");
   expect(topLevel).toContain("❌ Antigravity advertised full fixture schemas on the first turn.");
-  expect(topLevel).toContain("| Five-turn wire | ❌ | 3/8 routes · 3 routes exceeded ceiling |");
+  expect(topLevel).toContain("| Five-turn wire | ❌ | 3/9 routes · 3 routes exceeded ceiling |");
   expect(topLevel).toContain("- ❌ **Five-turn wire** · Codex: request body 19,000 B > 18,000 B");
   expect(topLevel).toContain("- ❌ **Five-turn wire** · Claude: peak tools 3,500 B > 3,000 B");
   expect(topLevel).toContain("- ❌ **Five-turn wire** · Qwen Code: request body 19,500 B > 18,000 B, peak tools 3,400 B > 3,000 B");
-  expect(topLevel).toContain("No five-turn measurement for Antigravity, Codex · Kimi K3, Gemini CLI, Kimi Code, Grok Build in this attempt.");
+  expect(topLevel).toContain("No five-turn measurement for Antigravity, Codex · Kimi K3, Gemini CLI, Kimi Code, OpenCode, Grok Build in this attempt.");
   // Rounded-value collision (60,010 vs 60,005 both round to 58.6 KiB) uses exact bytes.
   expect(topLevel).toContain("❌ **Federation hydration** · ACP initial · Decoded bytes: 60,010 B > 60,005 B");
   // Zero baseline delta must never show Infinity%.
@@ -552,8 +552,8 @@ it("keeps breaches, regressions, ceiling changes, and missing-case warnings visi
     runUrl,
   });
   const partialWireTop = stripDetails(partialWireBody);
-  expect(partialWireTop).toContain("| Five-turn wire | ⚠️ | 2/8 routes · within ceilings (partial coverage) |");
-  expect(partialWireTop).toContain("No five-turn measurement for Antigravity, Codex · Kimi K3, Gemini CLI, Kimi Code, Qwen Code, Grok Build in this attempt.");
+  expect(partialWireTop).toContain("| Five-turn wire | ⚠️ | 2/9 routes · within ceilings (partial coverage) |");
+  expect(partialWireTop).toContain("No five-turn measurement for Antigravity, Codex · Kimi K3, Gemini CLI, Kimi Code, OpenCode, Qwen Code, Grok Build in this attempt.");
   expect(partialWireTop).not.toContain("**Budget breaches**");
 });
 

@@ -13,6 +13,7 @@ import {
 import { ensureManagedCodexRuntime, retainManagedCodexCommand } from "../codex-managed-runtime";
 import { ensureOpenAiCodexRuntime, retainOpenAiCodexCommand } from "../codex-openai-runtime";
 import { resolveActiveManagedGrokCommand } from "../acp/grok-managed-runtime";
+import { resolveActiveManagedOpenCodeCommand } from "../acp/opencode-managed-runtime";
 import { SETTINGS_RUNTIME_CHANGED_EVENT_CHANNEL } from "../../shared/ipc";
 import {
   disposeDesktopConfigStore,
@@ -111,6 +112,7 @@ export function initializeDesktopSettingsService(): DesktopSettingsService {
           signal,
         }),
       resolveActiveManagedGrokCommand,
+      resolveActiveManagedOpenCodeCommand,
       readAntigravityBillingStatus: () =>
         getAntigravityBillingDetector().getStatus({ canRefresh: true }),
       readAppleSpeechStatus: () =>

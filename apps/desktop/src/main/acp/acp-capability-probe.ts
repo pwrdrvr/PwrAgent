@@ -8,6 +8,7 @@ import { acpDiscoveryActionRequiredMessage } from "./acp-discovery-error.js";
 import { acpAgentLaunchIdentity } from "./acp-launch-descriptor.js";
 import { getAntigravityBillingDetector } from "./antigravity-billing-singleton.js";
 import type { AcpInstalledAgentRecord } from "./acp-registry-types.js";
+import type { OpenCodeRuntimeConfig } from "./opencode-provider-config.js";
 import { discoverAcpRuntimeCapabilities, type AcpRuntimeDiscoveryResult } from "./acp-runtime-discovery.js";
 
 export type AcpRuntimeCapabilityProbeOptions = {
@@ -16,6 +17,7 @@ export type AcpRuntimeCapabilityProbeOptions = {
   onStage?: (stage: string) => void;
   baseEnv?: NodeJS.ProcessEnv;
   resolveBaseEnv?: () => Promise<NodeJS.ProcessEnv | undefined> | NodeJS.ProcessEnv | undefined;
+  resolveOpenCodeRuntimeConfig?: () => Promise<OpenCodeRuntimeConfig | undefined> | OpenCodeRuntimeConfig | undefined;
 };
 
 type RuntimeDiscoveryOptions = Parameters<typeof discoverAcpRuntimeCapabilities>[1];
@@ -118,6 +120,9 @@ export async function probeAcpRuntimeCapabilities(
       cwd,
       ...(options?.baseEnv ? { baseEnv: options.baseEnv } : {}),
       ...(options?.resolveBaseEnv ? { resolveBaseEnv: options.resolveBaseEnv } : {}),
+      ...(options?.resolveOpenCodeRuntimeConfig
+        ? { resolveOpenCodeRuntimeConfig: options.resolveOpenCodeRuntimeConfig }
+        : {}),
       ...(requestTimeoutMs !== undefined ? { requestTimeoutMs } : {}),
       ...(options?.signal ? { signal: options.signal } : {}),
       ...(options?.onStage ? { onStage: options.onStage } : {}),

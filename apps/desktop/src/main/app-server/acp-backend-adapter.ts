@@ -166,6 +166,7 @@ import {
   buildAcpChildProcessEnv,
   type AntigravityTokenMiserHookConfig,
 } from "../acp/acp-stdio-transport";
+import type { OpenCodeRuntimeConfig } from "../acp/opencode-provider-config";
 import {
   runAcpEphemeralPrompt,
   type AcpEphemeralPromptRequest,
@@ -440,6 +441,7 @@ export function createLocalAcpAgentDiscovery(params: {
       enabledRegistryIds,
       useManagedGrok: true,
       useManagedAntigravity: true,
+      useManagedOpenCode: true,
       antigravitySelectionConfigPath: getAppStateMode() === "bootstrap"
         ? resolveBootstrapProfilePath("config.toml")
         : resolveActiveProfilePath("config.toml"),
@@ -561,6 +563,8 @@ export type AcpBackendAdapterOptions = {
   createAcpTransport?: AcpTransportFactory;
   /** Resolve the base process environment (e.g. hydrated interactive login-shell env on macOS) for ACP transports and client terminals. */
   resolveBaseEnv?: () => Promise<NodeJS.ProcessEnv | undefined> | NodeJS.ProcessEnv | undefined;
+  /** Resolve secret-free OpenCode provider config + secret env vars at launch time. */
+  resolveOpenCodeRuntimeConfig?: () => Promise<OpenCodeRuntimeConfig | undefined> | OpenCodeRuntimeConfig | undefined;
   readAntigravityUsage?: typeof readAntigravityUsage;
   antigravityUsageRoot?: string;
   resolveAntigravityUsageAccountKey?: () => string | undefined;
@@ -1742,6 +1746,7 @@ export class AcpBackendAdapter {
   private localAcpAgentsPromise?: Promise<AcpInstalledAgentRecord[]>;
   private localAgentSnapshot: AcpInstalledAgentRecord[] = [];
   private readonly invalidatedProviderRegistryIds = new Set<string>();
+  private openCodeConfigGeneration = 0;
 
   constructor(private readonly options: AcpBackendAdapterOptions) {
     this.quotaHolds = new AcpQuotaHolds(({ backend, account, entered }) => {
@@ -1791,6 +1796,9 @@ export class AcpBackendAdapter {
                 ? await refreshAcpRuntimeCapabilities(agent, cwd, undefined, {
                     signal,
                     ...(this.resolveBaseEnv ? { resolveBaseEnv: this.resolveBaseEnv } : {}),
+                    ...(this.options.resolveOpenCodeRuntimeConfig
+                      ? { resolveOpenCodeRuntimeConfig: this.options.resolveOpenCodeRuntimeConfig }
+                      : {}),
                   })
                 : agent;
             }
@@ -2161,6 +2169,22 @@ export class AcpBackendAdapter {
       this.invalidatedProviderRegistryIds.add(registryId);
     }
     if (registryIds.includes("antigravity")) this.invalidateAntigravityQuota();
+  }
+
+  /**
+   * Mark staged OpenCode third-party provider / API key configuration stale so
+   * the next idle OpenCode client lookup replaces the pooled process with a
+   * freshly staged `opencode.json` and secret environment.
+   */
+  invalidateOpenCodeRuntimeConfig(): void {
+    this.openCodeConfigGeneration += 1;
+  }
+
+  private clientLaunchIdentity(agent: AcpInstalledAgentRecord): string {
+    const base = acpAgentLaunchIdentity(agent);
+    return agent.backendId === "acp:opencode"
+      ? `${base}#opencode-cfg:${this.openCodeConfigGeneration}`
+      : base;
   }
 
   async archiveCleanupBackendIds(): Promise<AcpBackendId[]> {
@@ -3255,7 +3279,7 @@ export class AcpBackendAdapter {
     }
     const agent = withAcpProcessAccess(await this.resolveInstalledAgent(backend), executionMode ?? session.executionMode);
     const configuredAgent = await this.configureAgentWithSessionEnvironment(agent, shellEnvironment);
-    const launchIdentity = acpAgentLaunchIdentity(configuredAgent);
+    const launchIdentity = this.clientLaunchIdentity(configuredAgent);
     const workspaceCwd = this.scopedWorkspaceCwd(configuredAgent, session, forceWorker);
     const previousEntry = previous?.entry;
     const environmentUnchanged = previous?.environmentKey === environmentKey;
@@ -3348,7 +3372,7 @@ export class AcpBackendAdapter {
   ): Promise<{ entry: AcpClientEntry; lease: AcpClientLease }> {
     if (this.closed) throw new Error("ACP backend adapter is closed");
     const backend = agent.backendId;
-    const launchIdentity = acpAgentLaunchIdentity(agent);
+    const launchIdentity = this.clientLaunchIdentity(agent);
     const poolKey = JSON.stringify([backend, launchIdentity, workspaceCwd]);
     let entry = this.environmentFronts.get(poolKey);
     while (entry && (entry.disposalStarted || entry.client.disconnected)) {
@@ -3768,7 +3792,7 @@ export class AcpBackendAdapter {
     if (this.closed) {
       throw new Error("ACP backend adapter is closed");
     }
-    const launchIdentity = acpAgentLaunchIdentity(agent);
+    const launchIdentity = this.clientLaunchIdentity(agent);
     let cached = this.acpClients.get(slot);
     if (cached?.client.disconnected) {
       // Keep the dead owner fenced until its process tree has been reaped.
@@ -4143,6 +4167,9 @@ export class AcpBackendAdapter {
         ?? new AcpStdioJsonRpcTransport({
           launchDescriptor: agent.launchDescriptor,
           ...(this.resolveBaseEnv ? { resolveBaseEnv: this.resolveBaseEnv } : {}),
+          ...(backend === "acp:opencode" && this.options.resolveOpenCodeRuntimeConfig
+            ? { resolveOpenCodeRuntimeConfig: this.options.resolveOpenCodeRuntimeConfig }
+            : {}),
           observer: createProtocolLogObserverFromEnv({ backend }),
         });
       if (this.closed) throw new Error("ACP backend adapter is closed");
@@ -5064,6 +5091,9 @@ export class AcpBackendAdapter {
         new AcpStdioJsonRpcTransport({
           launchDescriptor,
           ...(this.resolveBaseEnv ? { resolveBaseEnv: this.resolveBaseEnv } : {}),
+          ...(agent.backendId === "acp:opencode" && this.options.resolveOpenCodeRuntimeConfig
+            ? { resolveOpenCodeRuntimeConfig: this.options.resolveOpenCodeRuntimeConfig }
+            : {}),
           ...(antigravity && this.options.antigravityTokenMiserHook
             ? { antigravityTokenMiserHook: this.options.antigravityTokenMiserHook }
             : {}),

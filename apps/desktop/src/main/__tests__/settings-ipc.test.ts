@@ -1927,6 +1927,7 @@ describe("settings ipc", () => {
         "grok",
         "qwen",
         "antigravity",
+        "opencode",
       ]);
       for (const enabled of [true, false]) {
         await service.writeConfigPatchTargeted({ acpAgents: { grok: { enabled } } });
@@ -2108,7 +2109,7 @@ describe("settings ipc", () => {
       const response = await handlers.get(ACP_AGENTS_LIST_CHANNEL)!({}, { refresh: false }) as {
         entries: AcpAgentSettingsEntry[];
       };
-      expect(response.entries.map((entry) => entry.registryId).sort()).toEqual(["antigravity", "gemini", "grok", "kimi", "qwen"]);
+      expect(response.entries.map((entry) => entry.registryId).sort()).toEqual(["antigravity", "gemini", "grok", "kimi", "opencode", "qwen"]);
       expect(response.entries.find((entry) => entry.registryId === "antigravity")?.unavailableReason)
         .toMatch(/enable Antigravity CLI.*Check again in Setup/);
       expect(localAcpDiscoveryMock.discoverLocalAcpAgentRecords).not.toHaveBeenCalled();
@@ -2373,7 +2374,7 @@ describe("settings ipc", () => {
         localAcpDiscoveryMock.discoverLocalAcpAgentRecords,
       ).toHaveBeenCalledWith(
         expect.objectContaining({
-          enabledRegistryIds: ["gemini", "grok", "kimi", "qwen", "antigravity"],
+          enabledRegistryIds: ["gemini", "grok", "kimi", "opencode", "qwen", "antigravity"],
           useManagedGrok: true,
           preferences: {
             grok: { overridePath: "/opt/pwragent/bin/grok" },
@@ -2468,7 +2469,7 @@ describe("settings ipc", () => {
         localAcpDiscoveryMock.discoverLocalAcpAgentRecords,
       ).toHaveBeenCalledWith(
         expect.objectContaining({
-          enabledRegistryIds: ["grok", "kimi", "qwen", "antigravity"],
+          enabledRegistryIds: ["grok", "kimi", "opencode", "qwen", "antigravity"],
           preferences: {
             kimi: { overridePath: "/opt/pwragent/bin/kimi" },
           },
@@ -2862,7 +2863,7 @@ describe("settings ipc", () => {
         localAcpDiscoveryMock.discoverLocalAcpAgentRecords,
       ).toHaveBeenLastCalledWith(
         expect.objectContaining({
-          enabledRegistryIds: ["grok", "kimi", "qwen", "antigravity"],
+          enabledRegistryIds: ["grok", "kimi", "opencode", "qwen", "antigravity"],
         }),
       );
     } finally {
@@ -2985,6 +2986,7 @@ describe("settings ipc", () => {
         "gemini",
         "grok",
         "kimi",
+        "opencode",
         "qwen",
         "antigravity",
       ]);
