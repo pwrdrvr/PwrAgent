@@ -25,6 +25,7 @@ import {
   type ThreadInspectionSummary,
 } from "@pwragent/shared/contracts/thread-tools";
 import { type ThreadSearchFilters, type ThreadSearchResult } from "@pwragent/shared/contracts/thread-search";
+import { MAX_THREAD_REACTIONS } from "@pwragent/shared/thread-reactions";
 import { PwrAgentFederatedThreadInspectionError } from "../agent-tools/pwragent-thread-agent-tools";
 import {
   dedupeLinkedDirectoriesByNormalizedIdentity,
@@ -700,6 +701,9 @@ export function toThreadInspectionSearchSummary(
             worktreePaths: repo.worktreePaths.slice(0, 8),
           })),
         }
+      : {}),
+    ...(thread.reactions?.length
+      ? { reactions: thread.reactions.slice(0, MAX_THREAD_REACTIONS) }
       : {}),
     ...(thread.pullRequests?.length
       ? {

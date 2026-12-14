@@ -343,13 +343,24 @@ describe("manage_thread_reactions local execution, broadcast parity, and SQLite 
       events.filter((e) => e.notification.method === "thread/reactions/updated").map((e) => e.notification.params),
     ).toEqual([{ threadId: "caller-thread", reactions: ["👀", "❤️"] }]);
 
-    // 4. get_thread_status surfaces the thread's reactions.
+    // 4. get_thread_status and search_threads surface the thread's reactions.
     const status = await registryModules(registry).threadInspectionTools.handleThreadInspectionRequest({
       operation: "get_thread_status",
       context: { backend: "codex", threadId: "caller-thread" },
       args: {},
     });
     expect(status.ok && "thread" in status.data && status.data.thread.reactions).toEqual(["👀", "❤️"]);
+
+    const searched = await registryModules(registry).threadInspectionTools.handleThreadInspectionRequest({
+      operation: "search_threads",
+      context: { backend: "codex", threadId: "caller-thread" },
+      args: { query: "caller-thread", includeRemote: false },
+    });
+    expect(
+      searched.ok
+        && "threads" in searched.data
+        && searched.data.threads.find((thread) => thread.threadId === "caller-thread")?.reactions,
+    ).toEqual(["👀", "❤️"]);
 
     // 5. Idempotent add with variation-selector equivalent does not broadcast.
     events.length = 0;

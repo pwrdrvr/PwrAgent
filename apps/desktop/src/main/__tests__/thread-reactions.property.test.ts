@@ -243,17 +243,31 @@ async function replayLocalCommands(commands: readonly LocalCommand[]): Promise<v
       expect(persisted?.reactions ?? [], `step ${step}: sqlite agrees with model`).toEqual(model[cmd.target]);
     }
 
-    // Final cross-layer check: get_thread_status agrees with model for both threads.
+    // Final cross-layer check: get_thread_status and search_threads agree with model for both threads.
+    const searched = await handleInspection({
+      operation: "search_threads",
+      context,
+      args: { backend: "codex", query: "Thread", includeRemote: false, limit: 10 },
+    });
+    expect(searched.ok).toBe(true);
+    const searchedById = new Map(
+      searched.ok && "threads" in searched.data
+        ? searched.data.threads.map((thread) => [thread.threadId, thread.reactions ?? []])
+        : [],
+    );
+
     for (const target of ["caller", "sibling"] as const) {
+      const targetId = idFor(target);
       const status = await handleInspection({
         operation: "get_thread_status",
         context,
-        args: { backend: "codex", threadId: idFor(target), includeRemote: false },
+        args: { backend: "codex", threadId: targetId, includeRemote: false },
       });
       expect(status.ok).toBe(true);
       if (status.ok && "thread" in status.data) {
-        expect(status.data.thread.reactions ?? []).toEqual(model[target]);
+        expect(status.data.thread.reactions ?? [], `get_thread_status ${targetId}`).toEqual(model[target]);
       }
+      expect(searchedById.get(targetId), `search_threads ${targetId}`).toEqual(model[target]);
     }
   } finally {
     unsubscribe();
