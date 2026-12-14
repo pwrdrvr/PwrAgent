@@ -18,6 +18,8 @@ import {
   stageOpenCodeRuntimeConfig,
 } from "../acp/opencode-provider-config";
 import { AcpStdioJsonRpcTransport } from "../acp/acp-stdio-transport";
+import type { AcpInstalledAgentRecord } from "../acp/acp-registry-types";
+import { AcpBackendAdapter, type AcpRuntimeClient } from "../app-server/acp-backend-adapter";
 import { DesktopSettingsService } from "../settings/desktop-settings-service";
 import { MemoryDesktopSecretStore } from "../settings/desktop-secret-store";
 
@@ -374,5 +376,95 @@ describe("opencode-provider-config", () => {
     await settingsService.deleteApiKey({ id: created.key!.id });
     expect(openCodeNotifications).toBe(4);
     expect(codexKeyNotifications).toBe(0);
+  });
+
+  it("replaces idle pooled OpenCode ACP clients after invalidateOpenCodeRuntimeConfig without interrupting active turns", async () => {
+    let createdCount = 0;
+    const closedIds: number[] = [];
+    let firstClientActive = false;
+
+    const opencodeAgent: AcpInstalledAgentRecord = {
+      backendId: "acp:opencode",
+      registryId: "opencode",
+      name: "OpenCode",
+      version: "1.4.2",
+      installStatus: "installed",
+      authStatus: "not-required",
+      distributionKind: "local",
+      distributionSource: "/managed/opencode",
+      verificationStatus: "verified",
+      allowlistRuleId: "local-opencode-cli",
+      launchDescriptor: {
+        backendId: "acp:opencode",
+        registryId: "opencode",
+        distributionKind: "local",
+        command: "/managed/opencode",
+        args: ["acp"],
+        env: {},
+      },
+      installedAt: 1,
+      updatedAt: 1,
+    };
+
+    const adapter = new AcpBackendAdapter({
+      captureStores: [],
+      acpAgentStore: {
+        getInstalledAgent: (backendId) => (backendId === "acp:opencode" ? opencodeAgent : undefined),
+        listInstalledAgents: () => [opencodeAgent],
+        upsertInstalledAgent: () => undefined,
+      },
+      acpRolloutStore: null,
+      acpSessionStore: null,
+      discoverLocalAcpAgents: async () => [opencodeAgent],
+      createAcpClient: () => {
+        const id = ++createdCount;
+        let disconnected = false;
+        const client: Partial<AcpRuntimeClient> = {
+          get disconnected() {
+            return disconnected;
+          },
+          initialize: async () => undefined,
+          dispose: async () => {
+            disconnected = true;
+            closedIds.push(id);
+          },
+          hasActiveTurns: () => id === 1 && firstClientActive,
+          hasActiveOperations: () => false,
+          supportsSessionLoad: () => true,
+        };
+        return client as AcpRuntimeClient;
+      },
+      emit: async () => undefined,
+      handleServerRequest: async () => ({ decision: "accept" }),
+    });
+
+    try {
+      const client1 = await adapter.getClient("acp:opencode");
+      expect(createdCount).toBe(1);
+
+      // Without invalidation, the pooled client is reused.
+      expect(await adapter.getClient("acp:opencode")).toBe(client1);
+      expect(createdCount).toBe(1);
+
+      // Invalidate while a turn is active -> active client stays routed until idle.
+      firstClientActive = true;
+      adapter.invalidateOpenCodeRuntimeConfig();
+      expect(await adapter.getClient("acp:opencode")).toBe(client1);
+      expect(createdCount).toBe(1);
+      expect(closedIds).toEqual([]);
+
+      // Once idle, the next lookup disposes client 1 and spawns client 2 with fresh config.
+      firstClientActive = false;
+      const client2 = await adapter.getClient("acp:opencode");
+      expect(client2).not.toBe(client1);
+      expect(createdCount).toBe(2);
+      expect(closedIds).toEqual([1]);
+
+      // Subsequent lookup reuses client 2 until another invalidation.
+      expect(await adapter.getClient("acp:opencode")).toBe(client2);
+      expect(createdCount).toBe(2);
+    } finally {
+      await adapter.close();
+    }
   });
 });

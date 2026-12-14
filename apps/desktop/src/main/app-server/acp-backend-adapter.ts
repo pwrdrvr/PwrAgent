@@ -1746,6 +1746,7 @@ export class AcpBackendAdapter {
   private localAcpAgentsPromise?: Promise<AcpInstalledAgentRecord[]>;
   private localAgentSnapshot: AcpInstalledAgentRecord[] = [];
   private readonly invalidatedProviderRegistryIds = new Set<string>();
+  private openCodeConfigGeneration = 0;
 
   constructor(private readonly options: AcpBackendAdapterOptions) {
     this.quotaHolds = new AcpQuotaHolds(({ backend, account, entered }) => {
@@ -2168,6 +2169,22 @@ export class AcpBackendAdapter {
       this.invalidatedProviderRegistryIds.add(registryId);
     }
     if (registryIds.includes("antigravity")) this.invalidateAntigravityQuota();
+  }
+
+  /**
+   * Mark staged OpenCode third-party provider / API key configuration stale so
+   * the next idle OpenCode client lookup replaces the pooled process with a
+   * freshly staged `opencode.json` and secret environment.
+   */
+  invalidateOpenCodeRuntimeConfig(): void {
+    this.openCodeConfigGeneration += 1;
+  }
+
+  private clientLaunchIdentity(agent: AcpInstalledAgentRecord): string {
+    const base = acpAgentLaunchIdentity(agent);
+    return agent.backendId === "acp:opencode"
+      ? `${base}#opencode-cfg:${this.openCodeConfigGeneration}`
+      : base;
   }
 
   async archiveCleanupBackendIds(): Promise<AcpBackendId[]> {
@@ -3262,7 +3279,7 @@ export class AcpBackendAdapter {
     }
     const agent = withAcpProcessAccess(await this.resolveInstalledAgent(backend), executionMode ?? session.executionMode);
     const configuredAgent = await this.configureAgentWithSessionEnvironment(agent, shellEnvironment);
-    const launchIdentity = acpAgentLaunchIdentity(configuredAgent);
+    const launchIdentity = this.clientLaunchIdentity(configuredAgent);
     const workspaceCwd = this.scopedWorkspaceCwd(configuredAgent, session, forceWorker);
     const previousEntry = previous?.entry;
     const environmentUnchanged = previous?.environmentKey === environmentKey;
@@ -3355,7 +3372,7 @@ export class AcpBackendAdapter {
   ): Promise<{ entry: AcpClientEntry; lease: AcpClientLease }> {
     if (this.closed) throw new Error("ACP backend adapter is closed");
     const backend = agent.backendId;
-    const launchIdentity = acpAgentLaunchIdentity(agent);
+    const launchIdentity = this.clientLaunchIdentity(agent);
     const poolKey = JSON.stringify([backend, launchIdentity, workspaceCwd]);
     let entry = this.environmentFronts.get(poolKey);
     while (entry && (entry.disposalStarted || entry.client.disconnected)) {
@@ -3775,7 +3792,7 @@ export class AcpBackendAdapter {
     if (this.closed) {
       throw new Error("ACP backend adapter is closed");
     }
-    const launchIdentity = acpAgentLaunchIdentity(agent);
+    const launchIdentity = this.clientLaunchIdentity(agent);
     let cached = this.acpClients.get(slot);
     if (cached?.client.disconnected) {
       // Keep the dead owner fenced until its process tree has been reaped.

@@ -837,12 +837,12 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       ports.unsubscribers.push(settingsService.onCodexModelProviderKeysChanged(() => {
         ports.codexModelProviderKeysRead = undefined;
         ports.codexModelProviderCatalog?.invalidate();
+        ports.acpBackend.invalidateOpenCodeRuntimeConfig();
         void ports.invalidateProviderRuntimeSelections({
-          acp: true,
-          acpRegistryIds: ["opencode"],
+          acp: false,
           codex: true,
         }).catch((error) => {
-          backendRegistryLog.warn("Provider reconnect after a provider key change failed", {
+          backendRegistryLog.warn("Codex reconnect after a provider key change failed", {
             error: error instanceof Error ? error.message : String(error),
           });
         });
@@ -850,15 +850,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     }
     if (typeof settingsService?.onOpenCodeVaultConfigChanged === "function") {
       ports.unsubscribers.push(settingsService.onOpenCodeVaultConfigChanged(() => {
-        void ports.invalidateProviderRuntimeSelections({
-          acp: true,
-          acpRegistryIds: ["opencode"],
-          codex: false,
-        }).catch((error) => {
-          backendRegistryLog.warn("OpenCode reconnect after a vault API key change failed", {
-            error: error instanceof Error ? error.message : String(error),
-          });
-        });
+        ports.acpBackend.invalidateOpenCodeRuntimeConfig();
       }));
     }
     if (typeof settingsService?.onCodexModelProviderCatalogRefresh === "function") {
@@ -1734,11 +1726,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     },
   });
   const publishCodexProviderModels = (): void => {
-    void ports.invalidateProviderRuntimeSelections({
-      acp: true,
-      acpRegistryIds: ["opencode"],
-      codex: false,
-    }).catch(() => undefined);
+    ports.acpBackend.invalidateOpenCodeRuntimeConfig();
     void ports.applyCodexModelProviderConfigChange().catch((error: unknown) => {
       backendRegistryLog.warn("Codex model provider change not published", {
         error: error instanceof Error ? error.message : String(error),
