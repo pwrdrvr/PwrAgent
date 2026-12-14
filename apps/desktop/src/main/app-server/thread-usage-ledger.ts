@@ -2741,7 +2741,7 @@ export class ThreadUsageLedger {
   observeCodexCodeModeOutput(payload: TokenMiserCodeModeOutputPayload): void {
     if (!payload.thread_id || !payload.turn_id || !payload.call_id) return;
     const outputText = payload.content_items.map((item) => item.text).join("\n");
-    const unwrapped = normalizeCodeModePollingCommand(payload.script);
+    const unwrapped = normalizeCodeModePollingCommand(payload.script, outputText);
     const hasRunningEmptyOutput =
       isEmptyPollingOutput(outputText)
       && (/\bProcess running with session ID\s+\S+/i.test(outputText)
@@ -3035,13 +3035,25 @@ export class ThreadUsageLedger {
     const volatileRecent = isVolatileDeferredCheck
       ? this.readVolatileDeferredChecks(invocationWithStreamedOutput, now)
       : [];
+    const existingVolatile = volatileRecent.find(
+      (record) => record.invocationId === pollingRecord.invocationId,
+    );
+    const mergedPollingRecord: PollingToolInvocationRecord = existingVolatile
+      ? {
+          ...pollingRecord,
+          emptyPollOutput:
+            pollingRecord.emptyPollOutput ?? existingVolatile.emptyPollOutput,
+          yieldTimeMs:
+            pollingRecord.yieldTimeMs ?? existingVolatile.yieldTimeMs,
+        }
+      : pollingRecord;
     const shouldReadPersistedRecent =
       !isVolatileDeferredCheck || volatileRecent.length < 5;
     const rawPollingDetection =
       toolOutputAlertPolicy.repeatedQueuedChecksEnabled
       && typeof this.context.stores.toolAccounting.readRecentThreadToolInvocations === "function"
       ? detectNoisyPolling({
-          current: pollingRecord,
+          current: mergedPollingRecord,
           now,
           recent: [
             ...volatileRecent,
@@ -3089,7 +3101,7 @@ export class ThreadUsageLedger {
         }
       : undefined;
     if (isVolatileDeferredCheck) {
-      this.rememberVolatileDeferredCheck(pollingRecord, now);
+      this.rememberVolatileDeferredCheck(mergedPollingRecord, now);
     }
     const noisyReason = pollingDetection
       ? "repeat-polling-output"
@@ -3375,9 +3387,21 @@ export class ThreadUsageLedger {
     now: number,
   ): void {
     const key = [invocation.backend, invocation.threadId].join(":");
-    const recent = this.readVolatileDeferredChecks(invocation, now)
-      .filter((record) => record.invocationId !== invocation.invocationId);
-    const next = [...recent, invocation].slice(-64);
+    const recent = this.readVolatileDeferredChecks(invocation, now);
+    const existing = recent.find(
+      (record) => record.invocationId === invocation.invocationId,
+    );
+    const merged: PollingToolInvocationRecord = existing
+      ? {
+          ...invocation,
+          emptyPollOutput: invocation.emptyPollOutput ?? existing.emptyPollOutput,
+          yieldTimeMs: invocation.yieldTimeMs ?? existing.yieldTimeMs,
+        }
+      : invocation;
+    const filtered = recent.filter(
+      (record) => record.invocationId !== invocation.invocationId,
+    );
+    const next = [...filtered, merged].slice(-64);
     this.volatileDeferredCheckInvocations.delete(key);
     this.volatileDeferredCheckInvocations.set(key, next);
     if (this.volatileDeferredCheckInvocations.size > 128) {

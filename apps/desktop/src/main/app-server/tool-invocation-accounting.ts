@@ -40,6 +40,7 @@ const ACCOUNTED_TOOL_ITEM_TYPES = new Set([
 const SHORT_POLL_YIELD_THRESHOLD_MS = 5_000;
 const CODE_MODE_POLLING_SCRIPT_MAX_CHARS = 4_096;
 const MAX_INCIDENT_RETAINED_CASES = 64;
+const MAX_INCIDENT_TRACKED_CASES = 4_096;
 const terminalInteractionSequences = new WeakMap<object, number>();
 let nextTerminalInteractionSequence = 1;
 
@@ -88,6 +89,11 @@ export type ToolOutputIncidentAggregate = {
     outputChars: number;
     severity: ThreadToolInvocationAlert["severity"];
   }>;
+  /** Turn-scoped exact deduplication index (bounded separately from the 64-entry UI preview). */
+  trackedCases?: Map<string, {
+    outputChars: number;
+    severity: ThreadToolInvocationAlert["severity"];
+  }>;
 };
 
 export function mergeLargeToolOutputIncident(params: {
@@ -102,34 +108,53 @@ export function mergeLargeToolOutputIncident(params: {
   const previousCases = params.current?.cases ?? {};
   const previousCaseCount = params.current?.alert.invocationCount
     ?? Object.keys(previousCases).length;
-  const newInvocationIds = params.detection.invocationIds.filter(
-    (invocationId) => !previousCases[invocationId],
-  );
-  const escalated = params.detection.invocationIds.some((invocationId) =>
-    previousCases[invocationId]?.severity === "warning"
-    && incoming.severity === "critical"
-  );
+  const trackedCases =
+    params.current?.trackedCases ?? new Map(Object.entries(previousCases));
   const cases = { ...previousCases };
+  const seenInCall = new Set<string>();
+  let newCount = 0;
+  let escalated = false;
   let totalOutputChars = params.current?.alert.totalOutputChars ?? 0;
   let worstInvocationId = params.current?.alert.worstInvocationId;
   let worstOutputChars = params.current?.alert.worstOutputChars ?? -1;
   for (const invocationId of params.detection.invocationIds) {
+    if (seenInCall.has(invocationId)) continue;
+    seenInCall.add(invocationId);
     const incidentCase = params.detection.cases[invocationId];
     const nextChars = incidentCase?.outputChars ?? 0;
-    const existing = cases[invocationId];
-    if (existing) {
-      totalOutputChars += nextChars - existing.outputChars;
-    } else {
+    const existing = trackedCases.get(invocationId);
+    if (!existing) {
+      newCount += 1;
       totalOutputChars += nextChars;
+      const entry = { outputChars: nextChars, severity: incoming.severity };
+      trackedCases.set(invocationId, entry);
+      cases[invocationId] = entry;
+    } else {
+      if (existing.severity === "warning" && incoming.severity === "critical") {
+        escalated = true;
+      }
+      const nextSeverity =
+        existing.severity === "critical" || incoming.severity === "critical"
+          ? "critical" as const
+          : "warning" as const;
+      const charsChanged = nextChars !== existing.outputChars;
+      const severityChanged = nextSeverity !== existing.severity;
+      if (charsChanged) {
+        totalOutputChars += nextChars - existing.outputChars;
+      }
+      if (charsChanged || severityChanged) {
+        const entry = { outputChars: nextChars, severity: nextSeverity };
+        trackedCases.set(invocationId, entry);
+        cases[invocationId] = entry;
+      }
     }
-    cases[invocationId] = {
-      outputChars: nextChars,
-      severity: incoming.severity,
-    };
     if (worstInvocationId === undefined || nextChars > worstOutputChars) {
       worstInvocationId = invocationId;
       worstOutputChars = nextChars;
     }
+  }
+  while (trackedCases.size > MAX_INCIDENT_TRACKED_CASES) {
+    trackedCases.delete(trackedCases.keys().next().value!);
   }
   const caseKeys = Object.keys(cases);
   if (caseKeys.length > MAX_INCIDENT_RETAINED_CASES) {
@@ -144,7 +169,7 @@ export function mergeLargeToolOutputIncident(params: {
       ? "critical" as const
       : "warning" as const;
   const estimatedOutputTokens = Math.ceil(totalOutputChars / OUTPUT_TOKEN_CHAR_RATIO);
-  const caseCount = previousCaseCount + newInvocationIds.length;
+  const caseCount = previousCaseCount + newCount;
   const minimumWarningInvocationCount =
     params.minimumWarningInvocationCount ?? 1;
   const subject = incoming.kind === "noisy-polling"
@@ -175,14 +200,14 @@ export function mergeLargeToolOutputIncident(params: {
     worstOutputChars: effectiveWorstOutputChars,
   };
   return {
-    aggregate: { alert, cases },
+    aggregate: { alert, cases, trackedCases },
     shouldNotify:
       severity === "critical"
-        ? newInvocationIds.length > 0 || escalated
+        ? newCount > 0 || escalated
         : caseCount >= minimumWarningInvocationCount
           && (
             previousCaseCount < minimumWarningInvocationCount
-            || newInvocationIds.length > 0
+            || newCount > 0
           ),
   };
 }
@@ -573,18 +598,28 @@ export function normalizeToolInvocationCommand(params: {
   }
 
   if (toolName === "exec") {
-    const nestedPolling = normalizeCodeModePollingCommand(
-      readString(params.args, "input") ?? readString(params.args, "code"),
-    );
+    const script = readString(params.args, "input") ?? readString(params.args, "code");
+    const nestedPolling = normalizeCodeModePollingCommand(script, params.outputText);
     if (nestedPolling) {
       return nestedPolling;
     }
-    if (params.itemType === "functionCallOutput" && isEmptyPollingOutput(params.outputText)) {
+    if (
+      !script
+      && (params.itemType === "functionCallOutput" || params.itemType === "functionCall")
+      && isEmptyPollingOutput(params.outputText)
+    ) {
       const sessionId = extractSessionIdFromOutput(params.outputText);
       if (sessionId) {
         return {
           category: "polling",
           normalizedCommand: `poll session ${sessionId}`,
+        };
+      }
+      const cellId = extractCellIdFromOutput(params.outputText);
+      if (cellId) {
+        return {
+          category: "polling",
+          normalizedCommand: `wait cell ${cellId}`,
         };
       }
     }
@@ -623,6 +658,7 @@ export function normalizeToolInvocationCommand(params: {
  */
 export function normalizeCodeModePollingCommand(
   input: string | undefined,
+  outputText?: string,
 ): NormalizedToolCommand | undefined {
   if (!input || input.length > CODE_MODE_POLLING_SCRIPT_MAX_CHARS) return undefined;
   const nestedToolNames = [...input.matchAll(/tools\.([A-Za-z0-9_]+)\s*\(/g)]
@@ -635,11 +671,14 @@ export function normalizeCodeModePollingCommand(
       let sharedSessionId: string | undefined;
       for (const call of calls) {
         const body = call[1] ?? "";
+        // Reject object spreads and computed keys because they may carry non-empty stdin.
+        if (/(?:^|,)\s*(?:\.\.\.|\[)/.test(body)) return undefined;
         const chars = readJavascriptLiteralProperty(body, "chars");
         const hasChars = hasJavascriptProperty(body, "chars");
         if (hasChars && chars !== "") return undefined;
         const sessionId = readJavascriptLiteralProperty(body, "session_id")
-          ?? readJavascriptLiteralProperty(body, "sessionId");
+          ?? readJavascriptLiteralProperty(body, "sessionId")
+          ?? (calls.length === 1 ? extractSessionIdFromOutput(outputText) : undefined);
         if (!sessionId) return undefined;
         if (sharedSessionId !== undefined && sharedSessionId !== sessionId) return undefined;
         sharedSessionId = sessionId;
@@ -661,7 +700,8 @@ export function normalizeCodeModePollingCommand(
       for (const call of calls) {
         const body = call[1] ?? "";
         const cellId = readJavascriptLiteralProperty(body, "cell_id")
-          ?? readJavascriptLiteralProperty(body, "cellId");
+          ?? readJavascriptLiteralProperty(body, "cellId")
+          ?? (calls.length === 1 ? extractCellIdFromOutput(outputText) : undefined);
         if (!cellId) return undefined;
         if (sharedCellId !== undefined && sharedCellId !== cellId) return undefined;
         sharedCellId = cellId;
@@ -853,7 +893,9 @@ function readJavascriptLiteralProperty(
 
 function hasJavascriptProperty(objectBody: string, property: string): boolean {
   const escapedProperty = property.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`(?:^|[,\\s])(?:["'])?${escapedProperty}(?:["'])?\\s*:`).test(objectBody);
+  return new RegExp(
+    `(?:^|,)\\s*(?:(["'])${escapedProperty}\\1\\s*:|${escapedProperty}\\s*(?::|,|$))`,
+  ).test(objectBody);
 }
 
 function pollingTargetIdFromNormalizedCommand(
@@ -876,7 +918,11 @@ export function detectNoisyPolling(params: {
     || current.normalizedCommand?.startsWith("wait cell ") === true;
   const isShellDelay =
     current.category === "polling"
-    && current.normalizedCommand?.startsWith("sleep ") === true;
+    && (
+      current.toolName === "sleep"
+      || current.normalizedCommand === "sleep"
+      || current.normalizedCommand?.startsWith("sleep ") === true
+    );
   const isTurnScopedPolling = isDeferredWait || isShellDelay;
   if (
     (!isSessionPoll && !isTurnScopedPolling) ||

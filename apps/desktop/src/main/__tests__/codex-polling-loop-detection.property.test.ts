@@ -11,6 +11,7 @@ import {
 } from "../agent-tools/pwragent-capability-orientation";
 import { TOKEN_MISER_CODE_MODE_TOOL_DESCRIPTION_GUIDANCE } from "../app-server/codex-thread-config";
 import {
+  buildMonitorJobHeuristicPrompt,
   MonitorJobHeuristicDetector,
   MonitorJobSuggestionDetector,
   TIGHT_POLLING_SUGGESTION,
@@ -18,6 +19,7 @@ import {
   type MonitorJobSuggestionKind,
 } from "../app-server/monitor-job-suggestion";
 import {
+  detectLargeToolOutput,
   detectNoisyPolling,
   extractPollingYieldTimeMs,
   isEmptyPollingOutput,
@@ -602,5 +604,367 @@ describe("Codex empty and short-lived wait/write_stdin polling detection propert
     // Bounded retained IDs prevent O(n^2) case-map growth and IPC payload blowup.
     expect(aggregate?.alert.invocationIds?.length ?? 0).toBeLessThanOrEqual(64);
     expect(totalReturnedIds).toBeLessThanOrEqual(400 * 64);
+  });
+
+  it("detects repeated sleep tool items normalized as exact \"sleep\"", () => {
+    const records: ThreadToolInvocationRecord[] = [];
+    let detection: ReturnType<typeof detectNoisyPolling>;
+    for (let i = 0; i < 5; i += 1) {
+      const now = 1_800_000_000_000 + i * 20_000;
+      const invocation = toolInvocationFromNotification({
+        backend: "codex",
+        includeSmallTools: true,
+        now,
+        notification: {
+          method: "item/completed",
+          params: {
+            threadId: "thread-1",
+            turnId: "turn-1",
+            item: {
+              id: `sleep-${i}`,
+              type: "sleep",
+              status: "completed",
+            },
+          },
+        } as AppServerNotification,
+      });
+      expect(invocation?.normalizedCommand).toBe("sleep");
+      detection = detectNoisyPolling({
+        current: invocation!,
+        now,
+        recent: records,
+      });
+      records.push(invocation!);
+    }
+    expect(detection?.alert).toMatchObject({
+      invocationCount: 5,
+      kind: "noisy-polling",
+      toolName: "sleep",
+    });
+  });
+
+  it("deduplicates invocationId and enriches inputPreview in MonitorJobHeuristicDetector", () => {
+    const detector = new MonitorJobHeuristicDetector();
+    const baseRecord = (id: string, observedAt: number): ThreadToolInvocationRecord => ({
+      backend: "codex",
+      category: "unknown",
+      debugLines: 0,
+      errorLines: 0,
+      estimatedOutputTokens: 0,
+      infoLines: 0,
+      invocationId: `tool:codex:thread-1:turn-1:${id}`,
+      itemId: id,
+      noisy: false,
+      normalizedCommand: "exec",
+      observedAt,
+      outputChars: 48,
+      outputLines: 2,
+      outputTruncated: false,
+      status: "completed",
+      threadId: "thread-1",
+      toolName: "exec",
+      turnId: "turn-1",
+      updatedAt: observedAt,
+      warningLines: 0,
+    });
+    // Interleave bare and script-bearing events for the same call_ids in both orders.
+    expect(detector.observeInvocation({
+      invocation: baseRecord("call-1", 1_000_000),
+      inputPreview: "const out = await tools.write_stdin({ session_id: id, yield_time_ms: 1000 });",
+      emptyPollOutput: true,
+      yieldTimeMs: 1_000,
+    })).toBeUndefined();
+    expect(detector.observeInvocation({
+      invocation: baseRecord("call-1", 1_000_005),
+      emptyPollOutput: true,
+    })).toBeUndefined();
+
+    // Reverse order on call-2: bare arrives first, then script-bearing enriches it.
+    expect(detector.observeInvocation({
+      invocation: baseRecord("call-2", 1_001_000),
+      emptyPollOutput: true,
+    })).toBeUndefined();
+    expect(detector.observeInvocation({
+      invocation: baseRecord("call-2", 1_001_005),
+      inputPreview: "const out = await tools.write_stdin({ session_id: id, yield_time_ms: 1000 });",
+      emptyPollOutput: true,
+      yieldTimeMs: 1_000,
+    })).toBeUndefined();
+
+    // Call-3 bare arrives first, then script-bearing triggers tight-poll heuristic.
+    expect(detector.observeInvocation({
+      invocation: baseRecord("call-3", 1_002_000),
+      emptyPollOutput: true,
+    })).toBeUndefined();
+    const evidence = detector.observeInvocation({
+      invocation: baseRecord("call-3", 1_002_005),
+      inputPreview: "const out = await tools.write_stdin({ session_id: id, yield_time_ms: 1000 });",
+      emptyPollOutput: true,
+      yieldTimeMs: 1_000,
+    });
+    expect(evidence?.invocations).toHaveLength(3);
+    expect(evidence?.invocations.every((item) => Boolean(item.inputPreview))).toBe(true);
+
+    // Heuristic prompt must preserve emptyPollOutput and yieldTimeMs in serialized evidence.
+    const prompt = buildMonitorJobHeuristicPrompt(evidence!);
+    expect(prompt).toContain("\"emptyPollOutput\":true");
+    expect(prompt).toContain("\"yieldTimeMs\":1000");
+  });
+
+  it("does not double-count evicted IDs across shared noisy-polling or large-output turn alerts", () => {
+    let pollingAgg: ReturnType<typeof mergeLargeToolOutputIncident>["aggregate"] | undefined;
+    const sleepRecords: ThreadToolInvocationRecord[] = [];
+    const waitRecords: ThreadToolInvocationRecord[] = [];
+
+    const makeRecord = (
+      id: string,
+      toolName: "commandExecution" | "wait",
+      normalizedCommand: string,
+      observedAt: number,
+      outputChars: number,
+    ): ThreadToolInvocationRecord => ({
+      backend: "codex",
+      category: "polling",
+      debugLines: 0,
+      errorLines: 0,
+      estimatedOutputTokens: 0,
+      infoLines: 0,
+      invocationId: id,
+      itemId: id,
+      noisy: false,
+      normalizedCommand,
+      observedAt,
+      outputChars,
+      outputLines: 1,
+      outputTruncated: false,
+      status: "completed",
+      threadId: "thread-1",
+      toolName,
+      turnId: "turn-1",
+      updatedAt: observedAt,
+      warningLines: 0,
+    });
+
+    // 35 persisted sleep polls (spaced 20s apart, outputChars 10 each).
+    for (let i = 0; i < 35; i += 1) {
+      const rec = makeRecord(`sleep-${i}`, "commandExecution", "sleep 20", 1_800_000_000_000 + i * 20_000, 10);
+      const det = detectNoisyPolling({ current: rec, now: rec.observedAt, recent: sleepRecords });
+      sleepRecords.push(rec);
+      if (det) {
+        pollingAgg = mergeLargeToolOutputIncident({ current: pollingAgg, detection: det }).aggregate;
+      }
+    }
+    // 35 volatile wait polls (spaced 20s apart, outputChars 20 each), pushing total > 64.
+    for (let i = 0; i < 35; i += 1) {
+      const rec = makeRecord(`wait-${i}`, "wait", "wait cell 7", 1_800_000_000_500 + i * 20_000, 20);
+      const det = detectNoisyPolling({ current: rec, now: rec.observedAt, recent: waitRecords });
+      waitRecords.push(rec);
+      if (det) {
+        pollingAgg = mergeLargeToolOutputIncident({ current: pollingAgg, detection: det }).aggregate;
+      }
+    }
+    // 36th sleep poll: SQLite returns earlier sleep IDs that were evicted from the 64-entry UI map.
+    const sleep36 = makeRecord("sleep-35", "commandExecution", "sleep 20", 1_800_000_000_000 + 35 * 20_000, 10);
+    const det36 = detectNoisyPolling({ current: sleep36, now: sleep36.observedAt, recent: sleepRecords })!;
+    pollingAgg = mergeLargeToolOutputIncident({ current: pollingAgg, detection: det36 }).aggregate;
+    expect(pollingAgg.alert.invocationCount).toBe(71);
+    expect(pollingAgg.alert.totalOutputChars).toBe(36 * 10 + 35 * 20);
+    expect(pollingAgg.alert.invocationIds?.length ?? 0).toBeLessThanOrEqual(64);
+
+    // Large-output in_progress command evicted by 64 other commands, then completing.
+    const policy = {
+      outputCapHitsEnabled: true,
+      repeatedLargeOutputsEnabled: true,
+      repeatedLargeOutputMinimumCalls: 5,
+      repeatedLargeOutputMinimumPercent: 50,
+      repeatedQueuedChecksEnabled: true,
+    };
+    const buildLarge = (id: string, status: "in_progress" | "completed"): ThreadToolInvocationRecord => ({
+      ...makeRecord(id, "commandExecution", "pnpm test", 1_800_000_000_000, 20_000),
+      category: "build-test",
+      estimatedOutputTokens: 5_000,
+      status,
+    });
+    let largeAgg = mergeLargeToolOutputIncident({
+      detection: detectLargeToolOutput({ current: buildLarge("cmd-0", "in_progress"), policy, previousOutputChars: 0 })!,
+    }).aggregate;
+    for (let i = 1; i <= 64; i += 1) {
+      largeAgg = mergeLargeToolOutputIncident({
+        current: largeAgg,
+        detection: detectLargeToolOutput({ current: buildLarge(`cmd-${i}`, "completed"), policy, previousOutputChars: 0 })!,
+      }).aggregate;
+    }
+    const completed = mergeLargeToolOutputIncident({
+      current: largeAgg,
+      detection: detectLargeToolOutput({ current: buildLarge("cmd-0", "completed"), policy })!,
+    });
+    expect(completed.shouldNotify).toBe(false);
+    expect(completed.aggregate.alert.invocationCount).toBe(65);
+    expect(completed.aggregate.alert.totalOutputChars).toBe(65 * 20_000);
+  });
+
+  it("extracts cell and session IDs on empty exec fallbacks across functionCall/functionCallOutput and dynamic IDs", () => {
+    const bareCell = toolInvocationFromNotification({
+      backend: "codex",
+      includeSmallTools: true,
+      now: 1_800_000_000_000,
+      notification: {
+        method: "item/completed",
+        params: {
+          threadId: "thread-1",
+          turnId: "turn-1",
+          item: {
+            id: "exec-cell-1",
+            type: "functionCallOutput",
+            name: "exec",
+            status: "completed",
+            output: "Script running with cell ID 99\nOutput:\n(empty)",
+          },
+        },
+      } as AppServerNotification,
+    });
+    expect(bareCell).toMatchObject({ category: "polling", normalizedCommand: "wait cell 99" });
+
+    const syntheticSession = toolInvocationFromNotification({
+      backend: "codex",
+      includeSmallTools: true,
+      now: 1_800_000_000_000,
+      notification: {
+        method: "item/completed",
+        params: {
+          threadId: "thread-1",
+          turnId: "turn-1",
+          item: {
+            id: "exec-session-1",
+            type: "functionCall",
+            name: "exec",
+            status: "completed",
+            functionCallOutput: "Process running with session ID 77\nOutput:\n(empty)",
+          },
+        },
+      } as AppServerNotification,
+    });
+    expect(syntheticSession).toMatchObject({ category: "polling", normalizedCommand: "poll session 77" });
+
+    const dynamicCell = toolInvocationFromNotification({
+      backend: "codex",
+      includeSmallTools: true,
+      now: 1_800_000_000_000,
+      notification: {
+        method: "item/completed",
+        params: {
+          threadId: "thread-1",
+          turnId: "turn-1",
+          item: {
+            id: "exec-dynamic-1",
+            type: "functionCall",
+            name: "exec",
+            status: "completed",
+            arguments: { input: "await tools.wait({ cell_id: activeCell, yield_time_ms: 1000 });" },
+            functionCallOutput: "Script running with cell ID 99\nOutput:\n(empty)",
+          },
+        },
+      } as AppServerNotification,
+    });
+    expect(dynamicCell).toMatchObject({ category: "polling", normalizedCommand: "wait cell 99" });
+
+    // Initial exec_command spawn returning a running banner must NOT be classified as a poll.
+    const initialSpawn = toolInvocationFromNotification({
+      backend: "codex",
+      includeSmallTools: true,
+      now: 1_800_000_000_000,
+      notification: {
+        method: "item/completed",
+        params: {
+          threadId: "thread-1",
+          turnId: "turn-1",
+          item: {
+            id: "exec-spawn-1",
+            type: "functionCall",
+            name: "exec",
+            status: "completed",
+            arguments: { input: "await tools.exec_command({ cmd: 'pnpm test', yield_time_ms: 1000 });" },
+            functionCallOutput: "Process running with session ID 77\nOutput:\n(empty)",
+          },
+        },
+      } as AppServerNotification,
+    });
+    expect(initialSpawn?.category).toBe("unknown");
+  });
+
+  it("enriches MonitorJobSuggestionDetector streaks when observeCodexCodeModeOutput supplies yieldTimeMs after bare functionCallOutput", () => {
+    const detector = new MonitorJobSuggestionDetector();
+    // Call 1: bare functionCallOutput arrives first (no yieldTimeMs), then enriched arrives with 1000ms.
+    expect(detector.observeWithReason({
+      backend: "codex",
+      threadId: "thread-1",
+      turnId: "turn-1",
+      invocationId: "tool:codex:thread-1:turn-1:call-1",
+      toolName: "exec",
+      category: "polling",
+      normalizedCommand: "poll session 27324",
+      observedAt: 1_000_000,
+      outputChars: 42,
+      emptyPollOutput: true,
+    })).toBeUndefined();
+    expect(detector.observeWithReason({
+      backend: "codex",
+      threadId: "thread-1",
+      turnId: "turn-1",
+      invocationId: "tool:codex:thread-1:turn-1:call-1",
+      toolName: "exec",
+      category: "polling",
+      normalizedCommand: "poll session 27324",
+      observedAt: 1_000_005,
+      outputChars: 42,
+      emptyPollOutput: true,
+      yieldTimeMs: 1_000,
+    })).toBeUndefined();
+
+    // Call 2: bare arrives first, then enriched with 1000ms triggers the 2-call tiny-yield rule.
+    expect(detector.observeWithReason({
+      backend: "codex",
+      threadId: "thread-1",
+      turnId: "turn-1",
+      invocationId: "tool:codex:thread-1:turn-1:call-2",
+      toolName: "exec",
+      category: "polling",
+      normalizedCommand: "poll session 27324",
+      observedAt: 1_001_000,
+      outputChars: 42,
+      emptyPollOutput: true,
+    })).toBeUndefined();
+    expect(detector.observeWithReason({
+      backend: "codex",
+      threadId: "thread-1",
+      turnId: "turn-1",
+      invocationId: "tool:codex:thread-1:turn-1:call-2",
+      toolName: "exec",
+      category: "polling",
+      normalizedCommand: "poll session 27324",
+      observedAt: 1_001_005,
+      outputChars: 42,
+      emptyPollOutput: true,
+      yieldTimeMs: 1_000,
+    })).toBe("tight-poll");
+  });
+
+  it("rejects JS shorthand chars properties and object spreads in tools.write_stdin scripts", () => {
+    expect(normalizeCodeModePollingCommand(
+      "const chars = \"y\\n\"; await tools.write_stdin({ session_id: 27324, chars });",
+    )).toBeUndefined();
+    expect(normalizeCodeModePollingCommand(
+      "const chars = \"y\\n\"; await tools.write_stdin({ chars, session_id: 27324 });",
+    )).toBeUndefined();
+    expect(normalizeCodeModePollingCommand(
+      "await tools.write_stdin({ session_id: 27324, ...opts });",
+    )).toBeUndefined();
+    expect(normalizeCodeModePollingCommand(
+      "await tools.write_stdin({ session_id: 27324, [key]: \"y\\n\" });",
+    )).toBeUndefined();
+    // Legitimate read-only forms still classify as polling.
+    expect(normalizeCodeModePollingCommand(
+      "await tools.write_stdin({ session_id: 27324, chars: \"\", yield_time_ms: 1000 });",
+    )).toEqual({ category: "polling", normalizedCommand: "poll session 27324" });
   });
 });

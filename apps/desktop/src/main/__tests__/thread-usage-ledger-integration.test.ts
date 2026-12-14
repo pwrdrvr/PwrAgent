@@ -1036,6 +1036,82 @@ describe("DesktopBackendRegistry", () => {
     }
   });
 
+  it("preserves tiny-yield steering when bare functionCallOutput races ahead of observeCodexCodeModeOutput", async () => {
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["turn/start", "turn/steer"] },
+    });
+    const overlayStore = createOverlayStoreMock({ executionMode: "full-access" });
+    const claim = vi.fn(() => true);
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      overlayStore: { ...overlayStore, claimMonitorJobSuggestion: claim },
+      resolveToolOutputAlertPolicy: () => ({
+        outputCapHitsEnabled: false,
+        repeatedLargeOutputsEnabled: false,
+        repeatedLargeOutputMinimumCalls: 5,
+        repeatedLargeOutputMinimumPercent: 50,
+        repeatedQueuedChecksEnabled: true,
+        monitorJobSuggestionsEnabled: true,
+      }),
+    });
+    const now = vi.spyOn(Date, "now");
+    try {
+      const turn = await registry.startTurn({
+        backend: "codex",
+        threadId: "thread-1",
+        input: [{ type: "text", text: "Poll build session" }],
+      });
+      const steer = vi.spyOn(registry, "steerTurn");
+      const ledger = registryModules(registry).threadUsageLedger;
+      for (let index = 0; index < 2; index += 1) {
+        const callId = `race-call-${index}`;
+        now.mockReturnValue(1_000_000 + index * 1_100);
+        // Bare functionCallOutput (without script args / yield_time_ms) arrives first.
+        await ledger.recordToolInvocationAccounting({
+          backend: "codex",
+          notification: {
+            method: "item/completed",
+            params: {
+              threadId: "thread-1",
+              turnId: turn.turnId,
+              item: {
+                id: callId,
+                type: "functionCallOutput",
+                name: "exec",
+                status: "completed",
+                output: "Process running with session ID 27324\nOutput:\n",
+              },
+            },
+          },
+        } as unknown as AgentEvent);
+        // Enriched Code Mode reducer payload arrives milliseconds later with yield_time_ms: 1000.
+        now.mockReturnValue(1_000_005 + index * 1_100);
+        ledger.observeCodexCodeModeOutput({
+          version: 1,
+          thread_id: "thread-1",
+          turn_id: turn.turnId,
+          call_id: callId,
+          cell_id: `race-cell-${index}`,
+          script: "await tools.write_stdin({ session_id: 27324, chars: \"\", yield_time_ms: 1000 });",
+          script_status: "Script completed",
+          max_output_tokens: 10_000,
+          model_visible_overhead_characters: 0,
+          content_items: [
+            { type: "input_text", text: "Process running with session ID 27324\nOutput:\n" },
+          ],
+        });
+      }
+      await vi.waitFor(() => expect(steer).toHaveBeenCalledTimes(1));
+      expect(steer.mock.calls[0]?.[0]?.input?.[0]).toEqual({
+        type: "text",
+        text: expect.stringContaining("yield_time_ms (60000-300000 ms)"),
+      });
+    } finally {
+      now.mockRestore();
+      await registry.close();
+    }
+  });
+
   it("keeps SQLite reads O(1) and IPC broadcasts O(log n) across 200 rapid empty wait polls", async () => {
     const codexClient = new MockBackendClient({
       initializeResult: { methods: ["turn/start", "turn/steer"] },

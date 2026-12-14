@@ -75,7 +75,9 @@ export type MonitorJobHeuristicEvidence = {
 
 type MonitorJobHeuristicState = {
   turnId: string;
+  seen: Set<string>;
   invocations: Array<MonitorJobHeuristicEvidence["invocations"][number] & {
+    invocationId: string;
     signature: string;
   }>;
   assistantMessages: MonitorJobHeuristicEvidence["assistantMessages"];
@@ -146,7 +148,10 @@ export function isCiWaitCommand(command: string): boolean {
 type EmptyPollStreak = {
   count: number;
   tinyYieldCount: number;
+  tinyYieldCountBeforeLast: number;
   lastObservedAt: number;
+  lastInvocationId: string;
+  lastHadYieldTimeMs: boolean;
 };
 
 /** Observe protocol boundaries only. No timers, model calls, or per-poll writes. */
@@ -181,9 +186,41 @@ export class MonitorJobSuggestionDetector {
       };
       this.turns.set(threadKey, state);
     }
-    if (state.suggested || state.seen.has(record.invocationId)) return undefined;
+    if (state.suggested) return undefined;
     const ciWait = isCiWaitCommand(record.normalizedCommand ?? "");
     const signal = pollingSignal(record);
+    if (state.seen.has(record.invocationId)) {
+      // Allow a later Code Mode observation for the same invocationId to
+      // enrich a streak that was first observed via a bare functionCallOutput
+      // without yield_time_ms.
+      if (
+        signal
+        && record.yieldTimeMs !== undefined
+        && isWaitOrWriteStdinPoll(record)
+      ) {
+        const key = `${record.turnId}:${signal}`;
+        const streak = state.emptyStreaks.get(key);
+        if (
+          streak
+          && streak.lastInvocationId === record.invocationId
+          && !streak.lastHadYieldTimeMs
+        ) {
+          if (record.yieldTimeMs > TIGHT_POLL_SHORT_YIELD_MS) {
+            state.emptyStreaks.delete(key);
+            return undefined;
+          }
+          streak.lastHadYieldTimeMs = true;
+          if (record.yieldTimeMs <= TIGHT_POLL_TINY_YIELD_MS) {
+            streak.tinyYieldCount = streak.tinyYieldCountBeforeLast + 1;
+            if (streak.tinyYieldCount >= TIGHT_POLL_MIN_TINY_YIELD_CONSECUTIVE) {
+              state.suggested = true;
+              return "tight-poll";
+            }
+          }
+        }
+      }
+      return undefined;
+    }
     if (!signal && !ciWait) {
       // Productive non-polling work breaks a consecutive empty-poll streak.
       // Do not clear on a bare empty unknown `exec` item, because a Code Mode
@@ -226,12 +263,18 @@ export class MonitorJobSuggestionDetector {
           ? {
               count: previous.count + 1,
               tinyYieldCount: isTinyYield ? previous.tinyYieldCount + 1 : 0,
+              tinyYieldCountBeforeLast: previous.tinyYieldCount,
               lastObservedAt: record.observedAt,
+              lastInvocationId: record.invocationId,
+              lastHadYieldTimeMs: yieldTimeMs !== undefined,
             }
           : {
               count: 1,
               tinyYieldCount: isTinyYield ? 1 : 0,
+              tinyYieldCountBeforeLast: 0,
               lastObservedAt: record.observedAt,
+              lastInvocationId: record.invocationId,
+              lastHadYieldTimeMs: yieldTimeMs !== undefined,
             };
         state.emptyStreaks.set(key, next);
         if (state.emptyStreaks.size > 32) {
@@ -310,18 +353,45 @@ export class MonitorJobHeuristicDetector {
       invocation.toolName,
       invocation.normalizedCommand ?? "unknown",
     ].join(":");
-    state.invocations.push({
-      signature,
-      observedAt: invocation.observedAt,
-      toolName: invocation.toolName,
-      category: invocation.category,
-      normalizedCommand: invocation.normalizedCommand,
-      ...(params.inputPreview ? { inputPreview: params.inputPreview } : {}),
-      outputChars: invocation.outputChars,
-      ...(params.emptyPollOutput !== undefined ? { emptyPollOutput: params.emptyPollOutput } : {}),
-      ...(params.yieldTimeMs !== undefined ? { yieldTimeMs: params.yieldTimeMs } : {}),
-      status: invocation.status,
-    });
+    const existing = state.invocations.find(
+      (item) => item.invocationId === invocation.invocationId,
+    );
+    if (existing) {
+      let enriched = false;
+      if (!existing.inputPreview && params.inputPreview) {
+        existing.inputPreview = params.inputPreview;
+        enriched = true;
+      }
+      if (existing.emptyPollOutput === undefined && params.emptyPollOutput !== undefined) {
+        existing.emptyPollOutput = params.emptyPollOutput;
+        enriched = true;
+      }
+      if (existing.yieldTimeMs === undefined && params.yieldTimeMs !== undefined) {
+        existing.yieldTimeMs = params.yieldTimeMs;
+        enriched = true;
+      }
+      if (!enriched) return undefined;
+    } else if (state.seen.has(invocation.invocationId)) {
+      return undefined;
+    } else {
+      state.seen.add(invocation.invocationId);
+      if (state.seen.size > 100) {
+        state.seen.delete(state.seen.values().next().value!);
+      }
+      state.invocations.push({
+        invocationId: invocation.invocationId,
+        signature,
+        observedAt: invocation.observedAt,
+        toolName: invocation.toolName,
+        category: invocation.category,
+        normalizedCommand: invocation.normalizedCommand,
+        ...(params.inputPreview ? { inputPreview: params.inputPreview } : {}),
+        outputChars: invocation.outputChars,
+        ...(params.emptyPollOutput !== undefined ? { emptyPollOutput: params.emptyPollOutput } : {}),
+        ...(params.yieldTimeMs !== undefined ? { yieldTimeMs: params.yieldTimeMs } : {}),
+        status: invocation.status,
+      });
+    }
     state.invocations = state.invocations
       .filter((item) => invocation.observedAt - item.observedAt <= HEURISTIC_LOOKBACK_MS)
       .slice(-HEURISTIC_MAX_INVOCATIONS);
@@ -361,7 +431,9 @@ export class MonitorJobHeuristicDetector {
       threadId: invocation.threadId,
       turnId: invocation.turnId,
       signature,
-      invocations: state.invocations.map(({ signature: _, ...item }) => item),
+      invocations: state.invocations.map(
+        ({ invocationId: _invocationId, signature: _signature, ...item }) => item,
+      ),
       assistantMessages: state.assistantMessages.filter(
         (message) => message.observedAt >= firstObservedAt,
       ),
@@ -374,6 +446,7 @@ export class MonitorJobHeuristicDetector {
     if (existing?.turnId === turnId) return existing;
     const state = {
       turnId,
+      seen: new Set<string>(),
       invocations: [],
       assistantMessages: [],
       reviewStarted: false,
@@ -395,6 +468,12 @@ export function buildMonitorJobHeuristicPrompt(
     command: invocation.normalizedCommand,
     inputPreview: invocation.inputPreview,
     outputChars: invocation.outputChars,
+    ...(invocation.emptyPollOutput !== undefined
+      ? { emptyPollOutput: invocation.emptyPollOutput }
+      : {}),
+    ...(invocation.yieldTimeMs !== undefined
+      ? { yieldTimeMs: invocation.yieldTimeMs }
+      : {}),
     status: invocation.status,
   }));
   const messages = evidence.assistantMessages.map((message) => ({
