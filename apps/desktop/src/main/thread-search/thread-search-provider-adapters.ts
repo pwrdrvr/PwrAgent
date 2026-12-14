@@ -74,15 +74,17 @@ export class ProviderTranscriptThreadSearchAdapter {
       return { results: [], unavailableScopes: [], candidateCount: 0, readsByBackend: {} };
     }
 
-    const matched: Array<{ result: ThreadSearchResult; topTierMessage: boolean }> = [];
+    const matched: ThreadSearchResult[] = [];
     const unavailableScopes: ThreadSearchUnavailableScope[] = [];
     const candidates = (typeof request.candidates === "function" ? request.candidates() : request.candidates)
       .slice(0, MAX_TRANSCRIPT_CANDIDATES);
+    const suffixBestBounds = buildSuffixBestBounds(candidates);
     const readsByBackend: ThreadContentSearchResponse["readsByBackend"] = {};
 
-    for (const candidate of candidates) {
+    for (let index = 0; index < candidates.length; index += 1) {
+      const candidate = candidates[index]!;
       request.signal?.throwIfAborted();
-      if (canStopScanningCandidates(matched, request.limit, candidate.score)) {
+      if (canStopScanningCandidates(matched, request.limit, suffixBestBounds[index]!)) {
         break;
       }
       try {
@@ -122,17 +124,14 @@ export class ProviderTranscriptThreadSearchAdapter {
           ? [...candidate.snippets, contentSnippet]
           : [contentSnippet, ...candidate.snippets];
         matched.push({
-          topTierMessage: match.surface === "message" && match.exactPhrase,
-          result: {
-            ...candidate,
-            score: combinedScore,
-            confidence: higherConfidence(
-              hasExactMetadata ? candidate.confidence : "low",
-              contentConfidence,
-            ),
-            matchReasons,
-            snippets,
-          },
+          ...candidate,
+          score: combinedScore,
+          confidence: higherConfidence(
+            hasExactMetadata ? candidate.confidence : "low",
+            contentConfidence,
+          ),
+          matchReasons,
+          snippets,
         });
       } catch (error) {
         request.signal?.throwIfAborted();
@@ -149,7 +148,6 @@ export class ProviderTranscriptThreadSearchAdapter {
     }
 
     const results = matched
-      .map((entry) => entry.result)
       .sort(compareSearchResults)
       .slice(0, request.limit);
 
@@ -157,19 +155,42 @@ export class ProviderTranscriptThreadSearchAdapter {
   }
 }
 
+type OptimisticSearchBound = Pick<
+  ThreadSearchResult,
+  "score" | "updatedAt" | "createdAt" | "identityKey"
+>;
+
+function buildSuffixBestBounds(
+  candidates: readonly ThreadSearchResult[],
+): OptimisticSearchBound[] {
+  const bounds = new Array<OptimisticSearchBound>(candidates.length);
+  let best: OptimisticSearchBound | undefined;
+  for (let index = candidates.length - 1; index >= 0; index -= 1) {
+    const candidate = candidates[index]!;
+    const optimistic: OptimisticSearchBound = {
+      score: combineMetadataAndContentScore(candidate.score, TOP_TIER_MESSAGE_SCORE),
+      updatedAt: candidate.updatedAt,
+      createdAt: candidate.createdAt,
+      identityKey: candidate.identityKey,
+    };
+    if (!best || compareSearchResults(optimistic, best) < 0) {
+      best = optimistic;
+    }
+    bounds[index] = best;
+  }
+  return bounds;
+}
+
 function canStopScanningCandidates(
-  matched: readonly { result: ThreadSearchResult; topTierMessage: boolean }[],
+  matched: readonly ThreadSearchResult[],
   limit: number,
-  nextCandidateMetadataScore: number,
+  bestRemaining: OptimisticSearchBound,
 ): boolean {
+  if (limit <= 0) return true;
   if (matched.length < limit) return false;
-  const nextUpperBound = combineMetadataAndContentScore(
-    nextCandidateMetadataScore,
-    TOP_TIER_MESSAGE_SCORE,
-  );
   let unbeatable = 0;
   for (const entry of matched) {
-    if (entry.topTierMessage && entry.result.score >= nextUpperBound) {
+    if (compareSearchResults(entry, bestRemaining) < 0) {
       unbeatable += 1;
       if (unbeatable >= limit) return true;
     }
@@ -204,7 +225,10 @@ function resultTimestamp(result: Pick<ThreadSearchResult, "updatedAt" | "created
   return result.updatedAt ?? result.createdAt ?? 0;
 }
 
-function compareSearchResults(left: ThreadSearchResult, right: ThreadSearchResult): number {
+function compareSearchResults(
+  left: OptimisticSearchBound,
+  right: OptimisticSearchBound,
+): number {
   return (
     right.score - left.score
     || resultTimestamp(right) - resultTimestamp(left)
@@ -357,12 +381,10 @@ function parseTranscriptAlternatives(query: string): TranscriptAlternative[] {
     const rawTerms = threadSearchTextTerms(alternative);
     const seen = new Set<string>();
     const terms: TranscriptTerm[] = [];
-    const phraseParts: string[] = [];
 
     for (const rawTerm of rawTerms) {
       if (rawTerm.quoted) {
         if (!rawTerm.text) continue;
-        phraseParts.push(rawTerm.text);
         const key = `quoted:${rawTerm.text}`;
         if (!seen.has(key) && terms.length < remaining) {
           seen.add(key);
@@ -376,7 +398,6 @@ function parseTranscriptAlternatives(query: string): TranscriptAlternative[] {
         const bare = isHash ? token.slice(1) : token;
         if (!/[\p{L}\p{N}]/u.test(bare)) continue;
         if (bare.length <= 1 && !/^[0-9]$/.test(bare)) continue;
-        phraseParts.push(token);
         const term: TranscriptTerm = isHash
           ? { kind: "hash", literal: token, bare, isNumeric: /^\d+$/.test(bare) }
           : /^\d+$/.test(bare)
@@ -391,8 +412,12 @@ function parseTranscriptAlternatives(query: string): TranscriptAlternative[] {
     }
 
     if (!terms.length) continue;
+    // Derive the exact literal phrase from the original raw terms so dropped
+    // single-letter words or punctuation (e.g. `fix a bug`, `foo & bar`) keep
+    // exact query matches ahead of shorter variants like `fix bug`.
+    const phrase = rawTerms.map((term) => term.text).join(" ").trim() || undefined;
     alternatives.push({
-      phrase: phraseParts.length > 0 ? phraseParts.join(" ") : undefined,
+      phrase,
       terms,
     });
     remaining -= terms.length;
@@ -658,7 +683,13 @@ function scoreTextForAlternative(
   const lists = terms.map((term) => collectTermHits(normalized, term, surface));
   if (lists.some((list) => list.length === 0)) return undefined;
 
-  const k = lists.length;
+  // Every `allExact` window strictly outscores every non-exact window (`> 26`
+  // vs `<= 20`). When every term has at least one exact hit, scan only the
+  // exact hits so an earlier non-exact hit cannot hide a later exact hit.
+  const exactLists = lists.map((list) => list.filter((hit) => hit.exact));
+  const scanLists = exactLists.every((list) => list.length > 0) ? exactLists : lists;
+
+  const k = scanLists.length;
   const ptrs = new Array<number>(k).fill(0);
   let bestFidelity = -1;
   let bestSpan = Number.POSITIVE_INFINITY;
@@ -675,7 +706,7 @@ function scoreTextForAlternative(
     let prevPos = -1;
 
     for (let t = 0; t < k; t += 1) {
-      const hit = lists[t]![ptrs[t]!]!;
+      const hit = scanLists[t]![ptrs[t]!]!;
       if (hit.pos < minPos) {
         minPos = hit.pos;
         minTerm = t;
@@ -699,7 +730,7 @@ function scoreTextForAlternative(
     }
 
     ptrs[minTerm]! += 1;
-    if (ptrs[minTerm]! >= lists[minTerm]!.length) break;
+    if (ptrs[minTerm]! >= scanLists[minTerm]!.length) break;
   }
 
   return {

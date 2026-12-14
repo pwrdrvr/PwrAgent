@@ -337,7 +337,7 @@ export class ThreadSearchStore implements ThreadSearchStorage {
     const ranked = this.db
       .prepare(
         `SELECT d.*,
-                bm25(thread_search_fts, 0.0, 10.0, 4.0, 3.0, 2.0, 1.0, 3.0, 1.0, 1.5, 1.0, 8.0) AS rank_value,
+                bm25(thread_search_fts, 0.0, 10.0, 4.0, 3.0, 2.0, 1.0, 3.0, 1.0, 1.5, 1.0, 20.0) AS rank_value,
                 snippet(thread_search_fts, -1, '', '', '...', 16) AS snippet_text
            FROM thread_search_fts
            CROSS JOIN thread_search_documents d ON d.identity_key = thread_search_fts.identity_key
@@ -368,14 +368,22 @@ export class ThreadSearchStore implements ThreadSearchStorage {
     };
     // A second process can update the index between passes. One deferred
     // read transaction keeps MATCH and its exclusions on the same snapshot.
+    // Overfetch a bounded window before JS tier re-ranking so SQL LIMIT does
+    // not evict higher-tier exact matches (e.g. exact titles, thread IDs, or
+    // literal `#889` over bare `889`).
+    const exactFetchLimit = Math.max(
+      request.limit,
+      Math.min(Math.max(request.limit * 8, 200), 500),
+    );
     return this.db.transaction(() => {
-      const exact = runMatch(ftsQuery, request.limit);
+      const exact = runMatch(ftsQuery, exactFetchLimit);
       const results = exact
         .map((row) => toResult(row))
         .sort((left, right) =>
           right.score - left.score
           || (right.updatedAt ?? right.createdAt ?? 0) - (left.updatedAt ?? left.createdAt ?? 0),
-        );
+        )
+        .slice(0, request.limit);
       if (results.length >= request.limit) return results;
 
       const correctedQuery = exact.length === 0 ? buildTypoThreadSearchFtsQuery(request.query) : undefined;
@@ -404,7 +412,7 @@ export class ThreadSearchStore implements ThreadSearchStorage {
     query?: string,
     exactMatch?: ExactMetadataMatch,
   ): ThreadSearchResult {
-    const threadIdMatch = queryMatchesIdentifier(query, row.thread_id);
+    const threadIdMatch = score > 0 && queryMatchesIdentifier(query, row.thread_id);
     const confidence: ThreadSearchResult["confidence"] =
       threadIdMatch || exactMatch?.confidence === "high"
         ? "high"
@@ -583,11 +591,28 @@ function classifyExactMetadataMatch(
   return best;
 }
 
+const EMBEDDED_UUID_PATTERN = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+const MIN_IDENTIFIER_PREFIX_LENGTH = 8;
+
 function queryMatchesIdentifier(query: string | undefined, identifier: string): boolean {
-  const needle = query?.trim().toLowerCase();
-  return needle !== undefined && needle.length > 0
-    ? identifier.toLowerCase().includes(needle)
-    : false;
+  const raw = query?.trim();
+  if (!raw || /\s/.test(raw)) return false;
+  const needle = raw.replace(/^"+|"+$/g, "").toLowerCase();
+  if (!needle) return false;
+  const id = identifier.toLowerCase();
+  const embeddedUuids = [...id.matchAll(EMBEDDED_UUID_PATTERN)].map((match) => match[0]);
+  if (id === needle || embeddedUuids.some((uuid) => uuid === needle)) {
+    return true;
+  }
+  // Only promote anchored identifier prefixes of sufficient length with
+  // identifier structure (a digit or >= 8 hex chars) so short queries like `9`,
+  // `889`, `face`, or provider prefixes like `session` / `session_` never
+  // hijack top tier 120.
+  if (needle.length < MIN_IDENTIFIER_PREFIX_LENGTH) return false;
+  if (!/\d/.test(needle) && !/^[0-9a-f]{8}(?:-[0-9a-f]*)*$/.test(needle)) {
+    return false;
+  }
+  return id.startsWith(needle) || embeddedUuids.some((uuid) => uuid.startsWith(needle));
 }
 
 function buildThreadSearchProjection(thread: AppServerThreadSummary) {

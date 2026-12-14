@@ -354,7 +354,7 @@ describe("thread search ranking quality (MBT & counterexamples)", () => {
         title: "Unrelated work",
         updatedAt: 99_000,
         linkedDirectories: [
-          { id: "d1", label: "work", path: "/repos/issue/889/checkout", kind: "local" },
+          { id: "d1", label: "issue 889", path: "/repos/issue-889/checkout", kind: "local" },
         ],
       }),
       makeThread({
@@ -397,11 +397,16 @@ describe("thread search ranking quality (MBT & counterexamples)", () => {
       peers: [smallPeer],
     });
 
-    expect(response.results[0]?.threadId).toBe("title-hit");
+    const ids = response.results.map((result) => result.threadId);
+    expect(ids[0]).toBe("title-hit");
+    expect(ids).toContain("path-hit");
+    expect(ids).toContain("weak-content-hit");
   });
 
-  // Counterexample for Bug 7: FTS5 `"9"*` / `"889"*` prefix-matched `#90` / `#8890` in metadata.
-  it("does not match longer numbers for numeric queries in FTS metadata", () => {
+  // Counterexample for Bug 7 + Review Finding 1: numeric FTS tokens must match
+  // trailing FTS tokenchars (`#889:`, `#889.`, `#889-followup`, `12345678-abcd-...`)
+  // without prefix-matching longer numbers (`#90`, `#8890`).
+  it("matches numeric tokens with trailing tokenchars without matching longer numbers", () => {
     const db = createDb();
     const store = new ThreadSearchStore(db);
     store.upsertThreads([
@@ -409,25 +414,215 @@ describe("thread search ranking quality (MBT & counterexamples)", () => {
       makeThread({ id: "pr-9", title: "Follow up on PR #9", updatedAt: 1_000 }),
       makeThread({ id: "issue-8890", title: "Investigate issue #8890", updatedAt: 2_000 }),
       makeThread({ id: "issue-889", title: "Investigate issue #889", updatedAt: 1_000 }),
+      makeThread({ id: "issue-889-colon", title: "Issue #889: Sign Linux downloads", updatedAt: 1_500 }),
+      makeThread({ id: "issue-889-dot", title: "Fix issue #889.", updatedAt: 1_400 }),
+      makeThread({ id: "issue-889-dash", title: "PR #889-followup", updatedAt: 1_300 }),
+      makeThread({
+        id: "12345678-abcd-4ef0-9123-456789abcdef",
+        title: "UUID thread",
+        updatedAt: 1_200,
+      }),
     ]);
 
     expect(store.search({ query: "#9", limit: 10 }).map((r) => r.threadId)).toEqual(["pr-9"]);
-    expect(store.search({ query: "#889", limit: 10 }).map((r) => r.threadId)).toEqual(["issue-889"]);
+    const hash889 = store.search({ query: "#889", limit: 10 }).map((r) => r.threadId);
+    expect(hash889).toEqual(
+      expect.arrayContaining(["issue-889", "issue-889-colon", "issue-889-dot", "issue-889-dash"]),
+    );
+    expect(hash889).not.toContain("issue-8890");
+    // Exact issue #889 query must keep `#889:` and `#889.` as positive exact matches, not partial.
+    const issue889 = store.search({ query: "issue #889", limit: 10 });
+    expect(issue889.filter((r) => r.score > 0).map((r) => r.threadId)).toEqual(
+      expect.arrayContaining(["issue-889", "issue-889-colon", "issue-889-dot"]),
+    );
+    expect(store.search({ query: "12345678", limit: 10 }).map((r) => r.threadId)).toEqual([
+      "12345678-abcd-4ef0-9123-456789abcdef",
+    ]);
+    // Partial and typo queries with numeric tokens must also remain valid FTS5 syntax.
+    expect(store.search({ query: "missingword #889", limit: 10 }).map((r) => r.threadId)).toContain(
+      "issue-889-colon",
+    );
+    expect(store.search({ query: "issux #889", limit: 10 }).map((r) => r.threadId)).toContain(
+      "issue-889-colon",
+    );
   });
 
-  // Counterexample for Wiggle 4: in FTS5 `#` is a separator so `#889` and `889` share BM25,
-  // but literal `#889` in a title must outrank newer bare `889` in a title.
-  it("ranks literal #889 in title ahead of newer bare 889 in FTS metadata", () => {
+  // Counterexample for Review Finding 2: short/numeric queries and provider prefixes must not
+  // promote accidental UUID/ID substrings to top tier 120 ahead of exact titles.
+  it("does not promote short or prefix-only queries to thread_id tier 120", () => {
     const db = createDb();
     const store = new ThreadSearchStore(db);
     store.upsertThreads([
+      makeThread({
+        id: "9a29cd70-3455-4b1d-bbcf-474fb3cbc889",
+        title: "Unrelated summary work",
+        summary: "Step 9 and #889 notes",
+        updatedAt: 5_000,
+      }),
+      makeThread({
+        id: "aaaa0000-1111-4222-8333-444455556666",
+        title: "9",
+        updatedAt: 1_000,
+      }),
+      makeThread({
+        id: "session_e31f5e66-7410-4235-aa19-3bbb63ee8c3d",
+        title: "Other session notes",
+        updatedAt: 5_000,
+      }),
+      makeThread({
+        id: "bbbb0000-1111-4222-8333-444455556666",
+        title: "session",
+        updatedAt: 1_000,
+      }),
+    ]);
+
+    const nineResults = store.search({ query: "9", limit: 10 });
+    expect(nineResults[0]?.threadId).toBe("aaaa0000-1111-4222-8333-444455556666");
+    expect(nineResults[0]?.matchReasons[0]?.kind).toBe("exact_title");
+    expect(nineResults.find((r) => r.threadId.startsWith("9a29"))?.matchReasons[0]?.kind).not.toBe(
+      "thread_id_match",
+    );
+
+    const sessionResults = store.search({ query: "session", limit: 10 });
+    expect(sessionResults[0]?.threadId).toBe("bbbb0000-1111-4222-8333-444455556666");
+    expect(sessionResults[0]?.matchReasons[0]?.kind).toBe("exact_title");
+
+    // Genuine 8+ char anchored UUID / ACP ID prefixes still promote to tier 120.
+    const prefixHit = store.search({ query: "session_e31f5e66", limit: 10 });
+    expect(prefixHit[0]?.threadId).toBe("session_e31f5e66-7410-4235-aa19-3bbb63ee8c3d");
+    expect(prefixHit[0]?.matchReasons[0]?.kind).toBe("thread_id_match");
+    expect(prefixHit[0]!.score).toBeGreaterThanOrEqual(120);
+
+    const embeddedUuidHit = store.search({ query: "e31f5e66", limit: 10 });
+    expect(embeddedUuidHit[0]?.threadId).toBe("session_e31f5e66-7410-4235-aa19-3bbb63ee8c3d");
+    expect(embeddedUuidHit[0]?.matchReasons[0]?.kind).toBe("thread_id_match");
+    expect(embeddedUuidHit[0]!.score).toBeGreaterThanOrEqual(120);
+  });
+
+  // Counterexample for Wiggle 4 + Review Finding 3: SQL LIMIT must not truncate higher-tier
+  // exact matches (exact title, thread_id, literal `#889`) before JS tier re-ranking.
+  it("preserves top-1 tier ranking under limit=1 without SQL truncation", () => {
+    const db = createDb();
+    const store = new ThreadSearchStore(db);
+    store.upsertThreads([
+      makeThread({ id: "bare-newer", title: "Fix issue 889 on Linux", updatedAt: 5_000 }),
+      makeThread({ id: "hash-older", title: "Fix issue #889 on Linux", updatedAt: 1_000 }),
+      makeThread({
+        id: "multi-col",
+        title: "issue #889 tracking notes for issue #889",
+        summary: "issue #889 details",
+        gitBranch: "issue-889",
+        updatedAt: 9_000,
+      }),
+      makeThread({ id: "exact-title", title: "Issue #889", updatedAt: 500 }),
+    ]);
+
+    const top1 = store.search({ query: "issue #889", limit: 1 });
+    const top10 = store.search({ query: "issue #889", limit: 10 });
+    expect(top1.map((r) => r.threadId)).toEqual(["exact-title"]);
+    expect(top1.map((r) => r.threadId)).toEqual(top10.slice(0, 1).map((r) => r.threadId));
+    expect(top10.findIndex((r) => r.threadId === "hash-older")).toBeLessThan(
+      top10.findIndex((r) => r.threadId === "bare-newer"),
+    );
+
+    // Also check limit=1 when only hash-older and bare-newer compete.
+    const pairDb = createDb();
+    const pairStore = new ThreadSearchStore(pairDb);
+    pairStore.upsertThreads([
       makeThread({ id: "bare", title: "Fix issue 889 on Linux", updatedAt: 2_000 }),
       makeThread({ id: "hash", title: "Fix issue #889 on Linux", updatedAt: 1_000 }),
     ]);
+    expect(pairStore.search({ query: "issue #889", limit: 1 }).map((r) => r.threadId)).toEqual(["hash"]);
+  });
 
-    const results = store.search({ query: "issue #889", limit: 10 });
-    expect(results.map((r) => r.threadId)).toEqual(["hash", "bare"]);
-    expect(results[0]!.score).toBeGreaterThan(results[1]!.score);
+  // Counterexample for Review Finding 4: early-stop must respect tie-breakers and non-monotonic
+  // candidate order so it never drops a tie-winning or higher-ranked later candidate.
+  it("does not stop early before tie-winning or higher-ranked later candidates", async () => {
+    const replayMap = new Map<string, AppServerReadThreadResponse>([
+      ["z", makeReplay("z", { messages: [{ id: "m1", role: "assistant", text: "Filed issue #889." }] })],
+      ["a", makeReplay("a", { messages: [{ id: "m2", role: "assistant", text: "Filed issue #889." }] })],
+      ["mid", makeReplay("mid", { messages: [{ id: "m3", role: "assistant", text: "Filed issue #889." }] })],
+      ["high-meta", makeReplay("high-meta", { messages: [{ id: "m4", role: "assistant", text: "Filed issue #889." }] })],
+    ]);
+    const adapter = new ProviderTranscriptThreadSearchAdapter(async ({ threadId }) =>
+      replayMap.get(threadId)!,
+    );
+
+    // Equal timestamps: `codex:a` wins identityKey tie-break over `codex:z` even when listed second.
+    const tieCandidates: ThreadSearchResult[] = ["z", "a"].map((id) => ({
+      backend: "codex",
+      source: "codex",
+      threadId: id,
+      identityKey: `codex:${id}`,
+      title: id,
+      updatedAt: 1_000,
+      linkedDirectories: [],
+      score: 0,
+      confidence: "low",
+      matchReasons: [],
+      snippets: [],
+    }));
+    const tieRes = await adapter.searchContent({ candidates: tieCandidates, limit: 1, query: "issue #889" });
+    expect(tieRes.results.map((r) => r.threadId)).toEqual(["a"]);
+
+    // Non-monotonic candidates: a higher-metadata candidate after a zero-metadata candidate must be reached.
+    const nonMonotonic: ThreadSearchResult[] = [
+      { ...tieCandidates[0]!, threadId: "z", identityKey: "codex:z", score: 0, updatedAt: 5_000 },
+      { ...tieCandidates[0]!, threadId: "mid", identityKey: "codex:mid", score: 0, updatedAt: 4_000 },
+      { ...tieCandidates[0]!, threadId: "high-meta", identityKey: "codex:high-meta", score: 95, updatedAt: 1_000 },
+    ];
+    const nonMonoRes = await adapter.searchContent({ candidates: nonMonotonic, limit: 1, query: "issue #889" });
+    expect(nonMonoRes.results.map((r) => r.threadId)).toEqual(["high-meta"]);
+  });
+
+  // Counterexample for Review Finding 5: k-pointer window scan must find allExact hits even when
+  // an earlier non-exact hit precedes an exact hit for a later term.
+  it("finds allExact multi-term windows even when a non-exact hit precedes an exact hit", () => {
+    const hashExact = scoreTranscriptTextForTest(
+      "Fix issue from build 889 (tracked in #889).",
+      "issue #889",
+      "message",
+    );
+    const hashBareOnly = scoreTranscriptTextForTest(
+      "Fix issue from build 889 (tracked in 889).",
+      "issue #889",
+      "message",
+    );
+    expect(hashExact).toBeDefined();
+    expect(hashBareOnly).toBeDefined();
+    expect(hashExact!.fidelity).toBeGreaterThan(26);
+    expect(hashExact!.score).toBeGreaterThan(hashBareOnly!.score);
+
+    const wordExact = scoreTranscriptTextForTest(
+      "Look at branch: drifted away from drift target",
+      "branch drift",
+      "message",
+    );
+    const wordPrefixOnly = scoreTranscriptTextForTest(
+      "Look at branch: drifted away from other target",
+      "branch drift",
+      "message",
+    );
+    expect(wordExact).toBeDefined();
+    expect(wordPrefixOnly).toBeDefined();
+    expect(wordExact!.fidelity).toBeGreaterThan(26);
+    expect(wordExact!.score).toBeGreaterThan(wordPrefixOnly!.score);
+  });
+
+  // Counterexample for Review Finding 6: exact literal query matches like `fix a bug` or `foo & bar`
+  // must outrank shorter dropped-token variants like `fix bug` or `foo bar`.
+  it("keeps exact query matches with single-letter words or punctuation ahead of shorter variants", () => {
+    const exactFix = scoreTranscriptTextForTest("Please fix a bug in the parser.", "fix a bug", "message");
+    const droppedFix = scoreTranscriptTextForTest("Please fix bug in the parser.", "fix a bug", "message");
+    expect(exactFix?.exactPhrase).toBe(true);
+    expect(droppedFix?.exactPhrase).toBe(false);
+    expect(exactFix!.score).toBeGreaterThan(droppedFix!.score);
+
+    const exactAmp = scoreTranscriptTextForTest("Compare foo & bar outputs.", "foo & bar", "message");
+    const droppedAmp = scoreTranscriptTextForTest("Compare foo bar outputs.", "foo & bar", "message");
+    expect(exactAmp?.exactPhrase).toBe(true);
+    expect(droppedAmp?.exactPhrase).toBe(false);
+    expect(exactAmp!.score).toBeGreaterThan(droppedAmp!.score);
   });
 
   // Property: Single-owner content search early-stop ALWAYS agrees with scanning all candidates
@@ -443,11 +638,18 @@ describe("thread search ranking quality (MBT & counterexamples)", () => {
     );
     await fc.assert(
       fc.asyncProperty(
-        fc.array(qualityArb, { minLength: 2, maxLength: 14, size: "max" }),
+        fc.array(
+          fc.record({
+            quality: qualityArb,
+            metaScore: fc.constantFrom(0, 0, 0, 40, 95),
+            updatedAt: fc.integer({ min: 1_000, max: 1_004 }),
+          }),
+          { minLength: 2, maxLength: 14, size: "max" },
+        ),
         fc.integer({ min: 1, max: 5 }),
-        async (qualities, limit) => {
+        async (specs, limit) => {
           const padding = "filler ".repeat(60);
-          const replayFor = (id: string, quality: typeof qualities[number]): AppServerReadThreadResponse => {
+          const replayFor = (id: string, quality: typeof specs[number]["quality"]): AppServerReadThreadResponse => {
             if (quality === "none") {
               return makeReplay(id, {
                 messages: [{ id: "m", role: "user", text: "Unrelated 8889b29d timestamp 9708889Z" }],
@@ -484,21 +686,29 @@ describe("thread search ranking quality (MBT & counterexamples)", () => {
             });
           };
 
-          const candidates: ThreadSearchResult[] = qualities.map((_, index) => ({
-            backend: "codex",
-            source: "codex",
-            threadId: `cand-${index}`,
-            identityKey: `codex:cand-${index}`,
-            title: `Candidate ${index}`,
-            updatedAt: 10_000 - index,
-            linkedDirectories: [],
-            score: 0,
-            confidence: "low",
-            matchReasons: [],
-            snippets: [],
-          }));
+          const candidates: ThreadSearchResult[] = specs.map((spec, index) => {
+            // Reverse lexical order (`z`, `y`, ...) so equal-score equal-timestamp ties
+            // exercise identityKey tie-breaking against candidate iteration order.
+            const id = `cand-${String(99 - index).padStart(2, "0")}`;
+            return {
+              backend: "codex",
+              source: "codex",
+              threadId: id,
+              identityKey: `codex:${id}`,
+              title: `Candidate ${index}`,
+              updatedAt: spec.updatedAt,
+              linkedDirectories: [],
+              score: spec.metaScore,
+              confidence: spec.metaScore > 0 ? "high" : "low",
+              matchReasons: [],
+              snippets: [],
+            };
+          });
           const replayMap = new Map(
-            qualities.map((quality, index) => [`cand-${index}`, replayFor(`cand-${index}`, quality)]),
+            specs.map((spec, index) => {
+              const id = candidates[index]!.threadId;
+              return [id, replayFor(id, spec.quality)];
+            }),
           );
           const adapter = new ProviderTranscriptThreadSearchAdapter(async ({ threadId }) =>
             replayMap.get(threadId)!,
