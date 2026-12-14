@@ -131,8 +131,7 @@ export function useBackendSummaries(
         && federationTargetsEqual(current.federationTarget, federationTarget);
     };
     const appliedAtStart = appliedRef.current;
-    let promise!: Promise<BackendSummary[]>;
-    promise = (async (): Promise<BackendSummary[]> => {
+    const promise = (async (): Promise<BackendSummary[]> => {
       try {
         const response = await listBackends({
           includeUnavailable: true,
@@ -195,14 +194,16 @@ export function useBackendSummaries(
           source: federationTarget,
         });
         return [];
-      } finally {
-        if (inFlightReads.current.get(readKey) === promise) {
-          inFlightReads.current.delete(readKey);
-        }
       }
     })();
     inFlightReads.current.set(readKey, promise);
-    return await promise;
+    try {
+      return await promise;
+    } finally {
+      if (inFlightReads.current.get(readKey) === promise) {
+        inFlightReads.current.delete(readKey);
+      }
+    }
   }, [desktopApi, enabled, federationTarget, setSnapshot, suspended]);
 
   const refresh = useCallback(() => readSummaries(), [readSummaries]);

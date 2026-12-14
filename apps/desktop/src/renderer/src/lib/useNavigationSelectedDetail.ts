@@ -115,8 +115,14 @@ export function useNavigationSelectedDetail(params: {
     };
     currentRef.current = started;
     setState(started);
-    let run!: Promise<void>;
-    run = (async () => {
+    inFlightRef.current = undefined;
+    let completed = false;
+    const inflight: { identity: string; promise: Promise<void>; dirty: boolean } = {
+      identity: canonicalIdentity,
+      promise: undefined as unknown as Promise<void>,
+      dirty: false,
+    };
+    const run = (async () => {
       try {
         if (!desktopApi?.getNavigationSelectedDetail) {
           throw new Error("Desktop bridge is missing selected-thread detail support. Upgrade this instance.");
@@ -253,20 +259,23 @@ export function useNavigationSelectedDetail(params: {
         currentRef.current = next;
         setState(next);
       } finally {
-        const entry = inFlightRef.current;
-        if (entry?.promise === run) {
+        completed = true;
+        if (inFlightRef.current === inflight) {
           inFlightRef.current = undefined;
           const latest = paramsRef.current;
           const latestIdentity = latest.ref
             ? JSON.stringify([latest.ref, latest.federationTarget])
             : undefined;
-          if (entry.dirty && latest.enabled !== false && latestIdentity === canonicalIdentity) {
+          if (inflight.dirty && latest.enabled !== false && latestIdentity === canonicalIdentity) {
             void refresh();
           }
         }
       }
     })();
-    inFlightRef.current = { identity: canonicalIdentity, promise: run, dirty: false };
+    inflight.promise = run;
+    if (!completed) {
+      inFlightRef.current = inflight;
+    }
     return run;
   }, [desktopApi]);
 

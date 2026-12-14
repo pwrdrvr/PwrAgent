@@ -552,3 +552,43 @@ it("re-reads owner-projected PR watches when a watch changes", async () => {
   expect(result.current.state?.detail?.thread?.activePrWatches).toEqual([]);
   unmount();
 });
+
+it("fails cleanly without unhandled rejections when getNavigationSelectedDetail is unavailable", async () => {
+  const api: DesktopApi = {};
+  const { result, unmount } = renderHook(() => useNavigationSelectedDetail({ desktopApi: api, ref }));
+  await waitFor(() => expect(result.current.state?.readiness).toBe("failed"));
+  expect(result.current.state?.error).toContain("missing selected-thread detail support");
+  await expect(act(() => result.current.refresh())).resolves.toBeUndefined();
+  expect(result.current.state?.readiness).toBe("failed");
+  unmount();
+});
+
+it("keeps selected-detail reads single-flight and reruns once when marked dirty in flight", async () => {
+  const first = deferred<NavigationSelectedDetailResponse>();
+  const second = deferred<NavigationSelectedDetailResponse>();
+  const read = vi.fn<NonNullable<DesktopApi["getNavigationSelectedDetail"]>>()
+    .mockReturnValueOnce(first.promise)
+    .mockReturnValueOnce(second.promise);
+  const api: DesktopApi = { getNavigationSelectedDetail: read };
+  const { result, unmount } = renderHook(() => useNavigationSelectedDetail({ desktopApi: api, ref }));
+  await waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+
+  let joined!: Promise<void>;
+  act(() => {
+    joined = result.current.refresh();
+  });
+  expect(read).toHaveBeenCalledTimes(1);
+
+  await act(async () => {
+    first.resolve(detail("rev-1"));
+    await joined;
+  });
+  await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+
+  await act(async () => {
+    second.resolve(detail("rev-2"));
+    await second.promise;
+  });
+  await waitFor(() => expect(result.current.state?.detail?.revision).toBe("rev-2"));
+  unmount();
+});
