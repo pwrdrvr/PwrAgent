@@ -12323,6 +12323,8 @@ class DesktopAppServerService {
             ]),
             signal: params.signal,
           }),
+        isSupportedConnection: (connectionId) =>
+          getMcpConnectionGatewayService().isSandboxCleanupSupported(connectionId),
         isEnabled: (connectionId) =>
           getMcpConnectionGatewayService().isSandboxCleanupOnPrCloseEnabled(connectionId),
         onReport: (report) => this.recordSandboxCleanup(report),

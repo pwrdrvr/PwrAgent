@@ -1894,10 +1894,17 @@ export class McpConnectionGatewayService {
   }
 
   /**
+   * Whether PwrAgent supports PR-close cleanup for one connection's sandboxes.
+   */
+  isSandboxCleanupSupported(connectionId: string): boolean {
+    return connectionId === BOAT_MCP_CONNECTION_ID;
+  }
+
+  /**
    * Whether PR-close cleanup is on for one connection's sandboxes.
    */
   isSandboxCleanupOnPrCloseEnabled(connectionId: string): boolean {
-    if (connectionId !== BOAT_MCP_CONNECTION_ID) return false;
+    if (!this.isSandboxCleanupSupported(connectionId)) return false;
     return this.registry.get(connectionId)?.boatCleanupOnPrClose !== false;
   }
 

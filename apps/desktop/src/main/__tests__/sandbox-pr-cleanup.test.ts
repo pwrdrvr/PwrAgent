@@ -3,7 +3,6 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import {
   SandboxPrCleanupService,
   formatSandboxCleanupLines,
-  readCreatedSandbox,
   type SandboxCleanupTransport,
 } from "../mcp-connections/sandbox-pr-cleanup";
 import { ThreadSandboxStore } from "../state/thread-sandbox-store";
@@ -71,6 +70,7 @@ function transport(
 function service(
   open: () => Promise<SandboxCleanupTransport>,
   enabled = true,
+  isSupportedConnection: (connectionId: string) => boolean = (id) => id === CONNECTION,
 ) {
   const openTransport = vi.fn(open);
   const onReport = vi.fn();
@@ -78,7 +78,8 @@ function service(
     cleanup: new SandboxPrCleanupService({
       store,
       openTransport,
-      isEnabled: () => enabled,
+      isSupportedConnection,
+      isEnabled: (connectionId) => isSupportedConnection(connectionId) && enabled,
       onReport,
       now: () => now,
     }),
@@ -120,31 +121,6 @@ describe("ThreadSandboxStore", () => {
       scenario: "thread-sandbox-record-created",
       writes,
     });
-  });
-});
-
-describe("readCreatedSandbox", () => {
-  it("reads a sandbox create JSON text result", () => {
-    expect(readCreatedSandbox(ok(JSON.stringify({
-      id: "sb_jd777nc2gk",
-      name: "pwragent-feat-pr-merge-close-wake",
-      state: "ready",
-    })))).toEqual({
-      sandboxId: "sb_jd777nc2gk",
-      name: "pwragent-feat-pr-merge-close-wake",
-    });
-  });
-
-  it("reads structured content and ignores errors and other shapes", () => {
-    expect(readCreatedSandbox({
-      content: [],
-      structuredContent: { sandboxId: "sb_abc" },
-    })).toEqual({ sandboxId: "sb_abc" });
-    expect(readCreatedSandbox(failure(JSON.stringify({ id: "sb_abc" }))))
-      .toBeUndefined();
-    expect(readCreatedSandbox(ok(JSON.stringify({ id: "../etc" }))))
-      .toBeUndefined();
-    expect(readCreatedSandbox(ok("created"))).toBeUndefined();
   });
 });
 
@@ -255,6 +231,65 @@ describe("SandboxPrCleanupService", () => {
       .toMatchObject([{ action: "skipped" }]);
     expect(openTransport).not.toHaveBeenCalled();
     expect(store.threadIdsWithPending()).toEqual(["thread-1"]);
+  });
+
+  it("silently ignores legacy unsupported connection rows without reporting skipped warnings", async () => {
+    store.recordCreated({
+      connectionId: "builtin:sandboxer",
+      sandboxId: "sb_legacy_active",
+      threadId: "thread-legacy",
+      now,
+    });
+    store.recordCreated({
+      connectionId: "builtin:sandboxer",
+      sandboxId: "sb_legacy_stopped",
+      threadId: "thread-legacy",
+      now,
+    });
+    store.markOutcome({
+      connectionId: "builtin:sandboxer",
+      sandboxId: "sb_legacy_stopped",
+      status: "stopped",
+      now,
+    });
+    const { cleanup, openTransport, onReport } = service(async () => transport(SANDBOX_TOOLS).value);
+
+    expect(cleanup.threadIdsWithPending()).toEqual([]);
+    const report = await cleanup.cleanupThread({ backend: "codex", threadId: "thread-legacy" });
+    expect(report.entries).toEqual([]);
+    expect(formatSandboxCleanupLines(report)).toEqual([]);
+    expect(openTransport).not.toHaveBeenCalled();
+    expect(onReport).not.toHaveBeenCalled();
+  });
+
+  it("ignores legacy unsupported rows while still cleaning up or skipping active Boat rows", async () => {
+    store.recordCreated({
+      connectionId: "builtin:sandboxer",
+      sandboxId: "sb_legacy",
+      threadId: "thread-1",
+      now,
+    });
+    created("sb_boat", "thread-1", "boat-sandbox");
+
+    const disabled = service(async () => transport([...SANDBOX_TOOLS, "delete_sandbox"]).value, false);
+    expect(disabled.cleanup.threadIdsWithPending()).toEqual(["thread-1"]);
+    const skippedReport = await disabled.cleanup.cleanupThread({ backend: "codex", threadId: "thread-1" });
+    expect(skippedReport.entries).toEqual([
+      expect.objectContaining({ sandboxId: "sb_boat", name: "boat-sandbox", action: "skipped" }),
+    ]);
+    expect(disabled.openTransport).not.toHaveBeenCalled();
+
+    const connection = transport([...SANDBOX_TOOLS, "delete_sandbox"]);
+    const enabled = service(async () => connection.value, true);
+    const cleanedReport = await enabled.cleanup.cleanupThread({ backend: "codex", threadId: "thread-1" });
+    expect(cleanedReport.entries).toEqual([
+      { sandboxId: "sb_boat", name: "boat-sandbox", action: "deleted" },
+    ]);
+    expect(connection.callTool.mock.calls).toEqual([["delete_sandbox", { sandboxId: "sb_boat" }]]);
+    expect(enabled.cleanup.threadIdsWithPending()).toEqual([]);
+    expect(store.all().map((row) => [row.connectionId, row.sandboxId])).toEqual([
+      ["builtin:sandboxer", "sb_legacy"],
+    ]);
   });
 
   it("does nothing, and opens no session, for a thread that created no sandbox", async () => {

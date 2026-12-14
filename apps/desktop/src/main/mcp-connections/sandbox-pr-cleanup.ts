@@ -63,13 +63,21 @@ export type SandboxCleanupTransport = {
 };
 
 export type SandboxPrCleanupOptions = {
-  store: Pick<ThreadSandboxStorage, "pendingForThread" | "markOutcome" | "threadIdsWithPending">;
+  store: Pick<ThreadSandboxStorage, "pendingForThread" | "markOutcome" | "threadIdsWithPending">
+    & Partial<Pick<ThreadSandboxStorage, "all">>;
   openTransport: (params: {
     connectionId: string;
     backend: string;
     threadId: string;
     signal: AbortSignal;
   }) => Promise<SandboxCleanupTransport>;
+  /**
+   * Whether PwrAgent supports PR-close cleanup for this connection at all.
+   * Pending rows for retired or unknown connections (such as legacy
+   * `builtin:sandboxer` rows) are silently ignored rather than reported as
+   * operator-disabled.
+   */
+  isSupportedConnection?: (connectionId: string) => boolean;
   /** The operator's switch for that connection in Settings → Plugins & MCPs. */
   isEnabled: (connectionId: string) => boolean;
   onReport?: (report: SandboxCleanupReport) => void;
@@ -88,8 +96,17 @@ export class SandboxPrCleanupService {
 
   constructor(private readonly options: SandboxPrCleanupOptions) {}
 
-  /** Thread ids that still hold a sandbox, for the startup sweep. */
+  /** Thread ids that still hold a supported sandbox, for the startup sweep. */
   threadIdsWithPending(): string[] {
+    if (this.options.isSupportedConnection && this.options.store.all) {
+      const ids = new Set<string>();
+      for (const record of this.options.store.all()) {
+        if (this.options.isSupportedConnection(record.connectionId)) {
+          ids.add(record.threadId);
+        }
+      }
+      return [...ids];
+    }
     return this.options.store.threadIdsWithPending();
   }
 
@@ -154,7 +171,8 @@ export class SandboxPrCleanupService {
   }): Promise<SandboxCleanupReport> {
     const pending = this.options.store.pendingForThread(params)
       .filter((record) =>
-        params.createdBefore === undefined || record.createdAt <= params.createdBefore
+        (this.options.isSupportedConnection?.(record.connectionId) ?? true)
+        && (params.createdBefore === undefined || record.createdAt <= params.createdBefore)
       );
     const report: SandboxCleanupReport = {
       backend: params.backend,
@@ -347,42 +365,6 @@ const ACTION_LABELS: Record<SandboxCleanupAction, string> = {
   failed: "not cleaned up",
   skipped: "skipped",
 };
-
-/**
- * The sandbox in a successful `create_sandbox` result (structured content or
- * one JSON text block such as `{"id":"sb_…","name":…}`). Anything else records
- * nothing.
- */
-export function readCreatedSandbox(
-  result: CallToolResult,
-): { sandboxId: string; name?: string } | undefined {
-  if (result.isError) return undefined;
-  const candidates: unknown[] = [result.structuredContent];
-  for (const block of result.content ?? []) {
-    if (block.type !== "text") continue;
-    try {
-      candidates.push(JSON.parse(block.text));
-    } catch {
-      // Not JSON; ignore.
-    }
-  }
-  for (const candidate of candidates) {
-    if (!candidate || typeof candidate !== "object") continue;
-    const record = candidate as Record<string, unknown>;
-    const id = record.id ?? record.sandboxId;
-    if (typeof id === "string" && SANDBOX_ID_PATTERN.test(id)) {
-      return {
-        sandboxId: id,
-        ...(typeof record.name === "string" && record.name.trim()
-          ? { name: record.name.trim().slice(0, 200) }
-          : {}),
-      };
-    }
-  }
-  return undefined;
-}
-
-const SANDBOX_ID_PATTERN = /^sb_[A-Za-z0-9]{1,64}$/;
 
 function entry(
   record: ThreadSandboxRecord,
