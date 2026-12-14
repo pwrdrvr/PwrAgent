@@ -929,6 +929,63 @@ export class ScheduledThreadActionService {
     }
   }
 
+  private async cancelActionsForArchivedThread(
+    backend: ScheduledThreadAction["backend"],
+    threadId: string,
+  ): Promise<void> {
+    const targets = this.options.store.listCancellableForArchivedThread
+      ? this.options.store.listCancellableForArchivedThread({ backend, threadId })
+      : this.options.store.list({ backend, threadId }).flatMap((action) =>
+          action.kind !== "notification"
+          && (action.status === "scheduled" || action.status === "held" || action.status === "queued")
+            ? [{
+                id: action.id,
+                kind: action.kind,
+                status: action.status,
+                ...(action.queueEntryId ? { queueEntryId: action.queueEntryId } : {}),
+              }]
+            : [],
+        );
+    if (targets.length === 0) return;
+    let changed = false;
+    for (const target of targets) {
+      try {
+        if (target.queueEntryId && (target.status === "held" || target.status === "queued")) {
+          if (target.kind === "review") {
+            this.options.registry.cancelPendingReview(
+              target.queueEntryId,
+              "Scheduled review cancelled.",
+            );
+          } else {
+            this.options.registry.cancelQueuedTurn(
+              target.queueEntryId,
+              "Scheduled action cancelled.",
+            );
+          }
+        }
+        const now = this.now();
+        const cancelled = target.status === "queued"
+          ? this.options.store.markCancelled(target.id, now)
+          : this.options.store.cancel(target.id, now)
+            ?? this.options.store.markCancelled(target.id, now);
+        if (!cancelled) continue;
+        changed = true;
+        await this.clearScheduledStartIfBorn(cancelled);
+        await this.publish(cancelled);
+      } catch (error) {
+        scheduledActionLog.warn("failed to cancel scheduled action for archived thread", {
+          actionId: target.id,
+          backend,
+          threadId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    if (changed) {
+      this.scheduleNextTimer();
+    }
+  }
+
   private async handleRegistryEvent(event: AgentEvent): Promise<void> {
     if (
       event.notification.method === "thread/archived"
@@ -938,22 +995,7 @@ export class ScheduledThreadActionService {
         ? event.notification.params.threadId
         : undefined;
       if (threadId) {
-        const active = this.options.store.listPendingWakes({
-          backend: event.backend,
-          threadId,
-          endedLimit: 0,
-        }).actions;
-        for (const action of active) {
-          if (action.status !== "scheduled" && action.status !== "held" && action.status !== "queued") continue;
-          await this.cancel({ id: action.id }).catch((error) => {
-            scheduledActionLog.warn("failed to cancel scheduled action for archived thread", {
-              actionId: action.id,
-              backend: event.backend,
-              threadId,
-              error: error instanceof Error ? error.message : String(error),
-            });
-          });
-        }
+        await this.cancelActionsForArchivedThread(event.backend, threadId);
       }
       return;
     }

@@ -680,6 +680,152 @@ describe("automatic archiving of orphaned Claude threads", () => {
     }
   });
 
+  it("cancels queued, held, and >100 scheduled actions on archive without cancelling operator notifications and rescans the timer at most once", async () => {
+    const h = await createHarness();
+    try {
+      const store = new ScheduledThreadActionStore(h.db);
+      const nextScheduledAtSpy = vi.spyOn(store, "nextScheduledAt");
+      const listPendingWakesSpy = vi.spyOn(store, "listPendingWakes");
+      const service = new ScheduledThreadActionService({
+        store,
+        registry: h.registry,
+        now: () => 10_000,
+      });
+      service.start();
+      await Promise.resolve();
+      await service.evaluateDueActions();
+      try {
+        // Seed 105 scheduled turns, 1 queued turn (with no in-memory queue entry), and 1 operator notification.
+        const now = 10_000;
+        for (let i = 0; i < 105; i += 1) {
+          store.create({
+            id: `sched-${i}`,
+            backend: "claude",
+            threadId: "bulk-thread",
+            kind: "turn",
+            origin: "desktop",
+            scheduledFor: now + 60_000 + i,
+            displayText: `Scheduled ${i}`,
+            turn: { input: [{ type: "text", text: `Scheduled ${i}` }] },
+            now,
+          });
+        }
+        store.create({
+          id: "queued-orphaned",
+          backend: "claude",
+          threadId: "bulk-thread",
+          kind: "turn",
+          origin: "desktop",
+          scheduledFor: now + 60_000,
+          displayText: "Queued turn",
+          turn: { input: [{ type: "text", text: "Queued turn" }] },
+          now,
+        });
+        store.claim("queued-orphaned", { now, ownerId: "test-owner", leaseExpiresAt: now + 30_000 });
+        store.markQueued("queued-orphaned", "scheduled-turn:queued-orphaned", now, "test-owner");
+        store.create({
+          id: "operator-notice",
+          backend: "claude",
+          threadId: "bulk-thread",
+          kind: "notification",
+          origin: "agent",
+          scheduledFor: now + 60_000,
+          displayText: "Operator reminder",
+          notification: { title: "Reminder", body: "Check deployment", urgency: "normal" },
+          now,
+        });
+
+        nextScheduledAtSpy.mockClear();
+        listPendingWakesSpy.mockClear();
+
+        await h.registry.publishLocalEvent({
+          backend: "claude",
+          notification: { method: "thread/archived", params: { threadId: "bulk-thread" } },
+        });
+        await h.waitForSettled(
+          () => store.get("sched-104")?.status === "cancelled"
+            && store.get("queued-orphaned")?.status === "cancelled",
+          "all >100 scheduled and queued actions cancelled on archive",
+        );
+
+        // All 105 scheduled turns and the queued turn are cancelled; the operator notification stays scheduled.
+        for (let i = 0; i < 105; i += 1) {
+          expect(store.get(`sched-${i}`)?.status).toBe("cancelled");
+        }
+        expect(store.get("queued-orphaned")?.status).toBe("cancelled");
+        expect(store.get("operator-notice")?.status).toBe("scheduled");
+
+        // Scaling budget: O(1) timer rescan for the whole batch and 0 listPendingWakes payload scans.
+        expect(nextScheduledAtSpy).toHaveBeenCalledTimes(1);
+        expect(listPendingWakesSpy).not.toHaveBeenCalled();
+
+        // Scaling budget on a thread with 0 scheduled actions: 0 timer rescans, 0 listPendingWakes calls.
+        nextScheduledAtSpy.mockClear();
+        await h.registry.publishLocalEvent({
+          backend: "claude",
+          notification: { method: "thread/archived", params: { threadId: "empty-thread" } },
+        });
+        await new Promise<void>((resolve) => setTimeout(resolve, 20));
+        expect(nextScheduledAtSpy).not.toHaveBeenCalled();
+        expect(listPendingWakesSpy).not.toHaveBeenCalled();
+      } finally {
+        service.dispose();
+      }
+    } finally {
+      await h.close();
+    }
+  });
+
+  it("scales linearly (O(N) archives, zero duplicate events) across a burst of N orphaned Claude threads", async () => {
+    const h = await createHarness();
+    try {
+      const count = 8;
+      const threadIds: string[] = [];
+      for (let i = 0; i < count; i += 1) {
+        const { threadId } = await h.registry.startThread({ backend: "claude", cwd: h.root });
+        const before = h.events.length;
+        await h.registry.startTurn({
+          backend: "claude",
+          threadId,
+          input: [{ type: "text", text: `Seed ${i}` }],
+        });
+        await h.waitForTerminal(threadId, before);
+        const sdkSessionId = (await h.claudeStore.read(threadId)).sdkSessionId!;
+        h.liveUpstreamSessions.delete(sdkSessionId);
+        threadIds.push(threadId);
+      }
+
+      const beforeBurst = h.events.length;
+      await Promise.all(threadIds.map((threadId, i) => h.registry.startTurn({
+        backend: "claude",
+        threadId,
+        input: [{ type: "text", text: `Resume burst ${i}` }],
+      })));
+      const collectArchivedThreadIds = (): string[] =>
+        h.events.slice(beforeBurst).flatMap((event) =>
+          event.backend === "claude"
+          && event.notification.method === "thread/archived"
+          && "threadId" in event.notification.params
+          && typeof event.notification.params.threadId === "string"
+            ? [event.notification.params.threadId]
+            : [],
+        );
+      await h.waitForSettled(
+        () => collectArchivedThreadIds().length >= count,
+        `all ${count} burst thread/archived events emitted`,
+      );
+      for (const threadId of threadIds) {
+        expect((await h.claudeStore.read(threadId)).thread.archivedAt).toBeDefined();
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, 20));
+      const archivedThreadIds = collectArchivedThreadIds();
+      expect(archivedThreadIds).toHaveLength(count);
+      expect(new Set(archivedThreadIds)).toEqual(new Set(threadIds));
+    } finally {
+      await h.close();
+    }
+  });
+
   it("preserves archive and transcript invariants across generated lifecycle sequences", async () => {
     type Step =
       | { kind: "deleteUpstream" }

@@ -89,6 +89,14 @@ export type ScheduledThreadActionHold = {
   errorMessage?: string;
 };
 
+/** Minimal index-only view of an unstarted action cancelled when its thread archives. */
+export type ArchivedThreadScheduledActionTarget = {
+  id: string;
+  kind: ScheduledThreadActionKind;
+  status: "scheduled" | "held" | "queued";
+  queueEntryId?: string;
+};
+
 /** Scheduled-action persistence without host database or payload-file handles. */
 export interface ScheduledThreadActionStorage {
   create(input: CreateScheduledThreadActionRecord): ScheduledThreadAction;
@@ -133,6 +141,15 @@ export interface ScheduledThreadActionStorage {
   list(request?: ListScheduledThreadActionsRequest): ScheduledThreadAction[];
   ownsPendingWake(thread: { backend: string; threadId: string }, id: string): boolean;
   listPendingWakes(thread: { backend: string; threadId: string; endedLimit: number }): PendingWakeScheduledActions;
+  /**
+   * Index-only lookup of unstarted turn/review actions (`scheduled`, `held`,
+   * `queued`) for an archived thread, without reading payload files or
+   * truncating at a UI display cap. Excludes operator `notification` rows.
+   */
+  listCancellableForArchivedThread?(thread: {
+    backend: string;
+    threadId: string;
+  }): ArchivedThreadScheduledActionTarget[];
   listProjectionPage(request: ListScheduledThreadActionsRequest): ListScheduledThreadActionsResponse;
   observeExternalProjectionChange(): boolean;
   nextScheduledAt(): number | undefined;

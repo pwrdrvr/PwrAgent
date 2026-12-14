@@ -20,6 +20,7 @@ import type { PendingWakeScheduledActions } from "@pwragent/shared/contracts/thr
 import type {
   AgentNotificationRefusal,
   AgentNotificationUsage,
+  ArchivedThreadScheduledActionTarget,
   CreateScheduledThreadActionRecord,
   ScheduledThreadActionClaim as ClaimParams,
   ScheduledThreadActionHold,
@@ -423,6 +424,33 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
     return Boolean(this.stateDb.raw.prepare(
       "SELECT 1 FROM scheduled_thread_actions WHERE action_id = ? AND backend = ? AND thread_id = ? AND " + PENDING_SCHEDULED_ACTION,
     ).get(id, thread.backend, thread.threadId));
+  }
+
+  listCancellableForArchivedThread(thread: {
+    backend: string;
+    threadId: string;
+  }): ArchivedThreadScheduledActionTarget[] {
+    const rows = this.stateDb.raw
+      .prepare(
+        `SELECT action_id, kind, status, queue_entry_id
+         FROM scheduled_thread_actions
+         WHERE backend = ? AND thread_id = ?
+           AND status IN ('scheduled', 'held', 'queued')
+           AND kind <> 'notification'
+         ORDER BY scheduled_for ASC, created_at ASC, action_id ASC`,
+      )
+      .all(thread.backend, thread.threadId) as Array<{
+        action_id: string;
+        kind: ScheduledThreadActionKind;
+        status: "scheduled" | "held" | "queued";
+        queue_entry_id: string | null;
+      }>;
+    return rows.map((row) => ({
+      id: row.action_id,
+      kind: row.kind,
+      status: row.status,
+      ...(row.queue_entry_id ? { queueEntryId: row.queue_entry_id } : {}),
+    }));
   }
 
   /** Bounded metadata for Waiting for. History is admitted only on panel demand. */
