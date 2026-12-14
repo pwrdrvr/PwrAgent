@@ -7,6 +7,10 @@ type RetainedSession = {
    * actually opened.
    */
   prefetched?: boolean;
+  /** The transcript read from the thread's owner, once one has landed. */
+  response?: unknown;
+  /** A read of the transcript is in flight. */
+  loading?: boolean;
   thinkingSinceAt?: number;
   backendReportedActive?: boolean;
   pendingMcpInteraction?: unknown;
@@ -35,6 +39,16 @@ export const MAX_PREFETCHED_THREADS = MAX_VIEW_ONLY_THREADS;
 
 function isProtected(key: string, session: RetainedSession, selected?: string) {
   return key === selected || session.interacted || session.thinkingSinceAt !== undefined;
+}
+
+/**
+ * Live events create sessions for threads this window never opened, such as a
+ * background thread's compaction or turn recovery. Such a session holds only
+ * state the next read restores, so it must never cost an opened thread its
+ * transcript: reopening that thread would then read it again.
+ */
+function holdsTranscript(session: RetainedSession) {
+  return session.response !== undefined || session.loading === true;
 }
 
 export function hasPendingInteraction(session: RetainedSession): boolean {
@@ -94,6 +108,7 @@ export class ThreadSessionCache<T extends RetainedSession> {
     if (!previous || this.retentionSelection !== selected
       || protectedNow !== isProtected(key, previous, selected)
       || Boolean(session.prefetched) !== Boolean(previous.prefetched)
+      || holdsTranscript(session) !== holdsTranscript(previous)
       || (!protectedNow && session.lastTouchedAt !== previous.lastTouchedAt)) {
       this.retain(selected);
     }
@@ -133,8 +148,10 @@ export class ThreadSessionCache<T extends RetainedSession> {
       else if (session.prefetched) prefetched.push([key, session]);
       else viewOnly.push([key, session]);
     }
-    const keep = (pool: Array<[string, T]>, limit: number) => {
-      pool.sort((left, right) => right[1].lastTouchedAt - left[1].lastTouchedAt);
+    const keep = (pool: Array<[string, T]>, limit: number, rankByTranscript: boolean) => {
+      pool.sort((left, right) => (rankByTranscript
+        ? Number(holdsTranscript(right[1])) - Number(holdsTranscript(left[1]))
+        : 0) || right[1].lastTouchedAt - left[1].lastTouchedAt);
       for (const [index, [key, session]] of pool.entries()) {
         if (index < limit) retained.set(key, session);
         else {
@@ -143,8 +160,10 @@ export class ThreadSessionCache<T extends RetainedSession> {
         }
       }
     };
-    keep(viewOnly, MAX_VIEW_ONLY_THREADS);
-    keep(prefetched, MAX_PREFETCHED_THREADS);
+    keep(viewOnly, MAX_VIEW_ONLY_THREADS, true);
+    // A read-ahead starts its read only after it takes a slot, so ranking this
+    // pool by transcript would evict every new read-ahead once the pool is full.
+    keep(prefetched, MAX_PREFETCHED_THREADS, false);
     this.sessions = retained;
     this.retentionSelection = selected;
   }

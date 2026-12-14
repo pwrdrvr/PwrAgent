@@ -8974,8 +8974,10 @@ export function useThreadSessionState(params: {
     if (inFlight !== undefined && inFlight !== selectedThreadKeyRef.current) return;
     const targetKey = threadSummaryIdentityKey(target);
     // Anything already cached or loading, and the open thread, has its own
-    // reads; a read-ahead only ever starts a thread's first one.
-    if (targetKey === selectedThreadKeyRef.current || sessionCache.get(targetKey)) return;
+    // reads; a read-ahead only ever starts a thread's first one. A session a
+    // live event created for a thread never read holds no transcript yet.
+    const cached = sessionCache.get(targetKey);
+    if (targetKey === selectedThreadKeyRef.current || cached?.response || cached?.loading) return;
     if (hydrationsRef.current.get(targetKey)?.phase === "loading") return;
     const peerStatus = target.federation?.peerStatus;
     if (peerStatus !== undefined && peerStatus !== "connected") return;

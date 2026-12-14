@@ -62,9 +62,9 @@ afterEach(() => {
  * never push a thread the operator opened out of the window, so reopening
  * one never reads it again.
  *
- * Scope: only read-ahead acts between the two passes. A live event for a
- * thread this window does not hold also takes a viewed slot today; that
- * predates read-ahead and is tracked separately.
+ * Scope: only read-ahead acts between the two passes. Live events for threads
+ * this window does not hold are modeled in
+ * useThreadSessionState.unheld-events-model.property.test.tsx.
  */
 async function replay(steps: Step[]) {
   const reads: string[] = [];
@@ -162,6 +162,32 @@ it("reads each row once while the pointer moves back and forth over a few rows",
       }
     }
     expect(reads).toEqual(rows);
+  } finally {
+    view.unmount();
+  }
+});
+
+it("reads ahead the newest hover once the read-ahead pool is full", async () => {
+  // A full pool holds transcripts. The newest hover takes its slot before its
+  // read starts, so ranking the pool by transcript would evict it on arrival
+  // and no read-ahead past the pool size would ever run.
+  const reads: string[] = [];
+  const desktopApi: DesktopApi = {
+    onAgentEvent: () => () => undefined,
+    readThread: async ({ threadId }) => {
+      reads.push(threadId);
+      return readResponse(threadId);
+    },
+  };
+  const view = renderHook(() => useThreadSessionState({ desktopApi, thread: thread("open") }));
+  try {
+    await act(async () => {});
+    reads.length = 0;
+    for (const id of READ_AHEAD) {
+      vi.advanceTimersByTime(200);
+      await act(async () => { view.result.current.prefetch(thread(id)); });
+    }
+    expect(reads).toEqual(READ_AHEAD);
   } finally {
     view.unmount();
   }
