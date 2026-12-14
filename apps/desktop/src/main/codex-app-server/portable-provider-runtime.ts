@@ -1,5 +1,6 @@
 import {
   LOCAL_CODEX_PROVIDER_STREAM_IDLE_TIMEOUT_MS,
+  usesPortableCodexToolDiscovery,
   type CodexModelProviderSettings,
 } from "@pwragent/shared/codex-model-providers";
 import { Readable } from "node:stream";
@@ -71,4 +72,104 @@ export async function preparePortableProviderRuntime(
       close,
     };
   } catch (error) { await close(); throw error; }
+}
+
+export type PreparedProviderRuntime = {
+  overrides: string[];
+  close: () => Promise<void>;
+  portableDiscovery: boolean;
+};
+
+/**
+ * Coordinates one custom Codex provider client's runtime preparation and cleanup.
+ * Keeps `isPortableDiscovery()` aligned with the active prepared runtime across
+ * discovery changes, prepare failures, concurrent releases, and API-key rotations.
+ */
+export function createProviderRuntimeResourceController(options: {
+  provider: CodexModelProviderSettings;
+  resolveProvider: (provider: CodexModelProviderSettings) => Promise<CodexModelProviderSettings>;
+  preparePortable?: (
+    provider: CodexModelProviderSettings,
+    apiKey?: string,
+  ) => Promise<{ overrides: string[]; close: () => Promise<void> }>;
+  prepareBonsai?: (
+    provider: CodexModelProviderSettings,
+    apiKey?: string,
+  ) => Promise<{ overrides: string[]; close: () => Promise<void> }>;
+  prepareDirect?: (
+    provider: CodexModelProviderSettings,
+  ) => Promise<{ overrides: string[]; close: () => Promise<void> }>;
+}): {
+  isPortableDiscovery: () => boolean;
+  acquire: (apiKey?: string) => Promise<PreparedProviderRuntime>;
+  release: () => Promise<void>;
+} {
+  const preparePortable = options.preparePortable ?? preparePortableProviderRuntime;
+  const prepareBonsai = options.prepareBonsai ?? prepareBonsaiRuntime;
+  const prepareDirect = options.prepareDirect ?? prepareProviderModelRuntime;
+  const defaultPortable = usesPortableCodexToolDiscovery(options.provider);
+  let portableDiscovery = defaultPortable;
+  let resources: Promise<PreparedProviderRuntime> | undefined;
+  let preparedApiKey: string | undefined;
+  let hasPreparedApiKey = false;
+  let cleanup = Promise.resolve();
+  let generation = 0;
+
+  const release = (): Promise<void> => {
+    generation += 1;
+    const previous = resources;
+    resources = undefined;
+    preparedApiKey = undefined;
+    hasPreparedApiKey = false;
+    portableDiscovery = defaultPortable;
+    cleanup = cleanup.then(async () => {
+      const runtime = await previous?.catch(() => undefined);
+      await runtime?.close();
+    });
+    return cleanup;
+  };
+
+  const acquire = async (apiKey?: string): Promise<PreparedProviderRuntime> => {
+    if (resources && hasPreparedApiKey && preparedApiKey !== apiKey) {
+      await release();
+    }
+    await cleanup;
+    const activeGeneration = generation;
+    if (!resources) {
+      hasPreparedApiKey = true;
+      preparedApiKey = apiKey;
+      resources = Promise.resolve()
+        .then(() => options.resolveProvider(options.provider))
+        .then(async (configured) => {
+          if (generation !== activeGeneration) {
+            throw new Error("Provider runtime was released during preparation.");
+          }
+          const usePortable = usesPortableCodexToolDiscovery(configured);
+          const prepared = usePortable
+            ? await preparePortable(configured, apiKey)
+            : configured.compatibility === "bonsai"
+              ? await prepareBonsai(configured, apiKey)
+              : await prepareDirect(configured);
+          return { ...prepared, portableDiscovery: usePortable };
+        });
+    }
+    const active = resources;
+    try {
+      const prepared = await active;
+      if (generation !== activeGeneration) {
+        throw new Error("Provider runtime was released during preparation.");
+      }
+      portableDiscovery = prepared.portableDiscovery;
+      return prepared;
+    } catch (error) {
+      if (resources === active) await release();
+      throw error;
+    }
+  };
+
+  return {
+    isPortableDiscovery: () => portableDiscovery,
+    acquire,
+    release,
+  };
 }

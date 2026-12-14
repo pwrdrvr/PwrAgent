@@ -239,17 +239,20 @@ export function normalizeConfigDomains(params: {
                 enabled,
                 provider,
                 configOverrides: config.models?.codex?.configOverrides,
-                // Ordinary model lists and rates do not change a launch. An
-                // isolated compatibility runtime also owns its model catalog.
+                // Rates do not change a launch. Every custom provider runs an
+                // isolated runtime with its own model catalog, context budget,
+                // and discovery mode, so changes to those reconnect at idle.
                 codexModelProviders: config.models?.codex?.providers?.map(
-                  (entry) => `${entry.id}\u0000${entry.name}\u0000${entry.baseUrl}\u0000${entry.apiKeyId ?? ""}`
-                    + (entry.compatibility || entry.toolDiscovery || entry.modelMetadata?.length ? `\u0000${JSON.stringify({
-                        compatibility: entry.compatibility,
-                        toolDiscovery: entry.toolDiscovery,
-                        models: entry.models,
-                        catalogPath: entry.catalogPath,
-                        modelMetadata: entry.modelMetadata,
-                      })}` : ""),
+                  (entry) => `${entry.id}\u0000${entry.name}\u0000${entry.baseUrl}\u0000${entry.apiKeyId ?? ""}\u0000${JSON.stringify({
+                    compatibility: entry.compatibility,
+                    toolDiscovery: entry.toolDiscovery,
+                    models: entry.models,
+                    discoverModels: entry.discoverModels,
+                    local: entry.local,
+                    contextWindowCap: entry.contextWindowCap,
+                    catalogPath: entry.catalogPath,
+                    modelMetadata: entry.modelMetadata,
+                  })}`,
                 ),
               }),
             }

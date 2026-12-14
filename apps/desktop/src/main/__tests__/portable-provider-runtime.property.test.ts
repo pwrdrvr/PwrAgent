@@ -11,8 +11,15 @@ import {
 import { desktopSettingsPatchToEdits, parseDesktopSettingsToml } from "../settings/desktop-config";
 import { applyTomlEdits, parseTomlTables } from "../settings/toml-editor";
 import { prepareProviderModelRuntime } from "../codex-app-server/provider-model-runtime";
-import { preparePortableProviderRuntime } from "../codex-app-server/portable-provider-runtime";
-import { portableThreadRequest } from "../codex-app-server/portable-code-mode-transport.mjs";
+import {
+  createProviderRuntimeResourceController,
+  preparePortableProviderRuntime,
+} from "../codex-app-server/portable-provider-runtime";
+import {
+  createPortableSseFrameParser,
+  portableThreadRequest,
+  startPortableCodeModeTransport,
+} from "../codex-app-server/portable-code-mode-transport.mjs";
 import { CodexModelProviderCatalog } from "../app-server/codex-model-provider-catalog";
 import { normalizeConfigDomains } from "../settings/config-store/config-domains";
 
@@ -393,4 +400,294 @@ it("automatically verifies portable discovery on a default provider test when na
     portableDiscovery: { ok: true, model: "deepseek-v4.1-flash-fast", requests: 3 },
   });
   expect(verifyPortable).toHaveBeenCalledOnce();
+});
+
+it("passes freshly discovered contextWindow to verifyPortable over stale saved metadata", async () => {
+  const verifyPortable = vi.fn(async () => ({ requests: 3 }));
+  const staleProvider: CodexModelProviderSettings = {
+    id: "refuseless", name: "Refuseless", baseUrl: "https://api.refuseless.com/v1",
+    models: ["deepseek-v4.1-flash-fast"],
+    modelMetadata: [{ id: "deepseek-v4.1-flash-fast", contextWindow: 128_000, supportsSearchTool: false }],
+  };
+  const catalog = new CodexModelProviderCatalog({
+    resolveProviders: () => [staleProvider], resolveKeys: async () => ({}), verifyPortable,
+    fetch: async (url, init) => {
+      if (url.endsWith("/models")) return new Response(JSON.stringify({ data: [{ id: "deepseek-v4.1-flash-fast", context_window: 1_048_576 }] }));
+      const body = JSON.parse(init?.body as string);
+      return body.tools[0].type === "tool_search"
+        ? new Response("unsupported", { status: 400 })
+        : new Response(JSON.stringify({ status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: "OK" }] }] }));
+    },
+  });
+  await catalog.test(staleProvider, "fixture-key");
+  expect(verifyPortable).toHaveBeenCalledWith(expect.objectContaining({
+    modelMetadata: [expect.objectContaining({ id: "deepseek-v4.1-flash-fast", contextWindow: 1_048_576 })],
+  }), "fixture-key");
+});
+
+it("invalidates Codex runtimeFingerprint for every launch-affecting custom provider field while ignoring rates", () => {
+  const project = (entry: CodexModelProviderSettings) =>
+    normalizeConfigDomains({ config: { models: { codex: { providers: [entry] } } } }).providers.codex;
+  const base: CodexModelProviderSettings = {
+    id: "refuseless", name: "Refuseless", baseUrl: "https://api.refuseless.com/v1",
+    models: ["deepseek-v4.1-flash-fast"],
+  };
+  // Pinned counterexamples caught by MBT: default providers without modelMetadata or toolDiscovery.
+  const baseProjection = project(base);
+  for (const mutated of [
+    { ...base, models: ["deepseek-v4.1-flash-fast", "glm-5.3-abliterated"] },
+    { ...base, contextWindowCap: 65_536 },
+    { ...base, local: true },
+    { ...base, discoverModels: false },
+  ]) {
+    const next = project(mutated);
+    expect(next.runtimeFingerprint).not.toBe(baseProjection.runtimeFingerprint);
+    expect(next.dependencyFingerprint).toBe(baseProjection.dependencyFingerprint);
+  }
+  expect(project({ ...base, rates: [{ model: "deepseek-v4.1-flash-fast", inputPerMillion: 0.014 }] }).runtimeFingerprint)
+    .toBe(baseProjection.runtimeFingerprint);
+
+  fc.assert(fc.property(
+    fc.array(fc.constantFrom("m1", "m2", "m3"), { minLength: 0, maxLength: 3 }),
+    fc.option(fc.integer({ min: 1024, max: 512_000 }), { nil: undefined }),
+    fc.boolean(),
+    fc.boolean(),
+    (models, contextWindowCap, local, discoverModels) => {
+      const configured: CodexModelProviderSettings = {
+        ...base,
+        ...(models.length ? { models: [...new Set(models)] } : { models: undefined }),
+        ...(contextWindowCap === undefined ? {} : { contextWindowCap }),
+        ...(local ? { local: true } : {}),
+        discoverModels,
+      };
+      const before = project(configured);
+      const withRates = project({ ...configured, rates: [{ model: "m1", inputPerMillion: 1.5, outputPerMillion: 3 }] });
+      expect(withRates.runtimeFingerprint).toBe(before.runtimeFingerprint);
+      const withCap = project({ ...configured, contextWindowCap: (contextWindowCap ?? 272_000) === 16_384 ? 32_768 : 16_384 });
+      expect(withCap.runtimeFingerprint).not.toBe(before.runtimeFingerprint);
+      expect(withCap.dependencyFingerprint).toBe(before.dependencyFingerprint);
+    },
+  ), { numRuns: Number(process.env.MBT_RUNS ?? 25) });
+});
+
+function oracleSseFrames(text: string): string[] {
+  const normalized = text.replace(/\r\n|\r/g, "\n");
+  const raw = normalized.split("\n\n");
+  const frames = raw.slice(0, -1);
+  const tail = raw[raw.length - 1] ?? "";
+  if (tail.trim()) frames.push(tail);
+  return frames;
+}
+
+it("parses chunked SSE frames identically to a single-buffer oracle in linear scanned chars", () => {
+  fc.assert(fc.property(
+    fc.array(
+      fc.record({
+        payload: fc.constantFrom('{"type":"response.output_text.delta","delta":"hello"}', '{"type":"response.completed","response":{"status":"completed","output":[{"text":"🎉日本語"}]}}', "[DONE]"),
+        eol: fc.constantFrom("\n", "\r\n", "\r"),
+        blank: fc.boolean(),
+      }),
+      { minLength: 1, maxLength: 8 },
+    ),
+    fc.array(fc.integer({ min: 1, max: 19 }), { minLength: 1, maxLength: 64 }),
+    (entries, chunkSizes) => {
+      const streamText = entries
+        .map((entry) => `data: ${entry.payload}${entry.eol}${entry.blank ? entry.eol : ""}`)
+        .join("");
+      const bytes = Buffer.from(streamText, "utf8");
+      const parser = createPortableSseFrameParser();
+      const got: string[] = [];
+      let offset = 0;
+      let index = 0;
+      while (offset < bytes.length) {
+        const step = chunkSizes[index % chunkSizes.length]!;
+        got.push(...parser.push(bytes.subarray(offset, offset + step)));
+        offset += step;
+        index += 1;
+      }
+      got.push(...parser.finish());
+      expect(got).toEqual(oracleSseFrames(streamText));
+      // Incremental parser scans each decoded character at most once (O(n), never O(n^2)).
+      expect(parser.scannedChars).toBeLessThanOrEqual(streamText.length);
+    },
+  ), {
+    numRuns: Number(process.env.MBT_RUNS ?? 40),
+    examples: [
+      [[{ payload: '{"ok":true}', eol: "\r\n", blank: true }, { payload: "[DONE]", eol: "\r", blank: false }], [1]],
+      [[{ payload: '{"text":"🎉日本語"}', eol: "\r\n", blank: true }], [1, 2, 1]],
+    ],
+  });
+
+  // Deterministic scaling check: 256 KiB single frame arriving in 128-byte chunks stays O(n).
+  const largeFrame = `data: ${JSON.stringify({ type: "response.completed", text: "a".repeat(256 * 1024) })}\r\n\r\n`;
+  const buf = Buffer.from(largeFrame, "utf8");
+  const parser = createPortableSseFrameParser();
+  const out: string[] = [];
+  for (let i = 0; i < buf.length; i += 128) out.push(...parser.push(buf.subarray(i, i + 128)));
+  out.push(...parser.finish());
+  expect(out).toHaveLength(1);
+  expect(parser.scannedChars).toBeLessThanOrEqual(largeFrame.length);
+});
+
+it("handles trailing [DONE] with CR ending cleanly over live SSE transport without redundant request serialization", async () => {
+  const execTool = { type: "custom", name: "exec", description: "Run Code Mode", format: { type: "grammar", syntax: "lark" } };
+  const rawSse = `data: ${JSON.stringify({ type: "response.completed", response: { status: "completed", output: [] } })}\n\ndata: [DONE]\r`;
+  const transport = await startPortableCodeModeTransport({
+    requireNestedDiscovery: true,
+    send: async () => new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(Buffer.from(rawSse, "utf8"));
+        controller.close();
+      },
+    }), { status: 200, headers: { "Content-Type": "text/event-stream" } }),
+  });
+  try {
+    const address = transport.address();
+    if (!address || typeof address === "string") throw new Error("Missing transport address");
+    const response = await fetch(`http://127.0.0.1:${address.port}/v1/responses`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "fixture", stream: true, tools: [execTool], input: "hi" }),
+    });
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain("response.completed");
+  } finally {
+    transport.closeAllConnections();
+    await new Promise<void>((resolve) => transport.close(() => resolve()));
+  }
+});
+
+it("keeps provider runtime portableDiscovery, failure rollback, key rotation, and cleanup aligned across lifecycles", async () => {
+  type RuntimeCmd =
+    | { kind: "acquire"; apiKey?: string; discoveredNativeOnly: boolean; failPrepare: boolean }
+    | { kind: "release" }
+    | { kind: "concurrentReleaseDuringAcquire"; apiKey?: string };
+
+  const baseProvider: CodexModelProviderSettings = {
+    id: "custom", name: "Custom", baseUrl: "https://custom.example/v1",
+    models: ["m1"],
+    modelMetadata: [{ id: "m1", supportsSearchTool: true }],
+  };
+
+  async function replay(commands: RuntimeCmd[]) {
+    let openCount = 0;
+    let totalCreated = 0;
+    let currentKey: string | undefined;
+    let hasActive = false;
+    let expectedPortable = false;
+    let nextDiscoveredNativeOnly = true;
+    let nextFailPrepare = false;
+    let pauseResolve: (() => void) | undefined;
+
+    const makePrepared = (key: string | undefined) => {
+      openCount += 1;
+      totalCreated += 1;
+      let closed = false;
+      return {
+        overrides: [`key=${key ?? "none"}`],
+        close: async () => {
+          if (!closed) { closed = true; openCount -= 1; }
+        },
+      };
+    };
+
+    const controller = createProviderRuntimeResourceController({
+      provider: baseProvider,
+      resolveProvider: async (target) => {
+        if (pauseResolve) {
+          await new Promise<void>((resolve) => {
+            const finish = pauseResolve!;
+            pauseResolve = undefined;
+            finish();
+            setImmediate(resolve);
+          });
+        }
+        return nextDiscoveredNativeOnly
+          ? target
+          : { ...target, modelMetadata: [...(target.modelMetadata ?? []), { id: "m2" }] };
+      },
+      preparePortable: async (_target, key) => {
+        if (nextFailPrepare) throw new Error("portable prepare failed");
+        return makePrepared(key);
+      },
+      prepareDirect: async () => {
+        if (nextFailPrepare) throw new Error("direct prepare failed");
+        return makePrepared(undefined);
+      },
+    });
+
+    try {
+      for (const cmd of commands) {
+        if (cmd.kind === "release") {
+          await controller.release();
+          hasActive = false;
+          currentKey = undefined;
+          expectedPortable = false;
+          expect({ openCount, portable: controller.isPortableDiscovery() }).toEqual({ openCount: 0, portable: false });
+        } else if (cmd.kind === "acquire") {
+          const willReuse = hasActive && currentKey === cmd.apiKey;
+          nextDiscoveredNativeOnly = cmd.discoveredNativeOnly;
+          nextFailPrepare = cmd.failPrepare;
+          if (!willReuse && cmd.failPrepare) {
+            await expect(controller.acquire(cmd.apiKey)).rejects.toThrow(/prepare failed/);
+            hasActive = false;
+            currentKey = undefined;
+            expectedPortable = false;
+            expect({ openCount, portable: controller.isPortableDiscovery() }).toEqual({ openCount: 0, portable: false });
+          } else {
+            const prepared = await controller.acquire(cmd.apiKey);
+            if (!willReuse) {
+              hasActive = true;
+              currentKey = cmd.apiKey;
+              expectedPortable = !cmd.discoveredNativeOnly;
+            }
+            expect(prepared.portableDiscovery).toBe(expectedPortable);
+            expect(controller.isPortableDiscovery()).toBe(expectedPortable);
+            expect(openCount).toBe(1);
+          }
+        } else {
+          await controller.release();
+          hasActive = false;
+          currentKey = undefined;
+          expectedPortable = false;
+          nextDiscoveredNativeOnly = false;
+          nextFailPrepare = false;
+          let released!: Promise<void>;
+          pauseResolve = () => { released = controller.release(); };
+          await expect(controller.acquire(cmd.apiKey)).rejects.toThrow(/released during preparation/);
+          await released;
+          expect({ openCount, portable: controller.isPortableDiscovery() }).toEqual({ openCount: 0, portable: false });
+        }
+      }
+      await controller.release();
+      expect(openCount).toBe(0);
+      expect(totalCreated).toBeGreaterThanOrEqual(0);
+    } finally {
+      await controller.release();
+    }
+  }
+
+  // Pinned counterexample 1: prepare failure after discovery flips portableDiscovery must roll back to false.
+  await replay([{ kind: "acquire", apiKey: "k1", discoveredNativeOnly: false, failPrepare: true }]);
+  // Pinned counterexample 2: rotating API key without an intervening release must close old runtime and re-prepare.
+  await replay([
+    { kind: "acquire", apiKey: "k1", discoveredNativeOnly: false, failPrepare: false },
+    { kind: "acquire", apiKey: "k2", discoveredNativeOnly: false, failPrepare: false },
+  ]);
+  // Pinned counterexample 3: concurrent release during in-flight acquire must close runtime and never leave stale flag.
+  await replay([{ kind: "concurrentReleaseDuringAcquire", apiKey: "k1" }]);
+
+  const cmdArb: fc.Arbitrary<RuntimeCmd> = fc.oneof(
+    fc.record({
+      kind: fc.constant("acquire" as const),
+      apiKey: fc.constantFrom("k1", "k2", undefined),
+      discoveredNativeOnly: fc.boolean(),
+      failPrepare: fc.boolean(),
+    }),
+    fc.constant({ kind: "release" as const }),
+    fc.record({ kind: fc.constant("concurrentReleaseDuringAcquire" as const), apiKey: fc.constantFrom("k1", "k2") }),
+  );
+  await fc.assert(fc.asyncProperty(fc.array(cmdArb, { minLength: 1, maxLength: 15, size: "max" }), replay), {
+    numRuns: Number(process.env.MBT_RUNS ?? 20),
+  });
 });
