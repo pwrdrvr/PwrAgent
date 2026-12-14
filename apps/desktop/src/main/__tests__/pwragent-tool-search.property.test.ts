@@ -3,7 +3,11 @@ import fc from "fast-check";
 import type { DynamicToolSpec } from "@pwrdrvr/codex-app-server-protocol/v2";
 import { resolveAgentToolCatalogs } from "../agent-tools/agent-tool-catalog-registry";
 import { buildPwrAgentToolSearchDefinition, searchPwrAgentTools } from "../agent-tools/pwragent-tool-search";
-import { CLAUDE_MONITOR_JOB_SUGGESTION, MONITOR_JOB_SUGGESTION } from "../app-server/monitor-job-suggestion";
+import {
+  CLAUDE_MONITOR_JOB_SUGGESTION,
+  MONITOR_JOB_SUGGESTION,
+  TIGHT_POLLING_SUGGESTION,
+} from "../app-server/monitor-job-suggestion";
 
 const catalog: DynamicToolSpec[] = [{
   type: "namespace",
@@ -27,7 +31,7 @@ function syntheticCatalog(sizes: number[]): DynamicToolSpec[] {
 }
 
 describe("PwrAgent tool search relevance and delivery properties", () => {
-  it.each([MONITOR_JOB_SUGGESTION, CLAUDE_MONITOR_JOB_SUGGESTION])(
+  it.each([MONITOR_JOB_SUGGESTION, TIGHT_POLLING_SUGGESTION, CLAUDE_MONITOR_JOB_SUGGESTION])(
     "presents built-in waits before offering a Job Monitor in polling guidance %#",
     (suggestion) => {
       const registration = suggestion.indexOf("manage_thread_dependencies");

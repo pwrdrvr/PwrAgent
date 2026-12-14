@@ -988,6 +988,9 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
         ports.tokenMiserCodeModeGroupingVersion,
       postToolUseExactOutputVersion: () =>
         ports.tokenMiserPostToolUseExactOutputVersion,
+      onCodeModeOutputObserved: (payload) => {
+        threadUsageLedger.observeCodexCodeModeOutput(payload);
+      },
       onFocusedInference: (params) => ports.recordTokenMiserHelperInference(params),
       generateSummary: async (params) => {
         if (!ports.codexClient.generateStructuredObject) {

@@ -186,6 +186,9 @@ export type TokenMiserServiceOptions = {
   onInterceptionStored?: (
     metadata: TokenMiserObjectMetadata,
   ) => void | Promise<void>;
+  onCodeModeOutputObserved?: (
+    payload: TokenMiserCodeModeOutputPayload,
+  ) => void;
   getParentCumulativeInputTokens?: (threadId: string) => number | undefined;
   /**
    * The model whose context the gate is protecting. Resolved at creation and
@@ -407,6 +410,11 @@ export class TokenMiserService {
     payload: TokenMiserCodeModeOutputPayload,
     options: { signal?: AbortSignal } = {},
   ): Promise<TokenMiserPreparedCodeModeReduction | undefined> {
+    try {
+      this.options.onCodeModeOutputObserved?.(payload);
+    } catch {
+      // Polling observation must never block or fail Code Mode reduction.
+    }
     const capturedGroup = this.takeCapturedGroup(payload);
     if (!await this.isEnabledForThread(payload.thread_id)) {
       return undefined;
