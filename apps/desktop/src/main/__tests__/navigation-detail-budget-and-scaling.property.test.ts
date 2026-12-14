@@ -11,6 +11,7 @@ import {
   type ThreadSubAgentSummary,
 } from "@pwragent/shared/contracts/navigation";
 import { expandNavigationRemoteOwner, navigationQueryPageBudgetBytes } from "@pwragent/shared/navigation-remote-owner";
+import { findPrimaryThreadLinkedDirectory } from "@pwragent/shared/navigation-state";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { NavigationDetailService, setNavigationDetailPendingWakesProjector } from "../app-server/navigation-detail-service";
 import { NavigationWindowPageDeltas } from "../app-server/navigation-window-page-deltas";
@@ -282,6 +283,120 @@ describe("navigation detail budget and scaling invariants", () => {
     expect(nearLimit.thread?.pendingWakesIncomplete).toBe(true);
   });
 
+  it("matches findPrimaryThreadLinkedDirectory for handoff, subdirectory, and slash-variant projectKeys under primary scope", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.integer({ min: 4, max: 18 }),
+        fc.integer({ min: 1, max: 17 }),
+        fc.constantFrom("exact", "subdir", "trailing-slash", "windows-sep", "handoff"),
+        async (dirCount, rawPrimaryIdx, mode) => {
+          const primaryIdx = rawPrimaryIdx % dirCount;
+          const directories: NavigationThreadSummary["linkedDirectories"] = Array.from({ length: dirCount }, (_, index) => ({
+            id: mode === "handoff" && index === primaryIdx ? `pwragent-handoff:ws-${index}` : `dir-${index}`,
+            kind: "local" as const,
+            label: `repo-${index}`,
+            path: `/Users/dev/repos/repo-${index}`,
+          }));
+          const chosenPath = directories[primaryIdx]!.path;
+          const projectKey = mode === "exact"
+            ? chosenPath
+            : mode === "subdir"
+              ? `${chosenPath}/packages/core`
+              : mode === "trailing-slash"
+                ? `${chosenPath}/`
+                : mode === "windows-sep"
+                  ? `${chosenPath.replaceAll("/", "\\")}\\packages\\core\\`
+                  : directories[Math.min(dirCount - 1, (primaryIdx + 1) % dirCount)]!.path;
+          const selected: NavigationThreadSummary = {
+            ...makeMultiRepoThread(0),
+            projectKey,
+            linkedDirectories: directories,
+          };
+          const probed: string[] = [];
+          const service = makeDetailService({
+            getThread: () => selected,
+            readGitStatus: async (directoryPath) => {
+              probed.push(directoryPath);
+              return { currentBranch: `branch:${directoryPath}` };
+            },
+          });
+          const detail = await service.readSelectedDetail({
+            protocol: 2,
+            ref: { backend: "codex", threadId: selected.id },
+            includeWorkspaceConfiguration: true,
+            workspaceDirectoryScope: "primary",
+          });
+          const expectedPrimary = findPrimaryThreadLinkedDirectory(directories, projectKey) ?? directories[0]!;
+          expect(probed.length).toBeLessThanOrEqual(3);
+          expect(detail.workspaceDirectories?.[0]?.key).toBe(expectedPrimary.id);
+          expect(detail.workspaceDirectories?.[0]?.gitStatus?.currentBranch).toBe(`branch:${expectedPrimary.path}`);
+          // Also retains exact match and linkedDirectories[0] when distinct.
+          const exactMatch = directories.find((dir) => (dir.worktreePath ?? dir.path) === projectKey);
+          if (exactMatch) {
+            expect(detail.workspaceDirectories?.some((dir) => dir.key === exactMatch.id)).toBe(true);
+          }
+          expect(detail.workspaceDirectories?.some((dir) => dir.key === directories[0]!.id)).toBe(true);
+        },
+      ),
+      { numRuns: Math.max(25, Math.floor(Number(process.env.MBT_RUNS ?? "40") / 4)) },
+    );
+  });
+
+  it("does not let pageable secondary workspaceDirectories starve live activeSubAgents or pendingWakes", async () => {
+    const selected = makeMultiRepoThread(3);
+    const liveCards: ThreadSubAgentSummary[] = Array.from({ length: 15 }, (_, index) => ({
+      monitorId: `live-stop-control-${index}`,
+      task: `Active worker ${index} requiring composer Stop control ${"w".repeat(320)}`,
+      status: "running",
+      monitorThreadId: `worker-thread-${index}`,
+      monitorTurnId: `worker-turn-${index}`,
+      createdAt: 10 + index,
+      updatedAt: 20 + index,
+    }));
+    setNavigationDetailPendingWakesProjector(async () => ({
+      wakes: Array.from({ length: 4 }, (_, index) => ({
+        kind: "scheduled_action" as const,
+        key: `scheduled_action:w-${index}`,
+        actionId: `w-${index}`,
+        actionKind: "turn" as const,
+        status: "scheduled" as const,
+        displayText: `scheduled wake ${index}`,
+        createdAt: 1,
+        wakesAt: 100 + index,
+        createdBy: "operator" as const,
+        durable: true,
+        stop: "cancel" as const,
+      })),
+    }));
+    // Each of the 3 directories is ~84.5 KiB -> ~253.5 KiB total, fitting inside 252 KiB
+    // on a ~1.5 KiB envelope if admitted before previews (~3 KiB leftover), which previously
+    // starved the ~7 KiB of live activeSubAgents and ~1.2 KiB of pendingWakes.
+    const bigStatus: NavigationDirectoryGitStatus = {
+      currentBranch: "main",
+      recentCommits: [{ sha: "12345678", shortSha: "1234567", subject: "r".repeat(84_500) }],
+    };
+    const service = makeDetailService({
+      getThread: () => selected,
+      readGitStatus: async () => bigStatus,
+      activeCards: () => liveCards,
+    });
+    const detail = await service.readSelectedDetail(
+      {
+        protocol: 2,
+        ref: { backend: "codex", threadId: selected.id },
+        includeWorkspaceConfiguration: true,
+      },
+      { includePendingWakes: true },
+    );
+    expect(Buffer.byteLength(JSON.stringify(detail), "utf8")).toBeLessThanOrEqual(NAVIGATION_QUERY_MAX_RESULT_BYTES);
+    expect(detail.workspaceDirectories?.[0]?.key).toBe("repo-0");
+    expect(detail.thread?.activeSubAgents).toHaveLength(15);
+    expect(detail.thread?.activeSubAgentsIncomplete).toBeUndefined();
+    expect(detail.thread?.pendingWakes).toHaveLength(4);
+    expect(detail.workspaceDirectoriesIncomplete).toBe(true);
+    expect(detail.workspaceDirectories!.length).toBeLessThan(3);
+  });
+
   it("scales readQueueProjection serialization linearly in O(k) across 25, 50, and 100 entries", () => {
     const counts: number[] = [];
     for (const entryCount of [25, 50, 100]) {
@@ -407,19 +522,113 @@ describe("navigation detail budget and scaling invariants", () => {
     expect(second.entries[0]!.row.id).toBe("t-2");
   });
 
-  it("terminates searchNavigationOwners even when peer error notes exceed the byte budget", async () => {
-    const result = await searchNavigationOwners({
-      request: { query: "test", limit: 8 },
+  it("bounds searchNavigationOwners rows to 252 KiB linearly including incomplete:true and terminates on oversized rows", async () => {
+    const makeSearchRow = (ownerId: string, idx: number, titlePad: string) => ({
+      ref: { backend: "codex" as const, threadId: `${ownerId}-t-${idx}`, ownerInstanceId: ownerId },
+      id: `${ownerId}-t-${idx}`,
+      source: "codex" as const,
+      title: `test match ${idx} ${titlePad}`,
+      titleSource: "explicit" as const,
+      linkedDirectories: [],
+      inbox: { inInbox: false },
+      rowRevision: `rev-${idx}`,
+      ordinaryChildCount: 0,
+      nativeSubAgentGroupPresent: false,
+      queueCount: 0,
+      queueState: "ready" as const,
+    });
+
+    // 1. Candidate rows exceeding 252 KiB (~400 KiB across 8 peers) must be
+    //    linearly admitted up to the exact 252 KiB budget with limit note.
+    const bigPad = "a".repeat(10_000);
+    const overBudget = await searchNavigationOwners({
+      request: { query: "test", limit: 40 },
       owners: Array.from({ length: 8 }, (_, index) => ({
         label: `peer-${index}`,
         target: { scope: "remote" as const, instanceId: `peer-${index}` },
       })),
-      readPage: async () => {
-        throw new Error("x".repeat(600));
+      readPage: async (request): Promise<NavigationQueryPage> => {
+        const ownerId = request.federationTarget?.scope === "remote" ? request.federationTarget.instanceId : "local";
+        return {
+          protocol: 2,
+          queryKey: `search:${ownerId}`,
+          ownerEpoch: "epoch-1",
+          generation: "g1",
+          countsRevision: "c1",
+          counts: { total: 5, unread: 0, active: 0, review: 0 },
+          complete: true,
+          coverage: { state: "complete" },
+          entries: Array.from({ length: 5 }, (_, idx) => ({
+            orderKey: String(idx),
+            placement: { kind: "root" as const },
+            row: makeSearchRow(ownerId, idx, bigPad),
+          })),
+        };
       },
     });
-    expect(result.results).toEqual([]);
-    expect(result.incomplete).toBe(true);
+    expect(Buffer.byteLength(JSON.stringify(overBudget), "utf8")).toBeLessThanOrEqual(NAVIGATION_QUERY_MAX_RESULT_BYTES);
+    expect(overBudget.incomplete).toBe(true);
+    expect(overBudget.notes).toContain("Search results reached the response size limit.");
+    expect(overBudget.results.length).toBeGreaterThan(0);
+    expect(overBudget.results.length).toBeLessThan(40);
+
+    // 2. Exact boundary window (NAVIGATION_QUERY_MAX_RESULT_BYTES - 18, NAVIGATION_QUERY_MAX_RESULT_BYTES]
+    //    when notes is already non-empty: measuring without `,"incomplete":true`
+    //    would overflow 252 KiB by up to 18 bytes.
+    const probeRow = makeSearchRow("peer-0", 0, "");
+    const errorNote = "peer-1: failed";
+    const withoutIncompleteBytes = Buffer.byteLength(
+      JSON.stringify({ results: [probeRow], notes: [errorNote] }),
+      "utf8",
+    );
+    const exactPadLength = NAVIGATION_QUERY_MAX_RESULT_BYTES - withoutIncompleteBytes - 5;
+    const boundaryResult = await searchNavigationOwners({
+      request: { query: "test", limit: 8 },
+      owners: [
+        { label: "peer-0", target: { scope: "remote", instanceId: "peer-0" } },
+        { label: "peer-1", target: { scope: "remote", instanceId: "peer-1" } },
+      ],
+      readPage: async (request): Promise<NavigationQueryPage> => {
+        const ownerId = request.federationTarget?.scope === "remote" ? request.federationTarget.instanceId : "local";
+        if (ownerId === "peer-1") throw new Error("failed");
+        return {
+          protocol: 2,
+          queryKey: `search:${ownerId}`,
+          ownerEpoch: "epoch-1",
+          generation: "g1",
+          countsRevision: "c1",
+          counts: { total: 1, unread: 0, active: 0, review: 0 },
+          complete: true,
+          coverage: { state: "complete" },
+          entries: [{ orderKey: "0", placement: { kind: "root" as const }, row: makeSearchRow(ownerId, 0, "b".repeat(exactPadLength)) }],
+        };
+      },
+    });
+    expect(Buffer.byteLength(JSON.stringify(boundaryResult), "utf8")).toBeLessThanOrEqual(NAVIGATION_QUERY_MAX_RESULT_BYTES);
+    expect(boundaryResult.incomplete).toBe(true);
+    expect(boundaryResult.notes).toContain("Search results reached the response size limit.");
+    expect(boundaryResult.results).toEqual([]);
+
+    // 3. Even a single row exceeding 252 KiB terminates cleanly with empty results.
+    const singleOversized = await searchNavigationOwners({
+      request: { query: "test", limit: 8 },
+      owners: [{ label: "peer-0", target: { scope: "remote", instanceId: "peer-0" } }],
+      readPage: async (): Promise<NavigationQueryPage> => ({
+        protocol: 2,
+        queryKey: "search:peer-0",
+        ownerEpoch: "epoch-1",
+        generation: "g1",
+        countsRevision: "c1",
+        counts: { total: 1, unread: 0, active: 0, review: 0 },
+        complete: true,
+        coverage: { state: "complete" },
+        entries: [{ orderKey: "0", placement: { kind: "root" as const }, row: makeSearchRow("peer-0", 0, "z".repeat(NAVIGATION_QUERY_MAX_RESULT_BYTES)) }],
+      }),
+    });
+    expect(Buffer.byteLength(JSON.stringify(singleOversized), "utf8")).toBeLessThanOrEqual(NAVIGATION_QUERY_MAX_RESULT_BYTES);
+    expect(singleOversized.results).toEqual([]);
+    expect(singleOversized.incomplete).toBe(true);
+    expect(singleOversized.notes).toContain("Search results reached the response size limit.");
   });
 
   it("matches exact FIFO oracle and 252 KiB bound across generated queue pages", () => {

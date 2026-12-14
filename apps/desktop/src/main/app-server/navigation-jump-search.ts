@@ -30,7 +30,10 @@ export async function searchNavigationOwners(params: {
     const resultNotes = [...notes];
     const limitNote = "Search results reached the response size limit.";
     const withNotesBytes = (rows: NavigationRow[], noteList: string[]): number =>
-      Buffer.byteLength(JSON.stringify({ results: rows, notes: noteList }), "utf8");
+      Buffer.byteLength(
+        JSON.stringify({ results: rows, ...(noteList.length ? { notes: noteList, incomplete: true } : {}) }),
+        "utf8",
+      );
     let results = candidates;
     if (withNotesBytes(results, resultNotes) > NAVIGATION_QUERY_MAX_RESULT_BYTES) {
       if (!resultNotes.includes(limitNote)) resultNotes.push(limitNote);

@@ -4962,7 +4962,18 @@ export class MessagingController {
       detail.thread = { ...detail.thread, federation: { ref: { backend: request.ref.backend, threadId: request.ref.threadId, target }, instanceLabel: target.instanceId } };
     }
     let workspaceDirectories = detail.workspaceDirectories;
-    if (request.includeWorkspaceConfiguration && request.workspaceDirectoryScope !== "primary" && detail.workspaceDirectoriesIncomplete) {
+    const needsAllPagedWorkspaces = Boolean(
+      request.includeWorkspaceConfiguration
+      && request.workspaceDirectoryScope !== "primary"
+      && detail.workspaceDirectoriesIncomplete,
+    );
+    const needsPrimaryWorkspacePage = Boolean(
+      request.includeWorkspaceConfiguration
+      && request.workspaceDirectoryScope === "primary"
+      && detail.workspaceDirectoriesIncomplete
+      && (detail.workspaceDirectories?.length ?? 0) === 0,
+    );
+    if (needsAllPagedWorkspaces || needsPrimaryWorkspacePage) {
       for (let restart = 0; restart < 2; restart += 1) {
         let cursor: string | undefined;
         let revision: string | undefined;
@@ -4994,6 +5005,7 @@ export class MessagingController {
             bytes += Buffer.byteLength(JSON.stringify(batch), "utf8");
             if (bytes > 8 * 1024 * 1024) throw new Error("Workspace directory collection exceeds its retained budget.");
             collected.push(...batch);
+            if (needsPrimaryWorkspacePage) break;
             cursor = page.nextCursor;
             if (cursor) seen.add(cursor);
           } while (cursor);

@@ -385,12 +385,13 @@ describe("NavigationDetailService", () => {
   async function checkLiveWorkerAtResponseBoundary(headroom: number, taskUnit: string) {
     const worker = { ...liveMonitor, task: taskUnit.repeat(512), monitorThreadId: "worker-thread", monitorTurnId: "worker-turn" };
     mocks.cards = [worker, ...failedMonitors(1, "Old alert")];
+    const primaryOnly = [{ id: "primary", kind: "local" as const, label: "primary", path: "/repo/primary" }];
     const status = { currentBranch: "main", recentCommits: [{ sha: "12345678", shortSha: "1234567", subject: "" }] };
-    const { detail } = await selectedWithSubAgents({ gitStatus: status });
+    const { detail } = await selectedWithSubAgents({ gitStatus: status, linkedDirectories: primaryOnly });
     const core = { ...detail, thread: { ...detail.thread, activeSubAgents: [] } };
     const coreBytes = Buffer.byteLength(JSON.stringify(core));
-    status.recentCommits[0]!.subject = "a".repeat(Math.floor((NAVIGATION_QUERY_MAX_RESULT_BYTES - coreBytes - headroom) / 3));
-    const { detail: nearLimit } = await selectedWithSubAgents({ gitStatus: status });
+    status.recentCommits[0]!.subject = "a".repeat(NAVIGATION_QUERY_MAX_RESULT_BYTES - coreBytes - headroom);
+    const { detail: nearLimit } = await selectedWithSubAgents({ gitStatus: status, linkedDirectories: primaryOnly });
     const shown = nearLimit.thread?.activeSubAgents?.[0];
     expect(shown).toMatchObject({ monitorId: worker.monitorId, monitorThreadId: worker.monitorThreadId, monitorTurnId: worker.monitorTurnId });
     expect(shown?.task.startsWith(taskUnit)).toBe(true);

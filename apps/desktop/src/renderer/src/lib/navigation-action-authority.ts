@@ -59,11 +59,21 @@ export async function readNavigationActionDetail(params: {
   }
   let workspaceDirectories = detail.workspaceDirectories;
   let workspaceDirectoriesIncomplete = detail.workspaceDirectoriesIncomplete;
-  const needsPagedWorkspaces = Boolean(
+  const needsAllPagedWorkspaces = Boolean(
     params.includeWorkspaceConfiguration
     && params.workspaceDirectoryScope !== "primary"
     && detail.workspaceDirectoriesIncomplete,
   );
+  // If the base detail envelope + primary repo exceeded 252 KiB, even the primary
+  // directory was omitted inline. Page 1 of `workspaceDirectories` starts with
+  // the primary directory in a minimal envelope, preserving O(1) cost.
+  const needsPrimaryWorkspacePage = Boolean(
+    params.includeWorkspaceConfiguration
+    && params.workspaceDirectoryScope === "primary"
+    && detail.workspaceDirectoriesIncomplete
+    && (detail.workspaceDirectories?.length ?? 0) === 0,
+  );
+  const needsPagedWorkspaces = needsAllPagedWorkspaces || needsPrimaryWorkspacePage;
   const values: NavigationDetailCollections = {};
   const token = `navigation-action-collections:${++nextCollectionRead}`;
   let retainedBytes = 0;
@@ -73,6 +83,7 @@ export async function readNavigationActionDetail(params: {
       leasedToken = true;
       const encoder = new TextEncoder();
       let pagedWorkspaces: NavigationWorkspaceDirectory[] | undefined;
+      let pagedIncomplete: true | undefined;
       for (let restart = 0; restart < 2; restart += 1) {
         let cursor: string | undefined;
         let revision: string | undefined;
@@ -108,6 +119,10 @@ export async function readNavigationActionDetail(params: {
               throw new Error("Workspace directory collection exceeds its retained budget.");
             }
             collected.push(...batch);
+            if (needsPrimaryWorkspacePage) {
+              pagedIncomplete = page.complete ? undefined : true;
+              break;
+            }
             cursor = page.nextCursor;
             if (cursor) seen.add(cursor);
           } while (cursor);
@@ -119,7 +134,7 @@ export async function readNavigationActionDetail(params: {
         }
       }
       workspaceDirectories = pagedWorkspaces;
-      workspaceDirectoriesIncomplete = undefined;
+      workspaceDirectoriesIncomplete = pagedIncomplete;
     }
     for (const name of params.collections ?? []) {
       const manifest = detail.collections?.find((entry) => entry.name === name);

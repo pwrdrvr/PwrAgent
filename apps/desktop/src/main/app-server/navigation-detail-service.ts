@@ -1,4 +1,5 @@
 import { readCodexEnvironmentActionRuns } from "@pwragent/shared/codex-environment-action-runs";
+import { findPrimaryThreadLinkedDirectory } from "@pwragent/shared/navigation-state";
 import { createHash } from "node:crypto";
 import type { AppServerBackendKind, AppServerThreadSummary } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ThreadPendingWakesList } from "@pwragent/shared/contracts/thread-pending-wakes";
@@ -56,34 +57,32 @@ const ACTIVE_SUB_AGENT_INCOMPLETE_FLAG_BYTES = Buffer.byteLength(
 const PENDING_WAKES_INCOMPLETE_FLAG_BYTES = Buffer.byteLength(",\"pendingWakesIncomplete\":true", "utf8");
 const WORKSPACE_DIRECTORIES_INCOMPLETE_FLAG_BYTES = Buffer.byteLength(",\"workspaceDirectoriesIncomplete\":true", "utf8");
 
-function primaryWorkspaceDirectory(
-  thread: Pick<AppServerThreadSummary, "linkedDirectories" | "projectKey">,
-) {
-  return thread.linkedDirectories.find(
-    (directory) => (directory.worktreePath ?? directory.path) === thread.projectKey,
-  ) ?? thread.linkedDirectories[0];
-}
-
-/** Put the thread's primary workspace first when `projectKey` matches a later link. */
-function orderWorkspaceDirectories(
-  thread: Pick<AppServerThreadSummary, "linkedDirectories" | "projectKey">,
-): AppServerThreadSummary["linkedDirectories"] {
-  const directories = thread.linkedDirectories;
-  if (directories.length <= 1) return directories;
-  const primary = primaryWorkspaceDirectory(thread);
-  if (!primary || primary === directories[0]) return directories;
-  return [primary, ...directories.filter((directory) => directory !== primary)];
-}
-
-/** Primary directory (plus `linkedDirectories[0]` when distinct) for O(1) detail refreshes. */
+/** Primary directory (plus exact `projectKey` match and `linkedDirectories[0]` when distinct) for O(1) detail refreshes. */
 function selectPrimaryWorkspaceDirectories(
   thread: Pick<AppServerThreadSummary, "linkedDirectories" | "projectKey">,
 ): AppServerThreadSummary["linkedDirectories"] {
   const directories = thread.linkedDirectories;
   if (directories.length <= 1) return directories;
-  const primary = primaryWorkspaceDirectory(thread);
-  if (!primary || primary === directories[0]) return [directories[0]!];
-  return [primary, directories[0]!];
+  const selected: AppServerThreadSummary["linkedDirectories"] = [];
+  const add = (directory: AppServerThreadSummary["linkedDirectories"][number] | undefined): void => {
+    if (directory && !selected.includes(directory)) selected.push(directory);
+  };
+  add(findPrimaryThreadLinkedDirectory(directories, thread.projectKey));
+  add(directories.find((directory) => (directory.worktreePath ?? directory.path) === thread.projectKey));
+  add(directories[0]);
+  return selected;
+}
+
+/** Put the thread's primary workspace(s) first so inline and page-1 reads prioritize them. */
+function orderWorkspaceDirectories(
+  thread: Pick<AppServerThreadSummary, "linkedDirectories" | "projectKey">,
+): AppServerThreadSummary["linkedDirectories"] {
+  const directories = thread.linkedDirectories;
+  if (directories.length <= 1) return directories;
+  const primary = selectPrimaryWorkspaceDirectories(thread);
+  if (primary.length === 1 && primary[0] === directories[0]) return directories;
+  const primarySet = new Set(primary);
+  return [...primary, ...directories.filter((directory) => !primarySet.has(directory))];
 }
 
 /**
@@ -758,36 +757,16 @@ export class NavigationDetailService {
     const previewFlagReserve = (composerCards.length ? ACTIVE_SUB_AGENT_INCOMPLETE_FLAG_BYTES : 0)
       + (pendingWakes?.wakes.length ? PENDING_WAKES_INCOMPLETE_FLAG_BYTES : 0);
 
-    // 1. Keep all probed workspace directories inline when they fit with the
-    //    envelope and preview-flag reserve (zero extra round trips on small
-    //    multi-repo threads). Otherwise prioritize the primary directory first
-    //    so live stop controls and branch switching stay ready on large
-    //    multi-repo threads while remaining directories page cleanly.
-    const allProbedBytes = workspaceDirectories && probedWorkspaceDirectories?.length
-      ? responseBytes(probedWorkspaceDirectories) - 2
-      : 0;
-    const allProbedCoverAll = Boolean(
-      probedWorkspaceDirectories && probedWorkspaceDirectories.length === allWorkspaceDirectories.length,
-    );
-    const allProbedIncompleteFlag = allProbedCoverAll ? 0 : WORKSPACE_DIRECTORIES_INCOMPLETE_FLAG_BYTES;
-    const allProbedFit = Boolean(
-      workspaceDirectories
-      && probedWorkspaceDirectories
-      && probedWorkspaceDirectories.length > 0
-      && usedBytes + allProbedBytes + previewFlagReserve + allProbedIncompleteFlag <= NAVIGATION_QUERY_MAX_RESULT_BYTES,
-    );
+    // 1. Prioritize the primary workspace directory first so branch switching
+    //    stays ready on large multi-repo threads without letting pageable
+    //    secondary directories starve live Stop controls or pending wakes.
     if (workspaceDirectories && probedWorkspaceDirectories && probedWorkspaceDirectories.length > 0) {
-      if (allProbedFit) {
-        workspaceDirectories.push(...probedWorkspaceDirectories);
-        usedBytes += allProbedBytes;
-      } else {
-        const primary = probedWorkspaceDirectories[0]!;
-        const primaryBytes = responseBytes(primary);
-        const needsIncompleteFlag = allWorkspaceDirectories.length > 1 ? WORKSPACE_DIRECTORIES_INCOMPLETE_FLAG_BYTES : 0;
-        if (usedBytes + primaryBytes + previewFlagReserve + needsIncompleteFlag <= NAVIGATION_QUERY_MAX_RESULT_BYTES) {
-          workspaceDirectories.push(primary);
-          usedBytes += primaryBytes;
-        }
+      const primary = probedWorkspaceDirectories[0]!;
+      const primaryBytes = responseBytes(primary);
+      const needsIncompleteFlag = allWorkspaceDirectories.length > 1 ? WORKSPACE_DIRECTORIES_INCOMPLETE_FLAG_BYTES : 0;
+      if (usedBytes + primaryBytes + previewFlagReserve + needsIncompleteFlag <= NAVIGATION_QUERY_MAX_RESULT_BYTES) {
+        workspaceDirectories.push(primary);
+        usedBytes += primaryBytes;
       }
     }
 
@@ -807,7 +786,7 @@ export class NavigationDetailService {
       if (active.incomplete) configuration.activeSubAgentsIncomplete = true;
       if (active.moreInPanel) configuration.activeSubAgentsMoreInPanel = true;
       if (pendingWakes) {
-        const wakes = boundThreadPendingWakes(pendingWakes, Math.max(0, previewBytes - active.addedBytes) + 2);
+        const wakes = boundThreadPendingWakes(pendingWakes, Math.min(64 * 1024, Math.max(0, previewBytes - active.addedBytes) + 2));
         configuration.pendingWakes = wakes.wakes;
         if (wakes.incomplete) configuration.pendingWakesIncomplete = true;
       }
