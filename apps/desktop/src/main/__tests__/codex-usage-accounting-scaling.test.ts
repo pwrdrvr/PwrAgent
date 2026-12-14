@@ -1,3 +1,4 @@
+import { rmSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   AppServerNotification,
@@ -10,8 +11,10 @@ import {
   resetSqliteWriteMetrics,
   SQLITE_WRITE_METRICS_ENV,
 } from "../state/sqlite-write-metrics";
+import { StateDb } from "../state/state-db";
+import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { MockBackendClient } from "./helpers/backend-registry-fixture";
-import { openInMemoryStateDb } from "./sqlite-test-utils";
+import { createTempStateDb, openInMemoryStateDb } from "./sqlite-test-utils";
 
 async function measureGuardianReconciliationScaling(k: number): Promise<{
   listCalls: number;
@@ -453,5 +456,121 @@ describe("Codex usage accounting scaling probes (n / 2n / 4n)", () => {
     expect(n20.turnUsageReads).toBe(1);
     expect(n40.turnUsageReads).toBe(1);
     expect(n80.turnUsageReads).toBe(1);
+  });
+
+  it("enforces checked-in SQLite write budgets for Guardian backfill and scoped compaction flush", async () => {
+    const fixture = createTempStateDb("pwragent-codex-usage-accounting-budget-");
+    const stateDb = StateDb.open(fixture.dbPath);
+    const overlayStore = new SqliteOverlayStore(stateDb);
+    const parentThreadId = "budget-parent";
+    const discovered: AppServerThreadSummary[] = [];
+    const client = new MockBackendClient({
+      threads: [
+        { id: parentThreadId, source: "codex", title: "Budget parent", titleSource: "explicit", linkedDirectories: [] },
+        { id: "budget-other-thread", source: "codex", title: "Other", titleSource: "explicit", linkedDirectories: [] },
+      ],
+      nativeSubAgentThreads: discovered,
+    });
+    (client as unknown as { readThreadPricingSnapshot?: () => Promise<unknown> }).readThreadPricingSnapshot = vi.fn(
+      async () => ({
+        model: "codex-auto-review",
+        tokens: {
+          inputTokens: 20_000,
+          cachedInputTokens: 12_000,
+          uncachedInputTokens: 8_000,
+          outputTokens: 500,
+          totalTokens: 20_500,
+        },
+      }),
+    );
+    const registry = createDesktopBackendRegistry({
+      codexClient: client as never,
+      overlayStore,
+    });
+
+    try {
+      // 1. Guardian autoApprovalReview backfill write budget (1 item/completed -> 1 Guardian usage row).
+      discovered.push({
+        id: "guardian-budget-1",
+        source: "codex",
+        title: "Guardian budget",
+        titleSource: "fallback",
+        linkedDirectories: [],
+        model: "codex-auto-review",
+        reasoningEffort: "low",
+        updatedAt: 1_760_000_001_000,
+        codexInternalSubAgent: { kind: "guardian_review", parentThreadId },
+      });
+      stateDb.raw.pragma("wal_autocheckpoint=0");
+      stateDb.raw.pragma("wal_checkpoint(TRUNCATE)");
+      resetSqliteWriteMetrics();
+
+      const guardianMeasurement = await measureSqliteWrites(async () => {
+        await client.emit({
+          method: "item/completed",
+          params: {
+            threadId: parentThreadId,
+            turnId: "budget-turn-1",
+            item: {
+              id: "auto-review-budget-1",
+              type: "autoApprovalReview",
+              text: "Auto review: Approved",
+              data: {
+                status: "completed",
+                guardianReview: {
+                  reviewId: "rev-budget-1",
+                  threadId: parentThreadId,
+                  status: "approved",
+                  actionSummary: "Shell command",
+                },
+              },
+            },
+          },
+        });
+      });
+      expectSqliteWriteBudget({
+        note: "1 Codex item/completed (autoApprovalReview) backfilling 1 new Guardian sub-agent usage line",
+        scenario: "codex-guardian-auto-approval-review-backfill",
+        writes: guardianMeasurement.writes,
+      });
+
+      // 2. Scoped compaction flush write budget (2 active threads pending, 1 thread compacts -> only compacting thread flushed + compaction marker).
+      for (const [tid, turnId] of [
+        [parentThreadId, "budget-turn-2"],
+        ["budget-other-thread", "other-turn-1"],
+      ] as const) {
+        await client.emit({ method: "turn/started", params: { threadId: tid, turnId, turn: { id: turnId } } });
+        await client.emit({
+          method: "thread/tokenUsage/updated",
+          params: {
+            threadId: tid,
+            turnId,
+            model: "gpt-5.4",
+            tokenUsage: {
+              total: { inputTokens: 10_000, cachedInputTokens: 4_000, outputTokens: 500, reasoningOutputTokens: 0, totalTokens: 10_500 },
+              last: { inputTokens: 10_000, cachedInputTokens: 4_000, outputTokens: 500, reasoningOutputTokens: 0, totalTokens: 10_500 },
+            },
+          },
+        });
+      }
+      stateDb.raw.pragma("wal_checkpoint(TRUNCATE)");
+      resetSqliteWriteMetrics();
+
+      const compactionMeasurement = await measureSqliteWrites(async () => {
+        await client.emit({
+          method: "thread/compacted",
+          params: { threadId: parentThreadId, turnId: "budget-turn-2" },
+        });
+      });
+      expectSqliteWriteBudget({
+        note: "1 Codex thread/compacted flushing only the compacting thread's pending usage line plus recording the compaction marker while another active thread remains buffered",
+        scenario: "codex-compaction-scoped-usage-flush",
+        writes: compactionMeasurement.writes,
+      });
+    } finally {
+      await registry.close();
+      stateDb.close();
+      rmSync(fixture.tempDir, { recursive: true, force: true });
+    }
   });
 });

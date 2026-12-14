@@ -4600,7 +4600,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     return lines;
   }
 
-  /** Latest non-superseded turn cumulative high-water mark for cold restart hydration. */
+  /** Latest non-superseded turn cumulative state for cold restart hydration. */
   async readThreadLatestCumulativeUsage(params: {
     backend: AppServerBackendKind;
     threadId: string;
@@ -4612,10 +4612,13 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     outputTokens: number;
     reasoningOutputTokens: number;
     totalTokens: number;
+    priorHighWaterTotal?: number;
   } | undefined> {
     const rows = prepareSqliteRead(
       this.stateDb.raw,
-      `SELECT turn_id,
+      `SELECT rowid,
+              created_at,
+              turn_id,
               cumulative_input_tokens,
               cumulative_cached_input_tokens,
               cumulative_uncached_input_tokens,
@@ -4636,6 +4639,8 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         ORDER BY created_at DESC, usage_line_id DESC
         LIMIT 8`,
     ).all(params) as Array<{
+      rowid: number;
+      created_at: number;
       turn_id: string;
       cumulative_input_tokens: number;
       cumulative_cached_input_tokens: number | null;
@@ -4644,9 +4649,22 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       cumulative_reasoning_output_tokens: number | null;
       cumulative_total_tokens: number;
     }>;
+    // Pick the most recent turn chronologically (created_at DESC, rowid DESC)
+    // rather than MAX(cumulative_total_tokens), so a post-reset turn does not
+    // hydrate an older, larger pre-reset watermark. Also surface any higher
+    // pre-reset cumulative total from earlier rows so post-restart stale
+    // pre-reset snapshot rejection retains the pre-reset baseline.
     let best: (typeof rows)[number] | undefined;
+    let maxTotal = 0;
     for (const row of rows) {
-      if (!best || row.cumulative_total_tokens > best.cumulative_total_tokens) {
+      if (row.cumulative_total_tokens > maxTotal) {
+        maxTotal = row.cumulative_total_tokens;
+      }
+      if (
+        !best
+        || row.created_at > best.created_at
+        || (row.created_at === best.created_at && row.rowid > best.rowid)
+      ) {
         best = row;
       }
     }
@@ -4662,6 +4680,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       outputTokens: best.cumulative_output_tokens ?? 0,
       reasoningOutputTokens: best.cumulative_reasoning_output_tokens ?? 0,
       totalTokens: best.cumulative_total_tokens,
+      ...(maxTotal > best.cumulative_total_tokens ? { priorHighWaterTotal: maxTotal } : {}),
     };
   }
 
@@ -14960,12 +14979,15 @@ function mergeThreadUsageLineForUpsert(
       (line.cumulativeReasoningOutputTokens ?? 0) - (existing.cumulativeReasoningOutputTokens ?? 0);
     if (deltaCumTotal <= 0 && line.totalTokens < existing.totalTokens) {
       // Out-of-order stale snapshot (or post-reset redelivery at the same
-      // cumulative watermark): keep the monotonic durable token and cumulative
-      // totals while allowing status or metadata updates (such as completedAt).
+      // cumulative watermark): keep the monotonic durable token, cumulative,
+      // cost, and pricing-provenance fields while allowing status or metadata
+      // updates (such as completedAt) to land.
       effectiveLine = {
         ...line,
-        cachedInputTokens: existing.cachedInputTokens,
+        cacheWriteInputCostMicros: existing.cacheWriteInputCostMicros,
         cacheWriteInputTokens: existing.cacheWriteInputTokens,
+        cachedInputCostMicros: existing.cachedInputCostMicros,
+        cachedInputTokens: existing.cachedInputTokens,
         cumulativeCachedInputTokens: existing.cumulativeCachedInputTokens,
         cumulativeCacheWriteInputTokens: existing.cumulativeCacheWriteInputTokens,
         cumulativeInputTokens: existing.cumulativeInputTokens,
@@ -14973,12 +14995,22 @@ function mergeThreadUsageLineForUpsert(
         cumulativeReasoningOutputTokens: existing.cumulativeReasoningOutputTokens,
         cumulativeTotalTokens: existing.cumulativeTotalTokens,
         cumulativeUncachedInputTokens: existing.cumulativeUncachedInputTokens,
+        currency: existing.currency,
         inputTokens: existing.inputTokens,
+        outputCostMicros: existing.outputCostMicros,
         outputTokens: existing.outputTokens,
-        pricingBasis: undefined,
+        priceStatus: existing.priceStatus,
+        priceUnavailableReason: existing.priceUnavailableReason,
+        pricingBasis: existing.pricingBasis,
+        pricingCatalogId: existing.pricingCatalogId,
+        pricingCatalogVersion: existing.pricingCatalogVersion,
+        pricingRateId: existing.pricingRateId,
+        provider: existing.provider,
         reasoningOutputTokens: existing.reasoningOutputTokens,
-        requestPricing: undefined,
+        requestPricing: existing.requestPricing,
+        totalCostMicros: existing.totalCostMicros,
         totalTokens: existing.totalTokens,
+        uncachedInputCostMicros: existing.uncachedInputCostMicros,
         uncachedInputTokens: existing.uncachedInputTokens,
       };
     } else if (
@@ -15012,18 +15044,123 @@ function mergeThreadUsageLineForUpsert(
         const outputTokens = existing.outputTokens + deltaCumOutput;
         const reasoningOutputTokens = existing.reasoningOutputTokens + deltaCumReasoning;
         const totalTokens = existing.totalTokens + deltaCumTotal;
-        effectiveLine = {
-          ...line,
-          cachedInputTokens,
-          cacheWriteInputTokens,
-          inputTokens,
-          outputTokens,
-          pricingBasis: undefined,
-          reasoningOutputTokens,
-          requestPricing: undefined,
-          totalTokens,
-          uncachedInputTokens,
-        };
+        const provider = existing.provider || line.provider;
+        const nativeProvider =
+          provider === "openai"
+          || provider === "qwen"
+          || provider === "xai"
+          || provider === "anthropic"
+          || provider === "google";
+        const preserveCustomProviderPricing =
+          existing.pricingBasis === "configured-provider"
+          || line.pricingBasis === "configured-provider"
+          || (!nativeProvider && existing.priceStatus === "priced");
+        if (preserveCustomProviderPricing) {
+          const deltaUncachedInput = Math.max(0, uncachedInputTokens - existing.uncachedInputTokens);
+          const deltaCachedInput = Math.max(0, cachedInputTokens - existing.cachedInputTokens);
+          const deltaCacheWrite = Math.max(
+            0,
+            cacheWriteInputTokens - (existing.cacheWriteInputTokens ?? 0),
+          );
+          const scaleComponentCost = (
+            deltaCount: number,
+            lineCount: number,
+            lineCost: number,
+            existingCount: number,
+            existingCost: number,
+          ): number => {
+            if (deltaCount <= 0) return 0;
+            if (lineCount > 0 && lineCost > 0) {
+              return deltaCount === lineCount
+                ? lineCost
+                : Math.round((lineCost * deltaCount) / lineCount);
+            }
+            if (existingCount > 0 && existingCost > 0) {
+              return Math.round((existingCost * deltaCount) / existingCount);
+            }
+            return 0;
+          };
+          const uncachedInputCostMicros =
+            existing.uncachedInputCostMicros
+            + scaleComponentCost(
+              deltaUncachedInput,
+              line.uncachedInputTokens,
+              line.uncachedInputCostMicros,
+              existing.uncachedInputTokens,
+              existing.uncachedInputCostMicros,
+            );
+          const cachedInputCostMicros =
+            existing.cachedInputCostMicros
+            + scaleComponentCost(
+              deltaCachedInput,
+              line.cachedInputTokens,
+              line.cachedInputCostMicros,
+              existing.cachedInputTokens,
+              existing.cachedInputCostMicros,
+            );
+          const cacheWriteInputCostMicros =
+            (existing.cacheWriteInputCostMicros ?? 0)
+            + scaleComponentCost(
+              deltaCacheWrite,
+              line.cacheWriteInputTokens ?? 0,
+              line.cacheWriteInputCostMicros ?? 0,
+              existing.cacheWriteInputTokens ?? 0,
+              existing.cacheWriteInputCostMicros ?? 0,
+            );
+          const outputCostMicros =
+            existing.outputCostMicros
+            + scaleComponentCost(
+              deltaCumOutput,
+              line.outputTokens,
+              line.outputCostMicros,
+              existing.outputTokens,
+              existing.outputCostMicros,
+            );
+          const totalCostMicros =
+            uncachedInputCostMicros
+            + cachedInputCostMicros
+            + cacheWriteInputCostMicros
+            + outputCostMicros;
+          effectiveLine = {
+            ...line,
+            cacheWriteInputCostMicros,
+            cacheWriteInputTokens,
+            cachedInputCostMicros,
+            cachedInputTokens,
+            currency: existing.currency || line.currency,
+            inputTokens,
+            outputCostMicros,
+            outputTokens,
+            priceStatus:
+              existing.priceStatus === "priced" || line.priceStatus === "priced"
+                ? "priced"
+                : line.priceStatus,
+            pricingBasis: existing.pricingBasis ?? line.pricingBasis,
+            pricingCatalogId: existing.pricingCatalogId ?? line.pricingCatalogId,
+            pricingCatalogVersion: existing.pricingCatalogVersion ?? line.pricingCatalogVersion,
+            pricingRateId: existing.pricingRateId ?? line.pricingRateId,
+            provider,
+            reasoningOutputTokens,
+            requestPricing: undefined,
+            totalCostMicros,
+            totalTokens,
+            uncachedInputCostMicros,
+            uncachedInputTokens,
+          };
+        } else {
+          effectiveLine = {
+            ...line,
+            cachedInputTokens,
+            cacheWriteInputTokens,
+            inputTokens,
+            outputTokens,
+            pricingBasis: undefined,
+            reasoningOutputTokens,
+            requestPricing: undefined,
+            totalTokens,
+            uncachedInputTokens,
+          };
+        }
       }
     }
   }

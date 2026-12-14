@@ -908,10 +908,11 @@ export class SubAgentMonitorService {
   private readonly codexInternalSubAgents = new Map<string, CodexInternalSubAgentRecord>();
   private readonly reconciledCodexInternalSubAgentVersions = new Map<
     string,
-    { updatedAt?: number; totalTokens: number }
+    { updatedAt?: number; reconciledAt: number; totalTokens: number }
   >();
   private readonly liveCodexInternalSubAgentObservedAt = new Map<string, number>();
   private readonly inFlightCodexInternalReconciliations = new Map<string, Promise<void>>();
+  private readonly pendingCodexInternalReconcileRerun = new Set<string>();
   private readonly earlyReviewUsageBuffer = new Map<string, BufferedEarlyReviewUsageEvent[]>();
 
   /** Forgets finished monitor delegations; the registry calls it on close. */
@@ -1981,11 +1982,31 @@ export class SubAgentMonitorService {
         threadId: record.reviewThreadId,
       });
     } else {
-      this.host().discardPendingLiveUsageForThreadTurn?.({
-        backend: record.backend,
-        threadId: record.reviewThreadId,
-        turnId: record.turnId,
-      });
+      const turnIdsToDiscard = new Set<string>([record.turnId]);
+      for (const entry of matching) {
+        if (entry.event.notification.method === "thread/tokenUsage/updated") {
+          const entryTurnId = entry.event.notification.params.turnId?.trim();
+          if (entryTurnId) {
+            turnIdsToDiscard.add(entryTurnId);
+          }
+        }
+      }
+      if (record.backend === "codex") {
+        const interruptTurnId = this.context.turnState.reviewInterrupt({
+          threadId: record.reviewThreadId,
+          turnId: record.turnId,
+        });
+        if (interruptTurnId) {
+          turnIdsToDiscard.add(interruptTurnId);
+        }
+      }
+      for (const turnId of turnIdsToDiscard) {
+        this.host().discardPendingLiveUsageForThreadTurn?.({
+          backend: record.backend,
+          threadId: record.reviewThreadId,
+          turnId,
+        });
+      }
     }
     for (const entry of matching) {
       await this.recordTaskMonitorUsage(entry.event, entry.observationSequence);
@@ -3394,17 +3415,19 @@ export class SubAgentMonitorService {
     if (this.reconciledCodexInternalSubAgentVersions.size >= 4096) {
       this.reconciledCodexInternalSubAgentVersions.clear();
     }
+    const observedAt = Date.now();
     const existingReconciled = this.reconciledCodexInternalSubAgentVersions.get(childThreadId);
     this.reconciledCodexInternalSubAgentVersions.set(childThreadId, {
       ...(existingReconciled?.updatedAt !== undefined
         ? { updatedAt: existingReconciled.updatedAt }
         : {}),
+      reconciledAt: observedAt,
       totalTokens: line.totalTokens,
     });
     if (this.liveCodexInternalSubAgentObservedAt.size >= 4096) {
       this.liveCodexInternalSubAgentObservedAt.clear();
     }
-    this.liveCodexInternalSubAgentObservedAt.set(childThreadId, Date.now());
+    this.liveCodexInternalSubAgentObservedAt.set(childThreadId, observedAt);
     if (typeof this.context.stores.usage.upsertThreadUsageLines === "function") {
       const lives = this.liveCodexNativeSubAgentUsage.get(visibleParentId) ?? new Map();
       const previous = lives.get(monitorId);
@@ -3467,10 +3490,19 @@ export class SubAgentMonitorService {
     }
     const existing = this.inFlightCodexInternalReconciliations.get(parentThreadId);
     if (existing) {
+      this.pendingCodexInternalReconcileRerun.add(parentThreadId);
       await existing;
       return;
     }
-    const run = this.runReconcileCodexInternalSubAgentsForParent(parentThreadId);
+    const run = (async () => {
+      do {
+        this.pendingCodexInternalReconcileRerun.delete(parentThreadId);
+        await this.runReconcileCodexInternalSubAgentsForParent(parentThreadId);
+      } while (
+        !this.context.lifecycle.closed
+        && this.pendingCodexInternalReconcileRerun.has(parentThreadId)
+      );
+    })();
     this.inFlightCodexInternalReconciliations.set(parentThreadId, run);
     try {
       await run;
@@ -3478,6 +3510,7 @@ export class SubAgentMonitorService {
       if (this.inFlightCodexInternalReconciliations.get(parentThreadId) === run) {
         this.inFlightCodexInternalReconciliations.delete(parentThreadId);
       }
+      this.pendingCodexInternalReconcileRerun.delete(parentThreadId);
     }
   }
 
@@ -3525,8 +3558,17 @@ export class SubAgentMonitorService {
       ) {
         continue;
       }
+      // Flush any live internal sub-agent usage held in memory on review
+      // completion even if the child has not emitted its own turn/completed.
+      const childMonitorId = codexInternalSubAgentMonitorId(provenance.kind, child.id);
+      if (this.liveCodexNativeSubAgentUsage.get(visibleParentId)?.has(childMonitorId)) {
+        await this.persistLiveCodexNativeSubAgentUsage(child.id);
+      }
       // Avoid O(K^2) repeated readThreadPricingSnapshot + SQLite rewrites for
       // already-reconciled internal sub-agents whose updatedAt has not advanced.
+      // Codex `thread/list` truncates `updatedAt` to whole Unix seconds, so
+      // require a full 1-second margin past `child.updatedAt` before skipping
+      // a re-read.
       const prevVersion = this.reconciledCodexInternalSubAgentVersions.get(child.id);
       const liveObservedAt = this.liveCodexInternalSubAgentObservedAt.get(child.id);
       if (
@@ -3534,10 +3576,11 @@ export class SubAgentMonitorService {
         && (
           (child.updatedAt !== undefined
             && prevVersion.updatedAt !== undefined
-            && child.updatedAt <= prevVersion.updatedAt)
+            && child.updatedAt <= prevVersion.updatedAt
+            && prevVersion.reconciledAt >= child.updatedAt + 1_000)
           || (child.updatedAt !== undefined
             && liveObservedAt !== undefined
-            && liveObservedAt >= child.updatedAt
+            && liveObservedAt >= child.updatedAt + 1_000
             && prevVersion.totalTokens > 0)
           || (child.updatedAt === undefined && prevVersion.totalTokens > 0)
         )
@@ -3585,6 +3628,7 @@ export class SubAgentMonitorService {
       }
       this.reconciledCodexInternalSubAgentVersions.set(child.id, {
         ...(child.updatedAt !== undefined ? { updatedAt: child.updatedAt } : {}),
+        reconciledAt: Date.now(),
         totalTokens: line.totalTokens,
       });
       if (!prevVersion || line.totalTokens !== prevVersion.totalTokens) {

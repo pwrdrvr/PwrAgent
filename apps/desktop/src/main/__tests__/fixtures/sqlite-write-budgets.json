@@ -1,4 +1,6 @@
 {
+  "codex-compaction-scoped-usage-flush": {"commits": 2, "note": "1 Codex thread/compacted flushing only the compacting thread's pending usage line plus recording the compaction marker while another active thread remains buffered", "observedWalBytes": 78312, "rowsChanged": 3, "statements": 3},
+  "codex-guardian-auto-approval-review-backfill": {"commits": 1, "note": "1 Codex item/completed (autoApprovalReview) backfilling 1 new Guardian sub-agent usage line", "observedWalBytes": 82432, "rowsChanged": 3, "statements": 3},
   "agent-review-repair-lock-repeat": {"commits": 0, "note": "Subsequent repair turns while already locked make no review admission writes.", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "agent-review-repair-lock": {"commits": 1, "note": "First repair turn locks further non-operator agent reviews in one commit. At 100 repairs/day and 8,240 WAL bytes per commit, about 0.82 MB/day.", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
   "thread-dependency-remote-turn": {"commits": 6, "note": "Two continuations on one peer completion, including an unrelated event and duplicate reconnect. No idle writes.", "observedWalBytes": 49440, "rowsChanged": 6, "statements": 6},

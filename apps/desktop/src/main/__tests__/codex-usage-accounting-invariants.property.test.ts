@@ -995,4 +995,475 @@ describe("Codex usage accounting invariants", () => {
       }
     });
   });
+
+  describe("Review-hardened edge invariants", () => {
+    it("Finding 1: between-turn counter reset crossing old watermark does not undercount the new turn", async () => {
+      const db = openInMemoryStateDb();
+      const overlayStore = new SqliteOverlayStore(db);
+      const t1 = makeBreakdown(190_000, 100_000, 10_000); // 200k
+      const t2 = makeBreakdown(28_000, 10_000, 2_000); // 30k (counter reset between turns)
+      const t3 = makeBreakdown(170_000, 90_000, 10_000); // 180k -> post-reset total = 210k > 200k!
+      const t3Total = addBreakdowns(t2, t3); // 210k
+
+      try {
+        // Session 1: Turn 1 (200k) -> counter resets -> Turn 2 (30k)
+        const client1 = new MockBackendClient({
+          threads: [{ id: "thread-parent", source: "codex", title: "Parent", titleSource: "explicit", linkedDirectories: [] }],
+        });
+        const registry1 = createDesktopBackendRegistry({ codexClient: client1 as never, overlayStore });
+        try {
+          await client1.emit({ method: "turn/started", params: { threadId: "thread-parent", turn: { id: "turn-1" } } });
+          await client1.emit({
+            method: "thread/tokenUsage/updated",
+            params: { threadId: "thread-parent", turnId: "turn-1", model: "gpt-5.4", tokenUsage: { total: t1, last: t1 } },
+          });
+          await client1.emit({ method: "turn/completed", params: { threadId: "thread-parent", turnId: "turn-1", turn: { id: "turn-1", status: "completed", output: [] } } });
+
+          await client1.emit({ method: "turn/started", params: { threadId: "thread-parent", turn: { id: "turn-2" } } });
+          await client1.emit({
+            method: "thread/tokenUsage/updated",
+            params: { threadId: "thread-parent", turnId: "turn-2", model: "gpt-5.4", tokenUsage: { total: t2, last: t2 } },
+          });
+          await client1.emit({ method: "turn/completed", params: { threadId: "thread-parent", turnId: "turn-2", turn: { id: "turn-2", status: "completed", output: [] } } });
+        } finally {
+          await registry1.close();
+        }
+
+        // Verify readThreadLatestCumulativeUsage hydrates Turn 2 (30k), NOT pre-reset Turn 1 (200k).
+        const latestCum = await overlayStore.readThreadLatestCumulativeUsage({
+          backend: "codex",
+          threadId: "thread-parent",
+        });
+        expect(latestCum?.turnId).toBe("turn-2");
+        expect(latestCum?.totalTokens).toBe(30_000);
+
+        // Session 2: Turn 3 crosses 200k watermark (total=210k, last=180k) AND Turn 4 resets directly to 210k (total=210k, last=210k).
+        const client2 = new MockBackendClient({
+          threads: [{ id: "thread-parent", source: "codex", title: "Parent", titleSource: "explicit", linkedDirectories: [] }],
+        });
+        const registry2 = createDesktopBackendRegistry({ codexClient: client2 as never, overlayStore });
+        try {
+          await client2.emit({ method: "turn/started", params: { threadId: "thread-parent", turn: { id: "turn-3" } } });
+          await client2.emit({
+            method: "thread/tokenUsage/updated",
+            params: { threadId: "thread-parent", turnId: "turn-3", model: "gpt-5.4", tokenUsage: { total: t3Total, last: t3 } },
+          });
+          await client2.emit({ method: "turn/completed", params: { threadId: "thread-parent", turnId: "turn-3", turn: { id: "turn-3", status: "completed", output: [] } } });
+
+          const t4Reset = makeBreakdown(205_000, 80_000, 15_000); // 220k > 210k, total === last
+          await client2.emit({ method: "turn/started", params: { threadId: "thread-parent", turn: { id: "turn-4" } } });
+          await client2.emit({
+            method: "thread/tokenUsage/updated",
+            params: { threadId: "thread-parent", turnId: "turn-4", model: "gpt-5.4", tokenUsage: { total: t4Reset, last: t4Reset } },
+          });
+          await client2.emit({ method: "turn/completed", params: { threadId: "thread-parent", turnId: "turn-4", turn: { id: "turn-4", status: "completed", output: [] } } });
+        } finally {
+          await registry2.close();
+        }
+
+        const { lines } = await overlayStore.readThreadPricing({ backend: "codex", threadId: "thread-parent" });
+        expect(lines.find((line) => line.turnId === "turn-1")?.totalTokens).toBe(200_000);
+        expect(lines.find((line) => line.turnId === "turn-2")?.totalTokens).toBe(30_000);
+        expect(lines.find((line) => line.turnId === "turn-3")?.totalTokens).toBe(180_000);
+        expect(lines.find((line) => line.turnId === "turn-4")?.totalTokens).toBe(220_000);
+      } finally {
+        db.close();
+      }
+    });
+
+    it("Finding 2: early aliased inline review usage discards pending parent inner-turn line without double-counting", async () => {
+      const startGate = createDeferred<void>();
+      const startEntered = createDeferred<void>();
+      const db = openInMemoryStateDb();
+      const overlayStore = new SqliteOverlayStore(db);
+      const codexClient = new MockBackendClient({
+        threads: [{ id: "thread-parent", source: "codex", title: "Parent", titleSource: "explicit", linkedDirectories: [] }],
+      });
+      codexClient.startReview = async () => {
+        startEntered.resolve();
+        await startGate.promise;
+        return {
+          threadId: "thread-parent",
+          reviewThreadId: "thread-parent",
+          turnId: "outer-inline-review-turn",
+        };
+      };
+      const registry = createDesktopBackendRegistry({ codexClient: codexClient as never, overlayStore });
+      try {
+        const startPromise = registry.startReview({
+          backend: "codex",
+          threadId: "thread-parent",
+          target: { type: "uncommittedChanges" },
+          delivery: "inline",
+        });
+        await startEntered.promise;
+
+        const reviewReq = makeBreakdown(40_000, 10_000, 2_000);
+        await codexClient.emit({
+          method: "turn/started",
+          params: { threadId: "thread-parent", turnId: "inner-inline-review-turn", turn: { id: "inner-inline-review-turn" } },
+        });
+        await codexClient.emit({
+          method: "thread/tokenUsage/updated",
+          params: {
+            threadId: "thread-parent",
+            turnId: "inner-inline-review-turn",
+            model: "gpt-5.4",
+            tokenUsage: { total: reviewReq, last: reviewReq },
+          },
+        });
+        startGate.resolve();
+        await startPromise;
+        await codexClient.emit({
+          method: "turn/completed",
+          params: {
+            threadId: "thread-parent",
+            turnId: "inner-inline-review-turn",
+            turn: { id: "inner-inline-review-turn", status: "completed", output: [] },
+          },
+        });
+        await registry.close();
+
+        const { lines } = await overlayStore.readThreadPricing({ backend: "codex", threadId: "thread-parent" });
+        expect(lines.filter((line) => line.scope === "turn")).toHaveLength(0);
+        const monitorLines = lines.filter((line) => line.scope === "monitor");
+        expect(monitorLines).toHaveLength(1);
+        expect(monitorLines[0]?.totalTokens).toBe(reviewReq.totalTokens);
+      } finally {
+        await registry.close();
+        db.close();
+      }
+    });
+
+    it("Finding 3: SQLite merge preserves cost and pricingBasis for configured-provider and provider-reported rows", async () => {
+      const db = openInMemoryStateDb();
+      const overlayStore = new SqliteOverlayStore(db);
+      try {
+        const existingConfigured: ThreadUsageLineRecord = {
+          backend: "codex",
+          cacheWriteInputCostMicros: 0,
+          cacheWriteInputTokens: 0,
+          cachedInputCostMicros: 1_000,
+          cachedInputTokens: 20_000,
+          createdAt: 1_760_000_001_000,
+          cumulativeCachedInputTokens: 20_000,
+          cumulativeInputTokens: 50_000,
+          cumulativeOutputTokens: 2_000,
+          cumulativeReasoningOutputTokens: 0,
+          cumulativeTotalTokens: 52_000,
+          cumulativeUncachedInputTokens: 30_000,
+          currency: "USD",
+          inputTokens: 50_000,
+          model: "custom-model",
+          outputCostMicros: 4_000,
+          outputTokens: 2_000,
+          priceStatus: "priced",
+          pricingBasis: "configured-provider",
+          provider: "custom-gateway",
+          reasoningOutputTokens: 0,
+          scope: "turn",
+          source: "live",
+          status: "finalized",
+          threadId: "thread-configured",
+          totalCostMicros: 11_000,
+          totalTokens: 52_000,
+          turnId: "turn-1",
+          uncachedInputCostMicros: 6_000,
+          uncachedInputTokens: 30_000,
+          usageLineId: "codex:thread-configured:turn-1:live-token-usage",
+        };
+        await overlayStore.upsertThreadUsageLine({ line: existingConfigured });
+
+        // Stale snapshot (lower totalTokens and lower cumulative): must preserve existing cost & pricingBasis.
+        const staleSnapshot: ThreadUsageLineRecord = {
+          ...existingConfigured,
+          cachedInputCostMicros: 500,
+          cachedInputTokens: 10_000,
+          cumulativeCachedInputTokens: 10_000,
+          cumulativeInputTokens: 25_000,
+          cumulativeOutputTokens: 1_000,
+          cumulativeTotalTokens: 26_000,
+          cumulativeUncachedInputTokens: 15_000,
+          inputTokens: 25_000,
+          outputCostMicros: 2_000,
+          outputTokens: 1_000,
+          totalCostMicros: 5_500,
+          totalTokens: 26_000,
+          uncachedInputCostMicros: 3_000,
+          uncachedInputTokens: 15_000,
+        };
+        await overlayStore.upsertThreadUsageLine({ line: staleSnapshot });
+        const afterStale = (await overlayStore.readThreadPricing({ backend: "codex", threadId: "thread-configured" })).lines[0];
+        expect(afterStale?.totalTokens).toBe(52_000);
+        expect(afterStale?.totalCostMicros).toBe(11_000);
+        expect(afterStale?.pricingBasis).toBe("configured-provider");
+
+        // Cold-restart single-request delta on configured-provider: must add costs and preserve pricingBasis.
+        const coldDelta: ThreadUsageLineRecord = {
+          ...existingConfigured,
+          cachedInputCostMicros: 500,
+          cachedInputTokens: 10_000,
+          cumulativeCachedInputTokens: 30_000,
+          cumulativeInputTokens: 75_000,
+          cumulativeOutputTokens: 3_000,
+          cumulativeTotalTokens: 78_000,
+          cumulativeUncachedInputTokens: 45_000,
+          inputTokens: 25_000,
+          outputCostMicros: 2_000,
+          outputTokens: 1_000,
+          totalCostMicros: 5_500,
+          totalTokens: 26_000,
+          uncachedInputCostMicros: 3_000,
+          uncachedInputTokens: 15_000,
+        };
+        await overlayStore.upsertThreadUsageLine({ line: coldDelta });
+        const afterDelta = (await overlayStore.readThreadPricing({ backend: "codex", threadId: "thread-configured" })).lines[0];
+        expect(afterDelta?.totalTokens).toBe(78_000);
+        expect(afterDelta?.totalCostMicros).toBe(16_500);
+        expect(afterDelta?.pricingBasis).toBe("configured-provider");
+      } finally {
+        db.close();
+      }
+    });
+
+    it("Finding 4: overlapping autoApprovalReview triggers run a trailing reconciliation pass instead of dropping the second child", async () => {
+      const db = openInMemoryStateDb();
+      const overlayStore = new SqliteOverlayStore(db);
+      const discovered: AppServerThreadSummary[] = [
+        {
+          id: "guardian-overlap-1",
+          source: "codex",
+          title: "Guardian 1",
+          titleSource: "fallback",
+          linkedDirectories: [],
+          model: "codex-auto-review",
+          reasoningEffort: "low",
+          updatedAt: 1_760_000_001_000,
+          codexInternalSubAgent: { kind: "guardian_review", parentThreadId: "thread-parent" },
+        },
+      ];
+      const firstSnapEntered = createDeferred<void>();
+      const firstSnapGate = createDeferred<void>();
+      const client = new MockBackendClient({
+        threads: [{ id: "thread-parent", source: "codex", title: "Parent", titleSource: "explicit", linkedDirectories: [] }],
+        nativeSubAgentThreads: discovered,
+      });
+      (client as unknown as { readThreadPricingSnapshot?: (id: string) => Promise<unknown> }).readThreadPricingSnapshot = vi.fn(
+        async (threadId: string) => {
+          if (threadId === "guardian-overlap-1") {
+            firstSnapEntered.resolve();
+            await firstSnapGate.promise;
+          }
+          return {
+            model: "codex-auto-review",
+            tokens: { inputTokens: 10_000, cachedInputTokens: 5_000, uncachedInputTokens: 5_000, outputTokens: 200, totalTokens: 10_200 },
+          };
+        },
+      );
+      const registry = createDesktopBackendRegistry({ codexClient: client as never, overlayStore });
+      try {
+        const subAgents = registryModules(registry).subAgentMonitorService;
+        const firstPass = subAgents.reconcileCodexInternalSubAgentsForParent("thread-parent");
+        await firstSnapEntered.promise;
+
+        // Second Guardian completes while first reconciliation is awaiting snapshot #1.
+        discovered.push({
+          id: "guardian-overlap-2",
+          source: "codex",
+          title: "Guardian 2",
+          titleSource: "fallback",
+          linkedDirectories: [],
+          model: "codex-auto-review",
+          reasoningEffort: "low",
+          updatedAt: 1_760_000_002_000,
+          codexInternalSubAgent: { kind: "guardian_review", parentThreadId: "thread-parent" },
+        });
+        const secondPass = subAgents.reconcileCodexInternalSubAgentsForParent("thread-parent");
+        firstSnapGate.resolve();
+        await Promise.all([firstPass, secondPass]);
+
+        const { lines } = await overlayStore.readThreadPricing({ backend: "codex", threadId: "thread-parent" });
+        expect(lines.find((line) => line.sourceItemId === "system:codex-guardian:guardian-overlap-1")?.totalTokens).toBe(10_200);
+        expect(lines.find((line) => line.sourceItemId === "system:codex-guardian:guardian-overlap-2")?.totalTokens).toBe(10_200);
+      } finally {
+        await registry.close();
+        db.close();
+      }
+    });
+
+    it("Finding 5: same-second updatedAt truncation does not skip updated Guardian usage and flushes held live usage", async () => {
+      const db = openInMemoryStateDb();
+      const overlayStore = new SqliteOverlayStore(db);
+      const truncatedNowSecMs = Math.floor(Date.now() / 1_000) * 1_000;
+      const childId = "guardian-same-sec-1";
+      const discovered: AppServerThreadSummary[] = [
+        {
+          id: childId,
+          source: "codex",
+          title: "Guardian same-sec",
+          titleSource: "fallback",
+          linkedDirectories: [],
+          model: "codex-auto-review",
+          reasoningEffort: "low",
+          updatedAt: truncatedNowSecMs,
+          codexInternalSubAgent: { kind: "guardian_review", parentThreadId: "thread-parent" },
+        },
+      ];
+      let snapshotTokens = 10_200;
+      const client = new MockBackendClient({
+        threads: [{ id: "thread-parent", source: "codex", title: "Parent", titleSource: "explicit", linkedDirectories: [] }],
+        nativeSubAgentThreads: discovered,
+      });
+      (client as unknown as { readThreadPricingSnapshot?: () => Promise<unknown> }).readThreadPricingSnapshot = vi.fn(
+        async () => ({
+          model: "codex-auto-review",
+          tokens: {
+            inputTokens: snapshotTokens - 200,
+            cachedInputTokens: 5_000,
+            uncachedInputTokens: snapshotTokens - 5_200,
+            outputTokens: 200,
+            totalTokens: snapshotTokens,
+          },
+        }),
+      );
+      const registry = createDesktopBackendRegistry({ codexClient: client as never, overlayStore });
+      try {
+        const subAgents = registryModules(registry).subAgentMonitorService;
+        // Reconcile #1 during current second.
+        await subAgents.reconcileCodexInternalSubAgentsForParent("thread-parent");
+        expect(
+          (await overlayStore.readThreadPricing({ backend: "codex", threadId: "thread-parent" })).lines
+            .find((line) => line.sourceItemId === `system:codex-guardian:${childId}`)?.totalTokens,
+        ).toBe(10_200);
+
+        // Second review on same Guardian within the SAME Unix second (same truncated updatedAt!).
+        snapshotTokens = 25_400;
+        await subAgents.reconcileCodexInternalSubAgentsForParent("thread-parent");
+        expect(
+          (await overlayStore.readThreadPricing({ backend: "codex", threadId: "thread-parent" })).lines
+            .find((line) => line.sourceItemId === `system:codex-guardian:${childId}`)?.totalTokens,
+        ).toBe(25_400);
+      } finally {
+        await registry.close();
+        db.close();
+      }
+    });
+
+    it("Finding 7: post-restart turnless usage does not misattribute to hydrated completed or inline-review turns", async () => {
+      const db = openInMemoryStateDb();
+      const overlayStore = new SqliteOverlayStore(db);
+      const reviewReq = makeBreakdown(20_000, 5_000, 1_000);
+      try {
+        const client1 = new MockBackendClient({
+          threads: [{ id: "thread-parent", source: "codex", title: "Parent", titleSource: "explicit", linkedDirectories: [] }],
+        });
+        client1.startReview = async () => ({
+          threadId: "thread-parent",
+          reviewThreadId: "thread-parent",
+          turnId: "outer-review-1",
+        });
+        const registry1 = createDesktopBackendRegistry({ codexClient: client1 as never, overlayStore });
+        try {
+          await registry1.startReview({
+            backend: "codex",
+            threadId: "thread-parent",
+            target: { type: "uncommittedChanges" },
+            delivery: "inline",
+          });
+          await client1.emit({
+            method: "thread/tokenUsage/updated",
+            params: { threadId: "thread-parent", turnId: "outer-review-1", model: "gpt-5.4", tokenUsage: { total: reviewReq, last: reviewReq } },
+          });
+          await client1.emit({
+            method: "turn/completed",
+            params: { threadId: "thread-parent", turnId: "outer-review-1", turn: { id: "outer-review-1", status: "completed", output: [] } },
+          });
+        } finally {
+          await registry1.close();
+        }
+
+        // Restart owner: readThreadLatestCumulativeUsage hydrates inline review row (observationSequence: 0).
+        // A turnless notification must NOT create a scope:'turn' row using "outer-review-1".
+        const client2 = new MockBackendClient({
+          threads: [{ id: "thread-parent", source: "codex", title: "Parent", titleSource: "explicit", linkedDirectories: [] }],
+        });
+        const registry2 = createDesktopBackendRegistry({ codexClient: client2 as never, overlayStore });
+        try {
+          const orphanReq = makeBreakdown(10_000, 2_000, 500);
+          await client2.emit({
+            method: "thread/tokenUsage/updated",
+            params: {
+              threadId: "thread-parent",
+              turnId: "",
+              model: "gpt-5.4",
+              tokenUsage: { total: addBreakdowns(reviewReq, orphanReq), last: orphanReq },
+            },
+          });
+        } finally {
+          await registry2.close();
+        }
+
+        const { lines } = await overlayStore.readThreadPricing({ backend: "codex", threadId: "thread-parent" });
+        expect(lines.find((line) => line.scope === "turn" && line.turnId === "outer-review-1")).toBeUndefined();
+      } finally {
+        db.close();
+      }
+    });
+
+    it("Finding 8: compaction reset flag is armed synchronously before awaiting flush", async () => {
+      const harness = await createCodexTestHarness();
+      try {
+        const { codexClient, overlayStore, registry } = harness;
+        const flushGate = createDeferred<void>();
+        const origUpsertLines = overlayStore.upsertThreadUsageLines.bind(overlayStore);
+        let blockedOnce = false;
+        overlayStore.upsertThreadUsageLines = async (params) => {
+          if (!blockedOnce) {
+            blockedOnce = true;
+            await flushGate.promise;
+          }
+          return await origUpsertLines(params);
+        };
+
+        const req1 = makeBreakdown(50_000, 10_000, 2_000);
+        const req2PostReset = makeBreakdown(20_000, 5_000, 1_000);
+
+        await codexClient.emit({ method: "turn/started", params: { threadId: "thread-parent", turn: { id: "turn-race" } } });
+        await codexClient.emit({
+          method: "thread/tokenUsage/updated",
+          params: { threadId: "thread-parent", turnId: "turn-race", model: "gpt-5.4", tokenUsage: { total: req1, last: req1 } },
+        });
+
+        // Fire thread/compacted WITHOUT awaiting it (flush is blocked on flushGate),
+        // and immediately deliver the post-compaction reset tokenUsage update.
+        const compactPromise = codexClient.emit({
+          method: "thread/compacted",
+          params: { threadId: "thread-parent", turnId: "turn-race" },
+        });
+        await codexClient.emit({
+          method: "thread/tokenUsage/updated",
+          params: {
+            threadId: "thread-parent",
+            turnId: "turn-race",
+            model: "gpt-5.4",
+            tokenUsage: { total: req2PostReset, last: req2PostReset },
+          },
+        });
+        flushGate.resolve();
+        await compactPromise;
+        await codexClient.emit({
+          method: "turn/completed",
+          params: { threadId: "thread-parent", turnId: "turn-race", turn: { id: "turn-race", status: "completed", output: [] } },
+        });
+        await registry.close();
+
+        const { lines } = await overlayStore.readThreadPricing({ backend: "codex", threadId: "thread-parent" });
+        expect(lines.find((line) => line.turnId === "turn-race")?.totalTokens).toBe(
+          req1.totalTokens + req2PostReset.totalTokens,
+        );
+      } finally {
+        await harness.cleanup();
+      }
+    });
+  });
 });
