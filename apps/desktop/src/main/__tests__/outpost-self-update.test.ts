@@ -60,6 +60,8 @@ describe("Outpost host metadata and gateway-pinned self-update", () => {
       .toBe("/opt/outpost-tools");
     expect(resolveNpmInstallPrefixFromPath("/home/user/.npm-global/lib/node_modules/pwragent/bin/pwragent.js"))
       .toBe("/home/user/.npm-global");
+    expect(resolveNpmInstallPrefixFromPath("C:\\Users\\alice\\AppData\\Roaming\\npm\\node_modules\\pwragent\\bin\\pwragent.js"))
+      .toBe("C:\\Users\\alice\\AppData\\Roaming\\npm");
 
     expect(detectOutpostInstallEnvironment({
       env: {},

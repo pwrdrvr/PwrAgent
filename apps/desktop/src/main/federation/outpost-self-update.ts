@@ -29,33 +29,35 @@ export type NpmInstallTarget = {
   binDir?: string;
 };
 
-const NODE_MODULES_PWRAGENT_SUFFIX = `${path.sep}node_modules${path.sep}pwragent`;
-
 export function resolveNpmInstallTargetFromPath(
   scriptPath: string | undefined,
   existsSync: (target: string) => boolean = fs.existsSync,
 ): NpmInstallTarget | undefined {
   if (!scriptPath) return undefined;
-  const normalized = path.resolve(scriptPath);
-  const markerIndex = normalized.lastIndexOf(NODE_MODULES_PWRAGENT_SUFFIX);
+  const isPosixAbsolute = scriptPath.startsWith("/") && !scriptPath.startsWith("//");
+  const isWin32Path = /^[A-Za-z]:[\\/]/u.test(scriptPath) || scriptPath.includes("\\");
+  const pathApi = isPosixAbsolute ? path.posix : isWin32Path ? path.win32 : path;
+  const suffix = `${pathApi.sep}node_modules${pathApi.sep}pwragent`;
+  const normalized = pathApi.resolve(scriptPath);
+  const markerIndex = normalized.lastIndexOf(suffix);
   if (markerIndex <= 0) return undefined;
-  const afterMarker = normalized.slice(markerIndex + NODE_MODULES_PWRAGENT_SUFFIX.length);
-  if (afterMarker.length > 0 && !afterMarker.startsWith(path.sep)) return undefined;
+  const afterMarker = normalized.slice(markerIndex + suffix.length);
+  if (afterMarker.length > 0 && !afterMarker.startsWith(pathApi.sep)) return undefined;
   const parentDir = normalized.slice(0, markerIndex);
-  const nodeModulesDir = path.join(parentDir, "node_modules");
+  const nodeModulesDir = pathApi.join(parentDir, "node_modules");
   // Standard POSIX `npm install --global --prefix <prefix>` places packages under `<prefix>/lib/node_modules`
   // with no `<prefix>/lib/package.json` and CLI shims under `<prefix>/bin`.
   if (
-    path.basename(parentDir) === "lib"
-    && path.dirname(parentDir) !== parentDir
-    && !existsSync(path.join(parentDir, "package.json"))
+    pathApi.basename(parentDir) === "lib"
+    && pathApi.dirname(parentDir) !== parentDir
+    && !existsSync(pathApi.join(parentDir, "package.json"))
   ) {
-    const globalPrefix = path.dirname(parentDir);
+    const globalPrefix = pathApi.dirname(parentDir);
     return {
       installPrefix: globalPrefix,
       globalInstall: true,
       nodeModulesDir,
-      binDir: path.join(globalPrefix, "bin"),
+      binDir: pathApi.join(globalPrefix, "bin"),
     };
   }
   return {
