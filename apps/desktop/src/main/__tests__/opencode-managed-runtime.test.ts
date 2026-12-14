@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { create as createTar } from "tar";
@@ -377,5 +377,61 @@ describe("opencode-managed-runtime", () => {
     expect(noDowngrade).toEqual(r3);
     const activeBinaryStat = await stat(r3.command);
     expect(activeBinaryStat.isFile()).toBe(true);
+  });
+
+  it("bounds retained versions to active + previous across repeated upgrades in one live process", async () => {
+    const rootDir = await makeTempDir();
+    const versions = ["1.0.0", "1.1.0", "1.2.0", "1.3.0", "1.4.0"];
+    for (const version of versions) {
+      const tarball = await buildFakeNpmTarball({ binaryContent: `#!/bin/sh\necho ${version}\n` });
+      await installManagedOpenCodeRuntime({
+        rootDir,
+        platform: "darwin",
+        arch: "arm64",
+        fetch: createNpmMockFetch({
+          version,
+          platformPackage: "opencode-darwin-arm64",
+          tarballBytes: tarball.bytes,
+          integrity: tarball.integrity,
+        }),
+        probeVersion: async () => version,
+        // Current process is alive (realistic single-process Electron upgrade loop).
+        isProcessAlive: (pid) => pid === process.pid,
+      });
+    }
+
+    const remaining = await readdir(path.join(rootDir, "versions"));
+    expect(remaining).toHaveLength(2);
+    expect(remaining.some((name) => name.startsWith("1.4.0-"))).toBe(true);
+    expect(remaining.some((name) => name.startsWith("1.3.0-"))).toBe(true);
+  });
+
+  it("rejects an active runtime whose bin/ directory was replaced with a symlink outside versions", async () => {
+    if (process.platform === "win32") return;
+    const rootDir = await makeTempDir();
+    const outsideDir = await makeTempDir();
+    const tarball = await buildFakeNpmTarball({ binaryContent: "#!/bin/sh\necho 1.0.0\n" });
+
+    const runtime = await installManagedOpenCodeRuntime({
+      rootDir,
+      platform: "darwin",
+      arch: "arm64",
+      fetch: createNpmMockFetch({
+        version: "1.0.0",
+        platformPackage: "opencode-darwin-arm64",
+        tarballBytes: tarball.bytes,
+        integrity: tarball.integrity,
+      }),
+      probeVersion: async () => "1.0.0",
+    });
+
+    await writeFile(path.join(outsideDir, "opencode"), "#!/bin/sh\necho 1.0.0\n", { mode: 0o755 });
+    const binDir = path.dirname(runtime.command);
+    await rm(binDir, { recursive: true, force: true });
+    await symlink(outsideDir, binDir);
+
+    expect(await readManagedOpenCodeStatus({ rootDir, platform: "darwin", arch: "arm64" })).toEqual({
+      status: "not-installed",
+    });
   });
 });

@@ -5,16 +5,24 @@ export type OpenCodeRuntimeStatus =
 /** What OpenCode's npm release feed served when PwrAgent last asked. */
 export type OpenCodeReleaseStatus = { latestVersion: string; checkedAt: number };
 
+function parseVersionSegment(segment: string | undefined): bigint {
+  if (!segment) return 0n;
+  const digits = /^\d+/.exec(segment)?.[0];
+  return digits ? BigInt(digits) : 0n;
+}
+
 /**
  * Numeric comparison of two `MAJOR.MINOR.PATCH` OpenCode versions: negative
  * when `left` is older, positive when newer. The installer and every "update
  * available" decision share this one comparator.
  */
 export function compareOpenCodeVersions(left: string, right: string): number {
-  const leftParts = left.split(".");
-  const rightParts = right.split(".");
+  const normalizedLeft = left.trim().replace(/^v/i, "");
+  const normalizedRight = right.trim().replace(/^v/i, "");
+  const leftParts = normalizedLeft ? normalizedLeft.split(".") : [];
+  const rightParts = normalizedRight ? normalizedRight.split(".") : [];
   for (let index = 0; index < Math.max(leftParts.length, rightParts.length); index += 1) {
-    const difference = BigInt(leftParts[index] ?? "0") - BigInt(rightParts[index] ?? "0");
+    const difference = parseVersionSegment(leftParts[index]) - parseVersionSegment(rightParts[index]);
     if (difference !== 0n) return difference > 0n ? 1 : -1;
   }
   return 0;

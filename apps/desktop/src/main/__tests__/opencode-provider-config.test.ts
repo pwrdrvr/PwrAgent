@@ -18,6 +18,8 @@ import {
   stageOpenCodeRuntimeConfig,
 } from "../acp/opencode-provider-config";
 import { AcpStdioJsonRpcTransport } from "../acp/acp-stdio-transport";
+import { DesktopSettingsService } from "../settings/desktop-settings-service";
+import { MemoryDesktopSecretStore } from "../settings/desktop-secret-store";
 
 const tempDirs: string[] = [];
 
@@ -258,7 +260,9 @@ describe("opencode-provider-config", () => {
       stdin: PassThrough;
       stdout: PassThrough;
       stderr: PassThrough;
-      pid: number;
+      pid: number | undefined;
+      exitCode: number | null;
+      signalCode: NodeJS.Signals | null;
       killed: boolean;
       kill: () => boolean;
     }) | undefined;
@@ -292,11 +296,17 @@ describe("opencode-provider-config", () => {
           stdin: new PassThrough(),
           stdout: new PassThrough(),
           stderr: new PassThrough(),
-          pid: 12345,
+          pid: undefined as number | undefined,
+          exitCode: null as number | null,
+          signalCode: null as NodeJS.Signals | null,
           killed: false,
           kill: () => {
             child.killed = true;
-            queueMicrotask(() => child.emit("exit", 0, null));
+            child.exitCode = 0;
+            queueMicrotask(() => {
+              child.emit("exit", 0, null);
+              child.emit("close", 0, null);
+            });
             return true;
           },
         });
@@ -318,5 +328,51 @@ describe("opencode-provider-config", () => {
 
     await transport.close();
     await expect(stat(stagedDir)).rejects.toThrow();
+  });
+
+  it("emits onOpenCodeVaultConfigChanged when standalone OpenCode-eligible vault keys change without triggering Codex reconnect", async () => {
+    const tempDir = await makeTempDir();
+    const secretStore = new MemoryDesktopSecretStore();
+    const settingsService = new DesktopSettingsService({
+      configPath: path.join(tempDir, "config.toml"),
+      secretStore,
+    });
+
+    let openCodeNotifications = 0;
+    let codexKeyNotifications = 0;
+    settingsService.onOpenCodeVaultConfigChanged(() => {
+      openCodeNotifications += 1;
+    });
+    settingsService.onCodexModelProviderKeysChanged(() => {
+      codexKeyNotifications += 1;
+    });
+
+    const created = await settingsService.createApiKey({
+      name: "Standalone MathOS",
+      provider: "mathos",
+      value: "sk-mathos-standalone-1",
+      allowedFeatures: ["codex_model_provider"],
+    });
+    expect(created.key?.id).toBeDefined();
+    expect(openCodeNotifications).toBe(1);
+    expect(codexKeyNotifications).toBe(0);
+
+    await settingsService.rotateApiKey({
+      id: created.key!.id,
+      value: "sk-mathos-standalone-2",
+    });
+    expect(openCodeNotifications).toBe(2);
+    expect(codexKeyNotifications).toBe(0);
+
+    await settingsService.updateApiKey({
+      id: created.key!.id,
+      name: "MathOS Renamed",
+    });
+    expect(openCodeNotifications).toBe(3);
+    expect(codexKeyNotifications).toBe(0);
+
+    await settingsService.deleteApiKey({ id: created.key!.id });
+    expect(openCodeNotifications).toBe(4);
+    expect(codexKeyNotifications).toBe(0);
   });
 });

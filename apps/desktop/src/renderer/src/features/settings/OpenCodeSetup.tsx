@@ -29,6 +29,15 @@ export function OpenCodeSetup(props: {
   const [installing, setInstalling] = useState(false);
   const [runtimeError, setRuntimeError] = useState<string>();
   const progress = useManagedRuntimeProgress(desktopApi, "opencode", { installing });
+  const mountedRef = useRef(true);
+  const checkSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   async function send(action: OpenCodeSetupRequest): Promise<OpenCodeSetupResult> {
     return await request?.(action).catch(() => ({
@@ -37,9 +46,11 @@ export function OpenCodeSetup(props: {
   }
 
   async function checkForUpdates(force: boolean): Promise<void> {
+    const seq = ++checkSeqRef.current;
     setChecking(true);
     setCheckError(undefined);
     const result = await send({ action: "check-update", force });
+    if (!mountedRef.current || seq !== checkSeqRef.current) return;
     setChecking(false);
     if (!result.ok) {
       setCheckError(result.message);
@@ -90,6 +101,7 @@ export function OpenCodeSetup(props: {
     setRuntimeError(undefined);
     try {
       const result = await send({ action: "install" });
+      if (!mountedRef.current) return;
       setInstalling(false);
       if (!result.ok) {
         setRuntimeError(result.message);

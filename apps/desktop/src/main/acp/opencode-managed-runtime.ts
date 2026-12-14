@@ -4,7 +4,7 @@
 // `opencode-windows-x64`), verified by npm's published SHA-512 integrity hash.
 
 import { execFile as execFileCallback } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
 import {
   chmod,
@@ -148,7 +148,7 @@ export function isOpenCodeVersion(value: string): boolean {
 export function parseOpenCodeVersionOutput(output: string | undefined): string | undefined {
   const trimmed = output?.trim();
   if (!trimmed) return undefined;
-  const match = /\b((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))\b/.exec(trimmed);
+  const match = /(?:^|\s)v?((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))(?=$|\s)/.exec(trimmed);
   return match?.[1];
 }
 
@@ -238,12 +238,15 @@ async function readActiveOpenCodeRuntime(
   }
   const releaseMatch = RELEASE_DIR_PATTERN.exec(raw.releaseDir);
   if (releaseMatch?.[1] !== raw.version) return undefined;
-  const command = path.join(root, "versions", raw.releaseDir, ...opencodeBinaryRelativePath(platform));
+  const releasePath = path.join(root, "versions", raw.releaseDir);
+  const binDirPath = path.join(releasePath, "bin");
+  const command = path.join(releasePath, ...opencodeBinaryRelativePath(platform));
   try {
-    const [rootInfo, versionsInfo, releaseInfo, binaryInfo] = await Promise.all([
+    const [rootInfo, versionsInfo, releaseInfo, binDirInfo, binaryInfo] = await Promise.all([
       lstat(root),
       lstat(path.join(root, "versions")),
-      lstat(path.join(root, "versions", raw.releaseDir)),
+      lstat(releasePath),
+      lstat(binDirPath),
       lstat(command),
     ]);
     const executableOk = platform === "win32" || process.platform === "win32" || (binaryInfo.mode & 0o100) !== 0;
@@ -251,6 +254,7 @@ async function readActiveOpenCodeRuntime(
       rootInfo.isDirectory()
       && versionsInfo.isDirectory()
       && releaseInfo.isDirectory()
+      && binDirInfo.isDirectory()
       && binaryInfo.isFile()
       && executableOk
     ) {
@@ -276,9 +280,13 @@ export async function checkLatestOpenCodeRelease(
   }
   const key = `${rootFor(options)}:${platformPackage}`;
   const now = options.now ?? Date.now;
+  const maxAgeMs = options.maxAgeMs ?? 0;
   const cached = releaseChecks.get(key);
-  if (cached && now() - cached.checkedAt < (options.maxAgeMs ?? 0)) {
-    return cached;
+  if (cached && maxAgeMs > 0) {
+    const age = now() - cached.checkedAt;
+    if (age >= 0 && age < maxAgeMs) {
+      return cached;
+    }
   }
   let check = pendingReleaseChecks.get(key);
   if (!check) {
@@ -391,7 +399,7 @@ async function installRelease(
     options.signal?.throwIfAborted();
 
     const isAlive = options.isProcessAlive ?? isProcessIdAlive;
-    return await withOpenCodeActivationLock(root, isAlive, options.signal, async () => {
+    return await withOpenCodeActivationLock(root, isAlive, now, options.signal, async () => {
       options.signal?.throwIfAborted();
       const latestActive = await readActiveOpenCodeRuntime(root, platform);
       if (latestActive && compareOpenCodeVersions(latestActive.version, release.version) > 0) {
@@ -464,19 +472,21 @@ const ACTIVATION_LOCK_POLL_MS = 25;
 async function withOpenCodeActivationLock<T>(
   root: string,
   isAlive: (pid: number) => boolean,
+  now: () => number,
   signal: AbortSignal | undefined,
   fn: () => Promise<T>,
 ): Promise<T> {
   const lockDir = path.join(root, ACTIVATION_LOCK_NAME);
   const ownerFile = path.join(lockDir, "owner.json");
-  const deadline = Date.now() + ACTIVATION_LOCK_WAIT_MS;
+  const token = `${process.pid}-${randomUUID()}`;
+  const deadline = now() + ACTIVATION_LOCK_WAIT_MS;
   while (true) {
     signal?.throwIfAborted();
     try {
       await mkdir(lockDir, { mode: 0o700 });
       await writeFile(
         ownerFile,
-        JSON.stringify({ pid: process.pid, createdAt: Date.now() }),
+        JSON.stringify({ pid: process.pid, token, createdAt: now() }),
         { encoding: "utf8", mode: 0o600 },
       ).catch(() => undefined);
       break;
@@ -484,12 +494,17 @@ async function withOpenCodeActivationLock<T>(
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
         throw error;
       }
-      const stale = await isActivationLockStale(lockDir, ownerFile, isAlive);
+      const stale = await isActivationLockStale(lockDir, ownerFile, isAlive, now);
       if (stale) {
-        await rm(lockDir, { recursive: true, force: true }).catch(() => undefined);
+        // Atomically rename the stale lock directory before deleting it so a
+        // concurrent winner's fresh lock cannot be removed by a racing breaker.
+        const tombstone = `${lockDir}.stale-${process.pid}-${randomUUID()}`;
+        await rename(lockDir, tombstone)
+          .then(() => rm(tombstone, { recursive: true, force: true }))
+          .catch(() => undefined);
         continue;
       }
-      if (Date.now() >= deadline) {
+      if (now() >= deadline) {
         throw new Error("Timed out waiting for another OpenCode installation to finish.", { cause: error });
       }
       await new Promise<void>((resolve) => setTimeout(resolve, ACTIVATION_LOCK_POLL_MS));
@@ -498,7 +513,13 @@ async function withOpenCodeActivationLock<T>(
   try {
     return await fn();
   } finally {
-    await rm(lockDir, { recursive: true, force: true }).catch(() => undefined);
+    // Only remove the lock directory if we still own it.
+    const stillOwned = await readFile(ownerFile, "utf8")
+      .then((content) => (JSON.parse(content) as { token?: unknown }).token === token)
+      .catch(() => false);
+    if (stillOwned) {
+      await rm(lockDir, { recursive: true, force: true }).catch(() => undefined);
+    }
   }
 }
 
@@ -506,12 +527,13 @@ async function isActivationLockStale(
   lockDir: string,
   ownerFile: string,
   isAlive: (pid: number) => boolean,
+  now: () => number,
 ): Promise<boolean> {
   try {
     const raw = JSON.parse(await readFile(ownerFile, "utf8")) as { pid?: unknown; createdAt?: unknown };
     if (typeof raw.pid === "number" && Number.isInteger(raw.pid) && raw.pid > 0) {
       if (!isAlive(raw.pid)) return true;
-      if (typeof raw.createdAt === "number" && Date.now() - raw.createdAt > ACTIVATION_LOCK_STALE_MS) {
+      if (typeof raw.createdAt === "number" && now() - raw.createdAt > ACTIVATION_LOCK_STALE_MS) {
         return true;
       }
       return false;
@@ -521,7 +543,7 @@ async function isActivationLockStale(
   }
   try {
     const info = await lstat(lockDir);
-    return Date.now() - info.mtimeMs > ACTIVATION_LOCK_STALE_MS;
+    return now() - info.mtimeMs > ACTIVATION_LOCK_STALE_MS;
   } catch {
     return true;
   }
@@ -535,9 +557,13 @@ async function isVerifiedReleaseDirIntact(
   expectedVersion: string,
 ): Promise<boolean> {
   try {
-    const [dirInfo, binInfo] = await Promise.all([lstat(targetDir), lstat(targetCommand)]);
+    const [dirInfo, binDirInfo, binInfo] = await Promise.all([
+      lstat(targetDir),
+      lstat(path.join(targetDir, "bin")),
+      lstat(targetCommand),
+    ]);
     const executableOk = platform === "win32" || process.platform === "win32" || (binInfo.mode & 0o100) !== 0;
-    if (!dirInfo.isDirectory() || !binInfo.isFile() || !executableOk) {
+    if (!dirInfo.isDirectory() || !binDirInfo.isDirectory() || !binInfo.isFile() || !executableOk) {
       return false;
     }
     const probed = parseOpenCodeVersionOutput(await probe(targetCommand));
@@ -624,16 +650,22 @@ async function hasLiveUseMarker(
   isAlive: (pid: number) => boolean,
 ): Promise<boolean> {
   const files = await readdir(versionDir).catch(() => []);
+  let keptByOtherProcess = false;
   for (const file of files) {
     const match = USE_MARKER_PATTERN.exec(file);
     if (!match) continue;
     const pid = Number(match[1]);
-    if (Number.isInteger(pid) && pid > 0 && isAlive(pid)) {
-      return true;
+    // Another live PwrAgent process still points at this older version.
+    // This process has already switched away (active and immediately-previous
+    // versions are retained unconditionally by pruneOldVersions), so clear
+    // our own superseded marker instead of pinning every historical version.
+    if (Number.isInteger(pid) && pid > 0 && pid !== process.pid && isAlive(pid)) {
+      keptByOtherProcess = true;
+      continue;
     }
     await rm(path.join(versionDir, file), { force: true }).catch(() => undefined);
   }
-  return false;
+  return keptByOtherProcess;
 }
 
 function parseNpmSha512Hex(integrity: unknown): string | undefined {
@@ -797,6 +829,10 @@ async function extractBinary(
         const type = "type" in stat ? stat.type : undefined;
         if (type && type !== "File") {
           return false;
+        }
+        const declaredSize = "size" in stat && typeof stat.size === "number" ? stat.size : undefined;
+        if (declaredSize !== undefined && declaredSize > MAX_EXTRACTED_BYTES) {
+          throw new Error("Extracted OpenCode binary exceeded its size limit.");
         }
         matched = true;
         return true;

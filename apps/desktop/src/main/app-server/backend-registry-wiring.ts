@@ -848,6 +848,19 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
         });
       }));
     }
+    if (typeof settingsService?.onOpenCodeVaultConfigChanged === "function") {
+      ports.unsubscribers.push(settingsService.onOpenCodeVaultConfigChanged(() => {
+        void ports.invalidateProviderRuntimeSelections({
+          acp: true,
+          acpRegistryIds: ["opencode"],
+          codex: false,
+        }).catch((error) => {
+          backendRegistryLog.warn("OpenCode reconnect after a vault API key change failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+      }));
+    }
     if (typeof settingsService?.onCodexModelProviderCatalogRefresh === "function") {
       ports.unsubscribers.push(settingsService.onCodexModelProviderCatalogRefresh(async (providerIds) => {
         await ports.refreshCodexProviderCatalogs({ rereadProviders: providerIds ?? true });
@@ -1473,9 +1486,10 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     ...(resolveHostSpawnEnvFn ? { resolveBaseEnv: resolveHostSpawnEnvFn } : {}),
     resolveOpenCodeRuntimeConfig: async () => {
       const providers = ports.resolveCodexModelProvidersFn();
+      const coveredBaseUrls = providers.map((provider) => provider.baseUrl);
       const [providerKeys, vaultEntries] = await Promise.all([
         ports.resolveCodexModelProviderKeysFn().catch(() => ({})),
-        settingsService?.resolveEligibleOpenCodeVaultEntries?.().catch(() => []) ?? Promise.resolve([]),
+        settingsService?.resolveEligibleOpenCodeVaultEntries?.(coveredBaseUrls).catch(() => []) ?? Promise.resolve([]),
       ]);
       return buildOpenCodeProviderConfig({
         providers,

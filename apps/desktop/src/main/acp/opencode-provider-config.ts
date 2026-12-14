@@ -16,7 +16,7 @@
 // - The staged `opencode.json` lives in an OS temp directory (`0o700`) owned
 //   by the ACP transport and removed when the transport closes.
 
-import { chmod, mkdtemp, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -25,7 +25,7 @@ import {
   type ApiKeyRecord,
 } from "@pwragent/shared/api-keys";
 import {
-  suggestCodexModelProviderId,
+  isValidCodexModelProviderId,
   validateCodexBaseUrl,
   type CodexModelProviderSettings,
   type CodexProviderCatalogModel,
@@ -100,6 +100,86 @@ export type BuildOpenCodeProviderConfigInput = {
  */
 export function opencodeProviderApiKeyEnv(providerId: string): string {
   return `PWRAGENT_OPENCODE_PROVIDER_${providerId.toUpperCase().replace(/[^A-Z0-9]/g, "_")}_API_KEY`;
+}
+
+function setOwnProperty<T>(target: Record<string, T>, key: string, value: T): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+function readOwnString(
+  record: Readonly<Record<string, string | undefined>>,
+  key: string,
+): string | undefined {
+  if (!Object.hasOwn(record, key)) return undefined;
+  const value = record[key];
+  return typeof value === "string" ? value : undefined;
+}
+
+function allocateUniqueEnvVar(
+  providerId: string,
+  usedEnvVars: Set<string>,
+  nextSuffixByBase: Map<string, number>,
+): string {
+  const baseEnvVar = opencodeProviderApiKeyEnv(providerId);
+  if (!usedEnvVars.has(baseEnvVar)) {
+    usedEnvVars.add(baseEnvVar);
+    return baseEnvVar;
+  }
+  const stem = baseEnvVar.slice(0, -"_API_KEY".length);
+  let suffix = nextSuffixByBase.get(stem) ?? 2;
+  while (true) {
+    const candidate = `${stem}_${suffix}_API_KEY`;
+    suffix += 1;
+    if (!usedEnvVars.has(candidate)) {
+      nextSuffixByBase.set(stem, suffix);
+      usedEnvVars.add(candidate);
+      return candidate;
+    }
+  }
+}
+
+function normalizeProviderStem(base: string): string {
+  return base
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/gu, "-")
+    .replace(/^[^a-z]+/u, "")
+    .replace(/-+$/u, "")
+    .slice(0, 32)
+    .replace(/-+$/u, "") || "provider";
+}
+
+/**
+ * Allocate a valid, unique provider id in O(1) amortized time even when many
+ * vault entries share the same `base` name.
+ */
+function allocateProviderId(
+  base: string,
+  takenIds: Set<string>,
+  nextSuffixByStem: Map<string, number>,
+): string {
+  const stem = normalizeProviderStem(base);
+  const free = (id: string) => isValidCodexModelProviderId(id) && !takenIds.has(id);
+  if (!nextSuffixByStem.has(stem) && free(stem)) {
+    nextSuffixByStem.set(stem, 2);
+    takenIds.add(stem);
+    return stem;
+  }
+  let suffix = nextSuffixByStem.get(stem) ?? 2;
+  while (true) {
+    const tail = `-${suffix}`;
+    const id = `${stem.slice(0, 32 - tail.length).replace(/-+$/u, "")}${tail}`;
+    suffix += 1;
+    if (free(id)) {
+      nextSuffixByStem.set(stem, suffix);
+      takenIds.add(id);
+      return id;
+    }
+  }
 }
 
 function normalizeBaseUrl(raw: string | undefined): string | undefined {
@@ -190,7 +270,7 @@ function buildProviderModels(
   }
   const models: Record<string, OpenCodeModelConfig> = {};
   for (const modelId of orderedIds) {
-    models[modelId] = buildModelEntry(modelId, metaById.get(modelId), provider.contextWindowCap);
+    setOwnProperty(models, modelId, buildModelEntry(modelId, metaById.get(modelId), provider.contextWindowCap));
   }
   return models;
 }
@@ -229,6 +309,12 @@ function standaloneVaultBaseUrl(record: ApiKeyRecord): { baseUrl: string; defaul
   return undefined;
 }
 
+export function isOpenCodeStandaloneVaultRecord(record: ApiKeyRecord): boolean {
+  const target = standaloneVaultBaseUrl(record);
+  if (!target) return false;
+  return evaluateApiKeyEligibility(record, "codex_model_provider", target.baseUrl).eligible;
+}
+
 /**
  * Pure builder converting PwrAgent's configured third-party OpenAI-compatible
  * providers and eligible standalone API key vault entries into a secret-free
@@ -243,6 +329,9 @@ export function buildOpenCodeProviderConfig(
   const providerMap: Record<string, OpenCodeProviderEntryConfig> = {};
   const env: Record<string, string> = {};
   const takenIds = new Set<string>();
+  const usedEnvVars = new Set<string>();
+  const nextEnvSuffixByBase = new Map<string, number>();
+  const nextIdSuffixByStem = new Map<string, number>();
   const coveredEndpoints = new Set<string>();
 
   for (const provider of input.providers) {
@@ -254,15 +343,15 @@ export function buildOpenCodeProviderConfig(
     takenIds.add(id);
     coveredEndpoints.add(endpointKey(baseUrl));
 
-    const secret = input.providerKeys[id]?.trim();
+    const secret = readOwnString(input.providerKeys, id)?.trim();
     let apiKeyPlaceholder: string | undefined;
     if (secret) {
-      const envVar = opencodeProviderApiKeyEnv(id);
-      env[envVar] = secret;
+      const envVar = allocateUniqueEnvVar(id, usedEnvVars, nextEnvSuffixByBase);
+      setOwnProperty(env, envVar, secret);
       apiKeyPlaceholder = `{env:${envVar}}`;
     }
 
-    providerMap[id] = {
+    setOwnProperty(providerMap, id, {
       name: provider.name.trim() || id,
       npm: OPENCODE_OPENAI_COMPATIBLE_NPM,
       options: {
@@ -270,7 +359,7 @@ export function buildOpenCodeProviderConfig(
         ...(apiKeyPlaceholder ? { apiKey: apiKeyPlaceholder } : {}),
       },
       models: buildProviderModels(provider),
-    };
+    });
   }
 
   for (const entry of input.vaultEntries ?? []) {
@@ -284,14 +373,13 @@ export function buildOpenCodeProviderConfig(
     const key = endpointKey(target.baseUrl);
     if (coveredEndpoints.has(key)) continue;
 
-    const id = suggestCodexModelProviderId(target.idSeed, takenIds);
-    takenIds.add(id);
+    const id = allocateProviderId(target.idSeed, takenIds, nextIdSuffixByStem);
     coveredEndpoints.add(key);
 
-    const envVar = opencodeProviderApiKeyEnv(id);
-    env[envVar] = secret;
+    const envVar = allocateUniqueEnvVar(id, usedEnvVars, nextEnvSuffixByBase);
+    setOwnProperty(env, envVar, secret);
 
-    providerMap[id] = {
+    setOwnProperty(providerMap, id, {
       name: entry.record.name.trim() || target.defaultName,
       npm: OPENCODE_OPENAI_COMPATIBLE_NPM,
       options: {
@@ -299,7 +387,7 @@ export function buildOpenCodeProviderConfig(
         apiKey: `{env:${envVar}}`,
       },
       models: {},
-    };
+    });
   }
 
   const providerCount = Object.keys(providerMap).length;
@@ -327,15 +415,20 @@ export async function stageOpenCodeRuntimeConfig(
 ): Promise<StagedOpenCodeRuntimeConfig> {
   const baseTemp = options?.tempRoot ?? os.tmpdir();
   const directory = await mkdtemp(path.join(baseTemp, "pwragent-opencode-cfg-"));
-  if (process.platform !== "win32") {
-    await chmod(directory, 0o700).catch(() => undefined);
-  }
   const configPath = path.join(directory, "opencode.json");
-  await writeFile(
-    configPath,
-    `${JSON.stringify(runtimeConfig.config, null, 2)}\n`,
-    { encoding: "utf8", mode: 0o600 },
-  );
+  try {
+    if (process.platform !== "win32") {
+      await chmod(directory, 0o700).catch(() => undefined);
+    }
+    await writeFile(
+      configPath,
+      `${JSON.stringify(runtimeConfig.config, null, 2)}\n`,
+      { encoding: "utf8", mode: 0o600 },
+    );
+  } catch (error) {
+    await rm(directory, { recursive: true, force: true }).catch(() => undefined);
+    throw error;
+  }
   return {
     directory,
     configPath,
@@ -349,7 +442,9 @@ export async function stageOpenCodeRuntimeConfig(
 export type OpenCodeSettingsProviderSource = {
   resolveCodexModelProviders(): CodexModelProviderSettings[];
   resolveCodexModelProviderKeys(): Promise<Record<string, string>>;
-  resolveEligibleOpenCodeVaultEntries?(): Promise<OpenCodeVaultProviderInput[]>;
+  resolveEligibleOpenCodeVaultEntries?(
+    coveredBaseUrls?: readonly string[],
+  ): Promise<OpenCodeVaultProviderInput[]>;
 };
 
 /**
@@ -361,9 +456,10 @@ export async function resolveOpenCodeRuntimeConfigFromSettings(
   source: OpenCodeSettingsProviderSource,
 ): Promise<OpenCodeRuntimeConfig | undefined> {
   const providers = source.resolveCodexModelProviders();
+  const coveredBaseUrls = providers.map((provider) => provider.baseUrl);
   const [providerKeys, vaultEntries] = await Promise.all([
     source.resolveCodexModelProviderKeys().catch(() => ({})),
-    source.resolveEligibleOpenCodeVaultEntries?.().catch(() => []) ?? Promise.resolve([]),
+    source.resolveEligibleOpenCodeVaultEntries?.(coveredBaseUrls).catch(() => []) ?? Promise.resolve([]),
   ]);
   return buildOpenCodeProviderConfig({
     providers,
@@ -374,13 +470,21 @@ export async function resolveOpenCodeRuntimeConfigFromSettings(
 
 /**
  * Resolve standalone eligible API key vault entries from a raw record list +
- * secret reader, keeping vault secret lookups bounded to potentially eligible
- * OpenAI-compatible vault records (`mathos`, `openrouter`, `custom` with baseUrl).
+ * secret reader, keeping vault secret lookups bounded to unique uncovered
+ * OpenAI-compatible vault endpoints (`mathos`, `openrouter`, `custom` with baseUrl).
  */
 export async function readEligibleOpenCodeVaultEntries(params: {
   records: readonly ApiKeyRecord[];
   getSecret: (secretName: ReturnType<typeof apiKeySecretName>) => Promise<string | undefined>;
+  coveredBaseUrls?: readonly string[];
 }): Promise<OpenCodeVaultProviderInput[]> {
+  const coveredEndpoints = new Set<string>();
+  for (const rawUrl of params.coveredBaseUrls ?? []) {
+    const normalized = normalizeBaseUrl(rawUrl);
+    if (normalized) {
+      coveredEndpoints.add(endpointKey(normalized));
+    }
+  }
   const results: OpenCodeVaultProviderInput[] = [];
   for (const record of params.records) {
     const target = standaloneVaultBaseUrl(record);
@@ -388,8 +492,11 @@ export async function readEligibleOpenCodeVaultEntries(params: {
     if (!evaluateApiKeyEligibility(record, "codex_model_provider", target.baseUrl).eligible) {
       continue;
     }
+    const key = endpointKey(target.baseUrl);
+    if (coveredEndpoints.has(key)) continue;
     const secret = await params.getSecret(apiKeySecretName(record.id)).catch(() => undefined);
     if (secret?.trim()) {
+      coveredEndpoints.add(key);
       results.push({ record, secret: secret.trim() });
     }
   }

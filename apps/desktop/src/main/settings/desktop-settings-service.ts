@@ -35,6 +35,7 @@ import {
   indexApiKeyBindings,
 } from "./api-key-vault-helpers";
 import {
+  isOpenCodeStandaloneVaultRecord,
   readEligibleOpenCodeVaultEntries,
   resolveOpenCodeRuntimeConfigFromSettings,
   type OpenCodeRuntimeConfig,
@@ -4664,10 +4665,13 @@ export class DesktopSettingsService {
    * Standalone API key vault entries eligible for third-party OpenAI-compatible
    * OpenCode providers (e.g. MathOS, OpenRouter, custom endpoints).
    */
-  async resolveEligibleOpenCodeVaultEntries(): Promise<OpenCodeVaultProviderInput[]> {
+  async resolveEligibleOpenCodeVaultEntries(
+    coveredBaseUrls?: readonly string[],
+  ): Promise<OpenCodeVaultProviderInput[]> {
     return await readEligibleOpenCodeVaultEntries({
       records: this.readApiKeyRecords(),
       getSecret: (secretName) => this.options.secretStore.getSecret(secretName),
+      coveredBaseUrls,
     });
   }
 
@@ -4721,6 +4725,24 @@ export class DesktopSettingsService {
   onCodexModelProviderKeysChanged(listener: () => void): () => void {
     this.codexModelProviderKeyListeners.add(listener);
     return () => this.codexModelProviderKeyListeners.delete(listener);
+  }
+
+  private readonly openCodeVaultConfigListeners = new Set<() => void>();
+
+  /** Standalone OpenAI-compatible vault key changes invalidate OpenCode only. */
+  onOpenCodeVaultConfigChanged(listener: () => void): () => void {
+    this.openCodeVaultConfigListeners.add(listener);
+    return () => this.openCodeVaultConfigListeners.delete(listener);
+  }
+
+  private emitOpenCodeVaultConfigChanged(): void {
+    for (const listener of this.openCodeVaultConfigListeners) {
+      try {
+        listener();
+      } catch {
+        // A listener failure must not undo a saved key.
+      }
+    }
   }
 
   private emitCodexModelProviderKeysChanged(): void {
@@ -6824,6 +6846,9 @@ export class DesktopSettingsService {
     }
 
     const snapshot = await this.readSettingsProjection();
+    if (isOpenCodeStandaloneVaultRecord(record)) {
+      this.emitOpenCodeVaultConfigChanged();
+    }
     this.emitOutpostModelProxySecretsChanged();
     const key = snapshot.apiKeys?.keys.find((entry) => entry.id === id);
     return { key, snapshot };
@@ -6945,6 +6970,9 @@ export class DesktopSettingsService {
       ...unbindPatch,
       apiKeys: { keys: nextKeys },
     });
+    if (isOpenCodeStandaloneVaultRecord(current) || isOpenCodeStandaloneVaultRecord(cleanUpdated)) {
+      this.emitOpenCodeVaultConfigChanged();
+    }
     this.emitOutpostModelProxySecretsChanged();
     const snapshot = await this.readSettingsProjection();
     return {
@@ -7029,6 +7057,8 @@ export class DesktopSettingsService {
     const bindings = collectApiKeyBindings(this.readCurrentConfigObject(), current.id);
     if (bindings.some((binding) => binding.feature === "codex_model_provider")) {
       this.emitCodexModelProviderKeysChanged();
+    } else if (isOpenCodeStandaloneVaultRecord(current)) {
+      this.emitOpenCodeVaultConfigChanged();
     }
     this.emitOutpostModelProxySecretsChanged();
     const snapshot = await this.readSettingsProjection();
@@ -7061,6 +7091,9 @@ export class DesktopSettingsService {
     });
     await this.options.secretStore.deleteSecret(apiKeySecretName(request.id));
     this.apiKeyAuthErrors.delete(request.id);
+    if (isOpenCodeStandaloneVaultRecord(target)) {
+      this.emitOpenCodeVaultConfigChanged();
+    }
     this.emitOutpostModelProxySecretsChanged();
     return { snapshot: await this.readSettingsProjection() };
   }
