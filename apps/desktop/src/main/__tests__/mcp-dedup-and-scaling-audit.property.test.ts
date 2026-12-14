@@ -3,9 +3,16 @@ import os from "node:os";
 import path from "node:path";
 import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { SANDBOXER_MCP_CONNECTION_ID } from "@pwragent/shared/contracts/mcp-connections";
+import {
+  canSeedNewThreadMcpConnection,
+  MCP_DISCOVERY_AUTH_FAILURE_COOLDOWN_MS,
+  SANDBOXER_MCP_CONNECTION_ID,
+} from "@pwragent/shared/contracts/mcp-connections";
 import { readProviderConfiguredMcpServers } from "../mcp-connections/agent-mcp-import";
-import { CodexAuthFailedMcpTracker } from "../mcp-connections/codex-auth-failed-mcp-tracker";
+import {
+  CodexAuthFailedMcpTracker,
+  isMcpAuthFailureMessage,
+} from "../mcp-connections/codex-auth-failed-mcp-tracker";
 import {
   directServerMatchesManagedConnection,
   findClaudeDuplicateManagedConnections,
@@ -291,5 +298,109 @@ describe("MCP model-based bug hunt and scaling audit regressions", () => {
     });
     expect(updated.map((s) => s.serverName).sort()).toEqual(["proj-a", "proj-b", "pwrlab-control"]);
     expect(updatedReads).toEqual([projectMcp]);
+  });
+
+  it("expires discovery.authFailed after the cooldown so external auth recovery is not permanently locked out", () => {
+    const failedAt = 1_000_000;
+    const connection = {
+      enabled: true,
+      configured: true,
+      state: "ready" as const,
+      autoReauthorize: false,
+      discovery: {
+        state: "failed" as const,
+        authFailed: true,
+        lastFailure: { at: failedAt, message: "401 Unauthorized" },
+      },
+    };
+    expect(canSeedNewThreadMcpConnection(connection, failedAt + 1_000)).toBe(false);
+    expect(canSeedNewThreadMcpConnection(connection, failedAt + MCP_DISCOVERY_AUTH_FAILURE_COOLDOWN_MS)).toBe(true);
+  });
+
+  it("does not misclassify transient OAuth network errors or benign stderr as auth failures", () => {
+    for (const benign of [
+      "OAuth metadata request timed out",
+      "connect ECONNREFUSED to oauth endpoint",
+      "HTTP 503 from oauth server",
+      "Starting MCP server with OAuth support",
+    ]) {
+      expect(isMcpAuthFailureMessage(benign), benign).toBe(false);
+    }
+    for (const realAuthFailure of [
+      "Rovo needs OAuth again",
+      "OAuth login required",
+      "OAuth token expired",
+      "OAuth error: invalid_grant",
+      "401 Unauthorized",
+      "runpod is not logged in",
+    ]) {
+      expect(isMcpAuthFailureMessage(realAuthFailure), realAuthFailure).toBe(true);
+    }
+  });
+
+  it("replaces ~/.claude.json with $CLAUDE_CONFIG_DIR/.claude.json instead of reading both", async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "pwragent-claude-cfg-home-"));
+    const customConfigDir = fs.mkdtempSync(path.join(os.tmpdir(), "pwragent-claude-cfg-custom-"));
+    cleanups.push(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+    cleanups.push(() => fs.rmSync(customConfigDir, { recursive: true, force: true }));
+
+    fs.writeFileSync(path.join(homeDir, ".claude.json"), JSON.stringify({
+      mcpServers: {
+        "home-only-server": { type: "http", url: "https://home-only.example/mcp" },
+      },
+    }));
+    fs.writeFileSync(path.join(customConfigDir, ".claude.json"), JSON.stringify({
+      mcpServers: {
+        "custom-dir-server": { type: "http", url: "https://custom.example/mcp" },
+      },
+    }));
+
+    const servers = await readProviderConfiguredMcpServers({
+      sourceId: "claude_code",
+      homeDir,
+      env: { CLAUDE_CONFIG_DIR: customConfigDir },
+    });
+    expect(servers.map((s) => s.serverName)).toEqual(["custom-dir-server"]);
+  });
+
+  it("preserves disabled Codex entries across the readProviderConfiguredMcpServers -> dedup boundary", async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "pwragent-codex-disabled-home-"));
+    cleanups.push(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+    fs.mkdirSync(path.join(homeDir, ".codex"), { recursive: true });
+    fs.writeFileSync(path.join(homeDir, ".codex", "config.toml"), [
+      "[mcp_servers.linear]",
+      'url = "https://mcp.linear.app/mcp"',
+      "enabled = false",
+      "",
+      "[mcp_servers.pwrlab-control]",
+      'url = "https://lab.example/mcp"',
+      "",
+    ].join("\n"));
+
+    const directServers = await readProviderConfiguredMcpServers({
+      sourceId: "codex",
+      homeDir,
+      env: {},
+      includeDisabled: true,
+    });
+    const managed: ManagedMcpConnectionTarget[] = [
+      {
+        id: "linear",
+        displayName: "Linear",
+        kind: "remote",
+        serverUrl: "https://mcp.linear.app/mcp",
+        authMode: "oauth",
+      },
+      {
+        id: "pwrsuitelab_123",
+        displayName: "PwrSuiteLab",
+        kind: "remote",
+        serverUrl: "https://lab.example/mcp",
+        authMode: "oauth",
+      },
+    ];
+    expect(
+      findCodexDuplicateInheritedServerNames(managed, directServers, ["linear", "pwrlab-control"]),
+    ).toEqual(["pwrlab-control"]);
   });
 });

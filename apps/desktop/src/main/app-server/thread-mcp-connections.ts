@@ -259,6 +259,7 @@ export class ThreadMcpConnections {
             const directServers = await readProviderConfiguredMcpServers({
               sourceId: "codex",
               env: this.host().codexEnvironmentCommandEnv ?? process.env,
+              includeDisabled: true,
               ...(params.cwd ? { projectDirectories: [params.cwd] } : {}),
             });
             for (const duplicateName of findCodexDuplicateInheritedServerNames(

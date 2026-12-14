@@ -1232,14 +1232,32 @@ export function mcpConnectionIdsForNewThread(
     .map((connection) => connection.id);
 }
 
+/**
+ * How long a discovery/startup auth failure gates automatic bridge retries and
+ * new-thread seeding before retrying, so external CLI logins (`gh auth login`,
+ * `sbx login`, env/token updates) recover without an app restart.
+ */
+export const MCP_DISCOVERY_AUTH_FAILURE_COOLDOWN_MS = 30 * 60_000;
+
+export function isActiveDiscoveryAuthFailure(
+  discovery: McpConnectionStatus["discovery"] | undefined,
+  nowMs = Date.now(),
+): boolean {
+  if (discovery?.state !== "failed" || discovery.authFailed !== true) return false;
+  const failedAt = discovery.lastFailure?.at;
+  if (typeof failedAt !== "number" || !Number.isFinite(failedAt)) return true;
+  return nowMs - failedAt < MCP_DISCOVERY_AUTH_FAILURE_COOLDOWN_MS;
+}
+
 export function canSeedNewThreadMcpConnection(
   connection: Pick<McpConnectionStatus, "enabled" | "configured" | "state" | "autoReauthorize" | "discovery">,
+  nowMs = Date.now(),
 ): boolean {
   return connection.enabled && (connection.autoReauthorize === true || (
     connection.configured
     && connection.state !== "disconnected"
     && connection.state !== "reauthorization_required"
-    && !(connection.discovery?.state === "failed" && connection.discovery.authFailed === true)
+    && !isActiveDiscoveryAuthFailure(connection.discovery, nowMs)
   ));
 }
 

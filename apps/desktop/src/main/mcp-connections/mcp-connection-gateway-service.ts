@@ -105,6 +105,7 @@ import {
   type BoatSignInMethod,
   type OpenBoatLinkResponse,
   isBuiltInMcpConnectionId,
+  isActiveDiscoveryAuthFailure,
   isMcpConnectionToolApproval,
   type CreateMcpConnectionRequest,
   type McpHttpHeaderInput,
@@ -948,7 +949,16 @@ export class McpConnectionGatewayService {
     this.openExternal = options.openExternal ?? ((url) => shell.openExternal(url));
     this.sandboxer = options.sandboxer
       ?? new SandboxerConnection(undefined, { openExternal: this.openExternal });
-    this.sandboxer.onStatusChanged(() => this.announceChanged([SANDBOXER_MCP_CONNECTION_ID]));
+    this.sandboxer.onStatusChanged(() => {
+      if (this.sandboxer.cachedStatus().state === "ready") {
+        const previous = this.discoveryHealth.get(SANDBOXER_MCP_CONNECTION_ID);
+        if (previous?.authFailed) {
+          const { authFailed: _authFailed, ...rest } = previous;
+          this.discoveryHealth.set(SANDBOXER_MCP_CONNECTION_ID, rest);
+        }
+      }
+      this.announceChanged([SANDBOXER_MCP_CONNECTION_ID]);
+    });
     this.openPath = options.openPath ?? ((path) => shell.openPath(path));
     this.resolveInstallPaths =
       options.resolveInstallPaths ?? (() => defaultPwrSuiteInstallPaths("pwrsnap"));
@@ -4101,12 +4111,14 @@ export class McpConnectionGatewayService {
 
   private recordDiscoveryFailure(connectionId: string, error: unknown): void {
     if (!isMcpDiscoveryError(error)) return;
-    const data = error.data as { kind?: string };
+    const data = error.data as { kind?: string; status?: number };
     if (data.kind === "cancelled") return;
-    const authFailed = error instanceof McpReauthorizationRequiredError
+    const authFailed = data.kind === "authorization"
+      || data.status === 401
       || isMcpAuthFailureMessage(error.message);
+    const { authFailed: _previousAuthFailed, ...rest } = this.discoveryHealth.get(connectionId) ?? {};
     this.discoveryHealth.set(connectionId, {
-      ...this.discoveryHealth.get(connectionId),
+      ...rest,
       state: "failed",
       ...(authFailed ? { authFailed: true } : {}),
       lastFailure: { at: Date.now(), message: error.message },
@@ -4900,8 +4912,9 @@ export class McpConnectionGatewayService {
       if (options.recordFailure === false || !connection.id) throw failure;
       const authFailed = isMcpAuthFailureMessage(failure.message)
         || isMcpAuthFailureMessage(failure.output);
+      const { authFailed: _previousAuthFailed, ...rest } = this.discoveryHealth.get(connection.id) ?? {};
       this.discoveryHealth.set(connection.id, {
-        ...this.discoveryHealth.get(connection.id),
+        ...rest,
         state: "failed",
         ...(authFailed ? { authFailed: true } : {}),
         lastFailure: {
@@ -7168,7 +7181,7 @@ function assertConnectionReadyForBridge(
   const needsAuth = !status.configured
     || status.state === "reauthorization_required"
     || status.state === "disconnected"
-    || (status.discovery?.state === "failed" && status.discovery.authFailed === true);
+    || isActiveDiscoveryAuthFailure(status.discovery);
   if (!needsAuth || connection.autoReauthorize) return;
   if (connection.authMode !== "oauth") {
     throw new Error(

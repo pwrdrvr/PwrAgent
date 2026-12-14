@@ -10,6 +10,7 @@ import { searchPwrAgentMcpTools, searchPwrAgentTools } from "../agent-tools/pwra
 import { buildCodexConnectionMcpConfig } from "../app-server/codex-thread-config";
 import { readProviderConfiguredMcpServers } from "../mcp-connections/agent-mcp-import";
 import { McpConnectionGatewayService } from "../mcp-connections/mcp-connection-gateway-service";
+import { McpDiscovery } from "../mcp-connections/mcp-discovery";
 import { McpConnectionRegistry } from "../mcp-connections/mcp-connection-registry";
 import type { DesktopSettingsService } from "../settings/desktop-settings-service";
 import { TokenMiserStore } from "../token-miser/token-miser-store";
@@ -95,6 +96,32 @@ describe("MCP startup gating, slimming, and Antigravity hot tools", () => {
 
     await expect(service.registerBridge(connection.id, "thread-1", undefined, "codex"))
       .rejects.toThrow(/reauthoriz/i);
+
+    // Non-auth discovery failure must clear a stale discovery.authFailed flag,
+    // and McpDiscovery.phase wrapping an authorization error must set it.
+    const internal = service as unknown as {
+      recordDiscoveryFailure: (id: string, err: unknown) => void;
+      discoveryHealth: Map<string, { state: string; authFailed?: boolean }>;
+    };
+    const authDiscovery = new McpDiscovery(connection.id, Date.now() + 5_000);
+    const authErr = await authDiscovery.phase("initialize", async () => {
+      const err = new Error("Reauthorization required");
+      err.name = "McpReauthorizationRequiredError";
+      throw err;
+    }).catch((err: unknown) => err);
+    authDiscovery.close();
+    internal.recordDiscoveryFailure(connection.id, authErr);
+    expect(internal.discoveryHealth.get(connection.id)?.authFailed).toBe(true);
+
+    const timeoutDiscovery = new McpDiscovery(connection.id, Date.now() + 5_000);
+    const timeoutErr = await timeoutDiscovery.phase("initialize", async () => {
+      const err = new Error("OAuth metadata request timed out") as Error & { code?: string };
+      err.code = "ETIMEDOUT";
+      throw err;
+    }).catch((err: unknown) => err);
+    timeoutDiscovery.close();
+    internal.recordDiscoveryFailure(connection.id, timeoutErr);
+    expect(internal.discoveryHealth.get(connection.id)?.authFailed).toBeUndefined();
   });
 
   it("withholds new-thread seeding when discovery recorded an auth failure", () => {

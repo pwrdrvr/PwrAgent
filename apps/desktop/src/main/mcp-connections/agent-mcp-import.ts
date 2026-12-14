@@ -1114,25 +1114,35 @@ export async function readProviderConfiguredMcpServers(options: {
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
   projectDirectories?: readonly string[];
+  /**
+   * When true, keep winning (project-over-user) disabled entries in the result
+   * so Codex dedup can distinguish explicitly disabled inherited servers from
+   * active duplicates. Defaults to false (returns active servers only).
+   */
+  includeDisabled?: boolean;
   onConfigFileRead?: (configPath: string) => void;
 }): Promise<DiscoveredAgentMcpEntry[]> {
-  const specs = buildAgentMcpConfigSources(options).filter(
+  let specs = buildAgentMcpConfigSources(options).filter(
     (spec) => spec.sourceId === options.sourceId,
   );
   const env = options.env ?? process.env;
   if (options.sourceId === "claude_code" && env.CLAUDE_CONFIG_DIR?.trim()) {
+    // Claude Code redirects user config from ~/.claude.json to
+    // $CLAUDE_CONFIG_DIR/.claude.json; replace the default user spec rather
+    // than reading both so servers only in ~/.claude.json are not treated as active.
     const claudeConfigFile = path.join(path.resolve(env.CLAUDE_CONFIG_DIR.trim()), ".claude.json");
-    if (!specs.some((spec) => path.resolve(spec.configPath) === path.resolve(claudeConfigFile))) {
-      const projectDirs = normalizeProjectDirectories(options.projectDirectories);
-      specs.push({
-        sourceId: "claude_code",
-        sourceLabel: "Claude Code",
-        scope: "user",
-        configPath: claudeConfigFile,
-        format: "json_mcp_servers",
-        ...(projectDirs.length > 0 ? { claudeProjectDirectories: projectDirs } : {}),
-      });
-    }
+    const projectDirs = normalizeProjectDirectories(options.projectDirectories);
+    specs = specs.filter(
+      (spec) => !(spec.scope === "user" && path.basename(spec.configPath) === ".claude.json"),
+    );
+    specs.push({
+      sourceId: "claude_code",
+      sourceLabel: "Claude Code",
+      scope: "user",
+      configPath: claudeConfigFile,
+      format: "json_mcp_servers",
+      ...(projectDirs.length > 0 ? { claudeProjectDirectories: projectDirs } : {}),
+    });
   }
   // Evaluate user-scoped configs before project-scoped configs so a disabled
   // entry in a higher-precedence project config shadows an active user server.
@@ -1143,15 +1153,15 @@ export async function readProviderConfiguredMcpServers(options: {
   const fileEntries = await Promise.all(
     orderedSpecs.map((spec) => readCachedProviderMcpConfigEntries(spec, options.onConfigFileRead)),
   );
-  const activeByServerName = new Map<string, DiscoveredAgentMcpEntry>();
+  const effectiveByServerName = new Map<string, DiscoveredAgentMcpEntry>();
   for (const entries of fileEntries) {
     for (const entry of entries) {
-      if (entry.draft.disabled) {
-        activeByServerName.delete(entry.serverName);
+      if (entry.draft.disabled && !options.includeDisabled) {
+        effectiveByServerName.delete(entry.serverName);
       } else {
-        activeByServerName.set(entry.serverName, entry);
+        effectiveByServerName.set(entry.serverName, entry);
       }
     }
   }
-  return [...activeByServerName.values()];
+  return [...effectiveByServerName.values()];
 }

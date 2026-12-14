@@ -15,7 +15,8 @@ const AUTH_FAILURE_PATTERNS: readonly RegExp[] = [
   /\b401\b/u,
   /\blogin\s+required\b/iu,
   /\bsign[- ]?in\s+(?:required|again|expired)\b/iu,
-  /\boauth\b/iu,
+  /\boauth(?:2)?\s+(?:required|failed|expired|error|login|reauthoriz\w*|unauthorized|denied|invalid|token\s+(?:missing|expired|invalid))\b/iu,
+  /\bneeds?\s+oauth\b/iu,
   /\binvalid[_\s-](?:token|grant)\b/iu,
   /\btoken\s+expired\b/iu,
 ];
