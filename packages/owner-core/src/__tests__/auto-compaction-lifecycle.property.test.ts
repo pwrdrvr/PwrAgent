@@ -1469,6 +1469,13 @@ describe("pre-sleep compaction on wait registration", () => {
     step = stepAutoCompaction(step.state, { kind: "turn-started", turnId: "c-1" });
     step = stepAutoCompaction(step.state, { kind: "dispatch-accepted", turnId: "c-1", context: compactRunningCtx });
     expect(step.state.phase).toBe("armed");
+    // Duplicate compaction-observed both with explicit turnId and with omitted turnId must preserve suppression.
+    step = stepAutoCompaction(step.state, {
+      kind: "compaction-observed",
+      context: { turnRunning: true, canSteer: false, canStart: "yes" },
+    });
+    expect(step.state.ignoreTurnEndId).toBe("c-1");
+    expect(step.state.ignoreTurnEndCompactionTurn).toBe(true);
     step = stepAutoCompaction(step.state, { kind: "compaction-observed", context: compactRunningCtx });
     step = stepAutoCompaction(step.state, {
       kind: "wait-registered",

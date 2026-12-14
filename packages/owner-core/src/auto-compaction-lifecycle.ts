@@ -815,17 +815,17 @@ export function stepAutoCompaction(
           // The provider compacted on its own; clear stale pre-compaction fill,
           // disarm idle compaction until new activity, and suppress the current
           // turn's own turn-ended if still running.
-          const ignoreTurnEndId = input.context.turnRunning ? (input.context.turnId ?? "*") : undefined;
-          const ignoreTurnEndCompactionTurn = ignoreTurnEndId !== undefined
-            && state.ignoreTurnEndCompactionTurn === true
-            && (state.ignoreTurnEndId === "*" || state.ignoreTurnEndId === ignoreTurnEndId);
+          const ownCompactionTurn = isOwnRunningCompactionTurn(state, input.context);
+          const ignoreTurnEndId = input.context.turnRunning
+            ? (input.context.turnId ?? (ownCompactionTurn ? state.ignoreTurnEndId : "*"))
+            : undefined;
           return {
             state: armed(state, {
               clearFill: true,
               clearActivity: true,
               clearPreSleep: true,
               ...(ignoreTurnEndId !== undefined
-                ? { ignoreTurnEndId, ignoreTurnEndCompactionTurn }
+                ? { ignoreTurnEndId, ignoreTurnEndCompactionTurn: ownCompactionTurn }
                 : { clearIgnoreTurnEnd: true }),
             }),
           };

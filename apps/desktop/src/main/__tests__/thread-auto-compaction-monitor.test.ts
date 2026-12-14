@@ -47,7 +47,9 @@ function fakeRegistry(options: {
       canStart: options.canStart ?? "yes",
       ...(options.reportsFillOnNextTurn ? { reportsFillOnNextTurn: true } : {}),
     })),
-    resolveAutoCompactionModel: vi.fn(async () => options.model ?? "gemini-4-neon-high"),
+    resolveAutoCompactionModel: vi.fn<AutoCompactionRegistry["resolveAutoCompactionModel"]>(
+      async () => options.model ?? "gemini-4-neon-high",
+    ),
     startAutoCompaction: vi.fn<AutoCompactionRegistry["startAutoCompaction"]>(
       async () => ({ status: "started", turnId: "turn-compact" }),
     ),
@@ -1598,5 +1600,67 @@ describe("ACP registry cache fallback and shared /compact dispatch", () => {
 
     expect(world.registry.startAutoCompaction).toHaveBeenCalledTimes(2);
     expect(monitor.stateFor(world.backend, "thread-1")?.phase).toBe("compacting");
+  });
+
+  it("still arms pre-sleep compaction when a running turn finishes before queued notePendingWait work executes", async () => {
+    const modelGate = Promise.withResolvers<string | undefined>();
+    const world = fakeRegistry({
+      backend: "acp:antigravity",
+      model: "gemini-4-neon-high",
+      canSteer: true,
+      reportsFillOnNextTurn: true,
+    });
+    world.registry.resolveAutoCompactionModel.mockImplementationOnce(() => modelGate.promise);
+    const monitor = start(world);
+    onTestFinished(() => monitor.dispose());
+
+    // Start turn and enqueue fill (blocked on model lookup), then register wait while turn is running.
+    world.turnStarted("turn-fast");
+    world.fill(180_000, NEON_WINDOW);
+    monitor.notePendingWait({ backend: "acp:antigravity", threadId: "thread-1" });
+    // Turn completes on the host BEFORE notePendingWait's queued work runs; turn/completed queues behind it.
+    world.turnCompleted("turn-fast");
+    modelGate.resolve("gemini-4-neon-high");
+    await monitor.idle();
+
+    expect(world.registry.startAutoCompaction).toHaveBeenCalledTimes(1);
+    expect(monitor.stateFor("acp:antigravity", "thread-1")).toMatchObject({
+      phase: "compacting",
+      reason: "pre-sleep",
+    });
+  });
+
+  it("still arms pre-sleep compaction when activeTurnId clears while notePendingWait awaits resolveThreadModel", async () => {
+    const waitModelGate = Promise.withResolvers<string | undefined>();
+    const world = fakeRegistry({
+      backend: "acp:antigravity",
+      model: "gemini-4-neon-high",
+      canSteer: true,
+      reportsFillOnNextTurn: true,
+    });
+    // First fill resolves model as undefined so notePendingWait must await resolveAutoCompactionModel.
+    world.registry.resolveAutoCompactionModel
+      .mockResolvedValueOnce(undefined)
+      .mockImplementationOnce(() => waitModelGate.promise);
+    const monitor = start(world);
+    onTestFinished(() => monitor.dispose());
+
+    world.turnStarted("turn-await");
+    world.fill(180_000, NEON_WINDOW);
+    await monitor.idle();
+
+    monitor.notePendingWait({ backend: "acp:antigravity", threadId: "thread-1" });
+    await vi.waitFor(() => expect(world.registry.resolveAutoCompactionModel).toHaveBeenCalledTimes(2));
+
+    // Turn finishes while notePendingWait is awaiting resolveThreadModel.
+    world.turnCompleted("turn-await");
+    waitModelGate.resolve("gemini-4-neon-high");
+    await monitor.idle();
+
+    expect(world.registry.startAutoCompaction).toHaveBeenCalledTimes(1);
+    expect(monitor.stateFor("acp:antigravity", "thread-1")).toMatchObject({
+      phase: "compacting",
+      reason: "pre-sleep",
+    });
   });
 });
