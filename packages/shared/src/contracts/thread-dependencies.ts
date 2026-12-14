@@ -486,10 +486,18 @@ export type ManageThreadDependenciesRequest = {
    */
   includeActivity?: boolean;
   /**
-   * `mark_done`: answer with only the registration that was marked, without
-   * its plan, other registrations or dependents. A prerequisite thread's
-   * notice asks for it, so marking done adds little to that thread's context.
-   * A peer's read_turn asks for just the pinned turn during reconciliation.
+   * `list`: include historical delivered, cancelled, and dismissed registrations
+   * (without continuation text for agent callers). Agent calls default to false
+   * (active waits only); desktop UI calls default to true.
+   */
+  includeHistory?: boolean;
+  /** `list`: cap the number of returned dependencies (1–100). */
+  limit?: number;
+  /**
+   * `mark_done`, `create`, `cancel`, `dismiss`: answer with only the affected
+   * registration, without its continuation text, other registrations, or
+   * dependents. `list`: omit continuation text from active waits and dependents.
+   * A peer's `read_turn` asks for just the pinned turn during reconciliation.
    */
   brief?: boolean;
 };

@@ -7,6 +7,7 @@ import { buildLegacyEncodedThreadIdentityKey } from "@pwragent/shared/contracts/
 import {
   isThreadDependencyLocalThreadCondition,
   isThreadDependencyMergeBuildCondition,
+  threadDependencyCiRunOutcomes,
   threadDependencyDeliveryKey,
   COMPACTION_RECOVERY_COOLDOWN_MS,
   COMPACTION_RECOVERY_WINDOW_MS,
@@ -24,11 +25,31 @@ function key(backend: string, threadId: string): string {
   return JSON.stringify([backend, threadId]);
 }
 
+function normalizedCiRunKey(ciRun: NonNullable<ThreadDependency["conditions"][number]["ciRun"]>) {
+  return {
+    url: ciRun.url,
+    on: threadDependencyCiRunOutcomes(ciRun),
+    environments: [...new Set((ciRun.environments ?? []).map((name) => name.trim().toLowerCase()))].sort(),
+  };
+}
+
+function isSingleCiRunDuplicate(existing: ThreadDependency, candidate: ThreadDependency): boolean {
+  const existingCondition = existing.conditions.length === 1 ? existing.conditions[0] : undefined;
+  const candidateCondition = candidate.conditions.length === 1 ? candidate.conditions[0] : undefined;
+  if (existingCondition?.when !== "ci_run" || candidateCondition?.when !== "ci_run") return false;
+  if (!existingCondition.ciRun?.url || existingCondition.ciRun.url !== candidateCondition.ciRun?.url) return false;
+  return existing.backend === candidate.backend
+    && existing.threadId === candidate.threadId
+    && (existing.deliver ?? "agent") === (candidate.deliver ?? "agent")
+    && (existing.status === "waiting" || existing.status === "ready");
+}
+
 function signature(dependency: ThreadDependency): string {
   const file = dependency.conditions[0]?.localFile;
   if (file) return JSON.stringify([dependency.backend, dependency.threadId, dependency.deliver ?? "agent", file.path, file.since]);
   return JSON.stringify([
-    dependency.backend, dependency.threadId, dependency.mode,
+    dependency.backend, dependency.threadId,
+    dependency.conditions.length === 1 ? "all" : dependency.mode,
     dependency.onFailure, dependency.continuation ?? "",
     dependency.deliver ?? "agent", dependency.handoff ?? false,
     dependency.steps ?? [], dependency.holdMerge ?? false,
@@ -38,7 +59,7 @@ function signature(dependency: ThreadDependency): string {
       condition.backend, condition.threadId, condition.when,
       condition.turnId ?? "", condition.prUrl ?? "", condition.headSha ?? "",
       condition.subject ?? "", condition.target?.instanceId ?? "",
-      ...condition.ciRun ? [condition.ciRun] : [],
+      ...condition.ciRun ? [normalizedCiRunKey(condition.ciRun)] : [],
     ])).sort(),
   ]);
 }
@@ -297,7 +318,8 @@ export class ThreadDependencyStore {
       if ((candidate.deliver ?? "agent") === "agent" && unresolved) {
         throw new ThreadDependencyRegistrationRefusedError(`Continuation delivery needs review (${unresolved.id}). List this thread's dependencies and ask the operator to inspect the delivery before creating another agent continuation. Dismiss only after operator review; dismissal does not cancel a turn.`);
       }
-      const duplicate = current.find((item) => signature(item) === signature(candidate));
+      const duplicate = current.find((item) => signature(item) === signature(candidate))
+        ?? current.find((item) => isSingleCiRunDuplicate(item, candidate));
       if (duplicate) {
         // One wake answers both requests, so it carries no more authority
         // than the narrower one. A claim in flight already has its origin.

@@ -336,7 +336,9 @@ function inputSchemaForOperation(
           dependencyId: { type: "string", description: "Required for cancel, dismiss, or mark_done." },
           conditionIndex: { type: "integer", minimum: 0, description: "For mark_done when the wait has more than one marked_done condition." },
           note: { type: "string", maxLength: 2000, description: "For mark_done: what finished, and any findings. The operator's card shows it." },
-          brief: { type: "boolean", description: "For mark_done: answer with only the marked wait." },
+          includeHistory: { type: "boolean", description: "For list: include recent delivered, cancelled, and dismissed history (without continuation text). Defaults to false (active waits only)." },
+          limit: { type: "integer", minimum: 1, maximum: 100, description: "For list: maximum dependencies to return." },
+          brief: { type: "boolean", description: "For list: omit continuation text from active waits and dependents. Mutations (create, cancel, dismiss, mark_done) already return only the compact affected dependency." },
           holdMerge: { type: "boolean", description: "For create: refuse merging this thread's PRs until the wait is met or cancelled." },
           wakeOn: { type: "string", enum: ["failure"], description: "For create: wake only when a prerequisite fails. A success ends the wait quietly, with no turn. Omit to wake on either outcome." },
           steps: {

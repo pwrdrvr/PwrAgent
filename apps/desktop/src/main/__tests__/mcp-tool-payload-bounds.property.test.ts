@@ -1,0 +1,365 @@
+import fc from "fast-check";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type {
+  ThreadDependencyCiRunObservation,
+  ThreadDependencyCiRunOutcome,
+  ThreadDependencyCondition,
+} from "@pwragent/shared/contracts/thread-dependencies";
+import { StateDb } from "../state/state-db";
+import { ThreadDependencyStore } from "../state/thread-dependency-store";
+import { ThreadDependencyCoordinator } from "../app-server/thread-dependency-coordinator";
+import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
+
+const RUN_URL = "https://github.com/example/app/actions/runs/49049036337";
+const AGENT_ACTOR = "agent:codex:consumer";
+const CHECKOUT_ACTOR = "owner:resource-checkout";
+
+const observation = (patch: Partial<ThreadDependencyCiRunObservation> = {}): ThreadDependencyCiRunObservation => ({
+  runId: 49049036337,
+  name: "Release",
+  status: "in_progress",
+  attempt: 1,
+  headSha: "abcdef1234",
+  jobs: { total: 4, passed: 1, failed: 0, running: 1, queued: 2, waiting: 0, skipped: 0 },
+  checkedAt: 100,
+  ...patch,
+});
+
+function createDependencyFixture() {
+  const { tempDir, dbPath } = createTempStateDb("pwragent-payload-bounds-");
+  const db = StateDb.open(dbPath);
+  const store = new ThreadDependencyStore(db.raw);
+  let now = 100_000;
+  let currentRun = observation();
+  const submit = vi.fn(async () => ({ status: "started" as const, turnId: "wake-turn" }));
+  const coordinator = new ThreadDependencyCoordinator({
+    store,
+    readThread: async () => ({
+      activeTurnId: "turn-1",
+      turns: [{ id: "turn-1", status: "in_progress" }],
+      prs: [],
+    }),
+    readCiRun: async () => currentRun,
+    observeResourceCheckout: async () => undefined,
+    submit,
+    changed: async () => undefined,
+    now: () => ++now,
+    hasDeliveryReceipt: (item) => store.hasDeliveryReceipt(item),
+  });
+  return {
+    db,
+    store,
+    coordinator,
+    submit,
+    setRun: (next: ThreadDependencyCiRunObservation) => { currentRun = next; },
+    cleanup: () => {
+      db.close();
+      removeTempStateDbDir(tempDir);
+    },
+  };
+}
+
+function seedHistory(store: ThreadDependencyStore, threadId: string, count: number, continuationChars = 8_000) {
+  const bigPlan = "P".repeat(continuationChars);
+  store.transaction(() => {
+    for (let i = 0; i < count; i++) {
+      const status = i % 3 === 0 ? "delivered" : i % 3 === 1 ? "cancelled" : "dismissed";
+      const item = {
+        id: `hist-${i}`,
+        backend: "codex" as const,
+        threadId,
+        conditions: [{ backend: "codex" as const, threadId: `prereq-${i}`, when: "marked_done" as const }],
+        mode: "all" as const,
+        onFailure: "notify" as const,
+        continuation: `${i}:${bigPlan}`.slice(0, continuationChars),
+        deliver: "agent" as const,
+        status: "waiting" as const,
+        evidence: [],
+        createdAt: 1_000 + i,
+        updatedAt: 1_000 + i,
+      };
+      store.register(item);
+      store.replace(item, { ...item, status, updatedAt: 2_000 + i });
+    }
+  });
+}
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
+
+describe("Rule 1: manage_thread_dependencies and resource_checkout_wait payload bounds", () => {
+  it("bounds agent create/cancel/dismiss/list and checkout wait responses regardless of historical rows", async () => {
+    const fixture = createDependencyFixture();
+    try {
+      await fc.assert(
+        fc.asyncProperty(
+          fc.integer({ min: 15, max: 45 }),
+          fc.integer({ min: 1, max: 5 }),
+          async (historyCount, limit) => {
+            fixture.db.raw.prepare("DELETE FROM thread_dependencies").run();
+            seedHistory(fixture.store, "consumer", historyCount, 4_000);
+            const bigContinuation = "C".repeat(8_000);
+
+            // Agent create returns only the created dependency without history or continuation echo.
+            const created = await fixture.coordinator.manage({
+              action: "create",
+              backend: "codex",
+              threadId: "consumer",
+              conditions: [{ backend: "codex", threadId: "worker-a", when: "marked_done" }],
+              continuation: bigContinuation,
+            }, undefined, AGENT_ACTOR);
+            expect(created.dependencies).toHaveLength(1);
+            expect(created.dependencies[0]!.continuation).toBeUndefined();
+            expect(created.dependents).toBeUndefined();
+            expect(JSON.stringify(created).length).toBeLessThan(2_000);
+
+            // resource_checkout_wait continuation registration returns only the compact dependency.
+            const checkoutCreated = await fixture.coordinator.manage({
+              action: "create",
+              backend: "codex",
+              threadId: "consumer",
+              conditions: [{
+                backend: "codex",
+                threadId: "",
+                when: "resource_checkout",
+                resourceCheckout: { resourceId: "machine:host:cpu", requestKey: `req-${historyCount}-${limit}` },
+              }],
+              continuation: bigContinuation,
+            }, undefined, CHECKOUT_ACTOR);
+            expect(checkoutCreated.dependencies).toHaveLength(1);
+            expect(checkoutCreated.dependencies[0]!.continuation).toBeUndefined();
+            expect(checkoutCreated.dependents).toBeUndefined();
+            expect(JSON.stringify(checkoutCreated).length).toBeLessThan(2_000);
+
+            // Default agent list returns ONLY active dependencies (no history).
+            const activeList = await fixture.coordinator.manage({
+              action: "list",
+              backend: "codex",
+              threadId: "consumer",
+            }, undefined, AGENT_ACTOR);
+            expect(activeList.dependencies).toHaveLength(2);
+            expect(activeList.dependencies.every((d) => d.status === "waiting" || d.status === "ready" || d.status === "dispatching")).toBe(true);
+
+            // brief: true on list strips continuation even from active waits.
+            const briefList = await fixture.coordinator.manage({
+              action: "list",
+              backend: "codex",
+              threadId: "consumer",
+              brief: true,
+            }, undefined, AGENT_ACTOR);
+            expect(briefList.dependencies).toHaveLength(2);
+            expect(briefList.dependencies.every((d) => d.continuation === undefined)).toBe(true);
+
+            // includeHistory: true with explicit limit bounds rows and strips continuation from history.
+            const historyList = await fixture.coordinator.manage({
+              action: "list",
+              backend: "codex",
+              threadId: "consumer",
+              includeHistory: true,
+              limit,
+            }, undefined, AGENT_ACTOR);
+            expect(historyList.dependencies.length).toBeLessThanOrEqual(limit);
+            for (const item of historyList.dependencies) {
+              if (item.status !== "waiting" && item.status !== "ready" && item.status !== "dispatching") {
+                expect(item.continuation).toBeUndefined();
+              }
+            }
+
+            // Agent cancel returns only the cancelled dependency without continuation or history.
+            const cancelled = await fixture.coordinator.manage({
+              action: "cancel",
+              backend: "codex",
+              threadId: "consumer",
+              dependencyId: created.dependencies[0]!.id,
+            }, undefined, AGENT_ACTOR);
+            expect(cancelled.dependencies).toHaveLength(1);
+            expect(cancelled.dependencies[0]!.status).toBe("cancelled");
+            expect(cancelled.dependencies[0]!.continuation).toBeUndefined();
+            expect(JSON.stringify(cancelled).length).toBeLessThan(2_000);
+
+            // Operator (desktop UI) list still sees full history without regression.
+            const operatorList = await fixture.coordinator.manage({
+              action: "list",
+              backend: "codex",
+              threadId: "consumer",
+            }, undefined, "operator");
+            expect(operatorList.dependencies.length).toBe(historyCount + 2);
+          },
+        ),
+        { numRuns: 5 },
+      );
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it("keeps a 50-row 8KB history thread under 2 KB on create, cancel, dismiss, and checkout wait", async () => {
+    const fixture = createDependencyFixture();
+    try {
+      seedHistory(fixture.store, "consumer", 50, 8_000);
+      const bigPlan = "X".repeat(8_000);
+      const created = await fixture.coordinator.manage({
+        action: "create",
+        backend: "codex",
+        threadId: "consumer",
+        conditions: [{ backend: "codex", threadId: "worker", when: "marked_done" }],
+        continuation: bigPlan,
+      }, undefined, AGENT_ACTOR);
+      expect(JSON.stringify(created).length).toBeLessThan(2_000);
+      expect(created.dependencies).toHaveLength(1);
+      expect(created.dependencies[0]!.continuation).toBeUndefined();
+
+      // Mark as uncertain delivery and dismiss as agent: returns only the 1 dismissed row.
+      const stored = fixture.store.get("codex", "consumer", created.dependencies[0]!.id)!;
+      fixture.store.replace(stored, { ...stored, status: "dispatching", error: "Uncertain delivery" });
+      const dismissed = await fixture.coordinator.manage({
+        action: "dismiss",
+        backend: "codex",
+        threadId: "consumer",
+        dependencyId: stored.id,
+      }, undefined, AGENT_ACTOR);
+      expect(dismissed.dependencies).toHaveLength(1);
+      expect(dismissed.dependencies[0]!.status).toBe("dismissed");
+      expect(dismissed.dependencies[0]!.continuation).toBeUndefined();
+      expect(JSON.stringify(dismissed).length).toBeLessThan(2_000);
+    } finally {
+      fixture.cleanup();
+    }
+  });
+});
+
+describe("Rule 2: duplicate active ci_run and single-condition dependency deduplication", () => {
+  it("dedupes repeated active waiting ci_run registrations on the same thread + run URL", async () => {
+    const fixture = createDependencyFixture();
+    const outcomesArb = fc.option(
+      fc.subarray(["approval_gate", "job_failed", "finished"] as ThreadDependencyCiRunOutcome[], { minLength: 1 }),
+      { nil: undefined },
+    );
+    const urlSuffixArb = fc.constantFrom("", "/", "/attempts/1", "/attempts/2");
+    try {
+      await fc.assert(
+        fc.asyncProperty(
+          fc.array(
+            fc.record({
+              suffix: urlSuffixArb,
+              on: outcomesArb,
+              mode: fc.constantFrom("all" as const, "any" as const),
+              continuation: fc.string({ minLength: 5, maxLength: 80 }).filter((s) => s.trim().length > 0),
+            }),
+            { minLength: 2, maxLength: 5 },
+          ),
+          async (registrations) => {
+            fixture.db.raw.prepare("DELETE FROM thread_dependencies").run();
+            fixture.submit.mockClear();
+            fixture.setRun(observation());
+
+            let firstId: string | undefined;
+            for (const reg of registrations) {
+              const condition: ThreadDependencyCondition = {
+                backend: "codex",
+                threadId: "",
+                when: "ci_run",
+                ciRun: { url: `${RUN_URL}${reg.suffix}`, ...(reg.on ? { on: reg.on } : {}) },
+              };
+              const res = await fixture.coordinator.manage({
+                action: "create",
+                backend: "codex",
+                threadId: "consumer",
+                mode: reg.mode,
+                conditions: [condition],
+                continuation: reg.continuation,
+              }, undefined, AGENT_ACTOR);
+              expect(res.dependencies).toHaveLength(1);
+              if (firstId === undefined) firstId = res.dependencies[0]!.id;
+              else expect(res.dependencies[0]!.id).toBe(firstId);
+            }
+            expect(fixture.store.active()).toHaveLength(1);
+            await fixture.coordinator.handleCiRunObservation(RUN_URL, observation({ status: "completed", conclusion: "success" }));
+            expect(fixture.submit).toHaveBeenCalledTimes(1);
+          },
+        ),
+        { numRuns: 5 },
+      );
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it("M4 Mini regression: registering run 49049036337 three times with reworded continuations wakes once", async () => {
+    const fixture = createDependencyFixture();
+    try {
+      const plans = [
+        "Wait for CI run 49049036337 to finish and report status.",
+        "Once workflow run 49049036337 completes, inspect failures.",
+        "Check run 49049036337 when done.",
+      ];
+      const ids = new Set<string>();
+      for (const continuation of plans) {
+        const res = await fixture.coordinator.manage({
+          action: "create",
+          backend: "codex",
+          threadId: "01a1ff45",
+          conditions: [{ backend: "codex", threadId: "", when: "ci_run", ciRun: { url: RUN_URL } }],
+          continuation,
+        }, undefined, "agent:codex:01a1ff45");
+        ids.add(res.dependencies[0]!.id);
+      }
+      expect(ids.size).toBe(1);
+      expect(fixture.store.active()).toHaveLength(1);
+
+      // An operator reminder for the same run stays independent of the agent wake.
+      const reminder = await fixture.coordinator.manage({
+        action: "create",
+        backend: "codex",
+        threadId: "01a1ff45",
+        conditions: [{ backend: "codex", threadId: "", when: "ci_run", ciRun: { url: RUN_URL } }],
+        deliver: "operator",
+        continuation: "Approve deployment.",
+      }, undefined, "operator").catch(() => undefined);
+      expect(reminder).toBeUndefined(); // operatorTodos not configured in this fixture, proving deliver isn't conflated with agent
+
+      await fixture.coordinator.handleCiRunObservation(RUN_URL, observation({ status: "completed", conclusion: "success" }));
+      expect(fixture.submit).toHaveBeenCalledTimes(1);
+
+      // After delivery, a fresh ci_run registration for the next milestone is allowed.
+      fixture.setRun(observation({ status: "in_progress" }));
+      const next = await fixture.coordinator.manage({
+        action: "create",
+        backend: "codex",
+        threadId: "01a1ff45",
+        conditions: [{ backend: "codex", threadId: "", when: "ci_run", ciRun: { url: RUN_URL, on: ["finished"] } }],
+        continuation: "Wait for final completion.",
+      }, undefined, "agent:codex:01a1ff45");
+      expect(ids.has(next.dependencies[0]!.id)).toBe(false);
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it("dedupes identical single-condition waits regardless of mode all vs any", async () => {
+    const fixture = createDependencyFixture();
+    try {
+      const a = await fixture.coordinator.manage({
+        action: "create",
+        backend: "codex",
+        threadId: "consumer",
+        mode: "all",
+        conditions: [{ backend: "codex", threadId: "worker", when: "marked_done" }],
+        continuation: "Follow up.",
+      }, undefined, AGENT_ACTOR);
+      const b = await fixture.coordinator.manage({
+        action: "create",
+        backend: "codex",
+        threadId: "consumer",
+        mode: "any",
+        conditions: [{ backend: "codex", threadId: "worker", when: "marked_done" }],
+        continuation: "Follow up.",
+      }, undefined, AGENT_ACTOR);
+      expect(b.dependencies[0]!.id).toBe(a.dependencies[0]!.id);
+      expect(fixture.store.active()).toHaveLength(1);
+    } finally {
+      fixture.cleanup();
+    }
+  });
+});

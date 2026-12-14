@@ -42,7 +42,7 @@ const REQUEST_FIELDS = {
   action: true, backend: true, threadId: true, turnId: true, compareTurnIds: true, conditions: true, mode: true,
   onFailure: true, continuation: true, deliver: true, handoff: true, steps: true, holdMerge: true,
   dependencyId: true, dependencyIds: true, conditionIndex: true, note: true, pullRequest: true,
-  repeat: true, wakeOn: true, includeActivity: true, brief: true, federationTarget: false,
+  repeat: true, wakeOn: true, includeActivity: true, includeHistory: true, limit: true, brief: true, federationTarget: false,
 } satisfies Record<keyof ManageThreadDependenciesRequest, boolean>;
 const FIELDS = Object.entries(REQUEST_FIELDS).filter(([, forward]) => forward).map(([field]) => field);
 

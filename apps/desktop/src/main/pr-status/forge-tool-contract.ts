@@ -2,6 +2,8 @@ import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized
 import type { ForgeKind } from "@pwragent/shared/forge-product";
 
 export const FORGE_READ_OPERATIONS = ["get_forge_status", "list_ci_runs", "get_ci_run", "get_ci_job", "read_ci_job_log", "get_commit_checks", "list_ci_artifacts", "download_ci_artifact"] as const;
+export const READ_CI_JOB_LOG_DEFAULT_MAX_CHARS = 8_000;
+export const READ_CI_JOB_LOG_MAX_CHARS = 24_000;
 export type ForgeReadOperation = typeof FORGE_READ_OPERATIONS[number];
 export type ForgeRepository = { provider: ForgeKind; host: string; owner: string; repo: string };
 export type ForgeReadArgs = {
@@ -20,6 +22,8 @@ export type ForgeReadArgs = {
   jobId?: number;
   maxChars?: number;
   beforeChar?: number;
+  startLine?: number;
+  endLine?: number;
   logSnapshot?: string;
 };
 export type ForgeReadRequest = {
@@ -40,7 +44,7 @@ export function validateForgeReadArgs(operation: string, value: unknown): assert
   const common = ["backend", "threadId", "instanceId", "repository"];
   const fields: Record<ForgeReadOperation, string[]> = {
     get_forge_status: ["url", "branch", "refresh"], list_ci_runs: ["branch", "headSha", "page", "perPage"],
-    get_ci_run: ["runId", "page", "perPage"], get_ci_job: ["jobId"], read_ci_job_log: ["jobId", "maxChars", "beforeChar", "logSnapshot"],
+    get_ci_run: ["runId", "page", "perPage"], get_ci_job: ["jobId"], read_ci_job_log: ["jobId", "maxChars", "beforeChar", "startLine", "endLine", "logSnapshot"],
     get_commit_checks: ["headSha", "branch", "page", "perPage"], list_ci_artifacts: ["runId", "page", "perPage"],
     download_ci_artifact: ["runId", "artifactId"],
   };
@@ -52,7 +56,7 @@ export function validateForgeReadArgs(operation: string, value: unknown): assert
       throw new ForgeReadError("invalid_arguments", `${key} must be a nonempty bounded string.`);
     }
   }
-  for (const [key, max] of [["page", 1000], ["perPage", 100], ["runId", Number.MAX_SAFE_INTEGER], ["artifactId", Number.MAX_SAFE_INTEGER], ["jobId", Number.MAX_SAFE_INTEGER], ["maxChars", 50000], ["beforeChar", Number.MAX_SAFE_INTEGER]] as const) {
+  for (const [key, max] of [["page", 1000], ["perPage", 100], ["runId", Number.MAX_SAFE_INTEGER], ["artifactId", Number.MAX_SAFE_INTEGER], ["jobId", Number.MAX_SAFE_INTEGER], ["maxChars", READ_CI_JOB_LOG_MAX_CHARS], ["beforeChar", Number.MAX_SAFE_INTEGER], ["startLine", Number.MAX_SAFE_INTEGER], ["endLine", Number.MAX_SAFE_INTEGER]] as const) {
     if (args[key] !== undefined && (!Number.isSafeInteger(args[key]) || Number(args[key]) < 1 || Number(args[key]) > max)) {
       throw new ForgeReadError("invalid_arguments", `${key} must be an integer from 1 to ${max}.`);
     }
@@ -66,9 +70,17 @@ export function validateForgeReadArgs(operation: string, value: unknown): assert
   if (operation === "get_commit_checks" && (typeof args.headSha !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(args.headSha))) {
     throw new ForgeReadError("invalid_arguments", "headSha must be a full commit SHA from PR/MR status or a CI run.");
   }
-  if ((args.beforeChar !== undefined) !== (args.logSnapshot !== undefined)
+  const hasLineRange = args.startLine !== undefined || args.endLine !== undefined;
+  if (hasLineRange && args.beforeChar !== undefined) {
+    throw new ForgeReadError("invalid_arguments", "Use either startLine/endLine or beforeChar, not both.");
+  }
+  if (args.startLine !== undefined && args.endLine !== undefined && Number(args.startLine) > Number(args.endLine)) {
+    throw new ForgeReadError("invalid_arguments", "startLine must be less than or equal to endLine.");
+  }
+  if ((args.beforeChar !== undefined && args.logSnapshot === undefined)
+    || (args.logSnapshot !== undefined && args.beforeChar === undefined && !hasLineRange)
     || (args.logSnapshot !== undefined && (typeof args.logSnapshot !== "string" || !/^[a-f0-9]{64}$/.test(args.logSnapshot)))) {
-    throw new ForgeReadError("invalid_arguments", "Pass both beforeChar and logSnapshot from the previous log page.");
+    throw new ForgeReadError("invalid_arguments", "Pass both beforeChar and logSnapshot from the previous log page, or pair logSnapshot with startLine/endLine.");
   }
   if (args.refresh !== undefined && typeof args.refresh !== "boolean") throw new ForgeReadError("invalid_arguments", "refresh must be boolean.");
   if (args.repository !== undefined) {

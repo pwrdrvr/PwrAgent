@@ -1,0 +1,337 @@
+import fc from "fast-check";
+import { describe, expect, it, vi } from "vitest";
+import type {
+  ResourceAuthority,
+  ResourceDomain,
+  ResourceInstructionsRef,
+} from "@pwragent/shared/contracts/resource-checkouts";
+import { createResourceCheckoutToolHandler } from "../agent-tools/pwragent-resource-checkout-agent-tools";
+import type { DesktopResourceCheckoutService } from "../resource-checkouts/resource-checkout-service";
+import type { AgentToolCallContext } from "../agent-tools/agent-tool-definition";
+import { ForgeCiClient } from "../pr-status/forge-ci-client";
+import { buildForgeReadToolDefinitions } from "../agent-tools/pwragent-forge-agent-tools";
+import type { ForgeRepository } from "../pr-status/forge-tool-contract";
+
+const github: ForgeRepository = { provider: "github", host: "github.com", owner: "fixture", repo: "project" };
+const toolContext = { backend: "codex", threadId: "my-thread", transport: "mcp" } as unknown as AgentToolCallContext;
+
+describe("Rule 3: resource_checkout_discover compact default projection", () => {
+  function buildView(params: {
+    capacity: number;
+    otherGrants: number;
+    myGrantUnits: number;
+    otherQueued: number;
+    myQueued: boolean;
+    instructions: ResourceInstructionsRef | null;
+  }): { authority: ResourceAuthority; resource: ResourceDomain } {
+    const authority: ResourceAuthority = {
+      authorityId: "machine:host:cpu",
+      kind: "machine_broker",
+      status: "reachable",
+      epoch: 1,
+      label: "Machine checkout authority",
+      endpointLabel: "Shared PwrAgent root",
+    };
+    const allocations: ResourceDomain["allocations"] = [
+      ...Array.from({ length: params.otherGrants }, (_, i) => ({
+        allocationId: `other-alloc-${i}`,
+        state: "granted" as const,
+        holder: {
+          kind: "thread" as const,
+          thread: {
+            backend: "codex" as const,
+            threadId: `other-thread-${i}`,
+            title: `Long unrelated thread title number ${i} doing heavy workspace build and tests`,
+            instanceId: "inst-1",
+            instanceLabel: "Studio · default",
+          },
+        },
+        taskLabel: `Heavy unrelated task purpose ${i} `.repeat(5),
+        executorLabel: "No managed job",
+        grantedAt: 1_000,
+        deadlineAt: 60_000,
+        renewalsUsed: 0,
+        renewalsAllowed: 1,
+        authorityEpoch: 1,
+        generation: 1,
+        units: 1,
+        lastKnown: false,
+        viewerOwns: false,
+      })),
+      ...(params.myGrantUnits > 0 ? [{
+        allocationId: "my-alloc",
+        state: "granted" as const,
+        holder: {
+          kind: "thread" as const,
+          thread: { backend: "codex" as const, threadId: "my-thread", title: "My thread", instanceId: "inst-1", instanceLabel: "Studio · default" },
+        },
+        taskLabel: "Focused unit tests",
+        executorLabel: "No managed job",
+        grantedAt: 1_000,
+        deadlineAt: 60_000,
+        renewalsUsed: 0,
+        renewalsAllowed: 1,
+        authorityEpoch: 1,
+        generation: 2,
+        units: params.myGrantUnits,
+        lastKnown: false,
+        viewerOwns: true,
+      }] : []),
+    ];
+    const queue: ResourceDomain["queue"] = [
+      ...Array.from({ length: params.otherQueued }, (_, i) => ({
+        queueEntryId: `q-other-${i}`,
+        position: i + 1,
+        requester: {
+          kind: "thread" as const,
+          thread: {
+            backend: "codex" as const,
+            threadId: `queued-thread-${i}`,
+            title: `Queued thread ${i} waiting for full test suite and typecheck verification`,
+            instanceId: "inst-1",
+            instanceLabel: "Studio · default",
+          },
+        },
+        purpose: `Queued verification run ${i} `.repeat(4),
+        requestedAt: 1_000 + i,
+        expectedDurationMs: 120_000,
+        units: 4,
+        eligibility: { eligible: true as const },
+        viewerOwns: false,
+      })),
+      ...(params.myQueued ? [{
+        queueEntryId: "q-mine",
+        position: params.otherQueued + 1,
+        requester: {
+          kind: "thread" as const,
+          thread: { backend: "codex" as const, threadId: "my-thread", title: "My thread", instanceId: "inst-1", instanceLabel: "Studio · default" },
+        },
+        purpose: "My queued run",
+        requestedAt: 5_000,
+        expectedDurationMs: 60_000,
+        units: 4,
+        eligibility: { eligible: true as const },
+        viewerOwns: true,
+      }] : []),
+    ];
+    const inUse = params.otherGrants + params.myGrantUnits;
+    const resource: ResourceDomain = {
+      resourceId: "machine:host:cpu",
+      canonicalKey: "machine:host:cpu",
+      displayName: "This machine",
+      kindLabel: "Machine compute",
+      aliases: [],
+      conflictDomainIds: ["machine:host:cpu"],
+      relatedResourceIds: [],
+      placement: "machine",
+      visibility: "machine",
+      allocationScope: "machine",
+      authorityId: authority.authorityId,
+      condition: inUse >= params.capacity || queue.length > 0 ? "busy" : "available",
+      sharing: { mode: "counted", capacity: params.capacity, inUse, unitLabel: "CPU slots" },
+      enforcement: {
+        coverage: "advisory",
+        summary: "This authority coordinates cooperative CPU reservations across local profiles.",
+        gaps: ["Environment setup, environment actions, automation gates, agent shell commands, terminals, CI, and other applications are outside checkout enforcement."],
+      },
+      allocations,
+      queue,
+      readiness: [],
+      advertisements: Array.from({ length: 5 }, (_, i) => ({
+        instanceId: `inst-${i}`,
+        instanceLabel: `Profile ${i}`,
+        profile: `profile-${i}`,
+        isViewer: i === 0,
+        onViewerMachine: true,
+        freshness: "fresh" as const,
+        observedAt: 1_000,
+      })),
+      routes: [{
+        routeId: "local-process",
+        kind: "local_process",
+        label: "Local processes",
+        status: "available",
+        enforcement: "advisory",
+        detail: "Agents and operators coordinate machine CPU checkouts cooperatively through the checkout tools.",
+      }],
+      instructions: params.instructions,
+      policy: {
+        useScope: "Local profiles",
+        manageScope: "Operator",
+        maxHoldMs: 1_800_000,
+        renewalRule: "One renewal while no requester is waiting, within the maximum hold.",
+        queueOrder: "backfill",
+        costCeilingLabel: "No spending permission",
+        finalEffect: "Release reserved CPU slots",
+      },
+      cleanup: { state: "not_applicable", detail: "No managed cleanup has been recorded." },
+      recovery: null,
+      recoveries: [],
+      ownershipConflict: null,
+      definition: { revision: 2, updatedAt: 1_000, publication: "published" },
+      actions: { request: { allowed: true } },
+    };
+    return { authority, resource };
+  }
+
+  it("keeps default discover payload O(1) across large queues and preserves opt-in diagnostics", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.integer({ min: 4, max: 32 }),
+        fc.integer({ min: 0, max: 10 }),
+        fc.integer({ min: 0, max: 4 }),
+        fc.integer({ min: 0, max: 40 }),
+        fc.boolean(),
+        fc.option(fc.constant<ResourceInstructionsRef>({
+          revision: 1,
+          title: "Operating instructions",
+          source: "pwragent",
+          sourceLabel: "Operator-managed definition",
+          excerpt: "Use 4 CPUs for focused tests.",
+          updatedAt: 1_000,
+        }), { nil: null }),
+        async (capacity, rawOtherGrants, rawMyUnits, otherQueued, myQueued, instructions) => {
+          const otherGrants = Math.min(rawOtherGrants, capacity);
+          const myGrantUnits = Math.min(rawMyUnits, capacity - otherGrants);
+          const view = buildView({ capacity, otherGrants, myGrantUnits, otherQueued, myQueued, instructions });
+          const service = {
+            threadActor: () => ({ key: "thread:codex:my-thread" }),
+            discover: async () => [view],
+          } as unknown as DesktopResourceCheckoutService;
+          const handler = createResourceCheckoutToolHandler(service);
+
+          const compact = await handler("resource_checkout_discover", {}, toolContext) as Array<{ resource: Record<string, unknown> }>;
+          expect(compact).toHaveLength(1);
+          const r = compact[0]!.resource;
+          expect(r.resourceId).toBe("machine:host:cpu");
+          expect(r.displayName).toBe("This machine");
+          expect(r.capacity).toBe(capacity);
+          expect(r.availableUnits).toBe(Math.max(0, capacity - (otherGrants + myGrantUnits)));
+          expect(r.queueDepth).toBe(otherQueued + (myQueued ? 1 : 0));
+          expect(r.myGrants).toHaveLength(myGrantUnits > 0 ? 1 : 0);
+          expect(r.myQueued).toHaveLength(myQueued ? 1 : 0);
+          expect(r.queue).toBeUndefined();
+          expect(r.allocations).toBeUndefined();
+          expect(r.advertisements).toBeUndefined();
+          // Constant size independent of queue length / other threads' allocations.
+          expect(JSON.stringify(compact).length).toBeLessThan(1_800);
+
+          const withQueue = await handler("resource_checkout_discover", { includeQueue: true }, toolContext) as Array<{ resource: Record<string, unknown> }>;
+          expect(withQueue[0]!.resource.queue).toHaveLength(otherQueued + (myQueued ? 1 : 0));
+          expect(withQueue[0]!.resource.allocations).toHaveLength(otherGrants + (myGrantUnits > 0 ? 1 : 0));
+
+          const full = await handler("resource_checkout_discover", { verbose: true }, toolContext);
+          expect(full).toEqual([view]);
+        },
+      ),
+      { numRuns: 30 },
+    );
+  });
+});
+
+describe("Rule 4: read_ci_job_log payload bounds, failure extraction, and line-range pagination", () => {
+  const ghJob = {
+    id: 202,
+    run_id: 101,
+    name: "unit",
+    status: "completed",
+    conclusion: "failure",
+    steps: [
+      ...Array.from({ length: 40 }, (_, i) => ({ name: `Passing setup step ${i}`, number: i + 1, status: "completed", conclusion: "success" })),
+      { name: "Run tests", number: 41, status: "completed", conclusion: "failure" },
+    ],
+    html_url: "https://github.com/fixture/project/actions/runs/101/job/202",
+  };
+
+  function makeClient(logText: string) {
+    const fetcher = vi.fn<typeof fetch>(async (url) =>
+      String(url).endsWith("/jobs/202")
+        ? new Response(JSON.stringify(ghJob), { status: 200 })
+        : new Response(logText, { status: 200 }));
+    return new ForgeCiClient({
+      fetch: fetcher,
+      githubToken: async () => "fixture-token",
+      gitlab: { readApi: vi.fn() },
+      enabled: () => true,
+      takeToken: () => true,
+    });
+  }
+
+  it("caps default and maximum maxChars, omits passing steps, and extracts earlier failure lines", async () => {
+    const filler = "2026-12-13T00:00:00Z [info] running post-job cleanup and uploading cache artifacts\n";
+    const bigLog = `${"startup line\n".repeat(20)}FAIL src/foo.test.ts:42 expected 1 to equal 2\nError: assertion failed\n${filler.repeat(300)}`;
+    const result = await makeClient(bigLog).execute("read_ci_job_log", github, { jobId: 202 }) as {
+      job: Record<string, unknown>;
+      log: {
+        text: string;
+        retainedChars: number;
+        totalLines: number;
+        startLine: number;
+        endLine: number;
+        failureExcerpts: string[];
+        failureLineRange?: { firstLine: number; lastLine: number };
+      };
+    };
+
+    // Default cap stays bounded well below 100 KB (at most 8,000 retained chars).
+    expect(result.log.retainedChars).toBeLessThanOrEqual(8_000);
+    expect(JSON.stringify(result).length).toBeLessThan(15_000);
+    // Compact job metadata omits the 40 passing steps while keeping failedSteps.
+    expect(result.job.steps).toBeUndefined();
+    expect(result.job.failedSteps).toHaveLength(1);
+    // Failure occurred before the tail, yet failureExcerpts still surfaces it with line range.
+    expect(result.log.failureExcerpts.some((line) => line.includes("FAIL src/foo.test.ts:42"))).toBe(true);
+    expect(result.log.failureLineRange).toEqual({ firstLine: 21, lastLine: 22 });
+
+    // Agent can jump straight to the failure line range via startLine/endLine.
+    const targeted = await makeClient(bigLog).execute("read_ci_job_log", github, {
+      jobId: 202,
+      startLine: 20,
+      endLine: 24,
+    }) as { log: { text: string; startLine: number; endLine: number } };
+    expect(targeted.log.text).toContain("FAIL src/foo.test.ts:42");
+    expect(targeted.log.text).toContain("Error: assertion failed");
+    expect(targeted.log.startLine).toBe(20);
+    expect(targeted.log.endLine).toBe(24);
+  });
+
+  it("rejects maxChars above 24000 and invalid line-range arguments before dispatch", async () => {
+    const handler = vi.fn();
+    const readTool = buildForgeReadToolDefinitions(handler).find((d) => d.name === "read_ci_job_log")!;
+    for (const bad of [
+      { jobId: 202, maxChars: 24_001 },
+      { jobId: 202, startLine: 0 },
+      { jobId: 202, startLine: 10, endLine: 5 },
+      { jobId: 202, startLine: 1, beforeChar: 100, logSnapshot: "a".repeat(64) },
+    ]) {
+      expect(await readTool.dispatch(bad, toolContext)).toMatchObject({ ok: false, code: "invalid_arguments" });
+    }
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  it("returns exact bounded line slices for arbitrary startLine/endLine ranges", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.array(fc.stringMatching(/^[a-z0-9 _:-]{1,30}$/), { minLength: 5, maxLength: 60 }),
+        fc.integer({ min: 1, max: 60 }),
+        fc.integer({ min: 0, max: 20 }),
+        async (lines, rawStart, span) => {
+          const total = lines.length;
+          const startLine = ((rawStart - 1) % total) + 1;
+          const endLine = Math.min(total, startLine + span);
+          const rawLog = lines.join("\n");
+          const res = await makeClient(rawLog).execute("read_ci_job_log", github, {
+            jobId: 202,
+            startLine,
+            endLine,
+          }) as { log: { text: string; startLine: number; endLine: number; totalLines: number } };
+          expect(res.log.totalLines).toBe(total);
+          expect(res.log.startLine).toBe(startLine);
+          expect(res.log.endLine).toBe(endLine);
+          expect(res.log.text).toBe(lines.slice(startLine - 1, endLine).join("\n"));
+        },
+      ),
+      { numRuns: 30 },
+    );
+  });
+});

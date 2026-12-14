@@ -15340,7 +15340,7 @@ class DesktopAppServerService {
     continuation: string,
   ): Promise<ManageThreadDependenciesResponse> {
     return await this.getThreadDependencyCoordinator().manage({
-      action: "create", backend: context.backend, threadId: context.threadId, continuation,
+      action: "create", backend: context.backend, threadId: context.threadId, continuation, brief: true,
       conditions: [{ backend: context.backend, threadId: "", when: "resource_checkout", resourceCheckout: { resourceId, requestKey } }],
     }, await getDesktopBackendRegistry().readCausalMessagingContext(context), "owner:resource-checkout");
   }
@@ -15905,25 +15905,51 @@ class DesktopAppServerService {
     if (Object.keys(request).some((key) => ![
       "action", "backend", "threadId", "conditions", "mode", "onFailure", "continuation", "deliver", "handoff",
       "steps", "holdMerge", "dependencyId", "dependencyIds", "conditionIndex", "note", "pullRequest", "federationTarget", "repeat",
-      "wakeOn", "includeActivity", "brief",
+      "wakeOn", "includeActivity", "includeHistory", "limit", "brief",
     ].includes(key))) throw new Error("Unknown dependency request field.");
+    if (request.includeHistory !== undefined && typeof request.includeHistory !== "boolean") {
+      throw new Error("includeHistory must be true or false.");
+    }
+    if (request.limit !== undefined && (!Number.isSafeInteger(request.limit) || request.limit < 1 || request.limit > 100)) {
+      throw new Error("limit must be an integer from 1 to 100.");
+    }
     // Reviewed cleanup is the operator's: an agent dismisses one claim it was told about.
     if (request.dependencyIds !== undefined && actor.startsWith("agent:")) {
       throw new Error("dependencyIds is for the operator's reviewed cleanup. Dismiss one reviewed delivery with dependencyId.");
     }
     const { federationTarget, ...owned } = request;
+    const isAgent = actor.startsWith("agent:");
     const runtime = getDesktopFederationRuntime();
     const localInstanceId = (await runtime.health().catch(() => undefined))?.instanceId;
     if (federationTarget && isRemoteFederationTarget(federationTarget) && federationTarget.instanceId !== localInstanceId) {
       // The owner sends the contact's tool calls back here for authorization.
       const source = provenance?.causalMessagingSource;
-      return await manageRemoteThreadDependencies(owned, federationTarget, localInstanceId, runtime, {
+      const remoteOwned: ManageThreadDependenciesRequest = isAgent
+        ? owned.action === "list"
+          ? { ...owned, includeHistory: owned.includeHistory ?? false }
+          : owned.action === "create" || owned.action === "cancel" || owned.action === "dismiss" || owned.action === "mark_done"
+            ? { ...owned, brief: true }
+            : owned
+        : owned;
+      const remoteResponse = await manageRemoteThreadDependencies(remoteOwned, federationTarget, localInstanceId, runtime, {
         ...provenance,
         ...(source ? { causalMessagingSource: { ...source, instanceId: source.instanceId ?? runtime.messagingSourceInstanceId() } } : {}),
       });
+      return isAgent ? compactAgentDependencyResponse(remoteResponse, remoteOwned) : remoteResponse;
     }
     const response = await this.manageLocalThreadDependencies(owned, provenance, actor);
-    return owned.action === "list" ? await appendPeerDependents(response, owned as { backend: string; threadId: string }, localInstanceId, runtime) : response;
+    if (owned.action !== "list") return response;
+    const withPeers = await appendPeerDependents(response, owned as { backend: string; threadId: string }, localInstanceId, runtime);
+    if ((owned.brief === true || isAgent) && withPeers.peerDependents?.length) {
+      return {
+        ...withPeers,
+        peerDependents: withPeers.peerDependents.map((entry) => ({
+          ...entry,
+          dependency: stripContinuationField(entry.dependency),
+        })),
+      };
+    }
+    return withPeers;
   }
 
   private async readDependencyTurnForPeer(request: ManageThreadDependenciesRequest): Promise<ManageThreadDependenciesResponse> {
@@ -16374,6 +16400,66 @@ function resolveThreadPullRequestDirectoryPaths(
     paths.push(normalized);
   }
   return paths;
+}
+
+function stripContinuationField(item: ThreadDependency): ThreadDependency {
+  if (item.continuation === undefined) return item;
+  const { continuation: _continuation, ...rest } = item;
+  return rest;
+}
+
+function isActiveDependencyRow(item: ThreadDependency): boolean {
+  return item.status === "waiting" || item.status === "ready" || item.status === "dispatching";
+}
+
+/**
+ * Defensively bounds a remote peer's dependency reply for agent calls, in case
+ * the peer runs an older version that ignored `brief`, `includeHistory`, or `limit`.
+ */
+function compactAgentDependencyResponse(
+  response: ManageThreadDependenciesResponse,
+  request: ManageThreadDependenciesRequest,
+): ManageThreadDependenciesResponse {
+  if (request.action === "list") {
+    const includeHistory = request.includeHistory === true;
+    const brief = request.brief === true;
+    const all = response.dependencies;
+    let selected: ThreadDependency[];
+    if (!includeHistory) {
+      selected = all.filter(isActiveDependencyRow);
+      if (request.limit !== undefined) selected = selected.slice(0, request.limit);
+    } else if (request.limit !== undefined) {
+      selected = all.slice(0, request.limit);
+    } else {
+      const active = all.filter(isActiveDependencyRow);
+      const history = all.filter((item) => !isActiveDependencyRow(item)).slice(0, 20);
+      selected = [...active, ...history];
+    }
+    const dependencies = selected.map((item) =>
+      brief || !isActiveDependencyRow(item) ? stripContinuationField(item) : item);
+    return {
+      ...response,
+      dependencies,
+      ...(response.dependents ? { dependents: response.dependents.map(stripContinuationField) } : {}),
+      ...(response.peerDependents ? {
+        peerDependents: response.peerDependents.map((entry) => ({
+          ...entry,
+          dependency: stripContinuationField(entry.dependency),
+        })),
+      } : {}),
+    };
+  }
+  if (request.action === "create" || request.action === "cancel" || request.action === "dismiss" || request.action === "mark_done") {
+    const matched = request.dependencyId
+      ? response.dependencies.find((item) => item.id === request.dependencyId)
+      : response.dependencies[0];
+    return {
+      dependencies: matched ? [stripContinuationField(matched)] : [],
+      ...(response.recoveryProtection && matched?.conditions[0]?.when === "compaction_completed"
+        ? { recoveryProtection: response.recoveryProtection } : {}),
+    };
+  }
+  return response;
 }
 
 /**

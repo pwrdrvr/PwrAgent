@@ -244,6 +244,17 @@ type Options = {
 export type ThreadDependencyUnreadablePr = { prUrl: string; reason: string };
 
 const CURRENT_STATUS_MAX_AGE_MS = 60_000;
+const DEFAULT_AGENT_LIST_HISTORY_LIMIT = 20;
+const MAX_DEPENDENCY_LIST_LIMIT = 100;
+const isActiveDependencyStatus = (status: ThreadDependency["status"]): boolean =>
+  status === "waiting" || status === "ready" || status === "dispatching";
+const isCompactDependencyActor = (actor: string): boolean =>
+  actor.startsWith("agent:") || actor === "owner:resource-checkout";
+const stripDependencyContinuation = (item: ThreadDependency): ThreadDependency => {
+  if (item.continuation === undefined) return item;
+  const { continuation: _continuation, ...rest } = item;
+  return rest;
+};
 /** Shown while met CI prerequisites wait for a status read under a minute old. */
 export const STALE_CI_ADMISSION = "Rechecking that CI is still green on the current heads.";
 const BUSY_ADMISSION = "Waiting for this thread's current turn to finish.";
@@ -466,10 +477,16 @@ export class ThreadDependencyCoordinator {
     provenance?: Pick<AppServerThreadMessageOrigin, "causalMessagingSource" | "causalMessagingAmbiguous">,
     actor = "operator", registration: { automatic?: boolean } = {}): Promise<ManageThreadDependenciesResponse> {
     if (request.action === "list") {
+      if (request.includeHistory !== undefined && typeof request.includeHistory !== "boolean") {
+        return Promise.reject(new Error("includeHistory must be true or false."));
+      }
+      if (request.limit !== undefined && (!Number.isSafeInteger(request.limit) || request.limit < 1 || request.limit > MAX_DEPENDENCY_LIST_LIMIT)) {
+        return Promise.reject(new Error(`limit must be an integer from 1 to ${MAX_DEPENDENCY_LIST_LIMIT}.`));
+      }
       const listed = this.serialize(async () => {
         // Opening Continue After rechecks a wait parked behind a busy refusal.
         await this.recoverIdleConsumers([request]);
-        return this.response(request);
+        return this.listResponse(request, actor);
       });
       // Only Continue After asks for activity. Its thread reads run after the
       // serialized section, so opening the dialog never delays an event.
@@ -492,16 +509,8 @@ export class ThreadDependencyCoordinator {
       }
       if (request.action === "mark_done") {
         await this.markDone(request, actor);
-        if (request.brief === true) {
-          // Only the marked wait, without its plan: the answer enters the
-          // marking thread's context, and every registration it would
-          // otherwise list costs that thread a replay.
-          const marked = this.options.store.get(request.backend, request.threadId, request.dependencyId!);
-          if (!marked) return { dependencies: [] };
-          const { continuation: _continuation, ...brief } = marked;
-          return { dependencies: [brief] };
-        }
-        return this.response(request);
+        const marked = this.options.store.get(request.backend, request.threadId, request.dependencyId!);
+        return this.mutationResponse(request, marked, actor);
       }
       if (request.action === "record_notice") {
         await this.recordPeerNotice(request, actor);
@@ -516,7 +525,9 @@ export class ThreadDependencyCoordinator {
         for (const item of dismissed) this.forgetDelivery(item);
         // Admission behind the reviewed claims may proceed now.
         await this.admitAfterReview(request);
-        const response = this.response(request);
+        const response = request.brief === true
+          ? { dependencies: dismissed.map(stripDependencyContinuation) }
+          : this.response(request);
         for (const item of dismissed) await this.changed(item);
         return response;
       }
@@ -527,7 +538,7 @@ export class ThreadDependencyCoordinator {
           : this.options.store.cancel(request.backend, request.threadId, request.dependencyId, this.now());
         this.forgetDelivery(changed);
         if (request.action === "dismiss") await this.admitAfterReview(request);
-        const response = this.response(request);
+        const response = this.mutationResponse(request, changed, actor);
         await this.changed(changed);
         return response;
       }
@@ -635,7 +646,7 @@ export class ThreadDependencyCoordinator {
       await this.changed(replaced);
     }
     if ((item.conditions[0]?.localFile && item.id !== candidate.id)
-      || (checkout && item.status !== "waiting" && item.status !== "ready")) return this.response(request);
+      || (checkout && item.status !== "waiting" && item.status !== "ready")) return this.mutationResponse(request, item, actor);
     const wasBusy = this.busyConsumers.has(identity(request));
     const registered = JSON.stringify(item);
     // Subscribe before the second read to cover completion during registration.
@@ -671,7 +682,8 @@ export class ThreadDependencyCoordinator {
     if (item.status === "waiting" && item.conditions.some((condition) => condition.when === "marked_done" && condition.target !== undefined)) {
       this.options.hintPeerPrerequisites?.(item);
     }
-    return this.response(request);
+    const latest = this.options.store.get(item.backend, item.threadId, item.id) ?? item;
+    return this.mutationResponse(request, latest, actor);
   }
 
   /**
@@ -896,6 +908,68 @@ export class ThreadDependencyCoordinator {
       ...(dependencies.some((item) => item.conditions[0]?.when === "compaction_completed")
         ? { recoveryProtection: this.options.store.compactionRecoveryProtection(target, this.now()) } : {}),
       dependents: this.options.store.dependents(target.backend, target.threadId),
+    };
+  }
+
+  /**
+   * Bounded list projection: desktop UI callers (`operator`) keep full history
+   * unless narrowed; agent callers default to active rows only, cap history
+   * when opted in, and omit continuation text from history, dependents, and
+   * `brief: true` reads.
+   */
+  private listResponse(
+    request: ManageThreadDependenciesRequest & { backend: AppServerBackendKind; threadId: string },
+    actor: string,
+  ): ManageThreadDependenciesResponse {
+    const isAgent = actor.startsWith("agent:");
+    const includeHistory = request.includeHistory ?? !isAgent;
+    const brief = request.brief === true;
+    const all = this.withLiveObservations(this.options.store.list(request.backend, request.threadId));
+    let selected: ThreadDependency[];
+    if (!includeHistory) {
+      selected = all.filter((item) => isActiveDependencyStatus(item.status));
+      if (request.limit !== undefined) selected = selected.slice(0, request.limit);
+    } else if (request.limit !== undefined) {
+      selected = all.slice(0, request.limit);
+    } else if (isAgent) {
+      const active = all.filter((item) => isActiveDependencyStatus(item.status));
+      const history = all.filter((item) => !isActiveDependencyStatus(item.status)).slice(0, DEFAULT_AGENT_LIST_HISTORY_LIMIT);
+      selected = [...active, ...history];
+    } else {
+      selected = all;
+    }
+    const dependencies = selected.map((item) =>
+      brief || (isAgent && !isActiveDependencyStatus(item.status)) ? stripDependencyContinuation(item) : item);
+    const rawDependents = this.options.store.dependents(request.backend, request.threadId);
+    const dependents = brief || isAgent ? rawDependents.map(stripDependencyContinuation) : rawDependents;
+    return {
+      dependencies,
+      ...(all.some((item) => item.conditions[0]?.when === "compaction_completed")
+        ? { recoveryProtection: this.options.store.compactionRecoveryProtection(request, this.now()) } : {}),
+      dependents,
+    };
+  }
+
+  /**
+   * Compact single-row reply for agent mutations, checkout continuation
+   * registrations, and explicit `brief: true` calls so historical rows and
+   * 8 KB continuation plans are not echoed back into agent context.
+   */
+  private mutationResponse(
+    request: ManageThreadDependenciesRequest & { backend: AppServerBackendKind; threadId: string },
+    mutated: ThreadDependency | undefined,
+    actor: string,
+  ): ManageThreadDependenciesResponse {
+    if (request.brief !== true && !isCompactDependencyActor(actor)) {
+      return this.response(request);
+    }
+    if (!mutated) return { dependencies: [] };
+    const [observed] = this.withLiveObservations([mutated]);
+    const compact = stripDependencyContinuation(observed ?? mutated);
+    return {
+      dependencies: [compact],
+      ...(compact.conditions[0]?.when === "compaction_completed"
+        ? { recoveryProtection: this.options.store.compactionRecoveryProtection(request, this.now()) } : {}),
     };
   }
 
