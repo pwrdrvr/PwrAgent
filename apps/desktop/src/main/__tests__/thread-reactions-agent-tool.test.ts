@@ -623,12 +623,15 @@ describe("manage_thread_reactions Federation ownership, parity, and RBAC scope",
       mutation: { action: "remove", emojis: ["❤"] },
       dryRun: false,
     });
-    expect(setThreadReaction).toHaveBeenCalledExactlyOnceWith({
-      backend: "codex",
-      threadId: "remote-thread-1",
-      emoji: "❤️",
-      present: false,
-    });
+    expect(setThreadReaction).toHaveBeenCalledExactlyOnceWith(
+      {
+        backend: "codex",
+        threadId: "remote-thread-1",
+        emoji: "❤️",
+        present: false,
+      },
+      { deadlineAt: expect.any(Number) },
+    );
     expect(removed?.reactions).toEqual(["👀", "🔥"]);
 
     // 4. Remote set sends minimal diff (removes 🔥, appends 🚀; keeps 👀 in place).
@@ -641,8 +644,14 @@ describe("manage_thread_reactions Federation ownership, parity, and RBAC scope",
       dryRun: false,
     });
     expect(setThreadReaction.mock.calls).toEqual([
-      [{ backend: "codex", threadId: "remote-thread-1", emoji: "🔥", present: false }],
-      [{ backend: "codex", threadId: "remote-thread-1", emoji: "🚀", present: true }],
+      [
+        { backend: "codex", threadId: "remote-thread-1", emoji: "🔥", present: false },
+        { deadlineAt: expect.any(Number) },
+      ],
+      [
+        { backend: "codex", threadId: "remote-thread-1", emoji: "🚀", present: true },
+        { deadlineAt: expect.any(Number) },
+      ],
     ]);
     expect(replaced?.reactions).toEqual(["👀", "🚀"]);
 

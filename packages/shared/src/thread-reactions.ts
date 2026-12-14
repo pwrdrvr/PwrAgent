@@ -64,7 +64,14 @@ export type ThreadReactionMutationResult =
  * and multi-grapheme strings.
  */
 export function normalizeThreadReactionEmoji(value: unknown): string | undefined {
-  if (typeof value !== "string" || hasControlCharacter(value)) return undefined;
+  if (
+    typeof value !== "string"
+    || value.length === 0
+    || value.length > NAVIGATION_REACTION_MAX_LENGTH * 2
+    || hasControlCharacter(value)
+  ) {
+    return undefined;
+  }
   const trimmed = value.trim();
   if (
     !trimmed
@@ -234,18 +241,36 @@ export function diffThreadReactionsForRemoteSync(
   current: readonly string[],
   target: readonly string[],
 ): Array<{ emoji: string; present: boolean }> {
+  const currentKeyCounts = new Map<string, number>();
+  for (const emoji of current) {
+    const key = navigationReactionKey(emoji);
+    currentKeyCounts.set(key, (currentKeyCounts.get(key) ?? 0) + 1);
+  }
   const keptCurrentIndices = new Set<number>();
   let targetIndex = 0;
   for (let currentIndex = 0; currentIndex < current.length && targetIndex < target.length; currentIndex += 1) {
-    if (navigationReactionKey(current[currentIndex]!) === navigationReactionKey(target[targetIndex]!)) {
+    const currentKey = navigationReactionKey(current[currentIndex]!);
+    if (currentKey === navigationReactionKey(target[targetIndex]!)) {
+      // A key appearing more than once in `current` (e.g. legacy ["❤️", "❤"] or
+      // ["👍🏽", "👍🏽"]) cannot be safely kept: removing its twin removes every
+      // matching variant on upgraded peers. Stop extending the kept prefix so
+      // all copies are removed and the target entry is appended cleanly in order.
+      if ((currentKeyCounts.get(currentKey) ?? 0) > 1) {
+        break;
+      }
       keptCurrentIndices.add(currentIndex);
       targetIndex += 1;
     }
   }
   const steps: Array<{ emoji: string; present: boolean }> = [];
+  const removedExact = new Set<string>();
   for (let currentIndex = 0; currentIndex < current.length; currentIndex += 1) {
     if (!keptCurrentIndices.has(currentIndex)) {
-      steps.push({ emoji: current[currentIndex]!, present: false });
+      const emoji = current[currentIndex]!;
+      if (!removedExact.has(emoji)) {
+        removedExact.add(emoji);
+        steps.push({ emoji, present: false });
+      }
     }
   }
   for (let index = targetIndex; index < target.length; index += 1) {

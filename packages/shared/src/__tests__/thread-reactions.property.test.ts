@@ -73,6 +73,7 @@ describe("thread reactions domain rules", () => {
       "#",
       "\uFE0F",
       "👀".repeat(20),
+      `${" ".repeat(100_000)}👀`,
       123,
       null,
       undefined,
@@ -148,8 +149,11 @@ describe("thread reactions domain rules", () => {
   });
 
   it("diffThreadReactionsForRemoteSync reaches the exact target key sequence on both legacy and upgraded peers", () => {
+    // Allow legacy duplicate keys (e.g. ["❤️", "❤"] or ["👀", "👀"]) in `current`
+    // because older PwrAgent peers compared by exact `===` instead of variation-selector keys.
+    const currentWithPossibleLegacyDuplicatesArb = fc.array(emojiArb, { maxLength: 8 });
     fc.assert(
-      fc.property(uniqueKeyListArb, uniqueKeyListArb, (current, target) => {
+      fc.property(currentWithPossibleLegacyDuplicatesArb, uniqueKeyListArb, (current, target) => {
         const steps = diffThreadReactionsForRemoteSync(current, target);
         const legacyResult = simulateLegacyPeer(current, steps);
         const upgradedResult = simulateUpgradedPeer(current, steps);
@@ -157,15 +161,37 @@ describe("thread reactions domain rules", () => {
         expect(legacyResult.map(navigationReactionKey)).toEqual(target.map(navigationReactionKey));
         expect(upgradedResult.map(navigationReactionKey)).toEqual(target.map(navigationReactionKey));
 
-        // Zero steps when current and target already match by key sequence.
+        // Zero steps when current and target already match by key sequence with unique keys.
+        const currentKeys = current.map(navigationReactionKey);
+        const currentUnique = new Set(currentKeys).size === currentKeys.length;
         const alreadyEqual =
-          current.length === target.length
+          currentUnique
+          && current.length === target.length
           && current.every((e, i) => navigationReactionKey(e) === navigationReactionKey(target[i]!));
         if (alreadyEqual) {
           expect(steps).toEqual([]);
         }
       }),
-      { numRuns: 50 },
+      { numRuns: 60 },
     );
+  });
+
+  // Pinned counterexample from MBT: on an upgraded peer removing by variation-selector key,
+  // keeping "❤️" while emitting remove("❤") deleted both variants and left [].
+  it("preserves kept emoji on upgraded peers when current holds legacy variation-selector duplicates", () => {
+    for (const [current, target] of [
+      [["❤️", "❤"], ["❤️"]],
+      [["❤️", "🚀", "❤"], ["❤️", "🚀"]],
+      [["🚀", "❤️", "❤"], ["🚀", "❤️"]],
+      [["👀", "👀"], ["👀"]],
+    ] as const) {
+      const steps = diffThreadReactionsForRemoteSync(current, target);
+      expect(simulateLegacyPeer(current, steps).map(navigationReactionKey)).toEqual(
+        target.map(navigationReactionKey),
+      );
+      expect(simulateUpgradedPeer(current, steps).map(navigationReactionKey)).toEqual(
+        target.map(navigationReactionKey),
+      );
+    }
   });
 });

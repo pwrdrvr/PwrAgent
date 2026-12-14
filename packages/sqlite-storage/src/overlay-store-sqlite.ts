@@ -6411,47 +6411,74 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       }
   > {
     const threadKey = buildThreadIdentityKey(params.backend, params.threadId);
-    const current = this.getThread(threadKey) ?? {
+    const defaultOverlay = (): ThreadOverlayState => ({
       backend: params.backend,
       threadId: params.threadId,
       executionMode: "default" as const,
       extraLinkedDirectories: [],
-    };
-    const applied = applyThreadReactionMutation(current.reactions, params.mutation, {
+    });
+    const prechecked = this.getThread(threadKey) ?? defaultOverlay();
+    const precheckApplied = applyThreadReactionMutation(prechecked.reactions, params.mutation, {
       maxReactions: params.maxReactions,
     });
-    if (!applied.ok) {
+    if (!precheckApplied.ok) {
       return {
         ok: false,
-        code: applied.code,
-        message: applied.message,
+        code: precheckApplied.code,
+        message: precheckApplied.message,
       };
     }
-    if (!applied.changed) {
+    if (!precheckApplied.changed) {
       return {
         ok: true,
-        state: current.reactions ? current : { ...current, reactions: [] },
-        previousReactions: applied.previousReactions,
-        reactions: applied.reactions,
+        state: prechecked.reactions ? prechecked : { ...prechecked, reactions: [] },
+        previousReactions: precheckApplied.previousReactions,
+        reactions: precheckApplied.reactions,
         changed: false,
         added: [],
         removed: [],
       };
     }
-    const nextState: ThreadOverlayState = {
-      ...current,
-      reactions: applied.reactions,
-    };
-    this.putThread(threadKey, nextState);
-    return {
-      ok: true,
-      state: nextState,
-      previousReactions: applied.previousReactions,
-      reactions: applied.reactions,
-      changed: true,
-      added: applied.added,
-      removed: applied.removed,
-    };
+    // Re-read and re-evaluate inside an IMMEDIATE write transaction so
+    // concurrent WAL writers cannot lose overlay updates between read and write.
+    return this.stateDb.raw.transaction(() => {
+      const current = this.getThread(threadKey) ?? defaultOverlay();
+      const applied = applyThreadReactionMutation(current.reactions, params.mutation, {
+        maxReactions: params.maxReactions,
+      });
+      if (!applied.ok) {
+        return {
+          ok: false as const,
+          code: applied.code,
+          message: applied.message,
+        };
+      }
+      if (!applied.changed) {
+        return {
+          ok: true as const,
+          state: current.reactions ? current : { ...current, reactions: [] },
+          previousReactions: applied.previousReactions,
+          reactions: applied.reactions,
+          changed: false,
+          added: [],
+          removed: [],
+        };
+      }
+      const nextState: ThreadOverlayState = {
+        ...current,
+        reactions: applied.reactions,
+      };
+      this.putThread(threadKey, nextState);
+      return {
+        ok: true as const,
+        state: nextState,
+        previousReactions: applied.previousReactions,
+        reactions: applied.reactions,
+        changed: true,
+        added: applied.added,
+        removed: applied.removed,
+      };
+    }).immediate();
   }
 
   async setThreadReaction(params: {

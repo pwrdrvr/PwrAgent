@@ -99,14 +99,33 @@ export function createFederatedThreadReactionsHandler(
       ) {
         throw new Error("Selected detail does not match the requested thread owner.");
       }
-      summary = detail.readiness === "ready" && (detail.identity === "present" || detail.identity === "archived")
-        ? detail.thread
-        : undefined;
+      if (detail.readiness !== "ready") {
+        throw new PwrAgentFederatedThreadInspectionError(
+          "peer_unavailable",
+          `Federation instance ${match.peer.label} could not load reactions for thread ${request.threadId}.`,
+        );
+      }
+      if (detail.identity === "denied") {
+        throw new PwrAgentFederatedThreadInspectionError(
+          "forbidden",
+          `Federation instance ${match.peer.label} denied detail access for thread ${request.threadId}.`,
+        );
+      }
+      if (detail.identity === "deleted") {
+        return undefined;
+      }
+      if ((detail.identity !== "present" && detail.identity !== "archived") || !detail.thread) {
+        throw new PwrAgentFederatedThreadInspectionError(
+          "peer_unavailable",
+          `Federation instance ${match.peer.label} did not return reaction state for thread ${request.threadId}.`,
+        );
+      }
+      summary = detail.thread;
     } finally {
       pool.release(consumerId);
     }
 
-    const currentReactions = [...(summary?.reactions ?? [])];
+    const currentReactions = [...(summary.reactions ?? [])];
     if (!request.mutation) {
       return {
         instanceId: match.peer.target.instanceId,
@@ -126,14 +145,32 @@ export function createFederatedThreadReactionsHandler(
     let finalReactions = applied.reactions;
     if (!request.dryRun && applied.changed) {
       const steps = diffThreadReactionsForRemoteSync(currentReactions, applied.reactions);
-      for (const step of steps) {
-        const response = await match.backend.setThreadReaction({
-          backend: request.backend,
-          threadId: request.threadId,
-          emoji: step.emoji,
-          present: step.present,
-        });
-        finalReactions = [...response.reactions];
+      const deadlineAt = Date.now() + 10_000;
+      let wroteRemote = false;
+      try {
+        for (const step of steps) {
+          if (Date.now() >= deadlineAt) {
+            throw new PwrAgentFederatedThreadInspectionError(
+              "peer_unavailable",
+              `Federation reaction update timed out on ${match.peer.label}.`,
+            );
+          }
+          wroteRemote = true;
+          const response = await match.backend.setThreadReaction(
+            {
+              backend: request.backend,
+              threadId: request.threadId,
+              emoji: step.emoji,
+              present: step.present,
+            },
+            { deadlineAt },
+          );
+          finalReactions = [...response.reactions];
+        }
+      } finally {
+        if (wroteRemote) {
+          pool.invalidateExactOwner(match.peer.target, ref, "detail");
+        }
       }
     }
 

@@ -1144,6 +1144,7 @@ export type FederationBackendOperations = NavigationBackendOperations & {
   acknowledgeThreadEnvironmentFailure?(request: AcknowledgeThreadEnvironmentFailureRequest): Promise<AcknowledgeThreadEnvironmentFailureResponse>;
   setThreadReaction(
     request: SetThreadReactionRequest,
+    rpcOptions?: FederationRpcRequestOptions,
   ): Promise<SetThreadReactionResponse>;
   /**
    * Wait Until Done, which v1.3.15 folded into Continue After. Peers on
@@ -3554,10 +3555,12 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
 
   async setThreadReaction(
     request: SetThreadReactionRequest,
+    rpcOptions?: FederationRpcRequestOptions,
   ): Promise<SetThreadReactionResponse> {
     return await this.rpc.request<SetThreadReactionResponse>({
       method: FEDERATION_BACKEND_METHODS.setThreadReaction,
       params: request,
+      ...rpcOptions,
     });
   }
 

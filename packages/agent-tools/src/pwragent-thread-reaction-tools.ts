@@ -51,10 +51,14 @@ const ALLOWED_ARG_KEYS: ReadonlySet<string> = new Set([
 ]);
 
 export const PWRAGENT_THREAD_REACTION_TOOL_DESCRIPTION =
-  "Read, add, remove, replace, or clear emoji reactions on a PwrAgent thread (for example, marking a thread with 👀 for a bug hunt or 🚀 for a review). "
-  + "Omit backend and threadId to target the current thread. Pass instanceId for a known remote peer, or omit it to check locally first and resolve connected peers unless includeRemote is false. "
-  + "Use action get to inspect current reactions, add to append emoji, remove to drop specific emoji, set to replace the entire list (or [] to clear), and clear to remove all reactions. "
-  + `Pass a single Unicode emoji in emoji or an ordered array in emojis (at most ${MAX_THREAD_REACTIONS} unique emoji per thread; variation-selector variants like ❤ and ❤️ count as one). `
+  "Read, add, remove, replace, or clear emoji reactions on a PwrAgent thread. "
+  + "For example, mark a thread with 👀 for a bug hunt or 🚀 for a review. "
+  + "Omit backend and threadId to target the current thread. "
+  + "Pass instanceId for a known remote peer, or omit it to check locally first and resolve connected peers. "
+  + "Set includeRemote to false to keep lookup local. "
+  + "Use get to inspect, add to append, remove to drop, set to replace, or clear to remove all. "
+  + `Pass one Unicode emoji in emoji or an ordered list in emojis, up to ${MAX_THREAD_REACTIONS} per thread. `
+  + "Variation-selector variants like ❤ and ❤️ count as one. "
   + "Use dryRun true to preview without writing.";
 
 export const PWRAGENT_THREAD_REACTION_TOOL_INPUT_SCHEMA: Record<string, unknown> = {
@@ -66,7 +70,7 @@ export const PWRAGENT_THREAD_REACTION_TOOL_INPUT_SCHEMA: Record<string, unknown>
       type: "string",
       enum: [...PWRAGENT_THREAD_REACTION_ACTIONS],
       description:
-        "get reads current reactions; add appends emoji; remove drops listed emoji; set replaces the full reaction list; clear removes all reactions.",
+        "Choose get to read, add to append, remove to drop, set to replace, or clear to remove all.",
     },
     backend: {
       type: "string",
@@ -86,14 +90,14 @@ export const PWRAGENT_THREAD_REACTION_TOOL_INPUT_SCHEMA: Record<string, unknown>
     includeRemote: {
       type: "boolean",
       description:
-        "Whether to resolve the thread across connected Federation peers when instanceId is omitted. Defaults to true.",
+        "Resolve across connected Federation peers when instanceId is omitted. Defaults to true.",
     },
     emoji: {
       type: "string",
       minLength: 1,
       maxLength: NAVIGATION_REACTION_MAX_LENGTH,
       description:
-        "Single Unicode emoji (e.g. 👀 or 🚀) for add, remove, or set. Cannot be combined with emojis.",
+        "Single Unicode emoji such as 👀 or 🚀 for add, remove, or set. Cannot be combined with emojis.",
     },
     emojis: {
       type: "array",
@@ -104,7 +108,7 @@ export const PWRAGENT_THREAD_REACTION_TOOL_INPUT_SCHEMA: Record<string, unknown>
         maxLength: NAVIGATION_REACTION_MAX_LENGTH,
       },
       description:
-        `Ordered list of Unicode emoji (up to ${MAX_THREAD_REACTIONS}) for add, remove, or set. Pass [] with set to clear. Cannot be combined with emoji.`,
+        `Ordered list of up to ${MAX_THREAD_REACTIONS} Unicode emoji for add, remove, or set. Pass [] with set to clear. Cannot be combined with emoji.`,
     },
     dryRun: {
       type: "boolean",

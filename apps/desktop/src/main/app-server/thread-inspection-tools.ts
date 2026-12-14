@@ -1223,7 +1223,6 @@ export class ThreadInspectionTools {
     } = parsed.value;
 
     let localError: unknown;
-    let localSummary: ThreadInspectionSummary | undefined;
     let localOverlay: ThreadOverlayState | undefined;
     let handleLocally = false;
 
@@ -1231,21 +1230,21 @@ export class ThreadInspectionTools {
       if (targetsCaller) {
         handleLocally = true;
       } else {
-        try {
-          localSummary = await this.readThreadInspectionSummaryForMutation({
-            backend,
-            threadId,
-          });
-        } catch (error) {
-          localError = error;
+        // Check the indexed local overlay table first (O(1)) so targeting
+        // existing local threads never scans full active/archived listings.
+        localOverlay = await this.context.stores.threads.getThreadOverlayState({
+          backend,
+          threadId,
+        });
+        if (localOverlay) {
+          handleLocally = true;
+        } else {
+          try {
+            handleLocally = await this.hasLocalThread({ backend, threadId });
+          } catch (error) {
+            localError = error;
+          }
         }
-        if (!localSummary) {
-          localOverlay = await this.context.stores.threads.getThreadOverlayState({
-            backend,
-            threadId,
-          });
-        }
-        handleLocally = Boolean(localSummary || localOverlay);
       }
     }
 
@@ -1371,6 +1370,26 @@ export class ThreadInspectionTools {
         includeRemote ? " locally or on a connected Federation peer" : " locally"
       }.`,
     );
+  }
+
+  private async hasLocalThread(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+  }): Promise<boolean> {
+    const activeThreads = await this.host().listThreads({
+      backend: params.backend,
+      archived: false,
+      callerReason: "agent-thread-inspection",
+    });
+    if (activeThreads.some((thread) => thread.id === params.threadId)) {
+      return true;
+    }
+    const archivedThreads = await this.host().listThreads({
+      backend: params.backend,
+      archived: true,
+      callerReason: "agent-thread-inspection:archived",
+    });
+    return archivedThreads.some((thread) => thread.id === params.threadId);
   }
 
   async readThreadInspectionSummaryForMutation(params: {
