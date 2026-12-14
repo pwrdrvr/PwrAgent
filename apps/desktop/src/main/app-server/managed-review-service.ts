@@ -267,6 +267,7 @@ export interface ManagedReviewServiceHost extends Pick<RegistryHostPorts,
   flushReviewSubAgentUsage?(params: {
     monitorId: string;
   }): Promise<void>;
+  onReviewSubAgentActivated?(record: ReviewSubAgentRecord): Promise<void>;
 }
 
 /**
@@ -283,6 +284,8 @@ export class ManagedReviewService {
   private readonly drainingReviewTerminals = new Set<string>();
   private readonly pendingPrReviewStarts = new Map<string, object>();
   private readonly publishingReviewResults = new Set<ReviewSubAgentRecord>();
+  private readonly reviewTurnAliases = new Map<string, string>();
+  private inFlightReviewStarts = 0;
   private readonly liveReviewListeners = new Set<(context: AppServerReviewContext | undefined) => void>();
 
   constructor(
@@ -293,6 +296,77 @@ export class ManagedReviewService {
     this.context = context;
     this.host = host;
     this.candidateLedger = candidateLedger;
+  }
+
+  hasPendingReviewStart(): boolean {
+    return this.inFlightReviewStarts > 0;
+  }
+
+  recordReviewTurnAlias(params: {
+    backend: AppServerBackendKind;
+    reviewThreadId: string;
+    outerTurnId: string;
+    innerTurnId: string;
+  }): void {
+    if (!params.innerTurnId || !params.outerTurnId || params.innerTurnId === params.outerTurnId) {
+      return;
+    }
+    const innerKey = buildReviewSubAgentKey(params.backend, params.reviewThreadId, params.innerTurnId);
+    const outerKey = buildReviewSubAgentKey(params.backend, params.reviewThreadId, params.outerTurnId);
+    this.reviewTurnAliases.delete(innerKey);
+    this.reviewTurnAliases.set(innerKey, outerKey);
+    while (this.reviewTurnAliases.size > 500) {
+      this.reviewTurnAliases.delete(this.reviewTurnAliases.keys().next().value!);
+    }
+  }
+
+  findReviewSubAgentForUsage(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    turnId?: string;
+  }): { active: boolean; key: string; record: ReviewSubAgentRecord } | undefined {
+    if (params.turnId) {
+      const exactKey = buildReviewSubAgentKey(params.backend, params.threadId, params.turnId);
+      const exactActive = this.activeReviewSubAgentRecords.get(exactKey);
+      if (exactActive) {
+        return { active: true, key: exactKey, record: exactActive };
+      }
+      const activeByInterrupt = this.findActiveReviewSubAgentForTerminal({
+        backend: params.backend,
+        threadId: params.threadId,
+        turnId: params.turnId,
+      });
+      if (activeByInterrupt) {
+        return { active: true, key: activeByInterrupt.key, record: activeByInterrupt.record };
+      }
+      const aliasedOuterKey = this.reviewTurnAliases.get(exactKey);
+      if (aliasedOuterKey) {
+        const aliasedActive = this.activeReviewSubAgentRecords.get(aliasedOuterKey);
+        if (aliasedActive) {
+          return { active: true, key: aliasedOuterKey, record: aliasedActive };
+        }
+        const aliasedHistorical = this.historicalReviewForTurn(aliasedOuterKey);
+        if (aliasedHistorical) {
+          return { active: false, key: aliasedOuterKey, record: aliasedHistorical };
+        }
+      }
+      const exactHistorical = this.historicalReviewForTurn(exactKey);
+      if (exactHistorical) {
+        return { active: false, key: exactKey, record: exactHistorical };
+      }
+    }
+    const childReviews = this.context.turnState.liveReviewsForChild(params.backend, params.threadId);
+    if (childReviews && childReviews.size === 1) {
+      const only = childReviews.values().next().value;
+      if (only && only.reviewThreadId !== only.parentThreadId) {
+        return {
+          active: true,
+          key: buildReviewSubAgentKey(only.backend, only.reviewThreadId, only.turnId),
+          record: only,
+        };
+      }
+    }
+    return undefined;
   }
 
   clearCandidateLedger(): void {
@@ -902,6 +976,7 @@ export class ManagedReviewService {
     let reviewContext: AppServerReviewContext | undefined;
     let legacyTokenMiserEnabled = false;
     let codexTokenMiserEnabled = false;
+    this.inFlightReviewStarts += 1;
     try {
       if (params.backend === "codex" && !pinnedBranchReview) {
         await this.host().flushQueuedAgentChange(params.threadId, true);
@@ -1119,6 +1194,7 @@ export class ManagedReviewService {
           ? await this.host().withCodexThreadClient(params.threadId, startWithClient)
           : await startWithClient(this.host().getClient(params.backend));
     } catch (error) {
+      this.inFlightReviewStarts = Math.max(0, this.inFlightReviewStarts - 1);
       if (reserveCodexReviewStart) {
         this.context.turnState.releaseStart(params.threadId, reviewReservation);
       }
@@ -1160,6 +1236,12 @@ export class ManagedReviewService {
               { threadId: reviewThreadId, turnId: result.turnId },
               startedTurnId,
             );
+            this.recordReviewTurnAlias({
+              backend: "codex",
+              reviewThreadId,
+              outerTurnId: result.turnId,
+              innerTurnId: startedTurnId,
+            });
           }
         }
         this.context.turnState.registerTurn(
@@ -1175,6 +1257,7 @@ export class ManagedReviewService {
           { threadId: reviewThreadId, turnId: result.turnId },
         );
       } catch (error) {
+        this.inFlightReviewStarts = Math.max(0, this.inFlightReviewStarts - 1);
         this.context.turnState.releaseStart(params.threadId, reviewReservation);
         throw error;
       }
@@ -1210,6 +1293,11 @@ export class ManagedReviewService {
     this.context.turnState.activateReview(reviewSubAgentRecord);
     const historyOrder = this.reviewSubAgentsByReviewTurn.get(reviewSubAgentKey)?.order ?? this.reviewSubAgentsByReviewTurn.size;
     this.reviewSubAgentsByReviewTurn.set(reviewSubAgentKey, { record: reviewSubAgentRecord, order: historyOrder });
+    try {
+      await this.host().onReviewSubAgentActivated?.(reviewSubAgentRecord);
+    } finally {
+      this.inFlightReviewStarts = Math.max(0, this.inFlightReviewStarts - 1);
+    }
     this.releasePullRequestReviewStart(terminals);
     if (reserveCodexReviewStart) {
       this.context.turnState.releaseStart(params.threadId, reviewReservation);

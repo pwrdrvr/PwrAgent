@@ -2831,6 +2831,14 @@ export class DesktopBackendRegistry {
           persistCards: true,
         });
       },
+      onReviewSubAgentActivated: async (
+        record: Parameters<SubAgentMonitorService["replayEarlyReviewUsage"]>[0],
+      ) => {
+        await current().subAgentMonitorService.replayEarlyReviewUsage?.(record);
+      },
+      discardPendingLiveUsageForThreadTurn: (
+        ...args: Parameters<ThreadUsageLedger["discardPendingLiveUsageForThreadTurn"]>
+      ) => this.threadUsageLedger.discardPendingLiveUsageForThreadTurn(...args),
       scheduleQueuedAgentChange: (...args: Parameters<typeof this.scheduleQueuedAgentChange>) => this.scheduleQueuedAgentChange(...args),
       scheduleThreadTitleGeneration: (...args: Parameters<typeof this.scheduleThreadTitleGeneration>) => this.scheduleThreadTitleGeneration(...args),
       setThreadExecutionMode: (...args: Parameters<typeof this.setThreadExecutionMode>) => this.setThreadExecutionMode(...args),
@@ -20775,7 +20783,7 @@ export class DesktopBackendRegistry {
     await liveThreadUsageEmitBarrier;
     await this.threadUsageLedger.drainTokenMiserLedgerWork();
     this.subAgentMonitorService.clearCompletedTaskMonitors();
-    await this.threadUsageLedger.flushLiveThreadUsageLines();
+    await this.threadUsageLedger.flushLiveThreadUsageLines({ force: true });
     await this.subAgentMonitorService.persistLiveCodexNativeSubAgentUsage();
     await this.subAgentMonitorService.persistLiveTaskMonitorUsage?.();
     await this.usageTurnStartupRepair;
@@ -29109,6 +29117,13 @@ export class DesktopBackendRegistry {
         );
         if (activeReviewTurnKey && activeReviewTurnKey !== key) {
           this.context.turnState.setReviewInterrupt(activeReviewTurnKey, turnId);
+          const outerTurnId = activeReviewTurnKey.slice(notification.params.threadId.length + 1);
+          this.managedReviewService.recordReviewTurnAlias({
+            backend: "codex",
+            reviewThreadId: notification.params.threadId,
+            outerTurnId,
+            innerTurnId: turnId,
+          });
         }
         if (!this.context.turnState.ownsExecution(key)) {
           const registration = this.context.turnState.registration(key);

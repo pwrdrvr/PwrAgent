@@ -268,6 +268,7 @@ export type BackendClient = {
       limit?: number;
       all?: boolean;
       archived?: boolean;
+      includeInternalSubAgents?: boolean;
     },
     diagnostics?: { callerReason?: string; ownerId?: string },
   ): Promise<AppServerThreadSummary[]>;
@@ -1512,6 +1513,7 @@ export type BackendRegistryOverlayStoreLike = OverlayStoreLike & Partial<Pick<Ow
     | "readThreadUsageActivities"
     | "readThreadUsageActivityForTurn"
     | "readThreadTurnUsageLines"
+    | "readThreadLatestCumulativeUsage"
     | "readThreadTurnTimings"
     | "readThreadPricingPage"
     | "readPricingHistoryRevision"

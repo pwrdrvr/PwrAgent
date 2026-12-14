@@ -7366,6 +7366,30 @@ function readCodexNativeSubAgent(
   };
 }
 
+function readCodexInternalSubAgent(
+  record: Record<string, unknown>,
+  sessionRecord: Record<string, unknown> | null,
+  sourceKind: string | undefined,
+): AppServerThreadSummary["codexInternalSubAgent"] {
+  if (sourceKind !== "guardian_review" && sourceKind !== "subAgentReview") {
+    return undefined;
+  }
+  const source =
+    asRecord(record.source) ??
+    asRecord(sessionRecord?.source);
+  const subAgent =
+    asRecord(source?.subAgent) ??
+    asRecord(source?.sub_agent);
+  const parentThreadId =
+    pickString(subAgent ?? {}, ["parentThreadId", "parent_thread_id"]) ??
+    pickString(record, ["parentThreadId", "parent_thread_id"]) ??
+    pickString(sessionRecord ?? {}, ["parentThreadId", "parent_thread_id"]);
+  return {
+    kind: sourceKind,
+    ...(parentThreadId ? { parentThreadId } : {}),
+  };
+}
+
 const LIVE_TURN_ACTIVITY_METHODS = new Set([
   "thread/closed",
   "thread/status/changed",
@@ -7414,6 +7438,11 @@ function* threadSummariesFromValue(value: unknown, textCache: ThreadListTextCach
     const sessionRecord = asRecord(record.session);
     const codexThreadSourceKind = readCodexThreadSourceKind(record, sessionRecord);
     const codexNativeSubAgent = readCodexNativeSubAgent(
+      record,
+      sessionRecord,
+      codexThreadSourceKind,
+    );
+    const codexInternalSubAgent = readCodexInternalSubAgent(
       record,
       sessionRecord,
       codexThreadSourceKind,
@@ -7514,6 +7543,7 @@ function* threadSummariesFromValue(value: unknown, textCache: ThreadListTextCach
       ]),
       codexThreadSourceKind,
       codexNativeSubAgent,
+      ...(codexInternalSubAgent ? { codexInternalSubAgent } : {}),
     };
   }
 }
@@ -11625,6 +11655,8 @@ export class CodexAppServerClient {
     /** Housekeeping needs every descendant before archiving a parent. */
     all?: boolean;
     archived?: boolean;
+    /** Include internal Codex sub-agents (Guardian auto-review and review threads) for usage attribution. */
+    includeInternalSubAgents?: boolean;
   }, diagnostics?: JsonRpcObserverDiagnostics): Promise<AppServerThreadSummary[]> {
     await this.ensureInitialized();
 
@@ -11646,12 +11678,17 @@ export class CodexAppServerClient {
       maxPages: params?.all ? undefined : 1,
       requireComplete: params?.all,
       requestTimeoutMs: this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
-      sourceKinds: ["subAgent", "subAgentThreadSpawn"],
+      sourceKinds: params?.includeInternalSubAgents
+        ? ["subAgent", "subAgentThreadSpawn", "subAgentReview", "subAgentOther"]
+        : ["subAgent", "subAgentThreadSpawn"],
       ancestorThreadId: params?.ancestorThreadId,
     });
 
     return await this.enrichThreads(
-      nativeThreads.filter((thread) => Boolean(thread.codexNativeSubAgent)),
+      nativeThreads.filter((thread) =>
+        Boolean(thread.codexNativeSubAgent)
+        || (params?.includeInternalSubAgents === true && Boolean(thread.codexInternalSubAgent)),
+      ),
       { enrichDirectories: false },
     );
   }

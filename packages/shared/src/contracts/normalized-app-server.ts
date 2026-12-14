@@ -808,6 +808,11 @@ export type ThreadGitWorkingState = {
   upstreamBehindCommitCount?: number;
 };
 
+export type CodexInternalSubAgentProvenance = {
+  kind: "guardian_review" | "subAgentReview";
+  parentThreadId?: string;
+};
+
 export type AppServerThreadSummary = {
   /** Latest owner-observed context fill, independent of cumulative token usage. */
   contextWindow?: { totalTokens: number; modelContextWindow: number };
@@ -852,6 +857,8 @@ export type AppServerThreadSummary = {
   worktreeSnapshots?: WorktreeSnapshotSummary[];
   /** Native Codex provenance when this summary itself is a spawned worker. */
   codexNativeSubAgent?: CodexNativeSubAgentProvenance;
+  /** Internal Codex sub-agent provenance (Guardian auto-review or Codex-spawned review). */
+  codexInternalSubAgent?: CodexInternalSubAgentProvenance;
   /**
    * Native Codex workers grouped below this ordinary parent. Rendered only
    * through the parent-scoped, on-demand Sub-agents disclosure.

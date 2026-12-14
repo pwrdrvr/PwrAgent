@@ -19,6 +19,7 @@ export type RegistryUsageStore = Pick<BackendRegistryOverlayStoreLike,
   "upsertThreadUsageLines" | "completeThreadUsageTurn"
   | "completeThreadUsageTurns" | "readThreadUsageActivities" | "readThreadUsageActivityForTurn"
   | "readThreadTurnUsageLines"
+  | "readThreadLatestCumulativeUsage"
   | "readPricingHistoryRevision"
   | "readThreadSpendMicros"
   | "listThreadCompactions" | "readLatestThreadCompactionAt" | "readThreadContextWindow" | "recordThreadCompaction" | "readLatestThreadUsageModel"

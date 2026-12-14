@@ -58,6 +58,7 @@ export const NAVIGATION_SEARCH_RESULT_POLICY = {
   codexEnvironmentRuntime: "strip",
   worktreeSnapshots: "strip",
   codexNativeSubAgent: "strip",
+  codexInternalSubAgent: "strip",
   codexNativeSubAgents: "strip",
   // NavigationThreadSummary fields
   codexSkillProfile: "strip",

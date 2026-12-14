@@ -3560,6 +3560,41 @@ describe("CodexAppServerClient", () => {
       (request) => request.params?.sourceKinds?.includes("subAgentThreadSpawn"),
     )).toHaveLength(1);
 
+    const internalSubAgentThreads = await client.listNativeSubAgentThreads({
+      ancestorThreadId: "thread-parent",
+      filter: "native-subagent-source",
+      includeInternalSubAgents: true,
+    });
+    expect(internalSubAgentThreads).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: "thread-child",
+          codexNativeSubAgent: expect.objectContaining({ parentThreadId: "thread-parent" }),
+        }),
+        expect.objectContaining({
+          id: "thread-guardian-marker",
+          codexInternalSubAgent: { kind: "guardian_review" },
+        }),
+        expect.objectContaining({
+          id: "thread-guardian-source",
+          codexInternalSubAgent: { kind: "guardian_review" },
+        }),
+      ]),
+    );
+    const internalRequest = transport!.sentMessages
+      .map((message) => JSON.parse(message) as {
+        method?: string;
+        params?: { sourceKinds?: string[]; ancestorThreadId?: string };
+      })
+      .filter((message) => message.method === "thread/list")
+      .at(-1);
+    expect(internalRequest?.params?.sourceKinds).toEqual([
+      "subAgent",
+      "subAgentThreadSpawn",
+      "subAgentReview",
+      "subAgentOther",
+    ]);
+
     await client.close();
   });
 
