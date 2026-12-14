@@ -328,10 +328,24 @@ its parent waits on the child, deadlocks silently.
 - **Shown in Continue After** under the prerequisite's activity line: "Waiting
   on you since 10:46 AM: …" when only the operator can unblock it, "Held
   since 10:46 AM: …" otherwise.
+- **A Waiting on you card** on the waiting thread, for each prerequisite held
+  on the operator while the wait waits: "\<prerequisite\> is waiting on you",
+  with the hold's note. Its Mark done (`mark_dependency_done`) marks that
+  prerequisite done as the operator; Dismiss only hides it. The waiting
+  thread hosts it because the wait, and so the hold, lives with that thread's
+  owner, whichever machine the prerequisite runs on. Each card names one hold
+  (`marked-done-hold:<wait>:<condition>:<heldAt>`), so a dismissed card stays
+  dismissed until the prerequisite holds on the operator again. A lifted hold,
+  Mark Done, Settle or an ended wait withdraws it. The owner syncs the cards
+  from the wait's change notification; agents can neither raise nor edit one,
+  and messaging offers its Mark done under `message.reply`.
 
 The rules are a model test, `thread-dependency-hold.property.test.ts`, over
-holds, Mark Done, Settle, turn ends and cancels on waits of either mode. The
-`thread-dependency-hold` write budget is one commit per changed hold.
+holds, Mark Done, Settle, turn ends and cancels on waits of either mode, and
+`thread-dependency-hold-cards.test.ts` for the cards. The
+`thread-dependency-hold` write budget is one commit per changed hold, and
+`thread-dependency-hold-card` one commit to raise a card and one to withdraw
+it.
 
 When supervising a local child investigation, register `mode: "any"` with
 `marked_done` and `pr_terminal` on that child. After registration, check once for an explicit completion report

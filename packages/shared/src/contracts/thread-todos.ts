@@ -287,6 +287,19 @@ export type ThreadTodoAction =
     }
   | {
       /**
+       * Raised by PwrAgent, never by an agent, when a `marked_done`
+       * prerequisite holds this card's thread's wait on the operator
+       * (`blockedOn: "operator"`). Running it marks that prerequisite done
+       * as the operator, which the wait's owner checks is still open.
+       */
+      type: "mark_dependency_done";
+      /** The wait, on the card's own thread. */
+      dependencyId: string;
+      /** Its held `marked_done` prerequisite. */
+      conditionIndex: number;
+    }
+  | {
+      /**
        * An agent's proposal to add one hands-off rule to the raising
        * thread's project Forge Automation. Only the operator's click saves
        * it; an agent never changes the rules itself.
@@ -400,6 +413,7 @@ export const THREAD_TODO_ACTION_TYPES = [
   "start_thread",
   "send_message",
   "add_forge_hands_off_rule",
+  "mark_dependency_done",
 ] as const satisfies readonly ThreadTodoActionType[];
 
 /**
@@ -1129,6 +1143,8 @@ export function threadTodoProjectIsChoosable(
     && todo.action?.type !== "merge_pull_request"
     // The rule belongs to the raising thread's project.
     && todo.action?.type !== "add_forge_hands_off_rule"
+    // The wait belongs to the card's own thread.
+    && todo.action?.type !== "mark_dependency_done"
     && !(todo.action?.type === "start_thread" && todo.action.directorDestination);
 }
 

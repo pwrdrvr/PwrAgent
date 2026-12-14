@@ -105,7 +105,9 @@ import { initializeScheduledThreadActionService } from "./scheduled-actions/sche
 import { createRegistryAutoCompactionMonitor } from "./app-server/thread-auto-compaction-monitor";
 import { createRegistryTurnRecoveryController } from "./app-server/thread-turn-recovery-controller";
 import type { ThreadTodosChangedEvent } from "@pwragent/shared/contracts/thread-todos";
-import { disposeThreadTodoService, getThreadTodoService, setThreadTodoHandsOffRuleWriter } from "./thread-todos/thread-todo-runtime";
+import {
+  disposeThreadTodoService, getThreadTodoService, setThreadTodoDependencyMarker, setThreadTodoHandsOffRuleWriter,
+} from "./thread-todos/thread-todo-runtime";
 import { subscribeManagedRuntimeProgress } from "./managed-runtime-progress";
 import { disposeOwnerMessagingServices, wireOwnerMessagingServices } from "./owner-messaging-wiring";
 import type { DesktopMessagingRuntime } from "./messaging/messaging-runtime";
@@ -2911,6 +2913,7 @@ export async function disposeAppServerOwnerServices(): Promise<void> {
   registry?.setDirectoryGitStatusWriter(undefined);
   registry?.setThreadPrAutoDispatchHandler(undefined);
   setThreadTodoHandsOffRuleWriter(undefined);
+  setThreadTodoDependencyMarker(undefined);
   registry?.setThreadPullRequestDetachHandler(undefined);
   registry?.setThreadPrWatchesPeerHandler(undefined);
   registry?.setThreadPullRequestRefreshHandler(undefined);
@@ -3237,6 +3240,8 @@ export function wireAppServerOwnerServices(): void {
   );
   setThreadTodoHandsOffRuleWriter(async (request) =>
     await appServerService.addThreadProjectHandsOffRule(request));
+  setThreadTodoDependencyMarker(async (request) =>
+    await appServerService.markHeldDependencyDone(request));
   getDesktopBackendRegistry().setThreadPrAutoDispatchHandler({
     preferenceChanged: async (request) =>
       await appServerService.handleThreadPrAutoDispatchPreference(request),

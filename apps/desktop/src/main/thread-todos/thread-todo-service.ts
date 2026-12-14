@@ -87,6 +87,16 @@ export type ThreadTodoActionRunners = {
     pullRequest: string;
     method: ThreadTodoMergeMethod;
   }) => Promise<{ summary: string }>;
+  /**
+   * Marks a held `marked_done` prerequisite of the card's own thread's wait
+   * done, as the operator. The wait's owner refuses one no longer open.
+   */
+  markDependencyDone?: (params: {
+    sourceBackend: AppServerBackendKind;
+    sourceThreadId: string;
+    dependencyId: string;
+    conditionIndex: number;
+  }) => Promise<{ summary: string }>;
   /** Saves a proposed hands-off rule to the raising thread's project. */
   addForgeHandsOffRule?: (params: {
     sourceBackend: AppServerBackendKind;
@@ -508,8 +518,11 @@ export class ThreadTodoService {
     key: string;
     title: string;
     detail?: string;
-    /** A dependency offers Start thread; a finished wait offers to send its steps. */
-    action?: StartThreadAction | Extract<ThreadTodoAction, { type: "send_message" }>;
+    /**
+     * A dependency offers Start thread; a finished wait offers to send its
+     * steps; a prerequisite held on the operator offers to mark it done.
+     */
+    action?: StartThreadAction | Extract<ThreadTodoAction, { type: "send_message" | "mark_dependency_done" }>;
     items?: ThreadTodoItem[];
     cwd?: string;
     sourceProject?: ThreadTodoProject;
@@ -534,6 +547,49 @@ export class ThreadTodoService {
       now: this.now(),
     });
     return { todo, created: true };
+  }
+
+  /**
+   * Makes one wait's "Waiting on you" cards current. Each desired card names
+   * one hold in its `dependencyId`, so it is raised unless a card for that
+   * exact hold exists, even one the operator dismissed. Every other open card
+   * under `dependencyPrefix` on the thread is withdrawn, except one whose
+   * action is running, which finishes on its own. One commit when anything
+   * changes; nothing is written when the cards are already current.
+   */
+  syncDependencyHoldCards(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    dependencyPrefix: string;
+    desired: readonly {
+      dependencyId: string;
+      key: string;
+      title: string;
+      detail: string;
+      action: Extract<ThreadTodoAction, { type: "mark_dependency_done" }>;
+      cwd?: string;
+      sourceProject?: ThreadTodoProject;
+    }[];
+  }): void {
+    const wanted = new Set(params.desired.map((card) => card.dependencyId));
+    const stale = this.store.list({ status: "open", backend: params.backend, threadId: params.threadId })
+      .filter((todo) => todo.dependencyId?.startsWith(params.dependencyPrefix) && !wanted.has(todo.dependencyId)
+        && !this.running.has(todo.id));
+    const missing = params.desired.filter((card) => !this.store.findByDependency(card.dependencyId));
+    if (stale.length === 0 && missing.length === 0) return;
+    const now = this.now();
+    const changed = this.store.transaction(() => [
+      ...stale.flatMap((todo) => {
+        const next = this.store.setStatus({ id: todo.id, status: "dismissed", now, result: { result: "No longer waiting on you." } });
+        return next ? [next] : [];
+      }),
+      ...missing.map((card) => this.raiseForDependency({
+        backend: params.backend, threadId: params.threadId, dependencyId: card.dependencyId, key: card.key,
+        title: card.title, detail: card.detail, action: card.action,
+        ...card.cwd ? { cwd: card.cwd } : {}, ...card.sourceProject ? { sourceProject: card.sourceProject } : {},
+      }).todo),
+    ]);
+    for (const todo of changed) this.publish(todo);
   }
 
   /**
@@ -1320,6 +1376,14 @@ export class ThreadTodoService {
         });
         return this.finish(id, { result: added.summary });
       }
+      if (action.type === "mark_dependency_done") {
+        if (!runners.markDependencyDone) throw new Error("Continue After is not available here.");
+        const marked = await runners.markDependencyDone({
+          sourceBackend: todo.backend, sourceThreadId: todo.threadId,
+          dependencyId: action.dependencyId, conditionIndex: action.conditionIndex,
+        });
+        return this.finish(id, { result: marked.summary });
+      }
       if (action.type !== "start_thread") throw new Error("Unsupported to-do action.");
       const choices: ThreadTodoStartChoices = {
         ...(options.workMode ? { workMode: options.workMode } : {}),
@@ -1512,6 +1576,13 @@ function patchAction(
         "invalid_arguments",
         "A hands-off rule card cannot be edited. Raise it again with the same key to change the rule.",
       );
+    }
+    return action;
+  }
+  // PwrAgent raised it for one held prerequisite; only it changes the card.
+  if (action?.type === "mark_dependency_done") {
+    if (fields.length > 0) {
+      throw new ThreadTodoError("invalid_arguments", "A Waiting on you card cannot be edited. It follows the prerequisite's hold.");
     }
     return action;
   }

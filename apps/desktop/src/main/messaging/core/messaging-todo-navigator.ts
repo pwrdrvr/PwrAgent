@@ -926,6 +926,12 @@ function primaryDispatchAction(
         label: "Add rule",
         fallbackText: "add rule",
       };
+    case "mark_dependency_done":
+      return {
+        id: "todo:dispatch:mark_dependency_done",
+        label: "Mark done",
+        fallbackText: "mark done",
+      };
   }
 }
 
@@ -1421,6 +1427,8 @@ function todoActionKindLabel(action: ThreadTodoAction | undefined): string {
       return "Start review";
     case "add_forge_hands_off_rule":
       return "Hands-off rule";
+    case "mark_dependency_done":
+      return "Waiting on you";
   }
 }
 

@@ -1255,6 +1255,7 @@ export class MessagingTodoWorkflow {
     if (
       action.type === "merge_pull_request"
       || action.type === "add_forge_hands_off_rule"
+      || action.type === "mark_dependency_done"
     ) {
       await this.executeSimpleDispatch(binding, event, todo, actionId, remoteTarget);
       return false;
