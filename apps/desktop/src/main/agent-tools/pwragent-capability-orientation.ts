@@ -32,7 +32,7 @@ export function buildPwrAgentCapabilityOrientation(
     ...(monitor ? ["When available, use create_monitor_delegation for an explicit Job Monitor or a long command without a built-in wait."] : []),
     ...(outline ? ["Use file_outline to locate symbols in a source file before reading selected lines."] : []),
     ...(route === "codex" || route === "codexDirect"
-      ? ["For wait or write_stdin on running commands or cells, avoid tiny yields (<=5000ms) or repeated empty polls; pass large yield_time_ms (60000-300000ms) or use a durable wait/monitor."]
+      ? ["For wait or write_stdin on running commands or cells, avoid tiny yields (5000ms or less) or repeated empty polls; pass large yield_time_ms (60000-300000ms) or use a durable wait/monitor."]
       : []),
     searchInstructions[route],
     ...(has(READ_TOOL_GUIDE) ? ["Use read_tool_guide for workflow guidance."] : []),

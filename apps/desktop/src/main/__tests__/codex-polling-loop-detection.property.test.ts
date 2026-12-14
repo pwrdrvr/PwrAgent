@@ -7,7 +7,9 @@ import type {
 import {
   buildPwrAgentCapabilityOrientation,
   CREATE_JOB_MONITOR,
+  FILE_OUTLINE,
   HANDOFF_TASK,
+  READ_TOOL_GUIDE,
 } from "../agent-tools/pwragent-capability-orientation";
 import { TOKEN_MISER_CODE_MODE_TOOL_DESCRIPTION_GUIDANCE } from "../app-server/codex-thread-config";
 import {
@@ -472,7 +474,11 @@ describe("Codex empty and short-lived wait/write_stdin polling detection propert
   });
 
   it("delivers Codex wait/write_stdin yield guidance on Codex orientation and Code Mode tool descriptions only", () => {
-    const has = (name: string) => name === HANDOFF_TASK || name === CREATE_JOB_MONITOR;
+    const has = (name: string) =>
+      name === HANDOFF_TASK
+      || name === CREATE_JOB_MONITOR
+      || name === FILE_OUTLINE
+      || name === READ_TOOL_GUIDE;
     const codexOrientation = buildPwrAgentCapabilityOrientation(has, "codex");
     const codexDirectOrientation = buildPwrAgentCapabilityOrientation(has, "codexDirect");
     const claudeOrientation = buildPwrAgentCapabilityOrientation(has, "claude");
@@ -480,7 +486,16 @@ describe("Codex empty and short-lived wait/write_stdin polling detection propert
 
     expect(codexOrientation).toContain("yield_time_ms");
     expect(codexOrientation).toContain("60000-300000ms");
+    expect(codexOrientation).not.toMatch(/[<>"]/);
+    // Match the exact wire-orientation extractor used by model-request-size.test.ts.
+    const wireExtracted = JSON.stringify(codexOrientation).match(
+      /PwrAgent capabilities\. Delegate[^"<]+/u,
+    )?.[0];
+    expect(wireExtracted).toContain("handoff_task");
+    expect(wireExtracted).toContain("create_monitor_delegation");
+    expect(wireExtracted).toContain("read_tool_guide");
     expect(codexDirectOrientation).toContain("yield_time_ms");
+    expect(codexDirectOrientation).not.toMatch(/[<>"]/);
     expect(claudeOrientation).not.toContain("write_stdin");
     expect(acpOrientation).not.toContain("write_stdin");
     expect(TOKEN_MISER_CODE_MODE_TOOL_DESCRIPTION_GUIDANCE).toContain("yield_time_ms");
