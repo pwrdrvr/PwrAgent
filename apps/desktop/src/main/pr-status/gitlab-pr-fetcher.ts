@@ -820,6 +820,9 @@ export class GitLabPrFetcher {
     thread?: ThreadPullRequestMergeTarget;
     assertCanMerge?: (url: string) => void;
     checkStackOrder?: boolean;
+    expectedHeadSha?: string;
+    commitTitle?: string;
+    commitMessage?: string;
     deadlineAt?: number;
   }): Promise<ThreadPullRequestMergeResult> {
     const deadlineAt = params.deadlineAt;
@@ -899,6 +902,17 @@ export class GitLabPrFetcher {
       }
       params.assertCanMerge?.(mrUrl);
       const sha = mr.sha?.trim() || undefined;
+      const expectedHead = params.expectedHeadSha?.trim();
+      if (expectedHead && sha && sha.toLowerCase() !== expectedHead.toLowerCase()) {
+        throw new ForgeReadError(
+          "head_changed",
+          `Merge request ${label} head moved from ${expectedHead.slice(0, 7)} to ${sha.slice(0, 7)} before merge.`,
+        );
+      }
+      const matchSha = expectedHead || sha;
+      const customCommitMessage = params.commitTitle || params.commitMessage
+        ? [params.commitTitle, params.commitMessage].filter(Boolean).join("\n\n")
+        : undefined;
       if (await this.mergeTrainsEnabled(canonicalRef.host, project, undefined, signal) === true) {
         assertWithinDeadline();
         const car = await this.readMergeTrainCar(canonicalRef.host, project, canonicalRef.number, undefined, signal);
@@ -916,7 +930,7 @@ export class GitLabPrFetcher {
         }
         const waitForPipeline = mr.head_pipeline?.status !== "success";
         await this.writeApi(canonicalRef.host, `${prefix}/merge_trains/merge_requests/${canonicalRef.number}`, "POST", {
-          ...(sha ? { sha } : {}),
+          ...(matchSha ? { sha: matchSha } : {}),
           ...(waitForPipeline ? { auto_merge: true } : {}),
         }, signal);
         return {
@@ -934,7 +948,15 @@ export class GitLabPrFetcher {
         canonicalRef.host,
         `${prefix}/merge_requests/${canonicalRef.number}/merge`,
         "PUT",
-        { ...(sha ? { sha } : {}), squash: params.method === "squash" },
+        {
+          ...(matchSha ? { sha: matchSha } : {}),
+          squash: params.method === "squash",
+          ...(customCommitMessage
+            ? (params.method === "squash"
+                ? { squash_commit_message: customCommitMessage }
+                : { merge_commit_message: customCommitMessage })
+            : {}),
+        },
         signal,
       );
       const parsedResultUrl = typeof result?.web_url === "string" ? parseGitLabMrUrl(result.web_url) : undefined;

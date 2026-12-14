@@ -284,6 +284,12 @@ export type ThreadTodoAction =
       type: "merge_pull_request";
       /** A PR number or URL, as `gh pr merge` accepts it. */
       pullRequest: string;
+      /** Exact head commit SHA checked by the requesting agent; refuses if the head moved. */
+      expectedHeadSha?: string;
+      /** Optional custom merge/squash commit title proposed by the agent. */
+      commitTitle?: string;
+      /** Optional custom merge/squash commit message body proposed by the agent. */
+      commitMessage?: string;
     }
   | {
       /**

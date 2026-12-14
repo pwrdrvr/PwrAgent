@@ -13,6 +13,7 @@ import type { GhRunner } from "../pr-status/github-pr-tool-client";
 import { validateForgeAttachments } from "../pr-status/forge-pr-tool-shared";
 import { FORGE_PR_WRITE_OPERATIONS, forgePrToolGroup, validateForgePrToolArgs } from "../pr-status/forge-pr-tool-contract";
 import { ForgePrToolService } from "../pr-status/forge-pr-tool-service";
+import { forgetGithubForgeStacks } from "../stacks/github-forge-stacks";
 import * as gitExecutable from "../app-server/git-executable";
 import { buildForgeToolDefinitions, buildForgePrToolDefinitions } from "../agent-tools/pwragent-forge-pr-agent-tools";
 import { resolveAgentToolCatalogs } from "../agent-tools/agent-tool-catalog-registry";
@@ -22,6 +23,9 @@ import { ctx, harness, json, pull, repo } from "./github-pr-tool-test-fixture";
 const stackHistory = (baseRefName: string) => json({ data: { repository: { pullRequest: {
   headRefOid: "a".repeat(40), baseRefName, timelineItems: { pageInfo: { hasPreviousPage: false }, nodes: [] },
 } } } });
+
+beforeEach(() => forgetGithubForgeStacks());
+afterEach(() => forgetGithubForgeStacks());
 
 describe("GitHub tool contract", () => {
   it("rejects unknown fields, missing requirements and cross-repository search", () => {
@@ -114,13 +118,13 @@ describe("GitHub tool catalog", () => {
     expect(create).toMatchObject({ name: "create_pull_request", description: expect.stringContaining("create_pull_request_stack") });
   });
 
-  it("uses the Stack publishing write policy for registration", () => {
-    expect(forgePrToolGroup("create_pull_request_stack", {})).toBe("stack_publish");
-    expect(DEFAULT_FORGE_AGENT_TOOL_POLICY.access.stack_publish).toBe("ask");
-    const policy: ForgeAgentToolPolicy = { enabled: true, access: { ...DEFAULT_FORGE_AGENT_TOOL_POLICY.access, stack_publish: "off" } };
+  it("uses the Pull requests write policy for stack registration", () => {
+    expect(forgePrToolGroup("create_pull_request_stack", {})).toBe("pull_requests");
+    expect(DEFAULT_FORGE_AGENT_TOOL_POLICY.access.pull_requests).toBe("auto");
+    const policy: ForgeAgentToolPolicy = { enabled: true, access: { ...DEFAULT_FORGE_AGENT_TOOL_POLICY.access, pull_requests: "off" } };
     const offered = buildForgeToolDefinitions({ policy }).map((definition) => definition.name);
     expect(offered).not.toContain("create_pull_request_stack");
-    expect(offered).toContain("create_pull_request");
+    expect(offered).not.toContain("create_pull_request");
   });
 
   it.each([{}, { pullRequests: [1] }, { pullRequests: [1, 1] }, { pullRequests: [1, "2"] }, { pullRequests: [1, 0] }, { pullRequests: [1, Number.MAX_SAFE_INTEGER + 1] }])("refuses invalid stack registration arguments %j", async (args) => {
@@ -199,6 +203,101 @@ describe("GitHub tool client", () => {
     expect(calls.find((c) => c.method === "POST" && c.url.endsWith("/pulls"))!.body).toEqual({ title: "fix: tests", head: "topic", base: "main", body: "Summary", draft: true });
     expect(result).toMatchObject({ created: true, url: "https://github.com/fixture/project/pull/12", pullRequest: { number: 12, draft: true } });
     expect(JSON.stringify(result)).not.toContain("PR_12");
+  });
+
+  it("automatically registers a native GitHub stack when create_pull_request targets another open PR's branch", async () => {
+    const parentPr = pull(5324, { head: { ref: "feat/parent", sha: "a".repeat(40), repo: { full_name: "fixture/project" } }, base: { ref: "main", sha: "b".repeat(40) } });
+    const childPr = pull(5332, { head: { ref: "feat/child", sha: "c".repeat(40), repo: { full_name: "fixture/project" } }, base: { ref: "feat/parent", sha: "a".repeat(40) } });
+    const createdStack = {
+      number: 5338, open: true, base: { ref: "main" },
+      pull_requests: [parentPr, childPr],
+    };
+    const { calls, client } = harness((call) => {
+      if (call.method === "POST" && call.url.endsWith("/repos/fixture/project/pulls")) return json({ number: 5332 }, 201);
+      if (call.method === "GET" && call.url.endsWith("/repos/fixture/project/pulls/5332")) return json(childPr);
+      if (call.method === "GET" && call.url.includes("/repos/fixture/project/pulls?")) {
+        const head = new URL(call.url).searchParams.get("head");
+        return json(head === "fixture:feat/parent" ? [parentPr] : []);
+      }
+      if (call.method === "POST" && call.url.endsWith("/repos/fixture/project/stacks")) {
+        expect(call.body).toEqual({ pull_requests: [5324, 5332] });
+        return json(createdStack, 201);
+      }
+      return json({ message: "Unexpected route" }, 500);
+    });
+    const result = await client.execute("create_pull_request", {
+      title: "feat: stacked child", head: "feat/child", base: "feat/parent",
+    }, ctx()) as Record<string, unknown>;
+    expect(result).toMatchObject({
+      created: true,
+      githubStack: { number: 5338, base: "main", pullRequests: [5324, 5332], action: "created" },
+    });
+    expect(calls.some((c) => c.method === "POST" && c.url.endsWith("/stacks"))).toBe(true);
+  });
+
+  it("extends an existing native GitHub stack via /stacks/{n}/add when the parent PR already belongs to one", async () => {
+    const parentPr = pull(5332, {
+      head: { ref: "feat/layer-2", sha: "a".repeat(40), repo: { full_name: "fixture/project" } },
+      base: { ref: "feat/layer-1", sha: "b".repeat(40) },
+      stack: { id: 99, number: 5338, size: 2, position: 2, base: { ref: "main", sha: "0".repeat(40) } },
+    });
+    const topPr = pull(5340, {
+      head: { ref: "feat/layer-3", sha: "c".repeat(40), repo: { full_name: "fixture/project" } },
+      base: { ref: "feat/layer-2", sha: "a".repeat(40) },
+    });
+    const updatedStack = {
+      number: 5338, open: true, base: { ref: "main" },
+      pull_requests: [
+        pull(5324, { head: { ref: "feat/layer-1", sha: "d".repeat(40) }, base: { ref: "main", sha: "0".repeat(40) } }),
+        parentPr,
+        topPr,
+      ],
+    };
+    const { calls, client } = harness((call) => {
+      if (call.method === "POST" && call.url.endsWith("/repos/fixture/project/pulls")) return json({ number: 5340 }, 201);
+      if (call.method === "GET" && call.url.endsWith("/repos/fixture/project/pulls/5340")) return json(topPr);
+      if (call.method === "GET" && call.url.includes("/repos/fixture/project/pulls?")) return json([parentPr]);
+      if (call.method === "POST" && call.url.endsWith("/repos/fixture/project/stacks/5338/add")) {
+        expect(call.body).toEqual({ pull_requests: [5340] });
+        return json(updatedStack, 200);
+      }
+      return json({ message: "Unexpected route" }, 500);
+    });
+    const result = await client.execute("create_pull_request", {
+      title: "feat: third layer", head: "feat/layer-3", base: "feat/layer-2",
+    }, ctx()) as Record<string, unknown>;
+    expect(result).toMatchObject({
+      created: true,
+      githubStack: { number: 5338, base: "main", pullRequests: [5324, 5332, 5340], action: "added" },
+    });
+    expect(calls.some((c) => c.method === "POST" && c.url.endsWith("/stacks/5338/add"))).toBe(true);
+  });
+
+  it("skips automatic stack registration when registerStack is false or when GitHub Stacks returns 404", async () => {
+    const parentPr = pull(10, { head: { ref: "feat/parent", sha: "a".repeat(40) }, base: { ref: "main", sha: "b".repeat(40) } });
+    const childPr = pull(11, { head: { ref: "feat/child", sha: "c".repeat(40) }, base: { ref: "feat/parent", sha: "a".repeat(40) } });
+    const { calls, client } = harness((call) => {
+      if (call.method === "POST" && call.url.endsWith("/pulls")) return json({ number: 11 }, 201);
+      if (call.method === "GET" && call.url.endsWith("/pulls/11")) return json(childPr);
+      if (call.method === "GET" && call.url.includes("/pulls?")) {
+        return json(new URL(call.url).searchParams.get("head") === "fixture:feat/parent" ? [parentPr] : []);
+      }
+      if (call.method === "POST" && call.url.endsWith("/stacks")) return json({ message: "Not Found" }, 404);
+      return json({ message: "Unexpected" }, 500);
+    });
+    const optedOut = await client.execute("create_pull_request", {
+      title: "child", head: "feat/child", base: "feat/parent", registerStack: false,
+    }, ctx()) as Record<string, unknown>;
+    expect(optedOut).toMatchObject({ created: true });
+    expect(optedOut).not.toHaveProperty("githubStack");
+    expect(calls.some((c) => c.url.includes("/stacks"))).toBe(false);
+
+    const stacksDisabled = await client.execute("create_pull_request", {
+      title: "child", head: "feat/child", base: "feat/parent",
+    }, ctx()) as Record<string, unknown>;
+    expect(stacksDisabled).toMatchObject({ created: true });
+    expect(stacksDisabled).not.toHaveProperty("githubStack");
+    expect(stacksDisabled).not.toHaveProperty("stackWarning");
   });
 
   it("returns GitHub's reason when it refuses a write, without a cooldown", async () => {

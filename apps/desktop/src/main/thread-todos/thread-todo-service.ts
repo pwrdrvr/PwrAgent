@@ -86,6 +86,9 @@ export type ThreadTodoActionRunners = {
     cwd?: string;
     pullRequest: string;
     method: ThreadTodoMergeMethod;
+    expectedHeadSha?: string;
+    commitTitle?: string;
+    commitMessage?: string;
   }) => Promise<{ summary: string }>;
   /**
    * Marks a held `marked_done` prerequisite of the card's own thread's wait
@@ -1364,6 +1367,9 @@ export class ThreadTodoService {
           cwd,
           pullRequest: action.pullRequest,
           method,
+          ...(action.expectedHeadSha ? { expectedHeadSha: action.expectedHeadSha } : {}),
+          ...(action.commitTitle ? { commitTitle: action.commitTitle } : {}),
+          ...(action.commitMessage !== undefined ? { commitMessage: action.commitMessage } : {}),
         });
         return this.finish(id, { result: merged.summary });
       }
