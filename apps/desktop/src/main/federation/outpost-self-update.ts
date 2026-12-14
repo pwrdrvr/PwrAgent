@@ -9,6 +9,7 @@ import {
 } from "@pwragent/shared/contracts/federation";
 import {
   compareOutpostVersions,
+  isStrictOutpostSemver,
   isValidOutpostUpdateTargetVersion,
 } from "@pwragent/shared/outpost-model-proxy";
 
@@ -147,6 +148,89 @@ async function defaultRunNpmInstall(
       maxBuffer: 1024 * 1024,
     },
   );
+}
+
+const VALID_OUTPOST_UPDATE_STATUSES = new Set<TriggerOutpostUpdateResponse["status"]>([
+  "updated",
+  "up_to_date",
+  "unsupported",
+  "failed",
+]);
+
+/**
+ * Validate and sanitize an Outpost self-update RPC reply from a contained peer.
+ * Derives user-facing text strictly on the host from validated status/versions so
+ * a compromised or malfunctioning Outpost cannot crash the renderer or spoof UI text.
+ */
+export function normalizeTriggerOutpostUpdateReply(
+  reply: unknown,
+  fallback: { currentVersion?: string; targetVersion: string },
+): TriggerOutpostUpdateResponse {
+  const safeFallbackCurrent = fallback.currentVersion && isStrictOutpostSemver(fallback.currentVersion)
+    ? fallback.currentVersion.trim()
+    : undefined;
+  const safeTarget = isValidOutpostUpdateTargetVersion(fallback.targetVersion)
+    ? fallback.targetVersion.trim()
+    : "latest";
+
+  if (!reply || typeof reply !== "object" || Array.isArray(reply)) {
+    return {
+      status: "failed",
+      ...(safeFallbackCurrent ? { currentVersion: safeFallbackCurrent } : {}),
+      targetVersion: safeTarget,
+      message: "Outpost returned an unexpected update response.",
+    };
+  }
+
+  const raw = reply as Record<string, unknown>;
+  const status = typeof raw.status === "string"
+    && VALID_OUTPOST_UPDATE_STATUSES.has(raw.status as TriggerOutpostUpdateResponse["status"])
+    ? raw.status as TriggerOutpostUpdateResponse["status"]
+    : undefined;
+  if (!status) {
+    return {
+      status: "failed",
+      ...(safeFallbackCurrent ? { currentVersion: safeFallbackCurrent } : {}),
+      targetVersion: safeTarget,
+      message: "Outpost returned an unexpected update response.",
+    };
+  }
+
+  const currentVersion = isStrictOutpostSemver(raw.currentVersion)
+    ? raw.currentVersion.trim()
+    : safeFallbackCurrent;
+  const targetVersion = isValidOutpostUpdateTargetVersion(raw.targetVersion)
+    ? raw.targetVersion.trim()
+    : safeTarget;
+  const restarting = status === "updated" && raw.restarting === true;
+
+  let message: string;
+  switch (status) {
+    case "updated":
+      message = restarting
+        ? `Installed pwragent@${targetVersion}. Outpost is restarting now.`
+        : `Installed pwragent@${targetVersion}.`;
+      break;
+    case "up_to_date":
+      message = currentVersion
+        ? `Outpost is already running v${currentVersion}.`
+        : `Outpost is already running pwragent@${targetVersion}.`;
+      break;
+    case "unsupported":
+      message = "This Outpost installation cannot self-update automatically; upgrade it on its host.";
+      break;
+    case "failed":
+      message = `Outpost could not install pwragent@${targetVersion}. Check network access and npm permissions on the Outpost host.`;
+      break;
+  }
+
+  return {
+    status,
+    ...(currentVersion ? { currentVersion } : {}),
+    targetVersion,
+    ...(restarting ? { restarting: true } : {}),
+    message,
+  };
 }
 
 export function registerOutpostSelfUpdate(

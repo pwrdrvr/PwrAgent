@@ -545,7 +545,7 @@ export function OutpostModelProxiesSettings(props: {
     setUpdatingPeerIds((prev) => new Set([...prev, peerId]));
     setUpdateFeedback((prev) => {
       const next = { ...prev };
-      delete next[peerId];
+      delete next[diagnostic.id];
       return next;
     });
     try {
@@ -555,12 +555,12 @@ export function OutpostModelProxiesSettings(props: {
       });
       setUpdateFeedback((prev) => ({
         ...prev,
-        [peerId]: { ok: res.status === "updated" || res.status === "up_to_date", message: res.message },
+        [diagnostic.id]: { ok: res.status === "updated" || res.status === "up_to_date", message: res.message },
       }));
     } catch (updateError) {
       setUpdateFeedback((prev) => ({
         ...prev,
-        [peerId]: {
+        [diagnostic.id]: {
           ok: false,
           message: updateError instanceof Error ? updateError.message : "Could not trigger Outpost update.",
         },
@@ -952,7 +952,7 @@ export function OutpostModelProxiesSettings(props: {
           <div className="outpost-proxy-diagnostics" role="region" aria-label="Outpost setup diagnostics">
             {setupDiagnostics.map((item) => {
               const updating = Boolean(item.peerId && updatingPeerIds.has(item.peerId));
-              const feedback = item.peerId ? updateFeedback[item.peerId] : undefined;
+              const feedback = updateFeedback[item.id];
               return (
                 <div
                   key={item.id}
@@ -1016,6 +1016,8 @@ export function OutpostModelProxiesSettings(props: {
             })}
           </div>
         ) : null}
+
+        {!draft && error ? <p className="settings-error" role="alert">{error}</p> : null}
 
         {proxies.length === 0 && !draft ? (
           <p className="settings-empty">

@@ -520,6 +520,7 @@ export class OutpostModelProxyManager {
     };
 
     if (!gate.allowed) {
+      const hadRejections = this.listenerRejectionsByEndpoint.size > 0;
       await this.stopAllListeners();
       if (runGeneration !== this.generation) {
         return this.snapshot();
@@ -551,7 +552,7 @@ export class OutpostModelProxyManager {
       this.orderedIds = nextOrderedIds;
       this.statusByProxyId = nextStatus;
       const snapshot = this.snapshot();
-      if (changed) {
+      if (changed || hadRejections) {
         this.deps.onStatusChanged?.(snapshot);
       }
       return snapshot;
@@ -789,12 +790,15 @@ export class OutpostModelProxyManager {
     }
 
     if (this.pendingTasks.length) return this.snapshot();
+    let rejectionsChanged = false;
     // Stop listeners that no longer have any runnable routes.
     for (const [key, listener] of [...this.listeners.entries()]) {
       if (!runnableByEndpoint.has(key)) {
         this.listeners.delete(key);
         this.listenerRouteDigests.delete(key);
-        this.listenerRejectionsByEndpoint.delete(key);
+        if (this.listenerRejectionsByEndpoint.delete(key)) {
+          rejectionsChanged = true;
+        }
         await listener.stop().catch(() => undefined);
         if (runGeneration !== this.generation) {
           return this.snapshot();
@@ -828,7 +832,9 @@ export class OutpostModelProxyManager {
         listener.updateRoutes(routes);
         this.listenerRouteDigests.set(key, nextRouteDigest);
         if (previousDigest !== nextRouteDigest) {
-          this.listenerRejectionsByEndpoint.delete(key);
+          if (this.listenerRejectionsByEndpoint.delete(key)) {
+            rejectionsChanged = true;
+          }
         }
         for (const entry of entries) {
           const metrics = this.metricsFor(entry.config.id);
@@ -964,7 +970,7 @@ export class OutpostModelProxyManager {
       this.deps.sync(byPeer);
     }
     const snapshot = this.snapshot();
-    if (changed) {
+    if (changed || rejectionsChanged) {
       this.deps.onStatusChanged?.(snapshot);
     }
     return snapshot;

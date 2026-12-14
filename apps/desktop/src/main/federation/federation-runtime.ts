@@ -64,8 +64,9 @@ import {
 } from "./outpost-model-proxy-manager";
 import { OUTPOST_SYNC_CAPABILITY, OUTPOST_SYNC_METHOD, OutpostModelSync, registerOutpostModelSync,
   type ProxyDeclaration } from "./outpost-model-sync";
-import { registerOutpostSelfUpdate } from "./outpost-self-update";
+import { normalizeTriggerOutpostUpdateReply, registerOutpostSelfUpdate } from "./outpost-self-update";
 import {
+  isStrictOutpostSemver,
   isValidOutpostUpdateTargetVersion,
   type OutpostModelProxyProvisioningReason,
   type OutpostModelProxyRuntimeSnapshot,
@@ -3037,7 +3038,7 @@ export class DesktopFederationRuntime {
     const localVersion = app.getVersion();
     const rawTargetVersion = request.targetVersion !== undefined
       ? request.targetVersion
-      : isValidOutpostUpdateTargetVersion(localVersion) ? localVersion : "latest";
+      : isStrictOutpostSemver(localVersion) ? localVersion.trim() : "latest";
     if (!isValidOutpostUpdateTargetVersion(rawTargetVersion)) {
       return {
         status: "failed",
@@ -3052,15 +3053,10 @@ export class DesktopFederationRuntime {
         params: { targetVersion },
         timeoutMs: 130_000,
       });
-      if (reply && typeof reply === "object" && "status" in reply && "message" in reply) {
-        return reply as TriggerOutpostUpdateResponse;
-      }
-      return {
-        status: "failed",
+      return normalizeTriggerOutpostUpdateReply(reply, {
         currentVersion: peer.host?.appVersion,
         targetVersion,
-        message: "Outpost returned an unexpected update response.",
-      };
+      });
     } catch (error) {
       return {
         status: "failed",

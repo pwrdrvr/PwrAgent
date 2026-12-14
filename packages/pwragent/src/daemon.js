@@ -91,6 +91,7 @@ export async function serve({ directory, workspace, home, command, profile }) {
       manageSignals: false, exitedRuntimeInstanceIds: lock.previousInstanceIds,
       remoteProjectWorkspaceRoot: workspace,
       factoryBuilderWorkspaceRoot: process.env.PWRAGENT_OUTPOST_FACTORY_BUILDER === "on" ? workspace : undefined,
+      onQuit: () => { void stop(); },
     });
     if (shutdown) { await owner.shutdownHeadlessHost("outpost-startup-cancelled"); return await done; }
     server = net.createServer((socket) => {

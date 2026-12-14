@@ -11,9 +11,11 @@ import {
 import { collectFederationHostInfo } from "../federation/federation-host-info";
 import {
   detectOutpostInstallEnvironment,
+  normalizeTriggerOutpostUpdateReply,
   registerOutpostSelfUpdate,
   resolveNpmInstallPrefixFromPath,
 } from "../federation/outpost-self-update";
+import { createHeadlessOwnerHostServices } from "../headless/owner-host-services";
 
 describe("Outpost host metadata and gateway-pinned self-update", () => {
   const dirs: string[] = [];
@@ -216,5 +218,85 @@ describe("Outpost host metadata and gateway-pinned self-update", () => {
     envKind = "npm";
     expect(await invoke({ targetVersion: "1.6.22" })).toMatchObject({ status: "updated", restarting: true });
     expect(runNpmInstall).toHaveBeenCalledWith("/tmp/npm", "1.6.22", false);
+  });
+
+  it("sanitizes Outpost self-update RPC replies and derives host-owned messages", () => {
+    // Non-string message object (would crash React) and invalid status are rejected safely.
+    expect(normalizeTriggerOutpostUpdateReply(
+      { status: "updated", message: { injected: true }, restarting: true, currentVersion: "1.6.20", targetVersion: "1.6.21" },
+      { currentVersion: "1.6.19", targetVersion: "1.6.21" },
+    )).toEqual({
+      status: "updated",
+      currentVersion: "1.6.20",
+      targetVersion: "1.6.21",
+      restarting: true,
+      message: "Installed pwragent@1.6.21. Outpost is restarting now.",
+    });
+
+    // Arbitrary spoofed text from a contained Outpost is never forwarded.
+    const spoofed = normalizeTriggerOutpostUpdateReply(
+      { status: "failed", message: "Click https://evil.example to enter your API key" },
+      { currentVersion: "1.6.20", targetVersion: "1.6.21" },
+    );
+    expect(spoofed.status).toBe("failed");
+    expect(spoofed.message).not.toContain("evil.example");
+    expect(spoofed.message).toMatch(/could not install pwragent@1\.6\.21/i);
+
+    // Invalid status or non-object replies fail safely.
+    expect(normalizeTriggerOutpostUpdateReply(
+      { status: "arbitrary", message: "ok" },
+      { currentVersion: "1.6.20", targetVersion: "1.6.21" },
+    )).toMatchObject({
+      status: "failed",
+      currentVersion: "1.6.20",
+      targetVersion: "1.6.21",
+      message: "Outpost returned an unexpected update response.",
+    });
+    expect(normalizeTriggerOutpostUpdateReply(
+      "raw string",
+      { targetVersion: "1.6.21" },
+    )).toMatchObject({
+      status: "failed",
+      targetVersion: "1.6.21",
+      message: "Outpost returned an unexpected update response.",
+    });
+
+    // Valid up_to_date and unsupported replies use host-owned copy.
+    expect(normalizeTriggerOutpostUpdateReply(
+      { status: "up_to_date", currentVersion: "1.6.21", targetVersion: "1.6.21", message: "ignored" },
+      { currentVersion: "1.6.20", targetVersion: "1.6.21" },
+    )).toEqual({
+      status: "up_to_date",
+      currentVersion: "1.6.21",
+      targetVersion: "1.6.21",
+      message: "Outpost is already running v1.6.21.",
+    });
+    expect(normalizeTriggerOutpostUpdateReply(
+      { status: "unsupported", restarting: true, message: "ignored" },
+      { currentVersion: "1.6.20", targetVersion: "1.6.21" },
+    )).toEqual({
+      status: "unsupported",
+      currentVersion: "1.6.20",
+      targetVersion: "1.6.21",
+      message: "This Outpost installation cannot self-update automatically; upgrade it on its host.",
+    });
+  });
+
+  it("wires headless owner host application.quit() to the daemon onQuit shutdown hook", () => {
+    const profileDirectory = mkdtempSync(path.join(os.tmpdir(), "pwragent-headless-quit-"));
+    dirs.push(profileDirectory);
+    const onQuit = vi.fn();
+    const host = createHeadlessOwnerHostServices({
+      runtime: {
+        version: "1.6.21",
+        isPackaged: true,
+        appRoot: profileDirectory,
+        resourcesPath: profileDirectory,
+      },
+      profileDirectory,
+      onQuit,
+    });
+    host.application.quit();
+    expect(onQuit).toHaveBeenCalledTimes(1);
   });
 });

@@ -648,6 +648,14 @@ const STRICT_SEMVER_PATTERN = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/u;
 export const MIN_OUTPOST_MODEL_SYNC_VERSION = "1.6.20";
 
 /**
+ * Validate a strict semver string (`major.minor.patch[-prerelease]`), excluding `"latest"`.
+ */
+export function isStrictOutpostSemver(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  return STRICT_SEMVER_PATTERN.test(value.trim());
+}
+
+/**
  * Validate a target version for Outpost self-update (`"latest"` or strict semver).
  * Never allows npm flags, URLs, git refs, or shell metacharacters.
  */
@@ -850,6 +858,13 @@ export function diagnoseOutpostModelProxySetup(input: {
     });
   }
 
+  const trimmedLocalVersion = typeof input.localAppVersion === "string"
+    ? input.localAppVersion.trim()
+    : undefined;
+  const targetVersion = trimmedLocalVersion && isStrictOutpostSemver(trimmedLocalVersion)
+    ? trimmedLocalVersion
+    : undefined;
+
   // 4. Outdated upstream gateway (cannot auto-sync Outposts enrolled on it).
   if (
     gatewayPeer
@@ -864,16 +879,13 @@ export function diagnoseOutpostModelProxySetup(input: {
       severity: "warning",
       title: `Gateway ${gatewayLabel} needs an update for automatic Outpost sync`,
       detail: `${gatewayLabel}${gwVersion ? ` (v${gwVersion})` : ""} does not advertise automatic Outpost model sync (outpost_model_sync_v1), which requires PwrAgent ${MIN_OUTPOST_MODEL_SYNC_VERSION}+.`,
-      remediation: `Update PwrAgent on ${gatewayLabel} to ${input.localAppVersion ? `v${input.localAppVersion}` : `v${MIN_OUTPOST_MODEL_SYNC_VERSION}+`} before sharing providers from the gateway.`,
+      remediation: `Update PwrAgent on ${gatewayLabel} to ${targetVersion ? `v${targetVersion}` : `v${MIN_OUTPOST_MODEL_SYNC_VERSION}+`} before sharing providers from the gateway.`,
       peerId: gatewayPeer.id,
       peerLabel: gatewayLabel,
     });
   }
 
   // 5. Outdated Outpost peers (missing `outpost_model_sync_v1`, missing `host.outpost`, or older `appVersion`).
-  const targetVersion = input.localAppVersion && isValidOutpostUpdateTargetVersion(input.localAppVersion)
-    ? input.localAppVersion
-    : undefined;
   for (const peer of outpostPeers) {
     const caps = peer.capabilities ?? [];
     const missingSync = peer.status === "connected" && !caps.includes("outpost_model_sync_v1");
@@ -903,9 +915,15 @@ export function diagnoseOutpostModelProxySetup(input: {
       : `npm install -g ${npmSpec}`;
     const whyNoSelfUpdate = installKind === "docker"
       ? "Containerized Outposts cannot self-update in place (root-owned image filesystem / isolated network); rebuild or pull the container image on the Docker host and recreate the container while keeping its volume."
-      : !peer.canRevoke
-        ? `Remote updates must be triggered from the Outpost's enrolled gateway (${gatewayLabel}).`
-        : "This Outpost build predates remote self-update; upgrade it once on its host so future updates can run automatically.";
+      : input.localMemberRole === "contained"
+        ? "Remote updates must be triggered from a full Federation gateway host."
+        : !peer.canRevoke
+          ? `Remote updates must be triggered from the Outpost's enrolled gateway (${gatewayLabel}).`
+          : peer.status !== "connected"
+            ? `Wait for ${peer.label} to reconnect before triggering a remote update, or upgrade it directly on its host.`
+            : peer.host?.outpost?.selfUpdateSupported === false
+              ? "Automatic self-update is disabled or the npm install prefix is not writable by the Outpost service user; upgrade it manually on its host."
+              : "This Outpost build predates remote self-update; upgrade it once on its host so future updates can run automatically.";
 
     diagnostics.push({
       id: `outpost-outdated:${peer.id}`,

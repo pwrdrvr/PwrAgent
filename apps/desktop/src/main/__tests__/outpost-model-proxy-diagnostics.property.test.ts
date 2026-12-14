@@ -90,10 +90,14 @@ async function replayManagerScenario(commands: readonly ManagerCommand[]): Promi
       mode === "gateway" || mode === "dual" ? [...enrolled] : [],
     );
 
+  const statusEvents: Array<{ listenerRejections?: readonly { listenHost: string; listenPort: number; rejectedCount: number }[] }> = [];
   const manager = new OutpostModelProxyManager({
     readConfigs: readExpanded,
     readRawConfigs: readRaw,
     readFederationMode: () => mode,
+    onStatusChanged: (snapshot) => {
+      statusEvents.push({ listenerRejections: snapshot.listenerRejections });
+    },
     readPlaceholder: async (grantId) => {
       if (!placeholders.has(grantId)) {
         placeholders.set(grantId, `ph_tok_${placeholderGen}_${grantId.slice(-6)}`);
@@ -228,6 +232,11 @@ async function replayManagerScenario(commands: readonly ManagerCommand[]): Promi
       (snap.listenerRejections ?? []).map((r) => [`${r.listenHost}:${r.listenPort}`, r.rejectedCount]),
     );
     expect(actualRej, `step ${step}: listenerRejections`).toEqual(expectedRejections);
+
+    // Promise 4: whenever listenerRejections clears on placeholder rotation, onStatusChanged is emitted with empty rejections.
+    if (cmd.kind === "rotatePlaceholder" && statusEvents.length > 0) {
+      expect(statusEvents.at(-1)?.listenerRejections ?? []).toEqual([]);
+    }
   }
 }
 

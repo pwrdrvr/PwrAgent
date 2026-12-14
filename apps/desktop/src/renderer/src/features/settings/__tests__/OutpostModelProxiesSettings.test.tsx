@@ -443,4 +443,117 @@ describe("OutpostModelProxiesSettings", () => {
     );
     expect(await screen.findByText(/Installed pwragent@1.6.21/i)).toBeTruthy();
   });
+
+  it("renders Switch to Dual mode errors when no draft editor is open", async () => {
+    const onWriteConfig = vi.fn().mockResolvedValue(false);
+    render(
+      <OutpostModelProxiesSettings
+        desktopApi={{ readAppMetadata: vi.fn().mockResolvedValue({ applicationVersion: "1.6.21" }) }}
+        snapshot={makeSnapshot({
+          mode: { value: "client", source: "config" },
+          outpostModelProxies: [{
+            id: "refuseless",
+            name: "Refuseless",
+            enabled: true,
+            allOutposts: true,
+            authorizedPeerId: "",
+            codexProviderId: "refuseless",
+            upstreamUrl: "",
+            listenHost: "127.0.0.1",
+            listenPort: 8787,
+            hasApiKey: true,
+            hasPlaceholder: true,
+          }],
+        })}
+        peers={[
+          {
+            id: "pwr_gateway-mac-mini",
+            label: "Gateway Mac",
+            role: "gateway",
+            status: "connected",
+            capabilities: ["outpost_model_sync_v1"],
+            canRevoke: false,
+          },
+        ]}
+        saving={false}
+        onWriteConfig={onWriteConfig}
+        onSettingsChanged={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Switch to Dual mode" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toMatch(/Could not switch Federation to Dual mode/i);
+  });
+
+  it("scopes Update Outpost feedback to the outdated diagnostic card when the same peer also has a conflict diagnostic", async () => {
+    const triggerOutpostUpdate = vi.fn().mockResolvedValue({
+      status: "updated",
+      currentVersion: "1.6.20",
+      targetVersion: "1.6.21",
+      restarting: true,
+      message: "Installed pwragent@1.6.21. Outpost is restarting now.",
+    });
+    render(
+      <OutpostModelProxiesSettings
+        desktopApi={{
+          readAppMetadata: vi.fn().mockResolvedValue({ applicationVersion: "1.6.21" }),
+          triggerOutpostUpdate,
+        }}
+        snapshot={makeSnapshot({ mode: { value: "dual", source: "config" } })}
+        peers={[
+          {
+            id: PEER_ID,
+            label: "Linux VM Outpost",
+            role: "client",
+            permissionRole: "contained",
+            status: "connected",
+            capabilities: ["outpost_model_sync_v1", "outpost_self_update_v1"],
+            canRevoke: true,
+            host: {
+              appVersion: "1.6.20",
+              outpost: {
+                kind: "outpost",
+                role: "remote_agent",
+                persistence: "disk_only",
+                retainUntil: null,
+                threadStorage: "owner",
+                installKind: "npm",
+                selfUpdateSupported: true,
+              },
+            },
+          },
+        ]}
+        initialRuntime={{
+          proxies: [{
+            id: "refuseless",
+            name: "Refuseless",
+            authorizedPeerId: PEER_ID,
+            authorizedPeerLabel: "Linux VM Outpost",
+            upstreamOrigin: "https://api.refuseless.invalid",
+            listenHost: "127.0.0.1",
+            listenPort: 8787,
+            boundPort: 8787,
+            state: "listening",
+            code: "listening",
+            provisioning: "conflict",
+            actionableMessage: "Conflict",
+            requestCount: 0,
+            rejectedCount: 0,
+          }],
+        }}
+        saving={false}
+        onWriteConfig={vi.fn().mockResolvedValue(true)}
+        onSettingsChanged={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+
+    const updateButton = await screen.findByRole("button", { name: "Update Outpost" });
+    fireEvent.click(updateButton);
+    const messages = await screen.findAllByText(/Installed pwragent@1.6.21/i);
+    expect(messages).toHaveLength(1);
+    const conflictCard = document.querySelector('[data-outpost-diagnostic="provider_id_conflict"]');
+    expect(conflictCard).not.toBeNull();
+    expect(conflictCard?.textContent).not.toMatch(/Installed pwragent@1.6.21/i);
+  });
 });

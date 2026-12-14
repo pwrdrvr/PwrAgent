@@ -734,4 +734,144 @@ describe("Outpost model proxy port blocking and peer-relevance filtering", () =>
     internal.scheduleOutpostModelProxyReconcileIfConfigured([unrelatedPeerA, authorizedPeerId]);
     expect(reconcileSpy).toHaveBeenCalledTimes(1);
   });
+
+  it("enforces host-side triggerOutpostUpdate authorization, capability checks, and RPC reply validation", async ({ onTestFinished }) => {
+    const initialized = vi.spyOn(appStateModule, "isAppStateInitialized").mockReturnValue(true);
+    const roleSpy = vi.spyOn(memberContainment, "localMemberRole").mockReturnValue("full");
+    onTestFinished(() => {
+      initialized.mockRestore();
+      roleSpy.mockRestore();
+    });
+
+    const runtime = new DesktopFederationRuntime();
+    const internal = runtime as unknown as {
+      store(): { getPeer(id: string): unknown };
+      remotePeerDirectory: Map<string, { id: string; host?: { appVersion?: string } }>;
+      router: { getConnection(id: string): { capabilities: string[] } | undefined } | undefined;
+      rpcFor(target: { scope: "remote"; instanceId: string }): { request(args: unknown): Promise<unknown> };
+    };
+
+    const enrolledPeers = new Map<string, {
+      id: string;
+      status: string;
+      revokedAt?: number;
+      host?: { appVersion?: string; outpost?: { kind: "outpost"; installKind?: "docker" | "npm" | "unknown" } };
+    }>();
+    vi.spyOn(internal, "store").mockReturnValue({
+      getPeer: (id: string) => enrolledPeers.get(id),
+    });
+
+    const connections = new Map<string, { capabilities: string[] }>();
+    internal.router = {
+      getConnection: (id: string) => connections.get(id),
+    };
+
+    const rpcRequest = vi.fn();
+    vi.spyOn(internal, "rpcFor").mockReturnValue({ request: rpcRequest });
+
+    // 1. Contained local host is refused.
+    roleSpy.mockReturnValueOnce("contained");
+    expect(await runtime.triggerOutpostUpdate({ peerId: "outpost-1" })).toMatchObject({
+      status: "unsupported",
+      message: expect.stringMatching(/full Federation host/i),
+    });
+
+    // 2. Uninitialized app state is refused.
+    initialized.mockReturnValueOnce(false);
+    expect(await runtime.triggerOutpostUpdate({ peerId: "outpost-1" })).toMatchObject({
+      status: "failed",
+      message: expect.stringMatching(/not initialized/i),
+    });
+
+    // 3. Sibling peer (in remote directory, not enrolled locally) gets gateway guidance.
+    internal.remotePeerDirectory.set("sibling-1", { id: "sibling-1", host: { appVersion: "1.6.15" } });
+    expect(await runtime.triggerOutpostUpdate({ peerId: "sibling-1" })).toMatchObject({
+      status: "unsupported",
+      currentVersion: "1.6.15",
+      message: expect.stringMatching(/enrolled gateway/i),
+    });
+
+    // 4. Unknown / revoked peer fails cleanly.
+    expect(await runtime.triggerOutpostUpdate({ peerId: "missing-1" })).toMatchObject({
+      status: "failed",
+      message: expect.stringMatching(/not enrolled/i),
+    });
+
+    // 5. Enrolled but offline peer fails cleanly.
+    enrolledPeers.set("outpost-1", {
+      id: "outpost-1",
+      status: "connected",
+      host: { appVersion: "1.6.20", outpost: { kind: "outpost", installKind: "npm" } },
+    });
+    expect(await runtime.triggerOutpostUpdate({ peerId: "outpost-1" })).toMatchObject({
+      status: "failed",
+      currentVersion: "1.6.20",
+      message: expect.stringMatching(/offline/i),
+    });
+
+    // 6. Connected peer without outpost_self_update_v1 capability (Docker vs legacy npm).
+    connections.set("outpost-1", { capabilities: ["outpost_model_sync_v1"] });
+    expect(await runtime.triggerOutpostUpdate({ peerId: "outpost-1" })).toMatchObject({
+      status: "unsupported",
+      message: expect.stringMatching(/does not support remote self-update/i),
+    });
+    enrolledPeers.set("docker-1", {
+      id: "docker-1",
+      status: "connected",
+      host: { appVersion: "1.6.20", outpost: { kind: "outpost", installKind: "docker" } },
+    });
+    connections.set("docker-1", { capabilities: ["outpost_model_sync_v1"] });
+    expect(await runtime.triggerOutpostUpdate({ peerId: "docker-1" })).toMatchObject({
+      status: "unsupported",
+      message: expect.stringMatching(/Containerized Outposts/i),
+    });
+
+    // 7. Invalid targetVersion is rejected before RPC.
+    connections.set("outpost-1", { capabilities: ["outpost_model_sync_v1", "outpost_self_update_v1"] });
+    expect(await runtime.triggerOutpostUpdate({ peerId: "outpost-1", targetVersion: "--evil" })).toMatchObject({
+      status: "failed",
+      message: expect.stringMatching(/valid semver/i),
+    });
+    expect(rpcRequest).not.toHaveBeenCalled();
+
+    // 8. Valid reply sanitizes untrusted peer text into host-owned copy and trims targetVersion.
+    rpcRequest.mockResolvedValueOnce({
+      status: "updated",
+      currentVersion: "1.6.20",
+      targetVersion: "1.6.21",
+      restarting: true,
+      message: "spoofed peer message",
+    });
+    const okReply = await runtime.triggerOutpostUpdate({ peerId: "outpost-1", targetVersion: " 1.6.21 " });
+    expect(rpcRequest).toHaveBeenCalledWith({
+      method: "federation.outpostUpdate.trigger.v1",
+      params: { targetVersion: "1.6.21" },
+      timeoutMs: 130_000,
+    });
+    expect(okReply).toEqual({
+      status: "updated",
+      currentVersion: "1.6.20",
+      targetVersion: "1.6.21",
+      restarting: true,
+      message: "Installed pwragent@1.6.21. Outpost is restarting now.",
+    });
+
+    // 9. Malformed RPC reply (non-string message object, bad status) returns clean failure.
+    rpcRequest.mockResolvedValueOnce({ status: "bogus", message: { crash: true } });
+    expect(await runtime.triggerOutpostUpdate({ peerId: "outpost-1", targetVersion: "1.6.21" })).toEqual({
+      status: "failed",
+      currentVersion: "1.6.20",
+      targetVersion: "1.6.21",
+      message: "Outpost returned an unexpected update response.",
+    });
+
+    // 10. RPC timeout / rejection returns clean failure.
+    rpcRequest.mockRejectedValueOnce(new Error("Request timed out"));
+    expect(await runtime.triggerOutpostUpdate({ peerId: "outpost-1", targetVersion: "1.6.21" })).toEqual({
+      status: "failed",
+      currentVersion: "1.6.20",
+      targetVersion: "1.6.21",
+      message: "Request timed out",
+    });
+  });
 });

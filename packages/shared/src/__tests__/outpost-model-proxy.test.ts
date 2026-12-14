@@ -429,4 +429,79 @@ describe("diagnoseOutpostModelProxySetup", () => {
     expect(described.description).toMatch(/Outpost model access/i);
     expect(described.tooltip).toMatch(/placeholder token/i);
   });
+
+  it("explains why remote self-update is unavailable for non-writable npm, offline, and contained hosts, and sanitizes localAppVersion", () => {
+    const nonWritable = diagnoseOutpostModelProxySetup({
+      federationMode: "gateway",
+      localAppVersion: " 1.6.21 ",
+      peers: [{
+        id: outpostId,
+        label: "Root NPM Outpost",
+        role: "client",
+        permissionRole: "contained",
+        status: "connected",
+        capabilities: ["outpost_model_sync_v1"],
+        canRevoke: true,
+        host: {
+          appVersion: "1.6.20",
+          platform: "linux",
+          outpost: { kind: "outpost", installKind: "npm", selfUpdateSupported: false },
+        },
+      }],
+      proxies: [],
+    });
+    expect(nonWritable).toHaveLength(1);
+    expect(nonWritable[0]!.targetVersion).toBe("1.6.21");
+    expect(nonWritable[0]!.upgradeCommand).toBe("npm install -g pwragent@1.6.21");
+    expect(nonWritable[0]!.remediation).toMatch(/disabled or the npm install prefix is not writable/i);
+
+    const offline = diagnoseOutpostModelProxySetup({
+      federationMode: "gateway",
+      localAppVersion: "1.6.21",
+      peers: [{
+        id: outpostId,
+        label: "Offline Outpost",
+        role: "client",
+        permissionRole: "contained",
+        status: "disconnected",
+        capabilities: ["outpost_model_sync_v1", "outpost_self_update_v1"],
+        canRevoke: true,
+        host: {
+          appVersion: "1.6.20",
+          platform: "linux",
+          outpost: { kind: "outpost", installKind: "npm", selfUpdateSupported: true },
+        },
+      }],
+      proxies: [],
+    });
+    expect(offline).toHaveLength(1);
+    expect(offline[0]!.action).toBeUndefined();
+    expect(offline[0]!.remediation).toMatch(/Wait for Offline Outpost to reconnect/i);
+
+    const containedLocal = diagnoseOutpostModelProxySetup({
+      federationMode: "gateway",
+      localAppVersion: "latest",
+      localMemberRole: "contained",
+      peers: [{
+        id: outpostId,
+        label: "Peer Outpost",
+        role: "client",
+        permissionRole: "contained",
+        status: "connected",
+        capabilities: [],
+        canRevoke: true,
+        host: {
+          appVersion: "1.6.15",
+          platform: "linux",
+          outpost: { kind: "outpost", installKind: "npm", selfUpdateSupported: true },
+        },
+      }],
+      proxies: [],
+    });
+    expect(containedLocal).toHaveLength(1);
+    expect(containedLocal[0]!.targetVersion).toBeUndefined();
+    expect(containedLocal[0]!.detail).not.toContain("vlatest");
+    expect(containedLocal[0]!.upgradeCommand).toBe("npm install -g pwragent@latest");
+    expect(containedLocal[0]!.remediation).toMatch(/full Federation gateway host/i);
+  });
 });
