@@ -1353,6 +1353,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     }),
     emit: async (event) => { await ports.emit(event); },
     onFollowUpTurnStarted: (turn) => { context.turnState.rememberTurnInputSource({ ...turn, backend: "claude" }, "agent"); },
+    onOwnSessionGone: async (event) => { await ports.archiveOrphanedClaudeThread(event); },
     request: async (request, signal) => await ports.handleServerRequest("claude", request, signal),
     cancelRequest: async (threadId, turnId, requestId) => {
       const key = buildPendingRequestKey({ backend: "claude", threadId, requestId });

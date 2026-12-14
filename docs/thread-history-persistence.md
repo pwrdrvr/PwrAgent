@@ -121,12 +121,37 @@ Claude cannot continue it or rewind it:
   resumed. The turn then fails with a message that says Claude no longer has
   the conversation. Any other resume failure keeps Claude's own message.
 - A rewind reads the session as empty. When `getSessionInfo` also finds the
-  session in no project folder, the preview and the rewind both say Claude
-  no longer has the conversation.
+  session in no project folder (without a reader error), the preview and the
+  rewind both say Claude no longer has the conversation.
 
-The thread keeps its `sdkSessionId`. PwrAgent never changes the operator's
-`cleanupPeriodDays`: Claude Code applies it to every session on the machine,
-not only PwrAgent's.
+When the owning host detects either condition for a durable thread's own
+`sdkSessionId` (archive-on-detection only; PwrAgent does not run a proactive
+background sweep across idle Claude threads, because threads can run under
+per-project `CLAUDE_CONFIG_DIR` environments and the hourly sweeper never
+auto-archives idle threads), PwrAgent automatically archives the thread:
+
+- The archive sets `archivedAt`, records archive retention, broadcasts
+  `thread/archived`, removes the thread from active lenses and Attention,
+  retires PR watches, Auto-fix, `Continue After` dependencies, and pending
+  scheduled actions, and revokes messaging bindings so background refreshes
+  and automatic wakes stop targeting the deleted session.
+- PwrAgent preserves its own transcript copy in `state/claude/<thread-id>.jsonl`
+  and leaves any Git worktree on disk (`preserveWorktrees: true`).
+- The thread keeps its `sdkSessionId` until the operator explicitly chooses
+  **Continue in a new session**, which confirms the old session is still gone,
+  clears `sdkSessionId`, primes the next turn from PwrAgent's transcript, and
+  restores the thread if it was archived.
+- An unstarted fork (`forkFromSdkSessionId` with no own `sdkSessionId`) that
+  hits `CLAUDE_FORK_SOURCE_GONE_MESSAGE` is not auto-archived: it has no own
+  session yet and may have been created shortly before its source aged out. A
+  fork that has already run a turn owns its own `sdkSessionId` (independent of
+  its source) and is auto-archived only if that own session is deleted.
+- Transient errors, unrelated resume errors, `ClaudeSessionReaderError` or
+  other session-reader failures, and federated remote `claudeSessionGone`
+  events owned by another peer never auto-archive a thread.
+
+PwrAgent never changes the operator's `cleanupPeriodDays`: Claude Code applies
+it to every session on the machine, not only PwrAgent's.
 
 ### Copy size
 

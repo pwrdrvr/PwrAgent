@@ -3184,6 +3184,63 @@ describe("Claude SDK backend", () => {
       .toEqual({ threadId, wakes: [] });
   });
 
+  it("skips a stale expectedSdkSessionId archive without closing an idle live session or rejecting a running live session", async () => {
+    const fired = Promise.withResolvers<void>();
+    const running = Promise.withResolvers<void>();
+    const finished = Promise.withResolvers<void>();
+    const idle = Promise.withResolvers<void>();
+    const currentSessionId = "5a85c1ad-85c1-4930-ae19-50f721ad13dd";
+    const staleSessionId = "11111111-2222-4333-8444-555555555555";
+    const f = await fixture(async function* (options, prompt) {
+      yield { type: "system", subtype: "init", session_id: currentSessionId } as SDKMessage;
+      await runHooks(options, "PostToolUse", {
+        tool_name: "CronCreate", tool_use_id: "tool-cron", tool_input: { cron: "*/5 * * * *", prompt: "Check CI" },
+        tool_response: { id: "e5f6a7b8", humanSchedule: "Every 5 minutes", recurring: true, nextFireAt: 4_000_000_000_000 },
+      });
+      yield { type: "assistant", parent_tool_use_id: null, message: {
+        id: "scheduled", content: [{ type: "text", text: "I'll check CI every five minutes." }],
+      } } as SDKMessage;
+      yield { type: "result", subtype: "success", is_error: false, result: "scheduled" } as SDKMessage;
+      await fired.promise;
+      yield { type: "system", subtype: "session_state_changed", state: "running" } as SDKMessage;
+      running.resolve();
+      await finished.promise;
+      yield { type: "system", subtype: "session_state_changed", state: "idle" } as SDKMessage;
+      idle.resolve();
+      for await (const _message of prompt) { /* drain */ }
+    });
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Check CI every five minutes" }] });
+    await f.waitForTurn();
+    expect(f.backend.liveSessionThreadIds()).toEqual([threadId]);
+
+    // While the replacement live session is idle with pending wakes, a stale
+    // orphan archive returns false without closing the session or dropping wakes.
+    await expect(
+      f.backend.setArchived(threadId, true, { expectedSdkSessionId: staleSessionId }),
+    ).resolves.toBe(false);
+    expect(f.close).not.toHaveBeenCalled();
+    expect(f.backend.liveSessionThreadIds()).toEqual([threadId]);
+    expect(f.backend.listSessionWakes(threadId)).toHaveLength(1);
+    expect((await f.store.read(threadId)).thread.archivedAt).toBeUndefined();
+
+    // While the replacement live session is running, a stale orphan archive
+    // also returns false rather than throwing a busy error.
+    fired.resolve();
+    await running.promise;
+    await expect(
+      f.backend.setArchived(threadId, true, { expectedSdkSessionId: staleSessionId }),
+    ).resolves.toBe(false);
+    expect(f.close).not.toHaveBeenCalled();
+    expect(f.backend.liveSessionThreadIds()).toEqual([threadId]);
+
+    finished.resolve();
+    await idle.promise;
+    await f.backend.setArchived(threadId, true, { expectedSdkSessionId: currentSessionId });
+    expect(f.close).toHaveBeenCalled();
+    expect((await f.store.read(threadId)).thread.archivedAt).toEqual(expect.any(Number));
+  });
+
   it("ends the turn at its result while a background command keeps the session open, then carries Claude's follow-up", async () => {
     const commandDone = Promise.withResolvers<void>();
     const followUpDone = Promise.withResolvers<void>();
