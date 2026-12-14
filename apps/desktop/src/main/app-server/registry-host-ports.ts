@@ -89,7 +89,13 @@ export interface RegistryHostPorts {
     backend: AppServerBackendKind,
     settings: ModelSettings & { acpRuntime?: BackendAcpSessionRuntimeState },
   ): Promise<ModelSettings>;
-  archiveThread(request: ArchiveThreadRequest & { preserveWorktrees?: boolean; refuseBusy?: true }): Promise<ArchiveThreadResponse>;
+  archiveThread(
+    request: ArchiveThreadRequest & {
+      preserveWorktrees?: boolean;
+      refuseBusy?: true;
+      expectedClaudeSdkSessionId?: string;
+    },
+  ): Promise<ArchiveThreadResponse>;
   assertNotBootstrap(method: string): void;
   assertThreadNotLocked(backend: AppServerBackendKind, threadId: string): Promise<void>;
   assertThreadOwnership(): void;

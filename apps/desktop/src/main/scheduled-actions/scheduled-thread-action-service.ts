@@ -931,6 +931,33 @@ export class ScheduledThreadActionService {
 
   private async handleRegistryEvent(event: AgentEvent): Promise<void> {
     if (
+      event.notification.method === "thread/archived"
+      && event.federationTarget?.scope !== "remote"
+    ) {
+      const threadId = typeof event.notification.params.threadId === "string"
+        ? event.notification.params.threadId
+        : undefined;
+      if (threadId) {
+        const active = this.options.store.listPendingWakes({
+          backend: event.backend,
+          threadId,
+          endedLimit: 0,
+        }).actions;
+        for (const action of active) {
+          if (action.status !== "scheduled" && action.status !== "held" && action.status !== "queued") continue;
+          await this.cancel({ id: action.id }).catch((error) => {
+            scheduledActionLog.warn("failed to cancel scheduled action for archived thread", {
+              actionId: action.id,
+              backend: event.backend,
+              threadId,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          });
+        }
+      }
+      return;
+    }
+    if (
       event.notification.method === "turn/completed"
       || event.notification.method === "turn/failed"
       || event.notification.method === "turn/cancelled"
