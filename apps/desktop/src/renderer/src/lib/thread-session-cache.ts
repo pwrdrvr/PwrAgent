@@ -1,6 +1,12 @@
 type RetainedSession = {
   interacted: boolean;
   lastTouchedAt: number;
+  /**
+   * Read ahead of selection (a sidebar hover) and not opened since. These sit
+   * in their own pool so reading ahead never evicts a thread the operator
+   * actually opened.
+   */
+  prefetched?: boolean;
   thinkingSinceAt?: number;
   backendReportedActive?: boolean;
   pendingMcpInteraction?: unknown;
@@ -16,7 +22,16 @@ type SessionIndicators = {
   staleThinkingRechecks: Record<string, number>;
 };
 
-const MAX_VIEW_ONLY_THREADS = 10;
+export const MAX_VIEW_ONLY_THREADS = 10;
+/**
+ * Read-ahead transcripts kept beyond the viewed ones, newest first. A memory
+ * guard, not a product rule: it matches the viewed pool, so reading ahead can
+ * at most double the transcripts a window holds. A smaller pool thrashed: one
+ * pass of the pointer up and down 8 rows re-read every transcript on every
+ * rest (32 reads for 4 passes), because each new read-ahead evicted the one
+ * the pointer would come back to.
+ */
+export const MAX_PREFETCHED_THREADS = MAX_VIEW_ONLY_THREADS;
 
 function isProtected(key: string, session: RetainedSession, selected?: string) {
   return key === selected || session.interacted || session.thinkingSinceAt !== undefined;
@@ -78,6 +93,7 @@ export class ThreadSessionCache<T extends RetainedSession> {
     const protectedNow = isProtected(key, session, selected);
     if (!previous || this.retentionSelection !== selected
       || protectedNow !== isProtected(key, previous, selected)
+      || Boolean(session.prefetched) !== Boolean(previous.prefetched)
       || (!protectedNow && session.lastTouchedAt !== previous.lastTouchedAt)) {
       this.retain(selected);
     }
@@ -111,18 +127,24 @@ export class ThreadSessionCache<T extends RetainedSession> {
     // session moving from the protected prefix into the ten view-only slots.
     const retained = new Map<string, T>();
     const viewOnly: Array<[string, T]> = [];
+    const prefetched: Array<[string, T]> = [];
     for (const [key, session] of this.sessions) {
       if (isProtected(key, session, selected)) retained.set(key, session);
+      else if (session.prefetched) prefetched.push([key, session]);
       else viewOnly.push([key, session]);
     }
-    viewOnly.sort((left, right) => right[1].lastTouchedAt - left[1].lastTouchedAt);
-    for (const [index, [key, session]] of viewOnly.entries()) {
-      if (index < MAX_VIEW_ONLY_THREADS) retained.set(key, session);
-      else {
-        this.updateIndicators(key, undefined, false);
-        this.onEvict?.(key);
+    const keep = (pool: Array<[string, T]>, limit: number) => {
+      pool.sort((left, right) => right[1].lastTouchedAt - left[1].lastTouchedAt);
+      for (const [index, [key, session]] of pool.entries()) {
+        if (index < limit) retained.set(key, session);
+        else {
+          this.updateIndicators(key, undefined, false);
+          this.onEvict?.(key);
+        }
       }
-    }
+    };
+    keep(viewOnly, MAX_VIEW_ONLY_THREADS);
+    keep(prefetched, MAX_PREFETCHED_THREADS);
     this.sessions = retained;
     this.retentionSelection = selected;
   }

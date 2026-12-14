@@ -59,6 +59,9 @@ import { formatRelativeTime } from "./thread-time";
 import type { AnchoredMenuRequest } from "../chrome/anchored-menu-placement";
 
 const HOVER_PREFETCH_DELAY_MS = 750;
+// A pointer resting this long on a row reads its transcript ahead of the
+// click; passing over rows while scrolling does not.
+const TRANSCRIPT_PREFETCH_DELAY_MS = 150;
 
 /**
  * Which row of a list a callback is about.
@@ -150,6 +153,11 @@ type ThreadRowProps = {
   onPrefetchPullRequests?: (thread: NavigationThreadSummary) => void;
   /** Fired with the same hover intent signal to refresh local Git state. */
   onPrefetchGitWorkingState?: (thread: NavigationThreadSummary) => void;
+  /**
+   * Reads the thread's transcript ahead of the click: after a short rest on
+   * the row, or at once on pointerdown.
+   */
+  onPrefetchTranscript?: (thread: NavigationThreadSummary) => void;
   /** One PR from its chip, or every PR from Detach all. */
   onDetachPullRequests?: (
     thread: NavigationThreadSummary,
@@ -350,10 +358,15 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
   // user's first click. Terminal-only PR sets still request a user
   // refresh; main owns the longer terminal-state rate limit.
   const hoverTimerRef = useRef<number | undefined>(undefined);
+  const transcriptPrefetchTimerRef = useRef<number | undefined>(undefined);
   useEffect(() => () => {
     if (hoverTimerRef.current !== undefined) {
       window.clearTimeout(hoverTimerRef.current);
       hoverTimerRef.current = undefined;
+    }
+    if (transcriptPrefetchTimerRef.current !== undefined) {
+      window.clearTimeout(transcriptPrefetchTimerRef.current);
+      transcriptPrefetchTimerRef.current = undefined;
     }
   }, []);
   useEffect(() => {
@@ -403,6 +416,22 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
       props.onPrefetchGitWorkingState?.(props.thread);
     }, HOVER_PREFETCH_DELAY_MS);
   };
+  const onPrefetchTranscript = props.onPrefetchTranscript;
+  const cancelTranscriptPrefetch = (): void => {
+    if (transcriptPrefetchTimerRef.current !== undefined) {
+      window.clearTimeout(transcriptPrefetchTimerRef.current);
+      transcriptPrefetchTimerRef.current = undefined;
+    }
+  };
+  const armTranscriptPrefetch = (): void => {
+    if (!onPrefetchTranscript || transcriptPrefetchTimerRef.current !== undefined) return;
+    if (isNativeDragInteractionActive()) return;
+    transcriptPrefetchTimerRef.current = window.setTimeout(() => {
+      transcriptPrefetchTimerRef.current = undefined;
+      if (isNativeDragInteractionActive()) return;
+      onPrefetchTranscript(props.thread);
+    }, TRANSCRIPT_PREFETCH_DELAY_MS);
+  };
   const cancelHoverPrefetch = (): void => {
     if (hoverTimerRef.current !== undefined) {
       window.clearTimeout(hoverTimerRef.current);
@@ -444,10 +473,22 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
       data-nested-depth={props.nested ? props.nestedDepth ?? 1 : undefined}
       role="listitem"
       onPointerDown={
-        onPointerDownThreadProp
-          ? (event) => onPointerDownThreadProp(event, rowIdentity)
+        onPointerDownThreadProp || onPrefetchTranscript
+          ? (event) => {
+              // Pressing the row's own controls (pin, chips, actions) does not
+              // open the thread, so it reads nothing; the open button does.
+              const control = (event.target as HTMLElement).closest("button, [role='button'], a");
+              if (onPrefetchTranscript && event.button === 0
+                && (!control || control.classList.contains("thread-row__open"))) {
+                cancelTranscriptPrefetch();
+                onPrefetchTranscript(props.thread);
+              }
+              onPointerDownThreadProp?.(event, rowIdentity);
+            }
           : undefined
       }
+      onMouseEnter={onPrefetchTranscript ? armTranscriptPrefetch : undefined}
+      onMouseLeave={onPrefetchTranscript ? cancelTranscriptPrefetch : undefined}
       onContextMenu={(event) => {
         // React bubbles events from portals the row mounts (the PR list,
         // the reaction picker) here too; they own their own menus.

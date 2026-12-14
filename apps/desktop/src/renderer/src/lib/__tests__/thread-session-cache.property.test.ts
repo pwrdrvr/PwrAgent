@@ -1,12 +1,14 @@
 import fc from "fast-check";
 import { expect, it } from "vitest";
-import { ThreadSessionCache } from "../thread-session-cache";
+import { MAX_PREFETCHED_THREADS, MAX_VIEW_ONLY_THREADS, ThreadSessionCache } from "../thread-session-cache";
 
-const keys = Array.from({ length: 16 }, (_, index) => `codex:${index}`);
+// Enough threads to overflow both the viewed and the read-ahead pools.
+const keys = Array.from({ length: 24 }, (_, index) => `codex:${index}`);
 const idle = { interacted: false, lastTouchedAt: 0 };
 const session = fc.record({
   interacted: fc.boolean(),
   lastTouchedAt: fc.integer({ min: 0, max: 3 }),
+  prefetched: fc.boolean(),
   thinkingSinceAt: fc.option(fc.nat(3), { nil: undefined }),
   backendReportedActive: fc.boolean(),
   pendingMcpInteraction: fc.boolean(),
@@ -19,6 +21,7 @@ const session = fc.record({
     ? 0 : value.thinkingSinceAt,
 }));
 type Session = typeof idle & {
+  prefetched?: boolean;
   thinkingSinceAt?: number;
   backendReportedActive?: boolean;
   pendingMcpInteraction?: boolean;
@@ -50,7 +53,14 @@ it("matches full retention and indicator projections across updates, selection c
         const entries = [...model];
         const protectedKeys = entries.filter(([id, s]) => id === op.selected || s.interacted || s.thinkingSinceAt !== undefined);
         const viewOnly = entries.filter(([id, s]) => id !== op.selected && !s.interacted && s.thinkingSinceAt === undefined);
-        model = new Map([...protectedKeys, ...viewOnly.sort((a, b) => b[1].lastTouchedAt - a[1].lastTouchedAt).slice(0, 10)]);
+        const newest = (pool: typeof entries, limit: number) =>
+          pool.sort((a, b) => b[1].lastTouchedAt - a[1].lastTouchedAt).slice(0, limit);
+        // Read-ahead sessions have their own pool: they never take a viewed thread's slot.
+        model = new Map([
+          ...protectedKeys,
+          ...newest(viewOnly.filter(([, s]) => !s.prefetched), MAX_VIEW_ONLY_THREADS),
+          ...newest(viewOnly.filter(([, s]) => s.prefetched), MAX_PREFETCHED_THREADS),
+        ]);
       }
       const summary = cache.getSummary();
       for (const id of keys) {
@@ -66,6 +76,14 @@ it("matches full retention and indicator projections across updates, selection c
       }
     }
   }));
+});
+
+it("never evicts a viewed thread to keep a read-ahead one", () => {
+  const cache = new ThreadSessionCache<Session>();
+  for (const [index, id] of keys.slice(0, 10).entries()) cache.set(id, { ...idle, lastTouchedAt: index }, undefined, false);
+  for (const id of keys.slice(10)) cache.set(id, { ...idle, lastTouchedAt: 100, prefetched: true }, undefined, false);
+  expect(keys.slice(0, 10).every((id) => cache.get(id))).toBe(true);
+  expect(keys.slice(10).filter((id) => cache.get(id))).toHaveLength(MAX_PREFETCHED_THREADS);
 });
 
 it("keeps the previously selected view ahead of equally recent idle sessions at the cap", () => {

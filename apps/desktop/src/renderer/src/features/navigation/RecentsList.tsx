@@ -145,6 +145,7 @@ type RecentsListProps = {
   ) => void;
   onPrefetchPullRequests?: (thread: NavigationThreadSummary) => void;
   onPrefetchGitWorkingState?: (thread: NavigationThreadSummary) => void;
+  onPrefetchTranscript?: (thread: NavigationThreadSummary) => void;
   /** One PR from its chip, or every PR from Detach all. */
   onDetachPullRequests?: (
     thread: NavigationThreadSummary,
@@ -475,6 +476,7 @@ export const RecentsList = memo(function RecentsList(props: RecentsListProps) {
               onDetachPullRequests={props.onDetachPullRequests}
               onPrefetchPullRequests={props.onPrefetchPullRequests}
               onPrefetchGitWorkingState={props.onPrefetchGitWorkingState}
+              onPrefetchTranscript={props.onPrefetchTranscript}
               onRevealSelectedThreadComplete={
                 props.onRevealSelectedThreadComplete
               }
@@ -581,6 +583,7 @@ export const RecentsList = memo(function RecentsList(props: RecentsListProps) {
       onDetachPullRequests: props.onDetachPullRequests,
       onPrefetchPullRequests: props.onPrefetchPullRequests,
       onPrefetchGitWorkingState: props.onPrefetchGitWorkingState,
+      onPrefetchTranscript: props.onPrefetchTranscript,
       onRevealSelectedThreadComplete: props.onRevealSelectedThreadComplete,
       onSelectThread: selectThread,
       onSetReaction: props.onSetReaction,

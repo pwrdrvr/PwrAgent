@@ -124,6 +124,8 @@ import {
   registerTranscriptBottomGlueDetacher,
 } from "./transcript-scroll-fit";
 import { TranscriptError } from "./TranscriptError";
+import { TranscriptLoadingState } from "./TranscriptLoadingState";
+import { formatBackendLabel } from "../../lib/backend-label";
 import type { PendingQuestionnaireState } from "./questionnaire";
 import type { McpApprovalPersistence, PendingMcpInteractionState } from "./mcp-elicitation";
 import {
@@ -191,6 +193,18 @@ type TranscriptListProps = {
   /** Opened group ids, plus `<id>:collapsed` for folded default-open groups. */
   expandedWorkPhaseGroupIds?: string[];
   loading: boolean;
+  /**
+   * Where a cold open is loading from: the owning machine for a peer's
+   * thread. Without it the local backend's name is used.
+   */
+  loadingSourceLabel?: string;
+  /**
+   * The thread being loaded. A different thread restarts the cold-open
+   * clock, so it never inherits another thread's elapsed time or stall.
+   */
+  loadingKey?: string;
+  /** Re-reads the transcript when a cold open has stalled. */
+  onRetryLoad?: () => void | Promise<void>;
   loadingMore: boolean;
   linkedMessageId?: string;
   linkedMessageRequestKey?: number;
@@ -511,6 +525,25 @@ function reconcileWorkPhaseRows(
     return row;
   });
   return { threadId, items: rows, groups: rows.filter(item => item.type === "workPhaseGroup"), nextKey };
+}
+
+/**
+ * The loading and no-history states sit in the transcript's gutters, so they
+ * line up with the turns that replace them. The frame is not the scroller and
+ * never takes focus. The error state keeps its own inset.
+ */
+function TranscriptPlaceholderFrame(props: { children: ReactNode }) {
+  return (
+    <div className="transcript-list" data-fade-top="hidden" data-fade-bottom="hidden">
+      <div className="transcript-list__placeholder">{props.children}</div>
+    </div>
+  );
+}
+
+/** The local backend a transcript is read from, by its program name. */
+function localTranscriptSourceLabel(backend: AppServerBackendKind): string {
+  // The chip says "OpenAI" for the provider; the transcript comes from Codex.
+  return backend === "codex" ? "Codex" : formatBackendLabel(backend);
 }
 
 export function TranscriptList(props: TranscriptListProps) {
@@ -2020,7 +2053,16 @@ export function TranscriptList(props: TranscriptListProps) {
   }, [readingAnchor, scrollToBottom, syncScrollState]);
 
   if (props.loading && !hasTranscriptContent && !hasPendingContent) {
-    return <p className="transcript-empty">Loading transcript…</p>;
+    return (
+      <TranscriptPlaceholderFrame>
+        <TranscriptLoadingState
+          key={props.loadingKey}
+          source={props.loadingSourceLabel
+            ?? (props.parentThreadBackend ? localTranscriptSourceLabel(props.parentThreadBackend) : undefined)}
+          onRetry={props.onRetryLoad}
+        />
+      </TranscriptPlaceholderFrame>
+    );
   }
 
   if (props.error && !hasTranscriptContent && !hasPendingContent) {
@@ -2028,7 +2070,11 @@ export function TranscriptList(props: TranscriptListProps) {
   }
 
   if (!hasTranscriptContent && !hasPendingContent) {
-    return <p className="transcript-empty">No thread history yet.</p>;
+    return (
+      <TranscriptPlaceholderFrame>
+        <p className="transcript-empty">No thread history yet.</p>
+      </TranscriptPlaceholderFrame>
+    );
   }
 
   const content = (
