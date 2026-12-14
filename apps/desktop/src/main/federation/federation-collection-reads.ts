@@ -160,6 +160,7 @@ export const FEDERATION_ARCHIVED_THREAD_SUMMARY_POLICY = {
   codexEnvironmentRuntime: "strip",
   worktreeSnapshots: "strip",
   codexNativeSubAgent: "strip",
+  codexInternalSubAgent: "strip",
   codexNativeSubAgents: "strip",
 } as const satisfies Record<
   keyof AppServerThreadSummary,

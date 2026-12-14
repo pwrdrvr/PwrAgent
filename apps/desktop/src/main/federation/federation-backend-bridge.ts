@@ -1144,6 +1144,7 @@ export type FederationBackendOperations = NavigationBackendOperations & {
   acknowledgeThreadEnvironmentFailure?(request: AcknowledgeThreadEnvironmentFailureRequest): Promise<AcknowledgeThreadEnvironmentFailureResponse>;
   setThreadReaction(
     request: SetThreadReactionRequest,
+    rpcOptions?: FederationRpcRequestOptions,
   ): Promise<SetThreadReactionResponse>;
   /**
    * Wait Until Done, which v1.3.15 folded into Continue After. Peers on
@@ -3052,6 +3053,17 @@ export function registerFederationBackendHandlers(params: {
   }
 }
 
+function singleFlightRpcKey(method: string, params: unknown): string {
+  return JSON.stringify([method, params], (key, value: unknown) => {
+    if (key === "deadlineAt" || key === "diagnostic") return undefined;
+    return value && typeof value === "object" && !Array.isArray(value)
+      ? Object.fromEntries(
+          Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b)),
+        )
+      : value;
+  });
+}
+
 export class FederationRemoteBackendClient implements FederationBackendOperations {
   private readonly pendingThreadReads = new Map<string, Promise<AppServerReadThreadResponse>>();
   constructor(
@@ -3093,6 +3105,7 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     return await this.rpc.request<FederationNavigationPageResult>({
       method: FEDERATION_BACKEND_METHODS.getNavigationQueryPage,
       params: request,
+      singleFlightKey: singleFlightRpcKey(FEDERATION_BACKEND_METHODS.getNavigationQueryPage, request),
       ...rpcOptions,
     });
   }
@@ -3121,6 +3134,7 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     return await this.rpc.request<NavigationLaunchpadConfigResponse>({
       method: FEDERATION_BACKEND_METHODS.getNavigationLaunchpadConfig,
       params: request,
+      singleFlightKey: singleFlightRpcKey(FEDERATION_BACKEND_METHODS.getNavigationLaunchpadConfig, request),
       ...rpcOptions,
     });
   }
@@ -3129,13 +3143,18 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     request: NavigationSelectedDetailRequest,
     rpcOptions?: FederationRpcRequestOptions,
   ): Promise<NavigationSelectedDetailResponse> {
+    const method = request.lookup === "thread-link"
+      ? FEDERATION_BACKEND_METHODS.getNavigationThreadLinkDetail
+      : FEDERATION_BACKEND_METHODS.getNavigationSelectedDetail;
+    const params = request.lookup || request.collection
+      ? request
+      : { ...request, supportsPagedEnvironmentActionRuns: true };
     return await this.rpc.request<NavigationSelectedDetailResponse>({
       // Older peers must report an unsupported method instead of interpreting
       // a hover-card request as an ordinary selected-thread read.
-      method: request.lookup === "thread-link"
-        ? FEDERATION_BACKEND_METHODS.getNavigationThreadLinkDetail
-        : FEDERATION_BACKEND_METHODS.getNavigationSelectedDetail,
-      params: request.lookup || request.collection ? request : { ...request, supportsPagedEnvironmentActionRuns: true },
+      method,
+      params,
+      singleFlightKey: singleFlightRpcKey(method, params),
       ...rpcOptions,
     });
   }
@@ -3147,6 +3166,7 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     return await this.rpc.request<NavigationQueueProjection>({
       method: FEDERATION_BACKEND_METHODS.getNavigationQueueProjection,
       params: request,
+      singleFlightKey: singleFlightRpcKey(FEDERATION_BACKEND_METHODS.getNavigationQueueProjection, request),
       ...rpcOptions,
     });
   }
@@ -3478,6 +3498,7 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     return await this.rpc.request<ListBackendsResponse>({
       method: FEDERATION_BACKEND_METHODS.listBackends,
       params: request,
+      singleFlightKey: singleFlightRpcKey(FEDERATION_BACKEND_METHODS.listBackends, request),
       ...(request.refreshAntigravityQuota === true ? { timeoutMs: 45_000 } : {}),
     });
   }
@@ -3534,10 +3555,12 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
 
   async setThreadReaction(
     request: SetThreadReactionRequest,
+    rpcOptions?: FederationRpcRequestOptions,
   ): Promise<SetThreadReactionResponse> {
     return await this.rpc.request<SetThreadReactionResponse>({
       method: FEDERATION_BACKEND_METHODS.setThreadReaction,
       params: request,
+      ...rpcOptions,
     });
   }
 
@@ -4466,6 +4489,7 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
       return await this.rpc.request<ListBackgroundTerminalsResponse>({
         method: FEDERATION_BACKEND_METHODS.listBackgroundTerminals,
         params: request,
+        singleFlightKey: singleFlightRpcKey(FEDERATION_BACKEND_METHODS.listBackgroundTerminals, request),
       });
     } catch (error) {
       // An owner from before this method lists nothing; the viewer stops
@@ -4525,6 +4549,10 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     return await this.rpc.request<RefreshThreadPullRequestsResponse>({
       method: FEDERATION_BACKEND_METHODS.refreshThreadPullRequests,
       params: request,
+      singleFlightKey: singleFlightRpcKey(FEDERATION_BACKEND_METHODS.refreshThreadPullRequests, {
+        backend: request.backend,
+        threadId: request.threadId,
+      }),
     });
   }
 
@@ -4534,6 +4562,10 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     return await this.rpc.request<RefreshThreadGitWorkingStateResponse>({
       method: FEDERATION_BACKEND_METHODS.refreshThreadGitWorkingState,
       params: request,
+      singleFlightKey: singleFlightRpcKey(FEDERATION_BACKEND_METHODS.refreshThreadGitWorkingState, {
+        backend: request.backend,
+        threadId: request.threadId,
+      }),
     });
   }
 

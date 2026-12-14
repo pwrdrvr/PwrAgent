@@ -83,7 +83,7 @@ async function spawnOutpostDaemon(options: OutpostDaemonOptions & { signal: Abor
   // The outpost listens on $PWRAGENT_HOME/profiles/t/state/headless/rpc.sock
   // and refuses a socket path over 100 bytes (the Unix sun_path limit). A
   // root inside the checkout makes that depend on where the checkout lives,
-  // and Sandboxer's ~/pwragent/wt/<sha> worktrees overflow it. /tmp keeps
+  // and remote worktree paths like ~/pwragent/wt/<sha> overflow it. /tmp keeps
   // the path short everywhere; os.tmpdir() does not on macOS, where it
   // resolves to a long /private/var/folders/... path. Canonicalize the short
   // root so every fixture path uses the outpost's realpath identity (on

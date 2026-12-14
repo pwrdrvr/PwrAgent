@@ -58,6 +58,7 @@ export const PWRAGENT_THREAD_INSPECTION_OPERATION_NAMES = [
   "check_thread_pull_request_status",
   "watch_thread_pull_request",
   "rename_current_thread",
+  "manage_thread_reactions",
   "manage_thread_dependencies",
   "schedule_follow_up",
   "notify_operator",
@@ -494,6 +495,67 @@ export type RenameCurrentThreadToolArgs = {
   title: string;
 };
 
+export type ThreadReactionToolAction = "get" | "add" | "remove" | "set" | "clear";
+
+export type ManageThreadReactionsToolArgs = {
+  /**
+   * `get` reads current reactions, `add` appends reactions, `remove` removes
+   * listed reactions, `set` replaces the thread's full reaction list, and
+   * `clear` removes all reactions.
+   */
+  action: ThreadReactionToolAction;
+  /**
+   * Defaults to the invoking PwrAgent thread's backend when omitted.
+   */
+  backend?: AppServerBackendKind;
+  /**
+   * Defaults to the invoking PwrAgent thread id when omitted.
+   */
+  threadId?: ThreadIdentifier;
+  /**
+   * Federation instance that owns the thread. When omitted, PwrAgent first
+   * checks the local instance, then resolves a remembered or connected peer.
+   */
+  instanceId?: FederationInstanceId;
+  /**
+   * Defaults to true. Set false to restrict resolution to the local instance.
+   */
+  includeRemote?: boolean;
+  /**
+   * Single emoji shorthand for `add`, `remove`, or `set`. Cannot be combined
+   * with `emojis`.
+   */
+  emoji?: string;
+  /**
+   * Ordered list of emoji for `add`, `remove`, or `set` (up to 16 unique
+   * emoji). Cannot be combined with `emoji`. For `set`, pass `[]` to clear.
+   */
+  emojis?: string[];
+  /**
+   * Validate and report the resulting reactions without applying changes.
+   * Ignored for `get`.
+   */
+  dryRun?: boolean;
+};
+
+export type ThreadReactionsResult = {
+  action: ThreadReactionToolAction;
+  backend: AppServerBackendKind;
+  threadId: ThreadIdentifier;
+  instanceId?: FederationInstanceId;
+  instanceLabel?: string;
+  /** Current reactions after the operation (or projected reactions on dryRun). */
+  reactions: string[];
+  /** Reactions before a mutating action (omitted for `get`). */
+  previousReactions?: string[];
+  /** True when a mutation changed (or would change under dryRun) reactions. */
+  changed: boolean;
+  /** True when validated without persisting changes. */
+  dryRun: boolean;
+  added?: string[];
+  removed?: string[];
+};
+
 export type AttachThreadPullRequestToolArgs = {
   /**
    * Defaults to the invoking PwrAgent thread's backend when omitted.
@@ -893,6 +955,8 @@ export type ThreadInspectionSummary = {
   gitWorkingState?: ThreadGitWorkingState;
   linkedDirectories: LinkedDirectorySummary[];
   linkedRepositories?: ThreadLinkedRepositorySummary[];
+  /** Per-thread emoji reactions, ordered by insertion, when present. */
+  reactions?: string[];
   pullRequests?: PrSummary[];
   prAutomation?: ThreadPullRequestAutomationStatus;
   score?: number;
@@ -1173,6 +1237,7 @@ export type PwrAgentThreadInspectionToolArgsByOperation = {
   check_thread_pull_request_status: CheckThreadPullRequestStatusToolArgs;
   watch_thread_pull_request: WatchThreadPullRequestToolArgs;
   rename_current_thread: RenameCurrentThreadToolArgs;
+  manage_thread_reactions: ManageThreadReactionsToolArgs;
   mutate_thread: MutateThreadToolArgs;
   mutate_threads: MutateThreadsToolArgs;
   mark_project_read: MarkProjectReadToolArgs;
@@ -1245,6 +1310,9 @@ export type PwrAgentThreadInspectionResponse =
           }
         | {
             pullRequestWatches: ThreadPullRequestWatchListResult;
+          }
+        | {
+            threadReactions: ThreadReactionsResult;
           }
         | {
             mutation: ThreadMutationResult;

@@ -3,6 +3,10 @@ import { Select, type SelectOption } from "../../components/Select";
 import { OutpostHostPolicy, OutpostHostPolicyRead, OutpostPolicyBadges } from "../../components/OutpostHostPolicy";
 import { FederationCapabilities } from "./FederationCapabilities";
 import { FederationPeerCapabilities } from "./FederationPeerCapabilities";
+import {
+  isLikelyLegacyOutpostPeer,
+  MIN_OUTPOST_MODEL_SYNC_VERSION,
+} from "@pwragent/shared/outpost-model-proxy";
 import { OutpostModelProxiesSettings } from "./OutpostModelProxiesSettings";
 import { usePendingIds } from "./usePendingIds";
 import { useActionErrors } from "./useActionErrors";
@@ -361,10 +365,15 @@ export function FederationSettings(props: FederationSettingsProps) {
   const gatewayEndpointStatuses = effectiveHealth.gatewayEndpoints ?? [];
   const outpostProxyInitialRuntime = useMemo(
     () =>
-      effectiveHealth.outpostModelProxies
-        ? { proxies: effectiveHealth.outpostModelProxies }
+      effectiveHealth.outpostModelProxies || effectiveHealth.outpostModelProxyRejections
+        ? {
+            proxies: effectiveHealth.outpostModelProxies ?? [],
+            ...(effectiveHealth.outpostModelProxyRejections
+              ? { listenerRejections: effectiveHealth.outpostModelProxyRejections }
+              : {}),
+          }
         : undefined,
-    [effectiveHealth.outpostModelProxies],
+    [effectiveHealth.outpostModelProxies, effectiveHealth.outpostModelProxyRejections],
   );
   const now = Date.now();
   // The switch holds this instance's own setting. Its gateway can contain
@@ -1725,9 +1734,12 @@ export function FederationSettings(props: FederationSettingsProps) {
         ) : (
           <dl className="settings-aboutkv">
             {effectiveHealth.peers.map((peer) => {
-              const isOutpost = peer.host?.outpost?.kind === "outpost";
+              const isOutpost = peer.host?.outpost?.kind === "outpost" || isLikelyLegacyOutpostPeer(peer);
               const connected = peer.status === "connected";
               const supported = peer.capabilities.includes(OUTPOST_HOST_POLICY_CAPABILITY);
+              const missingModelSync = connected
+                && (isOutpost || peer.role === "gateway")
+                && !(peer.capabilities ?? []).includes("outpost_model_sync_v1");
               return <OutpostHostPolicyRead key={peer.id} instanceId={peer.id} connected={connected} supported={supported}
                 connectedAt={peer.lastConnectedAt} role={peer.permissionRole} viewerRole={effectiveHealth.memberContainment?.effectiveRole}
                 refreshNonce={refreshNonce} read={props.desktopApi?.readOutpostHostPolicy}>
@@ -1737,7 +1749,15 @@ export function FederationSettings(props: FederationSettingsProps) {
                   {policy ? <OutpostPolicyBadges policy={policy} /> : null}
                   <span>
                     {roleLabel(peer.role)} · {statusLabel(peer.status)}
+                    {peer.host?.appVersion ? ` · v${peer.host.appVersion}` : ""}
                   </span>
+                  {missingModelSync ? (
+                    <span className="settings-warning">
+                      {isOutpost
+                        ? `Can't sync models · update to PwrAgent ${MIN_OUTPOST_MODEL_SYNC_VERSION}+`
+                        : `Can't sync Outpost models · update to PwrAgent ${MIN_OUTPOST_MODEL_SYNC_VERSION}+`}
+                    </span>
+                  ) : null}
                   <span>
                     Protocol {peer.protocolVersion ?? "unknown"} · Instance{" "}
                     <code>{peer.id}</code>
@@ -1950,6 +1970,7 @@ export function FederationSettings(props: FederationSettingsProps) {
         snapshot={props.snapshot}
         peers={effectiveHealth.peers}
         gatewayId={effectiveHealth.clientEnrollment?.gatewayInstanceId}
+        memberRole={effectiveHealth.memberContainment?.effectiveRole}
         initialRuntime={outpostProxyInitialRuntime}
         saving={props.saving}
         onWriteConfig={props.onWriteConfig}

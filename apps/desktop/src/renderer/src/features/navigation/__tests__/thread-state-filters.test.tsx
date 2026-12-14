@@ -226,6 +226,35 @@ describe("Continue After delivery to review", () => {
   });
 });
 
+describe("Continue After prerequisite held on the operator", () => {
+  // A child holds its parent's wait for something only the operator can do:
+  // the read, idle parent stays in Attention so the operator sees it.
+  const blocked = thread("blocked", "riser", { dependencyBlocked: true, dependencyWaiting: true, title: "CPU analysis" });
+  const population = [...threads, blocked];
+  const projects = ["dormer", "pwragnt", "riser"].map((name) => project(name, population));
+
+  it("keeps the read thread in Attention behind its own card row", () => {
+    const onAttentionScopeChange = vi.fn();
+    renderSidebar({ browseMode: "attention", threads: population, directories: projects, onAttentionScopeChange });
+    const browser = screen.getByRole("region", { name: "Thread browser" });
+    expect(within(browser).getByText("CPU analysis")).toBeInTheDocument();
+    fireEvent.focus(screen.getByRole("tab", { name: /^Attention,/ }));
+    const row = within(screen.getByRole("tooltip")).getByRole("button", { name: /^Waiting on you/ });
+    expect(row).toHaveTextContent("A prerequisite needs you before it can finish");
+    expect(row).toHaveTextContent("1");
+    fireEvent.click(row);
+    expect(onAttentionScopeChange).toHaveBeenLastCalledWith("blocked");
+  });
+
+  it("filters Directories to it", () => {
+    renderSidebar({ threads: population, directories: projects, directoryFilter: { state: "blocked" } });
+    const browser = screen.getByRole("region", { name: "Thread browser" });
+    expect(within(browser).getByText("Waiting on you · 1 project")).toBeInTheDocument();
+    expect(within(browser).getByText("CPU analysis")).toBeInTheDocument();
+    expect(within(browser).queryByText("Quiet thread")).toBeNull();
+  });
+});
+
 describe("review fixes", () => {
   it("draws a matching project the window's own list does not hold", () => {
     // The shared index's page held only dormer; the filter's own index also names riser.

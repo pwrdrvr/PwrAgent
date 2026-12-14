@@ -25,10 +25,12 @@ import {
   MONITOR_JOB_HEURISTIC_SYSTEM,
   MonitorJobSuggestionDetector,
   MONITOR_JOB_SUGGESTION,
+  TIGHT_POLLING_SUGGESTION,
   CLAUDE_MONITOR_JOB_SUGGESTION,
   isCiWaitCommand,
   parseMonitorJobHeuristicDecision,
   type MonitorJobHeuristicEvidence,
+  type MonitorJobSuggestionKind,
 } from "./monitor-job-suggestion";
 import { TokenMiserPricingPage } from "./token-miser-pricing-page";
 import { LiveGatePricingLines, LivePricingLines, LivePricingMap } from "./live-pricing-lines";
@@ -75,6 +77,7 @@ import { type TokenMiserServiceOptions } from "../token-miser/token-miser-servic
 import type { TokenMiserStore } from "../token-miser/token-miser-store";
 import {
   tokenMiserMetadataBackend,
+  type TokenMiserCodeModeOutputPayload,
   type TokenMiserObjectMetadata,
 } from "../token-miser/token-miser-types";
 import {
@@ -85,13 +88,17 @@ import {
   detectLargeToolOutput,
   detectNoisyPolling,
   FileAndImageReadTracker,
+  isEmptyPollingOutput,
   mergeLargeToolOutputIncident,
   mergeStreamedToolInvocationDeltas,
   mergeToolInvocationLifecycleWithStreamedOutput,
+  normalizeCodeModePollingCommand,
+  pollingMetadataFromNotification,
   toolAccountingLookbackSince,
   toolInvocationFromNotification,
   normalizeToolInvocationCommand,
   toolInvocationReviewInputFromNotification,
+  type PollingToolInvocationRecord,
   type ToolOutputIncidentAggregate,
 } from "./tool-invocation-accounting";
 import { detectUsageSpendAlerts, spendThresholdMicros } from "./usage-spend-alerts";
@@ -129,7 +136,6 @@ import {
   USAGE_TURN_REPAIR_PEER_QUIET_MS,
 } from "./backend-registry-runtime-helpers";
 import {
-  buildReviewSubAgentKey,
   parseActiveTurnKey,
   taskMonitorThreadKey,
 } from "./thread-turn-keys";
@@ -154,6 +160,7 @@ import {
   foldLiveThreadRequestUsage,
   foldObservedContextReplay,
   formatTaskMonitorNumber,
+  isEmptyTaskMonitorTokenUsage,
   mergeThreadPricingLines,
   priceBoundedCommandDelivery,
   readTaskMonitorTokenUsageRecords,
@@ -604,6 +611,32 @@ export class ThreadUsageLedger {
     TaskMonitorTokenUsageBreakdown
   >();
 
+  private readonly liveThreadUsageCarriedUsage = new Map<
+    string,
+    TaskMonitorTokenUsageBreakdown
+  >();
+
+  private readonly liveThreadUsageCompactionResetPending = new Set<string>();
+
+  // Pre-reset cumulative intervals [baselineTotal, ceilingTotal] for turns
+  // that observed a mid-turn counter reset, so a reordered pre-reset snapshot
+  // cannot be misread as a giant jump against the post-reset zero baseline.
+  private readonly liveThreadUsagePreResetRanges = new Map<
+    string,
+    Array<{ baselineTotal: number; ceilingTotal: number }>
+  >();
+
+  // Durable cumulative total high-water mark loaded once per cold Codex turn
+  // after an owner restart so a stale redelivery cannot seed
+  // liveCodexThreadCumulativeUsage below what SQLite already persisted.
+  private readonly persistedCodexTurnCumulativeHighWater = new Map<
+    string,
+    { completed: boolean; cumulativeTotalTokens: number }
+  >();
+
+  private readonly hydratedCodexCumulativeThreads = new Set<string>();
+  private readonly hydratedCodexPriorHighWaterTotals = new Map<string, number>();
+
   // Codex `total` usage is cumulative for the thread, while `last` is only the
   // latest upstream model request. Keep the preceding turn's cumulative high-
   // water mark so a snapshot first observed after a long multi-request turn
@@ -810,8 +843,15 @@ export class ThreadUsageLedger {
    */
   private readonly volatileDeferredCheckInvocations = new Map<
     string,
-    ThreadToolInvocationRecord[]
+    PollingToolInvocationRecord[]
   >();
+
+  /**
+   * Tracks active command items that produced non-empty output since the last
+   * `terminalInteraction` poll, so empty `write_stdin` polls can distinguish
+   * idle polling from commands actively streaming output.
+   */
+  private readonly terminalOutputDeltaSeen = new Set<string>();
 
   private readonly persistedToolInvocationAlertCounts = new Map<string, number>();
 
@@ -834,7 +874,10 @@ export class ThreadUsageLedger {
 
   private readonly monitorJobSuggestionDetector = new MonitorJobSuggestionDetector();
 
-  private readonly pendingAcpMonitorJobSuggestions = new Map<string, string>();
+  private readonly pendingAcpMonitorJobSuggestions = new Map<
+    string,
+    { turnId: string; kind: MonitorJobSuggestionKind }
+  >();
 
   private readonly monitorJobHeuristicDetector = new MonitorJobHeuristicDetector();
 
@@ -1591,24 +1634,122 @@ export class ThreadUsageLedger {
       params.backend === "codex" && observationSequence !== undefined
         ? this.liveCodexThreadCumulativeUsage.get(cumulativeKey)
         : undefined;
+    const nonEmptyLatestUsage =
+      records.latestUsage && !isEmptyTaskMonitorTokenUsage(records.latestUsage)
+        ? records.latestUsage
+        : undefined;
+    let counterResetObserved = false;
+
+    // A mid-turn cumulative counter reset (for example after compaction or a
+    // runtime reconnect) drops totalUsage below this turn's baseline. Preserve
+    // the already-accumulated turn work in liveThreadUsageCarriedUsage and
+    // re-anchor the baseline so subsequent requests stay additive instead of
+    // clamping to zero.
+    const baselineNonZero = baseline !== undefined && !isEmptyTaskMonitorTokenUsage(baseline);
+    const existingAggregateBeforeDerive = this.liveThreadUsageAggregates.get(key)?.usage;
+    const compactionResetPending = this.liveThreadUsageCompactionResetPending.has(key);
+    if (
+      baseline
+      && (
+        !canSubtractTaskMonitorTokenUsage(records.totalUsage, baseline)
+        || (
+          nonEmptyLatestUsage !== undefined
+          && taskMonitorTokenUsageEqual(records.totalUsage, nonEmptyLatestUsage)
+          && (
+            baselineNonZero
+            || (
+              compactionResetPending
+              && existingAggregateBeforeDerive !== undefined
+              && !isEmptyTaskMonitorTokenUsage(existingAggregateBeforeDerive)
+            )
+          )
+        )
+      )
+    ) {
+      this.liveThreadUsageCompactionResetPending.delete(key);
+      counterResetObserved = true;
+      const priorAggregate = this.liveThreadUsageAggregates.get(key)?.usage;
+      const preResetBaselineTotal = baseline.totalTokens ?? 0;
+      const preResetCeilingTotal = Math.max(
+        priorCumulative?.usage.totalTokens ?? 0,
+        preResetBaselineTotal + (priorAggregate?.totalTokens ?? 0),
+      );
+      if (preResetCeilingTotal > 0) {
+        const ranges = this.liveThreadUsagePreResetRanges.get(key) ?? [];
+        ranges.push({
+          baselineTotal: preResetBaselineTotal,
+          ceilingTotal: preResetCeilingTotal,
+        });
+        this.liveThreadUsagePreResetRanges.set(key, ranges);
+      }
+      if (priorAggregate && !isEmptyTaskMonitorTokenUsage(priorAggregate)) {
+        this.liveThreadUsageCarriedUsage.set(key, priorAggregate);
+      }
+      const resetBaseline =
+        nonEmptyLatestUsage
+        && canSubtractTaskMonitorTokenUsage(records.totalUsage, nonEmptyLatestUsage)
+          ? subtractTaskMonitorTokenUsage(records.totalUsage, nonEmptyLatestUsage)
+          : undefined;
+      baseline = resetBaseline ?? {
+        cacheWriteInputTokens: 0,
+        cachedInputTokens: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        reasoningOutputTokens: 0,
+        totalTokens: 0,
+        uncachedInputTokens: 0,
+      };
+      this.liveThreadUsageBaselines.set(key, baseline);
+    } else if (compactionResetPending && nonEmptyLatestUsage !== undefined) {
+      // The first post-compaction request advanced monotonically without
+      // resetting the cumulative counter; consume the pending reset flag so a
+      // later stale redelivery cannot trigger a false counter reset.
+      this.liveThreadUsageCompactionResetPending.delete(key);
+    }
+
     if (
       !baseline
       && priorCumulative
       && priorCumulative.turnId !== params.turnId
       && observationSequence !== undefined
       && priorCumulative.observationSequence < observationSequence
-      && canSubtractTaskMonitorTokenUsage(
-        records.totalUsage,
-        priorCumulative.usage,
-      )
     ) {
-      baseline = priorCumulative.usage;
-      this.liveThreadUsageBaselines.set(key, baseline);
+      const hydratedPriorOnly = priorCumulative.observationSequence === 0;
+      const latestImpliedBaseline =
+        nonEmptyLatestUsage && canSubtractTaskMonitorTokenUsage(records.totalUsage, nonEmptyLatestUsage)
+          ? subtractTaskMonitorTokenUsage(records.totalUsage, nonEmptyLatestUsage)
+          : undefined;
+      const impliedBaselineBelowPrior =
+        latestImpliedBaseline !== undefined
+        && (records.totalUsage.totalTokens ?? 0) > (priorCumulative.usage.totalTokens ?? 0)
+        && !canSubtractTaskMonitorTokenUsage(latestImpliedBaseline, priorCumulative.usage);
+      const hydratedHasUnobservedGap =
+        hydratedPriorOnly
+        && latestImpliedBaseline !== undefined
+        && (latestImpliedBaseline.totalTokens ?? 0) > (priorCumulative.usage.totalTokens ?? 0);
+      if (
+        !canSubtractTaskMonitorTokenUsage(records.totalUsage, priorCumulative.usage)
+        || impliedBaselineBelowPrior
+      ) {
+        // Cumulative counter reset between turns (including when the new turn's
+        // total already crossed the old priorCumulative watermark while
+        // total - last sits below priorCumulative): re-anchor the thread cursor
+        // and let baseline seed from total - last below.
+        counterResetObserved = true;
+      } else if (hydratedHasUnobservedGap) {
+        // After a cold restart, the hydrated turn row may be missing a late
+        // pre-compaction request that belongs to that earlier turn. Let the
+        // new turn seed from total - last so the earlier turn's protected gap
+        // remains claimable when its late snapshot arrives.
+      } else {
+        baseline = priorCumulative.usage;
+        this.liveThreadUsageBaselines.set(key, baseline);
+      }
     }
-    if (!baseline && records.latestUsage) {
+    if (!baseline && nonEmptyLatestUsage) {
       baseline = subtractTaskMonitorTokenUsage(
         records.totalUsage,
-        records.latestUsage,
+        nonEmptyLatestUsage,
       );
       if (baseline) {
         this.liveThreadUsageBaselines.set(key, baseline);
@@ -1627,9 +1768,12 @@ export class ThreadUsageLedger {
         !priorCumulative
         || (
           observationSequence > priorCumulative.observationSequence
-          && canSubtractTaskMonitorTokenUsage(
-            records.totalUsage,
-            priorCumulative.usage,
+          && (
+            counterResetObserved
+            || canSubtractTaskMonitorTokenUsage(
+              records.totalUsage,
+              priorCumulative.usage,
+            )
           )
         )
       )
@@ -1642,7 +1786,12 @@ export class ThreadUsageLedger {
           "live-token-usage",
         ].join(":");
         if (!this.liveCodexThreadUsageCeilings.has(priorTurnKey)) {
-          this.liveCodexThreadUsageCeilings.set(priorTurnKey, priorCumulative.usage);
+          const priorCeiling =
+            baseline
+            && canSubtractTaskMonitorTokenUsage(baseline, priorCumulative.usage)
+              ? baseline
+              : priorCumulative.usage;
+          this.liveCodexThreadUsageCeilings.set(priorTurnKey, priorCeiling);
         }
       }
       this.liveCodexThreadCumulativeUsage.set(cumulativeKey, {
@@ -1652,23 +1801,48 @@ export class ThreadUsageLedger {
       });
     }
 
-    const derivedTurnUsage = baseline
+    const rawDerivedTurnUsage = baseline
       ? subtractTaskMonitorTokenUsage(records.totalUsage, baseline)
       : undefined;
-    const turnTokenUsage =
+    const carriedUsage = this.liveThreadUsageCarriedUsage.get(key);
+    const derivedTurnUsage =
+      rawDerivedTurnUsage && carriedUsage
+        ? addTaskMonitorTokenUsage(carriedUsage, rawDerivedTurnUsage)
+        : rawDerivedTurnUsage;
+    const nonEmptyCurrentUsage =
+      records.currentUsage && !isEmptyTaskMonitorTokenUsage(records.currentUsage)
+        ? records.currentUsage
+        : undefined;
+    let turnTokenUsage =
       derivedTurnUsage
-      ?? records.latestUsage
-      ?? records.currentUsage
+      ?? nonEmptyLatestUsage
+      ?? nonEmptyCurrentUsage
       ?? records.totalUsage;
+    const priorAggregate = this.liveThreadUsageAggregates.get(key)?.usage;
+    let effectiveCumulativeUsage = records.totalUsage;
+    if (
+      !counterResetObserved
+      && priorCumulative
+      && priorCumulative.turnId === params.turnId
+      && !canSubtractTaskMonitorTokenUsage(records.totalUsage, priorCumulative.usage)
+    ) {
+      effectiveCumulativeUsage = priorCumulative.usage;
+    }
+    if (
+      priorAggregate
+      && (turnTokenUsage.totalTokens ?? 0) < (priorAggregate.totalTokens ?? 0)
+    ) {
+      turnTokenUsage = priorAggregate;
+    }
     this.liveThreadUsageAggregates.set(key, {
-      ...(records.latestUsage ? { latestUsage: records.latestUsage } : {}),
+      ...(nonEmptyLatestUsage ? { latestUsage: nonEmptyLatestUsage } : {}),
       usage: turnTokenUsage,
     });
     return {
       // Attributed when we computed a per-turn delta or have this request's
       // "last" snapshot; not when we fall back to the whole cumulative total.
-      attributed: Boolean(derivedTurnUsage) || Boolean(records.latestUsage),
-      cumulativeTokenUsage: records.totalUsage,
+      attributed: Boolean(derivedTurnUsage) || Boolean(nonEmptyLatestUsage),
+      cumulativeTokenUsage: effectiveCumulativeUsage,
       turnTokenUsage,
       ...(seededBaselineTokenUsage ? { seededBaselineTokenUsage } : {}),
     };
@@ -1983,16 +2157,32 @@ export class ThreadUsageLedger {
       this.finishLiveThreadUsageDerivation(work);
       return;
     }
-    const explicitTurnId = notification.params.turnId ?? undefined;
+    const explicitTurnId = notification.params.turnId?.trim() || undefined;
+    const rawActiveTurnId = !explicitTurnId
+      ? this.findActiveTurnIdForThread(event.backend, threadId)
+      : undefined;
+    const activeTurnId =
+      rawActiveTurnId && !rawActiveTurnId.startsWith("pending:")
+        ? rawActiveTurnId
+        : undefined;
     const rememberedCompletedTurn = this.recentlyCompletedThreadUsageTurns.get(
       [event.backend, threadId].join(":"),
     );
     const recentlyCompletedTurn =
-      rememberedCompletedTurn
+      !activeTurnId
+      && rememberedCompletedTurn
       && (!explicitTurnId || explicitTurnId === rememberedCompletedTurn.turnId)
       ? rememberedCompletedTurn
       : undefined;
-    const turnId = explicitTurnId ?? recentlyCompletedTurn?.turnId;
+    const resumedCodexTurnId =
+      !explicitTurnId && !activeTurnId && !recentlyCompletedTurn
+        ? this.resumedCodexTurnIdForThread(event.backend, threadId)
+        : undefined;
+    const turnId =
+      explicitTurnId
+      ?? activeTurnId
+      ?? recentlyCompletedTurn?.turnId
+      ?? resumedCodexTurnId;
     await work.precedingDerivation;
     let derivedUsage: DerivedLiveThreadTokenUsage | undefined;
     let contextDrop: ObservedContextWindowDrop | undefined;
@@ -2003,32 +2193,32 @@ export class ThreadUsageLedger {
     try {
       if (
         event.backend === "codex"
-        && this.subAgentMonitorService.codexNativeSubAgentParentRecords.has(threadId)
+        && (
+          this.subAgentMonitorService.codexNativeSubAgentParentRecords.has(threadId)
+          || this.subAgentMonitorService.isCodexInternalSubAgentThread?.(threadId) === true
+        )
       ) {
         return;
       }
       if (this.subAgentMonitorService.isTaskMonitorThread({ backend: event.backend, threadId })) {
         return;
       }
-      if (turnId) {
-        const reviewKey = buildReviewSubAgentKey(
-          event.backend,
+      if (
+        this.managedReviewService.findReviewSubAgentForUsage?.({
+          backend: event.backend,
           threadId,
           turnId,
-        );
-        if (
-          this.managedReviewService.activeReviewSubAgentRecords.has(reviewKey)
-          || this.managedReviewService.historicalReviewForTurn(reviewKey)
-        ) {
-          return;
-        }
+        })
+      ) {
+        return;
       }
 
       const tokenUsage = notification.params.tokenUsage;
-      const usageCeiling = event.backend === "codex" && turnId
-        ? this.liveCodexThreadUsageCeilings.get(
-            [event.backend, threadId, turnId, "live-token-usage"].join(":"),
-          )
+      const turnUsageKey = event.backend === "codex" && turnId
+        ? [event.backend, threadId, turnId, "live-token-usage"].join(":")
+        : undefined;
+      const usageCeiling = turnUsageKey
+        ? this.liveCodexThreadUsageCeilings.get(turnUsageKey)
         : undefined;
       const usageRecords = readTaskMonitorTokenUsageRecords(tokenUsage);
       const cumulativeUsage = usageRecords?.totalUsage;
@@ -2041,6 +2231,319 @@ export class ThreadUsageLedger {
         // own a thread snapshot that already includes a subsequent turn.
         // Reject before advancing pricing, request, and replay cursors.
         return;
+      }
+      if (
+        event.backend === "codex"
+        && cumulativeUsage
+      ) {
+        const cumulativeKey = [event.backend, threadId].join(":");
+        if (!this.hydratedCodexCumulativeThreads.has(cumulativeKey)) {
+          if (this.hydratedCodexCumulativeThreads.size >= 4096) {
+            this.hydratedCodexCumulativeThreads.clear();
+          }
+          this.hydratedCodexCumulativeThreads.add(cumulativeKey);
+          if (
+            !this.liveCodexThreadCumulativeUsage.has(cumulativeKey)
+            && typeof this.context.stores.usage.readThreadLatestCumulativeUsage === "function"
+          ) {
+            try {
+              const latest = await this.context.stores.usage.readThreadLatestCumulativeUsage({
+                backend: event.backend,
+                threadId,
+              });
+              if (latest) {
+                if (latest.priorHighWaterTotal !== undefined) {
+                  if (this.hydratedCodexPriorHighWaterTotals.size >= 4096) {
+                    this.hydratedCodexPriorHighWaterTotals.clear();
+                  }
+                  this.hydratedCodexPriorHighWaterTotals.set(
+                    cumulativeKey,
+                    latest.priorHighWaterTotal,
+                  );
+                }
+                this.liveCodexThreadCumulativeUsage.set(cumulativeKey, {
+                  observationSequence: 0,
+                  turnId: latest.turnId,
+                  usage: {
+                    cachedInputTokens: latest.cachedInputTokens,
+                    inputTokens: latest.inputTokens,
+                    outputTokens: latest.outputTokens,
+                    reasoningOutputTokens: latest.reasoningOutputTokens,
+                    totalTokens: latest.totalTokens,
+                    uncachedInputTokens: latest.uncachedInputTokens,
+                  },
+                });
+              }
+            } catch {
+              // Fail open if store lookup is unavailable.
+            }
+          }
+        }
+      }
+      if (
+        turnUsageKey
+        && turnId
+        && cumulativeUsage
+        && !this.liveThreadUsageBaselines.has(turnUsageKey)
+      ) {
+        let persistedMeta = this.persistedCodexTurnCumulativeHighWater.get(turnUsageKey);
+        let hydratedPersistedLine: ThreadUsageLineRecord | undefined;
+        if (
+          persistedMeta === undefined
+          && typeof this.context.stores.usage.readThreadTurnUsageLines === "function"
+        ) {
+          try {
+            const persistedRows = await this.context.stores.usage.readThreadTurnUsageLines({
+              backend: event.backend,
+              threadId,
+              turnIds: [turnId],
+            });
+            let maxCumulative = 0;
+            let completed = false;
+            for (const row of persistedRows) {
+              if (
+                row.threadId === threadId
+                && row.parentThreadId === undefined
+                && row.scope === "turn"
+                && row.turnId === turnId
+                && row.cumulativeTotalTokens !== undefined
+                && row.cumulativeTotalTokens > maxCumulative
+              ) {
+                maxCumulative = row.cumulativeTotalTokens;
+                completed = row.completedAt !== undefined;
+                hydratedPersistedLine = row;
+              }
+            }
+            persistedMeta = { completed, cumulativeTotalTokens: maxCumulative };
+            if (this.persistedCodexTurnCumulativeHighWater.size >= 4096) {
+              this.persistedCodexTurnCumulativeHighWater.clear();
+            }
+            this.persistedCodexTurnCumulativeHighWater.set(turnUsageKey, persistedMeta);
+          } catch {
+            persistedMeta = undefined;
+          }
+        }
+        const persistedCumulative = persistedMeta?.cumulativeTotalTokens;
+        const cumulativeKey = [event.backend, threadId].join(":");
+        const threadHighWater = this.liveCodexThreadCumulativeUsage.get(cumulativeKey);
+        const incomingTotalForGuard = cumulativeUsage.totalTokens ?? 0;
+        const incomingLastForGuard =
+          usageRecords?.latestUsage && !isEmptyTaskMonitorTokenUsage(usageRecords.latestUsage)
+            ? usageRecords.latestUsage.totalTokens ?? 0
+            : undefined;
+        const contiguousGapTailBelowSuccessor =
+          persistedCumulative !== undefined
+          && threadHighWater !== undefined
+          && incomingLastForGuard !== undefined
+          && incomingTotalForGuard > persistedCumulative
+          && incomingTotalForGuard < (threadHighWater.usage.totalTokens ?? 0)
+          && incomingTotalForGuard - incomingLastForGuard === persistedCumulative;
+        if (
+          threadHighWater
+          && threadHighWater.turnId !== turnId
+          && persistedCumulative !== undefined
+          && persistedCumulative > 0
+          && (
+            (
+              persistedMeta?.completed === true
+              && threadHighWater.observationSequence > 0
+              && !contiguousGapTailBelowSuccessor
+            )
+            || (
+              persistedCumulative <= (threadHighWater.usage.totalTokens ?? 0)
+              && incomingTotalForGuard <= persistedCumulative
+            )
+          )
+        ) {
+          // A post-restart stale redelivery for an already-completed or
+          // already-superseded prior turn must not overwrite the thread's
+          // newer cumulative high-water mark or over-charge turns.
+          return;
+        }
+        if (
+          hydratedPersistedLine
+          && hydratedPersistedLine.totalTokens > 0
+          && hydratedPersistedLine.cumulativeTotalTokens !== undefined
+          && hydratedPersistedLine.cumulativeInputTokens !== undefined
+        ) {
+          const persistedTurn: TaskMonitorTokenUsageBreakdown = {
+            cachedInputTokens: hydratedPersistedLine.cachedInputTokens,
+            inputTokens: hydratedPersistedLine.inputTokens,
+            outputTokens: hydratedPersistedLine.outputTokens,
+            reasoningOutputTokens: hydratedPersistedLine.reasoningOutputTokens,
+            totalTokens: hydratedPersistedLine.totalTokens,
+            uncachedInputTokens: hydratedPersistedLine.uncachedInputTokens,
+          };
+          const persistedCum: TaskMonitorTokenUsageBreakdown = {
+            cachedInputTokens: hydratedPersistedLine.cumulativeCachedInputTokens ?? 0,
+            inputTokens: hydratedPersistedLine.cumulativeInputTokens,
+            outputTokens: hydratedPersistedLine.cumulativeOutputTokens ?? 0,
+            reasoningOutputTokens: hydratedPersistedLine.cumulativeReasoningOutputTokens ?? 0,
+            totalTokens: hydratedPersistedLine.cumulativeTotalTokens,
+            uncachedInputTokens: hydratedPersistedLine.cumulativeUncachedInputTokens
+              ?? Math.max(
+                0,
+                hydratedPersistedLine.cumulativeInputTokens
+                  - (hydratedPersistedLine.cumulativeCachedInputTokens ?? 0),
+              ),
+          };
+          const persistedBaseline = canSubtractTaskMonitorTokenUsage(persistedCum, persistedTurn)
+            ? subtractTaskMonitorTokenUsage(persistedCum, persistedTurn)
+            : undefined;
+          const existingCumulative = this.liveCodexThreadCumulativeUsage.get(cumulativeKey);
+          if (
+            !existingCumulative
+            || canSubtractTaskMonitorTokenUsage(persistedCum, existingCumulative.usage)
+            || (
+              !persistedBaseline
+              && (cumulativeUsage.totalTokens ?? 0) > hydratedPersistedLine.cumulativeTotalTokens
+            )
+          ) {
+            this.liveCodexThreadCumulativeUsage.set(cumulativeKey, {
+              observationSequence: 0,
+              turnId,
+              usage: persistedCum,
+            });
+          }
+          this.liveThreadUsageAggregates.set(turnUsageKey, { usage: persistedTurn });
+          if (persistedBaseline) {
+            this.liveThreadUsageBaselines.set(turnUsageKey, persistedBaseline);
+          } else {
+            const persistedCarried = subtractTaskMonitorTokenUsage(persistedTurn, persistedCum);
+            if (persistedCarried) {
+              this.liveThreadUsageCarriedUsage.set(turnUsageKey, persistedCarried);
+            }
+            if (persistedCarried && (persistedCarried.totalTokens ?? 0) > 0) {
+              const ranges = this.liveThreadUsagePreResetRanges.get(turnUsageKey) ?? [];
+              ranges.push({
+                baselineTotal: 0,
+                ceilingTotal: persistedCarried.totalTokens ?? 0,
+              });
+              if (
+                existingCumulative
+                && (existingCumulative.usage.totalTokens ?? 0) >= (persistedCum.totalTokens ?? 0)
+              ) {
+                const preResetBase = existingCumulative.usage.totalTokens ?? 0;
+                ranges.push({
+                  baselineTotal: preResetBase,
+                  ceilingTotal: preResetBase + (persistedCarried.totalTokens ?? 0),
+                });
+                this.liveCodexThreadCumulativeUsage.set(cumulativeKey, {
+                  observationSequence: 0,
+                  turnId,
+                  usage: persistedCum,
+                });
+              }
+              const hydratedPriorHighWater =
+                this.hydratedCodexPriorHighWaterTotals.get(cumulativeKey);
+              if (
+                hydratedPriorHighWater !== undefined
+                && hydratedPriorHighWater >= (persistedCum.totalTokens ?? 0)
+              ) {
+                ranges.push({
+                  baselineTotal: hydratedPriorHighWater,
+                  ceilingTotal: hydratedPriorHighWater + (persistedCarried.totalTokens ?? 0),
+                });
+              }
+              this.liveThreadUsagePreResetRanges.set(turnUsageKey, ranges);
+            }
+            this.liveThreadUsageBaselines.set(turnUsageKey, {
+              cachedInputTokens: 0,
+              inputTokens: 0,
+              outputTokens: 0,
+              reasoningOutputTokens: 0,
+              totalTokens: 0,
+              uncachedInputTokens: 0,
+            });
+          }
+        }
+        if (
+          persistedMeta?.completed === true
+          && persistedCumulative !== undefined
+          && (cumulativeUsage.totalTokens ?? 0) > persistedCumulative
+        ) {
+          // This turn advanced past its shutdown-completed watermark, so it is
+          // actively running in the resumed session.
+          persistedMeta = {
+            completed: false,
+            cumulativeTotalTokens: persistedMeta.cumulativeTotalTokens,
+          };
+          this.persistedCodexTurnCumulativeHighWater.set(turnUsageKey, persistedMeta);
+        }
+        const hydratedBaselineTotal =
+          this.liveThreadUsageBaselines.get(turnUsageKey)?.totalTokens ?? 0;
+        if (
+          !this.liveThreadUsageCompactionResetPending.has(turnUsageKey)
+          && persistedCumulative !== undefined
+          && persistedCumulative > 0
+          && (
+            (
+              (cumulativeUsage.totalTokens ?? 0) >= hydratedBaselineTotal
+              && (cumulativeUsage.totalTokens ?? 0) < persistedCumulative
+            )
+            || (
+              persistedMeta?.completed === true
+              && (cumulativeUsage.totalTokens ?? 0) === persistedCumulative
+            )
+          )
+        ) {
+          // A post-restart stale redelivery of an earlier snapshot within this
+          // turn's pre-reset range (or an exact duplicate of an already-
+          // completed persisted turn) must not regress or overwrite live state.
+          return;
+        }
+      }
+      if (
+        turnUsageKey
+        && cumulativeUsage
+        && usageRecords?.latestUsage
+        && !isEmptyTaskMonitorTokenUsage(usageRecords.latestUsage)
+      ) {
+        const preResetRanges = this.liveThreadUsagePreResetRanges.get(turnUsageKey);
+        if (preResetRanges && preResetRanges.length > 0) {
+          const priorCum = this.liveCodexThreadCumulativeUsage.get(
+            [event.backend, threadId].join(":"),
+          )?.usage;
+          const incomingTotal = cumulativeUsage.totalTokens ?? 0;
+          const incomingBase = incomingTotal - (usageRecords.latestUsage.totalTokens ?? 0);
+          const incomingBaseBreakdown = canSubtractTaskMonitorTokenUsage(
+            cumulativeUsage,
+            usageRecords.latestUsage,
+          )
+            ? subtractTaskMonitorTokenUsage(cumulativeUsage, usageRecords.latestUsage)
+            : undefined;
+          const isCompactionResetToZero =
+            incomingBase === 0
+            && this.liveThreadUsageCompactionResetPending.has(turnUsageKey);
+          const contiguousPostResetAdvance =
+            priorCum !== undefined
+            && incomingBaseBreakdown !== undefined
+            && (incomingBaseBreakdown.inputTokens ?? 0) === (priorCum.inputTokens ?? 0)
+            && (incomingBaseBreakdown.cachedInputTokens ?? 0) === (priorCum.cachedInputTokens ?? 0)
+            && (incomingBaseBreakdown.outputTokens ?? 0) === (priorCum.outputTokens ?? 0)
+            && (incomingBaseBreakdown.reasoningOutputTokens ?? 0)
+              === (priorCum.reasoningOutputTokens ?? 0)
+            && (incomingBaseBreakdown.totalTokens ?? 0) === (priorCum.totalTokens ?? 0);
+          const nonMonotonicOverPostResetCum =
+            this.liveThreadUsageCarriedUsage.has(turnUsageKey)
+            && priorCum !== undefined
+            && incomingTotal > (priorCum.totalTokens ?? 0)
+            && !canSubtractTaskMonitorTokenUsage(cumulativeUsage, priorCum);
+          if (
+            !isCompactionResetToZero
+            && !contiguousPostResetAdvance
+            && (
+              nonMonotonicOverPostResetCum
+              || preResetRanges.some(
+                (range) =>
+                  incomingBase >= range.baselineTotal
+                  && incomingTotal <= range.ceilingTotal,
+              )
+            )
+          ) {
+            return;
+          }
+        }
       }
       derivedUsage = this.deriveLiveThreadTokenUsage({
         appendLatestUsage: Boolean(recentlyCompletedTurn),
@@ -2243,6 +2746,22 @@ export class ThreadUsageLedger {
     return pricingAt;
   }
 
+  discardPendingLiveUsageForThreadTurn(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    turnId?: string;
+  }): void {
+    for (const [usageLineId, pending] of this.pendingLiveThreadUsageLines) {
+      if (
+        pending.backend === params.backend
+        && pending.line.threadId === params.threadId
+        && (params.turnId === undefined || pending.line.turnId === params.turnId)
+      ) {
+        this.pendingLiveThreadUsageLines.delete(usageLineId);
+      }
+    }
+  }
+
   private bufferLiveThreadUsageLine(
     pending: PendingLiveThreadUsageLine,
   ): void {
@@ -2279,7 +2798,12 @@ export class ThreadUsageLedger {
    * its later writes.
    */
   flushLiveThreadUsageLines(
-    options: { deferPricingFor?: { backend: AppServerBackendKind; threadId: string }; durabilityOnly?: boolean } = {},
+    options: {
+      deferPricingFor?: { backend: AppServerBackendKind; threadId: string };
+      durabilityOnly?: boolean;
+      filterThread?: { backend: AppServerBackendKind; threadId: string };
+      force?: boolean;
+    } = {},
   ): Promise<DeferredThreadPricing | undefined> {
     const flushed = this.liveThreadUsageFlushChain.then(() =>
       this.writePendingLiveThreadUsageLines(options),
@@ -2314,7 +2838,11 @@ export class ThreadUsageLedger {
   }
 
   private async writePendingLiveThreadUsageLines(
-    options: { deferPricingFor?: { backend: AppServerBackendKind; threadId: string } } = {},
+    options: {
+      deferPricingFor?: { backend: AppServerBackendKind; threadId: string };
+      filterThread?: { backend: AppServerBackendKind; threadId: string };
+      force?: boolean;
+    } = {},
   ): Promise<LiveThreadUsageBatch | undefined> {
     if (this.pendingLiveThreadUsageTimer) {
       clearTimeout(this.pendingLiveThreadUsageTimer);
@@ -2327,8 +2855,40 @@ export class ThreadUsageLedger {
       return undefined;
     }
 
-    const pending = [...this.pendingLiveThreadUsageLines.values()];
-    this.pendingLiveThreadUsageLines.clear();
+    const deferEarlyReviewCandidates =
+      !options.force && this.managedReviewService.hasPendingReviewStart?.() === true;
+    const pending: PendingLiveThreadUsageLine[] = [];
+    for (const [usageLineId, entry] of this.pendingLiveThreadUsageLines) {
+      if (
+        options.filterThread
+        && (
+          entry.backend !== options.filterThread.backend
+          || (
+            entry.line.threadId !== options.filterThread.threadId
+            && entry.line.parentThreadId !== options.filterThread.threadId
+          )
+        )
+      ) {
+        continue;
+      }
+      if (
+        deferEarlyReviewCandidates
+        && this.subAgentMonitorService.hasBufferedEarlyReviewUsage?.(
+          entry.backend,
+          entry.line.threadId,
+        ) === true
+      ) {
+        continue;
+      }
+      pending.push(entry);
+      this.pendingLiveThreadUsageLines.delete(usageLineId);
+    }
+    if (this.pendingLiveThreadUsageLines.size > 0) {
+      this.scheduleLiveThreadUsageFlush();
+    }
+    if (pending.length === 0) {
+      return undefined;
+    }
     try {
       const acpCompletions = pending.flatMap(({ acpCompletion }) => acpCompletion ? [acpCompletion] : []);
       const limitObservationEntries = pending.flatMap((entry) =>
@@ -2527,22 +3087,31 @@ export class ThreadUsageLedger {
     );
   }
 
-  private async suggestMonitorJob(invocation: ThreadToolInvocationRecord): Promise<void> {
+  private async suggestMonitorJob(
+    invocation: ThreadToolInvocationRecord,
+    kind: MonitorJobSuggestionKind = "sustained-poll",
+  ): Promise<void> {
     const { backend, threadId, turnId } = invocation;
     if (isAcpBackendId(backend) && turnId) {
-      this.pendingAcpMonitorJobSuggestions.set(taskMonitorThreadKey(backend, threadId), turnId);
+      this.pendingAcpMonitorJobSuggestions.set(
+        taskMonitorThreadKey(backend, threadId),
+        { turnId, kind },
+      );
       return;
     }
     // Only Codex uses native active-turn steering. ACP reminders ride an
     // existing MCP response, because ACP steering may queue a new turn.
     if (backend !== "codex" || !turnId) return;
     if (!await this.claimEligibleMonitorJobSuggestion({ backend, threadId, turnId })) return;
+    const text = kind === "tight-poll"
+      ? TIGHT_POLLING_SUGGESTION
+      : MONITOR_JOB_SUGGESTION;
     await this.host().steerTurn({
       backend,
       threadId,
       expectedTurnId: turnId,
       requestId: `monitor-job-suggestion:${backend}:${threadId}:${turnId}`,
-      input: [{ type: "text", text: MONITOR_JOB_SUGGESTION }],
+      input: [{ type: "text", text }],
     }, { kind: "pwragent", systemReason: "monitor-job-suggestion" });
   }
 
@@ -2551,10 +3120,13 @@ export class ThreadUsageLedger {
   ): Promise<string | undefined> {
     const { backend, threadId, turnId } = context;
     const key = taskMonitorThreadKey(backend, threadId);
-    if (!isAcpBackendId(backend) || this.pendingAcpMonitorJobSuggestions.get(key) !== turnId) return;
+    const pending = this.pendingAcpMonitorJobSuggestions.get(key);
+    if (!isAcpBackendId(backend) || pending?.turnId !== turnId) return;
     if (!await this.claimEligibleMonitorJobSuggestion(context)) return;
     this.pendingAcpMonitorJobSuggestions.delete(key);
-    return MONITOR_JOB_SUGGESTION;
+    return pending.kind === "tight-poll"
+      ? TIGHT_POLLING_SUGGESTION
+      : MONITOR_JOB_SUGGESTION;
   }
 
   private async claimEligibleMonitorJobSuggestion(
@@ -2707,31 +3279,128 @@ export class ThreadUsageLedger {
     }
   }
 
+  /**
+   * Observe a Code Mode cell directly from the Token Miser reducer boundary so
+   * nested `write_stdin` / `wait` scripts are detected even when Codex omits
+   * script arguments on `item/completed` `functionCallOutput` notifications.
+   * Deduplication by `call_id` prevents double-counting when both paths fire.
+   */
+  observeCodexCodeModeOutput(payload: TokenMiserCodeModeOutputPayload): void {
+    if (!payload.thread_id || !payload.turn_id || !payload.call_id) return;
+    const outputText = payload.content_items.map((item) => item.text).join("\n");
+    const unwrapped = normalizeCodeModePollingCommand(payload.script, outputText);
+    const hasRunningEmptyOutput =
+      isEmptyPollingOutput(outputText)
+      && (/\bProcess running with session ID\s+\S+/i.test(outputText)
+        || /\bScript running with cell ID\s+\S+/i.test(outputText));
+    if (!unwrapped && !hasRunningEmptyOutput) return;
+    const syntheticEvent = {
+      backend: "codex" as const,
+      notification: {
+        method: "item/completed" as const,
+        params: {
+          threadId: payload.thread_id,
+          turnId: payload.turn_id,
+          item: {
+            id: payload.call_id,
+            type: "functionCall",
+            name: "exec",
+            status: "completed",
+            ...(payload.script ? { arguments: { input: payload.script } } : {}),
+            functionCallOutput: outputText,
+          },
+        },
+      },
+    } as AgentEvent;
+    void this.recordToolInvocationAccounting(syntheticEvent).catch(() => undefined);
+  }
+
   async recordToolInvocationAccounting(event: AgentEvent): Promise<void> {
     this.rememberMonitorJobHeuristicMessage(event);
-    if (event.notification.method === "item/completed"
-      && (event.backend === "codex" || isAcpBackendId(event.backend))) {
+    const now = Date.now();
+    if (event.notification.method === "item/commandExecution/outputDelta") {
+      const deltaParams = event.notification.params as {
+        delta?: string;
+        itemId?: string;
+        threadId?: string;
+      };
+      if (deltaParams.threadId && deltaParams.itemId && deltaParams.delta && deltaParams.delta.length > 0) {
+        const deltaKey = `${event.backend}:${deltaParams.threadId}:${deltaParams.itemId}`;
+        this.terminalOutputDeltaSeen.add(deltaKey);
+        if (this.terminalOutputDeltaSeen.size > 256) {
+          this.terminalOutputDeltaSeen.delete(this.terminalOutputDeltaSeen.values().next().value!);
+        }
+      }
+    }
+    let hadOutputDeltaSinceLastPoll: boolean | undefined;
+    if (event.notification.method === "item/commandExecution/terminalInteraction") {
+      const interactionParams = event.notification.params as {
+        itemId?: string;
+        stdin?: string;
+        threadId?: string;
+      };
+      if (
+        interactionParams.threadId
+        && interactionParams.itemId
+        && (!interactionParams.stdin || interactionParams.stdin.length === 0)
+      ) {
+        const deltaKey = `${event.backend}:${interactionParams.threadId}:${interactionParams.itemId}`;
+        hadOutputDeltaSinceLastPoll = this.terminalOutputDeltaSeen.delete(deltaKey);
+      }
+    }
+    const pollingMetadata = pollingMetadataFromNotification({
+      notification: event.notification,
+      hadOutputDeltaSinceLastPoll,
+    });
+    let observedForAccounting: ThreadToolInvocationRecord | undefined;
+    if (
+      (event.notification.method === "item/completed"
+        || event.notification.method === "item/commandExecution/terminalInteraction")
+      && (event.backend === "codex" || isAcpBackendId(event.backend))
+    ) {
+      if (event.notification.method === "item/completed") {
+        const completedParams = readRecord(event.notification.params);
+        const completedThreadId = readNonEmptyString(completedParams?.threadId);
+        const completedItem = readRecord(completedParams?.item);
+        const completedItemId = readNonEmptyString(completedItem?.id);
+        if (completedThreadId && completedItemId) {
+          this.terminalOutputDeltaSeen.delete(
+            `${event.backend}:${completedThreadId}:${completedItemId}`,
+          );
+        }
+      }
       const observed = toolInvocationFromNotification({
         backend: event.backend,
         notification: event.notification,
         includeSmallTools: true,
+        now,
       });
+      observedForAccounting = observed;
       if (observed) {
-        if (this.monitorJobSuggestionDetector.observe(observed)) {
+        const suggestionKind = this.monitorJobSuggestionDetector.observeWithReason({
+          ...observed,
+          ...pollingMetadata,
+        });
+        if (suggestionKind) {
           this.monitorJobHeuristicDetector.clear(observed.backend, observed.threadId);
-          void this.suggestMonitorJob(observed).catch((error) => {
+          void this.suggestMonitorJob(observed, suggestionKind).catch((error) => {
             backendRegistryLog.warn("monitor job suggestion was not delivered", {
               threadId: observed.threadId,
               turnId: observed.turnId,
               error: error instanceof Error ? error.message : String(error),
             });
           });
-        } else if (event.backend === "codex" && this.monitorJobHeuristicEnabled()) {
+        } else if (
+          event.backend === "codex"
+          && event.notification.method === "item/completed"
+          && this.monitorJobHeuristicEnabled()
+        ) {
           const evidence = this.monitorJobHeuristicDetector.observeInvocation({
             invocation: observed,
             inputPreview: toolInvocationReviewInputFromNotification(
               event.notification,
             ),
+            ...(pollingMetadata ?? {}),
           });
           if (evidence) {
             void this.reviewMonitorJobHeuristic(evidence, observed).catch((error) => {
@@ -2756,8 +3425,14 @@ export class ThreadUsageLedger {
       const turnId = readNonEmptyString(params?.turnId);
       if (threadId && turnId) {
         const key = taskMonitorThreadKey(event.backend, threadId);
-        if (this.pendingAcpMonitorJobSuggestions.get(key) === turnId) {
+        if (this.pendingAcpMonitorJobSuggestions.get(key)?.turnId === turnId) {
           this.pendingAcpMonitorJobSuggestions.delete(key);
+        }
+        const deltaPrefix = `${event.backend}:${threadId}:`;
+        for (const deltaKey of this.terminalOutputDeltaSeen) {
+          if (deltaKey.startsWith(deltaPrefix)) {
+            this.terminalOutputDeltaSeen.delete(deltaKey);
+          }
         }
         this.monitorJobSuggestionDetector.clear(event.backend, threadId);
         this.monitorJobHeuristicDetector.clear(event.backend, threadId);
@@ -2772,7 +3447,6 @@ export class ThreadUsageLedger {
     if (typeof this.context.stores.toolAccounting.upsertThreadToolInvocation !== "function") {
       return;
     }
-    const now = Date.now();
     const toolOutputAlertPolicy = this.host().toolOutputAlertPolicy;
     const largeOutputThresholdChars = toolOutputWarningChars(
       toolOutputAlertPolicy.repeatedLargeOutputMinimumPercent,
@@ -2783,14 +3457,32 @@ export class ThreadUsageLedger {
       notification: event.notification,
       now,
     });
+    const observedItemType = event.notification.method === "item/completed"
+      ? readNotificationItemType(event.notification)
+      : undefined;
     const invocation =
       readBloatDetection?.invocation
-      ?? toolInvocationFromNotification({
-        backend: event.backend,
-        largeOutputThresholdChars,
-        notification: event.notification,
-        now,
-      });
+      ?? (observedForAccounting
+        ? (
+            (
+              observedItemType === "commandExecution"
+              || (event.notification.method === "item/commandExecution/terminalInteraction"
+                && observedForAccounting.category === "polling")
+              || observedForAccounting.toolName === "wait"
+              || (observedForAccounting.toolName === "write_stdin"
+                && event.notification.method !== "item/commandExecution/terminalInteraction")
+              || observedForAccounting.category === "polling"
+              || observedForAccounting.outputChars >= largeOutputThresholdChars
+            )
+              ? observedForAccounting
+              : undefined
+          )
+        : toolInvocationFromNotification({
+            backend: event.backend,
+            largeOutputThresholdChars,
+            notification: event.notification,
+            now,
+          }));
     if (!invocation) {
       return;
     }
@@ -2864,8 +3556,16 @@ export class ThreadUsageLedger {
     // Snapshot prior incident state before largeOutputIncident mutates
     // liveToolOutputIncidents so an un-notified 20k-39k large-output match
     // cannot pre-mark the invocation as already seen for read-bloat alerts.
-    const previousReadBloatIncident = readBloatDetection && readBloatAlertEnabled
+    const rawPreviousReadBloatIncident = readBloatDetection && readBloatAlertEnabled
       ? this.liveToolOutputIncidents.get(readBloatDetection.alert.alertId)
+      : undefined;
+    const previousReadBloatIncident = rawPreviousReadBloatIncident
+      ? {
+          ...rawPreviousReadBloatIncident,
+          ...(rawPreviousReadBloatIncident.trackedCases
+            ? { trackedCases: new Map(rawPreviousReadBloatIncident.trackedCases) }
+            : {}),
+        }
       : undefined;
     const rawLargeOutputDetection = detectLargeToolOutput({
       current: invocationWithStreamedOutput,
@@ -2901,34 +3601,55 @@ export class ThreadUsageLedger {
         invocationWithStreamedOutput.toolName === "wait"
         || invocationWithStreamedOutput.toolName === "write_stdin"
         || invocationWithStreamedOutput.toolName === "exec"
+        || invocationWithStreamedOutput.toolName === "sleep"
       );
+    const pollingRecord: PollingToolInvocationRecord = {
+      ...invocationWithStreamedOutput,
+      ...pollingMetadata,
+    };
     const volatileRecent = isVolatileDeferredCheck
       ? this.readVolatileDeferredChecks(invocationWithStreamedOutput, now)
       : [];
+    const existingVolatile = volatileRecent.find(
+      (record) => record.invocationId === pollingRecord.invocationId,
+    );
+    const mergedPollingRecord: PollingToolInvocationRecord = existingVolatile
+      ? {
+          ...pollingRecord,
+          emptyPollOutput:
+            pollingRecord.emptyPollOutput ?? existingVolatile.emptyPollOutput,
+          yieldTimeMs:
+            pollingRecord.yieldTimeMs ?? existingVolatile.yieldTimeMs,
+        }
+      : pollingRecord;
+    const shouldReadPersistedRecent =
+      !isVolatileDeferredCheck || volatileRecent.length < 5;
     const rawPollingDetection =
       toolOutputAlertPolicy.repeatedQueuedChecksEnabled
       && typeof this.context.stores.toolAccounting.readRecentThreadToolInvocations === "function"
       ? detectNoisyPolling({
-          current: invocationWithStreamedOutput,
+          current: mergedPollingRecord,
           now,
           recent: [
             ...volatileRecent,
-            ...this.context.stores.toolAccounting.readRecentThreadToolInvocations({
-              backend: invocationWithStreamedOutput.backend,
-              limit:
-                invocationWithStreamedOutput.toolName === "commandExecution"
-                  ? 50
-                  : 12,
-              ...(invocationWithStreamedOutput.toolName === "wait"
-                ? {}
-                : {
-                    processId: invocationWithStreamedOutput.processId,
-                    sessionId: invocationWithStreamedOutput.sessionId,
-                  }),
-              since: toolAccountingLookbackSince(now),
-              threadId: invocationWithStreamedOutput.threadId,
-              toolName: invocationWithStreamedOutput.toolName,
-            }),
+            ...(shouldReadPersistedRecent
+              ? this.context.stores.toolAccounting.readRecentThreadToolInvocations({
+                  backend: invocationWithStreamedOutput.backend,
+                  limit:
+                    invocationWithStreamedOutput.toolName === "commandExecution"
+                      ? 50
+                      : 12,
+                  ...(invocationWithStreamedOutput.toolName === "wait"
+                    ? {}
+                    : {
+                        processId: invocationWithStreamedOutput.processId,
+                        sessionId: invocationWithStreamedOutput.sessionId,
+                      }),
+                  since: toolAccountingLookbackSince(now),
+                  threadId: invocationWithStreamedOutput.threadId,
+                  toolName: invocationWithStreamedOutput.toolName,
+                })
+              : []),
           ],
         })
       : undefined;
@@ -2955,7 +3676,7 @@ export class ThreadUsageLedger {
         }
       : undefined;
     if (isVolatileDeferredCheck) {
-      this.rememberVolatileDeferredCheck(invocationWithStreamedOutput, now);
+      this.rememberVolatileDeferredCheck(mergedPollingRecord, now);
     }
     const largeOutputNotifying = Boolean(
       largeOutputDetection && largeOutputIncident?.shouldNotify,
@@ -3049,7 +3770,7 @@ export class ThreadUsageLedger {
           pollingDetection.alert.invocationCount,
         );
       }
-      if (pollingDetection && pollingIncident?.shouldNotify) {
+      if (pollingDetection && shouldPersistPollingAlert && pollingIncident?.shouldNotify) {
         await this.emitThreadToolAccountingUpdated({
           backend: invocationWithStreamedOutput.backend,
           threadId: invocationWithStreamedOutput.threadId,
@@ -3270,12 +3991,13 @@ export class ThreadUsageLedger {
   private readVolatileDeferredChecks(
     invocation: ThreadToolInvocationRecord,
     now: number,
-  ): ThreadToolInvocationRecord[] {
+  ): PollingToolInvocationRecord[] {
     const key = [invocation.backend, invocation.threadId].join(":");
     const recent = (
       this.volatileDeferredCheckInvocations.get(key) ?? []
     ).filter((record) => record.observedAt >= toolAccountingLookbackSince(now));
     if (recent.length > 0) {
+      this.volatileDeferredCheckInvocations.delete(key);
       this.volatileDeferredCheckInvocations.set(key, recent);
     } else {
       this.volatileDeferredCheckInvocations.delete(key);
@@ -3284,12 +4006,32 @@ export class ThreadUsageLedger {
   }
 
   private rememberVolatileDeferredCheck(
-    invocation: ThreadToolInvocationRecord,
+    invocation: PollingToolInvocationRecord,
     now: number,
   ): void {
     const key = [invocation.backend, invocation.threadId].join(":");
     const recent = this.readVolatileDeferredChecks(invocation, now);
-    this.volatileDeferredCheckInvocations.set(key, [...recent, invocation]);
+    const existing = recent.find(
+      (record) => record.invocationId === invocation.invocationId,
+    );
+    const merged: PollingToolInvocationRecord = existing
+      ? {
+          ...invocation,
+          emptyPollOutput: invocation.emptyPollOutput ?? existing.emptyPollOutput,
+          yieldTimeMs: invocation.yieldTimeMs ?? existing.yieldTimeMs,
+        }
+      : invocation;
+    const filtered = recent.filter(
+      (record) => record.invocationId !== invocation.invocationId,
+    );
+    const next = [...filtered, merged].slice(-64);
+    this.volatileDeferredCheckInvocations.delete(key);
+    this.volatileDeferredCheckInvocations.set(key, next);
+    if (this.volatileDeferredCheckInvocations.size > 128) {
+      this.volatileDeferredCheckInvocations.delete(
+        this.volatileDeferredCheckInvocations.keys().next().value!,
+      );
+    }
   }
 
   private scheduleStreamedToolInvocationFlush(): void {
@@ -4226,6 +4968,41 @@ export class ThreadUsageLedger {
     return undefined;
   }
 
+  private resumedCodexTurnIdForThread(
+    backend: AppServerBackendKind,
+    threadId: string,
+  ): string | undefined {
+    if (backend !== "codex") {
+      return undefined;
+    }
+    const threadKey = [backend, threadId].join(":");
+    if (this.recentlyCompletedThreadUsageTurns.has(threadKey)) {
+      return undefined;
+    }
+    const entry = this.liveCodexThreadCumulativeUsage.get(threadKey);
+    const candidate = entry?.turnId;
+    if (
+      !entry
+      || entry.observationSequence <= 0
+      || !candidate
+      || candidate.startsWith("pending:")
+      || this.liveCodexThreadUsageCeilings.has(
+        [backend, threadId, candidate, "live-token-usage"].join(":"),
+      )
+      || this.persistedCodexTurnCumulativeHighWater.get(
+        [backend, threadId, candidate, "live-token-usage"].join(":"),
+      )?.completed === true
+      || this.managedReviewService.findReviewSubAgentForUsage?.({
+        backend,
+        threadId,
+        turnId: candidate,
+      }) !== undefined
+    ) {
+      return undefined;
+    }
+    return candidate;
+  }
+
   private async stopTokenMiserReplayTrackingAtCompaction(
     event: AgentEvent,
     observedAt: number,
@@ -4303,6 +5080,27 @@ export class ThreadUsageLedger {
   async handleThreadCompactionReplayBoundary(
     event: AgentEvent,
   ): Promise<void> {
+    const boundary = readThreadCompactionBoundary(event);
+    if (boundary) {
+      let hasPendingThreadUsage = false;
+      for (const pending of this.pendingLiveThreadUsageLines.values()) {
+        if (
+          pending.backend === event.backend
+          && pending.line.threadId === boundary.threadId
+        ) {
+          hasPendingThreadUsage = true;
+          break;
+        }
+      }
+      if (hasPendingThreadUsage) {
+        await this.flushLiveThreadUsageLines({
+          filterThread: {
+            backend: event.backend,
+            threadId: boundary.threadId,
+          },
+        });
+      }
+    }
     const observedAt = await this.recordThreadCompaction(event);
     if (observedAt !== undefined) {
       await this.stopTokenMiserReplayTrackingAtCompaction(event, observedAt);
@@ -4783,12 +5581,6 @@ export class ThreadUsageLedger {
     metadata: readonly TokenMiserObjectMetadata[],
     options: TokenMiserLedgerWriteOptions,
   ): Promise<Array<{ backend: AppServerBackendKind; threadId: string }>> {
-    // Finalized helper usage joins the same one-second bulk-write window as
-    // parent usage. Drain that window before terminal reconciliation so the
-    // stable helper line is found instead of inserted a second time.
-    // A historical read can arrive mid-turn. Leave that window alone and
-    // let the live owner settle its own gates at the terminal boundary.
-    if (!options.historical) await this.flushLiveThreadUsageLines();
     const byThread = new Map<string, { backend: AppServerBackendKind; threadId: string; entries: TokenMiserObjectMetadata[] }>();
     for (const entry of metadata) {
       if (entry.captureBackend) continue;
@@ -4800,6 +5592,15 @@ export class ThreadUsageLedger {
       group.entries.push(entry);
       byThread.set(key, group);
     }
+    if (byThread.size === 0) {
+      return [];
+    }
+    // Finalized helper usage joins the same one-second bulk-write window as
+    // parent usage. Drain that window before terminal reconciliation so the
+    // stable helper line is found instead of inserted a second time.
+    // A historical read can arrive mid-turn. Leave that window alone and
+    // let the live owner settle its own gates at the terminal boundary.
+    if (!options.historical) await this.flushLiveThreadUsageLines();
 
     const pricingChanged: Array<{ backend: AppServerBackendKind; threadId: string }> = [];
     for (const { backend, threadId, entries } of byThread.values()) {
@@ -4955,6 +5756,21 @@ export class ThreadUsageLedger {
   }
 
   trackRecentThreadUsageTurn(event: AgentEvent): void {
+    const compactionBoundary = readThreadCompactionBoundary(event);
+    if (compactionBoundary) {
+      // Arm the compaction reset flag synchronously before any async usage
+      // flush or observer yield so an immediately following post-compaction
+      // `thread/tokenUsage/updated` event cannot race ahead of it.
+      const activeTurnId =
+        compactionBoundary.turnId
+        ?? this.findActiveTurnIdForThread(event.backend, compactionBoundary.threadId)
+        ?? this.resumedCodexTurnIdForThread(event.backend, compactionBoundary.threadId);
+      if (activeTurnId && !activeTurnId.startsWith("pending:")) {
+        this.liveThreadUsageCompactionResetPending.add(
+          [event.backend, compactionBoundary.threadId, activeTurnId, "live-token-usage"].join(":"),
+        );
+      }
+    }
     if (event.notification.method === "turn/started") {
       const threadId = event.notification.params.threadId;
       const turnId = readOptionalString(event.notification.params, ["turnId"])
@@ -4988,6 +5804,9 @@ export class ThreadUsageLedger {
           "live-token-usage",
         ].join(":");
         this.liveThreadUsageAggregates.delete(completedTurnUsageKey);
+        this.liveThreadUsageCarriedUsage.delete(completedTurnUsageKey);
+        this.liveThreadUsageCompactionResetPending.delete(completedTurnUsageKey);
+        this.liveThreadUsagePreResetRanges.delete(completedTurnUsageKey);
         this.liveThreadRequestUsage.delete(completedTurnUsageKey);
       }
       this.recentlyCompletedThreadUsageTurns.delete(key);
@@ -5004,6 +5823,9 @@ export class ThreadUsageLedger {
     if (!turnId) {
       return;
     }
+    this.liveThreadUsageCompactionResetPending.delete(
+      [event.backend, event.notification.params.threadId, turnId, "live-token-usage"].join(":"),
+    );
     const turn = readRecord(event.notification.params.turn);
     const completedAt = completedAtFromTerminalNotification(event.notification);
     const startedAt = normalizeNotificationTimestamp(

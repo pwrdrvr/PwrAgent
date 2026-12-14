@@ -950,13 +950,15 @@ describe("Sidebar DOM repaint stability (Tier B)", () => {
     });
     await waitFor(() => expect(harness.heldPages.length).toBeGreaterThan(0));
 
-    // User collapses the tray -> tray + Sub-agents disclosure hide optimistically.
+    // User collapses the tray -> the child row hides optimistically. The
+    // parent's Sub-agents line has its own disclosure and stays.
     const liveParent = view.nav.threads.find((row) => row.id === "p1")!;
+    const childKey = threadSummaryIdentityKey(child);
     let collapsePromise!: Promise<void>;
     act(() => {
       collapsePromise = view.nav.setSubthreadsCollapsed(liveParent, true);
     });
-    await waitFor(() => expect(screen.queryByText("Sub-agents")).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Child" })).toBeNull());
 
     // Stale pre-collapse page lands while IPC is in flight!
     harness.unholdPages();
@@ -973,10 +975,13 @@ describe("Sidebar DOM repaint stability (Tier B)", () => {
 
     const trayRuns = expectMonotonicTransitions(
       view.frames,
-      (frame) => Boolean(frame.subagentGroups[parentKey]),
-      "Sub-agents disclosure visibility after collapse",
+      (frame) => frame.childTrays[parentKey]?.includes(childKey) === true,
+      "Child row visibility after collapse",
     );
     expect(trayRuns).toEqual([true, false]);
+    for (const frame of view.frames) {
+      expect(frame.subagentGroups[parentKey]?.count).toBe(1);
+    }
     expect(navigationWiggleTripwire.snapshot().total).toBe(0);
     view.unmount();
   });
@@ -1299,17 +1304,20 @@ describe("Sidebar DOM repaint stability (Tier B)", () => {
     const liveParent = view.nav.threads.find((row) => row.id === "p1")!;
 
     // User clicks collapse (true), then immediately clicks expand (false) before IPC #1 resolves.
+    // The fold hides the child row only; the parent's Sub-agents line stays.
+    const childKey = threadSummaryIdentityKey(child);
     let collapse1!: Promise<void>;
     let collapse2!: Promise<void>;
     act(() => {
       collapse1 = view.nav.setSubthreadsCollapsed(liveParent, true);
     });
-    await waitFor(() => expect(screen.queryByText("Sub-agents")).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Rapid child" })).toBeNull());
+    expect(screen.queryByText("Sub-agents")).not.toBeNull();
 
     act(() => {
       collapse2 = view.nav.setSubthreadsCollapsed(liveParent, false);
     });
-    await screen.findByText("Sub-agents");
+    await screen.findByRole("button", { name: "Rapid child" });
 
     // Reset frame window after the deliberate double-click completes; from here
     // onward, intent is expanded (true) and must NEVER bounce back to collapsed!
@@ -1338,8 +1346,9 @@ describe("Sidebar DOM repaint stability (Tier B)", () => {
       await view.nav.refresh();
     });
 
-    // Every single committed DOM frame after the second click must keep Sub-agents visible!
+    // Every single committed DOM frame after the second click must keep the tray open!
     for (const frame of view.frames) {
+      expect(frame.childTrays[parentKey]?.includes(childKey)).toBe(true);
       expect(Boolean(frame.subagentGroups[parentKey])).toBe(true);
     }
     expect(navigationWiggleTripwire.snapshot().total).toBe(0);

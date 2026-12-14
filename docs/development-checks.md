@@ -33,9 +33,7 @@ Read this before source edits, dependency installation, test execution, lint/too
   propose it, say it bills per second while running and wait for approval.
   If approval or capacity is missing, keep using local checks and CI.
   Follow the [Boat verification skill](../.agents/skills/boat-verification/SKILL.md)
-  for setup, checks and cleanup. The
-  [old Sandboxer procedure](../.agents/skills/sandboxer-verification/SKILL.md)
-  is preserved as a historical reference.
+  for setup, checks and cleanup.
 - Before claiming a GitHub Actions CI speedup or attributing a CI timing
   regression to code, read
   [GitHub Actions CI Benchmarking and Runner Variance](gha-ci-benchmarking.md)

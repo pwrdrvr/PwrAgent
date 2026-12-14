@@ -88,7 +88,7 @@ Selection, actor permissions, connection authorization and schema validation
 still apply to every call. No permission is cached for the generic wrapper.
 
 Default and Auto access follow the connection's tool-approval policy. The
-built-in Sandboxer and [Boat](boat-remote-compute.md) default to allowing
+built-in [Boat](boat-remote-compute.md) connection defaults to allowing
 tools: enabling and selecting remote compute authorizes sandbox commands, file
 writes and lifecycle operations.
 Other connections default to the server's annotation-based policy, which runs
@@ -315,7 +315,7 @@ with no backend, answers an empty list. A Job Monitor's delegated scope gets
 its own thread's directories. Headless automation runs are answered like any
 other thread, because roots need no person.
 
-Remote URL, PwrSnap, PwrGit and Sandboxer connections never declare roots.
+Remote URL, PwrSnap, PwrGit and Boat connections never declare roots.
 A `file://` path means nothing to them, and it would expose the operator's
 home directory, user name and repository names.
 

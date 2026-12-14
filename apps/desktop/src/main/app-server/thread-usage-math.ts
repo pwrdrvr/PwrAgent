@@ -651,24 +651,34 @@ export function foldLiveThreadRequestUsage(params: {
   ) {
     return params.current;
   }
+  const latestTokens = normalizeTaskMonitorPricingTokens(latestUsage);
+  // Codex recomputes context size using an empty last-request breakdown
+  // while retaining cumulative billed usage (for example around compaction).
+  // Rate-limit notifications can also repeat it. Never record a phantom zero
+  // request or clobber the prior measured request.
+  const latestIsEmpty =
+    latestTokens.inputTokens === 0
+    && latestTokens.cachedInputTokens === 0
+    && latestTokens.cacheWriteInputTokens === 0
+    && latestTokens.outputTokens === 0
+    && latestTokens.reasoningOutputTokens === 0;
+  if (latestIsEmpty) {
+    if (!params.current) {
+      return undefined;
+    }
+    if (normalizedCumulativeInputTokens > params.current.cumulativeInputTokens) {
+      return {
+        ...params.current,
+        cumulativeInputTokens: normalizedCumulativeInputTokens,
+      };
+    }
+    return params.current;
+  }
   if (
     params.current
     && normalizedCumulativeInputTokens === params.current.cumulativeInputTokens
   ) {
     const priorRequest = params.current.latestRequest;
-    const latestTokens = normalizeTaskMonitorPricingTokens(latestUsage);
-    // Codex recomputes context size using an empty last-request breakdown
-    // while retaining cumulative billed usage. Rate-limit notifications can
-    // repeat it. It is not a correction to the last measured model request.
-    if (
-      latestTokens.inputTokens === 0
-      && latestTokens.cachedInputTokens === 0
-      && latestTokens.cacheWriteInputTokens === 0
-      && latestTokens.outputTokens === 0
-      && latestTokens.reasoningOutputTokens === 0
-    ) {
-      return params.current;
-    }
     if (taskMonitorTokenUsageEqual(priorRequest.tokens, latestUsage)) {
       return params.current;
     }
@@ -758,6 +768,20 @@ export function subtractTaskMonitorTokenUsage(
     }
   }
   return Object.keys(result).length > 0 ? result : undefined;
+}
+
+export function isEmptyTaskMonitorTokenUsage(
+  usage: TaskMonitorTokenUsageBreakdown | undefined,
+): boolean {
+  if (!usage) {
+    return true;
+  }
+  const normalized = normalizeTaskMonitorPricingTokens(usage);
+  return normalized.inputTokens === 0
+    && normalized.cachedInputTokens === 0
+    && normalized.cacheWriteInputTokens === 0
+    && normalized.outputTokens === 0
+    && normalized.reasoningOutputTokens === 0;
 }
 
 export function addTaskMonitorTokenUsage(
@@ -1214,6 +1238,7 @@ export function buildTaskMonitorUsageLine(params: {
   /** Executing helper backend when different from the parent thread's backend. */
   helperBackend?: AppServerBackendKind;
   accountKey?: string;
+  cumulativeTokenUsage?: TaskMonitorTokenUsageBreakdown;
   fastMode?: boolean;
   model?: string;
   monitorId: string;
@@ -1271,6 +1296,42 @@ export function buildTaskMonitorUsageLine(params: {
           uncachedInputTokens,
         });
 
+  const cumulativeInputTokens =
+    params.cumulativeTokenUsage?.inputTokens !== undefined
+      ? Math.max(0, params.cumulativeTokenUsage.inputTokens)
+      : undefined;
+  const cumulativeCachedInputTokens =
+    params.cumulativeTokenUsage?.cachedInputTokens !== undefined
+      ? cumulativeInputTokens !== undefined
+        ? Math.min(
+            cumulativeInputTokens,
+            Math.max(0, params.cumulativeTokenUsage.cachedInputTokens),
+          )
+        : Math.max(0, params.cumulativeTokenUsage.cachedInputTokens)
+      : undefined;
+  const cumulativeCacheWriteInputTokens =
+    params.cumulativeTokenUsage?.cacheWriteInputTokens !== undefined
+      ? Math.max(0, params.cumulativeTokenUsage.cacheWriteInputTokens)
+      : undefined;
+  const cumulativeUncachedInputTokens =
+    params.cumulativeTokenUsage?.uncachedInputTokens !== undefined
+      ? Math.max(0, params.cumulativeTokenUsage.uncachedInputTokens)
+      : cumulativeInputTokens !== undefined && cumulativeCachedInputTokens !== undefined
+        ? Math.max(0, cumulativeInputTokens - cumulativeCachedInputTokens)
+        : undefined;
+  const cumulativeOutputTokens =
+    params.cumulativeTokenUsage?.outputTokens !== undefined
+      ? Math.max(0, params.cumulativeTokenUsage.outputTokens)
+      : undefined;
+  const cumulativeReasoningOutputTokens =
+    params.cumulativeTokenUsage?.reasoningOutputTokens !== undefined
+      ? Math.max(0, params.cumulativeTokenUsage.reasoningOutputTokens)
+      : undefined;
+  const cumulativeTotalTokens =
+    params.cumulativeTokenUsage?.totalTokens !== undefined
+      ? Math.max(0, params.cumulativeTokenUsage.totalTokens)
+      : undefined;
+
   return {
     backend: params.backend,
     cacheWriteInputCostMicros: cost?.cacheWriteInputCostMicros ?? 0,
@@ -1279,6 +1340,21 @@ export function buildTaskMonitorUsageLine(params: {
     cachedInputCostMicros: cost?.cachedInputCostMicros ?? 0,
     cachedInputTokens,
     createdAt: Date.now(),
+    ...(cumulativeCacheWriteInputTokens !== undefined
+      ? { cumulativeCacheWriteInputTokens }
+      : {}),
+    ...(cumulativeCachedInputTokens !== undefined
+      ? { cumulativeCachedInputTokens }
+      : {}),
+    ...(cumulativeInputTokens !== undefined ? { cumulativeInputTokens } : {}),
+    ...(cumulativeOutputTokens !== undefined ? { cumulativeOutputTokens } : {}),
+    ...(cumulativeReasoningOutputTokens !== undefined
+      ? { cumulativeReasoningOutputTokens }
+      : {}),
+    ...(cumulativeTotalTokens !== undefined ? { cumulativeTotalTokens } : {}),
+    ...(cumulativeUncachedInputTokens !== undefined
+      ? { cumulativeUncachedInputTokens }
+      : {}),
     currency: cost?.currency ?? "USD",
     ...(params.fastMode !== undefined ? { fastMode: params.fastMode } : {}),
     inputTokens,

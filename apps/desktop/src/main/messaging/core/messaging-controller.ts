@@ -4961,7 +4961,65 @@ export class MessagingController {
       const target = { scope: "remote" as const, instanceId: request.ref.ownerInstanceId };
       detail.thread = { ...detail.thread, federation: { ref: { backend: request.ref.backend, threadId: request.ref.threadId, target }, instanceLabel: target.instanceId } };
     }
-    return { kind: "thread" as const, thread: detail.thread, workspaceDirectories: detail.workspaceDirectories };
+    let workspaceDirectories = detail.workspaceDirectories;
+    const needsAllPagedWorkspaces = Boolean(
+      request.includeWorkspaceConfiguration
+      && request.workspaceDirectoryScope !== "primary"
+      && detail.workspaceDirectoriesIncomplete,
+    );
+    const needsPrimaryWorkspacePage = Boolean(
+      request.includeWorkspaceConfiguration
+      && request.workspaceDirectoryScope === "primary"
+      && detail.workspaceDirectoriesIncomplete
+      && (detail.workspaceDirectories?.length ?? 0) === 0,
+    );
+    if (needsAllPagedWorkspaces || needsPrimaryWorkspacePage) {
+      for (let restart = 0; restart < 2; restart += 1) {
+        let cursor: string | undefined;
+        let revision: string | undefined;
+        let pages = 0;
+        let bytes = 0;
+        const seen = new Set<string>();
+        const collected: NonNullable<typeof workspaceDirectories> = [];
+        try {
+          do {
+            if (++pages > 100) throw new Error("Workspace directory collection exceeds its page budget.");
+            const response = await this.options.backend.getNavigationSelectedDetail({
+              protocol: 2,
+              ref: request.ref,
+              federationTarget: request.federationTarget,
+              collection: { name: "workspaceDirectories", cursor },
+            });
+            const page = response.collectionPage;
+            if (response.protocol !== 2 || response.readiness !== "ready" || response.identity !== "present"
+              || response.ref.backend !== request.ref.backend || response.ref.threadId !== request.ref.threadId
+              || response.ref.ownerInstanceId !== request.ref.ownerInstanceId
+              || !page || page.name !== "workspaceDirectories"
+              || (revision !== undefined && page.revision !== revision)
+              || page.complete === Boolean(page.nextCursor)
+              || (page.nextCursor && seen.has(page.nextCursor))) {
+              throw new Error("The owning instance did not provide matching ready workspace directories.");
+            }
+            revision = page.revision;
+            const batch = page.values.workspaceDirectories ?? [];
+            bytes += Buffer.byteLength(JSON.stringify(batch), "utf8");
+            if (bytes > 8 * 1024 * 1024) throw new Error("Workspace directory collection exceeds its retained budget.");
+            collected.push(...batch);
+            if (needsPrimaryWorkspacePage) break;
+            cursor = page.nextCursor;
+            if (cursor) seen.add(cursor);
+          } while (cursor);
+          workspaceDirectories = collected;
+          break;
+        } catch (error) {
+          const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
+          const message = error instanceof Error ? error.message : String(error);
+          if (restart === 0 && (code === "navigation_cursor_expired" || message.includes("navigation_cursor_expired"))) continue;
+          throw error;
+        }
+      }
+    }
+    return { kind: "thread" as const, thread: detail.thread, workspaceDirectories };
   }
   private async readExactNavigationThread(request: Omit<NavigationSelectedDetailRequest, "protocol">): Promise<NavigationThreadSummary | undefined> {
     return (await this.readExactNavigationContext(request)).thread;

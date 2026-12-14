@@ -1,11 +1,15 @@
 import { describe, expect, it, vi } from "vitest";
 import fc from "fast-check";
-import type {
-  NavigationQueryPage,
-  NavigationQueryRequest,
-  NavigationLaunchpadConfigResponse,
-  NavigationSelectedDetailResponse,
+import {
+  NAVIGATION_QUERY_MAX_RESULT_BYTES,
+  type NavigationQueryPage,
+  type NavigationQueryRequest,
+  type NavigationLaunchpadConfigResponse,
+  type NavigationQueueProjection,
+  type NavigationSelectedDetailResponse,
 } from "@pwragent/shared/contracts/navigation";
+import { FEDERATION_CAPABILITIES } from "@pwragent/shared/contracts/federation";
+import { NAVIGATION_REMOTE_OWNER_MAX_BYTES } from "@pwragent/shared/navigation-remote-owner";
 import { NavigationQueryPool } from "../app-server/navigation-query-pool";
 import { navigationRequestForOwner } from "../federation/federation-navigation-query";
 
@@ -803,8 +807,25 @@ it("logs a diagnostic warning when a navigation read is slow or hits navigation_
     await slowRead;
     expect(warnings).toContainEqual(expect.objectContaining({
       message: "slow navigation query",
-      fields: expect.objectContaining({ kind: "query", queryKind: "lens", consumer: "main-sidebar" }),
+      fields: expect.objectContaining({ kind: "query", queryKind: "lens", consumer: "main-sidebar", origin: "local", requester: "local" }),
     }));
+
+    warnings.length = 0;
+    let finishFederated!: (value: NavigationQueryPage) => void;
+    const federatedSlowRead = pool.read({
+      consumerId: "federation:peer_m5:read:1",
+      scopeKey: "federation:peer_m5",
+      request,
+      load: () => new Promise((resolve) => { finishFederated = resolve; }),
+    });
+    await vi.advanceTimersByTimeAsync(2_500);
+    finishFederated(page);
+    await federatedSlowRead;
+    expect(warnings).toContainEqual(expect.objectContaining({
+      message: "slow navigation query",
+      fields: expect.objectContaining({ kind: "query", queryKind: "lens", consumer: "main-sidebar", origin: "federation", requester: "peer_m5" }),
+    }));
+    pool.release("federation:peer_m5:read:1");
 
     warnings.length = 0;
     const deadlineRead = pool.read({
@@ -1034,4 +1055,205 @@ it("maintains local/remote query and active-read bounds across randomized pool o
     }),
     { numRuns: Number(process.env.MBT_RUNS ?? 10) },
   );
+});
+
+describe("remote exact viewer-stamp budgets", () => {
+  const remoteOwner = { scope: "remote" as const, instanceId: "pwr_c9a3be06-b652-48df-9ea0-0a165344f86b" };
+  const ownerRef = { backend: "acp:antigravity" as const, threadId: "27a0dd74-2a82-4b49-9728-122d43d94094" };
+  const viewerRef = { ...ownerRef, ownerInstanceId: remoteOwner.instanceId };
+
+  function buildOwnerDetailAtBytes(targetBytes: number): NavigationSelectedDetailResponse {
+    const base: NavigationSelectedDetailResponse = {
+      protocol: 2,
+      ref: ownerRef,
+      revision: "rev-detail",
+      readiness: "ready",
+      identity: "present",
+      thread: {
+        id: ownerRef.threadId,
+        source: ownerRef.backend,
+        title: "",
+        titleSource: "derived",
+        createdAt: 1,
+        updatedAt: 2,
+        linkedDirectories: [],
+        inbox: { inInbox: false },
+      },
+    };
+    const pad = Math.max(0, targetBytes - Buffer.byteLength(JSON.stringify(base), "utf8"));
+    return { ...base, thread: { ...base.thread!, title: "a".repeat(pad) } };
+  }
+
+  function stampDetail(ownerDetail: NavigationSelectedDetailResponse): NavigationSelectedDetailResponse {
+    return {
+      ...ownerDetail,
+      ref: viewerRef,
+      ...(ownerDetail.thread ? {
+        thread: {
+          ...ownerDetail.thread,
+          federation: {
+            instanceLabel: "Harold-MBP-M5-Max",
+            capabilities: [...FEDERATION_CAPABILITIES],
+            peerStatus: "connected",
+            ref: { target: remoteOwner, backend: ownerDetail.thread.source, threadId: ownerDetail.thread.id },
+          },
+        },
+      } : {}),
+    };
+  }
+
+  function buildOwnerQueueAtBytes(targetBytes: number): NavigationQueueProjection {
+    const base: NavigationQueueProjection = {
+      protocol: 2,
+      ref: ownerRef,
+      revision: "rev-queue",
+      readiness: "ready",
+      complete: true,
+      entries: [{ queueEntryId: "q-1", createdAt: 1, displayText: "", origin: "manual", position: 0 }],
+    };
+    const pad = Math.max(0, targetBytes - Buffer.byteLength(JSON.stringify(base), "utf8"));
+    return { ...base, entries: [{ ...base.entries[0]!, displayText: "q".repeat(pad) }] };
+  }
+
+  it("admits a remote selected detail whose owner payload fills the 252 KiB budget before viewer federation stamping", async () => {
+    const pool = new NavigationQueryPool();
+    const ownerDetail = buildOwnerDetailAtBytes(NAVIGATION_QUERY_MAX_RESULT_BYTES);
+    expect(Buffer.byteLength(JSON.stringify(ownerDetail), "utf8")).toBe(NAVIGATION_QUERY_MAX_RESULT_BYTES);
+    const stamped = stampDetail(ownerDetail);
+    const stampedBytes = Buffer.byteLength(JSON.stringify(stamped), "utf8");
+    expect(stampedBytes).toBeGreaterThan(NAVIGATION_QUERY_MAX_RESULT_BYTES);
+
+    const result = await pool.readExact({
+      kind: "detail",
+      consumerId: "selected-detail:1",
+      owner: remoteOwner,
+      ref: viewerRef,
+      identity: JSON.stringify([ownerRef.backend, ownerRef.threadId]),
+      operation: JSON.stringify([null, false, true, null, null]),
+      load: async () => stamped,
+    });
+    expect(result).toBe(stamped);
+    expect(pool.getBudgetUsage().retainedBytes).toBe(stampedBytes);
+    pool.release("selected-detail:1");
+  });
+
+  it("admits a remote queue page whose owner payload fills the 252 KiB budget before ownerInstanceId stamping", async () => {
+    const pool = new NavigationQueryPool();
+    const ownerQueue = buildOwnerQueueAtBytes(NAVIGATION_QUERY_MAX_RESULT_BYTES);
+    expect(Buffer.byteLength(JSON.stringify(ownerQueue), "utf8")).toBe(NAVIGATION_QUERY_MAX_RESULT_BYTES);
+    const stamped: NavigationQueueProjection = { ...ownerQueue, ref: viewerRef };
+    expect(Buffer.byteLength(JSON.stringify(stamped), "utf8")).toBeGreaterThan(NAVIGATION_QUERY_MAX_RESULT_BYTES);
+
+    const result = await pool.readExact({
+      kind: "queue",
+      consumerId: "queue:1",
+      owner: remoteOwner,
+      ref: viewerRef,
+      identity: JSON.stringify([ownerRef.backend, ownerRef.threadId]),
+      operation: JSON.stringify([null, null]),
+      load: async () => stamped,
+    });
+    expect(result).toBe(stamped);
+    pool.release("queue:1");
+  });
+
+  it("enforces the exact 252 KiB owner boundary and 32 KiB viewer-stamp cap across remote detail and queue reads", async () => {
+    await fc.assert(fc.asyncProperty(
+      fc.constantFrom("detail-main" as const, "detail-collection" as const, "queue" as const),
+      fc.integer({ min: -2_400, max: 128 }),
+      async (variant, ownerDelta) => {
+        const pool = new NavigationQueryPool();
+        const targetBytes = NAVIGATION_QUERY_MAX_RESULT_BYTES + ownerDelta;
+        if (variant === "queue") {
+          const ownerQueue = buildOwnerQueueAtBytes(targetBytes);
+          const stamped: NavigationQueueProjection = { ...ownerQueue, ref: viewerRef };
+          const read = pool.readExact({
+            kind: "queue",
+            consumerId: "c",
+            owner: remoteOwner,
+            ref: viewerRef,
+            identity: "q",
+            operation: "op",
+            load: async () => stamped,
+          });
+          if (ownerDelta <= 0) await expect(read).resolves.toBe(stamped);
+          else await expect(read).rejects.toMatchObject({ code: "navigation_item_too_large" });
+          pool.release("c");
+          return;
+        }
+        const ownerDetail: NavigationSelectedDetailResponse = variant === "detail-main"
+          ? buildOwnerDetailAtBytes(targetBytes)
+          : (() => {
+            const base: NavigationSelectedDetailResponse = {
+              protocol: 2,
+              ref: ownerRef,
+              revision: "rev-col",
+              readiness: "ready",
+              identity: "present",
+              collectionPage: {
+                name: "subAgents",
+                revision: "rev-col",
+                values: { subAgents: [{ monitorId: "m-1", task: "", status: "running", createdAt: 1, updatedAt: 1 }] },
+                complete: true,
+              },
+            };
+            const pad = Math.max(0, targetBytes - Buffer.byteLength(JSON.stringify(base), "utf8"));
+            return {
+              ...base,
+              collectionPage: {
+                ...base.collectionPage!,
+                values: { subAgents: [{ ...base.collectionPage!.values.subAgents![0]!, task: "t".repeat(pad) }] },
+              },
+            };
+          })();
+        const stamped = stampDetail(ownerDetail);
+        const read = pool.readExact({
+          kind: "detail",
+          consumerId: "c",
+          owner: remoteOwner,
+          ref: viewerRef,
+          identity: "d",
+          operation: "op",
+          load: async () => stamped,
+        });
+        if (ownerDelta <= 0) await expect(read).resolves.toBe(stamped);
+        else await expect(read).rejects.toMatchObject({ code: "navigation_item_too_large" });
+        pool.release("c");
+      },
+    ), { numRuns: 24 });
+
+    // Local detail never gets a remote-stamp exemption, and runaway viewer stamps are still rejected.
+    const pool = new NavigationQueryPool();
+    const oversizedLocal = stampDetail(buildOwnerDetailAtBytes(NAVIGATION_QUERY_MAX_RESULT_BYTES));
+    await expect(pool.readExact({
+      kind: "detail",
+      consumerId: "local",
+      ref: ownerRef,
+      identity: "d-local",
+      operation: "op",
+      load: async () => oversizedLocal,
+    })).rejects.toMatchObject({ code: "navigation_item_too_large" });
+
+    const runawayStamp: NavigationSelectedDetailResponse = {
+      ...stampDetail(buildOwnerDetailAtBytes(4_096)),
+      thread: {
+        ...stampDetail(buildOwnerDetailAtBytes(4_096)).thread!,
+        federation: {
+          ...stampDetail(buildOwnerDetailAtBytes(4_096)).thread!.federation!,
+          instanceLabel: "x".repeat(NAVIGATION_REMOTE_OWNER_MAX_BYTES + 64),
+        },
+      },
+    };
+    await expect(pool.readExact({
+      kind: "detail",
+      consumerId: "runaway",
+      owner: remoteOwner,
+      ref: viewerRef,
+      identity: "d-runaway",
+      operation: "op",
+      load: async () => runawayStamp,
+    })).rejects.toMatchObject({ code: "navigation_item_too_large" });
+    pool.release("local");
+    pool.release("runaway");
+  });
 });

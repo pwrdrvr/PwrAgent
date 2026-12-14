@@ -208,10 +208,10 @@ test("launchpad send controls stay on screen under the connection cards and past
     const composerInput = app.window.getByRole("textbox", { name: "New thread" });
     await expect(composerInput).toBeVisible();
 
-    // PwrGit and PwrSnap, plus Boat and Sandboxer, whose tiles show in every
+    // PwrGit and PwrSnap, plus Boat, whose tiles show in every
     // local state: an ad until each is set up, a switch once it is.
     const cards = app.window.locator(".mcp-connection");
-    await expect(cards).toHaveCount(4);
+    await expect(cards).toHaveCount(3);
 
     await pastePng(composerInput, "bounds-one.png", "#3478f6");
     await expect(app.window.getByAltText("bounds-one.png")).toBeVisible();

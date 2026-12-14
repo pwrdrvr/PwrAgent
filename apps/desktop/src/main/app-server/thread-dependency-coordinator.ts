@@ -14,6 +14,7 @@ import type {
   ThreadDependencyCiRunObservation,
   ThreadDependencyCondition,
   ThreadDependencyEvidence,
+  ThreadDependencyHold,
   ThreadDependencyLocalFile,
   ThreadDependencyMergeBuildObservation,
   ThreadDependencyPrerequisiteActivity,
@@ -29,6 +30,8 @@ import {
   REPAIRABLE_THREAD_DEPENDENCY_FAILURES,
   THREAD_DEPENDENCY_CONDITIONS,
   THREAD_DEPENDENCY_DELIVERY_TARGETS,
+  THREAD_DEPENDENCY_HOLD_BLOCKERS,
+  THREAD_DEPENDENCY_HOLD_NOTE_MAX_LENGTH,
   THREAD_DEPENDENCY_MARK_DONE_NOTE_MAX_LENGTH,
   THREAD_DEPENDENCY_MAX_STEPS,
   THREAD_DEPENDENCY_STEP_MAX_LENGTH,
@@ -270,6 +273,17 @@ type Options = {
 export type ThreadDependencyUnreadablePr = { prUrl: string; reason: string };
 
 const CURRENT_STATUS_MAX_AGE_MS = 60_000;
+const DEFAULT_AGENT_LIST_HISTORY_LIMIT = 20;
+const MAX_DEPENDENCY_LIST_LIMIT = 100;
+const isActiveDependencyStatus = (status: ThreadDependency["status"]): boolean =>
+  status === "waiting" || status === "ready" || status === "dispatching";
+const isCompactDependencyActor = (actor: string): boolean =>
+  actor.startsWith("agent:") || actor === "owner:resource-checkout";
+const stripDependencyContinuation = (item: ThreadDependency): ThreadDependency => {
+  if (item.continuation === undefined) return item;
+  const { continuation: _continuation, ...rest } = item;
+  return rest;
+};
 /** Shown while met CI prerequisites wait for a status read under a minute old. */
 export const STALE_CI_ADMISSION = "Rechecking that CI is still green on the current heads.";
 const BUSY_ADMISSION = "Waiting for this thread's current turn to finish.";
@@ -548,10 +562,16 @@ export class ThreadDependencyCoordinator {
     provenance?: Pick<AppServerThreadMessageOrigin, "causalMessagingSource" | "causalMessagingAmbiguous">,
     actor = "operator", registration: { automatic?: boolean } = {}): Promise<ManageThreadDependenciesResponse> {
     if (request.action === "list") {
+      if (request.includeHistory !== undefined && typeof request.includeHistory !== "boolean") {
+        return Promise.reject(new Error("includeHistory must be true or false."));
+      }
+      if (request.limit !== undefined && (!Number.isSafeInteger(request.limit) || request.limit < 1 || request.limit > MAX_DEPENDENCY_LIST_LIMIT)) {
+        return Promise.reject(new Error(`limit must be an integer from 1 to ${MAX_DEPENDENCY_LIST_LIMIT}.`));
+      }
       const listed = this.serialize(async () => {
         // Opening Continue After rechecks a wait parked behind a busy refusal.
         await this.recoverIdleConsumers([request]);
-        return this.response(request);
+        return this.listResponse(request, actor);
       });
       // Only Continue After asks for activity. Its thread reads run after the
       // serialized section, so opening the dialog never delays an event.
@@ -574,16 +594,13 @@ export class ThreadDependencyCoordinator {
       }
       if (request.action === "mark_done") {
         await this.markDone(request, actor);
-        if (request.brief === true) {
-          // Only the marked wait, without its plan: the answer enters the
-          // marking thread's context, and every registration it would
-          // otherwise list costs that thread a replay.
-          const marked = this.options.store.get(request.backend, request.threadId, request.dependencyId!);
-          if (!marked) return { dependencies: [] };
-          const { continuation: _continuation, ...brief } = marked;
-          return { dependencies: [brief] };
-        }
-        return this.response(request);
+        const marked = this.options.store.get(request.backend, request.threadId, request.dependencyId!);
+        return this.mutationResponse(request, marked, actor);
+      }
+      if (request.action === "hold") {
+        await this.hold(request, actor);
+        const held = this.options.store.get(request.backend, request.threadId, request.dependencyId!);
+        return this.mutationResponse(request, held, actor);
       }
       if (request.action === "record_notice") {
         await this.recordPeerNotice(request, actor);
@@ -598,7 +615,9 @@ export class ThreadDependencyCoordinator {
         for (const item of dismissed) this.forgetDelivery(item);
         // Admission behind the reviewed claims may proceed now.
         await this.admitAfterReview(request);
-        const response = this.response(request);
+        const response = request.brief === true
+          ? { dependencies: dismissed.map(stripDependencyContinuation) }
+          : this.response(request);
         for (const item of dismissed) await this.changed(item);
         return response;
       }
@@ -610,7 +629,7 @@ export class ThreadDependencyCoordinator {
         this.forgetDelivery(changed);
         if (request.action === "dismiss") await this.admitAfterReview(request);
         else if (this.coalesceTimers.has(identity(request))) await this.dispatchConsumerReadyWaits(request);
-        const response = this.response(request);
+        const response = this.mutationResponse(request, changed, actor);
         await this.changed(changed);
         return response;
       }
@@ -637,7 +656,7 @@ export class ThreadDependencyCoordinator {
     const priorPins = new Map<string, Set<string>>();
     const subscriptions: { condition: ThreadDependencyCondition; ancestors: DependencyTurnSnapshot["ancestors"] }[] = [];
     if (request.conditions!.some((condition) => condition.target && condition.when === "turn_completed")) {
-      for (const wait of this.options.store.list(request.backend, request.threadId)) {
+      for (const wait of this.options.store.list(request.backend, request.threadId, { includeHistory: false })) {
         if (wait.status !== "waiting" && wait.status !== "ready") continue;
         for (const pin of wait.conditions) {
           if (!pin.target || pin.when !== "turn_completed" || !pin.turnId) continue;
@@ -719,7 +738,7 @@ export class ThreadDependencyCoordinator {
       await this.changed(replaced);
     }
     if ((item.conditions[0]?.localFile && item.id !== candidate.id)
-      || (checkout && item.status !== "waiting" && item.status !== "ready")) return this.response(request);
+      || (checkout && item.status !== "waiting" && item.status !== "ready")) return this.mutationResponse(request, item, actor);
     const wasBusy = this.busyConsumers.has(identity(request));
     const registered = JSON.stringify(item);
     // Subscribe before the second read to cover completion during registration.
@@ -755,10 +774,11 @@ export class ThreadDependencyCoordinator {
     if (item.status === "waiting" && item.conditions.some((condition) => condition.when === "marked_done" && condition.target !== undefined)) {
       this.options.hintPeerPrerequisites?.(item);
     }
+    const latest = this.options.store.get(item.backend, item.threadId, item.id) ?? item;
     if (deliver === "agent" && !compactionHook && stored?.status === "waiting") {
       this.options.onAgentWaitRegistered?.({ backend: item.backend, threadId: item.threadId });
     }
-    return this.response(request);
+    return this.mutationResponse(request, latest, actor);
   }
 
   /**
@@ -793,6 +813,49 @@ export class ThreadDependencyCoordinator {
       throw new Error("This wait changed while it was being marked done. Try again.");
     }
     await this.evaluate(saved);
+  }
+
+  /**
+   * Records why one open `marked_done` prerequisite is not done yet. It
+   * replaces an earlier hold and never satisfies the wait, so nothing is
+   * evaluated; marking it done or settling its thread drops the hold with
+   * the waiting evidence it rides on. Repeating the same hold writes nothing.
+   */
+  private async hold(request: ManageThreadDependenciesRequest & { backend: AppServerBackendKind; threadId: string }, actor: string): Promise<void> {
+    if (!request.dependencyId) throw new Error("dependencyId is required to hold a prerequisite.");
+    const note = typeof request.note === "string" ? request.note.trim() : "";
+    if (!note) throw new Error("note is required: say what this prerequisite is waiting for.");
+    if (note.length > THREAD_DEPENDENCY_HOLD_NOTE_MAX_LENGTH) {
+      throw new Error(`note is at most ${THREAD_DEPENDENCY_HOLD_NOTE_MAX_LENGTH} characters.`);
+    }
+    if (request.blockedOn !== undefined && !THREAD_DEPENDENCY_HOLD_BLOCKERS.includes(request.blockedOn)) {
+      throw new Error(`blockedOn must be ${THREAD_DEPENDENCY_HOLD_BLOCKERS.map((value) => `"${value}"`).join(" or ")}.`);
+    }
+    if (request.conditionIndex !== undefined && (!Number.isInteger(request.conditionIndex) || request.conditionIndex < 0)) {
+      throw new Error("conditionIndex must be a prerequisite's position, from 0.");
+    }
+    // Another process may write the row between the read and the swap; the
+    // hold is reapplied once to what it wrote.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const item = this.options.store.get(request.backend, request.threadId, request.dependencyId);
+      if (!item || (item.status !== "waiting" && item.status !== "ready")) throw new Error("This wait is no longer active. The hold was not recorded.");
+      const index = threadDependencyMarkDoneIndex(item, request.conditionIndex);
+      if (index === undefined) throw new Error("This wait has no prerequisite left to hold.");
+      const condition = item.conditions[index]!;
+      const key = JSON.stringify(condition);
+      const at = item.evidence.findIndex((entry) => JSON.stringify(entry.condition) === key);
+      const current = item.evidence[at];
+      if (current?.hold && current.hold.note === note && current.hold.blockedOn === request.blockedOn) return;
+      const entry: ThreadDependencyEvidence = {
+        ...current ?? { condition, state: "waiting", reason: MARKED_DONE_WAITING_REASON, observedAt: this.now() },
+        hold: { note, ...request.blockedOn ? { blockedOn: request.blockedOn } : {}, heldBy: actor, heldAt: this.now() },
+      };
+      const evidence = [...item.evidence];
+      if (at < 0) evidence.push(entry);
+      else evidence[at] = entry;
+      if (await this.save(item, { ...item, evidence })) return;
+    }
+    throw new Error("This wait changed while it was being held. Try again.");
   }
 
   /**
@@ -1000,6 +1063,74 @@ export class ThreadDependencyCoordinator {
     };
   }
 
+  /**
+   * Bounded list projection: desktop UI callers (`operator`) keep full history
+   * unless narrowed; agent callers default to active rows only, cap history
+   * when opted in, and omit continuation text from history, dependents, and
+   * `brief: true` reads.
+   */
+  private listResponse(
+    request: ManageThreadDependenciesRequest & { backend: AppServerBackendKind; threadId: string },
+    actor: string,
+  ): ManageThreadDependenciesResponse {
+    const isAgent = actor.startsWith("agent:");
+    const includeHistory = request.includeHistory ?? !isAgent;
+    const brief = request.brief === true;
+    const storeLimit = !includeHistory
+      ? request.limit
+      : request.limit ?? (isAgent ? 32 + DEFAULT_AGENT_LIST_HISTORY_LIMIT : undefined);
+    const all = this.withLiveObservations(this.options.store.list(request.backend, request.threadId, {
+      includeHistory,
+      ...(storeLimit !== undefined ? { limit: storeLimit } : {}),
+    }));
+    let selected: ThreadDependency[];
+    if (!includeHistory) {
+      selected = all.filter((item) => isActiveDependencyStatus(item.status));
+      if (request.limit !== undefined) selected = selected.slice(0, request.limit);
+    } else if (request.limit !== undefined) {
+      selected = all.slice(0, request.limit);
+    } else if (isAgent) {
+      const active = all.filter((item) => isActiveDependencyStatus(item.status));
+      const history = all.filter((item) => !isActiveDependencyStatus(item.status)).slice(0, DEFAULT_AGENT_LIST_HISTORY_LIMIT);
+      selected = [...active, ...history];
+    } else {
+      selected = all;
+    }
+    const dependencies = selected.map((item) =>
+      brief || (isAgent && !isActiveDependencyStatus(item.status)) ? stripDependencyContinuation(item) : item);
+    const rawDependents = this.options.store.dependents(request.backend, request.threadId);
+    const dependents = brief || isAgent ? rawDependents.map(stripDependencyContinuation) : rawDependents;
+    return {
+      dependencies,
+      ...(all.some((item) => item.conditions[0]?.when === "compaction_completed")
+        ? { recoveryProtection: this.options.store.compactionRecoveryProtection(request, this.now()) } : {}),
+      dependents,
+    };
+  }
+
+  /**
+   * Compact single-row reply for agent mutations, checkout continuation
+   * registrations, and explicit `brief: true` calls so historical rows and
+   * 8 KB continuation plans are not echoed back into agent context.
+   */
+  private mutationResponse(
+    request: ManageThreadDependenciesRequest & { backend: AppServerBackendKind; threadId: string },
+    mutated: ThreadDependency | undefined,
+    actor: string,
+  ): ManageThreadDependenciesResponse {
+    if (request.brief !== true && !isCompactDependencyActor(actor)) {
+      return this.response(request);
+    }
+    if (!mutated) return { dependencies: [] };
+    const [observed] = this.withLiveObservations([mutated]);
+    const compact = stripDependencyContinuation(observed ?? mutated);
+    return {
+      dependencies: [compact],
+      ...(compact.conditions[0]?.when === "compaction_completed"
+        ? { recoveryProtection: this.options.store.compactionRecoveryProtection(request, this.now()) } : {}),
+    };
+  }
+
   /** Every active registration, for sidebar status. Continuations stay out: rows never show them. */
   active(): ThreadDependency[] {
     // A waiting CI run or merge build carries its latest check, so rows and
@@ -1032,7 +1163,7 @@ export class ThreadDependencyCoordinator {
 
   /** Whether a live continuation will wake this thread when this request is granted. */
   hasResourceCheckoutContinuation(target: Pick<ThreadDependency, "backend" | "threadId">, resourceId: string, requestKey: string): boolean {
-    return this.options.store.list(target.backend, target.threadId).some((item) => {
+    return this.options.store.list(target.backend, target.threadId, { includeHistory: false }).some((item) => {
       const checkout = item.conditions[0]?.resourceCheckout;
       return (item.status === "waiting" || item.status === "ready" || item.status === "dispatching")
         && checkout?.resourceId === resourceId && checkout.requestKey === requestKey;
@@ -1052,7 +1183,7 @@ export class ThreadDependencyCoordinator {
     const withdrawable = (item: ThreadDependency | undefined): item is ThreadDependency => item !== undefined
       && (isPendingResourceCheckout(item) || (item.status === "dispatching" && item.conditions[0]?.resourceCheckout !== undefined))
       && item.conditions[0]!.resourceCheckout!.resourceId === resourceId;
-    const candidates = this.options.store.list(target.backend, target.threadId).filter(withdrawable);
+    const candidates = this.options.store.list(target.backend, target.threadId, { includeHistory: false }).filter(withdrawable);
     for (const item of candidates) {
       if ((await observe(item))?.state !== "failed") continue;
       await this.serialize(async () => {
@@ -1634,7 +1765,8 @@ export class ThreadDependencyCoordinator {
         evidence.push(previous?.state === "satisfied"
           ? previous
           : { condition, state: "waiting", reason: MARKED_DONE_WAITING_REASON, observedAt: this.now(),
-            ...previous?.notifiedAt !== undefined ? { notifiedAt: previous.notifiedAt } : {} });
+            ...previous?.notifiedAt !== undefined ? { notifiedAt: previous.notifiedAt } : {},
+            ...previous?.hold ? { hold: previous.hold } : {} });
         continue;
       }
       // A pinned turn is immutable after completion. CI evidence is deliberately
@@ -2446,8 +2578,9 @@ const MARKED_DONE_WAITING_REASON = "Waiting to be marked done";
 
 /**
  * The `marked_done` evidence a replacement keeps from the waits it replaces:
- * a Mark Done, or else a recorded notice. Matched as supersession matches
- * conditions, and re-keyed to the replacement's own condition.
+ * a Mark Done, or else a recorded notice and the newest hold. Matched as
+ * supersession matches conditions, and re-keyed to the replacement's own
+ * condition.
  */
 function carriedMarkedDoneEvidence(replaced: readonly ThreadDependency[],
   conditions: readonly ThreadDependencyCondition[]): ThreadDependencyEvidence[] {
@@ -2457,9 +2590,15 @@ function carriedMarkedDoneEvidence(replaced: readonly ThreadDependency[],
   return conditions.flatMap((condition) => {
     if (condition.when !== "marked_done") return [];
     const older = replaced.flatMap((item) => item.evidence.filter((entry) => same(entry.condition, condition)));
-    const kept = older.find((entry) => entry.state === "satisfied")
-      ?? older.find((entry) => entry.notifiedAt !== undefined);
-    return kept ? [{ ...kept, condition }] : [];
+    const satisfied = older.find((entry) => entry.state === "satisfied");
+    if (satisfied) return [{ ...satisfied, condition }];
+    // A hold says what the plan still waits on; a child told only by its
+    // handoff prompt, or a peer's thread, can hold without a notice record.
+    const told = older.find((entry) => entry.notifiedAt !== undefined);
+    const hold = older.reduce<ThreadDependencyHold | undefined>((newest, entry) =>
+      entry.hold && (!newest || entry.hold.heldAt > newest.heldAt) ? entry.hold : newest, undefined);
+    const kept = told ?? (hold ? older.find((entry) => entry.hold === hold) : undefined);
+    return kept ? [{ ...kept, condition, ...hold ? { hold } : {} }] : [];
   });
 }
 

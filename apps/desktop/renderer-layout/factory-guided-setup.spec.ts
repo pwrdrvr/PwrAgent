@@ -471,6 +471,44 @@ test("a rejected pool purge keeps keyboard focus in the confirmation", async ({ 
   await expect(purge).toBeFocused();
 });
 
+test("Dry-run plan and Go-live tracker link labels keep secondary resting color and transition to primary on hover", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 860 });
+  await page.goto("/factory-guided-setup.html?scene=backlog-plan&theme=dark");
+
+  const tokens = await page.evaluate(() => {
+    const measure = (token: string) => {
+      const probe = document.createElement("span");
+      probe.style.color = `var(${token})`;
+      document.body.appendChild(probe);
+      const value = getComputedStyle(probe).color;
+      probe.remove();
+      return value;
+    };
+    return {
+      primary: measure("--text-primary"),
+      secondary: measure("--text-secondary"),
+      muted: measure("--text-muted"),
+    };
+  });
+
+  // Dry-run plan tracker link transitions from --text-secondary to --text-primary on hover.
+  const planLink = page.locator(".factory-plan__ref.factory-tracker-link").first();
+  await expect(planLink).toBeVisible();
+  expect(await planLink.evaluate((el) => getComputedStyle(el).color)).toBe(tokens.secondary);
+  await planLink.hover();
+  await expect.poll(async () => planLink.evaluate((el) => getComputedStyle(el).color)).toBe(tokens.primary);
+
+  // Go-live dialog tracker link label must NOT be stuck at --text-muted and must transition to --text-primary on hover.
+  await page.getByRole("button", { name: /^Go live/i }).click();
+  const goliveLink = page.locator(".factory-golive__ref.factory-tracker-link").first();
+  await expect(goliveLink).toBeVisible();
+  const goliveLabel = goliveLink.locator(".factory-tracker-link__label");
+  expect(await goliveLabel.evaluate((el) => getComputedStyle(el).color)).toBe(tokens.secondary);
+  expect(await goliveLabel.evaluate((el) => getComputedStyle(el).color)).not.toBe(tokens.muted);
+  await goliveLink.hover();
+  await expect.poll(async () => goliveLabel.evaluate((el) => getComputedStyle(el).color)).toBe(tokens.primary);
+});
+
 test("capture Factory worktree pool before and after", async ({ page }) => {
   test.skip(!CAPTURE_SHOTS, "Screenshots are requested explicitly.");
   await mkdir(PR_SHOT_DIR, { recursive: true });

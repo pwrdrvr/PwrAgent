@@ -268,6 +268,7 @@ export type BackendClient = {
       limit?: number;
       all?: boolean;
       archived?: boolean;
+      includeInternalSubAgents?: boolean;
     },
     diagnostics?: { callerReason?: string; ownerId?: string },
   ): Promise<AppServerThreadSummary[]>;
@@ -1395,6 +1396,30 @@ export type AgentThreadActions = {
   markThreadsSeen?: (request: {
     threads: readonly { backend: AppServerBackendKind; threadId: string; seenAt?: number; seenUpdatedAt?: number }[];
   }) => Promise<Array<MarkThreadSeenResponse & { changed: boolean; error?: string }>>;
+  /** Mutates a local thread's emoji reactions through the canonical owner path. */
+  mutateThreadReactions?: (request: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    mutation: import("@pwragent/shared/thread-reactions").ThreadReactionMutation;
+    dryRun?: boolean;
+    maxReactions?: number;
+  }) => Promise<
+    | {
+        ok: true;
+        backend: AppServerBackendKind;
+        threadId: string;
+        previousReactions: string[];
+        reactions: string[];
+        changed: boolean;
+        added: string[];
+        removed: string[];
+      }
+    | {
+        ok: false;
+        code: "max_reactions_exceeded";
+        message: string;
+      }
+  >;
 };
 
 /** The app-level Thread maintenance service, injected so the registry never
@@ -1512,6 +1537,7 @@ export type BackendRegistryOverlayStoreLike = OverlayStoreLike & Partial<Pick<Ow
     | "readThreadUsageActivities"
     | "readThreadUsageActivityForTurn"
     | "readThreadTurnUsageLines"
+    | "readThreadLatestCumulativeUsage"
     | "readThreadTurnTimings"
     | "readThreadPricingPage"
     | "readPricingHistoryRevision"

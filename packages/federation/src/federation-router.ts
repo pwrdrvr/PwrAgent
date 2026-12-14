@@ -14,6 +14,7 @@ import type {
 import { FEDERATION_PROTOCOL_VERSION } from "@pwragent/shared/contracts/federation";
 import { PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE } from "@pwragent/shared/provider-automation-policy";
 import { DurableTurnRequestError } from "./errors";
+import type { FederationEnvelopeSendCallbacks } from "./federation-outbound-queue";
 
 export type FederationRouterConnection = {
   peerDirectoryPaging?: boolean;
@@ -23,7 +24,11 @@ export type FederationRouterConnection = {
   capabilities: readonly FederationCapability[];
   /** Authenticated protocol support before the receiver's role restriction. */
   relaySupported?: boolean;
-  sendEnvelope: (envelope: FederationProtocolEnvelope) => void;
+  sendEnvelope: (
+    envelope: FederationProtocolEnvelope,
+    callbacks?: FederationEnvelopeSendCallbacks,
+  ) => void;
+  cancelEnvelope?: (envelopeId: string) => boolean;
   sendEnvelopeWithBackpressure?: (
     envelope: FederationProtocolEnvelope,
   ) => Promise<void>;
@@ -87,6 +92,17 @@ export class FederationRouter {
       trustedRelayPeerId?:
         | FederationInstanceId
         | (() => FederationInstanceId | undefined);
+      /** Authenticated relay verification for downstream hubs (for example,
+       * a dual-mode peer advertising its own connected clients). */
+      authenticatesRelayedOrigin?: (
+        claimedSourceInstanceId: FederationInstanceId,
+        sourcePeerId: FederationInstanceId,
+      ) => boolean;
+      /** Next-hop direct peer to forward a relayed envelope to when
+       * `targetInstanceId` is not directly connected to this router. */
+      resolveRelayNextHop?: (
+        targetInstanceId: FederationInstanceId,
+      ) => FederationInstanceId | undefined;
       maxHopCount?: number;
       now?: () => number;
       /** Local receiver authority; never read this from an envelope or directory. */
@@ -110,11 +126,21 @@ export class FederationRouter {
   sendToPeer(
     peerId: FederationInstanceId,
     envelope: FederationProtocolEnvelope,
+    callbacks?: FederationEnvelopeSendCallbacks,
   ): boolean {
     const connection = this.connections.get(peerId);
     if (!connection) return false;
-    connection.sendEnvelope(envelope);
+    if (callbacks) connection.sendEnvelope(envelope, callbacks);
+    else connection.sendEnvelope(envelope);
     return true;
+  }
+
+  cancelPeerEnvelope(
+    peerId: FederationInstanceId,
+    envelopeId: string,
+  ): boolean {
+    const connection = this.connections.get(peerId);
+    return connection?.cancelEnvelope?.(envelopeId) ?? false;
   }
 
   async sendToPeerWithBackpressure(
@@ -161,14 +187,33 @@ export class FederationRouter {
     const audit = () => {
       if (audited || !params.sourcePeerId) return;
       audited = true;
-      this.options.auditRefusal?.({ peerId: params.sourcePeerId,
+      const sourceRole = this.options.peerRole?.(params.sourcePeerId) ?? "full";
+      const relayedContained =
+        sourceRole !== "contained"
+        && this.isAuthenticatedContainedOrigin(params.envelope, params.sourcePeerId);
+      this.options.auditRefusal?.({
+        peerId: relayedContained ? params.envelope.sourceInstanceId : params.sourcePeerId,
         method: "method" in params.envelope ? params.envelope.method : params.envelope.kind,
-        role: this.options.peerRole?.(params.sourcePeerId) ?? "full", createdAt: this.now() });
+        role: relayedContained ? "contained" : sourceRole,
+        createdAt: this.now(),
+      });
     };
     const roleFailure = this.checkPeerRole(params.envelope, params.sourcePeerId, audit);
     const result = roleFailure ?? await this.routeAuthorizedEnvelope({ ...params, beforeRefusalReply: audit });
     if (result.status === "rejected") audit();
     return result;
+  }
+
+  private isAuthenticatedContainedOrigin(
+    envelope: FederationProtocolEnvelope,
+    sourcePeerId: FederationInstanceId,
+  ): boolean {
+    return (
+      Boolean(envelope.sourceInstanceId)
+      && envelope.sourceInstanceId !== sourcePeerId
+      && this.authenticatesOrigin(envelope, sourcePeerId)
+      && this.options.peerRole?.(envelope.sourceInstanceId) === "contained"
+    );
   }
 
   /**
@@ -180,9 +225,15 @@ export class FederationRouter {
     sourcePeerId?: FederationInstanceId,
     beforeRefusalReply?: () => void,
   ): FederationRouteResult | undefined {
-    if (!sourcePeerId || this.options.peerRole?.(sourcePeerId) !== "contained") return;
+    if (!sourcePeerId) return;
+    const sourceContained = this.options.peerRole?.(sourcePeerId) === "contained";
+    const originContained =
+      !sourceContained
+      && this.isAuthenticatedContainedOrigin(envelope, sourcePeerId);
+    if (!sourceContained && !originContained) return;
     const denied = envelope.kind === "request"
-      ? !containedFederationMethodAllowed(envelope.method)
+      ? originContained
+        || !containedFederationMethodAllowed(envelope.method)
         || Boolean(envelope.targetInstanceId && envelope.targetInstanceId !== this.options.localInstanceId)
       : envelope.kind === "notification" ? !containedFederationNotificationAllowed(envelope.method)
       : envelope.kind === "blob_chunk";
@@ -381,7 +432,9 @@ export class FederationRouter {
   /**
    * Authenticate the claimed end-to-end source against the Noise-authenticated
    * transport peer. A direct peer must name itself. Only this instance's
-   * configured upstream gateway may preserve another source after a relay hop.
+   * configured upstream gateway or an authenticated downstream relay hub that
+   * currently advertises the claimed source may preserve another source after a
+   * relay hop.
    */
   authenticatesOrigin(
     envelope: FederationProtocolEnvelope,
@@ -390,10 +443,12 @@ export class FederationRouter {
     if (!sourcePeerId) return true;
     if (!envelope.sourceInstanceId) return false;
     if (envelope.sourceInstanceId === sourcePeerId) return true;
-    return (
-      (envelope.hopCount ?? 0) >= 1
-      && this.trustedRelayPeerId() === sourcePeerId
-    );
+    if ((envelope.hopCount ?? 0) < 1) return false;
+    if (this.trustedRelayPeerId() === sourcePeerId) return true;
+    return this.options.authenticatesRelayedOrigin?.(
+      envelope.sourceInstanceId,
+      sourcePeerId,
+    ) ?? false;
   }
 
   private async relayEnvelope(params: FederationRouteParams): Promise<FederationRouteResult> {
@@ -437,7 +492,13 @@ export class FederationRouter {
       }
     }
 
-    const target = this.connections.get(targetInstanceId);
+    const directTarget = this.connections.get(targetInstanceId);
+    const nextHopId = directTarget
+      ? targetInstanceId
+      : this.options.resolveRelayNextHop?.(targetInstanceId);
+    const target = nextHopId && nextHopId !== params.sourcePeerId
+      ? this.connections.get(nextHopId)
+      : undefined;
     if (!target) {
       const failure = this.errorEnvelope(params.envelope, {
         code: "target_unavailable",

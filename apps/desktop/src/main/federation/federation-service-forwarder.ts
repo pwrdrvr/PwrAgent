@@ -22,7 +22,13 @@ import {
 } from "./federation-service-stream";
 
 export type ServiceRpc = {
-  request<T>(params: { method: string; params: unknown; timeoutMs?: number; signal?: AbortSignal }): Promise<T>;
+  request<T>(params: {
+    method: string;
+    params: unknown;
+    timeoutMs?: number | null;
+    signal?: AbortSignal;
+    singleFlightKey?: string;
+  }): Promise<T>;
   /** One-way frames for windowed streams. Without both the forward uses v1 exchanges. */
   notify?(method: string, params: unknown): void | Promise<void>;
   sendServiceData?(frame: ServiceStreamData): void | Promise<void>;
@@ -191,13 +197,14 @@ export class FederationServiceForwarder {
         try {
           // Naming the live streams keeps idle ones open and lets the owner reap leaks.
           await forward.rpc.request({ method: V2.renew, params: { leaseId: forward.leaseId, streamIds: [...forward.streams] },
-            timeoutMs: 5000, signal: forward.abort.signal });
+            timeoutMs: 5000, signal: forward.abort.signal, singleFlightKey: `${V2.renew}:${forward.leaseId}` });
           return;
         } catch (error) {
           if (!unsupported(error)) throw error;
         }
       }
-      await forward.rpc.request({ method: METHODS.renew, params: { leaseId: forward.leaseId }, timeoutMs: 5000, signal: forward.abort.signal });
+      await forward.rpc.request({ method: METHODS.renew, params: { leaseId: forward.leaseId }, timeoutMs: 5000,
+        signal: forward.abort.signal, singleFlightKey: `${METHODS.renew}:${forward.leaseId}` });
     } catch { this.cleanup(forward); }
     finally { forward.renewing = false; }
   }

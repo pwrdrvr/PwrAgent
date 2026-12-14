@@ -2300,7 +2300,14 @@ textarea,
   align-items: stretch;
   height: 100vh;
   height: 100dvh;
-  overflow: hidden;
+  /* `clip`, not `hidden`: the shell is the window's frame and must never
+     scroll. A `hidden` box is still a scroll container, and `scrollIntoView`
+     scrolls every scroll container up the chain. An absolutely positioned
+     descendant whose containing block was the Settings layer escaped every
+     clip below it and gave this box thousands of pixels of hidden overflow,
+     so saving an Outpost proxy scrolled the whole Settings screen up under
+     the stoplights. A `clip` box draws the same edge and cannot be scrolled. */
+  overflow: clip;
   background: var(--bg-app);
   color: var(--text-primary);
   -webkit-user-select: none;
@@ -7756,6 +7763,12 @@ button.attention-card__row--pick:hover .attention-card__row-label,
   color: var(--danger-text);
 }
 
+/* A prerequisite held on the operator waits for them, but nothing failed:
+   the warning tone its Continue After line uses. */
+.signal-count--blocked {
+  color: var(--status-warning-text);
+}
+
 /* Waiting threads resume by themselves, so the readout stays neutral. */
 .signal-count--waiting {
   color: var(--text-secondary);
@@ -11532,7 +11545,33 @@ button.stack-display__thread,
 }
 
 /* A thread chip's hover card: the PR card's container and rows, plus the
-   thread's machine and id, a running dot and a cost headline. */
+   thread's project, machine and id, a running dot and a cost headline.
+   The project comes first under the title: the folder glyph and the primary
+   folder's name, then the first attached folder and a count of the rest,
+   muted. */
+.thread-info-card__project {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  margin-top: 4px;
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: var(--font-weight-medium);
+}
+
+.thread-info-card__project-icon {
+  flex: 0 0 auto;
+  color: var(--text-muted);
+}
+
+.thread-info-card__project-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .thread-info-card__machine {
   margin-top: 3px;
   overflow: hidden;
@@ -13275,7 +13314,7 @@ button.stack-display__thread,
 
 .directory-row__threads {
   --directory-thread-row-gap: 2px;
-  --directory-thread-divider-margin: 4px;
+  --directory-thread-divider-margin: 2px;
   --directory-thread-divider-margin-bottom: 2px;
   row-gap: var(--directory-thread-row-gap);
   /* Mirror the 8px left inset on the right so the sticky directory
@@ -13409,22 +13448,25 @@ button.stack-display__thread,
   z-index: 4;
   height: 0;
   flex: 0 0 auto;
-  /* The list contributes a 2px gap on both sides of this flex item. Cancel
-     those gaps so this permanently mounted zero-height target is layout-neutral
-     and starting a drag never moves the source row under the held card.
-     (Keep paired with the `.sidebar-list` gap — both densities share 2px.) */
-  margin-block: -2px;
+  /* The list puts a 2px gap on both sides of this flex item, where without
+     it there would be one. Cancel one so this permanently mounted zero-height
+     target is layout-neutral: the rows around it keep the 2px they would have
+     without it, and starting a drag never moves the source row under the held
+     card. Cancelling both put the next row flush against the one before it
+     (a kept pin and the next pin; the last pin and a selected row kept above a
+     folded Unpinned). (Keep paired with the `.sidebar-list` gap — both
+     densities share 2px.) */
+  margin-block: -2px 0;
 }
 
 /* With no pinned threads the append target is the list's first child. There
-   is no preceding 2px flex gap to cancel in that position, so the shared
-   negative start margin pulled the first unpinned row 2px toward the sticky
-   header. That left only 2px for a focus outline that reaches 4px outside the
-   card, allowing the z-index 6 header to erase its horizontal top run. Keep
-   the end cancellation for the real following gap, but do not invent a gap
-   above a zero-height first child. */
+   is no preceding 2px flex gap to cancel in that position, so a negative
+   start margin pulled the first unpinned row 2px toward the sticky header.
+   That left only 2px for a focus outline that reaches 4px outside the card,
+   allowing the z-index 6 header to erase its horizontal top run. Cancel the
+   one gap it has, the one after it, instead. */
 .directory-row__pin-drop-boundary:first-child {
-  margin-block-start: 0;
+  margin-block: 0 -2px;
 }
 
 .directory-row__pin-drop-slot {
@@ -13534,16 +13576,13 @@ button.stack-display__thread,
   background: transparent;
   font-family: inherit;
   cursor: pointer;
-  /* Symmetric 4px above and below in the shipped configuration. The
-     base `.recents-pinned-divider` margin is 2px each side and the
-     pinned lane's list gap adds 2px below — but ABOVE the divider the
-     always-mounted `.directory-row__pin-drop-boundary` (reorder is
-     wired on every production surface) cancels that gap with its
-     `margin-block: -2px`, so the base rule alone lands 2px above vs
-     4px below. Override the top to 4px so both seams read as one band,
-     a hair wider than the 2px the cards keep between each other — it
-     is a section label, not a card. (The bottom stays at the base 2px:
-     with the list gap it totals 4.) */
+  /* 4px above and below: a 2px margin on each side plus the list's 2px
+     gap, so both seams read as one band, a hair wider than the 2px the
+     cards keep between each other — it is a section label, not a card.
+     The zero-height `.directory-row__pin-drop-boundary` above Unpinned is
+     layout-neutral, so Unpinned takes the same margin as Snoozed and
+     Settled. As the list's first item a divider takes no top margin, and
+     after another divider it meets it flush (rules below). */
   margin-top: var(--directory-thread-divider-margin);
   margin-bottom: var(--directory-thread-divider-margin-bottom);
   /* WCAG 2.5.8: the band is a real button, and its 11px label alone made
@@ -13600,12 +13639,15 @@ button.stack-display__thread,
   bottom: calc(24px + var(--selected-thread-dock-lift, 0px) - var(--directory-list-end-pad, 0px));
 }
 
-/* Snoozed and Settled have no `.directory-row__pin-drop-boundary` above them,
-   so the list's 2px row-gap already sits ahead of them: 2px top margin keeps
-   the seam after a thread row at the same 4px as Unpinned's. */
-.directory-row__threads-slot[data-divider-section="snoozed"],
-.directory-row__threads-slot[data-divider-section="settled"] {
-  --directory-thread-divider-margin: 2px;
+/* A divider as the list's first item (a folded Unpinned with no pins, or
+   the Snoozed or Settled divider of a project with nothing else) sits under
+   the header the way a first row does: the details' 4px top pad is the whole
+   seam. Its own top margin put it 6–8px down. The pin drop boundary is
+   zero-height and layout-neutral, so a divider still counts as first after
+   it. */
+.directory-row__threads > .directory-row__threads-slot[data-divider-section]:first-child,
+.directory-row__threads > .directory-row__pin-drop-boundary:first-child + .directory-row__threads-slot[data-divider-section] {
+  --directory-thread-divider-margin: 0px;
 }
 
 /* When an earlier section is folded and nothing renders between adjacent
@@ -18423,6 +18465,12 @@ button.stack-display__thread,
 }
 
 .settings-content {
+  /* The containing block for the pane's absolutely positioned boxes (the
+     visually hidden live regions and labels). Without it they resolved to
+     `.app-shell__settings-layer`: no clip between here and the layer applied
+     to them, and they sat at their unscrolled place thousands of pixels down,
+     overflowing the shell. Here they clip and scroll with the pane. */
+  position: relative;
   min-height: 0;
   overflow: auto;
   /* Section headers stick inside this scroll container, which already
@@ -23463,6 +23511,211 @@ button.stack-display__thread,
   background: var(--bg-panel-elevated);
 }
 
+/* What stands between the operator and working Outpost model access: one
+   list above the proxies, sized like them, one row per finding. Each row says
+   what is wrong and what to do, with the action that does it in its own
+   column, so the title, detail and fix read as one block beside it. Severity
+   is the mark's shape and its accessible name, not only its color. */
+.outpost-proxy-diagnostics {
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-panel-elevated);
+}
+
+.outpost-proxy-diagnostics__list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.outpost-proxy-diagnostic {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr);
+  align-items: start;
+  column-gap: 10px;
+  padding: 12px;
+}
+
+.outpost-proxy-diagnostic--has-actions {
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+}
+
+.outpost-proxy-diagnostic:not(:first-child) {
+  border-top: 1px solid var(--border-subtle);
+}
+
+.outpost-proxy-diagnostic__mark {
+  display: flex;
+  /* The title's first line box: 13px at 1.4 is 18px; the mark is 16. */
+  padding-top: 1px;
+  color: var(--status-warning-text);
+}
+
+.outpost-proxy-diagnostic--error > .outpost-proxy-diagnostic__mark {
+  color: var(--danger-text);
+}
+
+.outpost-proxy-diagnostic__body {
+  min-width: 0;
+}
+
+.outpost-proxy-diagnostic__title {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.outpost-proxy-diagnostic__actions {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  padding-left: 2px;
+}
+
+.outpost-proxy-diagnostic__detail {
+  margin: 2px 0 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.outpost-proxy-diagnostic__confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.outpost-proxy-diagnostic__confirm > p {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+/* The command and its Copy share a row. A long command wraps inside its box
+   instead of scrolling: all of it stays readable, and a sideways scroller in a
+   card is a keyboard trap axe flags (scrollable-region-focusable). Copy takes
+   the exact string either way. */
+.outpost-proxy-command {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 8px;
+  min-width: 0;
+}
+
+.outpost-proxy-command__text {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  padding: 6px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.outpost-proxy-command > .button {
+  flex: 0 0 auto;
+}
+
+.outpost-proxy-diagnostic__feedback {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 8px 0 0;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.outpost-proxy-diagnostic__feedback > svg {
+  flex: 0 0 auto;
+  margin-top: 2px;
+}
+
+.outpost-proxy-diagnostic__feedback--ok {
+  color: var(--success-text);
+}
+
+/* "How to fix": the same quiet disclosure as a peer's Capabilities. */
+.outpost-proxy-diagnostic__steps {
+  margin-top: 6px;
+}
+
+.outpost-proxy-diagnostic__toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  /* 24px for WCAG 2.2 target-size. */
+  min-height: 24px;
+  margin-left: -4px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: var(--text-secondary);
+  font: 600 12px var(--font-sans);
+  text-align: left;
+  cursor: pointer;
+}
+
+.outpost-proxy-diagnostic__toggle:hover {
+  color: var(--text-primary);
+}
+
+.outpost-proxy-diagnostic__toggle:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.outpost-proxy-diagnostic__chevron {
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform 140ms ease;
+}
+
+.outpost-proxy-diagnostic__toggle[aria-expanded="true"] .outpost-proxy-diagnostic__chevron {
+  transform: rotate(45deg);
+}
+
+.outpost-proxy-diagnostic__step-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 4px 0 0;
+  padding-left: 18px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.outpost-proxy-diagnostic__step-list[hidden] {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .outpost-proxy-diagnostic__chevron {
+    transition: none;
+  }
+}
+
 .outpost-proxy-entry > .settings-pathrow {
   border: 0;
   background: transparent;
@@ -23478,6 +23731,22 @@ button.stack-display__thread,
   color: var(--text-secondary);
   font-size: 12px;
   line-height: 1.45;
+}
+
+/* One Outpost's grant: who, its sync state as a chip, then one detail. */
+.outpost-proxy-entry__peer {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.outpost-proxy-entry__detail {
+  min-width: 0;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.outpost-proxy-entry__action {
+  margin-left: auto;
 }
 
 .outpost-proxy-entry__result {
@@ -25645,11 +25914,6 @@ button.stack-display__thread,
   flex: 0 0 auto;
 }
 
-/*
- * Sandboxer is a paid service most operators have never heard of. Its setup
- * states say what it is and link to its site; its ladder shows where setup
- * stands so the state line only has to say what to do next.
- */
 .settings-mcp-row__toggle--static {
   cursor: default;
 }
@@ -26573,42 +26837,18 @@ button.stack-display__thread,
   }
 }
 
-.settings-sandboxer-about {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-  max-width: 620px;
-  margin: 4px 0 2px;
-  padding: 9px 11px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 6px;
-  background: var(--bg-panel);
-}
-
-.settings-sandboxer-about p {
-  margin: 0;
-  color: var(--text-secondary);
-  font-size: 12px;
-  line-height: 1.5;
-}
-
-.settings-sandboxer-about strong {
-  color: var(--text-primary);
-  font-weight: 600;
-}
-
-.settings-sandboxer-links {
+.settings-connection-links {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
 }
 
-.settings-mcp-row__detail > .settings-sandboxer-links {
+.settings-mcp-row__detail > .settings-connection-links {
   margin-top: 6px;
 }
 
-.settings-sandboxer-link {
+.settings-connection-link {
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -26625,158 +26865,20 @@ button.stack-display__thread,
 }
 
 /* An arrow says the page opens in the browser, not in Settings. */
-.settings-sandboxer-link::after {
+.settings-connection-link::after {
   content: "\2197";
   color: var(--text-muted);
   font-size: 11px;
 }
 
-.settings-sandboxer-link:hover:not([disabled]) {
+.settings-connection-link:hover:not([disabled]) {
   border-color: var(--border-strong);
   color: var(--text-primary);
 }
 
-.settings-sandboxer-link--inline {
-  height: auto;
-  padding: 0 2px;
-  border-color: transparent;
-  color: var(--accent-bright);
-}
-
-.settings-sandboxer-link--inline::after {
-  color: var(--accent-bright);
-}
-
-.settings-sandboxer-link--inline:hover:not([disabled]) {
-  border-color: transparent;
-  color: var(--accent-bright);
-  text-decoration: underline;
-}
-
-.settings-sandboxer-action::after {
-  content: " \2197";
-  font-size: 11px;
-}
-
-.settings-sandboxer-link[disabled] {
+.settings-connection-link[disabled] {
   cursor: default;
   opacity: 0.6;
-}
-
-.settings-sandboxer-ladder {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  margin: 6px 0 0;
-  padding: 0;
-  list-style: none;
-}
-
-.settings-sandboxer-ladder__step {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 3px 9px 3px 4px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 999px;
-  color: var(--text-muted);
-  font-size: 11.5px;
-  white-space: nowrap;
-}
-
-.settings-sandboxer-ladder__mark {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 16px;
-  height: 16px;
-  border-radius: 999px;
-  background: var(--bg-panel-hover);
-  color: var(--text-muted);
-  font-family: var(--font-mono);
-  font-size: 10px;
-  font-weight: 600;
-}
-
-.settings-sandboxer-ladder__step.is-done {
-  color: var(--text-secondary);
-}
-
-.settings-sandboxer-ladder__step.is-done .settings-sandboxer-ladder__mark {
-  background: var(--success-soft);
-  color: var(--success-text);
-}
-
-.settings-sandboxer-ladder__step.is-current {
-  border-color: var(--accent-border);
-  background: var(--accent-soft);
-  color: var(--accent-bright);
-}
-
-.settings-sandboxer-ladder__step.is-current .settings-sandboxer-ladder__mark {
-  background: var(--accent-fill);
-  color: var(--button-text);
-}
-
-.settings-sandboxer-ladder__done {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  margin: 0;
-  overflow: hidden;
-  clip: rect(0 0 0 0);
-  clip-path: inset(50%);
-  white-space: nowrap;
-}
-
-.settings-sandboxer-account {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 4px 8px;
-  margin: 6px 0 0;
-  color: var(--text-muted);
-  font-size: 11.5px;
-}
-
-.settings-sandboxer-account strong {
-  color: var(--text-primary);
-  font-weight: 600;
-}
-
-/* Same columns as the Tools line above it (.mcp-inventory-panel__line), so
-   the three values start at one edge. */
-.settings-sandboxer-drawer {
-  display: grid;
-  flex: 1 1 100%;
-  grid-template-columns: 88px minmax(0, 1fr);
-  align-items: baseline;
-  gap: 6px 8px;
-  margin: 0;
-  font-size: 11px;
-  line-height: 1.45;
-}
-
-.settings-sandboxer-drawer > div {
-  display: contents;
-}
-
-.settings-sandboxer-drawer dt {
-  color: var(--text-muted);
-  font-weight: 600;
-}
-
-.settings-sandboxer-drawer dd {
-  min-width: 0;
-  margin: 0;
-}
-
-.settings-sandboxer-drawer code {
-  color: var(--text-secondary);
-  font-family: var(--font-mono);
-  font-size: 11px;
-  overflow-wrap: anywhere;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -33168,7 +33270,7 @@ button.stack-display__thread,
 }
 
 /* A lone tile (a remote launchpad can show one), or the odd one out on the
-   last row (Sandboxer, after the two PwrSuite tiles), takes the full width
+   last row (Boat, after the two PwrSuite tiles), takes the full width
    rather than leaving half a row empty. */
 .pwrsuite-tiles > .mcp-connection:last-child:nth-child(odd) {
   grid-column: 1 / -1;
@@ -46385,6 +46487,133 @@ div.composer-error-row__toggle {
   line-height: 1.45;
 }
 
+/* Cold open (`TranscriptLoadingState`): placeholder turns drawn in the
+   transcript's own boxes and gutters, anchored to the bottom where the
+   transcript lands, with a status row in the thinking line's place naming
+   where it is loading from. The placeholders are static; the scanner is the
+   one moving mark, and it holds once the source stops answering. */
+/* Holds the cold-open and no-history states in the scroller's gutters. It is
+   not the scroller: nothing here scrolls or takes focus, and code that finds
+   the transcript by `.transcript-list__items` must not land on it. */
+.transcript-list__placeholder {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  padding: 12px 12px 10px 16px;
+}
+
+.transcript-loading {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: auto;
+}
+
+.transcript-loading__ghosts {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.transcript-loading__bar {
+  display: block;
+  width: 100%;
+  height: 10px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--text-primary) 8%, transparent);
+}
+
+.transcript-loading__bar--94 { width: 94%; }
+.transcript-loading__bar--86 { width: 86%; }
+.transcript-loading__bar--78 { width: 78%; }
+.transcript-loading__bar--62 { width: 62%; }
+.transcript-loading__bar--58 { width: 58%; }
+.transcript-loading__bar--40 { width: 40%; }
+
+/* .transcript-message--user's box: right-aligned, 8px radius, text tint. */
+.transcript-loading__user {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  align-self: flex-end;
+  width: min(52%, 420px);
+  margin-top: 6px;
+  padding: 12px 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--text-primary) 5.5%, var(--bg-app));
+}
+
+.transcript-loading__user--short {
+  width: min(34%, 280px);
+}
+
+/* A collapsed "Worked for" row. */
+.transcript-loading__group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
+}
+
+.transcript-loading__chevron {
+  flex: 0 0 auto;
+  width: 8px;
+  height: 8px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  color: var(--text-muted);
+  opacity: 0.6;
+  transform: rotate(-45deg);
+}
+
+.transcript-loading__bar--label {
+  width: 112px;
+}
+
+/* .transcript-message--assistant: bare prose. */
+.transcript-loading__assistant {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 7px 0;
+}
+
+.transcript-loading__status {
+  gap: 10px;
+  /* Reserve the Retry button's 24px plus the row's 2px top padding (the row
+     is border-box), so the placeholders do not jump when the stall copy and
+     Retry arrive. */
+  min-height: 26px;
+  margin-top: 10px;
+}
+
+.transcript-loading__source {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.transcript-loading__elapsed {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.transcript-loading__retry {
+  min-height: 24px;
+  padding: 0 9px;
+  font-size: 12px;
+}
+
+/* Stalled: hold the beam in its reduced-motion pose, dimmed, so nothing
+   claims progress that is not happening. */
+.transcript-loading--stalled .thinking-scanner__beam {
+  animation: none;
+  opacity: 0.6;
+  transform: translateX(calc(var(--thinking-scanner-travel) / 2));
+}
+
 .transcript-list__pending-usage {
   min-width: 0;
   color: var(--text-muted);
@@ -49969,6 +50198,20 @@ div.composer-error-row__toggle {
   color: var(--text-muted);
   font-size: 11px;
   overflow-wrap: anywhere;
+}
+
+/* Why a marked-done prerequisite is held, in its thread's words. */
+.thread-dependencies__hold {
+  color: var(--text-secondary);
+}
+
+.thread-dependencies__hold-lead {
+  font-weight: 600;
+}
+
+/* Only the operator can unblock it: the label carries the tone. */
+.thread-dependencies__hold--operator .thread-dependencies__hold-lead {
+  color: var(--status-warning-text);
 }
 
 /* Who acts when the dependency fires, beside the status chip. */

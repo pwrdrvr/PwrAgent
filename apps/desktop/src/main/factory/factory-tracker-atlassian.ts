@@ -32,7 +32,7 @@ import type {
   FactoryDeliveryLoopIssueSource,
   FactoryDeliveryLoopState,
 } from "@pwragent/shared/factory-delivery-loop";
-import type { SandboxerCleanupTransport } from "../mcp-connections/sandboxer-pr-cleanup";
+import type { SandboxCleanupTransport } from "../mcp-connections/sandbox-pr-cleanup";
 import {
   extractMcpToolJson,
   mapLinearStateToDeliveryLoopState,
@@ -782,21 +782,21 @@ const WRITE_TOOLS = [TOOLS.transition, TOOLS.comment, TOOLS.edit, TOOLS.link] as
  * Sessions that sent a Jira write. A write may have landed even when its call
  * failed, so a failure after one is never retried on another connection.
  */
-const sessionsWithWrites = new WeakSet<SandboxerCleanupTransport>();
+const sessionsWithWrites = new WeakSet<SandboxCleanupTransport>();
 
 function isWriteTool(tool: string): boolean {
   return WRITE_TOOLS.some((name) => findTool([tool], name) !== undefined);
 }
 
 async function callJson(
-  session: SandboxerCleanupTransport,
+  session: SandboxCleanupTransport,
   tool: string,
   args: Record<string, unknown>,
   signal: AbortSignal,
 ): Promise<unknown> {
   throwIfAborted(signal);
   if (isWriteTool(tool)) sessionsWithWrites.add(session);
-  let result: Awaited<ReturnType<SandboxerCleanupTransport["callTool"]>>;
+  let result: Awaited<ReturnType<SandboxCleanupTransport["callTool"]>>;
   try {
     result = await session.callTool(tool, args);
   } catch (error) {
@@ -864,7 +864,7 @@ export function createFactoryAtlassianClient(
 
   async function withSession<T>(
     signal: AbortSignal,
-    fn: (session: SandboxerCleanupTransport, toolNames: string[]) => Promise<T>,
+    fn: (session: SandboxCleanupTransport, toolNames: string[]) => Promise<T>,
     selectedConnectionIds?: string[],
   ): Promise<T> {
     const connectionIds = selectedConnectionIds ?? selectAtlassianMcpConnectionIds(await provider.listConnections());
@@ -874,7 +874,7 @@ export function createFactoryAtlassianClient(
     let lastError: unknown;
     for (const connectionId of connectionIds) {
       throwIfAborted(signal);
-      let session: SandboxerCleanupTransport | undefined;
+      let session: SandboxCleanupTransport | undefined;
       try {
         session = await provider.openSession({
           connectionId,
@@ -895,7 +895,7 @@ export function createFactoryAtlassianClient(
   }
 
   async function resolveSite(
-    session: SandboxerCleanupTransport,
+    session: SandboxCleanupTransport,
     toolNames: readonly string[],
     site: string | undefined,
     signal: AbortSignal,
@@ -910,7 +910,7 @@ export function createFactoryAtlassianClient(
   }
 
   async function getIssue(
-    session: SandboxerCleanupTransport,
+    session: SandboxCleanupTransport,
     toolNames: readonly string[],
     site: string,
     issueIdOrKey: string,
@@ -996,7 +996,7 @@ export function createFactoryAtlassianClient(
   }
 
   async function readPrdPage(
-    session: SandboxerCleanupTransport,
+    session: SandboxCleanupTransport,
     tool: string,
     site: string,
     ref: ConfluencePageRef,

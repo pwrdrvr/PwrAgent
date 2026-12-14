@@ -108,6 +108,24 @@ describe("summarizeThreadDependencies", () => {
     expect(summarizeThreadDependencies([waiting]).get("codex:consumer")!.tooltip).not.toContain("reminds you");
   });
 
+  it("says Waiting on you while a prerequisite is held on the operator, below an uncertain delivery", () => {
+    const condition = { backend: "codex" as const, threadId: "sidebar-fix", when: "marked_done" as const, title: "Sidebar fix" };
+    const blocked: ThreadDependency = {
+      ...waiting, id: "blocked", conditions: [condition], holdMerge: true,
+      evidence: [{ condition, state: "waiting", reason: "Waiting to be marked done", observedAt: 2,
+        hold: { note: "Waiting for an operator-started review", blockedOn: "operator", heldBy: "agent:codex:sidebar-fix", heldAt: 2 } }],
+    };
+    const quiet: ThreadDependency = { ...blocked, id: "quiet", threadId: "other",
+      evidence: [{ ...blocked.evidence[0]!, hold: { note: "Waiting for CI", heldBy: "agent:codex:sidebar-fix", heldAt: 2 } }] };
+    const indicators = summarizeThreadDependencies([blocked, quiet]);
+    // Over Merge held, which only informs.
+    expect(indicators.get("codex:consumer")).toMatchObject({ label: "Waiting on you", alert: false });
+    expect(indicators.get("codex:other")!.label).toBe("Merge held");
+    const withDelivery = summarizeThreadDependencies([blocked,
+      { ...waiting, id: "uncertain", status: "dispatching", error: "Delivery was interrupted", createdAt: 3 }]);
+    expect(withDelivery.get("codex:consumer")!.label).toBe("Check delivery");
+  });
+
   it("raises an uncertain delivery over every other state and leaves finished ones out", () => {
     const indicators = summarizeThreadDependencies([
       waiting,

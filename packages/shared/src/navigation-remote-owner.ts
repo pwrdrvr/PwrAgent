@@ -1,4 +1,8 @@
-import type { NavigationQueryPage } from "./contracts/navigation";
+import type {
+  NavigationQueryPage,
+  NavigationQueueProjection,
+  NavigationSelectedDetailResponse,
+} from "./contracts/navigation";
 import { buildFederatedThreadRef } from "./contracts/federation";
 import { sharedNavigationThreadKeyBytes } from "./navigation-metadata-dependencies";
 
@@ -125,4 +129,33 @@ export function navigationQueryPageBudgetBytes(page: NavigationQueryPage): numbe
   if (page.remoteOwner.ownerContentBytes !== undefined) return page.remoteOwner.ownerContentBytes;
   const { remoteOwner: _block, ...content } = page;
   return jsonBytes(content);
+}
+
+/**
+ * Bytes a selected-thread detail response counts against the result budget:
+ * the owner's own content, without the `ref.ownerInstanceId` and
+ * `thread.federation` fields a viewer stamps onto a remote owner's reply.
+ *
+ * Callers receiving a remote reply still check the raw owner payload before
+ * stamping so an owner cannot hide bytes inside fields the viewer overwrites.
+ */
+export function navigationSelectedDetailBudgetBytes(detail: NavigationSelectedDetailResponse): number {
+  if (!detail.ref.ownerInstanceId) return jsonBytes(detail);
+  const { ownerInstanceId: _ownerInstanceId, ...ownerRef } = detail.ref;
+  if (detail.thread?.federation !== undefined) {
+    const { federation: _federation, ...ownerThread } = detail.thread;
+    return jsonBytes({ ...detail, ref: ownerRef, thread: ownerThread });
+  }
+  return jsonBytes({ ...detail, ref: ownerRef });
+}
+
+/**
+ * Bytes a queue projection page counts against the result budget: the owner's
+ * own content, without the `ref.ownerInstanceId` a viewer stamps onto a remote
+ * owner's reply.
+ */
+export function navigationQueueProjectionBudgetBytes(queue: NavigationQueueProjection): number {
+  if (!queue.ref.ownerInstanceId) return jsonBytes(queue);
+  const { ownerInstanceId: _ownerInstanceId, ...ownerRef } = queue.ref;
+  return jsonBytes({ ...queue, ref: ownerRef });
 }

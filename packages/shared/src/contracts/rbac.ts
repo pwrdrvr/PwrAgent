@@ -809,7 +809,9 @@ function permissionForTodoActionId(
     case "todo:dispatch:merge_pull_request":
     case "todo:dispatch:add_forge_hands_off_rule":
       return "tools.forge_write";
+    // A review, or marking a held prerequisite done, resumes the card's own thread.
     case "todo:dispatch:start_review":
+    case "todo:dispatch:mark_dependency_done":
       return "message.reply";
     case "todo:full-access:accept":
     case "todo:full-access:dismiss":
@@ -852,6 +854,8 @@ export type MessagingDynamicToolCategory =
  *         status-card buttons (including the Full Access danger gate).
  *       · `attach_thread_pull_request` is a write → `tools.thread_orchestration`.
  *       · `mark_project_read` changes seen state → `thread.control.organize`.
+ *       · `manage_thread_reactions` inspects/edits emoji reactions →
+ *         `thread.control.organize`.
  *       · `schedule_follow_up` queues a later turn on the calling thread →
  *         `thread.control.schedule`, as `/schedule` and `/scheduled` do.
  *       · `notify_operator` raises a notice for the operator now or later,
@@ -882,7 +886,7 @@ export function permissionForDynamicTool(
       if (tool === "rename_current_thread") {
         return "thread.settings.name";
       }
-      if (tool === "mark_project_read") {
+      if (tool === "mark_project_read" || tool === "manage_thread_reactions") {
         return "thread.control.organize";
       }
       if (tool === "apply_thread_maintenance") {

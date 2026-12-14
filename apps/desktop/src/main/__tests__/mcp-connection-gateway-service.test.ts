@@ -1,5 +1,3 @@
-import { sandboxerStub } from "./helpers/sandboxer-stub";
-import { SandboxerConnection } from "../mcp-connections/sandboxer-connection";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -87,7 +85,6 @@ function temporaryRegistry(): McpConnectionRegistry {
   const registry = new McpConnectionRegistry({
     configPath: path.join(directory, "config.toml"),
   });
-  registry.setSandboxerTransport("local_cli");
   return registry;
 }
 
@@ -111,7 +108,7 @@ describe("McpConnectionGatewayService", () => {
     const settings = createSettings();
     const fetchFn = vi.fn(async () => new Response("unexpected network request"));
     const openExternal = vi.fn(async () => undefined);
-    const service = new McpConnectionGatewayService({ registry, settings, fetchFn, openExternal, sandboxer: sandboxerStub(), leaseManager: null });
+    const service = new McpConnectionGatewayService({ registry, settings, fetchFn, openExternal, leaseManager: null });
     services.push(service);
     await expect(service.authorizeConnection(connection.id)).rejects.toThrow("not browser OAuth");
     expect(openExternal).not.toHaveBeenCalled();
@@ -126,7 +123,7 @@ describe("McpConnectionGatewayService", () => {
   it("encrypts IPC session tokens without returning them and clears them on endpoint change or disconnect", async () => {
     const registry = temporaryRegistry();
     const settings = createSettings();
-    const service = new McpConnectionGatewayService({ registry, settings, sandboxer: sandboxerStub(), leaseManager: null });
+    const service = new McpConnectionGatewayService({ registry, settings, leaseManager: null });
     services.push(service);
     const serverUrl = process.platform === "win32" ? "pipe:///pipe/token-fixture#/mcp" : "unix:///tmp/private/token-fixture.sock#/mcp";
     const connection = await service.createConnection({ displayName: "Token fixture", serverUrl, ipcBearerToken: "native-session-ticket" });
@@ -173,7 +170,7 @@ describe("McpConnectionGatewayService", () => {
         fc.array(arbStep, { maxLength: 10 }),
         async (initial, steps) => {
           const settings = createSettings();
-          const service = new McpConnectionGatewayService({ registry: temporaryRegistry(), settings, sandboxer: sandboxerStub(), leaseManager: null });
+          const service = new McpConnectionGatewayService({ registry: temporaryRegistry(), settings, leaseManager: null });
           services.push(service);
           const ids: string[] = [];
           const urls: string[] = [];
@@ -326,7 +323,7 @@ describe("McpConnectionGatewayService", () => {
       version: 1, credentials: { [connection.id]: { resourceUrl: connection.serverUrl, tokens: { access_token: "old", token_type: "Bearer" } } },
     }));
     const service = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(), registry, settings, leaseManager: null, openExternal, fetchFn,
+      registry, settings, leaseManager: null, openExternal, fetchFn,
       readGatewaySelection: async () => selected ? [connection.id] : [],
     });
     services.push(service);
@@ -402,7 +399,7 @@ describe("McpConnectionGatewayService", () => {
       const { id } = registry.create({ displayName: "Atlas", serverUrl: "https://atlas.example/mcp" });
       registry.update({ connectionId: id, autoReauthorize: true });
       const owner = new McpConnectionGatewayService({
-        sandboxer: sandboxerStub(), registry, settings: createSettings(), leaseManager: null,
+        registry, settings: createSettings(), leaseManager: null,
         readGatewaySelection: async () => [id],
       });
       services.push(owner);
@@ -450,7 +447,7 @@ describe("McpConnectionGatewayService", () => {
   );
 
   it("serves a changing full catalog and validates calls over the revocable socket", async () => {
-    const service = new McpConnectionGatewayService({ sandboxer: sandboxerStub(), readGatewaySelection: async () => ["pwrsnap"], registry: temporaryRegistry(), settings: createSettings(), resolveInstallPaths: () => [pwrSnapInstall()], leaseManager: null });
+    const service = new McpConnectionGatewayService({ readGatewaySelection: async () => ["pwrsnap"], registry: temporaryRegistry(), settings: createSettings(), resolveInstallPaths: () => [pwrSnapInstall()], leaseManager: null });
     services.push(service);
     let requiredType = "string";
     const listTools = vi.fn(async () => ({ tools: [{ name: "lookup", inputSchema: {
@@ -464,7 +461,7 @@ describe("McpConnectionGatewayService", () => {
     const first = await service.requestGatewayToolOperation({ ...base, operation: "gateway/tools/list" }) as McpGatewayTool[];
     const other = await service.requestGatewayToolOperation({ ...base, scopeKey: JSON.stringify(["gateway", "codex", "fixture-thread-b"]), operation: "gateway/tools/list" }) as McpGatewayTool[];
     expect(first[0].definition.inputSchema.properties).toEqual({ id: { type: "string" } });
-    // Only the built-in Sandboxer CLI's instructions reach the agent. Any
+    // Only the built-in Boat connection's instructions reach the agent. Any
     // other server's would be untrusted text the agent is told to follow.
     expect(first.some((tool) => tool.serverInstructions)).toBe(false);
     expect(first[0].schemaRevision).not.toEqual(other[0].schemaRevision);
@@ -491,7 +488,7 @@ describe("McpConnectionGatewayService", () => {
   });
 
   it("gives live gateway catalog pages one 60-second budget", async () => {
-    const service = new McpConnectionGatewayService({ sandboxer: sandboxerStub(), readGatewaySelection: async () => ["pwrsnap"], registry: temporaryRegistry(), settings: createSettings(), resolveInstallPaths: () => [pwrSnapInstall()], leaseManager: null });
+    const service = new McpConnectionGatewayService({ readGatewaySelection: async () => ["pwrsnap"], registry: temporaryRegistry(), settings: createSettings(), resolveInstallPaths: () => [pwrSnapInstall()], leaseManager: null });
     services.push(service);
     let now = Date.now();
     const timeouts: number[] = [];
@@ -515,7 +512,7 @@ describe("McpConnectionGatewayService", () => {
   });
 
   it("rejects repeated pagination cursors instead of approving an incomplete catalog", async () => {
-    const service = new McpConnectionGatewayService({ sandboxer: sandboxerStub(), readGatewaySelection: async () => ["pwrsnap"], registry: temporaryRegistry(), settings: createSettings(), resolveInstallPaths: () => [pwrSnapInstall()], leaseManager: null });
+    const service = new McpConnectionGatewayService({ readGatewaySelection: async () => ["pwrsnap"], registry: temporaryRegistry(), settings: createSettings(), resolveInstallPaths: () => [pwrSnapInstall()], leaseManager: null });
     services.push(service);
     const listTools = vi.fn(async () => ({ tools: [], nextCursor: "same" }));
     Object.assign(service, { connectUpstreamClient: async () => ({ client: { listTools, close: vi.fn(async () => undefined) }, transport: { close: vi.fn(async () => undefined) } }) });
@@ -525,7 +522,7 @@ describe("McpConnectionGatewayService", () => {
   });
 
   it("propagates cancellation without closing the shared session", async () => {
-    const service = new McpConnectionGatewayService({ sandboxer: sandboxerStub(), readGatewaySelection: async () => ["pwrsnap"], registry: temporaryRegistry(), settings: createSettings(), resolveInstallPaths: () => [pwrSnapInstall()], leaseManager: null });
+    const service = new McpConnectionGatewayService({ readGatewaySelection: async () => ["pwrsnap"], registry: temporaryRegistry(), settings: createSettings(), resolveInstallPaths: () => [pwrSnapInstall()], leaseManager: null });
     services.push(service);
     let entered!: () => void;
     const started = new Promise<void>((resolve) => { entered = resolve; });
@@ -556,7 +553,7 @@ describe("McpConnectionGatewayService", () => {
   });
 
   it("does not resurrect a session whose authorization changed during connection", async () => {
-    const service = new McpConnectionGatewayService({ sandboxer: sandboxerStub(), readGatewaySelection: async () => ["pwrsnap"], registry: temporaryRegistry(), settings: createSettings(), resolveInstallPaths: () => [pwrSnapInstall()], leaseManager: null });
+    const service = new McpConnectionGatewayService({ readGatewaySelection: async () => ["pwrsnap"], registry: temporaryRegistry(), settings: createSettings(), resolveInstallPaths: () => [pwrSnapInstall()], leaseManager: null });
     services.push(service);
     let opened!: () => void;
     let release!: () => void;
@@ -582,7 +579,6 @@ describe("McpConnectionGatewayService", () => {
     const acquire = vi.fn();
     const publish = vi.spyOn(McpConnectionBrokerDiscovery.prototype, "publish");
     const service = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
       settings: createSettings(),
       leaseManager: { id: "bootstrap-test", profile: "dev", acquire, release: vi.fn(), snapshot: vi.fn(), shouldRetryAcquisition: vi.fn() },
     });
@@ -612,7 +608,6 @@ describe("McpConnectionGatewayService", () => {
     const fetchFn = vi.fn(async () => { throw new Error("PwrSnap has no network endpoint."); });
     const status = async (installPaths: string[], listening: boolean) => {
       const service = new McpConnectionGatewayService({
-        sandboxer: sandboxerStub(),
         fetchFn,
         resolveInstallPaths: () => installPaths,
         isPwrSnapListening: async () => listening,
@@ -648,7 +643,6 @@ describe("McpConnectionGatewayService", () => {
     let installs = [pwrSnapInstall({ relay: false })];
     const settings = createSettings(createAuthorizedCredential("fixture-legacy-access"));
     const service = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
       registry: temporaryRegistry(),
       fetchFn,
       openExternal,
@@ -683,7 +677,6 @@ describe("McpConnectionGatewayService", () => {
 
   it("reuses one revocable stdio bridge grant for a configured thread", async () => {
     const service = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
       bridgeEntryPath: "/test/mcp-connection-bridge.js",
       settings: createSettings(),
       resolveInstallPaths: () => [pwrSnapInstall()],
@@ -716,7 +709,6 @@ describe("McpConnectionGatewayService", () => {
     });
     let gatewayEnabled = true;
     const service = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
       bridgeEntryPath: "/test/mcp-connection-bridge.js",
       gatewayEnabled: () => gatewayEnabled,
       registry,
@@ -745,7 +737,6 @@ describe("McpConnectionGatewayService", () => {
   it("keeps blocking upstream tool calls alive beyond the SDK default", async () => {
     const callTool = vi.fn(async () => ({ content: [] }));
     const service = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
       settings: createSettings(JSON.stringify({
         tokens: { access_token: "secret", token_type: "bearer" },
       })),
@@ -799,78 +790,6 @@ describe("McpConnectionGatewayService", () => {
       undefined,
       { signal: abortController.signal, timeout: 720_000 },
     );
-  });
-
-  it("records sandboxes a thread creates through Sandboxer, and nothing else", async () => {
-    const created = JSON.stringify({ id: "sb_abc123", name: "pwragent-feat-x", state: "ready" });
-    const callTool = vi.fn(async (request: { name: string }) => request.name === "create_sandbox"
-      ? { content: [{ type: "text", text: created }] }
-      : { content: [{ type: "text", text: "{}" }] });
-    const recordCreatedSandbox = vi.fn();
-    const registry = temporaryRegistry();
-    registry.setEnabled("builtin:sandboxer", true);
-    const service = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
-      settings: createSettings(),
-      registry,
-      leaseManager: null,
-      recordCreatedSandbox,
-    });
-    services.push(service);
-    const token = "sandboxer-token";
-    Object.assign(service, {
-      upstreamSessions: new Map([[token, {
-        client: { callTool, close: vi.fn(async () => undefined) },
-        transport: { close: vi.fn(async () => undefined) },
-      }]]),
-      ...sharedRelaySessions("pwrsnap", { callTool, close: vi.fn(async () => undefined) }),
-    });
-    const bridge = service as unknown as {
-      dispatchBridgeOperation: (
-        token: string,
-        grant: { connectionId: string; threadId?: string },
-        operation: unknown,
-        params: unknown,
-      ) => Promise<unknown>;
-    };
-    const call = async (threadId: string | undefined, name = "create_sandbox", connectionId = "builtin:sandboxer") =>
-      await bridge.dispatchBridgeOperation(
-        token,
-        { connectionId, ...(threadId === undefined ? {} : { threadId }) },
-        "tools/call",
-        { name, arguments: {} },
-      );
-
-    // A thread's native bridge names only the thread.
-    await call("thread-native");
-    expect(recordCreatedSandbox).toHaveBeenLastCalledWith(expect.objectContaining({
-      connectionId: "builtin:sandboxer",
-      sandboxId: "sb_abc123",
-      name: "pwragent-feat-x",
-      threadId: "thread-native",
-    }));
-    expect(recordCreatedSandbox.mock.calls[0]?.[0]).not.toHaveProperty("backend");
-
-    // Not recorded: other tools, other connections, Settings discovery (no
-    // thread), and PwrAgent's own cleanup sessions.
-    await call("thread-native", "list_sandboxes");
-    await call("thread-native", "create_sandbox", "pwrsnap");
-    await call(undefined);
-    await call(JSON.stringify(["pwragent-cleanup", "codex", "thread-1"]));
-    expect(recordCreatedSandbox).toHaveBeenCalledTimes(1);
-
-    // A failed create records nothing, and the result still reaches the caller.
-    callTool.mockResolvedValueOnce({ isError: true, content: [{ type: "text", text: created }] } as never);
-    await expect(call("thread-native")).resolves.toMatchObject({ isError: true });
-    expect(recordCreatedSandbox).toHaveBeenCalledTimes(1);
-
-    // A recorder failure never fails the tool call.
-    recordCreatedSandbox.mockImplementationOnce(() => {
-      throw new Error("database is locked");
-    });
-    await expect(call("thread-native")).resolves.toMatchObject({
-      content: [{ type: "text", text: created }],
-    });
   });
 
   it("reads a PwrSnap image only through the live session that returned it to its thread", async () => {
@@ -1013,7 +932,6 @@ describe("McpConnectionGatewayService", () => {
       serverUrl: "https://mcp.atlassian.com/v2/mcp",
     });
     const service = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
       registry,
       settings: createSettings(),
       leaseManager: null,
@@ -1082,7 +1000,6 @@ describe("McpConnectionGatewayService", () => {
       serverUrl: "https://mcp.datadoghq.com/mcp",
     });
     const service = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
       registry,
       settings: createSettings(),
       leaseManager: null,
@@ -1118,7 +1035,6 @@ describe("McpConnectionGatewayService", () => {
       serverUrl: "https://mcp.datadoghq.com/mcp",
     });
     const service = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
       registry,
       settings: createSettings(),
       leaseManager: null,
@@ -1203,7 +1119,6 @@ describe("McpConnectionGatewayService", () => {
         });
       });
       const service = new McpConnectionGatewayService({
-        sandboxer: sandboxerStub(),
         registry,
         settings,
         fetchFn,
@@ -1248,7 +1163,6 @@ describe("McpConnectionGatewayService", () => {
         serverUrl: "https://mcp.datadoghq.com/mcp",
       });
       const service = new McpConnectionGatewayService({
-        sandboxer: sandboxerStub(),
         gatewayEnabled: params.gatewayEnabled ?? (() => true),
         registry,
         settings: createSettings(),
@@ -1412,7 +1326,6 @@ describe("McpConnectionGatewayService", () => {
       serverUrl: "https://mcp.datadoghq.com/mcp",
     });
     const service = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
       registry,
       settings: createSettings(),
       leaseManager: null,
@@ -1441,42 +1354,9 @@ describe("McpConnectionGatewayService", () => {
     ).rejects.toThrow("Unknown MCP connection");
   });
 
-  it("stores Sandboxer cleanup on PR close through the owner broker, on by default", async () => {
-    const registry = temporaryRegistry();
-    const service = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
-      registry,
-      settings: createSettings(),
-      leaseManager: null,
-    });
-    services.push(service);
-    const broker = service as unknown as {
-      dispatchBrokerOperation: (op: unknown, params: unknown) => Promise<unknown>;
-    };
-
-    expect(service.isSandboxerCleanupOnPrCloseEnabled()).toBe(true);
-    await expect(
-      service.setSandboxerCleanupOnPrClose(false),
-    ).resolves.toMatchObject({
-      id: "builtin:sandboxer",
-      sandboxerCleanupOnPrClose: false,
-    });
-    expect(service.isSandboxerCleanupOnPrCloseEnabled()).toBe(false);
-    await expect(
-      broker.dispatchBrokerOperation("broker/set-sandboxer-cleanup-on-pr-close", {
-        enabled: true,
-      }),
-    ).resolves.toMatchObject({ sandboxerCleanupOnPrClose: true });
-    expect(service.isSandboxerCleanupOnPrCloseEnabled()).toBe(true);
-    await expect(
-      broker.dispatchBrokerOperation("broker/set-sandboxer-cleanup-on-pr-close", {}),
-    ).rejects.toThrow("Invalid Sandboxer cleanup on PR close request.");
-  });
-
   it("offers pasted Linear images through enabled Linear connections until the profile turns it off", async () => {
     const registry = temporaryRegistry();
     const service = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
       registry,
       settings: createSettings(),
       leaseManager: null,
@@ -1507,15 +1387,13 @@ describe("McpConnectionGatewayService", () => {
     ).rejects.toThrow("Invalid Linear paste images request.");
   });
 
-  it("announces each change to this instance's windows, including a Sandboxer answer that changed", async () => {
+  it("announces each change to this instance's windows", async () => {
     const registry = temporaryRegistry();
     const connection = registry.create({
       displayName: "Datadog",
       serverUrl: "https://mcp.datadoghq.com/mcp",
     });
-    const sbxStatus = vi.fn(async () => '{"signedIn":false}');
     const service = new McpConnectionGatewayService({
-      sandboxer: new SandboxerConnection(sbxStatus),
       registry,
       settings: createSettings(),
       leaseManager: null,
@@ -1527,31 +1405,18 @@ describe("McpConnectionGatewayService", () => {
     const changes: string[][] = [];
     const stop = service.onConnectionsChanged((event) => changes.push(event.connectionIds));
 
-    // The first answer is news; the same answer again is not.
-    await service.listConnections({ sandboxerStatusMaxAgeMs: 0 });
-    await service.listConnections({ sandboxerStatusMaxAgeMs: 0 });
-    expect(sbxStatus).toHaveBeenCalledTimes(2);
-    expect(changes).toEqual([["builtin:sandboxer"]]);
-    // A list without a max age keeps the ordinary cache.
-    await service.listConnections();
-    expect(sbxStatus).toHaveBeenCalledTimes(2);
-    sbxStatus.mockResolvedValue('{"signedIn":true,"apiReachable":true}');
-    await broker.dispatchBrokerOperation("broker/list", { sandboxerStatusMaxAgeMs: 0 });
-    expect(changes).toEqual([["builtin:sandboxer"], ["builtin:sandboxer"]]);
-
     // Mutations, whether made here or forwarded by another instance. A
     // failed one announces nothing.
-    changes.length = 0;
-    await service.setSandboxerCleanupOnPrClose(false);
+    await service.setBoatCleanupOnPrClose(false);
     await broker.dispatchBrokerOperation("broker/set-enabled", {
       connectionId: connection.id,
       enabled: false,
     });
     await expect(service.setConnectionEnabled("ghost", true)).rejects.toThrow();
-    expect(changes).toEqual([["builtin:sandboxer"], [connection.id]]);
+    expect(changes).toEqual([["builtin:boat"], [connection.id]]);
 
     stop();
-    await service.setSandboxerCleanupOnPrClose(true);
+    await service.setBoatCleanupOnPrClose(true);
     expect(changes).toHaveLength(2);
   });
 
@@ -1562,7 +1427,6 @@ describe("McpConnectionGatewayService", () => {
       serverUrl: "https://mcp.datadoghq.com/mcp",
     });
     const service = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
       registry,
       settings: createSettings(),
       leaseManager: null,
@@ -1605,7 +1469,6 @@ describe("McpConnectionGatewayService", () => {
     });
     const registry = temporaryRegistry();
     const service = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
       registry,
       settings: createSettings(),
       remoteSecrets,
@@ -1664,7 +1527,6 @@ describe("McpConnectionGatewayService", () => {
     });
     const openExternal = vi.fn(async () => undefined);
     const service = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
       registry,
       settings: createSettings(),
       openExternal,
@@ -1751,7 +1613,6 @@ describe("McpConnectionGatewayService", () => {
     });
     const registry = temporaryRegistry();
     const service = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
       registry,
       settings,
       fetchFn,
@@ -1847,7 +1708,6 @@ describe("McpConnectionGatewayService", () => {
     };
     const registry = temporaryRegistry();
     const service = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
       registry,
       settings,
       fetchFn: vi.fn(async () => new Response("server down", { status: 503 })),
@@ -1878,7 +1738,6 @@ describe("McpConnectionGatewayService", () => {
     // Transient vault read failure on a cold service instance must fail explicitly
     // and NOT permanently cache a secretless coordinator.
     const freshService = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
       registry,
       settings,
       leaseManager: null,
@@ -1918,7 +1777,6 @@ describe("McpConnectionGatewayService", () => {
   it("isolates concurrent openPwrAgentToolSession grants even when callers share a scopeKey", async () => {
     const registry = temporaryRegistry();
     const service = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
       settings: createSettings(),
       registry,
       leaseManager: null,

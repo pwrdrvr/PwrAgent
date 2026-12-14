@@ -1288,6 +1288,7 @@ function threadSummariesEqual(
     left.queueHeld === right.queueHeld &&
     left.dependencyWaiting === right.dependencyWaiting &&
     left.dependencyReview === right.dependencyReview &&
+    left.dependencyBlocked === right.dependencyBlocked &&
     left.parentThreadId === right.parentThreadId &&
     left.parentThreadBackend === right.parentThreadBackend &&
     left.parentThreadInstanceId === right.parentThreadInstanceId &&
@@ -7782,6 +7783,7 @@ export function useThreadNavigation(
       target: readRendererFederationTarget(),
       signal: actionAbortControllerRef.current.signal,
       includeWorkspaceConfiguration: true,
+      workspaceDirectoryScope: "primary",
     });
     const primary = getThreadPrimaryDirectory(detail.thread);
     const status = detail.workspaceDirectories?.find(

@@ -250,6 +250,13 @@ function mergeSearchResults(
       byKey.set(result.identityKey, result);
       continue;
     }
+    const secondaryLeads = result.score > existing.score && existing.score <= 0;
+    const mergedReasons = secondaryLeads
+      ? [...result.matchReasons, ...existing.matchReasons]
+      : [...existing.matchReasons, ...result.matchReasons];
+    const mergedSnippets = secondaryLeads
+      ? [...result.snippets, ...existing.snippets]
+      : [...existing.snippets, ...result.snippets];
     byKey.set(result.identityKey, {
       ...existing,
       score: Math.max(existing.score, result.score),
@@ -259,11 +266,43 @@ function mergeSearchResults(
           : existing.confidence === "medium" || result.confidence === "medium"
             ? "medium"
             : "low",
-      matchReasons: [...existing.matchReasons, ...result.matchReasons],
-      snippets: [...existing.snippets, ...result.snippets],
+      matchReasons: dedupeMatchReasons(mergedReasons),
+      snippets: dedupeSnippets(mergedSnippets),
     });
   }
-  return [...byKey.values()].sort((left, right) => right.score - left.score);
+  return [...byKey.values()].sort((left, right) =>
+    right.score - left.score
+    || (right.updatedAt ?? right.createdAt ?? 0) - (left.updatedAt ?? left.createdAt ?? 0)
+    || left.identityKey.localeCompare(right.identityKey),
+  );
+}
+
+function dedupeMatchReasons(
+  reasons: ThreadSearchResult["matchReasons"],
+): ThreadSearchResult["matchReasons"] {
+  const seen = new Set<string>();
+  const deduped: ThreadSearchResult["matchReasons"] = [];
+  for (const reason of reasons) {
+    const key = `${reason.kind}:${reason.field ?? ""}:${reason.value ?? ""}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    deduped.push(reason);
+  }
+  return deduped;
+}
+
+function dedupeSnippets(
+  snippets: ThreadSearchResult["snippets"],
+): ThreadSearchResult["snippets"] {
+  const seen = new Set<string>();
+  const deduped: ThreadSearchResult["snippets"] = [];
+  for (const snippet of snippets) {
+    const key = `${snippet.scope}:${snippet.field ?? ""}:${snippet.turnId ?? ""}:${snippet.text}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    deduped.push(snippet);
+  }
+  return deduped;
 }
 
 function emptyContentSearchResponse(): ThreadContentSearchResponse {

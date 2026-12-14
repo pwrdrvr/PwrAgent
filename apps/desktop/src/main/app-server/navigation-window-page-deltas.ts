@@ -1,7 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import { NAVIGATION_QUERY_MAX_RESULT_BYTES, type NavigationQueryPage } from "@pwragent/shared/contracts/navigation";
 import { NAVIGATION_WINDOW_PROJECT_PROOF_LIMIT, sharedNavigationThreadKeyBytes } from "@pwragent/shared/navigation-metadata-dependencies";
-import { navigationQueryPageBudgetBytes } from "@pwragent/shared/navigation-remote-owner";
+import {
+  NAVIGATION_REMOTE_OWNER_MAX_BYTES,
+  navigationQueryPageBudgetBytes,
+  navigationRemoteOwnerBytes,
+} from "@pwragent/shared/navigation-remote-owner";
 import { navigationPageFingerprints, navigationPageSlots, type PageFingerprints } from "../navigation-page-slots";
 
 type Baseline = PageFingerprints & { scope: string; token: string };
@@ -63,8 +67,14 @@ export class NavigationWindowPageDeltas {
       }
     }
     if (page.remoteOwner) result.windowPagePatch!.ownerContentBytes = navigationQueryPageBudgetBytes(page);
-    if ((result.remoteOwner ? Buffer.byteLength(JSON.stringify(result)) : navigationQueryPageBudgetBytes(result))
-      > NAVIGATION_QUERY_MAX_RESULT_BYTES) return page;
+    const resultOwnerBytes = result.remoteOwner
+      ? (() => {
+          const { remoteOwner: _owner, ...content } = result;
+          return Buffer.byteLength(JSON.stringify(content), "utf8");
+        })()
+      : navigationQueryPageBudgetBytes(result);
+    if (resultOwnerBytes > NAVIGATION_QUERY_MAX_RESULT_BYTES
+      || navigationRemoteOwnerBytes(result) > NAVIGATION_REMOTE_OWNER_MAX_BYTES) return page;
     this.baselines.delete(consumer);
     if (this.baselines.size >= 128) this.baselines.delete(this.baselines.keys().next().value!);
     this.baselines.set(consumer, { token, scope, ...fingerprints });

@@ -369,11 +369,25 @@ export class CodexModelProviderCatalog {
     } finally {
       await runtime?.close();
     }
-    if (provider.toolDiscovery === "portable") {
+    const autoVerifyPortable = !responsesError
+      && discovery?.ok !== true
+      && provider.compatibility !== "bonsai"
+      && Boolean(this.options.verifyPortable);
+    if (provider.toolDiscovery === "portable" || autoVerifyPortable) {
       try {
         if (!this.options.verifyPortable) throw new Error("Portable discovery testing is unavailable on this instance.");
-        const checked = await this.options.verifyPortable({ ...provider, models: [probeModel],
-          modelMetadata: [{ ...models.find(model => model.id === probeModel), ...provider.modelMetadata?.find(model => model.id === probeModel), id: probeModel }] }, apiKey);
+        const discoveredModel = models.find((model) => model.id === probeModel);
+        const savedModel = provider.modelMetadata?.find((model) => model.id === probeModel);
+        const checked = await this.options.verifyPortable({
+          ...provider,
+          models: [probeModel],
+          modelMetadata: [{
+            ...discoveredModel,
+            ...savedModel,
+            ...(discoveredModel?.contextWindow === undefined ? {} : { contextWindow: discoveredModel.contextWindow }),
+            id: probeModel,
+          }],
+        }, apiKey);
         portableDiscovery = { ok: true, model: probeModel, ...checked };
       } catch (error) {
         portableDiscovery = { ok: false, model: probeModel, requests: 0, error: redactSecret(errorMessage(error), apiKey) };

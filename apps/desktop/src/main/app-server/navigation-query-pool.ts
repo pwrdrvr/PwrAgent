@@ -13,11 +13,16 @@ import type {
 import type { ListScheduledThreadActionsResponse } from "@pwragent/shared/contracts/scheduled-thread-actions";
 import { isThreadLinkNavigationQuery, NAVIGATION_QUERY_MAX_RESULT_BYTES } from "@pwragent/shared/contracts/navigation";
 import { NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD } from "@pwragent/shared/navigation-query-events";
-import { navigationQueryPageBudgetBytes } from "@pwragent/shared/navigation-remote-owner";
+import {
+  NAVIGATION_REMOTE_OWNER_MAX_BYTES,
+  navigationQueryPageBudgetBytes,
+  navigationQueueProjectionBudgetBytes,
+  navigationSelectedDetailBudgetBytes,
+} from "@pwragent/shared/navigation-remote-owner";
 import { isExplicitSettledPrRequest, navigationQueryKey } from "@pwragent/owner-core/navigation-query-projection";
 import { getMainLogger } from "../log";
 import { NavigationQueryError } from "./navigation-query-store";
-import { navigationQueryShowsStacks } from "./navigation-query-stack-demand";
+import { isArchivePlanningQuery, navigationQueryShowsStacks } from "./navigation-query-stack-demand";
 
 const MAX_QUERIES = 8;
 const LOCAL_RESERVED_QUERIES = 2;
@@ -152,7 +157,7 @@ export class NavigationQueryPool {
         admission === "outbound-demand",
         isExplicitSettledPrRequest(params.request),
         navigationQueryShowsStacks(params.request.query, params.request.consumer),
-        params.request.query.kind === "group-members" && params.request.readReason === "pins",
+        isArchivePlanningQuery(params.request),
         navigationQueryKey(params.request)]),
       operationKey: JSON.stringify([params.request.cursor ?? null, params.request.anchor ?? null,
         params.request.completeBaselineRevision ?? null, params.request.retainedRange ?? null, params.request.pageSize ?? 100]),
@@ -194,6 +199,7 @@ export class NavigationQueryPool {
     kind: Query["kind"];
     queryKind?: Query["queryKind"];
     consumer?: string;
+    scopeKey?: string;
     summaryRevision?: number;
     threadLinkAdmission?: ThreadLinkAdmission;
     detailResource?: "stackLayers";
@@ -207,8 +213,13 @@ export class NavigationQueryPool {
   }): Promise<T> {
     const startedAt = Date.now();
     let observedRead: Read | undefined;
+    const fromFederation = params.scopeKey?.startsWith("federation:") === true;
+    const origin = fromFederation ? "federation" : "local";
+    const requester = fromFederation ? params.scopeKey!.slice("federation:".length) : "local";
     const diagnosticFields = (outcome: "ok" | "error", extra: Record<string, unknown> = {}): Record<string, unknown> => ({
       kind: params.kind,
+      origin,
+      requester,
       ...(params.queryKind ? { queryKind: params.queryKind } : {}),
       ...(params.consumer ? { consumer: params.consumer } : {}),
       ...(params.detailResource ? { detailResource: params.detailResource } : {}),
@@ -520,10 +531,20 @@ export class NavigationQueryPool {
       const localPage = params.query.kind === "query" && !("remoteOwner" in page && page.remoteOwner);
       const bytes = localPage ? navigationQueryPageBudgetBytes(page as NavigationQueryPage)
         : Buffer.byteLength(JSON.stringify(page), "utf8");
-      // The budget is the owner's content. A viewer's `remoteOwner` block is
-      // retained and counted below, but it has its own cap.
-      if ((params.query.kind === "query" && !localPage ? navigationQueryPageBudgetBytes(page as NavigationQueryPage) : bytes)
-        > NAVIGATION_QUERY_MAX_RESULT_BYTES) {
+      // The budget is the owner's content. Viewer-stamped metadata (`remoteOwner`,
+      // remote `ref.ownerInstanceId`, and `thread.federation`) is retained and
+      // counted in `bytes` below, but has its own cap.
+      const ownerBytes = params.query.kind === "query"
+        ? (localPage ? bytes : navigationQueryPageBudgetBytes(page as NavigationQueryPage))
+        : isRemote && params.query.kind === "detail"
+          ? navigationSelectedDetailBudgetBytes(page as NavigationSelectedDetailResponse)
+          : isRemote && params.query.kind === "queue"
+            ? navigationQueueProjectionBudgetBytes(page as NavigationQueueProjection)
+            : bytes;
+      const viewerExactStampOverflow = isRemote
+        && (params.query.kind === "detail" || params.query.kind === "queue")
+        && bytes - ownerBytes > NAVIGATION_REMOTE_OWNER_MAX_BYTES;
+      if (ownerBytes > NAVIGATION_QUERY_MAX_RESULT_BYTES || viewerExactStampOverflow) {
         throw new NavigationQueryError("navigation_item_too_large", "Navigation page exceeds its result budget.");
       }
       if (params.read.loadedAt !== params.query.invalidationSequence) {

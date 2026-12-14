@@ -37,7 +37,7 @@ const parentKey = (thread: NavigationThreadSummary) => thread.parentThreadId
       ownerInstanceId: thread.parentThreadInstanceId ?? (thread.federation?.ref.target.scope === "remote" ? thread.federation.ref.target.instanceId : undefined) }) : undefined;
 // The Attention card's conditional rows, each counted over Attention members
 // with its scope's own predicate, as the owner counts them.
-const scopeCount = (threads: readonly NavigationThreadSummary[], scope: "question" | "failed" | "held" | "delivery" | "waiting", now: number) => {
+const scopeCount = (threads: readonly NavigationThreadSummary[], scope: "question" | "failed" | "held" | "delivery" | "blocked" | "waiting", now: number) => {
   const count = threads.filter((thread) => isNavigationThreadInAttention(thread, { now })
     && navigationThreadInAttentionScope(thread, scope, { now })).length;
   return count ? { [scope]: count } : {};
@@ -49,9 +49,11 @@ const counts = (threads: readonly NavigationThreadSummary[], now = Date.now()) =
   unread: threads.filter((thread) => thread.inbox.inInbox).length,
   // A held message keeps a read thread to review, as an approval does.
   review: threads.filter((thread) => thread.threadStatus !== "active" && (thread.inbox.inInbox
-    || ((thread.queueHeld === true || thread.dependencyReview === true) && !(thread.settledAt !== undefined && !thread.pinnedRank)))).length,
+    || ((thread.queueHeld === true || thread.dependencyReview === true || thread.dependencyBlocked === true)
+      && !(thread.settledAt !== undefined && !thread.pinnedRank)))).length,
   ...scopeCount(threads, "question", now), ...scopeCount(threads, "failed", now),
-  ...scopeCount(threads, "held", now), ...scopeCount(threads, "delivery", now), ...scopeCount(threads, "waiting", now) });
+  ...scopeCount(threads, "held", now), ...scopeCount(threads, "delivery", now),
+  ...scopeCount(threads, "blocked", now), ...scopeCount(threads, "waiting", now) });
 
 /** Test-owned complete population projected into the same independently paged collections as the owner. */
 export function navigationQueryFixture(
@@ -346,6 +348,7 @@ export function navigationQueryFixture(
         ...(thread.queueHeld ? { queueHeld: true as const } : {}),
         ...(thread.dependencyWaiting ? { dependencyWaiting: true as const } : {}),
         ...(thread.dependencyReview ? { dependencyReview: true as const } : {}),
+        ...(thread.dependencyBlocked ? { dependencyBlocked: true as const } : {}),
         parentThreadId: thread.parentThreadId,
         ...(thread.agent ? { agent: {
           name: thread.agent.name,

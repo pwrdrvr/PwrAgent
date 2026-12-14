@@ -2143,6 +2143,28 @@ describe("federation send backpressure", () => {
     expect(raw.listenerCount("drain")).toBe(0);
     expect(raw.listenerCount("close")).toBe(0);
   });
+
+  it("polls instead of stalling 250ms when raw socket has writableNeedDrain === false", async () => {
+    const raw = Object.assign(new EventEmitter(), { writableNeedDrain: false });
+    const socket = {
+      bufferedAmount: 512,
+      readyState: WebSocket.OPEN,
+      _socket: raw,
+    };
+    let resolved = false;
+    const waiting = waitForFederationSendCapacity(socket, 0).then(() => {
+      resolved = true;
+    });
+
+    await Promise.resolve();
+    expect(resolved).toBe(false);
+    expect(raw.listenerCount("drain")).toBe(0);
+
+    socket.bufferedAmount = 0;
+    await vi.advanceTimersByTimeAsync(5);
+    await waiting;
+    expect(resolved).toBe(true);
+  });
 });
 
 /**

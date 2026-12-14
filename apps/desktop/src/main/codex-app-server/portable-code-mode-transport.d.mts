@@ -24,3 +24,8 @@ export function translateCodeModeRequest(request: Record<string, unknown>): {
   translateEvent: (value: Record<string, unknown>) => Record<string, unknown> | null;
 };
 export function portableThreadRequest(message: string): string;
+export function createPortableSseFrameParser(maxBytes?: number): {
+  push: (chunk: Uint8Array | string) => string[];
+  finish: () => string[];
+  readonly scannedChars: number;
+};

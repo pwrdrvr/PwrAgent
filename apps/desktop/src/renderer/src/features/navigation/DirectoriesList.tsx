@@ -84,7 +84,6 @@ import {
   type SignalCountTone,
 } from "../../components/SignalCount";
 import {
-  getSubthreadDisclosureCount,
   hasNativeSubAgents,
   isSubthreadSectionCollapsed,
   NativeSubAgentsDisclosure,
@@ -101,7 +100,12 @@ import {
   useNavigationDirectoryDisclosure,
   type NavigationDirectoryDisclosure,
 } from "../../lib/useNavigationDirectoryDisclosure";
-import { canFoldSubthreads, ordinaryChildCountOf } from "./subthread-trays";
+import {
+  canFoldSubthreads,
+  getSubthreadDisclosureCount,
+  ordinaryChildCountOf,
+  subthreadTrayContent,
+} from "./subthread-trays";
 import { useDirectoryTrays } from "./useDirectoryTrays";
 import {
   indexStartingSubthreads,
@@ -255,6 +259,7 @@ type DirectoriesListProps = {
   ) => void;
   onPrefetchPullRequests?: (thread: NavigationThreadSummary) => void;
   onPrefetchGitWorkingState?: (thread: NavigationThreadSummary) => void;
+  onPrefetchTranscript?: (thread: NavigationThreadSummary) => void;
   /** One PR from its chip, or every PR from Detach all. */
   onDetachPullRequests?: (
     thread: NavigationThreadSummary,
@@ -1631,11 +1636,13 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
       // A starting child opens its tray: the created thread does the same when
       // it lands, so the row is already where it will be.
       const startsSubthread = trayEntries.length > children.length;
-      if (
-        (((ordinaryChildCounts.get(parentKey) ?? parent.ordinaryChildCount ?? children.length) === 0 && !hasParentNativeSubAgents)
-          || subthreadsCollapsed)
-        && !startsSubthread
-      ) {
+      const content = subthreadTrayContent({
+        ordinaryChildCount: getSubthreadDisclosureCount(parent, children.length, ordinaryChildCounts.get(parentKey)),
+        hasNativeSubAgents: hasParentNativeSubAgents,
+        collapsed: subthreadsCollapsed,
+        startsSubthread,
+      });
+      if (!content.drawn) {
         return null;
       }
       // The child tray is a user-ordered section (subthreadOrder). Its
@@ -1656,14 +1663,15 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
         // `role="list"` there fails `aria-required-children` — list owns only
         // listitem. This is the `<li><ul>...</ul></li>` shape.
         <div className="directory-row__threads-slot" role="listitem">
-          <div className="subthread-list subthread-list--compact" role="list" aria-label={`Sub-threads of ${parent.title}`} data-subthread-tray={parentKey}>
+          {/* A folded tray, or one with only sub-agents, holds no thread rows. */}
+          <div className="subthread-list subthread-list--compact" role="list" aria-label={`${content.childRows ? "Sub-threads" : "Sub-agents"} of ${parent.title}`} data-subthread-tray={parentKey}>
             {/* The parent's own workers lead its tray. Trailing them after every
                 child read as the last child's workers and buried them under a
                 long child list. */}
             {hasParentNativeSubAgents ? (
               <NativeSubAgentsDisclosure compact thread={parent} />
             ) : null}
-            {trayEntries.flatMap((entry) => {
+            {content.childRows ? trayEntries.flatMap((entry) => {
               if (entry.kind === "starting") {
                 return [
                   <PendingThreadRow
@@ -1729,6 +1737,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
                 onDetachPullRequests={props.onDetachPullRequests}
                 onPrefetchPullRequests={props.onPrefetchPullRequests}
                 onPrefetchGitWorkingState={props.onPrefetchGitWorkingState}
+                onPrefetchTranscript={props.onPrefetchTranscript}
                 onRevealSelectedThreadComplete={
                   props.onRevealSelectedThreadComplete
                 }
@@ -1753,8 +1762,8 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
               ...trays.pagesAfter(childKey).flatMap((pageParent) =>
                 renderSubthreadPages(pageParent, props.pagedNavigation)),
               ];
-            })}
-            {renderSubthreadPages(parent, props.pagedNavigation)}
+            }) : null}
+            {content.childRows ? renderSubthreadPages(parent, props.pagedNavigation) : null}
           </div>
         </div>
       );
@@ -1830,7 +1839,6 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
       hasUnpinnedRows: directoryUnpinnedThreadCount > 0
         || (startingRootSlot === "unpinned" && startingRootThreads.length > 0),
       pinnedRootCount: directory.pinnedRootCount ?? 0,
-      hasLowerSection,
       collapsed: directory.directoryThreadsCollapsed,
       reopenedFromDivider: unpinnedReopenedKeysRef.current.has(directory.key),
     });
@@ -1937,6 +1945,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
             onDetachPullRequests={props.onDetachPullRequests}
             onPrefetchPullRequests={props.onPrefetchPullRequests}
             onPrefetchGitWorkingState={props.onPrefetchGitWorkingState}
+            onPrefetchTranscript={props.onPrefetchTranscript}
             onRevealSelectedThreadComplete={props.onRevealSelectedThreadComplete}
             onSelectThread={selectThread}
             onSetReaction={props.onSetReaction}
@@ -2488,6 +2497,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
                           onDetachPullRequests={props.onDetachPullRequests}
                           onPrefetchPullRequests={props.onPrefetchPullRequests}
                           onPrefetchGitWorkingState={props.onPrefetchGitWorkingState}
+                          onPrefetchTranscript={props.onPrefetchTranscript}
                           onRevealSelectedThreadComplete={
                             props.onRevealSelectedThreadComplete
                           }

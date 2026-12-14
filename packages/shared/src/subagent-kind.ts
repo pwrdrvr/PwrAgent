@@ -22,6 +22,12 @@ export function shortSubAgentThreadId(threadId: string): string {
 /** A Codex native worker's card; the id after it is the worker's thread id. */
 export const CODEX_NATIVE_SUBAGENT_MONITOR_ID_PREFIX = "codex-native:";
 
+/** A Codex Guardian auto-approval review sub-agent; counted under system helpers. */
+export const CODEX_GUARDIAN_SUBAGENT_MONITOR_ID_PREFIX = "system:codex-guardian:";
+
+/** A Codex-spawned native code-review sub-agent thread not started via PwrAgent review/start. */
+export const CODEX_REVIEW_SUBAGENT_MONITOR_ID_PREFIX = "review:codex:";
+
 export function isCodexNativeSubAgent(subAgent: Pick<ThreadSubAgentSummary, "monitorId">): boolean {
   return subAgent.monitorId.startsWith(CODEX_NATIVE_SUBAGENT_MONITOR_ID_PREFIX);
 }

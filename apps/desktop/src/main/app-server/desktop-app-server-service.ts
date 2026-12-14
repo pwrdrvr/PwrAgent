@@ -1,6 +1,11 @@
 import { getResourceCheckoutService } from "../resource-checkouts/checkout-runtime";
 import { evaluateDesktopProviderAutomationPolicy } from "../settings/provider-automation-policy-service";
 import { navigationPathIdentity } from "@pwragent/shared/directory-navigation";
+import {
+  applyThreadReactionMutation,
+  diffThreadReactionsForRemoteSync,
+  type ThreadReactionMutation,
+} from "@pwragent/shared/thread-reactions";
 import { IterableMapper } from "@shutterstock/p-map-iterable";
 import type { AgentMemoryRequest, AgentMemoryResult } from "@pwragent/shared/contracts/agent-memory";
 import { DesktopDirectoryGitStatus } from "./desktop-directory-git-status";
@@ -31,9 +36,9 @@ import type { DesktopAutomaticArchiveRetiredNotice } from "@pwragent/shared/thre
 import { remoteTurnHint, type RemoteTurnSelection } from "./thread-dependency-remote-turns";
 import { assertMergeNotHeld, blockingMergeDependencies, resolveMergePullRequest } from "./thread-dependency-merge-hold";
 import {
-  appendPeerDependents, collectPeerActiveDependencies, hasPeerNoticeOwners, hintPeerPrerequisiteOwners,
+  appendPeerDependents, collectPeerActiveDependencies, compactAgentDependencyResponse, hasPeerNoticeOwners, hintPeerPrerequisiteOwners,
   invalidatePeerActiveDependencies, manageRemoteThreadDependencies, markPeerWaitsOnSettledThreadsDone, notePeerNoticesSent,
-  PeerNamedThreads, peerNoticeWaitsToTell, SentPeerNotices, untoldThreadsNamedByPeer,
+  PeerNamedThreads, peerNoticeWaitsToTell, SentPeerNotices, stripContinuationField, untoldThreadsNamedByPeer,
   dependencyTurnSnapshot, readFederationThreadDependenciesRequest, readRemoteDependencyTurn,
 } from "./thread-dependencies-federation";
 import { detachOwnedThreadDirectory } from "../app-server/thread-directory-detach";
@@ -300,6 +305,7 @@ import {
   type ProjectForgeAutomationResolution,
 } from "../app-server/project-forge-automation-index";
 import { getThreadTodoService, readProjectMergeMethodPreference, readThreadTodoPlacement, setThreadTodoMergeOfferGate } from "../thread-todos/thread-todo-runtime";
+import { dependencyHoldCardPrefix, dependencyHoldCards } from "./thread-dependency-hold-cards";
 import { archiveCandidateProtectionReason } from "../app-server/thread-archive-sweeper";
 import { threadArtifactDirectory } from "../app-server/thread-assets";
 import { readFederatedThreadFamilyPricing } from "../app-server/thread-family-pricing";
@@ -644,11 +650,11 @@ import { undoLocalThreadPlacement } from "./thread-placement-undo";
 import { markLocalThreadSeen, markLocalThreadsSeen } from "../app-server/mark-local-thread-seen";
 import { createThreadReviewStorage, createThreadTodoStorage, getAppScheduledThreadActionStore, getAppStateMode } from "../storage/desktop-runtime-storage";
 import {
-  SandboxerPrCleanupService,
+  SandboxPrCleanupService,
   formatSandboxCleanupLines,
   summarizeSandboxCleanup,
   type SandboxCleanupReport,
-} from "../mcp-connections/sandboxer-pr-cleanup";
+} from "../mcp-connections/sandbox-pr-cleanup";
 import { getMcpConnectionGatewayService } from "../mcp-connections/mcp-connection-gateway-service";
 import {
   listModelSettingsRecents,
@@ -685,7 +691,7 @@ import {
 import { getDesktopNavigationQueryStore } from "../app-server/navigation-query-store";
 import { searchNavigationOwners } from "../app-server/navigation-jump-search";
 import { appendViewerNavigationPins, archivedRemoteThreadPinMounts, attachRemoteThreadsToLocalDirectories, loadViewerNavigationPins, loadViewerWatchedNavigationRows } from "../app-server/navigation-viewer-pins";
-import { awaitStartupProviderCoverage, isSidebarDisplayQuery, nonLiveNavigationSummaryRevision, loadLocalNavigationQueryIndex, loadSidebarNavigationQueryIndex, navigationPullRequestProjection, isExplicitSettledPrRequest, navigationQueryShowsStacks } from "../app-server/navigation-query-source";
+import { awaitStartupProviderCoverage, isArchivePlanningQuery, isSidebarDisplayQuery, nonLiveNavigationSummaryRevision, loadLocalNavigationQueryIndex, loadSidebarNavigationQueryIndex, navigationPullRequestProjection, isExplicitSettledPrRequest, navigationQueryShowsStacks } from "../app-server/navigation-query-source";
 import { reconcileWindowsDirectoryAliases } from "../app-server/navigation-windows-directory-aliases";
 import { navigationDirectoriesWithActiveDemand, navigationLocalAncestryKnown, navigationSettledThreadResolver, type NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import { createThreadSettlementReader } from "./thread-settlement-placement";
@@ -1797,7 +1803,7 @@ class DesktopAppServerService {
   private ciApprovalPoller: ThreadDependencyCiRunPoller | undefined;
   /** The latest check of each run an approval card waits on. Memory only. */
   private readonly ciApprovalRuns = new Map<string, ThreadDependencyCiRunObservation>();
-  private sandboxerPrCleanup: SandboxerPrCleanupService | undefined;
+  private sandboxPrCleanup: SandboxPrCleanupService | undefined;
   private ownerNavigationActive = false;
   /** Archived threads whose peers' waits are marked done in the next batch. */
   private readonly pendingArchivedPeerThreads = new Set<string>();
@@ -2659,7 +2665,7 @@ class DesktopAppServerService {
         explicitSettledDemand: isExplicitSettledPrRequest(request) }),
       loadIndex: async () => {
         rpcOptions?.signal.throwIfAborted();
-        await awaitStartupProviderCoverage({ query: request.query, readReason: request.readReason,
+        await awaitStartupProviderCoverage({ query: request.query, consumer: request.consumer, readReason: request.readReason,
           deadlineAt: rpcOptions?.deadlineAt ?? request.deadlineAt, signal: rpcOptions?.signal });
         const summaries = request.inventory === "viewer"
           ? getDesktopFederationRuntime().remoteThreadSummaries() : undefined;
@@ -2668,18 +2674,20 @@ class DesktopAppServerService {
           const localInstanceId = pins.length ? (await getDesktopFederationRuntime().health()).instanceId : undefined;
           return (local: NavigationQueryIndex) => pins.length ? appendViewerNavigationPins({ ...local, localInstanceId }, pins) : local;
         };
+        const archivePlanning = request.query.kind === "group-members" || isArchivePlanningQuery(request);
         const params = {
           backend: request.backend,
           callerReason: "renderer-navigation-query",
           archiveDisplay: true,
-          useSavedStartupInventory: request.query.kind === "group-members",
-          reuseSettledLive: request.query.kind === "group-members",
+          useSavedStartupInventory: archivePlanning,
+          reuseSettledLive: archivePlanning,
           includeStacks: navigationQueryShowsStacks(request.query, request.consumer),
           signal: rpcOptions?.signal,
         };
+        const viewerPins = summaries && { source: summaries, prepare, appendsPins: true as const };
         const index = sidebar
-          ? await loadSidebarNavigationQueryIndex({ ...params, viewerPins: summaries && { source: summaries, prepare, appendsPins: true } })
-          : await loadLocalNavigationQueryIndex({ ...params, viewer: summaries && { source: summaries,
+          ? await loadSidebarNavigationQueryIndex({ ...params, viewerPins })
+          : await loadLocalNavigationQueryIndex({ ...params, viewerPins, viewer: summaries && { source: summaries,
             project: async (local) => (await prepare())(local) } });
         rpcOptions?.signal.throwIfAborted();
         if (summaries) {
@@ -2766,7 +2774,8 @@ class DesktopAppServerService {
         owner: request.federationTarget, ref: request.ref,
         identity: JSON.stringify([request.ref.backend, request.ref.threadId]),
         operation: JSON.stringify([request.knownRevision ?? null, request.probeWorkingStates === true,
-          request.includeWorkspaceConfiguration === true, request.collection ?? null, request.lookup ?? null]),
+          request.includeWorkspaceConfiguration === true, request.workspaceDirectoryScope ?? "all",
+          request.collection ?? null, request.lookup ?? null]),
         load: async (options) => {
           if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
             return getDesktopFederationRuntime().remoteNavigationSelectedDetail(request.federationTarget, request, options);
@@ -11716,7 +11725,7 @@ class DesktopAppServerService {
         });
       });
     void this.retryPendingSandboxCleanups().catch((error) => {
-      appServerLog.warn("sandboxer cleanup startup retry failed", {
+      appServerLog.warn("sandbox cleanup startup retry failed", {
         error: error instanceof Error ? error.message : String(error),
       });
     });
@@ -12240,7 +12249,7 @@ class DesktopAppServerService {
       const identity = parseThreadIdentityKey(threadKey);
       if (!identity) continue;
       void this.cleanupThreadSandboxesIfDone(identity.backend, identity.threadId)
-        .catch((error) => appServerLog.warn("sandboxer cleanup failed", {
+        .catch((error) => appServerLog.warn("sandbox cleanup failed", {
           threadKey,
           error: error instanceof Error ? error.message : String(error),
         }));
@@ -12248,7 +12257,7 @@ class DesktopAppServerService {
   }
 
   /**
-   * Release the Sandboxer sandboxes this thread created, but only once every
+   * Release the compute sandboxes this thread created, but only once every
    * PR attached to it has merged or closed. A thread with several PRs may
    * still be testing the open ones, and a thread with no attached PR has
    * nothing to say its work is done, so neither is touched. Detached PRs do
@@ -12259,7 +12268,7 @@ class DesktopAppServerService {
     threadId: string,
     watchPrKey?: string,
   ): Promise<SandboxCleanupReport | undefined> {
-    const service = this.getSandboxerPrCleanup();
+    const service = this.getSandboxPrCleanup();
     if (!service) return undefined;
     const threadKey = buildThreadIdentityKey(backend, threadId);
     const attachment = this.attachedPrsByThreadKey.get(threadKey);
@@ -12294,7 +12303,7 @@ class DesktopAppServerService {
 
   /** Startup: threads whose PRs all closed while a cleanup was pending. */
   private async retryPendingSandboxCleanups(): Promise<void> {
-    const service = this.getSandboxerPrCleanup();
+    const service = this.getSandboxPrCleanup();
     if (!service) return;
     const pendingThreadIds = new Set(service.threadIdsWithPending());
     if (pendingThreadIds.size === 0) return;
@@ -12306,11 +12315,11 @@ class DesktopAppServerService {
     }
   }
 
-  private getSandboxerPrCleanup(): SandboxerPrCleanupService | undefined {
+  private getSandboxPrCleanup(): SandboxPrCleanupService | undefined {
     if (!getAppStateMode()) return undefined;
-    if (!this.sandboxerPrCleanup) {
+    if (!this.sandboxPrCleanup) {
       const store = createThreadSandboxStorage();
-      this.sandboxerPrCleanup = new SandboxerPrCleanupService({
+      this.sandboxPrCleanup = new SandboxPrCleanupService({
         store,
         openTransport: async (params) =>
           await getMcpConnectionGatewayService().openPwrAgentToolSession({
@@ -12322,12 +12331,14 @@ class DesktopAppServerService {
             ]),
             signal: params.signal,
           }),
+        isSupportedConnection: (connectionId) =>
+          getMcpConnectionGatewayService().isSandboxCleanupSupported(connectionId),
         isEnabled: (connectionId) =>
           getMcpConnectionGatewayService().isSandboxCleanupOnPrCloseEnabled(connectionId),
         onReport: (report) => this.recordSandboxCleanup(report),
       });
     }
-    return this.sandboxerPrCleanup;
+    return this.sandboxPrCleanup;
   }
 
   private recordSandboxCleanup(report: SandboxCleanupReport): void {
@@ -12342,7 +12353,7 @@ class DesktopAppServerService {
     const skipped = report.entries.every((entry) => entry.action === "skipped");
     this.prActivity.record({
       category: "cleanup",
-      source: "Sandboxer cleanup",
+      source: "Sandbox cleanup",
       threadKeys: [threadKey],
       prKeys,
       tone: failed ? "error" : skipped ? "warning" : "ok",
@@ -12350,7 +12361,7 @@ class DesktopAppServerService {
         `${entry.sandboxId}: ${entry.action}${entry.detail ? ` (${entry.detail})` : ""}`
       ).join("; "),
     });
-    appServerLog.info("sandboxer cleanup", {
+    appServerLog.info("sandbox cleanup", {
       threadKey,
       summary: summarizeSandboxCleanup(report),
       sandboxes: report.entries.map((entry) => ({
@@ -12896,6 +12907,149 @@ class DesktopAppServerService {
       backend,
       threadId: request.threadId,
       reactions,
+    };
+  }
+
+  async mutateThreadReactions(request: {
+    backend?: AppServerBackendKind;
+    threadId: string;
+    mutation: ThreadReactionMutation;
+    dryRun?: boolean;
+    maxReactions?: number;
+  }): Promise<
+    | {
+        ok: true;
+        backend: AppServerBackendKind;
+        threadId: string;
+        previousReactions: string[];
+        reactions: string[];
+        changed: boolean;
+        added: string[];
+        removed: string[];
+      }
+    | {
+        ok: false;
+        code: "max_reactions_exceeded";
+        message: string;
+      }
+  > {
+    const backend = request.backend ?? "codex";
+    const store = this.getOverlayStore();
+    if (request.dryRun) {
+      const overlay = await store.getThreadOverlayState({
+        backend,
+        threadId: request.threadId,
+      });
+      const preview = applyThreadReactionMutation(overlay?.reactions, request.mutation, {
+        maxReactions: request.maxReactions,
+      });
+      if (!preview.ok) {
+        return {
+          ok: false,
+          code: preview.code,
+          message: preview.message,
+        };
+      }
+      return {
+        ok: true,
+        backend,
+        threadId: request.threadId,
+        previousReactions: preview.previousReactions,
+        reactions: preview.reactions,
+        changed: preview.changed,
+        added: preview.added,
+        removed: preview.removed,
+      };
+    }
+
+    let previousReactions: string[];
+    let reactions: string[];
+    let changed: boolean;
+    let added: string[];
+    let removed: string[];
+
+    if (store.mutateThreadReactions) {
+      const applied = await store.mutateThreadReactions({
+        backend,
+        threadId: request.threadId,
+        mutation: request.mutation,
+        maxReactions: request.maxReactions,
+      });
+      if (!applied.ok) {
+        return {
+          ok: false,
+          code: applied.code,
+          message: applied.message,
+        };
+      }
+      previousReactions = applied.previousReactions;
+      reactions = applied.reactions;
+      changed = applied.changed;
+      added = applied.added;
+      removed = applied.removed;
+    } else {
+      const overlay = await store.getThreadOverlayState({
+        backend,
+        threadId: request.threadId,
+      });
+      const planned = applyThreadReactionMutation(overlay?.reactions, request.mutation, {
+        maxReactions: request.maxReactions,
+      });
+      if (!planned.ok) {
+        return {
+          ok: false,
+          code: planned.code,
+          message: planned.message,
+        };
+      }
+      previousReactions = planned.previousReactions;
+      reactions = planned.reactions;
+      changed = planned.changed;
+      added = planned.added;
+      removed = planned.removed;
+      if (changed) {
+        const steps = diffThreadReactionsForRemoteSync(previousReactions, reactions);
+        for (const step of steps) {
+          const updated = await store.setThreadReaction({
+            backend,
+            threadId: request.threadId,
+            emoji: step.emoji,
+            present: step.present,
+          });
+          reactions = updated.reactions ?? [];
+        }
+      }
+    }
+
+    if (changed) {
+      logDebug("mutateThreadReactions", {
+        backend,
+        threadId: request.threadId,
+        action: request.mutation.action,
+        reactionCount: reactions.length,
+      });
+
+      await getDesktopBackendRegistry().publishLocalEvent({
+        backend,
+        notification: {
+          method: "thread/reactions/updated",
+          params: {
+            threadId: request.threadId,
+            reactions,
+          },
+        },
+      });
+    }
+
+    return {
+      ok: true,
+      backend,
+      threadId: request.threadId,
+      previousReactions,
+      reactions,
+      changed,
+      added,
+      removed,
     };
   }
 
@@ -13994,6 +14148,48 @@ class DesktopAppServerService {
   }
 
   /**
+   * A Waiting on you card's Mark done: the operator marks the held
+   * prerequisite done on this thread's own wait. The coordinator refuses one
+   * that is no longer open, and the card keeps that error.
+   */
+  async markHeldDependencyDone(request: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    dependencyId: string;
+    conditionIndex: number;
+  }): Promise<{ summary: string }> {
+    await this.manageLocalThreadDependencies({
+      action: "mark_done", backend: request.backend, threadId: request.threadId,
+      dependencyId: request.dependencyId, conditionIndex: request.conditionIndex,
+      note: "Marked done from its Waiting on you card", brief: true,
+    }, undefined, "operator");
+    return { summary: "Marked done" };
+  }
+
+  /**
+   * Raises a Waiting on you card for each prerequisite this wait holds on the
+   * operator, and withdraws the wait's other open ones. A card is a courtesy
+   * on top of the wait, so a failure is logged and never stops the wait.
+   */
+  private async syncDependencyHoldCards(dependency: ThreadDependency): Promise<void> {
+    try {
+      const desired = dependencyHoldCards(dependency);
+      const todos = getThreadTodoService();
+      // Only a card still to raise needs the thread's workspace.
+      const placement = desired.some((card) => !todos.findByDependency(card.dependencyId))
+        ? await readThreadTodoPlacement(getDesktopBackendRegistry(), dependency).catch(() => ({}))
+        : {};
+      todos.syncDependencyHoldCards({
+        backend: dependency.backend, threadId: dependency.threadId,
+        dependencyPrefix: dependencyHoldCardPrefix(dependency.id),
+        desired: desired.map((card) => ({ ...card, ...placement })),
+      });
+    } catch (error) {
+      appServerLog.warn("Continue After hold card sync failed", { threadId: dependency.threadId, error: String(error) });
+    }
+  }
+
+  /**
    * Add one hands-off rule to the thread's project, as the operator's click
    * on an agent's proposal card. A rule already there is a no-op; the list's
    * cap is a refusal, not a silent drop.
@@ -14827,7 +15023,7 @@ class DesktopAppServerService {
     this.refineryWriteChains.clear();
     this.inFlightLocalFactoryProjects = undefined;
     this.prStatusWatchCoordinator = undefined;
-    this.sandboxerPrCleanup = undefined;
+    this.sandboxPrCleanup = undefined;
     this.attachedPrsByThreadKey.clear();
     this.settledNavigationThreadKeys.clear();
     this.parkedPrWorkspaceKeys.clear();
@@ -15355,6 +15551,8 @@ class DesktopAppServerService {
           if (dependency.conditions.some((condition) => condition.resourceCheckout)) {
             this.syncResourceCheckoutChecks(dependency.status === "waiting" ? 0 : undefined);
           }
+          // A hold on the operator raises its card; a lifted hold, a mark or an ended wait withdraws it.
+          if (dependency.conditions.some((condition) => condition.when === "marked_done")) await this.syncDependencyHoldCards(dependency);
           // Prerequisite threads list their dependents, so they refresh too.
           const targets = new Map<string, { backend: AppServerBackendKind; threadId: string }>();
           for (const target of [dependency, ...dependency.conditions.filter(isThreadDependencyLocalThreadCondition)]) {
@@ -15403,7 +15601,7 @@ class DesktopAppServerService {
     continuation: string,
   ): Promise<ManageThreadDependenciesResponse> {
     return await this.getThreadDependencyCoordinator().manage({
-      action: "create", backend: context.backend, threadId: context.threadId, continuation,
+      action: "create", backend: context.backend, threadId: context.threadId, continuation, brief: true,
       conditions: [{ backend: context.backend, threadId: "", when: "resource_checkout", resourceCheckout: { resourceId, requestKey } }],
     }, await getDesktopBackendRegistry().readCausalMessagingContext(context), "owner:resource-checkout");
   }
@@ -15970,26 +16168,53 @@ class DesktopAppServerService {
     }
     if (Object.keys(request).some((key) => ![
       "action", "backend", "threadId", "conditions", "mode", "onFailure", "continuation", "deliver", "handoff",
-      "steps", "holdMerge", "dependencyId", "dependencyIds", "conditionIndex", "note", "pullRequest", "federationTarget", "repeat",
-      "wakeOn", "coalesceWindowMs", "includeActivity", "brief",
+      "steps", "holdMerge", "dependencyId", "dependencyIds", "conditionIndex", "note", "blockedOn", "pullRequest", "federationTarget", "repeat",
+      "wakeOn", "coalesceWindowMs", "includeActivity", "includeHistory", "limit", "brief",
     ].includes(key))) throw new Error("Unknown dependency request field.");
+    if (request.includeHistory !== undefined && typeof request.includeHistory !== "boolean") {
+      throw new Error("includeHistory must be true or false.");
+    }
+    if (request.limit !== undefined && (!Number.isSafeInteger(request.limit) || request.limit < 1 || request.limit > 100)) {
+      throw new Error("limit must be an integer from 1 to 100.");
+    }
     // Reviewed cleanup is the operator's: an agent dismisses one claim it was told about.
     if (request.dependencyIds !== undefined && actor.startsWith("agent:")) {
       throw new Error("dependencyIds is for the operator's reviewed cleanup. Dismiss one reviewed delivery with dependencyId.");
     }
     const { federationTarget, ...owned } = request;
+    const isAgent = actor.startsWith("agent:");
     const runtime = getDesktopFederationRuntime();
     const localInstanceId = (await runtime.health().catch(() => undefined))?.instanceId;
     if (federationTarget && isRemoteFederationTarget(federationTarget) && federationTarget.instanceId !== localInstanceId) {
       // The owner sends the contact's tool calls back here for authorization.
       const source = provenance?.causalMessagingSource;
-      return await manageRemoteThreadDependencies(owned, federationTarget, localInstanceId, runtime, {
+      const remoteOwned: ManageThreadDependenciesRequest = isAgent
+        ? owned.action === "list"
+          ? { ...owned, includeHistory: owned.includeHistory ?? false }
+          : owned.action === "create" || owned.action === "cancel" || owned.action === "dismiss" || owned.action === "mark_done"
+            || owned.action === "hold"
+            ? { ...owned, brief: true }
+            : owned
+        : owned;
+      const remoteResponse = await manageRemoteThreadDependencies(remoteOwned, federationTarget, localInstanceId, runtime, {
         ...provenance,
         ...(source ? { causalMessagingSource: { ...source, instanceId: source.instanceId ?? runtime.messagingSourceInstanceId() } } : {}),
       });
+      return isAgent ? compactAgentDependencyResponse(remoteResponse, remoteOwned) : remoteResponse;
     }
     const response = await this.manageLocalThreadDependencies(owned, provenance, actor);
-    return owned.action === "list" ? await appendPeerDependents(response, owned as { backend: string; threadId: string }, localInstanceId, runtime) : response;
+    if (owned.action !== "list") return response;
+    const withPeers = await appendPeerDependents(response, owned as { backend: string; threadId: string }, localInstanceId, runtime);
+    if ((owned.brief === true || isAgent) && withPeers.peerDependents?.length) {
+      return {
+        ...withPeers,
+        peerDependents: withPeers.peerDependents.map((entry) => ({
+          ...entry,
+          dependency: stripContinuationField(entry.dependency),
+        })),
+      };
+    }
+    return withPeers;
   }
 
   private async readDependencyTurnForPeer(request: ManageThreadDependenciesRequest): Promise<ManageThreadDependenciesResponse> {

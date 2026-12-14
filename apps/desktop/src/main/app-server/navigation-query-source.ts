@@ -35,7 +35,8 @@ import { buildNavigationIndexMessagingBindings } from "../messaging/messaging-bi
 import { readMessagingBindingsRevision } from "../messaging/named-messaging-bindings";
 import { attachNavigationPrCiWatchMarks } from "./navigation-pr-watch-marks";
 import { NAVIGATION_RETAINED_BYTE_BUDGET, NavigationIndexReadPool, type NavigationIndexCheckpoint } from "./navigation-index-read-pool";
-export { navigationQueryShowsStacks } from "./navigation-query-stack-demand";
+import { isArchivePlanningQuery, navigationQueryShowsStacks } from "./navigation-query-stack-demand";
+export { isArchivePlanningQuery, navigationQueryShowsStacks };
 import { nextNavigationObservation } from "./navigation-observation-clock";
 import { resolveNavigationWorktreeProjects } from "./navigation-worktree-projects";
 import {
@@ -531,22 +532,23 @@ function sourceId(value: object): number {
 export const STARTUP_COVERAGE_WAIT_MARGIN_MS = 1_000;
 
 /**
- * Group-member reads plan an archive, and their callers accept only complete
- * coverage. While the startup provider check runs, every index reports
- * `checking`, so a read made in the first seconds after launch was refused as
- * incomplete. Such a read waits for the check to end, within the caller's
- * deadline less a margin. After that it answers as before, with `checking`
- * when the check is still running. Pin refreshes and sidebar queries draw
- * `checking` and can refresh on `navigation/providerThreads/refreshed`.
+ * Archive planning reads (`group-members` and settings `settled: "only"` scans)
+ * accept only complete coverage. While the startup provider check runs, every
+ * index reports `checking`, so a read made in the first seconds after launch
+ * was refused as incomplete. Such a read waits for the check to end, within
+ * the caller's deadline less a margin. After that it answers as before, with
+ * `checking` when the check is still running. Pin refreshes and sidebar queries
+ * draw `checking` and can refresh on `navigation/providerThreads/refreshed`.
  */
 export async function awaitStartupProviderCoverage(params: {
-  query: { kind: string };
+  query: { kind: string; settled?: string };
+  consumer?: NavigationQueryRequest["consumer"];
   readReason?: NavigationQueryRequest["readReason"];
   deadlineAt?: number;
   registry?: Pick<DesktopBackendRegistry, "getStartupProviderRefreshStatus" | "onEvent">;
   signal?: AbortSignal;
 }): Promise<void> {
-  if (params.query.kind !== "group-members" || params.readReason === "pins" || params.deadlineAt === undefined) return;
+  if (!isArchivePlanningQuery(params) || params.deadlineAt === undefined) return;
   const registry = params.registry ?? getDesktopBackendRegistry();
   const checking = () => registry.getStartupProviderRefreshStatus?.()?.state === "checking";
   const waitMs = params.deadlineAt - STARTUP_COVERAGE_WAIT_MARGIN_MS - Date.now();
@@ -582,7 +584,8 @@ const plainSettledSnapshots = new WeakMap<NavigationQueryIndex, NavigationQueryI
 function stripSidebarStackFields(index: NavigationQueryIndex): NavigationQueryIndex {
   const cached = plainSettledSnapshots.get(index);
   if (cached) return cached;
-  const hasStackFields = index.threads.some((row) => row.stackMemberships !== undefined || row.stackLeadPrKey !== undefined);
+  const hasStackFields = index.stacks !== undefined
+    || index.threads.some((row) => row.stackMemberships !== undefined || row.stackLeadPrKey !== undefined);
   const plain = hasStackFields
     ? createNavigationQuerySnapshot({
         ...index,
@@ -669,7 +672,7 @@ export function subscribedThreadsMayReferencePullRequest(params: {
   return false;
 }
 
-export function loadLocalNavigationQueryIndex(params: {
+export async function loadLocalNavigationQueryIndex(params: {
   backend?: AppServerBackendScope;
   callerReason: string;
   /** A page reader requests archive enrichment on whichever index observation serves it. */
@@ -678,7 +681,7 @@ export function loadLocalNavigationQueryIndex(params: {
   refreshProviders?: boolean;
   /** Display and coverage checks can use saved membership while discovery runs. */
   useSavedStartupInventory?: boolean;
-  /** Reuse an already-settled complete LiveNavigationIndex snapshot in O(1) when available. */
+  /** Reuse an already-complete LiveNavigationIndex snapshot in O(1) when available. */
   reuseSettledLive?: boolean;
   /** Actions that use checkout membership as authority need live Git verification. */
   requireVerifiedDirectories?: boolean;
@@ -692,10 +695,12 @@ export function loadLocalNavigationQueryIndex(params: {
    * that source must publish a navigation invalidation through the registry.
    */
   viewer?: { source: object; project: (index: NavigationQueryIndex) => Promise<NavigationQueryIndex> };
+  /** Cached live-index viewer projection used when `reuseSettledLive` hits. */
+  viewerPins?: NavigationViewerProjection;
   /** Internal scope to keep a viewer's native stack lease independent of the owner's without re-scanning on remote pin churn. */
   stackLeaseScope?: object;
 }): Promise<NavigationQueryIndex> {
-  if (params.reuseSettledLive && !params.requireVerifiedDirectories && !params.refreshProviders && !params.includeStacks && !params.viewer) {
+  if (params.reuseSettledLive && !params.requireVerifiedDirectories && !params.refreshProviders && !params.includeStacks) {
     params.signal?.throwIfAborted();
     const registry = params.registry ?? getDesktopBackendRegistry();
     const overlayStore = getDesktopOverlayStore();
@@ -703,8 +708,28 @@ export function loadLocalNavigationQueryIndex(params: {
     if (registry.getStartupProviderRefreshStatus?.()?.state !== "checking") {
       const owner = liveOwners.get(registry);
       const live = owner?.overlay === overlayStore ? owner.scopes.get(backend)?.reference.deref() : undefined;
-      const settled = live?.readSettled(params.archiveDisplay ? params.callerReason : undefined);
-      if (settled) return Promise.resolve(stripSidebarStackFields(settled));
+      const settled = live
+        ? await waitForSidebarRead(live.readComplete(params.archiveDisplay ? params.callerReason : undefined), params.signal)
+        : undefined;
+      if (settled) {
+        if (params.viewerPins) {
+          const projected = await waitForSidebarRead(
+            live!.viewer(
+              settled,
+              params.viewerPins,
+              overlayStore.readViewerNavigationSourceVersion?.() ?? overlayStore.readNavigationSourceVersion?.() ?? "",
+              { allowStale: false },
+            ),
+            params.signal,
+          );
+          return stripSidebarStackFields(projected);
+        }
+        const plain = stripSidebarStackFields(settled);
+        if (params.viewer) {
+          return createNavigationQuerySnapshot(await waitForSidebarRead(params.viewer.project(plain), params.signal), undefined, plain);
+        }
+        return plain;
+      }
     }
   }
   return readNavigationQueryIndex(params, params.archiveDisplay ? new ArchiveDisplayDemand(params.callerReason) : undefined);
@@ -1584,45 +1609,54 @@ async function buildLocalNavigationQueryIndex(params: {
 
 const NO_KEYS: ReadonlySet<string> = new Set();
 
-function readDependencyRowKeys(): { waiting: ReadonlySet<string>; review: ReadonlySet<string> } {
+function readDependencyRowKeys(): { waiting: ReadonlySet<string>; review: ReadonlySet<string>; blocked: ReadonlySet<string> } {
   const keys = (rows: Array<{ backend: string; threadId: string }>) => new Set(rows
     .flatMap(({ backend, threadId }) => isAppServerBackendKind(backend) ? [buildThreadIdentityKey(backend, threadId)] : []));
   try {
     const store = createThreadDependencyStorage();
-    return { waiting: keys(store.activeConsumers()), review: keys(store.deliveryReviewConsumers()) };
+    return {
+      waiting: keys(store.activeConsumers()),
+      review: keys(store.deliveryReviewConsumers()),
+      blocked: keys(store.operatorBlockedConsumers()),
+    };
   } catch (error) {
     // Rows keep no Continue After marks rather than failing the listing; the
     // next dependency update re-reads.
     navigationQueryLog.warn("Continue After row marks unavailable", { error: String(error) });
-    return { waiting: NO_KEYS, review: NO_KEYS };
+    return { waiting: NO_KEYS, review: NO_KEYS, blocked: NO_KEYS };
   }
 }
 
 /**
  * Marks this owner's rows with its turn queue's held messages, its active
- * Continue After registrations, and its deliveries to review. A peer's row
- * keeps the marks its owner set. Rows whose marks are unchanged stay the same
- * object.
+ * Continue After registrations, its deliveries to review, and its
+ * prerequisites held on the operator. A peer's row keeps the marks its
+ * owner set. Rows whose marks are unchanged stay the same object.
  */
 function markHeldAndWaitingRows(rows: NavigationThreadSummary[], registry: DesktopBackendRegistry): NavigationThreadSummary[] {
   const held = registry.getHeldQueuedTurnThreadKeys?.() ?? NO_KEYS;
-  const { waiting, review } = readDependencyRowKeys();
-  if (!held.size && !waiting.size && !review.size
-    && !rows.some((thread) => thread.queueHeld || thread.dependencyWaiting || thread.dependencyReview)) return rows;
+  const { waiting, review, blocked } = readDependencyRowKeys();
+  if (!held.size && !waiting.size && !review.size && !blocked.size
+    && !rows.some((thread) => thread.queueHeld || thread.dependencyWaiting || thread.dependencyReview || thread.dependencyBlocked)) return rows;
   return rows.map((thread) => {
     if (thread.federation) return thread;
     const key = buildThreadIdentityKey(thread.source, thread.id);
     const queueHeld = held.has(key);
     const dependencyWaiting = waiting.has(key);
     const dependencyReview = review.has(key);
+    const dependencyBlocked = blocked.has(key);
     if (queueHeld === (thread.queueHeld === true) && dependencyWaiting === (thread.dependencyWaiting === true)
-      && dependencyReview === (thread.dependencyReview === true)) return thread;
-    const { queueHeld: _held, dependencyWaiting: _waiting, dependencyReview: _review, ...rest } = thread;
+      && dependencyReview === (thread.dependencyReview === true)
+      && dependencyBlocked === (thread.dependencyBlocked === true)) return thread;
+    const {
+      queueHeld: _held, dependencyWaiting: _waiting, dependencyReview: _review, dependencyBlocked: _blocked, ...rest
+    } = thread;
     return {
       ...rest,
       ...(queueHeld ? { queueHeld: true as const } : {}),
       ...(dependencyWaiting ? { dependencyWaiting: true as const } : {}),
       ...(dependencyReview ? { dependencyReview: true as const } : {}),
+      ...(dependencyBlocked ? { dependencyBlocked: true as const } : {}),
     };
   });
 }

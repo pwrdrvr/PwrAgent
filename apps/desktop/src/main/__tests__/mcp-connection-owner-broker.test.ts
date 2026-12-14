@@ -1,4 +1,3 @@
-import { sandboxerStub } from "./helpers/sandboxer-stub";
 import { pwrSuiteInstallOptions, removePwrSuiteInstalls } from "./helpers/pwrsuite-install-fixture";
 import fs from "node:fs";
 import os from "node:os";
@@ -58,7 +57,6 @@ describe("MCP connection owner broker", () => {
     const ownerLease = lease("owner", 101);
     ownerLease.acquire("mcp_connections");
     const viewer = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
       brokerDiscovery: discovery, leaseManager: lease("viewer", 202),
       registry: new McpConnectionRegistry({ configPath: path.join(directory, "config.toml") }),
       settings: createSettings(),
@@ -96,7 +94,6 @@ describe("MCP connection owner broker", () => {
     const store = new AppRuntimeInstanceStore(stateDb);
     const discovery = new McpConnectionBrokerDiscovery({ filePath: path.join(directory, "broker.json") });
     const service = (instanceId: string, processId: number) => new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
       brokerDiscovery: discovery,
       leaseManager: new RuntimeLeaseManager({
         instanceId, processId, profileName: "dev", runtimeIdentityIsAlive: () => true, store,
@@ -139,7 +136,6 @@ describe("MCP connection owner broker", () => {
     const ownerLease = lease("owner", 101);
     ownerLease.acquire("mcp_connections");
     const viewer = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
       brokerDiscovery: discovery, leaseManager: lease("viewer", 202),
       registry: new McpConnectionRegistry({ configPath: path.join(directory, "config.toml") }),
       settings: createSettings(),
@@ -209,7 +205,6 @@ describe("MCP connection owner broker", () => {
     const ownerLease = lease("owner", 101);
     ownerLease.acquire("mcp_connections");
     const viewer = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
       brokerDiscovery: discovery, leaseManager: lease("viewer", 202),
       registry: new McpConnectionRegistry({ configPath: path.join(directory, "config.toml") }),
       settings: createSettings(),
@@ -245,7 +240,6 @@ describe("MCP connection owner broker", () => {
     const settings = createSettings();
     let parentSelected = true;
     const owner = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
       ...pwrSuiteInstallOptions(),
       bridgeEntryPath: "/owner/mcp-connection-bridge.js",
       readGatewaySelection: async (context) => context.threadId === "gateway-fixture" || (context.threadId === "parent" && parentSelected) ? [id] : [],
@@ -264,7 +258,6 @@ describe("MCP connection owner broker", () => {
       settings,
     });
     const viewer = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
       bridgeEntryPath: "/viewer/mcp-connection-bridge.js",
       brokerDiscovery: discovery,
       leaseManager: new RuntimeLeaseManager({

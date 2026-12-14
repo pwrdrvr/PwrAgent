@@ -712,7 +712,7 @@
     "apps/desktop/src/main/__tests__/runtime-lease-storage.property.test.ts": {
       "heavyFixture": 1
     },
-    "apps/desktop/src/main/__tests__/sandboxer-pr-cleanup.property.test.ts": {
+    "apps/desktop/src/main/__tests__/sandbox-pr-cleanup.property.test.ts": {
       "heavyFixture": 1
     },
     "apps/desktop/src/main/__tests__/scheduled-action-projection.property.test.ts": {

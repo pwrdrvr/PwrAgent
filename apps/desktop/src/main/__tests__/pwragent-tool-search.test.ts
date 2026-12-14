@@ -151,6 +151,8 @@ describe("PwrAgent tool discovery", () => {
     // Prefixed and comma-separated names count; the limit still caps ranked fill.
     expect(searchPwrAgentTools(catalog, "tools.pwragent__steer_thread, pwragent.stop_thread", 1).map((tool) => tool.name))
       .toEqual(["steer_thread", "stop_thread"]);
+    expect(searchPwrAgentTools(catalog, "mcp__pwragent__list_federation_instances mcp__pwragent__list_instance_projects", 1).map((tool) => tool.name))
+      .toEqual(["list_federation_instances", "list_instance_projects"]);
     const mixed = searchPwrAgentTools(catalog, "read_thread watch pull request", 3).map((tool) => tool.name);
     expect(mixed[0]).toBe("read_thread");
     expect(mixed).toContain("watch_thread_pull_request");
@@ -177,6 +179,15 @@ describe("PwrAgent tool discovery", () => {
   it.each([
     ["handoff child thread", "handoff_task"],
     ["split parallel tasks", "handoff_task"],
+    ["spawn parallel workers", "handoff_task"],
+    ["list_agent_models", "list_instance_projects"],
+    ["list_providers", "list_instance_projects"],
+    ["list available models", "list_instance_projects"],
+    ["what models can I use", "list_instance_projects"],
+    ["check models", "list_instance_projects"],
+    ["list available backends", "list_instance_projects"],
+    ["list available providers", "list_instance_projects"],
+    ["available modelOptions", "list_instance_projects"],
     ["close thread", "mutate_thread"],
     ["rename this thread", "rename_current_thread"],
     ["name my thread", "rename_current_thread"],

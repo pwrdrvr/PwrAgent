@@ -731,4 +731,87 @@ describe("durable host-owned Outpost model proxy lifecycle", () => {
       value: "ph_recovered0123456789",
     });
   });
+
+  it("records unmatched HTTP 403 placeholder rejections on the listener snapshot and clears them once a valid request succeeds", async () => {
+    const profileDir = path.join(rootDir, "host-unmatched-403");
+    mkdirSync(profileDir, { recursive: true });
+    const proxyPort = await allocateFreePort();
+    const peers = new Map<string, { label: string; role: FederationPeerRole; connected: boolean; revoked?: boolean }>([
+      [AUTHORIZED_OUTPOST_ID, { label: "docker-outpost", role: "contained", connected: true }],
+    ]);
+    const host = openHostProfile({ profileDir, peers });
+    const createdKey = await host.settings.createApiKey({
+      provider: "custom",
+      name: "Refuseless Key",
+      value: REAL_UPSTREAM_KEY,
+      baseUrl: upstreamUrl,
+      allowedFeatures: ["outpost_model_proxy"],
+    });
+    await host.settings.writeConfigPatchTargeted({
+      federation: {
+        outpostModelProxies: [{
+          id: "refuseless",
+          name: "Refuseless",
+          enabled: true,
+          authorizedPeerId: AUTHORIZED_OUTPOST_ID,
+          upstreamUrl,
+          listenHost: "127.0.0.1",
+          listenPort: proxyPort,
+          apiKeyId: createdKey.key!.id,
+        }],
+      },
+    });
+    await host.settings.setOutpostModelProxyPlaceholder("refuseless", MIGRATED_PLACEHOLDER);
+    await host.manager.reconcile();
+
+    // Send a request with a stale/wrong placeholder (reproducing the Outpost 403 mismatch).
+    const rejected = await httpJsonRequest(`http://127.0.0.1:${proxyPort}/ph_stale_wrong_token_999/v1/models`);
+    expect(rejected.status).toBe(403);
+    const snapAfter403 = host.manager.snapshot();
+    expect(snapAfter403.listenerRejections).toEqual([
+      expect.objectContaining({
+        listenHost: "127.0.0.1",
+        listenPort: proxyPort,
+        rejectedCount: 1,
+        lastReason: "bad_placeholder_or_path",
+      }),
+    ]);
+
+    // Once a valid request succeeds on the listener, the stale unmatched rejection alert clears.
+    const ok = await httpJsonRequest(`http://127.0.0.1:${proxyPort}/${MIGRATED_PLACEHOLDER}/v1/models`);
+    expect(ok.status).toBe(200);
+    expect(host.manager.snapshot().listenerRejections).toBeUndefined();
+  });
+
+  it("reports a degraded no_enrolled_outposts status when all_outposts=true has zero enrolled peers", async () => {
+    const rawConfig: OutpostModelProxyConfig = {
+      id: "refuseless",
+      name: "Refuseless",
+      enabled: true,
+      allOutposts: true,
+      authorizedPeerId: "",
+      codexProviderId: "refuseless",
+      upstreamUrl: "",
+      listenHost: "127.0.0.1",
+      listenPort: 8787,
+    };
+    const clientManager = new OutpostModelProxyManager({
+      readConfigs: () => [],
+      readRawConfigs: () => [rawConfig],
+      readFederationMode: () => "client",
+      readPlaceholder: async () => ({}),
+      resolveApiKey: async () => ({ status: "missing", reason: "missing" }),
+      readFederationGate: () => ({ allowed: true }),
+      authorizePeer: () => ({ authorized: false, code: "peer_not_enrolled" }),
+    });
+    const clientSnap = await clientManager.reconcile();
+    expect(clientSnap.proxies).toHaveLength(1);
+    expect(clientSnap.proxies[0]).toMatchObject({
+      id: "refuseless",
+      state: "degraded",
+      code: "no_enrolled_outposts",
+    });
+    expect(clientSnap.proxies[0]!.actionableMessage).toMatch(/Client mode/i);
+    expect(clientSnap.proxies[0]!.actionableMessage).toMatch(/Dual mode/i);
+  });
 });

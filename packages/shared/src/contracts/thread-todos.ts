@@ -284,6 +284,25 @@ export type ThreadTodoAction =
       type: "merge_pull_request";
       /** A PR number or URL, as `gh pr merge` accepts it. */
       pullRequest: string;
+      /** Exact head commit SHA checked by the requesting agent; refuses if the head moved. */
+      expectedHeadSha?: string;
+      /** Optional custom merge/squash commit title proposed by the agent. */
+      commitTitle?: string;
+      /** Optional custom merge/squash commit message body proposed by the agent. */
+      commitMessage?: string;
+    }
+  | {
+      /**
+       * Raised by PwrAgent, never by an agent, when a `marked_done`
+       * prerequisite holds this card's thread's wait on the operator
+       * (`blockedOn: "operator"`). Running it marks that prerequisite done
+       * as the operator, which the wait's owner checks is still open.
+       */
+      type: "mark_dependency_done";
+      /** The wait, on the card's own thread. */
+      dependencyId: string;
+      /** Its held `marked_done` prerequisite. */
+      conditionIndex: number;
     }
   | {
       /**
@@ -400,6 +419,7 @@ export const THREAD_TODO_ACTION_TYPES = [
   "start_thread",
   "send_message",
   "add_forge_hands_off_rule",
+  "mark_dependency_done",
 ] as const satisfies readonly ThreadTodoActionType[];
 
 /**
@@ -1129,6 +1149,8 @@ export function threadTodoProjectIsChoosable(
     && todo.action?.type !== "merge_pull_request"
     // The rule belongs to the raising thread's project.
     && todo.action?.type !== "add_forge_hands_off_rule"
+    // The wait belongs to the card's own thread.
+    && todo.action?.type !== "mark_dependency_done"
     && !(todo.action?.type === "start_thread" && todo.action.directorDestination);
 }
 

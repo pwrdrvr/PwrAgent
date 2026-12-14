@@ -141,13 +141,26 @@ describe("monitor job suggestions", () => {
     expect(detector.observe(record(12, undefined, "turn-1", 30_000))).toBe(true);
   });
 
-  it.each(["wait", "write_stdin", "sleep"])("detects frequent %s calls without output", (toolName) => {
+  it.each(["wait", "write_stdin"])("detects consecutive empty %s tight polls by the third call", (toolName) => {
     const detector = new MonitorJobSuggestionDetector();
-    const suggestions: number[] = [];
+    const suggestions: Array<{ index: number; kind: string }> = [];
     for (let i = 0; i < 20; i++) {
       const poll = { ...record(i, undefined, "turn-1", i * 5_000),
         toolName, category: "polling" as const, outputChars: 0,
         normalizedCommand: toolName === "wait" ? "wait cell 99" : "poll session 99" };
+      const kind = detector.observeWithReason(poll);
+      if (kind) suggestions.push({ index: i, kind });
+    }
+    expect(suggestions).toEqual([{ index: 2, kind: "tight-poll" }]);
+  });
+
+  it("detects frequent sleep calls after 30 seconds", () => {
+    const detector = new MonitorJobSuggestionDetector();
+    const suggestions: number[] = [];
+    for (let i = 0; i < 20; i++) {
+      const poll = { ...record(i, undefined, "turn-1", i * 5_000),
+        toolName: "sleep", category: "polling" as const, outputChars: 0,
+        normalizedCommand: "sleep 5" };
       if (detector.observe(poll)) suggestions.push(i);
     }
     expect(suggestions).toEqual([6]);

@@ -396,8 +396,8 @@ describe("DesktopBackendRegistry", () => {
 
       releaseProvider();
       expect((await content).threads).toEqual([
-        expect.objectContaining({ threadId: "transcript" }),
         expect.objectContaining({ threadId: "title" }),
+        expect.objectContaining({ threadId: "transcript" }),
       ]);
       expect(read.mock.calls.map(([{ threadId, searchOrigin }]) => [threadId, searchOrigin])).toEqual([
         ["title", { caller: "search_threads", callId: "content-search" }],

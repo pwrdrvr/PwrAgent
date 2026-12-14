@@ -1,4 +1,3 @@
-import { sandboxerStub } from "./helpers/sandboxer-stub";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -189,7 +188,6 @@ function createService(
     return token;
   });
   const service = new McpConnectionGatewayService({
-    sandboxer: sandboxerStub(),
     bridgeEntryPath: "/test/mcp-connection-bridge.js",
     gatewayEnabled: () => true,
     leaseManager: null,

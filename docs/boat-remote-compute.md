@@ -1,9 +1,8 @@
 # Boat remote compute
 
 Boat ([boat.dev](https://boat.dev)) runs per-second Ubuntu VMs. PwrAgent
-offers it as the built-in compute connection `builtin:boat`, beside
-[Sandboxer](sandboxer-remote-compute.md). The agent and thread stay on this
-computer; Boat supplies the machine.
+offers it as the built-in compute connection `builtin:boat`. The agent and
+thread stay on this computer; Boat supplies the machine.
 
 ## PwrAgent is the MCP server
 
@@ -220,7 +219,7 @@ lowered to the cap.
 
 ## PR cleanup
 
-`SandboxerPrCleanupService` serves both compute connections. It asks
+`SandboxPrCleanupService` handles compute-connection PR cleanup. It asks
 `isSandboxCleanupOnPrCloseEnabled(connectionId)` per connection and calls
 `delete_sandbox` (or `stop_sandbox`) through a `pwragent-cleanup` session.
 Creating, forking, and deleting write one `thread_sandboxes` row each, through

@@ -10,7 +10,7 @@ import type { RegistryContext } from "../app-server/registry-context";
 import { ThreadMcpConnections, type ThreadMcpConnectionsHost } from "../app-server/thread-mcp-connections";
 
 const EXECUTION_MODES: ThreadExecutionMode[] = ["default", "auto", "full-access"];
-const connectionId = fc.constantFrom("pwrsnap", "pwrgit", "sandboxer", "datadog", "linear");
+const connectionId = fc.constantFrom("pwrsnap", "pwrgit", "builtin:boat", "datadog", "linear");
 const connectionIds = fc.uniqueArray(connectionId, { maxLength: 5 });
 
 function createConnections(options: {

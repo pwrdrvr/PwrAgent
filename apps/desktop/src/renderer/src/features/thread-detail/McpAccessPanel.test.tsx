@@ -187,7 +187,7 @@ describe("McpAccessPanel", () => {
             connections: [
               READY,
               connection({
-                id: "builtin:sandboxer", displayName: "Sandboxer", kind: "sandboxer",
+                id: "builtin:boat", displayName: "Boat", kind: "boat", authMode: "api_key",
                 enabled: false, configured: false, state: "disconnected",
               }),
             ],
@@ -698,7 +698,7 @@ describe("thread verification", () => {
 describe("remote MCP connection count", () => {
   const owner = { scope: "remote" as const, instanceId: "owner" };
   const threeConnections = {
-    connectionIds: ["rovo", "datadog", "sandboxer"],
+    connectionIds: ["rovo", "datadog", "builtin:boat"],
     providerServersEnabled: true,
   };
   function pendingRead() {

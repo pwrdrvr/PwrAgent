@@ -6,6 +6,11 @@ import { chmodSync, mkdirSync } from "node:fs";
 import { MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, readMessages } from "./wire.js";
 import { checkCodexSandbox } from "./sandbox-preflight.js";
 
+// EX_TEMPFAIL. A relaunch (an applied self-update) is a deliberate exit that
+// must come back: a non-zero code is what `Restart=on-failure` and container
+// `on-failure` policies restart, where a clean 0 would leave the Outpost down.
+export const RESTART_EXIT_CODE = 75;
+
 export async function serve({ directory, workspace, home, command, profile }) {
   if (!["linux", "darwin"].includes(process.platform)) throw new Error("Headless currently supports Linux and macOS only");
   for (const value of [workspace, home, command]) {
@@ -91,6 +96,8 @@ export async function serve({ directory, workspace, home, command, profile }) {
       manageSignals: false, exitedRuntimeInstanceIds: lock.previousInstanceIds,
       remoteProjectWorkspaceRoot: workspace,
       factoryBuilderWorkspaceRoot: process.env.PWRAGENT_OUTPOST_FACTORY_BUILDER === "on" ? workspace : undefined,
+      onQuit: () => { void stop(); },
+      onRelaunch: () => { exitCode = RESTART_EXIT_CODE; },
     });
     if (shutdown) { await owner.shutdownHeadlessHost("outpost-startup-cancelled"); return await done; }
     server = net.createServer((socket) => {

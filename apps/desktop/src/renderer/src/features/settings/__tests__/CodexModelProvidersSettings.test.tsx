@@ -167,7 +167,7 @@ it.each([8, 16, 32])("indexes the roster and provisioning states once for %i enr
     })),
   });
   await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Edit" })); });
-  expect(screen.getAllByText("synced")).toHaveLength(size);
+  expect(screen.getAllByText("Synced")).toHaveLength(size);
   expect.soft(grantReads).toBeLessThanOrEqual(size);
   expect(peerReads).toBeLessThanOrEqual(4 * size);
 });
@@ -180,6 +180,9 @@ it("offers only directly enrolled Outposts for automatic sharing", async () => {
     fireEvent.click(screen.getByText(mode));
     expect(await screen.findByRole("switch", { name: /Build runner/ })).toBeInTheDocument();
     expect(screen.queryByRole("switch", { name: /Relayed runner/ })).toBeNull();
+    // The sibling stays visible, with why it can't be chosen and no control to try.
+    expect(screen.getByText("Relayed runner")).toBeInTheDocument();
+    expect(screen.getByText(/Enrolled on your gateway; share from there\./)).toBeInTheDocument();
   }
 });
 

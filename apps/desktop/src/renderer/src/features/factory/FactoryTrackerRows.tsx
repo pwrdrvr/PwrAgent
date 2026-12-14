@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import type { FactoryAtlassianPrdScope } from "@pwragent/shared/factory-delivery-loop";
 import { JumpToIcon, PlanIcon } from "../../icons";
-import { openExternalUrl } from "../../lib/open-external-url";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import { useDismissOnOutsidePointer } from "../../lib/useDismissOnOutsidePointer";
+import { openSafeFactoryExternalUrl, parseSafeFactoryExternalUrl } from "./factory-external-url";
 
 /**
  * One tracker source: icon, name, scope (with last sync), and one action.
@@ -81,17 +81,16 @@ function titleFromSlug(segment: string | undefined): string | undefined {
 export function describePrdPage(page: string, site: string | null | undefined): FactoryPrdPage {
   const trimmed = page.trim();
   if (/^https?:\/\//i.test(trimmed)) {
-    let segments: string[] = [];
-    try {
-      segments = new URL(trimmed).pathname.split("/").filter(Boolean);
-    } catch {
+    const safeUrl = parseSafeFactoryExternalUrl(trimmed);
+    if (!safeUrl) {
       return { key: trimmed, title: trimmed };
     }
+    const segments = new URL(safeUrl).pathname.split("/").filter(Boolean);
     const pagesAt = segments.indexOf("pages");
     const id = pagesAt >= 0 ? segments[pagesAt + 1] : undefined;
     const title = titleFromSlug(segments[pagesAt >= 0 ? pagesAt + 2 : segments.length - 1])
       ?? (id && /^\d+$/.test(id) ? `Page ${id}` : trimmed);
-    return { key: trimmed, title, url: trimmed };
+    return { key: trimmed, title, url: safeUrl };
   }
   const host = siteHost(site);
   return {
@@ -181,7 +180,7 @@ export function FactoryConfluencePrdRow(props: {
                           type="button"
                           className="button button--secondary factory-btn--sm"
                           aria-label={`Open ${page.title}`}
-                          onClick={() => { if (page.url) void openExternalUrl(page.url); }}
+                          onClick={() => { if (page.url) openSafeFactoryExternalUrl(page.url); }}
                         >
                           <JumpToIcon size={12} /> Open
                         </button>

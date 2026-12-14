@@ -1,5 +1,4 @@
 import { createDesktopBackendRegistry, registryModules } from "../app-server/backend-registry-wiring";
-import { sandboxerStub } from "./helpers/sandboxer-stub";
 import type { Query as ClaudeQuery, SDKMessage as ClaudeMessage, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { ClaudeSessionStore } from "../claude/claude-session-store";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
@@ -1671,6 +1670,124 @@ describe("sqlite write metrics", () => {
       scenario: "queued-scheduled-action-hold",
       writes,
     });
+  });
+
+  it("batches archived-thread scheduled action cancellations in one SQLite commit", async () => {
+    const actionStore = new ScheduledThreadActionStore(stateDb);
+    const now = 10_000;
+    for (let i = 0; i < 12; i += 1) {
+      actionStore.create({
+        id: `archive-sched-${i}`,
+        backend: "claude",
+        threadId: "thread-archived-batch",
+        kind: "turn",
+        origin: "desktop",
+        scheduledFor: now + 60_000 + i,
+        displayText: `Scheduled ${i}`,
+        turn: { input: [{ type: "text", text: `Scheduled ${i}` }] },
+        now,
+      });
+    }
+    actionStore.create({
+      id: "archive-held-1",
+      backend: "claude",
+      threadId: "thread-archived-batch",
+      kind: "turn",
+      origin: "desktop",
+      scheduledFor: now + 60_000,
+      displayText: "Held turn",
+      turn: { input: [{ type: "text", text: "Held turn" }] },
+      now,
+    });
+    actionStore.claim("archive-held-1", { now, ownerId: "scheduler-1", leaseExpiresAt: now + 30_000 });
+    actionStore.markQueued("archive-held-1", "scheduled-turn:archive-held-1", now, "scheduler-1");
+    actionStore.markHeld("archive-held-1", "scheduled-turn:archive-held-1", "Previous turn failed", now + 1, "scheduler-1");
+
+    actionStore.create({
+      id: "archive-queued-1",
+      backend: "claude",
+      threadId: "thread-archived-batch",
+      kind: "turn",
+      origin: "desktop",
+      scheduledFor: now + 60_000,
+      displayText: "Queued turn",
+      turn: { input: [{ type: "text", text: "Queued turn" }] },
+      now,
+    });
+    actionStore.claim("archive-queued-1", { now, ownerId: "scheduler-1", leaseExpiresAt: now + 30_000 });
+    actionStore.markQueued("archive-queued-1", "scheduled-turn:archive-queued-1", now, "scheduler-1");
+
+    actionStore.create({
+      id: "archive-notice-1",
+      backend: "claude",
+      threadId: "thread-archived-batch",
+      kind: "notification",
+      origin: "agent",
+      scheduledFor: now + 60_000,
+      displayText: "Operator reminder",
+      notification: { title: "Reminder", body: "Keep reminder", urgency: "normal" },
+      now,
+    });
+
+    const listeners = new Set<(event: AgentEvent) => void | Promise<void>>();
+    const cancelQueuedTurn = vi.fn();
+    const cancelPendingReview = vi.fn();
+    const service = new ScheduledThreadActionService({
+      store: actionStore,
+      now: () => now + 5_000,
+      registry: {
+        onEvent: (listener: (event: AgentEvent) => void | Promise<void>) => {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
+        publishLocalEvent: vi.fn(async () => {}),
+        cancelQueuedTurn,
+        cancelPendingReview,
+      } as never,
+    });
+    service.start();
+    await Promise.resolve();
+    await service.evaluateDueActions();
+
+    try {
+      const emitArchived = async (threadId: string) => {
+        const event: AgentEvent = {
+          backend: "claude",
+          notification: { method: "thread/archived", params: { threadId } },
+        };
+        await Promise.all([...listeners].map((listener) => listener(event)));
+      };
+
+      const { writes } = await measureSqliteWrites(async () => {
+        await emitArchived("thread-archived-batch");
+      });
+
+      expect(actionStore.get("archive-sched-11")?.status).toBe("cancelled");
+      expect(actionStore.get("archive-held-1")?.status).toBe("cancelled");
+      expect(actionStore.get("archive-queued-1")?.status).toBe("cancelled");
+      expect(actionStore.get("archive-notice-1")?.status).toBe("scheduled");
+      expect(cancelQueuedTurn).toHaveBeenCalledWith("scheduled-turn:archive-held-1", "Scheduled action cancelled.");
+      expect(cancelQueuedTurn).toHaveBeenCalledWith("scheduled-turn:archive-queued-1", "Scheduled action cancelled.");
+      expect(writes.commits).toBe(1);
+      expect(writes.statements).toBe(1);
+      expectSqliteWriteBudget({
+        note:
+          "archiving a thread cancels all 14 unstarted scheduled/held/queued actions "
+          + "in one SQLite transaction and one UPDATE statement; archiving a thread "
+          + "with no pending actions writes nothing (~0 MB/day idle).",
+        scenario: "archived-thread-scheduled-actions-cancel-batch",
+        writes,
+      });
+
+      const emptyMeasurement = await measureSqliteWrites(async () => {
+        await emitArchived("thread-archived-empty");
+      });
+      expect(emptyMeasurement.writes.commits).toBe(0);
+      expect(emptyMeasurement.writes.statements).toBe(0);
+      expect(emptyMeasurement.writes.rowsChanged).toBe(0);
+    } finally {
+      service.dispose();
+    }
   });
 
   it("persists live Token Miser helper pricing and batches terminal cards", async () => {
@@ -4717,14 +4834,12 @@ describe("sqlite write metrics", () => {
       store: instances,
     });
     const owner = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
       brokerDiscovery: discovery,
       leaseManager: ownerLeases,
       registry,
       settings,
     });
     const viewer = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
       brokerDiscovery: discovery,
       leaseManager: viewerLeases,
       registry,

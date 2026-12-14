@@ -4,7 +4,7 @@
  *
  * jsdom parses every declaration of a stylesheet it is given, and walks every
  * rule on each getComputedStyle call. app.css holds over 6,000 rules: parsing
- * it took 1.6 to 2 s on an 8-vCPU Sandboxer VM, and every role query after
+ * it took 1.6 to 2 s on an 8-vCPU Linux VM, and every role query after
  * that (Testing Library reads computed visibility up the tree) took 40 to
  * 300 ms. A test that asserts one property pays that for rules that cannot
  * change its answer.

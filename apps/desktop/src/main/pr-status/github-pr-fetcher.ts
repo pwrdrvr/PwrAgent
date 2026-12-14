@@ -65,6 +65,10 @@ type GithubMergeOptions = {
   checkStackOrder?: boolean;
   /** Optional exact commit SHA required at merge time (enforced via `--match-head-commit` / API `sha`). */
   expectedHeadSha?: string;
+  /** Optional merge/squash commit title (forwarded via `--subject` for non-rebase merges). */
+  commitTitle?: string;
+  /** Optional merge/squash commit body (forwarded via `--body` for non-rebase merges). */
+  commitMessage?: string;
   deadlineAt?: number;
   /** An explicit operator confirmation backed by a revision-bound Factory plan. */
   confirmedQueue?: {
@@ -459,6 +463,8 @@ export class GithubPrFetcher {
     try {
       output = await run(["pr", "merge", mergeTarget, `--${params.method}`,
         ...(matchHead ? ["--match-head-commit", matchHead] : []),
+        ...(params.method !== "rebase" && params.commitTitle ? ["--subject", params.commitTitle] : []),
+        ...(params.method !== "rebase" && params.commitMessage !== undefined ? ["--body", params.commitMessage] : []),
       ], 60_000);
     } catch (error) {
       const err = error as { stderr?: string; message?: string; killed?: boolean };

@@ -2,9 +2,14 @@
 
 The existing Codex Code Mode runtime can discover and invoke deferred MCP tools
 through ordinary Responses function calls when a transport adapts its freeform
-`exec` tool. This is validated against a synthetic provider oracle, not a live
-MathOS model. Providers can now opt into this transport from Settings; selecting
-one of their verified models routes normal Codex threads through it.
+`exec` tool. Any non-Bonsai custom Codex model provider whose models do not all
+have verified native Responses `tool_search` (`supportsSearchTool === true`)
+automatically routes through this portable discovery transport via
+`usesPortableCodexToolDiscovery`, preventing eager third-party MCP schemas from
+inflating Turn 1. Providers can also explicitly pin **Portable** in Settings.
+For third-party multi-model providers without a first-party harness (Refuseless,
+Abliteration.ai, MathOS, etc.), prefer OpenCode via ACP over Codex; see
+[Harness selection for third-party providers](harness-and-provider-usage.md#harness-selection-for-third-party-providers).
 
 ## Contributor verification in the product
 

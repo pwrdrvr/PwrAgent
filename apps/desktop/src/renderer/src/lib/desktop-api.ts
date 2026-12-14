@@ -447,7 +447,6 @@ import type {
   ConnectPwrSnapResponse,
   ConnectPwrGitResponse,
   OpenPwrGitResponse,
-  OpenSandboxerLinkResponse,
   BoatLinkTarget,
   BoatSignInMethod,
   ChangeThreadBoatSandboxRequest,
@@ -457,7 +456,6 @@ import type {
   OpenBoatLinkResponse,
   SetBoatCleanupOnPrCloseRequest,
   SetBoatSandboxPolicyRequest,
-  SandboxerLinkTarget,
   PwrGitConnectionStatus,
   OpenPwrSnapResponse,
   PwrSnapConnectionStatus,
@@ -469,11 +467,9 @@ import type {
   SetMcpConnectionSelectForNewThreadsRequest,
   SetMcpConnectionProjectToolApprovalRequest,
   SetMcpConnectionToolApprovalRequest,
-  SetSandboxerCleanupOnPrCloseRequest,
   SetLinearPasteImagesRequest,
   FetchLinearPastedImagesRequest,
   FetchLinearPastedImagesResponse,
-  SetSandboxerTransportRequest,
   ReadThreadMcpConnectionsRequest,
   SetThreadMcpConnectionsRequest,
   SetThreadMcpConnectionsResponse,
@@ -833,6 +829,8 @@ import type {
   ReadOutpostModelProxiesResponse,
   SetOutpostModelProxyPlaceholderRequest,
   SetOutpostModelProxyPlaceholderResponse,
+  TriggerOutpostUpdateRequest,
+  TriggerOutpostUpdateResponse,
   ReadFederationPinImpactRequest,
   ReadFederationPinImpactResponse,
   ReadFederationTailscaleStatusRequest,
@@ -1069,10 +1067,6 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   setMcpConnectionProjectToolApproval?: (
     request: SetMcpConnectionProjectToolApprovalRequest,
   ) => Promise<MutateMcpConnectionResponse>;
-  setSandboxerTransport?: (request: SetSandboxerTransportRequest) => Promise<MutateMcpConnectionResponse>;
-  setSandboxerCleanupOnPrClose?: (
-    request: SetSandboxerCleanupOnPrCloseRequest,
-  ) => Promise<MutateMcpConnectionResponse>;
   /** Checks a pasted Boat API key and stores it encrypted on this machine. */
   connectBoat?: (request: ConnectBoatRequest) => Promise<MutateMcpConnectionResponse>;
   /** Starts a Boat sign-in; the status carries the code Boat's page asks for. */
@@ -1126,7 +1120,6 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   connectPwrGit?: () => Promise<ConnectPwrGitResponse>;
   openPwrGit?: () => Promise<OpenPwrGitResponse>;
   openPwrGitDownload?: () => Promise<OpenPwrGitResponse>;
-  openSandboxerLink?: (target: SandboxerLinkTarget) => Promise<OpenSandboxerLinkResponse>;
   readPwrSuiteInstaller?: (app: PwrSuiteAppId) => Promise<PwrSuiteInstallerState>;
   startPwrSuiteDownload?: (app: PwrSuiteAppId) => Promise<PwrSuiteInstallerState>;
   cancelPwrSuiteDownload?: (app: PwrSuiteAppId) => Promise<PwrSuiteInstallerState>;
@@ -1314,6 +1307,9 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   setOutpostModelProxyPlaceholder?: (
     request: SetOutpostModelProxyPlaceholderRequest,
   ) => Promise<SetOutpostModelProxyPlaceholderResponse>;
+  triggerOutpostUpdate?: (
+    request: TriggerOutpostUpdateRequest,
+  ) => Promise<TriggerOutpostUpdateResponse>;
   readFederationHealth?: (
     request?: ReadFederationHealthRequest,
   ) => Promise<ReadFederationHealthResponse>;

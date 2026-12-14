@@ -565,6 +565,42 @@ describe("Continue After dialog", () => {
     }
   });
 
+  // The 2026-12-13 incident: the child held the wait for a review only the
+  // operator could start, and the row said only "not marked done".
+  it("shows why a prerequisite thread holds the wait, and says when only the operator can unblock it", async () => {
+    const endedAt = new Date(2026, 11, 13, 14, 33).getTime();
+    const heldAt = new Date(2026, 11, 13, 10, 46).getTime();
+    const blocked = { backend: "codex" as const, threadId: "sidebar-fix", when: "marked_done" as const, title: "Sidebar fix" };
+    const held = { backend: "codex" as const, threadId: "windows", when: "marked_done" as const, title: "Windows run" };
+    const waiting: ThreadDependency = {
+      ...dependency, conditions: [blocked, held],
+      evidence: [
+        { condition: blocked, state: "waiting", reason: "Waiting to be marked done", observedAt: 1,
+          hold: { note: "Waiting for an operator-started review of c23096db8", blockedOn: "operator", heldBy: "agent:codex:sidebar-fix", heldAt },
+          prerequisiteActivity: { working: false, lastTurnEndedAt: endedAt } },
+        { condition: held, state: "waiting", reason: "Waiting to be marked done", observedAt: 1,
+          hold: { note: "Waiting for the Windows CI run", heldBy: "agent:codex:windows", heldAt } },
+      ],
+    };
+    const manage = vi.fn(async () => ({ dependencies: [waiting] }));
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date(2026, 11, 13, 21, 0) });
+    try {
+      renderDialog(searchingApi(manage));
+      const since = formatTranscriptTime(heldAt, Date.now());
+      const operatorLine = (await screen.findByText(`Waiting on you since ${since}:`)).parentElement!;
+      expect(operatorLine).toHaveTextContent(`Waiting on you since ${since}: Waiting for an operator-started review of c23096db8`);
+      expect(operatorLine).toHaveClass("thread-dependencies__hold--operator");
+      // The activity line still says what the thread is doing.
+      expect(screen.getByText(`Idle since ${formatTranscriptTime(endedAt, Date.now())} · not marked done`)).toBeInTheDocument();
+      const heldLine = screen.getByText(`Held since ${since}:`).parentElement!;
+      expect(heldLine).toHaveTextContent("Waiting for the Windows CI run");
+      expect(heldLine).not.toHaveClass("thread-dependencies__hold--operator");
+      expect(screen.getByRole("button", { name: "Mark Done… Sidebar fix" })).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("lets this thread mark done the wait another machine keeps on it, on that machine", async () => {
     const remoteWaiter: ThreadDependency = {
       ...dependency, id: "remote-wait", threadId: "merge-work",

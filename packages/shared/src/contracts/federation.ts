@@ -1,5 +1,6 @@
 import type { CelestialIconId } from "./celestial";
 import type {
+  OutpostModelProxyListenerRejection,
   OutpostModelProxyRuntimeSnapshot,
   OutpostModelProxyStatusEntry,
 } from "../outpost-model-proxy";
@@ -45,6 +46,7 @@ export const FEDERATION_CAPABILITIES = [
   "member_role_declaration_v1",
   "outpost_host_policy_v1",
   "outpost_model_sync_v1",
+  "outpost_self_update_v1",
   "contained_messaging_upload_v1",
   "remote_pty",
   "service_forward_v1",
@@ -196,6 +198,12 @@ export const FEDERATION_CAPABILITIES = [
    */
   "thread_dependency_notices_v1",
   "thread_dependency_turns_v1",
+  /**
+   * The owner takes `hold` on its `marked_done` waits: the prerequisite's
+   * thread says why it is not done yet, and whether only the operator can
+   * unblock it. A viewer sends a hold only to an owner with it.
+   */
+  "thread_dependency_holds_v1",
   /**
    * Owner-local Research runs, Harness reads/imports/execution, and live
    * `thread/research/changed` notifications. The owner stays the only writer
@@ -439,7 +447,13 @@ export type FederationHostInfo = {
     retainUntil: number | null;
     /** Codex history remains on the owner; federation is not disaster recovery. */
     threadStorage: "owner";
+    /** How the Outpost runtime is packaged/installed, when known. */
+    installKind?: "docker" | "npm" | "unknown";
+    /** True only when this Outpost can safely update itself via npm and restart under a supervisor. */
+    selfUpdateSupported?: boolean;
   };
+  /** PwrAgent version running on this instance (e.g. "1.6.20"). Absent on older peers. */
+  appVersion?: string;
   platform?: string;
   osVersion?: string;
   hostname?: string;
@@ -527,6 +541,23 @@ export type FederationPeerRole = "full" | "contained";
 
 export const OUTPOST_HOST_POLICY_CAPABILITY = "outpost_host_policy_v1" satisfies FederationCapability;
 export const OUTPOST_HOST_POLICY_METHOD = "federation.outpostHostPolicy.read.v1";
+
+export const OUTPOST_SELF_UPDATE_CAPABILITY = "outpost_self_update_v1" satisfies FederationCapability;
+export const OUTPOST_SELF_UPDATE_METHOD = "federation.outpostUpdate.trigger.v1";
+
+export type TriggerOutpostUpdateRequest = {
+  peerId: FederationInstanceId;
+  /** Optional strict semver (e.g. "1.6.21") or "latest". Defaults to the gateway's version or "latest". */
+  targetVersion?: string;
+};
+
+export type TriggerOutpostUpdateResponse = {
+  status: "updated" | "up_to_date" | "unsupported" | "failed";
+  currentVersion?: string;
+  targetVersion?: string;
+  restarting?: boolean;
+  message: string;
+};
 
 /** Operator settings projected by the owner. Paths, command configuration and secrets stay local. */
 export type OutpostHostPolicyFacts = {
@@ -852,6 +883,8 @@ export type FederationHealthStatus = {
   memberContainment?: FederationMemberContainment;
   /** Live status of host-owned Outpost model proxies when configured. */
   outpostModelProxies?: OutpostModelProxyStatusEntry[];
+  /** Unmatched/bad-placeholder rejections observed on active proxy listeners. */
+  outpostModelProxyRejections?: OutpostModelProxyListenerRejection[];
 };
 
 export type ReadOutpostModelProxiesResponse = OutpostModelProxyRuntimeSnapshot;

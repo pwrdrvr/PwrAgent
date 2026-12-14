@@ -869,6 +869,8 @@ type SidebarProps = {
    */
   onPrefetchPullRequests?: (thread: NavigationThreadSummary) => void;
   onPrefetchGitWorkingState?: (thread: NavigationThreadSummary) => void;
+  /** Reads a row's transcript ahead of the click (hover rest or pointerdown). */
+  onPrefetchTranscript?: (thread: NavigationThreadSummary) => void;
   onDetachPullRequest?: (
     thread: NavigationThreadSummary,
     pr: PrSummary,
@@ -1005,6 +1007,7 @@ const attentionScopeEmptyMessages: Record<NavigationAttentionScope, string> = {
   failed: "No failed turns.",
   held: "No held messages.",
   delivery: "No deliveries to review.",
+  blocked: "Nothing waiting on you.",
   waiting: "Nothing waiting to continue.",
 };
 
@@ -1184,6 +1187,9 @@ function useSidebarRowHandlers(
   const forwardedPrefetchGitWorkingState = useStableRowCallback(
     props.onPrefetchGitWorkingState,
   );
+  const forwardedPrefetchTranscript = useStableRowCallback(
+    props.onPrefetchTranscript,
+  );
   const forwardedRevealSelectedThreadComplete = useStableRowCallback(
     props.onRevealSelectedThreadComplete,
   );
@@ -1215,6 +1221,7 @@ function useSidebarRowHandlers(
     revealPinChange,
     forwardedPrefetchPullRequests,
     forwardedPrefetchGitWorkingState,
+    forwardedPrefetchTranscript,
     forwardedRevealSelectedThreadComplete,
     forwardedSetThreadReaction,
     forwardedUnbindMessagingBinding,
@@ -2066,6 +2073,7 @@ function SidebarContent(props: SidebarProps) {
     revealPinChange,
     forwardedPrefetchPullRequests,
     forwardedPrefetchGitWorkingState,
+    forwardedPrefetchTranscript,
     forwardedRevealSelectedThreadComplete,
     forwardedSetThreadReaction,
     forwardedUnbindMessagingBinding,
@@ -4998,6 +5006,7 @@ function SidebarContent(props: SidebarProps) {
                 projectCardRef={projectCardRef}
                 onPrefetchPullRequests={forwardedPrefetchPullRequests}
                 onPrefetchGitWorkingState={forwardedPrefetchGitWorkingState}
+                onPrefetchTranscript={forwardedPrefetchTranscript}
                 onRevealSelectedThreadComplete={
                   forwardedRevealSelectedThreadComplete
                 }
@@ -5097,6 +5106,7 @@ function SidebarContent(props: SidebarProps) {
                   onOpenPullRequestContextMenu={openPullRequestContextMenu}
                   onPrefetchPullRequests={forwardedPrefetchPullRequests}
                   onPrefetchGitWorkingState={forwardedPrefetchGitWorkingState}
+                  onPrefetchTranscript={forwardedPrefetchTranscript}
                   onRevealSelectedThreadComplete={
                     forwardedRevealSelectedThreadComplete
                   }
@@ -6708,6 +6718,7 @@ function readAttentionCounts(ownerCounts: NavigationCounts | undefined, remoteWi
     failed: ownerCounts?.failed ?? 0,
     held: ownerCounts?.held ?? 0,
     delivery: ownerCounts?.delivery ?? 0,
+    blocked: ownerCounts?.blocked ?? 0,
     waiting: ownerCounts?.waiting ?? 0,
   };
 }
@@ -6741,6 +6752,7 @@ function attentionScopeCount(
     failed: number;
     held: number;
     delivery: number;
+    blocked: number;
     waiting: number;
   },
 ): number {
@@ -6765,6 +6777,8 @@ function attentionScopeCount(
       return counts.held;
     case "delivery":
       return counts.delivery;
+    case "blocked":
+      return counts.blocked;
     case "waiting":
       return counts.waiting;
   }
@@ -6833,8 +6847,8 @@ function AttentionLensTab(props: {
   inputThreadCount?: number;
   questionThreadCount?: number;
   failedThreadCount?: number;
-  /** Held, Delivery to review and Waiting, by the same names as the owner's counts. */
-  operatorWaitCounts?: { held?: number; delivery?: number; waiting?: number };
+  /** Held, Delivery to review, Waiting on you and Waiting, by the same names as the owner's counts. */
+  operatorWaitCounts?: { held?: number; delivery?: number; blocked?: number; waiting?: number };
   /** No threads exist, so the lens would be empty. See `LensTab`'s `disabled`. */
   disabled?: boolean;
   onSelect: () => void;
@@ -6865,6 +6879,7 @@ function AttentionLensTab(props: {
     failed: props.failedThreadCount,
     held: props.operatorWaitCounts?.held,
     delivery: props.operatorWaitCounts?.delivery,
+    blocked: props.operatorWaitCounts?.blocked,
     waiting: props.operatorWaitCounts?.waiting,
   };
   const pickable = Boolean(props.onSelectScope) && !props.disabled;
@@ -7058,6 +7073,7 @@ function DirectoriesLensTab(props: {
     failed: counts?.failed,
     held: counts?.held,
     delivery: counts?.delivery,
+    blocked: counts?.blocked,
     waiting: counts?.waiting,
     unknownLocal: pickable && !counts,
     unknownReview: pickable && !counts,

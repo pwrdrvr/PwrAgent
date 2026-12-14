@@ -1239,3 +1239,44 @@ it("marks only the specified draft ready with the selected GitHub CLI", async ()
   await client.markPullRequestReady(url);
   expect(runGhCommand.mock.calls).toEqual([["/fixture/gh", ["pr", "ready", url], { timeout: 30_000 }]]);
 });
+
+it("forwards expectedHeadSha, commitTitle, and commitMessage to gh pr merge and suppresses commit flags on rebase", async () => {
+  const url = "https://github.com/example/Aster/pull/42";
+  const sha = "a".repeat(40);
+  const recorded: string[][] = [];
+  const client = new GithubPrFetcher({
+    discoverGhCommands: async () => ({ selectedCommand: "/fixture/gh" }) as never,
+    runGhCommand: async (_command, args) => {
+      recorded.push(args);
+      return { stdout: "" };
+    },
+  });
+
+  await client.mergePullRequest({
+    pullRequest: url,
+    method: "squash",
+    expectedHeadSha: sha,
+    commitTitle: "feat: squash title",
+    commitMessage: "Squash body text",
+  });
+  await client.mergePullRequest({
+    pullRequest: url,
+    method: "merge",
+    expectedHeadSha: sha,
+    commitTitle: "merge: empty body",
+    commitMessage: "",
+  });
+  await client.mergePullRequest({
+    pullRequest: url,
+    method: "rebase",
+    expectedHeadSha: sha,
+    commitTitle: "ignored on rebase",
+    commitMessage: "ignored body",
+  });
+
+  expect(recorded).toEqual([
+    ["pr", "merge", url, "--squash", "--match-head-commit", sha, "--subject", "feat: squash title", "--body", "Squash body text"],
+    ["pr", "merge", url, "--merge", "--match-head-commit", sha, "--subject", "merge: empty body", "--body", ""],
+    ["pr", "merge", url, "--rebase", "--match-head-commit", sha],
+  ]);
+});

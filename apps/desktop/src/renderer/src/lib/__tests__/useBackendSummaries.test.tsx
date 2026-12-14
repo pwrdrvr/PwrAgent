@@ -884,4 +884,114 @@ describe("useBackendSummaries", () => {
     });
     expect(listBackends).toHaveBeenCalledTimes(3);
   });
+
+  it("reruns once after an in-flight read when a provider update arrives, without double-polling on interval ticks", async () => {
+    vi.useFakeTimers();
+    let agentEventListener: ((event: AgentEvent) => void) | undefined;
+    let catalogRefreshListener: ((state: ProviderCatalogRefreshState) => void) | undefined;
+    type List = NonNullable<DesktopApi["listBackends"]>;
+    type Result = Awaited<ReturnType<List>>;
+    const initialRead = Promise.withResolvers<Result>();
+    const postEventRead = Promise.withResolvers<Result>();
+    const rateLimitPoll = Promise.withResolvers<Result>();
+    const makeBackend = (label: string): Result["backends"] => [{
+      kind: "codex",
+      label,
+      available: true,
+      methods: [],
+      executionModes: [],
+      capabilities: {
+        listThreads: true,
+        createThread: true,
+        resumeThread: true,
+        renameThread: true,
+        readThread: true,
+        startTurn: true,
+        interruptTurn: true,
+        steerTurn: true,
+        transcriptPagination: false,
+        toolUse: true,
+        approvalRequests: true,
+        multiDirectoryThreads: true,
+      },
+    }];
+    let plainCalls = 0;
+    let rateLimitCalls = 0;
+    const listBackends = vi.fn<List>(async (request) => {
+      if (request?.refreshRateLimits) {
+        rateLimitCalls += 1;
+        return await rateLimitPoll.promise;
+      }
+      plainCalls += 1;
+      return await (plainCalls === 1 ? initialRead.promise : postEventRead.promise);
+    });
+    const desktopApi: DesktopApi = {
+      listBackends,
+      onAgentEvent: (listener) => {
+        agentEventListener = listener;
+        return () => {
+          agentEventListener = undefined;
+        };
+      },
+      onProviderCatalogRefresh: (listener) => {
+        catalogRefreshListener = listener;
+        return () => {
+          catalogRefreshListener = undefined;
+        };
+      },
+    };
+    const { result, unmount } = renderHook(() =>
+      useBackendSummaries(desktopApi, { pollRateLimits: true }));
+    try {
+      await act(async () => {});
+      expect(plainCalls).toBe(1);
+      expect(rateLimitCalls).toBe(1);
+
+      // Post-event invalidations arrive while the initial read is still in flight.
+      act(() => {
+        agentEventListener?.({
+          backend: "codex",
+          notification: { method: "backend/providerStatus/updated", params: {} },
+        } as AgentEvent);
+        catalogRefreshListener?.({
+          runId: 1,
+          revision: 2,
+          status: "completed",
+          startedAt: 1,
+          providers: [],
+        });
+      });
+      // Still single-flight while the first read is pending.
+      expect(plainCalls).toBe(1);
+
+      // When the pre-event read settles, exactly one follow-up read runs to fetch post-event state.
+      await act(async () => {
+        initialRead.resolve({ fetchedAt: 1, backends: makeBackend("Stale") });
+        await Promise.resolve();
+      });
+      expect(plainCalls).toBe(2);
+
+      await act(async () => {
+        postEventRead.resolve({ fetchedAt: 2, backends: makeBackend("Fresh") });
+        await Promise.resolve();
+      });
+      expect(result.current.backends[0]?.label).toBe("Fresh");
+
+      // A periodic 30s rate-limit tick while the previous poll is still in flight joins without
+      // scheduling a back-to-back follow-up poll when the slow poll settles.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+      expect(rateLimitCalls).toBe(1);
+
+      await act(async () => {
+        rateLimitPoll.resolve({ fetchedAt: 3, backends: makeBackend("Fresh") });
+        await Promise.resolve();
+      });
+      expect(rateLimitCalls).toBe(1);
+    } finally {
+      unmount();
+      vi.useRealTimers();
+    }
+  });
 });

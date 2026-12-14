@@ -231,6 +231,8 @@ type ThreadSessionEntry = ThreadActiveTurnState & ThreadPendingInteractionState 
   error?: string;
   expectOwnUpdate: boolean;
   failedHydrationVersion?: string;
+  /** Read ahead of selection by a sidebar hover and not opened since. */
+  prefetched?: boolean;
   hydratedEnvironmentSetupVersion?: string;
   hydratedInitialHistoryLimit?: number;
   hydratedUpdatedAt?: number;
@@ -8028,6 +8030,12 @@ export function useThreadSessionState(params: {
   loadingMore: boolean;
   loadOlder: () => Promise<void>;
   reload: () => Promise<void>;
+  /**
+   * Reads a thread's transcript ahead of selection, as a sidebar hover does,
+   * so opening it draws the transcript at once. Does nothing for the selected
+   * thread, a thread already cached or loading, or while a read-ahead runs.
+   */
+  prefetch: (thread: NavigationThreadSummary) => void;
   messages: AppServerThreadMessage[];
   autoCompaction?: ThreadAutoCompactionStatus;
   turnRecovery?: AppServerThreadTurnRecoveryStatus;
@@ -8957,6 +8965,38 @@ export function useThreadSessionState(params: {
     }
   }, [loadLatest, thread]);
 
+  const prefetchInFlightRef = useRef<string | undefined>(undefined);
+  const prefetch = useCallback((target: NavigationThreadSummary): void => {
+    if (suspended) return;
+    // One read-ahead at a time. Once the operator opens the thread being read
+    // ahead, that read is the open thread's own, so others may start.
+    const inFlight = prefetchInFlightRef.current;
+    if (inFlight !== undefined && inFlight !== selectedThreadKeyRef.current) return;
+    const targetKey = threadSummaryIdentityKey(target);
+    // Anything already cached or loading, and the open thread, has its own
+    // reads; a read-ahead only ever starts a thread's first one. A session a
+    // live event created for a thread never read holds no transcript yet. A
+    // failed read waits for the operator to reopen the thread.
+    const cached = sessionCache.get(targetKey);
+    if (targetKey === selectedThreadKeyRef.current || cached?.response || cached?.loading
+      || cached?.failedHydrationVersion !== undefined) return;
+    if (hydrationsRef.current.get(targetKey)?.phase === "loading") return;
+    const peerStatus = target.federation?.peerStatus;
+    if (peerStatus !== undefined && peerStatus !== "connected") return;
+    // The transcript is held from here on, so live items must land in it the
+    // way they do for an opened one; dropping them would leave a running
+    // thread's read-ahead stale when it is opened mid-turn.
+    openedTranscriptsRef.current.add(targetKey);
+    updateSession(targetKey, (current) => ({ ...current, prefetched: true, lastTouchedAt: Date.now() }));
+    // Losing a tie for the read-ahead slots evicts it at once. Its read would
+    // then recreate it without the read-ahead mark, among the opened threads.
+    if (!sessionCache.get(targetKey)) return;
+    prefetchInFlightRef.current = targetKey;
+    void loadLatest(target).finally(() => {
+      if (prefetchInFlightRef.current === targetKey) prefetchInFlightRef.current = undefined;
+    });
+  }, [loadLatest, sessionCache, suspended, updateSession]);
+
   useEffect(() => {
     if (!threadKey) {
       return;
@@ -8971,6 +9011,8 @@ export function useThreadSessionState(params: {
       // have changed, such as a Federation peer reconnecting.
       failedHydrationVersion: undefined,
       lastTouchedAt: Date.now(),
+      // Opened now: it joins the viewed threads' pool.
+      prefetched: undefined,
     }));
   }, [threadKey, updateSession]);
 
@@ -12918,6 +12960,7 @@ export function useThreadSessionState(params: {
     loadingMore: selectedSession?.loadingMore ?? false,
     loadOlder,
     reload,
+    prefetch,
     messages,
     autoCompaction,
     turnRecovery: selectedSession?.turnRecovery,

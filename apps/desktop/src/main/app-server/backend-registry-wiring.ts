@@ -36,9 +36,8 @@ import { CodexModelProviderCatalog } from "./codex-model-provider-catalog";
 import { CodexProviderCatalogRetry } from "./codex-provider-catalog-retry";
 import { createProviderRuntimeClient } from "../codex-app-server/provider-runtime-client";
 import { createCodexAppServerGenerationPool } from "../codex-app-server/app-server-generation-pool";
-import { bonsaiNativeMcpOverrides, prepareBonsaiRuntime } from "../codex-app-server/bonsai-runtime";
-import { prepareProviderModelRuntime } from "../codex-app-server/provider-model-runtime";
-import { preparePortableProviderRuntime } from "../codex-app-server/portable-provider-runtime";
+import { bonsaiNativeMcpOverrides } from "../codex-app-server/bonsai-runtime";
+import { createProviderRuntimeResourceController } from "../codex-app-server/portable-provider-runtime";
 import { verifyPortableProvider } from "../codex-app-server/portable-provider-probe";
 import {
   codexModelProviderApiKeyEnv,
@@ -708,23 +707,18 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
   const clientVersion =
     typeof app?.getVersion === "function" ? app.getVersion() : "0.0.0";
   const createCodexClient = (provider?: CodexModelProviderSettings): CodexAppServerClient => {
-    let resources: Promise<Awaited<ReturnType<typeof prepareProviderModelRuntime>>> | undefined;
-    let cleanup = Promise.resolve();
-    const releaseResources = (): Promise<void> => {
-      const previous = resources;
-      resources = undefined;
-      cleanup = cleanup.then(async () => {
-        const runtime = await previous?.catch(() => undefined);
-        await runtime?.close();
-      });
-      return cleanup;
-    };
+    const providerRuntime = provider
+      ? createProviderRuntimeResourceController({
+          provider,
+          resolveProvider: (target) => ports.codexModelProviderCatalog.resolveRuntimeProvider(target),
+        })
+      : undefined;
     const client = new CodexAppServerClient({
       assertOwnerAdmission: () => ports.assertThreadOwnership(),
       resolveThreadResumeConfig: (threadId, config) => ports.resolveCodexAgentToolsMcpResumeConfig(threadId, config),
       args: settingsService ? undefined : buildCodexClientArgs(codexEnv, [], [], getOwnerHostServices().runtimePolicy),
       command: codexCommand,
-      portableDiscovery: provider?.toolDiscovery === "portable",
+      portableDiscovery: () => providerRuntime?.isPortableDiscovery() ?? false,
       connectionObserver: codexObserver,
       env: codexSpawnEnv,
       resolveArgs: async (env, command) => {
@@ -747,17 +741,10 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
             args.push(...codexTokenMiserHookLaunchArgs(automatic));
           }
         }
-        if (!provider) return args;
-        await cleanup;
-        resources ??= ports.codexModelProviderCatalog.resolveRuntimeProvider(provider).then((configured) =>
-          configured.toolDiscovery === "portable"
-            ? preparePortableProviderRuntime(configured, env?.[codexModelProviderApiKeyEnv(configured.id)])
-            : configured.compatibility === "bonsai"
-            ? prepareBonsaiRuntime(configured, env?.[codexModelProviderApiKeyEnv(configured.id)])
-            : prepareProviderModelRuntime(configured));
+        if (!provider || !providerRuntime) return args;
+        const prepared = await providerRuntime.acquire(env?.[codexModelProviderApiKeyEnv(provider.id)]);
         try {
-          const prepared = await resources;
-          const nativeMcpNames = provider.compatibility === "bonsai" && provider.toolDiscovery !== "portable"
+          const nativeMcpNames = provider.compatibility === "bonsai" && !prepared.portableDiscovery
             ? await ports.codexClient.readConfiguredMcpServerNames?.() ?? [] : [];
           return [
             ...args,
@@ -765,7 +752,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
             ...prepared.overrides.flatMap((override) => ["-c", override]),
           ];
         } catch (error) {
-          await releaseResources();
+          await providerRuntime.release().catch(() => undefined);
           throw error;
         }
       },
@@ -805,13 +792,13 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       // may initialize this client; ordinary backend summaries are passive.
       isCodexBootstrapDeferred: () => ports.isCodexBootstrapDeferredFn(),
     });
-    if (provider) {
+    if (providerRuntime) {
       const close = client.close.bind(client);
       client.close = async () => {
-        try { await close(); } finally { await releaseResources(); }
+        try { await close(); } finally { await providerRuntime.release(); }
       };
       client.onAppServerUnexpectedExit(() => {
-        void releaseResources().catch((error) => backendRegistryLog.warn("Provider runtime cleanup failed", { error: String(error) }));
+        void providerRuntime.release().catch((error) => backendRegistryLog.warn("Provider runtime cleanup failed", { error: String(error) }));
       });
     }
     return client;
@@ -992,6 +979,9 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
         ports.tokenMiserCodeModeGroupingVersion,
       postToolUseExactOutputVersion: () =>
         ports.tokenMiserPostToolUseExactOutputVersion,
+      onCodeModeOutputObserved: (payload) => {
+        threadUsageLedger.observeCodexCodeModeOutput(payload);
+      },
       onFocusedInference: (params) => ports.recordTokenMiserHelperInference(params),
       generateSummary: async (params) => {
         if (!ports.codexClient.generateStructuredObject) {
@@ -1354,6 +1344,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     }),
     emit: async (event) => { await ports.emit(event); },
     onFollowUpTurnStarted: (turn) => { context.turnState.rememberTurnInputSource({ ...turn, backend: "claude" }, "agent"); },
+    onOwnSessionGone: async (event) => { await ports.archiveOrphanedClaudeThread(event); },
     request: async (request, signal) => await ports.handleServerRequest("claude", request, signal),
     cancelRequest: async (threadId, turnId, requestId) => {
       const key = buildPendingRequestKey({ backend: "claude", threadId, requestId });
@@ -1980,6 +1971,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
         get readThreadUsageActivities() { return overlayStore.readThreadUsageActivities?.bind(overlayStore); },
         get readThreadUsageActivityForTurn() { return overlayStore.readThreadUsageActivityForTurn?.bind(overlayStore); },
         get readThreadTurnUsageLines() { return overlayStore.readThreadTurnUsageLines?.bind(overlayStore); },
+        get readThreadLatestCumulativeUsage() { return overlayStore.readThreadLatestCumulativeUsage?.bind(overlayStore); },
         get readPricingHistoryRevision() { return overlayStore.readPricingHistoryRevision?.bind(overlayStore); },
         get readThreadSpendMicros() { return overlayStore.readThreadSpendMicros?.bind(overlayStore); },
         get listThreadCompactions() { return overlayStore.listThreadCompactions?.bind(overlayStore); },

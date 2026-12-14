@@ -26,9 +26,15 @@ import type { DesktopApi } from "../../lib/desktop-api";
 import { cleanComposerErrorMessage } from "../composer/composer-error-message";
 import { formatRelativeTime } from "../navigation/thread-time";
 import { ApiKeyPicker } from "./ApiKeyPicker";
-import { validateOutpostModelProxies, type OutpostModelProxyConfig } from "@pwragent/shared/outpost-model-proxy";
+import {
+  isOutpostDiagnosticPeer,
+  MIN_OUTPOST_MODEL_SYNC_VERSION,
+  validateOutpostModelProxies,
+  type OutpostModelProxyConfig,
+  type OutpostModelProxyStatusEntry,
+} from "@pwragent/shared/outpost-model-proxy";
 import { formatFederationPeerDisplayLabel, type FederationHealthStatus } from "@pwragent/shared/contracts/federation";
-import { readSharing, selectableOutposts, updateSharing, type OutpostSharing } from "./codex-outpost-sharing";
+import { readSharing, updateSharing, type OutpostSharing } from "./codex-outpost-sharing";
 import { SegmentedControl, SettingsField, SettingsSection } from "./SettingsLayout";
 import { SettingsPathRow, type SettingsPathRowChip } from "./SettingsPathRow";
 import { SettingsSwitch } from "./SettingsSwitch";
@@ -501,8 +507,19 @@ const FALLBACK_KEY_SNAPSHOT = {
   models: {},
 } as unknown as DesktopSettingsSnapshot;
 
+/** A grant's sync state in words, for the help line under its Outpost. */
+const OUTPOST_SHARING_STATES: Record<NonNullable<OutpostModelProxyStatusEntry["provisioning"]>, string> = {
+  offline: "Waiting · syncs when it reconnects",
+  manual: "Manual setup · automatic sync is unavailable",
+  pending: "Syncing…",
+  synced: "Synced",
+  failed: "Sync failed",
+  conflict: "ID conflict · a manual provider entry on the Outpost uses this ID",
+};
+
 function ProviderOutposts(props: {
   api: DesktopApi;
+  federationMode?: "disabled" | "client" | "gateway" | "dual";
   proxy?: OutpostModelProxyConfig;
   sharing: OutpostSharing;
   onChange: (sharing: OutpostSharing) => void;
@@ -517,13 +534,28 @@ function ProviderOutposts(props: {
     return () => { active = false; };
   }, [api]);
   const { mode, ids } = props.sharing;
-  const peers = new Map(selectableOutposts(health?.peers ?? [], health?.clientEnrollment?.gatewayInstanceId)
-    .map((peer) => [peer.id, peer]));
+  const gatewayId = health?.clientEnrollment?.gatewayInstanceId;
+  let gatewayLabel = "your gateway";
+  const peers = new Map<string, NonNullable<FederationHealthStatus["peers"]>[number]>();
+  const unavailable: NonNullable<FederationHealthStatus["peers"]>[number][] = [];
+  for (const peer of health?.peers ?? []) {
+    if ((gatewayId && peer.id === gatewayId) || peer.role === "gateway") {
+      gatewayLabel = peer.label;
+      continue;
+    }
+    if (peer.status === "revoked" || peer.revokedAt) continue;
+    if (peer.canRevoke && peer.host?.outpost?.kind === "outpost") {
+      peers.set(peer.id, peer);
+    } else if (isOutpostDiagnosticPeer(peer)) {
+      unavailable.push(peer);
+    }
+  }
   const grants = new Map(health?.outpostModelProxies
     ?.filter((grant) => grant.id === props.proxy?.id)
     .map((grant) => [grant.authorizedPeerId, grant]));
   const selected = new Set(mode === "selected" ? ids : []);
   const listed = [...new Set([...peers.keys(), ...selected])];
+  const isClientMode = props.federationMode === "client" || (props.federationMode === undefined && health?.role === "client");
   return (
     <>
       <p className="codex-provider-editor__group">Outposts</p>
@@ -535,18 +567,51 @@ function ProviderOutposts(props: {
             onChange={(value) => props.onChange({ mode: value, ids })} />
         )}
       />
-      {mode === "selected" && !listed.length ? <p className="settings-field__help">Enroll an Outpost in Federation first.</p> : null}
+      {isClientMode && mode !== "off" ? (
+        <p className="settings-field__help">
+          This machine is a Federation client, so its Outposts enroll on {gatewayLabel}
+          {mode === "all" ? " and \"All enrolled\" matches none here" : ""}. Share this provider
+          from {gatewayLabel}, or switch this machine to Dual mode under Federation.
+        </p>
+      ) : null}
+      {mode === "selected" && !listed.length && !unavailable.length && !isClientMode ? (
+        <p className="settings-field__help">Enroll an Outpost in Federation first.</p>
+      ) : null}
       {mode !== "off" && listed.map((id) => {
         const peer = peers.get(id);
         const label = peer ? formatFederationPeerDisplayLabel(peer) : id;
         const grant = grants.get(id);
+        const status = grant?.provisioningError
+          ?? (grant?.state === "degraded"
+            ? grant.actionableMessage
+            : grant?.provisioning
+              ? OUTPOST_SHARING_STATES[grant.provisioning]
+              : peer
+                ? peer.status === "connected" ? "Connected" : "Offline"
+                : "No longer enrolled · turn off to remove");
         return (
           <SettingsField key={id} layout="trailing" label={label}
-            help={grant?.provisioningError ?? (grant?.state === "degraded" ? grant.actionableMessage : grant?.provisioning ?? peer?.status)}
+            help={status}
             control={(
               <SettingsSwitch label={label} disabled={mode === "all"} checked={mode === "all" || selected.has(id)}
                 onChange={(checked) => props.onChange({ mode, ids: checked ? [...ids, id] : ids.filter((value) => value !== id) })} />
             )}
+          />
+        );
+      })}
+      {/* Outposts this machine can see but not configure: listed so the
+          operator knows why they are missing, with no switch to try. */}
+      {mode !== "off" && unavailable.map((peer) => {
+        const label = formatFederationPeerDisplayLabel(peer);
+        const reasons: string[] = [];
+        if (!peer.canRevoke) reasons.push(`Enrolled on ${gatewayLabel}; share from there.`);
+        if (!(peer.capabilities ?? []).includes("outpost_model_sync_v1")) {
+          reasons.push(`Update it to PwrAgent ${MIN_OUTPOST_MODEL_SYNC_VERSION}+ to share with it.`);
+        }
+        return (
+          <SettingsField key={peer.id} layout="trailing" label={label}
+            help={reasons.join(" ") || "Not available here."}
+            control={<span className="settings-pathrow__chip">Unavailable</span>}
           />
         );
       })}
@@ -750,6 +815,7 @@ function ProviderEditor(props: {
       {props.desktopApi?.readFederationHealth && props.snapshot?.federation?.memberRole?.value === "full" ? (
         <ProviderOutposts
           api={props.desktopApi}
+          federationMode={props.snapshot?.federation?.mode?.value}
           proxy={props.linked}
           sharing={draft.sharing ?? readSharing(props.linked)}
           onChange={(sharing) => props.onChange({ sharing })}

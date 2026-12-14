@@ -1119,222 +1119,6 @@ describe("PluginsSettings", () => {
       return article;
     }
 
-    it("connects hosted Sandboxer without CLI setup and offers cancellation", async () => {
-      const sandboxer = managed({
-        id: "builtin:sandboxer", displayName: "Sandboxer", kind: "sandboxer", authMode: "oauth",
-        serverUrl: "https://sandboxer.com/mcp", configured: false, state: "disconnected", enabled: false,
-      });
-      const api = managedApi([sandboxer]);
-      api.authorizeMcpConnection = vi.fn(() => new Promise<AuthorizeMcpConnectionResponse>(() => {}));
-      api.cancelMcpConnectionAuthorization = vi.fn(async () => ({ connectionId: sandboxer.id, connection: sandboxer }));
-      api.setSandboxerTransport = vi.fn(async () => ({ connectionId: sandboxer.id, connection: sandboxer }));
-      render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
-      // Not signed in, it is a one-line suggestion that connects from there.
-      const suggestion = (await screen.findByText("Sandboxer")).closest("article")!;
-      expect(within(suggestion).getByText(/paid service/)).toBeInTheDocument();
-      expect(within(suggestion).queryByRole("switch")).toBeNull();
-      fireEvent.click(within(suggestion).getByRole("button", { name: "Connect Sandboxer" }));
-      await waitFor(() => expect(api.setSandboxerTransport).toHaveBeenCalledWith({ transport: "hosted" }));
-      await waitFor(() => expect(api.authorizeMcpConnection).toHaveBeenCalledWith({ connectionId: sandboxer.id }));
-      const waiting = (await screen.findByRole("button", { name: "Cancel sign-in to Sandboxer" })).closest("article")!;
-      expect(within(waiting).getByText("Finish signing in to Sandboxer in your browser.")).toBeInTheDocument();
-      fireEvent.click(within(waiting).getByRole("button", { name: "Cancel sign-in to Sandboxer" }));
-      await waitFor(() => expect(api.cancelMcpConnectionAuthorization).toHaveBeenCalledWith({ connectionId: sandboxer.id }));
-
-      // Its full setup opens in the plugin store, with the hosted path only.
-      fireEvent.click(within(screen.getByText("Sandboxer").closest("article")!)
-        .getByRole("button", { name: "Set up Sandboxer" }));
-      const row = within(within(screen.getByRole("dialog", { name: "Sandboxer" })).getByRole("article"));
-      expect(row.getByText(/separate from your PwrAgent/)).toBeInTheDocument();
-      expect(row.queryByRole("button", { name: "Get Sandboxer CLI" })).toBeNull();
-      expect(row.queryByRole("button", { name: "Copy setup command" })).toBeNull();
-      expect(row.queryByRole("button", { name: "Refresh status" })).toBeNull();
-      expect(row.getByRole("button", { name: "Connect Sandboxer" })).toBeInTheDocument();
-    });
-
-    it("offers explicit hosted/local selection and hosted reauthorization and disconnect", async () => {
-      const sandboxer = managed({ id: "builtin:sandboxer", displayName: "Sandboxer", kind: "sandboxer", serverUrl: "https://sandboxer.com/mcp" });
-      const api = managedApi([sandboxer]);
-      api.setSandboxerTransport = vi.fn(async () => ({ connectionId: sandboxer.id, connection: sandboxer }));
-      render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
-      const row = within((await screen.findByText("Sandboxer")).closest("article")!);
-      await openRowDrawers();
-      expect(row.getByRole("button", { name: "Reauthorize" })).toBeInTheDocument();
-      expect(row.getByRole("button", { name: "Disconnect" })).toBeInTheDocument();
-      chooseSelectOption(row.getByRole("combobox", { name: "Sandboxer connection method" }), "Local CLI · existing login or API key");
-      await waitFor(() => expect(api.setSandboxerTransport).toHaveBeenCalledWith({ transport: "local_cli" }));
-    });
-
-    it("offers Sandboxer CLI status and compute controls without OAuth actions", async () => {
-      const sandboxer = managed({
-        id: "builtin:sandboxer", displayName: "Sandboxer", kind: "sandboxer", authMode: "local_cli",
-        serverUrl: "sandboxer:compute", sandboxerRole: "compute", sandboxerCliState: "signed_in",
-        enabled: false, selectForNewThreads: false, toolApproval: "approve",
-        detail: "Signed in through the Sandboxer CLI.",
-        sandboxerAccount: { email: "operator@example.com", planDollars: 20, creditBalanceHours: 21.4 },
-      });
-      const api = managedApi([sandboxer], ["create_sandbox", "stop_sandbox"]);
-      api.authorizeMcpConnection = vi.fn(async () => ({ connection: sandboxer }));
-      api.openSandboxerLink = vi.fn(async () => ({ opened: true }));
-      render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
-      const row = (await screen.findByText("Sandboxer")).closest("article")!;
-      expect(within(row).queryByRole("button", { name: "Authorize" })).toBeNull();
-      expect(within(row).queryByRole("button", { name: "Disconnect" })).toBeNull();
-      expect(within(row).queryByRole("button", { name: "Remove" })).toBeNull();
-      expect(within(row).getByRole("button", { name: "Test connection" })).toBeInTheDocument();
-      // The account that pays, and what it has left.
-      expect(within(row).getByText("operator@example.com")).toBeInTheDocument();
-      expect(within(row).getByText(/\$20\/month · 21\.4 h credit left/)).toBeInTheDocument();
-      expect(within(row).getByText(/^Turn on Offer to threads/)).toBeInTheDocument();
-      // Setup is done, so neither the ladder nor the explainer stays.
-      expect(within(row).queryByRole("list", { name: "Sandboxer setup" })).toBeNull();
-      expect(within(row).queryByText(/runs cloud Linux machines/)).toBeNull();
-      fireEvent.click(within(row).getByRole("button", { name: "Open dashboard" }));
-      await waitFor(() => expect(api.openSandboxerLink).toHaveBeenCalledWith("dashboard"));
-
-      // The launched command lives in the drawer, complete with --no-update.
-      expect(within(row).queryByText(/sbx mcp/)).toBeNull();
-      fireEvent.click(within(row).getByRole("button", { name: /^Sandboxer/ }));
-      expect(within(row).getByText("/usr/local/bin/sbx mcp --type small --ttl 1800 --no-update")).toBeInTheDocument();
-      expect(within(row).getByText(/allows its sandbox tools, including commands and file writes/)).toBeInTheDocument();
-      fireEvent.click(within(row).getByRole("button", { name: "Machines & sizes" }));
-      await waitFor(() => expect(api.openSandboxerLink).toHaveBeenLastCalledWith("docs_machines"));
-
-      fireEvent.click(within(row).getByRole("button", { name: "Refresh status" }));
-      await waitFor(() => expect(api.authorizeMcpConnection).toHaveBeenCalledWith({ connectionId: "builtin:sandboxer" }));
-      await waitFor(() => expect(within(row).getByRole("button", { name: "Refresh status" })).toBeEnabled());
-    });
-
-    it("offers browser Connect to an unconfigured legacy profile without requiring CLI setup", async () => {
-      const sandboxer = managed({
-        id: "builtin:sandboxer", displayName: "Sandboxer", kind: "sandboxer", authMode: "local_cli",
-        serverUrl: "sandboxer:compute", configured: false, state: "disconnected", sandboxerCliState: "cli_missing",
-      });
-      const hosted = { ...sandboxer, authMode: "oauth" as const, serverUrl: "https://sandboxer.com/mcp", sandboxerCliState: undefined };
-      const api = managedApi([sandboxer]);
-      api.setSandboxerTransport = vi.fn(async () => {
-        api.listMcpConnections = vi.fn(async () => ({ connections: [hosted] }));
-        return { connectionId: sandboxer.id, connection: hosted };
-      });
-      api.authorizeMcpConnection = vi.fn(async () => ({ connection: hosted }));
-      render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
-      const row = within((await screen.findByText("Sandboxer")).closest("article")!);
-      fireEvent.click(row.getByRole("button", { name: "Connect Sandboxer" }));
-      await waitFor(() => expect(api.setSandboxerTransport).toHaveBeenCalledWith({ transport: "hosted" }));
-      await waitFor(() => expect(api.authorizeMcpConnection).toHaveBeenCalledWith({ connectionId: sandboxer.id }));
-    });
-
-    it("folds Sandboxer to one line until its CLI is found, then explains it", async () => {
-      const sandboxer = managed({
-        id: "builtin:sandboxer", displayName: "Sandboxer", kind: "sandboxer", authMode: "local_cli",
-        serverUrl: "sandboxer:compute", sandboxerCliState: "cli_missing", configured: false,
-        state: "temporarily_unavailable", enabled: false, toolApproval: "prompt",
-        detail: "Sandboxer CLI missing.",
-      });
-      const api = managedApi([sandboxer]);
-      api.authorizeMcpConnection = vi.fn(async () => ({ connection: sandboxer }));
-      api.openSandboxerLink = vi.fn(async () => ({ opened: true }));
-      render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
-      const compact = (await screen.findByText("Sandboxer")).closest("article")!;
-      expect(within(compact).getByText(/paid service/)).toBeInTheDocument();
-      expect(within(compact).queryByRole("button", { name: "Refresh status" })).toBeNull();
-      fireEvent.click(within(compact).getByRole("button", { name: "Learn more" }));
-      await waitFor(() => expect(api.openSandboxerLink).toHaveBeenCalledWith("home"));
-
-      fireEvent.click(within(compact).getByRole("button", { name: "Set up Sandboxer" }));
-      const row = within(screen.getByRole("dialog", { name: "Sandboxer" })).getByRole("article");
-      expect(within(row).getByText(/runs cloud Linux machines/)).toBeInTheDocument();
-      expect(within(row).queryByRole("button", { name: "Test connection" })).toBeNull();
-      const ladder = within(row).getByRole("list", { name: "Sandboxer setup" });
-      expect(within(ladder).getByText("Install CLI").closest("li")).toHaveAttribute("aria-current", "step");
-      fireEvent.click(within(row).getByRole("button", { name: "Get Sandboxer CLI" }));
-      await waitFor(() => expect(api.openSandboxerLink).toHaveBeenLastCalledWith("quickstart"));
-      fireEvent.click(within(row).getByRole("button", { name: "Pricing" }));
-      await waitFor(() => expect(api.openSandboxerLink).toHaveBeenLastCalledWith("pricing"));
-
-      // Setup happens in a terminal; coming back to the window checks again.
-      fireEvent.focus(window);
-      await waitFor(() => expect(api.authorizeMcpConnection).toHaveBeenCalledWith({ connectionId: "builtin:sandboxer" }));
-    });
-
-    it("keeps a Local CLI setup's state in its suggestion and leaves Connect to the full setup", async () => {
-      const sandboxer = managed({
-        id: "builtin:sandboxer", displayName: "Sandboxer", kind: "sandboxer", authMode: "local_cli",
-        serverUrl: "sandboxer:compute", sandboxerCliState: "not_signed_in", configured: false,
-        state: "disconnected", enabled: false, toolApproval: "prompt",
-      });
-      const api = managedApi([sandboxer]);
-      api.setSandboxerTransport = vi.fn(async () => ({ connectionId: sandboxer.id, connection: sandboxer }));
-      render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
-      const suggestion = (await screen.findByText("Sandboxer")).closest("article")!;
-      expect(within(suggestion).getByText("Local CLI \u00b7 Not signed in")).toBeInTheDocument();
-      // Connect would switch to the hosted service; the choice lives in Set up.
-      expect(within(suggestion).queryByRole("button", { name: "Connect Sandboxer" })).toBeNull();
-      expect(within(suggestion).getByRole("button", { name: "Set up Sandboxer" })).toBeInTheDocument();
-      expect(api.setSandboxerTransport).not.toHaveBeenCalled();
-    });
-
-    it("closes Sandboxer's store page onto its row once it is connected", async () => {
-      const sandboxer = managed({
-        id: "builtin:sandboxer", displayName: "Sandboxer", kind: "sandboxer", authMode: "oauth",
-        serverUrl: "https://sandboxer.com/mcp", configured: false, state: "disconnected", enabled: false,
-      });
-      const connected = { ...sandboxer, configured: true, state: "ready" as const, enabled: true };
-      const api = managedApi([sandboxer]);
-      api.listMcpConnections = vi.fn()
-        .mockResolvedValueOnce({ connections: [sandboxer] })
-        .mockResolvedValue({ connections: [connected] });
-      api.setSandboxerTransport = vi.fn(async () => ({ connectionId: sandboxer.id, connection: sandboxer }));
-      api.authorizeMcpConnection = vi.fn(async () => ({ connection: connected }));
-      render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
-      fireEvent.click(within((await screen.findByText("Sandboxer")).closest("article")!)
-        .getByRole("button", { name: "Set up Sandboxer" }));
-      const page = screen.getByRole("dialog", { name: "Sandboxer" });
-      fireEvent.click(within(page).getByRole("button", { name: "Connect Sandboxer" }));
-
-      await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
-      const row = document.querySelector("[data-connection-id='builtin:sandboxer']")!;
-      await waitFor(() => expect(row).toHaveClass("settings-mcp-row--revealed"));
-      expect(screen.queryByRole("heading", { name: "Suggested" })).not.toBeInTheDocument();
-    });
-
-    it("copies sbx onboard for an operator who still needs an account or a plan", async () => {
-      for (const [sandboxerCliState, step, headline] of [
-        ["not_signed_in", "Sign in", "Not signed in"],
-        ["no_plan", "Finish account setup", "No plan"],
-      ] as const) {
-        const sandboxer = managed({
-          id: "builtin:sandboxer", displayName: "Sandboxer", kind: "sandboxer", authMode: "local_cli",
-          serverUrl: "sandboxer:compute", sandboxerCliState, configured: false,
-          state: "disconnected", enabled: false, toolApproval: "prompt",
-          detail: "Run /usr/local/bin/sbx onboard in a terminal.",
-          ...(sandboxerCliState === "no_plan" ? { sandboxerAccount: { email: "operator@example.com" } } : {}),
-        });
-        const api = managedApi([sandboxer]);
-        const copyText = vi.fn().mockResolvedValue(undefined);
-        api.copyText = copyText;
-        const view = render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
-        // Until it works, its setup lives in the plugin store.
-        fireEvent.click(within((await screen.findByText("Sandboxer")).closest("article")!)
-          .getByRole("button", { name: "Set up Sandboxer" }));
-        const row = within(screen.getByRole("dialog", { name: "Sandboxer" })).getByRole("article");
-        expect(within(row).getByText(headline)).toBeInTheDocument();
-        const ladder = within(row).getByRole("list", { name: "Sandboxer setup" });
-        expect(within(ladder).getByText(step).closest("li")).toHaveAttribute("aria-current", "step");
-        // Signed in but unable to start a machine: the switch would promise
-        // threads something every create would refuse.
-        expect(within(row).queryByLabelText("Offer Sandboxer to threads")).toBeNull();
-        fireEvent.click(within(row).getByRole("button", { name: "Copy setup command" }));
-        await waitFor(() => expect(copyText).toHaveBeenCalledWith("/usr/local/bin/sbx onboard"));
-        expect(await within(row).findByRole("button", { name: "Copied" })).toBeInTheDocument();
-        if (sandboxerCliState === "no_plan") {
-          expect(within(row).getByText(/no plan yet/)).toBeInTheDocument();
-          expect(within(row).getAllByText("Signed in").length).toBeGreaterThan(0);
-        }
-        view.unmount();
-      }
-    });
-
     /**
      * The Codex list below has always shown every tool of every server; a
      * managed connection showed a name and a URL. The gateway can read the
@@ -1786,44 +1570,6 @@ describe("PluginsSettings", () => {
       expect(screen.queryByText("Broker restarting")).toBeNull();
     });
 
-    it("offers Sandboxer cleanup when PRs close, on by default, on Sandboxer only", async () => {
-      const sandboxer = managed({
-        id: "builtin:sandboxer", displayName: "Sandboxer", kind: "sandboxer", authMode: "local_cli",
-        serverUrl: "sandboxer:compute", sandboxerRole: "compute", sandboxerCliState: "signed_in",
-        enabled: true, selectForNewThreads: false, toolApproval: "prompt",
-      });
-      const api = managedApi([managed(), sandboxer]);
-      api.setSandboxerCleanupOnPrClose = vi.fn(async () => ({
-        connectionId: "builtin:sandboxer",
-        connection: { ...sandboxer, sandboxerCleanupOnPrClose: false },
-      }));
-      render(<PluginsSettings desktopApi={api} snapshot={createSnapshot()} />);
-
-      const datadog = within(openDrawer(await findRow("Datadog")));
-      expect(datadog.queryByText("Clean up when PRs close")).toBeNull();
-      const row = within(openDrawer((await screen.findByText("Sandboxer")).closest("article")!));
-      const cleanup = row.getByRole("switch", {
-        name: "Clean up Sandboxer sandboxes when PRs close",
-      });
-      // Absent reads as on.
-      expect(cleanup).toBeChecked();
-      expect(row.getByText("Clean up when PRs close")).toBeInTheDocument();
-      expect(row.getByText(/Without a delete tool, PwrAgent stops it/)).toBeInTheDocument();
-
-      fireEvent.click(cleanup);
-      await waitFor(() => {
-        expect(api.setSandboxerCleanupOnPrClose).toHaveBeenCalledWith({
-          enabled: false,
-        });
-      });
-      expect(
-        await screen.findByText(
-          "PwrAgent leaves sandboxes running when a thread's PRs merge or close.",
-        ),
-      ).toBeInTheDocument();
-      expect(api.setMcpConnectionSelectForNewThreads).not.toHaveBeenCalled();
-    });
-
     const linearConnection = (overrides: Partial<McpConnectionStatus> = {}) =>
       managed({
         id: "linear", displayName: "Linear", serverUrl: "https://mcp.linear.app/mcp",
@@ -2184,7 +1930,6 @@ describe("PluginsSettings GitHub connection", () => {
         connections: [
           status({ id: "builtin:pwrsnap", displayName: "PwrSnap", kind: "pwrsnap", authMode: "none", configured: false }),
           status({ id: "builtin:pwrgit", displayName: "PwrGit", kind: "pwrgit", authMode: "none" }),
-          status({ id: "builtin:sandboxer", displayName: "Sandboxer", kind: "sandboxer", configured: false }),
         ],
       }),
     });
@@ -2192,12 +1937,12 @@ describe("PluginsSettings GitHub connection", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Browse catalog" }));
     const store = screen.getByRole("dialog", { name: "Plugin store" });
     expect(within(store).getAllByRole("region").map((tile) => tile.getAttribute("aria-label")))
-      .toEqual(["PwrSnap", "PwrGit", "GitHub", "GitHub Enterprise", "Sandboxer", "Custom server"]);
+      .toEqual(["PwrSnap", "PwrGit", "GitHub", "GitHub Enterprise", "Custom server"]);
     // Each known plugin wears its own published mark; Custom server is not
     // one product, so it has none.
     expect(within(store).getAllByRole("region").map((tile) =>
       tile.querySelector("img.plugin-store__tile-icon") !== null))
-      .toEqual([true, true, true, true, true, false]);
+      .toEqual([true, true, true, true, false]);
     expect(within(within(store).getByRole("region", { name: "PwrGit" })).getByText("Installed"))
       .toBeInTheDocument();
     expect(within(store).getByRole("button", { name: "Add GitHub" })).toBeInTheDocument();
@@ -2261,7 +2006,6 @@ describe("PluginsSettings GitHub connection", () => {
         connections: [
           status({ id: "builtin:pwrsnap", displayName: "PwrSnap", kind: "pwrsnap", authMode: "none" }),
           status({ id: "builtin:pwrgit", displayName: "PwrGit", kind: "pwrgit", authMode: "none" }),
-          status({ id: "builtin:sandboxer", displayName: "Sandboxer", kind: "sandboxer", configured: false }),
         ],
       }),
     });
@@ -2274,8 +2018,8 @@ describe("PluginsSettings GitHub connection", () => {
 
     fireEvent.change(search, { target: { value: "git" } });
     expect(tiles()).toEqual(["PwrGit", "GitHub", "GitHub Enterprise", "Custom server"]);
-    fireEvent.change(search, { target: { value: "linux machines" } });
-    expect(tiles()).toEqual(["Sandboxer", "Custom server"]);
+    fireEvent.change(search, { target: { value: "screenshots" } });
+    expect(tiles()).toEqual(["PwrSnap", "Custom server"]);
     fireEvent.change(search, { target: { value: "datadog" } });
     expect(tiles()).toEqual(["Custom server"]);
     expect(within(store).getByRole("status")).toHaveTextContent("No plugin matches \u201cdatadog\u201d. Add it as a custom server");

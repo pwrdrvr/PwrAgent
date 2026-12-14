@@ -809,3 +809,27 @@ export function codexProviderContextWindow(provider: CodexModelProviderSettings,
   // Remote endpoints without discovery retain the former unknown-model fallback.
   return Math.min(model.contextWindow ?? cap ?? 272_000, cap ?? Infinity);
 }
+
+/**
+ * Whether a custom Codex provider runtime must route through the portable
+ * Code Mode discovery transport so third-party MCP schemas stay deferred.
+ *
+ * Explicit `toolDiscovery: "portable"` always uses it. Bonsai keeps its own
+ * compatibility bridge (which already sets `supports_search_tool: true`) unless
+ * portable is explicitly selected. Every other custom provider defaults to
+ * portable discovery unless native Responses `tool_search` has been verified
+ * (`supportsSearchTool === true`) for every known model.
+ */
+export function usesPortableCodexToolDiscovery(
+  provider: Pick<CodexModelProviderSettings, "toolDiscovery" | "compatibility" | "models" | "modelMetadata">,
+): boolean {
+  if (provider.toolDiscovery === "portable") return true;
+  if (provider.compatibility === "bonsai") return false;
+  const knownIds = [...new Set([
+    ...(provider.models ?? []),
+    ...(provider.modelMetadata ?? []).map((model) => model.id),
+  ])];
+  if (knownIds.length === 0) return true;
+  const byId = new Map((provider.modelMetadata ?? []).map((model) => [model.id, model]));
+  return !knownIds.every((id) => byId.get(id)?.supportsSearchTool === true);
+}

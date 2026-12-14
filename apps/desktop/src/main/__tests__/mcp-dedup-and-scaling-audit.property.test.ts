@@ -6,7 +6,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   canSeedNewThreadMcpConnection,
   MCP_DISCOVERY_AUTH_FAILURE_COOLDOWN_MS,
-  SANDBOXER_MCP_CONNECTION_ID,
 } from "@pwragent/shared/contracts/mcp-connections";
 import { readProviderConfiguredMcpServers } from "../mcp-connections/agent-mcp-import";
 import {
@@ -70,20 +69,13 @@ describe("MCP model-based bug hunt and scaling audit regressions", () => {
     expect(tracker.disabledServerNames().length).toBeLessThanOrEqual(512);
   });
 
-  it("respects disabled direct entries and Sandboxer guard consistently in Codex dedup", () => {
+  it("respects disabled direct entries consistently in Codex dedup", () => {
     const connections: ManagedMcpConnectionTarget[] = [
       {
         id: "linear",
         displayName: "Linear",
         kind: "remote",
         serverUrl: "https://mcp.linear.app/mcp",
-        authMode: "oauth",
-      },
-      {
-        id: SANDBOXER_MCP_CONNECTION_ID,
-        displayName: "Boat",
-        kind: "sandboxer",
-        serverUrl: "",
         authMode: "oauth",
       },
     ];
@@ -101,13 +93,12 @@ describe("MCP model-based bug hunt and scaling audit regressions", () => {
       },
     ];
 
-    // Disabled direct server must not be flagged as an active duplicate, and
-    // builtin:sandboxer must not collide with unrelated "boat" or "builtin_sandboxer" slugs.
+    // Disabled direct server must not be flagged as an active duplicate.
     expect(
       findCodexDuplicateInheritedServerNames(
         connections,
         directServers,
-        ["linear", "boat", "builtin_sandboxer"],
+        ["linear"],
       ),
     ).toEqual([]);
   });

@@ -15,6 +15,7 @@ export const FEDERATION_READ_OUTPOST_HOST_POLICY_CHANNEL = "federation:read-outp
 export const FEDERATION_READ_OUTPOST_MODEL_PROXIES_CHANNEL = "federation:read-outpost-model-proxies";
 export const FEDERATION_RECONCILE_OUTPOST_MODEL_PROXIES_CHANNEL = "federation:reconcile-outpost-model-proxies";
 export const FEDERATION_SET_OUTPOST_MODEL_PROXY_PLACEHOLDER_CHANNEL = "federation:set-outpost-model-proxy-placeholder";
+export const FEDERATION_TRIGGER_OUTPOST_UPDATE_CHANNEL = "federation:trigger-outpost-update";
 export const FEDERATION_REMOTE_PROJECT_CHANNEL = "federation:remote-project";
 export const FEDERATION_READ_INSTANCE_LOAD_CHANNEL =
   "federation:read-instance-load";
@@ -440,8 +441,6 @@ export const MCP_CONNECTION_PWRGIT_OPEN_CHANNEL =
   "mcp-connection:pwrgit-open";
 export const MCP_CONNECTION_PWRGIT_DOWNLOAD_CHANNEL =
   "mcp-connection:pwrgit-download";
-export const MCP_CONNECTION_SANDBOXER_OPEN_CHANNEL =
-  "mcp-connection:sandboxer-open";
 export const PWRSUITE_INSTALLER_READ_CHANNEL = "pwrsuite-installer:read";
 export const PWRSUITE_INSTALLER_START_CHANNEL = "pwrsuite-installer:start";
 export const PWRSUITE_INSTALLER_CANCEL_CHANNEL = "pwrsuite-installer:cancel";
@@ -478,10 +477,6 @@ export const MCP_CONNECTION_SET_TOOL_APPROVAL_CHANNEL =
   "mcp-connection:set-tool-approval";
 export const MCP_CONNECTION_SET_PROJECT_TOOL_APPROVAL_CHANNEL =
   "mcp-connection:set-project-tool-approval";
-export const MCP_CONNECTION_SET_SANDBOXER_TRANSPORT_CHANNEL =
-  "mcp-connection:set-sandboxer-transport";
-export const MCP_CONNECTION_SET_SANDBOXER_CLEANUP_ON_PR_CLOSE_CHANNEL =
-  "mcp-connection:set-sandboxer-cleanup-on-pr-close";
 export const MCP_CONNECTION_BOAT_CONNECT_CHANNEL = "mcp-connection:boat-connect";
 export const MCP_CONNECTION_BOAT_OPEN_CHANNEL = "mcp-connection:boat-open";
 export const MCP_CONNECTION_BOAT_SIGN_IN_CHANNEL = "mcp-connection:boat-sign-in";

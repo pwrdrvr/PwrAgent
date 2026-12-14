@@ -261,8 +261,10 @@ it("checks the current owner's feature and turn-control grants on every submit a
   directory.set("owner", { ...owner, capabilities: ["durable_turn_requests_v1", "durable_steer_requests_v1"] });
   await check(false, false);
   directory.set("owner", owner);
+  // A live relayed advertisement supersedes stale offline enrollment
+  // capabilities, while local revocation still denies access.
   getPeer.mockReturnValue({ ...owner, capabilities: ["turn_control"] });
-  await check(false, false);
+  await check(true, false);
   getPeer.mockReturnValue({ ...owner, status: "revoked" });
   await check(false, false);
 });

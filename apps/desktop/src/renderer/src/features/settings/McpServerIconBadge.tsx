@@ -120,7 +120,7 @@ export function McpServerIconBadge(props: {
   displayName: string;
   /** Safe `data:image/...` URL fetched by main process. */
   iconDataUrl?: string;
-  /** Vendored brand mark for built-in connections (GitHub, Sandboxer, PwrSuite). */
+  /** Vendored brand mark for built-in connections (GitHub, Boat, PwrSuite). */
   builtinIcon?: ReactNode;
   size?: "sm" | "lg" | "xl";
   /** Render the connection's health dot on the badge's bottom-right corner. */

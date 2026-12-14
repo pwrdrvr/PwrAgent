@@ -223,6 +223,8 @@ export async function setThreadTodoProject(
   if (!threadTodoProjectIsChoosable(todo)) {
     throw new ThreadTodoError("invalid_arguments", todo.action?.type === "add_forge_hands_off_rule"
       ? "A hands-off rule card adds the rule to its own thread's project."
+      : todo.action?.type === "mark_dependency_done"
+      ? "A Waiting on you card marks its own thread's wait done."
       : "A review or merge card runs in its own thread's project.");
   }
   if (params.projectKey === null) {
@@ -796,7 +798,7 @@ export function installThreadTodoRuntime(params: {
         throw new ThreadTodoError("invalid_arguments", "Only Director can propose a machine-pinned start card. Report the blocked launch in the requesting thread so the operator can select the named machine and project.");
       }
       let input = await settleAddInput(context, rawInput);
-      if (input.action?.type === "merge_pull_request" && mergeOfferGate) {
+      if (input.action?.type === "merge_pull_request" && mergeOfferGate && !context.bypassMergeOfferGate) {
         // A gate that cannot read the PR does not block the card.
         const refusal = await mergeOfferGate(
           { backend: context.backend, threadId: context.threadId },
@@ -868,6 +870,21 @@ let handsOffRuleWriter: ThreadTodoHandsOffRuleWriter | undefined;
 /** Installed by the owner services, which hold Forge Automation. */
 export function setThreadTodoHandsOffRuleWriter(writer: ThreadTodoHandsOffRuleWriter | undefined): void {
   handsOffRuleWriter = writer;
+}
+
+/** Marks a held prerequisite of the card's thread's wait done; the owner's Continue After. */
+export type ThreadTodoDependencyMarker = (request: {
+  backend: AppServerBackendKind;
+  threadId: string;
+  dependencyId: string;
+  conditionIndex: number;
+}) => Promise<{ summary: string }>;
+
+let dependencyMarker: ThreadTodoDependencyMarker | undefined;
+
+/** Installed by the owner services, which hold Continue After. */
+export function setThreadTodoDependencyMarker(marker: ThreadTodoDependencyMarker | undefined): void {
+  dependencyMarker = marker;
 }
 
 /**
@@ -980,6 +997,15 @@ export function createThreadTodoRunners(params: {
       return await mergeForgePullRequest({
         ...request, thread: { backend: request.sourceBackend, threadId: request.sourceThreadId },
         assertCanMerge: assertNotHeld, checkStackOrder: true,
+      });
+    },
+    markDependencyDone: async (request) => {
+      if (!dependencyMarker) throw new Error("Continue After is not available here.");
+      return await dependencyMarker({
+        backend: request.sourceBackend,
+        threadId: request.sourceThreadId,
+        dependencyId: request.dependencyId,
+        conditionIndex: request.conditionIndex,
       });
     },
     addForgeHandsOffRule: async (request) => {

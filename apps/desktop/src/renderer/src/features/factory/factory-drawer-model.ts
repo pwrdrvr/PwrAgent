@@ -18,6 +18,11 @@ import {
 import type { FactoryRow } from "./factory-board";
 import { formatFactoryHostLabel, type FactoryGlyphStatus } from "./FactoryPrimitives";
 import { isFactoryThreadOffline } from "./prepare-for-merge";
+import {
+  factoryExternalTrackerName,
+  parseSafeFactoryExternalUrl,
+  type SafeFactoryExternalUrl,
+} from "./factory-external-url";
 
 export type FactoryDrawerTabId = "overview" | "evidence" | "timeline";
 
@@ -72,6 +77,8 @@ export interface FactoryDrawerContextInfo {
   repoSlug?: string;
   prNumber?: number;
   issueKey?: string;
+  issueUrl?: SafeFactoryExternalUrl;
+  issueTrackerName?: string;
   prUrl?: string;
   fallbackContext: string;
 }
@@ -620,8 +627,12 @@ export function resolveFactoryDrawerContext(row: FactoryRow): FactoryDrawerConte
     }
   }
   let issueKey: string | undefined;
+  let issueUrl: SafeFactoryExternalUrl | undefined;
+  let issueTrackerName: string | undefined;
   if (row.run?.source.kind === "issue") {
     issueKey = row.run.source.referenceLabel;
+    issueUrl = parseSafeFactoryExternalUrl(row.run.source.url);
+    issueTrackerName = factoryExternalTrackerName(row.run.source.workItem.provider);
   } else if (row.branch?.workItem) {
     const item = row.branch.workItem;
     issueKey = item.provider === "github"
@@ -629,12 +640,15 @@ export function resolveFactoryDrawerContext(row: FactoryRow): FactoryDrawerConte
       : item.provider === "jira"
         ? `${item.siteId}/${item.id}`
         : item.id;
+    issueTrackerName = factoryExternalTrackerName(item.provider);
   }
   const safePrUrl = prUrl && prUrl.startsWith("https://github.com/") ? prUrl : undefined;
   return {
     ...(repoSlug ? { repoSlug } : {}),
     ...(prNumber !== undefined ? { prNumber } : {}),
     ...(issueKey ? { issueKey } : {}),
+    ...(issueUrl ? { issueUrl } : {}),
+    ...(issueTrackerName ? { issueTrackerName } : {}),
     ...(safePrUrl ? { prUrl: safePrUrl } : {}),
     fallbackContext: row.context,
   };

@@ -16,6 +16,7 @@ import type { PwrAgentAppManagementHandler } from "../agent-tools/pwragent-app-a
 import type {
   PwrAgentFederatedThreadInspectionHandler,
   PwrAgentFederatedThreadMutationHandler,
+  PwrAgentFederatedThreadReactionsHandler,
 } from "../agent-tools/pwragent-thread-agent-tools";
 import type {
   PwrAgentFederatedThreadControlHandler,
@@ -71,6 +72,7 @@ export interface RegistryHandlers {
   federatedThreadMessageHandler?: PwrAgentFederatedThreadMessageHandler;
   federatedThreadInspectionHandler?: PwrAgentFederatedThreadInspectionHandler;
   federatedThreadMutationHandler?: PwrAgentFederatedThreadMutationHandler;
+  federatedThreadReactionsHandler?: PwrAgentFederatedThreadReactionsHandler;
   federatedThreadControlHandler?: PwrAgentFederatedThreadControlHandler;
   threadPullRequestStatusToolHandler?: ThreadPullRequestStatusToolHandler;
   threadPullRequestCanonicalizer?: ThreadPullRequestCanonicalizer;

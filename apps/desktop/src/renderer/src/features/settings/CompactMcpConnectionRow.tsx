@@ -2,7 +2,7 @@ import type { ReactNode } from "react";
 
 /**
  * A built-in connection nobody has set up: one line with its name, what it
- * is, and the actions that start setup. Sandboxer and GitHub share it so the
+ * is, and the actions that start setup. Boat and GitHub share it so the
  * two read as the same kind of row.
  */
 export function CompactMcpConnectionRow(props: {

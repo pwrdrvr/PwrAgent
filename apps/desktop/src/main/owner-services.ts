@@ -105,7 +105,9 @@ import { initializeScheduledThreadActionService } from "./scheduled-actions/sche
 import { createRegistryAutoCompactionMonitor } from "./app-server/thread-auto-compaction-monitor";
 import { createRegistryTurnRecoveryController } from "./app-server/thread-turn-recovery-controller";
 import type { ThreadTodosChangedEvent } from "@pwragent/shared/contracts/thread-todos";
-import { disposeThreadTodoService, getThreadTodoService, setThreadTodoHandsOffRuleWriter } from "./thread-todos/thread-todo-runtime";
+import {
+  disposeThreadTodoService, getThreadTodoService, setThreadTodoDependencyMarker, setThreadTodoHandsOffRuleWriter,
+} from "./thread-todos/thread-todo-runtime";
 import { subscribeManagedRuntimeProgress } from "./managed-runtime-progress";
 import { disposeOwnerMessagingServices, wireOwnerMessagingServices } from "./owner-messaging-wiring";
 import type { DesktopMessagingRuntime } from "./messaging/messaging-runtime";
@@ -175,6 +177,7 @@ import { readGithubAuthToken } from "./pr-status/github-graphql-client";
 import { discoverGhCommands } from "./settings/gh-discovery";
 import { createFederatedThreadInspectionHandler } from "./federation/federated-thread-inspection-service";
 import { createFederatedThreadMutationHandler } from "./federation/federated-thread-mutation-service";
+import { createFederatedThreadReactionsHandler } from "./federation/federated-thread-reactions-service";
 import { createFederatedThreadControlHandler, createFederatedThreadMessageHandler } from "./federation/federated-thread-message-service";
 import { getDesktopFederationRuntime } from "./federation/federation-runtime";
 import { applyFederationConfigPatch, subscribeFederationConfig } from "./federation/federation-config-subscription";
@@ -1923,6 +1926,11 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       targetStore: getDesktopOverlayStore(),
     }),
   );
+  getDesktopBackendRegistry().setFederatedThreadReactionsHandler(
+    createFederatedThreadReactionsHandler({
+      targetStore: getDesktopOverlayStore(),
+    }),
+  );
   getDesktopBackendRegistry().setFederatedThreadControlHandler(
     createFederatedThreadControlHandler({
       targetStore: getDesktopOverlayStore(),
@@ -1949,6 +1957,8 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       await appServerService.setThreadsPin(request),
     markThreadsSeen: async (request) =>
       await appServerService.markThreadsSeen(request),
+    mutateThreadReactions: async (request) =>
+      await appServerService.mutateThreadReactions(request),
   });
 
 wireAppServerOwnerServices();
@@ -2911,6 +2921,7 @@ export async function disposeAppServerOwnerServices(): Promise<void> {
   registry?.setDirectoryGitStatusWriter(undefined);
   registry?.setThreadPrAutoDispatchHandler(undefined);
   setThreadTodoHandsOffRuleWriter(undefined);
+  setThreadTodoDependencyMarker(undefined);
   registry?.setThreadPullRequestDetachHandler(undefined);
   registry?.setThreadPrWatchesPeerHandler(undefined);
   registry?.setThreadPullRequestRefreshHandler(undefined);
@@ -3237,6 +3248,8 @@ export function wireAppServerOwnerServices(): void {
   );
   setThreadTodoHandsOffRuleWriter(async (request) =>
     await appServerService.addThreadProjectHandsOffRule(request));
+  setThreadTodoDependencyMarker(async (request) =>
+    await appServerService.markHeldDependencyDone(request));
   getDesktopBackendRegistry().setThreadPrAutoDispatchHandler({
     preferenceChanged: async (request) =>
       await appServerService.handleThreadPrAutoDispatchPreference(request),

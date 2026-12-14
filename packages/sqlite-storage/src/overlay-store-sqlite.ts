@@ -60,6 +60,10 @@ import {
   sqliteOwnerNavigationChangeVersion, sqliteViewerNavigationChangeVersion,
 } from "./sqlite-navigation-change-version";
 import { buildAppendPinRank, buildPrependPinRank } from "@pwragent/shared/thread-pins";
+import {
+  applyThreadReactionMutation,
+  type ThreadReactionMutation,
+} from "@pwragent/shared/thread-reactions";
 import { insertSubthreadIdAfter, sortSubthreadSummaries } from "@pwragent/shared/subthreads";
 import { navigationLaunchpadProviderKey } from "@pwragent/shared/contracts/navigation";
 import {
@@ -4600,6 +4604,90 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     return lines;
   }
 
+  /** Latest non-superseded turn cumulative state for cold restart hydration. */
+  async readThreadLatestCumulativeUsage(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+  }): Promise<{
+    turnId: string;
+    inputTokens: number;
+    cachedInputTokens: number;
+    uncachedInputTokens: number;
+    outputTokens: number;
+    reasoningOutputTokens: number;
+    totalTokens: number;
+    priorHighWaterTotal?: number;
+  } | undefined> {
+    const rows = prepareSqliteRead(
+      this.stateDb.raw,
+      `SELECT rowid,
+              created_at,
+              turn_id,
+              cumulative_input_tokens,
+              cumulative_cached_input_tokens,
+              cumulative_uncached_input_tokens,
+              cumulative_output_tokens,
+              cumulative_reasoning_output_tokens,
+              cumulative_total_tokens
+         FROM thread_usage_lines INDEXED BY idx_thread_usage_lines_read_thread
+        WHERE backend = @backend
+          AND thread_id = @threadId
+          AND status != 'superseded'
+          AND (
+            (scope = 'turn' AND parent_thread_id IS NULL)
+            OR (scope = 'monitor' AND parent_thread_id = @threadId)
+          )
+          AND turn_id IS NOT NULL
+          AND cumulative_total_tokens IS NOT NULL
+          AND cumulative_input_tokens IS NOT NULL
+        ORDER BY created_at DESC, usage_line_id DESC
+        LIMIT 8`,
+    ).all(params) as Array<{
+      rowid: number;
+      created_at: number;
+      turn_id: string;
+      cumulative_input_tokens: number;
+      cumulative_cached_input_tokens: number | null;
+      cumulative_uncached_input_tokens: number | null;
+      cumulative_output_tokens: number | null;
+      cumulative_reasoning_output_tokens: number | null;
+      cumulative_total_tokens: number;
+    }>;
+    // Pick the most recent turn chronologically (created_at DESC, rowid DESC)
+    // rather than MAX(cumulative_total_tokens), so a post-reset turn does not
+    // hydrate an older, larger pre-reset watermark. Also surface any higher
+    // pre-reset cumulative total from earlier rows so post-restart stale
+    // pre-reset snapshot rejection retains the pre-reset baseline.
+    let best: (typeof rows)[number] | undefined;
+    let maxTotal = 0;
+    for (const row of rows) {
+      if (row.cumulative_total_tokens > maxTotal) {
+        maxTotal = row.cumulative_total_tokens;
+      }
+      if (
+        !best
+        || row.created_at > best.created_at
+        || (row.created_at === best.created_at && row.rowid > best.rowid)
+      ) {
+        best = row;
+      }
+    }
+    if (!best) return undefined;
+    const cachedInputTokens = best.cumulative_cached_input_tokens ?? 0;
+    const inputTokens = best.cumulative_input_tokens;
+    return {
+      turnId: best.turn_id,
+      inputTokens,
+      cachedInputTokens,
+      uncachedInputTokens: best.cumulative_uncached_input_tokens
+        ?? Math.max(0, inputTokens - cachedInputTokens),
+      outputTokens: best.cumulative_output_tokens ?? 0,
+      reasoningOutputTokens: best.cumulative_reasoning_output_tokens ?? 0,
+      totalTokens: best.cumulative_total_tokens,
+      ...(maxTotal > best.cumulative_total_tokens ? { priorHighWaterTotal: maxTotal } : {}),
+    };
+  }
+
   /** Transcript anchors need only the parent turns' persisted timestamps. */
   async readThreadTurnTimings(params: {
     backend: AppServerBackendKind;
@@ -6301,28 +6389,115 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     return storageKey;
   }
 
+  async mutateThreadReactions(params: {
+    backend: ThreadOverlayState["backend"];
+    threadId: string;
+    mutation: ThreadReactionMutation;
+    maxReactions?: number;
+  }): Promise<
+    | {
+        ok: true;
+        state: ThreadOverlayState;
+        previousReactions: string[];
+        reactions: string[];
+        changed: boolean;
+        added: string[];
+        removed: string[];
+      }
+    | {
+        ok: false;
+        code: "max_reactions_exceeded";
+        message: string;
+      }
+  > {
+    const threadKey = buildThreadIdentityKey(params.backend, params.threadId);
+    const defaultOverlay = (): ThreadOverlayState => ({
+      backend: params.backend,
+      threadId: params.threadId,
+      executionMode: "default" as const,
+      extraLinkedDirectories: [],
+    });
+    const prechecked = this.getThread(threadKey) ?? defaultOverlay();
+    const precheckApplied = applyThreadReactionMutation(prechecked.reactions, params.mutation, {
+      maxReactions: params.maxReactions,
+    });
+    if (!precheckApplied.ok) {
+      return {
+        ok: false,
+        code: precheckApplied.code,
+        message: precheckApplied.message,
+      };
+    }
+    if (!precheckApplied.changed) {
+      return {
+        ok: true,
+        state: prechecked.reactions ? prechecked : { ...prechecked, reactions: [] },
+        previousReactions: precheckApplied.previousReactions,
+        reactions: precheckApplied.reactions,
+        changed: false,
+        added: [],
+        removed: [],
+      };
+    }
+    // Re-read and re-evaluate inside an IMMEDIATE write transaction so
+    // concurrent WAL writers cannot lose overlay updates between read and write.
+    return this.stateDb.raw.transaction(() => {
+      const current = this.getThread(threadKey) ?? defaultOverlay();
+      const applied = applyThreadReactionMutation(current.reactions, params.mutation, {
+        maxReactions: params.maxReactions,
+      });
+      if (!applied.ok) {
+        return {
+          ok: false as const,
+          code: applied.code,
+          message: applied.message,
+        };
+      }
+      if (!applied.changed) {
+        return {
+          ok: true as const,
+          state: current.reactions ? current : { ...current, reactions: [] },
+          previousReactions: applied.previousReactions,
+          reactions: applied.reactions,
+          changed: false,
+          added: [],
+          removed: [],
+        };
+      }
+      const nextState: ThreadOverlayState = {
+        ...current,
+        reactions: applied.reactions,
+      };
+      this.putThread(threadKey, nextState);
+      return {
+        ok: true as const,
+        state: nextState,
+        previousReactions: applied.previousReactions,
+        reactions: applied.reactions,
+        changed: true,
+        added: applied.added,
+        removed: applied.removed,
+      };
+    }).immediate();
+  }
+
   async setThreadReaction(params: {
     backend: ThreadOverlayState["backend"];
     threadId: string;
     emoji: string;
     present: boolean;
   }): Promise<ThreadOverlayState> {
-    const threadKey = buildThreadIdentityKey(params.backend, params.threadId);
-    const current = this.getThread(threadKey) ?? {
+    const result = await this.mutateThreadReactions({
       backend: params.backend,
       threadId: params.threadId,
-      executionMode: "default" as const,
-      extraLinkedDirectories: [],
-    };
-    const existing = current.reactions ?? [];
-    const filtered = existing.filter((emoji) => emoji !== params.emoji);
-    const nextReactions = params.present ? [...filtered, params.emoji] : filtered;
-    const nextState: ThreadOverlayState = {
-      ...current,
-      reactions: nextReactions,
-    };
-    this.putThread(threadKey, nextState);
-    return nextState;
+      mutation: params.present
+        ? { action: "add", emojis: [params.emoji] }
+        : { action: "remove", emojis: [params.emoji] },
+    });
+    if (!result.ok) {
+      throw new Error(result.message);
+    }
+    return result.state;
   }
 
   /**
@@ -14133,8 +14308,15 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       && line.cumulativeTotalTokens !== undefined
       && line.cumulativeTotalTokens <= row.usage_ceiling
       && line.cumulativeTotalTokens >= (row.cumulative_total_tokens ?? 0)
-      && line.cumulativeTotalTokens - line.totalTokens
-        === (row.cumulative_total_tokens ?? 0) - row.total_tokens
+      && (
+        line.cumulativeTotalTokens - line.totalTokens
+          === (row.cumulative_total_tokens ?? 0) - row.total_tokens
+        || (
+          line.totalTokens > 0
+          && line.cumulativeTotalTokens - line.totalTokens
+            === (row.cumulative_total_tokens ?? 0)
+        )
+      )
     ) {
       return undefined;
     }
@@ -14873,42 +15055,250 @@ function mergeThreadUsageLineForUpsert(
   line: ThreadUsageLineRecord,
   existing: ThreadUsageLineRecord,
 ): ThreadUsageLineRecord {
+  let effectiveLine = line;
+  if (
+    line.scope === "turn"
+    && existing.scope === "turn"
+    && existing.turnUsageAttributed !== false
+    && line.cumulativeTotalTokens !== undefined
+    && existing.cumulativeTotalTokens !== undefined
+  ) {
+    const deltaCumTotal = line.cumulativeTotalTokens - existing.cumulativeTotalTokens;
+    const deltaCumInput = (line.cumulativeInputTokens ?? 0) - (existing.cumulativeInputTokens ?? 0);
+    const deltaCumCached =
+      (line.cumulativeCachedInputTokens ?? 0) - (existing.cumulativeCachedInputTokens ?? 0);
+    const deltaCumOutput =
+      (line.cumulativeOutputTokens ?? 0) - (existing.cumulativeOutputTokens ?? 0);
+    const deltaCumReasoning =
+      (line.cumulativeReasoningOutputTokens ?? 0) - (existing.cumulativeReasoningOutputTokens ?? 0);
+    if (deltaCumTotal <= 0 && line.totalTokens < existing.totalTokens) {
+      // Out-of-order stale snapshot (or post-reset redelivery at the same
+      // cumulative watermark): keep the monotonic durable token, cumulative,
+      // cost, and pricing-provenance fields while allowing status or metadata
+      // updates (such as completedAt) to land.
+      effectiveLine = {
+        ...line,
+        cacheWriteInputCostMicros: existing.cacheWriteInputCostMicros,
+        cacheWriteInputTokens: existing.cacheWriteInputTokens,
+        cachedInputCostMicros: existing.cachedInputCostMicros,
+        cachedInputTokens: existing.cachedInputTokens,
+        cumulativeCachedInputTokens: existing.cumulativeCachedInputTokens,
+        cumulativeCacheWriteInputTokens: existing.cumulativeCacheWriteInputTokens,
+        cumulativeInputTokens: existing.cumulativeInputTokens,
+        cumulativeOutputTokens: existing.cumulativeOutputTokens,
+        cumulativeReasoningOutputTokens: existing.cumulativeReasoningOutputTokens,
+        cumulativeTotalTokens: existing.cumulativeTotalTokens,
+        cumulativeUncachedInputTokens: existing.cumulativeUncachedInputTokens,
+        currency: existing.currency,
+        inputTokens: existing.inputTokens,
+        outputCostMicros: existing.outputCostMicros,
+        outputTokens: existing.outputTokens,
+        priceStatus: existing.priceStatus,
+        priceUnavailableReason: existing.priceUnavailableReason,
+        pricingBasis: existing.pricingBasis,
+        pricingCatalogId: existing.pricingCatalogId,
+        pricingCatalogVersion: existing.pricingCatalogVersion,
+        pricingRateId: existing.pricingRateId,
+        provider: existing.provider,
+        reasoningOutputTokens: existing.reasoningOutputTokens,
+        requestPricing: existing.requestPricing,
+        totalCostMicros: existing.totalCostMicros,
+        totalTokens: existing.totalTokens,
+        uncachedInputCostMicros: existing.uncachedInputCostMicros,
+        uncachedInputTokens: existing.uncachedInputTokens,
+      };
+    } else if (
+      deltaCumTotal >= 0
+      && deltaCumInput >= 0
+      && deltaCumCached >= 0
+      && deltaCumOutput >= 0
+      && deltaCumReasoning >= 0
+    ) {
+      const existingBaselineTotal = existing.cumulativeTotalTokens - existing.totalTokens;
+      const lineBaselineTotal = line.cumulativeTotalTokens - line.totalTokens;
+      // After a restart or cold in-memory baseline, a multi-request turn can
+      // re-seed its baseline from only the latest request (lineBaselineTotal >
+      // existingBaselineTotal). Preserve the durable baseline by adding only
+      // the verified cumulative advance onto the persisted turn totals.
+      if (
+        existingBaselineTotal >= 0
+        && lineBaselineTotal >= 0
+        && lineBaselineTotal > existingBaselineTotal
+      ) {
+        const inputTokens = existing.inputTokens + deltaCumInput;
+        const cachedInputTokens = Math.min(
+          inputTokens,
+          existing.cachedInputTokens + deltaCumCached,
+        );
+        const cacheWriteInputTokens = Math.max(
+          existing.cacheWriteInputTokens ?? 0,
+          line.cacheWriteInputTokens ?? 0,
+        );
+        const uncachedInputTokens = Math.max(0, inputTokens - cachedInputTokens);
+        const outputTokens = existing.outputTokens + deltaCumOutput;
+        const reasoningOutputTokens = existing.reasoningOutputTokens + deltaCumReasoning;
+        const totalTokens = existing.totalTokens + deltaCumTotal;
+        const provider = existing.provider || line.provider;
+        const nativeProvider =
+          provider === "openai"
+          || provider === "qwen"
+          || provider === "xai"
+          || provider === "anthropic"
+          || provider === "google";
+        const preserveCustomProviderPricing =
+          existing.pricingBasis === "configured-provider"
+          || line.pricingBasis === "configured-provider"
+          || (!nativeProvider && existing.priceStatus === "priced");
+        if (preserveCustomProviderPricing) {
+          const deltaUncachedInput = Math.max(0, uncachedInputTokens - existing.uncachedInputTokens);
+          const deltaCachedInput = Math.max(0, cachedInputTokens - existing.cachedInputTokens);
+          const deltaCacheWrite = Math.max(
+            0,
+            cacheWriteInputTokens - (existing.cacheWriteInputTokens ?? 0),
+          );
+          const scaleComponentCost = (
+            deltaCount: number,
+            lineCount: number,
+            lineCost: number,
+            existingCount: number,
+            existingCost: number,
+          ): number => {
+            if (deltaCount <= 0) return 0;
+            if (lineCount > 0 && lineCost > 0) {
+              return deltaCount === lineCount
+                ? lineCost
+                : Math.round((lineCost * deltaCount) / lineCount);
+            }
+            if (existingCount > 0 && existingCost > 0) {
+              return Math.round((existingCost * deltaCount) / existingCount);
+            }
+            return 0;
+          };
+          const uncachedInputCostMicros =
+            existing.uncachedInputCostMicros
+            + scaleComponentCost(
+              deltaUncachedInput,
+              line.uncachedInputTokens,
+              line.uncachedInputCostMicros,
+              existing.uncachedInputTokens,
+              existing.uncachedInputCostMicros,
+            );
+          const cachedInputCostMicros =
+            existing.cachedInputCostMicros
+            + scaleComponentCost(
+              deltaCachedInput,
+              line.cachedInputTokens,
+              line.cachedInputCostMicros,
+              existing.cachedInputTokens,
+              existing.cachedInputCostMicros,
+            );
+          const cacheWriteInputCostMicros =
+            (existing.cacheWriteInputCostMicros ?? 0)
+            + scaleComponentCost(
+              deltaCacheWrite,
+              line.cacheWriteInputTokens ?? 0,
+              line.cacheWriteInputCostMicros ?? 0,
+              existing.cacheWriteInputTokens ?? 0,
+              existing.cacheWriteInputCostMicros ?? 0,
+            );
+          const outputCostMicros =
+            existing.outputCostMicros
+            + scaleComponentCost(
+              deltaCumOutput,
+              line.outputTokens,
+              line.outputCostMicros,
+              existing.outputTokens,
+              existing.outputCostMicros,
+            );
+          const totalCostMicros =
+            uncachedInputCostMicros
+            + cachedInputCostMicros
+            + cacheWriteInputCostMicros
+            + outputCostMicros;
+          effectiveLine = {
+            ...line,
+            cacheWriteInputCostMicros,
+            cacheWriteInputTokens,
+            cachedInputCostMicros,
+            cachedInputTokens,
+            currency: existing.currency || line.currency,
+            inputTokens,
+            outputCostMicros,
+            outputTokens,
+            priceStatus:
+              existing.priceStatus === "priced" || line.priceStatus === "priced"
+                ? "priced"
+                : line.priceStatus,
+            pricingBasis: existing.pricingBasis ?? line.pricingBasis,
+            pricingCatalogId: existing.pricingCatalogId ?? line.pricingCatalogId,
+            pricingCatalogVersion: existing.pricingCatalogVersion ?? line.pricingCatalogVersion,
+            pricingRateId: existing.pricingRateId ?? line.pricingRateId,
+            provider,
+            reasoningOutputTokens,
+            requestPricing: undefined,
+            totalCostMicros,
+            totalTokens,
+            uncachedInputCostMicros,
+            uncachedInputTokens,
+          };
+        } else {
+          effectiveLine = {
+            ...line,
+            cachedInputTokens,
+            cacheWriteInputTokens,
+            inputTokens,
+            outputTokens,
+            pricingBasis: undefined,
+            reasoningOutputTokens,
+            requestPricing: undefined,
+            totalTokens,
+            uncachedInputTokens,
+          };
+        }
+      }
+    }
+  }
+
   const merged: ThreadUsageLineRecord = {
-    ...line,
-    ...(existing.accountKey || line.accountKey
-      ? { accountKey: existing.accountKey ?? line.accountKey }
+    ...effectiveLine,
+    ...(existing.accountKey || effectiveLine.accountKey
+      ? { accountKey: existing.accountKey ?? effectiveLine.accountKey }
       : {}),
-    createdAt: Math.min(existing.createdAt, line.createdAt),
-    ...(line.fastMode !== undefined
-      ? { fastMode: line.fastMode }
+    createdAt: Math.min(existing.createdAt, effectiveLine.createdAt),
+    ...(effectiveLine.fastMode !== undefined
+      ? { fastMode: effectiveLine.fastMode }
       : existing.fastMode !== undefined
         ? { fastMode: existing.fastMode }
         : {}),
-    ...(existing.model ? { model: existing.model } : line.model ? { model: line.model } : {}),
-    ...(line.reasoningEffort
-      ? { reasoningEffort: line.reasoningEffort }
+    ...(existing.model
+      ? { model: existing.model }
+      : effectiveLine.model
+        ? { model: effectiveLine.model }
+        : {}),
+    ...(effectiveLine.reasoningEffort
+      ? { reasoningEffort: effectiveLine.reasoningEffort }
       : existing.reasoningEffort
         ? { reasoningEffort: existing.reasoningEffort }
         : {}),
-    ...(line.serviceTier
-      ? { serviceTier: line.serviceTier }
+    ...(effectiveLine.serviceTier
+      ? { serviceTier: effectiveLine.serviceTier }
       : existing.serviceTier
         ? { serviceTier: existing.serviceTier }
         : {}),
-    ...(line.startedAt !== undefined || existing.startedAt !== undefined
+    ...(effectiveLine.startedAt !== undefined || existing.startedAt !== undefined
       ? {
           startedAt: Math.min(
-            existing.startedAt ?? line.startedAt ?? line.createdAt,
-            line.startedAt ?? existing.startedAt ?? existing.createdAt,
+            existing.startedAt ?? effectiveLine.startedAt ?? effectiveLine.createdAt,
+            effectiveLine.startedAt ?? existing.startedAt ?? existing.createdAt,
           ),
         }
       : {}),
     settingsConfidence: mergeUsageSettingValue(
-      line.settingsConfidence,
+      effectiveLine.settingsConfidence,
       existing.settingsConfidence,
     ),
     settingsSource: mergeUsageSettingValue(
-      line.settingsSource,
+      effectiveLine.settingsSource,
       existing.settingsSource,
     ),
   };
@@ -15967,6 +16357,7 @@ export type OverlayStoreLike = Pick<
   markThreadsSeen?: SqliteOverlayStore["markThreadsSeen"];
   setThreadsPin?: SqliteOverlayStore["setThreadsPin"];
   setThreadsLock?: SqliteOverlayStore["setThreadsLock"];
+  mutateThreadReactions?: SqliteOverlayStore["mutateThreadReactions"];
 };
 
 function reliableSubAgentCompletionBoundary(

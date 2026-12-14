@@ -59,3 +59,20 @@ These are the terms for each harness PwrAgent ships, linked from each vendor's o
 | Kimi Code | Moonshot AI | No general terms page is published for Kimi Code. Its [membership rules](https://www.kimi.com/code/docs/kimi-code/membership.html) share one quota across devices and say that spoofing the client User-Agent violates them. |
 
 Add a row when PwrAgent ships a new harness. Link only a page on the vendor's own site; if the vendor publishes none, say so.
+
+## Harness selection for third-party providers
+
+Prefer a vendor's first-party harness whenever one exists:
+
+- **Codex** for OpenAI models
+- **Claude Code** for Anthropic models
+- **Grok Build** (`acp:grok`) for xAI models
+- **Kimi Code** (`acp:kimi`) for Moonshot Kimi models
+- **Qwen Code** (`acp:qwen`) for Alibaba Qwen models
+- **Antigravity** (`acp:antigravity`) and **Gemini CLI** (`acp:gemini`) for Google models
+
+For third-party, multi-model, or OpenAI-compatible inference providers that do not ship their own first-party coding harness — including **Refuseless** (`api.refuseless.com`), **Abliteration.ai**, **MathOS** (`os.openmathmodel.org`), and similar gateways — prefer **OpenCode via ACP** (`acp:opencode`, using `POST /v1/chat/completions`) rather than routing them through Codex:
+
+- Many open-weight thinking models (especially DeepSeek V4.1 Flash/Pro) require `reasoning_content` to be replayed on every tool-call round over `/v1/chat/completions`. Stateless `/v1/responses` translators such as Refuseless do not store `previous_response_id` and return thinking summaries with `encrypted_content: null`, which Codex cannot replay — causing the model to restart its reasoning from scratch on every tool call.
+- Non-OpenAI providers do not implement OpenAI's native Responses `tool_search` items. When Codex must be used with a custom provider, PwrAgent automatically routes non-Bonsai providers without verified native `supports_search_tool` through its Portable Code Mode discovery transport (`usesPortableCodexToolDiscovery` in `packages/shared/src/codex-model-providers.ts`) so MCP tool schemas stay deferred instead of inlining hundreds of thousands of tokens on Turn 1.
+- On Refuseless specifically: Responses/chat `reasoning.effort` only accepts `off`, `low`, `high`, and `max` (`medium`, `xhigh`, `minimal`, and `ultra` return HTTP 400); only DeepSeek IDs and `qwen4-35b-abliterated` accept `off`; GLM, Kimi, and MiniMax require at least `low`. Prefix caching is short-lived and best-effort, and `prompt_cache_key` exists only on `/v1/chat/completions`. If Codex is unavoidable with DeepSeek on Refuseless, set reasoning effort to `off` for tool-heavy loops.

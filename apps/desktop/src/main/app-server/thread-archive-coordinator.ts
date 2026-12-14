@@ -262,7 +262,23 @@ export class ThreadArchiveRefusedError extends Error {
 }
 
 /** `refuseBusy`: an operator, Agent or peer asked; internal archives never set it. */
-type CoordinatorArchiveRequest = ArchiveThreadRequest & { preserveWorktrees?: boolean; refuseBusy?: true };
+type CoordinatorArchiveRequest = ArchiveThreadRequest & {
+  preserveWorktrees?: boolean;
+  refuseBusy?: true;
+  /** When set for Claude, archives only if the thread still references this exact SDK session. */
+  expectedClaudeSdkSessionId?: string;
+};
+
+/**
+ * Thrown when an automatic orphan-Claude archive loses a race to recovery,
+ * session reset, or an earlier archive before setting `archivedAt`.
+ */
+export class ClaudeOrphanArchiveStaleError extends Error {
+  constructor(readonly threadId: string) {
+    super(`Claude thread ${threadId} no longer references the deleted session.`);
+    this.name = "ClaudeOrphanArchiveStaleError";
+  }
+}
 
 /**
  * The archive, hibernation and restore domain of the backend registry: the
@@ -1821,6 +1837,10 @@ export class ThreadArchiveCoordinator {
         backendRegistryLog.info("thread archive refused", { ...logFields, refusal: error.refusal });
         throw error;
       }
+      if (error instanceof ClaudeOrphanArchiveStaleError) {
+        backendRegistryLog.info("orphan Claude auto-archive skipped because session changed", logFields);
+        throw error;
+      }
       backendRegistryLog.warn("thread archive failed", { ...logFields, durationMs: Date.now() - requestedAt, error: error instanceof Error ? error.message : String(error) });
       throw error;
     }
@@ -1850,7 +1870,16 @@ export class ThreadArchiveCoordinator {
     if (backend === "claude") {
       const admit = await beforeMutation?.();
       admit?.();
-      await this.context.providers.claude.setArchived(request.threadId, true);
+      const archived = await this.context.providers.claude.setArchived(
+        request.threadId,
+        true,
+        request.expectedClaudeSdkSessionId !== undefined
+          ? { expectedSdkSessionId: request.expectedClaudeSdkSessionId }
+          : undefined,
+      );
+      if (!archived) {
+        throw new ClaudeOrphanArchiveStaleError(request.threadId);
+      }
       const archivedAt = Date.now();
       backendRegistryLog.info("thread archive mutation completed", {
         backend, threadId: request.threadId, runtimeInstanceId: this.host().runtimeInstanceId, archivedAt,

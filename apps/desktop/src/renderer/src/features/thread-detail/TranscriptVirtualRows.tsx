@@ -29,6 +29,18 @@ type Props = {
   children: ReactNode;
 };
 
+function keepsMountedRows(
+  previous: readonly TranscriptWindowRow[],
+  next: readonly TranscriptWindowRow[],
+  last: number,
+): boolean {
+  if (last >= next.length) return false;
+  for (let i = 0; i <= last; i++) {
+    if (previous[i]!.id !== next[i]!.id) return false;
+  }
+  return true;
+}
+
 function TranscriptRowOwner({ id, retain, children }: {
   id: string; retain: (id: string) => () => void; children: ReactNode;
 }) {
@@ -120,7 +132,12 @@ export function TranscriptVirtualRows({ contentRef, rows, pendingRowIndex, searc
     const previous = committedWindow.current;
     // Keep the mounted overscan until half of it has been used. Small scrolls
     // can cross a row boundary without mounting and measuring a new window.
-    const reusable = !glued.current && previous?.model === model && previous.height === height;
+    // A streamed reply or tool update can rebuild the rows without a recorded
+    // append. If every row through the mounted window kept its position, its
+    // offsets are unchanged, so the bounds still apply: a change at the tail
+    // must not remount (and remeasure) rows above the reader.
+    const reusable = !glued.current && previous !== undefined && previous.height === height
+      && (previous.model === model || keepsMountedRows(previous.model.rows, model.rows, previous.bounds[1]));
     return model.index.window(top, height, rows.length, reusable ? previous.bounds : undefined);
   };
   const viewport = anchor.current;

@@ -7,8 +7,6 @@ import {
 import {
   PWRGIT_MCP_CONNECTION_ID,
   PWRSNAP_MCP_CONNECTION_ID,
-  SANDBOXER_MCP_CONNECTION_ID,
-  SANDBOXER_MCP_URL,
   type McpConnectionRecord,
 } from "@pwragent/shared/contracts/mcp-connections";
 import { isMcpIpcUrl, parseMcpIpcUrl } from "@pwragent/shared/mcp-ipc-url";
@@ -74,9 +72,6 @@ function managedConnectionUrls(connection: ManagedMcpConnectionTarget): string[]
   if (connection.kind === "remote") {
     const normalized = normalizeMcpUrlForDedup(connection.serverUrl);
     if (normalized) urls.push(normalized);
-  } else if (connection.kind === "sandboxer" && connection.authMode !== "local_cli") {
-    const normalized = normalizeMcpUrlForDedup(SANDBOXER_MCP_URL);
-    if (normalized) urls.push(normalized);
   } else if (connection.kind === "github" && connection.github && connection.github.server !== "local") {
     const normalized = normalizeMcpUrlForDedup(githubMcpHostedUrl(githubMcpHost(connection.github)));
     if (normalized) urls.push(normalized);
@@ -84,15 +79,8 @@ function managedConnectionUrls(connection: ManagedMcpConnectionTarget): string[]
   return urls;
 }
 
-/**
- * Normalized name slugs that may identify a managed connection. Built-in
- * Sandboxer (`builtin:sandboxer`) only matches the explicit `"sandboxer"` slug
- * so displayName aliases like `"Boat"` never collide with unrelated servers.
- */
+/** Normalized name slugs that may identify a managed connection. */
 function managedConnectionNameSlugs(connection: ManagedMcpConnectionTarget): string[] {
-  if (connection.id === SANDBOXER_MCP_CONNECTION_ID) {
-    return ["sandboxer"];
-  }
   return [
     normalizeMcpServerNameSlug(connection.id),
     normalizeMcpServerNameSlug(`${PWRAGENT_MCP_SERVER_PREFIX}${connection.id}`),
@@ -121,9 +109,6 @@ function directMatchesManagedStdio(
   }
   if (connection.kind === PWRGIT_MCP_CONNECTION_ID) {
     return directBase === "pwrgit-mcp" || direct.args.some((arg) => normalizeCommandBasename(arg) === "pwrgit-mcp");
-  }
-  if (connection.kind === "sandboxer" && connection.authMode === "local_cli") {
-    return directBase === "sbx" && direct.args[0] === "mcp";
   }
   if (connection.kind === "github" && connection.github?.server === "local") {
     const expected = normalizeCommandBasename(connection.github.command ?? GITHUB_MCP_LOCAL_PROGRAM);
@@ -165,7 +150,6 @@ type DirectServerIndex = {
   byUrl: Map<string, IndexedDirectEntry[]>;
   byStdioKey: Map<string, IndexedDirectEntry[]>;
   byStdioBase: Map<string, IndexedDirectEntry[]>;
-  bySbxMcp: IndexedDirectEntry[];
   bySlug: Map<string, IndexedDirectEntry[]>;
   disabledNames: Set<string>;
 };
@@ -184,7 +168,6 @@ function buildDirectServerIndex(
     byUrl: new Map(),
     byStdioKey: new Map(),
     byStdioBase: new Map(),
-    bySbxMcp: [],
     bySlug: new Map(),
     disabledNames: new Set(),
   };
@@ -217,9 +200,6 @@ function buildDirectServerIndex(
           pushMultiMap(index.byStdioBase, argBase, entry);
         }
       }
-      if (base === "sbx" && draft.args[0] === "mcp") {
-        index.bySbxMcp.push(entry);
-      }
     }
     const slug = normalizeMcpServerNameSlug(serverName);
     if (slug) pushMultiMap(index.bySlug, slug, entry);
@@ -248,8 +228,6 @@ function matchingDirectEntriesForConnection(
     matches.push(...(index.byStdioBase.get("pwrsnap-mcp") ?? []));
   } else if (connection.kind === PWRGIT_MCP_CONNECTION_ID) {
     matches.push(...(index.byStdioBase.get("pwrgit-mcp") ?? []));
-  } else if (connection.kind === "sandboxer" && connection.authMode === "local_cli") {
-    matches.push(...index.bySbxMcp);
   } else if (connection.kind === "github" && connection.github?.server === "local") {
     const expected = normalizeCommandBasename(connection.github.command ?? GITHUB_MCP_LOCAL_PROGRAM);
     matches.push(...(index.byStdioBase.get(expected) ?? []));

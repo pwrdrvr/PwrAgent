@@ -1,10 +1,17 @@
 import fc from "fast-check";
 import { expect, it } from "vitest";
-import type { NavigationQueryPage, NavigationRemoteOwner } from "../contracts/navigation";
+import type {
+  NavigationQueryPage,
+  NavigationQueueProjection,
+  NavigationRemoteOwner,
+  NavigationSelectedDetailResponse,
+} from "../contracts/navigation";
 import {
   expandNavigationRemoteOwner,
   navigationQueryPageBudgetBytes,
+  navigationQueueProjectionBudgetBytes,
   navigationRemoteOwnerBytes,
+  navigationSelectedDetailBudgetBytes,
 } from "../navigation-remote-owner";
 
 const OWNER = "pwr_owner";
@@ -156,5 +163,69 @@ it("fills every row the owner did not assign elsewhere, and leaves the others al
       expect(directory.directoryThreadsCollapsed)
         .toBe(viewer && Object.hasOwn(viewer, sent.key) ? viewer[sent.key] : sent.directoryThreadsCollapsed);
     }
+  }));
+});
+
+it("measures remote selected detail and queue projections by their owner-authored bytes", () => {
+  const detailArb = fc.record({
+    id: fc.uuid(),
+    title: text,
+    withThread: fc.boolean(),
+    capabilities: fc.array(fc.constantFrom("thread_navigation", "turn_control", "remote_pty"), { maxLength: 3 }),
+    instanceLabel: text,
+  });
+  fc.assert(fc.property(detailArb, ({ id, title, withThread, capabilities, instanceLabel }) => {
+    const ownerRef = { backend: "codex" as const, threadId: id };
+    const ownerDetail: NavigationSelectedDetailResponse = {
+      protocol: 2,
+      ref: ownerRef,
+      revision: "rev",
+      readiness: "ready",
+      identity: "present",
+      ...(withThread ? {
+        thread: {
+          id,
+          source: "codex",
+          title,
+          titleSource: "derived",
+          createdAt: 1,
+          updatedAt: 2,
+          linkedDirectories: [],
+          inbox: { inInbox: false },
+        },
+      } : {}),
+    };
+    expect(navigationSelectedDetailBudgetBytes(ownerDetail)).toBe(bytes(ownerDetail));
+    const stampedDetail: NavigationSelectedDetailResponse = {
+      ...ownerDetail,
+      ref: { ...ownerRef, ownerInstanceId: OWNER },
+      ...(ownerDetail.thread ? {
+        thread: {
+          ...ownerDetail.thread,
+          federation: {
+            instanceLabel,
+            capabilities,
+            peerStatus: "connected",
+            ref: { target: { scope: "remote", instanceId: OWNER }, backend: "codex", threadId: id },
+          },
+        },
+      } : {}),
+    };
+    expect(navigationSelectedDetailBudgetBytes(stampedDetail)).toBe(bytes(ownerDetail));
+
+    const ownerQueue: NavigationQueueProjection = {
+      protocol: 2,
+      ref: ownerRef,
+      revision: "q-rev",
+      readiness: "ready",
+      complete: true,
+      entries: [{ queueEntryId: id, createdAt: 1, displayText: title, origin: "manual", position: 0 }],
+    };
+    expect(navigationQueueProjectionBudgetBytes(ownerQueue)).toBe(bytes(ownerQueue));
+    const stampedQueue: NavigationQueueProjection = {
+      ...ownerQueue,
+      ref: { ...ownerRef, ownerInstanceId: OWNER },
+    };
+    expect(navigationQueueProjectionBudgetBytes(stampedQueue)).toBe(bytes(ownerQueue));
   }));
 });
