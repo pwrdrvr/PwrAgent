@@ -67,6 +67,11 @@ export function threadInfoFacts(row: ThreadLinkRow): ThreadInfoFacts {
   const peerStatus = row.federation?.peerStatus;
   // A peer's row can predate linked directories; the card still opens.
   const folders = Array.isArray(row.linkedDirectories) ? threadFolders(row) : [];
+  // An owner caps a row's folders. When the project's folder fell past the
+  // cap, the first listed folder is not the project, so name none.
+  const projectCut = "linkedDirectoriesTruncated" in row && row.linkedDirectoriesTruncated === true
+    && Boolean(row.projectKey)
+    && !folders.some((directory) => (directory.worktreePath ?? directory.path) === row.projectKey);
   return {
     ...(row.title.trim() ? { title: row.title } : {}),
     ...(row.createdAt ? { createdAt: row.createdAt } : {}),
@@ -76,7 +81,7 @@ export function threadInfoFacts(row: ThreadLinkRow): ThreadInfoFacts {
       || row.hasActiveSubAgent === true
       || row.hasBackgroundTasks === true,
     subAgentWorking: row.hasActiveSubAgent === true,
-    ...(folders.length ? { folders: folders.map(({ label, kind }) => ({ label, kind })) } : {}),
+    ...(folders.length && !projectCut ? { folders: folders.map(({ label, kind }) => ({ label, kind })) } : {}),
     ...(row.gitBranch ? { gitBranch: row.gitBranch } : {}),
     ...(row.executionMode ? { executionMode: row.executionMode } : {}),
     ...(row.model ? { model: row.model } : {}),

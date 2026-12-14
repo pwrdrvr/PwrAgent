@@ -55,13 +55,33 @@ it("names the same project first on a chip's card as on the row's card", () => {
         id: "t", source: "codex", title: "T", linkedDirectories, inbox: { unread: false },
         ...(key ? { projectKey: key.worktreePath ?? key.path } : {}),
       } as unknown as NavigationThreadSummary;
+      // Independent of the cards' shared helper: the key's folder, else the
+      // first, then the rest in list order.
+      const lead = key ?? linkedDirectories[0];
+      const expected = lead
+        ? [lead, ...linkedDirectories.filter((directory) => directory !== lead)]
+          .map(({ label, kind }) => ({ label, kind }))
+        : [];
       const chip = threadInfoFacts(thread).folders ?? [];
       const row = threadInfoRowFacts(thread, { backendLabel: "Codex", machine: { label: "M", local: true } }).folders;
-      expect(chip.map(({ label, kind }) => ({ label, kind })))
-        .toEqual(row.map(({ label, kind }) => ({ label, kind })));
-      if (key) expect(chip[0]?.label).toBe(key.label);
+      expect(chip.map(({ label, kind }) => ({ label, kind }))).toEqual(expected);
+      expect(row.map(({ label, kind }) => ({ label, kind }))).toEqual(expected);
     },
   ), { numRuns: 50 });
+});
+
+it("names no project when the owner cut the project's folder from a row", () => {
+  fc.assert(fc.property(fc.integer({ min: 1, max: 16 }), fc.boolean(), (listed, keyListed) => {
+    const linkedDirectories = Array.from({ length: listed }, (_, index) => ({
+      id: `d${index}`, label: `folder-${index}`, path: `/repos/folder-${index}`, kind: "local" as const,
+    }));
+    const projectKey = keyListed ? linkedDirectories[listed - 1]!.path : "/repos/past-the-cap";
+    const row = { id: "t", source: "codex", title: "T", ref: { backend: "codex", threadId: "t" },
+      inbox: { unread: false }, projectKey, linkedDirectories, linkedDirectoriesTruncated: true } as unknown as NavigationRow;
+    const folders = threadInfoFacts(row).folders;
+    if (keyListed) expect(folders?.[0]?.label).toBe(`folder-${listed - 1}`);
+    else expect(folders).toBeUndefined();
+  }), { numRuns: 25 });
 });
 
 // The owner, rather than a viewer's possibly cold peer cache, is the oracle.

@@ -11532,9 +11532,10 @@ button.stack-display__thread,
 }
 
 /* A thread chip's hover card: the PR card's container and rows, plus the
-   thread's machine and id, a running dot and a cost headline. */
-/* The project, first under the title: the folder glyph and the primary
-   folder's name, then the first attached folder, muted. */
+   thread's project, machine and id, a running dot and a cost headline.
+   The project comes first under the title: the folder glyph and the primary
+   folder's name, then the first attached folder and a count of the rest,
+   muted. */
 .thread-info-card__project {
   display: flex;
   align-items: center;

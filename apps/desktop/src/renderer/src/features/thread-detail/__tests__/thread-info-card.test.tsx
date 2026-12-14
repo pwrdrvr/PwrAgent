@@ -283,6 +283,18 @@ describe("thread chip hover card", () => {
     expect(title?.nextElementSibling).toHaveTextContent(/^PwrSuiteLab \+ docs\.pwragent\.ai$/);
   });
 
+  it("counts the folders past the first attached one", async () => {
+    renderChip({}, [summary({
+      projectKey: "/repos/PwrAgnt",
+      linkedDirectories: ["PwrAgnt", "docs.pwragent.ai", "PwrSnap", "PwrGit"].map((label) => (
+        { id: label, label, path: `/repos/${label}`, kind: "local" as const })),
+    })]);
+    const card = await openCard();
+
+    expect(card.querySelector(".thread-info-card__project"))
+      .toHaveTextContent(/^PwrAgnt \+ docs\.pwragent\.ai \+2$/);
+  });
+
   it("reads a peer thread the window has not loaded from its owner", async () => {
     const ownerPage = { entries: [{ row: {
       ref: { backend: "codex", threadId: THREAD_ID, ownerInstanceId: "lab" },

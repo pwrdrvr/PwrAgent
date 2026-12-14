@@ -220,7 +220,11 @@ export function ThreadInfoCard(props: {
           <ProjectGlyph aria-hidden="true" className="thread-info-card__project-icon" size={12} />
           <span className="thread-info-card__project-name">
             {project.label}
-            {attached.length ? <span className="thread-info-card__aside"> + {attached[0].label}</span> : null}
+            {attached.length ? (
+              <span className="thread-info-card__aside">
+                {" "}+ {attached[0].label}{attached.length > 1 ? ` +${(attached.length - 1).toLocaleString()}` : ""}
+              </span>
+            ) : null}
           </span>
         </div>
       ) : null}
