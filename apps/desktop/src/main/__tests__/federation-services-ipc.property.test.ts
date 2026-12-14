@@ -1017,15 +1017,19 @@ describe("federation thread-services IPC cancellation", () => {
     }
   });
 
-  it("cancels NavigationQueryPool reads for relayed peers on disconnectAdvertisedPeers even without an rpcByPeer entry", async () => {
+  it("cancels NavigationQueryPool reads and releases service leases for relayed peers on disconnectAdvertisedPeers even without an rpcByPeer entry", async () => {
     resetDesktopNavigationQueryPool();
     const harness = createHarness();
     const pool = getDesktopNavigationQueryPool();
     try {
+      const servicesDisconnect = vi.fn();
       const internals = harness.runtime as unknown as {
         remotePeerDirectory: Map<string, unknown>;
+        services?: { disconnect: (peerId: string) => void; dispose: () => void };
+        serviceForwarder: { disconnectPeer: ReturnType<typeof vi.fn> };
         disconnectAdvertisedPeers: (reason: string) => void;
       };
+      internals.services = { disconnect: servicesDisconnect, dispose: vi.fn() };
       internals.remotePeerDirectory.set("relayed-peer-1", {
         id: "relayed-peer-1",
         status: "connected",
@@ -1045,6 +1049,8 @@ describe("federation thread-services IPC cancellation", () => {
       });
       internals.disconnectAdvertisedPeers("gateway disconnected");
       await expect(read).rejects.toThrow("gateway disconnected");
+      expect(servicesDisconnect).toHaveBeenCalledWith("relayed-peer-1");
+      expect(internals.serviceForwarder.disconnectPeer).toHaveBeenCalledWith("relayed-peer-1");
     } finally {
       pool.release("relayed-nav-consumer");
       resetDesktopNavigationQueryPool();

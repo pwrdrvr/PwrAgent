@@ -6766,10 +6766,7 @@ export class DesktopFederationRuntime {
       if (peer.status === "connected") {
         this.ptyService?.notifyPeerDisconnected(peerId);
       }
-      getDesktopNavigationQueryPool().cancelOwner(
-        { scope: "remote", instanceId: peerId },
-        new FederationPeerUnavailableError(peerId, reason),
-      );
+      this.disconnectRelayedPeer(peerId, reason);
 
       this.publishPeerStatus(
         peerId,

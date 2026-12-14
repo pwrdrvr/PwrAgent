@@ -274,6 +274,151 @@ describe("normalized tool-output replay analyzer", () => {
     expect(byItem.get("d-burst-4")?.noisyReason).toBe("repeat-file-read-polling");
     expect(byItem.get("d-burst-late")?.noisyReason).toBe("duplicate-file-read");
   });
+
+  it("deduplicates overlapping replay pages, hashes pathless data-URL screenshots over alt text, and preserves MCP category for image-returning MCP tools", () => {
+    const baseTime = 1_760_000_000_000;
+    const shotA = `data:image/png;base64,${"A".repeat(12_000)}`;
+    const shotB = `data:image/png;base64,${"B".repeat(12_000)}`;
+
+    // 1. Overlapping pages with the same single image read + 2 file reads must NOT double-count.
+    const overlapPage: AppServerThreadReplay = {
+      entries: [
+        {
+          type: "activity",
+          id: "single-img",
+          createdAt: baseTime,
+          status: "completed",
+          summary: "Read logo.png",
+          details: [{
+            id: "d-single-img",
+            kind: "read",
+            label: "Read logo.png",
+            path: "/repo/logo.png",
+            images: [{ type: "image", url: shotA, alt: "logo.png" }],
+          }],
+        },
+        {
+          type: "activity",
+          id: "file-read-1",
+          createdAt: baseTime + 1_000,
+          status: "completed",
+          summary: "Read index.ts",
+          details: [{ id: "d-file-1", kind: "read", label: "Read index.ts", path: "/repo/index.ts", markdown: "export {};" }],
+        },
+        {
+          type: "activity",
+          id: "file-read-2",
+          createdAt: baseTime + 2_000,
+          status: "completed",
+          summary: "Read index.ts",
+          details: [{ id: "d-file-2", kind: "read", label: "Read index.ts", path: "/repo/index.ts", markdown: "export {};" }],
+        },
+      ],
+      messages: [],
+      pagination: { hasPreviousPage: false, supportsPagination: true },
+    };
+    const overlapAnalysis = analyzeNormalizedToolReplay({
+      analyzedAt: baseTime + 5_000,
+      backend: "claude",
+      complete: true,
+      pages: [overlapPage, overlapPage],
+      threadId: "thread-overlap-dedupe",
+    });
+    expect(overlapAnalysis.invocations).toHaveLength(3);
+    expect(overlapAnalysis.invocations.every((inv) => !inv.noisy)).toBe(true);
+
+    // 2. Pathless MCP image-returning screenshots sharing alt text: distinct captures stay clean,
+    // identical capture is flagged duplicate-image-read, and MCP category/command attribution is preserved.
+    const mcpPage: AppServerThreadReplay = {
+      entries: [
+        {
+          type: "activity",
+          id: "mcp-shot-1",
+          createdAt: baseTime,
+          status: "completed",
+          summary: "browser_take_screenshot",
+          details: [{
+            id: "d-mcp-shot-1",
+            kind: "command",
+            label: "browser_take_screenshot",
+            command: {
+              displayCommand: "mcp__playwright__browser_take_screenshot()",
+              exitCode: 0,
+              output: "ok",
+              source: "tool",
+            },
+            images: [{ type: "image", url: shotA, alt: "browser_take_screenshot" }],
+          }],
+        },
+        {
+          type: "activity",
+          id: "mcp-shot-2",
+          createdAt: baseTime + 1_000,
+          status: "completed",
+          summary: "browser_take_screenshot",
+          details: [{
+            id: "d-mcp-shot-2",
+            kind: "command",
+            label: "browser_take_screenshot",
+            command: {
+              displayCommand: "mcp__playwright__browser_take_screenshot()",
+              exitCode: 0,
+              output: "ok",
+              source: "tool",
+            },
+            images: [{ type: "image", url: shotB, alt: "browser_take_screenshot" }],
+          }],
+        },
+        {
+          type: "activity",
+          id: "mcp-shot-3",
+          createdAt: baseTime + 2_000,
+          status: "completed",
+          summary: "browser_take_screenshot",
+          details: [{
+            id: "d-mcp-shot-3",
+            kind: "command",
+            label: "browser_take_screenshot",
+            command: {
+              displayCommand: "mcp__playwright__browser_take_screenshot()",
+              exitCode: 0,
+              output: "ok",
+              source: "tool",
+            },
+            images: [{ type: "image", url: shotA, alt: "browser_take_screenshot" }],
+          }],
+        },
+      ],
+      messages: [],
+      pagination: { hasPreviousPage: false, supportsPagination: true },
+    };
+    const mcpAnalysis = analyzeNormalizedToolReplay({
+      analyzedAt: baseTime + 10_000,
+      backend: "claude",
+      complete: true,
+      pages: [mcpPage],
+      threadId: "thread-mcp-screenshots-replay",
+    });
+    const byId = new Map(mcpAnalysis.invocations.map((inv) => [inv.itemId, inv]));
+    expect(byId.get("d-mcp-shot-1")).toMatchObject({
+      category: "mcp",
+      toolName: "mcpToolCall",
+      noisy: true,
+      noisyReason: "duplicate-image-read",
+    });
+    expect(byId.get("d-mcp-shot-1")?.normalizedCommand).toContain("mcp__playwright__browser_take_screenshot");
+    expect(byId.get("d-mcp-shot-2")).toMatchObject({
+      category: "mcp",
+      toolName: "mcpToolCall",
+      noisy: false,
+    });
+    expect(byId.get("d-mcp-shot-3")).toMatchObject({
+      category: "mcp",
+      toolName: "mcpToolCall",
+      noisy: true,
+      noisyReason: "duplicate-image-read",
+    });
+  });
 });
 
 function replayWithDetail(params: {

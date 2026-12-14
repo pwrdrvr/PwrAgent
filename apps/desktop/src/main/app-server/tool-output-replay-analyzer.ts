@@ -44,6 +44,8 @@ export function analyzeNormalizedToolReplay(params: {
   const invocationsById = new Map<string, ThreadToolInvocationRecord>();
   const seenEntryIds = new Set<string>();
   const missingOutputIds = new Set<string>();
+  const seenMutationEventKeys = new Set<string>();
+  const readEventIndexByInvocationId = new Map<string, number>();
   const replayReadEvents: Array<
     | { kind: "mutation"; targetPath: string }
     | {
@@ -66,10 +68,14 @@ export function analyzeNormalizedToolReplay(params: {
       }
       for (const detail of entry.details) {
         if (detail.kind === "write" && detail.path?.trim()) {
-          replayReadEvents.push({
-            kind: "mutation",
-            targetPath: normalizeReplayPath(detail.path),
-          });
+          const mutationKey = `${entry.id}\0${detail.id}`;
+          if (!seenMutationEventKeys.has(mutationKey)) {
+            seenMutationEventKeys.add(mutationKey);
+            replayReadEvents.push({
+              kind: "mutation",
+              targetPath: normalizeReplayPath(detail.path),
+            });
+          }
         }
         const imageMetrics = measureReplayDetailImages(detail);
         const isReadDetail = detail.kind === "read" && Boolean(detail.path?.trim());
@@ -89,18 +95,21 @@ export function analyzeNormalizedToolReplay(params: {
             outputTruncated: outputState === "truncated",
           },
         );
+        const isMcpDetail =
+          detail.command?.source === "tool"
+          && /^mcp__|\bmcp\b/i.test(detail.command.displayCommand);
         const isImageRead =
           hasImages
           || (Boolean(detail.path) && IMAGE_FILE_EXTENSION_RE.test(detail.path!))
           || (detail.command?.rawCommand !== undefined && /\bview_image\b/i.test(detail.command.rawCommand));
-        const toolName = toolNameForDetail(detail, isImageRead);
+        const toolName = toolNameForDetail(detail, isImageRead, isMcpDetail);
         const normalized = normalizeToolInvocationCommand({
           command: detail.command?.rawCommand ?? detail.command?.displayCommand,
-          isImageRead,
+          isImageRead: isImageRead && !isMcpDetail,
           ...(detail.path ? { targetPath: detail.path } : {}),
           toolName,
         });
-        const category = categoryForReplayDetail(detail, normalized.category, isReadDetail || isImageRead);
+        const category = categoryForReplayDetail(normalized.category, isReadDetail || isImageRead, isMcpDetail);
         const observedAt = entry.createdAt ?? entry.turn?.completedAt
           ?? entry.turn?.startedAt ?? analyzedAt;
         const invocationId = deterministicFindingId([
@@ -167,14 +176,21 @@ export function analyzeNormalizedToolReplay(params: {
         );
         const trackedReadTarget = extractReplayReadTarget(detail, normalized.normalizedCommand, isImageRead);
         if (trackedReadTarget) {
-          replayReadEvents.push({
-            kind: "read",
+          const readEvent = {
+            kind: "read" as const,
             invocationId,
             isImage: isImageRead,
             observedAt,
             rangeKey: trackedReadTarget.rangeKey,
             targetPath: trackedReadTarget.targetPath,
-          });
+          };
+          const existingIndex = readEventIndexByInvocationId.get(invocationId);
+          if (existingIndex !== undefined) {
+            replayReadEvents[existingIndex] = readEvent;
+          } else {
+            readEventIndexByInvocationId.set(invocationId, replayReadEvents.length);
+            replayReadEvents.push(readEvent);
+          }
         }
       }
     }
@@ -224,7 +240,11 @@ function readOutputState(
 function toolNameForDetail(
   detail: AppServerThreadActivityDetail,
   isImageRead: boolean,
+  isMcpDetail: boolean,
 ): string {
+  if (isMcpDetail) {
+    return "mcpToolCall";
+  }
   if (isImageRead) {
     return "view_image";
   }
@@ -232,9 +252,7 @@ function toolNameForDetail(
     return "read_file";
   }
   if (detail.command?.source === "tool") {
-    return /^mcp__|\bmcp\b/i.test(detail.command.displayCommand)
-      ? "mcpToolCall"
-      : "toolCall";
+    return "toolCall";
   }
   if (detail.command?.source === "agent") {
     return "subAgent";
@@ -243,18 +261,15 @@ function toolNameForDetail(
 }
 
 function categoryForReplayDetail(
-  detail: AppServerThreadActivityDetail,
   category: ThreadToolInvocationCategory,
   isReadOrImage: boolean,
+  isMcpDetail: boolean,
 ): ThreadToolInvocationCategory {
+  if (isMcpDetail) {
+    return "mcp";
+  }
   if (isReadOrImage) {
     return "file-io";
-  }
-  if (
-    detail.command?.source === "tool"
-    && /^mcp__|\bmcp\b/i.test(detail.command.displayCommand)
-  ) {
-    return "mcp";
   }
   return category;
 }
@@ -288,16 +303,23 @@ function extractReplayReadTarget(
       rangeKey: detail.label?.trim() || "full",
     };
   }
-  if (isImageRead && detail.images?.[0]?.url) {
-    const alt = detail.images[0].alt?.trim();
-    const url = detail.images[0].url;
-    const safeTarget = alt
-      ? normalizeReplayPath(alt)
-      : url.startsWith("data:")
-        ? `inline-image:${deterministicFindingId([url]).slice("history-tool:".length)}:${url.length}`
-        : normalizeReplayPath(url);
+  if (isImageRead && detail.images?.length) {
+    // Hash inline data: payloads across all images before falling back to alt
+    // text (which is often a shared tool label across distinct captures).
+    const dataUrls = detail.images
+      .map((image) => image.url)
+      .filter((url) => url.startsWith("data:"));
+    if (dataUrls.length > 0) {
+      const totalChars = dataUrls.reduce((sum, url) => sum + url.length, 0);
+      return {
+        targetPath: `inline-image:${deterministicFindingId(dataUrls).slice("history-tool:".length)}:${totalChars}`,
+        rangeKey: "full",
+      };
+    }
+    const first = detail.images[0]!;
+    const alt = first.alt?.trim();
     return {
-      targetPath: safeTarget,
+      targetPath: alt ? normalizeReplayPath(alt) : normalizeReplayPath(first.url),
       rangeKey: "full",
     };
   }

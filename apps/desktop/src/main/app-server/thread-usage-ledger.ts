@@ -2855,6 +2855,18 @@ export class ThreadUsageLedger {
     }
     let shouldNotify = event.notification.method === "item/completed";
     const triggeredAlerts: ThreadToolInvocationAlert[] = [];
+    const readBloatAlertEnabled = readBloatDetection
+      ? readBloatDetection.noisyReason === "repeat-file-read-polling"
+        ? toolOutputAlertPolicy.repeatedQueuedChecksEnabled
+        : toolOutputAlertPolicy.outputCapHitsEnabled
+          || toolOutputAlertPolicy.repeatedLargeOutputsEnabled
+      : false;
+    // Snapshot prior incident state before largeOutputIncident mutates
+    // liveToolOutputIncidents so an un-notified 20k-39k large-output match
+    // cannot pre-mark the invocation as already seen for read-bloat alerts.
+    const previousReadBloatIncident = readBloatDetection && readBloatAlertEnabled
+      ? this.liveToolOutputIncidents.get(readBloatDetection.alert.alertId)
+      : undefined;
     const rawLargeOutputDetection = detectLargeToolOutput({
       current: invocationWithStreamedOutput,
       now,
@@ -2945,20 +2957,26 @@ export class ThreadUsageLedger {
     if (isVolatileDeferredCheck) {
       this.rememberVolatileDeferredCheck(invocationWithStreamedOutput, now);
     }
-    const readBloatAlertEnabled = readBloatDetection
-      ? readBloatDetection.noisyReason === "repeat-file-read-polling"
-        ? toolOutputAlertPolicy.repeatedQueuedChecksEnabled
-        : toolOutputAlertPolicy.outputCapHitsEnabled
-          || toolOutputAlertPolicy.repeatedLargeOutputsEnabled
-      : false;
-    const readBloatIncident = readBloatDetection && readBloatAlertEnabled
-      ? mergeLargeToolOutputIncident({
-          current: this.liveToolOutputIncidents.get(
-            readBloatDetection.alert.alertId,
-          ),
-          detection: readBloatDetection,
-        })
-      : undefined;
+    const largeOutputNotifying = Boolean(
+      largeOutputDetection && largeOutputIncident?.shouldNotify,
+    );
+    const pollingNotifying = Boolean(
+      pollingDetection && pollingIncident?.shouldNotify,
+    );
+    const readBloatCoveredByNotifyingAlert = Boolean(
+      readBloatDetection
+      && (
+        (largeOutputNotifying && largeOutputDetection!.alert.alertId === readBloatDetection.alert.alertId)
+        || (pollingNotifying && pollingDetection!.alert.alertId === readBloatDetection.alert.alertId)
+      ),
+    );
+    const readBloatIncident =
+      readBloatDetection && readBloatAlertEnabled && !readBloatCoveredByNotifyingAlert
+        ? mergeLargeToolOutputIncident({
+            current: previousReadBloatIncident,
+            detection: readBloatDetection,
+          })
+        : undefined;
     if (readBloatIncident) {
       this.liveToolOutputIncidents.set(
         readBloatIncident.aggregate.alert.alertId,
@@ -3007,15 +3025,13 @@ export class ThreadUsageLedger {
       ),
     );
     const alertsToPersist = [
-      ...(largeOutputDetection && largeOutputIncident?.shouldNotify
-        ? [largeOutputDetection.alert]
+      ...(largeOutputNotifying
+        ? [largeOutputDetection!.alert]
         : []),
       ...(pollingDetection && shouldPersistPollingAlert
         ? [pollingDetection.alert]
         : []),
       ...(readBloatIncident?.shouldNotify
-        && !largeOutputDetection
-        && !pollingDetection
         ? [readBloatIncident.aggregate.alert]
         : []),
     ];
@@ -3138,15 +3154,15 @@ export class ThreadUsageLedger {
         pollingDetection.alert.invocationCount,
       );
     }
-    if (largeOutputDetection && largeOutputIncident?.shouldNotify) {
-      triggeredAlerts.push(largeOutputDetection.alert);
+    if (largeOutputNotifying) {
+      triggeredAlerts.push(largeOutputDetection!.alert);
       shouldNotify = true;
     }
-    if (pollingDetection && pollingIncident?.shouldNotify) {
-      triggeredAlerts.push(pollingDetection.alert);
+    if (pollingNotifying) {
+      triggeredAlerts.push(pollingDetection!.alert);
       shouldNotify = true;
     }
-    if (readBloatIncident?.shouldNotify && !largeOutputDetection && !pollingDetection) {
+    if (readBloatIncident?.shouldNotify) {
       triggeredAlerts.push(readBloatIncident.aggregate.alert);
       shouldNotify = true;
     }
