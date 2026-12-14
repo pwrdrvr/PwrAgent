@@ -865,6 +865,7 @@ describe("federation backend bridge", () => {
     expect(request).toHaveBeenCalledExactlyOnceWith({
       method: FEDERATION_BACKEND_METHODS.listBackends,
       params: { refreshAntigravityQuota: true },
+      singleFlightKey: JSON.stringify([FEDERATION_BACKEND_METHODS.listBackends, { refreshAntigravityQuota: true }]),
       timeoutMs: 45_000,
     });
     const snapshot = { backends: [{ kind: "acp:antigravity", rateLimits: [{ usedPercent: 31 }] }], fetchedAt: 2 };

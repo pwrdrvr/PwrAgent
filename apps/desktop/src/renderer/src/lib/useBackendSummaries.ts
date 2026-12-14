@@ -85,6 +85,7 @@ export function useBackendSummaries(
   const requestContext = useRef({ enabled, suspended, federationTarget });
   requestContext.current = { enabled, suspended, federationTarget };
   const quotaRequests = useRef(new Set<string | undefined>());
+  const inFlightReads = useRef(new Map<string, Promise<BackendSummary[]>>());
   const acpRefreshPromiseRef =
     useRef<Promise<BackendSummary[]> | undefined>(undefined);
   // Reads overlap: an event refresh and a slower rate-limit refresh can
@@ -107,7 +108,8 @@ export function useBackendSummaries(
       return cachedBackends();
     }
 
-    if (!desktopApi?.listBackends) {
+    const listBackends = desktopApi?.listBackends;
+    if (!listBackends) {
       setSnapshot({
         backends: [],
         error: undefined,
@@ -117,75 +119,90 @@ export function useBackendSummaries(
       return [];
     }
 
+    const readKey = `${federationTarget?.scope === "remote" ? federationTarget.instanceId : "local"}:${refreshRateLimits ? 1 : 0}:${refreshAntigravityQuota ? 1 : 0}`;
+    const existing = inFlightReads.current.get(readKey);
+    if (existing) {
+      return await existing;
+    }
+
     const requestIsCurrent = () => {
       const current = requestContext.current;
       return current.enabled && !current.suspended
         && federationTargetsEqual(current.federationTarget, federationTarget);
     };
     const appliedAtStart = appliedRef.current;
-    try {
-      const response = await desktopApi.listBackends({
-        includeUnavailable: true,
-        ...(refreshRateLimits ? { refreshRateLimits: true } : {}),
-        ...(refreshAntigravityQuota ? { refreshAntigravityQuota: true } : {}),
-        ...(federationTarget ? { federationTarget } : {}),
-      });
-      if (!requestIsCurrent()) return cachedBackends();
-      const applied = appliedRef.current;
-      const sameSource = applied !== undefined
-        && federationTargetsEqual(applied.source, federationTarget);
-      if (
-        sameSource
-        && typeof response.fetchedAt === "number"
-        && response.fetchedAt < applied.fetchedAt
-      ) {
-        return cachedBackends();
+    let promise!: Promise<BackendSummary[]>;
+    promise = (async (): Promise<BackendSummary[]> => {
+      try {
+        const response = await listBackends({
+          includeUnavailable: true,
+          ...(refreshRateLimits ? { refreshRateLimits: true } : {}),
+          ...(refreshAntigravityQuota ? { refreshAntigravityQuota: true } : {}),
+          ...(federationTarget ? { federationTarget } : {}),
+        });
+        if (!requestIsCurrent()) return cachedBackends();
+        const applied = appliedRef.current;
+        const sameSource = applied !== undefined
+          && federationTargetsEqual(applied.source, federationTarget);
+        if (
+          sameSource
+          && typeof response.fetchedAt === "number"
+          && response.fetchedAt < applied.fetchedAt
+        ) {
+          return cachedBackends();
+        }
+        if (typeof response.fetchedAt === "number") {
+          appliedRef.current = { source: federationTarget, fetchedAt: response.fetchedAt };
+        }
+        // Reuse identical backend rows when only the refresh state changed.
+        // The fingerprint and the rows belong to the same accepted snapshot.
+        const current = stateRef.current;
+        const backendsJson = JSON.stringify(response.backends);
+        const sameBackends =
+          current.loaded
+          && current.error === undefined
+          && federationTargetsEqual(current.source, federationTarget)
+          && current.backendsJson === backendsJson;
+        const startupProviderRefreshState = response.providerRefresh?.state;
+        if (sameBackends && current.startupProviderRefreshState === startupProviderRefreshState) {
+          return current.backends;
+        }
+        const backends = sameBackends ? current.backends : response.backends;
+        setSnapshot({
+          backends,
+          backendsJson,
+          startupProviderRefreshState,
+          error: undefined,
+          loaded: true,
+          source: federationTarget,
+        });
+        return backends;
+      } catch (error) {
+        // Failures have no assembly timestamp. Keep a snapshot from this owner
+        // if it was accepted while this read was pending.
+        const applied = appliedRef.current;
+        if (!requestIsCurrent() || (applied && applied !== appliedAtStart
+          && federationTargetsEqual(applied.source, federationTarget))) {
+          return cachedBackends();
+        }
+        setSnapshot({
+          backends: refreshRateLimits || refreshAntigravityQuota ? cachedBackends() : [],
+          startupProviderRefreshState: federationTargetsEqual(stateRef.current.source, federationTarget)
+            ? stateRef.current.startupProviderRefreshState
+            : undefined,
+          error: error instanceof Error ? error.message : String(error),
+          loaded: true,
+          source: federationTarget,
+        });
+        return [];
+      } finally {
+        if (inFlightReads.current.get(readKey) === promise) {
+          inFlightReads.current.delete(readKey);
+        }
       }
-      if (typeof response.fetchedAt === "number") {
-        appliedRef.current = { source: federationTarget, fetchedAt: response.fetchedAt };
-      }
-      // Reuse identical backend rows when only the refresh state changed.
-      // The fingerprint and the rows belong to the same accepted snapshot.
-      const current = stateRef.current;
-      const backendsJson = JSON.stringify(response.backends);
-      const sameBackends =
-        current.loaded
-        && current.error === undefined
-        && federationTargetsEqual(current.source, federationTarget)
-        && current.backendsJson === backendsJson;
-      const startupProviderRefreshState = response.providerRefresh?.state;
-      if (sameBackends && current.startupProviderRefreshState === startupProviderRefreshState) {
-        return current.backends;
-      }
-      const backends = sameBackends ? current.backends : response.backends;
-      setSnapshot({
-        backends,
-        backendsJson,
-        startupProviderRefreshState,
-        error: undefined,
-        loaded: true,
-        source: federationTarget,
-      });
-      return backends;
-    } catch (error) {
-      // Failures have no assembly timestamp. Keep a snapshot from this owner
-      // if it was accepted while this read was pending.
-      const applied = appliedRef.current;
-      if (!requestIsCurrent() || (applied && applied !== appliedAtStart
-        && federationTargetsEqual(applied.source, federationTarget))) {
-        return cachedBackends();
-      }
-      setSnapshot({
-        backends: refreshRateLimits || refreshAntigravityQuota ? cachedBackends() : [],
-        startupProviderRefreshState: federationTargetsEqual(stateRef.current.source, federationTarget)
-          ? stateRef.current.startupProviderRefreshState
-          : undefined,
-        error: error instanceof Error ? error.message : String(error),
-        loaded: true,
-        source: federationTarget,
-      });
-      return [];
-    }
+    })();
+    inFlightReads.current.set(readKey, promise);
+    return await promise;
   }, [desktopApi, enabled, federationTarget, setSnapshot, suspended]);
 
   const refresh = useCallback(() => readSummaries(), [readSummaries]);

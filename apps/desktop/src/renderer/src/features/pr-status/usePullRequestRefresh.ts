@@ -51,6 +51,7 @@ export function usePullRequestRefresh(params: {
     onRefreshNavigationRef.current = onRefreshNavigation;
   }, [onRefreshNavigation]);
 
+  const inFlightKeysRef = useRef(new Set<string>());
   const refresh = useCallback(
     (
       thread: NavigationThreadSummary,
@@ -59,10 +60,13 @@ export function usePullRequestRefresh(params: {
       if (!desktopApi?.refreshThreadPullRequests) return;
       const target = resolvePullRequestLookupTarget(thread);
       if (!target) return;
+      const key = buildRefreshRequestKey(thread, federationWindowInstanceId);
+      if (key && inFlightKeysRef.current.has(key)) return;
       const federationTarget = resolveThreadOwnerFederationTarget(
         thread,
         federationWindowInstanceId,
       );
+      if (key) inFlightKeysRef.current.add(key);
       void desktopApi
         .refreshThreadPullRequests({
           backend: thread.source,
@@ -83,6 +87,9 @@ export function usePullRequestRefresh(params: {
         })
         .catch(() => {
           // Logged in main — keep the renderer silent.
+        })
+        .finally(() => {
+          if (key) inFlightKeysRef.current.delete(key);
         });
     },
     [desktopApi, federationWindowInstanceId],

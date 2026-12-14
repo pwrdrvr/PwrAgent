@@ -702,6 +702,7 @@ import {
   FEDERATION_CLOSE_REVOKED_CODE,
   FederationGatewayWebSocketServer,
   type FederationClientWebSocketClient,
+  type FederationEnvelopeSendCallbacks,
   type FederationGatewayConnection,
 } from "./federation-transport";
 import {
@@ -2033,6 +2034,13 @@ export class DesktopFederationRuntime {
     onStatusChanged: () => this.publishHealthChanged(),
   });
   private readonly serviceViews = new Map<number, { viewId: string; instanceId: string; thread: ServiceThread }>();
+  private readonly pendingServiceLists = new Map<string, {
+    instanceId: string;
+    thread: ServiceThread;
+    abort: AbortController;
+    promise: Promise<ThreadService[]>;
+    waiters: Set<{ windowId: number; viewId: string; cancel: () => void }>;
+  }>();
   private releaseWorktreeTerminalOwner?: () => void;
   private filePushReceiver?: FederationFilePushReceiver;
   private threadHandoffService?: ThreadInstanceHandoffService;
@@ -2630,6 +2638,14 @@ export class DesktopFederationRuntime {
     this.handoffFileReceipts.clear();
     this.messagingFileReceipts.clear();
     this.serviceViews.clear();
+    for (const entry of this.pendingServiceLists.values()) {
+      for (const waiter of [...entry.waiters]) {
+        entry.waiters.delete(waiter);
+        waiter.cancel();
+      }
+      entry.abort.abort(new Error("Federation runtime stopped."));
+    }
+    this.pendingServiceLists.clear();
     this.serviceForwarder.dispose();
     this.services?.dispose();
     this.services = undefined;
@@ -4141,6 +4157,86 @@ export class DesktopFederationRuntime {
   leaveThreadServices(windowId: number, thread?: ServiceThread, instanceId?: string): void {
     this.serviceForwarder.leave(windowId, thread, instanceId);
     if (!thread) this.serviceViews.delete(windowId);
+    for (const [key, entry] of [...this.pendingServiceLists.entries()]) {
+      if (instanceId && entry.instanceId !== instanceId) continue;
+      if (thread && (entry.thread.backend !== thread.backend || entry.thread.threadId !== thread.threadId)) continue;
+      for (const waiter of [...entry.waiters]) {
+        if (waiter.windowId !== windowId) continue;
+        entry.waiters.delete(waiter);
+        waiter.cancel();
+      }
+      if (entry.waiters.size === 0) {
+        if (this.pendingServiceLists.get(key) === entry) {
+          this.pendingServiceLists.delete(key);
+        }
+        entry.abort.abort(new Error("Service viewer closed or changed thread."));
+      }
+    }
+  }
+
+  private listRemoteThreadServices(
+    rpc: FederationRpcEndpoint,
+    instanceId: string,
+    thread: ServiceThread,
+    windowId: number,
+    viewId: string,
+  ): Promise<ThreadService[]> {
+    const key = JSON.stringify([instanceId, thread.backend, thread.threadId]);
+    let entry = this.pendingServiceLists.get(key);
+    if (!entry) {
+      const abort = new AbortController();
+      const created = {
+        instanceId,
+        thread,
+        abort,
+        promise: undefined as unknown as Promise<ThreadService[]>,
+        waiters: new Set<{ windowId: number; viewId: string; cancel: () => void }>(),
+      };
+      const promise = rpc.request<ThreadService[]>({
+        method: FEDERATION_SERVICE_METHODS.list,
+        params: thread,
+        timeoutMs: null,
+        signal: abort.signal,
+        singleFlightKey: `services.v1.list:${thread.backend}:${thread.threadId}`,
+      }).finally(() => {
+        if (this.pendingServiceLists.get(key) === created) {
+          this.pendingServiceLists.delete(key);
+        }
+      });
+      // Prevent unhandled rejections if every waiter leaves before a mock or late RPC settles.
+      void promise.catch(() => undefined);
+      created.promise = promise;
+      entry = created;
+      this.pendingServiceLists.set(key, entry);
+    }
+    const shared = entry;
+    return new Promise<ThreadService[]>((resolve, reject) => {
+      let settled = false;
+      const waiter = {
+        windowId,
+        viewId,
+        cancel: () => {
+          if (settled) return;
+          settled = true;
+          reject(new Error("Service viewer closed or changed thread."));
+        },
+      };
+      shared.waiters.add(waiter);
+      shared.promise.then(
+        (services) => {
+          shared.waiters.delete(waiter);
+          if (settled) return;
+          settled = true;
+          resolve(services);
+        },
+        (error: unknown) => {
+          shared.waiters.delete(waiter);
+          if (settled) return;
+          settled = true;
+          reject(error);
+        },
+      );
+    });
   }
 
   async threadServiceAction(windowId: number, input: ServiceUiRequest): Promise<ServiceUiResponse> {
@@ -4187,6 +4283,9 @@ export class DesktopFederationRuntime {
       if (rpc) {
         await rpc.request({ method: FEDERATION_SERVICE_METHODS.remove, params: { ...thread, serviceId: input.serviceId } });
         assertViewing();
+        const key = JSON.stringify([instanceId, thread.backend, thread.threadId]);
+        this.pendingServiceLists.delete(key);
+        rpc.invalidateSingleFlight?.(`services.v1.list:${thread.backend}:${thread.threadId}`);
       } else {
         this.threadServices().remove(thread, input.serviceId);
       }
@@ -4194,7 +4293,7 @@ export class DesktopFederationRuntime {
     let services: ThreadService[];
     try {
       services = rpc
-        ? await rpc.request<ThreadService[]>({ method: FEDERATION_SERVICE_METHODS.list, params: thread, timeoutMs: 5000 })
+        ? await this.listRemoteThreadServices(rpc, instanceId, thread, windowId, input.viewId)
         : await this.threadServices().list(thread);
     } catch (error) {
       if (input.action === "watch" && !isViewing()) return { services: [], forwards: [], cancelled: true };
@@ -4429,9 +4528,10 @@ export class DesktopFederationRuntime {
       rpc = new FederationRpcEndpoint({
         localInstanceId: this.ensureLocalInstanceId(),
         remoteInstanceId: target.instanceId,
-        sendEnvelope: (envelope) => {
-          this.sendEnvelopeToTarget(target.instanceId, envelope);
-        },
+        sendEnvelope: (envelope, callbacks) =>
+          this.sendEnvelopeToTarget(target.instanceId, envelope, callbacks),
+        cancelEnvelope: (envelopeId) =>
+          this.cancelEnvelopeToTarget(target.instanceId, envelopeId),
         sendOneWay: (envelope) => this.sendServiceFrame(target.instanceId, envelope),
       });
       this.rpcByPeer.set(target.instanceId, rpc);
@@ -6245,7 +6345,8 @@ export class DesktopFederationRuntime {
       peerDirectoryPaging: client.peerDirectoryPaging,
       resourceCheckoutProtocol: client.resourceCheckoutProtocol,
       navigationQueryProtocol: client.navigationQueryProtocol,
-      sendEnvelope: (envelope) => client.sendEnvelope(envelope),
+      sendEnvelope: (envelope, callbacks) => callbacks ? client.sendEnvelope(envelope, callbacks) : client.sendEnvelope(envelope),
+      cancelEnvelope: (envelopeId) => client.cancelEnvelope?.(envelopeId) ?? false,
       sendEnvelopeWithBackpressure: async (envelope) => {
         if (client.sendEnvelopeWithBackpressure) {
           await client.sendEnvelopeWithBackpressure(envelope);
@@ -6572,6 +6673,7 @@ export class DesktopFederationRuntime {
       resourceCheckoutProtocol: connection.resourceCheckoutProtocol,
       navigationQueryProtocol: connection.navigationQueryProtocol,
       sendEnvelope: connection.sendEnvelope,
+      cancelEnvelope: connection.cancelEnvelope,
       sendEnvelopeWithBackpressure: connection.sendEnvelopeWithBackpressure,
     });
     this.shutdown.connected(connection.peerId);
@@ -6874,6 +6976,7 @@ export class DesktopFederationRuntime {
   private sendEnvelopeToTarget(
     targetInstanceId: FederationInstanceId,
     envelope: FederationProtocolEnvelope,
+    callbacks?: FederationEnvelopeSendCallbacks,
   ): void {
     if (envelope.kind === "request" && (this.shutdown.draining
       || this.shutdown.peerDraining(targetInstanceId)
@@ -6883,7 +6986,7 @@ export class DesktopFederationRuntime {
         targetInstanceId, "Federation is preparing to shut down. Try again after it reconnects.",
       );
     }
-    if (this.router?.sendToPeer(targetInstanceId, envelope)) {
+    if (this.router?.sendToPeer(targetInstanceId, envelope, callbacks)) {
       return;
     }
 
@@ -6892,12 +6995,27 @@ export class DesktopFederationRuntime {
     if (
       gatewayInstanceId &&
       gatewayInstanceId !== targetInstanceId &&
-      this.router?.sendToPeer(gatewayInstanceId, envelope)
+      this.router?.sendToPeer(gatewayInstanceId, envelope, callbacks)
     ) {
       return;
     }
 
     throw this.peerUnavailable(targetInstanceId);
+  }
+
+  private cancelEnvelopeToTarget(
+    targetInstanceId: FederationInstanceId,
+    envelopeId: string,
+  ): boolean {
+    if (this.router?.cancelPeerEnvelope(targetInstanceId, envelopeId)) {
+      return true;
+    }
+    const gatewayInstanceId = this.gatewayInstanceId
+      ?? (isAppStateInitialized() ? desktopFederationState.read("gatewayInstanceId") : undefined);
+    if (gatewayInstanceId && gatewayInstanceId !== targetInstanceId) {
+      return this.router?.cancelPeerEnvelope(gatewayInstanceId, envelopeId) ?? false;
+    }
+    return false;
   }
 
   /**

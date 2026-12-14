@@ -44,8 +44,11 @@ export function ThreadServices({ api, backend, threadId, instanceId, ownerLabel,
     appliedSeq.current = ++requestSeq.current;
     setBusy(false);
     let alive = true;
-    let timer: ReturnType<typeof setTimeout>;
+    let inFlight = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const refresh = async (): Promise<void> => {
+      if (!alive || inFlight) return;
+      inFlight = true;
       const seq = ++requestSeq.current;
       try {
         // Registration is idempotent. Re-establish it after runtime restarts,
@@ -63,7 +66,10 @@ export function ThreadServices({ api, backend, threadId, instanceId, ownerLabel,
           setState({ services: [], forwards: [] });
           setError(cause instanceof Error ? cause.message : "Services unavailable.");
         }
-      } finally { if (alive) timer = setTimeout(() => { void refresh(); }, 3000); }
+      } finally {
+        inFlight = false;
+        if (alive) timer = setTimeout(() => { void refresh(); }, 3000);
+      }
     };
     void refresh();
     return () => {

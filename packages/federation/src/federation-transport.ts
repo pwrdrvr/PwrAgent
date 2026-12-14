@@ -43,6 +43,16 @@ import {
   type NoiseTransport,
 } from "./federation-noise";
 import {
+  FederationOutboundQueue,
+  type FederationEnvelopeSendCallbacks,
+} from "./federation-outbound-queue";
+export {
+  FederationOutboundQueue,
+  type FederationEnvelopeSendCallbacks,
+  type FederationEnvelopeSendResult,
+  type FederationOutboundQueueSocket,
+} from "./federation-outbound-queue";
+import {
   PAIRING_CLOSED_HEADER,
   PAIRING_CLOSED_HEADER_VALUE,
   PAIRING_MAX_BODY_BYTES,
@@ -358,7 +368,11 @@ export type FederationGatewayConnection = {
   capabilities: FederationCapability[];
   /** Local session metadata, never part of the signed acceptance message. */
   relaySupported?: boolean;
-  sendEnvelope: (envelope: FederationProtocolEnvelope) => void;
+  sendEnvelope: (
+    envelope: FederationProtocolEnvelope,
+    callbacks?: FederationEnvelopeSendCallbacks,
+  ) => void;
+  cancelEnvelope?: (envelopeId: string) => boolean;
   sendEnvelopeWithBackpressure?: (
     envelope: FederationProtocolEnvelope,
   ) => Promise<void>;
@@ -1076,23 +1090,9 @@ export class FederationGatewayWebSocketServer {
         : typeof request.headers["tailscale-user-login"] === "string" ? "tailscale-serve" as const
           : undefined
       : undefined;
-    const connection: FederationGatewayConnection = {
-      remoteAddress: socketAddress(request.socket.remoteAddress, request.socket.remotePort),
-      localAddress: socketAddress(request.socket.localAddress, request.socket.localPort),
-      ...(tunnelled ? {
-        via: "cloudflare-tunnel" as const,
-        reportedClientAddress: typeof reportedClient === "string" && net.isIP(reportedClient) ? reportedClient : undefined,
-      } : tailscaleVia ? { via: tailscaleVia } : {}),
-      peerDirectoryPaging: message.peerDirectoryPaging === true,
-      navigationQueryProtocol:
-        message.navigationQueryProtocol === 2 ? 2 : undefined,
-      resourceCheckoutProtocol: message.resourceCheckoutProtocol === 2 ? 2 : undefined,
-      peerId: decision.peer.id,
-      sessionId,
-      capabilities: decision.capabilities,
-      relaySupported: message.capabilities.includes("gateway_relay")
-        && (!this.options.supportedCapabilities || this.options.supportedCapabilities.includes("gateway_relay")),
-      sendEnvelope: (envelope) => {
+    const outboundQueue = new FederationOutboundQueue(
+      socket,
+      (envelope) => {
         const byteCount = sendFrame(
           socket,
           { kind: "envelope", envelope },
@@ -1116,6 +1116,29 @@ export class FederationGatewayWebSocketServer {
           });
         }
       },
+      () => waitForFederationSendCapacity(socket, 0),
+    );
+    socket.once("close", () => {
+      outboundQueue.dispose(new Error("Federation connection closed while sending."));
+    });
+    const connection: FederationGatewayConnection = {
+      remoteAddress: socketAddress(request.socket.remoteAddress, request.socket.remotePort),
+      localAddress: socketAddress(request.socket.localAddress, request.socket.localPort),
+      ...(tunnelled ? {
+        via: "cloudflare-tunnel" as const,
+        reportedClientAddress: typeof reportedClient === "string" && net.isIP(reportedClient) ? reportedClient : undefined,
+      } : tailscaleVia ? { via: tailscaleVia } : {}),
+      peerDirectoryPaging: message.peerDirectoryPaging === true,
+      navigationQueryProtocol:
+        message.navigationQueryProtocol === 2 ? 2 : undefined,
+      resourceCheckoutProtocol: message.resourceCheckoutProtocol === 2 ? 2 : undefined,
+      peerId: decision.peer.id,
+      sessionId,
+      capabilities: decision.capabilities,
+      relaySupported: message.capabilities.includes("gateway_relay")
+        && (!this.options.supportedCapabilities || this.options.supportedCapabilities.includes("gateway_relay")),
+      sendEnvelope: (envelope, callbacks) => { outboundQueue.send(envelope, callbacks); },
+      cancelEnvelope: (envelopeId) => outboundQueue.cancel(envelopeId),
       sendEnvelopeWithBackpressure: async (envelope) => {
         const byteCount = await sendFrameWithBackpressure(
           socket,
@@ -1370,7 +1393,11 @@ export type FederationClientWebSocketClient = {
   resourceCheckoutProtocol?: 2;
   sessionId: FederationSessionId;
   capabilities: FederationCapability[];
-  sendEnvelope: (envelope: FederationProtocolEnvelope) => void;
+  sendEnvelope: (
+    envelope: FederationProtocolEnvelope,
+    callbacks?: FederationEnvelopeSendCallbacks,
+  ) => void;
+  cancelEnvelope?: (envelopeId: string) => boolean;
   sendEnvelopeWithBackpressure?: (
     envelope: FederationProtocolEnvelope,
   ) => Promise<void>;
@@ -1678,6 +1705,7 @@ async function establishFederationClient(
   // from a network blip in every log and health surface. (An error is
   // usually followed by a close; the ended flag keeps onClose single-
   // fire, with the error path reporting no close info.)
+  let outboundQueue: FederationOutboundQueue | undefined;
   let transportEnded = false;
   const onSocketClose = (code: number, reason: Buffer) => {
     notifyTransportEnded({ code, reason: reason.toString("utf8") });
@@ -1686,6 +1714,7 @@ async function establishFederationClient(
   function notifyTransportEnded(info?: { code: number; reason: string }): void {
     if (transportEnded) return;
     transportEnded = true;
+    outboundQueue?.dispose(new Error("Federation connection closed while sending."));
     socket.off("close", onSocketClose);
     socket.off("error", onSocketError);
     params.onClose?.(info);
@@ -1745,18 +1774,9 @@ async function establishFederationClient(
   }
   if (!params.deferReceiving) startReceiving();
 
-  return {
-    startReceiving,
-    sessionId: accepted.sessionId,
-    peerDirectoryPaging: accepted.peerDirectoryPaging === true,
-    navigationQueryProtocol:
-      accepted.navigationQueryProtocol === 2 ? 2 : undefined,
-    resourceCheckoutProtocol: accepted.resourceCheckoutProtocol === 2 ? 2 : undefined,
-    // The signature above covered the raw list; narrow to capabilities
-    // THIS build understands only after it verified, so a newer gateway
-    // granting a capability we predate is ignored, not fatal.
-    capabilities: acceptedCapabilities,
-    sendEnvelope: (envelope) => {
+  outboundQueue = new FederationOutboundQueue(
+    socket,
+    (envelope) => {
       const byteCount = sendFrame(
         socket,
         { kind: "envelope", envelope },
@@ -1771,6 +1791,22 @@ async function establishFederationClient(
         });
       }
     },
+    () => waitForFederationSendCapacity(socket, 0),
+  );
+  const clientOutboundQueue = outboundQueue;
+  return {
+    startReceiving,
+    sessionId: accepted.sessionId,
+    peerDirectoryPaging: accepted.peerDirectoryPaging === true,
+    navigationQueryProtocol:
+      accepted.navigationQueryProtocol === 2 ? 2 : undefined,
+    resourceCheckoutProtocol: accepted.resourceCheckoutProtocol === 2 ? 2 : undefined,
+    // The signature above covered the raw list; narrow to capabilities
+    // THIS build understands only after it verified, so a newer gateway
+    // granting a capability we predate is ignored, not fatal.
+    capabilities: acceptedCapabilities,
+    sendEnvelope: (envelope, callbacks) => { clientOutboundQueue.send(envelope, callbacks); },
+    cancelEnvelope: (envelopeId) => clientOutboundQueue.cancel(envelopeId),
     sendEnvelopeWithBackpressure: async (envelope) => {
       const byteCount = await sendFrameWithBackpressure(
         socket,
