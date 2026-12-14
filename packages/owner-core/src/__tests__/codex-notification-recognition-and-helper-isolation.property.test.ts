@@ -850,4 +850,55 @@ describe("Codex notification recognition and helper-thread isolation", () => {
       await client.close();
     }
   });
+
+  it("evaluates tagTitleHelperThread after ensureInitialized completes on a cold client", async () => {
+    let portableDiscovery = false;
+    let observedThreadSource: unknown;
+    const { client } = createFakeCodexClient(
+      (method, params) => {
+        switch (method) {
+          case "model/list":
+            // Simulates resolveArgs -> providerRuntime.acquire() flipping portableDiscovery during cold init.
+            portableDiscovery = true;
+            return { data: [{ id: "gpt-5.4-mini", supportedReasoningEfforts: [{ reasoningEffort: "low" }] }] };
+          case "account/read":
+            return { account: { email: "test@example.com" } };
+          case "config/read":
+            return { config: { mcp_servers: {} } };
+          case "mcpServerStatus/list":
+            return { data: [], nextCursor: null };
+          case "thread/start":
+            observedThreadSource = (params as { threadSource?: unknown } | undefined)?.threadSource;
+            return { thread: { id: "title-cold-1", cwd: "/tmp/helper" }, instructionSources: [] };
+          case "turn/start":
+            return {
+              turn: {
+                id: "turn-cold-1",
+                items: [{ type: "agentMessage", text: JSON.stringify({ title: "Cold Init Title" }) }],
+              },
+            };
+          case "thread/unsubscribe":
+            return {};
+          default:
+            return {};
+        }
+      },
+      { tagTitleHelperThread: () => portableDiscovery },
+    );
+
+    try {
+      const result = await client.generateTitle({
+        model: "gpt-5.4-mini",
+        prompt: "Name this thread",
+        promptVersion: "v1",
+        schema: { type: "object", properties: { title: { type: "string" } }, required: ["title"] },
+        schemaName: "thread_title",
+        timeoutMs: 5_000,
+      });
+      expect(result).toMatchObject({ status: "ok", object: { title: "Cold Init Title" } });
+      expect(observedThreadSource).toBe("thread_title");
+    } finally {
+      await client.close();
+    }
+  });
 });

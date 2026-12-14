@@ -455,7 +455,7 @@ export type CodexClientOptions = {
   /** A host can constrain ephemeral helpers independently of interactive turns. */
   helperExecutionPolicy?: { approvalPolicy: "never"; sandbox: "read-only" };
   /** Identify ephemeral titles to a host-owned Responses transport. */
-  tagTitleHelperThread?: boolean;
+  tagTitleHelperThread?: boolean | (() => boolean);
   /** The host admits ownership before a mutating protocol request. */
   assertOwnerAdmission?: () => void;
   /** Restore owner-scoped configuration on any operation that loads a thread. */
@@ -14001,7 +14001,12 @@ export class CodexAppServerClient {
       helper: "thread_titles",
       model: params.model,
       // Codex's TUI uses this source for its own temporary title turns.
-      threadSource: this.options.tagTitleHelperThread ? "thread_title" : undefined,
+      // Evaluate lazily after ensureInitialized() so dynamic provider setup can update it.
+      threadSource: () => (
+        typeof this.options.tagTitleHelperThread === "function"
+          ? this.options.tagTitleHelperThread()
+          : this.options.tagTitleHelperThread
+      ) ? "thread_title" : undefined,
       prompt: params.prompt,
       schema: params.schema,
       isMatch: TITLE_RECORD_PREDICATE,
@@ -14141,7 +14146,7 @@ export class CodexAppServerClient {
     model?: string;
     reasoningEffort?: string;
     prompt: string;
-    threadSource?: CodexThreadStartParams["threadSource"];
+    threadSource?: CodexThreadStartParams["threadSource"] | (() => CodexThreadStartParams["threadSource"]);
     /** Omitted by a tool turn, whose product is its tool calls. */
     schema?: Record<string, unknown>;
     system?: string;
@@ -14217,6 +14222,9 @@ export class CodexAppServerClient {
         mcpServerNames,
         params.disableExecution,
       );
+      const threadSource = typeof params.threadSource === "function"
+        ? params.threadSource()
+        : params.threadSource;
       const threadStartResult = await this.startHelperThread({
         client: this.connection,
         methods: ["thread/start"],
@@ -14230,7 +14238,7 @@ export class CodexAppServerClient {
               model: helperModel,
               serviceTier: null,
               ephemeral: true,
-              threadSource: params.threadSource,
+              threadSource,
               config: helperConfig,
               ...this.options.helperExecutionPolicy,
               ...(params.dynamicTools ? { dynamicTools: params.dynamicTools } : {}),
@@ -14246,7 +14254,7 @@ export class CodexAppServerClient {
               model: helperModel,
               serviceTier: null,
               ephemeral: true,
-              threadSource: params.threadSource,
+              threadSource,
               config: legacyHelperConfig,
               ...this.options.helperExecutionPolicy,
               ...(params.dynamicTools ? { dynamicTools: params.dynamicTools } : {}),

@@ -312,7 +312,17 @@ describe("DesktopBackendRegistry", () => {
       const closesBefore = codexClient.closeCallCount;
       await configStore.write({ models: { codex: { providers: [{ ...bonsai, models: ["other.gguf"] }] } } }, ["providers"]);
       await registry.synchronizeProviderRuntimeSelections();
-      expect(codexClient.closeCallCount).toBe(closesBefore);
+      expect(codexClient.closeCallCount).toBe(closesBefore + 1);
+      const closesAfterModels = codexClient.closeCallCount;
+      await configStore.write({
+        models: {
+          codex: {
+            providers: [{ ...bonsai, models: ["other.gguf"], rates: [{ model: "other.gguf", inputPerMillion: 0 }] }],
+          },
+        },
+      }, ["providers"]);
+      await registry.synchronizeProviderRuntimeSelections();
+      expect(codexClient.closeCallCount).toBe(closesAfterModels);
     } finally {
       await registry.close();
       configStore.dispose();

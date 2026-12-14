@@ -170,6 +170,89 @@ async function readBounded(stream, onProgress) {
   return Buffer.concat(chunks).toString("utf8");
 }
 
+/**
+ * Incremental O(n) SSE frame parser: normalizes CRLF and lone CR per chunk
+ * without rescanning accumulated frame bytes, and enforces a per-frame cap.
+ */
+export function createPortableSseFrameParser(maxBytes = MAX_BYTES) {
+  const decoder = new TextDecoder();
+  let parts = [];
+  let pendingBytes = 0;
+  let carryCr = false;
+  let endedWithLf = false;
+  let scannedChars = 0;
+
+  const feed = (decoded, flush) => {
+    let raw = decoded;
+    if (carryCr) {
+      if (raw.length > 0 && raw[0] === "\n") {
+        carryCr = false;
+        raw = `\n${raw.slice(1)}`;
+      } else if (raw.length > 0 || flush) {
+        carryCr = false;
+        raw = `\n${raw}`;
+      }
+    }
+    if (!flush && raw.endsWith("\r")) {
+      carryCr = true;
+      raw = raw.slice(0, -1);
+    }
+    if (raw.includes("\r")) raw = raw.replace(/\r\n|\r/g, "\n");
+    scannedChars += raw.length;
+    const frames = [];
+    if (!raw.length) return frames;
+
+    let cursor = 0;
+    if (endedWithLf && raw[0] === "\n") {
+      frames.push(parts.join("").slice(0, -1));
+      parts = [];
+      pendingBytes = 0;
+      endedWithLf = false;
+      cursor = 1;
+    }
+    let boundary;
+    while ((boundary = raw.indexOf("\n\n", cursor)) >= 0) {
+      const piece = raw.slice(cursor, boundary);
+      const pieceBytes = Buffer.byteLength(piece);
+      if (pendingBytes + pieceBytes > maxBytes) throw new Error("Portable SSE frame exceeds 16 MiB");
+      frames.push(parts.length ? `${parts.join("")}${piece}` : piece);
+      parts = [];
+      pendingBytes = 0;
+      endedWithLf = false;
+      cursor = boundary + 2;
+    }
+    const tail = cursor === 0 ? raw : raw.slice(cursor);
+    if (tail.length) {
+      pendingBytes += Buffer.byteLength(tail);
+      if (pendingBytes > maxBytes) throw new Error("Portable SSE frame exceeds 16 MiB");
+      parts.push(tail);
+      endedWithLf = tail.endsWith("\n");
+    }
+    return frames;
+  };
+
+  return {
+    push(chunk) {
+      const decoded = typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
+      return feed(decoded, false);
+    },
+    finish() {
+      const frames = feed(decoder.decode(), true);
+      if (parts.length) {
+        const last = parts.join("");
+        parts = [];
+        pendingBytes = 0;
+        endedWithLf = false;
+        if (last.trim()) frames.push(last);
+      }
+      return frames;
+    },
+    get scannedChars() {
+      return scannedChars;
+    },
+  };
+}
+
 /** Opt-in only. The owner supplies an authenticated upstream request closure. */
 export async function startPortableCodeModeTransport({ send, onDiagnostic, clientApiKey, requireNestedDiscovery = false,
   idleTimeoutMs, scheduleTimeout = (callback, delay) => {
@@ -189,7 +272,10 @@ export async function startPortableCodeModeTransport({ send, onDiagnostic, clien
       }, idleTimeoutMs);
     };
     res.on("close", () => { cancelIdle?.(); abort.abort(); });
-    const diagnose = (value) => { try { onDiagnostic?.(value); } catch { /* Diagnostics cannot change delivery. */ } };
+    const diagnose = (value) => {
+      if (!onDiagnostic) return;
+      try { onDiagnostic(typeof value === "function" ? value() : value); } catch { /* Diagnostics cannot change delivery. */ }
+    };
     let phase = "request_parse";
     try {
       if (req.method !== "POST" || req.url !== "/v1/responses") { res.writeHead(404).end(); return; }
@@ -211,7 +297,7 @@ export async function startPortableCodeModeTransport({ send, onDiagnostic, clien
         if (!exec) throw new Error("Portable discovery requires Codex Code Mode.");
         if (bytes(exec) > 32 * 1024) throw new Error("Portable discovery bootstrap exceeds 32 KiB including core tools.");
       }
-      diagnose({ stage: "request", inputBytes: Buffer.byteLength(raw), outputBytes: bytes(body), toolBytes: bytes(body.tools), toolCount: body.tools.length });
+      diagnose(() => ({ stage: "request", inputBytes: Buffer.byteLength(raw), outputBytes: bytes(body), toolBytes: bytes(body.tools), toolCount: body.tools.length }));
       // Exactly one send. No retries of possibly accepted invocations.
       phase = "upstream_request";
       progress();
@@ -241,8 +327,7 @@ export async function startPortableCodeModeTransport({ send, onDiagnostic, clien
         } else res.write(JSON.stringify(value));
       } else {
         if (!request.stream) throw new Error("Buffered client requires a buffered upstream response");
-        let pending = "";
-        const decoder = new TextDecoder();
+        const parser = createPortableSseFrameParser(MAX_BYTES);
         const processFrame = async (frame) => {
           const data = frame.split("\n").filter(line => line.startsWith("data:")).map(line => line.slice(5).trimStart()).join("\n");
           if (!data || data === "[DONE]") return;
@@ -251,17 +336,9 @@ export async function startPortableCodeModeTransport({ send, onDiagnostic, clien
         };
         for await (const chunk of response.body) {
           if (chunk.length) progress();
-          pending += decoder.decode(chunk, { stream: true });
-          pending = pending.replace(/\r\n/g, "\n");
-          if (Buffer.byteLength(pending) > MAX_BYTES) throw new Error("Portable SSE frame exceeds 16 MiB");
-          let boundary;
-          while ((boundary = pending.indexOf("\n\n")) >= 0) {
-            await processFrame(pending.slice(0, boundary));
-            pending = pending.slice(boundary + 2);
-          }
+          for (const frame of parser.push(chunk)) await processFrame(frame);
         }
-        pending += decoder.decode();
-        if (pending.trim()) await processFrame(pending);
+        for (const frame of parser.finish()) await processFrame(frame);
       }
       res.end();
       diagnose({ stage: "completed" });

@@ -27,7 +27,7 @@ export * from "@pwragent/owner-core/codex-app-server/client";
 type DesktopCodexClientOptions = CodexClientOptions & Partial<Pick<StdioJsonRpcTransportOptions,
   "command" | "args" | "resolveArgs" | "resolveCommand"
 >>;
-type ProviderCodexClientOptions = DesktopCodexClientOptions & { portableDiscovery?: boolean };
+type ProviderCodexClientOptions = DesktopCodexClientOptions & { portableDiscovery?: boolean | (() => boolean) };
 
 /** Desktop owns process launch, profile state, diagnostics, and rollout repair. */
 export class CodexAppServerClient extends OwnerCodexAppServerClient {
@@ -64,10 +64,14 @@ export class CodexAppServerClient extends OwnerCodexAppServerClient {
           })
           : (message: string) => message;
         const agentTools = createOutpostAgentToolMessageRewriter(localAgentToolAllowlist);
+        const isPortableDiscovery = () =>
+          typeof options.portableDiscovery === "function"
+            ? options.portableDiscovery()
+            : Boolean(options.portableDiscovery);
         // The class's own send, looked up per message, so the rewrite stays
         // the only layer this adds.
         transport.send = (message) => StdioJsonRpcTransport.prototype.send.call(transport,
-          agentTools(sandbox(options.portableDiscovery ? portableThreadRequest(message) : message)));
+          agentTools(sandbox(isPortableDiscovery() ? portableThreadRequest(message) : message)));
         return transport;
       },
       clientInfo: { name: "pwragent-desktop", title: "PwrAgent" },
