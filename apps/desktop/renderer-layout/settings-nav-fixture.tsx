@@ -406,13 +406,16 @@ const appearanceController: AppearanceController | undefined = params.get("appea
 
 // Settings fills a window-height flex parent in the app, which is what bounds
 // the nav's lane; without one the lane grows to its content and never scrolls.
+// `?shell=1` draws it inside the app shell's own frame and layer markup
+// instead, so every box between the window and the pane is the app's.
+const inShell = params.get("shell") === "1";
 const root = document.getElementById("root")!;
-root.style.cssText = "display: flex; height: 100vh;";
+root.style.cssText = inShell ? "display: contents;" : "display: flex; height: 100vh;";
 document.body.style.margin = "0";
 
 const reactRoot = createRoot(root);
 function renderSection(section: SettingsSection | null) {
-  reactRoot.render(
+  const screen = (
     <SettingsScreen
       key={section ?? "default"}
       appearanceController={section ? appearanceController : undefined}
@@ -421,8 +424,15 @@ function renderSection(section: SettingsSection | null) {
       settings={settings}
       onShowNotice={(notice) => { window.noticeMessage = notice.message; }}
       onClose={() => undefined}
-    />,
+    />
   );
+  reactRoot.render(inShell ? (
+    <div className="app-shell">
+      <aside className="sidebar" />
+      <main className="app-main" />
+      <div className="app-shell__settings-layer" tabIndex={-1}>{screen}</div>
+    </div>
+  ) : screen);
 }
 window.settingsNavFixture = {
   selectSection(section) {

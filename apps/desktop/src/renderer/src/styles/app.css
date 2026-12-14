@@ -2300,7 +2300,14 @@ textarea,
   align-items: stretch;
   height: 100vh;
   height: 100dvh;
-  overflow: hidden;
+  /* `clip`, not `hidden`: the shell is the window's frame and must never
+     scroll. A `hidden` box is still a scroll container, and `scrollIntoView`
+     scrolls every scroll container up the chain. An absolutely positioned
+     descendant whose containing block was the Settings layer escaped every
+     clip below it and gave this box thousands of pixels of hidden overflow,
+     so saving an Outpost proxy scrolled the whole Settings screen up under
+     the stoplights. A `clip` box draws the same edge and cannot be scrolled. */
+  overflow: clip;
   background: var(--bg-app);
   color: var(--text-primary);
   -webkit-user-select: none;
@@ -18449,6 +18456,12 @@ button.stack-display__thread,
 }
 
 .settings-content {
+  /* The containing block for the pane's absolutely positioned boxes (the
+     visually hidden live regions and labels). Without it they resolved to
+     `.app-shell__settings-layer`: no clip between here and the layer applied
+     to them, and they sat at their unscrolled place thousands of pixels down,
+     overflowing the shell. Here they clip and scroll with the pane. */
+  position: relative;
   min-height: 0;
   overflow: auto;
   /* Section headers stick inside this scroll container, which already

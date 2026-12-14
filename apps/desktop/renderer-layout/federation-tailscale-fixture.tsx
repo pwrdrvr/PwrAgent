@@ -9,6 +9,8 @@ import {
   type FederationTailscaleStatus,
 } from "@pwragent/shared/contracts/federation";
 import { FederationSettings } from "../src/renderer/src/features/settings/FederationSettings";
+import { SettingsScreen } from "../src/renderer/src/features/settings/SettingsScreen";
+import { createSettingsSnapshot } from "../src/renderer/src/test/settings-snapshot";
 import { GuidedSetupDialog } from "../src/renderer/src/features/settings/guided-setup/GuidedSetupDialog";
 import {
   GuidedSetupLaunchProvider,
@@ -62,6 +64,12 @@ export type TailscaleFixtureConfig = {
   failFirstPolicyRead?: boolean;
   /** Peer access, icon and revoke requests fail, so their errors render. */
   failPeerActions?: boolean;
+  /**
+   * `settings-screen` mounts the real Settings screen on its Federation pane,
+   * inside the app shell's own layer markup, so every box between the window
+   * and the pane is the one the app draws.
+   */
+  shell?: "settings-screen";
 };
 
 declare global {
@@ -836,6 +844,40 @@ window.tailscaleAuditFixture = {
       root.unmount();
     }
     root = createRoot(container);
+    if (config.shell === "settings-screen") {
+      const fullSnapshot = createSettingsSnapshot({ federation: snapshot.federation });
+      const fullSettings: DesktopSettingsState = {
+        ...settingsState,
+        snapshot: fullSnapshot,
+        refresh: async () => undefined,
+      };
+      container.style.display = "contents";
+      root.render(
+        <div className="app-shell">
+          <aside className="sidebar" />
+          <main className="app-main" />
+          <div className="app-shell__settings-layer" tabIndex={-1}>
+            <SettingsScreen
+              desktopApi={desktopApi}
+              initialSection="federation"
+              settings={fullSettings}
+              onClose={() => undefined}
+            />
+          </div>
+          {guidedRequest ? (
+            <GuidedSetupDialog
+              desktopApi={desktopApi}
+              request={guidedRequest}
+              settings={fullSettings}
+              onClose={() => undefined}
+            />
+          ) : null}
+        </div>,
+      );
+      await waitTwoFrames();
+      return;
+    }
+    container.style.display = "";
     // These scenarios scroll inside `.settings-content`, as Settings does.
     const isSticky = config.scenario === "sticky-jump" || config.scenario === "outpost-proxies"
       || config.scenario === "outpost-diagnostics" || diagnosticsClient;
