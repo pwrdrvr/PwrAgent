@@ -454,6 +454,14 @@ describe("ThreadDependencyCoordinator delivery coalescing", () => {
       conditions: [{ backend: PARENT.backend, threadId: "done", when: "turn_completed" }],
     });
     expect(onAgentWaitRegistered).toHaveBeenCalledTimes(1);
+
+    // Automatic background wait (e.g. post-merge build watch) -> does not fire pre-sleep hook.
+    await coordinator.manage({
+      action: "create", ...PARENT, continuation: "Auto watch",
+      conditions: [{ backend: PARENT.backend, threadId: "running", when: "turn_completed" }],
+      wakeOn: "failure",
+    }, undefined, "operator", { automatic: true });
+    expect(onAgentWaitRegistered).toHaveBeenCalledTimes(1);
   });
 
   it("never sweeps an unadmitted ready wait into a coalesced delivery batch", async () => {

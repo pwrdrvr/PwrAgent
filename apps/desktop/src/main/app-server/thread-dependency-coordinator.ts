@@ -727,9 +727,9 @@ export class ThreadDependencyCoordinator {
     // judgement, final for the plan, and a prerequisite told about the plan
     // is not told again: both carry over from the waits it replaces, in the
     // registering transaction.
-    const replacing = this.options.store.active().filter((existing) => existing.backend === candidate.backend
-      && existing.threadId === candidate.threadId && (existing.status === "waiting" || existing.status === "ready")
-      && supersedesRegistration(existing, candidate, turnOrder));
+    const replacing = this.options.store.list(candidate.backend, candidate.threadId, { includeHistory: false })
+      .filter((existing) => (existing.status === "waiting" || existing.status === "ready")
+        && supersedesRegistration(existing, candidate, turnOrder));
     candidate.evidence.push(...carriedMarkedDoneEvidence(replacing, candidate.conditions));
     const { dependency: item, superseded } = this.options.store.registerReplacing(
       candidate, (existing) => supersedesRegistration(existing, candidate, turnOrder));
@@ -775,7 +775,7 @@ export class ThreadDependencyCoordinator {
       this.options.hintPeerPrerequisites?.(item);
     }
     const latest = this.options.store.get(item.backend, item.threadId, item.id) ?? item;
-    if (deliver === "agent" && !compactionHook && stored?.status === "waiting") {
+    if (deliver === "agent" && !compactionHook && !registration.automatic && !latest.automatic && latest.status === "waiting") {
       this.options.onAgentWaitRegistered?.({ backend: item.backend, threadId: item.threadId });
     }
     return this.mutationResponse(request, latest, actor);
