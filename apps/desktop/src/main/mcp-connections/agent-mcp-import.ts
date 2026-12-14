@@ -1046,3 +1046,122 @@ export async function resolveAgentMcpCopyRequests(
 
   return results;
 }
+
+const MAX_PROVIDER_MCP_CONFIG_CACHE_ENTRIES = 64;
+
+type CachedProviderMcpConfigFile = {
+  mtimeMs: number;
+  size: number;
+  entries: DiscoveredAgentMcpEntry[];
+};
+
+const providerMcpConfigFileCache = new Map<string, CachedProviderMcpConfigFile>();
+
+async function readCachedProviderMcpConfigEntries(
+  spec: ConfigSourceSpec,
+  onConfigFileRead?: (configPath: string) => void,
+): Promise<readonly DiscoveredAgentMcpEntry[]> {
+  const cacheKey = JSON.stringify([spec.configPath, spec.claudeProjectDirectories ?? []]);
+  let info;
+  try {
+    info = await stat(spec.configPath);
+  } catch {
+    providerMcpConfigFileCache.delete(cacheKey);
+    return [];
+  }
+  if (!info.isFile() || info.size > MAX_CONFIG_FILE_BYTES) {
+    providerMcpConfigFileCache.delete(cacheKey);
+    return [];
+  }
+  const cached = providerMcpConfigFileCache.get(cacheKey);
+  if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
+    // Refresh LRU order.
+    providerMcpConfigFileCache.delete(cacheKey);
+    providerMcpConfigFileCache.set(cacheKey, cached);
+    return cached.entries;
+  }
+  onConfigFileRead?.(spec.configPath);
+  const readResult = await readBoundedConfigFile(spec.configPath);
+  if (readResult.status !== "ok") {
+    providerMcpConfigFileCache.delete(cacheKey);
+    return [];
+  }
+  const entries = extractEntriesFromConfigText(spec, readResult.text).entries;
+  providerMcpConfigFileCache.delete(cacheKey);
+  providerMcpConfigFileCache.set(cacheKey, {
+    mtimeMs: info.mtimeMs,
+    size: info.size,
+    entries,
+  });
+  while (providerMcpConfigFileCache.size > MAX_PROVIDER_MCP_CONFIG_CACHE_ENTRIES) {
+    const oldest = providerMcpConfigFileCache.keys().next().value;
+    if (oldest === undefined) break;
+    providerMcpConfigFileCache.delete(oldest);
+  }
+  return entries;
+}
+
+/**
+ * Read active (non-disabled) MCP servers configured directly for a specific
+ * provider CLI (`claude_code` or `codex`) from allowlisted user and project
+ * config files. Uses a bounded stat-validated cache so repeated turns do not
+ * re-read unchanged multi-MB config files, and applies project-over-user scope
+ * precedence so project-level disabled entries shadow user-level servers.
+ */
+export async function readProviderConfiguredMcpServers(options: {
+  sourceId: "claude_code" | "codex";
+  homeDir?: string;
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  projectDirectories?: readonly string[];
+  /**
+   * When true, keep winning (project-over-user) disabled entries in the result
+   * so Codex dedup can distinguish explicitly disabled inherited servers from
+   * active duplicates. Defaults to false (returns active servers only).
+   */
+  includeDisabled?: boolean;
+  onConfigFileRead?: (configPath: string) => void;
+}): Promise<DiscoveredAgentMcpEntry[]> {
+  let specs = buildAgentMcpConfigSources(options).filter(
+    (spec) => spec.sourceId === options.sourceId,
+  );
+  const env = options.env ?? process.env;
+  if (options.sourceId === "claude_code" && env.CLAUDE_CONFIG_DIR?.trim()) {
+    // Claude Code redirects user config from ~/.claude.json to
+    // $CLAUDE_CONFIG_DIR/.claude.json; replace the default user spec rather
+    // than reading both so servers only in ~/.claude.json are not treated as active.
+    const claudeConfigFile = path.join(path.resolve(env.CLAUDE_CONFIG_DIR.trim()), ".claude.json");
+    const projectDirs = normalizeProjectDirectories(options.projectDirectories);
+    specs = specs.filter(
+      (spec) => !(spec.scope === "user" && path.basename(spec.configPath) === ".claude.json"),
+    );
+    specs.push({
+      sourceId: "claude_code",
+      sourceLabel: "Claude Code",
+      scope: "user",
+      configPath: claudeConfigFile,
+      format: "json_mcp_servers",
+      ...(projectDirs.length > 0 ? { claudeProjectDirectories: projectDirs } : {}),
+    });
+  }
+  // Evaluate user-scoped configs before project-scoped configs so a disabled
+  // entry in a higher-precedence project config shadows an active user server.
+  const orderedSpecs = [
+    ...specs.filter((spec) => spec.scope !== "project"),
+    ...specs.filter((spec) => spec.scope === "project"),
+  ];
+  const fileEntries = await Promise.all(
+    orderedSpecs.map((spec) => readCachedProviderMcpConfigEntries(spec, options.onConfigFileRead)),
+  );
+  const effectiveByServerName = new Map<string, DiscoveredAgentMcpEntry>();
+  for (const entries of fileEntries) {
+    for (const entry of entries) {
+      if (entry.draft.disabled && !options.includeDisabled) {
+        effectiveByServerName.delete(entry.serverName);
+      } else {
+        effectiveByServerName.set(entry.serverName, entry);
+      }
+    }
+  }
+  return [...effectiveByServerName.values()];
+}

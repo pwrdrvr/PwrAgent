@@ -1297,7 +1297,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
               checkoutHandler: ports.checkoutHandler,
               checkoutMode: ports.resourceCheckoutToolMode(context),
             }, {
-              taskMonitorRole: "all",
+              taskMonitorRole: "parent",
               antigravityMcpContext: usesManagedAcpConnectionGateway(context.backend) && context.stdioFallback !== true,
             }),
           authorizeToolCall: (params) =>

@@ -4,11 +4,13 @@ import { resolveAgentToolCatalogs } from "../agent-tools/agent-tool-catalog-regi
 import { agentToolSuccess, type AgentToolDefinition } from "../agent-tools/agent-tool-definition";
 import { AgentToolMcpServer } from "../agent-tools/agent-tool-mcp-server";
 import { AgentToolRouter } from "../agent-tools/agent-tool-router";
+import { ANTIGRAVITY_HOT_DIRECT_MCP_TOOLS } from "../agent-tools/antigravity-mcp-catalog";
 import { McpGatewayToolService } from "../mcp-connections/mcp-gateway-tool-service";
 import type { McpGatewayCatalog } from "../mcp-connections/mcp-gateway-catalog";
 
 const turn = { backend: "acp:antigravity", threadId: "thread", turnId: "turn" } as const;
 const directTools = ["agent_memory", "call_mcp_tool", "get_current_turn_input_source", "search_mcp_tools"];
+const antigravityDirectTools = [...directTools, ...ANTIGRAVITY_HOT_DIRECT_MCP_TOOLS];
 const discoveryTools = ["call_pwragent_tool", "tool_search"];
 
 function definition(name: string): AgentToolDefinition {
@@ -31,7 +33,7 @@ it("keeps the production Antigravity MCP bootstrap under 16 KiB of tool declarat
     const client = await server.registerClient(turn);
     const listing = (await post(client, "tools/list")).result;
     expect(Buffer.byteLength(JSON.stringify(listing.tools))).toBeLessThanOrEqual(16 * 1024);
-    expect(listing.tools.map(({ name }: { name: string }) => name).sort()).toEqual([...directTools, ...discoveryTools].sort());
+    expect(listing.tools.map(({ name }: { name: string }) => name).sort()).toEqual([...antigravityDirectTools, ...discoveryTools].sort());
     const search = await post(client, "tools/call", {
       name: "tool_search",
       arguments: { query: "create_instance_thread handoff_instance_thread add_todo", limit: 1 },
@@ -81,7 +83,7 @@ it.each(["acp:antigravity", "acp:gemini", "acp:kimi"] as const)(
       const listing = (await post(client, "tools/list")).result;
       const names = listing.tools.map(({ name }: { name: string }) => name).sort();
       if (backend === "acp:antigravity") {
-        expect(names).toEqual([...directTools, ...discoveryTools].sort());
+        expect(names).toEqual([...antigravityDirectTools, ...discoveryTools].sort());
         expect(Buffer.byteLength(JSON.stringify(listing.tools))).toBeLessThanOrEqual(16 * 1024);
       } else {
         expect(names).toEqual([...directTools, ...discoveryTools, "read_mcp_context"].sort());
