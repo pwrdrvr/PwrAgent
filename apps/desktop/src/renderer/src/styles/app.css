@@ -50218,6 +50218,20 @@ div.composer-error-row__toggle {
   overflow-wrap: anywhere;
 }
 
+/* Why a marked-done prerequisite is held, in its thread's words. */
+.thread-dependencies__hold {
+  color: var(--text-secondary);
+}
+
+.thread-dependencies__hold-lead {
+  font-weight: 600;
+}
+
+/* Only the operator can unblock it: the label carries the tone. */
+.thread-dependencies__hold--operator .thread-dependencies__hold-lead {
+  color: var(--status-warning-text);
+}
+
 /* Who acts when the dependency fires, beside the status chip. */
 .thread-dependencies__target {
   color: var(--text-muted);

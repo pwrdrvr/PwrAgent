@@ -27,6 +27,20 @@ export function describeMarkedDonePrerequisite(evidence: ThreadDependencyEvidenc
   return `${state} · not marked done${told}`;
 }
 
+/**
+ * Why a waiting `marked_done` prerequisite is not done yet, as its thread
+ * recorded it: "Waiting on you since 10:46 AM" when only the operator can
+ * unblock it, "Held since 10:46 AM" otherwise. Undefined without a hold.
+ */
+export function describeMarkedDoneHold(evidence: ThreadDependencyEvidence | undefined, now = Date.now()):
+  { lead: string; note: string; blockedOnOperator: boolean } | undefined {
+  const hold = evidence?.state === "waiting" && evidence.condition.when === "marked_done" ? evidence.hold : undefined;
+  if (!hold) return undefined;
+  const blockedOnOperator = hold.blockedOn === "operator";
+  const since = formatTranscriptTime(hold.heldAt, now);
+  return { lead: blockedOnOperator ? `Waiting on you since ${since}` : `Held since ${since}`, note: hold.note, blockedOnOperator };
+}
+
 export const ACTIVE_DEPENDENCY_STATUSES = new Set<ThreadDependency["status"]>(["waiting", "ready", "dispatching"]);
 
 export const dependencyThreadKey = (value: { backend: string; threadId: string }): string =>

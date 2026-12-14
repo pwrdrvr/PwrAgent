@@ -16,6 +16,7 @@ import type {
 import type { DependencyPrerequisiteNoticeWait } from "@pwragent/shared/contracts/thread-system-messages";
 import {
   THREAD_DEPENDENCIES_FEDERATION_CAPABILITY,
+  THREAD_DEPENDENCY_HOLDS_FEDERATION_CAPABILITY,
   THREAD_DEPENDENCY_NOTICES_FEDERATION_CAPABILITY,
   THREAD_DEPENDENCY_PROVENANCE_FEDERATION_CAPABILITY,
   threadDependencyCiRunOutcomes,
@@ -24,6 +25,10 @@ import {
 /** What a viewer hears when a contact's create would reach an owner that drops the contact. */
 export const THREAD_DEPENDENCY_PROVENANCE_UNSUPPORTED_MESSAGE =
   "Update PwrAgent on the owning instance to register a wait there from a messaging contact's turn.";
+
+/** What a viewer hears when a hold would reach an owner that cannot record it. */
+export const THREAD_DEPENDENCY_HOLDS_UNSUPPORTED_MESSAGE =
+  "Update PwrAgent on the owning instance to record why its wait is held. Until then, say why in this thread's reply.";
 
 /** What a viewer hears when the owning instance cannot manage Continue After for it. */
 export const THREAD_DEPENDENCIES_UNSUPPORTED_MESSAGE =
@@ -42,7 +47,7 @@ export type ThreadDependenciesFederationRuntime = {
 const REQUEST_FIELDS = {
   action: true, backend: true, threadId: true, turnId: true, compareTurnIds: true, conditions: true, mode: true,
   onFailure: true, continuation: true, deliver: true, handoff: true, steps: true, holdMerge: true,
-  dependencyId: true, dependencyIds: true, conditionIndex: true, note: true, pullRequest: true,
+  dependencyId: true, dependencyIds: true, conditionIndex: true, note: true, blockedOn: true, pullRequest: true,
   repeat: true, wakeOn: true, coalesceWindowMs: true, includeActivity: true, includeHistory: true, limit: true, brief: true, federationTarget: false,
 } satisfies Record<keyof ManageThreadDependenciesRequest, boolean>;
 const FIELDS = Object.entries(REQUEST_FIELDS).filter(([, forward]) => forward).map(([field]) => field);
@@ -79,7 +84,7 @@ export function readFederationThreadDependencyProvenance(value: unknown): Causal
 export function readFederationThreadDependenciesRequest(value: unknown): ManageThreadDependenciesRequest | undefined {
   if (!value || typeof value !== "object") return undefined;
   const request = value as Record<string, unknown>;
-  if (!["create", "list", "cancel", "dismiss", "active", "mark_done", "record_notice", "check_notices", "read_turn"].includes(request.action as string)) return undefined;
+  if (!["create", "list", "cancel", "dismiss", "active", "mark_done", "hold", "record_notice", "check_notices", "read_turn"].includes(request.action as string)) return undefined;
   const owned: Record<string, unknown> = {};
   for (const field of FIELDS) if (request[field] !== undefined) owned[field] = request[field];
   return owned as ManageThreadDependenciesRequest;
@@ -110,6 +115,10 @@ export async function manageRemoteThreadDependencies(
   const causal = owned.action === "create" && Boolean(provenance.causalMessagingSource || provenance.causalMessagingAmbiguous);
   if (causal && !runtime.remoteTargetSupportsCapability(target, THREAD_DEPENDENCY_PROVENANCE_FEDERATION_CAPABILITY)) {
     throw new Error(THREAD_DEPENDENCY_PROVENANCE_UNSUPPORTED_MESSAGE);
+  }
+  // An older owner rejects the action outright; say what to do instead.
+  if (owned.action === "hold" && !runtime.remoteTargetSupportsCapability(target, THREAD_DEPENDENCY_HOLDS_FEDERATION_CAPABILITY)) {
+    throw new Error(THREAD_DEPENDENCY_HOLDS_UNSUPPORTED_MESSAGE);
   }
   return qualifyPeerDependentOwners(
     await remote.manageThreadDependencies(causal ? { ...owned, provenance } : owned), target, viewerInstanceId);
@@ -721,7 +730,8 @@ export function compactAgentDependencyResponse(
       } : {}),
     };
   }
-  if (request.action === "create" || request.action === "cancel" || request.action === "dismiss" || request.action === "mark_done") {
+  if (request.action === "create" || request.action === "cancel" || request.action === "dismiss" || request.action === "mark_done"
+    || request.action === "hold") {
     let matched: ThreadDependency | undefined;
     if (request.dependencyId) {
       matched = response.dependencies.find((item) => item.id === request.dependencyId);

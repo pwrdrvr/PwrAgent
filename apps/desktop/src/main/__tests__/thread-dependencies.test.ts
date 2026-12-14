@@ -1249,6 +1249,8 @@ describe("marked-done prerequisites", () => {
     ]);
     expect(text).toContain('{"action":"mark_done","backend":"claude","threadId":"orchestrator","dependencyId":"c0ffee","conditionIndex":2,"brief":true,"note":"<what finished>"}');
     expect(text).toContain('"federationTarget":{"scope":"remote","instanceId":"windows-lab"}');
+    // A thread that stops early says why, or the waiting thread sees only "not marked done".
+    expect(text).toContain('action "hold" and a note on what you wait for, plus blockedOn "operator"');
     // About 250 tokens for one wait: every line is replayed on each request of the turn it starts.
     expect(buildDependencyPrerequisiteNotice([{ backend: "claude", threadId: "orchestrator", title: "Milestone 3", dependencyId: "c93a16ae-f2ce-4b9d-999e-c0a24a0f9037", conditionIndexes: [0] }]).length)
       .toBeLessThan(800);
@@ -1263,6 +1265,24 @@ describe("marked-done prerequisites", () => {
     });
     expect(cards()).toHaveLength(1);
     expectSqliteWriteBudget({ scenario: "thread-dependency-marked-done", note: "One marked-done wait: registration, mark done, and its reminder card; PR events in between write nothing. Operator-paced, so ~0 MB/day idle.", writes });
+  });
+
+  it("budgets holding a marked-done prerequisite: one write per changed hold, none for repeats or later turns", async () => {
+    const agent = coordinator(store);
+    const { dependencies: [item] } = await create(agent, [condition("foundation", "marked_done")], { continuation: "Merge the foundation branch." });
+    const hold = (note: string, blockedOn?: "operator") => agent.manage({
+      action: "hold", backend: "codex", threadId: "dependencies", dependencyId: item!.id, note, ...blockedOn ? { blockedOn } : {},
+    }, undefined, "agent:codex:foundation");
+    const { writes } = await measureSqliteWrites(async () => {
+      await hold("Waiting for an operator-started review", "operator");
+      await hold("Waiting for an operator-started review", "operator");
+      for (let turn = 1; turn <= 5; turn++) {
+        await agent.handleThreadEvent({ backend: "codex", threadId: "foundation" }, { id: `foundation:${turn}`, status: "completed" }, true);
+      }
+      await hold("Review running; waiting for its findings");
+    });
+    expect(store.list("codex", "dependencies")[0]!.evidence[0]!.hold).toMatchObject({ note: "Review running; waiting for its findings" });
+    expectSqliteWriteBudget({ scenario: "thread-dependency-hold", note: "Two distinct holds on one marked-done prerequisite, a repeated hold and five later turns of the held thread. A hold is an explicit agent or operator call, a handful per wait, so ~0 MB/day.", writes });
   });
 
   it("reads prerequisite activity only for a list that asks for it", async () => {

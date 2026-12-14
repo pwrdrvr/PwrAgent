@@ -15970,7 +15970,7 @@ class DesktopAppServerService {
     }
     if (Object.keys(request).some((key) => ![
       "action", "backend", "threadId", "conditions", "mode", "onFailure", "continuation", "deliver", "handoff",
-      "steps", "holdMerge", "dependencyId", "dependencyIds", "conditionIndex", "note", "pullRequest", "federationTarget", "repeat",
+      "steps", "holdMerge", "dependencyId", "dependencyIds", "conditionIndex", "note", "blockedOn", "pullRequest", "federationTarget", "repeat",
       "wakeOn", "coalesceWindowMs", "includeActivity", "includeHistory", "limit", "brief",
     ].includes(key))) throw new Error("Unknown dependency request field.");
     if (request.includeHistory !== undefined && typeof request.includeHistory !== "boolean") {
@@ -15994,6 +15994,7 @@ class DesktopAppServerService {
         ? owned.action === "list"
           ? { ...owned, includeHistory: owned.includeHistory ?? false }
           : owned.action === "create" || owned.action === "cancel" || owned.action === "dismiss" || owned.action === "mark_done"
+            || owned.action === "hold"
             ? { ...owned, brief: true }
             : owned
         : owned;
