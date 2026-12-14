@@ -59,6 +59,7 @@ for (const density of ["compact", "minimal"] as const) {
       .map(({ what, after, seam }) => ({ name, what, after, seam })));
     // Every case draws at least one divider, and the folded no-pin case puts
     // Unpinned first under the header.
+    expect(new Set(dividerSeams.map(({ name }) => name))).toEqual(new Set(Object.keys(SEAM_CASES)));
     expect(dividerSeams.some(({ name, what, after }) => name === "noPinsFolded" && what === "unpinned" && after === "header"))
       .toBe(true);
     expect(dividerSeams).toEqual(dividerSeams.map((entry) => ({
