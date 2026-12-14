@@ -3,7 +3,7 @@ import type { ThreadSandboxRecord, ThreadSandboxStorage } from "@pwragent/owner-
 export type { ThreadSandboxRecord, ThreadSandboxStatus } from "@pwragent/owner-core/mcp-connection-storage";
 
 /**
- * Sandboxes a thread created through PwrAgent's Sandboxer connection, so
+ * Sandboxes a thread created through PwrAgent's compute connection, so
  * PwrAgent can release exactly those once the thread's PRs merge or close.
  *
  * A row is written when the gateway observes a successful `create_sandbox`

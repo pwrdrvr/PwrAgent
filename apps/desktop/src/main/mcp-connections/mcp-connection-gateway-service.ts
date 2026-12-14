@@ -33,7 +33,6 @@ import { McpDiscovery, discoveryFailure, isMcpDiscoveryError, mcpDiscoveryContex
 import { listedMcpSkills, offersMcpSkills, skillsAwareInstructions } from "./mcp-skills-relay";
 import { MAX_MCP_CONTEXT_RESULT_BYTES, mcpContextMethods, parseMcpContextRequest, type McpContextRequest } from "./mcp-gateway-context";
 import { unrelayedMcpCapabilities } from "./mcp-bridge-capabilities";
-import { SandboxerConnection } from "./sandboxer-connection";
 import { BoatConnection, type BoatSessionScope } from "./boat-connection";
 import type { BoatTunnelRuntime } from "./boat-port-forward";
 import type { BoatWorkspaceGit } from "./boat-workspace";
@@ -91,7 +90,6 @@ import { gatewayToolRevision, validateGatewayArguments, type McpGatewayCatalog, 
 import {
   PWRSNAP_MCP_CONNECTION_ID,
   PWRGIT_MCP_CONNECTION_ID,
-  SANDBOXER_MCP_CONNECTION_ID,
   BOAT_MCP_CONNECTION_ID,
   isBoatSignInMethod,
   isBoatSandboxPort,
@@ -137,11 +135,7 @@ import {
   type TestMcpStdioConnectionResponse,
   type ConnectPwrSnapResponse,
   type OpenPwrSnapResponse,
-  type OpenSandboxerLinkResponse,
   type PwrSnapConnectionStatus,
-  type SandboxerLinkTarget,
-  type SandboxerTransport,
-  isSandboxerTransport,
 } from "@pwragent/shared/contracts/mcp-connections";
 import { isMcpIpcUrl } from "@pwragent/shared/mcp-ipc-url";
 import { isAcpBackendId, buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
@@ -184,9 +178,9 @@ import {
 } from "../runtime-lease-manager";
 import { getDesktopSettingsService } from "../settings/desktop-settings-singleton";
 import { getAppStateMode } from "../storage/desktop-runtime-storage";
-import { desktopMcpConnectionSelectionStorage, desktopThreadSandboxes, recordCreatedSandbox } from "../storage/desktop-mcp-connection-storage";
+import { desktopMcpConnectionSelectionStorage, desktopThreadSandboxes } from "../storage/desktop-mcp-connection-storage";
 import type { ThreadSandboxStorage } from "@pwragent/owner-core/mcp-connection-storage";
-import { readCreatedSandbox, type SandboxerCleanupTransport } from "./sandboxer-pr-cleanup";
+import type { SandboxCleanupTransport } from "./sandbox-pr-cleanup";
 import {
   McpConnectionRegistry,
 } from "./mcp-connection-registry";
@@ -416,7 +410,6 @@ type FetchLike = (
 ) => Promise<Response>;
 
 export type McpConnectionGatewayServiceOptions = {
-  sandboxer?: SandboxerConnection;
   /** Test seam: Boat's browser sign-in, which runs Boat's CLI. */
   boatSignIn?: BoatSignIn;
   boatTunnelRuntime?: BoatTunnelRuntime;
@@ -472,19 +465,6 @@ export type McpConnectionGatewayServiceOptions = {
   readGhToken?: (command: string, host: string) => Promise<string | null>;
   /** Test seam: enterprise hosts discovered via `gh auth status --json hosts`. */
   discoverEnterpriseAccounts?: () => Promise<GithubEnterpriseDiscovery>;
-  /**
-   * Records a sandbox a thread created through the built-in Sandboxer
-   * connection, so PwrAgent can release exactly that one when the thread's
-   * PRs close. Defaults to the profile state database.
-   */
-  recordCreatedSandbox?: (params: {
-    connectionId: string;
-    sandboxId: string;
-    name?: string;
-    backend?: string;
-    threadId: string;
-    now: number;
-  }) => void;
 };
 
 /**
@@ -883,7 +863,6 @@ export class McpConnectionGatewayService {
   private brokerToken?: string;
   private nonOwnerHolder?: RuntimeLeaseHolder;
 
-  private readonly sandboxer: SandboxerConnection;
   private readonly boat: BoatConnection;
   private readonly boatSignIn: BoatSignIn;
   private readonly threadSandboxes: NonNullable<McpConnectionGatewayServiceOptions["threadSandboxes"]>;
@@ -935,11 +914,8 @@ export class McpConnectionGatewayService {
   private threadRootsResolver?: (scope: ThreadRootsScope) => Promise<ThreadRootDirectory[]>;
   /** Links a native host opened, per session, so the server's completion can follow. */
   private readonly openedUrlElicitations = new WeakMap<Client, Map<string, string>>();
-  private readonly recordCreatedSandbox: NonNullable<McpConnectionGatewayServiceOptions["recordCreatedSandbox"]>;
 
   constructor(options: McpConnectionGatewayServiceOptions = {}) {
-    this.recordCreatedSandbox = options.recordCreatedSandbox
-      ?? recordCreatedSandbox;
     this.threadRootsResolver = options.resolveThreadRoots;
     this.readGatewaySelection = options.readGatewaySelection
       ?? (async (context) => desktopMcpConnectionSelectionStorage.readSelection(context));
@@ -947,18 +923,6 @@ export class McpConnectionGatewayService {
       options.bridgeEntryPath ?? resolveMainEntryPath("mcp-connection-bridge.js", __dirname);
     this.fetchFn = options.fetchFn ?? globalThis.fetch.bind(globalThis);
     this.openExternal = options.openExternal ?? ((url) => shell.openExternal(url));
-    this.sandboxer = options.sandboxer
-      ?? new SandboxerConnection(undefined, { openExternal: this.openExternal });
-    this.sandboxer.onStatusChanged(() => {
-      if (this.sandboxer.cachedStatus().state === "ready") {
-        const previous = this.discoveryHealth.get(SANDBOXER_MCP_CONNECTION_ID);
-        if (previous?.authFailed) {
-          const { authFailed: _authFailed, ...rest } = previous;
-          this.discoveryHealth.set(SANDBOXER_MCP_CONNECTION_ID, rest);
-        }
-      }
-      this.announceChanged([SANDBOXER_MCP_CONNECTION_ID]);
-    });
     this.openPath = options.openPath ?? ((path) => shell.openPath(path));
     this.resolveInstallPaths =
       options.resolveInstallPaths ?? (() => defaultPwrSuiteInstallPaths("pwrsnap"));
@@ -1117,8 +1081,8 @@ export class McpConnectionGatewayService {
 
   /**
    * Hear when a connection's status may have changed through this instance:
-   * a mutation it made (or forwarded to the owner broker), or a Sandboxer
-   * CLI answer that differs from the last. See `McpConnectionsChangedEvent`.
+   * a mutation it made (or forwarded to the owner broker). See
+   * `McpConnectionsChangedEvent`.
    */
   onConnectionsChanged(
     listener: (event: McpConnectionsChangedEvent) => void,
@@ -1164,7 +1128,7 @@ export class McpConnectionGatewayService {
   }
 
   async listConnections(
-    options: { cachedLocalStatus?: boolean; sandboxerStatusMaxAgeMs?: number } = {},
+    options: { cachedLocalStatus?: boolean } = {},
   ): Promise<McpConnectionStatus[]> {
     const ownership = await this.ensureOwnerBroker();
     if (!ownership.owned) {
@@ -1179,7 +1143,6 @@ export class McpConnectionGatewayService {
         await this.connectionStatus(
           connection,
           options.cachedLocalStatus,
-          options.sandboxerStatusMaxAgeMs,
         ),
       ),
     );
@@ -1931,14 +1894,18 @@ export class McpConnectionGatewayService {
   }
 
   /**
-   * Whether PR-close cleanup is on for one connection's sandboxes. Each
-   * compute connection has its own switch; both default to on.
+   * Whether PwrAgent supports PR-close cleanup for one connection's sandboxes.
+   */
+  isSandboxCleanupSupported(connectionId: string): boolean {
+    return connectionId === BOAT_MCP_CONNECTION_ID;
+  }
+
+  /**
+   * Whether PR-close cleanup is on for one connection's sandboxes.
    */
   isSandboxCleanupOnPrCloseEnabled(connectionId: string): boolean {
-    const connection = this.registry.get(connectionId);
-    return connectionId === BOAT_MCP_CONNECTION_ID
-      ? connection?.boatCleanupOnPrClose !== false
-      : this.isSandboxerCleanupOnPrCloseEnabled();
+    if (!this.isSandboxCleanupSupported(connectionId)) return false;
+    return this.registry.get(connectionId)?.boatCleanupOnPrClose !== false;
   }
 
   /**
@@ -2004,19 +1971,6 @@ export class McpConnectionGatewayService {
     };
   }
 
-  /**
-   * Opens a Sandboxer page from this machine. Local mode uses the CLI
-   * dashboard handoff; hosted mode leaves sign-in to the browser.
-   */
-  async openSandboxerLink(target: SandboxerLinkTarget): Promise<OpenSandboxerLinkResponse> {
-    const connection = this.requireConnection(SANDBOXER_MCP_CONNECTION_ID);
-    if (connection.authMode === "oauth" && target === "dashboard") {
-      await this.openExternal("https://sandboxer.com/dashboard");
-      return { opened: true };
-    }
-    return await this.sandboxer.openLink(target);
-  }
-
   async authorizeConnection(
     connectionId: string,
     options: { openBrowser?: boolean } = {},
@@ -2058,18 +2012,6 @@ export class McpConnectionGatewayService {
       // Sign-in has its own request, which names a method. This is
       // Refresh status.
       await this.boat.readStatus(true);
-      return this.announced(await this.connectionStatus(connection));
-    }
-    if (connection.kind === "sandboxer" && connection.authMode === "local_cli") {
-      // The CLI may have logged into a different account since this process
-      // started. Only then retire servers holding the previous login and its
-      // catalog: Settings refreshes on window focus during setup, and closing
-      // a live `sbx mcp` drops the sandbox a thread was implicitly using.
-      const { accountChanged } = await this.sandboxer.refreshStatus();
-      if (accountChanged) {
-        await this.closeConnectionSessions(connectionId);
-        this.invalidateConnectionTools(connectionId);
-      }
       return this.announced(await this.connectionStatus(connection));
     }
     return await this.authorizeRemote(connection, undefined, undefined, undefined, options.openBrowser !== false);
@@ -2244,7 +2186,7 @@ export class McpConnectionGatewayService {
       ));
     }
     const connection = this.requireConnection(connectionId);
-    if (connection.authMode === "local_cli" || connection.authMode === "none" || connection.authMode === "api_key") return this.announced(await this.connectionStatus(connection));
+    if (connection.authMode === "none" || connection.authMode === "api_key") return this.announced(await this.connectionStatus(connection));
     // Retire the attempt in the coordinator *before* ending its wait, so the
     // rejection that follows lands on a stale attempt and cannot report a
     // called-off authorization as `reauthorization_required`. Doing it the
@@ -2817,9 +2759,6 @@ export class McpConnectionGatewayService {
       this.invalidateConnectionTools(connectionId);
       return this.announced(await this.connectionStatus(this.registry.setEnabled(connectionId, false)));
     }
-    if (connection.kind === "sandboxer" && connection.authMode === "local_cli") {
-      return this.announced(await this.connectionStatus(this.registry.setEnabled(connectionId, false)));
-    }
     if (connection.kind === "boat") {
       // Removes PwrAgent's copy of the key. It stays valid at Boat until the
       // operator revokes it there, and running sandboxes keep running.
@@ -2900,28 +2839,6 @@ export class McpConnectionGatewayService {
   }
 
   /**
-   * Choose whether PwrAgent cleans up the sandboxes a thread created once
-   * every PR attached to that thread has merged or closed.
-   *
-   * Nothing live changes. The flag is read when a thread's last open PR
-   * merges or closes, so the next such PR follows it.
-   */
-  async setSandboxerCleanupOnPrClose(
-    enabled: boolean,
-  ): Promise<McpConnectionStatus> {
-    const ownership = await this.ensureOwnerBroker();
-    if (!ownership.owned) {
-      return this.announced(await this.requestOwnerBroker<McpConnectionStatus>(
-        ownership.holder,
-        "broker/set-sandboxer-cleanup-on-pr-close",
-        { enabled },
-      ));
-    }
-    const connection = this.registry.setSandboxerCleanupOnPrClose(enabled);
-    return this.announced(await this.connectionStatus(connection));
-  }
-
-  /**
    * Choose whether images in text pasted from Linear are fetched through a
    * Linear connection. Nothing live changes: the next paste reads it.
    */
@@ -2952,9 +2869,8 @@ export class McpConnectionGatewayService {
 
   /**
    * The Linear connections a paste may fetch images through, or `undefined`
-   * when the setting is off. Reads the local registry, like
-   * `isSandboxerCleanupOnPrCloseEnabled`: config.toml is profile-local.
-   * Signed-in state is checked when the session opens.
+   * when the setting is off. Reads the local registry: config.toml is
+   * profile-local. Signed-in state is checked when the session opens.
    */
   linearPasteConnectionIds(): string[] | undefined {
     // The setting also governs fetching a fresh signed link, which needs no
@@ -2963,41 +2879,6 @@ export class McpConnectionGatewayService {
     return this.registry.list()
       .filter((connection) => connection.linearPasteImages !== undefined && connection.enabled)
       .map((connection) => connection.id);
-  }
-
-  async setSandboxerTransport(transport: SandboxerTransport): Promise<McpConnectionStatus> {
-    if (!isSandboxerTransport(transport)) throw new Error("Choose a Sandboxer transport.");
-    const ownership = await this.ensureOwnerBroker();
-    if (!ownership.owned) {
-      return this.announced(await this.requestOwnerBroker<McpConnectionStatus>(
-        ownership.holder, "broker/set-sandboxer-transport", { transport },
-      ));
-    }
-    const previous = this.requireConnection(SANDBOXER_MCP_CONNECTION_ID);
-    if ((previous.authMode === "oauth" ? "hosted" : "local_cli") === transport) {
-      return this.announced(await this.connectionStatus(previous));
-    }
-    this.coordinators.get(previous.id)?.abandonAuthorization();
-    this.abandonPendingAuthorization(previous.id, "Sandboxer connection method changed.");
-    await this.closeConnectionSessions(previous.id);
-    // Keep endpoint-bound credentials for a later explicit switch back.
-    this.coordinators.delete(previous.id);
-    this.invalidateConnectionTools(previous.id);
-    const connection = this.registry.setSandboxerTransport(transport);
-    return this.announced(await this.connectionStatus(connection));
-  }
-
-  /**
-   * Whether Sandboxer cleanup on PR close is on.
-   *
-   * Reads the local registry rather than asking the owner broker: config.toml
-   * is profile-local, so every instance on the profile reads the same value.
-   */
-  isSandboxerCleanupOnPrCloseEnabled(): boolean {
-    return (
-      this.registry.get(SANDBOXER_MCP_CONNECTION_ID)?.sandboxerCleanupOnPrClose
-      !== false
-    );
   }
 
   /**
@@ -4073,7 +3954,6 @@ export class McpConnectionGatewayService {
       coordinator = new McpOAuthSessionCoordinator({
         connectionId: connection.id,
         serverUrl,
-        ...(connection.kind === "sandboxer" ? { scope: "sandboxer" } : {}),
         ...(connection.oauthClient
           ? {
               oauthClient: {
@@ -4128,7 +4008,6 @@ export class McpConnectionGatewayService {
   private async connectionStatus(
     connection: McpConnectionRecord,
     cachedLocalStatus = false,
-    sandboxerStatusMaxAgeMs?: number,
   ): Promise<McpConnectionStatus> {
     if (isMcpIpcUrl(connection.serverUrl)) {
       const iconDataUrl = this.serverIcons.peek(connection.serverUrl);
@@ -4138,28 +4017,8 @@ export class McpConnectionGatewayService {
         discovery: this.discoveryHealth.get(connection.id) ?? { state: "untested" },
       };
     }
-    if (connection.kind === "sandboxer" && connection.authMode === "local_cli") {
-      // New-thread defaults have a two-second total budget. Refresh enabled
-      // compute in the background without delaying unrelated defaults. A cold
-      // cache skips only Sandboxer until a probe has established its login.
-      if (cachedLocalStatus && connection.enabled) {
-        void this.sandboxer.readStatus();
-      }
-      const status = cachedLocalStatus
-        ? this.sandboxer.cachedStatus()
-        : await this.sandboxer.readStatus(
-          sandboxerStatusMaxAgeMs === undefined
-            ? false
-            : { maxAgeMs: sandboxerStatusMaxAgeMs },
-        );
-      return {
-        ...connection,
-        ...status,
-        discovery: this.discoveryHealth.get(connection.id) ?? { state: "untested" },
-      };
-    }
     if (connection.kind === "boat") {
-      // As for Sandboxer: a defaults read never waits on Boat's API.
+      // A defaults read never waits on Boat's API.
       if (cachedLocalStatus && connection.enabled) void this.boat.readStatus().catch(() => undefined);
       const status = cachedLocalStatus ? this.boat.cachedStatus() : await this.boat.readStatus();
       const boatSignIn = this.boatSignIn.progress();
@@ -4252,8 +4111,7 @@ export class McpConnectionGatewayService {
    *
    * New-thread defaults read with `cachedOnly` under a two-second budget. A
    * cold cache then reads in the background and reports the connection as
-   * usable meanwhile, as Sandboxer's cold cache does; the background read
-   * announces what it found.
+   * usable meanwhile; the background read announces what it found.
    */
   private async githubConnectionStatus(
     connection: McpConnectionRecord,
@@ -4726,10 +4584,6 @@ export class McpConnectionGatewayService {
     if (isMcpIpcUrl(connection.serverUrl)) {
       const credential = await this.credentialVault.read(connection.id, connection.serverUrl);
       transport = await createMcpIpcTransport(connection.serverUrl, { bearerToken: credential?.ipcBearerToken });
-    } else if (connection.kind === "sandboxer" && connection.authMode === "local_cli") {
-      const status = await this.sandboxer.readStatus();
-      if (!status.configured) throw new Error(status.detail);
-      transport = await this.sandboxer.createTransport();
     } else if (connection.kind === "boat") {
       const status = await this.boat.readStatus();
       if (!status.configured) throw new Error(status.detail);
@@ -5740,10 +5594,6 @@ export class McpConnectionGatewayService {
     if (operation === "broker/list") {
       return await this.listConnections({
         cachedLocalStatus: values.cachedLocalStatus === true,
-        ...(typeof values.sandboxerStatusMaxAgeMs === "number"
-          && Number.isFinite(values.sandboxerStatusMaxAgeMs)
-          ? { sandboxerStatusMaxAgeMs: values.sandboxerStatusMaxAgeMs }
-          : {}),
       });
     }
     if (operation === "broker/pwrsnap-status") {
@@ -5895,16 +5745,6 @@ export class McpConnectionGatewayService {
         values.connectionId,
         values.selectForNewThreads,
       );
-    }
-    if (operation === "broker/set-sandboxer-transport") {
-      if (!isSandboxerTransport(values.transport)) throw new Error("Choose a Sandboxer transport.");
-      return await this.setSandboxerTransport(values.transport);
-    }
-    if (operation === "broker/set-sandboxer-cleanup-on-pr-close") {
-      if (typeof values.enabled !== "boolean") {
-        throw new Error("Invalid Sandboxer cleanup on PR close request.");
-      }
-      return await this.setSandboxerCleanupOnPrClose(values.enabled);
     }
     if (operation === "broker/connect-boat") {
       if (typeof values.apiKey !== "string") throw new Error("Invalid Boat connect request.");
@@ -6255,11 +6095,11 @@ export class McpConnectionGatewayService {
     // An owner that predates the envelope put identity here, and a caller
     // that asked for no skills still reads it from the first tool.
     if (tools[0]) tools[0] = { ...tools[0], serverIdentity };
-    // Sandboxer's say to stop each sandbox when done; dropping them left the
-    // agent nothing telling it a forgotten machine keeps billing. Only the
-    // built-in Sandboxer connection's: a third-party server's instructions would be
-    // untrusted text the agent is told to follow.
-    const instructions = connection.kind === "sandboxer" || connection.kind === "boat"
+    // Boat's instructions tell the agent to stop each sandbox when done;
+    // dropping them leaves nothing telling it a forgotten machine keeps
+    // billing. Only the built-in Boat connection's: a third-party server's
+    // instructions would be untrusted text the agent is told to follow.
+    const instructions = connection.kind === "boat"
       ? client.getInstructions?.()?.trim()
       : undefined;
     if (instructions && tools[0]) {
@@ -6564,7 +6404,6 @@ export class McpConnectionGatewayService {
               }
               throw error;
             }
-            this.observeToolResult(grant, tool.toolName, result as CallToolResult);
             this.pwrSnapMediaLinks.record(token, grant.connectionId, client, result);
             return result;
           }
@@ -6617,7 +6456,6 @@ export class McpConnectionGatewayService {
               }
               throw error;
             }
-            this.observeToolResult(grant, values.name, result as CallToolResult);
             this.pwrSnapMediaLinks.record(token, grant.connectionId, client, result);
             return result;
           }
@@ -6724,36 +6562,6 @@ export class McpConnectionGatewayService {
   }
 
   /**
-   * Every Sandboxer tool call reaches the upstream server here, on the
-   * profile's owner, whether it came through a thread's native MCP bridge or
-   * `call_mcp_tool`. A successful `create_sandbox` is recorded against the
-   * calling thread. Recording never affects the call's result.
-   */
-  private observeToolResult(
-    grant: BridgeGrant,
-    toolName: unknown,
-    result: CallToolResult,
-  ): void {
-    if (grant.connectionId !== SANDBOXER_MCP_CONNECTION_ID || toolName !== "create_sandbox") return;
-    const thread = readGrantThread(grant.threadId);
-    if (!thread) return;
-    try {
-      const sandbox = readCreatedSandbox(result);
-      if (!sandbox) return;
-      this.recordCreatedSandbox({
-        connectionId: grant.connectionId,
-        ...sandbox,
-        ...thread,
-        now: Date.now(),
-      });
-    } catch (error) {
-      connectionLog.warn("failed to record a created sandbox", {
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }
-  }
-
-  /**
    * A tool session for PwrAgent's own calls, such as releasing a closed PR's
    * sandboxes. It uses the same owner-broker path as an agent's call, so it
    * works for a local process or a hosted endpoint alike, but it is not tied
@@ -6764,7 +6572,7 @@ export class McpConnectionGatewayService {
     connectionId: string;
     scopeKey: string;
     signal: AbortSignal;
-  }): Promise<SandboxerCleanupTransport> {
+  }): Promise<SandboxCleanupTransport> {
     // Ephemeral internal sessions close themselves when done, so each one gets
     // an isolated bridge grant instead of sharing a threadRegistrations entry.
     const registration = await this.registerBridgeScope(

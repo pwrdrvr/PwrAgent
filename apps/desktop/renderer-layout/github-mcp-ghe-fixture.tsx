@@ -154,11 +154,11 @@ function buildScenario(scenario: GithubMcpGheScenario): {
     return {
       connections: [
         makeConnection({
-          id: "builtin:sandboxer",
-          displayName: "Sandboxer",
-          serverUrl: "https://sandboxer.example/mcp",
-          kind: "sandboxer",
-          authMode: "oauth",
+          id: "builtin:boat",
+          displayName: "Boat",
+          serverUrl: "https://boat.dev/api/v1",
+          kind: "boat",
+          authMode: "api_key",
           configured: false,
           state: "disconnected",
           github: undefined,

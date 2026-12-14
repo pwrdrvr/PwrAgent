@@ -53,7 +53,7 @@ function BoatLink(props: {
   const open = props.desktopApi?.openBoatLink;
   return (
     <button
-      className="settings-sandboxer-link"
+      className="settings-connection-link"
       disabled={!open}
       type="button"
       onClick={() => {
@@ -216,7 +216,7 @@ export function BoatSetupDetail(props: {
   const rejected = props.connection.state === "reauthorization_required";
   const needsKey = !props.connection.configured || rejected;
   const links = (
-    <div className="settings-sandboxer-links">
+    <div className="settings-connection-links">
       <BoatLink desktopApi={props.desktopApi} label="What is Boat?" target="home" onNotice={props.onNotice} />
       <BoatLink desktopApi={props.desktopApi} label="Pricing" target="pricing" onNotice={props.onNotice} />
       <BoatLink desktopApi={props.desktopApi} label="API keys" target="api_keys" onNotice={props.onNotice} />
@@ -406,7 +406,7 @@ export function BoatSetupDetail(props: {
         <>
           <button
             aria-expanded={keyOpen}
-            className="settings-sandboxer-link"
+            className="settings-connection-link"
             type="button"
             onClick={() => setKeyOpen((open) => !open)}
           >
@@ -482,7 +482,7 @@ export function BoatPolicyControls(props: {
       {setCleanup ? (
         <div className="settings-mcp-row__policy-item">
           <SettingsSwitch
-            // Absent reads as on, as it does for Sandboxer.
+            // Absent reads as on.
             checked={props.connection.boatCleanupOnPrClose !== false}
             disabled={disabled}
             label="Clean up Boat sandboxes when PRs close"

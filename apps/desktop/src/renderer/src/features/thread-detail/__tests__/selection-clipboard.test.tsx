@@ -12,13 +12,13 @@ const CELL = "border:1px solid #d0d7de;padding:6px 12px;vertical-align:top";
 const HEADER = "background-color:#f6f8fa;color:#1f2328;font-weight:600";
 
 const FEATURE_REQUEST = [
-  "**Sandboxer feature request**",
+  "**Sandbox feature request**",
   "",
-  "We want agents to drive Sandboxer only through MCP: no `sbx` install, no CLI calls.",
+  "We want agents to drive sandboxes only through MCP: no local CLI install, no shell calls.",
   "",
-  "1. **Hosted MCP endpoint.** Streamable HTTP at `https://mcp.sandboxer.com/`:",
+  "1. **Hosted MCP endpoint.** Streamable HTTP at `https://mcp.example.com/`:",
   "   - OAuth sign-in on first use.",
-  "   - Keep `sbx mcp` for people who want it local.",
+  "   - Keep local MCP for people who want it local.",
   "2. **Full lifecycle tools in the MCP, so nothing needs the CLI:**",
   "   - `delete_sandbox` (most important for us);",
   "   - `extend_sandbox` (change the TTL);",
@@ -79,7 +79,7 @@ function copy(container: HTMLElement) {
 describe("copying a transcript selection", () => {
   it("copies a whole rendered message back to its Markdown", () => {
     const { container } = render(<ThreadMarkdown text={FEATURE_REQUEST} />);
-    select(container, "Sandboxer feature request", "Items 1 and 2 matter most.");
+    select(container, "Sandbox feature request", "Items 1 and 2 matter most.");
 
     const { html, notPrevented, text } = copy(container);
 
@@ -166,13 +166,13 @@ describe("copying a transcript selection", () => {
     select(container, "We want agents", "Hosted MCP endpoint.", { endOffset: 0 });
 
     expect(copy(container).text).toBe(
-      "We want agents to drive Sandboxer only through MCP: no `sbx` install, no CLI calls.",
+      "We want agents to drive sandboxes only through MCP: no local CLI install, no shell calls.",
     );
   });
 
   it("leaves a selection inside one text node to the browser", () => {
     const { container } = render(<ThreadMarkdown text={FEATURE_REQUEST} />);
-    select(container, "drive Sandboxer", "only through");
+    select(container, "drive sandboxes", "only through");
 
     const { notPrevented, text } = copy(container);
 

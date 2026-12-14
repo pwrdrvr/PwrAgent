@@ -114,7 +114,6 @@ import {
   PWRSNAP_MCP_CONNECTION_ID,
   BOAT_MCP_CONNECTION_ID,
   PWRGIT_MCP_CONNECTION_ID,
-  SANDBOXER_MCP_CONNECTION_ID,
 } from "@pwragent/shared/contracts/mcp-connections";
 import {
   readCodexEnvironmentActionRuns,
@@ -263,10 +262,6 @@ import {
   pwrGitConnectionIds,
 } from "./PwrGitConnectionPrompt";
 import { BoatConnectionPrompt, boatConnectionIds } from "./BoatConnectionPrompt";
-import {
-  SandboxerConnectionPrompt,
-  sandboxerConnectionIds,
-} from "./SandboxerConnectionPrompt";
 import type { PendingQuestionnaireState } from "./questionnaire";
 import type { PendingMcpInteractionState } from "./mcp-elicitation";
 import { usePendingRequestControls } from "./usePendingRequestControls";
@@ -4576,28 +4571,6 @@ function LaunchpadConnectionTiles({ view, launchpad, onOpenSettings: openSetting
           );
         }}
         onOpenSettings={openSettings ? () => openSettings(BOAT_MCP_CONNECTION_ID) : undefined}
-      />
-      <SandboxerConnectionPrompt
-        backend={launchpad.backend}
-        desktopApi={view.desktopApi}
-        enabled={
-          launchpad.mcpConnectionIds?.includes(
-            SANDBOXER_MCP_CONNECTION_ID,
-          ) === true
-        }
-        remote={view.activeFederationTarget !== undefined}
-        onEnabledChange={async (enabled) => {
-          await view.onUpdateLaunchpad?.(
-            launchpad.directoryKey,
-            {
-              mcpConnectionIds: sandboxerConnectionIds(
-                launchpad.mcpConnectionIds,
-                enabled,
-              ),
-            },
-          );
-        }}
-        onOpenSettings={openSettings ? () => openSettings(SANDBOXER_MCP_CONNECTION_ID) : undefined}
       />
     </>
   );

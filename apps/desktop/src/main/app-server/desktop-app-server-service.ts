@@ -645,11 +645,11 @@ import { undoLocalThreadPlacement } from "./thread-placement-undo";
 import { markLocalThreadSeen, markLocalThreadsSeen } from "../app-server/mark-local-thread-seen";
 import { createThreadReviewStorage, createThreadTodoStorage, getAppScheduledThreadActionStore, getAppStateMode } from "../storage/desktop-runtime-storage";
 import {
-  SandboxerPrCleanupService,
+  SandboxPrCleanupService,
   formatSandboxCleanupLines,
   summarizeSandboxCleanup,
   type SandboxCleanupReport,
-} from "../mcp-connections/sandboxer-pr-cleanup";
+} from "../mcp-connections/sandbox-pr-cleanup";
 import { getMcpConnectionGatewayService } from "../mcp-connections/mcp-connection-gateway-service";
 import {
   listModelSettingsRecents,
@@ -1798,7 +1798,7 @@ class DesktopAppServerService {
   private ciApprovalPoller: ThreadDependencyCiRunPoller | undefined;
   /** The latest check of each run an approval card waits on. Memory only. */
   private readonly ciApprovalRuns = new Map<string, ThreadDependencyCiRunObservation>();
-  private sandboxerPrCleanup: SandboxerPrCleanupService | undefined;
+  private sandboxPrCleanup: SandboxPrCleanupService | undefined;
   private ownerNavigationActive = false;
   /** Archived threads whose peers' waits are marked done in the next batch. */
   private readonly pendingArchivedPeerThreads = new Set<string>();
@@ -11717,7 +11717,7 @@ class DesktopAppServerService {
         });
       });
     void this.retryPendingSandboxCleanups().catch((error) => {
-      appServerLog.warn("sandboxer cleanup startup retry failed", {
+      appServerLog.warn("sandbox cleanup startup retry failed", {
         error: error instanceof Error ? error.message : String(error),
       });
     });
@@ -12241,7 +12241,7 @@ class DesktopAppServerService {
       const identity = parseThreadIdentityKey(threadKey);
       if (!identity) continue;
       void this.cleanupThreadSandboxesIfDone(identity.backend, identity.threadId)
-        .catch((error) => appServerLog.warn("sandboxer cleanup failed", {
+        .catch((error) => appServerLog.warn("sandbox cleanup failed", {
           threadKey,
           error: error instanceof Error ? error.message : String(error),
         }));
@@ -12249,7 +12249,7 @@ class DesktopAppServerService {
   }
 
   /**
-   * Release the Sandboxer sandboxes this thread created, but only once every
+   * Release the compute sandboxes this thread created, but only once every
    * PR attached to it has merged or closed. A thread with several PRs may
    * still be testing the open ones, and a thread with no attached PR has
    * nothing to say its work is done, so neither is touched. Detached PRs do
@@ -12260,7 +12260,7 @@ class DesktopAppServerService {
     threadId: string,
     watchPrKey?: string,
   ): Promise<SandboxCleanupReport | undefined> {
-    const service = this.getSandboxerPrCleanup();
+    const service = this.getSandboxPrCleanup();
     if (!service) return undefined;
     const threadKey = buildThreadIdentityKey(backend, threadId);
     const attachment = this.attachedPrsByThreadKey.get(threadKey);
@@ -12295,7 +12295,7 @@ class DesktopAppServerService {
 
   /** Startup: threads whose PRs all closed while a cleanup was pending. */
   private async retryPendingSandboxCleanups(): Promise<void> {
-    const service = this.getSandboxerPrCleanup();
+    const service = this.getSandboxPrCleanup();
     if (!service) return;
     const pendingThreadIds = new Set(service.threadIdsWithPending());
     if (pendingThreadIds.size === 0) return;
@@ -12307,11 +12307,11 @@ class DesktopAppServerService {
     }
   }
 
-  private getSandboxerPrCleanup(): SandboxerPrCleanupService | undefined {
+  private getSandboxPrCleanup(): SandboxPrCleanupService | undefined {
     if (!getAppStateMode()) return undefined;
-    if (!this.sandboxerPrCleanup) {
+    if (!this.sandboxPrCleanup) {
       const store = createThreadSandboxStorage();
-      this.sandboxerPrCleanup = new SandboxerPrCleanupService({
+      this.sandboxPrCleanup = new SandboxPrCleanupService({
         store,
         openTransport: async (params) =>
           await getMcpConnectionGatewayService().openPwrAgentToolSession({
@@ -12323,12 +12323,14 @@ class DesktopAppServerService {
             ]),
             signal: params.signal,
           }),
+        isSupportedConnection: (connectionId) =>
+          getMcpConnectionGatewayService().isSandboxCleanupSupported(connectionId),
         isEnabled: (connectionId) =>
           getMcpConnectionGatewayService().isSandboxCleanupOnPrCloseEnabled(connectionId),
         onReport: (report) => this.recordSandboxCleanup(report),
       });
     }
-    return this.sandboxerPrCleanup;
+    return this.sandboxPrCleanup;
   }
 
   private recordSandboxCleanup(report: SandboxCleanupReport): void {
@@ -12343,7 +12345,7 @@ class DesktopAppServerService {
     const skipped = report.entries.every((entry) => entry.action === "skipped");
     this.prActivity.record({
       category: "cleanup",
-      source: "Sandboxer cleanup",
+      source: "Sandbox cleanup",
       threadKeys: [threadKey],
       prKeys,
       tone: failed ? "error" : skipped ? "warning" : "ok",
@@ -12351,7 +12353,7 @@ class DesktopAppServerService {
         `${entry.sandboxId}: ${entry.action}${entry.detail ? ` (${entry.detail})` : ""}`
       ).join("; "),
     });
-    appServerLog.info("sandboxer cleanup", {
+    appServerLog.info("sandbox cleanup", {
       threadKey,
       summary: summarizeSandboxCleanup(report),
       sandboxes: report.entries.map((entry) => ({
@@ -14870,7 +14872,7 @@ class DesktopAppServerService {
     this.refineryWriteChains.clear();
     this.inFlightLocalFactoryProjects = undefined;
     this.prStatusWatchCoordinator = undefined;
-    this.sandboxerPrCleanup = undefined;
+    this.sandboxPrCleanup = undefined;
     this.attachedPrsByThreadKey.clear();
     this.settledNavigationThreadKeys.clear();
     this.parkedPrWorkspaceKeys.clear();

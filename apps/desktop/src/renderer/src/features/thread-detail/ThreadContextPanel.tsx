@@ -122,7 +122,7 @@ type ContextTab = {
 };
 
 const CONTEXT_TABS: ContextTab[] = [
-  { id: "connections", label: "Connections", hint: "PwrGit, PwrSnap, and Sandboxer", Icon: PlugIcon },
+  { id: "connections", label: "Connections", hint: "PwrGit, PwrSnap, and Boat", Icon: PlugIcon },
   { id: "details", label: "Details", hint: "where it runs, its changes, PRs, and jobs", Icon: InfoIcon },
   { id: "todos", label: "To-dos", hint: "cards raised for this thread", Icon: TodoIcon },
   { id: "research", label: "Research", hint: "this thread's research runs", Icon: ResearchIcon },

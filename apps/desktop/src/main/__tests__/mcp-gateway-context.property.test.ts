@@ -8,7 +8,6 @@ import { expect, it } from "vitest";
 import { McpConnectionGatewayService } from "../mcp-connections/mcp-connection-gateway-service";
 import { McpConnectionRegistry } from "../mcp-connections/mcp-connection-registry";
 import { McpGatewayToolService } from "../mcp-connections/mcp-gateway-tool-service";
-import { sandboxerStub } from "./helpers/sandboxer-stub";
 
 const uri = "skill://orchard/triage/SKILL.md";
 const gatewayBackends = ["acp:antigravity", "acp:gemini", "acp:kimi"] as const;
@@ -40,7 +39,7 @@ async function fixture(
   Object.assign(registry, { list: () => [connection] });
   let selected = true;
   const broker = new McpConnectionGatewayService({
-    registry, leaseManager: null, gatewayEnabled: () => true, sandboxer: sandboxerStub(),
+    registry, leaseManager: null, gatewayEnabled: () => true,
     settings: {} as never,
     readGatewaySelection: async () => selected ? [connection.id] : [],
   });

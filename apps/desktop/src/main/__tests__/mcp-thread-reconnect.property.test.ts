@@ -7,7 +7,6 @@ import { McpConnectionRegistry } from "../mcp-connections/mcp-connection-registr
 import { ConnectionRpcClient } from "../mcp-connections/mcp-connection-rpc-client";
 import { McpStdioSecretVault } from "../mcp-connections/mcp-stdio-secret-vault";
 import type { McpGatewayTool } from "../mcp-connections/mcp-gateway-catalog";
-import { sandboxerStub } from "./helpers/sandboxer-stub";
 import { createDesktopBackendRegistry, registryModules } from "../app-server/backend-registry-wiring";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { StateDb } from "../state/state-db";
@@ -54,7 +53,7 @@ async function scenario(actions: Array<"settings" | "discover" | "call" | "inspe
   const openExternal = vi.fn(async () => undefined);
   const service = new McpConnectionGatewayService({
     registry: new McpConnectionRegistry({ configPath: path.join(root, "config.toml") }),
-    sandboxer: sandboxerStub(), leaseManager: null, openExternal,
+    leaseManager: null, openExternal,
     settings: {
       clearMcpConnectionCredentials: async () => undefined,
       clearPwrSnapMcpCredential: async () => undefined,

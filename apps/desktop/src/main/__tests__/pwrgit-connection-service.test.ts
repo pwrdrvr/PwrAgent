@@ -1,4 +1,3 @@
-import { sandboxerStub } from "./helpers/sandboxer-stub";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -45,7 +44,6 @@ function create(options: {
   directories.push(directory);
   const installs = options.installs ?? (() => [pwrGitInstallDefault]);
   const gateway = new McpConnectionGatewayService({
-    sandboxer: sandboxerStub(),
     settings: options.settings ?? settings(),
     fetchFn: options.fetchFn ?? (async () => { throw new Error("PwrGit has no network endpoint."); }),
     openExternal: options.openExternal,

@@ -1,11 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import {
-  SandboxerPrCleanupService,
+  SandboxPrCleanupService,
   formatSandboxCleanupLines,
-  readCreatedSandbox,
-  type SandboxerCleanupTransport,
-} from "../mcp-connections/sandboxer-pr-cleanup";
+  type SandboxCleanupTransport,
+} from "../mcp-connections/sandbox-pr-cleanup";
 import { ThreadSandboxStore } from "../state/thread-sandbox-store";
 import { StateDb } from "../state/state-db";
 import {
@@ -15,7 +14,7 @@ import {
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 
-const CONNECTION = "builtin:sandboxer";
+const CONNECTION = "builtin:boat";
 let stateDb: StateDb;
 let store: ThreadSandboxStore;
 let tempDir: string;
@@ -24,7 +23,7 @@ let now: number;
 beforeEach(() => {
   now = 1_000;
   vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
-  const temp = createTempStateDb("pwragent-sandboxer-cleanup-");
+  const temp = createTempStateDb("pwragent-sandbox-cleanup-");
   tempDir = temp.tempDir;
   stateDb = StateDb.open(temp.dbPath);
   store = new ThreadSandboxStore(stateDb.raw);
@@ -60,7 +59,7 @@ function transport(
 ) {
   const callTool = vi.fn(call);
   const close = vi.fn();
-  const value: SandboxerCleanupTransport = {
+  const value: SandboxCleanupTransport = {
     listToolNames: vi.fn(async () => tools),
     callTool,
     close,
@@ -69,16 +68,18 @@ function transport(
 }
 
 function service(
-  open: () => Promise<SandboxerCleanupTransport>,
+  open: () => Promise<SandboxCleanupTransport>,
   enabled = true,
+  isSupportedConnection: (connectionId: string) => boolean = (id) => id === CONNECTION,
 ) {
   const openTransport = vi.fn(open);
   const onReport = vi.fn();
   return {
-    cleanup: new SandboxerPrCleanupService({
+    cleanup: new SandboxPrCleanupService({
       store,
       openTransport,
-      isEnabled: () => enabled,
+      isSupportedConnection,
+      isEnabled: (connectionId) => isSupportedConnection(connectionId) && enabled,
       onReport,
       now: () => now,
     }),
@@ -87,7 +88,7 @@ function service(
   };
 }
 
-const SANDBOXER_TOOLS = [
+const SANDBOX_TOOLS = [
   "create_sandbox", "list_sandboxes", "exec", "read_file", "write_file",
   "host_port", "stop_sandbox", "resume_sandbox",
 ];
@@ -123,37 +124,12 @@ describe("ThreadSandboxStore", () => {
   });
 });
 
-describe("readCreatedSandbox", () => {
-  it("reads Sandboxer's JSON text result", () => {
-    expect(readCreatedSandbox(ok(JSON.stringify({
-      id: "sb_jd777nc2gk",
-      name: "pwragent-feat-pr-merge-close-wake",
-      state: "ready",
-    })))).toEqual({
-      sandboxId: "sb_jd777nc2gk",
-      name: "pwragent-feat-pr-merge-close-wake",
-    });
-  });
-
-  it("reads structured content and ignores errors and other shapes", () => {
-    expect(readCreatedSandbox({
-      content: [],
-      structuredContent: { sandboxId: "sb_abc" },
-    })).toEqual({ sandboxId: "sb_abc" });
-    expect(readCreatedSandbox(failure(JSON.stringify({ id: "sb_abc" }))))
-      .toBeUndefined();
-    expect(readCreatedSandbox(ok(JSON.stringify({ id: "../etc" }))))
-      .toBeUndefined();
-    expect(readCreatedSandbox(ok("created"))).toBeUndefined();
-  });
-});
-
-describe("SandboxerPrCleanupService", () => {
+describe("SandboxPrCleanupService", () => {
   it("deletes each of the thread's sandboxes when the connection lists delete_sandbox", async () => {
     created("sb_one", "thread-1", "pwragent-feat-x");
     created("sb_two");
     created("sb_other", "thread-2");
-    const connection = transport([...SANDBOXER_TOOLS, "delete_sandbox"]);
+    const connection = transport([...SANDBOX_TOOLS, "delete_sandbox"]);
     const { cleanup, openTransport } = service(async () => connection.value);
 
     const report = await cleanup.cleanupThread({ backend: "codex", threadId: "thread-1" });
@@ -179,24 +155,24 @@ describe("SandboxerPrCleanupService", () => {
 
   it("stops instead when there is no delete tool, then deletes once one appears", async () => {
     created("sb_one");
-    const today = transport(SANDBOXER_TOOLS);
+    const today = transport(SANDBOX_TOOLS);
     const first = service(async () => today.value);
 
     const stopped = await first.cleanup.cleanupThread({ backend: "codex", threadId: "thread-1" });
     expect(stopped.entries).toMatchObject([{ sandboxId: "sb_one", action: "stopped" }]);
     expect(today.callTool.mock.calls).toEqual([["stop_sandbox", { sandboxId: "sb_one" }]]);
     expect(formatSandboxCleanupLines(stopped).join("\n"))
-      .toContain("Deletion is pending: Sandboxer's MCP has no delete_sandbox tool");
+      .toContain("Deletion is pending: Boat's MCP has no delete_sandbox tool");
 
     // Still no delete tool: nothing to call, still reported as pending.
-    const again = transport(SANDBOXER_TOOLS);
+    const again = transport(SANDBOX_TOOLS);
     const second = service(async () => again.value);
     expect((await second.cleanup.cleanupThread({ backend: "codex", threadId: "thread-1" })).entries)
       .toMatchObject([{ action: "pending-delete" }]);
     expect(again.callTool).not.toHaveBeenCalled();
 
-    // Sandboxer ships delete_sandbox: the stopped sandbox is deleted.
-    const later = transport([...SANDBOXER_TOOLS, "delete_sandbox"]);
+    // Service ships delete_sandbox: the stopped sandbox is deleted.
+    const later = transport([...SANDBOX_TOOLS, "delete_sandbox"]);
     const third = service(async () => later.value);
     expect((await third.cleanup.cleanupThread({ backend: "codex", threadId: "thread-1" })).entries)
       .toMatchObject([{ action: "deleted" }]);
@@ -206,7 +182,7 @@ describe("SandboxerPrCleanupService", () => {
   it("treats not found as already deleted", async () => {
     created("sb_gone");
     const connection = transport(
-      [...SANDBOXER_TOOLS, "delete_sandbox"],
+      [...SANDBOX_TOOLS, "delete_sandbox"],
       async () => failure("sandbox sb_gone not found"),
     );
     const { cleanup } = service(async () => connection.value);
@@ -219,7 +195,7 @@ describe("SandboxerPrCleanupService", () => {
   it("leaves a sandbox in place and reports it when a call fails", async () => {
     created("sb_one");
     created("sb_two");
-    const connection = transport(SANDBOXER_TOOLS, async (_name, args) => {
+    const connection = transport(SANDBOX_TOOLS, async (_name, args) => {
       if (args.sandboxId === "sb_one") return failure("not signed in");
       throw new Error("network unreachable");
     });
@@ -235,30 +211,89 @@ describe("SandboxerPrCleanupService", () => {
       .toMatchObject([{ status: "active" }, { status: "active" }]);
   });
 
-  it("leaves everything in place when Sandboxer is unavailable", async () => {
+  it("leaves everything in place when Boat is unavailable", async () => {
     created("sb_one");
     const { cleanup } = service(async () => {
-      throw new Error("Sandboxer CLI is not installed");
+      throw new Error("Boat is not connected");
     });
     expect((await cleanup.cleanupThread({ backend: "codex", threadId: "thread-1" })).entries)
       .toMatchObject([{
         action: "failed",
-        detail: expect.stringContaining("Sandboxer CLI is not installed"),
+        detail: expect.stringContaining("Boat is not connected"),
       }]);
     expect(store.threadIdsWithPending()).toEqual(["thread-1"]);
   });
 
   it("touches nothing when the operator turned cleanup off", async () => {
     created("sb_one");
-    const { cleanup, openTransport } = service(async () => transport(SANDBOXER_TOOLS).value, false);
+    const { cleanup, openTransport } = service(async () => transport(SANDBOX_TOOLS).value, false);
     expect((await cleanup.cleanupThread({ backend: "codex", threadId: "thread-1" })).entries)
       .toMatchObject([{ action: "skipped" }]);
     expect(openTransport).not.toHaveBeenCalled();
     expect(store.threadIdsWithPending()).toEqual(["thread-1"]);
   });
 
+  it("silently ignores legacy unsupported connection rows without reporting skipped warnings", async () => {
+    store.recordCreated({
+      connectionId: "builtin:sandboxer",
+      sandboxId: "sb_legacy_active",
+      threadId: "thread-legacy",
+      now,
+    });
+    store.recordCreated({
+      connectionId: "builtin:sandboxer",
+      sandboxId: "sb_legacy_stopped",
+      threadId: "thread-legacy",
+      now,
+    });
+    store.markOutcome({
+      connectionId: "builtin:sandboxer",
+      sandboxId: "sb_legacy_stopped",
+      status: "stopped",
+      now,
+    });
+    const { cleanup, openTransport, onReport } = service(async () => transport(SANDBOX_TOOLS).value);
+
+    expect(cleanup.threadIdsWithPending()).toEqual([]);
+    const report = await cleanup.cleanupThread({ backend: "codex", threadId: "thread-legacy" });
+    expect(report.entries).toEqual([]);
+    expect(formatSandboxCleanupLines(report)).toEqual([]);
+    expect(openTransport).not.toHaveBeenCalled();
+    expect(onReport).not.toHaveBeenCalled();
+  });
+
+  it("ignores legacy unsupported rows while still cleaning up or skipping active Boat rows", async () => {
+    store.recordCreated({
+      connectionId: "builtin:sandboxer",
+      sandboxId: "sb_legacy",
+      threadId: "thread-1",
+      now,
+    });
+    created("sb_boat", "thread-1", "boat-sandbox");
+
+    const disabled = service(async () => transport([...SANDBOX_TOOLS, "delete_sandbox"]).value, false);
+    expect(disabled.cleanup.threadIdsWithPending()).toEqual(["thread-1"]);
+    const skippedReport = await disabled.cleanup.cleanupThread({ backend: "codex", threadId: "thread-1" });
+    expect(skippedReport.entries).toEqual([
+      expect.objectContaining({ sandboxId: "sb_boat", name: "boat-sandbox", action: "skipped" }),
+    ]);
+    expect(disabled.openTransport).not.toHaveBeenCalled();
+
+    const connection = transport([...SANDBOX_TOOLS, "delete_sandbox"]);
+    const enabled = service(async () => connection.value, true);
+    const cleanedReport = await enabled.cleanup.cleanupThread({ backend: "codex", threadId: "thread-1" });
+    expect(cleanedReport.entries).toEqual([
+      { sandboxId: "sb_boat", name: "boat-sandbox", action: "deleted" },
+    ]);
+    expect(connection.callTool.mock.calls).toEqual([["delete_sandbox", { sandboxId: "sb_boat" }]]);
+    expect(enabled.cleanup.threadIdsWithPending()).toEqual([]);
+    expect(store.all().map((row) => [row.connectionId, row.sandboxId])).toEqual([
+      ["builtin:sandboxer", "sb_legacy"],
+    ]);
+  });
+
   it("does nothing, and opens no session, for a thread that created no sandbox", async () => {
-    const { cleanup, openTransport, onReport } = service(async () => transport(SANDBOXER_TOOLS).value);
+    const { cleanup, openTransport, onReport } = service(async () => transport(SANDBOX_TOOLS).value);
     expect((await cleanup.cleanupThread({ backend: "codex", threadId: "thread-1" })).entries)
       .toEqual([]);
     expect(openTransport).not.toHaveBeenCalled();
@@ -269,7 +304,7 @@ describe("SandboxerPrCleanupService", () => {
     created("sb_for_pr");
     now = 5_000;
     created("sb_later_work");
-    const connection = transport(SANDBOXER_TOOLS);
+    const connection = transport(SANDBOX_TOOLS);
     const { cleanup } = service(async () => connection.value);
 
     const report = await cleanup.cleanupThread({
@@ -288,7 +323,7 @@ describe("SandboxerPrCleanupService", () => {
 
   it("returns the earlier report when a retried wake finds nothing left", async () => {
     created("sb_one");
-    const connection = transport([...SANDBOXER_TOOLS, "delete_sandbox"]);
+    const connection = transport([...SANDBOX_TOOLS, "delete_sandbox"]);
     const { cleanup, openTransport } = service(async () => connection.value);
 
     const first = await cleanup.cleanupThread({ backend: "codex", threadId: "thread-1" });
@@ -301,7 +336,7 @@ describe("SandboxerPrCleanupService", () => {
 
   it("opens no session for stopped sandboxes while the connection has no delete tool", async () => {
     created("sb_one");
-    const connection = transport(SANDBOXER_TOOLS);
+    const connection = transport(SANDBOX_TOOLS);
     const { cleanup, openTransport, onReport } = service(async () => connection.value);
 
     await cleanup.cleanupThread({ backend: "codex", threadId: "thread-1" });
@@ -321,7 +356,7 @@ describe("SandboxerPrCleanupService", () => {
   it("waits before retrying a thread whose cleanup failed", async () => {
     created("sb_one");
     const { cleanup, openTransport } = service(async () => {
-      throw new Error("Sandboxer is not signed in");
+      throw new Error("Boat is not signed in");
     });
     const failed = await cleanup.cleanupThread({ backend: "codex", threadId: "thread-1" });
     expect(failed.entries).toMatchObject([{ action: "failed" }]);
@@ -336,7 +371,7 @@ describe("SandboxerPrCleanupService", () => {
 
   it("shares one run between concurrent callers", async () => {
     created("sb_one");
-    const connection = transport(SANDBOXER_TOOLS);
+    const connection = transport(SANDBOX_TOOLS);
     const { cleanup, openTransport } = service(async () => connection.value);
     const [a, b] = await Promise.all([
       cleanup.cleanupThread({ backend: "codex", threadId: "thread-1" }),
@@ -349,7 +384,7 @@ describe("SandboxerPrCleanupService", () => {
   it("records one commit per released sandbox", async () => {
     created("sb_one");
     created("sb_two");
-    const connection = transport(SANDBOXER_TOOLS);
+    const connection = transport(SANDBOX_TOOLS);
     const { cleanup } = service(async () => connection.value);
     const { writes } = await measureSqliteWrites(async () => {
       await cleanup.cleanupThread({ backend: "codex", threadId: "thread-1" });

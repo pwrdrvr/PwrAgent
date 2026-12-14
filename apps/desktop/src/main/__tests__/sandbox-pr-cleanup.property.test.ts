@@ -4,7 +4,7 @@ import type { ThreadSandboxRecord } from "@pwragent/owner-core/mcp-connection-st
 import type { StateDb } from "../state/state-db";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { createThreadSandboxStorage } from "../storage/desktop-runtime-storage";
-import { SandboxerPrCleanupService } from "../mcp-connections/sandboxer-pr-cleanup";
+import { SandboxPrCleanupService } from "../mcp-connections/sandbox-pr-cleanup";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
 
 const active = vi.hoisted(() => ({ db: undefined as StateDb | undefined }));
@@ -14,7 +14,7 @@ afterEach(() => { active.db = undefined; vi.unstubAllEnvs(); });
 it("releases only the first creator's eligible resources and shares concurrent cleanup without extra writes", async () => {
   vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
   const creation = fc.record({
-    connection: fc.integer({ min: 0, max: 1 }), sandbox: fc.integer({ min: 0, max: 4 }),
+    connection: fc.integer({ min: 0, max: 2 }), sandbox: fc.integer({ min: 0, max: 4 }),
     thread: fc.integer({ min: 0, max: 1 }), backend: fc.constantFrom("codex", "claude", undefined),
     stopped: fc.boolean(),
   });
@@ -31,8 +31,11 @@ it("releases only the first creator's eligible resources and shares concurrent c
       const closed: string[] = [];
       try {
         for (const [index, creation] of creations.entries()) {
+          const connectionId = creation.connection === 2
+            ? "builtin:sandboxer"
+            : `connection-${creation.connection}`;
           const record: ThreadSandboxRecord = {
-            connectionId: `connection-${creation.connection}`, sandboxId: `sb_${creation.sandbox}`,
+            connectionId, sandboxId: `sb_${creation.sandbox}`,
             threadId: `thread-${creation.thread}`, backend: creation.backend,
             status: creation.stopped ? "stopped" : "active", name: `Fixture ${index}`,
             createdAt: index, updatedAt: index,
@@ -45,9 +48,18 @@ it("releases only the first creator's eligible resources and shares concurrent c
             if (creation.stopped) store.markOutcome({ ...record, status: "stopped", now: index });
           }
         }
+        const isSupported = (connectionId: string) => connectionId !== "builtin:sandboxer";
         const eligible = [...model.entries()].filter(([, row]) =>
-          row.threadId === "thread-0" && (!row.backend || row.backend === backend) && row.createdAt <= cutoff
+          isSupported(row.connectionId)
+          && row.threadId === "thread-0"
+          && (!row.backend || row.backend === backend)
+          && row.createdAt <= cutoff
         );
+        const expectedPendingThreads = [...new Set(
+          [...model.values()]
+            .filter((row) => isSupported(row.connectionId))
+            .map((row) => row.threadId),
+        )].sort();
         const expectedCalls: string[] = [];
         let commits = 0;
         if (enabled && capability !== "none") {
@@ -61,9 +73,12 @@ it("releases only the first creator's eligible resources and shares concurrent c
             else model.set(key, { ...row, status: "stopped", updatedAt: 100 });
           }
         }
-        const service = new SandboxerPrCleanupService({
+        const onReport = vi.fn();
+        const service = new SandboxPrCleanupService({
           store,
-          isEnabled: () => enabled,
+          isSupportedConnection: isSupported,
+          isEnabled: (connectionId) => isSupported(connectionId) && enabled,
+          onReport,
           now: () => 100,
           openTransport: async ({ connectionId }) => ({
             listToolNames: async () => capability === "none" ? [] : [`${capability}_sandbox`],
@@ -78,11 +93,15 @@ it("releases only the first creator's eligible resources and shares concurrent c
             close: () => { closed.push(connectionId); },
           }),
         });
+        expect(service.threadIdsWithPending().sort()).toEqual(expectedPendingThreads);
         const measured = await measureSqliteWrites(async () => {
           const params = { backend, threadId: "thread-0", createdBefore: cutoff };
           return Promise.all([service.cleanupThread(params), service.cleanupThread(params)]);
         });
         expect(measured.result[0]).toBe(measured.result[1]);
+        expect(measured.result[0].entries.map((item) => item.sandboxId).sort())
+          .toEqual(eligible.map(([, row]) => row.sandboxId).sort());
+        expect(onReport).toHaveBeenCalledTimes(eligible.length > 0 ? 1 : 0);
         expect(calls.sort()).toEqual(expectedCalls.sort());
         expect(new Set(closed).size).toBe(closed.length);
         expect([measured.writes.commits, measured.writes.statements, measured.writes.rowsChanged])

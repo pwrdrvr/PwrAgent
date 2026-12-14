@@ -15,7 +15,6 @@ import type {
   McpConnectionSetupState,
   McpConnectionStatus,
   McpConnectionToolApproval,
-  SandboxerTransport,
   PwrSnapConnectionStatus,
   PwrGitConnectionStatus,
   TestMcpStdioConnectionResponse,
@@ -99,19 +98,10 @@ import {
 } from "./mcp-server-health";
 import { SettingsCopyValue } from "./SettingsCopyValue";
 import { BoatPolicyControls, BoatSetupDetail } from "./BoatConnectionSetup";
-import {
-  SandboxerCompactRow,
-  SandboxerDrawerDetail,
-  SandboxerSetupAction,
-  SandboxerSetupDetail,
-  sandboxerCannotStart,
-  sandboxerNeedsSetup,
-} from "./SandboxerConnectionSetup";
 import { CompactMcpConnectionRow } from "./CompactMcpConnectionRow";
 import { GitHubIcon } from "../../icons";
 import pwrGitIcon from "../../assets/pwrgit/pwrgit-app-icon.png";
 import pwrSnapIcon from "../../assets/pwrsnap/pwrsnap-app-icon.png";
-import sandboxerMark from "../../assets/sandboxer/sandboxer-mark.svg";
 import { McpGatewayStatus } from "./McpGatewayStatus";
 import { McpGatewayConnections } from "./McpGatewayConnections";
 import { McpProjectToolApprovals } from "./McpProjectToolApprovals";
@@ -179,7 +169,6 @@ type ConnectionPendingAction = {
     | "probe"
     | "linearPasteImages"
     | "remove"
-    | "sandboxerCleanup"
     | "testLocal"
     | "toolApproval"
     | "update";
@@ -188,10 +177,9 @@ type ConnectionPendingAction = {
 
 /**
  * Which page of the plugin store is open: the catalog of known servers,
- * GitHub's or Sandboxer's setup, or read-only agent
- * CLI import.
+ * GitHub's setup, or read-only agent CLI import.
  */
-type PluginStoreView = "catalog" | "github" | "github-enterprise" | "sandboxer" | "import";
+type PluginStoreView = "catalog" | "github" | "github-enterprise" | "import";
 
 /** One line on what each PwrSuite app gives an agent, for its suggestion and tile. */
 const PWRSUITE_PLUGIN_SUMMARY: Record<"PwrSnap" | "PwrGit", string> = {
@@ -209,10 +197,6 @@ const STORE_TILE_TEXT = {
     by: "GitHub's MCP server",
     description: "The same server for your company's GitHub: an Enterprise Server or a GHE.com tenant. Signs in with gh for that host, or a token from it.",
     searchKeywords: "enterprise ghe ghes server tenant data residency",
-  },
-  sandboxer: {
-    by: "Paid service",
-    description: "Cloud Linux machines for your agent. Sign in to Sandboxer in your browser, or use its CLI.",
   },
   custom: {
     by: "Any MCP server",
@@ -800,7 +784,7 @@ export function PluginsSettings(props: {
     return () => { active = false; };
   }, [connections, props.desktopApi]);
 
-  // A connection an agent added, or a Sandboxer answer that changed, shows
+  // A connection an agent added, or a status answer that changed, shows
   // without a manual refresh. This pane's own actions reload already; the
   // extra read is answered from main's caches.
   useEffect(
@@ -1344,25 +1328,6 @@ export function PluginsSettings(props: {
     }
   }, [connections, githubEnterpriseOpen, githubInspect, githubInspecting]);
 
-  /**
-   * The Sandboxer suggestion's Connect: switch to the hosted service and
-   * start its browser sign-in, as the full row's Connect Sandboxer does.
-   */
-  const connectSandboxerHosted = async (connection: McpConnectionStatus) => {
-    const change = props.desktopApi?.setSandboxerTransport;
-    if (!change || connectionPending) return;
-    try {
-      await change({ transport: "hosted" });
-      await loadConnections();
-      void authorizeConnection(connection);
-    } catch (error) {
-      setConnectionNotice({
-        kind: "error",
-        text: error instanceof Error ? error.message : String(error),
-      });
-    }
-  };
-
   /** Open the plugin store at GitHub's or GitHub Enterprise's setup form. */
   const openGithubSetup = (prefill: GithubSetupPrefill | string = {}) => {
     const options: GithubSetupPrefill = typeof prefill === "string"
@@ -1535,17 +1500,6 @@ export function PluginsSettings(props: {
     if (row.closest(".settings-content")?.scrollTop !== pending.scrollTop) return;
     scrollUnderPinnedHeader(row);
   }, [loading]);
-
-  // Sandboxer's store page closes onto its row once it works, as adding
-  // GitHub or a custom server does.
-  const sandboxerConfiguredId = connections.find(
-    (connection) => connection.kind === "sandboxer" && connection.configured,
-  )?.id;
-  useEffect(() => {
-    if (storeView !== "sandboxer" || !sandboxerConfiguredId) return;
-    setStoreView(undefined);
-    setRevealConnectionId(sandboxerConfiguredId);
-  }, [sandboxerConfiguredId, storeView]);
 
   // A route that names a row is honored once the list has loaded, and once
   // per route: a later reload must not pull focus back to it.
@@ -1858,37 +1812,6 @@ export function PluginsSettings(props: {
     }
   };
 
-  const setSandboxerCleanupOnPrClose = async (
-    connection: McpConnectionStatus,
-    enabled: boolean,
-  ) => {
-    if (
-      connectionPending
-      || !props.desktopApi?.setSandboxerCleanupOnPrClose
-    ) return;
-    setConnectionPending({
-      kind: "sandboxerCleanup",
-      connectionId: connection.id,
-    });
-    try {
-      await props.desktopApi.setSandboxerCleanupOnPrClose({ enabled });
-      await loadConnections();
-      setConnectionNotice({
-        kind: "success",
-        text: enabled
-          ? "PwrAgent stops or deletes a thread's sandboxes once all of its PRs merge or close."
-          : "PwrAgent leaves sandboxes running when a thread's PRs merge or close.",
-      });
-    } catch (error) {
-      setConnectionNotice({
-        kind: "error",
-        text: error instanceof Error ? error.message : String(error),
-      });
-    } finally {
-      setConnectionPending(undefined);
-    }
-  };
-
   const setLinearPasteImages = async (enabled: boolean) => {
     if (connectionPending || !props.desktopApi?.setLinearPasteImages) return;
     setConnectionPending({ kind: "linearPasteImages" });
@@ -2032,14 +1955,10 @@ export function PluginsSettings(props: {
         ? `Waiting for ${pendingAction.name}.`
         : undefined;
 
-  const renderConnectionRow = (
-    connection: McpConnectionStatus,
-    options: { sandboxerSetupOpen?: boolean } = {},
-  ) => (
+  const renderConnectionRow = (connection: McpConnectionStatus) => (
     <ManagedMcpConnectionRow
       key={connection.id}
       highlighted={highlightConnectionId === connection.id}
-      sandboxerSetupInitiallyOpen={options.sandboxerSetupOpen === true}
       authorizationError={authorizationErrors[connection.id]}
       authorizing={authorizing.has(connection.id)}
       busy={connectionPending?.connectionId === connection.id}
@@ -2080,13 +1999,6 @@ export function PluginsSettings(props: {
                 toolApproval,
                 projectLabel,
               )
-          : undefined
-      }
-      onSandboxerCleanupOnPrCloseChange={
-        connection.kind === "sandboxer"
-        && props.desktopApi?.setSandboxerCleanupOnPrClose
-          ? (enabled) =>
-              void setSandboxerCleanupOnPrClose(connection, enabled)
           : undefined
       }
       onLinearPasteImagesChange={
@@ -2211,7 +2123,6 @@ export function PluginsSettings(props: {
   const hasSuggestedBlock = hasRealSuggestions || showEnterpriseAddRow;
   const pwrSuiteConnection = (kind: "pwrsnap" | "pwrgit") =>
     connections.find((connection) => connection.kind === kind);
-  const sandboxerConnection = connections.find((connection) => connection.kind === "sandboxer");
   // Search matches every word of the query against a tile's name and text.
   const storeQueryTerms = storeQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const storeMatches = (...fields: string[]) => {
@@ -2236,16 +2147,11 @@ export function PluginsSettings(props: {
       ...githubSuggested.addedEnterpriseHosts,
       ...githubSuggested.unaddedDiscoveredHosts,
     );
-  const storeSandboxer = sandboxerConnection
-    && storeMatches("Sandboxer", STORE_TILE_TEXT.sandboxer.by, STORE_TILE_TEXT.sandboxer.description)
-    ? sandboxerConnection
-    : undefined;
   const storeTiles = {
     pwrSuite: storePwrSuite,
     github: storeGithub,
     githubEnterprise: storeGithubEnterprise,
-    sandboxer: storeSandboxer,
-    none: storeQueryTerms.length > 0 && !storePwrSuite.length && !storeGithub && !storeGithubEnterprise && !storeSandboxer,
+    none: storeQueryTerms.length > 0 && !storePwrSuite.length && !storeGithub && !storeGithubEnterprise,
   };
 
   /*
@@ -2623,23 +2529,7 @@ export function PluginsSettings(props: {
                 ) : null}
                 {suggestedConnections
                   .filter((connection) => connection.kind !== "pwrsnap" && connection.kind !== "pwrgit")
-                  .map((connection) => connection.kind === "sandboxer" ? (
-                    <SuggestedSandboxerRow
-                      key={connection.id}
-                      authorizationError={authorizationErrors[connection.id]}
-                      authorizing={authorizing.has(connection.id)}
-                      connection={connection}
-                      desktopApi={props.desktopApi}
-                      disabled={Boolean(connectionPending)}
-                      setupHeadline={resolveMcpConnectionSetup({ connection, gatewayEnabled }).headline}
-                      onCancelAuthorization={() => void cancelAuthorization(connection)}
-                      onConnect={props.desktopApi?.setSandboxerTransport
-                        ? () => void connectSandboxerHosted(connection)
-                        : undefined}
-                      onNotice={setConnectionNotice}
-                      onSetUp={() => openPluginStore("sandboxer")}
-                    />
-                  ) : renderConnectionRow(connection))}
+                  .map((connection) => renderConnectionRow(connection))}
               </div>
             </>
           ) : null}
@@ -2841,11 +2731,9 @@ export function PluginsSettings(props: {
                   ? "GitHub"
                   : storeView === "github-enterprise"
                     ? "GitHub Enterprise"
-                    : storeView === "sandboxer"
-                      ? "Sandboxer"
-                      : storeView === "import"
-                        ? "Import from Agent CLIs"
-                        : "Plugin store"}
+                    : storeView === "import"
+                      ? "Import from Agent CLIs"
+                      : "Plugin store"}
               </h2>
               <button
                 className="button button--ghost plugin-store__close"
@@ -2865,13 +2753,7 @@ export function PluginsSettings(props: {
                   <span>{connectionNotice.text}</span>
                 </div>
               ) : null}
-              {githubSetupOpen ? githubSetupForm : storeView === "sandboxer" ? (
-                sandboxerConnection ? (
-                  <div className="settings-mcp-list">
-                    {renderConnectionRow(sandboxerConnection, { sandboxerSetupOpen: true })}
-                  </div>
-                ) : null
-              ) : storeView === "import" ? (
+              {githubSetupOpen ? githubSetupForm : storeView === "import" ? (
                 <AgentMcpImportView
                   desktopApi={props.desktopApi}
                   disabled={Boolean(connectionPending)}
@@ -2931,7 +2813,7 @@ export function PluginsSettings(props: {
                       </div>
                     </>
                   ) : null}
-                  {storeTiles.github || storeTiles.githubEnterprise || storeTiles.sandboxer ? (
+                  {storeTiles.github || storeTiles.githubEnterprise ? (
                     <>
                       <h3 className="plugin-store__group">Services</h3>
                       <div className="plugin-store__grid">
@@ -2984,48 +2866,6 @@ export function PluginsSettings(props: {
                             >
                               Add&hellip;
                             </button>
-                          </PluginStoreTile>
-                        ) : null}
-                        {storeTiles.sandboxer ? (
-                          <PluginStoreTile
-                            by={STORE_TILE_TEXT.sandboxer.by}
-                            description={STORE_TILE_TEXT.sandboxer.description}
-                            icon={(
-                              <img
-                                alt=""
-                                aria-hidden="true"
-                                className="plugin-store__tile-icon"
-                                height={28}
-                                src={sandboxerMark}
-                                width={28}
-                              />
-                            )}
-                            name="Sandboxer"
-                            status={storeTiles.sandboxer.configured ? (
-                              <span className={`settings-pathrow__chip${chipToneClass("ok")}`}>Connected</span>
-                            ) : null}
-                          >
-                            {storeTiles.sandboxer.configured ? (
-                              <button
-                                aria-label="Show Sandboxer"
-                                className="button button--secondary"
-                                disabled={Boolean(connectionPending)}
-                                type="button"
-                                onClick={() => revealConnection(storeTiles.sandboxer!.id)}
-                              >
-                                Show
-                              </button>
-                            ) : (
-                              <button
-                                aria-label="Set up Sandboxer"
-                                className="button button--secondary"
-                                disabled={Boolean(connectionPending)}
-                                type="button"
-                                onClick={() => setStoreView("sandboxer")}
-                              >
-                                Set up
-                              </button>
-                            )}
                           </PluginStoreTile>
                         ) : null}
                       </div>
@@ -3637,15 +3477,11 @@ function ManagedMcpConnectionRow(props: {
     toolApproval: McpConnectionToolApproval | null,
     projectLabel: string,
   ) => Promise<boolean>;
-  /** Sandboxer only. */
-  onSandboxerCleanupOnPrCloseChange?: (enabled: boolean) => void;
   /**
    * Linear only. One profile-wide setting, offered on each Linear
    * connection's row rather than for the whole page.
    */
   onLinearPasteImagesChange?: (enabled: boolean) => void;
-  /** Sandboxer only: open its setup at once, as the plugin store's page does. */
-  sandboxerSetupInitiallyOpen?: boolean;
   /** Outlined for a moment after the plugin store pointed at it. */
   highlighted?: boolean;
   onChanged: () => void;
@@ -3661,14 +3497,8 @@ function ManagedMcpConnectionRow(props: {
   const toolApprovalLabelId = useId();
   const toolApprovalHintId = useId();
   const [expanded, setExpanded] = useState(false);
-  const [sandboxerSetupOpen, setSandboxerSetupOpen] = useState(
-    props.sandboxerSetupInitiallyOpen === true,
-  );
   const toolApproval = connection.toolApproval ?? "auto";
-  const sandboxer = connection.kind === "sandboxer";
-  const localSandboxer = sandboxer && connection.authMode === "local_cli";
   const boat = connection.kind === "boat";
-  const [transportBusy, setTransportBusy] = useState(false);
   const stdio = connection.kind === "stdio";
   const github = connection.kind === "github";
   const ipc = isMcpIpcUrl(connection.serverUrl);
@@ -3688,14 +3518,13 @@ function ManagedMcpConnectionRow(props: {
     ...(localStatus ? { localAvailability: localStatus.availability } : {}),
   });
   // Search can name a switch that lives in the closed drawer. Open the row so
-  // the switch mounts and reveals itself. Sandboxer's and Boat's switches sit
-  // in the policy block, which a connection without credentials withholds,
-  // so their names open the drawer only when the block will be there.
+  // the switch mounts and reveals itself. Boat's switches sit in the policy
+  // block, which a connection without credentials withholds, so their names
+  // open the drawer only when the block will be there.
   const drawerSearchLabels = [
     ...(props.onLinearPasteImagesChange ? ["Attach images in text pasted from Linear"] : []),
     ...(setup.offersAvailabilitySwitch && props.onAvailabilityChange
       ? [
-        ...(props.onSandboxerCleanupOnPrCloseChange ? ["Clean up Sandboxer sandboxes when PRs close"] : []),
         ...(connection.kind === "boat"
           ? ["Keep my credentials out of Boat sandboxes", "Clean up Boat sandboxes when PRs close"]
           : []),
@@ -3757,7 +3586,7 @@ function ManagedMcpConnectionRow(props: {
       .length > 0;
   // A sign-in in flight holds this row only. Its switches wait for it, since
   // it replaces the credentials they describe; every other row stays live.
-  const disabled = props.disabled || props.authorizing || transportBusy;
+  const disabled = props.disabled || props.authorizing;
   /*
    * Profile-wide, so every Linear row shows the same value. A paste within
    * five minutes of the copy needs no connection, so this stays on when no
@@ -3825,7 +3654,7 @@ function ManagedMcpConnectionRow(props: {
     >
       {props.busy
         ? "Working..."
-        : connection.configured ? "Reauthorize" : sandboxer ? "Connect Sandboxer" : "Authorize"}
+        : connection.configured ? "Reauthorize" : "Authorize"}
     </button>
   );
   /*
@@ -3834,8 +3663,7 @@ function ManagedMcpConnectionRow(props: {
    * by side with no way to tell which one you wanted.
    */
   const disconnectButton = connection.configured
-    && (ipc || (connection.authMode !== "local_cli"
-      && connection.authMode !== "none")) ? (
+    && (ipc || connection.authMode !== "none") ? (
     <button
       className="button button--ghost"
       disabled={props.disabled}
@@ -3887,63 +3715,14 @@ function ManagedMcpConnectionRow(props: {
       </button>
     </>
   ) : null;
-  // Setup happens in a terminal, so the operator comes back to this window
-  // when it is done. Checking again then saves a trip to Refresh status. Only
-  // while setup is unfinished: a refresh retires the connection's sessions.
-  const sandboxerSetupPending = localSandboxer && sandboxerNeedsSetup(connection);
-  const refreshSandboxerRef = useRef(props.onAuthorize);
-  refreshSandboxerRef.current = props.onAuthorize;
-  const authorizing = props.authorizing;
-  const changeSandboxerTransport = async (transport: SandboxerTransport, connect = false) => {
-    const change = props.desktopApi?.setSandboxerTransport;
-    if (!change || transportBusy) return;
-    setTransportBusy(true);
-    setSandboxerSetupOpen(true);
-    try {
-      await change({ transport });
-      props.onChanged();
-      if (connect) props.onAuthorize();
-    } catch (cause) {
-      props.onNotice({ kind: "error", text: cause instanceof Error ? cause.message : String(cause) });
-    } finally {
-      setTransportBusy(false);
-    }
-  };
-  const connectHosted = props.desktopApi?.setSandboxerTransport
-    ? () => void changeSandboxerTransport("hosted", true)
-    : undefined;
-  useEffect(() => {
-    if (!sandboxerSetupPending || authorizing) return;
-    const refresh = () => refreshSandboxerRef.current();
-    window.addEventListener("focus", refresh);
-    return () => window.removeEventListener("focus", refresh);
-  }, [authorizing, sandboxerSetupPending]);
-  if (
-    localSandboxer
-    && connection.sandboxerCliState === "cli_missing"
-    && !sandboxerSetupOpen
-  ) {
-    return (
-      <SandboxerCompactRow
-        connectionId={connection.id}
-        desktopApi={props.desktopApi}
-        onNotice={props.onNotice}
-        disabled={disabled}
-        onConnect={connectHosted}
-        onSetUp={() => setSandboxerSetupOpen(true)}
-      />
-    );
-  }
   const toolsMeta = describeManagedMcpConnectionTools(setup, inventory);
   const builtinBadgeIcon = connection.kind === "github"
     ? <GitHubIcon aria-hidden="true" size={16} />
-    : connection.kind === "sandboxer"
-      ? <img alt="" aria-hidden="true" src={sandboxerMark} />
-      : connection.kind === "pwrsnap"
-        ? <img alt="" aria-hidden="true" src={pwrSnapIcon} />
-        : connection.kind === "pwrgit"
-          ? <img alt="" aria-hidden="true" src={pwrGitIcon} />
-          : undefined;
+    : connection.kind === "pwrsnap"
+      ? <img alt="" aria-hidden="true" src={pwrSnapIcon} />
+      : connection.kind === "pwrgit"
+        ? <img alt="" aria-hidden="true" src={pwrGitIcon} />
+        : undefined;
   return (
     <article
       className={`settings-mcp-row settings-mcp-row--managed settings-mcp-row--icons${props.highlighted ? " settings-mcp-row--revealed" : ""}`}
@@ -3969,25 +3748,23 @@ function ManagedMcpConnectionRow(props: {
             {connection.displayName}
           </span>
           <span className="settings-mcp-row__meta">
-            {sandboxer
-              ? listable ? `remote Linux compute \u00b7 ${toolsMeta}` : "remote Linux compute"
-              : stdio
-                ? listable ? `local command \u00b7 ${toolsMeta}` : "local command"
-                : github
-                  ? (() => {
-                    const host = githubMcpHost(connection.github);
-                    const nameHasHost = connection.displayName
-                      .toLowerCase()
-                      .includes(host.toLowerCase());
-                    return (
-                      <>
-                        {!nameHasHost ? <><code>{host}</code>{" \u00b7 "}</> : null}
-                        {connection.github?.server === "local" ? "on this computer" : "GitHub-hosted"}
-                        {listable ? ` \u00b7 ${toolsMeta}` : ""}
-                      </>
-                    );
-                  })()
-                  : toolsMeta}
+            {stdio
+              ? listable ? `local command \u00b7 ${toolsMeta}` : "local command"
+              : github
+                ? (() => {
+                  const host = githubMcpHost(connection.github);
+                  const nameHasHost = connection.displayName
+                    .toLowerCase()
+                    .includes(host.toLowerCase());
+                  return (
+                    <>
+                      {!nameHasHost ? <><code>{host}</code>{" \u00b7 "}</> : null}
+                      {connection.github?.server === "local" ? "on this computer" : "GitHub-hosted"}
+                      {listable ? ` \u00b7 ${toolsMeta}` : ""}
+                    </>
+                  );
+                })()
+                : toolsMeta}
           </span>
         </button>
         {/*
@@ -3998,8 +3775,7 @@ function ManagedMcpConnectionRow(props: {
         <div className="settings-mcp-row__controls">
           <div className="settings-mcp-row__chips">
             {AVAILABILITY_CHIP_STATES.has(setup.state)
-              || Boolean(githubSetupProblem)
-              || (sandboxer && sandboxerCannotStart(connection)) ? (
+              || Boolean(githubSetupProblem) ? (
               <span className={`settings-pathrow__chip${chipToneClass(setup.tone)}`}>
                 {setup.headline}
               </span>
@@ -4026,28 +3802,25 @@ function ManagedMcpConnectionRow(props: {
             ) : null}
           </div>
           <div className="settings-mcp-row__actions">
-            {/* Nothing to test until the CLI is signed in to a usable account. */}
-            {sandboxer && !listable ? null : (
-              <button
-                className="button button--secondary"
-                disabled={disabled || !listable || inventory?.status === "loading" || inventory?.status === "unavailable"}
-                title={listable
-                  ? ipc ? `Open and close an MCP session to test ${connection.displayName}. This can consume a one-use ticket; approve a fresh ticket before connecting a thread.`
-                    : `Verify ${connection.displayName} by connecting and reading its available tools.`
-                  : setup.detail}
-                type="button"
-                onClick={testConnection}
-              >
-                {testResult?.status === "testing" ? "Testing..." : "Test connection"}
-              </button>
-            )}
+            <button
+              className="button button--secondary"
+              disabled={disabled || !listable || inventory?.status === "loading" || inventory?.status === "unavailable"}
+              title={listable
+                ? ipc ? `Open and close an MCP session to test ${connection.displayName}. This can consume a one-use ticket; approve a fresh ticket before connecting a thread.`
+                  : `Verify ${connection.displayName} by connecting and reading its available tools.`
+                : setup.detail}
+              type="button"
+              onClick={testConnection}
+            >
+              {testResult?.status === "testing" ? "Testing..." : "Test connection"}
+            </button>
             {/*
               * The wait stands where the Authorize the operator clicked was,
               * with its way out beside it. It used to be a disabled "Working..."
               * here and a Stop waiting at the top of the card, which on a long
               * list was a screen away from the row it stopped.
               */}
-            {props.authorizing && !localSandboxer ? (
+            {props.authorizing ? (
               <SignInWait
                 name={connection.displayName}
                 title={`Stop waiting for ${connection.displayName}. The sign-in page already open in your browser stops working; start again for a fresh one.`}
@@ -4055,29 +3828,7 @@ function ManagedMcpConnectionRow(props: {
               />
             ) : (
               <>
-                {localSandboxer ? (
-                  <>
-                    {!connection.configured && connectHosted ? (
-                      <button className="button button--secondary" disabled={disabled} type="button" onClick={connectHosted}>
-                        Connect Sandboxer
-                      </button>
-                    ) : null}
-                    <SandboxerSetupAction
-                      connection={connection}
-                      desktopApi={props.desktopApi}
-                      disabled={disabled}
-                      onNotice={props.onNotice}
-                    />
-                    <button
-                      className="button button--secondary"
-                      disabled={disabled}
-                      type="button"
-                      onClick={props.onAuthorize}
-                    >
-                      {props.authorizing ? "Checking status..." : "Refresh status"}
-                    </button>
-                  </>
-                ) : app ? (
+                {app ? (
                   <LocalConnectionActions
                     app={app}
                     busy={props.busy}
@@ -4117,7 +3868,7 @@ function ManagedMcpConnectionRow(props: {
           ) : null}
         </div>
       </div>
-      {props.authorizing && !localSandboxer ? (
+      {props.authorizing ? (
         <McpSignInPanel
           connectionId={connection.id}
           desktopApi={props.desktopApi}
@@ -4136,15 +3887,7 @@ function ManagedMcpConnectionRow(props: {
           * selectable text in a row full of buttons, which in practice means
           * a drag that catches the row instead.
           */}
-        {sandboxer ? (
-          // The launched command moves to the drawer: nobody pastes it.
-          <SandboxerSetupDetail
-            connection={connection}
-            desktopApi={props.desktopApi}
-            detail={setup.detail}
-            onNotice={props.onNotice}
-          />
-        ) : boat ? (
+        {boat ? (
           // The key field stands where another row shows its URL.
           <BoatSetupDetail
             connection={connection}
@@ -4326,27 +4069,6 @@ function ManagedMcpConnectionRow(props: {
                   </span>
                 </div>
               ) : null}
-              {sandboxer && props.onSandboxerCleanupOnPrCloseChange ? (
-                <div className="settings-mcp-row__policy-item">
-                  <SettingsSwitch
-                    // Absent reads as on: an older owner answers without it.
-                    checked={connection.sandboxerCleanupOnPrClose !== false}
-                    disabled={disabled}
-                    label="Clean up Sandboxer sandboxes when PRs close"
-                    searchRequires="sandboxer-connection"
-                    onChange={props.onSandboxerCleanupOnPrCloseChange}
-                  />
-                  <span className="settings-mcp-row__policy-text">
-                    <span className="settings-mcp-row__policy-label">
-                      Clean up when PRs close
-                    </span>
-                    <span className="settings-mcp-row__policy-hint">
-                      Delete each sandbox a thread created once all of its PRs
-                      merge or close. Without a delete tool, PwrAgent stops it.
-                    </span>
-                  </span>
-                </div>
-              ) : null}
               {linearPasteImagesItem}
               {boat ? (
                 <BoatPolicyControls
@@ -4379,7 +4101,7 @@ function ManagedMcpConnectionRow(props: {
                       onChange={props.onToolApprovalChange}
                     />
                     <span className="settings-mcp-row__policy-hint" id={toolApprovalHintId}>
-                      {(sandboxer || boat) && toolApproval === "approve"
+                      {boat && toolApproval === "approve"
                         ? `Selecting ${connection.displayName} in a conversation allows its sandbox tools, including commands and file writes. Creating or resuming starts billing.`
                         : TOOL_APPROVAL_OPTIONS.find((option) => option.value === toolApproval)?.description}
                       {" "}Full Access threads never ask.
@@ -4419,38 +4141,15 @@ function ManagedMcpConnectionRow(props: {
                     : "Reading tools..."}
             </p>
           )}
-          {sandboxer ? (
-            <SandboxerDrawerDetail
-              hosted={!localSandboxer}
-              desktopApi={props.desktopApi}
-              onNotice={props.onNotice}
-            />
-          ) : null}
           {!manageOnRow && !props.authorizing
-            && ((!localSandboxer && !app && authorizeButton) || disconnectButton || editAndRemoveButtons) ? (
+            && ((!app && authorizeButton) || disconnectButton || editAndRemoveButtons) ? (
             <div className="settings-mcp-row__manage">
-              {!localSandboxer && !app ? authorizeButton : null}
+              {!app ? authorizeButton : null}
               {disconnectButton}
               {editAndRemoveButtons}
             </div>
           ) : null}
         </div>
-      ) : null}
-      {sandboxer && props.desktopApi?.setSandboxerTransport ? (
-        <label className="settings-mcp-row__state">
-          Connection method
-          <Select
-            aria-label="Sandboxer connection method"
-            className="settings-select settings-select--chip"
-            disabled={disabled}
-            value={localSandboxer ? "local_cli" : "hosted"}
-            options={[
-              { value: "hosted", label: "Hosted · browser sign-in" },
-              { value: "local_cli", label: "Local CLI · existing login or API key" },
-            ]}
-            onChange={(value) => void changeSandboxerTransport(value as SandboxerTransport)}
-          />
-        </label>
       ) : null}
     </article>
   );
@@ -4500,59 +4199,6 @@ function SuggestedPwrSuiteRow(props: {
         onNotice={props.onNotice}
       />
     </CompactMcpConnectionRow>
-  );
-}
-
-/**
- * Sandboxer before it is signed in: one line with Connect (the hosted
- * service, in the browser) and Set up, which opens its full setup in the
- * plugin store. While a sign-in waits, the line holds the wait instead.
- */
-function SuggestedSandboxerRow(props: {
-  authorizationError?: string;
-  authorizing: boolean;
-  connection: McpConnectionStatus;
-  /** Where setup stands, in the row's own words (`resolveMcpConnectionSetup`). */
-  setupHeadline: string;
-  desktopApi?: DesktopApi;
-  disabled: boolean;
-  onCancelAuthorization: () => void;
-  onConnect?: () => void;
-  onNotice: (notice: ActionNotice) => void;
-  onSetUp: () => void;
-}) {
-  if (props.authorizing) {
-    return (
-      <CompactMcpConnectionRow
-        connectionId={props.connection.id}
-        meta="Finish signing in to Sandboxer in your browser."
-        name={props.connection.displayName}
-      >
-        <SignInWait
-          name={props.connection.displayName}
-          title="Stop waiting for Sandboxer. The sign-in page already open in your browser stops working; start again for a fresh one."
-          onCancel={props.onCancelAuthorization}
-        />
-      </CompactMcpConnectionRow>
-    );
-  }
-  // Part way through the Local CLI path, the line says where it stands and
-  // leaves Connect (which would switch to the hosted service) to the full
-  // setup, where the choice between the two is on screen.
-  const localCliInProgress = props.connection.authMode === "local_cli"
-    && props.connection.sandboxerCliState !== "cli_missing";
-  return (
-    <SandboxerCompactRow
-      connectionId={props.connection.id}
-      desktopApi={props.desktopApi}
-      disabled={props.disabled}
-      {...(props.authorizationError ? { error: `Sign-in failed: ${props.authorizationError}` } : {})}
-      {...(localCliInProgress
-        ? { meta: `Local CLI \u00b7 ${props.setupHeadline}` }
-        : props.onConnect ? { onConnect: props.onConnect } : {})}
-      onNotice={props.onNotice}
-      onSetUp={props.onSetUp}
-    />
   );
 }
 

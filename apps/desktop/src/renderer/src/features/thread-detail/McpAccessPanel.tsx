@@ -240,9 +240,9 @@ export function McpAccessPanel(props: McpAccessPanelProps) {
                   type="button"
                   onClick={props.onOpenSettings}
                 >
-                  {connection.kind === "sandboxer"
-                    ? "Set up in Settings"
-                    : connection.kind === "stdio" || connection.kind === "github" ? "Fix in Settings" : "Authorize"}
+                  {connection.kind === "stdio" || connection.kind === "github"
+                    ? "Fix in Settings"
+                    : "Authorize"}
                 </button>
               ) : null;
               return (

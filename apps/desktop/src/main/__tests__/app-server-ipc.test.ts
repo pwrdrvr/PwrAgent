@@ -3161,8 +3161,8 @@ describe("app server ipc", () => {
       { status: "unavailable", directory: checkout } as never,
     ]);
     const cleanupThread = vi.fn(async () => ({}));
-    const internals = appServerService as unknown as { getSandboxerPrCleanup: () => unknown };
-    const cleanup = vi.spyOn(internals, "getSandboxerPrCleanup").mockReturnValue({ cleanupThread });
+    const internals = appServerService as unknown as { getSandboxPrCleanup: () => unknown };
+    const cleanup = vi.spyOn(internals, "getSandboxPrCleanup").mockReturnValue({ cleanupThread });
     onTestFinished(() => { preflight.mockRestore(); cleanup.mockRestore(); });
     registerAppServerIpcHandlers();
 
@@ -3920,7 +3920,7 @@ describe("app server ipc", () => {
       setThreadPrAttachment: (key: string, attachment: { backend: "codex"; primaryRepoKey: string; prs: PrSummary[] }) => void;
       getOverlayStore: () => typeof store;
       getPrAutoDispatchWinner: (pr: PrSummary, prKey: string) => Promise<{ threadId: string } | undefined>;
-      getSandboxerPrCleanup: () => unknown;
+      getSandboxPrCleanup: () => unknown;
       cleanupThreadSandboxesIfDone: (backend: "codex", threadId: string) => Promise<unknown>;
       backgroundPrPollingEnabled: boolean;
       prAutoDispatchAllowed: boolean;
@@ -3932,7 +3932,7 @@ describe("app server ipc", () => {
     service.prAutoDispatchAllowed = true;
     const winner = await service.getPrAutoDispatchWinner(pr, prKey);
     const cleanupThread = vi.fn(async (_request: { backend: string; threadId: string }) => ({}));
-    vi.spyOn(service, "getSandboxerPrCleanup").mockReturnValue({ cleanupThread });
+    vi.spyOn(service, "getSandboxPrCleanup").mockReturnValue({ cleanupThread });
     for (const candidate of candidates) {
       service.setThreadPrAttachment(`codex:${candidate.threadId}`, {
         backend: "codex", primaryRepoKey: "github.com/fixture/project",
@@ -6639,15 +6639,15 @@ describe("app server ipc", () => {
       ]);
     });
 
-    it("keeps Sandboxer cleanup waiting for the old project's open PR", async () => {
+    it("keeps sandbox cleanup waiting for the old project's open PR", async () => {
       const { service } = await startMovedThread();
       const cleanupThread = vi.fn(async () => ({}));
       const internals = service as unknown as {
-        getSandboxerPrCleanup: () => unknown;
+        getSandboxPrCleanup: () => unknown;
         rememberPrStatuses: (prs: PrSummary[], fetchedAt: number, source: string) => PrStatusObservations;
         cleanupThreadSandboxesIfDone: (backend: "codex", threadId: string) => Promise<unknown>;
       };
-      vi.spyOn(internals, "getSandboxerPrCleanup").mockReturnValue({ cleanupThread });
+      vi.spyOn(internals, "getSandboxPrCleanup").mockReturnValue({ cleanupThread });
       internals.rememberPrStatuses([{
         ...newProjectPr, lifecycleState: "merged", mergedAt: Date.parse("2026-10-31T12:00:00.000Z"),
       }], Date.now(), "test-merge");

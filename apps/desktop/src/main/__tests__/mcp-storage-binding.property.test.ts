@@ -41,7 +41,7 @@ it("preserves event-time profile selection, bootstrap guards, retained cleanup b
     sandbox: fc.integer({ min: 0, max: 3 }),
     thread: fc.integer({ min: 0, max: 1 }),
     backend: fc.constantFrom("codex" as const, "claude" as const),
-    selected: fc.array(fc.constantFrom("pwrsnap", "builtin:sandboxer", "fixture"), { maxLength: 4 }),
+    selected: fc.array(fc.constantFrom("pwrsnap", "builtin:boat", "fixture"), { maxLength: 4 }),
   });
   await fc.assert(fc.asyncProperty(fc.array(operation, { minLength: 1, maxLength: 25 }), async (operations) => {
     const databases = Array.from({ length: 4 }, () => openInMemoryStateDb());
@@ -57,7 +57,7 @@ it("preserves event-time profile selection, bootstrap guards, retained cleanup b
         active.overlay = overlays[op.current];
         active.mode = op.mode;
         const params = {
-          connectionId: "builtin:sandboxer", sandboxId: `sb_${op.sandbox}`, threadId: `thread-${op.thread}`,
+          connectionId: "builtin:boat", sandboxId: `sb_${op.sandbox}`, threadId: `thread-${op.thread}`,
           backend: op.backend, name: `Fixture ${index}`, now: index,
         };
         const actual = await measureSqliteWrites(() => {

@@ -42,14 +42,6 @@ function createMemorySettings(initialCredentials?: string) {
   } as unknown as DesktopSettingsService;
 }
 
-function sandboxerStub() {
-  return {
-    cachedStatus: () => ({ configured: false, state: "disconnected" as const }),
-    readStatus: async () => ({ configured: false, state: "disconnected" as const }),
-    onStatusChanged: () => () => {},
-  } as never;
-}
-
 describe("MCP startup gating, slimming, and Antigravity hot tools", () => {
   const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -76,7 +68,6 @@ describe("MCP startup gating, slimming, and Antigravity hot tools", () => {
       },
     }));
     const service = new McpConnectionGatewayService({
-      sandboxer: sandboxerStub(),
       registry,
       settings,
       leaseManager: null,

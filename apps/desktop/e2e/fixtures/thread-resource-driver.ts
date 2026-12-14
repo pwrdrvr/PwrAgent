@@ -2,7 +2,7 @@ import { StateDb } from "@pwragent/sqlite-storage/state-db";
 import type { ThreadSandboxStorage } from "@pwragent/owner-core/mcp-connection-storage";
 import { createThreadSandboxStorage } from "../../src/main/storage/desktop-runtime-storage";
 import { recordCreatedSandbox } from "../../src/main/storage/desktop-mcp-connection-storage";
-import { SandboxerPrCleanupService } from "../../src/main/mcp-connections/sandboxer-pr-cleanup";
+import { SandboxPrCleanupService } from "../../src/main/mcp-connections/sandbox-pr-cleanup";
 import { selectResourceProfile } from "./thread-resource-profile";
 
 let db: StateDb | undefined;
@@ -22,7 +22,7 @@ export async function exerciseResourceFactories(dbPath: string, phase: "first" |
   selectResourceProfile(undefined); // retained cleanup port must remain usable
   const before = store!.all();
   const calls: { name: string; sandboxId: unknown }[] = [];
-  const cleanup = new SandboxerPrCleanupService({ store: store!, isEnabled: () => true, now: () => phase === "first" ? 200 : 400,
+  const cleanup = new SandboxPrCleanupService({ store: store!, isEnabled: () => true, now: () => phase === "first" ? 200 : 400,
     openTransport: async () => ({ listToolNames: async () => [phase === "first" ? "stop_sandbox" : "delete_sandbox"],
       callTool: async (name, args) => { calls.push({ name, sandboxId: args.sandboxId }); return { content: [{ type: "text", text: "Invented success" }] }; },
       close: () => {},

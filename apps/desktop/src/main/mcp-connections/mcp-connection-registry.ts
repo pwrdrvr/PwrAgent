@@ -7,12 +7,8 @@ import {
   BOAT_MCP_CONNECTION_ID,
   PWRSNAP_MCP_CONNECTION_ID,
   PWRGIT_MCP_CONNECTION_ID,
-  SANDBOXER_MCP_CONNECTION_ID,
-  SANDBOXER_MCP_URL,
-  isSandboxerTransport,
   normalizeBoatSandboxPolicy,
   type BoatSandboxPolicy,
-  type SandboxerTransport,
   isBuiltInMcpConnectionId,
   isMcpConnectionToolApproval,
   isValidMcpHttpHeaderName,
@@ -59,20 +55,17 @@ const PWRSNAP_ENABLED_PATH = ["mcp_connections", "pwrsnap_enabled"] as const;
 const BUILT_IN_SELECT_FOR_NEW_THREADS_KEYS = {
   [PWRSNAP_MCP_CONNECTION_ID]: "pwrsnap_select_for_new_threads",
   [PWRGIT_MCP_CONNECTION_ID]: "pwrgit_select_for_new_threads",
-  [SANDBOXER_MCP_CONNECTION_ID]: "sandboxer_select_for_new_threads",
   [BOAT_MCP_CONNECTION_ID]: "boat_select_for_new_threads",
 } as const;
 // And the tool approval mode, the third.
 const BUILT_IN_TOOL_APPROVAL_KEYS = {
   [PWRSNAP_MCP_CONNECTION_ID]: "pwrsnap_tool_approval",
   [PWRGIT_MCP_CONNECTION_ID]: "pwrgit_tool_approval",
-  [SANDBOXER_MCP_CONNECTION_ID]: "sandboxer_tool_approval",
   [BOAT_MCP_CONNECTION_ID]: "boat_tool_approval",
 } as const;
 // Selecting a paid compute connection in a thread is the consent, so its
 // stored-as-absence default is `approve` rather than `auto`.
 const APPROVE_BY_DEFAULT_IDS: ReadonlySet<string> = new Set([
-  SANDBOXER_MCP_CONNECTION_ID,
   BOAT_MCP_CONNECTION_ID,
 ]);
 const BOAT_POLICY_KEYS = {
@@ -122,7 +115,6 @@ export class McpConnectionRegistry {
     return [
       this.pwrSnapConnection(table),
       this.pwrGitConnection(table),
-      this.sandboxerConnection(table),
       this.boatConnection(table),
       ...this.readStoredConnections(table),
     ].map((connection) => {
@@ -143,10 +135,6 @@ export class McpConnectionRegistry {
    * and `remove`, which discards the connection outright.
    */
   setEnabled(connectionId: string, enabled: boolean): McpConnectionRecord {
-    if (connectionId === SANDBOXER_MCP_CONNECTION_ID) {
-      this.writeScalar(["mcp_connections", "sandboxer_enabled"], enabled);
-      return this.sandboxerConnection();
-    }
     if (connectionId === BOAT_MCP_CONNECTION_ID) {
       this.writeScalar(["mcp_connections", "boat_enabled"], enabled);
       return this.boatConnection();
@@ -218,21 +206,8 @@ export class McpConnectionRegistry {
 
   /**
    * Choose whether PwrAgent cleans up the sandboxes a thread created once
-   * every PR attached to that thread has merged or closed.
-   *
-   * Only Sandboxer has the setting. The default is on, so absence reads as
-   * `true`; the scalar is written either way so the operator's choice is
-   * visible in config.toml.
+   * every PR attached to that thread has merged or closed. The default is on.
    */
-  setSandboxerCleanupOnPrClose(enabled: boolean): McpConnectionRecord {
-    this.writeScalar(
-      ["mcp_connections", "sandboxer_cleanup_on_pr_close"],
-      enabled,
-    );
-    return this.sandboxerConnection();
-  }
-
-  /** Boat's own switch for the same cleanup. The default is on. */
   setBoatCleanupOnPrClose(enabled: boolean): McpConnectionRecord {
     this.writeScalar(["mcp_connections", "boat_cleanup_on_pr_close"], enabled);
     return this.boatConnection();
@@ -275,7 +250,7 @@ export class McpConnectionRegistry {
   /**
    * Choose when a gateway call to this connection asks first.
    *
-   * The default is stored as absence: `auto` except for Sandboxer's `approve`.
+   * The default is stored as absence: `auto` except for Boat's `approve`.
    * Older rows and a connection reset to its default therefore read the same.
    */
   setToolApproval(
@@ -288,7 +263,6 @@ export class McpConnectionRegistry {
         applyTomlEdits(source, [toolApproval === (APPROVE_BY_DEFAULT_IDS.has(connectionId) ? "approve" : "auto")
           ? { op: "delete", path }
           : { op: "set", path, value: toolApproval }]),
-        connectionId === SANDBOXER_MCP_CONNECTION_ID,
       );
       return this.get(connectionId)!;
     }
@@ -416,26 +390,6 @@ export class McpConnectionRegistry {
     };
   }
 
-  private sandboxerConnection(table = this.readConnectionsTable()): McpConnectionRecord {
-    const transport = readSandboxerTransport(table);
-    return {
-      id: SANDBOXER_MCP_CONNECTION_ID,
-      displayName: "Sandboxer",
-      // Keep the built-in identity across both transports.
-      serverUrl: transport === "hosted" ? SANDBOXER_MCP_URL : "sandboxer:compute",
-      authMode: transport === "hosted" ? "oauth" : "local_cli",
-      kind: "sandboxer",
-      sandboxerRole: "compute",
-      enabled: table?.sandboxer_enabled === true,
-      selectForNewThreads: table?.sandboxer_select_for_new_threads === true,
-      toolApproval: isMcpConnectionToolApproval(table?.sandboxer_tool_approval)
-        ? table.sandboxer_tool_approval : "approve",
-      sandboxerCleanupOnPrClose: table?.sandboxer_cleanup_on_pr_close !== false,
-      createdAt: 0,
-      updatedAt: 0,
-    };
-  }
-
   /**
    * PwrAgent's own server for Boat's API. `serverUrl` is Boat's API address,
    * which is also what its stored key is bound to. Off until the operator
@@ -465,18 +419,9 @@ export class McpConnectionRegistry {
     };
   }
 
-  setSandboxerTransport(transport: SandboxerTransport): McpConnectionRecord {
-    if (!isSandboxerTransport(transport)) throw new Error("Choose a Sandboxer transport.");
-    this.writeConfig((source) => applyTomlEdits(source, [{
-      op: "set", path: ["mcp_connections", "sandboxer_transport"], value: transport,
-    }]));
-    return this.sandboxerConnection();
-  }
-
   private writeScalar(path: readonly string[], value: boolean): void {
     this.writeConfig((source) =>
       applyTomlEdits(source, [{ op: "set", path, value }]),
-      path[1]?.startsWith("sandboxer_") === true,
     );
   }
 
@@ -903,19 +848,12 @@ export class McpConnectionRegistry {
     );
   }
 
-  private writeConfig(edit: (source: string) => string, pinSandboxerTransport = false): void {
+  private writeConfig(edit: (source: string) => string): void {
     fs.mkdirSync(path.dirname(this.configPath), { recursive: true });
     const source = fs.existsSync(this.configPath)
       ? fs.readFileSync(this.configPath, "utf8")
       : "";
-    const edited = edit(source);
-    const table = this.parseConnectionsTable(source);
-    const next = pinSandboxerTransport && edited !== source
-      ? applyTomlEdits(edited, [{
-          op: "set", path: ["mcp_connections", "sandboxer_transport"],
-          value: readSandboxerTransport(table),
-        }])
-      : edited;
+    const next = edit(source);
     if (next === source) return;
     const temporaryPath = `${this.configPath}.${process.pid}.mcp.tmp`;
     fs.writeFileSync(temporaryPath, next, "utf8");
@@ -930,7 +868,6 @@ export class McpConnectionRegistry {
     const builtIn = [
       this.pwrSnapConnection(table),
       this.pwrGitConnection(table),
-      this.sandboxerConnection(table),
       this.boatConnection(table),
     ].find((connection) => connection.serverUrl === serverUrl);
     if (builtIn) {
@@ -1468,15 +1405,4 @@ function remoteOAuthClientFromRow(row: StoredConnectionRow): McpOAuthClientConfi
     ...(issuer ? { issuer } : {}),
     ...(tokenEndpoint ? { tokenEndpoint } : {}),
   };
-}
-
-/** Additive mode key: absence preserves profiles with saved local preferences.
- * Reads never migrate the file. Existing preference scalars remain readable by
- * older clients; a fresh profile is pinned before its first preference save.
- */
-function readSandboxerTransport(table: Record<string, unknown> | undefined): SandboxerTransport {
-  if (isSandboxerTransport(table?.sandboxer_transport)) return table.sandboxer_transport;
-  return table && ["sandboxer_enabled", "sandboxer_select_for_new_threads", "sandboxer_tool_approval", "sandboxer_cleanup_on_pr_close"]
-    .some((key) => Object.hasOwn(table, key))
-    ? "local_cli" : "hosted";
 }

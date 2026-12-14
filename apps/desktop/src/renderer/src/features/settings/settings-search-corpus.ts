@@ -85,21 +85,16 @@ export function settingsSearchRequirements(
       reason: "Connect Linear first",
       fix: { section: "plugins" },
     };
-    // Sandboxer's and Boat's switches wait for the row to hold credentials.
-    for (const [requirement, kind, name] of [
-      ["sandboxer-connection", "sandboxer", "Sandboxer"],
-      ["boat-connection", "boat", "Boat"],
-    ] as const) {
-      const connection = connections.find((candidate) => candidate.kind === kind && candidate.configured)
-        ?? connections.find((candidate) => candidate.kind === kind);
-      requirements[requirement] = {
-        available: connection?.configured === true,
-        reason: connection ? `Sign in to ${name} first` : `Connect ${name} first`,
-        fix: connection
-          ? { section: "plugins", sub: pluginsConnectionRoute(connection.id) }
-          : { section: "plugins" },
-      };
-    }
+    // Boat's switches wait for the row to hold credentials.
+    const boat = connections.find((candidate) => candidate.kind === "boat" && candidate.configured)
+      ?? connections.find((candidate) => candidate.kind === "boat");
+    requirements["boat-connection"] = {
+      available: boat?.configured === true,
+      reason: boat ? "Sign in to Boat first" : "Connect Boat first",
+      fix: boat
+        ? { section: "plugins", sub: pluginsConnectionRoute(boat.id) }
+        : { section: "plugins" },
+    };
   }
   return requirements;
 }
