@@ -565,7 +565,7 @@ export class ThreadDependencyCoordinator {
     const priorPins = new Map<string, Set<string>>();
     const subscriptions: { condition: ThreadDependencyCondition; ancestors: DependencyTurnSnapshot["ancestors"] }[] = [];
     if (request.conditions!.some((condition) => condition.target && condition.when === "turn_completed")) {
-      for (const wait of this.options.store.list(request.backend, request.threadId)) {
+      for (const wait of this.options.store.list(request.backend, request.threadId, { includeHistory: false })) {
         if (wait.status !== "waiting" && wait.status !== "ready") continue;
         for (const pin of wait.conditions) {
           if (!pin.target || pin.when !== "turn_completed" || !pin.turnId) continue;
@@ -924,7 +924,13 @@ export class ThreadDependencyCoordinator {
     const isAgent = actor.startsWith("agent:");
     const includeHistory = request.includeHistory ?? !isAgent;
     const brief = request.brief === true;
-    const all = this.withLiveObservations(this.options.store.list(request.backend, request.threadId));
+    const storeLimit = !includeHistory
+      ? request.limit
+      : request.limit ?? (isAgent ? 32 + DEFAULT_AGENT_LIST_HISTORY_LIMIT : undefined);
+    const all = this.withLiveObservations(this.options.store.list(request.backend, request.threadId, {
+      includeHistory,
+      ...(storeLimit !== undefined ? { limit: storeLimit } : {}),
+    }));
     let selected: ThreadDependency[];
     if (!includeHistory) {
       selected = all.filter((item) => isActiveDependencyStatus(item.status));
@@ -1005,7 +1011,7 @@ export class ThreadDependencyCoordinator {
 
   /** Whether a live continuation will wake this thread when this request is granted. */
   hasResourceCheckoutContinuation(target: Pick<ThreadDependency, "backend" | "threadId">, resourceId: string, requestKey: string): boolean {
-    return this.options.store.list(target.backend, target.threadId).some((item) => {
+    return this.options.store.list(target.backend, target.threadId, { includeHistory: false }).some((item) => {
       const checkout = item.conditions[0]?.resourceCheckout;
       return (item.status === "waiting" || item.status === "ready" || item.status === "dispatching")
         && checkout?.resourceId === resourceId && checkout.requestKey === requestKey;
@@ -1025,7 +1031,7 @@ export class ThreadDependencyCoordinator {
     const withdrawable = (item: ThreadDependency | undefined): item is ThreadDependency => item !== undefined
       && (isPendingResourceCheckout(item) || (item.status === "dispatching" && item.conditions[0]?.resourceCheckout !== undefined))
       && item.conditions[0]!.resourceCheckout!.resourceId === resourceId;
-    const candidates = this.options.store.list(target.backend, target.threadId).filter(withdrawable);
+    const candidates = this.options.store.list(target.backend, target.threadId, { includeHistory: false }).filter(withdrawable);
     for (const item of candidates) {
       if ((await observe(item))?.state !== "failed") continue;
       await this.serialize(async () => {

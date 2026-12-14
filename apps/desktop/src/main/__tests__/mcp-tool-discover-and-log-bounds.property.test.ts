@@ -334,4 +334,126 @@ describe("Rule 4: read_ci_job_log payload bounds, failure extraction, and line-r
       { numRuns: 30 },
     );
   });
+
+  it("forward line-range pagination reconstructs the entire log without skipping lines when maxChars truncates", async () => {
+    const lineArb = fc.stringMatching(/^[a-z0-9 _:-]{1,18}$/);
+    await fc.assert(
+      fc.asyncProperty(
+        fc.array(lineArb, { minLength: 5, maxLength: 30, size: "max" }),
+        fc.integer({ min: 18, max: 45 }),
+        fc.boolean(),
+        async (lines, maxChars, trailingNewline) => {
+          const rawLog = lines.join("\n") + (trailingNewline ? "\n" : "");
+          const ci = makeClient(rawLog);
+          const collected: string[] = [];
+          let nextStart: number | undefined = 1;
+          let snapshot: string | undefined;
+          let guard = 0;
+          while (nextStart !== undefined) {
+            expect(++guard).toBeLessThanOrEqual(lines.length + 2);
+            const page = await ci.execute("read_ci_job_log", github, {
+              jobId: 202,
+              startLine: nextStart,
+              maxChars,
+              ...(snapshot ? { logSnapshot: snapshot } : {}),
+            }) as {
+              log: {
+                text: string;
+                startLine: number;
+                endLine: number;
+                totalLines: number;
+                logSnapshot: string;
+                nextLines?: { startLine: number; logSnapshot: string } | null;
+              };
+            };
+            expect(page.log.text.length).toBeLessThanOrEqual(maxChars);
+            expect(page.log.startLine).toBe(nextStart);
+            collected.push(...page.log.text.split("\n"));
+            snapshot = page.log.logSnapshot;
+            nextStart = page.log.nextLines?.startLine;
+          }
+          expect(collected).toEqual(lines);
+        },
+      ),
+      { numRuns: Number(process.env.MBT_RUNS ?? 30) },
+    );
+  });
+
+  it("pinned regression: maxChars landing exactly on a newline does not drop the following line", async () => {
+    // 4-char lines separated by "\n": "aaaa\nbbbb\ncccc\ndddd"
+    // maxChars = 10 lands right on the "\n" after "bbbb" ("aaaa\nbbbb\n").
+    const lines = ["aaaa", "bbbb", "cccc", "dddd"];
+    const ci = makeClient(lines.join("\n"));
+    const first = await ci.execute("read_ci_job_log", github, { jobId: 202, startLine: 1, maxChars: 10 }) as {
+      log: { text: string; startLine: number; endLine: number; nextLines?: { startLine: number; logSnapshot: string } | null };
+    };
+    expect(first.log.text).toBe("aaaa\nbbbb");
+    expect(first.log.endLine).toBe(2);
+    expect(first.log.nextLines?.startLine).toBe(3);
+    const second = await ci.execute("read_ci_job_log", github, {
+      jobId: 202,
+      startLine: first.log.nextLines!.startLine,
+      maxChars: 10,
+      logSnapshot: first.log.nextLines!.logSnapshot,
+    }) as { log: { text: string; startLine: number; endLine: number; nextLines?: { startLine: number; logSnapshot: string } | null } };
+    expect(second.log.text).toBe("cccc\ndddd");
+    expect(second.log.endLine).toBe(4);
+    expect(second.log.nextLines).toBeUndefined();
+  });
+
+  it("reports availableUnits as 0 when resource condition is unreachable", async () => {
+    const service = {
+      threadActor: () => ({ key: "thread:codex:my-thread" }),
+      discover: async () => [{
+        authority: {
+          authorityId: "machine:host:cpu",
+          kind: "machine_broker",
+          status: "reachable",
+          epoch: 1,
+          label: "Machine checkout authority",
+          endpointLabel: "Shared PwrAgent root",
+        },
+        resource: {
+          resourceId: "machine:host:cpu",
+          canonicalKey: "machine:host:cpu",
+          displayName: "This machine",
+          kindLabel: "Machine compute",
+          aliases: [],
+          conflictDomainIds: ["machine:host:cpu"],
+          relatedResourceIds: [],
+          placement: "machine",
+          visibility: "machine",
+          allocationScope: "machine",
+          authorityId: "machine:host:cpu",
+          condition: "unreachable",
+          sharing: { mode: "counted", capacity: 8, inUse: 0, unitLabel: "CPU slots" },
+          enforcement: { coverage: "advisory", summary: "", gaps: [] },
+          allocations: [],
+          queue: [],
+          readiness: [],
+          advertisements: [],
+          routes: [],
+          instructions: null,
+          policy: {
+            useScope: "Local profiles",
+            manageScope: "Operator",
+            maxHoldMs: 1_800_000,
+            renewalRule: "",
+            queueOrder: "backfill",
+            costCeilingLabel: "",
+            finalEffect: "",
+          },
+          cleanup: { state: "not_applicable", detail: "" },
+          recovery: null,
+          recoveries: [],
+          ownershipConflict: null,
+          definition: { revision: 1, updatedAt: 1, publication: "published" },
+          actions: {},
+        },
+      }],
+    } as unknown as DesktopResourceCheckoutService;
+    const handler = createResourceCheckoutToolHandler(service);
+    const compact = await handler("resource_checkout_discover", {}, toolContext) as Array<{ resource: { availableUnits: number } }>;
+    expect(compact[0]!.resource.availableUnits).toBe(0);
+  });
 });

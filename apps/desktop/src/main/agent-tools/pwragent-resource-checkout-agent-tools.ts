@@ -530,6 +530,7 @@ function projectCompactDiscoverView(
   const capacity = resource.sharing.mode === "counted" ? resource.sharing.capacity : 1;
   const inUse = resource.sharing.mode === "counted" ? resource.sharing.inUse : resource.allocations.length > 0 ? 1 : 0;
   const unavailable = authority.status !== "reachable"
+    || resource.condition === "unreachable"
     || resource.condition === "ownership_unresolved"
     || resource.condition === "pending_registration"
     || resource.condition === "recovery_required"

@@ -738,6 +738,56 @@ function countNewlines(text: string, start: number, end: number): number {
   return count;
 }
 
+/**
+ * Find the byte offset of the start of 1-based `targetLine` without allocating
+ * a full `split("\n")` array over up to 16 MiB logs.
+ */
+function offsetOfLine(text: string, targetLine: number): number {
+  if (targetLine <= 1) return 0;
+  let line = 1;
+  let pos = 0;
+  while (line < targetLine) {
+    const nl = text.indexOf("\n", pos);
+    if (nl < 0) return text.length;
+    pos = nl + 1;
+    line++;
+  }
+  return pos;
+}
+
+/**
+ * Scan backwards from the end of `redacted` and stop as soon as `maxMatches`
+ * failure lines are found, avoiding full-log line splitting and O(lines) match
+ * buffers on multi-megabyte logs.
+ */
+function extractLastFailureLines(
+  redacted: string,
+  totalLines: number,
+  maxMatches: number,
+): { lineNumber: number; line: string }[] {
+  if (totalLines === 0 || redacted.length === 0) return [];
+  const reversed: { startOffset: number; line: string }[] = [];
+  let cursor = redacted.endsWith("\n") ? redacted.length - 1 : redacted.length;
+  while (cursor > 0 && reversed.length < maxMatches) {
+    const prevNl = redacted.lastIndexOf("\n", cursor - 1);
+    const lineStart = prevNl + 1;
+    const line = redacted.slice(lineStart, cursor);
+    if (FAILURE_LOG_LINE_PATTERN.test(line)) {
+      reversed.push({ startOffset: lineStart, line });
+    }
+    cursor = prevNl;
+  }
+  if (reversed.length === 0) return [];
+  const chronological = reversed.reverse();
+  let lineNumber = 1;
+  let scannedTo = 0;
+  return chronological.map(({ startOffset, line }) => {
+    lineNumber += countNewlines(redacted, scannedTo, startOffset);
+    scannedTo = startOffset;
+    return { lineNumber, line };
+  });
+}
+
 function sliceRedactedJobLog(
   redacted: string,
   options: {
@@ -761,9 +811,8 @@ function sliceRedactedJobLog(
   failureExcerptsScope: "retained_page" | "full_log";
   failureLineRange?: { firstLine: number; lastLine: number };
 } {
-  const rawLines = redacted.split("\n");
   const totalLines = redacted.length === 0 ? 0
-    : redacted.endsWith("\n") ? rawLines.length - 1 : rawLines.length;
+    : countNewlines(redacted, 0, redacted.endsWith("\n") ? redacted.length - 1 : redacted.length) + 1;
   let startChar: number;
   let endChar: number;
   let text: string;
@@ -789,18 +838,36 @@ function sliceRedactedJobLog(
         throw new ForgeReadError("invalid_arguments", "startLine exceeds the redacted log line count.");
       }
       const requestedEnd = Math.min(totalLines, options.endLine ?? totalLines);
-      let offset = 0;
-      for (let i = 0; i < requestedStart - 1; i++) {
-        offset += rawLines[i]!.length + 1;
+      startChar = offsetOfLine(redacted, requestedStart);
+      let sliceEndChar: number;
+      if (requestedEnd === totalLines) {
+        sliceEndChar = redacted.endsWith("\n") ? redacted.length - 1 : redacted.length;
+      } else {
+        // offsetOfLine(requestedEnd + 1) points just past the newline ending requestedEnd.
+        sliceEndChar = offsetOfLine(redacted, requestedEnd + 1) - 1;
       }
-      startChar = offset;
-      const fullSlice = rawLines.slice(requestedStart - 1, requestedEnd).join("\n");
-      if (fullSlice.length <= options.maxChars) {
-        text = fullSlice;
+      const rangeLength = Math.max(0, sliceEndChar - startChar);
+      if (rangeLength <= options.maxChars) {
+        text = redacted.slice(startChar, sliceEndChar);
         endLine = requestedEnd;
       } else {
-        text = fullSlice.slice(0, options.maxChars);
-        endLine = Math.min(requestedEnd, requestedStart + countNewlines(text, 0, text.length));
+        // Snap truncation to a complete line boundary when at least one whole
+        // line fits within maxChars so forward line paging never skips lines.
+        const maxEnd = startChar + options.maxChars;
+        if (redacted.charCodeAt(maxEnd) === 10) {
+          text = redacted.slice(startChar, maxEnd);
+          endLine = requestedStart + countNewlines(text, 0, text.length);
+        } else {
+          const lastNl = redacted.lastIndexOf("\n", maxEnd - 1);
+          if (lastNl >= startChar) {
+            text = redacted.slice(startChar, lastNl);
+            endLine = requestedStart + countNewlines(text, 0, text.length);
+          } else {
+            // Single line alone exceeds maxChars; return its prefix.
+            text = redacted.slice(startChar, maxEnd);
+            endLine = requestedStart;
+          }
+        }
       }
       endChar = startChar + text.length;
       startLine = requestedStart;
@@ -837,16 +904,10 @@ function sliceRedactedJobLog(
   let failureExcerptsScope: "retained_page" | "full_log" = "retained_page";
   let selectedMatches = pageMatches.slice(-MAX_LOG_FAILURE_EXCERPTS);
   if (selectedMatches.length === 0 && truncated && totalLines > 0) {
-    const fullMatches: { lineNumber: number; line: string }[] = [];
-    for (let i = 0; i < totalLines; i++) {
-      const line = rawLines[i]!;
-      if (FAILURE_LOG_LINE_PATTERN.test(line)) {
-        fullMatches.push({ lineNumber: i + 1, line });
-      }
-    }
+    const fullMatches = extractLastFailureLines(redacted, totalLines, MAX_LOG_FAILURE_EXCERPTS);
     if (fullMatches.length > 0) {
       failureExcerptsScope = "full_log";
-      selectedMatches = fullMatches.slice(-MAX_LOG_FAILURE_EXCERPTS);
+      selectedMatches = fullMatches;
     }
   }
   const failureExcerpts = selectedMatches.map(({ line }) => line.slice(0, MAX_LOG_FAILURE_EXCERPT_CHARS));

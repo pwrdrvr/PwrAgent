@@ -25,9 +25,13 @@ function key(backend: string, threadId: string): string {
   return JSON.stringify([backend, threadId]);
 }
 
+function canonicalCiRunUrl(url: string): string {
+  return url.replace(/\/attempts\/\d+\/?$/, "").replace(/\/+$/, "");
+}
+
 function normalizedCiRunKey(ciRun: NonNullable<ThreadDependency["conditions"][number]["ciRun"]>) {
   return {
-    url: ciRun.url,
+    url: canonicalCiRunUrl(ciRun.url),
     on: threadDependencyCiRunOutcomes(ciRun),
     environments: [...new Set((ciRun.environments ?? []).map((name) => name.trim().toLowerCase()))].sort(),
   };
@@ -37,10 +41,13 @@ function isSingleCiRunDuplicate(existing: ThreadDependency, candidate: ThreadDep
   const existingCondition = existing.conditions.length === 1 ? existing.conditions[0] : undefined;
   const candidateCondition = candidate.conditions.length === 1 ? candidate.conditions[0] : undefined;
   if (existingCondition?.when !== "ci_run" || candidateCondition?.when !== "ci_run") return false;
-  if (!existingCondition.ciRun?.url || existingCondition.ciRun.url !== candidateCondition.ciRun?.url) return false;
+  if (!existingCondition.ciRun?.url || !candidateCondition.ciRun?.url) return false;
+  if (canonicalCiRunUrl(existingCondition.ciRun.url) !== canonicalCiRunUrl(candidateCondition.ciRun.url)) return false;
   return existing.backend === candidate.backend
     && existing.threadId === candidate.threadId
     && (existing.deliver ?? "agent") === (candidate.deliver ?? "agent")
+    && (existing.holdMerge ?? false) === (candidate.holdMerge ?? false)
+    && (existing.wakeOn ?? "") === (candidate.wakeOn ?? "")
     && (existing.status === "waiting" || existing.status === "ready");
 }
 
@@ -134,10 +141,20 @@ export class ThreadDependencyStore {
     `).all());
   }
 
-  list(backend: string, threadId: string): ThreadDependency[] {
+  list(
+    backend: string,
+    threadId: string,
+    options: { includeHistory?: boolean; limit?: number } = {},
+  ): ThreadDependency[] {
+    const limit = options.limit ?? 132;
+    if (options.includeHistory === false) {
+      return this.decode(this.db.prepare(
+        "SELECT payload FROM thread_dependencies WHERE backend = ? AND thread_id = ? AND status IN ('waiting', 'ready', 'dispatching') ORDER BY created_at DESC LIMIT ?",
+      ).all(backend, threadId, limit));
+    }
     return this.decode(this.db.prepare(
-      "SELECT payload FROM thread_dependencies WHERE backend = ? AND thread_id = ? ORDER BY CASE WHEN status IN ('waiting', 'ready', 'dispatching') THEN 0 ELSE 1 END, created_at DESC LIMIT 132",
-    ).all(backend, threadId));
+      "SELECT payload FROM thread_dependencies WHERE backend = ? AND thread_id = ? ORDER BY CASE WHEN status IN ('waiting', 'ready', 'dispatching') THEN 0 ELSE 1 END, created_at DESC LIMIT ?",
+    ).all(backend, threadId, limit));
   }
 
   /**

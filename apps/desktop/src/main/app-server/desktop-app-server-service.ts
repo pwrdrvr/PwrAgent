@@ -16450,9 +16450,20 @@ function compactAgentDependencyResponse(
     };
   }
   if (request.action === "create" || request.action === "cancel" || request.action === "dismiss" || request.action === "mark_done") {
-    const matched = request.dependencyId
-      ? response.dependencies.find((item) => item.id === request.dependencyId)
-      : response.dependencies[0];
+    let matched: ThreadDependency | undefined;
+    if (request.dependencyId) {
+      matched = response.dependencies.find((item) => item.id === request.dependencyId);
+    } else if (response.dependencies.length <= 1) {
+      matched = response.dependencies[0];
+    } else {
+      // Older peers return the full list ordered active-first; pick the most
+      // recently updated row so immediately delivered or reused waits match.
+      matched = response.dependencies.reduce<ThreadDependency | undefined>((best, candidate) => {
+        if (!best) return candidate;
+        if (candidate.updatedAt !== best.updatedAt) return candidate.updatedAt > best.updatedAt ? candidate : best;
+        return candidate.createdAt > best.createdAt ? candidate : best;
+      }, undefined);
+    }
     return {
       dependencies: matched ? [stripContinuationField(matched)] : [],
       ...(response.recoveryProtection && matched?.conditions[0]?.when === "compaction_completed"

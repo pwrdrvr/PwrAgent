@@ -362,4 +362,90 @@ describe("Rule 2: duplicate active ci_run and single-condition dependency dedupl
       fixture.cleanup();
     }
   });
+
+  it("does not silently drop holdMerge or success wakeup when deduping active ci_run waits", async () => {
+    const fixture = createDependencyFixture();
+    try {
+      // A failure-only wait must not swallow a full success+failure wait for the same run.
+      const failureOnly = await fixture.coordinator.manage({
+        action: "create",
+        backend: "codex",
+        threadId: "consumer",
+        wakeOn: "failure",
+        conditions: [{ backend: "codex", threadId: "", when: "ci_run", ciRun: { url: RUN_URL } }],
+        continuation: "Alert on failure.",
+      }, undefined, AGENT_ACTOR);
+      const wakeOnAll = await fixture.coordinator.manage({
+        action: "create",
+        backend: "codex",
+        threadId: "consumer",
+        conditions: [{ backend: "codex", threadId: "", when: "ci_run", ciRun: { url: RUN_URL } }],
+        continuation: "Proceed after pass or fail.",
+      }, undefined, AGENT_ACTOR);
+      expect(wakeOnAll.dependencies[0]!.id).not.toBe(failureOnly.dependencies[0]!.id);
+      expect(fixture.store.active()).toHaveLength(2);
+
+      // A non-merge-holding wait must not swallow a holdMerge: true wait for the same run.
+      const holdMerge = await fixture.coordinator.manage({
+        action: "create",
+        backend: "codex",
+        threadId: "consumer",
+        holdMerge: true,
+        conditions: [{ backend: "codex", threadId: "", when: "ci_run", ciRun: { url: RUN_URL } }],
+        continuation: "Block merge until run finishes.",
+      }, undefined, AGENT_ACTOR);
+      expect(holdMerge.dependencies[0]!.id).not.toBe(wakeOnAll.dependencies[0]!.id);
+      expect(fixture.store.active()).toHaveLength(3);
+
+      // On success, the full wait and holdMerge wait wake, while failure-only ends quietly.
+      await fixture.coordinator.handleCiRunObservation(RUN_URL, observation({ status: "completed", conclusion: "success" }));
+      expect(fixture.submit).toHaveBeenCalledTimes(2);
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it("scaling audit: default agent list reads O(active) SQLite rows regardless of history size (20, 40, 80)", async () => {
+    const fixture = createDependencyFixture();
+    try {
+      const readCounts: number[] = [];
+      for (const historySize of [20, 40, 80]) {
+        fixture.db.raw.prepare("DELETE FROM thread_dependencies").run();
+        seedHistory(fixture.store, "consumer", historySize, 2_000);
+        await fixture.coordinator.manage({
+          action: "create",
+          backend: "codex",
+          threadId: "consumer",
+          conditions: [{ backend: "codex", threadId: "worker", when: "marked_done" }],
+          continuation: "Active wait",
+        }, undefined, AGENT_ACTOR);
+
+        let decodedRows = 0;
+        const originalParse = JSON.parse;
+        const parseSpy = vi.spyOn(JSON, "parse").mockImplementation((text, reviver) => {
+          const parsed = originalParse(text, reviver);
+          if (parsed && typeof parsed === "object" && "conditions" in parsed && "status" in parsed) {
+            decodedRows++;
+          }
+          return parsed;
+        });
+        try {
+          const res = await fixture.coordinator.manage({
+            action: "list",
+            backend: "codex",
+            threadId: "consumer",
+          }, undefined, AGENT_ACTOR);
+          expect(res.dependencies).toHaveLength(1);
+        } finally {
+          parseSpy.mockRestore();
+        }
+        readCounts.push(decodedRows);
+      }
+      // Must stay constant at 1 active row decoded (+ 1 from dependents() active scan = 2),
+      // never growing with historySize (20, 40, 80).
+      expect(readCounts).toEqual([2, 2, 2]);
+    } finally {
+      fixture.cleanup();
+    }
+  });
 });
