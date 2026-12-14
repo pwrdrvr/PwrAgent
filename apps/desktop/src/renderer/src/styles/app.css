@@ -17017,7 +17017,10 @@ button.stack-display__thread,
   flex: 1;
   min-width: 0;
   min-height: 0;
-  overflow: hidden;
+  /* `clip` for the reason `.settings-nav` gives: this box holds the nav's
+     masthead, and a scrolled `hidden` box would carry it out from under
+     the stoplights. */
+  overflow: clip;
 }
 
 .automations-screen {
@@ -17026,7 +17029,7 @@ button.stack-display__thread,
   flex: 1;
   min-width: 0;
   min-height: 0;
-  overflow: hidden;
+  overflow: clip;
 }
 
 /* On macOS the nav's masthead carries the brand lockup at x=96, behind the
@@ -17722,7 +17725,17 @@ button.stack-display__thread,
   padding: 0 8px 10px;
   border-right: 1px solid var(--border-subtle);
   background: var(--bg-sidebar);
-  overflow: hidden;
+  /* `clip`, not `hidden`. A `hidden` box is still a scroll container: no
+     scrollbar and no wheel, but keyboard focus, `scrollIntoView`, and a
+     `scrollTop` write all scroll it. Once the pinned rows outgrow the nav
+     (a short window at high zoom), Tab into the search field scrolled the
+     whole nav, slid the masthead up out of the window, and parked Exit
+     Settings under the stoplights. A clipping box cannot scroll at all; the
+     section list keeps its own scroller below. Not a scroll container, the
+     nav's automatic minimum height is its content again, so `min-height: 0`
+     lets the grid row keep it at the window's height. */
+  min-height: 0;
+  overflow: clip;
 }
 
 /* Masthead — brand + stoplight gutter. Borrows the

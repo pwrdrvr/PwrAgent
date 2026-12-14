@@ -1,5 +1,6 @@
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test, type Page } from "@playwright/test";
+import { MACOS_TRAFFIC_LIGHT_POSITION } from "../src/main/shell/macos-window-chrome";
 import { runAxeAudit } from "./axe-audit";
 
 // The real Settings nav (settings-nav-fixture.tsx), measured in Chromium.
@@ -193,6 +194,93 @@ for (const height of [1100, 640]) {
     }
     expect(visited).toBeGreaterThan(20);
     expect(escapes).toEqual([]);
+  });
+}
+
+// The stoplight group macOS floats over the nav's top-left corner: three 14px
+// buttons at a 20px pitch, so 60px wide from MACOS_TRAFFIC_LIGHT_POSITION.
+const STOPLIGHTS = {
+  left: MACOS_TRAFFIC_LIGHT_POSITION.x,
+  top: MACOS_TRAFFIC_LIGHT_POSITION.y,
+  right: MACOS_TRAFFIC_LIGHT_POSITION.x + 60,
+  bottom: MACOS_TRAFFIC_LIGHT_POSITION.y + 14,
+};
+
+// What the operator sees under the stoplights, read after every way the nav
+// can be moved without a scrollbar: keyboard focus and scripted
+// `scrollIntoView` both scroll an `overflow: hidden` box, and so does a
+// plain `scrollTop` write.
+async function readStoplightBand(page: Page, stoplights: typeof STOPLIGHTS) {
+  return page.locator(".settings-nav").evaluate((nav, lights) => {
+    const masthead = nav.querySelector(".settings-nav__masthead")!;
+    const exit = nav.querySelector(".settings-nav__exit")!;
+    const band = masthead.getBoundingClientRect();
+    const exitBox = exit.getBoundingClientRect();
+    const centreY = (lights.top + lights.bottom) / 2;
+    const chain: HTMLElement[] = [];
+    for (let node: HTMLElement | null = nav as HTMLElement; node; node = node.parentElement) chain.push(node);
+    return {
+      mastheadTop: band.top,
+      mastheadHeight: band.height,
+      // How far Exit reaches into the stoplight rectangle: 0 when clear.
+      exitOverlap: Math.max(0, Math.min(exitBox.bottom, lights.bottom) - Math.max(exitBox.top, lights.top))
+        * Math.max(0, Math.min(exitBox.right, lights.right) - Math.max(exitBox.left, lights.left)),
+      // Every button's centre must land on the masthead, the drag region the
+      // stoplights are drawn over, never on a control.
+      hits: [0, 1, 2].map((index) => {
+        const hit = document.elementFromPoint(lights.left + 7 + index * 20, centreY);
+        return hit != null && masthead.contains(hit);
+      }),
+      // The nav and every box above it: a non-zero offset anywhere in that
+      // chain carries the masthead with it.
+      scrolled: chain.filter((node) => node.scrollTop !== 0).map((node) => node.className || node.tagName),
+    };
+  }, stoplights);
+}
+
+// 100px is below the nav's pinned rows (masthead, Exit, search: 128px), so
+// the nav overflows and the scroll has somewhere to go: that is a small
+// window at high zoom. The other heights are the full window and its
+// 640px minimum, where nothing should move either.
+for (const height of [100, 128, 640, 1100]) {
+  test(`the masthead stays pinned under the stoplights and Exit clears them at ${height}px`, async ({ page }) => {
+    await page.setViewportSize({ width: 1200, height });
+    await page.goto("/settings-nav.html?theme=dark");
+    await expect(page.locator(".settings-nav__exit")).toBeVisible();
+    await waitForSettingsLayout(page);
+    const expectClear = async (after: string) => {
+      const band = await readStoplightBand(page, STOPLIGHTS);
+      expect(band, after).toEqual({
+        mastheadTop: 0,
+        mastheadHeight: 40,
+        exitOverlap: 0,
+        hits: [true, true, true],
+        scrolled: [],
+      });
+    };
+
+    await expectClear("on open");
+    // Keyboard focus walks Exit, the search field, and into the section
+    // list; focusing a control below the fold scrolls its clipping ancestors.
+    for (let step = 0; step < 4; step += 1) {
+      await page.keyboard.press("Tab");
+      await expectClear(`after Tab ${step + 1}`);
+    }
+    // A reveal aligns its target to the top, then the bottom, of every
+    // scrolling ancestor it can move.
+    for (const block of ["start", "end"] as const) {
+      await page.locator(".settings-nav").evaluate((nav, align) => {
+        for (const target of nav.querySelectorAll<HTMLElement>(".settings-search, .settings-nav__button")) {
+          target.scrollIntoView({ block: align });
+        }
+      }, block);
+      await expectClear(`after scrollIntoView({ block: "${block}" })`);
+    }
+    // And a script that writes the offset directly, on every ancestor.
+    await page.locator(".settings-nav").evaluate((nav) => {
+      for (let node: Element | null = nav; node; node = node.parentElement) node.scrollTop = 1_000_000;
+    });
+    await expectClear("after scrollTop writes");
   });
 }
 

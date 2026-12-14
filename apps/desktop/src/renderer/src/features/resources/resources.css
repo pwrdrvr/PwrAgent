@@ -12,7 +12,8 @@
   flex: 1;
   min-width: 0;
   min-height: 0;
-  overflow: hidden;
+  /* Holds the shared `.settings-nav` masthead; see that rule for `clip`. */
+  overflow: clip;
   background: var(--bg-app);
 }
 

@@ -3420,9 +3420,14 @@ describe("Tangerine Terminal theme contract", () => {
     // scroll container of its own or its tail is simply unreachable at
     // the 640px minimum window height. The nav must KEEP clipping — the
     // fix is the inner lane, not `overflow: auto` on the nav, which would
-    // scroll the brand out from under the stoplights.
+    // scroll the brand out from under the stoplights. It clips with `clip`,
+    // not `hidden`: a `hidden` box still scrolls for focus, `scrollIntoView`
+    // and `scrollTop`, which slid Exit Settings under the stoplights on a
+    // short window (renderer-layout/settings-nav.spec.ts). Not a scroll
+    // container, it needs `min-height: 0` to stay inside its grid row.
     const nav = extractRuleBody(css, ".settings-nav");
-    expect(nav).toContain("overflow: hidden;");
+    expect(nav).toContain("overflow: clip;");
+    expect(nav).toContain("min-height: 0;");
 
     const lane = extractRuleBody(css, ".settings-nav__sections");
     expect(lane).toContain("overflow-y: auto;");
