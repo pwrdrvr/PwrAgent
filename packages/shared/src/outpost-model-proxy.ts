@@ -85,6 +85,7 @@ export type OutpostModelProxyStatusCode =
   | "disabled"
   | "standby"
   | "federation_disabled"
+  | "no_enrolled_outposts"
   | "missing_api_key"
   | "api_key_unreadable"
   | "api_key_ineligible"
@@ -95,6 +96,21 @@ export type OutpostModelProxyStatusCode =
   | "duplicate_placeholder"
   | "bind_failed";
 
+export type OutpostModelProxyProvisioningReason =
+  | "outpost_outdated"
+  | "not_enrolled_gateway"
+  | "gateway_outdated"
+  | "contained_host"
+  | "legacy_outpost_identity";
+
+export type OutpostModelProxyListenerRejection = {
+  listenHost: string;
+  listenPort: number;
+  rejectedCount: number;
+  lastReason: string;
+  lastRejectedAt: number;
+};
+
 export type OutpostModelProxyStatusEntry = {
   id: string;
   name: string;
@@ -103,6 +119,7 @@ export type OutpostModelProxyStatusEntry = {
   authorizedPeerRole?: FederationPeerRole;
   authorizedPeerConnected?: boolean;
   provisioning?: "offline" | "manual" | "pending" | "synced" | "failed" | "conflict";
+  provisioningReason?: OutpostModelProxyProvisioningReason;
   provisionedAt?: number;
   provisioningError?: string;
   upstreamOrigin: string;
@@ -124,6 +141,8 @@ export type OutpostModelProxyStatusEntry = {
 
 export type OutpostModelProxyRuntimeSnapshot = {
   proxies: OutpostModelProxyStatusEntry[];
+  /** Listener-level rejections where no route matched (e.g. stale/wrong placeholder token). */
+  listenerRejections?: OutpostModelProxyListenerRejection[];
 };
 
 export function isValidOutpostModelProxyId(value: unknown): value is string {
@@ -623,4 +642,365 @@ export function parseLegacyOutpostModelProxyInput(rawInput: string): LegacyOutpo
  */
 export function redactOutpostModelProxyPath(rawUrl: string | undefined): string {
   return (rawUrl || "").replace(/^\/[^/?#]+/u, "/<token>");
+}
+
+const STRICT_SEMVER_PATTERN = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/u;
+export const MIN_OUTPOST_MODEL_SYNC_VERSION = "1.6.20";
+
+/**
+ * Validate a strict semver string (`major.minor.patch[-prerelease]`), excluding `"latest"`.
+ */
+export function isStrictOutpostSemver(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  return STRICT_SEMVER_PATTERN.test(value.trim());
+}
+
+/**
+ * Validate a target version for Outpost self-update (`"latest"` or strict semver).
+ * Never allows npm flags, URLs, git refs, or shell metacharacters.
+ */
+export function isValidOutpostUpdateTargetVersion(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  return trimmed === "latest" || STRICT_SEMVER_PATTERN.test(trimmed);
+}
+
+/**
+ * Compare two strict semver strings (`major.minor.patch[-prerelease]`).
+ * Returns -1 when left < right, 0 when equal, 1 when left > right, or undefined if either is unparseable.
+ */
+export function compareOutpostVersions(
+  left: string | undefined,
+  right: string | undefined,
+): -1 | 0 | 1 | undefined {
+  if (!left || !right) return undefined;
+  const a = STRICT_SEMVER_PATTERN.exec(left.trim());
+  const b = STRICT_SEMVER_PATTERN.exec(right.trim());
+  if (!a || !b) return undefined;
+  for (let i = 1; i <= 3; i += 1) {
+    const na = Number(a[i]);
+    const nb = Number(b[i]);
+    if (na < nb) return -1;
+    if (na > nb) return 1;
+  }
+  const preA = a[4];
+  const preB = b[4];
+  if (!preA && !preB) return 0;
+  if (!preA) return 1;
+  if (!preB) return -1;
+  const partsA = preA.split(".");
+  const partsB = preB.split(".");
+  const len = Math.max(partsA.length, partsB.length);
+  for (let i = 0; i < len; i += 1) {
+    const pa = partsA[i];
+    const pb = partsB[i];
+    if (pa === undefined) return -1;
+    if (pb === undefined) return 1;
+    const numA = /^\d+$/u.test(pa) ? Number(pa) : undefined;
+    const numB = /^\d+$/u.test(pb) ? Number(pb) : undefined;
+    if (numA !== undefined && numB !== undefined) {
+      if (numA < numB) return -1;
+      if (numA > numB) return 1;
+    } else if (numA !== undefined) {
+      return -1;
+    } else if (numB !== undefined) {
+      return 1;
+    } else if (pa < pb) {
+      return -1;
+    } else if (pa > pb) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+export type OutpostDiagnosticPeer = {
+  id: string;
+  label: string;
+  role: "gateway" | "client" | "dual";
+  permissionRole?: FederationPeerRole;
+  status: string;
+  capabilities: readonly string[];
+  canRevoke?: boolean;
+  revokedAt?: number;
+  host?: {
+    appVersion?: string;
+    platform?: string;
+    outpost?: {
+      kind: "outpost";
+      installKind?: "docker" | "npm" | "unknown";
+      selfUpdateSupported?: boolean;
+    };
+  };
+};
+
+/**
+ * Older Outposts (prior to advertising `host.outpost`) still identify themselves
+ * by declaring containment (`permissionRole === "contained"`) while lacking
+ * `outpost_model_sync_v1`. Require an active connection (offline directory entries
+ * may omit capabilities) and exclude Windows (headless Outposts support Linux/macOS).
+ * Never use this to grant auto-sync — only to surface upgrade and setup diagnostics.
+ */
+export function isLikelyLegacyOutpostPeer(peer: OutpostDiagnosticPeer): boolean {
+  return (
+    peer.role !== "gateway"
+    && !peer.revokedAt
+    && peer.status === "connected"
+    && peer.host?.platform !== "win32"
+    && peer.host?.outpost?.kind !== "outpost"
+    && peer.permissionRole === "contained"
+    && !(peer.capabilities ?? []).includes("outpost_model_sync_v1")
+  );
+}
+
+export function isOutpostDiagnosticPeer(peer: OutpostDiagnosticPeer): boolean {
+  return (
+    !peer.revokedAt
+    && peer.status !== "revoked"
+    && (peer.host?.outpost?.kind === "outpost" || isLikelyLegacyOutpostPeer(peer))
+  );
+}
+
+export type OutpostSetupDiagnosticCode =
+  | "unmatched_placeholder_rejection"
+  | "client_mode_topology"
+  | "all_outposts_no_enrolled_peers"
+  | "outpost_outdated"
+  | "gateway_outdated"
+  | "sibling_outpost_not_directly_enrolled"
+  | "provider_id_conflict";
+
+export type OutpostSetupDiagnostic = {
+  id: string;
+  code: OutpostSetupDiagnosticCode;
+  severity: "error" | "warning";
+  title: string;
+  detail: string;
+  remediation?: string;
+  peerId?: string;
+  peerLabel?: string;
+  action?: "switch_to_dual" | "update_outpost";
+  upgradeCommand?: string;
+  /** Longer how-to, shown behind a disclosure so the summary stays one line. */
+  steps?: string[];
+  targetVersion?: string;
+};
+
+export function diagnoseOutpostModelProxySetup(input: {
+  federationMode: "disabled" | "client" | "gateway" | "dual";
+  localAppVersion?: string;
+  localMemberRole?: FederationPeerRole;
+  gatewayId?: string;
+  peers: readonly OutpostDiagnosticPeer[];
+  proxies: readonly Pick<OutpostModelProxyConfig, "id" | "name" | "enabled" | "allOutposts" | "authorizedPeerId" | "additionalPeerIds" | "listenHost" | "listenPort">[];
+  runtime?: OutpostModelProxyRuntimeSnapshot;
+}): OutpostSetupDiagnostic[] {
+  const diagnostics: OutpostSetupDiagnostic[] = [];
+  const activeProxies = input.proxies.filter((proxy) => proxy.enabled !== false);
+  const gatewayPeer = input.peers.find((peer) =>
+    (input.gatewayId && peer.id === input.gatewayId) || peer.role === "gateway");
+  const gatewayLabel = gatewayPeer?.label || "your Federation gateway";
+
+  // 1. Unmatched placeholder / path rejections on active listeners (HTTP 403).
+  for (const rejection of input.runtime?.listenerRejections ?? []) {
+    if (rejection.rejectedCount <= 0) continue;
+    const endpoint = `${rejection.listenHost}:${rejection.listenPort}`;
+    diagnostics.push({
+      id: `unmatched:${endpoint}`,
+      code: "unmatched_placeholder_rejection",
+      severity: "error",
+      title: `${endpoint} rejected ${rejection.rejectedCount} request${rejection.rejectedCount === 1 ? "" : "s"} (HTTP 403)`,
+      detail: "An Outpost called with a placeholder token this host doesn't recognize. Its config.toml likely holds an old or mistyped token.",
+      remediation: "Import the Outpost's current token, or rotate the token and copy the new provider entry to the Outpost.",
+    });
+  }
+
+  // Classify active Outpost peers (both modern `host.outpost` and legacy contained Outposts).
+  const outpostPeers = input.peers.filter((peer) =>
+    peer.id !== input.gatewayId && isOutpostDiagnosticPeer(peer));
+  const enrolledOutposts = outpostPeers.filter((peer) =>
+    peer.canRevoke === true && peer.host?.outpost?.kind === "outpost");
+  const siblingOutposts = outpostPeers.filter((peer) => !peer.canRevoke);
+  const hasAllOutpostsProxy = activeProxies.some((proxy) => proxy.allOutposts === true);
+
+  // 2. Client-mode machine trying to share/serve Outposts (e.g., Docker running on a Client laptop).
+  if (
+    input.federationMode === "client"
+    && (activeProxies.length > 0 || siblingOutposts.length > 0)
+  ) {
+    const contained = input.localMemberRole === "contained";
+    diagnostics.push({
+      id: "topology:client-mode",
+      code: "client_mode_topology",
+      severity: activeProxies.length > 0 ? "error" : "warning",
+      title: "Client mode can't configure Outposts",
+      detail: `This machine is a Federation client, so its Outposts enroll on ${gatewayLabel} and only ${gatewayLabel} can sync models to them.${hasAllOutpostsProxy ? " \"All enrolled Outposts\" matches none here, so the proxy port is closed." : ""}`,
+      remediation: contained
+        ? `This machine is also contained, so it can't host Outpost model proxies. Share the provider from ${gatewayLabel}.`
+        : `Switch to Dual mode to enroll local Outposts here while staying connected to ${gatewayLabel}, or share the provider from ${gatewayLabel}.`,
+      ...(contained
+        ? {}
+        : {
+            action: "switch_to_dual" as const,
+            steps: [
+              `Switch to Dual mode. This machine stays connected to ${gatewayLabel}.`,
+              "Create an invite here and re-enroll the Outpost against this machine (host.docker.internal from Docker).",
+              `Outposts enrolled here are managed from here, not through ${gatewayLabel}.`,
+              `To keep the Outpost on ${gatewayLabel} instead, share the provider from ${gatewayLabel} and point the Outpost egress relay's port 8787 at it.`,
+            ],
+          }),
+    });
+  } else if (
+    (input.federationMode === "gateway" || input.federationMode === "dual")
+    && hasAllOutpostsProxy
+    && enrolledOutposts.length === 0
+  ) {
+    // 3. Gateway/Dual mode with `all_outposts = true` but zero enrolled modern Outposts.
+    const hasLegacyEnrolled = outpostPeers.some((peer) => peer.canRevoke === true && isLikelyLegacyOutpostPeer(peer));
+    diagnostics.push({
+      id: "topology:all-outposts-empty",
+      code: "all_outposts_no_enrolled_peers",
+      severity: "error",
+      title: hasLegacyEnrolled ? "Enrolled Outposts are too old to sync" : "No Outposts enrolled here yet",
+      detail: hasLegacyEnrolled
+        ? "\"All enrolled Outposts\" serves only Outposts that report their identity, and the one enrolled here runs an older build. The proxy port is closed."
+        : "\"All enrolled Outposts\" has nothing to serve, so the proxy port is closed.",
+      remediation: hasLegacyEnrolled
+        ? `Update the Outpost to PwrAgent ${input.localAppVersion ?? MIN_OUTPOST_MODEL_SYNC_VERSION}+, or grant it to this proxy by hand.`
+        : "Enroll an Outpost on this machine and it is configured automatically.",
+    });
+  }
+
+  const trimmedLocalVersion = typeof input.localAppVersion === "string"
+    ? input.localAppVersion.trim()
+    : undefined;
+  const targetVersion = trimmedLocalVersion && isStrictOutpostSemver(trimmedLocalVersion)
+    ? trimmedLocalVersion
+    : undefined;
+
+  // 4. Outdated upstream gateway (cannot auto-sync Outposts enrolled on it).
+  if (
+    gatewayPeer
+    && gatewayPeer.status === "connected"
+    && !(gatewayPeer.capabilities ?? []).includes("outpost_model_sync_v1")
+    && (activeProxies.length > 0 || siblingOutposts.length > 0)
+  ) {
+    const gwVersion = gatewayPeer.host?.appVersion;
+    diagnostics.push({
+      id: `gateway-outdated:${gatewayPeer.id}`,
+      code: "gateway_outdated",
+      severity: "warning",
+      title: `Update ${gatewayLabel} to sync Outposts`,
+      detail: `${gatewayLabel} ${gwVersion ? `runs v${gwVersion}` : "runs an older build"}. Automatic Outpost model sync needs PwrAgent ${MIN_OUTPOST_MODEL_SYNC_VERSION} or later.`,
+      remediation: `Update PwrAgent on ${gatewayLabel} to ${targetVersion ? `v${targetVersion}` : `v${MIN_OUTPOST_MODEL_SYNC_VERSION}+`} before sharing providers from it.`,
+      peerId: gatewayPeer.id,
+      peerLabel: gatewayLabel,
+    });
+  }
+
+  // 5. Outdated Outpost peers (missing `outpost_model_sync_v1`, missing `host.outpost`, or older `appVersion`).
+  for (const peer of outpostPeers) {
+    const caps = peer.capabilities ?? [];
+    const missingSync = peer.status === "connected" && !caps.includes("outpost_model_sync_v1");
+    const legacyIdentity = peer.host?.outpost?.kind !== "outpost";
+    const peerVersion = peer.host?.appVersion;
+    const versionBehind = Boolean(
+      peerVersion
+      && targetVersion
+      && compareOutpostVersions(peerVersion, targetVersion) === -1,
+    );
+    if (!missingSync && !legacyIdentity && !versionBehind) continue;
+
+    const installKind = peer.host?.outpost?.installKind ?? "unknown";
+    const canSelfUpdate = Boolean(
+      input.localMemberRole !== "contained"
+      && peer.canRevoke
+      && peer.status === "connected"
+      && !legacyIdentity
+      && installKind !== "docker"
+      && caps.includes("outpost_self_update_v1")
+      && peer.host?.outpost?.selfUpdateSupported !== false,
+    );
+    const desiredLabel = targetVersion ? `v${targetVersion}` : `v${MIN_OUTPOST_MODEL_SYNC_VERSION}+`;
+    const npmSpec = targetVersion ? `pwragent@${targetVersion}` : "pwragent@latest";
+    // The Outpost Dockerfile copies `pwragent.tgz`; npm pack names the archive
+    // after the resolved version and prints that name last, so stage it.
+    const upgradeCommand = installKind === "docker" || legacyIdentity
+      ? `mv "$(npm pack ${npmSpec} | tail -n 1)" pwragent.tgz && docker build -t pwragent-outpost:${targetVersion ?? "latest"} .`
+      : `npm install -g ${npmSpec}`;
+    const whyNoSelfUpdate = installKind === "docker"
+      ? "Docker Outposts can't update in place. Rebuild the image on its Docker host, then recreate the container with the same volume."
+      : input.localMemberRole === "contained"
+        ? "Remote updates must be started from a full Federation gateway host."
+        : !peer.canRevoke
+          ? `Remote updates must be started from ${gatewayLabel}, where it is enrolled.`
+          : peer.status !== "connected"
+            ? `Wait for ${peer.label} to reconnect, or upgrade it on its host.`
+            : peer.host?.outpost?.selfUpdateSupported === false
+              ? "Remote update is off here, or the Outpost lacks a service manager that restarts it or a writable npm prefix. Upgrade it on its host."
+              : "This build predates remote update. Upgrade it once on its host; later updates can run from here.";
+    const cannotSync = missingSync || legacyIdentity;
+    // A build at or past the sync release that still withholds sync is not
+    // "too old"; say what is missing instead of naming a version it already has.
+    const atSyncRelease = peerVersion !== undefined
+      && (compareOutpostVersions(peerVersion, MIN_OUTPOST_MODEL_SYNC_VERSION) ?? -1) >= 0;
+
+    diagnostics.push({
+      id: `outpost-outdated:${peer.id}`,
+      code: "outpost_outdated",
+      severity: cannotSync ? "error" : "warning",
+      title: cannotSync ? `${peer.label} can't sync models` : `Update available for ${peer.label}`,
+      detail: cannotSync
+        ? atSyncRelease
+          ? `It runs v${peerVersion} but doesn't offer automatic model sync.`
+          : `${peerVersion ? `It runs v${peerVersion}. ` : ""}Automatic model sync needs PwrAgent ${MIN_OUTPOST_MODEL_SYNC_VERSION} or later.`
+        : `It runs v${peerVersion}; this host runs ${desiredLabel}.`,
+      remediation: canSelfUpdate
+        ? `Update installs PwrAgent ${desiredLabel} on ${peer.label} and restarts it.`
+        : whyNoSelfUpdate,
+      peerId: peer.id,
+      peerLabel: peer.label,
+      ...(canSelfUpdate ? { action: "update_outpost" as const } : {}),
+      upgradeCommand,
+      ...(targetVersion ? { targetVersion } : {}),
+    });
+  }
+
+  // 6. Sibling Outposts visible from a Gateway/Dual host (enrolled on a different gateway).
+  if (input.federationMode === "dual" && siblingOutposts.length > 0 && activeProxies.length > 0) {
+    for (const peer of siblingOutposts) {
+      diagnostics.push({
+        id: `sibling:${peer.id}`,
+        code: "sibling_outpost_not_directly_enrolled",
+        severity: "warning",
+        title: `${peer.label} is managed by ${gatewayLabel}`,
+        detail: `It is enrolled on ${gatewayLabel}, so this machine won't configure it automatically.`,
+        remediation: "To manage it here, re-enroll it with an invite from this machine.",
+        steps: [
+          "Create an invite on this machine.",
+          `Re-enroll ${peer.label} with it, pointing its egress ports 47833 and 8787 at host.docker.internal.`,
+        ],
+        peerId: peer.id,
+        peerLabel: peer.label,
+      });
+    }
+  }
+
+  // 7. Provider ID conflicts on synced Outposts (leftover manual `[[models.codex.providers]]` block).
+  for (const grant of input.runtime?.proxies ?? []) {
+    if (grant.provisioning !== "conflict") continue;
+    const label = grant.authorizedPeerLabel ?? grant.authorizedPeerId;
+    diagnostics.push({
+      id: `conflict:${grant.id}:${grant.authorizedPeerId}`,
+      code: "provider_id_conflict",
+      severity: "error",
+      title: `Provider "${grant.id}" is taken on ${label}`,
+      detail: "Its config.toml already defines a provider with this ID (or Codex reserves it), so sync won't overwrite it.",
+      remediation: "Remove that [[models.codex.providers]] entry from the Outpost, then choose Sync now. Or give this proxy a different ID.",
+      peerId: grant.authorizedPeerId,
+      peerLabel: label,
+    });
+  }
+
+  return diagnostics;
 }

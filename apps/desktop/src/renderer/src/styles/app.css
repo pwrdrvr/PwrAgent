@@ -23463,6 +23463,211 @@ button.stack-display__thread,
   background: var(--bg-panel-elevated);
 }
 
+/* What stands between the operator and working Outpost model access: one
+   list above the proxies, sized like them, one row per finding. Each row says
+   what is wrong and what to do, with the action that does it in its own
+   column, so the title, detail and fix read as one block beside it. Severity
+   is the mark's shape and its accessible name, not only its color. */
+.outpost-proxy-diagnostics {
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-panel-elevated);
+}
+
+.outpost-proxy-diagnostics__list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.outpost-proxy-diagnostic {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr);
+  align-items: start;
+  column-gap: 10px;
+  padding: 12px;
+}
+
+.outpost-proxy-diagnostic--has-actions {
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+}
+
+.outpost-proxy-diagnostic:not(:first-child) {
+  border-top: 1px solid var(--border-subtle);
+}
+
+.outpost-proxy-diagnostic__mark {
+  display: flex;
+  /* The title's first line box: 13px at 1.4 is 18px; the mark is 16. */
+  padding-top: 1px;
+  color: var(--status-warning-text);
+}
+
+.outpost-proxy-diagnostic--error > .outpost-proxy-diagnostic__mark {
+  color: var(--danger-text);
+}
+
+.outpost-proxy-diagnostic__body {
+  min-width: 0;
+}
+
+.outpost-proxy-diagnostic__title {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.outpost-proxy-diagnostic__actions {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  padding-left: 2px;
+}
+
+.outpost-proxy-diagnostic__detail {
+  margin: 2px 0 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.outpost-proxy-diagnostic__confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.outpost-proxy-diagnostic__confirm > p {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+/* The command and its Copy share a row. A long command wraps inside its box
+   instead of scrolling: all of it stays readable, and a sideways scroller in a
+   card is a keyboard trap axe flags (scrollable-region-focusable). Copy takes
+   the exact string either way. */
+.outpost-proxy-command {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 8px;
+  min-width: 0;
+}
+
+.outpost-proxy-command__text {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  padding: 6px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.outpost-proxy-command > .button {
+  flex: 0 0 auto;
+}
+
+.outpost-proxy-diagnostic__feedback {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 8px 0 0;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.outpost-proxy-diagnostic__feedback > svg {
+  flex: 0 0 auto;
+  margin-top: 2px;
+}
+
+.outpost-proxy-diagnostic__feedback--ok {
+  color: var(--success-text);
+}
+
+/* "How to fix": the same quiet disclosure as a peer's Capabilities. */
+.outpost-proxy-diagnostic__steps {
+  margin-top: 6px;
+}
+
+.outpost-proxy-diagnostic__toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  /* 24px for WCAG 2.2 target-size. */
+  min-height: 24px;
+  margin-left: -4px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: var(--text-secondary);
+  font: 600 12px var(--font-sans);
+  text-align: left;
+  cursor: pointer;
+}
+
+.outpost-proxy-diagnostic__toggle:hover {
+  color: var(--text-primary);
+}
+
+.outpost-proxy-diagnostic__toggle:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.outpost-proxy-diagnostic__chevron {
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform 140ms ease;
+}
+
+.outpost-proxy-diagnostic__toggle[aria-expanded="true"] .outpost-proxy-diagnostic__chevron {
+  transform: rotate(45deg);
+}
+
+.outpost-proxy-diagnostic__step-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 4px 0 0;
+  padding-left: 18px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.outpost-proxy-diagnostic__step-list[hidden] {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .outpost-proxy-diagnostic__chevron {
+    transition: none;
+  }
+}
+
 .outpost-proxy-entry > .settings-pathrow {
   border: 0;
   background: transparent;
@@ -23478,6 +23683,22 @@ button.stack-display__thread,
   color: var(--text-secondary);
   font-size: 12px;
   line-height: 1.45;
+}
+
+/* One Outpost's grant: who, its sync state as a chip, then one detail. */
+.outpost-proxy-entry__peer {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.outpost-proxy-entry__detail {
+  min-width: 0;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.outpost-proxy-entry__action {
+  margin-left: auto;
 }
 
 .outpost-proxy-entry__result {

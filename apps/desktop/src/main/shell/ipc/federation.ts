@@ -43,6 +43,8 @@ import type {
   ReadOutpostModelProxiesResponse,
   SetOutpostModelProxyPlaceholderRequest,
   SetOutpostModelProxyPlaceholderResponse,
+  TriggerOutpostUpdateRequest,
+  TriggerOutpostUpdateResponse,
   ReadFederationInstanceLoadRequest,
   ReadFederationInstanceLoadResponse,
   ReadFederationDiagnosticsRequest,
@@ -84,6 +86,7 @@ import {
   FEDERATION_READ_OUTPOST_MODEL_PROXIES_CHANNEL,
   FEDERATION_RECONCILE_OUTPOST_MODEL_PROXIES_CHANNEL,
   FEDERATION_SET_OUTPOST_MODEL_PROXY_PLACEHOLDER_CHANNEL,
+  FEDERATION_TRIGGER_OUTPOST_UPDATE_CHANNEL,
   FEDERATION_REMOTE_PROJECT_CHANNEL,
   FEDERATION_GET_DIAGNOSTICS_CHANNEL,
   FEDERATION_READ_INSTANCE_LOAD_CHANNEL,
@@ -210,6 +213,7 @@ export function registerFederationIpcHandlers(): void {
   ipcMain.removeHandler(FEDERATION_READ_OUTPOST_MODEL_PROXIES_CHANNEL);
   ipcMain.removeHandler(FEDERATION_RECONCILE_OUTPOST_MODEL_PROXIES_CHANNEL);
   ipcMain.removeHandler(FEDERATION_SET_OUTPOST_MODEL_PROXY_PLACEHOLDER_CHANNEL);
+  ipcMain.removeHandler(FEDERATION_TRIGGER_OUTPOST_UPDATE_CHANNEL);
   ipcMain.removeHandler(FEDERATION_READ_INSTANCE_LOAD_CHANNEL);
   ipcMain.removeHandler(FEDERATION_GET_DIAGNOSTICS_CHANNEL);
   ipcMain.removeHandler(FEDERATION_GENERATE_INVITE_CHANNEL);
@@ -448,6 +452,18 @@ export function registerFederationIpcHandlers(): void {
       await getDesktopFederationRuntime().reconcileOutpostModelProxies(options?.retry === true),
   );
   ipcMain.handle(
+    FEDERATION_TRIGGER_OUTPOST_UPDATE_CHANNEL,
+    async (_event, request: TriggerOutpostUpdateRequest): Promise<TriggerOutpostUpdateResponse> => {
+      if (!request || !isFederationInstanceId(request.peerId)) {
+        throw new Error("Invalid Outpost update request.");
+      }
+      if (request.targetVersion !== undefined && typeof request.targetVersion !== "string") {
+        throw new Error("Invalid Outpost target version.");
+      }
+      return await getDesktopFederationRuntime().triggerOutpostUpdate(request);
+    },
+  );
+  ipcMain.handle(
     FEDERATION_SET_OUTPOST_MODEL_PROXY_PLACEHOLDER_CHANNEL,
     async (
       _event,
@@ -677,6 +693,7 @@ export function disposeFederationIpcHandlers(): void {
   ipcMain.removeHandler(FEDERATION_READ_OUTPOST_MODEL_PROXIES_CHANNEL);
   ipcMain.removeHandler(FEDERATION_RECONCILE_OUTPOST_MODEL_PROXIES_CHANNEL);
   ipcMain.removeHandler(FEDERATION_SET_OUTPOST_MODEL_PROXY_PLACEHOLDER_CHANNEL);
+  ipcMain.removeHandler(FEDERATION_TRIGGER_OUTPOST_UPDATE_CHANNEL);
   ipcMain.removeHandler(FEDERATION_READ_INSTANCE_LOAD_CHANNEL);
   ipcMain.removeHandler(FEDERATION_GET_DIAGNOSTICS_CHANNEL);
   ipcMain.removeHandler(FEDERATION_GENERATE_INVITE_CHANNEL);

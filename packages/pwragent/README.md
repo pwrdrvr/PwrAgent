@@ -27,6 +27,15 @@ its lifetime. `--codex-bin` selects the executable for this daemon; it refuses t
 launch another installation if that executable becomes unavailable. PwrAgent
 never provisions Codex credentials or reads its storage files.
 
+Its enrolled gateway can update an npm-installed Outpost (Settings → Federation →
+Outpost model access → Update Outpost). The Outpost installs the version, then
+exits with status 75 so its supervisor starts the new one. It offers this only
+when its npm prefix is writable and a supervisor will restart it: a systemd
+service (detected from `INVOCATION_ID`; the example unit's `Restart=on-failure`
+covers status 75), or `PWRAGENT_OUTPOST_SELF_UPDATE=on` for another supervisor
+that restarts a non-zero exit. `PWRAGENT_OUTPOST_SELF_UPDATE=off` turns it off.
+Docker Outposts never update in place; rebuild the image instead.
+
 The profile is under `$PWRAGENT_HOME/profiles/NAME` (default root `~/.pwragent`).
 Use the same account, root and profile for every local command. `serve` holds an
 exclusive OS lock on the private `state/headless/owner-lock.db` for its whole

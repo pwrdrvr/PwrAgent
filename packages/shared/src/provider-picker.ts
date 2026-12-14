@@ -277,13 +277,24 @@ export function describeCodexModelProviderEntry(entry: ProviderPickerEntry): {
       };
   }
   if (count === 0) {
+    const proxyRejected = catalog?.status === "unavailable"
+      && catalog.error !== undefined
+      && /^HTTP 403\b/u.test(catalog.error)
+      && /model key proxy/iu.test(catalog.error);
     return {
       description: catalog?.status === "unavailable" && catalog.error
-        ? `No models. Catalog unavailable: ${catalog.error}`
+        ? proxyRejected
+          ? "No models. The host proxy refused this Outpost's token (HTTP 403)."
+          : `No models. Catalog unavailable: ${catalog.error}`
         : catalog?.status === "pending"
           ? "No models yet. Reading its catalog."
           : "No models. List one in Settings.",
       disabled: true,
+      ...(proxyRejected
+        ? {
+            tooltip: `${catalog.error} This Outpost's placeholder token doesn't match the host's, or the host hasn't granted it access. Fix it on the host under Settings → Federation → Outpost model access.`,
+          }
+        : {}),
     };
   }
   const suffix = catalog?.status === "unavailable"

@@ -318,4 +318,336 @@ describe("OutpostModelProxiesSettings", () => {
     await waitFor(() => expect(setPlaceholder).toHaveBeenCalledTimes(2));
     expect(screen.queryByRole("alert")).toBeNull();
   });
+
+  it("alerts on Client-mode topology, outdated gateway/Outpost, and HTTP 403 rejections and offers Switch to Dual mode", async () => {
+    const onWriteConfig = vi.fn().mockResolvedValue(true);
+    const onSettingsChanged = vi.fn().mockResolvedValue(undefined);
+    const reconcile = vi.fn().mockResolvedValue({ proxies: [] });
+    const snapshot = makeSnapshot({
+      mode: { value: "client", source: "config" },
+      outpostModelProxies: [{
+        id: "refuseless",
+        name: "Refuseless",
+        enabled: true,
+        allOutposts: true,
+        authorizedPeerId: "",
+        codexProviderId: "refuseless",
+        upstreamUrl: "",
+        listenHost: "127.0.0.1",
+        listenPort: 8787,
+        hasApiKey: true,
+        hasPlaceholder: true,
+      }],
+    });
+    render(
+      <OutpostModelProxiesSettings
+        desktopApi={{
+          reconcileOutpostModelProxies: reconcile,
+          readAppMetadata: vi.fn().mockResolvedValue({ applicationVersion: "1.6.21" }),
+        }}
+        snapshot={snapshot}
+        gatewayId="pwr_gateway_1"
+        peers={[
+          {
+            id: "pwr_gateway_1",
+            label: "Harold-Mac-Mini-M4",
+            role: "gateway",
+            status: "connected",
+            capabilities: ["thread_navigation"],
+            canRevoke: false,
+          },
+          {
+            id: PEER_ID,
+            label: "Docker smoke outpost",
+            role: "client",
+            permissionRole: "contained",
+            status: "connected",
+            capabilities: ["thread_navigation"],
+            canRevoke: false,
+          },
+        ]}
+        initialRuntime={{
+          proxies: [],
+          listenerRejections: [{
+            listenHost: "127.0.0.1",
+            listenPort: 8787,
+            rejectedCount: 3,
+            lastReason: "bad_placeholder_or_path",
+            lastRejectedAt: 1_700_000_000_000,
+          }],
+        }}
+        saving={false}
+        onWriteConfig={onWriteConfig}
+        onSettingsChanged={onSettingsChanged}
+      />,
+    );
+
+    expect(screen.getByText(/Client mode can't configure Outposts/i)).toBeTruthy();
+    expect(screen.getByText(/rejected 3 requests \(HTTP 403\)/i)).toBeTruthy();
+    expect(screen.getByText(/Update Harold-Mac-Mini-M4 to sync Outposts/i)).toBeTruthy();
+    expect(screen.getByText(/Docker smoke outpost can't sync models/i)).toBeTruthy();
+    // Errors lead the list; advice follows.
+    const order = [...document.querySelectorAll("[data-outpost-diagnostic]")]
+      .map((element) => element.classList.contains("outpost-proxy-diagnostic--error"));
+    expect(order).toEqual([...order].sort((left, right) => Number(right) - Number(left)));
+
+    // Switching modes restarts Federation and opens a listener, so it asks
+    // first; Cancel writes nothing and returns focus to the button.
+    fireEvent.click(screen.getByRole("button", { name: "Switch to Dual mode" }));
+    const cancel = screen.getByRole("button", { name: "Cancel" });
+    expect(document.activeElement).toBe(cancel);
+    fireEvent.click(cancel);
+    expect(onWriteConfig).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Switch to Dual mode" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Switch to Dual mode" }));
+    fireEvent.click(screen.getByRole("button", { name: "Switch and restart" }));
+    await waitFor(() => expect(onWriteConfig).toHaveBeenCalledWith({ federation: { mode: "dual" } }));
+    expect(onSettingsChanged).toHaveBeenCalled();
+  });
+
+  it("offers Update Outpost for directly enrolled writable npm Outposts with outpost_self_update_v1", async () => {
+    const triggerOutpostUpdate = vi.fn().mockResolvedValue({
+      status: "updated",
+      currentVersion: "1.6.20",
+      targetVersion: "1.6.21",
+      restarting: true,
+      message: "Installed pwragent@1.6.21. Outpost is restarting now.",
+    });
+    render(
+      <OutpostModelProxiesSettings
+        desktopApi={{
+          readAppMetadata: vi.fn().mockResolvedValue({ applicationVersion: "1.6.21" }),
+          triggerOutpostUpdate,
+        }}
+        snapshot={makeSnapshot({ mode: { value: "dual", source: "config" } })}
+        peers={[
+          {
+            id: PEER_ID,
+            label: "Linux VM Outpost",
+            role: "client",
+            permissionRole: "contained",
+            status: "connected",
+            capabilities: ["outpost_model_sync_v1", "outpost_self_update_v1"],
+            canRevoke: true,
+            host: {
+              appVersion: "1.6.20",
+              outpost: {
+                kind: "outpost",
+                role: "remote_agent",
+                persistence: "disk_only",
+                retainUntil: null,
+                threadStorage: "owner",
+                installKind: "npm",
+                selfUpdateSupported: true,
+              },
+            },
+          },
+        ]}
+        saving={false}
+        onWriteConfig={vi.fn().mockResolvedValue(true)}
+        onSettingsChanged={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+
+    const updateButton = await screen.findByRole("button", { name: "Update Outpost" });
+    fireEvent.click(updateButton);
+    await waitFor(() =>
+      expect(triggerOutpostUpdate).toHaveBeenCalledWith({ peerId: PEER_ID, targetVersion: "1.6.21" }),
+    );
+    expect(await screen.findByText(/Installed pwragent@1.6.21/i)).toBeTruthy();
+  });
+
+  it("keeps a failed Outpost update recoverable: the error, Try again, and the command to run by hand", async () => {
+    const triggerOutpostUpdate = vi.fn()
+      .mockResolvedValueOnce({ status: "failed", message: "npm could not write /usr/local/lib/node_modules." })
+      .mockResolvedValueOnce({ status: "updated", restarting: true, message: "Installed pwragent@1.6.21." });
+    const reconcile = vi.fn().mockResolvedValue({ proxies: [] });
+    render(
+      <OutpostModelProxiesSettings
+        desktopApi={{
+          readAppMetadata: vi.fn().mockResolvedValue({ applicationVersion: "1.6.21" }),
+          triggerOutpostUpdate,
+          reconcileOutpostModelProxies: reconcile,
+        }}
+        snapshot={makeSnapshot({ mode: { value: "dual", source: "config" } })}
+        peers={[{
+          id: PEER_ID,
+          label: "Linux VM Outpost",
+          role: "client",
+          permissionRole: "contained",
+          status: "connected",
+          capabilities: ["outpost_model_sync_v1", "outpost_self_update_v1"],
+          canRevoke: true,
+          host: {
+            appVersion: "1.6.20",
+            outpost: {
+              kind: "outpost",
+              role: "remote_agent",
+              persistence: "disk_only",
+              retainUntil: null,
+              threadStorage: "owner",
+              installKind: "npm",
+              selfUpdateSupported: true,
+            },
+          },
+        }]}
+        initialRuntime={{
+          proxies: [{
+            id: "refuseless",
+            name: "Refuseless",
+            authorizedPeerId: PEER_ID,
+            authorizedPeerLabel: "Linux VM Outpost",
+            upstreamOrigin: "https://api.refuseless.invalid",
+            listenHost: "127.0.0.1",
+            listenPort: 8787,
+            boundPort: 8787,
+            state: "listening",
+            code: "listening",
+            provisioning: "conflict",
+            actionableMessage: "Conflict",
+            requestCount: 0,
+            rejectedCount: 0,
+          }],
+        }}
+        saving={false}
+        onWriteConfig={vi.fn().mockResolvedValue(true)}
+        onSettingsChanged={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+
+    const outdated = () => document.querySelector<HTMLElement>('[data-outpost-diagnostic="outpost_outdated"]')!;
+    // While remote update is available, the hand-run command stays out of the way.
+    await screen.findByRole("button", { name: "Update Outpost" });
+    expect(outdated().querySelector("pre")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Update Outpost" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toMatch(/npm could not write/);
+    expect(outdated().querySelector("pre")?.textContent).toBe("npm install -g pwragent@1.6.21");
+    expect(screen.getByRole("button", { name: /Copy command for Linux VM Outpost/ })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("Installed pwragent@1.6.21.")).toBeTruthy();
+    // A running update restarts the Outpost; nothing offers a second one.
+    expect(screen.queryByRole("button", { name: /Update Outpost|Try again/ })).toBeNull();
+
+    // A provider-ID conflict offers Sync now once the manual entry is gone.
+    fireEvent.click(screen.getByRole("button", { name: "Sync now" }));
+    await waitFor(() => expect(reconcile).toHaveBeenCalledWith({ retry: true }));
+  });
+
+  it("renders Switch to Dual mode errors when no draft editor is open", async () => {
+    const onWriteConfig = vi.fn().mockResolvedValue(false);
+    render(
+      <OutpostModelProxiesSettings
+        desktopApi={{ readAppMetadata: vi.fn().mockResolvedValue({ applicationVersion: "1.6.21" }) }}
+        snapshot={makeSnapshot({
+          mode: { value: "client", source: "config" },
+          outpostModelProxies: [{
+            id: "refuseless",
+            name: "Refuseless",
+            enabled: true,
+            allOutposts: true,
+            authorizedPeerId: "",
+            codexProviderId: "refuseless",
+            upstreamUrl: "",
+            listenHost: "127.0.0.1",
+            listenPort: 8787,
+            hasApiKey: true,
+            hasPlaceholder: true,
+          }],
+        })}
+        peers={[
+          {
+            id: "pwr_gateway-mac-mini",
+            label: "Gateway Mac",
+            role: "gateway",
+            status: "connected",
+            capabilities: ["outpost_model_sync_v1"],
+            canRevoke: false,
+          },
+        ]}
+        saving={false}
+        onWriteConfig={onWriteConfig}
+        onSettingsChanged={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Switch to Dual mode" }));
+    fireEvent.click(screen.getByRole("button", { name: "Switch and restart" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toMatch(/Could not switch Federation to Dual mode/i);
+  });
+
+  it("scopes Update Outpost feedback to the outdated diagnostic card when the same peer also has a conflict diagnostic", async () => {
+    const triggerOutpostUpdate = vi.fn().mockResolvedValue({
+      status: "updated",
+      currentVersion: "1.6.20",
+      targetVersion: "1.6.21",
+      restarting: true,
+      message: "Installed pwragent@1.6.21. Outpost is restarting now.",
+    });
+    render(
+      <OutpostModelProxiesSettings
+        desktopApi={{
+          readAppMetadata: vi.fn().mockResolvedValue({ applicationVersion: "1.6.21" }),
+          triggerOutpostUpdate,
+        }}
+        snapshot={makeSnapshot({ mode: { value: "dual", source: "config" } })}
+        peers={[
+          {
+            id: PEER_ID,
+            label: "Linux VM Outpost",
+            role: "client",
+            permissionRole: "contained",
+            status: "connected",
+            capabilities: ["outpost_model_sync_v1", "outpost_self_update_v1"],
+            canRevoke: true,
+            host: {
+              appVersion: "1.6.20",
+              outpost: {
+                kind: "outpost",
+                role: "remote_agent",
+                persistence: "disk_only",
+                retainUntil: null,
+                threadStorage: "owner",
+                installKind: "npm",
+                selfUpdateSupported: true,
+              },
+            },
+          },
+        ]}
+        initialRuntime={{
+          proxies: [{
+            id: "refuseless",
+            name: "Refuseless",
+            authorizedPeerId: PEER_ID,
+            authorizedPeerLabel: "Linux VM Outpost",
+            upstreamOrigin: "https://api.refuseless.invalid",
+            listenHost: "127.0.0.1",
+            listenPort: 8787,
+            boundPort: 8787,
+            state: "listening",
+            code: "listening",
+            provisioning: "conflict",
+            actionableMessage: "Conflict",
+            requestCount: 0,
+            rejectedCount: 0,
+          }],
+        }}
+        saving={false}
+        onWriteConfig={vi.fn().mockResolvedValue(true)}
+        onSettingsChanged={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+
+    const updateButton = await screen.findByRole("button", { name: "Update Outpost" });
+    fireEvent.click(updateButton);
+    const messages = await screen.findAllByText(/Installed pwragent@1.6.21/i);
+    expect(messages).toHaveLength(1);
+    const conflictCard = document.querySelector('[data-outpost-diagnostic="provider_id_conflict"]');
+    expect(conflictCard).not.toBeNull();
+    expect(conflictCard?.textContent).not.toMatch(/Installed pwragent@1.6.21/i);
+  });
 });

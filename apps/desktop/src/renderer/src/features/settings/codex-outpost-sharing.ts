@@ -1,4 +1,9 @@
-import { outpostProxyPeers, suggestOutpostModelProxyId, type OutpostModelProxyConfig } from "@pwragent/shared/outpost-model-proxy";
+import {
+  isOutpostDiagnosticPeer,
+  outpostProxyPeers,
+  suggestOutpostModelProxyId,
+  type OutpostModelProxyConfig,
+} from "@pwragent/shared/outpost-model-proxy";
 import type { FederationPeerSummary } from "@pwragent/shared/contracts/federation";
 
 // visiblePeers marks directory-only siblings as non-revocable. They can
@@ -6,6 +11,13 @@ import type { FederationPeerSummary } from "@pwragent/shared/contracts/federatio
 export function selectableOutposts(peers: readonly FederationPeerSummary[], gatewayId?: string) {
   return peers.filter((peer) => peer.canRevoke && peer.id !== gatewayId
     && peer.host?.outpost?.kind === "outpost" && peer.status !== "revoked" && !peer.revokedAt);
+}
+
+/** Outposts visible in Federation that are not directly enrolled on this host (siblings or legacy peers). */
+export function unselectableOutposts(peers: readonly FederationPeerSummary[], gatewayId?: string) {
+  const selectableIds = new Set(selectableOutposts(peers, gatewayId).map((peer) => peer.id));
+  return peers.filter((peer) =>
+    peer.id !== gatewayId && !selectableIds.has(peer.id) && isOutpostDiagnosticPeer(peer));
 }
 
 export type OutpostSharing = { mode: "off" | "selected" | "all"; ids: string[] };

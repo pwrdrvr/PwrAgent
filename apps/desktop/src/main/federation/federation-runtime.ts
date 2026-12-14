@@ -45,8 +45,16 @@ import {
   resolveFederatedCallerOrigin,
 } from "@pwragent/shared/provider-automation-policy";
 import { assertDesktopProviderAutomationAllowed } from "../settings/provider-automation-policy-service";
-import { OUTPOST_HOST_POLICY_CAPABILITY, OUTPOST_HOST_POLICY_METHOD, type FederationPeerRole,
-  type ReadOutpostHostPolicyResponse } from "@pwragent/shared/contracts/federation";
+import {
+  OUTPOST_HOST_POLICY_CAPABILITY,
+  OUTPOST_HOST_POLICY_METHOD,
+  OUTPOST_SELF_UPDATE_CAPABILITY,
+  OUTPOST_SELF_UPDATE_METHOD,
+  type FederationPeerRole,
+  type ReadOutpostHostPolicyResponse,
+  type TriggerOutpostUpdateRequest,
+  type TriggerOutpostUpdateResponse,
+} from "@pwragent/shared/contracts/federation";
 import { decodeOutpostHostPolicy, OUTPOST_HOST_POLICY_METHOD_CAPABILITIES, projectOutpostHostPolicy,
   registerOutpostHostPolicyHandler } from "./outpost-host-policy";
 import {
@@ -56,7 +64,17 @@ import {
 } from "./outpost-model-proxy-manager";
 import { OUTPOST_SYNC_CAPABILITY, OUTPOST_SYNC_METHOD, OutpostModelSync, registerOutpostModelSync,
   type ProxyDeclaration } from "./outpost-model-sync";
-import type { OutpostModelProxyRuntimeSnapshot } from "@pwragent/shared/outpost-model-proxy";
+import {
+  describeTriggerOutpostUpdateFailure,
+  normalizeTriggerOutpostUpdateReply,
+  registerOutpostSelfUpdate,
+} from "./outpost-self-update";
+import {
+  isStrictOutpostSemver,
+  isValidOutpostUpdateTargetVersion,
+  type OutpostModelProxyProvisioningReason,
+  type OutpostModelProxyRuntimeSnapshot,
+} from "@pwragent/shared/outpost-model-proxy";
 import { applicationHost as app, getOwnerHostServices, type RendererEventSink } from "../owner-host";
 import type { TerminalOutputSource } from "../terminal/terminal-output-reader";
 import { installOwnerEgressPolicy } from "./owner-egress-policy";
@@ -886,6 +904,7 @@ export const DEFAULT_CAPABILITIES: FederationCapability[] = [
   "member_role_declaration_v1",
   OUTPOST_HOST_POLICY_CAPABILITY,
   OUTPOST_SYNC_CAPABILITY,
+  OUTPOST_SELF_UPDATE_CAPABILITY,
   "contained_messaging_upload_v1",
   // Federation is a same-operator trust domain and turn_control already
   // permits code execution via agent turns, so the direct shell defaults to
@@ -2019,6 +2038,14 @@ export class DesktopFederationRuntime {
 
   private readonly outpostModelProxyManager = new OutpostModelProxyManager({
     readConfigs: () => this.readConfiguredOutpostModelProxies(),
+    readRawConfigs: () => {
+      try {
+        return getDesktopSettingsService().resolveOutpostModelProxies?.() ?? [];
+      } catch {
+        return [];
+      }
+    },
+    readFederationMode: () => this.readRuntimeConfig().mode,
     readPlaceholder: (proxyId) =>
       getDesktopSettingsService().readOutpostModelProxyPlaceholder(proxyId),
     readPlaceholders: () =>
@@ -2967,9 +2994,12 @@ export class DesktopFederationRuntime {
     if (this.sessionEnabledOverride === false) {
       health.unavailableReason = "Federation is stopped for this app instance.";
     }
-    const outpostModelProxies = this.outpostModelProxyManager.snapshot().proxies;
-    if (outpostModelProxies.length > 0) {
-      health.outpostModelProxies = outpostModelProxies;
+    const proxySnapshot = this.outpostModelProxyManager.snapshot();
+    if (proxySnapshot.proxies.length > 0) {
+      health.outpostModelProxies = proxySnapshot.proxies;
+    }
+    if (proxySnapshot.listenerRejections && proxySnapshot.listenerRejections.length > 0) {
+      health.outpostModelProxyRejections = proxySnapshot.listenerRejections;
     }
     return health;
   }
@@ -2981,6 +3011,74 @@ export class DesktopFederationRuntime {
   async reconcileOutpostModelProxies(retry = false): Promise<OutpostModelProxyRuntimeSnapshot> {
     if (retry) this.outpostSync.retry();
     return await this.outpostModelProxyManager.reconcile();
+  }
+
+  async triggerOutpostUpdate(request: TriggerOutpostUpdateRequest): Promise<TriggerOutpostUpdateResponse> {
+    if (localMemberRole() !== "full") {
+      return { status: "unsupported", message: "Only a full Federation host can trigger Outpost updates." };
+    }
+    if (!isAppStateInitialized()) {
+      return { status: "failed", message: "Federation state is not initialized yet." };
+    }
+    const peer = this.store().getPeer(request.peerId);
+    if (!peer || peer.revokedAt || peer.status === "revoked") {
+      const sibling = this.remotePeerDirectory.get(request.peerId);
+      if (sibling) {
+        return {
+          status: "unsupported",
+          currentVersion: sibling.host?.appVersion,
+          message: "Remote updates must be triggered from the Outpost's enrolled gateway.",
+        };
+      }
+      return { status: "failed", message: "Outpost is not enrolled on this host." };
+    }
+    const connection = this.router?.getConnection(request.peerId);
+    if (!connection) {
+      return {
+        status: "failed",
+        currentVersion: peer.host?.appVersion,
+        message: "Outpost is offline. Wait for it to reconnect and try again.",
+      };
+    }
+    if (!connection.capabilities.includes(OUTPOST_SELF_UPDATE_CAPABILITY)) {
+      return {
+        status: "unsupported",
+        currentVersion: peer.host?.appVersion,
+        message: peer.host?.outpost?.installKind === "docker"
+          ? "Containerized Outposts cannot self-update in place; rebuild or pull the container image on the Docker host."
+          : "This Outpost build does not support remote self-update yet. Upgrade it once on its host.",
+      };
+    }
+    const localVersion = app.getVersion();
+    const rawTargetVersion = request.targetVersion !== undefined
+      ? request.targetVersion
+      : isStrictOutpostSemver(localVersion) ? localVersion.trim() : "latest";
+    if (!isValidOutpostUpdateTargetVersion(rawTargetVersion)) {
+      return {
+        status: "failed",
+        currentVersion: peer.host?.appVersion,
+        message: "Target version must be a valid semver string or 'latest'.",
+      };
+    }
+    const targetVersion = rawTargetVersion.trim();
+    try {
+      const reply = await this.rpcFor({ scope: "remote", instanceId: request.peerId }).request({
+        method: OUTPOST_SELF_UPDATE_METHOD,
+        params: { targetVersion },
+        timeoutMs: 130_000,
+      });
+      return normalizeTriggerOutpostUpdateReply(reply, {
+        currentVersion: peer.host?.appVersion,
+        targetVersion,
+      });
+    } catch (error) {
+      return {
+        status: "failed",
+        currentVersion: peer.host?.appVersion,
+        targetVersion,
+        message: describeTriggerOutpostUpdateFailure(error),
+      };
+    }
   }
 
   private readOutpostModelProxyGate():
@@ -3083,11 +3181,36 @@ export class DesktopFederationRuntime {
     const enrolled = new Set(this.enrolledOutposts());
     for (const id of enrolled) {
       const connection = this.router?.getConnection(id);
-      this.outpostSync.update(id, !connection ? "offline"
-        : this.canProvisionOutpost(id) ? byPeer.get(id) ?? [] : "manual", connection);
+      if (!connection) {
+        this.outpostSync.update(id, "offline", connection);
+        continue;
+      }
+      if (this.canProvisionOutpost(id)) {
+        this.outpostSync.update(id, byPeer.get(id) ?? [], connection);
+        continue;
+      }
+      const peer = this.store().getPeer?.(id);
+      const reason: OutpostModelProxyProvisioningReason = localMemberRole() !== "full"
+        ? "contained_host"
+        : !connection.capabilities.includes(OUTPOST_SYNC_CAPABILITY)
+          ? "outpost_outdated"
+          : peer?.host?.outpost?.kind !== "outpost"
+            ? "legacy_outpost_identity"
+            : "not_enrolled_gateway";
+      this.outpostSync.update(id, "manual", connection, reason);
     }
     for (const id of byPeer.keys()) {
-      if (!enrolled.has(id)) this.outpostSync.update(id, "manual");
+      if (enrolled.has(id)) continue;
+      const directConnection = this.router?.getConnection(id);
+      const directPeer = this.store().getPeer?.(id);
+      const reason: OutpostModelProxyProvisioningReason = directPeer && !directPeer.revokedAt && directPeer.status !== "revoked"
+        ? (directConnection && !directConnection.capabilities.includes(OUTPOST_SYNC_CAPABILITY)
+          ? "outpost_outdated"
+          : directPeer.host?.outpost?.kind !== "outpost"
+            ? "legacy_outpost_identity"
+            : "not_enrolled_gateway")
+        : "not_enrolled_gateway";
+      this.outpostSync.update(id, "manual", directConnection, reason);
     }
   }
 
@@ -3105,11 +3228,18 @@ export class DesktopFederationRuntime {
   private scheduleOutpostModelProxyReconcileIfConfigured(
     affectedPeerIds?: Iterable<string>,
   ): void {
+    const rawProxies = (() => {
+      try {
+        return getDesktopSettingsService().resolveOutpostModelProxies?.() ?? [];
+      } catch {
+        return [];
+      }
+    })();
     const configured = this.readConfiguredOutpostModelProxies();
-    if (configured.length === 0 && !this.outpostModelProxyManager.snapshot().proxies.length) {
+    if (rawProxies.length === 0 && configured.length === 0 && !this.outpostModelProxyManager.snapshot().proxies.length) {
       return;
     }
-    if (affectedPeerIds !== undefined) {
+    if (affectedPeerIds !== undefined && !rawProxies.some((proxy) => proxy.allOutposts)) {
       const affected = affectedPeerIds instanceof Set ? affectedPeerIds : new Set(affectedPeerIds);
       if (affected.size === 0 || (!configured.some((proxy) => affected.has(proxy.authorizedPeerId))
         && !this.outpostModelProxyManager.snapshot().proxies.some((proxy) => affected.has(proxy.authorizedPeerId)))) {
@@ -5512,6 +5642,7 @@ export class DesktopFederationRuntime {
         [FEDERATION_PEER_ROLE_METHOD]: "peer_roles_v1",
         ...OUTPOST_HOST_POLICY_METHOD_CAPABILITIES,
         [OUTPOST_SYNC_METHOD]: OUTPOST_SYNC_CAPABILITY,
+        [OUTPOST_SELF_UPDATE_METHOD]: OUTPOST_SELF_UPDATE_CAPABILITY,
         [FEDERATION_MEMBER_ROLE_DECLARE_METHOD]: "member_role_declaration_v1",
         [FEDERATION_PROBE_ROUTE_METHOD]: "peer_roles_v1",
         ...FEDERATION_BACKEND_METHOD_CAPABILITIES,
@@ -5549,11 +5680,22 @@ export class DesktopFederationRuntime {
     });
     router.registerHandler(FEDERATION_PEER_ROLE_METHOD, (envelope) => ({ role: this.peerRole(envelope.sourceInstanceId) }));
     registerOutpostHostPolicyHandler(router, () => this.localOutpostHostPolicy());
+    const pinnedGatewayOnOutpost = () => !this.stopping && this.localHostInfo?.outpost?.kind === "outpost"
+      && this.gatewayInstanceId && this.gatewayInstanceId === desktopFederationState.read("gatewayInstanceId")
+      && desktopFederationState.read("gatewayPublicKey") ? this.gatewayInstanceId : undefined;
     registerOutpostModelSync(router, {
-      pinnedGatewayOnOutpost: () => !this.stopping && this.localHostInfo?.outpost?.kind === "outpost"
-        && this.gatewayInstanceId && this.gatewayInstanceId === desktopFederationState.read("gatewayInstanceId")
-        && desktopFederationState.read("gatewayPublicKey") ? this.gatewayInstanceId : undefined,
+      pinnedGatewayOnOutpost,
       replace: (gateway, declarations) => getDesktopSettingsService().syncOutpostProviders(gateway, declarations),
+    });
+    registerOutpostSelfUpdate(router, {
+      pinnedGatewayOnOutpost,
+      currentVersion: () => app.getVersion(),
+      // A restart, not a stop: the headless host exits with its restart code
+      // so the supervisor starts the installed version.
+      requestRestart: () => {
+        app.relaunch();
+        app.quit();
+      },
     });
     router.registerNotificationHandler(FEDERATION_PEER_ROLE_CHANGED_METHOD, (envelope, sourcePeerId) =>
       this.receivePeerRoleChanged(envelope, sourcePeerId));
@@ -6163,7 +6305,9 @@ export class DesktopFederationRuntime {
       privateKeyPem: keyPair.privateKeyPem,
       publicKeyPem: keyPair.publicKeyPem,
       capabilities: DEFAULT_CAPABILITIES.filter(
-        (capability) => config.compressionEnabled || capability !== "transport_brotli",
+        (capability) =>
+          (config.compressionEnabled || capability !== "transport_brotli")
+          && (!this.localHostInfo?.outpost || this.localHostInfo.outpost.selfUpdateSupported === true || capability !== OUTPOST_SELF_UPDATE_CAPABILITY),
       ),
       inviteToken: pendingInviteToken || undefined,
       label:
@@ -7187,7 +7331,9 @@ export class DesktopFederationRuntime {
         role: "gateway",
         status: "connected",
         capabilities: DEFAULT_CAPABILITIES.filter(
-          (capability) => compressionEnabled || capability !== "transport_brotli",
+          (capability) =>
+            (compressionEnabled || capability !== "transport_brotli")
+            && (!this.localHostInfo?.outpost || this.localHostInfo.outpost.selfUpdateSupported === true || capability !== OUTPOST_SELF_UPDATE_CAPABILITY),
         ),
         protocolVersion: FEDERATION_PROTOCOL_VERSION,
         navigationQueryProtocol: 2,

@@ -3,6 +3,7 @@ import {
   DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_HOST,
   DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_PORT,
   OUTPOST_MODEL_PROXY_LIMIT,
+  diagnoseOutpostModelProxySetup,
   isValidOutpostModelProxyId,
   outpostProxyPeers,
   parseLegacyOutpostModelProxyInput,
@@ -13,12 +14,15 @@ import {
   validateOutpostModelProxyUpstreamUrl,
   type DesktopOutpostModelProxySnapshotEntry,
   type OutpostModelProxyConfig,
+  type OutpostModelProxyProvisioningReason,
   type OutpostModelProxyRuntimeSnapshot,
   type OutpostModelProxyStatusEntry,
+  type OutpostSetupDiagnostic,
 } from "@pwragent/shared/outpost-model-proxy";
 import {
   formatFederationPeerDisplayLabel,
   isFederationInstanceId,
+  type FederationPeerRole,
   type FederationPeerSummary,
 } from "@pwragent/shared/contracts/federation";
 import type {
@@ -31,19 +35,38 @@ import { Select } from "../../components/Select";
 import { copyText } from "../../lib/copy-text";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { ApiKeyPicker } from "./ApiKeyPicker";
-import { SegmentedControl, SettingsField, SettingsSection } from "./SettingsLayout";
+import { OutpostSetupDiagnostics } from "./OutpostSetupDiagnostics";
+import { SegmentedControl, SettingsField, SettingsSection, type SettingsChipTone } from "./SettingsLayout";
 import { SettingsPathRow, type SettingsPathRowChip } from "./SettingsPathRow";
 import { scrollUnderPinnedHeader } from "./settings-reveal";
 import { SettingsSwitch } from "./SettingsSwitch";
 import { useUnsavedSettingsChanges } from "./UnsavedSettingsChanges";
 
-const syncLabels = {
-  offline: "Offline · pending until reconnect",
-  manual: "Automatic sync unavailable · use manual setup",
-  pending: "Configuring Outpost…",
-  synced: "Configured",
-  failed: "Sync failed · retry listeners",
-  conflict: "Provider ID in use on Outpost · choose another ID",
+type ProvisioningState = NonNullable<OutpostModelProxyStatusEntry["provisioning"]>;
+
+/** One word or two for the chip; the line beside it says the rest once. */
+const provisioningChips: Record<ProvisioningState, { label: string; tone?: SettingsChipTone }> = {
+  offline: { label: "Waiting" },
+  manual: { label: "Manual setup", tone: "warn" },
+  pending: { label: "Syncing" },
+  synced: { label: "Synced", tone: "ok" },
+  failed: { label: "Sync failed", tone: "err" },
+  conflict: { label: "ID conflict", tone: "err" },
+};
+
+const provisioningDetails: Partial<Record<ProvisioningState, string>> = {
+  offline: "Syncs when it reconnects",
+  manual: "Automatic sync is unavailable",
+  pending: "Configuring the Outpost…",
+  conflict: "A manual provider entry on the Outpost uses this ID",
+};
+
+const manualReasonLabels: Record<OutpostModelProxyProvisioningReason, string> = {
+  outpost_outdated: "The Outpost predates automatic sync",
+  legacy_outpost_identity: "The Outpost predates automatic sync",
+  not_enrolled_gateway: "It syncs from the gateway it enrolled on",
+  gateway_outdated: "The gateway predates automatic sync",
+  contained_host: "A contained host can't sync Outposts",
 };
 
 type ProxyDraft = {
@@ -135,6 +158,8 @@ function proxyChips(
     chips.push({ label: "Disabled" });
   } else if (status?.code === "standby") {
     chips.push({ label: "Standby" });
+  } else if (entry.allOutposts) {
+    chips.push({ label: "Action needed", tone: "err" });
   } else {
     chips.push({ label: "Stopped" });
   }
@@ -144,7 +169,7 @@ function proxyChips(
   if (!entry.hasApiKey) {
     chips.push({ label: "No key", tone: "err" });
   }
-  if (!entry.hasPlaceholder) {
+  if (!entry.hasPlaceholder && !entry.allOutposts) {
     chips.push({ label: "No placeholder", tone: "err" });
   }
   return chips;
@@ -165,6 +190,7 @@ export function OutpostModelProxiesSettings(props: {
   snapshot: DesktopSettingsSnapshot;
   peers: readonly FederationPeerSummary[];
   gatewayId?: string;
+  memberRole?: FederationPeerRole;
   initialRuntime?: OutpostModelProxyRuntimeSnapshot;
   saving: boolean;
   onWriteConfig: (patch: DesktopSettingsConfigPatch) => Promise<boolean>;
@@ -177,6 +203,11 @@ export function OutpostModelProxiesSettings(props: {
   const [runtime, setRuntime] = useState<OutpostModelProxyRuntimeSnapshot | undefined>(
     props.initialRuntime,
   );
+  const [localAppVersion, setLocalAppVersion] = useState<string | undefined>();
+  const [updatingPeerIds, setUpdatingPeerIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [updateFeedback, setUpdateFeedback] = useState<Record<string, { ok: boolean; message: string }>>({});
+  const [switchingToDual, setSwitchingToDual] = useState(false);
+  const [dualError, setDualError] = useState<string>();
   const [draft, setDraft] = useState<ProxyDraft>();
   const [busy, setBusy] = useState(false);
   const [retrying, setRetrying] = useState(false);
@@ -188,6 +219,9 @@ export function OutpostModelProxiesSettings(props: {
   // Activity card below) and focus drops to <body> with the Save button.
   const [revealAfterClose, setRevealAfterClose] = useState<{ proxyId?: string }>();
   const listRef = useRef<HTMLDivElement>(null);
+  // Set when a diagnostic opens the Migrate form from the top of the list:
+  // the form opens at the bottom, so take the operator to its paste field.
+  const revealMigrationInput = useRef(false);
   const formId = useId();
 
   useEffect(() => {
@@ -203,7 +237,24 @@ export function OutpostModelProxiesSettings(props: {
       : undefined;
     const target = entry ?? list.querySelector<HTMLElement>("[data-outpost-proxy-actions]");
     if (!target) return;
-    scrollUnderPinnedHeader(target);
+    // When diagnostics sit above the revealed proxy and both fit below the pinned
+    // section header, scroll to the top of the list so diagnostic controls are not
+    // left partially occluded behind the sticky header.
+    const firstChild = list.firstElementChild instanceof HTMLElement ? list.firstElementChild : undefined;
+    let scrollTarget = target;
+    if (firstChild && firstChild !== target) {
+      const scrollContainer = list.closest<HTMLElement>(".settings-main")
+        ?? list.closest<HTMLElement>(".settings-content");
+      const header = list.closest(".settings-panel")
+        ?.querySelector<HTMLElement>(":scope > .settings-section__header-button");
+      const containerHeight = scrollContainer?.getBoundingClientRect().height ?? window.innerHeight;
+      const headerHeight = (header?.getBoundingClientRect().height ?? 0) + 12;
+      const combinedHeight = target.getBoundingClientRect().bottom - firstChild.getBoundingClientRect().top;
+      if (combinedHeight > 0 && combinedHeight <= containerHeight - headerHeight) {
+        scrollTarget = firstChild;
+      }
+    }
+    scrollUnderPinnedHeader(scrollTarget);
     // The snippet's Copy button when a save made one, else the entry's Edit,
     // else the first action that can take focus (Add is disabled at the limit).
     const focusTarget = target.querySelector<HTMLElement>("[data-outpost-proxy-focus]:enabled")
@@ -211,6 +262,15 @@ export function OutpostModelProxiesSettings(props: {
       ?? target.querySelector<HTMLElement>("button:enabled");
     focusTarget?.focus({ preventScroll: true });
   }, [revealAfterClose]);
+
+  useEffect(() => {
+    if (!revealMigrationInput.current || !draft?.migrationOpen) return;
+    revealMigrationInput.current = false;
+    const input = listRef.current?.querySelector<HTMLTextAreaElement>("textarea[data-outpost-migration-input]");
+    if (!input) return;
+    scrollUnderPinnedHeader(input.closest<HTMLElement>(".codex-provider-card") ?? input);
+    input.focus({ preventScroll: true });
+  }, [draft]);
 
   function closeDraft(revealProxyId: string | undefined): void {
     setDraft(undefined);
@@ -237,6 +297,20 @@ export function OutpostModelProxiesSettings(props: {
       active = false;
     };
   }, [readRuntime, proxies]);
+
+  const readAppMetadata = props.desktopApi?.readAppMetadata;
+  useEffect(() => {
+    if (!readAppMetadata) return;
+    let active = true;
+    void readAppMetadata()
+      .then((meta) => {
+        if (active && meta?.applicationVersion) setLocalAppVersion(meta.applicationVersion);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [readAppMetadata]);
 
   useUnsavedSettingsChanges(
     draft
@@ -485,10 +559,104 @@ export function OutpostModelProxiesSettings(props: {
     });
   }
 
-  const degradedCount = (runtime?.proxies ?? []).filter((entry) => entry.state === "degraded"
+  async function switchToDualMode(): Promise<boolean> {
+    setSwitchingToDual(true);
+    setDualError(undefined);
+    try {
+      const ok = await props.onWriteConfig({ federation: { mode: "dual" } });
+      if (!ok) {
+        setDualError("Could not switch Federation to Dual mode. Try again, or change the mode under Configuration.");
+        return false;
+      }
+      await props.onSettingsChanged();
+      if (props.desktopApi?.reconcileOutpostModelProxies) {
+        setRuntime(await props.desktopApi.reconcileOutpostModelProxies({ retry: true }));
+      }
+      return true;
+    } catch (switchError) {
+      setDualError(switchError instanceof Error ? switchError.message : String(switchError));
+      return false;
+    } finally {
+      setSwitchingToDual(false);
+    }
+  }
+
+  async function triggerOutpostSelfUpdate(diagnostic: OutpostSetupDiagnostic): Promise<void> {
+    const peerId = diagnostic.peerId;
+    if (!peerId || !props.desktopApi?.triggerOutpostUpdate) return;
+    setUpdatingPeerIds((prev) => new Set([...prev, peerId]));
+    setUpdateFeedback((prev) => {
+      const next = { ...prev };
+      delete next[diagnostic.id];
+      return next;
+    });
+    try {
+      const res = await props.desktopApi.triggerOutpostUpdate({
+        peerId,
+        ...(diagnostic.targetVersion ? { targetVersion: diagnostic.targetVersion } : {}),
+      });
+      setUpdateFeedback((prev) => ({
+        ...prev,
+        [diagnostic.id]: { ok: res.status === "updated" || res.status === "up_to_date", message: res.message },
+      }));
+    } catch (updateError) {
+      setUpdateFeedback((prev) => ({
+        ...prev,
+        [diagnostic.id]: {
+          ok: false,
+          message: updateError instanceof Error ? updateError.message : "Could not trigger Outpost update.",
+        },
+      }));
+    } finally {
+      setUpdatingPeerIds((prev) => {
+        const next = new Set(prev);
+        next.delete(peerId);
+        return next;
+      });
+    }
+  }
+
+  const federationMode = props.snapshot.federation.mode?.value ?? "disabled";
+  const setupDiagnostics = useMemo(
+    () =>
+      diagnoseOutpostModelProxySetup({
+        federationMode,
+        localAppVersion,
+        localMemberRole: props.memberRole,
+        gatewayId: props.gatewayId,
+        peers: props.peers,
+        proxies,
+        runtime,
+      }),
+    [federationMode, localAppVersion, props.memberRole, props.gatewayId, props.peers, proxies, runtime],
+  );
+  const runtimeDegradedCount = (runtime?.proxies ?? []).filter((entry) => entry.state === "degraded"
     || entry.provisioning === "failed" || entry.provisioning === "conflict").length;
+  const hasRuntimeNoEnrolled = (runtime?.proxies ?? []).some((entry) => entry.code === "no_enrolled_outposts");
+  const hasRuntimeConflict = (runtime?.proxies ?? []).some((entry) => entry.provisioning === "conflict");
+  const extraDiagnosticErrors = setupDiagnostics.filter((item) =>
+    item.severity === "error"
+    && !(item.code === "all_outposts_no_enrolled_peers" && hasRuntimeNoEnrolled)
+    && !(item.code === "client_mode_topology" && hasRuntimeNoEnrolled)
+    && !(item.code === "provider_id_conflict" && hasRuntimeConflict),
+  ).length;
+
+  const degradedCount = runtimeDegradedCount + extraDiagnosticErrors;
+  const warningCount = setupDiagnostics.filter((item) => item.severity === "warning").length;
   const listeningCount = new Set(runtime?.proxies.filter((entry) => entry.state === "listening")
     .map((entry) => entry.id)).size;
+  const sectionChip: { label: string; tone?: SettingsChipTone } = degradedCount > 0
+    ? { label: `${degradedCount} need${degradedCount === 1 ? "s" : ""} action`, tone: "err" }
+    : warningCount > 0
+      ? { label: `${warningCount} to review`, tone: "warn" }
+      : listeningCount > 0
+        ? { label: `${listeningCount} listening`, tone: "ok" }
+        : { label: `${proxies.length}` };
+  const gatewayLabel = props.peers.find((peer) =>
+    (props.gatewayId && peer.id === props.gatewayId) || peer.role === "gateway")?.label;
+  const federationListen = props.snapshot.federation.listenHost?.value && props.snapshot.federation.listenPort?.value
+    ? `${props.snapshot.federation.listenHost.value}:${props.snapshot.federation.listenPort.value}`
+    : undefined;
 
   const editor = draft ? (
     <div className="settings-fields codex-provider-editor" aria-labelledby={`${formId}-heading`}>
@@ -508,6 +676,7 @@ export function OutpostModelProxiesSettings(props: {
                 className="settings-input"
                 rows={4}
                 aria-label="Legacy proxy configuration"
+                data-outpost-migration-input=""
                 placeholder={"MODEL_PROXY_UPSTREAM=https://api.example.com/v1\nMODEL_PROXY_PLACEHOLDER=ph_...\nMODEL_PROXY_LISTEN=127.0.0.1:8787"}
                 value={draft.migrationInput}
                 onChange={(event) => setDraft({ ...draft, migrationInput: event.target.value })}
@@ -623,10 +792,15 @@ export function OutpostModelProxiesSettings(props: {
       ) : null}
 
       <p className="settings-field__help">
-        {peerIds.length ? "Authorized Outposts" : "Enroll an Outpost in Federation to grant access."}
+        {peerIds.length
+          ? "Authorized Outposts"
+          : federationMode === "client"
+            ? "This machine is in Client mode, so Outposts are enrolled on your gateway. Switch to Dual mode to enroll local Outposts here."
+            : "Enroll an Outpost in Federation to grant access."}
       </p>
       {draft.codexProviderId ? (
-        <SettingsField label="All enrolled Outposts" layout="trailing" help="Includes future Outposts."
+        <SettingsField label="All enrolled Outposts" layout="trailing"
+          help="Includes future Outposts."
           control={<SettingsSwitch label="All enrolled Outposts" checked={Boolean(draft.allOutposts)}
             onChange={(allOutposts) => setDraft({ ...draft, allOutposts, placeholderMode: "keep", placeholderInput: "" })} />}
         />
@@ -816,18 +990,38 @@ export function OutpostModelProxiesSettings(props: {
       sectionId="outpost-proxies"
       eyebrow="Contained Outposts"
       title="Outpost model access"
-      chip={
-        degradedCount > 0
-          ? `${degradedCount} action needed`
-          : listeningCount > 0
-            ? `${listeningCount} listening`
-            : `${proxies.length}`
-      }
+      chip={sectionChip.label}
+      chipKind={sectionChip.tone}
       description={sharedListener
         ? `Shared listener · ${sharedListener.listenHost ?? DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_HOST}:${sharedListener.listenPort ?? DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_PORT}. The upstream API key stays on this host.`
         : "Share a host provider with selected Outposts. The upstream API key stays in host Secure Storage."}
     >
       <div className="settings-paths" aria-label="Outpost model proxies" role="group" ref={listRef}>
+        <OutpostSetupDiagnostics
+          diagnostics={setupDiagnostics}
+          disabled={disabled}
+          dualListenAddress={federationListen}
+          gatewayLabel={gatewayLabel}
+          switchingToDual={switchingToDual}
+          dualError={dualError}
+          onSwitchToDual={switchToDualMode}
+          onUpdateOutpost={props.desktopApi?.triggerOutpostUpdate
+            ? (item) => void triggerOutpostSelfUpdate(item)
+            : undefined}
+          updatingPeerIds={updatingPeerIds}
+          updateFeedback={updateFeedback}
+          onSyncNow={props.desktopApi?.reconcileOutpostModelProxies ? () => void retryProxies() : undefined}
+          syncing={retrying}
+          onImportToken={() => {
+            revealMigrationInput.current = true;
+            setDraft(emptyDraft(peers, true));
+            setError(undefined);
+          }}
+          importDisabled={Boolean(draft) || atLimit}
+        />
+
+        {!draft && error ? <p className="settings-error" role="alert">{error}</p> : null}
+
         {proxies.length === 0 && !draft ? (
           <p className="settings-empty">
             No host-owned Outpost model proxies configured. Add one or migrate an existing proxy
@@ -866,23 +1060,43 @@ export function OutpostModelProxiesSettings(props: {
             />
           );
           const statusLine = statuses.map((grant) => {
-            const state = grant.provisioning;
-            const failed = grant.state === "degraded" || state === "failed" || state === "conflict";
-            const manual = grant.state === "listening" && (state === "offline" || state === "manual" || state === "failed");
-            const label = grant.authorizedPeerLabel ?? grant.authorizedPeerId;
+            const state = grant.state === "listening" ? grant.provisioning : undefined;
+            const degraded = grant.state === "degraded";
+            const manual = grant.state === "listening"
+              && (grant.provisioning === "offline" || grant.provisioning === "manual" || grant.provisioning === "failed");
+            const label = grant.authorizedPeerLabel ?? (grant.authorizedPeerId || entry.name);
+            const chip = state ? provisioningChips[state] : undefined;
+            const detail = state === "synced"
+              ? grant.provisionedAt ? `at ${new Date(grant.provisionedAt).toLocaleTimeString()}` : undefined
+              : state === "manual" && grant.provisioningReason
+                ? manualReasonLabels[grant.provisioningReason]
+                : grant.provisioningError ?? (state ? provisioningDetails[state] : undefined);
+            // The diagnostic above explains Client mode and an empty "All
+            // enrolled"; the row only needs to say the port is closed.
+            const message = grant.code === "no_enrolled_outposts"
+              ? `Not listening on :${grant.listenPort}. No Outposts are enrolled on this machine.`
+              : grant.actionableMessage;
+            const traffic = [
+              grant.requestCount > 0 ? `${grant.requestCount} forwarded` : "",
+              grant.rejectedCount > 0 ? `${grant.rejectedCount} rejected` : "",
+            ].filter(Boolean).join(" · ");
             return (
-              <div key={grant.authorizedPeerId}
-                className={failed ? "outpost-proxy-entry__status settings-error" : "outpost-proxy-entry__status"}
-                role={failed ? "alert" : undefined}
+              <div key={grant.authorizedPeerId || grant.id}
+                className={degraded ? "outpost-proxy-entry__status settings-error" : "outpost-proxy-entry__status"}
+                role={degraded ? "alert" : undefined}
               >
-                {grant.state !== "listening" || !state
-                  ? grant.actionableMessage
-                  : `${label} · ${grant.provisioningError ?? syncLabels[state]}`}
-                {state === "synced" && grant.provisionedAt ? ` at ${new Date(grant.provisionedAt).toLocaleTimeString()}` : ""}
-                {grant.requestCount > 0 ? ` · ${grant.requestCount} forwarded` : ""}
-                {grant.rejectedCount > 0 ? ` · ${grant.rejectedCount} rejected` : ""}
+                {chip ? (
+                  <>
+                    <span className="outpost-proxy-entry__peer">{label}</span>
+                    <span className={chip.tone ? `settings-pathrow__chip settings-pathrow__chip--${chip.tone}` : "settings-pathrow__chip"}>
+                      {chip.label}
+                    </span>
+                    {detail ? <span className="outpost-proxy-entry__detail">{detail}</span> : null}
+                  </>
+                ) : <span>{message}</span>}
+                {traffic ? <span className="outpost-proxy-entry__detail">{traffic}</span> : null}
                 {manual ? (
-                  <button type="button" className="button button--ghost" disabled={disabled}
+                  <button type="button" className="button button--ghost outpost-proxy-entry__action" disabled={disabled}
                     onClick={() => void manualSetup(entry, grant.authorizedPeerId)}>
                     Rotate token for manual setup
                   </button>

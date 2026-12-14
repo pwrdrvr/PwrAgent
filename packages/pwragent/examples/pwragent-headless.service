@@ -18,6 +18,8 @@ ExecStart=/usr/bin/node /opt/pwragent/node_modules/pwragent/bin/pwragent.js serv
 UMask=0077
 KillMode=control-group
 TimeoutStopSec=10
+# Update Outpost exits with status 75 after installing a new version, so
+# on-failure restarts it on the new package. Keep a restarting policy.
 Restart=on-failure
 RestartSec=5
 

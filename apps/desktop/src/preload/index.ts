@@ -959,6 +959,8 @@ import type {
   ReadOutpostModelProxiesResponse,
   SetOutpostModelProxyPlaceholderRequest,
   SetOutpostModelProxyPlaceholderResponse,
+  TriggerOutpostUpdateRequest,
+  TriggerOutpostUpdateResponse,
   ReadFederationInstanceLoadRequest,
   ReadFederationInstanceLoadResponse,
   ReadFederationDiagnosticsRequest,
@@ -1334,6 +1336,7 @@ import {
   FEDERATION_READ_OUTPOST_MODEL_PROXIES_CHANNEL,
   FEDERATION_RECONCILE_OUTPOST_MODEL_PROXIES_CHANNEL,
   FEDERATION_SET_OUTPOST_MODEL_PROXY_PLACEHOLDER_CHANNEL,
+  FEDERATION_TRIGGER_OUTPOST_UPDATE_CHANNEL,
   FEDERATION_GET_DIAGNOSTICS_CHANNEL,
   FEDERATION_GENERATE_INVITE_CHANNEL,
   FEDERATION_IMPORT_INVITE_CHANNEL,
@@ -2330,6 +2333,10 @@ const desktopApi = Object.freeze({
     request: SetOutpostModelProxyPlaceholderRequest,
   ): Promise<SetOutpostModelProxyPlaceholderResponse> =>
     await ipcRenderer.invoke(FEDERATION_SET_OUTPOST_MODEL_PROXY_PLACEHOLDER_CHANNEL, request),
+  triggerOutpostUpdate: async (
+    request: TriggerOutpostUpdateRequest,
+  ): Promise<TriggerOutpostUpdateResponse> =>
+    await ipcRenderer.invoke(FEDERATION_TRIGGER_OUTPOST_UPDATE_CHANNEL, request),
   remoteProject: ((instanceId, request) =>
     ipcRenderer.invoke(FEDERATION_REMOTE_PROJECT_CHANNEL, instanceId, request)) satisfies InvokeRemoteProject,
   readFederationInstanceLoad: async (
