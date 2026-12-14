@@ -121,14 +121,21 @@ describe("a row's chevron folds child threads, never sub-agents", () => {
       const chevron = screen.queryByRole("button", { name: /sub-threads for Parent$/ });
       const subAgentsLine = screen.queryByRole("button", { name: /sub-agents for Parent$/ });
       const childRow = screen.queryByRole("button", { name: "Child" });
+      const tray = document.querySelector<HTMLElement>('[data-subthread-tray="claude:parent"]');
+      const childRowShown = c.childThreads && !c.collapsed;
       expect({
         chevron: chevron !== null,
         subAgentsLine: subAgentsLine !== null,
         childRow: childRow !== null,
+        // A tray is named for what it holds: no thread rows, no "Sub-threads".
+        trayLabel: tray?.getAttribute("aria-label") ?? null,
       }).toEqual({
         chevron: c.childThreads,
         subAgentsLine: c.subAgents,
-        childRow: c.childThreads && !c.collapsed,
+        childRow: childRowShown,
+        trayLabel: childRowShown
+          ? "Sub-threads of Parent"
+          : c.subAgents ? "Sub-agents of Parent" : null,
       });
     } finally {
       view.unmount();
@@ -137,11 +144,31 @@ describe("a row's chevron folds child threads, never sub-agents", () => {
 });
 
 describe("subthreadTrayContent", () => {
-  const inputs = [false, true].flatMap((children) => [false, true].flatMap((subAgents) =>
+  const inputs = [0, 2].flatMap((ordinaryChildCount) => [false, true].flatMap((hasNativeSubAgents) =>
     [false, true].flatMap((collapsed) => [false, true].map((startsSubthread) =>
-      ({ ordinaryChildCount: children ? 2 : 0, hasNativeSubAgents: subAgents, collapsed, startsSubthread })))));
-  it.each(inputs)("%o", (input) => {
-    const childRows = input.startsSubthread || (input.ordinaryChildCount > 0 && !input.collapsed);
-    expect(subthreadTrayContent(input)).toEqual({ childRows, drawn: childRows || input.hasNativeSubAgents });
+      ({ ordinaryChildCount, hasNativeSubAgents, collapsed, startsSubthread })))));
+
+  it.each(inputs)("sub-agents never decide whether child rows show: %o", (input) => {
+    expect(subthreadTrayContent(input).childRows)
+      .toBe(subthreadTrayContent({ ...input, hasNativeSubAgents: !input.hasNativeSubAgents }).childRows);
+  });
+
+  it.each(inputs)("the fold never hides the Sub-agents line: %o", (input) => {
+    if (input.hasNativeSubAgents) expect(subthreadTrayContent(input).drawn).toBe(true);
+  });
+
+  it.each(inputs)("a fold hides child rows unless a sub-thread is starting: %o", (input) => {
+    if (input.collapsed && !input.startsSubthread) expect(subthreadTrayContent(input).childRows).toBe(false);
+    if (input.startsSubthread) expect(subthreadTrayContent(input).childRows).toBe(true);
+  });
+
+  it.each(inputs)("an open fold shows the child rows that exist: %o", (input) => {
+    if (!input.collapsed && input.ordinaryChildCount > 0) expect(subthreadTrayContent(input).childRows).toBe(true);
+    if (input.ordinaryChildCount === 0 && !input.startsSubthread) expect(subthreadTrayContent(input).childRows).toBe(false);
+  });
+
+  it.each(inputs)("a tray with nothing in it is not drawn: %o", (input) => {
+    const { drawn, childRows } = subthreadTrayContent(input);
+    expect(drawn).toBe(childRows || input.hasNativeSubAgents);
   });
 });

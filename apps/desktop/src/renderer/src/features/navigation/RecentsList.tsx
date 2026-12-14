@@ -402,7 +402,8 @@ export const RecentsList = memo(function RecentsList(props: RecentsListProps) {
     }
 
     return (
-      <div className="subthread-list" role="list" aria-label={`Sub-threads of ${parent.title}`} data-subthread-tray={parentKey}>
+      // A folded tray, or one with only sub-agents, holds no thread rows.
+      <div className="subthread-list" role="list" aria-label={`${content.childRows ? "Sub-threads" : "Sub-agents"} of ${parent.title}`} data-subthread-tray={parentKey}>
         {/* The parent's own workers lead its tray. Trailing them after every
             child read as the last child's workers and buried them under a
             long child list. */}
