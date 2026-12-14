@@ -5,6 +5,7 @@ import {
   FORGE_AGENT_TOOL_ACCESS_LEVELS,
   type ForgeAgentToolPolicy,
 } from "@pwragent/shared/contracts/forge-agent-tools";
+import { THREAD_TODO_DETAIL_MAX_LENGTH } from "@pwragent/shared/contracts/thread-todos";
 import { type AgentEvent } from "@pwragent/shared/contracts/agent";
 import { type AppServerPendingRequestNotification } from "@pwragent/shared/contracts/normalized-app-server";
 import { type NavigationSnapshot, type PrSummary } from "@pwragent/shared/contracts/navigation";
@@ -695,6 +696,81 @@ describe("ForgeToolBridge", () => {
         watchArmed: true,
         watchId: "watch-pending-1",
       });
+    });
+
+    it("does not raise a turn-ended withdrawn-approval to-do when a turnless publish_stack_layer request aborts", async () => {
+      const add = vi.fn(async () => ({ todo: { id: "todo-1" } as never, created: true }));
+      const { bridge } = createBridge({
+        handlers: {
+          forgeToolPolicyResolver: () => ({
+            ...DEFAULT_FORGE_AGENT_TOOL_POLICY,
+            access: { ...DEFAULT_FORGE_AGENT_TOOL_POLICY.access, stack_publish: "ask" },
+          }),
+        },
+        host: { threadTodoHandler: { add } as never },
+      });
+      const controller = new AbortController();
+      const pending = bridge.gatedForgePrToolHandler(
+        "publish_stack_layer",
+        { branch: "feat/layer-2", repository },
+        { backend: "codex", threadId: "thread-1", transport: "mcp", signal: controller.signal },
+      );
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      controller.abort(new DOMException("Background stack publish timed out.", "TimeoutError"));
+      await expect(pending).rejects.toBeDefined();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(add).not.toHaveBeenCalled();
+    });
+
+    it("displays agent-authored commitTitle and commitMessage on durable Merge cards within the detail limit", async () => {
+      const add = vi.fn(async (_ctx: unknown, _input: Record<string, unknown>) => ({
+        todo: { id: "todo-merge-9" } as never,
+        created: true,
+      }));
+      const policy = structuredClone(DEFAULT_FORGE_AGENT_TOOL_POLICY);
+      policy.access.approve_merge = "ask";
+      const { bridge } = createBridge({
+        handlers: {
+          forgePrToolPreflight: async (_operation, args) => ({ repository, args }),
+          forgeToolPolicyResolver: () => policy,
+        },
+        host: { threadTodoHandler: { add } as never },
+      });
+
+      await bridge.gatedForgePrToolHandler(
+        "merge_pull_request",
+        {
+          number: 9,
+          method: "squash",
+          expectedHeadSha: "a".repeat(40),
+          commitTitle: "fix(desktop): async merge card",
+          commitMessage: "Writes the operator-approved squash commit.",
+        },
+        callContext,
+      );
+      const firstDetail = String(add.mock.calls[0]?.[1]?.detail ?? "");
+      expect(firstDetail).toContain("Commit title: fix(desktop): async merge card");
+      expect(firstDetail).toContain("Commit message: Writes the operator-approved squash commit.");
+      expect(firstDetail.length).toBeLessThanOrEqual(THREAD_TODO_DETAIL_MAX_LENGTH);
+
+      // Empty commitMessage explicitly signals clearing the default commit body.
+      await bridge.gatedForgePrToolHandler(
+        "merge_pull_request",
+        { number: 9, expectedHeadSha: "a".repeat(40), commitMessage: "" },
+        callContext,
+      );
+      expect(String(add.mock.calls[1]?.[1]?.detail ?? "")).toContain("Commit message: (empty)");
+
+      // Oversized commitMessage is clipped cleanly to THREAD_TODO_DETAIL_MAX_LENGTH.
+      await bridge.gatedForgePrToolHandler(
+        "merge_pull_request",
+        { number: 9, expectedHeadSha: "a".repeat(40), commitTitle: "Long commit", commitMessage: "x".repeat(2_000) },
+        callContext,
+      );
+      const clippedDetail = String(add.mock.calls[2]?.[1]?.detail ?? "");
+      expect(clippedDetail.length).toBeLessThanOrEqual(THREAD_TODO_DETAIL_MAX_LENGTH);
+      expect(clippedDetail).toContain("Commit title: Long commit");
+      expect(clippedDetail).toMatch(/… \(\d+ chars\)$/);
     });
   });
 

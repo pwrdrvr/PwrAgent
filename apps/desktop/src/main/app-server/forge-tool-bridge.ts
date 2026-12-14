@@ -60,7 +60,10 @@ import {
   type PwrAgentThreadInspectionResponse,
   type ThreadInspectionSummary,
 } from "@pwragent/shared/contracts/thread-tools";
-import { type ThreadTodoMergeMethod } from "@pwragent/shared/contracts/thread-todos";
+import {
+  THREAD_TODO_DETAIL_MAX_LENGTH,
+  type ThreadTodoMergeMethod,
+} from "@pwragent/shared/contracts/thread-todos";
 import type { AgentToolCallContext } from "../agent-tools/agent-tool-definition";
 import type { ForgeReadHandler } from "../agent-tools/pwragent-forge-agent-tools";
 import {
@@ -138,6 +141,13 @@ function buildForgeMergeTodoKey(repository: ForgeRepository | undefined, number:
   if (raw.length <= FORGE_MERGE_TODO_KEY_MAX_LENGTH) return raw;
   const digest = createHash("sha256").update(raw).digest("hex").slice(0, 16);
   return `forge-merge:${digest}#${number}`;
+}
+
+/** Bounds durable merge card detail to the to-do detail limit while keeping commit text visible. */
+function clipForgeMergeTodoDetail(detail: string): string {
+  if (detail.length <= THREAD_TODO_DETAIL_MAX_LENGTH) return detail;
+  const suffix = `… (${detail.length} chars)`;
+  return `${detail.slice(0, Math.max(0, THREAD_TODO_DETAIL_MAX_LENGTH - suffix.length)).trimEnd()}${suffix}`;
 }
 
 /** Whether a terminal turn notification ended on its own (not stopped by the operator). */
@@ -937,7 +947,12 @@ export class ForgeToolBridge {
         ? `Target${mergeQueue?.baseRef ? ` (${mergeQueue.baseRef})` : ""} uses a ${queueNoun}; merging enqueues the PR.`
         : args.method ? `Suggested method: ${args.method}.` : undefined,
       notifyOnMerge ? "This thread will wake when the PR merges or closes." : undefined,
+      args.commitTitle ? `Commit title: ${args.commitTitle}` : undefined,
+      args.commitMessage !== undefined
+        ? `Commit message: ${args.commitMessage.length === 0 ? "(empty)" : args.commitMessage}`
+        : undefined,
     ].filter((part): part is string => Boolean(part));
+    const detail = clipForgeMergeTodoDetail(detailParts.join(" "));
     const raised = await todos.add(
       {
         backend: context.backend,
@@ -948,7 +963,7 @@ export class ForgeToolBridge {
       {
         key: todoKey,
         title,
-        detail: detailParts.join(" "),
+        detail,
         action: {
           type: "merge_pull_request",
           pullRequest: prUrl,
@@ -1069,10 +1084,9 @@ export class ForgeToolBridge {
     turnId: string | undefined,
     notification: AppServerPendingRequestNotification,
   ): void {
-    if (!turnId) {
-      void this.raiseWithdrawnForgeApprovalTodo(backend, threadId, [notification]);
-      return;
-    }
+    // Turnless approvals (background `publish_stack_layer`) have no agent turn
+    // and cannot be retried by replying to the thread.
+    if (!turnId) return;
     this.abortedForgeApprovals.record(backend, threadId, turnId, notification);
   }
 

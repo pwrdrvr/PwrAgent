@@ -26,7 +26,11 @@ import { PullRequestRepositoryAliases } from "../pr-status/pr-repository-aliases
 import * as appState from "../state/app-state";
 import { SqliteOverlayStore } from "../storage/overlay-store-sqlite";
 import { ThreadTodoError, ThreadTodoService } from "../thread-todos/thread-todo-service";
-import { installThreadTodoRuntime, resetThreadTodoServiceForTests } from "../thread-todos/thread-todo-runtime";
+import {
+  installThreadTodoRuntime,
+  resetThreadTodoServiceForTests,
+  setThreadTodoMergeOfferGate,
+} from "../thread-todos/thread-todo-runtime";
 import { ThreadTodoStore } from "../storage/thread-todo-store";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
 
@@ -73,9 +77,16 @@ function reviewPr(number: number, repo = "widgets"): PrSummary {
   };
 }
 
-async function reviewTodoRuntime(cwd: string, prs: PrSummary[] = [], aliases = new PullRequestRepositoryAliases(), director = false) {
+async function reviewTodoRuntime(
+  cwd: string,
+  prs: PrSummary[] = [],
+  aliases = new PullRequestRepositoryAliases(),
+  director = false,
+  mergeOfferGate?: (thread: { backend: string; threadId: string }, pullRequest: string) => Promise<string | undefined>,
+) {
   const db = openInMemoryStateDb();
   onTestFinished(() => {
+    setThreadTodoMergeOfferGate(undefined);
     resetThreadTodoServiceForTests();
     vi.restoreAllMocks();
     db.close();
@@ -101,6 +112,7 @@ async function reviewTodoRuntime(cwd: string, prs: PrSummary[] = [], aliases = n
       projects: [{ key: "directory:/studio", label: "Studio project", path: "/studio", kind: "directory" as const, backend: "codex" as const, hasLaunchpad: true }],
     },
   }));
+  setThreadTodoMergeOfferGate(mergeOfferGate);
   installThreadTodoRuntime({
     registry: registry as unknown as DesktopBackendRegistry,
     ...(director ? { federation } : {}),
@@ -108,6 +120,7 @@ async function reviewTodoRuntime(cwd: string, prs: PrSummary[] = [], aliases = n
     feed: { loadOwners: async () => [], managedThreadKeys: () => new Set(), onDelta: () => {} },
   });
   return {
+    handler: () => handler!,
     dispatchAdd: (args: Record<string, unknown>, context: AgentToolCallContext) => tool("add_todo", handler).dispatch(args, context),
     federation,
     openCards: () => new ThreadTodoStore(db).list({ status: "open" }),
@@ -716,5 +729,41 @@ it("lets only the live Director turn propose higher access without dispatching t
       directorDestination: expect.objectContaining({ instanceId: "studio" }),
       prompt: "Run the requested task.", executionMode: "full-access",
     }),
+  })]);
+});
+
+it("lets internal bypassMergeOfferGate raise a Merge card while keeping agent add_todo gated", async () => {
+  const prUrl = "https://github.com/acme/widgets/pull/42";
+  const mergeOfferGate = vi.fn(async () => "Run a code review first before offering to merge #42.");
+  const runtime = await reviewTodoRuntime("/sample", [reviewPr(42)], new PullRequestRepositoryAliases(), false, mergeOfferGate);
+
+  // Public add_todo schema must not expose bypassMergeOfferGate.
+  const addSchema = tool("add_todo", runtime.handler()).inputSchema as { properties: Record<string, unknown> };
+  expect(addSchema.properties).not.toHaveProperty("bypassMergeOfferGate");
+
+  // Agent add_todo is still blocked by mergeOfferGate even if it attempts to pass bypassMergeOfferGate.
+  const blocked = await runtime.dispatchAdd({
+    title: "Merge #42",
+    bypassMergeOfferGate: true,
+    action: { type: "merge_pull_request", pullRequest: prUrl },
+  }, CONTEXT);
+  expect(blocked).toMatchObject({ ok: false, code: "conflict", message: expect.stringContaining("Run a code review first") });
+  expect(mergeOfferGate).toHaveBeenCalledTimes(1);
+  expect(runtime.openCards()).toEqual([]);
+
+  // Internal forge merge approval passes bypassMergeOfferGate on ToolContext and bypasses the gate.
+  const raised = await runtime.handler().add(
+    { ...CONTEXT, bypassMergeOfferGate: true },
+    {
+      key: "forge-merge:github:acme/widgets#42",
+      title: "Merge #42",
+      action: { type: "merge_pull_request", pullRequest: prUrl, expectedHeadSha: "a".repeat(40) },
+    },
+  );
+  expect(raised.created).toBe(true);
+  expect(mergeOfferGate).toHaveBeenCalledTimes(1);
+  expect(runtime.openCards()).toEqual([expect.objectContaining({
+    key: "forge-merge:github:acme/widgets#42",
+    action: expect.objectContaining({ type: "merge_pull_request", pullRequest: prUrl, expectedHeadSha: "a".repeat(40) }),
   })]);
 });

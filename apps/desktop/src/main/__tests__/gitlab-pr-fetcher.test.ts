@@ -1,5 +1,7 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import { GitLabPrFetcher, parseGitLabMr, parseGitLabMrUrl } from "../pr-status/gitlab-pr-fetcher";
+import { mergeForgePullRequest, setSharedGitLabPrFetcher } from "../pr-status/forge-thread-pull-request-merge";
 import { ForgePrFetcher, parseForgePrRefFromUrl } from "../pr-status/forge-pr-fetcher";
 import { parsePrRefFromUrl } from "../pr-status/github-graphql-client";
 import { clearGitHubRemoteCache, resolveGitHubReposForDirectory, resolveGitLabReposForDirectory } from "../pr-status/git-remote";
@@ -720,5 +722,77 @@ describe("GitLab merge permissions, cached project methods, and MR merging", () 
     slowProject.resolve(JSON.stringify({ merge_trains_enabled: true }));
     await expect(deadlineFetcher.mergeTrainsEnabled("gitlab.com", newProject)).resolves.toBe(true);
     expect(projectReads).toBe(1);
+  });
+
+  it("enforces expectedHeadSha and forwards squash/merge commit messages through mergeForgePullRequest", async () => {
+    const projectPath = "acme/group/widgets";
+    const projectEndpoint = `projects/${encodeURIComponent(projectPath)}`;
+    const sha = "a".repeat(40);
+    const staleSha = "b".repeat(40);
+    const mrUrl = `https://gitlab.com/${projectPath}/-/merge_requests/17`;
+    const putBodies: Array<Record<string, unknown>> = [];
+    const fetcher = new GitLabPrFetcher({
+      discover: async () => discovery,
+      run: async (_command, args) => {
+        const endpoint = args.at(-1)!;
+        const method = args[args.indexOf("--method") + 1]!;
+        if (endpoint === projectEndpoint) {
+          return JSON.stringify({ merge_trains_enabled: false });
+        }
+        if (endpoint === `${projectEndpoint}/merge_requests/17`) {
+          return JSON.stringify({ ...mr, web_url: mrUrl, sha, user: { can_merge: true } });
+        }
+        if (method === "PUT" && endpoint === `${projectEndpoint}/merge_requests/17/merge`) {
+          const inputIdx = args.indexOf("--input");
+          const body = inputIdx >= 0 ? JSON.parse(readFileSync(args[inputIdx + 1]!, "utf8")) as Record<string, unknown> : {};
+          putBodies.push(body);
+          return `HTTP/1.1 200 OK\r\n\r\n${JSON.stringify({ state: "merged", web_url: mrUrl })}`;
+        }
+        throw new Error(`Unexpected GitLab request: ${method} ${endpoint}`);
+      },
+    });
+
+    // Stale expectedHeadSha fails with head_changed before issuing any PUT write.
+    await expect(fetcher.mergeMergeRequest({
+      pullRequest: mrUrl,
+      method: "squash",
+      expectedHeadSha: staleSha,
+      commitTitle: "fix: should not merge",
+    })).rejects.toMatchObject({ code: "head_changed" });
+    expect(putBodies).toHaveLength(0);
+
+    // Matching expectedHeadSha forwards sha and squash_commit_message via mergeForgePullRequest.
+    setSharedGitLabPrFetcher(() => fetcher);
+    try {
+      await expect(mergeForgePullRequest({
+        pullRequest: mrUrl,
+        method: "squash",
+        expectedHeadSha: sha,
+        commitTitle: "feat: squash title",
+        commitMessage: "Detailed squash body",
+      })).resolves.toEqual({ mergedUrl: mrUrl, summary: "Squash-merged !17" });
+
+      await expect(mergeForgePullRequest({
+        pullRequest: mrUrl,
+        method: "merge",
+        expectedHeadSha: sha,
+        commitTitle: "merge: title only",
+      })).resolves.toEqual({ mergedUrl: mrUrl, summary: "Merged !17" });
+    } finally {
+      setSharedGitLabPrFetcher(undefined);
+    }
+
+    expect(putBodies).toEqual([
+      {
+        sha,
+        squash: true,
+        squash_commit_message: "feat: squash title\n\nDetailed squash body",
+      },
+      {
+        sha,
+        squash: false,
+        merge_commit_message: "merge: title only",
+      },
+    ]);
   });
 });
