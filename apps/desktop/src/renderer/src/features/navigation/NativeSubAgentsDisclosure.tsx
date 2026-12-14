@@ -25,23 +25,6 @@ type NativeSubAgentsDisclosureProps = {
   thread: NavigationPresentedThread;
 };
 
-/**
- * The parent row's existing disclosure owns all child content. Native Codex
- * workers occupy one child slot, so they do not inflate ordinary thread rows
- * while still remaining reachable from their parent.
- *
- * A child thread's own workers do not count here: they render inside the tray
- * this count opens, under the child row that owns them, so they can never be
- * the reason the tray exists.
- */
-export function getSubthreadDisclosureCount(
-  thread: NavigationPresentedThread,
-  ordinaryChildCount: number,
-  scopedOrdinaryChildCount?: number,
-): number {
-  return (scopedOrdinaryChildCount ?? thread.ordinaryChildCount ?? ordinaryChildCount) + (thread.nativeSubAgentGroupPresent ?? Boolean(thread.codexNativeSubAgents?.length) ? 1 : 0);
-}
-
 export function hasNativeSubAgents(thread: NavigationPresentedThread): boolean {
   return (thread.nativeSubAgentCount ?? thread.codexNativeSubAgents?.length ?? 0) > 0
     || thread.nativeSubAgentGroupPresent === true;

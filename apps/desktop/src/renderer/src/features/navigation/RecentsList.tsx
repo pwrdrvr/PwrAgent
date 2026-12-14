@@ -21,14 +21,19 @@ import { useDropIndicatorController } from "./drag-drop";
 import type { NestThreadHandler } from "./thread-nest-drop";
 import { useSubthreadReorderDrag } from "./useSubthreadReorderDrag";
 import { useThreadNestDrag } from "./useThreadNestDrag";
-import { canFoldSubthreads, createSubthreadTrays, ordinaryChildCountOf } from "./subthread-trays";
+import {
+  canFoldSubthreads,
+  createSubthreadTrays,
+  getSubthreadDisclosureCount,
+  ordinaryChildCountOf,
+  subthreadTrayContent,
+} from "./subthread-trays";
 import type { ThreadQueuedMessageState } from "../../lib/useThreadQueuedMessageIndicators";
 import {
   threadSummaryIdentityKey,
   threadSupportsFederationCapability,
 } from "../../lib/federated-thread-events";
 import {
-  getSubthreadDisclosureCount,
   hasNativeSubAgents,
   isSubthreadSectionCollapsed,
   NativeSubAgentsDisclosure,
@@ -386,11 +391,13 @@ export const RecentsList = memo(function RecentsList(props: RecentsListProps) {
     // A starting child opens its tray: the created thread does the same when
     // it lands, so the row is already where it will be.
     const startsSubthread = trayEntries.length > children.length;
-    if (
-      (((parent.ordinaryChildCount ?? children.length) === 0 && !hasParentNativeSubAgents)
-        || subthreadsCollapsed)
-      && !startsSubthread
-    ) {
+    const content = subthreadTrayContent({
+      ordinaryChildCount: getSubthreadDisclosureCount(parent, children.length),
+      hasNativeSubAgents: hasParentNativeSubAgents,
+      collapsed: subthreadsCollapsed,
+      startsSubthread,
+    });
+    if (!content.drawn) {
       return null;
     }
 
@@ -402,7 +409,7 @@ export const RecentsList = memo(function RecentsList(props: RecentsListProps) {
         {hasParentNativeSubAgents ? (
           <NativeSubAgentsDisclosure thread={parent} />
         ) : null}
-        {trayEntries.flatMap((entry) => {
+        {content.childRows ? trayEntries.flatMap((entry) => {
           if (entry.kind === "starting") {
             return [
               <PendingThreadRow
@@ -490,8 +497,8 @@ export const RecentsList = memo(function RecentsList(props: RecentsListProps) {
             ...trays.pagesAfter(childKey).flatMap((pageParent) =>
               renderSubthreadPages(pageParent, props.pagedNavigation)),
           ];
-        })}
-        {renderSubthreadPages(parent, props.pagedNavigation)}
+        }) : null}
+        {content.childRows ? renderSubthreadPages(parent, props.pagedNavigation) : null}
       </div>
     );
   };

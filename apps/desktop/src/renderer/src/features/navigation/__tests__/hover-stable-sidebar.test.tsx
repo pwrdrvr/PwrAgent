@@ -559,6 +559,8 @@ describe("Sidebar hover-stable thread ordering", () => {
     expect(screen.getByRole("button", {
       name: "Expand sub-threads for Parent thread",
     })).toBeInTheDocument();
+    // The fold hides child threads only; the new Sub-agents line lands.
+    expect(screen.getByText("Sub-agents")).toBeInTheDocument();
   });
 
   it("keeps the freeze when the pointer crosses a child's sub-agent group", () => {
