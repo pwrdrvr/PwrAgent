@@ -23,7 +23,7 @@ export type SubthreadMachine = {
   baseBranch?: string;
 };
 
-export function getThreadPrimaryDirectory(thread: NavigationThreadSummary) {
+export function getThreadPrimaryDirectory(thread: Pick<NavigationThreadSummary, "linkedDirectories" | "projectKey">) {
   return thread.linkedDirectories.find((directory) =>
     (directory.worktreePath ?? directory.path) === thread.projectKey,
   ) ?? thread.linkedDirectories[0];

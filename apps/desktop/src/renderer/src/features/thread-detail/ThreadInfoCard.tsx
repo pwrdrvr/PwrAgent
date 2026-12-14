@@ -173,6 +173,9 @@ export function ThreadInfoCard(props: {
     : "Idle";
   const model = facts?.model;
   const cost = info.cost;
+  // The project leads the facts, as it does on the sidebar row's card.
+  const [project, ...attached] = missing ? [] : facts?.folders ?? [];
+  const ProjectGlyph = project?.kind === "worktree" ? WorktreeIcon : FolderIcon;
 
   if (props.row) {
     const rowPhase = phase === "idle"
@@ -212,6 +215,15 @@ export function ThreadInfoCard(props: {
         {phase ? <span className="pr-status-card__phase">{phase}</span> : null}
       </div>
       {missing ? null : <div className="pr-status-card__title">{title}</div>}
+      {project ? (
+        <div className="thread-info-card__project">
+          <ProjectGlyph aria-hidden="true" className="thread-info-card__project-icon" size={12} />
+          <span className="thread-info-card__project-name">
+            {project.label}
+            {attached.length ? <span className="thread-info-card__aside"> + {attached[0].label}</span> : null}
+          </span>
+        </div>
+      ) : null}
       {machine ? <div className="thread-info-card__machine">{machine}</div> : null}
       <div className="thread-info-card__id">{link.threadId}</div>
       {facts?.gitBranch ? (

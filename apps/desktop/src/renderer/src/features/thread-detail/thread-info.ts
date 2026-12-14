@@ -33,6 +33,8 @@ export type ThreadInfoFacts = {
   archived: boolean;
   running: boolean;
   subAgentWorking: boolean;
+  /** The thread's folders by name, its primary (the project) first. */
+  folders?: readonly { label: string; kind: "local" | "worktree" }[];
   gitBranch?: string;
   executionMode?: ThreadExecutionMode;
   model?: string;
@@ -63,6 +65,8 @@ const OFFLINE_PEER_STATES = new Set(["disabled", "rejected", "revoked", "disconn
 
 export function threadInfoFacts(row: ThreadLinkRow): ThreadInfoFacts {
   const peerStatus = row.federation?.peerStatus;
+  // A peer's row can predate linked directories; the card still opens.
+  const folders = Array.isArray(row.linkedDirectories) ? threadFolders(row) : [];
   return {
     ...(row.title.trim() ? { title: row.title } : {}),
     ...(row.createdAt ? { createdAt: row.createdAt } : {}),
@@ -72,12 +76,21 @@ export function threadInfoFacts(row: ThreadLinkRow): ThreadInfoFacts {
       || row.hasActiveSubAgent === true
       || row.hasBackgroundTasks === true,
     subAgentWorking: row.hasActiveSubAgent === true,
+    ...(folders.length ? { folders: folders.map(({ label, kind }) => ({ label, kind })) } : {}),
     ...(row.gitBranch ? { gitBranch: row.gitBranch } : {}),
     ...(row.executionMode ? { executionMode: row.executionMode } : {}),
     ...(row.model ? { model: row.model } : {}),
     ...(row.reasoningEffort ? { reasoningEffort: row.reasoningEffort } : {}),
     ownerOffline: peerStatus !== undefined && OFFLINE_PEER_STATES.has(peerStatus),
   };
+}
+
+/** The primary folder first, so the chip card and the row card lead with the same project. */
+function threadFolders(thread: Pick<NavigationThreadSummary, "linkedDirectories" | "projectKey">) {
+  const primary = getThreadPrimaryDirectory(thread);
+  return primary
+    ? [primary, ...thread.linkedDirectories.filter((directory) => directory !== primary)]
+    : [];
 }
 
 export function threadInfoCost(family: ReadThreadFamilyPricingResponse): ThreadInfoCost {
@@ -249,10 +262,8 @@ export function threadInfoRowFacts(
     commandRunning?: boolean;
   },
 ): ThreadInfoRowFacts {
-  const primary = getThreadPrimaryDirectory(thread);
-  const folders = primary
-    ? [primary, ...thread.linkedDirectories.filter((directory) => directory !== primary)]
-    : [];
+  const folders = threadFolders(thread);
+  const primary = folders[0];
   const branchName = getThreadNamedBranch(thread);
   const git = thread.gitWorkingState;
   const ahead = git?.baseAheadCommitCount ?? 0;

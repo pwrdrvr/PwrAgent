@@ -6,7 +6,7 @@ import type {
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import type { DesktopApi } from "../../../lib/desktop-api";
-import { formatCompactTokens, readThreadInfoRow, threadInfoFacts } from "../thread-info";
+import { formatCompactTokens, readThreadInfoRow, threadInfoFacts, threadInfoRowFacts } from "../thread-info";
 import { observeThreadLinkRows, readThreadLinkRow } from "../../../lib/thread-link-rows";
 
 it("uses the same owner's archive identity as the viewer, even without an archive timestamp", async () => {
@@ -33,6 +33,35 @@ it("uses the same owner's archive identity as the viewer, even without an archiv
       expect(await readThreadInfoRow(api, target, undefined)).toBe(row);
       expect(api.getNavigationSelectedDetail).toHaveBeenCalledTimes(1);
     }), { numRuns: 25 });
+});
+
+// The sidebar row's card is the oracle: a chip's card names the same project,
+// in the same order, whichever folder the project key points at.
+it("names the same project first on a chip's card as on the row's card", () => {
+  fc.assert(fc.property(
+    fc.uniqueArray(fc.record({
+      label: fc.stringMatching(/^[A-Za-z][\w.-]{0,15}$/),
+      path: fc.stringMatching(/^\/[a-z]{1,8}(\/[a-z]{1,8}){0,2}$/),
+      kind: fc.constantFrom("local" as const, "worktree" as const),
+    }), { selector: (folder) => folder.path, maxLength: 4 }),
+    fc.nat(5),
+    (folders, keyIndex) => {
+      const linkedDirectories = folders.map((folder, index) => ({
+        id: `d${index}`, label: folder.label, path: folder.path, kind: folder.kind,
+        ...(folder.kind === "worktree" ? { worktreePath: `${folder.path}-wt` } : {}),
+      }));
+      const key = linkedDirectories[keyIndex];
+      const thread = {
+        id: "t", source: "codex", title: "T", linkedDirectories, inbox: { unread: false },
+        ...(key ? { projectKey: key.worktreePath ?? key.path } : {}),
+      } as unknown as NavigationThreadSummary;
+      const chip = threadInfoFacts(thread).folders ?? [];
+      const row = threadInfoRowFacts(thread, { backendLabel: "Codex", machine: { label: "M", local: true } }).folders;
+      expect(chip.map(({ label, kind }) => ({ label, kind })))
+        .toEqual(row.map(({ label, kind }) => ({ label, kind })));
+      if (key) expect(chip[0]?.label).toBe(key.label);
+    },
+  ), { numRuns: 50 });
 });
 
 // The owner, rather than a viewer's possibly cold peer cache, is the oracle.

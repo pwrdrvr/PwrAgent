@@ -268,6 +268,21 @@ describe("thread chip hover card", () => {
     expect(api.readThreadFamilyPricing).toHaveBeenCalledWith({ backend: "codex", threadId: THREAD_ID });
   });
 
+  it("shows the project first under the title", async () => {
+    renderChip({}, [summary({
+      projectKey: "/repos/PwrSuiteLab-wt",
+      linkedDirectories: [
+        { id: "docs", label: "docs.pwragent.ai", path: "/repos/docs", kind: "local" },
+        { id: "lab", label: "PwrSuiteLab", path: "/repos/PwrSuiteLab", worktreePath: "/repos/PwrSuiteLab-wt", kind: "worktree" },
+      ],
+    })]);
+    const card = await openCard();
+
+    const title = card.querySelector(".pr-status-card__title");
+    expect(title?.nextElementSibling).toHaveClass("thread-info-card__project");
+    expect(title?.nextElementSibling).toHaveTextContent(/^PwrSuiteLab \+ docs\.pwragent\.ai$/);
+  });
+
   it("reads a peer thread the window has not loaded from its owner", async () => {
     const ownerPage = { entries: [{ row: {
       ref: { backend: "codex", threadId: THREAD_ID, ownerInstanceId: "lab" },
