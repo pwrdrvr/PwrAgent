@@ -597,10 +597,19 @@ export function threadDependencyOperatorHeldIndexes(
   dependency: Pick<ThreadDependency, "status" | "conditions" | "evidence">,
 ): number[] {
   if (dependency.status !== "waiting") return [];
+  // Most waits hold on no one; the sidebar runs this for every active wait.
+  const held = dependency.evidence.filter((entry) => entry.state === "waiting"
+    && entry.condition.when === "marked_done" && entry.hold?.blockedOn === "operator");
+  if (!held.length) return [];
+  // As evidenceFor does, the first entry for a condition wins.
+  const byCondition = new Map<string, ThreadDependencyEvidence>();
+  for (const entry of dependency.evidence) {
+    const key = JSON.stringify(entry.condition);
+    if (!byCondition.has(key)) byCondition.set(key, entry);
+  }
   return dependency.conditions.flatMap((condition, index) => {
     if (condition.when !== "marked_done") return [];
-    const key = JSON.stringify(condition);
-    const evidence = dependency.evidence.find((entry) => JSON.stringify(entry.condition) === key);
+    const evidence = byCondition.get(JSON.stringify(condition));
     return evidence?.state === "waiting" && evidence.hold?.blockedOn === "operator" ? [index] : [];
   });
 }
