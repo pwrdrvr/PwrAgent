@@ -31,8 +31,12 @@ it.each([0, 2])("keeps the recent transcript candidates after %i exact projectio
       async () => [...weak, ...exact, ...recent], new ProviderTranscriptThreadSearchAdapter(read));
     const result = await service.search({ query: "orchard willow", limit: 25 });
     expect(read.mock.calls.map(([{ threadId }]) => threadId)).toEqual(expectedReads);
-    expect(result.results[0]?.threadId).toBe(target);
-    expect(result.results[0]?.matchReasons).toContainEqual(expect.objectContaining({ kind: "provider_content_match" }));
+    // Exact title matches rank ahead of transcript-only hits, and the transcript hit
+    // still lands immediately after them (ahead of every weak partial projection).
+    expect(result.results[exactCount]?.threadId).toBe(target);
+    expect(result.results[exactCount]?.matchReasons).toContainEqual(
+      expect.objectContaining({ kind: "provider_content_match" }),
+    );
   } finally {
     db.close();
   }

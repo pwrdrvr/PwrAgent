@@ -36,15 +36,20 @@ export async function searchFederatedContent(options: {
     instanceId: peer.instanceId, instanceLabel: peer.label, resultCount: 0, searching: true,
   }]));
   const failures: ThreadSearchResponse["unavailableScopes"] = [];
+  const resultTimestamp = (result: ThreadSearchResponse["results"][number]): number =>
+    result.updatedAt ?? result.createdAt ?? 0;
   const addResponse = (response: ThreadSearchResponse): void => {
     resultCount += response.results.length;
     truncated ||= response.truncated === true;
     if (response.results.length) {
-      // Results only arrive once per owner. A row already below the limit
-      // cannot reenter the page. Stable sorting keeps earlier replies first
-      // on ties, including ties at the cutoff.
+      // Results only arrive once per owner. A strict total order guarantees
+      // the final top-limit page is independent of peer arrival order while
+      // keeping discarded rows evicted immediately.
       rankedResults = [...rankedResults, ...response.results].sort((left, right) =>
-        right.score - left.score || (right.updatedAt ?? 0) - (left.updatedAt ?? 0)).slice(0, limit);
+        right.score - left.score
+        || resultTimestamp(right) - resultTimestamp(left)
+        || left.identityKey.localeCompare(right.identityKey),
+      ).slice(0, limit);
     }
     for (const scope of response.searchedScopes) searchedScopes.add(scope);
     reportedUnavailableScopes.push(...response.unavailableScopes);

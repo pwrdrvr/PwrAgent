@@ -294,7 +294,8 @@ describe("ThreadSearchService", () => {
       read.mockClear();
       const result = await service.search({ query: "orchard willow", contentMode },
         undefined, { caller: "search_threads", callId: "content-lookup" });
-      expect(result.results.map(({ threadId }) => threadId)).toEqual(["transcript", "title"]);
+      // An exact title match ranks ahead of a transcript-only match on an unrelated title.
+      expect(result.results.map(({ threadId }) => threadId)).toEqual(["title", "transcript"]);
       expect(read.mock.calls.map(([{ threadId }]) => threadId)).toEqual(["title", "transcript"]);
       expect(searchLogInfo).toHaveBeenLastCalledWith("local thread search completed", {
         callerReason: "search_threads", callId: "content-lookup", backend: "all", contentMode,
