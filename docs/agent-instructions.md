@@ -231,7 +231,7 @@ The thread's workspace travels with `session/new` and `session/load`, where
 the harness discovers project instructions and skills. The personal sign-in
 probe uses the private directory already allocated for that sign-in attempt.
 
-Antigravity, Gemini CLI and Kimi Code discover PwrAgent-managed MCP
+Antigravity, Gemini CLI, Kimi Code, and OpenCode discover PwrAgent-managed MCP
 connections through `search_mcp_tools` and invoke the selected connection
 tool through `call_mcp_tool`. The gateway checks the current selection,
 schema and approval on each call. It also exposes declared connection

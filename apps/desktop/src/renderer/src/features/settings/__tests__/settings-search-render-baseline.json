@@ -175,6 +175,10 @@
     "Legacy Python kimi-cli ignored",
     "Provider collision"
   ],
+  "models/opencode": [
+    "Detected paths",
+    "Runtime"
+  ],
   "plugins": [
     "Attach images in text pasted from Linear",
     "Clean up Boat sandboxes when PRs close",

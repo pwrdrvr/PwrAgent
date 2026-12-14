@@ -67,6 +67,7 @@ const WIRE_PROVIDERS = {
   ...TOOL_USE_PROVIDERS,
   "acp:gemini": "Gemini CLI",
   "acp:kimi": "Kimi Code",
+  "acp:opencode": "OpenCode",
   "acp:qwen": "Qwen Code",
   "acp:grok": "Grok Build",
 };
@@ -82,7 +83,6 @@ const HYDRATION_SCENARIOS = {
 const HYDRATION_BACKENDS = {
   ...WIRE_PROVIDERS,
   acp: "ACP",
-  "acp:opencode": "OpenCode",
   "acp:claude": "Claude ACP",
   "acp:claude-code": "Claude Code ACP",
   "acp:codex-acp": "Codex ACP",

@@ -2185,6 +2185,20 @@ export type DesktopSettingsSnapshot = {
        */
       enabled: boolean;
     };
+    opencode: {
+      /**
+       * Optional override for the OpenCode executable path. When empty,
+       * discovery probes PwrAgent's managed install, $PATH, ~/.opencode/bin,
+       * ~/.local/bin, /opt/homebrew/bin, and /usr/local/bin.
+       */
+      cliPath: DesktopSettingsValue<string>;
+      /**
+       * Whether this agent is enabled as a chat backend. Defaults to `true`
+       * (on-by-default); disabling hides it from the model picker and the
+       * chat-launch discovery path.
+       */
+      enabled: boolean;
+    };
   };
   git: {
     /**
@@ -2567,6 +2581,10 @@ export type DesktopSettingsConfigPatch = {
       enabled?: boolean;
     };
     qwen?: {
+      cliPath?: string;
+      enabled?: boolean;
+    };
+    opencode?: {
       cliPath?: string;
       enabled?: boolean;
     };

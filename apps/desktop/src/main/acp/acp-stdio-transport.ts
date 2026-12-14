@@ -40,6 +40,10 @@ import {
   spawnWithAntigravityRuntimeHold,
 } from "./antigravity-runtime-retention.js";
 import { TOKEN_MISER_BRIDGE_DESCRIPTOR_ENV } from "../token-miser/token-miser-hook-bridge.js";
+import {
+  stageOpenCodeRuntimeConfig,
+  type OpenCodeRuntimeConfig,
+} from "./opencode-provider-config.js";
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 10 * 60_000;
 const PROCESS_CLOSE_TIMEOUT_MS = 5_000;
@@ -74,6 +78,8 @@ export type AcpStdioJsonRpcTransportOptions = {
   baseEnv?: NodeJS.ProcessEnv;
   /** Resolve the base process environment asynchronously before launch (e.g. hydrated login-shell env). */
   resolveBaseEnv?: () => Promise<NodeJS.ProcessEnv | undefined> | NodeJS.ProcessEnv | undefined;
+  /** Resolve secret-free OpenCode provider config + secret env vars at launch time. */
+  resolveOpenCodeRuntimeConfig?: () => Promise<OpenCodeRuntimeConfig | undefined> | OpenCodeRuntimeConfig | undefined;
   /** Private directory already created and cleaned up by the sign-in flow. */
   isolatedLaunchDirectory?: string;
   antigravityTokenMiserHook?: AntigravityTokenMiserHookConfig;
@@ -488,6 +494,7 @@ class AcpLineStdioTransport implements JsonRpcTransport {
   private childProcess: AcpStdioChildProcess | null = null;
   private launchDirectory?: Promise<string>;
   private sandboxGitConfigDirectory?: Promise<string | undefined>;
+  private opencodeConfigDirectory?: Promise<string | undefined>;
   private messageHandler: (message: string) => void = () => undefined;
   private closeHandler: (error?: Error) => void = () => undefined;
   private failure?: Error;
@@ -546,7 +553,32 @@ class AcpLineStdioTransport implements JsonRpcTransport {
       platform: this.options.platform,
     });
     if (descriptor.backendId !== "acp:antigravity") {
-      this.spawnChild(descriptor, descriptor.command, env, descriptor.cwd);
+      let launchEnv = env;
+      if (
+        descriptor.backendId === "acp:opencode"
+        && !launchEnv.OPENCODE_CONFIG?.trim()
+        && this.options.resolveOpenCodeRuntimeConfig
+      ) {
+        const staging = Promise.resolve()
+          .then(() => this.options.resolveOpenCodeRuntimeConfig?.())
+          .then((resolved) => (resolved ? stageOpenCodeRuntimeConfig(resolved) : undefined))
+          .catch((error: unknown) => {
+            acpTransportLog.warn("could not stage OpenCode provider config", {
+              error: asError(error).message,
+            });
+            return undefined;
+          });
+        this.opencodeConfigDirectory = staging.then((staged) => staged?.directory);
+        const stagedConfig = await staging;
+        this.assertOpen();
+        if (stagedConfig) {
+          launchEnv = {
+            ...launchEnv,
+            ...stagedConfig.env,
+          };
+        }
+      }
+      this.spawnChild(descriptor, descriptor.command, launchEnv, descriptor.cwd);
       return;
     }
     // Antigravity reads project rules and skills from both the process cwd
@@ -834,11 +866,12 @@ class AcpLineStdioTransport implements JsonRpcTransport {
   }
 
   private async removeLaunchDirectory(): Promise<void> {
-    const [cwd, stagedGitConfigDir] = await Promise.all([
+    const [cwd, stagedGitConfigDir, stagedOpenCodeConfigDir] = await Promise.all([
       this.launchDirectory?.catch(() => undefined),
       this.sandboxGitConfigDirectory?.catch(() => undefined),
+      this.opencodeConfigDirectory?.catch(() => undefined),
     ]);
-    for (const directory of [cwd, stagedGitConfigDir]) {
+    for (const directory of [cwd, stagedGitConfigDir, stagedOpenCodeConfigDir]) {
       if (directory) {
         await rm(directory, { recursive: true, force: true }).catch((error: unknown) => {
           acpTransportLog.warn("failed to remove ACP launch directory", { error: asError(error).message });

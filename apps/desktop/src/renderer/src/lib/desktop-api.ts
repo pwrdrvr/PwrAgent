@@ -2009,6 +2009,9 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   grokSetup?: (
     request: import("../../../shared/grok-setup").GrokSetupRequest,
   ) => Promise<import("../../../shared/grok-setup").GrokSetupResult>;
+  opencodeSetup?: (
+    request: import("../../../shared/opencode-setup").OpenCodeSetupRequest,
+  ) => Promise<import("../../../shared/opencode-setup").OpenCodeSetupResult>;
   /** Start the Settings all-provider catalog refresh, or join the one running. */
   startProviderCatalogRefresh?: () => Promise<ProviderCatalogRefreshState>;
   cancelProviderCatalogRefresh?: (

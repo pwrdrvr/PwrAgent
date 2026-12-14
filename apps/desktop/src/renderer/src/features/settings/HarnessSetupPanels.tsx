@@ -26,6 +26,7 @@ import {
   ANTIGRAVITY_RUNTIME_FIELD_ID,
 } from "./AntigravitySetup";
 import { GROK_RUNTIME_FIELD_ID } from "./GrokSetup";
+import { OPENCODE_RUNTIME_FIELD_ID } from "./OpenCodeSetup";
 
 /*
  * The Setup checklist on each harness screen, wired to the actions that
@@ -457,6 +458,7 @@ export function AcpSetupChecklist(props: {
     ? acpSignInCommand(registryId, entry?.activeCommand, isWindows(props.desktopApi))
     : undefined;
   const grokManaged = registryId === "grok" && Boolean(props.desktopApi?.grokSetup);
+  const opencodeManaged = registryId === "opencode" && Boolean(props.desktopApi?.opencodeSetup);
   const checkButton = (
     <button type="button" className="button button--primary" disabled={busy} onClick={props.onCheck}>
       {props.checking ? "Checking…" : "Check again"}
@@ -502,11 +504,17 @@ export function AcpSetupChecklist(props: {
           <div className="settings-inline-actions">{checkButton}</div>
         ) : (
           <div className="settings-inline-actions">
-            {antigravity || grokManaged ? (
+            {antigravity || grokManaged || opencodeManaged ? (
               <button
                 type="button"
                 className="button button--primary"
-                onClick={() => revealSettingsField(antigravity ? ANTIGRAVITY_RUNTIME_FIELD_ID : GROK_RUNTIME_FIELD_ID)}
+                onClick={() => revealSettingsField(
+                  antigravity
+                    ? ANTIGRAVITY_RUNTIME_FIELD_ID
+                    : grokManaged
+                      ? GROK_RUNTIME_FIELD_ID
+                      : OPENCODE_RUNTIME_FIELD_ID,
+                )}
               >
                 Go to install
               </button>

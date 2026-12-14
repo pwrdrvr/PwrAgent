@@ -425,6 +425,8 @@ export const SETTINGS_SEARCH_INDEX: readonly SettingsSearchIndexEntry[] = [
   {"kind":"field","label":"Enabled","section":"models","page":"openai-decisions","sectionSlug":"openai-decisions-connection","sectionTitle":"Connection","description":"Agents can register and run decisions on OpenAI. Turning this off keeps the saved key and IDs."},
   {"kind":"field","label":"Organization ID","section":"models","page":"openai-decisions","sectionSlug":"openai-decisions-connection","sectionTitle":"Connection","description":"Optional. Sent as OpenAI-Organization when the key belongs to more than one organization."},
   {"kind":"field","label":"Project ID","section":"models","page":"openai-decisions","sectionSlug":"openai-decisions-connection","sectionTitle":"Connection","description":"Optional. Sent as OpenAI-Project when the key can reach more than one project."},
+  {"kind":"field","label":"Detected paths","section":"models","page":"opencode"},
+  {"kind":"field","label":"Runtime","section":"models","page":"opencode","description":"PwrAgent downloads OpenCode's official native binary from npm, verifies its SHA-512 checksum and version, and passes configured OpenAI-compatible providers and API keys over Chat Completions without writing keys to disk."},
   {"kind":"section","label":"Profile list","section":"profiles","sectionSlug":"profile-list"},
   {"kind":"section","label":"Alerts","section":"pricing","sectionSlug":"alerts","description":"Choose which costly or lossy tool-use patterns should interrupt you."},
   {"kind":"field","label":"Active turn spend","section":"pricing","sectionSlug":"alerts","sectionTitle":"Alerts"},

@@ -219,6 +219,8 @@ import { ACP_LOCAL_AGENT_STRATEGIES, ANTIGRAVITY_ACP_STRATEGY } from "../../acp/
 import { registerAntigravitySetupIpc } from "./antigravity-setup";
 import { getAntigravityBillingDetector } from "../../acp/antigravity-billing-singleton";
 import { registerGrokSetupIpc } from "./grok-setup";
+import { registerOpenCodeSetupIpc } from "./opencode-setup";
+import type { OpenCodeRuntimeConfig } from "../../acp/opencode-provider-config";
 import { isFederationWindowWebContents } from "../federation-window-registry";
 import {
   grokUpdateChecksDisabled,
@@ -332,6 +334,9 @@ function invalidateAcpRefreshCacheAfterWrite(
   if (patch.acpAgents?.grok !== undefined) {
     grokDiscoveryRevision += 1;
   }
+  if (patch.acpAgents?.opencode !== undefined) {
+    opencodeDiscoveryRevision += 1;
+  }
   // A config write only invalidates normalized provider state. It is never
   // authority to launch discovery or rebuild a provider harness; the Settings
   // or setup action that initiated the write requests a permitted probe
@@ -355,6 +360,7 @@ type InFlightAcpRefresh = {
   promise: Promise<ListAcpAgentSettingsResponse>;
   antigravityRevision: number;
   grokRevision: number;
+  opencodeRevision: number;
 };
 
 // One per key of the settings contract's `acpAgents`, which Settings and
@@ -364,6 +370,7 @@ const LOCAL_ACP_AGENTS: Record<keyof DesktopSettingsSnapshot["acpAgents"], true>
   gemini: true,
   grok: true,
   kimi: true,
+  opencode: true,
   qwen: true,
   antigravity: true,
 };
@@ -373,8 +380,10 @@ const LOCAL_ACP_REGISTRY_IDS = Object.keys(LOCAL_ACP_AGENTS) as Array<
 const inFlightAcpRefreshes = new Set<InFlightAcpRefresh>();
 let antigravityDiscoveryRevision = 0;
 let grokDiscoveryRevision = 0;
+let opencodeDiscoveryRevision = 0;
 let disposeAntigravitySetup: (() => void) | undefined;
 let disposeGrokSetup: (() => void) | undefined;
+let disposeOpenCodeSetup: (() => void) | undefined;
 const recentAcpRefreshes = new Set<
   InFlightAcpRefresh & {
     completedAt: number;
@@ -485,6 +494,30 @@ async function refreshGrokSetup(
   registry.invalidateProviderRuntimeSelections({ acp: true, acpRegistryIds: registryIds, codex: false });
 }
 
+async function refreshOpenCodeSetup(
+  settingsService: DesktopSettingsService,
+  probeCapabilities: boolean,
+): Promise<void> {
+  opencodeDiscoveryRevision += 1;
+  const registryIds = ["opencode"];
+  invalidateRecentAcpRefreshes(new Set(registryIds));
+  const registry = getDesktopBackendRegistry();
+  registry.invalidateProviderRuntimeSelections({ acp: true, acpRegistryIds: registryIds, codex: false });
+  const store = new AcpAgentService();
+  const env = await settingsService.resolveTerminalSpawnEnvAsync().catch(() => undefined);
+  await listInstalledAndLocalAcpAgents(store, {
+    permit: issueProviderDiscoveryPermit("settings-user-action"),
+    readProviders: () => settingsService.readProvidersConfig(),
+    resolveOpenCodeRuntimeConfig: () => settingsService.resolveOpenCodeRuntimeConfig(),
+    refreshLocal: true,
+    registryIds,
+    probeCapabilities,
+    force: probeCapabilities,
+    env,
+  });
+  registry.invalidateProviderRuntimeSelections({ acp: true, acpRegistryIds: registryIds, codex: false });
+}
+
 function permitAcpDiscoveryRequest(
   request: ListAcpAgentSettingsRequest,
 ): ProviderDiscoveryPermit | undefined {
@@ -516,10 +549,12 @@ async function listAcpAgentSettings(
   const registryIds = acpRefreshRegistryIds(request);
   const antigravityRevision = antigravityDiscoveryRevision;
   const grokRevision = grokDiscoveryRevision;
+  const opencodeRevision = opencodeDiscoveryRevision;
   const compatible = [...inFlightAcpRefreshes].filter(
     (active) => active.probeCapabilities === probeCapabilities
       && (!active.registryIds.has("antigravity") || active.antigravityRevision === antigravityRevision)
-      && (!active.registryIds.has("grok") || active.grokRevision === grokRevision),
+      && (!active.registryIds.has("grok") || active.grokRevision === grokRevision)
+      && (!active.registryIds.has("opencode") || active.opencodeRevision === opencodeRevision),
   );
   const superset = compatible.find((active) =>
     setContainsAll(active.registryIds, registryIds),
@@ -585,6 +620,7 @@ async function listAcpAgentSettings(
     promise: run,
     antigravityRevision,
     grokRevision,
+    opencodeRevision,
   };
   inFlightAcpRefreshes.add(active);
   // A cancelled pass skips the probes it has not finished. Nothing may join
@@ -597,7 +633,8 @@ async function listAcpAgentSettings(
     const response = await run;
     if (!progress?.signal.aborted
       && (!registryIds.has("antigravity") || antigravityRevision === antigravityDiscoveryRevision)
-      && (!registryIds.has("grok") || grokRevision === grokDiscoveryRevision)) {
+      && (!registryIds.has("grok") || grokRevision === grokDiscoveryRevision)
+      && (!registryIds.has("opencode") || opencodeRevision === opencodeDiscoveryRevision)) {
       recentAcpRefreshes.add({
         ...active,
         completedAt: Date.now(),
@@ -663,6 +700,7 @@ async function listAcpAgentSettingsImpl(
   const installed = await listInstalledAndLocalAcpAgents(store, {
     ...(permit ? { permit } : {}),
     readProviders: () => settingsService.readProvidersConfig(),
+    resolveOpenCodeRuntimeConfig: () => settingsService.resolveOpenCodeRuntimeConfig(),
     refreshLocal: request.refresh === true,
     ...(request.force === true ? { force: true } : {}),
     ...(request.probeCapabilities === false
@@ -798,6 +836,7 @@ async function probeInstalledAcpAgent(
   record: AcpInstalledAgentRecord,
   options: {
     baseEnv?: NodeJS.ProcessEnv;
+    resolveOpenCodeRuntimeConfig?: () => Promise<OpenCodeRuntimeConfig | undefined> | OpenCodeRuntimeConfig | undefined;
     cwd: string;
     probeTimeoutMs?: number;
     report: (
@@ -823,6 +862,9 @@ async function probeInstalledAcpAgent(
       options.probeTimeoutMs,
       {
         ...(options.baseEnv ? { baseEnv: options.baseEnv } : {}),
+        ...(options.resolveOpenCodeRuntimeConfig
+          ? { resolveOpenCodeRuntimeConfig: options.resolveOpenCodeRuntimeConfig }
+          : {}),
         ...(options.signal ? { signal: options.signal } : {}),
         onStage: (stage) =>
           options.report(registryId, { status: "running", detail: stage }),
@@ -848,6 +890,7 @@ async function listInstalledAndLocalAcpAgents(
   options?: {
     permit?: ProviderDiscoveryPermit;
     readProviders?: DesktopSettingsService["readProvidersConfig"];
+    resolveOpenCodeRuntimeConfig?: () => Promise<OpenCodeRuntimeConfig | undefined> | OpenCodeRuntimeConfig | undefined;
     refreshLocal?: boolean;
     force?: boolean;
     probeCapabilities?: boolean;
@@ -858,6 +901,7 @@ async function listInstalledAndLocalAcpAgents(
 ): Promise<AcpInstalledAgentRecord[]> {
   const antigravityRevision = antigravityDiscoveryRevision;
   const grokRevision = grokDiscoveryRevision;
+  const opencodeRevision = opencodeDiscoveryRevision;
   const readProviders = options?.readProviders ?? (() => getDesktopSettingsService().readProvidersConfig());
   const superseded = (record: AcpInstalledAgentRecord) => {
     if (record.registryId === "antigravity") {
@@ -867,6 +911,11 @@ async function listInstalledAndLocalAcpAgents(
     }
     if (record.registryId === "grok") {
       if (grokRevision !== grokDiscoveryRevision) return true;
+      const fingerprint = providerProjectionForRegistryId(readProviders(), record.registryId)?.dependencyFingerprint;
+      return record.configDependencyFingerprint !== fingerprint;
+    }
+    if (record.registryId === "opencode") {
+      if (opencodeRevision !== opencodeDiscoveryRevision) return true;
       const fingerprint = providerProjectionForRegistryId(readProviders(), record.registryId)?.dependencyFingerprint;
       return record.configDependencyFingerprint !== fingerprint;
     }
@@ -920,6 +969,7 @@ async function listInstalledAndLocalAcpAgents(
         enabledRegistryIds: discoveryRegistryIds,
         useManagedGrok: true,
         useManagedAntigravity: true,
+        useManagedOpenCode: true,
         antigravitySelectionConfigPath: isBootstrapProfile()
           ? resolveBootstrapProfilePath("config.toml")
           : resolveActiveProfilePath("config.toml"),
@@ -969,7 +1019,10 @@ async function listInstalledAndLocalAcpAgents(
           && current.version !== record.version;
         const runtimeChanged = runtimeVersionChanged
           || (current !== undefined
-            && (record.registryId === "gemini" || record.registryId === "antigravity" || record.registryId === "grok")
+            && (record.registryId === "gemini"
+              || record.registryId === "antigravity"
+              || record.registryId === "grok"
+              || record.registryId === "opencode")
             && acpAgentLaunchIdentity(current) !== acpAgentLaunchIdentity(record));
         const pwrAgentOwnedGrok = isPwrAgentOwnedGrokRuntime(record);
         const nextRecord = {
@@ -1028,6 +1081,9 @@ async function listInstalledAndLocalAcpAgents(
             ? { record, update: { status: "cancelled" as const } }
             : probeInstalledAcpAgent(record, {
               ...(options.env ? { baseEnv: options.env } : {}),
+              ...(options.resolveOpenCodeRuntimeConfig
+                ? { resolveOpenCodeRuntimeConfig: options.resolveOpenCodeRuntimeConfig }
+                : {}),
               cwd: discoveryCwd,
               report,
               ...(probeTimeoutMs !== undefined ? { probeTimeoutMs } : {}),
@@ -1986,6 +2042,11 @@ export function registerSettingsIpcHandlers(
         }).catch(() => undefined);
       },
     },
+  });
+  disposeOpenCodeSetup?.();
+  disposeOpenCodeSetup = registerOpenCodeSetupIpc({
+    refresh: (probeCapabilities) => refreshOpenCodeSetup(service, probeCapabilities),
+    updateChecksDisabled: grokUpdateChecksDisabled({ isPackaged: app?.isPackaged === true }),
   });
   recentAcpRefreshes.clear();
   ipcMain.removeHandler(ACP_AGENTS_LIST_CHANNEL);
@@ -3053,6 +3114,8 @@ export async function disposeSettingsIpcHandlers(): Promise<void> {
   disposeAntigravitySetup = undefined;
   disposeGrokSetup?.();
   disposeGrokSetup = undefined;
+  disposeOpenCodeSetup?.();
+  disposeOpenCodeSetup = undefined;
   disposeAllCodexLoginManagers();
   pendingCodexProviderRecovery.clear();
   recentAcpRefreshes.clear();

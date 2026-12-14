@@ -23,6 +23,7 @@ import {
 import { SettingsCopyValue } from "./SettingsCopyValue";
 import { AntigravitySetup } from "./AntigravitySetup";
 import { GrokSetup } from "./GrokSetup";
+import { OpenCodeSetup } from "./OpenCodeSetup";
 import {
   acpManualPathFieldId,
   acpPathsFieldId,
@@ -390,6 +391,7 @@ function AcpAgentSection(props: {
   const { entry, enabled } = props;
   const hasAntigravitySetup = entry.registryId === "antigravity" && Boolean(props.desktopApi?.antigravitySetup);
   const hasGrokSetup = entry.registryId === "grok" && Boolean(props.desktopApi?.grokSetup);
+  const hasOpenCodeSetup = entry.registryId === "opencode" && Boolean(props.desktopApi?.opencodeSetup);
   const instances = entry.instances ?? [];
   const rejectedInstances = entry.rejectedInstances ?? [];
   const savedPath = props.cliPathSnapshot?.value ?? "";
@@ -634,6 +636,17 @@ function AcpAgentSection(props: {
               >
                 {detectedPathsField}
               </GrokSetup>
+            );
+          }
+          if (hasOpenCodeSetup) {
+            return (
+              <OpenCodeSetup
+                desktopApi={props.desktopApi}
+                entry={entry}
+                onChanged={props.onSetupChanged}
+              >
+                {detectedPathsField}
+              </OpenCodeSetup>
             );
           }
           return <UnmanagedAcpSetup>{detectedPathsField}</UnmanagedAcpSetup>;

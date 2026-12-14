@@ -46,6 +46,9 @@ export function formatBackendLabel(
   if (backend === "acp:qwen") {
     return "Qwen";
   }
+  if (backend === "acp:opencode") {
+    return "OpenCode";
+  }
   const summary = summaries.find((candidate) => candidate.kind === backend);
   if (summary?.label) {
     return summary.label;

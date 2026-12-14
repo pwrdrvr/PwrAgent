@@ -8,6 +8,7 @@ import type {
 } from "@pwragent/shared/contracts/backend";
 import { AcpAgentClient, type AcpJsonRpcTransport } from "./acp-client.js";
 import { AcpStdioJsonRpcTransport } from "./acp-stdio-transport.js";
+import type { OpenCodeRuntimeConfig } from "./opencode-provider-config.js";
 import type { AcpSessionMetadata, AcpSessionStorage } from "@pwragent/owner-core/acp-storage";
 import type { AcpInstalledAgentRecord } from "./acp-registry-types.js";
 
@@ -24,6 +25,7 @@ export async function discoverAcpRuntimeCapabilities(
     cwd: string;
     baseEnv?: NodeJS.ProcessEnv;
     resolveBaseEnv?: () => Promise<NodeJS.ProcessEnv | undefined> | NodeJS.ProcessEnv | undefined;
+    resolveOpenCodeRuntimeConfig?: () => Promise<OpenCodeRuntimeConfig | undefined> | OpenCodeRuntimeConfig | undefined;
     now?: () => number;
     requestTimeoutMs?: number;
     transportFactory?: (agent: AcpInstalledAgentRecord) => AcpJsonRpcTransport;
@@ -51,6 +53,9 @@ export async function discoverAcpRuntimeCapabilities(
       launchDescriptor: agent.launchDescriptor,
       ...(options.baseEnv ? { baseEnv: options.baseEnv } : {}),
       ...(options.resolveBaseEnv ? { resolveBaseEnv: options.resolveBaseEnv } : {}),
+      ...(options.resolveOpenCodeRuntimeConfig
+        ? { resolveOpenCodeRuntimeConfig: options.resolveOpenCodeRuntimeConfig }
+        : {}),
       requestTimeoutMs:
         options.requestTimeoutMs ?? ACP_DISCOVERY_REQUEST_TIMEOUT_MS,
     });
