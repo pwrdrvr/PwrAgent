@@ -1849,10 +1849,11 @@ describe("Tangerine Terminal theme contract", () => {
 
   it("does not pull an unpinned first directory thread under the sticky header", () => {
     // An empty pinned lane still renders its zero-height append target before
-    // the first unpinned row. Its ordinary -2px margins cancel the 2px flex
-    // gaps on both sides, but at :first-child there is no leading gap. Letting
-    // that start margin survive reduced the row's 4px nominal clearance to
-    // 2px, so the z-index 5 header covered the focus ring's 4px outside reach.
+    // the first unpinned row. Its ordinary -2px start margin cancels one of
+    // the two 2px flex gaps around it, but at :first-child there is no
+    // leading gap. A negative start margin there reduced the row's 4px nominal
+    // clearance to 2px, so the z-index 5 header covered the focus ring's 4px
+    // outside reach; the first child cancels its following gap instead.
     const rowRing = extractRuleBody(
       css,
       ".thread-row:has(.thread-row__open:focus)",
@@ -1879,8 +1880,8 @@ describe("Tangerine Terminal theme contract", () => {
     expect(ringWidth).toBeGreaterThan(0);
     expect(ringOffset).toBeGreaterThanOrEqual(0);
     expect(detailsTopPadding).toBeGreaterThanOrEqual(ringWidth + ringOffset);
-    expect(pinDropBoundary).toContain("margin-block: -2px;");
-    expect(leadingPinDropBoundary).toContain("margin-block-start: 0;");
+    expect(pinDropBoundary).toContain("margin-block: -2px 0;");
+    expect(leadingPinDropBoundary).toContain("margin-block: 0 -2px;");
   });
 
   // The three focusable controls in the Star Map "View" popover: the chip that
@@ -3305,14 +3306,16 @@ describe("Tangerine Terminal theme contract", () => {
 
   it("keeps the directory pin boundary neutral in both densities", () => {
     // Both densities share one 2px list gap since the 2026-08 inter-card
-    // spacing pass, so a single boundary compensation pairs with it — the
-    // boundary stays layout-neutral as long as these two values match.
+    // spacing pass. The zero-height boundary sits between two gaps where
+    // without it there would be one, so it cancels exactly one: the boundary
+    // stays layout-neutral as long as the two values match. Cancelling both
+    // put the row after it flush against the row before it.
     expect(
       extractRuleBody(css, ".sidebar-list,\n.directory-groups"),
     ).toContain("gap: 2px;");
     expect(
       extractRuleBody(css, ".directory-row__pin-drop-boundary"),
-    ).toContain("margin-block: -2px;");
+    ).toContain("margin-block: -2px 0;");
   });
 
   it("aligns the sidebar masthead and lanes to one shared inset system", () => {
