@@ -31,9 +31,9 @@ import type { DesktopAutomaticArchiveRetiredNotice } from "@pwragent/shared/thre
 import { remoteTurnHint, type RemoteTurnSelection } from "./thread-dependency-remote-turns";
 import { assertMergeNotHeld, blockingMergeDependencies, resolveMergePullRequest } from "./thread-dependency-merge-hold";
 import {
-  appendPeerDependents, collectPeerActiveDependencies, hasPeerNoticeOwners, hintPeerPrerequisiteOwners,
+  appendPeerDependents, collectPeerActiveDependencies, compactAgentDependencyResponse, hasPeerNoticeOwners, hintPeerPrerequisiteOwners,
   invalidatePeerActiveDependencies, manageRemoteThreadDependencies, markPeerWaitsOnSettledThreadsDone, notePeerNoticesSent,
-  PeerNamedThreads, peerNoticeWaitsToTell, SentPeerNotices, untoldThreadsNamedByPeer,
+  PeerNamedThreads, peerNoticeWaitsToTell, SentPeerNotices, stripContinuationField, untoldThreadsNamedByPeer,
   dependencyTurnSnapshot, readFederationThreadDependenciesRequest, readRemoteDependencyTurn,
 } from "./thread-dependencies-federation";
 import { detachOwnedThreadDirectory } from "../app-server/thread-directory-detach";
@@ -16400,77 +16400,6 @@ function resolveThreadPullRequestDirectoryPaths(
     paths.push(normalized);
   }
   return paths;
-}
-
-function stripContinuationField(item: ThreadDependency): ThreadDependency {
-  if (item.continuation === undefined) return item;
-  const { continuation: _continuation, ...rest } = item;
-  return rest;
-}
-
-function isActiveDependencyRow(item: ThreadDependency): boolean {
-  return item.status === "waiting" || item.status === "ready" || item.status === "dispatching";
-}
-
-/**
- * Defensively bounds a remote peer's dependency reply for agent calls, in case
- * the peer runs an older version that ignored `brief`, `includeHistory`, or `limit`.
- */
-function compactAgentDependencyResponse(
-  response: ManageThreadDependenciesResponse,
-  request: ManageThreadDependenciesRequest,
-): ManageThreadDependenciesResponse {
-  if (request.action === "list") {
-    const includeHistory = request.includeHistory === true;
-    const brief = request.brief === true;
-    const all = response.dependencies;
-    let selected: ThreadDependency[];
-    if (!includeHistory) {
-      selected = all.filter(isActiveDependencyRow);
-      if (request.limit !== undefined) selected = selected.slice(0, request.limit);
-    } else if (request.limit !== undefined) {
-      selected = all.slice(0, request.limit);
-    } else {
-      const active = all.filter(isActiveDependencyRow);
-      const history = all.filter((item) => !isActiveDependencyRow(item)).slice(0, 20);
-      selected = [...active, ...history];
-    }
-    const dependencies = selected.map((item) =>
-      brief || !isActiveDependencyRow(item) ? stripContinuationField(item) : item);
-    return {
-      ...response,
-      dependencies,
-      ...(response.dependents ? { dependents: response.dependents.map(stripContinuationField) } : {}),
-      ...(response.peerDependents ? {
-        peerDependents: response.peerDependents.map((entry) => ({
-          ...entry,
-          dependency: stripContinuationField(entry.dependency),
-        })),
-      } : {}),
-    };
-  }
-  if (request.action === "create" || request.action === "cancel" || request.action === "dismiss" || request.action === "mark_done") {
-    let matched: ThreadDependency | undefined;
-    if (request.dependencyId) {
-      matched = response.dependencies.find((item) => item.id === request.dependencyId);
-    } else if (response.dependencies.length <= 1) {
-      matched = response.dependencies[0];
-    } else {
-      // Older peers return the full list ordered active-first; pick the most
-      // recently updated row so immediately delivered or reused waits match.
-      matched = response.dependencies.reduce<ThreadDependency | undefined>((best, candidate) => {
-        if (!best) return candidate;
-        if (candidate.updatedAt !== best.updatedAt) return candidate.updatedAt > best.updatedAt ? candidate : best;
-        return candidate.createdAt > best.createdAt ? candidate : best;
-      }, undefined);
-    }
-    return {
-      dependencies: matched ? [stripContinuationField(matched)] : [],
-      ...(response.recoveryProtection && matched?.conditions[0]?.when === "compaction_completed"
-        ? { recoveryProtection: response.recoveryProtection } : {}),
-    };
-  }
-  return response;
 }
 
 /**

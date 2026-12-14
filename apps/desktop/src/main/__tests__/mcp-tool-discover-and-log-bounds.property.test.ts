@@ -5,7 +5,12 @@ import type {
   ResourceDomain,
   ResourceInstructionsRef,
 } from "@pwragent/shared/contracts/resource-checkouts";
+import type {
+  ManageThreadDependenciesRequest,
+  ThreadDependency,
+} from "@pwragent/shared/contracts/thread-dependencies";
 import { createResourceCheckoutToolHandler } from "../agent-tools/pwragent-resource-checkout-agent-tools";
+import { compactAgentDependencyResponse } from "../app-server/thread-dependencies-federation";
 import type { DesktopResourceCheckoutService } from "../resource-checkouts/resource-checkout-service";
 import type { AgentToolCallContext } from "../agent-tools/agent-tool-definition";
 import { ForgeCiClient } from "../pr-status/forge-ci-client";
@@ -401,6 +406,44 @@ describe("Rule 4: read_ci_job_log payload bounds, failure extraction, and line-r
     expect(second.log.nextLines).toBeUndefined();
   });
 
+  it("reports truncated: false when line-range read covers an entire newline-terminated log within maxChars", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.array(fc.stringMatching(/^[a-z0-9 _:-]{1,30}$/), { minLength: 1, maxLength: 25 }),
+        fc.boolean(),
+        async (lines, trailingNewline) => {
+          const rawLog = lines.join("\n") + (trailingNewline ? "\n" : "");
+          const res = await makeClient(rawLog).execute("read_ci_job_log", github, {
+            jobId: 202,
+            startLine: 1,
+            endLine: lines.length,
+            maxChars: Math.max(100, rawLog.length + 10),
+          }) as {
+            log: {
+              text: string;
+              truncated: boolean;
+              startLine: number;
+              endLine: number;
+              totalLines: number;
+              next: unknown;
+              nextLines?: unknown;
+              summaryKind: string;
+            };
+          };
+          expect(res.log.text).toBe(lines.join("\n"));
+          expect(res.log.truncated).toBe(false);
+          expect(res.log.startLine).toBe(1);
+          expect(res.log.endLine).toBe(lines.length);
+          expect(res.log.totalLines).toBe(lines.length);
+          expect(res.log.next).toBeNull();
+          expect(res.log.nextLines).toBeUndefined();
+          expect(res.log.summaryKind).toContain("retained page");
+        },
+      ),
+      { numRuns: Number(process.env.MBT_RUNS ?? 30) },
+    );
+  });
+
   it("reports availableUnits as 0 when resource condition is unreachable", async () => {
     const service = {
       threadActor: () => ({ key: "thread:codex:my-thread" }),
@@ -455,5 +498,147 @@ describe("Rule 4: read_ci_job_log payload bounds, failure extraction, and line-r
     const handler = createResourceCheckoutToolHandler(service);
     const compact = await handler("resource_checkout_discover", {}, toolContext) as Array<{ resource: { availableUnits: number } }>;
     expect(compact[0]!.resource.availableUnits).toBe(0);
+  });
+});
+
+describe("Rule 5: compactAgentDependencyResponse older-peer federation compatibility", () => {
+  const RUN_A = "https://github.com/example/app/actions/runs/1001";
+  const RUN_B = "https://github.com/example/app/actions/runs/2002";
+
+  function makeDep(patch: Partial<ThreadDependency> & Pick<ThreadDependency, "id">): ThreadDependency {
+    return {
+      backend: "codex",
+      threadId: "consumer",
+      conditions: [{ backend: "codex", threadId: "", when: "ci_run", ciRun: { url: RUN_A } }],
+      mode: "all",
+      onFailure: "notify",
+      continuation: "Default plan",
+      deliver: "agent",
+      status: "waiting",
+      evidence: [],
+      createdAt: 100,
+      updatedAt: 100,
+      ...patch,
+    };
+  }
+
+  it("selects the reused duplicate wait instead of a newer unrelated wait on older-peer create", () => {
+    const reused = makeDep({
+      id: "dep-run-a",
+      conditions: [{ backend: "codex", threadId: "", when: "ci_run", ciRun: { url: RUN_A } }],
+      continuation: "Check run A when finished.",
+      createdAt: 100,
+      updatedAt: 100,
+    });
+    const newerUnrelated = makeDep({
+      id: "dep-run-b",
+      conditions: [{ backend: "codex", threadId: "", when: "ci_run", ciRun: { url: RUN_B } }],
+      continuation: "Check run B when finished.",
+      createdAt: 500,
+      updatedAt: 500,
+    });
+    const request: ManageThreadDependenciesRequest = {
+      action: "create",
+      backend: "codex",
+      threadId: "consumer",
+      conditions: [{ backend: "codex", threadId: "", when: "ci_run", ciRun: { url: `${RUN_A}/attempts/1` } }],
+      continuation: "Reworded plan for run A.",
+      brief: true,
+    };
+    const compacted = compactAgentDependencyResponse({ dependencies: [newerUnrelated, reused] }, request);
+    expect(compacted.dependencies).toHaveLength(1);
+    expect(compacted.dependencies[0]!.id).toBe("dep-run-a");
+    expect(compacted.dependencies[0]!.continuation).toBeUndefined();
+  });
+
+  it("handles brand-new immediately delivered create and ignores cancelled/historical rows with the same condition", () => {
+    const cancelledOld = makeDep({
+      id: "dep-cancelled",
+      status: "cancelled",
+      createdAt: 50,
+      updatedAt: 400,
+      continuation: "Old cancelled plan",
+    });
+    const activeReused = makeDep({
+      id: "dep-active",
+      status: "waiting",
+      createdAt: 100,
+      updatedAt: 100,
+      continuation: "Active plan",
+    });
+    const dupReq: ManageThreadDependenciesRequest = {
+      action: "create",
+      backend: "codex",
+      threadId: "consumer",
+      conditions: [{ backend: "codex", threadId: "", when: "ci_run", ciRun: { url: RUN_A } }],
+      continuation: "Active plan",
+      brief: true,
+    };
+    expect(compactAgentDependencyResponse({ dependencies: [cancelledOld, activeReused] }, dupReq).dependencies[0]!.id)
+      .toBe("dep-active");
+
+    const deliveredNow = makeDep({
+      id: "dep-immediate",
+      status: "delivered",
+      createdAt: 600,
+      updatedAt: 600,
+      continuation: "Immediate plan",
+    });
+    const otherActive = makeDep({
+      id: "dep-other",
+      conditions: [{ backend: "codex", threadId: "", when: "ci_run", ciRun: { url: RUN_B } }],
+      status: "waiting",
+      createdAt: 200,
+      updatedAt: 200,
+      continuation: "Other plan",
+    });
+    const immediateReq: ManageThreadDependenciesRequest = {
+      action: "create",
+      backend: "codex",
+      threadId: "consumer",
+      conditions: [{ backend: "codex", threadId: "", when: "ci_run", ciRun: { url: RUN_A } }],
+      continuation: "Immediate plan",
+      brief: true,
+    };
+    expect(compactAgentDependencyResponse({ dependencies: [otherActive, deliveredNow] }, immediateReq).dependencies[0]!.id)
+      .toBe("dep-immediate");
+  });
+
+  it("property: older-peer duplicate create always returns the matching dependency regardless of unrelated newer waits", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 1, max: 6 }),
+        fc.integer({ min: 0, max: 5 }),
+        (extraCount, targetSlot) => {
+          const slot = targetSlot % (extraCount + 1);
+          const targetRun = `https://github.com/example/app/actions/runs/${9000 + slot}`;
+          const deps: ThreadDependency[] = [];
+          for (let i = 0; i <= extraCount; i++) {
+            const url = `https://github.com/example/app/actions/runs/${9000 + i}`;
+            deps.push(makeDep({
+              id: `dep-${i}`,
+              conditions: [{ backend: "codex", threadId: "", when: "ci_run", ciRun: { url } }],
+              continuation: `Plan for ${i}`,
+              // Give non-target dependencies strictly larger timestamps to try to mislead naive max(updatedAt).
+              createdAt: i === slot ? 100 : 1_000 + i * 10,
+              updatedAt: i === slot ? 100 : 2_000 + i * 10,
+            }));
+          }
+          const req: ManageThreadDependenciesRequest = {
+            action: "create",
+            backend: "codex",
+            threadId: "consumer",
+            conditions: [{ backend: "codex", threadId: "", when: "ci_run", ciRun: { url: targetRun } }],
+            continuation: `Plan for ${slot}`,
+            brief: true,
+          };
+          const out = compactAgentDependencyResponse({ dependencies: deps }, req);
+          expect(out.dependencies).toHaveLength(1);
+          expect(out.dependencies[0]!.id).toBe(`dep-${slot}`);
+          expect(out.dependencies[0]!.continuation).toBeUndefined();
+        },
+      ),
+      { numRuns: Number(process.env.MBT_RUNS ?? 30) },
+    );
   });
 });

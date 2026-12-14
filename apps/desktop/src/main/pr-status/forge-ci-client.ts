@@ -839,9 +839,10 @@ function sliceRedactedJobLog(
       }
       const requestedEnd = Math.min(totalLines, options.endLine ?? totalLines);
       startChar = offsetOfLine(redacted, requestedStart);
+      const fullEndChar = redacted.endsWith("\n") ? redacted.length - 1 : redacted.length;
       let sliceEndChar: number;
       if (requestedEnd === totalLines) {
-        sliceEndChar = redacted.endsWith("\n") ? redacted.length - 1 : redacted.length;
+        sliceEndChar = fullEndChar;
       } else {
         // offsetOfLine(requestedEnd + 1) points just past the newline ending requestedEnd.
         sliceEndChar = offsetOfLine(redacted, requestedEnd + 1) - 1;
@@ -871,7 +872,7 @@ function sliceRedactedJobLog(
       }
       endChar = startChar + text.length;
       startLine = requestedStart;
-      truncated = startChar > 0 || endChar < redacted.length;
+      truncated = startChar > 0 || endChar < fullEndChar;
       if (endLine < totalLines) {
         nextLines = { startLine: endLine + 1, logSnapshot: options.logSnapshot };
       }

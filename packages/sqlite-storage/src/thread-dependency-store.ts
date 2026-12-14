@@ -42,12 +42,16 @@ function isSingleCiRunDuplicate(existing: ThreadDependency, candidate: ThreadDep
   const candidateCondition = candidate.conditions.length === 1 ? candidate.conditions[0] : undefined;
   if (existingCondition?.when !== "ci_run" || candidateCondition?.when !== "ci_run") return false;
   if (!existingCondition.ciRun?.url || !candidateCondition.ciRun?.url) return false;
-  if (canonicalCiRunUrl(existingCondition.ciRun.url) !== canonicalCiRunUrl(candidateCondition.ciRun.url)) return false;
+  if (JSON.stringify(normalizedCiRunKey(existingCondition.ciRun)) !== JSON.stringify(normalizedCiRunKey(candidateCondition.ciRun))) return false;
   return existing.backend === candidate.backend
     && existing.threadId === candidate.threadId
+    && existing.onFailure === candidate.onFailure
     && (existing.deliver ?? "agent") === (candidate.deliver ?? "agent")
+    && (existing.handoff ?? false) === (candidate.handoff ?? false)
+    && JSON.stringify(existing.steps ?? []) === JSON.stringify(candidate.steps ?? [])
     && (existing.holdMerge ?? false) === (candidate.holdMerge ?? false)
     && (existing.wakeOn ?? "") === (candidate.wakeOn ?? "")
+    && (existing.repeat ?? false) === (candidate.repeat ?? false)
     && (existing.status === "waiting" || existing.status === "ready");
 }
 

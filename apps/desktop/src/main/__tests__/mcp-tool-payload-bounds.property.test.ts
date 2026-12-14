@@ -5,9 +5,10 @@ import type {
   ThreadDependencyCiRunOutcome,
   ThreadDependencyCondition,
 } from "@pwragent/shared/contracts/thread-dependencies";
+import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { StateDb } from "../state/state-db";
 import { ThreadDependencyStore } from "../state/thread-dependency-store";
-import { ThreadDependencyCoordinator } from "../app-server/thread-dependency-coordinator";
+import { ThreadDependencyCoordinator, type DependencyTodoCard } from "../app-server/thread-dependency-coordinator";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 
 const RUN_URL = "https://github.com/example/app/actions/runs/49049036337";
@@ -30,8 +31,24 @@ function createDependencyFixture() {
   const db = StateDb.open(dbPath);
   const store = new ThreadDependencyStore(db.raw);
   let now = 100_000;
+  let todoSeq = 0;
   let currentRun = observation();
   const submit = vi.fn(async () => ({ status: "started" as const, turnId: "wake-turn" }));
+  const raiseTodo = vi.fn((card: DependencyTodoCard): ThreadTodo => ({
+    id: `todo-${++todoSeq}`,
+    backend: card.backend,
+    threadId: card.threadId,
+    dependencyId: card.dependencyId,
+    key: card.key,
+    kind: "reminder",
+    status: "open",
+    title: card.title,
+    ...(card.detail !== undefined ? { detail: card.detail } : {}),
+    ...(card.items !== undefined ? { items: card.items } : {}),
+    ...(card.action !== undefined ? { action: card.action } : {}),
+    createdAt: ++now,
+    updatedAt: now,
+  }));
   const coordinator = new ThreadDependencyCoordinator({
     store,
     readThread: async () => ({
@@ -41,6 +58,11 @@ function createDependencyFixture() {
     }),
     readCiRun: async () => currentRun,
     observeResourceCheckout: async () => undefined,
+    operatorTodos: {
+      prepare: async () => ({}),
+      raise: raiseTodo,
+      publish: () => undefined,
+    },
     submit,
     changed: async () => undefined,
     now: () => ++now,
@@ -51,6 +73,7 @@ function createDependencyFixture() {
     store,
     coordinator,
     submit,
+    raiseTodo,
     setRun: (next: ThreadDependencyCiRunObservation) => { currentRun = next; },
     cleanup: () => {
       db.close();
@@ -230,7 +253,7 @@ describe("Rule 1: manage_thread_dependencies and resource_checkout_wait payload 
 });
 
 describe("Rule 2: duplicate active ci_run and single-condition dependency deduplication", () => {
-  it("dedupes repeated active waiting ci_run registrations on the same thread + run URL", async () => {
+  it("dedupes repeated active waiting ci_run registrations with equivalent normalized milestones and environments", async () => {
     const fixture = createDependencyFixture();
     const outcomesArb = fc.option(
       fc.subarray(["approval_gate", "job_failed", "finished"] as ThreadDependencyCiRunOutcome[], { minLength: 1 }),
@@ -240,27 +263,31 @@ describe("Rule 2: duplicate active ci_run and single-condition dependency dedupl
     try {
       await fc.assert(
         fc.asyncProperty(
+          outcomesArb,
           fc.array(
             fc.record({
               suffix: urlSuffixArb,
-              on: outcomesArb,
+              reverseOn: fc.boolean(),
               mode: fc.constantFrom("all" as const, "any" as const),
               continuation: fc.string({ minLength: 5, maxLength: 80 }).filter((s) => s.trim().length > 0),
             }),
             { minLength: 2, maxLength: 5 },
           ),
-          async (registrations) => {
+          async (baseOn, registrations) => {
             fixture.db.raw.prepare("DELETE FROM thread_dependencies").run();
             fixture.submit.mockClear();
             fixture.setRun(observation());
 
             let firstId: string | undefined;
             for (const reg of registrations) {
+              const on = baseOn
+                ? (reg.reverseOn ? [...baseOn].reverse() : [...baseOn])
+                : (reg.reverseOn ? ["finished", "job_failed", "approval_gate"] as ThreadDependencyCiRunOutcome[] : undefined);
               const condition: ThreadDependencyCondition = {
                 backend: "codex",
                 threadId: "",
                 when: "ci_run",
-                ciRun: { url: `${RUN_URL}${reg.suffix}`, ...(reg.on ? { on: reg.on } : {}) },
+                ciRun: { url: `${RUN_URL}${reg.suffix}`, ...(on ? { on } : {}) },
               };
               const res = await fixture.coordinator.manage({
                 action: "create",
@@ -281,6 +308,113 @@ describe("Rule 2: duplicate active ci_run and single-condition dependency dedupl
         ),
         { numRuns: 5 },
       );
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it("keeps distinct ci_run milestones, environments, and policy options independent and wakes each on its event", async () => {
+    const fixture = createDependencyFixture();
+    try {
+      const finishedWait = await fixture.coordinator.manage({
+        action: "create",
+        backend: "codex",
+        threadId: "consumer",
+        conditions: [{ backend: "codex", threadId: "", when: "ci_run", ciRun: { url: RUN_URL, on: ["finished"] } }],
+        continuation: "Wait for run completion.",
+      }, undefined, AGENT_ACTOR);
+      const stagingGate = await fixture.coordinator.manage({
+        action: "create",
+        backend: "codex",
+        threadId: "consumer",
+        conditions: [{ backend: "codex", threadId: "", when: "ci_run", ciRun: { url: RUN_URL, on: ["approval_gate"], environments: ["staging"] } }],
+        continuation: "Approve staging.",
+      }, undefined, AGENT_ACTOR);
+      const prodGate = await fixture.coordinator.manage({
+        action: "create",
+        backend: "codex",
+        threadId: "consumer",
+        conditions: [{ backend: "codex", threadId: "", when: "ci_run", ciRun: { url: RUN_URL, on: ["approval_gate"], environments: ["production"] } }],
+        continuation: "Approve production.",
+      }, undefined, AGENT_ACTOR);
+      const jobFailedWait = await fixture.coordinator.manage({
+        action: "create",
+        backend: "codex",
+        threadId: "consumer",
+        conditions: [{ backend: "codex", threadId: "", when: "ci_run", ciRun: { url: RUN_URL, on: ["job_failed"] } }],
+        continuation: "Triage first failing job.",
+      }, undefined, AGENT_ACTOR);
+      const onFailureWait = await fixture.coordinator.manage({
+        action: "create",
+        backend: "codex",
+        threadId: "consumer",
+        onFailure: "wait",
+        conditions: [{ backend: "codex", threadId: "", when: "ci_run", ciRun: { url: RUN_URL, on: ["finished"] } }],
+        continuation: "Wait on failure policy.",
+      }, undefined, AGENT_ACTOR);
+      const opHandoff = await fixture.coordinator.manage({
+        action: "create",
+        backend: "codex",
+        threadId: "consumer",
+        deliver: "operator",
+        handoff: true,
+        steps: ["Verify staging"],
+        conditions: [{ backend: "codex", threadId: "", when: "ci_run", ciRun: { url: RUN_URL, on: ["finished"] } }],
+        continuation: "Operator handoff.",
+      }, undefined, "operator");
+      const opDifferentSteps = await fixture.coordinator.manage({
+        action: "create",
+        backend: "codex",
+        threadId: "consumer",
+        deliver: "operator",
+        handoff: false,
+        steps: ["Verify prod"],
+        conditions: [{ backend: "codex", threadId: "", when: "ci_run", ciRun: { url: RUN_URL, on: ["finished"] } }],
+        continuation: "Operator different steps.",
+      }, undefined, "operator");
+
+      const ids = new Set([
+        finishedWait.dependencies[0]!.id,
+        stagingGate.dependencies[0]!.id,
+        prodGate.dependencies[0]!.id,
+        jobFailedWait.dependencies[0]!.id,
+        onFailureWait.dependencies[0]!.id,
+        opHandoff.dependencies.find((item) => item.continuation === "Operator handoff.")!.id,
+        opDifferentSteps.dependencies.find((item) => item.continuation === "Operator different steps.")!.id,
+      ]);
+      expect(ids.size).toBe(7);
+      expect(fixture.store.active()).toHaveLength(7);
+
+      // Re-registering the production gate with different casing/whitespace DOES dedupe.
+      const prodGateDup = await fixture.coordinator.manage({
+        action: "create",
+        backend: "codex",
+        threadId: "consumer",
+        conditions: [{ backend: "codex", threadId: "", when: "ci_run", ciRun: { url: `${RUN_URL}/attempts/1`, on: ["approval_gate"], environments: [" Production "] } }],
+        continuation: "Duplicate prod approval wait.",
+      }, undefined, AGENT_ACTOR);
+      expect(prodGateDup.dependencies[0]!.id).toBe(prodGate.dependencies[0]!.id);
+      expect(fixture.store.active()).toHaveLength(7);
+
+      // Production approval gate fires ONLY the production gate wait mid-run.
+      await fixture.coordinator.handleCiRunObservation(RUN_URL, observation({
+        status: "waiting",
+        gates: [{ environment: "production", reviewers: ["ops"] }],
+      }));
+      expect(fixture.submit).toHaveBeenCalledTimes(1);
+      expect(fixture.store.get("codex", "consumer", prodGate.dependencies[0]!.id)?.status).toBe("delivered");
+      expect(fixture.store.get("codex", "consumer", stagingGate.dependencies[0]!.id)?.status).toBe("waiting");
+      expect(fixture.store.get("codex", "consumer", finishedWait.dependencies[0]!.id)?.status).toBe("waiting");
+
+      // A failing job mid-run fires ONLY the job_failed wait.
+      await fixture.coordinator.handleCiRunObservation(RUN_URL, observation({
+        status: "in_progress",
+        jobs: { total: 4, passed: 1, failed: 1, running: 2, queued: 0, waiting: 0, skipped: 0 },
+        failedJobs: [{ name: "unit", url: `${RUN_URL}/job/99` }],
+      }));
+      expect(fixture.submit).toHaveBeenCalledTimes(2);
+      expect(fixture.store.get("codex", "consumer", jobFailedWait.dependencies[0]!.id)?.status).toBe("delivered");
+      expect(fixture.store.get("codex", "consumer", finishedWait.dependencies[0]!.id)?.status).toBe("waiting");
     } finally {
       fixture.cleanup();
     }
@@ -316,11 +450,15 @@ describe("Rule 2: duplicate active ci_run and single-condition dependency dedupl
         conditions: [{ backend: "codex", threadId: "", when: "ci_run", ciRun: { url: RUN_URL } }],
         deliver: "operator",
         continuation: "Approve deployment.",
-      }, undefined, "operator").catch(() => undefined);
-      expect(reminder).toBeUndefined(); // operatorTodos not configured in this fixture, proving deliver isn't conflated with agent
+      }, undefined, "operator");
+      const operatorDep = reminder.dependencies.find((item) => item.deliver === "operator");
+      expect(operatorDep).toBeDefined();
+      expect(ids.has(operatorDep!.id)).toBe(false);
+      expect(fixture.store.active()).toHaveLength(2);
 
       await fixture.coordinator.handleCiRunObservation(RUN_URL, observation({ status: "completed", conclusion: "success" }));
       expect(fixture.submit).toHaveBeenCalledTimes(1);
+      expect(fixture.raiseTodo).toHaveBeenCalledTimes(1);
 
       // After delivery, a fresh ci_run registration for the next milestone is allowed.
       fixture.setRun(observation({ status: "in_progress" }));
