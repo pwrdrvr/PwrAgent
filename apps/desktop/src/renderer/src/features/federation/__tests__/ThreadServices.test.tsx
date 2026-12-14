@@ -206,3 +206,39 @@ it("does not let an earlier in-flight watch overwrite a newer manual connect res
   expect(screen.getByRole("button", { name: "Stop Forwarding" })).toBeInTheDocument();
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 });
+
+it("backs off watch polling exponentially on consecutive failures and resets to 3s on recovery", async () => {
+  vi.useFakeTimers();
+  let shouldFail = true;
+  let watchCalls = 0;
+  const api = vi.fn(async (request: ServiceUiRequest): Promise<ServiceUiResponse> => {
+    if (request.action === "watch") {
+      watchCalls += 1;
+      if (shouldFail) throw new Error("Federation request timed out: services.v1.list");
+      return { services: [service], forwards: [] };
+    }
+    return { services: [], forwards: [] };
+  });
+
+  await act(async () => {
+    render(<ThreadServices api={api} backend="codex" threadId="fixture-thread" instanceId="fixture-owner" />);
+  });
+  expect(watchCalls).toBe(1);
+
+  // First failure backs off to 6s (not 3s).
+  await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+  expect(watchCalls).toBe(1);
+  await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+  expect(watchCalls).toBe(2);
+
+  // Second failure backs off to 12s.
+  await act(async () => { await vi.advanceTimersByTimeAsync(11_000); });
+  expect(watchCalls).toBe(2);
+  shouldFail = false;
+  await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+  expect(watchCalls).toBe(3);
+
+  // Recovery resets poll cadence back to 3s.
+  await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+  expect(watchCalls).toBe(4);
+});

@@ -4570,17 +4570,55 @@ class DesktopAppServerService {
     return this.threadPullRequestLookup.refreshThreadPullRequests(request);
   }
 
+  private evictThreadPullRequestRefreshTarget(threadKey: string): void {
+    this.prRefreshContextByThreadKey.delete(threadKey);
+    this.prDiscoveryAccessByThreadKey.delete(threadKey);
+    this.prDiscoveryLastRefreshedAt.delete(threadKey);
+  }
+
   async refreshOwnedThreadPullRequests(
     request: RefreshOwnedThreadPullRequestsRequest,
   ): Promise<RefreshThreadPullRequestsResponse> {
     const backend = request.backend ?? "codex";
+    const provider = request.provider ?? DEFAULT_PULL_REQUEST_PROVIDER;
     const threadKey = buildThreadIdentityKey(backend, request.threadId);
     const [firstContext, ...remainingContexts] =
       this.prRefreshContextByThreadKey.get(threadKey) ?? [];
     if (!firstContext) {
-      throw new Error(
-        `No owner PR refresh context is available for ${threadKey}.`,
-      );
+      const threadInfo = getDesktopBackendRegistry().getThreadInfo({
+        backend,
+        threadId: request.threadId,
+      });
+      if (!threadInfo || threadInfo.archived) {
+        this.evictThreadPullRequestRefreshTarget(threadKey);
+        logDebug("refreshOwnedThreadPullRequests:skipped-missing-thread", {
+          backend,
+          threadId: request.threadId,
+          archived: Boolean(threadInfo?.archived),
+        });
+        return {
+          backend,
+          threadId: request.threadId,
+          provider,
+          ghAvailable: false,
+          prs: [],
+          refreshStarted: false,
+          skippedReason: "thread_not_found",
+        };
+      }
+      logDebug("refreshOwnedThreadPullRequests:skipped-no-context", {
+        backend,
+        threadId: request.threadId,
+      });
+      return {
+        backend,
+        threadId: request.threadId,
+        provider,
+        ghAvailable: false,
+        prs: [],
+        refreshStarted: false,
+        skippedReason: "no_refresh_context",
+      };
     }
     const refreshContext = async (
       context: ThreadPrRefreshContext,
@@ -11709,6 +11747,15 @@ class DesktopAppServerService {
     }
 
     const now = Date.now();
+    const registry = getDesktopBackendRegistry();
+    for (const threadKey of [...this.prRefreshContextByThreadKey.keys()]) {
+      const identity = parseThreadIdentityKey(threadKey);
+      if (!identity) continue;
+      const info = registry.getThreadInfo(identity);
+      if (info?.archived) {
+        this.evictThreadPullRequestRefreshTarget(threadKey);
+      }
+    }
     const threadKeys = [...this.prRefreshContextByThreadKey.keys()];
     this.prunePrDiscoveryState(threadKeys);
 

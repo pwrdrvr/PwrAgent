@@ -1619,6 +1619,228 @@ describe("DesktopBackendRegistry", () => {
     }
   });
 
+  it("persists deterministic noisy flags for 902 KB MCP payloads and duplicate image reads even when live alert banners are off", async () => {
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["thread/start", "turn/start"] },
+    });
+    const upsertThreadToolInvocation = vi.fn(
+      async (params: { invocation: unknown }) => params.invocation,
+    );
+    const persistThreadToolInvocationBoundary = vi.fn(
+      async (params: { invocation: unknown }) => params.invocation,
+    );
+    const overlayStore = {
+      ...createOverlayStoreMock(),
+      persistThreadToolInvocationBoundary,
+      upsertThreadToolInvocation,
+    };
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      overlayStore: overlayStore as never,
+      // Default policy: live operator banners disabled, accounting still classifies noisy rows.
+      resolveToolOutputAlertPolicy: () => ({
+        outputCapHitsEnabled: false,
+        repeatedLargeOutputsEnabled: false,
+        repeatedLargeOutputMinimumCalls: 5,
+        repeatedLargeOutputMinimumPercent: 50,
+        repeatedQueuedChecksEnabled: false,
+      }),
+    });
+
+    try {
+      const record = registryModules(registry).threadUsageLedger.recordToolInvocationAccounting.bind(
+        registryModules(registry).threadUsageLedger,
+      );
+      // 1. Ordinary single small file read -> zero persistence commits.
+      await record({
+        backend: "acp:antigravity",
+        notification: {
+          method: "item/completed",
+          params: {
+            threadId: "thread-noisy-default",
+            turnId: "turn-1",
+            item: {
+              id: "small-read-1",
+              type: "toolCall",
+              toolName: "read_file",
+              status: "completed",
+              arguments: { Path: "/repo/README.md" },
+              output: "# Hello",
+            },
+          },
+        } as AppServerNotification,
+      });
+      expect(persistThreadToolInvocationBoundary).not.toHaveBeenCalled();
+
+      // 2. 902 KB Claude MCP payload via contentItems -> persisted with noisy = true.
+      await record({
+        backend: "claude",
+        notification: {
+          method: "item/completed",
+          params: {
+            threadId: "thread-noisy-default",
+            turnId: "turn-1",
+            item: {
+              id: "mcp-902k",
+              type: "dynamicToolCall",
+              toolName: "mcp__datadog__search_logs",
+              status: "completed",
+              contentItems: [{ type: "inputText", text: "x".repeat(902_000) }],
+            },
+          },
+        } as AppServerNotification,
+      });
+      expect(persistThreadToolInvocationBoundary).toHaveBeenCalledTimes(1);
+      expect(persistThreadToolInvocationBoundary).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          alerts: [],
+          invocation: expect.objectContaining({
+            category: "mcp",
+            noisy: true,
+            noisyReason: "large-output-critical",
+            outputChars: 902_000,
+          }),
+        }),
+      );
+
+      // 3. First Codex imageView of chart.png -> 0 persistence commits; 2nd -> flagged duplicate-image-read.
+      const makeImageView = (id: string) => ({
+        backend: "codex" as const,
+        notification: {
+          method: "item/completed",
+          params: {
+            threadId: "thread-noisy-default",
+            turnId: "turn-1",
+            item: { id, type: "imageView", status: "completed", path: "/repo/chart.png" },
+          },
+        } as AppServerNotification,
+      });
+      await record(makeImageView("view-img-1"));
+      expect(persistThreadToolInvocationBoundary).toHaveBeenCalledTimes(1);
+      await record(makeImageView("view-img-2"));
+      expect(persistThreadToolInvocationBoundary).toHaveBeenCalledTimes(2);
+      expect(persistThreadToolInvocationBoundary).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          invocation: expect.objectContaining({
+            noisy: true,
+            noisyReason: "duplicate-image-read",
+            normalizedCommand: "view_image /repo/chart.png",
+          }),
+        }),
+      );
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it("emits live read-bloat alerts when triggering reads are 20k-39k chars below the repeated large-output minimum call count", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-13T20:00:00Z"));
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["thread/start", "turn/start"] },
+    });
+    const upsertThreadToolInvocation = vi.fn(
+      async (params: { invocation: unknown }) => params.invocation,
+    );
+    const persistThreadToolInvocationBoundary = vi.fn(
+      async (params: { alerts: unknown[]; invocation: unknown }) => params.invocation,
+    );
+    const overlayStore = {
+      ...createOverlayStoreMock(),
+      persistThreadToolInvocationBoundary,
+      upsertThreadToolInvocation,
+    };
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      overlayStore: overlayStore as never,
+      resolveToolOutputAlertPolicy: () => ({
+        outputCapHitsEnabled: true,
+        repeatedLargeOutputsEnabled: true,
+        repeatedLargeOutputMinimumCalls: 5,
+        repeatedLargeOutputMinimumPercent: 50,
+        repeatedQueuedChecksEnabled: true,
+      }),
+    });
+
+    try {
+      const record = registryModules(registry).threadUsageLedger.recordToolInvocationAccounting.bind(
+        registryModules(registry).threadUsageLedger,
+      );
+      const emittedAlerts: unknown[] = [];
+      registry.onEvent((event) => {
+        if (event.notification.method === "thread/toolAccounting/updated") {
+          const alerts = (event.notification.params as { triggeredAlerts?: unknown[] }).triggeredAlerts ?? [];
+          emittedAlerts.push(...alerts);
+        }
+      });
+
+      // 3 duplicate reads of a 25k-char file (below the 5-call large-output minimum and 40k cap).
+      const chunk25k = "a".repeat(25_000);
+      for (let i = 1; i <= 3; i += 1) {
+        await record({
+          backend: "acp:antigravity",
+          notification: {
+            method: "item/completed",
+            params: {
+              threadId: "thread-25k-dup",
+              turnId: "turn-1",
+              item: {
+                id: `read-25k-${i}`,
+                type: "toolCall",
+                toolName: "read_file",
+                status: "completed",
+                arguments: { Path: "/repo/large.ts", StartLine: 1, EndLine: 200 },
+                output: chunk25k,
+              },
+            },
+          } as AppServerNotification,
+        });
+      }
+
+      const lastDupPersist = persistThreadToolInvocationBoundary.mock.calls.at(-1)?.[0];
+      expect(lastDupPersist?.alerts).toHaveLength(1);
+      expect(emittedAlerts).toHaveLength(1);
+      expect(emittedAlerts[0]).toMatchObject({
+        alertId: "large-output:acp:antigravity:thread-25k-dup:turn-1",
+        kind: "large-output",
+      });
+
+      // 5 polling reads every 5s whose 5th read grows to 25k chars must also fire noisy-polling alert.
+      for (let i = 1; i <= 5; i += 1) {
+        if (i > 1) vi.advanceTimersByTime(5_000);
+        await record({
+          backend: "claude",
+          notification: {
+            method: "item/completed",
+            params: {
+              threadId: "thread-25k-poll",
+              turnId: "turn-2",
+              item: {
+                id: `poll-25k-${i}`,
+                type: "toolCall",
+                toolName: "Read",
+                status: "completed",
+                arguments: { file_path: "/tmp/out.log", offset: i * 10, limit: 10 },
+                output: i === 5 ? chunk25k : "still running\n",
+              },
+            },
+          } as AppServerNotification,
+        });
+      }
+
+      const lastPollPersist = persistThreadToolInvocationBoundary.mock.calls.at(-1)?.[0];
+      expect(lastPollPersist?.alerts).toHaveLength(1);
+      expect(emittedAlerts).toHaveLength(2);
+      expect(emittedAlerts[1]).toMatchObject({
+        alertId: "noisy-polling:claude:thread-25k-poll:turn-2",
+        kind: "noisy-polling",
+      });
+    } finally {
+      vi.useRealTimers();
+      await registry.close();
+    }
+  });
+
   it("flushes buffered command output on the timer, without a lifecycle event", async () => {
     // A command can stream for minutes before it completes. Nothing else in
     // this suite exercises the timer — every other case flushes through
