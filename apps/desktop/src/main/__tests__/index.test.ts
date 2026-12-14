@@ -199,6 +199,7 @@ const setStarMapIntakeFederationHandlerFactoryMock = vi.fn();
 const setFederatedThreadMessageHandlerMock = vi.fn();
 const setFederatedThreadInspectionHandlerMock = vi.fn();
 const setFederatedThreadMutationHandlerMock = vi.fn();
+const setFederatedThreadReactionsHandlerMock = vi.fn();
 const setFederatedThreadControlHandlerMock = vi.fn();
 const setAgentThreadActionsMock = vi.fn();
 const appServerArchiveThreadMock = vi.fn();
@@ -876,6 +877,7 @@ vi.mock("../app-server/backend-registry", () => { const mocked = {
     setFederatedThreadInspectionHandler:
       setFederatedThreadInspectionHandlerMock,
     setFederatedThreadMutationHandler: setFederatedThreadMutationHandlerMock,
+    setFederatedThreadReactionsHandler: setFederatedThreadReactionsHandlerMock,
     setFederatedThreadControlHandler: setFederatedThreadControlHandlerMock,
     setAgentThreadActions: setAgentThreadActionsMock,
     setMessagingArchiveCleaner: setMessagingArchiveCleanerMock,
@@ -1035,6 +1037,7 @@ describe("bootstrapApp", async () => {
       if (name === "registry.setThreadPullRequestCanonicalizer") return [name, "registry.setStackThreadActivityReader"];
       if (name === "registry.setPwrAgentAppManagementHandler") return ["registry.setResourceCheckoutHandler", name];
       if (name === "registry.setPwrAgentOpenAIDecisionsHandler") return [name, "registry.setPwrAgentFactoryHandler", "registry.setResearchHandler"];
+      if (name === "registry.setFederatedThreadMutationHandler") return [name, "registry.setFederatedThreadReactionsHandler"];
       if (name === "setNavigationDetailPendingWakesProjector") return [name, "federation.setFactoryPeerHandler"];
       if (name === "registry.setMessagingAgentToolService") return [name, "registry.setMessagingWorkingUpdatesSettings"];
       return [name];
@@ -1344,6 +1347,7 @@ describe("bootstrapApp", async () => {
     setFederatedThreadMessageHandlerMock.mockReset();
     setFederatedThreadInspectionHandlerMock.mockReset();
     setFederatedThreadMutationHandlerMock.mockReset();
+    setFederatedThreadReactionsHandlerMock.mockReset();
     setFederatedThreadControlHandlerMock.mockReset();
     setAgentThreadActionsMock.mockReset();
     appServerArchiveThreadMock.mockReset();
