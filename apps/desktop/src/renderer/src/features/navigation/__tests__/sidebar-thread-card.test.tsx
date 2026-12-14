@@ -364,7 +364,7 @@ describe("sidebar thread card", () => {
       </ContextMoonPreferencesProvider>,
     );
     expect(consumerRenders).toBe(1);
-    expect(latestRuleCount).toBe(11);
+    expect(latestRuleCount).toBe(12);
 
     const stringifySpy = vi.spyOn(JSON, "stringify");
     for (let i = 0; i < 20; i += 1) {
@@ -388,7 +388,7 @@ describe("sidebar thread card", () => {
       </ContextMoonPreferencesProvider>,
     );
     expect(consumerRenders).toBe(2);
-    expect(latestRuleCount).toBe(12);
+    expect(latestRuleCount).toBe(13);
   });
 
   it("opens at once on keyboard focus, and not on a click's or a script's focus", () => {

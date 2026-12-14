@@ -34,6 +34,7 @@ function signature(dependency: ThreadDependency): string {
     dependency.steps ?? [], dependency.holdMerge ?? false,
     dependency.repeat ?? false,
     dependency.wakeOn ?? "",
+    ...(dependency.coalesceWindowMs !== undefined ? [dependency.coalesceWindowMs] : []),
     dependency.conditions.map((condition) => JSON.stringify([
       condition.backend, condition.threadId, condition.when,
       condition.turnId ?? "", condition.prUrl ?? "", condition.headSha ?? "",

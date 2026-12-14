@@ -4180,6 +4180,7 @@ vi.mock("../app-server/desktop-app-server-service", () => {
     setThreadPin: appServerSetThreadPinMock,
     markThreadSeen: appServerMarkThreadSeenMock,
     setThreadParent: vi.fn(),
+    setThreadDependencyWaitRegisteredHook: vi.fn(),
     preparePrPollingShutdown: preparePrPollingShutdownMock,
     close: vi.fn(async () => {}),
   };
