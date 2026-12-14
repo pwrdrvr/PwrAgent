@@ -13275,7 +13275,7 @@ button.stack-display__thread,
 
 .directory-row__threads {
   --directory-thread-row-gap: 2px;
-  --directory-thread-divider-margin: 4px;
+  --directory-thread-divider-margin: 2px;
   --directory-thread-divider-margin-bottom: 2px;
   row-gap: var(--directory-thread-row-gap);
   /* Mirror the 8px left inset on the right so the sticky directory
@@ -13409,22 +13409,25 @@ button.stack-display__thread,
   z-index: 4;
   height: 0;
   flex: 0 0 auto;
-  /* The list contributes a 2px gap on both sides of this flex item. Cancel
-     those gaps so this permanently mounted zero-height target is layout-neutral
-     and starting a drag never moves the source row under the held card.
-     (Keep paired with the `.sidebar-list` gap — both densities share 2px.) */
-  margin-block: -2px;
+  /* The list puts a 2px gap on both sides of this flex item, where without
+     it there would be one. Cancel one so this permanently mounted zero-height
+     target is layout-neutral: the rows around it keep the 2px they would have
+     without it, and starting a drag never moves the source row under the held
+     card. Cancelling both put the next row flush against the one before it
+     (a kept pin and the next pin; the last pin and a selected row kept above a
+     folded Unpinned). (Keep paired with the `.sidebar-list` gap — both
+     densities share 2px.) */
+  margin-block: -2px 0;
 }
 
 /* With no pinned threads the append target is the list's first child. There
-   is no preceding 2px flex gap to cancel in that position, so the shared
-   negative start margin pulled the first unpinned row 2px toward the sticky
-   header. That left only 2px for a focus outline that reaches 4px outside the
-   card, allowing the z-index 6 header to erase its horizontal top run. Keep
-   the end cancellation for the real following gap, but do not invent a gap
-   above a zero-height first child. */
+   is no preceding 2px flex gap to cancel in that position, so a negative
+   start margin pulled the first unpinned row 2px toward the sticky header.
+   That left only 2px for a focus outline that reaches 4px outside the card,
+   allowing the z-index 6 header to erase its horizontal top run. Cancel the
+   one gap it has, the one after it, instead. */
 .directory-row__pin-drop-boundary:first-child {
-  margin-block-start: 0;
+  margin-block: 0 -2px;
 }
 
 .directory-row__pin-drop-slot {
@@ -13534,16 +13537,13 @@ button.stack-display__thread,
   background: transparent;
   font-family: inherit;
   cursor: pointer;
-  /* Symmetric 4px above and below in the shipped configuration. The
-     base `.recents-pinned-divider` margin is 2px each side and the
-     pinned lane's list gap adds 2px below — but ABOVE the divider the
-     always-mounted `.directory-row__pin-drop-boundary` (reorder is
-     wired on every production surface) cancels that gap with its
-     `margin-block: -2px`, so the base rule alone lands 2px above vs
-     4px below. Override the top to 4px so both seams read as one band,
-     a hair wider than the 2px the cards keep between each other — it
-     is a section label, not a card. (The bottom stays at the base 2px:
-     with the list gap it totals 4.) */
+  /* 4px above and below: a 2px margin on each side plus the list's 2px
+     gap, so both seams read as one band, a hair wider than the 2px the
+     cards keep between each other — it is a section label, not a card.
+     The zero-height `.directory-row__pin-drop-boundary` above Unpinned is
+     layout-neutral, so Unpinned takes the same margin as Snoozed and
+     Settled. As the list's first item a divider takes no top margin, and
+     after another divider it meets it flush (rules below). */
   margin-top: var(--directory-thread-divider-margin);
   margin-bottom: var(--directory-thread-divider-margin-bottom);
   /* WCAG 2.5.8: the band is a real button, and its 11px label alone made
@@ -13600,21 +13600,14 @@ button.stack-display__thread,
   bottom: calc(24px + var(--selected-thread-dock-lift, 0px) - var(--directory-list-end-pad, 0px));
 }
 
-/* Snoozed and Settled have no `.directory-row__pin-drop-boundary` above them,
-   so the list's 2px row-gap already sits ahead of them: 2px top margin keeps
-   the seam after a thread row at the same 4px as Unpinned's. */
-.directory-row__threads-slot[data-divider-section="snoozed"],
-.directory-row__threads-slot[data-divider-section="settled"] {
-  --directory-thread-divider-margin: 2px;
-}
-
-/* Unpinned as the list's first item (a folded section in a project with no
-   pins) sits under the header the way a first row does: the details' 4px top
-   pad is the whole seam. Its own 4px top margin doubled that to 8px. The pin
-   drop boundary is zero-height and layout-neutral, so the divider still
-   counts as first after it. */
-.directory-row__threads > .directory-row__threads-slot[data-divider-section="unpinned"]:first-child,
-.directory-row__threads > .directory-row__pin-drop-boundary:first-child + .directory-row__threads-slot[data-divider-section="unpinned"] {
+/* A divider as the list's first item (a folded Unpinned with no pins, or
+   the Snoozed or Settled divider of a project with nothing else) sits under
+   the header the way a first row does: the details' 4px top pad is the whole
+   seam. Its own top margin put it 6–8px down. The pin drop boundary is
+   zero-height and layout-neutral, so a divider still counts as first after
+   it. */
+.directory-row__threads > .directory-row__threads-slot[data-divider-section]:first-child,
+.directory-row__threads > .directory-row__pin-drop-boundary:first-child + .directory-row__threads-slot[data-divider-section] {
   --directory-thread-divider-margin: 0px;
 }
 

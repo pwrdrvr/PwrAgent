@@ -2,23 +2,28 @@ import { expect, test } from "@playwright/test";
 import { SEAM_CASES, type SeamCase } from "./sidebar-section-seams-cases";
 
 /**
- * A project's section dividers (Unpinned, Snoozed, Settled) sit as far below
- * whatever precedes them as a first row sits below the project header. The
- * Unpinned divider once kept its own 4px top margin when it was the list's
- * first item (a folded Unpinned with no pins), doubling the seam under the
- * header to 8px while every other seam stayed at 4px.
+ * Every seam in a project's list follows two numbers, both measured in the
+ * same page and density: the seam above a first row under the project header,
+ * and the gap between two rows. A row after a row keeps the row gap. A divider
+ * straight after another divider (the section between them folded) meets it
+ * flush, so stacked dividers keep the 24px pitch they hold when stuck. Every
+ * other item (the first one under the header, a divider after a row, a row
+ * after a divider) keeps the first-row seam.
  *
- * The oracle is relative: the header-to-first-row seam of an open project
- * with no pins, measured in the same page and density. A divider straight
- * after another divider (the section between them folded) meets it flush,
- * so stacked dividers keep the 24px pitch they hold when stuck.
+ * Zero-height list items must not change any seam: the pin drop boundary once
+ * cancelled the list gap on both of its sides, so a row after it touched the
+ * row before it, and the Unpinned divider carried a 4px top margin to make up
+ * for it, which doubled to 8px when nothing was above the divider.
  */
 for (const density of ["compact", "minimal"] as const) {
   test(`section dividers keep the first-row seam (${density})`, async ({ page }) => {
     await page.goto("/sidebar-section-seams.html");
     await page.evaluate((value) => { document.documentElement.dataset.density = value; }, density);
     for (const name of Object.keys(SEAM_CASES) as SeamCase[]) {
-      await page.locator(`[data-seam-case="${name}"]`).getByRole("button", { name: "Project 1", exact: true }).click();
+      // A project holding the selected thread opens on its own.
+      const project = page.locator(`[data-seam-case="${name}"]`).getByRole("button", { name: "Project 1", exact: true });
+      if (await project.getAttribute("aria-expanded") !== "true") await project.click();
+      await expect(page.locator(`[data-seam-case="${name}"] .directory-row__threads`)).toBeVisible();
     }
 
     const seams = await page.evaluate(() => {
@@ -52,22 +57,23 @@ for (const density of ["compact", "minimal"] as const) {
       });
     });
 
-    const firstRow = seams.find(({ name }) => name === "noPinsOpenSettledSnoozed")!.seams[0]!;
-    expect(firstRow).toMatchObject({ what: "row", after: "header" });
-    const dividerSeams = seams.flatMap(({ name, seams: lane }) => lane
-      .filter(({ what }) => what !== "row")
-      .map(({ what, after, seam }) => ({ name, what, after, seam })));
-    // Every case draws at least one divider, and the folded no-pin case puts
-    // Unpinned first under the header.
-    expect(new Set(dividerSeams.map(({ name }) => name))).toEqual(new Set(Object.keys(SEAM_CASES)));
-    expect(dividerSeams.some(({ name, what, after }) => name === "noPinsFolded" && what === "unpinned" && after === "header"))
-      .toBe(true);
-    expect(dividerSeams).toEqual(dividerSeams.map((entry) => ({
-      ...entry,
-      seam: entry.after === "divider" ? 0 : firstRow.seam,
+    const reference = seams.find(({ name }) => name === "noPinsOpenSettledSnoozed")!.seams;
+    expect(reference.slice(0, 2).map(({ what, after }) => `${after}>${what}`)).toEqual(["header>row", "row>row"]);
+    const [firstRow, rowGap] = [reference[0]!.seam, reference[1]!.seam];
+    const expected = (what: string, after: string) => {
+      if (what === "row" && after === "row") return rowGap;
+      if (what !== "row" && after === "divider") return 0;
+      return firstRow;
+    };
+    expect(seams).toEqual(seams.map((lane) => ({
+      ...lane,
+      seams: lane.seams.map((seam) => ({ ...seam, seam: expected(seam.what, seam.after) })),
     })));
+    // The folded no-pin case puts Unpinned first under the header, and the
+    // all-settled and all-snoozed cases put their divider there.
+    const first = Object.fromEntries(seams.map(({ name, seams: lane }) => [name, lane[0]?.what]));
+    expect([first.noPinsFolded, first.onlySettled, first.onlySnoozed]).toEqual(["unpinned", "settled", "snoozed"]);
     // Without pins an open project draws no Unpinned divider over its rows.
-    expect(seams.find(({ name }) => name === "noPinsOpenSettledSnoozed")!.seams.map(({ what }) => what))
-      .not.toContain("unpinned");
+    expect(reference.map(({ what }) => what)).not.toContain("unpinned");
   });
 }
