@@ -57,10 +57,12 @@ describe("PwrAgent task monitor agent tools", () => {
     // 115 with list_thread_terminals and read_terminal_output,
     // 124 with the nine Factory tools,
     // 125 with bulk mutate_threads,
-    // 126 with review_factory_pr.
-    expect(dynamicTools).toHaveLength(126);
+    // 126 with review_factory_pr,
+    // 127 with manage_thread_reactions.
+    expect(dynamicTools).toHaveLength(127);
     for (const name of [
       "agent_memory",
+      "manage_thread_reactions",
       "mutate_threads",
       "list_thread_terminals",
       "read_terminal_output",

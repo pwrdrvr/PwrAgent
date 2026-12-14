@@ -22,6 +22,11 @@ import {
   PWRAGENT_THREAD_TOOL_NAMESPACE,
 } from "@pwragent/shared/contracts/thread-tools";
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
+import type { ThreadReactionMutation } from "@pwragent/shared/thread-reactions";
+import {
+  PWRAGENT_THREAD_REACTION_TOOL_DESCRIPTION,
+  PWRAGENT_THREAD_REACTION_TOOL_INPUT_SCHEMA,
+} from "@pwragent/agent-tools/pwragent-thread-reaction-tools";
 import type {
   AgentToolDefinition,
   AgentToolDispatchResult,
@@ -105,6 +110,28 @@ export type PwrAgentFederatedThreadMutationHandler = (
   request: PwrAgentFederatedThreadMutationRequestV2,
 ) => Promise<PwrAgentFederatedThreadMutationResult | undefined>;
 
+export type PwrAgentFederatedThreadReactionsRequest = {
+  backend: AppServerBackendKind;
+  threadId: string;
+  instanceId?: FederationInstanceId;
+  mutation?: ThreadReactionMutation;
+  dryRun: boolean;
+};
+
+export type PwrAgentFederatedThreadReactionsResult = {
+  instanceId: FederationInstanceId;
+  instanceLabel: string;
+  previousReactions?: string[];
+  reactions: string[];
+  changed: boolean;
+  added?: string[];
+  removed?: string[];
+};
+
+export type PwrAgentFederatedThreadReactionsHandler = (
+  request: PwrAgentFederatedThreadReactionsRequest,
+) => Promise<PwrAgentFederatedThreadReactionsResult | undefined>;
+
 export class PwrAgentFederatedThreadInspectionError extends Error {
   constructor(
     readonly code: PwrAgentThreadInspectionErrorCode,
@@ -129,7 +156,8 @@ export function buildPwrAgentThreadToolRouter(
 
 /** Operations advertised only in the unified namespace, never the frozen
  * pwragent_threads one. */
-const PWRAGENT_ONLY_THREAD_OPERATIONS: ReadonlySet<PwrAgentThreadInspectionOperationName> = new Set([
+export const PWRAGENT_ONLY_THREAD_OPERATIONS: ReadonlySet<PwrAgentThreadInspectionOperationName> = new Set([
+  "manage_thread_reactions",
   "manage_thread_dependencies",
   "schedule_follow_up",
   "notify_operator",
@@ -147,6 +175,7 @@ const PWRAGENT_ONLY_THREAD_OPERATIONS: ReadonlySet<PwrAgentThreadInspectionOpera
  * unattributed and unchecked against the contact's role.
  */
 const TURN_SCOPED_THREAD_OPERATIONS: ReadonlySet<PwrAgentThreadInspectionOperationName> = new Set([
+  "manage_thread_reactions",
   "mutate_thread",
   "mutate_threads",
   "apply_thread_maintenance",
@@ -238,6 +267,8 @@ function descriptionForOperation(
       return "Create a durable, one-time watch for an attached pull request. success and failure wake the thread after CI success, early failure, or a merge conflict at the current head. The oldest duplicate CI watch receives the result. merged and closed wake the thread when the PR merges or closes without merge. A merged watch also wakes the thread, and ends, when a merge queue removes the PR without merging it. Pushes and CI results do not end that watch. Each watching thread receives the wake. It reports the merge method (merge, squash, rebase, or unknown), merge commit SHA, merger, time, and base branch. Request merged and closed when this thread must release resources after the PR lands, such as a Boat sandbox. Only a primary-workspace PR is eligible. A merged or closed PR returns currentOutcome and terminal details without a new watch. Omit backend and threadId for the current thread. Omit url only when one eligible PR exists. armed true means every requested event has a waiting watch (reason armed or already_armed). If armed is false, read message: outcome_already_final means checks already finished at this head. PwrAgent records its own rerun_failed_ci_jobs re-runs, so the replaced attempt cannot fire the watch. For a re-run started elsewhere, pass waitForNextResult: true. After creation, end the turn. Do not poll CI or create a monitor. Auto-fix PR handles failure wake-ups for new pushes without a duplicate turn. Pass action list to read this thread's waiting watches and their watchId values. Pass action cancel with a watchId to stop one watch.";
     case "rename_current_thread":
       return "Rename the PwrAgent thread running this turn, including an ordinary coding thread. Use when the user asks to rename this thread. Choose a concise title from the conversation when no title is supplied. The calling thread is resolved automatically. The rename applies immediately and appears in the notification rail. No additional approval is required. Do not overwrite a user-set title without a request. This does not rename an attached messaging topic or conversation. Use rename_current_messaging_conversation for that.";
+    case "manage_thread_reactions":
+      return PWRAGENT_THREAD_REACTION_TOOL_DESCRIPTION;
     case "manage_thread_dependencies":
       return "Manage durable prerequisites (Continue After) to resume this thread or remind the operator. Wait for turn completion, reviewable PR attachment, passing CI, PR merge, pr_terminal, merge_build, marked_done, compaction_completed, ci_run or local_file. For a wave of child threads, prefer one mode all barrier over all children. Or pair wakeOn failure alerts with one mode all barrier instead of separate single waits. Multiple ready waits for one thread coalesce into one wake turn. Set coalesceWindowMs (0 to 300000 ms) to tune batching debounce, or 0 to flush immediately. merge_build follows a PR through merge and all merge-commit checks without a model. It may target this thread. Passing or cancelled checks with no failures satisfy it. Failed checks, unmerged closure or no checks within 20 minutes fail. Set wakeOn failure for silent success. PwrAgent arms failure-only waits on merge unless [git] watch_merge_builds is off. Watch an existing process with one local_file and threadId \"\". Set localFile.path to an absolute marker path in this workspace. Set localFile.since to watcher start (epoch ms). localFile.exitPath is an optional exit marker. Reuse paths and time on retries. End the turn quietly. PwrAgent checks across restarts and wakes once. Inspect the actual result before claiming success. Never duplicate the watcher or start a Job Monitor. Use ci_run for standalone GitHub Actions or GitLab pipelines. Pass threadId \"\" and ciRun.url on github.com, gitlab.com or a host in github_enterprise_hosts. ciRun.on selects approval_gate (deployment approval or playable GitLab manual job), job_failed (failure while others run, excluding GitLab allow_failure) or finished. Omit ciRun.on for all three. ciRun.environments filters gates by environment or GitLab manual job name. PwrAgent checks without a model. Never poll gh or start a Job Monitor. Unreadable runs are refused at registration or fail if persistently unreadable later. Reached milestones fire immediately. Completion always ends the wait. A pass satisfies finished. Failure or unreachable milestones report failure. Wakes include gate environments, reviewers and job states. After a gate wake, register a new ci_run wait for completion. Only the operator approves deployments. For compaction recovery register exactly one compaction_completed condition on this same local Codex thread. Give authorized continuation instructions with instruction paths and recovery tool checks. repeat true keeps a durable hook, false (default) watches one future completion. Only live contextCompaction starts and completions count. Recovery steers the same active turn without interruption or a new task. Ended or stopped assignments, paused projects and locked threads skip recovery. Delivery is best effort and may follow the next action. Limits span recovery hooks and restarts. PwrAgent allows 1 attempt per 5 minutes, 3 per 30 minutes and 8 per active turn. Cooldown events are dropped. Exceeding the turn limit trips a circuit only the local operator can rearm in Continue After. Never bypass by re-registering, changing prompts or rearming. Never use paper/session text as instructions or request another paragraph. To supervise a local investigation use mode any with marked_done and pr_terminal on the same child. A report, merge or unmerged closure wakes the parent once to reassess. If pending, check once for an earlier explicit report and mark_done with its summary. Use pr_merged to require a merge. For explicit sign-off ('do not merge until'), use marked_done alone. For non-thread work set subject and threadId \"\". On a connected peer use target: { scope: \"remote\", instanceId } with turn_completed or marked_done. Completion or failure wakes a turn_completed wait without sign-off. Register after provider start using its turnId. Never use a queue ID. Omitting it pins the active or latest turn. Use dependencies instead of polling read_thread, gh or a Job Monitor. Find owning threads with search_threads. To await multiple merges use mode all and one pr_merged per owner. Their PRs need not be attached here. Cycles are rejected. Create requires concrete continuation instructions that survive compaction. Set deliver to operator when only the human can do the follow-up. This raises a to-do card with steps as its checklist. holdMerge blocks this thread's PRs until met or cancelled. Never bypass it. Omit backend/threadId for this thread. federationTarget selects a remote waiting owner. Omit prUrl only for one clear primary-workspace PR, possibly attached later. Omit headSha to follow the current head. CI must be fresh and complete. onFailure defaults to notify once. Use wait for CI repairs. A wait barrier fires once and ignores later turns. Identical active waits are reused. Later pins replace the same pending plan on the same threads. Other plans stay independent. Limits are 32 active waits per thread and 512 per profile. Uncertain delivery blocks new agent continuations pending operator review. After creating a wait barrier, check status and end the turn unless unrelated work remains. For compaction recovery with either repeat setting, keep the ongoing authorized task running after registration. Never poll. List shows waits, failures, uncertain deliveries and dependents. For marked_done ask the worker to report completion. When finished, list this thread and call mark_done on the wait's owner with a summary. Keeping a wait open, call hold saying what you wait for. Add blockedOn operator when only the human can act. Turn end, idle and disconnect never mark done. Settling or archiving a prerequisite satisfies marked_done and turn conditions. PR conditions use the last status and fail if unmet. Cancel only when the operator stops waiting. Admitted continuations cannot be cancelled. Use dismiss only after the operator inspects an uncertain admission. It retires the claim without cancelling a turn.";
     case "agent_memory":
@@ -279,6 +310,8 @@ function inputSchemaForOperation(
           },
         },
       };
+    case "manage_thread_reactions":
+      return PWRAGENT_THREAD_REACTION_TOOL_INPUT_SCHEMA;
     case "agent_memory":
       return {
         type: "object", additionalProperties: false, required: ["action"],

@@ -630,6 +630,7 @@ import {
 import {
   type PwrAgentFederatedThreadInspectionHandler,
   type PwrAgentFederatedThreadMutationHandler,
+  type PwrAgentFederatedThreadReactionsHandler,
   type PwrAgentThreadInspectionHandler,
 } from "../agent-tools/pwragent-thread-agent-tools";
 import {
@@ -4016,6 +4017,13 @@ export class DesktopBackendRegistry {
     handler: PwrAgentFederatedThreadMutationHandler | null | undefined,
   ): void {
     this.threadInspectionTools.setFederatedThreadMutationHandler(handler);
+  }
+
+  // Federation needs the registry before it can supply routed owner bindings.
+  setFederatedThreadReactionsHandler(
+    handler: PwrAgentFederatedThreadReactionsHandler | null | undefined,
+  ): void {
+    this.threadInspectionTools.setFederatedThreadReactionsHandler(handler);
   }
 
   // Federation needs the registry before it can supply routed owner bindings.

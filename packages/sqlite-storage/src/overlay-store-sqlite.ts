@@ -60,6 +60,10 @@ import {
   sqliteOwnerNavigationChangeVersion, sqliteViewerNavigationChangeVersion,
 } from "./sqlite-navigation-change-version";
 import { buildAppendPinRank, buildPrependPinRank } from "@pwragent/shared/thread-pins";
+import {
+  applyThreadReactionMutation,
+  type ThreadReactionMutation,
+} from "@pwragent/shared/thread-reactions";
 import { insertSubthreadIdAfter, sortSubthreadSummaries } from "@pwragent/shared/subthreads";
 import { navigationLaunchpadProviderKey } from "@pwragent/shared/contracts/navigation";
 import {
@@ -6385,28 +6389,115 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     return storageKey;
   }
 
+  async mutateThreadReactions(params: {
+    backend: ThreadOverlayState["backend"];
+    threadId: string;
+    mutation: ThreadReactionMutation;
+    maxReactions?: number;
+  }): Promise<
+    | {
+        ok: true;
+        state: ThreadOverlayState;
+        previousReactions: string[];
+        reactions: string[];
+        changed: boolean;
+        added: string[];
+        removed: string[];
+      }
+    | {
+        ok: false;
+        code: "max_reactions_exceeded";
+        message: string;
+      }
+  > {
+    const threadKey = buildThreadIdentityKey(params.backend, params.threadId);
+    const defaultOverlay = (): ThreadOverlayState => ({
+      backend: params.backend,
+      threadId: params.threadId,
+      executionMode: "default" as const,
+      extraLinkedDirectories: [],
+    });
+    const prechecked = this.getThread(threadKey) ?? defaultOverlay();
+    const precheckApplied = applyThreadReactionMutation(prechecked.reactions, params.mutation, {
+      maxReactions: params.maxReactions,
+    });
+    if (!precheckApplied.ok) {
+      return {
+        ok: false,
+        code: precheckApplied.code,
+        message: precheckApplied.message,
+      };
+    }
+    if (!precheckApplied.changed) {
+      return {
+        ok: true,
+        state: prechecked.reactions ? prechecked : { ...prechecked, reactions: [] },
+        previousReactions: precheckApplied.previousReactions,
+        reactions: precheckApplied.reactions,
+        changed: false,
+        added: [],
+        removed: [],
+      };
+    }
+    // Re-read and re-evaluate inside an IMMEDIATE write transaction so
+    // concurrent WAL writers cannot lose overlay updates between read and write.
+    return this.stateDb.raw.transaction(() => {
+      const current = this.getThread(threadKey) ?? defaultOverlay();
+      const applied = applyThreadReactionMutation(current.reactions, params.mutation, {
+        maxReactions: params.maxReactions,
+      });
+      if (!applied.ok) {
+        return {
+          ok: false as const,
+          code: applied.code,
+          message: applied.message,
+        };
+      }
+      if (!applied.changed) {
+        return {
+          ok: true as const,
+          state: current.reactions ? current : { ...current, reactions: [] },
+          previousReactions: applied.previousReactions,
+          reactions: applied.reactions,
+          changed: false,
+          added: [],
+          removed: [],
+        };
+      }
+      const nextState: ThreadOverlayState = {
+        ...current,
+        reactions: applied.reactions,
+      };
+      this.putThread(threadKey, nextState);
+      return {
+        ok: true as const,
+        state: nextState,
+        previousReactions: applied.previousReactions,
+        reactions: applied.reactions,
+        changed: true,
+        added: applied.added,
+        removed: applied.removed,
+      };
+    }).immediate();
+  }
+
   async setThreadReaction(params: {
     backend: ThreadOverlayState["backend"];
     threadId: string;
     emoji: string;
     present: boolean;
   }): Promise<ThreadOverlayState> {
-    const threadKey = buildThreadIdentityKey(params.backend, params.threadId);
-    const current = this.getThread(threadKey) ?? {
+    const result = await this.mutateThreadReactions({
       backend: params.backend,
       threadId: params.threadId,
-      executionMode: "default" as const,
-      extraLinkedDirectories: [],
-    };
-    const existing = current.reactions ?? [];
-    const filtered = existing.filter((emoji) => emoji !== params.emoji);
-    const nextReactions = params.present ? [...filtered, params.emoji] : filtered;
-    const nextState: ThreadOverlayState = {
-      ...current,
-      reactions: nextReactions,
-    };
-    this.putThread(threadKey, nextState);
-    return nextState;
+      mutation: params.present
+        ? { action: "add", emojis: [params.emoji] }
+        : { action: "remove", emojis: [params.emoji] },
+    });
+    if (!result.ok) {
+      throw new Error(result.message);
+    }
+    return result.state;
   }
 
   /**
@@ -16263,6 +16354,7 @@ export type OverlayStoreLike = Pick<
   markThreadsSeen?: SqliteOverlayStore["markThreadsSeen"];
   setThreadsPin?: SqliteOverlayStore["setThreadsPin"];
   setThreadsLock?: SqliteOverlayStore["setThreadsLock"];
+  mutateThreadReactions?: SqliteOverlayStore["mutateThreadReactions"];
 };
 
 function reliableSubAgentCompletionBoundary(
