@@ -674,6 +674,25 @@ const ACP_AGENT_DEFINITIONS: Record<AcpAgentId, Omit<AgentDefinition, "id">> = {
       win32: [{ label: "PowerShell", command: "irm https://x.ai/cli/install.ps1 | iex" }],
     },
   },
+  opencode: {
+    name: "OpenCode",
+    mark: "cli",
+    docsUrl: "https://opencode.ai/docs",
+    installCommands: {
+      darwin: [
+        { label: "Recommended", command: "curl -fsSL https://opencode.ai/install | bash" },
+        { label: "Homebrew", command: "brew install anomalyco/tap/opencode" },
+        { label: "npm", command: "npm install -g opencode-ai" },
+      ],
+      linux: [
+        { label: "Recommended", command: "curl -fsSL https://opencode.ai/install | bash" },
+        { label: "npm", command: "npm install -g opencode-ai" },
+      ],
+      win32: [
+        { label: "npm", command: "npm install -g opencode-ai" },
+      ],
+    },
+  },
 };
 
 const ACP_AGENT_IDS = Object.keys(ACP_AGENT_DEFINITIONS) as AcpAgentId[];
@@ -687,6 +706,7 @@ const ACP_AGENT_TRADEMARKS: Record<AcpAgentId, string> = {
   antigravity: "Google Antigravity is a trademark of Google LLC.",
   gemini: "Gemini is a trademark of Google LLC.",
   kimi: "Kimi is a trademark of Moonshot AI.",
+  opencode: "OpenCode is a trademark of Anomaly.",
   qwen: "Qwen is a trademark of Alibaba Cloud.",
 };
 

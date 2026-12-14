@@ -18,6 +18,7 @@ const ACP_AGENTS = {
   gemini: { cliPath: { value: "", source: "default" }, enabled: true },
   grok: { cliPath: { value: "", source: "default" }, enabled: true },
   kimi: { cliPath: { value: "", source: "default" }, enabled: true },
+  opencode: { cliPath: { value: "", source: "default" }, enabled: true },
   qwen: { cliPath: { value: "", source: "default" }, enabled: true },
 } satisfies Omit<DesktopSettingsSnapshot["acpAgents"], "antigravity">;
 
@@ -26,6 +27,7 @@ const EXPECTED: Record<keyof typeof ACP_AGENTS, { name: string; vendor: string }
   gemini: { name: "Gemini CLI", vendor: "Google" },
   grok: { name: "Grok Build", vendor: "SpaceXAI" },
   kimi: { name: "Kimi Code", vendor: "Moonshot AI" },
+  opencode: { name: "OpenCode", vendor: "Anomaly" },
   qwen: { name: "Qwen Code", vendor: "Alibaba Cloud" },
 };
 

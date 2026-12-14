@@ -1183,6 +1183,7 @@ import {
   ACP_AGENTS_LIST_CHANNEL,
   ANTIGRAVITY_SETUP_CHANNEL,
   GROK_SETUP_CHANNEL,
+  OPENCODE_SETUP_CHANNEL,
   ACP_AGENT_UPDATE_ACKNOWLEDGE_CHANNEL,
   PROVIDER_CATALOG_REFRESH_CANCEL_CHANNEL,
   PROVIDER_CATALOG_REFRESH_EVENT_CHANNEL,
@@ -2745,6 +2746,9 @@ const desktopApi = Object.freeze({
   grokSetup: (request: import("../shared/grok-setup").GrokSetupRequest):
     Promise<import("../shared/grok-setup").GrokSetupResult> =>
     ipcRenderer.invoke(GROK_SETUP_CHANNEL, request),
+  opencodeSetup: (request: import("../shared/opencode-setup").OpenCodeSetupRequest):
+    Promise<import("../shared/opencode-setup").OpenCodeSetupResult> =>
+    ipcRenderer.invoke(OPENCODE_SETUP_CHANNEL, request),
   startProviderCatalogRefresh: async (): Promise<ProviderCatalogRefreshState> =>
     await ipcRenderer.invoke(PROVIDER_CATALOG_REFRESH_START_CHANNEL),
   cancelProviderCatalogRefresh: async (

@@ -1,5 +1,6 @@
 import { usesManagedAcpConnectionGateway } from "../acp/acp-agent-capabilities";
 import { GrokTurnTargetChanged } from "../acp/grok-native-turn";
+import { buildOpenCodeProviderConfig } from "../acp/opencode-provider-config";
 import {
   ProviderConcurrencyScheduler,
   type ProviderConcurrencyWaitEntry,
@@ -836,8 +837,12 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       ports.unsubscribers.push(settingsService.onCodexModelProviderKeysChanged(() => {
         ports.codexModelProviderKeysRead = undefined;
         ports.codexModelProviderCatalog?.invalidate();
-        void ports.invalidateProviderRuntimeSelections({ acp: false, codex: true }).catch((error) => {
-          backendRegistryLog.warn("Codex reconnect after a provider key change failed", {
+        void ports.invalidateProviderRuntimeSelections({
+          acp: true,
+          acpRegistryIds: ["opencode"],
+          codex: true,
+        }).catch((error) => {
+          backendRegistryLog.warn("Provider reconnect after a provider key change failed", {
             error: error instanceof Error ? error.message : String(error),
           });
         });
@@ -1466,6 +1471,18 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     createAcpClient: options?.createAcpClient,
     createAcpTransport: options?.createAcpTransport,
     ...(resolveHostSpawnEnvFn ? { resolveBaseEnv: resolveHostSpawnEnvFn } : {}),
+    resolveOpenCodeRuntimeConfig: async () => {
+      const providers = ports.resolveCodexModelProvidersFn();
+      const [providerKeys, vaultEntries] = await Promise.all([
+        ports.resolveCodexModelProviderKeysFn().catch(() => ({})),
+        settingsService?.resolveEligibleOpenCodeVaultEntries?.().catch(() => []) ?? Promise.resolve([]),
+      ]);
+      return buildOpenCodeProviderConfig({
+        providers,
+        providerKeys,
+        vaultEntries,
+      });
+    },
     ...(process.platform !== "win32" && tokenMiserHookBridge
       ? {
           antigravityTokenMiserHook: {
@@ -1703,6 +1720,11 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     },
   });
   const publishCodexProviderModels = (): void => {
+    void ports.invalidateProviderRuntimeSelections({
+      acp: true,
+      acpRegistryIds: ["opencode"],
+      codex: false,
+    }).catch(() => undefined);
     void ports.applyCodexModelProviderConfigChange().catch((error: unknown) => {
       backendRegistryLog.warn("Codex model provider change not published", {
         error: error instanceof Error ? error.message : String(error),

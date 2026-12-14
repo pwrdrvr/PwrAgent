@@ -52,6 +52,7 @@ const RUNTIME_NAMES: Record<ManagedRuntimeId, string> = {
   codex: "pwrdrvr/codex",
   "openai-codex": "OpenAI Codex",
   grok: "SpaceXAI Grok Build",
+  opencode: "OpenCode",
   git: "PwrDrvr Git",
 };
 
@@ -158,7 +159,9 @@ export function managedRuntimeProgressCopy(
             ? "Asking npm for OpenAI’s latest Codex release…"
             : progress.runtime === "grok"
               ? "Asking npm for SpaceXAI’s latest Grok Build release…"
-              : `Asking GitHub for the latest ${runtimeName} release…`,
+              : progress.runtime === "opencode"
+                ? "Asking npm for OpenCode’s latest release…"
+                : `Asking GitHub for the latest ${runtimeName} release…`,
       };
     case "downloading": {
       const { receivedBytes, totalBytes } = progress;
@@ -181,7 +184,7 @@ export function managedRuntimeProgressCopy(
         eyebrow: "Verifying",
         message: progress.runtime === "antigravity"
           ? "Checking the archive against Google’s published SHA-512…"
-          : progress.runtime === "grok"
+          : progress.runtime === "grok" || progress.runtime === "opencode"
             ? "Checking the archive against npm’s published SHA-512…"
             : progress.runtime === "git"
               ? "Checking the archive against its published SHA-256…"
@@ -209,7 +212,9 @@ export function managedRuntimeProgressCopy(
             ? "Starting the new Codex to confirm its version…"
             : progress.runtime === "grok"
               ? "Starting the new Grok Build to confirm its version…"
-              : "Moving the verified build into place…",
+              : progress.runtime === "opencode"
+                ? "Starting the new OpenCode to confirm its version…"
+                : "Moving the verified build into place…",
       };
     case "ready":
       if (progress.runtime === "git") {

@@ -50,6 +50,11 @@ export const DEFAULT_ACP_AGENT_ALLOWLIST: AcpAgentAllowlistRule[] = [
     distributionKinds: ["local"],
   },
   {
+    id: "local-opencode-cli",
+    registryId: "opencode",
+    distributionKinds: ["local"],
+  },
+  {
     id: "registry-opencode",
     registryId: "opencode",
     distributionKinds: ["binary", "npx"],

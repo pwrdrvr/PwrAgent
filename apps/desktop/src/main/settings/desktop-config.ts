@@ -203,6 +203,7 @@ import {
   ACP_AGENTS_GEMINI_CLI_PATH_ENV,
   ACP_AGENTS_GROK_CLI_PATH_ENV,
   ACP_AGENTS_KIMI_CLI_PATH_ENV,
+  ACP_AGENTS_OPENCODE_CLI_PATH_ENV,
   ACP_AGENTS_QWEN_CLI_PATH_ENV,
 } from "./desktop-settings-env";
 import {
@@ -543,6 +544,10 @@ export type DesktopSettingsConfig = {
       cliPath?: string;
       enabled?: boolean;
     };
+    opencode?: {
+      cliPath?: string;
+      enabled?: boolean;
+    };
   };
   git?: {
     backgroundPrPolling?: boolean;
@@ -693,6 +698,7 @@ const ACP_CLI_PATH_ENV_BY_ID: Record<string, string> = {
   gemini: ACP_AGENTS_GEMINI_CLI_PATH_ENV,
   grok: ACP_AGENTS_GROK_CLI_PATH_ENV,
   kimi: ACP_AGENTS_KIMI_CLI_PATH_ENV,
+  opencode: ACP_AGENTS_OPENCODE_CLI_PATH_ENV,
   qwen: ACP_AGENTS_QWEN_CLI_PATH_ENV,
 };
 
@@ -2920,6 +2926,7 @@ function normalizeDesktopConfig(
   const acpAgentsGrok = tables["acp_agents.grok"];
   const acpAgentsKimi = tables["acp_agents.kimi"];
   const acpAgentsQwen = tables["acp_agents.qwen"];
+  const acpAgentsOpenCode = tables["acp_agents.opencode"];
   const git = tables["git"];
   const gitAgentTools = tables["git.agent_tools"];
   const editor = tables["applications.editor"];
@@ -3455,6 +3462,10 @@ function normalizeDesktopConfig(
       qwen: {
         cliPath: readString(acpAgentsQwen?.cli_path),
         enabled: readBoolean(acpAgentsQwen?.enabled),
+      },
+      opencode: {
+        cliPath: readString(acpAgentsOpenCode?.cli_path),
+        enabled: readBoolean(acpAgentsOpenCode?.enabled),
       },
     },
     git: {
@@ -4071,12 +4082,14 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
   const acpAgentsGrok = config.acpAgents?.grok;
   const acpAgentsKimi = config.acpAgents?.kimi;
   const acpAgentsQwen = config.acpAgents?.qwen;
+  const acpAgentsOpenCode = config.acpAgents?.opencode;
   if (
     (acpAgentsAntigravity && hasDefinedValue(acpAgentsAntigravity)) ||
     (acpAgentsGemini && hasDefinedValue(acpAgentsGemini)) ||
     (acpAgentsGrok && hasDefinedValue(acpAgentsGrok)) ||
     (acpAgentsKimi && hasDefinedValue(acpAgentsKimi)) ||
-    (acpAgentsQwen && hasDefinedValue(acpAgentsQwen))
+    (acpAgentsQwen && hasDefinedValue(acpAgentsQwen)) ||
+    (acpAgentsOpenCode && hasDefinedValue(acpAgentsOpenCode))
   ) {
     pruned.acpAgents = {
       ...(acpAgentsAntigravity && hasDefinedValue(acpAgentsAntigravity)
@@ -4093,6 +4106,9 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
         : {}),
       ...(acpAgentsQwen && hasDefinedValue(acpAgentsQwen)
         ? { qwen: acpAgentsQwen }
+        : {}),
+      ...(acpAgentsOpenCode && hasDefinedValue(acpAgentsOpenCode)
+        ? { opencode: acpAgentsOpenCode }
         : {}),
     };
   }
@@ -4891,7 +4907,7 @@ function appendAcpAgentsPatchEdits(
   hasExplicitPolicyPatch: boolean,
   currentTables: TomlTables,
 ): void {
-  for (const registryId of ["antigravity", "gemini", "grok", "kimi", "qwen"] as const) {
+  for (const registryId of ["antigravity", "gemini", "grok", "kimi", "opencode", "qwen"] as const) {
     const agent = acpAgents[registryId];
     if (!agent) continue;
     if (agent.cliPath !== undefined) {

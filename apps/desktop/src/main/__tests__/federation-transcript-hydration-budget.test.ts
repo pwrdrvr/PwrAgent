@@ -31,6 +31,7 @@ const CONTRACT_ACP_AGENTS: Record<keyof DesktopSettingsSnapshot["acpAgents"], tr
   gemini: true,
   grok: true,
   kimi: true,
+  opencode: true,
   qwen: true,
 };
 

@@ -7,6 +7,7 @@ import type { ThreadEvacuationSnapshot } from "@pwragent/shared/contracts/thread
 import type { AntigravitySetupRequest, AntigravitySetupResult } from "../../shared/antigravity-setup";
 import type { CodexUserUpdateState } from "../../shared/codex-user-update";
 import type { GrokSetupRequest, GrokSetupResult } from "../../shared/grok-setup";
+import type { OpenCodeSetupRequest, OpenCodeSetupResult } from "../../shared/opencode-setup";
 import {
   ANTIGRAVITY_SETUP_CHANNEL,
   CODEX_ENVIRONMENT_SETUP_PROGRESS_CHANNEL,
@@ -20,6 +21,7 @@ import {
   FEDERATION_EVACUATION_UPDATED_EVENT_CHANNEL,
   GROK_SETUP_CHANNEL,
   MANAGED_RUNTIME_PROGRESS_EVENT_CHANNEL,
+  OPENCODE_SETUP_CHANNEL,
 } from "../../shared/ipc";
 import type {
   ManagedRuntimeId,
@@ -44,6 +46,9 @@ const mock = vi.hoisted(() => ({
   antigravityCheck: vi.fn(),
   antigravityInstall: vi.fn(),
   antigravitySignInStart: vi.fn(),
+  opencodeRead: vi.fn(),
+  opencodeCheck: vi.fn(),
+  opencodeInstall: vi.fn(),
   fromWebContents: vi.fn(),
   codexListener: undefined as ((state: CodexUserUpdateState) => void) | undefined,
   codexReadState: vi.fn<() => Promise<CodexUserUpdateState>>(),
@@ -82,6 +87,12 @@ vi.mock("../acp/antigravity-managed-runtime", () => ({
   checkLatestAntigravityRelease: mock.antigravityCheck,
   installManagedAntigravityRuntime: mock.antigravityInstall,
   readManagedAntigravityStatus: mock.antigravityRead,
+}));
+
+vi.mock("../acp/opencode-managed-runtime", () => ({
+  checkLatestOpenCodeRelease: mock.opencodeCheck,
+  installManagedOpenCodeRuntime: mock.opencodeInstall,
+  readManagedOpenCodeStatus: mock.opencodeRead,
 }));
 
 vi.mock("../acp/antigravity-sign-in", () => ({
@@ -157,6 +168,7 @@ import {
   registerThreadEvacuationIpc,
 } from "../shell/ipc/federation-thread-evacuation";
 import { registerGrokSetupIpc } from "../shell/ipc/grok-setup";
+import { registerOpenCodeSetupIpc } from "../shell/ipc/opencode-setup";
 import { broadcastManagedRuntimeProgress } from "../shell/managed-runtime-progress-broadcast";
 import {
   WINDOW_KIND_MAIN,
@@ -193,6 +205,14 @@ const ALL_GROK_REQUESTS_MAP = {
   "update-external": { action: "update-external" },
 } as const satisfies Record<GrokSetupRequest["action"], GrokSetupRequest>;
 
+/** Compile-time exhaustive request matrix over all OpenCodeSetupRequest actions. */
+const ALL_OPENCODE_REQUESTS_MAP = {
+  read: { action: "read" },
+  install: { action: "install" },
+  "install-guide": { action: "install-guide" },
+  "check-update": { action: "check-update", force: true },
+} as const satisfies Record<OpenCodeSetupRequest["action"], OpenCodeSetupRequest>;
+
 /** Compile-time exhaustive runtime & phase matrices for managed runtime broadcasts. */
 const ALL_MANAGED_RUNTIME_IDS_MAP = {
   codex: true,
@@ -200,6 +220,7 @@ const ALL_MANAGED_RUNTIME_IDS_MAP = {
   grok: true,
   git: true,
   antigravity: true,
+  opencode: true,
 } as const satisfies Record<ManagedRuntimeId, true>;
 
 const ALL_MANAGED_RUNTIME_PHASES_MAP = {
@@ -272,7 +293,7 @@ afterEach(() => {
 });
 
 describe("exhaustive remote-viewer IPC & broadcast isolation matrix", () => {
-  it("exhaustively verifies broadcastManagedRuntimeProgress across all 5 runtimes × 8 phases × 4 window states", () => {
+  it("exhaustively verifies broadcastManagedRuntimeProgress across all 6 runtimes × 8 phases × 4 window states", () => {
     const localWin = registerTestWindow({
       channels: [MANAGED_RUNTIME_PROGRESS_EVENT_CHANNEL],
     });
@@ -318,7 +339,7 @@ describe("exhaustive remote-viewer IPC & broadcast isolation matrix", () => {
         checked += 1;
       }
     }
-    expect(checked).toBe(40);
+    expect(checked).toBe(48);
   });
 
   it("exhaustively verifies all 11 AntigravitySetupRequest actions across remote viewer, subframe, and missing-frame senders", async () => {
@@ -466,6 +487,55 @@ describe("exhaustive remote-viewer IPC & broadcast isolation matrix", () => {
       dispose();
     }
     expect(mock.handlers.has(GROK_SETUP_CHANNEL)).toBe(false);
+  });
+
+  it("exhaustively verifies all 4 OpenCodeSetupRequest actions across remote viewer, subframe, and missing-frame senders", async () => {
+    mock.opencodeRead.mockResolvedValue({
+      status: "installed",
+      runtime: { command: "/local/opencode", version: "1.4.2" },
+    });
+    mock.opencodeCheck.mockResolvedValue({ latestVersion: "1.4.3", checkedAt: 100 });
+    mock.opencodeInstall.mockResolvedValue({ command: "/local/opencode-new", version: "1.4.3" });
+    const refresh = vi.fn(async () => undefined);
+
+    const dispose = registerOpenCodeSetupIpc({ refresh });
+    try {
+      const handler = mock.handlers.get(OPENCODE_SETUP_CHANNEL)!;
+      const viewerId = nextWindowId++;
+      cleanupRegistry.push(registerFederationWindowWebContents(viewerId, PEER_A));
+
+      const blockedSenders = [
+        { label: "remote-viewer", event: makeSenderEvent(viewerId, "main"), expectedMessage: "A remote window cannot update this machine's OpenCode." },
+        { label: "subframe", event: makeSenderEvent(nextWindowId++, "subframe"), expectedMessage: "OpenCode setup requires the main window." },
+        { label: "missing-frame", event: makeSenderEvent(nextWindowId++, "missing"), expectedMessage: "OpenCode setup requires the main window." },
+      ] as const;
+
+      for (const request of Object.values(ALL_OPENCODE_REQUESTS_MAP)) {
+        for (const { label, event, expectedMessage } of blockedSenders) {
+          const result = (await handler(event, request)) as OpenCodeSetupResult;
+          expect(result, `${request.action} from ${label}`).toEqual({
+            ok: false,
+            message: expectedMessage,
+          });
+        }
+      }
+      expect(mock.opencodeRead).not.toHaveBeenCalled();
+      expect(mock.opencodeCheck).not.toHaveBeenCalled();
+      expect(mock.opencodeInstall).not.toHaveBeenCalled();
+      expect(refresh).not.toHaveBeenCalled();
+      expect(mock.openExternal).not.toHaveBeenCalled();
+
+      // Positive control: local main frame succeeds on read.
+      const localResult = (await handler(
+        makeSenderEvent(nextWindowId++, "main"),
+        ALL_OPENCODE_REQUESTS_MAP.read,
+      )) as OpenCodeSetupResult;
+      expect(localResult.ok).toBe(true);
+      expect(mock.opencodeRead).toHaveBeenCalledTimes(1);
+    } finally {
+      dispose();
+    }
+    expect(mock.handlers.has(OPENCODE_SETUP_CHANNEL)).toBe(false);
   });
 
   it("exhaustively verifies Codex user-update IPC invoke and broadcast isolation", async () => {

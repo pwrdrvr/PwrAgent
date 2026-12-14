@@ -4,11 +4,13 @@ import type { BrowserWindow, WebContents } from "electron";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AntigravitySetupRequest, AntigravitySetupResult } from "../../shared/antigravity-setup";
 import type { GrokSetupRequest, GrokSetupResult } from "../../shared/grok-setup";
+import type { OpenCodeSetupRequest, OpenCodeSetupResult } from "../../shared/opencode-setup";
 import {
   ANTIGRAVITY_SETUP_CHANNEL,
   CODEX_USER_UPDATE_EVENT_CHANNEL,
   GROK_SETUP_CHANNEL,
   MANAGED_RUNTIME_PROGRESS_EVENT_CHANNEL,
+  OPENCODE_SETUP_CHANNEL,
 } from "../../shared/ipc";
 import type {
   ManagedRuntimeId,
@@ -33,6 +35,9 @@ const mock = vi.hoisted(() => ({
   antigravityCheck: vi.fn(),
   antigravityInstall: vi.fn(),
   antigravitySignInStart: vi.fn(),
+  opencodeRead: vi.fn(),
+  opencodeCheck: vi.fn(),
+  opencodeInstall: vi.fn(),
   fromWebContents: vi.fn(),
 }));
 
@@ -62,6 +67,12 @@ vi.mock("../acp/antigravity-managed-runtime", () => ({
   readManagedAntigravityStatus: mock.antigravityRead,
 }));
 
+vi.mock("../acp/opencode-managed-runtime", () => ({
+  checkLatestOpenCodeRelease: mock.opencodeCheck,
+  installManagedOpenCodeRuntime: mock.opencodeInstall,
+  readManagedOpenCodeStatus: mock.opencodeRead,
+}));
+
 vi.mock("../acp/antigravity-sign-in", () => ({
   AntigravitySignIn: class {
     start = mock.antigravitySignInStart;
@@ -74,6 +85,7 @@ vi.mock("../shell/window", async () => await vi.importActual("../shell/federatio
 import { registerFederationWindowWebContents } from "../shell/federation-window-registry";
 import { registerAntigravitySetupIpc } from "../shell/ipc/antigravity-setup";
 import { registerGrokSetupIpc } from "../shell/ipc/grok-setup";
+import { registerOpenCodeSetupIpc } from "../shell/ipc/opencode-setup";
 import { mainWindowEventChannels } from "../shell/main-window-channels";
 import { broadcastManagedRuntimeProgress } from "../shell/managed-runtime-progress-broadcast";
 import {
@@ -107,12 +119,20 @@ const antigravityRequestArb: fc.Arbitrary<AntigravitySetupRequest> = fc.oneof(
   fc.constant({ action: "wait" as const, attemptId: ATTEMPT_ID }),
 );
 
+const opencodeRequestArb: fc.Arbitrary<OpenCodeSetupRequest> = fc.oneof(
+  fc.constant({ action: "read" as const }),
+  fc.record({ action: fc.constant("check-update" as const), force: fc.boolean() }),
+  fc.constant({ action: "install" as const }),
+  fc.constant({ action: "install-guide" as const }),
+);
+
 const runtimeIdArb = fc.constantFrom<ManagedRuntimeId>(
   "codex",
   "openai-codex",
   "grok",
   "git",
   "antigravity",
+  "opencode",
 );
 
 const progressPhaseArb = fc.constantFrom<ManagedRuntimePhase>(
@@ -270,6 +290,42 @@ describe("remote federation viewer harness-update isolation", () => {
             expect(refresh).not.toHaveBeenCalled();
             expect(readBillingStatus).not.toHaveBeenCalled();
             expect(refreshBillingStatus).not.toHaveBeenCalled();
+            expect(mock.openExternal).not.toHaveBeenCalled();
+          },
+        ),
+        { numRuns: 30 },
+      );
+    } finally {
+      dispose();
+    }
+  });
+
+  it("property: every OpenCode setup action from a remote viewer is refused without touching local OpenCode", async () => {
+    mock.opencodeRead.mockResolvedValue({
+      status: "installed",
+      runtime: { command: "/local/opencode", version: "1.4.2" },
+    });
+    mock.opencodeCheck.mockResolvedValue({ latestVersion: "1.4.3", checkedAt: 100 });
+    mock.opencodeInstall.mockResolvedValue({ command: "/local/opencode-new", version: "1.4.3" });
+    const refresh = vi.fn(async () => undefined);
+
+    const dispose = registerOpenCodeSetupIpc({ refresh });
+    try {
+      const handler = mock.handlers.get(OPENCODE_SETUP_CHANNEL)!;
+      let nextId = 3000;
+      await fc.assert(
+        fc.asyncProperty(
+          fc.array(opencodeRequestArb, { minLength: 1, maxLength: 8 }),
+          async (requests) => {
+            const viewer = registerViewer(nextId++, "pwr_m4_mini");
+            for (const request of requests) {
+              const result = (await handler(viewer, request)) as OpenCodeSetupResult;
+              expect(result.ok).toBe(false);
+            }
+            expect(mock.opencodeRead).not.toHaveBeenCalled();
+            expect(mock.opencodeCheck).not.toHaveBeenCalled();
+            expect(mock.opencodeInstall).not.toHaveBeenCalled();
+            expect(refresh).not.toHaveBeenCalled();
             expect(mock.openExternal).not.toHaveBeenCalled();
           },
         ),

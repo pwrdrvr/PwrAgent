@@ -166,6 +166,7 @@ import {
   buildAcpChildProcessEnv,
   type AntigravityTokenMiserHookConfig,
 } from "../acp/acp-stdio-transport";
+import type { OpenCodeRuntimeConfig } from "../acp/opencode-provider-config";
 import {
   runAcpEphemeralPrompt,
   type AcpEphemeralPromptRequest,
@@ -440,6 +441,7 @@ export function createLocalAcpAgentDiscovery(params: {
       enabledRegistryIds,
       useManagedGrok: true,
       useManagedAntigravity: true,
+      useManagedOpenCode: true,
       antigravitySelectionConfigPath: getAppStateMode() === "bootstrap"
         ? resolveBootstrapProfilePath("config.toml")
         : resolveActiveProfilePath("config.toml"),
@@ -561,6 +563,8 @@ export type AcpBackendAdapterOptions = {
   createAcpTransport?: AcpTransportFactory;
   /** Resolve the base process environment (e.g. hydrated interactive login-shell env on macOS) for ACP transports and client terminals. */
   resolveBaseEnv?: () => Promise<NodeJS.ProcessEnv | undefined> | NodeJS.ProcessEnv | undefined;
+  /** Resolve secret-free OpenCode provider config + secret env vars at launch time. */
+  resolveOpenCodeRuntimeConfig?: () => Promise<OpenCodeRuntimeConfig | undefined> | OpenCodeRuntimeConfig | undefined;
   readAntigravityUsage?: typeof readAntigravityUsage;
   antigravityUsageRoot?: string;
   resolveAntigravityUsageAccountKey?: () => string | undefined;
@@ -1791,6 +1795,9 @@ export class AcpBackendAdapter {
                 ? await refreshAcpRuntimeCapabilities(agent, cwd, undefined, {
                     signal,
                     ...(this.resolveBaseEnv ? { resolveBaseEnv: this.resolveBaseEnv } : {}),
+                    ...(this.options.resolveOpenCodeRuntimeConfig
+                      ? { resolveOpenCodeRuntimeConfig: this.options.resolveOpenCodeRuntimeConfig }
+                      : {}),
                   })
                 : agent;
             }
@@ -4143,6 +4150,9 @@ export class AcpBackendAdapter {
         ?? new AcpStdioJsonRpcTransport({
           launchDescriptor: agent.launchDescriptor,
           ...(this.resolveBaseEnv ? { resolveBaseEnv: this.resolveBaseEnv } : {}),
+          ...(backend === "acp:opencode" && this.options.resolveOpenCodeRuntimeConfig
+            ? { resolveOpenCodeRuntimeConfig: this.options.resolveOpenCodeRuntimeConfig }
+            : {}),
           observer: createProtocolLogObserverFromEnv({ backend }),
         });
       if (this.closed) throw new Error("ACP backend adapter is closed");
@@ -5064,6 +5074,9 @@ export class AcpBackendAdapter {
         new AcpStdioJsonRpcTransport({
           launchDescriptor,
           ...(this.resolveBaseEnv ? { resolveBaseEnv: this.resolveBaseEnv } : {}),
+          ...(agent.backendId === "acp:opencode" && this.options.resolveOpenCodeRuntimeConfig
+            ? { resolveOpenCodeRuntimeConfig: this.options.resolveOpenCodeRuntimeConfig }
+            : {}),
           ...(antigravity && this.options.antigravityTokenMiserHook
             ? { antigravityTokenMiserHook: this.options.antigravityTokenMiserHook }
             : {}),

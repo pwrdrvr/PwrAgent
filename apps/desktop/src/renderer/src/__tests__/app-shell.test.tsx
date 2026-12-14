@@ -3037,6 +3037,7 @@ describe("App", () => {
         gemini: { cliPath: { value: "", source: "default" }, enabled: true },
         grok: { cliPath: { value: "", source: "default" }, enabled: true },
         kimi: { cliPath: { value: "", source: "default" }, enabled: true },
+        opencode: { cliPath: { value: "", source: "default" }, enabled: true },
         qwen: { cliPath: { value: "", source: "default" }, enabled: true },
       },
       git: {

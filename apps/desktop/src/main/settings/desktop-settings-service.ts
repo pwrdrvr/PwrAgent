@@ -34,6 +34,12 @@ import {
   collectApiKeyBindings,
   indexApiKeyBindings,
 } from "./api-key-vault-helpers";
+import {
+  readEligibleOpenCodeVaultEntries,
+  resolveOpenCodeRuntimeConfigFromSettings,
+  type OpenCodeRuntimeConfig,
+  type OpenCodeVaultProviderInput,
+} from "../acp/opencode-provider-config";
 import { verifyApiKey } from "./api-key-verifier";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import {
@@ -285,6 +291,7 @@ import {
   ACP_AGENTS_GEMINI_CLI_PATH_ENV,
   ACP_AGENTS_GROK_CLI_PATH_ENV,
   ACP_AGENTS_KIMI_CLI_PATH_ENV,
+  ACP_AGENTS_OPENCODE_CLI_PATH_ENV,
   ACP_AGENTS_QWEN_CLI_PATH_ENV,
   CODEX_COMMAND_ENV,
   DISCORD_APPLICATION_ID_ENV,
@@ -492,6 +499,7 @@ type DesktopSettingsServiceOptions = {
     signal?: AbortSignal;
   }) => Promise<OpenAiCodexRuntime | undefined>;
   resolveActiveManagedGrokCommand?: () => string | undefined;
+  resolveActiveManagedOpenCodeCommand?: () => string | undefined;
   readAntigravityBillingStatus?: () => AntigravityBillingDetectionStatus;
   readAppleSpeechStatus?: () => DesktopAppleSpeechStatus;
   env?: NodeJS.ProcessEnv;
@@ -2061,6 +2069,13 @@ export class DesktopSettingsService {
             ACP_AGENTS_QWEN_CLI_PATH_ENV,
           ),
           enabled: config.acpAgents?.qwen?.enabled ?? true,
+        },
+        opencode: {
+          cliPath: this.resolveString(
+            config.acpAgents?.opencode?.cliPath,
+            ACP_AGENTS_OPENCODE_CLI_PATH_ENV,
+          ),
+          enabled: config.acpAgents?.opencode?.enabled ?? true,
         },
       },
       applications: {
@@ -4278,8 +4293,20 @@ export class DesktopSettingsService {
       ?? (shouldResolveManagedGrok
         ? this.options.resolveActiveManagedGrokCommand?.()
         : undefined);
+    const opencode = providerConfigSection(this.configStore.read("providers").opencode);
+    const opencodeEnabled = opencode.enabled !== false;
+    const opencodeOverride = opencodeEnabled
+      ? this.resolveString(opencode.cliPath, ACP_AGENTS_OPENCODE_CLI_PATH_ENV)
+        .value
+        .trim() || undefined
+      : undefined;
+    const shouldResolveManagedOpenCode = opencodeEnabled && !opencodeOverride;
+    const opencodeCommand = opencodeOverride
+      ?? (shouldResolveManagedOpenCode
+        ? this.options.resolveActiveManagedOpenCodeCommand?.()
+        : undefined);
     const gitCommand = this.resolveGitCommandPreference();
-    return [...(gitCommand ? [gitCommand] : this.resolveRuntimeGitCommands()), codexCommand, grokCommand].filter(
+    return [...(gitCommand ? [gitCommand] : this.resolveRuntimeGitCommands()), codexCommand, grokCommand, opencodeCommand].filter(
       (command): command is string => command !== undefined,
     );
   }
@@ -4413,6 +4440,7 @@ export class DesktopSettingsService {
       "acp:gemini",
       "acp:grok",
       "acp:kimi",
+      "acp:opencode",
       "acp:qwen",
     ];
     const providers = new Set<AppServerBackendKind>(knownProviders);
@@ -4630,6 +4658,25 @@ export class DesktopSettingsService {
     const keys = await this.resolveCodexModelProviderKeys();
     return Object.fromEntries(this.resolveCodexModelProviders().flatMap((provider) =>
       keys[provider.id] ? [[codexModelProviderApiKeyEnv(provider.id), keys[provider.id]]] : []));
+  }
+
+  /**
+   * Standalone API key vault entries eligible for third-party OpenAI-compatible
+   * OpenCode providers (e.g. MathOS, OpenRouter, custom endpoints).
+   */
+  async resolveEligibleOpenCodeVaultEntries(): Promise<OpenCodeVaultProviderInput[]> {
+    return await readEligibleOpenCodeVaultEntries({
+      records: this.readApiKeyRecords(),
+      getSecret: (secretName) => this.options.secretStore.getSecret(secretName),
+    });
+  }
+
+  /**
+   * Build the secret-free OpenCode provider config + companion env map from
+   * PwrAgent's configured third-party providers and eligible vault entries.
+   */
+  async resolveOpenCodeRuntimeConfig(): Promise<OpenCodeRuntimeConfig | undefined> {
+    return await resolveOpenCodeRuntimeConfigFromSettings(this);
   }
 
   /** Save or, with no key, clear one provider's API key. */
@@ -5570,6 +5617,7 @@ export class DesktopSettingsService {
           gemini: providerConfigSection(providers.gemini),
           grok: providerConfigSection(providers.grok),
           kimi: providerConfigSection(providers.kimi),
+          opencode: providerConfigSection(providers.opencode),
           qwen: providerConfigSection(providers.qwen),
         },
         applications: this.configStore.read("applications"),

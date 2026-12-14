@@ -267,6 +267,34 @@ const ACP_AGENT_BACKENDS: Record<AcpAgentId, AgentBackendDefinition> = {
       ],
     },
   },
+  opencode: {
+    name: "OpenCode",
+    description:
+      "Open-source coding agent over ACP. Works with PwrAgent's configured third-party OpenAI-compatible providers and API keys.",
+    vendor: "Anomaly",
+    trademarks: "OpenCode is a trademark of Anomaly.",
+    docsUrl: "https://opencode.ai/docs",
+    installCommands: {
+      darwin: [
+        {
+          label: "Recommended",
+          command: "curl -fsSL https://opencode.ai/install | bash",
+        },
+        { label: "Homebrew", command: "brew install anomalyco/tap/opencode" },
+        { label: "npm", command: "npm install -g opencode-ai" },
+      ],
+      linux: [
+        {
+          label: "Recommended",
+          command: "curl -fsSL https://opencode.ai/install | bash",
+        },
+        { label: "npm", command: "npm install -g opencode-ai" },
+      ],
+      win32: [
+        { label: "npm", command: "npm install -g opencode-ai" },
+      ],
+    },
+  },
 };
 
 const ACP_AGENT_IDS: readonly AcpAgentId[] = Object.keys(
