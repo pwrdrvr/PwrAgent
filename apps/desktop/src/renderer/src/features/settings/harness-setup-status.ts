@@ -10,6 +10,7 @@ import {
 } from "@pwragent/shared/contracts/settings";
 import { formatFilesystemPath } from "@pwragent/shared/path-display";
 import { codexModelProviderOffline } from "@pwragent/shared/provider-picker";
+import { antigravityPlanRefusal } from "../../../../shared/antigravity-plan";
 import type { ManagedRuntimeProgress } from "../../../../shared/managed-runtime-progress";
 import { acpRelativeTime, acpSignInGuidance } from "./acp-agent-copy";
 import { describeCommandDiscoveryFailure } from "./command-discovery-failure";
@@ -56,6 +57,7 @@ export type HarnessSetupAction =
   | "tui-sign-in"
   | "check"
   | "manage-account"
+  | "choose-plan"
   | "add-provider"
   | "replace-key";
 
@@ -722,6 +724,24 @@ export function acpSetupStatus(
           label: signIn.stepLabel,
           detail: signIn.detail(entry.name),
           action: signIn.kind === "terminal-command" ? "terminal-sign-in" : "tui-sign-in",
+        },
+        readyWaiting(2),
+      ],
+    );
+  }
+  // Antigravity accepted the Google sign-in but has no plan it may use: none
+  // was chosen in `agy login`, or the organization refused the chosen one.
+  if (entry.registryId === "antigravity" && antigravityPlanRefusal(entry.lastDiscoveryError)) {
+    return status(
+      { label: "Plan required", tone: "warn", dot: "warn", navChip: "plan" },
+      [
+        runtime,
+        {
+          id: "account",
+          state: "next",
+          label: "Choose a plan",
+          detail: "Signed in with Google. Choose the plan Antigravity bills to, such as Gemini Enterprise, then check again.",
+          action: "choose-plan",
         },
         readyWaiting(2),
       ],

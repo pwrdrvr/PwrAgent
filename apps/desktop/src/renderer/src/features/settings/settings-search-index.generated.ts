@@ -339,6 +339,7 @@ export const SETTINGS_SEARCH_INDEX: readonly SettingsSearchIndexEntry[] = [
   {"kind":"field","label":"Monitor model","section":"models","page":"*","sectionSlug":"task-monitor-model","sectionTitle":"Task monitors"},
   {"kind":"field","label":"Detected paths","section":"models","page":"antigravity"},
   {"kind":"field","label":"Google account","section":"models","page":"antigravity","description":"Sign in with Google to use Antigravity and discover the models available to your account."},
+  {"kind":"field","label":"Plan","section":"models","page":"antigravity","description":"The plan Antigravity bills this computer's sign-in to: a Google AI plan, a Workspace team plan, Gemini Enterprise, or a Google Cloud project."},
   {"kind":"field","label":"Runtime","section":"models","page":"antigravity","description":"PwrAgent downloads Antigravity from Google, verifies its checksum and ACP startup, and checks for a newer release when you open this page."},
   {"kind":"field","label":"Terms & privacy","section":"models","page":"antigravity","description":"Google permits the unmodified Antigravity harness through supported ACP, headless CLI, and cross-harness interfaces."},
   {"kind":"section","label":"Legacy single-feature keys","section":"models","page":"api-keys","sectionSlug":"api-keys-legacy","description":"These keys were saved before named API keys existed. They continue working until you promote or replace them."},

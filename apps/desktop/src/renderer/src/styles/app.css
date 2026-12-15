@@ -22810,6 +22810,53 @@ button.stack-display__thread,
   line-height: 1.45;
 }
 
+/* Settings → AI Providers → Antigravity → Plan: the plan name Antigravity
+   reports on the build line, then the numbered steps that hand plan choice
+   to Antigravity's own `agy login` screen. */
+.antigravity-plan__name {
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.antigravity-plan__notice {
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.antigravity-plan__guide > summary {
+  color: var(--text-secondary);
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+/* Block layout keeps each <li> a list item, so its number still draws. */
+.antigravity-plan__steps {
+  margin: 0;
+  padding-left: 20px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.antigravity-plan__steps > li {
+  margin-top: 10px;
+}
+
+.antigravity-plan__step {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.antigravity-plan__step strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
 /* Settings → Git → Updates: the build line or the progress strip, then a
    quieter note. Uses the Grok build line and the shared strip as they are. */
 .managed-git-updates {

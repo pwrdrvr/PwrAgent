@@ -152,7 +152,7 @@ describe("harness setup status", () => {
   // Counterexamples the pre-change Settings got wrong, kept as examples.
   describe("examples", () => {
     const acpAgent = (
-      registryId: "grok" | "kimi" | "gemini" | "qwen",
+      registryId: "grok" | "kimi" | "gemini" | "qwen" | "antigravity",
       name: string,
       activeCommand: string,
       overrides: Partial<AcpAgentSettingsEntry> = {},
@@ -184,6 +184,27 @@ describe("harness setup status", () => {
       expect(status.action).toBe("terminal-sign-in");
       expect(currentSetupStep(status.steps)?.detail).toMatch(/xAI/);
       expect(currentSetupStep(status.steps)?.detail).toMatch(/separate from PwrAgent/i);
+    });
+
+    it("an Antigravity with no usable plan asks for the plan, not another sign-in", () => {
+      // Before: the plan refusal read as generic "Action required" with a
+      // button back to Google sign-in, which had already succeeded.
+      for (const lastDiscoveryError of [
+        "json-rpc error (-32000): billing plan selection is required; run 'agy login' or launch interactively to select a plan",
+        "json-rpc error (-32603): Personal plans are not allowed for this Google Account. Contact your administrator or choose another plan.",
+        'json-rpc error (-32000): GCP project "my-gcp-project" is not permitted by administrator policy (required: "acme-gemini-enterprise")',
+      ]) {
+        const status = acpSetupStatus(
+          acpAgent("antigravity", "Antigravity", "/Users/me/.pwragent/agents/antigravity/agy", {
+            lastDiscoveryError,
+            unavailableReason: "Antigravity needs a plan for this Google account.",
+          }),
+          { enabled: true },
+        );
+        expect(status).toMatchObject({ label: "Plan required", dot: "warn", ready: false, navChip: "plan" });
+        expect(status.action).toBe("choose-plan");
+        expect(currentSetupStep(status.steps)).toMatchObject({ id: "account", state: "next", label: "Choose a plan" });
+      }
     });
 
     it("a Kimi Code whose sign-in was refused offers terminal sign-in for Moonshot", () => {

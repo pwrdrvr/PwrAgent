@@ -1,3 +1,5 @@
+import { antigravityPlanRefusal } from "../../shared/antigravity-plan.js";
+
 export function acpDiscoveryActionRequiredMessage(
   registryId: string,
   error: string | undefined,
@@ -7,6 +9,12 @@ export function acpDiscoveryActionRequiredMessage(
     && /^(?:json-rpc error \(-32000\):\s*)?Authentication required\.?$/.test(error ?? "")
   ) {
     return "Antigravity requires sign-in. Run agy in your terminal and sign in, then click Check again in Setup.";
+  }
+  // Signed in, but the account has no plan Antigravity may use yet: none was
+  // chosen, or the organization refused the chosen one. Only `agy login`
+  // can choose a plan, so the next step is the same for each.
+  if (registryId === "antigravity" && antigravityPlanRefusal(error)) {
+    return "Antigravity needs a plan for this Google account. Open Antigravity in Settings, choose a plan under Plan, then click Check again in Setup.";
   }
   // Gemini CLI also uses the generic ACP auth error code, so match the
   // account-specific message, including errors cached by earlier versions.
