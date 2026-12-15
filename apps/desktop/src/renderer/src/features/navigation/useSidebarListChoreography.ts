@@ -65,8 +65,9 @@ export function useSidebarListChoreography(params: {
   const hydrateFrozenValue = (frozen: HoverStableSidebarSnapshot, latest: HoverStableSidebarSnapshot) =>
     // A thread that left the list stays, marked, until it departs.
     hydrate(frozen, latest, { refreshThreadPinRanks, removeMissingThreads: false });
-  const motion = useMemo(() => listMotion(), []);
-  const timing = listChoreographyTiming(motion);
+  // Read each render: Reduce Motion and Calm motion can change while mounted,
+  // and the departure motion reads them live.
+  const timing = listChoreographyTiming(listMotion());
   const { directoriesLens, selectedItemKey, rowsByKey, scrollRegion, sidebar } = params;
   // The open thread stays in a list it no longer matches. A thread that was
   // archived or settled leaves even while open, as it always has.

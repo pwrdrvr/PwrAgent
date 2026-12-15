@@ -68,7 +68,10 @@ function run(commands: Command[]) {
     const decision: ListChoreographyDecision = decideListChoreography({
       now, held, structureChanged, leavingKeys, stickyKeys: sticky, clock, timing,
     });
-    if (held && decision.kind !== "hold") violations.push(`${decision.kind} while held at ${now}`);
+    // Held: nothing structural, except the commit that ends a departure
+    // already in flight (its row is hidden; holding would leave a gap).
+    if (held && decision.kind === "depart") violations.push(`depart while held at ${now}`);
+    if (held && decision.kind === "commit" && structureChanged && !departingBefore) violations.push(`commit while held at ${now}`);
     if (decision.kind === "depart") {
       for (const key of decision.keys) {
         if (sticky.has(key)) violations.push(`sticky ${key} departed`);

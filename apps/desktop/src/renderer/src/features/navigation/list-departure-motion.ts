@@ -254,11 +254,16 @@ export function departListRows(
   if (!container) return;
   const motion = listMotion();
   const keys = new Set(threadKeys);
+  // Only a row the operator can see is sent off; one scrolled out of view
+  // just leaves, rather than flying in from outside the list.
+  const visible = container.getBoundingClientRect();
   let index = 0;
   for (const row of rowElements(container)) {
     const key = row.dataset.threadKey;
     if (!key || !keys.has(key) || row.hasAttribute(DEPARTING_ATTRIBUTE)) continue;
-    if (motion !== "reduced") {
+    const rect = row.getBoundingClientRect();
+    const onScreen = rect.height > 0 && rect.bottom > visible.top && rect.top < visible.bottom;
+    if (motion !== "reduced" && onScreen) {
       sendEnvelope(row, {
         durationMs: options.timing.departMs,
         delayMs: index * options.timing.staggerMs,

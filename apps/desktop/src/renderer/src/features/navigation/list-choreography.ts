@@ -4,8 +4,8 @@
  * chips and cookies stays live. See docs/thread-navigation-rules.md#list-choreography.
  *
  * - While the operator is on the list (pointer on a row, or keyboard focus in
- *   it) nothing structural changes. A row that stops matching stays and is
- *   marked as leaving.
+ *   it) nothing structural changes, except that a departure already in flight
+ *   finishes. A row that stops matching stays and is marked as leaving.
  * - A leaving row ships once it has shown its leaving mark for a beat and the
  *   list has been released for a moment. Its departure plays first; the list
  *   commits once the departure has lifted the row out of its slot.
@@ -118,12 +118,14 @@ export function decideListChoreography(input: {
   timing: ListChoreographyTiming;
 }): ListChoreographyDecision {
   const { now, clock, timing } = input;
-  if (input.held) return { kind: "hold" };
+  // A departure in flight finishes even if the operator comes back: its row
+  // is already hidden, and holding would leave a blank slot under them.
   if (clock.departingUntil !== undefined) {
     return now < clock.departingUntil
       ? { kind: "hold", wakeAt: clock.departingUntil }
       : { kind: "commit" };
   }
+  if (input.held) return { kind: "hold" };
   const departing = input.leavingKeys.filter((key) => !input.stickyKeys.has(key));
   if (departing.length > 0) {
     const lastMarked = Math.max(...departing.map((key) => clock.markedAt.get(key) ?? now));

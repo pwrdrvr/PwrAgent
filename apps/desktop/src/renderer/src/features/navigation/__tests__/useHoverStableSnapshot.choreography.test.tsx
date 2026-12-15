@@ -1,5 +1,5 @@
 import { act, renderHook } from "@testing-library/react";
-import type { PointerEvent } from "react";
+import type { FocusEvent, PointerEvent } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LIST_CHOREOGRAPHY_TIMING as timing } from "../list-choreography";
 import { useHoverStableSnapshot, type HoverStableChoreography } from "../useHoverStableSnapshot";
@@ -130,6 +130,44 @@ describe("useHoverStableSnapshot choreography", () => {
     expect(list.depart).toHaveBeenCalledWith(["b"]);
     list.advance(timing.liftMs);
     expect(list.view.result.current.value).toEqual(["a"]);
+  });
+
+  it("finishes a departure in flight when the pointer comes back onto the list", () => {
+    const list = renderList(["a", "b"]);
+    list.update(["a"]);
+    list.advance(timing.beatMs);
+    expect(list.depart).toHaveBeenCalledWith(["b"]);
+    // The row is already hidden; holding now would leave its slot blank.
+    list.enter();
+    list.advance(timing.liftMs);
+    expect(list.view.result.current.value).toEqual(["a"]);
+  });
+
+  it("ends a keyboard focus hold once the focused row leaves the document without a blur", () => {
+    const list = renderList(["a", "b"]);
+    const container = document.createElement("div");
+    const row = document.createElement("button");
+    row.setAttribute("data-hover-stable-row", "thread");
+    // jsdom does not track keyboard modality: report the focus as keyboard focus.
+    Object.defineProperty(row, "matches", {
+      value: (selector: string) => selector === ":focus-visible" || Element.prototype.matches.call(row, selector),
+    });
+    container.append(row);
+    document.body.append(container);
+    row.focus();
+    act(() => {
+      list.view.result.current.onFocusCapture({ target: row, currentTarget: container } as unknown as FocusEvent<HTMLDivElement>);
+    });
+    list.update(["a"]);
+    list.advance(10_000);
+    expect(list.depart).not.toHaveBeenCalled();
+
+    // A command removed the focused row: no blur fires.
+    row.remove();
+    list.update(["a"]);
+    list.advance(timing.beatMs);
+    expect(list.depart).toHaveBeenCalledWith(["b"]);
+    container.remove();
   });
 
   it("shows the latest list at once when a caller releases it on purpose", () => {

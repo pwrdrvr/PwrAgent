@@ -111,6 +111,8 @@ export function useHoverStableSnapshot<T>(params: {
   const releasedRef = useRef(false);
   const flushRef = useRef(false);
   const focusHeldRef = useRef(false);
+  // The list the keyboard focus hold belongs to, to check it still has focus.
+  const focusContainerRef = useRef<HTMLElement | null>(null);
   const timerRef = useRef<{ at: number; id: ReturnType<typeof setTimeout> }>(undefined);
   const measuredRef = useRef<{ before: unknown }>(undefined);
   // The same leaving rows keep the same array, so what the list derives
@@ -239,6 +241,7 @@ export function useHoverStableSnapshot<T>(params: {
     }
     if (!keyboard || focusHeldRef.current) return;
     focusHeldRef.current = true;
+    focusContainerRef.current = event.currentTarget;
   }, []);
 
   const onBlurCapture = useCallback<FocusEventHandler<HTMLDivElement>>((event) => {
@@ -265,6 +268,15 @@ export function useHoverStableSnapshot<T>(params: {
   // one that failed and left its page stale. Re-entry freezes again.
   const onPointerLeave = useCallback<PointerEventHandler<HTMLDivElement>>(() => {
     awaitedReadsRef.current = undefined;
+    // The operator has moved on to something else with the pointer: a
+    // keyboard focus resting on a row no longer holds the list either.
+    if (focusHeldRef.current && choreographyRef.current) {
+      focusHeldRef.current = false;
+      if (!hoveringRowRef.current) {
+        releasedRef.current = true;
+        renderLatestValue();
+      }
+    }
     softRelease();
   }, [softRelease]);
 
@@ -283,6 +295,15 @@ export function useHoverStableSnapshot<T>(params: {
     }
     const now = current.now?.() ?? performance.now();
     const latest = latestValueRef.current;
+    // A focused row can leave the DOM (a command removed it) without a blur.
+    if (focusHeldRef.current) {
+      const container = focusContainerRef.current;
+      const active = typeof document === "undefined" ? null : document.activeElement;
+      if (!container || !active || !container.contains(active) || !closestHoverStableRow(active)) {
+        focusHeldRef.current = false;
+        if (!hoveringRowRef.current) releasedRef.current = true;
+      }
+    }
     let wakeAt: number | undefined;
     // A decision due now is taken now: with zero delays a release settles in
     // this pass, and a departure that lifts at once commits in it too.
