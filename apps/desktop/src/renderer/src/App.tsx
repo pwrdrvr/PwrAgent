@@ -300,6 +300,7 @@ import { usePostOnboardingLaunchpad } from "./features/onboarding/usePostOnboard
 import { buildModelVerificationNotice } from "./features/notifications/model-verification-notice";
 import { QuitBlockerQueueToast } from "./features/notifications/QuitBlockerQueueToast";
 import { isStreamNoticeEvent } from "./features/notifications/codex-stream-notice";
+import { createCodexSystemErrorGate } from "./features/notifications/codex-system-error";
 import {
   appNoticeReducer,
   syncAppNoticeFamily,
@@ -1181,6 +1182,9 @@ function DesktopAppShell(props: {
       };
     }, [desktopApi, showAppNotice]);
 
+    const [codexErrors] = useState(createCodexSystemErrorGate);
+    useEffect(() => () => codexErrors.dispose(), [codexErrors]);
+
     // Surface backend turn failures + system errors as a durable toast. The
     // matching transcript entry (rendered from the thread overlay's
     // turnFailureLog) is the in-context record; this toast is the window-scoped
@@ -1530,13 +1534,16 @@ function DesktopAppShell(props: {
           if (notice) dispatchAppNotice({ type: "show", notice });
           return;
         }
+        if (event.backend === "codex" && event.notification.method === "turn/started") {
+          codexErrors.started(turnFailureScopeKey("codex", event.notification.params.threadId, instanceId));
+        }
         // Params are cast explicitly: the AppServerNotification union is too
         // wide for the discriminant to narrow `params` reliably here.
         if (event.notification.method === "turn/failed") {
           const params = event.notification.params as {
             threadId?: string;
             turnId?: string;
-            turn?: { error?: { message?: unknown; recovery?: unknown; block?: unknown } };
+            turn?: { error?: { message?: unknown; recovery?: unknown; block?: unknown; codexErrorInfo?: unknown } };
           };
           const recovery = params.turn?.error?.recovery;
           // A peer on an older build forwards the text without the tag.
@@ -1554,11 +1561,13 @@ function DesktopAppShell(props: {
           };
           const noticeId = turnFailureNoticeId(identity);
           const scope = turnFailureScopeKey(identity.backend, identity.threadId, instanceId);
+          if (event.backend === "codex") codexErrors.detail(scope);
           if (!turnFailureAcknowledgements.report(scope, noticeId, errorMessage)) return;
           dispatchAppNotice({
             type: "backend-error",
             signal: {
               kind: "turn-failed",
+              codexErrorInfo: params.turn?.error?.codexErrorInfo,
               onDismiss: () => {
                 if (!turnFailureAcknowledgements.dismiss(noticeId)) {
                   dispatchAppNotice({ type: "dismiss", id: noticeId });
@@ -1614,6 +1623,7 @@ function DesktopAppShell(props: {
             recoveryError?: string;
             waitingForThreadIds?: string[];
           };
+          codexErrors.detail(turnFailureScopeKey("codex", params.threadId, instanceId));
           dispatchAppNotice({
             type: "backend-error",
             signal: {
@@ -1640,7 +1650,7 @@ function DesktopAppShell(props: {
           if (params.status?.type !== "systemError") {
             return;
           }
-          dispatchAppNotice({
+          const show = () => dispatchAppNotice({
             type: "backend-error",
             signal: {
               kind: "system-error",
@@ -1655,11 +1665,17 @@ function DesktopAppShell(props: {
               ),
             },
           });
+          if (event.backend === "codex" && params.threadId) {
+            codexErrors.status(turnFailureScopeKey("codex", params.threadId, instanceId), show);
+          } else {
+            show();
+          }
           return;
         }
       });
     }, [
       acknowledgeThreadSpendAlert,
+      codexErrors,
       desktopApi,
       continueClaudeThreadInNewSession,
       onClaudeLogin,

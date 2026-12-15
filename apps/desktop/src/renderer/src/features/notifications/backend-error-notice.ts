@@ -1,5 +1,5 @@
 import { describeProviderResponseBlock } from "@pwragent/shared/provider-response-block";
-import { isCodexAuthenticationFailure } from "@pwragent/shared/codex-authentication";
+import { isCodexAuthenticationFailure, isCodexHardwareKeyReauthenticationRequired } from "@pwragent/shared/codex-authentication";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type {
   AppServerBackendKind,
@@ -48,6 +48,7 @@ export type BackendErrorSignal = (
       threadId: string;
       turnId: string;
       errorMessage: string;
+      codexErrorInfo?: unknown;
       instanceId?: FederationInstanceId;
       threadLabel: string;
     }
@@ -63,17 +64,13 @@ export type BackendErrorSignal = (
   originLabel?: string;
 };
 
-/**
- * Compute the next sticky backend-error notice from a signal and the
- * currently-displayed notice.
- *
- * Notices are keyed by `(backend, threadId)` so a failure on one thread
- * never suppresses a signal from another — last-write-wins replaces a
- * stale toast rather than dropping the new one. The one exception: a
- * `systemError` does not downgrade a `turn/failed` notice for the SAME
- * thread, because the two fire together during one outage and the
- * `turn/failed` carries the actionable error text.
- */
+export function systemErrorNoticeId(signal: BackendErrorSignal): string {
+  const backend = signal.kind === "codex-invalid-id-recovery" ? "codex" : signal.backend;
+  const id = `system-error:${backend}:${signal.threadId}`;
+  return signal.instanceId ? `${id}:instance:${signal.instanceId}` : id;
+}
+
+/** A thread status is a fallback. A failed turn has its own acknowledgement. */
 export function resolveBackendErrorNotice(
   signal: BackendErrorSignal,
   current: AppNoticeToastNotice | undefined,
@@ -82,7 +79,8 @@ export function resolveBackendErrorNotice(
     const baseNotice = {
       detail: signal.threadLabel,
       id:
-        `codex-invalid-id-recovery:codex:${signal.threadId}:${signal.turnId}`,
+        `codex-invalid-id-recovery:codex:${signal.threadId}:${signal.turnId}`
+        + (signal.instanceId ? `:instance:${signal.instanceId}` : ""),
       message: signal.failureMessage,
       threadLink: {
         backend: "codex" as const,
@@ -153,6 +151,15 @@ export function resolveBackendErrorNotice(
     const context = signal.errorNoticeContext;
     const codexHardwareKeySignIn = signal.backend === "codex"
       && signal.recovery === "codexHardwareKeySignIn";
+    // Hardware-key challenges also use cyberPolicy. Older peers may forward
+    // just the refusal text, so accept the specific provider wording too.
+    const cyberRefusal = signal.backend === "codex" && !signal.recovery
+      && (signal.codexErrorInfo === "cyberPolicy"
+        ? !isCodexHardwareKeyReauthenticationRequired({
+            codexErrorInfo: signal.codexErrorInfo,
+            message: signal.errorMessage,
+          })
+        : /^This content was flagged for possible cybersecurity risk\b/i.test(signal.errorMessage.trim()));
     const originLabel = context?.automationName
       ? `Automation: ${context.automationName}${signal.originLabel ? ` · ${signal.originLabel}` : ""}`
       : signal.originLabel;
@@ -166,7 +173,8 @@ export function resolveBackendErrorNotice(
           ? "Task monitor failed"
           : signal.block
             ? "Turn blocked by content filter"
-            : codexHardwareKeySignIn ? "Codex sign-in required" : "Turn failed",
+            : codexHardwareKeySignIn ? "Codex sign-in required"
+              : cyberRefusal ? "Codex flagged a cybersecurity risk" : "Turn failed",
       ...(originLabel
         ? { status: { label: originLabel, state: "error" as const } }
         : {}),
@@ -233,7 +241,7 @@ export function resolveBackendErrorNotice(
     : signal.originLabel;
   return {
     autoDismiss: false,
-    id: `system-error:${signal.backend}:${signal.threadId}`,
+    id: systemErrorNoticeId(signal),
     title: signal.errorNoticeContext?.automationName
       ? "Automation backend error" : "Agent backend error",
     ...(originLabel

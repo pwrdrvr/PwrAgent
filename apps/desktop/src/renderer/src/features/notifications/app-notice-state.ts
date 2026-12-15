@@ -6,6 +6,7 @@ import type { AppNoticeToastNotice } from "./AppNoticeToast";
 import { turnFailureNoticeId } from "./turn-failure-acknowledgements";
 import {
   resolveBackendErrorNotice,
+  systemErrorNoticeId,
   type BackendErrorSignal,
 } from "./backend-error-notice";
 
@@ -84,13 +85,21 @@ export function appNoticeReducer(
   }
 
   if (action.type === "backend-error") {
-    const current = findRelatedBackendNotice(state, action.signal);
-    const notice = resolveBackendErrorNotice(action.signal, current);
-    if (!notice) return state;
-    const nextState = action.signal.kind === "codex-invalid-id-recovery"
-      ? dismissSupersededRecoveryNotices(state, action.signal)
-      : state;
-    return showNotice(nextState, notice);
+    const { signal } = action;
+    const current = signal.kind === "system-error" ? findRelatedBackendNotice(state, signal) : undefined;
+    const notice = resolveBackendErrorNotice(signal, current);
+    if (!notice || notice === current) return state;
+    if (signal.kind === "codex-invalid-id-recovery") {
+      return showNotice(dismissSupersededRecoveryNotices(state, signal), notice);
+    }
+    if (signal.kind === "turn-failed") {
+      // The status can arrive first, even long before the failed turn on a
+      // remote viewer. Upgrade its queue slot and keep the turn's dismissal ID.
+      const fallback = systemErrorNoticeId(signal);
+      const index = state.durable.findIndex((entry) => entry.id === fallback);
+      if (index >= 0) return { ...state, durable: state.durable.with(index, notice) };
+    }
+    return showNotice(state, notice);
   }
 
   let keep: (notice: AppNoticeToastNotice) => boolean;
@@ -127,7 +136,7 @@ function dismissSupersededRecoveryNotices(
   // turn-failure and recovery audit remain in the thread transcript.
   const supersededIds = new Set([
     turnFailureNoticeId({ ...signal, backend: "codex" }),
-    `system-error:codex:${signal.threadId}`,
+    systemErrorNoticeId(signal),
   ]);
   const durable = state.durable.filter(
     (notice) => !supersededIds.has(notice.id),
@@ -204,21 +213,12 @@ function upsertNotice(
 
 function findRelatedBackendNotice(
   state: AppNoticeState,
-  signal: BackendErrorSignal,
+  signal: Extract<BackendErrorSignal, { kind: "system-error" }>,
 ): AppNoticeToastNotice | undefined {
-  const prefixes = signal.kind === "codex-invalid-id-recovery"
-    ? [
-        `codex-invalid-id-recovery:codex:${signal.threadId}:${signal.turnId}`,
-        `turn-failed:codex:${signal.threadId}:`,
-      ]
-    : signal.kind === "turn-failed"
-      ? [turnFailureNoticeId(signal)]
-      : [
-          `turn-failed:${signal.backend}:${signal.threadId}:`,
-          ...(signal.backend === "codex"
-            ? [`codex-invalid-id-recovery:codex:${signal.threadId}:`]
-            : []),
-        ];
+  const prefixes = [
+    `turn-failed:${signal.backend}:${signal.threadId}:`,
+    ...(signal.backend === "codex" ? [`codex-invalid-id-recovery:codex:${signal.threadId}:`] : []),
+  ];
   const notices = [...state.durable, ...state.transient];
   for (let index = notices.length - 1; index >= 0; index -= 1) {
     const notice = notices[index];
