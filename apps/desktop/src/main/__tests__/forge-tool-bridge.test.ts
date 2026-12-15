@@ -899,6 +899,104 @@ describe("ForgeToolBridge", () => {
         pr: attachedPr,
       });
     });
+
+    it("refuses ambiguous bare-number detach when multiple attached PRs share the number", async () => {
+      const prA: PrSummary = {
+        provider: "github",
+        org: "fixture",
+        repo: "repo-a",
+        number: 42,
+        state: "pending",
+        url: "https://github.com/fixture/repo-a/pull/42",
+      };
+      const prB: PrSummary = {
+        provider: "github",
+        org: "fixture",
+        repo: "repo-b",
+        number: 42,
+        state: "pending",
+        url: "https://github.com/fixture/repo-b/pull/42",
+      };
+      const detach = vi.fn(async () => ({
+        backend: "codex" as const,
+        threadId: "thread-1",
+        prs: [],
+        detachedPrKeys: [],
+      }));
+      const resolver = vi.fn(async () => undefined);
+      const { bridge } = createBridge({
+        handlers: {
+          threadPullRequestDetachHandler: detach,
+          pullRequestReferenceResolver: resolver,
+        },
+        host: {
+          readThreadInspectionSummaryForMutation: async () => ({
+            gitOriginUrl: "git@github.com:fixture/repo-a.git",
+            linkedDirectories: [{
+              id: "/repo-a",
+              kind: "repo",
+              label: "repo-a",
+              path: "/repo-a",
+            }],
+            pullRequests: [prA, prB],
+          }) as never,
+        },
+      });
+
+      const response = await bridge.handleDetachThreadPullRequestInspectionRequest({
+        backend: "codex",
+        threadId: "thread-1",
+        number: 42,
+      });
+      expect(response).toMatchObject({
+        ok: false,
+        error: { code: "invalid_arguments" },
+      });
+      expect(detach).not.toHaveBeenCalled();
+      expect(resolver).not.toHaveBeenCalled();
+    });
+
+    it("detaches already-attached PRs by url with zero forge reference lookups (scaling)", async () => {
+      const resolver = vi.fn(async () => undefined);
+      for (const count of [1, 2, 4, 8]) {
+        const attached: PrSummary[] = Array.from({ length: count }, (_, idx) => ({
+          provider: "github",
+          org: "fixture",
+          repo: "project",
+          number: 100 + idx,
+          state: "pending",
+          url: `https://github.com/fixture/project/pull/${100 + idx}`,
+        }));
+        const detach = vi.fn(async () => ({
+        backend: "codex" as const,
+        threadId: "thread-1",
+        prs: [],
+        detachedPrKeys: [],
+      }));
+        const { bridge } = createBridge({
+          handlers: {
+            threadPullRequestDetachHandler: detach,
+            pullRequestReferenceResolver: resolver,
+          },
+          host: {
+            readThreadInspectionSummaryForMutation: async () => ({
+              linkedDirectories: [],
+              pullRequests: attached,
+            }) as never,
+          },
+        });
+        resolver.mockClear();
+        for (const pr of attached) {
+          const response = await bridge.handleDetachThreadPullRequestInspectionRequest({
+            backend: "codex",
+            threadId: "thread-1",
+            url: pr.url,
+          });
+          expect(response).toMatchObject({ ok: true });
+        }
+        expect(resolver).not.toHaveBeenCalled();
+      }
+    });
   });
 
   describe("navigation PR canonicalization", () => {

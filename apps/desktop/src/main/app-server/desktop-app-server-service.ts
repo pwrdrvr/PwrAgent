@@ -3585,10 +3585,12 @@ class DesktopAppServerService {
     backend: AppServerBackendKind;
     threadId: string;
     prs: PrSummary[];
+    primaryRepoKey?: string;
   }): Promise<void> {
     const threadKey = buildThreadIdentityKey(params.backend, params.threadId);
     const current = this.attachedPrsByThreadKey.get(threadKey);
     if (this.settledNavigationThreadKeys.has(threadKey)) return;
+    const knownPrimaryRepoKey = params.primaryRepoKey ?? current?.primaryRepoKey;
     // Write the PR list before any await so overlapping updates keep their
     // arrival order.
     this.setThreadPrAttachment(
@@ -3597,9 +3599,10 @@ class DesktopAppServerService {
         ...current,
         backend: params.backend,
         prs: params.prs,
+        ...(knownPrimaryRepoKey ? { primaryRepoKey: knownPrimaryRepoKey } : {}),
       },
     );
-    if (params.prs.length > 0 && !current?.primaryRepoKey) {
+    if (params.prs.length > 0 && !knownPrimaryRepoKey) {
       const primaryRepoKey = (await this.resolveUncachedPrimaryRepository(params))?.key;
       // Patch only the key onto whatever list is now current. A refresh may
       // have supplied a key, or dropped the thread, while this resolved.
@@ -9305,10 +9308,31 @@ class DesktopAppServerService {
       data: { pullRequestWatches: result },
     });
     if (args.action === "list") {
-      const requestedUrl = normalizePrWatchUrl(args.url);
-      const watches = requestedUrl
-        ? waiting.filter((watch) => normalizePrWatchUrl(watch.prUrl) === requestedUrl)
-        : waiting;
+      const trimmedUrl = args.url?.trim();
+      const parsedUrl = trimmedUrl ? parsePullRequestReferenceUrl(trimmedUrl) : undefined;
+      if (trimmedUrl && !parsedUrl) {
+        return invalid("url must look like a GitHub/GHE /pull/<number> URL or a GitLab /merge_requests/<number> URL.");
+      }
+      const requestedNumber = args.number === undefined
+        ? undefined
+        : (Number.isInteger(args.number) && args.number > 0 ? args.number : null);
+      if (requestedNumber === null) {
+        return invalid("number must be a positive integer.");
+      }
+      if (parsedUrl && requestedNumber !== undefined && parsedUrl.number !== requestedNumber) {
+        return invalid("url and number refer to different pull requests.");
+      }
+      const requestedUrl = normalizePrWatchUrl(
+        trimmedUrl && this.prRepositoryAliases.canonicalizeUrl(trimmedUrl),
+      );
+      const watches = waiting.filter((watch) => {
+        if (requestedUrl) {
+          const watchUrl = normalizePrWatchUrl(this.prRepositoryAliases.canonicalizeUrl(watch.prUrl));
+          if (watchUrl !== requestedUrl) return false;
+        }
+        if (requestedNumber !== undefined && watch.prNumber !== requestedNumber) return false;
+        return true;
+      });
       return respond({ action: "list", watches, message: describePrWatchList(watches) });
     }
     const watchId = args.watchId?.trim();
@@ -9394,7 +9418,8 @@ class DesktopAppServerService {
     }
     const project = this.resolveThreadForgeProject({ backend: args.backend, threadId });
     if (project && !projectAllowsPrWatches(project.automation)) {
-      const pullRequest = args.url?.trim().match(/\/(?:pull|merge_requests)\/(\d+)/)?.[1];
+      const pullRequest = args.url?.trim().match(/\/(?:pull|merge_requests)\/(\d+)/)?.[1]
+        ?? (Number.isInteger(args.number) && (args.number ?? 0) > 0 ? String(args.number) : undefined);
       return {
         ok: false,
         error: {
@@ -9509,6 +9534,13 @@ class DesktopAppServerService {
           })
         : undefined;
       if (fetched) {
+        // Re-read the overlay after the forge await so an attachment that
+        // landed concurrently (e.g. another parallel watch call) is observed
+        // instead of writing a duplicate attach or falsely reporting autoAttached.
+        overlay = await this.getOverlayStore().getThreadOverlayState({
+          backend: args.backend,
+          threadId,
+        }) ?? overlay;
         // The forge answer can teach a repository rename, which changes both
         // the stored rows and which of them belong to the primary repository.
         attachedPrs = (await this.canonicalizeStoredPullRequests(overlay?.prs ?? []))
@@ -9547,11 +9579,13 @@ class DesktopAppServerService {
               threadId,
               prs: canonicalOverlayPrs,
               detachedPrs: overlay.detachedPrs ?? [],
+              ...(primaryRepoKey ? { primaryRepoKey } : {}),
             });
             attachedPrs = canonicalOverlayPrs.filter((pr) => this.matchesPrimaryRepository(pr, primaryRepoKey));
-            matches = [candidatePr];
+            const candidateKey = getPrStatusKey(candidatePr);
+            matches = [attachedPrs.find((pr) => getPrStatusKey(pr) === candidateKey) ?? candidatePr];
             autoAttached = {
-              prKey: getPrStatusKey(candidatePr),
+              prKey: candidateKey,
               prUrl: candidatePr.url,
               prNumber: candidatePr.number,
               provider: candidatePr.provider,
@@ -9579,7 +9613,7 @@ class DesktopAppServerService {
     }
 
     const attachedPr = matches[0]!;
-    const prKey = getPrStatusKey(attachedPr);
+    let prKey = getPrStatusKey(attachedPr);
     let currentPrEntry = this.prStatusRegistry.get(prKey);
     let pr = currentPrEntry?.pr ?? attachedPr;
     let headSha = pr.headSha?.trim();
@@ -9591,9 +9625,16 @@ class DesktopAppServerService {
     );
     // An explicitly attached stub has no head SHA until the first forge read.
     if (!headSha && ciEvents.length > 0 && !isTerminalPullRequest(pr)) {
+      const summary = getDesktopBackendRegistry().getCachedThreadSummary({
+        backend: args.backend,
+        threadId,
+      });
+      const fallbackCwd = attachedPr.linkedDirectoryPaths?.[0]
+        ?? summary?.linkedDirectories?.[0]?.worktreePath?.trim()
+        ?? summary?.linkedDirectories?.[0]?.path.trim();
       const hydrated = await this.fetchPullRequestByUrlForAttach({
         url: pr.url,
-        ...(attachedPr.linkedDirectoryPaths?.[0] ? { cwd: attachedPr.linkedDirectoryPaths[0] } : {}),
+        ...(fallbackCwd ? { cwd: fallbackCwd } : {}),
       });
       if (hydrated) {
         const fetchedAt = this.nextPrObservationTimestamp();
@@ -9604,8 +9645,10 @@ class DesktopAppServerService {
         }));
         const { accepted } = this.rememberPrStatuses([canonicalHydrated], fetchedAt, "pr-watch-hydrate");
         void this.writePrStatusesToCache(accepted, fetchedAt).catch(() => undefined);
-        currentPrEntry = this.prStatusRegistry.get(getPrStatusKey(canonicalHydrated)) ?? currentPrEntry;
+        const canonicalKey = getPrStatusKey(canonicalHydrated);
+        currentPrEntry = this.prStatusRegistry.get(canonicalKey) ?? currentPrEntry;
         pr = currentPrEntry?.pr ?? canonicalHydrated;
+        prKey = getPrStatusKey(pr);
         headSha = pr.headSha?.trim();
       }
     }
@@ -9677,7 +9720,9 @@ class DesktopAppServerService {
       ? await this.readPushedPrHeadSha({
           backend: args.backend,
           threadId,
-          pr: attachedPr,
+          pr: pr.linkedDirectoryPaths?.length
+            ? pr
+            : { ...pr, ...(attachedPr.linkedDirectoryPaths?.length ? { linkedDirectoryPaths: attachedPr.linkedDirectoryPaths } : {}) },
           headSha,
           overlay,
         })
@@ -11259,6 +11304,7 @@ class DesktopAppServerService {
     threadId: string;
     prs: PrSummary[];
     detachedPrs?: PrSummary[];
+    primaryRepoKey?: string;
   }): Promise<void> {
     await this.rememberThreadPrAttachmentUpdate(params);
     const worktreePath = this.rememberPublishedPrCommitShasForThread({

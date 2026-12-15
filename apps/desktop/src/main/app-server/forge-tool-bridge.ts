@@ -35,6 +35,7 @@ import {
   type ForgeApprovalRememberOptionId,
 } from "@pwragent/shared/contracts/forge-agent-tools";
 import {
+  buildPullRequestStatusKey,
   isAcpBackendId,
   isAppServerBackendKind,
   normalizePullRequestProvider,
@@ -1622,6 +1623,18 @@ export class ForgeToolBridge {
     const attachedByNumber = !hasExplicitRepo && explicitNumber !== undefined
       ? attachedPullRequests.filter((candidate) => candidate.number === explicitNumber)
       : [];
+    if (attachedByNumber.length > 1) {
+      const labels = attachedByNumber
+        .map((candidate) => `${normalizePullRequestProvider(candidate.provider)}/${candidate.org}/${candidate.repo}#${candidate.number}`)
+        .join(", ");
+      return {
+        ok: false,
+        error: {
+          code: "invalid_arguments",
+          message: `Multiple attached pull requests match #${explicitNumber} (${labels}). Pass url or org/repo to disambiguate.`,
+        },
+      };
+    }
 
     let pr: PrSummary;
     if (attachedByNumber.length === 1) {
@@ -1637,28 +1650,42 @@ export class ForgeToolBridge {
           },
         };
       }
-      const ref = resolved.forgeResolved
-        ? resolved.ref
-        : await this.resolveForgePullRequestReference(resolved.ref, summary);
-      const refProvider = normalizePullRequestProvider(ref.provider);
-      const matchedAttached = attachedPullRequests.find((candidate) =>
-        normalizePullRequestProvider(candidate.provider) === refProvider
-        && candidate.org.toLowerCase() === ref.org.toLowerCase()
-        && candidate.repo.toLowerCase() === ref.repo.toLowerCase()
-        && candidate.number === ref.number
-      );
-      pr = matchedAttached ?? {
-        provider: refProvider,
-        org: ref.org,
-        repo: ref.repo,
-        number: ref.number,
-        state: "pending",
-        checkState: "pending",
-        lifecycleState: "open",
-        reviewState: "ready_for_review",
-        mergeState: "unknown",
-        url: ref.url,
+      const matchAttached = (ref: PullRequestReferenceIdentity): PrSummary | undefined => {
+        const refKey = buildPullRequestStatusKey({
+          provider: ref.provider,
+          org: ref.org,
+          repo: ref.repo,
+          number: ref.number,
+          url: ref.url,
+        });
+        return attachedPullRequests.find((candidate) =>
+          buildPullRequestStatusKey(candidate) === refKey
+        );
       };
+      // Check attached PRs first so detaching an already-attached PR by url or
+      // org/repo spends zero forge API calls; only ask the forge on a miss
+      // (for example, a repository rename stored under its canonical name).
+      const directMatch = matchAttached(resolved.ref);
+      if (directMatch) {
+        pr = directMatch;
+      } else {
+        const ref = resolved.forgeResolved
+          ? resolved.ref
+          : await this.resolveForgePullRequestReference(resolved.ref, summary);
+        const refProvider = normalizePullRequestProvider(ref.provider);
+        pr = matchAttached(ref) ?? {
+          provider: refProvider,
+          org: ref.org,
+          repo: ref.repo,
+          number: ref.number,
+          state: "pending",
+          checkState: "pending",
+          lifecycleState: "open",
+          reviewState: "ready_for_review",
+          mergeState: "unknown",
+          url: ref.url,
+        };
+      }
     }
 
     const detached = await this.detachThreadPullRequest({

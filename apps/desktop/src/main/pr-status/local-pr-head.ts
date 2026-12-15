@@ -37,7 +37,7 @@ export async function readLocalHeadPastPrHead(params: {
         // remote head ref (e.g. `codex/pr-777` pushed to `dependabot/...`).
         // Only treat it as this PR's push when the PR's remote-tracking ref
         // points directly to `HEAD` and `cachedHeadSha` is a known non-descendant.
-        if (head === cachedHeadSha) return undefined;
+        if (head === cachedHeadSha) continue;
         const pushedMatch = await isPushedForceOrRenamedTip({
           cwd,
           head,
@@ -60,11 +60,11 @@ export async function readLocalHeadPastPrHead(params: {
         ["merge-base", "--is-ancestor", cachedHeadSha, head],
         options,
       );
-    } catch {
-      // A rebased force-push rewrites history so cachedHeadSha is no longer
-      // an ancestor of HEAD. Recognize it when the PR's remote-tracking ref
-      // already points at HEAD and HEAD is not behind cachedHeadSha.
-      if (params.headRefName && await isPushedForceOrRenamedTip({
+    } catch (error) {
+      // Exit 1 means both commits exist in this repo and cachedHeadSha is not
+      // an ancestor of HEAD (e.g. a rebased force-push). Exit 128, timeouts, or
+      // signals cannot prove HEAD is past cachedHeadSha.
+      if (isGitExitCode1(error) && params.headRefName && await isPushedForceOrRenamedTip({
         cwd,
         head,
         cachedHeadSha,
@@ -89,6 +89,19 @@ export async function readLocalHeadPastPrHead(params: {
   return undefined;
 }
 
+function isGitExitCode1(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const candidate = error as { code?: unknown; killed?: unknown; signal?: unknown };
+  return candidate.code === 1 && candidate.killed !== true && !candidate.signal;
+}
+
+function remoteTrackingPattern(headRefName: string | undefined): string {
+  // Scope `for-each-ref` to the target branch name when it has no glob
+  // metacharacters so repos with many remote refs stay O(remotes).
+  if (!headRefName || /[*?[\]\\]/.test(headRefName)) return "refs/remotes/";
+  return `refs/remotes/*/${headRefName}`;
+}
+
 async function isPushedForceOrRenamedTip(params: {
   cwd: string;
   head: string;
@@ -104,17 +117,9 @@ async function isPushedForceOrRenamedTip(params: {
   })) {
     return false;
   }
-  // A checkout that never fetched cachedHeadSha cannot prove it pushed past it.
-  try {
-    await runPrMetadataGit(
-      params.cwd,
-      ["cat-file", "-e", `${params.cachedHeadSha}^{commit}`],
-      params.options,
-    );
-  } catch {
-    return false;
-  }
-  // Behind cachedHeadSha: someone else pushed a newer commit after HEAD.
+  // Exit 0 means HEAD is behind cachedHeadSha. Exit 1 proves both commits
+  // exist locally and HEAD is not an ancestor of cachedHeadSha. Any other
+  // error (exit 128 for unfetched cachedHeadSha, timeout, signal) returns false.
   try {
     await runPrMetadataGit(
       params.cwd,
@@ -122,8 +127,8 @@ async function isPushedForceOrRenamedTip(params: {
       params.options,
     );
     return false;
-  } catch {
-    return true;
+  } catch (error) {
+    return isGitExitCode1(error);
   }
 }
 
@@ -136,19 +141,21 @@ async function isRemoteTrackingTipMatch(params: {
   try {
     const { stdout } = await runPrMetadataGit(
       params.cwd,
-      ["for-each-ref", "--format=%(objectname) %(refname)", "refs/remotes/"],
+      [
+        "for-each-ref",
+        "--points-at",
+        params.head,
+        "--format=%(refname)",
+        "--",
+        remoteTrackingPattern(params.headRefName),
+      ],
       params.options,
     );
     for (const line of stdout.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      const space = trimmed.indexOf(" ");
-      if (space <= 0) continue;
-      const oid = trimmed.slice(0, space).toLowerCase();
-      if (oid !== params.head) continue;
-      const refname = trimmed.slice(space + 1);
+      const refname = line.trim();
+      if (!refname.startsWith("refs/remotes/")) continue;
       const branch = refname.slice("refs/remotes/".length).split("/").slice(1).join("/");
-      if (branch === params.headRefName) return true;
+      if (branch.length > 0 && branch !== "HEAD" && branch === params.headRefName) return true;
     }
     return false;
   } catch {
@@ -169,7 +176,14 @@ async function isOnRemoteTrackingRef(params: {
   try {
     const { stdout } = await runPrMetadataGit(
       params.cwd,
-      ["for-each-ref", "--contains", params.head, "--format=%(refname)", "refs/remotes/"],
+      [
+        "for-each-ref",
+        "--contains",
+        params.head,
+        "--format=%(refname)",
+        "--",
+        remoteTrackingPattern(params.headRefName),
+      ],
       params.options,
     );
     // refs/remotes/<remote>/<branch>; the remote's HEAD alias is no branch.

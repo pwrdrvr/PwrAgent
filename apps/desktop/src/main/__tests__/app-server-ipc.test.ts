@@ -6775,6 +6775,380 @@ describe("app server ipc", () => {
     expect(registerThreadPrStatusWatch).toHaveBeenCalledOnce();
   });
 
+  it("updates prKey on repo rename during stub hydration and passes hydrated headRefName to local head check", async () => {
+    const stubPr = githubPr({
+      number: 781, org: "legacyorg", repo: "PwrGit", state: "pending",
+      headSha: undefined,
+      headRefName: undefined,
+      explicitlyAttached: true,
+      linkedDirectoryPaths: ["/worktrees/hydrate/PwrGit"],
+      url: "https://github.com/legacyorg/PwrGit/pull/781",
+    });
+    const renamedLivePr = githubPr({
+      number: 781, org: "pwrdrvr", repo: "PwrGit", state: "failing",
+      headRefName: "dependabot/font-rename",
+      headSha: "9".repeat(40),
+      url: "https://github.com/pwrdrvr/PwrGit/pull/781",
+    });
+    fetchPullRequestByUrl.mockImplementation(async ({ url }) =>
+      url.toLowerCase() === stubPr.url.toLowerCase() ? renamedLivePr : undefined
+    );
+    readLocalHeadPastPrHead.mockResolvedValueOnce("1".repeat(40));
+    registerThreadPrStatusWatch.mockClear();
+
+    const response = await requestWatchForAttachedPr(stubPr, ["success", "failure"], {
+      url: stubPr.url,
+      gitOriginUrl: "git@github.com:legacyorg/PwrGit.git",
+    });
+    expect(response).toMatchObject({
+      ok: true,
+      data: {
+        pullRequestWatch: {
+          armed: true,
+          watch: {
+            prKey: "github.com/pwrdrvr/pwrgit#781",
+            prUrl: renamedLivePr.url,
+            headSha: renamedLivePr.headSha,
+          },
+        },
+      },
+    });
+    expect(readLocalHeadPastPrHead).toHaveBeenCalledWith(expect.objectContaining({
+      cachedHeadSha: renamedLivePr.headSha,
+      headRefName: "dependabot/font-rename",
+    }));
+  });
+
+  it("filters action list by number and rejects invalid number values", async () => {
+    registerAppServerIpcHandlers();
+    await refreshOwnerMetadata();
+    const watchHandler = setThreadPullRequestWatchToolHandler.mock.calls.at(-1)?.[0];
+    const watch777 = {
+      watchId: "watch-777",
+      backend: "codex" as const,
+      threadId: "thread-list-num",
+      prKey: "github.com/pwrdrvr/pwrgit#777",
+      prUrl: "https://github.com/pwrdrvr/PwrGit/pull/777",
+      prNumber: 777,
+      headSha: "6".repeat(40),
+      notifyOn: ["success" as const],
+      createdAt: 1000,
+      createdBy: "agent" as const,
+      kind: "checks" as const,
+      status: "waiting" as const,
+    };
+    const watch779 = {
+      ...watch777,
+      watchId: "watch-779",
+      prKey: "github.com/pwrdrvr/pwrgit#779",
+      prUrl: "https://github.com/pwrdrvr/PwrGit/pull/779",
+      prNumber: 779,
+    };
+    listActiveThreadPrStatusWatches.mockResolvedValue([watch777, watch779] as never);
+
+    const filtered = await watchHandler?.({
+      backend: "codex",
+      threadId: "thread-list-num",
+      action: "list",
+      number: 777,
+    });
+    expect(filtered).toMatchObject({
+      ok: true,
+      data: {
+        pullRequestWatches: {
+          action: "list",
+          watches: [watch777],
+        },
+      },
+    });
+
+    const invalid = await watchHandler?.({
+      backend: "codex",
+      threadId: "thread-list-num",
+      action: "list",
+      number: 0,
+    });
+    expect(invalid).toMatchObject({
+      ok: false,
+      error: { code: "invalid_arguments" },
+    });
+  });
+
+  it("does not double-attach or re-probe primary repo on concurrent auto-attach watch calls", async () => {
+    const pr782 = githubPr({
+      number: 782, org: "pwrdrvr", repo: "PwrGit", state: "pending",
+      headRefName: "dependabot/concurrent",
+      headSha: "c".repeat(40),
+      url: "https://github.com/pwrdrvr/PwrGit/pull/782",
+    });
+    const storedOverlayPrs: PrSummary[] = [];
+    getCachedThreadSummary.mockImplementation(({ threadId }) => threadId === "thread-concurrent-watch"
+      ? {
+          id: "thread-concurrent-watch",
+          title: "Concurrent watch",
+          source: "codex",
+          linkedDirectories: [{
+            id: "/repo/PwrGit",
+            kind: "worktree",
+            label: "PwrGit",
+            path: "/repo/PwrGit",
+            worktreePath: "/worktrees/concurrent/PwrGit",
+          }],
+          updatedAt: 2000,
+        } as never
+      : undefined);
+    resolveGitHubRepoForDirectory.mockReset().mockResolvedValue({
+      host: "github.com", owner: "pwrdrvr", repo: "PwrGit",
+    } as never);
+    getThreadOverlayState.mockImplementation(async () => ({
+      backend: "codex",
+      threadId: "thread-concurrent-watch",
+      executionMode: "full-access",
+      extraLinkedDirectories: [],
+      prs: [...storedOverlayPrs],
+    }));
+    addThreadPullRequestReference.mockReset().mockImplementation(async ({ pr }) => {
+      if (!storedOverlayPrs.some((existing) => existing.number === pr.number)) {
+        storedOverlayPrs.push(pr);
+      }
+      return {
+        backend: "codex",
+        threadId: "thread-concurrent-watch",
+        executionMode: "default",
+        extraLinkedDirectories: [],
+        prs: [...storedOverlayPrs],
+      };
+    });
+
+    let releaseFirstFetch!: () => void;
+    let releaseSecondFetch!: () => void;
+    let fetchCount = 0;
+    fetchPullRequestByUrl.mockImplementation(async () => {
+      const idx = ++fetchCount;
+      await new Promise<void>((resolve) => {
+        if (idx === 1) releaseFirstFetch = resolve;
+        else releaseSecondFetch = resolve;
+      });
+      return pr782;
+    });
+
+    registerAppServerIpcHandlers();
+    await refreshOwnerMetadata();
+    const watchHandler = setThreadPullRequestWatchToolHandler.mock.calls.at(-1)?.[0];
+
+    // Single-call probe budget: auto-attach resolves primary repo once, not twice.
+    resolveGitHubRepoForDirectory.mockClear();
+    const p1 = watchHandler?.({
+      backend: "codex",
+      threadId: "thread-concurrent-watch",
+      url: pr782.url,
+    });
+    const p2 = watchHandler?.({
+      backend: "codex",
+      threadId: "thread-concurrent-watch",
+      url: pr782.url,
+    });
+    // Wait until both fetch calls are in flight.
+    for (let i = 0; i < 20 && fetchCount < 2; i++) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    releaseFirstFetch();
+    const r1 = await p1;
+    // Now release the second fetch after the first call has already attached PR #782.
+    releaseSecondFetch();
+    const r2 = await p2;
+
+    expect(r1).toMatchObject({ ok: true, data: { pullRequestWatch: { autoAttached: { prNumber: 782 } } } });
+    expect(r2).toMatchObject({ ok: true });
+    if (r2?.ok && "pullRequestWatch" in r2.data) {
+      expect(r2.data.pullRequestWatch.autoAttached).toBeUndefined();
+    }
+    expect(addThreadPullRequestReference).toHaveBeenCalledTimes(1);
+    // Each unattached call checks primary repo once (2 total for 2 parallel calls, not 3+ from publishThreadPullRequestsUpdated).
+    expect(resolveGitHubRepoForDirectory).toHaveBeenCalledTimes(2);
+  });
+
+  it("model: PR watch auto-attach, list, cancel, and detach stay consistent with the reference model", async () => {
+    registerAppServerIpcHandlers();
+    await refreshOwnerMetadata();
+    const { appServerService } = await import("../shell/ipc/app-server");
+    const { SqliteOverlayStore } = await import("../state/overlay-store-sqlite");
+    const { StateDb } = await import("../state/state-db");
+    const { createTempStateDb, removeTempStateDbDir } = await import("./sqlite-test-utils");
+    const watchHandler = setThreadPullRequestWatchToolHandler.mock.calls.at(-1)?.[0];
+
+    type Cmd =
+      | { kind: "watch"; target: 777 | 779 | 999; byNumber: boolean }
+      | { kind: "list"; filter: "all" | 777 | 779 }
+      | { kind: "cancel"; target: 777 | 779 }
+      | { kind: "detach"; target: 777 | 779 };
+
+    const cmdArb: fc.Arbitrary<Cmd> = fc.oneof(
+      fc.record({
+        kind: fc.constant("watch" as const),
+        target: fc.constantFrom<777 | 779 | 999>(777, 779, 999),
+        byNumber: fc.boolean(),
+      }),
+      fc.record({
+        kind: fc.constant("list" as const),
+        filter: fc.constantFrom<"all" | 777 | 779>("all", 777, 779),
+      }),
+      fc.record({
+        kind: fc.constant("cancel" as const),
+        target: fc.constantFrom<777 | 779>(777, 779),
+      }),
+      fc.record({
+        kind: fc.constant("detach" as const),
+        target: fc.constantFrom<777 | 779>(777, 779),
+      }),
+    );
+
+    const catalog: Record<777 | 779 | 999, PrSummary> = {
+      777: githubPr({
+        number: 777, org: "pwrdrvr", repo: "PwrGit", state: "pending",
+        headRefName: "dependabot/777", headSha: "6".repeat(40),
+        url: "https://github.com/pwrdrvr/PwrGit/pull/777",
+      }),
+      779: githubPr({
+        number: 779, org: "pwrdrvr", repo: "PwrGit", state: "pending",
+        headRefName: "dependabot/779", headSha: "7".repeat(40),
+        url: "https://github.com/pwrdrvr/PwrGit/pull/779",
+      }),
+      999: githubPr({
+        number: 999, org: "pwrdrvr", repo: "OtherRepo", state: "pending",
+        headRefName: "other/999", headSha: "9".repeat(40),
+        url: "https://github.com/pwrdrvr/OtherRepo/pull/999",
+      }),
+    };
+
+    const temp = createTempStateDb("pr-watch-mbt-");
+    const db = StateDb.open(temp.dbPath);
+    const store = new SqliteOverlayStore(db);
+    const serviceOverlaySpy = vi.spyOn(
+      appServerService as unknown as { getOverlayStore: () => typeof store },
+      "getOverlayStore",
+    ).mockReturnValue(store);
+    const tokenBucketSpy = vi.spyOn(
+      appServerService as unknown as { takePrPollingToken: () => boolean },
+      "takePrPollingToken",
+    ).mockReturnValue(true);
+
+    let runIdx = 0;
+    try {
+      await fc.assert(
+        fc.asyncProperty(
+          fc.array(cmdArb, { minLength: 1, maxLength: 16, size: "max" }),
+          async (commands) => {
+            const threadId = `thread-mbt-${++runIdx}`;
+            const modelAttached = new Set<number>();
+            const modelWatched = new Map<number, string>();
+
+            getCachedThreadSummary.mockImplementation(({ threadId: reqId }) => reqId === threadId
+              ? {
+                  id: threadId,
+                  title: "MBT PR watch",
+                  source: "codex",
+                  gitOriginUrl: "git@github.com:pwrdrvr/PwrGit.git",
+                  linkedDirectories: [{
+                    id: "/repo/PwrGit",
+                    kind: "worktree",
+                    label: "PwrGit",
+                    path: "/repo/PwrGit",
+                    worktreePath: "/worktrees/mbt/PwrGit",
+                  }],
+                  updatedAt: 2000,
+                } as never
+              : undefined);
+            resolveGitHubRepoForDirectory.mockResolvedValue({
+              host: "github.com", owner: "pwrdrvr", repo: "PwrGit",
+            } as never);
+            fetchPullRequestByUrl.mockImplementation(async ({ url }) =>
+              Object.values(catalog).find((pr) => pr.url.toLowerCase() === url.toLowerCase())
+            );
+
+            for (const cmd of commands) {
+              if (cmd.kind === "watch") {
+                const pr = catalog[cmd.target];
+                const isPrimary = cmd.target !== 999;
+                const useNumber = cmd.byNumber && isPrimary;
+                const res = await watchHandler?.({
+                  backend: "codex",
+                  threadId,
+                  ...(useNumber ? { number: pr.number } : { url: pr.url }),
+                });
+                if (!isPrimary) {
+                  expect(res).toMatchObject({ ok: false, error: { code: "not_found" } });
+                } else {
+                  const wasAttached = modelAttached.has(cmd.target);
+                  expect(res).toMatchObject({ ok: true });
+                  if (res?.ok && "pullRequestWatch" in res.data) {
+                    if (!wasAttached) {
+                      expect(res.data.pullRequestWatch.autoAttached?.prNumber).toBe(cmd.target);
+                    } else {
+                      expect(res.data.pullRequestWatch.autoAttached).toBeUndefined();
+                    }
+                    modelAttached.add(cmd.target);
+                    modelWatched.set(cmd.target, res.data.pullRequestWatch.watch!.watchId);
+                  }
+                }
+              } else if (cmd.kind === "list") {
+                const res = await watchHandler?.({
+                  backend: "codex",
+                  threadId,
+                  action: "list",
+                  ...(cmd.filter === "all" ? {} : { number: cmd.filter }),
+                });
+                expect(res).toMatchObject({ ok: true });
+                if (res?.ok && "pullRequestWatches" in res.data) {
+                  const actualNumbers = res.data.pullRequestWatches.watches
+                    .map((w: { prNumber: number }) => w.prNumber)
+                    .sort();
+                  const expectedNumbers = Array.from(modelWatched.keys())
+                    .filter((num) => cmd.filter === "all" || num === cmd.filter)
+                    .sort();
+                  expect(actualNumbers).toEqual(expectedNumbers);
+                }
+              } else if (cmd.kind === "cancel") {
+                const watchId = modelWatched.get(cmd.target);
+                if (!watchId) continue;
+                const res = await watchHandler?.({
+                  backend: "codex",
+                  threadId,
+                  action: "cancel",
+                  watchId,
+                });
+                expect(res).toMatchObject({ ok: true });
+                modelWatched.delete(cmd.target);
+              } else if (cmd.kind === "detach") {
+                await appServerService.detachThreadPullRequest({
+                  backend: "codex",
+                  threadId,
+                  pr: catalog[cmd.target],
+                });
+                modelAttached.delete(cmd.target);
+                modelWatched.delete(cmd.target);
+              }
+
+              // Oracle invariant after every step: SQLite overlay PRs and active watches match model.
+              const overlay = await store.getThreadOverlayState({ backend: "codex", threadId });
+              const activeWatches = await store.listActiveThreadPrStatusWatches({ backend: "codex", threadId });
+              expect((overlay?.prs ?? []).map((pr) => pr.number).sort()).toEqual(Array.from(modelAttached).sort());
+              expect(activeWatches.map((w) => w.prNumber).sort()).toEqual(
+                Array.from(modelWatched.keys()).sort(),
+              );
+            }
+          },
+        ),
+        { numRuns: Number(process.env.MBT_RUNS ?? 10) },
+      );
+    } finally {
+      tokenBucketSpy.mockRestore();
+      serviceOverlaySpy.mockRestore();
+      db.close();
+      removeTempStateDbDir(temp.tempDir);
+    }
+  });
+
   describe("after a cross-project workspace move", () => {
     const oldWorktree = "/worktrees/old/disktree";
     const newWorktree = "/worktrees/new/PwrAgent";

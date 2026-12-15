@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -128,5 +128,26 @@ describe("readLocalHeadPastPrHead", () => {
     await expect(readLocalHeadPastPrHead({
       directories: [repo], cachedHeadSha: "a".repeat(40), headRefName: "feature",
     })).resolves.toBeUndefined();
+  });
+
+  it("handles slashed PR branch names with many remote branches and multi-directory checkouts", async () => {
+    const { repo, git, pushed } = await repoWithTwoCommits();
+    const { repo: otherRepo } = await repoWithTwoCommits();
+    // Create 40 unrelated remote-tracking refs plus a slashed Dependabot branch.
+    const slashedBranch = "dependabot/npm_and_yarn/fontsource/geist-sans-5.3.1";
+    const updates = Array.from({ length: 40 }, (_, i) => `create refs/remotes/origin/unrelated-${i} ${pushed}`).join("\n");
+    execFileSync("git", ["-C", repo, "update-ref", "--stdin"], { input: `${updates}\n` });
+    await git("checkout", "-q", "-b", "codex/pr-777", pushed);
+    await writeFile(path.join(repo, "file.txt"), "slashed-rebased\n");
+    await git("commit", "--amend", "-m", "slashed rebased");
+    const rebasedHead = await git("rev-parse", "HEAD");
+    await git("push", "-q", "--force", "origin", `HEAD:refs/heads/${slashedBranch}`);
+
+    // An unrelated directory earlier in the list must not hide the PR directory.
+    await expect(readLocalHeadPastPrHead({
+      directories: [otherRepo, repo],
+      cachedHeadSha: pushed,
+      headRefName: slashedBranch,
+    })).resolves.toBe(rebasedHead);
   });
 });
