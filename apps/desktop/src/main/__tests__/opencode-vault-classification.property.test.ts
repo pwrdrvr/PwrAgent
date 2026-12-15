@@ -1,6 +1,7 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import type { ApiKeyProvider, ApiKeyRecord } from "@pwragent/shared/api-keys";
+import type { ModelProviderHarness } from "@pwragent/shared/codex-model-providers";
 import {
   buildOpenCodeCatalogSummary,
   buildOpenCodeProviderConfig,
@@ -241,5 +242,53 @@ describe("classifyOpenCodeVaultRecords", () => {
     expect(entries).toHaveLength(1);
     expect(entries[0]?.providerId).toBe(target.providerId);
     expect(entries[0]?.record.id).toBe(target.record.id);
+  });
+
+  it("example: a key bound to a Codex-only provider never leaks as a standalone OpenCode entry, while an unbound key at the same URL stays available", async () => {
+    const makeRecord = (id: string, name: string): ApiKeyRecord => ({
+      id,
+      provider: "mathos",
+      name,
+      fingerprint: "sk-…1234",
+      valueSha256Prefix: "01234567",
+      allowedFeatures: ["codex_model_provider"],
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+    const boundKey = makeRecord("ak_bound1", "Codex MathOS Key");
+    const unboundKey = makeRecord("ak_free01", "OpenCode MathOS Key");
+    const codexOnlyProvider = {
+      id: "mathos",
+      name: "MathOS",
+      baseUrl: OPENCODE_MATHOS_DEFAULT_BASE_URL,
+      apiKeyId: boundKey.id,
+      harnesses: ["codex"] as ModelProviderHarness[],
+    };
+    const records = [boundKey, unboundKey];
+    const vaultEntries = await readEligibleOpenCodeVaultEntries({
+      records,
+      getSecret: async () => "sk-secret",
+      coveredProviders: [codexOnlyProvider],
+      coveredBaseUrls: [],
+    });
+    const runtime = buildOpenCodeProviderConfig({
+      providers: [codexOnlyProvider],
+      providerKeys: { mathos: "sk-bound" },
+      vaultEntries,
+    });
+    const summary = buildOpenCodeCatalogSummary({
+      providers: [codexOnlyProvider],
+      codexCatalogStates: [],
+      vaultRecords: records,
+      readStandaloneState: () => ({ status: "pending" }),
+    });
+
+    // Codex-only provider is excluded from OpenCode, its bound key does not leak,
+    // and the separate unbound key gets a non-colliding id (`mathos-2`) on both sides.
+    expect(summary.excludedProviderIds).toEqual(["mathos"]);
+    expect(summary.openCodeModelProviders.map((entry) => [entry.id, entry.source, entry.apiKeyId]))
+      .toEqual([["mathos-2", "vault", unboundKey.id]]);
+    expect(Object.keys(runtime?.config.provider ?? {})).toEqual(["mathos-2"]);
+    expect(Object.values(runtime?.env ?? {})).not.toContain("sk-bound");
   });
 });

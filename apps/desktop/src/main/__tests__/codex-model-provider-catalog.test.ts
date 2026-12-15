@@ -413,4 +413,34 @@ describe("CodexModelProviderCatalog catalogs", () => {
     activeProviders = [refuseless];
     expect(catalog.catalogStates()[0]?.harnessSupport).toBeUndefined();
   });
+
+  it("excludes OpenCode-only providers from Codex catalog reads while preserving OpenCode state lookup", async () => {
+    const openCodeOnly = { ...refuseless, harnesses: ["opencode" as const] };
+    const codexOnly = { ...mathos, harnesses: ["codex" as const] };
+    const { fetch } = fakeFetch([
+      { baseUrl: refuseless.baseUrl, key: "rk", models: ["glm-5.3"] },
+      { baseUrl: mathos.baseUrl, key: "mk", models: ["mathos-1"] },
+    ]);
+    const catalog = new CodexModelProviderCatalog({
+      resolveProviders: () => [openCodeOnly, codexOnly],
+      resolveKeys: async () => ({ [refuseless.id]: "rk", [mathos.id]: "mk" }),
+      fetch,
+    });
+
+    const codexModels = await catalog.listModelOptions();
+    expect(codexModels.map((model) => model.providerId)).toEqual([mathos.id]);
+    expect(catalog.catalogStates().map((state) => state.id)).toEqual([mathos.id]);
+    expect(catalog.knownCatalog().states.map((state) => state.id)).toEqual([mathos.id]);
+
+    // Resolving runtime discovery for the OpenCode-only provider populates state for OpenCode
+    // without exposing it in Codex's catalogStates().
+    await catalog.resolveRuntimeProvider(openCodeOnly);
+    expect(catalog.catalogStates().map((state) => state.id)).toEqual([mathos.id]);
+    const allStates = catalog.catalogStatesForProviders([openCodeOnly, codexOnly]);
+    expect(allStates.find((state) => state.id === refuseless.id)).toMatchObject({
+      id: refuseless.id,
+      status: "ready",
+      discoveredCount: 1,
+    });
+  });
 });

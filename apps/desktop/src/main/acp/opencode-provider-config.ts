@@ -26,7 +26,9 @@ import {
   type ApiKeyRecord,
 } from "@pwragent/shared/api-keys";
 import {
+  filterProvidersForHarness,
   isValidCodexModelProviderId,
+  providerRunsOnHarness,
   validateCodexBaseUrl,
   type CodexModelProviderSettings,
   type CodexProviderCatalogModel,
@@ -482,14 +484,26 @@ export function buildOpenCodeProviderConfig(
   const nextEnvSuffixByBase = new Map<string, number>();
   const nextIdSuffixByStem = new Map<string, number>();
   const coveredEndpoints = new Set<string>();
+  const boundKeyIds = new Set<string>();
 
+  // Reserve every configured provider's id and bound vault key up front, even
+  // when that provider is restricted to Codex only, so standalone vault keys
+  // never collide with its id or leak a Codex-only bound key into OpenCode.
   for (const provider of input.providers) {
+    const trimmedId = provider.id.trim();
+    if (trimmedId) takenIds.add(trimmedId);
+    if (provider.apiKeyId) boundKeyIds.add(provider.apiKeyId);
+  }
+
+  const emittedProviderIds = new Set<string>();
+  for (const provider of input.providers) {
+    if (!providerRunsOnHarness(provider, "opencode")) continue;
     const baseUrl = normalizeBaseUrl(provider.baseUrl);
     if (!baseUrl) continue;
     const id = provider.id.trim();
-    if (!id || takenIds.has(id)) continue;
+    if (!id || emittedProviderIds.has(id)) continue;
 
-    takenIds.add(id);
+    emittedProviderIds.add(id);
     coveredEndpoints.add(endpointKey(baseUrl));
 
     const secret = readOwnString(input.providerKeys, id)?.trim();
@@ -512,6 +526,7 @@ export function buildOpenCodeProviderConfig(
   }
 
   for (const entry of input.vaultEntries ?? []) {
+    if (boundKeyIds.has(entry.record.id)) continue;
     const secret = entry.secret.trim();
     if (!secret) continue;
     const target = standaloneVaultBaseUrl(entry.record);
@@ -646,7 +661,8 @@ export async function resolveOpenCodeRuntimeConfigFromSettings(
   source: OpenCodeSettingsProviderSource,
 ): Promise<OpenCodeRuntimeConfig | undefined> {
   const providers = source.resolveCodexModelProviders();
-  const coveredBaseUrls = providers.map((provider) => provider.baseUrl);
+  const coveredBaseUrls = filterProvidersForHarness(providers, "opencode")
+    .map((provider) => provider.baseUrl);
   const [providerKeys, vaultEntries] = await Promise.all([
     source.resolveCodexModelProviderKeys().catch(() => ({})),
     source.resolveEligibleOpenCodeVaultEntries?.(coveredBaseUrls).catch(() => []) ?? Promise.resolve([]),
@@ -681,7 +697,7 @@ export type OpenCodeVaultClassification = {
  */
 export function classifyOpenCodeVaultRecords(params: {
   records: readonly ApiKeyRecord[];
-  coveredProviders?: readonly Pick<CodexModelProviderSettings, "id" | "name" | "baseUrl" | "apiKeyId">[];
+  coveredProviders?: readonly Pick<CodexModelProviderSettings, "id" | "name" | "baseUrl" | "apiKeyId" | "harnesses">[];
   coveredBaseUrls?: readonly string[];
 }): OpenCodeVaultClassification {
   const takenIds = new Set<string>();
@@ -693,6 +709,7 @@ export function classifyOpenCodeVaultRecords(params: {
     const trimmedId = provider.id.trim();
     if (trimmedId) takenIds.add(trimmedId);
     if (provider.apiKeyId) boundKeyIds.add(provider.apiKeyId);
+    if (!providerRunsOnHarness(provider, "opencode")) continue;
     const normalized = normalizeBaseUrl(provider.baseUrl);
     if (normalized) {
       const key = endpointKey(normalized);
@@ -768,14 +785,20 @@ export function buildOpenCodeCatalogSummary(params: {
 }): {
   openCodeModelProviders: OpenCodeModelProviderCatalogState[];
   openCodeSkippedKeys: OpenCodeSkippedVaultKey[];
+  excludedProviderIds: string[];
 } {
   const stateById = new Map(params.codexCatalogStates.map((state) => [state.id, state]));
   const openCodeModelProviders: OpenCodeModelProviderCatalogState[] = [];
+  const excludedProviderIds: string[] = [];
 
   for (const provider of params.providers) {
+    const id = provider.id.trim();
+    if (!providerRunsOnHarness(provider, "opencode")) {
+      if (id) excludedProviderIds.push(id);
+      continue;
+    }
     const baseUrl = normalizeBaseUrl(provider.baseUrl);
     if (!baseUrl) continue;
-    const id = provider.id.trim();
     if (!id) continue;
     const codexState = stateById.get(id);
     const name = provider.name.trim() || id;
@@ -824,6 +847,7 @@ export function buildOpenCodeCatalogSummary(params: {
   return {
     openCodeModelProviders,
     openCodeSkippedKeys: classification.skipped,
+    excludedProviderIds,
   };
 }
 
@@ -835,7 +859,7 @@ export function buildOpenCodeCatalogSummary(params: {
 export async function readOpenCodeVaultEntriesWithSkips(params: {
   records: readonly ApiKeyRecord[];
   getSecret: (secretName: ReturnType<typeof apiKeySecretName>) => Promise<string | undefined>;
-  coveredProviders?: readonly Pick<CodexModelProviderSettings, "id" | "name" | "baseUrl" | "apiKeyId">[];
+  coveredProviders?: readonly Pick<CodexModelProviderSettings, "id" | "name" | "baseUrl" | "apiKeyId" | "harnesses">[];
   coveredBaseUrls?: readonly string[];
   onlyProviderIds?: readonly string[];
 }): Promise<{
@@ -867,7 +891,7 @@ export async function readOpenCodeVaultEntriesWithSkips(params: {
 export async function readEligibleOpenCodeVaultEntries(params: {
   records: readonly ApiKeyRecord[];
   getSecret: (secretName: ReturnType<typeof apiKeySecretName>) => Promise<string | undefined>;
-  coveredProviders?: readonly Pick<CodexModelProviderSettings, "id" | "name" | "baseUrl" | "apiKeyId">[];
+  coveredProviders?: readonly Pick<CodexModelProviderSettings, "id" | "name" | "baseUrl" | "apiKeyId" | "harnesses">[];
   coveredBaseUrls?: readonly string[];
   onlyProviderIds?: readonly string[];
 }): Promise<OpenCodeVaultProviderInput[]> {

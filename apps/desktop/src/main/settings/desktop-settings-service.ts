@@ -73,6 +73,7 @@ import {
 import { DEFAULT_THREAD_TODO_MERGE_METHOD } from "@pwragent/shared/contracts/thread-todos";
 import {
   codexModelProviderApiKeyEnv,
+  filterProvidersForHarness,
   isValidCodexModelProviderId,
   type CodexModelProviderSettings,
 } from "@pwragent/shared/codex-model-providers";
@@ -4658,7 +4659,7 @@ export class DesktopSettingsService {
    */
   async resolveCodexModelProviderEnv(): Promise<Record<string, string>> {
     const keys = await this.resolveCodexModelProviderKeys();
-    return Object.fromEntries(this.resolveCodexModelProviders().flatMap((provider) =>
+    return Object.fromEntries(filterProvidersForHarness(this.resolveCodexModelProviders(), "codex").flatMap((provider) =>
       keys[provider.id] ? [[codexModelProviderApiKeyEnv(provider.id), keys[provider.id]]] : []));
   }
 

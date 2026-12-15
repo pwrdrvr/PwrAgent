@@ -3,9 +3,11 @@ import {
   BONSAI_2_27B_DISPLAY_NAME,
   BONSAI_2_27B_MODEL_ID,
   evaluateCodexModelProviderTestVerdict,
+  filterProvidersForHarness,
   formatCodexProviderModelId,
   formatProviderConnectionError,
   parseCodexProviderCatalogModel,
+  providerRunsOnHarness,
   type CodexModelProviderSettings,
   type CodexModelProviderTestResult,
   type CodexProviderCatalogModel,
@@ -228,11 +230,16 @@ export class CodexModelProviderCatalog {
   }
 
   /** Runtime discovery uses the same bounded, authenticated read as the picker. */
-  async resolveRuntimeProvider(provider: CodexModelProviderSettings): Promise<CodexModelProviderSettings> {
+  async resolveRuntimeProvider(
+    provider: CodexModelProviderSettings,
+    prefetchedKeys?: Readonly<Record<string, string>>,
+  ): Promise<CodexModelProviderSettings> {
     let discovery: Discovery | undefined;
+    let keysForAttempt = prefetchedKeys;
     while (provider.discoverModels !== false) {
       const generation = this.discoveryGeneration;
-      const keys = await this.options.resolveKeys().catch((): Record<string, string> => ({}));
+      const keys = keysForAttempt ?? await this.options.resolveKeys().catch((): Record<string, string> => ({}));
+      keysForAttempt = undefined;
       const state = await this.discover(provider, keys[provider.id], generation);
       if (state && this.discovery.get(provider.id) === state) {
         discovery = state.discovery;
@@ -254,9 +261,24 @@ export class CodexModelProviderCatalog {
     return { ...provider, modelMetadata: [...metadata.values()] };
   }
 
+  /**
+   * Populate cached discovery states for an explicit provider subset using a
+   * single `resolveKeys()` read, avoiding per-provider secret-store fanout.
+   */
+  async discoverProviders(providers: readonly CodexModelProviderSettings[]): Promise<void> {
+    const discoverable = providers.filter((provider) => provider.discoverModels !== false);
+    if (discoverable.length === 0) return;
+    const generation = this.discoveryGeneration;
+    const keys = await this.options.resolveKeys().catch((): Record<string, string> => ({}));
+    await Promise.all(
+      discoverable.map((provider) =>
+        this.discover(provider, keys[provider.id], generation).catch(() => undefined)),
+    );
+  }
+
   async listModelOptions(): Promise<BackendModelOption[]> {
     const generation = this.discoveryGeneration;
-    const providers = this.options.resolveProviders();
+    const providers = filterProvidersForHarness(this.options.resolveProviders(), "codex");
     if (providers.length === 0) return [];
     const keys = await this.options.resolveKeys().catch((): Record<string, string> => ({}));
     const perProvider = await Promise.all(providers.map(async (provider) => {
@@ -269,7 +291,7 @@ export class CodexModelProviderCatalog {
   }
 
   /**
-   * Each configured provider's listed models plus those its last successful
+   * Each Codex-enabled provider's listed models plus those its last successful
    * read of its current base URL found, with each provider's catalog state,
    * from one read of the provider list and without reading any endpoint. A
    * summary published without a Codex model read (before discovery, after a
@@ -277,7 +299,7 @@ export class CodexModelProviderCatalog {
    * these.
    */
   knownCatalog(): { models: BackendModelOption[]; states: CodexModelProviderCatalogState[] } {
-    const providers = this.options.resolveProviders();
+    const providers = filterProvidersForHarness(this.options.resolveProviders(), "codex");
     return {
       models: providers.flatMap((provider) =>
         providerModelOptions(provider, this.currentRead(provider)?.discovery?.models ?? [])),
@@ -286,11 +308,23 @@ export class CodexModelProviderCatalog {
   }
 
   /**
-   * What each configured provider's last catalog read found, in configured
+   * What each Codex-enabled provider's last catalog read found, in configured
    * order. It never reads an endpoint itself; `listModelOptions` does.
    */
   catalogStates(): CodexModelProviderCatalogState[] {
-    return this.options.resolveProviders().map((provider) => this.catalogState(provider));
+    return filterProvidersForHarness(this.options.resolveProviders(), "codex")
+      .map((provider) => this.catalogState(provider));
+  }
+
+  /**
+   * Cached catalog states for an explicit provider list without filtering to
+   * Codex-only providers, so OpenCode's summary can read discovery and test
+   * observations for OpenCode-only providers too.
+   */
+  catalogStatesForProviders(
+    providers: readonly CodexModelProviderSettings[],
+  ): CodexModelProviderCatalogState[] {
+    return providers.map((provider) => this.catalogState(provider));
   }
 
   /**
@@ -532,11 +566,13 @@ export class CodexModelProviderCatalog {
         error: redactSecret(formatProviderConnectionError(errorMessage(error), provider.baseUrl), apiKey),
       };
     }
-    const autoVerifyPortable = !responsesError
+    const runsOnCodex = providerRunsOnHarness(provider, "codex");
+    const autoVerifyPortable = runsOnCodex
+      && !responsesError
       && discovery?.ok !== true
       && provider.compatibility !== "bonsai"
       && Boolean(this.options.verifyPortable);
-    if (provider.toolDiscovery === "portable" || autoVerifyPortable) {
+    if (runsOnCodex && (provider.toolDiscovery === "portable" || autoVerifyPortable)) {
       try {
         if (!this.options.verifyPortable) throw new Error("Portable discovery testing is unavailable on this instance.");
         const discoveredModel = models.find((model) => model.id === probeModel);
