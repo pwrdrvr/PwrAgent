@@ -25,6 +25,11 @@ import { isAnswerSubmitKey } from "./freeform-answer-keys";
 import { presentPendingRequestSubAgent } from "./pending-approval-model";
 import { PendingRequestSubAgentLine } from "./PendingRequestSubAgentLine";
 import {
+  questionnaireHotkey,
+  questionnaireHotkeyFocusAllowed,
+  questionnaireHotkeyIndex,
+} from "./questionnaire-hotkeys";
+import {
   addQuestionnaireImages,
   answerQuestionnaireOption,
   answerQuestionnaireOptionAndAdvance,
@@ -480,6 +485,26 @@ function QuestionnaireOptions({
   const [focusedKey, setFocusedKey] = useState<string>();
   const [inPreview, setInPreview] = useState(false);
   const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const latestRef = useRef({ options, disabled, onChoose });
+  latestRef.current = { options, disabled, onChoose };
+  // 1 to 9 pick that option, as a click on it does, when focus is in this
+  // card's transcript pane or nowhere in particular and not in a field.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const container = containerRef.current;
+      const current = latestRef.current;
+      if (!container || current.disabled) return;
+      const index = questionnaireHotkeyIndex(event, current.options.length);
+      if (index === undefined) return;
+      const card = container.closest(".transcript-questionnaire") ?? container;
+      if (!questionnaireHotkeyFocusAllowed(document.activeElement, card)) return;
+      event.preventDefault();
+      current.onChoose(current.options[index].key);
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, []);
   const consideredKey = inPreview ? focusedKey : hoveredKey ?? focusedKey;
   const hasPreviews = options.some((option) => option.preview);
   const preview = options.find((option) => option.key === consideredKey)?.preview;
@@ -503,6 +528,7 @@ function QuestionnaireOptions({
   };
   return (
     <div
+      ref={containerRef}
       className="transcript-questionnaire__options"
       onMouseLeave={hasPreviews ? () => {
         cancelHoverSwitch();
@@ -520,7 +546,8 @@ function QuestionnaireOptions({
           Remove the screenshots to choose an option.
         </p>
       ) : null}
-      {options.map((option) => {
+      {options.map((option, index) => {
+        const hotkey = questionnaireHotkey(index);
         const selected = answer?.kind === "multi"
           ? answer.optionKeys.includes(option.key)
           : answer?.kind === "option" && answer.optionKey === option.key;
@@ -534,6 +561,7 @@ function QuestionnaireOptions({
               }${previewed ? " is-previewed" : ""}`}
               type="button"
               aria-pressed={selected}
+              aria-keyshortcuts={hotkey}
               aria-describedby={blockedByScreenshots ? screenshotChoiceHintId
                 : previewed ? previewId : undefined}
               onMouseEnter={hasPreviews ? () => hoverOption(option.key) : undefined}
@@ -550,8 +578,12 @@ function QuestionnaireOptions({
               onClick={() => onChoose(option.key)}
             >
               <span className="transcript-questionnaire__option-label">
-                <span className="transcript-questionnaire__option-key">
-                  {option.key}
+                <span
+                  className={`transcript-questionnaire__option-key${
+                    hotkey ? " transcript-questionnaire__option-key--hotkey" : ""
+                  }`}
+                >
+                  {index + 1}
                 </span>
                 <span>{option.recommended ? withoutRecommendedMarker(option.label) : option.label}</span>
                 {option.recommended ? (

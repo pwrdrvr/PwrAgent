@@ -75,6 +75,7 @@ export { PricingIcon } from "./PricingIcon";
 export { ProjectsIcon } from "./ProjectsIcon";
 export { PullRequestIcon } from "./PullRequestIcon";
 export { PwrAgentIcon } from "./PwrAgentIcon";
+export { QuoteIcon } from "./QuoteIcon";
 export { RefreshIcon } from "./RefreshIcon";
 export { ServerIcon } from "./ServerIcon";
 export { SearchIcon } from "./SearchIcon";

@@ -4776,6 +4776,36 @@ export const ComposerTiptapInput = forwardRef<
       if (appended && options?.focusEnd) editor.commands.focus("end");
       return appended;
     },
+    appendQuote: (quote) => {
+      if (!editor?.isEditable || propsRef.current.readOnly || !quote.trim()) return false;
+      // Markdown drafts get a real quote block; a plain-text draft keeps the
+      // `> ` markers as text, a blank line before them as in Markdown.
+      const quoteContent: JSONContent[] = readMode === "markdown"
+        ? buildMarkdownTiptapContent(quote).content ?? []
+        : [{ type: "paragraph", content: splitTextContent(quote) }];
+      const wasEmpty = editor.isEmpty;
+      const lastBlock = editor.state.doc.lastChild;
+      const endsBlank = lastBlock?.type.name === "paragraph" && lastBlock.content.size === 0;
+      const content: JSONContent[] = [
+        ...(readMode === "text" && !wasEmpty && !endsBlank ? [{ type: "paragraph" }] : []),
+        ...quoteContent,
+        // The caret goes below the quote, so typing never extends it.
+        { type: "paragraph" },
+      ];
+      const appended = wasEmpty
+        ? editor.commands.setContent({ type: "doc", content })
+        : editor.commands.insertContentAt(editor.state.doc.content.size, content, {
+          updateSelection: false,
+        });
+      if (!appended) return false;
+      // Synchronously, so a click that quoted hands the keyboard straight
+      // to the line under the quote; the focus command waits a frame.
+      editor.view.dispatch(
+        editor.state.tr.setSelection(Selection.atEnd(editor.state.doc)).scrollIntoView(),
+      );
+      editor.view.focus();
+      return true;
+    },
     deleteSelection: () => {
       if (propsRef.current.readOnly) return;
       editor?.commands.deleteSelection();

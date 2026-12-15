@@ -103,6 +103,7 @@ import { agentCommandPreview } from "./BackgroundTerminalsView";
 import type { AgentCommandsStatus, ThreadViewportState } from "../../lib/useThreadSessionState";
 import { PendingApprovalCard } from "./PendingApprovalCard";
 import { PendingQuestionnaire } from "./PendingQuestionnaire";
+import { TranscriptQuotePopover } from "./TranscriptQuotePopover";
 import { PendingMcpInteraction } from "./PendingMcpInteraction";
 import { McpAppThread } from "./TranscriptMcpApp";
 import { TranscriptActivity } from "./TranscriptActivity";
@@ -294,6 +295,11 @@ type TranscriptListProps = {
     updater: (state: PendingQuestionnaireState) => PendingQuestionnaireState,
   ) => void;
   onSubmitPendingUserInput?: (state: PendingQuestionnaireState) => Promise<void>;
+  /**
+   * Adds a passage selected in an answer to the thread's draft, as `> `
+   * lines. Without it, selecting text offers no Quote button.
+   */
+  onQuoteSelection?: (quote: string) => void;
   onLoadOlder: () => Promise<void>;
   onLinkedMessageHandled?: () => void;
 };
@@ -2376,6 +2382,12 @@ export function TranscriptList(props: TranscriptListProps) {
         >
           <span className="transcript-list__scroll-bottom-icon" aria-hidden="true" />
         </button>
+      ) : null}
+      {props.onQuoteSelection ? (
+        <TranscriptQuotePopover
+          scrollContainerRef={scrollContainerRef}
+          onQuote={props.onQuoteSelection}
+        />
       ) : null}
     </div>
   );
