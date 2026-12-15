@@ -1,4 +1,10 @@
 {
+  "script-delivery": {"commits": 7, "note": "One manual trigger with a delivery marker and metadata receipt", "observedWalBytes": 127720, "rowsChanged": 8, "statements": 9},
+  "script-delete": {"commits": 1, "note": "Retire one active version", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
+  "script-no-op": {"commits": 6, "note": "One unchanged script trigger including scheduler and history", "observedWalBytes": 115360, "rowsChanged": 6, "statements": 7},
+  "script-automation": {"commits": 6, "note": "One manual script trigger including scheduler, history and cursor", "observedWalBytes": 119480, "rowsChanged": 7, "statements": 8},
+  "script-idle": {"commits": 0, "note": "List, read and dry-run without any durable write", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
+  "script-register": {"commits": 1, "note": "Publish one new script version", "observedWalBytes": 12392, "rowsChanged": 1, "statements": 2},
   "turn-routing-remove": {"commits": 1, "note": "One routing remove operation", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
   "turn-routing-dispatch": {"commits": 1, "note": "One routing dispatch operation", "observedWalBytes": 4120, "rowsChanged": 1, "statements": 2},
   "turn-routing-idle": {"commits": 0, "note": "One routing idle operation", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},

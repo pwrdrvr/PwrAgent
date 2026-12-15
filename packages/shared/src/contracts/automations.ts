@@ -1135,7 +1135,33 @@ export type AutomationListItemSummary = AutomationThreadAssignment & {
   updatedAt: number;
 };
 
-export type AutomationDetail = AutomationListItemSummary & {
+export type AutomationScriptBinding = {
+  /** Absent on legacy agent automations. Independent of thread access. */
+  executionMode?: "agent" | "script";
+  scriptSlug?: string;
+  scriptInput?: Record<string, unknown>;
+  /** Owner-pinned content and permissions. An edit needs an explicit rebind. */
+  scriptRevision?: string;
+};
+
+export function automationScriptBinding(
+  input: AutomationScriptBinding,
+  current?: AutomationScriptBinding,
+): AutomationScriptBinding {
+  const executionMode = input.executionMode ?? current?.executionMode;
+  if (executionMode === undefined) return {};
+  if (executionMode === "agent") return { executionMode, scriptSlug: undefined, scriptInput: undefined, scriptRevision: undefined };
+  const scriptSlug = input.scriptSlug ?? current?.scriptSlug;
+  if (executionMode !== "script" || !scriptSlug) throw new Error("Expected a script slug.");
+  return {
+    executionMode,
+    scriptSlug,
+    scriptInput: input.scriptInput ?? current?.scriptInput,
+    scriptRevision: input.scriptRevision ?? current?.scriptRevision,
+  };
+}
+
+export type AutomationDetail = AutomationListItemSummary & AutomationScriptBinding & {
   taskPrompt: string;
   gate?: AutomationGateConfig;
   executionProfile?: AutomationExecutionProfile;
@@ -1420,7 +1446,7 @@ export type ReplayAutomationInboundRequest = {
   triggerId?: string;
 };
 
-export type CreateAutomationRequest = AutomationAgentAssignment & {
+export type CreateAutomationRequest = AutomationAgentAssignment & AutomationScriptBinding & {
   name: string;
   taskPrompt: string;
   gate?: AutomationGateConfig;
@@ -1438,7 +1464,7 @@ export type CreateAutomationRequest = AutomationAgentAssignment & {
   nextRunAt?: number;
 };
 
-export type UpdateAutomationRequest = {
+export type UpdateAutomationRequest = AutomationScriptBinding & {
   automationId: string;
   backend?: AppServerBackendKind;
   threadId?: ThreadIdentifier;

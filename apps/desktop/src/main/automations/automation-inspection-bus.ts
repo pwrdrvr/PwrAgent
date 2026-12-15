@@ -1,3 +1,4 @@
+import { automationScriptBinding } from "@pwragent/shared/contracts/automations";
 import type {
   AutomationDetail,
   AutomationRunArtifact,
@@ -361,6 +362,7 @@ function toAutomationDetail(
     backend: record.backend,
     threadId: record.threadId,
     name: record.name,
+    ...automationScriptBinding(record),
     taskPrompt: record.taskPrompt,
     gate: record.gate,
     status: record.status,

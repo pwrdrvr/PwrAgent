@@ -1,3 +1,4 @@
+import type { ScriptHandler } from "../agent-tools/pwragent-script-agent-tools";
 import { PendingServerRequests } from "./pending-server-requests";
 import { unwrapAutomaticTokenMiserCommand } from "@pwragent/shared/command-action-labels";
 import { ArchiveDisplayDemand } from "./archive-display-demand";
@@ -1644,6 +1645,7 @@ export class DesktopBackendRegistry {
   private starMapHandler?: PwrAgentStarMapHandler;
   private threadTodoHandler?: PwrAgentThreadTodoHandler;
   private terminalOutputHandler?: TerminalOutputToolHandler;
+  scriptHandler?: ScriptHandler;
   private openAIDecisionsHandler?: PwrAgentOpenAIDecisionsHandler;
   private factoryHandler?: PwrAgentFactoryHandler;
   private researchHandler?: ResearchAgentHandler;
@@ -2896,6 +2898,7 @@ export class DesktopBackendRegistry {
       get threadTodoHandler() { return current().threadTodoHandler; },
       get fileOutlineTool() { return current().fileOutlineTool; },
       get terminalOutputHandler() { return current().terminalOutputHandler; },
+      get scriptHandler() { return current().scriptHandler; },
       get openAIDecisionsHandler() { return current().openAIDecisionsHandler; },
       get factoryHandler() { return current().factoryHandler; },
       get checkoutHandler() { return current().checkoutHandler; },
@@ -3552,6 +3555,24 @@ export class DesktopBackendRegistry {
         },
       },
     } : handler ?? undefined;
+  }
+
+  async generateScriptAcpAnswer(params: Omit<Parameters<typeof generateAcpStructuredObject>[0], "run" | "cwd">) {
+    return generateAcpStructuredObject({
+      ...params,
+      cwd: await this.resolveAcpHelperWorkspace(),
+      run: (prompt) => this.acpBackend.runEphemeralPrompt(params.backend, prompt),
+    });
+  }
+
+  async callScriptTool(
+    context: { backend: AppServerBackendKind; threadId: string; turnId: string },
+    name: string,
+    args: Record<string, unknown>,
+    signal: AbortSignal,
+  ): Promise<unknown> {
+    if (!this.agentToolMcpServer?.callFromScript) throw new Error("Script tools unavailable");
+    return this.agentToolMcpServer.callFromScript(context, name, args, signal);
   }
 
   // Installed by the owner once the profile state database is open.
@@ -11595,6 +11616,7 @@ export class DesktopBackendRegistry {
       appManagementHandler: this.appManagementHandler,
       currentTurnInputSource: this.currentTurnInputSource,
       automationInspectionHandler: this.automationInspectionHandler,
+      scriptHandler: this.scriptHandler,
       federationHandler: this.federationHandler,
       mcpGatewayTools: this.mcpGatewayTools,
       mcpConnectionHandler: async (request) =>
@@ -19505,6 +19527,10 @@ export class DesktopBackendRegistry {
     return this.threadMcpConnections.readThreadMcpConnections(request);
   }
 
+  scriptMcpServers(request: ReadThreadMcpConnectionsRequest) {
+    return this.threadMcpConnections.scriptMcpServers(request);
+  }
+
   describeThreadMcpConnections(
     request: DescribeThreadMcpConnectionsRequest,
   ): Promise<DescribeThreadMcpConnectionsResponse> {
@@ -21075,6 +21101,7 @@ export class DesktopBackendRegistry {
    */
   async generateStructuredObject(params: {
     helper: HelperModelId;
+    signal?: AbortSignal;
     model?: string;
     reasoningEffort?: string;
     system: string;
@@ -21103,6 +21130,7 @@ export class DesktopBackendRegistry {
     ) {
       return await this.codexClient.generateStructuredObject({
         helper: params.helper,
+        signal: params.signal,
         system: params.system,
         model: params.model,
         reasoningEffort: params.reasoningEffort,
@@ -21519,6 +21547,7 @@ export class DesktopBackendRegistry {
         appManagementAllowed: caller ? await this.canManagePwrAgent(caller, true) : false,
         appManagementHandler: this.appManagementHandler,
         automationInspectionHandler: this.automationInspectionHandler,
+        scriptHandler: this.scriptHandler,
         federationHandler: this.federationHandler,
         mcpGatewayTools: this.mcpGatewayTools,
         mcpConnectionHandler: async (request) =>
@@ -25686,6 +25715,7 @@ export class DesktopBackendRegistry {
         appManagementHandler: this.appManagementHandler,
         currentTurnInputSource: this.currentTurnInputSource,
         automationInspectionHandler: this.automationInspectionHandler,
+        scriptHandler: this.scriptHandler,
         federationHandler: this.federationHandler,
         mcpGatewayTools: this.mcpGatewayTools,
         mcpConnectionHandler: async (connectionRequest) =>
