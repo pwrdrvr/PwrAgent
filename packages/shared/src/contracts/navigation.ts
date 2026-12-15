@@ -1678,19 +1678,37 @@ export function applyLaunchpadDraftSettingsPatch(
 export function applyNavigationLaunchpadDefaultsPatch<
   T extends NavigationLaunchpadDefaults,
 >(defaults: T, patch: Partial<T>, provider: string): T {
-  if (patch.backend !== undefined || provider === navigationLaunchpadProviderKey(defaults)) {
-    return applyNavigationLaunchpadProviderSettingsPatch(defaults, patch);
+  const normalizedDefaults = normalizeNavigationLaunchpadProviders(defaults);
+  const originalKey = navigationLaunchpadProviderKey(normalizedDefaults);
+  if (patch.backend !== undefined || provider === originalKey) {
+    return applyNavigationLaunchpadProviderSettingsPatch(normalizedDefaults, patch);
   }
-  const picked = parseProviderPickerValue(provider);
-  const filed = applyNavigationLaunchpadProviderSettingsPatch(defaults, {
-    ...patch,
-    backend: picked.backend,
-    codexModelProviderId: picked.codexModelProviderId,
+  const providerSettings = seedNavigationLaunchpadProviderSettings(normalizedDefaults);
+  if (hasNavigationLaunchpadProviderSettingPatch(patch)) {
+    const providerPatch = extractNavigationLaunchpadProviderSettings(patch);
+    const currentProviderSettings = providerSettings[provider] ?? {};
+    const normalizedProviderPatch = applyNavigationLaunchpadModelReasoningMemory(
+      currentProviderSettings,
+      providerPatch,
+    );
+    providerSettings[provider] = mergeNavigationLaunchpadProviderSettings(
+      currentProviderSettings,
+      normalizedProviderPatch,
+    );
+    if (isEmptyNavigationLaunchpadProviderSettings(providerSettings[provider])) {
+      delete providerSettings[provider];
+    }
+  }
+  const nonProviderPatch: Partial<T> = { ...patch };
+  for (const key of NAVIGATION_LAUNCHPAD_PROVIDER_SETTING_KEYS) {
+    delete (nonProviderPatch as Record<string, unknown>)[key];
+  }
+  delete nonProviderPatch.providerSettings;
+  return projectNavigationLaunchpadProviderSettings({
+    ...normalizedDefaults,
+    ...nonProviderPatch,
+    providerSettings,
   });
-  return applyNavigationLaunchpadProviderSettingsPatch(filed, {
-    backend: defaults.backend,
-    codexModelProviderId: defaults.codexModelProviderId ?? codexProviderIdOfModel(defaults.model),
-  } as Partial<T>);
 }
 
 export function changedProviderModelDefaultBackends(

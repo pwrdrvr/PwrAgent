@@ -234,4 +234,40 @@ describe("launchpad model-provider isolation", () => {
       ),
     );
   });
+
+  it("preserves OpenCode OC <name> defaults when filing inactive provider patches and files non-model opencode-provider patches under that provider", () => {
+    fc.assert(
+      fc.property(
+        fc.constantFrom("refuseless", "mathos"),
+        effort,
+        access,
+        fc.constantFrom("claude", "codex", "opencode-provider:other"),
+        (activeId, targetEffort, targetAccess, inactiveProvider) => {
+          const activeDefaults: NavigationLaunchpadDefaults = {
+            backend: "acp:opencode",
+            model: `${activeId}/model-1`,
+            reasoningEffort: "low",
+            executionMode: "default",
+          };
+          const filedOther = applyNavigationLaunchpadDefaultsPatch(
+            activeDefaults,
+            { executionMode: targetAccess, reasoningEffort: targetEffort },
+            inactiveProvider,
+          );
+          expect(navigationLaunchpadProviderKey(filedOther)).toBe(`opencode-provider:${activeId}`);
+          expect(filedOther.model).toBe(`${activeId}/model-1`);
+          expect(filedOther.executionMode).toBe("default");
+          expect(filedOther.reasoningEffort).toBe("low");
+          expect(filedOther.providerSettings?.[inactiveProvider]).toMatchObject({
+            executionMode: targetAccess,
+            reasoningEffort: targetEffort,
+          });
+          // Filing a non-model patch for an inactive opencode-provider:* must never pollute bare acp:opencode.
+          if (inactiveProvider.startsWith("opencode-provider:")) {
+            expect(filedOther.providerSettings?.["acp:opencode"]).toBeUndefined();
+          }
+        },
+      ),
+    );
+  });
 });

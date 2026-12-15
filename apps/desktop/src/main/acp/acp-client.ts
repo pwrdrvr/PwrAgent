@@ -467,6 +467,10 @@ type AcpCompactPromptUsage = {
   pending?: AcpSessionUpdateEvent;
 };
 
+type OpenCodeSteerPromptOutcome =
+  | { ok: true; result: unknown }
+  | { ok: false; error: unknown };
+
 type AcpActiveTurn = {
   conversationHistoryConfirmed?: boolean;
   grokPromptId?: string;
@@ -493,7 +497,9 @@ type AcpActiveTurn = {
   promptGeneration: number;
   pendingSteerHandoff?: AcpPromptSteerHandoff;
   /** Concurrent `session/prompt` calls injected into an active OpenCode turn. */
-  pendingOpenCodeSteerPrompts?: Set<Promise<unknown>>;
+  pendingOpenCodeSteerPrompts?: Set<Promise<OpenCodeSteerPromptOutcome>>;
+  /** First asynchronous rejection from an injected OpenCode steer prompt. */
+  openCodeSteerFailure?: unknown;
   accumulatedPromptUsage?: Record<string, unknown>;
 };
 
@@ -2466,17 +2472,23 @@ export class AcpAgentClient {
       },
       ACP_TURN_PROMPT_REQUEST_TIMEOUT_MS,
     );
-    const tracked = steerPromise.then(
+    const tracked: Promise<OpenCodeSteerPromptOutcome> = steerPromise.then(
       (result) => {
         activeTurn.accumulatedPromptUsage = mergeAcpPromptResultUsage(
           activeTurn.accumulatedPromptUsage,
           readAcpPromptResultUsage(result, this.options.backendId),
         );
-        return { ok: true as const };
+        return { ok: true as const, result };
       },
-      (error: unknown) => ({ ok: false as const, error }),
+      (error: unknown) => {
+        if (activeTurn.openCodeSteerFailure === undefined) {
+          activeTurn.openCodeSteerFailure = error;
+        }
+        return { ok: false as const, error };
+      },
     );
-    const steerSet = activeTurn.pendingOpenCodeSteerPrompts ?? new Set<Promise<unknown>>();
+    const steerSet = activeTurn.pendingOpenCodeSteerPrompts
+      ?? new Set<Promise<OpenCodeSteerPromptOutcome>>();
     activeTurn.pendingOpenCodeSteerPrompts = steerSet;
     steerSet.add(tracked);
     void tracked.finally(() => {
@@ -2488,6 +2500,9 @@ export class AcpAgentClient {
       new Promise<"accepted">((resolve) => setImmediate(() => resolve("accepted"))),
     ]);
     if (immediate !== "accepted" && !immediate.ok) {
+      if (activeTurn.openCodeSteerFailure === immediate.error) {
+        activeTurn.openCodeSteerFailure = undefined;
+      }
       throw immediate.error;
     }
 
@@ -3393,8 +3408,10 @@ export class AcpAgentClient {
             );
           }
         }
+        const openCodeSteerResults: unknown[] = [];
         while (activeTurn.pendingOpenCodeSteerPrompts?.size) {
-          await Promise.allSettled([...activeTurn.pendingOpenCodeSteerPrompts]);
+          const batch = [...activeTurn.pendingOpenCodeSteerPrompts];
+          const settled = await Promise.all(batch);
           if (
             this.disposed
             || this.activeTurns.get(sessionId) !== activeTurn
@@ -3402,12 +3419,31 @@ export class AcpAgentClient {
           ) {
             return;
           }
+          for (const outcome of settled) {
+            if (!outcome.ok) {
+              if (activeTurn.openCodeSteerFailure === undefined) {
+                activeTurn.openCodeSteerFailure = outcome.error;
+              }
+            } else {
+              openCodeSteerResults.push(outcome.result);
+            }
+          }
         }
         const promptUsage = mergeAcpPromptResultUsage(
           activeTurn.accumulatedPromptUsage,
           readAcpPromptResultUsage(result, this.options.backendId),
         );
-        const responseError = this.promptResponseError(sessionId, result);
+        if (activeTurn.openCodeSteerFailure !== undefined) {
+          failedPromptUsage = promptUsage
+            ? readAcpPromptResultUsageEnvelope({ usage: promptUsage }, this.options.backendId)
+            : undefined;
+          throw activeTurn.openCodeSteerFailure;
+        }
+        const responseError = this.promptResponseError(sessionId, result)
+          ?? openCodeSteerResults.reduce<Error | undefined>(
+            (first, steerResult) => first ?? this.promptResponseError(sessionId, steerResult),
+            undefined,
+          );
         if (responseError) {
           failedPromptUsage = promptUsage
             ? readAcpPromptResultUsageEnvelope({ usage: promptUsage }, this.options.backendId)
@@ -3499,11 +3535,12 @@ export class AcpAgentClient {
           activeTurn.pendingSteerHandoff = undefined;
           handoff.reject(error);
         }
-        if (promptMayStillBeRunning(error)) {
-          // The agent never answered this prompt, so it may still be working
-          // and asking for approvals. Cancel it while the turn is still
-          // tracked: no new prompt can start until then, so the cancel
-          // cannot reach the next turn.
+        const hasPendingOpenCodeSteers = (activeTurn.pendingOpenCodeSteerPrompts?.size ?? 0) > 0;
+        if (promptMayStillBeRunning(error) || hasPendingOpenCodeSteers) {
+          // The agent never answered this prompt (or a concurrent OpenCode steer
+          // prompt is still in flight), so it may still be working and asking for
+          // approvals. Cancel it while the turn is still tracked: no new prompt
+          // can start until then, so the cancel cannot reach the next turn.
           await this.cancelSessionOperation(sessionId).catch(
             () => undefined,
           );
@@ -3512,6 +3549,22 @@ export class AcpAgentClient {
             || activeTurn.promptGeneration !== generation
           ) {
             return;
+          }
+        }
+        while (activeTurn.pendingOpenCodeSteerPrompts?.size) {
+          const batch = [...activeTurn.pendingOpenCodeSteerPrompts];
+          await Promise.race([
+            Promise.allSettled(batch),
+            new Promise<void>((resolve) => setTimeout(resolve, 1_500)),
+          ]);
+          if (
+            this.activeTurns.get(sessionId) !== activeTurn
+            || activeTurn.promptGeneration !== generation
+          ) {
+            return;
+          }
+          if (batch.some((pending) => activeTurn.pendingOpenCodeSteerPrompts?.has(pending))) {
+            break;
           }
         }
         const quotaHeldUntil = observeQuota?.({ error });

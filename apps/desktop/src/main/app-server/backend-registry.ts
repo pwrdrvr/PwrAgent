@@ -5884,15 +5884,18 @@ export class DesktopBackendRegistry {
     const defaults = this.resolveProviderModelDefaultsFn();
     const showBackendDefaults = backend !== "codex" || this.codexOpenAiProviderEnabled;
     const captureEnabled = process.platform !== "win32"
-      && ["codex", "claude", "acp:antigravity"].includes(backend)
+      && ["codex", "claude", "acp:antigravity", "acp:opencode"].includes(backend)
       && this.resolveTokenMiserBoundedCommands();
     const legacyAutomaticEnabled = process.platform !== "win32"
-      && (backend === "claude" || backend === "acp:antigravity")
+      && (backend === "claude" || backend === "acp:antigravity" || backend === "acp:opencode")
       && this.resolveTokenMiserEnabledFn();
     return {
       modelDefaults: showBackendDefaults ? defaults[backend] : undefined,
       modelProviderDefaults: Object.fromEntries(Object.entries(defaults)
-        .filter(([key]) => (showBackendDefaults && key === backend) || (backend === "codex" && key.startsWith("codex-provider:")))),
+        .filter(([key]) =>
+          (showBackendDefaults && key === backend)
+          || (backend === "codex" && key.startsWith("codex-provider:"))
+          || (backend === "acp:opencode" && key.startsWith("opencode-provider:")))),
       ...(backend === "codex" || captureEnabled || legacyAutomaticEnabled ? {
         tokenMiser: {
           enabled: captureEnabled || this.resolveTokenMiserEnabledFn(),
@@ -9896,7 +9899,7 @@ export class DesktopBackendRegistry {
   /** Cards whose stored row live state replaces: unpersisted gates and held sub-agent usage. */
   private liveSubAgentMonitorIds(backend: AppServerBackendKind, threadId: string): string[] {
     const liveTaskMonitorIds = this.subAgentMonitorService.liveTaskMonitorUsageIds?.(backend, threadId) ?? [];
-    if (backend !== "codex" && backend !== "claude" && backend !== "acp:antigravity") {
+    if (backend !== "codex" && backend !== "claude" && backend !== "acp:antigravity" && backend !== "acp:opencode") {
       return liveTaskMonitorIds;
     }
     const liveTokenMiserIds = this.threadUsageLedger.listLiveTokenMiserSubAgents(threadId, backend)
@@ -22489,7 +22492,7 @@ export class DesktopBackendRegistry {
               : {}),
           }, codexStatusSequence, codexStartDelivery);
           if (
-            (backend === "codex" || backend === "claude" || backend === "acp:antigravity")
+            (backend === "codex" || backend === "claude" || backend === "acp:antigravity" || backend === "acp:opencode")
             && (
               notification.method === "turn/completed"
               || notification.method === "turn/failed"
@@ -28644,7 +28647,7 @@ export class DesktopBackendRegistry {
       || notification.method === "turn/failed" || notification.method === "turn/cancelled";
     const automaticDrainThreadId = !event.federationTarget
       && (
-        (event.backend === "acp:antigravity"
+        ((event.backend === "acp:antigravity" || event.backend === "acp:opencode")
           && (
             notification.method === "thread/contextWindow/updated"
             || notification.method === "turn/started"
@@ -28663,6 +28666,7 @@ export class DesktopBackendRegistry {
     const automaticBackend = event.backend === "codex"
       || event.backend === "claude"
       || event.backend === "acp:antigravity"
+      || event.backend === "acp:opencode"
       ? event.backend
       : undefined;
     let automaticEndTurn: { threadId: string; turnId: string } | undefined;
@@ -28824,7 +28828,7 @@ export class DesktopBackendRegistry {
   ): Promise<void> {
     this.codexRuntimeSupervisor.trackLiveCodexToolItem(event);
     if (
-      (event.backend === "codex" || event.backend === "claude" || event.backend === "acp:antigravity")
+      (event.backend === "codex" || event.backend === "claude" || event.backend === "acp:antigravity" || event.backend === "acp:opencode")
       && event.notification.method === "turn/started"
     ) {
       const notification = event.notification as {

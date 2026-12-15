@@ -791,4 +791,168 @@ describe("opencode-provider-config", () => {
       db.close();
     }
   });
+
+  it("surfaces asynchronous OpenCode steer session/prompt failures via onPromptError instead of finishing completed", async () => {
+    const promptHandlers: Array<{ resolve: (value: unknown) => void; reject: (error: Error) => void }> = [];
+    const updates: Array<Record<string, unknown>> = [];
+    const promptErrors: Array<unknown> = [];
+    let notifyHandler: ((method: string, params: Record<string, unknown>) => void) | undefined;
+    const db = openInMemoryStateDb();
+    const store = new AcpSessionStore(db);
+    const client = new AcpAgentClient({
+      backendId: "acp:opencode",
+      supportsTurnSteering: true,
+      transport: {
+        request: (method) => {
+          if (method === "initialize") {
+            return Promise.resolve({
+              protocolVersion: 1,
+              agentCapabilities: { loadSession: true },
+              agentInfo: { name: "OpenCode", version: "1.19.6" },
+            });
+          }
+          if (method === "session/new") {
+            return Promise.resolve({ sessionId: "oc-ses-err" });
+          }
+          if (method === "session/prompt") {
+            return new Promise((resolve, reject) => {
+              promptHandlers.push({ resolve, reject });
+            });
+          }
+          return Promise.resolve({});
+        },
+        notify: async () => undefined,
+        onNotification: (handler) => {
+          notifyHandler = handler;
+          return () => {
+            notifyHandler = undefined;
+          };
+        },
+        onRequest: () => () => undefined,
+        onDisconnect: () => () => undefined,
+      },
+      store,
+      onSessionUpdate: (event) => {
+        updates.push(event as unknown as Record<string, unknown>);
+      },
+      onPromptError: (event) => {
+        promptErrors.push(event.error);
+      },
+    });
+
+    try {
+      await client.initialize();
+      const created = await client.startSession({ cwd: "/tmp/ws", executionMode: "default" });
+      const turn = await client.startPrompt({
+        sessionId: created.sessionId,
+        prompt: "First prompt",
+        promptContent: [{ type: "text", text: "First prompt" }],
+      });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      await client.steerSession({
+        sessionId: created.sessionId,
+        expectedTurnId: turn.turnId,
+        interjectionId: "steer-err-1",
+        text: "Steer that fails asynchronously",
+        prompt: "Steer that fails asynchronously",
+        content: [{ type: "text", text: "Steer that fails asynchronously" }],
+      });
+      notifyHandler?.("session/update", {
+        sessionId: "oc-ses-err",
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Working..." },
+        },
+      });
+      // Primary prompt resolves, but the concurrent steer prompt fails asynchronously.
+      promptHandlers[0]!.resolve({ stopReason: "end_turn" });
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      promptHandlers[1]!.reject(new Error("429 rate limited during steered turn"));
+      await new Promise((resolve) => setTimeout(resolve, 30));
+
+      expect(client.hasActiveTurns()).toBe(false);
+      expect(promptErrors).toHaveLength(1);
+      expect(String((promptErrors[0] as Error).message)).toContain("429 rate limited");
+      expect(
+        updates.some((u) => (u.update as { kind?: string } | undefined)?.kind === "turn_finished"),
+      ).toBe(false);
+    } finally {
+      await client.dispose();
+      db.close();
+    }
+  });
+
+  it("cancels and awaits pending OpenCode steer prompts when the primary session/prompt rejects first", async () => {
+    const promptHandlers: Array<{ resolve: (value: unknown) => void; reject: (error: Error) => void }> = [];
+    const cancelledSessions: string[] = [];
+    const promptErrors: Array<unknown> = [];
+    const db = openInMemoryStateDb();
+    const store = new AcpSessionStore(db);
+    const client = new AcpAgentClient({
+      backendId: "acp:opencode",
+      supportsTurnSteering: true,
+      transport: {
+        request: (method) => {
+          if (method === "initialize") {
+            return Promise.resolve({
+              protocolVersion: 1,
+              agentCapabilities: { loadSession: true },
+              agentInfo: { name: "OpenCode", version: "1.19.6" },
+            });
+          }
+          if (method === "session/new") {
+            return Promise.resolve({ sessionId: "oc-ses-cancel" });
+          }
+          if (method === "session/prompt") {
+            return new Promise((resolve, reject) => {
+              promptHandlers.push({ resolve, reject });
+            });
+          }
+          return Promise.resolve({});
+        },
+        notify: async (method, params) => {
+          if (method === "session/cancel") {
+            cancelledSessions.push(String(params?.sessionId ?? ""));
+            promptHandlers[1]?.resolve({ stopReason: "cancelled" });
+          }
+        },
+        onNotification: () => () => undefined,
+        onRequest: () => () => undefined,
+        onDisconnect: () => () => undefined,
+      },
+      store,
+      onPromptError: (event) => {
+        promptErrors.push(event.error);
+      },
+    });
+
+    try {
+      await client.initialize();
+      const created = await client.startSession({ cwd: "/tmp/ws", executionMode: "default" });
+      const turn = await client.startPrompt({
+        sessionId: created.sessionId,
+        prompt: "First prompt",
+        promptContent: [{ type: "text", text: "First prompt" }],
+      });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      await client.steerSession({
+        sessionId: created.sessionId,
+        expectedTurnId: turn.turnId,
+        interjectionId: "steer-cancel-1",
+        text: "Steer in flight",
+        prompt: "Steer in flight",
+        content: [{ type: "text", text: "Steer in flight" }],
+      });
+      promptHandlers[0]!.reject(new Error("primary turn failed"));
+      await new Promise((resolve) => setTimeout(resolve, 30));
+
+      expect(cancelledSessions).toEqual(["oc-ses-cancel"]);
+      expect(client.hasActiveTurns()).toBe(false);
+      expect(promptErrors).toHaveLength(1);
+      expect(String((promptErrors[0] as Error).message)).toContain("primary turn failed");
+    } finally {
+      await client.dispose();
+      db.close();
+    }
+  });
 });

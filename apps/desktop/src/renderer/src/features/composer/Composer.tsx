@@ -12434,8 +12434,13 @@ function useComposerController(props: ComposerProps) {
     const activeProviderKey = props.launchpad
       ? navigationLaunchpadProviderKey(props.launchpad)
       : backend?.kind;
-    const modelOptions = backend?.kind === "codex" && props.launchpad
-      ? buildProviderPickerEntries([backend]).find((entry) => entry.value === activeProviderKey)?.models ?? []
+    const modelOptions = (backend?.kind === "codex" || backend?.kind === "acp:opencode") && props.launchpad
+      ? (
+          buildProviderPickerEntries([backend]).find((entry) => entry.value === activeProviderKey)?.models
+          ?? (backend.kind === "acp:opencode" && activeProviderKey === "acp:opencode"
+            ? backend.launchpadOptions?.models ?? []
+            : [])
+        )
       : backend?.launchpadOptions?.models ?? [];
     const modelBackend = backend ? {
       ...backend, launchpadOptions: { ...backend.launchpadOptions, models: modelOptions },

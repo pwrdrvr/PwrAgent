@@ -1329,7 +1329,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
               tokenMiserDirectDelivery: context.backend === "codex"
                 && !(ports.resolveTokenMiserEnabledFn() && ports.tokenMiserReducerCapabilityState === "supported"),
               tokenMiserFocused: context.backend === "codex" ? ports.tokenMiserService?.focused : undefined,
-              boundedCommandCapture: ["acp:antigravity", "claude", "codex"].includes(context.backend) && ports.resolveTokenMiserBoundedCommands()
+              boundedCommandCapture: ["acp:antigravity", "acp:opencode", "claude", "codex"].includes(context.backend) && ports.resolveTokenMiserBoundedCommands()
                 ? ports.boundedCommandCapture : undefined,
               starMapHandler: ports.starMapHandler,
               threadTodoHandler: ports.threadTodoHandler,
