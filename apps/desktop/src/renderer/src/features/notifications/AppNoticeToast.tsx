@@ -64,6 +64,8 @@ export type AppNoticeToastNavigation = {
 };
 
 export type AppNoticeToastNotice = {
+  /** Thread-level fallback this detail explains, including the owning instance. */
+  backendErrorScope?: string;
   actions?: readonly {
     label: string;
     onClick: () => void;

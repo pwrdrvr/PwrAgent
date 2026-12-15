@@ -198,6 +198,7 @@ describe("resolveBackendErrorNotice", () => {
     );
     expect(repairing).toEqual({
       autoDismiss: false,
+      backendErrorScope: "system-error:codex:thread-1",
       detail: "Fix the flaky test",
       id: "codex-invalid-id-recovery:codex:thread-1:turn-9",
       message: invalidIdFailure,
@@ -279,6 +280,7 @@ describe("resolveBackendErrorNotice", () => {
     );
     expect(notice).toEqual({
       autoDismiss: false,
+      backendErrorScope: "system-error:codex:thread-1",
       id: "turn-failed:codex:thread-1:turn-9",
       title: "Turn failed",
       message: "stream disconnected before completion",
