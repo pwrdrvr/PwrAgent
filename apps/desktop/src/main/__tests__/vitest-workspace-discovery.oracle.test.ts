@@ -1,7 +1,7 @@
 // Oracle: every test file under a workspace package's `src/` is collected by
 // exactly one project of the root Vitest workspace. A suite no project
 // includes never runs under `pnpm test` or CI (PWF3 crypto in
-// packages/federation did exactly that); one two projects include runs twice.
+// packages/federation did exactly that); a suite two projects include runs twice.
 import { globSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";

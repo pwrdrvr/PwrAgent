@@ -540,7 +540,9 @@ it("follows a Playwright harness file that is named without a path to the specs 
 });
 
 it("splits a narrowed unit plan into lanes that cover every selected file once", () => {
-  const projects = ["desktop-main", "desktop-renderer", "desktop-renderer-node", "messaging", "owner-core", "shared"];
+  const projects = [
+    "desktop-main", "desktop-renderer", "desktop-renderer-node", "federation", "messaging", "owner-core", "shared",
+  ];
   const selected = Array.from({ length: 700 }, (_, index) => ({ project: projects[index % projects.length], file: `${index}.test.ts` }));
   // Linux runs everything. The two Windows jobs split it without overlap.
   expect(unitGroupFiles(selected, "linux")).toEqual(selected);
