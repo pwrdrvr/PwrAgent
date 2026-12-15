@@ -35,7 +35,7 @@ it("rejects alternate encodings, impossible lengths, bad UTF-8 and excessive nes
 it("checks all ceilings from a header alone", () => {
   for (const lane of [1, 2, 3, 4, 5]) {
     for (const preAuth of [false, true]) {
-      const size = preAuth ? 4096 : lane === 2 || lane === 5 ? 262144 : 65536;
+      const size = preAuth ? 4080 : lane === 2 || lane === 5 ? 262144 : 65536;
       const header = Buffer.from("50574633030100010000000000000000", "hex");
       header[5] = lane;
       header[11] = lane === 1 || lane === 3 ? 0 : 1;
@@ -164,4 +164,57 @@ it("rejects sparse baseline references and duplicate table entries", () => {
     baseline_token: Buffer.alloc(16), string_table: ["dup", "dup"],
   }));
   expect(result).toEqual(failure(WireErrorCode.ERR_INVALID_REQUEST));
+});
+
+const pageMetadata = (count: number) => ({
+  collection_rev: Buffer.alloc(32), range_rev: Buffer.alloc(32), resume_seq: 1n,
+  baseline_token: Buffer.alloc(16), next_cursor: Buffer.of(count),
+});
+
+it("caps complete pre-auth messages at 4096 bytes in both directions", () => {
+  for (const size of [4080, 4081, 4096]) {
+    const frame = { ...raw, payload: Buffer.alloc(size) };
+    const wire = Pwf3Codec.encode(frame);
+    if (!wire.ok) throw new Error("encode");
+    const options = { preAuth: true };
+    const expected = wire.value.length <= 4096;
+    expect(Pwf3Codec.encode(frame, options).ok).toBe(expected);
+    expect(Pwf3Codec.decode(wire.value, options).ok).toBe(expected);
+  }
+});
+
+it("keeps the same admitted prefix on either side of the CBOR size cap", () => {
+  for (const size of [262139, 262144, 262145]) {
+    const row = Buffer.alloc(size);
+    const result = Pwf3Codec.encodeCollectionPage([1, row], pageMetadata);
+    if (!result.ok) throw new Error("lost admitted prefix");
+    expect(decodeCollectionResponse(result.value.bytes)).toMatchObject({
+      ok: true, value: { items: [1], next_cursor: Buffer.of(1) },
+    });
+    expect(Pwf3Codec.encodeCollectionPage([row], pageMetadata))
+      .toEqual(failure(WireErrorCode.ERR_ITEM_TOO_LARGE));
+  }
+});
+
+it("accounts for both enclosing levels when round-tripping nested page rows", () => {
+  fc.assert(fc.property(fc.integer({ min: 60, max: 65 }), (depth) => {
+    let row: DetCbor = 0;
+    for (let i = 0; i < depth; i++) row = [row];
+    const result = Pwf3Codec.encodeCollectionPage([row], pageMetadata);
+    if (depth + 2 > 64) {
+      expect(result).toEqual(failure(WireErrorCode.ERR_INVALID_REQUEST));
+      return;
+    }
+    if (!result.ok) throw new Error("valid depth");
+    expect(decodeCollectionResponse(result.value.bytes)).toMatchObject({ ok: true, value: { items: [row] } });
+    expect(Pwf3Codec.encode({ ...raw, lane: 2, payload: result.value.bytes }).ok).toBe(true);
+  }), { examples: [[62], [63]], numRuns: 10 });
+});
+
+it("rejects invalid items even after admitting valid rows", () => {
+  for (const item of [0.5, "\ud800", new Map([[-1, 0]])]) {
+    for (const rows of [[item], [1, item]]) {
+      expect(Pwf3Codec.encodeCollectionPage(rows, pageMetadata)).toEqual(failure(WireErrorCode.ERR_INVALID_REQUEST));
+    }
+  }
 });

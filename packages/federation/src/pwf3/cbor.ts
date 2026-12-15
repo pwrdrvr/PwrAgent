@@ -19,8 +19,23 @@ export function revision(bytes: Uint8Array) {
   return createHash("sha256").update(bytes).digest();
 }
 
+export class CborSizeError extends RangeError {}
+
+function checkSize(size: number) {
+  if (size > maxBytes) throw new CborSizeError("CBOR byte limit exceeded");
+}
+
 // Integer-only profile. Large integers retain all 64 bits through bigint.
 export function encodeCbor(value: DetCbor): Buffer {
+  return encodeAtDepth(value, 0);
+}
+
+export function encodePageRow(value: DetCbor): Buffer {
+  // The response map and items array each consume one nesting level.
+  return encodeAtDepth(value, 2);
+}
+
+function encodeAtDepth(value: DetCbor, initialDepth: number): Buffer {
   const bytes: number[] = [];
   function head(major: number, n: bigint) {
     check(n >= 0n && n <= 0xffffffffffffffffn);
@@ -36,7 +51,8 @@ export function encodeCbor(value: DetCbor): Buffer {
   }
 
   function write(item: DetCbor, depth: number) {
-    check(depth <= maxDepth && bytes.length < maxBytes);
+    check(depth <= maxDepth);
+    checkSize(bytes.length + 1);
     if (item === null || typeof item === "boolean") {
       bytes.push(item === null ? 246 : item ? 245 : 244);
     } else if (typeof item === "number" || typeof item === "bigint") {
@@ -45,17 +61,18 @@ export function encodeCbor(value: DetCbor): Buffer {
       if (n < 0n) head(1, -1n - n);
       else head(0, n);
     } else if (typeof item === "string" || item instanceof Uint8Array) {
-      check(item.length <= maxBytes);
+      checkSize(item.length);
       const data = typeof item === "string" ? Buffer.from(item) : item;
       if (typeof item === "string") check(utf8.decode(data) === item);
       head(typeof item === "string" ? 3 : 2, BigInt(data.length));
-      check(bytes.length + data.length <= maxBytes);
+      checkSize(bytes.length + data.length);
       for (const byte of data) bytes.push(byte);
     } else if (Array.isArray(item)) {
       head(4, BigInt(item.length));
       for (const child of item) write(child, depth + 1);
     } else {
-      check(item instanceof Map && item.size <= maxBytes / 2);
+      check(item instanceof Map);
+      checkSize(bytes.length + 2 * item.size);
       head(5, BigInt(item.size));
       for (const key of [...item.keys()].sort((a, b) => a - b)) {
         check(Number.isSafeInteger(key) && key >= 0);
@@ -63,9 +80,9 @@ export function encodeCbor(value: DetCbor): Buffer {
         write(item.get(key), depth + 1);
       }
     }
-    check(bytes.length <= maxBytes);
+    checkSize(bytes.length);
   }
-  write(value, 0);
+  write(value, initialDepth);
   return Buffer.from(bytes);
 }
 

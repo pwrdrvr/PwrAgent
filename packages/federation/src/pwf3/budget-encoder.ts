@@ -2,7 +2,7 @@ import {
   PWF3_HEADER_BYTES, WireErrorCode,
   type CollectionResponse, type DetCbor, type Pwf3IpcResult,
 } from "@pwragent/shared/contracts/pwf3";
-import { check, decodeCbor, encodeCbor, failure } from "./cbor";
+import { CborSizeError, check, decodeCbor, encodeCbor, encodePageRow, failure } from "./cbor";
 
 const headroom = 4096;
 const available = 256 * 1024 - headroom;
@@ -24,13 +24,13 @@ export function encodeCollectionPage(
   const rows: Buffer[] = [];
   let running = 0;
   for (const item of items) {
-    let bytes: Buffer;
+    let bytes: Buffer | undefined;
     try {
-      bytes = encodeCbor(item);
-    } catch {
-      return failure(WireErrorCode.ERR_ITEM_TOO_LARGE);
+      bytes = encodePageRow(item);
+    } catch (error) {
+      if (!(error instanceof CborSizeError)) return failure(WireErrorCode.ERR_INVALID_REQUEST);
     }
-    if (running + bytes.length > available) {
+    if (!bytes || running + bytes.length > available) {
       if (!rows.length) return failure(WireErrorCode.ERR_ITEM_TOO_LARGE);
       break;
     }

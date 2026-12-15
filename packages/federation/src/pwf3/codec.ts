@@ -33,7 +33,7 @@ export interface Pwf3Frame extends Fields {
 }
 
 function limit(lane: Pwf3Lane, options: Options) {
-  return options.preAuth ? PWF3_PRE_AUTH_BYTES : lanes[lane][0];
+  return options.preAuth ? PWF3_PRE_AUTH_BYTES - PWF3_HEADER_BYTES : lanes[lane][0];
 }
 
 function uint(n: number, max: number) {
@@ -79,7 +79,7 @@ function decode(bytes: Uint8Array, options: Options = {}): Pwf3IpcResult<Pwf3Fra
     try {
       payload = zstdDecompressSync(payload.subarray(4), {
         maxOutputLength: Math.max(1, size),
-        params: { [constants.ZSTD_d_windowLogMax]: Math.log2(ceiling) },
+        params: { [constants.ZSTD_d_windowLogMax]: Math.ceil(Math.log2(ceiling)) },
       });
     } catch {
       return failure();
