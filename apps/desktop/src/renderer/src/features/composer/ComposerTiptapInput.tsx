@@ -37,7 +37,7 @@ import {
   type JSONContent,
 } from "@tiptap/react";
 import { parseThreadUrl, type ThreadLinkRef } from "@pwragent/shared/contracts/thread-link";
-import { readSkillOrigin } from "@pwragent/shared/skill-origin";
+import { findSharedSkillNames, isSharedSkillName, readSkillOrigin } from "@pwragent/shared/skill-origin";
 import {
   type AppServerSkillOrigin,
   type AppServerSkillSummary,
@@ -46,7 +46,7 @@ import {
   parseBacktickFenceLine,
   repairNestedLanguageFences,
 } from "../../lib/markdown-fences";
-import { buildSkillTooltip, findSkillTrigger, skillLabelMatcher } from "../../lib/skill-mentions";
+import { buildSkillTooltip, findSkillTrigger, indexMentionSkills, skillLabelMatcher } from "../../lib/skill-mentions";
 import {
   buildDirectoryReferenceTooltip,
   buildFileReferenceTooltip,
@@ -65,7 +65,7 @@ import {
 import { parsePullRequestUrl } from "../../lib/pull-request-links";
 import { resolveThreadIdText, useThreadLinks, type ResolvedThreadLink } from "../../lib/thread-links";
 import { composerThreadLabel, findComposerThreadReferences, resolveComposerThreadHref, useComposerThreadReference } from "./composer-thread-references";
-import { createComposerThreadToken } from "./composer-mention-tokens";
+import { createComposerSkillToken, createComposerThreadToken } from "./composer-mention-tokens";
 import { useComposerPullRequestHover } from "./useComposerPullRequestHover";
 import { tildifyPath } from "../../lib/tildify-path";
 import { getDesktopApi } from "../../lib/desktop-api";
@@ -137,6 +137,10 @@ type ComposerTiptapInputProps = {
     index: number;
   };
   skillTokens: ComposerSkillToken[];
+  skills?: readonly AppServerSkillSummary[];
+  skillPasteScope?: string;
+  hydratePastedLinks?: (text: string) => { draft: string; skillTokens: ComposerSkillToken[] };
+  onEnsureSkillsLoaded?: () => void | Promise<void>;
   hiddenSkillNames?: readonly string[];
   value: string;
 };
@@ -1623,12 +1627,11 @@ function getMarkdownDraftOffsetAtTextOffset(
 }
 
 function getTextOffsetAtMarkdownDraftOffset(
-  node: ProseMirrorNode,
+  parts: ReturnType<typeof getMarkdownTextSerialization>,
   draftOffset: number,
 ): number {
-  const parts = getMarkdownTextSerialization(node);
   if (!parts.usesDelimiters) {
-    return Math.max(0, Math.min(node.text?.length ?? 0, draftOffset));
+    return Math.max(0, Math.min(parts.serialized.length, draftOffset));
   }
 
   if (draftOffset <= parts.leading.length) {
@@ -2597,12 +2600,11 @@ export function getPositionAtDocumentDraftIndex(
 
     if (node.isText) {
       const textLength = node.text?.length ?? 0;
-      const totalLength = mode === "markdown"
-        ? getMarkdownTextSerialization(node).serialized.length
-        : textLength;
+      const parts = mode === "markdown" ? getMarkdownTextSerialization(node) : undefined;
+      const totalLength = parts?.serialized.length ?? textLength;
       if (draftIndex <= index + totalLength) {
-        const textIndex = mode === "markdown"
-          ? getTextOffsetAtMarkdownDraftOffset(node, draftIndex - index)
+        const textIndex = parts
+          ? getTextOffsetAtMarkdownDraftOffset(parts, draftIndex - index)
           : draftIndex - index;
         position = pos + Math.max(0, Math.min(textLength, textIndex));
         found = true;
@@ -3125,6 +3127,38 @@ function insertMentionTokenAtSelection(params: {
   );
 }
 
+type ReferenceReplacement = { from: number; to: number; token: ComposerSkillToken };
+
+function hydratedLinkRanges(value: string, draft: string, tokens: ComposerSkillToken[]): ReferenceReplacement[] | undefined {
+  const replacements: ReferenceReplacement[] = [];
+  let removedLength = 0;
+  let cursor = 0;
+  let nextValue = "";
+  for (const token of [...tokens].sort((a, b) => a.index - b.index)) {
+    const start = token.index + removedLength;
+    const match = /^\[((?:\\.|[^\]\\\r\n])*)\]\(([^)\r\n]+)\)/.exec(
+      value.slice(start),
+    );
+    if (!match || start < cursor) {
+      return undefined;
+    }
+    nextValue += value.slice(cursor, start);
+    cursor = start + match[0].length;
+    removedLength += match[0].length;
+    replacements.push({
+      from: start,
+      to: cursor,
+      token,
+    });
+  }
+  nextValue += value.slice(cursor);
+  if (nextValue !== draft) {
+    return undefined;
+  }
+
+  return replacements;
+}
+
 function applyExternalReferenceHydration(params: {
   current: TiptapReadState;
   editor: TiptapEditor;
@@ -3142,37 +3176,16 @@ function applyExternalReferenceHydration(params: {
   // replaces them with zero-width tokens. Apply just those replacements to the
   // live document; rebuilding from the token-bearing plain draft loses every
   // mark, code block, list, and blockquote around the pasted links.
-  const replacements: { from: number; to: number; token: ComposerSkillToken }[] = [];
-  let removedLength = 0;
-  let cursor = 0;
-  let nextValue = "";
-  for (const token of [...params.nextSkillTokens].sort((a, b) => a.index - b.index)) {
-    const start = token.index + removedLength;
-    const match = /^\[((?:\\.|[^\]\\\r\n])*)\]\(([^)\r\n]+)\)/.exec(
-      params.current.value.slice(start),
-    );
-    if (!match || start < cursor) {
-      return false;
-    }
-    nextValue += params.current.value.slice(cursor, start);
-    cursor = start + match[0].length;
-    removedLength += match[0].length;
-    replacements.push({
-      from: getPositionAtDraftIndex(params.editor, start, params.readMode),
-      to: getPositionAtDraftIndex(params.editor, cursor, params.readMode),
-      token,
-    });
-  }
-  nextValue += params.current.value.slice(cursor);
-  if (nextValue !== params.nextValue) {
-    return false;
-  }
+  const replacements = hydratedLinkRanges(params.current.value, params.nextValue, params.nextSkillTokens);
+  if (!replacements) return false;
 
   const transaction = params.editor.state.tr;
   for (const { from, to, token } of replacements.reverse()) {
-    transaction.replaceWith(from, to, params.editor.schema.nodes.mention.create(
-      getSkillMentionAttrs(token),
-    ));
+    transaction.replaceWith(
+      getPositionAtDraftIndex(params.editor, from, params.readMode),
+      getPositionAtDraftIndex(params.editor, to, params.readMode),
+      params.editor.schema.nodes.mention.create(getSkillMentionAttrs(token)),
+    );
   }
   const next = readTiptapMarkdownContent(params.editor, transaction.doc);
   if (getContentSignature(next) !== getContentSignature({
@@ -3328,7 +3341,9 @@ function acceptInlineCompletion(
   return true;
 }
 
-function pastedThreadReferenceRange(transactions: readonly Transaction[]): { from: number; to: number } | undefined {
+type PasteRange = { from: number; to: number };
+
+function pastedReferenceRange(transactions: readonly Transaction[]): PasteRange | undefined {
   let from = Infinity;
   let to = -Infinity;
   for (const transaction of transactions) {
@@ -3346,56 +3361,190 @@ function pastedThreadReferenceRange(transactions: readonly Transaction[]): { fro
   return from < to ? { from, to } : undefined;
 }
 
-function replacePastedThreadReferences(
+/** Return true when the paste needs a catalog lookup before it can be resolved. */
+function replacePastedSkills(
   transaction: Transaction,
-  range: { from: number; to: number },
-  links: NonNullable<ReturnType<typeof useThreadLinks>>,
+  range: PasteRange,
+  { skills, hiddenSkillNames }: Pick<ComposerTiptapInputProps, "skills" | "hiddenSkillNames">,
+): boolean {
+  let matcher: RegExp | undefined;
+  let needsCatalog = false;
+  const hidden = new Set(hiddenSkillNames);
+  const matches: ReferenceReplacement[] = [];
+  transaction.doc.nodesBetween(range.from, range.to, (block, position) => {
+    if (block.type.spec.code || needsCatalog) return false;
+    if (!block.isTextblock) return;
+
+    // Formatting can split a single word across nodes. Keep one character
+    // on either side of the paste to check boundaries inside existing prose.
+    const start = Math.max(0, range.from - position - 2);
+    const end = Math.min(block.content.size, range.to - position);
+    const base = position + 1 + start;
+    let text = "";
+    block.nodesBetween(start, end, (node, offset) => {
+      const from = Math.max(0, start - offset);
+      const to = Math.min(node.nodeSize, end - offset);
+      if (node.type.name === "hardBreak") text += "\n";
+      else if (node.isText && !node.marks.some((mark) => mark.type.spec.code)) text += node.text!.slice(from, to);
+      else text += "\uFFFC".repeat(to - from);
+      return false;
+    });
+    if (!/(?:^|\s)\$\S/.test(text)) return false;
+    if (!skills?.length) {
+      needsCatalog = true;
+      return false;
+    }
+
+    const { byName } = indexMentionSkills(skills);
+    // Prefer the whole name when a shorter one ends at punctuation, e.g. ce:preview.
+    matcher ??= skillLabelMatcher([...byName.keys()].sort((a, b) => b.length - a.length));
+    const shared = findSharedSkillNames(skills);
+    for (const match of text.matchAll(matcher)) {
+      const from = base + match.index + match[1]!.length;
+      const to = from + match[2]!.length;
+      if (from < range.from || to > range.to) continue;
+      const name = match[2]!.slice(1);
+      const skill = byName.get(name);
+      if (!skill?.path || hidden.has(name) || isSharedSkillName(shared, name)) continue;
+      matches.push({ from, to, token: createComposerSkillToken(skill, 0) });
+    }
+    return false;
+  });
+  if (matches.length) applyPastedReferences(transaction, matches);
+  return needsCatalog;
+}
+
+// ProseMirror copies the path to the root on every replacement. Rebuild the
+// affected branches once and replace just the span from first to last label.
+function applyPastedReferences(transaction: Transaction, matches: ReferenceReplacement[]): void {
+  const { doc, selection } = transaction;
+  let index = 0;
+  const rebuild = (parent: ProseMirrorNode, start: number): ProseMirrorNode => {
+    const children: ProseMirrorNode[] = [];
+    parent.forEach((node, offset) => {
+      const position = start + offset;
+      const end = position + node.nodeSize;
+      let match = matches[index];
+      if (!match || end <= match.from) {
+        children.push(node);
+        return;
+      }
+      if (!node.isText) {
+        children.push(rebuild(node, position + 1));
+        return;
+      }
+      // Only the first piece of a label split across marks emits the chip.
+      let cursor = position;
+      while (match && match.from < end) {
+        if (cursor < match.from) children.push(node.cut(cursor - position, match.from - position));
+        if (match.from >= position) {
+          const marks = node.marks.filter((mark) => !mark.type.spec.code);
+          children.push(doc.type.schema.nodes.mention.create(getSkillMentionAttrs(match.token), null, marks));
+        }
+        cursor = match.to;
+        if (cursor > end) break;
+        match = matches[++index];
+      }
+      if (cursor < end) children.push(node.cut(cursor - position));
+    });
+    return parent.type.create(parent.attrs, children, parent.marks);
+  };
+
+  const from = matches[0]!.from;
+  const to = matches[matches.length - 1]!.to;
+  const updated = rebuild(doc, 0);
+  const removed = doc.content.size - updated.content.size;
+  transaction.replace(from, to, updated.slice(from, to - removed));
+
+  // While a catalog was loading the operator may have moved the caret or
+  // selected text between labels. Map each endpoint through the labels only.
+  if (selection instanceof TextSelection && selection.from < to && selection.to > from) {
+    const map = (pos: number) => {
+      let delta = 0;
+      for (const match of matches) {
+        if (pos <= match.from) break;
+        if (pos < match.to) return match.from - delta + 1;
+        delta += match.to - match.from - 1;
+      }
+      return pos - delta;
+    };
+    transaction.setSelection(TextSelection.create(transaction.doc, map(selection.anchor), map(selection.head)));
+  }
+}
+
+function replacePastedLinks(
+  transaction: Transaction,
+  range: PasteRange,
+  links: ReturnType<typeof useThreadLinks>,
+  hydrate: ComposerTiptapInputProps["hydratePastedLinks"],
 ): void {
   const { doc } = transaction;
+  const matches: ReferenceReplacement[] = [];
   doc.nodesBetween(range.from, range.to, (block, position) => {
     if (block.type.spec.code) return false;
     if (!block.isTextblock) return;
 
     let text = "";
-    let parts: { node: ProseMirrorNode; start: number; end: number; position: number }[] = [];
+    let parts: {
+      serialization?: ReturnType<typeof getMarkdownTextSerialization>;
+      start: number;
+      end: number;
+      position: number;
+    }[] = [];
+    let partIndex = 0;
     const positionAt = (offset: number): number => {
-      const part = parts.find(({ end }) => offset <= end)!;
+      while (parts[partIndex]!.end < offset) partIndex += 1;
+      const part = parts[partIndex]!;
       const local = offset - part.start;
-      return part.position + (part.node.isText
-        ? getTextOffsetAtMarkdownDraftOffset(part.node, local)
+      return part.position + (part.serialization
+        ? getTextOffsetAtMarkdownDraftOffset(part.serialization, local)
         : local);
     };
     const replace = () => {
       // A link can span multiple inline nodes, for example when its label
       // contains a code span. Parse their Markdown together before replacing
       // anything. Existing chips split runs, so a paste cannot swallow one.
-      for (const reference of findComposerThreadReferences(text, links)) {
-        const from = positionAt(reference.start);
-        const to = positionAt(reference.end);
-        if (from < range.from || to > range.to) continue;
-        const token = createComposerThreadToken(reference.link, 0, reference.fallbackLabel, reference.ref);
-        const marks = doc.resolve(from).marksAcross(doc.resolve(to))?.filter((mark) => !mark.type.spec.code);
-        transaction.replaceWith(transaction.mapping.map(from), transaction.mapping.map(to),
-          doc.type.schema.nodes.mention.create(getSkillMentionAttrs(token), null, marks));
+      const references = findComposerThreadReferences(text, links).map((reference) => ({
+        from: reference.start,
+        to: reference.end,
+        token: createComposerThreadToken(reference.link, 0, reference.fallbackLabel, reference.ref),
+      }));
+      if (hydrate && text.includes("](")) {
+        const { draft, skillTokens } = hydrate(text);
+        const explicit = hydratedLinkRanges(text, draft, skillTokens);
+        for (const reference of explicit ?? []) {
+          if (reference.token.kind !== "thread") references.push(reference);
+        }
+        references.sort((a, b) => a.from - b.from);
       }
+      let previousEnd = 0;
+      for (const reference of references) {
+        if (reference.from < previousEnd) continue;
+        const from = positionAt(reference.from);
+        const to = positionAt(reference.to);
+        previousEnd = reference.to;
+        if (from < range.from || to > range.to) continue;
+        matches.push({ from, to, token: reference.token });
+      }
+      partIndex = 0;
       text = "";
       parts = [];
     };
     block.forEach((node, offset) => {
-      const markdown = node.isText
-        ? getMarkdownTextSerialization(node).serialized
-        : node.type.name === "hardBreak" ? "\n" : undefined;
+      const serialization = node.isText ? getMarkdownTextSerialization(node) : undefined;
+      const markdown = serialization?.serialized ?? (node.type.name === "hardBreak" ? "\n" : undefined);
       if (markdown === undefined) {
         replace();
         return;
       }
       const start = text.length;
       text += markdown;
-      parts.push({ node, start, end: text.length, position: position + 1 + offset });
+      parts.push({ serialization, start, end: text.length, position: position + 1 + offset });
     });
     replace();
     return false;
   });
+  if (matches.length) applyPastedReferences(transaction, matches);
 }
 
 function ComposerThreadChipTitle(props: { editor: TiptapEditor; path: string; link: ResolvedThreadLink; destination: ThreadLinkRef }) {
@@ -3447,6 +3596,12 @@ export const ComposerTiptapInput = forwardRef<
     });
   }, [threadLinks, threadPaths]);
   const editorRef = useRef<TiptapEditor | null>(null);
+  const pendingSkillPaste = useRef<{
+    doc: ProseMirrorNode;
+    range: PasteRange;
+    scope?: string;
+    requested: boolean;
+  } | undefined>(undefined);
   const [threadContextMenu, setThreadContextMenu] =
     useState<ComposerThreadContextMenuState>();
   const selectionIndexRef = useRef(props.value.length);
@@ -3477,16 +3632,32 @@ export const ComposerTiptapInput = forwardRef<
       IgnoreUnderlineShortcut,
       SkillMention,
       Extension.create({
-        name: "composerThreadReferencePaste",
+        name: "composerReferencePaste",
+        // Observe the final paste and the position maps from all inline
+        // Markdown rules before resolving labels or saving a pending draft.
+        priority: 1,
         addProseMirrorPlugins() {
           return [new Plugin({
             appendTransaction(transactions, _oldState, state) {
               const links = threadLinksRef.current;
-              if (!links || !transactions.some((transaction) => transaction.getMeta("paste"))) return null;
-              const range = pastedThreadReferenceRange(transactions);
+              if (!transactions.some((transaction) => transaction.getMeta("paste"))) return null;
+              const range = pastedReferenceRange(transactions);
               if (!range) return null;
               const transaction = state.tr;
-              replacePastedThreadReferences(transaction, range, links);
+              const current = propsRef.current;
+              // Explicit links take precedence. Map through them before saving
+              // a pending paste so the cold catalog sees the same chips.
+              if (links || current.hydratePastedLinks) {
+                replacePastedLinks(transaction, range, links, current.hydratePastedLinks);
+              }
+              if (current.skills) {
+                const mapped = { from: transaction.mapping.map(range.from), to: transaction.mapping.map(range.to) };
+                if (replacePastedSkills(transaction, mapped, current)) {
+                  pendingSkillPaste.current = {
+                    doc: transaction.doc, range: mapped, scope: current.skillPasteScope, requested: false,
+                  };
+                }
+              }
               return transaction.docChanged ? transaction : null;
             },
           })];
@@ -4081,6 +4252,27 @@ export const ComposerTiptapInput = forwardRef<
   const pullRequestTooltip = useComposerPullRequestHover(editor?.view.dom);
 
   editorRef.current = editor;
+
+  useEffect(() => {
+    const pending = pendingSkillPaste.current;
+    if (!editor || !pending) return;
+    // A late catalog must never rewrite a subsequent edit or another workspace.
+    if (editor.state.doc !== pending.doc || props.skillPasteScope !== pending.scope) {
+      pendingSkillPaste.current = undefined;
+      return;
+    }
+    if (!props.skills?.length) {
+      if (!pending.requested) {
+        pending.requested = true;
+        void props.onEnsureSkillsLoaded?.();
+      }
+      return;
+    }
+    pendingSkillPaste.current = undefined;
+    const transaction = editor.state.tr;
+    replacePastedSkills(transaction, pending.range, props);
+    if (transaction.docChanged) editor.view.dispatch(transaction.setMeta("addToHistory", false));
+  }, [editor, props]);
 
   // A new editor opens on a draft the operator is coming back to, and the
   // next keystroke continues it. ProseMirror starts a document's selection at

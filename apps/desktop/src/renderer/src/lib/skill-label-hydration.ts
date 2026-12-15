@@ -1,4 +1,5 @@
 import type { AppServerSkillSummary } from "@pwragent/shared/contracts/normalized-app-server";
+import { collectProtectedCodeRanges } from "./markdown-math";
 
 export function buildSkillLabelToken(
   skill: Pick<AppServerSkillSummary, "name">
@@ -22,12 +23,16 @@ type Markdown = string | Markdown[];
 type Match = { order: number; markdown: Markdown };
 type NameNode = { children: Map<string, NameNode>; match?: Match };
 
-function substituteLabels(text: string, root: NameNode): Markdown {
+function substituteLabels(text: string, root: NameNode, preserveCode = false): Markdown {
   const pieces: Markdown[] = [];
+  const code = preserveCode ? collectProtectedCodeRanges(text) : [];
+  let range = 0;
   let copied = 0;
   for (const opening of text.matchAll(/(?:^|\s)\$/g)) {
     const start = opening.index + opening[0].length - 1;
     if (start < copied) continue;
+    while (range < code.length && code[range]!.end <= start) range += 1;
+    if (range < code.length && code[range]!.start <= start) continue;
     let node: NameNode | undefined = root;
     let winner: Match | undefined;
     let end = start + 1;
@@ -65,7 +70,7 @@ function renderMarkdown(markdown: Markdown): string {
   return output.join("");
 }
 
-function hydrateBatch(text: string, batch: AppServerSkillSummary[]): string {
+function hydrateBatch(text: string, batch: AppServerSkillSummary[], preserveCode: boolean): string {
   const root: NameNode = { children: new Map() };
   // Each replacement sees precisely the suffix of the catalog after it.
   // An earlier duplicate then takes its place for matches in the draft.
@@ -85,19 +90,20 @@ function hydrateBatch(text: string, batch: AppServerSkillSummary[]): string {
     }
     node.match = { order: i, markdown };
   }
-  return renderMarkdown(substituteLabels(text, root));
+  return renderMarkdown(substituteLabels(text, root, preserveCode));
 }
 
 export function hydrateSkillLabelsWithMarkdown(
   text: string,
   skills: AppServerSkillSummary[],
+  options?: { preserveCode?: boolean },
 ): string {
   if (!text || !skills.length) return text;
   let output = text;
   let hasExposedLabel = false;
   const batch: AppServerSkillSummary[] = [];
   const flush = () => {
-    if (batch.length) output = hydrateBatch(output, batch);
+    if (batch.length) output = hydrateBatch(output, batch, Boolean(options?.preserveCode));
     batch.length = 0;
     hasExposedLabel = false;
   };
