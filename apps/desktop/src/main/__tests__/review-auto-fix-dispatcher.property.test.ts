@@ -83,7 +83,7 @@ describe("review auto-fix dispatcher", () => {
     const sends: string[] = [];
     arming.takeOnCompletion(THREAD, "stale", undefined, () => sends.push("stale"));
     start.accepted("current");
-    arming.takeOnCompletion(THREAD, "current", undefined, (text, fix) => sends.push(fix ? "fix" : text));
+    arming.takeOnCompletion(THREAD, "current", undefined, (text, fix) => sends.push(fix ? "fix" : text ?? "no continuation"));
     arming.turnEnded(THREAD, "current", true);
     arming.turnEnded(THREAD, "current", true);
     expect(sends).toEqual(["report findings"]);

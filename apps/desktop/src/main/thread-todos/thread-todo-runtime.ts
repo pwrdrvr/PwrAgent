@@ -569,10 +569,9 @@ export function installThreadTodoRuntime(params: {
       params.broadcast({ backend: event.backend, threadId: event.notification.params.threadId, at: Date.now() });
     }
     if (event.notification.method !== "thread/archived") return;
-    reviewAutoFixDispatcher.onThreadArchived({
-      backend: event.backend,
-      threadId: event.notification.params.threadId,
-    });
+    const archivedThread = { backend: event.backend, threadId: event.notification.params.threadId };
+    reviewAutoFix.onThreadArchived(archivedThread);
+    reviewAutoFixDispatcher.onThreadArchived(archivedThread);
     try {
       todos.dismissOpenForThread({
         backend: event.backend,
