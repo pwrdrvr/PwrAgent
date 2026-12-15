@@ -18039,7 +18039,7 @@ function useComposerController(props: ComposerProps) {
                     <div className="workspace-handoff-dialog__field">
                       <span aria-hidden="true">If another thread still uses this worktree, leave it on</span>
                       <BranchPicker
-                        ariaLabel="Leave old worktree on"
+                        ariaLabel="If another thread still uses this worktree, leave it on"
                         className="branch-picker--dialog"
                         disabled={handoffSubmitting}
                         options={leaveSourceBranchOptions}

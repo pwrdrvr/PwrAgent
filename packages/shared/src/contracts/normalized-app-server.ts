@@ -1922,8 +1922,9 @@ export type MoveThreadToMainCheckoutResponse = {
 
 /**
  * Reads Git's lock on one of a thread's worktrees, so the operator can be
- * asked before it is removed. A single file read. `lock` is present only for
- * someone else's lock: PwrAgent's own drive lock is cleared without asking.
+ * asked before it is removed: one file read, plus three Git reads for
+ * `recentBranches`. `lock` is present only for someone else's lock:
+ * PwrAgent's own drive lock is cleared without asking.
  */
 export type ReadThreadWorktreeLockRequest = {
   backend: AppServerBackendKind;

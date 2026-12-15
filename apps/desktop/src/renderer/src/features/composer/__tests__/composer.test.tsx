@@ -25118,11 +25118,11 @@ describe("Composer", () => {
     fireEvent.click(screen.getByRole("button", { name: "Handoff to New Worktree" }));
     const dialog = screen.getByRole("dialog", { name: "Handoff to New Worktree" });
     fireEvent.click(within(dialog).getByRole("radio", { name: /^Handoff Current Branch/ }));
-    const leaveOn = within(dialog).getByRole("button", { name: /^Leave old worktree on(?::|$)/ });
-    expect(leaveOn).toHaveAccessibleName("Leave old worktree on: Detached HEAD");
+    const leaveOn = within(dialog).getByRole("button", { name: /^If another thread still uses this worktree, leave it on(?::|$)/ });
+    expect(leaveOn).toHaveAccessibleName("If another thread still uses this worktree, leave it on: Detached HEAD");
     await waitFor(() => expect(readThreadWorktreeLock).toHaveBeenCalled());
     fireEvent.click(leaveOn);
-    const readOptions = () => within(screen.getByRole("listbox", { name: "Leave old worktree on options" }))
+    const readOptions = () => within(screen.getByRole("listbox", { name: "If another thread still uses this worktree, leave it on options" }))
       .getAllByRole("option").map((option) => option.getAttribute("aria-label"));
     // Detached HEAD, then where this worktree was before, then the rest; never the moving branch.
     await waitFor(() => expect(readOptions().slice(0, 2)).toEqual(["Detached HEAD", "fix/other-thread"]));

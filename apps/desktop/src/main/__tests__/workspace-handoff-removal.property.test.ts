@@ -245,3 +245,60 @@ describe("workspace handoff source removal", () => {
     },
   );
 });
+
+describe("moving a branch out of a worktree that stays on disk", () => {
+  async function keptSourceFixture(run: (fixture: {
+    handoffService: GitWorkspaceHandoffService; repositoryPath: string; sourcePath: string;
+  }) => Promise<void>) {
+    const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "pwragent-kept-handoff-")));
+    try {
+      const repositoryPath = path.join(root, "repo");
+      await mkdir(repositoryPath);
+      await git(repositoryPath, ["init", "-b", "main"]);
+      await writeFile(path.join(repositoryPath, "tracked.txt"), "committed\n");
+      await git(repositoryPath, ["add", "."]);
+      await git(repositoryPath, ["commit", "-m", "Initial commit"]);
+      const handoffService = new GitWorkspaceHandoffService({ resolveWorktreeStorage: () => "in-repo" });
+      const created = await handoffService.handoff({
+        backend: "codex", threadId: "moving", direction: "to-project", targetPath: repositoryPath, sourceWorkMode: "worktree",
+      });
+      const sourcePath = created.targetPath;
+      await git(sourcePath, ["switch", "-c", "previous-branch"]);
+      await git(sourcePath, ["switch", "-c", "source-branch"]);
+      await run({ handoffService, repositoryPath, sourcePath });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }
+
+  it("refuses to switch a dirty kept worktree onto another branch", async () => {
+    await keptSourceFixture(async ({ handoffService, repositoryPath, sourcePath }) => {
+      await writeFile(path.join(sourcePath, "tracked.txt"), "working tree\n");
+      await expect(handoffService.handoff({
+        backend: "codex", threadId: "moving", direction: "worktree-to-worktree", strategy: "move-branch",
+        repositoryPath, sourcePath, keepSourceWorktree: true, leaveSourceBranch: "previous-branch",
+      })).rejects.toThrow("cannot switch to previous-branch");
+      expect(await git(sourcePath, ["branch", "--show-current"])).toBe("source-branch");
+      expect(await readFile(path.join(sourcePath, "tracked.txt"), "utf8")).toBe("working tree\n");
+    });
+  });
+
+  it("gives the kept worktree its branch back when the new worktree cannot be added", async () => {
+    await keptSourceFixture(async ({ handoffService, repositoryPath, sourcePath }) => {
+      const runGit = gitExecutable.runGitCommand;
+      const addSpy = vi.spyOn(gitExecutable, "runGitCommand").mockImplementation((cwd, args, options) => {
+        if (args.includes("worktree") && args.includes("add")) return Promise.reject(new Error("worktree add failed"));
+        return runGit(cwd, args, options);
+      });
+      try {
+        await expect(handoffService.handoff({
+          backend: "codex", threadId: "moving", direction: "worktree-to-worktree", strategy: "move-branch",
+          repositoryPath, sourcePath, keepSourceWorktree: true, leaveSourceBranch: "previous-branch",
+        })).rejects.toThrow("worktree add failed");
+      } finally {
+        addSpy.mockRestore();
+      }
+      expect(await git(sourcePath, ["branch", "--show-current"])).toBe("source-branch");
+    });
+  });
+});

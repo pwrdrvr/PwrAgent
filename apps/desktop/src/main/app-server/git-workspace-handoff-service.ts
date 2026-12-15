@@ -1082,9 +1082,16 @@ export class GitWorkspaceHandoffService {
       worktrees: context.worktrees,
     });
     const leave = await this.resolveLeaveSourceBranch(context, leaveBranch);
-    if (source.keepReason && await getDirtyStatus(context.sourcePath, this.gitEnv)) {
+    const sourceDirty = source.keepReason || leave !== DETACHED_HEAD_LEAVE_LOCAL_BRANCH
+      ? await getDirtyStatus(context.sourcePath, this.gitEnv)
+      : "";
+    if (sourceDirty && source.keepReason) {
       // Those changes may be the other thread's: never carry them off.
       throw new Error(`${source.keepReason} Its uncommitted changes cannot move with the branch. Commit or stash them there first, or choose Start Fresh from a Branch.`);
+    }
+    if (sourceDirty) {
+      // The handoff copies the edits; switching would also carry them onto another branch.
+      throw new Error(`The previous worktree has uncommitted changes, so it cannot switch to ${leave}. Leave it on Detached HEAD, or commit or stash them there first.`);
     }
     const targetPath = await computeWorktreePath({
       backend: context.backend,
@@ -1108,6 +1115,9 @@ export class GitWorkspaceHandoffService {
       await this.addWorktree(context.repositoryPath, targetPath, [targetPath, context.branch]);
     } catch (error) {
       await releaseWorktreePathReservation(targetPath);
+      // Nothing moved: give the old worktree its branch back, since another
+      // thread may still work there. The add's error is the one to report.
+      await runGit(context.sourcePath, ["switch", context.branch], this.gitEnv).catch(() => undefined);
       throw error;
     }
     const appliedSourceStash = await applyWorktreeEdits(
