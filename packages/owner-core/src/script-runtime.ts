@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { ScriptData, ScriptPrompt } from "@pwragent/shared/scripts";
 import { scriptObject, type ScriptStorePort } from "./script-registry";
 
@@ -46,6 +47,9 @@ export class ScriptCursor {
   constructor(private readonly scope: string, private readonly store?: Pick<ScriptStorePort, "read">) {}
 
   call(name: string, { key, value }: ScriptData): unknown {
+    if (name === "digest" && value !== undefined) {
+      return createHash("sha256").update(JSON.stringify(value)).digest("hex");
+    }
     if (typeof key !== "string" || !key || key.length > 128 || key.includes("\0")) throw new Error("Invalid KV key");
     if (name === "get") {
       const raw = this.changes.has(key) ? this.changes.get(key) : this.store?.read(this.scope, key);

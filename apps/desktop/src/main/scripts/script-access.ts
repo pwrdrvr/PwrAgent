@@ -1,5 +1,5 @@
 import { checkAgentAccessRequest } from "../agent-tools/agent-access-ceiling";
-import { automationMcpToolAllowed, type AutomationMcpServer, buildAutomationMcpPolicy } from "../automations/automation-mcp-policy";
+import { automationMcpToolAllowed, type AutomationMcpServer, selectAutomationMcpServers } from "../automations/automation-mcp-policy";
 import type { AutomationExecutionProfile } from "@pwragent/shared/contracts/automations";
 import type { ScriptData } from "@pwragent/shared/scripts";
 import { isThreadExecutionMode } from "@pwragent/shared/thread-execution-mode";
@@ -18,11 +18,9 @@ export function scriptRequestAllowed(
     if (profile?.mcpAllowlist?.length) {
       if (typeof connectionId !== "string") return false;
       try {
-        const policy = buildAutomationMcpPolicy({
-          servers: servers ?? [{ name: connectionId, connectionId }],
-          mcpAllowlist: profile.mcpAllowlist,
-        });
-        if (!policy.connectionIds.includes(connectionId)) return false;
+        const target = server ?? { name: connectionId, connectionId };
+        const selected = selectAutomationMcpServers(servers ?? [target], profile.mcpAllowlist);
+        if (selected && !selected.has(target)) return false;
       } catch {
         return false;
       }

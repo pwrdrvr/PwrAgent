@@ -59,6 +59,7 @@ const { start, deliver, drain } = (() => {
   const ctx = freeze({
     input: parse(globalThis.payload), tools,
     kv: {
+      digest: value => call("kv", "digest", { value }),
       get: key => call("kv", "get", { key }),
       set: (key, value) => call("kv", "set", { key, value }),
       delete: key => call("kv", "delete", { key }),

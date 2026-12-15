@@ -52,3 +52,22 @@ it("accepts the same gateway aliases as an automation and rejects ambiguous name
   const ambiguous = [...servers, { name: "other", connectionId: "second", aliases: ["Gateway"] }];
   expect(scriptRequestAllowed("default", "call_mcp_tool", args, { mcpAllowlist: ["Gateway"] }, ambiguous)).toBe(false);
 });
+
+it("resolves a live gateway inventory once per call, even with many selected aliases", () => {
+  let reads = 0;
+  const servers = Array.from({ length: 24 }, (_, i) => ({
+    name: "server-" + i, connectionId: "id-" + i,
+    get aliases() {
+      reads++;
+      return ["display-" + i, "display-" + i];
+    },
+  }));
+  const profile = { mcpAllowlist: servers.map((_, i) => "display-" + i) };
+  const args = { connectionId: "id-23", toolName: "read" };
+  expect(scriptRequestAllowed("default", "call_mcp_tool", args, profile, servers)).toBe(true);
+  expect(reads).toBeLessThanOrEqual(2 * servers.length + 1);
+  // A later request sees a newly ambiguous display name, even if the
+  // previous call was allowed and the requested connection still exists.
+  servers.push({ name: "another", connectionId: "new", aliases: ["display-23"] });
+  expect(scriptRequestAllowed("default", "call_mcp_tool", args, profile, servers)).toBe(false);
+});

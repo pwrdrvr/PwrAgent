@@ -34,6 +34,7 @@ it.each([
   'return ctx.tools.call("other", {})',
   'return ctx.decisions.classify({})',
   'return ctx.kv.get("other")',
+  'return ctx.kv.digest("other")',
   'return ctx.agent.prompt({prompt:"hello"})',
   'return "x".repeat(70000)',
 ])("rejects %s", async (body) => {

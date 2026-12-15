@@ -9,9 +9,10 @@ export const builtinScripts = [
     const { observations, error } = await ctx.tools.get_forge_status({ url: ctx.input.url });
     if (error) throw Error(error.message);
     const prs = observations.map(item => item.pr);
-    const cursor = JSON.stringify(prs);
-    if (cursor === await ctx.kv.get("head")) return { status: "no_op" };
-    await ctx.kv.set("head", cursor);
+    const key = ctx.input.url ? "head:" + await ctx.kv.digest(ctx.input.url) : "head";
+    const cursor = await ctx.kv.digest(prs);
+    if (cursor === await ctx.kv.get(key)) return { status: "no_op" };
+    await ctx.kv.set(key, cursor);
     return { prs };
   }`),
   defineScript({
@@ -21,7 +22,9 @@ export const builtinScripts = [
   }, `export default async function(ctx) {
     const { attemptId, decisionId, failures } = ctx.input;
     if (!attemptId || !Array.isArray(failures)) throw Error("Expected attemptId and failures");
-    if (!failures.length || attemptId === await ctx.kv.get("attempt")) return { status: "no_op" };
+    if (!failures.length) return { status: "no_op" };
+    const key = "attempt:" + await ctx.kv.digest(decisionId);
+    if (attemptId === await ctx.kv.get(key)) return { status: "no_op" };
     const result = failures.length === 1
       ? await ctx.decisions.invoke(decisionId, failures[0])
       : await ctx.decisions.invokeBatch(decisionId, failures);
@@ -29,7 +32,7 @@ export const builtinScripts = [
       || result.pending !== 0 || result.succeeded !== failures.length)) {
       throw Error("Incomplete decision batch");
     }
-    await ctx.kv.set("attempt", attemptId);
+    await ctx.kv.set(key, attemptId);
     return result;
   }`),
   defineScript({

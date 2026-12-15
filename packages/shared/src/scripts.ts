@@ -55,6 +55,8 @@ export type ScriptContext = Readonly<{
   };
   agent: { prompt(spec: ScriptPrompt): Promise<string> };
   kv: {
+    /** SHA-256 hex digest of a JSON value, for bounded cursor keys and values. */
+    digest(value: unknown): Promise<string>;
     get(key: string): Promise<unknown>;
     set(key: string, value: unknown): Promise<void>;
     delete(key: string): Promise<void>;
