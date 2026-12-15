@@ -187,9 +187,26 @@ Agent working in a repository never has files written into that repository.
 
 ## PwrAgent capability orientation
 
-Ordinary threads receive a short orientation for the handoff and Job Monitor
-actions exposed by their PwrAgent catalog. Search loads their schemas on
-demand. The existing `read_tool_guide` tool serves the authored workflow guide.
+Ordinary threads receive short guidance for delegation, Job Monitors, source
+outlines and forge work according to their PwrAgent catalog. The forge hint
+names available entry points (`get_pull_request`, `create_pull_request` and
+`get_forge_status`) before an agent decides whether to run a shell command.
+Search loads schemas on demand. The existing `read_tool_guide` tool serves
+the detailed workflow, including where ordinary local Git commands fit.
+
+Keep prompt discovery separate from access. `CAPABILITY_PROMPT_TOOLS` tracks
+names for Codex and the narrow MCP lookup. `ORIENTED_PWRAGENT_TOOLS` also
+controls the scoped stdio bridge. Adding forge tools there would broaden its
+catalog. MCP instructions provide the forge hint when orientation is absent.
+The preference applies to supported operations and never overrides a denial.
+
+To evaluate adoption, compare fresh threads on the same model and settings
+before and after a change. Use disposable fixtures for PR reads, creation,
+edits, checks, review comments and stack inspection. Record the first tool
+chosen, successful completion, searches, shell fallbacks and prompt size.
+Count a search as discovery only. Check that a disabled tool stays hidden
+and that an ordinary local diff still works. Test direct and deferred routes
+separately. The catalog and ranking tests alone cannot measure agent choices.
 
 | Route | Delivery | Discovery and invocation |
 |---|---|---|

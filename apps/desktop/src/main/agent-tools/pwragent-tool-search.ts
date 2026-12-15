@@ -218,6 +218,27 @@ function hasAnyWord(terms: ReadonlySet<string>, text: string): boolean {
   return words(text).some((word) => terms.has(word));
 }
 
+// Short CLI-style searches otherwise tie with stack and Factory operations.
+// Keep qualified queries (e.g. "create PR stack") in the general ranker.
+const prActions = new Map([
+  ["view", "get_pull_request"],
+  ["list", "list_pull_requests"],
+  ["create", "create_pull_request"],
+  ["edit", "update_pull_request"],
+  ["diff", "get_pull_request_diff"],
+  ["checks", "get_forge_status"],
+  ["status", "get_forge_status"],
+  ["merge", "merge_pull_request"],
+  ["comment", "add_issue_comment"],
+]);
+
+function preferredPrTool(query: string): string | undefined {
+  const match = /^(?:(?:gh|glab)\s+)?(?:pr|mr|pull request|merge request)\s+(\w+)$/i.exec(query.trim());
+  if (match) return prActions.get(match[1].toLowerCase());
+  const action = /^(\w+)\s+(?:pr|mr|pull request|merge request)$/i.exec(query.trim());
+  return action ? prActions.get(action[1].toLowerCase()) : undefined;
+}
+
 function preferredWaitTool(query: string): string | undefined {
   const normalized = query.trim().toLowerCase().replace(/^please\s+/, "");
   if (/^job[ -]+monitor(?:\s+for\b|\s*[.!?]?$)/.test(normalized)
@@ -319,7 +340,7 @@ function rankPwrAgentTools<T extends { name: string; description: string }, Defi
 
   const terms = [...new Set(words(query))];
   const runtimeModelDiscovery = isRuntimeModelDiscoveryQuery(query);
-  const preferred = preferredWaitTool(query);
+  const preferred = preferredWaitTool(query) ?? preferredPrTool(query);
   const ranked = remaining.filter((tool) => !runtimeModelDiscovery || describesRuntimeModelDiscovery(tool)).map((tool) => {
     const toolName = tool.name;
     const name = new Set(words(toolName));

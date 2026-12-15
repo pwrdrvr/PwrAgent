@@ -46,6 +46,8 @@ import {
 } from "./pwragent-workflow-skills.js";
 import {
   buildPwrAgentCapabilityOrientation,
+  CAPABILITY_PROMPT_TOOLS,
+  forgeInstruction,
   CREATE_JOB_MONITOR,
   HANDOFF_TASK,
   FILE_OUTLINE,
@@ -74,7 +76,9 @@ const skillRequestSchemas = lazyModule(async () => {
 
 export function buildPwrAgentMcpInstructions(toolNames: readonly string[], oriented = false): string {
   const has = (name: string) => toolNames.includes(name);
+  const forge = !oriented && forgeInstruction(has);
   return PWRAGENT_AGENT_TOOL_NAMESPACE_DESCRIPTION
+    + (forge ? ` ${forge}` : "")
     + (has("watch_thread_pull_request")
       ? " Own PR CI/merge: follow prAutomation.guidance and use watch_thread_pull_request."
       : "")
@@ -303,7 +307,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
       readCapabilityOrientation: async () => {
         const current = this.contextsByToken.get(token);
         if (!current || current.managedReview) return undefined;
-        const catalog = await this.resolveMcpTools(current, ORIENTED_PWRAGENT_TOOLS);
+        const catalog = await this.resolveMcpTools(current, CAPABILITY_PROMPT_TOOLS);
         return this.capabilityOrientation(current, catalog, await this.resolveAcpDiscoveryTools(current, catalog));
       },
       readTool: async (name, scope = "listed") => {
@@ -936,7 +940,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     discoveryTools: readonly AgentMcpTool[],
   ): string | undefined {
     const search = canDeferAcpTools(discoveryTools);
-    if (context.managedReview || (context.stdioFallback && !search)) return undefined;
+    if (context.managedReview || context.taskMonitor || (context.stdioFallback && !search)) return undefined;
     return buildPwrAgentCapabilityOrientation(
       (name) => catalog.some((tool) => tool.name === name),
       context.backend === "claude" ? "claude" : context.backend === "codex" ? "codex" : search ? "acp" : "acpDirect",

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { resolveAgentToolCatalogs } from "../agent-tools/agent-tool-catalog-registry";
+import { buildPwrAgentCapabilityOrientation } from "../agent-tools/pwragent-capability-orientation";
 import { AgentToolRouter } from "../agent-tools/agent-tool-router";
 import { buildPwrAgentMcpInstructions } from "../agent-tools/agent-tool-mcp-server";
 import { PWRAGENT_IMAGE_REPLY_GUIDANCE } from "../agent-tools/agent-tool-router";
@@ -24,6 +25,40 @@ const catalog: DynamicToolSpec[] = [{
 }];
 
 describe("PwrAgent tool discovery", () => {
+  it.each(["codex", "codexDirect", "claude", "acp", "acpDirect"] as const)(
+    "names only available forge entry points before discovery on %s",
+    (route) => {
+      const names = ["get_pull_request", "create_pull_request", "get_forge_status"];
+      for (let mask = 0; mask < 8; mask++) {
+        const available = names.filter((_, index) => mask & (1 << index));
+        const hint = buildPwrAgentCapabilityOrientation((name) => available.includes(name), route);
+        const instructions = buildPwrAgentMcpInstructions(available);
+        for (const message of [hint ?? "", instructions]) {
+          expect(message.includes("gh/glab")).toBe(Boolean(mask));
+          for (const name of names) expect(message.includes(name)).toBe(available.includes(name));
+        }
+        expect(buildPwrAgentMcpInstructions(available, true)).not.toContain("gh/glab");
+        const baseline = buildPwrAgentCapabilityOrientation((name) => name === "file_outline", route)!;
+        const withForge = buildPwrAgentCapabilityOrientation((name) => name === "file_outline" || available.includes(name), route)!;
+        expect(withForge.length - baseline.length).toBeLessThanOrEqual(200);
+      }
+    },
+  );
+
+  it.each([
+    ["gh pr view", "get_pull_request"],
+    ["create PR", "create_pull_request"],
+    ["merge pull request", "merge_pull_request"],
+    ["gh pr create", "create_pull_request"],
+    ["gh pr edit", "update_pull_request"],
+    ["gh pr diff", "get_pull_request_diff"],
+    ["gh pr checks", "get_forge_status"],
+    ["gh pr merge", "merge_pull_request"],
+    ["glab mr view", "get_pull_request"],
+  ])("ranks the first-party equivalent of %s first", (query, name) => {
+    expect(searchPwrAgentTools(catalog, query)[0]?.name).toBe(name);
+  });
+
   it("finds original-file export from a request to save a Telegram PDF", () => {
     for (const query of ["save original telegram pdf to folder", "copy received attachment", "download original file"]) {
       expect(searchPwrAgentTools(catalog, query, 3).map((tool) => tool.name)).toContain("export_messaging_attachment");
