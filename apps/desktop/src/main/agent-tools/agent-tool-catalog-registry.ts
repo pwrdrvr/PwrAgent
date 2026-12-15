@@ -10,6 +10,7 @@ import type { TokenMiserFocusedSummaries } from "../token-miser/token-miser-focu
 import type { AgentToolCatalogId, AgentToolCatalogSummary } from "@pwragent/shared/contracts/agent-tools";
 import type { ForgeAgentToolPolicy } from "@pwragent/shared/contracts/forge-agent-tools";
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
+import { buildTurnRoutingTools, type RoutingTools } from "./pwragent-turn-routing-agent-tools";
 import type { DynamicToolSpec } from "@pwrdrvr/codex-app-server-protocol/v2";
 import {
   buildAutomationInspectionToolDefinitions,
@@ -76,7 +77,36 @@ export type ResolvedAgentToolCatalog = {
   router: AgentToolRouter;
 };
 
+type McpLookupCatalog = Pick<ResolvedAgentToolCatalog, "id" | "router">;
+let parentDeclarations: McpLookupCatalog[] | undefined;
+
+// Ordinary parent threads only. The wiring selects managed review and
+// monitor catalogs first. Keep outline dispatch in its owning RBAC catalog.
+export function resolveParentMcpLookup(
+  scope: "orientation" | "file_outline",
+  fileOutlineTool: import("./agent-tool-definition").AgentToolDefinition | undefined,
+): McpLookupCatalog[] {
+  const catalogs: McpLookupCatalog[] = [];
+  if (fileOutlineTool) {
+    catalogs.push({ id: "thread_inspection", router: new AgentToolRouter([fileOutlineTool]) });
+  }
+  if (scope === "orientation") {
+    // Share only handler-free declarations. Per-thread visibility is still
+    // checked by the server on each read, and outline availability is live.
+    parentDeclarations ??= [
+      { id: "app_management", router: new AgentToolRouter([buildPwrAgentToolGuideDefinition()]) },
+      { id: "thread_orchestration", router: new AgentToolRouter([
+        ...buildPwrAgentThreadOrchestrationToolDefinitions(undefined),
+        ...buildPwrAgentTaskMonitorToolDefinitions(undefined, "parent"),
+      ]) },
+    ];
+    catalogs.push(...parentDeclarations);
+  }
+  return catalogs;
+}
+
 export function resolveAgentToolCatalogs(params: {
+  routingTools?: RoutingTools;
   appManagementHandler?: PwrAgentAppManagementHandler;
   currentTurnInputSource?: CurrentTurnInputSourceHandler;
   appManagementAllowed?: boolean;
@@ -120,6 +150,7 @@ export function resolveAgentToolCatalogs(params: {
   const automationDynamicTools = automationRouter.buildDynamicToolSpecs();
   const appRouter = new AgentToolRouter([
     ...buildPwrAgentAppToolDefinitions(params.appManagementHandler, { advertise: params.appManagementAllowed === true }),
+    ...(params.routingTools ? buildTurnRoutingTools(params.routingTools) : []),
     buildPwrAgentToolGuideDefinition(),
     ...(params.currentTurnInputSource ? [buildCurrentTurnInputSourceTool(params.currentTurnInputSource)] : []),
   ]);

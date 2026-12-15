@@ -189,7 +189,7 @@ export function ProfilesSettings(props: {
       <SettingsSection
         eyebrow="Profiles"
         title="Profile list"
-        description={`Choose which profile opens when no environment profile is set, or open another profile in a new app instance. Drag a profile by its grip, or press ↑ or ↓ on the grip, to set the Profiles menu order; the first nine it shows get ${formatPrimaryAccel("1")} through ${formatPrimaryAccel("9")}. A Codex auth change applies the next time that profile launches.`}
+        description={`Choose which profile opens when no environment profile is set, or open another profile in a new app instance. Drag a profile by its grip, or press ↑ or ↓ on the grip, to set the Profiles menu order. Active, startup default, running, and recently used profiles stay at the top (the first nine get ${formatPrimaryAccel("1")} through ${formatPrimaryAccel("9")}), while older profiles move to Other Profiles. A Codex auth change applies the next time that profile launches.`}
         chip={
           profiles.activeProfile ? `active:${profiles.activeProfile}` : "profiles"
         }

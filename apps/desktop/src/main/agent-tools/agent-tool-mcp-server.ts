@@ -224,6 +224,7 @@ export type AgentToolMcpServerOptions = {
   verifyCodexThreadId?: boolean;
   resolveCatalogs: (
     context: AgentToolMcpClientContext,
+    scope?: "orientation" | "file_outline",
   ) => AgentToolMcpCatalog[] | Promise<AgentToolMcpCatalog[]>;
   resolveCallContext: (
     context: AgentToolMcpClientContext,
@@ -539,9 +540,15 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     const toolCalls: Promise<unknown>[] = [];
     const clientGone = new AbortController();
     const disconnectSignal = AbortSignal.any([clientGone.signal, params.request.signal]);
-    const catalog = await this.resolveMcpTools(params.clientContext);
+    // Each HTTP request gets a fresh SDK server. Only initialize and workflow
+    // resources consume its metadata. Tool handlers resolve live policy below.
+    const needsMetadata = initializing || messages.some(message => {
+      const method = (message as { method?: unknown } | null)?.method;
+      return method === "skills/list" || method === "skills/get" || method === "resources/list" || method === "resources/read";
+    });
+    const catalog = needsMetadata ? await this.resolveMcpTools(params.clientContext) : [];
     const toolNames = catalog.map((tool) => tool.name);
-    const discoveryTools = await this.resolveAcpDiscoveryTools(params.clientContext, catalog);
+    const discoveryTools = initializing ? await this.resolveAcpDiscoveryTools(params.clientContext, catalog) : [];
     const deferTools = canDeferAcpTools(discoveryTools);
     const oriented = Boolean(this.capabilityOrientation(params.clientContext, catalog, discoveryTools));
     const hasToolGuide = toolNames.includes("read_tool_guide");
@@ -610,9 +617,17 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
         ...catalog.filter(({ name }) => deferTools
           ? directAcpTool(params.clientContext, name)
           : !params.clientContext.stdioFallback || !ORIENTED_PWRAGENT_TOOLS.has(name))
-          .map((tool) => (
-            deferTools
-            && params.clientContext.backend === "acp:antigravity"
+          .map((tool) => {
+            const backend = params.clientContext.backend;
+            if (tool.name === FILE_OUTLINE && (backend === "claude" || backend === "acp:antigravity")) {
+              return {
+                ...tool,
+                description: "Locate symbols and line ranges before reading JS/TS, Python, Go or Rust.",
+                inputSchema: compactSearchSchema(tool.inputSchema, 0),
+                ...(backend === "claude" ? { _meta: { "anthropic/alwaysLoad": true } } : {}),
+              };
+            }
+            return deferTools && backend === "acp:antigravity"
               ? {
                   ...tool,
                   description: compactSearchDescription(
@@ -624,8 +639,8 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
                     ANTIGRAVITY_HOT_DIRECT_MCP_TOOLS.has(tool.name) ? 0 : 56,
                   ),
                 }
-              : tool
-          )),
+              : tool;
+          }),
         ...discoveryTools,
       ];
       if (params.clientContext.backend === "codex" && this.contextsByToken.has(params.token)) {
@@ -788,7 +803,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     } else if (clientContext.stdioFallback && ORIENTED_PWRAGENT_TOOLS.has(name)) {
       return unsupportedMcpTool();
     }
-    const catalogs = await this.options.resolveCatalogs(clientContext);
+    const catalogs = await this.options.resolveCatalogs(clientContext, name === FILE_OUTLINE ? FILE_OUTLINE : undefined);
     const catalog = catalogs.find((candidate) =>
       candidate.router.acceptsMcpToolCall({
         tool: name,
@@ -931,10 +946,10 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
   /** One tool in the full allowed catalog, without checking the others. */
   private async resolveMcpTool(context: AgentToolMcpClientContext, name: string): Promise<AgentMcpTool | undefined> {
     if (!allowsClientTool(context, name)) return undefined;
-    const catalogs = await this.options.resolveCatalogs(context);
+    const catalogs = await this.options.resolveCatalogs(context, name === FILE_OUTLINE ? FILE_OUTLINE : undefined);
+    const only = new Set([name]);
     const matches = catalogs
-      .flatMap((catalog) => catalog.router.buildMcpTools())
-      .filter((tool) => tool.name === name);
+      .flatMap((catalog) => catalog.router.buildMcpTools(only));
     if (matches.length !== 1) return undefined;
     if (!await this.isToolAdvertised(name, context)) return undefined;
     return matches[0];
@@ -942,9 +957,8 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
 
   private async resolveMcpTools(context: AgentToolMcpClientContext, only?: ReadonlySet<string>): Promise<AgentMcpTool[]> {
     const toolsByName = new Map<string, AgentMcpTool>();
-    for (const catalog of await this.options.resolveCatalogs(context)) {
-      for (const tool of catalog.router.buildMcpTools()) {
-        if (only && !only.has(tool.name)) continue;
+    for (const catalog of await this.options.resolveCatalogs(context, only ? "orientation" : undefined)) {
+      for (const tool of catalog.router.buildMcpTools(only)) {
         if (!allowsClientTool(context, tool.name)) continue;
         if (!await this.isToolAdvertised(tool.name, context)) continue;
         if (toolsByName.has(tool.name)) {

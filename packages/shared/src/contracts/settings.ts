@@ -3076,6 +3076,13 @@ export type DesktopPwrAgentProfileSummary = {
    * Profiles and the CLI; it only gives up its menu row and shortcut.
    */
   showInMenu: boolean;
+  /**
+   * Set to `true` when a shown, non-active, non-default profile outside the
+   * menu recency window currently holds a live runtime heartbeat so it stays
+   * in the top-level Profiles menu. Omitted when the profile is already
+   * primary or hidden and no liveness probe was needed.
+   */
+  running?: boolean;
 };
 
 export type ListDesktopPwrAgentProfilesResponse = {

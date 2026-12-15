@@ -7,6 +7,7 @@ import {
   hasScheduledActionProjectionSchema,
   SCHEDULED_ACTION_PROJECTION_SCHEMA,
 } from "./scheduled-thread-action-projection-schema";
+import { TURN_ROUTING_SCHEMA } from "./turn-routing-store";
 import { OWNER_JOB_SCHEMA } from "./owner-job-schema";
 import { ensureAppUpdateNoticeSchema } from "./app-update-notice-store";
 import { RESEARCH_SCHEMA, ensureResearchProjections } from "./research-store";
@@ -2431,6 +2432,7 @@ export class StateDb {
         }).immediate();
       }
       ensureThreadUsageIndexCleanupV90(db);
+      db.exec(TURN_ROUTING_SCHEMA);
       db.exec(OWNER_JOB_SCHEMA);
       // Converge a profile whose v79 or v80 came from another branch. On a
       // current profile every statement is IF NOT EXISTS and writes nothing.

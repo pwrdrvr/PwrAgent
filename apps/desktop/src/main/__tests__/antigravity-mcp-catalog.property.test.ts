@@ -3,6 +3,7 @@ import { expect, it } from "vitest";
 import { resolveAgentToolCatalogs } from "../agent-tools/agent-tool-catalog-registry";
 import { agentToolSuccess, type AgentToolDefinition } from "../agent-tools/agent-tool-definition";
 import { AgentToolMcpServer } from "../agent-tools/agent-tool-mcp-server";
+import { buildFileOutlineTool } from "../agent-tools/file-outline-tool";
 import { AgentToolRouter } from "../agent-tools/agent-tool-router";
 import { ANTIGRAVITY_HOT_DIRECT_MCP_TOOLS } from "../agent-tools/antigravity-mcp-catalog";
 import { McpGatewayToolService } from "../mcp-connections/mcp-gateway-tool-service";
@@ -10,7 +11,7 @@ import type { McpGatewayCatalog } from "../mcp-connections/mcp-gateway-catalog";
 
 const turn = { backend: "acp:antigravity", threadId: "thread", turnId: "turn" } as const;
 const directTools = ["agent_memory", "call_mcp_tool", "get_current_turn_input_source", "search_mcp_tools"];
-const antigravityDirectTools = [...directTools, ...ANTIGRAVITY_HOT_DIRECT_MCP_TOOLS];
+const antigravityDirectTools = [...directTools, ...ANTIGRAVITY_HOT_DIRECT_MCP_TOOLS].filter(name => name !== "file_outline");
 const discoveryTools = ["call_pwragent_tool", "tool_search"];
 
 function definition(name: string): AgentToolDefinition {
@@ -23,8 +24,31 @@ function definition(name: string): AgentToolDefinition {
   };
 }
 
+it.each([true, false])("Claude eagerly declares only enabled file_outline (enabled=%s)", async (enabled) => {
+  const catalogs = resolveAgentToolCatalogs({
+    fileOutlineTool: enabled ? buildFileOutlineTool({
+      enabled: () => true, workspace: async () => undefined, roots: async () => [], privateStorageRoots: [],
+    }) : undefined,
+  }, { taskMonitorRole: "all" });
+  const server = new AgentToolMcpServer({ resolveCatalogs: () => catalogs, resolveCallContext: () => turn });
+  try {
+    const claude = await server.registerClient({ ...turn, backend: "claude" });
+    const declared = (await post(claude, "tools/list")).result.tools;
+    const eager = declared.filter((tool: { _meta?: Record<string, unknown> }) => tool._meta?.["anthropic/alwaysLoad"]);
+    expect(eager.map(({ name }: { name: string }) => name)).toEqual(enabled ? ["file_outline"] : []);
+    const outline = declared.find(({ name }: { name: string }) => name === "file_outline");
+    expect(Boolean(outline)).toBe(enabled);
+    if (enabled) expect(JSON.stringify([outline.description, outline.inputSchema]).length).toBeLessThan(300);
+  } finally {
+    await server.close();
+  }
+});
+
 it("keeps the production Antigravity MCP bootstrap under 16 KiB of tool declarations", async () => {
   const catalogs = resolveAgentToolCatalogs({
+    fileOutlineTool: buildFileOutlineTool({
+      enabled: () => true, workspace: async () => undefined, roots: async () => [], privateStorageRoots: [],
+    }),
     appManagementAllowed: true,
     currentTurnInputSource: () => "unknown",
   }, { taskMonitorRole: "all" });
@@ -33,7 +57,8 @@ it("keeps the production Antigravity MCP bootstrap under 16 KiB of tool declarat
     const client = await server.registerClient(turn);
     const listing = (await post(client, "tools/list")).result;
     expect(Buffer.byteLength(JSON.stringify(listing.tools))).toBeLessThanOrEqual(16 * 1024);
-    expect(listing.tools.map(({ name }: { name: string }) => name).sort()).toEqual([...antigravityDirectTools, ...discoveryTools].sort());
+    expect(listing.tools.map(({ name }: { name: string }) => name).sort()).toEqual(["file_outline", ...antigravityDirectTools, ...discoveryTools].sort());
+    expect(await client.readCapabilityOrientation?.()).toContain("Call listed tools directly");
     const search = await post(client, "tools/call", {
       name: "tool_search",
       arguments: { query: "create_instance_thread handoff_instance_thread add_todo", limit: 1 },

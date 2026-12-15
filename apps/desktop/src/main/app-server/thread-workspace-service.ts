@@ -233,6 +233,7 @@ export interface ThreadWorkspaceServiceHost extends Pick<RegistryHostPorts,
   readonly threadInfoStore: ThreadInfoStore;
   readonly threadDependencyToolHandler?: RegistryHandlers["threadDependencyToolHandler"];
   readonly threadTodoHandler?: RegistryHandlers["threadTodoHandler"];
+  readonly turnRouting?: import("../turn-routing").TurnRoutingService;
   readonly threadStarts: ThreadTurnStartLifecycle;
   readonly threadTurnQueue: ThreadTurnQueue;
   readonly worktreeArchiveService: WorktreeArchiveService;
@@ -2789,7 +2790,8 @@ export class ThreadWorkspaceService {
     }
     const handoffRefusal = this.handoffProjectRefusal(request);
     if (handoffRefusal) return threadOrchestrationFailure(PROJECT_PAUSED_ERROR_CODE, handoffRefusal);
-    const backend = request.args.backend ?? sourceBackend;
+    let backend = request.args.backend ?? sourceBackend;
+    const routing = { callerKind: "handoff", stepKind: "subagent" };
     if (!isAppServerBackendKind(backend)) {
       return threadOrchestrationFailure(
         "invalid_arguments",
@@ -2856,6 +2858,15 @@ export class ThreadWorkspaceService {
         serviceTier: request.args.serviceTier ?? inherited.serviceTier,
         fastMode: request.args.fastMode ?? inherited.fastMode,
       });
+      if ((request.args.seedMode ?? "clean") === "clean") {
+        const target = await this.host().turnRouting?.handoff(routing, backend, handoffModelSettings);
+        if (target) {
+          backend = target.backend;
+          handoffModelSettings = await this.host().admitNewThreadModelSettings(backend, {
+            model: target.model, reasoningEffort: target.reasoningEffort, serviceTier: target.serviceTier,
+          });
+        }
+      }
     } catch (error) {
       return threadOrchestrationFailure("invalid_arguments", error instanceof Error ? error.message : String(error));
     }
@@ -3478,6 +3489,7 @@ export class ThreadWorkspaceService {
       });
       onCreated?.({ backend, threadId });
       const turn = await this.host().startTurn({
+        routing,
         backend,
         threadId,
         input: [
