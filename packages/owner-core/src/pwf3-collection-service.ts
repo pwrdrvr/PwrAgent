@@ -1,0 +1,119 @@
+import { createHash, createHmac, randomBytes } from "node:crypto";
+import {
+  Pwf3CollectionId, WireErrorCode, wireRetryable,
+  type CollectionRead, type CollectionResponse, type DetCbor, type Pwf3IpcResult,
+} from "@pwragent/shared/contracts/pwf3";
+import type { NavigationBaselineLruCache } from "./navigation-baseline-lru-cache";
+
+type Metadata = Omit<Extract<CollectionResponse, { kind: "Page" }>, "items" | "kind">;
+
+export interface CollectionCodec {
+  encode(value: DetCbor): Uint8Array;
+  page(items: Iterable<DetCbor>, finalize: (count: number) => Metadata, limit: number):
+    Pwf3IpcResult<{ bytes: Uint8Array; count: number }>;
+}
+
+// Immutable, already authorized owner projection. Compute revisions on update,
+// never by walking the entire projection at read time.
+export interface CollectionSnapshot {
+  revision: Uint8Array;
+  seq: bigint;
+  length: number;
+  anchor?(id: string): number | undefined;
+  row(index: number): { item: DetCbor; revision: Uint8Array };
+}
+
+export type CollectionSources = Record<Pwf3CollectionId, (scope: DetCbor) => CollectionSnapshot>;
+
+function failure(code: WireErrorCode) {
+  return { ok: false, error: { code, retryable: wireRetryable[code] } } as const;
+}
+
+export class Pwf3CollectionService {
+  private readonly secret = randomBytes(32);
+
+  constructor(private readonly codec: CollectionCodec, private readonly cache: NavigationBaselineLruCache) {}
+
+  read(peer: string, request: CollectionRead, sources: CollectionSources): Pwf3IpcResult<CollectionResponse> {
+    const { collection_id, scope_params, cursor, anchor_id, known_rev, known_baseline, page_limit = 50 } = request;
+    if (!Object.values(Pwf3CollectionId).includes(collection_id)
+      || !Number.isInteger(page_limit) || page_limit < 1 || page_limit > 200
+      || (cursor && anchor_id !== undefined) || (known_rev && known_rev.length !== 32)
+      || (known_baseline && (known_baseline.range_rev.length !== 32 || known_baseline.baseline_token.length !== 16))) {
+      return failure(WireErrorCode.ERR_INVALID_REQUEST);
+    }
+    const snapshot = sources[collection_id](scope_params);
+    const common = { collection_rev: snapshot.revision, resume_seq: snapshot.seq };
+    const scope = this.codec.encode([peer, collection_id, scope_params]);
+    const mintCursor = (offset: number) => {
+      const position = Buffer.alloc(4);
+      position.writeUInt32BE(offset);
+      const mac = createHmac("sha256", this.secret).update(scope).update(snapshot.revision).update(position).digest();
+      return Buffer.concat([position, mac.subarray(0, 28)]);
+    };
+    let start = 0;
+    if (cursor) {
+      if (cursor.length !== 32) return failure(WireErrorCode.ERR_CURSOR_EXPIRED);
+      start = Buffer.from(cursor).readUInt32BE();
+      if (start >= snapshot.length || !mintCursor(start).equals(cursor)) return failure(WireErrorCode.ERR_CURSOR_EXPIRED);
+    } else if (anchor_id !== undefined) {
+      const index = snapshot.anchor?.(anchor_id);
+      if (index === undefined || index < 0 || index >= snapshot.length) return failure(WireErrorCode.ERR_ANCHOR_NOT_FOUND);
+      start = index;
+    }
+    if (known_rev && Buffer.from(snapshot.revision).equals(known_rev)) {
+      return { ok: true, value: { kind: "Unchanged", ...common } };
+    }
+
+    const items: DetCbor[] = [];
+    const hashes: Uint8Array[] = [];
+    function* rows() {
+      for (let i = start; i < snapshot.length; i++) {
+        const { item, revision } = snapshot.row(i);
+        if (revision.length !== 32) throw new RangeError("Expected SHA-256 row revision");
+        hashes.push(revision);
+        items.push(item);
+        yield item;
+      }
+    }
+    const window = this.codec.encode([start, page_limit]);
+    const token = (range: Uint8Array) => createHmac("sha256", this.secret)
+      .update(scope).update(window).update(range).digest().subarray(0, 16);
+    let meta!: Metadata;
+    const encoded = this.codec.page(rows(), (count) => {
+      items.length = hashes.length = count;
+      const range_rev = createHash("sha256").update(this.codec.encode(hashes)).digest();
+      meta = {
+        ...common, range_rev, baseline_token: token(range_rev), total_hint: snapshot.length,
+        ...(start + count < snapshot.length ? { next_cursor: mintCursor(start + count) } : {}),
+      };
+      return meta;
+    }, page_limit);
+    if (!encoded.ok) return encoded;
+    const prior = known_baseline && token(known_baseline.range_rev).equals(known_baseline.baseline_token)
+      ? known_baseline : undefined;
+    if (prior && Buffer.from(meta.range_rev).equals(prior.range_rev)) {
+      return { ok: true, value: {
+        kind: "RangeUnchanged", ...common, range_rev: meta.range_rev, next_cursor: meta.next_cursor,
+      } };
+    }
+    const old = prior && this.cache.get(peer, Buffer.from(prior.baseline_token).toString("hex"));
+    this.cache.set(peer, Buffer.from(meta.baseline_token).toString("hex"), Buffer.concat(hashes));
+    // Even the worst-case operation wrappers fit when reserving 8 bytes per row.
+    if (old && encoded.value.bytes.length + items.length * 8 <= 256 * 1024) {
+      const slots = new Map<string, number[]>();
+      for (let i = old.length - 32; i >= 0; i -= 32) {
+        const key = Buffer.from(old.subarray(i, i + 32)).toString("hex");
+        const indices = slots.get(key) ?? [];
+        indices.push(i / 32);
+        slots.set(key, indices);
+      }
+      const ops = items.map((item, i) => {
+        const prior_idx = slots.get(Buffer.from(hashes[i]).toString("hex"))?.pop();
+        return prior_idx === undefined ? { kind: "Insert", item } as const : { kind: "Keep", prior_idx } as const;
+      });
+      if (ops.some((op) => op.kind === "Keep")) return { ok: true, value: { kind: "Delta", ...meta, ops } };
+    }
+    return { ok: true, value: { kind: "Page", ...meta, items } };
+  }
+}

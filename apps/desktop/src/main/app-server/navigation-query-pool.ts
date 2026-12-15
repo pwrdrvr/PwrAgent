@@ -1,3 +1,4 @@
+import { createCollectionService } from "./pwf3-collection-service";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { NavigationDiagnosticCause } from "../../shared/navigation-diagnostic-cause";
 import { listingDiagnostics, listingRequestFields } from "../diagnostics/listing-diagnostics";
@@ -111,6 +112,7 @@ function navigationReadCancelled(): NavigationQueryError {
 
 /** Process-owned query admission and cancellation shared by native windows. */
 export class NavigationQueryPool {
+  readonly collections = createCollectionService();
   private readonly queries = new Map<string, Query>();
   private readonly wakeups = new Set<() => void>();
   private readonly admissions = new Map<string, Set<{ key: string; controller: AbortController }>>();
