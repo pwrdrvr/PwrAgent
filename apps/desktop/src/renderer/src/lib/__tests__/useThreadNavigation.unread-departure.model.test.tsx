@@ -137,7 +137,10 @@ async function runModel(commands: Command[]): Promise<void> {
 
     for (const command of commands) {
       if (command.kind === "select") {
-        const thread = hook.result.current.threads.find((row) => row.id === threadId(command.index))!;
+        const thread = hook.result.current.threads.find((row) => row.id === threadId(command.index));
+        // A lens lists only its members (Attention omits read threads); the
+        // operator cannot open a row that is not shown.
+        if (!thread) continue;
         if (selected !== command.index) {
           depart();
         }
@@ -207,6 +210,16 @@ it("keeps an opened unread thread unread through a lens switch until it is left"
     { kind: "lens", mode: "inbox" },
     { kind: "activity", index: 0 },
     { kind: "select", index: 1 },
+  ]);
+});
+
+// CI counterexample: Attention does not list a read thread, so it cannot be
+// opened there; activity on the auto-selected thread must not read it.
+it("cannot open a thread its lens does not list", async () => {
+  await runModel([
+    { kind: "lens", mode: "attention" },
+    { kind: "select", index: 1 },
+    { kind: "activity", index: 0 },
   ]);
 });
 

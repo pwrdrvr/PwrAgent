@@ -926,9 +926,11 @@ describe("useThreadNavigation", () => {
       });
     });
     expect(markThreadSeen).toHaveBeenCalledTimes(1);
+    // Read, it may also leave the lens's page once that refreshes; either
+    // way it is no longer an unread member.
     await waitFor(() => {
       expect(
-        result.current.threads.find((thread) => thread.id === "thread-1")?.inbox.inInbox,
+        result.current.threads.some((thread) => thread.id === "thread-1" && thread.inbox.inInbox),
       ).toBe(false);
     });
   });

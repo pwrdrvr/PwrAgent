@@ -338,12 +338,17 @@ test("completes an accepted turn after settings persistence rejects", async () =
   try {
     await app.window.getByRole("button", { name: /Turn lifecycle replay/i }).first().click();
     await expect(app.window.getByText("lifecycle baseline ready", { exact: true })).toBeVisible();
-    // This isolated profile's trigger rejects exactly the post-acceptance
+    // This isolated profile's triggers reject exactly the post-acceptance
     // fast-mode write. No production fault flag or process hook is needed.
-    db.exec(`CREATE TRIGGER reject_accepted_settings BEFORE UPDATE OF payload ON threads
-      WHEN json_extract(NEW.payload, '$.threadId') = 'thread-turn-lifecycle'
-        AND json_extract(NEW.payload, '$.fastMode') = 1
-      BEGIN SELECT RAISE(ABORT, 'Fixture accepted settings rejected'); END`);
+    // The thread's overlay row may not exist yet (opening a thread writes
+    // nothing), and the store upserts, so the first fast-mode write can be an
+    // INSERT or an UPDATE: reject both.
+    for (const [name, event] of [["update", "UPDATE OF payload"], ["insert", "INSERT"]]) {
+      db.exec(`CREATE TRIGGER reject_accepted_settings_${name} BEFORE ${event} ON threads
+        WHEN json_extract(NEW.payload, '$.threadId') = 'thread-turn-lifecycle'
+          AND json_extract(NEW.payload, '$.fastMode') = 1
+        BEGIN SELECT RAISE(ABORT, 'Fixture accepted settings rejected'); END`);
+    }
     const accepted = await app.window.evaluate(async () => {
       const api = (window as unknown as { pwragent: DesktopApi }).pwragent;
       return await api.startTurn!({ backend: "codex", threadId: "thread-turn-lifecycle",
