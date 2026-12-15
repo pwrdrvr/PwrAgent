@@ -303,30 +303,29 @@ export function AntigravitySetup(props: {
           </div>
         }
       />
-      {entry.installed ? (
-        <SettingsField
-          layout="stacked"
-          label="Plan"
-          fieldId={ANTIGRAVITY_PLAN_FIELD_ID}
-          sub="The plan Antigravity bills this computer's sign-in to: a Google AI plan, a Workspace team plan, Gemini Enterprise, or a Google Cloud project."
-          error={planError}
-          control={
-            <AntigravityPlanControl
-              plan={shownPlan}
-              checking={planChecking}
-              busy={installing || Boolean(step)}
-              signedIn={verified || accessConfirmed || planNeeded || shownPlan !== undefined}
-              command={(signOutFirst) => antigravityPlanCommand(
-                entry.activeCommand,
-                desktopApi?.platform === "win32",
-                signOutFirst,
-              )}
-              desktopApi={desktopApi}
-              onCheck={() => void checkPlan(true)}
-            />
-          }
-        />
-      ) : null}
+      <SettingsField
+        layout="stacked"
+        label="Plan"
+        fieldId={ANTIGRAVITY_PLAN_FIELD_ID}
+        sub="The plan Antigravity bills this computer's sign-in to: a Google AI plan, a Workspace team plan, Gemini Enterprise, or a Google Cloud project."
+        error={planError}
+        control={
+          <AntigravityPlanControl
+            installed={entry.installed}
+            plan={shownPlan}
+            checking={planChecking}
+            busy={installing || Boolean(step)}
+            signedIn={verified || accessConfirmed || planNeeded || shownPlan !== undefined}
+            command={(signOutFirst) => antigravityPlanCommand(
+              entry.activeCommand,
+              desktopApi?.platform === "win32",
+              signOutFirst,
+            )}
+            desktopApi={desktopApi}
+            onCheck={() => void checkPlan(true)}
+          />
+        }
+      />
       <SettingsField
         layout="stacked"
         label="Terms & privacy"
@@ -350,6 +349,7 @@ export function AntigravitySetup(props: {
  * exact command for the Antigravity it runs and reads the result back.
  */
 export function AntigravityPlanControl(props: {
+  installed: boolean;
   plan: AntigravityPlanStatus | undefined;
   checking: boolean;
   busy: boolean;
@@ -360,6 +360,9 @@ export function AntigravityPlanControl(props: {
 }) {
   const { plan } = props;
   const needsAction = antigravityPlanNeedsAction(plan);
+  if (!props.installed) {
+    return <p className="settings-empty" role="status">Install Antigravity to see your plan.</p>;
+  }
   if (!props.signedIn) {
     return <p className="settings-empty" role="status">Sign in with Google to see your plan.</p>;
   }

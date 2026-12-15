@@ -215,6 +215,14 @@ describe("Antigravity Plan row", () => {
     expect(screen.getByText("Choose a plan").closest("details")).toHaveAttribute("open");
   });
 
+  it("keeps the Plan row on the page before Antigravity is installed", async () => {
+    // Settings search sends "Gemini Enterprise" here whatever the install state.
+    const desktopApi = planApi([]);
+    render(<AntigravitySetup desktopApi={desktopApi} entry={entry({ installed: false })} onChanged={vi.fn()}>{null}</AntigravitySetup>);
+    expect(await screen.findByText("Install Antigravity to see your plan.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Check plan" })).not.toBeInTheDocument();
+  });
+
   it("asks for sign-in before it talks about a plan", async () => {
     const desktopApi = planApi([]);
     render(<AntigravitySetup desktopApi={desktopApi} entry={entry()} onChanged={vi.fn()}>{null}</AntigravitySetup>);
