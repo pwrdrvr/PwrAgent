@@ -97,6 +97,49 @@ async function replayAuth(order: readonly OverlappingTurn[], continuation: Conti
   }
 }
 
+it("refuses reuse of a retained process after rotation under the same vault ID", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-claude-rotate-"));
+  const completed = Promise.withResolvers<void>();
+  let revision = "first";
+  let prompts = 0;
+  const backend = new ClaudeBackend({
+    store: new ClaudeSessionStore(root),
+    resolveRoutedKey: async () => "fixture-" + revision,
+    routedKeyRevision: () => revision,
+    query: ({ prompt }) => {
+      async function* stream() {
+        for await (const _ of prompt as AsyncIterable<SDKUserMessage>) {
+          prompts++;
+          yield { type: "system", subtype: "task_started", task_id: "task-1", description: "Fixture task",
+            task_type: "local_bash", is_backgrounded: true } as SDKMessage;
+          yield { type: "result", subtype: "success", is_error: false, result: "OK" } as SDKMessage;
+        }
+      }
+      return Object.assign(stream(), { close: vi.fn() }) as unknown as Query;
+    },
+    inspectInstallation: async () => ({ executable: "/fixture/claude", authStatus: "signed-in" }),
+    resolveEnv: async () => ({}),
+    discoverModels: async () => [],
+    emit: async ({ notification }) => {
+      if (notification.method === "turn/completed") completed.resolve();
+    },
+    request: async () => ({ decision: "accept" }),
+    cancelRequest: async () => {},
+  });
+  try {
+    const { threadId } = await backend.startThread({ cwd: root, executionMode: "default" });
+    const start = () => backend.startTurn({ threadId, routedApiKeyId: "ak_12345678", input: [{ type: "text", text: "Go" }] });
+    await start();
+    await completed.promise;
+    revision = "second";
+    await expect(start()).rejects.toThrow("Finish Claude background work");
+    expect(prompts).toBe(1);
+  } finally {
+    await backend.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 it("reports the credential outcome of the latest-started turn with a decisive result, including on a reused process", async () => {
   await fc.assert(fc.asyncProperty(
     fc.shuffledSubarray([...initialTurns], { minLength: 2, maxLength: 2 }),

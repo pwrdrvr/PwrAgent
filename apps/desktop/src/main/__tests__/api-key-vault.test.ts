@@ -188,6 +188,36 @@ describe("API key vault (PWR-252)", () => {
     expect(fs.readFileSync(configPath, "utf8")).toContain("# User comment stays intact");
   });
 
+  it("does not grant Claude turns implicitly when promoting a legacy provider", async () => {
+    const secretStore = new MemoryDesktopSecretStore();
+    await secretStore.setSecret("codexModelProviderKeys", JSON.stringify({ legacy: "sk-ant-fixture1234567890" }));
+    const { service } = createHarness({ secretStore });
+    await service.writeConfigPatchTargeted({ models: { codex: { providers: [
+      { id: "legacy", name: "Legacy", baseUrl: "https://api.anthropic.com" },
+    ] } } });
+    const { key } = await service.promoteLegacyApiKey({ feature: "codex_model_provider", targetId: "legacy" });
+    expect(key?.provider).toBe("anthropic");
+    expect(key?.allowedFeatures).toContain("codex_model_provider");
+    expect(key?.allowedFeatures).not.toContain("claude_turn");
+  });
+
+  it("uses only the selected Decisions key's account defaults below explicit feature overrides", async () => {
+    const { service } = createHarness();
+    const create = async (name: string) => (await service.createApiKey({
+      name, provider: "openai", allowedFeatures: ["openai_decisions"], value: "sk-proj-sample1234567890" + name,
+      organizationId: "org-" + name, projectId: "proj_" + name,
+    })).key!;
+    const a = await create("one");
+    const b = await create("two");
+    await service.writeConfigPatchTargeted({ models: { openaiDecisions: { apiKeyId: a.id } } });
+    expect(service.resolveOpenAIDecisionsSettings(b.id)).toMatchObject({
+      apiKeyId: b.id, organizationId: "org-two", projectId: "proj_two",
+    });
+    await service.writeConfigPatchTargeted({ models: { openaiDecisions: { apiKeyId: a.id, organizationId: "org-explicit" } } });
+    expect(service.resolveOpenAIDecisionsSettings(b.id)).toMatchObject({ organizationId: "org-explicit", projectId: "proj_two" });
+    expect(service.resolveOpenAIDecisionsSettings()).toMatchObject({ apiKeyId: a.id, projectId: "proj_one" });
+  });
+
   it("promotes legacy secrets into named keys and clears legacy slots", async () => {
     const secretStore = new MemoryDesktopSecretStore();
     await secretStore.setSecret("openaiTranscriptionApiKey", "sk-proj-legacyaudio12345678");

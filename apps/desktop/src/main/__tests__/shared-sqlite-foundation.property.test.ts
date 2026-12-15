@@ -70,10 +70,12 @@ function schemaAtV80(db: StateDb): { sha256: string; objects: number; userVersio
   // subthread lookup indexes, pin mount tokens, lifetime automation cost,
   // transcript accounting indexes, pending ACP compaction storage, Factory
   // workflow tables (review coverage verdicts too), the active merge-hold
-  // lookup, active notice protection, and the Factory owner device name.
+  // lookup, active notice protection, Factory owner device name, and turn routing.
   // Restore the v80 SQL for the indexes replaced by v83 and v84.
   const compared = rows.filter(row =>
     row.tbl_name !== "owner_jobs"
+    && row.tbl_name !== "turn_routing_rules"
+    && row.tbl_name !== "turn_routing_receipts"
     && row.tbl_name !== "factory_admission"
     && row.tbl_name !== "factory_branch_reviews"
     && row.tbl_name !== "factory_publications"

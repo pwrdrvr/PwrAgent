@@ -99,6 +99,7 @@ import type {
 } from "./backend-registry-types";
 
 export type DesktopBackendRegistryOptions = {
+  turnRouting?: import("../turn-routing").TurnRoutingService;
   handlers?: RegistryHandlers;
   ownerAdmission?: ThreadOwnerAdmission;
   getThreadArchivePolicy?: () => DesktopThreadArchivePolicy;
@@ -233,6 +234,7 @@ export type DesktopBackendRegistryOptions = {
   };
 
 export interface RegistryDependencies {
+  routingTools?: import("../agent-tools/pwragent-turn-routing-agent-tools").RoutingTools;
   handlers: RegistryHandlers;
   context: RegistryContext;
   turnEventObservers: TurnEventObservers;

@@ -28,7 +28,7 @@ export type DecisionSettingsReader = {
   hasOpenAIDecisionsApiKey: () => Promise<boolean>;
   hasDecisionApiKey: (provider: DecisionProviderId) => Promise<boolean>;
   /** Whether OpenAI Decisions is on, and its dashboard ids. */
-  resolveOpenAIDecisionsSettings: () => { enabled?: boolean; organizationId?: string; projectId?: string; apiKeyId?: string };
+  resolveOpenAIDecisionsSettings: (apiKeyId?: string) => { enabled?: boolean; organizationId?: string; projectId?: string; apiKeyId?: string };
   /** Records an in-memory 401/403 rejection against a bound named vault key. */
   recordApiKeyAuthError?: (keyId: string, error: { message: string; statusCode?: number }) => void;
 };

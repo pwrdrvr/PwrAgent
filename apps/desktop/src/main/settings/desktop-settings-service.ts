@@ -4473,11 +4473,12 @@ export class DesktopSettingsService {
   }
 
   /** Whether OpenAI Decisions is on, and its dashboard ids. Not secrets. */
-  resolveOpenAIDecisionsSettings(): { enabled?: boolean; organizationId?: string; projectId?: string; apiKeyId?: string } {
+  resolveOpenAIDecisionsSettings(apiKeyId?: string): { enabled?: boolean; organizationId?: string; projectId?: string; apiKeyId?: string } {
     const raw = this.readModelsConfig().openaiDecisions ?? {};
-    const bound = this.findEligibleBoundKeyRecord("openai_decisions", raw.apiKeyId);
+    const bound = this.findEligibleBoundKeyRecord("openai_decisions", apiKeyId ?? raw.apiKeyId);
     return {
       ...raw,
+      ...(apiKeyId ? { apiKeyId } : {}),
       ...(raw.organizationId ? {} : bound?.organizationId ? { organizationId: bound.organizationId } : {}),
       ...(raw.projectId ? {} : bound?.projectId ? { projectId: bound.projectId } : {}),
     };
@@ -7159,7 +7160,7 @@ export class DesktopSettingsService {
     const suggestedName = request.name?.trim() || suggestApiKeyName(defaultProvider, existing);
     const allowedFeatures = request.allowedFeatures?.length
       ? filterAllowedFeaturesForProvider(defaultProvider, [...request.allowedFeatures, request.feature])
-      : [...compatibleFeaturesForProvider(defaultProvider)];
+      : compatibleFeaturesForProvider(defaultProvider).filter((feature) => feature !== "claude_turn");
 
     const created = await this.createApiKeyLocked({
       provider: defaultProvider,

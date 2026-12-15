@@ -715,6 +715,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   // wakes the thread with a queued turn when it ends.
   let researchServiceRef: ReturnType<typeof initializeResearchRuntime> | undefined;
   const decisionHandler = createOpenAIDecisionsAgentToolsHandler({
+    routing: registry.turnRouting,
     settings: getDesktopSettingsService(),
     recordUsageLines: async (lines) =>
       await registry.recordOpenAIDecisionsUsageLines(lines),
@@ -1314,6 +1315,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
         });
         factoryProfileOwner.require();
         await registry.submitTurnIfIdle({
+          routing: { callerKind: "factory", stepKind: "factory_dispatch", role: "steward", projectKey: run.projectKey },
           backend,
           threadId: started.threadId,
           input: [{ type: "text", text: brief }],
@@ -1367,6 +1369,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
         } else {
           factoryProfileOwner.require();
           await registry.submitTurnIfIdle({
+            routing: { callerKind: "factory", stepKind: "factory_dispatch", role: "builder", projectKey: run.projectKey },
             backend,
             threadId: started.threadId,
             input: [{ type: "text", text: brief }],
@@ -1402,6 +1405,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
         });
         factoryProfileOwner.require();
         await registry.submitTurnIfIdle({
+          routing: { callerKind: "factory", stepKind: "factory_dispatch", role: "verifier", projectKey: run.projectKey },
           backend,
           threadId: started.threadId,
           input: [{ type: "text", text: brief }],
@@ -1595,6 +1599,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
         }
         factoryProfileOwner.require();
         const submitted = await registry.submitTurnIfIdle({
+          routing: { callerKind: "factory", stepKind: "factory_dispatch", role: "steward", projectKey: run.projectKey },
           backend,
           threadId,
           input: [{ type: "text", text: prompt }],
@@ -2421,6 +2426,7 @@ wireOwnerRendererEvents();
           }
           factoryProfileOwner.require();
           return await registry.submitTurnIfIdle({
+            routing: { callerKind: "factory", stepKind: "factory_dispatch", role: "builder", projectKey },
             backend,
             threadId,
             input: [{ type: "text", text: turnPrompt }],

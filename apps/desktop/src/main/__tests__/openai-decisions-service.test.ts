@@ -235,6 +235,20 @@ describe("registry", () => {
 });
 
 describe("invoke", () => {
+  it("pairs the selected vault credential with its own account headers", async () => {
+    const service = makeService({
+      readApiKeyWithSource: async () => ({ value: TEST_KEY, apiKeyId: "ak_12345678" }),
+      readAccountSettings: (id) => id === "ak_12345678"
+        ? { organizationId: "org-selected", projectId: "proj_selected" }
+        : { organizationId: "org-other", projectId: "proj_other" },
+    });
+    await service.register(CODEX, ROUTE_DEFINITION);
+    await service.invoke(CODEX, { name: ROUTE_DEFINITION.name, input: { ticket: "test" } });
+    expect(server.requests[0]!.headers).toMatchObject({
+      authorization: `Bearer ${TEST_KEY}`, "openai-project": "proj_selected", "openai-organization": "org-selected",
+    });
+  });
+
   it("sends the exact documented request with the key only in the Authorization header", async () => {
     const service = makeService();
     await service.register(CODEX, ROUTE_DEFINITION);
