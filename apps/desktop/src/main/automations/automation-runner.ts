@@ -39,6 +39,7 @@ export type AutomationRunStartResult = {
 /** What the scheduler reports for a run: started, or queued in its lane. */
 export type AutomationRunSubmissionResult =
   | AutomationRunStartResult
+  | { status: "started"; queueEntryId: string; turnId?: undefined }
   | { status: "queued"; queueEntryId: string; position: number };
 
 export type HeadlessAutomationLauncher = {

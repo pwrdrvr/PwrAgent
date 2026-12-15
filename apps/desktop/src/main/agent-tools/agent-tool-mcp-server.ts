@@ -183,6 +183,7 @@ export type AgentToolMcpRegistration = {
 type JobMonitorCatalogListing = { scope: string; enabled?: boolean };
 
 export type AgentToolMcpServerLike = {
+  callFromScript?: AgentToolMcpServer["callFromScript"];
   registerClient(
     context: AgentToolMcpClientContext,
   ): Promise<AgentToolMcpRegistration>;
@@ -856,6 +857,29 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     if (!match) return undefined;
     const [, nonce, signature] = match;
     return timingSafeEqual(Buffer.from(signature), Buffer.from(this.signSession(nonce, token))) ? nonce : undefined;
+  }
+
+  /** In-process owner call. The script cannot supply any field of the caller envelope. */
+  async callFromScript(
+    context: ResolvedAgentToolMcpCallContext,
+    name: string,
+    args: Record<string, unknown>,
+    signal: AbortSignal,
+  ): Promise<unknown> {
+    if (!this.options.authorizeToolCall || !await this.resolveMcpTool(context, name)) {
+      throw new Error("Script tool unavailable");
+    }
+    const catalogs = await this.options.resolveCatalogs(context);
+    const catalog = catalogs.find(({ router }) => router.acceptsMcpToolCall({ tool: name }));
+    if (!catalog || await this.toolPermissionDenial(context, name, args, catalog.id)) {
+      throw new Error("Script tool denied");
+    }
+    signal.throwIfAborted();
+    const response = await catalog.router.handleMcpToolCall({
+      ...context, callId: randomUUID(), tool: name, args, signal,
+    });
+    if (response.isError) throw new Error("Script tool failed: " + name);
+    return response.structuredContent ?? response.content;
   }
 
   private async toolPermissionDenial(

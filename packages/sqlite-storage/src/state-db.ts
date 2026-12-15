@@ -1,3 +1,4 @@
+import { SCRIPT_SCHEMA } from "./script-store";
 import { OPEN_REPLAY_GATE } from "./token-miser-storage-sqlite";
 import {
   NOTICE_SCHEDULED,
@@ -3350,6 +3351,7 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
     ensureThreadReviewFindingStatusNames(db);
     ensureOpenAIDecisionResearchScopeSchema(db);
     db.exec(RESEARCH_SCHEMA);
+    db.exec(SCRIPT_SCHEMA);
     ensureResearchProjections(db);
     // Profiles that created the table before decisions could run on Jev or a
     // local model. Every row they hold ran on OpenAI.

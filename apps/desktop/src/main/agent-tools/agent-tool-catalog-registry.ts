@@ -1,3 +1,4 @@
+import { scriptTools, type ScriptHandler } from "./pwragent-script-agent-tools";
 import { buildResourceCheckoutToolDefinitions, type CheckoutToolHandler, type CheckoutToolMode } from "./pwragent-resource-checkout-agent-tools";
 import type { ForgeReadHandler } from "./pwragent-forge-agent-tools";
 import { buildForgeToolDefinitions, type ForgePrToolHandler } from "./pwragent-forge-pr-agent-tools";
@@ -11,7 +12,7 @@ import type { ForgeAgentToolPolicy } from "@pwragent/shared/contracts/forge-agen
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
 import type { DynamicToolSpec } from "@pwrdrvr/codex-app-server-protocol/v2";
 import {
-  buildAutomationInspectionToolRouter,
+  buildAutomationInspectionToolDefinitions,
   type AutomationInspectionHandler,
 } from "../automations/automation-inspection-agent-tools.js";
 import {
@@ -80,6 +81,7 @@ export function resolveAgentToolCatalogs(params: {
   currentTurnInputSource?: CurrentTurnInputSourceHandler;
   appManagementAllowed?: boolean;
   automationInspectionHandler?: AutomationInspectionHandler;
+  scriptHandler?: ScriptHandler;
   federationHandler?: PwrAgentFederationHandler;
   mcpConnectionHandler?: PwrAgentMcpConnectionHandler;
   mcpGatewayTools?: McpGatewayToolService;
@@ -111,9 +113,10 @@ export function resolveAgentToolCatalogs(params: {
   jobMonitorCreationEnabled?: boolean;
   antigravityMcpContext?: boolean;
 }): ResolvedAgentToolCatalog[] {
-  const automationRouter = buildAutomationInspectionToolRouter(
-    params.automationInspectionHandler,
-  );
+  const automationRouter = new AgentToolRouter([
+    ...buildAutomationInspectionToolDefinitions(params.automationInspectionHandler),
+    ...scriptTools(params.scriptHandler),
+  ], { unsupportedMessage: "Unsupported PwrAgent automation tool." });
   const automationDynamicTools = automationRouter.buildDynamicToolSpecs();
   const appRouter = new AgentToolRouter([
     ...buildPwrAgentAppToolDefinitions(params.appManagementHandler, { advertise: params.appManagementAllowed === true }),

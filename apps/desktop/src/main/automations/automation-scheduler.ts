@@ -1,3 +1,4 @@
+import type { ScriptService } from "../scripts/script-service";
 import type {
   AutomationPriorRunContext,
   AutomationRunSourceBatchedEntry,
@@ -31,6 +32,7 @@ const automationSchedulerLog = getMainLogger("pwragent:automation-scheduler");
 export type AutomationSchedulerOptions = {
   store: AutomationStorage;
   runner: AutomationRunner;
+  scripts?: Pick<ScriptService, "automate">;
   gateRunner?: AutomationGateRunner;
   now?: () => number;
   setTimer?: (callback: () => void, delayMs: number) => ReturnType<typeof setTimeout>;
@@ -141,6 +143,7 @@ export class AutomationScheduler {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private running = false;
   private stopped = false;
+  private readonly scriptControllers = new Set<AbortController>();
   private dispatchPauseCount = 0;
   private readonly pausedDispatchWaiters = new Set<(proceed: boolean) => void>();
   private readonly leaseBlockedLanes = new Set<string>();
@@ -175,6 +178,7 @@ export class AutomationScheduler {
 
   stop(): void {
     this.stopped = true;
+    for (const controller of this.scriptControllers) controller.abort();
     this.running = false;
     this.options.gateRunner?.stopAll?.();
     clearTimeout(this.providerRetryTimer);
@@ -712,6 +716,37 @@ export class AutomationScheduler {
     return undefined;
   }
 
+  private async submitScript(automation: AutomationRecord, run: AutomationRunSummary): Promise<AutomationRunSubmissionResult | undefined> {
+    const controller = new AbortController();
+    this.scriptControllers.add(controller);
+    try {
+      if (!this.options.scripts) throw new Error("Script runner unavailable");
+      const result = await this.options.scripts.automate(automation, controller.signal);
+      const failed = result.status === "failed" || result.status === "timed_out";
+      this.options.store.markRunTerminal({
+        runId: run.id,
+        status: failed ? "failed" : result.status === "no_op" ? "skipped" : "completed",
+        failureReason: result.status === "timed_out" ? "timed_out" : undefined,
+        errorMessage: failed ? "Script run failed. See " + result.runId : undefined,
+        usage: result.agentPromptCount === 0 ? { totalCostMicros: 0, totalTokens: 0, currency: "USD" } : undefined,
+        now: this.now(),
+      });
+      return failed ? undefined : { status: "started", queueEntryId: buildLaneQueueEntryId(run.id) };
+    } catch (error) {
+      this.options.store.markRunTerminal({
+        runId: run.id, status: "failed", now: this.now(),
+        errorMessage: error instanceof Error ? error.message : "Script dispatch failed",
+      });
+      return undefined;
+    } finally {
+      this.scriptControllers.delete(controller);
+      // There is no provider completion notification to release this lane.
+      if (!this.stopped) void this.startNextQueuedRun(automation.id).catch((error: unknown) => {
+        automationSchedulerLog.warn("script lane dispatch failed", { error: String(error) });
+      });
+    }
+  }
+
   private async submitRun(params: {
     automation: AutomationRecord;
     runId: string;
@@ -763,6 +798,9 @@ export class AutomationScheduler {
         if (!proceed) return undefined;
       }
       if (this.stopped) return undefined;
+      if (params.automation.executionMode === "script") {
+        return await this.submitScript(params.automation, claimed);
+      }
       const priorRuns = this.collectPriorRunContext(params.automation, run.id, params.now);
       const result = await this.options.runner.submitRun({
         automation: params.automation,

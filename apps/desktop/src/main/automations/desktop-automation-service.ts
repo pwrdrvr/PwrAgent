@@ -1,3 +1,5 @@
+import { ScriptService } from "../scripts/script-service";
+import { automationScriptBinding } from "@pwragent/shared/contracts/automations";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { AppServerNotification } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
@@ -167,6 +169,7 @@ export function initializeDesktopAutomationService(
     const runtimeOverride = resolveRuntimeAutomationsOverride();
     service = new DesktopAutomationService({
       registry,
+      scripts: new ScriptService(registry),
       runtime: {
         disabled: runtimeOverride.disabled,
         disabledReason: runtimeOverride.reason,
@@ -244,6 +247,7 @@ export class DesktopAutomationService {
   constructor(
     private readonly options: {
       registry: DesktopBackendRegistry;
+      scripts?: ScriptService;
       runtime?: {
         disabled?: boolean;
         disabledReason?: string;
@@ -262,6 +266,7 @@ export class DesktopAutomationService {
   ) {
     this.scheduler = new AutomationScheduler({
       store: options.store,
+      scripts: options.scripts,
       runner: options.scheduler?.runner ?? new HeadlessAutomationRunner(options.registry),
       gateRunner: new ShellAutomationGateRunner(),
       now: options.now,
@@ -281,6 +286,7 @@ export class DesktopAutomationService {
 
   start(): void {
     if (this.shuttingDown) return;
+    if (this.options.scripts) this.options.registry.scriptHandler = this.options.scripts.handle;
     this.options.registry.setAutomationInspectionHandler?.(async (request) => {
       const agent = await this.options.registry.getThreadAgentMetadata({
         backend: request.context.backend,
@@ -453,6 +459,7 @@ export class DesktopAutomationService {
     }
     this.flushPendingRunTranscriptEvents();
     this.flushPendingRunUsage();
+    if (this.options.scripts) this.options.registry.scriptHandler = undefined;
     this.options.registry.setAutomationInspectionHandler?.(null);
   }
 
@@ -709,6 +716,21 @@ export class DesktopAutomationService {
     };
   }
 
+  private async bindScript(
+    actor: AutomationRecord | CreateAutomationRequest,
+    request: CreateAutomationRequest | UpdateAutomationRequest,
+  ) {
+    const binding = automationScriptBinding(request, actor);
+    if (binding.executionMode !== "script") return binding;
+    if (!this.options.scripts) throw new Error("Script automations unavailable");
+    if ("id" in actor && !request.scriptSlug && !request.executionMode) {
+      return { ...binding, scriptRevision: actor.scriptRevision };
+    }
+    return this.options.scripts.bind({
+      backend: request.backend ?? actor.backend, threadId: request.threadId ?? actor.threadId,
+    }, binding);
+  }
+
   async create(request: CreateAutomationRequest): Promise<AutomationMutationResponse> {
     const schedule = request.schedule ?? scheduleFromTriggers(request.triggers);
     if (schedule) {
@@ -723,6 +745,7 @@ export class DesktopAutomationService {
       backend: request.backend,
       threadId: request.threadId,
       name: request.name,
+      ...await this.bindScript(request, request),
       taskPrompt: request.taskPrompt,
       gate: request.gate,
       triggers: request.triggers,
@@ -791,6 +814,7 @@ export class DesktopAutomationService {
       backend: reassignment?.backend,
       threadId: reassignment?.threadId,
       name: request.name,
+      ...await this.bindScript(current, request),
       taskPrompt: request.taskPrompt,
       gate: request.gate,
       triggers: request.triggers,
@@ -2093,6 +2117,7 @@ function toAutomationDetail(
     backend: record.backend,
     threadId: record.threadId,
     name: record.name,
+    ...automationScriptBinding(record),
     taskPrompt: record.taskPrompt,
     gate: record.gate,
     status: record.status,

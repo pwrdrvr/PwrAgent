@@ -1,3 +1,4 @@
+import { automationScriptBinding } from "@pwragent/shared/contracts/automations";
 import { randomUUID } from "node:crypto";
 import type {
   AppServerBackendKind,
@@ -5,6 +6,7 @@ import type {
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
   AutomationBacklogPolicy,
+  AutomationScriptBinding,
   AutomationExecutionProfile,
   AutomationPriorRunLookback,
   AutomationRunUsage,
@@ -148,7 +150,7 @@ type AutomationRunArtifactRow = {
   payload: string;
 };
 
-type AutomationPayload = {
+type AutomationPayload = AutomationScriptBinding & {
   taskPrompt: string;
   gate?: AutomationGateConfig;
   triggers?: AutomationTriggerDefinition[];
@@ -251,6 +253,7 @@ export class AutomationStore implements AutomationStorage {
       backend: input.backend,
       threadId: input.threadId,
       name: input.name,
+      ...automationScriptBinding(input),
       taskPrompt: input.taskPrompt,
       gate: input.gate,
       status: input.status ?? "enabled",
@@ -296,6 +299,7 @@ export class AutomationStore implements AutomationStorage {
       backend: input.backend ?? current.backend,
       threadId: input.threadId ?? current.threadId,
       name: input.name ?? current.name,
+      ...automationScriptBinding(input, current),
       taskPrompt: input.taskPrompt ?? current.taskPrompt,
       gate: input.gate === null ? undefined : input.gate ?? current.gate,
       status: input.status ?? current.status,
@@ -803,6 +807,7 @@ export class AutomationStore implements AutomationStorage {
   }
 
   markRunTerminal(params: {
+    usage?: AutomationRunUsage;
     runId: string;
     status: Extract<AutomationRunStatus, "completed" | "failed" | "cancelled" | "skipped">;
     completedAt?: number;
@@ -819,6 +824,7 @@ export class AutomationStore implements AutomationStorage {
     const completedAt = params.completedAt ?? params.now ?? Date.now();
     const run = this.updateRun(params.runId, {
       status: params.status,
+      usage: params.usage,
       completedAt,
       errorMessage: params.errorMessage,
       skipReason: params.skipReason,
@@ -1258,6 +1264,7 @@ export class AutomationStore implements AutomationStorage {
     runId: string,
     input: {
       status: AutomationRunStatus;
+      usage?: AutomationRunUsage;
       queuedAt?: number;
       startedAt?: number;
       completedAt?: number;
@@ -1285,6 +1292,7 @@ export class AutomationStore implements AutomationStorage {
       const nextRun: StoredAutomationRun = {
         ...current,
         status: acceptsLifecycle ? input.status : current.status,
+        usage: acceptsLifecycle ? input.usage ?? current.usage : current.usage,
         queuedAt: current.queuedAt ?? (acceptsLifecycle ? input.queuedAt : undefined),
         startedAt: current.startedAt ?? (acceptsLifecycle ? input.startedAt : undefined),
         completedAt: current.completedAt ?? (acceptsLifecycle ? input.completedAt : undefined),
@@ -1345,6 +1353,7 @@ export class AutomationStore implements AutomationStorage {
       || record.outputActions.some((action) =>
         action.kind === "messaging_target" && action.target.connectionId !== undefined);
     const payload: AutomationPayload = {
+      ...automationScriptBinding(record),
       taskPrompt: record.taskPrompt,
       gate: record.gate,
       // Pre-connection readers skip definitions with an explicit empty trigger
@@ -1624,6 +1633,7 @@ export class AutomationStore implements AutomationStorage {
       backend: row.backend,
       threadId: row.thread_id,
       name: row.name,
+      ...automationScriptBinding(payload),
       taskPrompt: payload.taskPrompt,
       gate: payload.gate,
       status: row.status,
