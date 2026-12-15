@@ -69,9 +69,19 @@ export function registerAntigravitySetupIpc(options: {
   let login: SignIn | undefined;
   let installing = false;
   const now = options.now ?? Date.now;
-  // The owner's last plan reading, shared by every Settings window.
+  // The owner's last plan reading, shared by every Settings window, and when
+  // that knowledge was taken: a probe's start, or a sign-in's finish. A probe
+  // that began before the reading was taken cannot replace it.
   let plan: AntigravityPlanStatus | undefined;
-  let planCheck: { result: Promise<AntigravitySetupResult>; forced: boolean } | undefined;
+  let planKnownAt = Number.NEGATIVE_INFINITY;
+  const recordPlan = (reading: AntigravityPlanStatus, knownAt: number): AntigravityPlanStatus => {
+    if (knownAt >= planKnownAt) {
+      plan = reading;
+      planKnownAt = knownAt;
+    }
+    return plan ?? reading;
+  };
+  let planCheck: { result: Promise<AntigravitySetupResult>; startedAt: number } | undefined;
 
   function release(current: SignIn): void {
     current.owner.removeListener("destroyed", current.cancel);
@@ -138,39 +148,43 @@ export function registerAntigravitySetupIpc(options: {
     }
   }
 
-  async function checkPlan(force: boolean): Promise<AntigravitySetupResult> {
+  async function checkPlan(force: boolean, requestedAt = now()): Promise<AntigravitySetupResult> {
     if (!force && plan && now() - plan.checkedAt < ANTIGRAVITY_PLAN_CHECK_MAX_AGE_MS) {
       return { ok: true, plan };
     }
+    // The owner already knows something newer than the caller needs.
+    if (force && plan && planKnownAt >= requestedAt) return { ok: true, plan };
     const inFlight = planCheck;
     if (inFlight) {
       // A second window opening Settings joins the running check. Check plan
-      // must not settle for an automatic check that may predate the change
-      // the operator just made, so it runs its own once that one ends.
-      if (!force || inFlight.forced) return await inFlight.result;
+      // answers only from a probe that began after the click: a running one
+      // may predate the change the operator just made in `agy login`, so it
+      // runs its own once that one ends.
+      if (!force || inFlight.startedAt >= requestedAt) return await inFlight.result;
       await inFlight.result;
-      return await checkPlan(true);
+      return await checkPlan(true, requestedAt);
     }
     if (installing || login) return failed("An Antigravity setup action is already running.");
+    const startedAt = now();
     const run = async (): Promise<AntigravitySetupResult> => {
       const launch = await options.refresh(false).catch(() => undefined);
       if (!launch) return failed("Select an Antigravity installation before checking the plan.");
       try {
         const reading = await (options.checkPlan ?? checkAntigravityPlan)(launch, lifecycle.signal);
-        plan = reading;
+        const current = recordPlan(reading, startedAt);
         // An explicit check that found a usable plan also re-runs discovery,
         // so a stale "plan required" diagnostic clears without Check again.
-        if (force && (reading.state === "active" || reading.state === "unreported")) {
+        if (force && current === reading && (reading.state === "active" || reading.state === "unreported")) {
           await options.refresh(true).catch(() => undefined);
         }
-        return { ok: true, plan: reading };
+        return { ok: true, plan: current };
       } catch {
         return failed("Could not check the Antigravity plan. Try again.");
       }
     };
     // One check at a time.
     const current = {
-      forced: force,
+      startedAt,
       result: run().finally(() => {
         if (planCheck === current) planCheck = undefined;
       }),
@@ -223,7 +237,12 @@ export function registerAntigravitySetupIpc(options: {
       }
     }
     if (request?.action === "check-update") return await checkUpdate(request.force === true);
-    if (request?.action === "check-plan") return await checkPlan(request.force === true);
+    if (request?.action === "check-plan") {
+      const notBefore = request.notBefore;
+      const validNotBefore = typeof notBefore === "number" && Number.isFinite(notBefore) && notBefore <= now()
+        ? notBefore : undefined;
+      return await checkPlan(request.force === true, validNotBefore);
+    }
     if (request?.action === "install") return await install();
     if (request?.action === "install-guide") {
       await openExternal("https://antigravity.google/docs/cli/tutorial");
@@ -257,7 +276,10 @@ export function registerAntigravitySetupIpc(options: {
       case "wait":
         try {
           const verifiedCommand = await attempt.completed;
-          plan = attempt.plan() ?? plan;
+          // The sign-in's own session took this reading when it ended; Settings
+          // compares that same time with discovery, so the owner uses it too.
+          const signedIn = attempt.plan();
+          if (signedIn) recordPlan(signedIn, signedIn.checkedAt);
           await notifySignInCompleted(current.id, verifiedCommand);
           const selected = login === current ? await options.refresh(true).catch(() => undefined) : undefined;
           const selectedPath = selected && await resolveAntigravityCommandPath(selected.command, {

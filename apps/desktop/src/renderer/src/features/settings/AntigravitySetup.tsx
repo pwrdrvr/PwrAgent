@@ -117,10 +117,10 @@ export function AntigravitySetup(props: {
     return () => window.clearInterval(timer);
   }, [expiresAt, step]);
 
-  async function checkPlan(force: boolean): Promise<void> {
+  async function checkPlan(force: boolean, notBefore?: number): Promise<void> {
     setPlanChecking(true);
     setPlanError(undefined);
-    const result = await send({ action: "check-plan", force });
+    const result = await send({ action: "check-plan", force, ...(notBefore !== undefined ? { notBefore } : {}) });
     setPlanChecking(false);
     if (!result.ok) {
       setPlanError(result.message);
@@ -229,9 +229,12 @@ export function AntigravitySetup(props: {
   // stale refusal is read again past the owner's cache.
   const autoCheck = Boolean(request) && readDone && entry.installed && (accessConfirmed || verified)
     && (!plan || planStale) && !discoveryRefusal;
+  // A stale reading needs knowledge from after the discovery that outdated
+  // it, not a new probe per window: the owner may already hold one.
+  const staleSince = planStale ? entry.lastDiscoveredAt : undefined;
   useEffect(() => {
-    if (autoCheck) void checkPlanRef.current(planStale);
-  }, [autoCheck, planStale]);
+    if (autoCheck) void checkPlanRef.current(staleSince !== undefined, staleSince);
+  }, [autoCheck, staleSince]);
 
   if (!request) return props.children;
   const view = antigravityRuntimeView({ runtime, release, entry });

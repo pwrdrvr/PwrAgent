@@ -30,8 +30,11 @@ export type AntigravitySetupRequest =
    *  answer from the last few minutes is reused. */
   | { action: "check-update"; force?: boolean }
   /** Open one ACP session and read the plan Antigravity reports. Without
-   *  `force`, a reading from the last few minutes is reused. */
-  | { action: "check-plan"; force?: boolean }
+   *  `force`, a reading from the last few minutes is reused. A forced check
+   *  answers from knowledge taken after `notBefore` (default: the request),
+   *  so Settings re-reading a plan older than a later discovery can reuse
+   *  the owner's newer reading instead of starting Antigravity again. */
+  | { action: "check-plan"; force?: boolean; notBefore?: number }
   | { action: "start" | "wait" | "cancel" | "reopen" | "copy-link"; attemptId: string }
   | { action: "submit"; attemptId: string; code: string };
 

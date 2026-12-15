@@ -296,12 +296,14 @@ it("reuses a recent plan reading, shares one check between windows, and re-runs 
     expect(checkPlan).toHaveBeenCalledOnce();
 
     // Check plan always asks, and a usable plan clears stale discovery.
+    clock += 1;
     checkPlan.mockResolvedValueOnce({ ...active, checkedAt: clock });
     await expect(call(owner(), { action: "check-plan", force: true })).resolves.toMatchObject({ ok: true });
     expect(checkPlan).toHaveBeenCalledTimes(2);
     expect(refresh.mock.calls).toEqual([[false], [false], [true]]);
 
     // A refusal is reported without re-running discovery.
+    clock += 1;
     const refused: AntigravityPlanStatus = { state: "selection-required", checkedAt: clock };
     checkPlan.mockResolvedValueOnce(refused);
     await expect(call(owner(), { action: "check-plan", force: true })).resolves.toEqual({ ok: true, plan: refused });
@@ -333,16 +335,18 @@ it("returns the plan the sign-in's verifying session reported", async () => {
 it("runs Check plan after an automatic check that was already running, instead of joining it", async () => {
   const refresh = vi.fn(async () => launch);
   const before = Promise.withResolvers<AntigravityPlanStatus>();
-  const after: AntigravityPlanStatus = { state: "active", name: "Gemini Enterprise Standard", checkedAt: 2 };
+  const after: AntigravityPlanStatus = { state: "active", name: "Gemini Enterprise Standard", checkedAt: 4 };
   const checkPlan = vi.fn()
     .mockImplementationOnce(async () => await before.promise)
     .mockImplementationOnce(async () => after);
-  const dispose = registerAntigravitySetupIpc({ refresh, checkPlan, now: () => 3 });
+  let clock = 2;
+  const dispose = registerAntigravitySetupIpc({ refresh, checkPlan, now: () => clock });
   try {
     const call = mock.handle.mock.calls[0]![1];
     // A window opens Settings; the operator finishes `agy login` and clicks
     // Check plan in another window before that first check returns.
     const automatic = call(owner(), { action: "check-plan" });
+    clock = 3;
     const explicit = call(owner(), { action: "check-plan", force: true });
     before.resolve({ state: "selection-required", checkedAt: 1 });
     await expect(automatic).resolves.toMatchObject({ plan: { state: "selection-required" } });

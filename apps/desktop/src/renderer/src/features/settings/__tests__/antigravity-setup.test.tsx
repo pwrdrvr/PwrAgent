@@ -238,13 +238,15 @@ describe("Antigravity Plan row", () => {
     desktopApi.antigravitySetup.mockImplementation(async (request) => request.action === "read"
       ? { ...(await base(request)), plan: { state: "selection-required", checkedAt: Date.now() - 60_000 } }
       : await base(request));
+    const discoveredAt = Date.now();
     render(
-      <AntigravitySetup desktopApi={desktopApi} entry={entry({ lastDiscoveredAt: Date.now() })} onChanged={vi.fn()}>
+      <AntigravitySetup desktopApi={desktopApi} entry={entry({ lastDiscoveredAt: discoveredAt })} onChanged={vi.fn()}>
         {null}
       </AntigravitySetup>,
     );
     expect(await screen.findByText("Gemini Enterprise Standard")).toBeInTheDocument();
-    expect(desktopApi.antigravitySetup).toHaveBeenCalledWith({ action: "check-plan", force: true });
+    // Past the owner's cache, but any reading newer than that discovery will do.
+    expect(desktopApi.antigravitySetup).toHaveBeenCalledWith({ action: "check-plan", force: true, notBefore: discoveredAt });
     expect(screen.queryByText(/Choose a plan before Antigravity can start threads/)).not.toBeInTheDocument();
     expect(screen.getByText("Antigravity access verified.")).toBeInTheDocument();
   });
