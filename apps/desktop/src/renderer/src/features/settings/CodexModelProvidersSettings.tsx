@@ -6,7 +6,11 @@ import {
   evaluateCodexModelProviderTestVerdict,
   isValidCodexModelProviderId,
   parseCodexProviderModelId,
+  providerRunsOnHarness,
+  resolveModelProviderHarnesses,
   suggestCodexModelProviderId,
+  suggestedHarnessesFromTestVerdict,
+  usesPortableCodexToolDiscovery,
   validateCodexBaseUrl,
   validateCodexModelProviders,
   type CodexModelProviderImportCandidate,
@@ -16,6 +20,7 @@ import {
   type CodexModelProviderTestResult,
   type CodexProviderCatalogModel,
   type DesktopCodexModelProvider,
+  type ModelProviderHarness,
 } from "@pwragent/shared/codex-model-providers";
 import {
   didEndpointOriginChange,
@@ -28,7 +33,10 @@ import {
   type OpenCodeModelProviderCatalogState,
   type OpenCodeSkippedVaultKey,
 } from "@pwragent/shared/contracts/backend";
-import { formatOpenCodeProviderLabel } from "@pwragent/shared/opencode-providers";
+import {
+  formatOpenCodeProviderLabel,
+  openCodeProviderIdOfModel,
+} from "@pwragent/shared/opencode-providers";
 import { codexModelProviderOffline } from "@pwragent/shared/provider-picker";
 import type { DesktopSettingsSnapshot } from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../lib/desktop-api";
@@ -79,6 +87,11 @@ type ProviderDraft = {
   catalogPath?: string;
   modelMetadata?: CodexProviderCatalogModel[];
   testModel?: string;
+  harnesses: ModelProviderHarness[];
+  /** True once explicitly set by the operator or saved in config, so test verdicts do not overwrite it. */
+  harnessesEdited: boolean;
+  /** True when `harnesses` was auto-filled from the latest connection test verdict. */
+  harnessesSuggestedFromTest?: boolean;
 };
 
 const EMPTY_RATE: RateDraft = { input: "", output: "", cached: "" };
@@ -175,6 +188,7 @@ export function ModelProvidersSettings(props: ModelProvidersSettingsProps) {
     const nextSignal = props.openNewDraftSignal ?? 0;
     if (nextSignal > lastNewDraftSignal.current) {
       lastNewDraftSignal.current = nextSignal;
+      testGeneration.current += 1;
       revealNewDraft.current = true;
       setDraft(emptyDraft());
       setError(undefined);
@@ -187,7 +201,7 @@ export function ModelProvidersSettings(props: ModelProvidersSettingsProps) {
     if (!draft || !revealNewDraft.current) return;
     revealNewDraft.current = false;
     const name = listRef.current?.querySelector<HTMLInputElement>("input[aria-label='Provider name']");
-    name?.scrollIntoView({ block: "center", behavior: "smooth" });
+    name?.scrollIntoView?.({ block: "center", behavior: "smooth" });
     name?.focus({ preventScroll: true });
   }, [draft]);
   const editing = draft
@@ -216,7 +230,7 @@ export function ModelProvidersSettings(props: ModelProvidersSettingsProps) {
     let sharing: OutpostModelProxyConfig[] | undefined;
     try {
       const provider = providerFromDraft(draft, providerModelSource(draft, editingCatalog, test).models);
-      if (provider.toolDiscovery === "portable" && !provider.modelMetadata?.some(model => model.supportsPortableDiscovery)) {
+      if (providerRunsOnHarness(provider, "codex") && provider.toolDiscovery === "portable" && !provider.modelMetadata?.some(model => model.supportsPortableDiscovery)) {
         throw new Error("Choose a model and run Test connection to verify portable discovery before saving.");
       }
       const others = props.providers
@@ -295,6 +309,10 @@ export function ModelProvidersSettings(props: ModelProvidersSettingsProps) {
       if (draft.testModel && offered.some((model) => model.id === draft.testModel)) {
         provider = { ...provider, models: [draft.testModel] };
       }
+      if (!providerRunsOnHarness(provider, "codex") && provider.toolDiscovery) {
+        const { toolDiscovery: _omitted, ...rest } = provider;
+        provider = rest;
+      }
     } catch (problem) {
       setTest({ running: false, error: describeError(problem) });
       return;
@@ -313,6 +331,7 @@ export function ModelProvidersSettings(props: ModelProvidersSettingsProps) {
       if (generation !== testGeneration.current) return;
       setTest({ running: false, result, baseUrl: testedUrl });
       const verdict = evaluateCodexModelProviderTestVerdict(result, draft.name.trim() || draft.id.trim());
+      const suggestedHarnesses = suggestedHarnessesFromTestVerdict(verdict);
       const targetId = draft.existingId ?? draft.id.trim();
       if (targetId && (verdict.kind === "both" || verdict.kind === "codex-only" || verdict.kind === "opencode-only")) {
         const support = verdict.kind;
@@ -326,28 +345,39 @@ export function ModelProvidersSettings(props: ModelProvidersSettingsProps) {
           [targetId]: { baseUrl: testedUrl, support, ...(note ? { note } : {}) },
         }));
       }
-      if ((result.models.ok && result.models.items) || result.discovery || result.portableDiscovery) {
+      if ((result.models.ok && result.models.items) || result.discovery || result.portableDiscovery || suggestedHarnesses) {
         setDraft((current) => {
           if (!current || current.id !== draft.id || !sameBaseUrl(current.baseUrl, testedUrl)
             || current.apiKeyId !== draft.apiKeyId || current.removeKey !== draft.removeKey
             || current.toolDiscovery !== draft.toolDiscovery) return current;
-          const previous = new Map((current.modelMetadata ?? []).map((model) => [model.id, model]));
-          for (const model of result.models.ok ? result.models.items ?? [] : []) previous.set(model.id, {
-            ...model, ...(previous.get(model.id)?.supportsSearchTool === undefined ? {} : {
-              supportsSearchTool: previous.get(model.id)!.supportsSearchTool,
-            }),
-            ...(previous.get(model.id)?.supportsPortableDiscovery === undefined ? {} : {
-              supportsPortableDiscovery: previous.get(model.id)!.supportsPortableDiscovery,
-            }),
-          });
-          if (result.discovery) previous.set(result.discovery.model, {
-            ...(previous.get(result.discovery.model) ?? { id: result.discovery.model }), supportsSearchTool: result.discovery.ok,
-          });
-          if (result.portableDiscovery) previous.set(result.portableDiscovery.model, {
-            ...(previous.get(result.portableDiscovery.model) ?? { id: result.portableDiscovery.model }),
-            supportsPortableDiscovery: result.portableDiscovery.ok,
-          });
-          return { ...current, modelMetadata: [...previous.values()] };
+          let nextModelMetadata = current.modelMetadata;
+          if ((result.models.ok && result.models.items) || result.discovery || result.portableDiscovery) {
+            const previous = new Map((current.modelMetadata ?? []).map((model) => [model.id, model]));
+            for (const model of result.models.ok ? result.models.items ?? [] : []) previous.set(model.id, {
+              ...model, ...(previous.get(model.id)?.supportsSearchTool === undefined ? {} : {
+                supportsSearchTool: previous.get(model.id)!.supportsSearchTool,
+              }),
+              ...(previous.get(model.id)?.supportsPortableDiscovery === undefined ? {} : {
+                supportsPortableDiscovery: previous.get(model.id)!.supportsPortableDiscovery,
+              }),
+            });
+            if (result.discovery) previous.set(result.discovery.model, {
+              ...(previous.get(result.discovery.model) ?? { id: result.discovery.model }), supportsSearchTool: result.discovery.ok,
+            });
+            if (result.portableDiscovery) previous.set(result.portableDiscovery.model, {
+              ...(previous.get(result.portableDiscovery.model) ?? { id: result.portableDiscovery.model }),
+              supportsPortableDiscovery: result.portableDiscovery.ok,
+            });
+            nextModelMetadata = [...previous.values()];
+          }
+          const applySuggestedHarnesses = Boolean(suggestedHarnesses && !current.harnessesEdited);
+          return {
+            ...current,
+            ...(nextModelMetadata !== undefined ? { modelMetadata: nextModelMetadata } : {}),
+            ...(applySuggestedHarnesses
+              ? { harnesses: suggestedHarnesses!, harnessesSuggestedFromTest: true }
+              : {}),
+          };
         });
       }
     } catch (problem) {
@@ -461,7 +491,7 @@ export function ModelProvidersSettings(props: ModelProvidersSettingsProps) {
         {props.providers.map((provider) => {
           const catalog = isOpenCode
             ? openCodeCatalogState(props.backends, provider.id) ?? codexCatalogState(props.backends, provider.id)
-            : codexCatalogState(props.backends, provider.id);
+            : codexCatalogState(props.backends, provider.id) ?? openCodeCatalogState(props.backends, provider.id);
           const localVerdict = localVerdicts[provider.id];
           const observedVerdict = localVerdict && sameBaseUrl(localVerdict.baseUrl, provider.baseUrl)
             ? localVerdict
@@ -857,6 +887,9 @@ function ProviderEditor(props: {
     ? `Codex ${draft.imported.apiKeyEnv ? `read it from $${draft.imported.apiKeyEnv}` : "sent a key"}. Keys are not copied from files, so choose or add one here.`
     : "From the vault. Change the base URL and the key is cleared, so it never goes to a new host.";
   const pickerSnapshot = props.snapshot ?? FALLBACK_KEY_SNAPSHOT;
+  const runsOnCodex = draft.harnesses.includes("codex");
+  const portableDiscoveryActive = runsOnCodex && draft.toolDiscovery === "portable";
+  const runsOnConflict = runsOnTestConflict(draft.harnesses, props.test?.result, draft.name.trim() || draft.id.trim() || undefined);
   const legacyCodexIds = pickerSnapshot.apiKeys?.legacySlots.codexModelProviderIds ?? [];
   const legacyConfigured = Boolean(
     props.editing
@@ -936,7 +969,7 @@ function ProviderEditor(props: {
           />
         }
       />
-      <SettingsField
+      {runsOnCodex ? <SettingsField
         layout="trailing"
         label="Tool discovery"
         sub="Portable loads tool definitions as needed through ordinary function calls. Test each model before using it. Start a new thread when changing discovery mode."
@@ -948,7 +981,7 @@ function ProviderEditor(props: {
           options={[{ value: "default", label: "Provider default" }, { value: "portable", label: "Portable" }]}
           onChange={(value) => props.onChange({ toolDiscovery: value === "portable" ? "portable" : undefined })}
         />}
-      />
+      /> : null}
       <SettingsField
         layout="stacked"
         label="API key"
@@ -1012,16 +1045,47 @@ function ProviderEditor(props: {
             ) : null}
             {props.canTest ? (
               <p className="settings-field__help">
-                The test reads /models and sends up to {draft.toolDiscovery === "portable" ? "six" : "five"} short requests, which the provider may bill.
-                {draft.toolDiscovery === "portable"
-                  ? " It also runs a read-only fixture through Codex to check portable discovery and execution."
-                  : " It checks /responses and /chat/completions compatibility."}
+                {runsOnCodex && (draft.toolDiscovery === "portable" || draft.compatibility !== "bonsai")
+                  ? "The test reads /models and sends up to ten short /responses requests and one /chat/completions request, which the provider may bill."
+                    + " It checks /responses and /chat/completions compatibility."
+                    + (portableDiscoveryActive
+                      ? " It also runs a read-only fixture through Codex to check portable discovery and execution."
+                      : " When native tool discovery is unsupported, it also runs a read-only fixture through Codex to check portable discovery and execution.")
+                  : "The test reads /models and sends up to five short requests, which the provider may bill."
+                    + " It checks /responses and /chat/completions compatibility."}
                 {" "}Save to apply the model metadata.
-                {draft.toolDiscovery !== "portable" ? " A passing check does not validate a full PwrAgent turn." : null}
+                {!portableDiscoveryActive ? " A passing check does not validate a full PwrAgent turn." : null}
               </p>
             ) : null}
           </>
         }
+      />
+      <SettingsField
+        layout="trailing"
+        label="Runs on"
+        sub="Which model pickers list this provider. Test connection picks the harnesses that can use the endpoint until you choose."
+        help={runsOnConflict ?? (draft.harnessesSuggestedFromTest
+          ? "Pre-filled from Test connection. You can change this any time."
+          : undefined)}
+        searchKeywords={["harness", "harnesses", "codex only", "opencode only", "both"]}
+        control={(
+          <SegmentedControl
+            label="Runs on"
+            disabled={props.disabled}
+            rovingFocus
+            value={harnessesToSegmentValue(draft.harnesses)}
+            options={[
+              { value: "both", label: "Both" },
+              { value: "codex", label: "Codex" },
+              { value: "opencode", label: "OpenCode" },
+            ]}
+            onChange={(value) => props.onChange({
+              harnesses: segmentValueToHarnesses(value),
+              harnessesEdited: true,
+              harnessesSuggestedFromTest: undefined,
+            })}
+          />
+        )}
       />
       {props.harness === "codex" && props.desktopApi?.readFederationHealth && props.snapshot?.federation?.memberRole?.value === "full" ? (
         <ProviderOutposts
@@ -1147,6 +1211,17 @@ function ProviderModels(props: {
     [filtering, query, rows],
   );
   const shown = visible.slice(0, PROVIDER_MODEL_TABLE_ROWS);
+  // The runtime routes the whole provider through portable discovery unless
+  // every known model has verified native tool_search, so the row label
+  // follows that provider-wide decision rather than each row's own flag. It
+  // reads only what saving writes: the added models and the model metadata,
+  // never models the endpoint lists without saved metadata.
+  const portableDiscovery = useMemo(() => usesPortableCodexToolDiscovery({
+    toolDiscovery: draft.toolDiscovery,
+    compatibility: draft.compatibility,
+    models: draft.listed.map((model) => model.trim()).filter(Boolean),
+    modelMetadata: draft.modelMetadata,
+  }), [draft.toolDiscovery, draft.compatibility, draft.listed, draft.modelMetadata]);
   const addModel = (): void => {
     const model = newModel.trim();
     if (!model || draft.listed.includes(model)) {
@@ -1226,9 +1301,12 @@ function ProviderModels(props: {
                         {row.label ? <code>{row.id}</code> : null}
                         <span className="codex-provider-models__muted">
                           {metadata.contextWindow ? `${metadata.contextWindow.toLocaleString("en-US")} tokens advertised` : "Context unknown"}
-                          {" · "}{draft.toolDiscovery === "portable"
-                            ? metadata.supportsPortableDiscovery ? "Portable discovery verified" : "Portable discovery not verified"
-                            : draft.compatibility === "bonsai" || metadata.supportsSearchTool === true ? "Tool discovery enabled" : "Tool discovery not enabled"}
+                          {draft.harnesses.includes("codex") ? (
+                            <>
+                              {" · "}
+                              {providerModelDiscoveryLabel(draft, portableDiscovery, metadata.supportsPortableDiscovery)}
+                            </>
+                          ) : null}
                         </span>
                       </span>
                     </th>
@@ -1516,23 +1594,40 @@ function providerChips(
         : "Also lists the models the endpoint reports",
     });
   }
-  const support = verdict?.support ?? "both";
-  if (harness === "opencode") {
-    chips.push(
-      support === "opencode-only"
+  const runsOnCodex = providerRunsOnHarness(provider, "codex");
+  const runsOnOpenCode = providerRunsOnHarness(provider, "opencode");
+  if (runsOnOpenCode && !runsOnCodex) {
+    // Pinned to OpenCode, but the last test found only Codex could use it.
+    chips.push(verdict?.support === "codex-only"
+      ? { key: "harness", label: "OpenCode only", tone: "warn", title: verdict.note ?? "Runs on OpenCode only, but /chat/completions failed at the last test" }
+      : harness === "opencode"
         ? { key: "harness", label: "OpenCode only", tone: "muted", title: verdict?.note }
-        : support === "codex-only"
-          ? { key: "harness", label: "Codex only", tone: "warn", title: verdict?.note ?? "/chat/completions failed at the last test" }
-          : { key: "harness", label: "also on Codex", tone: "muted" },
-    );
+        : { key: "harness", label: "OpenCode only", tone: "muted", title: "Runs on OpenCode only. Edit to enable on Codex." });
+  } else if (runsOnCodex && !runsOnOpenCode) {
+    chips.push(verdict?.support === "opencode-only"
+      ? { key: "harness", label: "Codex only", tone: "warn", title: verdict.note ?? "Runs on Codex only, but /responses failed at the last test" }
+      : harness === "codex"
+        ? { key: "harness", label: "Codex only", tone: "muted", title: verdict?.note }
+        : { key: "harness", label: "Codex only", tone: "muted", title: "Runs on Codex only. Edit to enable on OpenCode." });
   } else {
-    chips.push(
-      support === "opencode-only"
-        ? { key: "harness", label: "OpenCode only", tone: "warn", title: verdict?.note ?? "/responses failed at the last test" }
-        : support === "codex-only"
-          ? { key: "harness", label: "Codex only", tone: "muted", title: verdict?.note }
-          : { key: "harness", label: "Codex + OpenCode", tone: "muted" },
-    );
+    const support = verdict?.support ?? "both";
+    if (harness === "opencode") {
+      chips.push(
+        support === "opencode-only"
+          ? { key: "harness", label: "OpenCode only", tone: "muted", title: verdict?.note }
+          : support === "codex-only"
+            ? { key: "harness", label: "Codex only", tone: "warn", title: verdict?.note ?? "/chat/completions failed at the last test" }
+            : { key: "harness", label: "also on Codex", tone: "muted" },
+      );
+    } else {
+      chips.push(
+        support === "opencode-only"
+          ? { key: "harness", label: "OpenCode only", tone: "warn", title: verdict?.note ?? "/responses failed at the last test" }
+          : support === "codex-only"
+            ? { key: "harness", label: "Codex only", tone: "muted", title: verdict?.note }
+            : { key: "harness", label: "Codex + OpenCode", tone: "muted" },
+      );
+    }
   }
   chips.push(provider.local
     ? { key: "price", label: "local · free", tone: "muted" }
@@ -1661,6 +1756,41 @@ function draftFromImport(
   };
 }
 
+type RunsOnSegmentValue = "both" | "codex" | "opencode";
+
+const HARNESS_LABELS: Record<ModelProviderHarness, string> = { codex: "Codex", opencode: "OpenCode" };
+
+/**
+ * A warning when the operator's Runs on choice includes a harness the last
+ * connection test found cannot use the endpoint.
+ */
+function runsOnTestConflict(
+  harnesses: readonly ModelProviderHarness[],
+  result: CodexModelProviderTestResult | undefined,
+  providerName: string | undefined,
+): string | undefined {
+  if (!result) return undefined;
+  const suggested = suggestedHarnessesFromTestVerdict(evaluateCodexModelProviderTestVerdict(result, providerName));
+  if (!suggested) return undefined;
+  const failing = harnesses.filter((harness) => !suggested.includes(harness));
+  if (!failing.length) return undefined;
+  return `The last test found ${failing.map((harness) => HARNESS_LABELS[harness]).join(" and ")} can't use this endpoint. Its models may fail there.`;
+}
+
+function harnessesToSegmentValue(harnesses: readonly ModelProviderHarness[]): RunsOnSegmentValue {
+  const hasCodex = harnesses.includes("codex");
+  const hasOpenCode = harnesses.includes("opencode");
+  if (hasCodex && !hasOpenCode) return "codex";
+  if (!hasCodex && hasOpenCode) return "opencode";
+  return "both";
+}
+
+function segmentValueToHarnesses(value: RunsOnSegmentValue): ModelProviderHarness[] {
+  if (value === "codex") return ["codex"];
+  if (value === "opencode") return ["opencode"];
+  return ["codex", "opencode"];
+}
+
 function emptyDraft(): ProviderDraft {
   return {
     name: "",
@@ -1674,6 +1804,8 @@ function emptyDraft(): ProviderDraft {
     local: false,
     contextWindowCap: "",
     rates: {},
+    harnesses: ["codex", "opencode"],
+    harnessesEdited: false,
   };
 }
 
@@ -1703,6 +1835,8 @@ function draftFromProvider(provider: DesktopCodexModelProvider): ProviderDraft {
     toolDiscovery: provider.toolDiscovery,
     catalogPath: provider.catalogPath,
     modelMetadata: provider.modelMetadata,
+    harnesses: resolveModelProviderHarnesses(provider),
+    harnessesEdited: true,
   };
 }
 
@@ -1726,7 +1860,13 @@ function applyPatch(
     || (patch.removeKey !== undefined && patch.removeKey !== draft.removeKey)) {
     next.modelMetadata = undefined;
   }
-  if (patch.baseUrl !== undefined && patch.baseUrl !== draft.baseUrl) next.testModel = undefined;
+  if (patch.baseUrl !== undefined && patch.baseUrl !== draft.baseUrl) {
+    next.testModel = undefined;
+    if (draft.harnessesSuggestedFromTest && !draft.harnessesEdited) {
+      next.harnesses = ["codex", "opencode"];
+    }
+    next.harnessesSuggestedFromTest = undefined;
+  }
   if (patch.name !== undefined && !next.idEdited && !next.existingId) {
     next.id = slugifyProviderId(patch.name);
   }
@@ -1764,6 +1904,8 @@ function providerFromDraft(draft: ProviderDraft, discovered: readonly CodexProvi
       });
     }
   }
+  const resolvedHarnesses = resolveModelProviderHarnesses({ harnesses: draft.harnesses });
+  const harnesses = resolvedHarnesses.length < 2 ? resolvedHarnesses : undefined;
   return {
     id: draft.id.trim(),
     name: draft.name.trim() || draft.id.trim(),
@@ -1778,16 +1920,31 @@ function providerFromDraft(draft: ProviderDraft, discovered: readonly CodexProvi
     ...(draft.modelMetadata?.length ? { modelMetadata: draft.modelMetadata } : {}),
     ...(contextWindowCap === undefined ? {} : { contextWindowCap }),
     ...(draft.apiKeyId ? { apiKeyId: draft.apiKeyId } : {}),
+    ...(harnesses ? { harnesses } : {}),
   };
+}
+
+function normalizeProviderForDirtyCheck(provider: CodexModelProviderSettings): CodexModelProviderSettings {
+  const resolved = resolveModelProviderHarnesses(provider);
+  const { harnesses: _harnesses, ...rest } = provider;
+  return resolved.length < 2 ? { ...rest, harnesses: resolved } : rest;
 }
 
 function isDraftDirty(draft: ProviderDraft, saved: DesktopCodexModelProvider | undefined): boolean {
   if (draft.removeKey) return true;
   if (!saved) {
-    return Boolean(draft.name.trim() || draft.id.trim() || draft.baseUrl.trim() || draft.listed.length || draft.apiKeyId);
+    return Boolean(
+      draft.name.trim()
+      || draft.id.trim()
+      || draft.baseUrl.trim()
+      || draft.listed.length
+      || draft.apiKeyId
+      || resolveModelProviderHarnesses({ harnesses: draft.harnesses }).length < 2,
+    );
   }
   try {
-    return JSON.stringify(providerFromDraft(draft)) !== JSON.stringify(stripKeyState(saved));
+    return JSON.stringify(normalizeProviderForDirtyCheck(providerFromDraft(draft)))
+      !== JSON.stringify(normalizeProviderForDirtyCheck(stripKeyState(saved)));
   } catch {
     // A rate that does not parse is an edit.
     return true;
@@ -1799,28 +1956,49 @@ function stripKeyState(provider: DesktopCodexModelProvider): CodexModelProviderS
   return settings;
 }
 
-/** A saved provider's models from the owner's Codex summary. */
+/** A saved provider's models from the owner's Codex or OpenCode summary. */
 function savedProviderCatalog(
   backends: readonly BackendSummary[] | undefined,
   provider: Pick<DesktopCodexModelProvider, "id" | "baseUrl">,
 ): ProviderCatalog {
   const providerId = provider.id;
   const codex = backends?.find((backend) => backend.kind === "codex");
+  const opencode = backends?.find((backend) => backend.kind === "acp:opencode");
+  const codexState = codex?.codexModelProviders?.find((state) => state.id === providerId);
+  const openCodeState = opencode?.openCodeModelProviders?.find(
+    (state) => state.source === "provider" && state.id === providerId,
+  );
+  const codexModels = (codex?.launchpadOptions?.models ?? []).flatMap((model): CodexProviderCatalogModel[] => {
+    const parsed = parseCodexProviderModelId(model.id);
+    if (parsed.providerId !== providerId) return [];
+    return [{
+      id: parsed.model,
+      ...(model.label && model.label !== parsed.model ? { label: model.label } : {}),
+      ...(model.reasoningEfforts?.length ? { reasoningEfforts: [...model.reasoningEfforts] } : {}),
+      ...(model.defaultReasoningEffort ? { defaultReasoningEffort: model.defaultReasoningEffort } : {}),
+      ...(model.supportsImage === undefined ? {} : { supportsImage: model.supportsImage }),
+      ...(model.contextWindow === undefined ? {} : { contextWindow: model.contextWindow }),
+    }];
+  });
+  const openCodeModels = codexModels.length > 0
+    ? []
+    : (opencode?.launchpadOptions?.models ?? []).flatMap((model): CodexProviderCatalogModel[] => {
+        if ((model.providerId ?? openCodeProviderIdOfModel(model.id)) !== providerId) return [];
+        const slash = model.id.indexOf("/");
+        const upstreamId = slash > 0 ? model.id.slice(slash + 1) : model.id;
+        return [{
+          id: upstreamId,
+          ...(model.label && model.label !== upstreamId ? { label: model.label } : {}),
+          ...(model.reasoningEfforts?.length ? { reasoningEfforts: [...model.reasoningEfforts] } : {}),
+          ...(model.defaultReasoningEffort ? { defaultReasoningEffort: model.defaultReasoningEffort } : {}),
+          ...(model.supportsImage === undefined ? {} : { supportsImage: model.supportsImage }),
+          ...(model.contextWindow === undefined ? {} : { contextWindow: model.contextWindow }),
+        }];
+      });
   return {
     baseUrl: provider.baseUrl,
-    state: codex?.codexModelProviders?.find((state) => state.id === providerId),
-    models: (codex?.launchpadOptions?.models ?? []).flatMap((model): CodexProviderCatalogModel[] => {
-      const parsed = parseCodexProviderModelId(model.id);
-      if (parsed.providerId !== providerId) return [];
-      return [{
-        id: parsed.model,
-        ...(model.label && model.label !== parsed.model ? { label: model.label } : {}),
-        ...(model.reasoningEfforts?.length ? { reasoningEfforts: [...model.reasoningEfforts] } : {}),
-        ...(model.defaultReasoningEffort ? { defaultReasoningEffort: model.defaultReasoningEffort } : {}),
-        ...(model.supportsImage === undefined ? {} : { supportsImage: model.supportsImage }),
-        ...(model.contextWindow === undefined ? {} : { contextWindow: model.contextWindow }),
-      }];
-    }),
+    state: codexState ?? openCodeState,
+    models: codexModels.length > 0 ? codexModels : openCodeModels,
   };
 }
 
@@ -1880,6 +2058,19 @@ export function providerModelSource(
     line: `${countModels(discovered)} from GET /models${state.truncated ? " (more not loaded)" : ""}${read}`,
     refreshable: true,
   };
+}
+
+/** One model's tool discovery status, given the provider-wide routing decision. */
+function providerModelDiscoveryLabel(
+  draft: Pick<ProviderDraft, "toolDiscovery">,
+  portable: boolean,
+  portableVerified: boolean | undefined,
+): string {
+  if (!portable) return "Tool discovery enabled";
+  if (draft.toolDiscovery === "portable") {
+    return portableVerified ? "Portable discovery verified" : "Portable discovery not verified";
+  }
+  return portableVerified ? "Portable discovery verified (default)" : "Portable discovery (default, not verified)";
 }
 
 type ProviderModelRow = CodexProviderCatalogModel & {

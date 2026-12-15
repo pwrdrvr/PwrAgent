@@ -14,6 +14,7 @@ import {
   TOOL_OUTPUT_WARNING_CHARS,
   toolOutputWarningChars,
 } from "@pwragent/shared/contracts/tool-output-incidents";
+import { unwrapAutomaticTokenMiserCommand } from "@pwragent/shared/command-action-labels";
 import { DESKTOP_TOOL_OUTPUT_ALERT_POLICY_DEFAULT } from "@pwragent/shared/contracts/settings";
 import { redactCommandText } from "../util/redact-command-text";
 import { gatewayInvocationName } from "../mcp-connections/mcp-gateway-attribution";
@@ -1322,7 +1323,12 @@ function normalizeToolInvocationStatus(params: {
 }
 
 function normalizeShellCommand(command: string | undefined): string | undefined {
-  const trimmed = command?.replace(/\s+/g, " ").trim();
+  if (!command) {
+    return undefined;
+  }
+  const unwrapped = unwrapAutomaticTokenMiserCommand(command);
+  const source = unwrapped !== undefined ? unwrapped : command;
+  const trimmed = source.replace(/\s+/g, " ").trim();
   if (!trimmed) {
     return undefined;
   }

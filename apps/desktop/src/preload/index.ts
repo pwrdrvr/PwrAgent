@@ -295,8 +295,18 @@ import type {
   RemoveNavigationDirectoryRequest,
   RemoveNavigationDirectoryResponse,
 } from "@pwragent/shared/contracts/navigation";
-import type { SetProjectCheckoutGroupRequest } from "@pwragent/shared/contracts/navigation";
-import { NAVIGATION_SET_PROJECT_CHECKOUT_GROUP_CHANNEL } from "../shared/ipc";
+import type {
+  MoveProjectPreflightRequest,
+  MoveProjectPreflightResponse,
+  MoveProjectRequest,
+  MoveProjectResponse,
+  SetProjectCheckoutGroupRequest,
+} from "@pwragent/shared/contracts/navigation";
+import {
+  NAVIGATION_MOVE_PROJECT_CHANNEL,
+  NAVIGATION_PREFLIGHT_MOVE_PROJECT_CHANNEL,
+  NAVIGATION_SET_PROJECT_CHECKOUT_GROUP_CHANNEL,
+} from "../shared/ipc";
 import { contextBridge, ipcRenderer, webUtils } from "electron";
 import {
   DEFAULT_NAVIGATION_BROWSE_MODE,
@@ -3862,6 +3872,10 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke(NAVIGATION_REMOVE_DIRECTORY_CHANNEL, request),
   setProjectCheckoutGroup: async (request: SetProjectCheckoutGroupRequest): Promise<void> =>
     await ipcRenderer.invoke(NAVIGATION_SET_PROJECT_CHECKOUT_GROUP_CHANNEL, request),
+  preflightMoveProject: async (request: MoveProjectPreflightRequest): Promise<MoveProjectPreflightResponse> =>
+    await ipcRenderer.invoke(NAVIGATION_PREFLIGHT_MOVE_PROJECT_CHANNEL, request),
+  moveProject: async (request: MoveProjectRequest): Promise<MoveProjectResponse> =>
+    await ipcRenderer.invoke(NAVIGATION_MOVE_PROJECT_CHANNEL, request),
   getNavigationLaunchpadConfig: async (
     request: NavigationLaunchpadConfigRequest,
     consumerId?: string,

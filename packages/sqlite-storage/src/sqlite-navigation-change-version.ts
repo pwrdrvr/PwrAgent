@@ -4,6 +4,7 @@ import { sqliteThreadChangeVersion } from "./sqlite-thread-change-version";
 
 const versions = new WeakMap<Database.Database, { owner: number; viewer: number }>();
 export const PROJECT_CHECKOUT_GROUPS_META_KEY = "project-checkout-groups";
+export const PROJECT_PATH_REDIRECTS_META_KEY = "project-path-redirects";
 const OWNER_NAVIGATION_TABLES = [
   "directory_launchpads", "directory_overlay",
   "directory_git_status", "thread_git_working_state",
@@ -104,7 +105,7 @@ function ensureNavigationVersion(db: Database.Database): { owner: number; viewer
     for (const operation of ["INSERT", "UPDATE", "DELETE"]) {
       const references = operation === "INSERT" ? ["NEW"] : operation === "DELETE" ? ["OLD"] : ["OLD", "NEW"];
       const predicate = references.map((row) =>
-        `${row}.key IN ('navigation-unread-baseline-v2', '${PROJECT_CHECKOUT_GROUPS_META_KEY}')`).join(" OR ");
+        `${row}.key IN ('navigation-unread-baseline-v2', '${PROJECT_CHECKOUT_GROUPS_META_KEY}', '${PROJECT_PATH_REDIRECTS_META_KEY}')`).join(" OR ");
       db.exec(`CREATE TEMP TRIGGER pwragent_navigation_meta_${operation.toLowerCase()}
         AFTER ${operation} ON main.meta WHEN ${predicate}
         BEGIN SELECT pwragent_navigation_changed(); END`);

@@ -56,7 +56,7 @@ export function isStreamNoticeEvent(
 /** Structured App Server errors describe upstream retries; stdio can remain healthy. */
 export function resolveCodexStreamNotice(
   signal: CodexStreamSignal,
-  notices: readonly AppNoticeToastNotice[],
+  notices: readonly AppNoticeToastNotice[] | ReadonlyMap<string, AppNoticeToastNotice>,
 ): { notice: AppNoticeToastNotice } | { dismissId: string } | undefined {
   const { method, params } = signal.notification;
   if (!isCodexStreamNoticeMethod(method)) return undefined;
@@ -81,8 +81,6 @@ export function resolveCodexStreamNotice(
   const provider = backend === "codex" ? "Codex" : formatBackendLabel(backend);
   const owner = signal.errorNoticeContext;
   const threadLabel = owner?.title ?? signal.threadLabel;
-  const current = notices.find((notice) => notice.id === id);
-
   if (method === "error" || method === "warning") {
     const error = params.error && typeof params.error === "object"
       ? params.error as Record<string, unknown>
@@ -145,6 +143,7 @@ export function resolveCodexStreamNotice(
     };
   }
 
+  const current = "get" in notices ? notices.get(id) : notices.find((notice) => notice.id === id);
   if (!current || current.autoDismiss !== false) return undefined;
   if (method === "turn/failed" || method === "turn/cancelled") {
     return { dismissId: id };

@@ -247,6 +247,7 @@ import {
 } from "@pwragent/shared/codex-environment-action-runs";
 import { usageLimitProviderForBackend } from "@pwragent/shared/contracts/usage-activity";
 import {
+  AlertCircleIcon,
   ArrowUpIcon,
   BranchIcon,
   CheckIcon,
@@ -320,7 +321,6 @@ import { isSameWorktreeSubthreadLaunchpad } from "../../lib/subthread-launchpads
 import {
   buildDirectoryReferenceInsertText,
   buildDirectoryReferenceMarkdown,
-  buildDirectoryReferenceTooltip,
   buildFileReferenceTooltip,
   fileLabelFromPath,
   findDirectoryReferenceTrigger,
@@ -473,6 +473,10 @@ import {
 import { providerPickerDropdownOptions } from "./provider-picker-options";
 import { ReferencePicker, type ReferencePickerFile } from "./ReferencePicker";
 import { isSkillOriginShortcut, SkillOriginChip, useSkillOriginCard } from "./SkillOriginChip";
+import { isDirectoryMissing } from "./DirectoryReferenceCard";
+import { useComposerProjectFolders } from "./useComposerProjectFolders";
+import { directoryLabelHints } from "../../lib/directory-label-hints";
+import type { MoveProjectTarget } from "../navigation/MoveProjectDialog";
 import { REMOTE_NATIVE_PICKER_TOOLTIP } from "./native-picker-boundary";
 import {
   canPushToRemoteTarget,
@@ -598,6 +602,17 @@ export type ComposerProps = {
    * AppNoticeToast stack in App.tsx.
    */
   onShowNotice?: (notice: AppNoticeToastNotice) => void;
+  /**
+   * Opens Move or Relink Project for a project whose folder is referenced
+   * here: from a missing folder's card, and from the new-thread notice that
+   * the launchpad's folder is gone.
+   */
+  onMoveProject?: (
+    directory: MoveProjectTarget,
+    returnFocus?: HTMLElement | null,
+  ) => void;
+  /** Show in Finder (or the platform's file manager) for a referenced folder. */
+  onRevealPath?: (path: string, label: string) => void;
   onProviderSelected?: (
     backend: NavigationLaunchpadDraft["backend"],
   ) => BackendSummary | undefined | Promise<BackendSummary | undefined>;
@@ -3647,6 +3662,8 @@ function useComposerController(props: ComposerProps) {
     setWorktreeHandoffStrategy,
     leaveLocalBranch,
     setLeaveLocalBranch,
+    leaveSourceBranch,
+    setLeaveSourceBranch,
     newLocalBranch,
     setNewLocalBranch,
     pickedFreshBaseRef,
@@ -3995,6 +4012,8 @@ function useComposerController(props: ComposerProps) {
       setWorktreeHandoffStrategy,
       leaveLocalBranch,
       setLeaveLocalBranch,
+      leaveSourceBranch,
+      setLeaveSourceBranch,
       newLocalBranch,
       setNewLocalBranch,
       pickedFreshBaseRef,
@@ -4405,6 +4424,8 @@ function useComposerController(props: ComposerProps) {
       setWorktreeHandoffStrategy,
       leaveLocalBranch,
       setLeaveLocalBranch,
+      leaveSourceBranch,
+      setLeaveSourceBranch,
       newLocalBranch,
       setNewLocalBranch,
       pickedFreshBaseRef,
@@ -6437,6 +6458,9 @@ function useComposerController(props: ComposerProps) {
       : undefined,
     skills: props.skills,
   });
+  // The folder card and the launchpad's folder notice. A peer's folders are
+  // paths on that machine: no file manager here, and no move from here.
+  const directoryReferenceCard = useComposerProjectFolders(props, filesystemFederationTarget?.scope !== "remote");
   const slashCommandSuggestions = useMemo(() => {
     const commands =
       props.providerCommands?.filter((command) =>
@@ -6488,6 +6512,17 @@ function useComposerController(props: ComposerProps) {
       mentionNavigation.ownerRankedDirectoryQuery,
     );
   }, [mentionNavigation.directories, mentionNavigation.instances, mentionNavigation.ownerRankedDirectoryQuery, directoryRefTrigger]);
+  const directoryRefHints = useMemo(
+    () => directoryLabelHints(filteredDirectoryRefs.flatMap((directory) =>
+      directory.kind === "instance"
+        ? []
+        : [{
+          key: directory.key,
+          label: formatDirectoryDisplayLabel(directory) ?? directory.label,
+          path: directory.path,
+        }])),
+    [filteredDirectoryRefs],
+  );
   const {
     hasSeenPullRequests: hasSeenHashPullRequests,
     numericOrder: hashNumericOrder,
@@ -12378,6 +12413,7 @@ function useComposerController(props: ComposerProps) {
     openWorkspaceApplication,
     handoffDisabled,
     handoffWorktreeLock,
+    leaveSourceBranchOptions,
     dismissAutocomplete,
     handleAutocompleteKeyDown,
     composerDisabled,
@@ -12982,40 +13018,6 @@ function useComposerController(props: ComposerProps) {
           : [],
       [props.launchpad, props.directory],
     );
-    const launchpadBranchStatusError =
-      props.launchpad?.directoryKind === "directory" &&
-      !isSameWorktreeSubthreadLaunchpad(props.launchpad.directoryKey) &&
-      props.directory?.gitStatus?.syncState === "status-unavailable"
-        ? props.directory.gitStatus.statusUnavailableReason ??
-          "Git did not return branch information."
-        : undefined;
-    const launchpadBranchStatusDirectoryKey = props.launchpad?.directoryKey;
-    const launchpadBranchStatusDirectoryLabel = props.launchpad?.directoryLabel;
-    const showLaunchpadBranchStatusNotice = props.onShowNotice;
-    useEffect(() => {
-      if (
-        !launchpadBranchStatusError ||
-        !launchpadBranchStatusDirectoryKey ||
-        !launchpadBranchStatusDirectoryLabel ||
-        !showLaunchpadBranchStatusNotice
-      ) {
-        return;
-      }
-
-      showLaunchpadBranchStatusNotice({
-        autoDismiss: false,
-        id: `launchpad-branches-unavailable:${launchpadBranchStatusDirectoryKey}:${launchpadBranchStatusError}`,
-        title: "Branches unavailable",
-        message: `PwrAgent couldn't load branches for ${launchpadBranchStatusDirectoryLabel}.`,
-        detail: launchpadBranchStatusError,
-        tone: "warning",
-      });
-    }, [
-      launchpadBranchStatusError,
-      launchpadBranchStatusDirectoryKey,
-      launchpadBranchStatusDirectoryLabel,
-      showLaunchpadBranchStatusNotice,
-    ]);
     const launchpadCodexEnvironmentOptions =
       props.launchpad?.codexEnvironmentOptions ?? [];
     const selectedCodexEnvironment = launchpadCodexEnvironmentOptions.find(
@@ -13179,11 +13181,30 @@ function useComposerController(props: ComposerProps) {
       && !sourceWorktreeIsExternal
       && (handoffDialog === "worktree-to-local"
         || (fromWorktreeToNew && localHandoffStrategy !== "fresh-from-base")));
+    // Every handoff out of a worktree reads it, so one created outside
+    // PwrAgent still offers the branches it was on; only archiving shows a lock.
+    const handoffLeavesWorktree = threadWorkspace?.mode === "worktree"
+      && (handoffDialog === "worktree-to-local" || fromWorktreeToNew);
     const handoffWorktreeLock = useHandoffWorktreeLock({
       desktopApi: props.desktopApi,
       thread: props.thread,
-      worktreePath: handoffArchivesSource ? threadWorkspace?.sourcePath : undefined,
+      worktreePath: handoffLeavesWorktree ? threadWorkspace?.sourcePath : undefined,
+      archives: handoffArchivesSource,
     });
+    // Only while its picker shows: every directory refresh would otherwise
+    // walk the whole branch list in every mounted composer.
+    const showsLeaveSourcePicker = fromWorktreeToNew && localHandoffStrategy === "move-branch";
+    const leaveSourceBranchOptions = useMemo(
+      () =>
+        showsLeaveSourcePicker
+          ? buildLeaveSourceWorktreeBranchPickerOptions({
+            currentBranch: sourceBranch,
+            directory: props.directory,
+            recentBranches: handoffWorktreeLock.recentBranches,
+          })
+          : [],
+      [showsLeaveSourcePicker, sourceBranch, props.directory, handoffWorktreeLock.recentBranches],
+    );
     const openHandoffDialog = (
       direction: HandoffThreadWorkspaceRequest["direction"]
     ): void => {
@@ -13200,6 +13221,7 @@ function useComposerController(props: ComposerProps) {
       if (direction === "local-to-worktree" || direction === "worktree-to-worktree") {
         setLocalHandoffStrategy("detached-changes");
         setLeaveLocalBranch(branchOptions[0] ?? "");
+        setLeaveSourceBranch("HEAD");
         setNewLocalBranch(buildHandoffBranchSuggestion(sourceBranch));
         setFreshBaseRef("");
         setFreshBranchName("");
@@ -13270,6 +13292,9 @@ function useComposerController(props: ComposerProps) {
           sourceBranch,
           ...(handoffDialog === "local-to-worktree" && handoffStrategy === "move-branch"
             ? { leaveLocalBranch: leaveLocalBranch || undefined }
+            : {}),
+          ...(fromWorktreeToNew && handoffStrategy === "move-branch"
+            ? { leaveSourceBranch: leaveSourceBranch || "HEAD" }
             : {}),
           ...(toNewWorktree && handoffStrategy === "new-branch"
             ? { newBranchName: (freshFromBase ? freshBranchName.trim() : newLocalBranch) || undefined }
@@ -14101,6 +14126,7 @@ function useComposerController(props: ComposerProps) {
       openWorkspaceApplication,
       handoffDisabled,
       handoffWorktreeLock,
+      leaveSourceBranchOptions,
       dismissAutocomplete,
       handleAutocompleteKeyDown,
       composerDisabled,
@@ -15729,6 +15755,14 @@ function useComposerController(props: ComposerProps) {
                       : formatDirectoryDisplayLabel(directory) ?? directory.label}
                     query={directoryRefTrigger?.query ?? ""}
                   />
+                  {directory.kind !== "instance" && directoryRefHints.has(directory.key) ? (
+                    <>
+                      {" "}
+                      <span className="directory-label-hint">
+                        {directoryRefHints.get(directory.key)}
+                      </span>
+                    </>
+                  ) : null}
                 </span>
                 <span className="composer__autocomplete-meta">
                   {directory.kind === "instance"
@@ -17398,22 +17432,50 @@ function useComposerController(props: ComposerProps) {
    * above the control row rather than in it.
    */
   function renderComposerDirectoryReferences(): ReactNode {
-    return referencedDirectories.length > 0 ? (
+    if (referencedDirectories.length === 0) return null;
+    // Two references with one name read apart by their parent folders.
+    const hints = directoryLabelHints(referencedDirectories.map((directory) => ({
+      key: directory.key,
+      label: directory.label,
+      path: directory.path,
+    })));
+    return (
       <div className="composer__directory-references" role="group" aria-label="Referenced folders">
-        {referencedDirectories.map((directory) => (
-          <span
-            key={directory.key}
-            className="composer__directory-reference tooltip-target"
-            data-tooltip={buildDirectoryReferenceTooltip(directory.path ?? "")}
-          >
-            <FolderIcon size={13} aria-hidden="true" />
-            <span className="composer__directory-reference-label">
-              {directory.label}
-            </span>
-          </span>
-        ))}
+        {referencedDirectories.map((directory) => {
+          const path = directory.path ?? "";
+          const hint = hints.get(directory.key);
+          const missing = isDirectoryMissing(directory);
+          const target = { path, label: directory.label, directory, ...(hint ? { hint } : {}) };
+          return (
+            <button
+              key={directory.key}
+              aria-describedby={directoryReferenceCard.describedBy(path)}
+              aria-expanded={directoryReferenceCard.isOpenFor(path)}
+              aria-label={`${directory.label}${hint ? ` ${hint}` : ""}${missing ? ", folder missing" : ""}`}
+              className="composer__directory-reference"
+              data-missing={missing ? "" : undefined}
+              type="button"
+              onClick={(event) => directoryReferenceCard.toggleFromPress(target, event.currentTarget)}
+              onPointerEnter={(event) => directoryReferenceCard.hoverAnchor(target, event.currentTarget)}
+              onPointerLeave={directoryReferenceCard.leaveAnchor}
+            >
+              {missing
+                ? <AlertCircleIcon size={13} aria-hidden="true" />
+                : <FolderIcon size={13} aria-hidden="true" />}
+              <span className="composer__directory-reference-label">
+                {directory.label}
+              </span>
+              {hint ? (
+                <>
+                  {" "}
+                  <span className="composer__directory-reference-hint">{hint}</span>
+                </>
+              ) : null}
+            </button>
+          );
+        })}
       </div>
-    ) : null;
+    );
   }
 
   function renderDictationButton(): ReactNode {
@@ -18014,6 +18076,19 @@ function useComposerController(props: ComposerProps) {
                       </label>
                     </>
                   ) : null}
+                  {fromWorktreeToNew && localHandoffStrategy === "move-branch" ? (
+                    <div className="workspace-handoff-dialog__field">
+                      <span aria-hidden="true">If another thread still uses this worktree, leave it on</span>
+                      <BranchPicker
+                        ariaLabel="If another thread still uses this worktree, leave it on"
+                        className="branch-picker--dialog"
+                        disabled={handoffSubmitting}
+                        options={leaveSourceBranchOptions}
+                        value={leaveSourceBranch}
+                        onChange={setLeaveSourceBranch}
+                      />
+                    </div>
+                  ) : null}
                   {handoffDialog === "local-to-worktree" && localHandoffStrategy === "move-branch" ? (
                     <div className="workspace-handoff-dialog__field">
                       <span aria-hidden="true">Leave current checkout on</span>
@@ -18088,6 +18163,10 @@ function useComposerController(props: ComposerProps) {
                         : "The current worktree stays on disk with its branch and its uncommitted changes."}
                   </p>
                 </>
+              ) : fromWorktreeToNew && localHandoffStrategy === "move-branch" ? (
+                <p className="workspace-handoff-dialog__note">
+                  The current worktree is archived with a checkpoint. If another thread still uses it, it stays on disk on the branch chosen above, and that thread keeps working there.
+                </p>
               ) : fromWorktreeToNew ? (
                 <p className="workspace-handoff-dialog__note">
                   The current worktree is archived with a checkpoint. Its branch stays where it is.
@@ -18360,12 +18439,15 @@ function useComposerController(props: ComposerProps) {
               onKeyDown={handleTiptapComposerKeyDown}
               onSkillChipPointerEnter={skillOriginCard.hoverAnchor}
               onSkillChipPointerLeave={skillOriginCard.leaveAnchor}
+              onDirectoryChipPointerEnter={directoryReferenceCard.hoverAnchor}
+              onDirectoryChipPointerLeave={directoryReferenceCard.leaveAnchor}
             />
           )}
           {/* One card for the picker's origin chips and the draft's `$skill`
             chips. It portals to the body, so where it sits here only decides
             that it outlives the picker. */}
           {skillOriginCard.cardNode}
+          {directoryReferenceCard.cardNode}
 
           {renderComposerAutocomplete()}
         </div>
@@ -19423,6 +19505,28 @@ function getLeaveLocalBranchOptions(params: {
     : candidates;
 
   return ["HEAD", ...new Set(ordered)];
+}
+
+/**
+ * Options for "leave old worktree on" when the current branch moves out of a
+ * worktree another thread still uses: Detached HEAD first (the default), then
+ * the branches that worktree was on before, then every other free branch.
+ */
+function buildLeaveSourceWorktreeBranchPickerOptions(params: {
+  currentBranch?: string;
+  directory?: NavigationDirectorySummary;
+  recentBranches?: string[];
+}): LaunchpadBranchOption[] {
+  const [detached, ...rest] = buildLeaveLocalBranchPickerOptions(params);
+  const byName = new Map(rest.map((option) => [option.name, option]));
+  const recent = (params.recentBranches ?? [])
+    .filter((name) => name && name !== "HEAD" && name !== params.currentBranch?.trim());
+  const recentNames = new Set(recent);
+  return [
+    ...(detached ? [detached] : []),
+    ...recent.map((name) => ({ ...(byName.get(name) ?? { name }), pinned: true, previous: true })),
+    ...rest.filter((option) => !recentNames.has(option.name)),
+  ];
 }
 
 /**

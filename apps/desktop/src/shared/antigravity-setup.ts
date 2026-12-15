@@ -1,4 +1,5 @@
 import type { AntigravityBillingDetectionStatus } from "@pwragent/shared/antigravity-billing";
+import type { AntigravityPlanStatus } from "./antigravity-plan";
 
 export type AntigravityRuntimeStatus =
   | { status: "unsupported" | "not-installed" }
@@ -28,6 +29,12 @@ export type AntigravitySetupRequest =
   /** Ask Google's manifest for the current release. Without `force`, an
    *  answer from the last few minutes is reused. */
   | { action: "check-update"; force?: boolean }
+  /** Open one ACP session and read the plan Antigravity reports. Without
+   *  `force`, a reading from the last few minutes is reused. A forced check
+   *  answers from knowledge taken after `notBefore` (default: the request),
+   *  so Settings re-reading a plan older than a later discovery can reuse
+   *  the owner's newer reading instead of starting Antigravity again. */
+  | { action: "check-plan"; force?: boolean; notBefore?: number }
   | { action: "start" | "wait" | "cancel" | "reopen" | "copy-link"; attemptId: string }
   | { action: "submit"; attemptId: string; code: string };
 
@@ -43,4 +50,6 @@ export type AntigravitySetupResult =
       billing?: AntigravityBillingDetectionStatus;
       expiresAt?: number;
       verifiedCommand?: string;
+      /** The last plan reading (on `read`, `check-plan`, and after sign-in). */
+      plan?: AntigravityPlanStatus;
     };

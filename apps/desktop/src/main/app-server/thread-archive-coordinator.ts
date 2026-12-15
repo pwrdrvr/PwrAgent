@@ -13,7 +13,7 @@ import { resolveOwnedMaintenanceCheckouts } from "./thread-owned-checkouts";
 import { mapMaintenanceAudit } from "./maintenance-audit-pool";
 import type { FleetChange } from "./archive-cleanup-fleet-index";
 import { ArchiveCleanupInventory, type ArchiveCleanupInventoryHost } from "./archive-cleanup-inventory";
-import type { HandoffSourceWorktreeAccess } from "./git-workspace-handoff-service";
+import { HandoffSourceKeptError, type HandoffSourceWorktreeAccess } from "./git-workspace-handoff-service";
 import { ArchiveRemovalNeedsFreshInventoryError, ArchiveWorkspaceAdmission, ArchiveWorkspaceOwnership, type ArchiveWorkspaceMutation, type ArchiveWorkspaceObservation } from "./archive-cleanup-workspace-scope";
 import { classifyDirectory } from "@pwragent/shared/directory-navigation";
 import { type DesktopCheckoutHibernationPolicy } from "@pwragent/shared/checkout-hibernation-policy";
@@ -79,6 +79,7 @@ import {
   parseThreadIdentityKey,
   isAcpBackendId,
 } from "@pwragent/shared/contracts/navigation";
+import { resolveProjectPathRedirect } from "@pwragent/shared/directory-navigation";
 import { type ThreadPullRequestWatchSummary } from "@pwragent/shared/contracts/thread-tools";
 import {
   type ThreadMaintenanceRunStage,
@@ -205,8 +206,8 @@ export type ThreadArchiveCoordinatorHandlers = Pick<RegistryHandlers, "messaging
  * reservations and pending started threads stay registry-owned.
  */
 export interface ThreadArchiveCoordinatorHost extends Pick<RegistryHostPorts,
-  "getCachedThreadSummary" | "getClient" | "publishLocalEvent" | "threadHasActiveTurn"
-  | "resolveThreadEnvironmentCwd" | "withCodexThreadClient" | "withGoalHibernation"
+  "getCachedThreadSummary" | "getClient" | "publishLocalEvent" | "readProjectPathRedirects"
+  | "threadHasActiveTurn" | "resolveThreadEnvironmentCwd" | "withCodexThreadClient" | "withGoalHibernation"
 >, ArchiveCleanupInventoryHost {
   deleteOwnedThreadAssets(owner: ThreadAssetOwner): Promise<void>;
   readonly codexBackgroundTerminals: ReadonlyMap<string, CodexBackgroundTerminal[]>;
@@ -247,7 +248,6 @@ export interface ThreadArchiveCoordinatorHost extends Pick<RegistryHostPorts,
     threadId: string;
   }): boolean;
   threadArchiveBusy(params: { backend: AppServerBackendKind; threadId: string }): ThreadBusyRefusal | undefined;
-
 }
 
 /**
@@ -1546,9 +1546,17 @@ export class ThreadArchiveCoordinator {
     restoringCurrentCheckout: boolean,
   ): Promise<void> {
     const key = buildThreadIdentityKey(identity.backend, identity.threadId);
+    const effectiveRepositoryPath = resolveProjectPathRedirect(
+      snapshot.repositoryPath,
+      this.host().readProjectPathRedirects?.(),
+    );
+    const effectiveSnapshot: WorktreeSnapshotSummary =
+      effectiveRepositoryPath !== snapshot.repositoryPath
+        ? { ...snapshot, repositoryPath: effectiveRepositoryPath }
+        : snapshot;
     const progress: ThreadHibernatedWorkspace = {
       ...describeHibernatedThreadWorkspace({ linkedDirectories: [{ id: "restore", kind: "worktree", label: "",
-        path: snapshot.repositoryPath, worktreePath: snapshot.worktreePath }], worktreeSnapshots: [snapshot],
+        path: effectiveRepositoryPath, worktreePath: effectiveSnapshot.worktreePath }], worktreeSnapshots: [effectiveSnapshot],
         codexEnvironmentRuntime: setupRuntime })!,
       restoring: true,
       restorePhase: "checkout",
@@ -1568,16 +1576,16 @@ export class ThreadArchiveCoordinator {
       } });
       throw new Error(message);
     };
-    const recreate = async (detachedAt?: string, fallbackMissingSources = false) => await this.withArchiveWorkspaceWrite([snapshot.worktreePath], async () =>
+    const recreate = async (detachedAt?: string, fallbackMissingSources = false) => await this.withArchiveWorkspaceWrite([effectiveSnapshot.worktreePath], async () =>
       await this.host().worktreeRecoveryService.recreate({
         ...identity,
-        repositoryPath: snapshot.repositoryPath,
-        worktreePath: snapshot.worktreePath,
-        checkpoint: { snapshotRef: snapshot.snapshotRef, snapshotCommit: snapshot.snapshotCommit, sourceHead: snapshot.sourceHead },
+        repositoryPath: effectiveRepositoryPath,
+        worktreePath: effectiveSnapshot.worktreePath,
+        checkpoint: { snapshotRef: effectiveSnapshot.snapshotRef, snapshotCommit: effectiveSnapshot.snapshotCommit, sourceHead: effectiveSnapshot.sourceHead },
         ...(fallbackMissingSources ? { fallbackMissingSources: true } : {}),
         ...(detachedAt
           ? { detached: true, startPoint: detachedAt }
-          : { branch: snapshot.sourceBranch, detached: !snapshot.sourceBranch, expectedHead: snapshot.sourceHead }),
+          : { branch: effectiveSnapshot.sourceBranch, detached: !effectiveSnapshot.sourceBranch, expectedHead: effectiveSnapshot.sourceHead }),
       }));
     let result = await recreate();
     const missingSources = identity.backend === "codex" && restoringCurrentCheckout && result.status === "failed"
@@ -1599,14 +1607,14 @@ export class ThreadArchiveCoordinator {
       // The checkout came back without its changes. Remove it again so the
       // snapshot stays the only copy and the next attempt starts clean.
       await removeManagedWorktree({
-        worktreePath: snapshot.worktreePath,
+        worktreePath: effectiveSnapshot.worktreePath,
         force: true,
-        git: async (args) => (await runGitCommand(snapshot.repositoryPath, args)).stdout,
+        git: async (args) => (await runGitCommand(effectiveRepositoryPath, args)).stdout,
       }).catch(() => {});
       return await fail("The saved changes did not apply to the restored checkout. They are kept in its snapshot.");
     }
     const restoredAt = Date.now();
-    await this.context.stores.archive.upsertWorktreeSnapshot({ ...identity, snapshot: { ...snapshot, state: "restored", restoredAt, detachedFrom } });
+    await this.context.stores.archive.upsertWorktreeSnapshot({ ...identity, snapshot: { ...effectiveSnapshot, state: "restored", restoredAt, detachedFrom } });
     this.checkoutRestoreFailures.delete(key);
     this.undeliveredCheckoutRestoreFailures.delete(key);
     backendRegistryLog.info("hibernated checkout restored", { ...identity, worktreePath: snapshot.worktreePath,
@@ -2884,9 +2892,9 @@ export class ThreadArchiveCoordinator {
         : await this.cleanupInventory.findThreadForArchiveCleanup(discovery);
       const { users, external } = await this.readCanonicalArchiveOwnership(inventory, worktreePath);
       if (users.some((thread) => thread.id !== identity.threadId || thread.source !== identity.backend)) {
-        throw new Error("The worktree is still used by another active thread.");
+        throw new HandoffSourceKeptError("shared", "The worktree is still used by another active thread.");
       }
-      if (external) throw new Error("The worktree is externally managed.");
+      if (external) throw new HandoffSourceKeptError("external", "The worktree is externally managed.");
       await scope.prepare(this.archiveWorkspaceMutationsFor(scope));
       assertExclusive();
       scope.reserve(this.archiveWorkspaceMutations());
@@ -2898,7 +2906,10 @@ export class ThreadArchiveCoordinator {
       } catch (error) {
         if (this.context.lifecycle.closed) throw error;
         this.archiveWorktreeRemovalAdmissions.delete(admission);
-        return await handoff({ keepReason: error instanceof Error ? error.message : String(error) });
+        return await handoff({
+          keepReason: error instanceof Error ? error.message : String(error),
+          keepKind: error instanceof HandoffSourceKeptError ? error.kind : "unverified",
+        });
       }
       return await handoff({
         assertExclusive,
@@ -4923,8 +4934,13 @@ export class ThreadArchiveCoordinator {
             if (isAcpBackendId(params.backend) && !candidate.snapshot) {
               throw new Error("No recovery snapshot is available for the missing ACP checkout.");
             }
-            const repositoryPath = candidate.repositoryPath;
-            const snapshot = candidate.snapshot;
+            const redirects = this.host().readProjectPathRedirects?.();
+            const repositoryPath = resolveProjectPathRedirect(candidate.repositoryPath, redirects);
+            const snapshot = candidate.snapshot
+              ? (resolveProjectPathRedirect(candidate.snapshot.repositoryPath, redirects) !== candidate.snapshot.repositoryPath
+                  ? { ...candidate.snapshot, repositoryPath }
+                  : candidate.snapshot)
+              : undefined;
             const restoredSnapshot = snapshot
               ? await this.withArchiveWorkspaceWrite([candidate.worktreePath], async () => await this.host().worktreeArchiveService.restore({
                   backend: params.backend,

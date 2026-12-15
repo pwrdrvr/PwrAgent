@@ -1024,7 +1024,7 @@ jobs:
         run: >-
           ${{ needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.unit_mode == 'selected'
           && format('pnpm exec node scripts/ci/run-pr-test-impact.mjs unit windows-renderer {0}', matrix.lane)
-          || format('pnpm exec vitest run --config vitest.workspace.mts --project desktop-renderer --project desktop-renderer-node --project messaging --project owner-core --project shared --shard={0}/2 --reporter=default --reporter=./scripts/ci/vitest-ci-reporter.mjs', matrix.lane) }}
+          || format('pnpm exec vitest run --config vitest.workspace.mts --project desktop-renderer --project desktop-renderer-node --project federation --project messaging --project owner-core --project shared --shard={0}/2 --reporter=default --reporter=./scripts/ci/vitest-ci-reporter.mjs', matrix.lane) }}
 
       - name: Verify the unit slice completed
         id: unit-completion

@@ -70,13 +70,17 @@ function codexOracleReady(
   managed: ManagedRuntimeProgress | undefined,
   login: CodexLoginObservation | undefined,
 ): boolean {
-  const picked = codex.discovery.candidates.find((candidate) =>
-    candidate.command === codex.discovery.selectedCommand);
-  const runtime = picked !== undefined
-    && picked.executable
+  // Discovery picks a command, not a list entry: the same command can be
+  // listed once per origin (env, config, automatic), and main names it only
+  // after one of those probes proved it. Without a name, its flag says.
+  const { selectedCommand } = codex.discovery;
+  const picks = codex.discovery.candidates.filter((candidate) => selectedCommand
+    ? candidate.command === selectedCommand
+    : candidate.selected);
+  const runtime = picks.some((picked) => picked.executable
     && Boolean(picked.version)
     && !picked.failureReason
-    && !picked.versionFailureReason;
+    && !picked.versionFailureReason);
   if (!runtime) return false;
   void managed;
   const profile = codex.profiles.profiles.find((candidate) => candidate.selected)
@@ -136,6 +140,25 @@ describe("harness setup status", () => {
   });
 
   it("Codex: green only with a working runtime, a signed-in profile and a healthy backend", () => {
+    // Seed 66795163: one command listed twice, its first probe failed and
+    // its second proved it. The oracle read only the first entry.
+    const listedTwice = (cached: boolean): CodexSnapshot => ({
+      path: { value: "", source: "default" },
+      discovery: {
+        selectedCommand: "/opt/homebrew/bin/codex",
+        candidates: [
+          {
+            command: "/opt/homebrew/bin/codex", source: "env", executable: false, selected: cached,
+            failureReason: "not executable",
+          },
+          {
+            command: "/opt/homebrew/bin/codex", source: "config", executable: true, selected: true, version: "0.130.0",
+          },
+        ],
+      },
+      profiles: { profileRoot: "/Users/me/.codex/profiles", effectiveCodexHome: "/Users/me/.codex", profiles: [] },
+    } as unknown as CodexSnapshot);
+    const signedIn: CodexLoginObservation = { kind: "ok", email: "someone@example.com" };
     fc.assert(fc.property(
       codexArb,
       codexBackendArb,
@@ -146,13 +169,19 @@ describe("harness setup status", () => {
         expectCoherent(status);
         expect(status.ready).toBe(codexOracleReady(codex, backend, managedProgress, login));
       },
-    ));
+    ), {
+      examples: [
+        [listedTwice(false), undefined, undefined, signedIn],
+        [listedTwice(true), undefined, undefined, signedIn],
+      ],
+    });
+    expect(codexSetupStatus({ codex: listedTwice(true), login: signedIn }).ready).toBe(true);
   });
 
   // Counterexamples the pre-change Settings got wrong, kept as examples.
   describe("examples", () => {
     const acpAgent = (
-      registryId: "grok" | "kimi" | "gemini" | "qwen",
+      registryId: "grok" | "kimi" | "gemini" | "qwen" | "antigravity",
       name: string,
       activeCommand: string,
       overrides: Partial<AcpAgentSettingsEntry> = {},
@@ -184,6 +213,27 @@ describe("harness setup status", () => {
       expect(status.action).toBe("terminal-sign-in");
       expect(currentSetupStep(status.steps)?.detail).toMatch(/xAI/);
       expect(currentSetupStep(status.steps)?.detail).toMatch(/separate from PwrAgent/i);
+    });
+
+    it("an Antigravity with no usable plan asks for the plan, not another sign-in", () => {
+      // Before: the plan refusal read as generic "Action required" with a
+      // button back to Google sign-in, which had already succeeded.
+      for (const lastDiscoveryError of [
+        "json-rpc error (-32000): billing plan selection is required; run 'agy login' or launch interactively to select a plan",
+        "json-rpc error (-32603): Personal plans are not allowed for this Google Account. Contact your administrator or choose another plan.",
+        'json-rpc error (-32000): GCP project "my-gcp-project" is not permitted by administrator policy (required: "acme-gemini-enterprise")',
+      ]) {
+        const status = acpSetupStatus(
+          acpAgent("antigravity", "Antigravity", "/Users/me/.pwragent/agents/antigravity/agy", {
+            lastDiscoveryError,
+            unavailableReason: "Antigravity needs a plan for this Google account.",
+          }),
+          { enabled: true },
+        );
+        expect(status).toMatchObject({ label: "Plan required", dot: "warn", ready: false, navChip: "plan" });
+        expect(status.action).toBe("choose-plan");
+        expect(currentSetupStep(status.steps)).toMatchObject({ id: "account", state: "next", label: "Choose a plan" });
+      }
     });
 
     it("a Kimi Code whose sign-in was refused offers terminal sign-in for Moonshot", () => {

@@ -86,6 +86,7 @@ import {
 import { type ThreadSpendAlert, type ThreadUsageLineRecord } from "@pwragent/shared/token-usage-pricing";
 import { type SubmitServerRequestRequest } from "@pwragent/shared/contracts/agent";
 import { Sidebar } from "./features/navigation/Sidebar";
+import { ProjectFolderActionsContext, useProjectMove } from "./features/navigation/useProjectMove";
 import type { ProjectRevealRequest } from "./features/navigation/DirectoriesList";
 import { isSubthreadLaunchpadDraft, pendingThreadTitleLine } from "./features/navigation/StartingThreadRow";
 import { isPendingThreadStartSelectionKey } from "./features/navigation/pending-thread-starts";
@@ -300,8 +301,10 @@ import { usePostOnboardingLaunchpad } from "./features/onboarding/usePostOnboard
 import { buildModelVerificationNotice } from "./features/notifications/model-verification-notice";
 import { QuitBlockerQueueToast } from "./features/notifications/QuitBlockerQueueToast";
 import { isStreamNoticeEvent } from "./features/notifications/codex-stream-notice";
+import { createCodexSystemErrorGate } from "./features/notifications/codex-system-error";
 import {
   appNoticeReducer,
+  findRelatedBackendNotice,
   syncAppNoticeFamily,
   INITIAL_APP_NOTICE_STATE,
 } from "./features/notifications/app-notice-state";
@@ -663,6 +666,8 @@ function DesktopAppShell(props: {
     appNoticeReducer,
     INITIAL_APP_NOTICE_STATE,
   );
+  const visibleNotices = useRef(appNotices);
+  useLayoutEffect(() => { visibleNotices.current = appNotices; }, [appNotices]);
   const {
     codexLoginProfile,
     setCodexLoginProfile,
@@ -1181,6 +1186,9 @@ function DesktopAppShell(props: {
       };
     }, [desktopApi, showAppNotice]);
 
+    const [codexErrors] = useState(createCodexSystemErrorGate);
+    useEffect(() => () => codexErrors.dispose(), [codexErrors]);
+
     // Surface backend turn failures + system errors as a durable toast. The
     // matching transcript entry (rendered from the thread overlay's
     // turnFailureLog) is the in-context record; this toast is the window-scoped
@@ -1225,11 +1233,14 @@ function DesktopAppShell(props: {
             skillQuestionsWarningDismissed:
               props.settings.snapshot?.experimental.codexSkillQuestionsWarningDismissed?.value,
             dismissedWarningIds: codexConfigWarningsDismissedRef.current,
-            threadLabel: labelForThread(
-              event.errorNoticeContext?.backend ?? event.backend,
-              event.errorNoticeContext?.threadId
-                ?? (typeof params.threadId === "string" ? params.threadId : undefined),
-            ),
+            // Progress reuses the original notice, including its thread link.
+            threadLabel: event.notification.method === "error" || event.notification.method === "warning"
+              ? labelForThread(
+                  event.errorNoticeContext?.backend ?? event.backend,
+                  event.errorNoticeContext?.threadId
+                    ?? (typeof params.threadId === "string" ? params.threadId : undefined),
+                )
+              : "",
           });
         }
         if (event.notification.method === "thread/pricing/updated") {
@@ -1530,13 +1541,23 @@ function DesktopAppShell(props: {
           if (notice) dispatchAppNotice({ type: "show", notice });
           return;
         }
+        if (event.backend === "codex" && (event.notification.method === "turn/started"
+          || event.notification.method === "turn/completed" || event.notification.method === "turn/cancelled")) {
+          const { threadId, turnId, turn } = event.notification.params;
+          const id = turnId ?? (turn && typeof turn === "object" && "id" in turn ? turn.id : undefined);
+          if (typeof id === "string" && id) {
+            const scope = turnFailureScopeKey("codex", threadId, instanceId);
+            if (event.notification.method === "turn/started") codexErrors.started(scope, id);
+            else codexErrors.finished(scope, id);
+          }
+        }
         // Params are cast explicitly: the AppServerNotification union is too
         // wide for the discriminant to narrow `params` reliably here.
         if (event.notification.method === "turn/failed") {
           const params = event.notification.params as {
             threadId?: string;
             turnId?: string;
-            turn?: { error?: { message?: unknown; recovery?: unknown; block?: unknown } };
+            turn?: { error?: { message?: unknown; recovery?: unknown; block?: unknown; codexErrorInfo?: unknown } };
           };
           const recovery = params.turn?.error?.recovery;
           // A peer on an older build forwards the text without the tag.
@@ -1554,11 +1575,15 @@ function DesktopAppShell(props: {
           };
           const noticeId = turnFailureNoticeId(identity);
           const scope = turnFailureScopeKey(identity.backend, identity.threadId, instanceId);
+          // Even an acknowledged replay can explain a pending status. The
+          // gate checks the turn ID before touching a newer turn's timer.
+          if (event.backend === "codex") codexErrors.detail(scope, identity.turnId);
           if (!turnFailureAcknowledgements.report(scope, noticeId, errorMessage)) return;
           dispatchAppNotice({
             type: "backend-error",
             signal: {
               kind: "turn-failed",
+              codexErrorInfo: params.turn?.error?.codexErrorInfo,
               onDismiss: () => {
                 if (!turnFailureAcknowledgements.dismiss(noticeId)) {
                   dispatchAppNotice({ type: "dismiss", id: noticeId });
@@ -1614,6 +1639,7 @@ function DesktopAppShell(props: {
             recoveryError?: string;
             waitingForThreadIds?: string[];
           };
+          codexErrors.detail(turnFailureScopeKey("codex", params.threadId, instanceId), params.turnId ?? "unknown");
           dispatchAppNotice({
             type: "backend-error",
             signal: {
@@ -1640,26 +1666,41 @@ function DesktopAppShell(props: {
           if (params.status?.type !== "systemError") {
             return;
           }
-          dispatchAppNotice({
+          const scope = event.backend === "codex" && params.threadId
+            ? turnFailureScopeKey("codex", params.threadId, instanceId) : undefined;
+          const signal = {
+            kind: "system-error" as const,
+            errorNoticeContext: event.errorNoticeContext,
+            originLabel: instanceId ? `Remote instance: ${instanceId}` : "This machine",
+            backend: event.backend,
+            instanceId,
+            threadId: params.threadId ?? "unknown",
+            turnId: scope ? codexErrors.activeTurn(scope) : undefined,
+            threadLabel: event.errorNoticeContext?.title?.trim() ?? "",
+          };
+          const show = () => dispatchAppNotice({
             type: "backend-error",
             signal: {
-              kind: "system-error",
-              errorNoticeContext: event.errorNoticeContext,
-              originLabel: instanceId ? `Remote instance: ${instanceId}` : "This machine",
-              backend: event.backend,
-              ...(instanceId ? { instanceId } : {}),
-              threadId: params.threadId ?? "unknown",
-              threadLabel: event.errorNoticeContext?.title?.trim() || labelForThread(
+              ...signal,
+              threadLabel: signal.threadLabel || labelForThread(
                 event.errorNoticeContext?.backend ?? event.backend,
                 event.errorNoticeContext?.threadId ?? params.threadId,
               ),
             },
           });
+          if (scope) {
+            // A dismissal during the delay must not resurrect this incident.
+            if (findRelatedBackendNotice(visibleNotices.current, signal)) return;
+            codexErrors.status(scope, show);
+          } else {
+            show();
+          }
           return;
         }
       });
     }, [
       acknowledgeThreadSpendAlert,
+      codexErrors,
       desktopApi,
       continueClaudeThreadInNewSession,
       onClaudeLogin,
@@ -3105,6 +3146,9 @@ function DesktopAppShell(props: {
       : undefined,
     [revealPath, showAppNotice],
   );
+  // Move or Relink Project: the Directories menu, a project's hover card, a
+  // missing folder's card in the composer, and the launchpad's notice.
+  const projectMove = useProjectMove(desktopApi, revealProjectPath, dismissAppNotice, navigation);
 
   const createThreadOnFederationTarget = async (
     instanceId: string,
@@ -4465,6 +4509,7 @@ function DesktopAppShell(props: {
       >
       <ThreadProvidersContext.Provider value={threadProviders}>
       <ThreadProviderCatalogsContext.Provider value={threadProviderCatalogs}>
+      <ProjectFolderActionsContext.Provider value={projectMove.actions}>
       <ThreadHandoffBandContext.Provider value={threadHandoffBand}>
       <ThreadMaintenanceLauncherContext.Provider value={canMaintainThreads ? openThreadMaintenance : undefined}>
       <ArchiveSettledLauncherContext.Provider value={settledRun.openArchiveSettled}>
@@ -4518,6 +4563,7 @@ function DesktopAppShell(props: {
           </LiveThreadHandoff>
         ) : null}
         {remoteProjectDialog}
+        {projectMove.dialog}
         {continueAfter ? (
           <ContinueAfterDialog
             key={`${continueAfter.thread.federation?.ref.target.scope === "remote" ? continueAfter.thread.federation.ref.target.instanceId : "local"}:${continueAfter.thread.source}:${continueAfter.thread.id}`}
@@ -4702,6 +4748,7 @@ function DesktopAppShell(props: {
             readOpenThreadContext={readOpenThreadContext}
             platform={desktopApi?.platform}
             onRevealPath={revealProjectPath}
+            onMoveProject={projectMove.actions.onMoveProject}
             checkFederationTargetProject={checkFederationTargetProject}
             onCreateThreadOnFederationTarget={createThreadOnFederationTarget}
             onSendThreadToMachine={listedThreadHandoffTargets.length > 0
@@ -5284,6 +5331,7 @@ function DesktopAppShell(props: {
       </ArchiveSettledLauncherContext.Provider>
       </ThreadMaintenanceLauncherContext.Provider>
       </ThreadHandoffBandContext.Provider>
+      </ProjectFolderActionsContext.Provider>
       </ThreadProviderCatalogsContext.Provider>
       </ThreadProvidersContext.Provider>
       </PullRequestMergeProvider>

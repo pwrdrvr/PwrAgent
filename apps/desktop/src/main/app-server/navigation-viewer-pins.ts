@@ -107,7 +107,14 @@ function mergePlaceholderRepositories(
       ...(incoming.repositoryKeys ? { repositoryKeys: incoming.repositoryKeys } : {}),
     };
   }
-  const added = incomingRepositories.filter((repository) => !existingRepositories.includes(repository));
+  const existingLower = new Set(existingRepositories.map((repository) => repository.toLowerCase()));
+  const added: string[] = [];
+  for (const repository of incomingRepositories) {
+    const lower = repository.toLowerCase();
+    if (existingLower.has(lower)) continue;
+    existingLower.add(lower);
+    added.push(repository);
+  }
   return added.length
     ? { ...existing, repositoryKeys: [...existing.repositoryKeys ?? [], ...added] }
     : existing;
@@ -171,14 +178,31 @@ export function attachRemoteThreadsToLocalDirectories(
       if (homeIndex === -1) {
         homeIndex = mergedDirectories.push(placeholder) - 1;
         lookup?.append(homeIndex);
+      } else {
+        const previous = mergedDirectories[homeIndex]!;
+        const updated = mergePlaceholderRepositories(previous, placeholder);
+        if (updated !== previous) {
+          mergedDirectories[homeIndex] = updated;
+          lookup?.update(homeIndex);
+        }
       }
     } else if (mergedDirectories[homeIndex]!.localAvailability === "unconfigured") {
-      // A later thread finds an earlier thread's placeholder by name. Only
-      // its home project's identity belongs there: a secondary link's name
-      // can match too, and the home repository is a different project.
+      // A later thread finds an earlier thread's placeholder by repository or
+      // name. Merge its home repository identity when either the placeholder
+      // key matches or their normalized repositories already overlap.
       const placeholder = remoteThreadPlaceholderDirectory(thread);
-      if (placeholder?.key === mergedDirectories[homeIndex]!.key) {
-        mergedDirectories[homeIndex] = mergePlaceholderRepositories(mergedDirectories[homeIndex]!, placeholder);
+      if (placeholder) {
+        const existingRepos = repositoriesOf(mergedDirectories[homeIndex]!).map((r) => r.toLowerCase());
+        const incomingRepos = repositoriesOf(placeholder).map((r) => r.toLowerCase());
+        const sharesRepository = incomingRepos.some((repo) => existingRepos.includes(repo));
+        if (placeholder.key === mergedDirectories[homeIndex]!.key || sharesRepository) {
+          const previous = mergedDirectories[homeIndex]!;
+          const updated = mergePlaceholderRepositories(previous, placeholder);
+          if (updated !== previous) {
+            mergedDirectories[homeIndex] = updated;
+            lookup?.update(homeIndex);
+          }
+        }
       }
     }
     // Every member counts, including one that found the placeholder by

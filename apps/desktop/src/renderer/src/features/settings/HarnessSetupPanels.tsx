@@ -25,6 +25,7 @@ import { useClaudeSignInMethod } from "./ClaudeSignInMethod";
 import type { OpenAiCodexInstall } from "./useOpenAiCodexInstall";
 import {
   ANTIGRAVITY_ACCOUNT_FIELD_ID,
+  ANTIGRAVITY_PLAN_FIELD_ID,
   ANTIGRAVITY_RUNTIME_FIELD_ID,
 } from "./AntigravitySetup";
 import { GROK_RUNTIME_FIELD_ID } from "./GrokSetup";
@@ -627,6 +628,16 @@ export function AcpSetupChecklist(props: {
               onClick={() => revealSettingsField(ANTIGRAVITY_ACCOUNT_FIELD_ID)}
             >
               Go to Google sign-in
+            </button>
+          </div>
+        ) : status.action === "choose-plan" && antigravity ? (
+          <div className="settings-inline-actions">
+            <button
+              type="button"
+              className="button button--primary"
+              onClick={() => revealSettingsField(ANTIGRAVITY_PLAN_FIELD_ID)}
+            >
+              Go to Plan
             </button>
           </div>
         ) : status.action === "check" ? (

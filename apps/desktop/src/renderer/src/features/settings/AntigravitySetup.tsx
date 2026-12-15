@@ -1,5 +1,11 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import type { AcpAgentSettingsEntry } from "@pwragent/shared/contracts/backend";
+import {
+  antigravityPlanNeedsAction,
+  antigravityPlanRefusal,
+  antigravityShownPlan,
+  type AntigravityPlanStatus,
+} from "../../../../shared/antigravity-plan";
 import type {
   AntigravityReleaseStatus,
   AntigravityRuntimeStatus,
@@ -7,13 +13,15 @@ import type {
   AntigravitySetupResult,
 } from "../../../../shared/antigravity-setup";
 import type { DesktopApi } from "../../lib/desktop-api";
-import { acpRelativeTime } from "./acp-agent-copy";
+import { acpRelativeTime, antigravityPlanCommand } from "./acp-agent-copy";
 import { antigravityRuntimeView, type AntigravityRuntimeView } from "./antigravity-runtime-view";
 import { ManagedRuntimeProgressStrip, useManagedRuntimeProgress } from "./ManagedRuntimeProgress";
+import { SettingsCopyValue } from "./SettingsCopyValue";
 import { SettingsField } from "./SettingsLayout";
 
 export const ANTIGRAVITY_RUNTIME_FIELD_ID = "settings-antigravity-runtime";
 export const ANTIGRAVITY_ACCOUNT_FIELD_ID = "settings-antigravity-account";
+export const ANTIGRAVITY_PLAN_FIELD_ID = "settings-antigravity-plan";
 type SignInStep = "opening" | "code" | "verifying";
 
 export function AntigravitySetup(props: {
@@ -37,6 +45,10 @@ export function AntigravitySetup(props: {
   const [expiresAt, setExpiresAt] = useState(0);
   const [seconds, setSeconds] = useState(0);
   const attempt = useRef<string | undefined>(undefined);
+  const [plan, setPlan] = useState<AntigravityPlanStatus>();
+  const [planChecking, setPlanChecking] = useState(false);
+  const [planError, setPlanError] = useState<string>();
+  const [readDone, setReadDone] = useState(false);
   const progress = useManagedRuntimeProgress(desktopApi, "antigravity", { installing });
   async function send(action: AntigravitySetupRequest): Promise<AntigravitySetupResult> {
     return await request?.(action).catch(() => ({
@@ -68,6 +80,8 @@ export function AntigravitySetup(props: {
       if (!current) return;
       if (result.ok) {
         setRuntime(result.runtime);
+        if (result.plan) setPlan(result.plan);
+        setReadDone(true);
         if (result.runtime && result.runtime.status !== "unsupported") {
           void checkForUpdatesRef.current(false);
         }
@@ -102,6 +116,23 @@ export function AntigravitySetup(props: {
     const timer = window.setInterval(update, 1_000);
     return () => window.clearInterval(timer);
   }, [expiresAt, step]);
+
+  async function checkPlan(force: boolean, notBefore?: number): Promise<void> {
+    setPlanChecking(true);
+    setPlanError(undefined);
+    const result = await send({ action: "check-plan", force, ...(notBefore !== undefined ? { notBefore } : {}) });
+    setPlanChecking(false);
+    if (!result.ok) {
+      setPlanError(result.message);
+      return;
+    }
+    if (result.plan) setPlan(result.plan);
+    // A forced check of a usable plan also re-ran discovery, which may have
+    // cleared a "plan required" diagnostic on the entry.
+    if (force) props.onChanged();
+  }
+  const checkPlanRef = useRef(checkPlan);
+  checkPlanRef.current = checkPlan;
 
   async function install() {
     setInstalling(true);
@@ -141,6 +172,7 @@ export function AntigravitySetup(props: {
       return;
     }
     setVerifiedCommand(completed.verifiedCommand);
+    if (completed.plan) setPlan(completed.plan);
     props.onChanged();
   }
 
@@ -177,10 +209,34 @@ export function AntigravitySetup(props: {
     if (id) void send({ action: "cancel", attemptId: id });
   }
 
-  if (!request) return props.children;
   const verified = Boolean(verifiedCommand && verifiedCommand === entry.activeCommand);
   const accessConfirmed = Boolean(entry.lastDiscoveredAt && !entry.lastDiscoveryError);
-  const needsSignIn = entry.installed && Boolean(entry.unavailableReason);
+  // Discovery's own session can report a plan refusal before Settings checks,
+  // and an operator can fix the plan in `agy login` then check again from
+  // Setup. Whichever of the reading and discovery is newer wins.
+  const discoveryRefusal = antigravityPlanRefusal(entry.lastDiscoveryError);
+  const { plan: shownPlan, recheck: planStale } = antigravityShownPlan({
+    reading: plan,
+    discoveryError: entry.lastDiscoveryError,
+    updatedAt: entry.updatedAt,
+    lastDiscoveredAt: entry.lastDiscoveredAt,
+  });
+  const planNeeded = antigravityPlanNeedsAction(shownPlan);
+  const needsSignIn = entry.installed && Boolean(entry.unavailableReason) && !planNeeded;
+
+  // Opening the page reads the plan once, when the account is already usable
+  // and the owner has no recent reading. The owner reuses a fresh one; a
+  // stale refusal is read again past the owner's cache.
+  const autoCheck = Boolean(request) && readDone && entry.installed && (accessConfirmed || verified)
+    && (!plan || planStale) && !discoveryRefusal;
+  // A stale reading needs knowledge from after the discovery that outdated
+  // it, not a new probe per window: the owner may already hold one.
+  const staleSince = planStale ? entry.lastDiscoveredAt : undefined;
+  useEffect(() => {
+    if (autoCheck) void checkPlanRef.current(staleSince !== undefined, staleSince);
+  }, [autoCheck, staleSince]);
+
+  if (!request) return props.children;
   const view = antigravityRuntimeView({ runtime, release, entry });
   const openGuide = () => {
     void send({ action: "install-guide" }).then((result) => { if (!result.ok) setRuntimeError(result.message); });
@@ -240,6 +296,7 @@ export function AntigravitySetup(props: {
               <p className="settings-empty" role="status">
                 {step === "opening" ? "Opening Google sign-in…"
                   : step === "verifying" ? "Verifying Google sign-in and checking available models…"
+                  : planNeeded ? "Signed in with Google. Choose a plan under Plan to finish."
                   : verified ? "Google sign-in verified."
                   : accessConfirmed ? "Antigravity access verified."
                   : needsSignIn ? "Google sign-in required."
@@ -249,17 +306,35 @@ export function AntigravitySetup(props: {
             )}
             <div className="settings-inline-actions">
               {step ? <button type="button" className="button button--ghost" onClick={cancel}>Cancel sign-in</button>
-                : entry.installed && (!verified && !accessConfirmed || accountError)
+                : entry.installed && !planNeeded && (!verified && !accessConfirmed || accountError)
                   ? <button type="button" className="button button--secondary" disabled={installing} onClick={() => void start()}>Sign in with Google</button>
                   : null}
             </div>
-            {entry.installed && !step ? (
-              <details>
-                <summary>Manage your account in Terminal</summary>
-                <p>Use <code>agy acp --login</code> to sign in or switch accounts. To sign out, open <code>agy</code> and run <code>/logout</code>. Select Check again in Setup after changing an account.</p>
-              </details>
-            ) : null}
           </div>
+        }
+      />
+      <SettingsField
+        layout="stacked"
+        label="Plan"
+        fieldId={ANTIGRAVITY_PLAN_FIELD_ID}
+        sub="The plan Antigravity bills this computer's sign-in to: a Google AI plan, a Workspace team plan, Gemini Enterprise, or a Google Cloud project."
+        error={planError}
+        control={
+          <AntigravityPlanControl
+            installed={entry.installed}
+            plan={shownPlan}
+            checking={planChecking}
+            busy={installing || Boolean(step)}
+            signedIn={verified || accessConfirmed || planNeeded || shownPlan !== undefined}
+            command={(signOutFirst) => antigravityPlanCommand(
+              entry.activeCommand,
+              desktopApi?.platform === "win32",
+              signOutFirst,
+              entry.pwrAgentManagedRuntime === true,
+            )}
+            desktopApi={desktopApi}
+            onCheck={() => void checkPlan(true)}
+          />
         }
       />
       <SettingsField
@@ -275,6 +350,125 @@ export function AntigravitySetup(props: {
         }
       />
     </>
+  );
+}
+
+/**
+ * What Antigravity reported about the plan, and the steps to choose or change
+ * it. Only Antigravity's own `agy login` screen can choose a plan (and a
+ * Google Cloud project for Gemini Enterprise), so PwrAgent hands over the
+ * exact command for the Antigravity it runs and reads the result back.
+ */
+export function AntigravityPlanControl(props: {
+  installed: boolean;
+  plan: AntigravityPlanStatus | undefined;
+  checking: boolean;
+  busy: boolean;
+  signedIn: boolean;
+  command: (signOutFirst: boolean) => string;
+  desktopApi?: DesktopApi;
+  onCheck: () => void;
+}) {
+  const { plan } = props;
+  const needsAction = antigravityPlanNeedsAction(plan);
+  if (!props.installed) {
+    return <p className="settings-empty" role="status">Install Antigravity to see your plan.</p>;
+  }
+  if (!props.signedIn) {
+    return <p className="settings-empty" role="status">Sign in with Google to see your plan.</p>;
+  }
+  const checked = plan && plan.checkedAt > 0 ? ` · checked ${acpRelativeTime(plan.checkedAt)}` : "";
+  let line: ReactNode;
+  if (props.checking && !plan) {
+    line = <span className="acp-build__state">Checking your plan…</span>;
+  } else if (plan?.state === "active") {
+    line = (
+      <>
+        <span className="status-dot status-dot--ok" aria-hidden="true" />
+        <span className="antigravity-plan__name">{plan.name}</span>
+        {plan.checkedAt > 0 ? <span className="acp-build__state">checked {acpRelativeTime(plan.checkedAt)}</span> : null}
+      </>
+    );
+  } else if (plan?.state === "selection-required") {
+    line = (
+      <span className="settings-warning antigravity-plan__notice">
+        Choose a plan before Antigravity can start threads. Your account has more than one plan, such as a Team plan or Gemini Enterprise.
+      </span>
+    );
+  } else if (plan?.state === "personal-not-allowed") {
+    line = (
+      <span className="settings-warning antigravity-plan__notice">
+        Your organization doesn't allow personal plans for this account. Choose your organization's plan, or ask your administrator which one to use.
+      </span>
+    );
+  } else if (plan?.state === "project-not-permitted") {
+    line = (
+      <span className="settings-warning antigravity-plan__notice">
+        {plan.requiredProject ? (
+          <>Your administrator requires the Google Cloud project <code>{plan.requiredProject}</code>. Change the plan and enter that project ID.</>
+        ) : (
+          <>Your administrator doesn't allow this Google Cloud project. Change the plan and enter the project your administrator gave you.</>
+        )}
+      </span>
+    );
+  } else if (plan?.state === "unreported") {
+    line = <span className="acp-build__state">Signed in. This Antigravity doesn't report its plan{checked}.</span>;
+  } else if (plan?.state === "unavailable") {
+    line = <span className="acp-build__state">Couldn't check the plan{checked}.</span>;
+  } else {
+    line = <span className="acp-build__state">The plan hasn't been checked yet.</span>;
+  }
+  // The first choice needs only `agy login`; a change signs out first.
+  const signOutFirst = plan?.state !== "selection-required";
+  return (
+    <div className="acp-build">
+      <p className="acp-build__line" role="status">{line}</p>
+      {plan?.state === "active" ? (
+        <p className="settings-field__help">
+          Antigravity doesn't share the Google Cloud project with other apps. Start the active Antigravity from Detected paths in a terminal to see it under your account.
+        </p>
+      ) : null}
+      <div className="settings-inline-actions">
+        <button
+          type="button"
+          className={`button ${needsAction ? "button--primary" : "button--secondary"}`}
+          disabled={props.checking || props.busy}
+          onClick={props.onCheck}
+        >
+          {props.checking ? "Checking…" : "Check plan"}
+        </button>
+      </div>
+      <details className="antigravity-plan__guide" open={needsAction || undefined}>
+        <summary>{needsAction ? "Choose a plan" : "Change plan or account"}</summary>
+        <ol className="antigravity-plan__steps">
+          <li>
+            <div className="antigravity-plan__step">
+              <span>
+                <strong>{signOutFirst ? "Sign out and back in from a terminal." : "Open Google's plan screen from a terminal."}</strong>
+                {signOutFirst ? " This runs the Antigravity PwrAgent uses. Signing out stops Antigravity turns running on this computer." : null}
+              </span>
+              <SettingsCopyValue
+                value={props.command(signOutFirst)}
+                desktopApi={props.desktopApi}
+                label="Antigravity plan command"
+              />
+            </div>
+          </li>
+          <li>
+            <div className="antigravity-plan__step">
+              <span>
+                <strong>Choose the plan on Google's Select plan screen.</strong> For Gemini Enterprise or a Google Cloud project billed by usage, choose Other plan options, then Gemini Enterprise or Gemini platform API. Enter the Google Cloud project ID from your administrator and pick Global, United States, or Europe.
+              </span>
+            </div>
+          </li>
+          <li>
+            <div className="antigravity-plan__step">
+              <span><strong>Come back and select Check plan.</strong> Threads you start next use the new plan.</span>
+            </div>
+          </li>
+        </ol>
+      </details>
+    </div>
   );
 }
 

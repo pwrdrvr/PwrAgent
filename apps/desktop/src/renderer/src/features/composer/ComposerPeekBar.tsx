@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { flushSync } from "react-dom";
 
 /** Lines a peeked draft still shows (`data-column-fit~="peek"` in app.css). */
 const PEEK_LINES = 2;
@@ -46,6 +47,9 @@ export function ComposerPeekBar({ inputWrapRef, attachmentCount, onExpand }: {
     let editor: HTMLElement | null = null;
     const isPeeking = () =>
       (column.getAttribute("data-column-fit") ?? "").split(/\s+/).includes("peek");
+    // Observer callbacks run outside React, between the fit's write and the
+    // paint; only the layout effect's own call is inside a commit.
+    let inCommit = true;
     const recount = () => {
       if (!editor) return;
       if (!isPeeking()) {
@@ -70,7 +74,11 @@ export function ComposerPeekBar({ inputWrapRef, attachmentCount, onExpand }: {
       const hidden = Math.max(0, lines - PEEK_LINES);
       if (hidden === hiddenRef.current) return;
       hiddenRef.current = hidden;
-      setHiddenLines(hidden);
+      // The pill shows now, and the fit turned `peek` on from an animation
+      // frame: an update left to React's scheduler commits a task later, so
+      // the fold would paint the placeholder count ("1 more line") first.
+      if (inCommit) setHiddenLines(hidden);
+      else flushSync(() => setHiddenLines(hidden));
     };
     const resize = new ResizeObserver(recount);
     // The editor element is replaced when the composer remounts its input
@@ -84,6 +92,7 @@ export function ComposerPeekBar({ inputWrapRef, attachmentCount, onExpand }: {
       recount();
     };
     bind();
+    inCommit = false;
     const remounts = new MutationObserver(bind);
     remounts.observe(wrap, { childList: true, subtree: true });
     const peekObserver = new MutationObserver(() => {

@@ -42,6 +42,8 @@ export type LaunchpadBranchOption = {
    * an arbitrary spot once the operator picks a real branch.
    */
   pinned?: boolean;
+  /** The checkout this picker is for was on this branch before. */
+  previous?: boolean;
 };
 
 /**
@@ -277,6 +279,14 @@ export function BranchPicker(props: {
             className="branch-picker__badge branch-picker__badge--in-use"
           >
             In use
+          </span>
+        ) : null}
+        {option.previous ? (
+          <span
+            aria-hidden="true"
+            className="branch-picker__badge branch-picker__badge--default"
+          >
+            Was here
           </span>
         ) : null}
         {relativeTime ? (

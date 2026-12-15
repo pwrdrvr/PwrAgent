@@ -1,6 +1,7 @@
 import { execFile, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
+import { createServer, type Socket } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
@@ -20,14 +21,19 @@ const drain = () => new Promise<void>((resolve) => setImmediate(resolve));
 it.skipIf(process.platform === "win32").each(["active-shell", "inherited-stdio", "failed-shell", "timeout"])("native retirement oracle: %s", async (mode) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "settings-shell-native-"));
   const shell = path.join(root, "shell");
-  const release = path.join(root, "release");
+  const lease = path.join(root, "holder.sock");
+  const listener = createServer();
+  let holderSocket: Socket | undefined;
+  listener.once("connection", socket => { holderSocket = socket; });
+  // The test worker owns this connection. Its closure releases the inherited
+  // pipes even if the worker exits before its cleanup callbacks can run.
   const holder = `
-    const fs = require("node:fs");
-    const watcher = fs.watch(${JSON.stringify(root)}, () => {
-      if (fs.existsSync(${JSON.stringify(release)})) watcher.close();
+    const socket = require("node:net").createConnection(${JSON.stringify(lease)});
+    socket.once("connect", () => {
+      process.send("ready", error => { if (error) socket.destroy(); });
     });
-    if (fs.existsSync(${JSON.stringify(release)})) watcher.close();
-    process.send("ready");
+    socket.once("error", () => socket.destroy());
+    socket.resume();
   `;
   fs.writeFileSync(shell, `#!${process.execPath}
     const { spawn } = require("node:child_process");
@@ -58,6 +64,10 @@ it.skipIf(process.platform === "win32").each(["active-shell", "inherited-stdio",
   });
   const requests: Promise<NodeJS.ProcessEnv>[] = [];
   try {
+    if (mode === "inherited-stdio") {
+      listener.listen(lease);
+      await once(listener, "listening");
+    }
     requests.push(
       service.resolveCodexSpawnEnvAsync(),
       service.resolveTerminalSpawnEnvAsync(),
@@ -83,7 +93,8 @@ it.skipIf(process.platform === "win32").each(["active-shell", "inherited-stdio",
       expect(children.every(child => child.exitCode === 0)).toBe(true);
       expect(children.every(child => !child.stdout!.destroyed)).toBe(true);
       expect(closed).toBe(false);
-      fs.writeFileSync(release, "release");
+      expect(holderSocket).toBeDefined();
+      holderSocket?.end();
     } else if (mode !== "timeout") {
       for (const child of children) child.stdin!.end("release\n");
     }
@@ -101,15 +112,16 @@ it.skipIf(process.platform === "win32").each(["active-shell", "inherited-stdio",
     ]);
     expect(children).toHaveLength(1);
   } finally {
-    // Release fixtures cooperatively even on a red pre-fix assertion. No tree
-    // kill, unref, fake clock, timeout override or early callback can pass this.
-    fs.writeFileSync(release, "release");
+    const listenerClosed = listener.listening ? once(listener, "close") : undefined;
+    if (listenerClosed) listener.close();
+    holderSocket?.destroy();
     for (const child of children) {
       if (!child.stdin?.destroyed && !child.stdin?.writableEnded) child.stdin?.end("release\n");
     }
     await Promise.all(requests);
     await Promise.all(retirements);
     await service.closeCommandDiscovery();
+    await listenerClosed;
     configStore.dispose();
     vi.mocked(execFile).mockImplementation(original);
     vi.mocked(execFile).mockClear();

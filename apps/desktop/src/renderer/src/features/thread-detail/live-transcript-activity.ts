@@ -34,6 +34,7 @@ import {
   formatSearchCommandActionLabel,
   formatWebSearchLabel,
   describeWebSearchAction,
+  unwrapAutomaticTokenMiserCommand,
   unwrapCommandText,
 } from "@pwragent/shared/command-action-labels";
 import {
@@ -275,7 +276,11 @@ function buildLiveCommandDetail(
     return undefined;
   }
   const source = readString(item, "commandSource");
-  const displayCommand = source === "tool" ? command : unwrapCommandText(command).trim();
+  const tokenMiserOriginal = unwrapAutomaticTokenMiserCommand(command);
+  const cleanedCommand = tokenMiserOriginal !== undefined ? tokenMiserOriginal : command;
+  const displayCommand = source === "tool"
+    ? (tokenMiserOriginal !== undefined ? tokenMiserOriginal.trim() : command)
+    : unwrapCommandText(cleanedCommand).trim();
   if (!displayCommand) {
     return undefined;
   }
@@ -290,7 +295,7 @@ function buildLiveCommandDetail(
     displayCommand,
     ...(source === "tool"
       ? { source: "tool" as const, ...(toolName ? { rawCommand: toolName } : {}) }
-      : { rawCommand: command.trim() }),
+      : { rawCommand: cleanedCommand.trim() }),
     ...(cwd ? { cwd } : {}),
     ...(output ? { output } : {}),
     ...(typeof exitCode === "number" ? { exitCode } : {}),
@@ -363,6 +368,10 @@ function readCommandActionLabel(item: Record<string, unknown>): string | undefin
       });
     }
     if (fallbackName) {
+      const unwrappedFallback = unwrapAutomaticTokenMiserCommand(fallbackName);
+      if (unwrappedFallback !== undefined) {
+        return formatCommandLabel(unwrappedFallback);
+      }
       return fallbackName;
     }
   }

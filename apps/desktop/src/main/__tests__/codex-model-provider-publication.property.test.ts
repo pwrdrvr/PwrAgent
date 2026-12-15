@@ -762,4 +762,130 @@ describe("Codex model provider publication", () => {
   it("uses the current 16K limit when a runtime's older provider reply lands after a save", async () => {
     await checkRuntimeDiscovery("models", 16_384);
   });
+
+  it("discovers OpenCode-only providers on save and keeps Codex and OpenCode summaries in lockstep across harness toggles on local and federation surfaces", async () => {
+    const tempRoot = await mkdtemp(path.join(os.tmpdir(), "pwragent-provider-harnesses-pub-"));
+    const configPath = path.join(tempRoot, "config.toml");
+    await writeFile(configPath, "");
+    const configStore = new DesktopConfigStore({ configPath });
+    configStore.recordProviderDiscovery("codex", {
+      candidates: [],
+      selectedCommand: "/opt/pwragent/codex",
+      selectedVersion: "0.162.1",
+    });
+    const configuredProviders = (): CodexModelProviderSettings[] =>
+      [...(configStore.read("models").codex?.providers ?? [])] as CodexModelProviderSettings[];
+    const providerFetch = vi.fn(async () =>
+      new Response(JSON.stringify({ data: ENDPOINT_MODELS.map((id) => ({ id })) })),
+    );
+    const openCodeAgent = {
+      backendId: "acp:opencode" as const,
+      registryId: "opencode",
+      name: "OpenCode",
+      version: "1.0.0",
+      distributionKind: "binary" as const,
+      distributionSource: "local",
+      installStatus: "installed" as const,
+      authStatus: "not-required" as const,
+      verificationStatus: "verified" as const,
+      allowlistRuleId: "opencode",
+      installedAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_000_000,
+      runtimeCapabilities: {
+        schemaVersion: 1 as const,
+        status: "discovered" as const,
+        models: {
+          availableModels: [{ id: "mathos/mathos-coder", label: "MathOS/mathos-coder" }],
+        },
+      },
+    };
+    const codexClient = {
+      close: async () => undefined,
+      onNotification: () => () => undefined,
+      onPendingRequest: () => () => undefined,
+      getInitializeResult: async () => ({ methods: ["thread/start"], userAgent: "codex/0.162.1" }),
+      listModels: async () => [OPENAI_MODEL],
+    };
+    const registry = createDesktopBackendRegistry({
+      codexClient: codexClient as never,
+      configStore,
+      overlayStore: { listOverlays: async () => [] } as never,
+      acpAgentStore: {
+        getInstalledAgent: (id: string) => (id === "acp:opencode" ? openCodeAgent : undefined),
+        listInstalledAgents: () => [openCodeAgent],
+        upsertInstalledAgent: () => undefined,
+      } as never,
+      discoverLocalAcpAgents: async () => [openCodeAgent],
+      isAcpAgentEnabled: () => true,
+      isBootstrapMode: () => false,
+      resolveCodexModelProviders: configuredProviders,
+      resolveCodexModelProviderKeys: async () => ({}),
+      codexModelProviderFetch: providerFetch,
+    });
+    const federationBackends = federationListBackends(registry);
+    try {
+      // 1. Save as OpenCode-only: Codex stays clean, OpenCode discovers models immediately (ready, not pending).
+      await configStore.write({
+        models: {
+          codex: {
+            providers: [{
+              ...toSettings({ id: "mathos", models: [], discoverModels: true, port: 18080 }),
+              harnesses: ["opencode"],
+            }],
+          },
+        },
+      }, ["models"]);
+      await registry.settleCodexModelProviderPublication();
+
+      for (const [surface, backends] of [
+        ["local", (await registry.listBackends({ includeUnavailable: true })).backends],
+        ["federation", await federationBackends()],
+      ] as const) {
+        const codex = backends.find((backend) => backend.kind === "codex");
+        const opencode = backends.find((backend) => backend.kind === "acp:opencode");
+        expect({ surface, codexStates: codex?.codexModelProviders ?? [] }).toEqual({ surface, codexStates: [] });
+        expect({
+          surface,
+          openCodeState: opencode?.openCodeModelProviders?.map((state) => [state.id, state.status, state.discoveredCount]),
+        }).toEqual({
+          surface,
+          openCodeState: [["mathos", "ready", ENDPOINT_MODELS.length]],
+        });
+      }
+
+      // 2. Toggle to Codex-only: Codex exposes MathOS, OpenCode drops both catalog row and stale cached launchpad model.
+      await configStore.write({
+        models: {
+          codex: {
+            providers: [{
+              ...toSettings({ id: "mathos", models: [], discoverModels: true, port: 18080 }),
+              harnesses: ["codex"],
+            }],
+          },
+        },
+      }, ["models"]);
+      await registry.settleCodexModelProviderPublication();
+
+      for (const [surface, backends] of [
+        ["local", (await registry.listBackends({ includeUnavailable: true })).backends],
+        ["federation", await federationBackends()],
+      ] as const) {
+        const codex = backends.find((backend) => backend.kind === "codex");
+        const opencode = backends.find((backend) => backend.kind === "acp:opencode");
+        expect({
+          surface,
+          codexState: codex?.codexModelProviders?.map((state) => [state.id, state.status]),
+        }).toEqual({
+          surface,
+          codexState: [["mathos", "ready"]],
+        });
+        expect({ surface, openCodeStates: opencode?.openCodeModelProviders ?? [] }).toEqual({ surface, openCodeStates: [] });
+        expect({ surface, openCodeModels: opencode?.launchpadOptions?.models ?? [] }).toEqual({ surface, openCodeModels: [] });
+      }
+    } finally {
+      await registry.close();
+      configStore.dispose();
+      await rm(tempRoot, { recursive: true, force: true });
+    }
+  });
 });

@@ -46,6 +46,13 @@ export type CodexModelProviderRate = {
   cachedInputPerMillion?: number;
 };
 
+export const MODEL_PROVIDER_HARNESSES = ["codex", "opencode"] as const;
+export type ModelProviderHarness = (typeof MODEL_PROVIDER_HARNESSES)[number];
+export const DEFAULT_MODEL_PROVIDER_HARNESSES: readonly ModelProviderHarness[] = [
+  "codex",
+  "opencode",
+];
+
 export type CodexModelProviderSettings = {
   /** Codex `model_providers` key and model-id prefix. */
   id: string;
@@ -73,7 +80,48 @@ export type CodexModelProviderSettings = {
   contextWindowCap?: number;
   /** Optional named API key id from `[[api_keys.keys]]`. */
   apiKeyId?: string;
+  /**
+   * Optional list of harnesses that expose and run this provider. Omitted
+   * defaults to `["codex", "opencode"]` for backwards compatibility.
+   */
+  harnesses?: ModelProviderHarness[];
 };
+
+export function isModelProviderHarness(value: unknown): value is ModelProviderHarness {
+  return value === "codex" || value === "opencode";
+}
+
+/**
+ * Effective harnesses for a configured model provider. Omitted `harnesses`
+ * defaults to `["codex", "opencode"]` so configs saved before Phase 2 keep
+ * exposing every provider on both harnesses.
+ */
+export function resolveModelProviderHarnesses(
+  provider: Pick<CodexModelProviderSettings, "harnesses">,
+): ModelProviderHarness[] {
+  if (!provider.harnesses || provider.harnesses.length === 0) {
+    return [...DEFAULT_MODEL_PROVIDER_HARNESSES];
+  }
+  const selected = new Set(provider.harnesses.filter(isModelProviderHarness));
+  if (selected.size === 0) {
+    return [...DEFAULT_MODEL_PROVIDER_HARNESSES];
+  }
+  return MODEL_PROVIDER_HARNESSES.filter((harness) => selected.has(harness));
+}
+
+export function providerRunsOnHarness(
+  provider: Pick<CodexModelProviderSettings, "harnesses">,
+  harness: ModelProviderHarness,
+): boolean {
+  return resolveModelProviderHarnesses(provider).includes(harness);
+}
+
+export function filterProvidersForHarness<T extends Pick<CodexModelProviderSettings, "harnesses">>(
+  providers: readonly T[],
+  harness: ModelProviderHarness,
+): T[] {
+  return providers.filter((provider) => providerRunsOnHarness(provider, harness));
+}
 
 /** Settings snapshot form: whether a key is stored, never the key. */
 export type DesktopCodexModelProvider = CodexModelProviderSettings & {
@@ -204,6 +252,19 @@ export function evaluateCodexModelProviderTestVerdict(
     tone: "error",
     text: `Neither harness can use it: ${reason}`,
   };
+}
+
+/**
+ * Suggested `harnesses` pre-fill from a connection test verdict, or `undefined`
+ * when the test was skipped or neither harness succeeded.
+ */
+export function suggestedHarnessesFromTestVerdict(
+  verdict: Pick<CodexModelProviderHarnessVerdict, "kind">,
+): ModelProviderHarness[] | undefined {
+  if (verdict.kind === "both") return ["codex", "opencode"];
+  if (verdict.kind === "codex-only") return ["codex"];
+  if (verdict.kind === "opencode-only") return ["opencode"];
+  return undefined;
 }
 
 /**
@@ -517,6 +578,20 @@ export function validateCodexModelProviders(value: unknown): CodexModelProviderS
     if (apiKeyId !== undefined && apiKeyId !== "" && !isValidApiKeyId(apiKeyId)) {
       throw new Error(`${label}.apiKeyId must be a valid API key id.`);
     }
+    let harnesses: ModelProviderHarness[] | undefined;
+    if (entry.harnesses !== undefined) {
+      if (!Array.isArray(entry.harnesses) || entry.harnesses.length === 0) {
+        throw new Error(`${label}.harnesses must include at least one of "codex" or "opencode".`);
+      }
+      const selected = new Set<ModelProviderHarness>();
+      for (const item of entry.harnesses) {
+        if (!isModelProviderHarness(item)) {
+          throw new Error(`${label}.harnesses entries must be "codex" or "opencode".`);
+        }
+        selected.add(item);
+      }
+      harnesses = MODEL_PROVIDER_HARNESSES.filter((harness) => selected.has(harness));
+    }
     return {
       id,
       name,
@@ -532,6 +607,7 @@ export function validateCodexModelProviders(value: unknown): CodexModelProviderS
       ...(entry.toolDiscovery === "portable" ? { toolDiscovery: "portable" as const } : {}),
       ...(entry.contextWindowCap === undefined ? {} : { contextWindowCap: entry.contextWindowCap as number }),
       ...(apiKeyId ? { apiKeyId } : {}),
+      ...(harnesses ? { harnesses } : {}),
     };
   });
 }
@@ -580,7 +656,7 @@ export function buildCodexModelProviderConfigOverrides(
   providers: readonly CodexModelProviderSettings[],
   providerIdsWithKeys: ReadonlySet<string>,
 ): string[] {
-  return providers.flatMap((provider) => {
+  return filterProvidersForHarness(providers, "codex").flatMap((provider) => {
     const prefix = `model_providers.${provider.id}`;
     return [
       `${prefix}.name=${tomlString(provider.name)}`,

@@ -1961,7 +1961,7 @@ describe("App", () => {
     }
 
     expect(screen.getByText("Turn failed")).toBeInTheDocument();
-    expect(screen.getByText("1 of 3")).toBeInTheDocument();
+    expect(await screen.findByText("1 of 3")).toBeInTheDocument();
     if (rendererTarget?.scope === "remote") {
       fireEvent.contextMenu(screen.getByRole("button", {
         name: "Open thread Codex thread turn-failure-thread",
@@ -2004,6 +2004,69 @@ describe("App", () => {
       ref: expect.objectContaining({ threadId: "monitor-parent" }),
       ...(rendererTarget ? { federationTarget: rendererTarget } : {}),
     }), expect.anything()));
+  });
+
+  it.each([
+    "immediate replay", "delayed replay", "dismiss during late status", "replay during next turn",
+  ] as const)("keeps Codex refusal notices tied to their turn on %s", async (order) => {
+    const listeners = new Set<(event: AgentEvent) => void>();
+    Object.defineProperty(window, "pwragent", { configurable: true, value: ownerApi({
+      getNavigationSnapshot: async () => ({
+        backend: "all", fetchedAt: Date.now(), unchanged: false,
+        inboxThreadKeys: [], threads: [], directories: [],
+        launchpadDefaults: { backend: "codex", executionMode: "default" },
+      }),
+      listBackends: async () => ({ fetchedAt: Date.now(), backends: [] }),
+      onAgentEvent: (listener: (event: AgentEvent) => void) => {
+        listeners.add(listener);
+        return () => { listeners.delete(listener); };
+      },
+    }) });
+    await renderApp();
+    await waitFor(() => expect(listeners.size).toBeGreaterThan(0));
+    const threadId = `refusal-${order}`;
+    const message = "This content was flagged for possible cybersecurity risk.";
+    const status: AgentEvent = { backend: "codex", notification: {
+      method: "thread/status/changed", params: { threadId, status: { type: "systemError" } },
+    } };
+    const failed: AgentEvent = { backend: "codex", notification: {
+      method: "turn/failed", params: { threadId, turnId: "flagged", turn: {
+        id: "flagged", status: "failed", error: { message, codexErrorInfo: "cyberPolicy" },
+      } },
+    } };
+    const emit = (event: AgentEvent) => act(() => {
+      for (const listener of listeners) listener(event);
+    });
+    vi.useFakeTimers();
+    try {
+      emit(status);
+      expect(screen.queryByText("Agent backend error")).not.toBeInTheDocument();
+      emit(failed);
+      expect(screen.getByText("Codex refused this turn")).toBeInTheDocument();
+      expect(screen.getByText(message)).toBeInTheDocument();
+      expect(screen.getByText("1 of 1")).toBeInTheDocument();
+      if (order === "dismiss during late status") {
+        await settleFakeTimers(351);
+        emit(status);
+      }
+      fireEvent.click(screen.getByRole("button", { name: "Dismiss notice" }));
+      if (order === "delayed replay") await settleFakeTimers(351);
+      if (order === "replay during next turn") {
+        emit({ backend: "codex", notification: {
+          method: "turn/started", params: { threadId, turn: { id: "next" } },
+        } });
+      }
+      if (order !== "dismiss during late status") {
+        emit(status);
+        emit(failed);
+      }
+      await settleFakeTimers(351);
+      expect(screen.queryByText(message)).not.toBeInTheDocument();
+      // Only the second turn lacks an explanation of its own.
+      expect(screen.queryAllByText("Agent backend error")).toHaveLength(order === "replay during next turn" ? 1 : 0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("starts Claude Code sign-in from the failed-turn toast", async () => {

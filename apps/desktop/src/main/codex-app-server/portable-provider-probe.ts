@@ -11,6 +11,26 @@ import {
 import { CodexAppServerClient } from "./desktop-client";
 import { preparePortableProviderRuntime } from "./portable-provider-runtime";
 
+/**
+ * Build Codex `-c` arguments for a single-provider portable discovery probe.
+ * Clears `harnesses` so an explicit Codex probe never strips the target
+ * provider's base table even if the provider is currently pinned to OpenCode.
+ */
+export function buildPortableProviderProbeArgs(
+  provider: CodexModelProviderSettings,
+  apiKey: string | undefined,
+  runtimeOverrides: readonly string[],
+): string[] {
+  return [
+    ...buildCodexModelProviderConfigOverrides(
+      [{ ...provider, harnesses: undefined }],
+      new Set(apiKey ? [provider.id] : []),
+    ),
+    ...buildCodexModelProviderShellEnvOverrides([provider.id]),
+    ...runtimeOverrides,
+  ].flatMap((value) => ["-c", value]);
+}
+
 /** A fresh Codex home; credentials stay in the owning process and transport. */
 export async function verifyPortableProvider(
   provider: CodexModelProviderSettings,
@@ -43,8 +63,7 @@ export async function verifyPortableProvider(
     });
     client = new CodexAppServerClient({
       command, portableDiscovery: true, authenticationRecovery: false,
-      args: [...buildCodexModelProviderConfigOverrides([provider], new Set(apiKey ? [provider.id] : [])),
-        ...buildCodexModelProviderShellEnvOverrides([provider.id]), ...runtime.overrides].flatMap(value => ["-c", value]),
+      args: buildPortableProviderProbeArgs(provider, apiKey, runtime.overrides),
       env: { HOME: process.env.HOME, PATH: process.env.PATH, TMPDIR: process.env.TMPDIR, CODEX_HOME: home,
         ...(apiKey ? { [codexModelProviderApiKeyEnv(provider.id)]: apiKey } : {}) },
       resolveModelProviderIds: () => new Set([provider.id]),

@@ -2041,6 +2041,8 @@ export type NavigationDirectoryGitStatus = {
     | "diverged"
     | "untracked"
     | "status-unavailable";
+  /** True when the local directory path no longer exists on disk. */
+  directoryMissing?: boolean;
   statusUnavailableReason?: string;
 };
 
@@ -2048,6 +2050,86 @@ export type ProjectCheckoutGroup = {
   preferredPath: string;
   paths: string[];
   repositoryKey?: string;
+};
+
+export type ProjectPathRedirect = {
+  /** Canonical previous project checkout path that was moved or relinked. */
+  fromPath: string;
+  /** Canonical destination project checkout path. */
+  toPath: string;
+  /** Epoch ms when the move or relink was recorded. */
+  movedAt: number;
+  /** Normalized repository identity when known. */
+  repositoryKey?: string;
+};
+
+export type MoveProjectBlockerCode =
+  | "active-turn"
+  | "running-environment"
+  | "locked-thread"
+  | "source-is-worktree"
+  | "source-missing-for-move"
+  | "target-exists-for-move"
+  | "target-missing-for-relink"
+  | "target-inside-source"
+  | "same-path"
+  | "target-not-git-repo";
+
+export type MoveProjectBlocker = {
+  code: MoveProjectBlockerCode;
+  message: string;
+  threadId?: string;
+  threadTitle?: string;
+};
+
+export type MoveProjectSuggestedTarget = {
+  path: string;
+  label: string;
+  repositoryKey?: string;
+};
+
+export type MoveProjectPreflightRequest = {
+  sourcePath: string;
+  targetPath?: string;
+  mode?: "move" | "relink";
+};
+
+export type MoveProjectPreflightResponse = {
+  sourcePath: string;
+  sourceExists: boolean;
+  sourceIsGitRepo: boolean;
+  sourceIsWorktree: boolean;
+  repositoryKey?: string;
+  suggestedTargets: MoveProjectSuggestedTarget[];
+  activeMainCheckoutThreadCount: number;
+  worktreeThreadCount: number;
+  settledThreadCount: number;
+  archivedOrHibernatedSnapshotCount: number;
+  linkedWorktreePaths: string[];
+  blockers: MoveProjectBlocker[];
+  canProceed: boolean;
+};
+
+export type MoveProjectRequest = {
+  sourcePath: string;
+  targetPath: string;
+  mode: "move" | "relink";
+};
+
+export type MoveProjectResponse = {
+  sourcePath: string;
+  targetPath: string;
+  mode: "move" | "relink";
+  movedOnDisk: boolean;
+  repairedWorktreePaths: string[];
+  movedMainCheckoutThreads: number;
+  skippedThreads: Array<{
+    threadId: string;
+    title?: string;
+    reason: string;
+  }>;
+  updatedSnapshots: number;
+  warnings: string[];
 };
 
 export type SetProjectCheckoutGroupRequest = {
@@ -3063,6 +3145,7 @@ export type NavigationDirectoryRow = {
     ahead?: number;
     behind?: number;
     syncState?: NavigationDirectoryGitStatus["syncState"];
+    directoryMissing?: boolean;
     statusUnavailableReason?: string;
     worktreeCreationAvailable?: boolean;
     worktreeCreationUnavailableReason?: string;

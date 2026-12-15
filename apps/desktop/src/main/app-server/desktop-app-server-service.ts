@@ -4114,6 +4114,11 @@ class DesktopAppServerService {
     return this.directoryGitStatus.writeDirectoryGitStatusEntry(params);
   }
 
+  forgetDirectoryGitStatus(directoryKey: string): void {
+    this.directoryGitStatus.forgetDirectoryStatus(directoryKey);
+    this.lastDirectoriesByKey.delete(directoryKey);
+  }
+
   /**
    * The registry owns the cache both refresh lanes read. This window's lane
    * used to keep a second copy, loaded exactly once and never re-read, so a

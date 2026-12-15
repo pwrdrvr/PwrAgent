@@ -129,6 +129,23 @@ changes. Vite serves the real renderer components and stylesheet to headless
 Chromium. The project runs without Electron. The terminal fixture supplies an
 in-memory IPC bridge that records the PTY grid and emits terminal events.
 
+For a one-off renderer verification with a custom Vite config, call
+[`withRendererFixture`](../apps/desktop/scripts/with-renderer-fixture.mjs)
+from the verification script. Pass the fixture's config path and run the
+browser checks inside the callback, using the supplied loopback URL. Vite
+runs in the verification process and the listener closes on completion,
+failure, or process exit.
+
+```js
+// From a verification script in apps/desktop/.local.
+import { withRendererFixture } from "../scripts/with-renderer-fixture.mjs";
+
+await withRendererFixture("/absolute/path/to/vite.config.mts", async (url) => {
+  await page.goto(url);
+  // Run the fixture assertions or capture evidence here.
+});
+```
+
 - The sidebar model shares one page across five generated fast-check layouts,
   one for each sidebar lens, and three fixed regressions. It checks that lanes
   fit, lead PR numbers and Minimal's rollups render, and controls fit within

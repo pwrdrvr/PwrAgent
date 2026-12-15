@@ -21,10 +21,10 @@ match adjacent code by hand, including leading binary operators.
 - A thread's unsent composer draft is window-local state, never federated.
   Derive it from the composer draft store (`useThreadDraftIndicators`), not
   from `NavigationThreadSummary`.
-- Attention is a work queue: focusing a thread there must not clear its unread
-  cookie. Replying or explicitly choosing Mark Read clears it. See
-  [thread navigation rules](../../docs/thread-navigation-rules.md#unread-behavior)
-  for why that rule is lens-scoped rather than global.
+- Opening a thread never marks it read while the operator stays on it, in any
+  lens or filter; leaving it writes the read, and replying or Mark Read writes
+  it at once. See
+  [thread navigation rules](../../docs/thread-navigation-rules.md#unread-behavior).
 - Attention rows are ranked per turn, not per update
   ([attention-order.ts](src/renderer/src/features/navigation/attention-order.ts)).
   Do not re-sort the lens by `updatedAt` — that is the bug the ranks exist to

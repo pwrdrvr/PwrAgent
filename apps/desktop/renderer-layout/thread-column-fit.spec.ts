@@ -245,6 +245,44 @@ test("folding and unfolding the draft re-fits in one pass and goes idle", async 
   expect(pageErrors).toEqual([]);
 });
 
+test("the pill's count is right in the frame the peek shows it", async ({ page }) => {
+  // While the draft is unfolded the pill holds a placeholder count, and the
+  // fit turns `peek` on from an animation-frame callback. A recount left to
+  // React's scheduler committed a task later, so the folded draft painted
+  // "1 more line" (CI read it from a later rAF callback of the same frame).
+  // This observer is created after the pill's, so its callback runs after
+  // the pill's recount in the same microtask checkpoint, before any paint.
+  const pageErrors = await openFixture(page);
+  await mount(page, 810, { terminalHeight: 300, draftLines: 10, attachments: 3, fit: true });
+  await page.evaluate(() => window.columnFit.focus("other"));
+  const unfolded = await page.evaluate(() => window.columnFit.measure());
+  expect(unfolded.fit, "the draft starts unfolded").not.toContain("peek");
+  await page.evaluate(() => {
+    const column = document.querySelector<HTMLElement>(".thread-view__primary")!;
+    const seen: string[] = [];
+    const probe = new MutationObserver(() => {
+      const fit = (column.getAttribute("data-column-fit") ?? "").split(/\s+/);
+      if (!fit.includes("peek")) return;
+      seen.push(document.querySelector(".composer__peek-button")?.textContent ?? "(no pill)");
+    });
+    probe.observe(column, { attributes: true, attributeFilter: ["data-column-fit"] });
+    Object.assign(window, { peekProbe: { probe, seen } });
+  });
+  await page.getByRole("separator", { name: "Resize terminal" }).dblclick();
+  const folded = await page.evaluate(() => window.columnFit.measure());
+  const seen = await page.evaluate(() => {
+    const { probe, seen } = (window as unknown as { peekProbe: { probe: MutationObserver; seen: string[] } }).peekProbe;
+    probe.disconnect();
+    return seen;
+  });
+  expect(folded.fit, "the maximized terminal folds the draft").toContain("peek");
+  expect(seen.length, "the probe saw the fold").toBeGreaterThan(0);
+  for (const label of seen) {
+    expect(label, "the pill as the peek turns on").toBe("8 more lines · 3 attachments");
+  }
+  expect(pageErrors).toEqual([]);
+});
+
 test("without the column fit, the same column leaves the transcript under its floor", async ({ page }) => {
   // The negative control: the oracles above have something to catch.
   await openFixture(page);
