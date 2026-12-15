@@ -48,6 +48,8 @@ import {
   readAcpWebFetchUrl,
   readAcpWebSearch,
   readFirstLocationPath,
+  unwrapAutomaticAcpCommand,
+  unwrapAutomaticAcpTitle,
 } from "./acp-command-extraction.js";
 import { acpDiffContentIsWholeFile } from "./acp-file-diff-window.js";
 import {
@@ -2832,19 +2834,22 @@ export class AcpSessionReplayNormalizer {
     const index = this.typedEntryIndexes.get(`activity:${id}`);
     const existing = index === undefined ? undefined : this.entries[index];
     if (existing?.type === "activity" && existing.status !== "in_progress") return;
+    const taskCommand = unwrapAutomaticAcpCommand(task.command);
+    const taskTitle =
+      unwrapAutomaticAcpTitle(task.title) ?? taskCommand ?? `Background task ${task.taskId}`;
     const activity: AppServerThreadActivityEntry = {
       type: "activity",
       id,
       createdAt: existing?.createdAt ?? createdAt,
-      summary: task.title,
+      summary: taskTitle,
       status: task.status,
       details: [{
         id,
         kind: "command",
-        label: task.command ?? task.detail ?? task.title,
+        label: taskCommand ?? task.detail ?? taskTitle,
         status: task.status,
-        ...(task.command ? { command: {
-          displayCommand: task.command, cwd: task.cwd, output: task.detail, exitCode: task.exitCode,
+        ...(taskCommand ? { command: {
+          displayCommand: taskCommand, cwd: task.cwd, output: task.detail, exitCode: task.exitCode,
         } } : {}),
       }],
     };
@@ -3043,7 +3048,7 @@ export class AcpSessionReplayNormalizer {
 
     const rawCommand = parsed.command === undefined
       ? existingCommand?.rawCommand
-      : (parsed.command ?? undefined);
+      : unwrapAutomaticAcpCommand(parsed.command ?? undefined);
     const label = rawCommand
       ? formatCommandLabel(rawCommand)
       : (existingDetail?.label ?? "Terminal");
@@ -4151,10 +4156,11 @@ function toolActivity(
   const mcpToolName = readAcpMcpToolName(update.update);
   const mcpToolLabel = readAcpMcpToolLabel(update.update);
   const displayCommand = rawCommand ?? invocation;
+  const titleText = unwrapAutomaticAcpTitle(readString(update.update, "title"));
   const titleCandidate =
     mcpToolLabel ??
     description ??
-    readString(update.update, "title") ??
+    titleText ??
     readString(update.update, "name") ??
     readString(update.update, "kind") ??
     kind.replaceAll("_", " ");

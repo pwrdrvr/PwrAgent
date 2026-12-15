@@ -92,11 +92,17 @@ it("uses the issuing thread type's model, or the Helper model when it names none
     ({ status: "ok" as const, object: { summary: "Footer offset changed." } })) };
   const scoped = { ...settings, resolveHelperModelSettings: () => ({ defaultModel: "mini",
     helpers: { token_miser_capture_antigravity: { backend: "claude", model: "haiku" },
+      token_miser_capture_opencode: { backend: "claude", model: "haiku" },
       token_miser_capture_codex: { backend: "claude" } } }) };
   const helper = boundedCommandHelper(scoped, codex, undefined, { ...route, origin: "acp:antigravity" })!;
   await helper.enrich({ ...evidence, bytes: 8192 }, new AbortController().signal);
   expect(claude.generateStructuredObject).toHaveBeenCalledWith(expect.objectContaining({
     helper: "token_miser_capture_antigravity", model: "haiku", requireExactModel: true,
+  }));
+  const openCodeHelper = boundedCommandHelper(scoped, codex, undefined, { ...route, origin: "acp:opencode" })!;
+  await openCodeHelper.enrich({ ...evidence, bytes: 8192 }, new AbortController().signal);
+  expect(claude.generateStructuredObject).toHaveBeenCalledWith(expect.objectContaining({
+    helper: "token_miser_capture_opencode", model: "haiku", requireExactModel: true,
   }));
   // A row that names another backend but no model has chosen nothing to run.
   expect(boundedCommandHelper(scoped, codex, undefined, { ...route, origin: "codex" })).toBeUndefined();
@@ -114,12 +120,12 @@ it("summarizes every thread type with the Helper model in helper mode, ignoring 
     ({ status: "ok" as const, object: { summary: "Footer offset changed." } })) };
   // No Helper model saved: Automatic's first choice, and Codex may fall back.
   const helperMode = { ...settings, resolveTokenMiserSummarizer: () => "helper" as const };
-  for (const origin of ["codex", "claude", "acp:antigravity"] as const) {
+  for (const origin of ["codex", "claude", "acp:antigravity", "acp:opencode"] as const) {
     await boundedCommandHelper(helperMode, codex, undefined, { ...route, origin })!
       .enrich({ ...evidence, bytes: 8192 }, new AbortController().signal);
   }
   expect(claude.generateStructuredObject).not.toHaveBeenCalled();
-  expect(codex.generateStructuredObject).toHaveBeenCalledTimes(3);
+  expect(codex.generateStructuredObject).toHaveBeenCalledTimes(4);
   for (const [request] of codex.generateStructuredObject.mock.calls) {
     expect(request).toMatchObject({ model: HELPER_MODEL_AUTOMATIC_ORDER[0], requireExactModel: false });
   }
@@ -368,14 +374,20 @@ it("evaluateAutomatic supports Stage 1 and Stage 2 pass_through, summarize with 
   } finally { fetch.mockRestore(); }
 });
 
-it("decouples >=10 KiB helper routing from providerCapBytes across Codex, Claude, and Antigravity and honors needs_exact_text pass-through", async () => {
+it("decouples >=10 KiB helper routing from providerCapBytes across Codex, Claude, Antigravity, and OpenCode and honors needs_exact_text pass-through", async () => {
   await fc.assert(
     fc.asyncProperty(
-      fc.constantFrom<"codex" | "claude" | "acp:antigravity">("codex", "claude", "acp:antigravity"),
+      fc.constantFrom<"codex" | "claude" | "acp:antigravity" | "acp:opencode">("codex", "claude", "acp:antigravity", "acp:opencode"),
       fc.integer({ min: 10_240, max: 39_500 }),
       fc.double({ min: 0.29, max: 0.64, noNaN: true }),
       async (origin, bytes, jevSummaryScore) => {
-        const providerCapBytes = origin === "acp:antigravity" ? 10_240 : origin === "claude" ? 30_000 : 40_000;
+        const providerCapBytes = origin === "acp:antigravity"
+          ? 10_240
+          : origin === "acp:opencode"
+            ? 51_200
+            : origin === "claude"
+              ? 30_000
+              : 40_000;
         const f = fixture("jev", true);
         const codex = {
           generateStructuredObject: vi.fn<NonNullable<BackendClient["generateStructuredObject"]>>(

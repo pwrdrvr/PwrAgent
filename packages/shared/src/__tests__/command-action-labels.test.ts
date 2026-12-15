@@ -103,4 +103,72 @@ describe("unwrapAutomaticTokenMiserCommand", () => {
     expect(unwrapAutomaticTokenMiserCommand("node --test noisy.test.mjs")).toBeUndefined();
     expect(unwrapAutomaticTokenMiserCommand("/bin/zsh -lc 'echo __tm_rc=$?'")).toBeUndefined();
   });
+
+  it("extracts commands containing embedded wrapper delimiters from subshell and brace wrappers", () => {
+    const original = "printf 'a\\n)\\n__tm_rc=$?\\nb\\n} >| c\\n'";
+    const subshellWrapped = [
+      "__tm_w=0",
+      "if ( : >> '/tmp/tm.out' && : >> '/tmp/tm.done' ) 2>/dev/null; then",
+      "  __tm_w=1",
+      "fi",
+      `( if [ "$__tm_w" -eq 1 ]; then exec >| '/tmp/tm.out' 2>&1; fi`,
+      original,
+      ")",
+      "__tm_rc=$?",
+      `if [ "$__tm_w" -eq 1 ]; then`,
+      `  __tm_sz=$(command wc -c < '/tmp/tm.out' 2>/dev/null | command tr -d '[:space:]')`,
+      `  if [ -n "$__tm_sz" ] && [ "$__tm_sz" -gt 5000 ]; then`,
+      `    printf '%s\\n' "$__tm_rc" >| '/tmp/tm.done'`,
+      "    __tm_i=0",
+      `    while [ ! -s '/tmp/tm.ready' ] && [ "$__tm_i" -lt 1440 ]; do`,
+      "      command sleep 0.025 2>/dev/null || command sleep 1",
+      "      __tm_i=$((__tm_i + 1))",
+      "    done",
+      `    if [ -s '/tmp/tm.resp' ]; then`,
+      "      command cat '/tmp/tm.resp'",
+      "    else",
+      "      command cat '/tmp/tm.out'",
+      "    fi",
+      "  else",
+      "    command cat '/tmp/tm.out'",
+      "  fi",
+      "fi",
+      '(exit "$__tm_rc")',
+    ].join("\n");
+    const braceWrapped = [
+      `{ ${original}`,
+      "} >| '/tmp/tm.out' 2>&1",
+      "__tm_rc=$?",
+      `__tm_sz=$(command wc -c < '/tmp/tm.out' 2>/dev/null | command tr -d '[:space:]')`,
+      `if [ -n "$__tm_sz" ] && [ "$__tm_sz" -gt 5000 ]; then`,
+      `  printf '%s\\n' "$__tm_rc" >| '/tmp/tm.done'`,
+      "  __tm_i=0",
+      `  while [ ! -s '/tmp/tm.ready' ] && [ "$__tm_i" -lt 1440 ]; do`,
+      "    command sleep 0.025 2>/dev/null || command sleep 1",
+      "    __tm_i=$((__tm_i + 1))",
+      "  done",
+      `  if [ -s '/tmp/tm.resp' ]; then`,
+      "    command cat '/tmp/tm.resp'",
+      "  else",
+      "    command cat '/tmp/tm.out'",
+      "  fi",
+      "else",
+      "  command cat '/tmp/tm.out'",
+      "fi",
+      '(exit "$__tm_rc")',
+    ].join("\n");
+
+    expect(unwrapAutomaticTokenMiserCommand(subshellWrapped)).toBe(original);
+    expect(unwrapAutomaticTokenMiserCommand(braceWrapped)).toBe(original);
+    expect(unwrapAutomaticTokenMiserCommand(subshellWrapped.slice(0, -1))).toBeUndefined();
+    expect(unwrapAutomaticTokenMiserCommand(braceWrapped.slice(0, -1))).toBeUndefined();
+  });
+
+  it("handles large dollar-rich shell invocations and adversarial delimiter inputs cleanly", () => {
+    const dollarRich = `bash -c '${"a$b$c$".repeat(2_000)}ok'`;
+    expect(unwrapCommandText(dollarRich)).toBe(`${"a$b$c$".repeat(2_000)}ok`);
+
+    const fakeDelimiters = `__tm_w=0\nif ( : >> '/tmp/a.out' && : >> '/tmp/a.done' ) 2>/dev/null; then\n  __tm_w=1\nfi\n( if [ "$__tm_w" -eq 1 ]; then exec >| '/tmp/a.out' 2>&1; fi\n${"\n)\n__tm_rc=$?\n".repeat(2_000)}(exit "$__tm_rc")`;
+    expect(unwrapAutomaticTokenMiserCommand(fakeDelimiters)).toBeUndefined();
+  });
 });

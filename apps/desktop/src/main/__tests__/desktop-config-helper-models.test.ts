@@ -270,4 +270,30 @@ describe("desktop config task monitor models", () => {
       },
     });
   });
+
+  it("saves and preserves an OpenCode Token Miser (v2) capture row including a backend-only choice", () => {
+    const written = save("", withCaptureRow({ helpers: {} }, "token_miser_capture_opencode", {
+      backend: "claude",
+    }));
+    expect(parseDesktopSettingsToml(written, "test.toml").models?.helperModels).toEqual({
+      helpers: {
+        token_miser_capture_opencode: { backend: "claude" },
+      },
+    });
+
+    const withModel = save(written, withCaptureRow(
+      parseDesktopSettingsToml(written, "test.toml").models!.helperModels!,
+      "token_miser_capture_opencode",
+      { backend: "claude", model: "claude-haiku-5-5", reasoningEffort: "low" },
+    ));
+    expect(parseDesktopSettingsToml(withModel, "test.toml").models?.helperModels).toEqual({
+      helpers: {
+        token_miser_capture_opencode: {
+          backend: "claude",
+          model: "claude-haiku-5-5",
+          reasoningEffort: "low",
+        },
+      },
+    });
+  });
 });

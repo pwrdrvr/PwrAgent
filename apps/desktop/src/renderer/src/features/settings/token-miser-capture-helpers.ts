@@ -22,11 +22,12 @@ export const CAPTURE_ORIGINS: readonly { origin: CaptureOrigin; label: string; h
   { origin: "codex", label: "Codex threads", harness: "Codex" },
   { origin: "claude", label: "Claude threads", harness: "Claude" },
   { origin: "acp:antigravity", label: "Antigravity threads", harness: "Antigravity" },
+  { origin: "acp:opencode", label: "OpenCode threads", harness: "OpenCode" },
 ];
 
 /**
- * Backends that can run an isolated summarizing turn. Antigravity is a
- * capture origin only; it never runs the summarizer.
+ * Backends that can run an isolated summarizing turn. Antigravity and
+ * OpenCode are capture origins only; they never run the summarizer.
  */
 export const CAPTURE_RUNNERS = ["codex", "claude", "acp:grok"] as const;
 export type CaptureRunner = (typeof CAPTURE_RUNNERS)[number];

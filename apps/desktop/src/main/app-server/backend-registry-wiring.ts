@@ -2454,7 +2454,12 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     resolveBoundedCommandHelper: (caller) => {
       try {
         const origin = caller.backend;
-        if (origin !== "codex" && origin !== "claude" && origin !== "acp:antigravity") return;
+        if (
+          origin !== "codex"
+          && origin !== "claude"
+          && origin !== "acp:antigravity"
+          && origin !== "acp:opencode"
+        ) return;
         return boundedCommandHelper(settingsService ?? getDesktopSettingsService(), codexClient, async (usage, helperBackend) => {
           if (caller.turnId) await threadUsageLedger.recordTokenMiserHelperInference({
             threadId: caller.threadId, turnId: caller.turnId, inferenceId: randomUUID(), usage,
