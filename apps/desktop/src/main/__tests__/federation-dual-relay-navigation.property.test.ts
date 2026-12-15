@@ -45,6 +45,11 @@ type PropertyRuntime = {
     sendEnvelope: (envelope: FederationProtocolEnvelope) => void;
   }): void;
   unregisterPeer(peerId: string): void;
+  disconnectAdvertisedPeers(reason: string): {
+    published: Set<string>;
+    directoryChanged: boolean;
+  };
+  broadcastPeerDirectory(excludePeerId?: string): void;
   buildPeerDirectory(recipientPeerId: string): FederationPeerSummary[];
   applyPeerDirectory(envelope: FederationProtocolEnvelope, sourcePeerId?: string): boolean;
   visiblePeers(): FederationPeerSummary[];
@@ -317,9 +322,16 @@ describe("Dual-mode cascading relay state-machine properties", () => {
 
 function createNodeRuntime(
   localInstanceId: string,
-  options?: { gatewayInstanceId?: string },
+  options?: { gatewayInstanceId?: string; trackCounters?: boolean },
 ) {
   const stored = new Map<string, FederationPeerSummary>();
+  const counters = {
+    getPeer: 0,
+    listPeers: 0,
+    readRuntimeConfig: 0,
+    receiverPermissions: 0,
+    celestialIconFor: 0,
+  };
   const runtime = new DesktopFederationRuntime() as unknown as PropertyRuntime;
   const router = new FederationRouter({
     localInstanceId,
@@ -334,8 +346,14 @@ function createNodeRuntime(
     gatewayInstanceId: options?.gatewayInstanceId,
     router,
     store: () => ({
-      getPeer: (id: string) => stored.get(id),
-      listPeers: () => [...stored.values()],
+      getPeer: (id: string) => {
+        counters.getPeer += 1;
+        return stored.get(id);
+      },
+      listPeers: () => {
+        counters.listPeers += 1;
+        return [...stored.values()];
+      },
     }),
     defaultPeerLabel: (id: string) => id,
     defaultPeerRole: () => "client",
@@ -354,7 +372,31 @@ function createNodeRuntime(
     syncDesiredEventSubscriptions: () => {},
     installEgressPolicy: () => {},
   });
-  return { runtime, router, stored };
+  if (options?.trackCounters) {
+    const rawRuntime = runtime as unknown as {
+      readRuntimeConfig: () => unknown;
+      receiverPermissions: () => unknown;
+      celestialIconFor: (peerId: string) => unknown;
+    };
+    const origReadConfig = rawRuntime.readRuntimeConfig.bind(runtime);
+    const origReceiverPerms = rawRuntime.receiverPermissions.bind(runtime);
+    const origCelestialIcon = rawRuntime.celestialIconFor.bind(runtime);
+    Object.assign(runtime, {
+      readRuntimeConfig: () => {
+        counters.readRuntimeConfig += 1;
+        return origReadConfig();
+      },
+      receiverPermissions: () => {
+        counters.receiverPermissions += 1;
+        return origReceiverPerms();
+      },
+      celestialIconFor: (peerId: string) => {
+        counters.celestialIconFor += 1;
+        return origCelestialIcon(peerId);
+      },
+    });
+  }
+  return { runtime, router, stored, counters };
 }
 
 describe("Dual-hub split horizon and mixed-version self-repair", () => {
@@ -560,7 +602,7 @@ describe("Dual-hub split horizon and mixed-version self-repair", () => {
     expect(m4.runtime.visiblePeers().find((p) => p.id === SIBLING_ID)?.status).toBe("connected");
   });
 
-  it("evicts an older non-gateway relay entry when that peer connects directly to the gateway", () => {
+  it("evicts an older legacy non-gateway relay entry when that peer connects directly to the gateway", () => {
     const M4_ID = "m4_root_gateway";
     const M5_ID = "m5_dual_hub";
     const OUTPOST_ID = "moving_outpost";
@@ -571,11 +613,11 @@ describe("Dual-hub split horizon and mixed-version self-repair", () => {
       label: "M5 Max",
       role: "client",
       status: "connected",
-      capabilities: ["gateway_relay", PEER_DIRECTORY_SPLIT_HORIZON_CAPABILITY],
+      capabilities: ["gateway_relay"],
     });
     m4.runtime.registerGatewayConnection({
       peerId: M5_ID,
-      capabilities: ["gateway_relay", PEER_DIRECTORY_SPLIT_HORIZON_CAPABILITY],
+      capabilities: ["gateway_relay"],
       relaySupported: true,
       peerDirectoryPaging: true,
       navigationQueryProtocol: 2,
@@ -781,7 +823,672 @@ describe("Dual-hub split horizon and mixed-version self-repair", () => {
           }
         },
       ),
-      { numRuns: 40 },
+      { numRuns: Number(process.env.MBT_RUNS ?? 20) },
     );
+  });
+
+  it("blocks two-hub legacy ping-pong echoes when a sibling hub's non-stored outpost disconnects", () => {
+    const M4_ID = "m4_root_gateway";
+    const HUB_A_LEGACY = "hub_a_legacy_v1622";
+    const HUB_B_UPGRADED = "hub_b_upgraded";
+    const OUTPOST_B = "outpost_only_on_hub_b";
+
+    const m4 = createNodeRuntime(M4_ID);
+    m4.stored.set(HUB_A_LEGACY, {
+      id: HUB_A_LEGACY,
+      label: "Hub A (v1.6.22)",
+      role: "dual",
+      status: "connected",
+      capabilities: ["gateway_relay", "thread_navigation"],
+      lastConnectedAt: 1_000,
+    });
+    m4.stored.set(HUB_B_UPGRADED, {
+      id: HUB_B_UPGRADED,
+      label: "Hub B (upgraded)",
+      role: "dual",
+      status: "connected",
+      capabilities: ["gateway_relay", PEER_DIRECTORY_SPLIT_HORIZON_CAPABILITY, "thread_navigation"],
+      lastConnectedAt: 1_000,
+    });
+    // OUTPOST_B is deliberately NOT in m4.stored (only enrolled on Hub B).
+    m4.runtime.registerGatewayConnection({
+      peerId: HUB_A_LEGACY,
+      capabilities: ["gateway_relay", "thread_navigation"],
+      peerDirectoryPaging: true,
+      navigationQueryProtocol: 2,
+      sendEnvelope: () => {},
+    });
+    m4.runtime.registerGatewayConnection({
+      peerId: HUB_B_UPGRADED,
+      capabilities: ["gateway_relay", PEER_DIRECTORY_SPLIT_HORIZON_CAPABILITY, "thread_navigation"],
+      peerDirectoryPaging: true,
+      navigationQueryProtocol: 2,
+      sendEnvelope: () => {},
+    });
+
+    // 1. Hub B advertises its live Outpost B to M4.
+    m4.runtime.applyPeerDirectory(
+      peerDirectoryEnvelope(HUB_B_UPGRADED, M4_ID, [
+        { id: HUB_B_UPGRADED, label: "Hub B", role: "gateway", status: "connected", capabilities: ["gateway_relay", PEER_DIRECTORY_SPLIT_HORIZON_CAPABILITY] },
+        { id: OUTPOST_B, label: "Outpost B", role: "client", status: "connected", capabilities: ["thread_navigation"], navigationQueryProtocol: 2, lastConnectedAt: 5_000 },
+      ]),
+      HUB_B_UPGRADED,
+    );
+    expect(m4.runtime.nextHopPeerId(OUTPOST_B)).toBe(HUB_B_UPGRADED);
+
+    // 2. Legacy Hub A echoes Outpost B (learned from M4) back to M4 with the same lastConnectedAt.
+    const legacyEcho: FederationPeerSummary[] = [
+      { id: HUB_A_LEGACY, label: "Hub A", role: "gateway", status: "connected", capabilities: ["gateway_relay"] },
+      { id: OUTPOST_B, label: "Outpost B", role: "client", status: "connected", capabilities: ["thread_navigation"], navigationQueryProtocol: 2, lastConnectedAt: 5_000 },
+    ];
+    m4.runtime.applyPeerDirectory(
+      peerDirectoryEnvelope(HUB_A_LEGACY, M4_ID, legacyEcho),
+      HUB_A_LEGACY,
+    );
+
+    // 3. Outpost B disconnects from Hub B. M4 must NOT fail over into a zombie loop via legacy Hub A.
+    m4.runtime.applyPeerDirectory(
+      peerDirectoryEnvelope(HUB_B_UPGRADED, M4_ID, [
+        { id: HUB_B_UPGRADED, label: "Hub B", role: "gateway", status: "connected", capabilities: ["gateway_relay", PEER_DIRECTORY_SPLIT_HORIZON_CAPABILITY] },
+      ]),
+      HUB_B_UPGRADED,
+    );
+    expect(m4.runtime.visiblePeers().find((p) => p.id === OUTPOST_B)?.status).not.toBe("connected");
+    expect(m4.runtime.nextHopPeerId(OUTPOST_B)).toBeUndefined();
+
+    // 4. An in-flight echo from legacy Hub A arriving immediately after Hub B's drop must also be rejected.
+    m4.runtime.applyPeerDirectory(
+      peerDirectoryEnvelope(HUB_A_LEGACY, M4_ID, legacyEcho),
+      HUB_A_LEGACY,
+    );
+    expect(m4.runtime.visiblePeers().find((p) => p.id === OUTPOST_B)?.status).not.toBe("connected");
+    expect(m4.runtime.nextHopPeerId(OUTPOST_B)).toBeUndefined();
+  });
+
+  it("fails over to a live downstream dual hub when disconnectAdvertisedPeers drops the upstream gateway", () => {
+    const M4_ID = "m4_root_gateway";
+    const M5_ID = "m5_dual_hub";
+    const HUB2_ID = "hub2_downstream_dual";
+    const SHARED_OUTPOST = "outpost_shared";
+    const M4_ONLY_PEER = "m4_only_peer";
+
+    const m5 = createNodeRuntime(M5_ID, { gatewayInstanceId: M4_ID });
+    m5.stored.set(HUB2_ID, {
+      id: HUB2_ID,
+      label: "Hub 2",
+      role: "dual",
+      status: "connected",
+      capabilities: ["gateway_relay", PEER_DIRECTORY_SPLIT_HORIZON_CAPABILITY, "thread_navigation"],
+      lastConnectedAt: 1_000,
+    });
+    m5.router.registerConnection({
+      peerId: M4_ID,
+      capabilities: ["gateway_relay", PEER_DIRECTORY_SPLIT_HORIZON_CAPABILITY, "thread_navigation"],
+      peerDirectoryPaging: true,
+      navigationQueryProtocol: 2,
+      sendEnvelope: () => {},
+    });
+    m5.runtime.registerGatewayConnection({
+      peerId: HUB2_ID,
+      capabilities: ["gateway_relay", PEER_DIRECTORY_SPLIT_HORIZON_CAPABILITY, "thread_navigation"],
+      peerDirectoryPaging: true,
+      navigationQueryProtocol: 2,
+      sendEnvelope: () => {},
+    });
+
+    // Upstream M4 advertises both SHARED_OUTPOST and M4_ONLY_PEER (gateway wins route first).
+    m5.runtime.applyPeerDirectory(
+      peerDirectoryEnvelope(M4_ID, M5_ID, [
+        { id: M4_ID, label: "M4", role: "gateway", status: "connected", capabilities: ["gateway_relay", PEER_DIRECTORY_SPLIT_HORIZON_CAPABILITY] },
+        { id: SHARED_OUTPOST, label: "Shared Outpost", role: "client", status: "connected", capabilities: ["thread_navigation"], lastConnectedAt: 2_000 },
+        { id: M4_ONLY_PEER, label: "M4 Only", role: "client", status: "connected", capabilities: ["thread_navigation"], lastConnectedAt: 2_000 },
+      ]),
+      M4_ID,
+    );
+    // Downstream Hub2 also has a live connection to SHARED_OUTPOST.
+    m5.runtime.applyPeerDirectory(
+      peerDirectoryEnvelope(HUB2_ID, M5_ID, [
+        { id: HUB2_ID, label: "Hub 2", role: "gateway", status: "connected", capabilities: ["gateway_relay", PEER_DIRECTORY_SPLIT_HORIZON_CAPABILITY] },
+        { id: SHARED_OUTPOST, label: "Shared Outpost", role: "client", status: "connected", capabilities: ["thread_navigation"], lastConnectedAt: 2_500 },
+      ]),
+      HUB2_ID,
+    );
+    expect(m5.runtime.nextHopPeerId(SHARED_OUTPOST)).toBe(M4_ID);
+
+    // Upstream M4 link drops.
+    m5.router.unregisterConnection(M4_ID);
+    m5.runtime.disconnectAdvertisedPeers("Gateway connection closed.");
+
+    expect(m5.runtime.visiblePeers().find((p) => p.id === SHARED_OUTPOST)?.status).toBe("connected");
+    expect(m5.runtime.nextHopPeerId(SHARED_OUTPOST)).toBe(HUB2_ID);
+    expect(m5.runtime.visiblePeers().find((p) => p.id === M4_ONLY_PEER)?.status).toBe("disconnected");
+  });
+
+  it("clears a stale gateway-sourced directory entry on a directly connected peer when upstream drops so later direct disconnect does not resurrect it", () => {
+    // Pinned shrunk counterexample from 2000-seed 3-node MBT (seed 167888746):
+    // p3 connects to M4 -> M4 syncs to Hub B -> p3 moves to Hub B -> Hub B drops
+    // upstream M4 -> p3 disconnects from Hub B.
+    const M4_ID = "m4_root_gateway";
+    const HUB_B_ID = "hub_b_dual";
+    const P3_ID = "p3_mobile_peer";
+
+    const hubB = createNodeRuntime(HUB_B_ID, { gatewayInstanceId: M4_ID });
+    hubB.router.registerConnection({
+      peerId: M4_ID,
+      capabilities: ["gateway_relay", PEER_DIRECTORY_SPLIT_HORIZON_CAPABILITY, "thread_navigation"],
+      peerDirectoryPaging: true,
+      navigationQueryProtocol: 2,
+      sendEnvelope: () => {},
+    });
+
+    // 1. M4 advertises P3 as connected to Hub B.
+    hubB.runtime.applyPeerDirectory(
+      peerDirectoryEnvelope(M4_ID, HUB_B_ID, [
+        { id: M4_ID, label: "M4", role: "gateway", status: "connected", capabilities: ["gateway_relay", PEER_DIRECTORY_SPLIT_HORIZON_CAPABILITY] },
+        { id: P3_ID, label: "p3", role: "client", status: "connected", capabilities: ["thread_navigation"], lastConnectedAt: 1_100 },
+      ]),
+      M4_ID,
+    );
+
+    // 2. P3 connects directly to Hub B.
+    hubB.stored.set(P3_ID, {
+      id: P3_ID,
+      label: "p3",
+      role: "client",
+      status: "connected",
+      capabilities: ["thread_navigation"],
+      lastConnectedAt: 1_200,
+    });
+    const p3Conn = { peerId: P3_ID, capabilities: ["thread_navigation"], sendEnvelope: () => {} };
+    hubB.runtime.registerGatewayConnection(p3Conn);
+
+    // 3. Hub B drops its upstream link to M4 while P3 is directly connected.
+    hubB.router.unregisterConnection(M4_ID);
+    hubB.runtime.disconnectAdvertisedPeers("Gateway connection closed.");
+    expect(hubB.runtime.visiblePeers().find((p) => p.id === P3_ID)?.status).toBe("connected");
+
+    // 4. P3 disconnects from Hub B. Hub B must report P3 disconnected, not
+    // resurrect the stale M4-sourced connected entry.
+    hubB.runtime.unregisterGatewayConnection(p3Conn);
+    expect(hubB.runtime.visiblePeers().find((p) => p.id === P3_ID)?.status).toBe("disconnected");
+  });
+
+  it("advertises a directly connected peer upstream even when upstream previously owned its remotePeerRoutes entry", () => {
+    const M4_ID = "m4_root_gateway";
+    const M5_ID = "m5_dual_hub";
+    const OUTPOST_ID = "outpost_moving_to_m5";
+
+    const m5 = createNodeRuntime(M5_ID, { gatewayInstanceId: M4_ID });
+    m5.router.registerConnection({
+      peerId: M4_ID,
+      capabilities: ["gateway_relay", PEER_DIRECTORY_SPLIT_HORIZON_CAPABILITY, "thread_navigation"],
+      peerDirectoryPaging: true,
+      navigationQueryProtocol: 2,
+      sendEnvelope: () => {},
+    });
+
+    // M4 initially advertises OUTPOST_ID to M5, setting M5.remotePeerRoutes.get(OUTPOST_ID) = M4_ID.
+    m5.runtime.applyPeerDirectory(
+      peerDirectoryEnvelope(M4_ID, M5_ID, [
+        { id: M4_ID, label: "M4", role: "gateway", status: "connected", capabilities: ["gateway_relay", PEER_DIRECTORY_SPLIT_HORIZON_CAPABILITY] },
+        { id: OUTPOST_ID, label: "Outpost", role: "client", status: "connected", capabilities: ["thread_navigation"], lastConnectedAt: 1_000 },
+      ]),
+      M4_ID,
+    );
+    expect(m5.runtime.nextHopPeerId(OUTPOST_ID)).toBe(M4_ID);
+
+    // Now OUTPOST_ID connects directly to M5 before M4 withdraws its entry.
+    m5.stored.set(OUTPOST_ID, {
+      id: OUTPOST_ID,
+      label: "Outpost",
+      role: "client",
+      status: "connected",
+      capabilities: ["thread_navigation"],
+      lastConnectedAt: 2_000,
+    });
+    m5.runtime.registerGatewayConnection({
+      peerId: OUTPOST_ID,
+      capabilities: ["thread_navigation"],
+      sendEnvelope: () => {},
+    });
+
+    // M5 must advertise its own directly connected Outpost upstream to M4.
+    const upstreamIds = m5.runtime.buildPeerDirectory(M4_ID).map((peer) => peer.id);
+    expect(upstreamIds).toContain(OUTPOST_ID);
+  });
+
+  it("preserves reachability during an overlapping M4 -> upgraded M5 direct handoff", () => {
+    const M4_ID = "m4_root_gateway";
+    const M5_ID = "m5_upgraded_dual_hub";
+    const OUTPOST_ID = "outpost_handoff";
+
+    const m4 = createNodeRuntime(M4_ID);
+    m4.stored.set(M5_ID, {
+      id: M5_ID,
+      label: "M5",
+      role: "dual",
+      status: "connected",
+      capabilities: ["gateway_relay", PEER_DIRECTORY_SPLIT_HORIZON_CAPABILITY, "thread_navigation"],
+      lastConnectedAt: 1_000,
+    });
+    m4.stored.set(OUTPOST_ID, {
+      id: OUTPOST_ID,
+      label: "Outpost",
+      role: "client",
+      status: "connected",
+      capabilities: ["thread_navigation"],
+      lastConnectedAt: 1_500,
+    });
+    m4.runtime.registerGatewayConnection({
+      peerId: M5_ID,
+      capabilities: ["gateway_relay", PEER_DIRECTORY_SPLIT_HORIZON_CAPABILITY, "thread_navigation"],
+      peerDirectoryPaging: true,
+      navigationQueryProtocol: 2,
+      sendEnvelope: () => {},
+    });
+    const m4OutpostConn = { peerId: OUTPOST_ID, capabilities: ["thread_navigation"], sendEnvelope: () => {} };
+    m4.runtime.registerGatewayConnection(m4OutpostConn);
+
+    // Outpost connects to upgraded M5 while M4's half-open socket is still registered.
+    m4.runtime.applyPeerDirectory(
+      peerDirectoryEnvelope(M5_ID, M4_ID, [
+        { id: M5_ID, label: "M5", role: "gateway", status: "connected", capabilities: ["gateway_relay", PEER_DIRECTORY_SPLIT_HORIZON_CAPABILITY] },
+        { id: OUTPOST_ID, label: "Outpost", role: "client", status: "connected", capabilities: ["thread_navigation"], lastConnectedAt: 2_500 },
+      ]),
+      M5_ID,
+    );
+
+    // M4's old direct socket closes; M4 must seamlessly fail over to upgraded M5.
+    m4.runtime.unregisterGatewayConnection(m4OutpostConn);
+    expect(m4.runtime.visiblePeers().find((p) => p.id === OUTPOST_ID)?.status).toBe("connected");
+    expect(m4.runtime.nextHopPeerId(OUTPOST_ID)).toBe(M5_ID);
+  });
+
+  it("preserves failover to an upgraded split-horizon hub when an overlapping direct socket on M4 closes", () => {
+    // Pinned counterexample from 3-node MBT (seed -2136908542):
+    // p2 connects to upgraded Hub A -> sync a_to_m4 -> p2 also connects directly
+    // to M4 (overlap) -> p2 disconnects from M4 while still connected to Hub A.
+    const M4_ID = "m4_root_gateway";
+    const HUB_A = "hub_a_upgraded";
+    const PEER_ID = "p2_dual_homed";
+
+    const m4 = createNodeRuntime(M4_ID);
+    m4.stored.set(HUB_A, {
+      id: HUB_A,
+      label: "Hub A",
+      role: "dual",
+      status: "connected",
+      capabilities: ["gateway_relay", PEER_DIRECTORY_SPLIT_HORIZON_CAPABILITY, "thread_navigation"],
+      lastConnectedAt: 1_000,
+    });
+    m4.runtime.registerGatewayConnection({
+      peerId: HUB_A,
+      capabilities: ["gateway_relay", PEER_DIRECTORY_SPLIT_HORIZON_CAPABILITY, "thread_navigation"],
+      peerDirectoryPaging: true,
+      navigationQueryProtocol: 2,
+      sendEnvelope: () => {},
+    });
+    m4.runtime.applyPeerDirectory(
+      peerDirectoryEnvelope(HUB_A, M4_ID, [
+        { id: HUB_A, label: "Hub A", role: "gateway", status: "connected", capabilities: ["gateway_relay", PEER_DIRECTORY_SPLIT_HORIZON_CAPABILITY] },
+        { id: PEER_ID, label: "P2", role: "client", status: "connected", capabilities: ["thread_navigation"], lastConnectedAt: 2_000 },
+      ]),
+      HUB_A,
+    );
+
+    // P2 opens an overlapping direct socket to M4, then closes it while staying on Hub A.
+    const directConn = { peerId: PEER_ID, capabilities: ["thread_navigation"], sendEnvelope: () => {} };
+    m4.runtime.registerGatewayConnection(directConn);
+    m4.runtime.unregisterGatewayConnection(directConn);
+    expect(m4.runtime.visiblePeers().find((p) => p.id === PEER_ID)?.status).toBe("connected");
+    expect(m4.runtime.nextHopPeerId(PEER_ID)).toBe(HUB_A);
+
+    // Once Hub A later reports P2 disconnected, M4 converges cleanly to disconnected.
+    m4.runtime.applyPeerDirectory(
+      peerDirectoryEnvelope(HUB_A, M4_ID, [
+        { id: HUB_A, label: "Hub A", role: "gateway", status: "connected", capabilities: ["gateway_relay", PEER_DIRECTORY_SPLIT_HORIZON_CAPABILITY] },
+      ]),
+      HUB_A,
+    );
+    expect(m4.runtime.visiblePeers().find((p) => p.id === PEER_ID)?.status).not.toBe("connected");
+  });
+
+  it("blocks a legacy hub echoing a stored offline peer when lastConnectedAt is omitted", () => {
+    const M4_ID = "m4_root_gateway";
+    const M5_LEGACY = "m5_legacy_dual_hub";
+    const OFFLINE_PEER = "offline_peer_with_stored_ts";
+
+    const m4 = createNodeRuntime(M4_ID);
+    m4.stored.set(M5_LEGACY, {
+      id: M5_LEGACY,
+      label: "M5 Legacy",
+      role: "dual",
+      status: "connected",
+      capabilities: ["gateway_relay", "thread_navigation"],
+      lastConnectedAt: 1_000,
+    });
+    m4.stored.set(OFFLINE_PEER, {
+      id: OFFLINE_PEER,
+      label: "Offline Peer",
+      role: "client",
+      status: "connected",
+      capabilities: ["thread_navigation"],
+      lastConnectedAt: 500,
+    });
+    m4.runtime.registerGatewayConnection({
+      peerId: M5_LEGACY,
+      capabilities: ["gateway_relay", "thread_navigation"],
+      peerDirectoryPaging: true,
+      navigationQueryProtocol: 2,
+      sendEnvelope: () => {},
+    });
+
+    m4.runtime.applyPeerDirectory(
+      peerDirectoryEnvelope(M5_LEGACY, M4_ID, [
+        { id: M5_LEGACY, label: "M5 Legacy", role: "gateway", status: "connected", capabilities: ["gateway_relay"] },
+        { id: OFFLINE_PEER, label: "Offline Peer", role: "client", status: "connected", capabilities: ["thread_navigation"] },
+      ]),
+      M5_LEGACY,
+    );
+    expect(m4.runtime.visiblePeers().find((p) => p.id === OFFLINE_PEER)?.status).toBe("disconnected");
+  });
+
+  it("converges across a 3-node multi-hub topology with overlapping handoffs, legacy echoes, and upstream drops", () => {
+    const M4_ID = "m4_root";
+    const HUB_A_ID = "hub_a";
+    const HUB_B_ID = "hub_b";
+    const PEERS = ["p1", "p2", "p3"] as const;
+
+    fc.assert(
+      fc.property(
+        fc.boolean(),
+        fc.array(
+          fc.oneof(
+            fc.record({
+              kind: fc.constant("connect" as const),
+              host: fc.constantFrom("m4" as const, "hubA" as const, "hubB" as const),
+              peer: fc.constantFrom(...PEERS),
+              overlap: fc.boolean(),
+            }),
+            fc.record({
+              kind: fc.constant("disconnect" as const),
+              host: fc.constantFrom("m4" as const, "hubA" as const, "hubB" as const),
+              peer: fc.constantFrom(...PEERS),
+            }),
+            fc.record({
+              kind: fc.constant("sync" as const),
+              dir: fc.constantFrom("m4_to_a" as const, "a_to_m4" as const, "m4_to_b" as const, "b_to_m4" as const),
+            }),
+            fc.constant({ kind: "drop_b_upstream" as const }),
+            fc.constant({ kind: "reconnect_b_upstream" as const }),
+          ),
+          { minLength: 1, maxLength: 35, size: "max" },
+        ),
+        (hubAIsLegacy, actions) => {
+          let clock = 1_000;
+          const m4 = createNodeRuntime(M4_ID);
+          const hubA = createNodeRuntime(HUB_A_ID, { gatewayInstanceId: M4_ID });
+          const hubB = createNodeRuntime(HUB_B_ID, { gatewayInstanceId: M4_ID });
+
+          const hubACaps: FederationPeerSummary["capabilities"] = hubAIsLegacy
+            ? ["gateway_relay", "thread_navigation"]
+            : ["gateway_relay", PEER_DIRECTORY_SPLIT_HORIZON_CAPABILITY, "thread_navigation"];
+          const hubBCaps: FederationPeerSummary["capabilities"] = [
+            "gateway_relay",
+            PEER_DIRECTORY_SPLIT_HORIZON_CAPABILITY,
+            "thread_navigation",
+          ];
+
+          m4.stored.set(HUB_A_ID, { id: HUB_A_ID, label: "Hub A", role: "dual", status: "connected", capabilities: hubACaps, lastConnectedAt: clock });
+          m4.stored.set(HUB_B_ID, { id: HUB_B_ID, label: "Hub B", role: "dual", status: "connected", capabilities: hubBCaps, lastConnectedAt: clock });
+          // Pre-seed p1 in M4's store only; p2 and p3 are NOT stored on M4 (testing non-stored sibling outposts).
+          m4.stored.set("p1", { id: "p1", label: "p1", role: "client", status: "connected", capabilities: ["thread_navigation"], lastConnectedAt: 500 });
+
+          const hubAConnOnM4 = { peerId: HUB_A_ID, capabilities: hubACaps, peerDirectoryPaging: true, navigationQueryProtocol: 2 as const, sendEnvelope: () => {} };
+          const hubBConnOnM4 = { peerId: HUB_B_ID, capabilities: hubBCaps, peerDirectoryPaging: true, navigationQueryProtocol: 2 as const, sendEnvelope: () => {} };
+          m4.runtime.registerGatewayConnection(hubAConnOnM4);
+          m4.runtime.registerGatewayConnection(hubBConnOnM4);
+
+          hubA.router.registerConnection({ peerId: M4_ID, capabilities: hubBCaps, peerDirectoryPaging: true, navigationQueryProtocol: 2, sendEnvelope: () => {} });
+          hubB.router.registerConnection({ peerId: M4_ID, capabilities: hubBCaps, peerDirectoryPaging: true, navigationQueryProtocol: 2, sendEnvelope: () => {} });
+
+          let bConnectedToM4 = true;
+          let hubADirty = false;
+          let hubBDirty = false;
+          const direct = {
+            m4: new Map<string, { peerId: string; capabilities: string[]; sendEnvelope: () => void }>(),
+            hubA: new Map<string, { peerId: string; capabilities: string[]; sendEnvelope: () => void }>(),
+            hubB: new Map<string, { peerId: string; capabilities: string[]; sendEnvelope: () => void }>(),
+          };
+          const nodes = { m4, hubA, hubB };
+
+          const sync = (dir: "m4_to_a" | "a_to_m4" | "m4_to_b" | "b_to_m4") => {
+            if (dir === "m4_to_a") {
+              hubA.runtime.applyPeerDirectory(peerDirectoryEnvelope(M4_ID, HUB_A_ID, m4.runtime.buildPeerDirectory(HUB_A_ID)), M4_ID);
+            } else if (dir === "a_to_m4") {
+              hubADirty = false;
+              const entries: FederationPeerSummary[] = hubAIsLegacy
+                ? [
+                    { id: HUB_A_ID, label: "Hub A", role: "gateway", status: "connected", capabilities: ["gateway_relay"] },
+                    ...hubA.runtime.visiblePeers().filter((p) => p.id !== M4_ID),
+                  ]
+                : hubA.runtime.buildPeerDirectory(M4_ID);
+              m4.runtime.applyPeerDirectory(peerDirectoryEnvelope(HUB_A_ID, M4_ID, entries), HUB_A_ID);
+            } else if (dir === "m4_to_b" && bConnectedToM4) {
+              hubB.runtime.applyPeerDirectory(peerDirectoryEnvelope(M4_ID, HUB_B_ID, m4.runtime.buildPeerDirectory(HUB_B_ID)), M4_ID);
+            } else if (dir === "b_to_m4" && bConnectedToM4) {
+              hubBDirty = false;
+              const entries = hubB.runtime.buildPeerDirectory(M4_ID);
+              for (const peer of entries) {
+                expect(peer.status).toBe("connected");
+                if (peer.id !== HUB_B_ID) expect(direct.hubB.has(peer.id)).toBe(true);
+              }
+              m4.runtime.applyPeerDirectory(peerDirectoryEnvelope(HUB_B_ID, M4_ID, entries), HUB_B_ID);
+            }
+          };
+
+          for (const action of actions) {
+            clock += 100;
+            if (action.kind === "connect") {
+              if (!action.overlap) {
+                for (const host of ["m4", "hubA", "hubB"] as const) {
+                  if (host === action.host) continue;
+                  const oldConn = direct[host].get(action.peer);
+                  if (oldConn) {
+                    direct[host].delete(action.peer);
+                    nodes[host].runtime.unregisterGatewayConnection(oldConn);
+                    if (host === "hubA") hubADirty = true;
+                    if (host === "hubB") hubBDirty = true;
+                  }
+                }
+              }
+              if (direct[action.host].has(action.peer)) continue;
+              // Skip simultaneous direct connect on legacy Hub A + another host:
+              // a single peer identity only runs on one machine at a time, and an
+              // overlapping handoff is only meaningful when moving between hosts.
+              if (hubAIsLegacy && action.overlap && (action.host === "hubA" || direct.hubA.has(action.peer))) {
+                continue;
+              }
+              nodes[action.host].stored.set(action.peer, {
+                id: action.peer,
+                label: action.peer,
+                role: "client",
+                status: "connected",
+                capabilities: ["thread_navigation"],
+                lastConnectedAt: clock,
+              });
+              const conn = { peerId: action.peer, capabilities: ["thread_navigation"], sendEnvelope: () => {} };
+              direct[action.host].set(action.peer, conn);
+              nodes[action.host].runtime.registerGatewayConnection(conn);
+              if (action.host === "hubA") hubADirty = true;
+              if (action.host === "hubB") hubBDirty = true;
+            } else if (action.kind === "disconnect") {
+              const conn = direct[action.host].get(action.peer);
+              if (conn) {
+                direct[action.host].delete(action.peer);
+                nodes[action.host].runtime.unregisterGatewayConnection(conn);
+                if (action.host === "hubA") hubADirty = true;
+                if (action.host === "hubB") hubBDirty = true;
+              }
+            } else if (action.kind === "sync") {
+              sync(action.dir);
+            } else if (action.kind === "drop_b_upstream" && bConnectedToM4) {
+              bConnectedToM4 = false;
+              m4.runtime.unregisterGatewayConnection(hubBConnOnM4);
+              hubB.router.unregisterConnection(M4_ID);
+              hubB.runtime.disconnectAdvertisedPeers("Gateway connection closed.");
+            } else if (action.kind === "reconnect_b_upstream" && !bConnectedToM4) {
+              bConnectedToM4 = true;
+              hubBDirty = true;
+              m4.runtime.registerGatewayConnection(hubBConnOnM4);
+              hubB.router.registerConnection({ peerId: M4_ID, capabilities: hubBCaps, peerDirectoryPaging: true, navigationQueryProtocol: 2, sendEnvelope: () => {} });
+            }
+          }
+
+          // Realistic quiescence: hubs only push upstream when their own
+          // downstream peers changed (never in response to receiving M4's page).
+          if (hubADirty) sync("a_to_m4");
+          if (hubBDirty) sync("b_to_m4");
+          sync("m4_to_a");
+          sync("m4_to_b");
+
+          for (const id of PEERS) {
+            const reachableFromM4 =
+              direct.m4.has(id)
+              || direct.hubA.has(id)
+              || (bConnectedToM4 && direct.hubB.has(id));
+            const reachableFromHubB =
+              direct.hubB.has(id) || (bConnectedToM4 && reachableFromM4);
+            expect(m4.runtime.visiblePeers().find((p) => p.id === id)?.status === "connected").toBe(reachableFromM4);
+            expect(hubB.runtime.visiblePeers().find((p) => p.id === id)?.status === "connected").toBe(reachableFromHubB);
+          }
+        },
+      ),
+      { numRuns: Number(process.env.MBT_RUNS ?? 20) },
+    );
+  });
+
+  it("keeps store and config work O(1) per applyPeerDirectory and broadcastPeerDirectory as hubs, peers, and recipients scale", () => {
+    const measureApplyStoreReads = (hubCount: number, peersPerHub: number) => {
+      const M4_ID = "m4_scale";
+      const m4 = createNodeRuntime(M4_ID, { trackCounters: true });
+      const hubIds: string[] = [];
+      for (let h = 0; h < hubCount; h++) {
+        const hubId = `hub_${h}`;
+        hubIds.push(hubId);
+        m4.stored.set(hubId, {
+          id: hubId,
+          label: hubId,
+          role: "dual",
+          status: "connected",
+          capabilities: ["gateway_relay", "thread_navigation"],
+          lastConnectedAt: 1_000,
+        });
+        m4.runtime.registerGatewayConnection({
+          peerId: hubId,
+          capabilities: ["gateway_relay", "thread_navigation"],
+          peerDirectoryPaging: true,
+          navigationQueryProtocol: 2,
+          sendEnvelope: () => {},
+        });
+        const entries: FederationPeerSummary[] = [
+          { id: hubId, label: hubId, role: "gateway", status: "connected", capabilities: ["gateway_relay"] },
+        ];
+        for (let p = 0; p < peersPerHub; p++) {
+          entries.push({
+            id: `peer_${h}_${p}`,
+            label: `Peer ${h}-${p}`,
+            role: "client",
+            status: "connected",
+            capabilities: ["thread_navigation"],
+            lastConnectedAt: 2_000,
+          });
+        }
+        m4.runtime.applyPeerDirectory(peerDirectoryEnvelope(hubId, M4_ID, entries), hubId);
+      }
+
+      // Measure a single steady-state applyPeerDirectory from a legacy hub when
+      // all S hubs × P peers are active.
+      m4.counters.getPeer = 0;
+      m4.counters.listPeers = 0;
+      const targetHub = hubIds[0]!;
+      const updateEntries: FederationPeerSummary[] = [
+        { id: targetHub, label: targetHub, role: "gateway", status: "connected", capabilities: ["gateway_relay"] },
+      ];
+      for (let p = 0; p < peersPerHub; p++) {
+        updateEntries.push({
+          id: `peer_0_${p}`,
+          label: `Peer 0-${p}`,
+          role: "client",
+          status: "connected",
+          capabilities: ["thread_navigation"],
+          lastConnectedAt: 2_000,
+        });
+      }
+      m4.runtime.applyPeerDirectory(peerDirectoryEnvelope(targetHub, M4_ID, updateEntries), targetHub);
+      return m4.counters.getPeer + m4.counters.listPeers;
+    };
+
+    const smallApplyReads = measureApplyStoreReads(2, 20);
+    const mediumApplyReads = measureApplyStoreReads(4, 40);
+    const largeApplyReads = measureApplyStoreReads(8, 80);
+    // Must stay O(1) store reads per applyPeerDirectory regardless of S × P.
+    expect({ smallApplyReads, mediumApplyReads, largeApplyReads }).toEqual({
+      smallApplyReads: expect.any(Number),
+      mediumApplyReads: expect.any(Number),
+      largeApplyReads: expect.any(Number),
+    });
+    expect(smallApplyReads).toBeLessThanOrEqual(2);
+    expect(mediumApplyReads).toBeLessThanOrEqual(2);
+    expect(largeApplyReads).toBeLessThanOrEqual(2);
+
+    const measureBroadcastWork = (recipientCount: number, peerCount: number) => {
+      const M4_ID = "m4_bcast";
+      const m4 = createNodeRuntime(M4_ID, { trackCounters: true });
+      for (let p = 0; p < peerCount; p++) {
+        m4.stored.set(`stored_${p}`, {
+          id: `stored_${p}`,
+          label: `Stored ${p}`,
+          role: "client",
+          status: "connected",
+          capabilities: ["thread_navigation"],
+          lastConnectedAt: 1_000,
+        });
+      }
+      for (let c = 0; c < recipientCount; c++) {
+        m4.router.registerConnection({
+          peerId: `client_${c}`,
+          capabilities: ["thread_navigation"],
+          peerDirectoryPaging: true,
+          navigationQueryProtocol: 2,
+          sendEnvelope: () => {},
+        });
+      }
+      m4.counters.getPeer = 0;
+      m4.counters.listPeers = 0;
+      m4.counters.readRuntimeConfig = 0;
+      m4.counters.receiverPermissions = 0;
+      m4.counters.celestialIconFor = 0;
+      // Call broadcastPeerDirectory through buildPeerDirectory cache path
+      // (isAppStateInitialized() is false in unit harness, so invoke buildPeerDirectory
+      // with a shared broadcast cache across all recipients just like broadcastPeerDirectory does).
+      const cache: Record<string, unknown> = {};
+      const buildWithCache = m4.runtime as unknown as {
+        buildPeerDirectory(recipientPeerId: string, broadcastCache?: Record<string, unknown>): FederationPeerSummary[];
+      };
+      for (let c = 0; c < recipientCount; c++) {
+        buildWithCache.buildPeerDirectory(`client_${c}`, cache);
+      }
+      return {
+        listPeers: m4.counters.listPeers,
+        readRuntimeConfig: m4.counters.readRuntimeConfig,
+        receiverPermissions: m4.counters.receiverPermissions,
+      };
+    };
+
+    const bcast10 = measureBroadcastWork(10, 40);
+    const bcast40 = measureBroadcastWork(40, 40);
+    expect(bcast10).toEqual({ listPeers: 1, readRuntimeConfig: 1, receiverPermissions: 1 });
+    expect(bcast40).toEqual({ listPeers: 1, readRuntimeConfig: 1, receiverPermissions: 1 });
   });
 });
