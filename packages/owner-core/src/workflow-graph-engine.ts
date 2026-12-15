@@ -50,7 +50,7 @@ export interface WorkflowStore {
   write(value: unknown): string;
   read(key: string): unknown;
   // Compare and advance revision atomically. A stale writer may never start work.
-  save(run: WorkflowRun, step?: WorkflowStep): void;
+  save(run: WorkflowRun, ...steps: WorkflowStep[]): void;
 }
 
 type Gate = Extract<WorkflowNode, { type: "wait" | "approval" }>;
@@ -121,13 +121,18 @@ async function dispatch(ports: WorkflowPorts, { action, args }: Task, signal: Ab
   return { port, value };
 }
 
-async function join(ports: WorkflowPorts, node: Extract<WorkflowNode, { type: "foreach" }>, tasks: Task[], signal: AbortSignal) {
+async function join(
+  ports: WorkflowPorts, node: Extract<WorkflowNode, { type: "foreach" }>, tasks: Task[], signal: AbortSignal, deadline: number,
+) {
   let cursor = 0;
   let failed = false;
   const results: (Result | { failed: true })[] = [];
   async function worker() {
     while (cursor < tasks.length) {
       signal.throwIfAborted();
+      // A worker may resume in a microtask before the deadline timer fires.
+      // Expiry stops the entire join, including in collect mode.
+      if (ports.now() >= deadline) throw new Error("timeout");
       const index = cursor++;
       try {
         results[index] = await dispatch(ports, tasks[index]!, signal);
@@ -245,7 +250,7 @@ export class WorkflowEngine {
     const { tasks, resolve, bind } = prepared;
     switch (node.type) {
       case "match": return { port: String(matches(node, resolve(node.path))), value: null };
-      case "foreach": return join(this.ports, node, tasks, signal);
+      case "foreach": return join(this.ports, node, tasks, signal, f.step!.deadline);
       case "wait":
         if (node.when === "timer") {
           const remaining = f.step!.started + node.delayMs! - this.ports.now();
@@ -266,6 +271,9 @@ export class WorkflowEngine {
   }
 
   private finish(run: WorkflowRun, result: Result) {
+    // A popped child's return value lives only in this stack until the parent
+    // consumes it. Commit the entire unwind and its step history together.
+    const completed: WorkflowStep[] = [];
     for (;;) {
       const f = run.frames.at(-1)!;
       const step = f.step!;
@@ -283,8 +291,11 @@ export class WorkflowEngine {
       }
       step.status = "succeeded";
       delete f.step;
-      this.store.save(run, step);
-      if (edge.to || run.status === "succeeded") return;
+      completed.push(step);
+      if (edge.to || run.status === "succeeded") {
+        this.store.save(run, ...completed);
+        return;
+      }
     }
   }
 
@@ -301,7 +312,10 @@ export class WorkflowEngine {
         const f = run.frames.at(-1)!;
         const { graph, nodes } = this.index(f);
         const node = nodes.get(f.node)!;
-        if (f.step && node.type !== "approval" && node.type !== "wait") throw new Error("interrupted");
+        // The parent's reservation is durable before the child starts. Once
+        // any child step was charged, never replay a missing child frame.
+        const beforeChild = node.type === "sub_workflow" && f.step?.seq === run.count;
+        if (f.step && node.type !== "approval" && node.type !== "wait" && !beforeChild) throw new Error("interrupted");
         const prepared = this.prepare(f, node);
         if (!f.step) {
           const start = f.trail.indexOf(node.id);
@@ -350,6 +364,7 @@ export class WorkflowEngine {
       if (signal.reason === "shutdown") return workflowSummary(run);
       const message = error instanceof Error ? error.message : "";
       run.status = signal.aborted ? "cancelled" : "failed";
+      delete run.exit;
       run.error = ["maxIterations", "maxStepsPerRun", "maxCostUsd", "recursion", "timeout", "interrupted"].includes(message)
         ? message : "step_failed";
       this.store.save(run);

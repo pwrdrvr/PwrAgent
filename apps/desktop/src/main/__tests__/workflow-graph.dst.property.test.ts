@@ -14,7 +14,9 @@ const graph = (node: WorkflowNode, slug = "test"): WorkflowGraph => ({
 });
 const leaf = { id: "work", type: "tool", name: "test", timeoutMs: 1000 } as const;
 
-function fixture(graphs: WorkflowGraph[], overrides: Partial<WorkflowPorts> = {}) {
+function fixture(
+  graphs: WorkflowGraph[], overrides: Partial<WorkflowPorts> = {}, beforeCommit?: (run: WorkflowRun) => void,
+) {
   const files: unknown[] = [];
   const saves: WorkflowRun["status"][] = [];
   let checkpoint: WorkflowRun;
@@ -23,6 +25,7 @@ function fixture(graphs: WorkflowGraph[], overrides: Partial<WorkflowPorts> = {}
     read(key) { return files[Number(key)]; },
     get(slug) { return graphs.find((g) => g.slug === slug)!; },
     save(run) {
+      beforeCommit?.(run);
       run.revision++;
       saves.push(run.status);
       checkpoint = structuredClone(run);
@@ -162,9 +165,13 @@ it("never dispatches after an expired wait or an ambiguous interrupted action", 
   }
 });
 
-it.each([1, 7, 8, 9])("enforces nesting depth %d and never spawns orphan runs", async (length) => {
-  const graphs = Array.from({ length }, (_, i) => graph(i === length - 1 ? leaf
+function nested(depth: number) {
+  return Array.from({ length: depth }, (_, i) => graph(i === depth - 1 ? leaf
     : { id: "child", type: "sub_workflow", slug: "g" + (i + 1), version: 1, timeoutMs: 100 }, "g" + i));
+}
+
+it.each([1, 7, 8, 9])("enforces nesting depth %d and never spawns orphan runs", async (length) => {
+  const graphs = nested(length);
   const result = await fixture(graphs).run();
   expect(result.status).toBe(length > 8 ? "failed" : "succeeded");
   graphs.at(-1)!.nodes[0] = { id: "work", type: "sub_workflow", slug: "g0", version: 1, timeoutMs: 100 };
@@ -254,4 +261,64 @@ it("allows owner cancellation before a synchronous self-loop consumes its budget
   const run = await f.run({ repeat: true });
   expect(run.status).toBe("cancelled");
   expect(run.count).toBeLessThanOrEqual(16);
+});
+
+it("stops admitting fan-out work at the deadline even before the timeout callback runs", async () => {
+  const clock = createSimulatedClock();
+  try {
+    const g = graph({ id: "batch", type: "foreach", items: "input.jobs", timeoutMs: 10, concurrency: 1,
+      failure: "collect", action: { type: "tool", name: "job", args: { index: "$item" } } });
+    g.inputs.jobs = "array";
+    g.edges.push({ from: "batch", port: "partial", exit: "partial" });
+    const started: unknown[] = [];
+    const f = fixture([g], { now: clock.now, action: async (_, args) => {
+      started.push(args.index);
+      clock.advance(10);
+    } });
+    expect(await f.run({ jobs: [0, 1] })).toMatchObject({ status: "failed", error: "timeout" });
+    expect(started).toEqual([0]);
+  } finally {
+    clock.restore();
+  }
+});
+
+it("resumes a reserved sub-workflow before its first child step without charging twice", async () => {
+  let calls = 0;
+  const f = fixture(nested(2), { action: async () => ++calls }, (run) => {
+    if (run.count === 1) f.first.suspend();
+  });
+  await f.run();
+  expect(calls).toBe(0);
+  const reserved = f.latest();
+  expect(reserved.count).toBe(1);
+  // A checkpoint from an earlier build may already have popped a finished
+  // child. Its higher counter proves dispatch, so re-entry would duplicate it.
+  const lost = structuredClone(reserved);
+  lost.count++;
+  lost.frames[0]!.count++;
+  expect(await f.engine().drive(lost)).toMatchObject({ status: "failed", error: "interrupted" });
+  expect(calls).toBe(0);
+  expect(await f.engine().drive(reserved)).toMatchObject({ status: "succeeded", count: 2, exit: "done" });
+  expect(calls).toBe(1);
+});
+
+it.each([2, 4, 8])("publishes no checkpoint with a lost child result when unwinding %d frames", async (depth) => {
+  const checkpoints: string[] = [];
+  const f = fixture(nested(depth), {}, (run) => {
+    if (run.count === depth) checkpoints.push(run.status + ":" + run.frames.length);
+  });
+  expect((await f.run()).exit).toBe("done");
+  // Once the leaf effect has returned, the next durable state must include
+  // the parent's transition. An intermediate pop would lose the in-memory result.
+  expect(checkpoints).toEqual(["running:" + depth, "succeeded:1"]);
+});
+
+it("never advertises a successful exit when its terminal commit fails", async () => {
+  const f = fixture([graph(leaf)], {}, (run) => {
+    if (run.status === "succeeded") throw new Error("Commit failed");
+  });
+  const result = await f.run();
+  expect(result.status).toBe("failed");
+  expect(result.exit).toBeUndefined();
+  expect(f.latest().exit).toBeUndefined();
 });

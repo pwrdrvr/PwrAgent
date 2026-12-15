@@ -100,7 +100,7 @@ export class WorkflowGraphStore implements WorkflowStore {
     return validateWorkflowGraph(this.read(row.file));
   }
 
-  save(run: WorkflowRun, step?: WorkflowStep) {
+  save(run: WorkflowRun, ...steps: WorkflowStep[]) {
     const db = this.state.raw;
     const revision = run.revision + 1;
     const checkpoint = this.write({ ...run, revision });
@@ -120,9 +120,9 @@ export class WorkflowGraphStore implements WorkflowStore {
           db.prepare("UPDATE workflow_graph_runs SET owner = ?, revision = ?, active = ?, summary = ?, checkpoint = ? WHERE id = ?")
             .run(process.pid, revision, active, summary, checkpoint, run.id);
         }
-        if (step) {
-          db.prepare(`INSERT OR REPLACE INTO workflow_graph_steps (run, seq, status, metadata) VALUES (?, ?, ?, ?)`)
-            .run(run.id, step.seq, step.status, JSON.stringify(step));
+        if (steps.length) {
+          const saveStep = db.prepare(`INSERT OR REPLACE INTO workflow_graph_steps (run, seq, status, metadata) VALUES (?, ?, ?, ?)`);
+          for (const step of steps) saveStep.run(run.id, step.seq, step.status, JSON.stringify(step));
         } else if (!active) {
           db.prepare(`UPDATE workflow_graph_steps SET status = ? WHERE run = ? AND status IN ('running', 'approval', 'waiting')`)
             .run(run.status, run.id);

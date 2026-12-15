@@ -103,6 +103,21 @@ it("pins immutable versions and fences stale workers after SQLite reopen at each
     });
     expect(store.recover(() => false)).toEqual([]);
     expect(store.runs(actor, sign!.id).steps?.map((s) => s.status)).toEqual(["succeeded", "succeeded"]);
+    const parent: WorkflowGraph = {
+      ...gate, id: "parent", slug: "parent", limits: { maxStepsPerRun: 3, maxIterations: 1 },
+      nodes: [{ id: "child", type: "sub_workflow", slug: gate.slug, version: 1,
+        args: { private: "$input.private" }, timeoutMs: 60000 }],
+      edges: [{ from: "child", port: "ok", exit: "delivered" }],
+    };
+    store.publish(parent);
+    const nested = engine();
+    const run = nested.create(parent, { private: "PRIVATE BODY" }, actor);
+    await measure("workflow-nested", "Enter child, finish CI and commit approval with parent exit", async () => {
+      expect(await nested.drive(run)).toMatchObject({ status: "succeeded", exit: "delivered", count: 3 });
+    });
+    expect(store.runs(actor, run.id).steps?.map((s) => [s.node, s.status])).toEqual([
+      ["sign", "succeeded"], ["ci", "succeeded"], ["child", "succeeded"],
+    ]);
     expect(store.runs({ ...actor, threadId: "other" }).runs).toEqual([]);
     expect(JSON.stringify(db.raw.prepare("SELECT * FROM workflow_graph_runs").all())).not.toContain("PRIVATE BODY");
     expect(JSON.stringify(db.raw.prepare("SELECT * FROM workflow_graph_versions").all())).not.toContain("Proceed?");
@@ -119,8 +134,8 @@ it("runs both starters from MCP through real BB-2 scripts, BB-3 rendering and si
   const db = StateDb.open(dbPath);
   let terminal = Promise.withResolvers<WorkflowRun>();
   class ObservedStore extends WorkflowGraphStore {
-    override save(run: WorkflowRun, step?: WorkflowStep) {
-      super.save(run, step);
+    override save(run: WorkflowRun, ...steps: WorkflowStep[]) {
+      super.save(run, ...steps);
       if (["failed", "succeeded", "cancelled"].includes(run.status)) terminal.resolve(run);
     }
   }
@@ -333,8 +348,8 @@ it.each(["completed", "interrupted", "cancelled", "ci_passed"] as const)("uses l
   const db = StateDb.open(dbPath);
   const done = Promise.withResolvers<WorkflowRun>();
   class TestStore extends WorkflowGraphStore {
-    override save(run: WorkflowRun, step?: WorkflowStep) {
-      super.save(run, step);
+    override save(run: WorkflowRun, ...steps: WorkflowStep[]) {
+      super.save(run, ...steps);
       if (run.status === "succeeded" || run.status === "failed") done.resolve(run);
     }
   }

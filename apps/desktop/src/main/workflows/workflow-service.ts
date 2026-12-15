@@ -19,10 +19,14 @@ import { builtinWorkflows, workflowPrompts } from "./builtin-workflows";
 import type { WorkflowObservation, WorkflowWait as Wait } from "./workflow-evidence";
 
 const log = getMainLogger("pwragent:workflows");
+type TerminalListener = (event: AgentEvent) => void;
 type Observe = (actor: WorkflowActor, node: Wait) => Promise<WorkflowObservation>;
 
 export class WorkflowService {
+  private stopped = false;
   private readonly active = new Map<string, WorkflowEngine>();
+  private readonly terminals = new Map<string, Set<TerminalListener>>();
+  private unsubscribeTerminals?: () => void;
 
   private readonly pending = new Map<string, {
     revision: number; reason: "checkpoint_unavailable" | "persistence_failed";
@@ -38,6 +42,7 @@ export class WorkflowService {
   ) {}
 
   start() {
+    workflowCheck(!this.stopped, "owner stopped");
     this.host.workflowHandler = this.handle;
     const runs = this.store.recover(isProcessAlive, (id, revision, pending) => {
       log.warn("Workflow checkpoint unavailable", { id, revision, pending });
@@ -47,7 +52,8 @@ export class WorkflowService {
   }
 
   stop() {
-    this.host.workflowHandler = undefined;
+    this.stopped = true;
+    if (this.host.workflowHandler === this.handle) this.host.workflowHandler = undefined;
     for (const engine of this.active.values()) engine.suspend();
   }
 
@@ -60,6 +66,7 @@ export class WorkflowService {
   }
 
   readonly handle: WorkflowHandler = async (operation, args, caller) => {
+    workflowCheck(!this.stopped, "owner stopped");
     // Retry a failed terminal write on demand if SQLite was also unavailable.
     for (const id of this.pending.keys()) this.reconcile(id);
     const actor = { backend: caller.backend, threadId: caller.threadId, turnId: caller.turnId ?? randomUUID() };
@@ -75,6 +82,7 @@ export class WorkflowService {
     }
     await this.authorize(actor, args);
     caller.signal?.throwIfAborted();
+    workflowCheck(!this.stopped, "owner stopped");
     switch (operation) {
       case "workflow_upsert": return this.store.publish(validateWorkflowGraph(args.graph));
       case "workflow_patch_node": {
@@ -179,7 +187,7 @@ export class WorkflowService {
             workflowCheck(cwd, "workspace");
             signal.throwIfAborted();
             const automationRunId = randomUUID();
-            return this.terminal(signal, async () => {
+            return this.terminal(automationRunId, signal, async () => {
               const turn = await this.host.startAutomationHeadlessTurn({
                 backend: node.backend, agentThreadId: actor.threadId, cwd,
                 input: [{ type: "text", text: prompt }], model: node.model, reasoningEffort: node.reasoningEffort,
@@ -261,7 +269,7 @@ export class WorkflowService {
       workflowCheck(base === baseRefName || base.slice(base.indexOf("/") + 1) === baseRefName, "review base changed");
       expected = { prUrl, headSha, baseRefName };
     }
-    return this.terminal(signal, async () => {
+    return this.terminal(JSON.stringify([actor.backend, actor.threadId]), signal, async () => {
       const review = await this.host.workflowReview(actor, base, signal, expected);
       return { backend: review.backend, threadId: review.reviewThreadId, turnId: review.turnId };
     }, ({ backend, notification }, turnId) => {
@@ -286,8 +294,41 @@ export class WorkflowService {
     });
   }
 
+  // Headless launches have a unique run ID before dispatch. Review turn IDs
+  // arrive with admission, so scope their early events to the parent thread.
+  private listenForTerminal(key: string, listener: TerminalListener) {
+    const group = this.terminals.get(key) ?? new Set<TerminalListener>();
+    group.add(listener);
+    this.terminals.set(key, group);
+    this.unsubscribeTerminals ??= this.host.onEvent((event) => {
+      if (event.federationTarget?.scope === "remote") return;
+      const { notification } = event;
+      let route: string;
+      if (notification.method === "thread/turnQueue/updated") {
+        const { automationRunId, status } = notification.params;
+        if (status !== "terminal" || typeof automationRunId !== "string") return;
+        route = automationRunId;
+      } else {
+        if (notification.method === "item/completed") {
+          const item = notification.params.item;
+          if (!item || typeof item !== "object" || !("type" in item) || item.type !== "exitedReviewMode") return;
+        } else if (notification.method !== "turn/failed" && notification.method !== "turn/cancelled") return;
+        route = JSON.stringify([event.backend, notification.params.threadId]);
+      }
+      this.terminals.get(route)?.forEach((receive) => receive(event));
+    });
+    return () => {
+      if (!group.delete(listener)) return;
+      if (!group.size) this.terminals.delete(key);
+      if (!this.terminals.size) {
+        this.unsubscribeTerminals?.();
+        this.unsubscribeTerminals = undefined;
+      }
+    };
+  }
+
   private async terminal(
-    signal: AbortSignal, start: () => Promise<WorkflowActor>,
+    key: string, signal: AbortSignal, start: () => Promise<WorkflowActor>,
     result: (event: AgentEvent, turnId: string) => WorkflowData | undefined,
   ) {
     const early: AgentEvent[] = [];
@@ -295,17 +336,10 @@ export class WorkflowService {
     let settled = false;
     const terminal = Promise.withResolvers<WorkflowData>();
     const observe = (event: AgentEvent) => {
-      if (event.federationTarget?.scope === "remote" || settled) return;
-      const { notification } = event;
-      if (notification.method !== "item/completed" && notification.method !== "thread/turnQueue/updated"
-        && notification.method !== "turn/failed" && notification.method !== "turn/cancelled") return;
+      if (settled) return;
       if (!pending.target) {
-        const item = "item" in notification.params ? notification.params.item : undefined;
-        if (notification.method !== "item/completed"
-          || (item && typeof item === "object" && "type" in item && item.type === "exitedReviewMode")) {
-          if (early.length === 64) early.shift();
-          early.push(event);
-        }
+        if (early.length === 64) early.shift();
+        early.push(event);
         return;
       }
       try {
@@ -319,19 +353,24 @@ export class WorkflowService {
         terminal.reject(error);
       }
     };
-    const unsubscribe = this.host.onEvent(observe);
+    const unsubscribe = this.listenForTerminal(key, observe);
     const stop = () => {
       unsubscribe();
-      if (pending.target && !settled) void this.host.interruptTurn(pending.target).catch(() => undefined);
+      if (pending.target && !settled) {
+        void this.host.interruptTurn(pending.target).catch(() => undefined);
+        terminal.reject(signal.reason);
+      }
     };
     signal.addEventListener("abort", stop, { once: true });
-    pending.target = await start();
-    if (signal.aborted) {
-      stop();
-      signal.throwIfAborted();
+    try {
+      pending.target = await start();
+      if (signal.aborted) stop();
+      else for (const event of early) observe(event);
+      early.length = 0;
+      return await terminal.promise;
+    } finally {
+      signal.removeEventListener("abort", stop);
+      unsubscribe();
     }
-    for (const event of early) observe(event);
-    early.length = 0;
-    return terminal.promise;
   }
 }
