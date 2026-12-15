@@ -6,7 +6,7 @@ import type { StateDb } from "./state-db";
 
 export const TURN_ROUTING_SCHEMA = `
 CREATE TABLE IF NOT EXISTS turn_routing_rules (
-  version INTEGER PRIMARY KEY AUTOINCREMENT,
+  version INTEGER PRIMARY KEY,
   id TEXT UNIQUE NOT NULL,
   rule TEXT NOT NULL
 );
@@ -46,8 +46,12 @@ export class TurnRoutingStore implements TurnRoutingStorage {
       if (!previous && (db.prepare("SELECT COUNT(*) FROM turn_routing_rules").pluck().get() as number) >= 128) {
         throw new Error("Routing rule limit reached.");
       }
-      const result = db.prepare("INSERT OR REPLACE INTO turn_routing_rules (id, rule) VALUES (?, ?)").run(rule.id, json);
-      return { ...rule, version: Number(result.lastInsertRowid) };
+      // Keep versions unique even after deleting the last rule. This
+      // counter advances only with an actual change, in the same commit.
+      const version = Number(this.state.getMeta("turn_routing_version") ?? 0) + 1;
+      this.state.setMeta("turn_routing_version", String(version));
+      db.prepare("INSERT OR REPLACE INTO turn_routing_rules (version, id, rule) VALUES (?, ?, ?)").run(version, rule.id, json);
+      return { ...rule, version };
     }).immediate();
   }
 

@@ -2089,8 +2089,7 @@ export class ThreadWorkspaceService {
         "Thread workspace move tools must be invoked from a live turn.",
       );
     }
-    let backend = request.args.backend ?? sourceBackend;
-    const routing = { callerKind: "handoff", stepKind: "subagent" };
+    const backend = request.args.backend ?? sourceBackend;
     if (!isAppServerBackendKind(backend)) {
       return threadOrchestrationFailure(
         "invalid_arguments",

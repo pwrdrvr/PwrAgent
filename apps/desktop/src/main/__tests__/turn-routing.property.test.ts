@@ -115,6 +115,7 @@ it("agrees with a map across duplicate writes, replacements and deletes", () => 
     const store = new TurnRoutingStore(db);
     fc.assert(fc.property(fc.array(fc.tuple(fc.constantFrom("a", "b"), fc.integer({ min: -1, max: 2 })), { size: "max", maxLength: 25 }), (ops) => {
       const model = new Map<string, number>();
+      let lastVersion = 0;
       for (const [id, priority] of ops) {
         if (priority < 0) {
           expect(store.delete(id)).toBe(model.delete(id));
@@ -122,6 +123,10 @@ it("agrees with a map across duplicate writes, replacements and deletes", () => 
           const input = parseTurnRoutingRule({ id, priority, match: {}, set: { model: "opus" } });
           const saved = store.upsert(input);
           expect(store.upsert(input)).toEqual(saved);
+          if (model.get(id) !== priority) {
+            expect(saved.version).toBeGreaterThan(lastVersion);
+            lastVersion = saved.version;
+          }
           model.set(id, priority);
         }
         expect(store.list().map(({ id, priority }) => [id, priority])).toEqual([...model].sort());
