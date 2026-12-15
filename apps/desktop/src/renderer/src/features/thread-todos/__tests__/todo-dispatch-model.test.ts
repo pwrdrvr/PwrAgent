@@ -89,6 +89,8 @@ describe("handoff speed", () => {
   it("locks Standard when Settings turned Fast off, or the model has no Fast", () => {
     expect(todoDispatchSpeed({ backend: codex, model: "sol", fastAllowed: false, onOwner: true, preferred: "fast" }))
       .toEqual({ options: ["standard"], speed: "standard", locked: "settings" });
+    expect(todoDispatchSpeed({ backend: codex, model: "mini", fastAllowed: false, onOwner: true }))
+      .toEqual({ options: ["standard"], speed: "standard", locked: "model" });
     expect(todoDispatchSpeed({ backend: codex, model: "mini", fastAllowed: true, onOwner: true, preferred: "fast" }))
       .toEqual({ options: ["standard"], speed: "standard", locked: "model" });
   });

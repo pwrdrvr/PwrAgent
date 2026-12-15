@@ -1,3 +1,4 @@
+import { isDaybreak, isRetiredDaybreakAlias, modelCyberPrograms, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import { useTokenMiserComposerConsent } from "./useTokenMiserComposerConsent";
 import { codexAudioAttachmentLabel } from "@pwragent/shared/codex-audio";
 import type { CodexSkillProfile } from "@pwragent/shared/contracts/codex-skill-profiles";
@@ -48,7 +49,7 @@ import {
   newThreadRecents,
   type NewThreadRecent,
 } from "../../lib/model-settings-recents";
-import { MODEL_DEFAULT_EFFORT, splitEffortChoices } from "./model-settings-picker-model";
+import { FAST_MODE_OFF, MODEL_DEFAULT_EFFORT, splitEffortChoices } from "./model-settings-picker-model";
 import { ThreadHandoffComposerBand } from "../federation/ThreadHandoffProgress";
 import { mayContainLinearPastedImages } from "@pwragent/shared/linear-paste";
 import { NativeVoiceBar, isNativeVoiceApi, threadVoiceTarget } from "../native-voice/NativeVoice";
@@ -811,6 +812,7 @@ export type ComposerProps = {
         | "reasoningEffort"
         | "serviceTier"
         | "fastMode"
+        | "cyberAccessProgram"
         | "acpRuntime"
         | "tokenMiserEnabled"
         | "workMode"
@@ -936,7 +938,7 @@ export type ComposerProps = {
     patch: Partial<
       Pick<
       NavigationThreadSummary,
-      "model" | "reasoningEffort" | "serviceTier" | "fastMode"
+      "model" | "reasoningEffort" | "serviceTier" | "fastMode" | "cyberAccessProgram"
       >
     >
   ) => Promise<void>;
@@ -10489,6 +10491,7 @@ function useComposerController(props: ComposerProps) {
     mode: "default" | "steer" | "interrupt" = "default",
     options?: { restoreComposerFocus?: boolean; tokenMiserDecisionMade?: boolean },
   ): Promise<void> => {
+    if (cyberBlocksSubmit) return;
     if (!options?.tokenMiserDecisionMade && tokenMiserSendHeld()) return;
     // A slash command is not a message: it runs as typed and leaves dictation
     // alone, so a transcript is never appended to the command.
@@ -11823,6 +11826,7 @@ function useComposerController(props: ComposerProps) {
         | "reasoningEffort"
         | "serviceTier"
         | "fastMode"
+        | "cyberAccessProgram"
         | "workMode"
         | "acpRuntime"
         | "branchName"
@@ -12254,7 +12258,7 @@ function useComposerController(props: ComposerProps) {
     patch: Partial<
       Pick<
       NavigationThreadSummary,
-      "model" | "reasoningEffort" | "serviceTier" | "fastMode"
+      "model" | "reasoningEffort" | "serviceTier" | "fastMode" | "cyberAccessProgram"
       >
     >
   ): void => {
@@ -12264,6 +12268,11 @@ function useComposerController(props: ComposerProps) {
 
     setSendError(undefined);
     void props.onSetThreadModelSettings(patch);
+  };
+  const resetCyberAccess = () => {
+    const patch = { cyberAccessProgram: undefined };
+    if (props.launchpad) handleLaunchpadPatch(patch, { keepFocus: true });
+    else handleThreadModelSettingsPatch(patch);
   };
   const {
     tokenMiserEnabled,
@@ -12283,6 +12292,7 @@ function useComposerController(props: ComposerProps) {
     profileReasoningEffort,
     launchpadDiffersFromProfileDefaults,
     supportsFast,
+    fastModeOff,
     speedOptions,
     selectedSpeed,
     selectedServiceTier,
@@ -12314,6 +12324,8 @@ function useComposerController(props: ComposerProps) {
     subthreadParentTitle,
     scheduledSendOptions,
     sendButtonDisabled,
+    cyberBlocked,
+    cyberBlocksSubmit,
     scheduleButtonDisabled,
     scheduleAffordanceVisible,
     scheduleToggleVisible,
@@ -12521,24 +12533,15 @@ function useComposerController(props: ComposerProps) {
           && props.launchpad?.reasoningEffort !== profileReasoningEffort
         )
       );
-    const supportsFast =
-      backend?.kind === "codex"
-      && (filesystemFederationTarget?.scope === "remote"
-        ? backend?.codexFastAllowed !== false
-        : props.codexFastAllowed !== false)
-        ? selectedModelOption?.supportsFast ??
-          backend.launchpadOptions?.supportsFastMode ??
-          false
-        : false;
-    const speedOptions = backend?.kind === "codex"
-      ? codexSpeedOptions(
-          selectedModelOption,
-          filesystemFederationTarget?.scope === "remote"
-            ? backend.codexFastAllowed !== false
-            : props.codexFastAllowed !== false,
-          supportsFast,
-        )
+    const fastAllowed = filesystemFederationTarget?.scope === "remote"
+      ? backend?.codexFastAllowed !== false
+      : props.codexFastAllowed !== false;
+    const fastTiers = backend?.kind === "codex"
+      ? codexSpeedOptions(selectedModelOption, true, backend.launchpadOptions?.supportsFastMode)
       : [];
+    const fastModeOff = !fastAllowed && fastTiers.length > 1;
+    const speedOptions = fastModeOff ? FAST_MODE_OFF.options : fastTiers;
+    const supportsFast = speedOptions.includes("fast");
     const selectedSpeed = selectedCodexSpeed(currentSettings ?? {});
     const selectedServiceTier =
       currentSettings?.serviceTier ?? backend?.launchpadOptions?.serviceTiers?.[0];
@@ -12808,7 +12811,18 @@ function useComposerController(props: ComposerProps) {
         label: option.label,
       })),
     ];
+    const cyberBlocked = backend?.kind === "codex" && (
+      isRetiredDaybreakAlias(currentSettings?.model)
+      || (currentSettings?.cyberAccessProgram !== undefined
+        && !modelCyberPrograms(selectedModelOption).includes(currentSettings.cyberAccessProgram))
+    );
+    // Only recognized commands that dispatch no chat turn can bypass admission.
+    // Unknown slash-prefixed text still goes to the model.
+    const commandWithoutTurn = goalCommand || lockCommandNote !== undefined || mcpInventoryDetail
+      || forkCommand || draftOpensCodeReviewPanel || (parsedReviewCommand && isBareReviewCommand);
+    const cyberBlocksSubmit = cyberBlocked && !commandWithoutTurn;
     const sendBlocked =
+      cyberBlocksSubmit ||
       forking ||
       preparingSend ||
       preparingImages ||
@@ -12828,7 +12842,7 @@ function useComposerController(props: ComposerProps) {
       (nothingToSend && dictation.phase !== "listening" && dictation.phase !== "finishing");
     // A scheduled send would leave without the transcript.
     const scheduleButtonDisabled =
-      sendBlocked ||
+      cyberBlocked || sendBlocked ||
       nothingToSend ||
       dictation.phase !== "idle" ||
       launchpadSubmitting ||
@@ -14001,6 +14015,7 @@ function useComposerController(props: ComposerProps) {
       profileReasoningEffort,
       launchpadDiffersFromProfileDefaults,
       supportsFast,
+      fastModeOff,
       speedOptions,
       selectedSpeed,
       selectedServiceTier,
@@ -14032,6 +14047,8 @@ function useComposerController(props: ComposerProps) {
       subthreadParentTitle,
       scheduledSendOptions,
       sendButtonDisabled,
+      cyberBlocked,
+      cyberBlocksSubmit,
       scheduleButtonDisabled,
       scheduleAffordanceVisible,
       scheduleToggleVisible,
@@ -14116,6 +14133,13 @@ function useComposerController(props: ComposerProps) {
     const queuedPermissionLabel = formatQueuedPermissionLabel(props.thread, backend);
     const sessionModel = readAcpSelectedModel(props.thread?.acpRuntime);
     const quotaLabels = new Map<number, string>();
+    const alias = isRetiredDaybreakAlias(currentSettings?.model);
+    const wanted = alias
+      ? currentSettings?.model?.toLowerCase().includes("red") ? "daybreakRed" : "daybreakBlue"
+      : currentSettings?.cyberAccessProgram;
+    const replacement = cyberBlocked && isDaybreak(wanted)
+      ? modelOptions.find((option) => modelCyberPrograms(option).includes(wanted))
+      : undefined;
     return (
       <div className="composer__band">
       {/* A send to another machine holds this thread; say so above all else,
@@ -14132,7 +14156,42 @@ function useComposerController(props: ComposerProps) {
         unavailableReason={props.unavailableReason}
         unavailableTone={props.unavailableTone}
       />
-      <ComposerUnavailableModelRow
+      {cyberBlocked ? (
+        <div className="composer__queued composer__queued--unavailable" role="alert">
+          <div className="composer__queued-copy">
+            <span className="composer__queued-label">
+              {alias ? "Replace Daybreak alias" : wanted === "standard" ? "Cyber setting unavailable" : "Daybreak unavailable"}
+            </span>
+            <span className="composer__queued-text composer__queued-text--wrap">
+              {alias
+                ? `Pick a named model, then turn on Daybreak ${wanted === "daybreakRed" ? "Red" : "Blue"}.`
+                : modelCyberPrograms(selectedModelOption).includes("standard")
+                ? "Choose an available Cyber access option before sending."
+                : "Clear the saved Cyber setting to use the model’s default."}
+            </span>
+          </div>
+          {replacement && isDaybreak(wanted) ? (
+            <button className="composer__secondary-action" type="button"
+              onClick={() => buildComposerModelSettingsPicker()?.model.cyber?.onSelect(wanted, replacement.id)}>
+              {replacement.label ?? replacement.id} · Turn on Daybreak {wanted === "daybreakRed" ? "Red" : "Blue"}
+            </button>
+          ) : null}
+          {!alias && modelCyberPrograms(selectedModelOption).includes("standard") ? (
+            <button className="composer__secondary-action" type="button"
+              onClick={() => buildComposerModelSettingsPicker()?.model.cyber?.onSelect("standard")}>
+              Use Standard
+            </button>
+          ) : !alias ? (
+            <button className="composer__secondary-action" type="button"
+              onClick={resetCyberAccess}>
+              Reset to automatic
+            </button>
+          ) : null}
+          <button className="composer__secondary-action" type="button" onClick={(event) => {
+            event.currentTarget.closest(".composer")?.querySelector<HTMLButtonElement>("#composer-model")?.click();
+          }}>Choose model</button>
+        </div>
+      ) : <ComposerUnavailableModelRow
         model={
           props.thread
           && !props.launchpad
@@ -14145,7 +14204,7 @@ function useComposerController(props: ComposerProps) {
         providerLabel={
           backend ? formatBackendLabel(backend.kind, props.backends) : undefined
         }
-      />
+      />}
       {/* Topmost in the band after that: ambient agent work the operator did not just
           launch. Env action rows sit below it, nearer the input, because they
           carry the Stop the operator is most likely to reach for. */}
@@ -16161,8 +16220,8 @@ function useComposerController(props: ComposerProps) {
       const patch = providerChangePatch(value);
       if (patch) handleLaunchpadPatch(patch, { keepFocus: true });
     };
-    const onModelChange = (value: string): void => {
-      const model = value;
+    const onModelChange = (model: string, program?: CyberAccessProgram): void => {
+      const programPatch = program ? { cyberAccessProgram: program } : {};
       const nextModelOption = backend.launchpadOptions?.models?.find(
         (option) => option.id === model
       );
@@ -16179,6 +16238,7 @@ function useComposerController(props: ComposerProps) {
         handleLaunchpadPatch({
           model,
           ...(nextSupportsFast ? {} : { fastMode: undefined }),
+          ...programPatch,
           ...(filesystemFederationTarget?.scope === "remote" ? {
             reasoningEffort: nextSupportsReasoning
               ? getReasoningEffortValue(backend, nextModelOption,
@@ -16197,6 +16257,7 @@ function useComposerController(props: ComposerProps) {
         handleThreadModelSettingsPatch({
           model,
           ...(nextSupportsFast ? {} : { fastMode: undefined }),
+          ...programPatch,
         });
         return;
       }
@@ -16204,6 +16265,7 @@ function useComposerController(props: ComposerProps) {
         model,
         reasoningEffort: undefined,
         ...(nextSupportsFast ? {} : { fastMode: undefined }),
+        ...programPatch,
       };
       handleThreadModelSettingsPatch(patch);
     };
@@ -16219,7 +16281,7 @@ function useComposerController(props: ComposerProps) {
     const { stops, hasModelDefault } = splitEffortChoices(efforts);
     const fastOnly = supportsFast && !speedOptions.includes("ultrafast");
     const applySettings = (
-      patch: Partial<Pick<NavigationThreadSummary, "reasoningEffort" | "serviceTier" | "fastMode">>,
+      patch: Partial<Pick<NavigationThreadSummary, "reasoningEffort" | "serviceTier" | "fastMode" | "cyberAccessProgram">>,
     ): void => {
       if (props.launchpad) {
         handleLaunchpadPatch(patch, { keepFocus: true, explicitModelSelection: "reasoningEffort" in patch });
@@ -16247,10 +16309,14 @@ function useComposerController(props: ComposerProps) {
             : { codexFastAllowed: props.codexFastAllowed }),
         })
       : [];
-    const pickRecent = (row: NewThreadRecent): void => {
+    const pickRecent = (row: NewThreadRecent, showUndo: () => void, close: () => void): void => {
       const value = providerPickerValue(row.recent.backend, row.recent.model);
       const codex = row.recent.backend === "codex";
       const base = value === providerValue ? {} : providerChangePatch(value) ?? {};
+      const program = value === providerValue ? currentSettings?.cyberAccessProgram : undefined;
+      const keepAccess = isDaybreak(program) && modelCyberPrograms(row.model).includes(program);
+      if (isDaybreak(program) && !keepAccess) showUndo();
+      else close();
       // The row names its model, so an agent's catalog refresh keeps it
       // rather than adopting that agent's default.
       if (row.recent.model) pendingProviderSelectionKeyRef.current = undefined;
@@ -16260,6 +16326,7 @@ function useComposerController(props: ComposerProps) {
         backend: row.recent.backend,
         ...(codex ? { codexModelProviderId: parseProviderPickerValue(value).codexModelProviderId } : {}),
         model: row.recent.model,
+        ...(codex ? { cyberAccessProgram: keepAccess ? program : undefined } : {}),
         reasoningEffort: row.recent.reasoningEffort,
         ...(codex ? codexSpeedSettings(row.speed) : {}),
       }, { keepFocus: true, explicitModelSelection: true });
@@ -16300,7 +16367,9 @@ function useComposerController(props: ComposerProps) {
               value: selectedModelOption.id,
               label: selectedModelOption.id,
               disabled: true,
-              description: props.launchpad
+              description: isRetiredDaybreakAlias(selectedModelOption.id)
+                ? "Choose a named model and select Daybreak before sending."
+                : props.launchpad
                 ? "This model is absent from this provider's catalog. Choose an available model."
                 : `Not available in this provider's catalog. ${UNAVAILABLE_MODEL_SWITCH_COST_NOTE}`,
             }]
@@ -16308,6 +16377,16 @@ function useComposerController(props: ComposerProps) {
         emptyOptions: [{ value: "", label: "Default model" }],
         disabled: !hasModels,
         onChange: onModelChange,
+        ...(backend.kind === "codex" && !codexProviderIdOfModel(selectedModelOption?.id) ? {
+          cyber: {
+            program: currentSettings?.cyberAccessProgram,
+            onReset: resetCyberAccess,
+            onSelect: (program: CyberAccessProgram, model?: string) => {
+              if (model && model !== selectedModelOption?.id) onModelChange(model, program);
+              else applySettings({ cyberAccessProgram: program });
+            },
+          },
+        } : {}),
       },
       ...(stops.length > 0 || hasModelDefault ? {
         effort: {
@@ -16317,7 +16396,7 @@ function useComposerController(props: ComposerProps) {
           onChange: (reasoningEffort: string) => applySettings({ reasoningEffort }),
         },
       } : {}),
-      ...(speedOptions.includes("ultrafast") ? {
+      ...(fastModeOff ? { speed: FAST_MODE_OFF } : speedOptions.includes("ultrafast") ? {
         speed: {
           options: speedOptions,
           value: selectedSpeed,
@@ -16346,13 +16425,14 @@ function useComposerController(props: ComposerProps) {
         reset: {
           label: "Use AI Providers default",
           currentLabel: "Using AI Providers default",
-          current: !launchpadDiffersFromProfileDefaults,
+          current: !launchpadDiffersFromProfileDefaults && !isDaybreak(currentSettings?.cyberAccessProgram),
           detail: [
             profileModelOption.label ?? profileModelOption.id,
             profileReasoningOptions.length > 0 ? profileReasoningEffort : undefined,
           ].filter(Boolean).join(" · "),
           onSelect: () => handleLaunchpadPatch({
             model: profileModelOption.id,
+            cyberAccessProgram: undefined,
             reasoningEffort:
               profileReasoningOptions.length > 0
                 ? profileReasoningEffort
@@ -16364,7 +16444,7 @@ function useComposerController(props: ComposerProps) {
       ...(recentRows.length > 0 ? {
         recents: {
           startOpen: true,
-          content: (close: () => void) => (
+          content: (close: () => void, showUndo: () => void) => (
             <ModelSettingsQuickList
               label="Recent settings"
               sections={[{
@@ -16383,10 +16463,7 @@ function useComposerController(props: ComposerProps) {
                     } : {}),
                     speed: row.speed,
                     selected: recentSelected(row),
-                    onPick: () => {
-                      pickRecent(row);
-                      close();
-                    },
+                    onPick: () => pickRecent(row, showUndo, close),
                   };
                 }),
               }]}

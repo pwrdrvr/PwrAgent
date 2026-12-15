@@ -1,3 +1,4 @@
+import type { CyberAccessProgram } from "../codex-daybreak";
 import type { ForgeCli } from "../forge-product";
 import type { FACTORY_BUILDER_ISOLATION } from "./durable-turn-requests";
 import type { CodexThreadSkillProfile } from "./codex-skill-profiles";
@@ -1324,6 +1325,7 @@ export type NavigationLaunchpadDefaults = {
   reasoningEffort?: string;
   serviceTier?: string;
   fastMode?: boolean;
+  cyberAccessProgram?: CyberAccessProgram;
   acpRuntime?: BackendAcpSessionRuntimeState;
   providerSettings?: Partial<Record<string, NavigationLaunchpadProviderSettings>>;
 };
@@ -1343,6 +1345,7 @@ export type NavigationLaunchpadProviderSettings = {
   reasoningEffortsByModel?: Record<string, string>;
   serviceTier?: string;
   fastMode?: boolean;
+  cyberAccessProgram?: CyberAccessProgram;
   acpRuntime?: BackendAcpSessionRuntimeState;
   /** @deprecated Read only to migrate legacy provider-specific environment choices. */
   codexEnvironmentId?: string;
@@ -1360,6 +1363,7 @@ const NAVIGATION_LAUNCHPAD_PROVIDER_SETTING_KEYS = [
   "reasoningEffortsByModel",
   "serviceTier",
   "fastMode",
+  "cyberAccessProgram",
   "acpRuntime",
 ] as const satisfies readonly (keyof NavigationLaunchpadProviderSettings)[];
 
@@ -1567,6 +1571,7 @@ function clearNavigationLaunchpadProviderFields<T extends NavigationLaunchpadDef
     reasoningEffort: undefined,
     serviceTier: undefined,
     fastMode: undefined,
+    cyberAccessProgram: undefined,
     acpRuntime: undefined,
   };
 }
@@ -1595,6 +1600,7 @@ export function projectNavigationLaunchpadProviderSettings<
     reasoningEffort: settings.reasoningEffort,
     serviceTier: settings.serviceTier,
     fastMode: settings.fastMode,
+    cyberAccessProgram: settings.cyberAccessProgram,
     acpRuntime: settings.acpRuntime,
   };
 }
@@ -2938,6 +2944,7 @@ export type NavigationRow = {
   serviceTier?: string;
   reasoningEffort?: string;
   fastMode?: boolean;
+  cyberAccessProgram?: CyberAccessProgram;
   workspaceHandoff?: {
     available: boolean;
     unavailableReason?: string;
@@ -3434,6 +3441,7 @@ export type NavigationLaunchpadConfiguration = Pick<NavigationLaunchpadDraft,
   | "reasoningEffort"
   | "serviceTier"
   | "fastMode"
+  | "cyberAccessProgram"
   | "acpRuntime"
   | "providerSettings"
   | "directoryKey"
@@ -4510,6 +4518,7 @@ export type ThreadOverlayState = {
   modelSettingsManuallyUpdatedAt?: number;
   serviceTier?: string;
   fastMode?: boolean;
+  cyberAccessProgram?: CyberAccessProgram;
   /** MCP connections supplied to this thread's harness. */
   mcpConnectionIds?: string[];
   /**

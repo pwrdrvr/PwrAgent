@@ -1,3 +1,4 @@
+import { isDaybreak, isRetiredDaybreakAlias, modelCyberPrograms, threadCyberProgram } from "@pwragent/shared/codex-daybreak";
 import type { ScriptHandler } from "../agent-tools/pwragent-script-agent-tools";
 import { PendingServerRequests } from "./pending-server-requests";
 import { unwrapAutomaticTokenMiserCommand } from "@pwragent/shared/command-action-labels";
@@ -4975,6 +4976,7 @@ export class DesktopBackendRegistry {
         reasoningEffort: overlay?.reasoningEffort ?? thread.reasoningEffort,
         serviceTier: overlay?.serviceTier ?? thread.serviceTier,
         fastMode: overlay?.fastMode ?? thread.fastMode,
+        cyberAccessProgram: threadCyberProgram(overlay, thread),
         linkedDirectories: dedupeLinkedDirectoriesByNormalizedIdentity([
           ...thread.linkedDirectories,
           ...(overlay?.extraLinkedDirectories ?? []),
@@ -11259,6 +11261,7 @@ export class DesktopBackendRegistry {
     serviceTier?: string;
     reasoningEffort?: string;
     fastMode?: boolean;
+    cyberAccessProgram?: StartThreadRequest["cyberAccessProgram"];
     mcpConnectionIds?: string[];
     mcpProviderServersEnabled?: boolean;
     codexSkillProfileId?: string;
@@ -12311,6 +12314,9 @@ export class DesktopBackendRegistry {
         if (!client.forkThread) {
           throw new Error("Selected backend does not support thread/fork.");
         }
+        if (request.cyberAccessProgram !== undefined && !client.updateThreadMetadata) {
+          throw new Error("This Codex version cannot save Daybreak settings on a fork.");
+        }
         const sourceHasPdfMcpToolCatalog = this.hasPdfMcpToolCatalog(sourceOverlay);
         pdfMcpRegistration =
           sourceHasPdfMcpToolCatalog && this.resolvePdfAnalysisEnabledFn()
@@ -12405,6 +12411,12 @@ export class DesktopBackendRegistry {
           skillExclusions: sourceOverlay?.codexSkillProfile?.hiddenSkills,
           ...(codexThreadConfig ? { config: codexThreadConfig } : {}),
         }, pending, codexEnvironmentStartupFailure));
+        if (request.cyberAccessProgram !== undefined) {
+          await client.updateThreadMetadata!({
+            threadId: result.threadId,
+            daybreakEnabled: isDaybreak(request.cyberAccessProgram),
+          });
+        }
         pdfMcpRegistration?.bindThread(result.threadId);
         agentToolsMcpRegistration?.bindThread(result.threadId);
       } catch (error) {
@@ -12505,6 +12517,7 @@ export class DesktopBackendRegistry {
         modelSettings.reasoningEffort !== undefined ||
         modelSettings.serviceTier !== undefined ||
         modelSettings.fastMode !== undefined ||
+        modelSettings.cyberAccessProgram !== undefined ||
         currentMigration !== undefined
       ) {
         await this.overlayStore.setThreadModelSettings({
@@ -15549,6 +15562,10 @@ export class DesktopBackendRegistry {
             overlay?.tokenMiserEnabled,
           );
         }
+        const turnModel = migrationApplied ? overlay?.model : params.model ?? overlay?.model;
+        if (isRetiredDaybreakAlias(turnModel ?? this.getCachedThreadSummary(params)?.model)) {
+          throw new Error("Replace this Daybreak alias with a named model and select Cyber access in the model picker.");
+        }
         // Permission/agent changes above own the lifecycle boundary. Everything
         // here uses that resulting overlay; only input preparation needs the PDF
         // bridge result, and only config inventory needs the resolved cwd.
@@ -15591,9 +15608,8 @@ export class DesktopBackendRegistry {
           ...(this.codexOpenAiProviderEnabled ? {} : {
             codexModelProviderId: this.codexClient.modelProviderForThread?.(params.threadId),
           }),
-          model: migrationApplied
-            ? overlay?.model
-            : params.model ?? overlay?.model,
+          model: turnModel,
+          cyberAccessProgram: overlay?.cyberAccessProgram,
           serviceTier: params.serviceTier ?? overlay?.serviceTier,
           reasoningEffort: migrationApplied
             ? overlay?.reasoningEffort
@@ -15617,6 +15633,18 @@ export class DesktopBackendRegistry {
             ...params.collaborationMode,
             settings: { ...collaboration, model: routed.model, reasoningEffort: routed.reasoningEffort },
           };
+        }
+        // Codex applies collaboration settings last, including any routed override.
+        const dispatchModel = dispatchCollaborationMode?.settings?.model?.trim() || turnParams.model?.trim();
+        if (isRetiredDaybreakAlias(dispatchModel)) {
+          throw new Error("Replace the Daybreak alias with a named model before starting this turn.");
+        }
+        if (turnParams.cyberAccessProgram !== undefined && dispatchModel !== settings.model) {
+          const options = await this.getBackendLaunchpadOptions(params.backend, "model-override-admission");
+          resolveModelSettingsFromOptions(params.backend, options, {
+            model: dispatchModel,
+            cyberAccessProgram: turnParams.cyberAccessProgram,
+          });
         }
         input = preparedInput.input;
         pdfAttachments = preparedInput.pdfAttachments;
@@ -15894,7 +15922,19 @@ export class DesktopBackendRegistry {
       persistModel: () => this.overlayStore.setThreadModelSettings({
         backend: params.backend,
         threadId: result.threadId,
-        ...preferenceSettings,
+        // Compare at the write, including edits made while waiting for Codex.
+        expectedPreferences: {
+          modelSettingsManuallyUpdatedAt: overlay?.modelSettingsManuallyUpdatedAt,
+          model: overlay?.model,
+          reasoningEffort: overlay?.reasoningEffort,
+          serviceTier: overlay?.serviceTier,
+          fastMode: overlay?.fastMode,
+          cyberAccessProgram: overlay?.cyberAccessProgram,
+        },
+        model: preferenceSettings.model,
+        reasoningEffort: preferenceSettings.reasoningEffort,
+        serviceTier: preferenceSettings.serviceTier,
+        fastMode: preferenceSettings.fastMode,
       }),
       persistExecutionMode: () => this.overlayStore.setThreadExecutionMode({
         backend: params.backend,
@@ -21041,12 +21081,22 @@ export class DesktopBackendRegistry {
     backend: AppServerBackendKind,
     settings: ModelSettings,
     callerReason: BackendModelCatalogCallerReason = "thread-start-defaults",
+    catalog?: BackendLaunchpadOptions,
   ): Promise<ModelSettings> {
     // Preserve OpenAI settings when reading a stored draft or thread. The
     // proxy substitution belongs to launch admission and view projection.
     if (backend === "codex" && !this.codexOpenAiProviderEnabled
       && navigationLaunchpadProviderKey({ backend, ...settings }) === "codex") return settings;
-    const options = await this.getBackendLaunchpadOptions(backend, callerReason);
+    const options = catalog ?? await this.getBackendLaunchpadOptions(backend, callerReason);
+    // Keep a stale selection editable when opening a saved draft. Admission
+    // still checks the owner's live catalog before starting any thread.
+    if (backend === "codex" && callerReason === "launchpad-defaults"
+      && (isRetiredDaybreakAlias(settings.model) || settings.cyberAccessProgram !== undefined)) {
+      const model = options?.models?.find((candidate) => candidate.id === settings.model);
+      if (!model || !modelCyberPrograms(model).includes(settings.cyberAccessProgram ?? "standard")) {
+        return { model: settings.model, reasoningEffort: settings.reasoningEffort, cyberAccessProgram: settings.cyberAccessProgram };
+      }
+    }
     const resolved = resolveModelSettingsFromOptions(backend, options, settings);
     return this.applyCodexFastPolicy(backend, resolved);
   }
@@ -23145,6 +23195,7 @@ export class DesktopBackendRegistry {
         reasoningEffort: overlay?.reasoningEffort ?? thread.reasoningEffort,
         serviceTier: overlay?.serviceTier ?? thread.serviceTier,
         fastMode: overlay?.fastMode ?? thread.fastMode,
+        cyberAccessProgram: threadCyberProgram(overlay, thread),
         linkedDirectories: dedupeLinkedDirectoriesByNormalizedIdentity(
           thread.linkedDirectories,
         ),
@@ -23283,6 +23334,7 @@ export class DesktopBackendRegistry {
             ? { serviceTier: pendingThread.serviceTier }
             : {}),
           ...(pendingThread.fastMode !== undefined ? { fastMode: pendingThread.fastMode } : {}),
+          ...(pendingThread.cyberAccessProgram ? { cyberAccessProgram: pendingThread.cyberAccessProgram } : {}),
           ...(pendingThread.acpRuntime !== undefined
             ? { acpRuntime: pendingThread.acpRuntime }
             : {}),

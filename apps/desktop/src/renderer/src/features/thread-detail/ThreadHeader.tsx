@@ -1,3 +1,4 @@
+import { DaybreakIndicator } from "../DaybreakIndicator";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { MessagingChannelKind } from "@pwragent/shared/contracts/messaging";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
@@ -233,6 +234,11 @@ export function ThreadHeader(props: ThreadHeaderProps) {
                 )}
               </h2>
             </div>
+            <DaybreakIndicator
+              program={props.thread.cyberAccessProgram}
+              model={props.thread.model}
+              models={props.backends?.find((backend) => backend.kind === "codex")?.launchpadOptions?.models}
+            />
             {props.machine ? (
               <span className="thread-header__machine">
                 <FixedMachineChip machine={props.machine} />

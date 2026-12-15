@@ -300,9 +300,9 @@ describe("new-thread Recent settings", () => {
     await waitFor(() => expect(listModelSettingsRecents).toHaveBeenCalled());
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
     const panel = openModelSettings();
-    const speedGroup = within(panel).getByRole("radiogroup", { name: "Speed" });
-    expect(within(speedGroup).getByRole("radio", { name: "Fast" })).toHaveAttribute("aria-checked", "true");
-    fireEvent.click(within(speedGroup).getByRole("radio", { name: "Standard" }));
+    const speedGroup = within(panel).getByRole("group", { name: "Speed" });
+    expect(within(speedGroup).getByRole("button", { name: "Fast" })).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(within(speedGroup).getByRole("button", { name: "Fast" }));
     await waitFor(() => expect(patches.at(-1)).toMatchObject({ fastMode: false, serviceTier: undefined }));
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
   });

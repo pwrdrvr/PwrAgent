@@ -9153,6 +9153,161 @@ describe("DesktopBackendRegistry", () => {
     await registry.close();
   });
 
+  it.each(["daybreakBlue", "standard"] as const)("resets stored %s when Codex no longer advertises access programs", async (program) => {
+    const db = openInMemoryStateDb();
+    const overlayStore = new SqliteOverlayStore(db);
+    const codexClient = new MockBackendClient({ models: [{ id: "sol" }, { id: "terra" }] });
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore });
+    const identity = { backend: "codex" as const, threadId: "lost-catalog" };
+    try {
+      await overlayStore.setThreadModelSettings({ ...identity, model: "sol", cyberAccessProgram: program });
+      await expect(registry.startTurn({ ...identity, input: [{ type: "text", text: "Blocked" }] })).rejects.toThrow(/Cyber/);
+      const metadata = vi.spyOn(codexClient, "updateThreadMetadata");
+      const updates: unknown[] = [];
+      registry.onEvent(({ notification }) => {
+        if (notification.method === "thread/modelSettings/updated") updates.push(notification.params);
+      });
+      await registry.setThreadModelSettings({ ...identity, resetCyberAccess: true });
+      if (program === "daybreakBlue") {
+        expect(metadata).toHaveBeenCalledExactlyOnceWith({ threadId: identity.threadId, daybreakEnabled: false });
+      } else expect(metadata).not.toHaveBeenCalled();
+      expect(updates).toContainEqual(expect.objectContaining({ threadId: identity.threadId, cyberAccessProgram: null }));
+      expect((await overlayStore.getThreadOverlayState(identity))?.cyberAccessProgram).toBeUndefined();
+      // A pending thread can still carry the original launch settings when
+      // the first provider snapshot arrives after the operator's reset.
+      await overlayStore.reconcileNavigationSnapshot({
+        backend: "codex",
+        fetchedAt: Date.now(),
+        threads: [{
+          source: "codex", id: identity.threadId, title: "Pending", titleSource: "fallback",
+          linkedDirectories: [], model: "sol", cyberAccessProgram: program,
+        }],
+      });
+      expect((await overlayStore.getThreadOverlayState(identity))?.cyberAccessProgram).toBeUndefined();
+      await registry.setThreadModelSettings({ ...identity, model: "terra" });
+      await registry.startTurn({ ...identity, input: [{ type: "text", text: "Recovered" }] });
+      expect(codexClient.lastStartTurnParams?.model).toBe("terra");
+      expect(codexClient.lastStartTurnParams).not.toHaveProperty("cyberAccessProgram");
+    } finally {
+      await registry.close();
+      db.close();
+    }
+  });
+
+  it("can remove a stale program after a downgrade without changing the saved model or effort", async () => {
+    const db = openInMemoryStateDb();
+    const overlayStore = new SqliteOverlayStore(db);
+    const codexClient = new MockBackendClient({ models: [{ id: "different" }] });
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore });
+    const identity = { backend: "codex" as const, threadId: "downgrade" };
+    const preferences = { model: "sol", reasoningEffort: "high" };
+    try {
+      await overlayStore.setThreadModelSettings({ ...identity, ...preferences, cyberAccessProgram: "daybreakBlue" });
+      vi.spyOn(codexClient, "updateThreadMetadata").mockRejectedValueOnce(new Error("Method not found"));
+      await registry.setThreadModelSettings({ ...identity, resetCyberAccess: true });
+      const saved = await overlayStore.getThreadOverlayState(identity);
+      expect(saved).toMatchObject(preferences);
+      expect(saved?.cyberAccessProgram).toBeUndefined();
+    } finally {
+      await registry.close();
+      db.close();
+    }
+  });
+
+  it("does not let an older turn acknowledgement overwrite a manual model and Cyber change", async () => {
+    const db = openInMemoryStateDb();
+    const overlayStore = new SqliteOverlayStore(db);
+    const codexClient = new MockBackendClient({ models: [
+      { id: "astra", current: true, availableAccessPrograms: { cyber: ["standard"] } },
+      { id: "sol", availableAccessPrograms: { cyber: ["standard", "daybreakBlue"] } },
+    ] });
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore });
+    const identity = { backend: "codex" as const, threadId: "delayed-ack" };
+    const manual = { model: "sol", cyberAccessProgram: "daybreakBlue" as const };
+    try {
+      await registry.setThreadModelSettings({ ...identity, model: "astra", cyberAccessProgram: "standard" });
+      vi.spyOn(codexClient, "startTurn").mockImplementationOnce(async ({ threadId }) => {
+        await registry.setThreadModelSettings({ ...identity, ...manual });
+        return { threadId, turnId: "first" };
+      });
+      await registry.startTurn({ ...identity, input: [{ type: "text", text: "Start" }] });
+      expect(await overlayStore.getThreadOverlayState(identity)).toMatchObject(manual);
+    } finally {
+      await registry.close();
+      db.close();
+    }
+  });
+
+  it.each(["standard", "daybreakBlue", "daybreakRed", undefined] as const)("saves only explicit Cyber metadata on the new fork (%s)", async (cyberAccessProgram) => {
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["thread/fork"] },
+      models: [{ id: "sol", current: true, availableAccessPrograms: { cyber: ["standard", "daybreakBlue", "daybreakRed"] } }],
+    });
+    const metadata = vi.spyOn(codexClient, "updateThreadMetadata");
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore: createOverlayStoreMock() });
+    try {
+      const fork = await registry.forkThread({
+        backend: "codex", sourceThreadId: "parent", model: "sol", cyberAccessProgram,
+      });
+      expect(fork.threadId).not.toBe("parent");
+      if (cyberAccessProgram === undefined) expect(metadata).not.toHaveBeenCalled();
+      else expect(metadata).toHaveBeenCalledExactlyOnceWith({
+        threadId: fork.threadId, daybreakEnabled: cyberAccessProgram !== "standard",
+      });
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it.each(["daybreakBlue", "daybreakRed"] as const)("keeps %s on its thread until explicitly disabled", async (program) => {
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["thread/start", "turn/start"] },
+      models: [
+        { id: "gpt-6-sol", current: true, availableAccessPrograms: { cyber: ["standard", program], daybreakAvailability: "available" } },
+        { id: "gpt-6.2-sol", availableAccessPrograms: { cyber: ["standard"], daybreakAvailability: "unavailableForModel" } },
+      ],
+    });
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore: createOverlayStoreMock() });
+    const identity = { backend: "codex" as const, threadId: "thread-daybreak" };
+    try {
+      const directoryKey = "directory:/repo-a";
+      await registry.ensureDirectoryLaunchpad({ directoryKey, directoryKind: "directory", directoryLabel: "Repo A", directoryPath: "/repo-a" });
+      const updated = await registry.updateDirectoryLaunchpad({
+        directoryKey, patch: { model: "gpt-6-sol", cyberAccessProgram: program, prompt: "Start", workMode: "local" },
+        stickySettingsChanged: true,
+      });
+      expect(updated.launchpad.cyberAccessProgram).toBe(program);
+      expect(updated.defaults.cyberAccessProgram).toBeUndefined();
+      await registry.materializeDirectoryLaunchpad({
+        directoryKey, launchpad: updated.launchpad,
+      });
+      expect(codexClient.lastStartThreadParams).toMatchObject({ model: "gpt-6-sol", cyberAccessProgram: program });
+      expect(codexClient.lastStartTurnParams).toMatchObject({ model: "gpt-6-sol", cyberAccessProgram: program });
+      const next = await registry.ensureDirectoryLaunchpad({
+        directoryKey, directoryKind: "directory", directoryLabel: "Repo A", directoryPath: "/repo-a",
+      });
+      expect(next.launchpad.cyberAccessProgram).toBeUndefined();
+      expect(next.launchpad.providerSettings?.codex?.cyberAccessProgram).toBeUndefined();
+      await registry.setThreadModelSettings({ ...identity, model: "gpt-6-sol", cyberAccessProgram: program });
+      expect(codexClient.lastUpdateThreadMetadataParams).toMatchObject({ daybreakEnabled: true });
+      await expect(registry.setThreadModelSettings({ ...identity, model: "gpt-6.2-sol" })).rejects.toThrow(/Cyber/);
+      await expect(registry.startTurn({
+        ...identity, model: "gpt-6.2-sol", input: [{ type: "text", text: "Incompatible override" }],
+      })).rejects.toThrow(/Cyber/);
+      await registry.startTurn({ ...identity, input: [{ type: "text", text: "Continue" }] });
+      expect(codexClient.lastStartTurnParams).toMatchObject({ model: "gpt-6-sol", cyberAccessProgram: program });
+      await codexClient.emit({ method: "turn/completed", params: {
+        threadId: identity.threadId, turnId: "turn-1", turn: { id: "turn-1", status: "completed", output: [] },
+      } });
+      await registry.setThreadModelSettings({ ...identity, model: "gpt-6.2-sol", cyberAccessProgram: "standard" });
+      expect(codexClient.lastUpdateThreadMetadataParams).toMatchObject({ daybreakEnabled: false });
+      await registry.startTurn({ ...identity, input: [{ type: "text", text: "Continue" }] });
+      expect(codexClient.lastStartTurnParams).toMatchObject({ model: "gpt-6.2-sol", cyberAccessProgram: "standard" });
+    } finally {
+      await registry.close();
+    }
+  });
+
   it.each([true, false])("retains Ultrafast through sticky launchpads and turns only when advertised (%s)", async (available) => {
     const codexClient = new MockBackendClient({
       initializeResult: { methods: ["thread/start", "turn/start"] },

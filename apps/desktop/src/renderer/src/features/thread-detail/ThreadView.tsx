@@ -1142,7 +1142,7 @@ export type ThreadViewProps = {
     patch: Partial<
       Pick<
       NavigationThreadSummary,
-      "model" | "reasoningEffort" | "serviceTier" | "fastMode"
+      "model" | "reasoningEffort" | "serviceTier" | "fastMode" | "cyberAccessProgram"
       >
     >
   ) => Promise<void>;
@@ -1179,6 +1179,7 @@ export type ThreadViewProps = {
         | "reasoningEffort"
         | "serviceTier"
         | "fastMode"
+        | "cyberAccessProgram"
         | "tokenMiserEnabled"
         | "workMode"
         | "branchName"

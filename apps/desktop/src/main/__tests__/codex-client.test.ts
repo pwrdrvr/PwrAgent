@@ -1786,6 +1786,30 @@ describe("CodexAppServerClient", () => {
     } finally { await client.close(); }
   });
 
+  it.each(["standard", "daybreakBlue", "daybreakRed", undefined] as const)(
+    "separates the Daybreak thread preference from the explicit turn program %s",
+    async (cyberAccessProgram) => {
+      const { CodexAppServerClient } = await import("../codex-app-server/desktop-client");
+      MockTransport.serverVersion = "0.177.4";
+      const client = new CodexAppServerClient({ command: "codex" });
+      try {
+        const model = "gpt-6-sol";
+        const { threadId } = await client.startThread({ model, cyberAccessProgram });
+        await client.startTurn({ threadId, model, cyberAccessProgram, input: [{ type: "text", text: "Work" }] });
+        const requests = MockTransport.instances.flatMap((transport) => transport.sentMessages.map((message) => JSON.parse(message)));
+        const start = requests.findLast((message) => message.method === "thread/start").params;
+        const turn = requests.findLast((message) => message.method === "turn/start").params;
+        expect(start.daybreakEnabled).toBe(cyberAccessProgram === undefined ? undefined : cyberAccessProgram !== "standard");
+        expect(start).not.toHaveProperty("cyberAccessProgram");
+        expect(turn.model).toBe(model);
+        expect(turn.cyberAccessProgram).toBe(cyberAccessProgram);
+        expect(turn).not.toHaveProperty("daybreakEnabled");
+      } finally {
+        await client.close();
+      }
+    },
+  );
+
   it.each(["root", null, undefined])("reads the exact parent root from metadata pages: %s", async (rootTurnId) => {
     const { CodexAppServerClient, extractThreadReplayFromReadResult } = await import("../codex-app-server/desktop-client");
     MockTransport.threadTurnsListResultByRequest.set("source:", {

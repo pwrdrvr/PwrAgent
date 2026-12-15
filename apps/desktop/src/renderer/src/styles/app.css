@@ -62897,6 +62897,104 @@ button.composer__subthread-source-parent:hover {
   scrollbar-width: thin;
 }
 
+/* Daybreak availability in the model list. */
+.model-settings__access-tag {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 3px;
+  height: 18px;
+  margin-left: auto;
+  padding: 0 5px;
+  border: 1px solid var(--info-border);
+  border-radius: 4px;
+  color: var(--info-text);
+  font-size: 10.5px;
+  font-weight: var(--font-weight-medium);
+  line-height: 1;
+  white-space: nowrap;
+}
+.model-settings__access-tag[data-program="warning"] {
+  border-color: var(--warning-border);
+  color: var(--status-warning-text);
+}
+/* The Other row says how many models behind it run Daybreak Blue. */
+.model-settings__disclosure-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  color: var(--info-text);
+  font-size: 11px;
+}
+.model-settings__disclosure-hint + .model-settings__disclosure-mark { margin-left: 2px; }
+
+/* -- Composer pill: Daybreak segment -- */
+.model-settings__pill-access {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  padding-left: 7px;
+  border-left: 1px solid var(--border-subtle);
+  color: var(--info-text);
+  font-size: 12px;
+}
+/* -- Thread title strip chip -- */
+.thread-header__access {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  height: 20px;
+  padding: 0 7px;
+  border: 1px solid var(--info-border);
+  border-radius: 8px;
+  background: var(--info-soft);
+  color: var(--info-text);
+  font-size: 11px;
+  font-weight: var(--font-weight-medium);
+  white-space: nowrap;
+}
+
+.thread-row__access {
+  display: inline-flex;
+  flex: none;
+  color: var(--info-text);
+}
+
+.model-settings__pill[data-program="daybreakBlue"]:not([aria-expanded="true"]) {
+  border-color: var(--info-border);
+}
+
+.model-settings__pill[data-program="daybreakRed"]:not([aria-expanded="true"]),
+.thread-header__access[data-program="daybreakRed"] {
+  border-color: var(--danger-border);
+}
+
+.thread-header__access[data-program="daybreakRed"] {
+  background: var(--danger-surface);
+}
+
+.model-settings__pill[data-program="warning"]:not([aria-expanded="true"]),
+.thread-header__access[data-program="warning"] {
+  border-color: var(--warning-border);
+}
+
+.thread-header__access[data-program="warning"] {
+  background: var(--warning-surface);
+}
+
+[data-program="warning"]:is(.thread-row__access, .thread-header__access),
+.model-settings__pill[data-program="warning"] .model-settings__pill-access {
+  color: var(--status-warning-text);
+}
+
+[data-program="daybreakRed"]:is(.thread-row__access, .thread-header__access, .model-settings__access-tag),
+.model-settings__pill[data-program="daybreakRed"] .model-settings__pill-access {
+  color: var(--danger-text);
+}
+
 .model-settings__quick {
   margin-bottom: 4px;
   padding-bottom: 4px;
@@ -63035,8 +63133,7 @@ button.composer__subthread-source-parent:hover {
 .model-settings__context-chip:focus-visible,
 .model-settings__disclosure:focus-visible,
 .model-settings__reset:focus-visible,
-.model-settings__effort-default:focus-visible,
-.model-settings__speed-option:focus-visible {
+.model-settings__effort-default:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: -2px;
 }
@@ -63223,14 +63320,6 @@ button.composer__subthread-source-parent:hover {
   opacity: 0.55;
 }
 
-/* Persistent is a way of working, not a level: its own row under the bar. */
-.model-settings__persistent {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 0 10px 8px;
-}
-
 .model-settings__persistent-toggle {
   display: inline-flex;
   align-self: flex-start;
@@ -63248,7 +63337,7 @@ button.composer__subthread-source-parent:hover {
   font-weight: var(--font-weight-medium);
 }
 
-.model-settings__persistent-toggle:hover:not(:disabled) {
+.model-settings__persistent-toggle:hover:not(:disabled):not([aria-disabled="true"]):not(.is-on) {
   color: var(--text-primary);
 }
 
@@ -63295,13 +63384,6 @@ button.composer__subthread-source-parent:hover {
 
 .model-settings__persistent-toggle.is-on .model-settings__persistent-switch::before {
   transform: translateX(8px);
-}
-
-.model-settings__persistent-note {
-  margin: 0;
-  color: var(--text-muted);
-  font-size: 11px;
-  line-height: 1.4;
 }
 
 .model-settings__effort-bar {
@@ -63404,64 +63486,117 @@ button.stepped-bar__tick:focus-visible {
   outline-offset: 1px;
 }
 
-/* ---- speed ---- */
-
-.model-settings__speed {
+.model-settings__toggles {
   display: flex;
-  gap: 4px;
-  padding: 2px 10px 8px;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px 8px;
 }
 
-.model-settings__speed-option {
+/* Daybreak reuses the Persistent pill toggle; data-program tints it when on. */
+.model-settings__toggles .model-settings__persistent-toggle { align-self: auto; }
+.model-settings__persistent-toggle svg { flex: none; margin-right: -3px; }
+.model-settings__persistent-toggle[data-program="daybreakBlue"].is-on {
+  border-color: var(--info-border);
+  background: var(--info-soft);
+  color: var(--info-text);
+}
+.model-settings__persistent-toggle[data-program="daybreakRed"].is-on {
+  border-color: var(--danger-border);
+  background: var(--danger-surface);
+  color: var(--danger-text);
+}
+.model-settings__persistent-toggle[data-program="warning"].is-on {
+  border-color: var(--warning-border);
+  background: var(--warning-surface);
+  color: var(--status-warning-text);
+}
+.model-settings__persistent-toggle.is-on[data-program="daybreakBlue"] .model-settings__persistent-switch { background: var(--info-text); }
+.model-settings__persistent-toggle.is-on[data-program="daybreakRed"] .model-settings__persistent-switch { background: var(--danger-text); }
+.model-settings__persistent-toggle.is-on[data-program="warning"] .model-settings__persistent-switch { background: var(--status-warning-text); }
+
+/* aria-disabled, not disabled: it stays focusable and a click explains itself in the hint. */
+.model-settings__persistent-toggle[aria-disabled="true"],
+.model-settings__persistent-toggle[aria-disabled="true"]:hover {
+  border-style: dashed;
+  color: var(--text-muted);
+  cursor: default;
+}
+
+/* Speed: the bolts, at the end of the row. One bolt = Fast, two = Ultrafast, none pressed =
+   Standard. Each is aria-pressed; pressing the pressed one returns to Standard. */
+.model-settings__bolts {
   display: inline-flex;
-  flex: 1 1 0;
+  flex: none;
+  align-items: center;
+  gap: 1px;
+  height: 22px;
+  margin-left: auto;
+  padding: 1px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+}
+.model-settings__bolt {
+  display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  min-width: 0;
-  height: 26px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 6px;
+  min-width: 24px;
+  height: 18px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 999px;
   background: transparent;
   color: var(--text-secondary);
   cursor: pointer;
   font: inherit;
-  font-size: 12px;
-  font-weight: var(--font-weight-medium);
 }
+.model-settings__bolt svg { fill: currentColor; stroke: none; }
+.model-settings__bolt > svg:nth-of-type(2) { margin-left: -4px; }
+.model-settings__bolt:hover:not(:disabled):not([aria-disabled="true"]):not([aria-pressed="true"]) { color: var(--text-primary); }
+.model-settings__bolt[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-bright); }
+.model-settings__bolt:disabled,
+.model-settings__bolt[aria-disabled="true"] { color: var(--text-muted); cursor: default; opacity: 0.55; }
+.model-settings__bolt:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
 
-.model-settings__speed-option svg {
-  fill: currentColor;
-  stroke: none;
-}
-
-.model-settings__speed-option svg:where(:not(:first-child)) {
-  margin-left: -5px;
-}
-
-.model-settings__speed-option:hover:not(:disabled) {
-  border-color: var(--accent-border);
-  color: var(--text-primary);
-}
-
-.model-settings__speed-option.is-on {
-  border-color: var(--accent);
-  background: var(--accent-soft);
-  color: var(--accent-bright);
-}
-
-.model-settings__speed-option:disabled {
-  cursor: default;
-  opacity: 0.55;
-}
-
-.model-settings__note {
-  margin: 0;
-  padding: 0 10px 6px;
+/* One line under the row, only when there is something to say: why Daybreak can't turn on,
+   enrolment, alias retirement, or "turned off" with Undo. role="status". */
+.model-settings__toggle-hint {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  margin: -2px 10px 8px;
   color: var(--text-muted);
-  font-size: 11.5px;
+  font-size: 11px;
   line-height: 1.4;
 }
+/* Keep the two longer, text-only hints on one line with bundled Geist.
+   Allow wrapping for longer model names and narrower panels. */
+.model-settings__toggle-hint > span:only-child {
+  margin-right: -22%;
+  transform: scaleX(0.82);
+  transform-origin: left;
+  font-weight: var(--font-weight-regular);
+  letter-spacing: -0.02em;
+}
+.model-settings__toggle-hint b { color: var(--text-secondary); font-weight: 600; }
+.model-settings__toggle-hint[data-tone="warning"] { color: var(--status-warning-text); }
+.model-settings__toggle-hint[data-tone="warning"] b { color: inherit; }
+.model-settings__toggle-hint svg { flex: none; vertical-align: -1px; }
+.model-settings__toggle-action {
+  height: 20px;
+  padding: 0 7px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-primary);
+  cursor: pointer;
+  font: inherit;
+  font-weight: var(--font-weight-medium);
+}
+.model-settings__toggle-action:hover { border-color: var(--accent-border); color: var(--accent-bright); }
+.model-settings__toggle-action:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
 
 .model-settings__reset {
   display: flex;
@@ -63478,6 +63613,7 @@ button.stepped-bar__tick:focus-visible {
   cursor: pointer;
   font: inherit;
   font-size: 12px;
+  line-height: 16px;
   text-align: left;
 }
 

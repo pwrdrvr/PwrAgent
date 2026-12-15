@@ -54,7 +54,7 @@ import {
   type CompactComposerModelSettings,
   type CompactComposerSettingsMenu,
 } from "../composer/CompactComposer";
-import { MODEL_DEFAULT_EFFORT, splitEffortChoices } from "../composer/model-settings-picker-model";
+import { FAST_MODE_OFF, MODEL_DEFAULT_EFFORT, splitEffortChoices } from "../composer/model-settings-picker-model";
 import {
   QueuedMessageInspector,
   QueuedMessagePreview,
@@ -1869,7 +1869,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
           ?? false
         : false;
     const speeds = threadSource === "codex"
-      ? codexSpeedOptions(currentModelOption, backendSummary?.codexFastAllowed !== false, supportsFast)
+      ? codexSpeedOptions(currentModelOption, true, supportsFast)
       : [];
     const fastOnly = speeds.includes("fast") && !speeds.includes("ultrafast");
     const loading = Boolean(desktopApi.listBackends) && !backendSummaries.loaded;
@@ -1936,7 +1936,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
           onChange: (reasoningEffort: string) => patchModelSettings({ reasoningEffort }),
         },
       } : {}),
-      ...(speeds.includes("ultrafast") ? {
+      ...(speeds.length > 1 && backendSummary?.codexFastAllowed === false ? { speed: FAST_MODE_OFF } : speeds.includes("ultrafast") ? {
         speed: {
           options: speeds,
           value: selectedCodexSpeed({ serviceTier: threadServiceTier, fastMode: threadFastMode }),

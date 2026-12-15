@@ -93,12 +93,21 @@ export function effortStops(label = DEFAULT_LABEL, scope: Scope = screen): strin
 /** Pick a speed: Standard, Fast or Ultrafast. */
 export function chooseSpeed(speed: "Standard" | "Fast" | "Ultrafast", label = DEFAULT_LABEL, scope: Scope = screen): void {
   const panel = openModelSettings(label, scope);
-  fireEvent.click(within(panel).getByRole("radio", { name: speed }));
+  const group = within(panel).getByRole("group", { name: "Speed" });
+  const bolt = speed === "Standard"
+    ? within(group).queryByRole("button", { pressed: true })
+    : within(group).getByRole("button", { name: speed, pressed: false });
+  if (bolt) fireEvent.click(bolt);
 }
 
-/** The speeds the panel offers; empty when it has no Speed row. */
+/** Enabled speed tiers. Standard is selected when neither bolt is pressed. */
 export function speedChoices(label = DEFAULT_LABEL, scope: Scope = screen): string[] {
   if (!queryModelSettingsPill(label, scope)) return [];
   const panel = openModelSettings(label, scope);
-  return within(panel).queryAllByRole("radio").map((radio) => radio.textContent ?? "");
+  const group = within(panel).queryByRole("group", { name: "Speed" });
+  if (!group) return [];
+  const tiers = within(group).getAllByRole("button")
+    .filter((button) => button.getAttribute("aria-disabled") !== "true")
+    .map((button) => button.getAttribute("aria-label")!);
+  return tiers.length ? ["Standard", ...tiers] : [];
 }

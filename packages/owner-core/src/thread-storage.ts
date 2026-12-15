@@ -1,3 +1,4 @@
+import type { CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import type {
   AppServerBackendKind,
   AppServerThreadTitleSource,
@@ -26,6 +27,7 @@ export type OwnerThreadMetadata = {
   modelSettingsManuallyUpdatedAt?: number;
   serviceTier?: string;
   fastMode?: boolean;
+  cyberAccessProgram?: CyberAccessProgram;
   pinnedRank?: string;
   /** Settled by the operator. Never held with `pinnedRank`; any turn start clears it. */
   settledAt?: number;
@@ -86,7 +88,7 @@ export interface ImmediateOwnerThreadRegistry {
 
 export const OWNER_THREAD_METADATA_FIELDS = [
   "title", "createdAt", "updatedAt", "cwd", "pinnedRank", "settledAt", "snoozedUntil", "snoozedAt", "seenAt", "seenUpdatedAt",
-  "executionMode", "model", "reasoningEffort", "serviceTier", "fastMode",
+  "executionMode", "model", "reasoningEffort", "serviceTier", "fastMode", "cyberAccessProgram",
   "executionModeUpdatedAt", "reasoningEffortsByModel", "modelMigrationRevision", "modelSettingsManuallyUpdatedAt",
   "archived", "archivedAt", "restoredAt", "archiveRetentionStartedAt", "parent", "subthreadOrder", "subthreadsCollapsed", "messagingFileTools", "nativeMembershipRetired", "stackLead",
 ] as const satisfies readonly (keyof OwnerThreadMetadata)[];

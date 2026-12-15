@@ -90,6 +90,35 @@ it("routes MCP rules through registry admission to Claude without persisting the
   }
 });
 
+it.each([
+  { collaboration: "sonnet", route: undefined },
+  { collaboration: "opus", route: "sonnet" },
+  { collaboration: "gpt-daybreak-blue-latest", route: undefined },
+] as const)("checks Cyber access on the final Codex dispatch %j", async ({ collaboration, route }) => {
+  const db = openInMemoryStateDb();
+  const { service, store } = fixture(db);
+  const overlayStore = new SqliteOverlayStore(db);
+  const codexClient = new MockBackendClient({ models: [
+    { id: "opus", current: true, availableAccessPrograms: { cyber: ["standard", "daybreakBlue"] } },
+    { id: "sonnet", availableAccessPrograms: { cyber: ["standard"] } },
+  ] });
+  const registry = createDesktopBackendRegistry({ turnRouting: service, codexClient, overlayStore });
+  try {
+    const identity = { backend: "codex" as const, threadId: "routed-access" };
+    const routing = { callerKind: "factory", role: "verifier" };
+    if (route) store.upsert(parseTurnRoutingRule({ id: "verify", match: routing, set: { model: route, reasoningEffort: "low" } }));
+    await overlayStore.setThreadModelSettings({ ...identity, model: "opus", cyberAccessProgram: "daybreakBlue" });
+    await expect(registry.startTurn({
+      ...identity, routing, collaborationMode: { mode: "plan", settings: { model: collaboration } },
+      input: [{ type: "text", text: "Check" }],
+    })).rejects.toThrow(/Cyber|Daybreak/);
+    expect(codexClient.startTurnCallCount).toBe(0);
+  } finally {
+    await registry.close();
+    db.close();
+  }
+});
+
 it("dispatches the routed Codex model but retains preferences and original retry predicates", async () => {
   const db = openInMemoryStateDb();
   const { service, store } = fixture(db);

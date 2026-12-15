@@ -50,6 +50,7 @@ export const NAVIGATION_SEARCH_RESULT_POLICY = {
   serviceTier: "strip",
   reasoningEffort: "strip",
   fastMode: "strip",
+  cyberAccessProgram: "strip",
   acpRuntime: "strip",
   jobMonitorCreationControl: "strip",
   workspaceHandoff: "strip",

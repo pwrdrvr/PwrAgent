@@ -3791,13 +3791,13 @@ describe("StarMapChatCard settings menu", () => {
     // presence proves Access's absence is a decision, not a race.
     await screen.findByRole("button", { name: /^Model settings/ });
     await waitFor(() => {
-      expect(within(openModelSettings()).queryByRole("radio", { name: "Fast" })).toBeTruthy();
+      expect(within(openModelSettings()).queryByRole("button", { name: "Fast" })).toBeTruthy();
     });
     fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
     expect(queryAccessTriggers()).toEqual([]);
   });
 
-  it("offers no Fast where the account may not use it", async () => {
+  it("locks Fast where the account may not use it", async () => {
     const listBackends = vi.fn(async () => ({
       fetchedAt: 1,
       backends: [
@@ -3821,12 +3821,10 @@ describe("StarMapChatCard settings menu", () => {
     renderCard({ desktopApi, thread: localThread({ fastMode: false, model: "gpt-5-codex" }) });
     await screen.findByRole("button", { name: /^Model settings/ });
     await waitFor(() => expect(listBackends).toHaveBeenCalled());
-    // The effort row needs the describe, so the Speed row's absence below
-    // is a decision, not a race.
     await waitFor(() => {
       expect(within(openModelSettings()).getByRole("slider")).toBeTruthy();
     });
-    expect(within(openModelSettings()).queryByRole("radio", { name: "Fast" })).toBeNull();
+    expect(within(openModelSettings()).getByRole("button", { name: "Fast" }).getAttribute("aria-disabled")).toBe("true");
   });
 
   it("toggles fast mode for a model that supports it", async () => {
@@ -3837,7 +3835,7 @@ describe("StarMapChatCard settings menu", () => {
     });
     await screen.findByRole("button", { name: /^Model settings/ });
     await waitFor(() => {
-      expect(within(openModelSettings()).queryByRole("radio", { name: "Fast" })).toBeTruthy();
+      expect(within(openModelSettings()).queryByRole("button", { name: "Fast" })).toBeTruthy();
     });
     chooseSpeed("Fast");
     await waitFor(() => {
