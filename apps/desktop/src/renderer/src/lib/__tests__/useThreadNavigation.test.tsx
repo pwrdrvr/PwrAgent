@@ -749,11 +749,10 @@ describe("useThreadNavigation", () => {
     expect(result.current.threads[0]?.threadStatus).toBe("idle");
   });
 
-  it("keeps a thread unread when it is focused from the Attention lens", async () => {
-    // The Attention lens is a work queue. Opening something to look at it
-    // must not empty the queue — only a reply (which routes through
-    // markThreadsSeen from the composer) does. Every other lens still marks
-    // seen on focus, which the test below this one pins.
+  it("keeps a thread unread while it stays selected, across a lens switch", async () => {
+    // Reading a thread never changes it while the operator is on it: it keeps
+    // its cookie, its counts and its place in Attention or a filtered list.
+    // Only leaving it, replying, or Mark Read writes the read.
     const markThreadSeen = vi.fn(async () => ({
       backend: "codex" as const,
       threadId: "thread-1",
@@ -815,7 +814,17 @@ describe("useThreadNavigation", () => {
     expect(markThreadSeen).not.toHaveBeenCalled();
     expect(result.current.threads[0]?.inbox.inInbox).toBe(true);
 
-    // Replying is the one thing that does clear it.
+    // Same thread still selected; only the lens changed.
+    act(() => {
+      result.current.setBrowseMode("inbox");
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(markThreadSeen).not.toHaveBeenCalled();
+    expect(result.current.threads[0]?.inbox.inInbox).toBe(true);
+
+    // Replying clears it at once, while it is still selected.
     await act(async () => {
       await result.current.markThreadsSeen([result.current.threads[0]!]);
     });
@@ -829,11 +838,9 @@ describe("useThreadNavigation", () => {
     });
   });
 
-  it("marks a still-selected thread seen once the operator leaves the Attention lens", async () => {
-    // Deliberate, and the counterpart to the test above: the exemption is a
-    // property of the lens, not of the thread. Carrying "never auto-clear"
-    // out of the work queue and into ordinary browsing would leak a rule the
-    // operator did not ask for into every other lens.
+  it("marks an Attention thread seen once the operator leaves it", async () => {
+    // Attention follows the same rule as every other lens: clicking through
+    // the queue empties it, one departure at a time.
     const markThreadSeen = vi.fn(async () => ({
       backend: "codex" as const,
       threadId: "thread-1",
@@ -844,7 +851,7 @@ describe("useThreadNavigation", () => {
       backend: "all" as const,
       fetchedAt: Date.now(),
       unchanged: false,
-      inboxThreadKeys: ["codex:thread-1"],
+      inboxThreadKeys: ["codex:thread-1", "codex:thread-2"],
       threads: [
         {
           id: "thread-1",
@@ -859,6 +866,20 @@ describe("useThreadNavigation", () => {
             lastSeenUpdatedAt: 900,
           },
           updatedAt: 1_000,
+        },
+        {
+          id: "thread-2",
+          title: "Second thread",
+          titleSource: "explicit" as const,
+          summary: "Second thread summary",
+          source: "codex" as const,
+          linkedDirectories: [],
+          inbox: {
+            inInbox: true,
+            reason: "updated-since-seen" as const,
+            lastSeenUpdatedAt: 700,
+          },
+          updatedAt: 800,
         },
       ],
       directories: [],
@@ -891,9 +912,10 @@ describe("useThreadNavigation", () => {
     });
     expect(markThreadSeen).not.toHaveBeenCalled();
 
-    // Same thread still selected; only the lens changed.
     act(() => {
-      result.current.setBrowseMode("inbox");
+      result.current.selectThread(
+        result.current.threads.find((thread) => thread.id === "thread-2")!,
+      );
     });
 
     await waitFor(() => {
@@ -903,9 +925,15 @@ describe("useThreadNavigation", () => {
         seenUpdatedAt: 1_000,
       });
     });
+    expect(markThreadSeen).toHaveBeenCalledTimes(1);
+    await waitFor(() => {
+      expect(
+        result.current.threads.find((thread) => thread.id === "thread-1")?.inbox.inInbox,
+      ).toBe(false);
+    });
   });
 
-  it("clears a directory attention count after the selected thread is marked seen", async () => {
+  it("clears a directory attention count once the operator leaves the read thread", async () => {
     const markThreadSeen = vi.fn(async () => ({
       backend: "codex" as const,
       threadId: "thread-1",
@@ -937,6 +965,18 @@ describe("useThreadNavigation", () => {
             reason: "new-thread" as const,
           },
           updatedAt: 1_000,
+        },
+        {
+          id: "thread-2",
+          title: "Second thread",
+          titleSource: "explicit" as const,
+          summary: "Second thread summary",
+          source: "codex" as const,
+          linkedDirectories: [],
+          inbox: {
+            inInbox: false,
+          },
+          updatedAt: 800,
         },
       ],
       directories: [
@@ -970,6 +1010,17 @@ describe("useThreadNavigation", () => {
     act(() => {
       result.current.selectThread(result.current.threads[0]!);
     });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(markThreadSeen).not.toHaveBeenCalled();
+    expect(result.current.directories[0]?.counts?.unread).toBe(1);
+
+    act(() => {
+      result.current.selectThread(
+        result.current.threads.find((thread) => thread.id === "thread-2")!,
+      );
+    });
 
     await waitFor(() => {
       expect(markThreadSeen).toHaveBeenCalledWith({
@@ -980,8 +1031,9 @@ describe("useThreadNavigation", () => {
     });
 
     await waitFor(() => {
-      expect(result.current.inboxThreads).toHaveLength(1);
-      expect(result.current.inboxThreads[0]?.inbox.inInbox).toBe(false);
+      expect(
+        result.current.threads.find((thread) => thread.id === "thread-1")?.inbox.inInbox,
+      ).toBe(false);
       expect(result.current.directories[0]?.counts?.unread).toBe(0);
     });
   });
@@ -1302,13 +1354,11 @@ describe("useThreadNavigation", () => {
       result.current.selectThread(result.current.threads[0]!);
     });
 
-    await waitFor(() => {
-      expect(markThreadSeen).toHaveBeenCalledWith({
-        backend: "codex",
-        threadId: "thread-unread",
-        seenUpdatedAt: 2_000,
-      });
+    await act(async () => {
+      await Promise.resolve();
     });
+    // Nothing is written while the operator reads it.
+    expect(markThreadSeen).not.toHaveBeenCalled();
     expect(result.current.inboxThreads.map((thread) => thread.id)).toEqual([
       "thread-unread",
       "thread-read",
@@ -1319,6 +1369,14 @@ describe("useThreadNavigation", () => {
       result.current.selectThread(result.current.threads[1]!);
     });
 
+    await waitFor(() => {
+      expect(markThreadSeen).toHaveBeenCalledWith({
+        backend: "codex",
+        threadId: "thread-unread",
+        seenUpdatedAt: 2_000,
+      });
+    });
+    expect(markThreadSeen).toHaveBeenCalledTimes(1);
     await waitFor(() => {
       expect(result.current.threads[0]?.inbox.inInbox).toBe(false);
     });
@@ -1397,14 +1455,10 @@ describe("useThreadNavigation", () => {
         result.current.threads.find((thread) => thread.federation)!,
       );
     });
-    await waitFor(() => {
-      expect(markThreadSeen).toHaveBeenCalledWith({
-        backend: "codex",
-        federationTarget,
-        threadId: "shared-thread",
-        seenUpdatedAt: 2_000,
-      });
+    await act(async () => {
+      await Promise.resolve();
     });
+    expect(markThreadSeen).not.toHaveBeenCalled();
     expect(result.current.threads.find((thread) => thread.federation)?.inbox.inInbox)
       .toBe(true);
 
@@ -1412,6 +1466,14 @@ describe("useThreadNavigation", () => {
       result.current.selectThread(
         result.current.threads.find((thread) => !thread.federation)!,
       );
+    });
+    await waitFor(() => {
+      expect(markThreadSeen).toHaveBeenCalledWith({
+        backend: "codex",
+        federationTarget,
+        threadId: "shared-thread",
+        seenUpdatedAt: 2_000,
+      });
     });
     await waitFor(() => {
       expect(result.current.threads.find(
@@ -1518,17 +1580,26 @@ describe("useThreadNavigation", () => {
     act(() => {
       result.current.selectThread(result.current.threads[1]!);
     });
-    await waitFor(() => {
-      expect(markThreadSeen).toHaveBeenCalledWith({
-        backend: "codex",
-        threadId: "thread-other",
-        seenUpdatedAt: 1_500,
-      });
+    await act(async () => {
+      await Promise.resolve();
     });
+    // Opening an already-read thread writes nothing.
+    expect(markThreadSeen).toHaveBeenCalledTimes(1);
     expect(result.current.threads[0]?.inbox.inInbox).toBe(true);
 
+    // Returning to it holds it unread while the operator is on it...
     act(() => {
       result.current.selectThread(result.current.threads[0]!);
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(markThreadSeen).toHaveBeenCalledTimes(1);
+    expect(result.current.threads[0]?.inbox.inInbox).toBe(true);
+
+    // ...and leaving it again reads it.
+    act(() => {
+      result.current.selectThread(result.current.threads[1]!);
     });
     await waitFor(() => {
       expect(markThreadSeen).toHaveBeenCalledWith({
@@ -1540,7 +1611,7 @@ describe("useThreadNavigation", () => {
     });
   });
 
-  it.each([false, true])("marks the selected thread seen again when a refresh advances it (stale detail: %s)", async (withStaleDetail) => {
+  it.each([false, true])("reads the refreshed revision of the selected thread once it is left (stale detail: %s)", async (withStaleDetail) => {
     const listeners = new Set<(event: AgentEvent) => void>();
     const markThreadSeen = vi.fn(
       async (
@@ -1630,14 +1701,6 @@ describe("useThreadNavigation", () => {
       result.current.selectThread(result.current.threads[0]!);
     });
 
-    await waitFor(() => {
-      expect(markThreadSeen).toHaveBeenCalledWith({
-        backend: "codex",
-        threadId: "thread-read",
-        seenUpdatedAt: 1_000,
-      });
-    });
-
     if (withStaleDetail) {
       await waitFor(() => {
         expect(result.current.selectedThreadConfigurationReady).toBe(true);
@@ -1667,20 +1730,34 @@ describe("useThreadNavigation", () => {
     });
 
     await waitFor(() => {
-      expect(markThreadSeen).toHaveBeenCalledWith({
-        backend: "codex",
-        threadId: "thread-read",
-        seenUpdatedAt: 2_000,
-      });
-      expect(result.current.threads[0]?.inbox.inInbox).toBe(false);
+      expect(result.current.threads[0]?.inbox.inInbox).toBe(true);
     });
     if (withStaleDetail) {
       // An unrelated event refreshes the sidebar without changing selected detail.
       expect(result.current.selectedThread?.updatedAt).toBe(1_000);
     }
+    // Still on the thread: nothing is written.
+    expect(markThreadSeen).not.toHaveBeenCalled();
+
+    act(() => {
+      result.current.selectThread(
+        result.current.threads.find((thread) => thread.id === "thread-other")!,
+      );
+    });
+    await waitFor(() => {
+      expect(markThreadSeen).toHaveBeenCalledWith({
+        backend: "codex",
+        threadId: "thread-read",
+        seenUpdatedAt: 2_000,
+      });
+      expect(
+        result.current.threads.find((thread) => thread.id === "thread-read")?.inbox.inInbox,
+      ).toBe(false);
+    });
+    expect(markThreadSeen).toHaveBeenCalledTimes(1);
   });
 
-  it("contains a failed remote seen write and retries it on reselection", async () => {
+  it("contains a failed remote seen write and retries it when the thread is left again", async () => {
     const federationTarget: FederationRemoteTarget = {
       scope: "remote",
       instanceId: "remote-owner",
@@ -1721,6 +1798,15 @@ describe("useThreadNavigation", () => {
           instanceLabel: "Remote owner",
           peerStatus: "connected" as const,
         },
+      }, {
+        id: "local-thread",
+        title: "Local thread",
+        titleSource: "explicit" as const,
+        summary: "Local thread summary",
+        source: "codex" as const,
+        linkedDirectories: [],
+        inbox: { inInbox: false },
+        updatedAt: 500,
       }],
       directories: [],
       launchpadDefaults: {
@@ -1739,16 +1825,24 @@ describe("useThreadNavigation", () => {
       expect(result.current.selectedThread?.id).toBe("remote-thread");
     });
 
+    const remote = () => result.current.threads.find((thread) => thread.id === "remote-thread")!;
+    const local = () => result.current.threads.find((thread) => thread.id === "local-thread")!;
     act(() => {
-      result.current.selectThread(result.current.threads[0]!);
+      result.current.selectThread(remote());
+    });
+    act(() => {
+      result.current.selectThread(local());
     });
     await waitFor(() => {
       expect(markThreadSeen).toHaveBeenCalledTimes(1);
     });
-    expect(result.current.threads[0]?.inbox.inInbox).toBe(true);
+    expect(remote().inbox.inInbox).toBe(true);
 
     act(() => {
-      result.current.selectThread(result.current.threads[0]!);
+      result.current.selectThread(remote());
+    });
+    act(() => {
+      result.current.selectThread(local());
     });
     await waitFor(() => {
       expect(markThreadSeen).toHaveBeenCalledTimes(2);
@@ -1761,7 +1855,7 @@ describe("useThreadNavigation", () => {
     });
   });
 
-  it("clears a selected-thread unread update when the seen write resolves after selecting away", async () => {
+  it("clears a left thread's unread update once its delayed seen write resolves", async () => {
     const listeners = new Set<(event: AgentEvent) => void>();
     const delayedSeen = createDeferred<{
       backend: "codex";
@@ -1854,14 +1948,6 @@ describe("useThreadNavigation", () => {
       result.current.selectThread(result.current.threads[0]!);
     });
 
-    await waitFor(() => {
-      expect(markThreadSeen).toHaveBeenCalledWith({
-        backend: "codex",
-        threadId: "thread-read",
-        seenUpdatedAt: 1_000,
-      });
-    });
-
     refreshed = true;
     await act(async () => {
       for (const listener of listeners) {
@@ -1884,17 +1970,22 @@ describe("useThreadNavigation", () => {
     });
 
     await waitFor(() => {
+      expect(result.current.threads[0]?.inbox.inInbox).toBe(true);
+    });
+    expect(markThreadSeen).not.toHaveBeenCalled();
+
+    act(() => {
+      result.current.selectThread(result.current.threads[1]!);
+    });
+    await waitFor(() => {
       expect(markThreadSeen).toHaveBeenCalledWith({
         backend: "codex",
         threadId: "thread-read",
         seenUpdatedAt: 2_000,
       });
-      expect(result.current.threads[0]?.inbox.inInbox).toBe(true);
     });
-
-    act(() => {
-      result.current.selectThread(result.current.threads[1]!);
-    });
+    // The write is still in flight, so the owner still has it unread.
+    expect(result.current.threads[0]?.inbox.inInbox).toBe(true);
 
     await act(async () => {
       delayedSeen.resolve({
@@ -1991,14 +2082,6 @@ describe("useThreadNavigation", () => {
       result.current.selectThread(result.current.threads[0]!);
     });
 
-    await waitFor(() => {
-      expect(markThreadSeen).toHaveBeenCalledWith({
-        backend: "codex",
-        threadId: "thread-read",
-        seenUpdatedAt: 1_000,
-      });
-    });
-
     vi.mocked(document.hasFocus).mockReturnValue(false);
     vi.spyOn(document, "visibilityState", "get").mockReturnValue(visibility);
     act(() => {
@@ -2036,11 +2119,16 @@ describe("useThreadNavigation", () => {
       expect(readPopulation).toHaveBeenCalledTimes(readsBeforeBackgroundEvent);
       expect(result.current.threads[0]?.inbox.inInbox).toBe(false);
     }
-    expect(markThreadSeen).not.toHaveBeenCalledWith({
-      backend: "codex",
-      threadId: "thread-read",
-      seenUpdatedAt: 2_000,
+    // Leaving later does not read activity that arrived in the background.
+    act(() => {
+      result.current.selectThread(
+        result.current.threads.find((thread) => thread.id === "thread-other")!,
+      );
     });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(markThreadSeen).not.toHaveBeenCalled();
   });
 
   it("keeps selected refreshes unread while the thread view is hidden", async () => {
@@ -2130,14 +2218,6 @@ describe("useThreadNavigation", () => {
       result.current.selectThread(result.current.threads[0]!);
     });
 
-    await waitFor(() => {
-      expect(markThreadSeen).toHaveBeenCalledWith({
-        backend: "codex",
-        threadId: "thread-read",
-        seenUpdatedAt: 1_000,
-      });
-    });
-
     rerender({ threadViewVisible: false });
 
     refreshed = true;
@@ -2171,7 +2251,19 @@ describe("useThreadNavigation", () => {
     });
 
     rerender({ threadViewVisible: true });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    // Shown again, the thread holds the new revision but stays unread while
+    // the operator is on it.
+    expect(markThreadSeen).not.toHaveBeenCalled();
+    expect(result.current.threads[0]?.inbox.inInbox).toBe(true);
 
+    act(() => {
+      result.current.selectThread(
+        result.current.threads.find((thread) => thread.id === "thread-other")!,
+      );
+    });
     await waitFor(() => {
       expect(markThreadSeen).toHaveBeenCalledWith({
         backend: "codex",
@@ -8123,14 +8215,11 @@ describe("useThreadNavigation", () => {
     });
 
     await waitFor(() => {
-      expect(desktopApi.markThreadSeen).toHaveBeenCalledWith({
-        backend: "codex",
-        seenUpdatedAt: 1_000,
-        threadId: "thread-1",
-      });
+      expect(result.current.selectedThread?.id).toBe("thread-1");
     });
-    expect(result.current.selectedThread?.id).toBe("thread-1");
     expect(result.current.selectedLaunchpad).toBeUndefined();
+    // An already-read thread has nothing to write.
+    expect(desktopApi.markThreadSeen).not.toHaveBeenCalled();
   });
 
   it("keeps newer launchpad edits when an older update response resolves later", async () => {
