@@ -66,6 +66,12 @@ export interface HybridKem {
 }
 
 const MAX_PRE_AUTH_BYTES = 4096;
+
+function encodeFlight(entries: [number, Buffer][]): Buffer {
+  const frame = cborUintMap(entries);
+  check(frame.length <= MAX_PRE_AUTH_BYTES, "pre-auth frame too large");
+  return frame;
+}
 const MAX_PEER_ID_BYTES = 128;
 
 function header(features: bigint, secret: Bytes, pq?: Bytes): HandshakeHeader {
@@ -152,7 +158,7 @@ function validateInit(init: ClientInit): void {
     check(Number.isInteger(id) && id >= 0 && id <= 0xffff);
     check(Number.isInteger(version) && version >= 0 && version <= 0xffff);
   }
-  check(encodeClientInit(init).length <= MAX_PRE_AUTH_BYTES, "pre-auth frame too large");
+  encodeClientInit(init);
 }
 
 function validateSelection(offer: Negotiation, selection: Negotiation): void {
@@ -178,7 +184,7 @@ export function encodeClientInit(init: ClientInit): Buffer {
     [6, cborUint(init.scopes)],
   ];
   if (init.pq !== undefined) entries.push([7, cborBytes(fixed(init.pq, 1184))]);
-  return cborUintMap(entries);
+  return encodeFlight(entries);
 }
 
 export function decodeClientInit(data: Bytes): ClientInit {
@@ -217,7 +223,7 @@ export function encodeServerAccept(reply: ServerAccept): Buffer {
     [5, cborBytes(reply.auth)],
   ];
   if (reply.pq !== undefined) entries.push([6, cborBytes(fixed(reply.pq, 1088))]);
-  return cborUintMap(entries);
+  return encodeFlight(entries);
 }
 
 export function decodeServerAccept(data: Bytes): ServerAccept {
@@ -246,7 +252,7 @@ export function decodeServerAccept(data: Bytes): ServerAccept {
 }
 
 export function encodeClientFinish(finish: ClientFinish): Buffer {
-  return cborUintMap([[1, cborBytes(finish.auth)]]);
+  return encodeFlight([[1, cborBytes(finish.auth)]]);
 }
 
 export function decodeClientFinish(data: Bytes): ClientFinish {
@@ -380,7 +386,7 @@ export function initiate(identity: Identity, offer: Negotiation, pinned: Pin, ke
     check(active);
     let keys: ReturnType<typeof schedule> | undefined;
     try {
-      check(encodeServerAccept(reply).length <= MAX_PRE_AUTH_BYTES, "pre-auth frame too large");
+      encodeServerAccept(reply);
       const th = hash(transcript(saved, reply));
       keys = schedule(secret, reply.ephemeral, th, hybrid?.decapsulate(reply.pq!));
       const remote = decodeServerAuthPayload(open(keys.s, zero, th, reply.auth));
@@ -394,7 +400,7 @@ export function initiate(identity: Identity, offer: Negotiation, pinned: Pin, ke
       const full = hash(th, reply.auth);
       const sigC = identity.sign(clientSignatureInput(full, identity));
       const finish = seal(keys.c, zero, full, encodeClientAuthPayload({ peer: identity, signature: sigC }));
-      check(encodeClientFinish({ auth: finish }).length <= MAX_PRE_AUTH_BYTES, "pre-auth frame too large");
+      encodeClientFinish({ auth: finish });
       return { finish, session: keys.establish(remote.peer, remote.scopes, remote.profiles) };
     } catch (error) {
       keys?.destroy();
@@ -429,14 +435,14 @@ export function respond(identity: Identity, init: ClientInit, selection: Negotia
     const encrypted = seal(state.s, zero, th, payload);
     state.s.fill(0);
     const reply: ServerAccept = { ...server, auth: encrypted };
-    check(encodeServerAccept(reply).length <= MAX_PRE_AUTH_BYTES, "pre-auth frame too large");
+    encodeServerAccept(reply);
     const full = hash(th, encrypted);
     let active = true;
     const complete = once(({ finish, pins }: { finish: Bytes; pins: readonly Pin[] }) => {
       check(active);
       active = false;
       try {
-        check(encodeClientFinish({ auth: finish }).length <= MAX_PRE_AUTH_BYTES, "pre-auth frame too large");
+        encodeClientFinish({ auth: finish });
         const remote = decodeClientAuthPayload(open(state.c, zero, full, finish));
         verifyIdentity(remote.peer.key, clientSignatureInput(full, remote.peer), remote.signature);
         const scopes = pinnedScopes(remote.peer, pins) & selected.scopes;

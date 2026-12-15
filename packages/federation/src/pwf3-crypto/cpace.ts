@@ -157,8 +157,8 @@ export function startCpace(role: "viewer" | "host", identity: Identity, code: st
       const digest = cpaceConfirmDigest(isk, hostAd, viewerAd);
       const derived = cpaceDeriveKeys(isk, session);
       confirmation = derived.confirmationKey;
-      const signature = identity.sign(cpaceConfirmInput(role, digest));
       enrollment = derived.enrollmentKey;
+      const signature = identity.sign(cpaceConfirmInput(role, digest));
       return { signature, verify: once((proof: Bytes) => {
         try {
           check(active && now() < expires);

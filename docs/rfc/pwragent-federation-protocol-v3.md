@@ -714,7 +714,9 @@ Instead of `O(P²)`/`O(P³)` full peer-directory replacement broadcasts on every
 
 ## 10. Canonical Wire & Cross-Implementation Crypto Test Vectors
 
-All test vectors below are cross-verified between two independent implementations: TypeScript (`node:crypto` + constant-time `GF(2^255 - 19)` in `packages/federation/src/pwf3-crypto/`) and an independent 100% pure Python 3 stdlib oracle (`packages/federation/test-vectors/verify_pwf3_crypto_vectors.py` against `packages/federation/test-vectors/pwf3-crypto-vectors.hex`, 43 vectors; plus `pwf3-vectors.hex` / `verify_pwf3_vectors.py` for frame/codec vectors). Identity keys use RFC 8032 Ed25519 test vector 1 (host seed `9d61b19d...cae7f60`, pk `d75a9801...f707511a`) and test vector 2 (viewer seed `4ccd089b...4fb8a6fb`, pk `3d4017c3...2af4660c`).
+Vectors 1–6 are checked by the TypeScript frame codec and the independent Python 3 oracle `verify_pwf3_vectors.py` against `pwf3-vectors.hex`. Vectors 7–10 use the TypeScript crypto implementation and `verify_pwf3_crypto_vectors.py` against the 43 entries in `pwf3-crypto-vectors.hex`. Both fixtures and their standard-library oracles live in `packages/federation/test-vectors/`.
+
+Identity keys use RFC 8032 Ed25519 test vector 1 (host seed `9d61b19d...cae7f60`, pk `d75a9801...f707511a`) and test vector 2 (viewer seed `4ccd089b...4fb8a6fb`, pk `3d4017c3...2af4660c`).
 
 ### Vector 1 — Control `PING` Frame (27 bytes)
 - Header: `magic="PWF3"`, `ver=3`, `lane=0x01 (Control)`, `flags=0x00`, `type=0x03 (PING)`, `stream=0`, `len=11`
@@ -724,12 +726,12 @@ All test vectors below are cross-verified between two independent implementation
 a1 01 1b 00 00 01 8b cf e5 68 00
 ```
 
-### Vector 2 — Control `ERROR` Frame (`ERR_ITEM_TOO_LARGE`, 29 bytes)
-- Header: `magic="PWF3"`, `ver=3`, `lane=0x01`, `flags=0x00`, `type=0x05 (ERROR)`, `stream=0`, `len=13`
-- Payload: Deterministic CBOR `{ 1: 0x0402, 2: "budget" }` (illustrative compact error payload)
+### Vector 2 — Control `ERROR` Frame (`ERR_ITEM_TOO_LARGE`, 31 bytes)
+- Header: `magic="PWF3"`, `ver=3`, `lane=0x01`, `flags=0x00`, `type=0x05 (ERROR)`, `stream=0`, `len=15`
+- Payload: Deterministic CBOR `{ 1: 0x0402, 2: false, 5: "budget" }`
 ```hex
-50 57 46 33 03 01 00 05 00 00 00 00 00 00 00 0d
-a2 01 19 04 02 02 66 62 75 64 67 65 74
+50 57 46 33 03 01 00 05 00 00 00 00 00 00 00 0f
+a3 01 19 04 02 02 f4 05 66 62 75 64 67 65 74
 ```
 
 ### Vector 3 — InteractiveRpc `RPC_CANCEL` Frame (21 bytes)
@@ -756,15 +758,15 @@ a1 01 19 01 05
 00 00 00 00 00 00 00 00 de ad be ef
 ```
 
-### Vector 6 — `CollectionResponse.Unchanged` Frame (54 bytes)
-- Header: `magic="PWF3"`, `ver=3`, `lane=0x02`, `flags=0x01 (END_STREAM)`, `type=0x02 (RPC_OK)`, `stream=12 (0x0c)`, `len=38 (0x26)`
-- Payload: Deterministic CBOR `{ 1: 1 (Unchanged), 2: SHA-256("pwf3-page-0") }`
+### Vector 6 — `CollectionResponse.Unchanged` Frame (58 bytes)
+- Header: `magic="PWF3"`, `ver=3`, `lane=0x02`, `flags=0x01 (END_STREAM)`, `type=0x02 (RPC_OK)`, `stream=12 (0x0c)`, `len=42 (0x2a)`
+- Payload: Deterministic CBOR `{ 1: { 1: 1 (Unchanged), 2: SHA-256("pwf3-page-0"), 3: 0 (resume_seq) } }`
 - `rev0 = 6d21077a58052e29b9d114869fa35dfa477664b3dc62b4eca33d98ae7002f225`
 ```hex
-50 57 46 33 03 02 01 02 00 00 00 0c 00 00 00 26
-a2 01 01 02 58 20 6d 21 07 7a 58 05 2e 29 b9 d1
+50 57 46 33 03 02 01 02 00 00 00 0c 00 00 00 2a
+a1 01 a3 01 01 02 58 20 6d 21 07 7a 58 05 2e 29 b9 d1
 14 86 9f a3 5d fa 47 76 64 b3 dc 62 b4 ec a3 3d
-98 ae 70 02 f2 25
+98 ae 70 02 f2 25 03 00
 ```
 
 ### Vector 7 — Reconciled SIGMA-I Full Transcript, CBOR, HKDF, Mutual Ed25519 & AEAD

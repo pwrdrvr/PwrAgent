@@ -112,6 +112,46 @@ it("rejects server auth tampering of selected_profiles or granted_scopes via Ser
   )).toThrow();
 });
 
+it("bounds each encoded handshake flight including its CBOR headers", () => {
+  const common = { version: 3 as const, ephemeral: fill(1), nonce: fill(2), features: 0n };
+  const profiles = new Map<number, number>();
+  for (let id = 256; id < 768; id++) profiles.set(id, 256);
+  const init = { ...common, profiles, scopes: 0n, pq: Buffer.alloc(1184) };
+  expect(() => crypto.encodeClientInit(init)).toThrow("pre-auth frame too large");
+
+  const accept = { ...common, auth: Buffer.alloc(4096 - 79) };
+  const reply = crypto.encodeServerAccept(accept);
+  expect(reply.length).toBe(4096);
+  expect(crypto.decodeServerAccept(reply)).toEqual(accept);
+  expect(() => crypto.encodeServerAccept({ ...common, auth: Buffer.alloc(4018) })).toThrow("pre-auth frame too large");
+
+  const finish = { auth: Buffer.alloc(4096 - 5) };
+  const last = crypto.encodeClientFinish(finish);
+  expect(last.length).toBe(4096);
+  expect(crypto.decodeClientFinish(last)).toEqual(finish);
+  expect(() => crypto.encodeClientFinish({ auth: Buffer.alloc(4092) })).toThrow("pre-auth frame too large");
+});
+
+it("wipes both HKDF outputs when CPace signing fails", () => {
+  const code = crypto.newCode();
+  const signer = { ...viewer, sign: () => { throw new Error("signing failed"); } };
+  const client = crypto.startCpace("viewer", signer, code, fill(4), host, viewer);
+  const server = crypto.startCpace("host", host, code, fill(4), host, viewer);
+  const from = vi.spyOn(Buffer, "from");
+  try {
+    expect(() => client.exchange(server.share)).toThrow("signing failed");
+    // hkdfSync returns ArrayBuffers shared with the derived key Buffers.
+    const keys = from.mock.calls.map(([source]: [unknown, ...unknown[]]) => source)
+      .filter((source): source is ArrayBuffer => source instanceof ArrayBuffer && source.byteLength === 32).slice(-2);
+    expect(keys).toHaveLength(2);
+    for (const key of keys) expect(new Uint8Array(key)).toEqual(new Uint8Array(32));
+  } finally {
+    from.mockRestore();
+    client.cancel();
+    server.cancel();
+  }
+});
+
 it("rejects non-canonical CBOR handshake encodings (0-indexed keys, unsorted profiles, non-minimal lengths, trailing bytes)", () => {
   const validAuth = crypto.encodeClientAuthPayload({ peer: viewer, signature: Buffer.alloc(64, 1) });
   // Trailing byte
@@ -120,9 +160,11 @@ it("rejects non-canonical CBOR handshake encodings (0-indexed keys, unsorted pro
   const zeroIndexed = Buffer.from(validAuth);
   zeroIndexed[1] = 0;
   expect(() => crypto.decodeClientAuthPayload(zeroIndexed)).toThrow();
-  // Non-minimal length encoding (ai=24 for value 3)
-  const nonMinimal = hex("a3011803");
-  expect(() => crypto.decodeClientAuthPayload(nonMinimal)).toThrow();
+  expect(crypto.decodeClientAuthPayload(validAuth).peer.id).toBe(viewer.id);
+  const length = Buffer.byteLength(viewer.id);
+  expect(validAuth[2]).toBe(0x60 | length);
+  const nonMinimal = Buffer.concat([validAuth.subarray(0, 2), Buffer.from([0x78, length]), validAuth.subarray(3)]);
+  expect(() => crypto.decodeClientAuthPayload(nonMinimal)).toThrow("non-canonical CBOR length");
   // Unsorted profile map inside ClientInit
   const client = crypto.initiate(viewer, offer, host);
   const encoded = crypto.encodeClientInit(client.init);
