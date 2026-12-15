@@ -78,7 +78,7 @@ import { AcpBackendAdapter, createLocalAcpAgentDiscovery, noLocalAcpAgentDiscove
 import { CodexAppServerClient } from "../codex-app-server/desktop-client";
 import { DEFAULT_CODEX_APP_SERVER_RECYCLE_SETTINGS } from "../codex-app-server/app-server-recycle-policy";
 import { buildPwrAgentMessagingPdfToolRouter } from "../agent-tools/pwragent-messaging-agent-tools";
-import { resolveAgentToolCatalogs } from "../agent-tools/agent-tool-catalog-registry";
+import { resolveAgentToolCatalogs, resolveParentMcpLookup } from "../agent-tools/agent-tool-catalog-registry";
 import { AgentToolRouter } from "../agent-tools/agent-tool-router";
 import { buildMcpGatewayToolDefinitions } from "../agent-tools/pwragent-mcp-gateway-tools";
 import { McpGatewayToolService } from "../mcp-connections/mcp-gateway-tool-service";
@@ -1236,7 +1236,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
           verifyCodexThreadId: true,
           resolveCallContext: (context) =>
             ports.resolveAgentToolMcpCallContext(context, "invoke"),
-          resolveCatalogs: async (context) => context.managedReview
+          resolveCatalogs: async (context, scope) => context.managedReview
             ? [{ id: "managed_review", router: managedReviewLedgerRouter }]
             : context.taskMonitor || (context.threadId && ports.isTaskMonitorThread({ ...context, threadId: context.threadId }))
             ? [
@@ -1247,6 +1247,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
                 { id: "mcp_connections", router: new AgentToolRouter(buildMcpGatewayToolDefinitions(ports.mcpGatewayTools)) },
                 { id: "forge", router: new AgentToolRouter(ports.buildTaskMonitorForgeToolDefinitions(ports.resolveForgeToolPolicy())) },
               ]
+            : scope ? resolveParentMcpLookup(scope, ports.fileOutlineTool)
             : resolveAgentToolCatalogs({
               appManagementAllowed: true, // Per-actor discovery is checked below for each MCP request.
               appManagementHandler: ports.appManagementHandler,

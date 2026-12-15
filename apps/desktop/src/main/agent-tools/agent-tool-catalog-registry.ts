@@ -75,6 +75,34 @@ export type ResolvedAgentToolCatalog = {
   router: AgentToolRouter;
 };
 
+type McpLookupCatalog = Pick<ResolvedAgentToolCatalog, "id" | "router">;
+let parentDeclarations: McpLookupCatalog[] | undefined;
+
+// Ordinary parent threads only. The wiring selects managed review and
+// monitor catalogs first. Keep outline dispatch in its owning RBAC catalog.
+export function resolveParentMcpLookup(
+  scope: "orientation" | "file_outline",
+  fileOutlineTool: import("./agent-tool-definition").AgentToolDefinition | undefined,
+): McpLookupCatalog[] {
+  const catalogs: McpLookupCatalog[] = [];
+  if (fileOutlineTool) {
+    catalogs.push({ id: "thread_inspection", router: new AgentToolRouter([fileOutlineTool]) });
+  }
+  if (scope === "orientation") {
+    // Share only handler-free declarations. Per-thread visibility is still
+    // checked by the server on each read, and outline availability is live.
+    parentDeclarations ??= [
+      { id: "app_management", router: new AgentToolRouter([buildPwrAgentToolGuideDefinition()]) },
+      { id: "thread_orchestration", router: new AgentToolRouter([
+        ...buildPwrAgentThreadOrchestrationToolDefinitions(undefined),
+        ...buildPwrAgentTaskMonitorToolDefinitions(undefined, "parent"),
+      ]) },
+    ];
+    catalogs.push(...parentDeclarations);
+  }
+  return catalogs;
+}
+
 export function resolveAgentToolCatalogs(params: {
   appManagementHandler?: PwrAgentAppManagementHandler;
   currentTurnInputSource?: CurrentTurnInputSourceHandler;

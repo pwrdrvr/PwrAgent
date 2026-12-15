@@ -83,8 +83,26 @@ export class AgentToolRouter {
     }));
   }
 
-  buildMcpTools(): AgentMcpTool[] {
-    return this.definitions
+  // Index names once per router, retaining duplicates for ambiguity checks.
+  // Visibility and dispatch policy are still evaluated on each lookup.
+  private byName?: Map<string, AgentToolDefinition[]>;
+
+  private named(name: string): AgentToolDefinition[] {
+    if (!this.byName) {
+      this.byName = new Map();
+      for (const definition of this.definitions) {
+        const key = definition.name;
+        const bucket = this.byName.get(key);
+        if (bucket) bucket.push(definition);
+        else this.byName.set(key, [definition]);
+      }
+    }
+    return this.byName.get(name) ?? [];
+  }
+
+  buildMcpTools(only?: ReadonlySet<string>): AgentMcpTool[] {
+    const definitions = only ? [...only].flatMap(name => this.named(name)) : this.definitions;
+    return definitions
       .filter(
         (definition) =>
           definition.advertise !== false && definition.advertiseMcp !== false,
@@ -193,16 +211,15 @@ export class AgentToolRouter {
     namespace: string | undefined,
     tool: string,
   ): AgentToolDefinition | undefined {
-    const definitions = this.definitions.filter(
+    const definitions = this.named(tool).filter(
       (definition) => definition.advertiseMcp !== false,
     );
     if (namespace) {
       return definitions.find(
-        (definition) => definition.namespace === namespace && definition.name === tool,
+        (definition) => definition.namespace === namespace,
       );
     }
-    const matching = definitions.filter((definition) => definition.name === tool);
-    return matching.length === 1 ? matching[0] : undefined;
+    return definitions.length === 1 ? definitions[0] : undefined;
   }
 }
 

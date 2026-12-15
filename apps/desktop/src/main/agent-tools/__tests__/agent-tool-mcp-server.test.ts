@@ -24,7 +24,8 @@ import {
   type AgentToolMcpRegistration,
 } from "../agent-tool-mcp-server";
 import { agentToolSuccess, type AgentToolDefinition } from "../agent-tool-definition";
-import { resolveAgentToolCatalogs, type ResolvedAgentToolCatalog } from "../agent-tool-catalog-registry";
+import { ORIENTED_PWRAGENT_TOOLS } from "../pwragent-capability-orientation";
+import { resolveAgentToolCatalogs, resolveParentMcpLookup, type ResolvedAgentToolCatalog } from "../agent-tool-catalog-registry";
 import { buildPwrAgentMessagingPdfToolRouter } from "../pwragent-messaging-agent-tools";
 import { buildPwrAgentToolGuideDefinition, PWRAGENT_TOOL_GUIDE } from "../pwragent-tool-guide";
 import { PWRAGENT_SKILLS_EXTENSION } from "../pwragent-workflow-skills";
@@ -38,6 +39,68 @@ describe("AgentToolMcpServer", () => {
 
   afterEach(async () => {
     await Promise.all(openServers.splice(0).map(async (server) => server.close()));
+  });
+
+  it.each([true, false])("matches the full parent catalog for narrow lookups (outline=%s)", enabled => {
+    const fileOutlineTool: AgentToolDefinition | undefined = enabled ? {
+      namespace: "pwragent", name: "file_outline", description: "outline",
+      inputSchema: { type: "object" }, dispatch: async () => agentToolSuccess({}),
+    } : undefined;
+    const full = resolveAgentToolCatalogs({ fileOutlineTool }, { taskMonitorRole: "parent" });
+    for (const scope of ["orientation", "file_outline"] as const) {
+      const names = scope === "orientation" ? ORIENTED_PWRAGENT_TOOLS : new Set(["file_outline"]);
+      const expected = full.flatMap(({ id, router }) => router.buildMcpTools()
+        .filter(tool => names.has(tool.name)).map(tool => ({ id, tool })));
+      const actual = resolveParentMcpLookup(scope, fileOutlineTool)
+        .flatMap(({ id, router }) => router.buildMcpTools(names).map(tool => ({ id, tool })));
+      expect(actual).toHaveLength(expected.length);
+      expect(actual).toEqual(expect.arrayContaining(expected));
+    }
+  });
+
+  it.each(["claude", "acp:antigravity"] as const)("bounds outline work for %s across permission changes", async (backend) => {
+    let unrelatedReads = 0;
+    let unrelatedChecks = 0;
+    let allowed = true;
+    const fixture = (name: string): AgentToolDefinition => ({
+      namespace: "pwragent",
+      get name() {
+        if (name !== "file_outline") unrelatedReads++;
+        return name;
+      },
+      description: "test", inputSchema: { type: "object" },
+      dispatch: async () => agentToolSuccess({}),
+    });
+    const router = new AgentToolRouter([fixture("other"), fixture("file_outline")]);
+    const server = new AgentToolMcpServer({
+      resolveCatalogs: () => [{ id: "thread_inspection", router }],
+      resolveCallContext: () => ({ backend, threadId: "thread", turnId: "turn" }),
+      isToolAdvertised: name => {
+        if (name === "other") unrelatedChecks++;
+        return name !== "file_outline" || allowed;
+      },
+      authorizeToolCall: () => allowed ? undefined : "denied",
+    });
+    openServers.push(server);
+    const registration = await server.registerClient({ backend, threadId: "thread" });
+    const client = await connectClient(registration);
+    try {
+      unrelatedChecks = 0;
+      await client.listTools();
+      expect(unrelatedChecks).toBe(1);
+      await registration.readCapabilityOrientation?.();
+      unrelatedReads = 0;
+      for (const grant of [true, false, true]) {
+        allowed = grant;
+        expect((await registration.readCapabilityOrientation?.())?.includes("file_outline") ?? false).toBe(grant);
+        const response = await client.callTool({ name: "file_outline", arguments: {} });
+        expect(response.isError === true).toBe(!grant);
+      }
+      expect(unrelatedReads).toBe(0);
+      expect(unrelatedChecks).toBe(1);
+    } finally {
+      await client.close();
+    }
   });
 
   it("credits a catalog listing only to the registration that received it", async () => {
@@ -61,8 +124,7 @@ describe("AgentToolMcpServer", () => {
     const context = { backend: "acp:grok", threadId: "thread", observeJobMonitorCatalog: true } as const;
     const original = await server.registerClient(context);
     const oldClient = await connectClient(original);
-    // Each request resolves the catalog for server metadata, then for the list itself.
-    visitsUntilBlocked = 2;
+    visitsUntilBlocked = 1;
     const oldListing = oldClient.listTools();
     let replacementClient: Client | undefined;
     try {
