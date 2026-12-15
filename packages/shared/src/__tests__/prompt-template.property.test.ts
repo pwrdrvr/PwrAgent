@@ -49,3 +49,29 @@ it("reads block YAML, reports unresolved context and keeps defaults literal", ()
 it.each(["{{foo()", "{{x..y}}", "{{x | run}}", "{{a b}}", "{{constructor}}", "{{x | default: 42}}"])(
   "fails closed for %s", (body) => expect(() => renderPromptTemplate({ body })).toThrow(),
 );
+
+it("bounds enum reads independently of repeated substitutions and inline defaults", () => {
+  let reads = 0;
+  const choices = new Proxy(["a", "b", "{{other}}"], {
+    get(target, key, receiver) {
+      if (typeof key === "string" && /^\d+$/.test(key)) reads++;
+      return Reflect.get(target, key, receiver);
+    },
+  });
+  const variables = [{ name: "x", enum: choices }];
+  const body = '{{x | default: "{{other}}"}}'.repeat(12);
+  expect(renderPromptTemplate({ body, variables })).toBe("{{other}}".repeat(12));
+  // Allow one pass each for declaration validation, default checking and indexing.
+  expect(reads).toBeLessThanOrEqual(3 * choices.length);
+});
+
+it("rejects non-finite numeric substitutions consistently with agent preview", () => {
+  for (const x of [Infinity, -Infinity, NaN]) {
+    expect(() => renderPromptTemplate({ body: "{{x}}" }, { x })).toThrow("Invalid value for x");
+  }
+});
+
+it("reports the source offset for a malformed JSON escape in an inline default", () => {
+  expect(() => renderPromptTemplate({ body: 'Edit {{x | default: "\\q"}}' }))
+    .toThrow("Malformed prompt token at offset 5");
+});

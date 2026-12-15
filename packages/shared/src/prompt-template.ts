@@ -42,7 +42,10 @@ export function parsePromptVariables(value: unknown): PromptVariable[] {
 }
 
 export function previewPromptTemplate({ body, variables = [] }: PromptTemplate, vars: PromptValues = {}) {
-  const declarations = new Map(parsePromptVariables(variables).map((entry) => [entry.name, entry]));
+  const declarations = new Map(parsePromptVariables(variables).map((entry) => [
+    entry.name,
+    { ...entry, enum: entry.enum && new Set(entry.enum) },
+  ] as const));
   const missing = new Set<string>();
   const resolved = new Set<string>();
   const invalid = new Set<string>();
@@ -62,7 +65,8 @@ export function previewPromptTemplate({ body, variables = [] }: PromptTemplate, 
       return "";
     }
     if (!["string", "number", "boolean"].includes(typeof value)
-      || (spec?.enum && !spec.enum.includes(String(value)))) {
+      || (typeof value === "number" && !Number.isFinite(value))
+      || (spec?.enum && !spec.enum.has(String(value)))) {
       invalid.add(name);
       return "";
     }
@@ -84,9 +88,16 @@ export function previewPromptTemplate({ body, variables = [] }: PromptTemplate, 
     token.lastIndex = start;
     const match = token.exec(body);
     if (!match) throw new Error("Malformed prompt token at offset " + start);
-    const fallback = match[2] === undefined ? undefined : JSON.parse(match[2]) as string;
+    let fallback: string | undefined;
+    if (match[2] !== undefined) {
+      try {
+        fallback = JSON.parse(match[2]) as string;
+      } catch {
+        throw new Error("Malformed prompt token at offset " + start);
+      }
+    }
     const spec = declarations.get(match[1]);
-    if (fallback !== undefined && spec?.enum && !spec.enum.includes(fallback)) {
+    if (fallback !== undefined && spec?.enum && !spec.enum.has(fallback)) {
       throw new Error("Invalid enum default for " + match[1] + ": " + fallback);
     }
     append(body.slice(cursor, start));
@@ -100,7 +111,11 @@ export function previewPromptTemplate({ body, variables = [] }: PromptTemplate, 
   const required = [...missing].filter((name) => declarations.get(name)?.required !== false);
   const errors: string[] = [];
   if (required.length) errors.push("Missing required variables: " + required.join(", "));
-  for (const name of invalid) errors.push("Invalid value for " + name + ": " + JSON.stringify(vars[name]));
+  for (const name of invalid) {
+    const value = vars[name];
+    const display = typeof value === "number" ? String(value) : JSON.stringify(value);
+    errors.push("Invalid value for " + name + ": " + display);
+  }
   return { text: parts.join(""), missing: [...missing], resolved: [...resolved], errors };
 }
 
