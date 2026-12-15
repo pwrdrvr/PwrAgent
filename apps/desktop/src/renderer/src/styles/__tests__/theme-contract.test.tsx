@@ -3418,14 +3418,25 @@ describe("Tangerine Terminal theme contract", () => {
   });
 
   it("scrolls the Settings nav's section list without letting the reserved gutter move the rows", () => {
-    // Regression guard. `.settings-nav` clips (that is what keeps the
-    // bleed below from escaping the column), so the section list needs a
-    // scroll container of its own or its tail is simply unreachable at
-    // the 640px minimum window height. The nav must KEEP clipping — the
-    // fix is the inner lane, not `overflow: auto` on the nav, which would
-    // scroll the brand out from under the stoplights.
+    // Regression guard. `.settings-nav` clips without becoming a scroll
+    // container (`overflow: clip` + explicit `min-width: 0; min-height: 0;`
+    // keeps the bleed below inside the column while preventing `scrollIntoView`
+    // from shifting the nav sideways under wide fallback/custom fonts), so the
+    // section list needs a scroll container of its own or its tail is simply
+    // unreachable at the 640px minimum window height. The nav must KEEP
+    // clipping — the fix is the inner lane, not `overflow: auto` on the nav,
+    // which would scroll the brand out from under the stoplights.
     const nav = extractRuleBody(css, ".settings-nav");
-    expect(nav).toContain("overflow: hidden;");
+    expect(nav).toContain("overflow: clip;");
+    expect(nav).not.toContain("overflow: hidden;");
+    expect(nav).toContain("min-width: 0;");
+    expect(nav).toContain("min-height: 0;");
+
+    for (const selector of [".settings-screen", ".settings-main"]) {
+      const frame = extractRuleBody(css, selector);
+      expect(frame).toContain("overflow: clip;");
+      expect(frame).not.toContain("overflow: hidden;");
+    }
 
     const lane = extractRuleBody(css, ".settings-nav__sections");
     expect(lane).toContain("overflow-y: auto;");

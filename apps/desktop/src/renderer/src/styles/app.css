@@ -17027,13 +17027,15 @@ button.stack-display__thread,
      sidebar | main layout. Left column (`.settings-nav`) extends
      the full overlay height with the brand at its top; right
      column (`.settings-main`) holds its own per-pane header
-     (breadcrumb + MessagingStatusBar) above the content. */
+     (breadcrumb + MessagingStatusBar) above the content.
+     `clip`, not `hidden`, so the frame never becomes a scroll container
+     that `scrollIntoView` or `focus()` can shift. */
   display: grid;
   grid-template-columns: 188px minmax(0, 1fr);
   flex: 1;
   min-width: 0;
   min-height: 0;
-  overflow: hidden;
+  overflow: clip;
 }
 
 .automations-screen {
@@ -17042,7 +17044,7 @@ button.stack-display__thread,
   flex: 1;
   min-width: 0;
   min-height: 0;
-  overflow: hidden;
+  overflow: clip;
 }
 
 /* On macOS the nav's masthead carries the brand lockup at x=96, behind the
@@ -17063,7 +17065,7 @@ button.stack-display__thread,
   min-width: 0;
   min-height: 0;
   flex-direction: column;
-  overflow: hidden;
+  overflow: clip;
 }
 
 .automations-content {
@@ -17558,7 +17560,7 @@ button.stack-display__thread,
   flex-direction: column;
   min-width: 0;
   min-height: 0;
-  overflow: hidden;
+  overflow: clip;
 }
 
 .settings-titlebar {
@@ -17730,6 +17732,8 @@ button.stack-display__thread,
   display: flex;
   flex-direction: column;
   gap: 2px;
+  min-width: 0;
+  min-height: 0;
   /* No top padding — the masthead handles its own top spacing.
      8px horizontal is `--sidebar-lane-inset`, the same lane the main
      screen's thread list runs in, so the two lists read at one
@@ -17738,7 +17742,13 @@ button.stack-display__thread,
   padding: 0 8px 10px;
   border-right: 1px solid var(--border-subtle);
   background: var(--bg-sidebar);
-  overflow: hidden;
+  /* `clip`, not `hidden`: clips `.settings-nav__sections`'s -8px inline bleed
+     without making the nav column a scroll container. With `hidden`, a wider
+     fallback or custom interface font on `.settings-nav__brand` gave the nav
+     horizontal scroll range that `scrollIntoView` shifted sideways. Explicit
+     `min-width: 0; min-height: 0;` above preserves grid/flex shrinking since
+     `clip` does not suppress automatic minimum sizing. */
+  overflow: clip;
 }
 
 /* Masthead — brand + stoplight gutter. Borrows the
