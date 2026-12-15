@@ -13060,6 +13060,7 @@ function useComposerController(props: ComposerProps) {
       if (launchpadDirectoryMissingPath) {
         showLaunchpadBranchStatusNotice({
           autoDismiss: false,
+          revealOnArrival: true,
           id: `launchpad-directory-missing:${launchpadBranchStatusDirectoryKey}:${launchpadDirectoryMissingPath}`,
           title: "Folder not found",
           message: `${launchpadBranchStatusDirectoryLabel} isn't at ${tildifyPath(launchpadDirectoryMissingPath)} anymore.`,

@@ -178,6 +178,13 @@ export function attachRemoteThreadsToLocalDirectories(
       if (homeIndex === -1) {
         homeIndex = mergedDirectories.push(placeholder) - 1;
         lookup?.append(homeIndex);
+      } else {
+        const previous = mergedDirectories[homeIndex]!;
+        const updated = mergePlaceholderRepositories(previous, placeholder);
+        if (updated !== previous) {
+          mergedDirectories[homeIndex] = updated;
+          lookup?.update(homeIndex);
+        }
       }
     } else if (mergedDirectories[homeIndex]!.localAvailability === "unconfigured") {
       // A later thread finds an earlier thread's placeholder by repository or

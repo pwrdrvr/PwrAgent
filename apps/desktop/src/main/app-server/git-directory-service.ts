@@ -139,6 +139,13 @@ function emptyUnlessGitCircuitOpen(error: unknown): string {
 
 const DIRECTORY_GIT_EXECUTABLE_CHANGED = new Error("Git executable changed before the directory status read");
 
+async function assertDirectoryExistsBeforeGitSpawn(cwd: string): Promise<void> {
+  if (await statIfPresent(cwd)) return;
+  const error = new Error(`Folder not found on disk: ${cwd}`) as NodeJS.ErrnoException;
+  error.code = "ENOENT";
+  throw error;
+}
+
 async function readBundledDirectoryHead(cwd: string, env: NodeJS.ProcessEnv, metadataRead: { signal: AbortSignal; selected: () => boolean }) {
   const preference = gitCommandPreference(env);
   if (preference ? !isPackagedBundledGit(preference) : getSelectedManagedGit()) return undefined;
@@ -151,8 +158,9 @@ async function readBundledDirectoryHead(cwd: string, env: NodeJS.ProcessEnv, met
       env,
       purpose: "directory-status",
       metadataRead,
-      beforeSpawn(executable) {
+      async beforeSpawn(executable) {
         if (executable !== bundled) throw DIRECTORY_GIT_EXECUTABLE_CHANGED;
+        await assertDirectoryExistsBeforeGitSpawn(cwd);
       },
     });
     const [repoRoot, commonGitDir, insideWorktree, branch, ...rest] = stdout.trimEnd().split(/\r?\n/);
@@ -1154,7 +1162,12 @@ export class GitDirectoryService {
     if (this.runGitCommand !== defaultRunGit) return this.runGitCommand;
     const metadataRead = { signal: this.directoryStatusLifetime.signal, selected: () => selected };
     return async (cwd, args, env) =>
-      (await runGitCommand(cwd, args, { env, purpose: "directory-status", metadataRead })).stdout.trim();
+      (await runGitCommand(cwd, args, {
+        env,
+        purpose: "directory-status",
+        metadataRead,
+        beforeSpawn: () => assertDirectoryExistsBeforeGitSpawn(cwd),
+      })).stdout.trim();
   }
 
   invalidateDirectoryStatus(directoryPath?: string): void {
@@ -1177,13 +1190,6 @@ export class GitDirectoryService {
     userRefresh: boolean,
     selected: boolean,
   ): Promise<NavigationDirectoryGitStatus | undefined> {
-    if (this.runGitCommand === defaultRunGit && !(await statIfPresent(cwd))) {
-      return {
-        syncState: "status-unavailable",
-        directoryMissing: true,
-        statusUnavailableReason: `Folder not found on disk: ${cwd}`,
-      };
-    }
     const runGit = this.statusGitRunner(selected);
     const gitEnv = this.gitEnv;
     const observation = this.runGitCommand === defaultRunGit

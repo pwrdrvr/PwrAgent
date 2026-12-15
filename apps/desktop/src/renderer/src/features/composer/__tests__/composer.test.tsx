@@ -24763,6 +24763,7 @@ describe("Composer", () => {
     const notice = notices.find((candidate) => candidate.title === "Folder not found");
     expect(notice).toMatchObject({
       autoDismiss: false,
+      revealOnArrival: true,
       message: "PwrSuiteLab isn't at /repo/lab anymore.",
       tone: "warning",
     });
