@@ -39,6 +39,30 @@ const baseSnapshot = pane ? createSettingsSnapshot() : undefined;
 if (baseSnapshot && params.get("gateway") === "off") {
   baseSnapshot.general.mcpGatewayEnabled = { value: false, source: "config" } as typeof baseSnapshot.general.mcpGatewayEnabled;
 }
+// `?proxy=manual`: Network & Proxy with URLs, a stored password and bypass
+// entries. `?proxy=system`: the shell's proxy variables, credentials hidden.
+const proxyScenario = params.get("proxy");
+if (baseSnapshot && (proxyScenario === "manual" || proxyScenario === "system")) {
+  const stored = { configured: true, source: "keychain", writable: true } as const;
+  const unset = { configured: false, source: "unset", writable: true } as const;
+  const manual = proxyScenario === "manual";
+  baseSnapshot.network = {
+    proxy: {
+      mode: manual ? { value: "manual", source: "config" } : { value: "system", source: "default" },
+      httpProxy: manual ? { value: "http://alice@proxy.corp.example:3128", source: "config" } : { value: "", source: "default" },
+      httpsProxy: manual ? { value: "http://alice@proxy.corp.example:3128", source: "config" } : { value: "", source: "default" },
+      allProxy: { value: "", source: "default" },
+      noProxy: manual
+        ? { value: [".corp.example", "10.0.0.0/8", "artifactory.build.corp.example"], source: "config" }
+        : { value: [], source: "default" },
+      passwords: { http: manual ? stored : unset, https: manual ? stored : unset, all: unset },
+      inherited: manual ? [] : [
+        { name: "HTTPS_PROXY", value: "http://***@proxy.corp.example:3128" },
+        { name: "no_proxy", value: "corp.example,.lan" },
+      ],
+    },
+  };
+}
 const snapshot = baseSnapshot && enterpriseHosts
   ? {
       ...baseSnapshot,
@@ -170,6 +194,34 @@ const desktopApi: DesktopApi = {
       }
     : {}),
 } as unknown as DesktopApi;
+
+/** Settings → Network & Proxy: every card on the pane, nothing overflowing or covered. */
+function checkNetworkProxyInvariants() {
+  const content = document.querySelector<HTMLElement>(".settings-content");
+  if (!content) throw new Error("Settings content not found");
+  const cards = [...content.querySelectorAll<HTMLElement>(".settings-panel")];
+  const violations: InvariantViolation[] = [];
+  let hitTestedControls = 0;
+  for (const card of cards) {
+    violations.push(...checkNoHorizontalOverflow(card, { surface: "network-proxy" }).violations);
+    const hits = checkInteractiveHitTests(card, { surface: "network-proxy", clipElement: card, probeCorners: true });
+    violations.push(...hits.violations);
+    hitTestedControls += hits.checked;
+  }
+  const actions = content.querySelector<HTMLElement>(".network-proxy__actions");
+  if (actions) {
+    violations.push(...checkNoHorizontalOverflow(actions, { surface: "network-proxy-actions" }).violations);
+    const hits = checkInteractiveHitTests(actions, { surface: "network-proxy-actions", clipElement: actions, probeCorners: true });
+    violations.push(...hits.violations);
+    hitTestedControls += hits.checked;
+  }
+  return {
+    cards: cards.length,
+    protectedChips: content.querySelectorAll(".network-proxy__chip--protected").length,
+    hitTestedControls,
+    violations,
+  };
+}
 
 /**
  * Settings → Plugins & MCPs → PwrAgent gateway: the status strip and the
@@ -380,10 +432,12 @@ declare global {
     noticeMessage?: string;
     checkProviderCatalog: typeof checkProviderCatalog;
     mcpGatewayInvariants?: { check: typeof checkMcpGatewayInvariants };
+    networkProxyInvariants?: { check: typeof checkNetworkProxyInvariants };
     settingsNavFixture?: { selectSection: (section: SettingsSection) => void };
   }
 }
 window.mcpGatewayInvariants = { check: checkMcpGatewayInvariants };
+window.networkProxyInvariants = { check: checkNetworkProxyInvariants };
 window.checkProviderCatalog = checkProviderCatalog;
 window.checkSettingsHeading = checkSettingsHeading;
 

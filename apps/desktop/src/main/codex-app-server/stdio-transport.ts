@@ -18,6 +18,7 @@ import {
 import { getMainLogger } from "../log";
 import { prependBundledToolsToPath } from "../bundled-tools";
 import { buildPwrAgentChildProcessEnv } from "../child-process-env";
+import { redactUrlCredentials } from "@pwragent/shared/network-proxy";
 import { terminateOwnedProcessTree } from "../process-tree";
 import {
   collectDescendants,
@@ -313,7 +314,9 @@ export class StdioJsonRpcTransport implements JsonRpcTransport {
     let stderrLinesThisWindow = 0;
     let stderrSuppressedThisWindow = 0;
     stderrReader.on("line", (line: string) => {
-      const trimmed = stripVTControlCharacters(line).trim();
+      // A proxy URL with credentials can reach stderr from any HTTP client
+      // Codex runs; nothing after this line sees the raw text.
+      const trimmed = redactUrlCredentials(stripVTControlCharacters(line).trim());
       // Only a diagnostic attributed to Codex's own auth/API modules is
       // credential evidence. Multiline JSON and MCP diagnostics have no such
       // provenance and may describe another OAuth account.

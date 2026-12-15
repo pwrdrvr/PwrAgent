@@ -33564,6 +33564,181 @@ button.stack-display__thread,
   color: var(--accent-bright);
 }
 
+/* Settings → Network & Proxy. URLs and bypass entries are hosts to read
+   character by character, so they set in mono. */
+.network-proxy__url {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.network-proxy__url-row,
+.network-proxy__add {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.network-proxy__url-row > .button {
+  white-space: nowrap;
+}
+
+.network-proxy__url-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.network-proxy__feedback {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.network-proxy__feedback:empty {
+  display: none;
+}
+
+.network-proxy__bypass {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.network-proxy__chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.network-proxy__chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  padding: 2px 3px 2px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-panel-elevated);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.network-proxy__chip--protected {
+  padding-right: 8px;
+  border-color: var(--info-border);
+  background: var(--info-soft);
+  color: var(--info-text);
+}
+
+.network-proxy__chip-lock {
+  flex: none;
+  width: 10px;
+  height: 10px;
+}
+
+/* 24px: the WCAG 2.2 target-size floor. */
+.network-proxy__chip-remove {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 20px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.network-proxy__chip-remove:hover:not(:disabled) {
+  background: var(--bg-panel-hover);
+  color: var(--text-primary);
+}
+
+.network-proxy__chip-remove:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.network-proxy__covers {
+  padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.network-proxy__covers ul {
+  margin: 4px 0 0;
+  padding-left: 16px;
+}
+
+.network-proxy__covers code,
+.network-proxy__inherited {
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.network-proxy__inherited {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+}
+
+.network-proxy__inherited-row {
+  display: grid;
+  grid-template-columns: 120px minmax(0, 1fr);
+  gap: 10px;
+}
+
+.network-proxy__inherited-row dt {
+  color: var(--text-muted);
+}
+
+.network-proxy__inherited-row dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.network-proxy__preview {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.network-proxy__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.network-proxy__actions > .settings-error {
+  margin: 0 auto 0 0;
+}
+
 .thread-view__launchpad-composer {
   display: flex;
   flex: 0 0 auto;

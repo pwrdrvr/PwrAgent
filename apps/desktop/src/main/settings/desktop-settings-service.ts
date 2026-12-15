@@ -414,6 +414,24 @@ import { discoverGlabCommands } from "./glab-discovery";
 import { discoverGhCommands } from "./gh-discovery";
 import { getMainLogger } from "../log";
 import { buildPwrAgentChildProcessEnv } from "../child-process-env";
+import {
+  DEFAULT_NETWORK_PROXY_MODE,
+  NETWORK_PROXY_KINDS,
+  applyNetworkProxyEnvironment,
+  describeProxyEnvironment,
+  networkProxyCacheKey,
+  networkProxyUrlFor,
+  type NetworkProxyPasswords,
+  type NetworkProxySettings,
+} from "@pwragent/shared/network-proxy";
+import {
+  NETWORK_PROXY_PASSWORD_SECRETS,
+  type DesktopNetworkSettingsSnapshot,
+} from "@pwragent/shared/contracts/settings";
+import {
+  assertNetworkProxyPatch,
+  resolveNetworkProxySettings,
+} from "./network-proxy-config";
 // Login-shell PATH hydration is now shared via @pwrdrvr/agent-transport (it was
 // extracted FROM this file). Behavior-identical: same `mergeLoginShellEnvIntoEnv`
 // shape + the `resolveShellEnv` test seam; the kit takes an injected logger
@@ -850,7 +868,8 @@ export class DesktopSettingsService {
   private rawHostSpawnEnv?: NodeJS.ProcessEnv;
   private rawHostSpawnEnvRevision = 0;
   private hostSpawnEnv?: NodeJS.ProcessEnv;
-  private hostSpawnEnvGitKey?: string;
+  /** Git runtime and proxy inputs the shared host env was last built from. */
+  private hostSpawnEnvKey?: string;
   private hostSpawnEnvHydratedAt?: number;
   private hostSpawnEnvHydrationSucceeded = false;
   private hostSpawnEnvHydrationPromise?: Promise<NodeJS.ProcessEnv>;
@@ -1557,6 +1576,7 @@ export class DesktopSettingsService {
           config.integratedTerminal?.windowsShell,
         ),
       },
+      network: await this.readNetworkSettingsSnapshot(config, secretStorage.available),
       factory: {
         requireExactHeadReview: this.resolveConfigBoolean(config.factory?.requireExactHeadReview, false),
       },
@@ -3046,6 +3066,9 @@ export class DesktopSettingsService {
   ): Promise<ConfigUpdateResult<keyof ConfigDomainMap>> {
     if (patch.general?.hotCpuProfilingCaptureRules !== undefined) {
       assertHotCpuCaptureRules(patch.general.hotCpuProfilingCaptureRules);
+    }
+    if (patch.network?.proxy) {
+      assertNetworkProxyPatch(patch.network.proxy);
     }
     const fileStatus = this.configStore.fileStatus();
     if (fileStatus.kind === "invalid") {
@@ -5305,34 +5328,91 @@ export class DesktopSettingsService {
 
   private syncHostSpawnEnvGitRuntime(): NodeJS.ProcessEnv {
     const gitPreference = this.resolveGitCommandPreference();
-    const gitKey = [
+    const proxy = this.resolveNetworkProxyEnvInputs();
+    const envKey = [
       this.rawHostSpawnEnvRevision,
       gitPreference ?? "",
       getSelectedManagedGit() ?? "",
       bundledGitDirectory(),
       resolvePwragentRoot(),
+      networkProxyCacheKey(proxy.settings, proxy.passwords),
     ].join("\0");
-    if (this.hostSpawnEnvGitKey === gitKey) {
+    if (this.hostSpawnEnvKey === envKey) {
       return this.hostSpawnEnv!;
     }
     const next = gitRuntimeEnvironment(this.rawHostSpawnEnv!, gitPreference);
     if (this.startupCodexHome) {
       next.CODEX_HOME = this.startupCodexHome;
     }
+    applyNetworkProxyEnvironment(next, proxy.settings, {
+      passwords: proxy.passwords,
+      platform: process.platform,
+    });
     const target = this.hostSpawnEnv!;
     for (const key of Object.keys(target)) delete target[key];
     Object.assign(target, next);
-    this.hostSpawnEnvGitKey = gitKey;
+    this.hostSpawnEnvKey = envKey;
     return target;
   }
 
   private withStartupCodexHome(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
     env = gitRuntimeEnvironment(env, this.resolveGitCommandPreference());
+    const proxy = this.resolveNetworkProxyEnvInputs();
+    applyNetworkProxyEnvironment(env, proxy.settings, {
+      passwords: proxy.passwords,
+      platform: process.platform,
+    });
     if (!this.startupCodexHome) return env;
     return {
       ...env,
       CODEX_HOME: this.startupCodexHome,
     };
+  }
+
+  private async readNetworkSettingsSnapshot(
+    config: DesktopSettingsConfig,
+    storageAvailable: boolean,
+  ): Promise<DesktopNetworkSettingsSnapshot> {
+    const proxy = config.network?.proxy;
+    const value = <T,>(saved: T | undefined, fallback: T): DesktopSettingsValue<T> =>
+      saved !== undefined ? { value: saved, source: "config" } : { value: fallback, source: "default" };
+    const passwordStates = await Promise.all(NETWORK_PROXY_KINDS.map(async (spec) => [
+      spec.kind,
+      await this.readSecretState(NETWORK_PROXY_PASSWORD_SECRETS[spec.kind], undefined, storageAvailable),
+    ] as const));
+    return {
+      proxy: {
+        mode: value(proxy?.mode, DEFAULT_NETWORK_PROXY_MODE),
+        httpProxy: value(proxy?.httpProxy, ""),
+        httpsProxy: value(proxy?.httpsProxy, ""),
+        allProxy: value(proxy?.allProxy, ""),
+        noProxy: value(proxy?.noProxy, []),
+        passwords: Object.fromEntries(passwordStates) as DesktopNetworkSettingsSnapshot["proxy"]["passwords"],
+        // What System mode passes on: the login-shell env before PwrAgent's
+        // proxy settings apply, never with credentials.
+        inherited: describeProxyEnvironment(this.rawHostSpawnEnv ?? this.env),
+      },
+    };
+  }
+
+  /**
+   * `[network.proxy]` and the passwords its URLs need. Passwords are read only
+   * for a manual URL that names a user, and only to build a child env.
+   */
+  private resolveNetworkProxyEnvInputs(): {
+    settings: NetworkProxySettings;
+    passwords: NetworkProxyPasswords;
+  } {
+    const settings = resolveNetworkProxySettings(this.configStore.read("network").proxy);
+    const passwords: NetworkProxyPasswords = {};
+    if (settings.mode === "manual") {
+      for (const spec of NETWORK_PROXY_KINDS) {
+        if (!networkProxyUrlFor(settings, spec.kind)?.includes("@")) continue;
+        const password = this.options.secretStore.getSecretSync?.(NETWORK_PROXY_PASSWORD_SECRETS[spec.kind]);
+        if (password) passwords[spec.kind] = password;
+      }
+    }
+    return { settings, passwords };
   }
 
   resolveGhCommandPreference(): string | undefined {
@@ -5656,6 +5736,7 @@ export class DesktopSettingsService {
         worktrees: this.configStore.read("worktrees"),
         ui: this.configStore.read("ui"),
         integratedTerminal: this.configStore.read("integratedTerminal"),
+        network: this.configStore.read("network"),
         imageUploads: this.configStore.read("imageUploads"),
         research: this.configStore.read("research"),
         factory: this.configStore.read("factory"),
@@ -7343,6 +7424,9 @@ function secretEnvironmentKey(
     case "codexModelProviderKeys":
     case "outpostModelProxyPlaceholders":
     case "mathosPlatformApiKey":
+    case "networkHttpProxyPassword":
+    case "networkHttpsProxyPassword":
+    case "networkAllProxyPassword":
       return undefined;
     case "openaiDecisionsApiKey":
       return OPENAI_DECISIONS_API_KEY_ENV;

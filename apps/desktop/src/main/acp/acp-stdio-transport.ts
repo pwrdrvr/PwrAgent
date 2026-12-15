@@ -5,6 +5,7 @@ import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { promisify } from "node:util";
+import { redactUrlCredentials } from "@pwragent/shared/network-proxy";
 import {
   normalizeAcpLaunchDescriptor,
   type AcpLaunchDescriptor,
@@ -780,7 +781,8 @@ class AcpLineStdioTransport implements JsonRpcTransport {
           code: child.exitCode,
           descriptor,
           signal: child.signalCode,
-          stderr: stderrPreview,
+          // The whole preview, so a URL split across chunks is still found.
+          stderr: redactUrlCredentials(stderrPreview),
         }),
         false,
       );

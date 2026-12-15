@@ -10,6 +10,7 @@ import {
   type ClaudeGatewaySignInQuestion,
   type ClaudeGatewaySignInStep,
 } from "@pwragent/shared/contracts/claude-gateway";
+import { redactUrlCredentials } from "@pwragent/shared/network-proxy";
 
 /**
  * Claude Code reads a developer-named gateway for sign-in only from its user
@@ -366,7 +367,7 @@ export class ClaudeGatewaySignInSession {
       if (isClaudeGatewaySignInFinished(this.step)) return;
       // Claude Code explains a refused start on stderr, such as a machine
       // whose managed settings forbid a gateway named in user settings.
-      const reason = this.stderrTail.trim().split(/\r?\n/).filter(Boolean).at(-1);
+      const reason = redactUrlCredentials(this.stderrTail).trim().split(/\r?\n/).filter(Boolean).at(-1);
       this.fail("Claude Code stopped before the gateway sign-in finished.", reason);
     });
   }

@@ -141,6 +141,7 @@ export type ConfigDomainMap = Readonly<{
   worktrees: ConfigSection<"worktrees">;
   ui: ConfigSection<"ui">;
   integratedTerminal: ConfigSection<"integratedTerminal">;
+  network: ConfigSection<"network">;
   imageUploads: ConfigSection<"imageUploads">;
   factory: ConfigSection<"factory">;
 }>;
@@ -161,6 +162,7 @@ export const CONFIG_DOMAIN_KEYS = [
   "worktrees",
   "ui",
   "integratedTerminal",
+  "network",
   "imageUploads",
   "factory",
 ] as const satisfies readonly (keyof ConfigDomainMap)[];
@@ -350,6 +352,7 @@ export function normalizeConfigDomains(params: {
     worktrees: config.worktrees ?? {},
     ui: config.ui ?? {},
     integratedTerminal: config.integratedTerminal ?? {},
+    network: config.network ?? {},
     imageUploads: config.imageUploads ?? {},
     factory: config.factory ?? {},
   });

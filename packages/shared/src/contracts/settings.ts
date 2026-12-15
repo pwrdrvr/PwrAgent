@@ -12,6 +12,7 @@ import type {
 import type { DesktopDecisionModelSettings } from "../decision-models";
 import type { DesktopAutoCompactionRule } from "../auto-compaction";
 import type { DesktopTurnRecoverySettings } from "../turn-recovery";
+import type { NetworkProxyKind, NetworkProxyMode } from "../network-proxy";
 import type {
   AntigravityApiBillingAttestation,
   AntigravityBillingDetectionStatus,
@@ -1023,6 +1024,8 @@ export type DesktopSettingsSecretName =
   | "outpostModelProxyPlaceholders"
   /** MathOS Platform API key. Only the owner's MathOS Platform client reads it, to sign in to the platform. */
   | "mathosPlatformApiKey"
+  /** Passwords for `[network.proxy]` URLs, joined in only when a child environment is built. */
+  | NetworkProxyPasswordSecretName
   /** Per-key encrypted vault slot (`apiKey:<id>`). Secret values live only in `state.db`. */
   | ApiKeySecretName;
 
@@ -1078,6 +1081,9 @@ export function isMessagingRuntimeSecret(
     case "codexModelProviderKeys":
     case "outpostModelProxyPlaceholders":
     case "mathosPlatformApiKey":
+    case "networkHttpProxyPassword":
+    case "networkHttpsProxyPassword":
+    case "networkAllProxyPassword":
       return false;
     default:
       return false;
@@ -1137,6 +1143,39 @@ export type DesktopUpdateSettingsSnapshot = {
    *  uses it to say "following the build you installed" only while that
    *  claim is still true. */
   selectionSource: DesktopUpdateSelectionSource;
+};
+
+export type NetworkProxyPasswordSecretName =
+  | "networkHttpProxyPassword"
+  | "networkHttpsProxyPassword"
+  | "networkAllProxyPassword";
+
+export const NETWORK_PROXY_PASSWORD_SECRETS: Readonly<Record<NetworkProxyKind, NetworkProxyPasswordSecretName>> = {
+  http: "networkHttpProxyPassword",
+  https: "networkHttpsProxyPassword",
+  all: "networkAllProxyPassword",
+};
+
+export function isNetworkProxyPasswordSecret(name: string): name is NetworkProxyPasswordSecretName {
+  return name === "networkHttpProxyPassword"
+    || name === "networkHttpsProxyPassword"
+    || name === "networkAllProxyPassword";
+}
+
+/** Settings → Network & Proxy. `[network.proxy]` as read, plus password presence. */
+export type DesktopNetworkSettingsSnapshot = {
+  proxy: {
+    mode: DesktopSettingsValue<NetworkProxyMode>;
+    /** Password-free URLs; blank is unset. */
+    httpProxy: DesktopSettingsValue<string>;
+    httpsProxy: DesktopSettingsValue<string>;
+    allProxy: DesktopSettingsValue<string>;
+    /** The operator's own entries; the protected loopback hosts are added at launch. */
+    noProxy: DesktopSettingsValue<string[]>;
+    passwords: Record<NetworkProxyKind, DesktopSettingsSecretState>;
+    /** Proxy variables PwrAgent's login-shell environment carries, credentials hidden. */
+    inherited: Array<{ name: string; value: string }>;
+  };
 };
 
 export type DesktopIntegratedTerminalSettingsSnapshot = {
@@ -1899,6 +1938,8 @@ export type DesktopSettingsSnapshot = {
   imageUploads: DesktopImageUploadSettingsSnapshot;
   updates: DesktopUpdateSettingsSnapshot;
   integratedTerminal: DesktopIntegratedTerminalSettingsSnapshot;
+  /** Settings → Network & Proxy. Absent from snapshots built before the section existed. */
+  network?: DesktopNetworkSettingsSnapshot;
   /** Settings → Factory. Absent from snapshots built before the section existed. */
   factory?: DesktopFactorySettingsSnapshot;
   /**
@@ -2375,6 +2416,20 @@ export type DesktopSettingsConfigPatch = {
   };
   integratedTerminal?: {
     windowsShell?: DesktopIntegratedTerminalWindowsShell;
+  };
+  /**
+   * `[network.proxy]`. A URL of `""` or a `noProxy` of `[]` removes the key.
+   * URLs must carry no password: passwords go through `replaceSecret` with
+   * the `network*ProxyPassword` names, and the writer refuses one in a URL.
+   */
+  network?: {
+    proxy?: {
+      mode?: NetworkProxyMode;
+      httpProxy?: string;
+      httpsProxy?: string;
+      allProxy?: string;
+      noProxy?: string[];
+    };
   };
   /** `[factory]`; see `DesktopFactorySettingsSnapshot`. */
   factory?: {
@@ -3030,6 +3085,7 @@ export type DesktopConfigDomainKey =
   | "worktrees"
   | "ui"
   | "integratedTerminal"
+  | "network"
   | "factory"
   | "imageUploads"
   | "apiKeys";

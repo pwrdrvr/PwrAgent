@@ -145,6 +145,12 @@ function secretSnapshotPath(
       return ["models", "audioTranscriptionApiKey"];
     case "mathosPlatformApiKey":
       return ["research", "platformApiKey"];
+    case "networkHttpProxyPassword":
+      return ["network", "proxy", "passwords", "http"];
+    case "networkHttpsProxyPassword":
+      return ["network", "proxy", "passwords", "https"];
+    case "networkAllProxyPassword":
+      return ["network", "proxy", "passwords", "all"];
     case "pwrsnapMcpCredential":
     case "pwrgitMcpCredential":
     case "mcpStdioConnectionSecrets":
