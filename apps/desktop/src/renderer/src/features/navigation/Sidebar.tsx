@@ -267,6 +267,7 @@ import {
 } from "./thread-action-hotkeys";
 import { RecentsList } from "./RecentsList";
 import { useHoverStableSnapshot } from "./useHoverStableSnapshot";
+import { useRevealPendingCreations } from "./useRevealPendingCreations";
 import { ListLeavingContext } from "./list-leaving-context";
 import {
   useSidebarLeavingState,
@@ -1765,18 +1766,7 @@ function SidebarContent(props: SidebarProps) {
     outstandingReads: outstandingListReads(props.pagedNavigation?.resources, props.pagesAwaitingRows),
     value: sidebarSnapshot,
   });
-  const creationRevision = JSON.stringify([...props.pendingLaunchpadCreations ?? [], ...props.pendingThreadStartRows ?? []]
-    .map((creation) => [creation.operationId, creation.threadKey]));
-  const revealedCreationRevisionRef = useRef(creationRevision);
-  const revealCreation = hoverStableSnapshot.reveal;
-  useLayoutEffect(() => {
-    if (revealedCreationRevisionRef.current === creationRevision) return;
-    revealedCreationRevisionRef.current = creationRevision;
-    // Submitting from the composer bypasses the sidebar's command wrappers.
-    // Reveal each creation/handoff before paint, then let the existing read
-    // fence freeze its landed position. Background arrivals still append.
-    revealCreation(() => undefined);
-  }, [creationRevision, revealCreation]);
+  useRevealPendingCreations(props.pendingLaunchpadCreations, props.pendingThreadStartRows, hoverStableSnapshot.reveal);
   // Held filter membership: a row that stopped matching stays until it departs.
   const heldDirectoryFilter = hoverStableSnapshot.value.filter;
   const { leavingStore, heldMatcher: heldDirectoryThreadFilter } = useSidebarLeavingState({
