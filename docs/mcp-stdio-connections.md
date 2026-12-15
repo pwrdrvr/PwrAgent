@@ -4,7 +4,7 @@ A PwrAgent-managed connection can be a remote URL that signs in with OAuth or
 a local command that PwrAgent starts and talks to over stdin and stdout. Both
 reach agents through the same managed gateway: the per-connection bridge
 server that Codex and ACP agents load, and the fixed `search_mcp_tools` /
-`call_mcp_tool` entry tools. Offer to threads, Select for new threads, the
+`call_mcp_tool` entry tools. Enabled, In new threads, the
 thread MCP access panel, and tool approval work the same for both.
 
 The operator adds one in **Settings → Plugins → Add an MCP server → Local
@@ -119,7 +119,7 @@ The process stops when any of these happens, with no timer involved:
 | The agent's bridge child exits | The bridge holds an `attach` socket to the gateway from startup. When the last one for a grant closes, the gateway closes that grant's session. |
 | The thread turns the connection off | `setThreadMcpConnections` calls `closeThreadSessions` for the released ids. |
 | The command is edited | Sessions close; the next call starts the new version. |
-| Offer to threads turned off, connection removed, or gateway switched off | Existing session closure paths. |
+| Enabled turned off, connection removed, or gateway switched off | Existing session closure paths. |
 | PwrAgent quits | `close()` destroys attach sockets, test processes, and sessions. |
 
 A Settings test or tool listing starts a short-lived process of its own and

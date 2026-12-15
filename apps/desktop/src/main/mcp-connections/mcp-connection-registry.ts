@@ -366,7 +366,7 @@ export class McpConnectionRegistry {
     return {
       ...builtInPwrSnapConnection(),
       enabled: table?.pwrsnap_enabled !== false,
-      selectForNewThreads: table?.pwrsnap_select_for_new_threads === true,
+      selectForNewThreads: table?.pwrsnap_select_for_new_threads !== false,
       toolApproval: readToolApproval(table?.pwrsnap_tool_approval),
     };
   }
@@ -383,7 +383,7 @@ export class McpConnectionRegistry {
       authMode: "none",
       kind: "pwrgit",
       enabled: table?.pwrgit_enabled !== false,
-      selectForNewThreads: table?.pwrgit_select_for_new_threads === true,
+      selectForNewThreads: table?.pwrgit_select_for_new_threads !== false,
       toolApproval: readToolApproval(table?.pwrgit_tool_approval),
       createdAt: 0,
       updatedAt: 0,
@@ -403,6 +403,8 @@ export class McpConnectionRegistry {
       authMode: "api_key",
       kind: "boat",
       enabled: table?.boat_enabled === true,
+      // Unlike PwrSnap and PwrGit, off in new threads until the operator
+      // turns it on: a selected Boat can start billed sandboxes.
       selectForNewThreads: table?.boat_select_for_new_threads === true,
       toolApproval: isMcpConnectionToolApproval(table?.boat_tool_approval)
         ? table.boat_tool_approval : "approve",
@@ -437,6 +439,7 @@ export class McpConnectionRegistry {
   createStdio(input: {
     displayName: string;
     launch: McpStdioLaunch;
+    selectForNewThreads?: boolean;
   }): McpConnectionRecord {
     const displayName = normalizeDisplayName(input.displayName);
     const current = this.readStoredConnections();
@@ -450,7 +453,9 @@ export class McpConnectionRegistry {
       kind: "stdio",
       stdio: cloneLaunch(input.launch),
       enabled: true,
-      selectForNewThreads: false,
+      // A server someone just added is meant to be used: it starts on in
+      // new threads unless the caller says otherwise.
+      selectForNewThreads: input.selectForNewThreads ?? true,
       toolApproval: "auto",
       createdAt: now,
       updatedAt: now,
@@ -469,6 +474,7 @@ export class McpConnectionRegistry {
   createGithub(input: {
     displayName: string;
     github: GithubMcpSettings;
+    selectForNewThreads?: boolean;
   }): McpConnectionRecord {
     const displayName = normalizeDisplayName(input.displayName);
     const current = this.readStoredConnections();
@@ -482,7 +488,9 @@ export class McpConnectionRegistry {
       kind: "github",
       github: cloneGithubSettings(input.github),
       enabled: true,
-      selectForNewThreads: false,
+      // A server someone just added is meant to be used: it starts on in
+      // new threads unless the caller says otherwise.
+      selectForNewThreads: input.selectForNewThreads ?? true,
       toolApproval: "auto",
       createdAt: now,
       updatedAt: now,
@@ -497,6 +505,7 @@ export class McpConnectionRegistry {
     authMode?: "oauth" | "none";
     headers?: McpHttpHeaderEntry[];
     oauthClient?: McpOAuthClientConfig;
+    selectForNewThreads?: boolean;
   }): McpConnectionRecord {
     const displayName = normalizeDisplayName(input.displayName);
     const serverUrl = normalizeMcpServerUrl(input.serverUrl);
@@ -526,7 +535,9 @@ export class McpConnectionRegistry {
       ...(headers ? { headers } : {}),
       ...(oauthClient ? { oauthClient } : {}),
       enabled: true,
-      selectForNewThreads: false,
+      // A server someone just added is meant to be used: it starts on in
+      // new threads unless the caller says otherwise.
+      selectForNewThreads: input.selectForNewThreads ?? true,
       toolApproval: "auto",
       createdAt: now,
       updatedAt: now,
@@ -933,7 +944,7 @@ function builtInPwrSnapConnection(): McpConnectionRecord {
     authMode: "none",
     kind: "pwrsnap",
     enabled: true,
-    selectForNewThreads: false,
+    selectForNewThreads: true,
     toolApproval: "auto",
     createdAt: 0,
     updatedAt: 0,

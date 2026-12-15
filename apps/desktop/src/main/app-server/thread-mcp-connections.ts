@@ -1618,6 +1618,9 @@ export class ThreadMcpConnections {
         const connection = await service.createConnection({
           displayName: request.args.displayName,
           serverUrl: probe.serverUrl,
+          // An agent registers it; a person decides whether every new
+          // thread gets it.
+          selectForNewThreads: false,
         });
         const setup = resolveMcpConnectionSetup({
           connection,

@@ -83,7 +83,7 @@ describe("McpConnectionRegistry", () => {
     const target = configPath();
     const registry = new McpConnectionRegistry({ configPath: target });
     const serverUrl = process.platform === "win32" ? "pipe:///pipe/example#/mcp?x=%23" : "unix:///tmp/private/server.sock#/mcp?x=%23";
-    const connection = registry.create({ displayName: "Local app", serverUrl });
+    const connection = registry.create({ displayName: "Local app", serverUrl, selectForNewThreads: false });
     expect(connection).toMatchObject({ authMode: "none", selectForNewThreads: false });
     registry.setSelectForNewThreads(connection.id, true);
     registry.setToolApproval(connection.id, "approve");
@@ -504,7 +504,7 @@ describe("McpConnectionRegistry", () => {
     expect(fs.readFileSync(target, "utf8")).not.toContain("acme");
   });
 
-  it("selects a connection for new threads only when asked to", () => {
+  it("starts a connection someone adds on in new threads", () => {
     const target = configPath();
     const registry = new McpConnectionRegistry({
       configPath: target,
@@ -514,13 +514,9 @@ describe("McpConnectionRegistry", () => {
       displayName: "Datadog",
       serverUrl: "https://mcp.datadoghq.com/mcp",
     });
-    // Opt-in. A connection that started handing itself to every new thread
-    // the moment it was added would be the thing this switch exists to avoid.
-    expect(created.selectForNewThreads).toBe(false);
-
-    expect(
-      registry.setSelectForNewThreads(created.id, true).selectForNewThreads,
-    ).toBe(true);
+    // A server someone just added is meant to be used. Created off, it sat
+    // unselected in every new thread with nothing on its row to say so.
+    expect(created.selectForNewThreads).toBe(true);
     expect(
       new McpConnectionRegistry({ configPath: target }).get(created.id),
     ).toMatchObject({ enabled: true, selectForNewThreads: true });
@@ -597,14 +593,16 @@ describe("McpConnectionRegistry", () => {
     registry.create({
       displayName: "Datadog",
       serverUrl: "https://mcp.datadoghq.com/mcp",
+      selectForNewThreads: false,
     });
-    // Nor onto a row as it is created: off is the absence of the key.
+    // Nor onto a row created off: off is the absence of the key.
     expect(fs.readFileSync(target, "utf8")).not.toContain(
       "select_for_new_threads",
     );
     const acme = registry.create({
       displayName: "Acme",
       serverUrl: "https://mcp.acme.example/mcp",
+      selectForNewThreads: false,
     });
 
     // A rewrite of the block for one connection's sake must not stamp the
@@ -616,21 +614,32 @@ describe("McpConnectionRegistry", () => {
     expect(registry.get("datadog")?.selectForNewThreads).toBe(false);
   });
 
-  it("selects a built-in for new threads through its own key", () => {
+  it("starts PwrSnap and PwrGit on in new threads, Boat off, each through its own key", () => {
     const target = configPath();
     const registry = new McpConnectionRegistry({ configPath: target });
 
-    expect(registry.get("pwrgit")?.selectForNewThreads).toBe(false);
+    // Never touched: the apps' own tools are meant to be used, while a
+    // selected Boat can start billed sandboxes.
+    expect(registry.get("pwrgit")?.selectForNewThreads).toBe(true);
+    expect(registry.get("pwrsnap")?.selectForNewThreads).toBe(true);
+    expect(registry.get("builtin:boat")?.selectForNewThreads).toBe(false);
+
     expect(
-      registry.setSelectForNewThreads("pwrgit", true).selectForNewThreads,
-    ).toBe(true);
+      registry.setSelectForNewThreads("pwrgit", false).selectForNewThreads,
+    ).toBe(false);
+    // Off is written out, so the default cannot turn it back on.
     expect(fs.readFileSync(target, "utf8")).toContain(
-      "pwrgit_select_for_new_threads = true",
+      "pwrgit_select_for_new_threads = false",
     );
     const reread = new McpConnectionRegistry({ configPath: target });
-    expect(reread.get("pwrgit")?.selectForNewThreads).toBe(true);
+    expect(reread.get("pwrgit")?.selectForNewThreads).toBe(false);
     // Each built-in has its own key; one does not carry the other along.
-    expect(reread.get("pwrsnap")?.selectForNewThreads).toBe(false);
+    expect(reread.get("pwrsnap")?.selectForNewThreads).toBe(true);
+
+    registry.setSelectForNewThreads("builtin:boat", true);
+    expect(
+      new McpConnectionRegistry({ configPath: target }).get("builtin:boat")?.selectForNewThreads,
+    ).toBe(true);
   });
 
   it("refuses to park a connection that no longer exists", () => {
@@ -863,5 +872,63 @@ describe("McpConnectionRegistry GitHub connections", () => {
     expect(afterClear?.headers).toBeUndefined();
     expect(afterClear?.oauthClient).toBeUndefined();
     expect(afterClear?.authMode).toBe("none");
+  });
+});
+
+describe("McpConnectionRegistry new-thread default", () => {
+  /*
+   * The rule: a connection someone adds is on in new threads unless its
+   * caller says otherwise, on every create path, and it reads back the same.
+   * Every path used to write it off, so a server added in Settings sat
+   * unselected in each new thread while its row's only switch read "on".
+   */
+  it("starts every created kind on in new threads unless told otherwise, and keeps it", () => {
+    const launch = { command: "/opt/fixture/bin/server", args: [], env: [] };
+    const github = {
+      account: "gh_cli" as const,
+      server: "hosted" as const,
+      toolsets: ["repos"] as Array<"repos">,
+      readOnly: false,
+      skills: false,
+    };
+    fc.assert(
+      fc.property(
+        fc.array(
+          fc.record({
+            kind: fc.constantFrom("remote", "ipc", "stdio", "github"),
+            choice: fc.constantFrom(undefined, true, false),
+          }),
+          { minLength: 1, maxLength: 6 },
+        ),
+        (steps) => {
+          const target = configPath();
+          const registry = new McpConnectionRegistry({ configPath: target });
+          const expected = new Map<string, boolean>();
+          steps.forEach((step, index) => {
+            const choice = step.choice === undefined ? {} : { selectForNewThreads: step.choice };
+            const displayName = `Server ${index}`;
+            const created = step.kind === "stdio"
+              ? registry.createStdio({ displayName, launch, ...choice })
+              : step.kind === "github"
+                ? registry.createGithub({ displayName, github, ...choice })
+                : registry.create({
+                  displayName,
+                  serverUrl: step.kind === "ipc"
+                    ? "unix:///tmp/fixture/server.sock#/mcp"
+                    : `https://mcp${index}.example.com/mcp`,
+                  ...choice,
+                });
+            expect(created.selectForNewThreads).toBe(step.choice ?? true);
+            expect(created.enabled).toBe(true);
+            expected.set(created.id, step.choice ?? true);
+          });
+          const reread = new McpConnectionRegistry({ configPath: target });
+          for (const [id, selected] of expected) {
+            expect(reread.get(id)?.selectForNewThreads).toBe(selected);
+          }
+        },
+      ),
+      { numRuns: 60 },
+    );
   });
 });

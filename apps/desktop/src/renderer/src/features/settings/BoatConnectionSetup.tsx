@@ -202,6 +202,8 @@ export function BoatSetupDetail(props: {
   disabled: boolean;
   onChanged: () => void;
   onNotice: (notice: Notice) => void;
+  /** Called as a key or sign-in starts: the row is about to move up. */
+  onSetUpStarted?: () => void;
 }) {
   const [value, setValue] = useState("");
   const [invalid, setInvalid] = useState<string>();
@@ -236,12 +238,15 @@ export function BoatSetupDetail(props: {
     connectingRef.current = true;
     setConnecting(true);
     setInvalid(undefined);
+    props.onSetUpStarted?.();
     try {
       await connect({ apiKey });
       setValue("");
       props.onNotice({
         kind: "success",
-        text: "Boat is connected. The key is stored encrypted on this computer.",
+        text: props.connection.enabled
+          ? "Boat is connected. The key is stored encrypted on this computer."
+          : "Boat is connected. The key is stored encrypted on this computer. Turn on Enabled to let threads use it.",
       });
       props.onChanged();
     } catch (error) {
@@ -276,6 +281,7 @@ export function BoatSetupDetail(props: {
     if (!startSignIn || signingIn) return;
     setSigningIn(true);
     setSignInError(undefined);
+    props.onSetUpStarted?.();
     void startSignIn(method).then(
       () => props.onChanged(),
       (error: unknown) => setSignInError(errorText(error)),

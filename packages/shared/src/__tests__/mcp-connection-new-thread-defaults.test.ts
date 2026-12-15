@@ -76,12 +76,12 @@ describe("resolveMcpConnectionSetup", () => {
       gatewayEnabled: true,
     });
     expect(summary.state).toBe("ready");
-    expect(summary.detail).toMatch(/selected on every new one/);
+    expect(summary.detail).toMatch(/^On in every new thread/);
     expect(
       resolveMcpConnectionSetup({
         connection: connection({ id: "datadog", selectForNewThreads: false }),
         gatewayEnabled: true,
       }).detail,
-    ).not.toMatch(/new/);
+    ).toMatch(/^Off in new threads/);
   });
 });

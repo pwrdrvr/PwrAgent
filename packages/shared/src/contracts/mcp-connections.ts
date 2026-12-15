@@ -949,6 +949,13 @@ export type CreateMcpConnectionRequest = {
   ipcBearerToken?: string;
   stdio?: McpStdioLaunchInput;
   github?: GithubMcpSettingsInput;
+  /**
+   * Whether new threads start with the connection on. Absent means yes: a
+   * server someone adds in Settings is meant to be used. An agent's
+   * `manage_mcp_connections` create passes `false`, so a server an agent
+   * registered never joins every new thread on its own.
+   */
+  selectForNewThreads?: boolean;
 };
 
 export type CreateMcpConnectionResponse = {
@@ -1471,8 +1478,15 @@ export function resolveMcpConnectionSetup(
       );
     }
     return connection.enabled
-      ? build("ready", "Connected", `Turn Boat on in a thread's MCP access. ${billing}`, "ok")
-      : build("parked", "Parked", `Turn on Offer to threads, then turn Boat on in a thread's MCP access. ${billing}`, "warn");
+      ? build(
+        "ready",
+        "Connected",
+        connection.selectForNewThreads
+          ? `On in every new thread. Turn it off for one thread under MCP access. ${billing}`
+          : `Off in new threads. Turn Boat on in a thread's MCP access. ${billing}`,
+        "ok",
+      )
+      : build("parked", "Disabled", `Enable Boat, then turn it on in a thread's MCP access. ${billing}`, "warn");
   }
 
   if (
@@ -1504,8 +1518,8 @@ export function resolveMcpConnectionSetup(
     if (!connection.enabled) {
       return build(
         "parked",
-        "Parked",
-        "Kept, but no thread can start it until you offer it to threads again.",
+        "Disabled",
+        "Kept, but no thread can start it until you enable it again.",
         "warn",
       );
     }
@@ -1513,8 +1527,8 @@ export function resolveMcpConnectionSetup(
       "ready",
       "Ready",
       connection.selectForNewThreads
-        ? "Starts on this computer for each thread that turns it on, and every new thread starts with it on."
-        : "Starts on this computer for each thread that turns it on.",
+        ? "On in every new thread, and starts on this computer for each thread that uses it."
+        : "Off in new threads. Starts on this computer for each thread that turns it on.",
       "ok",
     );
   }
@@ -1551,8 +1565,8 @@ export function resolveMcpConnectionSetup(
     if (!connection.enabled) {
       return build(
         "parked",
-        "Parked",
-        "Kept, but no thread can reach it until you offer it to threads again.",
+        "Disabled",
+        "Kept, but no thread can reach it until you enable it again.",
         "warn",
       );
     }
@@ -1584,13 +1598,13 @@ export function resolveMcpConnectionSetup(
   if (connection.autoReauthorize && (!configured || connection.state === "disconnected" || connection.state === "reauthorization_required")) {
     return connection.enabled
       ? build("login_required", "Sign in on use", "PwrAgent opens browser sign-in when a selected thread needs this server.", "idle")
-      : build("parked", "Parked", "Turn on Offer to threads to use automatic browser sign-in.", "idle");
+      : build("parked", "Disabled", "Enable it to use automatic browser sign-in.", "idle");
   }
   if (!configured || connection.state === "disconnected") {
     return build(
       "not_authorized",
       "Not set up",
-      `PwrAgent holds no credentials for ${name} yet. Authorize it to offer it to threads.`,
+      `PwrAgent holds no credentials for ${name} yet. Authorize it so threads can use it.`,
       "idle",
     );
   }
@@ -1623,8 +1637,8 @@ export function resolveMcpConnectionSetup(
   if (!connection.enabled) {
     return build(
       "parked",
-      "Parked",
-      "Credentials kept. No thread can reach it until you offer it to threads again.",
+      "Disabled",
+      "Credentials kept. No thread can reach it until you enable it again.",
       "warn",
     );
   }
@@ -1632,8 +1646,8 @@ export function resolveMcpConnectionSetup(
     "ready",
     "Ready",
     connection.selectForNewThreads
-      ? "Offered to threads and selected on every new one. Turn it off per thread under MCP access."
-      : "Offered to threads. Choose it per thread under MCP access.",
+      ? "On in every new thread. Turn it off for one thread under MCP access."
+      : "Off in new threads. Turn it on for a thread under MCP access.",
     "ok",
   );
 }

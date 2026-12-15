@@ -795,6 +795,54 @@ describe("DesktopBackendRegistry", () => {
     },
   );
 
+  // A server someone adds in Settings starts on in new threads. One an agent
+  // registers must not: it would then join every new thread on its own once
+  // a person authorized it for a different reason.
+  it("registers an agent's MCP server off in new threads", async () => {
+    const created: McpConnectionStatus = {
+      id: "acme", displayName: "Acme", serverUrl: "https://mcp.acme.example/mcp",
+      kind: "remote", authMode: "oauth", enabled: true, configured: false,
+      state: "disconnected", createdAt: 0, updatedAt: 0,
+    };
+    const createConnection = vi.fn(async () => created);
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["thread/read"] },
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      overlayStore: createOverlayStoreMock(),
+      mcpConnectionService: {
+        registerBridge: vi.fn(),
+        listConnections: vi.fn(async () => []),
+        createConnection,
+        probeConnection: vi.fn(async () => ({ ok: true as const, serverUrl: created.serverUrl, authMode: "oauth" as const })),
+      },
+    });
+    onTestFinished(async () => await registry.close());
+    await registry.publishLocalEvent({
+      backend: "codex",
+      notification: {
+        method: "turn/started",
+        params: { threadId: "create-thread", turnId: "turn-1", turn: { id: "turn-1" } },
+      },
+    });
+    const response = await codexClient.emitRequest({
+      method: "item/tool/call",
+      params: {
+        threadId: "create-thread", turnId: "turn-1",
+        callId: "create-call", requestId: "create-call",
+        namespace: "pwragent", tool: "manage_mcp_connections",
+        arguments: { action: "create", displayName: "Acme", serverUrl: created.serverUrl },
+      },
+    } as AppServerPendingRequestNotification);
+    expect(response).toMatchObject({ success: true });
+    expect(createConnection).toHaveBeenCalledExactlyOnceWith({
+      displayName: "Acme",
+      serverUrl: created.serverUrl,
+      selectForNewThreads: false,
+    });
+  });
+
   it("lists and reloads MCP config through the thread's Codex client", async () => {
     const codexClient = new MockBackendClient({
       initializeResult: {

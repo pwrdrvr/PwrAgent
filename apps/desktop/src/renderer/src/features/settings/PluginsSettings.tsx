@@ -35,7 +35,6 @@ import { describeMcpAuthStatus, describeMcpConnectionAuth } from "@pwragent/shar
 import {
   formatMcpCommandLine,
   describeGithubMcpConnection,
-  mcpConnectionIdsForNewThread,
   resolveMcpConnectionSetup,
   summarizeMcpConnectionReadiness,
 } from "@pwragent/shared/contracts/mcp-connections";
@@ -1501,6 +1500,28 @@ export function PluginsSettings(props: {
     scrollUnderPinnedHeader(row);
   }, [loading]);
 
+  /*
+   * Suggested rows the operator started setting up in this pane. Set up, a
+   * row leaves Suggested for its place in Installed, which is usually far
+   * above; the form the operator was looking at vanished and the pane stayed
+   * put, so nothing on screen said where it went. When a followed row lands,
+   * the pane reveals it there. A row that sets itself up in the background
+   * (PwrSnap launching) is not followed, so it never pulls the pane away.
+   */
+  const followedSetUpsRef = useRef(new Set<string>());
+  const followSetUp = useCallback((connectionId: string) => {
+    followedSetUpsRef.current.add(connectionId);
+  }, []);
+  useEffect(() => {
+    const followed = followedSetUpsRef.current;
+    if (followed.size === 0) return;
+    const landed = connections.find((connection) =>
+      followed.has(connection.id) && !isSuggestedMcpConnection(connection));
+    if (!landed) return;
+    followed.delete(landed.id);
+    setRevealConnectionId(landed.id);
+  }, [connections]);
+
   // A route that names a row is honored once the list has loaded, and once
   // per route: a later reload must not pull focus back to it.
   const routeRevealRef = useRef<string | undefined>(undefined);
@@ -1578,7 +1599,7 @@ export function PluginsSettings(props: {
       revealConnection(response.connection.id);
       setConnectionNotice({
         kind: "success",
-        text: `${name} was added. Offer it to threads, or turn it on in a thread's MCP panel.`,
+        text: `${name} was added. New threads start with it on.`,
       });
     } catch (error) {
       setConnectionNotice({
@@ -1760,10 +1781,10 @@ export function PluginsSettings(props: {
       setConnectionNotice({
         kind: "success",
         text: enabled
-          ? `${connection.displayName} is available to threads again.`
+          ? `${connection.displayName} is enabled.`
           // Turning a connection off closes its live bridges, so say that
           // rather than letting a running thread look unaffected.
-          : `${connection.displayName} was turned off. Threads already using it lose it on their next turn.`,
+          : `${connection.displayName} is disabled. Threads already using it lose it on their next turn.`,
       });
     } catch (error) {
       setConnectionNotice({
@@ -1799,8 +1820,8 @@ export function PluginsSettings(props: {
         // exists already does not suddenly gain a server, and one that is
         // about to be started does not lose one the operator picked.
         text: selectForNewThreads
-          ? `New threads start with ${connection.displayName} selected. Existing threads are unchanged.`
-          : `New threads start without ${connection.displayName}. Existing threads are unchanged.`,
+          ? `New threads start with ${connection.displayName} on. Existing threads keep their own choice.`
+          : `New threads start with ${connection.displayName} off. Existing threads keep their own choice.`,
       });
     } catch (error) {
       setConnectionNotice({
@@ -1955,9 +1976,13 @@ export function PluginsSettings(props: {
         ? `Waiting for ${pendingAction.name}.`
         : undefined;
 
-  const renderConnectionRow = (connection: McpConnectionStatus) => (
+  const renderConnectionRow = (
+    connection: McpConnectionStatus,
+    options: { onSetUpStarted?: () => void } = {},
+  ) => (
     <ManagedMcpConnectionRow
       key={connection.id}
+      {...(options.onSetUpStarted ? { onSetUpStarted: options.onSetUpStarted } : {})}
       highlighted={highlightConnectionId === connection.id}
       authorizationError={authorizationErrors[connection.id]}
       authorizing={authorizing.has(connection.id)}
@@ -2511,6 +2536,7 @@ export function PluginsSettings(props: {
                       disabled={Boolean(connectionPending)}
                       onChanged={loadConnections}
                       onNotice={setConnectionNotice}
+                      onSetUpStarted={() => followSetUp(connection.id)}
                     />
                   ))}
                 {suggestGithub ? (
@@ -2529,7 +2555,9 @@ export function PluginsSettings(props: {
                 ) : null}
                 {suggestedConnections
                   .filter((connection) => connection.kind !== "pwrsnap" && connection.kind !== "pwrgit")
-                  .map((connection) => renderConnectionRow(connection))}
+                  .map((connection) => renderConnectionRow(connection, {
+                    onSetUpStarted: () => followSetUp(connection.id),
+                  }))}
               </div>
             </>
           ) : null}
@@ -3467,6 +3495,11 @@ function ManagedMcpConnectionRow(props: {
   gatewayEnabled: boolean;
   /** Completed sign-ins for this connection in this pane. */
   signIns: number;
+  /**
+   * A Suggested row only: the operator started setting it up here, so the
+   * pane follows the row when it moves up into Installed.
+   */
+  onSetUpStarted?: () => void;
   onAuthorize: () => void;
   onCancelAuthorization: () => void;
   onAvailabilityChange?: (enabled: boolean) => void;
@@ -3577,13 +3610,6 @@ function ManagedMcpConnectionRow(props: {
     ? lastFailure.output
     : undefined;
   const couldNotStart = localProcess && listable && inventory?.status === "failed";
-  const selectedForNewThreads =
-    connection.enabled && connection.selectForNewThreads === true;
-  // Whether seeding would take it today, asked of the same predicate the
-  // seeding uses, so the hint cannot promise a thread something it skips.
-  const seedable =
-    mcpConnectionIdsForNewThread([{ ...connection, selectForNewThreads: true }])
-      .length > 0;
   // A sign-in in flight holds this row only. Its switches wait for it, since
   // it replaces the credentials they describe; every other row stays live.
   const disabled = props.disabled || props.authorizing;
@@ -3617,7 +3643,7 @@ function ManagedMcpConnectionRow(props: {
             : !props.gatewayEnabled
               ? "Pasting an issue or description from Linear attaches its images for five minutes after the copy. Turn on the managed MCP gateway to attach older ones."
               : !connection.enabled
-                ? "Pasting an issue or description from Linear attaches its images for five minutes after the copy. Offer this connection to threads to attach older ones."
+                ? "Pasting an issue or description from Linear attaches its images for five minutes after the copy. Enable this connection to attach older ones."
                 : "Pasting an issue or description from Linear attaches its images. Links older than five minutes download through this connection."}
         </span>
       </span>
@@ -3846,24 +3872,58 @@ function ManagedMcpConnectionRow(props: {
             )}
           </div>
           {/*
-            * The one policy switch an operator flips often, so it stays on the
-            * row while the rest waits in the drawer. Withheld until PwrAgent
-            * holds credentials, like the rest of the policy.
+            * Both thread switches stay on the row. Enabled is the kill switch:
+            * off, no thread can reach the connection. In new threads is
+            * whether a thread not started yet begins with it on. They are
+            * separate so a kill switch keeps the default it would restore, and
+            * a sensitive server can be usable but off until a thread asks for
+            * it. In new threads waited in the drawer once, and a server just
+            * added there sat off in every new thread with nothing on the row
+            * to say so.
+            *
+            * Withheld until PwrAgent holds credentials, like the rest of the
+            * policy: a switch claiming a connection is on while it cannot serve
+            * a single tool was the defect `resolveMcpConnectionSetup` exists to
+            * prevent.
             */}
           {props.onAvailabilityChange && setup.offersAvailabilitySwitch ? (
             <div className="settings-mcp-row__offer">
-              <span aria-hidden="true" className="settings-mcp-row__offer-label">
-                Offer to threads
+              <span className="settings-mcp-row__offer-item">
+                <span aria-hidden="true" className="settings-mcp-row__offer-label">
+                  Enabled
+                </span>
+                <SettingsSwitch
+                  checked={connection.enabled}
+                  // The gateway strip above already states the reason every
+                  // connection is off, and the row's own state line repeats it, so
+                  // this reads as a consequence rather than a dead control.
+                  disabled={disabled || !props.gatewayEnabled}
+                  label={`Enable ${connection.displayName}`}
+                  // A connection just set up but still off: this is its next step.
+                  revealFocus={!connection.enabled}
+                  onChange={props.onAvailabilityChange}
+                />
               </span>
-              <SettingsSwitch
-                checked={connection.enabled}
-                // The gateway strip above already states the reason every
-                // connection is off, and the row's own state line repeats it, so
-                // this reads as a consequence rather than a dead control.
-                disabled={disabled || !props.gatewayEnabled}
-                label={`Offer ${connection.displayName} to threads`}
-                onChange={props.onAvailabilityChange}
-              />
+              {props.onSelectForNewThreadsChange ? (
+                <span className="settings-mcp-row__offer-item">
+                  <span aria-hidden="true" className="settings-mcp-row__offer-label">
+                    In new threads
+                  </span>
+                  <SettingsSwitch
+                    // The stored choice, even while the connection is disabled:
+                    // it is what enabling it again brings back, so it shows,
+                    // dimmed, rather than reading off and then coming back on.
+                    checked={connection.selectForNewThreads === true}
+                    disabled={
+                      disabled
+                      || !props.gatewayEnabled
+                      || !connection.enabled
+                    }
+                    label={`Turn ${connection.displayName} on in new threads`}
+                    onChange={props.onSelectForNewThreadsChange}
+                  />
+                </span>
+              ) : null}
             </div>
           ) : null}
         </div>
@@ -3896,6 +3956,7 @@ function ManagedMcpConnectionRow(props: {
             disabled={disabled}
             onChanged={props.onChanged}
             onNotice={props.onNotice}
+            {...(props.onSetUpStarted ? { onSetUpStarted: props.onSetUpStarted } : {})}
           />
         ) : (
           <>
@@ -4027,11 +4088,9 @@ function ManagedMcpConnectionRow(props: {
       {expanded ? (
         <div className="settings-mcp-row__drawer" id={drawerId}>
           {/*
-            * The rest of the connection's policy, opened with the row. Offer
-            * stays on the row itself; Select for new threads follows it, since
-            * a connection no thread may use cannot be pre-selected on one.
-            * Eight servers with every control showing made a list eight
-            * screens tall.
+            * The rest of the connection's policy, opened with the row. Enabled
+            * and In new threads stay on the row itself. Eight servers with
+            * every control showing made a list eight screens tall.
             *
             * Withheld until PwrAgent holds credentials -- a switch claiming a
             * connection is on while it cannot serve a single tool was the defect
@@ -4039,36 +4098,6 @@ function ManagedMcpConnectionRow(props: {
             */}
           {props.onAvailabilityChange && setup.offersAvailabilitySwitch ? (
             <div className="settings-mcp-row__policy">
-              {props.onSelectForNewThreadsChange ? (
-                <div className="settings-mcp-row__policy-item">
-                  <SettingsSwitch
-                    // Shown as what a new thread will actually get. A parked
-                    // connection keeps the stored preference -- offering it again
-                    // brings the default back -- but it is not seeded, so an `On`
-                    // here would be a promise the next thread breaks.
-                    checked={selectedForNewThreads}
-                    disabled={
-                      disabled
-                      || !props.gatewayEnabled
-                      || !connection.enabled
-                    }
-                    label={`Select ${connection.displayName} for new threads`}
-                    onChange={props.onSelectForNewThreadsChange}
-                  />
-                  <span className="settings-mcp-row__policy-text">
-                    <span className="settings-mcp-row__policy-label">
-                      Select for new threads
-                    </span>
-                    <span className="settings-mcp-row__policy-hint">
-                      {!connection.enabled
-                        ? "Offer it to threads first."
-                        : seedable
-                          ? "New threads start with it selected. Existing threads keep theirs."
-                          : "New threads skip it until it is signed in again."}
-                    </span>
-                  </span>
-                </div>
-              ) : null}
               {linearPasteImagesItem}
               {boat ? (
                 <BoatPolicyControls
@@ -4174,14 +4203,20 @@ function SuggestedPwrSuiteRow(props: {
   disabled: boolean;
   onChanged: () => void;
   onNotice: (notice: ActionNotice) => void;
+  /** The operator acted on this row; see `ManagedMcpConnectionRow`'s. */
+  onSetUpStarted: () => void;
 }) {
   const app = props.connection.kind === "pwrgit" ? "PwrGit" : "PwrSnap";
   const { status, refresh } = useLocalConnectionStatus(app, props.desktopApi);
   const onChanged = props.onChanged;
+  const onSetUpStarted = props.onSetUpStarted;
+  // Every action here (Get, Open, Connect) reports back through this, and
+  // each is a step toward setting the app up.
   const refreshStatus = useCallback(() => {
+    onSetUpStarted();
     void refresh();
     onChanged();
-  }, [onChanged, refresh]);
+  }, [onChanged, onSetUpStarted, refresh]);
   return (
     <CompactMcpConnectionRow
       connectionId={props.connection.id}

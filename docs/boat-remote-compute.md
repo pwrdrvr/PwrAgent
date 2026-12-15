@@ -206,8 +206,8 @@ Scalars under `[mcp_connections]`:
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `boat_enabled` | `false` | Offer Boat to threads |
-| `boat_select_for_new_threads` | `false` | New threads start with it selected |
+| `boat_enabled` | `false` | Boat's Enabled switch: threads may use it |
+| `boat_select_for_new_threads` | `false` | In new threads: new threads start with it on |
 | `boat_tool_approval` | `"approve"` | As for any connection |
 | `boat_cleanup_on_pr_close` | `true` | Delete a thread's sandboxes once all its PRs merge or close |
 | `boat_keep_credentials_out` | `true` | Send `noEnv` on create, resume, fork |
