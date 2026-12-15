@@ -13186,10 +13186,15 @@ function useComposerController(props: ComposerProps) {
       && !sourceWorktreeIsExternal
       && (handoffDialog === "worktree-to-local"
         || (fromWorktreeToNew && localHandoffStrategy !== "fresh-from-base")));
+    // Every handoff out of a worktree reads it, so one created outside
+    // PwrAgent still offers the branches it was on; only archiving shows a lock.
+    const handoffLeavesWorktree = threadWorkspace?.mode === "worktree"
+      && (handoffDialog === "worktree-to-local" || fromWorktreeToNew);
     const handoffWorktreeLock = useHandoffWorktreeLock({
       desktopApi: props.desktopApi,
       thread: props.thread,
-      worktreePath: handoffArchivesSource ? threadWorkspace?.sourcePath : undefined,
+      worktreePath: handoffLeavesWorktree ? threadWorkspace?.sourcePath : undefined,
+      archives: handoffArchivesSource,
     });
     const leaveSourceBranchOptions = useMemo(
       () =>

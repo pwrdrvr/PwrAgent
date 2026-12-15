@@ -90,8 +90,27 @@ type WorktreeInfo = {
   branch?: string;
 };
 
+/**
+ * Why a handoff must leave its source worktree on disk. `shared` and
+ * `external` are known owners, so moving the branch out may switch the
+ * worktree for them. `unverified` (the inventory read failed, a concurrent
+ * change fenced the check, Codex had not started) proves nothing about who
+ * uses it, so nothing may switch it.
+ */
+export type HandoffSourceKeepKind = "shared" | "external" | "unverified";
+
+/** Thrown by an ownership check that established who keeps the worktree. */
+export class HandoffSourceKeptError extends Error {
+  constructor(readonly kind: Exclude<HandoffSourceKeepKind, "unverified">, message: string) {
+    super(message);
+    this.name = "HandoffSourceKeptError";
+  }
+}
+
 export type HandoffSourceWorktreeAccess = {
   keepReason?: string;
+  /** Set with `keepReason`. Absent from older callers: treated as unverified. */
+  keepKind?: HandoffSourceKeepKind;
   assertExclusive?: () => void;
   beforeRemove?: () => Promise<() => void>;
 };
@@ -940,6 +959,10 @@ export class GitWorkspaceHandoffService {
     source: HandoffSourceWorktreeAccess,
   ): Promise<HandoffThreadWorkspaceResponse> {
     const strategy = params.strategy ?? "detached-changes";
+    if (strategy === "move-branch" && source.keepReason && source.keepKind !== "shared" && source.keepKind !== "external") {
+      // Nobody is known to keep it, so its branch must not be switched blind.
+      throw new Error(`Could not confirm who still uses this worktree, so its branch was left alone and nothing moved. ${source.keepReason} Try again.`);
+    }
     const keptByLock = params.keepSourceWorktree || source.keepReason
       ? undefined
       : await this.lockKeepingSource(context, params.approvedLockReason);
@@ -1199,7 +1222,7 @@ export class GitWorkspaceHandoffService {
     }
 
     if (source.keepReason) {
-      throw new Error(`${source.keepReason} Use Handoff to New Worktree and choose Start Fresh from a Branch to leave its branch and changes in place.`);
+      throw new Error(`${source.keepReason} Use Handoff to New Worktree instead: Handoff Current Branch leaves this worktree in place on a branch you choose, and Start Fresh from a Branch leaves its branch and changes in place.`);
     }
     ensureBranchNotCheckedOutElsewhere({
       allowedPath: context.sourcePath,

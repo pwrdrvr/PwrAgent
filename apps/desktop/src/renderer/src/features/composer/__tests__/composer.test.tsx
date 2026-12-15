@@ -25136,6 +25136,37 @@ describe("Composer", () => {
     })));
   });
 
+  it("offers a worktree created outside PwrAgent its previous branches without a lock prompt", async () => {
+    const worktreePath = "/repo/.worktrees/outside";
+    const readThreadWorktreeLock = vi.fn(async () => ({
+      worktreePath,
+      recentBranches: ["fix/other-thread"],
+      lock: { reason: "worktree-locked" as const, worktreePath, lockReason: "someone else" },
+    }));
+    render(<Composer
+      backends={[backendSummary("codex")]}
+      desktopApi={{ readThreadWorktreeLock }}
+      directory={{ key: "directory:/repo", kind: "directory", label: "PwrAgent", path: "/repo",
+        gitStatus: { currentBranch: "main", branches: ["main", "feature/handoff", "fix/other-thread"] } }}
+      onHandoffThreadWorkspace={vi.fn(async () => undefined)}
+      skills={[]}
+      thread={{
+        id: "thread-1", title: "Worktree thread", titleSource: "explicit", source: "codex", executionMode: "default",
+        gitBranch: "feature/handoff", inbox: { inInbox: false },
+        linkedDirectories: [{ id: "dir-1", label: "PwrAgent", path: "/repo", worktreePath, kind: "worktree", worktreeOwnership: "external" }],
+      }}
+    />);
+    openWherePanel();
+    fireEvent.click(screen.getByRole("button", { name: "Handoff to New Worktree" }));
+    const dialog = screen.getByRole("dialog", { name: "Handoff to New Worktree" });
+    fireEvent.click(within(dialog).getByRole("radio", { name: /^Handoff Current Branch/ }));
+    await waitFor(() => expect(readThreadWorktreeLock).toHaveBeenCalledWith(expect.objectContaining({ worktreePath })));
+    fireEvent.click(within(dialog).getByRole("button", { name: /^If another thread still uses this worktree, leave it on(?::|$)/ }));
+    await waitFor(() => expect(screen.getByRole("option", { name: "fix/other-thread" })).toBeInTheDocument());
+    // Nothing archives an outside worktree, so its lock is not the operator's question.
+    expect(within(dialog).queryByRole("group", { name: "Git has this worktree locked" })).toBeNull();
+  });
+
   it("hands a Claude worktree thread to a new worktree", async () => {
     const onHandoffThreadWorkspace = vi.fn(async () => undefined);
     render(

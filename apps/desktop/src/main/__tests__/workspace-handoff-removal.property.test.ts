@@ -15,7 +15,7 @@ async function checkHandoffRemoval(
   otherWorkspaces: OtherThreadWorkspace[],
   {
     direction = "worktree-to-worktree", lateWorkspace, strategy, inventory = "paged", clean = false, refuseDetachment = false,
-    leaveSourceBranch,
+    leaveSourceBranch, inventoryFails = false,
   }: {
     direction?: "worktree-to-worktree" | "worktree-to-local";
     lateWorkspace?: OtherThreadWorkspace;
@@ -25,6 +25,8 @@ async function checkHandoffRemoval(
     refuseDetachment?: boolean;
     /** Leave a shared source on this branch, which it had checked out before ("HEAD" = detached). */
     leaveSourceBranch?: string;
+    /** The ownership inventory read fails, so nobody is known to keep the worktree. */
+    inventoryFails?: boolean;
   } = {},
 ) {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "pwragent-shared-handoff-")));
@@ -88,7 +90,10 @@ async function checkHandoffRemoval(
       archivedThreads: [],
     });
     if (inventory === "paged") Object.assign(codexClient, {
-      listArchiveCleanupThreadsPage: async ({ archived }: { archived: boolean }) => ({ threads: archived ? [] : active }),
+      listArchiveCleanupThreadsPage: async ({ archived }: { archived: boolean }) => {
+        if (inventoryFails) throw new Error("Thread inventory is unavailable.");
+        return { threads: archived ? [] : active };
+      },
     });
     const overlayStore = createOverlayStoreMock();
     await overlayStore.replaceWorkspaceLinkedDirectory({
@@ -137,6 +142,14 @@ async function checkHandoffRemoval(
         ...(strategy === "new-branch" ? { newBranchName: "destination-branch" } : {}),
         ...(leaveSourceBranch ? { leaveSourceBranch } : {}),
       });
+      if (inventoryFails) {
+        // An unproven owner is not a license to switch its checkout.
+        await expect(handoff).rejects.toThrow("Could not confirm who still uses this worktree");
+        expect(await git(sourcePath, ["branch", "--show-current"])).toBe("source-branch");
+        // No new worktree was added: only the main checkout and the source remain.
+        expect((await git(repositoryPath, ["worktree", "list", "--porcelain"])).match(/^worktree /gm)).toHaveLength(2);
+        return;
+      }
       const sharedAtStart = otherWorkspaces.some((workspace) => workspace !== "unrelated");
       if (sharedAtStart && !clean) {
         await expect(handoff).rejects.toThrow(strategy === "move-branch" ? "still used by another active thread" : "The handoff could not transfer uncommitted changes.");
@@ -215,6 +228,10 @@ describe("workspace handoff source removal", () => {
 
   it.each([undefined, "HEAD", "previous-branch"])("moves the branch out of a clean shared worktree and leaves it on %s", async (leaveSourceBranch) => {
     await checkHandoffRemoval(["source"], { strategy: "move-branch", clean: true, ...(leaveSourceBranch ? { leaveSourceBranch } : {}) });
+  });
+
+  it.each([undefined, "previous-branch"])("leaves the branch alone when nobody is known to use the worktree (leave on %s)", async (leaveSourceBranch) => {
+    await checkHandoffRemoval([], { strategy: "move-branch", clean: true, inventoryFails: true, ...(leaveSourceBranch ? { leaveSourceBranch } : {}) });
   });
 
   it.each(["worktree-to-worktree", "worktree-to-local"] as const)("refuses to move a dirty shared branch during %s", async (direction) => {
