@@ -14,7 +14,7 @@ const searchInstructions = {
   codex: "Search exact names with tool_search. In Code Mode use tools.tool_search in exec and invoke the returned tool.",
   codexDirect: "Call the listed PwrAgent tools directly.",
   claude: "Use ToolSearch to load the matching mcp__pwragent__ tool if deferred, then call it.",
-  acp: "Search PwrAgent tool_search for the exact schema, then use call_pwragent_tool with arguments matching it.",
+  acp: "Call listed tools directly. For others, search PwrAgent tool_search for the exact schema, then use call_pwragent_tool with arguments matching it.",
   acpDirect: "Call the listed PwrAgent MCP tools directly.",
 };
 

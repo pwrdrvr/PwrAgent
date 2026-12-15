@@ -609,9 +609,17 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
         ...catalog.filter(({ name }) => deferTools
           ? directAcpTool(params.clientContext, name)
           : !params.clientContext.stdioFallback || !ORIENTED_PWRAGENT_TOOLS.has(name))
-          .map((tool) => (
-            deferTools
-            && params.clientContext.backend === "acp:antigravity"
+          .map((tool) => {
+            const backend = params.clientContext.backend;
+            if (tool.name === FILE_OUTLINE && (backend === "claude" || backend === "acp:antigravity")) {
+              return {
+                ...tool,
+                description: "Locate symbols and line ranges before reading JS/TS, Python, Go or Rust.",
+                inputSchema: compactSearchSchema(tool.inputSchema, 0),
+                ...(backend === "claude" ? { _meta: { "anthropic/alwaysLoad": true } } : {}),
+              };
+            }
+            return deferTools && backend === "acp:antigravity"
               ? {
                   ...tool,
                   description: compactSearchDescription(
@@ -623,8 +631,8 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
                     ANTIGRAVITY_HOT_DIRECT_MCP_TOOLS.has(tool.name) ? 0 : 56,
                   ),
                 }
-              : tool
-          )),
+              : tool;
+          }),
         ...discoveryTools,
       ];
       if (params.clientContext.backend === "codex" && this.contextsByToken.has(params.token)) {
