@@ -7,6 +7,8 @@ import { readRendererFederationTarget } from "../../lib/federation-window";
 export type HandoffWorktreeLock = {
   /** Someone else's Git lock on the worktree this handoff would archive. */
   lock?: WorktreeLockedKept;
+  /** Branches that worktree was on before, newest first, that it can check out again. */
+  recentBranches?: string[];
   unlock: boolean;
   setUnlock: (unlock: boolean) => void;
 };
@@ -26,6 +28,7 @@ export function useHandoffWorktreeLock(params: {
 }): HandoffWorktreeLock {
   const { thread, worktreePath } = params;
   const [lock, setLock] = useState<WorktreeLockedKept>();
+  const [recentBranches, setRecentBranches] = useState<string[]>();
   const [unlock, setUnlock] = useState(false);
   // A refreshed thread summary or API object must not re-read the lock and
   // clear the operator's choice: the read is keyed by identity values only.
@@ -39,6 +42,7 @@ export function useHandoffWorktreeLock(params: {
   const targetKey = target?.scope === "remote" ? `remote:${target.instanceId}` : target?.scope ?? "";
   useEffect(() => {
     setLock(undefined);
+    setRecentBranches(undefined);
     setUnlock(false);
     const read = readRef.current;
     if (!worktreePath || !threadId || !backend || !read) return;
@@ -46,14 +50,16 @@ export function useHandoffWorktreeLock(params: {
     void read({
       backend, threadId, worktreePath, federationTarget: targetRef.current ?? readRendererFederationTarget(),
     }).then((response) => {
-      if (current) setLock(response.lock);
+      if (!current) return;
+      setLock(response.lock);
+      setRecentBranches(response.recentBranches);
     }, () => {
       // Without a reading the owner still keeps a locked worktree: the
       // handoff completes and the worktree stays on disk.
     });
     return () => { current = false; };
   }, [backend, targetKey, threadId, worktreePath]);
-  return { lock, unlock, setUnlock };
+  return { lock, recentBranches, unlock, setUnlock };
 }
 
 /** The approval a handoff sends: the lock text the operator saw, only when they chose to unlock. */

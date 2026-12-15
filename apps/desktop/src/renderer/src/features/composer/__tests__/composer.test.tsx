@@ -25097,6 +25097,45 @@ describe("Composer", () => {
     expect(readThreadWorktreeLock).toHaveBeenCalledWith(expect.objectContaining({ backend: "codex", threadId: "thread-1", worktreePath }));
   });
 
+  it("offers the branches a shared worktree was on before when its branch moves out", async () => {
+    const worktreePath = "/repo/.worktrees/pwragent-feature";
+    const readThreadWorktreeLock = vi.fn(async () => ({ worktreePath, recentBranches: ["fix/other-thread"] }));
+    const onHandoffThreadWorkspace = vi.fn(async () => undefined);
+    render(<Composer
+      backends={[backendSummary("codex")]}
+      desktopApi={{ readThreadWorktreeLock }}
+      directory={{ key: "directory:/repo", kind: "directory", label: "PwrAgent", path: "/repo",
+        gitStatus: { currentBranch: "main", branches: ["main", "feature/handoff", "fix/other-thread", "zeta"] } }}
+      onHandoffThreadWorkspace={onHandoffThreadWorkspace}
+      skills={[]}
+      thread={{
+        id: "thread-1", title: "Worktree thread", titleSource: "explicit", source: "codex", executionMode: "default",
+        gitBranch: "feature/handoff", inbox: { inInbox: false },
+        linkedDirectories: [{ id: "dir-1", label: "PwrAgent", path: "/repo", worktreePath, kind: "worktree" }],
+      }}
+    />);
+    openWherePanel();
+    fireEvent.click(screen.getByRole("button", { name: "Handoff to New Worktree" }));
+    const dialog = screen.getByRole("dialog", { name: "Handoff to New Worktree" });
+    fireEvent.click(within(dialog).getByRole("radio", { name: /^Handoff Current Branch/ }));
+    const leaveOn = within(dialog).getByRole("button", { name: /^Leave old worktree on(?::|$)/ });
+    expect(leaveOn).toHaveAccessibleName("Leave old worktree on: Detached HEAD");
+    await waitFor(() => expect(readThreadWorktreeLock).toHaveBeenCalled());
+    fireEvent.click(leaveOn);
+    const readOptions = () => within(screen.getByRole("listbox", { name: "Leave old worktree on options" }))
+      .getAllByRole("option").map((option) => option.getAttribute("aria-label"));
+    // Detached HEAD, then where this worktree was before, then the rest; never the moving branch.
+    await waitFor(() => expect(readOptions().slice(0, 2)).toEqual(["Detached HEAD", "fix/other-thread"]));
+    const options = readOptions();
+    expect(options).not.toContain("feature/handoff");
+    expect(options).toContain("zeta");
+    fireEvent.click(screen.getByRole("option", { name: "fix/other-thread" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Handoff" }));
+    await waitFor(() => expect(onHandoffThreadWorkspace).toHaveBeenCalledWith(expect.objectContaining({
+      direction: "worktree-to-worktree", strategy: "move-branch", sourcePath: worktreePath, leaveSourceBranch: "fix/other-thread",
+    })));
+  });
+
   it("hands a Claude worktree thread to a new worktree", async () => {
     const onHandoffThreadWorkspace = vi.fn(async () => undefined);
     render(

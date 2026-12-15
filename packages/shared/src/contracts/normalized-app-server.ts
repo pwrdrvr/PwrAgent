@@ -1711,6 +1711,14 @@ export type HandoffThreadWorkspaceRequest = {
   sourcePath?: string;
   sourceBranch?: string;
   leaveLocalBranch?: string;
+  /**
+   * worktree-to-worktree `move-branch` only: what the old worktree checks
+   * out when it stays on disk because another thread or someone outside
+   * PwrAgent still uses it. A local branch, or `"HEAD"` (the default) for a
+   * detached HEAD at the moved commit. Ignored when the old worktree is
+   * archived. Older owners ignore it and refuse a shared worktree.
+   */
+  leaveSourceBranch?: string;
   newBranchName?: string;
   /**
    * For a handoff into a new worktree: start it at this ref (such as
@@ -1928,6 +1936,12 @@ export type ReadThreadWorktreeLockRequest = {
 export type ReadThreadWorktreeLockResponse = {
   worktreePath: string;
   lock?: WorktreeLockedKept;
+  /**
+   * Local branches this worktree had checked out before, newest first, from
+   * its own HEAD reflog. Only ones it could check out again: they exist and
+   * no worktree holds them. Older owners omit it.
+   */
+  recentBranches?: string[];
 };
 
 /**

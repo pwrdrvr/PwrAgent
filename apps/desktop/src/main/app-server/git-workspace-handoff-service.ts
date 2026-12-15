@@ -109,6 +109,8 @@ type HandoffParams = {
   workspaceDirectories?: LinkedDirectorySummary[];
   sourceBranch?: string;
   leaveLocalBranch?: string;
+  /** worktree-to-worktree move-branch: what a kept source worktree checks out. */
+  leaveSourceBranch?: string;
   newBranchName?: string;
   /** Start the new worktree here and leave the source untouched. */
   baseRef?: string;
@@ -228,6 +230,23 @@ function parseWorktreeList(output: string): WorktreeInfo[] {
   }
 
   return entries;
+}
+
+/**
+ * Branch names from `checkout: moving from A to B` reflog subjects, most
+ * recent first (B before A), each once. Detached commits and remote refs pass
+ * through; the caller keeps only local branches.
+ */
+export function listReflogCheckoutBranches(reflogSubjects: string): string[] {
+  const seen = new Set<string>();
+  for (const line of reflogSubjects.split("\n")) {
+    const match = /^checkout: moving from (\S+) to (\S+)$/.exec(line.trim());
+    if (!match) continue;
+    for (const name of [match[2]!, match[1]!]) {
+      if (name !== "HEAD") seen.add(name);
+    }
+  }
+  return [...seen];
 }
 
 function findWorktree(
@@ -921,9 +940,6 @@ export class GitWorkspaceHandoffService {
     source: HandoffSourceWorktreeAccess,
   ): Promise<HandoffThreadWorkspaceResponse> {
     const strategy = params.strategy ?? "detached-changes";
-    if (strategy === "move-branch" && source.keepReason) {
-      throw new Error(`${source.keepReason} Choose Start Fresh from a Branch to leave its branch and changes in place.`);
-    }
     const keptByLock = params.keepSourceWorktree || source.keepReason
       ? undefined
       : await this.lockKeepingSource(context, params.approvedLockReason);
@@ -931,7 +947,12 @@ export class GitWorkspaceHandoffService {
       ? await this.handoffLocalChangesToNewBranchWorktree(params, context, source)
       : strategy === "detached-changes"
         ? await this.handoffLocalChangesToDetachedWorktree(params, context, source)
-        : await this.moveWorktreeBranchToNewWorktree(context, source);
+        : await this.moveWorktreeBranchToNewWorktree(
+          context,
+          source,
+          // Only a source that stays on disk has a checkout worth choosing.
+          source.keepReason || params.keepSourceWorktree ? params.leaveSourceBranch : undefined,
+        );
     if (source.keepReason) {
       return { ...moved, warnings: [...moved.warnings, keptWorktreeWarning(source.keepReason)] };
     }
@@ -1042,10 +1063,15 @@ export class GitWorkspaceHandoffService {
     };
   }
 
-  /** Checks the worktree's branch out in a new worktree and detaches the old one. */
+  /**
+   * Checks the worktree's branch out in a new worktree. The old one is left
+   * detached at the moved commit, or on `leaveBranch` when it stays on disk
+   * for another thread.
+   */
   private async moveWorktreeBranchToNewWorktree(
     context: HandoffContext,
     source: HandoffSourceWorktreeAccess,
+    leaveBranch?: string,
   ): Promise<HandoffThreadWorkspaceResponse> {
     if (context.branch === "HEAD") {
       throw new Error("Moving the branch requires a named branch. Choose a detached or new-branch handoff instead.");
@@ -1055,6 +1081,11 @@ export class GitWorkspaceHandoffService {
       branch: context.branch,
       worktrees: context.worktrees,
     });
+    const leave = await this.resolveLeaveSourceBranch(context, leaveBranch);
+    if (source.keepReason && await getDirtyStatus(context.sourcePath, this.gitEnv)) {
+      // Those changes may be the other thread's: never carry them off.
+      throw new Error(`${source.keepReason} Its uncommitted changes cannot move with the branch. Commit or stash them there first, or choose Start Fresh from a Branch.`);
+    }
     const targetPath = await computeWorktreePath({
       backend: context.backend,
       repoRoot: context.repositoryPath,
@@ -1066,8 +1097,12 @@ export class GitWorkspaceHandoffService {
     const sourceStash = await this.captureSourceChanges(context, source)
       .catch((error) => releaseReservationAndRethrow(targetPath, error));
     // Free the branch so the new worktree can check it out.
-    await runGit(context.sourcePath, ["switch", "--detach"], this.gitEnv, source.assertExclusive)
-      .catch((error) => releaseReservationAndRethrow(targetPath, error));
+    await runGit(
+      context.sourcePath,
+      leave === DETACHED_HEAD_LEAVE_LOCAL_BRANCH ? ["switch", "--detach"] : ["switch", leave],
+      this.gitEnv,
+      source.assertExclusive,
+    ).catch((error) => releaseReservationAndRethrow(targetPath, error));
     await mkdir(path.dirname(targetPath), { recursive: true });
     try {
       await this.addWorktree(context.repositoryPath, targetPath, [targetPath, context.branch]);
@@ -1095,9 +1130,49 @@ export class GitWorkspaceHandoffService {
         targetPath,
       }),
       sourceStash: appliedSourceStash,
-      warnings: ["Ignored files are not preserved by workspace handoff."],
+      warnings: [
+        "Ignored files are not preserved by workspace handoff.",
+        ...(leaveBranch === undefined
+          ? []
+          : [leave === DETACHED_HEAD_LEAVE_LOCAL_BRANCH
+            ? "The previous worktree was left on a detached HEAD at the moved commit."
+            : `The previous worktree was left on ${leave}.`]),
+      ],
       completedAt: context.now,
     };
+  }
+
+  /** A branch the old worktree can check out instead of the moved one, or detached HEAD. */
+  private async resolveLeaveSourceBranch(context: HandoffContext, raw: string | undefined): Promise<string> {
+    const requested = raw?.trim() ?? "";
+    if (!requested || requested === DETACHED_HEAD_LEAVE_LOCAL_BRANCH) return DETACHED_HEAD_LEAVE_LOCAL_BRANCH;
+    const branch = sanitizeBranchName(requested);
+    if (branch === context.branch) {
+      throw new Error("The previous worktree cannot be left on the branch being moved.");
+    }
+    if (!branch || !await branchExists(context.repositoryPath, branch, this.gitEnv)) {
+      throw new Error(`Branch ${requested} was not found in this repository.`);
+    }
+    ensureBranchNotCheckedOutElsewhere({ allowedPath: context.sourcePath, branch, worktrees: context.worktrees });
+    return branch;
+  }
+
+  /**
+   * Local branches this worktree had checked out before, newest first, from
+   * its own HEAD reflog. Only ones it could switch to now: they still exist
+   * and no worktree, this one included, has them checked out.
+   */
+  async readWorktreeRecentBranches(worktreePath: string, limit = 5): Promise<string[]> {
+    const [reflog, heads, worktreeList] = await Promise.all([
+      runGit(worktreePath, ["reflog", "show", "-n", "200", "--format=%gs", "HEAD"], this.gitEnv),
+      runGit(worktreePath, ["for-each-ref", "--format=%(refname:short)", "refs/heads"], this.gitEnv),
+      runGit(worktreePath, ["worktree", "list", "--porcelain"], this.gitEnv),
+    ]);
+    const existing = new Set(heads.stdout.split("\n").map((line) => line.trim()).filter(Boolean));
+    const held = new Set(parseWorktreeList(worktreeList.stdout).flatMap((worktree) => worktree.branch ? [worktree.branch] : []));
+    return listReflogCheckoutBranches(reflog.stdout)
+      .filter((branch) => existing.has(branch) && !held.has(branch))
+      .slice(0, limit);
   }
 
   private async handoffWorktreeToLocal(

@@ -3647,6 +3647,8 @@ function useComposerController(props: ComposerProps) {
     setWorktreeHandoffStrategy,
     leaveLocalBranch,
     setLeaveLocalBranch,
+    leaveSourceBranch,
+    setLeaveSourceBranch,
     newLocalBranch,
     setNewLocalBranch,
     pickedFreshBaseRef,
@@ -3995,6 +3997,8 @@ function useComposerController(props: ComposerProps) {
       setWorktreeHandoffStrategy,
       leaveLocalBranch,
       setLeaveLocalBranch,
+      leaveSourceBranch,
+      setLeaveSourceBranch,
       newLocalBranch,
       setNewLocalBranch,
       pickedFreshBaseRef,
@@ -4405,6 +4409,8 @@ function useComposerController(props: ComposerProps) {
       setWorktreeHandoffStrategy,
       leaveLocalBranch,
       setLeaveLocalBranch,
+      leaveSourceBranch,
+      setLeaveSourceBranch,
       newLocalBranch,
       setNewLocalBranch,
       pickedFreshBaseRef,
@@ -12378,6 +12384,7 @@ function useComposerController(props: ComposerProps) {
     openWorkspaceApplication,
     handoffDisabled,
     handoffWorktreeLock,
+    leaveSourceBranchOptions,
     dismissAutocomplete,
     handleAutocompleteKeyDown,
     composerDisabled,
@@ -13184,6 +13191,15 @@ function useComposerController(props: ComposerProps) {
       thread: props.thread,
       worktreePath: handoffArchivesSource ? threadWorkspace?.sourcePath : undefined,
     });
+    const leaveSourceBranchOptions = useMemo(
+      () =>
+        buildLeaveSourceWorktreeBranchPickerOptions({
+          currentBranch: sourceBranch,
+          directory: props.directory,
+          recentBranches: handoffWorktreeLock.recentBranches,
+        }),
+      [sourceBranch, props.directory, handoffWorktreeLock.recentBranches],
+    );
     const openHandoffDialog = (
       direction: HandoffThreadWorkspaceRequest["direction"]
     ): void => {
@@ -13200,6 +13216,7 @@ function useComposerController(props: ComposerProps) {
       if (direction === "local-to-worktree" || direction === "worktree-to-worktree") {
         setLocalHandoffStrategy("detached-changes");
         setLeaveLocalBranch(branchOptions[0] ?? "");
+        setLeaveSourceBranch("HEAD");
         setNewLocalBranch(buildHandoffBranchSuggestion(sourceBranch));
         setFreshBaseRef("");
         setFreshBranchName("");
@@ -13270,6 +13287,9 @@ function useComposerController(props: ComposerProps) {
           sourceBranch,
           ...(handoffDialog === "local-to-worktree" && handoffStrategy === "move-branch"
             ? { leaveLocalBranch: leaveLocalBranch || undefined }
+            : {}),
+          ...(fromWorktreeToNew && handoffStrategy === "move-branch"
+            ? { leaveSourceBranch: leaveSourceBranch || "HEAD" }
             : {}),
           ...(toNewWorktree && handoffStrategy === "new-branch"
             ? { newBranchName: (freshFromBase ? freshBranchName.trim() : newLocalBranch) || undefined }
@@ -14101,6 +14121,7 @@ function useComposerController(props: ComposerProps) {
       openWorkspaceApplication,
       handoffDisabled,
       handoffWorktreeLock,
+      leaveSourceBranchOptions,
       dismissAutocomplete,
       handleAutocompleteKeyDown,
       composerDisabled,
@@ -18014,6 +18035,19 @@ function useComposerController(props: ComposerProps) {
                       </label>
                     </>
                   ) : null}
+                  {fromWorktreeToNew && localHandoffStrategy === "move-branch" ? (
+                    <div className="workspace-handoff-dialog__field">
+                      <span aria-hidden="true">If another thread still uses this worktree, leave it on</span>
+                      <BranchPicker
+                        ariaLabel="Leave old worktree on"
+                        className="branch-picker--dialog"
+                        disabled={handoffSubmitting}
+                        options={leaveSourceBranchOptions}
+                        value={leaveSourceBranch}
+                        onChange={setLeaveSourceBranch}
+                      />
+                    </div>
+                  ) : null}
                   {handoffDialog === "local-to-worktree" && localHandoffStrategy === "move-branch" ? (
                     <div className="workspace-handoff-dialog__field">
                       <span aria-hidden="true">Leave current checkout on</span>
@@ -18088,6 +18122,10 @@ function useComposerController(props: ComposerProps) {
                         : "The current worktree stays on disk with its branch and its uncommitted changes."}
                   </p>
                 </>
+              ) : fromWorktreeToNew && localHandoffStrategy === "move-branch" ? (
+                <p className="workspace-handoff-dialog__note">
+                  The current worktree is archived with a checkpoint. If another thread still uses it, it stays on disk on the branch chosen above, and that thread keeps working there.
+                </p>
               ) : fromWorktreeToNew ? (
                 <p className="workspace-handoff-dialog__note">
                   The current worktree is archived with a checkpoint. Its branch stays where it is.
@@ -19423,6 +19461,28 @@ function getLeaveLocalBranchOptions(params: {
     : candidates;
 
   return ["HEAD", ...new Set(ordered)];
+}
+
+/**
+ * Options for "leave old worktree on" when the current branch moves out of a
+ * worktree another thread still uses: Detached HEAD first (the default), then
+ * the branches that worktree was on before, then every other free branch.
+ */
+function buildLeaveSourceWorktreeBranchPickerOptions(params: {
+  currentBranch?: string;
+  directory?: NavigationDirectorySummary;
+  recentBranches?: string[];
+}): LaunchpadBranchOption[] {
+  const [detached, ...rest] = buildLeaveLocalBranchPickerOptions(params);
+  const byName = new Map(rest.map((option) => [option.name, option]));
+  const recent = (params.recentBranches ?? [])
+    .filter((name) => name && name !== "HEAD" && name !== params.currentBranch?.trim());
+  const recentNames = new Set(recent);
+  return [
+    ...(detached ? [detached] : []),
+    ...recent.map((name) => ({ ...(byName.get(name) ?? { name }), pinned: true, previous: true })),
+    ...rest.filter((option) => !recentNames.has(option.name)),
+  ];
 }
 
 /**

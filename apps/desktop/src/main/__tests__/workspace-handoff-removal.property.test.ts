@@ -15,6 +15,7 @@ async function checkHandoffRemoval(
   otherWorkspaces: OtherThreadWorkspace[],
   {
     direction = "worktree-to-worktree", lateWorkspace, strategy, inventory = "paged", clean = false, refuseDetachment = false,
+    leaveSourceBranch,
   }: {
     direction?: "worktree-to-worktree" | "worktree-to-local";
     lateWorkspace?: OtherThreadWorkspace;
@@ -22,6 +23,8 @@ async function checkHandoffRemoval(
     inventory?: "paged" | "aggregate";
     clean?: boolean;
     refuseDetachment?: boolean;
+    /** Leave a shared source on this branch, which it had checked out before ("HEAD" = detached). */
+    leaveSourceBranch?: string;
   } = {},
 ) {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "pwragent-shared-handoff-")));
@@ -39,7 +42,12 @@ async function checkHandoffRemoval(
       backend: "codex", threadId: "moving", direction: "to-project", targetPath: repositoryPath, sourceWorkMode: "worktree",
     });
     const sourcePath = created.targetPath;
+    if (leaveSourceBranch && leaveSourceBranch !== "HEAD") await git(sourcePath, ["switch", "-c", leaveSourceBranch]);
     if (strategy) await git(sourcePath, ["switch", "-c", "source-branch"]);
+    if (leaveSourceBranch && leaveSourceBranch !== "HEAD") {
+      // The branch it was on before is offered first; the one it holds is not.
+      expect(await handoffService.readWorktreeRecentBranches(sourcePath)).toEqual([leaveSourceBranch]);
+    }
     if (!clean) {
       await writeFile(path.join(sourcePath, "tracked.txt"), "staged\n");
       await git(sourcePath, ["add", "tracked.txt"]);
@@ -127,6 +135,7 @@ async function checkHandoffRemoval(
         backend: "codex", threadId: moving.id, direction, repositoryPath, sourcePath,
         ...(strategy ? { strategy } : {}),
         ...(strategy === "new-branch" ? { newBranchName: "destination-branch" } : {}),
+        ...(leaveSourceBranch ? { leaveSourceBranch } : {}),
       });
       const sharedAtStart = otherWorkspaces.some((workspace) => workspace !== "unrelated");
       if (sharedAtStart && !clean) {
@@ -147,6 +156,14 @@ async function checkHandoffRemoval(
         if (strategy === "new-branch") {
           expect(await git(sourcePath, ["branch", "--show-current"])).toBe("source-branch");
           expect(await git(result.targetPath, ["branch", "--show-current"])).toBe("destination-branch");
+        }
+        if (strategy === "move-branch") {
+          expect(await git(result.targetPath, ["branch", "--show-current"])).toBe("source-branch");
+          if (shared) {
+            // The other thread keeps its checkout, on the branch the operator chose.
+            expect(await git(sourcePath, ["branch", "--show-current"]))
+              .toBe(leaveSourceBranch && leaveSourceBranch !== "HEAD" ? leaveSourceBranch : "");
+          }
         }
       } else {
         if (shared) await expectOriginalEdits();
@@ -196,7 +213,11 @@ describe("workspace handoff source removal", () => {
     await checkHandoffRemoval(["source"], { strategy: "new-branch", clean: true });
   });
 
-  it.each(["worktree-to-worktree", "worktree-to-local"] as const)("refuses to move a shared branch during %s", async (direction) => {
+  it.each([undefined, "HEAD", "previous-branch"])("moves the branch out of a clean shared worktree and leaves it on %s", async (leaveSourceBranch) => {
+    await checkHandoffRemoval(["source"], { strategy: "move-branch", clean: true, ...(leaveSourceBranch ? { leaveSourceBranch } : {}) });
+  });
+
+  it.each(["worktree-to-worktree", "worktree-to-local"] as const)("refuses to move a dirty shared branch during %s", async (direction) => {
     await checkHandoffRemoval(["source"], { direction, strategy: "move-branch" });
   });
 
