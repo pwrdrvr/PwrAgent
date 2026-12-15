@@ -380,12 +380,23 @@ function rankPwrAgentTools<T extends { name: string; description: string }, Defi
       const match = remaining.find(tool => tool.name === target);
       return match ? [definitionFor(match, "ranked")] : [];
     }
-    if (isLocalDiff(uniqueTerms)) return [];
+  }
+  // A local diff can be the subject of another action, such as a code
+  // review. Rank that action without scoring the local Git context.
+  const localDiff = isLocalDiff(uniqueTerms);
+  if (localDiff) {
+    for (const term of ["diff", "git", "local", "unstaged", "staged", "cached", "repository", "repo"]) {
+      uniqueTerms.delete(term);
+    }
+    if (!uniqueTerms.size) return result;
   }
   const terms = [...uniqueTerms];
   const runtimeModelDiscovery = isRuntimeModelDiscoveryQuery(query);
   const preferred = preferredWaitTool(query);
-  const ranked = remaining.filter((tool) => !runtimeModelDiscovery || describesRuntimeModelDiscovery(tool)).map((tool) => {
+  const ranked = remaining.filter((tool) =>
+    (!localDiff || tool.name !== "get_pull_request_diff")
+    && (!runtimeModelDiscovery || describesRuntimeModelDiscovery(tool)),
+  ).map((tool) => {
     const toolName = tool.name;
     const name = new Set(words(toolName));
     const aliases = new Set(words(SEARCH_ALIASES[toolName] ?? ""));

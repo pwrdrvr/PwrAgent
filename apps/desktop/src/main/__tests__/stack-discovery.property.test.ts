@@ -59,6 +59,16 @@ it.each(["git diff unstaged repository", "git diff", "local unstaged diff", "git
   },
 );
 
+it.each(["start code review of local git diff", "start review of unstaged diff"])(
+  "keeps the requested action discoverable for %s", query => {
+    const { dynamic, mcp } = search(query);
+    for (const results of [dynamic, mcp]) {
+      expect(results[0]).toBe("start_review");
+      expect(results).not.toContain("get_pull_request_diff");
+    }
+  },
+);
+
 it("keeps planning separate from stack inspection and application", () => {
   const plan = ["plan_stack_operation"];
   expect(search("plan stack operation", 1)).toEqual({ dynamic: plan, mcp: plan });
