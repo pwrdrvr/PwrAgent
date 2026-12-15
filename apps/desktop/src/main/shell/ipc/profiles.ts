@@ -37,12 +37,14 @@ import {
   PROFILES_WRITE_SECRETS_CHANNEL,
 } from "../../../shared/ipc";
 import { spawnDetachedProcess } from "../../detached-launch";
+import { isProfileRecentlyUsed } from "@pwragent/shared/profile-menu";
 import {
   PWRAGENT_PROFILE_ENV,
   assertProfileCanBeDeleted,
   deleteProfile,
   ensureProfileExists,
   ensureNamedProfileExists,
+  findLiveProfileRuntimeMarkers,
   forgetDeletedProfile,
   normalizeProfileName,
   readProfilesRegistry,
@@ -52,6 +54,7 @@ import {
   resolveDefaultProfileName,
   resolveProfileDir,
   setDefaultProfileName,
+  updateLastUsed,
   writeProfilesRegistry,
   type ProfileEntry,
 } from "../../profile";
@@ -76,24 +79,81 @@ type ProfilesIpcHandlerOptions = {
   ) => Promise<ActivateGraduatedBootstrapProfileResponse>;
 };
 
-export function listDesktopPwrAgentProfiles(): ListDesktopPwrAgentProfilesResponse {
+function isStaleProfileRunning(
+  profile: ProfileEntry,
+  activeProfile: string,
+  defaultProfile: string,
+  now: number,
+): boolean {
+  if (
+    profile.show_in_menu === false
+    || profile.name === activeProfile
+    || profile.name === defaultProfile
+    || isProfileRecentlyUsed(profile.last_used, now)
+  ) {
+    return false;
+  }
+  return findLiveProfileRuntimeMarkers(profile.name, { now }).length > 0;
+}
+
+export type DesktopPwrAgentMenuProfile = {
+  name: string;
+  displayName?: string;
+  lastUsed?: string;
+  active: boolean;
+  default: boolean;
+  showInMenu: boolean;
+  running?: boolean;
+};
+
+/**
+ * Lightweight profile listing for the application and Dock menus. Skips
+ * reading each profile's `config.toml` and scanning Codex auth homes, which
+ * the menus never display and which otherwise scales with profile count on
+ * every menu rebuild.
+ */
+export function listDesktopPwrAgentProfilesForMenu(
+  now = Date.now(),
+): DesktopPwrAgentMenuProfile[] {
   const activeProfile = resolveActiveProfileName();
   const defaultProfile = resolveDefaultProfileName();
-
-  return {
-    activeProfile,
-    defaultProfile,
-    profiles: listOrderedProfileEntries().map((profile) => ({
+  return listOrderedProfileEntries().map((profile) => {
+    const running = isStaleProfileRunning(profile, activeProfile, defaultProfile, now);
+    return {
       name: profile.name,
       displayName: profile.display_name,
       lastUsed: profile.last_used,
       active: profile.name === activeProfile,
       default: profile.name === defaultProfile,
-      profileDir: resolveProfileDir(profile.name),
-      canDelete: profile.name !== activeProfile && profile.name !== "default",
-      codexProfile: readPwrAgentProfileCodexProfile(profile.name),
       showInMenu: profile.show_in_menu !== false,
-    })),
+      ...(running ? { running: true } : {}),
+    };
+  });
+}
+
+export function listDesktopPwrAgentProfiles(): ListDesktopPwrAgentProfilesResponse {
+  const activeProfile = resolveActiveProfileName();
+  const defaultProfile = resolveDefaultProfileName();
+  const now = Date.now();
+
+  return {
+    activeProfile,
+    defaultProfile,
+    profiles: listOrderedProfileEntries().map((profile) => {
+      const running = isStaleProfileRunning(profile, activeProfile, defaultProfile, now);
+      return {
+        name: profile.name,
+        displayName: profile.display_name,
+        lastUsed: profile.last_used,
+        active: profile.name === activeProfile,
+        default: profile.name === defaultProfile,
+        profileDir: resolveProfileDir(profile.name),
+        canDelete: profile.name !== activeProfile && profile.name !== "default",
+        codexProfile: readPwrAgentProfileCodexProfile(profile.name),
+        showInMenu: profile.show_in_menu !== false,
+        ...(running ? { running: true } : {}),
+      };
+    }),
   };
 }
 
@@ -222,6 +282,12 @@ export async function openDesktopPwrAgentProfile(
   }
 
   if (requestProfileInstanceFocus(profile)) {
+    try {
+      updateLastUsed(profile);
+    } catch {
+      // Focusing an already-running instance should not fail if another process
+      // holds the profiles registry temporarily.
+    }
     return { opened: false, profile, reason: "focused" };
   }
 
@@ -245,6 +311,12 @@ export async function openDesktopPwrAgentProfile(
     ...process.env,
     [PWRAGENT_PROFILE_ENV]: profile,
   });
+  try {
+    updateLastUsed(profile);
+  } catch {
+    // Launching the new profile already succeeded; registry contention should
+    // not turn a successful open into a failure.
+  }
 
   return { opened: true, profile };
 }
@@ -475,8 +547,13 @@ export function registerProfilesIpcHandlers(
     async (
       _event,
       request: OpenDesktopPwrAgentProfileRequest,
-    ): Promise<OpenDesktopPwrAgentProfileResponse> =>
-      openDesktopPwrAgentProfile(request),
+    ): Promise<OpenDesktopPwrAgentProfileResponse> => {
+      const response = await openDesktopPwrAgentProfile(request);
+      if (response.opened || response.reason === "focused") {
+        options.onProfilesChanged?.();
+      }
+      return response;
+    },
   );
 
   ipcMain.removeHandler(PROFILES_CREATE_CHANNEL);

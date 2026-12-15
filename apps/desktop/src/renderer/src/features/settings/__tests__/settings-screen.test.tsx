@@ -9578,12 +9578,14 @@ describe("SettingsScreen", () => {
   describe("Profiles menu order and visibility", () => {
     const profile = (
       name: string,
-      options: { active?: boolean; showInMenu?: boolean } = {},
+      options: { active?: boolean; showInMenu?: boolean; lastUsed?: string } = {},
     ) => ({
       name,
       displayName: name,
       active: options.active ?? false,
       default: false,
+      lastUsed:
+        "lastUsed" in options ? options.lastUsed : new Date().toISOString(),
       profileDir: `/home/example/.pwragent/profiles/${name}`,
       showInMenu: options.showInMenu ?? true,
       canDelete: !options.active,
@@ -9663,6 +9665,33 @@ describe("SettingsScreen", () => {
       expect(
         screen.getByRole("switch", { name: "Show scratch in the Profiles menu" }),
       ).toHaveAttribute("aria-checked", "false");
+    });
+
+    it("omits menu shortcuts on stale profiles not opened within 14 days", () => {
+      const staleIso = new Date(
+        Date.now() - 21 * 24 * 60 * 60 * 1000,
+      ).toISOString();
+      renderProfiles({
+        profiles: [
+          profile("dev", { active: true, lastUsed: staleIso }),
+          profile("old", { lastUsed: staleIso }),
+          profile("work"),
+        ],
+      });
+
+      expect(
+        within(card("dev")).getByRole("img", {
+          name: "Profiles menu shortcut Ctrl+1",
+        }),
+      ).toBeInTheDocument();
+      expect(
+        within(card("old")).queryByRole("img", { name: /shortcut/ }),
+      ).toBeNull();
+      expect(
+        within(card("work")).getByRole("img", {
+          name: "Profiles menu shortcut Ctrl+2",
+        }),
+      ).toBeInTheDocument();
     });
 
     it("switches a profile out of the Profiles menu", async () => {
