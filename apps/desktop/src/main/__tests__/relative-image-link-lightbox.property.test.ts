@@ -143,6 +143,44 @@ describe("relative image links open the lightbox", () => {
     await rm(workspace, { recursive: true, force: true });
   });
 
+  it("places an embedded file that also arrived as an attachment, even after the source is removed", async () => {
+    const file = path.join(workspace, "shot.png");
+    const sourceUrl = pathToFileURL(file).toString();
+    await writeFile(file, SAMPLE_PNG);
+    const text = "![Preview](./shot.png)";
+    const message = {
+      id: "reply", role: "assistant" as const, text,
+      parts: [
+        { type: "text" as const, text },
+        { type: "image" as const, url: sourceUrl, alt: "Attachment" },
+      ],
+    };
+    const read = () => materializeTranscriptImageUrlsForRenderer({
+      backend: "codex", threadId: "duplicate", fetchedAt: 0,
+      replay: {
+        entries: [{ type: "message", ...message }], messages: [message],
+        pagination: { supportsPagination: false, hasPreviousPage: false },
+      },
+    }, {
+      resolveRoot: () => path.join(workspace, "cache"),
+      retainLocalImage: async () => undefined,
+    }, { approvedLocalImageRoots: [workspace], resolveRelativeImageLinkBase: async () => workspace });
+    const first = await read();
+    await rm(file);
+    const reopened = await read();
+    const imageParts = reopened.replay.messages[0]!.parts!.filter((part) => part.type === "image");
+    expect(imageParts).toHaveLength(1);
+    const view = render(createElement(ThreadMarkdown, { directoryPaths: [workspace], imageParts, text }));
+    try {
+      expect(view.container.querySelector(".thread-markdown__inline-image img")).toHaveAttribute("alt", "Preview");
+      expect(imageParts[0]).toMatchObject({ sourceUrl, alt: "Attachment" });
+      expect(imageParts[0]!.url).toContain("markdown-");
+      expect(first.replay.messages).toEqual(reopened.replay.messages);
+    } finally {
+      cleanup();
+    }
+  });
+
   it("opens the shipped flame graph link in the lightbox", async () => {
     await replay(workspace, {
       folders: ["ci", "scheduler", "target"],

@@ -260,16 +260,14 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
   // The first render estimates placement from the text that renders (a voice
   // request shows only the request); after that the strip follows what the
   // Markdown registered, which knows math, footnotes and the other plugins.
-  const imageBase = markdownImageBase(props);
-  const estimatedPlacedKeys = useMemo(
+  const [estimatedPlacedKeys] = useState(
     () => findPlacedMarkdownImageKeys(
       voiceRequest
         ? [voiceRequest.request]
         : contentParts.flatMap((part) => part.type === "text" ? [part.text] : []),
       imageParts,
-      imageBase,
+      markdownImageBase(props),
     ),
-    [contentParts, imageBase, imageParts, voiceRequest],
   );
   const placedImageKeys = usePlacedImageKeys(useContext(PlacedImageStoreContext)!, estimatedPlacedKeys);
   const stripParts = useMemo(() => {

@@ -2519,22 +2519,28 @@ function markdownImagePathFromHref(href: string, relativeBase?: string): string 
   return resolved ? splitFileLineSuffix(resolved).path : undefined;
 }
 
+// All Markdown segments and the first-render estimate share the message's
+// immutable parts array. A new snapshot gets a fresh index.
+type MarkdownImageIndex = ReadonlyMap<string, AppServerThreadImagePart>;
+const imageIndexes = new WeakMap<AppServerThreadImagePart[], MarkdownImageIndex>();
+const imageNames = new WeakMap<MarkdownImageIndex, ReadonlySet<string>>();
+
 function indexMarkdownImagePartsByPath(
   imageParts: AppServerThreadImagePart[] | undefined,
-): ReadonlyMap<string, AppServerThreadImagePart> | undefined {
+): MarkdownImageIndex | undefined {
   if (!imageParts?.length) {
     return undefined;
   }
+  const cached = imageIndexes.get(imageParts);
+  if (cached) return cached.size ? cached : undefined;
   const byPath = new Map<string, AppServerThreadImagePart>();
   for (const imagePart of imageParts) {
-    if (!imagePart.sourceUrl) {
-      continue;
-    }
-    const normalized = markdownImagePathFromHref(imagePart.sourceUrl);
+    const normalized = imagePartPlacementKey(imagePart);
     if (normalized && !byPath.has(normalized)) {
       byPath.set(normalized, imagePart);
     }
   }
+  imageIndexes.set(imageParts, byPath);
   return byPath.size > 0 ? byPath : undefined;
 }
 
@@ -2672,15 +2678,19 @@ function classifyMarkdownImageLiteralFallback(
   if (!candidatePath || !MATERIALIZED_IMAGE_EXTENSION_PATTERN.test(candidatePath)) {
     return undefined;
   }
-  const candidateName = fileNameFromPath(candidatePath).toLowerCase();
-  for (const materializedPath of imagePartsByPath.keys()) {
-    if (fileNameFromPath(materializedPath).toLowerCase() === candidateName) {
-      return {
-        reason: "materialized-path-unmatched",
-        count: imagePartsByPath.size,
-        key: candidatePath,
-      };
-    }
+  // Only a missing embed needs the diagnostic basename index. Never use
+  // this weaker match to pick the image itself.
+  let names = imageNames.get(imagePartsByPath);
+  if (!names) {
+    names = new Set(Array.from(imagePartsByPath.keys(), (path) => fileNameFromPath(path).toLowerCase()));
+    imageNames.set(imagePartsByPath, names);
+  }
+  if (names.has(fileNameFromPath(candidatePath).toLowerCase())) {
+    return {
+      reason: "materialized-path-unmatched",
+      count: imagePartsByPath.size,
+      key: candidatePath,
+    };
   }
   return undefined;
 }
