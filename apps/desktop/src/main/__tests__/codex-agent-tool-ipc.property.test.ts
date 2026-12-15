@@ -10,6 +10,7 @@ import { AgentToolMcpServer, type CodexAgentToolMcpRegistration } from "../agent
 import { AgentToolRouter } from "../agent-tools/agent-tool-router";
 import { bindCodexAgentToolRuntime, CodexAgentToolIpc } from "../agent-tools/codex-agent-tool-ipc";
 import { buildCurrentTurnInputSourceTool } from "../agent-tools/current-turn-input-source-tool";
+import { buildPwrAgentToolGuideDefinition } from "../agent-tools/pwragent-tool-guide";
 import { buildCodexAgentToolsMcpConfig } from "../app-server/codex-thread-config";
 
 const supported = supportsMcpStdioRelayTests();
@@ -47,7 +48,7 @@ it.skipIf(!supported)("uses the native socket and preserves owner dispatch acros
   const toolName = "get_current_turn_input_source";
   const dispatch = vi.fn(() => "desktop" as const);
   let activeThread: string | undefined = "parent";
-  const router = new AgentToolRouter([buildCurrentTurnInputSourceTool(dispatch)]);
+  const router = new AgentToolRouter([buildCurrentTurnInputSourceTool(dispatch), buildPwrAgentToolGuideDefinition()]);
   const createOwner = () => new AgentToolMcpServer({
     codexRelayExecutable: () => executable,
     verifyCodexThreadId: true,
@@ -82,7 +83,9 @@ it.skipIf(!supported)("uses the native socket and preserves owner dispatch acros
     const parentRuntime = await launch(parent);
     await expect(unowned.connect(parent.server)).rejects.toThrow();
     expect(parent.readListedCheckoutTools?.()).toBeUndefined();
-    expect((await parentRuntime.client.listTools()).tools.map(({ name }) => name)).toEqual([toolName]);
+    expect((await parentRuntime.client.listTools()).tools.map(({ name }) => name)).toEqual([toolName, "read_tool_guide"]);
+    expect((await parentRuntime.client.listResources()).resources.map(({ uri }) => uri))
+      .toContain("skill://tool-guide/SKILL.md");
     expect(parent.readListedCheckoutTools?.()).toEqual([]);
     const call = (runtime: typeof parentRuntime, threadId: string) =>
       runtime.client.callTool({ name: toolName, _meta: { threadId } });

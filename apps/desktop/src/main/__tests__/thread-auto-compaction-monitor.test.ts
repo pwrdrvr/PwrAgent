@@ -47,7 +47,9 @@ function fakeRegistry(options: {
       canStart: options.canStart ?? "yes",
       ...(options.reportsFillOnNextTurn ? { reportsFillOnNextTurn: true } : {}),
     })),
-    resolveAutoCompactionModel: vi.fn(async () => options.model ?? "gemini-4-neon-high"),
+    resolveAutoCompactionModel: vi.fn<AutoCompactionRegistry["resolveAutoCompactionModel"]>(
+      async () => options.model ?? "gemini-4-neon-high",
+    ),
     startAutoCompaction: vi.fn<AutoCompactionRegistry["startAutoCompaction"]>(
       async () => ({ status: "started", turnId: "turn-compact" }),
     ),
@@ -1416,5 +1418,303 @@ describe("ACP registry cache fallback and shared /compact dispatch", () => {
     world.turnCompleted("turn-small");
     await monitor.idle();
     expect(world.registry.startAutoCompaction).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not double-compact a deferred-fill thread when notePendingWait arrives after idle-cache-expiry compaction completes", async () => {
+    const MINUTE = 60_000;
+    let now = 0;
+    const scheduled = new Map<number, { fireAt: number; callback: () => void }>();
+    let nextTimerId = 1;
+    const world = fakeRegistry({
+      backend: "acp:antigravity",
+      model: "gemini-4-neon-high",
+      canSteer: true,
+      reportsFillOnNextTurn: true,
+    });
+    const monitor = createRegistryAutoCompactionMonitor({
+      registry: world.registry,
+      resolveSavedRules: () => [],
+      log: { info: vi.fn(), warn: vi.fn() },
+      now: () => now,
+      setTimer: (callback, ms) => {
+        const id = nextTimerId++;
+        scheduled.set(id, { fireAt: now + ms, callback });
+        return id;
+      },
+      clearTimer: (timer) => {
+        scheduled.delete(timer as number);
+      },
+    });
+    monitor.start();
+    onTestFinished(() => monitor.dispose());
+
+    // 13:14:00: Normal turn ends at 154,176 tokens.
+    world.turnStarted("turn-1");
+    world.fill(154_176, NEON_WINDOW);
+    world.turnCompleted("turn-1");
+    await monitor.idle();
+    expect(scheduled.size).toBe(1);
+
+    // 13:17:15: Idle cache-expiry compaction #1 fires and completes cleanly at 13:17:44.
+    const [[timerId, pending]] = [...scheduled.entries()];
+    scheduled.delete(timerId);
+    now = pending.fireAt + 15_000;
+    pending.callback();
+    await monitor.idle();
+    expect(world.registry.startAutoCompaction).toHaveBeenCalledTimes(1);
+    now += 29_000;
+    world.turnCompleted("turn-compact");
+    await monitor.idle();
+    expect(monitor.stateFor("acp:antigravity", "thread-1")?.phase).toBe("armed");
+    expect(monitor.stateFor("acp:antigravity", "thread-1")?.lastFill).toBeUndefined();
+    expect(monitor.stateFor("acp:antigravity", "thread-1")?.lastActivityAt).toBeUndefined();
+
+    // 14:00:37 (43 minutes later): out-of-band merge build watch calls notePendingWait -> must NOT compact a second time.
+    now += 43 * MINUTE;
+    world.registry.autoCompactionSupport.mockClear();
+    monitor.notePendingWait({ backend: "acp:antigravity", threadId: "thread-1" });
+    await monitor.idle();
+    expect(world.registry.startAutoCompaction).toHaveBeenCalledTimes(1);
+    expect(world.registry.autoCompactionSupport).not.toHaveBeenCalled();
+  });
+
+  it("compacts an idle thread on notePendingWait only while inside its warm prompt-cache window, never when cold", async () => {
+    const MINUTE = 60_000;
+    let now = 10_000;
+    const world = fakeRegistry({
+      backend: "codex",
+      model: "gpt-6.2-sol",
+      canSteer: false,
+    });
+    const monitor = createRegistryAutoCompactionMonitor({
+      registry: world.registry,
+      resolveSavedRules: () => [],
+      log: { info: vi.fn(), warn: vi.fn() },
+      now: () => now,
+    });
+    monitor.start();
+    onTestFinished(() => monitor.dispose());
+
+    // Thread finishes a turn with 195k tokens at t=10s.
+    world.turnStarted("turn-1");
+    world.emit({
+      method: "thread/tokenUsage/updated",
+      params: {
+        threadId: "thread-1",
+        model: "gpt-6.2-sol",
+        tokenUsage: { last: { totalTokens: 195_000 }, modelContextWindow: 1_000_000 },
+      },
+    } as AgentEvent["notification"]);
+    world.turnCompleted("turn-1");
+    await monitor.idle();
+
+    // 43 minutes later (cold cache): notePendingWait must NOT compact or probe support().
+    now += 43 * MINUTE;
+    world.registry.autoCompactionSupport.mockClear();
+    monitor.notePendingWait({ backend: "codex", threadId: "thread-1" });
+    await monitor.idle();
+    expect(world.registry.startAutoCompaction).not.toHaveBeenCalled();
+    expect(world.registry.autoCompactionSupport).not.toHaveBeenCalled();
+
+    // New turn finishes cleanly -> 30 seconds later (warm cache): notePendingWait DOES compact while warm!
+    world.turnStarted("turn-2");
+    world.emit({
+      method: "thread/tokenUsage/updated",
+      params: {
+        threadId: "thread-1",
+        model: "gpt-6.2-sol",
+        tokenUsage: { last: { totalTokens: 195_000 }, modelContextWindow: 1_000_000 },
+      },
+    } as AgentEvent["notification"]);
+    world.turnCompleted("turn-2");
+    await monitor.idle();
+    now += 30_000;
+    monitor.notePendingWait({ backend: "codex", threadId: "thread-1" });
+    await monitor.idle();
+    expect(world.registry.startAutoCompaction).toHaveBeenCalledTimes(1);
+    expect(monitor.stateFor("codex", "thread-1")).toMatchObject({
+      phase: "compacting",
+      reason: "pre-sleep",
+    });
+  });
+
+  it("still schedules the idle cache-expiry timer when turn/completed is delivered before activeTurnId clears", async () => {
+    const MINUTE = 60_000;
+    const now = 5_000;
+    const scheduled = new Map<number, { fireAt: number; callback: () => void }>();
+    let nextTimerId = 1;
+    const world = fakeRegistry({
+      backend: "acp:antigravity",
+      model: "gemini-4-neon-high",
+      canSteer: false,
+      reportsFillOnNextTurn: true,
+    });
+    const monitor = createRegistryAutoCompactionMonitor({
+      registry: world.registry,
+      resolveSavedRules: () => [],
+      log: { info: vi.fn(), warn: vi.fn() },
+      now: () => now,
+      setTimer: (callback, ms) => {
+        const id = nextTimerId++;
+        scheduled.set(id, { fireAt: now + ms, callback });
+        return id;
+      },
+      clearTimer: (timer) => {
+        scheduled.delete(timer as number);
+      },
+    });
+    monitor.start();
+    onTestFinished(() => monitor.dispose());
+
+    world.turnStarted("turn-race");
+    world.fill(180_000, NEON_WINDOW);
+    await monitor.idle();
+
+    // Deliver turn/completed while activeTurnId STILL reports "turn-race".
+    world.emit({
+      method: "turn/completed",
+      params: { threadId: "thread-1", turnId: "turn-race", turn: { id: "turn-race", status: "completed" } },
+    } as AgentEvent["notification"]);
+    await monitor.idle();
+    world.setActiveTurn(undefined);
+
+    expect(scheduled.size).toBe(1);
+    const [[, pending]] = [...scheduled.entries()];
+    expect(pending.fireAt).toBe(now + 3 * MINUTE);
+  });
+
+  it("clears startReadiness without wedging the thread when a busy readiness promise rejects", async () => {
+    const world = fakeRegistry({ canSteer: false });
+    const rejected = Promise.reject(new Error("session transfer aborted"));
+    rejected.catch(() => undefined);
+    world.registry.startAutoCompaction
+      .mockResolvedValueOnce({ status: "busy", ready: rejected })
+      .mockResolvedValueOnce({ status: "started", turnId: "turn-compact-2" });
+    const monitor = start(world);
+    onTestFinished(() => monitor.dispose());
+
+    world.fill(450_000);
+    await monitor.idle();
+    await Promise.resolve();
+    await monitor.idle();
+
+    expect(world.registry.startAutoCompaction).toHaveBeenCalledTimes(2);
+    expect(monitor.stateFor(world.backend, "thread-1")?.phase).toBe("compacting");
+  });
+
+  it("still arms pre-sleep compaction when a running turn finishes before queued notePendingWait work executes", async () => {
+    const modelGate = Promise.withResolvers<string | undefined>();
+    const world = fakeRegistry({
+      backend: "acp:antigravity",
+      model: "gemini-4-neon-high",
+      canSteer: true,
+      reportsFillOnNextTurn: true,
+    });
+    world.registry.resolveAutoCompactionModel.mockImplementationOnce(() => modelGate.promise);
+    const monitor = start(world);
+    onTestFinished(() => monitor.dispose());
+
+    // Start turn and enqueue fill (blocked on model lookup), then register wait while turn is running.
+    world.turnStarted("turn-fast");
+    world.fill(180_000, NEON_WINDOW);
+    monitor.notePendingWait({ backend: "acp:antigravity", threadId: "thread-1" });
+    // Turn completes on the host BEFORE notePendingWait's queued work runs; turn/completed queues behind it.
+    world.turnCompleted("turn-fast");
+    modelGate.resolve("gemini-4-neon-high");
+    await monitor.idle();
+
+    expect(world.registry.startAutoCompaction).toHaveBeenCalledTimes(1);
+    expect(monitor.stateFor("acp:antigravity", "thread-1")).toMatchObject({
+      phase: "compacting",
+      reason: "pre-sleep",
+    });
+  });
+
+  it("still arms pre-sleep compaction when activeTurnId clears while notePendingWait awaits resolveThreadModel", async () => {
+    const waitModelGate = Promise.withResolvers<string | undefined>();
+    const world = fakeRegistry({
+      backend: "acp:antigravity",
+      model: "gemini-4-neon-high",
+      canSteer: true,
+      reportsFillOnNextTurn: true,
+    });
+    // First fill resolves model as undefined so notePendingWait must await resolveAutoCompactionModel.
+    world.registry.resolveAutoCompactionModel
+      .mockResolvedValueOnce(undefined)
+      .mockImplementationOnce(() => waitModelGate.promise);
+    const monitor = start(world);
+    onTestFinished(() => monitor.dispose());
+
+    world.turnStarted("turn-await");
+    world.fill(180_000, NEON_WINDOW);
+    await monitor.idle();
+
+    monitor.notePendingWait({ backend: "acp:antigravity", threadId: "thread-1" });
+    await vi.waitFor(() => expect(world.registry.resolveAutoCompactionModel).toHaveBeenCalledTimes(2));
+
+    // Turn finishes while notePendingWait is awaiting resolveThreadModel.
+    world.turnCompleted("turn-await");
+    waitModelGate.resolve("gemini-4-neon-high");
+    await monitor.idle();
+
+    expect(world.registry.startAutoCompaction).toHaveBeenCalledTimes(1);
+    expect(monitor.stateFor("acp:antigravity", "thread-1")).toMatchObject({
+      phase: "compacting",
+      reason: "pre-sleep",
+    });
+  });
+
+  it("does not let a prior unnamed turn-end poison notePendingWait on a subsequent pending-id turn", async () => {
+    const modelGate = Promise.withResolvers<string | undefined>();
+    let now = 10_000;
+    const world = fakeRegistry({
+      backend: "claude",
+      model: "claude-sonnet-5-5",
+      canSteer: false,
+    });
+    const monitor = createRegistryAutoCompactionMonitor({
+      registry: world.registry,
+      resolveSavedRules: () => [{
+        provider: "claude",
+        model: "*",
+        enabled: true,
+        idleBeforeCacheExpiry: true,
+        idleCacheTtlMinutes: 5,
+        idleMinTokens: 150_000,
+      }],
+      log: { info: vi.fn(), warn: vi.fn() },
+      now: () => now,
+    });
+    monitor.start();
+    onTestFinished(() => monitor.dispose());
+
+    // Turn 1 ends with no turnId, leaving lastEndedTurnId === "*".
+    world.turnStarted("turn-1");
+    world.fill(100_000, 200_000);
+    await monitor.idle();
+    world.setActiveTurn(undefined);
+    world.emit({ method: "turn/completed", params: { threadId: "thread-1" } } as AgentEvent["notification"]);
+    await monitor.idle();
+
+    // Advance well past the warm window so an erroneous idle fallback cannot mask a dropped running wait.
+    now += 10 * 60_000;
+
+    // Turn 2 starts with a pending: turnId while a fill is queued behind model lookup.
+    world.registry.resolveAutoCompactionModel.mockImplementationOnce(() => modelGate.promise);
+    world.setActiveTurn("pending:turn-2");
+    world.emit({ method: "turn/started", params: { threadId: "thread-1", turnId: "pending:turn-2" } } as AgentEvent["notification"]);
+    world.fill(155_000, 200_000);
+
+    // Wait registered during Turn 2, then Turn 2 completes before queued work drains.
+    monitor.notePendingWait({ backend: "claude", threadId: "thread-1" });
+    world.turnCompleted("pending:turn-2");
+    modelGate.resolve("claude-sonnet-5-5");
+    await monitor.idle();
+
+    expect(world.registry.startAutoCompaction).toHaveBeenCalledTimes(1);
+    expect(monitor.stateFor("claude", "thread-1")).toMatchObject({
+      phase: "compacting",
+      reason: "pre-sleep",
+    });
   });
 });

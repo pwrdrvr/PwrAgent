@@ -199,9 +199,13 @@ demand. The existing `read_tool_guide` tool serves the authored workflow guide.
 | Antigravity with negotiated system append | `session/new._meta.antigravity.systemPrompt.append` | Use the PwrAgent MCP `tool_search` and `call_pwragent_tool` over the registered HTTP or stdio route. |
 | Gemini CLI, Grok, Kimi Code, Qwen Code and other ACP agents | Marked first-prompt block, also used for existing Antigravity sessions and agents without the extension | Use the same PwrAgent MCP search and call tools. Registered HTTP catalogs can offer direct calls when the discovery pair is unavailable. |
 
-Antigravity retains the appended system text across session reloads. The
-owner sends it once per new session and uses the live MCP catalog as the
-authority for current availability. Search hides disabled Job Monitor
+Antigravity retains the system append when the same process reopens an
+idle session. Disabling monitor creation alone leaves its conditional advice
+valid. A new client cannot rely on the stored system receipt. After restart
+or a change to outline availability, the first eligible prompt carries
+current guidance and records a prompt receipt. The live catalog governs
+availability. When enabled, `file_outline` is listed directly over Antigravity HTTP
+and requests per-tool eager loading for Claude without a server startup wait. Search hides disabled Job Monitor
 creation, and a call based on an earlier result is rejected. The stdio
 bridge exposes only its scoped catalog. A Job Monitor's own session exposes
 its progress and completion calls through that bridge.

@@ -1,5 +1,8 @@
 import type { MenuItemConstructorOptions } from "electron";
-import { profileMenuShortcutDigits } from "@pwragent/shared/profile-menu";
+import {
+  partitionProfilesForMenu,
+  profileMenuShortcutDigits,
+} from "@pwragent/shared/profile-menu";
 import { type DesktopPwrAgentProfileSummary } from "@pwragent/shared/contracts/settings";
 import {
   resolveKeybindings,
@@ -16,20 +19,25 @@ export type ApplicationMenuFederationPeer = {
 };
 
 /**
- * Heading the connected federation peers sit under inside the Profiles
- * menu, and the label of the submenu they collapse into once there are
- * more of them than `MAX_INLINE_FEDERATION_PEERS`.
+ * Heading the connected federation peers sit under inside the Profiles menu.
+ * Connected peers always stay inline under this heading rather than collapsing
+ * behind a second-level submenu.
  */
 const REMOTE_INSTANCES_LABEL = "Remote Instances";
 
 /**
- * How many peers stay listed inline before collapsing into a submenu.
- * Five keeps the Profiles menu scannable in the common case (a laptop, a
- * desktop, a couple of build machines) without a second level of clicks.
+ * Submenu holding shown profiles that have not been opened recently (and are
+ * not active, default, or currently running), so stale profiles stay reachable
+ * without crowding the top-level Profiles menu or taking ⌘1–⌘9 shortcuts.
  */
-const MAX_INLINE_FEDERATION_PEERS = 5;
+const OTHER_PROFILES_LABEL = "Other Profiles";
 
 export const ACTIVE_PROFILE_MENU_ITEM_ID = "active-profile";
+
+export type ApplicationMenuProfile = Pick<
+  DesktopPwrAgentProfileSummary,
+  "name" | "displayName" | "lastUsed" | "active" | "default" | "showInMenu" | "running"
+>;
 
 export type ApplicationMenuActions = {
   checkForUpdates: () => void;
@@ -86,7 +94,9 @@ export type ApplicationMenuOptions = {
   federationPeers: ApplicationMenuFederationPeer[];
   /** A remote instance's window is focused, so no local profile is checked. */
   focusedRemoteWindow?: boolean;
-  profiles: DesktopPwrAgentProfileSummary[];
+  /** Wall-clock timestamp for profile recency filtering (defaults to Date.now()). */
+  now?: number;
+  profiles: ApplicationMenuProfile[];
   windows: ApplicationMenuWindow[];
   actions: ApplicationMenuActions;
   /** `keybindings.toml` overrides; a menu row shows its action's first chord. */
@@ -299,28 +309,40 @@ function buildViewMenu(options: ApplicationMenuOptions): MenuItemConstructorOpti
 }
 
 function buildProfilesMenu(options: ApplicationMenuOptions): MenuItemConstructorOptions {
-  // `profiles` arrives in the operator's order from Settings → Profiles. A
-  // profile switched out of the menu takes no row and no shortcut, so the
-  // next shown profile takes its number.
-  const shortcutDigits = profileMenuShortcutDigits(options.profiles);
-  const profileItems: MenuItemConstructorOptions[] = options.profiles
-    .filter((profile) => profile.showInMenu)
-    .map((profile) => {
-      const digit = shortcutDigits.get(profile.name);
-      return {
-        id: profile.active ? ACTIVE_PROFILE_MENU_ITEM_ID : undefined,
+  // `profiles` arrives in the operator's order from Settings → Profiles.
+  // Profiles switched out of the menu take no row and no shortcut; stale
+  // profiles not opened recently move into an "Other Profiles" submenu and
+  // also yield their shortcut digit to the next top-level profile.
+  const partitionOptions = options.now === undefined ? undefined : { now: options.now };
+  const { primary, other } = partitionProfilesForMenu(options.profiles, partitionOptions);
+  const shortcutDigits = profileMenuShortcutDigits(options.profiles, partitionOptions);
+  const profileItems: MenuItemConstructorOptions[] = primary.map((profile) => {
+    const digit = shortcutDigits.get(profile.name);
+    return {
+      id: profile.active ? ACTIVE_PROFILE_MENU_ITEM_ID : undefined,
+      label: profile.displayName || profile.name,
+      type: "checkbox",
+      // Each profile runs in its own process with its own menu bar, so a
+      // local window's profile is the active one. A focused remote window
+      // runs a peer's profile, which none of these rows is.
+      checked: profile.active && !options.focusedRemoteWindow,
+      accelerator: digit === undefined ? undefined : `CmdOrCtrl+${digit}`,
+      click: () => {
+        void options.actions.openProfile(profile.name);
+      },
+    };
+  });
+  if (other.length > 0) {
+    profileItems.push({
+      label: OTHER_PROFILES_LABEL,
+      submenu: other.map((profile) => ({
         label: profile.displayName || profile.name,
-        type: "checkbox",
-        // Each profile runs in its own process with its own menu bar, so a
-        // local window's profile is the active one. A focused remote window
-        // runs a peer's profile, which none of these rows is.
-        checked: profile.active && !options.focusedRemoteWindow,
-        accelerator: digit === undefined ? undefined : `CmdOrCtrl+${digit}`,
         click: () => {
           void options.actions.openProfile(profile.name);
         },
-      };
+      })),
     });
+  }
 
   // Local profiles, then Remote Instances, then New/Manage. An empty group
   // takes its separator with it: every profile can be switched out of the
@@ -378,13 +400,8 @@ function buildFederationPeerItems(
   }));
 
   return [
-    // Past the inline budget the flat list crowds out the local profiles
-    // it sits under, so the same heading becomes the submenu that holds
-    // them. The heading label stays put either way — an operator hunting
-    // for a peer looks in the same place at three peers and at thirty.
-    ...(peerItems.length > MAX_INLINE_FEDERATION_PEERS
-      ? [{ label: REMOTE_INSTANCES_LABEL, submenu: peerItems }]
-      : [{ label: REMOTE_INSTANCES_LABEL, enabled: false }, ...peerItems]),
+    { label: REMOTE_INSTANCES_LABEL, enabled: false },
+    ...peerItems,
     // Where this machine's threads can go: with the machines that take them.
     { label: "Move Work to Another Machine…", click: options.actions.openMoveWork },
   ];

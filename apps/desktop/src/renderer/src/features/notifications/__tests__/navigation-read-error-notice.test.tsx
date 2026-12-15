@@ -48,9 +48,29 @@ describe("navigation read error notices", () => {
   it("lists every id it can raise, so App can take each down", () => {
     expect(NAVIGATION_READ_ERROR_NOTICE_IDS).toEqual([
       "navigation-read-error:page-budget",
+      "navigation-read-error:item-too-large",
       "navigation-read-error:owner-upgrade",
       "navigation-read-error:viewer-upgrade",
       "navigation-read-error:read-failed",
+    ]);
+  });
+
+  it("classifies item-too-large, owner-upgrade peer errors, and retained-memory budget errors cleanly", () => {
+    const notices = resolveNavigationReadErrorNotices({
+      pageErrors: [
+        { instanceId: "peer-a", error: "Studio does not support bounded navigation reads. Upgrade that peer before browsing its threads." },
+        { instanceId: "peer-b", error: "handler_failed: [navigation_item_too_large] Navigation page exceeds its result budget." },
+        { error: "[navigation_busy] Navigation query exceeds the process retained-memory budget." },
+      ],
+      instances: [
+        { instanceId: "peer-a", label: "Studio" },
+        { instanceId: "peer-b", label: "Linux" },
+      ],
+    });
+    expect(notices.map((notice) => [notice.id, notice.title])).toEqual([
+      ["navigation-read-error:owner-upgrade", "Another instance needs an update"],
+      ["navigation-read-error:item-too-large", "Thread data too large to load"],
+      ["navigation-read-error:page-budget", "Too many thread lists open"],
     ]);
   });
 

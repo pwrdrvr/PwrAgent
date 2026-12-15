@@ -261,8 +261,16 @@ describe("missing navigation anchors", () => {
     expect(navigationPageErrorCopy(raw)).toBe("Couldn't load these threads.");
     expect(navigationPageErrorCopy("Navigation retained-page budget reached. Collapse a directory or change lens to release pages."))
       .toBe("Too many thread lists are open. Collapse a directory to load more.");
+    expect(navigationPageErrorCopy("[navigation_busy] Navigation query exceeds the process retained-memory budget."))
+      .toBe("Too many thread lists are open. Collapse a directory to load more.");
+    expect(navigationPageErrorCopy("[navigation_busy] Attention metadata exceeds its retained budget."))
+      .toBe("Too many thread lists are open. Collapse a directory to load more.");
     expect(navigationPageErrorCopy("Navigation query protocol 2 is required. Upgrade the owning instance."))
       .toBe("Update the other instance to see these threads.");
+    expect(navigationPageErrorCopy("Studio does not support bounded navigation reads. Upgrade that peer before browsing its threads."))
+      .toBe("Update the other instance to see these threads.");
+    expect(navigationPageErrorCopy("[navigation_item_too_large] Navigation page exceeds its result budget."))
+      .toBe("One thread entry is too large to load.");
   });
 
   it("says nothing when a peer is offline or nothing failed", () => {

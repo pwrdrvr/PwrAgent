@@ -20,6 +20,10 @@ const NAVIGATION_READ_ERROR_NOTICES: Record<NavigationPageErrorKind, { title: st
     title: "Too many thread lists open",
     message: "Collapse directories or switch lenses to load more threads.",
   },
+  "item-too-large": {
+    title: "Thread data too large to load",
+    message: "A thread entry exceeded the navigation size limit.",
+  },
   "owner-upgrade": {
     title: "Another instance needs an update",
     message: "Update PwrAgent on the other instance to see its threads.",

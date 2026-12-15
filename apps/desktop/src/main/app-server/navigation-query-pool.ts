@@ -27,7 +27,6 @@ import { isArchivePlanningQuery, navigationQueryShowsStacks } from "./navigation
 const MAX_QUERIES = 8;
 const LOCAL_RESERVED_QUERIES = 2;
 const MAX_EXACT_RESOURCES = 32;
-const MAX_RETAINED_BYTES = 64 * 1024 * 1024;
 const MAX_ACTIVE_READS = 8;
 const LOCAL_RESERVED_ACTIVE_READS = 2;
 // Each query can hold one physical slot. A viewer can spend four slots on
@@ -76,7 +75,6 @@ type Query = {
   invalidationSequence: number;
   summaryRevision?: number;
   consumers: Set<string>;
-  pages: Map<string, { page: Result; bytes: number }>;
   /** The read each operation's new readers join. */
   reads: Map<string, Read>;
   /** Reads an invalidation overtook. They finish only for the readers they already have. */
@@ -115,7 +113,7 @@ function navigationReadCancelled(): NavigationQueryError {
 export class NavigationQueryPool {
   private readonly queries = new Map<string, Query>();
   private readonly wakeups = new Set<() => void>();
-  private readonly admissions = new Map<string, Set<AbortController>>();
+  private readonly admissions = new Map<string, Set<{ key: string; controller: AbortController }>>();
   private readonly admissionsByOwner = new Map<string, Set<AbortController>>();
   private readonly consumerKeys = new Map<string, string>();
   private readonly slowReadThresholdMs: number;
@@ -124,7 +122,7 @@ export class NavigationQueryPool {
   private activeReads = 0;
   private remoteActiveReads = 0;
   private pendingReads = 0;
-  private retainedBytes = 0;
+  private pendingAdmissions = 0;
 
   constructor(options: NavigationQueryPoolOptions = {}) {
     this.slowReadThresholdMs = options.slowReadThresholdMs ?? DEFAULT_SLOW_READ_THRESHOLD_MS;
@@ -250,12 +248,10 @@ export class NavigationQueryPool {
         }
         throw error;
       });
-    const consumers = new Set(this.consumerKeys.keys());
-    const pendingAdmissions = [...this.admissions.values()].reduce((count, entries) => count + entries.size, 0);
     const reserve = params.threadLinkAdmission === "passive" ? NON_LINK_ADMISSION_RESERVE
       : params.threadLinkAdmission === "incoming" ? INTERACTIVE_ADMISSION_RESERVE : 0;
-    if ((!consumers.has(params.consumerId) && consumers.size >= MAX_CONSUMERS - reserve)
-      || this.pendingReads + pendingAdmissions >= MAX_PENDING_READS - reserve) {
+    if ((!this.consumerKeys.has(params.consumerId) && this.consumerKeys.size >= MAX_CONSUMERS - reserve)
+      || this.pendingReads + this.pendingAdmissions >= MAX_PENDING_READS - reserve) {
       const error = new NavigationQueryError("navigation_busy", "Navigation demand budget is occupied.");
       this.reportDiagnostic("navigation query busy", diagnosticFields("error", { reason: error.message }));
       throw error;
@@ -269,26 +265,43 @@ export class NavigationQueryPool {
       this.reportDiagnostic("navigation query busy", diagnosticFields("error", { reason: error.message }));
       throw error;
     }
-    const admission = new AbortController();
-    const admissions = this.admissions.get(params.consumerId) ?? new Set<AbortController>();
-    admissions.add(admission);
-    this.admissions.set(params.consumerId, admissions);
-    const ownerAdmissions = this.admissionsByOwner.get(params.ownerKey) ?? new Set<AbortController>();
-    ownerAdmissions.add(admission);
-    this.admissionsByOwner.set(params.ownerKey, ownerAdmissions);
     const key = params.key;
     this.consumerKeys.set(params.consumerId, key);
     // One consumer token owns one canonical query. Changing a search or exact
-    // selection releases the previous query instead of retaining every edit.
+    // selection cancels superseded queued admissions and releases the previous
+    // query instead of retaining every edit.
+    const existingAdmissions = this.admissions.get(params.consumerId);
+    if (existingAdmissions) {
+      for (const pendingAdmission of existingAdmissions) {
+        if (pendingAdmission.key !== key) {
+          pendingAdmission.controller.abort(navigationReadCancelled());
+        }
+      }
+    }
+    let releasedOther = false;
     for (const [otherKey, other] of this.queries) {
       if (otherKey === key || !other.consumers.delete(params.consumerId)) continue;
       if (other.consumers.size === 0) {
+        releasedOther = true;
         for (const read of readsOf(other)) {
           if (other.kind === "query" && !read.controller.signal.aborted) listingDiagnostics.link("owner-page", "cancel", read.promise);
           read.controller.abort(navigationReadCancelled());
         }
       }
     }
+    if (releasedOther) {
+      this.evictUnused();
+      this.wake();
+    }
+    const admission = new AbortController();
+    const admissionEntry = { key, controller: admission };
+    const admissions = this.admissions.get(params.consumerId) ?? new Set<{ key: string; controller: AbortController }>();
+    admissions.add(admissionEntry);
+    this.admissions.set(params.consumerId, admissions);
+    this.pendingAdmissions += 1;
+    const ownerAdmissions = this.admissionsByOwner.get(params.ownerKey) ?? new Set<AbortController>();
+    ownerAdmissions.add(admission);
+    this.admissionsByOwner.set(params.ownerKey, ownerAdmissions);
     let query = this.queries.get(key);
     try {
       while (!query) {
@@ -322,7 +335,6 @@ export class NavigationQueryPool {
               || (linkLimitReached && idle.threadLinkAdmission !== linkAdmission)
               || (localLimitReached && isRemoteOwnerKey(idle.ownerKey))
               || idle.active || idle.reads.size || idle.overtaken.size) continue;
-            for (const page of idle.pages.values()) this.retainedBytes -= page.bytes;
             this.queries.delete(idleKey);
             evicted = true;
             break;
@@ -332,7 +344,7 @@ export class NavigationQueryPool {
         if (!atLimit) {
           query = { kind: params.kind, queryKind: params.queryKind, threadLinkAdmission: linkAdmission,
             ownerKey: params.ownerKey, threadKey: params.threadKey,
-            active: false, invalidationSequence: 0, consumers: new Set(), pages: new Map(), reads: new Map(), overtaken: new Set() };
+            active: false, invalidationSequence: 0, consumers: new Set(), reads: new Map(), overtaken: new Set() };
           this.queries.set(key, query);
           // A passive caller already waiting for the same local query can
           // join this read as soon as the opened card admits it.
@@ -341,6 +353,10 @@ export class NavigationQueryPool {
         }
         try {
           await this.waitForCapacity(deadlineAt, admission.signal);
+          // Re-check cancellation after waking: release(), cancelOwner(), or a
+          // consumer query switch may have aborted this admission in the same
+          // turn after wake() resolved the waiter promise.
+          admission.signal.throwIfAborted();
         } catch (error) {
           if (error instanceof NavigationQueryError && error.code === "navigation_busy" && !admission.signal.aborted) {
             this.reportDiagnostic("navigation query busy", diagnosticFields("error", { reason: error.message }));
@@ -350,7 +366,8 @@ export class NavigationQueryPool {
         query = this.queries.get(key);
       }
     } finally {
-      admissions.delete(admission);
+      admissions.delete(admissionEntry);
+      this.pendingAdmissions -= 1;
       if (admissions.size === 0) this.admissions.delete(params.consumerId);
       ownerAdmissions.delete(admission);
       if (ownerAdmissions.size === 0) this.admissionsByOwner.delete(params.ownerKey);
@@ -390,7 +407,6 @@ export class NavigationQueryPool {
       read,
       deadlineAt,
       load: params.load,
-      operationKey,
       query: retainedQuery,
     });
     const execution = params.kind === "query" ? listingDiagnostics.trace("owner-page", {}, fetch) : fetch();
@@ -420,8 +436,6 @@ export class NavigationQueryPool {
       // A read already loading finishes for its own readers but stops
       // admitting new ones; a post-event refresh gets a read built after it.
       query.invalidationSequence += 1;
-      for (const page of query.pages.values()) this.retainedBytes -= page.bytes;
-      query.pages.clear();
     }
     this.wake();
   }
@@ -437,8 +451,6 @@ export class NavigationQueryPool {
       // mounted configuration/FIFO readers as though the operator had
       // cancelled them; readers admitted after the change get a new read.
       query.invalidationSequence += 1;
-      for (const page of query.pages.values()) this.retainedBytes -= page.bytes;
-      query.pages.clear();
     }
     this.wake();
   }
@@ -456,8 +468,6 @@ export class NavigationQueryPool {
     for (const query of this.queries.values()) {
       if (query.ownerKey !== owner) continue;
       query.invalidationSequence += 1;
-      for (const page of query.pages.values()) this.retainedBytes -= page.bytes;
-      query.pages.clear();
       for (const read of readsOf(query)) {
         read.ownerCancelled = true;
         if (query.kind === "query" && !read.controller.signal.aborted) {
@@ -472,7 +482,7 @@ export class NavigationQueryPool {
 
   release(consumerId: string): void {
     this.consumerKeys.delete(consumerId);
-    for (const admission of this.admissions.get(consumerId) ?? []) admission.abort(navigationReadCancelled());
+    for (const admission of this.admissions.get(consumerId) ?? []) admission.controller.abort(navigationReadCancelled());
     for (const query of this.queries.values()) {
       query.consumers.delete(consumerId);
       if (query.consumers.size === 0) {
@@ -488,14 +498,13 @@ export class NavigationQueryPool {
 
   getBudgetUsage(): { queries: number; exactResources: number; retainedBytes: number; activeReads: number } {
     const queries = [...this.queries.values()].filter((query) => query.kind === "query").length;
-    return { queries, exactResources: this.queries.size - queries, retainedBytes: this.retainedBytes, activeReads: this.activeReads };
+    return { queries, exactResources: this.queries.size - queries, retainedBytes: 0, activeReads: this.activeReads };
   }
 
   private async fetch<T extends Result>(params: {
     read: Read;
     deadlineAt: number;
     load: Load<T>;
-    operationKey: string;
     query: Query;
   }): Promise<T> {
     const { signal } = params.read.controller;
@@ -528,46 +537,31 @@ export class NavigationQueryPool {
       const load = () => params.load({ signal, deadlineAt: params.deadlineAt });
       const page = await (params.query.kind === "query" ? listingDiagnostics.trace("owner-read", {}, load) : load());
       signal.throwIfAborted();
-      const localPage = params.query.kind === "query" && !("remoteOwner" in page && page.remoteOwner);
-      const bytes = localPage ? navigationQueryPageBudgetBytes(page as NavigationQueryPage)
-        : Buffer.byteLength(JSON.stringify(page), "utf8");
+      const isQuery = params.query.kind === "query";
       // The budget is the owner's content. Viewer-stamped metadata (`remoteOwner`,
-      // remote `ref.ownerInstanceId`, and `thread.federation`) is retained and
-      // counted in `bytes` below, but has its own cap.
-      const ownerBytes = params.query.kind === "query"
-        ? (localPage ? bytes : navigationQueryPageBudgetBytes(page as NavigationQueryPage))
+      // remote `ref.ownerInstanceId`, and `thread.federation`) has its own cap.
+      const ownerBytes = isQuery
+        ? navigationQueryPageBudgetBytes(page as NavigationQueryPage)
         : isRemote && params.query.kind === "detail"
           ? navigationSelectedDetailBudgetBytes(page as NavigationSelectedDetailResponse)
           : isRemote && params.query.kind === "queue"
             ? navigationQueueProjectionBudgetBytes(page as NavigationQueueProjection)
-            : bytes;
+            : Buffer.byteLength(JSON.stringify(page), "utf8");
       const viewerExactStampOverflow = isRemote
         && (params.query.kind === "detail" || params.query.kind === "queue")
-        && bytes - ownerBytes > NAVIGATION_REMOTE_OWNER_MAX_BYTES;
+        && Buffer.byteLength(JSON.stringify(page), "utf8") - ownerBytes > NAVIGATION_REMOTE_OWNER_MAX_BYTES;
       if (ownerBytes > NAVIGATION_QUERY_MAX_RESULT_BYTES || viewerExactStampOverflow) {
         throw new NavigationQueryError("navigation_item_too_large", "Navigation page exceeds its result budget.");
       }
       if (params.read.loadedAt !== params.query.invalidationSequence) {
         // Its readers asked before the change and get this page. It is not
         // the query's current result; the follow-up's page replaces it.
-        if (params.query.kind === "query") listingDiagnostics.record("owner-page", "overtaken", { reason: "owner-invalidated" });
+        if (isQuery) listingDiagnostics.record("owner-page", "overtaken", { reason: "owner-invalidated" });
         return page;
       }
-      if ("unchanged" in page && page.unchanged) return page;
-      // Exact consumers retain their own complete revision. The process pool
-      // needs only the latest admitted result, not every conditional revision
-      // or FIFO cursor visited during an open window's lifetime.
-      if (params.query.kind !== "query") {
-        for (const previous of params.query.pages.values()) this.retainedBytes -= previous.bytes;
-        params.query.pages.clear();
-      }
-      const previous = params.query.pages.get(params.operationKey);
-      this.evictUnused(params.query);
-      if (this.retainedBytes - (previous?.bytes ?? 0) + bytes > MAX_RETAINED_BYTES) {
-        throw new NavigationQueryError("navigation_busy", "Navigation page pool exceeds its retained budget.");
-      }
-      this.retainedBytes += bytes - (previous?.bytes ?? 0);
-      params.query.pages.set(params.operationKey, { page, bytes });
+      // Callers own retained pages (NavigationQueryStore / window stores).
+      // The pool owns only admission, single-flight coalescing, and cancellation;
+      // retaining settled pages here leaks memory without ever serving a hit.
       return page;
     })().finally(() => {
       clearTimeout(timer);
@@ -603,10 +597,9 @@ export class NavigationQueryPool {
     });
   }
 
-  private evictUnused(except?: Query): void {
+  private evictUnused(): void {
     for (const [key, query] of this.queries) {
-      if (query === except || query.consumers.size > 0 || query.reads.size > 0 || query.overtaken.size > 0 || query.active) continue;
-      for (const page of query.pages.values()) this.retainedBytes -= page.bytes;
+      if (query.consumers.size > 0 || query.reads.size > 0 || query.overtaken.size > 0 || query.active) continue;
       this.queries.delete(key);
     }
   }

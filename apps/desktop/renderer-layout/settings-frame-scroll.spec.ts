@@ -31,6 +31,8 @@ const FRAME_BOXES = [
 type FrameReport = {
   /** Positioned boxes whose containing block lies outside the scrolling pane. */
   escaped: string[];
+  /** Frame boxes whose computed overflow still makes them scroll containers. */
+  scrollableFrames: string[];
   /** Each reveal that scrolled a frame box or the document, or moved the chrome. */
   moved: string[];
   /** How many elements were revealed, so an empty pane cannot pass. */
@@ -44,10 +46,21 @@ async function revealEverything(page: Page): Promise<FrameReport> {
       `${element.tagName.toLowerCase()}.${String(element.getAttribute("class") ?? "").trim().split(/\s+/).join(".")}`;
     const layer = document.querySelector(".app-shell__settings-layer")!;
     const pane = document.querySelector(".settings-content")!;
-    // Scroll containers that clip what resolves strictly inside them. The
+    const navLane = document.querySelector(".settings-nav__sections");
+    // Clipping ancestors that clip what resolves strictly inside them. The
     // pane itself may also be the containing block: it is the box that scrolls.
     const clips = [".settings-nav", ".settings-main"].map((selector) => document.querySelector(selector)!);
     const chrome = [".settings-nav__masthead", ".settings-titlebar"].map((selector) => document.querySelector(selector)!);
+    const scrollable = new Set(["hidden", "scroll", "auto"]);
+    const scrollableFrames: string[] = [];
+    for (const selector of frames) {
+      const box = document.querySelector<HTMLElement>(selector);
+      if (!box) continue;
+      const style = getComputedStyle(box);
+      if (scrollable.has(style.overflowX) || scrollable.has(style.overflowY)) {
+        scrollableFrames.push(`${selector} (${style.overflowX}/${style.overflowY})`);
+      }
+    }
 
     // What makes an ancestor the containing block of a `position: absolute`
     // box (CSS Positioned Layout 3, plus the properties Chromium honors).
@@ -104,12 +117,20 @@ async function revealEverything(page: Page): Promise<FrameReport> {
       }
       document.scrollingElement!.scrollTop = 0;
     };
-    // An even sample of the layer's elements, bounded so the sweep stays a
-    // second or two on CI. The reported case moved the frame on ~1,800 of
-    // ~4,400 reveals, spread over the whole pane.
+    // Always reveal every pinned frame/chrome element (outside the two
+    // scrolling lanes) so stride parity or async pane DOM updates can never
+    // skip chrome such as `p.settings-nav__brand`, plus an even sample of the
+    // whole layer bounded so the sweep stays a second or two on CI.
     const all = [...layer.querySelectorAll<HTMLElement>("*")];
     const stride = Math.max(1, Math.ceil(all.length / MAX_REVEALED));
-    const elements = all.filter((_, index) => index % stride === 0);
+    const sampled = new Set<HTMLElement>();
+    for (const [index, element] of all.entries()) {
+      const inScrollingLane = pane.contains(element) || (navLane !== null && navLane.contains(element));
+      if (!inScrollingLane || index % stride === 0) {
+        sampled.add(element);
+      }
+    }
+    const elements = [...sampled];
     for (const element of elements) {
       for (const block of ["start", "center", "end", "nearest"] as const) {
         element.scrollIntoView({ block });
@@ -120,7 +141,7 @@ async function revealEverything(page: Page): Promise<FrameReport> {
         settle("focus()", element);
       }
     }
-    return { escaped, moved: moved.slice(0, 5), revealed: elements.length };
+    return { escaped, scrollableFrames, moved: moved.slice(0, 5), revealed: elements.length };
   }, FRAME_BOXES);
 }
 
@@ -128,6 +149,7 @@ async function expectFrameHolds(page: Page) {
   const report = await revealEverything(page);
   expect(report.revealed, "the pane rendered something to reveal").toBeGreaterThan(100);
   expect.soft(report.escaped, "positioned boxes clipped by the pane, nav or right column").toEqual([]);
+  expect.soft(report.scrollableFrames, "frame boxes must clip without becoming scroll containers").toEqual([]);
   expect(report.moved, "reveals that moved the window frame or its chrome").toEqual([]);
 }
 
@@ -161,3 +183,28 @@ for (const pane of ["profiles", "troubleshooting"] as const) {
     await expectFrameHolds(page);
   });
 }
+
+// Counterexample from CI: before bundled Geist Sans Bold loads (or under a
+// wider fallback/custom interface font such as DejaVu Sans on Linux),
+// `p.settings-nav__brand` extends past `.settings-nav`'s 215px client width.
+// When `.settings-nav` was `overflow: hidden` (still a scroll container),
+// `scrollIntoView` on the brand scrolled `.settings-nav` horizontally.
+test("overflowing brand text under a wide fallback font never scrolls .settings-nav", async ({ page }) => {
+  await page.route("**/*.{woff,woff2}", (route) => route.abort());
+  await page.goto("/settings-nav.html?pane=troubleshooting&shell=1");
+  await page.locator(".settings-content .settings-panel").first().waitFor();
+  // Force a wide fallback face (matching Linux DejaVu Sans before Geist loads)
+  // so the brand strictly overflows the 215px nav client box on every OS.
+  await page.addStyleTag({
+    content: `:root { --font-sans: "DejaVu Sans", Verdana, monospace !important; }`,
+  });
+  const overflow = await page.evaluate(() => {
+    const nav = document.querySelector<HTMLElement>(".settings-nav")!;
+    const brand = document.querySelector<HTMLElement>("p.settings-nav__brand")!;
+    const navRight = nav.getBoundingClientRect().left + nav.clientLeft + nav.clientWidth;
+    const brandRight = brand.getBoundingClientRect().right;
+    return { brandRight, navRight };
+  });
+  expect(overflow.brandRight, "wide fallback font must overflow .settings-nav to exercise the regression").toBeGreaterThan(overflow.navRight);
+  await expectFrameHolds(page);
+});

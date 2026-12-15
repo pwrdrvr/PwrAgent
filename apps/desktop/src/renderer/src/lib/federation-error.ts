@@ -7,6 +7,8 @@ export function offlinePeerFailure(error: unknown): { label?: string; instanceId
   }
   const message = (error instanceof Error ? error.message : String(error))
     .replace(/^Error invoking remote method '[^'\r\n]+': /, "")
+    .replace(/^(?:Error|FederationPeerUnavailableError): /, "")
+    .replace(/^handler_failed: /, "")
     .replace(/^(?:Error|FederationPeerUnavailableError): /, "");
   // The gateway rejects before forwarding. RPC adds the code to the message.
   if (message === "target_unavailable: Target federation peer is not connected."

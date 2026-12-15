@@ -96,15 +96,17 @@ async function probeWorkspaceDirectoriesBounded(
 ): Promise<NavigationWorkspaceDirectory[]> {
   if (directories.length === 0) return [];
   const results = new Array<NavigationWorkspaceDirectory | undefined>(directories.length);
+  const entryBytes = new Array<number>(directories.length);
   let nextIndex = 0;
   let contiguousEnd = 0;
   let contiguousBytes = 0;
+  let completedBytes = 0;
   let stopProbing = false;
   let firstError: { index: number; error: unknown } | undefined;
 
   const advanceContiguous = (): void => {
     while (contiguousEnd < results.length && results[contiguousEnd] !== undefined) {
-      contiguousBytes += responseBytes(results[contiguousEnd]) + (contiguousEnd > 0 ? 1 : 0);
+      contiguousBytes += entryBytes[contiguousEnd]!;
       contiguousEnd += 1;
       if (contiguousBytes > maxBytes) {
         stopProbing = true;
@@ -120,12 +122,22 @@ async function probeWorkspaceDirectoriesBounded(
       const directory = directories[index]!;
       try {
         const gitStatus = directory.path ? await readStatus(directory.path) : undefined;
-        results[index] = {
+        const entry: NavigationWorkspaceDirectory = {
           key: directory.id,
           label: directory.label,
           path: directory.path,
           gitStatus,
         };
+        const bytes = responseBytes(entry) + (index > 0 ? 1 : 0);
+        results[index] = entry;
+        entryBytes[index] = bytes;
+        // Every completed index is strictly below `nextIndex`, so once their
+        // cumulative bytes exceed `maxBytes`, no contiguous prefix reaching
+        // `nextIndex` can fit even if earlier probes are still pending.
+        completedBytes += bytes;
+        if (completedBytes > maxBytes) {
+          stopProbing = true;
+        }
         advanceContiguous();
       } catch (error) {
         if (!firstError || index < firstError.index) {

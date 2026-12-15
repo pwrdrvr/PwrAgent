@@ -9,6 +9,7 @@ import {
   CLAUDE_SUBSCRIPTION_CACHE_TTL_MS,
   CODEX_GPT6_LONG_CONTEXT_CLIFF_TOKENS,
   DEFAULT_IDLE_COMPACTION_MIN_TOKENS,
+  DEFAULT_PRE_SLEEP_WARM_CACHE_WINDOW_MS,
   describeAutoCompactionModelPattern,
   effectiveAutoCompactionRules,
   matchAutoCompactionRule,
@@ -16,6 +17,7 @@ import {
   normalizeAutoCompactionRule,
   resolveAutoCompactionThreshold,
   resolveIdleAutoCompactionPolicy,
+  resolvePreSleepWarmWindowMs,
   type ClaudePromptCacheTier,
   type DesktopAutoCompactionRule,
 } from "../auto-compaction";
@@ -222,6 +224,46 @@ describe("auto-compaction rules", () => {
       backend: "claude",
       model: "claude-sonnet-5-5",
     })).toBeUndefined();
+  });
+
+  it("resolves pre-sleep warm cache windows from known provider/rule TTLs and falls back to the conservative 5m default", () => {
+    const defaultRules = effectiveAutoCompactionRules([]);
+    expect(resolvePreSleepWarmWindowMs({
+      rules: defaultRules,
+      backend: "acp:antigravity",
+      model: "gemini-4-neon-high",
+    })).toBe(ANTIGRAVITY_GEMINI_CACHE_TTL_MS);
+    expect(resolvePreSleepWarmWindowMs({
+      rules: defaultRules,
+      backend: "codex",
+      model: "gpt-6.2-sol",
+    })).toBe(DEFAULT_PRE_SLEEP_WARM_CACHE_WINDOW_MS);
+    expect(resolvePreSleepWarmWindowMs({
+      rules: defaultRules,
+      backend: "claude",
+      model: "claude-sonnet-5-5",
+    })).toBeUndefined();
+
+    const claudeRules = effectiveAutoCompactionRules([
+      { provider: "claude", model: "*", enabled: true },
+    ]);
+    expect(resolvePreSleepWarmWindowMs({
+      rules: claudeRules,
+      backend: "claude",
+      model: "claude-sonnet-5-5",
+      promptCacheTier: "subscription",
+    })).toBe(CLAUDE_SUBSCRIPTION_CACHE_TTL_MS);
+    expect(resolvePreSleepWarmWindowMs({
+      rules: claudeRules,
+      backend: "claude",
+      model: "claude-sonnet-5-5",
+      promptCacheTier: "api",
+    })).toBe(CLAUDE_API_CACHE_TTL_MS);
+    expect(resolvePreSleepWarmWindowMs({
+      rules: claudeRules,
+      backend: "claude",
+      model: "claude-sonnet-5-5",
+    })).toBe(DEFAULT_PRE_SLEEP_WARM_CACHE_WINDOW_MS);
   });
 
   it("keeps idle compaction opt-in and guarantees resolved leadMs is strictly inside cacheTtlMs", () => {

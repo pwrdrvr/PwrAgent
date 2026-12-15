@@ -323,7 +323,22 @@ export function navigationFallbackAnchor(
   return nearest && !navigationAnchorsEqual(nearest, missing) ? nearest : undefined;
 }
 
-export type NavigationPageErrorKind = "page-budget" | "owner-upgrade" | "viewer-upgrade" | "read-failed";
+export type NavigationPageErrorKind =
+  | "page-budget"
+  | "item-too-large"
+  | "owner-upgrade"
+  | "viewer-upgrade"
+  | "read-failed";
+
+const RETAINED_BUDGET_PATTERN = /\bretained(?:-(?:page|memory))? budget\b/i;
+const VIEWER_UPGRADE_PATTERN =
+  /Upgrade (?:this instance|the viewer|this viewer|this window|the requesting PwrAgent instance)\b|This instance does not support [^\r\n]*\. Upgrade it\b/;
+const OWNER_UPGRADE_CODE_PATTERN =
+  /FederationNavigationUpgradeRequiredError:|\[navigation_upgrade_required\]|\bnavigation_upgrade_required:|does not support bounded navigation reads\. Upgrade that peer\b/;
+const OWNER_UPGRADE_PATTERN =
+  /Upgrade (?:the owning instance|that peer|the peer PwrAgent instance|the owner PwrAgent instance|the thread owner|that owner|the ancestor owner|this PwrAgent peer|the PwrAgent gateway|that instance|this owner)\b/;
+const ITEM_TOO_LARGE_PATTERN =
+  /\[navigation_item_too_large\]|\bnavigation_item_too_large:|exceeds the bounded response size\b/;
 
 /**
  * What a failed page read means to the operator, or nothing to report.
@@ -335,22 +350,34 @@ export type NavigationPageErrorKind = "page-budget" | "owner-upgrade" | "viewer-
  * ("Error occurred in handler for 'navigation:get-query-page'"); Electron's
  * IPC wrapper around it is not something an operator can act on.
  */
-export function navigationPageErrorKind(error: string | undefined): NavigationPageErrorKind | undefined {
-  if (!error || isNavigationPeerUnavailable(error)) return undefined;
-  if (error.includes("retained-page budget")) return "page-budget";
-  if (error.includes("Upgrade the owning instance")) return "owner-upgrade";
-  if (error.includes("Upgrade this instance")) return "viewer-upgrade";
+export function navigationPageErrorKind(
+  error: string | Error | undefined,
+): NavigationPageErrorKind | undefined {
+  if (!error) return undefined;
+  const message = typeof error === "string" ? error : error.message;
+  const code = typeof error === "object" && "code" in error && typeof error.code === "string"
+    ? error.code
+    : undefined;
+  if (!message && !code) return undefined;
+  if (code === "FEDERATION_PEER_UNAVAILABLE" || offlinePeerFailure(message)) return undefined;
+  if (code === "navigation_upgrade_required" || OWNER_UPGRADE_CODE_PATTERN.test(message)) return "owner-upgrade";
+  if (isNavigationPeerUnavailable(message)) return undefined;
+  if (RETAINED_BUDGET_PATTERN.test(message)) return "page-budget";
+  if (VIEWER_UPGRADE_PATTERN.test(message)) return "viewer-upgrade";
+  if (OWNER_UPGRADE_PATTERN.test(message)) return "owner-upgrade";
+  if (code === "navigation_item_too_large" || ITEM_TOO_LARGE_PATTERN.test(message)) return "item-too-large";
   return "read-failed";
 }
 
 const NAVIGATION_PAGE_ERROR_COPY: Record<NavigationPageErrorKind, string> = {
   "page-budget": "Too many thread lists are open. Collapse a directory to load more.",
+  "item-too-large": "One thread entry is too large to load.",
   "owner-upgrade": "Update the other instance to see these threads.",
   "viewer-upgrade": "Update PwrAgent to see these threads.",
   "read-failed": "Couldn't load these threads.",
 };
 
-export function navigationPageErrorCopy(error: string | undefined): string | undefined {
+export function navigationPageErrorCopy(error: string | Error | undefined): string | undefined {
   const kind = navigationPageErrorKind(error);
   return kind && NAVIGATION_PAGE_ERROR_COPY[kind];
 }

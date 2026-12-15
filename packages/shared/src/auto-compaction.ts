@@ -91,6 +91,8 @@ export const ANTIGRAVITY_GEMINI_IDLE_COMPACTION_MIN_TOKENS = 150_000;
 export const CODEX_GPT6_LONG_CONTEXT_CLIFF_TOKENS = 272_000;
 /** Default minimum context tokens before pre-sleep compaction triggers when registering a wait. */
 export const DEFAULT_PRE_SLEEP_COMPACTION_MIN_TOKENS = 150_000;
+/** Default warm prompt-cache window (ms) for idle pre-sleep compaction when a provider has no explicit TTL. */
+export const DEFAULT_PRE_SLEEP_WARM_CACHE_WINDOW_MS = 5 * 60_000;
 /** Maximum share of a rule's threshold trigger used for pre-sleep compaction. */
 export const PRE_SLEEP_COMPACTION_TRIGGER_RATIO = 0.7;
 /** Default lead time before prompt-cache expiry to compact while warm (2 minutes). */
@@ -484,6 +486,22 @@ function isAntigravityGeminiModel(model: string | undefined): boolean {
   return typeof model === "string" && /^gemini-/iu.test(model.trim());
 }
 
+function resolveKnownPromptCacheTtlMs(params: {
+  rule: DesktopAutoCompactionRule;
+  backend: string;
+  model?: string;
+  promptCacheTier?: ClaudePromptCacheTier;
+}): number | undefined {
+  const { rule, backend, model, promptCacheTier } = params;
+  return rule.idleCacheTtlMinutes !== undefined
+    ? rule.idleCacheTtlMinutes * 60_000
+    : backend === "claude" && promptCacheTier
+      ? resolveClaudePromptCacheTtlMs(promptCacheTier)
+      : backend === "acp:antigravity" && isAntigravityGeminiModel(model)
+        ? ANTIGRAVITY_GEMINI_CACHE_TTL_MS
+        : undefined;
+}
+
 /**
  * Resolves the prompt-cache-aware idle compaction policy for one thread, or
  * undefined when the matching rule does not enable it, the cache TTL cannot
@@ -497,18 +515,43 @@ export function resolveIdleAutoCompactionPolicy(params: {
 }): IdleAutoCompactionPolicy | undefined {
   const rule = matchAutoCompactionRule(params.rules, params);
   if (!rule?.enabled || !rule.idleBeforeCacheExpiry) return undefined;
-  const cacheTtlMs = rule.idleCacheTtlMinutes !== undefined
-    ? rule.idleCacheTtlMinutes * 60_000
-    : params.backend === "claude" && params.promptCacheTier
-      ? resolveClaudePromptCacheTtlMs(params.promptCacheTier)
-      : params.backend === "acp:antigravity" && isAntigravityGeminiModel(params.model)
-        ? ANTIGRAVITY_GEMINI_CACHE_TTL_MS
-        : undefined;
+  const cacheTtlMs = resolveKnownPromptCacheTtlMs({
+    rule,
+    backend: params.backend,
+    model: params.model,
+    promptCacheTier: params.promptCacheTier,
+  });
   if (cacheTtlMs === undefined || !Number.isFinite(cacheTtlMs) || cacheTtlMs <= 0) return undefined;
   const leadMs = (rule.idleLeadMinutes ?? CLAUDE_IDLE_COMPACTION_LEAD_MINUTES) * 60_000;
   if (!Number.isFinite(leadMs) || leadMs <= 0 || leadMs >= cacheTtlMs) return undefined;
   const minTokens = rule.idleMinTokens ?? DEFAULT_IDLE_COMPACTION_MIN_TOKENS;
   return { cacheTtlMs, leadMs, minTokens };
+}
+
+/**
+ * Resolves the warm prompt-cache window (ms) for idle pre-sleep compaction.
+ * Uses the rule's configured TTL or provider cache TTL when known, falling back
+ * to `DEFAULT_PRE_SLEEP_WARM_CACHE_WINDOW_MS` so cold idle threads never fire
+ * pre-sleep compaction long after their last completed turn.
+ */
+export function resolvePreSleepWarmWindowMs(params: {
+  rules: readonly EffectiveAutoCompactionRule[];
+  backend: string;
+  model?: string;
+  promptCacheTier?: ClaudePromptCacheTier;
+}): number | undefined {
+  const rule = matchAutoCompactionRule(params.rules, params);
+  if (!rule?.enabled) return undefined;
+  const knownTtlMs = resolveKnownPromptCacheTtlMs({
+    rule,
+    backend: params.backend,
+    model: params.model,
+    promptCacheTier: params.promptCacheTier,
+  });
+  if (knownTtlMs !== undefined && Number.isFinite(knownTtlMs) && knownTtlMs > 0) {
+    return knownTtlMs;
+  }
+  return DEFAULT_PRE_SLEEP_WARM_CACHE_WINDOW_MS;
 }
 
 /** `gemini-*` reads "Gemini models"; `gpt-6*` reads "GPT-6 models"; an exact id reads as itself. */

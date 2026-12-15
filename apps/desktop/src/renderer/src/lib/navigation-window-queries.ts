@@ -1903,7 +1903,12 @@ export class NavigationWindowQueries {
             if (this.pageBytes(page) <= NAVIGATION_QUERY_MAX_RESULT_BYTES) return page;
             discardReply();
             // One row over the budget is the owner's own error to raise.
-            if (rows <= 1) throw new Error("Navigation page exceeds the bounded response size.");
+            if (rows <= 1) {
+              throw Object.assign(
+                new Error("[navigation_item_too_large] Navigation page exceeds the bounded response size."),
+                { code: "navigation_item_too_large" },
+              );
+            }
             navigationListingDiagnostics.record({ ...this.diagnostic, phase: "retry", logical: diagnostic.logical, attempt: diagnostic.attempt, retry: "page-budget" });
             rows = Math.floor(rows / 2);
           }
