@@ -435,8 +435,12 @@ describe("per-provider harnesses config round-trip and exposure properties", () 
     try {
       const summaries = await adapter.describeInstalledBackends();
       const opencode = summaries.find((summary) => summary.kind === "acp:opencode");
-      expect(opencode).toBeDefined();
-      expect(opencode?.launchpadOptions).toBeUndefined();
+      expect(opencode).toEqual(
+        expect.objectContaining({
+          kind: "acp:opencode",
+          launchpadOptions: undefined,
+        }),
+      );
       expect(adapter.getLaunchpadOptions("acp:opencode")).toBeUndefined();
     } finally {
       await adapter.close();
