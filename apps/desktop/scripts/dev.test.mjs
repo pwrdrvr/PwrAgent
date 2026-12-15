@@ -1,6 +1,6 @@
-import { EventEmitter } from "node:events";
-import { spawn } from "node:child_process";
+import { EventEmitter, once } from "node:events";
 import { existsSync } from "node:fs";
+import { createServer } from "node:net";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { describe, expect, it, vi } from "vitest";
@@ -270,6 +270,7 @@ describe("dev launch wrapper", () => {
     const killCalls = [];
     const promise = runLongLived("node", ["electron-vite", "dev"], {}, {
       killProcess: (pid, signal) => {
+        if (signal === 0) groupGone();
         killCalls.push([pid, signal]);
         return true;
       },
@@ -289,9 +290,24 @@ describe("dev launch wrapper", () => {
     ]);
   });
 
-  it.skipIf(process.platform === "win32")("retires the dev group after its leader exits", async () => {
-    // Only a running descendant can instruct the leader to exit with 23.
-    const descendant = 'setInterval(() => {}, 1000); process.send("ready");';
+  it.skipIf(process.platform === "win32").each([false, true])("retires the dev group after its leader exits (force=%s)", async (force) => {
+    let peer;
+    let leaseClosed;
+    const lease = createServer(socket => {
+      peer = socket;
+      leaseClosed = once(socket, "close");
+      socket.resume();
+    });
+    lease.listen(0, "127.0.0.1");
+    await once(lease, "listening");
+    // The worker owns this socket even after the leader has exited. Losing
+    // the worker closes the lease and lets the descendant exit.
+    const descendant = `
+      if (${force}) process.on("SIGTERM", () => {});
+      const socket = require("node:net").createConnection(${lease.address().port}, "127.0.0.1");
+      socket.resume();
+      socket.once("connect", () => process.send("ready"));
+    `;
     const leader = `
       const { spawn } = require("node:child_process");
       const child = spawn(process.execPath, ["-e", ${JSON.stringify(descendant)}], {
@@ -299,25 +315,32 @@ describe("dev launch wrapper", () => {
       });
       child.once("message", () => process.exit(23));
     `;
-    let group;
+    let forceRequested = false;
+    let forceDelivered = false;
     try {
       const status = await runLongLived(process.execPath, ["-e", leader], process.env, {
-        spawn(command, args, options) {
-          const child = spawn(command, args, options);
-          group = child.pid;
-          return child;
+        shutdownGraceMs: force ? 0 : undefined,
+        killProcess(pid, signal) {
+          // Separate requesting SIGKILL from delivery to the real process.
+          // A subsequent liveness probe allows the kernel to deliver it.
+          if (signal === "SIGKILL") {
+            forceRequested = true;
+            return;
+          }
+          if (signal === 0 && forceRequested && !forceDelivered) {
+            process.kill(pid, "SIGKILL");
+            forceDelivered = true;
+          }
+          process.kill(pid, signal);
         },
       });
       expect(status).toBe(23);
-      expect(() => process.kill(-group, 0)).toThrow();
+      expect(forceDelivered).toBe(force);
+      expect(leaseClosed).toBeDefined();
+      await leaseClosed;
     } finally {
-      if (group !== undefined) {
-        try {
-          process.kill(-group, "SIGKILL");
-        } catch (error) {
-          if (error?.code !== "ESRCH" && error?.code !== "EPERM") throw error;
-        }
-      }
+      peer?.destroy();
+      lease.close();
     }
   });
 });
