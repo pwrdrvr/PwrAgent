@@ -130,6 +130,13 @@ import {
   topDockRegionOf,
   topDockReserve,
 } from "./selected-thread-dock-reserve";
+import {
+  isStuckToListBottom,
+  sectionDivider,
+  sectionDividerExpanded,
+  type DirectoryThreadSection,
+} from "./directory-section-dom";
+import { useDisclosurePressAnchor } from "./useDisclosurePressAnchor";
 import type { AnchoredMenuRequest } from "../chrome/anchored-menu-placement";
 
 /**
@@ -360,22 +367,11 @@ export function buildLaunchpadSelectionKey(directoryKey: string): string {
 const POST_DRAG_CLICK_SUPPRESS_MS = 150;
 
 /**
- * How long an Unpinned collapse or open click waits for the owner to render
- * it before its scroll anchor is dropped. A failed or rejected change must
+ * How long opening a section from the bottom of the list waits for the owner
+ * to render it before its scroll is dropped. A failed or rejected change must
  * not move the list on some unrelated later render.
  */
 const DIRECTORY_THREADS_COLLAPSE_ANCHOR_MS = 2000;
-
-/**
- * The Unpinned divider sticks to the bottom of the list while its project's
- * pinned rows run past it. Its normal-flow place, read from the origin
- * marker before it, is then further down than where it is drawn.
- */
-function isStuckToListBottom(divider: HTMLElement): boolean {
-  const origin = divider.previousElementSibling;
-  return origin?.classList.contains("directory-row__thread-divider-origin") === true
-    && divider.getBoundingClientRect().top < origin.getBoundingClientRect().top - 1;
-}
 
 const EMPTY_EXPANDED_DIRECTORY_THREAD_MODEL: PagedDirectoryPresentation = {
   unpinnedThreads: [],
@@ -395,21 +391,6 @@ const EMPTY_EXPANDED_DIRECTORY_THREAD_MODEL: PagedDirectoryPresentation = {
   settledCollapsed: true,
   directorySettledThreadCount: 0,
 };
-
-/** A project's foldable thread sections below its pins, in drawing order. */
-type DirectoryThreadSection = "unpinned" | "snoozed" | "settled";
-
-function sectionDivider(row: Element | null | undefined, section: DirectoryThreadSection): HTMLElement | null {
-  return row?.querySelector<HTMLElement>(`.directory-row__thread-divider[data-section="${section}"]`) ?? null;
-}
-
-function sectionDividerExpanded(divider: HTMLElement | null): string | null {
-  if (!divider) return null;
-  return divider.getAttribute("aria-expanded")
-    ?? divider.dataset.expanded
-    ?? divider.querySelector<HTMLElement>("[aria-expanded]")?.getAttribute("aria-expanded")
-    ?? null;
-}
 
 /**
  * The user can pin both `kind: "directory"` and `kind: "workspace"`
@@ -696,46 +677,44 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
   const selectedStartingDirectoryKeys = useMemo(() => new Set(selectedStartingThread
     ? startingThreadDirectoryKeys(selectedStartingThread) : []), [selectedStartingThread, startingThreadDirectoryKeys]);
   const projectHeaders = useRef(new Map<string, HTMLButtonElement>());
-  // Collapsing Unpinned from its stuck position removes every row
-  // below it. Left alone, the list would land on later projects with this
-  // one scrolled out of view, so the divider is held where it was on screen,
-  // right under its header. Collapse is applied by the owner, so this waits
-  // for the render that shows it.
-  const directoryThreadsCollapseAnchorRef = useRef<
-    { directoryKey: string; section: DirectoryThreadSection; top: number; at: number } | undefined
-  >(undefined);
-  useLayoutEffect(() => {
-    const anchor = directoryThreadsCollapseAnchorRef.current;
-    const list = directoryListRef.current;
-    if (!anchor || !list) return;
-    if (Date.now() - anchor.at > DIRECTORY_THREADS_COLLAPSE_ANCHOR_MS) {
-      directoryThreadsCollapseAnchorRef.current = undefined;
-      return;
-    }
-    const divider = sectionDivider(projectHeaders.current.get(anchor.directoryKey)
-      ?.closest(".directory-row"), anchor.section);
-    if (!divider || sectionDividerExpanded(divider) !== "false") return;
-    directoryThreadsCollapseAnchorRef.current = undefined;
-    list.scrollTop += divider.getBoundingClientRect().top - anchor.top;
+  const recordDisclosurePress = useDisclosurePressAnchor({
+    listRef: directoryListRef,
+    projectHeader: (key) => projectHeaders.current.get(key),
   });
   // Scrolls a project back to the start of its Unpinned section: the divider
   // resting right under the stuck project header, the first unpinned row
   // below it. While the divider is stuck its box says where it sticks, not
   // where it sits in the list, so it is measured unstuck for one synchronous
   // layout read (nothing paints in between).
+  //
+  // The target is measured once more where the scroll ends. On the way, the
+  // selected row can scroll out of view, and its dock then arrives at the
+  // top and lowers where the header sticks: a short section would end up
+  // under the header. Only a scroll that ended where it was sent is settled
+  // again, so one the operator took over is left alone.
   const scrollToDirectoryThreads = (divider: HTMLElement): void => {
     const list = directoryListRef.current;
     const header = divider.closest(".directory-row")
       ?.querySelector<HTMLElement>(":scope > .directory-row__header");
     if (!list || !header) return;
-    const position = divider.style.position;
-    divider.style.position = "static";
-    const restingTop = divider.getBoundingClientRect().top;
-    divider.style.position = position;
-    const stuckTop = list.getBoundingClientRect().top
-      + topDockReserve(list)
-      + header.getBoundingClientRect().height;
-    list.scrollTo({ top: list.scrollTop + restingTop - stuckTop, behavior: "smooth" });
+    const target = (): number => {
+      const position = divider.style.position;
+      divider.style.position = "static";
+      const restingTop = divider.getBoundingClientRect().top;
+      divider.style.position = position;
+      const stuckTop = list.getBoundingClientRect().top
+        + topDockReserve(list)
+        + header.getBoundingClientRect().height;
+      return Math.round(list.scrollTop + restingTop - stuckTop);
+    };
+    const top = target();
+    list.addEventListener("scrollend", () => {
+      const sent = Math.max(0, Math.min(top, list.scrollHeight - list.clientHeight));
+      if (!divider.isConnected || Math.abs(list.scrollTop - sent) > 1) return;
+      const settled = target();
+      if (Math.abs(settled - list.scrollTop) > 1) list.scrollTo({ top: settled, behavior: "smooth" });
+    }, { once: true });
+    list.scrollTo({ top, behavior: "smooth" });
   };
   // Opening Unpinned from where it sticks to the bottom of the list, below
   // the project's pinned rows, would add every row out of sight under it.
@@ -2025,14 +2004,6 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
           collapsed && isStuckToListBottom(stickyDivider)
             ? { directoryKey: directory.key, section, at: Date.now() }
             : undefined;
-        directoryThreadsCollapseAnchorRef.current = collapsed
-          ? undefined
-          : {
-              directoryKey: directory.key,
-              section,
-              top: stickyDivider.getBoundingClientRect().top,
-              at: Date.now(),
-            };
         if (section === "unpinned" && collapsed) {
           unpinnedReopenedKeysRef.current.add(directory.key);
         }
@@ -2639,6 +2610,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
     <div
       ref={directoryListRef}
       className="directory-list sidebar-list sidebar-list--dense"
+      onClickCapture={recordDisclosurePress}
       onScroll={scheduleJumpTailCheck}
     >
       {unplacedStartingThreads.length > 0 ? (
