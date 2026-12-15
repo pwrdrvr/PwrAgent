@@ -13,6 +13,26 @@ const thread = { backend: "codex", threadId: "a", threadLabel: "Build" } as cons
 const generic = { ...thread, kind: "system-error" } as const;
 const failure = { ...thread, kind: "turn-failed", turnId: "t1", errorMessage: refusal } as const;
 
+it("looks up duplicate statuses and progress without scanning unrelated notices per event", () => {
+  let reads = 0;
+  const unrelated = Array.from({ length: 16 }, (_, i) => ({
+    get id() { reads += 1; return `other-${i}`; },
+    title: "Other", message: "Unrelated notice", autoDismiss: false as const,
+  }));
+  const state = { ...send(INITIAL_APP_NOTICE_STATE, failure) };
+  state.durable = [...state.durable, ...unrelated];
+  for (let i = 0; i < 16; i++) {
+    expect(send(state, generic)).toBe(state);
+    expect(send(state, { ...generic, turnId: "t1" })).toBe(state);
+    expect(appNoticeReducer(state, {
+      type: "codex-stream-event", threadLabel: "Other", notification: {
+        method: "item/agentMessage/delta", params: { threadId: "b", turnId: "t2", delta: "." },
+      },
+    })).toBe(state);
+  }
+  expect(reads).toBeLessThanOrEqual(unrelated.length * 2);
+});
+
 it("upgrades an already visible system error in place and dismisses the whole incident", () => {
   let state = send(INITIAL_APP_NOTICE_STATE, generic);
   const other = send(INITIAL_APP_NOTICE_STATE, { ...generic, threadId: "b" }).durable[0]!;
@@ -34,10 +54,23 @@ it("keeps independent system errors with the same thread id on different owners"
   ]);
 });
 
+it.each(["before", "after"])("keeps a newer fallback when an old detail arrives %s it", (order) => {
+  const newer = { ...generic, turnId: "t2" };
+  let state = send(INITIAL_APP_NOTICE_STATE, order === "before" ? failure : newer);
+  state = send(state, order === "before" ? newer : failure);
+  expect(state.durable.map((notice) => notice.id).sort()).toEqual([
+    "system-error:codex:a:turn:t2", "turn-failed:codex:a:t1",
+  ]);
+  state = send(state, { ...failure, turnId: "t2" });
+  expect(state.durable.map((notice) => notice.id).sort()).toEqual([
+    "turn-failed:codex:a:t1", "turn-failed:codex:a:t2",
+  ]);
+});
+
 it("names the Codex refusal and preserves the exact provider text", () => {
   const notice = send(INITIAL_APP_NOTICE_STATE, failure).durable[0];
   expect(notice).toMatchObject({
-    title: "Codex flagged a cybersecurity risk", message: refusal, copyText: refusal,
+    title: "Codex refused this turn", message: refusal, copyText: refusal,
   });
   expect(send(INITIAL_APP_NOTICE_STATE, { ...failure, backend: "claude" }).durable[0]?.title).toBe("Turn failed");
 });
@@ -45,7 +78,7 @@ it("names the Codex refusal and preserves the exact provider text", () => {
 it("recognizes the structured policy code without relabeling hardware-key requests or unrelated text", () => {
   const tagged = { ...failure, codexErrorInfo: "cyberPolicy", errorMessage: "This request violates the cyber policy." };
   const notice = send(INITIAL_APP_NOTICE_STATE, tagged).durable[0];
-  expect(notice?.title).toBe("Codex flagged a cybersecurity risk");
+  expect(notice?.title).toBe("Codex refused this turn");
   expect(notice?.message).toBe(tagged.errorMessage);
   expect(send(INITIAL_APP_NOTICE_STATE, {
     ...tagged, recovery: "codexHardwareKeySignIn",

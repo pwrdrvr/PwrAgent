@@ -5,6 +5,7 @@ import {
 import type { AppNoticeToastNotice } from "./AppNoticeToast";
 import { turnFailureNoticeId } from "./turn-failure-acknowledgements";
 import {
+  recoveryNoticeId,
   resolveBackendErrorNotice,
   systemErrorNoticeId,
   type BackendErrorSignal,
@@ -47,15 +48,33 @@ export const INITIAL_APP_NOTICE_STATE: AppNoticeState = {
   transient: [],
 };
 
+// The reducer replaces each changed queue. Stream deltas and repeated
+// statuses can reuse its index until the next change, including on replay.
+type NoticeIndex = {
+  byId: Map<string, AppNoticeToastNotice>;
+  latestDetail: Map<string, AppNoticeToastNotice>;
+};
+const indexes = new WeakMap<readonly AppNoticeToastNotice[], NoticeIndex>();
+
+function noticeIndex(queue: readonly AppNoticeToastNotice[]): NoticeIndex {
+  const cached = indexes.get(queue);
+  if (cached) return cached;
+  const index: NoticeIndex = { byId: new Map(), latestDetail: new Map() };
+  for (const notice of queue) {
+    index.byId.set(notice.id, notice);
+    if (notice.backendErrorScope) index.latestDetail.set(notice.backendErrorScope, notice);
+  }
+  indexes.set(queue, index);
+  return index;
+}
+
 export function appNoticeReducer(
   state: AppNoticeState,
   action: AppNoticeAction,
 ): AppNoticeState {
   if (action.type === "codex-stream-event") {
-    const result = resolveCodexStreamNotice(action, [
-      ...state.durable,
-      ...state.transient,
-    ]);
+    // Only a durable stream error can be cleared by progress or completion.
+    const result = resolveCodexStreamNotice(action, noticeIndex(state.durable).byId);
     if (!result) return state;
     return appNoticeReducer(state, "notice" in result
       ? { type: "show", notice: result.notice }
@@ -96,7 +115,8 @@ export function appNoticeReducer(
       // The status can arrive first, even long before the failed turn on a
       // remote viewer. Upgrade its queue slot and keep the turn's dismissal ID.
       const fallback = systemErrorNoticeId(signal);
-      const index = state.durable.findIndex((entry) => entry.id === fallback);
+      const scoped = systemErrorNoticeId(signal, signal.turnId);
+      const index = state.durable.findIndex((entry) => entry.id === scoped || entry.id === fallback);
       if (index >= 0) return { ...state, durable: state.durable.with(index, notice) };
     }
     return showNotice(state, notice);
@@ -137,6 +157,7 @@ function dismissSupersededRecoveryNotices(
   const supersededIds = new Set([
     turnFailureNoticeId({ ...signal, backend: "codex" }),
     systemErrorNoticeId(signal),
+    systemErrorNoticeId(signal, signal.turnId),
   ]);
   const durable = state.durable.filter(
     (notice) => !supersededIds.has(notice.id),
@@ -211,21 +232,19 @@ function upsertNotice(
     : [...notices, notice];
 }
 
-function findRelatedBackendNotice(
+export function findRelatedBackendNotice(
   state: AppNoticeState,
   signal: Extract<BackendErrorSignal, { kind: "system-error" }>,
 ): AppNoticeToastNotice | undefined {
-  const prefixes = [
-    `turn-failed:${signal.backend}:${signal.threadId}:`,
-    ...(signal.backend === "codex" ? [`codex-invalid-id-recovery:codex:${signal.threadId}:`] : []),
-  ];
-  const notices = [...state.durable, ...state.transient];
-  for (let index = notices.length - 1; index >= 0; index -= 1) {
-    const notice = notices[index];
-    if (notice && notice.threadLink?.instanceId === signal.instanceId
-      && prefixes.some((prefix) => notice.id.startsWith(prefix))) {
-      return notice;
-    }
+  const { backend, threadId, instanceId, turnId } = signal;
+  if (!turnId) {
+    const scope = systemErrorNoticeId(signal);
+    return noticeIndex(state.transient).latestDetail.get(scope)
+      ?? noticeIndex(state.durable).latestDetail.get(scope);
   }
-  return undefined;
+  const failed = turnFailureNoticeId({ backend, threadId, instanceId, turnId });
+  const durable = noticeIndex(state.durable).byId;
+  if (backend !== "codex") return durable.get(failed);
+  const recovery = recoveryNoticeId(threadId, turnId, instanceId);
+  return noticeIndex(state.transient).byId.get(recovery) ?? durable.get(recovery) ?? durable.get(failed);
 }

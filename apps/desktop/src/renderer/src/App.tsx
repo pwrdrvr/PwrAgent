@@ -303,6 +303,7 @@ import { isStreamNoticeEvent } from "./features/notifications/codex-stream-notic
 import { createCodexSystemErrorGate } from "./features/notifications/codex-system-error";
 import {
   appNoticeReducer,
+  findRelatedBackendNotice,
   syncAppNoticeFamily,
   INITIAL_APP_NOTICE_STATE,
 } from "./features/notifications/app-notice-state";
@@ -664,6 +665,8 @@ function DesktopAppShell(props: {
     appNoticeReducer,
     INITIAL_APP_NOTICE_STATE,
   );
+  const visibleNotices = useRef(appNotices);
+  useLayoutEffect(() => { visibleNotices.current = appNotices; }, [appNotices]);
   const {
     codexLoginProfile,
     setCodexLoginProfile,
@@ -1229,11 +1232,14 @@ function DesktopAppShell(props: {
             skillQuestionsWarningDismissed:
               props.settings.snapshot?.experimental.codexSkillQuestionsWarningDismissed?.value,
             dismissedWarningIds: codexConfigWarningsDismissedRef.current,
-            threadLabel: labelForThread(
-              event.errorNoticeContext?.backend ?? event.backend,
-              event.errorNoticeContext?.threadId
-                ?? (typeof params.threadId === "string" ? params.threadId : undefined),
-            ),
+            // Progress reuses the original notice, including its thread link.
+            threadLabel: event.notification.method === "error" || event.notification.method === "warning"
+              ? labelForThread(
+                  event.errorNoticeContext?.backend ?? event.backend,
+                  event.errorNoticeContext?.threadId
+                    ?? (typeof params.threadId === "string" ? params.threadId : undefined),
+                )
+              : "",
           });
         }
         if (event.notification.method === "thread/pricing/updated") {
@@ -1534,8 +1540,15 @@ function DesktopAppShell(props: {
           if (notice) dispatchAppNotice({ type: "show", notice });
           return;
         }
-        if (event.backend === "codex" && event.notification.method === "turn/started") {
-          codexErrors.started(turnFailureScopeKey("codex", event.notification.params.threadId, instanceId));
+        if (event.backend === "codex" && (event.notification.method === "turn/started"
+          || event.notification.method === "turn/completed" || event.notification.method === "turn/cancelled")) {
+          const { threadId, turnId, turn } = event.notification.params;
+          const id = turnId ?? (turn && typeof turn === "object" && "id" in turn ? turn.id : undefined);
+          if (typeof id === "string" && id) {
+            const scope = turnFailureScopeKey("codex", threadId, instanceId);
+            if (event.notification.method === "turn/started") codexErrors.started(scope, id);
+            else codexErrors.finished(scope, id);
+          }
         }
         // Params are cast explicitly: the AppServerNotification union is too
         // wide for the discriminant to narrow `params` reliably here.
@@ -1561,7 +1574,9 @@ function DesktopAppShell(props: {
           };
           const noticeId = turnFailureNoticeId(identity);
           const scope = turnFailureScopeKey(identity.backend, identity.threadId, instanceId);
-          if (event.backend === "codex") codexErrors.detail(scope);
+          // Even an acknowledged replay can explain a pending status. The
+          // gate checks the turn ID before touching a newer turn's timer.
+          if (event.backend === "codex") codexErrors.detail(scope, identity.turnId);
           if (!turnFailureAcknowledgements.report(scope, noticeId, errorMessage)) return;
           dispatchAppNotice({
             type: "backend-error",
@@ -1623,7 +1638,7 @@ function DesktopAppShell(props: {
             recoveryError?: string;
             waitingForThreadIds?: string[];
           };
-          codexErrors.detail(turnFailureScopeKey("codex", params.threadId, instanceId));
+          codexErrors.detail(turnFailureScopeKey("codex", params.threadId, instanceId), params.turnId ?? "unknown");
           dispatchAppNotice({
             type: "backend-error",
             signal: {
@@ -1650,23 +1665,32 @@ function DesktopAppShell(props: {
           if (params.status?.type !== "systemError") {
             return;
           }
+          const scope = event.backend === "codex" && params.threadId
+            ? turnFailureScopeKey("codex", params.threadId, instanceId) : undefined;
+          const signal = {
+            kind: "system-error" as const,
+            errorNoticeContext: event.errorNoticeContext,
+            originLabel: instanceId ? `Remote instance: ${instanceId}` : "This machine",
+            backend: event.backend,
+            instanceId,
+            threadId: params.threadId ?? "unknown",
+            turnId: scope ? codexErrors.activeTurn(scope) : undefined,
+            threadLabel: event.errorNoticeContext?.title?.trim() ?? "",
+          };
           const show = () => dispatchAppNotice({
             type: "backend-error",
             signal: {
-              kind: "system-error",
-              errorNoticeContext: event.errorNoticeContext,
-              originLabel: instanceId ? `Remote instance: ${instanceId}` : "This machine",
-              backend: event.backend,
-              ...(instanceId ? { instanceId } : {}),
-              threadId: params.threadId ?? "unknown",
-              threadLabel: event.errorNoticeContext?.title?.trim() || labelForThread(
+              ...signal,
+              threadLabel: signal.threadLabel || labelForThread(
                 event.errorNoticeContext?.backend ?? event.backend,
                 event.errorNoticeContext?.threadId ?? params.threadId,
               ),
             },
           });
-          if (event.backend === "codex" && params.threadId) {
-            codexErrors.status(turnFailureScopeKey("codex", params.threadId, instanceId), show);
+          if (scope) {
+            // A dismissal during the delay must not resurrect this incident.
+            if (findRelatedBackendNotice(visibleNotices.current, signal)) return;
+            codexErrors.status(scope, show);
           } else {
             show();
           }

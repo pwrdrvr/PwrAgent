@@ -55,6 +55,8 @@ export type BackendErrorSignal = (
   | {
       kind: "system-error";
       backend: AppServerBackendKind;
+      /** Turn running when this thread-level status arrived, if observed. */
+      turnId?: string;
       instanceId?: FederationInstanceId;
       threadId: string;
       threadLabel: string;
@@ -64,10 +66,28 @@ export type BackendErrorSignal = (
   originLabel?: string;
 };
 
-export function systemErrorNoticeId(signal: BackendErrorSignal): string {
+export function systemErrorNoticeId(signal: BackendErrorSignal, turnId?: string): string {
   const backend = signal.kind === "codex-invalid-id-recovery" ? "codex" : signal.backend;
-  const id = `system-error:${backend}:${signal.threadId}`;
+  const id = `system-error:${backend}:${signal.threadId}` + (turnId ? `:turn:${turnId}` : "");
   return signal.instanceId ? `${id}:instance:${signal.instanceId}` : id;
+}
+
+export function recoveryNoticeId(threadId: string, turnId: string, instanceId?: FederationInstanceId): string {
+  return `codex-invalid-id-recovery:codex:${threadId}:${turnId}` + (instanceId ? `:instance:${instanceId}` : "");
+}
+
+function matchesBackendDetail(
+  signal: Extract<BackendErrorSignal, { kind: "system-error" }>,
+  notice: AppNoticeToastNotice,
+): boolean {
+  if (notice.threadLink?.instanceId !== signal.instanceId) return false;
+  const { backend, threadId, turnId, instanceId } = signal;
+  if (turnId) {
+    return notice.id === turnFailureNoticeId({ backend, threadId, turnId, instanceId })
+      || (backend === "codex" && notice.id === recoveryNoticeId(threadId, turnId, instanceId));
+  }
+  return notice.id.startsWith(`turn-failed:${backend}:${threadId}:`)
+    || (backend === "codex" && notice.id.startsWith(`codex-invalid-id-recovery:codex:${threadId}:`));
 }
 
 /** A thread status is a fallback. A failed turn has its own acknowledgement. */
@@ -77,10 +97,9 @@ export function resolveBackendErrorNotice(
 ): AppNoticeToastNotice | undefined {
   if (signal.kind === "codex-invalid-id-recovery") {
     const baseNotice = {
+      backendErrorScope: systemErrorNoticeId(signal),
       detail: signal.threadLabel,
-      id:
-        `codex-invalid-id-recovery:codex:${signal.threadId}:${signal.turnId}`
-        + (signal.instanceId ? `:instance:${signal.instanceId}` : ""),
+      id: recoveryNoticeId(signal.threadId, signal.turnId, signal.instanceId),
       message: signal.failureMessage,
       threadLink: {
         backend: "codex" as const,
@@ -166,6 +185,7 @@ export function resolveBackendErrorNotice(
     return {
       autoDismiss: false,
       id: turnFailureNoticeId(signal),
+      backendErrorScope: systemErrorNoticeId(signal),
       ...(signal.onDismiss ? { onDismiss: signal.onDismiss } : {}),
       title: context?.automationName
         ? "Automation failed"
@@ -174,7 +194,7 @@ export function resolveBackendErrorNotice(
           : signal.block
             ? "Turn blocked by content filter"
             : codexHardwareKeySignIn ? "Codex sign-in required"
-              : cyberRefusal ? "Codex flagged a cybersecurity risk" : "Turn failed",
+              : cyberRefusal ? "Codex refused this turn" : "Turn failed",
       ...(originLabel
         ? { status: { label: originLabel, state: "error" as const } }
         : {}),
@@ -219,20 +239,7 @@ export function resolveBackendErrorNotice(
 
   // Same-thread turn/failed already on screen carries the richer message —
   // don't replace it with the generic system-error copy.
-  const sameThreadTurnFailedPrefix = `turn-failed:${signal.backend}:${signal.threadId}:`;
-  const sameThreadCodexRecoveryPrefix =
-    `codex-invalid-id-recovery:codex:${signal.threadId}:`;
-  if (
-    current
-    && current.threadLink?.instanceId === signal.instanceId
-    && (
-      current.id.startsWith(sameThreadTurnFailedPrefix)
-      || (
-        signal.backend === "codex"
-        && current.id.startsWith(sameThreadCodexRecoveryPrefix)
-      )
-    )
-  ) {
+  if (current && matchesBackendDetail(signal, current)) {
     return current;
   }
 
@@ -241,7 +248,7 @@ export function resolveBackendErrorNotice(
     : signal.originLabel;
   return {
     autoDismiss: false,
-    id: systemErrorNoticeId(signal),
+    id: systemErrorNoticeId(signal, signal.turnId),
     title: signal.errorNoticeContext?.automationName
       ? "Automation backend error" : "Agent backend error",
     ...(originLabel
