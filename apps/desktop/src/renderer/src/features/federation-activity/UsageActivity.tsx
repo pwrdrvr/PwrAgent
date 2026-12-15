@@ -725,15 +725,15 @@ export function UsageActivity({ desktopApi, initialProvider, onLensChange }: {
 
   const effectiveResultsHeight = dragHeightRef.current ?? resultsHeight;
 
-  const lens = <div className="usage-segmented usage-lens" role="group" aria-label="Usage view">
+  const usageLens = <div className="usage-segmented usage-lens" role="group" aria-label="Usage view">
     <button type="button" aria-pressed={!savings} onClick={() => showLens(false)}>Limits and spend</button>
     <button type="button" aria-pressed={savings} onClick={() => showLens(true)}>Savings</button>
   </div>;
-  if (savings) return <UsageSavingsView desktopApi={desktopApi} lens={lens} />;
+  if (savings) return <UsageSavingsView desktopApi={desktopApi} lens={usageLens} />;
 
   return <div className="usage-workspace" aria-label="Usage Activity" aria-busy={pending}>
     <div className="usage-controls" title={`Times in ${LOCAL_TIME_ZONE}`}>
-      {lens}
+      {usageLens}
       <div className="usage-instances" role="group" aria-label="Instances">
         {sources.map((source) => {
           const id = sourceId(source.target);

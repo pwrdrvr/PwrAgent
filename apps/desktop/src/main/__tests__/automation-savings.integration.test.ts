@@ -87,6 +87,33 @@ it("short circuits quiet profiles, then classifies only eight recurring clusters
       expect(summary.structuredContent).toMatchObject({ measuredTokens: 900, measuredUsd: 40.00032, topScripts: [] });
       expect((await call("automation_savings_summary", { days: 365 })).isError).toBe(true);
     });
+    const late = { ...actor, turnId: "late" };
+    const saved = store.savings();
+    saved.record("workflow:late", {
+      kind: "workflow", slug: "late", runId: "late", units: 1, measuredMicros: 0, estimatedMicros: 500000, at: Date.now(),
+    }, late);
+    const insert = db.raw.prepare(`INSERT INTO thread_usage_lines
+      (usage_line_id, backend, thread_id, turn_id, provider, source, scope, status, created_at,
+       completed_at, updated_at, input_tokens, cached_input_tokens, uncached_input_tokens,
+       output_tokens, reasoning_output_tokens, total_tokens, price_status, currency,
+       uncached_input_cost_micros, cached_input_cost_micros, output_cost_micros, total_cost_micros)
+      VALUES (?, 'codex', 'operator', ?, 'openai', 'live', 'turn', 'finalized', ?, ?, ?,
+        10, 2, 8, 3, 1, 13, 'priced', 'USD', 8, 2, 3, 100000)`);
+    const now = Date.now();
+    for (const turn of [late, actor]) insert.run(turn.turnId, turn.turnId, now, now, now);
+    routing.recordDownshift("fixture", actor);
+    const updated = await call("automation_savings_summary", {});
+    expect(updated.structuredContent).toMatchObject({
+      routingSavedUsd: 0.4, measuredUsd: 40.20032, estimatedUsd: 0, measuredTokens: 926,
+    });
+    // Unpriced routes are not free turns. They must still consume a slot in the read budget.
+    db.raw.prepare("UPDATE automation_savings SET at = ?").run(now - 1);
+    for (const n of [16, 32, 64]) {
+      for (let i = 0; i < n; i++) routing.recordDownshift("pending", { ...actor, turnId: "pending-" + i });
+      const sample = saved.read(0, Date.now(), 8);
+      expect(sample).toHaveLength(8);
+      expect(sample.every((row) => row.units === 0)).toBe(true);
+    }
     const plan = db.raw.prepare("EXPLAIN QUERY PLAN " + savingsWindowSql).all(0, Date.now(), 20001);
     expect(JSON.stringify(plan)).toContain("automation_savings_window");
     expect(JSON.stringify(plan)).toContain("idx_thread_usage_lines_turn");

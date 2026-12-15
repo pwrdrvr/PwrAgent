@@ -16,7 +16,8 @@ export type SavingsTurn = { backend: string; threadId: string; turnId: string };
 // Late pricing replaces a reservation, even after the workflow owner exits.
 // Look up only the finalized turn, never a request snapshot or cumulative line.
 export const savingsWindowSql = `
-  SELECT s.at, s.kind, s.slug, s.run_id AS runId, s.units,
+  SELECT s.at, s.kind, s.slug, s.run_id AS runId,
+    CASE WHEN s.kind = 'routing' AND l.usage_line_id IS NULL THEN 0 ELSE s.units END AS units,
     s.measured + COALESCE(l.total_cost_micros, 0) AS measuredMicros,
     CASE WHEN l.usage_line_id IS NULL THEN s.estimated ELSE 0 END AS estimatedMicros,
     s.tokens + COALESCE(l.total_tokens, 0) AS tokens
@@ -29,7 +30,7 @@ export const savingsWindowSql = `
       AND u.total_cost_micros >= 0
     ORDER BY u.updated_at DESC, u.usage_line_id DESC LIMIT 1
   )
-  WHERE s.at BETWEEN ? AND ? AND (s.kind != 'routing' OR l.usage_line_id IS NOT NULL)
+  WHERE s.at BETWEEN ? AND ?
   ORDER BY s.at DESC, s.id DESC LIMIT ?
 `;
 
@@ -65,10 +66,11 @@ export class AutomationSavingsStore implements SavingsReader {
         SELECT backend, thread_id, total_cost_micros FROM recent
         WHERE status = 'finalized' AND scope = 'turn' AND completed_at BETWEEN ?1 AND ?2
           AND currency = 'USD' AND price_status != 'unpriced'
+      ), window AS MATERIALIZED (
+        SELECT kind, slug, run_id, measured, estimated, tokens, backend, thread_id, turn_id
+        FROM automation_savings WHERE at BETWEEN ?1 AND ?2 ORDER BY at DESC, id DESC LIMIT 2048
       ), history AS MATERIALIZED (
-        SELECT slug, run_id, measured, estimated, tokens, backend, thread_id, turn_id
-        FROM automation_savings WHERE at BETWEEN ?1 AND ?2 AND kind = 'workflow' AND slug != 'dreaming'
-        ORDER BY at DESC, id DESC LIMIT 512
+        SELECT * FROM window WHERE kind = 'workflow' AND slug != 'dreaming' LIMIT 512
       )
       SELECT * FROM (
       SELECT 'token_miser' AS source, name AS slug, COUNT(*) AS runs, SUM(tokens) AS tokens, 0 AS micros
