@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { stackAutomationGates, stackDispatchBlock } from "@pwragent/shared/stacks/stack-automation";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
 import { buildTurnUserMessageOriginId } from "../app-server/thread-transcript-helpers";
+import { setProviderAutomationPoliciesResolver } from "../settings/provider-automation-policy-service";
 import { StateDb } from "../state/state-db";
 import { getReviewAutoFixRuns, readReviewAutoFixStatus, resetReviewAutoFixArmingForTests } from "../thread-reviews/review-auto-fix";
 import { installThreadTodoRuntime, resetThreadTodoServiceForTests } from "../thread-todos/thread-todo-runtime";
@@ -53,7 +54,8 @@ const findings = {
 describe("review Auto-fix handoff", () => {
   afterEach(() => vi.restoreAllMocks());
 
-  it.each([false, true])("continues the tool request after the final successful turn (findings=%s)", async (hasFindings) => {
+  it.each(["clean", "findings", "restricted after fix"])("handles the final review turn (%s)", async (scenario) => {
+    const hasFindings = scenario !== "clean";
     const temp = createTempStateDb("pwragent-review-continuation-");
     db = StateDb.open(temp.dbPath);
     const client = new MockBackendClient({
@@ -83,6 +85,14 @@ describe("review Auto-fix handoff", () => {
       expect(result).toMatchObject({ success: true });
       await client.emit(completed("request"));
       await vi.waitFor(() => expect(readReviewAutoFixStatus(thread).armedTurnIds).toEqual([reviewTurnId]));
+      const warnings: string[] = [];
+      registry.onEvent(({ notification }) => {
+        if (notification.method === "warning"
+          && notification.params.threadId === thread.threadId
+          && typeof notification.params.message === "string") {
+          warnings.push(notification.params.message);
+        }
+      });
       const artifact = structuredClone(findings);
       if (!hasFindings) artifact.params.item.reviewOutput.findings = [];
       await client.emit(artifact);
@@ -91,12 +101,23 @@ describe("review Auto-fix handoff", () => {
       if (hasFindings) {
         await vi.waitFor(() => expect(client.startTurnCalls).toHaveLength(1));
         expect(client.startTurnCalls[0]?.input[0]).toMatchObject({ text: expect.stringContaining("Preserve the draft") });
+        if (scenario === "restricted after fix") {
+          setProviderAutomationPoliciesResolver(() => ({
+            codex: { provider: "codex", mode: "require_human_dispatch" },
+          }));
+        }
         await client.emit(completed("repair"));
+      }
+      if (scenario === "restricted after fix") {
+        await vi.waitFor(() => expect(warnings).toContainEqual(expect.stringContaining("Make a PR")));
+        expect(client.startTurnCalls).toHaveLength(1);
+        return;
       }
       await vi.waitFor(() => expect(client.startTurnCalls).toHaveLength(hasFindings ? 2 : 1));
       expect(client.startTurnCalls.at(-1)?.input[0]).toMatchObject({ text: "Make a PR" });
       await client.emit(completed("resume"));
     } finally {
+      setProviderAutomationPoliciesResolver(undefined);
       resetThreadTodoServiceForTests();
       resetReviewAutoFixArmingForTests();
       await registry.close();

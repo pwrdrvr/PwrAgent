@@ -1,3 +1,4 @@
+import { setProviderAutomationPoliciesResolver } from "../settings/provider-automation-policy-service";
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
@@ -86,6 +87,51 @@ describe("review auto-fix dispatcher", () => {
     arming.turnEnded(THREAD, "current", true);
     arming.turnEnded(THREAD, "current", true);
     expect(sends).toEqual(["report findings"]);
+  });
+
+  it("selects the accepted artifact among early deliveries regardless of acknowledgement order", () => {
+    for (const terminalFirst of [false, true]) {
+      for (const order of [["stale", "current"], ["current", "stale"]]) {
+        const arming = new ReviewAutoFixArming();
+        const start = arming.starting(THREAD, "auto-fix", "resume");
+        const sends: string[] = [];
+        for (const id of order) {
+          arming.takeOnCompletion(THREAD, id, undefined, (text, fix) => sends.push([id, text, fix].join("/")));
+          arming.takeOnCompletion(THREAD, id, undefined, () => sends.push("duplicate"));
+        }
+        if (terminalFirst) arming.turnEnded(THREAD, "current", true);
+        expect(sends).toEqual([]);
+        start.accepted("current");
+        arming.turnEnded(THREAD, "current", true);
+        expect(sends).toEqual(["current/resume/true"]);
+      }
+    }
+  });
+
+  it("reports the unsent instruction when the parent requires manual dispatch", async () => {
+    const warnings: string[] = [];
+    const sends: string[] = [];
+    const dispatcher = new ReviewAutoFixDispatcher({
+      getReview: () => makeReview("review"),
+      isThreadArchived: () => false,
+      submitTurn: async ({ input }) => { sends.push(input[0].text); },
+      submitTurnIfIdle: async () => { throw new Error("unexpected admission"); },
+      recordRun: () => {},
+      onContinuationBlocked: (_thread, message) => warnings.push(message),
+    });
+    try {
+      setProviderAutomationPoliciesResolver(() => ({
+        codex: { provider: "codex", mode: "require_human_dispatch" },
+      }));
+      dispatcher.onSuccessfulReview(makeReview("wait"), "turn", "Make a PR", false);
+      dispatcher.onSuccessfulReview(makeReview("fix"), "turn", "Publish after fixes", true);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(sends).toEqual([]);
+      expect(warnings).toEqual([expect.stringContaining("Make a PR"), expect.stringContaining("Publish after fixes")]);
+    } finally {
+      setProviderAutomationPoliciesResolver(undefined);
+      dispatcher.dispose();
+    }
   });
 
   it("models late acknowledgements, failed turns and duplicate queue outcomes", async () => {

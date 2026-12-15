@@ -3588,6 +3588,14 @@ export class ManagedReviewService {
       if (isAlreadyReviewed(prepared.target)) {
         return this.agentReviewRefused("already_reviewed");
       }
+      if (request.args.continuation && evaluateDesktopProviderAutomationPolicy({
+        provider: backend, callerOrigin: "automation",
+      }).decision === "require_human_dispatch") {
+        return threadOrchestrationFailure(
+          "forbidden",
+          `${providerAutomationDisplayName(backend)} requires manual dispatch on this thread. No review was scheduled. Retry without continuation and ask the operator to send the next instruction after review.`,
+        );
+      }
       const operatorTurn = isOperatorTurn();
       this.host().assertThreadOwnership();
       const claimRefusal = this.context.stores.reviews.claimAgentReview({

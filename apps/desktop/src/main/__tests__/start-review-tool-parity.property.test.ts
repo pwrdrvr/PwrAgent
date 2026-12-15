@@ -584,6 +584,30 @@ describe("start_review tool boundary parity and option forwarding", () => {
       expect(rejectedNative).toMatchObject({ isError: true });
       expect(JSON.stringify(rejectedNative)).toContain("pwragent-sub-agent");
 
+      // A permitted reviewer cannot wake a restricted parent. Refusal must
+      // leave this turn free to request the review without a continuation.
+      setProviderAutomationPoliciesResolver(() => ({
+        codex: { provider: "codex", mode: "require_human_dispatch" },
+      }));
+      try {
+        const blocked = await callRegistryMcpTool({
+          registry,
+          backend: "codex",
+          threadId: "codex-parent",
+          turnId: "turn-1",
+          tool: "start_review",
+          args: {
+            reviewBackend: "acp:kimi",
+            continuation: "Make a PR",
+            target: { type: "uncommittedChanges" },
+          },
+        });
+        expect(blocked).toMatchObject({ isError: true, structuredContent: { code: "forbidden" } });
+        expect(JSON.stringify(blocked)).toContain("without continuation");
+      } finally {
+        setProviderAutomationPoliciesResolver(undefined);
+      }
+
       const scheduled = await callRegistryMcpTool({
         registry,
         backend: "codex",

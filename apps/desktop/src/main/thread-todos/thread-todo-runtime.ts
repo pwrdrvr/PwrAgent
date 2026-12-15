@@ -447,6 +447,11 @@ export function installThreadTodoRuntime(params: {
     submitTurnIfIdle: (request) => registry.submitTurnIfIdle(request),
     recordRun: (thread, reviewId, event) => reviewAutoFixRuns.record(thread, reviewId, event),
     onHeld: (thread, reason) => threadTodoLog.debug("review Auto-fix held", { threadId: thread.threadId, reason }),
+    onContinuationBlocked: ({ backend, threadId }, message) => {
+      void registry.publishLocalEvent({
+        backend, notification: { method: "warning", params: { threadId, message } },
+      }).catch((error) => threadTodoLog.warn("could not publish review continuation warning", { threadId, error }));
+    },
     onSendFailed: (thread, error) => threadTodoLog.warn("could not send a review's auto-fix", { error, threadId: thread.threadId }),
   });
   readDefaultMergeMethod = params.readDefaultMergeMethod;

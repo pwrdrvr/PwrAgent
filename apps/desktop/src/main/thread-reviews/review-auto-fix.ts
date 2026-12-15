@@ -15,6 +15,8 @@ import { autoFixReviewFindingsPrompt, orderReviewItems } from "../../shared/revi
 
 export type ReviewAutoFixThread = { backend: AppServerBackendKind; threadId: string };
 
+type ReviewSuccess = (text: string, fix: boolean) => void;
+
 /** One review start on a thread, armed or not. */
 type Start = {
   autoFix: boolean;
@@ -22,7 +24,8 @@ type Start = {
   landedTurnId?: string;
   landed?: boolean;
   continuation?: string;
-  onSuccess?: (text: string, fix: boolean) => void;
+  onSuccess?: ReviewSuccess;
+  provisional?: Map<string, ReviewSuccess>;
 };
 
 /** One review start: accepted with the backend's turn id, or refused. */
@@ -105,12 +108,12 @@ export class ReviewAutoFixArming {
         settled = true;
         const current = this.starts.get(key) ?? [];
         if (!current.includes(start)) return;
-        // Until acceptance the oldest start is only a provisional match.
-        // Never resume from a stale artifact belonging to a different turn.
-        if (start.continuation && start.landedTurnId && start.landedTurnId !== turnId) {
-          start.landed = false;
-          start.landedTurnId = undefined;
-          start.onSuccess = undefined;
+        // Only the acknowledgement identifies which early artifact belongs
+        // to this start. Drop all other candidates, including their closures.
+        if (start.provisional) {
+          start.onSuccess = start.provisional.get(turnId);
+          start.landed = start.onSuccess !== undefined;
+          start.provisional = undefined;
         }
         const ended = this.endedWhilePending.get(key);
         if (ended?.has(turnId)) {
@@ -165,9 +168,14 @@ export class ReviewAutoFixArming {
         ?? (relatedTurnId === undefined ? undefined : starts.find((entry) => matchesTurn(entry, relatedTurnId)))
         ?? starts.find((entry) => entry.turnId === undefined && !entry.landed);
       if (!start || start.landed) return false;
+      const landedId = relatedTurnId ?? turnId;
+      if (start.turnId === undefined && start.continuation && onSuccess && landedId !== undefined) {
+        const candidates = start.provisional ??= new Map<string, ReviewSuccess>();
+        if (!candidates.has(landedId)) candidates.set(landedId, onSuccess);
+        return false;
+      }
       start.landed = true;
       if (start.turnId === undefined) {
-        const landedId = relatedTurnId ?? turnId;
         if (landedId !== undefined) start.landedTurnId = landedId;
       }
       // A continuation requires a valid artifact AND successful termination.
@@ -401,6 +409,7 @@ export type ReviewAutoFixDispatcherDeps = {
   ) => Promise<{ status: string }>;
   recordRun: (thread: ReviewAutoFixThread, reviewId: string, event: ReviewAutoFixRunEvent) => void;
   onHeld?: (thread: ReviewAutoFixThread, reason: string) => void;
+  onContinuationBlocked?: (thread: ReviewAutoFixThread, message: string) => void;
   onSendFailed?: (thread: ReviewAutoFixThread, reason: string) => void;
   now?: () => number;
 };
@@ -502,17 +511,30 @@ export class ReviewAutoFixDispatcher {
     if (status === "terminal" && terminalStatus === "turn/completed") this.resume(thread, next.text);
   }
 
+  private dispatchBlocked(thread: ReviewAutoFixThread, text: string | undefined, needsFix: boolean): boolean {
+    const policy = evaluateDesktopProviderAutomationPolicy({
+      provider: thread.backend, callerOrigin: "automation",
+    });
+    if (policy.decision !== "require_human_dispatch") return false;
+    if (!text) return true;
+    const next = needsFix ? "Run Auto-fix manually, then send" : "Send";
+    this.deps.onContinuationBlocked?.(thread,
+      `The review continuation requires manual dispatch on ${thread.backend}. ${next} this instruction in this thread: ${text}`);
+    return true;
+  }
+
   private resume(thread: ReviewAutoFixThread, text: string): void {
     if (this.disposed || this.deps.isThreadArchived(thread)) return;
-    if (evaluateDesktopProviderAutomationPolicy({
-      provider: thread.backend, callerOrigin: "automation",
-    }).decision === "require_human_dispatch") return;
+    if (this.dispatchBlocked(thread, text, false)) return;
     // Ordinary queued automation, with no Auto-fix origin to re-trigger this handoff.
     void this.deps.submitTurn({
       backend: thread.backend, threadId: thread.threadId,
       origin: "automation", messageOrigin: { kind: "pwragent" },
       input: [{ type: "text", text }],
-    }).catch((error) => this.deps.onSendFailed?.(thread, String(error)));
+    }).catch((error) => {
+      this.deps.onSendFailed?.(thread, String(error));
+      this.deps.onContinuationBlocked?.(thread, `Could not start the review continuation. Send this instruction manually: ${text}`);
+    });
   }
 
   onReviewLanded(id: string, thread: ReviewAutoFixThread, reviewTurnId: string | undefined): void {
@@ -736,6 +758,10 @@ export class ReviewAutoFixDispatcher {
       const reason = error instanceof Error ? error.message : String(error);
       const review = this.deps.getReview(id);
       if (!review) return;
+      if (pending?.continuation) {
+        this.deps.onContinuationBlocked?.(review,
+          `Auto-fix could not start. Resolve the findings, then send this instruction manually: ${pending.continuation}`);
+      }
       this.deps.onSendFailed?.(review, reason);
       this.deps.recordRun(review, id, { kind: "sendFailed", reason, at: this.now() });
     } finally {
@@ -813,11 +839,7 @@ export class ReviewAutoFixDispatcher {
       this.cancelReview(pending);
       return;
     }
-    const providerPolicy = evaluateDesktopProviderAutomationPolicy({
-      provider: current.backend,
-      callerOrigin: "automation",
-    });
-    if (providerPolicy.decision === "require_human_dispatch") {
+    if (this.dispatchBlocked(current, pending.continuation, true)) {
       this.cancelReview(pending);
       return;
     }
