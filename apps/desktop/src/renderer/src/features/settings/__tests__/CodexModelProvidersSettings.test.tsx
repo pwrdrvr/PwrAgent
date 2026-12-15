@@ -9,6 +9,7 @@ import type {
 import type {
   CodexModelProviderImportScan,
   CodexModelProviderSettings,
+  CodexModelProviderTestResult,
   DesktopCodexModelProvider,
 } from "@pwragent/shared/codex-model-providers";
 import type { DesktopSettingsSnapshot } from "@pwragent/shared/contracts/settings";
@@ -83,7 +84,7 @@ function renderSettings(
       models: { codex: { providers } },
     } as unknown as DesktopSettingsSnapshot),
   }));
-  const testCodexModelProvider = vi.fn(async () => ({
+  const testCodexModelProvider = vi.fn(async (): Promise<CodexModelProviderTestResult> => ({
     models: { ok: true, count: 4 },
     responses: { ok: false, model: "glm-5.3-abliterated", error: "HTTP 404" },
     latencyMs: 120,
@@ -1166,5 +1167,109 @@ describe("CodexModelProvidersSettings", () => {
     ).toEqual([
       "OpenCode · built-in default model",
     ]);
+  });
+
+  it("pre-fills Runs on from Test connection verdict and saves harnesses when narrowed", async () => {
+    const onSave = vi.fn(async () => true);
+    const onRefresh = vi.fn(async () => undefined);
+    const testCodexModelProvider = vi.fn(async (): Promise<CodexModelProviderTestResult> => ({
+      models: { ok: true, count: 1, items: [{ id: "deepseek-v4" }] },
+      responses: { ok: false, model: "deepseek-v4", error: "HTTP 404" },
+      chatCompletions: { ok: true, model: "deepseek-v4", latencyMs: 32, reasoningContent: true },
+      latencyMs: 25,
+    }));
+    render(
+      <ModelProvidersSettings
+        harness="opencode"
+        desktopApi={{ testCodexModelProvider } as unknown as DesktopApi}
+        providers={[]}
+        saving={false}
+        onRefresh={onRefresh}
+        onSave={onSave}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Provider name" }), { target: { value: "DeepSeek" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Base URL" }), { target: { value: "https://api.deepseek.example/v1" } });
+
+    const runsOnGroup = screen.getByRole("radiogroup", { name: "Runs on" });
+    expect(within(runsOnGroup).getByRole("radio", { name: "Both" })).toHaveAttribute("aria-checked", "true");
+
+    fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+    await waitFor(() => {
+      expect(within(runsOnGroup).getByRole("radio", { name: "OpenCode" })).toHaveAttribute("aria-checked", "true");
+    });
+    expect(screen.getByText(/Pre-filled from Test connection/u)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Add and reconnect" }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+    expect(onSave).toHaveBeenCalledWith([
+      expect.objectContaining({
+        id: "deepseek",
+        name: "DeepSeek",
+        baseUrl: "https://api.deepseek.example/v1",
+        harnesses: ["opencode"],
+      }),
+    ]);
+  });
+
+  it("pre-fills Runs on to Codex when /responses passes and /chat/completions fails, and respects manual override", async () => {
+    const { onSave, testCodexModelProvider } = renderSettings([]);
+    testCodexModelProvider.mockResolvedValue({
+      models: { ok: true, count: 1, items: [{ id: "o4-mini" }] },
+      responses: { ok: true, model: "o4-mini" },
+      chatCompletions: { ok: false, model: "o4-mini", error: "HTTP 404" },
+      latencyMs: 18,
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Provider name" }), { target: { value: "ResponsesOnly" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Base URL" }), { target: { value: "https://api.responses.example/v1" } });
+
+    const runsOnGroup = screen.getByRole("radiogroup", { name: "Runs on" });
+    fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+    await waitFor(() => {
+      expect(within(runsOnGroup).getByRole("radio", { name: "Codex" })).toHaveAttribute("aria-checked", "true");
+    });
+
+    // Manually choosing Both overrides the suggestion and is not clobbered by a re-test.
+    fireEvent.click(within(runsOnGroup).getByRole("radio", { name: "Both" }));
+    expect(within(runsOnGroup).getByRole("radio", { name: "Both" })).toHaveAttribute("aria-checked", "true");
+    expect(screen.queryByText(/Pre-filled from Test connection/u)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+    await waitFor(() => expect(testCodexModelProvider).toHaveBeenCalledTimes(2));
+    expect(within(runsOnGroup).getByRole("radio", { name: "Both" })).toHaveAttribute("aria-checked", "true");
+
+    fireEvent.click(screen.getByRole("button", { name: "Add and reconnect" }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+    const saved = (onSave.mock.calls as unknown as [Array<{ id: string; harnesses?: string[] }>][])[0]![0]![0]!;
+    expect(saved.id).toBe("responsesonly");
+    // Default Both omits `harnesses` for backwards compatibility with older configs.
+    expect(saved.harnesses).toBeUndefined();
+  });
+
+  it("loads saved explicit harnesses in the editor and keeps them intact across Test connection", async () => {
+    const openCodeProvider: DesktopCodexModelProvider = {
+      ...refuseless,
+      harnesses: ["opencode"],
+    };
+    const { testCodexModelProvider } = renderSettings([openCodeProvider]);
+    testCodexModelProvider.mockResolvedValue({
+      models: { ok: true, count: 1, items: [{ id: "glm-5.3-abliterated" }] },
+      responses: { ok: true, model: "glm-5.3-abliterated" },
+      chatCompletions: { ok: true, model: "glm-5.3-abliterated" },
+      latencyMs: 20,
+    });
+
+    expect(screen.getByText("OpenCode only")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    const runsOnGroup = screen.getByRole("radiogroup", { name: "Runs on" });
+    expect(within(runsOnGroup).getByRole("radio", { name: "OpenCode" })).toHaveAttribute("aria-checked", "true");
+
+    fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+    await waitFor(() => expect(testCodexModelProvider).toHaveBeenCalledTimes(1));
+    expect(within(runsOnGroup).getByRole("radio", { name: "OpenCode" })).toHaveAttribute("aria-checked", "true");
   });
 });

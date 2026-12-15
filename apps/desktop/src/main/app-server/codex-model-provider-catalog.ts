@@ -3,6 +3,7 @@ import {
   BONSAI_2_27B_DISPLAY_NAME,
   BONSAI_2_27B_MODEL_ID,
   evaluateCodexModelProviderTestVerdict,
+  filterProvidersForHarness,
   formatCodexProviderModelId,
   formatProviderConnectionError,
   parseCodexProviderCatalogModel,
@@ -256,7 +257,7 @@ export class CodexModelProviderCatalog {
 
   async listModelOptions(): Promise<BackendModelOption[]> {
     const generation = this.discoveryGeneration;
-    const providers = this.options.resolveProviders();
+    const providers = filterProvidersForHarness(this.options.resolveProviders(), "codex");
     if (providers.length === 0) return [];
     const keys = await this.options.resolveKeys().catch((): Record<string, string> => ({}));
     const perProvider = await Promise.all(providers.map(async (provider) => {
@@ -269,7 +270,7 @@ export class CodexModelProviderCatalog {
   }
 
   /**
-   * Each configured provider's listed models plus those its last successful
+   * Each Codex-enabled provider's listed models plus those its last successful
    * read of its current base URL found, with each provider's catalog state,
    * from one read of the provider list and without reading any endpoint. A
    * summary published without a Codex model read (before discovery, after a
@@ -277,7 +278,7 @@ export class CodexModelProviderCatalog {
    * these.
    */
   knownCatalog(): { models: BackendModelOption[]; states: CodexModelProviderCatalogState[] } {
-    const providers = this.options.resolveProviders();
+    const providers = filterProvidersForHarness(this.options.resolveProviders(), "codex");
     return {
       models: providers.flatMap((provider) =>
         providerModelOptions(provider, this.currentRead(provider)?.discovery?.models ?? [])),
@@ -286,11 +287,23 @@ export class CodexModelProviderCatalog {
   }
 
   /**
-   * What each configured provider's last catalog read found, in configured
+   * What each Codex-enabled provider's last catalog read found, in configured
    * order. It never reads an endpoint itself; `listModelOptions` does.
    */
   catalogStates(): CodexModelProviderCatalogState[] {
-    return this.options.resolveProviders().map((provider) => this.catalogState(provider));
+    return filterProvidersForHarness(this.options.resolveProviders(), "codex")
+      .map((provider) => this.catalogState(provider));
+  }
+
+  /**
+   * Cached catalog states for an explicit provider list without filtering to
+   * Codex-only providers, so OpenCode's summary can read discovery and test
+   * observations for OpenCode-only providers too.
+   */
+  catalogStatesForProviders(
+    providers: readonly CodexModelProviderSettings[],
+  ): CodexModelProviderCatalogState[] {
+    return providers.map((provider) => this.catalogState(provider));
   }
 
   /**

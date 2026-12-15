@@ -156,6 +156,7 @@
     "Name",
     "OpenAI Codex",
     "Runs locally",
+    "Runs on",
     "Share with Outposts",
     "Tool discovery"
   ],
@@ -184,6 +185,7 @@
     "List the endpoint's models",
     "Name",
     "Runs locally",
+    "Runs on",
     "Runtime",
     "Tool discovery"
   ],

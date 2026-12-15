@@ -5,6 +5,7 @@ import {
   buildCodexModelProviderConfigOverrides,
   buildCodexModelProviderShellEnvOverrides,
   codexModelProviderApiKeyEnv,
+  filterProvidersForHarness,
   type CodexModelProviderSettings,
 } from "@pwragent/shared/codex-model-providers";
 import { validateCodexConfigOverrides } from "../settings/codex-config-overrides";
@@ -40,14 +41,15 @@ export function buildCodexClientArgs(
   modelProviders: readonly CodexModelProviderSettings[] = [],
   policy?: OwnerRuntimePolicy,
 ): string[] {
+  const codexProviders = filterProvidersForHarness(modelProviders, "codex");
   // A provider's env_key is named only when its key is in this spawn's
   // environment; Codex would otherwise fail every request for a missing key.
-  const providerIdsWithKeys = new Set(modelProviders
+  const providerIdsWithKeys = new Set(codexProviders
     .filter((provider) => env?.[codexModelProviderApiKeyEnv(provider.id)])
     .map((provider) => provider.id));
   const args = [
     // Provider tables first, so an operator's own override still wins.
-    ...buildCodexModelProviderConfigOverrides(modelProviders, providerIdsWithKeys)
+    ...buildCodexModelProviderConfigOverrides(codexProviders, providerIdsWithKeys)
       .flatMap((override) => ["-c", override]),
     ...validateCodexConfigOverrides(configOverrides).flatMap((override) => {
       if (policy && isOutpostManagedConfigKey(override.slice(0, override.indexOf("=")))) {

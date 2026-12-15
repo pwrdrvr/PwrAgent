@@ -188,6 +188,7 @@ import {
 import {
   attributeCodexProviderUsageLine,
   codexProviderIdOfModel,
+  providerRunsOnHarness,
   withCodexProviderSnapshotRates,
   parseCodexProviderModelId,
   type CodexModelProviderSettings,
@@ -21158,7 +21159,8 @@ export class DesktopBackendRegistry {
     const providerId = this.codexClient.modelProviderForThread?.(params.threadId)
       ?? this.codexClient.reportedModelProviderForThread?.(params.threadId);
     assertOutpostCodexProvider(providerId);
-    if (!this.resolveCodexModelProvidersFn().some((provider) => provider.id === providerId)) {
+    if (!this.resolveCodexModelProvidersFn().some((provider) =>
+      provider.id === providerId && providerRunsOnHarness(provider, "codex"))) {
       throw new Error(`Codex model provider ${providerId} is no longer configured on this Outpost.`);
     }
     const collaborationModel = params.collaborationMode?.settings?.model;
@@ -22434,7 +22436,8 @@ export class DesktopBackendRegistry {
 
   private isConfiguredCodexHelperModel(model: string | undefined): boolean {
     const providerId = model ? parseCodexProviderModelId(model).providerId : undefined;
-    return this.resolveCodexModelProvidersFn().some((provider) => provider.id === providerId);
+    return this.resolveCodexModelProvidersFn().some((provider) =>
+      provider.id === providerId && providerRunsOnHarness(provider, "codex"));
   }
 
   private listActiveCodexWorkThreadIds(): string[] {

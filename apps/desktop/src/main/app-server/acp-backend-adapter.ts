@@ -576,6 +576,7 @@ export type AcpBackendAdapterOptions = {
   resolveOpenCodeCatalogSummary?: () => {
     openCodeModelProviders: OpenCodeModelProviderCatalogState[];
     openCodeSkippedKeys: OpenCodeSkippedVaultKey[];
+    excludedProviderIds?: readonly string[];
   };
   readAntigravityUsage?: typeof readAntigravityUsage;
   antigravityUsageRoot?: string;
@@ -1241,6 +1242,31 @@ export function buildAcpLaunchpadOptions(
     ? rawModels.map(annotateOpenCodeModelOption)
     : rawModels;
   return models.length > 0 ? { models } : undefined;
+}
+
+/**
+ * Strip cached OpenCode model options belonging to configured providers whose
+ * `harnesses` setting excludes `"opencode"` so Codex-only providers drop from
+ * OpenCode's picker immediately, before OpenCode next restarts and re-probes.
+ */
+export function filterOpenCodeLaunchpadOptions(
+  launchpadOptions: BackendLaunchpadOptions | undefined,
+  excludedProviderIds: readonly string[] | undefined,
+): BackendLaunchpadOptions | undefined {
+  if (!launchpadOptions?.models || !excludedProviderIds?.length) {
+    return launchpadOptions;
+  }
+  const excluded = new Set(excludedProviderIds);
+  const filtered = launchpadOptions.models.filter((model) => {
+    const providerId = model.providerId ?? openCodeProviderIdOfModel(model.id);
+    return !providerId || !excluded.has(providerId);
+  });
+  if (filtered.length === launchpadOptions.models.length) {
+    return launchpadOptions;
+  }
+  return filtered.length > 0
+    ? { ...launchpadOptions, models: filtered }
+    : undefined;
 }
 
 export function findAcpModelConfigOption(
@@ -1923,8 +1949,12 @@ export class AcpBackendAdapter {
       const openCodeCatalog = agent.registryId === "opencode"
         ? this.options.resolveOpenCodeCatalogSummary?.()
         : undefined;
+      const launchpadOptions = agent.registryId === "opencode"
+        ? filterOpenCodeLaunchpadOptions(withStatus.launchpadOptions, openCodeCatalog?.excludedProviderIds)
+        : withStatus.launchpadOptions;
       summaries.push({
         ...withStatus,
+        ...(launchpadOptions !== undefined ? { launchpadOptions } : {}),
         ...this.quotaHolds.summary(agent.backendId, account),
         ...(openCodeCatalog?.openCodeModelProviders.length
           ? { openCodeModelProviders: openCodeCatalog.openCodeModelProviders }
@@ -2823,10 +2853,15 @@ export class AcpBackendAdapter {
       return undefined;
     }
     const agent = this.acpAgentStore?.getInstalledAgent(backend);
-    return buildAcpLaunchpadOptions(
+    const options = buildAcpLaunchpadOptions(
       agent?.runtimeCapabilities,
       agent?.registryId,
     );
+    if (agent?.registryId === "opencode") {
+      const excluded = this.options.resolveOpenCodeCatalogSummary?.().excludedProviderIds;
+      return filterOpenCodeLaunchpadOptions(options, excluded);
+    }
+    return options;
   }
 
   async readReplay(
