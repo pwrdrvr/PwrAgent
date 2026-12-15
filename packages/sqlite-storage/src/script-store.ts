@@ -64,17 +64,19 @@ export class ScriptStore implements ScriptStorePort {
   finish(scope: string, record: ScriptRunRecord, changes: ReadonlyMap<string, string | null>): void {
     const db = this.state.raw;
     // Never store script output, agent answers, error text or log bodies in the profile DB.
-    const { runId, slug, version, status, durationMs, toolCallCount, decisionCallCount, agentPromptCount, frontierCostMicros } = record;
-    const metadata = { runId, slug, version, status, durationMs, toolCallCount, decisionCallCount, agentPromptCount, frontierCostMicros };
+    const { runId, slug, version, status, durationMs, toolCallCount, decisionCallCount, agentPromptCount, frontierCostMicros, decisionSpend } = record;
+    const metadata = { runId, slug, version, status, durationMs, toolCallCount, decisionCallCount, agentPromptCount, frontierCostMicros, decisionSpend };
     db.transaction(() => {
-      if (status === "succeeded" || status === "no_op") {
-        // A workflow accounts for its own steps. Do not credit the same action twice.
-        if (!record.workflow && !agentPromptCount) {
-          new AutomationSavingsStore(this.state).record("script:" + runId, {
-            at: Date.now(), kind: "script", slug, runId, units: 1,
-            measuredMicros: 0, estimatedMicros: 0, ...record.decisionSpend,
-          });
-        }
+      const successful = status === "succeeded" || status === "no_op";
+      const units = successful && !agentPromptCount ? 1 : 0;
+      // Workflow steps earn credit in their parent. Paid decisions survive even a rolled-back script.
+      if (decisionSpend || (units && !record.workflow)) {
+        new AutomationSavingsStore(this.state).record("script:" + runId, {
+          at: Date.now(), kind: "script", slug, runId, units: record.workflow ? 0 : units,
+          measuredMicros: 0, estimatedMicros: 0, ...decisionSpend,
+        });
+      }
+      if (successful) {
         for (const [key, value] of changes) {
           if (value === null) db.prepare("DELETE FROM script_kv WHERE scope = ? AND key = ?").run(scope, key);
           else db.prepare("INSERT OR REPLACE INTO script_kv (scope, key, value) VALUES (?, ?, ?)").run(scope, key, value);

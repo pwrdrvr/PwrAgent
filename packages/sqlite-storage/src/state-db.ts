@@ -3357,6 +3357,9 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
     db.exec(RESEARCH_SCHEMA);
     db.exec(SCRIPT_SCHEMA);
     db.exec(WORKFLOW_GRAPH_SCHEMA);
+    if (!tableColumnExists(db, "factory_workflow_runs", "turn_ids_json")) {
+      db.exec("ALTER TABLE factory_workflow_runs ADD COLUMN turn_ids_json TEXT NOT NULL DEFAULT '[]'");
+    }
     db.exec(AUTOMATION_SAVINGS_SCHEMA);
     ensureResearchProjections(db);
     // Profiles that created the table before decisions could run on Jev or a
@@ -4996,6 +4999,7 @@ function tableColumnExists(
     | "automations"
     | "factory_publications"
     | "factory_standing_jobs"
+    | "factory_workflow_runs"
     | "openai_decision_versions"
     | "pr_lookup_cache"
     | "pr_status_cache"
@@ -5110,6 +5114,7 @@ function readTableInfo(
     | "automations"
     | "factory_publications"
     | "factory_standing_jobs"
+    | "factory_workflow_runs"
     | "openai_decision_versions"
     | "pr_lookup_cache"
     | "pr_status_cache"
@@ -5147,6 +5152,8 @@ function readTableInfo(
       return db.prepare("PRAGMA table_info(factory_publications)").all() as Array<{ name: string }>;
     case "factory_standing_jobs":
       return db.prepare("PRAGMA table_info(factory_standing_jobs)").all() as Array<{ name: string }>;
+    case "factory_workflow_runs":
+      return db.prepare("PRAGMA table_info(factory_workflow_runs)").all() as Array<{ name: string }>;
     case "pr_lookup_cache":
       return db.prepare("PRAGMA table_info(pr_lookup_cache)").all() as Array<{
         name: string;

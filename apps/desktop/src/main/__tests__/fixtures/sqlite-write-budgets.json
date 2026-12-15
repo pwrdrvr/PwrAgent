@@ -1,5 +1,6 @@
 {
   "project-move-migrate": {"commits": 1, "note": "One project move migrates redirects, launchpad, directory overlay, git status, and thread overlays in a single SQLite transaction.", "observedWalBytes": 37080, "rowsChanged": 7, "statements": 8},
+  "savings-accepted": {"commits": 2, "note": "One workflow dispatch and durable turn admission before shutdown", "observedWalBytes": 24720, "rowsChanged": 3, "statements": 3},
   "savings-dreaming": {"commits": 13, "note": "One eight-item batch, two scripts and three proposed cards at checkpoint boundaries", "observedWalBytes": 206000, "rowsChanged": 29, "statements": 31},
   "savings-routing": {"commits": 1, "note": "One accepted downshift, no streaming writes", "observedWalBytes": 12360, "rowsChanged": 1, "statements": 1},
   "savings-idle": {"commits": 0, "note": "Repeated profile summary reads", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},

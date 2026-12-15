@@ -75,6 +75,8 @@ function schemaAtV80(db: StateDb): { sha256: string; objects: number; userVersio
   const compared = rows.filter(row =>
     row.tbl_name !== "owner_jobs"
     && row.tbl_name !== "automation_savings"
+    && row.tbl_name !== "automation_savings_usage"
+    && row.name !== "automation_runs_completed"
     && row.tbl_name !== "turn_routing_rules"
     && row.tbl_name !== "turn_routing_receipts"
     && row.tbl_name !== "factory_admission"
@@ -263,7 +265,7 @@ it("binds desktop adapters and state compatibility exports to one portable imple
 // These are old profile shapes already supported by the versioned ladder.
 // SQLite's schema, rather than a list of expected columns, is the oracle.
 const upgrades = [
-  { version: CURRENT_STATE_DB_USER_VERSION, sql: "DROP TABLE automation_savings" },
+  { version: CURRENT_STATE_DB_USER_VERSION, sql: "DROP TABLE automation_savings; DROP VIEW automation_savings_usage; DROP INDEX automation_runs_completed; ALTER TABLE factory_workflow_runs DROP COLUMN turn_ids_json" },
   { version: CURRENT_STATE_DB_USER_VERSION, sql: "DROP TABLE workflow_graph_versions; DROP TABLE workflow_graph_runs; DROP TABLE workflow_graph_steps" },
   { version: CURRENT_STATE_DB_USER_VERSION, sql: "DROP TABLE script_versions; DROP TABLE script_kv; DROP TABLE script_runs" },
   { version: 70, sql: "ALTER TABLE thread_usage_lines DROP COLUMN account_key" },

@@ -8,6 +8,7 @@ import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
 import {
   parseTurnRouteContext, type TurnRouteContext, type TurnRouteTags, type StoredTurnRoutingRule,
 } from "@pwragent/shared/turn-routing";
+import { getMainLogger } from "./log";
 
 export type RoutingVault = {
   readApiKeyRecords(): ApiKeyRecord[];
@@ -113,7 +114,13 @@ export class TurnRoutingService {
   accepted(request: Dispatch, turn: { backend: string; threadId: string; turnId: string }) {
     const rule = this.downshifts.get(request);
     this.downshifts.delete(request);
-    if (rule) this.storage.recordDownshift?.(rule, turn);
+    if (!rule) return;
+    try {
+      this.storage.recordDownshift?.(rule, turn);
+    } catch {
+      // An accounting failure cannot revoke a backend's acceptance.
+      getMainLogger("pwragent:turn-routing").warn("turn_downshift_accounting_failed");
+    }
   }
 
   async route(params: Dispatch, settings: Model, projectKey?: string, request = params): Promise<Model> {

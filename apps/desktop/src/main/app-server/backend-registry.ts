@@ -15245,11 +15245,7 @@ export class DesktopBackendRegistry {
         ...params, input: [...notices.map(({ text }) => ({ type: "text" as const, text })), ...params.input],
       } : params;
       const result = await this.startTurnWithoutHandoff(request);
-      try {
-        this.turnRouting?.accepted(request, result);
-      } catch {
-        backendRegistryLog.warn("turn_downshift_accounting_failed");
-      }
+      this.turnRouting?.accepted(request, result);
       for (const { id } of notices) {
         this.updateCorrespondenceStatus(params, id, { state: "started", stackDelivered: true });
       }

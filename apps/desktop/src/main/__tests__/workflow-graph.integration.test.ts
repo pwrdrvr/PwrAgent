@@ -212,6 +212,9 @@ it("runs both starters from MCP through real BB-2 scripts, BB-3 rendering and si
     expect(turns).toEqual(["rebase", "autofix"]);
     expect(git).toHaveBeenCalledWith(actor.backend, actor.threadId, pr);
     expect(reviews).toBe(2);
+    expect(db.raw.prepare(`SELECT units FROM automation_savings WHERE kind = 'workflow'
+      AND backend = ? AND thread_id = 'child' AND turn_id = 'review'`).all(actor.backend))
+      .toEqual([{ units: 1 }, { units: 1 }]);
     incorrect = true;
     expect(await run("pr-ready-to-merge", { prUrl: "fixture" })).toMatchObject({ status: "failed" });
     incorrect = false;

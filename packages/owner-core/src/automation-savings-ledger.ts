@@ -55,12 +55,23 @@ function leaders(groups: Map<string, Group>): SavingsLeader[] {
 }
 
 export function decisionSpend(value: unknown, reserved: number) {
-  const usage = (value as { usage?: { estimatedCostUsd?: number; inputTokens?: number; outputTokens?: number } })?.usage;
+  const result = value as { succeeded?: number; usage?: {
+    estimatedCostUsd?: number; inputTokens?: number; outputTokens?: number;
+    priceStatus?: string; pricedItems?: number; unpricedItems?: number;
+  } };
+  const usage = result?.usage;
   const cost = Math.round((usage?.estimatedCostUsd ?? NaN) * 1e6);
   const tokens = (usage?.inputTokens ?? 0) + (usage?.outputTokens ?? 0);
+  const priced = usage?.priceStatus !== "unavailable" && Number.isSafeInteger(cost) && cost >= 0;
+  // Batch totals can be a priced subtotal. Only release the per-item reserve
+  // for priced answers and for inputs that never produced an answer.
+  const successful = Number.isSafeInteger(result?.succeeded) ? result.succeeded! : reserved / 1000;
+  const missing = !priced ? successful
+    : usage?.pricedItems !== undefined ? Math.max(usage.unpricedItems ?? 0, successful - usage.pricedItems)
+    : usage?.priceStatus === "partial" ? usage.unpricedItems ?? successful : 0;
   return {
-    measuredMicros: Number.isSafeInteger(cost) && cost >= 0 ? cost : 0,
-    estimatedMicros: Number.isSafeInteger(cost) && cost >= 0 ? 0 : reserved,
+    measuredMicros: priced ? cost : 0,
+    estimatedMicros: Math.min(reserved, Math.max(0, missing) * 1000),
     tokens: Number.isSafeInteger(tokens) && tokens > 0 ? tokens : 0,
   };
 }

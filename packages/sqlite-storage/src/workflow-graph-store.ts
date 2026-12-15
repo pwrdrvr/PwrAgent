@@ -103,6 +103,19 @@ export class WorkflowGraphStore implements WorkflowStore {
 
   readonly savings = () => new AutomationSavingsStore(this.state);
 
+  // Record accepted spend before waiting for the terminal event. Recovery
+  // never replays a dispatched step, even if the owner died while waiting.
+  admitTurn(run: WorkflowRun, step: WorkflowStep, index: number) {
+    this.recordReceipt(run, step, index);
+  }
+
+  private recordReceipt(run: WorkflowRun, step: WorkflowStep, index: number) {
+    const receipt = step.accounting![index]!;
+    this.savings().record("workflow:" + run.id + ":" + step.seq + ":" + index, {
+      ...receipt, at: Date.now(), runId: run.id, slug: run.frames[0]!.slug, kind: "workflow",
+    }, receipt.turn);
+  }
+
   save(run: WorkflowRun, ...steps: WorkflowStep[]) {
     const db = this.state.raw;
     const revision = run.revision + 1;
@@ -123,14 +136,9 @@ export class WorkflowGraphStore implements WorkflowStore {
           db.prepare("UPDATE workflow_graph_runs SET owner = ?, revision = ?, active = ?, summary = ?, checkpoint = ? WHERE id = ?")
             .run(process.pid, revision, active, summary, checkpoint, run.id);
         }
-        const savings = new AutomationSavingsStore(this.state);
         const completed = active || steps.length ? steps : run.frames.flatMap((f) => f.step ?? []);
         for (const step of completed) {
-          for (const [index, receipt] of (step.accounting ?? []).entries()) {
-            savings.record("workflow:" + run.id + ":" + step.seq + ":" + index, {
-              ...receipt, at: Date.now(), runId: run.id, slug: run.frames[0]!.slug, kind: "workflow",
-            }, receipt.turn);
-          }
+          for (const index of step.accounting?.keys() ?? []) this.recordReceipt(run, step, index);
         }
         if (steps.length) {
           const saveStep = db.prepare(`INSERT OR REPLACE INTO workflow_graph_steps (run, seq, status, metadata) VALUES (?, ?, ?, ?)`);

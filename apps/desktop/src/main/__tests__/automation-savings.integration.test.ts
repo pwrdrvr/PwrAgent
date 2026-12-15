@@ -3,6 +3,8 @@ import { expect, it, vi } from "vitest";
 import { ScriptRegistry } from "@pwragent/owner-core/script-registry";
 import type { WorkflowRun, WorkflowStep } from "@pwragent/owner-core/workflow-graph-engine";
 import { parseOpenAIDecisionAdHocDefinition } from "@pwragent/shared/openai-decisions";
+import { parseTurnRouteContext, parseTurnRoutingRule } from "@pwragent/shared/turn-routing";
+import { TurnRoutingService } from "../turn-routing";
 import { savingsWindowSql } from "@pwragent/sqlite-storage/automation-savings-store";
 import { ScriptStore } from "@pwragent/sqlite-storage/script-store";
 import { WorkflowGraphStore } from "@pwragent/sqlite-storage/workflow-graph-store";
@@ -40,14 +42,17 @@ it("short circuits quiet profiles, then classifies only eight recurring clusters
       return { id: "proposal" };
     }
     if (name !== "decisions_invoke") throw new Error("Unexpected mutation");
+    if (args.name === "dreaming_classify") return { state: "completed" };
     expect(parseOpenAIDecisionAdHocDefinition(args.definition).ok).toBe(true);
     expect(args.inputs).toHaveLength(8);
-    return { state: "completed", usage: { estimatedCostUsd: 0.00032, inputTokens: 900 },
+    return { state: "completed", succeeded: args.inputs.length, usage: { estimatedCostUsd: 0.00032, inputTokens: 900 },
       results: args.inputs.map((_: unknown, index: number) => ({ index, ok: true,
         answers: [{ choice: ["script_candidate", "routing_rule_candidate", "workflow_patch_candidate"][index] ?? "ignore" }],
       })) };
   });
+  const catalog = async () => ({ models: [{ id: "offered", supportsReasoning: true, reasoningEfforts: ["low", "high"] }] });
   const host = {
+    readBackendModelOptions: catalog,
     resolveThreadFileAccessRoots: async () => [tempDir], resolveAgentCallerExecutionMode: async () => "full-access",
     getThreadAgentMetadata: async () => ({}), callScriptTool,
   } as unknown as DesktopBackendRegistry;
@@ -80,6 +85,11 @@ it("short circuits quiet profiles, then classifies only eight recurring clusters
     expect(cards[2]!.action.prompt).toContain("workflow_validate");
     expect(scripts.list()).toEqual(before);
     const routing = new TurnRoutingStore(db);
+    const preview = JSON.parse(cards[1]!.detail.split("routing_rule_test ")[1]!);
+    const previewService = new TurnRoutingService(routing, undefined, catalog, () => true);
+    expect.soft(await previewService.preview(parseTurnRouteContext(preview.context), {
+      ...parseTurnRoutingRule(preview.rule), version: 0,
+    })).toMatchObject({ diagnostics: [], effective: { model: "offered", reasoningEffort: "low" } });
     expect(routing.list()).toEqual([]);
     const route = await measureSqliteWrites(async () => routing.recordDownshift("fixture", actor));
     const idle = await measureSqliteWrites(async () => {
@@ -120,6 +130,14 @@ it("short circuits quiet profiles, then classifies only eight recurring clusters
     expectSqliteWriteBudget({ scenario: "savings-idle", note: "Repeated profile summary reads", writes: idle.writes });
     expectSqliteWriteBudget({ scenario: "savings-routing", note: "One accepted downshift, no streaming writes", writes: route.writes });
     expectSqliteWriteBudget({ scenario: "savings-dreaming", note: "One eight-item batch, two scripts and three proposed cards at checkpoint boundaries", writes });
+    const registered = { name: "dreaming_classify", version: 3, input: { text: "example" } };
+    store.publish({ id: "custom", slug: "custom", version: 1, inputs: {}, limits: { maxStepsPerRun: 2, maxIterations: 1 },
+      nodes: [{ id: "classify", type: "decision", args: registered, path: "state", ports: ["completed"], timeoutMs: 10000 }],
+      edges: [{ from: "classify", port: "completed", exit: "done" }] });
+    terminal = Promise.withResolvers<WorkflowRun>();
+    expect((await call("workflow_trigger", { slug: "custom" })).isError).toBeFalsy();
+    expect(await terminal.promise).toMatchObject({ exit: "done" });
+    expect(callScriptTool.mock.calls.at(-1)?.[2]).toEqual(registered);
   } finally {
     db.close();
     removeTempStateDbDir(tempDir);

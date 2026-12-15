@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { BackendLaunchpadOptions } from "@pwragent/shared/contracts/backend";
 import { defineScript } from "@pwragent/owner-core/script-registry";
 import { parseTurnRouteContext, parseTurnRoutingRule } from "@pwragent/shared/turn-routing";
 import { validateWorkflowGraph, workflowCheck, workflowObject, type WorkflowGraph } from "@pwragent/shared/workflow-graph";
@@ -44,10 +45,15 @@ export function dreamingDecision(inputs: unknown) {
   };
 }
 
-function draft(choice: unknown, source: string, slug: string) {
+function draft(choice: unknown, source: string, slug: string, catalog?: BackendLaunchpadOptions) {
   if (choice === "routing_rule_candidate") {
+    const model = catalog?.models?.find((entry) => {
+      const efforts = entry.reasoningEfforts ?? catalog.reasoningEfforts;
+      return entry.supportsReasoning && efforts?.includes("low") && efforts.includes("high");
+    });
+    if (!model) return undefined;
     const callerKind = source === "factory" || source === "workflow" ? source : "automation";
-    const context = parseTurnRouteContext({ backend: "codex", callerKind, reasoningEffort: "high" });
+    const context = parseTurnRouteContext({ backend: "codex", model: model.id, callerKind, reasoningEffort: "high" });
     const rule = parseTurnRoutingRule({ id: "dream-" + slug.slice(0, 60), match: context, set: { reasoningEffort: "low" } });
     return { name: "routing_rule_test", args: { context, rule } };
   }
@@ -83,19 +89,24 @@ function draft(choice: unknown, source: string, slug: string) {
   return { name: "script_test", args };
 }
 
-export function dreamingCards(output: unknown) {
+export async function dreamingCards(output: unknown, readCatalog: () => Promise<BackendLaunchpadOptions | undefined>) {
   const { proposals } = workflowObject(output);
   workflowCheck(Array.isArray(proposals) && proposals.length <= 8, "proposals");
-  const cards = proposals.map((item) => {
+  const catalog = proposals.some((item) => workflowObject(item).choice === "routing_rule_candidate")
+    ? await readCatalog().catch(() => undefined) : undefined;
+  const cards = [];
+  for (const item of proposals) {
     const { source, slug, choice, runs, tokens, micros } = workflowObject(item);
     workflowCheck(typeof source === "string" && typeof slug === "string" && /^[\w.-]{1,80}$/.test(slug), "cluster");
-    const { name, args } = draft(choice, source, slug);
+    const proposal = draft(choice, source, slug, catalog);
+    if (!proposal) continue;
+    const { name, args } = proposal;
     const key = createHash("sha256").update(JSON.stringify([source, slug, choice])).digest("hex");
     const title = "Review " + name.replaceAll("_", " ") + " for " + slug;
     const detail = source + " · " + runs + " runs in 7 days · " + (Number(micros) / 1e6).toFixed(2)
       + " USD · " + tokens + " tokens. Test this draft with " + name + " " + JSON.stringify(args);
-    return { title, detail, key: "dreaming-" + key, action: { type: "start_thread",
-      prompt: detail + " Report the test result and assess fit. Do not publish or change any configuration." } };
-  });
+    cards.push({ title, detail, key: "dreaming-" + key, action: { type: "start_thread",
+      prompt: detail + " Report the test result and assess fit. Do not publish or change any configuration." } });
+  }
   return { cards };
 }

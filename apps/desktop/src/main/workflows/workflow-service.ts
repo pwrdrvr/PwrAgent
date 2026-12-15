@@ -160,7 +160,7 @@ export class WorkflowService {
         }
         return this.wait(actor, node, signal);
       },
-      action: async (node, args, signal, accepted) => {
+      action: async (node, args, signal, accepted, step) => {
         await this.authorize(actor, args);
         signal.throwIfAborted();
         switch (node.type) {
@@ -176,14 +176,15 @@ export class WorkflowService {
               input = workflowObject(await this.host.workflowGitState(actor.backend, actor.threadId, pr));
             }
             const output = await this.scripts.workflow(actor, node.slug, input, signal);
-            return node.slug === "dreaming-select" ? dreamingCards(output) : output;
+            return node.slug === "dreaming-select" ? dreamingCards(output, () => this.host.readBackendModelOptions("codex")) : output;
           }
           case "decision": {
-            const request = args.name === "dreaming_classify" ? dreamingDecision(args.inputs) : args;
+            const request = step.slug === "dreaming" && step.node === "classify"
+              ? dreamingDecision(args.inputs) : args;
             return this.host.callScriptTool(actor, "decisions_invoke", request, signal);
           }
           case "tool":
-            if (node.name === "start_review") return this.review(actor, args, signal);
+            if (node.name === "start_review") return this.review(actor, args, signal, accepted);
             return this.host.callScriptTool(actor, node.name, args, signal);
           case "agent_turn": {
             const { service } = await this.host.promptTemplateOwner({ ...actor, transport: "mcp" }, true);
@@ -270,7 +271,7 @@ export class WorkflowService {
     });
   }
 
-  private async review(actor: WorkflowActor, args: WorkflowData, signal: AbortSignal) {
+  private async review(actor: WorkflowActor, args: WorkflowData, signal: AbortSignal, accepted: (target: WorkflowActor) => void) {
     const { base, prUrl, headSha, baseRefName } = workflowObject(args, ["base", "prUrl", "headSha", "baseRefName"]);
     workflowCheck(typeof base === "string" && base.length, "review base");
     let expected: { prUrl: string; headSha: string; baseRefName: string } | undefined;
@@ -282,6 +283,8 @@ export class WorkflowService {
     }
     return this.terminal(JSON.stringify([actor.backend, actor.threadId]), signal, async () => {
       const review = await this.host.workflowReview(actor, base, signal, expected);
+      // Managed review usage is published under the parent backend.
+      accepted({ backend: actor.backend, threadId: review.reviewThreadId, turnId: review.turnId });
       return { backend: review.backend, threadId: review.reviewThreadId, turnId: review.turnId };
     }, ({ backend, notification }, turnId) => {
       if (backend !== actor.backend || (notification.method !== "item/completed"
