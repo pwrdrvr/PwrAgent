@@ -237,6 +237,17 @@ export default defineConfig({
       },
       {
         test: {
+          name: "federation",
+          env: SANDBOX_ENV,
+          pool: "threads",
+          globals: true,
+          testTimeout: TEST_TIMEOUT_MS,
+          environment: "node",
+          include: ["packages/federation/src/**/__tests__/**/*.test.ts"]
+        }
+      },
+      {
+        test: {
           name: "shared",
           env: SANDBOX_ENV,
           pool: "threads",
