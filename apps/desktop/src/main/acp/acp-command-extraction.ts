@@ -7,6 +7,7 @@ import {
 
 const ANTIGRAVITY_PWRAGENT_PREFIX = `mcp_${PWRAGENT_TOOL_NAMESPACE}_`;
 const ANTIGRAVITY_CALL_MCP_TOOL = `${ANTIGRAVITY_PWRAGENT_PREFIX}call_mcp_tool`;
+const LEADING_EXECUTE_VERB_RE = /^((?:run|execute)\s+)([\s\S]+)$/i;
 
 export function unwrapAutomaticAcpCommand(
   value: string | undefined,
@@ -16,6 +17,27 @@ export function unwrapAutomaticAcpCommand(
   }
   const unwrapped = unwrapAutomaticTokenMiserCommand(value);
   return unwrapped !== undefined ? (unwrapped.trim() || undefined) : value;
+}
+
+export function unwrapAutomaticAcpTitle(
+  value: string | undefined,
+): string | undefined {
+  if (!value) {
+    return undefined;
+  }
+  const direct = unwrapAutomaticTokenMiserCommand(value);
+  if (direct !== undefined) {
+    return direct.trim() || undefined;
+  }
+  const verbMatch = LEADING_EXECUTE_VERB_RE.exec(value);
+  if (verbMatch) {
+    const unwrappedBody = unwrapAutomaticTokenMiserCommand(verbMatch[2]);
+    if (unwrappedBody !== undefined) {
+      const trimmedBody = unwrappedBody.trim();
+      return trimmedBody ? `${verbMatch[1]}${trimmedBody}` : undefined;
+    }
+  }
+  return value;
 }
 
 export function readAcpToolCommand(
@@ -33,7 +55,17 @@ export function readAcpToolCommand(
     return undefined;
   }
   const unwrappedTitle = unwrapAutomaticTokenMiserCommand(title);
-  return unwrappedTitle !== undefined ? (unwrappedTitle.trim() || undefined) : undefined;
+  if (unwrappedTitle !== undefined) {
+    return unwrappedTitle.trim() || undefined;
+  }
+  const verbMatch = LEADING_EXECUTE_VERB_RE.exec(title);
+  if (verbMatch) {
+    const unwrappedBody = unwrapAutomaticTokenMiserCommand(verbMatch[2]);
+    if (unwrappedBody !== undefined) {
+      return unwrappedBody.trim() || undefined;
+    }
+  }
+  return undefined;
 }
 
 export function readAcpToolDescription(
@@ -82,7 +114,7 @@ export function readAcpToolInvocation(
   return typeof title === "string"
     && /[\r\n]/.test(title.trim())
     && (isShellLikeAcpTool(record) || (followsTitleScript && !readString(record, "kind")))
-    ? unwrapAutomaticAcpCommand(title)
+    ? unwrapAutomaticAcpTitle(title)
     : undefined;
 }
 
@@ -416,7 +448,7 @@ export function extractCommandFromText(text: string | undefined): string | undef
     }
   }
 
-  const runningMultilineMatch = /^Requesting approval to Running:\s*([\s\S]+)$/iu.exec(trimmed);
+  const runningMultilineMatch = /^Requesting approval to Running:\s*([\s\S]+)$/imu.exec(trimmed);
   if (runningMultilineMatch?.[1]) {
     const unwrappedRunning = unwrapAutomaticTokenMiserCommand(runningMultilineMatch[1]);
     if (unwrappedRunning !== undefined) {

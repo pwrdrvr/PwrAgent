@@ -129,6 +129,7 @@ import {
   readAcpToolContentCommand,
   readAcpToolText,
   unwrapAutomaticAcpCommand,
+  unwrapAutomaticAcpTitle,
 } from "./acp-command-extraction.js";
 import {
   acpSessionExecutionMode,
@@ -5568,7 +5569,7 @@ export class AcpAgentClient {
       typeof toolCall.title === "string" && toolCall.title.trim()
         ? toolCall.title.trim()
         : undefined;
-    const title = unwrapAutomaticAcpCommand(rawTitle) ?? "ACP tool call";
+    const title = unwrapAutomaticAcpTitle(rawTitle) ?? "ACP tool call";
     const toolCallId =
       typeof toolCall.toolCallId === "string"
         ? toolCall.toolCallId
@@ -7370,12 +7371,16 @@ function permissionPrompt(
     contentText &&
     (!readAcpToolContentCommand(toolCall) || isApprovalPromptText(contentText))
   ) {
-    const runningMatch = /^(Requesting approval to Running:\s*)([\s\S]+)$/i.exec(contentText);
-    if (runningMatch) {
-      const cleanRunningCommand = unwrapAutomaticAcpCommand(runningMatch[2]);
-      return cleanRunningCommand
-        ? `${runningMatch[1]}${cleanRunningCommand}`
-        : `${requesterName} wants to run a command`;
+    if (isApprovalPromptText(contentText)) {
+      const runningMatch = /^([\s\S]*?^Requesting approval to Running:\s*)([\s\S]+)$/im.exec(
+        contentText,
+      );
+      if (runningMatch) {
+        const cleanRunningCommand = unwrapAutomaticAcpCommand(runningMatch[2]);
+        return cleanRunningCommand
+          ? `${runningMatch[1]}${cleanRunningCommand}`
+          : `${requesterName} wants to run a command`;
+      }
     }
     const cleanContentText = unwrapAutomaticAcpCommand(contentText);
     if (cleanContentText) {

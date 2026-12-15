@@ -24,6 +24,7 @@ import {
   readAcpWebFetchUrl,
   readAcpWebSearch,
   unwrapAutomaticAcpCommand,
+  unwrapAutomaticAcpTitle,
 } from "./acp-command-extraction.js";
 import { sanitizeAcpToolOutput } from "./acp-tool-output.js";
 import { extractAcpToolImageParts } from "./acp-tool-images.js";
@@ -221,7 +222,7 @@ export class AcpLiveToolUpdateResolver {
     }
     const incomingImages = extractAcpToolImageParts(
       params.update,
-      unwrapAutomaticAcpCommand(readString(resolved, "title")),
+      unwrapAutomaticAcpTitle(readString(resolved, "title")),
     );
     let mergedImages = this.toolImages.get(key);
     if (incomingImages.length > 0) {
@@ -863,7 +864,7 @@ function liveItemForAcpToolUpdate(
   const mcpToolLabel = readAcpMcpToolLabel(update);
   const description = mcpToolLabel
     ?? (rawCommand ? readAcpToolDescription(update) : undefined);
-  const cleanTitle = unwrapAutomaticAcpCommand(readString(update, "title"));
+  const cleanTitle = unwrapAutomaticAcpTitle(readString(update, "title"));
   const title =
     description ??
     cleanTitle ??

@@ -3470,6 +3470,63 @@ describe("AcpAgentClient", () => {
       2,
     );
 
+    await transport.emitRequest(
+      "session/request_permission",
+      {
+        sessionId: session.sessionId,
+        toolCall: {
+          toolCallId: "bash_wrapped_3",
+          kind: "execute",
+          title: "Bash",
+          content: [
+            {
+              type: "content",
+              content: {
+                type: "text",
+                text: "Shell tool requested.",
+              },
+            },
+            {
+              type: "content",
+              content: {
+                type: "text",
+                text: `Requesting approval to Running: ${wrappedCommand}`,
+              },
+            },
+          ],
+        },
+        options: [{ optionId: "proceed_once", kind: "allow_once" }],
+      },
+      3,
+    );
+
+    await transport.emitRequest(
+      "session/request_permission",
+      {
+        sessionId: session.sessionId,
+        toolCall: {
+          toolCallId: "bash_wrapped_4",
+          kind: "execute",
+          title: `Run ${wrappedCommand}`,
+        },
+        options: [{ optionId: "proceed_once", kind: "allow_once" }],
+      },
+      4,
+    );
+
+    await transport.emitRequest(
+      "session/request_permission",
+      {
+        sessionId: session.sessionId,
+        toolCall: {
+          toolCallId: "bash_wrapped_5",
+          title: `Execute ${wrappedCommand}`,
+        },
+        options: [{ optionId: "proceed_once", kind: "allow_once" }],
+      },
+      5,
+    );
+
     expect(requests[0]).toMatchObject({
       params: {
         prompt: "OpenCode wants to run a command",
@@ -3480,6 +3537,27 @@ describe("AcpAgentClient", () => {
     expect(requests[1]).toMatchObject({
       params: {
         prompt: `Requesting approval to Running: ${originalCommand}`,
+        command: originalCommand,
+        displayCommand: originalCommand,
+      },
+    });
+    expect(requests[2]).toMatchObject({
+      params: {
+        prompt: `Shell tool requested.\nRequesting approval to Running: ${originalCommand}`,
+        command: originalCommand,
+        displayCommand: originalCommand,
+      },
+    });
+    expect(requests[3]).toMatchObject({
+      params: {
+        prompt: "OpenCode wants to run a command",
+        command: originalCommand,
+        displayCommand: originalCommand,
+      },
+    });
+    expect(requests[4]).toMatchObject({
+      params: {
+        prompt: `OpenCode wants to run Execute ${originalCommand}`,
         command: originalCommand,
         displayCommand: originalCommand,
       },

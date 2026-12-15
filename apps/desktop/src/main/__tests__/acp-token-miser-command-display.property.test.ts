@@ -17,6 +17,7 @@ import {
 import { toolInvocationFromNotification } from "../app-server/tool-invocation-accounting";
 import { summarizeToolActivityFromBackendEvent } from "../messaging/core/messaging-tool-activity";
 import { buildAutomaticCommandWrapper } from "../token-miser/automatic-command-reducer";
+import { safeCommandTitle } from "../util/redact-command-text";
 
 const WRAPPER_SENTINELS = ["__tm_w=0", "__tm_rc=$?", "pwragent-tm-", '(exit "$__tm_rc")'];
 
@@ -482,5 +483,134 @@ describe("ACP automatic Token Miser command display and accounting", () => {
       ),
       { numRuns: Number(process.env.MBT_RUNS ?? 40) },
     );
+  });
+
+  it("directly unwraps still-wrapped commands in toolInvocationFromNotification and safeCommandTitle", () => {
+    const originalCommand = "node --test noisy.test.mjs";
+    for (const shellMode of ["subshell", "brace"] as const) {
+      const wrapped = wrapCommand({
+        command: originalCommand,
+        shellMode,
+        tmpDir: "/tmp",
+        slotId: `direct-${shellMode}`,
+        thresholdBytes: 5_000,
+        maxWaitIterations: 1_440,
+      });
+      const stillWrappedNotification = {
+        method: "item/completed" as const,
+        params: {
+          threadId: "ses_direct_wrapped",
+          turnId: "turn-1",
+          item: {
+            id: `cmd-${shellMode}`,
+            type: "commandExecution",
+            command: wrapped,
+            status: "completed",
+            exitCode: 0,
+            aggregatedOutput: "ok",
+          },
+        },
+      };
+
+      const invocation = toolInvocationFromNotification({
+        backend: "acp:opencode",
+        notification: stillWrappedNotification,
+        includeSmallTools: true,
+        now: 2_000,
+      });
+      const redactedTitle = safeCommandTitle(wrapped);
+      const messagingActivity = summarizeToolActivityFromBackendEvent({
+        backend: "acp:opencode",
+        notification: stillWrappedNotification,
+      });
+
+      expect(invocation?.normalizedCommand).toBe(originalCommand);
+      expect(containsWrapperLeak(invocation?.normalizedCommand, originalCommand)).toBe(false);
+      expect(redactedTitle).toBe(originalCommand);
+      expect(containsWrapperLeak(redactedTitle, originalCommand)).toBe(false);
+      expect(messagingActivity?.title).toBe(originalCommand);
+      expect(containsWrapperLeak(messagingActivity?.title, originalCommand)).toBe(false);
+    }
+  });
+
+  it("unwraps wrapped commands and fallback titles in x.ai vendor task replay updates", () => {
+    const originalCommand = "node --test noisy.test.mjs";
+    const wrapped = wrapCommand({
+      command: originalCommand,
+      shellMode: "subshell",
+      tmpDir: "/tmp",
+      slotId: "vendor-task-1",
+      thresholdBytes: 5_000,
+      maxWaitIterations: 1_440,
+    });
+
+    const normalizer = new AcpSessionReplayNormalizer();
+    normalizer.apply({
+      sessionId: "ses_vendor_task",
+      receivedAt: 1_000,
+      update: {
+        sessionUpdate: "x.ai/task_started",
+        task_snapshot: {
+          task_id: "task-1",
+          command: wrapped,
+          cwd: "/repo",
+        },
+      },
+    });
+    normalizer.apply({
+      sessionId: "ses_vendor_task",
+      receivedAt: 1_100,
+      update: {
+        sessionUpdate: "x.ai/task_completed",
+        task_snapshot: {
+          task_id: "task-1",
+          command: wrapped,
+          cwd: "/repo",
+          exit_code: 0,
+          output: "all tests passed",
+        },
+      },
+    });
+    normalizer.apply({
+      sessionId: "ses_vendor_task",
+      receivedAt: 1_200,
+      update: {
+        sessionUpdate: "x.ai/task_completed",
+        task_snapshot: {
+          task_id: "task-2",
+          title: `Run ${wrapped}`,
+          command: wrapped,
+          cwd: "/repo",
+          exit_code: 0,
+        },
+      },
+    });
+
+    const activities = normalizer
+      .replay()
+      .entries.filter((entry) => entry.type === "activity");
+    expect(activities).toHaveLength(2);
+    expect(activities[0]).toMatchObject({
+      summary: originalCommand,
+      status: "completed",
+      details: [
+        {
+          label: originalCommand,
+          command: { displayCommand: originalCommand },
+        },
+      ],
+    });
+    expect(containsWrapperLeak(activities[0]?.summary, originalCommand)).toBe(false);
+    expect(activities[1]).toMatchObject({
+      summary: `Run ${originalCommand}`,
+      status: "completed",
+      details: [
+        {
+          label: originalCommand,
+          command: { displayCommand: originalCommand },
+        },
+      ],
+    });
+    expect(containsWrapperLeak(activities[1]?.summary, originalCommand)).toBe(false);
   });
 });

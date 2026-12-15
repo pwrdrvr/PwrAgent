@@ -49,6 +49,7 @@ import {
   readAcpWebSearch,
   readFirstLocationPath,
   unwrapAutomaticAcpCommand,
+  unwrapAutomaticAcpTitle,
 } from "./acp-command-extraction.js";
 import { acpDiffContentIsWholeFile } from "./acp-file-diff-window.js";
 import {
@@ -2834,16 +2835,18 @@ export class AcpSessionReplayNormalizer {
     const existing = index === undefined ? undefined : this.entries[index];
     if (existing?.type === "activity" && existing.status !== "in_progress") return;
     const taskCommand = unwrapAutomaticAcpCommand(task.command);
+    const taskTitle =
+      unwrapAutomaticAcpTitle(task.title) ?? taskCommand ?? `Background task ${task.taskId}`;
     const activity: AppServerThreadActivityEntry = {
       type: "activity",
       id,
       createdAt: existing?.createdAt ?? createdAt,
-      summary: task.title,
+      summary: taskTitle,
       status: task.status,
       details: [{
         id,
         kind: "command",
-        label: taskCommand ?? task.detail ?? task.title,
+        label: taskCommand ?? task.detail ?? taskTitle,
         status: task.status,
         ...(taskCommand ? { command: {
           displayCommand: taskCommand, cwd: task.cwd, output: task.detail, exitCode: task.exitCode,
@@ -4153,7 +4156,7 @@ function toolActivity(
   const mcpToolName = readAcpMcpToolName(update.update);
   const mcpToolLabel = readAcpMcpToolLabel(update.update);
   const displayCommand = rawCommand ?? invocation;
-  const titleText = unwrapAutomaticAcpCommand(readString(update.update, "title"));
+  const titleText = unwrapAutomaticAcpTitle(readString(update.update, "title"));
   const titleCandidate =
     mcpToolLabel ??
     description ??
