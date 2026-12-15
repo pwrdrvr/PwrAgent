@@ -1046,7 +1046,7 @@ function ProviderEditor(props: {
             {props.canTest ? (
               <p className="settings-field__help">
                 {runsOnCodex && (draft.toolDiscovery === "portable" || draft.compatibility !== "bonsai")
-                  ? "The test reads /models and sends up to ten short /responses and /chat/completions requests, which the provider may bill."
+                  ? "The test reads /models and sends up to ten short /responses requests and one /chat/completions request, which the provider may bill."
                     + " It checks /responses and /chat/completions compatibility."
                     + (portableDiscoveryActive
                       ? " It also runs a read-only fixture through Codex to check portable discovery and execution."
@@ -1213,13 +1213,15 @@ function ProviderModels(props: {
   const shown = visible.slice(0, PROVIDER_MODEL_TABLE_ROWS);
   // The runtime routes the whole provider through portable discovery unless
   // every known model has verified native tool_search, so the row label
-  // follows the provider-wide decision rather than each row's own flag.
+  // follows that provider-wide decision rather than each row's own flag. It
+  // reads only what saving writes: the added models and the model metadata,
+  // never models the endpoint lists without saved metadata.
   const portableDiscovery = useMemo(() => usesPortableCodexToolDiscovery({
     toolDiscovery: draft.toolDiscovery,
     compatibility: draft.compatibility,
-    models: draft.listed,
-    modelMetadata: rows.map((row) => ({ ...draft.modelMetadata?.find((model) => model.id === row.id), ...row })),
-  }), [draft.toolDiscovery, draft.compatibility, draft.listed, draft.modelMetadata, rows]);
+    models: draft.listed.map((model) => model.trim()).filter(Boolean),
+    modelMetadata: draft.modelMetadata,
+  }), [draft.toolDiscovery, draft.compatibility, draft.listed, draft.modelMetadata]);
   const addModel = (): void => {
     const model = newModel.trim();
     if (!model || draft.listed.includes(model)) {
