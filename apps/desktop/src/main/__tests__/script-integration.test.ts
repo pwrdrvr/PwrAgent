@@ -5,6 +5,7 @@ import { resolveAgentToolCatalogs } from "../agent-tools/agent-tool-catalog-regi
 import { AgentToolMcpServer } from "../agent-tools/agent-tool-mcp-server";
 import type { PwrAgentOpenAIDecisionsHandler } from "../agent-tools/pwragent-openai-decisions-agent-tools";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
+import { registerAutomationTargetMessageDeliveryHandler } from "../automations/automation-action-executor";
 import { DesktopAutomationService } from "../automations/desktop-automation-service";
 import { ScriptFileStore } from "../scripts/script-file-store";
 import { ScriptService } from "../scripts/script-service";
@@ -32,6 +33,9 @@ it("authors, tests, binds and runs a cursor script twice without a frontier turn
     resolveCallContext: () => context,
     authorizeToolCall: authorize,
   });
+  const events = vi.fn();
+  const deliver = vi.fn(async ({ text }: { text: string }) => ({ ok: true, message: text }));
+  const unregister = registerAutomationTargetMessageDeliveryHandler(deliver);
   const host = {
     resolveThreadFileAccessRoots: async () => [tempDir],
     resolveAgentCallerExecutionMode: async () => "default",
@@ -39,7 +43,7 @@ it("authors, tests, binds and runs a cursor script twice without a frontier turn
     startAutomationHeadlessTurn: headless,
     generateStructuredObject: generate,
     getThreadAgentMetadata: async () => ({ name: "Author" }),
-    publishLocalEvent: async () => {},
+    publishLocalEvent: events,
   } as unknown as DesktopBackendRegistry;
   const scripts = new ScriptService(host, registry);
   const catalogs = resolveAgentToolCatalogs({
@@ -87,33 +91,59 @@ it("authors, tests, binds and runs a cursor script twice without a frontier turn
       executionMode: "script", scriptSlug: slug, scriptInput: input,
       schedule: { kind: "interval", every: 5, unit: "minutes" },
     });
-    const trigger = () => service.runNow({ automationId: automation.id });
+    const trigger = async () => {
+      const { run } = await service.runNow({ automationId: automation.id });
+      await vi.waitFor(() => expect(events).toHaveBeenCalledWith(expect.objectContaining({
+        notification: expect.objectContaining({
+          method: "automation/run/updated", params: expect.objectContaining({ runId: run.id }),
+        }),
+      })));
+      return { run: store.getRun(run.id)! };
+    };
     await measure("script-automation", "One manual script trigger including scheduler, history and cursor", async () => {
       expect((await trigger()).run).toMatchObject({ status: "completed", usage: { totalCostMicros: 0 } });
     });
     await measure("script-no-op", "One unchanged script trigger including scheduler and history", async () => {
-      expect((await trigger()).run).toMatchObject({ status: "skipped", usage: { totalCostMicros: 0 } });
+      expect((await trigger()).run).toMatchObject({ status: "completed", usage: { totalCostMicros: 0 } });
     });
     expect(forge).toHaveBeenCalledTimes(2);
     expect(invoke).toHaveBeenCalledTimes(1);
+    expect(store.countRunsSince({ automationId: automation.id, sinceMs: 0 })).toBe(2);
+    await service.update({
+      automationId: automation.id, outputActions: [{
+        id: "post", kind: "messaging_target", target: { channel: "slack", conversationId: "triage" },
+      }],
+    });
+    forge.mockResolvedValueOnce({ head: "def" });
+    await measure("script-delivery", "One manual trigger with a delivery marker and metadata receipt", async () => {
+      const posted = await trigger();
+      expect(deliver).toHaveBeenCalledWith(expect.objectContaining({ text: expect.stringContaining("ready") }));
+      const artifact = store.getRunArtifact(posted.run.id);
+      expect(artifact?.actionResults).toContainEqual(expect.objectContaining({ actionId: "post", status: "completed" }));
+      expect(JSON.stringify(artifact)).not.toContain("ready");
+    });
     expect(authorize).toHaveBeenCalledWith(expect.objectContaining({ tool: "decisions_invoke", threadId: context.threadId }));
     expect(headless).not.toHaveBeenCalled();
     expect(generate).not.toHaveBeenCalled();
     expect((await call("script_runs", { slug }))?.result).toMatchObject([
+      { status: "succeeded", agentPromptCount: 0 },
       { status: "no_op", decisionCallCount: 0, agentPromptCount: 0 },
       { status: "succeeded", decisionCallCount: 1, toolCallCount: 1, agentPromptCount: 0 },
     ]);
     authorize.mockReturnValueOnce("denied");
     expect(await call("script_run", { slug, input })).toMatchObject({ status: "failed", toolCallCount: 1 });
-    expect(forge).toHaveBeenCalledTimes(2);
+    expect(forge).toHaveBeenCalledTimes(3);
     expect(await call("script_test", { source, input, capabilities: { tools: ["get_forge_status"] } }))
       .toMatchObject({ status: "failed", error: expect.stringContaining("fixture") });
-    expect(forge).toHaveBeenCalledTimes(2);
+    expect(forge).toHaveBeenCalledTimes(3);
     await call("script_upsert", { slug, source: "export default function(){ return 2 }" });
+    await service.update({ automationId: automation.id, executionMode: "script", name: "Renamed" });
+    expect(store.getAutomation(automation.id)?.scriptRevision).toBe(automation.scriptRevision);
     expect((await trigger()).run.status).toBe("failed");
     await measure("script-delete", "Retire one active version", () => call("script_delete", { slug }));
     for (const budget of budgets) expectSqliteWriteBudget(budget);
   } finally {
+    unregister();
     service.dispose();
     await server.close();
     db.close();

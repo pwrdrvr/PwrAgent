@@ -19,8 +19,13 @@ import { compileScript } from "./script-worker";
 import { runScript } from "./script-runner";
 
 type Host = Pick<DesktopBackendRegistry, "getThreadAgentMetadata" | "resolveThreadFileAccessRoots"
-  | "resolveAgentCallerExecutionMode" | "callScriptTool" | "generateStructuredObject" | "generateScriptAcpAnswer">;
+  | "scriptMcpServers" | "resolveAgentCallerExecutionMode" | "callScriptTool" | "generateStructuredObject" | "generateScriptAcpAnswer">;
 type Actor = AutomationAgentAssignment & { turnId?: string };
+
+function cursorProject(project: string, actor: Actor, slug: string): string {
+  // list_todos belongs to one Agent thread even in a shared checkout.
+  return slug === "stale-todo-sweeper" ? JSON.stringify([project, actor.backend, actor.threadId]) : project;
+}
 
 function fixtureCaller(args: ScriptData): ScriptCaller {
   function mock(stubs: unknown, name: string) {
@@ -62,7 +67,10 @@ export class ScriptService {
       case "script_delete":
         this.registry.delete(args.slug);
         return { deleted: true };
-      case "script_runs": return this.registry.store.runs(scriptScope(project, scriptSlug(args.slug)));
+      case "script_runs": {
+        const slug = scriptSlug(args.slug);
+        return this.registry.store.runs(scriptScope(cursorProject(project, context, slug), slug));
+      }
       case "script_test": {
         const script = typeof args.source === "string"
           ? defineScript({ ...args, slug: args.slug ?? "fixture" }, args.source)
@@ -98,18 +106,23 @@ export class ScriptService {
     const context = { backend: actor.backend, threadId: actor.threadId, turnId: actor.turnId ?? randomUUID() };
     const tool = async (name: string, args: ScriptData, abort: AbortSignal) => {
       const mode = await this.host.resolveAgentCallerExecutionMode(context);
-      if (!scriptRequestAllowed(mode, name, args, profile)) {
+      const servers = (profile?.mcpAllowlist?.length || profile?.toolAllowlist?.length)
+        && (name === "call_mcp_tool" || name === "read_mcp_context" || name === "search_mcp_tools")
+        ? await this.host.scriptMcpServers(context) : undefined;
+      if (!scriptRequestAllowed(mode, name, args, profile, servers)) {
         throw new Error("Script exceeds caller access");
       }
       abort.throwIfAborted();
       return this.host.callScriptTool(context, name, args, abort);
     };
     return runScript(script, input, {
-      project,
-      toolAllowlist: profile?.toolAllowlist?.length ? profile.toolAllowlist : undefined,
+      project: cursorProject(project, actor, script.manifest.slug),
+      // The gateway is a transport. Check the underlying tool against its
+      // qualified name in scriptRequestAllowed before forwarding the call.
+      toolAllowlist: profile?.toolAllowlist?.length ? [...profile.toolAllowlist, "call_mcp_tool"] : undefined,
       tool,
       decision: (args, abort) => tool("decisions_invoke", args, abort),
-      prompt: (spec, abort) => this.prompt(spec, project, abort, script.manifest.timeoutMs),
+      prompt: (spec, abort, remainingMs) => this.prompt(spec, project, abort, remainingMs),
     }, this.registry.store, signal);
   }
 
@@ -122,6 +135,7 @@ export class ScriptService {
     assertDesktopProviderAutomationAllowed({ provider: backend, callerOrigin: "automation" });
     const limit = spec.maxTokens ?? 1024;
     const request = {
+      signal,
       turnTimeoutMs: timeoutMs,
       system: "Answer in the text field using at most " + limit + " tokens.",
       prompt: spec.prompt, model: spec.model, reasoningEffort: spec.reasoningEffort,
@@ -129,7 +143,7 @@ export class ScriptService {
     };
     const response = backend === "codex"
       ? await this.host.generateStructuredObject({ ...request, helper: "automation_prompts", disableExecution: true, timeoutMs })
-      : await this.host.generateScriptAcpAnswer({ ...request, backend, signal, maxOutputChars: limit + 128 });
+      : await this.host.generateScriptAcpAnswer({ ...request, backend, maxOutputChars: limit + 128 });
     signal.throwIfAborted();
     if (response.status !== "ok") throw new Error("Script helper unavailable");
     const { text } = scriptObject(response.object);

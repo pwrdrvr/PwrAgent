@@ -6,7 +6,7 @@ export type ScriptCaller = {
   toolAllowlist?: readonly string[];
   tool(name: string, args: ScriptData, signal: AbortSignal): Promise<unknown>;
   decision(args: ScriptData, signal: AbortSignal): Promise<unknown>;
-  prompt(spec: ScriptPrompt, signal: AbortSignal): Promise<string>;
+  prompt(spec: ScriptPrompt, signal: AbortSignal, remainingMs: number): Promise<string>;
 };
 
 export function scriptScope(project: string, slug: string): string {

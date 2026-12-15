@@ -267,6 +267,16 @@ export class DesktopAutomationService {
     this.scheduler = new AutomationScheduler({
       store: options.store,
       scripts: options.scripts,
+      onScriptComplete: (automation, run, result) => this.publishAutomationRunUpdate({
+        backend: automation.backend,
+        threadId: automation.threadId,
+        runId: run.id,
+        status: run.status === "failed" ? "failed" : "terminal",
+        script: { automation, quiet: result?.status === "no_op" },
+        finalText: result?.status === "succeeded" && result.result != null
+          ? typeof result.result === "string" ? result.result : JSON.stringify(result.result)
+          : undefined,
+      }),
       runner: options.scheduler?.runner ?? new HeadlessAutomationRunner(options.registry),
       gateRunner: new ShellAutomationGateRunner(),
       now: options.now,
@@ -723,7 +733,7 @@ export class DesktopAutomationService {
     const binding = automationScriptBinding(request, actor);
     if (binding.executionMode !== "script") return binding;
     if (!this.options.scripts) throw new Error("Script automations unavailable");
-    if ("id" in actor && !request.scriptSlug && !request.executionMode) {
+    if ("id" in actor && actor.executionMode === "script" && request.scriptSlug === undefined) {
       return { ...binding, scriptRevision: actor.scriptRevision };
     }
     return this.options.scripts.bind({
@@ -1036,7 +1046,9 @@ export class DesktopAutomationService {
         message: request.message,
       }),
     });
-    const [run] = this.options.store.listRunsForAutomation(request.automationId, 1);
+    const run = result?.runId
+      ? this.options.store.getRun(result.runId)
+      : this.options.store.listRunsForAutomation(request.automationId, 1)[0];
     if (!run) {
       throw new Error("Automation not found.");
     }
@@ -1052,7 +1064,9 @@ export class DesktopAutomationService {
   async runNow(request: AutomationIdRequest): Promise<RunAutomationNowResponse> {
     this.assertAutomationsEnabled();
     const result = await this.scheduler.runNow(request.automationId);
-    const [run] = this.options.store.listRunsForAutomation(request.automationId, 1);
+    const run = result?.runId
+      ? this.options.store.getRun(result.runId)
+      : this.options.store.listRunsForAutomation(request.automationId, 1)[0];
     if (!run) {
       throw new Error("Automation not found.");
     }
@@ -1481,6 +1495,7 @@ export class DesktopAutomationService {
     threadId: string;
     finalText?: string;
     errorMessage?: string;
+    script?: { automation: AutomationRecord; quiet: boolean };
     /** Startup reports its runs in one summary line; per-run detail is debug. */
     startupReconcile?: boolean;
   }): Promise<void> {
@@ -1494,7 +1509,7 @@ export class DesktopAutomationService {
       });
       return;
     }
-    const automation = this.options.store.getAutomation(run.automationId, {
+    const automation = params.script?.automation ?? this.options.store.getAutomation(run.automationId, {
       includeDeleted: true,
     });
     const logFields = {
@@ -1509,9 +1524,28 @@ export class DesktopAutomationService {
       runStatus: run.status,
       threadId: automation?.threadId ?? params.threadId,
     };
+    // Script output may travel to the requested destination and live event,
+    // but never to artifacts, transcripts, or delivery receipt bodies.
+    const liveOutput = params.script ? {
+      finalText: params.finalText,
+      outputDecision: params.script.quiet
+        ? { kind: "quiet" as const }
+        : parseAutomationOutputDecision(params.finalText),
+    } : undefined;
     if (shouldRecordRunArtifact(params.status)) {
       const existingArtifact = this.options.store.getRunArtifact(run.id);
-      const artifact = this.options.store.upsertRunArtifact({
+      const artifact = params.script ? {
+        runId: run.id,
+        automationId: run.automationId,
+        status: run.status,
+        errorMessage: run.errorMessage,
+        actionResults: existingArtifact?.actionResults ?? [],
+        transcriptEvents: [],
+        createdAt: run.startedAt ?? run.completedAt ?? Date.now(),
+        updatedAt: run.completedAt ?? Date.now(),
+        finalText: undefined,
+        outputDecision: undefined,
+      } : this.options.store.upsertRunArtifact({
         runId: run.id,
         status: run.status,
         finalText: params.finalText,
@@ -1558,7 +1592,7 @@ export class DesktopAutomationService {
         }
         const actionResults = await executeAutomationOutputActions({
           actions: automation.outputActions,
-          artifact,
+          artifact: { ...artifact, ...liveOutput },
           source: run.source,
         });
         this.options.store.upsertRunArtifact({
@@ -1567,7 +1601,9 @@ export class DesktopAutomationService {
           finalText: artifact.finalText,
           errorMessage: artifact.errorMessage,
           outputDecision: artifact.outputDecision,
-          actionResults,
+          actionResults: params.script ? actionResults.map(({ actionId, kind, status, attemptedAt, completedAt }) => ({
+            actionId, kind, status, attemptedAt, completedAt,
+          })) : actionResults,
           transcriptEvents: artifact.transcriptEvents,
         });
       }
@@ -1605,6 +1641,7 @@ export class DesktopAutomationService {
           failureReason: run.failureReason,
           finalText: artifact?.finalText,
           outputDecision: artifact?.outputDecision,
+          ...liveOutput,
           runId: params.runId,
           status: run.status,
           suppressBindingBroadcast: automation

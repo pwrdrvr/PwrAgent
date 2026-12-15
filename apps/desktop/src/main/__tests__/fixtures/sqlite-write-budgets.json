@@ -1,7 +1,8 @@
 {
+  "script-delivery": {"commits": 7, "note": "One manual trigger with a delivery marker and metadata receipt", "observedWalBytes": 127720, "rowsChanged": 8, "statements": 9},
   "script-delete": {"commits": 1, "note": "Retire one active version", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
-  "script-no-op": {"commits": 5, "note": "One unchanged script trigger including scheduler and history", "observedWalBytes": 103000, "rowsChanged": 5, "statements": 6},
-  "script-automation": {"commits": 5, "note": "One manual script trigger including scheduler, history and cursor", "observedWalBytes": 107120, "rowsChanged": 6, "statements": 7},
+  "script-no-op": {"commits": 6, "note": "One unchanged script trigger including scheduler and history", "observedWalBytes": 115360, "rowsChanged": 6, "statements": 7},
+  "script-automation": {"commits": 6, "note": "One manual script trigger including scheduler, history and cursor", "observedWalBytes": 119480, "rowsChanged": 7, "statements": 8},
   "script-idle": {"commits": 0, "note": "List, read and dry-run without any durable write", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "script-register": {"commits": 1, "note": "Publish one new script version", "observedWalBytes": 12392, "rowsChanged": 1, "statements": 2},
   "thread-reactions-agent-tool": {"commits": 4, "note": "Four changing manage_thread_reactions calls (multi-add, remove, set, clear) plus six reads/dry-runs/idempotent repeats on an 11 KB overlay row: 4 commits total (0 on reads/dry-run/no-ops), preserving rowid and navigation relationship generation. Explicit agent calls (~20/day ≈ 0.3 MB/day).", "observedWalBytes": 111272, "rowsChanged": 4, "statements": 4},

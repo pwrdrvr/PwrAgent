@@ -19489,6 +19489,10 @@ export class DesktopBackendRegistry {
     return this.threadMcpConnections.readThreadMcpConnections(request);
   }
 
+  scriptMcpServers(request: ReadThreadMcpConnectionsRequest) {
+    return this.threadMcpConnections.scriptMcpServers(request);
+  }
+
   describeThreadMcpConnections(
     request: DescribeThreadMcpConnectionsRequest,
   ): Promise<DescribeThreadMcpConnectionsResponse> {
@@ -21059,6 +21063,7 @@ export class DesktopBackendRegistry {
    */
   async generateStructuredObject(params: {
     helper: HelperModelId;
+    signal?: AbortSignal;
     model?: string;
     reasoningEffort?: string;
     system: string;
@@ -21087,6 +21092,7 @@ export class DesktopBackendRegistry {
     ) {
       return await this.codexClient.generateStructuredObject({
         helper: params.helper,
+        signal: params.signal,
         system: params.system,
         model: params.model,
         reasoningEffort: params.reasoningEffort,

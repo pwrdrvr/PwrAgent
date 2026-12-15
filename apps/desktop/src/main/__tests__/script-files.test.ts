@@ -63,3 +63,34 @@ it("keeps the last 100 metadata records, excluding failed cursor changes and all
     db.close();
   }
 });
+
+it.each(["create", "update", "delete", "commit"])("restores the prior disk generation if %s fails in SQLite", (operation) => {
+  const { tempDir } = createTempStateDb("script-rollback-");
+  const db = openInMemoryStateDb();
+  try {
+    const store = new ScriptStore(db);
+    const registry = new ScriptRegistry(store, new ScriptFileStore(tempDir), [], compileScript);
+    const first = { slug: "check", source: "export default function() { return 1 }" };
+    const second = { ...first, source: "export default function() { return 2 }" };
+    if (operation !== "create") registry.upsert(first);
+    if (operation === "commit") {
+      db.raw.exec(`
+        CREATE TABLE required_row (id INTEGER PRIMARY KEY);
+        CREATE TABLE deferred_check (id INTEGER REFERENCES required_row(id) DEFERRABLE INITIALLY DEFERRED);
+        CREATE TRIGGER refuse AFTER INSERT ON script_versions BEGIN INSERT INTO deferred_check VALUES (1); END;
+      `);
+    } else {
+      db.raw.exec(operation === "delete"
+        ? "CREATE TRIGGER refuse BEFORE UPDATE ON script_versions BEGIN SELECT RAISE(ABORT, 'refused'); END"
+        : "CREATE TRIGGER refuse BEFORE INSERT ON script_versions BEGIN SELECT RAISE(ABORT, 'refused'); END");
+    }
+    expect(() => operation === "delete" ? registry.delete("check") : registry.upsert(second))
+      .toThrow(operation === "commit" ? /FOREIGN KEY/ : /refused/);
+    db.raw.exec("DROP TRIGGER refuse");
+    if (operation !== "create") expect(registry.get("check").source).toBe(first.source);
+    expect(registry.upsert(second).version).toBe(operation === "create" ? 1 : 2);
+  } finally {
+    db.close();
+    removeTempStateDbDir(tempDir);
+  }
+});

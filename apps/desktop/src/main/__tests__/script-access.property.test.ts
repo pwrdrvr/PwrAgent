@@ -40,3 +40,15 @@ it("rejects missing authority, raw overrides and out-of-scope gateway calls", ()
     }
   }
 });
+
+it("accepts the same gateway aliases as an automation and rejects ambiguous names", () => {
+  const servers = [{ name: "registered", connectionId: "id", aliases: ["id", "parent", "Gateway", "gateway"] }];
+  const args = { connectionId: "id", toolName: "read" };
+  for (const alias of ["registered", "parent", "Gateway", "gateway", "id"]) {
+    const profile = { mcpAllowlist: [alias], toolAllowlist: ["mcp__" + alias + "__read"] };
+    expect(scriptRequestAllowed("default", "call_mcp_tool", args, profile, servers)).toBe(true);
+    expect(scriptRequestAllowed("default", "call_mcp_tool", { ...args, toolName: "write" }, profile, servers)).toBe(false);
+  }
+  const ambiguous = [...servers, { name: "other", connectionId: "second", aliases: ["Gateway"] }];
+  expect(scriptRequestAllowed("default", "call_mcp_tool", args, { mcpAllowlist: ["Gateway"] }, ambiguous)).toBe(false);
+});

@@ -124,19 +124,38 @@ export class ScriptRegistry {
     if (typeof args.source !== "string") throw new Error("Expected script source");
     const script = defineScript(args, args.source);
     this.validate(script);
-    return this.store.publish(slug, (version) => {
-      const existing = this.store.current(slug);
-      if (existing) this.get(slug);
-      this.files.write(slug, script.source, Boolean(existing));
-      return { ...script.manifest, version };
-    });
+    // Keep the verified preimage until SQLite commits. A failed exclusive
+    // install must never cause us to remove another profile's file.
+    let undo: (() => void) | undefined;
+    try {
+      return this.store.publish(slug, (version) => {
+        const previous = this.store.current(slug) && this.get(slug);
+        this.files.write(slug, script.source, Boolean(previous));
+        undo = () => {
+          if (this.files.read(slug) !== script.source) return;
+          if (previous) this.files.write(slug, previous.source, true);
+          else this.files.remove(slug);
+        };
+        return { ...script.manifest, version };
+      });
+    } catch (error) {
+      undo?.();
+      throw error;
+    }
   }
 
   delete(value: unknown): void {
     const slug = scriptSlug(value);
-    this.store.remove(slug, () => {
-      this.get(slug);
-      this.files.remove(slug);
-    });
+    let removed: ScriptDefinition | undefined;
+    try {
+      this.store.remove(slug, () => {
+        const previous = this.get(slug);
+        this.files.remove(slug);
+        removed = previous;
+      });
+    } catch (error) {
+      if (removed) this.files.write(slug, removed.source, false);
+      throw error;
+    }
   }
 }

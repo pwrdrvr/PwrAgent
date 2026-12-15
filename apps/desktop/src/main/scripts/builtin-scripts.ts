@@ -25,6 +25,10 @@ export const builtinScripts = [
     const result = failures.length === 1
       ? await ctx.decisions.invoke(decisionId, failures[0])
       : await ctx.decisions.invokeBatch(decisionId, failures);
+    if (failures.length > 1 && (result.state !== "completed" || result.failed !== 0
+      || result.pending !== 0 || result.succeeded !== failures.length)) {
+      throw Error("Incomplete decision batch");
+    }
     await ctx.kv.set("attempt", attemptId);
     return result;
   }`),

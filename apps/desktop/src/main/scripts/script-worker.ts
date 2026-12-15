@@ -8,6 +8,7 @@ export function compileScript({ source, manifest }: ScriptDefinition): string {
   if (Object.keys(manifest.inputSchema).length) {
     const schema = parseOpenAIDecisionInputSchema(manifest.inputSchema);
     if (!schema.ok) throw new Error(schema.message);
+    if (schema.value.type !== "object") throw new Error("Expected an object input schema");
   }
   const prefix = /^\s*(?:\/\/ @pwragent [^\n]*\n\s*)?export\s+default\s+(?=(?:async\s+)?function\b)/;
   if (!prefix.test(source) || /\bimport\b/.test(source)) {

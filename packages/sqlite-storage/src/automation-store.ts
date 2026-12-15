@@ -150,6 +150,11 @@ type AutomationRunArtifactRow = {
   payload: string;
 };
 
+type AutomationRouting = {
+  triggers: AutomationTriggerDefinition[];
+  outputActions: AutomationOutputActionDefinition[];
+};
+
 type AutomationPayload = AutomationScriptBinding & {
   taskPrompt: string;
   gate?: AutomationGateConfig;
@@ -159,10 +164,8 @@ type AutomationPayload = AutomationScriptBinding & {
   executionProfile?: AutomationExecutionProfile;
   priorRunLookback?: AutomationPriorRunLookback;
   outputActions?: AutomationOutputActionDefinition[];
-  connectionRouting?: {
-    triggers: AutomationTriggerDefinition[];
-    outputActions: AutomationOutputActionDefinition[];
-  };
+  connectionRouting?: AutomationRouting;
+  scriptRouting?: AutomationRouting;
   inboundCoalesceWindowMs?: number;
   maxRunsPerHour?: number | null;
   // Additive: a build that predates these ignores them on read, so it runs the
@@ -1352,19 +1355,22 @@ export class AutomationStore implements AutomationStorage {
       trigger.kind === "inbound_message" && trigger.conversation.connectionId !== undefined)
       || record.outputActions.some((action) =>
         action.kind === "messaging_target" && action.target.connectionId !== undefined);
+    const script = record.executionMode === "script";
+    const routing = { triggers: record.triggers, outputActions: record.outputActions };
     const payload: AutomationPayload = {
       ...automationScriptBinding(record),
       taskPrompt: record.taskPrompt,
       gate: record.gate,
-      // Pre-connection readers skip definitions with an explicit empty trigger
-      // list and no schedule. Their tools cannot enumerate or run these routes.
-      triggers: connectionScoped ? [] : record.triggers,
-      schedule: connectionScoped ? undefined : record.schedule,
+      // Older owners (including connection-aware ones) must see no runnable
+      // route. Otherwise they would submit a script as a provider turn.
+      triggers: script || connectionScoped ? [] : record.triggers,
+      schedule: script || connectionScoped ? undefined : record.schedule,
       scheduleSummary: record.scheduleSummary,
       executionProfile: record.executionProfile,
       priorRunLookback: record.priorRunLookback,
-      ...(connectionScoped
-        ? { connectionRouting: { triggers: record.triggers, outputActions: record.outputActions } }
+      ...(script
+        ? { scriptRouting: routing }
+        : connectionScoped ? { connectionRouting: routing }
         : { outputActions: record.outputActions }),
       inboundCoalesceWindowMs: record.inboundCoalesceWindowMs,
       maxRunsPerHour: record.maxRunsPerHour,
@@ -1606,9 +1612,12 @@ export class AutomationStore implements AutomationStorage {
       this.noteAutomationLoadIssue(row, "The automation's stored data is corrupt.");
       return undefined;
     }
+    const routing = payload.executionMode === "script"
+      ? payload.scriptRouting ?? payload.connectionRouting
+      : payload.connectionRouting;
     const triggers = normalizeAutomationTriggers({
       schedule: payload.schedule,
-      triggers: payload.connectionRouting?.triggers ?? payload.triggers,
+      triggers: routing?.triggers ?? payload.triggers,
     }, this.options.warn);
     if (Array.isArray(payload.triggers) && triggers.length === 0) {
       this.noteAutomationLoadIssue(
@@ -1647,7 +1656,7 @@ export class AutomationStore implements AutomationStorage {
           : formatAutomationTriggerSummary(triggers)),
       backlogPolicy: row.backlog_policy,
       executionProfile: payload.executionProfile,
-      outputActions: normalizeAutomationOutputActions(payload.connectionRouting?.outputActions ?? payload.outputActions),
+      outputActions: normalizeAutomationOutputActions(routing?.outputActions ?? payload.outputActions),
       maxRunsPerHour: resolveAutomationRunsPerHour(payload.maxRunsPerHour),
       runTimeoutMs: resolveAutomationRunTimeoutMs(payload.runTimeoutMs),
       dailyRunLimit: resolveAutomationDailyRunLimit(payload.dailyRunLimit),

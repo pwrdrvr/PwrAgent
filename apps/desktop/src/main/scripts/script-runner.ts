@@ -55,7 +55,9 @@ export async function runScript(
       if (record.agentPromptCount >= 1) throw new Error("Agent prompt limit");
       const spec = scriptPrompt(args);
       record.agentPromptCount++;
-      return caller.prompt(spec, signal);
+      const remainingMs = Math.floor(timeoutMs - (performance.now() - start));
+      if (remainingMs <= 0) throw new Error("Script deadline exceeded");
+      return caller.prompt(spec, signal, remainingMs);
     }
     throw new Error("Script capability denied");
   }

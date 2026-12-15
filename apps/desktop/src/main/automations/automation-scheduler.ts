@@ -1,3 +1,4 @@
+import type { ScriptRunRecord } from "@pwragent/shared/scripts";
 import type { ScriptService } from "../scripts/script-service";
 import type {
   AutomationPriorRunContext,
@@ -33,6 +34,9 @@ export type AutomationSchedulerOptions = {
   store: AutomationStorage;
   runner: AutomationRunner;
   scripts?: Pick<ScriptService, "automate">;
+  onScriptComplete?: (
+    automation: AutomationRecord, run: AutomationRunSummary, result?: ScriptRunRecord,
+  ) => Promise<void>;
   gateRunner?: AutomationGateRunner;
   now?: () => number;
   setTimer?: (callback: () => void, delayMs: number) => ReturnType<typeof setTimeout>;
@@ -716,28 +720,27 @@ export class AutomationScheduler {
     return undefined;
   }
 
-  private async submitScript(automation: AutomationRecord, run: AutomationRunSummary): Promise<AutomationRunSubmissionResult | undefined> {
+  private async finishScript(automation: AutomationRecord, run: AutomationRunSummary): Promise<void> {
     const controller = new AbortController();
     this.scriptControllers.add(controller);
     try {
-      if (!this.options.scripts) throw new Error("Script runner unavailable");
-      const result = await this.options.scripts.automate(automation, controller.signal);
-      const failed = result.status === "failed" || result.status === "timed_out";
-      this.options.store.markRunTerminal({
+      let result: ScriptRunRecord | undefined;
+      try {
+        result = await this.options.scripts?.automate(automation, controller.signal);
+      } catch {
+        // Dispatch errors can contain local paths or input. Persist only a summary.
+      }
+      const failed = !result || result.status === "failed" || result.status === "timed_out";
+      const terminal = this.options.store.markRunTerminal({
         runId: run.id,
-        status: failed ? "failed" : result.status === "no_op" ? "skipped" : "completed",
-        failureReason: result.status === "timed_out" ? "timed_out" : undefined,
-        errorMessage: failed ? "Script run failed. See " + result.runId : undefined,
-        usage: result.agentPromptCount === 0 ? { totalCostMicros: 0, totalTokens: 0, currency: "USD" } : undefined,
+        // A quiet execution consumes the same run allowance as any other.
+        status: failed ? "failed" : "completed",
+        failureReason: result?.status === "timed_out" ? "timed_out" : undefined,
+        errorMessage: !result ? "Script dispatch failed" : failed ? "Script run failed. See " + result.runId : undefined,
+        usage: result?.agentPromptCount === 0 ? { totalCostMicros: 0, totalTokens: 0, currency: "USD" } : undefined,
         now: this.now(),
       });
-      return failed ? undefined : { status: "started", queueEntryId: buildLaneQueueEntryId(run.id) };
-    } catch (error) {
-      this.options.store.markRunTerminal({
-        runId: run.id, status: "failed", now: this.now(),
-        errorMessage: error instanceof Error ? error.message : "Script dispatch failed",
-      });
-      return undefined;
+      if (terminal) await this.options.onScriptComplete?.(automation, terminal, result);
     } finally {
       this.scriptControllers.delete(controller);
       // There is no provider completion notification to release this lane.
@@ -799,7 +802,12 @@ export class AutomationScheduler {
       }
       if (this.stopped) return undefined;
       if (params.automation.executionMode === "script") {
-        return await this.submitScript(params.automation, claimed);
+        // The durable running claim serializes this lane. The scheduler can
+        // now admit other lanes and rearm its timer before this script ends.
+        void this.finishScript(params.automation, claimed).catch((error: unknown) => {
+          automationSchedulerLog.warn("script completion failed", { error: String(error) });
+        });
+        return { status: "started", queueEntryId: buildLaneQueueEntryId(claimed.id), runId: claimed.id };
       }
       const priorRuns = this.collectPriorRunContext(params.automation, run.id, params.now);
       const result = await this.options.runner.submitRun({
@@ -1406,6 +1414,7 @@ function buildLaneQueuedResult(params: {
 }): AutomationRunSubmissionResult {
   return {
     status: "queued",
+    runId: params.run.id,
     queueEntryId: buildLaneQueueEntryId(params.run.id),
     position: params.position,
   };
