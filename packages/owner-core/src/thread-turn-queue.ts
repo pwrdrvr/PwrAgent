@@ -30,6 +30,7 @@ export type ThreadTurnQueueOrigin =
   | "scheduled";
 
 export type ThreadTurnQueueEntry = {
+  routing?: import("@pwragent/shared/turn-routing").TurnRouteTags;
   id: string;
   backend: AppServerBackendKind;
   threadId: ThreadIdentifier;

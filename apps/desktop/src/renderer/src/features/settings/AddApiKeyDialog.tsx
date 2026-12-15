@@ -68,6 +68,7 @@ function isFeatureCurrentlyUnbound(
       return !snapshot.research?.mathos?.apiKeyId && !legacy?.researchMathos;
     case "research_harness_model":
       return !snapshot.research?.harness?.apiKeyId && !snapshot.research?.harness?.apiKeyEnv;
+    case "claude_turn":
     case "codex_model_provider":
     case "outpost_model_proxy":
       return false;
@@ -119,7 +120,7 @@ export function AddApiKeyDialog(props: {
   const [projectId, setProjectId] = useState("");
   const [baseUrl, setBaseUrl] = useState(props.initialBaseUrl ?? "");
   const [allowedFeatures, setAllowedFeatures] = useState<ApiKeyFeatureId[]>(
-    () => [...compatibleFeaturesForProvider(defaultProvider)],
+    () => compatibleFeaturesForProvider(defaultProvider).filter((id) => id !== "claude_turn"),
   );
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -149,7 +150,7 @@ export function AddApiKeyDialog(props: {
   const applyProviderChange = (nextProvider: ApiKeyProvider, manual: boolean) => {
     setProvider(nextProvider);
     if (manual) setProviderManuallyChosen(true);
-    setAllowedFeatures([...compatibleFeaturesForProvider(nextProvider)]);
+    setAllowedFeatures(compatibleFeaturesForProvider(nextProvider).filter((id) => id !== "claude_turn"));
     if (!nameEdited) {
       setName(suggestApiKeyName(nextProvider, existingKeys));
     }

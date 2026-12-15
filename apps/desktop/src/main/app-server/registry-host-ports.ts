@@ -293,6 +293,7 @@ export interface RegistryHostPorts {
     run: (pending?: PendingThreadStartReporter) => Promise<T>,
   ): Promise<T>;
   startTurn(params: {
+    routing?: import("@pwragent/shared/turn-routing").TurnRouteTags;
     backend: AppServerBackendKind;
     threadId: string;
     input: AppServerTurnInputItem[];

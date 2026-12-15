@@ -1,0 +1,147 @@
+import {
+  indexTurnRules, matchingTurnRules, resolveTurnRoute, turnRouteDestination, type TurnRoutingStorage,
+} from "@pwragent/owner-core/turn-routing-engine";
+import { evaluateApiKeyEligibility, type ApiKeyRecord } from "@pwragent/shared/api-keys";
+import type { BackendLaunchpadOptions } from "@pwragent/shared/contracts/backend";
+import type { AppServerBackendKind, AppServerThreadMessageOrigin } from "@pwragent/shared/contracts/normalized-app-server";
+import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
+import {
+  parseTurnRouteContext, type TurnRouteContext, type TurnRouteTags, type StoredTurnRoutingRule,
+} from "@pwragent/shared/turn-routing";
+
+export type RoutingVault = {
+  readApiKeyRecords(): ApiKeyRecord[];
+  resolveNamedApiKeyById(id: string, feature: "claude_turn" | "openai_decisions", url: string): Promise<string | undefined>;
+};
+
+const claudeEndpoint = "https://api.anthropic.com";
+const openAIEndpoint = "https://api.openai.com";
+
+function eligible(record: ApiKeyRecord, backend: AppServerBackendKind, decision: boolean) {
+  if (record.expiresAt && !(Date.parse(record.expiresAt) > Date.now())) return false;
+  if (backend === "claude") return record.provider === "anthropic"
+    && evaluateApiKeyEligibility(record, "claude_turn", claudeEndpoint).eligible;
+  return decision && backend === "codex" && record.provider === "openai"
+    && evaluateApiKeyEligibility(record, "openai_decisions", openAIEndpoint).eligible;
+}
+
+export async function resolveRoutedKey(vault: RoutingVault, id: string, backend: "codex" | "claude") {
+  const record = vault.readApiKeyRecords().find((entry) => entry.id === id);
+  if (!record || !eligible(record, backend, backend === "codex")) return undefined;
+  return backend === "claude"
+    ? await vault.resolveNamedApiKeyById(id, "claude_turn", claudeEndpoint)
+    : await vault.resolveNamedApiKeyById(id, "openai_decisions", openAIEndpoint);
+}
+
+type Model = { routedApiKeyId?: string; model?: string; reasoningEffort?: string; serviceTier?: string; fastMode?: boolean };
+type Dispatch = {
+  threadId: string;
+  backend: AppServerBackendKind;
+  routing?: TurnRouteTags;
+  origin?: string;
+  turnInputSource?: string;
+  reviewFix?: boolean;
+  messageOrigin?: AppServerThreadMessageOrigin;
+};
+
+export class TurnRoutingService {
+  constructor(
+    readonly storage: TurnRoutingStorage,
+    readonly vault: RoutingVault | undefined,
+    private readonly catalog: (backend: AppServerBackendKind) => Promise<BackendLaunchpadOptions | undefined>,
+    private readonly fastAllowed: () => boolean,
+  ) {}
+
+  private index?: { rules: readonly StoredTurnRoutingRule[]; match: ReturnType<typeof indexTurnRules> };
+
+  private matches(context: TurnRouteContext, rules = this.storage.list()) {
+    if (!Object.isFrozen(rules)) return matchingTurnRules(context, rules);
+    if (this.index?.rules !== rules) this.index = { rules, match: indexTurnRules(rules) };
+    return this.index.match(context);
+  }
+
+  // Only a fresh handoff can change backend. Its destination is admitted
+  // before creation, then checked again at dispatch against the latest rules.
+  // Keep that authority local to the owner's tag object, never on the wire.
+  private readonly cleanHandoffs = new WeakMap<TurnRouteTags, TurnRouteContext>();
+
+  async handoff(tags: TurnRouteTags, backend: AppServerBackendKind, settings: Model) {
+    const raw = { backend, ...tags, model: settings.model, reasoningEffort: settings.reasoningEffort, serviceTier: settings.serviceTier };
+    const rules = this.matches(raw);
+    if (!rules.some((rule) => rule.set.backend && rule.set.backend !== backend)) return undefined;
+    const context = parseTurnRouteContext(Object.fromEntries(Object.entries(raw).filter(([, value]) => value !== undefined)));
+    const decision = await this.evaluate(context, rules, true);
+    if (decision.diagnostics.length) throw new Error(decision.diagnostics.join(" "));
+    if (decision.effective.backend === backend) return undefined;
+    this.cleanHandoffs.set(tags, context);
+    return decision.effective;
+  }
+
+  test(context: TurnRouteContext, rules = this.storage.list(), allowBackendChange = false) {
+    return this.evaluate(context, this.matches(context, rules), allowBackendChange);
+  }
+
+  private async evaluate(context: TurnRouteContext, matches: StoredTurnRoutingRule[], allowBackendChange = false) {
+    const decision = context.callerKind === "decision";
+    if (!matches.length) return resolveTurnRoute(context, matches, {});
+    const destination = turnRouteDestination(context, matches);
+    const backend = allowBackendChange ? destination.backend : context.backend;
+    const options = decision ? { models: [{ id: OPENAI_DECISIONS_MODEL }] } : await this.catalog(backend);
+    const key = destination.apiKeyId && this.vault?.readApiKeyRecords().find((entry) => entry.id === destination.apiKeyId);
+    return resolveTurnRoute(context, matches, {
+      ...options, allowBackendChange, fastAllowed: this.fastAllowed(),
+      eligibleKeyIds: key && eligible(key, backend, decision) ? new Set([key.id]) : undefined,
+    });
+  }
+
+  async decisionKey(threadId: string) {
+    const context = { backend: "codex", callerKind: "decision", stepKind: "decision", model: OPENAI_DECISIONS_MODEL } as const;
+    const matches = this.matches(context);
+    if (!matches.length) return undefined;
+    const decision = await this.evaluate(context, matches);
+    this.storage.record(decision, threadId);
+    if (decision.diagnostics.length) throw new Error(decision.diagnostics.join(" "));
+    const id = decision.effective.apiKeyId;
+    if (!id) return undefined;
+    const value = this.vault && await resolveRoutedKey(this.vault, id, "codex").catch(() => undefined);
+    if (!value) throw new Error("The selected Decisions key is unavailable.");
+    return { value, apiKeyId: id };
+  }
+
+  async route(params: Dispatch, settings: Model, projectKey?: string): Promise<Model> {
+    const rules = this.storage.list();
+    const source = params.routing && this.cleanHandoffs.get(params.routing);
+    if (!source && !rules.length) return settings;
+    const origin = params.messageOrigin;
+    const callerKind = params.routing?.callerKind ?? (params.origin === "automation" ? "automation"
+      : origin?.kind === "sub-agent" ? "subagent" : origin?.kind ?? params.turnInputSource ?? "thread");
+    const stepKind = params.routing?.stepKind ?? (params.reviewFix || origin?.reviewAutoFix ? "autofix" : callerKind);
+    const { model, reasoningEffort, serviceTier } = settings;
+    if (callerKind === "decision") throw new Error("Invalid caller for a harness turn.");
+    const raw = {
+      backend: params.backend, model, reasoningEffort, serviceTier, callerKind, stepKind,
+      projectKey: params.routing?.projectKey ?? projectKey, role: params.routing?.role,
+    };
+    // Project identity may only become available after the handoff creates its thread.
+    const original = source ? { ...source, projectKey: raw.projectKey ?? source.projectKey } : raw;
+    const matches = this.matches(original, rules);
+    if (!source && !matches.length) return settings;
+    const context = parseTurnRouteContext(Object.fromEntries(Object.entries(original).filter(([, value]) => value !== undefined)));
+    const result = await this.evaluate(context, matches, Boolean(source));
+    if (source && result.effective.backend !== params.backend) throw new Error("Handoff routing changed during admission.");
+    this.storage.record(result, params.threadId);
+    if (result.diagnostics.length) throw new Error(result.diagnostics.join(" "));
+    const target = result.effective;
+    return {
+      ...settings, model: target.model, reasoningEffort: target.reasoningEffort, serviceTier: target.serviceTier,
+      ...(serviceTier !== target.serviceTier ? { fastMode: target.serviceTier === "priority" || target.serviceTier === "fast" } : {}),
+      ...(target.apiKeyId ? { routedApiKeyId: target.apiKeyId } : {}),
+    };
+  }
+
+  preview(context: TurnRouteContext, candidate?: StoredTurnRoutingRule) {
+    const rules = this.storage.list().filter(({ id }) => id !== candidate?.id);
+    if (candidate) rules.push(candidate);
+    return this.test(context, rules, context.callerKind === "handoff");
+  }
+}

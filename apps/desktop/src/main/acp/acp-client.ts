@@ -162,6 +162,7 @@ import {
   resolveAntigravityMcpToolTarget,
   type AcpMcpPermissionInspection,
 } from "./acp-mcp-permission.js";
+import { systemOrientationCovers } from "../agent-tools/pwragent-capability-orientation.js";
 import { isManagedReviewLedgerToolName } from "../agent-tools/pwragent-managed-review-ledger-tools.js";
 import { getMainLogger } from "../log.js";
 import {
@@ -404,10 +405,12 @@ export { resolveAntigravityMcpToolTarget };
  * tool in that thread with the agent's `allow_once`.
  */
 export const ACP_THREAD_TOOL_GRANT_OPTION_ID = "pwragent_allow_tool_for_thread";
-// The session retains provider system append text across load and compaction.
+// System append survives compaction and same-process idle reloads.
+// A persisted receipt alone cannot attest to it after a restart.
 const ACP_SYSTEM_CAPABILITY_RECEIPT = "//system";
 
 type AcpSessionMcpServers = {
+  systemOrientation?: string;
   /** Names as the agent received them in `session/new` or `session/load`. */
   agentNames: string[];
   /** Names a live registration can vouch for. Absent while awaiting reload. */
@@ -2625,7 +2628,7 @@ export class AcpAgentClient {
       this.rememberJobMonitorCatalog(appSessionId, mcpRegistration, jobMonitorCreationEnabled, false);
     }
     this.rememberAgentToolCatalogKey(appSessionId, agentToolCatalogKey);
-    this.rememberSessionMcpServers(appSessionId, mcpRegistration, mcpServerWireConfigs);
+    this.rememberSessionMcpServers(appSessionId, mcpRegistration, mcpServerWireConfigs, orientation);
     this.rememberSessionConfigOptions(sessionId, result);
     this.rememberSessionModeMenu(sessionId, result);
     await Promise.resolve(mcpRegistration.bindThread?.(appSessionId));
@@ -5969,7 +5972,12 @@ export class AcpAgentClient {
     });
     this.rememberSessionConfigOptions(protocolSessionId, result);
     this.rememberSessionModeMenu(protocolSessionId, result);
-    this.rememberSessionMcpServers(metadata.sessionId, mcpRegistration, mcpServerWireConfigs);
+    // Antigravity keeps the append when reopening its own idle session.
+    // A fresh client has no such evidence, even with a stored //system receipt.
+    const systemOrientation = this.idleClosedSessions.has(metadata.sessionId)
+      ? this.sessionMcpServers.get(metadata.sessionId)?.systemOrientation
+      : undefined;
+    this.rememberSessionMcpServers(metadata.sessionId, mcpRegistration, mcpServerWireConfigs, systemOrientation);
     await Promise.resolve(mcpRegistration.bindThread?.(metadata.sessionId));
     if (this.disposed) {
       return undefined;
@@ -6118,6 +6126,7 @@ export class AcpAgentClient {
     sessionId: string,
     registration: AcpMcpServerRegistration,
     wireConfigs: ReadonlyArray<{ name: string }>,
+    systemOrientation?: string,
   ): void {
     const alias = registration.releaseSessionRegistration
       ? wireConfigs.find((server) => server.name.startsWith(ANTIGRAVITY_MCP_ALIAS_PREFIX))?.name
@@ -6133,6 +6142,7 @@ export class AcpAgentClient {
     }
     this.sessionMcpServers.set(sessionId, {
       agentNames,
+      systemOrientation,
       alias,
       release: registration.releaseSessionRegistration,
       ...(registration.managedConnectionsViaGateway ? { managedConnectionsViaGateway: true } : {}),
@@ -6389,7 +6399,6 @@ export class AcpAgentClient {
         || isAcpCompactPromptBlocks(params.prompt, storedSession?.availableCommands)
         || isAcpSlashCommandPrompt(params.prompt, storedSession?.availableCommands);
       const storedReceipt = storedSession?.agentInstructionsDigest;
-      const systemCapability = retainedSystemCapabilityReceipt(storedReceipt);
       const instructions = isProviderCommand ? undefined : params.agentInstructions;
       const memory = !isProviderCommand && params.readAgentMemory
         ? await params.readAgentMemory()
@@ -6400,9 +6409,9 @@ export class AcpAgentClient {
       } else if (this.agentToolCatalogIsStale(params.sessionId)) {
         await this.refreshAgentToolCatalog(params.sessionId);
       }
-      const readOrientation = isProviderCommand || systemCapability
-        ? undefined
-        : this.sessionMcpServers.get(params.sessionId)?.readCapabilityOrientation;
+      // Refresh can close and reopen the session with a new registration.
+      const registration = this.sessionMcpServers.get(params.sessionId);
+      const readOrientation = isProviderCommand ? undefined : registration?.readCapabilityOrientation;
       // A session without an orientation reader can dispatch in this tick.
       const orientation = readOrientation ? await readOrientation() : undefined;
       if (cancelledBeforePrompt) return cancelled;
@@ -6410,13 +6419,16 @@ export class AcpAgentClient {
       params.onDispatch?.();
       // A live compaction during preflight invalidates the receipt we read
       // earlier. The new prompt can establish a fresh receipt.
+      const systemCapability = registration?.systemOrientation
+        && (isProviderCommand || systemOrientationCovers(registration.systemOrientation, orientation))
+        ? retainedSystemCapabilityReceipt(storedReceipt) : undefined;
       const priorReceipt = activeTurn?.compacted ? systemCapability : storedReceipt;
       const [lastPersona, lastOrientation] = (priorReceipt ?? "").split("/");
       const personaDigest = instructions === undefined ? lastPersona
         : agentInstructionsDigest(params.protocolSessionId, instructions) ?? "";
       const sendInstructions = instructions !== undefined && personaDigest !== lastPersona;
       const orientationDigest = orientation ? agentInstructionsDigest(params.protocolSessionId, orientation) : lastOrientation;
-      const sendOrientation = Boolean(orientation && orientationDigest !== lastOrientation);
+      const sendOrientation = Boolean(!systemCapability && orientation && orientationDigest !== lastOrientation);
       if (activeTurn) {
         activeTurn.compacted = false;
         activeTurn.cancelBeforePrompt = undefined;

@@ -13588,6 +13588,9 @@ export class CodexAppServerClient {
 
   /** Require a fresh provider session and an attested, workspace-only profile before sending input. */
   async startFactoryBuilderTurn(params: {
+    model?: string;
+    reasoningEffort?: string;
+    serviceTier?: string;
     threadId: string;
     cwd: string;
     input: AppServerTurnInputItem[];
@@ -13659,6 +13662,9 @@ export class CodexAppServerClient {
       }
       const result = await rpc("turn/start", {
         threadId, cwd, runtimeWorkspaceRoots: [cwd], input,
+        ...(params.model ? { model: params.model } : {}),
+        ...(params.reasoningEffort ? { effort: normalizeCodexReasoningEffort(params.reasoningEffort) } : {}),
+        ...(params.serviceTier ? { serviceTier: normalizeCodexServiceTier(params.serviceTier) } : {}),
         approvalPolicy: "never", approvalsReviewer: "user", permissions: permissionProfile,
       } satisfies CodexTurnStartPayload);
       const turnId = extractTurnIdFromValue(result);

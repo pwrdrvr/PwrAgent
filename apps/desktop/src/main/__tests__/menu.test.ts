@@ -94,6 +94,7 @@ function profile(
       source: "default",
     },
     default: false,
+    lastUsed: new Date().toISOString(),
     name,
     profileDir: `/profiles/${name}`,
     showInMenu: true,
@@ -812,11 +813,11 @@ describe("buildApplicationMenuTemplate", () => {
       ]);
     });
 
-    it("collapses past five peers into a Remote Instances submenu", () => {
+    it("keeps six or more connected peers inline instead of collapsing into a Remote Instances submenu", () => {
       const openFederationWindow = vi.fn();
       const items = submenuItems(
         buildTemplate(false, {
-          federationPeers: peers(6),
+          federationPeers: peers(10),
           openFederationWindow,
         }),
         "Profiles",
@@ -828,6 +829,9 @@ describe("buildApplicationMenuTemplate", () => {
         "work",
         "---",
         "Remote Instances",
+        ...peers(10)
+          .map((entry) => entry.label)
+          .sort((left, right) => left.localeCompare(right)),
         "Move Work to Another Machine…",
         "---",
         "New Profile…",
@@ -836,17 +840,100 @@ describe("buildApplicationMenuTemplate", () => {
       const remoteInstances = items.find(
         (item) => item.label === "Remote Instances",
       );
-      expect(remoteInstances?.enabled).toBeUndefined();
-      const peerItems = Array.isArray(remoteInstances?.submenu)
-        ? remoteInstances.submenu
-        : [];
-      expect(peerItems.map((item) => item.label)).toEqual(
-        peers(6).map((entry) => entry.label),
-      );
+      expect(remoteInstances?.enabled).toBe(false);
+      expect(remoteInstances?.submenu).toBeUndefined();
 
-      (peerItems.at(-1)?.click as (() => void) | undefined)?.();
+      click(items, peer(10).label);
 
-      expect(openFederationWindow).toHaveBeenCalledWith(peer(6));
+      expect(openFederationWindow).toHaveBeenCalledWith(peer(10));
+    });
+
+    it("moves profiles not opened within 14 days into Other Profiles without taking shortcuts", () => {
+      const now = Date.UTC(2026, 11, 15, 12, 0, 0);
+      const dayMs = 24 * 60 * 60 * 1000;
+      const openProfile = vi.fn();
+      const template = buildApplicationMenuTemplate({
+        appName: "PwrAgent",
+        developerMode: false,
+        isMac: true,
+        federationPeers: [],
+        now,
+        profiles: [
+          profile("default", {
+            active: true,
+            default: true,
+            lastUsed: new Date(now - 30 * dayMs).toISOString(),
+          }),
+          profile("stale", {
+            lastUsed: new Date(now - 15 * dayMs).toISOString(),
+          }),
+          profile("running_old", {
+            running: true,
+            lastUsed: new Date(now - 45 * dayMs).toISOString(),
+          }),
+          profile("recent", {
+            lastUsed: new Date(now - 2 * dayMs).toISOString(),
+          }),
+          profile("never", { lastUsed: undefined }),
+          profile("hidden", {
+            showInMenu: false,
+            lastUsed: new Date(now - 30 * dayMs).toISOString(),
+          }),
+        ],
+        windows: [],
+        actions: {
+          checkForUpdates: vi.fn(),
+          copyLocalDiagnosticsInfo: vi.fn(),
+          focusWindow: vi.fn(),
+          openAutomations: vi.fn(),
+          openDocumentation: vi.fn(),
+          openFederationWindow: vi.fn(),
+          openIssueReporter: vi.fn(),
+          openNewProfile: vi.fn(),
+          openNewThread: vi.fn(),
+          openProfile,
+          openProfilesSettings: vi.fn(),
+          openSecurityReporter: vi.fn(),
+          openSettings: vi.fn(),
+          openSource: vi.fn(),
+          openThreadMaintenance: vi.fn(),
+          openMoveWork: vi.fn(),
+          openThreadSearch: vi.fn(),
+          openWebsite: vi.fn(),
+          pasteWithoutFormatting: vi.fn(),
+          quit: vi.fn(),
+          replayOnboarding: vi.fn(),
+          showAbout: vi.fn(),
+          showChangelogWindow: vi.fn(),
+          showLicenseWindow: vi.fn(),
+          showLogsWindow: vi.fn(),
+          showThirdPartyNoticesWindow: vi.fn(),
+          showUsageActivityWindow: vi.fn(),
+          showFactoryWindow: vi.fn(),
+        },
+      });
+      const items = submenuItems(template, "Profiles");
+
+      expect(flatten(items)).toEqual([
+        "default",
+        "running_old",
+        "recent",
+        "Other Profiles",
+        "---",
+        "New Profile…",
+        "Manage Profiles…",
+      ]);
+      expect(items.slice(0, 3).map((item) => item.accelerator)).toEqual([
+        "CmdOrCtrl+1",
+        "CmdOrCtrl+2",
+        "CmdOrCtrl+3",
+      ]);
+      const other = items.find((item) => item.label === "Other Profiles");
+      const otherSubmenu = Array.isArray(other?.submenu) ? other.submenu : [];
+      expect(otherSubmenu.map((item) => item.label)).toEqual(["stale", "never"]);
+      expect(otherSubmenu.every((item) => item.accelerator === undefined)).toBe(true);
+      click(otherSubmenu, "stale");
+      expect(openProfile).toHaveBeenCalledWith("stale");
     });
   });
 });

@@ -165,7 +165,7 @@ import {
 } from "./ipc/restart-gate";
 import {
   disposeProfilesIpcHandlers,
-  listDesktopPwrAgentProfiles,
+  listDesktopPwrAgentProfilesForMenu,
   openDesktopPwrAgentProfile,
   registerProfilesIpcHandlers,
 } from "./ipc/profiles";
@@ -526,10 +526,7 @@ function disposeMainProcessResourcesSync(options?: {
   mainProcessResourcesDisposed = true;
   profileFocusRequestWatcher?.stop();
   profileFocusRequestWatcher = null;
-  unsubscribeFederationPeerStatus?.();
-  unsubscribeFederationPeerStatus = undefined;
-  unsubscribeFederationPeerLabels?.();
-  unsubscribeFederationPeerLabels = undefined;
+  disposeFederationMenuRefreshHandlers();
   startupCpuProfilerForNewWindows = undefined;
   disposeAgentIpcHandlers();
   disposeScheduledActionIpcHandlers();
@@ -972,7 +969,7 @@ function installDockMenu(): void {
   const materializedProfiles = new Set(
     snapshot.profiles.map((profile) => profile.name),
   );
-  const profiles = listDesktopPwrAgentProfiles().profiles
+  const profiles = listDesktopPwrAgentProfilesForMenu()
     .filter((profile) => materializedProfiles.has(profile.name));
   // Refresh this on every macOS run so an upgraded installation gets a Dock
   // menu even when its existing profiles registry did not otherwise change.
@@ -995,12 +992,21 @@ function refreshProfileMenus(): void {
   installDockMenu();
 }
 
-function installApplicationMenu(): void {
+type ConnectedPeerTargets = ReturnType<
+  ReturnType<typeof getDesktopFederationRuntime>["connectedPeerTargets"]
+>;
+
+let federationMenuRefreshGeneration = 0;
+let federationMenuRefreshPending = false;
+
+function installApplicationMenu(options?: {
+  connectedPeers?: ConnectedPeerTargets;
+}): void {
   const resourceCheckouts = getResourceCheckoutService();
   const developerMode =
     getDesktopConfigStore().read("general").settings.developerMode
     ?? !app.isPackaged;
-  const profiles = listDesktopPwrAgentProfiles().profiles;
+  const profiles = listDesktopPwrAgentProfilesForMenu();
   // The Profiles check marks the focused window's profile. A remote
   // instance's window runs a profile that is not one of these rows.
   const focusedWindow = BrowserWindow.getFocusedWindow();
@@ -1020,8 +1026,10 @@ function installApplicationMenu(): void {
   // torn-down app state in tests) just render the menu without peers.
   let federationPeers: ApplicationMenuFederationPeer[];
   try {
-    federationPeers = getDesktopFederationRuntime()
-      .connectedPeerTargets()
+    const connectedPeers =
+      options?.connectedPeers
+      ?? getDesktopFederationRuntime().connectedPeerTargets();
+    federationPeers = connectedPeers
       .filter((peer) => peer.capabilities.includes("remote_window"))
       .map((peer) => ({
         instanceId: peer.target.instanceId,
@@ -1167,23 +1175,48 @@ function installApplicationMenu(): void {
   reapplyAuxiliaryWindowMenuBars();
 }
 
-function installFederationMenuRefreshHandlers(): void {
+function disposeFederationMenuRefreshHandlers(): void {
   unsubscribeFederationPeerStatus?.();
+  unsubscribeFederationPeerStatus = undefined;
   unsubscribeFederationPeerLabels?.();
+  unsubscribeFederationPeerLabels = undefined;
+  federationMenuRefreshGeneration += 1;
+  federationMenuRefreshPending = false;
+}
+
+function installFederationMenuRefreshHandlers(): void {
+  disposeFederationMenuRefreshHandlers();
+  const generation = federationMenuRefreshGeneration;
   // Profiles → Remote Instances and remote window titles both draw peer
   // labels, which change with connectivity (a reconnect, or a sibling
   // profile that adds a "/ <profile>" suffix), advertised directory labels,
-  // and short names.
-  const refreshPeerLabels = (): void => {
-    refreshFederationWindowTitles(
-      getDesktopFederationRuntime().connectedPeerTargets(),
-    );
-    installApplicationMenu();
+  // and short names. Coalesce burst transitions from one directory update or
+  // disconnect into a single menu and title rebuild.
+  const scheduleRefreshPeerLabels = (): void => {
+    if (federationMenuRefreshPending || mainProcessResourcesDisposed) return;
+    federationMenuRefreshPending = true;
+    queueMicrotask(() => {
+      if (
+        generation !== federationMenuRefreshGeneration
+        || mainProcessResourcesDisposed
+      ) {
+        return;
+      }
+      federationMenuRefreshPending = false;
+      let connectedPeers: ConnectedPeerTargets;
+      try {
+        connectedPeers = getDesktopFederationRuntime().connectedPeerTargets();
+      } catch {
+        connectedPeers = [];
+      }
+      refreshFederationWindowTitles(connectedPeers);
+      installApplicationMenu({ connectedPeers });
+    });
   };
   unsubscribeFederationPeerStatus =
-    getDesktopFederationRuntime().onPeerStatusChanged(refreshPeerLabels);
+    getDesktopFederationRuntime().onPeerStatusChanged(scheduleRefreshPeerLabels);
   unsubscribeFederationPeerLabels =
-    getDesktopFederationRuntime().onPeerLabelsChanged(refreshPeerLabels);
+    getDesktopFederationRuntime().onPeerLabelsChanged(scheduleRefreshPeerLabels);
 }
 
 function installWindowMenuRefreshHandlers(): void {
@@ -1492,10 +1525,7 @@ async function activateGraduatedBootstrapProfile(
     mainLog.info("graduating bootstrap profile in-process", { profile });
     try {
       await disposeSettingsIpcHandlers();
-      unsubscribeFederationPeerStatus?.();
-      unsubscribeFederationPeerStatus = undefined;
-      unsubscribeFederationPeerLabels?.();
-      unsubscribeFederationPeerLabels = undefined;
+      disposeFederationMenuRefreshHandlers();
       await disposeOwnerServicesForBootstrapGraduation();
       integratedTerminalShutdownPromise = undefined;
       if (quitInProgress || mainProcessShutdownPromise) {

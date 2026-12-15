@@ -1214,6 +1214,7 @@ class CompactionRecoveryRevoked extends Error {
 }
 
 type IdleSubmission = {
+  routing?: ThreadTurnQueueEntry["routing"];
   backend: AppServerBackendKind;
   threadId: string;
   input: AppServerTurnInputItem[];
@@ -1637,6 +1638,8 @@ export class DesktopBackendRegistry {
   >;
   private readonly queuedMessageTitler: QueuedMessageTitler;
   private automationInspectionHandler?: AutomationInspectionHandler;
+  private readonly routingTools?: RegistryDependencies["routingTools"];
+  get turnRouting() { return this.routingTools?.service; }
   private appManagementHandler?: PwrAgentAppManagementHandler;
   private messagingWorkingUpdatesSettings?: Pick<DesktopSettingsService, "readMessagingSettings" | "setDevelopmentWorkingUpdatesDefault">;
   private starMapHandler?: PwrAgentStarMapHandler;
@@ -2381,6 +2384,7 @@ export class DesktopBackendRegistry {
     dependencies: RegistryDependencies,
     connect: (ports: ReturnType<DesktopBackendRegistry["constructionPorts"]>) => void,
   ) {
+    this.routingTools = dependencies.routingTools;
     this.context = dependencies.context;
     this.context.turnState.onTurnUnregistered((key) => {
       this.jobMonitorCreationDeferredTurns.delete(key);
@@ -2586,6 +2590,7 @@ export class DesktopBackendRegistry {
       get acpSessionPromptLocks() { return current().acpSessionPromptLocks; },
       admitNewThreadModelSettings: (...args: Parameters<typeof this.admitNewThreadModelSettings>) => this.admitNewThreadModelSettings(...args),
       get agentThreadActions() { return current().agentThreadActions; },
+      get turnRouting() { return current().turnRouting; },
       get appManagementHandler() { return current().appManagementHandler; },
       get currentTurnInputSource() { return current().currentTurnInputSource; },
       get isReviewFixTurn() { return current().isReviewFixTurn; },
@@ -11616,6 +11621,7 @@ export class DesktopBackendRegistry {
       threadTodoHandler: this.threadTodoHandler,
       fileOutlineTool: this.fileOutlineTool,
       terminalOutputHandler: this.terminalOutputHandler,
+      routingTools: this.routingTools,
       openAIDecisionsHandler: this.openAIDecisionsHandler,
       factoryHandler: this.factoryHandler,
       researchHandler: this.advertisedResearchHandler,
@@ -14976,6 +14982,7 @@ export class DesktopBackendRegistry {
   }
 
   async startTurn(params: {
+    routing?: ThreadTurnQueueEntry["routing"];
     backend: AppServerBackendKind;
     threadId: string;
     input: AppServerTurnInputItem[];
@@ -15027,7 +15034,13 @@ export class DesktopBackendRegistry {
     return await withDirectTurnStart(this.threadTurnQueue, params, () => this.startTurnNow(params));
   }
 
+  private routingProjectKey(identity: { backend: AppServerBackendKind; threadId: string }) {
+    const directory = this.getCachedThreadSummary(identity)?.linkedDirectories?.[0];
+    return directory && `directory:${directory.path}`;
+  }
+
   private async startTurnNow(params: {
+    routing?: ThreadTurnQueueEntry["routing"];
     id?: string;
     backend: AppServerBackendKind;
     threadId: string;
@@ -15097,6 +15110,7 @@ export class DesktopBackendRegistry {
   }
 
   private async startTurnWithoutHandoff(params: {
+    routing?: ThreadTurnQueueEntry["routing"];
     id?: string;
     backend: AppServerBackendKind;
     threadId: string;
@@ -15139,10 +15153,11 @@ export class DesktopBackendRegistry {
     }
     if (params.backend === "claude") {
       const overlay = await this.overlayStore.getThreadOverlayState(params);
-      const modelSettings = await this.resolveModelSettings("claude", {
+      const baseSettings = await this.resolveModelSettings("claude", {
         model: params.model ?? overlay?.model,
         reasoningEffort: params.reasoningEffort ?? overlay?.reasoningEffort,
       });
+      const modelSettings = await this.routingTools?.service.route(params, baseSettings, this.routingProjectKey(params)) ?? baseSettings;
       const input = await ownThreadInputAttachments(await enrichLocalFileInputs(params.input, {
         privateStorageRoots: this.localFilePrivateStorageRoots,
       }), params, this.localFilePrivateStorageRoots);
@@ -15184,6 +15199,7 @@ export class DesktopBackendRegistry {
           const claudeCompactTurn = params.isCompactCommand === true || isClaudeCompactTurnInput(params.input);
           prepared = {
             ...params, input, model: modelSettings.model, reasoningEffort: modelSettings.reasoningEffort,
+            routedApiKeyId: "routedApiKeyId" in modelSettings && typeof modelSettings.routedApiKeyId === "string" ? modelSettings.routedApiKeyId : undefined,
             ...(claudeCompactTurn ? { isCompactCommand: true } : {}),
             messageOrigin,
             executionMode: params.executionMode ?? overlay?.executionMode,
@@ -15308,13 +15324,14 @@ export class DesktopBackendRegistry {
           availableModels: availableModels.map((model) => model.id),
         }));
       }
-      const modelSettings = resolveModelSettingsFromOptions(params.backend, launchpadOptions, {
+      const baseSettings = resolveModelSettingsFromOptions(params.backend, launchpadOptions, {
         model: requestedModel,
         reasoningEffort: migrationApplied
           ? overlay?.reasoningEffort
           : params.reasoningEffort ?? overlay?.reasoningEffort,
         reasoningEffortsByModel: overlay?.reasoningEffortsByModel,
       });
+      const modelSettings = await this.routingTools?.service.route(params, baseSettings, this.routingProjectKey(params)) ?? baseSettings;
       const identity = { backend: params.backend, threadId: params.threadId };
       const reservationKey = buildTurnStartReservationKey(params.backend, params.threadId);
       let preparedPdfInput!: Awaited<ReturnType<typeof preparePdfTurnInput>>;
@@ -15423,6 +15440,8 @@ export class DesktopBackendRegistry {
     let startReservation: object | undefined;
     let overlay: ThreadOverlayState | undefined;
     let turnParams!: ModelSettings;
+    let preferenceSettings: ModelSettings = {};
+    let dispatchCollaborationMode = params.collaborationMode;
     let cwd: string | undefined;
     let activeTurnMode: ThreadExecutionMode | undefined;
     let codexThreadConfig: CodexThreadStartParams["config"] | undefined;
@@ -15460,7 +15479,11 @@ export class DesktopBackendRegistry {
               || !await this.isFactoryBuilderPrepared(params, this.getCachedThreadSummary(params))) {
             throw new DurableTurnRequestError("request_start_refused");
           }
-          turnParams = {};
+          const original = { model: overlay?.model, reasoningEffort: overlay?.reasoningEffort };
+          const routed = await this.turnRouting?.route({
+            ...params, routing: { callerKind: "factory", role: "builder", stepKind: "factory_dispatch" },
+          }, original, this.routingProjectKey(params));
+          turnParams = routed && routed !== original ? routed : {};
           input = params.input;
           pdfAttachments = [];
           return;
@@ -15531,7 +15554,20 @@ export class DesktopBackendRegistry {
           runtimePreparation, connectionPreparation, inputPreparation, settingsPreparation, cwdPreparation, pdfPreparation, agentToolsMcpPreparation,
         ]);
         cwd = resolvedCwd;
-        turnParams = settings;
+        preferenceSettings = settings;
+        const collaboration = params.collaborationMode?.settings;
+        const requested = collaboration ? {
+          ...settings, model: collaboration.model ?? settings.model,
+          reasoningEffort: collaboration.reasoningEffort ?? settings.reasoningEffort,
+        } : settings;
+        const routed = await this.turnRouting?.route(params, requested, this.routingProjectKey(params));
+        turnParams = routed && routed !== requested ? routed : settings;
+        if (routed && routed !== requested && params.collaborationMode) {
+          dispatchCollaborationMode = {
+            ...params.collaborationMode,
+            settings: { ...collaboration, model: routed.model, reasoningEffort: routed.reasoningEffort },
+          };
+        }
         input = preparedInput.input;
         pdfAttachments = preparedInput.pdfAttachments;
         fullRegistration = agentToolsRegistration;
@@ -15576,6 +15612,7 @@ export class DesktopBackendRegistry {
               threadId: params.threadId,
               input: params.input,
               origin: params.origin,
+              routing: params.routing,
               turnInputSource: params.turnInputSource,
               reviewFix: params.reviewFix,
               executionMode: params.executionMode,
@@ -15620,6 +15657,7 @@ export class DesktopBackendRegistry {
             activeTurnMode = "auto";
             return await client.startFactoryBuilderTurn({
               threadId: params.threadId, cwd, input, permissionProfile: OUTPOST_PERMISSION_PROFILE_IDS["workspace-write"],
+              model: turnParams.model, reasoningEffort: turnParams.reasoningEffort, serviceTier: turnParams.serviceTier,
               onBeforeStart: async () => {
                 factoryBuilder.providerMayHaveStarted = await this.matchesFactoryBuilderBounds(params, factoryBuilder.bounds);
                 return factoryBuilder.providerMayHaveStarted;
@@ -15690,7 +15728,7 @@ export class DesktopBackendRegistry {
               },
             } : {}),
             ...(cwd ? { cwd } : {}),
-            collaborationMode: params.collaborationMode,
+            collaborationMode: dispatchCollaborationMode,
             ...turnParams,
             ...(params.clientUserMessageId
               ? { clientUserMessageId: params.clientUserMessageId }
@@ -15770,7 +15808,7 @@ export class DesktopBackendRegistry {
       && this.codexRuntimeSupervisor.hasObservedCodexTurnTerminal(retryableCodexTurnStart, result.turnId));
     if (!retryTerminalObserved()) this.bindCodexTurnToolAvailability(result.threadId, result.turnId);
     return await this.threadStarts.finalizeCodex({
-      identity: params, turn: result, settings: turnParams, executionMode: factoryBuilder ? undefined : params.executionMode,
+      identity: params, turn: result, settings: preferenceSettings, executionMode: factoryBuilder ? undefined : params.executionMode,
       bindOrigin: () => this.bindStartingTurnOrigin(startingOrigin, result, retryTerminalObserved()),
       bindRetry: () => {
         if (retryableCodexTurnStart) this.codexRuntimeSupervisor.bindCodexTurnResponse(retryableCodexTurnStart, result.turnId);
@@ -15808,10 +15846,10 @@ export class DesktopBackendRegistry {
         threadId: result.threadId,
         // Access is a thread preference. Acknowledging this turn must
         // not restore a program the operator changed while it started.
-        model: turnParams.model,
-        reasoningEffort: turnParams.reasoningEffort,
-        serviceTier: turnParams.serviceTier,
-        fastMode: turnParams.fastMode,
+        model: preferenceSettings.model,
+        reasoningEffort: preferenceSettings.reasoningEffort,
+        serviceTier: preferenceSettings.serviceTier,
+        fastMode: preferenceSettings.fastMode,
       }),
       persistExecutionMode: () => this.overlayStore.setThreadExecutionMode({
         backend: params.backend,
@@ -21521,6 +21559,7 @@ export class DesktopBackendRegistry {
         threadTodoHandler: this.threadTodoHandler,
         fileOutlineTool: this.fileOutlineTool,
         terminalOutputHandler: this.terminalOutputHandler,
+        routingTools: this.routingTools,
         openAIDecisionsHandler: this.openAIDecisionsHandler,
         factoryHandler: this.factoryHandler,
         researchHandler: this.advertisedResearchHandler,
@@ -25691,6 +25730,7 @@ export class DesktopBackendRegistry {
         threadTodoHandler: this.threadTodoHandler,
         fileOutlineTool: this.fileOutlineTool,
         terminalOutputHandler: this.terminalOutputHandler,
+        routingTools: this.routingTools,
         openAIDecisionsHandler: this.openAIDecisionsHandler,
         factoryHandler: this.factoryHandler,
         researchHandler: this.advertisedResearchHandler,

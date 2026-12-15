@@ -33,6 +33,7 @@ export const API_KEY_FEATURES = [
   "decision_jev",
   "decision_local",
   "research_mathos",
+  "claude_turn",
   "research_harness_model",
   "outpost_model_proxy",
 ] as const;
@@ -208,6 +209,14 @@ export const API_KEY_FEATURE_META: Readonly<Record<ApiKeyFeatureId, ApiKeyFeatur
     defaultProvider: "mathos",
     singleton: true,
   },
+  claude_turn: {
+    id: "claude_turn",
+    label: "Claude Code turns",
+    shortLabel: "Claude turns",
+    description: "Allow profile routing rules to select this key for Claude Code turns",
+    defaultProvider: "anthropic",
+    singleton: false,
+  },
   research_harness_model: {
     id: "research_harness_model",
     label: "Research bridge model",
@@ -242,7 +251,7 @@ const PROVIDER_COMPATIBLE_FEATURES: Readonly<Record<ApiKeyProvider, readonly Api
     "outpost_model_proxy",
   ],
   openrouter: ["codex_model_provider", "research_harness_model", "outpost_model_proxy"],
-  anthropic: ["codex_model_provider", "research_harness_model", "outpost_model_proxy"],
+  anthropic: ["claude_turn", "codex_model_provider", "research_harness_model", "outpost_model_proxy"],
   xai: ["codex_model_provider", "research_harness_model", "outpost_model_proxy"],
   google: ["codex_model_provider", "research_harness_model", "outpost_model_proxy"],
   custom: [
