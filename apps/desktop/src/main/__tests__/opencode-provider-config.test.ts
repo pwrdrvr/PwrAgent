@@ -574,7 +574,7 @@ describe("opencode-provider-config", () => {
     await transport.connect();
     try {
       expect(bridgeStarted).toBe(true);
-      expect(capturedEnv?.PATH?.split(":")[0]).toBe(bundledToolsDir);
+      expect(capturedEnv?.PATH?.startsWith(`${bundledToolsDir}:`)).toBe(true);
       expect(capturedEnv?.[TOKEN_MISER_BRIDGE_DESCRIPTOR_ENV]).toBe("/tmp/pwragent-test-bridge.json");
       const configPath = capturedEnv?.OPENCODE_CONFIG;
       expect(configPath).toBeTruthy();
