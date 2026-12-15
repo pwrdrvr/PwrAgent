@@ -3,7 +3,7 @@ import { projectThreadDetailHeader } from "@pwragent/owner-core/pwf3-domain-proj
 import type { CollectionSnapshot, CollectionSources } from "@pwragent/owner-core/pwf3-collection-service";
 import { Pwf3CollectionId as Id, WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import { collectionNames, type CollectionManifest } from "@pwragent/shared/contracts/pwf3-domain";
-import { createCollectionService, projectCollection, projectWorkspaceBranches, projectWorkspaceDirs } from "../pwf3-collection-service";
+import { bindOwnerCollections, type OwnerCollections, createCollectionService, projectCollection, projectWorkspaceBranches, projectWorkspaceDirs } from "../pwf3-collection-service";
 
 function sources(snapshot: CollectionSnapshot) {
   const providers = {} as CollectionSources;
@@ -63,4 +63,39 @@ it.each(Object.values(Id))("serves all response variants and fences cursors for 
   expect(service.read("other", { ...request, known_baseline }, changed)).toMatchObject({ value: { kind: "Page" } });
   expect(service.read("peer", { ...request, cursor: first.value.next_cursor }, changed))
     .toMatchObject({ error: { code: WireErrorCode.ERR_CURSOR_EXPIRED } });
+});
+
+it("selects exactly one owner projection and rejects future resume positions", () => {
+  const service = createCollectionService();
+  const providers = {} as OwnerCollections;
+  const calls: string[] = [];
+  for (const name of Object.keys(Id) as (keyof typeof Id)[]) {
+    providers[name] = (scope) => {
+      calls.push(name);
+      return projectCollection([scope], 2n);
+    };
+  }
+  const bound = bindOwnerCollections(providers);
+  for (const collection_id of Object.values(Id)) {
+    expect(service.read("local", { collection_id, scope_params: collection_id }, bound))
+      .toMatchObject({ value: { kind: "Page", items: [collection_id] } });
+  }
+  expect(calls).toEqual(Object.keys(Id));
+  expect(service.read("local", { collection_id: Id.THREAD_LIST, scope_params: null, resume_seq: 3n }, bound))
+    .toMatchObject({ error: { code: WireErrorCode.ERR_CURSOR_EXPIRED } });
+});
+
+it("advances only past admitted rows when the byte budget binds before the count", () => {
+  const service = createCollectionService();
+  const request = { collection_id: Id.THREAD_QUEUE, scope_params: null };
+  const bound = sources(projectCollection([1, new Uint8Array(250 * 1024), new Uint8Array(4096)], 1n));
+  const first = service.read("local", request, bound);
+  if (!first.ok || first.value.kind !== "Page") throw new Error("Missing first page");
+  expect(first.value.items).toHaveLength(2);
+  const next = service.read("local", { ...request, cursor: first.value.next_cursor }, bound);
+  if (!next.ok || next.value.kind !== "Page") throw new Error("Missing continuation");
+  expect(next.value.items).toHaveLength(1);
+  expect(next.value.next_cursor).toBeUndefined();
+  expect(service.read("local", request, sources(projectCollection([new Uint8Array(253 * 1024)], 1n))))
+    .toMatchObject({ error: { code: WireErrorCode.ERR_ITEM_TOO_LARGE } });
 });

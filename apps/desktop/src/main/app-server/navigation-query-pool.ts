@@ -1,3 +1,5 @@
+import type { CollectionRead } from "@pwragent/shared/contracts/pwf3";
+import type { CollectionSources } from "@pwragent/owner-core/pwf3-collection-service";
 import { createCollectionService } from "./pwf3-collection-service";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { NavigationDiagnosticCause } from "../../shared/navigation-diagnostic-cause";
@@ -112,7 +114,7 @@ function navigationReadCancelled(): NavigationQueryError {
 
 /** Process-owned query admission and cancellation shared by native windows. */
 export class NavigationQueryPool {
-  readonly collections = createCollectionService();
+  private readonly collections = createCollectionService();
   private readonly queries = new Map<string, Query>();
   private readonly wakeups = new Set<() => void>();
   private readonly admissions = new Map<string, Set<{ key: string; controller: AbortController }>>();
@@ -130,6 +132,10 @@ export class NavigationQueryPool {
     this.slowReadThresholdMs = options.slowReadThresholdMs ?? DEFAULT_SLOW_READ_THRESHOLD_MS;
     this.onDiagnosticWarning = options.onDiagnosticWarning
       ?? ((message, fields) => navigationPoolLog.warn(message, fields));
+  }
+
+  readCollection(request: CollectionRead, sources: CollectionSources, peerId?: string) {
+    return this.collections.read(peerId === undefined ? "local" : "federation:" + peerId, request, sources);
   }
 
   async read(params: {

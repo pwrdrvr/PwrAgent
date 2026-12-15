@@ -4,8 +4,8 @@ import type { WorkspaceGitSummary } from "@pwragent/shared/contracts/pwf3-domain
 import { encodeCollectionPage } from "@pwragent/federation/pwf3/budget-encoder";
 import { encodeCbor, revision } from "@pwragent/federation/pwf3/cbor";
 import { NavigationBaselineLruCache, baselineByteLimit } from "@pwragent/owner-core/navigation-baseline-lru-cache";
-import { Pwf3CollectionService, type CollectionSnapshot } from "@pwragent/owner-core/pwf3-collection-service";
-import type { DetCbor } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3CollectionService, type CollectionSnapshot, type CollectionSources } from "@pwragent/owner-core/pwf3-collection-service";
+import { Pwf3CollectionId as Id, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 
 export function createCollectionService() {
   return new Pwf3CollectionService({ encode: encodeCbor, page: encodeCollectionPage },
@@ -43,4 +43,16 @@ export function projectWorkspaceBranches(input: Parameters<typeof projectBranche
     if (lastCommitAtMs !== undefined) fields.set(3, lastCommitAtMs);
     return fields;
   }), seq, new Map(entries.map((entry, i) => [entry.name, i])));
+}
+
+// Bind owner-authorized snapshot providers once. The selected provider alone
+// receives scope_params. Peer identity comes separately from the caller.
+export type OwnerCollections = Record<keyof typeof Id, (scope: DetCbor) => CollectionSnapshot>;
+
+export function bindOwnerCollections(owner: OwnerCollections): CollectionSources {
+  const sources = {} as CollectionSources;
+  for (const name of Object.keys(Id) as (keyof typeof Id)[]) {
+    sources[Id[name]] = (scope) => owner[name](scope);
+  }
+  return sources;
 }

@@ -42,9 +42,21 @@ export class Pwf3CollectionService {
       || (known_baseline && (known_baseline.range_rev.length !== 32 || known_baseline.baseline_token.length !== 16))) {
       return failure(WireErrorCode.ERR_INVALID_REQUEST);
     }
+    let scope: Uint8Array;
+    try {
+      scope = this.codec.encode([peer, collection_id, scope_params]);
+    } catch {
+      return failure(WireErrorCode.ERR_INVALID_REQUEST);
+    }
     const snapshot = sources[collection_id](scope_params);
+    if (snapshot.revision.length !== 32 || snapshot.seq < 0n || snapshot.seq > 0xffffffffffffffffn
+      || !Number.isSafeInteger(snapshot.length) || snapshot.length < 0 || snapshot.length > 0xffffffff) {
+      return failure(WireErrorCode.ERR_INTERNAL);
+    }
+    if (request.resume_seq !== undefined && (request.resume_seq < 0n || request.resume_seq > snapshot.seq)) {
+      return failure(WireErrorCode.ERR_CURSOR_EXPIRED);
+    }
     const common = { collection_rev: snapshot.revision, resume_seq: snapshot.seq };
-    const scope = this.codec.encode([peer, collection_id, scope_params]);
     const mintCursor = (offset: number) => {
       const position = Buffer.alloc(4);
       position.writeUInt32BE(offset);
