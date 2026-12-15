@@ -399,6 +399,59 @@ for (const example of EXAMPLES) {
   });
 }
 
+/**
+ * How much of the element a press could reach, as a fraction of its height:
+ * each pixel row of it inside the lane that hit-tests to it, not to the
+ * selected-thread dock or a stuck header drawn over it.
+ */
+async function reachable(page: Page, selector: string): Promise<number> {
+  return page.evaluate((query) => {
+    const element = document.querySelector<HTMLElement>(query);
+    const lane = element?.closest<HTMLElement>(".directory-list");
+    if (!element || !lane) return 0;
+    const box = element.getBoundingClientRect();
+    const bounds = lane.getBoundingClientRect();
+    const x = (Math.max(box.left, bounds.left) + Math.min(box.right, bounds.right)) / 2;
+    let hits = 0;
+    for (let y = box.top + 0.5; y < box.bottom; y += 1) {
+      const hit = y >= bounds.top && y < bounds.bottom ? document.elementFromPoint(x, y) : null;
+      if (hit && element.contains(hit)) hits++;
+    }
+    return hits / Math.max(1, Math.round(box.height));
+  }, selector);
+}
+
+// A Project Index jump lands the project at the top of the list. Leaving
+// the selected row above scrolls it out, and its dock arrives at the top
+// after the jump: the list lands the project again, below the dock, or the
+// stuck header slides down over the project's first rows. The list first
+// renders empty, as while the directory index loads, so the dock's
+// listeners must reach the list element that arrives later.
+test("a Project Index jump re-lands below the dock that arrives after the list first rendered empty", async ({ page }) => {
+  const spec: DisclosureModelCase = {
+    projects: [project({ unpinned: 3 }), project({ unpinned: 6 }), project({ unpinned: 8 }), project({ unpinned: 8 })],
+    selected: "p1-t1",
+    startEmpty: true,
+    projectIndex: true,
+  };
+  await openCase(page, spec, [0, 1]);
+  await page.evaluate(() => window.disclosureProbe.scrollLane(0));
+  await settle(page);
+  const selectedRow = '.directory-list .thread-row-shell[data-thread-key="codex:p1-t1"]';
+  expect(await reachable(page, selectedRow), "the selected row starts on screen").toBe(1);
+  expect(await page.evaluate(() => window.disclosureProbe.dockEdges().top), "no dock before the jump").toBeNull();
+
+  await page.getByRole("button", { name: "Jump to Project 3", exact: true }).click();
+  await expect.poll(() => page.evaluate(() => window.disclosureProbe.dockEdges().top), {
+    message: "the selected row's dock arrives at the top",
+  }).not.toBeNull();
+  await settle(page);
+
+  const projectRow = '.directory-row[data-directory-key="directory:/fixture/project-3"]';
+  expect(await reachable(page, `${projectRow} .directory-row__summary`), "Project 3's header").toBe(1);
+  expect(await reachable(page, `${projectRow} .thread-row-shell[data-thread-key="codex:p3-t1"]`), "Project 3's first row").toBe(1);
+});
+
 async function replay(page: Page, spec: DisclosureModelCase, openProjects: number[], actions: DisclosureAction[]) {
   await openCase(page, spec, openProjects);
   // The steps by name, so a failure can be committed as a named example.

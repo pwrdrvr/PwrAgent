@@ -21,6 +21,8 @@ export type DisclosureModelCase = {
   selected?: string;
   /** Render the list empty first, as while the directory index loads. */
   startEmpty?: boolean;
+  /** Show the Project Index beside the list, in a sidebar wide enough for it. */
+  projectIndex?: boolean;
 };
 
 /**

@@ -113,7 +113,10 @@ function DisclosureCase({ spec }: { spec: DisclosureModelCase }) {
     ? state.threads.find((thread) => thread.id === spec.selected)
     : undefined;
   return (
-    <div className="app-shell" style={{ "--sidebar-width": "340px", height: "100vh" } as CSSProperties}>
+    <div
+      className="app-shell"
+      style={{ "--sidebar-width": spec.projectIndex ? "480px" : "340px", height: "100vh" } as CSSProperties}
+    >
       <FixtureSidebar
         backends={[]}
         browseMode="directories"
@@ -126,6 +129,14 @@ function DisclosureCase({ spec }: { spec: DisclosureModelCase }) {
         onCreateThread={noopAsync}
         onOpenLaunchpad={noopAsync}
         onSelectThread={noop}
+        {...(spec.projectIndex
+          ? {
+              projectIndexHidden: false,
+              onProjectIndexHiddenChange: noop,
+              projectIndexWidth: null,
+              onProjectIndexWidthChange: noop,
+            }
+          : {})}
         onReorderThreadPins={noopAsync}
         onSetDirectoryThreadsCollapsed={async (directory, collapsed) =>
           answer(() => patchDirectory(directory.key, { directoryThreadsCollapsed: collapsed }))}

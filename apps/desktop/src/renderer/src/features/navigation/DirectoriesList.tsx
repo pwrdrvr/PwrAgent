@@ -811,8 +811,15 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
     jumpLandingRef.current = { key, reserve, lowered, scrollTop: list.scrollTop };
     return true;
   }, []);
+  // Attached to whichever list element is rendered: the list renders an
+  // empty-state paragraph instead while no project has loaded, so the
+  // element can arrive, or be replaced, after the first render.
+  const jumpRelandAttachedRef = useRef<{ list: HTMLElement; detach: () => void } | undefined>(undefined);
   useEffect(() => {
     const list = directoryListRef.current;
+    if (jumpRelandAttachedRef.current?.list === list) return;
+    jumpRelandAttachedRef.current?.detach();
+    jumpRelandAttachedRef.current = undefined;
     const region = list ? topDockRegionOf(list) : null;
     if (!list || !region) return;
     const release = (): void => {
@@ -832,11 +839,18 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
     const intents = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
     region.addEventListener(TOP_DOCK_RESERVE_CHANGE_EVENT, reland);
     for (const type of intents) list.addEventListener(type, release, { passive: true });
-    return () => {
-      region.removeEventListener(TOP_DOCK_RESERVE_CHANGE_EVENT, reland);
-      for (const type of intents) list.removeEventListener(type, release);
+    jumpRelandAttachedRef.current = {
+      list,
+      detach: () => {
+        region.removeEventListener(TOP_DOCK_RESERVE_CHANGE_EVENT, reland);
+        for (const type of intents) list.removeEventListener(type, release);
+      },
     };
-  }, [landJump]);
+  });
+  useEffect(() => () => {
+    jumpRelandAttachedRef.current?.detach();
+    jumpRelandAttachedRef.current = undefined;
+  }, []);
   // A selection made after the jump is the operator moving on: the dock
   // leaving for it must not scroll the list under the row just opened.
   // A layout effect, so it runs before the dock's, which announces that.
