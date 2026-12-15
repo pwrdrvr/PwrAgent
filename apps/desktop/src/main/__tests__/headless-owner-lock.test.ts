@@ -13,8 +13,8 @@ import {
 const MODULE_URL = pathToFileURL(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../headless/owner-lock.ts")).href;
 const roots: string[] = [];
 const children: ChildProcessWithoutNullStreams[] = [];
-afterEach(() => {
-  for (const child of children.splice(0)) child.kill("SIGKILL");
+afterEach(async () => {
+  await Promise.all(children.splice(0).map(kill));
   for (const root of roots.splice(0)) rmSync(root, { force: true, recursive: true });
 });
 
@@ -31,8 +31,9 @@ function holder(lockDirectory: string, instanceId: string): Promise<{ child: Chi
     const lock = acquireHeadlessOwnerLock(${JSON.stringify(lockDirectory)});
     lock.record(${JSON.stringify(instanceId)});
     const ready = JSON.stringify(lock.previousInstanceIds) + "\\n";
-    // After module evaluation, a live holder must still exclude contenders
-    // even when the native database wrapper is eligible for finalization.
+    // Retain the database through shutdown like the daemon. SIGKILL skips this hook.
+    process.once("exit", () => lock.release());
+    // Collect after module evaluation and let native finalizers run before contention.
     setImmediate(() => {
       global.gc();
       setImmediate(() => process.stdout.write(ready));
@@ -50,7 +51,11 @@ function holder(lockDirectory: string, instanceId: string): Promise<{ child: Chi
 }
 
 function kill(child: ChildProcessWithoutNullStreams): Promise<void> {
-  return new Promise((resolve) => { child.once("exit", () => resolve()); child.kill("SIGKILL"); });
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+  return new Promise((resolve) => {
+    child.once("exit", () => resolve());
+    child.kill("SIGKILL");
+  });
 }
 
 it("refuses while another process holds the lock and takes over the moment that process is killed", async () => {
