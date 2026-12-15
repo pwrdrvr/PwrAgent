@@ -62,7 +62,7 @@ it("replaces both legacy spend indexes atomically while a previous owner keeps i
 function schemaAtV80(db: StateDb): { sha256: string; objects: number; userVersion: number } {
   const rows = db.raw.prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name").all() as Array<{ name: string; tbl_name: string; sql: string | null }>;
   // Keep the extraction oracle frozen at v80, excluding only the explicitly
-  // additive owner-job, search-key, OpenAI Decisions registry, compaction
+  // additive owner-job, search-key, Decisions and script registries, compaction
   // recovery and automatic wake guards, research, request-pricing, sub-agent dismissal,
   // operator-request scope, pricing summary, gate pricing, usage completion,
   // automation turn, and PR watch indexes, plus pricing summary deltas and scheduled
@@ -95,6 +95,9 @@ function schemaAtV80(db: StateDb): { sha256: string; objects: number; userVersio
     && row.tbl_name !== "factory_work_item_dag_edges"
     && row.name !== "idx_thread_dependencies_merge_holds"
     && row.tbl_name !== "openai_decision_versions"
+    && row.tbl_name !== "script_versions"
+    && row.tbl_name !== "script_kv"
+    && row.tbl_name !== "script_runs"
     && row.tbl_name !== "thread_compaction_recovery_guards"
     && row.tbl_name !== "thread_automatic_wake_guards"
     && row.tbl_name !== "thread_automatic_wake_admissions"
@@ -256,6 +259,7 @@ it("binds desktop adapters and state compatibility exports to one portable imple
 // These are old profile shapes already supported by the versioned ladder.
 // SQLite's schema, rather than a list of expected columns, is the oracle.
 const upgrades = [
+  { version: CURRENT_STATE_DB_USER_VERSION, sql: "DROP TABLE script_versions; DROP TABLE script_kv; DROP TABLE script_runs" },
   { version: 70, sql: "ALTER TABLE thread_usage_lines DROP COLUMN account_key" },
   { version: 72, sql: "ALTER TABLE thread_todos DROP COLUMN items_json" },
   { version: 73, sql: "DROP TABLE durable_turn_requests" },

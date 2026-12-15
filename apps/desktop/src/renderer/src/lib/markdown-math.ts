@@ -157,7 +157,7 @@ function findClosingDelimiter(
   return { closingIndex: -1, unmatchedUntil: markdown.length };
 }
 
-function collectProtectedCodeRanges(markdown: string): ProtectedRange[] {
+export function collectProtectedCodeRanges(markdown: string): ProtectedRange[] {
   if (hasPotentialIndentedCode(markdown)) {
     return collectParsedCodeRanges(markdown);
   }

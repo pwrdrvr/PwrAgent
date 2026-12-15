@@ -1,0 +1,66 @@
+import { createHash } from "node:crypto";
+import type { ScriptData, ScriptPrompt } from "@pwragent/shared/scripts";
+import { scriptObject, type ScriptStorePort } from "./script-registry";
+
+export type ScriptCaller = {
+  project: string;
+  toolAllowlist?: readonly string[];
+  tool(name: string, args: ScriptData, signal: AbortSignal): Promise<unknown>;
+  decision(args: ScriptData, signal: AbortSignal): Promise<unknown>;
+  prompt(spec: ScriptPrompt, signal: AbortSignal, remainingMs: number): Promise<string>;
+};
+
+export function scriptScope(project: string, slug: string): string {
+  return JSON.stringify([project, slug]);
+}
+
+export function permitsScriptTool(name: string, tools?: string[], allowlist?: readonly string[]): boolean {
+  return Boolean(tools?.includes(name)) && (!allowlist || allowlist.includes(name));
+}
+
+export function scriptPrompt(args: ScriptData): ScriptPrompt {
+  const { prompt, backend, model, reasoningEffort, cwd, maxTokens = 1024 } = args;
+  if (typeof prompt !== "string" || !prompt.trim() || prompt.length > 16_384
+    || typeof maxTokens !== "number" || !Number.isInteger(maxTokens) || maxTokens < 1 || maxTokens > 4096
+    || [backend, model, reasoningEffort, cwd].some((s) => s !== undefined && (typeof s !== "string" || s.length > 1024))) {
+    throw new Error("Invalid bounded agent prompt");
+  }
+  return { prompt, backend, model, reasoningEffort, cwd, maxTokens } as ScriptPrompt;
+}
+
+export function decisionArgs(name: string, args: ScriptData): ScriptData {
+  const { decisionId, inputs, input, definition, version } = args;
+  if (name === "classify") {
+    // Only inline classification. In particular, no file, background or research options.
+    return { ...(definition ? { definition: scriptObject(definition) } : { decisionId, version }),
+      ...(inputs ? { inputs } : { input }) };
+  }
+  if (typeof decisionId !== "string" || !decisionId) throw new Error("Expected a decision ID");
+  if (name === "invoke" && input !== undefined) return { decisionId, input };
+  if (name === "invokeBatch" && Array.isArray(inputs) && inputs.length) return { decisionId, inputs };
+  throw new Error("Invalid decision arguments");
+}
+
+export class ScriptCursor {
+  readonly changes = new Map<string, string | null>();
+
+  constructor(private readonly scope: string, private readonly store?: Pick<ScriptStorePort, "read">) {}
+
+  call(name: string, { key, value }: ScriptData): unknown {
+    if (name === "digest" && value !== undefined) {
+      return createHash("sha256").update(JSON.stringify(value)).digest("hex");
+    }
+    if (typeof key !== "string" || !key || key.length > 128 || key.includes("\0")) throw new Error("Invalid KV key");
+    if (name === "get") {
+      const raw = this.changes.has(key) ? this.changes.get(key) : this.store?.read(this.scope, key);
+      return raw ? JSON.parse(raw) : null;
+    }
+    if (name === "delete") {
+      this.changes.set(key, null);
+      return;
+    }
+    const encoded = JSON.stringify(value);
+    if (name !== "set" || !encoded || Buffer.byteLength(encoded) > 8192) throw new Error("Invalid KV value");
+    this.changes.set(key, encoded);
+  }
+}

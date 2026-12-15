@@ -700,6 +700,27 @@ export class ThreadMcpConnections {
     };
   }
 
+  /** Resolve the caller's live identities without opening a provider session. */
+  async scriptMcpServers(request: ReadThreadMcpConnectionsRequest): Promise<AutomationMcpServer[]> {
+    const selection = await this.readThreadMcpConnections(request);
+    const service = this.host().mcpConnectionService;
+    const connections = await service?.listConnections?.({ cachedLocalStatus: true });
+    const names = new Map(connections?.map(({ id, displayName }) => [id, displayName]));
+    return selection.connectionIds.map((connectionId) => {
+      const bridge = service?.peekThreadBridge?.(connectionId, request.threadId);
+      const display = names.get(connectionId);
+      return {
+        connectionId,
+        name: this.threadMcpServerNameInAgent(connectionId, request) ?? connectionId,
+        aliases: [
+          connectionId,
+          ...(bridge ? [bridge.name, buildCodexConnectionMcpServerName(bridge)] : []),
+          ...(display ? [display, display.toLowerCase()] : []),
+        ],
+      };
+    });
+  }
+
   /**
    * What a thread's managed selection actually became inside the agent.
    *

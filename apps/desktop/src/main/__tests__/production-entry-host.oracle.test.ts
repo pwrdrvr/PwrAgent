@@ -158,6 +158,7 @@ it("covers every configured production entry, inline worker, and audio worklet",
   expect(worklets).toEqual([audioWorklet]);
   expect(nodeWorkerLaunchers.sort()).toEqual([
     path.join(desktop, "src/main/agent-tools/file-outline-tool.ts"),
+    path.join(desktop, "src/main/scripts/script-runner.ts"),
     path.join(desktop, chromiumTraceUtility),
   ].sort());
   expect(otherWorkerDeclarations).toEqual([]);

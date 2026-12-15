@@ -85,10 +85,8 @@ export class ForgeReadService {
       const repository = repositoryFromPr(pr.url);
       return repository && selected.has(repositoryKey(repository)) && (!args.url || pr.url.replace(/\/$/, "") === args.url.replace(/\/$/, "")) && (!args.branch || pr.headRefName === args.branch);
     };
-    const cached = scope.observations.filter(({ pr }) => matches(pr));
-    for (const pr of scope.attached.filter(matches)) if (!cached.some((o) => o.pr.url === pr.url)) cached.push({ pr, fetchedAt: 0 });
     const now = Date.now();
-    let observations = cached;
+    let observations: ForgeObservation[];
     let source = "cache";
     if (args.refresh) {
       const registry = getForgeHostRegistry();
@@ -100,6 +98,14 @@ export class ForgeReadService {
       signal?.throwIfAborted();
       observations = refreshed.filter(matches).map((pr) => ({ pr, fetchedAt: Date.now() }));
       source = "provider";
+    } else {
+      observations = scope.observations.filter(({ pr }) => matches(pr));
+      const urls = new Set(observations.map(({ pr }) => pr.url));
+      for (const pr of scope.attached) {
+        if (!matches(pr) || urls.has(pr.url)) continue;
+        urls.add(pr.url);
+        observations.push({ pr, fetchedAt: 0 });
+      }
     }
     return {
       repositories: repositories.map((r) => ({ ...r, enabled: this.options.enabled(r.provider) })), source, providerAvailability: args.refresh ? "queried" : "not_checked", lastRefreshError: "not_recorded_in_cache", requestedAt: now, refreshRequested: args.refresh === true,

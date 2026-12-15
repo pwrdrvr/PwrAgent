@@ -1,3 +1,4 @@
+import { scriptTools, type ScriptHandler } from "./pwragent-script-agent-tools";
 import { buildResourceCheckoutToolDefinitions, type CheckoutToolHandler, type CheckoutToolMode } from "./pwragent-resource-checkout-agent-tools";
 import type { ForgeReadHandler } from "./pwragent-forge-agent-tools";
 import { buildForgeToolDefinitions, type ForgePrToolHandler } from "./pwragent-forge-pr-agent-tools";
@@ -12,7 +13,7 @@ import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools"
 import { buildTurnRoutingTools, type RoutingTools } from "./pwragent-turn-routing-agent-tools";
 import type { DynamicToolSpec } from "@pwrdrvr/codex-app-server-protocol/v2";
 import {
-  buildAutomationInspectionToolRouter,
+  buildAutomationInspectionToolDefinitions,
   type AutomationInspectionHandler,
 } from "../automations/automation-inspection-agent-tools.js";
 import {
@@ -62,6 +63,7 @@ import {
 } from "./pwragent-factory-agent-tools.js";
 import { buildPwrAgentToolGuideDefinition } from "./pwragent-tool-guide.js";
 import { buildCurrentTurnInputSourceTool, type CurrentTurnInputSourceHandler } from "./current-turn-input-source-tool";
+import { buildPromptTemplateToolDefinitions, type PromptTemplateOwner } from "./pwragent-prompt-template-agent-tools";
 import { AgentToolRouter } from "./agent-tool-router.js";
 import { buildTokenMiserToolDefinitions } from "./token-miser-agent-tools.js";
 import type { TokenMiserStore } from "../token-miser/token-miser-store.js";
@@ -110,12 +112,14 @@ export function resolveAgentToolCatalogs(params: {
   currentTurnInputSource?: CurrentTurnInputSourceHandler;
   appManagementAllowed?: boolean;
   automationInspectionHandler?: AutomationInspectionHandler;
+  scriptHandler?: ScriptHandler;
   federationHandler?: PwrAgentFederationHandler;
   mcpConnectionHandler?: PwrAgentMcpConnectionHandler;
   mcpGatewayTools?: McpGatewayToolService;
   messagingHandler?: PwrAgentMessagingHandler;
   messagingWorkingUpdatesHandler?: MessagingWorkingUpdatesHandler;
   taskMonitorHandler?: PwrAgentTaskMonitorHandler;
+  promptTemplateOwner?: PromptTemplateOwner;
   threadInspectionHandler?: PwrAgentThreadInspectionHandler;
   forgeReadHandler?: ForgeReadHandler;
   forgePrToolHandler?: ForgePrToolHandler;
@@ -141,9 +145,10 @@ export function resolveAgentToolCatalogs(params: {
   jobMonitorCreationEnabled?: boolean;
   antigravityMcpContext?: boolean;
 }): ResolvedAgentToolCatalog[] {
-  const automationRouter = buildAutomationInspectionToolRouter(
-    params.automationInspectionHandler,
-  );
+  const automationRouter = new AgentToolRouter([
+    ...buildAutomationInspectionToolDefinitions(params.automationInspectionHandler),
+    ...scriptTools(params.scriptHandler),
+  ], { unsupportedMessage: "Unsupported PwrAgent automation tool." });
   const automationDynamicTools = automationRouter.buildDynamicToolSpecs();
   const appRouter = new AgentToolRouter([
     ...buildPwrAgentAppToolDefinitions(params.appManagementHandler, { advertise: params.appManagementAllowed === true }),
@@ -154,6 +159,7 @@ export function resolveAgentToolCatalogs(params: {
   const appDynamicTools = appRouter.buildDynamicToolSpecs();
   const threadRouter = new AgentToolRouter([
     ...buildPwrAgentThreadToolDefinitions(params.threadInspectionHandler),
+    ...(params.promptTemplateOwner ? buildPromptTemplateToolDefinitions(params.promptTemplateOwner) : []),
     ...(params.fileOutlineTool ? [params.fileOutlineTool] : []),
     ...buildTerminalOutputToolDefinitions(params.terminalOutputHandler),
   ], { unsupportedMessage: "Unsupported PwrAgent thread tool." });

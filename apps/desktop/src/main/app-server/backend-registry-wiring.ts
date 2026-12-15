@@ -1256,6 +1256,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
               appManagementHandler: ports.appManagementHandler,
               currentTurnInputSource: ports.currentTurnInputSource,
               automationInspectionHandler: ports.automationInspectionHandler,
+              scriptHandler: ports.scriptHandler,
               federationHandler: ports.federationHandler,
               mcpGatewayTools: ports.mcpGatewayTools,
               mcpConnectionHandler: async (request) =>
@@ -1264,6 +1265,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
               messagingWorkingUpdatesHandler: ports.messagingWorkingUpdatesHandler,
               taskMonitorHandler: async (request) =>
                 await ports.handleAgentTaskMonitorRequest(request),
+              promptTemplateOwner: ports.promptTemplateOwner,
               threadInspectionHandler: ports.threadInspectionHandler,
               forgeReadHandler: ports.gatedForgeReadHandler,
               forgePrToolHandler: ports.gatedForgePrToolHandler,
