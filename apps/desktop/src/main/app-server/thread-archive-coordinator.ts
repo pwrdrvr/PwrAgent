@@ -13,7 +13,7 @@ import { resolveOwnedMaintenanceCheckouts } from "./thread-owned-checkouts";
 import { mapMaintenanceAudit } from "./maintenance-audit-pool";
 import type { FleetChange } from "./archive-cleanup-fleet-index";
 import { ArchiveCleanupInventory, type ArchiveCleanupInventoryHost } from "./archive-cleanup-inventory";
-import type { HandoffSourceWorktreeAccess } from "./git-workspace-handoff-service";
+import { HandoffSourceKeptError, type HandoffSourceWorktreeAccess } from "./git-workspace-handoff-service";
 import { ArchiveRemovalNeedsFreshInventoryError, ArchiveWorkspaceAdmission, ArchiveWorkspaceOwnership, type ArchiveWorkspaceMutation, type ArchiveWorkspaceObservation } from "./archive-cleanup-workspace-scope";
 import { classifyDirectory } from "@pwragent/shared/directory-navigation";
 import { type DesktopCheckoutHibernationPolicy } from "@pwragent/shared/checkout-hibernation-policy";
@@ -2884,9 +2884,9 @@ export class ThreadArchiveCoordinator {
         : await this.cleanupInventory.findThreadForArchiveCleanup(discovery);
       const { users, external } = await this.readCanonicalArchiveOwnership(inventory, worktreePath);
       if (users.some((thread) => thread.id !== identity.threadId || thread.source !== identity.backend)) {
-        throw new Error("The worktree is still used by another active thread.");
+        throw new HandoffSourceKeptError("shared", "The worktree is still used by another active thread.");
       }
-      if (external) throw new Error("The worktree is externally managed.");
+      if (external) throw new HandoffSourceKeptError("external", "The worktree is externally managed.");
       await scope.prepare(this.archiveWorkspaceMutationsFor(scope));
       assertExclusive();
       scope.reserve(this.archiveWorkspaceMutations());
@@ -2898,7 +2898,10 @@ export class ThreadArchiveCoordinator {
       } catch (error) {
         if (this.context.lifecycle.closed) throw error;
         this.archiveWorktreeRemovalAdmissions.delete(admission);
-        return await handoff({ keepReason: error instanceof Error ? error.message : String(error) });
+        return await handoff({
+          keepReason: error instanceof Error ? error.message : String(error),
+          keepKind: error instanceof HandoffSourceKeptError ? error.kind : "unverified",
+        });
       }
       return await handoff({
         assertExclusive,

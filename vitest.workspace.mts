@@ -237,17 +237,6 @@ export default defineConfig({
       },
       {
         test: {
-          name: "federation",
-          env: SANDBOX_ENV,
-          pool: "threads",
-          globals: true,
-          testTimeout: TEST_TIMEOUT_MS,
-          environment: "node",
-          include: ["packages/federation/src/**/__tests__/**/*.test.ts"]
-        }
-      },
-      {
-        test: {
           name: "shared",
           env: SANDBOX_ENV,
           pool: "threads",
@@ -255,6 +244,19 @@ export default defineConfig({
           testTimeout: TEST_TIMEOUT_MS,
           environment: "node",
           include: ["packages/shared/src/**/__tests__/**/*.test.ts"]
+        }
+      },
+      {
+        test: {
+          name: "federation",
+          env: SANDBOX_ENV,
+          pool: "threads",
+          globals: true,
+          testTimeout: TEST_TIMEOUT_MS,
+          environment: "node",
+          // Suites sit in per-module `__tests__` folders (pwf3/, pwf3-crypto/).
+          // No other project includes packages/federation, so each runs once.
+          include: ["packages/federation/src/**/__tests__/**/*.test.ts"]
         }
       },
       {
