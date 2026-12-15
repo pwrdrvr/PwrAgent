@@ -4458,6 +4458,15 @@ export function useThreadNavigation(
 
     retainedUnreadThreadRef.current = undefined;
     setRetainedUnreadThread(undefined);
+    // The retained revision can be old. If another window, peer, or messaging
+    // surface already read the thread, the owner holds a newer watermark, and a
+    // single-thread write sets it exactly: writing ours would move it back
+    // and make the thread unread again.
+    const latestThread = loadedThreadRows(stateRef.current.rows)
+      .find((row) => threadSummaryIdentityKey(row) === retainedThreadKey);
+    if (latestThread && !latestThread.inbox.inInbox && !isThreadWoken(latestThread, Date.now())) {
+      return;
+    }
     void markThreadsSeenRef.current([retainedThread]);
   }, []);
 
@@ -7380,6 +7389,20 @@ export function useThreadNavigation(
 
       const threadKey = threadSummaryIdentityKey(thread);
       const seenUpdatedAt = Math.max(0, thread.updatedAt - 1);
+      // Stop holding the thread before the write: leaving it while this
+      // request is in flight must not send a read that lands after it.
+      manuallySelectedThreadKeysRef.current.delete(threadKey);
+      if (
+        retainedUnreadThreadRef.current
+        && threadSummaryIdentityKey(retainedUnreadThreadRef.current) === threadKey
+      ) {
+        retainedUnreadThreadRef.current = undefined;
+      }
+      setRetainedUnreadThread((current) =>
+        current && threadSummaryIdentityKey(current) === threadKey
+          ? undefined
+          : current,
+      );
       await markThreadSeen({
         backend: thread.source,
         ...(thread.federation?.ref.target
@@ -7392,14 +7415,8 @@ export function useThreadNavigation(
         return;
       }
 
-      manuallySelectedThreadKeysRef.current.delete(threadKey);
       setPendingSeenThreadKey((current) =>
         current === threadKey ? undefined : current,
-      );
-      setRetainedUnreadThread((current) =>
-        current && threadSummaryIdentityKey(current) === threadKey
-          ? undefined
-          : current,
       );
       optimisticOverlayRef.current?.recordEventPatch(
         threadKey,

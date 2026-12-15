@@ -2005,6 +2005,146 @@ describe("useThreadNavigation", () => {
     });
   });
 
+  function departureFixtureThreads(phase: "unread" | "readElsewhere") {
+    return [
+      {
+        id: "thread-a",
+        title: "Thread A",
+        titleSource: "explicit" as const,
+        summary: "Thread A summary",
+        source: "codex" as const,
+        linkedDirectories: [],
+        inbox: phase === "unread"
+          ? { inInbox: true, reason: "updated-since-seen" as const, lastSeenUpdatedAt: 900 }
+          : { inInbox: false, lastSeenUpdatedAt: 2_000 },
+        updatedAt: phase === "unread" ? 1_000 : 2_000,
+      },
+      {
+        id: "thread-b",
+        title: "Thread B",
+        titleSource: "explicit" as const,
+        summary: "Thread B summary",
+        source: "codex" as const,
+        linkedDirectories: [],
+        inbox: { inInbox: false, lastSeenUpdatedAt: 500 },
+        updatedAt: 500,
+      },
+    ];
+  }
+
+  it("does not move back a watermark another reader advanced while the thread was open", async () => {
+    let phase: "unread" | "readElsewhere" = "unread";
+    const markThreadSeen = vi.fn(
+      async (request: Parameters<NonNullable<DesktopApi["markThreadSeen"]>>[0]) => ({
+        backend: request.backend,
+        threadId: request.threadId,
+        seenAt: Date.now(),
+        seenUpdatedAt: request.seenUpdatedAt,
+      })
+    );
+    const readPopulation = vi.fn(async () => ({
+      backend: "all" as const,
+      fetchedAt: Date.now(),
+      unchanged: false,
+      inboxThreadKeys: phase === "unread" ? ["codex:thread-a"] : [],
+      threads: departureFixtureThreads(phase),
+      directories: [],
+      launchpadDefaults: { backend: "codex" as const, executionMode: "default" as const },
+    }));
+    const desktopApi: DesktopApi = {
+      readPopulation,
+      markThreadSeen,
+      onAgentEvent: () => () => undefined,
+    };
+    const { result } = renderHook(() => useThreadNavigation(desktopApi));
+    await waitFor(() => {
+      expect(result.current.threads).toHaveLength(2);
+    });
+    const byId = (id: string) => result.current.threads.find((thread) => thread.id === id)!;
+    act(() => {
+      result.current.selectThread(byId("thread-a"));
+    });
+
+    // Another window reads it at a newer revision while it stays open here.
+    phase = "readElsewhere";
+    await act(() => result.current.refresh());
+    await waitFor(() => {
+      expect(byId("thread-a").inbox.inInbox).toBe(false);
+    });
+
+    act(() => {
+      result.current.selectThread(byId("thread-b"));
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    // Writing the revision retained on open (1_000) would set the owner's
+    // watermark back below 2_000 and make the thread unread again.
+    expect(markThreadSeen).not.toHaveBeenCalled();
+  });
+
+  it("does not read a thread the operator marked unread when leaving during that write", async () => {
+    const unreadWrite = createDeferred<{
+      backend: "codex";
+      threadId: string;
+      seenAt: number;
+      seenUpdatedAt?: number;
+    }>();
+    const markThreadSeen = vi.fn(
+      (request: Parameters<NonNullable<DesktopApi["markThreadSeen"]>>[0]) =>
+        request.seenUpdatedAt === 999
+          ? unreadWrite.promise
+          : Promise.resolve({
+              backend: "codex" as const,
+              threadId: request.threadId,
+              seenAt: Date.now(),
+              seenUpdatedAt: request.seenUpdatedAt,
+            })
+    );
+    const readPopulation = vi.fn(async () => ({
+      backend: "all" as const,
+      fetchedAt: Date.now(),
+      unchanged: false,
+      inboxThreadKeys: ["codex:thread-a"],
+      threads: departureFixtureThreads("unread"),
+      directories: [],
+      launchpadDefaults: { backend: "codex" as const, executionMode: "default" as const },
+    }));
+    const desktopApi: DesktopApi = {
+      readPopulation,
+      markThreadSeen,
+      onAgentEvent: () => () => undefined,
+    };
+    const { result } = renderHook(() => useThreadNavigation(desktopApi));
+    await waitFor(() => {
+      expect(result.current.threads).toHaveLength(2);
+    });
+    const byId = (id: string) => result.current.threads.find((thread) => thread.id === id)!;
+    act(() => {
+      result.current.selectThread(byId("thread-a"));
+    });
+
+    let unreadRequest!: Promise<void>;
+    act(() => {
+      unreadRequest = result.current.markThreadUnread(byId("thread-a"));
+    });
+    // Leave while the unread write is still in flight.
+    act(() => {
+      result.current.selectThread(byId("thread-b"));
+    });
+    await act(async () => {
+      unreadWrite.resolve({ backend: "codex", threadId: "thread-a", seenAt: Date.now(), seenUpdatedAt: 999 });
+      await unreadRequest;
+    });
+
+    expect(markThreadSeen).toHaveBeenCalledTimes(1);
+    expect(markThreadSeen).toHaveBeenCalledWith({
+      backend: "codex",
+      threadId: "thread-a",
+      seenUpdatedAt: 999,
+    });
+  });
+
   it.each(["visible", "hidden"] as const)("refreshes only visible rows without marking unseen activity read while unfocused (%s)", async (visibility) => {
     const listeners = new Set<(event: AgentEvent) => void>();
     const markThreadSeen = vi.fn(
