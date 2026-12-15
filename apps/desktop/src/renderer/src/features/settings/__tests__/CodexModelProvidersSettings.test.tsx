@@ -12,6 +12,7 @@ import type {
   CodexModelProviderTestResult,
   DesktopCodexModelProvider,
 } from "@pwragent/shared/codex-model-providers";
+import { usesPortableCodexToolDiscovery } from "@pwragent/shared/codex-model-providers";
 import type { DesktopSettingsSnapshot } from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { chooseSelectOption } from "../../../test/select";
@@ -222,6 +223,48 @@ it("lets the operator verify portable discovery, save it with native support fal
   await waitFor(() => expect(onSave).toHaveBeenCalledWith([expect.objectContaining({
     toolDiscovery: "portable", modelMetadata: [{ id: "glm-5.3-abliterated", supportsSearchTool: false, supportsPortableDiscovery: true }],
   })]));
+});
+
+// The runtime defaults every non-Bonsai provider to portable discovery unless
+// native tool_search is verified for every known model, and the test then
+// runs the portable fixture, so the row label and cost disclosure follow that.
+it.each<[string, Partial<DesktopCodexModelProvider>, string, RegExp]>([
+  ["a default provider without native search", { modelMetadata: [{ id: "glm-5.3-abliterated", supportsSearchTool: false }] },
+    "Portable discovery (default, not verified)", /up to ten short \/responses requests and one \/chat\/completions request, .*When native tool discovery is unsupported, it also runs a read-only fixture through Codex/],
+  ["a default provider with untested models", {},
+    "Portable discovery (default, not verified)", /up to ten short/],
+  ["a default provider whose portable fixture passed", { modelMetadata: [{ id: "glm-5.3-abliterated", supportsSearchTool: false, supportsPortableDiscovery: true }] },
+    "Portable discovery verified (default)", /up to ten short/],
+  ["a provider with native search on every model", { modelMetadata: [{ id: "glm-5.3-abliterated", supportsSearchTool: true }] },
+    "Tool discovery enabled", /up to ten short/],
+  ["an explicit Portable provider", { toolDiscovery: "portable", modelMetadata: [{ id: "glm-5.3-abliterated", supportsPortableDiscovery: false }] },
+    "Portable discovery not verified", /up to ten short.*It also runs a read-only fixture through Codex/],
+  ["a Bonsai provider", { compatibility: "bonsai" },
+    "Tool discovery enabled", /up to five short requests/],
+])("labels tool discovery and the test cost for %s", async (_name, patch, label, disclosure) => {
+  renderSettings([{ ...refuseless, ...patch }]);
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Edit" })); });
+  expect(screen.getByText(new RegExp(`· ${label.replace(/[()]/g, "\\$&")}$`))).toBeInTheDocument();
+  expect(screen.queryByText(/Tool discovery not enabled/)).toBeNull();
+  expect(screen.getByText(/The test reads \/models/).textContent).toMatch(disclosure);
+});
+
+// The runtime decides from the saved provider alone, so a model the endpoint
+// lists without saved metadata must not flip the label away from that decision.
+it("labels discovery by the saved provider's routing, not by unsaved listed models", async () => {
+  const saved: DesktopCodexModelProvider = {
+    ...mathos,
+    modelMetadata: [{ id: "deepseek-v4.1-flash", supportsSearchTool: true }],
+  };
+  expect(usesPortableCodexToolDiscovery(saved)).toBe(false);
+  renderSettings([saved], undefined, [codexSummary([
+    mathosModel("deepseek-v4.1-flash"),
+    mathosModel("mistral-large-4-0"),
+  ])]);
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Edit" })); });
+  const table = screen.getByRole("table", { name: "Provider models" });
+  expect(within(table).getAllByText(/· Tool discovery enabled$/)).toHaveLength(2);
+  expect(within(table).queryByText(/Portable discovery/)).toBeNull();
 });
 
 /** The owner's Codex summary after it read MathOS's `GET /models`. */

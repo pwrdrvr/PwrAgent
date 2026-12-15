@@ -24037,6 +24037,12 @@ button.stack-display__thread,
   color: var(--text-muted);
 }
 
+/* The row header is a 180px nowrap cell, so the context and tool discovery
+   status wraps under the model id instead of ending in an ellipsis. */
+.codex-provider-models__name .codex-provider-models__muted {
+  white-space: normal;
+}
+
 .codex-provider-models__add {
   flex: 1 1 240px;
   max-width: 320px;

@@ -10,6 +10,7 @@ import {
   resolveModelProviderHarnesses,
   suggestCodexModelProviderId,
   suggestedHarnessesFromTestVerdict,
+  usesPortableCodexToolDiscovery,
   validateCodexBaseUrl,
   validateCodexModelProviders,
   type CodexModelProviderImportCandidate,
@@ -1044,10 +1045,14 @@ function ProviderEditor(props: {
             ) : null}
             {props.canTest ? (
               <p className="settings-field__help">
-                The test reads /models and sends up to {portableDiscoveryActive ? "six" : "five"} short requests, which the provider may bill.
-                {portableDiscoveryActive
-                  ? " It also runs a read-only fixture through Codex to check portable discovery and execution."
-                  : " It checks /responses and /chat/completions compatibility."}
+                {runsOnCodex && (draft.toolDiscovery === "portable" || draft.compatibility !== "bonsai")
+                  ? "The test reads /models and sends up to ten short /responses requests and one /chat/completions request, which the provider may bill."
+                    + " It checks /responses and /chat/completions compatibility."
+                    + (portableDiscoveryActive
+                      ? " It also runs a read-only fixture through Codex to check portable discovery and execution."
+                      : " When native tool discovery is unsupported, it also runs a read-only fixture through Codex to check portable discovery and execution.")
+                  : "The test reads /models and sends up to five short requests, which the provider may bill."
+                    + " It checks /responses and /chat/completions compatibility."}
                 {" "}Save to apply the model metadata.
                 {!portableDiscoveryActive ? " A passing check does not validate a full PwrAgent turn." : null}
               </p>
@@ -1206,6 +1211,17 @@ function ProviderModels(props: {
     [filtering, query, rows],
   );
   const shown = visible.slice(0, PROVIDER_MODEL_TABLE_ROWS);
+  // The runtime routes the whole provider through portable discovery unless
+  // every known model has verified native tool_search, so the row label
+  // follows that provider-wide decision rather than each row's own flag. It
+  // reads only what saving writes: the added models and the model metadata,
+  // never models the endpoint lists without saved metadata.
+  const portableDiscovery = useMemo(() => usesPortableCodexToolDiscovery({
+    toolDiscovery: draft.toolDiscovery,
+    compatibility: draft.compatibility,
+    models: draft.listed.map((model) => model.trim()).filter(Boolean),
+    modelMetadata: draft.modelMetadata,
+  }), [draft.toolDiscovery, draft.compatibility, draft.listed, draft.modelMetadata]);
   const addModel = (): void => {
     const model = newModel.trim();
     if (!model || draft.listed.includes(model)) {
@@ -1288,9 +1304,7 @@ function ProviderModels(props: {
                           {draft.harnesses.includes("codex") ? (
                             <>
                               {" · "}
-                              {draft.toolDiscovery === "portable"
-                                ? metadata.supportsPortableDiscovery ? "Portable discovery verified" : "Portable discovery not verified"
-                                : draft.compatibility === "bonsai" || metadata.supportsSearchTool === true ? "Tool discovery enabled" : "Tool discovery not enabled"}
+                              {providerModelDiscoveryLabel(draft, portableDiscovery, metadata.supportsPortableDiscovery)}
                             </>
                           ) : null}
                         </span>
@@ -2044,6 +2058,19 @@ export function providerModelSource(
     line: `${countModels(discovered)} from GET /models${state.truncated ? " (more not loaded)" : ""}${read}`,
     refreshable: true,
   };
+}
+
+/** One model's tool discovery status, given the provider-wide routing decision. */
+function providerModelDiscoveryLabel(
+  draft: Pick<ProviderDraft, "toolDiscovery">,
+  portable: boolean,
+  portableVerified: boolean | undefined,
+): string {
+  if (!portable) return "Tool discovery enabled";
+  if (draft.toolDiscovery === "portable") {
+    return portableVerified ? "Portable discovery verified" : "Portable discovery not verified";
+  }
+  return portableVerified ? "Portable discovery verified (default)" : "Portable discovery (default, not verified)";
 }
 
 type ProviderModelRow = CodexProviderCatalogModel & {
