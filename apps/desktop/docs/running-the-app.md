@@ -6,6 +6,10 @@ says when to read this document. Relative links were updated for this location.
 ## Running the App for Development
 
 Choose the target checkout and profile before starting or controlling an app.
+For one-off renderer checks with a custom Vite config, use the
+[renderer fixture workflow](../../../docs/development-checks.md#chromium-renderer-layout-check)
+so the server lifetime follows the verification script.
+
 For a checkout-bound `dev` profile, use the project-local
 [`pwragent-dev-profile` skill](../../../.agents/skills/pwragent-dev-profile/SKILL.md):
 
