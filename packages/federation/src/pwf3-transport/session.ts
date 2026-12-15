@@ -1,0 +1,351 @@
+import { WireErrorCode as E, wireRetryable, type DetCbor } from "@pwragent/shared/contracts/pwf3";
+import * as crypto from "../pwf3-crypto/index";
+import { decodeCbor, encodeCbor } from "../pwf3/cbor";
+import { Pwf3Codec, encodeWireError, type Pwf3Frame } from "../pwf3/codec";
+import { Credit, flow, Mux, protocol, unwrap } from "./mux";
+
+type Keys = ReturnType<ReturnType<typeof crypto.initiate>["accept"]>["session"];
+export interface Port {
+  write(bytes: Buffer, done: () => void): void;
+  pause(): void;
+  resume(): void;
+  close(code: E): void;
+}
+
+export interface Options extends crypto.Negotiation {
+  identity: crypto.Identity;
+  pins(): readonly crypto.Pin[];
+  now(): number;
+  ready?(session: Session): void;
+  handle(frame: Pwf3Frame, signal: AbortSignal, session: Session): Promise<void>;
+}
+
+export function fields(...values: DetCbor[]) {
+  return encodeCbor(new Map(values.map((value, index) => [index + 1, value])));
+}
+
+function control(frameType: number, ...values: DetCbor[]): Pwf3Frame {
+  return { lane: 1, flags: 0, streamId: 0, frameType, payload: fields(...values) };
+}
+
+function body(frame: Pwf3Frame): Map<number, DetCbor> {
+  const map = unwrap(decodeCbor(frame.payload));
+  if (!(map instanceof Map)) throw protocol;
+  return map;
+}
+
+function uint(value: DetCbor | undefined) {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 0xffffffff) throw protocol;
+  return value;
+}
+
+const methods = new Map<string, readonly [bigint, number, number]>([
+  ["collection.read", [1n, 1, 1]],
+  ["thread.interrupt", [4n, 2, 1]],
+]);
+
+function budget(frame: Pwf3Frame, elapsed: number) {
+  const map = body(frame);
+  const left = uint(map.get(2)) - Math.ceil(elapsed);
+  map.set(2, Math.max(left, 0));
+  return { left, frame: { ...frame, payload: encodeCbor(map) } };
+}
+
+export class Session {
+  private client?: ReturnType<typeof crypto.initiate>;
+  private server?: ReturnType<typeof crypto.respond>;
+  private keys?: Keys;
+  private tx?: crypto.RecordCipher;
+  private rx?: crypto.RecordCipher;
+  private txEpoch = 0;
+  private rxEpoch = 0;
+  private expected = 0n;
+  private partial = Buffer.alloc(0);
+  private mux = new Mux();
+  private inbound = new Credit();
+  private writing = false;
+  private pending = 0;
+  private paused = false;
+  private closed = false;
+  private ping?: number;
+  private running = new Map<number, AbortController>();
+  private lifetime = new AbortController();
+  private cleanup = new Map<number, () => void>();
+  private timer: ReturnType<typeof setInterval>;
+  private selected = 0n;
+
+  constructor(private readonly port: Port, private readonly options: Options, pin?: crypto.Pin) {
+    if (pin) this.client = crypto.initiate(options.identity, options, pin);
+    this.timer = setInterval(() => {
+      if (!this.keys || this.ping !== undefined) return this.close();
+      this.ping = Math.floor(options.now());
+      this.send(control(3, this.ping));
+    }, 20000);
+    if (this.client) port.write(crypto.encodeClientInit(this.client.init), () => {});
+  }
+
+  get peer() { return this.keys?.peer.id; }
+  get sessionBindingId() { return this.keys?.sessionBindingId; }
+  get features() { return this.selected; }
+  get scopes() { return this.keys?.scopes ?? 0n; }
+  get profiles() { return this.keys?.profiles; }
+
+  refresh() {
+    if (!this.keys || this.closed) return;
+    try {
+      const next = crypto.pinnedScopes(this.keys.peer, this.options.pins()) & this.scopes;
+      if (next !== this.scopes) {
+        this.narrow(next);
+        this.send(control(10, next));
+      }
+    } catch {
+      this.close(E.ERR_PEER_REVOKED);
+    }
+  }
+
+  private narrow(next: bigint) {
+    if (!this.keys || next < 0n || (next & ~this.scopes)) throw protocol;
+    if (next !== this.scopes) {
+      this.keys.scopes = next;
+      for (const task of this.running.values()) task.abort();
+      this.lifetime.abort();
+      this.lifetime = new AbortController();
+      this.mux.discardData();
+    }
+  }
+
+  close(code: E = E.ERR_PEER_DISCONNECTED) {
+    if (this.closed) return;
+    this.closed = true;
+    clearInterval(this.timer);
+    this.client?.cancel();
+    this.server?.cancel();
+    this.tx?.zeroize();
+    this.rx?.zeroize();
+    this.keys?.zeroize();
+    this.lifetime.abort();
+    for (const task of this.running.values()) task.abort();
+    for (const remove of this.cleanup.values()) remove();
+    this.port.close(code);
+  }
+
+  private handshake(bytes: Buffer) {
+    if (bytes.length > 4096) throw protocol;
+    const { identity, profiles, scopes, features } = this.options;
+    if (this.client) {
+      const reply = crypto.decodeServerAccept(bytes);
+      const { finish, session } = this.client.accept(reply);
+      this.keys = session;
+      this.selected = reply.features;
+      this.port.write(crypto.encodeClientFinish({ auth: finish }), () => {});
+    } else if (this.server) {
+      const result = this.server.complete({
+        finish: crypto.decodeClientFinish(bytes).auth, pins: this.options.pins(),
+      });
+      this.keys = result;
+      if (result.grantRenewRequired) this.mux.push(control(10, result.scopes), this.options.now());
+    } else {
+      const init = crypto.decodeClientInit(bytes);
+      const common = new Map<number, number>();
+      for (const [id, version] of init.profiles) {
+        const local = profiles.get(id);
+        if (local) common.set(id, Math.min(local, version));
+      }
+      this.selected = features & init.features;
+      this.server = crypto.respond(identity, init, {
+        profiles: common, features: this.selected, scopes: scopes & init.scopes & 8191n,
+      });
+      this.port.write(crypto.encodeServerAccept(this.server.reply), () => {});
+      return;
+    }
+    const { c2s, s2c } = this.keys;
+    this.tx = new crypto.RecordCipher(this.client ? c2s : s2c, "send", () => this.options.now());
+    this.rx = new crypto.RecordCipher(this.client ? s2c : c2s, "receive", () => this.options.now());
+    c2s.fill(0);
+    s2c.fill(0);
+    this.flush();
+    this.options.ready?.(this);
+  }
+
+  request(streamId: number, method: string, remaining: number, params: DetCbor, signal: AbortSignal) {
+    signal.throwIfAborted();
+    if (!uint(remaining) || this.cleanup.has(streamId)) throw protocol;
+    const cancel = () => {
+      this.cleanup.get(streamId)?.();
+      this.send({ lane: 2, frameType: 4, streamId, flags: 0, payload: fields(E.ERR_CANCELLED) });
+    };
+    signal.addEventListener("abort", cancel, { once: true });
+    this.cleanup.set(streamId, () => {
+      signal.removeEventListener("abort", cancel);
+      this.cleanup.delete(streamId);
+    });
+    this.send({ lane: 2, frameType: 1, streamId, flags: 0, payload: fields(method, remaining, params) });
+  }
+
+  send(frame: Pwf3Frame) {
+    if (this.closed || !this.tx) return;
+    try {
+      this.mux.push(frame, this.options.now());
+      this.flush();
+    } catch (error) {
+      this.close(error === flow ? flow : protocol);
+    }
+  }
+
+  private flush() {
+    if (this.closed || this.writing || !this.tx) return;
+    const item = this.mux.take();
+    if (!item) return;
+    const { frame } = item;
+    let bytes = item.bytes;
+    if (frame.lane === 2 && frame.frameType === 1) {
+      const updated = budget(frame, this.options.now() - item.queued);
+      if (updated.left <= 0) {
+        this.cleanup.get(frame.streamId)?.();
+        this.dispatchError(frame.streamId, E.ERR_DEADLINE_EXCEEDED);
+        queueMicrotask(() => this.flush());
+        return;
+      }
+      bytes = unwrap(Pwf3Codec.encode(updated.frame));
+    }
+    if (frame.lane !== 1) this.mux.credit.change(frame.lane, frame.streamId, bytes.length);
+    this.writing = true;
+    const records: Buffer[] = [];
+    for (let offset = 0; offset < bytes.length; offset += 65535) {
+      const next = (this.txEpoch + 1) & 255;
+      const sealed = this.tx.send(bytes.subarray(offset, offset + 65535), unwrap(Pwf3Codec.encode(control(7, next))));
+      if (sealed.length === 2) this.txEpoch = next;
+      records.push(...sealed);
+    }
+    const write = () => {
+      if (this.closed) return;
+      const record = records.shift();
+      if (record) this.port.write(record, write);
+      else {
+        this.writing = false;
+        queueMicrotask(() => this.flush());
+      }
+    };
+    write();
+  }
+
+  receive(bytes: Buffer, binary = true) {
+    if (this.closed) return;
+    try {
+      if (!binary) throw protocol;
+      if (!this.rx) return this.handshake(bytes);
+      if (bytes.readBigUInt64BE() !== this.expected) throw protocol;
+      const part = this.rx.receive(bytes);
+      this.expected++;
+      const data = this.partial.length ? Buffer.concat([this.partial, part]) : part;
+      const header = unwrap(Pwf3Codec.decodeHeader(data));
+      if (data.length < header.payloadLen + 16) {
+        if (part.length !== 65535) throw protocol;
+        this.partial = Buffer.from(data);
+        return;
+      }
+      this.partial = Buffer.alloc(0);
+      const frame = unwrap(Pwf3Codec.decode(data));
+      if (frame.lane === 1) this.onControl(frame);
+      else this.deliver(frame, data.length);
+    } catch (error) {
+      this.close(error === flow ? flow : protocol);
+    }
+  }
+
+  private onControl(frame: Pwf3Frame) {
+    const map = body(frame);
+    const first = map.get(1);
+    switch (frame.frameType) {
+      case 3:
+        if (typeof first !== "number" && typeof first !== "bigint") throw protocol;
+        this.send(control(4, first));
+        break;
+      case 4:
+        if (first !== this.ping) throw protocol;
+        this.ping = undefined;
+        break;
+      case 6:
+        this.mux.credit.change(uint(first), uint(map.get(2)), -uint(map.get(3)));
+        this.flush();
+        break;
+      case 7:
+        if (first !== ((this.rxEpoch + 1) & 255)) throw protocol;
+        this.rxEpoch = first;
+        this.expected = 0n;
+        this.rx!.acceptKeyUpdate();
+        break;
+      case 10:
+        if (typeof first !== "number" && typeof first !== "bigint") throw protocol;
+        this.narrow(BigInt(first));
+        break;
+      case 9:
+        this.close();
+        break;
+      default:
+        throw protocol;
+    }
+  }
+
+  private dispatchError(streamId: number, code: E, remote = false) {
+    const error: Pwf3Frame = { lane: 2, streamId, frameType: 3, flags: 0,
+      payload: encodeWireError({ code, retryable: wireRetryable[code] }) };
+    if (remote) this.send(error);
+    else void this.options.handle(error, this.lifetime.signal, this).catch(() => this.close());
+  }
+
+  private deliver(frame: Pwf3Frame, size: number) {
+    const { lane, streamId } = frame;
+    this.inbound.change(lane, streamId, size);
+    this.pending += size;
+    if (!this.paused && this.pending >= 2097152) {
+      this.paused = true;
+      this.port.pause();
+    }
+    void this.dispatch(frame).then(() => {
+      if (this.closed) return;
+      this.inbound.change(lane, streamId, -size);
+      this.pending -= size;
+      this.send(control(6, lane, streamId, size));
+      if (this.paused && this.pending <= 1048576) {
+        this.paused = false;
+        this.port.resume();
+      }
+    }).catch(() => this.close(protocol));
+  }
+
+  private async dispatch(frame: Pwf3Frame) {
+    const { lane, streamId, frameType } = frame;
+    if (lane !== 2) {
+      const scope = lane === 4 ? (frameType <= 2 ? 64n : 128n) : lane === 5 ? 512n : 1n;
+      if (!(this.scopes & scope)) return this.close(E.ERR_SCOPE_DENIED);
+      return this.options.handle(frame, this.lifetime.signal, this);
+    }
+    if (frameType === 4) {
+      this.running.get(streamId)?.abort();
+      return;
+    }
+    if (frameType !== 1) {
+      if (!this.cleanup.has(streamId)) return;
+      if (frameType !== 5) this.cleanup.get(streamId)?.();
+      return this.options.handle(frame, this.lifetime.signal, this);
+    }
+    const method = body(frame).get(1);
+    const rule = typeof method === "string" && methods.get(method);
+    if (!rule || !(this.scopes & rule[0]) || (this.profiles?.get(rule[1]) ?? 0) < rule[2]) {
+      return this.dispatchError(streamId, E.ERR_SCOPE_DENIED, true);
+    }
+    const { left } = budget(frame, 0);
+    if (!left) return this.dispatchError(streamId, E.ERR_DEADLINE_EXCEEDED, true);
+    if (this.running.has(streamId)) throw protocol;
+    const task = new AbortController();
+    this.running.set(streamId, task);
+    const timer = setTimeout(() => task.abort(), Math.min(left, 2147483647));
+    try {
+      await this.options.handle(frame, task.signal, this);
+    } finally {
+      clearTimeout(timer);
+      this.running.delete(streamId);
+    }
+  }
+}
