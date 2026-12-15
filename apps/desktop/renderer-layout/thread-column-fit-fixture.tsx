@@ -219,6 +219,9 @@ const columnFit = {
     for (let frame = 0; frame < 60; frame += 1) {
       writes = 0;
       await new Promise(requestAnimationFrame);
+      // Check once the frame's other rAF callbacks (a fit run registered
+      // after this one) and its resize observers have run, not from inside it.
+      await new Promise((resolve) => setTimeout(resolve, 0));
       writes += settle.takeRecords().length;
       if (writes === 0 && frame >= 3) break;
     }
