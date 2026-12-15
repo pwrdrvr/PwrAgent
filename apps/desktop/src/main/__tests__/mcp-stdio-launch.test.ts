@@ -127,6 +127,38 @@ describe("buildStdioServerEnvironment", () => {
     });
   });
 
+  it.each([
+    {
+      name: "inherits the runtime directory",
+      inherited: "/run/user/1234",
+      override: undefined,
+      expected: "/run/user/1234",
+    },
+    {
+      name: "keeps the explicit runtime directory override",
+      inherited: "/run/user/1234",
+      override: "/fixture/runtime",
+      expected: "/fixture/runtime",
+    },
+    {
+      name: "leaves an unset runtime directory unset",
+      inherited: undefined,
+      override: undefined,
+      expected: undefined,
+    },
+  ])("$name for a Linux local command", ({ inherited, override, expected }) => {
+    const env = buildStdioServerEnvironment({
+      processEnv: { XDG_RUNTIME_DIR: inherited, XDG_CONFIG_HOME: "/fixture/config" },
+      command: "/opt/fixture/bin/server",
+      variables: override === undefined ? {} : { XDG_RUNTIME_DIR: override },
+      platform: "linux",
+    });
+    expect(env).toEqual({
+      PATH: "/opt/fixture/bin",
+      ...(expected === undefined ? {} : { XDG_RUNTIME_DIR: expected }),
+    });
+  });
+
   it("replaces a Windows variable whatever its case", () => {
     const env = buildStdioServerEnvironment({
       processEnv: { Path: "C:\\Windows", SystemRoot: "C:\\Windows", TEMP: "C:\\Temp" },

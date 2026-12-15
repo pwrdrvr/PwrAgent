@@ -96,11 +96,13 @@ This is a new row shape, not a change to an existing key, so the
   escaped, the same path ACP agent launches take. Everything else starts
   directly.
 - The environment is an allowlist, not PwrAgent's own environment: `HOME`,
-  `USER`, `LOGNAME`, `SHELL`, `TERM`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TMPDIR`
-  (and the Windows equivalents), plus the login-shell `PATH` with the
-  command's own folder first, plus the connection's variables, which win.
-  Values that look like exported shell functions are dropped. Nothing from
-  Electron, PwrAgent, or the agent's environment leaks in.
+  `USER`, `LOGNAME`, `SHELL`, `TERM`, `LANG`, `LC_ALL`, `LC_CTYPE`,
+  `TMPDIR`, and `XDG_RUNTIME_DIR` on POSIX (with a separate allowlist on
+  Windows), plus the login-shell `PATH` with the command's own folder first.
+  On Linux, `XDG_RUNTIME_DIR` lets local commands find per-user sockets when
+  PwrAgent inherits it. The connection's variables take precedence.
+  Other ambient variables and inherited values that look like exported shell
+  functions are excluded.
 
 ## Session scope
 
