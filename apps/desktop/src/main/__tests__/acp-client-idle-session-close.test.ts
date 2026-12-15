@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fc from "fast-check";
+import { buildPwrAgentCapabilityOrientation } from "../agent-tools/pwragent-capability-orientation";
 import { AcpAgentClient } from "../acp/acp-client";
 import { AcpSessionStore } from "../storage/acp-session-store";
 import { FakeAcpAgentTransport } from "../acp/testing/fake-acp-agent";
@@ -173,6 +174,45 @@ it("reloads exactly when a verified session's advertised Job Monitor preference 
       await client.dispose();
     }
   }), { numRuns: 8, examples: [[[false, true, true, false]]] });
+});
+
+it("reuses conditional system guidance after idle close but delivers newly enabled outlines", async () => {
+  const tools = new Set(["handoff_task", "create_monitor_delegation", "read_tool_guide"]);
+  const transport = new GrokLikeTransport({
+    initialize: {
+      protocolVersion: 1,
+      agentCapabilities: {
+        ...GROK_INITIALIZE.agentCapabilities,
+        _meta: { antigravity: { systemPrompt: { append: true } } },
+      },
+    },
+    "session/new": { sessionId: "agy" },
+  });
+  const client = new AcpAgentClient({
+    backendId: "acp:antigravity", store, transport, now: () => clock,
+    mcpServers: () => ({
+      servers: [],
+      readCapabilityOrientation: async () => buildPwrAgentCapabilityOrientation(name => tools.has(name), "acp"),
+    }),
+  });
+  const reopen = async () => {
+    clock += IDLE_MS + 1;
+    expect(await client.closeIdleSessions({ idleMs: IDLE_MS })).toEqual(["agy"]);
+    await finishPrompt(client, "agy", "next");
+    return JSON.stringify(transport.requests.findLast(r => r.method === "session/prompt")?.params);
+  };
+  try {
+    await client.initialize();
+    await client.startSession({ cwd: "/repo", executionMode: "default" });
+    await finishPrompt(client, "agy", "first");
+    expect(JSON.stringify(transport.requests.find(r => r.method === "session/new"))).toContain("create_monitor_delegation");
+    tools.delete("create_monitor_delegation");
+    expect(await reopen()).not.toContain("PwrAgent capabilities.");
+    tools.add("file_outline");
+    expect(await reopen()).toContain("file_outline");
+  } finally {
+    await client.dispose();
+  }
 });
 
 it("keeps an Antigravity thread grant across a reload only while the session's MCP server names are unchanged", async () => {

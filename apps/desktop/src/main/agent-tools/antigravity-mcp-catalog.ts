@@ -34,6 +34,7 @@ export const ACP_GATEWAY_DIRECT_MCP_TOOLS: ReadonlySet<string> = new Set([
  */
 export const ANTIGRAVITY_HOT_DIRECT_MCP_TOOLS: ReadonlySet<string> = new Set([
   "add_todo",
+  "file_outline",
   "get_thread_status",
   "manage_thread_dependencies",
   "read_thread",

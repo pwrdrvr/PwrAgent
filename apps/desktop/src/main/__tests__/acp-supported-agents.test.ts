@@ -35,6 +35,63 @@ describe("supported ACP agents", () => {
     expect(["antigravity", ...fallbackRoutes].sort()).toEqual(strategies);
   });
 
+  it.each([
+    ["resume", false, true],
+    ["load", true, false],
+    ["load", true, true],
+  ] as const)("Antigravity %s restores orientation once (outline %s to %s)", async (method, before, after) => {
+    const db = openInMemoryStateDb();
+    const store = new AcpSessionStore(db);
+    const settlement = createAcpPromptSettlement();
+    const connect = async (outline: boolean) => {
+      const orientation = "PwrAgent capabilities. handoff_task" + (outline ? " file_outline" : "");
+      const transport = new FakeAcpAgentTransport({
+        initialize: { protocolVersion: 1, agentCapabilities: {
+          loadSession: true, sessionCapabilities: { resume: {} },
+          _meta: { antigravity: { systemPrompt: { append: true } } },
+        } },
+      });
+      const request = transport.request.bind(transport);
+      vi.spyOn(transport, "request").mockImplementation(async (name, params, timeout) => {
+        const reply = await request(name, params, timeout);
+        if (name !== "session/prompt") return reply;
+        transport.emitSessionUpdate(String(params?.sessionId), {
+          sessionUpdate: "agent_message_chunk", content: { type: "text", text: "OK" },
+        });
+        return { stopReason: "end_turn" };
+      });
+      const client = new AcpAgentClient({
+        backendId: "acp:antigravity", store, transport, ...settlement.callbacks,
+        mcpServers: () => ({ servers: [], readCapabilityOrientation: async () => orientation }),
+      });
+      await client.initialize();
+      return { client, transport, orientation };
+    };
+    let connection = await connect(before);
+    try {
+      const { sessionId } = await connection.client.startSession({ cwd: os.tmpdir(), executionMode: "default" });
+      const prompt = () => settlement.finish(connection.client, { sessionId, prompt: "OK", agentInstructions: "persona" });
+      await prompt();
+      const frames = (name: string) => connection.transport.requests.filter(r => r.method === name).map(r => JSON.stringify(r.params));
+      expect(frames("session/new")[0]).toContain(connection.orientation);
+      expect(frames("session/prompt")[0]).not.toContain(connection.orientation);
+      await connection.client.dispose();
+      connection = await connect(after);
+      await connection.client.ensureSession(store.getSession("acp:antigravity", sessionId)!, { preferResume: method === "resume", suppressTranscriptReplay: true });
+      expect(frames("session/" + method)).toHaveLength(1);
+      await prompt();
+      await prompt();
+      const [first, second] = frames("session/prompt");
+      expect(first).toContain(connection.orientation);
+      expect(first?.includes("file_outline")).toBe(after);
+      expect(first).not.toContain("persona");
+      expect(second).not.toContain(connection.orientation);
+    } finally {
+      await connection.client.dispose();
+      db.close();
+    }
+  });
+
   it.each(fallbackRoutes)("%s scopes ACP new, prompt and load to their own workspace (protocol contract)", async (route) => {
     const backendId = `acp:${route}` as const;
     const db = openInMemoryStateDb();
