@@ -1767,6 +1767,8 @@ class DesktopAppServerService {
     result: Promise<string | undefined>;
     answered: boolean;
   }>();
+  /** Serializes post-fetch check-and-attach critical sections per thread. */
+  private readonly prWatchAutoAttachLocks = new Map<string, Promise<void>>();
   private readonly prStatusTokenBuckets = new ForgeHostTokenBuckets();
   private lastPrObservationTimestamp = 0;
   private prStatusRegistryLoaded = false;
@@ -9370,6 +9372,28 @@ class DesktopAppServerService {
     });
   }
 
+  private async withThreadPrWatchAutoAttachLock<T>(
+    threadKey: string,
+    run: () => Promise<T>,
+  ): Promise<T> {
+    const previous = this.prWatchAutoAttachLocks.get(threadKey) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = previous.then(() => current);
+    this.prWatchAutoAttachLocks.set(threadKey, tail);
+    await previous;
+    try {
+      return await run();
+    } finally {
+      release();
+      if (this.prWatchAutoAttachLocks.get(threadKey) === tail) {
+        this.prWatchAutoAttachLocks.delete(threadKey);
+      }
+    }
+  }
+
   /**
    * Arms the watches `watch_thread_pull_request` and the operator's Watch CI
    * create. Both run this, so a watch means the same thing whoever asked.
@@ -9513,10 +9537,16 @@ class DesktopAppServerService {
           ?? primaryDir?.worktreePath?.trim()
           ?? primaryDir?.path.trim();
       }
+      const canonicalPrimaryKey = this.canonicalPrimaryRepoKey(primaryRepoKey) ?? primaryRepoKey;
+      const primaryRepoRef = parseRepositoryKey(canonicalPrimaryKey);
+      const canonicalHost = (provider: string) => {
+        const normalized = provider.trim().toLowerCase();
+        return normalized === "github" ? "github.com" : normalized;
+      };
       let candidateUrl = trimmedUrl;
+      let skipForgeFetch = false;
       if (!candidateUrl && requestedNumber !== undefined) {
-        const repoRef = parseRepositoryKey(this.canonicalPrimaryRepoKey(primaryRepoKey) ?? primaryRepoKey);
-        if (!repoRef) {
+        if (!primaryRepoRef) {
           return {
             ok: false,
             error: {
@@ -9525,84 +9555,116 @@ class DesktopAppServerService {
             },
           };
         }
-        candidateUrl = buildPullRequestReferenceUrl({ ...repoRef, number: requestedNumber });
+        const kind = getForgeHostRegistry().resolveHostKind(primaryRepoRef.provider);
+        candidateUrl = buildPullRequestReferenceUrl({
+          ...primaryRepoRef,
+          ...(kind ? { kind } : {}),
+          number: requestedNumber,
+        });
+      } else if (parsedUrl) {
+        // Neither a missing primary repository nor a cross-host URL can ever
+        // match `primaryRepoKey` (renames and fork PRs stay on one forge host).
+        // Skip the live forge fetch and shared polling token spend up front.
+        if (!primaryRepoRef) {
+          const prRepo = `${parsedUrl.provider}/${parsedUrl.org}/${parsedUrl.repo}`;
+          repoMismatchMessage = `PR #${parsedUrl.number} (${prRepo}) cannot be watched because this thread does not have a primary workspace repository.`;
+          skipForgeFetch = true;
+        } else if (canonicalHost(parsedUrl.provider) !== canonicalHost(primaryRepoRef.provider)) {
+          const prRepo = `${parsedUrl.provider}/${parsedUrl.org}/${parsedUrl.repo}`;
+          repoMismatchMessage = `PR #${parsedUrl.number} (${prRepo}) does not belong to this thread's primary workspace repository (${canonicalPrimaryKey}). Watch it from a thread in ${prRepo}, or attach it explicitly with attach_thread_pull_request if needed.`;
+          skipForgeFetch = true;
+        }
       }
-      const fetched = candidateUrl
+      const fetched = !skipForgeFetch && candidateUrl
         ? await this.fetchPullRequestByUrlForAttach({
             url: candidateUrl,
             ...(primaryWorkspaceCwd ? { cwd: primaryWorkspaceCwd } : {}),
           })
         : undefined;
       if (fetched) {
-        // Re-read the overlay after the forge await so an attachment that
-        // landed concurrently (e.g. another parallel watch call) is observed
-        // instead of writing a duplicate attach or falsely reporting autoAttached.
-        overlay = await this.getOverlayStore().getThreadOverlayState({
-          backend: args.backend,
-          threadId,
-        }) ?? overlay;
-        // The forge answer can teach a repository rename, which changes both
-        // the stored rows and which of them belong to the primary repository.
-        attachedPrs = (await this.canonicalizeStoredPullRequests(overlay?.prs ?? []))
-          .filter((pr) => this.matchesPrimaryRepository(pr, primaryRepoKey));
-        matches = requestedUrl
-          ? matchesUrl(fetched.url)
-          : attachedPrs.filter((pr) => pr.number === fetched.number);
-        if (matches.length === 0 && args.createdBy === "agent") {
-          const linkedDirs = Array.from(new Set([
-            ...(fetched.linkedDirectoryPaths ?? []),
-            ...(primaryWorkspaceCwd ? [primaryWorkspaceCwd] : []),
-          ].filter(Boolean)));
-          const candidatePr = this.prRepositoryAliases.canonicalize(normalizePrSummary({
-            ...fetched,
-            explicitlyAttached: true,
-            ...(linkedDirs.length > 0 ? { linkedDirectoryPaths: linkedDirs } : {}),
-          }));
-          if (!this.matchesPrimaryRepository(candidatePr, primaryRepoKey)) {
-            const prRepo = `${candidatePr.provider}/${candidatePr.org}/${candidatePr.repo}`;
-            const primaryLabel = this.canonicalPrimaryRepoKey(primaryRepoKey) ?? primaryRepoKey;
-            repoMismatchMessage = primaryLabel
-              ? `PR #${candidatePr.number} (${prRepo}) does not belong to this thread's primary workspace repository (${primaryLabel}). Watch it from a thread in ${prRepo}, or attach it explicitly with attach_thread_pull_request if needed.`
-              : `PR #${candidatePr.number} (${prRepo}) cannot be watched because this thread does not have a primary workspace repository.`;
-          } else {
-            const fetchedAt = this.nextPrObservationTimestamp();
-            const { accepted } = this.rememberPrStatuses([candidatePr], fetchedAt, "pr-watch-auto-attach");
-            void this.writePrStatusesToCache(accepted, fetchedAt).catch(() => undefined);
-            overlay = await this.getOverlayStore().addThreadPullRequestReference({
-              backend: args.backend,
-              threadId,
-              pr: candidatePr,
-            });
-            const canonicalOverlayPrs = await this.canonicalizeStoredPullRequests(overlay.prs ?? []);
-            await this.publishThreadPullRequestsUpdated({
-              backend: args.backend,
-              threadId,
-              prs: canonicalOverlayPrs,
-              detachedPrs: overlay.detachedPrs ?? [],
-              ...(primaryRepoKey ? { primaryRepoKey } : {}),
-            });
-            attachedPrs = canonicalOverlayPrs.filter((pr) => this.matchesPrimaryRepository(pr, primaryRepoKey));
-            const candidateKey = getPrStatusKey(candidatePr);
-            matches = [attachedPrs.find((pr) => getPrStatusKey(pr) === candidateKey) ?? candidatePr];
-            autoAttached = {
-              prKey: candidateKey,
-              prUrl: candidatePr.url,
-              prNumber: candidatePr.number,
-              provider: candidatePr.provider,
-              org: candidatePr.org,
-              repo: candidatePr.repo,
-            };
+        const backend = args.backend;
+        const threadKey = buildThreadIdentityKey(backend, threadId);
+        await this.withThreadPrWatchAutoAttachLock(threadKey, async () => {
+          // Re-read the overlay inside the per-thread lock so concurrent watch
+          // calls for the same unattached PR cannot both observe an empty match
+          // and double-attach or double-report `autoAttached`.
+          overlay = await this.getOverlayStore().getThreadOverlayState({
+            backend,
+            threadId,
+          }) ?? overlay;
+          // The forge answer can teach a repository rename, which changes both
+          // the stored rows and which of them belong to the primary repository.
+          attachedPrs = (await this.canonicalizeStoredPullRequests(overlay?.prs ?? []))
+            .filter((pr) => this.matchesPrimaryRepository(pr, primaryRepoKey));
+          matches = requestedUrl
+            ? matchesUrl(fetched.url)
+            : attachedPrs.filter((pr) => pr.number === fetched.number);
+          if (matches.length === 0 && args.createdBy === "agent") {
+            const linkedDirs = Array.from(new Set([
+              ...(fetched.linkedDirectoryPaths ?? []),
+              ...(primaryWorkspaceCwd ? [primaryWorkspaceCwd] : []),
+            ].filter(Boolean)));
+            const candidatePr = this.prRepositoryAliases.canonicalize(normalizePrSummary({
+              ...fetched,
+              explicitlyAttached: true,
+              ...(linkedDirs.length > 0 ? { linkedDirectoryPaths: linkedDirs } : {}),
+            }));
+            if (!this.matchesPrimaryRepository(candidatePr, primaryRepoKey)) {
+              const prRepo = `${candidatePr.provider}/${candidatePr.org}/${candidatePr.repo}`;
+              const primaryLabel = this.canonicalPrimaryRepoKey(primaryRepoKey) ?? primaryRepoKey;
+              repoMismatchMessage = primaryLabel
+                ? `PR #${candidatePr.number} (${prRepo}) does not belong to this thread's primary workspace repository (${primaryLabel}). Watch it from a thread in ${prRepo}, or attach it explicitly with attach_thread_pull_request if needed.`
+                : `PR #${candidatePr.number} (${prRepo}) cannot be watched because this thread does not have a primary workspace repository.`;
+            } else {
+              const fetchedAt = this.nextPrObservationTimestamp();
+              const { accepted } = this.rememberPrStatuses([candidatePr], fetchedAt, "pr-watch-auto-attach");
+              void this.writePrStatusesToCache(accepted, fetchedAt).catch(() => undefined);
+              overlay = await this.getOverlayStore().addThreadPullRequestReference({
+                backend,
+                threadId,
+                pr: candidatePr,
+              });
+              const canonicalOverlayPrs = await this.canonicalizeStoredPullRequests(overlay.prs ?? []);
+              await this.publishThreadPullRequestsUpdated({
+                backend,
+                threadId,
+                prs: canonicalOverlayPrs,
+                detachedPrs: overlay.detachedPrs ?? [],
+                ...(primaryRepoKey ? { primaryRepoKey } : {}),
+              });
+              attachedPrs = canonicalOverlayPrs.filter((pr) => this.matchesPrimaryRepository(pr, primaryRepoKey));
+              const candidateKey = getPrStatusKey(candidatePr);
+              matches = [attachedPrs.find((pr) => getPrStatusKey(pr) === candidateKey) ?? candidatePr];
+              autoAttached = {
+                prKey: candidateKey,
+                prUrl: candidatePr.url,
+                prNumber: candidatePr.number,
+                provider: candidatePr.provider,
+                org: candidatePr.org,
+                repo: candidatePr.repo,
+              };
+            }
           }
-        }
+        });
       }
     }
     if (matches.length !== 1) {
-      const message = repoMismatchMessage
-        ?? (requestedUrl || requestedNumber !== undefined
-          ? "The requested pull request is not attached to this thread's primary workspace and could not be verified on its forge. Check the URL or PR number, or attach it with attach_thread_pull_request first."
-          : attachedPrs.length === 0
-            ? "This thread's primary workspace does not have an attached pull request to watch. Pass url or number to watch_thread_pull_request to attach and watch a primary-repo PR, or call attach_thread_pull_request first."
-            : "url or number is required when a thread has more than one attached pull request.");
+      let message: string;
+      if (matches.length > 1) {
+        if (requestedNumber !== undefined) {
+          const labels = matches
+            .map((pr) => `${pr.provider}/${pr.org}/${pr.repo}#${pr.number}`)
+            .join(", ");
+          message = `Multiple attached pull requests match #${requestedNumber} (${labels}). Pass url to disambiguate.`;
+        } else {
+          message = "url or number is required when a thread has more than one attached pull request.";
+        }
+      } else {
+        message = repoMismatchMessage
+          ?? (requestedUrl || requestedNumber !== undefined
+            ? "The requested pull request is not attached to this thread's primary workspace and could not be verified on its forge. Check the URL or PR number, or attach it with attach_thread_pull_request first."
+            : "This thread's primary workspace does not have an attached pull request to watch. Pass url or number to watch_thread_pull_request to attach and watch a primary-repo PR, or call attach_thread_pull_request first.");
+      }
       return {
         ok: false,
         error: {

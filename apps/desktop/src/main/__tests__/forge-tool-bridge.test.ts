@@ -954,6 +954,103 @@ describe("ForgeToolBridge", () => {
       });
       expect(detach).not.toHaveBeenCalled();
       expect(resolver).not.toHaveBeenCalled();
+
+      // Disambiguating with org/repo (without provider) detaches the matching PR with zero forge calls.
+      const disambiguated = await bridge.handleDetachThreadPullRequestInspectionRequest({
+        backend: "codex",
+        threadId: "thread-1",
+        org: "fixture",
+        repo: "repo-b",
+        number: 42,
+      });
+      expect(disambiguated).toMatchObject({
+        ok: true,
+        data: { pullRequestDetach: { pr: prB } },
+      });
+      expect(detach).toHaveBeenCalledWith({
+        backend: "codex",
+        threadId: "thread-1",
+        pr: prB,
+      });
+      expect(resolver).not.toHaveBeenCalled();
+
+      // Supplying an unmatched org/repo without provider refuses rather than detaching the inferred repo.
+      detach.mockClear();
+      const unmatched = await bridge.handleDetachThreadPullRequestInspectionRequest({
+        backend: "codex",
+        threadId: "thread-1",
+        org: "fixture",
+        repo: "nonexistent",
+        number: 42,
+      });
+      expect(unmatched).toMatchObject({
+        ok: false,
+        error: { code: "invalid_arguments" },
+      });
+      expect(detach).not.toHaveBeenCalled();
+      expect(resolver).not.toHaveBeenCalled();
+    });
+
+    it("canonicalizes remaining PRs returned by detach_thread_pull_request", async () => {
+      const prA: PrSummary = {
+        provider: "github.com",
+        org: "fixture",
+        repo: "project",
+        number: 101,
+        state: "pending",
+        url: "https://github.com/fixture/project/pull/101",
+      };
+      const staleRemaining: PrSummary = {
+        provider: "github.com",
+        org: "fixture",
+        repo: "project",
+        number: 102,
+        state: "pending",
+        lifecycleState: "open",
+        url: "https://github.com/fixture/project/pull/102",
+      };
+      const canonicalRemaining: PrSummary = {
+        ...staleRemaining,
+        state: "passing",
+        lifecycleState: "merged",
+      };
+      const detach = vi.fn(async () => ({
+        backend: "codex" as const,
+        threadId: "thread-1",
+        prs: [staleRemaining],
+        detachedPrKeys: ["github.com/fixture/project#101"],
+      }));
+      const canonicalizer = vi.fn(async (prs: PrSummary[]) =>
+        prs.map((row) => row.number === 102 ? canonicalRemaining : row)
+      );
+      const { bridge } = createBridge({
+        handlers: {
+          threadPullRequestDetachHandler: detach,
+          threadPullRequestCanonicalizer: canonicalizer,
+        },
+        host: {
+          readThreadInspectionSummaryForMutation: async () => ({
+            linkedDirectories: [],
+            pullRequests: [prA, staleRemaining],
+          }) as never,
+        },
+      });
+
+      const response = await bridge.handleDetachThreadPullRequestInspectionRequest({
+        backend: "codex",
+        threadId: "thread-1",
+        number: 101,
+      });
+      expect(canonicalizer).toHaveBeenCalledWith([staleRemaining]);
+      expect(response).toMatchObject({
+        ok: true,
+        data: {
+          pullRequestDetach: {
+            pr: prA,
+            prs: [canonicalRemaining],
+          },
+        },
+      });
     });
 
     it("detaches already-attached PRs by url with zero forge reference lookups (scaling)", async () => {

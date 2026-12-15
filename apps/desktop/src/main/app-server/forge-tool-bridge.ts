@@ -39,6 +39,7 @@ import {
   isAcpBackendId,
   isAppServerBackendKind,
   normalizePullRequestProvider,
+  resolvePullRequestIdentity,
   type DetachThreadPullRequestRequest,
   type DetachThreadPullRequestResponse,
   type NavigationSnapshot,
@@ -1619,26 +1620,62 @@ export class ForgeToolBridge {
 
     const attachedPullRequests = summary.pullRequests ?? [];
     const explicitNumber = normalizePositivePullRequestNumber(args.number);
-    const hasExplicitRepo = Boolean(args.url?.trim() || args.provider?.trim() || args.org?.trim() || args.repo?.trim());
-    const attachedByNumber = !hasExplicitRepo && explicitNumber !== undefined
-      ? attachedPullRequests.filter((candidate) => candidate.number === explicitNumber)
+    const explicitProvider = args.provider?.trim()
+      ? normalizePullRequestProvider(args.provider)
+      : undefined;
+    const explicitOrg = args.org?.trim();
+    const explicitRepo = args.repo?.trim();
+    const hasUrl = Boolean(args.url?.trim());
+    const canonicalHost = (provider: string) => {
+      const normalized = normalizePullRequestProvider(provider);
+      return normalized === "github" ? "github.com" : normalized;
+    };
+    const attachedMatches = !hasUrl && explicitNumber !== undefined
+      ? attachedPullRequests.filter((candidate) => {
+          const identity = resolvePullRequestIdentity(candidate);
+          if (identity.number !== explicitNumber) return false;
+          if (explicitProvider && canonicalHost(identity.provider) !== canonicalHost(explicitProvider)) {
+            return false;
+          }
+          if (explicitOrg && identity.org.toLowerCase() !== explicitOrg.toLowerCase()) {
+            return false;
+          }
+          if (explicitRepo && identity.repo.toLowerCase() !== explicitRepo.toLowerCase()) {
+            return false;
+          }
+          return true;
+        })
       : [];
-    if (attachedByNumber.length > 1) {
-      const labels = attachedByNumber
-        .map((candidate) => `${normalizePullRequestProvider(candidate.provider)}/${candidate.org}/${candidate.repo}#${candidate.number}`)
+    if (attachedMatches.length > 1) {
+      const labels = attachedMatches
+        .map((candidate) => {
+          const identity = resolvePullRequestIdentity(candidate);
+          return `${identity.provider}/${identity.org}/${identity.repo}#${identity.number}`;
+        })
         .join(", ");
       return {
         ok: false,
         error: {
           code: "invalid_arguments",
-          message: `Multiple attached pull requests match #${explicitNumber} (${labels}). Pass url or org/repo to disambiguate.`,
+          message: `Multiple attached pull requests match #${explicitNumber} (${labels}). Pass url or provider/org/repo to disambiguate.`,
         },
       };
     }
 
     let pr: PrSummary;
-    if (attachedByNumber.length === 1) {
-      pr = attachedByNumber[0]!;
+    if (attachedMatches.length === 1) {
+      pr = attachedMatches[0]!;
+    } else if (!hasUrl && (explicitOrg || explicitRepo) && !explicitProvider) {
+      // Do not fall through to `resolvePullRequestReferenceForThread`, which
+      // ignores org/repo without provider and would silently detach an
+      // inferred repository's PR instead.
+      return {
+        ok: false,
+        error: {
+          code: "invalid_arguments",
+          message: "No attached pull request matches the supplied org/repo and number. Pass url or provider/org/repo to detach an unattached pull request.",
+        },
+      };
     } else {
       const resolved = await this.resolvePullRequestReferenceForThread(args, summary);
       if (!resolved.ok) {
@@ -1693,6 +1730,9 @@ export class ForgeToolBridge {
       threadId,
       pr,
     });
+    const prs = this.threadPullRequestCanonicalizer
+      ? await this.threadPullRequestCanonicalizer(detached.prs)
+      : detached.prs;
     return {
       ok: true,
       data: {
@@ -1700,7 +1740,7 @@ export class ForgeToolBridge {
           backend: args.backend,
           threadId,
           pr,
-          prs: detached.prs,
+          prs,
           detachedPrKeys: detached.detachedPrKeys,
         },
       },

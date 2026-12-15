@@ -6900,14 +6900,20 @@ describe("app server ipc", () => {
     resolveGitHubRepoForDirectory.mockReset().mockResolvedValue({
       host: "github.com", owner: "pwrdrvr", repo: "PwrGit",
     } as never);
-    getThreadOverlayState.mockImplementation(async () => ({
-      backend: "codex",
-      threadId: "thread-concurrent-watch",
-      executionMode: "full-access",
-      extraLinkedDirectories: [],
-      prs: [...storedOverlayPrs],
-    }));
+    getThreadOverlayState.mockImplementation(async () => {
+      // Yield asynchronously so concurrent calls truly overlap across the
+      // overlay-read -> attach critical section unless serialized by a lock.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      return {
+        backend: "codex",
+        threadId: "thread-concurrent-watch",
+        executionMode: "full-access",
+        extraLinkedDirectories: [],
+        prs: [...storedOverlayPrs],
+      };
+    });
     addThreadPullRequestReference.mockReset().mockImplementation(async ({ pr }) => {
+      await new Promise<void>((resolve) => setImmediate(resolve));
       if (!storedOverlayPrs.some((existing) => existing.number === pr.number)) {
         storedOverlayPrs.push(pr);
       }
@@ -6952,20 +6958,239 @@ describe("app server ipc", () => {
     for (let i = 0; i < 20 && fetchCount < 2; i++) {
       await new Promise<void>((resolve) => setImmediate(resolve));
     }
+    // Release both fetches simultaneously so both post-fetch critical sections
+    // truly overlap and rely on the per-thread auto-attach lock.
     releaseFirstFetch();
-    const r1 = await p1;
-    // Now release the second fetch after the first call has already attached PR #782.
     releaseSecondFetch();
-    const r2 = await p2;
+    const [r1, r2] = await Promise.all([p1, p2]);
 
-    expect(r1).toMatchObject({ ok: true, data: { pullRequestWatch: { autoAttached: { prNumber: 782 } } } });
+    const autoAttachedCount = [r1, r2].filter(
+      (res) => res?.ok && "pullRequestWatch" in res.data && Boolean(res.data.pullRequestWatch.autoAttached),
+    ).length;
+    expect(r1).toMatchObject({ ok: true });
     expect(r2).toMatchObject({ ok: true });
-    if (r2?.ok && "pullRequestWatch" in r2.data) {
-      expect(r2.data.pullRequestWatch.autoAttached).toBeUndefined();
-    }
+    expect(autoAttachedCount).toBe(1);
     expect(addThreadPullRequestReference).toHaveBeenCalledTimes(1);
     // Each unattached call checks primary repo once (2 total for 2 parallel calls, not 3+ from publishThreadPullRequestsUpdated).
     expect(resolveGitHubRepoForDirectory).toHaveBeenCalledTimes(2);
+  });
+
+  it("uses ForgeHostRegistry host kind for number-only auto-attach on custom-hostname GitLab", async () => {
+    const { getForgeHostRegistry } = await import("../pr-status/forge-host-registry");
+    const hostKindSpy = vi.spyOn(getForgeHostRegistry(), "resolveHostKind").mockImplementation(
+      (host) => host.toLowerCase() === "git.corp.example.com" ? "gitlab" : undefined,
+    );
+    const customMr: PrSummary = {
+      provider: "git.corp.example.com",
+      org: "platform",
+      repo: "api",
+      number: 55,
+      state: "pending",
+      checkState: "pending",
+      lifecycleState: "open",
+      reviewState: "ready_for_review",
+      mergeState: "unknown",
+      headRefName: "fix/custom-gitlab",
+      headSha: "4".repeat(40),
+      url: "https://git.corp.example.com/platform/api/-/merge_requests/55",
+    };
+    const storedOverlayPrs: PrSummary[] = [];
+    getCachedThreadSummary.mockImplementation(({ threadId }) => threadId === "thread-custom-gitlab"
+      ? {
+          id: "thread-custom-gitlab",
+          title: "Custom GitLab MR",
+          source: "codex",
+          gitOriginUrl: "git@git.corp.example.com:platform/api.git",
+          linkedDirectories: [{
+            id: "/repo/api",
+            kind: "worktree",
+            label: "api",
+            path: "/repo/api",
+            worktreePath: "/worktrees/api",
+          }],
+          updatedAt: 2000,
+        } as never
+      : undefined);
+    resolveGitHubRepoForDirectory.mockResolvedValue({
+      provider: "gitlab", host: "git.corp.example.com", owner: "platform", repo: "api",
+    } as never);
+    getThreadOverlayState.mockImplementation(async () => ({
+      backend: "codex",
+      threadId: "thread-custom-gitlab",
+      executionMode: "default",
+      extraLinkedDirectories: [],
+      prs: [...storedOverlayPrs],
+    }));
+    addThreadPullRequestReference.mockReset().mockImplementation(async ({ pr }) => {
+      storedOverlayPrs.push(pr);
+      return {
+        backend: "codex",
+        threadId: "thread-custom-gitlab",
+        executionMode: "default",
+        extraLinkedDirectories: [],
+        prs: [...storedOverlayPrs],
+      };
+    });
+    fetchPullRequestByUrl.mockReset().mockImplementation(async ({ url }) =>
+      url === customMr.url ? customMr : undefined
+    );
+
+    try {
+      registerAppServerIpcHandlers();
+      await refreshOwnerMetadata();
+      const watchHandler = setThreadPullRequestWatchToolHandler.mock.calls.at(-1)?.[0];
+      const response = await watchHandler?.({
+        backend: "codex",
+        threadId: "thread-custom-gitlab",
+        number: 55,
+      });
+      expect(fetchPullRequestByUrl).toHaveBeenCalledWith(expect.objectContaining({
+        url: "https://git.corp.example.com/platform/api/-/merge_requests/55",
+      }));
+      expect(response).toMatchObject({
+        ok: true,
+        data: {
+          pullRequestWatch: {
+            armed: true,
+            autoAttached: {
+              prKey: "git.corp.example.com/platform/api#55",
+              prUrl: customMr.url,
+              prNumber: 55,
+            },
+          },
+        },
+      });
+    } finally {
+      hostKindSpy.mockRestore();
+    }
+  });
+
+  it("reports ambiguous number match instead of not-attached error when multiple primary PRs share a number", async () => {
+    const forkLocalPr = githubPr({
+      number: 42, org: "contributor", repo: "PwrGit", state: "pending",
+      headSha: "1".repeat(40), explicitlyAttached: true,
+      url: "https://github.com/contributor/PwrGit/pull/42",
+    });
+    const upstreamForkPr = githubPr({
+      number: 42, org: "pwrdrvr", repo: "PwrGit", state: "pending",
+      headSha: "2".repeat(40), explicitlyAttached: true,
+      sourceRepository: { provider: "github.com", org: "contributor", repo: "PwrGit" },
+      url: "https://github.com/pwrdrvr/PwrGit/pull/42",
+    });
+    getCachedThreadSummary.mockImplementation(({ threadId }) => threadId === "thread-ambiguous-num"
+      ? {
+          id: "thread-ambiguous-num",
+          title: "Fork checkout",
+          source: "codex",
+          gitOriginUrl: "git@github.com:contributor/PwrGit.git",
+          linkedDirectories: [{
+            id: "/repo/fork",
+            kind: "worktree",
+            label: "PwrGit",
+            path: "/repo/fork",
+            worktreePath: "/worktrees/fork",
+          }],
+          updatedAt: 2000,
+        } as never
+      : undefined);
+    resolveGitHubRepoForDirectory.mockResolvedValue({
+      host: "github.com", owner: "contributor", repo: "PwrGit",
+    } as never);
+    getThreadOverlayState.mockResolvedValue({
+      backend: "codex",
+      threadId: "thread-ambiguous-num",
+      executionMode: "default",
+      extraLinkedDirectories: [],
+      prs: [forkLocalPr, upstreamForkPr],
+    });
+
+    registerAppServerIpcHandlers();
+    await refreshOwnerMetadata();
+    const watchHandler = setThreadPullRequestWatchToolHandler.mock.calls.at(-1)?.[0];
+    const response = await watchHandler?.({
+      backend: "codex",
+      threadId: "thread-ambiguous-num",
+      number: 42,
+    });
+    expect(response).toMatchObject({
+      ok: false,
+      error: {
+        code: "invalid_arguments",
+        message: expect.stringContaining("Multiple attached pull requests match #42"),
+      },
+    });
+  });
+
+  it("skips forge fetch when primary workspace is missing or on a different forge host", async () => {
+    registerAppServerIpcHandlers();
+    await refreshOwnerMetadata();
+    const watchHandler = setThreadPullRequestWatchToolHandler.mock.calls.at(-1)?.[0];
+
+    // Case 1: Thread has no primary workspace repository.
+    getCachedThreadSummary.mockReturnValue(undefined);
+    getThreadOverlayState.mockResolvedValue({
+      backend: "codex",
+      threadId: "thread-no-workspace",
+      executionMode: "default",
+      extraLinkedDirectories: [],
+      prs: [],
+    });
+    fetchPullRequestByUrl.mockReset();
+    const noWorkspace = await watchHandler?.({
+      backend: "codex",
+      threadId: "thread-no-workspace",
+      url: "https://github.com/pwrdrvr/PwrGit/pull/777",
+    });
+    expect(noWorkspace).toMatchObject({
+      ok: false,
+      error: {
+        code: "not_found",
+        message: expect.stringContaining("does not have a primary workspace repository"),
+      },
+    });
+    expect(fetchPullRequestByUrl).not.toHaveBeenCalled();
+
+    // Case 2: Thread primary workspace is on github.com, requested URL is on gitlab.com.
+    getCachedThreadSummary.mockImplementation(({ threadId }) => threadId === "thread-cross-host"
+      ? {
+          id: "thread-cross-host",
+          title: "GitHub workspace",
+          source: "codex",
+          gitOriginUrl: "git@github.com:pwrdrvr/PwrGit.git",
+          linkedDirectories: [{
+            id: "/repo/PwrGit",
+            kind: "worktree",
+            label: "PwrGit",
+            path: "/repo/PwrGit",
+            worktreePath: "/worktrees/cross-host/PwrGit",
+          }],
+          updatedAt: 2000,
+        } as never
+      : undefined);
+    resolveGitHubRepoForDirectory.mockResolvedValue({
+      host: "github.com", owner: "pwrdrvr", repo: "PwrGit",
+    } as never);
+    getThreadOverlayState.mockResolvedValue({
+      backend: "codex",
+      threadId: "thread-cross-host",
+      executionMode: "default",
+      extraLinkedDirectories: [],
+      prs: [],
+    });
+    fetchPullRequestByUrl.mockReset();
+    const crossHost = await watchHandler?.({
+      backend: "codex",
+      threadId: "thread-cross-host",
+      url: "https://gitlab.com/pwrdrvr/PwrGit/-/merge_requests/777",
+    });
+    expect(crossHost).toMatchObject({
+      ok: false,
+      error: {
+        code: "not_found",
+        message: expect.stringContaining("does not belong to this thread's primary workspace repository"),
+      },
+    });
+    expect(fetchPullRequestByUrl).not.toHaveBeenCalled();
   });
 
   it("model: PR watch auto-attach, list, cancel, and detach stay consistent with the reference model", async () => {
