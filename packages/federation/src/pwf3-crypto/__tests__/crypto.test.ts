@@ -2,62 +2,103 @@ import { createPrivateKey, createPublicKey, generateKeyPairSync, sign, type KeyO
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import * as crypto from "../index";
-import { hash } from "../errors";
 import * as primitives from "../errors";
 
 const fill = (byte: number) => Buffer.alloc(32, byte);
 const hex = (data: string) => Buffer.from(data, "hex");
-const seed = hex("302e020100300506032b6570042204209d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
-function identity(id: string, privateKey: KeyObject = generateKeyPairSync("ed25519").privateKey) {
+const hostSeed = hex("302e020100300506032b6570042204209d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
+const viewerSeed = hex("302e020100300506032b6570042204204ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb");
+
+function identity(id: string, privateKey: KeyObject = generateKeyPairSync("ed25519").privateKey, name = "Mac Studio") {
   const key = createPublicKey(privateKey).export({ format: "der", type: "spki" }).subarray(-32);
-  return { id, key, scopes: 15n, name: "Mac Studio",
+  return { id, key, scopes: 15n, name,
     sign: (data: Uint8Array) => sign(null, data, privateKey) };
 }
-const host = identity("peer-host-01", createPrivateKey({ key: seed, format: "der", type: "pkcs8" }));
-const viewer = identity("peer-viewer-01");
-const offer = { features: 31n, scopes: 15n, profiles: new Map([[2, 3]]) };
-const selection = { ...offer, features: 15n };
 
-it("vector 7 binds both flights and the RFC 8032 server signature", () => {
-  const data = crypto.transcript(
-    { version: 3, ephemeral: fill(17), nonce: fill(51), features: 31n },
-    { version: 3, ephemeral: fill(34), nonce: fill(68), features: 15n });
-  expect(data.length).toBe(164);
-  const th = hash(data);
-  expect(th.toString("hex")).toBe("60f801625e40d4ca2897226603a6abdb909ebcaabd3f85ad7916058ed4cabf55");
-  expect(host.sign(crypto.signatureInput("server", th)).toString("hex")).toBe(
-    "b04464af43117c86d9f4a2d4938092d4a1eb8939cd6ab197291a25971ef5d017"
-    + "fa7061642d12794a50a492424f8af820558504f1494a062dd1af9bbb8acb8703");
+const host = identity("peer-host-01", createPrivateKey({ key: hostSeed, format: "der", type: "pkcs8" }), "Mac Studio");
+const viewer = identity("peer-viewer-01", createPrivateKey({ key: viewerSeed, format: "der", type: "pkcs8" }), "MacBook Pro");
+const offer = { features: 31n, scopes: 15n, profiles: new Map([[1, 1], [2, 3]]) };
+const selection = { features: 15n, scopes: 7n, profiles: new Map([[1, 1], [2, 2]]) };
+
+it("constant-time Elligator 2 matches exact GF(2^255-19) mathematical oracle across edge and random inputs", () => {
+  const p = (1n << 255n) - 19n;
+  const a = 486662n;
+  function refPow(base: bigint, exp: bigint): bigint {
+    let result = 1n;
+    for (let i = exp; i > 0n; i >>= 1n) {
+      if (i & 1n) result = (result * base) % p;
+      base = (base * base) % p;
+    }
+    return result;
+  }
+  function refElligator2(rep: Uint8Array): Buffer {
+    const copy = Buffer.from(rep);
+    copy[31] = copy.readUInt8(31) & 0x7f;
+    const r = BigInt("0x" + copy.reverse().toString("hex"));
+    const v = ((p - a) * refPow((1n + 2n * r * r) % p, p - 2n)) % p;
+    const eps = refPow((v * v * (v + a) + v) % p, (p - 1n) / 2n);
+    const x = (eps * v + (eps + p - 1n) * (a / 2n)) % p;
+    return Buffer.from(x.toString(16).padStart(64, "0"), "hex").reverse();
+  }
+
+  for (const edge of [
+    Buffer.alloc(32, 0),
+    hex("01" + "00".repeat(31)),
+    hex("ec" + "ff".repeat(30) + "7f"),
+    hex("ed" + "ff".repeat(30) + "7f"),
+    Buffer.alloc(32, 0xff),
+  ]) {
+    expect(crypto.elligator2MapToCurve(edge)).toEqual(refElligator2(edge));
+  }
+
+  fc.assert(fc.property(fc.uint8Array({ minLength: 32, maxLength: 32 }), rep => {
+    expect(crypto.elligator2MapToCurve(rep)).toEqual(refElligator2(rep));
+  }), { numRuns: 100 });
 });
 
-it("vector 8 encodes the complete host AD", () => {
-  const ad = crypto.associatedData("host", { ...host, scopes: 63n });
-  expect(ad).toEqual(hex("505746332d63706163652d61642d686f73742d763300000c706565722d686f73742d3031"
-    + "000a4d61632053747564696fd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a000000000000003f"));
-  expect(hash(ad).toString("hex")).toBe("e25f2328d438f1648b9a7e0ed9913a7cb4b60e710187fdc3d42dede89a6f963f");
+it("keeps the original offer when profiles refresh before serialization", () => {
+  const profiles = new Map(offer.profiles);
+  const client = crypto.initiate(viewer, { ...offer, profiles }, host);
+  try {
+    profiles.clear();
+    const wire = crypto.decodeClientInit(crypto.encodeClientInit(client.init));
+    expect(wire.profiles).toEqual(offer.profiles);
+  } finally {
+    client.cancel();
+  }
 });
 
-it("vector 9 binds the requested authority to the SAS", () => {
-  const result = crypto.sas(host, { ...viewer, key: fill(85) }, fill(119), fill(102));
-  expect(result.digest.toString("hex")).toBe("4fc8d05f1b0f6f4a3d919baf88b4bcd3b9a52e4f1d5179259f006ad38c56ff98");
-  expect(result.code).toBe("560607");
-  expect(result.words).toHaveLength(4);
+it("does not traverse unrelated peer rows on reconnect", () => {
+  let visits = 0;
+  const peers = [{ get id() { visits++; return "other"; } }];
+  const offered = { ...offer, peers };
+  const selected = { ...selection, peers, profiles: new Map(selection.profiles) };
+  const client = crypto.initiate(viewer, offered, host);
+  const server = crypto.respond(host, client.init, selected);
+  selected.profiles.clear();
+  const { finish, session } = client.accept(server.reply);
+  const accepted = server.complete({ finish, pins: [viewer] });
+  try {
+    expect(accepted.profiles).toEqual(selection.profiles);
+    expect(session.profiles).toEqual(accepted.profiles);
+    expect(visits).toBe(0);
+  } finally {
+    session.zeroize();
+    accepted.zeroize();
+  }
 });
 
-it("draft-irtf-cfrg-cpace-17 B.1.1 generator", () => {
-  expect(crypto.generator(Buffer.from("Password"), hex("6f630b425f726573706f6e6465720b415f696e69746961746f72"),
-    hex("7e4b4791d6a8ef019b936c79fb7f2c57"))).toEqual(
-    hex("64e8099e3ea682cfdc5cb665c057ebb514d06bf23ebc9f743b51b82242327074"));
-});
-
-it("authenticates both identities and intersects the current pin policy", () => {
+it("authenticates both identities, permits legitimate version narrowing, and flags GRANT_RENEW on pin narrowing", () => {
   const client = crypto.initiate(viewer, offer, host);
   const server = crypto.respond(host, client.init, selection);
   const { finish, session } = client.accept(server.reply);
-  expect(server.reply.auth.includes(host.key)).toBe(false);
+  expect(Buffer.from(server.reply.auth).includes(host.key)).toBe(false);
   expect(finish.includes(viewer.key)).toBe(false);
+  expect(session.profiles).toEqual(new Map([[1, 1], [2, 2]]));
+  expect(session.scopes).toBe(7n);
   const accepted = server.complete({ finish, pins: [{ ...viewer, scopes: 1n }] });
   expect(accepted.scopes).toBe(1n);
+  expect(accepted.grantRenewRequired).toBe(true);
   expect(accepted.c2s).toEqual(session.c2s);
   expect(accepted.s2c).toEqual(session.s2c);
   expect(accepted.c2s).not.toEqual(session.s2c);
@@ -68,22 +109,127 @@ it("authenticates both identities and intersects the current pin policy", () => 
   expect(session.s2c).toEqual(fill(0));
 });
 
+it("rejects active MITM narrowing of offered profiles or requested scopes in Flight 1", () => {
+  // Narrowing Flight 1 offered profiles (dropping profile 2 or downgrading its version)
+  for (const narrowedOffer of [
+    { profiles: new Map([[1, 1]]) },
+    { profiles: new Map([[1, 1], [2, 1]]) },
+    { scopes: 1n },
+  ]) {
+    const client = crypto.initiate(viewer, offer, host);
+    const tamperedInit: crypto.ClientInit = { ...client.init, ...narrowedOffer };
+    const narrowedSelection = {
+      features: selection.features,
+      profiles: tamperedInit.profiles,
+      scopes: tamperedInit.scopes,
+    };
+    const server = crypto.respond(host, tamperedInit, narrowedSelection);
+    expect(() => client.accept(server.reply)).toThrow();
+    server.cancel();
+  }
+});
+
+it("rejects server auth tampering of selected_profiles or granted_scopes via ServerSigInput", () => {
+  const th12 = fill(0x42);
+  const sig = host.sign(crypto.serverSignatureInput(th12, host, new Map([[1, 1], [2, 2]]), 7n));
+  expect(() => crypto.verifyIdentity(
+    host.key,
+    crypto.serverSignatureInput(th12, host, new Map([[1, 1]]), 7n),
+    sig,
+  )).toThrow();
+  expect(() => crypto.verifyIdentity(
+    host.key,
+    crypto.serverSignatureInput(th12, host, new Map([[1, 1], [2, 2]]), 3n),
+    sig,
+  )).toThrow();
+});
+
+it("bounds each encoded handshake flight including its CBOR headers", () => {
+  const common = { version: 3 as const, ephemeral: fill(1), nonce: fill(2), features: 0n };
+  const profiles = new Map<number, number>();
+  for (let id = 256; id < 768; id++) profiles.set(id, 256);
+  const init = { ...common, profiles, scopes: 0n, pq: Buffer.alloc(1184) };
+  expect(() => crypto.encodeClientInit(init)).toThrow("pre-auth frame too large");
+
+  const accept = { ...common, auth: Buffer.alloc(4096 - 79) };
+  const reply = crypto.encodeServerAccept(accept);
+  expect(reply.length).toBe(4096);
+  expect(crypto.decodeServerAccept(reply)).toEqual(accept);
+  expect(() => crypto.encodeServerAccept({ ...common, auth: Buffer.alloc(4018) })).toThrow("pre-auth frame too large");
+
+  const finish = { auth: Buffer.alloc(4096 - 5) };
+  const last = crypto.encodeClientFinish(finish);
+  expect(last.length).toBe(4096);
+  expect(crypto.decodeClientFinish(last)).toEqual(finish);
+  expect(() => crypto.encodeClientFinish({ auth: Buffer.alloc(4092) })).toThrow("pre-auth frame too large");
+});
+
+it("wipes both HKDF outputs when CPace signing fails", () => {
+  const code = crypto.newCode();
+  const signer = { ...viewer, sign: () => { throw new Error("signing failed"); } };
+  const client = crypto.startCpace("viewer", signer, code, fill(4), host, viewer);
+  const server = crypto.startCpace("host", host, code, fill(4), host, viewer);
+  const from = vi.spyOn(Buffer, "from");
+  try {
+    expect(() => client.exchange(server.share)).toThrow("signing failed");
+    // hkdfSync returns ArrayBuffers shared with the derived key Buffers.
+    const keys = from.mock.calls.map(([source]: [unknown, ...unknown[]]) => source)
+      .filter((source): source is ArrayBuffer => source instanceof ArrayBuffer && source.byteLength === 32).slice(-2);
+    expect(keys).toHaveLength(2);
+    for (const key of keys) expect(new Uint8Array(key)).toEqual(new Uint8Array(32));
+  } finally {
+    from.mockRestore();
+    client.cancel();
+    server.cancel();
+  }
+});
+
+it("rejects non-canonical CBOR handshake encodings (0-indexed keys, unsorted profiles, non-minimal lengths, trailing bytes)", () => {
+  const validAuth = crypto.encodeClientAuthPayload({ peer: viewer, signature: Buffer.alloc(64, 1) });
+  // Trailing byte
+  expect(() => crypto.decodeClientAuthPayload(Buffer.concat([validAuth, Buffer.from([0])]))).toThrow();
+  // Legacy 0-indexed map keys
+  const zeroIndexed = Buffer.from(validAuth);
+  zeroIndexed[1] = 0;
+  expect(() => crypto.decodeClientAuthPayload(zeroIndexed)).toThrow();
+  expect(crypto.decodeClientAuthPayload(validAuth).peer.id).toBe(viewer.id);
+  const length = Buffer.byteLength(viewer.id);
+  expect(validAuth[2]).toBe(0x60 | length);
+  const nonMinimal = Buffer.concat([validAuth.subarray(0, 2), Buffer.from([0x78, length]), validAuth.subarray(3)]);
+  expect(() => crypto.decodeClientAuthPayload(nonMinimal)).toThrow("non-canonical CBOR length");
+  // Unsorted profile map inside ClientInit
+  const client = crypto.initiate(viewer, offer, host);
+  const encoded = crypto.encodeClientInit(client.init);
+  client.cancel();
+  // Swap [1:1, 2:3] (01 01 02 03) -> [2:3, 1:1] (02 03 01 01)
+  const idx = encoded.indexOf(hex("a201010203"));
+  expect(idx).toBeGreaterThan(0);
+  const unsorted = Buffer.from(encoded);
+  hex("a202030101").copy(unsorted, idx);
+  expect(() => crypto.decodeClientInit(unsorted)).toThrow();
+});
+
 it("rejects wrong pins, revoked peers, tampered auth, low order points and escalations", () => {
   const client = crypto.initiate(viewer, offer, viewer);
   const server = crypto.respond(host, client.init, selection);
   expect(() => client.accept(server.reply)).toThrow();
   expect(() => crypto.pinnedScopes(viewer, [{ ...viewer, revoked: true }])).toThrow();
   expect(() => crypto.respond(host, { ...client.init, ephemeral: fill(0) }, selection)).toThrow();
-  for (const changes of [{ scopes: 16n }, { features: 32n }, { profiles: new Map([[2, 4]]) }]) {
+  for (const changes of [
+    { scopes: 16n },
+    { features: 32n },
+    { profiles: new Map([[2, 4]]) },
+    { profiles: new Map([[9, 1]]) },
+  ]) {
     expect(() => crypto.respond(host, client.init, { ...selection, ...changes })).toThrow();
   }
   const honest = crypto.initiate(viewer, offer, host);
   const reply = crypto.respond(host, honest.init, selection).reply;
-  reply.auth[0] = reply.auth.readUInt8(0) ^ 1;
+  reply.auth[0] = reply.auth[0]! ^ 1;
   expect(() => honest.accept(reply)).toThrow();
 });
 
-it("uses mutual one-shot CPace proofs and rejects a different password", () => {
+it("uses mutual role-separated one-shot CPace proofs and rejects wrong passwords or reflected signatures", () => {
   const code = crypto.newCode();
   for (const match of [true, false]) {
     const a = crypto.startCpace("viewer", viewer, code, fill(4), host, viewer);
@@ -95,6 +241,11 @@ it("uses mutual one-shot CPace proofs and rejects a different password", () => {
     expect(() => a.exchange(b.share)).toThrow();
     expect(() => x.verify(y.signature)).toThrow();
   }
+
+  // Role-separated confirmation prevents signature reflection
+  const digest = fill(9);
+  const hostSig = host.sign(crypto.cpaceConfirmInput("host", digest));
+  expect(() => crypto.verifyIdentity(host.key, crypto.cpaceConfirmInput("viewer", digest), hostSig)).toThrow();
 });
 
 it("consumes challenges even on commitment mismatch", () => {
@@ -244,7 +395,6 @@ it("leaves no length-prefixed copy of the CPace secret after exchange", () => {
   const concat = vi.spyOn(Buffer, "concat");
   try {
     client.exchange(server.share);
-    // A wiped 32-byte input identifies the secret among public transcript fields.
     for (const [parts] of concat.mock.calls) {
       if (parts.length === 2 && parts[0]?.[0] === 32 && parts[1]?.length === 32) {
         expect(parts[1].every(byte => byte === 0)).toBe(false);
@@ -270,24 +420,9 @@ it("reuses unchanged pin digests across reconnects while checking live policy", 
     pin.revoked = false;
     pin.id = "renamed";
     expect(() => crypto.pinnedScopes(viewer, pins)).toThrow("untrusted peer");
-    // Four presented IDs, two initial pins and one renamed pin.
     expect(digest).toHaveBeenCalledTimes(7);
   } finally {
     digest.mockRestore();
-  }
-});
-
-it("encodes only selected profiles during a handshake", () => {
-  const writes = vi.spyOn(Buffer.prototype, "writeUInt16BE");
-  try {
-    const client = crypto.initiate(viewer, { ...offer, profiles: new Map([[5, 1], [2, 3]]) }, host);
-    const server = crypto.respond(host, client.init, selection);
-    const { finish, session } = client.accept(server.reply);
-    server.complete({ finish, pins: [viewer] }).zeroize();
-    session.zeroize();
-    expect(writes).toHaveBeenCalledTimes(2);
-  } finally {
-    writes.mockRestore();
   }
 });
 

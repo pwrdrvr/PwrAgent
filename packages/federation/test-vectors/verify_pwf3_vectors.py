@@ -15,11 +15,11 @@ def u64(n):
 def expected():
     rev = sha256(b"pwf3-page-0").digest()
     yield "1", frame(1, 3, 0, b"\xa1\x01\x1b" + u64(1700000000000))
-    yield "2", frame(1, 5, 0, b"\xa2\x01\x19\x04\x02\x02\x66budget")
+    yield "2", frame(1, 5, 0, b"\xa3\x01\x19\x04\x02\x02\xf4\x05\x66budget")
     yield "3", frame(2, 4, 7, b"\xa1\x01\x19\x01\x05")
     yield "4", frame(4, 1, 42, b"ls -la\n")
     yield "5", frame(5, 2, 99, u64(0) + bytes.fromhex("deadbeef"), 1)
-    yield "6", frame(2, 2, 12, b"\xa2\x01\x01\x02\x58\x20" + rev, 1)
+    yield "6", frame(2, 2, 12, b"\xa1\x01\xa3\x01\x01\x02\x58\x20" + rev + b"\x03\x00", 1)
     for lane in range(1, 6):
         for kind in range(1, 11 if lane == 1 else 6):
             yield f"frame.{lane}.{kind}", frame(lane, kind, 0 if lane in (1, 3) else 1,

@@ -49,8 +49,9 @@ it("round trips each lane and type and every RFC frame", () => {
     }
     for (let n = 0; n < bytes.length; n++) expect(Pwf3Codec.decode(bytes.subarray(0, n)).ok).toBe(false);
   }
-  expect(decodeWireError(fixture("2").subarray(16)).ok).toBe(false);
-  expect(decodeCollectionResponse(fixture("6").subarray(16)).ok).toBe(false);
+  expect(decodeWireError(fixture("2").subarray(16))).toEqual({
+    ok: true, value: { code: WireErrorCode.ERR_ITEM_TOO_LARGE, retryable: false, message: "budget" },
+  });
 });
 
 it("covers the complete typed registries", () => {
@@ -68,8 +69,10 @@ it("covers the complete typed registries", () => {
 
 it("matches the collection revision in RFC frame 6", () => {
   const payload = decodeCbor(fixture("6").subarray(16));
-  expect(payload).toEqual({
+  if (!payload.ok || !(payload.value instanceof Map)) throw new Error("missing RPC_OK envelope");
+  expect([...payload.value.keys()]).toEqual([1]);
+  expect(decodeCollectionResponse(encodeCbor(payload.value.get(1)))).toEqual({
     ok: true,
-    value: new Map<number, number | Buffer>([[1, 1], [2, revision(Buffer.from("pwf3-page-0"))]]),
+    value: { kind: "Unchanged", collection_rev: revision(Buffer.from("pwf3-page-0")), resume_seq: 0n },
   });
 });
