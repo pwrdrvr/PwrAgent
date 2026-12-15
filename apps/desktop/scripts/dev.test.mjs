@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -52,6 +53,10 @@ function createFakeChild(pid = 12345) {
     return true;
   };
   return child;
+}
+
+function groupGone() {
+  throw Object.assign(new Error("process group has exited"), { code: "ESRCH" });
 }
 
 describe("dev launch wrapper", () => {
@@ -166,6 +171,7 @@ describe("dev launch wrapper", () => {
     let spawnOptions;
     const promise = runLongLived("node", ["electron-vite", "dev"], { PATH: "/usr/bin" }, {
       killProcess: (pid, signal) => {
+        if (signal === 0) groupGone();
         killCalls.push([pid, signal]);
         return true;
       },
@@ -199,6 +205,7 @@ describe("dev launch wrapper", () => {
     const killCalls = [];
     const promise = runLongLived("node", ["electron-vite", "dev"], {}, {
       killProcess: (pid, signal) => {
+        if (signal === 0) groupGone();
         killCalls.push([pid, signal]);
         return true;
       },
@@ -246,6 +253,7 @@ describe("dev launch wrapper", () => {
     const fakeProcess = createFakeProcess();
     const child = createFakeChild(pid);
     const promise = runLongLived("node", ["electron-vite", "dev"], {}, {
+      killProcess: groupGone,
       platform: "darwin",
       process: fakeProcess,
       spawn: () => child
@@ -279,5 +287,37 @@ describe("dev launch wrapper", () => {
       [-6262, "SIGINT"],
       [-6262, "SIGKILL"]
     ]);
+  });
+
+  it.skipIf(process.platform === "win32")("retires the dev group after its leader exits", async () => {
+    // Only a running descendant can instruct the leader to exit with 23.
+    const descendant = 'setInterval(() => {}, 1000); process.send("ready");';
+    const leader = `
+      const { spawn } = require("node:child_process");
+      const child = spawn(process.execPath, ["-e", ${JSON.stringify(descendant)}], {
+        stdio: ["ignore", "ignore", "ignore", "ipc"],
+      });
+      child.once("message", () => process.exit(23));
+    `;
+    let group;
+    try {
+      const status = await runLongLived(process.execPath, ["-e", leader], process.env, {
+        spawn(command, args, options) {
+          const child = spawn(command, args, options);
+          group = child.pid;
+          return child;
+        },
+      });
+      expect(status).toBe(23);
+      expect(() => process.kill(-group, 0)).toThrow();
+    } finally {
+      if (group !== undefined) {
+        try {
+          process.kill(-group, "SIGKILL");
+        } catch (error) {
+          if (error?.code !== "ESRCH" && error?.code !== "EPERM") throw error;
+        }
+      }
+    }
   });
 });
