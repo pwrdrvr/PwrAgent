@@ -15,6 +15,7 @@ async function checkHandoffRemoval(
   otherWorkspaces: OtherThreadWorkspace[],
   {
     direction = "worktree-to-worktree", lateWorkspace, strategy, inventory = "paged", clean = false, refuseDetachment = false,
+    leaveSourceBranch, inventoryFails = false,
   }: {
     direction?: "worktree-to-worktree" | "worktree-to-local";
     lateWorkspace?: OtherThreadWorkspace;
@@ -22,6 +23,10 @@ async function checkHandoffRemoval(
     inventory?: "paged" | "aggregate";
     clean?: boolean;
     refuseDetachment?: boolean;
+    /** Leave a shared source on this branch, which it had checked out before ("HEAD" = detached). */
+    leaveSourceBranch?: string;
+    /** The ownership inventory read fails, so nobody is known to keep the worktree. */
+    inventoryFails?: boolean;
   } = {},
 ) {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "pwragent-shared-handoff-")));
@@ -39,7 +44,12 @@ async function checkHandoffRemoval(
       backend: "codex", threadId: "moving", direction: "to-project", targetPath: repositoryPath, sourceWorkMode: "worktree",
     });
     const sourcePath = created.targetPath;
+    if (leaveSourceBranch && leaveSourceBranch !== "HEAD") await git(sourcePath, ["switch", "-c", leaveSourceBranch]);
     if (strategy) await git(sourcePath, ["switch", "-c", "source-branch"]);
+    if (leaveSourceBranch && leaveSourceBranch !== "HEAD") {
+      // The branch it was on before is offered first; the one it holds is not.
+      expect(await handoffService.readWorktreeRecentBranches(sourcePath)).toEqual([leaveSourceBranch]);
+    }
     if (!clean) {
       await writeFile(path.join(sourcePath, "tracked.txt"), "staged\n");
       await git(sourcePath, ["add", "tracked.txt"]);
@@ -80,7 +90,10 @@ async function checkHandoffRemoval(
       archivedThreads: [],
     });
     if (inventory === "paged") Object.assign(codexClient, {
-      listArchiveCleanupThreadsPage: async ({ archived }: { archived: boolean }) => ({ threads: archived ? [] : active }),
+      listArchiveCleanupThreadsPage: async ({ archived }: { archived: boolean }) => {
+        if (inventoryFails) throw new Error("Thread inventory is unavailable.");
+        return { threads: archived ? [] : active };
+      },
     });
     const overlayStore = createOverlayStoreMock();
     await overlayStore.replaceWorkspaceLinkedDirectory({
@@ -127,7 +140,16 @@ async function checkHandoffRemoval(
         backend: "codex", threadId: moving.id, direction, repositoryPath, sourcePath,
         ...(strategy ? { strategy } : {}),
         ...(strategy === "new-branch" ? { newBranchName: "destination-branch" } : {}),
+        ...(leaveSourceBranch ? { leaveSourceBranch } : {}),
       });
+      if (inventoryFails) {
+        // An unproven owner is not a license to switch its checkout.
+        await expect(handoff).rejects.toThrow("Could not confirm who still uses this worktree");
+        expect(await git(sourcePath, ["branch", "--show-current"])).toBe("source-branch");
+        // No new worktree was added: only the main checkout and the source remain.
+        expect((await git(repositoryPath, ["worktree", "list", "--porcelain"])).match(/^worktree /gm)).toHaveLength(2);
+        return;
+      }
       const sharedAtStart = otherWorkspaces.some((workspace) => workspace !== "unrelated");
       if (sharedAtStart && !clean) {
         await expect(handoff).rejects.toThrow(strategy === "move-branch" ? "still used by another active thread" : "The handoff could not transfer uncommitted changes.");
@@ -147,6 +169,14 @@ async function checkHandoffRemoval(
         if (strategy === "new-branch") {
           expect(await git(sourcePath, ["branch", "--show-current"])).toBe("source-branch");
           expect(await git(result.targetPath, ["branch", "--show-current"])).toBe("destination-branch");
+        }
+        if (strategy === "move-branch") {
+          expect(await git(result.targetPath, ["branch", "--show-current"])).toBe("source-branch");
+          if (shared) {
+            // The other thread keeps its checkout, on the branch the operator chose.
+            expect(await git(sourcePath, ["branch", "--show-current"]))
+              .toBe(leaveSourceBranch && leaveSourceBranch !== "HEAD" ? leaveSourceBranch : "");
+          }
         }
       } else {
         if (shared) await expectOriginalEdits();
@@ -196,7 +226,15 @@ describe("workspace handoff source removal", () => {
     await checkHandoffRemoval(["source"], { strategy: "new-branch", clean: true });
   });
 
-  it.each(["worktree-to-worktree", "worktree-to-local"] as const)("refuses to move a shared branch during %s", async (direction) => {
+  it.each([undefined, "HEAD", "previous-branch"])("moves the branch out of a clean shared worktree and leaves it on %s", async (leaveSourceBranch) => {
+    await checkHandoffRemoval(["source"], { strategy: "move-branch", clean: true, ...(leaveSourceBranch ? { leaveSourceBranch } : {}) });
+  });
+
+  it.each([undefined, "previous-branch"])("leaves the branch alone when nobody is known to use the worktree (leave on %s)", async (leaveSourceBranch) => {
+    await checkHandoffRemoval([], { strategy: "move-branch", clean: true, inventoryFails: true, ...(leaveSourceBranch ? { leaveSourceBranch } : {}) });
+  });
+
+  it.each(["worktree-to-worktree", "worktree-to-local"] as const)("refuses to move a dirty shared branch during %s", async (direction) => {
     await checkHandoffRemoval(["source"], { direction, strategy: "move-branch" });
   });
 
@@ -223,4 +261,99 @@ describe("workspace handoff source removal", () => {
       await checkHandoffRemoval(workspaces, { direction, inventory });
     },
   );
+});
+
+describe("moving a branch out of a worktree that stays on disk", () => {
+  async function keptSourceFixture(run: (fixture: {
+    handoffService: GitWorkspaceHandoffService; repositoryPath: string; sourcePath: string;
+  }) => Promise<void>) {
+    const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "pwragent-kept-handoff-")));
+    try {
+      const repositoryPath = path.join(root, "repo");
+      await mkdir(repositoryPath);
+      await git(repositoryPath, ["init", "-b", "main"]);
+      await writeFile(path.join(repositoryPath, "tracked.txt"), "committed\n");
+      await git(repositoryPath, ["add", "."]);
+      await git(repositoryPath, ["commit", "-m", "Initial commit"]);
+      const handoffService = new GitWorkspaceHandoffService({ resolveWorktreeStorage: () => "in-repo" });
+      const created = await handoffService.handoff({
+        backend: "codex", threadId: "moving", direction: "to-project", targetPath: repositoryPath, sourceWorkMode: "worktree",
+      });
+      const sourcePath = created.targetPath;
+      await git(sourcePath, ["switch", "-c", "previous-branch"]);
+      await git(sourcePath, ["switch", "-c", "source-branch"]);
+      await run({ handoffService, repositoryPath, sourcePath });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }
+
+  it("refuses to switch a dirty kept worktree onto another branch", async () => {
+    await keptSourceFixture(async ({ handoffService, repositoryPath, sourcePath }) => {
+      await writeFile(path.join(sourcePath, "tracked.txt"), "working tree\n");
+      await expect(handoffService.handoff({
+        backend: "codex", threadId: "moving", direction: "worktree-to-worktree", strategy: "move-branch",
+        repositoryPath, sourcePath, keepSourceWorktree: true, leaveSourceBranch: "previous-branch",
+      })).rejects.toThrow("cannot switch to previous-branch");
+      expect(await git(sourcePath, ["branch", "--show-current"])).toBe("source-branch");
+      expect(await readFile(path.join(sourcePath, "tracked.txt"), "utf8")).toBe("working tree\n");
+    });
+  });
+
+  it("gives the kept worktree its branch back when the new worktree cannot be added", async () => {
+    await keptSourceFixture(async ({ handoffService, repositoryPath, sourcePath }) => {
+      const runGit = gitExecutable.runGitCommand;
+      const addSpy = vi.spyOn(gitExecutable, "runGitCommand").mockImplementation((cwd, args, options) => {
+        if (args.includes("worktree") && args.includes("add")) return Promise.reject(new Error("worktree add failed"));
+        return runGit(cwd, args, options);
+      });
+      try {
+        await expect(handoffService.handoff({
+          backend: "codex", threadId: "moving", direction: "worktree-to-worktree", strategy: "move-branch",
+          repositoryPath, sourcePath, keepSourceWorktree: true, leaveSourceBranch: "previous-branch",
+        })).rejects.toThrow("worktree add failed");
+      } finally {
+        addSpy.mockRestore();
+      }
+      expect(await git(sourcePath, ["branch", "--show-current"])).toBe("source-branch");
+    });
+  });
+
+  // MBT counterexample: a tag named like the branch made `refname:short`
+  // print `heads/previous-branch`, so the branch vanished from the list.
+  it("lists a previous branch that shares its name with a tag", async () => {
+    await keptSourceFixture(async ({ handoffService, repositoryPath, sourcePath }) => {
+      await git(repositoryPath, ["tag", "previous-branch"]);
+      expect(await handoffService.readWorktreeRecentBranches(sourcePath)).toEqual(["previous-branch"]);
+    });
+  });
+
+  // Scaling: for-each-ref scans every loose branch under refs/heads (300 ms
+  // at 16k branches). The read resolves only the reflog's names, so its cost
+  // stays flat in the repository's branch count.
+  it("reads previous branches in three Git calls without listing every branch", async () => {
+    await keptSourceFixture(async ({ handoffService, sourcePath }) => {
+      const spy = vi.spyOn(gitExecutable, "runGitCommand");
+      try {
+        expect(await handoffService.readWorktreeRecentBranches(sourcePath)).toEqual(["previous-branch"]);
+        const commands = spy.mock.calls.map(([, args]) => args.join(" "));
+        expect(commands.length).toBeLessThanOrEqual(3);
+        expect(commands.filter((command) => command.includes("for-each-ref") || command.includes("branch --list"))).toEqual([]);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+  });
+
+  // MBT counterexample: "previous branch" sanitized to the real branch
+  // `previous-branch`, so the worktree landed on a branch nobody named.
+  it("refuses a leave-on name that is only a branch after sanitizing", async () => {
+    await keptSourceFixture(async ({ handoffService, repositoryPath, sourcePath }) => {
+      await expect(handoffService.handoff({
+        backend: "codex", threadId: "moving", direction: "worktree-to-worktree", strategy: "move-branch",
+        repositoryPath, sourcePath, keepSourceWorktree: true, leaveSourceBranch: "previous branch",
+      })).rejects.toThrow("Branch previous branch was not found");
+      expect(await git(sourcePath, ["branch", "--show-current"])).toBe("source-branch");
+    });
+  });
 });

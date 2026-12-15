@@ -1295,7 +1295,8 @@ export class ThreadWorkspaceService {
 
   /**
    * Git's lock on one of the thread's worktrees, so the operator can be asked
-   * before a handoff removes it. Only someone else's lock is reported.
+   * before a handoff removes it. Only someone else's lock is reported. Also
+   * the branches it was on before, for a handoff that leaves it in place.
    */
   async readThreadWorktreeLock(request: ReadThreadWorktreeLockRequest): Promise<ReadThreadWorktreeLockResponse> {
     const thread = this.host().getCachedThreadSummary(request) ?? await this.host().resolveThread(request);
@@ -1307,9 +1308,13 @@ export class ThreadWorkspaceService {
     if (!directory) {
       throw new Error("This thread no longer works in that worktree. Reopen the thread to see its current workspace.");
     }
-    const lock = await readWorktreeLockAt(request.worktreePath).catch(() => ({ holder: "none" as const }));
+    const [lock, recentBranches] = await Promise.all([
+      readWorktreeLockAt(request.worktreePath).catch(() => ({ holder: "none" as const })),
+      this.gitWorkspaceHandoffService.readWorktreeRecentBranches(request.worktreePath).catch((): string[] => []),
+    ]);
     return {
       worktreePath: request.worktreePath,
+      ...(recentBranches.length ? { recentBranches } : {}),
       ...(lock.holder === "other"
         ? { lock: { reason: "worktree-locked" as const, worktreePath: request.worktreePath, lockReason: lock.reason ?? "" } }
         : {}),
