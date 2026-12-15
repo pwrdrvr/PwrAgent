@@ -134,24 +134,46 @@ const profileArb: fc.Arbitrary<DesktopCodexAuthProfileCandidate> = fc.record({
   authenticationRequired: maybe(fc.boolean()),
 });
 
+/*
+ * The same command can be listed more than once. @pwrdrvr/codex-discovery
+ * dedupes its automatic candidates (PATH and install paths) by command, but
+ * not the env override or the configured path, so one command appears at most
+ * once per origin: env, config and automatic.
+ */
+const candidateOrigin = (source: DesktopCodexDiscoveryCandidate["source"]) =>
+  source === "path" || source === "application" ? "auto" : source;
+
 export const codexArb: fc.Arbitrary<CodexSnapshot> = fc.record({
-  candidates: fc.array(candidateArb, { maxLength: 3 }),
+  candidates: fc.uniqueArray(candidateArb, {
+    maxLength: 3,
+    selector: (candidate) => `${candidate.command}|${candidateOrigin(candidate.source)}`,
+  }),
   pickFirst: fc.boolean(),
+  // How main marks its pick. Live discovery flags the one entry it chose;
+  // the cached last-known-good report keeps no flags or executable bit, so
+  // main flags every entry for the chosen command and reads executable from
+  // a missing failure.
+  cached: fc.boolean(),
   error: maybe(fc.constantFrom("discovery failed")),
   path: fc.constantFrom("", "/Users/me/bin/codex"),
   pathSource: fc.constantFrom("default" as const, "config" as const, "env" as const),
   profiles: fc.array(profileArb, { maxLength: 2 }),
-}).map(({ candidates, pickFirst, error, path, pathSource, profiles }) => {
-  // Main marks exactly the candidate it picked as selected.
-  const selectedCommand = pickFirst ? candidates[0]?.command : undefined;
+}).map(({ candidates, pickFirst, cached, error, path, pathSource, profiles }) => {
+  // Main names only a command it validated. Picking any first entry, failed
+  // ones included, also checks the renderer against a report it can't trust.
+  const picked = pickFirst ? candidates[0] : undefined;
+  const selectedCommand = picked?.command;
   return {
     path: { value: path, source: pathSource },
     discovery: {
       ...(selectedCommand ? { selectedCommand } : {}),
-      candidates: candidates.map((candidate) => ({
-        ...candidate,
-        selected: candidate.command === selectedCommand,
-      })),
+      candidates: candidates.map((candidate) => cached
+        ? {
+            ...candidate,
+            executable: !candidate.failureReason,
+            selected: candidate.command === selectedCommand,
+          }
+        : { ...candidate, selected: candidate === picked }),
       ...(error ? { error } : {}),
     },
     profiles: { profileRoot: "/Users/me/.codex/profiles", effectiveCodexHome: "/Users/me/.codex", profiles },

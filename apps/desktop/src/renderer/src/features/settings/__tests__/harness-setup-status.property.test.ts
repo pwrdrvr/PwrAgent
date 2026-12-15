@@ -70,13 +70,17 @@ function codexOracleReady(
   managed: ManagedRuntimeProgress | undefined,
   login: CodexLoginObservation | undefined,
 ): boolean {
-  const picked = codex.discovery.candidates.find((candidate) =>
-    candidate.command === codex.discovery.selectedCommand);
-  const runtime = picked !== undefined
-    && picked.executable
+  // Discovery picks a command, not a list entry: the same command can be
+  // listed once per origin (env, config, automatic), and main names it only
+  // after one of those probes proved it. Without a name, its flag says.
+  const { selectedCommand } = codex.discovery;
+  const picks = codex.discovery.candidates.filter((candidate) => selectedCommand
+    ? candidate.command === selectedCommand
+    : candidate.selected);
+  const runtime = picks.some((picked) => picked.executable
     && Boolean(picked.version)
     && !picked.failureReason
-    && !picked.versionFailureReason;
+    && !picked.versionFailureReason);
   if (!runtime) return false;
   void managed;
   const profile = codex.profiles.profiles.find((candidate) => candidate.selected)
@@ -136,6 +140,25 @@ describe("harness setup status", () => {
   });
 
   it("Codex: green only with a working runtime, a signed-in profile and a healthy backend", () => {
+    // Seed 66795163: one command listed twice, its first probe failed and
+    // its second proved it. The oracle read only the first entry.
+    const listedTwice = (cached: boolean): CodexSnapshot => ({
+      path: { value: "", source: "default" },
+      discovery: {
+        selectedCommand: "/opt/homebrew/bin/codex",
+        candidates: [
+          {
+            command: "/opt/homebrew/bin/codex", source: "env", executable: false, selected: cached,
+            failureReason: "not executable",
+          },
+          {
+            command: "/opt/homebrew/bin/codex", source: "config", executable: true, selected: true, version: "0.130.0",
+          },
+        ],
+      },
+      profiles: { profileRoot: "/Users/me/.codex/profiles", effectiveCodexHome: "/Users/me/.codex", profiles: [] },
+    } as unknown as CodexSnapshot);
+    const signedIn: CodexLoginObservation = { kind: "ok", email: "someone@example.com" };
     fc.assert(fc.property(
       codexArb,
       codexBackendArb,
@@ -146,7 +169,13 @@ describe("harness setup status", () => {
         expectCoherent(status);
         expect(status.ready).toBe(codexOracleReady(codex, backend, managedProgress, login));
       },
-    ));
+    ), {
+      examples: [
+        [listedTwice(false), undefined, undefined, signedIn],
+        [listedTwice(true), undefined, undefined, signedIn],
+      ],
+    });
+    expect(codexSetupStatus({ codex: listedTwice(true), login: signedIn }).ready).toBe(true);
   });
 
   // Counterexamples the pre-change Settings got wrong, kept as examples.
