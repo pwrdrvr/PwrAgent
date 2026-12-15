@@ -28,6 +28,8 @@ const none = { dynamic: [], mcp: [] };
 
 it.each([
   "get_pull_request_stack", "read PR stack", "get PR stack", "stack",
+  "tools.get_pull_request_stack", "pwragent__get_pull_request_stack",
+  "tools.pwragent__get_pull_request_stack()", "mcp__pwragent__get_pull_request_stack",
   "PR stack pull request list", "stack layer order", "list stacks", "gh stack view",
   "read stack status", "show stacked PRs", "pull request stacks", "get stack layers order",
   "stack for PR #42", "show this PR stack", "get PR 42 stack",
@@ -36,6 +38,21 @@ it.each([
   expect(search(query)).toEqual(expected);
   expect(noWrites(query, 1)).toEqual(expected);
   expect(noReads(query)).toEqual(none);
+});
+
+it("skips unrelated descriptions when resolving a qualified stack read", () => {
+  let unrelatedReads = 0;
+  const inputSchema = { type: "object" as const };
+  const catalog = [
+    { name: "list_stacks", description: "List stacks", inputSchema },
+    {
+      name: "create_pull_request_stack",
+      get description() { unrelatedReads++; return "Create a stack"; },
+      inputSchema,
+    },
+  ];
+  searchPwrAgentMcpTools(catalog, { query: "tools.pwragent__get_pull_request_stack", limit: 1 });
+  expect(unrelatedReads).toBe(0);
 });
 
 it.each([

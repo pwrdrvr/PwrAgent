@@ -370,7 +370,9 @@ function rankPwrAgentTools<T extends { name: string; description: string }, Defi
   const bounded = Math.min(5, Math.max(1, Number.isFinite(limit) ? Math.trunc(limit) : 3));
   if (result.length >= bounded) return result;
 
-  const tokens = words(query);
+  // A single inferred tool name can carry the same namespace prefixes as
+  // an exact lookup. Keep those prefixes out of the stack intent vocabulary.
+  const tokens = words(requested.length === 1 ? requested[0] : query);
   const uniqueTerms = new Set(tokens);
   if (!result.length) {
     // A specific intent must never fall through to a different operation
