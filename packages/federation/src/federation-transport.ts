@@ -1,3 +1,4 @@
+import type { createRoutes } from "./pwf3-transport/gateway";
 import type {
   FederationConnectionVia,
   FederationPeerRole,
@@ -383,6 +384,7 @@ export type FederationGatewayConnection = {
 };
 
 export type FederationGatewayWebSocketServerOptions = {
+  pwf3?: () => ReturnType<typeof createRoutes>;
   instanceLabel?: (id: string) => string | undefined;
   gatewayInstanceId: FederationInstanceId;
   gatewayPrivateKeyPem: string;
@@ -609,6 +611,7 @@ export async function assertNoWildcardListener(host: string, port: number): Prom
 export class FederationGatewayWebSocketServer {
   readonly securityProbes = new CloudflareOriginProbes();
   private readonly envelopeDiagnostics = new FederationEnvelopeDiagnostics();
+  private pwf3?: ReturnType<typeof createRoutes>;
   private httpServer?: http.Server;
   private wsServer?: WebSocketServer;
   private sweepTimer?: ReturnType<typeof setInterval>;
@@ -639,10 +642,15 @@ export class FederationGatewayWebSocketServer {
       return { url: `ws://${this.options.host}:${port}`, port };
     }
     this.stopping = false;
+    this.pwf3 = this.options.pwf3?.();
     this.httpServer = http.createServer((request, response) => {
       if (this.cloudflareDisabled(request)) {
         response.writeHead(403, { "Cache-Control": "no-store" });
         response.end();
+        return;
+      }
+      if (this.pwf3 && request.url?.startsWith("/v3/fed/pair/")) {
+        void this.pwf3.handle(request, response);
         return;
       }
       const pairingAction = matchPairingHttpRoute(request.url);
@@ -671,6 +679,12 @@ export class FederationGatewayWebSocketServer {
       const closeAfterFlush = () => socket.destroy();
       if (this.cloudflareDisabled(request)) {
         socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n", closeAfterFlush);
+        return;
+      }
+      if (request.url?.startsWith("/v3/fed/") || request.headers["sec-websocket-protocol"]?.split(",")
+        .some(value => value.trim() === "pwragent-fed.v3")) {
+        if (this.pwf3) this.pwf3.upgrade(request, socket, head);
+        else socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n", closeAfterFlush);
         return;
       }
       const proof = this.securityProbes.observe(request);
@@ -741,6 +755,8 @@ export class FederationGatewayWebSocketServer {
     const httpServer = this.httpServer;
     this.wsServer = undefined;
     this.httpServer = undefined;
+    this.pwf3?.stop();
+    this.pwf3 = undefined;
     this.connections.clear();
     const httpClosed = httpServer && new Promise<void>((resolve) => {
       httpServer.close(() => resolve());

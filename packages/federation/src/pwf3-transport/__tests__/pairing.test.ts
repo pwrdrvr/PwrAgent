@@ -1,3 +1,8 @@
+import WebSocket from "ws";
+import { FederationGatewayWebSocketServer } from "../../federation-transport";
+import { generateFederationIdentityKeyPair } from "../../federation-identity";
+import { createRoutes } from "../gateway";
+import { bindSocket, subprotocol } from "../ws-carrier";
 import { createPublicKey, generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import { createServer, request } from "node:http";
 import { once } from "node:events";
@@ -104,4 +109,53 @@ it("rejects browser and forwarded requests and limits discovery", async () => {
   } finally {
     f.close();
   }
+});
+
+it("shares the gateway port and requires v3 subprotocol and encrypted binary traffic", async () => {
+  const host = identity("host");
+  const viewer = identity("viewer");
+  const hosts: string[] = [];
+  const legacy = generateFederationIdentityKeyPair();
+  const unsubscribe = vi.fn();
+  const common = { scopes: 1n, features: 0n, profiles: new Map([[1, 1]]), now: () => performance.now() };
+  let delivered!: (peer: string | undefined) => void;
+  const received = new Promise<string | undefined>(resolve => { delivered = resolve; });
+  const gateway = new FederationGatewayWebSocketServer({
+    gatewayInstanceId: "gateway_one", host: "127.0.0.1", port: 0,
+    gatewayPrivateKeyPem: legacy.privateKeyPem, gatewayPublicKeyPem: legacy.publicKeyPem,
+    store: {
+      upsertPeer: vi.fn(), getPeer: vi.fn(), createEnrollment: vi.fn(),
+      findMatchingPendingEnrollment: vi.fn(), markEnrollmentUsed: vi.fn(), appendAudit: vi.fn(),
+    },
+    pwf3: () => createRoutes({
+      ...common, identity: host, pins: () => [viewer], subscribePins: () => unsubscribe,
+      pairing: {
+        hosts, name: host.name, ceiling: 1n, consumeCode: newCode,
+        approve: async () => false, enroll: vi.fn(),
+      },
+      handle: async (_, __, session) => { delivered(session.peer); },
+    }),
+  });
+  try {
+    const { port, url } = await gateway.start();
+    hosts.push("127.0.0.1:" + port);
+    expect((await call("http://" + hosts[0] + "/v3/fed/pair/info")).status).toBe(200);
+    const endpoint = url + "/v3/fed/ws";
+    const wrong = new WebSocket(endpoint);
+    await expect(once(wrong, "open")).rejects.toThrow("426");
+    const text = new WebSocket(endpoint, subprotocol);
+    await once(text, "open");
+    text.send("plaintext");
+    expect((await once(text, "close"))[0]).toBe(1003);
+    const socket = new WebSocket(endpoint, subprotocol);
+    await once(socket, "open");
+    bindSocket(socket, {
+      ...common, identity: viewer, pins: () => [host], handle: vi.fn(),
+      ready(session) { session.request(1, "collection.read", 5000, null, new AbortController().signal); },
+    }, host);
+    expect(await received).toBe(viewer.id);
+  } finally {
+    await gateway.stop();
+  }
+  expect(unsubscribe).toHaveBeenCalledOnce();
 });

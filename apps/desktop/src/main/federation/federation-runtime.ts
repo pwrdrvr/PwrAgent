@@ -1,4 +1,4 @@
-import { startCarrier, type CarrierConfig } from "./pwf3-carrier-host";
+import { prepareCarrier, type CarrierConfig } from "./pwf3-carrier-host";
 import { readRetainedTranscriptAudio } from "../app-server/transcript-audio";
 import { parseTranscriptImageUrl } from "@pwragent/shared/transcript-image-sources";
 import { deliverFileChangeDeltaParts } from "@pwragent/shared/file-change-delta-parts";
@@ -1941,7 +1941,6 @@ export class DesktopFederationRuntime {
   private router?: FederationRouter;
   private server?: FederationGatewayWebSocketServer;
   pwf3Config?: CarrierConfig;
-  private pwf3Carrier?: Awaited<ReturnType<typeof startCarrier>>;
   private readonly cloudflareGateway = new CloudflareGateway({
     load: loadCloudflareSetup,
     enabled: () => getDesktopSettingsService().readFederationConfig().cloudflareGatewayEnabled !== false,
@@ -2737,8 +2736,6 @@ export class DesktopFederationRuntime {
     this.ptyService = undefined;
     this.client?.close();
     this.client = undefined;
-    this.pwf3Carrier?.stop();
-    this.pwf3Carrier = undefined;
     await this.server?.stop();
     this.server = undefined;
     this.router = undefined;
@@ -6107,7 +6104,10 @@ export class DesktopFederationRuntime {
       const gatewayIdentity = await getDesktopSettingsService()
         .getOrCreateFederationIdentityKeyPair();
       if (startupAborted()) return;
+      const pwf3 = this.pwf3Config ? await prepareCarrier(this.pwf3Config) : undefined;
+      if (startupAborted()) return;
       const server = new FederationGatewayWebSocketServer({
+        pwf3,
         instanceLabel: (id) => this.diagnosticInstanceLabel(id),
         gatewayInstanceId: localInstanceId,
         gatewayPrivateKeyPem: gatewayIdentity.privateKeyPem,
@@ -6152,11 +6152,6 @@ export class DesktopFederationRuntime {
       this.server = server;
       try {
         const started = await server.start();
-        if (this.pwf3Config && !startupAborted()) {
-          const carrier = await startCarrier(config.listenHost, this.pwf3Config);
-          if (startupAborted()) carrier.stop();
-          else this.pwf3Carrier = carrier;
-        }
         if (startupAborted()) {
           // The lease was lost while the listener was binding; tear down
           // the socket we just created instead of publishing it. stop()
