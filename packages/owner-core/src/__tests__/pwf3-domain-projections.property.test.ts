@@ -1,5 +1,5 @@
 import fc from "fast-check";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { collectionNames, type CollectionManifest } from "@pwragent/shared/contracts/pwf3-domain";
 import { buildPeerDirDelta, projectBranches, projectThreadDetailHeader,
   projectThreadIndexRow, projectWorkspaceGitSummary, restoreBranches } from "../pwf3-domain-projections";
@@ -146,4 +146,20 @@ it("snapshots peer profiles at the advertised sequence", () => {
   const delta = buildPeerDirDelta([], [peer], { epoch: 1n, baseSeq: 1n, newSeq: 2n });
   domainProfiles.clear();
   expect([...delta.upserts[0].domainProfiles]).toEqual([[0, 65535], [65535, 0]]);
+});
+
+it("copies profiles for the changed peer only", () => {
+  const previous = ["a", "b", "c"].map((peerId) => ({
+    peerId, displayName: peerId, coreFeatures: 0n, statusFlags: 0, domainProfiles: new Map([[1, 2]]),
+  }));
+  const current = previous.map((peer) => ({ ...peer, domainProfiles: new Map(peer.domainProfiles) }));
+  current[1].statusFlags = 1;
+  const writes = vi.spyOn(Map.prototype, "set");
+  try {
+    buildPeerDirDelta(previous, current, { epoch: 1n, baseSeq: 1n, newSeq: 2n });
+    const copies = writes.mock.calls.filter(([id]) => typeof id === "number").length;
+    expect(copies).toBe(1);
+  } finally {
+    writes.mockRestore();
+  }
 });

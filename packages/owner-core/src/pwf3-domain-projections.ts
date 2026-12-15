@@ -195,16 +195,17 @@ export function buildPeerDirDelta(
   for (const { peerId, displayName, coreFeatures, domainProfiles, statusFlags } of current) {
     const old = remaining.get(peerId);
     remaining.delete(peerId);
-    const profiles = new Map<number, number>();
     let profilesChanged = old?.domainProfiles.size !== domainProfiles.size;
     for (const [id, version] of domainProfiles) {
-      profiles.set(unsigned(id), unsigned(version));
+      unsigned(id);
+      unsigned(version);
       if (old?.domainProfiles.get(id) !== version) profilesChanged = true;
     }
     if (!old || old.displayName !== displayName || old.coreFeatures !== coreFeatures
       || old.statusFlags !== statusFlags || profilesChanged) {
       upserts.push({
-        peerId, displayName, coreFeatures: u64(coreFeatures), domainProfiles: profiles, statusFlags: unsigned(statusFlags),
+        peerId, displayName, coreFeatures: u64(coreFeatures),
+        domainProfiles: new Map(domainProfiles), statusFlags: unsigned(statusFlags),
       });
     }
   }
