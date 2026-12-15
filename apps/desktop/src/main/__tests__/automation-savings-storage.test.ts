@@ -68,6 +68,7 @@ it("expires the oldest 1024 receipts per sweep, preserves the entire 90th UTC da
   expect(ledger.read(0, now, 3).map(e => e.at)).toEqual([first]);
   const idle = await measureSqliteWrites(async () => db.cleanupExpired(now, 0));
   expect(idle.writes.walBytes).toBe(0);
+  expect(idle.writes.tables.map(row => row.table)).not.toContain("automation_savings");
   expectSqliteWriteBudget({ scenario: "savings-expiry", note: "One bounded batch inside existing hourly cleanup", writes: sweep.writes });
 });
 

@@ -2642,10 +2642,15 @@ export class StateDb {
 
   cleanupExpired(now = Date.now(), reclaimPages?: number): void {
     const cleanup = this.db.transaction(() => {
-      this.db.prepare(expireSavingsSql).run(savingsWindowStart(now, 90));
       this.db
         .prepare("DELETE FROM browse_sessions WHERE expires_at < ?")
         .run(now);
+      // Probe the time index after acquiring the writer lock. An idle sweep
+      // should not issue a savings DELETE or upgrade a stale read snapshot.
+      const cutoff = savingsWindowStart(now, 90);
+      if (this.db.prepare("SELECT 1 FROM automation_savings WHERE at < ? LIMIT 1").get(cutoff)) {
+        this.db.prepare(expireSavingsSql).run(cutoff);
+      }
       this.db
         .prepare("DELETE FROM pending_intents WHERE expires_at < ?")
         .run(now);
