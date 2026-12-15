@@ -3,6 +3,7 @@ import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import { expect, inject, it, onTestFinished, vi } from "vitest";
 import fc from "fast-check";
@@ -148,13 +149,16 @@ async function builtHost(
   try {
     await Promise.race([once(child, "message"), exited.then(([code]) => { throw new Error(`Node owner exited (${code}): ${output}`); })]);
     if (fixtureGlab) {
-      const watcher = fs.watch(root);
-      try {
-        while (!fs.existsSync(forgeProbePidFile)) await once(watcher, "change", { signal });
-        forgeProbePid = Number(fs.readFileSync(forgeProbePidFile, "utf8"));
-      } finally {
-        watcher.close();
+      // The probe atomically publishes its PID, then blocks. There may be
+      // no directory notification or subsequent write to wake a watcher.
+      while (!fs.existsSync(forgeProbePidFile)) {
+        if (!child.connected) throw new Error(`Node owner disconnected before forge probe startup: ${output}`);
+        await delay(10, undefined, { signal });
       }
+      forgeProbePid = Number(fs.readFileSync(forgeProbePidFile, "utf8"));
+      // The probe must actually be alive before shutdown can prove it retired.
+      expect(forgeProbePid).toBeGreaterThan(0);
+      expect(process.kill(forgeProbePid, 0)).toBe(true);
     }
     signal.throwIfAborted();
     if (closing) throw new Error("Node owner retired during startup");

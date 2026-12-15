@@ -2521,8 +2521,9 @@ describe("Composer", () => {
     );
     expect(pill.getAttribute("aria-label")?.endsWith(`, ${label}`)).toBe(active);
     const panel = openModelSettings();
-    expect(within(panel).getByRole("radio", { name: label })).toHaveAttribute("aria-checked", "true");
-    expect(within(panel).getByRole("radio", { name: "Ultrafast" })).toHaveAccessibleDescription(
+    const bolts = within(panel).getByRole("group", { name: "Speed" });
+    expect(within(bolts).queryByRole("button", { pressed: true })?.getAttribute("aria-label")).toBe(active ? label : undefined);
+    expect(within(bolts).getByRole("button", { name: "Ultrafast" })).toHaveAccessibleDescription(
       "The fastest tier this model offers",
     );
   });
@@ -18782,7 +18783,7 @@ describe("Composer", () => {
     });
   });
 
-  it("hides Fast controls when the profile prohibits Codex Fast mode", () => {
+  it("explains the disabled Fast bolt when the profile prohibits Codex Fast mode", () => {
     render(
       <Composer
         backends={[
@@ -18816,6 +18817,10 @@ describe("Composer", () => {
 
     expect(modelSettingsPill()).not.toHaveAttribute("data-speed", "fast");
     expect(speedChoices()).toEqual([]);
+    const bolt = within(openModelSettings()).getByRole("button", { name: "Fast" });
+    expect(bolt).toHaveAttribute("aria-disabled", "true");
+    expect(bolt).toHaveAttribute("aria-pressed", "false");
+    expect(bolt).toHaveAttribute("data-tooltip", "Fast mode is off in Settings → Models.");
   });
 
   it("routes slash review to startReview instead of startTurn", async () => {
@@ -22303,6 +22308,41 @@ describe("Composer", () => {
       });
     });
     expect(startTurn).not.toHaveBeenCalled();
+  });
+
+  it.each(["standard", "daybreakBlue"] as const)("offers a reset for stale %s without starting inference", (cyberAccessProgram) => {
+    const onSetThreadModelSettings = vi.fn();
+    render(<Composer skills={[]} backends={[backendSummary("codex", { models: [{ id: "sol", current: true }] })]}
+      onSetThreadModelSettings={onSetThreadModelSettings}
+      thread={{ id: "lost", title: "Lost catalog", titleSource: "explicit", source: "codex", model: "sol",
+        cyberAccessProgram, linkedDirectories: [], inbox: { inInbox: false } }} />);
+    fireEvent.change(screen.getByLabelText("Reply"), { target: { value: "Hello" } });
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Reset to automatic" }));
+    expect(onSetThreadModelSettings).toHaveBeenCalledExactlyOnceWith({ cyberAccessProgram: undefined });
+  });
+
+  it("keeps /lock and /goal local while a retired Daybreak alias blocks model turns", async () => {
+    const startTurn = vi.fn();
+    const onLockThread = vi.fn(async () => undefined);
+    const readThreadGoal = vi.fn(async () => ({ supported: true, goal: null }));
+    render(<Composer skills={[]} backends={[backendSummary("codex")]} onLockThread={onLockThread}
+      desktopApi={{ startTurn, readThreadGoal, onAgentEvent: () => () => undefined }}
+      thread={{ id: "thread-alias", title: "Alias", titleSource: "explicit", source: "codex",
+        model: "gpt-daybreak-blue-latest", linkedDirectories: [], inbox: { inInbox: false } }} />);
+    const textarea = screen.getByLabelText("Reply");
+    fireEvent.change(textarea, { target: { value: "Message" } });
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    fireEvent.change(textarea, { target: { value: "/lock hold" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(onLockThread).toHaveBeenCalledWith("hold"));
+    await waitFor(() => expect(textarea).toHaveValue(""));
+    readThreadGoal.mockClear();
+    fireEvent.change(textarea, { target: { value: "/goal" } });
+    fireEvent.click(screen.getByRole("button", { name: "Show goal" }));
+    await waitFor(() => expect(readThreadGoal).toHaveBeenCalledWith("thread-alias"));
+    expect(startTurn).not.toHaveBeenCalled();
+    expect(screen.getByText(/then turn on Daybreak Blue/)).toBeInTheDocument();
   });
 
   it("locks the thread from /lock with the rest of the line as its note", async () => {

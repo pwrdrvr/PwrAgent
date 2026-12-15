@@ -1,3 +1,4 @@
+import { threadCyberProgram, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import { FACTORY_WORKTREE_SNAPSHOT_REF_PREFIX } from "@pwragent/shared/factory-delivery-loop";
 import type {
   PrAutoDispatchPendingRecord,
@@ -1648,7 +1649,8 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     if (missing.length > 0) {
       for (const key of missing) values.set(key, null);
       const rows = this.stateDb.raw.prepare(`
-        SELECT thread_id, json_object(
+        WITH projected AS (
+          SELECT thread_id, json_extract(payload, '$.cyberAccessProgram') AS program, json_object(
             'backend', json_extract(payload, '$.backend'),
             'threadId', json_extract(payload, '$.threadId'),
             'executionMode', json_extract(payload, '$.executionMode'),
@@ -1696,7 +1698,12 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
               'createdAt', json_extract(payload, '$.agent.createdAt'),
               'updatedAt', json_extract(payload, '$.agent.updatedAt')
             ) END
-        ) AS compact FROM threads WHERE thread_id IN (SELECT value FROM json_each(?))
+          ) AS compact FROM threads WHERE thread_id IN (SELECT value FROM json_each(?))
+        )
+        -- Keep the common case free of both a null field and a second JSON pass.
+        SELECT thread_id, CASE WHEN program IS NULL THEN compact
+          ELSE json_set(compact, '$.cyberAccessProgram', program)
+        END AS compact FROM projected
       `).iterate(LEGACY_HANDOFF_AGENT_INSTRUCTIONS, JSON.stringify(missing)) as Iterable<{ thread_id: string; compact: string }>;
       for (const row of rows) admit(row.thread_id, row.compact);
       if (cache) {
@@ -1793,6 +1800,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
           reasoningEffort: current?.reasoningEffort ?? thread.reasoningEffort,
           serviceTier: current?.serviceTier ?? thread.serviceTier,
           fastMode: current?.fastMode ?? thread.fastMode,
+          cyberAccessProgram: threadCyberProgram(current, thread),
           agent: current?.agent,
           gitBranch: current?.gitBranch,
           observedGitBranch: current?.observedGitBranch,
@@ -9854,6 +9862,11 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     reasoningEffort?: string;
     serviceTier?: string;
     fastMode?: boolean;
+    cyberAccessProgram?: CyberAccessProgram;
+    resetCyberAccess?: true;
+    /** A delayed turn acknowledgement must still match the preferences it observed. */
+    expectedPreferences?: Pick<ThreadOverlayState,
+      "model" | "reasoningEffort" | "serviceTier" | "fastMode" | "cyberAccessProgram" | "modelSettingsManuallyUpdatedAt">;
     modelMigrationRevision?: string;
     modelSettingsManuallyUpdatedAt?: number;
   }): Promise<ThreadOverlayState> {
@@ -9865,6 +9878,13 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       executionMode: "default" as const,
       extraLinkedDirectories: [],
     };
+    const expected = params.expectedPreferences;
+    if (expected && (
+      current.modelSettingsManuallyUpdatedAt !== expected.modelSettingsManuallyUpdatedAt
+      || current.model !== expected.model || current.reasoningEffort !== expected.reasoningEffort
+      || current.serviceTier !== expected.serviceTier || current.fastMode !== expected.fastMode
+      || current.cyberAccessProgram !== expected.cyberAccessProgram
+    )) return current;
     const reasoningEffortsByModel = {
       ...(current.reasoningEffortsByModel ?? {}),
     };
@@ -9886,6 +9906,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         ?? current.modelSettingsManuallyUpdatedAt,
       serviceTier: params.serviceTier,
       fastMode: params.fastMode,
+      cyberAccessProgram: params.resetCyberAccess ? undefined : params.cyberAccessProgram ?? current.cyberAccessProgram,
     };
     // Every turn start re-asserts the thread's settings; unchanged ones
     // write nothing. Compared whole, so a field added above is covered.

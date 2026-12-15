@@ -795,6 +795,7 @@ export class ThreadDirectoryService {
         || "reasoningEffort" in patch
         || "serviceTier" in patch
         || "fastMode" in patch
+        || "cyberAccessProgram" in patch
       )
     ) {
       const projectedLaunchpad =
@@ -2015,6 +2016,7 @@ export class ThreadDirectoryService {
       reasoningEffort: launchpad.reasoningEffort,
       serviceTier: launchpad.serviceTier,
       fastMode: launchpad.backend === "codex" ? launchpad.fastMode : undefined,
+      cyberAccessProgram: launchpad.backend === "codex" ? launchpad.cyberAccessProgram : undefined,
       codexSkillProfileId: launchpad.backend === "codex" ? launchpad.codexSkillProfileId ?? undefined : undefined,
       mcpConnectionIds: launchpad.mcpConnectionIds,
       // Same Codex-only guard as `fastMode` above: switching a draft's
@@ -2206,6 +2208,10 @@ export class ThreadDirectoryService {
         createdAt: now,
         updatedAt: now,
       };
+      // The peer consumed its own draft. Keep the owner's access choice and
+      // compatible model together, including when the provider is inactive.
+      const ownerAccess = navigationLaunchpadProviderKey(base) === provider
+        ? base.cyberAccessProgram : base.providerSettings?.[provider]?.cyberAccessProgram;
       const stickyDirPatch: Partial<NavigationLaunchpadDraft> = {
         directoryKind: admitted.directoryKind,
         directoryLabel: admitted.directoryLabel,
@@ -2214,10 +2220,12 @@ export class ThreadDirectoryService {
         codexModelProviderId: admitted.backend === "codex" ? admitted.codexModelProviderId : undefined,
         codexSkillProfileId: admitted.backend === "codex" ? admitted.codexSkillProfileId : undefined,
         executionMode: admitted.executionMode,
-        model: admitted.model,
-        reasoningEffort: admitted.reasoningEffort,
-        serviceTier: admitted.serviceTier,
-        fastMode: admitted.fastMode,
+        ...(ownerAccess === undefined ? {
+          model: admitted.model,
+          reasoningEffort: admitted.reasoningEffort,
+          serviceTier: admitted.serviceTier,
+          fastMode: admitted.fastMode,
+        } : {}),
         acpRuntime: admitted.acpRuntime,
         workMode: effectiveWorkMode,
         branchName: isDirectory ? (submitted.branchName ?? admitted.branchName ?? current?.branchName) : undefined,
@@ -2256,6 +2264,7 @@ export class ThreadDirectoryService {
         || current.reasoningEffort !== patched.reasoningEffort
         || current.serviceTier !== patched.serviceTier
         || current.fastMode !== patched.fastMode
+        || current.cyberAccessProgram !== patched.cyberAccessProgram
         || !isDeepStrictEqual(current.acpRuntime, patched.acpRuntime)
         || !isDeepStrictEqual(current.providerSettings, patched.providerSettings)
         || current.workMode !== patched.workMode
@@ -2618,6 +2627,7 @@ export class ThreadDirectoryService {
             reasoningEffort: undefined,
             serviceTier: undefined,
             fastMode: undefined,
+            cyberAccessProgram: undefined,
             acpRuntime: undefined,
           });
     // A policy fallback is a launch choice. Keep the saved OpenAI preset

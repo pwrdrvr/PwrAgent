@@ -1,3 +1,5 @@
+import { FORGE_AGENT_WRITE_TOOL_GROUPS, isForgeWriteToolName, type ForgeAgentToolPolicy } from "@pwragent/shared/contracts/forge-agent-tools";
+
 export const FILE_OUTLINE = "file_outline";
 export const HANDOFF_TASK = "handoff_task";
 export const CREATE_JOB_MONITOR = "create_monitor_delegation";
@@ -9,6 +11,28 @@ export const ORIENTED_PWRAGENT_TOOLS: ReadonlySet<string> = new Set([
   CREATE_JOB_MONITOR,
   READ_TOOL_GUIDE,
 ]);
+
+export const forgeEntryPoints = ["get_pull_request", "create_pull_request", "get_forge_status"];
+
+export function allowsForgeHint(name: string, policy: ForgeAgentToolPolicy): boolean {
+  if (!forgeEntryPoints.includes(name)) return true;
+  const group = isForgeWriteToolName(name) ? FORGE_AGENT_WRITE_TOOL_GROUPS[name] : "read";
+  return policy.enabled && policy.access[group] !== "off";
+}
+
+// ORIENTED_PWRAGENT_TOOLS also grants access on the scoped stdio bridge.
+// Track additional names for prompt guidance without changing that allowlist.
+export const CAPABILITY_PROMPT_TOOLS: ReadonlySet<string> = new Set([
+  ...ORIENTED_PWRAGENT_TOOLS,
+  ...forgeEntryPoints,
+]);
+
+export function forgeInstruction(has: (name: string) => boolean): string | undefined {
+  const names = forgeEntryPoints.filter(has);
+  return names.length
+    ? `For PRs/MRs, issues, CI and stacks, prefer PwrAgent tools over gh/glab or git when supported. Try ${names.join(", ")}. Never bypass denials.`
+    : undefined;
+}
 
 const monitorInstruction = "When available, use create_monitor_delegation for an explicit Job Monitor or a long command without a built-in wait.";
 
@@ -33,12 +57,14 @@ export function buildPwrAgentCapabilityOrientation(
   const handoff = has(HANDOFF_TASK);
   const monitor = has(CREATE_JOB_MONITOR);
   const outline = has(FILE_OUTLINE);
-  if (!handoff && !monitor && !outline) return undefined;
+  const forge = forgeInstruction(has);
+  if (!handoff && !monitor && !outline && !forge) return undefined;
   return [
     "PwrAgent capabilities.",
     ...(handoff ? ["Delegate scoped work to another PwrAgent thread with handoff_task."] : []),
     ...(monitor ? [monitorInstruction] : []),
     ...(outline ? ["Use file_outline to locate symbols in a source file before reading selected lines."] : []),
+    ...(forge ? [forge] : []),
     ...(route === "codex" || route === "codexDirect"
       ? ["For wait or write_stdin on running commands or cells, avoid tiny yields (5000ms or less) or repeated empty polls; pass large yield_time_ms (60000-300000ms) or use a durable wait/monitor."]
       : []),

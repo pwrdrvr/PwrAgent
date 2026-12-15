@@ -167,11 +167,11 @@ export function TodoModelPicker(props: MachinePickerProps) {
             const entry = providerEntries.find((candidate) => candidate.value === value);
             const next = providers.find((candidate) => candidate.kind === entry?.backend);
             if (!entry || !next) return;
-            // A Codex entry names its provider through the model id.
-            const codexModel = next.kind === "codex"
+            // A Codex or OpenCode entry names its provider through the model id.
+            const scopedModel = next.kind === "codex" || next.kind === "acp:opencode"
               ? (entry.models.find((candidate) => candidate.current) ?? entry.models[0])?.id
               : undefined;
-            props.onPick(customTodoDispatchSettings(next, codexModel));
+            props.onPick(customTodoDispatchSettings(next, scopedModel));
           },
         },
       }}
@@ -182,7 +182,9 @@ export function TodoModelPicker(props: MachinePickerProps) {
         models,
         emptyOptions: [{ value: "", label: "Default model" }],
         disabled: models.length === 0,
-        ...(backend?.kind === "codex" ? { thread: { model: selection.settings.model } } : {}),
+        ...(backend?.kind === "codex" || backend?.kind === "acp:opencode"
+          ? { thread: { model: selection.settings.model } }
+          : {}),
         onChange: (value) => {
           if (backend) props.onPick(customTodoDispatchSettings(backend, value, selection.settings.reasoningEffort));
         },

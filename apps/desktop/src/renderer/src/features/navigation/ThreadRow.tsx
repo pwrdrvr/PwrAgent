@@ -1,3 +1,4 @@
+import { DaybreakIndicator } from "../DaybreakIndicator";
 import {
   memo,
   useCallback,
@@ -645,6 +646,7 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
             ) : (
               <span className="thread-row__title">{props.thread.title}</span>
             )}
+            <DaybreakIndicator compact model={props.thread.model} program={props.thread.cyberAccessProgram} />
             {agentCommandRunning ? (
               <span
                 aria-label="Agent command running"

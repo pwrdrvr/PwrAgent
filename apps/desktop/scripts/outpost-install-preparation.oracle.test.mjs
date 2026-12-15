@@ -1,6 +1,7 @@
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, watch, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { expect, it } from "vitest";
 import { runNativeFixtureCommand } from "../src/test-setup/native-helper-fixture";
@@ -17,7 +18,6 @@ it("starts both preparations and joins the remaining owner when either one fails
     copyFileSync(fileURLToPath(new URL("../../../packages/pwragent/scripts/install.mjs", import.meta.url)), join(scripts, "install.mjs"));
     const nativeGate = join(root, "native.release");
     const gitGate = join(root, "git.release");
-    const watchers = [];
     let outcome;
     onTestFinished(async () => {
       // A failed or timed-out assertion must release and join its real process
@@ -25,7 +25,6 @@ it("starts both preparations and joins the remaining owner when either one fails
       writeFileSync(nativeGate, "");
       writeFileSync(gitGate, "");
       if (outcome) await outcome;
-      for (const watcher of watchers) watcher.close();
       rmSync(root, { recursive: true, force: true });
     });
     const shared = `
@@ -76,17 +75,17 @@ it("starts both preparations and joins the remaining owner when either one fails
       expect(existsSync(join(root, "git.started"))).toBe(false);
       continue;
     }
-    const ready = (names) => new Promise((resolve, reject) => {
-      const check = () => { if (names.every((name) => existsSync(join(root, name)))) { watcher.close(); resolve(); } };
-      const watcher = watch(root, check);
-      watchers.push(watcher);
-      check();
-      void outcome.then((result) => reject(new Error(`Installer exited before the preparation barrier: ${result.error?.message ?? "success"}`)));
-    });
     const names = ["native.started", "git.started"];
     if (failure === "native") names.push("git.joining");
     if (failure === "git") names.push("native.joining");
-    await ready(names);
+    // Both owners can be gated with every marker present and no directory
+    // event delivered. Observe the markers just as the owners observe release.
+    let finished;
+    void outcome.then(result => { finished = result; });
+    while (!names.every(name => existsSync(join(root, name)))) {
+      if (finished) throw new Error(`Installer exited before the preparation barrier: ${finished.error?.message ?? "success"}`);
+      await delay(5, undefined, { signal });
+    }
     signal.throwIfAborted();
     // The remaining preparation is still gated, even after its sibling failed.
     expect(existsSync(join(root, failure === "native" ? "git.ended" : "native.ended"))).toBe(false);

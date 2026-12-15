@@ -198,6 +198,7 @@ export interface RegistryHostPorts {
     backend: AppServerBackendKind,
     settings: ModelSettings,
     callerReason?: BackendModelCatalogCallerReason,
+    catalog?: BackendLaunchpadOptions,
   ): Promise<ModelSettings>;
   resolveThreadEnvironmentCwd(
     backend: AppServerBackendKind,
@@ -246,6 +247,7 @@ export interface RegistryHostPorts {
     serviceTier?: string;
     reasoningEffort?: string;
     fastMode?: boolean;
+    cyberAccessProgram?: StartThreadRequest["cyberAccessProgram"];
     mcpConnectionIds?: string[];
     mcpProviderServersEnabled?: boolean;
     codexSkillProfileId?: string;

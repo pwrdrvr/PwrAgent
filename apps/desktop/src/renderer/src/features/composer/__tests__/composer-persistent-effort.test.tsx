@@ -143,7 +143,7 @@ describe("composer Persistent effort", () => {
     ));
     await settle();
     expect(modelSettingsPill()).toHaveAttribute("data-effort", PERSISTENT);
-    expect(within(openModelSettings()).getByRole("radio", { name: "Fast" })).toHaveAttribute("aria-checked", "true");
+    expect(within(openModelSettings()).getByRole("button", { name: "Fast" })).toHaveAttribute("aria-pressed", "true");
   });
 
   it("shows a listed level, never a stale Persistent, once the catalog drops it", async () => {

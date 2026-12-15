@@ -599,8 +599,8 @@ export function TodoDispatchFacts(props: {
 
   const speed = target.speed;
   const speedTooltip = speed?.locked === "settings"
-    ? `Fast mode is turned off in Settings → Models${target.machine.key === LOCAL_DISPATCH_MACHINE ? "" : ` on ${machineName}`}.`
-    : speed?.locked === "model" ? "This model has no Fast mode." : undefined;
+    ? `Fast mode is off in Settings → Models${target.machine.key === LOCAL_DISPATCH_MACHINE ? "" : ` on ${machineName}`}.`
+    : undefined;
 
   const fitNote = !target.onOwner && target.fit && target.fit !== "kept" && ownerSettings
     ? FIT_NOTES[target.fit](

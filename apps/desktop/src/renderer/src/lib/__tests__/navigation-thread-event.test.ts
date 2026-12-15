@@ -2,6 +2,19 @@ import { expect, it } from "vitest";
 import type { NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
 import { applyCheckoutHibernationUpdate, applyNavigationThreadEvent } from "../navigation-thread-event";
 
+it("clears Cyber only for an explicit reset in a model settings event", () => {
+  const thread: NavigationThreadSummary = {
+    id: "thread", source: "codex", title: "Saved settings", titleSource: "explicit",
+    linkedDirectories: [], inbox: { inInbox: true }, cyberAccessProgram: "daybreakRed",
+  };
+  const update = (params: { cyberAccessProgram?: null }) => applyNavigationThreadEvent(thread, {
+    backend: "codex",
+    notification: { method: "thread/modelSettings/updated", params: { threadId: thread.id, fastMode: false, ...params } },
+  });
+  expect(update({}).cyberAccessProgram).toBe("daybreakRed");
+  expect(update({ cyberAccessProgram: null }).cyberAccessProgram).toBeUndefined();
+});
+
 it("applies status updates only to the destination repository when PR numbers overlap", () => {
   const fork: PrSummary = {
     provider: "github.com",

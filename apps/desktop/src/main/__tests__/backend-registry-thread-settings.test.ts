@@ -2723,6 +2723,66 @@ describe("DesktopBackendRegistry", () => {
     ), { numRuns: 25 });
   });
 
+  it("keeps a Blue thread usable when an automatic migration only offers Standard", async () => {
+    const thread = { backend: "codex" as const, threadId: "blue" };
+    const choice = { model: "source", cyberAccessProgram: "daybreakBlue" as const };
+    const overlayStore = createOverlayStoreMock({
+      overlays: { "codex:blue": { ...thread, ...choice, extraLinkedDirectories: [] } },
+    });
+    const codexClient = new MockBackendClient({
+      threads: [{
+        id: thread.threadId, source: "codex", title: "Blue", titleSource: "explicit",
+        linkedDirectories: [], createdAt: 1, model: choice.model,
+      }],
+      models: [
+        { id: "source", availableAccessPrograms: { cyber: ["standard", "daybreakBlue"] } },
+        { id: "target", availableAccessPrograms: { cyber: ["standard"] } },
+      ],
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient, overlayStore,
+      resolveProviderThreadModelMigrations: () => ({
+        codex: { revision: "move", model: "target", createdAt: 5 },
+      }),
+    });
+    try {
+      await registry.startTurn({ ...thread, input: [{ type: "text", text: "Continue" }] });
+      expect(codexClient.lastStartTurnParams).toMatchObject(choice);
+      const saved = await overlayStore.getThreadOverlayState(thread);
+      expect(saved).toMatchObject(choice);
+      expect(saved?.modelMigrationRevision).toBeUndefined();
+      await expect(registry.applyThreadModelMigration({ ...thread, threadCreatedAt: 1 }))
+        .resolves.toMatchObject({ status: "unavailable" });
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it("uses one catalog snapshot to check and save a migration even if the next refresh loses its target", async () => {
+    const thread = { backend: "codex" as const, threadId: "catalog" };
+    const overlayStore = createOverlayStoreMock();
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({}), overlayStore,
+      resolveProviderThreadModelMigrations: () => ({
+        codex: { revision: "move", model: "target", createdAt: 5 },
+      }),
+    });
+    const catalog = vi.spyOn(registry["modelCatalog"], "readModels")
+      .mockResolvedValue([{ id: "fallback", current: true }])
+      .mockResolvedValueOnce([{ id: "target" }])
+      .mockResolvedValueOnce([{ id: "target" }]);
+    try {
+      const result = await registry.applyThreadModelMigration({ ...thread, threadCreatedAt: 1, threadModel: "source" });
+      expect(result).toMatchObject({ status: "applied", model: "target" });
+      expect(await overlayStore.getThreadOverlayState(thread)).toMatchObject({
+        model: "target", modelMigrationRevision: "move",
+      });
+      expect(catalog).toHaveBeenCalledTimes(1);
+    } finally {
+      await registry.close();
+    }
+  });
+
   it("applies each provider thread migration once and lets a later revision supersede it", async () => {
     const overlayStore = createOverlayStoreMock();
     let migrations: Record<string, DesktopProviderThreadModelMigration> = {

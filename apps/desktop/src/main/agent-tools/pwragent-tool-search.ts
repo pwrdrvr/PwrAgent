@@ -4,6 +4,8 @@ import type { DynamicToolSpec } from "@pwrdrvr/codex-app-server-protocol/v2";
 import { agentToolFailure, agentToolSuccess, type AgentToolDefinition } from "./agent-tool-definition";
 import { AgentToolRouter, type AgentMcpTool } from "./agent-tool-router";
 import type { TokenMiserStore } from "../token-miser/token-miser-store";
+import { FORGE_PR_TOOL_OPERATIONS } from "../pr-status/forge-pr-tool-contract";
+import { FORGE_READ_OPERATIONS } from "../pr-status/forge-tool-contract";
 import { GET_CURRENT_TURN_INPUT_SOURCE } from "./current-turn-input-source-tool";
 
 export const PWRAGENT_TOOL_SEARCH = "tool_search";
@@ -209,13 +211,36 @@ function words(text: string): string[] {
   return text.toLowerCase().split(/[^a-z0-9]+/).filter((word) => word && !STOP_WORDS.has(word));
 }
 
+const forgeNames = new Set<string>([...FORGE_PR_TOOL_OPERATIONS, ...FORGE_READ_OPERATIONS]);
+
 function exactToolNames(query: string): string[] {
   return (query.toLowerCase().match(/[a-z0-9_.]+/g) ?? [])
-    .map((token) => token.replace(/^(?:tools\.|mcp__)/, "").replace(/^pwragent(?:__|\.)/, ""));
+    .map((token) => token.replace(/\.+$/, "").replace(/^(?:tools\.|mcp__)/, "").replace(/^pwragent(?:__|\.)/, ""));
 }
 
 function hasAnyWord(terms: ReadonlySet<string>, text: string): boolean {
   return words(text).some((word) => terms.has(word));
+}
+
+// Short CLI-style searches otherwise tie with stack and Factory operations.
+// Keep qualified queries (e.g. "create PR stack") in the general ranker.
+const prActions = new Map([
+  ["view", "get_pull_request"],
+  ["list", "list_pull_requests"],
+  ["create", "create_pull_request"],
+  ["edit", "update_pull_request"],
+  ["diff", "get_pull_request_diff"],
+  ["checks", "get_forge_status"],
+  ["status", "get_forge_status"],
+  ["merge", "merge_pull_request"],
+  ["comment", "add_issue_comment"],
+]);
+
+function preferredPrTool(query: string): string | undefined {
+  const match = /^(?:(?:gh|glab)\s+)?(?:pr|mr|pull request|merge request)\s+(\w+)$/i.exec(query.trim());
+  if (match) return prActions.get(match[1].toLowerCase());
+  const action = /^(\w+)\s+(?:pr|mr|pull request|merge request)$/i.exec(query.trim());
+  return action ? prActions.get(action[1].toLowerCase()) : undefined;
 }
 
 function preferredWaitTool(query: string): string | undefined {
@@ -306,7 +331,15 @@ function rankPwrAgentTools<T extends { name: string; description: string }, Defi
   // A named tool is a request, not a ranking hint. The 2026-10-01 Voice
   // manager turn asked for four names with limit 2, got two, then spent six
   // more searches recovering the rest. The limit caps only ranked matches.
-  const exact = new Map<string, T[]>(exactToolNames(query).map((name) => [name, []]));
+  // A short PR action identifies a single operation. Never substitute a
+  // Factory or stack mutation when that operation is missing from the catalog.
+  const prTool = preferredPrTool(query);
+  if (prTool) {
+    const match = tools.find((tool) => tool.name === prTool);
+    return match ? [definitionFor(match, "ranked")] : [];
+  }
+  const requested = exactToolNames(query);
+  const exact = new Map<string, T[]>(requested.map((name) => [name, []]));
   const remaining: T[] = [];
   for (const tool of tools) {
     const matches = exact.get(tool.name);
@@ -314,6 +347,9 @@ function rankPwrAgentTools<T extends { name: string; description: string }, Defi
     else remaining.push(tool);
   }
   const result = [...exact.values()].flatMap((matches) => matches.map((tool) => definitionFor(tool, "exact")));
+  // Pure forge lookups need no ranked fill, even for a stale tool name.
+  // Mixed queries still use the remaining words to discover related tools.
+  if (requested.length && requested.every((name) => forgeNames.has(name))) return result;
   const bounded = Math.min(5, Math.max(1, Number.isFinite(limit) ? Math.trunc(limit) : 3));
   if (result.length >= bounded) return result;
 

@@ -15,8 +15,17 @@ import { autoFixReviewFindingsPrompt, orderReviewItems } from "../../shared/revi
 
 export type ReviewAutoFixThread = { backend: AppServerBackendKind; threadId: string };
 
+type ReviewSuccess = (text: string | undefined, fix: boolean) => void;
+
 /** One review start on a thread, armed or not. */
-type Start = { autoFix: boolean; turnId?: string; landedTurnId?: string; landed?: boolean };
+type Start = {
+  autoFix: boolean;
+  turnId?: string;
+  landedTurnId?: string;
+  landed?: boolean;
+  continuation?: string;
+  onSuccess?: ReviewSuccess;
+};
 
 /** One review start: accepted with the backend's turn id, or refused. */
 export type ReviewAutoFixStart = {
@@ -35,17 +44,19 @@ function threadKey(thread: ReviewAutoFixThread): string {
  * sub-agent. So a landed review is matched to its start by turn id.
  *
  * Every start is recorded, armed or not, so a review that will not fix is
- * known as such. Only a review that lands before its start returns, while
- * the start has no turn id yet, is matched to the thread's oldest pending
- * start instead.
+ * known as such. For early artifacts the oldest pending start normally
+ * owns the handoff. When a continuation is pending, wait for acceptance
+ * to identify the owner before choosing the action.
  *
  * Held in memory only. A review is a turn of this owner's app server, and an
  * app restart ends it, so a start has nothing to outlive.
  */
 export class ReviewAutoFixArming {
   private readonly starts = new Map<string, Start[]>();
+  /** Early results belong to a turn, not whichever start responds first. */
+  private readonly provisional = new Map<string, Map<string, ReviewSuccess>>();
   /** Turns that ended while a start on the same thread had no turn id yet. */
-  private readonly endedWhilePending = new Map<string, Set<string>>();
+  private readonly endedWhilePending = new Map<string, Map<string, boolean>>();
 
   /** Called when a thread's armed reviews change, so viewers can refresh. */
   constructor(private readonly onArmedChange: (thread: ReviewAutoFixThread) => void = () => {}) {}
@@ -66,6 +77,8 @@ export class ReviewAutoFixArming {
       .find((entry) => entry.turnId === turnId && entry.autoFix && !entry.landed);
     if (!start) return false;
     start.autoFix = false;
+    // Do not proceed past a repair the operator explicitly stopped.
+    start.continuation = undefined;
     this.onArmedChange(thread);
     return true;
   }
@@ -85,9 +98,9 @@ export class ReviewAutoFixArming {
    * must stay. An accepted start ends every earlier accepted start on the
    * thread, because a thread runs one review at a time.
    */
-  starting(thread: ReviewAutoFixThread, afterReview: ReviewAfterAction | undefined): ReviewAutoFixStart {
+  starting(thread: ReviewAutoFixThread, afterReview: ReviewAfterAction | undefined, continuation?: string): ReviewAutoFixStart {
     const key = threadKey(thread);
-    const start: Start = { autoFix: afterReview === "auto-fix" };
+    const start: Start = { continuation, autoFix: afterReview === "auto-fix" };
     let settled = false;
     this.replace(key, [...(this.starts.get(key) ?? []), start]);
     return {
@@ -96,12 +109,23 @@ export class ReviewAutoFixArming {
         settled = true;
         const current = this.starts.get(key) ?? [];
         if (!current.includes(start)) return;
+        // Keep other candidates until the last pending start settles.
+        const candidates = this.provisional.get(key);
+        const result = candidates?.get(turnId);
+        candidates?.delete(turnId);
+        if (result) {
+          start.onSuccess = result;
+          start.landed = true;
+        }
         const ended = this.endedWhilePending.get(key);
-        if (ended?.delete(turnId)) {
+        if (ended?.has(turnId)) {
           // The turn already ended before the start response arrived; drop it
           // instead of arming a dead turn.
           const remaining = current.filter((entry) => entry !== start);
           this.replace(key, remaining);
+          if (ended.get(turnId)) {
+            start.onSuccess?.(start.continuation, start.autoFix);
+          }
           return;
         }
         // This review is now the thread's one running review, so earlier
@@ -122,13 +146,15 @@ export class ReviewAutoFixArming {
 
   /**
    * A review artifact landed on the thread in `turnId`. True once, for a
-   * review started with auto-fix. A landed start stays recorded until its
+   * review needing immediate auto-fix. With a continuation, the successful
+   * terminal owns dispatch instead. A landed start stays recorded until its
    * turn ends, so its turn id never falls through to another start.
    */
   takeOnCompletion(
     thread: ReviewAutoFixThread,
     turnId: string | undefined,
     relatedTurnId?: string,
+    onSuccess?: Start["onSuccess"],
   ): boolean {
     return this.tracking(thread, () => {
       const key = threadKey(thread);
@@ -144,31 +170,51 @@ export class ReviewAutoFixArming {
         ?? (relatedTurnId === undefined ? undefined : starts.find((entry) => matchesTurn(entry, relatedTurnId)))
         ?? starts.find((entry) => entry.turnId === undefined && !entry.landed);
       if (!start || start.landed) return false;
+      const landedId = relatedTurnId ?? turnId;
+      if (start.turnId === undefined && onSuccess && landedId !== undefined
+        && (this.provisional.get(key)?.has(landedId)
+          || starts.some((entry) => entry.turnId === undefined && entry.continuation))) {
+        const candidates = this.provisional.get(key) ?? new Map<string, ReviewSuccess>();
+        if (!candidates.has(landedId)) candidates.set(landedId, onSuccess);
+        this.provisional.set(key, candidates);
+        return false;
+      }
       start.landed = true;
       if (start.turnId === undefined) {
-        const landedId = relatedTurnId ?? turnId;
         if (landedId !== undefined) start.landedTurnId = landedId;
+      }
+      // A continuation requires a valid artifact AND successful termination.
+      // Keep both the fix and the next step behind that boundary.
+      if (start.continuation && onSuccess) {
+        start.onSuccess = onSuccess;
+        return false;
       }
       return start.autoFix;
     });
   }
 
   /**
-   * A turn ended on the thread. A review's start is no longer needed once
-   * its turn ends: it landed, failed, or was interrupted. Matching by turn id
-   * already keeps an ended review from fixing, so this only frees it.
+   * Consume the start before dispatch so repeated terminals cannot resume it
+   * twice. If acceptance is still pending, retain its terminal outcome.
    */
-  turnEnded(thread: ReviewAutoFixThread, turnId: string): void {
+  turnEnded(thread: ReviewAutoFixThread, turnId: string, succeeded = false): void {
     const key = threadKey(thread);
     this.tracking(thread, () => {
-      const remaining = (this.starts.get(key) ?? []).filter((start) => start.turnId !== turnId);
+      const current = this.starts.get(key) ?? [];
+      const finished = current.find((start) => start.turnId === turnId);
+      const remaining = current.filter((start) => start.turnId !== turnId);
       if (remaining.some((start) => start.turnId === undefined)) {
-        const ended = this.endedWhilePending.get(key) ?? new Set<string>();
-        ended.add(turnId);
+        const ended = this.endedWhilePending.get(key) ?? new Map<string, boolean>();
+        if (!ended.has(turnId)) ended.set(turnId, succeeded);
         this.endedWhilePending.set(key, ended);
       }
       this.replace(key, remaining);
+      if (succeeded && finished) finished.onSuccess?.(finished.continuation, finished.autoFix);
     });
+  }
+
+  onThreadArchived(thread: ReviewAutoFixThread): void {
+    this.tracking(thread, () => this.replace(threadKey(thread), []));
   }
 
   private replace(key: string, starts: Start[]): void {
@@ -176,6 +222,7 @@ export class ReviewAutoFixArming {
     else this.starts.delete(key);
     if (!starts.some((start) => start.turnId === undefined)) {
       this.endedWhilePending.delete(key);
+      this.provisional.delete(key);
     }
   }
 }
@@ -372,6 +419,7 @@ export type ReviewAutoFixDispatcherDeps = {
   ) => Promise<{ status: string }>;
   recordRun: (thread: ReviewAutoFixThread, reviewId: string, event: ReviewAutoFixRunEvent) => void;
   onHeld?: (thread: ReviewAutoFixThread, reason: string) => void;
+  onContinuationBlocked?: (thread: ReviewAutoFixThread, message: string) => void;
   onSendFailed?: (thread: ReviewAutoFixThread, reason: string) => void;
   now?: () => number;
 };
@@ -383,6 +431,7 @@ type HandoffSuspension = {
 };
 
 type PendingAutoFix = {
+  continuation?: string;
   id: string;
   thread: ReviewAutoFixThread;
   forgeScopes: readonly ForgeWakeScope[];
@@ -445,6 +494,7 @@ export class ReviewAutoFixDispatcher {
   private readonly byRepository = new Map<string | undefined, ForgeWakeScope>();
   private readonly byRepairThread = new Map<string, Set<PendingAutoFix>>();
   private readonly endedTurnsByThread = new Map<string, Set<string>>();
+  private readonly awaitingFix = new Map<string, Map<string, string>>();
   private readonly submittedReviewIds = new Set<string>();
   private readonly now: () => number;
   private forgeWakeSequence = 0;
@@ -452,6 +502,55 @@ export class ReviewAutoFixDispatcher {
 
   constructor(private readonly deps: ReviewAutoFixDispatcherDeps) {
     this.now = deps.now ?? Date.now;
+  }
+
+  onSuccessfulReview(review: ThreadReview, reviewTurnId: string | undefined, text: string | undefined, fix: boolean): void {
+    if (this.disposed || review.couldNotRun || this.deps.isThreadArchived(review)) return;
+    if (fix && reviewAutoFixMessage(review)) {
+      void this.dispatch(review.id, { thread: review, reviewTurnId, continuation: text });
+    } else if (text) {
+      this.resume(review, text);
+    }
+  }
+
+  onFixQueue(thread: ReviewAutoFixThread, id: string, status: string, terminalStatus?: string): void {
+    if (status !== "terminal" && status !== "cancelled" && status !== "failed") return;
+    const text = this.takeContinuation(thread, id);
+    if (text && status === "terminal" && terminalStatus === "turn/completed") this.resume(thread, text);
+  }
+
+  private takeContinuation(thread: ReviewAutoFixThread, id: string): string | undefined {
+    const key = threadKey(thread);
+    const fixes = this.awaitingFix.get(key);
+    const text = fixes?.get(id);
+    if (fixes?.delete(id) && !fixes.size) this.awaitingFix.delete(key);
+    return text;
+  }
+
+  private dispatchBlocked(thread: ReviewAutoFixThread, text: string | undefined, needsFix: boolean): boolean {
+    const policy = evaluateDesktopProviderAutomationPolicy({
+      provider: thread.backend, callerOrigin: "automation",
+    });
+    if (policy.decision !== "require_human_dispatch") return false;
+    if (!text) return true;
+    const next = needsFix ? "Run Auto-fix manually, then send" : "Send";
+    this.deps.onContinuationBlocked?.(thread,
+      `The review continuation requires manual dispatch on ${thread.backend}. ${next} this instruction in this thread: ${text}`);
+    return true;
+  }
+
+  private resume(thread: ReviewAutoFixThread, text: string): void {
+    if (this.disposed || this.deps.isThreadArchived(thread)) return;
+    if (this.dispatchBlocked(thread, text, false)) return;
+    // Ordinary queued automation, with no Auto-fix origin to re-trigger this handoff.
+    void this.deps.submitTurn({
+      backend: thread.backend, threadId: thread.threadId,
+      origin: "automation", messageOrigin: { kind: "pwragent" },
+      input: [{ type: "text", text }],
+    }).catch((error) => {
+      this.deps.onSendFailed?.(thread, String(error));
+      this.deps.onContinuationBlocked?.(thread, `Could not start the review continuation. Send this instruction manually: ${text}`);
+    });
   }
 
   onReviewLanded(id: string, thread: ReviewAutoFixThread, reviewTurnId: string | undefined): void {
@@ -537,8 +636,10 @@ export class ReviewAutoFixDispatcher {
 
   onThreadArchived(thread: ReviewAutoFixThread): void {
     if (this.disposed) return;
-    this.endedTurnsByThread.delete(threadKey(thread));
-    for (const pending of [...this.byThread.get(threadKey(thread)) ?? []]) {
+    const key = threadKey(thread);
+    this.endedTurnsByThread.delete(key);
+    this.awaitingFix.delete(key);
+    for (const pending of [...this.byThread.get(key) ?? []]) {
       if (this.isCurrent(pending)) this.cancelReview(pending);
     }
   }
@@ -547,6 +648,7 @@ export class ReviewAutoFixDispatcher {
     this.disposed = true;
     this.endedTurnsByThread.clear();
     this.submittedReviewIds.clear();
+    this.awaitingFix.clear();
     for (const pending of [...this.pending.values()]) this.forget(pending);
   }
 
@@ -632,7 +734,7 @@ export class ReviewAutoFixDispatcher {
     }
   }
 
-  async dispatch(id: string, landed?: { thread: ReviewAutoFixThread; reviewTurnId?: string }): Promise<void> {
+  async dispatch(id: string, landed?: { thread: ReviewAutoFixThread; reviewTurnId?: string; continuation?: string }): Promise<void> {
     if (this.disposed || this.submittedReviewIds.has(id)) return;
     const existing = this.pending.get(id);
     if (existing?.checking) {
@@ -647,6 +749,7 @@ export class ReviewAutoFixDispatcher {
         return;
       }
       pending ??= this.track(review);
+      pending.continuation ??= landed?.continuation;
       pending.cancelStackRetry?.();
       pending.cancelStackRetry = undefined;
       pending.checking = true;
@@ -665,10 +768,17 @@ export class ReviewAutoFixDispatcher {
       }
     } catch (error) {
       if (this.disposed || (pending && !this.isCurrent(pending))) return;
-      if (pending) this.forget(pending);
+      if (pending) {
+        this.takeContinuation(pending.thread, id);
+        this.forget(pending);
+      }
       const reason = error instanceof Error ? error.message : String(error);
       const review = this.deps.getReview(id);
       if (!review) return;
+      if (pending?.continuation) {
+        this.deps.onContinuationBlocked?.(review,
+          `Auto-fix could not start. Resolve the findings, then send this instruction manually: ${pending.continuation}`);
+      }
       this.deps.onSendFailed?.(review, reason);
       this.deps.recordRun(review, id, { kind: "sendFailed", reason, at: this.now() });
     } finally {
@@ -746,11 +856,7 @@ export class ReviewAutoFixDispatcher {
       this.cancelReview(pending);
       return;
     }
-    const providerPolicy = evaluateDesktopProviderAutomationPolicy({
-      provider: current.backend,
-      callerOrigin: "automation",
-    });
-    if (providerPolicy.decision === "require_human_dispatch") {
+    if (this.dispatchBlocked(current, pending.continuation, true)) {
       this.cancelReview(pending);
       return;
     }
@@ -771,6 +877,13 @@ export class ReviewAutoFixDispatcher {
       origin: "automation",
       messageOrigin: latest.messageOrigin,
     };
+    // The queue may publish a terminal before submission returns.
+    if (pending.continuation) {
+      const key = threadKey(pending.thread);
+      const fixes = this.awaitingFix.get(key) ?? new Map<string, string>();
+      fixes.set(id, pending.continuation);
+      this.awaitingFix.set(key, fixes);
+    }
     if (this.deps.readStackHold) {
       // Keep ownership until admission. A queued start could otherwise
       // outlive the observation that cleared the gate.
@@ -788,6 +901,7 @@ export class ReviewAutoFixDispatcher {
       });
       if (this.disposed || !this.isCurrent(pending)) return;
       if (result.status === "busy") {
+        this.takeContinuation(pending.thread, id);
         this.recordBusy(pending, admissionHold, forgeSnapshot);
         return;
       }

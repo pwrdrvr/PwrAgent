@@ -1,5 +1,6 @@
 import { readFactoryContinuationWorktreeHead } from "../factory/factory-continuation-worktree-head";
 import type { WorkflowHandler } from "../agent-tools/pwragent-workflow-graph-agent-tools";
+import { isDaybreak, isRetiredDaybreakAlias, modelCyberPrograms, threadCyberProgram } from "@pwragent/shared/codex-daybreak";
 import type { ScriptHandler } from "../agent-tools/pwragent-script-agent-tools";
 import { PendingServerRequests } from "./pending-server-requests";
 import { unwrapAutomaticTokenMiserCommand } from "@pwragent/shared/command-action-labels";
@@ -680,7 +681,7 @@ import {
 } from "../agent-tools/agent-tool-router";
 import { buildTokenMiserToolDefinitions } from "../agent-tools/token-miser-agent-tools";
 import { buildFileOutlineTool } from "../agent-tools/file-outline-tool";
-import { buildPwrAgentCapabilityOrientation, CREATE_JOB_MONITOR, FILE_OUTLINE, ORIENTED_PWRAGENT_TOOLS } from "../agent-tools/pwragent-capability-orientation";
+import { allowsForgeHint, buildPwrAgentCapabilityOrientation, CAPABILITY_PROMPT_TOOLS, CREATE_JOB_MONITOR, FILE_OUTLINE } from "../agent-tools/pwragent-capability-orientation";
 import { VOICE_MANAGER_AGENT_NAME } from "../../shared/native-voice";
 import {
   buildPwrAgentToolSearchDefinition,
@@ -5033,6 +5034,7 @@ export class DesktopBackendRegistry {
         reasoningEffort: overlay?.reasoningEffort ?? thread.reasoningEffort,
         serviceTier: overlay?.serviceTier ?? thread.serviceTier,
         fastMode: overlay?.fastMode ?? thread.fastMode,
+        cyberAccessProgram: threadCyberProgram(overlay, thread),
         linkedDirectories: dedupeLinkedDirectoriesByNormalizedIdentity([
           ...thread.linkedDirectories,
           ...(overlay?.extraLinkedDirectories ?? []),
@@ -5999,15 +6001,18 @@ export class DesktopBackendRegistry {
     const defaults = this.resolveProviderModelDefaultsFn();
     const showBackendDefaults = backend !== "codex" || this.codexOpenAiProviderEnabled;
     const captureEnabled = process.platform !== "win32"
-      && ["codex", "claude", "acp:antigravity"].includes(backend)
+      && ["codex", "claude", "acp:antigravity", "acp:opencode"].includes(backend)
       && this.resolveTokenMiserBoundedCommands();
     const legacyAutomaticEnabled = process.platform !== "win32"
-      && (backend === "claude" || backend === "acp:antigravity")
+      && (backend === "claude" || backend === "acp:antigravity" || backend === "acp:opencode")
       && this.resolveTokenMiserEnabledFn();
     return {
       modelDefaults: showBackendDefaults ? defaults[backend] : undefined,
       modelProviderDefaults: Object.fromEntries(Object.entries(defaults)
-        .filter(([key]) => (showBackendDefaults && key === backend) || (backend === "codex" && key.startsWith("codex-provider:")))),
+        .filter(([key]) =>
+          (showBackendDefaults && key === backend)
+          || (backend === "codex" && key.startsWith("codex-provider:"))
+          || (backend === "acp:opencode" && key.startsWith("opencode-provider:")))),
       ...(backend === "codex" || captureEnabled || legacyAutomaticEnabled ? {
         tokenMiser: {
           enabled: captureEnabled || this.resolveTokenMiserEnabledFn(),
@@ -8067,7 +8072,7 @@ export class DesktopBackendRegistry {
       backend,
       threadId: request.threadId,
     });
-    const tokenMiserState = backend === "acp:antigravity"
+    const tokenMiserState = backend === "acp:antigravity" || backend === "acp:opencode"
       ? await this.readAutomaticTokenMiserState(backend, request.threadId)
       : { tokenMiserEnabled: false };
     const source = { backend, threadId: request.threadId };
@@ -10011,7 +10016,7 @@ export class DesktopBackendRegistry {
   /** Cards whose stored row live state replaces: unpersisted gates and held sub-agent usage. */
   private liveSubAgentMonitorIds(backend: AppServerBackendKind, threadId: string): string[] {
     const liveTaskMonitorIds = this.subAgentMonitorService.liveTaskMonitorUsageIds?.(backend, threadId) ?? [];
-    if (backend !== "codex" && backend !== "claude" && backend !== "acp:antigravity") {
+    if (backend !== "codex" && backend !== "claude" && backend !== "acp:antigravity" && backend !== "acp:opencode") {
       return liveTaskMonitorIds;
     }
     const liveTokenMiserIds = this.threadUsageLedger.listLiveTokenMiserSubAgents(threadId, backend)
@@ -11314,6 +11319,7 @@ export class DesktopBackendRegistry {
     serviceTier?: string;
     reasoningEffort?: string;
     fastMode?: boolean;
+    cyberAccessProgram?: StartThreadRequest["cyberAccessProgram"];
     mcpConnectionIds?: string[];
     mcpProviderServersEnabled?: boolean;
     codexSkillProfileId?: string;
@@ -12367,6 +12373,9 @@ export class DesktopBackendRegistry {
         if (!client.forkThread) {
           throw new Error("Selected backend does not support thread/fork.");
         }
+        if (request.cyberAccessProgram !== undefined && !client.updateThreadMetadata) {
+          throw new Error("This Codex version cannot save Daybreak settings on a fork.");
+        }
         const sourceHasPdfMcpToolCatalog = this.hasPdfMcpToolCatalog(sourceOverlay);
         pdfMcpRegistration =
           sourceHasPdfMcpToolCatalog && this.resolvePdfAnalysisEnabledFn()
@@ -12461,6 +12470,12 @@ export class DesktopBackendRegistry {
           skillExclusions: sourceOverlay?.codexSkillProfile?.hiddenSkills,
           ...(codexThreadConfig ? { config: codexThreadConfig } : {}),
         }, pending, codexEnvironmentStartupFailure));
+        if (request.cyberAccessProgram !== undefined) {
+          await client.updateThreadMetadata!({
+            threadId: result.threadId,
+            daybreakEnabled: isDaybreak(request.cyberAccessProgram),
+          });
+        }
         pdfMcpRegistration?.bindThread(result.threadId);
         agentToolsMcpRegistration?.bindThread(result.threadId);
       } catch (error) {
@@ -12561,6 +12576,7 @@ export class DesktopBackendRegistry {
         modelSettings.reasoningEffort !== undefined ||
         modelSettings.serviceTier !== undefined ||
         modelSettings.fastMode !== undefined ||
+        modelSettings.cyberAccessProgram !== undefined ||
         currentMigration !== undefined
       ) {
         await this.overlayStore.setThreadModelSettings({
@@ -15605,6 +15621,10 @@ export class DesktopBackendRegistry {
             overlay?.tokenMiserEnabled,
           );
         }
+        const turnModel = migrationApplied ? overlay?.model : params.model ?? overlay?.model;
+        if (isRetiredDaybreakAlias(turnModel ?? this.getCachedThreadSummary(params)?.model)) {
+          throw new Error("Replace this Daybreak alias with a named model and select Cyber access in the model picker.");
+        }
         // Permission/agent changes above own the lifecycle boundary. Everything
         // here uses that resulting overlay; only input preparation needs the PDF
         // bridge result, and only config inventory needs the resolved cwd.
@@ -15647,9 +15667,8 @@ export class DesktopBackendRegistry {
           ...(this.codexOpenAiProviderEnabled ? {} : {
             codexModelProviderId: this.codexClient.modelProviderForThread?.(params.threadId),
           }),
-          model: migrationApplied
-            ? overlay?.model
-            : params.model ?? overlay?.model,
+          model: turnModel,
+          cyberAccessProgram: overlay?.cyberAccessProgram,
           serviceTier: params.serviceTier ?? overlay?.serviceTier,
           reasoningEffort: migrationApplied
             ? overlay?.reasoningEffort
@@ -15673,6 +15692,18 @@ export class DesktopBackendRegistry {
             ...params.collaborationMode,
             settings: { ...collaboration, model: routed.model, reasoningEffort: routed.reasoningEffort },
           };
+        }
+        // Codex applies collaboration settings last, including any routed override.
+        const dispatchModel = dispatchCollaborationMode?.settings?.model?.trim() || turnParams.model?.trim();
+        if (isRetiredDaybreakAlias(dispatchModel)) {
+          throw new Error("Replace the Daybreak alias with a named model before starting this turn.");
+        }
+        if (turnParams.cyberAccessProgram !== undefined && dispatchModel !== settings.model) {
+          const options = await this.getBackendLaunchpadOptions(params.backend, "model-override-admission");
+          resolveModelSettingsFromOptions(params.backend, options, {
+            model: dispatchModel,
+            cyberAccessProgram: turnParams.cyberAccessProgram,
+          });
         }
         input = preparedInput.input;
         pdfAttachments = preparedInput.pdfAttachments;
@@ -15950,7 +15981,19 @@ export class DesktopBackendRegistry {
       persistModel: () => this.overlayStore.setThreadModelSettings({
         backend: params.backend,
         threadId: result.threadId,
-        ...preferenceSettings,
+        // Compare at the write, including edits made while waiting for Codex.
+        expectedPreferences: {
+          modelSettingsManuallyUpdatedAt: overlay?.modelSettingsManuallyUpdatedAt,
+          model: overlay?.model,
+          reasoningEffort: overlay?.reasoningEffort,
+          serviceTier: overlay?.serviceTier,
+          fastMode: overlay?.fastMode,
+          cyberAccessProgram: overlay?.cyberAccessProgram,
+        },
+        model: preferenceSettings.model,
+        reasoningEffort: preferenceSettings.reasoningEffort,
+        serviceTier: preferenceSettings.serviceTier,
+        fastMode: preferenceSettings.fastMode,
       }),
       persistExecutionMode: () => this.overlayStore.setThreadExecutionMode({
         backend: params.backend,
@@ -17952,7 +17995,7 @@ export class DesktopBackendRegistry {
             backend: acpBackend,
             content: promptPayload.promptContent,
             interjectionId: params.requestId,
-            ...(acpBackend === "acp:grok" || acpBackend === "acp:antigravity"
+            ...(acpBackend === "acp:grok" || acpBackend === "acp:antigravity" || acpBackend === "acp:opencode"
               ? { expectedTurnId: params.expectedTurnId }
               : {}),
             ...(rejectIfCompacting ? { rejectIfCompacting: true } : {}),
@@ -21097,12 +21140,22 @@ export class DesktopBackendRegistry {
     backend: AppServerBackendKind,
     settings: ModelSettings,
     callerReason: BackendModelCatalogCallerReason = "thread-start-defaults",
+    catalog?: BackendLaunchpadOptions,
   ): Promise<ModelSettings> {
     // Preserve OpenAI settings when reading a stored draft or thread. The
     // proxy substitution belongs to launch admission and view projection.
     if (backend === "codex" && !this.codexOpenAiProviderEnabled
       && navigationLaunchpadProviderKey({ backend, ...settings }) === "codex") return settings;
-    const options = await this.getBackendLaunchpadOptions(backend, callerReason);
+    const options = catalog ?? await this.getBackendLaunchpadOptions(backend, callerReason);
+    // Keep a stale selection editable when opening a saved draft. Admission
+    // still checks the owner's live catalog before starting any thread.
+    if (backend === "codex" && callerReason === "launchpad-defaults"
+      && (isRetiredDaybreakAlias(settings.model) || settings.cyberAccessProgram !== undefined)) {
+      const model = options?.models?.find((candidate) => candidate.id === settings.model);
+      if (!model || !modelCyberPrograms(model).includes(settings.cyberAccessProgram ?? "standard")) {
+        return { model: settings.model, reasoningEffort: settings.reasoningEffort, cyberAccessProgram: settings.cyberAccessProgram };
+      }
+    }
     const resolved = resolveModelSettingsFromOptions(backend, options, settings);
     return this.applyCodexFastPolicy(backend, resolved);
   }
@@ -21606,8 +21659,10 @@ export class DesktopBackendRegistry {
     if (!mcp && !catalog) return undefined;
     const monitor = (mcp || catalog?.includes(CREATE_JOB_MONITOR)) && await this.isJobMonitorCreationEnabled(params);
     const search = mcp || (catalog?.includes(PWRAGENT_TOOL_SEARCH) && isAgentToolAdvertisedLocally(PWRAGENT_TOOL_SEARCH));
+    const forgePolicy = this.forgeToolBridge.resolveForgeToolPolicy();
     return buildPwrAgentCapabilityOrientation(
       (name) => isAgentToolAdvertisedLocally(name)
+        && allowsForgeHint(name, forgePolicy)
         && (mcp || catalog?.includes(name) === true)
         && (name !== FILE_OUTLINE || this.fileOutlineEnabled)
         && (name !== CREATE_JOB_MONITOR || monitor === true),
@@ -22650,7 +22705,7 @@ export class DesktopBackendRegistry {
               : {}),
           }, codexStatusSequence, codexStartDelivery);
           if (
-            (backend === "codex" || backend === "claude" || backend === "acp:antigravity")
+            (backend === "codex" || backend === "claude" || backend === "acp:antigravity" || backend === "acp:opencode")
             && (
               notification.method === "turn/completed"
               || notification.method === "turn/failed"
@@ -23200,6 +23255,7 @@ export class DesktopBackendRegistry {
         reasoningEffort: overlay?.reasoningEffort ?? thread.reasoningEffort,
         serviceTier: overlay?.serviceTier ?? thread.serviceTier,
         fastMode: overlay?.fastMode ?? thread.fastMode,
+        cyberAccessProgram: threadCyberProgram(overlay, thread),
         linkedDirectories: dedupeLinkedDirectoriesByNormalizedIdentity(
           thread.linkedDirectories,
         ),
@@ -23338,6 +23394,7 @@ export class DesktopBackendRegistry {
             ? { serviceTier: pendingThread.serviceTier }
             : {}),
           ...(pendingThread.fastMode !== undefined ? { fastMode: pendingThread.fastMode } : {}),
+          ...(pendingThread.cyberAccessProgram ? { cyberAccessProgram: pendingThread.cyberAccessProgram } : {}),
           ...(pendingThread.acpRuntime !== undefined
             ? { acpRuntime: pendingThread.acpRuntime }
             : {}),
@@ -26206,7 +26263,7 @@ export class DesktopBackendRegistry {
         && this.resolveTokenMiserBoundedCommands()
         && (threadOverride ?? this.resolveTokenMiserDefaultEnabledFn());
     }
-    if (backend === "claude" || backend === "acp:antigravity") {
+    if (backend === "claude" || backend === "acp:antigravity" || backend === "acp:opencode") {
       return process.platform !== "win32"
         && (this.resolveTokenMiserBoundedCommands() || this.resolveTokenMiserEnabledFn())
         && (threadOverride ?? this.resolveTokenMiserDefaultEnabledFn());
@@ -26223,7 +26280,10 @@ export class DesktopBackendRegistry {
     );
   }
 
-  private async readAutomaticTokenMiserState(backend: "claude" | "acp:antigravity", threadId: string) {
+  private async readAutomaticTokenMiserState(
+    backend: "claude" | "acp:antigravity" | "acp:opencode",
+    threadId: string,
+  ) {
     const override = await this.resolveTokenMiserThreadOverride(backend, threadId);
     return {
       tokenMiserEnabled: this.resolveAutomaticTokenMiserEnabled(backend, override),
@@ -28764,7 +28824,7 @@ export class DesktopBackendRegistry {
     }
     let pendingCommandConfirmation: Promise<void> | undefined;
     if (!event.federationTarget
-      && (event.backend === "acp:antigravity" || event.backend === "codex")
+      && (event.backend === "acp:antigravity" || event.backend === "acp:opencode" || event.backend === "codex")
       && notification.method === "item/completed"
       && this.automaticCommandTokenMiser) {
       const item = readRecord(notification.params.item);
@@ -28780,7 +28840,7 @@ export class DesktopBackendRegistry {
           toolUseId: item.id,
           output: readOptionalString(item.aggregatedOutput) ?? readOptionalString(readRecord(item.data)?.output),
           rejected: item.status === "declined" || item.status === "cancelled",
-          deferIfOutputMissing: automaticBackend === "codex",
+          deferIfOutputMissing: automaticBackend === "codex" || automaticBackend === "acp:opencode",
         }).then(() => undefined).catch((error) => {
           backendRegistryLog.warn("Could not confirm automatic Token Miser command", {
             backend: automaticBackend,
@@ -28806,7 +28866,7 @@ export class DesktopBackendRegistry {
       || notification.method === "turn/failed" || notification.method === "turn/cancelled";
     const automaticDrainThreadId = !event.federationTarget
       && (
-        (event.backend === "acp:antigravity"
+        ((event.backend === "acp:antigravity" || event.backend === "acp:opencode")
           && (
             notification.method === "thread/contextWindow/updated"
             || notification.method === "turn/started"
@@ -28825,6 +28885,7 @@ export class DesktopBackendRegistry {
     const automaticBackend = event.backend === "codex"
       || event.backend === "claude"
       || event.backend === "acp:antigravity"
+      || event.backend === "acp:opencode"
       ? event.backend
       : undefined;
     let automaticEndTurn: { threadId: string; turnId: string } | undefined;
@@ -28986,7 +29047,7 @@ export class DesktopBackendRegistry {
   ): Promise<void> {
     this.codexRuntimeSupervisor.trackLiveCodexToolItem(event);
     if (
-      (event.backend === "codex" || event.backend === "claude" || event.backend === "acp:antigravity")
+      (event.backend === "codex" || event.backend === "claude" || event.backend === "acp:antigravity" || event.backend === "acp:opencode")
       && event.notification.method === "turn/started"
     ) {
       const notification = event.notification as {
@@ -29895,7 +29956,7 @@ function codexCapabilityToolNames(
 ): string[] {
   return catalog.flatMap((entry) => entry.type === "namespace" && entry.name === PWRAGENT_TOOL_NAMESPACE
     ? entry.tools.filter(({ name }) => (
-      ORIENTED_PWRAGENT_TOOLS.has(name)
+      CAPABILITY_PROMPT_TOOLS.has(name)
       || name === PWRAGENT_TOOL_SEARCH
       || name === "research_start"
       || name.startsWith("resource_checkout_")

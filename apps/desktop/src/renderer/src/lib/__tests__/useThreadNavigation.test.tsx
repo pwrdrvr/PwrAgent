@@ -13388,6 +13388,7 @@ describe("useThreadNavigation", () => {
               model: "gpt-5.5",
               reasoningEffort: "high",
               fastMode: true,
+              cyberAccessProgram: "daybreakBlue",
             },
           },
         });
@@ -13420,6 +13421,14 @@ describe("useThreadNavigation", () => {
       expect(result.current.selectedThread?.reasoningEffort).toBe("high");
       expect(result.current.selectedThread?.fastMode).toBe(false);
     });
+    expect(result.current.selectedThread?.cyberAccessProgram).toBe("daybreakBlue");
+    await act(async () => {
+      for (const listener of listeners) listener({
+        backend: "codex",
+        notification: { method: "thread/modelSettings/updated", params: { threadId: "thread-1", cyberAccessProgram: null } },
+      });
+    });
+    expect(result.current.selectedThread?.cyberAccessProgram).toBeUndefined();
     // Push-driven patch — no full snapshot re-fetch.
   });
 
@@ -13833,6 +13842,13 @@ describe("useThreadNavigation", () => {
       threadId: "thread-1",
       model: "gpt-5.6-sol",
       reasoningEffort: "ultra",
+    });
+
+    await act(async () => {
+      await result.current.setThreadModelSettings(result.current.selectedThread!, { cyberAccessProgram: undefined });
+    });
+    expect(JSON.parse(JSON.stringify(setThreadModelSettings.mock.calls.at(-1)?.[0]))).toEqual({
+      backend: "codex", threadId: "thread-1", resetCyberAccess: true,
     });
   });
 

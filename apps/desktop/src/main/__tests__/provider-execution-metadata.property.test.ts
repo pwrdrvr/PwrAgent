@@ -51,6 +51,7 @@ it("materializes metadata per model in a private disposable catalog without disa
 
 it("verifies discovery only after the provider accepts schemas, invokes the selected fixture, and returns its marker", async () => {
   const requests: Record<string, unknown>[] = [];
+  let chatCompletionsRequests = 0;
   let marker: string | undefined;
   const response = (output: unknown[]) => new Response(JSON.stringify({ status: "completed", output }));
   const provider = { id: "mathos", name: "MathOS", baseUrl: "https://mathos.example/v1", models: ["kimi"] };
@@ -58,6 +59,10 @@ it("verifies discovery only after the provider accepts schemas, invokes the sele
     resolveProviders: () => [provider], resolveKeys: async () => ({}),
     fetch: async (url, init) => {
       if (url.endsWith("/models")) return new Response(JSON.stringify({ data: [{ id: "kimi", context_window: 262144 }] }));
+      if (url.endsWith("/chat/completions")) {
+        chatCompletionsRequests += 1;
+        return new Response(JSON.stringify({ choices: [{ message: { role: "assistant", content: "OK" } }] }));
+      }
       const request = JSON.parse(init?.body as string) as Record<string, unknown>;
       requests.push(request);
       if (requests.length === 1) return response([{ type: "message", content: [{ type: "output_text", text: "OK" }] }]);
@@ -76,15 +81,21 @@ it("verifies discovery only after the provider accepts schemas, invokes the sele
   expect(result).toMatchObject({ discovery: { ok: true, model: "kimi", requests: 3 } });
   expect(marker).toMatch(/^PWRAGENT_DISCOVERY_/u);
   expect(requests).toHaveLength(4);
+  expect(chatCompletionsRequests).toBe(1);
 });
 
 it("never promotes partial discovery, wrong tool calls, or a fabricated marker to a verified capability", async () => {
   await fc.assert(fc.asyncProperty(fc.constantFrom("no-search", "rejected-result", "wrong-tool", "wrong-arguments", "wrong-marker"), async (failure) => {
     let requests = 0;
+    let chatCompletionsRequests = 0;
     const response = (output: unknown[]) => new Response(JSON.stringify({ status: "completed", output }));
     const catalog = new CodexModelProviderCatalog({ resolveProviders: () => [], resolveKeys: async () => ({}),
       fetch: async (url) => {
         if (url.endsWith("/models")) return new Response(JSON.stringify({ data: [{ id: "kimi", supports_search_tool: true }] }));
+        if (url.endsWith("/chat/completions")) {
+          chatCompletionsRequests += 1;
+          return new Response('{"error":{"message":"fixture-secret rejected"}}', { status: 400 });
+        }
         requests += 1;
         if (requests === 1 || (requests === 2 && failure === "no-search")) return response([{ type: "message", content: [{ type: "output_text", text: "OK" }] }]);
         if (requests === 2) return response([{ type: "tool_search_call", execution: "client", call_id: "search", arguments: { query: "marker" } }]);
@@ -101,5 +112,6 @@ it("never promotes partial discovery, wrong tool calls, or a fabricated marker t
     expect(result.discovery?.ok).toBe(false);
     expect(JSON.stringify(result)).not.toContain("fixture-secret");
     expect(requests).toBeLessThanOrEqual(4);
+    expect(chatCompletionsRequests).toBe(1);
   }), { numRuns: 20 });
 });

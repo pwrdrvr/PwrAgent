@@ -1,3 +1,4 @@
+import type { CyberAccessProgram } from "../codex-daybreak";
 import type { ForgeCli } from "../forge-product";
 import type { FACTORY_BUILDER_ISOLATION } from "./durable-turn-requests";
 import type { CodexThreadSkillProfile } from "./codex-skill-profiles";
@@ -1324,6 +1325,7 @@ export type NavigationLaunchpadDefaults = {
   reasoningEffort?: string;
   serviceTier?: string;
   fastMode?: boolean;
+  cyberAccessProgram?: CyberAccessProgram;
   acpRuntime?: BackendAcpSessionRuntimeState;
   providerSettings?: Partial<Record<string, NavigationLaunchpadProviderSettings>>;
 };
@@ -1343,6 +1345,7 @@ export type NavigationLaunchpadProviderSettings = {
   reasoningEffortsByModel?: Record<string, string>;
   serviceTier?: string;
   fastMode?: boolean;
+  cyberAccessProgram?: CyberAccessProgram;
   acpRuntime?: BackendAcpSessionRuntimeState;
   /** @deprecated Read only to migrate legacy provider-specific environment choices. */
   codexEnvironmentId?: string;
@@ -1360,6 +1363,7 @@ const NAVIGATION_LAUNCHPAD_PROVIDER_SETTING_KEYS = [
   "reasoningEffortsByModel",
   "serviceTier",
   "fastMode",
+  "cyberAccessProgram",
   "acpRuntime",
 ] as const satisfies readonly (keyof NavigationLaunchpadProviderSettings)[];
 
@@ -1379,14 +1383,15 @@ function normalizeNavigationLaunchpadProviders<T extends NavigationLaunchpadDefa
       backend, settings ? extractNavigationLaunchpadProviderSettings(settings) : settings,
     ]),
   );
-  // Older snapshots kept every Codex endpoint in the codex bucket. Split
-  // its per-model memory and move the selected settings to their provider.
-  const legacy = providerSettings.codex;
-  if (legacy) {
-    const selectedKey = providerPickerValue("codex", legacy.model);
+  // Older snapshots kept every Codex or OpenCode endpoint in the backend-wide
+  // bucket. Split per-model memory and move selected settings to their provider.
+  for (const multiProviderBackend of ["codex", "acp:opencode"] as const) {
+    const legacy = providerSettings[multiProviderBackend];
+    if (!legacy) continue;
+    const selectedKey = providerPickerValue(multiProviderBackend, legacy.model);
     const memories = new Map<string, Record<string, string>>();
     for (const [model, effort] of Object.entries(legacy.reasoningEffortsByModel ?? {})) {
-      const key = providerPickerValue("codex", model);
+      const key = providerPickerValue(multiProviderBackend, model);
       const memory = memories.get(key) ?? {};
       memory[model] = effort;
       memories.set(key, memory);
@@ -1394,11 +1399,11 @@ function normalizeNavigationLaunchpadProviders<T extends NavigationLaunchpadDefa
     const selected = memories.size > 0
       ? { ...legacy, reasoningEffortsByModel: memories.get(selectedKey) }
       : legacy;
-    if (selectedKey !== "codex") {
-      delete providerSettings.codex;
+    if (selectedKey !== multiProviderBackend) {
+      delete providerSettings[multiProviderBackend];
       providerSettings[selectedKey] = { ...selected, ...providerSettings[selectedKey] };
     } else {
-      providerSettings.codex = selected;
+      providerSettings[multiProviderBackend] = selected;
     }
     for (const [key, memory] of memories) {
       providerSettings[key] = {
@@ -1566,6 +1571,7 @@ function clearNavigationLaunchpadProviderFields<T extends NavigationLaunchpadDef
     reasoningEffort: undefined,
     serviceTier: undefined,
     fastMode: undefined,
+    cyberAccessProgram: undefined,
     acpRuntime: undefined,
   };
 }
@@ -1594,6 +1600,7 @@ export function projectNavigationLaunchpadProviderSettings<
     reasoningEffort: settings.reasoningEffort,
     serviceTier: settings.serviceTier,
     fastMode: settings.fastMode,
+    cyberAccessProgram: settings.cyberAccessProgram,
     acpRuntime: settings.acpRuntime,
   };
 }
@@ -1610,7 +1617,11 @@ export function applyNavigationLaunchpadProviderSettingsPatch<
     : patch.model ? codexProviderIdOfModel(patch.model)
     : backend === launchpad.backend ? launchpad.codexModelProviderId ?? codexProviderIdOfModel(launchpad.model)
     : undefined;
-  const providerKey = navigationLaunchpadProviderKey({ backend, codexModelProviderId });
+  const openCodeModel = backend !== "acp:opencode" ? undefined
+    : "model" in patch ? patch.model
+    : backend === launchpad.backend ? launchpad.model
+    : undefined;
+  const providerKey = navigationLaunchpadProviderKey({ backend, codexModelProviderId, model: openCodeModel });
   const switched = providerKey !== navigationLaunchpadProviderKey(launchpad);
 
   if (hasNavigationLaunchpadProviderSettingPatch(patch)) {
@@ -1673,19 +1684,37 @@ export function applyLaunchpadDraftSettingsPatch(
 export function applyNavigationLaunchpadDefaultsPatch<
   T extends NavigationLaunchpadDefaults,
 >(defaults: T, patch: Partial<T>, provider: string): T {
-  if (patch.backend !== undefined || provider === navigationLaunchpadProviderKey(defaults)) {
-    return applyNavigationLaunchpadProviderSettingsPatch(defaults, patch);
+  const normalizedDefaults = normalizeNavigationLaunchpadProviders(defaults);
+  const originalKey = navigationLaunchpadProviderKey(normalizedDefaults);
+  if (patch.backend !== undefined || provider === originalKey) {
+    return applyNavigationLaunchpadProviderSettingsPatch(normalizedDefaults, patch);
   }
-  const picked = parseProviderPickerValue(provider);
-  const filed = applyNavigationLaunchpadProviderSettingsPatch(defaults, {
-    ...patch,
-    backend: picked.backend,
-    codexModelProviderId: picked.codexModelProviderId,
+  const providerSettings = seedNavigationLaunchpadProviderSettings(normalizedDefaults);
+  if (hasNavigationLaunchpadProviderSettingPatch(patch)) {
+    const providerPatch = extractNavigationLaunchpadProviderSettings(patch);
+    const currentProviderSettings = providerSettings[provider] ?? {};
+    const normalizedProviderPatch = applyNavigationLaunchpadModelReasoningMemory(
+      currentProviderSettings,
+      providerPatch,
+    );
+    providerSettings[provider] = mergeNavigationLaunchpadProviderSettings(
+      currentProviderSettings,
+      normalizedProviderPatch,
+    );
+    if (isEmptyNavigationLaunchpadProviderSettings(providerSettings[provider])) {
+      delete providerSettings[provider];
+    }
+  }
+  const nonProviderPatch: Partial<T> = { ...patch };
+  for (const key of NAVIGATION_LAUNCHPAD_PROVIDER_SETTING_KEYS) {
+    delete (nonProviderPatch as Record<string, unknown>)[key];
+  }
+  delete nonProviderPatch.providerSettings;
+  return projectNavigationLaunchpadProviderSettings({
+    ...normalizedDefaults,
+    ...nonProviderPatch,
+    providerSettings,
   });
-  return applyNavigationLaunchpadProviderSettingsPatch(filed, {
-    backend: defaults.backend,
-    codexModelProviderId: defaults.codexModelProviderId ?? codexProviderIdOfModel(defaults.model),
-  } as Partial<T>);
 }
 
 export function changedProviderModelDefaultBackends(
@@ -2915,6 +2944,7 @@ export type NavigationRow = {
   serviceTier?: string;
   reasoningEffort?: string;
   fastMode?: boolean;
+  cyberAccessProgram?: CyberAccessProgram;
   workspaceHandoff?: {
     available: boolean;
     unavailableReason?: string;
@@ -3411,6 +3441,7 @@ export type NavigationLaunchpadConfiguration = Pick<NavigationLaunchpadDraft,
   | "reasoningEffort"
   | "serviceTier"
   | "fastMode"
+  | "cyberAccessProgram"
   | "acpRuntime"
   | "providerSettings"
   | "directoryKey"
@@ -4487,6 +4518,7 @@ export type ThreadOverlayState = {
   modelSettingsManuallyUpdatedAt?: number;
   serviceTier?: string;
   fastMode?: boolean;
+  cyberAccessProgram?: CyberAccessProgram;
   /** MCP connections supplied to this thread's harness. */
   mcpConnectionIds?: string[];
   /**

@@ -77,9 +77,14 @@ function isTitleHelperRequest(body: RequestBody): boolean {
 }
 
 // Antigravity 1.5.16 sends this system instruction for the conversation's
-// native title and again when titling the PwrAgent helper session.
+// native title and again when titling the PwrAgent helper session. OpenCode
+// sends its own `agent=title` Chat Completions system message.
 const isNativeTitleRequest = (body: RequestBody) =>
-  contentText(body.systemInstruction).startsWith("You are a conversation title generator.");
+  contentText(body.systemInstruction).startsWith("You are a conversation title generator.")
+  || (body.messages ?? []).some((item) =>
+    Boolean(item && typeof item === "object" && "role" in item && item.role === "system"
+      && "content" in item
+      && contentText(item.content).startsWith("You are a title generator. You output ONLY a thread title.")));
 const isTitleRequest = (body: RequestBody) => isNativeTitleRequest(body) || isTitleHelperRequest(body);
 
 type CodexToolCall =
@@ -1053,7 +1058,7 @@ const reuseCeilings: Record<BenchmarkCase, { requests: readonly number[]; tools:
   [customDefault]: { requests: [40_000, 44_000, 45_000, 49_000, 51_000], tools: 29_000 },
   [geminiCli]: { requests: [63_000, 67_000, 68_000, 72_000, 73_000], tools: 40_000 },
   [kimiCode]: { requests: [93_000, 97_000, 98_000, 102_000, 103_000], tools: 88_000 },
-  [openCode]: { requests: [93_000, 97_000, 98_000, 102_000, 103_000], tools: 88_000 },
+  [openCode]: { requests: [50_000, 54_000, 55_000, 59_000, 60_000], tools: 42_000 },
 };
 const secondInvocation = { tool: "fixture_reviews_lookup_78", searchId: searchId + "_b", callId: callId + "_b" };
 const reusedInvocation = { ...firstInvocation, callId: callId + "_reuse" };
@@ -1897,6 +1902,30 @@ const pinnedAdditionalAcp = [
 describe("acp:opencode MCP gateway and Chat Completions accounting", () => {
   it("routes acp:opencode through the managed MCP connection gateway", () => {
     expect(usesManagedAcpConnectionGateway(openCode)).toBe(true);
+  });
+
+  it("recognizes OpenCode native agent=title Chat Completions requests", () => {
+    const titleBody: RequestBody = {
+      model: "fixture-model",
+      messages: [
+        { role: "system", content: "You are a title generator. You output ONLY a thread title. Nothing else." },
+        { role: "user", content: initialPrompt },
+      ],
+    };
+    const conversationBody: RequestBody = {
+      model: "fixture-model",
+      messages: [
+        { role: "system", content: instructions },
+        { role: "user", content: initialPrompt },
+      ],
+    };
+    expect(isNativeTitleRequest(titleBody)).toBe(true);
+    expect(isNativeTitleRequest(conversationBody)).toBe(false);
+    const titleSample: Sample = { body: titleBody, route: "/v1/chat/completions", bytes: jsonBytes(titleBody) };
+    const conversationSample: Sample = { body: conversationBody, route: "/v1/chat/completions", bytes: jsonBytes(conversationBody) };
+    const metrics = turnMetrics([titleSample, conversationSample], initialPrompt, instructions);
+    expect(metrics.calls).toBe(1);
+    expect(metrics.title).toEqual({ bytes: titleSample.bytes, calls: 1 });
   });
 
   it("charges Chat Completions gateway discovery outputs and preserves reasoning_content continuations", () => {

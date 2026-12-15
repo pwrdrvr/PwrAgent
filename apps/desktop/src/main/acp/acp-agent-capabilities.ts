@@ -57,8 +57,8 @@ const ACP_AGENT_CAPABILITY_CATALOG: Record<string, AcpAgentCapabilities> = {
   opencode: {
     conversationRewind: false,
     liveWorkspaceHandoff: false,
-    managedReview: false,
-    steerTurn: false,
+    managedReview: true,
+    steerTurn: true,
   },
 };
 

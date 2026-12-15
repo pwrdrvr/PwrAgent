@@ -83,6 +83,7 @@ describe("ModelSettingsPicker Persistent effort", () => {
     expect(toggle).toHaveAttribute("aria-pressed", "false");
     expect(toggle).toHaveAccessibleDescription(/same turn/);
     expect(toggle).toHaveAccessibleDescription(/substantially more tokens/);
+    expect(toggle).toHaveAttribute("data-tooltip", expect.stringMatching(/substantially more tokens/));
     fireEvent.click(toggle);
     expect(changes).toEqual([PERSISTENT]);
     expect(persistentToggle()).toHaveAttribute("aria-pressed", "true");

@@ -84,7 +84,7 @@ describe("Codex model catalog compatibility", () => {
       "gpt-6.2-astra", "gpt-6-astra", "gpt-6.2-sol", "gpt-6.1-sol",
       "gpt-6.1-terra", "gpt-6-luna", "gpt-6.3-astra", "gpt-daybreak-blue-latest",
     ])).toEqual({
-      primary: ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-daybreak-blue-latest"],
+      primary: ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"],
       other: ["gpt-6.2-astra", "gpt-6-astra", "gpt-6.1-sol"],
     });
   });
@@ -112,16 +112,20 @@ describe("Codex model catalog compatibility", () => {
     ));
   });
 
-  it.each(["0.143.0", "0.169.0"])("shows Daybreak Blue Latest when listed by Codex %s", async (version) => {
+  it.each(["0.143.0", "0.177.4"])("preserves the caller's choices only on named models with Codex %s", async (version) => {
     const { client, respond } = fixture(version);
-    const id = "gpt-daybreak-blue-latest";
-    respond({ data: [model(id)], nextCursor: null });
+    const availableAccessPrograms = { cyber: ["standard", "daybreakBlue"], daybreakAvailability: "available" };
+    respond({ data: [
+      model("gpt-daybreak-blue-latest", { availableAccessPrograms }),
+      model("gpt-daybreak-red-latest"),
+      model("gpt-6-sol", { availableAccessPrograms }),
+      model("gpt-6.2-sol"),
+    ], nextCursor: null });
     try {
-      const menu = buildModelMenu({ kind: "codex", models: await client.listModels() });
-      expect(menu.primary).toContainEqual(expect.objectContaining({
-        id,
-        label: "Daybreak Blue Latest",
-      }));
+      const models = await client.listModels();
+      expect(models.map(({ id }) => id)).toEqual(["gpt-6.2-sol", "gpt-6-sol"]);
+      expect(models[0].availableAccessPrograms).toBeUndefined();
+      expect(models[1].availableAccessPrograms).toEqual(availableAccessPrograms);
     } finally {
       await client.close();
     }

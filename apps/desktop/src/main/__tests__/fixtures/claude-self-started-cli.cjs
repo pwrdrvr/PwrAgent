@@ -60,7 +60,9 @@ if (process.argv.includes("--version")) {
       }
     } finally { draining = false; }
   };
-  const watcher = fs.watch(__dirname, () => { void drain(); });
+  // Each wake is atomically published under a unique index. The publisher
+  // waits for our response, so a missed directory event would stall both peers.
+  const wakeTimer = setInterval(() => { void drain(); }, 10).unref();
   const input = readline.createInterface({ input: process.stdin });
   input.on("line", line => {
     const message = JSON.parse(line);
@@ -88,5 +90,5 @@ if (process.argv.includes("--version")) {
       void drain();
     }
   });
-  input.on("close", () => { watcher.close(); });
+  input.on("close", () => { clearInterval(wakeTimer); });
 }

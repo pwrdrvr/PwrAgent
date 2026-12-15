@@ -2,6 +2,10 @@ import { createContext, useCallback, useContext, useMemo } from "react";
 import {
   codexModelProviderLabels,
   findCodexModelProviderLabel,
+  findOpenCodeModelProviderLabel,
+  formatOpenCodeProviderLabel,
+  openCodeModelProviderLabels,
+  openCodeProviderIdOfModel,
   type ProviderPickerBackend,
 } from "@pwragent/shared/provider-picker";
 import { codexProviderIdOfModel } from "@pwragent/shared/codex-model-providers";
@@ -18,6 +22,8 @@ import { formatBackendLabel } from "./backend-label";
 export type ThreadProviderCatalogs = {
   window: ReadonlyMap<string, string>;
   owners: ReadonlyMap<string, ReadonlyMap<string, string>>;
+  openCodeWindow?: ReadonlyMap<string, string>;
+  openCodeOwners?: ReadonlyMap<string, ReadonlyMap<string, string>>;
   windowInstanceId?: string;
 };
 
@@ -41,13 +47,25 @@ export function formatThreadProviderLabel(
   thread: ThreadProviderSubject,
   catalogs?: ThreadProviderCatalogs,
 ): string {
-  const providerId = thread.source === "codex" ? codexProviderIdOfModel(thread.model) : undefined;
-  if (!providerId) return formatBackendLabel(thread.source);
   const target = thread.federation?.ref.target;
-  const ownerLabels = target?.scope === "remote" && target.instanceId !== catalogs?.windowInstanceId
-    ? catalogs?.owners.get(target.instanceId)
-    : catalogs?.window;
-  return ownerLabels?.get(providerId) ?? providerId;
+  const remoteOwnerId = target?.scope === "remote" && target.instanceId !== catalogs?.windowInstanceId
+    ? target.instanceId
+    : undefined;
+  if (thread.source === "codex") {
+    const providerId = codexProviderIdOfModel(thread.model);
+    if (!providerId) return formatBackendLabel(thread.source);
+    const ownerLabels = remoteOwnerId ? catalogs?.owners.get(remoteOwnerId) : catalogs?.window;
+    return ownerLabels?.get(providerId) ?? providerId;
+  }
+  if (thread.source === "acp:opencode") {
+    const providerId = openCodeProviderIdOfModel(thread.model);
+    if (!providerId) return formatBackendLabel(thread.source);
+    const ownerLabels = remoteOwnerId
+      ? catalogs?.openCodeOwners?.get(remoteOwnerId)
+      : catalogs?.openCodeWindow;
+    return ownerLabels?.get(providerId) ?? formatOpenCodeProviderLabel(providerId);
+  }
+  return formatBackendLabel(thread.source);
 }
 
 /**
@@ -66,16 +84,22 @@ export function useThreadProviderCatalogs(
     windowInstanceId ?? null,
     [...codexModelProviderLabels(windowBackends)],
     [...ownerBackends].map(([instanceId, backends]) => [instanceId, [...codexModelProviderLabels(backends)]]),
+    [...openCodeModelProviderLabels(windowBackends)],
+    [...ownerBackends].map(([instanceId, backends]) => [instanceId, [...openCodeModelProviderLabels(backends)]]),
   ]), [ownerBackends, windowBackends, windowInstanceId]);
   return useMemo(() => {
-    const [instanceId, windowLabels, owners] = JSON.parse(key) as [
+    const [instanceId, windowLabels, owners, openCodeWindowLabels, openCodeOwners] = JSON.parse(key) as [
       string | null,
+      Array<[string, string]>,
+      Array<[string, Array<[string, string]>]>,
       Array<[string, string]>,
       Array<[string, Array<[string, string]>]>,
     ];
     return {
       window: new Map(windowLabels),
       owners: new Map(owners.map(([owner, labels]) => [owner, new Map(labels)])),
+      openCodeWindow: new Map(openCodeWindowLabels),
+      openCodeOwners: new Map(openCodeOwners.map(([owner, labels]) => [owner, new Map(labels)])),
       ...(instanceId ? { windowInstanceId: instanceId } : {}),
     };
   }, [key]);
@@ -108,7 +132,15 @@ export function formatOwnerProviderLabel(
   model: string | undefined,
   backends: readonly BackendSummary[] | undefined,
 ): string {
-  const providerId = backend === "codex" ? codexProviderIdOfModel(model) : undefined;
-  if (!providerId) return formatBackendLabel(backend, backends ? [...backends] : undefined);
-  return findCodexModelProviderLabel(backends, providerId) ?? providerId;
+  if (backend === "codex") {
+    const providerId = codexProviderIdOfModel(model);
+    if (!providerId) return formatBackendLabel(backend, backends ? [...backends] : undefined);
+    return findCodexModelProviderLabel(backends, providerId) ?? providerId;
+  }
+  if (backend === "acp:opencode") {
+    const providerId = openCodeProviderIdOfModel(model);
+    if (!providerId) return formatBackendLabel(backend, backends ? [...backends] : undefined);
+    return findOpenCodeModelProviderLabel(backends, providerId) ?? formatOpenCodeProviderLabel(providerId);
+  }
+  return formatBackendLabel(backend, backends ? [...backends] : undefined);
 }

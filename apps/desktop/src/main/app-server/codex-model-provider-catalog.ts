@@ -1,7 +1,10 @@
+import { createHash } from "node:crypto";
 import {
   BONSAI_2_27B_DISPLAY_NAME,
   BONSAI_2_27B_MODEL_ID,
+  evaluateCodexModelProviderTestVerdict,
   formatCodexProviderModelId,
+  formatProviderConnectionError,
   parseCodexProviderCatalogModel,
   type CodexModelProviderSettings,
   type CodexModelProviderTestResult,
@@ -26,6 +29,23 @@ const MAX_MODELS_RESPONSE_BYTES = 8 * 1024 * 1024;
 const MAX_DISCOVERED_MODELS = 2_000;
 const MAX_MODEL_PAGES = 20;
 const MAX_ERROR_LENGTH = 200;
+const MAX_TEST_OBSERVATIONS = 128;
+
+function normalizeStandaloneEndpointKey(baseUrl: string): string {
+  const trimmed = baseUrl.trim();
+  try {
+    const parsed = new URL(trimmed);
+    const pathname = parsed.pathname.replace(/\/+$/u, "");
+    return `${parsed.origin.toLowerCase()}${pathname}`;
+  } catch {
+    return trimmed.replace(/\/+$/u, "").toLowerCase();
+  }
+}
+
+function hashApiKeyFingerprint(apiKey: string | undefined): string {
+  if (!apiKey) return "";
+  return createHash("sha256").update(apiKey).digest("hex");
+}
 
 function providerModelOptions(
   provider: CodexModelProviderSettings,
@@ -99,8 +119,16 @@ type DiscoveryState = {
  * falls back to the ids the operator listed, so a provider that is down still
  * shows its known models, and `catalogStates` says why the rest are missing.
  */
+type ProviderTestObservation = {
+  baseUrl: string;
+  harnessSupport: "both" | "codex-only" | "opencode-only";
+  harnessSupportNote?: string;
+};
+
 export class CodexModelProviderCatalog {
   private readonly discovery = new Map<string, DiscoveryState>();
+  private readonly standaloneDiscovery = new Map<string, DiscoveryState>();
+  private readonly testObservations = new Map<string, ProviderTestObservation>();
   private discoveryGeneration = 0;
 
   constructor(private readonly options: {
@@ -115,6 +143,83 @@ export class CodexModelProviderCatalog {
   invalidate(): void {
     this.discoveryGeneration += 1;
     this.discovery.clear();
+    this.standaloneDiscovery.clear();
+    const configuredIds = new Set(this.options.resolveProviders().map((provider) => provider.id));
+    for (const id of this.testObservations.keys()) {
+      if (!configuredIds.has(id)) {
+        this.testObservations.delete(id);
+      }
+    }
+  }
+
+  /** Read the cached catalog state for a standalone vault endpoint without performing network I/O. */
+  standaloneCatalogState(
+    baseUrl: string,
+  ): Pick<CodexModelProviderCatalogState, "status" | "discoveredCount" | "truncated" | "error" | "readAt"> {
+    const state = this.standaloneDiscovery.get(normalizeStandaloneEndpointKey(baseUrl));
+    if (!state) return { status: "pending" };
+    if (state.error !== undefined) return { status: "unavailable", error: state.error };
+    if (!state.discovery) return { status: "pending" };
+    return {
+      status: "ready",
+      discoveredCount: state.discovery.models.length,
+      ...(state.discovery.truncated ? { truncated: true } : {}),
+      ...(state.readAt === undefined ? {} : { readAt: state.readAt }),
+    };
+  }
+
+  /** Forget cached standalone vault discovery entries so the next refresh re-reads them. */
+  invalidateStandaloneDiscovery(baseUrl?: string): void {
+    if (baseUrl) {
+      this.standaloneDiscovery.delete(normalizeStandaloneEndpointKey(baseUrl));
+      return;
+    }
+    this.standaloneDiscovery.clear();
+  }
+
+  /**
+   * Bounded, cached `GET {baseUrl}/models` discovery for a standalone API key
+   * vault endpoint (such as MathOS or a custom OpenAI-compatible base URL)
+   * consumed by OpenCode ACP when no Codex provider entry covers that URL.
+   */
+  async discoverStandaloneEndpointModels(
+    baseUrl: string,
+    apiKey: string | undefined,
+  ): Promise<CodexProviderCatalogModel[]> {
+    const normalizedBase = baseUrl.replace(/\/+$/u, "");
+    const cacheKey = normalizeStandaloneEndpointKey(normalizedBase);
+    const generation = this.discoveryGeneration;
+    const now = this.options.now?.() ?? Date.now();
+    const fingerprint = `${cacheKey}\0${hashApiKeyFingerprint(apiKey)}`;
+    const current = this.standaloneDiscovery.get(cacheKey);
+    if (current && current.fingerprint === fingerprint && (current.promise || current.expiresAt > now)) {
+      if (current.promise) await current.promise;
+      return this.standaloneDiscovery.get(cacheKey) === current
+        ? [...(current.discovery?.models ?? [])]
+        : [];
+    }
+    const state: DiscoveryState = { fingerprint, expiresAt: 0 };
+    state.promise = (async () => {
+      try {
+        const discovery = await this.fetchModels(normalizedBase, apiKey);
+        const finishedAt = this.options.now?.() ?? Date.now();
+        state.discovery = discovery;
+        state.readAt = finishedAt;
+        state.expiresAt = finishedAt + DISCOVERY_TTL_MS;
+      } catch (error) {
+        state.error = redactSecret(errorMessage(error), apiKey);
+        state.expiresAt = (this.options.now?.() ?? Date.now()) + DISCOVERY_FAILURE_TTL_MS;
+      } finally {
+        state.promise = undefined;
+      }
+    })();
+    if (generation === this.discoveryGeneration) {
+      this.standaloneDiscovery.set(cacheKey, state);
+    }
+    await state.promise;
+    return this.standaloneDiscovery.get(cacheKey) === state
+      ? [...(state.discovery?.models ?? [])]
+      : [];
   }
 
   /** Forget one provider's last read, so the next list reads it again. */
@@ -199,7 +304,19 @@ export class CodexModelProviderCatalog {
   }
 
   private catalogState(provider: CodexModelProviderSettings): CodexModelProviderCatalogState {
-    const base = { id: provider.id, name: provider.name, listedCount: provider.models?.length ?? 0 };
+    const observed = this.testObservations.get(provider.id);
+    const harnessFields = observed && observed.baseUrl === provider.baseUrl
+      ? {
+          harnessSupport: observed.harnessSupport,
+          ...(observed.harnessSupportNote ? { harnessSupportNote: observed.harnessSupportNote } : {}),
+        }
+      : {};
+    const base = {
+      id: provider.id,
+      name: provider.name,
+      listedCount: provider.models?.length ?? 0,
+      ...harnessFields,
+    };
     if (provider.discoverModels === false) return { ...base, status: "off" };
     const state = this.currentRead(provider);
     if (!state) return { ...base, status: "pending" };
@@ -301,14 +418,16 @@ export class CodexModelProviderCatalog {
       models = discovery.models;
       modelPages = { pages: discovery.pages, truncated: discovery.truncated };
     } catch (error) {
-      modelsError = redactSecret(errorMessage(error), apiKey);
+      modelsError = redactSecret(formatProviderConnectionError(errorMessage(error), provider.baseUrl), apiKey);
     }
     const reachedAfterMs = (this.options.now?.() ?? Date.now()) - startedAt;
     const probeModel = provider.models?.[0] ?? models[0]?.id;
     if (!probeModel) {
+      const skippedMessage = "No model to try. List one, or let the endpoint list its models.";
       return {
         models: modelsTestResult(models, modelPages, modelsError),
-        responses: { ok: false, skipped: true, error: "No model to try. List one, or let the endpoint list its models." },
+        responses: { ok: false, skipped: true, error: skippedMessage },
+        chatCompletions: { ok: false, skipped: true, error: skippedMessage },
         latencyMs: reachedAfterMs,
       };
     }
@@ -365,9 +484,53 @@ export class CodexModelProviderCatalog {
         discovery = { ok: false, model: probeModel, requests, error: redactSecret(errorMessage(error), apiKey) };
       }
     } catch (error) {
-      responsesError = redactSecret(errorMessage(error), apiKey);
+      responsesError = redactSecret(formatProviderConnectionError(errorMessage(error), provider.baseUrl), apiKey);
     } finally {
       await runtime?.close();
+    }
+    const chatStartedAt = this.options.now?.() ?? Date.now();
+    let chatCompletions: CodexModelProviderTestResult["chatCompletions"];
+    try {
+      const chatResponse = await this.requestJson(`${provider.baseUrl}/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: probeModel,
+          messages: [
+            { role: "system", content: "Do not call tools for this check. Reply with OK." },
+            { role: "user", content: "Reply with OK." },
+          ],
+          tools: [{
+            type: "function",
+            function: {
+              name: "compatibility_check",
+              description: "A compatibility check; do not call it.",
+              parameters: { type: "object", properties: {}, required: [], additionalProperties: false },
+            },
+          }],
+          max_tokens: 16,
+          stream: false,
+        }),
+      }, apiKey);
+      const chatParsed = parseChatCompletionsProbeResponse(chatResponse);
+      if (!chatParsed.ok) {
+        throw new Error("The endpoint did not return a chat completions choice.");
+      }
+      const chatLatencyMs = Math.max(0, (this.options.now?.() ?? Date.now()) - chatStartedAt);
+      chatCompletions = {
+        ok: true,
+        model: probeModel,
+        ...(chatParsed.reasoningContent ? { reasoningContent: true } : {}),
+        latencyMs: chatLatencyMs,
+      };
+    } catch (error) {
+      const chatLatencyMs = Math.max(0, (this.options.now?.() ?? Date.now()) - chatStartedAt);
+      chatCompletions = {
+        ok: false,
+        model: probeModel,
+        latencyMs: chatLatencyMs,
+        error: redactSecret(formatProviderConnectionError(errorMessage(error), provider.baseUrl), apiKey),
+      };
     }
     const autoVerifyPortable = !responsesError
       && discovery?.ok !== true
@@ -393,13 +556,36 @@ export class CodexModelProviderCatalog {
         portableDiscovery = { ok: false, model: probeModel, requests: 0, error: redactSecret(errorMessage(error), apiKey) };
       }
     }
-    return {
+    const result: CodexModelProviderTestResult = {
       models: modelsTestResult(models, modelPages, modelsError),
       responses: { ok: !responsesError, model: probeModel, ...(responsesError ? { error: responsesError } : {}) },
+      chatCompletions,
       ...(discovery ? { discovery } : {}),
       ...(portableDiscovery ? { portableDiscovery } : {}),
       latencyMs: reachedAfterMs,
     };
+    const verdict = evaluateCodexModelProviderTestVerdict(result, provider.name);
+    if (verdict.kind === "both" || verdict.kind === "codex-only" || verdict.kind === "opencode-only") {
+      const note = verdict.kind === "opencode-only" && responsesError
+        ? `/responses answered ${responsesError} at the last test`
+        : verdict.kind === "codex-only" && chatCompletions?.error
+          ? `/chat/completions answered ${chatCompletions.error} at the last test`
+          : undefined;
+      this.testObservations.delete(provider.id);
+      this.testObservations.set(provider.id, {
+        baseUrl: provider.baseUrl,
+        harnessSupport: verdict.kind,
+        ...(note ? { harnessSupportNote: note } : {}),
+      });
+      while (this.testObservations.size > MAX_TEST_OBSERVATIONS) {
+        const oldest = this.testObservations.keys().next().value;
+        if (oldest === undefined) break;
+        this.testObservations.delete(oldest);
+      }
+    } else {
+      this.testObservations.delete(provider.id);
+    }
+    return result;
   }
 
   private async requestJson(
@@ -444,6 +630,33 @@ function modelsTestResult(
     ...(pages && pages.pages > 1 ? { pages: pages.pages } : {}),
     ...(pages?.truncated ? { truncated: true } : {}),
     ...(error ? { error } : { items: models }),
+  };
+}
+
+function parseChatCompletionsProbeResponse(value: unknown): {
+  ok: boolean;
+  reasoningContent: boolean;
+} {
+  if (!value || typeof value !== "object") return { ok: false, reasoningContent: false };
+  const record = value as { choices?: unknown };
+  if (!Array.isArray(record.choices) || record.choices.length === 0) {
+    return { ok: false, reasoningContent: false };
+  }
+  const first = record.choices[0];
+  if (!first || typeof first !== "object") return { ok: false, reasoningContent: false };
+  const message = (first as { message?: unknown }).message;
+  if (!message || typeof message !== "object") return { ok: false, reasoningContent: false };
+  const msg = message as { role?: unknown; content?: unknown; reasoning_content?: unknown; tool_calls?: unknown };
+  const hasContent = typeof msg.content === "string" && msg.content.trim().length > 0;
+  const hasReasoning = typeof msg.reasoning_content === "string" && msg.reasoning_content.trim().length > 0;
+  const hasToolCalls = Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0;
+  // A reasoning model can spend the probe's 16 tokens on hidden reasoning and
+  // stop at `finish_reason: "length"` with `content: null`. That is still a
+  // chat completion OpenCode can run, so an assistant message counts.
+  const isAssistantMessage = msg.role === "assistant" || msg.content === null || msg.content === "";
+  return {
+    ok: hasContent || hasReasoning || hasToolCalls || isAssistantMessage,
+    reasoningContent: hasReasoning,
   };
 }
 

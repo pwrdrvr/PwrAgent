@@ -7,10 +7,18 @@ import {
   codexModelProviderCatalogNote,
   codexModelProviderOffline,
   describeCodexModelProviderEntry,
+  describeOpenCodeModelProviderEntry,
   findCodexModelProviderLabel,
+  findOpenCodeModelProviderLabel,
+  formatOpenCodeProviderLabel,
+  modelProviderCatalogNote,
+  normalizeModelProviderDefaults,
+  openCodeModelProviderLabels,
+  openCodeProviderIdOfModel,
   parseProviderPickerValue,
   partitionProviderPickerEntries,
   providerPickerValue,
+  threadProviderIdentity,
   type ProviderPickerBackend,
 } from "../provider-picker";
 
@@ -273,5 +281,173 @@ describe("provider picker examples", () => {
     expect(providerPickerValue("codex", "@mathos/gpt-oss-120b")).toBe("codex-provider:mathos");
     expect(providerPickerValue("codex", "gpt-oss-120b")).toBe("codex");
     expect(providerPickerValue("claude", "@mathos/x")).toBe("claude");
+  });
+
+  it("property: OpenCode multi-provider entries partition models as OC <name> without double-prefixing", () => {
+    fc.assert(
+      fc.property(
+        fc.boolean(),
+        fc.uniqueArray(
+          fc.record({
+            id: fc.constantFrom(...PROVIDER_IDS),
+            name: fc.constantFrom(...NAMES, "OC Refuseless"),
+            models: fc.uniqueArray(fc.constantFrom(...UPSTREAM_IDS), { minLength: 1, maxLength: 3 }),
+          }),
+          { selector: (entry) => entry.id, minLength: 1, maxLength: 3 },
+        ),
+        (includeBuiltin, customProviders) => {
+          const models: BackendModelOption[] = [
+            ...(includeBuiltin ? [{ id: "opencode/big-pickle", label: "Big Pickle" }] : []),
+            ...customProviders.flatMap((provider) =>
+              provider.models.map((model): BackendModelOption => ({
+                id: `${provider.id}/${model}`,
+                label: model,
+                providerId: provider.id,
+                providerLabel: formatOpenCodeProviderLabel(provider.name),
+              })),
+            ),
+          ];
+          const backends: ProviderPickerBackend[] = [
+            { kind: "acp:opencode", launchpadOptions: { models } },
+          ];
+          const entries = buildProviderPickerEntries(backends);
+
+          // Hide bare OpenCode when only custom third-party providers exist.
+          expect(entries.some((entry) => entry.value === "acp:opencode")).toBe(includeBuiltin);
+          expect(entries).toHaveLength((includeBuiltin ? 1 : 0) + customProviders.length);
+
+          for (const provider of customProviders) {
+            const expectedLabel = formatOpenCodeProviderLabel(provider.name);
+            expect(expectedLabel.startsWith("OC ")).toBe(true);
+            expect(expectedLabel.startsWith("OC OC ")).toBe(false);
+            expect(formatOpenCodeProviderLabel(expectedLabel)).toBe(expectedLabel);
+
+            const expectedValue = `opencode-provider:${provider.id}`;
+            const entry = entries.find((candidate) => candidate.value === expectedValue);
+            expect(entry).toBeDefined();
+            expect(entry!.openCodeProviderId).toBe(provider.id);
+            expect(entry!.label).toBe(expectedLabel);
+            expect(entry!.models.map((model) => model.id)).toEqual(
+              provider.models.map((model) => `${provider.id}/${model}`),
+            );
+            expect(parseProviderPickerValue(expectedValue)).toEqual({
+              backend: "acp:opencode",
+              openCodeProviderId: provider.id,
+            });
+            expect(findOpenCodeModelProviderLabel(backends, provider.id)).toBe(expectedLabel);
+            expect(openCodeModelProviderLabels(backends).get(provider.id)).toBe(expectedLabel);
+            expect(describeOpenCodeModelProviderEntry(entry!)).toEqual({
+              description: `Runs on OpenCode · ${provider.models.length} ${provider.models.length === 1 ? "model" : "models"}`,
+              disabled: false,
+            });
+
+            for (const model of provider.models) {
+              const qualified = `${provider.id}/${model}`;
+              expect(openCodeProviderIdOfModel(qualified)).toBe(provider.id);
+              expect(providerPickerValue("acp:opencode", qualified)).toBe(expectedValue);
+              expect(threadProviderIdentity("acp:opencode", qualified)).toBe(`acp:opencode:${provider.id}`);
+            }
+          }
+          expect(openCodeProviderIdOfModel("opencode/big-pickle")).toBeUndefined();
+          expect(providerPickerValue("acp:opencode", "opencode/big-pickle")).toBe("acp:opencode");
+          expect(threadProviderIdentity("acp:opencode", "opencode/big-pickle")).toBe("acp:opencode");
+        },
+      ),
+      { numRuns: 40 },
+    );
+  });
+
+  it("splits legacy backend-wide acp:opencode defaults by OpenCode provider", () => {
+    const normalized = normalizeModelProviderDefaults({
+      "acp:opencode": {
+        model: "refuseless/deepseek-v4.1-flash-fast",
+        reasoningEffortsByModel: {
+          "refuseless/deepseek-v4.1-flash-fast": "low",
+          "mathos/mathos-1": "high",
+          "opencode/big-pickle": "medium",
+        },
+      },
+    });
+    expect(normalized["opencode-provider:refuseless"]).toEqual({
+      model: "refuseless/deepseek-v4.1-flash-fast",
+      reasoningEffortsByModel: { "refuseless/deepseek-v4.1-flash-fast": "low" },
+    });
+    expect(normalized["opencode-provider:mathos"]).toEqual({
+      reasoningEffortsByModel: { "mathos/mathos-1": "high" },
+    });
+    expect(normalized["acp:opencode"]).toEqual({
+      reasoningEffortsByModel: { "opencode/big-pickle": "medium" },
+    });
+  });
+
+  it("gives OpenCode entries picker state parity with Codex (offline, 401 key rejected, pending, unavailable, truncated, empty)", () => {
+    const openCodeBackend: ProviderPickerBackend = {
+      kind: "acp:opencode",
+      launchpadOptions: {
+        models: [
+          { id: "opencode/big-pickle", label: "Big Pickle" },
+          { id: "refuseless/r2", providerId: "refuseless", providerLabel: "OC Refuseless" },
+          { id: "localbox/qwen", providerId: "localbox", providerLabel: "OC LocalBox" },
+          { id: "bigagg/m1", providerId: "bigagg", providerLabel: "OC BigAgg" },
+        ],
+      },
+      openCodeModelProviders: [
+        { id: "refuseless", name: "Refuseless", label: "OC Refuseless", source: "provider", status: "ready", listedCount: 0, discoveredCount: 1 },
+        { id: "openrouter", name: "OpenRouter", label: "OC OpenRouter", source: "vault", status: "unavailable", listedCount: 0, error: "HTTP 401 Unauthorized" },
+        { id: "localbox", name: "LocalBox", label: "OC LocalBox", source: "provider", status: "unavailable", listedCount: 1, error: "fetch failed" },
+        { id: "stopped", name: "Stopped", label: "OC Stopped", source: "provider", status: "unavailable", listedCount: 0, error: "fetch failed" },
+        { id: "loading", name: "Loading", label: "OC Loading", source: "vault", status: "pending", listedCount: 0 },
+        { id: "empty", name: "Empty", label: "OC Empty", source: "provider", status: "off", listedCount: 0 },
+        { id: "bigagg", name: "BigAgg", label: "OC BigAgg", source: "vault", status: "ready", listedCount: 0, discoveredCount: 2000, truncated: true },
+      ],
+    };
+    const entries = buildProviderPickerEntries([openCodeBackend]);
+    const byId = new Map(entries.map((entry) => [entry.openCodeProviderId ?? entry.value, entry]));
+
+    expect(describeOpenCodeModelProviderEntry(byId.get("refuseless")!)).toEqual({
+      description: "Runs on OpenCode · 1 model",
+      disabled: false,
+    });
+    expect(describeOpenCodeModelProviderEntry(byId.get("openrouter")!)).toEqual({
+      description: "Key rejected (HTTP 401). Fix it in Settings.",
+      disabled: true,
+      tooltip: "HTTP 401 Unauthorized",
+    });
+    expect(describeOpenCodeModelProviderEntry(byId.get("localbox")!)).toEqual({
+      description: "Runs on OpenCode · 1 model · offline",
+      disabled: false,
+      tooltip: "OC LocalBox did not answer (fetch failed). Its models listed in Settings are still offered.",
+    });
+    expect(describeOpenCodeModelProviderEntry(byId.get("stopped")!)).toEqual({
+      description: "Runs on OpenCode · offline",
+      disabled: true,
+      tooltip: "OC Stopped did not answer (fetch failed). Start it, or add a model under Settings → OpenCode → Model providers.",
+    });
+    expect(describeOpenCodeModelProviderEntry(byId.get("loading")!)).toEqual({
+      description: "No models yet. Reading its catalog.",
+      disabled: true,
+    });
+    expect(describeOpenCodeModelProviderEntry(byId.get("empty")!)).toEqual({
+      description: "No models. Add one under Settings → OpenCode → Model providers.",
+      disabled: true,
+    });
+    expect(describeOpenCodeModelProviderEntry(byId.get("bigagg")!)).toEqual({
+      description: "Runs on OpenCode · 1 model (more not loaded)",
+      disabled: false,
+    });
+
+    const partitioned = partitionProviderPickerEntries(entries);
+    expect(partitioned.unavailable.map((entry) => entry.openCodeProviderId)).toEqual([
+      "openrouter",
+      "localbox",
+      "stopped",
+      "loading",
+      "empty",
+    ]);
+
+    expect(modelProviderCatalogNote(byId.get("localbox")!.catalog))
+      .toBe("OC LocalBox is offline. Showing the models listed in Settings.");
+    expect(modelProviderCatalogNote(byId.get("bigagg")!.catalog))
+      .toBe("OC BigAgg lists more models than PwrAgent loads. Showing the first 2,000 models.");
   });
 });

@@ -238,7 +238,7 @@ function descriptionForOperation(
     case "stop_thread":
       return "Stop the active turn on another PwrAgent thread immediately. Use this only for an urgent interruption. This tool interrupts the backend and does not queue text. The owner rejects a stale expectedTurnId. Pass instanceId when known. Set includeRemote=false for local resolution. Reuse requestId only to retry the same stop. This thread cannot stop itself.";
     case "start_review":
-      return "Schedule a code review of this PwrAgent thread after the current turn ends successfully. Supports all Review composer options: target, runMode, reviewBackend, model, reasoningEffort, afterReview, serviceTier, fastMode, and cwd. Target types are uncommittedChanges, baseBranch, pullRequest, pullRequests, commit, custom, branch, and path. Pass exact model IDs or display names like Astra 6.2. Set afterReview to auto-fix to automatically fix findings, or wait to leave them for the operator. Use this only after an explicit operator request. Do not use computer use to click the Review composer. After success, stop work and end the turn. Do not poll or call this tool again.";
+      return "Schedule a code review of this PwrAgent thread after the current turn ends successfully. Supports all Review composer options: target, runMode, reviewBackend, model, reasoningEffort, afterReview, serviceTier, fastMode, and cwd. Target types are uncommittedChanges, baseBranch, pullRequest, pullRequests, commit, custom, branch, and path. Pass exact model IDs or display names like Astra 6.2. Set afterReview to auto-fix to automatically fix findings, or wait to leave them for the operator. For a requested next step, pass continuation instead of scheduling a timed follow-up. Use this only after an explicit operator request. Do not use computer use to click the Review composer. After success, stop work and end the turn. Do not poll or call this tool again.";
   }
 }
 
@@ -372,7 +372,7 @@ function inputSchemaForOperation(
           backend: {
             type: "string",
             description:
-              "Registered backend override. Omit it to inherit the current backend. Use `acp:grok` for Grok.",
+              "Registered backend override. Omit it to inherit the current backend. Use `acp:grok` for Grok or `acp:opencode` for OpenCode.",
           },
           model: {
             type: "string",
@@ -528,6 +528,10 @@ function inputSchemaForOperation(
             type: "string",
             enum: START_REVIEW_RUN_MODES,
             description: "Review engine: `codex-sub-agent`, `pwragent-sub-agent`, or `claude-code-review`. Combined `pullRequests` default to `pwragent-sub-agent`, or `claude-code-review` in its own Claude thread and workspace. Cross-provider, ACP, and secondary-workspace reviews require `pwragent-sub-agent`. `branch` and `path` targets require `claude-code-review`.",
+          },
+          continuation: {
+            type: "string",
+            description: "Optional next instruction for this thread, e.g. 'Make a PR'. Runs once after a successful review and any requested auto-fix turn, including clean reviews. Leave out when no next step was requested.",
           },
           afterReview: {
             type: "string",
@@ -1152,7 +1156,7 @@ function validateStartReviewArgs(
     };
   }
 
-  for (const field of ["cwd", "reviewBackend", "model", "reasoningEffort", "serviceTier"] as const) {
+  for (const field of ["continuation", "cwd", "reviewBackend", "model", "reasoningEffort", "serviceTier"] as const) {
     if (Object.hasOwn(args, field) && args[field] !== undefined && !readTrimmedString(args[field])) {
       return {
         ok: false,
@@ -1180,6 +1184,7 @@ function validateStartReviewArgs(
       target,
       ...(runMode ? { runMode } : {}),
       ...(afterReview ? { afterReview } : {}),
+      ...(args.continuation ? { continuation: readTrimmedString(args.continuation) } : {}),
       ...(cwd ? { cwd } : {}),
       ...(reviewBackend ? { reviewBackend: reviewBackend as StartReviewToolArgs["reviewBackend"] } : {}),
       ...(model ? { model } : {}),

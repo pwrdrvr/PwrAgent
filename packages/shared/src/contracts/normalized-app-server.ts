@@ -1,3 +1,4 @@
+import type { CyberAccessProgram } from "../codex-daybreak";
 import type { CodexSkillProfile } from "./codex-skill-profiles";
 import type { SubAgentLens } from "../subagent-kind";
 import type { ProjectForgeAutomation } from "../project-forge-automation";
@@ -841,6 +842,7 @@ export type AppServerThreadSummary = {
   serviceTier?: string;
   reasoningEffort?: string;
   fastMode?: boolean;
+  cyberAccessProgram?: CyberAccessProgram;
   acpRuntime?: AppServerAcpSessionRuntimeState;
   /** Owner-local ACP session with a verified HTTP Job Monitor catalog refresh. */
   jobMonitorCreationControl?: true;
@@ -3550,6 +3552,8 @@ export type AppServerNotification =
         threadId: string;
         model?: string;
         fastMode?: boolean;
+        /** null explicitly removes the override across JSON transports. */
+        cyberAccessProgram?: CyberAccessProgram | null;
         reasoningEffort?: string;
         serviceTier?: string;
       };

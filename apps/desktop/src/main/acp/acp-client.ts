@@ -470,6 +470,10 @@ type AcpCompactPromptUsage = {
   pending?: AcpSessionUpdateEvent;
 };
 
+type OpenCodeSteerPromptOutcome =
+  | { ok: true; result: unknown }
+  | { ok: false; error: unknown; handledDirectly?: boolean };
+
 type AcpActiveTurn = {
   conversationHistoryConfirmed?: boolean;
   grokPromptId?: string;
@@ -495,6 +499,10 @@ type AcpActiveTurn = {
   promptDispatched?: boolean;
   promptGeneration: number;
   pendingSteerHandoff?: AcpPromptSteerHandoff;
+  /** Concurrent `session/prompt` calls injected into an active OpenCode turn. */
+  pendingOpenCodeSteerPrompts?: Set<Promise<OpenCodeSteerPromptOutcome>>;
+  /** First asynchronous rejection from an injected OpenCode steer prompt. */
+  openCodeSteerFailure?: unknown;
   accumulatedPromptUsage?: Record<string, unknown>;
 };
 
@@ -1869,7 +1877,7 @@ export class AcpAgentClient {
       }
       return this.options.supportsTurnSteering === true;
     }
-    return this.options.backendId === "acp:grok"
+    return (this.options.backendId === "acp:grok" || this.options.backendId === "acp:opencode")
       && this.options.supportsTurnSteering === true;
   }
 
@@ -2103,12 +2111,20 @@ export class AcpAgentClient {
       throw new Error(
         this.options.backendId === "acp:antigravity"
           ? "Installed Antigravity CLI does not support turn steering over ACP"
-          : "Installed Grok Build does not support turn steering over ACP",
+          : this.options.backendId === "acp:opencode"
+            ? "Installed OpenCode CLI does not support turn steering over ACP"
+            : "Installed Grok Build does not support turn steering over ACP",
       );
     }
     if (this.options.backendId === "acp:antigravity") {
       return await this.withOperation(
         async () => await this.steerAntigravitySession(params),
+        params.sessionId,
+      );
+    }
+    if (this.options.backendId === "acp:opencode") {
+      return await this.withOperation(
+        async () => await this.steerOpenCodeSession(params),
         params.sessionId,
       );
     }
@@ -2413,6 +2429,142 @@ export class AcpAgentClient {
     }, () => undefined);
 
     await handoff.promise;
+    return { delivery: "currentTurn" };
+  }
+
+  /**
+   * OpenCode (`opencode acp`) steers a running turn by accepting a concurrent
+   * `session/prompt`: it appends the new user message to the active
+   * `SessionPrompt.loop`, processes it on the next step inside the same turn,
+   * and resolves both `session/prompt` calls once the loop exits.
+   */
+  private async steerOpenCodeSession(params: {
+    sessionId: string;
+    expectedTurnId?: string;
+    rejectIfCompacting?: boolean;
+    text: string;
+    prompt?: string;
+    parts?: AppServerThreadMessagePart[];
+    content: AcpPromptContentBlock[];
+    interjectionId: string;
+  }): Promise<{ delivery: "currentTurn" }> {
+    const activeTurn = this.activeTurns.get(params.sessionId);
+    if (!activeTurn || !activeTurn.promptDispatched) {
+      throw new Error("The OpenCode turn finished before steering was accepted");
+    }
+    if (params.expectedTurnId && activeTurn.turnId !== params.expectedTurnId) {
+      throw new Error(
+        `expected active turn id \`${params.expectedTurnId}\` but found \`${activeTurn.turnId}\``,
+      );
+    }
+    const session = this.options.store.getSession(this.options.backendId, params.sessionId);
+    const isCompactCommand = isAcpCompactPromptBlocks(
+      params.content,
+      session?.availableCommands,
+    );
+    if (params.rejectIfCompacting && activeTurn.isCompactCommand && !isCompactCommand) {
+      throw new Error("The OpenCode turn is compacting and cannot accept steering");
+    }
+    this.assertPromptAccess(params.sessionId);
+    const protocolSessionId = this.protocolSessionIdFor(params.sessionId);
+    const steerPromise = this.options.transport.request(
+      "session/prompt",
+      {
+        sessionId: protocolSessionId,
+        prompt: params.content,
+      },
+      ACP_TURN_PROMPT_REQUEST_TIMEOUT_MS,
+    );
+    let handedOffToTurn = false;
+    const tracked: Promise<OpenCodeSteerPromptOutcome> = steerPromise.then(
+      (result) => {
+        activeTurn.accumulatedPromptUsage = mergeAcpPromptResultUsage(
+          activeTurn.accumulatedPromptUsage,
+          readAcpPromptResultUsage(result, this.options.backendId),
+        );
+        return { ok: true as const, result };
+      },
+      (error: unknown) => {
+        if (handedOffToTurn) {
+          if (activeTurn.openCodeSteerFailure === undefined) {
+            activeTurn.openCodeSteerFailure = error;
+          }
+          return { ok: false as const, error };
+        }
+        return { ok: false as const, error, handledDirectly: true as const };
+      },
+    );
+    const steerSet = activeTurn.pendingOpenCodeSteerPrompts
+      ?? new Set<Promise<OpenCodeSteerPromptOutcome>>();
+    activeTurn.pendingOpenCodeSteerPrompts = steerSet;
+    steerSet.add(tracked);
+    void tracked.finally(() => {
+      steerSet.delete(tracked);
+    });
+
+    const immediate = await Promise.race([
+      tracked,
+      new Promise<"accepted">((resolve) => setImmediate(() => resolve("accepted"))),
+    ]);
+    if (immediate !== "accepted" && !immediate.ok) {
+      steerSet.delete(tracked);
+      throw immediate.error;
+    }
+    if (
+      immediate === "accepted"
+      && (this.disposed || this.activeTurns.get(params.sessionId) !== activeTurn)
+    ) {
+      steerSet.delete(tracked);
+      throw new Error("The OpenCode turn finished before steering was accepted");
+    }
+    handedOffToTurn = true;
+
+    const receivedAt = this.now();
+    const displayPrompt = params.prompt ?? params.text;
+    const messageId = `user:${activeTurn.turnId}:steer:${params.interjectionId}`;
+    const normalizer = this.normalizerFor(params.sessionId);
+    const previousActiveAssistantId = normalizer.readActiveAssistantMessageId();
+    const previousActiveReasoningId = normalizer.readActiveReasoningId();
+    const replay = normalizer.recordSteeredUserPrompt({
+      sessionId: params.sessionId,
+      messageId,
+      prompt: displayPrompt,
+      parts: params.parts,
+      turnId: activeTurn.turnId,
+      receivedAt,
+    });
+    const completedAssistantMessage = previousActiveAssistantId
+      ? normalizer.readMessageEntry(previousActiveAssistantId)
+      : undefined;
+    const completedReasoning = previousActiveReasoningId
+      ? normalizer.readReasoningEntry(previousActiveReasoningId)
+      : undefined;
+    const update: Record<string, unknown> = {
+      kind: "pwragent_steered_user_prompt",
+      messageId,
+      prompt: displayPrompt,
+      ...(params.parts?.length ? { parts: params.parts } : {}),
+      turnId: activeTurn.turnId,
+      createdAt: receivedAt,
+    };
+    try {
+      this.appendHistoryUpdate(params.sessionId, receivedAt, update);
+      this.markSessionHasConversationHistory(params.sessionId, receivedAt);
+    } catch (error) {
+      acpClientLog.warn("Could not persist accepted OpenCode steering message", {
+        sessionId: params.sessionId,
+        turnId: activeTurn.turnId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    void this.notifySessionUpdate({
+      ...(completedAssistantMessage ? { completedAssistantMessage } : {}),
+      ...(completedReasoning ? { completedReasoning } : {}),
+      sessionId: params.sessionId,
+      replay,
+      turnId: activeTurn.turnId,
+      update,
+    });
     return { delivery: "currentTurn" };
   }
 
@@ -3269,11 +3421,42 @@ export class AcpAgentClient {
             );
           }
         }
+        const openCodeSteerResults: unknown[] = [];
+        while (activeTurn.pendingOpenCodeSteerPrompts?.size) {
+          const batch = [...activeTurn.pendingOpenCodeSteerPrompts];
+          const settled = await Promise.all(batch);
+          if (
+            this.disposed
+            || this.activeTurns.get(sessionId) !== activeTurn
+            || activeTurn.promptGeneration !== generation
+          ) {
+            return;
+          }
+          for (const outcome of settled) {
+            if (!outcome.ok) {
+              if (!outcome.handledDirectly && activeTurn.openCodeSteerFailure === undefined) {
+                activeTurn.openCodeSteerFailure = outcome.error;
+              }
+            } else {
+              openCodeSteerResults.push(outcome.result);
+            }
+          }
+        }
         const promptUsage = mergeAcpPromptResultUsage(
           activeTurn.accumulatedPromptUsage,
           readAcpPromptResultUsage(result, this.options.backendId),
         );
-        const responseError = this.promptResponseError(sessionId, result);
+        if (activeTurn.openCodeSteerFailure !== undefined) {
+          failedPromptUsage = promptUsage
+            ? readAcpPromptResultUsageEnvelope({ usage: promptUsage }, this.options.backendId)
+            : undefined;
+          throw activeTurn.openCodeSteerFailure;
+        }
+        const responseError = this.promptResponseError(sessionId, result)
+          ?? openCodeSteerResults.reduce<Error | undefined>(
+            (first, steerResult) => first ?? this.promptResponseError(sessionId, steerResult),
+            undefined,
+          );
         if (responseError) {
           failedPromptUsage = promptUsage
             ? readAcpPromptResultUsageEnvelope({ usage: promptUsage }, this.options.backendId)
@@ -3365,11 +3548,12 @@ export class AcpAgentClient {
           activeTurn.pendingSteerHandoff = undefined;
           handoff.reject(error);
         }
-        if (promptMayStillBeRunning(error)) {
-          // The agent never answered this prompt, so it may still be working
-          // and asking for approvals. Cancel it while the turn is still
-          // tracked: no new prompt can start until then, so the cancel
-          // cannot reach the next turn.
+        const hasPendingOpenCodeSteers = (activeTurn.pendingOpenCodeSteerPrompts?.size ?? 0) > 0;
+        if (promptMayStillBeRunning(error) || hasPendingOpenCodeSteers) {
+          // The agent never answered this prompt (or a concurrent OpenCode steer
+          // prompt is still in flight), so it may still be working and asking for
+          // approvals. Cancel it while the turn is still tracked: no new prompt
+          // can start until then, so the cancel cannot reach the next turn.
           await this.cancelSessionOperation(sessionId).catch(
             () => undefined,
           );
@@ -3378,6 +3562,22 @@ export class AcpAgentClient {
             || activeTurn.promptGeneration !== generation
           ) {
             return;
+          }
+        }
+        while (activeTurn.pendingOpenCodeSteerPrompts?.size) {
+          const batch = [...activeTurn.pendingOpenCodeSteerPrompts];
+          await Promise.race([
+            Promise.allSettled(batch),
+            new Promise<void>((resolve) => setTimeout(resolve, 1_500)),
+          ]);
+          if (
+            this.activeTurns.get(sessionId) !== activeTurn
+            || activeTurn.promptGeneration !== generation
+          ) {
+            return;
+          }
+          if (batch.some((pending) => activeTurn.pendingOpenCodeSteerPrompts?.has(pending))) {
+            break;
           }
         }
         const quotaHeldUntil = observeQuota?.({ error });

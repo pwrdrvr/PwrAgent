@@ -87,13 +87,14 @@ export function todoDispatchSpeed(params: {
   const model = params.model
     ? models.find((entry) => entry.id === params.model)
     : models.find((entry) => entry.current) ?? models[0];
-  const options = codexSpeedOptions(model, params.fastAllowed, backend.launchpadOptions?.supportsFastMode ?? false)
+  const tiers = codexSpeedOptions(model, true, backend.launchpadOptions?.supportsFastMode)
     .filter((speed) => params.onOwner || speed !== "ultrafast");
+  const options: CodexSpeed[] = params.fastAllowed ? tiers : ["standard"];
   const speed = params.preferred && options.includes(params.preferred) ? params.preferred : "standard";
   return {
     options,
     speed,
-    ...(options.length > 1 ? {} : { locked: params.fastAllowed ? "model" as const : "settings" as const }),
+    ...(options.length > 1 ? {} : { locked: tiers.length === 1 ? "model" as const : "settings" as const }),
   };
 }
 
