@@ -301,10 +301,9 @@ import { usePostOnboardingLaunchpad } from "./features/onboarding/usePostOnboard
 import { buildModelVerificationNotice } from "./features/notifications/model-verification-notice";
 import { QuitBlockerQueueToast } from "./features/notifications/QuitBlockerQueueToast";
 import { isStreamNoticeEvent } from "./features/notifications/codex-stream-notice";
-import { createCodexSystemErrorGate } from "./features/notifications/codex-system-error";
+import { useCodexSystemErrorGate } from "./features/notifications/useCodexSystemErrorGate";
 import {
   appNoticeReducer,
-  findRelatedBackendNotice,
   syncAppNoticeFamily,
   INITIAL_APP_NOTICE_STATE,
 } from "./features/notifications/app-notice-state";
@@ -666,8 +665,6 @@ function DesktopAppShell(props: {
     appNoticeReducer,
     INITIAL_APP_NOTICE_STATE,
   );
-  const visibleNotices = useRef(appNotices);
-  useLayoutEffect(() => { visibleNotices.current = appNotices; }, [appNotices]);
   const {
     codexLoginProfile,
     setCodexLoginProfile,
@@ -689,14 +686,6 @@ function DesktopAppShell(props: {
   // effect below, once `navigation` is defined.
   const backendErrorThreadsRef = useRef<NavigationThreadSummary[]>([]);
   const backendErrorDirectoriesRef = useRef<NavigationDirectorySummary[]>([]);
-  const codexConfigWarningsDismissed =
-    props.settings.snapshot?.experimental.codexConfigWarningsDismissed?.value;
-  // Read by the toast subscription without re-subscribing on every settings
-  // write, which replaces this array.
-  const codexConfigWarningsDismissedRef = useRef(codexConfigWarningsDismissed);
-  useEffect(() => {
-    codexConfigWarningsDismissedRef.current = codexConfigWarningsDismissed;
-  }, [codexConfigWarningsDismissed]);
   /* Per-thread incident disposition, keyed by notice id. Mirrors what the
      overlay persists so a reply to a live notification does not need to wait
      on a round trip to know whether the operator already silenced this. */
@@ -782,6 +771,14 @@ function DesktopAppShell(props: {
   } = useAppOwnerNotifications(claudeSignIn.controls.onSignIn);
 
   function useAppOwnerNotifications(onClaudeLogin: (() => void) | undefined) {
+    const codexConfigWarningsDismissed =
+      props.settings.snapshot?.experimental.codexConfigWarningsDismissed?.value;
+    // Read by the toast subscription without re-subscribing on every settings
+    // write, which replaces this array.
+    const codexConfigWarningsDismissedRef = useRef(codexConfigWarningsDismissed);
+    useEffect(() => {
+      codexConfigWarningsDismissedRef.current = codexConfigWarningsDismissed;
+    }, [codexConfigWarningsDismissed]);
     const resumePrAutoDispatchBudget = useCallback(() => {
       void desktopApi?.resumePrAutoDispatchBudget?.()
         .then((status) => {
@@ -1186,8 +1183,7 @@ function DesktopAppShell(props: {
       };
     }, [desktopApi, showAppNotice]);
 
-    const [codexErrors] = useState(createCodexSystemErrorGate);
-    useEffect(() => () => codexErrors.dispose(), [codexErrors]);
+    const codexErrors = useCodexSystemErrorGate(appNotices);
 
     // Surface backend turn failures + system errors as a durable toast. The
     // matching transcript entry (rendered from the thread overlay's
@@ -1688,13 +1684,8 @@ function DesktopAppShell(props: {
               ),
             },
           });
-          if (scope) {
-            // A dismissal during the delay must not resurrect this incident.
-            if (findRelatedBackendNotice(visibleNotices.current, signal)) return;
-            codexErrors.status(scope, show);
-          } else {
-            show();
-          }
+          if (scope) codexErrors.status(scope, signal, show);
+          else show();
           return;
         }
       });
@@ -5214,7 +5205,7 @@ function DesktopAppShell(props: {
               Boolean(props.settings.snapshot)
               || !desktopApi?.readSettings
             }
-            dismissedWarningIds={codexConfigWarningsDismissed}
+            dismissedWarningIds={props.settings.snapshot?.experimental.codexConfigWarningsDismissed?.value}
             onSuppressWarning={suppressCodexWarning}
           />
           <FederationShutdownNotices desktopApi={desktopApi} onNoticeChanged={syncFederationShutdownNotice} />
