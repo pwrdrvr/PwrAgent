@@ -10,14 +10,18 @@ import type {
   NavigationDirectorySummary,
   NavigationThreadSummary,
 } from "@pwragent/shared/contracts/navigation";
+import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
 import type { WorktreeSnapshotSummary } from "@pwragent/shared/contracts/normalized-app-server";
+import { GitDirectoryService } from "../app-server/git-directory-service";
 import { runGitCommand } from "../app-server/git-executable";
+import { attachRemoteThreadsToLocalDirectories } from "../app-server/navigation-viewer-pins";
 import {
   isPathStrictlyInside,
   moveProjectDirectory,
   preflightMoveProjectDirectory,
   type ProjectMoveDeps,
 } from "../app-server/project-move-service";
+import { gitSubprocessDiagnostics } from "../diagnostics/git-subprocess-diagnostics";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { StateDb } from "../state/state-db";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
@@ -344,4 +348,258 @@ it("rejects moving a folder inside itself", () => {
   expect(isPathStrictlyInside("/a/b/c", "/a/b")).toBe(true);
   expect(isPathStrictlyInside("/a/bc", "/a/b")).toBe(false);
   expect(isPathStrictlyInside("/a/b", "/a/b")).toBe(false);
+});
+
+it("keeps indexed placeholder repository merges in parity with step-by-step unindexed attachment", () => {
+  const makeRemoteThread = (
+    id: string,
+    label: string,
+    repositoryKey?: string,
+    repositoryKeys?: string[],
+  ): NavigationThreadSummary => ({
+    id,
+    source: "codex",
+    title: id,
+    titleSource: "derived",
+    createdAt: 1_000,
+    updatedAt: 1_000,
+    linkedDirectories: [{
+      id: `/peer/${label}`,
+      kind: "local",
+      label,
+      path: `/peer/${label}`,
+      ...(repositoryKey ? { repositoryKey } : {}),
+      ...(repositoryKeys ? { repositoryKeys } : {}),
+    }],
+    inbox: { inInbox: false },
+    federation: {
+      ref: buildFederatedThreadRef({ instanceId: "peer-1", backend: "codex", threadId: id }),
+      instanceLabel: "Peer 1",
+    },
+  });
+
+  // Pinned counterexample: placeholder created without a repository gains one
+  // from thread 2, then thread 3 (different folder, same repo) must coalesce
+  // onto it and thread 4 (same folder, conflicting repo) must NOT hijack it.
+  const pinnedSequence = [
+    makeRemoteThread("t1", "app"),
+    makeRemoteThread("t2", "app", "github.com/PwrDrvr/App"),
+    makeRemoteThread("t3", "app-win", "github.com/pwrdrvr/app"),
+    makeRemoteThread("t4", "app", "github.com/other/app"),
+  ];
+  const batchResult = attachRemoteThreadsToLocalDirectories([], pinnedSequence);
+  const stepByStepResult = pinnedSequence.reduce<NavigationDirectorySummary[]>(
+    (acc, thread) => attachRemoteThreadsToLocalDirectories(acc, [thread]),
+    [],
+  );
+  expect(batchResult).toEqual(stepByStepResult);
+  // t1, t2, t3 share one placeholder; t4 stays separated from the attributed placeholder or matches consistently.
+  expect(batchResult.find((d) => d.threadKeys.some((k) => k.endsWith(":t3")))?.threadKeys)
+    .toContain(batchResult.find((d) => d.threadKeys.some((k) => k.endsWith(":t1")))?.threadKeys[0]);
+  // Mixed-case repository keys must not duplicate inside repositoryKeys.
+  for (const dir of batchResult) {
+    const allRepos = [dir.repositoryKey, ...(dir.repositoryKeys ?? [])].filter(Boolean).map((r) => r!.toLowerCase());
+    expect(new Set(allRepos).size).toBe(allRepos.length);
+  }
+
+  // Generated MBT check: indexed batch attachment agrees with step-by-step unindexed attachment.
+  const labelArb = fc.constantFrom("app", "app-win", "lab");
+  const repoArb = fc.constantFrom(undefined, "github.com/org/app", "github.com/ORG/APP", "github.com/other/app");
+  fc.assert(fc.property(
+    fc.array(fc.tuple(labelArb, repoArb), { minLength: 2, maxLength: 6 }),
+    (specs) => {
+      const threads = specs.map(([label, repo], index) => makeRemoteThread(`t-${index}`, label, repo));
+      const batched = attachRemoteThreadsToLocalDirectories([], threads);
+      const stepwise = threads.reduce<NavigationDirectorySummary[]>(
+        (acc, thread) => attachRemoteThreadsToLocalDirectories(acc, [thread]),
+        [],
+      );
+      expect(batched.map((d) => ({
+        key: d.key,
+        threadKeys: d.threadKeys,
+        repositoryKey: d.repositoryKey?.toLowerCase(),
+        repositoryKeys: d.repositoryKeys?.map((r) => r.toLowerCase()),
+      }))).toEqual(stepwise.map((d) => ({
+        key: d.key,
+        threadKeys: d.threadKeys,
+        repositoryKey: d.repositoryKey?.toLowerCase(),
+        repositoryKeys: d.repositoryKeys?.map((r) => r.toLowerCase()),
+      })));
+    },
+  ), { numRuns: 5 });
+});
+
+it("deduplicates extraLinkedDirectories, matches backslash-escaped payloads, and un-hides moved launchpads in migrateProjectDirectoryPath", async () => {
+  const db = openInMemoryStateDb();
+  try {
+    const store = new SqliteOverlayStore(db);
+    const oldPath = "/Users/op/github/PwrSuiteLab";
+    const newPath = "/Users/op/pwrdrvr/PwrSuiteLab";
+
+    // Target launchpad was previously hidden, while source is visible.
+    await store.upsertDirectoryLaunchpad({
+      directoryKey: `directory:${oldPath}`,
+      directoryKind: "directory",
+      directoryLabel: "PwrSuiteLab",
+      directoryPath: oldPath,
+      backend: "codex",
+      executionMode: "auto",
+      workMode: "local",
+      prompt: "",
+      registeredAt: 1_000,
+      createdAt: 1_000,
+      updatedAt: 1_000,
+    });
+    await store.upsertDirectoryLaunchpad({
+      directoryKey: `directory:${newPath}`,
+      directoryKind: "directory",
+      directoryLabel: "PwrSuiteLab",
+      directoryPath: newPath,
+      backend: "codex",
+      executionMode: "auto",
+      workMode: "local",
+      prompt: "",
+      hiddenFromDirectoryList: true,
+      createdAt: 1_000,
+      updatedAt: 1_000,
+    });
+
+    // Thread overlay already has BOTH oldPath and newPath in extraLinkedDirectories.
+    await store.addLinkedDirectory({
+      backend: "codex",
+      threadId: "t-dedupe",
+      directory: { id: oldPath, kind: "local", label: "PwrSuiteLab", path: oldPath },
+    });
+    await store.addLinkedDirectory({
+      backend: "codex",
+      threadId: "t-dedupe",
+      directory: { id: newPath, kind: "local", label: "PwrSuiteLab", path: newPath },
+    });
+
+    // Thread overlay stored with backslash-separated path (Windows-serialized JSON).
+    await store.upsertWorktreeSnapshot({
+      backend: "codex",
+      threadId: "t-win-slash",
+      snapshot: {
+        id: "snap-bs",
+        backend: "codex",
+        threadId: "t-win-slash",
+        repositoryPath: "\\Users\\op\\github\\PwrSuiteLab",
+        worktreePath: "/Users/op/.pwragent/worktrees/bs/PwrSuiteLab",
+        snapshotRef: "refs/pwragent/snapshots/snap-bs",
+        snapshotCommit: "0123456789abcdef0123456789abcdef01234567",
+        sourceBranch: "feat/bs",
+        sourceHead: "0123456789abcdef0123456789abcdef01234567",
+        createdAt: 1_000,
+        ignoredFilesExcluded: false,
+        state: "hibernated",
+      },
+    });
+
+    expect(store.countWorktreeSnapshotsForRepository(oldPath)).toBe(1);
+    const migrated = store.migrateProjectDirectoryPath({ fromPath: oldPath, toPath: newPath, movedAt: 2_000 });
+    expect(migrated.updatedSnapshots).toBe(1);
+
+    const dedupedOverlay = await store.getThreadOverlayState({ backend: "codex", threadId: "t-dedupe" });
+    expect(dedupedOverlay?.extraLinkedDirectories).toHaveLength(1);
+    expect(dedupedOverlay?.extraLinkedDirectories[0]?.path).toBe(newPath);
+
+    const bsOverlay = await store.getThreadOverlayState({ backend: "codex", threadId: "t-win-slash" });
+    expect(bsOverlay?.worktreeSnapshots?.[0]?.repositoryPath).toBe(newPath);
+
+    const targetLaunchpad = await store.getDirectoryLaunchpad({ directoryKey: `directory:${newPath}` });
+    expect(targetLaunchpad?.hiddenFromDirectoryList).not.toBe(true);
+  } finally {
+    db.close();
+  }
+});
+
+it("scales preflight and moveProjectDirectory overlay reads with source-project threads, not total profile threads", async () => {
+  const { tempDir } = createTempStateDb("pwragent-move-scale-");
+  try {
+    const root = await realpath(tempDir);
+    const sourcePath = canonicalizeNavigationPath(path.join(root, "source", "TargetRepo"));
+    const targetPath = canonicalizeNavigationPath(path.join(root, "dest", "TargetRepo"));
+    await mkdir(sourcePath, { recursive: true });
+
+    const measureReads = async (unrelatedThreadCount: number): Promise<{ preflightReads: number; moveReads: number }> => {
+      const threads: NavigationThreadSummary[] = [
+        {
+          id: "target-thread-1",
+          source: "codex",
+          title: "Target thread",
+          titleSource: "derived",
+          createdAt: 1_000,
+          updatedAt: 1_000,
+          linkedDirectories: [{ id: sourcePath, kind: "local", label: "TargetRepo", path: sourcePath }],
+          inbox: { inInbox: false },
+        },
+        ...Array.from({ length: unrelatedThreadCount }, (_, idx) => ({
+          id: `unrelated-${idx}`,
+          source: "codex" as const,
+          title: `Unrelated ${idx}`,
+          titleSource: "derived" as const,
+          createdAt: 1_000,
+          updatedAt: 1_000,
+          linkedDirectories: [{
+            id: `/other/repo-${idx % 10}`,
+            kind: "local" as const,
+            label: `repo-${idx % 10}`,
+            path: `/other/repo-${idx % 10}`,
+          }],
+          inbox: { inInbox: false },
+        })),
+      ];
+      let overlayReads = 0;
+      const deps: ProjectMoveDeps = {
+        loadNavigationState: async () => ({ directories: [], threads }),
+        getThreadOverlay: async () => {
+          overlayReads += 1;
+          return undefined;
+        },
+        countSnapshotsForRepository: () => 0,
+        threadHasActiveTurn: () => false,
+        relinkMovedMainCheckoutThread: async () => ({ warnings: [] }),
+        migrateProjectDirectoryPath: () => ({ updatedOverlays: 0, updatedSnapshots: 0 }),
+      };
+
+      await preflightMoveProjectDirectory({ sourcePath, targetPath, mode: "move" }, deps);
+      const preflightReads = overlayReads;
+      overlayReads = 0;
+      await moveProjectDirectory({ sourcePath, targetPath, mode: "move" }, deps);
+      const moveReads = overlayReads;
+      // Move back so next scale point can reuse sourcePath.
+      await moveProjectDirectory({ sourcePath: targetPath, targetPath: sourcePath, mode: "move" }, deps);
+      return { preflightReads, moveReads };
+    };
+
+    const at40 = await measureReads(40);
+    const at80 = await measureReads(80);
+    const at160 = await measureReads(160);
+    // Must stay O(threads_in_source_project) = 1 across n=40, 2n=80, 4n=160!
+    expect(at40).toEqual({ preflightReads: 1, moveReads: 1 });
+    expect(at80).toEqual({ preflightReads: 1, moveReads: 1 });
+    expect(at160).toEqual({ preflightReads: 1, moveReads: 1 });
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+it("avoids spawning git subprocesses when reading status of a missing directory", async () => {
+  const { tempDir } = createTempStateDb("pwragent-missing-git-");
+  const service = new GitDirectoryService();
+  const totalGitSpawns = () =>
+    gitSubprocessDiagnostics.snapshot().buckets.reduce((sum, bucket) => sum + bucket.totals.started, 0);
+  try {
+    const missingPath = path.join(await realpath(tempDir), "does-not-exist-repo");
+    const beforeSpawns = totalGitSpawns();
+    const status = await service.readDirectoryStatus({ path: missingPath });
+    const afterSpawns = totalGitSpawns();
+    expect(status?.directoryMissing).toBe(true);
+    expect(status?.syncState).toBe("status-unavailable");
+    expect(afterSpawns - beforeSpawns).toBe(0);
+  } finally {
+    service.closeStatusReads();
+    await rm(tempDir, { recursive: true, force: true });
+  }
 });

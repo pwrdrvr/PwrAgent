@@ -55,6 +55,7 @@ export function isUsableDestination(value: string): boolean {
   return trimmed.startsWith("/")
     || trimmed === "~"
     || trimmed.startsWith("~/")
+    || trimmed.startsWith("~\\")
     || /^[A-Za-z]:[\\/]/.test(trimmed)
     || trimmed.startsWith("\\\\");
 }

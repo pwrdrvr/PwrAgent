@@ -107,7 +107,14 @@ function mergePlaceholderRepositories(
       ...(incoming.repositoryKeys ? { repositoryKeys: incoming.repositoryKeys } : {}),
     };
   }
-  const added = incomingRepositories.filter((repository) => !existingRepositories.includes(repository));
+  const existingLower = new Set(existingRepositories.map((repository) => repository.toLowerCase()));
+  const added: string[] = [];
+  for (const repository of incomingRepositories) {
+    const lower = repository.toLowerCase();
+    if (existingLower.has(lower)) continue;
+    existingLower.add(lower);
+    added.push(repository);
+  }
   return added.length
     ? { ...existing, repositoryKeys: [...existing.repositoryKeys ?? [], ...added] }
     : existing;
@@ -182,7 +189,12 @@ export function attachRemoteThreadsToLocalDirectories(
         const incomingRepos = repositoriesOf(placeholder).map((r) => r.toLowerCase());
         const sharesRepository = incomingRepos.some((repo) => existingRepos.includes(repo));
         if (placeholder.key === mergedDirectories[homeIndex]!.key || sharesRepository) {
-          mergedDirectories[homeIndex] = mergePlaceholderRepositories(mergedDirectories[homeIndex]!, placeholder);
+          const previous = mergedDirectories[homeIndex]!;
+          const updated = mergePlaceholderRepositories(previous, placeholder);
+          if (updated !== previous) {
+            mergedDirectories[homeIndex] = updated;
+            lookup?.update(homeIndex);
+          }
         }
       }
     }

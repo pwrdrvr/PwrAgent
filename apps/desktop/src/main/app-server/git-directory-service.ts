@@ -1177,6 +1177,13 @@ export class GitDirectoryService {
     userRefresh: boolean,
     selected: boolean,
   ): Promise<NavigationDirectoryGitStatus | undefined> {
+    if (this.runGitCommand === defaultRunGit && !(await statIfPresent(cwd))) {
+      return {
+        syncState: "status-unavailable",
+        directoryMissing: true,
+        statusUnavailableReason: `Folder not found on disk: ${cwd}`,
+      };
+    }
     const runGit = this.statusGitRunner(selected);
     const gitEnv = this.gitEnv;
     const observation = this.runGitCommand === defaultRunGit

@@ -8809,6 +8809,13 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
             directoryLabel: toLabel,
             updatedAt: Math.max(fromLaunchpad.updatedAt, params.movedAt),
           });
+        } else if (toLaunchpad.hiddenFromDirectoryList && !fromLaunchpad.hiddenFromDirectoryList) {
+          this.writeDirectoryLaunchpad({
+            ...toLaunchpad,
+            hiddenFromDirectoryList: undefined,
+            registeredAt: toLaunchpad.registeredAt ?? fromLaunchpad.registeredAt ?? params.movedAt,
+            updatedAt: Math.max(toLaunchpad.updatedAt, params.movedAt),
+          });
         }
         this.stateDb.raw.prepare("DELETE FROM directory_launchpads WHERE directory_path = ?").run(fromKey);
         launchpadChanged = true;
@@ -8875,8 +8882,12 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         if (rewrittenPaths.length > 1) {
           const preferredCanonical = canonicalizeNavigationPath(group.preferredPath);
           const nextPreferred = navigationPathIdentity(preferredCanonical, ignoreCase) === fromId ? toPath : preferredCanonical;
+          const nextPreferredId = navigationPathIdentity(nextPreferred, ignoreCase);
+          const matchedPreferred = rewrittenPaths.find(
+            (candidate) => navigationPathIdentity(candidate, ignoreCase) === nextPreferredId,
+          );
           nextGroups.push({
-            preferredPath: rewrittenPaths.includes(nextPreferred) ? nextPreferred : rewrittenPaths[0]!,
+            preferredPath: matchedPreferred ?? rewrittenPaths[0]!,
             paths: rewrittenPaths,
             ...(params.repositoryKey ?? group.repositoryKey
               ? { repositoryKey: params.repositoryKey ?? group.repositoryKey }
@@ -8889,9 +8900,11 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       }
 
       // 6. Rewrite thread overlays whose extraLinkedDirectories or worktreeSnapshots reference fromPath.
+      // Pre-filter on the folder basename so Windows backslash-escaped JSON paths match before exact JS filtering.
       let updatedOverlays = 0;
       let updatedSnapshots = 0;
-      const escapedNeedle = fromPath.replace(/[%_\\]/g, "\\$&");
+      const likeSeed = path.posix.basename(fromPath) || fromPath;
+      const escapedNeedle = likeSeed.replace(/[%_\\]/g, "\\$&");
       const candidateRows = this.stateDb.raw
         .prepare("SELECT thread_id, payload FROM threads WHERE payload LIKE ? ESCAPE '\\'")
         .all(`%${escapedNeedle}%`) as Array<{ thread_id: string; payload: string }>;
@@ -8905,7 +8918,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         let changed = false;
         let nextExtra = overlay.extraLinkedDirectories;
         if (Array.isArray(overlay.extraLinkedDirectories) && overlay.extraLinkedDirectories.length > 0) {
-          nextExtra = overlay.extraLinkedDirectories.map((directory) => {
+          const rewritten = overlay.extraLinkedDirectories.map((directory) => {
             const canonical = canonicalizeNavigationPath(directory.path);
             if (navigationPathIdentity(canonical, ignoreCase) !== fromId) return directory;
             changed = true;
@@ -8919,6 +8932,19 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
               label: toLabel,
             };
           });
+          if (changed) {
+            const seenExtra = new Set<string>();
+            nextExtra = rewritten.filter((directory) => {
+              const dirPathId = navigationPathIdentity(canonicalizeNavigationPath(directory.path), ignoreCase);
+              const wtPathId = directory.worktreePath
+                ? navigationPathIdentity(canonicalizeNavigationPath(directory.worktreePath), ignoreCase)
+                : "";
+              const dedupeKey = `${directory.kind}\0${dirPathId}\0${wtPathId}`;
+              if (seenExtra.has(dedupeKey)) return false;
+              seenExtra.add(dedupeKey);
+              return true;
+            });
+          }
         }
         let nextSnapshots = overlay.worktreeSnapshots;
         if (Array.isArray(overlay.worktreeSnapshots) && overlay.worktreeSnapshots.length > 0) {
@@ -8955,7 +8981,8 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     const ignoreCase = process.platform === "win32";
     const targetId = navigationPathIdentity(canonical, ignoreCase);
     if (!canonical) return 0;
-    const escapedNeedle = canonical.replace(/[%_\\]/g, "\\$&");
+    const likeSeed = path.posix.basename(canonical) || canonical;
+    const escapedNeedle = likeSeed.replace(/[%_\\]/g, "\\$&");
     const rows = this.stateDb.raw
       .prepare(
         "SELECT payload FROM threads WHERE payload LIKE '%\"worktreeSnapshots\"%' AND payload LIKE ? ESCAPE '\\'",

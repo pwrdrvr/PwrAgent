@@ -309,6 +309,7 @@ export function classifyDirectoryInProfile(
 function collectStablePathByLabel(
   threads: NavigationThreadSummary[],
   workspaceRoots: readonly string[] | undefined,
+  redirectMap: ReadonlyMap<string, string>,
 ): Map<string, string | undefined> {
   const pathsByLabel = new Map<string, Set<string>>();
 
@@ -321,10 +322,25 @@ function collectStablePathByLabel(
       if (isToolManagedWorktreePath(descriptor.path)) {
         continue;
       }
-
-      const paths = pathsByLabel.get(descriptor.label) ?? new Set<string>();
-      paths.add(descriptor.path);
-      pathsByLabel.set(descriptor.label, paths);
+      const effectivePath =
+        redirectMap.size > 0
+          ? redirectMap.get(redirectPathIdentity(descriptor.path)) ?? descriptor.path
+          : descriptor.path;
+      const effectiveLabel = effectivePath !== descriptor.path
+        ? displayDirectoryLabel({
+            kind: "directory",
+            label: pathBaseName(effectivePath),
+            path: effectivePath,
+          })
+        : descriptor.label;
+      const paths = pathsByLabel.get(effectiveLabel) ?? new Set<string>();
+      paths.add(effectivePath);
+      pathsByLabel.set(effectiveLabel, paths);
+      if (effectiveLabel !== descriptor.label) {
+        const legacyPaths = pathsByLabel.get(descriptor.label) ?? new Set<string>();
+        legacyPaths.add(effectivePath);
+        pathsByLabel.set(descriptor.label, legacyPaths);
+      }
     }
   }
 
@@ -708,7 +724,7 @@ export function buildDirectorySummaries(params: {
 }): NavigationDirectorySummary[] {
   const summaries = new Map<string, NavigationDirectorySummary>();
   const redirectMap = buildProjectPathRedirectMap(params.pathRedirects);
-  const stablePathByLabel = collectStablePathByLabel(params.threads, params.workspaceRoots);
+  const stablePathByLabel = collectStablePathByLabel(params.threads, params.workspaceRoots, redirectMap);
   const managedWorktreeDescriptorByOrigin =
     collectManagedWorktreeDescriptorByOrigin(params.threads);
   const allowedWorkspaceRoots = workspaceRootSet(params.workspaceRoots);

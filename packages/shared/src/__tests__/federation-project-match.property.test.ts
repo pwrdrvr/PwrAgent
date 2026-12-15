@@ -6,7 +6,11 @@ import {
   indexRemoteHomeDirectories,
   type RemoteHomeCandidate,
 } from "../federation-project-match";
-import { buildProjectPathRedirectMap, resolveProjectPathRedirect } from "../directory-navigation";
+import {
+  buildDirectorySummaries,
+  buildProjectPathRedirectMap,
+  resolveProjectPathRedirect,
+} from "../directory-navigation";
 import { setConfiguredWorktreeFolder } from "../worktree-paths";
 
 const repositoryKey = "github.com/example/project";
@@ -219,5 +223,98 @@ describe("federated project destinations", () => {
         }
       },
     ), { numRuns: 50 });
+  });
+
+  it("prefers a healthy shared-remote checkout over a missing origin-matching checkout", () => {
+    const missingOrigin: RemoteHomeCandidate = {
+      key: "directory:/Users/op/github/PwrSuiteLab",
+      kind: "directory",
+      label: "PwrSuiteLab",
+      path: "/Users/op/github/PwrSuiteLab",
+      gitStatus: {
+        originRepository: "github.com/fork/pwrsuitelab",
+        remoteRepositories: ["github.com/fork/pwrsuitelab"],
+        syncState: "status-unavailable",
+        directoryMissing: true,
+      },
+    };
+    const healthyRemote: RemoteHomeCandidate = {
+      key: "directory:/Users/op/pwrdrvr/PwrSuiteLab",
+      kind: "directory",
+      label: "PwrSuiteLab",
+      path: "/Users/op/pwrdrvr/PwrSuiteLab",
+      gitStatus: {
+        originRepository: "github.com/pwrdrvr/pwrsuitelab",
+        remoteRepositories: ["github.com/pwrdrvr/pwrsuitelab", "github.com/fork/pwrsuitelab"],
+        syncState: "in-sync",
+      },
+    };
+    const peerResult = findPeerCounterpartDirectory(
+      {
+        kind: "directory",
+        label: "PwrSuiteLab",
+        path: "/peer/PwrSuiteLab",
+        repositoryKey: "github.com/fork/pwrsuitelab",
+        repositoryKeys: ["github.com/fork/pwrsuitelab", "github.com/pwrdrvr/pwrsuitelab"],
+      },
+      [
+        {
+          kind: "directory",
+          label: missingOrigin.label,
+          path: missingOrigin.path,
+          repositoryKey: "github.com/fork/pwrsuitelab",
+          repositoryKeys: ["github.com/fork/pwrsuitelab"],
+          gitStatus: missingOrigin.gitStatus,
+        },
+        {
+          kind: "directory",
+          label: healthyRemote.label,
+          path: healthyRemote.path,
+          repositoryKey: "github.com/pwrdrvr/pwrsuitelab",
+          repositoryKeys: ["github.com/pwrdrvr/pwrsuitelab", "github.com/fork/pwrsuitelab"],
+          gitStatus: healthyRemote.gitStatus,
+        },
+      ],
+    );
+    expect(peerResult?.path).toBe("/Users/op/pwrdrvr/PwrSuiteLab");
+
+    const remoteThread = {
+      linkedDirectories: [{
+        id: "/peer/PwrSuiteLab",
+        kind: "local" as const,
+        label: "PwrSuiteLab",
+        path: "/peer/PwrSuiteLab",
+        repositoryKey: "github.com/fork/pwrsuitelab",
+        repositoryKeys: ["github.com/fork/pwrsuitelab", "github.com/pwrdrvr/pwrsuitelab"],
+      }],
+    };
+    const dirs = [missingOrigin, healthyRemote];
+    expect(findRemoteHomeDirectoryIndex(dirs, remoteThread)).toBe(1);
+    expect(findRemoteHomeDirectoryIndex(dirs, remoteThread, indexRemoteHomeDirectories(dirs))).toBe(1);
+  });
+
+  it("folds managed worktree threads onto the moved destination even when legacy threads still reference the old path", () => {
+    const oldPath = "/Users/op/github/PwrSuiteLab";
+    const newPath = "/Users/op/pwrdrvr/PwrSuiteLab";
+    const makeThread = (id: string, linkedPath: string) => ({
+      id,
+      source: "codex" as const,
+      title: id,
+      titleSource: "derived" as const,
+      createdAt: 1_000,
+      updatedAt: 1_000,
+      linkedDirectories: [{ id: linkedPath, kind: "local" as const, label: "PwrSuiteLab", path: linkedPath }],
+      inbox: { inInbox: false },
+    });
+    const summaries = buildDirectorySummaries({
+      threads: [
+        makeThread("legacy-settled", oldPath),
+        makeThread("active-moved", newPath),
+        makeThread("codex-worktree", "/Users/op/.codex/worktrees/ab12/PwrSuiteLab"),
+      ],
+      pathRedirects: [{ fromPath: oldPath, toPath: newPath, movedAt: 2_000 }],
+    });
+    expect(summaries.map((s) => s.path)).toEqual([newPath]);
+    expect(summaries[0]!.threadKeys).toHaveLength(3);
   });
 });

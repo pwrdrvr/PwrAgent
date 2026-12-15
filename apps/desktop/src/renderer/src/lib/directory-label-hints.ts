@@ -70,13 +70,24 @@ export function directoryLabelHints(
     const remainders = new Map(
       [...distinct].map(([id, segments]) => [id, segments.slice(0, segments.length - shared)]),
     );
+    const suffixCountsByDepth = new Map<number, Map<string, number>>();
+    const suffixCounts = (count: number): Map<string, number> => {
+      const existing = suffixCountsByDepth.get(count);
+      if (existing) return existing;
+      const counts = new Map<string, number>();
+      for (const segments of remainders.values()) {
+        const suffix = lastSegments(segments, count);
+        counts.set(suffix, (counts.get(suffix) ?? 0) + 1);
+      }
+      suffixCountsByDepth.set(count, counts);
+      return counts;
+    };
     const hintById = new Map<string, string>();
     for (const [id, remainder] of remainders) {
       let count = 1;
       while (
         count < remainder.length
-        && [...remainders].some(([otherId, other]) =>
-          otherId !== id && lastSegments(other, count) === lastSegments(remainder, count))
+        && (suffixCounts(count).get(lastSegments(remainder, count)) ?? 0) > 1
       ) {
         count += 1;
       }

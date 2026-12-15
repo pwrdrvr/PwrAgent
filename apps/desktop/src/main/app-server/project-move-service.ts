@@ -269,6 +269,9 @@ async function classifySourceThreads(
 
   for (const thread of threads) {
     if (thread.federation) continue;
+    // NavigationThreadSummary.linkedDirectories already merges overlay
+    // extraLinkedDirectories; skip SQLite overlay reads for unrelated projects.
+    if (!threadBelongsToSourcePath(thread, sourcePath)) continue;
     const overlay = await deps.getThreadOverlay({
       backend: thread.source,
       threadId: thread.id,
@@ -375,10 +378,13 @@ function buildSuggestedTargets(params: {
     .map((entry) => entry.target);
 }
 
-export async function preflightMoveProjectDirectory(
+async function preflightMoveProjectDirectoryInternal(
   request: MoveProjectPreflightRequest,
   deps: ProjectMoveDeps,
-): Promise<MoveProjectPreflightResponse> {
+): Promise<{
+  response: MoveProjectPreflightResponse;
+  classified: ClassifiedProjectThreads;
+}> {
   const sourcePath = normalizeAbsolutePath(request.sourcePath, "source project");
   const targetPath = request.targetPath?.trim()
     ? normalizeAbsolutePath(request.targetPath, "destination project")
@@ -422,14 +428,21 @@ export async function preflightMoveProjectDirectory(
     });
   }
   if (targetPath && targetInfo) {
-    if (isSamePathIdentity(sourcePath, targetPath)) {
+    const sourceCompare = sourceInfo.realPath ?? sourcePath;
+    const targetCompare = targetInfo.realPath ?? targetPath;
+    if (isSamePathIdentity(sourcePath, targetPath) || isSamePathIdentity(sourceCompare, targetCompare)) {
       blockers.push({
         code: "same-path",
         message: "Destination must be different from the current project folder.",
       });
     } else if (
       mode === "move"
-      && (isPathStrictlyInside(targetPath, sourcePath) || isPathStrictlyInside(sourcePath, targetPath))
+      && (
+        isPathStrictlyInside(targetPath, sourcePath)
+        || isPathStrictlyInside(sourcePath, targetPath)
+        || isPathStrictlyInside(targetCompare, sourceCompare)
+        || isPathStrictlyInside(sourceCompare, targetCompare)
+      )
     ) {
       blockers.push({
         code: "target-inside-source",
@@ -470,20 +483,30 @@ export async function preflightMoveProjectDirectory(
   });
 
   return {
-    sourcePath,
-    sourceExists: sourceInfo.exists && sourceInfo.isDirectory,
-    sourceIsGitRepo: sourceInfo.isGitRepo,
-    sourceIsWorktree: sourceInfo.isWorktree,
-    ...(repositoryKey ? { repositoryKey } : {}),
-    suggestedTargets,
-    activeMainCheckoutThreadCount: classified.activeMainCheckoutThreads.length,
-    worktreeThreadCount: classified.worktreeThreads.length,
-    settledThreadCount: classified.settledThreads.length,
-    archivedOrHibernatedSnapshotCount,
-    linkedWorktreePaths,
-    blockers,
-    canProceed: blockers.length === 0 && Boolean(targetPath),
+    response: {
+      sourcePath,
+      sourceExists: sourceInfo.exists && sourceInfo.isDirectory,
+      sourceIsGitRepo: sourceInfo.isGitRepo,
+      sourceIsWorktree: sourceInfo.isWorktree,
+      ...(repositoryKey ? { repositoryKey } : {}),
+      suggestedTargets,
+      activeMainCheckoutThreadCount: classified.activeMainCheckoutThreads.length,
+      worktreeThreadCount: classified.worktreeThreads.length,
+      settledThreadCount: classified.settledThreads.length,
+      archivedOrHibernatedSnapshotCount,
+      linkedWorktreePaths,
+      blockers,
+      canProceed: blockers.length === 0 && Boolean(targetPath),
+    },
+    classified,
   };
+}
+
+export async function preflightMoveProjectDirectory(
+  request: MoveProjectPreflightRequest,
+  deps: ProjectMoveDeps,
+): Promise<MoveProjectPreflightResponse> {
+  return (await preflightMoveProjectDirectoryInternal(request, deps)).response;
 }
 
 async function moveDirectoryOnDisk(sourcePath: string, targetPath: string, isGitRepo: boolean): Promise<void> {
@@ -567,16 +590,13 @@ export async function moveProjectDirectory(
   const targetPath = normalizeAbsolutePath(request.targetPath, "destination project");
   const mode = request.mode;
 
-  const preflight = await preflightMoveProjectDirectory(
+  const { response: preflight, classified } = await preflightMoveProjectDirectoryInternal(
     { sourcePath, targetPath, mode },
     deps,
   );
   if (!preflight.canProceed) {
     throw new Error(preflight.blockers[0]?.message ?? "Project move cannot proceed.");
   }
-
-  const navigation = await deps.loadNavigationState();
-  const classified = await classifySourceThreads(navigation.threads, sourcePath, deps);
 
   // 1. Move repository on disk when in "move" mode.
   let movedOnDisk = false;

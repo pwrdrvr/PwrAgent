@@ -94,22 +94,28 @@ export function findPeerCounterpartDirectory<T extends PeerDirectory>(
     return grouped.length === 1 ? grouped[0] : undefined;
   };
   const localRepository = local.repositoryKey?.toLowerCase();
-  if (localRepository) {
-    const byRepository = candidates.filter(
+  const byRepository = localRepository
+    ? candidates.filter(
       (directory) => directory.repositoryKey?.toLowerCase() === localRepository,
-    );
-    if (byRepository.length) {
-      return choose(byRepository);
-    }
+    )
+    : [];
+  if (byRepository.some((directory) => !isUnavailableCheckout(directory))) {
+    return choose(byRepository);
   }
   const localRepositories = repositoryIdentities(local);
-  if (localRepositories.length) {
-    const byRemote = candidates.filter((directory) =>
+  const byRemote = localRepositories.length
+    ? candidates.filter((directory) =>
       repositoryIdentities(directory).some((repository) => localRepositories.includes(repository)),
-    );
-    if (byRemote.length) {
-      return choose(byRemote);
-    }
+    )
+    : [];
+  if (byRemote.some((directory) => !isUnavailableCheckout(directory))) {
+    return choose(byRemote);
+  }
+  if (byRepository.length) {
+    return choose(byRepository);
+  }
+  if (byRemote.length) {
+    return choose(byRemote);
   }
   const nameCandidates = localRepositories.length
     ? candidates.filter((directory) => repositoryIdentities(directory).length === 0)
@@ -194,15 +200,21 @@ function matchRepositoryHome(
     });
     return sorted[0]!.index;
   };
-  if (homeOrigin) {
-    const byOrigin = candidates.filter(
+  const byOrigin = homeOrigin
+    ? candidates.filter(
       ({ directory }) => checkoutRepositories(directory).repositoryKey?.toLowerCase() === homeOrigin,
-    );
-    if (byOrigin.length) return pickBest(byOrigin);
+    )
+    : [];
+  if (byOrigin.some(({ directory }) => !isUnavailableCheckout(directory))) {
+    return pickBest(byOrigin);
   }
   const byRemote = candidates.filter(({ directory }) =>
     repositoryIdentities(checkoutRepositories(directory)).some((repo) => homeRepos.includes(repo)),
   );
+  if (byRemote.some(({ directory }) => !isUnavailableCheckout(directory))) {
+    return pickBest(byRemote);
+  }
+  if (byOrigin.length) return pickBest(byOrigin);
   if (byRemote.length) return pickBest(byRemote);
   return undefined;
 }
@@ -272,16 +284,35 @@ export function indexRemoteHomeDirectories(directories: readonly RemoteHomeCandi
   let workspace: number | undefined;
   const add = (map: Map<string, number[]>, key: string, index: number) => {
     const matches = map.get(key);
-    if (matches) matches.push(index);
-    else map.set(key, [index]);
+    if (matches) {
+      if (!matches.includes(index)) matches.push(index);
+    } else {
+      map.set(key, [index]);
+    }
   };
-  function append(index: number): void {
+  function rebuildUnattributedName(label: string): void {
+    unattributedNames.delete(label);
+    for (let i = 0; i < directories.length; i += 1) {
+      const candidate = directories[i]!;
+      if (repositoryIdentities(checkoutRepositories(candidate)).length > 0) continue;
+      if (directoryIdentityNames(candidate).includes(label)) {
+        rememberHomeNames(unattributedNames, directories, i, [label]);
+      }
+    }
+  }
+  function indexEntry(index: number, isUpdate: boolean): void {
     const directory = directories[index]!;
     const labels = directoryIdentityNames(directory);
     const directoryRepos = repositoryIdentities(checkoutRepositories(directory));
     rememberHomeNames(names, directories, index, labels);
     if (directoryRepos.length === 0) {
       rememberHomeNames(unattributedNames, directories, index, labels);
+    } else if (isUpdate) {
+      for (const label of labels) {
+        if (unattributedNames.get(label) === index) {
+          rebuildUnattributedName(label);
+        }
+      }
     }
     if (!byKey.has(directory.key)) byKey.set(directory.key, index);
     if (directory.kind === "workspace") workspace ??= index;
@@ -295,8 +326,14 @@ export function indexRemoteHomeDirectories(directories: readonly RemoteHomeCandi
     for (const name of labels) add(checkoutNames, name, index);
     for (const repo of directoryRepos) add(repositories, repo, index);
   }
+  function append(index: number): void {
+    indexEntry(index, false);
+  }
+  function update(index: number): void {
+    indexEntry(index, true);
+  }
   directories.forEach((_, i) => append(i));
-  return { append, byKey, names, unattributedNames, get workspace() { return workspace; },
+  return { append, update, byKey, names, unattributedNames, get workspace() { return workspace; },
     findCheckout(home: LinkedDirectorySummary): number | undefined {
       const key = JSON.stringify([home.label, home.path, home.repositoryKey, home.repositoryKeys]);
       if (checkoutMatches.has(key)) return checkoutMatches.get(key);
