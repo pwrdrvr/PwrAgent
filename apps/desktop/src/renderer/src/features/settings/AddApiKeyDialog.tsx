@@ -8,9 +8,11 @@ import {
   API_KEY_PROVIDER_META,
   API_KEY_PROVIDERS,
   compatibleFeaturesForProvider,
+  defaultAllowedFeaturesForProvider,
   computeApiKeySha256Prefix,
   computeExpiryPresetDate,
   detectApiKeyProvider,
+  isFeatureCompatibleWithProvider,
   detectJwtExpiresAt,
   findDuplicateApiKeys,
   formatApiKeyDateInput,
@@ -69,6 +71,7 @@ function isFeatureCurrentlyUnbound(
     case "research_harness_model":
       return !snapshot.research?.harness?.apiKeyId && !snapshot.research?.harness?.apiKeyEnv;
     case "claude_turn":
+    case "agent_environment":
     case "codex_model_provider":
     case "outpost_model_proxy":
       return false;
@@ -119,8 +122,17 @@ export function AddApiKeyDialog(props: {
   const [organizationId, setOrganizationId] = useState("");
   const [projectId, setProjectId] = useState("");
   const [baseUrl, setBaseUrl] = useState(props.initialBaseUrl ?? "");
+  // The feature the dialog was opened for is ticked even when it is opt-in,
+  // so the new key can be picked where the operator asked for it.
+  const openedFor = props.bindTarget?.feature ?? props.suppressAutoBindFeature;
+  const initialAllowedFeatures = (nextProvider: ApiKeyProvider): ApiKeyFeatureId[] => {
+    const defaults = defaultAllowedFeaturesForProvider(nextProvider);
+    return openedFor && !defaults.includes(openedFor) && isFeatureCompatibleWithProvider(nextProvider, openedFor)
+      ? [...defaults, openedFor]
+      : defaults;
+  };
   const [allowedFeatures, setAllowedFeatures] = useState<ApiKeyFeatureId[]>(
-    () => compatibleFeaturesForProvider(defaultProvider).filter((id) => id !== "claude_turn"),
+    () => initialAllowedFeatures(defaultProvider),
   );
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -150,7 +162,7 @@ export function AddApiKeyDialog(props: {
   const applyProviderChange = (nextProvider: ApiKeyProvider, manual: boolean) => {
     setProvider(nextProvider);
     if (manual) setProviderManuallyChosen(true);
-    setAllowedFeatures(compatibleFeaturesForProvider(nextProvider).filter((id) => id !== "claude_turn"));
+    setAllowedFeatures(initialAllowedFeatures(nextProvider));
     if (!nameEdited) {
       setName(suggestApiKeyName(nextProvider, existingKeys));
     }

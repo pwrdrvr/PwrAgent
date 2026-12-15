@@ -44,7 +44,7 @@ This document adds to the [Codex data boundary](../apps/desktop/docs/codex-data-
 
 Current usage sources follow the rule: Codex rate limits come from App Server `account/rateLimits`, Claude limits come from the Agent SDK's rate-limit events, and Antigravity usage comes from `agy --print /usage`.
 
-An API key the operator enters in PwrAgent Settings for PwrAgent's own use is not a harness credential. This rule covers credentials that a harness's own sign-in created.
+An API key the operator enters in PwrAgent Settings for PwrAgent's own use is not a harness credential. This rule covers credentials that a harness's own sign-in created. The same holds for a vault key the operator enables for **Agent environment** and assigns to a variable in an agent's Settings environment rows (Bedrock, Vertex, OpenRouter or a company gateway): PwrAgent hands it to the harness's own process environment at launch, and the harness makes the request. PwrAgent never calls the provider with it and never reads a credential the harness stored.
 
 ## Vendor terms
 

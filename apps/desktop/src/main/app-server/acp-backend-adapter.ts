@@ -170,9 +170,12 @@ import {
 import {
   AcpStdioJsonRpcTransport,
   buildAcpChildProcessEnv,
+  type AcpStdioJsonRpcTransportOptions,
   type AntigravityTokenMiserHookConfig,
   type OpenCodeTokenMiserHookConfig,
 } from "../acp/acp-stdio-transport";
+import type { ProviderEnvOverlayResolution } from "../settings/provider-env-overlay-resolver";
+import { mergeProviderCustomModels, type ProviderCustomModel } from "@pwragent/shared/provider-env-overlays";
 import type { OpenCodeRuntimeConfig } from "../acp/opencode-provider-config";
 import {
   runAcpEphemeralPrompt,
@@ -572,6 +575,12 @@ export type AcpBackendAdapterOptions = {
   resolveBaseEnv?: () => Promise<NodeJS.ProcessEnv | undefined> | NodeJS.ProcessEnv | undefined;
   /** Resolve secret-free OpenCode provider config + secret env vars at launch time. */
   resolveOpenCodeRuntimeConfig?: () => Promise<OpenCodeRuntimeConfig | undefined> | OpenCodeRuntimeConfig | undefined;
+  /** An agent's Settings environment rows with vault keys read, added to each process it starts. */
+  resolveProviderEnvOverlay?: (backend: AcpBackendId) => Promise<ProviderEnvOverlayResolution>;
+  /** Changes whenever an agent's Settings environment would; holds no secret. */
+  providerEnvRevision?: (backend: AcpBackendId) => string | undefined;
+  /** Model IDs the operator added in Settings for an agent. */
+  readCustomModels?: (backend: AcpBackendId) => readonly ProviderCustomModel[] | undefined;
   /** Resolve in-memory OpenCode provider catalog states and skipped vault keys for BackendSummary. */
   resolveOpenCodeCatalogSummary?: () => {
     openCodeModelProviders: OpenCodeModelProviderCatalogState[];
@@ -1871,6 +1880,7 @@ export class AcpBackendAdapter {
                 ? await refreshAcpRuntimeCapabilities(agent, cwd, undefined, {
                     signal,
                     ...(this.resolveBaseEnv ? { resolveBaseEnv: this.resolveBaseEnv } : {}),
+                    ...this.providerEnvTransportOptions(agent.backendId, false),
                     ...(this.options.resolveOpenCodeRuntimeConfig
                       ? { resolveOpenCodeRuntimeConfig: this.options.resolveOpenCodeRuntimeConfig }
                       : {}),
@@ -1955,12 +1965,12 @@ export class AcpBackendAdapter {
       const openCodeCatalog = agent.registryId === "opencode"
         ? this.options.resolveOpenCodeCatalogSummary?.()
         : undefined;
-      const launchpadOptions = agent.registryId === "opencode"
+      const launchpadOptions = this.withCustomModels(agent.backendId, agent.registryId === "opencode"
         ? filterOpenCodeLaunchpadOptions(
             withStatus.launchpadOptions,
             openCodeCatalog?.excludedProviderIds,
           )
-        : withStatus.launchpadOptions;
+        : withStatus.launchpadOptions);
       summaries.push({
         ...withStatus,
         launchpadOptions,
@@ -2276,9 +2286,13 @@ export class AcpBackendAdapter {
 
   private clientLaunchIdentity(agent: AcpInstalledAgentRecord): string {
     const base = acpAgentLaunchIdentity(agent);
+    // A saved Settings environment or a rotated vault key changes the
+    // identity, so the next idle lookup replaces the pooled process.
+    const envRevision = this.options.providerEnvRevision?.(agent.backendId);
+    const withEnv = envRevision ? `${base}#env:${envRevision}` : base;
     return agent.backendId === "acp:opencode"
-      ? `${base}#opencode-cfg:${this.openCodeConfigGeneration}`
-      : base;
+      ? `${withEnv}#opencode-cfg:${this.openCodeConfigGeneration}`
+      : withEnv;
   }
 
   async archiveCleanupBackendIds(): Promise<AcpBackendId[]> {
@@ -2868,9 +2882,42 @@ export class AcpBackendAdapter {
     );
     if (agent?.registryId === "opencode") {
       const excluded = this.options.resolveOpenCodeCatalogSummary?.().excludedProviderIds;
-      return filterOpenCodeLaunchpadOptions(options, excluded);
+      return this.withCustomModels(backend, filterOpenCodeLaunchpadOptions(options, excluded));
     }
-    return options;
+    return this.withCustomModels(backend, options);
+  }
+
+  /** Add the operator's Settings model IDs after the agent's own catalog. */
+  private withCustomModels(
+    backend: AcpBackendId,
+    options: BackendLaunchpadOptions | undefined,
+  ): BackendLaunchpadOptions | undefined {
+    const custom = this.options.readCustomModels?.(backend);
+    if (!custom?.length) return options;
+    return { ...options, models: mergeProviderCustomModels(options?.models, custom) };
+  }
+
+  /**
+   * Transport options adding the agent's Settings environment. A session or
+   * prompt refuses to start when a vault key cannot be used; a capability
+   * probe uses the rows that resolved.
+   */
+  private providerEnvTransportOptions(
+    backend: AcpBackendId,
+    strict: boolean,
+  ): Pick<AcpStdioJsonRpcTransportOptions, "resolveProviderEnvOverlay"> {
+    const resolve = this.options.resolveProviderEnvOverlay;
+    if (!resolve) return {};
+    return {
+      resolveProviderEnvOverlay: async () => {
+        const { overlay, problems } = await resolve(backend);
+        if (problems.length) {
+          if (strict) throw new Error(`${backend} environment in Settings: ${problems[0]}`);
+          acpBackendAdapterLog.warn("acp_provider_env_rows_skipped", { backend, problems });
+        }
+        return overlay?.names.length ? overlay : undefined;
+      },
+    };
   }
 
   async readReplay(
@@ -4276,6 +4323,7 @@ export class AcpBackendAdapter {
         ?? new AcpStdioJsonRpcTransport({
           launchDescriptor: agent.launchDescriptor,
           ...(this.resolveBaseEnv ? { resolveBaseEnv: this.resolveBaseEnv } : {}),
+          ...this.providerEnvTransportOptions(backend, true),
           ...(backend === "acp:opencode" && this.options.resolveOpenCodeRuntimeConfig
             ? { resolveOpenCodeRuntimeConfig: this.options.resolveOpenCodeRuntimeConfig }
             : {}),
@@ -5200,6 +5248,7 @@ export class AcpBackendAdapter {
         new AcpStdioJsonRpcTransport({
           launchDescriptor,
           ...(this.resolveBaseEnv ? { resolveBaseEnv: this.resolveBaseEnv } : {}),
+          ...this.providerEnvTransportOptions(agent.backendId, true),
           ...(agent.backendId === "acp:opencode" && this.options.resolveOpenCodeRuntimeConfig
             ? { resolveOpenCodeRuntimeConfig: this.options.resolveOpenCodeRuntimeConfig }
             : {}),

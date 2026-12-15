@@ -97,6 +97,8 @@ import {
   OPENCODE_MODEL_PROVIDERS_SECTION_ID,
 } from "./HarnessSetupPanels";
 import { AcpAgentsSettings } from "./AcpAgentsSettings";
+import { ProviderEnvironmentSettings } from "./ProviderEnvironmentSettings";
+import { isProviderEnvOverlayBackend, type ProviderEnvOverlay } from "@pwragent/shared/provider-env-overlays";
 import { HelperModelSettings } from "./HelperModelSettings";
 import { TaskMonitorModelSettings } from "./TaskMonitorModelSettings";
 import { AutoCompactionSettings } from "./AutoCompactionSettings";
@@ -262,6 +264,8 @@ export function ModelsSettings(props: {
   onSaveUsageAccountGroups?: (groups: Record<string, string>) => Promise<unknown>;
   /** Persist a provider screen's Auto-compaction rules (every saved rule). */
   onSaveAutoCompaction?: (rules: DesktopAutoCompactionRule[]) => Promise<boolean>;
+  /** Replaces one agent's Settings environment rows and custom models. */
+  onSaveProviderEnvOverlay?: (backendId: string, overlay: ProviderEnvOverlay) => Promise<boolean>;
   /** Persist the global default Agent dispatch policy. */
   onSaveProviderAutomationDefault?: (
     mode: ProviderAutomationGlobalDefaultMode,
@@ -1103,6 +1107,17 @@ export function ModelsSettings(props: {
           contextWindow={props.snapshot.models.claudeContextWindow?.value}
           onContextWindowChange={props.onClaudeContextWindowChange}
         />
+        {props.onSaveProviderEnvOverlay ? (
+          <ProviderEnvironmentSettings
+            backendId="claude"
+            providerLabel="Claude Code"
+            snapshot={props.snapshot}
+            desktopApi={props.desktopApi}
+            saving={props.saving === true}
+            onApplySnapshot={applySnapshot}
+            onSave={async (overlay) => await props.onSaveProviderEnvOverlay?.("claude", overlay) ?? false}
+          />
+        ) : null}
       </SettingsSectionStack>
     );
   }
@@ -1341,6 +1356,17 @@ export function ModelsSettings(props: {
               saved={props.snapshot.models.autoCompaction ?? []}
               saving={props.saving}
               onSave={props.onSaveAutoCompaction}
+            />
+          ) : null}
+          {focusedAcpEntry && props.onSaveProviderEnvOverlay && isProviderEnvOverlayBackend(focusedAcpEntry.backendId) ? (
+            <ProviderEnvironmentSettings
+              backendId={focusedAcpEntry.backendId}
+              providerLabel={focusedAcpEntry.name}
+              snapshot={props.snapshot}
+              desktopApi={props.desktopApi}
+              saving={props.saving === true}
+              onApplySnapshot={applySnapshot}
+              onSave={async (overlay) => await props.onSaveProviderEnvOverlay?.(focusedAcpEntry.backendId, overlay) ?? false}
             />
           ) : null}
           {focusedAcpEntry && props.onSaveUsageAccountGroups ? (

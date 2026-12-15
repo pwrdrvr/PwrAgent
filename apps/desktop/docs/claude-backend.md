@@ -43,6 +43,47 @@ the display; Claude Code still decides whether and how much to think. Only
 Claude Code 2.1.321 and later get the flag (`supportsClaudeThinkingDisplay`):
 an older CLI rejects it as an unknown option and would fail every turn.
 
+## Settings environment rows and custom models
+
+Settings → AI Providers → Claude → **Environment and models** sets
+`[[models.claude.env]]` and `[[models.claude.custom_models]]` in
+`config.toml`; every ACP agent pane sets the same arrays under
+`[acp_agents.<id>]`. The contract and validation live in
+[provider-env-overlays.ts](../../../packages/shared/src/provider-env-overlays.ts),
+resolution in
+[provider-env-overlay-resolver.ts](../src/main/settings/provider-env-overlay-resolver.ts).
+
+- A row is a plain `value` or a vault `api_key_id`. A credential-named
+  variable (`…_API_KEY`, `…_TOKEN`, `…SECRET…`) or a value that looks like a
+  key is refused as a plain value, on save and when a hand-written row is
+  read, so `config.toml` and the settings snapshot never hold a secret.
+- Loader, shell and PwrAgent variables (`PATH`, `NODE_OPTIONS`, `LD_*`,
+  `DYLD_*`, `PWRAGENT_*`), `CLAUDE_CONFIG_DIR` and the flags in the table
+  above cannot be overlaid.
+- A vault key needs the opt-in **Agent environment** feature. A key pinned
+  to an endpoint is used only when the rows name a base URL on that origin.
+- Rows are applied after `claudeEnvironment()`, so they may set
+  `ANTHROPIC_AUTH_TOKEN` or `ANTHROPIC_API_KEY`, which it drops from the
+  inherited environment. With a vault value present, the launch also sets
+  `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`, so the commands Claude runs do not
+  inherit it.
+- A turn refuses to start when a row's vault key cannot be used; helper
+  launches (discovery, titles, the slash-command probe) leave that row out.
+- The rows' revision (row text plus each key's rotation stamp, no value)
+  is part of the session config: an idle session relaunches with a new
+  environment before its next turn, and a session holding background work
+  keeps the old one until it relaunches. ACP folds the revision into the
+  pooled process identity, so the next idle lookup replaces the process.
+- Values reach only the child's environment, never an ACP launch descriptor
+  (stored with the agent record). Stderr tails and turn errors pass through
+  `redactProviderEnvSecrets` before they are logged or shown.
+- Rows that send Claude Code to another endpoint (`ANTHROPIC_BASE_URL`,
+  `CLAUDE_CODE_USE_BEDROCK`, `…_VERTEX`, `…_FOUNDRY`) make routed Claude turn
+  keys fail, as a turn key always goes to `api.anthropic.com`.
+- Custom model IDs are appended to the backend catalog
+  (`mergeProviderCustomModels`), so they reach the model picker, admission
+  and routing-rule validation unchanged.
+
 ## LLM gateway sign-in
 
 Claude Code 2.1.330 and later sign in to an LLM gateway themselves (Claude
@@ -77,7 +118,8 @@ the gateway token.
 - `claude auth logout` removes every Claude Code login. Stopping the gateway
   runs it only while the gateway is the active sign-in.
 - Other providers (API key, Bedrock, Vertex AI, Foundry, OIDC, helper
-  scripts) are recognised as `external` and are not configured here.
+  scripts) are recognised as `external` and are not configured by this
+  sign-in. Set them up with the Environment and models rows above.
 
 ## Gateway models and the 1M context window
 

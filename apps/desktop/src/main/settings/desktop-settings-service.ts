@@ -5,6 +5,7 @@ import {
   API_KEY_MAX_COUNT,
   apiKeySecretName,
   compatibleFeaturesForProvider,
+  defaultAllowedFeaturesForProvider,
   computeApiKeySha256Prefix,
   deriveApiKeyFingerprint,
   detectApiKeyProvider,
@@ -451,6 +452,12 @@ import {
   type ProviderDiscoveryPermit,
 } from "./provider-discovery-permit";
 import { providerLastKnownGoodMatchesConfig } from "./config-store/config-domains";
+import type { ProviderEnvOverlay } from "@pwragent/shared/provider-env-overlays";
+import {
+  providerEnvOverlayRevision,
+  resolveProviderEnvOverlay,
+  type ProviderEnvOverlayResolution,
+} from "./provider-env-overlay-resolver";
 import type {
   ManagedCodexCheckMode,
   ManagedCodexRuntime,
@@ -2004,6 +2011,7 @@ export class DesktopSettingsService {
           value: config.models?.claude?.contextWindow ?? "1m",
           source: config.models?.claude?.contextWindow === undefined ? "default" : "config",
         },
+        ...(config.models?.providerEnvOverlays ? { providerEnvOverlays: config.models.providerEnvOverlays } : {}),
         codex: {
           path: this.resolveString(config.models?.codex?.path, CODEX_COMMAND_ENV),
           profile: this.resolveConfigString(config.models?.codex?.profile),
@@ -4613,6 +4621,25 @@ export class DesktopSettingsService {
 
   resolveCodexModelProviders(): CodexModelProviderSettings[] {
     return [...(this.readModelsConfig().codex?.providers ?? [])];
+  }
+
+  /** A backend's saved environment rows and custom models. Vault rows hold key ids only. */
+  readProviderEnvOverlay(backend: string): ProviderEnvOverlay | undefined {
+    return this.readModelsConfig().providerEnvOverlays?.[backend];
+  }
+
+  /** A backend's environment with its vault keys read, for launching its process. */
+  async resolveProviderEnvOverlay(backend: string): Promise<ProviderEnvOverlayResolution> {
+    return await resolveProviderEnvOverlay(backend, {
+      readOverlay: (id) => this.readProviderEnvOverlay(id),
+      readApiKeyRecords: () => this.readApiKeyRecords(),
+      readSecret: async (id) => await this.options.secretStore.getSecret(apiKeySecretName(id)),
+    });
+  }
+
+  /** Changes whenever a backend's launch environment would; holds no secret. */
+  providerEnvOverlayRevision(backend: string): string | undefined {
+    return providerEnvOverlayRevision(this.readProviderEnvOverlay(backend), this.readApiKeyRecords());
   }
 
   /** Legacy Codex provider keys stored in the single JSON map slot. */
@@ -7267,7 +7294,7 @@ export class DesktopSettingsService {
     const suggestedName = request.name?.trim() || suggestApiKeyName(defaultProvider, existing);
     const allowedFeatures = request.allowedFeatures?.length
       ? filterAllowedFeaturesForProvider(defaultProvider, [...request.allowedFeatures, request.feature])
-      : compatibleFeaturesForProvider(defaultProvider).filter((feature) => feature !== "claude_turn");
+      : defaultAllowedFeaturesForProvider(defaultProvider);
 
     const created = await this.createApiKeyLocked({
       provider: defaultProvider,

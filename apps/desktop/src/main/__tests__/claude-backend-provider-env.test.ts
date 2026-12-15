@@ -1,0 +1,207 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import type { Options, Query, SDKMessage, SDKUserMessage, query } from "@anthropic-ai/claude-agent-sdk";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ClaudeBackend } from "../claude/claude-backend";
+import { ClaudeSessionStore } from "../claude/claude-session-store";
+import {
+  resolveProviderEnvOverlay,
+  type ProviderEnvOverlayResolution,
+} from "../settings/provider-env-overlay-resolver";
+import type { ProviderEnvOverlay } from "@pwragent/shared/provider-env-overlays";
+import type { ApiKeyRecord } from "@pwragent/shared/api-keys";
+
+const SECRET = "ABSKfixture-bedrock-value-0001";
+const KEY: ApiKeyRecord = {
+  id: "ak_bedrock0001",
+  provider: "custom",
+  name: "Bedrock team token",
+  fingerprint: "ABSK…0001",
+  valueSha256Prefix: "0123abcd",
+  allowedFeatures: ["agent_environment"],
+  createdAt: "2026-12-01T00:00:00.000Z",
+  updatedAt: "2026-12-01T00:00:00.000Z",
+};
+const BEDROCK: ProviderEnvOverlay = {
+  env: [
+    { name: "CLAUDE_CODE_USE_BEDROCK", value: { kind: "literal", value: "1" } },
+    { name: "AWS_BEARER_TOKEN_BEDROCK", value: { kind: "secretRef", apiKeyId: KEY.id } },
+  ],
+  customModels: [{ id: "us.anthropic.claude-opus-4-1-20250805-v1:0", label: "Opus 4.1 · Bedrock", contextWindow: 200000 }],
+};
+
+let root: string;
+beforeEach(async () => { root = await mkdtemp(path.join(os.tmpdir(), "pwragent-claude-env-")); });
+afterEach(async () => { await rm(root, { recursive: true, force: true }); });
+
+function harness(params: {
+  overlay: () => ProviderEnvOverlay | undefined;
+  keys?: () => ApiKeyRecord[];
+  revision?: () => string | undefined;
+  fail?: boolean;
+}) {
+  const launches: Options[] = [];
+  const terminal: Array<{ method: string; params: Record<string, unknown> }> = [];
+  const settled = { current: Promise.withResolvers<void>() };
+  const run = vi.fn((args: Parameters<typeof query>[0]) => {
+    launches.push(args.options ?? {});
+    async function* stream() {
+      for await (const _ of args.prompt as AsyncIterable<SDKUserMessage>) {
+        if (params.fail) {
+          args.options?.stderr?.(`gateway said: bearer ${SECRET} is not valid\n`);
+          throw new Error(`Bedrock rejected the token ${SECRET}`);
+        }
+        yield { type: "result", subtype: "success", is_error: false, result: "OK" } as SDKMessage;
+      }
+    }
+    return Object.assign(stream(), { close: vi.fn() }) as unknown as Query;
+  });
+  const resolve = async (): Promise<ProviderEnvOverlayResolution> => await resolveProviderEnvOverlay("claude", {
+    readOverlay: params.overlay,
+    readApiKeyRecords: params.keys ?? (() => [KEY]),
+    readSecret: async (id) => id === KEY.id ? SECRET : undefined,
+  });
+  const backend = new ClaudeBackend({
+    store: new ClaudeSessionStore(root),
+    query: run,
+    inspectInstallation: async () => ({ executable: "/fixture/claude", authStatus: "signed-in" }),
+    resolveEnv: async () => ({ PATH: "/fixture", AWS_BEARER_TOKEN_BEDROCK: "from-the-shell" }),
+    resolveProviderEnvOverlay: resolve,
+    providerEnvRevision: params.revision ?? (() => "rev-1"),
+    readCustomModels: () => params.overlay()?.customModels,
+    discoverModels: async () => [],
+    emit: async ({ notification }) => {
+      if (notification.method === "turn/completed" || notification.method === "turn/failed") {
+        terminal.push(notification as { method: string; params: Record<string, unknown> });
+        settled.current.resolve();
+      }
+    },
+    request: async () => ({ decision: "accept" }),
+    cancelRequest: async () => {},
+  });
+  return { backend, launches, terminal, settled, run };
+}
+
+describe("Claude Settings environment", () => {
+  it("starts Claude Code with the rows, the vault value and credential scrubbing for its tools", async () => {
+    const { backend, launches, settled } = harness({ overlay: () => BEDROCK });
+    try {
+      const { threadId } = await backend.startThread({ cwd: root, executionMode: "default" });
+      await backend.startTurn({ threadId, input: [{ type: "text", text: "Go" }] });
+      await settled.current.promise;
+      expect(launches).toHaveLength(1);
+      expect(launches[0].env).toMatchObject({
+        CLAUDE_CODE_USE_BEDROCK: "1",
+        AWS_BEARER_TOKEN_BEDROCK: SECRET,
+        CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1",
+        PWRAGENT_BACKEND: "claude",
+      });
+    } finally {
+      await backend.close();
+    }
+  });
+
+  it("offers custom model IDs after the discovered catalog", async () => {
+    const { backend } = harness({ overlay: () => BEDROCK });
+    try {
+      const models = backend.summary().launchpadOptions?.models ?? [];
+      expect(models.map((model) => model.id)).toEqual(["sonnet", "opus", "haiku", "us.anthropic.claude-opus-4-1-20250805-v1:0"]);
+      expect(models.at(-1)).toMatchObject({ label: "Opus 4.1 · Bedrock", contextWindow: 200000 });
+    } finally {
+      await backend.close();
+    }
+  });
+
+  it("refuses to start a turn when a vault key cannot be used, instead of using another account", async () => {
+    const { backend, run } = harness({ overlay: () => BEDROCK, keys: () => [{ ...KEY, allowedFeatures: [] }] });
+    try {
+      const { threadId } = await backend.startThread({ cwd: root, executionMode: "default" });
+      await expect(backend.startTurn({ threadId, input: [{ type: "text", text: "Go" }] }))
+        .rejects.toThrow(/Claude environment in Settings: AWS_BEARER_TOKEN_BEDROCK: .*not enabled for Agent environment/);
+      expect(run).not.toHaveBeenCalled();
+    } finally {
+      await backend.close();
+    }
+  });
+
+  it("masks the vault value in a failed turn's error", async () => {
+    const { backend, terminal, settled } = harness({ overlay: () => BEDROCK, fail: true });
+    try {
+      const { threadId } = await backend.startThread({ cwd: root, executionMode: "default" });
+      await backend.startTurn({ threadId, input: [{ type: "text", text: "Go" }] }).catch(() => {});
+      await settled.current.promise;
+      const failure = JSON.stringify(terminal);
+      expect(failure).toContain("turn/failed");
+      expect(failure).not.toContain(SECRET);
+    } finally {
+      await backend.close();
+    }
+  });
+
+  it("starts the next turn with the saved values", async () => {
+    let overlay = BEDROCK;
+    let revision = "rev-1";
+    const { backend, launches, settled } = harness({ overlay: () => overlay, revision: () => revision });
+    try {
+      const { threadId } = await backend.startThread({ cwd: root, executionMode: "default" });
+      await backend.startTurn({ threadId, input: [{ type: "text", text: "Go" }] });
+      await settled.current.promise;
+      overlay = { ...BEDROCK, env: [...BEDROCK.env, { name: "AWS_REGION", value: { kind: "literal", value: "eu-west-1" } }] };
+      revision = "rev-2";
+      settled.current = Promise.withResolvers<void>();
+      await backend.startTurn({ threadId, input: [{ type: "text", text: "After saving" }] });
+      await settled.current.promise;
+      expect(launches.at(-1)?.env).toMatchObject({ AWS_REGION: "eu-west-1", AWS_BEARER_TOKEN_BEDROCK: SECRET });
+    } finally {
+      await backend.close();
+    }
+  });
+
+  it("keeps a process with background work on its environment until it relaunches", async () => {
+    let revision = "rev-1";
+    let prompts = 0;
+    const launches: Options[] = [];
+    const completed = { current: Promise.withResolvers<void>() };
+    const backend = new ClaudeBackend({
+      store: new ClaudeSessionStore(root),
+      query: (args) => {
+        launches.push(args.options ?? {});
+        async function* stream() {
+          for await (const _ of args.prompt as AsyncIterable<SDKUserMessage>) {
+            prompts++;
+            yield { type: "system", subtype: "task_started", task_id: "task-1", description: "Fixture task",
+              task_type: "local_bash", is_backgrounded: true } as SDKMessage;
+            yield { type: "result", subtype: "success", is_error: false, result: "OK" } as SDKMessage;
+          }
+        }
+        return Object.assign(stream(), { close: vi.fn() }) as unknown as Query;
+      },
+      inspectInstallation: async () => ({ executable: "/fixture/claude", authStatus: "signed-in" }),
+      resolveEnv: async () => ({}),
+      resolveProviderEnvOverlay: async () => await resolveProviderEnvOverlay("claude", {
+        readOverlay: () => BEDROCK,
+        readApiKeyRecords: () => [KEY],
+        readSecret: async () => SECRET,
+      }),
+      providerEnvRevision: () => revision,
+      discoverModels: async () => [],
+      emit: async ({ notification }) => {
+        if (notification.method === "turn/completed") completed.current.resolve();
+      },
+      request: async () => ({ decision: "accept" }),
+      cancelRequest: async () => {},
+    });
+    try {
+      const { threadId } = await backend.startThread({ cwd: root, executionMode: "default" });
+      await backend.startTurn({ threadId, input: [{ type: "text", text: "Go" }] });
+      await completed.current.promise;
+      revision = "rev-2";
+      await backend.startTurn({ threadId, input: [{ type: "text", text: "Again" }] });
+      await vi.waitFor(() => expect(prompts).toBe(2));
+      expect(launches).toHaveLength(1);
+    } finally {
+      await backend.close();
+    }
+  });
+});
