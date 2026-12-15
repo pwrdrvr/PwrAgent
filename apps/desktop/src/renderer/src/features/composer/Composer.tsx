@@ -13196,14 +13196,19 @@ function useComposerController(props: ComposerProps) {
       worktreePath: handoffLeavesWorktree ? threadWorkspace?.sourcePath : undefined,
       archives: handoffArchivesSource,
     });
+    // Only while its picker shows: every directory refresh would otherwise
+    // walk the whole branch list in every mounted composer.
+    const showsLeaveSourcePicker = fromWorktreeToNew && localHandoffStrategy === "move-branch";
     const leaveSourceBranchOptions = useMemo(
       () =>
-        buildLeaveSourceWorktreeBranchPickerOptions({
-          currentBranch: sourceBranch,
-          directory: props.directory,
-          recentBranches: handoffWorktreeLock.recentBranches,
-        }),
-      [sourceBranch, props.directory, handoffWorktreeLock.recentBranches],
+        showsLeaveSourcePicker
+          ? buildLeaveSourceWorktreeBranchPickerOptions({
+            currentBranch: sourceBranch,
+            directory: props.directory,
+            recentBranches: handoffWorktreeLock.recentBranches,
+          })
+          : [],
+      [showsLeaveSourcePicker, sourceBranch, props.directory, handoffWorktreeLock.recentBranches],
     );
     const openHandoffDialog = (
       direction: HandoffThreadWorkspaceRequest["direction"]

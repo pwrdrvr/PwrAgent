@@ -30,6 +30,8 @@ import { lockApprovalMatches, readWorktreeLockAt, WorktreeLockedError } from "./
 import { runGitCommand } from "./git-executable";
 
 const DETACHED_HEAD_LEAVE_LOCAL_BRANCH = "HEAD";
+/** Reflog names checked for existence per read. */
+const RECENT_BRANCH_CANDIDATES = 40;
 
 // Directory/worktree identifiers surfaced in the handoff response are returned
 // as stable string keys. `path.resolve`/`computeWorktreePath` emit backslashes
@@ -1200,18 +1202,31 @@ export class GitWorkspaceHandoffService {
    * and no worktree, this one included, has them checked out.
    */
   async readWorktreeRecentBranches(worktreePath: string, limit = 5): Promise<string[]> {
-    const [reflog, heads, worktreeList] = await Promise.all([
+    const [reflog, worktreeList] = await Promise.all([
       runGit(worktreePath, ["reflog", "show", "-n", "200", "--format=%gs", "HEAD"], this.gitEnv),
-      // Full names: `:short` turns a branch that shares a tag's name into `heads/<name>`.
-      runGit(worktreePath, ["for-each-ref", "--format=%(refname)", "refs/heads"], this.gitEnv),
       runGit(worktreePath, ["worktree", "list", "--porcelain"], this.gitEnv),
     ]);
-    const existing = new Set(heads.stdout.split("\n").map((line) => line.trim().replace(/^refs\/heads\//, "")).filter(Boolean));
     const held = new Set(parseWorktreeList(worktreeList.stdout).flatMap((worktree) => worktree.branch ? [worktree.branch] : []));
-    return listReflogCheckoutBranches(reflog.stdout)
-      .filter((branch) => existing.has(branch) && !held.has(branch))
-      .slice(0, limit);
+    // Resolve only these names. for-each-ref scans every loose branch file
+    // under refs/heads, even with patterns: 300 ms at 16k loose branches.
+    const candidates = listReflogCheckoutBranches(reflog.stdout)
+      // A detached HEAD logs its commit id; it is not a branch to offer.
+      .filter((name) => !held.has(name) && !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(name))
+      .slice(0, RECENT_BRANCH_CANDIDATES);
+    if (!candidates.length) return [];
+    // Full ref names, so a tag that shares a branch's name cannot shadow it.
+    // One output line per input line, in order: "<id>" or "<ref> missing".
+    const resolved = await runGitCommand(worktreePath, ["cat-file", "--batch-check=%(objectname)"], {
+      env: buildPwrAgentChildProcessEnv(this.gitEnv ?? process.env),
+      input: candidates.map((name) => `refs/heads/${name}\n`).join(""),
+    });
+    const lines = resolved.stdout.split("\n");
+    return candidates.filter((_, index) => {
+      const line = lines[index]?.trim();
+      return Boolean(line) && !line!.endsWith(" missing");
+    }).slice(0, limit);
   }
+
 
   private async handoffWorktreeToLocal(
     params: HandoffParams,

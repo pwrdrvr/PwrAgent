@@ -328,6 +328,23 @@ describe("moving a branch out of a worktree that stays on disk", () => {
     });
   });
 
+  // Scaling: for-each-ref scans every loose branch under refs/heads (300 ms
+  // at 16k branches). The read resolves only the reflog's names, so its cost
+  // stays flat in the repository's branch count.
+  it("reads previous branches in three Git calls without listing every branch", async () => {
+    await keptSourceFixture(async ({ handoffService, sourcePath }) => {
+      const spy = vi.spyOn(gitExecutable, "runGitCommand");
+      try {
+        expect(await handoffService.readWorktreeRecentBranches(sourcePath)).toEqual(["previous-branch"]);
+        const commands = spy.mock.calls.map(([, args]) => args.join(" "));
+        expect(commands.length).toBeLessThanOrEqual(3);
+        expect(commands.filter((command) => command.includes("for-each-ref") || command.includes("branch --list"))).toEqual([]);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+  });
+
   // MBT counterexample: "previous branch" sanitized to the real branch
   // `previous-branch`, so the worktree landed on a branch nobody named.
   it("refuses a leave-on name that is only a branch after sanitizing", async () => {
