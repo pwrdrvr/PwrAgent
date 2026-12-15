@@ -789,7 +789,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
           }
         }
         // Codex's own config profile, only when this Codex's app server takes it.
-        args.push(...await settingsService?.resolveCodexAppServerProfileArgs(command, env) ?? []);
+        args.push(...await settingsService?.resolveCodexAppServerProfileArgs?.(command, env) ?? []);
         if (!provider || !providerRuntime) return args;
         const prepared = await providerRuntime.acquire(env?.[codexModelProviderApiKeyEnv(provider.id)]);
         try {
@@ -816,7 +816,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       resolveEnv: settingsService && resolveHostSpawnEnvFn
         ? async () => {
             // Shared history links are in place before Codex opens its home.
-            await settingsService.prepareCodexHomeOverlay().catch(() => undefined);
+            await settingsService.prepareCodexHomeOverlay?.().catch(() => undefined);
             return attachTokenMiserBridge({
               ...await resolveHostSpawnEnvFn(),
               // Model provider keys go to the App Server alone.
@@ -1988,12 +1988,12 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     resolveProviders: () => ports.resolveCodexModelProvidersFn(),
     resolveKeys: () => ports.resolveCodexModelProviderKeysFn(),
     ...(settingsService
-      ? { resolveGateway: async (provider: CodexModelProviderSettings) => await settingsService.resolveCodexProviderGateway(provider) }
+      ? { resolveGateway: async (provider: CodexModelProviderSettings) => await settingsService.resolveCodexProviderGateway?.(provider) }
       : {}),
     verifyPortable: async (provider, key) => {
       const command = settingsService ? (await settingsService.resolveCodexCommand()).command : codexCommand ?? "codex";
       return await verifyPortableProvider(provider, key, command,
-        await settingsService?.resolveCodexProviderHeaderEnv(provider));
+        await settingsService?.resolveCodexProviderHeaderEnv?.(provider));
     },
     ...(options?.codexModelProviderFetch ? { fetch: options.codexModelProviderFetch } : {}),
     ...(options?.codexModelProviderNow ? { now: options.codexModelProviderNow } : {}),

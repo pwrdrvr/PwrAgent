@@ -375,7 +375,7 @@ describe("settings ipc", () => {
         discovery: { ok: false }, portableDiscovery: { ok: true, model: "fixture", requests: 3 },
       });
       expect(portableProbe).toHaveBeenCalledWith(expect.objectContaining({ id: "flint", toolDiscovery: "portable" }),
-        useStoredApiKey ? "fixture-stored" : undefined, "fixture-codex");
+        useStoredApiKey ? "fixture-stored" : undefined, "fixture-codex", {});
     } finally { disposeSettingsIpcHandlers(); }
   });
 
