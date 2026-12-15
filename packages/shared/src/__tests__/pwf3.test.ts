@@ -1,0 +1,17 @@
+import { expect, it } from "vitest";
+import {
+  Pwf3CollectionId, Pwf3CoreFeature, Pwf3GrantScope, WireErrorCode, wireRetryable,
+  type Pwf3IpcResult,
+} from "../contracts/pwf3";
+
+it("keeps assigned bits, collection ids and error codes closed and unique", () => {
+  expect(Object.values(Pwf3CoreFeature)).toEqual(Array.from({ length: 7 }, (_, i) => 1n << BigInt(i)));
+  expect(Object.values(Pwf3GrantScope)).toEqual(Array.from({ length: 13 }, (_, i) => 1n << BigInt(i)));
+  expect(Object.values(Pwf3CollectionId)).toEqual(Array.from({ length: 13 }, (_, i) => i + 1));
+  expect(Object.values(WireErrorCode)).toEqual([6, 5, 4, 6, 4].flatMap((count, i) =>
+    Array.from({ length: count }, (_, j) => (i + 1) * 256 + j + 1)));
+  for (const code of Object.values(WireErrorCode)) {
+    const result = { ok: false, error: { code, retryable: wireRetryable[code] } } satisfies Pwf3IpcResult<void>;
+    expect(structuredClone(result)).toEqual(result);
+  }
+});
