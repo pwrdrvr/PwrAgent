@@ -4837,10 +4837,11 @@ describe("SettingsScreen", () => {
       cachedBackends={backends} initialSection="experimental" settings={createSettingsState(snapshot)} onClose={() => undefined} />);
     const after = within(screen.getByRole("region", { name: "Token Miser (v2)" }));
     // The saved Claude override is ignored, and kept for "with overrides".
-    expect(after.getByText(/for Codex, Claude and Antigravity threads/)).toHaveTextContent(
-      "Runs GPT-6-Luna on Codex for Codex, Claude and Antigravity threads, your Helper model from AI Providers → Helpers, low effort.",
+    expect(after.getByText(/for Codex, Claude, Antigravity and OpenCode threads/)).toHaveTextContent(
+      "Runs GPT-6-Luna on Codex for Codex, Claude, Antigravity and OpenCode threads, your Helper model from AI Providers → Helpers, low effort.",
     );
     expect(after.queryByRole("button", { name: /Summarizer for Claude threads/ })).not.toBeInTheDocument();
+    expect(after.queryByRole("button", { name: /Summarizer for OpenCode threads/ })).not.toBeInTheDocument();
   });
 
   it("shows what each thread type's summarizer runs and saves one row without touching the others", async () => {
@@ -4876,9 +4877,14 @@ describe("SettingsScreen", () => {
     const section = within(screen.getByRole("region", { name: "Token Miser (v2)" }));
     expect(section.getByRole("combobox", { name: "Summarize with a helper model" }))
       .toHaveTextContent("Helper model, with overrides");
-    // Codex names no model, so it runs the Helper model; Claude names a
-    // backend but no model, so it runs nothing yet.
-    expect(section.getByText(/your Helper model from AI Providers → Helpers/)).toHaveTextContent("Runs GPT-5.5 on Codex");
+    // Codex and OpenCode name no model, so both run the Helper model; Claude
+    // names a backend but no model, so it runs nothing yet.
+    const helperDefaultLines = section.getAllByText(/your Helper model from AI Providers → Helpers/);
+    expect(helperDefaultLines).toHaveLength(2);
+    for (const line of helperDefaultLines) {
+      expect(line).toHaveTextContent("Runs GPT-5.5 on Codex");
+    }
+    expect(section.getByText("OpenCode threads")).toBeInTheDocument();
     expect(section.getByText(/Choose a model on Claude/)).toHaveTextContent(
       "Choose a model on Claude, or choose Codex to use the Helper model. Until then Claude threads get the digest only.",
     );
@@ -4890,6 +4896,16 @@ describe("SettingsScreen", () => {
         helperModels: {
           ...helperModels,
           helpers: { ...helperModels.helpers, token_miser_capture_claude: { backend: "claude", model: "claude-haiku-5-5" } },
+        },
+      },
+    }));
+
+    chooseModelSettingsOption("Provider", /^Grok$/, "Summarizer for OpenCode threads");
+    await waitFor(() => expect(settings.writeConfig).toHaveBeenCalledWith({
+      models: {
+        helperModels: {
+          ...helperModels,
+          helpers: { ...helperModels.helpers, token_miser_capture_opencode: { backend: "acp:grok" } },
         },
       },
     }));

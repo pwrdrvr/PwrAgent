@@ -813,6 +813,87 @@ describe("DesktopBackendRegistry Token Miser ledger", () => {
     }
   });
 
+  it("resolves and runs LLM helper summarization for acp:opencode captures and attributes usage to the calling thread", async () => {
+    await registry.close();
+    stateDb.close();
+    stateDb = StateDb.open(path.join(directory, "opencode-capture-usage.db"));
+    store = new SqliteOverlayStore(stateDb);
+    const generateStructuredObject = vi.fn(async () => ({
+      status: "ok" as const,
+      model: "gpt-6-luna",
+      helperThreadId: "opencode-helper-thread",
+      helperTurnId: "opencode-helper-turn",
+      object: { summary: "OpenCode diff updated helper routing." },
+      tokenUsage: { inputTokens: 1200, outputTokens: 45, totalTokens: 1245 },
+    }));
+    registry = createDesktopBackendRegistry({
+      codexClient: {
+        close: async () => {},
+        getInitializeResult: async () => ({ methods: [] }),
+        listThreads: async () => [],
+        onNotification: () => () => {},
+        onPendingRequest: () => () => {},
+        generateStructuredObject,
+      } as never,
+      overlayStore: store,
+      resolveAcpHelperWorkspace: async () => directory,
+      resolveUsageAccountGroups: () => ({ codex: "helper account", claude: "claude helper account" }),
+    });
+    const internals = registry as unknown as {
+      resolveBoundedCommandHelper(caller: BoundedCommandCaller): BoundedCommandHelper | undefined;
+      subAgentStartupReconciliation: Promise<void>;
+      usageTurnStartupRepair: Promise<void>;
+    };
+    await Promise.all([internals.subAgentStartupReconciliation, internals.usageTurnStartupRepair]);
+    const caller = { backend: "acp:opencode" as const, threadId: "opencode-calling-thread", turnId: "opencode-parent-turn" };
+    const service = new DesktopSettingsService({
+      configPath: path.join(directory, "opencode-capture-config.toml"),
+      env: {},
+      secretStore: new MemoryDesktopSecretStore(),
+    });
+    await service.writeConfigPatchTargeted({
+      experimental: { tokenMiserGate: "none", tokenMiserSummarizer: "configured" },
+      models: {
+        helperModels: {
+          helpers: {
+            token_miser_capture_opencode: { backend: "codex", model: "gpt-6-luna" },
+          },
+        },
+      },
+    });
+    const settings = vi.spyOn(settingsOwner, "getDesktopSettingsService").mockReturnValue(service);
+    try {
+      const helper = internals.resolveBoundedCommandHelper(caller);
+      expect(helper).toBeDefined();
+      const summary = await helper!.enrich(capturedEvidence, new AbortController().signal);
+      expect(summary).toBe("Summary: OpenCode diff updated helper routing.");
+      expect(generateStructuredObject).toHaveBeenCalledWith(expect.objectContaining({
+        helper: "token_miser_capture_opencode",
+        model: "gpt-6-luna",
+        requireExactModel: true,
+      }));
+      const { lines } = await store.readThreadPricing(caller);
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toMatchObject({
+        backend: "acp:opencode",
+        parentThreadId: caller.threadId,
+        model: "gpt-6-luna",
+        inputTokens: 1200,
+        outputTokens: 45,
+      });
+
+      // Helper mode also resolves acp:opencode captures onto the Helper model.
+      await service.writeConfigPatchTargeted({
+        experimental: { tokenMiserSummarizer: "helper" },
+      });
+      const helperModeHelper = internals.resolveBoundedCommandHelper(caller);
+      expect(helperModeHelper).toBeDefined();
+    } finally {
+      settings.mockRestore();
+      await service.closeCommandDiscovery();
+    }
+  });
+
   it("batches OpenAI Decisions gate usage and rolls it up under system:token-miser-capture with call counts preserved", async () => {
     await registry.close();
     stateDb.close();

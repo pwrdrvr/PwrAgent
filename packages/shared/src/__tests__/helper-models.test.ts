@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   automaticProviderMonitorModel,
+  CAPTURE_HELPER_IDS,
+  getHelperModelDefinition,
   HELPER_MODEL_DEFINITIONS,
   HELPER_MODEL_IDS,
   helperChoiceBackend,
@@ -199,6 +201,15 @@ describe("helper model catalog", () => {
     for (const definition of HELPER_MODEL_DEFINITIONS) {
       expect(definition.backends[0]).toBe(definition.id === "token_miser_capture_claude" ? "claude" : "codex");
     }
+    expect(CAPTURE_HELPER_IDS["acp:opencode"]).toBe("token_miser_capture_opencode");
+    expect(getHelperModelDefinition("token_miser_capture_codex").label)
+      .toBe("Token Miser v2 · Codex threads");
+    expect(getHelperModelDefinition("token_miser_capture_claude").label)
+      .toBe("Token Miser v2 · Claude threads");
+    expect(getHelperModelDefinition("token_miser_capture_antigravity").label)
+      .toBe("Token Miser v2 · Antigravity threads");
+    expect(getHelperModelDefinition("token_miser_capture_opencode").label)
+      .toBe("Token Miser v2 · OpenCode threads");
   });
 });
 

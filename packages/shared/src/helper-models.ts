@@ -13,7 +13,15 @@ export const CAPTURE_HELPER_IDS = {
   codex: "token_miser_capture_codex",
   claude: "token_miser_capture_claude",
   "acp:antigravity": "token_miser_capture_antigravity",
+  "acp:opencode": "token_miser_capture_opencode",
 } as const;
+
+const CAPTURE_ORIGIN_LABELS: Record<keyof typeof CAPTURE_HELPER_IDS, string> = {
+  codex: "Codex",
+  claude: "Claude",
+  "acp:antigravity": "Antigravity",
+  "acp:opencode": "OpenCode",
+};
 
 export const HELPER_MODEL_IDS = [
   ...Object.values(CAPTURE_HELPER_IDS),
@@ -42,9 +50,12 @@ export type HelperModelDefinition = {
 };
 
 export const HELPER_MODEL_DEFINITIONS: readonly HelperModelDefinition[] = [
-  ...Object.entries(CAPTURE_HELPER_IDS).map(([origin, id]) => ({
+  ...(Object.entries(CAPTURE_HELPER_IDS) as [
+    keyof typeof CAPTURE_HELPER_IDS,
+    (typeof CAPTURE_HELPER_IDS)[keyof typeof CAPTURE_HELPER_IDS],
+  ][]).map(([origin, id]) => ({
     id,
-    label: `Token Miser v2 · ${origin === "acp:antigravity" ? "Antigravity" : origin === "claude" ? "Claude" : "Codex"} threads`,
+    label: `Token Miser v2 · ${CAPTURE_ORIGIN_LABELS[origin]} threads`,
     defaultReasoningEffort: "low",
     backends: origin === "claude" ? ["claude", "codex", "acp:grok"] : ["codex", "claude", "acp:grok"],
   })),
