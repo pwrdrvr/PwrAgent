@@ -57,6 +57,7 @@ import {
 } from "@pwragent/shared/contracts/normalized-app-server";
 import {
   type AttachThreadPullRequestToolArgs,
+  type DetachThreadPullRequestToolArgs,
   type PwrAgentThreadInspectionResponse,
   type ThreadInspectionSummary,
 } from "@pwragent/shared/contracts/thread-tools";
@@ -1565,6 +1566,115 @@ export class ForgeToolBridge {
           threadId,
           pr,
           prs,
+        },
+      },
+    };
+  }
+
+  async handleDetachThreadPullRequestInspectionRequest(
+    args: DetachThreadPullRequestToolArgs,
+  ): Promise<PwrAgentThreadInspectionResponse> {
+    if (!args.backend || !isAppServerBackendKind(args.backend)) {
+      return {
+        ok: false,
+        error: {
+          code: "invalid_arguments",
+          message: "backend must be a known PwrAgent backend.",
+        },
+      };
+    }
+    const threadId = args.threadId?.trim();
+    if (!threadId) {
+      return {
+        ok: false,
+        error: {
+          code: "invalid_arguments",
+          message: "threadId is required.",
+        },
+      };
+    }
+    if (!this.threadPullRequestDetachHandler) {
+      return {
+        ok: false,
+        error: {
+          code: "unsupported_operation",
+          message: "Pull-request detach service is not available yet.",
+        },
+      };
+    }
+    const summary = await this.host().readThreadInspectionSummaryForMutation({
+      backend: args.backend,
+      threadId,
+    });
+    if (!summary) {
+      return {
+        ok: false,
+        error: {
+          code: "not_found",
+          message: `Thread ${args.backend}:${threadId} was not found.`,
+        },
+      };
+    }
+
+    const attachedPullRequests = summary.pullRequests ?? [];
+    const explicitNumber = normalizePositivePullRequestNumber(args.number);
+    const hasExplicitRepo = Boolean(args.url?.trim() || args.provider?.trim() || args.org?.trim() || args.repo?.trim());
+    const attachedByNumber = !hasExplicitRepo && explicitNumber !== undefined
+      ? attachedPullRequests.filter((candidate) => candidate.number === explicitNumber)
+      : [];
+
+    let pr: PrSummary;
+    if (attachedByNumber.length === 1) {
+      pr = attachedByNumber[0]!;
+    } else {
+      const resolved = await this.resolvePullRequestReferenceForThread(args, summary);
+      if (!resolved.ok) {
+        return {
+          ok: false,
+          error: {
+            code: "invalid_arguments",
+            message: resolved.message,
+          },
+        };
+      }
+      const ref = resolved.forgeResolved
+        ? resolved.ref
+        : await this.resolveForgePullRequestReference(resolved.ref, summary);
+      const refProvider = normalizePullRequestProvider(ref.provider);
+      const matchedAttached = attachedPullRequests.find((candidate) =>
+        normalizePullRequestProvider(candidate.provider) === refProvider
+        && candidate.org.toLowerCase() === ref.org.toLowerCase()
+        && candidate.repo.toLowerCase() === ref.repo.toLowerCase()
+        && candidate.number === ref.number
+      );
+      pr = matchedAttached ?? {
+        provider: refProvider,
+        org: ref.org,
+        repo: ref.repo,
+        number: ref.number,
+        state: "pending",
+        checkState: "pending",
+        lifecycleState: "open",
+        reviewState: "ready_for_review",
+        mergeState: "unknown",
+        url: ref.url,
+      };
+    }
+
+    const detached = await this.detachThreadPullRequest({
+      backend: args.backend,
+      threadId,
+      pr,
+    });
+    return {
+      ok: true,
+      data: {
+        pullRequestDetach: {
+          backend: args.backend,
+          threadId,
+          pr,
+          prs: detached.prs,
+          detachedPrKeys: detached.detachedPrKeys,
         },
       },
     };

@@ -6550,6 +6550,231 @@ describe("app server ipc", () => {
     expect(owner(buildPullRequestStatusKey(attached))).toBe(false);
   });
 
+  it("auto-attaches and arms an unattached primary-repo PR by url or number, with undo guidance", async () => {
+    const pr777 = githubPr({
+      number: 777, org: "pwrdrvr", repo: "PwrGit", state: "pending",
+      headRefName: "dependabot/npm_and_yarn/fontsource/geist-sans-5.3.1",
+      headSha: "6".repeat(40),
+      url: "https://github.com/pwrdrvr/PwrGit/pull/777",
+    });
+    const pr779 = githubPr({
+      number: 779, org: "pwrdrvr", repo: "PwrGit", state: "pending",
+      headRefName: "dependabot/npm_and_yarn/fontsource/geist-mono-5.3.1",
+      headSha: "7".repeat(40),
+      url: "https://github.com/pwrdrvr/PwrGit/pull/779",
+    });
+    const storedOverlayPrs: PrSummary[] = [];
+    getCachedThreadSummary.mockImplementation(({ threadId }) => threadId === "thread-multi-pr"
+      ? {
+          id: "thread-multi-pr",
+          title: "Prepare Dependabot font bumps",
+          source: "codex",
+          gitOriginUrl: "git@github.com:pwrdrvr/PwrGit.git",
+          linkedDirectories: [{
+            id: "/repo/PwrGit",
+            kind: "worktree",
+            label: "PwrGit",
+            path: "/repo/PwrGit",
+            worktreePath: "/worktrees/mxnvslww/PwrGit",
+          }],
+          updatedAt: 2000,
+        } as never
+      : undefined);
+    resolveGitHubRepoForDirectory.mockResolvedValue({
+      host: "github.com", owner: "pwrdrvr", repo: "PwrGit",
+    } as never);
+    getThreadOverlayState.mockImplementation(async () => ({
+      backend: "codex",
+      threadId: "thread-multi-pr",
+      executionMode: "full-access",
+      extraLinkedDirectories: [],
+      prs: [...storedOverlayPrs],
+    }));
+    addThreadPullRequestReference.mockImplementation(async ({ pr }) => {
+      storedOverlayPrs.push(pr);
+      return {
+        backend: "codex",
+        threadId: "thread-multi-pr",
+        executionMode: "default",
+        extraLinkedDirectories: [],
+        prs: [...storedOverlayPrs],
+      };
+    });
+    fetchPullRequestByUrl.mockImplementation(async ({ url }) => {
+      if (url.toLowerCase() === pr777.url.toLowerCase()) return pr777;
+      if (url.toLowerCase() === pr779.url.toLowerCase()) return pr779;
+      return undefined;
+    });
+    registerThreadPrStatusWatch.mockClear();
+    addThreadPullRequestReference.mockClear();
+
+    registerAppServerIpcHandlers();
+    await refreshOwnerMetadata();
+    const watchHandler = setThreadPullRequestWatchToolHandler.mock.calls.at(-1)?.[0];
+
+    const first = await watchHandler?.({
+      backend: "codex",
+      threadId: "thread-multi-pr",
+      url: pr777.url,
+    });
+    expect(first).toMatchObject({
+      ok: true,
+      data: {
+        pullRequestWatch: {
+          armed: true,
+          autoAttached: {
+            prKey: "github.com/pwrdrvr/pwrgit#777",
+            prUrl: pr777.url,
+            prNumber: 777,
+          },
+          watch: { prKey: "github.com/pwrdrvr/pwrgit#777", headSha: pr777.headSha },
+        },
+      },
+    });
+    if (first?.ok && "pullRequestWatch" in first.data) {
+      expect(first.data.pullRequestWatch.message).toContain("github.com/pwrdrvr/PwrGit#777");
+      expect(first.data.pullRequestWatch.message).toContain("detach_thread_pull_request");
+      expect(first.data.pullRequestWatch.message).toContain("watch_thread_pull_request");
+      expect(first.data.pullRequestWatch.message).toContain(first.data.pullRequestWatch.watch?.watchId ?? "");
+    }
+
+    // Second PR in the same turn works by bare PR number against the primary repo.
+    const second = await watchHandler?.({
+      backend: "codex",
+      threadId: "thread-multi-pr",
+      number: 779,
+    });
+    expect(second).toMatchObject({
+      ok: true,
+      data: {
+        pullRequestWatch: {
+          armed: true,
+          autoAttached: {
+            prKey: "github.com/pwrdrvr/pwrgit#779",
+            prUrl: pr779.url,
+            prNumber: 779,
+          },
+          watch: { prKey: "github.com/pwrdrvr/pwrgit#779", headSha: pr779.headSha },
+        },
+      },
+    });
+    expect(addThreadPullRequestReference).toHaveBeenCalledTimes(2);
+    expect(registerThreadPrStatusWatch).toHaveBeenCalledTimes(2);
+  });
+
+  it("property: watch_thread_pull_request auto-attaches iff the PR belongs to the thread's primary repository", async () => {
+    registerAppServerIpcHandlers();
+    await refreshOwnerMetadata();
+    const watchHandler = setThreadPullRequestWatchToolHandler.mock.calls.at(-1)?.[0];
+
+    await fc.assert(
+      fc.asyncProperty(
+        fc.integer({ min: 1, max: 9999 }),
+        fc.boolean(),
+        fc.boolean(),
+        async (prNumber, sameRepo, passNumberOnly) => {
+          const repo = sameRepo ? "PwrGit" : "OtherRepo";
+          const url = `https://github.com/pwrdrvr/${repo}/pull/${prNumber}`;
+          const candidate = githubPr({
+            number: prNumber,
+            org: "pwrdrvr",
+            repo,
+            state: "pending",
+            headSha: "a".repeat(40),
+            url,
+          });
+          const threadId = `thread-prop-${prNumber}-${sameRepo}-${passNumberOnly}`;
+          getCachedThreadSummary.mockImplementation(({ threadId: requestedId }) => requestedId === threadId
+            ? {
+                id: threadId,
+                title: "Property check",
+                source: "codex",
+                gitOriginUrl: "git@github.com:pwrdrvr/PwrGit.git",
+                linkedDirectories: [{
+                  id: "/repo/PwrGit",
+                  kind: "worktree",
+                  label: "PwrGit",
+                  path: "/repo/PwrGit",
+                  worktreePath: "/worktrees/prop/PwrGit",
+                }],
+                updatedAt: 2000,
+              } as never
+            : undefined);
+          resolveGitHubRepoForDirectory.mockResolvedValue({
+            host: "github.com", owner: "pwrdrvr", repo: "PwrGit",
+          } as never);
+          getThreadOverlayState.mockResolvedValue({
+            backend: "codex",
+            threadId,
+            executionMode: "full-access",
+            extraLinkedDirectories: [],
+            prs: [],
+          });
+          addThreadPullRequestReference.mockClear();
+          registerThreadPrStatusWatch.mockClear();
+          fetchPullRequestByUrl.mockImplementation(async ({ url: requested }) =>
+            requested.toLowerCase() === url.toLowerCase() ? candidate : undefined
+          );
+
+          const args = passNumberOnly && sameRepo
+            ? { backend: "codex" as const, threadId, number: prNumber }
+            : { backend: "codex" as const, threadId, url };
+          const response = await watchHandler?.(args);
+          if (sameRepo) {
+            expect(response).toMatchObject({
+              ok: true,
+              data: {
+                pullRequestWatch: {
+                  armed: true,
+                  autoAttached: { prNumber, repo: "PwrGit" },
+                },
+              },
+            });
+            expect(addThreadPullRequestReference).toHaveBeenCalledOnce();
+          } else {
+            expect(response).toMatchObject({ ok: false, error: { code: "not_found" } });
+            expect(addThreadPullRequestReference).not.toHaveBeenCalled();
+            expect(registerThreadPrStatusWatch).not.toHaveBeenCalled();
+          }
+        },
+      ),
+      { numRuns: 20 },
+    );
+  });
+
+  it("hydrates a stub attached PR without headSha before arming a CI watch", async () => {
+    const stubPr = githubPr({
+      number: 780, org: "pwrdrvr", repo: "PwrGit", state: "pending",
+      headSha: undefined,
+      explicitlyAttached: true,
+      url: "https://github.com/pwrdrvr/PwrGit/pull/780",
+    });
+    const livePr = githubPr({
+      number: 780, org: "pwrdrvr", repo: "PwrGit", state: "pending",
+      headSha: "8".repeat(40),
+      url: "https://github.com/pwrdrvr/PwrGit/pull/780",
+    });
+    fetchPullRequestByUrl.mockImplementation(async ({ url }) =>
+      url === stubPr.url ? livePr : undefined
+    );
+    registerThreadPrStatusWatch.mockClear();
+
+    const response = await requestWatchForAttachedPr(stubPr, ["success", "failure"], {
+      url: stubPr.url,
+      gitOriginUrl: "git@github.com:pwrdrvr/PwrGit.git",
+    });
+    expect(response).toMatchObject({
+      ok: true,
+      data: {
+        pullRequestWatch: {
+          armed: true,
+          watch: { prKey: "github.com/pwrdrvr/pwrgit#780", headSha: livePr.headSha },
+        },
+      },
+    });
+    expect(registerThreadPrStatusWatch).toHaveBeenCalledOnce();
+  });
+
   describe("after a cross-project workspace move", () => {
     const oldWorktree = "/worktrees/old/disktree";
     const newWorktree = "/worktrees/new/PwrAgent";

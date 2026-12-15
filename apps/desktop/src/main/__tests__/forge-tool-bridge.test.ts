@@ -833,6 +833,72 @@ describe("ForgeToolBridge", () => {
         },
       }]);
     });
+
+    it("detaches an attached PR by url or unique attached number", async () => {
+      const attachedPr = {
+        provider: "github.com",
+        org: "fixture",
+        repo: "project",
+        number: 777,
+        state: "pending" as const,
+        checkState: "pending" as const,
+        lifecycleState: "open" as const,
+        reviewState: "ready_for_review" as const,
+        mergeState: "mergeable" as const,
+        url: "https://github.com/fixture/project/pull/777",
+      };
+      const detach = vi.fn(async () => ({
+        backend: "codex" as const,
+        threadId: "thread-1",
+        detachedPrKeys: ["github.com/fixture/project#777"],
+        prs: [],
+      }));
+      const { bridge } = createBridge({
+        handlers: { threadPullRequestDetachHandler: detach },
+        host: {
+          readThreadInspectionSummaryForMutation: async () => ({
+            linkedDirectories: [],
+            pullRequests: [attachedPr],
+          }) as never,
+        },
+      });
+
+      const byNumber = await bridge.handleDetachThreadPullRequestInspectionRequest({
+        backend: "codex",
+        threadId: "thread-1",
+        number: 777,
+      });
+      expect(byNumber).toMatchObject({
+        ok: true,
+        data: {
+          pullRequestDetach: {
+            backend: "codex",
+            threadId: "thread-1",
+            pr: attachedPr,
+            prs: [],
+            detachedPrKeys: ["github.com/fixture/project#777"],
+          },
+        },
+      });
+      expect(detach).toHaveBeenCalledWith({
+        backend: "codex",
+        threadId: "thread-1",
+        pr: attachedPr,
+      });
+
+      detach.mockClear();
+      const byUrl = await bridge.handleDetachThreadPullRequestInspectionRequest({
+        backend: "codex",
+        threadId: "thread-1",
+        url: "https://github.com/fixture/project/pull/777",
+      });
+      expect(byUrl).toMatchObject({ ok: true });
+      expect(detach).toHaveBeenCalledWith({
+        backend: "codex",
+        threadId: "thread-1",
+        pr: attachedPr,
+      });
+    });
   });
 
   describe("navigation PR canonicalization", () => {

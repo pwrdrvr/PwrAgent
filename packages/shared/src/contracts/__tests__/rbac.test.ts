@@ -369,7 +369,10 @@ describe("action → permission lookup tables", () => {
     ).toBeUndefined(); // gated per-field instead
     expect(
       permissionForDynamicTool("thread_inspection", "attach_thread_pull_request"),
-    ).toBe("tools.thread_orchestration");
+    ).toBe("tools.thread_inspection");
+    expect(
+      permissionForDynamicTool("thread_inspection", "detach_thread_pull_request"),
+    ).toBe("tools.thread_inspection");
     expect(
       permissionForDynamicTool("thread_orchestration", "send_message_to_thread"),
     ).toBe("tools.thread_orchestration");

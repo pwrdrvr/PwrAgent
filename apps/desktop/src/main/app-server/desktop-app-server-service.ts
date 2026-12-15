@@ -527,6 +527,7 @@ import {
 import {
   type CheckThreadPullRequestStatusToolArgs,
   type WatchThreadPullRequestToolArgs,
+  type WatchThreadPullRequestAutoAttached,
   type WatchThreadPullRequestResult,
   type ThreadPullRequestWatchListResult,
   type ThreadPullRequestAutomationStatus,
@@ -1478,6 +1479,33 @@ const PR_STATUS_WATCH_EVENTS: ReadonlySet<string> = new Set([
   "merged",
   "closed",
 ]);
+
+function parseRepositoryKey(
+  repositoryKey: string | undefined,
+): { provider: string; org: string; repo: string } | undefined {
+  const trimmed = repositoryKey?.trim();
+  if (!trimmed) return undefined;
+  const parts = trimmed.split("/").filter(Boolean);
+  if (parts.length < 3) return undefined;
+  return {
+    provider: parts[0]!,
+    org: parts.slice(1, -1).join("/"),
+    repo: parts[parts.length - 1]!,
+  };
+}
+
+function describePrWatchAutoAttach(params: {
+  autoAttached: WatchThreadPullRequestAutoAttached;
+  watchIds: readonly string[];
+}): string {
+  const ref = `${params.autoAttached.provider}/${params.autoAttached.org}/${params.autoAttached.repo}#${params.autoAttached.prNumber}`;
+  const cancelHint = params.watchIds.length === 1
+    ? `cancel the watch with watch_thread_pull_request (action "cancel", watchId "${params.watchIds[0]}"), `
+    : params.watchIds.length > 1
+      ? `cancel the watches with watch_thread_pull_request (action "cancel" for watchId ${params.watchIds.map((id) => `"${id}"`).join(" and ")}), `
+      : "";
+  return `PR #${params.autoAttached.prNumber} was not attached to this thread, so PwrAgent found and attached ${ref} (${params.autoAttached.prUrl}) before continuing. If that is the wrong PR, ${cancelHint}detach it with detach_thread_pull_request, and try again with the full PR URL.`;
+}
 
 /** One or two plain sentences on what will wake the thread, for the agent. */
 function describePrWatchArming(params: {
@@ -9390,40 +9418,157 @@ class DesktopAppServerService {
       };
     }
 
-    const { overlay, prs: primaryPrs, primaryRepoKey } = await this.readPrimaryAttachedPrs({
+    const trimmedUrl = args.url?.trim();
+    const parsedUrl = trimmedUrl ? parsePullRequestReferenceUrl(trimmedUrl) : undefined;
+    if (trimmedUrl && !parsedUrl) {
+      return {
+        ok: false,
+        error: {
+          code: "invalid_arguments",
+          message:
+            "url must look like a GitHub/GHE /pull/<number> URL or a GitLab /merge_requests/<number> URL.",
+        },
+      };
+    }
+    const requestedNumber = args.number === undefined
+      ? undefined
+      : (Number.isInteger(args.number) && args.number > 0 ? args.number : null);
+    if (requestedNumber === null) {
+      return {
+        ok: false,
+        error: {
+          code: "invalid_arguments",
+          message: "number must be a positive integer.",
+        },
+      };
+    }
+    if (parsedUrl && requestedNumber !== undefined && parsedUrl.number !== requestedNumber) {
+      return {
+        ok: false,
+        error: {
+          code: "invalid_arguments",
+          message: "url and number refer to different pull requests.",
+        },
+      };
+    }
+
+    let { overlay, prs: attachedPrs, primaryRepoKey } = await this.readPrimaryAttachedPrs({
       backend: args.backend,
       threadId,
     });
-    let attachedPrs = primaryPrs;
     const matchesUrl = (url: string | undefined) => {
       const requested = normalizePrWatchUrl(url);
       return requested
         ? attachedPrs.filter((pr) => normalizePrWatchUrl(pr.url) === requested)
         : attachedPrs;
     };
-    const requestedUrl = normalizePrWatchUrl(args.url);
-    let matches = matchesUrl(args.url && this.prRepositoryAliases.canonicalizeUrl(args.url.trim()));
-    if (requestedUrl && matches.length === 0) {
-      // A renamed repository's old URL: ask the forge which PR it names.
-      const cwd = attachedPrs[0]?.linkedDirectoryPaths?.[0];
-      const resolved = await this.resolvePullRequestReference({
-        url: args.url!.trim(),
-        ...(cwd ? { cwd } : {}),
-      });
-      if (resolved) {
-        // The answer can teach a rename, which changes both the rows and
-        // which of them belong to the primary repository.
+    const requestedUrl = normalizePrWatchUrl(trimmedUrl);
+    let matches = requestedUrl
+      ? matchesUrl(trimmedUrl && this.prRepositoryAliases.canonicalizeUrl(trimmedUrl))
+      : requestedNumber !== undefined
+        ? attachedPrs.filter((pr) => pr.number === requestedNumber)
+        : attachedPrs;
+    let autoAttached: WatchThreadPullRequestAutoAttached | undefined;
+    let repoMismatchMessage: string | undefined;
+
+    if ((requestedUrl || requestedNumber !== undefined) && matches.length === 0) {
+      // Resolve the primary checkout even when the thread has zero attached
+      // PRs yet (`readPrimaryAttachedPrs` short-circuits when `overlay.prs` is empty).
+      let primaryWorkspaceCwd = attachedPrs[0]?.linkedDirectoryPaths?.[0];
+      if (!primaryRepoKey || !primaryWorkspaceCwd) {
+        const primary = await this.resolveUncachedPrimaryRepository(
+          { backend: args.backend, threadId },
+          { priority: () => PR_METADATA_PRIORITY.selected },
+          overlay,
+          true,
+        );
+        primaryRepoKey = primaryRepoKey ?? primary?.key;
+        const primaryDir = primary?.workspace.linkedDirectories[0];
+        primaryWorkspaceCwd = primaryWorkspaceCwd
+          ?? primaryDir?.worktreePath?.trim()
+          ?? primaryDir?.path.trim();
+      }
+      let candidateUrl = trimmedUrl;
+      if (!candidateUrl && requestedNumber !== undefined) {
+        const repoRef = parseRepositoryKey(this.canonicalPrimaryRepoKey(primaryRepoKey) ?? primaryRepoKey);
+        if (!repoRef) {
+          return {
+            ok: false,
+            error: {
+              code: "not_found",
+              message: `Could not infer this thread's primary workspace repository for PR #${requestedNumber}. Pass the full PR url, or attach it with attach_thread_pull_request first.`,
+            },
+          };
+        }
+        candidateUrl = buildPullRequestReferenceUrl({ ...repoRef, number: requestedNumber });
+      }
+      const fetched = candidateUrl
+        ? await this.fetchPullRequestByUrlForAttach({
+            url: candidateUrl,
+            ...(primaryWorkspaceCwd ? { cwd: primaryWorkspaceCwd } : {}),
+          })
+        : undefined;
+      if (fetched) {
+        // The forge answer can teach a repository rename, which changes both
+        // the stored rows and which of them belong to the primary repository.
         attachedPrs = (await this.canonicalizeStoredPullRequests(overlay?.prs ?? []))
           .filter((pr) => this.matchesPrimaryRepository(pr, primaryRepoKey));
-        matches = matchesUrl(resolved.url);
+        matches = requestedUrl
+          ? matchesUrl(fetched.url)
+          : attachedPrs.filter((pr) => pr.number === fetched.number);
+        if (matches.length === 0 && args.createdBy === "agent") {
+          const linkedDirs = Array.from(new Set([
+            ...(fetched.linkedDirectoryPaths ?? []),
+            ...(primaryWorkspaceCwd ? [primaryWorkspaceCwd] : []),
+          ].filter(Boolean)));
+          const candidatePr = this.prRepositoryAliases.canonicalize(normalizePrSummary({
+            ...fetched,
+            explicitlyAttached: true,
+            ...(linkedDirs.length > 0 ? { linkedDirectoryPaths: linkedDirs } : {}),
+          }));
+          if (!this.matchesPrimaryRepository(candidatePr, primaryRepoKey)) {
+            const prRepo = `${candidatePr.provider}/${candidatePr.org}/${candidatePr.repo}`;
+            const primaryLabel = this.canonicalPrimaryRepoKey(primaryRepoKey) ?? primaryRepoKey;
+            repoMismatchMessage = primaryLabel
+              ? `PR #${candidatePr.number} (${prRepo}) does not belong to this thread's primary workspace repository (${primaryLabel}). Watch it from a thread in ${prRepo}, or attach it explicitly with attach_thread_pull_request if needed.`
+              : `PR #${candidatePr.number} (${prRepo}) cannot be watched because this thread does not have a primary workspace repository.`;
+          } else {
+            const fetchedAt = this.nextPrObservationTimestamp();
+            const { accepted } = this.rememberPrStatuses([candidatePr], fetchedAt, "pr-watch-auto-attach");
+            void this.writePrStatusesToCache(accepted, fetchedAt).catch(() => undefined);
+            overlay = await this.getOverlayStore().addThreadPullRequestReference({
+              backend: args.backend,
+              threadId,
+              pr: candidatePr,
+            });
+            const canonicalOverlayPrs = await this.canonicalizeStoredPullRequests(overlay.prs ?? []);
+            await this.publishThreadPullRequestsUpdated({
+              backend: args.backend,
+              threadId,
+              prs: canonicalOverlayPrs,
+              detachedPrs: overlay.detachedPrs ?? [],
+            });
+            attachedPrs = canonicalOverlayPrs.filter((pr) => this.matchesPrimaryRepository(pr, primaryRepoKey));
+            matches = [candidatePr];
+            autoAttached = {
+              prKey: getPrStatusKey(candidatePr),
+              prUrl: candidatePr.url,
+              prNumber: candidatePr.number,
+              provider: candidatePr.provider,
+              org: candidatePr.org,
+              repo: candidatePr.repo,
+            };
+          }
+        }
       }
     }
     if (matches.length !== 1) {
-      const message = requestedUrl
-        ? "The requested pull request is not attached to this thread's primary workspace."
-        : attachedPrs.length === 0
-          ? "This thread's primary workspace does not have an attached pull request to watch."
-          : "url is required when a thread has more than one attached pull request.";
+      const message = repoMismatchMessage
+        ?? (requestedUrl || requestedNumber !== undefined
+          ? "The requested pull request is not attached to this thread's primary workspace and could not be verified on its forge. Check the URL or PR number, or attach it with attach_thread_pull_request first."
+          : attachedPrs.length === 0
+            ? "This thread's primary workspace does not have an attached pull request to watch. Pass url or number to watch_thread_pull_request to attach and watch a primary-repo PR, or call attach_thread_pull_request first."
+            : "url or number is required when a thread has more than one attached pull request.");
       return {
         ok: false,
         error: {
@@ -9435,15 +9580,35 @@ class DesktopAppServerService {
 
     const attachedPr = matches[0]!;
     const prKey = getPrStatusKey(attachedPr);
-    const currentPrEntry = this.prStatusRegistry.get(prKey);
-    const pr = currentPrEntry?.pr ?? attachedPr;
-    const headSha = pr.headSha?.trim();
+    let currentPrEntry = this.prStatusRegistry.get(prKey);
+    let pr = currentPrEntry?.pr ?? attachedPr;
+    let headSha = pr.headSha?.trim();
     const ciEvents = requestedEvents.filter((event) =>
       event === "success" || event === "failure"
     );
     const terminalEvents = requestedEvents.filter((event) =>
       event === "merged" || event === "closed"
     );
+    // An explicitly attached stub has no head SHA until the first forge read.
+    if (!headSha && ciEvents.length > 0 && !isTerminalPullRequest(pr)) {
+      const hydrated = await this.fetchPullRequestByUrlForAttach({
+        url: pr.url,
+        ...(attachedPr.linkedDirectoryPaths?.[0] ? { cwd: attachedPr.linkedDirectoryPaths[0] } : {}),
+      });
+      if (hydrated) {
+        const fetchedAt = this.nextPrObservationTimestamp();
+        const canonicalHydrated = this.prRepositoryAliases.canonicalize(normalizePrSummary({
+          ...hydrated,
+          ...(attachedPr.explicitlyAttached ? { explicitlyAttached: true } : {}),
+          ...(attachedPr.linkedDirectoryPaths?.length ? { linkedDirectoryPaths: attachedPr.linkedDirectoryPaths } : {}),
+        }));
+        const { accepted } = this.rememberPrStatuses([canonicalHydrated], fetchedAt, "pr-watch-hydrate");
+        void this.writePrStatusesToCache(accepted, fetchedAt).catch(() => undefined);
+        currentPrEntry = this.prStatusRegistry.get(getPrStatusKey(canonicalHydrated)) ?? currentPrEntry;
+        pr = currentPrEntry?.pr ?? canonicalHydrated;
+        headSha = pr.headSha?.trim();
+      }
+    }
     const prAutomation = await this.getThreadPullRequestAutomationStatus({
       backend: args.backend,
       threadId,
@@ -9459,18 +9624,22 @@ class DesktopAppServerService {
       const currentOutcome = terminalEvents.length > 0 || ciEvents.length === 0
         ? terminalOutcome
         : getPrStatusWatchOutcome(pr);
+      const terminalMessage = `No watch was created: PR #${pr.number} is already ${
+        terminalOutcome === "merged" ? "merged" : "closed without merge"
+      }.`;
       return {
         ok: true,
         result: {
+          ...(autoAttached ? { autoAttached } : {}),
           ...(currentOutcome ? { currentOutcome } : {}),
           ...(terminal ? { terminal } : {}),
           coveredByAutoFix: failureCoveredByAutoFix ? ["failure"] : [],
           prAutomation,
           armed: false,
           reason: "pr_terminal",
-          message: `No watch was created: PR #${pr.number} is already ${
-            terminalOutcome === "merged" ? "merged" : "closed without merge"
-          }.`,
+          message: autoAttached
+            ? `${describePrWatchAutoAttach({ autoAttached, watchIds: [] })} ${terminalMessage}`
+            : terminalMessage,
         },
       };
     }
@@ -9622,11 +9791,28 @@ class DesktopAppServerService {
       : (!watch || watchExisted) && (!terminalWatch || terminalWatchExisted)
         ? "already_armed"
         : "armed";
+    const armingMessage = describePrWatchArming({
+      prNumber: pr.number,
+      headSha: headSha ?? "",
+      ciEvents,
+      watch,
+      watchExisted,
+      terminalWatch,
+      terminalWatchExisted,
+      knownOutcome: ciOutcomeAlreadyKnown ? currentOutcome : undefined,
+      knownAgeMs: observedAt !== undefined ? createdAt - observedAt : undefined,
+      pushedHeadSha,
+      audience: args.createdBy,
+    });
+    const armedWatchIds = [watch?.watchId, terminalWatch?.watchId].filter(
+      (id): id is string => Boolean(id),
+    );
     return {
       ok: true,
       result: {
         ...(watch ? { watch } : {}),
         ...(terminalWatch ? { terminalWatch } : {}),
+        ...(autoAttached ? { autoAttached } : {}),
         ...(ciOutcomeAlreadyKnown && currentOutcome ? { currentOutcome } : {}),
         coveredByAutoFix,
         prAutomation: await this.getThreadPullRequestAutomationStatus({
@@ -9635,19 +9821,9 @@ class DesktopAppServerService {
         }, undefined, "pr-watch"),
         armed,
         reason,
-        message: describePrWatchArming({
-          prNumber: pr.number,
-          headSha: headSha ?? "",
-          ciEvents,
-          watch,
-          watchExisted,
-          terminalWatch,
-          terminalWatchExisted,
-          knownOutcome: ciOutcomeAlreadyKnown ? currentOutcome : undefined,
-          knownAgeMs: observedAt !== undefined ? createdAt - observedAt : undefined,
-          pushedHeadSha,
-          audience: args.createdBy,
-        }),
+        message: autoAttached
+          ? `${describePrWatchAutoAttach({ autoAttached, watchIds: armedWatchIds })} ${armingMessage}`
+          : armingMessage,
       },
     };
   }
@@ -10864,6 +11040,27 @@ class DesktopAppServerService {
   }
 
   /**
+   * Fetch a single PR by URL from its forge for auto-attaching or hydrating a
+   * watch. Uses the shared forge budget and teaches any learned repository rename.
+   */
+  private async fetchPullRequestByUrlForAttach(params: {
+    url: string;
+    cwd?: string;
+  }): Promise<PrSummary | undefined> {
+    const requested = parsePullRequestReferenceUrl(params.url);
+    if (!requested) return undefined;
+    const requestedKind = requested.kind ?? getForgeHostRegistry().resolveHostKind(requested.provider) ?? "github";
+    const attachBucketKey = forgeHostBucketKey(requestedKind, requested.provider);
+    if (!this.takePrPollingToken("Agent PR attach", [], [], 0, attachBucketKey)) return undefined;
+    const pr = await this.getPrFetcher().fetchPullRequestByUrl({
+      cwd: params.cwd ?? os.homedir(),
+      url: params.url,
+    });
+    this.learnPullRequestRepository(params.url, pr);
+    return pr;
+  }
+
+  /**
    * Ask the forge which repository a PR URL names now, for an attach. One
    * by-URL fetch from the shared budget; undefined when it cannot answer.
    */
@@ -10877,14 +11074,7 @@ class DesktopAppServerService {
     if (known && (known.org !== requested.org || known.repo !== requested.repo)) {
       return known;
     }
-    const requestedKind = requested.kind ?? getForgeHostRegistry().resolveHostKind(requested.provider) ?? "github";
-    const attachBucketKey = forgeHostBucketKey(requestedKind, requested.provider);
-    if (!this.takePrPollingToken("Agent PR attach", [], [], 0, attachBucketKey)) return undefined;
-    const pr = await this.getPrFetcher().fetchPullRequestByUrl({
-      cwd: params.cwd ?? os.homedir(),
-      url: params.url,
-    });
-    this.learnPullRequestRepository(params.url, pr);
+    const pr = await this.fetchPullRequestByUrlForAttach(params);
     const answered = parsePullRequestReferenceUrl(pr?.url);
     return answered
       && answered.provider === requested.provider
