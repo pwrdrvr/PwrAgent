@@ -20,7 +20,8 @@ import {
 } from "@pwragent/shared/codex-speed";
 import {
   buildProviderPickerEntries,
-  codexModelProviderCatalogNote,
+  modelProviderCatalogNote,
+  openCodeProviderIdOfModel,
   parseProviderPickerValue,
   providerPickerValue,
 } from "@pwragent/shared/provider-picker";
@@ -76,6 +77,7 @@ import {
   reviewWorkspacePullRequests,
 } from "../../../../shared/pull-request-review";
 import { hydrateComposerDraft } from "./composer-draft-hydration";
+import { findSharedSkillNames, isSharedSkillName } from "@pwragent/shared/skill-origin";
 import { resolveComposerThreadDestinations } from "./composer-thread-references";
 import { contextWindowMoonFace } from "./context-window-moon";
 import {
@@ -8807,13 +8809,17 @@ function useComposerController(props: ComposerProps) {
       resolvedInspection: ComposerReferenceInspection,
       resolvedText: string,
     ): ComposerTurnPayload => {
-      const turnSkills = listMentionedSkills(resolvedText, props.skills).filter(({ name }) => !hiddenSkills.has(name));
+      // Explicit chips already carry their path. A remaining bare label must
+      // never silently choose one of several projects at Send.
+      const sharedNames = findSharedSkillNames(props.skills);
+      const turnSkills = listMentionedSkills(resolvedText, props.skills).filter(({ name }) =>
+        !hiddenSkills.has(name) && !isSharedSkillName(sharedNames, name));
       // File-reference pills ride the outgoing text as `[@label](~/path)`
       // markdown appended after the typed draft — part of BOTH the display
       // text and the text input item, so the agent and the transcript see
       // the same message.
       const displayText = appendFileReferenceMarkdown(
-        hydrateSkillLabelsWithMarkdown(resolvedText.trim(), turnSkills),
+        hydrateSkillLabelsWithMarkdown(resolvedText.trim(), turnSkills, { preserveCode: true }),
         fileRefs,
       );
       const imageParts = attachments.map((attachment, index) => ({
@@ -12421,7 +12427,7 @@ function useComposerController(props: ComposerProps) {
     const tokenMiserEnabled = filesystemFederationTarget?.scope === "remote"
       ? backend?.tokenMiser?.enabled
       : (miserBackend === "codex" && props.tokenMiserEnabled)
-        || (props.tokenMiserCaptureEnabled && ["codex", "claude", "acp:antigravity"].includes(miserBackend ?? ""));
+        || (props.tokenMiserCaptureEnabled && ["codex", "claude", "acp:antigravity", "acp:opencode"].includes(miserBackend ?? ""));
     const tokenMiserDefaultEnabled = filesystemFederationTarget?.scope === "remote"
       ? backend?.tokenMiser?.defaultEnabled
       : props.tokenMiserDefaultEnabled;
@@ -12434,8 +12440,13 @@ function useComposerController(props: ComposerProps) {
     const activeProviderKey = props.launchpad
       ? navigationLaunchpadProviderKey(props.launchpad)
       : backend?.kind;
-    const modelOptions = backend?.kind === "codex" && props.launchpad
-      ? buildProviderPickerEntries([backend]).find((entry) => entry.value === activeProviderKey)?.models ?? []
+    const modelOptions = (backend?.kind === "codex" || backend?.kind === "acp:opencode") && props.launchpad
+      ? (
+          buildProviderPickerEntries([backend]).find((entry) => entry.value === activeProviderKey)?.models
+          ?? (backend.kind === "acp:opencode" && activeProviderKey === "acp:opencode"
+            ? backend.launchpadOptions?.models ?? []
+            : [])
+        )
       : backend?.launchpadOptions?.models ?? [];
     const modelBackend = backend ? {
       ...backend, launchpadOptions: { ...backend.launchpadOptions, models: modelOptions },
@@ -12548,19 +12559,27 @@ function useComposerController(props: ComposerProps) {
       [providerOptions],
     );
     // A new chat's Model menu offers the chosen provider's models only.
-    const launchpadModelScope = props.launchpad && backend?.kind === "codex"
+    const launchpadModelScope = props.launchpad
+      && (backend?.kind === "codex" || backend?.kind === "acp:opencode")
       ? { model: selectedModelOption?.id ?? props.launchpad.model }
       : undefined;
     const scopedCodexProviderId = backend?.kind === "codex"
       ? codexProviderIdOfModel(launchpadModelScope?.model ?? (props.launchpad ? undefined : props.thread?.model))
       : undefined;
+    const scopedOpenCodeProviderId = backend?.kind === "acp:opencode"
+      ? openCodeProviderIdOfModel(launchpadModelScope?.model ?? (props.launchpad ? undefined : props.thread?.model))
+      : undefined;
     const modelMenuFootnote = [
       threadModelMenuFootnote,
       scopedCodexProviderId
-        ? codexModelProviderCatalogNote(
+        ? modelProviderCatalogNote(
             backend?.codexModelProviders?.find((state) => state.id === scopedCodexProviderId),
           )
-        : undefined,
+        : scopedOpenCodeProviderId
+          ? modelProviderCatalogNote(
+              backend?.openCodeModelProviders?.find((state) => state.id === scopedOpenCodeProviderId),
+            )
+          : undefined,
     ].filter(Boolean).join(" ") || undefined;
     // Backends we can hand a review to. `reviewRunner` doubles as the feature
     // probe for reviewer overrides: an instance that predates them never sets
@@ -15952,9 +15971,9 @@ function useComposerController(props: ComposerProps) {
           onChange: (value) => {
             const entry = reviewerProviderEntries.find((candidate) => candidate.value === value);
             if (!entry) return;
-            // A Codex entry names its provider through the model id, so
-            // moving between Codex entries picks that provider's model.
-            const model = entry.backend === "codex"
+            // A Codex or OpenCode entry names its provider through the model id,
+            // so moving between entries picks that provider's model.
+            const model = entry.backend === "codex" || entry.backend === "acp:opencode"
               ? (entry.models.find((candidate) => candidate.current) ?? entry.models[0])?.id
               : undefined;
             patchReviewer(() => ({ backend: entry.backend, ...(model ? { model } : {}) }));
@@ -15966,9 +15985,11 @@ function useComposerController(props: ComposerProps) {
         label: reviewerSelection.model?.label ?? reviewerSelection.model?.id ?? "Default model",
         kind: reviewerBackend,
         models: reviewerModelOptions,
-        // The rail picks the Codex model provider, so the list offers only
-        // that provider's models, as the composer's pill does.
-        ...(reviewerBackend === "codex" ? { thread: { model: reviewerSelection.model?.id } } : {}),
+        // The rail picks the Codex or OpenCode model provider, so the list
+        // offers only that provider's models, as the composer's pill does.
+        ...(reviewerBackend === "codex" || reviewerBackend === "acp:opencode"
+          ? { thread: { model: reviewerSelection.model?.id } }
+          : {}),
         emptyOptions: [{ value: "", label: "Default model" }],
         disabled: reviewerModelOptions.length === 0,
         onChange: (value) => {
@@ -16095,15 +16116,16 @@ function useComposerController(props: ComposerProps) {
         ? nextSummary?.modelProviderDefaults?.[value] ?? (value === nextBackend ? nextSummary?.modelDefaults : undefined)
         : props.providerModelDefaults?.[value] ?? nextSummary?.modelProviderDefaults?.[value]
           ?? (value === nextBackend ? nextSummary?.modelDefaults : undefined);
-      // A Codex entry, OpenAI's own or a model provider's, offers
-      // only that provider's models, so its model is chosen there.
-      const ownerModels = nextBackend === "codex"
+      // A Codex or OpenCode entry offers only that provider's models, so its
+      // model is chosen there.
+      const isScopedProvider = nextBackend === "codex" || nextBackend === "acp:opencode";
+      const ownerModels = isScopedProvider
         ? pickedEntry?.models ?? []
         : nextSummary?.launchpadOptions?.models ?? [];
       const defaultOption = getDefaultModelOption(nextSummary);
       const ownerModel = findModelOption(ownerModels, remembered?.model)
         ?? findModelOption(ownerModels, configuredDefaults?.model)
-        ?? (nextBackend === "codex"
+        ?? (isScopedProvider
           ? ownerModels.find((candidate) => candidate.id === defaultOption?.id) ?? ownerModels[0]
           : defaultOption);
       const ownerEffort = ownerModel
@@ -16119,11 +16141,10 @@ function useComposerController(props: ComposerProps) {
             ?? configuredDefaults?.executionMode
             ?? resolveDefaultLaunchpadExecutionMode(value),
         } : {}),
-        // A local Codex choice names its provider through the model
-        // id, so moving between Codex entries sets the model. The
-        // remembered effort, Fast mode and tier still restore as
-        // they do for any other provider switch.
-        ...(nextBackend === "codex" || filesystemFederationTarget?.scope === "remote" ? {
+        // A Codex or OpenCode choice names its provider through the model
+        // id, so moving between entries sets the model. The remembered effort,
+        // Fast mode and tier still restore as they do for any other provider.
+        ...(isScopedProvider || filesystemFederationTarget?.scope === "remote" ? {
           model: ownerModel?.id,
           reasoningEffort: ownerModel?.supportsReasoning
             ? getReasoningEffortValue(nextSummary, ownerModel, ownerEffort)
@@ -18246,6 +18267,10 @@ function useComposerController(props: ComposerProps) {
               }}
               selectionRequest={composerSelectionRequest}
               editorDocument={editorDocument}
+              skills={props.skills}
+              skillPasteScope={skillPickerScope}
+              hydratePastedLinks={(text) => hydrateComposerDraft(text, props.skills, threadLinks, pullRequestLinks)}
+              onEnsureSkillsLoaded={skillPickerLoadKey ? undefined : props.onEnsureSkillsLoaded}
               skillTokens={displaySkillTokens}
               hiddenSkillNames={hiddenSkillNames}
               value={draft}

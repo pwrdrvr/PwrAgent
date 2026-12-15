@@ -20,6 +20,7 @@ import { estimateTokenUsageCost } from "./token-usage-pricing";
 import { OPENROUTER_ASSUMED_PRICING_CATALOG_ID } from "./openrouter-assumed-pricing";
 import { isValidApiKeyId } from "./api-keys";
 import { findOfferedModelOption } from "./model-context-variant";
+import { formatOpenCodeProviderLabel } from "./opencode-providers";
 
 // This package compiles without DOM or Node types. Every runtime it ships to
 // (Electron main, renderer, Node tests) has the WHATWG URL global.
@@ -118,10 +119,133 @@ export type CodexModelProviderTestResult = {
   };
   /** A completed text response to a short request with instructions and namespaced tools. */
   responses: { ok: boolean; model?: string; skipped?: boolean; error?: string };
+  /** One non-streamed `POST /chat/completions` probe with a trivial tool (used by OpenCode). */
+  chatCompletions?: {
+    ok: boolean;
+    model?: string;
+    reasoningContent?: boolean;
+    latencyMs?: number;
+    skipped?: boolean;
+    error?: string;
+  };
   discovery?: { ok: boolean; model: string; requests: number; error?: string };
   portableDiscovery?: { ok: boolean; model: string; requests: number; error?: string; initialToolBytes?: number; initialRequestBytes?: number };
   latencyMs?: number;
 };
+
+export type CodexModelProviderHarnessVerdictKind =
+  | "both"
+  | "opencode-only"
+  | "codex-only"
+  | "neither"
+  | "skipped";
+
+export type CodexModelProviderHarnessVerdict = {
+  kind: CodexModelProviderHarnessVerdictKind;
+  tone: "ok" | "warning" | "error";
+  /** Chip label when at least one harness passed (`Codex + OpenCode`, `OpenCode only`, `Codex only`). */
+  chipLabel?: string;
+  /** One-sentence verdict shown under the connection test lines. */
+  text: string;
+};
+
+/**
+ * Pure oracle mapping a connection test's `/responses` and `/chat/completions`
+ * results to the harness compatibility verdict shown in Settings.
+ */
+export function evaluateCodexModelProviderTestVerdict(
+  result: Pick<CodexModelProviderTestResult, "responses" | "chatCompletions">,
+  providerName?: string,
+): CodexModelProviderHarnessVerdict {
+  const responses = result.responses;
+  const chat = result.chatCompletions;
+  if (responses.skipped && (!chat || chat.skipped)) {
+    return {
+      kind: "skipped",
+      tone: "warning",
+      text: "No model to test yet. List one, or let the endpoint list its models.",
+    };
+  }
+  const responsesOk = responses.ok === true;
+  const chatOk = chat?.ok === true;
+  if (responsesOk && chatOk) {
+    return {
+      kind: "both",
+      tone: "ok",
+      chipLabel: "Codex + OpenCode",
+      text: "Works on Codex and OpenCode.",
+    };
+  }
+  if (!responsesOk && chatOk) {
+    const trimmed = providerName?.trim();
+    const ocName = trimmed ? formatOpenCodeProviderLabel(trimmed) : undefined;
+    return {
+      kind: "opencode-only",
+      tone: "ok",
+      chipLabel: "OpenCode only",
+      text: ocName
+        ? `Works on OpenCode as ${ocName}. Codex can use it once the endpoint serves /responses.`
+        : "Works on OpenCode. Codex can use it once the endpoint serves /responses.",
+    };
+  }
+  if (responsesOk && !chatOk) {
+    return {
+      kind: "codex-only",
+      tone: "ok",
+      chipLabel: "Codex only",
+      text: chat
+        ? "Works on Codex. OpenCode needs /chat/completions."
+        : "Works on Codex.",
+    };
+  }
+  const reason = (responses.error ?? chat?.error ?? "Check the base URL and API key.").replace(/\s+$/u, "");
+  return {
+    kind: "neither",
+    tone: "error",
+    text: `Neither harness can use it: ${reason}`,
+  };
+}
+
+/**
+ * Map raw HTTP / network failures from provider connection checks to clear,
+ * actionable user wording while preserving `HTTP <code>` prefixes for
+ * structured status checks.
+ */
+export function formatProviderConnectionError(rawError: string, baseUrl: string): string {
+  const trimmed = rawError.trim();
+  if (!trimmed) return "Connection check failed.";
+  const statusMatch = /^HTTP\s+(\d{3})(?::\s*(.*))?$/iu.exec(trimmed);
+  if (statusMatch) {
+    const code = Number(statusMatch[1]);
+    const detail = statusMatch[2]?.trim();
+    if (code === 401 || code === 403) {
+      return detail
+        ? `HTTP ${code}: rejected the API key (${detail})`
+        : `HTTP ${code}: rejected the API key.`;
+    }
+    if (code === 429) {
+      return detail
+        ? `HTTP 429: is rate-limiting requests (${detail})`
+        : "HTTP 429: is rate-limiting requests.";
+    }
+    return trimmed;
+  }
+  if (/redirect/iu.test(trimmed)) {
+    return "The endpoint tried to redirect. PwrAgent refuses redirects so your API key is never sent to another host.";
+  }
+  if (
+    /^fetch failed\b|\bdid not answer\b|\b(?:ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|ETIMEDOUT)\b/iu.test(trimmed)
+  ) {
+    let host = baseUrl;
+    try {
+      host = new URL(baseUrl).hostname || baseUrl;
+    } catch {
+      host = baseUrl;
+    }
+    return `Couldn't reach ${host}. Check the base URL and your connection.`;
+  }
+  return trimmed;
+}
 
 /** A Codex `config.toml` that an import candidate or skip came from. */
 export type CodexModelProviderImportSource = {

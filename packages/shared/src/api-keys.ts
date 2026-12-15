@@ -179,9 +179,9 @@ export const API_KEY_FEATURE_META: Readonly<Record<ApiKeyFeatureId, ApiKeyFeatur
   },
   codex_model_provider: {
     id: "codex_model_provider",
-    label: "Codex model providers",
-    shortLabel: "Codex providers",
-    description: "Custom OpenAI-compatible Codex endpoints",
+    label: "Model providers",
+    shortLabel: "Model providers",
+    description: "OpenAI-compatible endpoints for Codex and OpenCode",
     defaultProvider: "custom",
     singleton: false,
   },

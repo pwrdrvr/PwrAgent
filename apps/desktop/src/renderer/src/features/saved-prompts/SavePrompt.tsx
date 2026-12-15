@@ -158,6 +158,7 @@ export function SavePromptDialog(props: {
     try {
       const saved = await props.desktopApi.saveSavedPrompt({
         name: slug,
+        ...(editing?.variables ? { variables: editing.variables } : {}),
         body,
         ...(description.trim() ? { description } : {}),
         ...(targetProject ? { projectPath: targetProject } : {}),

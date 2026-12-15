@@ -29,7 +29,7 @@ import { getMainLogger } from "../log.js";
 
 const tokenMiserAutoLog = getMainLogger("pwragent:token-miser");
 
-export type AutomaticCommandBackend = "acp:antigravity" | "claude" | "codex";
+export type AutomaticCommandBackend = "acp:antigravity" | "acp:opencode" | "claude" | "codex";
 
 export type AutomaticCommandEligibility =
   | { eligible: true; shellMode: "subshell" | "brace" }

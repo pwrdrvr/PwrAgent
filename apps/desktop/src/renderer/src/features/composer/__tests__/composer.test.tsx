@@ -27688,6 +27688,151 @@ describe("Composer", () => {
     });
   });
 
+  describe("skill paste ownership and serialization", () => {
+    const check = { name: "check", path: "/check/SKILL.md" };
+    const releases = ["/p1/SKILL.md", "/p2/SKILL.md"].map((path) => ({ name: "release", path }));
+    function reply(id: string, skills: typeof check[], desktopApi: DesktopApi, ensure: () => void) {
+      return <Composer desktopApi={desktopApi} skills={skills} onEnsureSkillsLoaded={ensure}
+        thread={{ id, title: id, titleSource: "explicit", source: "codex", linkedDirectories: [], inbox: { inInbox: false } }} />;
+    }
+
+    function paste(text: string) {
+      const editor = screen.getByRole("textbox", { name: "Reply" });
+      fireEvent.paste(editor, { clipboardData: {
+        files: [], items: [], types: ["text/plain"],
+        getData: (type: string) => type === "text/plain" ? text : "",
+      } });
+      return editor;
+    }
+
+    it("does not replace another thread's draft when its catalog becomes available", () => {
+      const ensure = vi.fn();
+      const view = render(reply("B", [check], {}, ensure));
+      fireEvent.change(screen.getByRole("textbox", { name: "Reply" }), { target: { value: "Keep B" } });
+      view.rerender(reply("A", [], {}, ensure));
+      paste("Use $check now.");
+      expect(ensure).toHaveBeenCalledOnce();
+      view.rerender(reply("B", [check], {}, ensure));
+      expect(screen.getByRole("textbox", { name: "Reply" }).textContent).toBe("Keep B");
+    });
+
+    it.each([
+      { cold: false, text: "See `run $check now`.", paths: [], sent: "See `run $check now`." },
+      { cold: true, text: "Run $check and **bold**.", paths: [check.path], sent: "Run [$check](/check/SKILL.md) and **bold**." },
+      { cold: true, text: "Run $release now.", paths: [], sent: "Run $release now." },
+      {
+        cold: false, text: "Use [$release](/p2/SKILL.md) and $release.", paths: ["/p2/SKILL.md"],
+        sent: "Use [$release](/p2/SKILL.md) and $release.",
+      },
+      {
+        cold: true, text: "Run $check after `try $check first`.", paths: [check.path],
+        sent: "Run [$check](/check/SKILL.md) after `try $check first`.",
+      },
+      ...[false, true].map((cold) => ({
+        cold, text: "[@test](/test.txt) $check now.", paths: ["/test.txt", check.path],
+        sent: "[@test](/test.txt) [$check](/check/SKILL.md) now.",
+      })),
+    ])("preserves references in $text (cold $cold)", async ({ cold, text, paths, sent }) => {
+      const startTurn = vi.fn(async () => ({
+        backend: "codex" as const, threadId: "A", turnId: "turn-1",
+      }));
+      const desktopApi = { onAgentEvent: () => () => undefined, startTurn };
+      const skills = [check, ...releases];
+      const ensure = vi.fn();
+      const view = render(reply("A", cold ? [] : skills, desktopApi, ensure));
+      const editor = paste(text);
+      if (cold) {
+        expect(ensure).toHaveBeenCalledOnce();
+        view.rerender(reply("A", skills, desktopApi, ensure));
+      }
+      expect([...editor.querySelectorAll("[data-skill-path]")].map((chip) => chip.getAttribute("data-skill-path")))
+        .toEqual(paths);
+      await clickButton("Send");
+      await waitFor(() => expect(startTurn).toHaveBeenCalledWith(expect.objectContaining({
+        input: expect.arrayContaining([{ type: "text", text: sent }]),
+      })));
+    });
+  });
+
+  it.each(["unchanged", "edited", "selected"])("loads a cold catalog once and only restores an intact paste (%s)", async (state) => {
+    const thread: NavigationThreadSummary = {
+      id: "paste-cold", title: "Skill paste", titleSource: "explicit", source: "codex",
+      linkedDirectories: [], inbox: { inInbox: false },
+    };
+    const pending = Promise.withResolvers<Awaited<ReturnType<NonNullable<DesktopApi["listSkills"]>>>>();
+    const listSkills = vi.fn(() => pending.promise);
+    const desktopApi = { listSkills };
+    function Reply() {
+      const catalog = useThreadSkills({ desktopApi, thread });
+      return <Composer thread={thread} skills={catalog.skills} skillCatalogTargetKey={catalog.skillCatalogTargetKey}
+        onEnsureSkillsLoaded={catalog.ensureLoaded} skillLoading={catalog.loading} />;
+    }
+    render(<Reply />);
+    const editor = screen.getByRole("textbox", { name: "Reply" });
+    expect(listSkills).not.toHaveBeenCalled();
+    fireEvent.paste(editor, { clipboardData: {
+      files: [], items: [], types: ["text/plain"],
+      getData: (type: string) => type === "text/plain" ? "Run $check and $check." : "",
+    } });
+    expect(listSkills).toHaveBeenCalledTimes(1);
+    if (state === "edited") fireEvent.change(editor, { target: { value: "Just $check." } });
+    const tiptap = (editor as HTMLElement & { editor: Editor }).editor;
+    if (state === "selected") {
+      const from = 1 + "Run $check ".length;
+      act(() => { tiptap.commands.setTextSelection({ from, to: from + 3 }); });
+    }
+    await act(async () => {
+      pending.resolve({ backend: "codex", fetchedAt: 1, data: [{
+        skills: [{ name: "check", path: "/check/SKILL.md" }],
+      }] });
+    });
+    expect(editor.textContent).toBe(state === "edited" ? "Just $check." : "Run $check and $check.");
+    expect(editor.querySelectorAll("[data-skill-path]")).toHaveLength(state === "edited" ? 0 : 2);
+    if (state === "selected") {
+      const { doc, selection } = tiptap.state;
+      expect(doc.textBetween(selection.from, selection.to)).toBe("and");
+    }
+    expect(listSkills).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["plain text", "transcript HTML"])("restores exact skill chips from %s and sends their catalog paths", async (format) => {
+    const skills = ["pwragent-scaling-audit", "model-based-bug-hunt"].map((name) => ({
+      name, path: `/repo/.agents/skills/${name}/SKILL.md`,
+    }));
+    const startTurn = vi.fn(async () => ({
+      backend: "codex" as const, threadId: "thread-1", turnId: "turn-1",
+    }));
+    render(
+      <Composer
+        desktopApi={{ onAgentEvent: () => () => undefined, startTurn }}
+        disabled={false}
+        skills={skills}
+        thread={{
+          id: "thread-1", title: "Skill paste", titleSource: "explicit", source: "codex",
+          linkedDirectories: [], inbox: { inInbox: false },
+        }}
+      />
+    );
+    const sentence = (labels: string[]) => `Use ${labels[0]} and ${labels[1]} to find and fix issues`;
+    const plain = sentence(skills.map(({ name }) => `$${name}`));
+    const html = format === "transcript HTML"
+      ? sentence(skills.map(({ name }) =>
+        `<span data-skill-chip=""><span class="skill-chip__label">$${name}</span></span>`))
+      : "";
+    const editor = screen.getByRole("textbox", { name: "Reply" });
+    fireEvent.paste(editor, { clipboardData: {
+      files: [], items: [], types: html ? ["text/plain", "text/html"] : ["text/plain"],
+      getData: (type: string) => type === "text/plain" ? plain : type === "text/html" ? html : "",
+    } });
+    expect(editor.textContent).toBe(plain);
+    expect([...editor.querySelectorAll("[data-skill-path]")].map((chip) => chip.getAttribute("data-skill-path")))
+      .toEqual(skills.map(({ path }) => path));
+    await clickButton("Send");
+    await waitFor(() => expect(startTurn).toHaveBeenCalledWith(expect.objectContaining({
+      input: [{ type: "text", text: sentence(skills.map(({ name, path }) => `[$${name}](${path})`)) }],
+    })));
+  });
+
   it("sends catalog-ordered Markdown for a bare skill exposed in another skill's path", async () => {
     const startTurn = vi.fn(async () => ({
       backend: "codex" as const,

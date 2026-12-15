@@ -1,0 +1,110 @@
+import type { PromptValues } from "@pwragent/shared/prompt-template";
+import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
+import type { ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
+import { parseSavedPromptSaveRequest } from "../saved-prompts/saved-prompts-store";
+import type { PromptTemplateService } from "../saved-prompts/prompt-template-service";
+import { checkAgentAccessRequest } from "./agent-access-ceiling";
+import {
+  agentToolFailure, agentToolSuccess, type AgentToolCallContext, type AgentToolDefinition,
+} from "./agent-tool-definition";
+
+export type PromptTemplateOwner = (caller: AgentToolCallContext, preview: boolean) => Promise<{
+  service: PromptTemplateService;
+  mode: ThreadExecutionMode;
+}>;
+
+// The headless catalog is built during startup. Keep optional schema libraries
+// out of that graph and reuse the store validator for saves.
+const stringField = { type: "string" };
+const nameField = { ...stringField, minLength: 1 };
+function objectSchema(properties: Record<string, unknown>, required: string[]) {
+  return { type: "object", properties, required, additionalProperties: false };
+}
+
+const named = objectSchema({ name: nameField }, ["name"]);
+const inputs = {
+  list: objectSchema({}, []),
+  get: named,
+  upsert: objectSchema({
+    name: nameField,
+    body: stringField,
+    description: stringField,
+    variables: {
+      type: "array",
+      items: objectSchema({
+        name: nameField, required: { type: "boolean" }, description: stringField,
+        default: stringField, enum: { type: "array", items: stringField },
+      }, ["name"]),
+    },
+  }, ["name", "body"]),
+  preview: objectSchema({
+    name: nameField,
+    vars: { type: "object", additionalProperties: { anyOf: [stringField, { type: "number" }, { type: "boolean" }] } },
+  }, ["name"]),
+  delete: named,
+};
+
+function isPromptValues(value: unknown): value is PromptValues {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    && Object.values(value).every((item) => typeof item === "string" || typeof item === "boolean"
+      || (typeof item === "number" && Number.isFinite(item)));
+}
+
+const descriptions = {
+  list: "List personal and current repository prompts without their bodies.",
+  get: "Read a saved prompt and its variable declarations by name.",
+  upsert: "Create or replace a personal Markdown prompt. Use {{name}}, {{repo.name}}, or {{name | default: \"main\"}}. Requires Full Access.",
+  preview: "Preview a saved prompt using current thread, repo, git, PR, issue and date context. Flat vars such as pr.number override context. Check errors before use.",
+  delete: "Delete a personal prompt by name. Requires Full Access.",
+};
+
+const definitions = Object.entries(descriptions).map(([key, description]) => {
+  const action = key as keyof typeof inputs;
+  const write = action === "upsert" || action === "delete";
+  return { action, write, description, inputSchema: inputs[action] };
+});
+
+export function buildPromptTemplateToolDefinitions(owner: PromptTemplateOwner): AgentToolDefinition[] {
+  return definitions.map(({ action, write, description, inputSchema }) => ({
+    namespace: PWRAGENT_TOOL_NAMESPACE,
+    name: "prompt_template_" + action,
+    description,
+    inputSchema,
+    annotations: { readOnlyHint: !write },
+    async dispatch(args, caller) {
+      try {
+        if (Object.keys(args).some((key) => !Object.hasOwn(inputSchema.properties, key))) {
+          throw new Error("Unexpected prompt template argument.");
+        }
+        const { service, mode } = await owner(caller, action === "preview");
+        if (write) {
+          const refusal = checkAgentAccessRequest(mode, { executionMode: "full-access" });
+          if (refusal) return agentToolFailure(refusal);
+        }
+        if (action === "list") {
+          const { prompts, errors } = await service.list();
+          return agentToolSuccess({
+            prompts: prompts.map(({ name, source, description }) => ({ name, source, description })),
+            errors,
+          });
+        }
+        const { name, vars } = args;
+        if (typeof name !== "string" || !name) throw new Error("A prompt name is required.");
+        switch (action) {
+          case "get":
+            return agentToolSuccess(await service.get(name));
+          case "upsert":
+            return agentToolSuccess(await service.upsert(parseSavedPromptSaveRequest(args)));
+          case "preview": {
+            if (vars !== undefined && !isPromptValues(vars)) throw new Error("Expected scalar values in vars.");
+            return agentToolSuccess(await service.preview(name, { vars }));
+          }
+          case "delete":
+            return agentToolSuccess(await service.delete(name));
+        }
+      } catch (error) {
+        return agentToolFailure({ code: "invalid_arguments", message: error instanceof Error ? error.message : String(error) });
+      }
+    },
+  }));
+}

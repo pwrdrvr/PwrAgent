@@ -1,4 +1,5 @@
 import { getOwnerHostServices } from "../owner-host";
+import { ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
@@ -1125,6 +1126,37 @@ describe("isAcpSessionMissingForProjectError", () => {
 });
 
 describe("AcpBackendAdapter", () => {
+  it.skipIf(process.platform === "win32")("starts the configured OpenCode Token Miser bridge through the default ACP transport", async () => {
+    const childProcess = ChildProcess.prototype as unknown as { spawn(options: unknown): unknown };
+    using spawn = vi.spyOn(childProcess, "spawn").mockImplementation(() => {
+      throw new Error("fixture stops before launching the CLI");
+    });
+    const ensureBridgeStarted = vi.fn(async () => {});
+    const adapter = createTestAcpBackendAdapter({
+      acpSessionStore: { getSession: () => undefined, listSessions: () => [], upsertSession: vi.fn() },
+      captureStores: [],
+      emit: async () => {},
+      handleServerRequest: async () => ({}),
+      resolveBaseEnv: () => ({}),
+      opencodeTokenMiserHook: { bridgeDescriptorPath: "/fixture/token-miser-bridge.json", ensureBridgeStarted },
+    });
+    vi.spyOn(adapter, "resolveInstalledAgent").mockResolvedValue({
+      ...buildInstalledAgent(),
+      backendId: "acp:opencode",
+      registryId: "opencode",
+      launchDescriptor: {
+        backendId: "acp:opencode", registryId: "opencode", distributionKind: "local", command: "fixture", args: ["acp"], env: {},
+      },
+    });
+    try {
+      await expect(adapter.getClient("acp:opencode")).rejects.toThrow("fixture stops before launching the CLI");
+      expect(ensureBridgeStarted).toHaveBeenCalledOnce();
+      expect(spawn).toHaveBeenCalledOnce();
+    } finally {
+      await adapter.close();
+    }
+  });
+
   it.each([
     ["93.7.1-rc.2+fixture", "93.7.1-rc.2+fixture"],
     ["", "0.0.0"],

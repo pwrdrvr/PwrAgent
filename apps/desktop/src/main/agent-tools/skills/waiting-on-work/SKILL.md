@@ -25,8 +25,7 @@ Monitor. A request to watch or wait for CI uses the applicable CI workflow.
 
 ## This thread's PR
 
-Check status once and follow the returned `prAutomation.guidance`. Attach the PR
-with `attach_thread_pull_request` if branch discovery missed it. Use a watch for
+Check status once and follow the returned `prAutomation.guidance`. If a primary-repo PR is not attached yet (for example, when working on multiple PRs in one turn), pass its `url` or `number` directly to `watch_thread_pull_request` — PwrAgent verifies it on the forge, attaches it automatically, and reports what it attached (use `detach_thread_pull_request` + `watch_thread_pull_request` `action: "cancel"` if it picked the wrong PR). You can also attach explicitly with `attach_thread_pull_request`. Use a watch for
 CI success or failure, and include `merged` and `closed` in `notifyOn` when this
 thread must clean up resources after the PR lands. Read the watch result: an
 already terminal PR returns its outcome without creating a wait.

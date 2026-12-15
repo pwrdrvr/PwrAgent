@@ -1,3 +1,4 @@
+import type { ScriptHandler } from "../agent-tools/pwragent-script-agent-tools";
 import { PendingServerRequests } from "./pending-server-requests";
 import { unwrapAutomaticTokenMiserCommand } from "@pwragent/shared/command-action-labels";
 import { ArchiveDisplayDemand } from "./archive-display-demand";
@@ -656,6 +657,10 @@ import {
 } from "../agent-tools/pwragent-thread-todo-agent-tools";
 import type { TerminalOutputToolHandler } from "../agent-tools/pwragent-terminal-output-tools";
 import type { PwrAgentOpenAIDecisionsHandler } from "../agent-tools/pwragent-openai-decisions-agent-tools";
+import type { PromptTemplateOwner } from "../agent-tools/pwragent-prompt-template-agent-tools";
+import { PromptTemplateService } from "../saved-prompts/prompt-template-service";
+import { createFactoryDeliveryLoopStorage } from "../storage/factory-admission-storage";
+import { threadPromptContext, threadPromptIssue } from "../saved-prompts/prompt-context-tokens";
 import type { PwrAgentFactoryHandler } from "../agent-tools/pwragent-factory-agent-tools";
 import { ThreadTodoError } from "../thread-todos/thread-todo-service";
 import type { DynamicToolPermissionCheck, DynamicToolPermissionResult, MessagingAgentToolService } from "../messaging/messaging-agent-tool-service";
@@ -1646,6 +1651,7 @@ export class DesktopBackendRegistry {
   private starMapHandler?: PwrAgentStarMapHandler;
   private threadTodoHandler?: PwrAgentThreadTodoHandler;
   private terminalOutputHandler?: TerminalOutputToolHandler;
+  scriptHandler?: ScriptHandler;
   private openAIDecisionsHandler?: PwrAgentOpenAIDecisionsHandler;
   private factoryHandler?: PwrAgentFactoryHandler;
   private researchHandler?: ResearchAgentHandler;
@@ -2141,6 +2147,32 @@ export class DesktopBackendRegistry {
   }
 
   private readonly agentMemory = new AgentMemoryStore(undefined, () => this.assertThreadOwnership());
+
+  private readonly promptTemplateOwner: PromptTemplateOwner = async ({ backend, threadId, turnId }, preview) => {
+    const ref = { backend, threadId };
+    const overlay = await this.overlayStore.getThreadOverlayState(ref);
+    const thread = this.getCachedNavigationThread(ref) ?? await this.resolveThread(ref);
+    const prs = preview ? overlay?.prs ?? [] : [];
+    const canonicalize = this.forgeToolBridge.pullRequestCanonicalizer;
+    const attached = canonicalize && prs.length ? await canonicalize(prs) : prs;
+    const directory = thread?.linkedDirectories[0];
+    const cwd = directory?.worktreePath ?? directory?.path;
+    const live = preview && cwd
+      ? await this.gitWorkingStateService.readWorkingState(cwd, {
+          openPrBaseHints: openPrBaseHints(attached),
+        }).catch(() => undefined)
+      : undefined;
+    const context = threadPromptContext(threadId, thread && live ? { ...thread, gitWorkingState: live } : thread, overlay, attached[0]);
+    const project = thread?.projectKey ?? directory?.path;
+    if (preview && thread && project) {
+      const key = project.startsWith("directory:") ? project : "directory:" + project;
+      context.issue = threadPromptIssue(thread, createFactoryDeliveryLoopStorage().listIssues(key));
+    }
+    return {
+      mode: await this.resolveAgentCallerExecutionMode({ ...ref, turnId, overlay }),
+      service: new PromptTemplateService(resolvePwragentRoot(), context),
+    };
+  };
 
   private readonly threadInspectionHandler: PwrAgentThreadInspectionHandler = async (request) => {
     if (request.operation !== "agent_memory") {
@@ -2894,6 +2926,7 @@ export class DesktopBackendRegistry {
       threadHasBlockingWorkspaceMove: (...args: Parameters<ThreadWorkspaceService["threadHasBlockingWorkspaceMove"]>) => this.threadWorkspaceService.threadHasBlockingWorkspaceMove(...args),
       threadCheckoutReserved: (...args: Parameters<ThreadWorkspaceService["threadCheckoutReserved"]>) => this.threadWorkspaceService.threadCheckoutReserved(...args),
       get threadInfoStore() { return current().threadInfoStore; },
+      get promptTemplateOwner() { return current().promptTemplateOwner; },
       get threadInspectionHandler() { return current().threadInspectionHandler; },
       get threadLifecycleLocks() { return current().threadLifecycleLocks; },
       get threadListCacheOwnerId() { return current().threadListCacheOwnerId; },
@@ -2904,6 +2937,7 @@ export class DesktopBackendRegistry {
       get threadTodoHandler() { return current().threadTodoHandler; },
       get fileOutlineTool() { return current().fileOutlineTool; },
       get terminalOutputHandler() { return current().terminalOutputHandler; },
+      get scriptHandler() { return current().scriptHandler; },
       get openAIDecisionsHandler() { return current().openAIDecisionsHandler; },
       get factoryHandler() { return current().factoryHandler; },
       get checkoutHandler() { return current().checkoutHandler; },
@@ -3560,6 +3594,24 @@ export class DesktopBackendRegistry {
         },
       },
     } : handler ?? undefined;
+  }
+
+  async generateScriptAcpAnswer(params: Omit<Parameters<typeof generateAcpStructuredObject>[0], "run" | "cwd">) {
+    return generateAcpStructuredObject({
+      ...params,
+      cwd: await this.resolveAcpHelperWorkspace(),
+      run: (prompt) => this.acpBackend.runEphemeralPrompt(params.backend, prompt),
+    });
+  }
+
+  async callScriptTool(
+    context: { backend: AppServerBackendKind; threadId: string; turnId: string },
+    name: string,
+    args: Record<string, unknown>,
+    signal: AbortSignal,
+  ): Promise<unknown> {
+    if (!this.agentToolMcpServer?.callFromScript) throw new Error("Script tools unavailable");
+    return this.agentToolMcpServer.callFromScript(context, name, args, signal);
   }
 
   // Installed by the owner once the profile state database is open.
@@ -5898,15 +5950,18 @@ export class DesktopBackendRegistry {
     const defaults = this.resolveProviderModelDefaultsFn();
     const showBackendDefaults = backend !== "codex" || this.codexOpenAiProviderEnabled;
     const captureEnabled = process.platform !== "win32"
-      && ["codex", "claude", "acp:antigravity"].includes(backend)
+      && ["codex", "claude", "acp:antigravity", "acp:opencode"].includes(backend)
       && this.resolveTokenMiserBoundedCommands();
     const legacyAutomaticEnabled = process.platform !== "win32"
-      && (backend === "claude" || backend === "acp:antigravity")
+      && (backend === "claude" || backend === "acp:antigravity" || backend === "acp:opencode")
       && this.resolveTokenMiserEnabledFn();
     return {
       modelDefaults: showBackendDefaults ? defaults[backend] : undefined,
       modelProviderDefaults: Object.fromEntries(Object.entries(defaults)
-        .filter(([key]) => (showBackendDefaults && key === backend) || (backend === "codex" && key.startsWith("codex-provider:")))),
+        .filter(([key]) =>
+          (showBackendDefaults && key === backend)
+          || (backend === "codex" && key.startsWith("codex-provider:"))
+          || (backend === "acp:opencode" && key.startsWith("opencode-provider:")))),
       ...(backend === "codex" || captureEnabled || legacyAutomaticEnabled ? {
         tokenMiser: {
           enabled: captureEnabled || this.resolveTokenMiserEnabledFn(),
@@ -7966,7 +8021,7 @@ export class DesktopBackendRegistry {
       backend,
       threadId: request.threadId,
     });
-    const tokenMiserState = backend === "acp:antigravity"
+    const tokenMiserState = backend === "acp:antigravity" || backend === "acp:opencode"
       ? await this.readAutomaticTokenMiserState(backend, request.threadId)
       : { tokenMiserEnabled: false };
     const source = { backend, threadId: request.threadId };
@@ -9910,7 +9965,7 @@ export class DesktopBackendRegistry {
   /** Cards whose stored row live state replaces: unpersisted gates and held sub-agent usage. */
   private liveSubAgentMonitorIds(backend: AppServerBackendKind, threadId: string): string[] {
     const liveTaskMonitorIds = this.subAgentMonitorService.liveTaskMonitorUsageIds?.(backend, threadId) ?? [];
-    if (backend !== "codex" && backend !== "claude" && backend !== "acp:antigravity") {
+    if (backend !== "codex" && backend !== "claude" && backend !== "acp:antigravity" && backend !== "acp:opencode") {
       return liveTaskMonitorIds;
     }
     const liveTokenMiserIds = this.threadUsageLedger.listLiveTokenMiserSubAgents(threadId, backend)
@@ -11604,6 +11659,7 @@ export class DesktopBackendRegistry {
       appManagementHandler: this.appManagementHandler,
       currentTurnInputSource: this.currentTurnInputSource,
       automationInspectionHandler: this.automationInspectionHandler,
+      scriptHandler: this.scriptHandler,
       federationHandler: this.federationHandler,
       mcpGatewayTools: this.mcpGatewayTools,
       mcpConnectionHandler: async (request) =>
@@ -11612,6 +11668,7 @@ export class DesktopBackendRegistry {
       messagingWorkingUpdatesHandler: this.messagingWorkingUpdatesHandler,
       taskMonitorHandler: async (request) =>
         await this.handleAgentTaskMonitorRequest(request),
+      promptTemplateOwner: this.promptTemplateOwner,
       threadInspectionHandler: this.threadInspectionHandler,
       forgeReadHandler: this.forgeToolBridge.gatedForgeReadHandler,
       forgePrToolHandler: this.forgeToolBridge.gatedForgePrToolHandler,
@@ -17884,7 +17941,7 @@ export class DesktopBackendRegistry {
             backend: acpBackend,
             content: promptPayload.promptContent,
             interjectionId: params.requestId,
-            ...(acpBackend === "acp:grok" || acpBackend === "acp:antigravity"
+            ...(acpBackend === "acp:grok" || acpBackend === "acp:antigravity" || acpBackend === "acp:opencode"
               ? { expectedTurnId: params.expectedTurnId }
               : {}),
             ...(rejectIfCompacting ? { rejectIfCompacting: true } : {}),
@@ -19550,6 +19607,10 @@ export class DesktopBackendRegistry {
     return this.threadMcpConnections.readThreadMcpConnections(request);
   }
 
+  scriptMcpServers(request: ReadThreadMcpConnectionsRequest) {
+    return this.threadMcpConnections.scriptMcpServers(request);
+  }
+
   describeThreadMcpConnections(
     request: DescribeThreadMcpConnectionsRequest,
   ): Promise<DescribeThreadMcpConnectionsResponse> {
@@ -21120,6 +21181,7 @@ export class DesktopBackendRegistry {
    */
   async generateStructuredObject(params: {
     helper: HelperModelId;
+    signal?: AbortSignal;
     model?: string;
     reasoningEffort?: string;
     system: string;
@@ -21148,6 +21210,7 @@ export class DesktopBackendRegistry {
     ) {
       return await this.codexClient.generateStructuredObject({
         helper: params.helper,
+        signal: params.signal,
         system: params.system,
         model: params.model,
         reasoningEffort: params.reasoningEffort,
@@ -21564,6 +21627,7 @@ export class DesktopBackendRegistry {
         appManagementAllowed: caller ? await this.canManagePwrAgent(caller, true) : false,
         appManagementHandler: this.appManagementHandler,
         automationInspectionHandler: this.automationInspectionHandler,
+        scriptHandler: this.scriptHandler,
         federationHandler: this.federationHandler,
         mcpGatewayTools: this.mcpGatewayTools,
         mcpConnectionHandler: async (request) =>
@@ -21572,6 +21636,7 @@ export class DesktopBackendRegistry {
         messagingWorkingUpdatesHandler: this.messagingWorkingUpdatesHandler,
         taskMonitorHandler: async (request) =>
           await this.handleAgentTaskMonitorRequest(request),
+        promptTemplateOwner: this.promptTemplateOwner,
         threadInspectionHandler: this.threadInspectionHandler,
         forgeReadHandler: this.forgeToolBridge.gatedForgeReadHandler,
         forgePrToolHandler: this.forgeToolBridge.gatedForgePrToolHandler,
@@ -22573,7 +22638,7 @@ export class DesktopBackendRegistry {
               : {}),
           }, codexStatusSequence, codexStartDelivery);
           if (
-            (backend === "codex" || backend === "claude" || backend === "acp:antigravity")
+            (backend === "codex" || backend === "claude" || backend === "acp:antigravity" || backend === "acp:opencode")
             && (
               notification.method === "turn/completed"
               || notification.method === "turn/failed"
@@ -25733,6 +25798,7 @@ export class DesktopBackendRegistry {
         appManagementHandler: this.appManagementHandler,
         currentTurnInputSource: this.currentTurnInputSource,
         automationInspectionHandler: this.automationInspectionHandler,
+        scriptHandler: this.scriptHandler,
         federationHandler: this.federationHandler,
         mcpGatewayTools: this.mcpGatewayTools,
         mcpConnectionHandler: async (connectionRequest) =>
@@ -25741,6 +25807,7 @@ export class DesktopBackendRegistry {
         messagingWorkingUpdatesHandler: this.messagingWorkingUpdatesHandler,
         taskMonitorHandler: async (monitorRequest) =>
           await this.handleAgentTaskMonitorRequest(monitorRequest),
+        promptTemplateOwner: this.promptTemplateOwner,
         threadInspectionHandler: this.threadInspectionHandler,
         forgeReadHandler: this.forgeToolBridge.gatedForgeReadHandler,
         forgePrToolHandler: this.forgeToolBridge.gatedForgePrToolHandler,
@@ -26128,7 +26195,7 @@ export class DesktopBackendRegistry {
         && this.resolveTokenMiserBoundedCommands()
         && (threadOverride ?? this.resolveTokenMiserDefaultEnabledFn());
     }
-    if (backend === "claude" || backend === "acp:antigravity") {
+    if (backend === "claude" || backend === "acp:antigravity" || backend === "acp:opencode") {
       return process.platform !== "win32"
         && (this.resolveTokenMiserBoundedCommands() || this.resolveTokenMiserEnabledFn())
         && (threadOverride ?? this.resolveTokenMiserDefaultEnabledFn());
@@ -26145,7 +26212,10 @@ export class DesktopBackendRegistry {
     );
   }
 
-  private async readAutomaticTokenMiserState(backend: "claude" | "acp:antigravity", threadId: string) {
+  private async readAutomaticTokenMiserState(
+    backend: "claude" | "acp:antigravity" | "acp:opencode",
+    threadId: string,
+  ) {
     const override = await this.resolveTokenMiserThreadOverride(backend, threadId);
     return {
       tokenMiserEnabled: this.resolveAutomaticTokenMiserEnabled(backend, override),
@@ -28686,7 +28756,7 @@ export class DesktopBackendRegistry {
     }
     let pendingCommandConfirmation: Promise<void> | undefined;
     if (!event.federationTarget
-      && (event.backend === "acp:antigravity" || event.backend === "codex")
+      && (event.backend === "acp:antigravity" || event.backend === "acp:opencode" || event.backend === "codex")
       && notification.method === "item/completed"
       && this.automaticCommandTokenMiser) {
       const item = readRecord(notification.params.item);
@@ -28702,7 +28772,7 @@ export class DesktopBackendRegistry {
           toolUseId: item.id,
           output: readOptionalString(item.aggregatedOutput) ?? readOptionalString(readRecord(item.data)?.output),
           rejected: item.status === "declined" || item.status === "cancelled",
-          deferIfOutputMissing: automaticBackend === "codex",
+          deferIfOutputMissing: automaticBackend === "codex" || automaticBackend === "acp:opencode",
         }).then(() => undefined).catch((error) => {
           backendRegistryLog.warn("Could not confirm automatic Token Miser command", {
             backend: automaticBackend,
@@ -28728,7 +28798,7 @@ export class DesktopBackendRegistry {
       || notification.method === "turn/failed" || notification.method === "turn/cancelled";
     const automaticDrainThreadId = !event.federationTarget
       && (
-        (event.backend === "acp:antigravity"
+        ((event.backend === "acp:antigravity" || event.backend === "acp:opencode")
           && (
             notification.method === "thread/contextWindow/updated"
             || notification.method === "turn/started"
@@ -28747,6 +28817,7 @@ export class DesktopBackendRegistry {
     const automaticBackend = event.backend === "codex"
       || event.backend === "claude"
       || event.backend === "acp:antigravity"
+      || event.backend === "acp:opencode"
       ? event.backend
       : undefined;
     let automaticEndTurn: { threadId: string; turnId: string } | undefined;
@@ -28908,7 +28979,7 @@ export class DesktopBackendRegistry {
   ): Promise<void> {
     this.codexRuntimeSupervisor.trackLiveCodexToolItem(event);
     if (
-      (event.backend === "codex" || event.backend === "claude" || event.backend === "acp:antigravity")
+      (event.backend === "codex" || event.backend === "claude" || event.backend === "acp:antigravity" || event.backend === "acp:opencode")
       && event.notification.method === "turn/started"
     ) {
       const notification = event.notification as {

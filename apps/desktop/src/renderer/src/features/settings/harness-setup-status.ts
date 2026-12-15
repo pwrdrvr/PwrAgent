@@ -1,6 +1,7 @@
 import type {
   AcpAgentSettingsEntry,
   BackendSummary,
+  OpenCodeModelProviderCatalogState,
 } from "@pwragent/shared/contracts/backend";
 import {
   isValidatedDiscoveryCandidate,
@@ -8,6 +9,7 @@ import {
   type DesktopSettingsSnapshot,
 } from "@pwragent/shared/contracts/settings";
 import { formatFilesystemPath } from "@pwragent/shared/path-display";
+import { codexModelProviderOffline } from "@pwragent/shared/provider-picker";
 import type { ManagedRuntimeProgress } from "../../../../shared/managed-runtime-progress";
 import { acpRelativeTime, acpSignInGuidance } from "./acp-agent-copy";
 import { describeCommandDiscoveryFailure } from "./command-discovery-failure";
@@ -25,7 +27,7 @@ import type { SettingsChipTone } from "./SettingsLayout";
  * and never starts a probe.
  */
 
-export type HarnessSetupStepId = "enable" | "runtime" | "account" | "ready";
+export type HarnessSetupStepId = "enable" | "runtime" | "account" | "providers" | "ready";
 
 /**
  * - `done`: PwrAgent has a positive report for this step.
@@ -53,7 +55,9 @@ export type HarnessSetupAction =
   | "terminal-sign-in"
   | "tui-sign-in"
   | "check"
-  | "manage-account";
+  | "manage-account"
+  | "add-provider"
+  | "replace-key";
 
 export type HarnessSetupStep = {
   id: HarnessSetupStepId;
@@ -88,11 +92,18 @@ export const HARNESS_SETUP_STEP_TITLES: Record<HarnessSetupStepId, string> = {
   enable: "Turn on",
   runtime: "Runtime",
   account: "Account",
+  providers: "Providers",
   ready: "Ready for new threads",
 };
 
 const WAITING_FOR_RUNTIME: HarnessSetupStep = {
   id: "account",
+  state: "waiting",
+  label: "Waiting for the runtime",
+};
+
+const PROVIDERS_WAITING_FOR_RUNTIME: HarnessSetupStep = {
+  id: "providers",
   state: "waiting",
   label: "Waiting for the runtime",
 };
@@ -327,11 +338,227 @@ function acpOrigin(entry: AcpAgentSettingsEntry): string | undefined {
   return undefined;
 }
 
+const HTTP_ERROR_PATTERN = /^HTTP (\d{3})\b/u;
+
+function endpointHost(baseUrl: string | undefined): string | undefined {
+  if (!baseUrl) return undefined;
+  try {
+    return new URL(baseUrl).hostname || baseUrl;
+  } catch {
+    return baseUrl;
+  }
+}
+
+export function isOpenCodeProviderHttpError(
+  provider: OpenCodeModelProviderCatalogState,
+): boolean {
+  return provider.status === "unavailable"
+    && provider.error !== undefined
+    && HTTP_ERROR_PATTERN.test(provider.error);
+}
+
+export function openCodeProvidersAttentionSummary(
+  providers: readonly OpenCodeModelProviderCatalogState[] | undefined,
+): {
+  failing: OpenCodeModelProviderCatalogState[];
+  keyRejected: boolean;
+  setupChip: string;
+  hubChip: string;
+} | undefined {
+  const failing = (providers ?? []).filter(isOpenCodeProviderHttpError);
+  if (failing.length === 0) return undefined;
+  const first = failing[0]!;
+  const match = HTTP_ERROR_PATTERN.exec(first.error ?? "");
+  const code = match ? Number(match[1]) : undefined;
+  const keyRejected = code === 401 || code === 403;
+  return {
+    failing,
+    keyRejected,
+    setupChip: failing.length === 1 ? "1 provider failing" : `${failing.length} providers failing`,
+    hubChip: failing.length === 1 && keyRejected
+      ? "1 key rejected"
+      : failing.length === 1
+        ? "1 provider failing"
+        : `${failing.length} providers failing`,
+  };
+}
+
+function deriveOpenCodeProvidersStep(
+  providers: readonly OpenCodeModelProviderCatalogState[],
+  runtime: HarnessSetupStep,
+  entry: AcpAgentSettingsEntry,
+  now: number,
+  openCodeModelCount?: number,
+): HarnessSetupStatus {
+  const readyFacts = openCodeModelCount !== undefined && openCodeModelCount > 0
+    ? [
+        providers.length > 0
+          ? `${openCodeModelCount.toLocaleString("en-US")} model${openCodeModelCount === 1 ? "" : "s"} across ${providers.filter((p) => !isOpenCodeProviderHttpError(p)).length} ${providers.filter((p) => !isOpenCodeProviderHttpError(p)).length === 1 ? "entry" : "entries"}`
+          : `${openCodeModelCount.toLocaleString("en-US")} built-in model${openCodeModelCount === 1 ? "" : "s"}`,
+      ]
+    : checkedFact(entry.lastDiscoveredAt, now);
+
+  const readyStep: HarnessSetupStep = {
+    id: "ready",
+    state: "done",
+    label: "In the model picker",
+    ...(readyFacts.length ? { facts: readyFacts } : {}),
+  };
+
+  const attention = openCodeProvidersAttentionSummary(providers);
+  if (attention) {
+    const first = attention.failing[0]!;
+    const match = HTTP_ERROR_PATTERN.exec(first.error ?? "");
+    const statusCode = match?.[1] ?? "401";
+    const host = endpointHost(first.baseUrl);
+    const otherFacts = providers
+      .filter((p) => p !== first)
+      .map((p) => {
+        if (codexModelProviderOffline(p)) return `${p.label} offline`;
+        if (p.status === "ready" || (p.status === "off" && p.listedCount > 0)) return `${p.label} ready`;
+        if (isOpenCodeProviderHttpError(p)) return `${p.label} failing`;
+        return p.label;
+      });
+    const detail = attention.keyRejected
+      ? host && first.apiKeyName
+        ? `${host} answered HTTP ${statusCode} to the “${first.apiKeyName}” key. Its models stay out of the picker until the key works.`
+        : `${first.label} rejected the API key (HTTP ${statusCode}). Its models stay out of the picker until the key works.`
+      : `${first.label}: ${first.error}`;
+    return status(
+      {
+        label: attention.setupChip,
+        tone: "warn",
+        dot: "warn",
+        navChip: attention.hubChip,
+      },
+      [
+        runtime,
+        {
+          id: "providers",
+          state: "attention",
+          label: attention.keyRejected
+            ? `${first.label}: key rejected`
+            : `${first.label}: catalog unavailable`,
+          ...(otherFacts.length ? { facts: otherFacts } : {}),
+          detail,
+          action: attention.keyRejected ? "replace-key" : "check",
+        },
+        readyStep,
+      ],
+    );
+  }
+
+  if (providers.length === 0) {
+    return status(
+      {
+        label: "Built-in models only",
+        tone: "muted",
+        dot: "ok",
+        reviewLabel: "Ready",
+      },
+      [
+        runtime,
+        {
+          id: "providers",
+          state: "next",
+          label: "None yet",
+          detail: "OpenCode’s built-in models work now. To run another model, add an OpenAI-compatible endpoint, or a MathOS or OpenRouter key. Either one shows up here as OC <name>. You don’t need an OpenCode account.",
+          action: "add-provider",
+        },
+        readyStep,
+      ],
+    );
+  }
+
+  const hasUsableProvider = providers.some(
+    (p) => p.status === "ready" || (p.status === "off" && p.listedCount > 0),
+  );
+  const providerFacts = [
+    ...providers.map((p) => (codexModelProviderOffline(p) ? `${p.label} offline` : p.label)),
+    "plus OpenCode’s built-in models",
+  ];
+
+  if (hasUsableProvider) {
+    return status(
+      { label: "Ready", tone: "ok", dot: "ok" },
+      [
+        runtime,
+        {
+          id: "providers",
+          state: "done",
+          label: `${providers.length} from PwrAgent`,
+          facts: providerFacts,
+        },
+        readyStep,
+      ],
+    );
+  }
+
+  if (providers.some((p) => codexModelProviderOffline(p))) {
+    return status(
+      { label: "Built-in models only", tone: "muted", dot: "ok", reviewLabel: "Ready" },
+      [
+        runtime,
+        {
+          id: "providers",
+          state: "done",
+          label: `${providers.length} from PwrAgent`,
+          facts: providerFacts,
+        },
+        readyStep,
+      ],
+    );
+  }
+
+  if (providers.some((p) => p.status === "pending")) {
+    return status(
+      { label: "Built-in models only", tone: "muted", dot: "ok", reviewLabel: "Ready" },
+      [
+        runtime,
+        {
+          id: "providers",
+          state: "unknown",
+          label: "Not checked yet",
+          facts: providers.map((p) => p.label),
+          detail: "Check again to read model lists from your configured providers.",
+          action: "check",
+        },
+        readyStep,
+      ],
+    );
+  }
+
+  return status(
+    { label: "Built-in models only", tone: "muted", dot: "ok", reviewLabel: "Ready" },
+    [
+      runtime,
+      {
+        id: "providers",
+        state: "next",
+        label: "No models listed",
+        facts: providers.map((p) => p.label),
+        detail: "Turn on model discovery or list a model under Model providers below.",
+        action: "add-provider",
+      },
+      readyStep,
+    ],
+  );
+}
+
 export function acpSetupStatus(
   entry: AcpAgentSettingsEntry | undefined,
-  options: { enabled: boolean; now?: number },
+  options: {
+    enabled: boolean;
+    now?: number;
+    registryId?: string;
+    openCodeProviders?: readonly OpenCodeModelProviderCatalogState[];
+    openCodeTokenMiserEnabled?: boolean;
+    openCodeModelCount?: number;
+  },
 ): HarnessSetupStatus {
   const now = options.now ?? Date.now();
+  const isOpenCode = (entry?.registryId ?? options.registryId) === "opencode";
+  const waitingStep = isOpenCode ? PROVIDERS_WAITING_FOR_RUNTIME : WAITING_FOR_RUNTIME;
   if (!options.enabled) {
     return status(
       { label: "Off", tone: "muted", dot: "off", navChip: "off", reviewLabel: "Turned off" },
@@ -344,7 +571,7 @@ export function acpSetupStatus(
           action: "enable",
         },
         { id: "runtime", state: "waiting", label: "After step 1" },
-        { id: "account", state: "waiting", label: "After step 2" },
+        { id: isOpenCode ? "providers" : "account", state: "waiting", label: "After step 2" },
         readyWaiting(3),
       ],
     );
@@ -354,7 +581,7 @@ export function acpSetupStatus(
       { label: "Not checked", tone: "muted", dot: "off" },
       [
         { id: "runtime", state: "unknown", label: "Not checked yet", action: "check" },
-        WAITING_FOR_RUNTIME,
+        waitingStep,
         readyWaiting(2),
       ],
     );
@@ -371,7 +598,7 @@ export function acpSetupStatus(
             detail: "PwrAgent never launches it. Install the current CLI, then check again.",
             action: "install",
           },
-          WAITING_FOR_RUNTIME,
+          waitingStep,
           readyWaiting(2),
         ],
       );
@@ -392,7 +619,7 @@ export function acpSetupStatus(
               : entry.lastDiscoveryError ?? entry.lastError ?? `PwrAgent could not check ${entry.name}.`,
             action: "check",
           },
-          WAITING_FOR_RUNTIME,
+          waitingStep,
           readyWaiting(2),
         ],
       );
@@ -410,7 +637,7 @@ export function acpSetupStatus(
             detail: `This ${entry.name} did not pass PwrAgent's ACP check. Install a supported version, or choose another path.`,
             action: "install",
           },
-          WAITING_FOR_RUNTIME,
+          waitingStep,
           readyWaiting(2),
         ],
       );
@@ -425,20 +652,64 @@ export function acpSetupStatus(
           detail: `PwrAgent checked PATH and the usual install folders. Install ${entry.name}, or point PwrAgent at a copy it missed.`,
           action: "install",
         },
-        WAITING_FOR_RUNTIME,
+        waitingStep,
         readyWaiting(2),
       ],
     );
   }
 
+  const baseRuntimeFacts = entry.activeCommand
+    ? runtimeFacts(entry.version, entry.activeCommand, acpOrigin(entry))
+    : entry.version ? [`v${entry.version}`] : [];
   const runtime: HarnessSetupStep = {
     id: "runtime",
     state: "done",
-    label: "Found",
-    facts: entry.activeCommand
-      ? runtimeFacts(entry.version, entry.activeCommand, acpOrigin(entry))
-      : entry.version ? [`v${entry.version}`] : [],
+    label: isOpenCode && entry.pwrAgentManagedRuntime ? "Installed by PwrAgent" : "Found",
+    facts: isOpenCode && options.openCodeTokenMiserEnabled
+      ? [...baseRuntimeFacts, "Token Miser plugin on"]
+      : baseRuntimeFacts,
   };
+  if (isOpenCode) {
+    if (entry.lastDiscoveryError) {
+      return status(
+        { label: "Check failed", tone: "warn", dot: "warn", navChip: "check failed" },
+        [
+          runtime,
+          { id: "providers", state: "waiting", label: "Not confirmed" },
+          {
+            id: "ready",
+            state: "attention",
+            label: "Check failed",
+            detail: entry.lastDiscoveryError,
+            action: "check",
+          },
+        ],
+      );
+    }
+    if (entry.lastDiscoveredAt === undefined && (options.openCodeProviders?.length ?? 0) === 0) {
+      return status(
+        { label: "Not checked", tone: "muted", dot: "off" },
+        [
+          runtime,
+          {
+            id: "providers",
+            state: "unknown",
+            label: "Not checked yet",
+            detail: "Check OpenCode to confirm it starts and reads its model list.",
+            action: "check",
+          },
+          readyWaiting(2),
+        ],
+      );
+    }
+    return deriveOpenCodeProvidersStep(
+      options.openCodeProviders ?? [],
+      runtime,
+      entry,
+      now,
+      options.openCodeModelCount,
+    );
+  }
   const signIn = acpSignInGuidance(entry);
   if (signIn) {
     return status(

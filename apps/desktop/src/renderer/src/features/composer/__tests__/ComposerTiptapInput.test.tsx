@@ -80,6 +80,8 @@ it.each(["", "**Keep this**"])("appends transcript text to draft %j without inte
 function renderTiptapInput(props?: {
   editorDocument?: JSONContent;
   markdownConversion?: boolean;
+  skills?: { name: string; path: string }[];
+  hiddenSkillNames?: string[];
   value?: string;
 }) {
   const onChange = vi.fn();
@@ -93,6 +95,8 @@ function renderTiptapInput(props?: {
         id="reply"
         label="Reply"
         editorDocument={props?.editorDocument}
+        skills={props?.skills}
+        hiddenSkillNames={props?.hiddenSkillNames}
         markdownConversion={props?.markdownConversion ?? true}
         onChange={(nextValue, nextSkillTokens = []) => {
           onChange(nextValue, nextSkillTokens);
@@ -109,6 +113,84 @@ function renderTiptapInput(props?: {
   const result = render(<Wrapper />);
   return { ...result, onChange };
 }
+
+it("pastes repeated skill labels in one edit, including a final label without trailing space", () => {
+  const skills = [{ name: "test-1", path: "/test-1/SKILL.md" }];
+  const { onChange } = renderTiptapInput({ skills, value: "$test-1 stays plain." });
+  const textbox = screen.getByRole("textbox", { name: "Reply" });
+  const editor = (textbox as HTMLElement & { editor: Editor }).editor;
+  act(() => { editor.commands.setTextSelection(editor.state.doc.content.size - 1); });
+  const steps: number[] = [];
+  editor.on("transaction", ({ appendedTransactions }) => {
+    for (const transaction of appendedTransactions) {
+      if (transaction.docChanged) steps.push(transaction.steps.length);
+    }
+  });
+  const text = " $test-1 $test-1 $test-1";
+  fireEvent.paste(textbox, { clipboardData: {
+    files: [], items: [], types: ["text/plain"],
+    getData: (type: string) => type === "text/plain" ? text : "",
+  } });
+  expect(steps).toEqual([1]);
+  expect(textbox.querySelectorAll("[data-skill-path]")).toHaveLength(3);
+  expect(onChange).toHaveBeenCalledTimes(1);
+  expect(editor.state.selection.from).toBe(editor.state.doc.content.size - 1);
+  act(() => { editor.commands.undo(); });
+  expect(textbox.textContent).toBe("$test-1 stays plain.");
+  expect(textbox.querySelector("[data-skill-path]")).toBeNull();
+});
+
+it("matches whole skill names across formatting boundaries without turning prefixes into chips", () => {
+  renderTiptapInput({ skills: [{ name: "test-1", path: "/test-1/SKILL.md" }] });
+  const textbox = screen.getByRole("textbox", { name: "Reply" });
+  const html = "<p><strong>$test-1</strong>0 <em>x</em>$test-1 <strong>$te</strong>st-1.</p>";
+  fireEvent.paste(textbox, { clipboardData: {
+    files: [], items: [], types: ["text/html", "text/plain"],
+    getData: (type: string) => type === "text/html" ? html : type === "text/plain" ? "$test-10 x$test-1 $test-1." : "",
+  } });
+  expect(textbox.querySelectorAll("[data-skill-path]")).toHaveLength(1);
+  const { doc } = (textbox as HTMLElement & { editor: Editor }).editor.state;
+  expect(doc.textBetween(0, doc.content.size, "\n", "<chip>")).toBe("$test-10 x$test-1 <chip>.");
+  expect(textbox.querySelector("strong")?.textContent).toBe("$test-1");
+});
+
+it("replaces skill names across pasted paragraphs in one step and preserves the intervening content", () => {
+  renderTiptapInput({ skills: [{ name: "check", path: "/check/SKILL.md" }] });
+  const textbox = screen.getByRole("textbox", { name: "Reply" });
+  const editor = (textbox as HTMLElement & { editor: Editor }).editor;
+  let steps = 0;
+  editor.on("transaction", ({ appendedTransactions }) => {
+    for (const transaction of appendedTransactions) steps += transaction.steps.length;
+  });
+  const html = "<p>Try $check</p><blockquote><p><em>then</em> $check</p></blockquote><p>$check.</p>";
+  fireEvent.paste(textbox, { clipboardData: {
+    files: [], items: [], types: ["text/html", "text/plain"],
+    getData: (type: string) => type === "text/html" ? html : type === "text/plain" ? "Try $check\nthen $check\n$check." : "",
+  } });
+  expect(textbox.querySelectorAll("[data-skill-path]")).toHaveLength(3);
+  expect(textbox.querySelector("blockquote em")).toHaveTextContent("then");
+  expect(steps).toBe(1);
+  act(() => { editor.commands.undo(); });
+  expect(textbox.textContent).toBe("");
+});
+
+it("leaves code, hidden, ambiguous and inexact pasted labels literal", () => {
+  const skills = ["check", "ce", "ce:preview", "hidden", "release", "release"].map((name, i) => ({
+    name, path: `/${i}/SKILL.md`,
+  }));
+  renderTiptapInput({ skills, hiddenSkillNames: ["hidden"] });
+  const textbox = screen.getByRole("textbox", { name: "Reply" });
+  const text = "x$check $Check $check-more $unknown $hidden $release $ce:preview, $check.";
+  const html = `<p>${text} <code>$check</code></p><pre><code>$check</code></pre>`;
+  fireEvent.paste(textbox, { clipboardData: {
+    files: [], items: [], types: ["text/html", "text/plain"],
+    getData: (type: string) => type === "text/html" ? html : type === "text/plain" ? text : "",
+  } });
+  expect([...textbox.querySelectorAll("[data-skill-path]")].map((chip) => chip.textContent))
+    .toEqual(["$ce:preview", "$check"]);
+  expect(textbox.querySelector("p code")?.textContent).toBe("$check");
+  expect(textbox.querySelector("pre")?.textContent).toBe("$check");
+});
 
 it.each(["\u00a0", "\u2003", "\v", "\f"])("keeps non-heading whitespace %j literal when loading and pasting Markdown", async (separator) => {
   const markdown = `#${separator}Title`;

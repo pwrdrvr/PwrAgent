@@ -1,0 +1,110 @@
+import { compileScript } from "../scripts/script-worker";
+import { expect, it, vi } from "vitest";
+import { defineScript } from "@pwragent/owner-core/script-registry";
+import type { ScriptCaller } from "@pwragent/owner-core/script-runtime";
+import { runScript } from "../scripts/script-runner";
+import { builtinScripts } from "../scripts/builtin-scripts";
+
+const caller: ScriptCaller = {
+  project: "/repo",
+  tool: vi.fn(async () => ({ observations: [{ pr: { headSha: "abc" } }], todos: [{ createdAt: "2001-01-01", title: "old", id: "one" }] })),
+  decision: vi.fn(async (spec) => spec),
+  prompt: vi.fn(async () => "ok"),
+};
+
+function run(body: string, capabilities = {}, timeoutMs = 3000) {
+  return runScript(defineScript({ slug: "test", capabilities, timeoutMs },
+    "export default async function(ctx) { " + body + " }"), { nested: {} }, caller);
+}
+
+it("keeps ambient APIs absent and freezes guest JSON and the bridge", async () => {
+  expect(await run(`
+    return [typeof process, typeof require, typeof fetch, typeof fs, typeof Buffer,
+      Object.isFrozen(ctx), Object.isFrozen(ctx.input.nested), Object.isFrozen(ctx.tools)];
+  `)).toMatchObject({ status: "succeeded", result: ["undefined", "undefined", "undefined", "undefined", "undefined", true, true, true] });
+});
+
+it.each([
+  'return process.env',
+  'return require("node:fs")',
+  'return ctx.log.constructor("return this")()',
+  'return ctx.input.constructor.constructor("return this")()',
+  'return import("node:fs")',
+  'return ctx.tools.other({})',
+  'return ctx.tools.call("other", {})',
+  'return ctx.decisions.classify({})',
+  'return ctx.kv.get("other")',
+  'return ctx.kv.digest("other")',
+  'return ctx.agent.prompt({prompt:"hello"})',
+  'return "x".repeat(70000)',
+])("rejects %s", async (body) => {
+  expect((await run(body)).status).toBe("failed");
+});
+
+it("terminates a busy continuation and an unresolved promise", async () => {
+  expect((await run("await Promise.resolve(); while (true) {}", {}, 200)).status).toBe("timed_out");
+  expect((await run("await new Promise(() => {})", {}, 200)).status).toBe("timed_out");
+});
+
+it("bounds logs, redacts structured secrets and uses a single bounded helper", async () => {
+  const result = await run(`
+    ctx.warn({ token: "hidden" });
+    ctx.error("Bearer hidden");
+    for (let i = 0; i < 200; i++) ctx.log("x".repeat(200));
+    return { answer: await ctx.agent.prompt({ prompt: "hi" }), password: "hidden" };
+  `, { agentPrompt: true });
+  expect(result).toMatchObject({ status: "succeeded", agentPromptCount: 1, result: { answer: "ok" } });
+  expect(JSON.stringify(result)).not.toContain("hidden");
+  expect(result.logs.length).toBeGreaterThan(1);
+  expect(Buffer.byteLength(result.logs.join(""))).toBeLessThanOrEqual(8192);
+});
+
+it("runs all starters with the real tool response shapes and preserves decision batches", async () => {
+  const [pr, ci, todos] = builtinScripts;
+  expect((await runScript(pr!, {}, caller)).result).toEqual({ prs: [{ headSha: "abc" }] });
+  expect((await runScript(todos!, {}, caller)).result).toEqual({ stale: ["old"] });
+  for (const failures of [["one"], ["one", "two"]]) {
+    if (failures.length > 1) vi.mocked(caller.decision).mockImplementationOnce(async (spec) => ({
+      ...spec, state: "completed", failed: 0, pending: 0, succeeded: failures.length,
+    }));
+    const run = await runScript(ci!, { attemptId: "job", decisionId: "ci", failures }, caller);
+    expect(run.result).toMatchObject({ decisionId: "ci", ...(failures.length === 1 ? { input: "one" } : { inputs: failures }) });
+  }
+});
+
+it("passes multiple classification questions and datasets inline while excluding file options", async () => {
+  const spec = {
+    definition: { provider: "local_clef", questions: ["ready?", "urgent?"] },
+    inputs: [{ run: "one" }, { run: "two" }],
+  };
+  const result = await run(`return ctx.decisions.classify(${JSON.stringify({ ...spec, outputFile: "unused", background: true })})`,
+    { decisions: true });
+  expect(result).toMatchObject({ status: "succeeded", result: spec, decisionCallCount: 1 });
+  expect(result.result).toEqual(spec);
+});
+
+it("aborts a pending host operation at the worker deadline", async () => {
+  const script = defineScript({ slug: "hang", timeoutMs: 500, capabilities: { tools: ["wait"] } },
+    'export default async function(ctx) { await ctx.tools.wait({}); }');
+  const aborted = vi.fn();
+  const record = await runScript(script, {}, {
+    ...caller,
+    tool: async (_name, _args, signal) => new Promise((resolve) => {
+      signal.addEventListener("abort", () => { aborted(); resolve(null); });
+    }),
+  });
+  expect(record.status).toBe("timed_out");
+  expect(aborted).toHaveBeenCalledOnce();
+});
+
+it.each(["stopped", "cancelled", "completed"])("rejects incomplete %s batches before advancing the cursor", async (state) => {
+  const result = await runScript(builtinScripts[1]!, { decisionId: "ci", attemptId: "job", failures: ["one", "two"] }, {
+    ...caller, decision: async () => ({ state, failed: 1, pending: 0, succeeded: 1 }),
+  });
+  expect(result.status).toBe("failed");
+});
+
+it("rejects schemas incompatible with the JSON object context", async () => {
+  const script = defineScript({ slug: "bad", inputSchema: { type: "string" } }, "export default function() {}");
+  expect(() => compileScript(script)).toThrow(/object/);
+});

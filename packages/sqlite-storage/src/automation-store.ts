@@ -1,3 +1,4 @@
+import { automationScriptBinding } from "@pwragent/shared/contracts/automations";
 import { randomUUID } from "node:crypto";
 import type {
   AppServerBackendKind,
@@ -5,6 +6,7 @@ import type {
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
   AutomationBacklogPolicy,
+  AutomationScriptBinding,
   AutomationExecutionProfile,
   AutomationPriorRunLookback,
   AutomationRunUsage,
@@ -148,7 +150,12 @@ type AutomationRunArtifactRow = {
   payload: string;
 };
 
-type AutomationPayload = {
+type AutomationRouting = {
+  triggers: AutomationTriggerDefinition[];
+  outputActions: AutomationOutputActionDefinition[];
+};
+
+type AutomationPayload = AutomationScriptBinding & {
   taskPrompt: string;
   gate?: AutomationGateConfig;
   triggers?: AutomationTriggerDefinition[];
@@ -157,10 +164,8 @@ type AutomationPayload = {
   executionProfile?: AutomationExecutionProfile;
   priorRunLookback?: AutomationPriorRunLookback;
   outputActions?: AutomationOutputActionDefinition[];
-  connectionRouting?: {
-    triggers: AutomationTriggerDefinition[];
-    outputActions: AutomationOutputActionDefinition[];
-  };
+  connectionRouting?: AutomationRouting;
+  scriptRouting?: AutomationRouting;
   inboundCoalesceWindowMs?: number;
   maxRunsPerHour?: number | null;
   // Additive: a build that predates these ignores them on read, so it runs the
@@ -251,6 +256,7 @@ export class AutomationStore implements AutomationStorage {
       backend: input.backend,
       threadId: input.threadId,
       name: input.name,
+      ...automationScriptBinding(input),
       taskPrompt: input.taskPrompt,
       gate: input.gate,
       status: input.status ?? "enabled",
@@ -296,6 +302,7 @@ export class AutomationStore implements AutomationStorage {
       backend: input.backend ?? current.backend,
       threadId: input.threadId ?? current.threadId,
       name: input.name ?? current.name,
+      ...automationScriptBinding(input, current),
       taskPrompt: input.taskPrompt ?? current.taskPrompt,
       gate: input.gate === null ? undefined : input.gate ?? current.gate,
       status: input.status ?? current.status,
@@ -803,6 +810,7 @@ export class AutomationStore implements AutomationStorage {
   }
 
   markRunTerminal(params: {
+    usage?: AutomationRunUsage;
     runId: string;
     status: Extract<AutomationRunStatus, "completed" | "failed" | "cancelled" | "skipped">;
     completedAt?: number;
@@ -819,6 +827,7 @@ export class AutomationStore implements AutomationStorage {
     const completedAt = params.completedAt ?? params.now ?? Date.now();
     const run = this.updateRun(params.runId, {
       status: params.status,
+      usage: params.usage,
       completedAt,
       errorMessage: params.errorMessage,
       skipReason: params.skipReason,
@@ -1258,6 +1267,7 @@ export class AutomationStore implements AutomationStorage {
     runId: string,
     input: {
       status: AutomationRunStatus;
+      usage?: AutomationRunUsage;
       queuedAt?: number;
       startedAt?: number;
       completedAt?: number;
@@ -1285,6 +1295,7 @@ export class AutomationStore implements AutomationStorage {
       const nextRun: StoredAutomationRun = {
         ...current,
         status: acceptsLifecycle ? input.status : current.status,
+        usage: acceptsLifecycle ? input.usage ?? current.usage : current.usage,
         queuedAt: current.queuedAt ?? (acceptsLifecycle ? input.queuedAt : undefined),
         startedAt: current.startedAt ?? (acceptsLifecycle ? input.startedAt : undefined),
         completedAt: current.completedAt ?? (acceptsLifecycle ? input.completedAt : undefined),
@@ -1344,18 +1355,22 @@ export class AutomationStore implements AutomationStorage {
       trigger.kind === "inbound_message" && trigger.conversation.connectionId !== undefined)
       || record.outputActions.some((action) =>
         action.kind === "messaging_target" && action.target.connectionId !== undefined);
+    const script = record.executionMode === "script";
+    const routing = { triggers: record.triggers, outputActions: record.outputActions };
     const payload: AutomationPayload = {
+      ...automationScriptBinding(record),
       taskPrompt: record.taskPrompt,
       gate: record.gate,
-      // Pre-connection readers skip definitions with an explicit empty trigger
-      // list and no schedule. Their tools cannot enumerate or run these routes.
-      triggers: connectionScoped ? [] : record.triggers,
-      schedule: connectionScoped ? undefined : record.schedule,
+      // Older owners (including connection-aware ones) must see no runnable
+      // route. Otherwise they would submit a script as a provider turn.
+      triggers: script || connectionScoped ? [] : record.triggers,
+      schedule: script || connectionScoped ? undefined : record.schedule,
       scheduleSummary: record.scheduleSummary,
       executionProfile: record.executionProfile,
       priorRunLookback: record.priorRunLookback,
-      ...(connectionScoped
-        ? { connectionRouting: { triggers: record.triggers, outputActions: record.outputActions } }
+      ...(script
+        ? { scriptRouting: routing }
+        : connectionScoped ? { connectionRouting: routing }
         : { outputActions: record.outputActions }),
       inboundCoalesceWindowMs: record.inboundCoalesceWindowMs,
       maxRunsPerHour: record.maxRunsPerHour,
@@ -1597,9 +1612,12 @@ export class AutomationStore implements AutomationStorage {
       this.noteAutomationLoadIssue(row, "The automation's stored data is corrupt.");
       return undefined;
     }
+    const routing = payload.executionMode === "script"
+      ? payload.scriptRouting ?? payload.connectionRouting
+      : payload.connectionRouting;
     const triggers = normalizeAutomationTriggers({
       schedule: payload.schedule,
-      triggers: payload.connectionRouting?.triggers ?? payload.triggers,
+      triggers: routing?.triggers ?? payload.triggers,
     }, this.options.warn);
     if (Array.isArray(payload.triggers) && triggers.length === 0) {
       this.noteAutomationLoadIssue(
@@ -1624,6 +1642,7 @@ export class AutomationStore implements AutomationStorage {
       backend: row.backend,
       threadId: row.thread_id,
       name: row.name,
+      ...automationScriptBinding(payload),
       taskPrompt: payload.taskPrompt,
       gate: payload.gate,
       status: row.status,
@@ -1637,7 +1656,7 @@ export class AutomationStore implements AutomationStorage {
           : formatAutomationTriggerSummary(triggers)),
       backlogPolicy: row.backlog_policy,
       executionProfile: payload.executionProfile,
-      outputActions: normalizeAutomationOutputActions(payload.connectionRouting?.outputActions ?? payload.outputActions),
+      outputActions: normalizeAutomationOutputActions(routing?.outputActions ?? payload.outputActions),
       maxRunsPerHour: resolveAutomationRunsPerHour(payload.maxRunsPerHour),
       runTimeoutMs: resolveAutomationRunTimeoutMs(payload.runTimeoutMs),
       dailyRunLimit: resolveAutomationDailyRunLimit(payload.dailyRunLimit),

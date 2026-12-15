@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.6.23 - 2026-12-14
+
+- Prompts and Automations - Create reusable prompt templates with typed inputs, and run versioned scripts directly from automations.
+- Agents - Use OpenCode as an ACP provider. Set routing rules for the model, reasoning effort, and named vault key a turn uses. Antigravity restores its guidance and file outline support after reconnecting.
+- Transcripts - Reopen threads at the bottom with hover read-ahead, and keep your place while replies stream or events arrive for other threads. Thread search improves ranking and result ordering across peers, and pasting into the composer restores the original skill chips.
+- Git and Factory - Automatically attach the primary PR when starting a watch, detect the PR head after a branch rename, and open Factory tracker items directly from their identifiers.
+- Federation - Improve navigation through Dual gateways, keep connected peers visible, and clean up stale profiles and connection state.
+- Providers and Settings - Custom Codex providers default to portable tool discovery. Remove the retired Sandboxer integration and keep long brand text from scrolling the Settings navigation.
+
 ## v1.6.22 - 2026-12-14
 
 - Outposts - Diagnose model proxy setup from Settings with targeted fixes for version, provider, and token problems. Update compatible remote Outposts from the same screen.

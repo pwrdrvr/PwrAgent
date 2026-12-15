@@ -1819,8 +1819,31 @@ describe("DesktopBackendRegistry", () => {
     } } as AppServerPendingRequestNotification);
     expect(result).toMatchObject({ success: true, contentItems: [{ type: "inputText", text: "git diff exited 0" }] });
     expect(mark).not.toHaveBeenCalled();
-    for (const backend of ["codex", "claude", "acp:antigravity"] as const) {
+    for (const backend of ["codex", "claude", "acp:antigravity", "acp:opencode"] as const) {
       expect(registry.readBackendComposerSettings(backend).tokenMiser?.enabled).toBe(true);
+    }
+  });
+
+  it("exposes opencode-provider defaults and tokenMiser summary in readBackendComposerSettings for acp:opencode", () => {
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }),
+      overlayStore: createOverlayStoreMock(),
+      resolveTokenMiserEnabled: () => true,
+      resolveTokenMiserBoundedCommands: () => false,
+      resolveProviderModelDefaults: () => ({
+        "acp:opencode": { model: "opencode/big-pickle", reasoningEffortsByModel: {} },
+        "opencode-provider:refuseless": { model: "refuseless/deepseek-v4.1-flash-fast", reasoningEffortsByModel: {} },
+        "codex-provider:mathos": { model: "@mathos/mathos-1", reasoningEffortsByModel: {} },
+      }),
+    });
+    onTestFinished(() => registry.close());
+    const summary = registry.readBackendComposerSettings("acp:opencode");
+    expect(summary.modelProviderDefaults).toEqual({
+      "acp:opencode": { model: "opencode/big-pickle", reasoningEffortsByModel: {} },
+      "opencode-provider:refuseless": { model: "refuseless/deepseek-v4.1-flash-fast", reasoningEffortsByModel: {} },
+    });
+    if (process.platform !== "win32") {
+      expect(summary.tokenMiser?.enabled).toBe(true);
     }
   });
 

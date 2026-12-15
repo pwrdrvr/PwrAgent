@@ -3,6 +3,7 @@ import {
   BONSAI_2_27B_MODEL_ID,
   CODEX_MODEL_PROVIDER_LIMIT,
   RESERVED_CODEX_MODEL_PROVIDER_IDS,
+  evaluateCodexModelProviderTestVerdict,
   isValidCodexModelProviderId,
   parseCodexProviderModelId,
   suggestCodexModelProviderId,
@@ -19,8 +20,16 @@ import {
 import {
   didEndpointOriginChange,
   type ApiKeyProvider,
+  type DesktopApiKeySnapshotEntry,
 } from "@pwragent/shared/api-keys";
-import { type BackendSummary, type CodexModelProviderCatalogState } from "@pwragent/shared/contracts/backend";
+import {
+  type BackendSummary,
+  type CodexModelProviderCatalogState,
+  type OpenCodeModelProviderCatalogState,
+  type OpenCodeSkippedVaultKey,
+} from "@pwragent/shared/contracts/backend";
+import { formatOpenCodeProviderLabel } from "@pwragent/shared/opencode-providers";
+import { codexModelProviderOffline } from "@pwragent/shared/provider-picker";
 import type { DesktopSettingsSnapshot } from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { cleanComposerErrorMessage } from "../composer/composer-error-message";
@@ -63,6 +72,8 @@ type ProviderDraft = {
   rates: Record<string, RateDraft>;
   /** The Codex config provider this draft was prefilled from. */
   imported?: CodexModelProviderImportCandidate;
+  /** The vault key "Make a provider" prefilled this draft from. */
+  fromApiKeyName?: string;
   compatibility?: "bonsai";
   toolDiscovery?: "portable";
   catalogPath?: string;
@@ -88,21 +99,18 @@ type ProviderCatalog = {
   models: CodexProviderCatalogModel[];
 };
 
-/**
- * Settings → Codex → Model providers.
- *
- * Each provider is an OpenAI Responses-compatible endpoint that Codex runs
- * threads on beside its default provider. Its models appear in every model
- * picker as `Provider · model`, and its usage is recorded under the provider,
- * priced with the rates entered here, never as OpenAI usage.
- *
- * The editor is an explicit-save form: Codex reconnects when a provider's
- * endpoint changes, so a half-typed URL must not be written on blur.
- *
- * On open, the section also lists the providers that Codex config files
- * already define. Import prefills the add form; it copies no key.
- */
-export function CodexModelProvidersSettings(props: {
+export type ModelProvidersHarness = "codex" | "opencode";
+
+export type ModelProvidersSettingsProps = {
+  harness?: ModelProvidersHarness;
+  /**
+   * DOM id on the provider list, so Setup's "Add provider" and the Providers
+   * step's Change can `revealSettingsField` it. A `SettingsSection` renders no
+   * id of its own, and its search slug must stay the literal title.
+   */
+  anchorId?: string;
+  /** Incrementing signal from Setup's "Add provider" button to open an empty draft. */
+  openNewDraftSignal?: number;
   desktopApi?: DesktopApi;
   snapshot?: DesktopSettingsSnapshot;
   providers: DesktopCodexModelProvider[];
@@ -116,15 +124,34 @@ export function CodexModelProvidersSettings(props: {
   onRefresh: () => Promise<void>;
   /** Read one saved provider's model list again, then the summaries. */
   onRefreshCatalogs?: (providerId: string) => Promise<void>;
-}) {
+  /** Open Settings → AI Providers → API Keys. */
+  onManageApiKeys?: () => void;
+  /** Open the key rotation dialog for a vault-derived OpenCode entry. */
+  onReplaceVaultKey?: (apiKeyId: string) => void;
+};
+
+/**
+ * Shared Settings → Codex / OpenCode → Model providers section.
+ *
+ * Each provider is an OpenAI-compatible endpoint shared between Codex
+ * (`/responses`) and OpenCode (`/chat/completions`). On OpenCode, standalone
+ * eligible vault keys (MathOS, OpenRouter, custom endpoints) also appear with
+ * provenance and a one-click "Make a provider" promotion flow.
+ */
+export function ModelProvidersSettings(props: ModelProvidersSettingsProps) {
+  const harness: ModelProvidersHarness = props.harness ?? "codex";
+  const isOpenCode = harness === "opencode";
   const [draft, setDraft] = useState<ProviderDraft>();
   const testGeneration = useRef(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const [test, setTest] = useState<ProviderTest>();
+  const [localVerdicts, setLocalVerdicts] = useState<
+    Record<string, { baseUrl: string; support: "both" | "codex-only" | "opencode-only"; note?: string }>
+  >({});
   const [refresh, setRefresh] = useState<{ running: boolean; error?: string }>();
   const [imports, setImports] = useState<CodexModelProviderImportScan>();
-  const scanImports = props.desktopApi?.scanCodexModelProviderImports;
+  const scanImports = isOpenCode ? undefined : props.desktopApi?.scanCodexModelProviderImports;
   useEffect(() => {
     if (!scanImports) return;
     let current = true;
@@ -141,6 +168,28 @@ export function CodexModelProvidersSettings(props: {
       current = false;
     };
   }, [scanImports, props.codexHomesKey]);
+  const lastNewDraftSignal = useRef(props.openNewDraftSignal ?? 0);
+  const listRef = useRef<HTMLDivElement>(null);
+  const revealNewDraft = useRef(false);
+  useEffect(() => {
+    const nextSignal = props.openNewDraftSignal ?? 0;
+    if (nextSignal > lastNewDraftSignal.current) {
+      lastNewDraftSignal.current = nextSignal;
+      revealNewDraft.current = true;
+      setDraft(emptyDraft());
+      setError(undefined);
+      setTest(undefined);
+    }
+  }, [props.openNewDraftSignal]);
+  // Setup's "Add provider" sits above this section: bring the new form into
+  // view once it has rendered, with the Name field focused.
+  useEffect(() => {
+    if (!draft || !revealNewDraft.current) return;
+    revealNewDraft.current = false;
+    const name = listRef.current?.querySelector<HTMLInputElement>("input[aria-label='Provider name']");
+    name?.scrollIntoView({ block: "center", behavior: "smooth" });
+    name?.focus({ preventScroll: true });
+  }, [draft]);
   const editing = draft
     ? props.providers.find((provider) => provider.id === draft.existingId)
     : undefined;
@@ -263,6 +312,20 @@ export function CodexModelProvidersSettings(props: {
       });
       if (generation !== testGeneration.current) return;
       setTest({ running: false, result, baseUrl: testedUrl });
+      const verdict = evaluateCodexModelProviderTestVerdict(result, draft.name.trim() || draft.id.trim());
+      const targetId = draft.existingId ?? draft.id.trim();
+      if (targetId && (verdict.kind === "both" || verdict.kind === "codex-only" || verdict.kind === "opencode-only")) {
+        const support = verdict.kind;
+        const note = support === "opencode-only" && result.responses.error
+          ? `/responses answered ${result.responses.error} at the last test`
+          : support === "codex-only" && result.chatCompletions?.error
+            ? `/chat/completions answered ${result.chatCompletions.error} at the last test`
+            : undefined;
+        setLocalVerdicts((current) => ({
+          ...current,
+          [targetId]: { baseUrl: testedUrl, support, ...(note ? { note } : {}) },
+        }));
+      }
       if ((result.models.ok && result.models.items) || result.discovery || result.portableDiscovery) {
         setDraft((current) => {
           if (!current || current.id !== draft.id || !sameBaseUrl(current.baseUrl, testedUrl)
@@ -312,17 +375,36 @@ export function CodexModelProvidersSettings(props: {
       : undefined,
   );
 
+  const openCodeBackend = props.backends?.find((backend) => backend.kind === "acp:opencode");
+  const openCodeCatalogEntries = openCodeBackend?.openCodeModelProviders ?? [];
+  const vaultOpenCodeEntries = openCodeCatalogEntries.filter((entry) => entry.source === "vault");
+  const skippedOpenCodeKeys: readonly OpenCodeSkippedVaultKey[] = openCodeBackend?.openCodeSkippedKeys ?? [];
+  const apiKeyById = useMemo(
+    () => new Map((props.snapshot?.apiKeys?.keys ?? []).map((record) => [record.id, record])),
+    [props.snapshot?.apiKeys?.keys],
+  );
+  const existingProviderIds = useMemo(
+    () => new Set(props.providers.map((provider) => provider.id)),
+    [props.providers],
+  );
+  const totalSectionCount = isOpenCode
+    ? props.providers.length + vaultOpenCodeEntries.length
+    : props.providers.length;
+
   const disabled = props.saving || busy;
   const atLimit = props.providers.length >= CODEX_MODEL_PROVIDER_LIMIT;
   // An endpoint that is already a provider has nothing left to import.
-  const importable = imports?.candidates.filter((candidate) =>
-    !props.providers.some((provider) => provider.baseUrl === candidate.baseUrl)) ?? [];
-  const skipped = imports?.skipped ?? [];
+  const importable = isOpenCode
+    ? []
+    : imports?.candidates.filter((candidate) =>
+        !props.providers.some((provider) => provider.baseUrl === candidate.baseUrl)) ?? [];
+  const skipped = isOpenCode ? [] : imports?.skipped ?? [];
   // `editing` is the saved provider the draft edits, so it is found only
   // while that provider is still in the list.
   const editingListed = Boolean(editing);
   const editor = draft ? (
     <ProviderEditor
+      harness={harness}
       linked={linked}
       draft={draft}
       editing={editing}
@@ -352,22 +434,47 @@ export function CodexModelProvidersSettings(props: {
 
   return (
     <SettingsSection
-      eyebrow="Codex"
+      eyebrow={isOpenCode ? "OpenCode" : "Codex"}
       title="Model providers"
-      description="OpenAI-compatible endpoints that Codex can run threads on, such as a second API account, a hosted open-weight model, or a local server. A thread keeps the provider it starts on."
-      chip={props.providers.length ? String(props.providers.length) : undefined}
+      description={isOpenCode
+        ? "OpenAI-compatible endpoints OpenCode runs as OC <name> over Chat Completions. Codex shares this list. Change a provider on either screen and both use the change."
+        : "OpenAI-compatible endpoints Codex runs over Responses, such as a second API account, a hosted open-weight model or a local server. OpenCode shares this list. A thread keeps the provider it starts on."}
+      chip={totalSectionCount ? String(totalSectionCount) : undefined}
+      searchKeywords={isOpenCode
+        ? ["opencode", "OC", "chat completions", "model providers", "vault key"]
+        : ["codex", "model providers", "responses", "chat completions"]}
     >
-      <div className="settings-paths" aria-label="Codex model providers" role="group">
-        {props.providers.length === 0 && !draft ? (
-          <p className="settings-empty">No model providers. Codex uses its default provider.</p>
+      <div
+        className="settings-paths"
+        aria-label={isOpenCode ? "OpenCode model providers" : "Codex model providers"}
+        id={props.anchorId}
+        ref={listRef}
+        role="group"
+      >
+        {totalSectionCount === 0 && !draft ? (
+          <p className="settings-empty">
+            {isOpenCode
+              ? "No model providers. OpenCode offers its built-in models."
+              : "No model providers. Codex uses its default provider."}
+          </p>
         ) : null}
         {props.providers.map((provider) => {
+          const catalog = isOpenCode
+            ? openCodeCatalogState(props.backends, provider.id) ?? codexCatalogState(props.backends, provider.id)
+            : codexCatalogState(props.backends, provider.id);
+          const localVerdict = localVerdicts[provider.id];
+          const observedVerdict = localVerdict && sameBaseUrl(localVerdict.baseUrl, provider.baseUrl)
+            ? localVerdict
+            : catalog?.harnessSupport
+              ? { support: catalog.harnessSupport, note: catalog.harnessSupportNote }
+              : undefined;
+          const rowTitle = isOpenCode ? formatOpenCodeProviderLabel(provider.name) : provider.name;
           const row = (
             <SettingsPathRow
-              title={provider.name}
+              title={rowTitle}
               meta={provider.id}
               path={provider.managedByGateway ? "Managed by the Federation gateway" : provider.baseUrl}
-              chips={providerChips(provider, codexCatalogState(props.backends, provider.id))}
+              chips={providerChips(provider, catalog, harness, observedVerdict)}
               selected={false}
               useLabel="Edit"
               disabled={disabled || Boolean(draft)}
@@ -392,6 +499,47 @@ export function CodexModelProvidersSettings(props: {
             </Fragment>
           );
         })}
+        {isOpenCode ? vaultOpenCodeEntries.map((entry) => {
+          const isKeyRejected = entry.status === "unavailable"
+            && entry.error !== undefined
+            && /^HTTP (401|403)\b/u.test(entry.error);
+          const record = entry.apiKeyId ? apiKeyById.get(entry.apiKeyId) : undefined;
+          return (
+            <SettingsPathRow
+              key={`vault:${entry.id}`}
+              title={entry.label}
+              meta={entry.id}
+              path={entry.baseUrl ?? ""}
+              chips={vaultOpenCodeChips(entry)}
+              selected={false}
+              extraAction={
+                isKeyRejected && entry.apiKeyId && props.onReplaceVaultKey ? (
+                  <button
+                    className="button button--secondary"
+                    disabled={disabled || Boolean(draft)}
+                    type="button"
+                    onClick={() => props.onReplaceVaultKey?.(entry.apiKeyId!)}
+                  >
+                    Replace key…
+                  </button>
+                ) : (
+                  <button
+                    className="button button--secondary"
+                    disabled={disabled || Boolean(draft) || atLimit}
+                    type="button"
+                    onClick={() => {
+                      setDraft(draftFromVaultKey(entry, record, existingProviderIds));
+                      setError(undefined);
+                      setTest(undefined);
+                    }}
+                  >
+                    Make a provider
+                  </button>
+                )
+              }
+            />
+          );
+        }) : null}
         {/* A new provider's form, or one whose provider has left the list (a
             removal whose key cleanup failed, or another window's edit): it
             still needs a place, or the open draft disables every Edit and
@@ -400,12 +548,20 @@ export function CodexModelProvidersSettings(props: {
           <div className="codex-provider-card">
             <SettingsPathRow
               title={draft.existingId
-                ? draft.name.trim() || draft.existingId
-                : draft.imported ? `Import ${draft.imported.name}` : "New provider"}
+                ? (isOpenCode ? formatOpenCodeProviderLabel(draft.name.trim() || draft.existingId) : (draft.name.trim() || draft.existingId))
+                : draft.imported
+                  ? `Import ${draft.imported.name}`
+                  : draft.fromApiKeyName ? `New provider from “${draft.fromApiKeyName}”` : "New provider"}
               selected={false}
             />
             {editor}
           </div>
+        ) : null}
+        {!isOpenCode && vaultOpenCodeEntries.length > 0 && !draft ? (
+          <p className="settings-field__help">
+            {vaultOpenCodeEntries.length} API {vaultOpenCodeEntries.length === 1 ? "key runs" : "keys run"} only on OpenCode:{" "}
+            {vaultOpenCodeEntries.map((entry) => entry.label).join(", ")}. Use Make a provider on the OpenCode screen to run one on Codex too.
+          </p>
         ) : null}
         {!draft ? (
           <div className="settings-inline-actions">
@@ -421,9 +577,43 @@ export function CodexModelProvidersSettings(props: {
             >
               Add provider
             </button>
+            {isOpenCode && props.onManageApiKeys ? (
+              <button
+                className="button button--ghost"
+                disabled={disabled}
+                type="button"
+                onClick={props.onManageApiKeys}
+              >
+                Manage API keys
+              </button>
+            ) : null}
           </div>
         ) : null}
       </div>
+      {isOpenCode && !draft && skippedOpenCodeKeys.length > 0 ? (
+        <div
+          aria-label="API keys OpenCode does not use"
+          className="settings-paths codex-provider-imports"
+          role="group"
+        >
+          <p className="codex-provider-imports__title">Keys not used</p>
+          <ul className="codex-provider-imports__skipped">
+            {skippedOpenCodeKeys.map((skip) => (
+              <li key={`${skip.apiKeyName}\n${skip.reason}\n${skip.coveredBy ?? ""}`}>
+                <strong>{skip.apiKeyName}</strong>
+                {" · "}
+                {skip.reason === "covered"
+                  ? `same endpoint as ${skip.coveredBy ?? "another provider"}, whose key comes first`
+                  : skip.reason === "no-base-url"
+                    ? "no base URL. Edit the key and add one."
+                    : skip.reason === "origin-mismatch"
+                      ? "pinned to another endpoint. Add a provider for that endpoint to use it."
+                      : "not an OpenAI-compatible endpoint"}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
       {!draft && (importable.length || skipped.length) ? (
         <div
           aria-label="Providers in Codex config files"
@@ -447,7 +637,7 @@ export function CodexModelProvidersSettings(props: {
                   title={candidate.sources.map((source) => source.configPath).join("\n")}
                   type="button"
                   onClick={() => {
-                    setDraft(draftFromImport(candidate, new Set(props.providers.map((provider) => provider.id))));
+                    setDraft(draftFromImport(candidate, existingProviderIds));
                     setError(undefined);
                     setTest(undefined);
                   }}
@@ -472,8 +662,23 @@ export function CodexModelProvidersSettings(props: {
           ) : null}
         </div>
       ) : null}
+      {!draft ? (
+        <div className="settings-field settings-field--stacked">
+          <div className="settings-field__label">
+            <span className="settings-field__title">Codex or OpenCode?</span>
+            <span className="settings-field__sub">
+              Codex calls <code>{"{base}/responses"}</code>, and you get its tools, skill profiles and Fast mode. OpenCode calls <code>{"{base}/chat/completions"}</code> and keeps <code>reasoning_content</code> across tool calls. That covers most open-weight hosts, OpenRouter, MathOS, LM Studio and Ollama. Test connection checks both and tells you which harness can use the endpoint.
+            </span>
+          </div>
+        </div>
+      ) : null}
     </SettingsSection>
   );
+}
+
+/** Backwards-compatible alias for the Codex harness view of `ModelProvidersSettings`. */
+export function CodexModelProvidersSettings(props: Omit<ModelProvidersSettingsProps, "harness">) {
+  return <ModelProvidersSettings {...props} harness="codex" />;
 }
 
 function inferCodexProviderKeyKind(baseUrl: string): ApiKeyProvider {
@@ -620,6 +825,7 @@ function ProviderOutposts(props: {
 }
 
 function ProviderEditor(props: {
+  harness: ModelProvidersHarness;
   linked?: OutpostModelProxyConfig;
   draft: ProviderDraft;
   editing?: DesktopCodexModelProvider;
@@ -649,7 +855,7 @@ function ProviderEditor(props: {
     : undefined;
   const keyHelp = !props.editing?.hasApiKey && draft.imported?.needsApiKey
     ? `Codex ${draft.imported.apiKeyEnv ? `read it from $${draft.imported.apiKeyEnv}` : "sent a key"}. Keys are not copied from files, so choose or add one here.`
-    : "Codex receives it in its environment; commands a model runs do not.";
+    : "From the vault. Change the base URL and the key is cleared, so it never goes to a new host.";
   const pickerSnapshot = props.snapshot ?? FALLBACK_KEY_SNAPSHOT;
   const legacyCodexIds = pickerSnapshot.apiKeys?.legacySlots.codexModelProviderIds ?? [];
   const legacyConfigured = Boolean(
@@ -677,7 +883,7 @@ function ProviderEditor(props: {
       <SettingsField
         layout="trailing"
         label="Name"
-        sub="Shown in the Provider picker, on thread chips and in model pickers."
+        sub="Shown in the Provider picker, on thread chips and in model pickers. OpenCode adds “OC ”."
         control={
           <input
             aria-label="Provider name"
@@ -717,7 +923,7 @@ function ProviderEditor(props: {
       <SettingsField
         layout="stacked"
         label="Base URL"
-        sub="The endpoint's OpenAI API root. Codex calls {base}/responses; the model list comes from {base}/models."
+        sub="The endpoint’s OpenAI API root. Codex calls {base}/responses, OpenCode calls {base}/chat/completions, and models come from {base}/models."
         control={
           <input
             aria-label="Base URL"
@@ -798,13 +1004,18 @@ function ProviderEditor(props: {
                 </button>
               </div>
             ) : null}
-            {props.test && !props.test.running ? <ProviderTestResult test={props.test} /> : null}
+            {props.test && !props.test.running ? (
+              <ProviderTestResult
+                test={props.test}
+                providerName={draft.name.trim() || draft.id.trim() || undefined}
+              />
+            ) : null}
             {props.canTest ? (
               <p className="settings-field__help">
-                The test reads /models and sends up to {draft.toolDiscovery === "portable" ? "ten" : "four"} short /responses requests, which the provider may bill.
+                The test reads /models and sends up to {draft.toolDiscovery === "portable" ? "six" : "five"} short requests, which the provider may bill.
                 {draft.toolDiscovery === "portable"
                   ? " It also runs a read-only fixture through Codex to check portable discovery and execution."
-                  : " It checks ordinary tools and discovery through a read-only fixture."}
+                  : " It checks /responses and /chat/completions compatibility."}
                 {" "}Save to apply the model metadata.
                 {draft.toolDiscovery !== "portable" ? " A passing check does not validate a full PwrAgent turn." : null}
               </p>
@@ -812,7 +1023,7 @@ function ProviderEditor(props: {
           </>
         }
       />
-      {props.desktopApi?.readFederationHealth && props.snapshot?.federation?.memberRole?.value === "full" ? (
+      {props.harness === "codex" && props.desktopApi?.readFederationHealth && props.snapshot?.federation?.memberRole?.value === "full" ? (
         <ProviderOutposts
           api={props.desktopApi}
           federationMode={props.snapshot?.federation?.mode?.value}
@@ -896,7 +1107,7 @@ function ProviderEditor(props: {
         </div>
       </div>
       <p className="settings-field__help">
-        Codex reconnects when no turn is running. Threads already on this provider keep it.
+        Codex reconnects when no turn is running, and new OpenCode sessions use the change. Threads already on this provider keep it.
       </p>
     </div>
   );
@@ -1158,6 +1369,7 @@ function RateInput(props: {
 
 function ProviderTestResult(props: {
   test: { result?: CodexModelProviderTestResult; error?: string };
+  providerName?: string;
 }) {
   if (props.test.error) {
     return <p className="settings-error" role="status">{props.test.error}</p>;
@@ -1165,43 +1377,61 @@ function ProviderTestResult(props: {
   const result = props.test.result;
   if (!result) return null;
   const responses = result.responses;
+  const chat = result.chatCompletions;
+  const verdict = evaluateCodexModelProviderTestVerdict(result, props.providerName);
+  // One live region for the lines and the verdict. A `status` role on the
+  // `<ul>` itself replaced its list role and orphaned every `<li>` (axe).
   return (
-    <ul className="codex-provider-test" role="status">
-      <li className={result.models.ok ? "is-ok" : "is-err"}>
-        <strong>/models</strong>{" "}
-        {result.models.ok
-          ? `${result.models.count.toLocaleString("en-US")} model${result.models.count === 1 ? "" : "s"}${
-            result.models.pages ? ` over ${result.models.pages} pages` : ""
-          }${result.models.truncated ? " (more not loaded)" : ""}${
-            result.latencyMs !== undefined ? ` · ${result.latencyMs} ms` : ""
-          }`
-          : result.models.error ?? "Failed"}
-      </li>
-      {result.discovery ? (
-        <li className={result.discovery.ok ? "is-ok" : "is-err"}>
-          <strong>Provider discovery</strong>{" "}
-          {result.discovery.ok ? `Verified for ${result.discovery.model}` : result.discovery.error ?? "Not verified"}
+    <div role="status">
+      <ul className="codex-provider-test">
+        <li className={result.models.ok ? "is-ok" : "is-err"}>
+          <strong>/models</strong>{" "}
+          {result.models.ok
+            ? `${result.models.count.toLocaleString("en-US")} model${result.models.count === 1 ? "" : "s"}${
+              result.models.pages ? ` over ${result.models.pages} pages` : ""
+            }${result.models.truncated ? " (more not loaded)" : ""}${
+              result.latencyMs !== undefined ? ` · ${result.latencyMs} ms` : ""
+            }`
+            : result.models.error ?? "Failed"}
         </li>
-      ) : null}
-      {result.portableDiscovery ? (
-        <li className={result.portableDiscovery.ok ? "is-ok" : "is-err"}>
-          <strong>Portable discovery</strong>{" "}
-          {result.portableDiscovery.ok ? `Verified through Codex for ${result.portableDiscovery.model}` : result.portableDiscovery.error ?? "Not verified"}
-          {result.portableDiscovery.ok ? ` · ${result.portableDiscovery.requests} requests` : null}
-          {result.portableDiscovery.initialToolBytes === undefined ? null : ` · ${(result.portableDiscovery.initialToolBytes / 1024).toFixed(1)} KiB initial tool definitions`}
-          {result.portableDiscovery.initialRequestBytes === undefined ? null : ` · ${(result.portableDiscovery.initialRequestBytes / 1024).toFixed(1)} KiB initial request`}
+        {result.discovery ? (
+          <li className={result.discovery.ok ? "is-ok" : "is-err"}>
+            <strong>Provider discovery</strong>{" "}
+            {result.discovery.ok ? `Verified for ${result.discovery.model}` : result.discovery.error ?? "Not verified"}
+          </li>
+        ) : null}
+        {result.portableDiscovery ? (
+          <li className={result.portableDiscovery.ok ? "is-ok" : "is-err"}>
+            <strong>Portable discovery</strong>{" "}
+            {result.portableDiscovery.ok ? `Verified through Codex for ${result.portableDiscovery.model}` : result.portableDiscovery.error ?? "Not verified"}
+            {result.portableDiscovery.ok ? ` · ${result.portableDiscovery.requests} requests` : null}
+            {result.portableDiscovery.initialToolBytes === undefined ? null : ` · ${(result.portableDiscovery.initialToolBytes / 1024).toFixed(1)} KiB initial tool definitions`}
+            {result.portableDiscovery.initialRequestBytes === undefined ? null : ` · ${(result.portableDiscovery.initialRequestBytes / 1024).toFixed(1)} KiB initial request`}
+          </li>
+        ) : null}
+        <li className={responses.ok ? "is-ok" : responses.skipped ? "is-skip" : "is-err"}>
+          <strong>/responses</strong>{" "}
+          {responses.ok
+            ? `Answered with ${responses.model}`
+            : responses.error ?? "Failed"}
+          {!responses.ok && !responses.skipped
+            ? " Codex needs Responses API compatibility for instructions and namespaced function tools."
+            : null}
         </li>
-      ) : null}
-      <li className={responses.ok ? "is-ok" : responses.skipped ? "is-skip" : "is-err"}>
-        <strong>/responses</strong>{" "}
-        {responses.ok
-          ? `Answered with ${responses.model}`
-          : responses.error ?? "Failed"}
-        {!responses.ok && !responses.skipped
-          ? " Codex needs Responses API compatibility for instructions and namespaced function tools."
-          : null}
-      </li>
-    </ul>
+        {chat ? (
+          <li className={chat.ok ? "is-ok" : chat.skipped ? "is-skip" : "is-err"}>
+            <strong>/chat/completions</strong>{" "}
+            {chat.ok
+              ? `Answered with ${chat.model}${chat.latencyMs !== undefined ? ` · ${chat.latencyMs} ms` : ""}${chat.reasoningContent ? " · reasoning_content streamed" : ""}`
+              : chat.error ?? "Failed"}
+          </li>
+        ) : null}
+      </ul>
+      <p className="codex-provider-test-verdict">
+        <span className={`status-dot status-dot--${verdict.tone}`} aria-hidden="true" />
+        <span>{verdict.text}</span>
+      </p>
+    </div>
   );
 }
 
@@ -1215,21 +1445,55 @@ function codexCatalogState(
     ?.find((state) => state.id === providerId);
 }
 
+function openCodeCatalogState(
+  backends: readonly BackendSummary[] | undefined,
+  providerId: string,
+): OpenCodeModelProviderCatalogState | undefined {
+  return backends
+    ?.find((backend) => backend.kind === "acp:opencode")
+    ?.openCodeModelProviders
+    ?.find((state) => state.id === providerId);
+}
+
 function providerChips(
   provider: DesktopCodexModelProvider,
   catalog: CodexModelProviderCatalogState | undefined,
+  harness: ModelProvidersHarness,
+  verdict?: { support: "both" | "codex-only" | "opencode-only"; note?: string },
 ): SettingsPathRowChip[] {
   const modelCount = provider.models?.length ?? 0;
   const chips: SettingsPathRowChip[] = [
-    { key: "key", label: provider.hasApiKey ? "key" : "no key", tone: provider.hasApiKey ? "muted" : "warn" },
+    {
+      key: "key",
+      label: provider.hasApiKey ? "key" : "no key",
+      tone: provider.hasApiKey || provider.local ? "muted" : "warn",
+    },
   ];
   if (provider.compatibility) chips.push({ key: "runtime", label: "isolated runtime", tone: "muted" });
+  const offline = codexModelProviderOffline(catalog);
+  const keyRejected = catalog?.status === "unavailable"
+    && catalog.error !== undefined
+    && /^HTTP (401|403)\b/u.test(catalog.error);
   // What the owner's last read found, when the endpoint's list is on.
-  if (provider.discoverModels !== false && catalog?.status === "ready") {
+  if (provider.discoverModels !== false && offline) {
+    chips.push({
+      key: "models",
+      label: "offline",
+      tone: "warn",
+      title: `${catalog?.error ?? "Endpoint did not answer"}. Its listed models are still offered.`,
+    });
+  } else if (provider.discoverModels !== false && keyRejected) {
+    chips.push({
+      key: "models",
+      label: "key rejected",
+      tone: "warn",
+      title: catalog?.error,
+    });
+  } else if (provider.discoverModels !== false && catalog?.status === "ready") {
     const count = catalog.discoveredCount ?? 0;
     chips.push({
       key: "models",
-      label: `${count.toLocaleString("en-US")} model${count === 1 ? "" : "s"}${catalog.truncated ? "+" : ""}`,
+      label: `${count.toLocaleString("en-US")}${catalog.truncated ? "+" : ""} model${count === 1 ? "" : "s"}`,
       tone: "muted",
       title: "Models the endpoint's GET /models listed in its last read",
     });
@@ -1252,12 +1516,108 @@ function providerChips(
         : "Also lists the models the endpoint reports",
     });
   }
+  const support = verdict?.support ?? "both";
+  if (harness === "opencode") {
+    chips.push(
+      support === "opencode-only"
+        ? { key: "harness", label: "OpenCode only", tone: "muted", title: verdict?.note }
+        : support === "codex-only"
+          ? { key: "harness", label: "Codex only", tone: "warn", title: verdict?.note ?? "/chat/completions failed at the last test" }
+          : { key: "harness", label: "also on Codex", tone: "muted" },
+    );
+  } else {
+    chips.push(
+      support === "opencode-only"
+        ? { key: "harness", label: "OpenCode only", tone: "warn", title: verdict?.note ?? "/responses failed at the last test" }
+        : support === "codex-only"
+          ? { key: "harness", label: "Codex only", tone: "muted", title: verdict?.note }
+          : { key: "harness", label: "Codex + OpenCode", tone: "muted" },
+    );
+  }
   chips.push(provider.local
     ? { key: "price", label: "local · free", tone: "muted" }
     : provider.rates?.length
       ? { key: "price", label: `${provider.rates.length} rate${provider.rates.length === 1 ? "" : "s"}`, tone: "muted" }
       : { key: "price", label: "unpriced", tone: "warn", title: "Usage is recorded without a cost until rates are entered" });
   return chips;
+}
+
+function vaultOpenCodeChips(entry: OpenCodeModelProviderCatalogState): SettingsPathRowChip[] {
+  const chips: SettingsPathRowChip[] = [
+    {
+      key: "vault",
+      label: "vault key",
+      tone: "muted",
+      title: entry.apiKeyName ? `API key “${entry.apiKeyName}”` : "API key from vault",
+    },
+  ];
+  const offline = codexModelProviderOffline(entry);
+  const keyRejected = entry.status === "unavailable"
+    && entry.error !== undefined
+    && /^HTTP (401|403)\b/u.test(entry.error);
+  if (keyRejected) {
+    chips.push({
+      key: "models",
+      label: "key rejected",
+      tone: "warn",
+      title: entry.error,
+    });
+  } else if (offline) {
+    chips.push({
+      key: "models",
+      label: "offline",
+      tone: "warn",
+      title: entry.error,
+    });
+  } else if (entry.status === "ready") {
+    const count = entry.discoveredCount ?? 0;
+    chips.push({
+      key: "models",
+      label: `${count.toLocaleString("en-US")}${entry.truncated ? "+" : ""} model${count === 1 ? "" : "s"}`,
+      tone: "muted",
+      title: "Models the endpoint's GET /models listed in its last read",
+    });
+  } else if (entry.status === "unavailable") {
+    chips.push({
+      key: "models",
+      label: "list unavailable",
+      tone: "warn",
+      title: entry.error,
+    });
+  } else {
+    chips.push({
+      key: "models",
+      label: "not checked",
+      tone: "muted",
+    });
+  }
+  chips.push({ key: "harness", label: "OpenCode only", tone: "muted" });
+  chips.push({
+    key: "price",
+    label: "unpriced",
+    tone: "warn",
+    title: "Usage is recorded without a cost until rates are entered",
+  });
+  return chips;
+}
+
+function draftFromVaultKey(
+  entry: OpenCodeModelProviderCatalogState,
+  record: DesktopApiKeySnapshotEntry | undefined,
+  takenIds: ReadonlySet<string>,
+): ProviderDraft {
+  const name = entry.name || record?.name || entry.id;
+  return {
+    ...emptyDraft(),
+    name,
+    id: suggestCodexModelProviderId(entry.id || name, takenIds),
+    idEdited: true,
+    baseUrl: entry.baseUrl ?? record?.baseUrl ?? "",
+    apiKeyId: entry.apiKeyId ?? record?.id,
+    discoverModels: true,
+    toolDiscovery: undefined,
+    ...(entry.apiKeyName ?? record?.name ? { fromApiKeyName: entry.apiKeyName ?? record?.name } : {}),
+  };
 }
 
 function importChips(candidate: CodexModelProviderImportCandidate): SettingsPathRowChip[] {

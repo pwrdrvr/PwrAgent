@@ -185,7 +185,12 @@ const TOKEN_MISER_LEDGER_BATCH_SIZE = 64;
 const TOKEN_MISER_LEGACY_CLEANUP_DELAY_MS = 30_000;
 
 function supportsTokenMiserLedgerBackend(backend: AppServerBackendKind): boolean {
-  return backend === "codex" || backend === "claude" || backend === "acp:antigravity";
+  return (
+    backend === "codex"
+    || backend === "claude"
+    || backend === "acp:antigravity"
+    || backend === "acp:opencode"
+  );
 }
 
 type ReplayGate = Pick<TokenMiserObjectMetadata, "objectId" | "threadId" | "createdAt"
@@ -1525,7 +1530,7 @@ export class ThreadUsageLedger {
     threadId: string;
   }): Promise<ThreadToolAccounting> {
     const host = this.host();
-    if (!host.tokenMiserStore || !["codex", "claude", "acp:antigravity"].includes(params.backend)) {
+    if (!host.tokenMiserStore || !["codex", "claude", "acp:antigravity", "acp:opencode"].includes(params.backend)) {
       return params.accounting;
     }
     try {

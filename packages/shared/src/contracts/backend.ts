@@ -310,6 +310,41 @@ export type CodexModelProviderCatalogState = {
   error?: string;
   /** When the last successful read finished, in epoch milliseconds. */
   readAt?: number;
+  /** Last explicit connection-test verdict for harness compatibility, kept in memory. */
+  harnessSupport?: "both" | "codex-only" | "opencode-only";
+  /** Short note explaining `harnessSupport`, e.g. why one harness failed at the last test. */
+  harnessSupportNote?: string;
+};
+
+/**
+ * What one OpenCode third-party provider's catalog read found, whether it came
+ * from a saved model provider or a standalone API key in the vault.
+ */
+export type OpenCodeModelProviderCatalogState = CodexModelProviderCatalogState & {
+  source: "provider" | "vault";
+  /** Vault record id for standalone entries or linked providers (never the secret). */
+  apiKeyId?: string;
+  /** Vault record display name, when `source === "vault"` (never the secret). */
+  apiKeyName?: string;
+  /** Normalized endpoint base URL (secret-free). */
+  baseUrl?: string;
+  /** Display label already formatted as `OC <name>`. */
+  label: string;
+};
+
+/**
+ * A vault API key opted into model providers that OpenCode did not turn into a
+ * standalone provider, and why.
+ */
+export type OpenCodeSkippedVaultKey = {
+  apiKeyName: string;
+  /**
+   * `covered`: another entry already uses its endpoint. `no-base-url`: a custom
+   * key without one. `incompatible`: not an OpenAI-compatible provider.
+   * `origin-mismatch`: the key is pinned to another origin than the endpoint.
+   */
+  reason: "covered" | "no-base-url" | "incompatible" | "origin-mismatch";
+  coveredBy?: string;
 };
 
 export type BackendLaunchpadOptions = {
@@ -391,6 +426,18 @@ export type BackendSummary = {
    * say why. Codex only. Absent on owners that predate it.
    */
   codexModelProviders?: CodexModelProviderCatalogState[];
+  /**
+   * Third-party OpenAI-compatible providers exposed through OpenCode ACP,
+   * including both configured model providers and standalone vault entries.
+   * OpenCode only. Absent on owners that predate it.
+   */
+  openCodeModelProviders?: OpenCodeModelProviderCatalogState[];
+  /**
+   * Vault API keys opted into model providers that OpenCode skipped when
+   * deriving standalone providers (duplicate endpoint, missing base URL, or
+   * non-OpenAI-compatible provider). OpenCode only.
+   */
+  openCodeSkippedKeys?: OpenCodeSkippedVaultKey[];
   kind: AppServerBackendKind;
   source?: BackendSourceKind;
   label: string;
