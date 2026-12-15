@@ -3,6 +3,7 @@ import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import * as crypto from "../index";
 import { hash } from "../errors";
+import * as primitives from "../errors";
 
 const fill = (byte: number) => Buffer.alloc(32, byte);
 const hex = (data: string) => Buffer.from(data, "hex");
@@ -254,4 +255,50 @@ it("leaves no length-prefixed copy of the CPace secret after exchange", () => {
     client.cancel();
     server.cancel();
   }
+});
+
+it("reuses unchanged pin digests across reconnects while checking live policy", () => {
+  const pin: crypto.Pin = { ...viewer };
+  const pins = [pin, { ...host }];
+  const digest = vi.spyOn(primitives, "hash");
+  try {
+    expect(crypto.pinnedScopes(viewer, pins)).toBe(15n);
+    pin.scopes = 1n;
+    expect(crypto.pinnedScopes(viewer, pins)).toBe(1n);
+    pin.revoked = true;
+    expect(() => crypto.pinnedScopes(viewer, pins)).toThrow("untrusted peer");
+    pin.revoked = false;
+    pin.id = "renamed";
+    expect(() => crypto.pinnedScopes(viewer, pins)).toThrow("untrusted peer");
+    // Four presented IDs, two initial pins and one renamed pin.
+    expect(digest).toHaveBeenCalledTimes(7);
+  } finally {
+    digest.mockRestore();
+  }
+});
+
+it("encodes only selected profiles during a handshake", () => {
+  const writes = vi.spyOn(Buffer.prototype, "writeUInt16BE");
+  try {
+    const client = crypto.initiate(viewer, { ...offer, profiles: new Map([[5, 1], [2, 3]]) }, host);
+    const server = crypto.respond(host, client.init, selection);
+    const { finish, session } = client.accept(server.reply);
+    server.complete({ finish, pins: [viewer] }).zeroize();
+    session.zeroize();
+    expect(writes).toHaveBeenCalledTimes(2);
+  } finally {
+    writes.mockRestore();
+  }
+});
+
+it("rejects out-of-range profiles even when the server selects none", () => {
+  const client = crypto.initiate(viewer, offer, host);
+  for (const invalid of [-1, 0.5, 65536]) {
+    for (const profiles of [new Map([[invalid, 1]]), new Map([[1, invalid]])]) {
+      expect(() => crypto.initiate(viewer, { ...offer, profiles }, host)).toThrow();
+      expect(() => crypto.respond(host, { ...client.init, profiles },
+        { ...selection, profiles: new Map() })).toThrow();
+    }
+  }
+  client.cancel();
 });

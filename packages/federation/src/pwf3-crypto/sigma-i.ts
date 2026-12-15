@@ -68,6 +68,17 @@ export function signatureInput(role: "client" | "server", digest: Bytes) {
   return join("PWF3-handshake-", role, "-v3\0", fixed(digest));
 }
 
+// Offers need range and size checks only. Canonical sorting and binary
+// encoding are needed only for the selected profiles sent in server auth.
+function validateInit(init: ClientInit) {
+  check(init.profiles.size <= 512);
+  check(96 + init.profiles.size * 4 + (init.pq?.length ?? 0) <= 4096);
+  for (const [id, version] of init.profiles) {
+    check(Number.isInteger(id) && id >= 0 && id <= 0xffff);
+    check(Number.isInteger(version) && version >= 0 && version <= 0xffff);
+  }
+}
+
 function profiles(map: ReadonlyMap<number, number>) {
   check(map.size <= 512);
   const bytes = Buffer.alloc(map.size * 4);
@@ -189,8 +200,8 @@ export function initiate(identity: Identity, offer: Negotiation, pinned: Pin, ke
   try {
     hybrid = kem?.generate();
     init = { ...offer, ...header(offer.features, secret, hybrid?.publicKey) };
+    validateInit(init);
     saved = structuredClone(init);
-    check(96 + profiles(saved.profiles).length + (saved.pq?.length ?? 0) <= 4096);
   } catch (error) {
     cancel();
     throw error;
@@ -221,7 +232,7 @@ export function initiate(identity: Identity, offer: Negotiation, pinned: Pin, ke
 }
 
 export function respond(identity: Identity, init: ClientInit, selection: Negotiation, kem?: HybridKem) {
-  check(96 + profiles(init.profiles).length + (init.pq?.length ?? 0) <= 4096);
+  validateInit(init);
   validate(init, selection);
   check(!!init.pq === !!kem, "hybrid mismatch");
   const hybrid = kem?.encapsulate(fixed(init.pq!, 1184));

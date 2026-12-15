@@ -19,13 +19,26 @@ export interface Pwf3IdentityKeyStore {
   loadOrCreate(): Promise<Identity>;
 }
 
+// Cache only local ID digests. Never cache a match, key, scope or revocation
+// decision. Replacing a pin releases its entry when the owner drops it.
+const pinIds = new WeakMap<Pin, { id: string; digest: Bytes }>();
+
+function pinDigest(pin: Pin) {
+  const id = pin.id;
+  const cached = pinIds.get(pin);
+  if (cached && cached.id === id) return cached.digest;
+  const digest = hash(id);
+  pinIds.set(pin, { id, digest });
+  return digest;
+}
+
 export function pinnedScopes(peer: Peer, pins: readonly Pin[]) {
   const id = hash(peer.id);
   let found = 0;
   let scopes = 0n;
   for (const pin of pins) {
     const match = Number(timingSafeEqual(fixed(pin.key), fixed(peer.key)))
-      & Number(timingSafeEqual(id, hash(pin.id))) & Number(!pin.revoked);
+      & Number(timingSafeEqual(id, pinDigest(pin))) & Number(!pin.revoked);
     scopes |= pin.scopes & -BigInt(match);
     found += match;
   }
