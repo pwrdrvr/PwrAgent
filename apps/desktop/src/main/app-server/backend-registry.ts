@@ -2528,15 +2528,7 @@ export class DesktopBackendRegistry {
     this.taskMonitorWatchdogTimer.unref?.();
 
     this.subscribeClient("codex", this.codexClient);
-    // Every thread/resume the client sends carries the thread's current Agent
-    // instructions, whichever operation happens to load the thread.
-    this.codexClient.provideThreadDeveloperInstructions?.(async (threadId) =>
-      providerDeliveredAgentInstructions(
-        (await this.overlayStore.getThreadOverlayState({ backend: "codex", threadId }))?.agent,
-      ));
-    this.codexClient.provideThreadSkillExclusions?.(async (threadId) =>
-      (await this.overlayStore.getThreadOverlayState({ backend: "codex", threadId }))
-        ?.codexSkillProfile?.hiddenSkills);
+    this.configureCodexThreadResume();
 
     this.subAgentStartupReconciliation =
       this.subAgentMonitorService.reconcileOrphanedThreadSubAgentsAtStartup().catch((error) => {
@@ -2581,6 +2573,18 @@ export class DesktopBackendRegistry {
         message: error instanceof Error ? error.message : String(error),
       });
     });
+  }
+
+  private configureCodexThreadResume(): void {
+    // Every thread/resume the client sends carries the thread's current Agent
+    // instructions, whichever operation happens to load the thread.
+    this.codexClient.provideThreadDeveloperInstructions?.(async (threadId) =>
+      providerDeliveredAgentInstructions(
+        (await this.overlayStore.getThreadOverlayState({ backend: "codex", threadId }))?.agent,
+      ));
+    this.codexClient.provideThreadSkillExclusions?.(async (threadId) =>
+      (await this.overlayStore.getThreadOverlayState({ backend: "codex", threadId }))
+        ?.codexSkillProfile?.hiddenSkills);
   }
 
   /** Callback ports for composition only; feature modules use RegistryContext. */
