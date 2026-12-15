@@ -41,20 +41,20 @@ export const TURN_OUTLINE_MIN_TURNS = 2;
 export const TURN_OUTLINE_MAX_TICKS = 80;
 export const TURN_OUTLINE_PREVIEW_CHARS = 140;
 
-/** Below this pane width the outline is not rendered at all. */
-export const TURN_OUTLINE_HIDE_BELOW_PX = 720;
 /**
- * At or above this width the rail fits in the gutter beside the chat column
- * (`--chat-column-max` 940px plus the scroller's 16/12px padding plus the
- * rail's own 40px lane on each side). Below it the scroller reserves the lane.
+ * The narrowest pane whose gutter beside the chat column holds the rail:
+ * `--chat-column-max` (940px) plus the scroller's 16px/12px padding leaves
+ * 40px on the right at this width, the rail's 6px inset and 24px button with
+ * room to spare. Narrower panes (the 650px layout included) render no
+ * outline. The rail never takes width from the transcript: a narrower
+ * scroller reflows every row, and that moved a restored reading position.
  */
-export const TURN_OUTLINE_GUTTER_FROM_PX = 1020;
+export const TURN_OUTLINE_MIN_PANE_PX = 1020;
 
-export type TurnOutlinePlacement = "gutter" | "inset" | "hidden";
+export type TurnOutlinePlacement = "gutter" | "hidden";
 
 export function turnOutlinePlacement(width: number): TurnOutlinePlacement {
-  if (!(width >= TURN_OUTLINE_HIDE_BELOW_PX)) return "hidden";
-  return width >= TURN_OUTLINE_GUTTER_FROM_PX ? "gutter" : "inset";
+  return width >= TURN_OUTLINE_MIN_PANE_PX ? "gutter" : "hidden";
 }
 
 export function isOperatorPrompt(entry: AppServerThreadEntry): boolean {

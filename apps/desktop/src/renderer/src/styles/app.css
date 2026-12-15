@@ -38412,9 +38412,9 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
 
 /* Turn outline (PWR-285): one mark per operator prompt on the transcript's
    right edge, with the outline's list beside it on hover or focus
-   (TranscriptTurnOutline.tsx). `data-placement` comes from the pane width:
-   "gutter" fits beside the chat column, "inset" reserves the rail's lane in
-   the scroller so it never covers a message; below 720px nothing renders. */
+   (TranscriptTurnOutline.tsx). It renders only in a pane wide enough for the
+   gutter beside the chat column to hold it (TURN_OUTLINE_MIN_PANE_PX), and
+   never takes width from the transcript. */
 .turn-outline {
   position: absolute;
   top: 50%;
@@ -38427,9 +38427,6 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
   transform: translateY(-50%);
 }
 
-.transcript-list:has(> .turn-outline[data-placement="inset"]) > .transcript-list__items {
-  padding-right: 40px;
-}
 
 /* One 24px-wide target for the whole rail (WCAG 2.5.8); a click picks the
    nearest mark from the pointer's height. */

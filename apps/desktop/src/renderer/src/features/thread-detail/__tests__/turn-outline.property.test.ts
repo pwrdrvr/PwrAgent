@@ -217,7 +217,7 @@ describe("bucketTurnTicks", () => {
 
 describe("turnOutlinePlacement", () => {
   it.each([
-    [0, "hidden"], [650, "hidden"], [719, "hidden"], [720, "inset"], [1019, "inset"], [1020, "gutter"], [1600, "gutter"],
+    [0, "hidden"], [650, "hidden"], [860, "hidden"], [1019, "hidden"], [1020, "gutter"], [1600, "gutter"],
     [Number.NaN, "hidden"],
   ] as const)("places the rail for a %ipx pane: %s", (width, placement) => {
     expect(turnOutlinePlacement(width)).toBe(placement);

@@ -19,9 +19,9 @@ async function render(page: Page, width: number) {
   await page.evaluate(() => new Promise(requestAnimationFrame));
 }
 
-test("the rail never covers a message, and hides below 720px", async ({ page }) => {
+test("the rail never covers a message or narrows the transcript, and hides below 1020px", async ({ page }) => {
   await open(page, "dark");
-  for (const width of [650, 719, 720, 860, 1019, 1020, 1100, 1300]) {
+  for (const width of [650, 860, 1019, 1020, 1100, 1300]) {
     await render(page, width);
     const report = await page.evaluate(() => {
       const rail = document.querySelector(".turn-outline__rail")?.getBoundingClientRect();
@@ -37,12 +37,14 @@ test("the rail never covers a message, and hides below 720px", async ({ page }) 
         }
       }
       return {
+        padding: getComputedStyle(document.querySelector(".transcript-list__items")!).paddingRight,
         rail: Boolean(rail),
         inside: rail ? rail.left >= list.left && rail.right <= list.right && rail.top >= list.top && rail.bottom <= list.bottom : true,
         overlaps,
       };
     });
-    expect(report.rail, `rail at ${width}px`).toBe(width >= 720);
+    expect(report.rail, `rail at ${width}px`).toBe(width >= 1020);
+    expect(report.padding, `scroller padding at ${width}px`).toBe("12px");
     expect(report.inside, `rail inside the pane at ${width}px`).toBe(true);
     expect(report.overlaps, `messages under the rail at ${width}px`).toEqual([]);
   }
@@ -51,7 +53,7 @@ test("the rail never covers a message, and hides below 720px", async ({ page }) 
 for (const theme of ["dark", "light"] as const) {
   test(`the open outline stays in the pane and passes axe (${theme})`, async ({ page }) => {
     await open(page, theme);
-    await render(page, 900);
+    await render(page, 1100);
     await page.locator(".turn-outline__rail").focus();
     const panel = page.locator(".turn-outline__panel");
     await expect(panel).toBeVisible();

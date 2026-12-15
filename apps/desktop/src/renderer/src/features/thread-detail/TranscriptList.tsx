@@ -131,6 +131,7 @@ import {
   type TurnOutlineScan,
 } from "./turn-outline";
 import { scanUnreadBoundary, type UnreadBoundaryScan } from "./unread-boundary";
+import { useUnreadVisitWatermark } from "./useUnreadVisitWatermark";
 import { transcriptWindowIn } from "./transcript-window-navigation";
 import { createTranscriptReadingAnchor } from "./transcript-reading-anchor";
 import {
@@ -153,6 +154,10 @@ import { readRendererSequence } from "./live-transcript-activity";
 import { PendingMessageBody, usePendingMarkdownPreview, usePendingMessagePosition } from "./usePendingMarkdownPreview";
 
 type TranscriptListProps = {
+  /**
+   * The open thread. PR chips read it, and the "New" line reads its unread
+   * watermark when the visit opens it (`useUnreadVisitWatermark`).
+   */
   prContextThread?: NavigationThreadSummary;
   /**
    * Rewind controls: the prompts a rewind can target, the stable opener, why
@@ -316,9 +321,8 @@ type TranscriptListProps = {
   onLoadOlder: () => Promise<void>;
   onLinkedMessageHandled?: () => void;
   /**
-   * The seen watermark the thread had when this visit opened it unread
-   * (`useUnreadVisitWatermark`). Draws the "New" line above the first row
-   * after it.
+   * Draws the "New" line above the first row after this seen watermark, in
+   * place of the one read from `prContextThread`.
    */
   unreadWatermark?: number;
 };
@@ -1397,12 +1401,18 @@ export function TranscriptList(props: TranscriptListProps) {
   // move its index, and a moved index alone must not re-render every row.
   // Both scans below resume on an append, as the rows do: a streamed append
   // must not read the history above it.
+  const visitThread = props.prContextThread;
+  const visitWatermark = useUnreadVisitWatermark(
+    visitThread ? threadSummaryIdentityKey(visitThread) : undefined,
+    visitThread?.inbox,
+  );
+  const unreadWatermark = props.unreadWatermark ?? visitWatermark;
   const boundaryCache = useRef<{ items: WorkPhaseRows["items"]; scan: UnreadBoundaryScan }>(undefined);
   const unreadBoundary = useMemo(() => {
     const prior = boundaryCache.current;
     const resume = prior && isRecordedTranscriptAppend(prior.items, transcriptRenderItems) ? prior.scan : undefined;
-    return { items: transcriptRenderItems, scan: scanUnreadBoundary(transcriptRenderItems, props.unreadWatermark, resume) };
-  }, [props.unreadWatermark, transcriptRenderItems]);
+    return { items: transcriptRenderItems, scan: scanUnreadBoundary(transcriptRenderItems, unreadWatermark, resume) };
+  }, [transcriptRenderItems, unreadWatermark]);
   useLayoutEffect(() => { boundaryCache.current = unreadBoundary; }, [unreadBoundary]);
   const unreadBoundaryIndex = unreadBoundary.scan.index;
   const unreadBoundaryRowId = unreadBoundaryIndex === undefined ? undefined : rows[unreadBoundaryIndex]?.id;

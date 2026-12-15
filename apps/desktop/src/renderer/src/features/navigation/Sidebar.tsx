@@ -133,6 +133,7 @@ import {
   resolveThreadOwnerFederationTarget,
 } from "../../lib/federation-window";
 import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
+import { announceExplicitMarkRead } from "../../lib/explicit-mark-read-signal";
 import { openEvacuation } from "../federation/evacuation-ui-store";
 import { countArchiveGroup } from "./archive-group-counts";
 import { ordinaryChildCountOf } from "./subthread-trays";
@@ -2929,6 +2930,9 @@ function SidebarContent(props: SidebarProps) {
 
   const markReadFromContextMenu = (threads: NavigationThreadSummary[]): void => {
     setContextMenu(undefined);
+    // Unlike a reply's read, Mark Read also takes down the open transcript's
+    // "New" line (`useUnreadVisitWatermark`).
+    announceExplicitMarkRead(threads.map(threadSummaryIdentityKey));
     void revealHoverStableSnapshot(() => props.onMarkThreadsSeen?.(threads));
   };
 
@@ -3700,7 +3704,10 @@ function SidebarContent(props: SidebarProps) {
       case "threads.toggle_unread":
         if (single && thread.inbox.inInbox) {
           handled = threadCanMarkRead(thread);
-          if (handled) void revealHoverStableSnapshot(() => props.onMarkThreadsSeen?.([thread]));
+          if (handled) {
+            announceExplicitMarkRead([threadSummaryIdentityKey(thread)]);
+            void revealHoverStableSnapshot(() => props.onMarkThreadsSeen?.([thread]));
+          }
         } else if (single) {
           handled = Boolean(props.onMarkThreadUnread)
             && thread.updatedAt !== undefined

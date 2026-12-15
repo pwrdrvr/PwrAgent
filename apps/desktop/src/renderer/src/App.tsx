@@ -208,7 +208,6 @@ import { useSidebarOwnerBackends } from "./lib/useSidebarOwnerBackends";
 import { useDesktopApi, type DesktopApi } from "./lib/desktop-api";
 import { remoteApplicationInstanceIdFor, useDesktopApplications } from "./lib/useDesktopApplications";
 import { useEventCallback } from "./lib/useEventCallback";
-import { announceExplicitMarkRead } from "./lib/explicit-mark-read-signal";
 import {
   readRendererFederationLabel,
   readRendererFederationTarget,
@@ -2465,12 +2464,6 @@ function DesktopAppShell(props: {
   const reportUserRepliedToThread = desktopApi?.markThreadSeen
     ? handleUserRepliedToThread
     : undefined;
-  // The sidebar's Mark Read. Unlike a reply's read, it also takes down the
-  // open transcript's "New" line (see `useUnreadVisitWatermark`).
-  const markThreadsReadExplicitly = useEventCallback((threads: NavigationThreadSummary[]) => {
-    announceExplicitMarkRead(threads.map(threadSummaryIdentityKey));
-    return navigation.markThreadsSeen(threads);
-  });
   useQueuedTurnRelease({
     backends: backendSummaries.backends,
     composerDraftStore,
@@ -4877,7 +4870,7 @@ function DesktopAppShell(props: {
             onArchiveDirectories={desktopApi?.removeNavigationDirectory ? navigation.archiveDirectories : undefined}
             onMarkDirectoriesSeen={desktopApi?.markNavigationDirectorySeen ? navigation.markDirectoriesSeen : undefined}
             onMarkThreadsSeen={
-              desktopApi?.markThreadSeen ? markThreadsReadExplicitly : undefined
+              desktopApi?.markThreadSeen ? navigation.markThreadsSeen : undefined
             }
             onMarkThreadUnread={
               desktopApi?.markThreadSeen ? navigation.markThreadUnread : undefined
