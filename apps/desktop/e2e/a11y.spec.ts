@@ -1450,7 +1450,14 @@ for (const { colorTheme, darkTheme, lightTheme, theme } of AUDIT_APPEARANCES) {
           });
           await expect(settingsNav).toBeVisible();
           const search = settingsNav.getByRole("combobox", { name: "Search settings" });
-          await search.fill("confirm quit");
+          // A match the pane can always scroll to its top, so the reveal
+          // lands at a defined offset: under its own section's pinned
+          // header, with only the previous row's bottom padding above it. A
+          // match near the end of General stops at the pane's scroll end
+          // instead, which moves with the window height and can leave a
+          // pinned header bisecting an unrelated switch (the same scroll
+          // leftover the Directories scan settles below).
+          await search.fill("low-contrast terminal");
           await search.press("ArrowDown");
           await expect(
             settingsNav.getByRole("listbox", { name: "Settings search results" }),
@@ -1461,7 +1468,7 @@ for (const { colorTheme, darkTheme, lightTheme, theme } of AUDIT_APPEARANCES) {
           await search.press("ArrowUp");
           await search.press("Enter");
           const control = app.window.getByRole("switch", {
-            name: "Confirm quit when threads or terminals are active",
+            name: "Raise low-contrast terminal text",
           });
           await expect(control).toBeFocused();
           await runAxe(app.window, "settings → search reveal");

@@ -144,7 +144,7 @@ test("dictates synthetic microphone audio into the draft without a Codex turn", 
     const keyPicker = settings.getByRole("combobox", { name: "OpenAI project API key", exact: true });
     await expect(settings).toContainText("$0.017 per minute ($1.02 per hour)");
     await settings.getByRole("button", { name: "+ Add key", exact: true }).click();
-    const dialog = page.getByRole("dialog");
+    const dialog = page.getByRole("dialog", { name: "Add API key", exact: true });
     await expect(dialog).toBeVisible();
     await dialog.getByLabel("API key", { exact: true }).fill(API_KEY);
     await dialog.getByRole("button", { name: "Save key", exact: true }).click();

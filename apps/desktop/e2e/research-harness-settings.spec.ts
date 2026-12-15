@@ -168,7 +168,7 @@ test("MathOS Platform settings sign in, find the team, and import a swarm from t
     await expect(section.getByRole("radio", { name: "MathOS Platform", exact: true })).toHaveAttribute("aria-checked", "true");
     const keyPicker = section.getByRole("combobox", { name: "MathOS Platform API key", exact: true });
     await section.getByRole("button", { name: "+ Add key", exact: true }).click();
-    const dialog = app.window.getByRole("dialog");
+    const dialog = app.window.getByRole("dialog", { name: "Add API key", exact: true });
     await expect(dialog).toBeVisible();
     await dialog.getByLabel("API key", { exact: true }).fill(PLATFORM_KEY);
     await dialog.getByRole("button", { name: "Save key", exact: true }).click();
