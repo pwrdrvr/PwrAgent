@@ -66,6 +66,8 @@ function replay(ops: Op[]) {
       screen = { route: opening.route, top: opening.scrollTop ?? 0, groups: opening.openGroups };
       memory.route = screen.route;
       memory.openGroups = screen.groups;
+      // An open that resumes no scroll is at the top until something scrolls.
+      if (opening.scrollTop === undefined) memory.scroll = undefined;
     } else if (!screen) {
       continue;
     } else if (cmd.kind === "navigate") {
@@ -91,5 +93,18 @@ function replay(ops: Op[]) {
 }
 
 it("reopens where the operator left Settings, unless the caller names a page", () => {
-  fc.assert(fc.property(fc.array(op, { maxLength: 24 }), (ops) => replay(ops)));
+  fc.assert(fc.property(fc.array(op, { maxLength: 24 }), (ops) => replay(ops)), {
+    examples: [
+      // A named open left at the top, then a plain open: the scroll from
+      // the visit before the named one must not come back.
+      [[
+        { kind: "open", target: { section: "federation" } },
+        { kind: "scroll", top: 480 },
+        { kind: "close" },
+        { kind: "open", target: { section: "federation" } },
+        { kind: "close" },
+        { kind: "open" },
+      ]],
+    ],
+  });
 });

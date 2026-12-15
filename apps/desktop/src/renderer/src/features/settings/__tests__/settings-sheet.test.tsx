@@ -95,6 +95,20 @@ describe("reopening Settings", () => {
     expect(onFederation()).toBe(true);
     expect(content().scrollTop).toBe(0);
   });
+
+  it("does not carry an old scroll past a named open left at the top", () => {
+    // A named open starts at the top. Closed without scrolling, no scroll
+    // event replaces the place remembered from the visit before it.
+    const resume = createSettingsResumeMemory();
+    const first = openSettings(resume, "federation");
+    scrollContent(300);
+    first.unmount();
+    openSettings(resume, "federation").unmount();
+
+    openSettings(resume);
+    expect(onFederation()).toBe(true);
+    expect(content().scrollTop).toBe(0);
+  });
 });
 
 describe("the Settings sheet", () => {
@@ -139,6 +153,21 @@ describe("the Settings sheet", () => {
     // A press inside the sheet is not a press on the dim.
     fireEvent.mouseDown(content());
     expect(onClose).toHaveBeenCalledTimes(3);
+  });
+
+  it("closes from the dim only on a primary press, without focusing the dim", () => {
+    const onClose = openSheet();
+    const dim = document.querySelector<HTMLElement>(".app-shell__settings-layer--sheet")!;
+    fireEvent.mouseDown(dim, { button: 2 });
+    fireEvent.mouseDown(dim, { button: 1 });
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Focusing the dim would leave focus outside the dialog, where no layer
+    // takes Escape if the unsaved-edits prompt keeps Settings open.
+    const press = createEvent.mouseDown(dim, { button: 0 });
+    fireEvent(dim, press);
+    expect(press.defaultPrevented).toBe(true);
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 
   it("lets a filled search field take Escape before the sheet does", () => {

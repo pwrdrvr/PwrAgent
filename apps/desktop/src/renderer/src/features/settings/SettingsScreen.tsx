@@ -424,6 +424,12 @@ export function SettingsScreen(props: {
     // remembered for the page left behind would outlive it here.
     if (previous !== route && resume) resume.scroll = undefined;
   }, [resume, route]);
+  // An open that resumes no scroll starts at the top, and is left there
+  // unless something scrolls it: drop the place remembered from before so
+  // the next plain open does not bring it back.
+  useLayoutEffect(() => {
+    if (resume && opening.scrollTop === undefined) resume.scroll = undefined;
+  }, [opening, resume]);
   // A resumed page comes back at the scroll it was left at. Panes fill in
   // as their data arrives, so the pane may be too short to reach it on the
   // first frame: keep applying it as the content grows, until it lands, the

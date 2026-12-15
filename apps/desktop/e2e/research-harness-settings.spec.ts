@@ -200,7 +200,8 @@ test("MathOS Platform settings sign in, find the team, and import a swarm from t
     expect(config).not.toContain(PLATFORM_KEY);
 
     const nav = app.window.getByRole("navigation", { name: "Settings sections" });
-    await nav.page().getByRole("button", { name: /Exit Settings/i }).click();
+    await nav.page().getByRole("dialog", { name: "Settings", exact: true })
+      .getByRole("button", { name: "Exit Settings", exact: true }).click();
     panel = await openNewHarnessRun(app.window);
     const source = panel.getByRole("region", { name: "Source", exact: true });
     await expect(source).toContainText(`MathOS Platform at ${platform.origin.replace("http://", "")}`);

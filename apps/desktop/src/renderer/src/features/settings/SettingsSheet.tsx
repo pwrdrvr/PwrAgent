@@ -33,9 +33,14 @@ export function SettingsSheet(props: {
       className="app-shell__settings-layer app-shell__settings-layer--sheet"
       tabIndex={-1}
       // Only a press that starts on the dim itself closes: not one inside the
-      // sheet, and not one on a toast or popup portaled over it.
+      // sheet, and not one on a toast or popup portaled over it. Only the
+      // primary button, and without focusing the layer: if the unsaved-edits
+      // prompt keeps Settings open, focus outside the dialog leaves Escape to
+      // no layer.
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose();
+        if (event.button !== 0 || event.target !== event.currentTarget) return;
+        event.preventDefault();
+        onClose();
       }}
     >
       <div aria-hidden="true" className="settings-sheet__band" />
