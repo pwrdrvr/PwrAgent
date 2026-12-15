@@ -31,6 +31,12 @@ export type WorkflowGraph = {
   limits: { maxIterations: number; maxStepsPerRun: number; maxCostUsd?: number };
 };
 
+// Validate again when preparing a stored graph. Older versions may have
+// admitted a tool that now needs a dedicated, metered action.
+export function checkWorkflowTool(name: string) {
+  workflowCheck(!/^(workflow_|script_run$|decisions_invoke$|assigned_agent_dispatch$)/.test(name), "recursive or metered tool");
+}
+
 export function workflowCheck(condition: unknown, reason: string): asserts condition {
   if (!condition) throw new Error("Invalid workflow " + reason);
 }
@@ -82,7 +88,7 @@ function ports(raw: unknown, actionOnly = false): string[] {
     case "tool":
       fields("name", "args");
       workflowKey(n.name);
-      workflowCheck(!/^(workflow_|script_run$|decisions_invoke$)/.test(String(n.name)), "recursive or metered tool");
+      checkWorkflowTool(String(n.name));
       break;
     case "decision": {
       fields("args", "path", "ports");

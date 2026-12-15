@@ -389,12 +389,12 @@ describe("task lineage", () => {
     partial: false,
   };
 
-  function renderLineage() {
+  function renderLineage(lineage = defaultLineage) {
     const onShowThread = vi.fn();
     const readThreadFamilyPricing = vi.fn(async (request: ReadThreadFamilyPricingRequest): Promise<ReadThreadFamilyPricingResponse> => ({
       readAt: 0,
       members: [],
-      lineage: request.lineageFocus?.threadId === "builder" ? builderLineage : defaultLineage,
+      lineage: request.lineageFocus?.threadId === "builder" ? builderLineage : lineage,
     }));
     render(
       <ThreadLinkProvider threads={[]} onShowThread={onShowThread}>
@@ -404,6 +404,25 @@ describe("task lineage", () => {
     );
     return { onShowThread, readThreadFamilyPricing };
   }
+
+  it("reveals the whole path to an unpriced task under a hidden sibling", async () => {
+    const children = Array.from({ length: 9 }, (_, i) => node("child-" + i, { parentNodeId: "lead" }));
+    children[8]!.children = [node("unpriced", { parentNodeId: "child-8", partial: true })];
+    renderLineage({ ...defaultLineage, missingPrices: 1, root: node("lead", { children }) });
+    fireEvent.click(await screen.findByRole("button", { name: "1 missing price" }));
+    expect(screen.getByRole("treeitem", { name: /Task unpriced/ })).toHaveFocus();
+  });
+
+  it("offers whole-thread work after a single assigned turn", async () => {
+    const { readThreadFamilyPricing } = renderLineage({ ...defaultLineage,
+      turns: defaultLineage.turns!.filter((turn) => turn.turnId === "turn-3") });
+    await screen.findByRole("tree");
+    fireEvent.click(screen.getByRole("combobox", { name: "Turn" }));
+    fireEvent.click(screen.getByRole("option", { name: /All turns/ }));
+    await waitFor(() => expect(readThreadFamilyPricing).toHaveBeenLastCalledWith(expect.objectContaining({
+      lineageFocus: { backend: "codex", threadId: "parent" },
+    })));
+  });
 
   it("folds the reviewer fan-out into its run and keeps the failed reviewer listed with the run's full totals", async () => {
     renderLineage();

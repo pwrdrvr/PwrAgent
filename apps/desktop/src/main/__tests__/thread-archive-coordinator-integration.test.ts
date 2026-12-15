@@ -122,6 +122,24 @@ describe("DesktopBackendRegistry", () => {
     }
   });
 
+  it("checks a bound Codex role by ID and propagates ambiguous failures without walking inventory", async () => {
+    const thread: AppServerThreadSummary = { id: "lead", title: "Lead", titleSource: "explicit", source: "codex", linkedDirectories: [] };
+    const client = Object.assign(new MockBackendClient({ threads: [thread] }), { readThreadSummary: vi.fn(async () => thread) });
+    const registry = createDesktopBackendRegistry({ codexClient: client, overlayStore: createOverlayStoreMock() });
+    onTestFinished(() => registry.close());
+    const list = vi.spyOn(client, "listThreads");
+    const active = () => registry.isThreadActiveForService({ backend: "codex", threadId: thread.id }, "assigned");
+    for (let i = 0; i < 12; i++) expect(await active()).toBe(true);
+    expect(list).not.toHaveBeenCalled();
+    expect(client.readThreadSummary).toHaveBeenCalledWith(thread.id);
+    client.readThreadSummary.mockResolvedValueOnce({ ...thread, archivedAt: 1 })
+      .mockRejectedValueOnce(new Error("Thread not found: lead"))
+      .mockRejectedValueOnce(new Error("Provider unavailable"));
+    expect(await active()).toBe(false);
+    expect(await active()).toBe(false);
+    await expect(active()).rejects.toThrow("Provider unavailable");
+  });
+
   it("checks service thread membership without trusting error-tolerant navigation inventory", async () => {
     const thread: AppServerThreadSummary = { id: "service-thread", title: "Preview", titleSource: "explicit", source: "codex", linkedDirectories: [] };
     const client = new MockBackendClient({ threads: [thread] });

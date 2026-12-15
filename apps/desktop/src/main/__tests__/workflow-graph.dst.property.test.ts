@@ -219,6 +219,29 @@ it("an expired node aborts the outstanding action and ignores late completion", 
   expect(f.saves).toEqual(["running", "running", "failed"]);
 });
 
+it("requires the metered path for every assigned turn, including fan-out and stored graphs", async () => {
+  const action = { type: "tool", name: "assigned_agent_dispatch" } as const;
+  const direct = graph({ ...leaf, ...action });
+  direct.limits.maxCostUsd = 0;
+  const bulk = graph({ id: "fan", type: "foreach", action, items: "input.list", concurrency: 1,
+    failure: "fail", timeoutMs: 1000 });
+  for (const g of [direct, bulk]) expect.soft(() => validateWorkflowGraph(g)).toThrow(/metered/);
+  let calls = 0;
+  const { first } = fixture([direct], { action: async () => ++calls });
+  await first.drive(first.create(direct, {}, actor));
+  expect(calls).toBe(0);
+});
+
+it("attributes nested turns to the shared root run, including its first step", async () => {
+  const parent = graph({ id: "nested", type: "sub_workflow", slug: "child", version: 1, timeoutMs: 1000 });
+  const child = graph({ id: "review", type: "agent_turn", target: { agent: "lead" },
+    costUsd: 1, template: "review", timeoutMs: 1000 }, "child");
+  const origins: unknown[] = [];
+  const f = fixture([parent, child], { action: async (_, __, ___, origin) => origins.push(origin) });
+  expect(await f.run()).toMatchObject({ status: "succeeded" });
+  expect(origins).toEqual([{ runId: f.latest().id, slug: parent.slug, nodeId: "review" }]);
+});
+
 it("charges nested steps to the parent and stops before any unaffordable fan-out", async () => {
   const parent = graph({ id: "nested", type: "sub_workflow", slug: "child", version: 1, timeoutMs: 1000 });
   parent.limits.maxStepsPerRun = 3;

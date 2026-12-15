@@ -218,7 +218,10 @@ export class WorkflowService {
               if (child) assigned?.store.finish(child, "completed");
               return output;
             } catch (error) {
-              if (child) assigned?.store.finish(child, signal.aborted ? "cancelled" : "failed");
+              if (child) {
+                const status = signal.reason === "timeout" ? "timeout" : signal.aborted ? "cancelled" : "failed";
+                assigned?.store.finish(child, status);
+              }
               throw error;
             }
           }

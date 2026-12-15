@@ -2,7 +2,7 @@ import { setImmediate as yieldToOwner } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import {
-  workflowCheck, workflowKey, workflowObject,
+  checkWorkflowTool, workflowCheck, workflowKey, workflowObject,
   type WorkflowAction, type WorkflowData, type WorkflowGraph, type WorkflowNode,
 } from "@pwragent/shared/workflow-graph";
 
@@ -101,6 +101,7 @@ function matches(node: Extract<WorkflowNode, { type: "match" }>, actual: unknown
 type Result = { port: string; value: unknown };
 type Task = { action: WorkflowAction; args: WorkflowData; micros: number; origin: WorkflowOrigin };
 function task(action: WorkflowAction, args: WorkflowData, origin: WorkflowOrigin): Task {
+  if (action.type === "tool") checkWorkflowTool(action.name);
   let micros = 0;
   if (action.type === "agent_turn") micros = Math.ceil(action.costUsd * 1e6);
   if (action.type === "decision") {
@@ -213,7 +214,7 @@ export class WorkflowEngine {
     return micros;
   }
 
-  private prepare(f: Frame, node: WorkflowNode, runId: string) {
+  private prepare(f: Frame, node: WorkflowNode, run: WorkflowRun) {
     const cache = new Map<string, unknown>();
     const resolve = (path: string, item?: unknown) => {
       const [scope, ...rest] = path.split(".");
@@ -231,7 +232,7 @@ export class WorkflowEngine {
       }
       return value;
     }
-    const origin = { runId, slug: f.slug, nodeId: node.id };
+    const origin = { runId: run.id, slug: run.frames[0]!.slug, nodeId: node.id };
     const build = (action: WorkflowAction, item?: unknown) =>
       task(action, workflowObject(bind((action.type === "agent_turn" ? action.vars : action.args) ?? {}, item)), origin);
     const tasks: Task[] = [];
@@ -318,7 +319,7 @@ export class WorkflowEngine {
         // any child step was charged, never replay a missing child frame.
         const beforeChild = node.type === "sub_workflow" && f.step?.seq === run.count;
         if (f.step && node.type !== "approval" && node.type !== "wait" && !beforeChild) throw new Error("interrupted");
-        const prepared = this.prepare(f, node, run.id);
+        const prepared = this.prepare(f, node, run);
         if (!f.step) {
           const start = f.trail.indexOf(node.id);
           if (start >= 0) {
@@ -351,10 +352,16 @@ export class WorkflowEngine {
         try {
           const result = await Promise.race([
             this.execute(f, node, prepared, combined),
-            this.ports.sleep(remaining, combined).then(() => { throw new Error("timeout"); }),
+            this.ports.sleep(remaining, combined).then(() => {
+              local.abort("timeout");
+              throw new Error("timeout");
+            }),
           ]);
           signal.throwIfAborted();
-          if (this.ports.now() >= f.step.deadline) throw new Error("timeout");
+          if (this.ports.now() >= f.step.deadline) {
+            local.abort("timeout");
+            throw new Error("timeout");
+          }
           run.status = "running";
           this.finish(run, result);
         } finally {

@@ -1,7 +1,8 @@
 {
-  "assigned-recovery": {"commits": 1, "note": "Reconcile one dead owner's running task on demand", "observedWalBytes": 16480, "rowsChanged": 1, "statements": 1},
+  "assigned-waiter-recovery": {"commits": 1, "note": "Retire 100 abandoned tickets before admitting a live owner", "observedWalBytes": 28840, "rowsChanged": 100, "statements": 1},
+  "assigned-recovery": {"commits": 1, "note": "Reconcile one dead owner's running task on demand", "observedWalBytes": 16480, "rowsChanged": 1, "statements": 2},
   "assigned-handoff": {"commits": 1, "note": "Record an ordinary handoff and its parent lookup in one overlay commit", "observedWalBytes": 24720, "rowsChanged": 1, "statements": 1},
-  "assigned-isolated": {"commits": 3, "note": "Restrict a fresh persona and record one task", "observedWalBytes": 41200, "rowsChanged": 3, "statements": 3},
+  "assigned-isolated": {"commits": 4, "note": "Restrict a fresh persona and record one task", "observedWalBytes": 49440, "rowsChanged": 5, "statements": 5},
   "assigned-workflow": {"commits": 5, "note": "Trigger a one-step inline workflow through terminal lineage and run checkpoints", "observedWalBytes": 78280, "rowsChanged": 7, "statements": 7},
   "assigned-refusal": {"commits": 2, "note": "Refuse a queued request before starting a thread", "observedWalBytes": 24720, "rowsChanged": 2, "statements": 2},
   "assigned-delete": {"commits": 1, "note": "Forget role, retaining lineage and thread restrictions", "observedWalBytes": 12360, "rowsChanged": 1, "statements": 1},

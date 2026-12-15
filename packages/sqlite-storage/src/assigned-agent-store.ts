@@ -14,6 +14,9 @@ export const ASSIGNED_AGENT_SCHEMA = `
     ticket INTEGER PRIMARY KEY, agent TEXT NOT NULL, pid INTEGER NOT NULL, caller TEXT
   );
   CREATE INDEX IF NOT EXISTS assigned_fifo ON assigned_waiters(agent, ticket);
+  CREATE TABLE IF NOT EXISTS assigned_isolated_starts (
+    caller TEXT NOT NULL, target TEXT NOT NULL, pid INTEGER NOT NULL, PRIMARY KEY(caller, target)
+  ) WITHOUT ROWID;
   CREATE TABLE IF NOT EXISTS assigned_threads (
     backend TEXT NOT NULL, thread TEXT NOT NULL, tools TEXT NOT NULL, PRIMARY KEY(backend, thread)
   ) WITHOUT ROWID;
@@ -133,6 +136,8 @@ export class AssignedAgentStore {
       SELECT w.pid, json_extract(a.definition, '$.activeSingletonThreadRef') AS target
       FROM assigned_waiters w JOIN assigned_agents a ON a.id=w.agent WHERE w.caller=?
       UNION ALL
+      SELECT pid, target FROM assigned_isolated_starts WHERE caller=?
+      UNION ALL
       SELECT json_extract(metadata, '$.ownerPid'), json_extract(metadata, '$.child')
       FROM task_edges WHERE parent_backend=? AND parent_thread=? AND json_extract(metadata, '$.status')='running'
         AND json_extract(metadata, '$.agentMode')='isolated'`);
@@ -145,9 +150,22 @@ export class AssignedAgentStore {
     };
     visit(binding);
     for (const [key, ref] of reachable) {
-      const rows = waiting.all(key, ref.backend, ref.threadId) as { pid: number; target: string | null }[];
+      const rows = waiting.all(key, key, ref.backend, ref.threadId) as { pid: number; target: string | null }[];
       for (const row of rows) if (row.target && row.pid && this.alive(row.pid)) visit(row.target);
     }
+  }
+
+  // A newly created isolated worker can call its parent before the start
+  // RPC returns a turn ID. Publish that dependency first, then exchange it
+  // for the running edge in one transaction.
+  beginIsolated(parent: TaskThread, target: TaskThread) {
+    const caller = taskKey({ backend: parent.backend, threadId: parent.threadId });
+    const child = JSON.stringify({ backend: target.backend, threadId: target.threadId });
+    this.state.raw.prepare("INSERT INTO assigned_isolated_starts VALUES (?, ?, ?)").run(caller, child, process.pid);
+    return () => {
+      this.state.raw.prepare("DELETE FROM assigned_isolated_starts WHERE caller=? AND target=? AND pid=?")
+        .run(caller, child, process.pid);
+    };
   }
 
   // A running edge is owned by the process observing its terminal. Only
@@ -155,29 +173,46 @@ export class AssignedAgentStore {
   private reconcileOwners() {
     const owners = this.state.raw.prepare(`
       SELECT DISTINCT json_extract(metadata, '$.ownerPid') FROM task_edges
-      WHERE json_extract(metadata, '$.status')='running'`).pluck().all() as (number | null)[];
+      WHERE json_extract(metadata, '$.status')='running'
+      UNION SELECT pid FROM assigned_isolated_starts`).pluck().all() as (number | null)[];
     const dead = owners.filter((pid) => pid !== null && !this.alive(pid));
     if (!dead.length) return;
-    this.state.raw.prepare(`UPDATE task_edges SET metadata=json_set(metadata,
-      '$.status', 'interrupted', '$.finishedAt', ?)
-      WHERE json_extract(metadata, '$.status')='running'
-        AND json_extract(metadata, '$.ownerPid') IN (SELECT value FROM json_each(?))`)
-      .run(Date.now(), JSON.stringify(dead));
+    const ownersJson = JSON.stringify(dead);
+    this.state.raw.transaction(() => {
+      this.state.raw.prepare(`UPDATE task_edges SET metadata=json_set(metadata,
+        '$.status', 'interrupted', '$.finishedAt', ?)
+        WHERE json_extract(metadata, '$.status')='running'
+          AND json_extract(metadata, '$.ownerPid') IN (SELECT value FROM json_each(?))`)
+        .run(Date.now(), ownersJson);
+      this.state.raw.prepare("DELETE FROM assigned_isolated_starts WHERE pid IN (SELECT value FROM json_each(?))")
+        .run(ownersJson);
+    }).immediate();
   }
 
   first(id: string, ticket: number): boolean {
-    const head = this.state.raw.prepare("SELECT ticket, pid FROM assigned_waiters WHERE agent = ? ORDER BY ticket LIMIT 1")
-      .get(id) as { ticket: number; pid: number } | undefined;
-    if (!head || head.ticket > ticket) throw new Error("Lost assigned dispatch ticket");
+    const query = this.state.raw.prepare("SELECT ticket, pid FROM assigned_waiters WHERE agent = ? ORDER BY ticket LIMIT 1");
+    const first = () => {
+      const head = query.get(id) as { ticket: number; pid: number } | undefined;
+      if (!head || head.ticket > ticket) throw new Error("Lost assigned dispatch ticket");
+      return head;
+    };
+    const head = first();
     if (head.ticket === ticket) return true;
-    if (!this.alive(head.pid)) {
-      this.reconcileOwners();
-      // Rowids can be reused once the queue drains. A second observer
-      // must never delete the replacement owner's ticket.
-      this.state.raw.prepare("DELETE FROM assigned_waiters WHERE ticket=? AND agent=? AND pid=?")
-        .run(head.ticket, id, head.pid);
-    }
-    return false;
+    if (this.alive(head.pid)) return false;
+
+    // Recheck owners under the writer lock. A stale observation must
+    // never retire a newly reused rowid or skip another live predecessor.
+    return this.state.raw.transaction(() => {
+      const owners = this.state.raw.prepare("SELECT DISTINCT pid FROM assigned_waiters WHERE agent=? AND ticket<?")
+        .pluck().all(id, ticket) as number[];
+      const dead = owners.filter((pid) => !this.alive(pid));
+      if (dead.length) {
+        this.reconcileOwners();
+        this.state.raw.prepare("DELETE FROM assigned_waiters WHERE agent=? AND pid IN (SELECT value FROM json_each(?))")
+          .run(id, JSON.stringify(dead));
+      }
+      return first().ticket === ticket;
+    }).immediate();
   }
 
   release(ticket: number) {
@@ -199,9 +234,15 @@ export class AssignedAgentStore {
     return typeof data === "string" ? JSON.parse(data) as string[] : undefined;
   }
 
-  start(edge: TaskEdge) {
-    this.state.raw.prepare("INSERT INTO task_edges VALUES (?, ?, ?, ?, ?, ?)")
-      .run(taskKey(edge.child), edge.parent.backend, edge.parent.threadId, edge.child.backend, edge.child.threadId, JSON.stringify({ ...edge, ownerPid: process.pid }));
+  start(edge: TaskEdge, clearPending?: () => void) {
+    const record = () => {
+      this.state.raw.prepare("INSERT INTO task_edges VALUES (?, ?, ?, ?, ?, ?)")
+        .run(taskKey(edge.child), edge.parent.backend, edge.parent.threadId, edge.child.backend, edge.child.threadId,
+          JSON.stringify({ ...edge, ownerPid: process.pid }));
+      clearPending?.();
+    };
+    if (clearPending) this.state.raw.transaction(record).immediate();
+    else record();
   }
 
   finish(child: TaskActor, status: string, failure?: TaskEdge["failure"]) {
@@ -459,7 +500,7 @@ export class AssignedAgentStore {
       }
       const key = taskKey({ backend, threadId, turnId: parentTurn });
       const direct = costs.get(key);
-      costs.set(key, { ...direct, micros: (direct?.micros ?? 0) + micros, partial: !!(direct?.partial || partial) });
+      costs.set(key, { ...direct, micros: (direct?.micros ?? 0) + micros, partial: !direct || !!(direct.partial || partial) });
     }
     for (const task of tasks) {
       if (!task.turnId || !ambiguous.has(taskKey({ backend: task.backend, threadId: task.threadId }))) continue;

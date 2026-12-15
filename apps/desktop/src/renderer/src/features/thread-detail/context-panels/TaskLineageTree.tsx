@@ -138,8 +138,9 @@ export function TaskLineageTree(props: TaskLineageTreeProps) {
     if (targets.length === 0) return;
     const node = targets[cursors.current[kind] % targets.length]!;
     cursors.current[kind] += 1;
-    setExpanded((previous) => new Set([...previous, ...revealIds(nodes, node.nodeId)]));
-    setPinned((previous) => new Set([...previous, node.nodeId]));
+    const path = revealIds(nodes, node.nodeId);
+    setExpanded((previous) => new Set([...previous, ...path]));
+    setPinned((previous) => new Set([...previous, ...path, node.nodeId]));
     setSelected(node.nodeId);
     focusItem(node.nodeId);
   };
@@ -614,7 +615,7 @@ function FlagChip(props: { kind: Jump; enabled: boolean; onJump: (kind: Jump) =>
  */
 function TurnPicker({ lineage, onFocus }: { lineage: TaskLineage; onFocus?: (actor: TaskActor | undefined) => void }) {
   const turns = [...(lineage.turns ?? [])].sort((a, b) => b.startedAt - a.startedAt);
-  if (!onFocus || turns.length < 2) return null;
+  if (!onFocus || !turns.length) return null;
   const thread = lineage.root.threadRef;
   const options: SelectOption[] = [
     ...turns.map((turn, index) => ({

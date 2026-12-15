@@ -121,7 +121,7 @@ export class DesktopAssignedAgents {
       wait: async (signal) => { await sleep(200, undefined, { signal }); },
       active: async (ref) => {
         if (this.host.getThreadInfo(ref)?.archived) return false;
-        if (ref.backend !== "claude") return this.host.isThreadActiveForService(ref);
+        if (ref.backend !== "claude") return this.host.isThreadActiveForService(ref, "assigned");
         const current = await this.host.resolveThread(ref);
         return !!current && current.archivedAt === undefined;
       },
@@ -158,7 +158,7 @@ export class DesktopAssignedAgents {
         const executionMode = await this.host.resolveAgentCallerExecutionMode(ref);
         signal.throwIfAborted();
         const startedAt = Date.now();
-        return this.observe(ref, signal, async () => {
+        return this.observe(ref, signal, agent.mode === "isolated" ? actor : undefined, async () => {
           const turn = await this.host.startAssignedTurn({
             ...ref, executionMode, messageOrigin, input: [{ type: "text", text: prompt }],
             model: agent.defaultModel, reasoningEffort: agent.defaultReasoningEffort,
@@ -213,7 +213,8 @@ export class DesktopAssignedAgents {
     };
   }
 
-  private async observe(ref: TaskThread, signal: AbortSignal, start: () => Promise<TaskEdge | "busy">) {
+  private async observe(ref: TaskThread, signal: AbortSignal, isolatedParent: TaskThread | undefined,
+    start: () => Promise<TaskEdge | "busy">) {
     // Codex emits its answer separately, sometimes before start resolves.
     // Keep only the last completed message for each pending turn, in memory.
     const answers = new Map<string, string>();
@@ -234,14 +235,26 @@ export class DesktopAssignedAgents {
       // Interrupt is a request. Only a matching terminal releases admission.
       if (target?.turnId) void this.host.interruptTurn({ ...target, turnId: target.turnId }).catch(() => undefined);
     };
+    let clearPending: (() => void) | undefined;
     try {
+      if (isolatedParent) clearPending = this.store.beginIsolated(isolatedParent, ref);
       const edge = await start();
       if (edge === "busy") return "busy" as const;
       target = edge.child;
-      this.store.start(edge);
+      // The provider already owns the turn. Even a failed lineage commit
+      // must leave the observer and admission in place until its terminal.
+      let recordingError: Error | undefined;
+      try {
+        this.store.start(edge, clearPending);
+        clearPending = undefined;
+      } catch (cause) {
+        const detail = cause instanceof Error ? cause.message : "storage unavailable";
+        recordingError = new Error("Assigned turn " + target.turnId + " was accepted but lineage could not be recorded: " + detail, { cause });
+      }
       signal.addEventListener("abort", abort, { once: true });
       if (signal.aborted && !early.has(target.turnId!)) abort();
       const result = early.get(target.turnId!) ?? await done.promise;
+      if (recordingError) throw recordingError;
       this.store.finish(target, result.status, result.failure);
       signal.throwIfAborted();
       if (result.status !== "completed") throw new Error("Assigned turn " + result.status);
@@ -249,6 +262,7 @@ export class DesktopAssignedAgents {
     } finally {
       signal.removeEventListener("abort", abort);
       unsubscribe();
+      clearPending?.();
     }
   }
 }

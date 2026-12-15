@@ -64,7 +64,8 @@ it("dispatches through MCP and workflow targets, prices only selected turns and 
       promptTemplateOwner: async () => ({ service }), turnRouting: {},
       resolveThreadWorkspaceCwd: async () => tempDir,
       getActiveTurnForThread: () => undefined, getThreadInfo: () => undefined,
-      isThreadActiveForService: async () => true,
+      isThreadActiveForService: vi.fn(async () => true),
+      interruptTurn: vi.fn(async () => undefined),
       startThread: vi.fn(async () => ({ backend: "codex", threadId: "persistent" })),
       startAssignedTurn: startTurn, onEvent: (listener: (event: AgentEvent) => void) => {
         listeners.add(listener);
@@ -133,6 +134,7 @@ it("dispatches through MCP and workflow targets, prices only selected turns and 
       input: [{ text: "Plan 4 for manager\n\nImplement 4" }], routing: { callerKind: "workflow", role: "lead" },
     });
     expect(host.startThread).toHaveBeenCalledTimes(1);
+    expect.soft(host.isThreadActiveForService).toHaveBeenCalledWith({ backend: "codex", threadId: "persistent" }, "assigned");
     expect(listeners.size).toBe(0);
     expect(JSON.stringify(db.raw.prepare("SELECT * FROM task_edges").all())).not.toContain("PRIVATE BODY");
     expect(JSON.stringify(db.raw.prepare("SELECT * FROM task_edges").all())).not.toContain("PRIVATE ANSWER");
@@ -196,6 +198,26 @@ it("dispatches through MCP and workflow targets, prices only selected turns and 
     expectSqliteWriteBudget({
       scenario: "assigned-handoff", note: "Record an ordinary handoff and its parent lookup in one overlay commit", writes: handoff.writes,
     });
+    graphs.publish({
+      id: "expire", slug: "expire", version: 1, inputs: {}, limits: { maxStepsPerRun: 1, maxIterations: 1 },
+      nodes: [{ type: "agent_turn", id: "step", template: "work", role: "writer", backend: "codex",
+        model: "test", reasoningEffort: "low", timeoutMs: 250, vars: { count: 1 }, costUsd: 1 }],
+      edges: [{ from: "step", port: "ok", exit: "done" }],
+    });
+    const started = Promise.withResolvers<void>();
+    Object.assign(host, { startAutomationHeadlessTurn: async () => {
+      started.resolve();
+      return { headlessThreadId: "slow", turnId: "expired" };
+    } });
+    finished = Promise.withResolvers<WorkflowRun>();
+    expect((await call("workflow_trigger", { slug: "expire", input: {} })).isError).toBeFalsy();
+    await started.promise;
+    expect(await finished.promise).toMatchObject({ status: "failed", error: "timeout" });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const expired = host.assignedAgents!.lineage(actor);
+    expect.soft(expired.root.children.find((node) => node.threadRef.threadId === "slow"))
+      .toMatchObject({ phase: "failed", error: "The step reached its time limit." });
+    expect.soft(expired.failed).toBe(1);
     await measure("assigned-delete", "Forget role, retaining lineage and thread restrictions", async () => {
       expect((await call("assigned_agent_delete", { slug: "lead", scope: "profile" })).structuredContent).toEqual({ deleted: true });
     });
@@ -230,7 +252,8 @@ it("dispatches through MCP and workflow targets, prices only selected turns and 
   }
 });
 
-it("preserves a singleton across profile reopens and fences mutation behind other owners' tickets", () => {
+it("preserves a singleton across profile reopens and fences mutation behind other owners' tickets", async () => {
+  vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
   const { dbPath, tempDir } = createTempStateDb("assigned-reopen-");
   let first = StateDb.open(dbPath);
   const second = StateDb.open(dbPath);
@@ -249,16 +272,19 @@ it("preserves a singleton across profile reopens and fences mutation behind othe
     right.release(b);
     first.close();
     first = StateDb.open(dbPath);
-    const reopened = new AssignedAgentStore(first, () => false);
+    const reopened = new AssignedAgentStore(first, (pid) => pid === process.pid);
     expect(reopened.get("lead")?.activeSingletonThreadRef).toEqual(ref);
-    right.enqueue(lead.id);
+    for (let i = 0; i < 100; i++) right.enqueue(lead.id);
+    second.raw.prepare("UPDATE assigned_waiters SET pid=0").run();
     const last = reopened.enqueue(lead.id);
-    // A dead owner left its ticket behind. Only the stale ticket is retired.
-    expect(reopened.first(lead.id, last)).toBe(false);
-    expect(reopened.first(lead.id, last)).toBe(true);
+    const { result, writes } = await measureSqliteWrites(async () => reopened.first(lead.id, last));
+    expect(result).toBe(true);
+    expect(writes.commits).toBe(1);
+    expectSqliteWriteBudget({ scenario: "assigned-waiter-recovery", note: "Retire 100 abandoned tickets before admitting a live owner", writes });
     reopened.release(last);
     expect(reopened.upsert({ ...role, mode: "isolated", toolAllowlist: [] }).activeSingletonThreadRef).toBeUndefined();
   } finally {
+    vi.unstubAllEnvs();
     first.close();
     second.close();
     removeTempStateDbDir(tempDir);
@@ -325,7 +351,7 @@ it("reconciles abandoned edges once, without changing live tasks or extending in
   }
 });
 
-it("keeps the admission ticket and listener until the actual terminal after a failed interrupt", async () => {
+it.each(["interrupt", "persistence"])("keeps admission until the terminal after a failed %s", async (failure) => {
   const { dbPath, tempDir } = createTempStateDb("assigned-abort-");
   const db = StateDb.open(dbPath);
   try {
@@ -344,23 +370,30 @@ it("keeps the admission ticket and listener until the actual terminal after a fa
       onEvent: (listener: (event: AgentEvent) => void) => { send = listener; return () => { send = undefined; }; },
     } as unknown as DesktopBackendRegistry;
     const record = store.start.bind(store);
-    vi.spyOn(store, "start").mockImplementation((edge) => { record(edge); accepted.resolve(); });
+    vi.spyOn(store, "start").mockImplementation((edge) => {
+      accepted.resolve();
+      if (failure === "persistence") throw new Error("disk full");
+      record(edge);
+    });
     const service = new DesktopAssignedAgents(host, store);
     const dispatch = service.dispatch(actor, agent.slug, "Task", {}, "assigned_agent", controller.signal);
-    const outcome = expect(dispatch).rejects.toThrow("cancel");
+    const outcome = dispatch.catch((error: unknown) => error);
     await accepted.promise;
-    controller.abort(new Error("cancel"));
+    if (failure === "interrupt") controller.abort(new Error("cancel"));
     await new Promise<void>((resolve) => setImmediate(resolve));
-    expect(host.interruptTurn).toHaveBeenCalledTimes(1);
-    expect.soft(service.lineage(actor).root.children[0]?.status).toBe("running");
+    if (failure === "interrupt") {
+      expect(host.interruptTurn).toHaveBeenCalledTimes(1);
+      expect.soft(service.lineage(actor).root.children[0]?.status).toBe("running");
+    }
+    expect.soft(send).toBeDefined();
     const peer = store.enqueue(agent.id);
     expect.soft(store.first(agent.id, peer)).toBe(false);
     send?.({ backend: "codex", notification: { method: "turn/completed", params: {
       threadId: child.threadId, turnId: child.turnId, turn: { id: child.turnId, status: "completed" },
     } } } as AgentEvent);
-    await outcome;
+    expect(await outcome).toMatchObject({ message: expect.stringMatching(failure === "interrupt" ? /cancel/ : /accepted.*disk full/i) });
     expect(store.first(agent.id, peer)).toBe(true);
-    expect(service.lineage(actor).root.children[0]?.status).toBe("completed");
+    if (failure === "interrupt") expect(service.lineage(actor).root.children[0]?.status).toBe("completed");
     expect(send).toBeUndefined();
   } finally {
     db.close();
@@ -391,10 +424,13 @@ it("counts child charges once, excludes unrelated singleton turns and flags ambi
         VALUES (?, 'codex', ?, ?, 'test', 'turn', 'final',1,0,0,0,0,0,0,'priced','USD',0,0,0,?,1,?,?)`)
         .run(id, thread, turn, cost, thread === "worker" ? null : "worker", id);
     };
+    add("extra", "helper", "1", 40);
+    add("second-helper", "helper2", "1", 30);
+    expect.soft(read()).toMatchObject({ totalCostMicros: 71, missingPrices: 2, partial: true });
+    db.raw.prepare("DELETE FROM thread_usage_lines WHERE usage_line_id='second-helper'").run();
     add("one", "worker", "1", 10);
     add("two", "worker", "2", 20);
     add("third", "worker", "3", 300);
-    add("extra", "helper", "1", 40);
     add("elsewhere", "helper", "3", 500);
     add("monitor", "native", "native-turn", 60);
     db.raw.prepare(`INSERT INTO thread_sub_agents(thread_id, monitor_id, created_at, updated_at, status, card, monitor_thread_id)
@@ -463,6 +499,53 @@ it("keeps the selected turn across caller cycles and bounds response and stateme
     expect(counts[0]).toBeGreaterThan(0);
     expect(new Set(counts).size).toBe(1);
   } finally {
+    db.close();
+    removeTempStateDbDir(tempDir);
+  }
+});
+
+it.each(["before acceptance", "after acceptance", "refused"])("models an isolated callback %s across owners", async (stage) => {
+  const { dbPath, tempDir } = createTempStateDb("assigned-isolated-cycle-");
+  const db = StateDb.open(dbPath);
+  const peer = StateDb.open(dbPath);
+  try {
+    const store = new AssignedAgentStore(db, () => true);
+    const remote = new AssignedAgentStore(peer, () => true);
+    const lead = store.upsert({ ...role, toolAllowlist: [] });
+    store.bind(lead, { backend: actor.backend, threadId: actor.threadId });
+    store.upsert({ ...role, slug: "review", mode: "isolated", toolAllowlist: [], instructionsTemplateId: undefined });
+    const child = { backend: "codex" as const, threadId: "review", turnId: "one" };
+    const check = () => {
+      // A successful enqueue would wait behind the parent forever.
+      expect.soft(() => remote.release(remote.enqueue(lead.id, child))).toThrow(/cycle/);
+    };
+    let send!: (event: AgentEvent) => void;
+    const host = {
+      resolveAgentCallerExecutionMode: async () => "full-access", getThreadAgentMetadata: async () => ({}),
+      buildAgentMessageOrigin: async () => ({ kind: "agent" }), getCachedThreadSummary: () => undefined,
+      turnRouting: {}, resolveThreadWorkspaceCwd: async () => tempDir,
+      startThread: async () => child,
+      startAssignedTurn: async () => {
+        if (stage === "refused") throw new Error("refused");
+        if (stage === "before acceptance") check();
+        setImmediate(() => {
+          if (stage === "after acceptance") check();
+          send({ backend: "codex", notification: { method: "turn/completed", params: {
+            threadId: child.threadId, turnId: child.turnId, turn: { id: child.turnId, status: "completed" },
+          } } } as AgentEvent);
+        });
+        return child;
+      },
+      onEvent: (listener: (event: AgentEvent) => void) => { send = listener; return () => {}; },
+    } as unknown as DesktopBackendRegistry;
+    const ticket = store.enqueue(lead.id);
+    const result = new DesktopAssignedAgents(host, store).dispatch(actor, "review", "Task", {}, "assigned_agent");
+    if (stage === "refused") await expect(result).rejects.toThrow("refused");
+    else await expect(result).resolves.toMatchObject(child);
+    store.release(ticket);
+    remote.release(remote.enqueue(lead.id, child));
+  } finally {
+    peer.close();
     db.close();
     removeTempStateDbDir(tempDir);
   }

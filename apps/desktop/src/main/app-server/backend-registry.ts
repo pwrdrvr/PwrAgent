@@ -5070,7 +5070,7 @@ export class DesktopBackendRegistry {
   async isThreadActiveForService({ backend, threadId }: {
     backend: AppServerBackendKind;
     threadId: string;
-  }): Promise<boolean> {
+  }, purpose?: "assigned"): Promise<boolean> {
     await this.subAgentStartupReconciliation;
     this.assertNotBootstrap("isThreadActiveForService");
     if (this.closed || (backend === "codex" && this.isCodexBootstrapDeferredFn())) {
@@ -5081,6 +5081,18 @@ export class DesktopBackendRegistry {
     if (isAcpBackendId(backend)) {
       const session = this.acpBackend.getSession(backend, threadId);
       return session !== undefined && session.archivedAt === undefined;
+    }
+    // Assigned workers are ordinary threads created by this owner. Check
+    // the exact binding on every reuse, without listing unrelated threads.
+    if (purpose === "assigned" && backend === "codex" && this.codexClient.readThreadSummary) {
+      try {
+        const summary = await this.codexClient.readThreadSummary(threadId);
+        return summary.archivedAt === undefined;
+      } catch (error) {
+        // Only an authoritative absence permits creating a replacement.
+        if (error instanceof Error && /thread not found:/i.test(error.message)) return false;
+        throw error;
+      }
     }
     const diagnostics = { callerReason: "federation-services" };
     const threads = await this.codexClient.listThreads({
