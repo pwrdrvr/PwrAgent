@@ -137,8 +137,16 @@ export function useDisclosurePressAnchor(options: {
   // control. Follow it, until the operator moves the list. The dock marks
   // its edge and reserve on the region (`selected-thread-dock-reserve.ts`),
   // and announces only a change at the top, so the region is watched.
+  //
+  // Attached to whichever list element is rendered: the list renders an
+  // empty-state paragraph instead while no project has loaded, so the
+  // element can arrive, or be replaced, after the first render.
+  const attachedRef = useRef<{ list: HTMLElement; detach: () => void } | undefined>(undefined);
   useEffect(() => {
     const list = listRef.current;
+    if (attachedRef.current?.list === list) return;
+    attachedRef.current?.detach();
+    attachedRef.current = undefined;
     const region = list ? topDockRegionOf(list) : null;
     if (!list || !region) return;
     const release = (): void => {
@@ -164,11 +172,18 @@ export function useDisclosurePressAnchor(options: {
     const dock = new MutationObserver(rehold);
     dock.observe(region, { attributes: true, attributeFilter: ["class", "style"] });
     for (const type of intents) list.addEventListener(type, release, { passive: true });
-    return () => {
-      dock.disconnect();
-      for (const type of intents) list.removeEventListener(type, release);
+    attachedRef.current = {
+      list,
+      detach: () => {
+        dock.disconnect();
+        for (const type of intents) list.removeEventListener(type, release);
+      },
     };
-  }, [listRef]);
+  });
+  useEffect(() => () => {
+    attachedRef.current?.detach();
+    attachedRef.current = undefined;
+  }, []);
 
   return (event) => {
     const list = event.currentTarget;
@@ -190,6 +205,11 @@ export function useDisclosurePressAnchor(options: {
         ? sectionDivider(projectHeaderRef.current(directoryKey)?.closest(".directory-row"), section)
         : null;
     } else if (control.classList.contains("directory-row__summary")) {
+      // With Meta or Shift held the header selects and does not fold.
+      if (event.metaKey || event.shiftKey) {
+        pendingRef.current = undefined;
+        return;
+      }
       find = () => (directoryKey ? projectHeaderRef.current(directoryKey) : undefined) ?? null;
     } else {
       const rowKey = control.closest<HTMLElement>("[data-thread-row-key]")?.dataset.threadRowKey;

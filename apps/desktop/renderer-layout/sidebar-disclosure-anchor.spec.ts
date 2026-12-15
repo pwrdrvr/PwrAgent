@@ -95,7 +95,7 @@ function violations(result: NonNullable<Awaited<ReturnType<typeof press>>>): str
   // rises when the press pushes the selected row out of view and its dock
   // appears; no scroll position draws it lower than the stack.
   const movesByDesign = (before.kind === "section" && !before.expanded && before.stuckToBottom)
-    || (after.stuckToBottom && moved < 0);
+    || (after.stuckToBottom && moved < 0 && -moved <= dock + 1);
   // A lane already at its top cannot scroll further up to hold a control
   // whose content above shrank (or at its bottom, down); there the control
   // only has to stay on screen.
@@ -236,6 +236,25 @@ const EXAMPLES: Array<{ name: string; spec: DisclosureModelCase; open: number[];
         project({ unpinned: 7, children: 1, childrenOpen: true, snoozed: 3, snoozedOpen: true }),
       ],
       selected: "p1-t9",
+    },
+    open: [2, 1, 0],
+    steps: [{ press: "section directory:/fixture/project-1 unpinned", x: 77, y: 52 }],
+  },
+  {
+    // The same press after the list first rendered empty, as while the
+    // directory index loads: following the dock needs listeners on the list
+    // element that arrives later, not the one present at mount.
+    name: "folding Unpinned above the kept selected row follows the dock after the list first rendered empty",
+    spec: {
+      projects: [
+        project({ pins: 1, unpinned: 14, children: 3, childrenOpen: true, settledOpen: true, snoozedOpen: true }),
+        project({ pins: 2, unpinned: 13, children: 3, settled: 6, snoozed: 3, unpinnedOpen: false, settledOpen: true }),
+        project({ pins: 2, unpinned: 4, children: 3, settled: 2, snoozed: 1, unpinnedOpen: false, settledOpen: true }),
+        project({ unpinned: 0, children: 3, childrenOpen: true, settled: 2, snoozed: 3, settledOpen: true, snoozedOpen: true }),
+        project({ unpinned: 7, children: 1, childrenOpen: true, snoozed: 3, snoozedOpen: true }),
+      ],
+      selected: "p1-t9",
+      startEmpty: true,
     },
     open: [2, 1, 0],
     steps: [{ press: "section directory:/fixture/project-1 unpinned", x: 77, y: 52 }],

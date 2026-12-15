@@ -371,7 +371,7 @@ const POST_DRAG_CLICK_SUPPRESS_MS = 150;
  * to render it before its scroll is dropped. A failed or rejected change must
  * not move the list on some unrelated later render.
  */
-const DIRECTORY_THREADS_COLLAPSE_ANCHOR_MS = 2000;
+const OPEN_FROM_BOTTOM_TIMEOUT_MS = 2000;
 
 const EMPTY_EXPANDED_DIRECTORY_THREAD_MODEL: PagedDirectoryPresentation = {
   unpinnedThreads: [],
@@ -708,12 +708,16 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
       return Math.round(list.scrollTop + restingTop - stuckTop);
     };
     const top = target();
-    list.addEventListener("scrollend", () => {
-      const sent = Math.max(0, Math.min(top, list.scrollHeight - list.clientHeight));
-      if (!divider.isConnected || Math.abs(list.scrollTop - sent) > 1) return;
-      const settled = target();
-      if (Math.abs(settled - list.scrollTop) > 1) list.scrollTo({ top: settled, behavior: "smooth" });
-    }, { once: true });
+    const sent = Math.max(0, Math.min(top, list.scrollHeight - list.clientHeight));
+    // A scroll that goes nowhere ends no scroll; a listener left waiting
+    // would answer some later one.
+    if (Math.abs(sent - list.scrollTop) > 1) {
+      list.addEventListener("scrollend", () => {
+        if (!divider.isConnected || Math.abs(list.scrollTop - sent) > 1) return;
+        const settled = target();
+        if (Math.abs(settled - list.scrollTop) > 1) list.scrollTo({ top: settled, behavior: "smooth" });
+      }, { once: true });
+    }
     list.scrollTo({ top, behavior: "smooth" });
   };
   // Opening Unpinned from where it sticks to the bottom of the list, below
@@ -726,7 +730,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
   useLayoutEffect(() => {
     const request = directoryThreadsOpenFromBottomRef.current;
     if (!request) return;
-    if (Date.now() - request.at > DIRECTORY_THREADS_COLLAPSE_ANCHOR_MS) {
+    if (Date.now() - request.at > OPEN_FROM_BOTTOM_TIMEOUT_MS) {
       directoryThreadsOpenFromBottomRef.current = undefined;
       return;
     }

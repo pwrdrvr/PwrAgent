@@ -1,4 +1,4 @@
-import { useState, type CSSProperties } from "react";
+import { useEffect, useState, type CSSProperties } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import {
   buildThreadIdentityKey,
@@ -79,6 +79,10 @@ function buildCase(spec: DisclosureModelCase) {
 
 function DisclosureCase({ spec }: { spec: DisclosureModelCase }) {
   const [state, setState] = useState(() => buildCase(spec));
+  const [loaded, setLoaded] = useState(!spec.startEmpty);
+  useEffect(() => {
+    if (!loaded) requestAnimationFrame(() => setLoaded(true));
+  }, [loaded]);
   const patchDirectory = (key: string, patch: Partial<NavigationDirectorySummary>) =>
     setState((current) => ({
       ...current,
@@ -92,8 +96,8 @@ function DisclosureCase({ spec }: { spec: DisclosureModelCase }) {
       <FixtureSidebar
         backends={[]}
         browseMode="directories"
-        directories={state.directories}
-        threads={state.threads}
+        directories={loaded ? state.directories : []}
+        threads={loaded ? state.threads : []}
         loading={false}
         selectedItemKey={selected ? buildThreadIdentityKey(selected.source, selected.id) : undefined}
         snoozeClockNow={NOW}
@@ -259,5 +263,5 @@ window.mountDisclosureCase = async (spec) => {
   const host = document.getElementById("root")!;
   root = createRoot(host);
   root.render(<DisclosureCase key={JSON.stringify(spec)} spec={spec} />);
-  await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  for (let frame = 0; frame < 4; frame++) await new Promise((resolve) => requestAnimationFrame(resolve));
 };

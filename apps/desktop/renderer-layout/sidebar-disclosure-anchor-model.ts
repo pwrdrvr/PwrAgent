@@ -19,6 +19,8 @@ export type DisclosureModelProject = {
 export type DisclosureModelCase = {
   projects: DisclosureModelProject[];
   selected?: string;
+  /** Render the list empty first, as while the directory index loads. */
+  startEmpty?: boolean;
 };
 
 /**
