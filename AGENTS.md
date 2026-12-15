@@ -95,7 +95,7 @@ Follow [local CPU checkout](docs/local-cpu-checkout.md) to reserve CPU capacity 
 
 ## Pull Requests, Releases, and Licenses
 
-- Before drafting or editing a PR title or description, or capturing or attaching PR media, read [docs/pull-request-guidance.md](docs/pull-request-guidance.md), `~/.codex/pr-style.md`, and the PR template. They hold the title scopes, the required before/after screenshots, and the `gh --attach` media rules.
+- Before opening or editing a PR or attaching media, read [docs/pull-request-guidance.md](docs/pull-request-guidance.md), `~/.codex/pr-style.md`, and the PR template. Prefer PwrAgent's PR tools (with `attachments`) over `gh` CLI; fall back to `gh` only when needed.
 - Before release/distribution work, read [docs/desktop-release-runbook.md](docs/desktop-release-runbook.md) for packaging, signing, notarization, publishing, and updates.
 - Before app/Dock icon, macOS packaging, actool/Xcode, or icon-compiling CI changes, read [docs/macos-app-icons.md](docs/macos-app-icons.md). Keep `mac.icon` on `build/icon.icon`; do not hand-build or restore a `.icns`. Packaging requires actool 26+ and icon changes require verification on the newest shipped macOS.
 - PwrDrvr LLC owns PwrAgent; keep first-party code MIT and preserve `LICENSE` and third-party disclosures. Before changing shipped dependencies (including fonts), licenses, license tooling/allowlists, embedded Git, or AppImage packaging, read [docs/third-party-license-notices.md](docs/third-party-license-notices.md): copyleft and source-available terms (GPL, AGPL, LGPL, BSL, SSPL, Commons Clause) are prohibited outside its scoped approvals, and adding an allowlist id is a legal decision.
