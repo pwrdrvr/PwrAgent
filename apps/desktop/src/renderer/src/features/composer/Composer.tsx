@@ -76,6 +76,7 @@ import {
   reviewWorkspacePullRequests,
 } from "../../../../shared/pull-request-review";
 import { hydrateComposerDraft } from "./composer-draft-hydration";
+import { findSharedSkillNames, isSharedSkillName } from "@pwragent/shared/skill-origin";
 import { resolveComposerThreadDestinations } from "./composer-thread-references";
 import { contextWindowMoonFace } from "./context-window-moon";
 import {
@@ -8807,13 +8808,17 @@ function useComposerController(props: ComposerProps) {
       resolvedInspection: ComposerReferenceInspection,
       resolvedText: string,
     ): ComposerTurnPayload => {
-      const turnSkills = listMentionedSkills(resolvedText, props.skills).filter(({ name }) => !hiddenSkills.has(name));
+      // Explicit chips already carry their path. A remaining bare label must
+      // never silently choose one of several projects at Send.
+      const sharedNames = findSharedSkillNames(props.skills);
+      const turnSkills = listMentionedSkills(resolvedText, props.skills).filter(({ name }) =>
+        !hiddenSkills.has(name) && !isSharedSkillName(sharedNames, name));
       // File-reference pills ride the outgoing text as `[@label](~/path)`
       // markdown appended after the typed draft — part of BOTH the display
       // text and the text input item, so the agent and the transcript see
       // the same message.
       const displayText = appendFileReferenceMarkdown(
-        hydrateSkillLabelsWithMarkdown(resolvedText.trim(), turnSkills),
+        hydrateSkillLabelsWithMarkdown(resolvedText.trim(), turnSkills, { preserveCode: true }),
         fileRefs,
       );
       const imageParts = attachments.map((attachment, index) => ({
@@ -18247,7 +18252,8 @@ function useComposerController(props: ComposerProps) {
               selectionRequest={composerSelectionRequest}
               editorDocument={editorDocument}
               skills={props.skills}
-              skillCatalogTargetKey={props.skillCatalogTargetKey}
+              skillPasteScope={skillPickerScope}
+              hydratePastedLinks={(text) => hydrateComposerDraft(text, props.skills, threadLinks, pullRequestLinks)}
               onEnsureSkillsLoaded={skillPickerLoadKey ? undefined : props.onEnsureSkillsLoaded}
               skillTokens={displaySkillTokens}
               hiddenSkillNames={hiddenSkillNames}
