@@ -1,4 +1,8 @@
-import { offlinePeerFailure } from "./federation-error";
+import { WireErrorCode as Code } from "@pwragent/shared/contracts/pwf3";
+import { typedNavigationCode } from "../../../shared/navigation-ipc-result";
+import {
+  legacyOffline, legacyBusy, legacyCursor, legacyContinuation, legacyAnchor, legacyPageKind,
+} from "./navigation-legacy-errors";
 import { parseThreadIdentityKey, buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import { federatedThreadIdentityKey } from "@pwragent/shared/contracts/federation";
 import type { FederationTarget } from "@pwragent/shared/contracts/federation";
@@ -37,6 +41,7 @@ export type NavigationPageState = {
   acceptedSequence?: number;
   stale: boolean;
   error?: string;
+  errorCode?: Code;
   /** Exact ancestry cannot supply presentation after a failed authority read. */
   ancestryWithdrawn?: boolean;
   rebaselineRequired?: boolean;
@@ -139,20 +144,20 @@ export function createNavigationPageState(request: NavigationQueryRequest): Navi
 
 export function beginNavigationPageRead(state: NavigationPageState): NavigationPageState {
   return { ...state, pendingSequence: state.pendingSequence + 1,
-    error: isNavigationPeerUnavailable(state.error) ? state.error : undefined };
+    error: isNavigationPeerUnavailable(state.error, state.errorCode) ? state.error : undefined,
+    errorCode: isNavigationPeerUnavailable(state.error, state.errorCode) ? state.errorCode : undefined };
 }
 
 /** Electron may preserve only the message when a typed peer error crosses IPC. */
-export function isNavigationPeerUnavailable(message: string | undefined): boolean {
-  return Boolean(message && (offlinePeerFailure(message)
-    || /Federation peer \S+ is not connected\./.test(message)
-    || message.includes("Target federation peer is not connected.")
-    || message.includes("FEDERATION_PEER_UNAVAILABLE")));
+export function isNavigationPeerUnavailable(message: string | undefined, code?: Code): boolean {
+  if (code !== undefined) return code === Code.ERR_PEER_OFFLINE || code === Code.ERR_PEER_DISCONNECTED;
+  return legacyOffline(message);
 }
 
 /** Busy replies report admission or a deadline, with no observation of the thread. */
-export function navigationReadWasBusy(message: string): boolean {
-  return message.includes("[navigation_busy]");
+export function navigationReadWasBusy(message: string, code?: Code): boolean {
+  if (code !== undefined) return code === Code.ERR_OVERLOADED_BUSY;
+  return legacyBusy(message);
 }
 
 function mergeEntries(
@@ -212,7 +217,7 @@ export function applyNavigationPage(params: {
 }): NavigationPageState {
   const { state, page, sequence, cursor } = params;
   if (sequence !== state.pendingSequence) return state;
-  if (page.protocol !== 2) throw new Error("Navigation query protocol 2 is required. Upgrade the owning instance.");
+  if (page.protocol !== 2) throw Object.assign(new Error("Navigation query protocol 2 is required. Upgrade the owning instance."), { code: Code.ERR_UPGRADE_REQUIRED });
   if (page.complete === Boolean(page.nextCursor)) {
     throw new Error("Navigation page has inconsistent continuation readiness.");
   }
@@ -226,7 +231,7 @@ export function applyNavigationPage(params: {
       || page.entries.length || page.directories?.length || page.modelGroups?.length) {
       throw new Error("Navigation range acknowledgment has no matching retained range.");
     }
-    return { ...state, acceptedSequence: sequence, stale: false, error: undefined, rebaselineRequired: false,
+    return { ...state, acceptedSequence: sequence, stale: false, error: undefined, errorCode: undefined, rebaselineRequired: false,
       page: { ...page, entries: previous.entries, directories: previous.directories,
         modelGroups: previous.modelGroups, rangeUnchanged: undefined } };
   }
@@ -235,7 +240,7 @@ export function applyNavigationPage(params: {
       || page.countsRevision !== previous.countsRevision || page.ownerEpoch !== previous.ownerEpoch) {
       throw new Error("Navigation unchanged response has no complete matching baseline.");
     }
-    return { ...state, acceptedSequence: sequence, stale: false, error: undefined,
+    return { ...state, acceptedSequence: sequence, stale: false, error: undefined, errorCode: undefined,
       page: navigationPagePredates(previous, page) ? { ...previous, observation: page.observation } : previous };
   }
   if (cursor) {
@@ -252,7 +257,7 @@ export function applyNavigationPage(params: {
     return {
       ...state,
       stale: false,
-      error: undefined,
+      error: undefined, errorCode: undefined,
       page: {
         ...page,
         rangeStart: previous.rangeStart ?? 0,
@@ -262,34 +267,28 @@ export function applyNavigationPage(params: {
       },
     };
   }
-  return { ...state, page, ownerRows: undefined, acceptedSequence: sequence, stale: false, error: undefined,
+  return { ...state, page, ownerRows: undefined, acceptedSequence: sequence, stale: false, error: undefined, errorCode: undefined,
     rebaselineRequired: false, ancestryWithdrawn: undefined };
 }
 
 export function isNavigationCursorExpired(error: unknown): boolean {
-  if (typeof error === "object" && error !== null && "code" in error && error.code === "navigation_cursor_expired") return true;
-  const message = error instanceof Error ? error.message : String(error);
-  return message.includes("navigation_cursor_expired") || message.includes("Navigation cursor expired");
+  const code = typedNavigationCode(error);
+  if (code !== undefined) return code === Code.ERR_CURSOR_EXPIRED;
+  return legacyCursor(error);
 }
 
 /** Continuation cursor rejected by owner or mismatched against the loaded generation. */
 export function isNavigationContinuationInvalid(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error);
-  if (message.includes("Navigation continuation does not match its loaded generation.")
-    || message.includes("Navigation continuation did not advance.")
-    || message.includes("Navigation range refresh did not advance.")) {
-    return true;
-  }
-  const invalidRequest = (typeof error === "object" && error !== null && "code" in error && error.code === "navigation_invalid_request")
-    || message.includes("navigation_invalid_request");
-  return invalidRequest && (message.includes("Navigation cursor") || message.includes("Navigation generation"));
+  const code = typedNavigationCode(error);
+  if (code !== undefined) return code === Code.ERR_CURSOR_EXPIRED || code === Code.ERR_INVALID_REQUEST;
+  return legacyContinuation(error);
 }
 
 /** Electron drops the typed code across IPC; the owner prefixes its message with it. */
 export function isNavigationAnchorMissing(error: unknown): boolean {
-  if (typeof error === "object" && error !== null && "code" in error && error.code === "navigation_anchor_missing") return true;
-  const message = error instanceof Error ? error.message : String(error);
-  return message.includes("navigation_anchor_missing");
+  const code = typedNavigationCode(error);
+  if (code !== undefined) return code === Code.ERR_ANCHOR_NOT_FOUND;
+  return legacyAnchor(error);
 }
 
 function navigationAnchorKey(anchor: NavigationQueryAnchor): string {
@@ -330,16 +329,6 @@ export type NavigationPageErrorKind =
   | "viewer-upgrade"
   | "read-failed";
 
-const RETAINED_BUDGET_PATTERN = /\bretained(?:-(?:page|memory))? budget\b/i;
-const VIEWER_UPGRADE_PATTERN =
-  /Upgrade (?:this instance|the viewer|this viewer|this window|the requesting PwrAgent instance)\b|This instance does not support [^\r\n]*\. Upgrade it\b/;
-const OWNER_UPGRADE_CODE_PATTERN =
-  /FederationNavigationUpgradeRequiredError:|\[navigation_upgrade_required\]|\bnavigation_upgrade_required:|does not support bounded navigation reads\. Upgrade that peer\b/;
-const OWNER_UPGRADE_PATTERN =
-  /Upgrade (?:the owning instance|that peer|the peer PwrAgent instance|the owner PwrAgent instance|the thread owner|that owner|the ancestor owner|this PwrAgent peer|the PwrAgent gateway|that instance|this owner)\b/;
-const ITEM_TOO_LARGE_PATTERN =
-  /\[navigation_item_too_large\]|\bnavigation_item_too_large:|exceeds the bounded response size\b/;
-
 /**
  * What a failed page read means to the operator, or nothing to report.
  *
@@ -352,21 +341,16 @@ const ITEM_TOO_LARGE_PATTERN =
  */
 export function navigationPageErrorKind(
   error: string | Error | undefined,
+  wireCode = typedNavigationCode(error),
 ): NavigationPageErrorKind | undefined {
-  if (!error) return undefined;
-  const message = typeof error === "string" ? error : error.message;
-  const code = typeof error === "object" && "code" in error && typeof error.code === "string"
-    ? error.code
-    : undefined;
-  if (!message && !code) return undefined;
-  if (code === "FEDERATION_PEER_UNAVAILABLE" || offlinePeerFailure(message)) return undefined;
-  if (code === "navigation_upgrade_required" || OWNER_UPGRADE_CODE_PATTERN.test(message)) return "owner-upgrade";
-  if (isNavigationPeerUnavailable(message)) return undefined;
-  if (RETAINED_BUDGET_PATTERN.test(message)) return "page-budget";
-  if (VIEWER_UPGRADE_PATTERN.test(message)) return "viewer-upgrade";
-  if (OWNER_UPGRADE_PATTERN.test(message)) return "owner-upgrade";
-  if (code === "navigation_item_too_large" || ITEM_TOO_LARGE_PATTERN.test(message)) return "item-too-large";
-  return "read-failed";
+  if (wireCode !== undefined) {
+    if (isNavigationPeerUnavailable(undefined, wireCode)) return undefined;
+    if (wireCode === Code.ERR_UPGRADE_REQUIRED) return "owner-upgrade";
+    if (wireCode === Code.ERR_ITEM_TOO_LARGE) return "item-too-large";
+    if (wireCode === Code.ERR_FLOW_CONTROL_EXCEEDED) return "page-budget";
+    return "read-failed";
+  }
+  return legacyPageKind(error);
 }
 
 const NAVIGATION_PAGE_ERROR_COPY: Record<NavigationPageErrorKind, string> = {
@@ -389,10 +373,11 @@ export function failNavigationPageRead(
 ): NavigationPageState {
   if (sequence !== state.pendingSequence) return state;
   const message = error instanceof Error ? error.message : String(error);
+  const errorCode = typedNavigationCode(error);
   const expired = isNavigationCursorExpired(error) || isNavigationAnchorMissing(error);
   const ancestryWithdrawn = state.ancestryWithdrawn
-    || (state.request.query.kind === "exact" && state.request.query.ancestryScope === "directory" && !navigationReadWasBusy(message));
-  return { ...state, stale: Boolean(state.page), error: message, rebaselineRequired: state.rebaselineRequired || expired,
+    || (state.request.query.kind === "exact" && state.request.query.ancestryScope === "directory" && !navigationReadWasBusy(message, errorCode));
+  return { ...state, stale: Boolean(state.page), error: message, errorCode, rebaselineRequired: state.rebaselineRequired || expired,
     ...(ancestryWithdrawn ? { ancestryWithdrawn } : {}) };
 }
 
