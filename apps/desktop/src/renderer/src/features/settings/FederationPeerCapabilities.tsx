@@ -36,6 +36,8 @@ const FEDERATION_CAPABILITY_LABELS: Record<FederationCapability, string> = {
   messaging_original_attachments_v1: "export original messaging attachments",
   pwrsnap_connection: "read PwrSnap availability",
   gateway_relay: "reach sibling instances",
+  // Directory split-horizon negotiation; grants no remote action of its own.
+  peer_directory_split_horizon_v1: "",
   remote_pty: "remote terminal protocol",
   // Protocol support only; the receiver-permissions line says whether the
   // peer allows it.
