@@ -55,6 +55,7 @@ export const PWRAGENT_THREAD_INSPECTION_OPERATION_NAMES = [
   "read_thread",
   "get_thread_status",
   "attach_thread_pull_request",
+  "detach_thread_pull_request",
   "check_thread_pull_request_status",
   "watch_thread_pull_request",
   "rename_current_thread",
@@ -591,6 +592,40 @@ export type AttachThreadPullRequestResult = {
   prs: PrSummary[];
 };
 
+export type DetachThreadPullRequestToolArgs = {
+  /**
+   * Defaults to the invoking PwrAgent thread's backend when omitted.
+   */
+  backend?: AppServerBackendKind;
+  /**
+   * Defaults to the invoking PwrAgent thread id when omitted.
+   */
+  threadId?: ThreadIdentifier;
+  /**
+   * Full PR/MR URL. Supports GitHub/GHE `/pull/<number>` and GitLab
+   * `/merge_requests/<number>` URL shapes.
+   */
+  url?: string;
+  /** Forge host, e.g. github.com, ghe.example.com, gitlab.example.com. */
+  provider?: string;
+  /** Repo owner or group. For nested GitLab groups, use the slash-separated group path. */
+  org?: string;
+  repo?: string;
+  /**
+   * PR/MR number. If provider/org/repo are omitted, the implementation may
+   * infer them when the thread has one matching attachment or inferable repo.
+   */
+  number?: number;
+};
+
+export type DetachThreadPullRequestToolResult = {
+  backend: AppServerBackendKind;
+  threadId: ThreadIdentifier;
+  pr: PrSummary;
+  prs: PrSummary[];
+  detachedPrKeys: string[];
+};
+
 export type CheckThreadPullRequestStatusToolArgs = {
   /**
    * Defaults to the invoking PwrAgent thread's backend when omitted.
@@ -738,8 +773,13 @@ export type WatchThreadPullRequestToolArgs = {
   backend?: AppServerBackendKind;
   /** Defaults to the invoking PwrAgent thread id when omitted. */
   threadId?: ThreadIdentifier;
-  /** Full PR/MR URL. Omit only when the thread has exactly one attached PR. */
+  /** Full PR/MR URL. Omit only when the thread has exactly one attached PR or number is provided. */
   url?: string;
+  /**
+   * PR/MR number in this thread's primary workspace repository. When not yet
+   * attached, PwrAgent verifies and attaches the primary-repo PR before arming.
+   */
+  number?: number;
   /**
    * Events that should wake the thread. Defaults to both success and failure.
    * Add merged and/or closed to also wake when the PR reaches a terminal state.
@@ -817,11 +857,22 @@ export type WatchThreadPullRequestReason =
   | "outcome_already_final"
   | "pr_terminal";
 
+export type WatchThreadPullRequestAutoAttached = {
+  prKey: string;
+  prUrl: string;
+  prNumber: number;
+  provider: string;
+  org: string;
+  repo: string;
+};
+
 export type WatchThreadPullRequestResult = {
   /** The CI watch, when success or failure was requested. */
   watch?: ThreadPullRequestWatchSummary;
   /** The merge/close watch, when merged or closed was requested. */
   terminalWatch?: ThreadPullRequestWatchSummary;
+  /** Present when PwrAgent found and attached a primary-repo PR on the fly. */
+  autoAttached?: WatchThreadPullRequestAutoAttached;
   currentOutcome?: ThreadPullRequestWatchEvent;
   /** Present when the PR is already merged or closed. */
   terminal?: PullRequestTerminalDetails;
@@ -1234,6 +1285,7 @@ export type PwrAgentThreadInspectionToolArgsByOperation = {
   read_thread: ReadThreadToolArgs;
   get_thread_status: GetThreadStatusToolArgs;
   attach_thread_pull_request: AttachThreadPullRequestToolArgs;
+  detach_thread_pull_request: DetachThreadPullRequestToolArgs;
   check_thread_pull_request_status: CheckThreadPullRequestStatusToolArgs;
   watch_thread_pull_request: WatchThreadPullRequestToolArgs;
   rename_current_thread: RenameCurrentThreadToolArgs;
@@ -1301,6 +1353,9 @@ export type PwrAgentThreadInspectionResponse =
           }
         | {
             pullRequestReference: AttachThreadPullRequestResult;
+          }
+        | {
+            pullRequestDetach: DetachThreadPullRequestToolResult;
           }
         | {
             pullRequestStatus: CheckThreadPullRequestStatusResult;

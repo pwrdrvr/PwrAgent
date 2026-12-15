@@ -351,7 +351,8 @@ describe("Codex catalog dynamic tool dispatch", () => {
       const operations = [
         { name: "start_review", args: { target: { type: "pullRequest", url }, afterReview: "auto-fix" }, permission: "tools.thread_orchestration" },
         { name: "get_thread_status", args: {}, permission: "tools.thread_inspection" },
-        { name: "attach_thread_pull_request", args: { url }, permission: "tools.thread_orchestration" },
+        { name: "attach_thread_pull_request", args: { url }, permission: "tools.thread_inspection" },
+        { name: "detach_thread_pull_request", args: { url }, permission: "tools.thread_inspection" },
         { name: "watch_thread_pull_request", args: { url, notifyOn: ["success", "failure"] }, permission: "tools.thread_inspection" },
         { name: "watch_thread_pull_request", args: { action: "watch", url }, permission: "tools.thread_inspection" },
         { name: "watch_thread_pull_request", args: { action: "cancel", watchId: "fixture-watch" }, permission: "tools.thread_inspection" },

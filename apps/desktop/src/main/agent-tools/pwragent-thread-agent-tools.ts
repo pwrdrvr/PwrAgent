@@ -157,6 +157,7 @@ export function buildPwrAgentThreadToolRouter(
 /** Operations advertised only in the unified namespace, never the frozen
  * pwragent_threads one. */
 export const PWRAGENT_ONLY_THREAD_OPERATIONS: ReadonlySet<PwrAgentThreadInspectionOperationName> = new Set([
+  "detach_thread_pull_request",
   "manage_thread_reactions",
   "manage_thread_dependencies",
   "schedule_follow_up",
@@ -261,10 +262,12 @@ function descriptionForOperation(
       return "Read compact status and metadata for a PwrAgent thread. Results include linked directories, repository groups, pull requests, PR automation, pending handoffs, and workspace moves. They also list approvals the operator has not answered. Follow pendingApprovalGuidance when a call waits on one. Omit backend and threadId for the current thread. Pass instanceId for a known remote thread. Follow the returned prAutomation.guidance. Reading this status does not start or convert an Auto-fix repair turn. autoFixActive only reports whether the inspected thread owns automatic monitoring. Monitoring ownership does not mean another agent is repairing the PR. The current turn is a repair turn only when PwrAgent started it with an Auto-fix PR event. During such a turn, continue only the reported repair and ignore unrelated prior context unless the user added it. When autoFixActive is true without such an event, avoid duplicate polling and follow the returned guidance. When it is false, do not assume PwrAgent will dispatch a repair turn.";
     case "attach_thread_pull_request":
       return "Attach a pull request reference to a PwrAgent thread. Omit backend and threadId for the current thread. Use this when automatic branch discovery cannot find the PR. Pass a URL, a full provider identity, or a number for one inferable repository.";
+    case "detach_thread_pull_request":
+      return "Detach a pull request reference from a PwrAgent thread and cancel its active PR watches. Omit backend and threadId for the current thread. Pass a URL, a full provider identity, or a number matching an attached PR or inferable repository.";
     case "check_thread_pull_request_status":
       return "Check GitHub pull request or GitLab merge request status through the matching PwrAgent provider. Use this instead of a shell command. Omit backend and threadId for the current thread. The result includes freshness, providerAvailability (CLI availability and last GitLab error), and prAutomation state. GitLab remotes on gitlab.com and gitlab.* hosts are discovered automatically. Explicit MR URLs support other GitLab hosts. Follow the returned prAutomation.guidance. Calling this tool does not start or convert an Auto-fix repair turn. autoFixActive only reports whether the inspected thread owns automatic monitoring. Monitoring ownership does not mean another agent is repairing the PR. The current turn is a repair turn only when PwrAgent started it with an Auto-fix PR event. During such a turn, continue only the reported repair and ignore unrelated prior context unless the user added it. When autoFixActive is true without such an event, avoid duplicate polling and follow the returned guidance. When it is false, do not assume PwrAgent will dispatch a repair turn. Use watch_thread_pull_request when the thread must also wake after success.";
     case "watch_thread_pull_request":
-      return "Create a durable, one-time watch for an attached pull request. success and failure wake the thread after CI success, early failure, or a merge conflict at the current head. The oldest duplicate CI watch receives the result. merged and closed wake the thread when the PR merges or closes without merge. A merged watch also wakes the thread, and ends, when a merge queue removes the PR without merging it. Pushes and CI results do not end that watch. Each watching thread receives the wake. It reports the merge method (merge, squash, rebase, or unknown), merge commit SHA, merger, time, and base branch. Request merged and closed when this thread must release resources after the PR lands, such as a Boat sandbox. Only a primary-workspace PR is eligible. A merged or closed PR returns currentOutcome and terminal details without a new watch. Omit backend and threadId for the current thread. Omit url only when one eligible PR exists. armed true means every requested event has a waiting watch (reason armed or already_armed). If armed is false, read message: outcome_already_final means checks already finished at this head. PwrAgent records its own rerun_failed_ci_jobs re-runs, so the replaced attempt cannot fire the watch. For a re-run started elsewhere, pass waitForNextResult: true. After creation, end the turn. Do not poll CI or create a monitor. Auto-fix PR handles failure wake-ups for new pushes without a duplicate turn. Pass action list to read this thread's waiting watches and their watchId values. Pass action cancel with a watchId to stop one watch.";
+      return "Create a durable, one-time watch for a pull request in this thread's primary workspace. Pass url or number when the PR is not attached yet. PwrAgent verifies it on the forge and attaches it automatically. The result explains how to cancel and detach if it matched the wrong PR. success and failure wake the thread after CI success, early failure, or a merge conflict at the current head. The oldest duplicate CI watch receives the result. merged and closed wake the thread when the PR merges or closes without merge. A merged watch also wakes the thread, and ends, when a merge queue removes the PR without merging it. Pushes and CI results do not end that watch. Each watching thread receives the wake. It reports the merge method (merge, squash, rebase, or unknown), merge commit SHA, merger, time, and base branch. Request merged and closed when this thread must release resources after the PR lands, such as a Boat sandbox. Only a primary-workspace PR is eligible. A merged or closed PR returns currentOutcome and terminal details without a new watch. Omit backend and threadId for the current thread. Omit url and number only when one eligible PR is already attached. armed true means every requested event has a waiting watch (reason armed or already_armed). If armed is false, read message: outcome_already_final means checks already finished at this head. PwrAgent records its own rerun_failed_ci_jobs re-runs, so the replaced attempt cannot fire the watch. For a re-run started elsewhere, pass waitForNextResult: true. After creation, end the turn. Do not poll CI or create a monitor. Auto-fix PR handles failure wake-ups for new pushes without a duplicate turn. Pass action list to read this thread's waiting watches and their watchId values. Pass action cancel with a watchId to stop one watch.";
     case "rename_current_thread":
       return "Rename the PwrAgent thread running this turn, including an ordinary coding thread. Use when the user asks to rename this thread. Choose a concise title from the conversation when no title is supplied. The calling thread is resolved automatically. The rename applies immediately and appears in the notification rail. No additional approval is required. Do not overwrite a user-set title without a request. This does not rename an attached messaging topic or conversation. Use rename_current_messaging_conversation for that.";
     case "manage_thread_reactions":
@@ -759,6 +762,47 @@ function inputSchemaForOperation(
           },
         },
       };
+    case "detach_thread_pull_request":
+      return {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          backend: {
+            type: "string",
+            description:
+              "Backend that owns the thread. Defaults to the invoking thread's backend.",
+          },
+          threadId: {
+            type: "string",
+            description:
+              "Thread id to detach the PR reference from. Defaults to the invoking PwrAgent thread id.",
+          },
+          url: {
+            type: "string",
+            description:
+              "Full PR/MR URL, for example https://github.com/org/repo/pull/123 or https://gitlab.example.com/group/repo/-/merge_requests/123.",
+          },
+          provider: {
+            type: "string",
+            description:
+              "Forge host such as github.com, ghe.example.com, or gitlab.example.com. Required when url is omitted unless it can be inferred from the thread.",
+          },
+          org: {
+            type: "string",
+            description:
+              "Repo owner or group. For nested GitLab groups, use the slash-separated group path.",
+          },
+          repo: {
+            type: "string",
+          },
+          number: {
+            type: "integer",
+            minimum: 1,
+            description:
+              "PR/MR number. May be used alone when it matches one attached PR or one inferable repository.",
+          },
+        },
+      };
     case "check_thread_pull_request_status":
       return {
         type: "object",
@@ -821,7 +865,13 @@ function inputSchemaForOperation(
           url: {
             type: "string",
             description:
-              "Full PR/MR URL attached to the primary workspace. Omit only when the thread has exactly one eligible pull request.",
+              "Full PR/MR URL in the primary workspace repository. If not yet attached, PwrAgent verifies and attaches it automatically. Omit url and number only when the thread has exactly one eligible attached pull request.",
+          },
+          number: {
+            type: "integer",
+            minimum: 1,
+            description:
+              "PR/MR number in the thread's primary workspace repository. If not yet attached, PwrAgent verifies and attaches it automatically.",
           },
           notifyOn: {
             type: "array",

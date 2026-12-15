@@ -91,7 +91,7 @@ const DEPENDENCY_WAIT_GUIDANCE =
 
 export const MONITOR_JOB_SUGGESTION =
   "PwrAgent System - Monitor Job Suggestion: You appear to be repeatedly checking a long-running task. "
-  + "For an attached PR, first check PwrAgent's PR automation guidance and use watch_thread_pull_request when applicable. "
+  + "For a PR in this thread's repository, call watch_thread_pull_request (pass url or number if it is not attached yet — PwrAgent verifies and attaches primary-repo PRs automatically, or attach with attach_thread_pull_request) after checking PwrAgent's PR automation guidance. "
   + DEPENDENCY_WAIT_GUIDANCE
   + "Use schedule_follow_up when only a time determines the next check. "
   + "For work without a built-in wait, consider using create_monitor_delegation to avoid repeatedly waking this parent model and paying for its accumulated context. "
@@ -108,7 +108,7 @@ export const TIGHT_POLLING_SUGGESTION =
   + "Stop tight-polling with tiny yield_time_ms values (<= 5000 ms, such as 1, 100, or 1000 ms). "
   + "If a local command or Code Mode cell should finish soon, pass a large yield_time_ms (60000-300000 ms) and back off instead of polling rapidly. "
   + "For longer waits, register a durable wait and end this turn: "
-  + "for an attached PR, check PwrAgent's PR automation guidance and use watch_thread_pull_request when applicable. "
+  + "for a PR in this thread's repository, check PwrAgent's PR automation guidance and call watch_thread_pull_request (pass url or number if not yet attached, or attach with attach_thread_pull_request). "
   + DEPENDENCY_WAIT_GUIDANCE
   + "Use schedule_follow_up when only a time determines the next check. "
   + "For work without a built-in wait, use create_monitor_delegation with durable command, log, or status targets (never parent-local session or cell IDs). "
@@ -121,7 +121,7 @@ export const TIGHT_POLLING_SUGGESTION =
 export const CLAUDE_MONITOR_JOB_SUGGESTION =
   "PwrAgent System - Monitor Job Suggestion: This command waits on CI or polls a long-running task. "
   + "Each Monitor event or background-task notification wakes this model with its whole context. "
-  + "For this thread's PR, call PwrAgent's watch_thread_pull_request instead; it wakes this thread once, on success or failure. "
+  + "For a PR in this thread's repository, call PwrAgent's watch_thread_pull_request instead (pass url or number if not attached yet — PwrAgent attaches primary-repo PRs automatically); it wakes this thread once, on success or failure. "
   + DEPENDENCY_WAIT_GUIDANCE
   + "Use schedule_follow_up when only a time determines the next check. "
   + "For work without a built-in wait, call create_monitor_delegation. For cloud work, first verify read-only status tools through search_mcp_tools (for example Boat list_sandboxes/read_file, never exec), then include the selected connectionId and durable cloud identifiers in the task. "

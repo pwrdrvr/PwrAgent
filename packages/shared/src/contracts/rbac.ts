@@ -852,7 +852,8 @@ export type MessagingDynamicToolCategory =
  *         (model, reasoning, fast mode, rename, execution mode) and is gated
  *         PER FIELD via `permissionsForThreadMutation`, at parity with the
  *         status-card buttons (including the Full Access danger gate).
- *       · `attach_thread_pull_request` is a write → `tools.thread_orchestration`.
+ *       · `attach_thread_pull_request` and `detach_thread_pull_request` manage
+ *         PR attachments alongside `watch_thread_pull_request` → `tools.thread_inspection`.
  *       · `mark_project_read` changes seen state → `thread.control.organize`.
  *       · `manage_thread_reactions` inspects/edits emoji reactions →
  *         `thread.control.organize`.
@@ -905,8 +906,8 @@ export function permissionForDynamicTool(
         // the calling thread: the follow-up's permission.
         return "thread.control.schedule";
       }
-      if (tool === "attach_thread_pull_request") {
-        return "tools.thread_orchestration";
+      if (tool === "attach_thread_pull_request" || tool === "detach_thread_pull_request") {
+        return "tools.thread_inspection";
       }
       return "tools.thread_inspection";
     case "forge":

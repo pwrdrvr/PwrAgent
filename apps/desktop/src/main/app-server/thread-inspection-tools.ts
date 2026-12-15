@@ -547,6 +547,14 @@ export class ThreadInspectionTools {
       });
     }
 
+    if (request.operation === "detach_thread_pull_request") {
+      return await this.forgeToolBridge.handleDetachThreadPullRequestInspectionRequest({
+        ...request.args,
+        backend: request.args.backend ?? request.context.backend,
+        threadId: request.args.threadId ?? request.context.threadId,
+      });
+    }
+
     if (request.operation === "check_thread_pull_request_status") {
       if (!this.forgeToolBridge.pullRequestStatusTool) {
         return {
