@@ -148,6 +148,13 @@ export function clientSignatureInput(thFull: Bytes, clientPeer: Peer): Buffer {
   );
 }
 
+// Keep only negotiated fields. Callers may pass richer objects and refresh
+// their profile maps while a handshake is in flight.
+function snapshotNegotiation({ features, scopes, profiles }: Negotiation) {
+  check(profiles.size <= 512, "too many profiles");
+  return { features, scopes, profiles: new Map(profiles) };
+}
+
 function validateInit(init: ClientInit): void {
   check(init.version === 3);
   fixed(init.ephemeral);
@@ -375,7 +382,8 @@ export function initiate(identity: Identity, offer: Negotiation, pinned: Pin, ke
   let saved: ClientInit;
   try {
     hybrid = kem?.generate();
-    init = { ...offer, ...header(offer.features, secret, hybrid?.publicKey) };
+    const offered = snapshotNegotiation(offer);
+    init = { ...offered, ...header(offered.features, secret, hybrid?.publicKey) };
     validateInit(init);
     saved = structuredClone(init);
   } catch (error) {
@@ -414,21 +422,21 @@ export function initiate(identity: Identity, offer: Negotiation, pinned: Pin, ke
 
 export function respond(identity: Identity, init: ClientInit, selection: Negotiation, kem?: HybridKem) {
   validateInit(init);
-  validateSelection(init, selection);
+  const selected = snapshotNegotiation(selection);
+  validateSelection(init, selected);
   check(!!init.pq === !!kem, "hybrid mismatch");
   const hybrid = kem?.encapsulate(fixed(init.pq!, 1184));
   const secret = randomBytes(32);
   let keys: ReturnType<typeof schedule> | undefined;
   try {
-    const server = header(selection.features, secret, hybrid?.ciphertext);
+    const server = header(selected.features, secret, hybrid?.ciphertext);
     const th = hash(transcript(init, server));
     const state = schedule(secret, init.ephemeral, th, hybrid?.secret);
     keys = state;
-    const selected = structuredClone(selection);
     const sigS = identity.sign(serverSignatureInput(th, identity, selected.profiles, selected.scopes));
     const payload = encodeServerAuthPayload({
       peer: identity,
-      profiles: new Map(selected.profiles),
+      profiles: selected.profiles,
       scopes: selected.scopes,
       signature: sigS,
     });

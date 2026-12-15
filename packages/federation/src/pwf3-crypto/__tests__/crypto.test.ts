@@ -56,6 +56,38 @@ it("constant-time Elligator 2 matches exact GF(2^255-19) mathematical oracle acr
   }), { numRuns: 100 });
 });
 
+it("keeps the original offer when profiles refresh before serialization", () => {
+  const profiles = new Map(offer.profiles);
+  const client = crypto.initiate(viewer, { ...offer, profiles }, host);
+  try {
+    profiles.clear();
+    const wire = crypto.decodeClientInit(crypto.encodeClientInit(client.init));
+    expect(wire.profiles).toEqual(offer.profiles);
+  } finally {
+    client.cancel();
+  }
+});
+
+it("does not traverse unrelated peer rows on reconnect", () => {
+  let visits = 0;
+  const peers = [{ get id() { visits++; return "other"; } }];
+  const offered = { ...offer, peers };
+  const selected = { ...selection, peers, profiles: new Map(selection.profiles) };
+  const client = crypto.initiate(viewer, offered, host);
+  const server = crypto.respond(host, client.init, selected);
+  selected.profiles.clear();
+  const { finish, session } = client.accept(server.reply);
+  const accepted = server.complete({ finish, pins: [viewer] });
+  try {
+    expect(accepted.profiles).toEqual(selection.profiles);
+    expect(session.profiles).toEqual(accepted.profiles);
+    expect(visits).toBe(0);
+  } finally {
+    session.zeroize();
+    accepted.zeroize();
+  }
+});
+
 it("authenticates both identities, permits legitimate version narrowing, and flags GRANT_RENEW on pin narrowing", () => {
   const client = crypto.initiate(viewer, offer, host);
   const server = crypto.respond(host, client.init, selection);
