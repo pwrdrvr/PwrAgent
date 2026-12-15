@@ -223,7 +223,6 @@ function hasAnyWord(terms: ReadonlySet<string>, text: string): boolean {
 }
 
 // Short CLI-style searches otherwise tie with stack and Factory operations.
-// Keep qualified queries (e.g. "create PR stack") in the general ranker.
 const prActions = new Map([
   ["view", "get_pull_request"],
   ["list", "list_pull_requests"],
@@ -241,6 +240,31 @@ function preferredPrTool(query: string): string | undefined {
   if (match) return prActions.get(match[1].toLowerCase());
   const action = /^(\w+)\s+(?:pr|mr|pull request|merge request)$/i.exec(query.trim());
   return action ? prActions.get(action[1].toLowerCase()) : undefined;
+}
+
+// A stack name alone asks for the catalog. Restrict the vocabulary so a
+// restack, merge, operation status or unrelated stack trace keeps its intent.
+const stackReadWords = new Set(words(
+  "stack stacks stacked gh github pr prs pull request requests get read view show list inspect find this current order layer layers status health branches catalog",
+));
+
+function preferredStackTool(terms: string[]): string | undefined {
+  if (!terms.some(term => term === "stack" || term === "stacks" || term === "stacked")) return undefined;
+  if (terms.every(term => stackReadWords.has(term) || /^\d+$/.test(term))) return "list_stacks";
+  const action = terms.join(" ");
+  if (/^(?:create|register) (?:github )?(?:pr |pull request )?stack$/.test(action)) return "create_pull_request_stack";
+  if (action === "gh stack create") return "create_pull_request_stack";
+  if (action === "publish stack layer") return "publish_stack_layer";
+  if (action === "plan stack operation") return "plan_stack_operation";
+  if (action === "apply stack operation") return "apply_stack_operation";
+  if (/^(?:manage|undo|abort|continue) stack operation$/.test(action)) return "manage_stack_operation";
+  return undefined;
+}
+
+function isLocalDiff(terms: ReadonlySet<string>): boolean {
+  return terms.has("diff")
+    && hasAnyWord(terms, "git local unstaged staged cached")
+    && !hasAnyWord(terms, "pr mr pull merge github gitlab");
 }
 
 function preferredWaitTool(query: string): string | undefined {
@@ -331,13 +355,6 @@ function rankPwrAgentTools<T extends { name: string; description: string }, Defi
   // A named tool is a request, not a ranking hint. The 2026-10-01 Voice
   // manager turn asked for four names with limit 2, got two, then spent six
   // more searches recovering the rest. The limit caps only ranked matches.
-  // A short PR action identifies a single operation. Never substitute a
-  // Factory or stack mutation when that operation is missing from the catalog.
-  const prTool = preferredPrTool(query);
-  if (prTool) {
-    const match = tools.find((tool) => tool.name === prTool);
-    return match ? [definitionFor(match, "ranked")] : [];
-  }
   const requested = exactToolNames(query);
   const exact = new Map<string, T[]>(requested.map((name) => [name, []]));
   const remaining: T[] = [];
@@ -353,7 +370,19 @@ function rankPwrAgentTools<T extends { name: string; description: string }, Defi
   const bounded = Math.min(5, Math.max(1, Number.isFinite(limit) ? Math.trunc(limit) : 3));
   if (result.length >= bounded) return result;
 
-  const terms = [...new Set(words(query))];
+  const tokens = words(query);
+  const uniqueTerms = new Set(tokens);
+  if (!result.length) {
+    // A specific intent must never fall through to a different operation
+    // when its tool is missing from the live catalog.
+    const target = preferredPrTool(query) ?? preferredStackTool(tokens);
+    if (target) {
+      const match = remaining.find(tool => tool.name === target);
+      return match ? [definitionFor(match, "ranked")] : [];
+    }
+    if (isLocalDiff(uniqueTerms)) return [];
+  }
+  const terms = [...uniqueTerms];
   const runtimeModelDiscovery = isRuntimeModelDiscoveryQuery(query);
   const preferred = preferredWaitTool(query);
   const ranked = remaining.filter((tool) => !runtimeModelDiscovery || describesRuntimeModelDiscovery(tool)).map((tool) => {
