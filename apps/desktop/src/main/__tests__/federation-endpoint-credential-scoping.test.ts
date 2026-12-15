@@ -290,12 +290,12 @@ describe("federation endpoint credential scoping", () => {
       handleClientConnectionFailure: (error: unknown) => void;
       reconnectTimer?: ReturnType<typeof setTimeout>;
       parked: boolean;
-      disconnectAdvertisedPeers: () => void;
+      disconnectAdvertisedPeers: () => { published: Set<string>; directoryChanged: boolean };
     };
     for (const [endpoints, parks] of [[["wss://federation.example.com"], true], [["wss://federation.example.com", "ws://192.168.1.20:47830"], false]] as const) {
       for (const error of [new CloudflareSignInRequiredError(), new CloudflareAccessRefusedError("federation.example.com")]) {
         const harness = createHarness([...endpoints]) as Parking;
-        harness.disconnectAdvertisedPeers = () => undefined;
+        harness.disconnectAdvertisedPeers = () => ({ published: new Set(), directoryChanged: false });
         harness.handleClientConnectionFailure(error);
         // Signing in or importing a setup file restarts the runtime, which dials again.
         expect(harness.parked).toBe(parks);
@@ -311,7 +311,7 @@ describe("federation endpoint credential scoping", () => {
     const runtime = createHarness([cloudflareEndpoint.value]) as CredentialHarness & {
       cloudflareSignInRequiredEndpoint?: string;
       handleClientConnectionFailure: (error: unknown) => void;
-      disconnectAdvertisedPeers: () => void;
+      disconnectAdvertisedPeers: () => { published: Set<string>; directoryChanged: boolean };
       setAgentEventPublisher: DesktopFederationRuntime["setAgentEventPublisher"];
       health: DesktopFederationRuntime["health"];
       setCloudflareSignInPending: DesktopFederationRuntime["setCloudflareSignInPending"];
@@ -320,7 +320,7 @@ describe("federation endpoint credential scoping", () => {
       readClientEnrollment: () => undefined;
       activeCelestialAssignments: () => [];
     };
-    runtime.disconnectAdvertisedPeers = () => undefined;
+    runtime.disconnectAdvertisedPeers = () => ({ published: new Set(), directoryChanged: false });
     const config = runtime.readRuntimeConfig();
     runtime.readRuntimeConfig = () => ({ ...config, mode: "client", gatewayEndpoints: [cloudflareEndpoint.value] });
     runtime.visiblePeers = () => [];
@@ -362,7 +362,7 @@ describe("federation endpoint credential scoping", () => {
       signIn.signInGrant.mockResolvedValue({ signedInAt: expiresAt - 336 * 60 * 60_000, expiresAt });
       const runtime = createHarness([cloudflareEndpoint.value]) as CredentialHarness & {
         handleClientConnectionFailure: (error: unknown) => void;
-        disconnectAdvertisedPeers: () => void;
+        disconnectAdvertisedPeers: () => { published: Set<string>; directoryChanged: boolean };
         setAgentEventPublisher: DesktopFederationRuntime["setAgentEventPublisher"];
         health: DesktopFederationRuntime["health"];
         setCloudflareSignInPending: DesktopFederationRuntime["setCloudflareSignInPending"];
@@ -371,7 +371,7 @@ describe("federation endpoint credential scoping", () => {
         readClientEnrollment: () => undefined;
         activeCelestialAssignments: () => [];
       };
-      runtime.disconnectAdvertisedPeers = () => undefined;
+      runtime.disconnectAdvertisedPeers = () => ({ published: new Set(), directoryChanged: false });
       const config = runtime.readRuntimeConfig();
       runtime.readRuntimeConfig = () => ({ ...config, mode: "client", gatewayEndpoints: [cloudflareEndpoint.value] });
       runtime.visiblePeers = () => [];
@@ -459,11 +459,11 @@ describe("federation endpoint credential scoping", () => {
     const runtime = createHarness([cloudflareEndpoint.value]) as CredentialHarness & {
       cloudflareSignInRequiredEndpoint?: string;
       handleClientConnectionFailure: (error: unknown) => void;
-      disconnectAdvertisedPeers: () => void;
+      disconnectAdvertisedPeers: () => { published: Set<string>; directoryChanged: boolean };
       setAgentEventPublisher: DesktopFederationRuntime["setAgentEventPublisher"];
       setCloudflareSignInPending: DesktopFederationRuntime["setCloudflareSignInPending"];
     };
-    runtime.disconnectAdvertisedPeers = () => undefined;
+    runtime.disconnectAdvertisedPeers = () => ({ published: new Set(), directoryChanged: false });
     const publish = vi.fn();
     runtime.setAgentEventPublisher(publish);
     runtime.handleClientConnectionFailure(new CloudflareAccessRefusedError("federation.example.com"));
@@ -479,9 +479,9 @@ describe("federation endpoint credential scoping", () => {
     const runtime = createHarness(["wss://federation.example.com"]) as CredentialHarness & {
       cloudflareClientConnection: (endpoint: string) => { state: string; detail?: string };
       handleClientConnectionFailure: (error: unknown) => void;
-      disconnectAdvertisedPeers: () => void;
+      disconnectAdvertisedPeers: () => { published: Set<string>; directoryChanged: boolean };
     };
-    runtime.disconnectAdvertisedPeers = () => undefined;
+    runtime.disconnectAdvertisedPeers = () => ({ published: new Set(), directoryChanged: false });
     expect(runtime.cloudflareClientConnection("wss://federation.example.com").state).toBe("disconnected");
     await runtime.connectClient("wss://federation.example.com");
     expect(runtime.cloudflareClientConnection("wss://federation.example.com/").state).toBe("connected");
