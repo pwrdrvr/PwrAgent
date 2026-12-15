@@ -90,6 +90,7 @@ export class HeadlessAutomationTurns {
   }
 
   async startAutomationHeadlessTurn(params: {
+    routing?: import("@pwragent/shared/turn-routing").TurnRouteTags;
     backend: AppServerBackendKind;
     agentThreadId: string;
     automationName?: string;
@@ -159,7 +160,7 @@ export class HeadlessAutomationTurns {
           )
         : undefined);
     const modelSettings = await this.routing?.route({
-      backend: params.backend, threadId: params.agentThreadId, origin: "automation",
+      backend: params.backend, threadId: params.agentThreadId, origin: "automation", routing: params.routing,
     }, baseSettings, cwd ? `directory:${cwd}` : undefined) ?? baseSettings;
     const input = prependAutomationRuntimeContext({
       approvalPolicy,

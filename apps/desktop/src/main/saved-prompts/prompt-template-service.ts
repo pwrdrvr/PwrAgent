@@ -83,6 +83,10 @@ export class PromptTemplateService {
     return previewPromptTemplate(await this.get(name, context), { ...promptContextTokens(context), ...vars });
   }
 
+  renderBuiltin(body: string, vars: PromptValues) {
+    return renderPromptTemplate({ body }, { ...promptContextTokens(this.context), ...vars });
+  }
+
   async render(name: string, { vars, context = this.context }: RenderOptions = {}) {
     return renderPromptTemplate(await this.get(name, context), { ...promptContextTokens(context), ...vars });
   }

@@ -1,3 +1,4 @@
+import { WorkflowService } from "../workflows/workflow-service";
 import { getResourceCheckoutService } from "../resource-checkouts/checkout-runtime";
 import { evaluateDesktopProviderAutomationPolicy } from "../settings/provider-automation-policy-service";
 import { navigationPathIdentity } from "@pwragent/shared/directory-navigation";
@@ -4365,6 +4366,43 @@ class DesktopAppServerService {
     });
   }
 
+  private workflows?: WorkflowService;
+
+  private startWorkflows() {
+    if (this.workflows || getAppStateMode() !== "active-profile") return;
+    this.workflows = new WorkflowService(getDesktopBackendRegistry(), async (actor, node) => {
+      if (node.when === "timer") throw new Error("Unexpected timer");
+      const condition: ThreadDependencyCondition = {
+        backend: actor.backend, threadId: actor.threadId,
+        when: node.when === "ci_failed" ? "ci_passed" : node.when,
+        turnId: node.turnId, prUrl: node.prUrl, headSha: node.headSha,
+      };
+      const snapshot = await this.readDependencyThread(condition);
+      const observed = evaluateCondition(condition, snapshot, Date.now(),
+        snapshot.turns.find((turn) => turn.id === condition.turnId),
+        (url) => this.prRepositoryAliases.canonicalizeUrl(url));
+      if (node.workspaceHead && observed.state === "satisfied") {
+        const cwd = await getDesktopBackendRegistry().resolveThreadWorkspaceCwd(actor.backend, actor.threadId);
+        const local = cwd && await readFactoryContinuationWorktreeHead(cwd, (args) => defaultThreadGitRunner(cwd, args));
+        if (!local || !local.headOid || local.dirty) return "failed";
+        // A push can precede the forge event. Never reuse an older green head.
+        if (local.headOid !== observed.headSha) return "waiting";
+      }
+      if (node.when === "ci_failed") {
+        if (observed.reason === "CI failed") return "satisfied";
+        if (observed.state === "satisfied") return "failed";
+      }
+      return observed.state;
+    }, (actor) => {
+      const registry = getDesktopBackendRegistry();
+      const key = this.threadForgeDirectoryKey(actor);
+      return Boolean(key && !registry.resolvePausedThreadProject(actor)
+        && getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld
+        && hasFactoryAutomaticWorkflowGrant(key, getExistingDesktopConfigStore()?.read("factory")));
+    });
+    this.workflows.start();
+  }
+
   async startOwnerNavigation(): Promise<void> {
     if (this.prPollingShuttingDown) return;
     this.ownerNavigationActive = true;
@@ -4382,6 +4420,7 @@ class DesktopAppServerService {
     // Gates read Forge Automation from memory; load it before polling starts.
     await this.hydrateProjectForgeAutomation();
     if (!this.ownerNavigationActive) return;
+    this.startWorkflows();
     this.syncPrPollingSchedulerState();
     const state = getDesktopBackendRegistry().getStartupProviderRefreshStatus()?.state;
     if (state === "ready" || state === "degraded") {
@@ -15264,6 +15303,8 @@ class DesktopAppServerService {
 
   async close(): Promise<void> {
     this.preparePrPollingShutdown();
+    this.workflows?.stop();
+    this.workflows = undefined;
     this.unsubscribeRestartGate?.();
     this.unsubscribeRestartGate = undefined;
     this.pendingWakesCache.clear();

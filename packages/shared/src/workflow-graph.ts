@@ -1,0 +1,213 @@
+import type { AppServerBackendKind } from "./contracts/normalized-app-server";
+import { isAppServerBackendKind } from "./contracts/navigation";
+
+export type WorkflowData = Record<string, unknown>;
+export type WorkflowAction =
+  | { type: "script"; slug: string; args?: WorkflowData }
+  | { type: "tool"; name: string; args?: WorkflowData }
+  | { type: "decision"; args: WorkflowData; path: string; ports: string[] }
+  | { type: "agent_turn"; template: string; backend: AppServerBackendKind; model: string;
+      reasoningEffort: string; role: string; vars?: WorkflowData; costUsd: number };
+
+export type WorkflowNode = { id: string; timeoutMs: number } & (
+  | WorkflowAction
+  | { type: "match"; path: string; op: "eq" | "ne" | "gt" | "lt" | "gte" | "lte"; value: string | boolean | number | null }
+  | { type: "foreach"; items: string; concurrency: number; failure: "collect" | "fail"; action: WorkflowAction }
+  | { type: "wait"; when: "ci_passed" | "ci_failed" | "pr_merged" | "turn_completed" | "timer";
+      delayMs?: number; turnId?: string; prUrl?: string; headSha?: string; workspaceHead?: boolean }
+  | { type: "approval"; message: string; authority?: "factory" }
+  | { type: "sub_workflow"; slug: string; version: number; args?: WorkflowData }
+);
+
+export type WorkflowGraph = {
+  id: string;
+  slug: string;
+  version: number;
+  inputs: Record<string, "string" | "number" | "boolean" | "array" | "object">;
+  nodes: WorkflowNode[];
+  edges: { from: string; port: string; to?: string; exit?: string }[];
+  limits: { maxIterations: number; maxStepsPerRun: number; maxCostUsd?: number };
+};
+
+export function workflowCheck(condition: unknown, reason: string): asserts condition {
+  if (!condition) throw new Error("Invalid workflow " + reason);
+}
+
+export function workflowObject(value: unknown, keys?: string[]): WorkflowData {
+  workflowCheck(value && typeof value === "object" && !Array.isArray(value)
+    && [Object.prototype, null].includes(Object.getPrototypeOf(value))
+    && (!keys || Object.keys(value).every((key) => keys.includes(key))), "object or unknown fields");
+  return value as WorkflowData;
+}
+
+export function workflowKey(value: unknown): string {
+  workflowCheck(typeof value === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(value)
+    && value !== "constructor" && value !== "prototype", "identifier");
+  return value;
+}
+
+export function workflowNumber(value: unknown, max = 1_000_000): number {
+  workflowCheck(typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value <= max, "integer limit");
+  return value;
+}
+
+function cost(value: unknown) {
+  workflowCheck(typeof value === "number" && value >= 0 && value <= 100_000 && Number.isFinite(value), "cost");
+}
+
+function label(value: unknown) {
+  workflowCheck(typeof value === "string" && value.trim() && value.length <= 512, "text");
+}
+
+function path(value: unknown) {
+  workflowCheck(typeof value === "string" && value.length <= 256, "path");
+  for (const key of value.split(".")) workflowKey(key);
+}
+
+function ports(raw: unknown, actionOnly = false): string[] {
+  const n = workflowObject(raw);
+  const fields = (...names: string[]) => workflowObject(n, [...(actionOnly ? [] : ["id", "timeoutMs"]), "type", ...names]);
+  if (!actionOnly) {
+    workflowKey(n.id);
+    workflowNumber(n.timeoutMs, 604_800_000);
+  }
+  if (n.args !== undefined) workflowObject(n.args);
+  switch (n.type) {
+    case "script":
+      fields("slug", "args");
+      workflowKey(n.slug);
+      break;
+    case "tool":
+      fields("name", "args");
+      workflowKey(n.name);
+      workflowCheck(!/^(workflow_|script_run$|decisions_invoke$)/.test(String(n.name)), "recursive or metered tool");
+      break;
+    case "decision": {
+      fields("args", "path", "ports");
+      const request = workflowObject(n.args, ["decisionId", "name", "version", "input", "inputs"]);
+      workflowCheck((request.input !== undefined) !== (request.inputs !== undefined)
+        && (typeof request.decisionId === "string" || typeof request.name === "string"), "decision request");
+      path(n.path);
+      workflowCheck(Array.isArray(n.ports) && n.ports.length && n.ports.length <= 64
+        && new Set(n.ports).size === n.ports.length, "decision ports");
+      return n.ports.map(workflowKey);
+    }
+    case "agent_turn":
+      fields("template", "backend", "model", "role", "reasoningEffort", "vars", "costUsd");
+      workflowCheck(typeof n.backend === "string" && isAppServerBackendKind(n.backend), "backend");
+      for (const field of [n.template, n.model, n.reasoningEffort, n.role]) label(field);
+      if (n.vars !== undefined) workflowObject(n.vars);
+      cost(n.costUsd);
+      workflowCheck(Number(n.costUsd) > 0, "turn reservation");
+      break;
+    default:
+      workflowCheck(!actionOnly, "foreach action");
+      switch (n.type) {
+        case "match":
+          fields("path", "op", "value");
+          path(n.path);
+          workflowCheck(["eq", "ne", "gt", "gte", "lt", "lte"].includes(n.op as string)
+            && (typeof n.value === "number" || ((n.op === "eq" || n.op === "ne")
+              && (n.value === null || typeof n.value === "boolean" || typeof n.value === "string"))), "predicate");
+          return ["true", "false"];
+        case "foreach":
+          fields("items", "concurrency", "failure", "action");
+          path(n.items);
+          workflowNumber(n.concurrency, 16);
+          workflowCheck(n.failure === "collect" || n.failure === "fail", "join policy");
+          ports(n.action, true);
+          return n.failure === "collect" ? ["ok", "partial"] : ["ok"];
+        case "wait":
+          if (n.when === "timer") {
+            fields("when", "delayMs");
+            workflowNumber(n.delayMs, Number(n.timeoutMs) - 1);
+          } else if (n.when === "turn_completed") {
+            fields("when", "turnId");
+            label(n.turnId);
+          } else {
+            fields("when", "prUrl", "headSha", "workspaceHead");
+            workflowCheck(n.workspaceHead === undefined || (n.when === "ci_passed"
+              && typeof n.workspaceHead === "boolean"), "workspace head");
+            workflowCheck(["pr_merged", "ci_passed", "ci_failed"].includes(n.when as string), "event");
+            if (n.prUrl !== undefined) label(n.prUrl);
+            if (n.headSha !== undefined) label(n.headSha);
+          }
+          break;
+        case "approval":
+          fields("message", "authority");
+          workflowCheck(n.authority === undefined || n.authority === "factory", "approval authority");
+          label(n.message);
+          return ["approved", "rejected"];
+        case "sub_workflow":
+          fields("slug", "version", "args");
+          workflowKey(n.slug);
+          workflowNumber(n.version);
+          break;
+        default: throw new Error("Unknown workflow node");
+      }
+  }
+  return ["ok"];
+}
+
+function checkJson(value: unknown, depth = 0) {
+  workflowCheck(depth <= 24, "nesting");
+  if (value === null || typeof value === "string" || typeof value === "boolean" || Number.isFinite(value)) return;
+  if (Array.isArray(value)) {
+    for (const item of value) checkJson(item, depth + 1);
+    return;
+  }
+  for (const item of Object.values(workflowObject(value))) checkJson(item, depth + 1);
+}
+
+// The first node is the only entry. Every output port has exactly one destination.
+export function validateWorkflowGraph(value: unknown): WorkflowGraph {
+  const g = workflowObject(value, ["id", "slug", "version", "inputs", "nodes", "edges", "limits"]);
+  checkJson(value);
+  workflowCheck(JSON.stringify(value).length <= 131072, "size");
+  workflowKey(g.id);
+  workflowKey(g.slug);
+  workflowNumber(g.version);
+  const limits = workflowObject(g.limits, ["maxIterations", "maxStepsPerRun", "maxCostUsd"]);
+  workflowNumber(limits.maxIterations, 1000);
+  workflowNumber(limits.maxStepsPerRun, 10_000);
+  if (limits.maxCostUsd !== undefined) cost(limits.maxCostUsd);
+  for (const [key, type] of Object.entries(workflowObject(g.inputs))) {
+    workflowKey(key);
+    workflowCheck(["string", "number", "boolean", "object", "array"].includes(type as string), "input type");
+  }
+  workflowCheck(Array.isArray(g.nodes) && g.nodes.length && g.nodes.length <= 128
+    && Array.isArray(g.edges) && g.edges.length <= 512, "graph size");
+  const remaining = new Map<string, Set<string>>();
+  const approvals = new Set<string>();
+  for (const node of g.nodes) {
+    const names = ports(node);
+    workflowCheck(!remaining.has(node.id), "duplicate node");
+    remaining.set(node.id, new Set(names));
+    if (node.type === "approval") approvals.add(node.id);
+  }
+  const entry = g.nodes[0].id;
+  const next = new Map<string, string[]>();
+  const previous = new Map<string, string[]>();
+  const exits = new Set<string>();
+  for (const edge of g.edges) {
+    workflowObject(edge, ["from", "port", "to", "exit"]);
+    workflowCheck(remaining.get(edge.from)?.delete(edge.port), "unknown or duplicate port");
+    if (edge.to === undefined) {
+      workflowKey(edge.exit);
+      exits.add(edge.from);
+    } else {
+      workflowCheck(!approvals.has(edge.from) || edge.port === "approved", "rejected approval must exit");
+      workflowCheck(edge.exit === undefined && remaining.has(edge.to) && edge.to !== entry, "edge target");
+      if (!next.has(edge.from)) next.set(edge.from, []);
+      if (!previous.has(edge.to)) previous.set(edge.to, []);
+      next.get(edge.from)!.push(edge.to);
+      previous.get(edge.to)!.push(edge.from);
+    }
+  }
+  for (const names of remaining.values()) workflowCheck(!names.size, "unwired port");
+  for (const [visited, links] of [[new Set<string>([entry]), next], [exits, previous]] as const) {
+    for (const id of visited) for (const target of links.get(id) ?? []) visited.add(target);
+    workflowCheck(visited.size === remaining.size, "unreachable node or exit");
+  }
+  return value as WorkflowGraph;
+}

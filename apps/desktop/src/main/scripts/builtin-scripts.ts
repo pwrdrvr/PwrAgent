@@ -48,4 +48,23 @@ export const builtinScripts = [
     await ctx.kv.set("ids", stale.slice(-100).map(todo => todo.id));
     return fresh.length ? { stale: fresh.map(todo => todo.title) } : { status: "no_op" };
   }`),
+  defineScript({
+    slug: "workflow-preflight", name: "Workflow PR preflight",
+    description: "Evaluate the owner's working tree snapshot before review.",
+    capabilities: {},
+  }, `export default async function(ctx) {
+    const { dirtyFiles, unpushedCommits, baseBehindCommitCount, baseBranch } = ctx.input;
+    if (!baseBranch || !Number.isInteger(dirtyFiles) || !Number.isInteger(baseBehindCommitCount)
+      || !Number.isInteger(unpushedCommits)) throw Error("Missing branch state");
+    return { dirty: dirtyFiles > 0 || unpushedCommits > 0, behind: baseBehindCommitCount, base: baseBranch };
+  }`),
+  defineScript({
+    slug: "workflow-ci-log", name: "Workflow failed check log",
+    description: "Read a bounded failed job log for a triage decision.",
+    capabilities: { tools: ["read_ci_job_log"] },
+  }, `export default async function(ctx) {
+    const log = await ctx.tools.read_ci_job_log({ jobId: ctx.input.jobId, maxChars: 4096 });
+    if (log.error) throw Error("Job log unavailable");
+    return log;
+  }`),
 ];
