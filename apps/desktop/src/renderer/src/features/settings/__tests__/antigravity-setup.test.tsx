@@ -203,11 +203,15 @@ describe("Antigravity Plan row", () => {
   });
 
   it("names the project an administrator requires", async () => {
+    // Discovery ran before this reading. A refusal read before a later
+    // successful discovery is stale and read again, so the order is fixed
+    // here rather than left to two Date.now() calls landing in one tick.
+    const discoveredAt = Date.now() - 60_000;
     const desktopApi = planApi([
-      { ok: true, plan: { state: "project-not-permitted", requiredProject: "acme-gemini-enterprise", checkedAt: Date.now() } },
+      { ok: true, plan: { state: "project-not-permitted", requiredProject: "acme-gemini-enterprise", checkedAt: discoveredAt + 1 } },
     ]);
     render(
-      <AntigravitySetup desktopApi={desktopApi} entry={entry({ lastDiscoveredAt: Date.now() })} onChanged={vi.fn()}>
+      <AntigravitySetup desktopApi={desktopApi} entry={entry({ lastDiscoveredAt: discoveredAt })} onChanged={vi.fn()}>
         {null}
       </AntigravitySetup>,
     );
