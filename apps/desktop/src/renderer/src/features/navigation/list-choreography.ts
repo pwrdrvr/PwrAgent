@@ -60,6 +60,11 @@ export const IMMEDIATE_LIST_CHOREOGRAPHY_TIMING: ListChoreographyTiming = {
   staggerMs: 0,
 };
 
+/** Every delay is zero: a structural change can commit in the render that sees it. */
+export function isImmediateListChoreographyTiming(timing: ListChoreographyTiming): boolean {
+  return timing.paceMs === 0 && timing.beatMs === 0 && timing.graceMs === 0 && timing.liftMs === 0;
+}
+
 let timingOverride: ListChoreographyTiming | undefined;
 
 /**

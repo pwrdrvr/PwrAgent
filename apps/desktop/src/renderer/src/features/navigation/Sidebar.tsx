@@ -122,7 +122,7 @@ import {
   moveThreadKey,
 } from "@pwragent/shared/thread-pins";
 import { isRemoteFederationTarget } from "@pwragent/shared/contracts/federation";
-import { isNavigationThreadRunning, isSubthreadLaunchpadKey, navigationThreadInAttentionScope } from "@pwragent/shared/contracts/navigation";
+import { isSubthreadLaunchpadKey, navigationThreadInAttentionScope } from "@pwragent/shared/contracts/navigation";
 import { normalizeNavigationThreadFilter } from "@pwragent/shared/navigation-thread-filter";
 import { useDirectoryThreadFilter } from "./useDirectoryThreadFilter";
 import { resolveThreadParentKey } from "@pwragent/shared/subthreads";
@@ -266,19 +266,13 @@ import {
   type RenamingThreadRow,
 } from "./thread-action-hotkeys";
 import { RecentsList } from "./RecentsList";
-import { createHoverStableSidebarHydrator, type HoverStableSidebarSnapshot } from "./hover-stable-sidebar-snapshot";
-import { useHoverStableSnapshot, type HoverStableChoreography } from "./useHoverStableSnapshot";
-import { listChoreographyTiming } from "./list-choreography";
-import { sameSidebarStructure, sidebarLeavingKeys, withStickySidebarRows } from "./sidebar-list-choreography";
-import {
-  departListRows,
-  listMotion,
-  measureListRows,
-  settleListDepartures,
-  slideListRows,
-  type ListDepartureReason,
-} from "./list-departure-motion";
+import { useHoverStableSnapshot } from "./useHoverStableSnapshot";
 import { ListLeavingContext } from "./list-leaving-context";
+import {
+  useSidebarLeavingState,
+  useSidebarSnapshot,
+  useSidebarListChoreography,
+} from "./useSidebarListChoreography";
 import {
   formatReviewThreadCount,
   getThreadRowStatus,
@@ -910,7 +904,21 @@ type SidebarProps = {
 // One empty list, so a render with nothing starting hands the lists the same
 // array and their effects keyed on it stay put.
 const NO_STARTING_THREADS: PendingLaunchpadCreation[] = [];
-const NO_LEAVING_REASONS: ReadonlyMap<string, ListDepartureReason> = new Map();
+
+/** The list's reads still in flight: stale pages and pages whose rows have not landed. */
+function outstandingListReads(
+  resources: Iterable<[string, { id: string; state: { stale?: boolean; error?: unknown } }]> | undefined,
+  pagesAwaitingRows: readonly string[] | undefined,
+): string[] {
+  const reads: string[] = [];
+  for (const [, resource] of resources ?? []) {
+    // The Drafts card's off-lens counts are no part of the list.
+    if (resource.state.stale && !resource.state.error && !resource.id.startsWith(DRAFT_REACTIONS_RESOURCE_PREFIX)) {
+      reads.push(resource.id);
+    }
+  }
+  return pagesAwaitingRows ? [...reads, ...pagesAwaitingRows] : reads;
+}
 /**
  * Stands for this machine among the peers the sub-thread worktree list asks,
  * when the parent runs elsewhere. `isFederationInstanceId` admits no colon.
@@ -1720,67 +1728,26 @@ function SidebarContent(props: SidebarProps) {
   // The Directories filter's members are structure too: a row that stops
   // matching is held (and marked) with the rest of the list.
   const directoryFilterMatcher = directoryFilterView.matcher;
-  const directoryFilterSnapshot = useMemo(() => directoryFilterMatcher ? {
-    membership: new Set(props.threads.filter(directoryFilterMatcher.matches).map(threadSummaryIdentityKey)),
-    ...(directoryFilterMatcher.openKeys ? { openKeys: directoryFilterMatcher.openKeys } : {}),
-  } : undefined, [directoryFilterMatcher, props.threads]);
-  const sidebarSnapshot = useMemo(
-    (): HoverStableSidebarSnapshot => ({
-      directories: sidebarDirectories,
-      threads: props.threads,
-      visibleKeys: sidebarPageState.visibleKeys,
-      order: sidebarPageState.order,
-      ...(directoryFilterSnapshot ? { filter: directoryFilterSnapshot } : {}),
-    }),
-    [sidebarDirectories, props.threads, sidebarPageState, directoryFilterSnapshot],
-  );
-  // Why each leaving row left, read off its latest state; the departure
-  // flies a row that started a turn to the Attention tab's readouts.
-  const leavingReasonsRef = useRef<ReadonlyMap<string, ListDepartureReason>>(new Map());
-  const choreographyMotion = useMemo(() => listMotion(), []);
-  const choreographyTiming = listChoreographyTiming(choreographyMotion);
-  const selectedChoreographyKey = props.selectedItemKey;
-  const stickyChoreographyKeys = useMemo(
-    () => new Set(selectedChoreographyKey ? [selectedChoreographyKey] : []),
-    [selectedChoreographyKey],
-  );
-  const choreography = useMemo((): HoverStableChoreography<HoverStableSidebarSnapshot> => ({
-    sameStructure: sameSidebarStructure,
-    leavingKeys: sidebarLeavingKeys,
-    withSticky: withStickySidebarRows,
-    stickyKeys: stickyChoreographyKeys,
-    timing: choreographyTiming,
-    measure: () => measureListRows(scrollRegionRef.current),
-    animateCommit: (before) => slideListRows(scrollRegionRef.current, before),
-    depart: (keys) => departListRows(scrollRegionRef.current, keys, {
-      timing: choreographyTiming,
-      reasons: leavingReasonsRef.current,
-      progressTarget: sidebarRef.current?.querySelector(".lens-switch__button--attention .signal-count-group") ?? null,
-    }),
-    settle: () => settleListDepartures(scrollRegionRef.current),
-  }), [choreographyTiming, stickyChoreographyKeys]);
-  // One hydrator per Sidebar instance: it holds the previous hydrated result
-  // so a render that changes nothing hands the rows back their existing
-  // object identities, which is what lets the memoized rows bail out while
-  // the pointer rests on one.
-  //
-  // Built lazily. `useRef(createHoverStableSidebarHydrator())` would keep the
-  // first hydrator but still evaluate the factory on every render and discard
-  // the result, which is the per-render allocation this whole seam exists to
-  // remove.
-  const hydratorRef = useRef<ReturnType<typeof createHoverStableSidebarHydrator>>(undefined);
-  hydratorRef.current ??= createHoverStableSidebarHydrator();
-  const hydrateHoverStable = hydratorRef.current;
+  const sidebarSnapshot = useSidebarSnapshot({
+    directories: sidebarDirectories,
+    threads: props.threads,
+    pageState: sidebarPageState,
+    matcher: directoryFilterMatcher,
+  });
+  const { choreography, hydrateFrozenValue, leavingReasonsRef } = useSidebarListChoreography({
+    directoriesLens: props.browseMode === "directories",
+    selectedItemKey: props.selectedItemKey,
+    rowsByKey,
+    // A pin moves a row in Directories and, with a Pinned group, in Updated
+    // and Created (into or out of the group), so none of them may take a new
+    // rank under the pointer.
+    refreshThreadPinRanks: !lensShowsPinOrder(props.browseMode, pinnedThreadsOnTop),
+    // Read at call time: both mount below.
+    scrollRegion: () => scrollRegionRef.current,
+    sidebar: () => sidebarRef.current,
+  });
   const hoverStableSnapshot = useHoverStableSnapshot({
-    hydrateFrozenValue: (frozen, latest) =>
-      hydrateHoverStable(frozen, latest, {
-        // A pin moves a row in Directories and, with a Pinned group, in
-        // Updated and Created (into or out of the group), so none of them
-        // may take a new rank under the pointer.
-        refreshThreadPinRanks: !lensShowsPinOrder(props.browseMode, pinnedThreadsOnTop),
-        // A thread that left the list stays, marked, until it departs.
-        removeMissingThreads: false,
-      }),
+    hydrateFrozenValue,
     choreography,
     scope: hoverStableScope(props.browseMode, attentionScope, reactionFilter, directoryFilter),
     // A pin or reorder settles with its pages invalidated; their re-read,
@@ -1789,14 +1756,7 @@ function SidebarContent(props: SidebarProps) {
     // following background updates under the pointer until it leaves.
     // A read has landed only once the rows carry it. Freezing in the render
     // where its page arrives would hold the rows from before that page.
-    outstandingReads: [
-      // The Drafts card's off-lens counts are no part of the list.
-      ...[...props.pagedNavigation?.resources.values() ?? []]
-        .filter((resource) => resource.state.stale && !resource.state.error
-          && !resource.id.startsWith(DRAFT_REACTIONS_RESOURCE_PREFIX))
-        .map((resource) => resource.id),
-      ...props.pagesAwaitingRows ?? [],
-    ],
+    outstandingReads: outstandingListReads(props.pagedNavigation?.resources, props.pagesAwaitingRows),
     value: sidebarSnapshot,
   });
   const creationRevision = JSON.stringify([...props.pendingLaunchpadCreations ?? [], ...props.pendingThreadStartRows ?? []]
@@ -1811,27 +1771,15 @@ function SidebarContent(props: SidebarProps) {
     // fence freeze its landed position. Background arrivals still append.
     revealCreation(() => undefined);
   }, [creationRevision, revealCreation]);
-  const leavingThreadKeys = hoverStableSnapshot.leavingKeys;
-  const latestThreadsForLeaving = props.threads;
-  const leavingReasons = useMemo(() => {
-    if (leavingThreadKeys.length === 0) return NO_LEAVING_REASONS;
-    const leaving = new Set(leavingThreadKeys);
-    const reasons = new Map<string, ListDepartureReason>(leavingThreadKeys.map((key) => [key, "moved"]));
-    for (const thread of latestThreadsForLeaving) {
-      const key = threadSummaryIdentityKey(thread);
-      if (!leaving.has(key)) continue;
-      if (isNavigationThreadRunning(thread)) reasons.set(key, "progress");
-      else if (!thread.inbox.inInbox) reasons.set(key, "read");
-    }
-    return reasons;
-  }, [leavingThreadKeys, latestThreadsForLeaving]);
-  leavingReasonsRef.current = leavingReasons;
   // Held filter membership: a row that stopped matching stays until it departs.
   const heldDirectoryFilter = hoverStableSnapshot.value.filter;
-  const heldDirectoryThreadFilter = useMemo(() => directoryFilterMatcher && heldDirectoryFilter ? {
-    ...(heldDirectoryFilter.openKeys ? { openKeys: heldDirectoryFilter.openKeys } : {}),
-    matches: (thread: NavigationThreadSummary) => heldDirectoryFilter.membership.has(threadSummaryIdentityKey(thread)),
-  } : directoryFilterMatcher, [directoryFilterMatcher, heldDirectoryFilter]);
+  const { leavingStore, heldMatcher: heldDirectoryThreadFilter } = useSidebarLeavingState({
+    leavingKeys: hoverStableSnapshot.leavingKeys,
+    latestThreads: props.threads,
+    matcher: directoryFilterMatcher,
+    heldFilter: heldDirectoryFilter,
+    leavingReasonsRef,
+  });
   const renderedDirectories = hoverStableSnapshot.value.directories;
   const presentedThreads = hoverStableSnapshot.value.threads;
   const presentedByKey = useMemo(
@@ -4689,7 +4637,7 @@ function SidebarContent(props: SidebarProps) {
   // Compile JSX separately from setup so both functions stay optimizable by V8.
   function renderSidebarLayout() {
     return (
-      <ListLeavingContext.Provider value={leavingReasons}>
+      <ListLeavingContext.Provider value={leavingStore}>
       <aside
         ref={sidebarRef}
         className="sidebar"

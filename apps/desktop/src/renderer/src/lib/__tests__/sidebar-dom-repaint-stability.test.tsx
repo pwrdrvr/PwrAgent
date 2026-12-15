@@ -762,6 +762,11 @@ describe("Sidebar DOM repaint stability (Tier B)", () => {
     });
     await view.init();
     await screen.findByText("Bug fix");
+    // The open thread stays in a list it stops matching until another is
+    // opened (list choreography); open t2 so t1 is free to leave.
+    act(() => {
+      view.nav.selectThread(view.nav.threads.find((row) => row.id === "t2")!);
+    });
     view.resetFrames();
 
     // Hold the next lens refresh AND hold the setThreadReaction IPC so a stale
@@ -1085,6 +1090,11 @@ describe("Sidebar DOM repaint stability (Tier B)", () => {
     await view.init();
     await screen.findByText("Emoji target");
     const key = threadSummaryIdentityKey(t1);
+    // The open thread stays in a list it stops matching until another is
+    // opened (list choreography); open t2 so t1 is free to leave.
+    act(() => {
+      view.nav.selectThread(view.nav.threads.find((row) => row.id === "t2")!);
+    });
     view.resetFrames();
 
     // Hold all reads during the refresh, emit an invalidation BEFORE refresh so

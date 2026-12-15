@@ -4,6 +4,7 @@ import {
   INITIAL_LIST_CHOREOGRAPHY_CLOCK,
   advanceListChoreographyClock,
   decideListChoreography,
+  isImmediateListChoreographyTiming,
   releaseListChoreographyClock,
   type ListChoreographyTiming,
 } from "./list-choreography";
@@ -112,6 +113,9 @@ export function useHoverStableSnapshot<T>(params: {
   const focusHeldRef = useRef(false);
   const timerRef = useRef<{ at: number; id: ReturnType<typeof setTimeout> }>(undefined);
   const measuredRef = useRef<{ before: unknown }>(undefined);
+  // The same leaving rows keep the same array, so what the list derives
+  // from them (the rows' leaving context) does not change every render.
+  const leavingKeysRef = useRef<readonly string[]>(NO_LEAVING_KEYS);
 
   // Read before the wait below can end, so the render in which the awaited
   // read lands is still revealed and the freeze takes the value that has it.
@@ -356,11 +360,22 @@ export function useHoverStableSnapshot<T>(params: {
   if (choreography) {
     const shown = shownValueRef.current;
     const latest = params.value;
-    const leavingKeys = choreography.leavingKeys(shown, latest);
+    const nextLeavingKeys = choreography.leavingKeys(shown, latest);
+    const previousLeavingKeys = leavingKeysRef.current;
+    const leavingKeys = nextLeavingKeys.length === previousLeavingKeys.length
+      && nextLeavingKeys.every((key, index) => key === previousLeavingKeys[index])
+      ? previousLeavingKeys
+      : nextLeavingKeys;
+    leavingKeysRef.current = leavingKeys;
     const keptSticky = new Set(leavingKeys.filter((key) => choreography.stickyKeys.has(key)));
     const target = keptSticky.size > 0 ? choreography.withSticky(shown, latest, keptSticky) : latest;
     let value: T;
-    if (choreography.sameStructure(shown, target)) {
+    const held = hoveringRowRef.current || focusHeldRef.current;
+    if (!held && isImmediateListChoreographyTiming(choreography.timing)) {
+      // Nothing to wait for and nothing to animate: commit in this render.
+      shownValueRef.current = target;
+      value = target;
+    } else if (choreography.sameStructure(shown, target)) {
       // Nothing structural to wait for: content stays live.
       shownValueRef.current = target;
       value = target;

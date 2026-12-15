@@ -71,6 +71,26 @@ export function sameSidebarStructure(a: HoverStableSidebarSnapshot, b: HoverStab
   );
 }
 
+/**
+ * Rows the shown Directories list holds that the latest one does not. That
+ * list draws every loaded thread under its projects, not the lens's visible
+ * keys, so a row leaves only when its thread is gone or stops matching the
+ * filter.
+ */
+export function sidebarDirectoriesLeavingKeys(shown: HoverStableSidebarSnapshot, latest: HoverStableSidebarSnapshot): string[] {
+  const leaving = new Set<string>();
+  const latestKeys = new Set(latest.threads.map(threadSummaryIdentityKey));
+  for (const thread of shown.threads) {
+    const key = threadSummaryIdentityKey(thread);
+    if (!latestKeys.has(key)) leaving.add(key);
+  }
+  if (shown.filter) {
+    const latestMembers = latest.filter?.membership;
+    for (const key of shown.filter.membership) if (!latestMembers?.has(key)) leaving.add(key);
+  }
+  return [...leaving];
+}
+
 /** Rows the shown list holds that the latest list no longer does. */
 export function sidebarLeavingKeys(shown: HoverStableSidebarSnapshot, latest: HoverStableSidebarSnapshot): string[] {
   const leaving = new Set<string>();
