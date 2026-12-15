@@ -1,4 +1,5 @@
 import type { AntigravityBillingDetectionStatus } from "@pwragent/shared/antigravity-billing";
+import type { AntigravityPlanStatus } from "../../../shared/antigravity-plan";
 import { BrowserWindow, clipboard, ipcMain, type WebContents } from "electron";
 import { openExternal } from "../open-external";
 import { ANTIGRAVITY_SETUP_CHANNEL } from "../../../shared/ipc";
@@ -9,6 +10,7 @@ import {
   installManagedAntigravityRuntime,
   readManagedAntigravityStatus,
 } from "../../acp/antigravity-managed-runtime";
+import { checkAntigravityPlan } from "../../acp/antigravity-plan";
 import { resolveAntigravityCommandPath } from "../../acp/antigravity-runtime-retention";
 import { AntigravitySignIn, ANTIGRAVITY_SIGN_IN_TIMEOUT_MS, type AntigravitySignInAttempt } from "../../acp/antigravity-sign-in";
 import { createManagedRuntimeProgressReporter } from "../../managed-runtime-progress";
@@ -16,6 +18,9 @@ import { isFederationWindowWebContents } from "../federation-window-registry";
 
 /** Opening Settings, or a window starting, reuses a check this recent. */
 export const ANTIGRAVITY_RELEASE_CHECK_MAX_AGE_MS = 15 * 60_000;
+/** Opening Settings reuses a plan reading this recent instead of starting
+ *  Antigravity again; Check plan always asks. */
+export const ANTIGRAVITY_PLAN_CHECK_MAX_AGE_MS = 15 * 60_000;
 
 type SignIn = {
   id: string;
@@ -38,6 +43,9 @@ export function registerAntigravitySetupIpc(options: {
    */
   onSignInCompleted?: (verifiedCommand: string) => void | Promise<void>;
   onVerifiedSignIn?: () => void;
+  /** Open one session through the selected Antigravity and read its plan. */
+  checkPlan?: (launch: AcpLaunchDescriptor, signal: AbortSignal) => Promise<AntigravityPlanStatus>;
+  now?: () => number;
   /**
    * Skip the release check. Unpackaged E2E runs set this so a capture never
    * depends on what Google happens to publish, the same rule as the Grok
@@ -60,6 +68,10 @@ export function registerAntigravitySetupIpc(options: {
   const lifecycle = new AbortController();
   let login: SignIn | undefined;
   let installing = false;
+  const now = options.now ?? Date.now;
+  // The owner's last plan reading, shared by every Settings window.
+  let plan: AntigravityPlanStatus | undefined;
+  let planCheck: Promise<AntigravitySetupResult> | undefined;
 
   function release(current: SignIn): void {
     current.owner.removeListener("destroyed", current.cancel);
@@ -126,6 +138,36 @@ export function registerAntigravitySetupIpc(options: {
     }
   }
 
+  async function checkPlan(force: boolean): Promise<AntigravitySetupResult> {
+    if (!force && plan && now() - plan.checkedAt < ANTIGRAVITY_PLAN_CHECK_MAX_AGE_MS) {
+      return { ok: true, plan };
+    }
+    if (planCheck) return await planCheck;
+    if (installing || login) return failed("An Antigravity setup action is already running.");
+    const run = async (): Promise<AntigravitySetupResult> => {
+      const launch = await options.refresh(false).catch(() => undefined);
+      if (!launch) return failed("Select an Antigravity installation before checking the plan.");
+      try {
+        const reading = await (options.checkPlan ?? checkAntigravityPlan)(launch, lifecycle.signal);
+        plan = reading;
+        // An explicit check that found a usable plan also re-runs discovery,
+        // so a stale "plan required" diagnostic clears without Check again.
+        if (force && (reading.state === "active" || reading.state === "unreported")) {
+          await options.refresh(true).catch(() => undefined);
+        }
+        return { ok: true, plan: reading };
+      } catch {
+        return failed("Could not check the Antigravity plan. Try again.");
+      }
+    };
+    // One check at a time: a second window opening Settings joins this one.
+    const current = run().finally(() => {
+      if (planCheck === current) planCheck = undefined;
+    });
+    planCheck = current;
+    return await current;
+  }
+
   async function checkUpdate(force: boolean): Promise<AntigravitySetupResult> {
     const runtime = await readManagedAntigravityStatus();
     if (runtime.status === "unsupported" || options.updateChecksDisabled) return { ok: true, runtime };
@@ -146,6 +188,7 @@ export function registerAntigravitySetupIpc(options: {
         ok: true,
         runtime: await readManagedAntigravityStatus(),
         ...(options.readBillingStatus ? { billing: options.readBillingStatus() } : {}),
+        ...(plan ? { plan } : {}),
       };
     }
     if (request?.action === "refresh-billing-mode") {
@@ -169,6 +212,7 @@ export function registerAntigravitySetupIpc(options: {
       }
     }
     if (request?.action === "check-update") return await checkUpdate(request.force === true);
+    if (request?.action === "check-plan") return await checkPlan(request.force === true);
     if (request?.action === "install") return await install();
     if (request?.action === "install-guide") {
       await openExternal("https://antigravity.google/docs/cli/tutorial");
@@ -202,6 +246,7 @@ export function registerAntigravitySetupIpc(options: {
       case "wait":
         try {
           const verifiedCommand = await attempt.completed;
+          plan = attempt.plan() ?? plan;
           await notifySignInCompleted(current.id, verifiedCommand);
           const selected = login === current ? await options.refresh(true).catch(() => undefined) : undefined;
           const selectedPath = selected && await resolveAntigravityCommandPath(selected.command, {
@@ -213,6 +258,7 @@ export function registerAntigravitySetupIpc(options: {
             verifiedCommand: selectedPath === verifiedCommand && selected
               ? selected.command : verifiedCommand,
             ...(options.readBillingStatus ? { billing: options.readBillingStatus() } : {}),
+            ...(plan ? { plan } : {}),
           };
         } finally {
           release(current);

@@ -139,3 +139,86 @@ describe("Antigravity supported harness terms", () => {
     expect(desktopApi.antigravitySetup).not.toHaveBeenCalledWith({ action: "refresh-billing-mode" });
   });
 });
+
+describe("Antigravity Plan row", () => {
+  afterEach(cleanup);
+
+  function planApi(plans: AntigravitySetupResult[]) {
+    const desktopApi = setupApi("1.5.15");
+    const base = desktopApi.antigravitySetup.getMockImplementation()!;
+    desktopApi.antigravitySetup.mockImplementation(async (request) => request.action === "check-plan"
+      ? plans.shift() ?? { ok: false, message: "unexpected check" }
+      : await base(request));
+    return desktopApi;
+  }
+
+  it("reads the plan once a usable account is on the page, and Check plan asks again", async () => {
+    const now = Date.now();
+    const desktopApi = planApi([
+      { ok: true, plan: { state: "active", name: "Google AI Ultra", checkedAt: now } },
+      { ok: true, plan: { state: "active", name: "Gemini Enterprise Standard", checkedAt: now } },
+    ]);
+    const onChanged = vi.fn();
+    render(
+      <AntigravitySetup desktopApi={desktopApi} entry={entry({ lastDiscoveredAt: now })} onChanged={onChanged}>
+        {null}
+      </AntigravitySetup>,
+    );
+    expect(await screen.findByText("Google AI Ultra")).toBeInTheDocument();
+    expect(desktopApi.antigravitySetup).toHaveBeenCalledWith({ action: "check-plan", force: false });
+    expect(screen.getByText("checked just now")).toBeInTheDocument();
+    expect(screen.getByText("Change plan or account")).toBeInTheDocument();
+    // Changing a chosen plan signs out first, through the Antigravity PwrAgent runs.
+    expect(screen.getByText(`'${command}' logout && '${command}' login`)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Check plan" }));
+    expect(await screen.findByText("Gemini Enterprise Standard")).toBeInTheDocument();
+    expect(desktopApi.antigravitySetup).toHaveBeenCalledWith({ action: "check-plan", force: true });
+    expect(onChanged).toHaveBeenCalledOnce();
+  });
+
+  it("turns discovery's plan refusal into the plan to choose, not a sign-in", async () => {
+    const desktopApi = planApi([]);
+    render(
+      <AntigravitySetup
+        desktopApi={desktopApi}
+        entry={entry({
+          lastDiscoveredAt: Date.now(),
+          lastDiscoveryError: "json-rpc error (-32000): billing plan selection is required; run 'agy login' or launch interactively to select a plan",
+          unavailableReason: "Antigravity needs a plan for this Google account.",
+        })}
+        onChanged={vi.fn()}
+      >{null}</AntigravitySetup>,
+    );
+    expect(await screen.findByText("Signed in with Google. Choose a plan under Plan to finish.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Sign in with Google" })).not.toBeInTheDocument();
+    expect(screen.getByText(/Choose a plan before Antigravity can start threads/)).toBeInTheDocument();
+    expect(screen.getByText("Choose a plan").closest("details")).toHaveAttribute("open");
+    // A first choice needs only `agy login`.
+    expect(screen.getByText(`'${command}' login`)).toBeInTheDocument();
+    expect(screen.getByText(/Other plan options, then Gemini Enterprise or Gemini platform API/)).toBeInTheDocument();
+    await screen.findByRole("button", { name: "Check for updates" });
+    expect(desktopApi.antigravitySetup).not.toHaveBeenCalledWith(expect.objectContaining({ action: "check-plan" }));
+  });
+
+  it("names the project an administrator requires", async () => {
+    const desktopApi = planApi([
+      { ok: true, plan: { state: "project-not-permitted", requiredProject: "acme-gemini-enterprise", checkedAt: Date.now() } },
+    ]);
+    render(
+      <AntigravitySetup desktopApi={desktopApi} entry={entry({ lastDiscoveredAt: Date.now() })} onChanged={vi.fn()}>
+        {null}
+      </AntigravitySetup>,
+    );
+    expect(await screen.findByText("acme-gemini-enterprise")).toBeInTheDocument();
+    expect(screen.getByText(/Your administrator requires the Google Cloud project/)).toBeInTheDocument();
+    expect(screen.getByText("Choose a plan").closest("details")).toHaveAttribute("open");
+  });
+
+  it("asks for sign-in before it talks about a plan", async () => {
+    const desktopApi = planApi([]);
+    render(<AntigravitySetup desktopApi={desktopApi} entry={entry()} onChanged={vi.fn()}>{null}</AntigravitySetup>);
+    expect(await screen.findByText("Sign in with Google to see your plan.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Check plan" })).not.toBeInTheDocument();
+  });
+});

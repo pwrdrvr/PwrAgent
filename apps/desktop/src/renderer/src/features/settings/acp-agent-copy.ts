@@ -152,6 +152,23 @@ export function acpSignInCommand(
 }
 
 /**
+ * The terminal command that reaches Antigravity's own Select plan screen for
+ * the selected executable. Choosing a plan the first time needs only
+ * `agy login`; changing it signs out first, because Antigravity keeps the
+ * chosen plan with its saved sign-in.
+ */
+export function antigravityPlanCommand(
+  activeCommand: string | undefined,
+  windows: boolean,
+  signOutFirst: boolean,
+): string {
+  const agy = quoteShellExecutable(activeCommand || "agy", windows);
+  return signOutFirst
+    ? `${agy} logout${windows ? ";" : " &&"} ${agy} login`
+    : `${agy} login`;
+}
+
+/**
  * "2h ago" for a settings status line. Timestamps here report when PwrAgent
  * last did something on the operator's behalf (a release check), and the exact
  * clock time is never the question being asked.

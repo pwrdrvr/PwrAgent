@@ -187,6 +187,7 @@ const ALL_ANTIGRAVITY_REQUESTS_MAP = {
   "install-guide": { action: "install-guide" },
   "refresh-billing-mode": { action: "refresh-billing-mode" },
   "check-update": { action: "check-update", force: true },
+  "check-plan": { action: "check-plan", force: true },
   start: { action: "start", attemptId: ATTEMPT_ID },
   wait: { action: "wait", attemptId: ATTEMPT_ID },
   cancel: { action: "cancel", attemptId: ATTEMPT_ID },
