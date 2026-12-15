@@ -35,5 +35,5 @@ export function createRoutes(config: GatewayOptions) {
     for (const socket of sockets.clients) socket.terminate();
     sockets.close();
   }
-  return { handle: pairing.handle, upgrade, stop };
+  return { handle: pairing.handle.bind(pairing), upgrade, stop };
 }
