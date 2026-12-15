@@ -20,6 +20,7 @@ import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-w
 import { builtinWorkflows } from "../workflows/builtin-workflows";
 import { WorkflowService } from "../workflows/workflow-service";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
+import { savingsWorker } from "./helpers/savings-worker";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 
 it("short circuits quiet profiles, then classifies only eight recurring clusters and drafts without publishing", async () => {
@@ -67,7 +68,11 @@ it("short circuits quiet profiles, then classifies only eight recurring clusters
     return terminal.promise;
   };
   try {
-    expect(await run()).toMatchObject({ exit: "no_waste", micros: 0 });
+    await savingsWorker(tempDir);
+    const quiet = await measureSqliteWrites(async () => {
+      expect(await run()).toMatchObject({ exit: "no_waste", micros: 0 });
+    });
+    expectSqliteWriteBudget({ scenario: "savings-quiet", note: "Dreaming scan and clean exit without a decision", writes: quiet.writes });
     expect(callScriptTool).not.toHaveBeenCalled();
     for (let i = 0; i < 20; i++) {
       store.savings().record("fixture-" + i, { at: Date.now(), kind: "workflow", runId: "run-" + i,
@@ -125,7 +130,7 @@ it("short circuits quiet profiles, then classifies only eight recurring clusters
       expect(sample.every((row) => row.units === 0)).toBe(true);
     }
     const plan = db.raw.prepare("EXPLAIN QUERY PLAN " + savingsWindowSql).all(0, Date.now(), 20001);
-    expect(JSON.stringify(plan)).toContain("automation_savings_window");
+    expect(JSON.stringify(plan)).toContain("SEARCH s USING PRIMARY KEY");
     expect(JSON.stringify(plan)).toContain("idx_thread_usage_lines_turn");
     expectSqliteWriteBudget({ scenario: "savings-idle", note: "Repeated profile summary reads", writes: idle.writes });
     expectSqliteWriteBudget({ scenario: "savings-routing", note: "One accepted downshift, no streaming writes", writes: route.writes });
@@ -141,6 +146,7 @@ it("short circuits quiet profiles, then classifies only eight recurring clusters
   } finally {
     db.close();
     removeTempStateDbDir(tempDir);
+    vi.restoreAllMocks();
     vi.unstubAllEnvs();
   }
 });

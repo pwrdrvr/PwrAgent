@@ -1,5 +1,4 @@
-import { automationSavings } from "@pwragent/owner-core/automation-savings-ledger";
-import { savingsRequest } from "@pwragent/shared/automation-savings";
+import { readAutomationSavings } from "../automation-savings/summary";
 import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
@@ -76,7 +75,7 @@ export class WorkflowService {
     const version = args.version === undefined ? undefined : workflowNumber(args.version);
     const id = args.runId as string;
     switch (operation) {
-      case "automation_savings_summary": return automationSavings(this.store.savings(), savingsRequest(args));
+      case "automation_savings_summary": return readAutomationSavings(args, this.store.savings());
       case "workflow_list": return this.store.list();
       case "workflow_get": return this.store.get(workflowKey(args.slug), version);
       case "workflow_runs": return this.store.runs(actor, id);

@@ -17,6 +17,7 @@ const main = path.join(desktop, "src/main");
 const chromiumTraceUtility = "src/main/shell/diagnostics/chromium-trace-utility.ts";
 const sharedMainWorkerEntries = [
   "src/main/file-outline/file-outline-worker.ts",
+  "src/main/storage/automation-savings-worker.ts",
   "src/main/state/storage-maintenance-worker.ts",
   "src/main/claude/claude-session-reader-worker.ts",
   "src/main/mcp-connections/mcp-connection-bridge-entry.ts",
@@ -158,6 +159,7 @@ it("covers every configured production entry, inline worker, and audio worklet",
   expect(worklets).toEqual([audioWorklet]);
   expect(nodeWorkerLaunchers.sort()).toEqual([
     path.join(desktop, "src/main/agent-tools/file-outline-tool.ts"),
+    path.join(desktop, "src/main/automation-savings/summary.ts"),
     path.join(desktop, "src/main/scripts/script-runner.ts"),
     path.join(desktop, chromiumTraceUtility),
   ].sort());

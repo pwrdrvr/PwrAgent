@@ -106,12 +106,14 @@ export class WorkflowGraphStore implements WorkflowStore {
   // Record accepted spend before waiting for the terminal event. Recovery
   // never replays a dispatched step, even if the owner died while waiting.
   admitTurn(run: WorkflowRun, step: WorkflowStep, index: number) {
-    this.recordReceipt(run, step, index);
+    this.recordReceipt(run, step, index, true);
   }
 
-  private recordReceipt(run: WorkflowRun, step: WorkflowStep, index: number) {
+  private recordReceipt(run: WorkflowRun, step: WorkflowStep, index: number, admission = false) {
     const receipt = step.accounting![index]!;
-    this.savings().record("workflow:" + run.id + ":" + step.seq + ":" + index, {
+    const id = "workflow:" + run.id + ":" + step.seq + ":" + index;
+    if (receipt.turn && !admission) return this.savings().creditTurn(id, receipt.units);
+    this.savings().record(id, {
       ...receipt, at: Date.now(), runId: run.id, slug: run.frames[0]!.slug, kind: "workflow",
     }, receipt.turn);
   }

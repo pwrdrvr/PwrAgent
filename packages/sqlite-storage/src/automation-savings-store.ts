@@ -1,7 +1,11 @@
 import type { SavingsEvent, SavingsReader } from "@pwragent/owner-core/automation-savings-ledger";
 import type { StateDb } from "./state-db";
+import { sqliteUsageActivityChangeVersion } from "./sqlite-usage-activity-change-version";
 
 export const AUTOMATION_SAVINGS_SCHEMA = `
+  CREATE INDEX IF NOT EXISTS automation_dreaming_schedule ON automations(status, updated_at DESC, automation_id)
+    WHERE status IN ('enabled', 'paused')
+      AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.scriptSlug') END = 'dreaming';
   CREATE INDEX IF NOT EXISTS automation_runs_completed ON automation_runs(completed_at DESC)
     WHERE status = 'completed';
   CREATE VIEW IF NOT EXISTS automation_savings_usage AS
@@ -11,16 +15,26 @@ export const AUTOMATION_SAVINGS_SCHEMA = `
     WHERE l.status != 'superseded' AND l.currency = 'USD' AND l.price_status != 'unpriced'
       AND l.total_cost_micros >= 0 AND COALESCE(l.turn_usage_attributed, 1) = 1
       AND (l.scope = 'turn' OR (l.scope = 'monitor' AND l.status = 'finalized'));
+  -- Cluster new ledgers by time for range reads and expiry. Keep a unique
+  -- key for idempotent admission. Older indexed rowid tables remain
+  -- compatible, without a table rewrite on profile open.
   CREATE TABLE IF NOT EXISTS automation_savings (
-    id TEXT PRIMARY KEY, at INTEGER NOT NULL, kind TEXT NOT NULL, slug TEXT NOT NULL,
+    id TEXT NOT NULL UNIQUE, at INTEGER NOT NULL, kind TEXT NOT NULL, slug TEXT NOT NULL,
     run_id TEXT NOT NULL, units INTEGER NOT NULL, measured INTEGER NOT NULL,
     estimated INTEGER NOT NULL, tokens INTEGER NOT NULL,
-    backend TEXT, thread_id TEXT, turn_id TEXT
-  );
-  CREATE INDEX IF NOT EXISTS automation_savings_window ON automation_savings(at DESC, id DESC);
+    backend TEXT, thread_id TEXT, turn_id TEXT, PRIMARY KEY(at, id)
+  ) WITHOUT ROWID;
 `;
 
 export type SavingsTurn = { backend: string; threadId: string; turnId: string };
+
+// Keep the entire oldest UTC day. Limit writer time after a long offline
+// period and let subsequent hourly sweeps drain the remaining backlog.
+export const expireSavingsSql = `
+  DELETE FROM automation_savings WHERE (at, id) IN (
+    SELECT at, id FROM automation_savings WHERE at < ? ORDER BY at, id LIMIT 1024
+  )
+`;
 
 // Late pricing replaces a reservation, even after the workflow owner exits.
 // Look up only the completed turn, never a request snapshot or cumulative line.
@@ -92,11 +106,27 @@ export class AutomationSavingsStore implements SavingsReader {
   record(id: string, e: SavingsEvent, turn?: SavingsTurn) {
     this.state.raw.prepare(`INSERT INTO automation_savings
       (id, at, kind, slug, run_id, units, measured, estimated, tokens, backend, thread_id, turn_id)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET units = excluded.units
-        WHERE automation_savings.kind = 'workflow' AND automation_savings.turn_id IS NOT NULL
-          AND automation_savings.units = 0 AND excluded.units > 0`)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`)
       .run(id, e.at, e.kind, e.slug, e.runId, e.units, e.measuredMicros, e.estimatedMicros,
         e.tokens ?? 0, turn?.backend ?? null, turn?.threadId ?? null, turn?.turnId ?? null);
+  }
+
+  // Admission owns the timestamp. A late terminal event may only promote
+  // that receipt, never create a new one after the retention window.
+  creditTurn(id: string, units: number) {
+    if (units > 0) this.state.raw.prepare(`UPDATE automation_savings SET units = ?
+      WHERE id = ? AND kind = 'workflow' AND turn_id IS NOT NULL AND units = 0`).run(units, id);
+  }
+
+  reportSource(now: number) {
+    const db = this.state.raw;
+    if (db.inTransaction) throw new Error("Savings reports require a committed snapshot");
+    const local = sqliteUsageActivityChangeVersion(db, "savings");
+    const remote = db.pragma("data_version", { simple: true });
+    // Include the newest visible time in case the system clock moved.
+    const latest = db.prepare("SELECT at FROM automation_savings WHERE at <= ? ORDER BY at DESC LIMIT 1")
+      .pluck().get(now) as number | undefined;
+    return { key: this.state as object, dbPath: db.name, latest, version: [local, remote, latest].join("/") };
   }
 
   // Bound the working set before grouping, including on old, very large profiles.

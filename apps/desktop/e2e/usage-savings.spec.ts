@@ -5,6 +5,15 @@ import { stateDbPathForHomeRoot } from "./fixtures/readme-state-seeding";
 import { StateDb } from "../src/main/state/state-db";
 import type { DesktopApi } from "../src/renderer/src/lib/desktop-api";
 import { AutomationSavingsStore } from "@pwragent/sqlite-storage/automation-savings-store";
+import { AutomationStore } from "@pwragent/sqlite-storage/automation-store";
+import { ThreadTodoStore } from "../src/main/storage/thread-todo-store";
+
+/** Cards as the Dreaming workflow writes them, in the thread its schedule runs in. */
+const dreamingCards = [
+  ["script test", "pr-checks-summary", "Token Miser · 42 runs in 7 days · 1.86 USD · 610000 tokens", "script_test"],
+  ["routing rule test", "ci-log-digest", "Token Miser · 18 runs in 7 days · 0.74 USD · 240000 tokens", "routing_rule_test"],
+  ["workflow validate", "release-checks", "Factory · 9 runs in 7 days · 2.10 USD · 820000 tokens", "workflow_validate"],
+] as const;
 
 for (const theme of ["dark", "light"] as const) {
   test("Usage savings keeps all data and controls visible in " + theme, async () => {
@@ -30,6 +39,24 @@ for (const theme of ["dark", "light"] as const) {
               }
             }
           })();
+          const automations = new AutomationStore(db);
+          automations.createAutomation({
+            id: "dreaming-schedule", backend: "codex", threadId: "thread-smoke", name: "Dreaming", taskPrompt: "",
+            executionMode: "script", scriptSlug: "dreaming", status: "enabled",
+            schedule: { kind: "interval", every: 24, unit: "hours" }, nextRunAt: now + 6 * 3600000, now: now - 86400000,
+          });
+          automations.createRun({ id: "dreaming-last-run", automationId: "dreaming-schedule", trigger: "scheduled", now: now - 18 * 3600000 });
+          automations.markRunTerminal({ runId: "dreaming-last-run", status: "completed", now: now - 18 * 3600000 + 40000 });
+          const todos = new ThreadTodoStore(db);
+          for (const [tool, slug, evidence, name] of dreamingCards) {
+            todos.insert({
+              id: "dreaming-" + slug, backend: "codex", threadId: "thread-smoke", key: "dreaming-" + slug, kind: "handoff",
+              title: "Review " + tool + " for " + slug,
+              detail: evidence + ". Test this draft with " + name + " " + JSON.stringify({ slug }),
+              action: { type: "start_thread", prompt: "Test the " + slug + " draft. Do not publish or change any configuration." },
+              now,
+            });
+          }
         } finally {
           db.close();
         }
@@ -46,6 +73,10 @@ for (const theme of ["dark", "light"] as const) {
       const slider = page.getByRole("slider", { name: "Saved per day" });
       await expect(slider).toBeVisible();
       await expect(page.locator(".savings-tables tbody tr")).toHaveCount(10);
+      const dreaming = page.getByRole("region", { name: "Dreaming", exact: true });
+      await expect(dreaming.getByText("Scheduled", { exact: true })).toBeVisible();
+      await expect(dreaming.getByRole("list", { name: "Open Dreaming proposals" }).getByRole("listitem"))
+        .toHaveCount(dreamingCards.length);
       for (const width of [1440, 1100, 820, 650]) {
         await browser.evaluate((win, w) => win.setContentSize(w, 860), width);
         await expect.poll(() => page.evaluate(() => window.innerWidth)).toBe(width);
@@ -54,7 +85,7 @@ for (const theme of ["dark", "light"] as const) {
           await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
         });
         const geometry = await page.locator(".savings-view").evaluate((root) => {
-          const controls = [...root.querySelectorAll("button, [role=slider]")];
+          const controls = [...root.querySelectorAll("button, summary, [role=slider]")];
           const tables = [...root.querySelectorAll("table")].map((node) => node.getBoundingClientRect());
           return {
             width: root.clientWidth, content: root.scrollWidth, controls: controls.length,
@@ -62,7 +93,7 @@ for (const theme of ["dark", "light"] as const) {
               const rect = node.getBoundingClientRect();
               return !node.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
             }).map((node) => node.outerHTML.slice(0, 100)),
-            clipped: [...root.querySelectorAll("th, td, dd, button")].filter((node) =>
+            clipped: [...root.querySelectorAll("th, td, dd, button, summary")].filter((node) =>
               !node.clientWidth || node.scrollWidth > node.clientWidth + 1).map((node) => node.textContent),
             stacked: tables[1]!.top >= tables[0]!.bottom,
           };
@@ -73,16 +104,20 @@ for (const theme of ["dark", "light"] as const) {
         expect(geometry.clipped).toEqual([]);
         expect(geometry.stacked).toBe(width <= 1040);
       }
+      const draft = dreaming.locator("details").first();
+      await draft.locator("summary").click();
+      await expect(draft.locator("code")).toBeVisible();
+      await draft.locator("summary").click();
       await slider.focus();
       await slider.press("Home");
       await expect(slider).toHaveAttribute("aria-valuenow", "1");
       await slider.press("ArrowRight");
       await expect(slider).toHaveAttribute("aria-valuenow", "2");
-      await expect(slider).toHaveAttribute("aria-valuetext", /Measured spend.*LLM spend.*Substituted-run cost/);
+      await expect(slider).toHaveAttribute("aria-valuetext", /Saved .*Avoided turns worth .*LLM spend .*Measured spend/);
       await page.getByRole("button", { name: "90d", exact: true }).click();
       await expect(slider).toHaveAttribute("aria-valuemax", "90");
-      await page.getByRole("button", { name: "smart", exact: true }).click();
-      await expect(page.getByText(/10 min each/)).toBeVisible();
+      await page.getByRole("button", { name: "Smart", exact: true }).click();
+      await expect(page.getByText("10 min per avoided turn")).toBeVisible();
     } finally {
       await app.close();
     }

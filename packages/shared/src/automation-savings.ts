@@ -1,3 +1,8 @@
+import type { AutomationDetail } from "./contracts/automations";
+
+export type DreamingSchedule = Pick<AutomationDetail,
+  "backend" | "threadId" | "status" | "nextRunAt" | "lastRunAt" | "lastRunStatus">;
+
 export const savingsPresets = ["smol", "regular", "smart", "ultra"] as const;
 export const savingsWindows = [7, 30, 90] as const;
 export type SavingsRequest = { baseline: typeof savingsPresets[number]; days: typeof savingsWindows[number] };

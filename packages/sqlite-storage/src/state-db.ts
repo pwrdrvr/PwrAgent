@@ -1,4 +1,5 @@
-import { AUTOMATION_SAVINGS_SCHEMA } from "./automation-savings-store";
+import { AUTOMATION_SAVINGS_SCHEMA, expireSavingsSql } from "./automation-savings-store";
+import { savingsWindowStart } from "@pwragent/owner-core/automation-savings-ledger";
 import { WORKFLOW_GRAPH_SCHEMA } from "./workflow-graph-store";
 import { SCRIPT_SCHEMA } from "./script-store";
 import { OPEN_REPLAY_GATE } from "./token-miser-storage-sqlite";
@@ -2641,6 +2642,7 @@ export class StateDb {
 
   cleanupExpired(now = Date.now(), reclaimPages?: number): void {
     const cleanup = this.db.transaction(() => {
+      this.db.prepare(expireSavingsSql).run(savingsWindowStart(now, 90));
       this.db
         .prepare("DELETE FROM browse_sessions WHERE expires_at < ?")
         .run(now);

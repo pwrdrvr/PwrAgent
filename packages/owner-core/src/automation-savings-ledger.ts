@@ -76,9 +76,13 @@ export function decisionSpend(value: unknown, reserved: number) {
   };
 }
 
+export function savingsWindowStart(now: number, days: SavingsRequest["days"]) {
+  return Math.floor(now / dayMs) * dayMs - (days - 1) * dayMs;
+}
+
 export function automationSavings(reader: SavingsReader, request: SavingsRequest, now = Date.now()): AutomationSavingsSummary {
   const { baseline, days } = savingsRequest(request);
-  const from = Math.floor(now / dayMs) * dayMs - (days - 1) * dayMs;
+  const from = savingsWindowStart(now, days);
   const events = reader.read(from, now, maxRows + 1);
   const assumption = assumptions[baseline];
   const daily = Array.from({ length: days }, (_, index) => ({

@@ -116,6 +116,17 @@ it("charges partial batches, credits only valid successful outcomes and keeps mi
     });
   }));
 
+it("does not reinsert an expired admission as new work on terminal delivery", () => fixture(async (db, store) => {
+  store.publish(graph);
+  const owner = engine(store, async (_, __, ___, accept) => {
+    accept(target);
+    db.raw.prepare("DELETE FROM automation_savings WHERE turn_id = ?").run(target.turnId);
+    return { openFindings: 0 };
+  });
+  await owner.drive(owner.create(graph, {}, actor));
+  expect(store.savings().read(0, Date.now(), 1)).toEqual([]);
+}));
+
 it("recovers accepted work after shutdown before terminal delivery without re-dispatch", async () => {
   vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
   try {

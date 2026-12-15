@@ -226,6 +226,7 @@ export function UsageActivity({ desktopApi, initialProvider, onLensChange }: {
     if (filter && usageAccountProvider(filter) !== provider) selectAccountRef.current("");
   }), [desktopApi, showLens]);
   useEffect(() => {
+    if (savings) return;
     const readModelSettings = () => void desktopApi?.readSettings?.({}).then((value) => {
       if (!mounted.current) return;
       setHelperModels(value.snapshot.models.helperModels);
@@ -236,7 +237,7 @@ export function UsageActivity({ desktopApi, initialProvider, onLensChange }: {
     // window focuses this one, so a Helper model or account name change lands then.
     window.addEventListener("focus", readModelSettings);
     return () => window.removeEventListener("focus", readModelSettings);
-  }, [desktopApi]);
+  }, [desktopApi, savings]);
 
   const allSummary = useMemo(() => snapshot ? summarizeUsageActivity(snapshot.rows, snapshot.from, snapshot.to) : undefined, [snapshot]);
   const usageAccounts = useMemo(() => buildUsageAccounts(allSummary?.rows ?? [], snapshot?.accounts ?? [], accountNames, snapshot?.tokenAccounts ?? []),
@@ -425,17 +426,29 @@ export function UsageActivity({ desktopApi, initialProvider, onLensChange }: {
   refreshRef.current = refresh;
   const snapshotRef = useRef(snapshot);
   snapshotRef.current = snapshot;
+  const returningFromSavings = useRef(false);
 
   // Every selection change reads at once; a custom range waits for typing to
   // pause so each keystroke in a date field is not a read.
   useEffect(() => {
+    if (savings) {
+      returningFromSavings.current = true;
+      return;
+    }
     if (!peersReady || !desktopApi?.readUsageActivity) return;
+    if (returningFromSavings.current) {
+      returningFromSavings.current = false;
+      const current = snapshotRef.current;
+      if (current?.queryKey === queryKey && Date.now() - current.readAt < STALE_AFTER) return;
+      discoverPeers();
+    }
     const timer = window.setTimeout(() => void refreshRef.current(), preset === "custom" ? USAGE_CUSTOM_RANGE_DEBOUNCE_MS : 0);
     return () => window.clearTimeout(timer);
-  }, [queryKey, peersReady, desktopApi, preset]);
+  }, [queryKey, peersReady, desktopApi, preset, savings, discoverPeers]);
   // Coming back to the window rereads data that has gone stale, and picks up
   // peers that connected meanwhile.
   useEffect(() => {
+    if (savings) return;
     const onFocus = () => {
       const current = snapshotRef.current;
       if (!current || Date.now() - current.readAt < STALE_AFTER) return;
@@ -444,7 +457,7 @@ export function UsageActivity({ desktopApi, initialProvider, onLensChange }: {
     };
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
-  }, [discoverPeers]);
+  }, [discoverPeers, savings]);
 
   const accountRows = useMemo(() => summary?.groups.flatMap((group) => group.rows) ?? [], [summary]);
   const included = useMemo(() => scopedSummary?.groups.flatMap((group) => group.rows) ?? [], [scopedSummary]);
