@@ -63,6 +63,7 @@ import {
 } from "./pwragent-factory-agent-tools.js";
 import { buildPwrAgentToolGuideDefinition } from "./pwragent-tool-guide.js";
 import { buildCurrentTurnInputSourceTool, type CurrentTurnInputSourceHandler } from "./current-turn-input-source-tool";
+import { buildPromptTemplateToolDefinitions, type PromptTemplateOwner } from "./pwragent-prompt-template-agent-tools";
 import { AgentToolRouter } from "./agent-tool-router.js";
 import { buildTokenMiserToolDefinitions } from "./token-miser-agent-tools.js";
 import type { TokenMiserStore } from "../token-miser/token-miser-store.js";
@@ -118,6 +119,7 @@ export function resolveAgentToolCatalogs(params: {
   messagingHandler?: PwrAgentMessagingHandler;
   messagingWorkingUpdatesHandler?: MessagingWorkingUpdatesHandler;
   taskMonitorHandler?: PwrAgentTaskMonitorHandler;
+  promptTemplateOwner?: PromptTemplateOwner;
   threadInspectionHandler?: PwrAgentThreadInspectionHandler;
   forgeReadHandler?: ForgeReadHandler;
   forgePrToolHandler?: ForgePrToolHandler;
@@ -157,6 +159,7 @@ export function resolveAgentToolCatalogs(params: {
   const appDynamicTools = appRouter.buildDynamicToolSpecs();
   const threadRouter = new AgentToolRouter([
     ...buildPwrAgentThreadToolDefinitions(params.threadInspectionHandler),
+    ...(params.promptTemplateOwner ? buildPromptTemplateToolDefinitions(params.promptTemplateOwner) : []),
     ...(params.fileOutlineTool ? [params.fileOutlineTool] : []),
     ...buildTerminalOutputToolDefinitions(params.terminalOutputHandler),
   ], { unsupportedMessage: "Unsupported PwrAgent thread tool." });
