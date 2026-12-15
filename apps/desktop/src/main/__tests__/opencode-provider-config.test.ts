@@ -1056,4 +1056,94 @@ describe("opencode-provider-config", () => {
       { apiKeyName: "Anthropic main", reason: "incompatible" },
     ]);
   });
+
+  it("isolates immediate OpenCode steer rejections from parent turns and concurrent accepted steers", async () => {
+    const promptHandlers: Array<{ resolve: (value: unknown) => void; reject: (error: Error) => void }> = [];
+    const promptErrors: Array<unknown> = [];
+    let promptCount = 0;
+    const db = openInMemoryStateDb();
+    const store = new AcpSessionStore(db);
+    const client = new AcpAgentClient({
+      backendId: "acp:opencode",
+      supportsTurnSteering: true,
+      transport: {
+        request: (method) => {
+          if (method === "initialize") {
+            return Promise.resolve({
+              protocolVersion: 1,
+              agentCapabilities: { loadSession: true },
+              agentInfo: { name: "OpenCode", version: "1.19.6" },
+            });
+          }
+          if (method === "session/new") {
+            return Promise.resolve({ sessionId: "oc-ses-iso" });
+          }
+          if (method === "session/prompt") {
+            promptCount += 1;
+            if (promptCount === 2) {
+              // Steer #1 rejects immediately before setImmediate.
+              return Promise.reject(new Error("Immediate steer rejection"));
+            }
+            return new Promise((resolve, reject) => {
+              promptHandlers.push({ resolve, reject });
+            });
+          }
+          return Promise.resolve({});
+        },
+        notify: async () => undefined,
+        onNotification: () => () => undefined,
+        onRequest: () => () => undefined,
+        onDisconnect: () => () => undefined,
+      },
+      store,
+      onSessionUpdate: () => undefined,
+      onPromptError: (event) => {
+        promptErrors.push(event.error);
+      },
+    });
+
+    try {
+      await client.initialize();
+      const created = await client.startSession({ cwd: "/tmp/ws", executionMode: "default" });
+      const turn = await client.startPrompt({
+        sessionId: created.sessionId,
+        prompt: "Primary prompt",
+        promptContent: [{ type: "text", text: "Primary prompt" }],
+      });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      // Steer #1 rejects immediately and throws directly to the caller.
+      await expect(
+        client.steerSession({
+          sessionId: created.sessionId,
+          expectedTurnId: turn.turnId,
+          interjectionId: "steer-imm-1",
+          text: "Bad steer",
+          prompt: "Bad steer",
+          content: [{ type: "text", text: "Bad steer" }],
+        }),
+      ).rejects.toThrow("Immediate steer rejection");
+
+      // Steer #2 is accepted into the active turn, then fails asynchronously later.
+      await client.steerSession({
+        sessionId: created.sessionId,
+        expectedTurnId: turn.turnId,
+        interjectionId: "steer-async-2",
+        text: "Accepted steer",
+        prompt: "Accepted steer",
+        content: [{ type: "text", text: "Accepted steer" }],
+      });
+
+      promptHandlers[0]!.resolve({ stopReason: "end_turn" });
+      promptHandlers[1]!.reject(new Error("Accepted steer async failure"));
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      expect(promptErrors).toHaveLength(1);
+      expect(String(promptErrors[0])).toContain("Accepted steer async failure");
+      expect(client.hasActiveTurns()).toBe(false);
+    } finally {
+      await client.dispose();
+      db.close();
+    }
+  });
 });

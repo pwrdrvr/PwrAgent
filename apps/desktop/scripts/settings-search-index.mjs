@@ -352,9 +352,9 @@ export function buildSettingsSearchIndex() {
     const isFocus = (expression) => focusTexts.has(unwrap(expression)?.getText() ?? "");
     const isSectionProp = (expression) => isSectionBody && unwrap(expression)?.getText() === "props.section";
     // An agent card that renders for one agent only says so with its registry
-    // id (`entry.registryId === "kimi"`): that is the agent's page, not every
-    // agent's.
-    const isRegistryId = (expression) => /(^|\.)registryId$/.test(unwrap(expression)?.getText() ?? "");
+    // id (`entry.registryId === "kimi"`) or harness (`props.harness === "codex"`):
+    // that is the agent's page, not every agent's.
+    const isRegistryId = (expression) => /(^|\.)(registryId|harness)$/.test(unwrap(expression)?.getText() ?? "");
 
     // Local constants a condition may name (`hasAntigravitySetup`), so the
     // condition is read through to what they hold.

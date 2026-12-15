@@ -176,8 +176,16 @@
     "Provider collision"
   ],
   "models/opencode": [
+    "API key",
+    "Base URL",
+    "Context cap (tokens)",
     "Detected paths",
-    "Runtime"
+    "ID",
+    "List the endpoint's models",
+    "Name",
+    "Runs locally",
+    "Runtime",
+    "Tool discovery"
   ],
   "plugins": [
     "Attach images in text pasted from Linear",

@@ -3,6 +3,7 @@ import { GrokTurnTargetChanged } from "../acp/grok-native-turn";
 import {
   buildOpenCodeCatalogSummary,
   buildOpenCodeProviderConfig,
+  classifyOpenCodeVaultRecords,
   resolveOpenCodeStandaloneVaultTarget,
 } from "../acp/opencode-provider-config";
 import {
@@ -866,35 +867,74 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     }
     if (typeof settingsService?.onCodexModelProviderCatalogRefresh === "function") {
       ports.unsubscribers.push(settingsService.onCodexModelProviderCatalogRefresh(async (providerIds) => {
-        const refreshCodex = ports.refreshCodexProviderCatalogs({ rereadProviders: providerIds ?? true }).catch((error: unknown) => {
-          backendRegistryLog.debug("Codex catalog refresh fell back to configured provider endpoints", {
-            error: error instanceof Error ? error.message : String(error),
-          });
-          return ports.codexModelProviderCatalog.listModelOptions().catch(() => []);
-        });
-        const refreshStandaloneVault = (async () => {
-          ports.codexModelProviderCatalog.invalidateStandaloneDiscovery();
-          const configuredProviders = ports.resolveCodexModelProvidersFn();
-          const coveredBaseUrls = configuredProviders.map((provider) => provider.baseUrl);
-          const vaultEntries = await settingsService
-            ?.resolveEligibleOpenCodeVaultEntries?.(coveredBaseUrls)
-            .catch(() => []) ?? [];
-          await Promise.all(
-            vaultEntries.map(async (entry) => {
-              const target = resolveOpenCodeStandaloneVaultTarget(entry.record);
-              if (!target) return;
-              await ports.codexModelProviderCatalog
-                .discoverStandaloneEndpointModels(target.baseUrl, entry.secret)
-                .catch(() => []);
-            }),
-          );
-          ports.acpBackend.invalidateOpenCodeRuntimeConfig();
-        })();
+        const configuredProviders = ports.resolveCodexModelProvidersFn();
+        const coveredBaseUrls = configuredProviders.map((provider) => provider.baseUrl);
+        const requestedIds = providerIds && providerIds.length > 0 ? new Set(providerIds) : undefined;
+        const configuredIds = new Set(configuredProviders.map((provider) => provider.id));
+        const requestedCodexIds = requestedIds
+          ? [...requestedIds].filter((id) => configuredIds.has(id))
+          : undefined;
+        const shouldRefreshCodex = requestedIds === undefined || (requestedCodexIds?.length ?? 0) > 0;
+
+        // Classify standalone vault keys without reading secrets so refreshing
+        // one configured provider or one vault key never fans out across all
+        // unrelated vault endpoints or keychain entries.
+        const matchingVaultEntries = requestedIds
+          ? classifyOpenCodeVaultRecords({
+              records: settingsService?.readApiKeyRecords?.() ?? [],
+              coveredProviders: configuredProviders,
+            }).kept.filter((entry) => requestedIds.has(entry.providerId))
+          : undefined;
+        const shouldRefreshStandalone = requestedIds === undefined || (matchingVaultEntries?.length ?? 0) > 0;
+
+        const refreshCodex = shouldRefreshCodex
+          ? ports.refreshCodexProviderCatalogs({
+              rereadProviders: requestedCodexIds ?? true,
+            }).catch((error: unknown) => {
+              backendRegistryLog.debug("Codex catalog refresh fell back to configured provider endpoints", {
+                error: error instanceof Error ? error.message : String(error),
+              });
+              return ports.codexModelProviderCatalog.listModelOptions().catch(() => []);
+            })
+          : Promise.resolve();
+
+        const refreshStandaloneVault = shouldRefreshStandalone
+          ? (async () => {
+              if (matchingVaultEntries) {
+                for (const entry of matchingVaultEntries) {
+                  ports.codexModelProviderCatalog.invalidateStandaloneDiscovery(entry.target.baseUrl);
+                }
+              } else {
+                ports.codexModelProviderCatalog.invalidateStandaloneDiscovery();
+              }
+              const vaultEntries = await settingsService
+                ?.resolveEligibleOpenCodeVaultEntries?.(
+                  coveredBaseUrls,
+                  matchingVaultEntries
+                    ? { onlyProviderIds: matchingVaultEntries.map((entry) => entry.providerId) }
+                    : undefined,
+                )
+                .catch(() => []) ?? [];
+              await Promise.all(
+                vaultEntries.map(async (entry) => {
+                  const target = resolveOpenCodeStandaloneVaultTarget(entry.record);
+                  if (!target) return;
+                  await ports.codexModelProviderCatalog
+                    .discoverStandaloneEndpointModels(target.baseUrl, entry.secret)
+                    .catch(() => []);
+                }),
+              );
+            })()
+          : Promise.resolve();
+
         await Promise.all([refreshCodex, refreshStandaloneVault]);
-        await ports.emit({
-          backend: "acp:opencode",
-          notification: { method: "backend/providerStatus/updated", params: { backend: "acp:opencode" } },
-        });
+        if (shouldRefreshCodex || shouldRefreshStandalone) {
+          ports.acpBackend.invalidateOpenCodeRuntimeConfig();
+          await ports.emit({
+            backend: "acp:opencode",
+            notification: { method: "backend/providerStatus/updated", params: { backend: "acp:opencode" } },
+          });
+        }
       }));
     }
   });

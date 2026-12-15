@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   BONSAI_2_27B_DISPLAY_NAME,
   BONSAI_2_27B_MODEL_ID,
@@ -28,6 +29,23 @@ const MAX_MODELS_RESPONSE_BYTES = 8 * 1024 * 1024;
 const MAX_DISCOVERED_MODELS = 2_000;
 const MAX_MODEL_PAGES = 20;
 const MAX_ERROR_LENGTH = 200;
+const MAX_TEST_OBSERVATIONS = 128;
+
+function normalizeStandaloneEndpointKey(baseUrl: string): string {
+  const trimmed = baseUrl.trim();
+  try {
+    const parsed = new URL(trimmed);
+    const pathname = parsed.pathname.replace(/\/+$/u, "");
+    return `${parsed.origin.toLowerCase()}${pathname}`;
+  } catch {
+    return trimmed.replace(/\/+$/u, "").toLowerCase();
+  }
+}
+
+function hashApiKeyFingerprint(apiKey: string | undefined): string {
+  if (!apiKey) return "";
+  return createHash("sha256").update(apiKey).digest("hex");
+}
 
 function providerModelOptions(
   provider: CodexModelProviderSettings,
@@ -126,14 +144,19 @@ export class CodexModelProviderCatalog {
     this.discoveryGeneration += 1;
     this.discovery.clear();
     this.standaloneDiscovery.clear();
+    const configuredIds = new Set(this.options.resolveProviders().map((provider) => provider.id));
+    for (const id of this.testObservations.keys()) {
+      if (!configuredIds.has(id)) {
+        this.testObservations.delete(id);
+      }
+    }
   }
 
   /** Read the cached catalog state for a standalone vault endpoint without performing network I/O. */
   standaloneCatalogState(
     baseUrl: string,
   ): Pick<CodexModelProviderCatalogState, "status" | "discoveredCount" | "truncated" | "error" | "readAt"> {
-    const normalizedBase = baseUrl.replace(/\/+$/u, "");
-    const state = this.standaloneDiscovery.get(normalizedBase.toLowerCase());
+    const state = this.standaloneDiscovery.get(normalizeStandaloneEndpointKey(baseUrl));
     if (!state) return { status: "pending" };
     if (state.error !== undefined) return { status: "unavailable", error: state.error };
     if (!state.discovery) return { status: "pending" };
@@ -148,7 +171,7 @@ export class CodexModelProviderCatalog {
   /** Forget cached standalone vault discovery entries so the next refresh re-reads them. */
   invalidateStandaloneDiscovery(baseUrl?: string): void {
     if (baseUrl) {
-      this.standaloneDiscovery.delete(baseUrl.replace(/\/+$/u, "").toLowerCase());
+      this.standaloneDiscovery.delete(normalizeStandaloneEndpointKey(baseUrl));
       return;
     }
     this.standaloneDiscovery.clear();
@@ -164,10 +187,10 @@ export class CodexModelProviderCatalog {
     apiKey: string | undefined,
   ): Promise<CodexProviderCatalogModel[]> {
     const normalizedBase = baseUrl.replace(/\/+$/u, "");
-    const cacheKey = normalizedBase.toLowerCase();
+    const cacheKey = normalizeStandaloneEndpointKey(normalizedBase);
     const generation = this.discoveryGeneration;
     const now = this.options.now?.() ?? Date.now();
-    const fingerprint = `${normalizedBase}\0${apiKey ?? ""}`;
+    const fingerprint = `${cacheKey}\0${hashApiKeyFingerprint(apiKey)}`;
     const current = this.standaloneDiscovery.get(cacheKey);
     if (current && current.fingerprint === fingerprint && (current.promise || current.expiresAt > now)) {
       if (current.promise) await current.promise;
@@ -548,11 +571,17 @@ export class CodexModelProviderCatalog {
         : verdict.kind === "codex-only" && chatCompletions?.error
           ? `/chat/completions answered ${chatCompletions.error} at the last test`
           : undefined;
+      this.testObservations.delete(provider.id);
       this.testObservations.set(provider.id, {
         baseUrl: provider.baseUrl,
         harnessSupport: verdict.kind,
         ...(note ? { harnessSupportNote: note } : {}),
       });
+      while (this.testObservations.size > MAX_TEST_OBSERVATIONS) {
+        const oldest = this.testObservations.keys().next().value;
+        if (oldest === undefined) break;
+        this.testObservations.delete(oldest);
+      }
     } else {
       this.testObservations.delete(provider.id);
     }

@@ -633,6 +633,7 @@ export type OpenCodeSettingsProviderSource = {
   resolveCodexModelProviderKeys(): Promise<Record<string, string>>;
   resolveEligibleOpenCodeVaultEntries?(
     coveredBaseUrls?: readonly string[],
+    options?: { onlyProviderIds?: readonly string[] },
   ): Promise<OpenCodeVaultProviderInput[]>;
 };
 
@@ -836,6 +837,7 @@ export async function readOpenCodeVaultEntriesWithSkips(params: {
   getSecret: (secretName: ReturnType<typeof apiKeySecretName>) => Promise<string | undefined>;
   coveredProviders?: readonly Pick<CodexModelProviderSettings, "id" | "name" | "baseUrl" | "apiKeyId">[];
   coveredBaseUrls?: readonly string[];
+  onlyProviderIds?: readonly string[];
 }): Promise<{
   entries: OpenCodeVaultProviderInput[];
   skipped: OpenCodeSkippedVaultKey[];
@@ -845,8 +847,10 @@ export async function readOpenCodeVaultEntriesWithSkips(params: {
     coveredProviders: params.coveredProviders,
     coveredBaseUrls: params.coveredBaseUrls,
   });
+  const allowedIds = params.onlyProviderIds ? new Set(params.onlyProviderIds) : undefined;
   const entries: OpenCodeVaultProviderInput[] = [];
   for (const item of kept) {
+    if (allowedIds && !allowedIds.has(item.providerId)) continue;
     const secret = await params.getSecret(apiKeySecretName(item.record.id)).catch(() => undefined);
     if (secret?.trim()) {
       entries.push({ record: item.record, secret: secret.trim(), providerId: item.providerId });
@@ -865,6 +869,7 @@ export async function readEligibleOpenCodeVaultEntries(params: {
   getSecret: (secretName: ReturnType<typeof apiKeySecretName>) => Promise<string | undefined>;
   coveredProviders?: readonly Pick<CodexModelProviderSettings, "id" | "name" | "baseUrl" | "apiKeyId">[];
   coveredBaseUrls?: readonly string[];
+  onlyProviderIds?: readonly string[];
 }): Promise<OpenCodeVaultProviderInput[]> {
   const { entries } = await readOpenCodeVaultEntriesWithSkips(params);
   return entries;

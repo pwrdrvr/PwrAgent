@@ -469,7 +469,7 @@ type AcpCompactPromptUsage = {
 
 type OpenCodeSteerPromptOutcome =
   | { ok: true; result: unknown }
-  | { ok: false; error: unknown };
+  | { ok: false; error: unknown; handledDirectly?: boolean };
 
 type AcpActiveTurn = {
   conversationHistoryConfirmed?: boolean;
@@ -2472,6 +2472,7 @@ export class AcpAgentClient {
       },
       ACP_TURN_PROMPT_REQUEST_TIMEOUT_MS,
     );
+    let handedOffToTurn = false;
     const tracked: Promise<OpenCodeSteerPromptOutcome> = steerPromise.then(
       (result) => {
         activeTurn.accumulatedPromptUsage = mergeAcpPromptResultUsage(
@@ -2481,10 +2482,13 @@ export class AcpAgentClient {
         return { ok: true as const, result };
       },
       (error: unknown) => {
-        if (activeTurn.openCodeSteerFailure === undefined) {
-          activeTurn.openCodeSteerFailure = error;
+        if (handedOffToTurn) {
+          if (activeTurn.openCodeSteerFailure === undefined) {
+            activeTurn.openCodeSteerFailure = error;
+          }
+          return { ok: false as const, error };
         }
-        return { ok: false as const, error };
+        return { ok: false as const, error, handledDirectly: true as const };
       },
     );
     const steerSet = activeTurn.pendingOpenCodeSteerPrompts
@@ -2500,11 +2504,17 @@ export class AcpAgentClient {
       new Promise<"accepted">((resolve) => setImmediate(() => resolve("accepted"))),
     ]);
     if (immediate !== "accepted" && !immediate.ok) {
-      if (activeTurn.openCodeSteerFailure === immediate.error) {
-        activeTurn.openCodeSteerFailure = undefined;
-      }
+      steerSet.delete(tracked);
       throw immediate.error;
     }
+    if (
+      immediate === "accepted"
+      && (this.disposed || this.activeTurns.get(params.sessionId) !== activeTurn)
+    ) {
+      steerSet.delete(tracked);
+      throw new Error("The OpenCode turn finished before steering was accepted");
+    }
+    handedOffToTurn = true;
 
     const receivedAt = this.now();
     const displayPrompt = params.prompt ?? params.text;
@@ -3421,7 +3431,7 @@ export class AcpAgentClient {
           }
           for (const outcome of settled) {
             if (!outcome.ok) {
-              if (activeTurn.openCodeSteerFailure === undefined) {
+              if (!outcome.handledDirectly && activeTurn.openCodeSteerFailure === undefined) {
                 activeTurn.openCodeSteerFailure = outcome.error;
               }
             } else {

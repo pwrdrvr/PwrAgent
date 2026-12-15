@@ -210,4 +210,36 @@ describe("classifyOpenCodeVaultRecords", () => {
     expect(classifyOpenCodeVaultRecords({ records: [pinned] }).skipped)
       .toEqual([{ apiKeyName: "Proxy MathOS", reason: "origin-mismatch" }]);
   });
+
+  it("scaling: scoped vault refresh reads only the requested provider's secret instead of all M vault keys", async () => {
+    const records: ApiKeyRecord[] = Array.from({ length: 40 }, (_, index) => ({
+      id: `ak_custom_${index}`,
+      provider: "custom",
+      name: `Endpoint ${index}`,
+      baseUrl: `https://api-${index}.example.com/v1`,
+      fingerprint: `sk-…${String(index).padStart(4, "0")}`,
+      valueSha256Prefix: `${String(index).padStart(8, "0")}`,
+      allowedFeatures: ["codex_model_provider"],
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    }));
+    const full = classifyOpenCodeVaultRecords({ records });
+    expect(full.kept).toHaveLength(40);
+    const target = full.kept[27]!;
+
+    let secretReads = 0;
+    const entries = await readEligibleOpenCodeVaultEntries({
+      records,
+      getSecret: async () => {
+        secretReads += 1;
+        return "sk-secret";
+      },
+      onlyProviderIds: [target.providerId],
+    });
+
+    expect(secretReads).toBe(1);
+    expect(entries).toHaveLength(1);
+    expect(entries[0]?.providerId).toBe(target.providerId);
+    expect(entries[0]?.record.id).toBe(target.record.id);
+  });
 });

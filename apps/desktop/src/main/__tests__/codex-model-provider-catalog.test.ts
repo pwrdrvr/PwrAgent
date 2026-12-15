@@ -372,5 +372,45 @@ describe("CodexModelProviderCatalog catalogs", () => {
       status: "ready",
       discoveredCount: 2,
     });
+    // Default port and host casing normalize to the same endpoint key.
+    expect(catalog.standaloneCatalogState("https://MATHOS.EXAMPLE:443/v1/")).toMatchObject({
+      status: "ready",
+      discoveredCount: 2,
+    });
+    catalog.invalidateStandaloneDiscovery("https://MATHOS.EXAMPLE:443/v1/");
+    expect(catalog.standaloneCatalogState(mathos.baseUrl)).toEqual({ status: "pending" });
+  });
+
+  it("prunes stale testObservations on invalidate() while keeping configured providers", async () => {
+    let activeProviders = [refuseless];
+    const fetch = vi.fn(async (url: string) => {
+      if (url.endsWith("/models")) {
+        return new Response(JSON.stringify({ data: [{ id: "deepseek-v4" }] }), { status: 200 });
+      }
+      if (url.endsWith("/responses")) {
+        return new Response(JSON.stringify({ error: { message: "not found" } }), { status: 404 });
+      }
+      return new Response(
+        JSON.stringify({ choices: [{ message: { role: "assistant", content: "OK" } }] }),
+        { status: 200 },
+      );
+    });
+    const catalog = new CodexModelProviderCatalog({
+      resolveProviders: () => activeProviders,
+      resolveKeys: async () => ({}),
+      fetch,
+    });
+    await catalog.test(refuseless, "rk");
+    await catalog.test({ id: "ephemeral-draft", name: "Draft", baseUrl: refuseless.baseUrl, models: ["deepseek-v4"] }, "rk");
+    expect(catalog.catalogStates()[0]?.harnessSupport).toBe("opencode-only");
+
+    catalog.invalidate();
+    expect(catalog.catalogStates()[0]?.harnessSupport).toBe("opencode-only");
+
+    // Removing the provider and invalidating drops its stale observation.
+    activeProviders = [];
+    catalog.invalidate();
+    activeProviders = [refuseless];
+    expect(catalog.catalogStates()[0]?.harnessSupport).toBeUndefined();
   });
 });
