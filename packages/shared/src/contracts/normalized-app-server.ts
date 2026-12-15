@@ -3552,7 +3552,8 @@ export type AppServerNotification =
         threadId: string;
         model?: string;
         fastMode?: boolean;
-        cyberAccessProgram?: CyberAccessProgram;
+        /** null explicitly removes the override across JSON transports. */
+        cyberAccessProgram?: CyberAccessProgram | null;
         reasoningEffort?: string;
         serviceTier?: string;
       };

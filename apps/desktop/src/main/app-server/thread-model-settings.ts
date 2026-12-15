@@ -1,3 +1,4 @@
+import { isMethodUnavailableError } from "@pwragent/owner-core/codex-app-server/client";
 import { isDaybreak } from "@pwragent/shared/codex-daybreak";
 import { buildThreadIdentityKey, isAcpBackendId } from "@pwragent/shared/contracts/navigation";
 import {
@@ -64,8 +65,11 @@ export class ThreadModelSettings {
   async setThreadModelSettings(
     params: SetThreadModelSettingsRequest
   ): Promise<SetThreadModelSettingsResponse> {
+    if (params.resetCyberAccess && (params.backend !== "codex" || params.cyberAccessProgram !== undefined)) {
+      throw new Error("Reset Cyber access separately from selecting a program on a Codex thread.");
+    }
     const modelSettingsManuallyUpdatedAt =
-      "model" in params || "reasoningEffort" in params || "cyberAccessProgram" in params
+      "model" in params || "reasoningEffort" in params || "cyberAccessProgram" in params || params.resetCyberAccess
         ? Date.now()
         : undefined;
     return await this.threadModelSettingsLocks.run(
@@ -142,7 +146,16 @@ export class ThreadModelSettings {
         currentEffort,
       ];
     }
-    const modelSettings = await this.host().resolveModelSettings(
+    // A reset alone must work even when the catalog has dropped the model
+    // itself. Do not substitute a new default or discard the saved effort.
+    const resetOnly = params.resetCyberAccess && !("model" in params || "reasoningEffort" in params
+      || "serviceTier" in params || "fastMode" in params);
+    const modelSettings = resetOnly ? {
+      model: current?.model,
+      reasoningEffort: current?.reasoningEffort,
+      serviceTier: current?.serviceTier,
+      fastMode: current?.fastMode,
+    } : await this.host().resolveModelSettings(
       params.backend,
       {
         model: "model" in params ? params.model : currentModel,
@@ -161,7 +174,7 @@ export class ThreadModelSettings {
               ? undefined
               : current?.serviceTier,
         fastMode: "fastMode" in params ? params.fastMode : current?.fastMode,
-        cyberAccessProgram: params.cyberAccessProgram ?? current?.cyberAccessProgram,
+        cyberAccessProgram: params.resetCyberAccess ? undefined : params.cyberAccessProgram ?? current?.cyberAccessProgram,
       },
       "settings-refresh",
     );
@@ -169,6 +182,15 @@ export class ThreadModelSettings {
       modelSettings.model !== current?.model ||
       modelSettings.reasoningEffort !== current?.reasoningEffort;
     const persistModelSettings = async (): Promise<void> => {
+      if (params.resetCyberAccess && isDaybreak(current?.cyberAccessProgram)) {
+        try {
+          await this.codexClient.updateThreadMetadata?.({ threadId: params.threadId, daybreakEnabled: false });
+        } catch (error) {
+          // Older Codex builds can lack the method or just the Daybreak field.
+          if (!isMethodUnavailableError(error, "thread/metadata/update")
+            && !/unknown field.*daybreakEnabled/i.test(String(error))) throw error;
+        }
+      }
       if (params.backend === "codex" && params.cyberAccessProgram !== undefined
         && params.cyberAccessProgram !== current?.cyberAccessProgram) {
         if (!this.codexClient.updateThreadMetadata) throw new Error("This Codex version cannot save Daybreak settings.");
@@ -181,6 +203,7 @@ export class ThreadModelSettings {
         backend: params.backend,
         threadId: params.threadId,
         ...modelSettings,
+        ...(params.resetCyberAccess ? { resetCyberAccess: true as const } : {}),
         ...metadata,
       });
     };
@@ -275,6 +298,7 @@ export class ThreadModelSettings {
         params: {
           threadId: params.threadId,
           ...modelSettings,
+          ...(params.resetCyberAccess ? { cyberAccessProgram: null } : {}),
         },
       },
     });

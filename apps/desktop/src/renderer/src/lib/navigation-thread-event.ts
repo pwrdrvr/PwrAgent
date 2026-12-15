@@ -111,7 +111,7 @@ export function applyNavigationThreadEvent(thread: NavigationThreadSummary, even
         ...("reasoningEffort" in params ? { reasoningEffort: params.reasoningEffort } : {}),
         ...("serviceTier" in params ? { serviceTier: params.serviceTier } : {}),
         ...("fastMode" in params ? { fastMode: params.fastMode } : {}),
-        ...("cyberAccessProgram" in params ? { cyberAccessProgram: params.cyberAccessProgram } : {}) };
+        ...("cyberAccessProgram" in params ? { cyberAccessProgram: params.cyberAccessProgram ?? undefined } : {}) };
     }
     case "thread/codexEnvironment/updated":
       return { ...thread, codexEnvironmentRuntime: notification.params.codexEnvironmentRuntime };

@@ -957,6 +957,8 @@ export type SetThreadModelSettingsRequest = {
   reasoningEffort?: string;
   fastMode?: boolean;
   cyberAccessProgram?: CyberAccessProgram;
+  /** Clear the saved override even if the catalog no longer lists programs. */
+  resetCyberAccess?: true;
 };
 
 export type SetThreadModelSettingsResponse = SetThreadModelSettingsRequest;

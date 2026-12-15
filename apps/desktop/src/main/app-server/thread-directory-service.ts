@@ -2208,6 +2208,10 @@ export class ThreadDirectoryService {
         createdAt: now,
         updatedAt: now,
       };
+      // The peer consumed its own draft. Keep the owner's access choice and
+      // compatible model together, including when the provider is inactive.
+      const ownerAccess = navigationLaunchpadProviderKey(base) === provider
+        ? base.cyberAccessProgram : base.providerSettings?.[provider]?.cyberAccessProgram;
       const stickyDirPatch: Partial<NavigationLaunchpadDraft> = {
         directoryKind: admitted.directoryKind,
         directoryLabel: admitted.directoryLabel,
@@ -2216,12 +2220,12 @@ export class ThreadDirectoryService {
         codexModelProviderId: admitted.backend === "codex" ? admitted.codexModelProviderId : undefined,
         codexSkillProfileId: admitted.backend === "codex" ? admitted.codexSkillProfileId : undefined,
         executionMode: admitted.executionMode,
-        model: admitted.model,
-        reasoningEffort: admitted.reasoningEffort,
-        serviceTier: admitted.serviceTier,
-        fastMode: admitted.fastMode,
-        // Daybreak is a per-thread choice. A new draft starts without it.
-        cyberAccessProgram: undefined,
+        ...(ownerAccess === undefined ? {
+          model: admitted.model,
+          reasoningEffort: admitted.reasoningEffort,
+          serviceTier: admitted.serviceTier,
+          fastMode: admitted.fastMode,
+        } : {}),
         acpRuntime: admitted.acpRuntime,
         workMode: effectiveWorkMode,
         branchName: isDirectory ? (submitted.branchName ?? admitted.branchName ?? current?.branchName) : undefined,

@@ -1,3 +1,4 @@
+import { threadCyberProgram } from "./codex-daybreak.js";
 import type {
   DirectoryLaunchpadOverlayState,
   DirectoryOverlayState,
@@ -346,7 +347,7 @@ export function materializeNavigationThreads(params: {
         : {}),
       serviceTier: overlay?.serviceTier ?? thread.serviceTier,
       fastMode: overlay?.fastMode ?? thread.fastMode,
-      cyberAccessProgram: overlay?.cyberAccessProgram ?? thread.cyberAccessProgram,
+      cyberAccessProgram: threadCyberProgram(overlay, thread),
       tokenMiserEnabled: overlay?.tokenMiserEnabled,
       codexSkillProfile: overlay?.codexSkillProfile,
       monitorJobSuggestionsEnabled: overlay?.monitorJobSuggestionsEnabled,

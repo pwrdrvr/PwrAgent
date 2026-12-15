@@ -1,4 +1,4 @@
-import type { CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
+import { threadCyberProgram, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import { FACTORY_WORKTREE_SNAPSHOT_REF_PREFIX } from "@pwragent/shared/factory-delivery-loop";
 import type {
   PrAutoDispatchPendingRecord,
@@ -1800,7 +1800,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
           reasoningEffort: current?.reasoningEffort ?? thread.reasoningEffort,
           serviceTier: current?.serviceTier ?? thread.serviceTier,
           fastMode: current?.fastMode ?? thread.fastMode,
-          cyberAccessProgram: current?.cyberAccessProgram ?? thread.cyberAccessProgram,
+          cyberAccessProgram: threadCyberProgram(current, thread),
           agent: current?.agent,
           gitBranch: current?.gitBranch,
           observedGitBranch: current?.observedGitBranch,
@@ -9863,6 +9863,10 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     serviceTier?: string;
     fastMode?: boolean;
     cyberAccessProgram?: CyberAccessProgram;
+    resetCyberAccess?: true;
+    /** A delayed turn acknowledgement must still match the preferences it observed. */
+    expectedPreferences?: Pick<ThreadOverlayState,
+      "model" | "reasoningEffort" | "serviceTier" | "fastMode" | "cyberAccessProgram" | "modelSettingsManuallyUpdatedAt">;
     modelMigrationRevision?: string;
     modelSettingsManuallyUpdatedAt?: number;
   }): Promise<ThreadOverlayState> {
@@ -9874,6 +9878,13 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       executionMode: "default" as const,
       extraLinkedDirectories: [],
     };
+    const expected = params.expectedPreferences;
+    if (expected && (
+      current.modelSettingsManuallyUpdatedAt !== expected.modelSettingsManuallyUpdatedAt
+      || current.model !== expected.model || current.reasoningEffort !== expected.reasoningEffort
+      || current.serviceTier !== expected.serviceTier || current.fastMode !== expected.fastMode
+      || current.cyberAccessProgram !== expected.cyberAccessProgram
+    )) return current;
     const reasoningEffortsByModel = {
       ...(current.reasoningEffortsByModel ?? {}),
     };
@@ -9895,7 +9906,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         ?? current.modelSettingsManuallyUpdatedAt,
       serviceTier: params.serviceTier,
       fastMode: params.fastMode,
-      cyberAccessProgram: params.cyberAccessProgram ?? current.cyberAccessProgram,
+      cyberAccessProgram: params.resetCyberAccess ? undefined : params.cyberAccessProgram ?? current.cyberAccessProgram,
     };
     // Every turn start re-asserts the thread's settings; unchanged ones
     // write nothing. Compared whole, so a field added above is covered.

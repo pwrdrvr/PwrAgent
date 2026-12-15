@@ -59,6 +59,7 @@ describe("Cyber access", () => {
     expect(toggle).toHaveAttribute("data-program", "warning");
     expect(toggle).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByRole("status")).toHaveTextContent(label + " Latest retires Dec 18.");
+    expect(screen.getByRole("status")).toHaveTextContent(new RegExp("Pick a model, then enable " + color, "i"));
     expect(onSelect).not.toHaveBeenCalled();
   });
 
@@ -78,6 +79,19 @@ describe("Cyber access", () => {
     fireEvent.click(toggle);
     expect(screen.getByRole("status")).toHaveTextContent("Needs Trusted Access for Cyber");
     expect(screen.getByRole("button", { name: /Request/ })).toBeEnabled();
+    expect(onSelect).not.toHaveBeenCalled();
+  });
+
+  it.each(["standard", "daybreakBlue"] as const)("lets the user clear a stale %s without choosing a program", (program) => {
+    const onReset = vi.fn();
+    const onSelect = vi.fn();
+    render(<ModelSettingsPicker model={{
+      value: "sol", label: "Sol", kind: "codex", cyber: { program, onReset, onSelect },
+      onChange: vi.fn(), models: [{ id: "sol" }],
+    }} />);
+    fireEvent.click(screen.getByRole("button", { name: /^Model settings/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Reset to automatic" }));
+    expect(onReset).toHaveBeenCalledOnce();
     expect(onSelect).not.toHaveBeenCalled();
   });
 

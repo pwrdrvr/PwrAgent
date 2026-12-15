@@ -22310,6 +22310,41 @@ describe("Composer", () => {
     expect(startTurn).not.toHaveBeenCalled();
   });
 
+  it.each(["standard", "daybreakBlue"] as const)("offers a reset for stale %s without starting inference", (cyberAccessProgram) => {
+    const onSetThreadModelSettings = vi.fn();
+    render(<Composer skills={[]} backends={[backendSummary("codex", { models: [{ id: "sol", current: true }] })]}
+      onSetThreadModelSettings={onSetThreadModelSettings}
+      thread={{ id: "lost", title: "Lost catalog", titleSource: "explicit", source: "codex", model: "sol",
+        cyberAccessProgram, linkedDirectories: [], inbox: { inInbox: false } }} />);
+    fireEvent.change(screen.getByLabelText("Reply"), { target: { value: "Hello" } });
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Reset to automatic" }));
+    expect(onSetThreadModelSettings).toHaveBeenCalledExactlyOnceWith({ cyberAccessProgram: undefined });
+  });
+
+  it("keeps /lock and /goal local while a retired Daybreak alias blocks model turns", async () => {
+    const startTurn = vi.fn();
+    const onLockThread = vi.fn(async () => undefined);
+    const readThreadGoal = vi.fn(async () => ({ supported: true, goal: null }));
+    render(<Composer skills={[]} backends={[backendSummary("codex")]} onLockThread={onLockThread}
+      desktopApi={{ startTurn, readThreadGoal, onAgentEvent: () => () => undefined }}
+      thread={{ id: "thread-alias", title: "Alias", titleSource: "explicit", source: "codex",
+        model: "gpt-daybreak-blue-latest", linkedDirectories: [], inbox: { inInbox: false } }} />);
+    const textarea = screen.getByLabelText("Reply");
+    fireEvent.change(textarea, { target: { value: "Message" } });
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    fireEvent.change(textarea, { target: { value: "/lock hold" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(onLockThread).toHaveBeenCalledWith("hold"));
+    await waitFor(() => expect(textarea).toHaveValue(""));
+    readThreadGoal.mockClear();
+    fireEvent.change(textarea, { target: { value: "/goal" } });
+    fireEvent.click(screen.getByRole("button", { name: "Show goal" }));
+    await waitFor(() => expect(readThreadGoal).toHaveBeenCalledWith("thread-alias"));
+    expect(startTurn).not.toHaveBeenCalled();
+    expect(screen.getByText(/then turn on Daybreak Blue/)).toBeInTheDocument();
+  });
+
   it("locks the thread from /lock with the rest of the line as its note", async () => {
     const onLockThread = vi.fn(async () => undefined);
     const startTurn = vi.fn(async () => ({

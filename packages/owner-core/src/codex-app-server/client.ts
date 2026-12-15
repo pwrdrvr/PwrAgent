@@ -7206,7 +7206,7 @@ function extractThreadRecords(value: unknown): Record<string, unknown>[] {
   return output;
 }
 
-function isMethodUnavailableError(error: unknown, method?: string): boolean {
+export function isMethodUnavailableError(error: unknown, method?: string): boolean {
   const text = error instanceof Error ? error.message : String(error);
   const normalized = text.toLowerCase();
 

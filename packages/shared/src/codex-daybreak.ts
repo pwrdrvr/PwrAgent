@@ -4,6 +4,17 @@ export type ModelAccessPrograms = {
   daybreakAvailability?: "available" | "enrollmentRequired" | "unavailableForModel" | "default";
 };
 
+// A manual reset is authoritative even if a pending thread summary still
+// carries the program it was launched with.
+export function threadCyberProgram(
+  overlay: { modelSettingsManuallyUpdatedAt?: number; cyberAccessProgram?: CyberAccessProgram } | undefined,
+  thread: { cyberAccessProgram?: CyberAccessProgram },
+): CyberAccessProgram | undefined {
+  return overlay?.modelSettingsManuallyUpdatedAt !== undefined
+    ? overlay.cyberAccessProgram
+    : overlay?.cyberAccessProgram ?? thread.cyberAccessProgram;
+}
+
 export function isRetiredDaybreakAlias(id: string | undefined): boolean {
   return /^gpt-daybreak-(blue|red)-latest$/i.test(id ?? "");
 }

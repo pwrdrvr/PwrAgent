@@ -8,6 +8,7 @@ import type { BackendModelOption } from "@pwragent/shared/contracts/backend";
 export type CyberPickerSettings = {
   program?: CyberAccessProgram;
   onSelect: (program: CyberAccessProgram, model?: string) => void;
+  onReset?: () => void;
 };
 
 type ModelPicker = {
@@ -53,12 +54,13 @@ export function CyberAccess({ model, persistent, speed, undo, reason, explain }:
   const offered = new Set(cyber ? model.models.flatMap(modelCyberPrograms).filter(isDaybreak) : []);
   if (isDaybreak(active)) offered.add(active);
   if (cyber && !offered.size && hasCyberChoices(model)) offered.add("daybreakBlue");
-  if (!persistent && !offered.size && !speed) return null;
+  const needsReset = !alias && active !== undefined && !programs.includes(active) && !programs.includes("standard");
+  if (!persistent && !offered.size && !speed && !needsReset) return null;
 
   const standardOnly = !programs.some(isDaybreak);
   const hint = alias ? (
     <span>
-      <b>{cyberLabel(alias)} Latest retires Dec 18.</b> Pick a model tagged {alias === "daybreakBlue" ? "Blue" : "Red"} to keep it.
+      <b>{cyberLabel(alias)} Latest retires Dec 18.</b> Pick a model, then enable {alias === "daybreakBlue" ? "Blue" : "Red"}.
     </span>
   ) : undo ? (
     <>
@@ -67,6 +69,11 @@ export function CyberAccess({ model, persistent, speed, undo, reason, explain }:
         row.current?.querySelector<HTMLButtonElement>(`[data-program="${undo.program}"]`)?.focus();
         undo.restore();
       }}>Undo</button>
+    </>
+  ) : needsReset && cyber?.onReset ? (
+    <>
+      <span>Cyber access unavailable</span>
+      <button type="button" className="model-settings__toggle-action" onClick={cyber.onReset}>Reset to automatic</button>
     </>
   ) : locked ? (
     <>
@@ -93,6 +100,7 @@ export function CyberAccess({ model, persistent, speed, undo, reason, explain }:
           const disabled = Boolean(alias) || !programs.includes(next);
           const label = cyberLabel(program);
           const description = alias ? "Pick a named model to replace this alias."
+            : needsReset ? "Reset to automatic to clear the saved Cyber setting."
             : on && disabled ? "Choose another model to use Standard."
             : warning ? "Daybreak is unavailable. Switch it off to use Standard."
             : locked ? "Needs Trusted Access for Cyber"
@@ -123,7 +131,7 @@ export function CyberAccess({ model, persistent, speed, undo, reason, explain }:
         })}
         {speed}
       </div>
-      {hint && offered.size > 0 ? (
+      {hint && (offered.size > 0 || needsReset) ? (
         <div className="model-settings__toggle-hint" id={hintId} role="status" data-tone={alias ? "warning" : undefined}>
           {hint}
         </div>

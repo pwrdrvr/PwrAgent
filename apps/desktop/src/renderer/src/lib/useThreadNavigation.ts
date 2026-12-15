@@ -6060,7 +6060,7 @@ export function useThreadNavigation(
           reasoningEffort?: string;
           serviceTier?: string;
           fastMode?: boolean;
-          cyberAccessProgram?: CyberAccessProgram;
+          cyberAccessProgram?: CyberAccessProgram | null;
         };
         const modelSettingsPatch = {
           ...("model" in params ? { model: params.model } : {}),
@@ -6071,7 +6071,7 @@ export function useThreadNavigation(
             ? { serviceTier: params.serviceTier }
             : {}),
           ...("fastMode" in params ? { fastMode: params.fastMode } : {}),
-          ...("cyberAccessProgram" in params ? { cyberAccessProgram: params.cyberAccessProgram } : {}),
+          ...("cyberAccessProgram" in params ? { cyberAccessProgram: params.cyberAccessProgram ?? undefined } : {}),
         };
         setState((current) => ({
           ...current,
@@ -12149,10 +12149,12 @@ export function useThreadNavigation(
         return;
       }
 
+      const resetCyberAccess = thread.source === "codex" && "cyberAccessProgram" in patch
+        && patch.cyberAccessProgram === undefined;
       const nextSettings = {
         ...("model" in patch
           ? { model: patch.model }
-          : thread.model
+          : thread.model && !resetCyberAccess
             ? { model: thread.model }
             : {}),
         ...("reasoningEffort" in patch
@@ -12162,7 +12164,7 @@ export function useThreadNavigation(
         ...(thread.source === "codex" && "fastMode" in patch
           ? { fastMode: patch.fastMode }
           : {}),
-        ...(thread.source === "codex" && patch.cyberAccessProgram
+        ...(thread.source === "codex" && "cyberAccessProgram" in patch
           ? { cyberAccessProgram: patch.cyberAccessProgram }
           : {}),
       };
@@ -12190,6 +12192,7 @@ export function useThreadNavigation(
             readRendererFederationTarget(),
           threadId: thread.id,
           ...nextSettings,
+          ...(resetCyberAccess ? { resetCyberAccess: true } : {}),
         });
       } catch (error) {
         if (displaySelectionKeyRef.current === selectionAtStart) {

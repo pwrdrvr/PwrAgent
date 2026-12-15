@@ -10490,7 +10490,7 @@ function useComposerController(props: ComposerProps) {
     mode: "default" | "steer" | "interrupt" = "default",
     options?: { restoreComposerFocus?: boolean; tokenMiserDecisionMade?: boolean },
   ): Promise<void> => {
-    if (cyberBlocked) return;
+    if (cyberBlocksSubmit) return;
     if (!options?.tokenMiserDecisionMade && tokenMiserSendHeld()) return;
     // A slash command is not a message: it runs as typed and leaves dictation
     // alone, so a transcript is never appended to the command.
@@ -12268,6 +12268,11 @@ function useComposerController(props: ComposerProps) {
     setSendError(undefined);
     void props.onSetThreadModelSettings(patch);
   };
+  const resetCyberAccess = () => {
+    const patch = { cyberAccessProgram: undefined };
+    if (props.launchpad) handleLaunchpadPatch(patch, { keepFocus: true });
+    else handleThreadModelSettingsPatch(patch);
+  };
   const {
     tokenMiserEnabled,
     tokenMiserDefaultEnabled,
@@ -12319,6 +12324,7 @@ function useComposerController(props: ComposerProps) {
     scheduledSendOptions,
     sendButtonDisabled,
     cyberBlocked,
+    cyberBlocksSubmit,
     scheduleButtonDisabled,
     scheduleAffordanceVisible,
     scheduleToggleVisible,
@@ -12793,11 +12799,16 @@ function useComposerController(props: ComposerProps) {
     ];
     const cyberBlocked = backend?.kind === "codex" && (
       isRetiredDaybreakAlias(currentSettings?.model)
-      || (isDaybreak(currentSettings?.cyberAccessProgram)
+      || (currentSettings?.cyberAccessProgram !== undefined
         && !modelCyberPrograms(selectedModelOption).includes(currentSettings.cyberAccessProgram))
     );
+    // Only recognized commands that dispatch no chat turn can bypass admission.
+    // Unknown slash-prefixed text still goes to the model.
+    const commandWithoutTurn = goalCommand || lockCommandNote !== undefined || mcpInventoryDetail
+      || forkCommand || draftOpensCodeReviewPanel || (parsedReviewCommand && isBareReviewCommand);
+    const cyberBlocksSubmit = cyberBlocked && !commandWithoutTurn;
     const sendBlocked =
-      cyberBlocked ||
+      cyberBlocksSubmit ||
       forking ||
       preparingSend ||
       preparingImages ||
@@ -12817,7 +12828,7 @@ function useComposerController(props: ComposerProps) {
       (nothingToSend && dictation.phase !== "listening" && dictation.phase !== "finishing");
     // A scheduled send would leave without the transcript.
     const scheduleButtonDisabled =
-      sendBlocked ||
+      cyberBlocked || sendBlocked ||
       nothingToSend ||
       dictation.phase !== "idle" ||
       launchpadSubmitting ||
@@ -14023,6 +14034,7 @@ function useComposerController(props: ComposerProps) {
       scheduledSendOptions,
       sendButtonDisabled,
       cyberBlocked,
+      cyberBlocksSubmit,
       scheduleButtonDisabled,
       scheduleAffordanceVisible,
       scheduleToggleVisible,
@@ -14134,22 +14146,31 @@ function useComposerController(props: ComposerProps) {
         <div className="composer__queued composer__queued--unavailable" role="alert">
           <div className="composer__queued-copy">
             <span className="composer__queued-label">
-              {alias ? "Replace Daybreak alias" : "Daybreak unavailable"}
+              {alias ? "Replace Daybreak alias" : wanted === "standard" ? "Cyber setting unavailable" : "Daybreak unavailable"}
             </span>
             <span className="composer__queued-text composer__queued-text--wrap">
-              {alias ? "Choose a named model to keep Daybreak." : "Choose an available Cyber access option before sending."}
+              {alias
+                ? `Pick a named model, then turn on Daybreak ${wanted === "daybreakRed" ? "Red" : "Blue"}.`
+                : modelCyberPrograms(selectedModelOption).includes("standard")
+                ? "Choose an available Cyber access option before sending."
+                : "Clear the saved Cyber setting to use the model’s default."}
             </span>
           </div>
           {replacement && isDaybreak(wanted) ? (
             <button className="composer__secondary-action" type="button"
               onClick={() => buildComposerModelSettingsPicker()?.model.cyber?.onSelect(wanted, replacement.id)}>
-              {replacement.label ?? replacement.id} · {wanted === "daybreakRed" ? "Red" : "Blue"}
+              {replacement.label ?? replacement.id} · Turn on Daybreak {wanted === "daybreakRed" ? "Red" : "Blue"}
             </button>
           ) : null}
           {!alias && modelCyberPrograms(selectedModelOption).includes("standard") ? (
             <button className="composer__secondary-action" type="button"
               onClick={() => buildComposerModelSettingsPicker()?.model.cyber?.onSelect("standard")}>
               Use Standard
+            </button>
+          ) : !alias ? (
+            <button className="composer__secondary-action" type="button"
+              onClick={resetCyberAccess}>
+              Reset to automatic
             </button>
           ) : null}
           <button className="composer__secondary-action" type="button" onClick={(event) => {
@@ -16343,6 +16364,7 @@ function useComposerController(props: ComposerProps) {
         ...(backend.kind === "codex" && !codexProviderIdOfModel(selectedModelOption?.id) ? {
           cyber: {
             program: currentSettings?.cyberAccessProgram,
+            onReset: resetCyberAccess,
             onSelect: (program: CyberAccessProgram, model?: string) => {
               if (model && model !== selectedModelOption?.id) onModelChange(model, program);
               else applySettings({ cyberAccessProgram: program });
