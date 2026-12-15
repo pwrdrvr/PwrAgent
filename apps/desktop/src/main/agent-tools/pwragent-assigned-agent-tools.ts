@@ -22,7 +22,8 @@ const operations = {
     ...key, task: { type: "string", minLength: 1 }, title: string,
     vars: { type: "object", additionalProperties: { type: ["number", "boolean", "string"] } },
   }, ["slug", "task"]],
-  task_lineage_get: ["Read this thread's task lineage and projected USD spend.", {}, []],
+  task_lineage_get: ["Read this thread's tasks, optionally scoped to one turn. Limit controls displayed tasks. Totals always include all descendants.",
+    { turnId: string, limit: { type: "integer", minimum: 1, maximum: 1000 } }, []],
 } as const;
 
 type Operation = keyof typeof operations;
@@ -41,7 +42,8 @@ export function assignedAgentTools(handler?: AssignedAgentHandler): AgentToolDef
           workflowObject(args, Object.keys(properties));
           for (const field of required) if (!Object.hasOwn(args, field)) throw new Error("Missing " + field);
           for (const [field, value] of Object.entries(args)) {
-            const valid = field === "vars" ? Object.values(workflowObject(value)).every((v) =>
+            const valid = field === "limit" ? typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 1000
+              : field === "vars" ? Object.values(workflowObject(value)).every((v) =>
               typeof v === "string" || typeof v === "boolean" || Number.isFinite(v))
               : field === "toolAllowlist" ? Array.isArray(value) && value.length <= 256
                 && value.every((tool) => typeof tool === "string" && new RegExp(slug.pattern).test(tool))

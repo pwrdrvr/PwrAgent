@@ -156,7 +156,7 @@ export class WorkflowService {
         }
         return this.wait(actor, node, signal);
       },
-      action: async (node, args, signal) => {
+      action: async (node, args, signal, origin) => {
         await this.authorize(actor, args);
         signal.throwIfAborted();
         switch (node.type) {
@@ -186,7 +186,7 @@ export class WorkflowService {
             const assigned = this.host.assignedAgents;
             if (node.target) {
               workflowCheck(assigned, "assigned agent service");
-              return assigned.dispatch(actor, node.target.agent, prompt, vars, "workflow", signal, node.template);
+              return assigned.dispatch(actor, node.target.agent, prompt, vars, "workflow", signal, node.template, undefined, origin);
             }
             const cwd = await this.host.resolveThreadWorkspaceCwd(actor.backend, actor.threadId);
             workflowCheck(cwd, "workspace");
@@ -202,7 +202,7 @@ export class WorkflowService {
                 routing: { callerKind: "workflow", role: node.role, stepKind: node.role },
               });
               child = { backend: node.backend, threadId: turn.headlessThreadId, turnId: turn.turnId };
-              assigned?.store.start({ parent: actor, child, title: node.template, roleSlug: node.role, model: node.model,
+              assigned?.store.start({ parent: actor, child, workflow: origin, title: node.template, roleSlug: node.role, model: node.model,
                 agentMode: "isolated", navigable: node.backend !== "codex" && node.backend !== "claude",
                 status: "running", startedAt });
               return child;

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { taskLineage, type TaskPrice } from "@pwragent/owner-core/assigned-agent-service";
+import { lineageNode, taskLineage, type TaskPrice } from "@pwragent/owner-core/assigned-agent-service";
 import {
   taskKey, type AgentDefinition, type AssignedAgent, type TaskActor, type TaskEdge, type TaskThread,
 } from "@pwragent/shared/assigned-agents";
@@ -21,6 +21,7 @@ export const ASSIGNED_AGENT_SCHEMA = `
     id TEXT PRIMARY KEY, parent_backend TEXT NOT NULL, parent_thread TEXT NOT NULL,
     backend TEXT NOT NULL, thread TEXT NOT NULL, metadata TEXT NOT NULL
   );
+  CREATE INDEX IF NOT EXISTS task_by_thread ON task_edges(backend, thread, json_extract(metadata, '$.startedAt'));
   CREATE INDEX IF NOT EXISTS task_running_owner ON task_edges(json_extract(metadata, '$.ownerPid'))
     WHERE json_extract(metadata, '$.status') = 'running';
   CREATE INDEX IF NOT EXISTS task_parent ON task_edges(parent_backend, parent_thread, json_extract(metadata, '$.parent.turnId'));
@@ -57,6 +58,10 @@ export const TASK_HANDOFF_SCHEMA = `
     DELETE FROM task_handoffs WHERE child=OLD.thread_id;
   END;
 `;
+
+type DescribeTask = (ref: TaskThread) => {
+  status: string; title?: string; model?: string; createdAt?: number; updatedAt?: number;
+};
 
 export class AssignedAgentStore {
   constructor(private readonly state: StateDb, private readonly alive: (pid: number) => boolean) {}
@@ -199,19 +204,145 @@ export class AssignedAgentStore {
       .run(taskKey(edge.child), edge.parent.backend, edge.parent.threadId, edge.child.backend, edge.child.threadId, JSON.stringify({ ...edge, ownerPid: process.pid }));
   }
 
-  finish(child: TaskActor, status: string) {
-    this.state.raw.prepare(`UPDATE task_edges SET metadata = json_set(metadata, '$.status', ?, '$.finishedAt', ?)
-      WHERE id = ?`).run(status, Date.now(), taskKey(child));
+  finish(child: TaskActor, status: string, failure?: TaskEdge["failure"]) {
+    this.state.raw.prepare(`UPDATE task_edges SET metadata = json_set(metadata, '$.status', ?, '$.finishedAt', ?, '$.failure', ?)
+      WHERE id = ?`).run(status, Date.now(), failure ?? null, taskKey(child));
   }
 
-  lineage(root: TaskThread, title: string, describe: (ref: TaskThread) => { status: string; title?: string; model?: string; createdAt?: number; updatedAt?: number }) {
+  // A singleton can serve unrelated callers. Follow an exact turn at
+  // every hop, falling back only to the thread's own handoff origin.
+  private callerPath(root: TaskActor, describe: DescribeTask, now: number) {
+    const rows = this.state.raw.prepare(`
+      WITH RECURSIVE path(b, t, turn, depth) AS (
+        VALUES (?, ?, ?, 0)
+        UNION ALL
+        SELECT COALESCE(e.parent_backend,h.parent_backend), COALESCE(e.parent_thread,h.parent_thread),
+          CASE WHEN e.id IS NOT NULL THEN json_extract(e.metadata, '$.parent.turnId')
+            ELSE json_extract(o.payload, '$.handoffOrigin.sourceTurnId') END, p.depth+1
+        FROM path p
+        LEFT JOIN task_edges e ON e.id=json_array(p.b,p.t,p.turn)
+        LEFT JOIN task_handoffs h ON e.id IS NULL AND h.child=p.b||':'||p.t
+        LEFT JOIN threads o ON o.thread_id=h.child
+        WHERE p.depth<48 AND (e.id IS NOT NULL OR h.child IS NOT NULL)
+      )
+      SELECT b AS backend, t AS threadId, turn AS turnId, e.metadata,
+        json_extract(o.payload, '$.handoffOrigin.taskTitle') AS title,
+        json_extract(o.payload, '$.handoffOrigin.createdAt') AS startedAt,
+        json_extract(o.payload, '$.handoffOrigin.sourceTitle') AS startedByLabel
+      FROM path p
+      LEFT JOIN task_edges e ON e.id=json_array(p.b,p.t,p.turn)
+      LEFT JOIN task_handoffs h ON e.id IS NULL AND h.child=p.b||':'||p.t
+      LEFT JOIN threads o ON o.thread_id=h.child
+      ORDER BY p.depth
+    `).all(root.backend, root.threadId, root.turnId ?? null) as (TaskThread & {
+      turnId: string | null; metadata: string | null; title: string | null;
+      startedAt: number | null; startedByLabel: string | null;
+    })[];
+    const path: TaskEdge[] = [];
+    const seen = new Set<string>();
+    for (const row of rows) {
+      const child = { backend: row.backend, threadId: row.threadId, turnId: row.turnId ?? undefined };
+      const key = taskKey(child);
+      if (seen.has(key)) break;
+      seen.add(key);
+      if (row.metadata) {
+        path.push(JSON.parse(row.metadata) as TaskEdge);
+      } else {
+        const info = describe(child);
+        const startedAt = row.startedAt ?? info.createdAt ?? now;
+        path.push({
+          child, parent: child, title: row.title || info.title || row.threadId, status: info.status, model: info.model,
+          startedByLabel: row.startedByLabel ?? undefined, startedAt,
+          finishedAt: info.status === "active" ? undefined : info.updatedAt ?? startedAt,
+        });
+      }
+    }
+    return path;
+  }
+
+  // An MCP turn read has no caller context. Resolve only the agent's
+  // own task so a later thread status cannot replace its actual outcome.
+  private ownTurn(root: TaskActor): TaskEdge[] {
+    if (!root.turnId) return [];
+    const metadata = this.state.raw.prepare("SELECT metadata FROM task_edges WHERE id=?")
+      .pluck().get(taskKey(root)) as string | undefined;
+    if (!metadata) return [];
+    const edge = JSON.parse(metadata) as TaskEdge;
+    return [{ ...edge, startedByLabel: undefined }];
+  }
+
+  private assignedTurns(ref: TaskThread, limit: number) {
+    const rows = this.state.raw.prepare(`
+      SELECT metadata FROM task_edges WHERE backend=? AND thread=?
+      ORDER BY json_extract(metadata, '$.startedAt') DESC, rowid DESC LIMIT ?
+    `).pluck().all(ref.backend, ref.threadId, limit) as string[];
+    return rows.map((data) => JSON.parse(data) as TaskEdge).filter((edge) => edge.child.turnId);
+  }
+
+  // Count the selected thread's dispatches in one traversal. Keep each
+  // branch tied to its originating turn even when a worker is reused.
+  private turnCounts(turns: TaskEdge[]) {
+    if (!turns.length) return new Map<string, { tasks: number; failed: number }>();
+    const rows = this.state.raw.prepare(`
+      WITH RECURSIVE work(origin,b,t,turn) AS (
+        SELECT value ->> '$.turnId', value ->> '$.backend', value ->> '$.threadId', value ->> '$.turnId'
+        FROM json_each(?)
+        UNION SELECT w.origin,e.backend,e.thread,json_extract(e.metadata,'$.child.turnId')
+          FROM work w JOIN task_edges e ON e.parent_backend=w.b AND e.parent_thread=w.t AND w.turn IS NULL
+        UNION SELECT w.origin,e.backend,e.thread,json_extract(e.metadata,'$.child.turnId')
+          FROM work w JOIN task_edges e ON e.parent_backend=w.b AND e.parent_thread=w.t
+          AND json_extract(e.metadata,'$.parent.turnId')=w.turn
+        UNION SELECT w.origin,json_extract(payload,'$.backend'),json_extract(payload,'$.threadId'),NULL
+          FROM work w JOIN task_handoffs h ON h.parent_backend=w.b AND h.parent_thread=w.t
+          JOIN threads ON thread_id=h.child
+          AND (w.turn IS NULL OR json_extract(payload,'$.handoffOrigin.sourceTurnId')=w.turn)
+      )
+      SELECT origin, COUNT(*) AS tasks,
+        SUM(CASE WHEN json_extract(e.metadata,'$.status') IN ('failed','error','timeout') THEN 1 ELSE 0 END) AS failed
+      FROM work LEFT JOIN task_edges e ON e.id=json_array(b,t,turn) GROUP BY origin
+    `).all(JSON.stringify(turns.map(({ child }) => child))) as { origin: string; tasks: number; failed: number }[];
+    return new Map(rows.map((row) => [row.origin, { tasks: row.tasks, failed: row.failed }]));
+  }
+
+  private attachRuns(edges: TaskEdge[]) {
+    const ids = new Set<string>();
+    for (const edge of edges) if (edge.workflow) ids.add(edge.workflow.runId);
+    if (!ids.size) return;
+    const rows = this.state.raw.prepare(`
+      SELECT id, json_extract(summary, '$.status') AS status, json_extract(summary, '$.exit') AS exit
+      FROM workflow_graph_runs WHERE id IN (SELECT value FROM json_each(?))
+    `).all(JSON.stringify([...ids])) as { id: string; status: string; exit: string | null }[];
+    const runs = new Map(rows.map((row) => [row.id, row]));
+    for (const { workflow } of edges) {
+      if (!workflow) continue;
+      const run = runs.get(workflow.runId);
+      if (run) {
+        workflow.status = run.status;
+        workflow.exit = run.exit ?? undefined;
+      }
+    }
+  }
+
+  lineage(selection: TaskActor, title: string, describe: DescribeTask, options: {
+    limit?: number; includeContext?: boolean; latest?: boolean;
+  } = {}) {
     this.reconcileOwners();
+    const now = Date.now();
+    const allTurns = options.includeContext && !options.latest && !selection.turnId;
+    const turns = options.includeContext ? this.assignedTurns(selection, allTurns ? -1 : 32) : [];
+    const recent = turns.slice(0, 32);
+    const root = options.latest && recent[0] ? recent[0].child : selection;
+    const path = options.includeContext ? this.callerPath(root, describe, now) : this.ownTurn(root);
+    if (options.includeContext && root.turnId && path[0]?.roleSlug && !recent.some((edge) => edge.child.turnId === root.turnId)) {
+      recent.push(path[0]);
+    }
+
     // Stop at the boundary of each assigned turn. A reused Lead can
     // have thousands of unrelated descendants from other callers.
     // UNION visits each task once even when a handoff closes a cycle.
     const rows = this.state.raw.prepare(`
       WITH RECURSIVE family(b, t, turn) AS (
-        VALUES (?, ?, NULL)
+        VALUES (?, ?, ?)
         UNION SELECT e.backend, e.thread, json_extract(e.metadata, '$.child.turnId')
           FROM family f JOIN task_edges e ON e.parent_backend=f.b AND e.parent_thread=f.t AND f.turn IS NULL
         UNION SELECT e.backend, e.thread, json_extract(e.metadata, '$.child.turnId')
@@ -235,7 +366,7 @@ export class AssignedAgentStore {
       ) FROM family f JOIN task_handoffs h ON h.parent_backend=f.b AND h.parent_thread=f.t
       JOIN threads ON thread_id=h.child
         AND (f.turn IS NULL OR json_extract(payload, '$.handoffOrigin.sourceTurnId')=f.turn)
-    `).pluck().all(root.backend, root.threadId) as string[];
+    `).pluck().all(root.backend, root.threadId, root.turnId ?? null) as string[];
     const edges = rows.map((data) => {
       const edge = JSON.parse(data) as TaskEdge;
       if (edge.status === "handoff") {
@@ -247,12 +378,31 @@ export class AssignedAgentStore {
       }
       return edge;
     });
-    const tree = taskLineage(root, title, edges, Date.now(), (tasks) => this.prices(tasks));
     const info = describe(root);
-    tree.root.status = info.status;
-    if (info.createdAt) tree.root.durationMs = Math.max(0,
-      (info.status === "active" ? Date.now() : info.updatedAt ?? info.createdAt) - info.createdAt);
-    tree.root.model ??= info.model;
+    const startedAt = info.createdAt ?? now;
+    const rootEdge = path[0] ?? {
+      child: root, parent: root, title, status: info.status, startedAt, model: info.model,
+      finishedAt: info.status === "active" ? undefined : info.updatedAt ?? startedAt,
+    };
+    const dispatches = allTurns ? turns.reverse() : [];
+    this.attachRuns([...path, ...edges, ...dispatches]);
+    let costs = new Map<string, TaskPrice>();
+    const tree = taskLineage(root, title, edges, now, (tasks) => {
+      const unique = new Map(tasks.map((task) => [taskKey(task), task]));
+      for (const { child } of recent) unique.set(taskKey(child), child);
+      costs = this.prices([...unique.values()]);
+      return costs;
+    }, { rootEdge, limit: options.limit, dispatches });
+    if (options.includeContext) {
+      const counts = this.turnCounts(recent);
+      tree.ancestors = path.slice(1).reverse().map((edge) => lineageNode(edge, now));
+      tree.turns = recent.map((edge) => ({
+        turnId: edge.child.turnId!, title: edge.title, status: edge.status, startedAt: edge.startedAt,
+        finishedAt: edge.finishedAt, startedByLabel: edge.startedByLabel,
+        costMicros: costs.get(taskKey(edge.child))?.micros,
+        ...counts.get(edge.child.turnId!),
+      }));
+    }
     return tree;
   }
 

@@ -187,3 +187,48 @@ it("cancels a local middle waiter promptly without letting its successor pass th
   expect(await cancelled).toBe("cancel queued");
   expect(calls).toEqual([1, 3]);
 });
+
+it("keeps failures, live tasks and their parents in focus while totals cover the full tree", () => {
+  fc.assert(fc.property(fc.array(fc.constantFrom("completed", "failed", "running", "cancelled"),
+    { minLength: 5, maxLength: 50 }), (statuses) => {
+    const root = thread("root");
+    const edges: TaskEdge[] = statuses.map((status, index) => ({
+      parent: index < 2 ? root : thread(String(Math.floor(index / 2) - 1)),
+      child: thread(String(index)), title: "Review", status, startedAt: index,
+    }));
+    const priority = edges.filter((edge) => ["failed", "running"].includes(edge.status));
+    const tree = taskLineage(root, "Root", edges, 51, (tasks) =>
+      new Map(tasks.map((ref) => [taskKey(ref), { micros: 1 }])), { limit: priority.length + 1 });
+    const seen = new Set<string>();
+    const stack = [tree.root];
+    while (stack.length) {
+      const node = stack.pop()!;
+      if (node.parentNodeId) expect(seen.has(node.parentNodeId)).toBe(true);
+      seen.add(node.nodeId);
+      stack.push(...node.children);
+    }
+    expect(priority.every(({ child }) => seen.has(taskKey(child)))).toBe(true);
+    expect(tree.truncated).toBe(seen.size !== edges.length + 1);
+    expect(tree.root.subtreeTasks).toBe(edges.length + 1);
+    expect(tree.root.subtreeCostMicros).toBe(edges.length + 1);
+    expect(tree.root.subtreeFailed).toBe(statuses.filter((s) => s === "failed").length);
+    expect(tree.root.subtreeLive).toBe(statuses.filter((s) => s === "running").length);
+  }), { numRuns: dstRunCount(20) });
+});
+
+it("bounds the first response for wide workflow runs, including late failures in exact run totals", () => {
+  for (const size of [250, 500, 1000]) {
+    const root = thread("root");
+    const edges = Array.from({ length: size }, (_, index) => ({
+      parent: root, child: thread(String(index)), title: "Review", startedAt: index,
+      workflow: { slug: "ship", nodeId: "review", runId: "run" },
+      status: index === 0 ? "failed" : index === 1 ? "running" : "completed",
+    }));
+    const tree = taskLineage(root, "Root", edges, size, (tasks) =>
+      new Map(tasks.map((ref) => [taskKey(ref), { micros: 3 }])), { limit: 100 });
+    expect.soft(tree.root.children).toHaveLength(99);
+    expect(tree.root.children.map((node) => node.threadRef.threadId)).toEqual(expect.arrayContaining(["0", "1", String(size - 1)]));
+    expect(tree).toMatchObject({ truncated: true, partial: false, tasks: size + 1, totalCostMicros: (size + 1) * 3,
+      failed: 1, live: 1, runs: [{ runId: "run", tasks: size, costMicros: size * 3, failed: 1, live: 1 }] });
+  }
+});

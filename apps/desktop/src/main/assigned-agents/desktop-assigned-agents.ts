@@ -3,6 +3,7 @@ import { AssignedAgentService } from "@pwragent/owner-core/assigned-agent-servic
 import type { AgentDefinition, TaskActor, TaskEdge, TaskThread } from "@pwragent/shared/assigned-agents";
 import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import type { PromptValues } from "@pwragent/shared/prompt-template";
+import type { ReadThreadFamilyPricingRequest } from "@pwragent/shared/thread-family-pricing";
 import { checkAgentAccessRequest } from "../agent-tools/agent-access-ceiling";
 import type { AssignedAgentHandler } from "../agent-tools/pwragent-assigned-agent-tools";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
@@ -11,8 +12,23 @@ import {
 } from "../app-server/backend-registry-notifications";
 import { assignedAgentStorage } from "../storage/desktop-assigned-agent-storage";
 
-type Outcome = { status: string; text: string };
+type Outcome = { status: string; text: string; failure?: TaskEdge["failure"] };
 type Receive = (id: string, outcome: Outcome | string) => void;
+
+// Persist an allowlisted reason only. Backends can echo task content in
+// error messages, even when the failure is a simple rate limit.
+function failureCategory(turn: unknown): TaskEdge["failure"] {
+  if (!turn || typeof turn !== "object" || !("error" in turn) || !turn.error || typeof turn.error !== "object") return;
+  const error = turn.error;
+  const http = "httpStatusCode" in error ? error.httpStatusCode : undefined;
+  const info = "codexErrorInfo" in error ? error.codexErrorInfo : undefined;
+  const code = info && typeof info === "object" && "type" in info ? info.type : info;
+  if ("block" in error && error.block) return "blocked";
+  if (http === 429 || code === "usageLimitExceeded" || "quotaHeldUntil" in error || "rateLimitResetAt" in error) return "rateLimit";
+  if (code === "contextWindowExceeded") return "context";
+  if (http === 408 || http === 504) return "timeout";
+  if (typeof http === "number" && http >= 500) return "provider";
+}
 
 export class DesktopAssignedAgents {
   private readonly listeners = new Map<string, Receive>();
@@ -41,13 +57,18 @@ export class DesktopAssignedAgents {
     return mode;
   }
 
-  lineage({ backend, threadId }: TaskThread) {
-    const root = { backend, threadId };
+  lineage(thread: TaskThread, view?: Pick<ReadThreadFamilyPricingRequest, "lineageFocus" | "lineageLimit">) {
+    const root = view?.lineageFocus ?? { backend: thread.backend, threadId: thread.threadId };
+    return this.readLineage(root, view?.lineageLimit ?? 100, !!view, !!view && !view.lineageFocus);
+  }
+
+  private readLineage(root: TaskActor, limit: number, includeContext = false, latest = false) {
+    const { threadId } = root;
     return this.store.lineage(root, this.host.getCachedThreadSummary(root)?.title ?? threadId, (ref) => {
       const summary = this.host.getCachedThreadSummary(ref);
       return { title: summary?.title, model: summary?.model, createdAt: summary?.createdAt, updatedAt: summary?.updatedAt,
         status: summary?.archivedAt ? "archived" : summary?.threadStatus ?? "unknown" };
-    });
+    }, { limit, includeContext, latest });
   }
 
   readonly handle: AssignedAgentHandler = async (operation, args, caller) => {
@@ -64,7 +85,11 @@ export class DesktopAssignedAgents {
     }
     await this.authorize(actor);
     switch (operation) {
-      case "task_lineage_get": return this.lineage(actor);
+      case "task_lineage_get":
+        // An Agent can narrow its own work. Caller paths and other
+        // threads' turn pickers are for the local desktop only.
+        return this.readLineage({ backend, threadId, turnId: args.turnId as string | undefined },
+          (args.limit as number | undefined) ?? 100);
       case "assigned_agent_list": return this.store.list(project);
       case "assigned_agent_upsert":
         if (this.store.tools(actor)) throw new Error("Restricted agents cannot configure roles");
@@ -81,7 +106,7 @@ export class DesktopAssignedAgents {
   };
 
   dispatch(actor: TaskActor, slug: string, task: string, vars: PromptValues, callerKind: "assigned_agent" | "workflow",
-    cancellation?: AbortSignal, title?: string, scope?: AgentDefinition["scope"]) {
+    cancellation?: AbortSignal, title?: string, scope?: AgentDefinition["scope"], workflow?: TaskEdge["workflow"]) {
     const signal = cancellation ? AbortSignal.any([this.shutdown.signal, cancellation]) : this.shutdown.signal;
     const project = this.project(actor);
     const projectKey = scope === "profile" ? undefined : project;
@@ -141,7 +166,7 @@ export class DesktopAssignedAgents {
           }, callerKind === "workflow" ? "automation" : "agent");
           if (turn === "busy") return turn;
           return {
-            parent: actor, child: { ...ref, turnId: turn.turnId }, roleName: agent.name, roleSlug: slug, agentMode: agent.mode,
+            parent: actor, child: { ...ref, turnId: turn.turnId }, workflow, roleName: agent.name, roleSlug: slug, agentMode: agent.mode,
             model: agent.defaultModel, startedAt, status: "running", title: title ?? agent.name,
             startedByLabel: this.host.getCachedThreadSummary(actor)?.title,
           };
@@ -173,7 +198,10 @@ export class DesktopAssignedAgents {
       if (!id) return;
       const status = notification.method === "turn/completed"
         ? readTurnStatus(notification.params.turn) ?? "completed" : notification.method.slice(5);
-      listener(id, { status, text: finalTextFromTerminalNotification(notification) ?? "" });
+      listener(id, {
+        status, text: finalTextFromTerminalNotification(notification) ?? "",
+        failure: status === "failed" && "turn" in notification.params ? failureCategory(notification.params.turn) : undefined,
+      });
     });
     this.listeners.set(key, receive);
     return () => {
@@ -214,7 +242,7 @@ export class DesktopAssignedAgents {
       signal.addEventListener("abort", abort, { once: true });
       if (signal.aborted && !early.has(target.turnId!)) abort();
       const result = early.get(target.turnId!) ?? await done.promise;
-      this.store.finish(target, result.status);
+      this.store.finish(target, result.status, result.failure);
       signal.throwIfAborted();
       if (result.status !== "completed") throw new Error("Assigned turn " + result.status);
       return { ...target, text: result.text };

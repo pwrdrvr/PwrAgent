@@ -157,6 +157,27 @@ it("dispatches through MCP and workflow targets, prices only selected turns and 
       expect(store.list()).toHaveLength(1);
       const result = await call("task_lineage_get", {});
       expect(result.structuredContent).toMatchObject({ tasks: 5, agents: 3, totalCostMicros: 600000 });
+      const worker = { backend: "codex" as const, threadId: "persistent" };
+      const latest = host.assignedAgents!.lineage(worker, {});
+      expect.soft(latest).toMatchObject({
+        tasks: 1, totalCostMicros: 300000, ancestors: [{ threadRef: { threadId: "manager" } }],
+        root: { turnId: "3", workflow: { slug: "test", nodeId: "step", status: "succeeded", exit: "done" } },
+        runs: [{ slug: "test", tasks: 1, costMicros: 300000 }],
+      });
+      const second = host.assignedAgents!.lineage(worker, { lineageFocus: { ...worker, turnId: "2" } });
+      expect.soft(second).toMatchObject({ tasks: 2, totalCostMicros: 200000, root: { turnId: "2" } });
+      expect(second.turns).toMatchObject([{ turnId: "3", tasks: 1 }, { turnId: "2", tasks: 2 }, { turnId: "1", tasks: 1 }]);
+      const all = host.assignedAgents!.lineage(worker, { lineageFocus: worker });
+      expect(all).toMatchObject({ tasks: 5, agents: 2, root: { children: [
+        { turnId: "1", children: [] }, { turnId: "2", children: [{ title: "Review" }] }, { turnId: "3", children: [] },
+      ] } });
+      const fromChild = host.assignedAgents!.lineage({ backend: "codex", threadId: "child" }, {});
+      expect.soft(fromChild).toMatchObject({
+        tasks: 1, ancestors: [{ threadRef: { threadId: "manager" } }, { turnId: "2", roleSlug: "lead" }],
+      });
+      expect.soft((await call("task_lineage_get", { turnId: "owner", limit: 2 })).structuredContent)
+        .toMatchObject({ totalCostMicros: 600000, truncated: true });
+      expect((await call("task_lineage_get", { threadId: "persistent" })).isError).toBe(true);
     });
     graphs.publish({
       id: "inline", slug: "inline", version: 1, inputs: {}, limits: { maxStepsPerRun: 1, maxIterations: 1 },
@@ -169,7 +190,8 @@ it("dispatches through MCP and workflow targets, prices only selected turns and 
       expect((await call("workflow_trigger", { slug: "inline", input: {} })).isError).toBeFalsy();
       expect(await finished.promise).toMatchObject({ status: "succeeded" });
       const inline = host.assignedAgents!.lineage(actor).root.children.find((node) => node.threadRef.threadId === "temporary");
-      expect.soft(inline).toMatchObject({ status: "completed", navigable: false });
+      expect.soft(inline).toMatchObject({ status: "completed", navigable: false,
+        workflow: { slug: "inline", nodeId: "step", status: "succeeded" } });
     });
     expectSqliteWriteBudget({
       scenario: "assigned-handoff", note: "Record an ordinary handoff and its parent lookup in one overlay commit", writes: handoff.writes,
@@ -186,6 +208,21 @@ it("dispatches through MCP and workflow targets, prices only selected turns and 
       expect((await call("assigned_agent_dispatch", request)).structuredContent).toMatchObject({ threadId: "review" });
     });
     expect(store.tools({ backend: "codex", threadId: "review" })).toEqual(["tool_search"]);
+    vi.mocked(host.startThread).mockResolvedValueOnce({ backend: "codex", threadId: "limited", executionMode: "full-access" });
+    startTurn.mockImplementationOnce(async ({ backend, threadId }) => {
+      const turnId = "rate-limited";
+      for (const listener of listeners) listener({ backend, notification: {
+        method: "turn/failed", params: { threadId, turnId, turn: {
+          id: turnId, status: "failed", error: { httpStatusCode: 429, message: "SENSITIVE DETAILS" },
+        } },
+      } } as AgentEvent);
+      return { backend, threadId, turnId };
+    });
+    expect((await call("assigned_agent_dispatch", request)).isError).toBe(true);
+    expect(host.assignedAgents!.lineage({ backend: "codex", threadId: "limited" }, {})).toMatchObject({
+      failed: 1, root: { phase: "failed", error: "The provider reached its usage limit." },
+    });
+    expect(JSON.stringify(db.raw.prepare("SELECT * FROM task_edges").all())).not.toContain("SENSITIVE DETAILS");
   } finally {
     db.close();
     vi.unstubAllEnvs();
@@ -365,8 +402,66 @@ it("counts child charges once, excludes unrelated singleton turns and flags ambi
     expect.soft(read()).toMatchObject({ totalCostMicros: 131, partial: false });
     add("native-more", "native", "another-turn", 70);
     expect.soft(read()).toMatchObject({ totalCostMicros: 201, partial: false });
+    db.raw.prepare(`INSERT INTO thread_pricing_summaries(provider, backend, thread_id, currency, usage_line_count,
+      priced_usage_line_count, unpriced_usage_line_count, input_tokens, cached_input_tokens, uncached_input_tokens,
+      output_tokens, reasoning_output_tokens, total_tokens, total_cost_micros, updated_at)
+      VALUES ('openai','codex','worker','USD',7,7,0,0,0,0,0,0,0,1000,1)`).run();
+    const all = store.lineage({ backend: "codex", threadId: "worker" }, "Worker", () => ({ status: "idle" }),
+      { includeContext: true });
+    expect(all).toMatchObject({ totalCostMicros: 1000, tasks: 3, agents: 1, partial: false,
+      root: { costMicros: 800, children: [{ costMicros: 50 }, { costMicros: 150 }] } });
     add("ambiguous", "another", null, 700);
     expect(read()).toMatchObject({ totalCostMicros: 201, partial: true });
+  } finally {
+    db.close();
+    removeTempStateDbDir(tempDir);
+  }
+});
+
+it("keeps the selected turn across caller cycles and bounds response and statement counts as fan-out grows", () => {
+  const { dbPath, tempDir } = createTempStateDb("assigned-focus-");
+  const db = StateDb.open(dbPath);
+  try {
+    const store = new AssignedAgentStore(db, () => true);
+    const lead = { backend: "codex" as const, threadId: "lead", turnId: "before" };
+    const parent = { ...lead, threadId: "planner", turnId: "plan" };
+    const common = { title: "Task", status: "completed", roleSlug: "lead", startedAt: 1 };
+    store.start({ ...common, parent, child: lead });
+    store.start({ ...common, parent: lead, child: parent });
+    // Newer work came from a different caller, with no connection to this branch.
+    for (let i = 0; i < 34; i++) {
+      store.start({ ...common, parent: actor, child: { ...lead, turnId: "later-" + i }, startedAt: i + 2 });
+    }
+    const read = () => store.lineage(lead, "Lead", () => ({ status: "idle" }), { includeContext: true, limit: 8 });
+    // An agent narrowing its own work to a turn sees the same task as
+    // Pricing, without the desktop's caller path or sibling turn picker.
+    const own = store.lineage(lead, "Lead", () => ({ status: "idle" }));
+    expect(own.root).toMatchObject({ title: "Task", roleSlug: "lead", status: "completed", turnId: "before" });
+    expect(own.ancestors).toBeUndefined();
+    expect(own.turns).toBeUndefined();
+    const counts: number[] = [];
+    let added = 0;
+    for (const width of [16, 32, 64]) {
+      db.raw.transaction(() => {
+        while (added < width) {
+          const index = added++;
+          store.start({ ...common, parent: lead, child: { ...lead, threadId: "review-" + index },
+            workflow: { slug: "review", nodeId: "run", runId: "batch" },
+            status: index === 0 ? "failed" : "completed", startedAt: index + 10 });
+        }
+      })();
+      const statements = vi.spyOn(db.raw, "prepare");
+      const result = read();
+      counts.push(statements.mock.calls.length);
+      statements.mockRestore();
+      expect(result.ancestors?.map((node) => node.threadRef.threadId)).toEqual(["planner"]);
+      expect(result.turns?.find((turn) => turn.turnId === "before")).toMatchObject({ tasks: width + 2, failed: 1 });
+      expect(result.root.children).toHaveLength(7);
+      expect(result.root.children.some((node) => node.phase === "failed")).toBe(true);
+      expect(result).toMatchObject({ tasks: width + 2, truncated: true, runs: [{ tasks: width, failed: 1 }] });
+    }
+    expect(counts[0]).toBeGreaterThan(0);
+    expect(new Set(counts).size).toBe(1);
   } finally {
     db.close();
     removeTempStateDbDir(tempDir);

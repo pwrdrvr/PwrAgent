@@ -7,7 +7,11 @@ import type { ThreadPricingSummary } from "./token-usage-pricing";
 import type { FederationTarget } from "./contracts/federation";
 
 export type ReadThreadFamilyPricingRequest = {
+  /** Local Pricing panel only. Sidebar totals do not need a task traversal. */
+  includeLineage?: boolean;
   lineageOnly?: boolean;
+  lineageFocus?: import("./assigned-agents").TaskActor;
+  lineageLimit?: number;
   backend: AppServerBackendKind;
   threadId: ThreadIdentifier;
   /** The owner collates membership and stored totals for the whole family. */

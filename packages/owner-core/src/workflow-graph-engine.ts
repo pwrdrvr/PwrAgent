@@ -54,8 +54,9 @@ export interface WorkflowStore {
 }
 
 type Gate = Extract<WorkflowNode, { type: "wait" | "approval" }>;
+type WorkflowOrigin = { runId: string; slug: string; nodeId: string };
 export type WorkflowPorts = {
-  action: (node: WorkflowAction, args: WorkflowData, signal: AbortSignal) => Promise<unknown>;
+  action: (node: WorkflowAction, args: WorkflowData, signal: AbortSignal, origin: WorkflowOrigin) => Promise<unknown>;
   gate: (node: Gate, signal: AbortSignal) => Promise<"ok" | "approved" | "rejected" | WorkflowData>;
   now: () => number;
   sleep: (ms: number, signal: AbortSignal) => Promise<void>;
@@ -98,8 +99,8 @@ function matches(node: Extract<WorkflowNode, { type: "match" }>, actual: unknown
 }
 
 type Result = { port: string; value: unknown };
-type Task = { action: WorkflowAction; args: WorkflowData; micros: number };
-function task(action: WorkflowAction, args: WorkflowData): Task {
+type Task = { action: WorkflowAction; args: WorkflowData; micros: number; origin: WorkflowOrigin };
+function task(action: WorkflowAction, args: WorkflowData, origin: WorkflowOrigin): Task {
   let micros = 0;
   if (action.type === "agent_turn") micros = Math.ceil(action.costUsd * 1e6);
   if (action.type === "decision") {
@@ -109,12 +110,12 @@ function task(action: WorkflowAction, args: WorkflowData): Task {
       && args.inputs.length <= 256, "batch size");
     micros = 1000 * (Array.isArray(args.inputs) ? args.inputs.length : 1);
   }
-  return { action, args, micros };
+  return { action, args, micros, origin };
 }
 
-async function dispatch(ports: WorkflowPorts, { action, args }: Task, signal: AbortSignal): Promise<Result> {
+async function dispatch(ports: WorkflowPorts, { action, args, origin }: Task, signal: AbortSignal): Promise<Result> {
   signal.throwIfAborted();
-  const value = await ports.action(action, args, signal);
+  const value = await ports.action(action, args, signal, origin);
   if (action.type !== "decision") return { port: "ok", value };
   const port = String(lookup(value, action.path.split(".")));
   workflowCheck(action.ports.includes(port), "decision result");
@@ -212,7 +213,7 @@ export class WorkflowEngine {
     return micros;
   }
 
-  private prepare(f: Frame, node: WorkflowNode) {
+  private prepare(f: Frame, node: WorkflowNode, runId: string) {
     const cache = new Map<string, unknown>();
     const resolve = (path: string, item?: unknown) => {
       const [scope, ...rest] = path.split(".");
@@ -230,8 +231,9 @@ export class WorkflowEngine {
       }
       return value;
     }
+    const origin = { runId, slug: f.slug, nodeId: node.id };
     const build = (action: WorkflowAction, item?: unknown) =>
-      task(action, workflowObject(bind((action.type === "agent_turn" ? action.vars : action.args) ?? {}, item)));
+      task(action, workflowObject(bind((action.type === "agent_turn" ? action.vars : action.args) ?? {}, item)), origin);
     const tasks: Task[] = [];
     switch (node.type) {
       case "foreach": {
@@ -316,7 +318,7 @@ export class WorkflowEngine {
         // any child step was charged, never replay a missing child frame.
         const beforeChild = node.type === "sub_workflow" && f.step?.seq === run.count;
         if (f.step && node.type !== "approval" && node.type !== "wait" && !beforeChild) throw new Error("interrupted");
-        const prepared = this.prepare(f, node);
+        const prepared = this.prepare(f, node, run.id);
         if (!f.step) {
           const start = f.trail.indexOf(node.id);
           if (start >= 0) {

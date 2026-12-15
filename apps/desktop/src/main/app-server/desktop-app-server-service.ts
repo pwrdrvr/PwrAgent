@@ -2149,9 +2149,13 @@ class DesktopAppServerService {
    * this machine asks each one for its part, wherever the root lives.
    */
   async readThreadFamilyPricing(request: ReadThreadFamilyPricingRequest): Promise<ReadThreadFamilyPricingResponse> {
+    const readLineage = () => {
+      const tree = getDesktopBackendRegistry().assignedAgents?.lineage(request, request);
+      return tree && (tree.tasks > 1 || tree.ancestors?.length || tree.turns?.length || request.lineageFocus)
+        ? tree : undefined;
+    };
     if (request.lineageOnly && !request.federationTarget) {
-      const lineage = getDesktopBackendRegistry().assignedAgents?.lineage(request);
-      return { readAt: Date.now(), members: [], lineage: lineage && lineage.tasks > 1 ? lineage : undefined };
+      return { readAt: Date.now(), members: [], lineage: readLineage() };
     }
     const federation = getDesktopFederationRuntime();
     // Without health, pins still resolve by their recorded owner; only the
@@ -2168,8 +2172,8 @@ class DesktopAppServerService {
       localInstanceId,
       peerLabel: (instanceId) => health?.peers?.find((peer) => peer.id === instanceId)?.label,
     });
-    const lineage = owner ? undefined : getDesktopBackendRegistry().assignedAgents?.lineage(request);
-    return lineage && lineage.tasks > 1 ? { ...family, lineage } : family;
+    const lineage = !owner && request.includeLineage ? readLineage() : undefined;
+    return lineage ? { ...family, lineage } : family;
   }
 
   async analyzeUsageActivity(request: AnalyzeUsageActivityRequest): Promise<AnalyzeUsageActivityResponse> {
