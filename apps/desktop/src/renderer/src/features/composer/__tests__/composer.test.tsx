@@ -27688,7 +27688,7 @@ describe("Composer", () => {
     });
   });
 
-  it.each(["unchanged", "edited"])("loads a cold catalog once and only restores an intact paste (%s)", async (state) => {
+  it.each(["unchanged", "edited", "selected"])("loads a cold catalog once and only restores an intact paste (%s)", async (state) => {
     const thread: NavigationThreadSummary = {
       id: "paste-cold", title: "Skill paste", titleSource: "explicit", source: "codex",
       linkedDirectories: [], inbox: { inInbox: false },
@@ -27710,6 +27710,11 @@ describe("Composer", () => {
     } });
     expect(listSkills).toHaveBeenCalledTimes(1);
     if (state === "edited") fireEvent.change(editor, { target: { value: "Just $check." } });
+    const tiptap = (editor as HTMLElement & { editor: Editor }).editor;
+    if (state === "selected") {
+      const from = 1 + "Run $check ".length;
+      act(() => { tiptap.commands.setTextSelection({ from, to: from + 3 }); });
+    }
     await act(async () => {
       pending.resolve({ backend: "codex", fetchedAt: 1, data: [{
         skills: [{ name: "check", path: "/check/SKILL.md" }],
@@ -27717,6 +27722,10 @@ describe("Composer", () => {
     });
     expect(editor.textContent).toBe(state === "edited" ? "Just $check." : "Run $check and $check.");
     expect(editor.querySelectorAll("[data-skill-path]")).toHaveLength(state === "edited" ? 0 : 2);
+    if (state === "selected") {
+      const { doc, selection } = tiptap.state;
+      expect(doc.textBetween(selection.from, selection.to)).toBe("and");
+    }
     expect(listSkills).toHaveBeenCalledTimes(1);
   });
 

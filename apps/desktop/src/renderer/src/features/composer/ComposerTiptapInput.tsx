@@ -3351,59 +3351,117 @@ function pastedReferenceRange(transactions: readonly Transaction[]): PasteRange 
   return from < to ? { from, to } : undefined;
 }
 
+type PastedSkill = PasteRange & { skill: AppServerSkillSummary };
+
 /** Return true when the paste needs a catalog lookup before it can be resolved. */
 function replacePastedSkills(
   transaction: Transaction,
   range: PasteRange,
   { skills, hiddenSkillNames }: Pick<ComposerTiptapInputProps, "skills" | "hiddenSkillNames">,
 ): boolean {
-  const { doc } = transaction;
   let matcher: RegExp | undefined;
   let needsCatalog = false;
   const hidden = new Set(hiddenSkillNames);
-  doc.nodesBetween(range.from, range.to, (node, position) => {
-    if (node.type.spec.code) return false;
-    if (!node.isText || !node.text || node.marks.some((mark) => mark.type.spec.code)) return;
-    const start = Math.max(0, range.from - position);
-    const end = Math.min(node.text.length, range.to - position);
-    const text = node.text.slice(start, end);
-    if (!/(?:^|\s)\$\S/.test(text)) return;
+  const matches: PastedSkill[] = [];
+  transaction.doc.nodesBetween(range.from, range.to, (block, position) => {
+    if (block.type.spec.code || needsCatalog) return false;
+    if (!block.isTextblock) return;
+
+    // Formatting can split a single word across nodes. Keep one character
+    // on either side of the paste to check boundaries inside existing prose.
+    const start = Math.max(0, range.from - position - 2);
+    const end = Math.min(block.content.size, range.to - position);
+    const base = position + 1 + start;
+    let text = "";
+    block.nodesBetween(start, end, (node, offset) => {
+      const from = Math.max(0, start - offset);
+      const to = Math.min(node.nodeSize, end - offset);
+      if (node.type.name === "hardBreak") text += "\n";
+      else if (node.isText && !node.marks.some((mark) => mark.type.spec.code)) text += node.text!.slice(from, to);
+      else text += "\uFFFC".repeat(to - from);
+      return false;
+    });
+    if (!/(?:^|\s)\$\S/.test(text)) return false;
     if (!skills?.length) {
       needsCatalog = true;
-      return;
+      return false;
     }
 
     const { byName } = indexMentionSkills(skills);
     // Prefer the whole name when a shorter one ends at punctuation, e.g. ce:preview.
     matcher ??= skillLabelMatcher([...byName.keys()].sort((a, b) => b.length - a.length));
     const shared = findSharedSkillNames(skills);
-    const parts: ProseMirrorNode[] = [];
-    let first = 0;
-    let cursor = 0;
     for (const match of text.matchAll(matcher)) {
+      const from = base + match.index + match[1]!.length;
+      const to = from + match[2]!.length;
+      if (from < range.from || to > range.to) continue;
       const name = match[2]!.slice(1);
       const skill = byName.get(name);
       if (!skill?.path || hidden.has(name) || isSharedSkillName(shared, name)) continue;
-      const from = start + match.index + match[1]!.length;
-      const to = from + match[2]!.length;
-      // Splicing a paste into an existing word cannot create a standalone label.
-      if (from && !/\s/.test(node.text.charAt(from - 1))) continue;
-      if (to < node.text.length && !/[\s.,!?;:]/.test(node.text.charAt(to))) continue;
-      if (!parts.length) first = from;
-      else parts.push(node.cut(cursor, from));
-      const token = createComposerSkillToken(skill, 0);
-      parts.push(doc.type.schema.nodes.mention.create(getSkillMentionAttrs(token), null, node.marks));
-      cursor = to;
+      matches.push({ from, to, skill });
     }
-    // One edit for the whole run, so repeated names do not repeatedly copy
-    // the growing paragraph or map the caret through one step per chip.
-    if (parts.length) {
-      // Earlier edits are all to the left of this node.
-      const offset = position + transaction.doc.content.size - doc.content.size;
-      transaction.replaceWith(offset + first, offset + cursor, parts);
-    }
+    return false;
   });
+  if (matches.length) applyPastedSkills(transaction, matches);
   return needsCatalog;
+}
+
+// ProseMirror copies the path to the root on every replacement. Rebuild the
+// affected branches once and replace just the span from first to last label.
+function applyPastedSkills(transaction: Transaction, matches: PastedSkill[]): void {
+  const { doc, selection } = transaction;
+  let index = 0;
+  const rebuild = (parent: ProseMirrorNode, start: number): ProseMirrorNode => {
+    const children: ProseMirrorNode[] = [];
+    parent.forEach((node, offset) => {
+      const position = start + offset;
+      const end = position + node.nodeSize;
+      let match = matches[index];
+      if (!match || end <= match.from) {
+        children.push(node);
+        return;
+      }
+      if (!node.isText) {
+        children.push(rebuild(node, position + 1));
+        return;
+      }
+      // Only the first piece of a label split across marks emits the chip.
+      let cursor = position;
+      while (match && match.from < end) {
+        if (cursor < match.from) children.push(node.cut(cursor - position, match.from - position));
+        if (match.from >= position) {
+          const token = createComposerSkillToken(match.skill, 0);
+          children.push(doc.type.schema.nodes.mention.create(getSkillMentionAttrs(token), null, node.marks));
+        }
+        cursor = match.to;
+        if (cursor > end) break;
+        match = matches[++index];
+      }
+      if (cursor < end) children.push(node.cut(cursor - position));
+    });
+    return parent.type.create(parent.attrs, children, parent.marks);
+  };
+
+  const from = matches[0]!.from;
+  const to = matches[matches.length - 1]!.to;
+  const updated = rebuild(doc, 0);
+  const removed = doc.content.size - updated.content.size;
+  transaction.replace(from, to, updated.slice(from, to - removed));
+
+  // While a catalog was loading the operator may have moved the caret or
+  // selected text between labels. Map each endpoint through the labels only.
+  if (selection instanceof TextSelection && selection.from < to && selection.to > from) {
+    const map = (pos: number) => {
+      let delta = 0;
+      for (const match of matches) {
+        if (pos <= match.from) break;
+        if (pos < match.to) return match.from - delta + 1;
+        delta += match.to - match.from - 1;
+      }
+      return pos - delta;
+    };
+    transaction.setSelection(TextSelection.create(transaction.doc, map(selection.anchor), map(selection.head)));
+  }
 }
 
 function replacePastedThreadReferences(

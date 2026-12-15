@@ -140,6 +140,40 @@ it("pastes repeated skill labels in one edit, including a final label without tr
   expect(textbox.querySelector("[data-skill-path]")).toBeNull();
 });
 
+it("matches whole skill names across formatting boundaries without turning prefixes into chips", () => {
+  renderTiptapInput({ skills: [{ name: "test-1", path: "/test-1/SKILL.md" }] });
+  const textbox = screen.getByRole("textbox", { name: "Reply" });
+  const html = "<p><strong>$test-1</strong>0 <em>x</em>$test-1 <strong>$te</strong>st-1.</p>";
+  fireEvent.paste(textbox, { clipboardData: {
+    files: [], items: [], types: ["text/html", "text/plain"],
+    getData: (type: string) => type === "text/html" ? html : type === "text/plain" ? "$test-10 x$test-1 $test-1." : "",
+  } });
+  expect(textbox.querySelectorAll("[data-skill-path]")).toHaveLength(1);
+  const { doc } = (textbox as HTMLElement & { editor: Editor }).editor.state;
+  expect(doc.textBetween(0, doc.content.size, "\n", "<chip>")).toBe("$test-10 x$test-1 <chip>.");
+  expect(textbox.querySelector("strong")?.textContent).toBe("$test-1");
+});
+
+it("replaces skill names across pasted paragraphs in one step and preserves the intervening content", () => {
+  renderTiptapInput({ skills: [{ name: "check", path: "/check/SKILL.md" }] });
+  const textbox = screen.getByRole("textbox", { name: "Reply" });
+  const editor = (textbox as HTMLElement & { editor: Editor }).editor;
+  let steps = 0;
+  editor.on("transaction", ({ appendedTransactions }) => {
+    for (const transaction of appendedTransactions) steps += transaction.steps.length;
+  });
+  const html = "<p>Try $check</p><blockquote><p><em>then</em> $check</p></blockquote><p>$check.</p>";
+  fireEvent.paste(textbox, { clipboardData: {
+    files: [], items: [], types: ["text/html", "text/plain"],
+    getData: (type: string) => type === "text/html" ? html : type === "text/plain" ? "Try $check\nthen $check\n$check." : "",
+  } });
+  expect(textbox.querySelectorAll("[data-skill-path]")).toHaveLength(3);
+  expect(textbox.querySelector("blockquote em")).toHaveTextContent("then");
+  expect(steps).toBe(1);
+  act(() => { editor.commands.undo(); });
+  expect(textbox.textContent).toBe("");
+});
+
 it("leaves code, hidden, ambiguous and inexact pasted labels literal", () => {
   const skills = ["check", "ce", "ce:preview", "hidden", "release", "release"].map((name, i) => ({
     name, path: `/${i}/SKILL.md`,
