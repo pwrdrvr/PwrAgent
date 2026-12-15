@@ -371,6 +371,8 @@ export class WorkflowEngine {
         const remaining = f.step.deadline - this.ports.now();
         if (remaining <= 0) throw new Error("timeout");
         if (node.type === "sub_workflow") {
+          // Dreaming owns a profile-wide admission and budget at its root.
+          if (node.slug === "dreaming") throw new Error("Dreaming requires a direct trigger");
           if (run.frames.length >= 8 || run.frames.some((parent) => parent.slug === node.slug)) throw new Error("recursion");
           run.frames.push(frame(this.store.get(node.slug, node.version), workflowObject(prepared.bind(node.args ?? {})), this.store));
           continue;

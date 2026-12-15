@@ -44,3 +44,18 @@ it("conserves micros, runs and shares across UTC buckets and ordered presets in 
     }
   }), { numRuns: Number(process.env.MBT_RUNS ?? 20) });
 });
+
+it("retains optimizer expenses without crediting historical launches, scans, decisions or reviews", () => {
+  fc.assert(fc.property(fc.integer({ min: 1, max: 8 }), fc.integer({ min: 0, max: 8000 }),
+    fc.constantFrom(...savingsPresets), (units, cost, baseline) => {
+      const events: SavingsEvent[] = ["dreaming", "dreaming-scan", "dreaming-select", "dreaming"].map((slug, i) => ({
+        slug, kind: i === 3 ? "workflow" : "script", runId: String(i), at: now, units,
+        measuredMicros: i === 3 ? cost : 0, estimatedMicros: i === 3 ? 8000 - cost : 0,
+      }));
+      const report = automationSavings({ read: () => events }, { baseline, days: 7 }, now);
+      expect(report).toMatchObject({ substitutions: 0, topWorkflows: [], topScripts: [], dreamingCostUsd: 0.008,
+        agentHours: { high: 0 }, savedUsd: { high: 0 } });
+      expect(micros(report.measuredUsd)).toBe(cost);
+      expect(micros(report.estimatedUsd)).toBe(8000 - cost);
+    }), { numRuns: Number(process.env.MBT_RUNS ?? 15) });
+});

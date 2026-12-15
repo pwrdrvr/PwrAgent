@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { automationSavings } from "@pwragent/owner-core/automation-savings-ledger";
 import { savingsPresets } from "@pwragent/shared/automation-savings";
-import { AutomationSavingsStore, expireSavingsSql } from "@pwragent/sqlite-storage/automation-savings-store";
+import { AutomationSavingsStore, dreamingSample, expireSavingsSql } from "@pwragent/sqlite-storage/automation-savings-store";
 import { AutomationStore, dreamingScheduleSql } from "@pwragent/sqlite-storage/automation-store";
 import { readAutomationSavings } from "../automation-savings/summary";
 import * as appState from "../state/app-state";
@@ -48,7 +48,8 @@ it("reads just the preferred Dreaming schedule without hydrating unrelated autom
   expect(plan).toContain("automation_dreaming_schedule");
   expect(plan).not.toContain("TEMP B-TREE");
   const result = store.dreamingSchedule();
-  expect(result).toEqual({ backend: "codex", threadId: "1", status: "enabled", nextRunAt: now + day });
+  expect(result).toEqual({ id: expect.any(String), backend: "codex", threadId: "1", status: "enabled",
+    schedule: { kind: "interval", every: 1, unit: "hours" }, nextRunAt: now + day });
   db.raw.prepare("UPDATE automations SET status = 'deleted' WHERE thread_id = '1'").run();
   expect(store.dreamingSchedule()).toMatchObject({ threadId: "2", status: "paused" });
 });
@@ -105,4 +106,42 @@ it("shares one off-thread read across concurrent callers and presets, invalidati
   } finally {
     peer.close();
   }
+});
+
+it("ranks repeated tool pairs across distinct turns, rejects shell frequency alone and tracks sampled changes without idle writes", async () => {
+  const insert = db.raw.prepare("INSERT INTO token_miser_objects(object_id, thread_id, created_at, payload) VALUES (?, 't', ?, ?)");
+  let id = 0;
+  const tool = (turnId: string, toolName: string, at = now, retrievalRequestUncachedTokens = 25000) =>
+    insert.run(String(++id), at, JSON.stringify({ turnId, toolName, retrievalRequestUncachedTokens }));
+  tool("a", "Bash");
+  tool("a", "Bash");
+  tool("b", "Read");
+  expect(ledger.signals(now)).toEqual([]);
+  tool("b", "Bash");
+  tool("b", "Read");
+  tool("b", "Bash");
+  expect(ledger.signals(now)).toEqual([]);
+  tool("c", "Read");
+  tool("c", "Bash");
+  expect(dreamingSample(db.raw, now, [], true).preview).toMatchObject({ estimatedUsd: 0.001, sampled: false,
+    candidates: [{ source: "token_miser", slug: "Read_then_Bash", runs: 2, tokens: 75000 }] });
+  const { writes } = await measureSqliteWrites(async () => ledger.track(dreamingSample(db.raw, now, [], false, { id: "card", source: "token_miser", slug: "Read_then_Bash" }).study!));
+  expectSqliteWriteBudget({ scenario: "savings-track", note: "One operator-confirmed adoption baseline", writes });
+  for (const turn of ["after1", "after2"]) {
+    tool(turn, "Read", now + 1);
+    tool(turn, "Bash", now + 2, 500);
+  }
+  expect(dreamingSample(db.raw, now + 5, ledger.studies(), true).preview?.candidates).toEqual([]);
+  const idle = await measureSqliteWrites(async () => dreamingSample(db.raw, now + 5, ledger.studies(), false));
+  expect(idle.writes.commits).toBe(0);
+  expect(dreamingSample(db.raw, now + 5, ledger.studies(), false).evaluations).toMatchObject([
+    { id: "card", status: "improved", metric: "tokens", before: 37500, after: 500, afterRuns: 2 },
+  ]);
+  const end = now + 7 * day;
+  const results = dreamingSample(db.raw, end, ledger.studies(), true).evaluations;
+  const sealed = await measureSqliteWrites(async () => ledger.finishStudies(results, end));
+  expectSqliteWriteBudget({ scenario: "savings-evaluation", note: "One scan seals completed studies together", writes: sealed.writes });
+  db.raw.prepare("DELETE FROM token_miser_objects").run();
+  expect(dreamingSample(db.raw, end + day, ledger.studies(), true).evaluations).toEqual(results);
+  expect((await measureSqliteWrites(async () => ledger.finishStudies(results, end + day))).writes.commits).toBe(0);
 });

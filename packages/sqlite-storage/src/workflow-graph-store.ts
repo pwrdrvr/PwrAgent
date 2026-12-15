@@ -128,6 +128,7 @@ export class WorkflowGraphStore implements WorkflowStore {
     try {
       db.transaction(() => {
         if (revision === 1) {
+          if (run.frames[0]?.slug === "dreaming") this.savings().claimDreaming(run.id, run.actor);
           db.prepare(`INSERT INTO workflow_graph_runs (id, scope, owner, revision, active, summary, checkpoint)
             VALUES (?, ?, ?, ?, ?, ?, ?)`).run(run.id, scope(run.actor), process.pid, revision, active, summary, checkpoint);
         } else {
@@ -152,6 +153,7 @@ export class WorkflowGraphStore implements WorkflowStore {
       }).immediate();
     } catch (error) {
       this.remove(checkpoint);
+      if (revision === 1) for (const key of references(run)) this.remove(key);
       throw error;
     }
     run.revision = revision;

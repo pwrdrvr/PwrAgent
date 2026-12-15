@@ -1,4 +1,8 @@
-import type { SavingsEvent, SavingsReader } from "@pwragent/owner-core/automation-savings-ledger";
+import { dreamingOverhead, type SavingsEvent, type SavingsReader } from "@pwragent/owner-core/automation-savings-ledger";
+import {
+  dreamingCooldown, evaluateStudies, recurringSpend, startStudy, studyWindow, type Observation, type Study,
+} from "@pwragent/owner-core/dreaming-study";
+import type { DreamingActor, DreamingResult } from "@pwragent/shared/automation-savings";
 import type { StateDb } from "./state-db";
 import { sqliteUsageActivityChangeVersion } from "./sqlite-usage-activity-change-version";
 
@@ -57,53 +61,99 @@ export const savingsWindowSql = `
 
 export const savingsSignalsSql = `
   WITH objects AS MATERIALIZED (
-    SELECT created_at, json_extract(payload, '$.toolName') AS name,
+    SELECT rowid AS seq, created_at, thread_id, json_extract(payload, '$.turnId') AS turn,
+      json_extract(payload, '$.toolName') AS name,
       json_extract(payload, '$.retrievalRequestUncachedTokens') AS tokens
     FROM token_miser_objects ORDER BY rowid DESC LIMIT 1024
+  ), pairs AS (
+    -- Only adjacent, distinct tool names within the same turn. A busy shell
+    -- alone is not evidence of a procedure. Count each pair once per turn.
+    SELECT *, lag(name) OVER (PARTITION BY thread_id, turn ORDER BY seq) AS prior
+    FROM objects WHERE created_at BETWEEN ?1 AND ?2 AND length(turn) > 0
+  ), tools AS MATERIALIZED (
+    -- Never project command text or paths out of SQLite. Preserve unknown
+    -- actions as boundaries so filtering cannot manufacture adjacency.
+    SELECT rowid AS seq, backend, thread_id, turn_id, observed_at, status, estimated_output_tokens,
+      CASE
+        WHEN normalized_command GLOB 'git diff *' OR normalized_command = 'git diff' THEN 'git-diff'
+        WHEN normalized_command GLOB 'git status*' THEN 'git-status'
+        WHEN normalized_command GLOB 'git log*' THEN 'git-log'
+        WHEN normalized_command GLOB 'rg *' THEN 'rg'
+        WHEN normalized_command GLOB 'sed *' THEN 'sed'
+        WHEN normalized_command GLOB 'cat *' THEN 'cat'
+        WHEN normalized_command GLOB 'pnpm test*' THEN 'pnpm-test'
+        WHEN normalized_command GLOB 'pnpm lint*' THEN 'pnpm-lint'
+        WHEN normalized_command GLOB 'pnpm typecheck*' THEN 'pnpm-typecheck'
+        WHEN category IN ('file-io', 'search', 'build-test', 'git') THEN category
+      END AS family
+    FROM thread_tool_invocations ORDER BY rowid DESC LIMIT 2048
+  ), procedures AS (
+    SELECT *, lag(family) OVER (PARTITION BY backend, thread_id, turn_id ORDER BY observed_at, seq) AS prior
+    FROM tools WHERE observed_at BETWEEN ?1 AND ?2 AND length(turn_id) > 0
   ), runs AS MATERIALIZED (
-    -- The status index sorts by update time and can scan all completed work.
-    SELECT automation_id, accounted_cost_micros FROM automation_runs INDEXED BY automation_runs_completed
+    SELECT automation_id, accounted_cost_micros, completed_at FROM automation_runs INDEXED BY automation_runs_completed
     WHERE status = 'completed' AND completed_at BETWEEN ?1 AND ?2 ORDER BY completed_at DESC LIMIT 512
+  ), failures AS MATERIALIZED (
+    SELECT automation_id, completed_at FROM automation_runs INDEXED BY idx_automation_runs_status
+    WHERE status = 'failed' ORDER BY updated_at DESC LIMIT 512
   ), factory AS MATERIALIZED (
-    SELECT workflow_id, thread_key, thread_id, backend, turn_ids_json
+    SELECT workflow_id, thread_key, thread_id, backend, turn_ids_json, failed_json, updated_at
     FROM factory_workflow_runs ORDER BY rowid DESC LIMIT 128
   ), executions AS MATERIALIZED (
-    SELECT f.workflow_id, f.thread_key, SUM((
-      SELECT u.total_cost_micros FROM automation_savings_usage u
-      WHERE u.backend = f.backend AND u.thread_id = f.thread_id AND u.turn_id = turns.value
-        AND u.ended BETWEEN ?1 AND ?2
-      ORDER BY u.scope = 'monitor' DESC, u.updated_at DESC, u.line_id DESC LIMIT 1
-    )) AS spend
+    SELECT f.workflow_id, f.thread_key, f.failed_json, MAX(COALESCE(t.completed_at, l.completed_at, l.created_at)) AS at, SUM(l.total_cost_micros) AS spend
     FROM factory f CROSS JOIN json_each(f.turn_ids_json) turns
+    LEFT JOIN thread_usage_lines l ON l.rowid = (
+      SELECT a.line_id FROM automation_savings_usage a
+      WHERE a.backend = f.backend AND a.thread_id = f.thread_id AND a.turn_id = turns.value
+        AND a.ended BETWEEN ?1 AND ?2
+      ORDER BY a.scope = 'monitor' DESC, a.updated_at DESC, a.line_id DESC LIMIT 1
+    )
+    LEFT JOIN thread_usage_turns t ON t.usage_turn_id = l.usage_turn_id
     GROUP BY f.workflow_id, f.thread_key
   ), window AS MATERIALIZED (
-    SELECT kind, slug, run_id, measured, estimated, tokens, backend, thread_id, turn_id
+    SELECT at, kind, slug, run_id, measured, estimated, tokens, backend, thread_id, turn_id
     FROM automation_savings WHERE at BETWEEN ?1 AND ?2 ORDER BY at DESC, id DESC LIMIT 2048
   ), history AS MATERIALIZED (
     SELECT * FROM window WHERE kind = 'workflow' AND slug != 'dreaming' LIMIT 512
-  ), signals AS MATERIALIZED (
-    SELECT 'token_miser' AS source, name AS slug, COUNT(*) AS runs, SUM(tokens) AS tokens, 0 AS micros
-      FROM objects WHERE created_at BETWEEN ?1 AND ?2 AND tokens > 0 GROUP BY name
-    UNION ALL SELECT 'automation', automation_id, COUNT(*), 0, SUM(accounted_cost_micros)
-      FROM runs WHERE accounted_cost_micros > 0 GROUP BY automation_id
-    UNION ALL SELECT 'factory', workflow_id, COUNT(*), 0, SUM(spend)
-      FROM executions WHERE spend > 0 GROUP BY workflow_id
-    UNION ALL SELECT 'workflow', h.slug, COUNT(DISTINCT h.run_id), SUM(h.tokens),
+  ), observations AS (
+    SELECT 'token_miser' AS source, prior || '_then_' || name AS slug, MAX(created_at) AS at,
+      SUM(COALESCE(tokens, 0)) AS tokens, 0 AS micros, NULL AS success
+      FROM pairs WHERE prior != name AND prior NOT GLOB '*[^a-zA-Z0-9_.-]*'
+        AND name NOT GLOB '*[^a-zA-Z0-9_.-]*' GROUP BY thread_id, turn, prior, name
+    UNION ALL SELECT 'procedure', prior || '_then_' || family, MAX(observed_at),
+        SUM(estimated_output_tokens), 0, MIN(status = 'completed')
+      FROM procedures WHERE prior != family AND status IN ('completed', 'failed')
+      GROUP BY backend, thread_id, turn_id, prior, family
+    UNION ALL SELECT 'automation', automation_id, completed_at, 0, accounted_cost_micros, 1
+      FROM runs WHERE accounted_cost_micros IS NOT NULL
+    UNION ALL SELECT 'automation', automation_id, completed_at, 0, NULL, 0
+      FROM failures WHERE completed_at BETWEEN ?1 AND ?2
+    UNION ALL SELECT 'factory', workflow_id, at, 0, spend, failed_json IS NULL
+      FROM executions WHERE spend IS NOT NULL
+    UNION ALL SELECT 'workflow', h.slug, MAX(h.at), SUM(h.tokens),
       SUM(h.measured + COALESCE((SELECT l.total_cost_micros FROM automation_savings_usage l
         WHERE l.backend = h.backend AND l.thread_id = h.thread_id AND l.turn_id = h.turn_id
           AND l.ended IS NOT NULL
-        ORDER BY l.scope = 'monitor' DESC, l.updated_at DESC, l.line_id DESC LIMIT 1), h.estimated))
-      FROM history h GROUP BY h.slug
+        ORDER BY l.scope = 'monitor' DESC, l.updated_at DESC, l.line_id DESC LIMIT 1), h.estimated)),
+      json_extract(g.summary, '$.status') = 'succeeded'
+      FROM history h LEFT JOIN workflow_graph_runs g ON g.id = h.run_id
+      WHERE g.active IS NOT 1 GROUP BY h.slug, h.run_id
   )
-  SELECT * FROM signals WHERE runs >= 2 AND (micros >= 500000 OR tokens >= 20000)
-    AND length(slug) BETWEEN 1 AND 80 AND slug NOT GLOB '*[^a-zA-Z0-9_.-]*'
-  ORDER BY micros DESC, tokens DESC, slug LIMIT 64
+  SELECT * FROM observations WHERE length(slug) BETWEEN 1 AND 80 AND slug NOT GLOB '*[^a-zA-Z0-9_.-]*'
+  UNION ALL SELECT 'coverage', '', ?2, 0, 0,
+    (SELECT COUNT(*) FROM tools) = 2048 OR (SELECT COUNT(*) FROM objects) = 1024 OR (SELECT COUNT(*) FROM runs) = 512
+    OR (SELECT COUNT(*) FROM failures) = 512 OR (SELECT COUNT(*) FROM factory) = 128
+    OR (SELECT COUNT(*) FROM window) = 2048 OR (SELECT COUNT(*) FROM history) = 512
 `;
 
 export class AutomationSavingsStore implements SavingsReader {
   constructor(private readonly state: StateDb) {}
 
   record(id: string, e: SavingsEvent, turn?: SavingsTurn) {
+    if (dreamingOverhead(e.kind, e.slug)) {
+      if (!e.measuredMicros && !e.estimatedMicros && !e.tokens) return;
+      e = { ...e, units: 0 };
+    }
     this.state.raw.prepare(`INSERT INTO automation_savings
       (id, at, kind, slug, run_id, units, measured, estimated, tokens, backend, thread_id, turn_id)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`)
@@ -129,14 +179,94 @@ export class AutomationSavingsStore implements SavingsReader {
     return { key: this.state as object, dbPath: db.name, latest, version: [local, remote, latest].join("/") };
   }
 
-  // Bound the working set before grouping, including on old, very large profiles.
-  // Metadata only. Never load a transcript, workflow checkpoint or command body.
   signals(now = Date.now()) {
-    const since = now - 7 * 86_400_000;
-    return this.state.raw.prepare(savingsSignalsSql).all({ 1: since, 2: now });
+    return dreamingSample(this.state.raw, now, [], true).preview!.candidates;
+  }
+
+  // Pin one latest run. The graph checkpoint remains the authority for
+  // terminal state, including cancellation and interrupted-run recovery.
+  private latest() {
+    const pointer = this.state.getMeta("dreaming.latest");
+    if (!pointer) return;
+    const { id, at, actor } = JSON.parse(pointer) as { id: string; at: number; actor: DreamingActor };
+    const row = this.state.raw.prepare("SELECT active, summary FROM workflow_graph_runs WHERE id = ?")
+      .get(id) as { active: number; summary: string } | undefined;
+    if (!row) return;
+    const { status, exit, micros } = JSON.parse(row.summary);
+    const day = 86_400_000;
+    // At most one paid batch per UTC date, even across process restarts.
+    const nextAllowedAt = micros ? Math.max(at + dreamingCooldown, (Math.floor(at / day) + 1) * day) : undefined;
+    return { active: row.active, last: { status, exit, at, actor }, nextAllowedAt };
+  }
+
+  // Called inside the same immediate transaction as the first checkpoint.
+  claimDreaming(id: string, { backend, threadId }: DreamingActor, at = Date.now()) {
+    const previous = this.latest();
+    if (previous?.active) throw new Error("Dreaming is already running.");
+    if (previous?.nextAllowedAt && at < previous.nextAllowedAt) throw new Error("Dreaming is cooling down. Preview is still available.");
+    this.state.setMeta("dreaming.latest", JSON.stringify({ id, at, actor: { backend, threadId } }));
+  }
+
+  studies(): Study[] {
+    return JSON.parse(this.state.getMeta("dreaming.studies") ?? "[]") as Study[];
+  }
+
+  track(study: Study) {
+    this.state.raw.transaction(() => {
+      const prior = this.studies();
+      if (prior.some(item => item.id === study.id)) return;
+      this.state.setMeta("dreaming.studies", JSON.stringify([study, ...prior.slice(0, 7)]));
+    }).immediate();
+  }
+
+  // Only a real workflow scan seals an elapsed comparison. A dashboard
+  // refresh or dry run must never flush state or advance the window.
+  finishStudies(results: DreamingResult["evaluations"], now: number) {
+    if (!results.some(result => result.startedAt + studyWindow <= now)
+      || this.studies().every(study => study.final || study.startedAt + studyWindow > now)) return;
+    this.state.raw.transaction(() => {
+      const studies = this.studies();
+      let changed = false;
+      for (const study of studies) {
+        if (study.final || study.startedAt + studyWindow > now) continue;
+        const final = results.find(result => result.id === study.id && result.startedAt === study.startedAt);
+        if (final) {
+          study.final = final;
+          changed = true;
+        }
+      }
+      if (changed) this.state.setMeta("dreaming.studies", JSON.stringify(studies));
+    }).immediate();
+  }
+
+  dreamingStatus(): Pick<DreamingResult, "last" | "nextAllowedAt"> {
+    const latest = this.latest();
+    return { last: latest?.last, nextAllowedAt: latest?.nextAllowedAt };
   }
 
   read(from: number, to: number, limit: number): SavingsEvent[] {
     return this.state.raw.prepare(savingsWindowSql).all(from, to, limit) as SavingsEvent[];
   }
+}
+
+export type Adoption = Pick<Study, "id" | "source" | "slug">;
+
+// Shared by the read-only worker and the SQLite storage contract tests.
+// One bounded sample covers all tracked proposals, independent of their count.
+export function dreamingSample(db: StateDb["raw"], now: number, studies: Study[], preview: boolean, adoption?: Adoption) {
+  const since = Math.min(now - studyWindow, ...studies.filter(item => !item.final).map(item => item.startedAt));
+  const rows = db.prepare(savingsSignalsSql).all({ 1: since, 2: now }) as Observation[];
+  const sampled = rows.some(r => r.source === "coverage" && r.success === 1);
+  const recent = rows.filter(r => r.source !== "coverage" && r.at >= now - studyWindow);
+  // Give an adopted change its comparison window before asking the
+  // classifier to recommend a second intervention for that same target.
+  const pending = new Set(studies.filter(item => item.startedAt + studyWindow > now)
+    .map(item => item.source + ":" + item.slug));
+  const candidates = preview ? recurringSpend(recent.filter(r => !pending.has(r.source + ":" + r.slug))) : [];
+  const study = adoption && startStudy(recent, adoption.source, adoption.slug, adoption.id, now);
+  return {
+    ...(preview ? { preview: { candidates, sampled, estimatedUsd: candidates.length / 1000 } } : {}),
+    ...(study ? { study } : {}),
+    evaluations: evaluateStudies(study ? [study, ...studies.slice(0, 7)] : studies, rows, now),
+  };
 }

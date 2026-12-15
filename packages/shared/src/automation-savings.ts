@@ -1,7 +1,26 @@
 import type { AutomationDetail } from "./contracts/automations";
 
 export type DreamingSchedule = Pick<AutomationDetail,
-  "backend" | "threadId" | "status" | "nextRunAt" | "lastRunAt" | "lastRunStatus">;
+  "id" | "backend" | "threadId" | "status" | "schedule" | "nextRunAt" | "lastRunAt" | "lastRunStatus">;
+
+export type DreamingActor = Pick<DreamingSchedule, "backend" | "threadId">;
+export type DreamingCandidate = { source: string; slug: string; runs: number; micros: number; tokens: number };
+export type DreamingEvaluation = {
+  id: string; slug: string; startedAt: number; status: "collecting" | "improved" | "regressed" | "unchanged" | "inconclusive";
+  metric: "usd" | "tokens"; before: number; after?: number; beforeRuns: number; afterRuns: number;
+  beforeSuccessPct?: number; afterSuccessPct?: number;
+};
+export type DreamingRequest =
+  | { action: "status" | "preview" }
+  | { action: "run"; actor: DreamingActor }
+  | { action: "test" | "track"; actor: DreamingActor; todoId: string };
+export type DreamingResult = {
+  last?: { status: string; exit?: string; at: number; actor: DreamingActor };
+  nextAllowedAt?: number;
+  preview?: { candidates: DreamingCandidate[]; sampled: boolean; estimatedUsd: number };
+  test?: { passed: boolean; detail: string };
+  evaluations: DreamingEvaluation[];
+};
 
 export const savingsPresets = ["smol", "regular", "smart", "ultra"] as const;
 export const savingsWindows = [7, 30, 90] as const;
@@ -35,6 +54,8 @@ export type AutomationSavingsSummary = SavingsRequest & {
   topScripts: SavingsLeader[];
   topWorkflows: SavingsLeader[];
   routingSavedUsd: number;
+  dreamingCostUsd?: number;
+  calibration?: { samples: number; medianUsd: number };
 };
 
 export function savingsRequest(input: unknown): SavingsRequest {

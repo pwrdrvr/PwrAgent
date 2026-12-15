@@ -8,7 +8,11 @@ import { AutomationSavingsStore } from "@pwragent/sqlite-storage/automation-savi
 import { AutomationStore } from "@pwragent/sqlite-storage/automation-store";
 import { ThreadTodoStore } from "../src/main/storage/thread-todo-store";
 
-/** Cards as the Dreaming workflow writes them, in the thread its schedule runs in. */
+/**
+ * Cards as the Dreaming workflow writes them, in the thread its schedule runs
+ * in. The last carries a draft too long for the card detail, so its detail
+ * keeps only the evidence and the draft rides the message prompt's first line.
+ */
 const dreamingCards = [
   ["script test", "pr-checks-summary", "Token Miser · 42 runs in 7 days · 1.86 USD · 610000 tokens", "script_test"],
   ["routing rule test", "ci-log-digest", "Token Miser · 18 runs in 7 days · 0.74 USD · 240000 tokens", "routing_rule_test"],
@@ -48,12 +52,19 @@ for (const theme of ["dark", "light"] as const) {
           automations.createRun({ id: "dreaming-last-run", automationId: "dreaming-schedule", trigger: "scheduled", now: now - 18 * 3600000 });
           automations.markRunTerminal({ runId: "dreaming-last-run", status: "completed", now: now - 18 * 3600000 + 40000 });
           const todos = new ThreadTodoStore(db);
-          for (const [tool, slug, evidence, name] of dreamingCards) {
+          for (const [index, [tool, slug, evidence, name]] of dreamingCards.entries()) {
+            const long = index === dreamingCards.length - 1;
+            const draft = name + " " + JSON.stringify(long ? { slug, steps: Array(40).fill("verify " + slug) } : { slug });
+            const line = evidence + ". Test this draft with " + draft;
             todos.insert({
               id: "dreaming-" + slug, backend: "codex", threadId: "thread-smoke", key: "dreaming-" + slug, kind: "handoff",
               title: "Review " + tool + " for " + slug,
-              detail: evidence + ". Test this draft with " + name + " " + JSON.stringify({ slug }),
-              action: { type: "start_thread", prompt: "Test the " + slug + " draft. Do not publish or change any configuration." },
+              detail: long ? evidence : line,
+              action: {
+                type: "send_message",
+                prompt: line + "\nReport the test result and assess fit. Do not publish or change any configuration.",
+                target: { backend: "codex", threadId: "thread-smoke" },
+              },
               now,
             });
           }
@@ -70,13 +81,16 @@ for (const theme of ["dark", "light"] as const) {
       const browser = await app.electronApp.browserWindow(page);
       const savings = page.getByRole("button", { name: "Savings", exact: true });
       await savings.click();
-      const slider = page.getByRole("slider", { name: "Saved per day" });
+      const slider = page.getByRole("slider", { name: "Modeled savings per day" });
       await expect(slider).toBeVisible();
       await expect(page.locator(".savings-tables tbody tr")).toHaveCount(10);
       const dreaming = page.getByRole("region", { name: "Dreaming", exact: true });
-      await expect(dreaming.getByText("Scheduled", { exact: true })).toBeVisible();
+      await expect(dreaming.getByText("Scheduled daily", { exact: true })).toBeVisible();
       await expect(dreaming.getByRole("list", { name: "Open Dreaming proposals" }).getByRole("listitem"))
         .toHaveCount(dreamingCards.length);
+      // Zero-inference scan, so the narrow widths also measure its table.
+      await dreaming.getByRole("button", { name: "Preview scan", exact: true }).click();
+      await expect(dreaming.getByRole("region", { name: "Preview scan" })).toBeVisible();
       for (const width of [1440, 1100, 820, 650]) {
         await browser.evaluate((win, w) => win.setContentSize(w, 860), width);
         await expect.poll(() => page.evaluate(() => window.innerWidth)).toBe(width);
@@ -85,15 +99,22 @@ for (const theme of ["dark", "light"] as const) {
           await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
         });
         const geometry = await page.locator(".savings-view").evaluate((root) => {
-          const controls = [...root.querySelectorAll("button, summary, [role=slider]")];
-          const tables = [...root.querySelectorAll("table")].map((node) => node.getBoundingClientRect());
+          const controls = [...root.querySelectorAll("button, [role=slider]")];
+          const tables = [...root.querySelectorAll(".savings-tables table")].map((node) => node.getBoundingClientRect());
+          // Six or more proposal rows run past the 860px window, so each control is
+          // hit-tested from the middle of the viewport, then every scroller is put back.
+          const scrollers: Element[] = [];
+          for (let node: Element | null = root; node; node = node.parentElement) scrollers.push(node);
+          const scrolled = scrollers.map((node) => [node.scrollTop, node.scrollLeft] as const);
+          const misses = controls.filter((node) => {
+            node.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+            const rect = node.getBoundingClientRect();
+            return !node.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+          }).map((node) => node.outerHTML.slice(0, 100));
+          scrollers.forEach((node, index) => { [node.scrollTop, node.scrollLeft] = scrolled[index]!; });
           return {
-            width: root.clientWidth, content: root.scrollWidth, controls: controls.length,
-            misses: controls.filter((node) => {
-              const rect = node.getBoundingClientRect();
-              return !node.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
-            }).map((node) => node.outerHTML.slice(0, 100)),
-            clipped: [...root.querySelectorAll("th, td, dd, button, summary")].filter((node) =>
+            width: root.clientWidth, content: root.scrollWidth, controls: controls.length, misses,
+            clipped: [...root.querySelectorAll("th, td, dd, button")].filter((node) =>
               !node.clientWidth || node.scrollWidth > node.clientWidth + 1).map((node) => node.textContent),
             stacked: tables[1]!.top >= tables[0]!.bottom,
           };
@@ -104,16 +125,22 @@ for (const theme of ["dark", "light"] as const) {
         expect(geometry.clipped).toEqual([]);
         expect(geometry.stacked).toBe(width <= 1040);
       }
-      const draft = dreaming.locator("details").first();
-      await draft.locator("summary").click();
-      await expect(draft.locator("code")).toBeVisible();
-      await draft.locator("summary").click();
+      for (const [, slug, evidence] of dreamingCards) {
+        const toggle = dreaming.getByRole("button", { name: "View draft for " + slug, exact: true });
+        await toggle.click();
+        // React ids carry characters a bare #id selector would need CSS.escape for.
+        const draft = page.locator(`[id="${await toggle.getAttribute("aria-controls")}"]`);
+        await expect(draft).toBeVisible();
+        await expect(draft).toHaveText(/^\w+ \{"slug":/);
+        await expect(dreaming.getByText(evidence, { exact: true })).toBeVisible();
+        await toggle.click();
+      }
       await slider.focus();
       await slider.press("Home");
       await expect(slider).toHaveAttribute("aria-valuenow", "1");
       await slider.press("ArrowRight");
       await expect(slider).toHaveAttribute("aria-valuenow", "2");
-      await expect(slider).toHaveAttribute("aria-valuetext", /Saved .*Avoided turns worth .*LLM spend .*Measured spend/);
+      await expect(slider).toHaveAttribute("aria-valuetext", /Modeled savings .*Avoided turns worth .*LLM spend .*Measured spend/);
       await page.getByRole("button", { name: "90d", exact: true }).click();
       await expect(slider).toHaveAttribute("aria-valuemax", "90");
       await page.getByRole("button", { name: "Smart", exact: true }).click();

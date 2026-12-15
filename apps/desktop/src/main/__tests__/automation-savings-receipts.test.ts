@@ -1,4 +1,6 @@
 import path from "node:path";
+import { savingsWorker } from "./helpers/savings-worker";
+import { readAutomationSavings } from "../automation-savings/summary";
 import { expect, it, vi } from "vitest";
 import { WorkflowEngine, type WorkflowPorts } from "@pwragent/owner-core/workflow-graph-engine";
 import { isRoutingDownshift } from "@pwragent/owner-core/turn-routing-engine";
@@ -205,3 +207,19 @@ it("never treats a priority to ultrafast upgrade as a saving", () => {
   expect(check("priority", "ultrafast")).toBe(false);
   expect(check("ultrafast", "default")).toBe(true);
 });
+
+it("uses a median of completed priced live turns for the local calibration reference", () => fixture(async (db) => {
+  const usage = new SqliteOverlayStore(db);
+  const ledger = new AutomationSavingsStore(db);
+  const cost = await live(usage);
+  for (let i = 1; i < 5; i++) await live(usage, { ...target, turnId: String(i) });
+  ledger.record("route", { at: now, kind: "routing", slug: "save", runId: "route",
+    measuredMicros: 0, estimatedMicros: 0, units: 1 }, target);
+  const worker = await savingsWorker(path.dirname(db.raw.name));
+  try {
+    const report = await readAutomationSavings({ days: 7 }, ledger);
+    expect(report.calibration).toEqual({ samples: 5, medianUsd: cost / 1e6 });
+  } finally {
+    worker.mockRestore();
+  }
+}));

@@ -475,7 +475,7 @@ export class AutomationStore implements AutomationStorage {
       const record = this.recordFromRow(row as AutomationRow);
       if (!record?.schedule || record.executionMode !== "script") continue;
       const { backend, threadId, status, nextRunAt, lastRunAt, lastRunStatus } = record;
-      return { backend, threadId, status, nextRunAt, lastRunAt, lastRunStatus };
+      return { id: record.id, backend, threadId, status, schedule: record.schedule, nextRunAt, lastRunAt, lastRunStatus };
     }
     return undefined;
   }

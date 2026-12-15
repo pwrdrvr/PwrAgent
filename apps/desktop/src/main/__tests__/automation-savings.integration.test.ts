@@ -1,4 +1,5 @@
 import path from "node:path";
+import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { expect, it, vi } from "vitest";
 import { ScriptRegistry } from "@pwragent/owner-core/script-registry";
 import type { WorkflowRun, WorkflowStep } from "@pwragent/owner-core/workflow-graph-engine";
@@ -18,10 +19,15 @@ import { compileScript } from "../scripts/script-worker";
 import { StateDb } from "../state/state-db";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { builtinWorkflows } from "../workflows/builtin-workflows";
+import { ThreadTodoStore } from "@pwragent/sqlite-storage/thread-todo-store";
+import { ThreadTodoService } from "../thread-todos/thread-todo-service";
+import { dreamingCards } from "../workflows/dreaming-workflow";
+import { verifiedDraft, testDraft } from "../workflows/dreaming-controls";
+import { buildPwrAgentThreadTodoToolRouter, type PwrAgentThreadTodoHandler } from "../agent-tools/pwragent-thread-todo-agent-tools";
 import { WorkflowService } from "../workflows/workflow-service";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { savingsWorker } from "./helpers/savings-worker";
-import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
+import { createTempStateDb, openInMemoryStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 
 it("short circuits quiet profiles, then classifies only eight recurring clusters and drafts without publishing", async () => {
   vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
@@ -74,27 +80,62 @@ it("short circuits quiet profiles, then classifies only eight recurring clusters
     });
     expectSqliteWriteBudget({ scenario: "savings-quiet", note: "Dreaming scan and clean exit without a decision", writes: quiet.writes });
     expect(callScriptTool).not.toHaveBeenCalled();
+    // A scan cannot substitute for work that never needed to be done.
+    expect.soft((await call("automation_savings_summary", {})).structuredContent).toMatchObject({
+      substitutions: 0, savedUsd: { p50: 0 }, topWorkflows: [],
+    });
     for (let i = 0; i < 20; i++) {
       store.savings().record("fixture-" + i, { at: Date.now(), kind: "workflow", runId: "run-" + i,
         slug: "ci-" + (i % 10), units: 1, measuredMicros: 2_000_000, estimatedMicros: 0 });
+    }
+    for (const slug of ["ci-1", "ci-2"]) {
+      store.publish({ id: slug, slug, version: 1, inputs: { issue: "string" },
+        limits: { maxStepsPerRun: 2, maxIterations: 1 },
+        nodes: [{ id: "check", type: "agent_turn", model: "offered", backend: "codex", reasoningEffort: "high",
+          template: "workflow/builder", role: "builder", costUsd: 1, timeoutMs: 30000 }],
+        edges: [{ from: "check", port: "ok", exit: "done" }] });
     }
     const before = scripts.list();
     const { writes } = await measureSqliteWrites(async () => {
       expect(await run()).toMatchObject({ exit: "review_ready", micros: 8000 });
     });
     expect(cards).toHaveLength(3);
+    expect(cards[0]!.action).toMatchObject({ type: "send_message", target: { backend: "codex", threadId: "operator" } });
+    // Only the 20 fixture runs qualify. Neither the proposals nor ignored
+    // decisions have displaced any downstream work.
+    expect.soft((await call("automation_savings_summary", {})).structuredContent).toMatchObject({
+      substitutions: 20, dreamingCostUsd: 0.00032,
+    });
+    expect.soft((await call("workflow_trigger", { slug: "dreaming" })).isError).toBe(true);
     expect(callScriptTool.mock.calls.map(([, name]) => name)).toEqual(["decisions_invoke", "add_todo", "add_todo", "add_todo"]);
-    const args = JSON.parse(cards[0]!.detail.split("script_test ")[1]!);
+    const args = JSON.parse(cards[0]!.action.prompt.split("script_test ")[1]!.split("\n")[0]!);
     expect(await scriptService.handle("script_test", args, { ...actor, transport: "mcp" })).toMatchObject({ status: "succeeded" });
-    expect(cards[1]!.detail).toContain("routing_rule_test");
+    expect(cards[1]!.action.prompt).toContain("routing_rule_test");
     expect(cards[2]!.action.prompt).toContain("workflow_validate");
     expect(scripts.list()).toEqual(before);
     const routing = new TurnRoutingStore(db);
-    const preview = JSON.parse(cards[1]!.detail.split("routing_rule_test ")[1]!);
+    const preview = JSON.parse(cards[1]!.action.prompt.split("routing_rule_test ")[1]!.split("\n")[0]!);
     const previewService = new TurnRoutingService(routing, undefined, catalog, () => true);
     expect.soft(await previewService.preview(parseTurnRouteContext(preview.context), {
       ...parseTurnRoutingRule(preview.rule), version: 0,
     })).toMatchObject({ diagnostics: [], effective: { model: "offered", reasoningEffort: "low" } });
+    Object.assign(host, { turnRouting: previewService });
+    const todo = (id: string) => ({ ...actor, ...cards[Number(id)], status: "open", id } as unknown as ThreadTodo);
+    const controls = await measureSqliteWrites(async () => {
+      for (const todoId of ["0", "1", "2"]) {
+        const control = await service.dreaming({ action: "test", actor, todoId }, todo);
+        expect(control.test).toMatchObject({ passed: true });
+      }
+      await expect(service.dreaming({ action: "test", actor, todoId: "0" },
+        id => ({ ...todo(id), detail: todo(id).detail + " tampered" }))).rejects.toThrow();
+      await expect(service.dreaming({ action: "test", actor, todoId: "0" },
+        id => ({ ...todo(id), threadId: "foreign" }))).rejects.toThrow();
+      expect(await service.dreaming({ action: "preview" }, todo)).toMatchObject({
+        last: { status: "succeeded", exit: "review_ready" }, preview: { estimatedUsd: 0.008 },
+      });
+    });
+    expect(controls.writes.commits).toBe(0);
+    expect(callScriptTool).toHaveBeenCalledTimes(4);
     expect(routing.list()).toEqual([]);
     const route = await measureSqliteWrites(async () => routing.recordDownshift("fixture", actor));
     const idle = await measureSqliteWrites(async () => {
@@ -148,5 +189,32 @@ it("short circuits quiet profiles, then classifies only eight recurring clusters
     removeTempStateDbDir(tempDir);
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
+  }
+});
+
+it("delivers a long procedure draft through the actual To-do parser without truncating the test", async () => {
+  const actor = { backend: "codex" as const, threadId: "operator" };
+  const env = { workflow: () => { throw new Error(); }, catalog: async () => undefined };
+  const { cards: [card] } = await dreamingCards({ proposals: [{
+    source: "procedure", slug: "pnpm-test_then_git-diff", choice: "script_candidate", runs: 16, tokens: 49191, micros: 0,
+  }] }, actor, env);
+  const db = openInMemoryStateDb();
+  const todos = new ThreadTodoService({ store: new ThreadTodoStore(db) });
+  let saved: ThreadTodo | undefined;
+  const router = buildPwrAgentThreadTodoToolRouter({
+    add: async (context, input) => {
+      const result = todos.add({ ...context, input });
+      saved = result.todo;
+      return result;
+    },
+  } as PwrAgentThreadTodoHandler);
+  try {
+    expect(card!.action.prompt.length).toBeGreaterThan(1000);
+    const response = await router.handleMcpToolCall({ ...actor, tool: "add_todo", args: card! });
+    expect(response.isError).toBeFalsy();
+    const { draft } = await verifiedDraft(saved, actor, env);
+    expect((await testDraft(draft)).passed).toBe(true);
+  } finally {
+    db.close();
   }
 });

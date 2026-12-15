@@ -17,6 +17,12 @@ export interface SavingsReader {
   read(from: number, to: number, limit: number): SavingsEvent[];
 }
 
+// Also cover receipts persisted by builds that credited the optimizer itself.
+export function dreamingOverhead(kind: SavingsEvent["kind"], slug: string) {
+  return (kind === "workflow" && slug === "dreaming")
+    || (kind === "script" && ["dreaming", "dreaming-scan", "dreaming-select"].includes(slug));
+}
+
 const dayMs = 86_400_000;
 const maxRows = 20_000;
 const usd = (micros: number) => micros / 1e6;
@@ -91,6 +97,7 @@ export function automationSavings(reader: SavingsReader, request: SavingsRequest
   }));
   const groups = { workflow: new Map<string, Group>(), script: new Map<string, Group>() };
   const saved = { low: 0, p50: 0, high: 0 };
+  let dreaming = 0;
   let measured = 0;
   let estimated = 0;
   let measuredTokens = 0;
@@ -99,12 +106,14 @@ export function automationSavings(reader: SavingsReader, request: SavingsRequest
   for (const e of events.slice(0, maxRows)) {
     const bucket = daily[Math.floor((e.at - from) / dayMs)]!;
     const spend = e.measuredMicros + e.estimatedMicros;
-    const gross = Math.round(assumption.usd.p50 * 1e6) * e.units;
+    const overhead = dreamingOverhead(e.kind, e.slug);
+    const units = overhead ? 0 : e.units;
+    const gross = Math.round(assumption.usd.p50 * 1e6) * units;
     const net = Math.max(0, gross - spend);
     saved.low += Math.max(0, gross / 2 - spend);
     saved.p50 += net;
     saved.high += Math.max(0, gross * 2 - spend);
-    substitutions += e.units;
+    substitutions += units;
     measured += e.measuredMicros;
     measuredTokens += e.tokens ?? 0;
     estimated += e.estimatedMicros;
@@ -112,7 +121,8 @@ export function automationSavings(reader: SavingsReader, request: SavingsRequest
     bucket.measured += e.measuredMicros;
     bucket.llm += spend;
     bucket.substituted += gross;
-    if (e.kind === "routing") routing += net;
+    if (overhead) dreaming += spend;
+    else if (e.kind === "routing") routing += net;
     else {
       const map = groups[e.kind];
       const group = map.get(e.slug) ?? { slug: e.slug, micros: 0, runs: new Set<string>() };
@@ -124,6 +134,7 @@ export function automationSavings(reader: SavingsReader, request: SavingsRequest
   return {
     baseline, days, assumption, substitutions, measuredTokens, partial: events.length > maxRows,
     savedUsd: { low: usd(saved.low), p50: usd(saved.p50), high: usd(saved.high) },
+    ...(dreaming ? { dreamingCostUsd: usd(dreaming) } : {}),
     agentHours: range(substitutions * assumption.minutes.p50 / 60),
     measuredUsd: usd(measured), estimatedUsd: usd(estimated), routingSavedUsd: usd(routing),
     multiplier: measured + estimated ? saved.p50 / (measured + estimated) : null,

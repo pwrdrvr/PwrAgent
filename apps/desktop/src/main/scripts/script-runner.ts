@@ -23,7 +23,7 @@ export async function runScript(
   script: ScriptDefinition,
   input: ScriptData,
   caller: ScriptCaller,
-  store?: ScriptStorePort,
+  store?: Pick<ScriptStorePort, "read" | "finish">,
   cancel?: AbortSignal,
 ): Promise<ScriptRunRecord> {
   const start = performance.now();

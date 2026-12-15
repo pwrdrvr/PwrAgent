@@ -13,11 +13,11 @@ type Report = {
 };
 const reports = new WeakMap<object, Map<Days, Report>>();
 
-async function calculate(dbPath: string, days: Days, now: number) {
+async function calculate<T>(workerData: object) {
   const worker = new Worker(resolveMainEntryPath("automation-savings-worker.js", __dirname), {
-    workerData: { dbPath, days, now },
+    workerData,
   });
-  const response = Promise.withResolvers<AutomationSavingsSummary[]>();
+  const response = Promise.withResolvers<T>();
   const timeout = setTimeout(() => response.reject(new Error("Savings query timed out")), 15_000);
   try {
     worker.once("message", response.resolve);
@@ -28,6 +28,21 @@ async function calculate(dbPath: string, days: Days, now: number) {
     clearTimeout(timeout);
     await worker.terminate();
   }
+}
+
+type Ledger = ReturnType<typeof automationSavingsStorage>;
+type Study = ReturnType<Ledger["studies"]>[number];
+type Sample = Pick<import("@pwragent/shared/automation-savings").DreamingResult, "preview" | "evaluations"> & { study?: Study };
+
+export async function readDreaming(store: Ledger, preview = false, adoption?: Pick<Study, "source" | "slug" | "id">) {
+  const studies = store.studies();
+  if (studies.some(item => item.id === adoption?.id)) adoption = undefined;
+  const now = Date.now();
+  const sample: Sample = preview || adoption || studies.some(item => !item.final)
+    ? await calculate<Sample>({ dbPath: store.reportSource(now).dbPath, now, dreaming: { studies, preview, adoption } })
+    : { evaluations: studies.flatMap(item => item.final ?? []) };
+  if (sample.study) store.track(sample.study);
+  return { ...store.dreamingStatus(), preview: sample.preview, evaluations: sample.evaluations };
 }
 
 // Share IPC and MCP work per open profile. At most one scan per supported
@@ -49,7 +64,7 @@ export async function readAutomationSavings(input: unknown, store = automationSa
       await report.result;
       return readAutomationSavings(input, store);
     }
-    report = { from, version, pending: true, result: calculate(dbPath, days, now) };
+    report = { from, version, pending: true, result: calculate<AutomationSavingsSummary[]>({ dbPath, days, now }) };
     windows.set(days, report);
     try {
       await report.result;
