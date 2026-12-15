@@ -882,6 +882,8 @@ function ProviderEditor(props: {
     ? `Codex ${draft.imported.apiKeyEnv ? `read it from $${draft.imported.apiKeyEnv}` : "sent a key"}. Keys are not copied from files, so choose or add one here.`
     : "From the vault. Change the base URL and the key is cleared, so it never goes to a new host.";
   const pickerSnapshot = props.snapshot ?? FALLBACK_KEY_SNAPSHOT;
+  const runsOnCodex = draft.harnesses.includes("codex");
+  const runsOnConflict = runsOnTestConflict(draft.harnesses, props.test?.result, draft.name.trim() || draft.id.trim() || undefined);
   const legacyCodexIds = pickerSnapshot.apiKeys?.legacySlots.codexModelProviderIds ?? [];
   const legacyConfigured = Boolean(
     props.editing
@@ -961,7 +963,7 @@ function ProviderEditor(props: {
           />
         }
       />
-      <SettingsField
+      {runsOnCodex ? <SettingsField
         layout="trailing"
         label="Tool discovery"
         sub="Portable loads tool definitions as needed through ordinary function calls. Test each model before using it. Start a new thread when changing discovery mode."
@@ -973,7 +975,7 @@ function ProviderEditor(props: {
           options={[{ value: "default", label: "Provider default" }, { value: "portable", label: "Portable" }]}
           onChange={(value) => props.onChange({ toolDiscovery: value === "portable" ? "portable" : undefined })}
         />}
-      />
+      /> : null}
       <SettingsField
         layout="stacked"
         label="API key"
@@ -1051,11 +1053,11 @@ function ProviderEditor(props: {
       <SettingsField
         layout="trailing"
         label="Runs on"
-        sub="Choose whether this provider appears in Codex, OpenCode, or both."
-        help={draft.harnessesSuggestedFromTest
+        sub="Which model pickers list this provider. Test connection picks the harnesses that can use the endpoint until you choose."
+        help={runsOnConflict ?? (draft.harnessesSuggestedFromTest
           ? "Pre-filled from Test connection. You can change this any time."
-          : undefined}
-        searchKeywords={["harnesses", "codex only", "opencode only", "runs on"]}
+          : undefined)}
+        searchKeywords={["harness", "harnesses", "codex only", "opencode only", "both"]}
         control={(
           <SegmentedControl
             label="Runs on"
@@ -1571,17 +1573,18 @@ function providerChips(
   const runsOnCodex = providerRunsOnHarness(provider, "codex");
   const runsOnOpenCode = providerRunsOnHarness(provider, "opencode");
   if (runsOnOpenCode && !runsOnCodex) {
-    chips.push(
-      harness === "opencode"
+    // Pinned to OpenCode, but the last test found only Codex could use it.
+    chips.push(verdict?.support === "codex-only"
+      ? { key: "harness", label: "OpenCode only", tone: "warn", title: verdict.note ?? "Runs on OpenCode only, but /chat/completions failed at the last test" }
+      : harness === "opencode"
         ? { key: "harness", label: "OpenCode only", tone: "muted", title: verdict?.note }
-        : { key: "harness", label: "OpenCode only", tone: "muted", title: "Runs on OpenCode only. Edit to enable on Codex." },
-    );
+        : { key: "harness", label: "OpenCode only", tone: "muted", title: "Runs on OpenCode only. Edit to enable on Codex." });
   } else if (runsOnCodex && !runsOnOpenCode) {
-    chips.push(
-      harness === "codex"
+    chips.push(verdict?.support === "opencode-only"
+      ? { key: "harness", label: "Codex only", tone: "warn", title: verdict.note ?? "Runs on Codex only, but /responses failed at the last test" }
+      : harness === "codex"
         ? { key: "harness", label: "Codex only", tone: "muted", title: verdict?.note }
-        : { key: "harness", label: "Codex only", tone: "muted", title: "Runs on Codex only. Edit to enable on OpenCode." },
-    );
+        : { key: "harness", label: "Codex only", tone: "muted", title: "Runs on Codex only. Edit to enable on OpenCode." });
   } else {
     const support = verdict?.support ?? "both";
     if (harness === "opencode") {
@@ -1730,6 +1733,25 @@ function draftFromImport(
 }
 
 type RunsOnSegmentValue = "both" | "codex" | "opencode";
+
+const HARNESS_LABELS: Record<ModelProviderHarness, string> = { codex: "Codex", opencode: "OpenCode" };
+
+/**
+ * A warning when the operator's Runs on choice includes a harness the last
+ * connection test found cannot use the endpoint.
+ */
+function runsOnTestConflict(
+  harnesses: readonly ModelProviderHarness[],
+  result: CodexModelProviderTestResult | undefined,
+  providerName: string | undefined,
+): string | undefined {
+  if (!result) return undefined;
+  const suggested = suggestedHarnessesFromTestVerdict(evaluateCodexModelProviderTestVerdict(result, providerName));
+  if (!suggested) return undefined;
+  const failing = harnesses.filter((harness) => !suggested.includes(harness));
+  if (!failing.length) return undefined;
+  return `The last test found ${failing.map((harness) => HARNESS_LABELS[harness]).join(" and ")} can't use this endpoint. Its models may fail there.`;
+}
 
 function harnessesToSegmentValue(harnesses: readonly ModelProviderHarness[]): RunsOnSegmentValue {
   const hasCodex = harnesses.includes("codex");

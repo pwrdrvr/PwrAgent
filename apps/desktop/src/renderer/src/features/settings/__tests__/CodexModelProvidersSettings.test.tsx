@@ -1277,6 +1277,57 @@ describe("CodexModelProvidersSettings", () => {
     expect(within(runsOnGroup).getByRole("radio", { name: "OpenCode" })).toHaveAttribute("aria-checked", "true");
   });
 
+  it("warns when a manual Runs on choice includes a harness the last test ruled out, and hides Codex-only Tool discovery for OpenCode", async () => {
+    const { testCodexModelProvider } = renderSettings([]);
+    testCodexModelProvider.mockResolvedValue({
+      models: { ok: true, count: 1, items: [{ id: "deepseek-v4" }] },
+      responses: { ok: false, model: "deepseek-v4", error: "HTTP 404" },
+      chatCompletions: { ok: true, model: "deepseek-v4" },
+      latencyMs: 12,
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Provider name" }), { target: { value: "DeepSeek" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Base URL" }), { target: { value: "https://api.deepseek.example/v1" } });
+    expect(screen.getByRole("combobox", { name: "Tool discovery" })).toBeInTheDocument();
+
+    const runsOnGroup = screen.getByRole("radiogroup", { name: "Runs on" });
+    fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+    await waitFor(() => {
+      expect(within(runsOnGroup).getByRole("radio", { name: "OpenCode" })).toHaveAttribute("aria-checked", "true");
+    });
+    // Tool discovery only changes how Codex loads tools.
+    expect(screen.queryByRole("combobox", { name: "Tool discovery" })).not.toBeInTheDocument();
+    expect(screen.queryByText(/can't use this endpoint/u)).not.toBeInTheDocument();
+
+    fireEvent.click(within(runsOnGroup).getByRole("radio", { name: "Both" }));
+    expect(screen.getByRole("combobox", { name: "Tool discovery" })).toBeInTheDocument();
+    expect(screen.getByText("The last test found Codex can't use this endpoint. Its models may fail there."))
+      .toBeInTheDocument();
+    expect(screen.queryByText(/Pre-filled from Test connection/u)).not.toBeInTheDocument();
+
+    // The verdict belongs to the tested URL, so a new URL drops the warning.
+    fireEvent.change(screen.getByRole("textbox", { name: "Base URL" }), { target: { value: "https://api.other.example/v1" } });
+    expect(screen.queryByText(/can't use this endpoint/u)).not.toBeInTheDocument();
+  });
+
+  it("marks a pinned harness chip as a warning when the last test found that harness cannot use the endpoint", async () => {
+    const { testCodexModelProvider } = renderSettings([{ ...refuseless, harnesses: ["codex"] }]);
+    testCodexModelProvider.mockResolvedValue({
+      models: { ok: true, count: 1, items: [{ id: "glm-5.3-abliterated" }] },
+      responses: { ok: false, model: "glm-5.3-abliterated", error: "HTTP 404" },
+      chatCompletions: { ok: true, model: "glm-5.3-abliterated" },
+      latencyMs: 20,
+    });
+
+    expect(screen.getByText("Codex only")).not.toHaveClass("settings-pathrow__chip--warn");
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+    await waitFor(() => expect(screen.getByText(/can't use this endpoint/u)).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.getByText("Codex only")).toHaveClass("settings-pathrow__chip--warn");
+  });
+
   it("preserves explicit Runs on choice across Base URL edits, reverts stale test suggestions on URL change, and cancels in-flight tests on openNewDraftSignal", async () => {
     let resolvePendingTest: ((value: CodexModelProviderTestResult) => void) | undefined;
     const testCodexModelProvider = vi.fn(() => new Promise<CodexModelProviderTestResult>((resolve) => {
