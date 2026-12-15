@@ -18246,6 +18246,9 @@ function useComposerController(props: ComposerProps) {
               }}
               selectionRequest={composerSelectionRequest}
               editorDocument={editorDocument}
+              skills={props.skills}
+              skillCatalogTargetKey={props.skillCatalogTargetKey}
+              onEnsureSkillsLoaded={skillPickerLoadKey ? undefined : props.onEnsureSkillsLoaded}
               skillTokens={displaySkillTokens}
               hiddenSkillNames={hiddenSkillNames}
               value={draft}

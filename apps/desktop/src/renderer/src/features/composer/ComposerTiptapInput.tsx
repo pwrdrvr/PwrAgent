@@ -37,7 +37,7 @@ import {
   type JSONContent,
 } from "@tiptap/react";
 import { parseThreadUrl, type ThreadLinkRef } from "@pwragent/shared/contracts/thread-link";
-import { readSkillOrigin } from "@pwragent/shared/skill-origin";
+import { findSharedSkillNames, isSharedSkillName, readSkillOrigin } from "@pwragent/shared/skill-origin";
 import {
   type AppServerSkillOrigin,
   type AppServerSkillSummary,
@@ -46,7 +46,7 @@ import {
   parseBacktickFenceLine,
   repairNestedLanguageFences,
 } from "../../lib/markdown-fences";
-import { buildSkillTooltip, findSkillTrigger, skillLabelMatcher } from "../../lib/skill-mentions";
+import { buildSkillTooltip, findSkillTrigger, indexMentionSkills, skillLabelMatcher } from "../../lib/skill-mentions";
 import {
   buildDirectoryReferenceTooltip,
   buildFileReferenceTooltip,
@@ -65,7 +65,7 @@ import {
 import { parsePullRequestUrl } from "../../lib/pull-request-links";
 import { resolveThreadIdText, useThreadLinks, type ResolvedThreadLink } from "../../lib/thread-links";
 import { composerThreadLabel, findComposerThreadReferences, resolveComposerThreadHref, useComposerThreadReference } from "./composer-thread-references";
-import { createComposerThreadToken } from "./composer-mention-tokens";
+import { createComposerSkillToken, createComposerThreadToken } from "./composer-mention-tokens";
 import { useComposerPullRequestHover } from "./useComposerPullRequestHover";
 import { tildifyPath } from "../../lib/tildify-path";
 import { getDesktopApi } from "../../lib/desktop-api";
@@ -137,6 +137,9 @@ type ComposerTiptapInputProps = {
     index: number;
   };
   skillTokens: ComposerSkillToken[];
+  skills?: readonly AppServerSkillSummary[];
+  skillCatalogTargetKey?: string;
+  onEnsureSkillsLoaded?: () => void | Promise<void>;
   hiddenSkillNames?: readonly string[];
   value: string;
 };
@@ -3328,7 +3331,9 @@ function acceptInlineCompletion(
   return true;
 }
 
-function pastedThreadReferenceRange(transactions: readonly Transaction[]): { from: number; to: number } | undefined {
+type PasteRange = { from: number; to: number };
+
+function pastedReferenceRange(transactions: readonly Transaction[]): PasteRange | undefined {
   let from = Infinity;
   let to = -Infinity;
   for (const transaction of transactions) {
@@ -3346,9 +3351,64 @@ function pastedThreadReferenceRange(transactions: readonly Transaction[]): { fro
   return from < to ? { from, to } : undefined;
 }
 
+/** Return true when the paste needs a catalog lookup before it can be resolved. */
+function replacePastedSkills(
+  transaction: Transaction,
+  range: PasteRange,
+  { skills, hiddenSkillNames }: Pick<ComposerTiptapInputProps, "skills" | "hiddenSkillNames">,
+): boolean {
+  const { doc } = transaction;
+  let matcher: RegExp | undefined;
+  let needsCatalog = false;
+  const hidden = new Set(hiddenSkillNames);
+  doc.nodesBetween(range.from, range.to, (node, position) => {
+    if (node.type.spec.code) return false;
+    if (!node.isText || !node.text || node.marks.some((mark) => mark.type.spec.code)) return;
+    const start = Math.max(0, range.from - position);
+    const end = Math.min(node.text.length, range.to - position);
+    const text = node.text.slice(start, end);
+    if (!/(?:^|\s)\$\S/.test(text)) return;
+    if (!skills?.length) {
+      needsCatalog = true;
+      return;
+    }
+
+    const { byName } = indexMentionSkills(skills);
+    // Prefer the whole name when a shorter one ends at punctuation, e.g. ce:preview.
+    matcher ??= skillLabelMatcher([...byName.keys()].sort((a, b) => b.length - a.length));
+    const shared = findSharedSkillNames(skills);
+    const parts: ProseMirrorNode[] = [];
+    let first = 0;
+    let cursor = 0;
+    for (const match of text.matchAll(matcher)) {
+      const name = match[2]!.slice(1);
+      const skill = byName.get(name);
+      if (!skill?.path || hidden.has(name) || isSharedSkillName(shared, name)) continue;
+      const from = start + match.index + match[1]!.length;
+      const to = from + match[2]!.length;
+      // Splicing a paste into an existing word cannot create a standalone label.
+      if (from && !/\s/.test(node.text.charAt(from - 1))) continue;
+      if (to < node.text.length && !/[\s.,!?;:]/.test(node.text.charAt(to))) continue;
+      if (!parts.length) first = from;
+      else parts.push(node.cut(cursor, from));
+      const token = createComposerSkillToken(skill, 0);
+      parts.push(doc.type.schema.nodes.mention.create(getSkillMentionAttrs(token), null, node.marks));
+      cursor = to;
+    }
+    // One edit for the whole run, so repeated names do not repeatedly copy
+    // the growing paragraph or map the caret through one step per chip.
+    if (parts.length) {
+      // Earlier edits are all to the left of this node.
+      const offset = position + transaction.doc.content.size - doc.content.size;
+      transaction.replaceWith(offset + first, offset + cursor, parts);
+    }
+  });
+  return needsCatalog;
+}
+
 function replacePastedThreadReferences(
   transaction: Transaction,
-  range: { from: number; to: number },
+  range: PasteRange,
   links: NonNullable<ReturnType<typeof useThreadLinks>>,
 ): void {
   const { doc } = transaction;
@@ -3447,6 +3507,12 @@ export const ComposerTiptapInput = forwardRef<
     });
   }, [threadLinks, threadPaths]);
   const editorRef = useRef<TiptapEditor | null>(null);
+  const pendingSkillPaste = useRef<{
+    doc: ProseMirrorNode;
+    range: PasteRange;
+    target?: string;
+    requested: boolean;
+  } | undefined>(undefined);
   const [threadContextMenu, setThreadContextMenu] =
     useState<ComposerThreadContextMenuState>();
   const selectionIndexRef = useRef(props.value.length);
@@ -3477,16 +3543,25 @@ export const ComposerTiptapInput = forwardRef<
       IgnoreUnderlineShortcut,
       SkillMention,
       Extension.create({
-        name: "composerThreadReferencePaste",
+        name: "composerReferencePaste",
         addProseMirrorPlugins() {
           return [new Plugin({
             appendTransaction(transactions, _oldState, state) {
               const links = threadLinksRef.current;
-              if (!links || !transactions.some((transaction) => transaction.getMeta("paste"))) return null;
-              const range = pastedThreadReferenceRange(transactions);
+              if (!transactions.some((transaction) => transaction.getMeta("paste"))) return null;
+              const range = pastedReferenceRange(transactions);
               if (!range) return null;
               const transaction = state.tr;
-              replacePastedThreadReferences(transaction, range, links);
+              if (links) replacePastedThreadReferences(transaction, range, links);
+              const current = propsRef.current;
+              if (current.skills) {
+                const mapped = { from: transaction.mapping.map(range.from), to: transaction.mapping.map(range.to) };
+                if (replacePastedSkills(transaction, mapped, current)) {
+                  pendingSkillPaste.current = {
+                    doc: transaction.doc, range: mapped, target: current.skillCatalogTargetKey, requested: false,
+                  };
+                }
+              }
               return transaction.docChanged ? transaction : null;
             },
           })];
@@ -4081,6 +4156,27 @@ export const ComposerTiptapInput = forwardRef<
   const pullRequestTooltip = useComposerPullRequestHover(editor?.view.dom);
 
   editorRef.current = editor;
+
+  useEffect(() => {
+    const pending = pendingSkillPaste.current;
+    if (!editor || !pending) return;
+    // A late catalog must never rewrite a subsequent edit or another workspace.
+    if (editor.state.doc !== pending.doc || props.skillCatalogTargetKey !== pending.target) {
+      pendingSkillPaste.current = undefined;
+      return;
+    }
+    if (!props.skills?.length) {
+      if (!pending.requested) {
+        pending.requested = true;
+        void props.onEnsureSkillsLoaded?.();
+      }
+      return;
+    }
+    pendingSkillPaste.current = undefined;
+    const transaction = editor.state.tr;
+    replacePastedSkills(transaction, pending.range, props);
+    if (transaction.docChanged) editor.view.dispatch(transaction.setMeta("addToHistory", false));
+  }, [editor, props]);
 
   // A new editor opens on a draft the operator is coming back to, and the
   // next keystroke continues it. ProseMirror starts a document's selection at
