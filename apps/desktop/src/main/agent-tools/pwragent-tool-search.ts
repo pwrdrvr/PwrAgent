@@ -4,6 +4,8 @@ import type { DynamicToolSpec } from "@pwrdrvr/codex-app-server-protocol/v2";
 import { agentToolFailure, agentToolSuccess, type AgentToolDefinition } from "./agent-tool-definition";
 import { AgentToolRouter, type AgentMcpTool } from "./agent-tool-router";
 import type { TokenMiserStore } from "../token-miser/token-miser-store";
+import { FORGE_PR_TOOL_OPERATIONS } from "../pr-status/forge-pr-tool-contract";
+import { FORGE_READ_OPERATIONS } from "../pr-status/forge-tool-contract";
 import { GET_CURRENT_TURN_INPUT_SOURCE } from "./current-turn-input-source-tool";
 
 export const PWRAGENT_TOOL_SEARCH = "tool_search";
@@ -209,9 +211,11 @@ function words(text: string): string[] {
   return text.toLowerCase().split(/[^a-z0-9]+/).filter((word) => word && !STOP_WORDS.has(word));
 }
 
+const forgeNames = new Set<string>([...FORGE_PR_TOOL_OPERATIONS, ...FORGE_READ_OPERATIONS]);
+
 function exactToolNames(query: string): string[] {
   return (query.toLowerCase().match(/[a-z0-9_.]+/g) ?? [])
-    .map((token) => token.replace(/^(?:tools\.|mcp__)/, "").replace(/^pwragent(?:__|\.)/, ""));
+    .map((token) => token.replace(/\.+$/, "").replace(/^(?:tools\.|mcp__)/, "").replace(/^pwragent(?:__|\.)/, ""));
 }
 
 function hasAnyWord(terms: ReadonlySet<string>, text: string): boolean {
@@ -327,7 +331,15 @@ function rankPwrAgentTools<T extends { name: string; description: string }, Defi
   // A named tool is a request, not a ranking hint. The 2026-10-01 Voice
   // manager turn asked for four names with limit 2, got two, then spent six
   // more searches recovering the rest. The limit caps only ranked matches.
-  const exact = new Map<string, T[]>(exactToolNames(query).map((name) => [name, []]));
+  // A short PR action identifies a single operation. Never substitute a
+  // Factory or stack mutation when that operation is missing from the catalog.
+  const prTool = preferredPrTool(query);
+  if (prTool) {
+    const match = tools.find((tool) => tool.name === prTool);
+    return match ? [definitionFor(match, "ranked")] : [];
+  }
+  const requested = exactToolNames(query);
+  const exact = new Map<string, T[]>(requested.map((name) => [name, []]));
   const remaining: T[] = [];
   for (const tool of tools) {
     const matches = exact.get(tool.name);
@@ -335,12 +347,15 @@ function rankPwrAgentTools<T extends { name: string; description: string }, Defi
     else remaining.push(tool);
   }
   const result = [...exact.values()].flatMap((matches) => matches.map((tool) => definitionFor(tool, "exact")));
+  // Pure forge lookups need no ranked fill, even for a stale tool name.
+  // Mixed queries still use the remaining words to discover related tools.
+  if (requested.length && requested.every((name) => forgeNames.has(name))) return result;
   const bounded = Math.min(5, Math.max(1, Number.isFinite(limit) ? Math.trunc(limit) : 3));
   if (result.length >= bounded) return result;
 
   const terms = [...new Set(words(query))];
   const runtimeModelDiscovery = isRuntimeModelDiscoveryQuery(query);
-  const preferred = preferredWaitTool(query) ?? preferredPrTool(query);
+  const preferred = preferredWaitTool(query);
   const ranked = remaining.filter((tool) => !runtimeModelDiscovery || describesRuntimeModelDiscovery(tool)).map((tool) => {
     const toolName = tool.name;
     const name = new Set(words(toolName));

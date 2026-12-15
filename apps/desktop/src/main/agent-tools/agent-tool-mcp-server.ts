@@ -308,7 +308,10 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
         const current = this.contextsByToken.get(token);
         if (!current || current.managedReview) return undefined;
         const catalog = await this.resolveMcpTools(current, CAPABILITY_PROMPT_TOOLS);
-        return this.capabilityOrientation(current, catalog, await this.resolveAcpDiscoveryTools(current, catalog));
+        const discovery = await this.resolveAcpDiscoveryTools(current, catalog);
+        // A session can close or bind to a different thread during lookup.
+        if (this.contextsByToken.get(token) !== current) return undefined;
+        return this.capabilityOrientation(current, catalog, discovery);
       },
       readTool: async (name, scope = "listed") => {
         const current = this.contextsByToken.get(token);
