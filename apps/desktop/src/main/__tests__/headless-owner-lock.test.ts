@@ -30,10 +30,16 @@ function holder(lockDirectory: string, instanceId: string): Promise<{ child: Chi
     const { acquireHeadlessOwnerLock } = await import(${JSON.stringify(MODULE_URL)});
     const lock = acquireHeadlessOwnerLock(${JSON.stringify(lockDirectory)});
     lock.record(${JSON.stringify(instanceId)});
-    process.stdout.write(JSON.stringify(lock.previousInstanceIds) + "\\n");
+    const ready = JSON.stringify(lock.previousInstanceIds) + "\\n";
+    // After module evaluation, a live holder must still exclude contenders
+    // even when the native database wrapper is eligible for finalization.
+    setImmediate(() => {
+      global.gc();
+      setImmediate(() => process.stdout.write(ready));
+    });
     setInterval(() => {}, 60_000);
   `;
-  const child = spawn(process.execPath, ["--input-type=module", "--eval", script], { stdio: "pipe" });
+  const child = spawn(process.execPath, ["--expose-gc", "--input-type=module", "--eval", script], { stdio: "pipe" });
   children.push(child);
   return new Promise((resolve, reject) => {
     let stderr = "";
