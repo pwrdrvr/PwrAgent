@@ -387,7 +387,7 @@ export function ProviderEnvironmentSettings(props: {
                 onChange={(event) => setModelDraft({ ...modelDraft, label: event.currentTarget.value })}
               />
             </label>
-            <label className="provider-env__field provider-env__field--narrow">
+            <label className="provider-env__field">
               <span>Context window (tokens)</span>
               <input
                 autoComplete="off"
