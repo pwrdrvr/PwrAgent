@@ -21078,12 +21078,13 @@ export class DesktopBackendRegistry {
     backend: AppServerBackendKind,
     settings: ModelSettings,
     callerReason: BackendModelCatalogCallerReason = "thread-start-defaults",
+    catalog?: BackendLaunchpadOptions,
   ): Promise<ModelSettings> {
     // Preserve OpenAI settings when reading a stored draft or thread. The
     // proxy substitution belongs to launch admission and view projection.
     if (backend === "codex" && !this.codexOpenAiProviderEnabled
       && navigationLaunchpadProviderKey({ backend, ...settings }) === "codex") return settings;
-    const options = await this.getBackendLaunchpadOptions(backend, callerReason);
+    const options = catalog ?? await this.getBackendLaunchpadOptions(backend, callerReason);
     // Keep a stale selection editable when opening a saved draft. Admission
     // still checks the owner's live catalog before starting any thread.
     if (backend === "codex" && callerReason === "launchpad-defaults"

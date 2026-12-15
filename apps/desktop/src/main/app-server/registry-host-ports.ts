@@ -198,6 +198,7 @@ export interface RegistryHostPorts {
     backend: AppServerBackendKind,
     settings: ModelSettings,
     callerReason?: BackendModelCatalogCallerReason,
+    catalog?: BackendLaunchpadOptions,
   ): Promise<ModelSettings>;
   resolveThreadEnvironmentCwd(
     backend: AppServerBackendKind,
