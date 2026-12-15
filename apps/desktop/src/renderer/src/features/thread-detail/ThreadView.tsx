@@ -172,7 +172,6 @@ import {
   type MachineChipValue,
 } from "../composer/LaunchpadMachineChip";
 import type { ComposerDraftStore } from "../composer/useComposerDraftStore";
-import { usePendingComposerInsert } from "../composer/usePendingComposerInsert";
 import type { AppNoticeToastNotice } from "../notifications/AppNoticeToast";
 import { ThreadContextPanel } from "./ThreadContextPanel";
 import type { ProviderStatusHostContext } from "./context-panels/ProviderStatusPanel";
@@ -1624,20 +1623,6 @@ export function ThreadView(props: ThreadViewProps) {
   const composerView = !pendingThreadStart && !pendingForkEnvironmentSetup && !emptyView;
   const threadView = composerView && !composerLaunchpad;
   const threadLock = threadView ? selectedThread?.lock : undefined;
-  // A passage quoted from an answer waits for this thread's composer. It is
-  // dropped if the view moves to another thread first, so it never lands in
-  // a draft the operator comes back to later.
-  const quoteThreadKey = threadView && selectedThread
-    ? threadSummaryIdentityKey(selectedThread)
-    : undefined;
-  const {
-    request: composerQuoteRequest,
-    issue: issueComposerQuoteRequest,
-    handled: handleComposerQuoteRequestHandled,
-  } = usePendingComposerInsert(quoteThreadKey);
-  const quoteTranscriptSelection = useEventCallback((quote: string) => {
-    if (quoteThreadKey) issueComposerQuoteRequest(quoteThreadKey, quote);
-  });
   // Keyed to the thread, so switching threads never carries the editor over.
   const [lockNoteEditorThreadId, setLockNoteEditorThreadId] = useState<string>();
   // The composer slot's key: the thread a launchpad becomes keeps the
@@ -3281,8 +3266,6 @@ export function ThreadView(props: ThreadViewProps) {
           onFocusRequestHandled: props.onComposerFocusRequestHandled,
           composerInsertRequest: props.composerInsertRequest,
           onComposerInsertRequestHandled: props.onComposerInsertRequestHandled,
-          composerQuoteRequest,
-          onComposerQuoteRequestHandled: handleComposerQuoteRequestHandled,
           onReviewStarted: handleReviewStarted,
           workspaceActionsBlocked: props.workspaceActionsBlocked,
           autoCompaction: props.autoCompaction,
@@ -3681,9 +3664,6 @@ export function ThreadView(props: ThreadViewProps) {
             <SavePromptHost desktopApi={props.desktopApi} project={savePromptProject(selectedThread)}>
             <TranscriptList
               entries={visibleTranscriptEntries}
-              onQuoteSelection={quoteThreadKey && !composerReplacedByRecovery
-                ? quoteTranscriptSelection
-                : undefined}
               onOpenArtifactsInDetails={showArtifactsInDetails}
               prContextThread={selectedThread}
               rewind={transcriptRewind}

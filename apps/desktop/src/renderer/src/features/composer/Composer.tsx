@@ -538,6 +538,7 @@ import { useComposerTip } from "./useComposerTip";
 import { useComposerFocusRetention } from "./useComposerFocusRetention";
 import { PendingSpinner } from "../../components/PendingSpinner";
 import { NO_SPEECH_NOTICE, useComposerDictation } from "./useComposerDictation";
+import { useComposerQuoteTarget } from "./composer-quote-targets";
 import {
   composerSavePromptProject,
   slashCommandMatchesText,
@@ -717,13 +718,6 @@ export type ComposerProps = {
    */
   composerInsertRequest?: { threadKey: string; id: number; text: string };
   onComposerInsertRequestHandled?: (id: number) => void;
-  /**
-   * A passage quoted from the transcript, as `> ` lines. It goes after the
-   * draft with the caret below it, through the editor, so the draft stays
-   * this window's own.
-   */
-  composerQuoteRequest?: { threadKey: string; id: number; text: string };
-  onComposerQuoteRequestHandled?: (id: number) => void;
   launchpad?: NavigationLaunchpadDraft;
   /** Which machine the launchpad starts its thread on, and how to move it. */
   launchpadMachine?: LaunchpadMachineControl;
@@ -4338,6 +4332,14 @@ function useComposerController(props: ComposerProps) {
     const reviewerAuthorityKeyRef = useRef("local");
     const isLaunchpad = Boolean(props.launchpad && props.directory);
     const launchpad = props.launchpad;
+    // The transcript's Quote button adds to this draft once the editor
+    // shows its thread.
+    useComposerQuoteTarget(
+      props.thread && editorScope.scopeKey === composerScopeKey
+        ? threadSummaryIdentityKey(props.thread)
+        : undefined,
+      inputRef,
+    );
     return {
       nativeVoiceApi,
       nativeVoiceThreadId,
@@ -5281,27 +5283,6 @@ function useComposerController(props: ComposerProps) {
     // The helpers are recreated each render; the id guard applies once.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.composerInsertRequest, props.thread, props.disabled, editorScope.scopeKey, composerScopeKey]);
-  const handledQuoteRequestIdRef = useRef<number | undefined>(undefined);
-  useEffect(() => {
-    const request = props.composerQuoteRequest;
-    if (
-      !request
-      || handledQuoteRequestIdRef.current === request.id
-      || !props.thread
-      || threadSummaryIdentityKey(props.thread) !== request.threadKey
-      || editorScope.scopeKey !== composerScopeKey
-      || !inputRef.current
-    ) {
-      return;
-    }
-    handledQuoteRequestIdRef.current = request.id;
-    // A read-only editor refuses it; the request is spent either way, so it
-    // never lands in the draft later.
-    inputRef.current.appendQuote(request.text);
-    props.onComposerQuoteRequestHandled?.(request.id);
-    // The id guard applies each request once.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [props.composerQuoteRequest, props.thread, editorScope.scopeKey, composerScopeKey]);
   const appliedReviewRequestId = useRef<number | undefined>(undefined);
   useEffect(() => {
     const request = props.reviewRequest;

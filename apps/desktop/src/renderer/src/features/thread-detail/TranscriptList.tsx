@@ -104,6 +104,8 @@ import type { AgentCommandsStatus, ThreadViewportState } from "../../lib/useThre
 import { PendingApprovalCard } from "./PendingApprovalCard";
 import { PendingQuestionnaire } from "./PendingQuestionnaire";
 import { TranscriptQuotePopover } from "./TranscriptQuotePopover";
+import { useQuoteTargetForThread } from "../composer/composer-quote-targets";
+import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
 import { PendingMcpInteraction } from "./PendingMcpInteraction";
 import { McpAppThread } from "./TranscriptMcpApp";
 import { TranscriptActivity } from "./TranscriptActivity";
@@ -295,11 +297,6 @@ type TranscriptListProps = {
     updater: (state: PendingQuestionnaireState) => PendingQuestionnaireState,
   ) => void;
   onSubmitPendingUserInput?: (state: PendingQuestionnaireState) => Promise<void>;
-  /**
-   * Adds a passage selected in an answer to the thread's draft, as `> `
-   * lines. Without it, selecting text offers no Quote button.
-   */
-  onQuoteSelection?: (quote: string) => void;
   onLoadOlder: () => Promise<void>;
   onLinkedMessageHandled?: () => void;
 };
@@ -602,6 +599,11 @@ export function TranscriptList(props: TranscriptListProps) {
     ? undefined
     : props.agentCommandsStatus;
   const scrollContainerRef = useRef<HTMLDivElement>(null);
+  // A selection in an answer quotes into this thread's composer, when this
+  // window shows one.
+  const quoteTarget = useQuoteTargetForThread(
+    props.prContextThread && threadSummaryIdentityKey(props.prContextThread),
+  );
   const scrollContentRef = useRef<HTMLDivElement>(null);
   const readingRowPrefix = useId();
   const [readingAnchor] = useState(createTranscriptReadingAnchor);
@@ -2383,11 +2385,8 @@ export function TranscriptList(props: TranscriptListProps) {
           <span className="transcript-list__scroll-bottom-icon" aria-hidden="true" />
         </button>
       ) : null}
-      {props.onQuoteSelection ? (
-        <TranscriptQuotePopover
-          scrollContainerRef={scrollContainerRef}
-          onQuote={props.onQuoteSelection}
-        />
+      {quoteTarget ? (
+        <TranscriptQuotePopover scrollContainerRef={scrollContainerRef} onQuote={quoteTarget} />
       ) : null}
     </div>
   );
