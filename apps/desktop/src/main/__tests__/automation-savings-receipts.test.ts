@@ -44,9 +44,9 @@ const graph: WorkflowGraph = {
   edges: [{ from: "review", port: "ok", exit: "done" }],
 };
 
-async function live(store: SqliteOverlayStore, turn = target) {
+async function live(store: SqliteOverlayStore, turn = target, inputTokens = 500000) {
   const line = buildLiveThreadUsageLine({
-    ...turn, createdAt: now - 1000, model: "gpt-5.4", tokenUsage: { inputTokens: 500000, outputTokens: 100 },
+    ...turn, createdAt: now - 1000, model: "gpt-5.4", tokenUsage: { inputTokens, outputTokens: 100 },
   })!;
   await store.upsertThreadUsageLine({ line });
   expect(line.status).toBe("pending");
@@ -176,6 +176,33 @@ it("ignores late price revisions for work completed outside the seven-day window
   const plan = JSON.stringify(db.raw.prepare("EXPLAIN QUERY PLAN " + savingsSignalsSql).all({ 1: 0, 2: now }));
   expect(plan).toContain("automation_runs_completed");
   expect(plan.match(/idx_thread_usage_lines_turn/g)).toHaveLength(2);
+}));
+
+it("reconciles completed turn tokens as well as price when looking for repeated workflow spend", () => fixture(async (db, store) => {
+  const usage = new SqliteOverlayStore(db);
+  const factory = new SqliteFactoryWorkflowRunStore(db);
+  const ledger = store.savings();
+  for (const source of ["factory", "workflow"]) {
+    for (const n of [1, 2]) {
+      const threadId = source + n;
+      const turnId = "turn-" + threadId;
+      const turn = { ...target, threadId, turnId };
+      if (source === "factory") {
+        factory.upsert({ backend: "codex", threadId, workflowId: "build", updatedAt: now, done: [], resumedGates: [],
+          running: { stepId: "check", startedAt: now - 1000, turnId } });
+      } else {
+        ledger.record(threadId, { at: now, kind: "workflow", slug: "check", runId: threadId, units: 1,
+          measuredMicros: 0, estimatedMicros: 0 }, turn);
+      }
+      const cost = await live(usage, turn, 11000);
+      expect(cost * 2).toBeLessThan(500000);
+    }
+  }
+  expect(ledger.read(0, now, 2).map(row => row.tokens)).toEqual([11100, 11100]);
+  expect(ledger.signals(now)).toEqual(expect.arrayContaining([
+    expect.objectContaining({ source: "workflow", runs: 2, tokens: 22200 }),
+    expect.objectContaining({ source: "factory", runs: 2, tokens: 22200 }),
+  ]));
 }));
 
 it("requires two distinct Factory executions with their own paid turns", () => fixture(async (db, store) => {

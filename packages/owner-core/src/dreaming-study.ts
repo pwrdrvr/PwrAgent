@@ -45,6 +45,15 @@ function average(group: Totals, metric: Study["metric"]) {
   return (metric === "usd" ? group.micros / 1e6 : group.tokens) / group.runs;
 }
 
+function compareAverages(study: Omit<Study, "source">, group: Totals) {
+  // Recover the integer total from the stored mean. Compare in micros or
+  // tokens before rounding for display. Exactly +/-10% stays neutral.
+  const scale = study.metric === "usd" ? 1e6 : 1;
+  const before = BigInt(Math.round(study.before * scale * study.beforeRuns)) * BigInt(group.runs);
+  const after = BigInt(study.metric === "usd" ? group.micros : group.tokens) * BigInt(study.beforeRuns);
+  return after * 10n < before * 9n ? "improved" : after * 10n > before * 11n ? "regressed" : "unchanged";
+}
+
 export function startStudy(rows: Observation[], source: string, slug: string, id: string, startedAt: number): Study {
   const group = aggregate(rows).get(groupKey(source, slug));
   if (!group || group.runs < 2) throw new Error("Insufficient recent evidence. Preview the scan again.");
@@ -76,7 +85,7 @@ export function evaluateStudies(studies: Study[], rows: Observation[], now: numb
     const worse = afterSuccessPct !== undefined && study.beforeSuccessPct !== undefined && afterSuccessPct < study.beforeSuccessPct;
     const status = worse ? "regressed"
       : after === undefined || !group || group.runs < 2 ? now < until ? "collecting" : "inconclusive"
-      : after < study.before * 0.9 ? "improved" : after > study.before * 1.1 ? "regressed" : "unchanged";
+      : compareAverages(study, group);
     return { ...study, afterRuns: group?.runs ?? 0, after, afterSuccessPct, status };
   });
 }

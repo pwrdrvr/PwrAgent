@@ -88,8 +88,9 @@ export const savingsSignalsSql = `
       END AS family
     FROM thread_tool_invocations ORDER BY rowid DESC LIMIT 2048
   ), procedures AS (
-    SELECT *, lag(family) OVER (PARTITION BY backend, thread_id, turn_id ORDER BY observed_at, seq) AS prior
+    SELECT *, lag(family) OVER turn_order AS prior, lag(status) OVER turn_order AS prior_status
     FROM tools WHERE observed_at BETWEEN ?1 AND ?2 AND length(turn_id) > 0
+    WINDOW turn_order AS (PARTITION BY backend, thread_id, turn_id ORDER BY observed_at, seq)
   ), runs AS MATERIALIZED (
     SELECT automation_id, accounted_cost_micros, completed_at FROM automation_runs INDEXED BY automation_runs_completed
     WHERE status = 'completed' AND completed_at BETWEEN ?1 AND ?2 ORDER BY completed_at DESC LIMIT 512
@@ -100,7 +101,8 @@ export const savingsSignalsSql = `
     SELECT workflow_id, thread_key, thread_id, backend, turn_ids_json, failed_json, updated_at
     FROM factory_workflow_runs ORDER BY rowid DESC LIMIT 128
   ), executions AS MATERIALIZED (
-    SELECT f.workflow_id, f.thread_key, f.failed_json, MAX(COALESCE(t.completed_at, l.completed_at, l.created_at)) AS at, SUM(l.total_cost_micros) AS spend
+    SELECT f.workflow_id, f.thread_key, f.failed_json, MAX(COALESCE(t.completed_at, l.completed_at, l.created_at)) AS at,
+      SUM(l.total_cost_micros) AS spend, SUM(l.total_tokens) AS tokens
     FROM factory f CROSS JOIN json_each(f.turn_ids_json) turns
     LEFT JOIN thread_usage_lines l ON l.rowid = (
       SELECT a.line_id FROM automation_savings_usage a
@@ -121,22 +123,25 @@ export const savingsSignalsSql = `
       FROM pairs WHERE prior != name AND prior NOT GLOB '*[^a-zA-Z0-9_.-]*'
         AND name NOT GLOB '*[^a-zA-Z0-9_.-]*' GROUP BY thread_id, turn, prior, name
     UNION ALL SELECT 'procedure', prior || '_then_' || family, MAX(observed_at),
-        SUM(estimated_output_tokens), 0, MIN(status = 'completed')
-      FROM procedures WHERE prior != family AND status IN ('completed', 'failed')
+        SUM(estimated_output_tokens), 0, MIN(prior_status = 'completed' AND status = 'completed')
+      FROM procedures WHERE prior != family AND prior_status IN ('completed', 'failed') AND status IN ('completed', 'failed')
       GROUP BY backend, thread_id, turn_id, prior, family
     UNION ALL SELECT 'automation', automation_id, completed_at, 0, accounted_cost_micros, 1
       FROM runs WHERE accounted_cost_micros IS NOT NULL
     UNION ALL SELECT 'automation', automation_id, completed_at, 0, NULL, 0
       FROM failures WHERE completed_at BETWEEN ?1 AND ?2
-    UNION ALL SELECT 'factory', workflow_id, at, 0, spend, failed_json IS NULL
+    UNION ALL SELECT 'factory', workflow_id, at, tokens, spend, failed_json IS NULL
       FROM executions WHERE spend IS NOT NULL
-    UNION ALL SELECT 'workflow', h.slug, MAX(h.at), SUM(h.tokens),
-      SUM(h.measured + COALESCE((SELECT l.total_cost_micros FROM automation_savings_usage l
-        WHERE l.backend = h.backend AND l.thread_id = h.thread_id AND l.turn_id = h.turn_id
-          AND l.ended IS NOT NULL
-        ORDER BY l.scope = 'monitor' DESC, l.updated_at DESC, l.line_id DESC LIMIT 1), h.estimated)),
+    UNION ALL SELECT 'workflow', h.slug, MAX(h.at), SUM(h.tokens + COALESCE(l.total_tokens, 0)),
+      SUM(h.measured + COALESCE(l.total_cost_micros, h.estimated)),
       json_extract(g.summary, '$.status') = 'succeeded'
       FROM history h LEFT JOIN workflow_graph_runs g ON g.id = h.run_id
+      LEFT JOIN thread_usage_lines l ON l.rowid = (
+        SELECT u.line_id FROM automation_savings_usage u
+        WHERE u.backend = h.backend AND u.thread_id = h.thread_id AND u.turn_id = h.turn_id
+          AND u.ended IS NOT NULL
+        ORDER BY u.scope = 'monitor' DESC, u.updated_at DESC, u.line_id DESC LIMIT 1
+      )
       WHERE g.active IS NOT 1 GROUP BY h.slug, h.run_id
   )
   SELECT * FROM observations WHERE length(slug) BETWEEN 1 AND 80 AND slug NOT GLOB '*[^a-zA-Z0-9_.-]*'
@@ -168,15 +173,21 @@ export class AutomationSavingsStore implements SavingsReader {
       WHERE id = ? AND kind = 'workflow' AND turn_id IS NOT NULL AND units = 0`).run(units, id);
   }
 
-  reportSource(now: number) {
+  scanSource() {
     const db = this.state.raw;
     if (db.inTransaction) throw new Error("Savings reports require a committed snapshot");
+    return { key: this.state as object, dbPath: db.name };
+  }
+
+  reportSource(now: number) {
+    const source = this.scanSource();
+    const db = this.state.raw;
     const local = sqliteUsageActivityChangeVersion(db, "savings");
     const remote = db.pragma("data_version", { simple: true });
     // Include the newest visible time in case the system clock moved.
     const latest = db.prepare("SELECT at FROM automation_savings WHERE at <= ? ORDER BY at DESC LIMIT 1")
       .pluck().get(now) as number | undefined;
-    return { key: this.state as object, dbPath: db.name, latest, version: [local, remote, latest].join("/") };
+    return { ...source, latest, version: [local, remote, latest].join("/") };
   }
 
   signals(now = Date.now()) {

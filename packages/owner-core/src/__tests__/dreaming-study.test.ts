@@ -21,3 +21,21 @@ it("marks lower success as regression even if the successful runs got cheaper", 
     beforeSuccessPct: 100, afterSuccessPct: 50, status: "regressed",
   });
 });
+
+it("keeps an exact ten percent change neutral across dollar amounts and sample sizes", () => {
+  const before = { ...paid, micros: 280000 };
+  const baseline = startStudy([before, before], "automation", "ci", "id", now);
+  for (const [micros, status] of [
+    [251999, "improved"], [252000, "unchanged"], [308000, "unchanged"], [308001, "regressed"],
+  ] as const) {
+    const after = { ...cheap, micros };
+    expect(evaluateStudies([baseline], [after, after, after], now + 1)[0]?.status, String(micros)).toBe(status);
+  }
+});
+
+it("keeps thirteen $0.225 runs neutral against two $0.25 runs", () => {
+  const before = { ...paid, micros: 250000 };
+  const baseline = startStudy([before, before], "automation", "ci", "id", now);
+  const after = Array.from({ length: 13 }, () => ({ ...cheap, micros: 225000 }));
+  expect(evaluateStudies([baseline], after, now + 1)[0]?.status).toBe("unchanged");
+});

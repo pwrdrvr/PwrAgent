@@ -1,6 +1,6 @@
 import { Worker } from "node:worker_threads";
 import { automationSavings, savingsWindowStart } from "@pwragent/owner-core/automation-savings-ledger";
-import { savingsRequest, type AutomationSavingsSummary, type SavingsRequest } from "@pwragent/shared/automation-savings";
+import { savingsRequest, type AutomationSavingsSummary, type DreamingResult, type SavingsRequest } from "@pwragent/shared/automation-savings";
 import { resolveMainEntryPath } from "../runtime-resources";
 import { automationSavingsStorage } from "../storage/desktop-automation-savings";
 
@@ -32,17 +32,46 @@ async function calculate<T>(workerData: object) {
 
 type Ledger = ReturnType<typeof automationSavingsStorage>;
 type Study = ReturnType<Ledger["studies"]>[number];
-type Sample = Pick<import("@pwragent/shared/automation-savings").DreamingResult, "preview" | "evaluations"> & { study?: Study };
+type Sample = Pick<DreamingResult, "preview" | "evaluations"> & { study?: Study };
+type Adoption = Pick<Study, "source" | "slug" | "id">;
+type Scan = { started: boolean; preview: boolean; adoption?: Adoption; result: Promise<Sample> };
+const scans = new WeakMap<object, Scan>();
 
-export async function readDreaming(store: Ledger, preview = false, adoption?: Pick<Study, "source" | "slug" | "id">) {
-  const studies = store.studies();
-  if (studies.some(item => item.id === adoption?.id)) adoption = undefined;
-  const now = Date.now();
-  const sample: Sample = preview || adoption || studies.some(item => !item.final)
-    ? await calculate<Sample>({ dbPath: store.reportSource(now).dbPath, now, dreaming: { studies, preview, adoption } })
-    : { evaluations: studies.flatMap(item => item.final ?? []) };
-  if (sample.study) store.track(sample.study);
-  return { ...store.dreamingStatus(), preview: sample.preview, evaluations: sample.evaluations };
+// One active worker per profile. Readers can join the next scan until it
+// starts. Later readers need a fresh snapshot, including intervening writes.
+// An adoption must read the preceding adoption's committed baseline.
+export async function readDreaming(store: Ledger, preview = false, adoption?: Adoption) {
+  const { key, dbPath } = store.scanSource();
+  const tail = scans.get(key);
+  let scan: Scan;
+  if (tail && !tail.started && tail.adoption?.id === adoption?.id) {
+    scan = tail;
+    scan.preview ||= preview;
+  } else {
+    const start = async (): Promise<Sample> => {
+      scan.started = true;
+      const studies = store.studies();
+      const track = studies.some(item => item.id === adoption?.id) ? undefined : adoption;
+      if (!scan.preview && !track && studies.every(item => item.final)) {
+        return { evaluations: studies.flatMap(item => item.final ?? []) };
+      }
+      const sample = await calculate<Sample>({
+        dbPath, now: Date.now(), dreaming: { studies, preview: scan.preview, adoption: track },
+      });
+      if (sample.study) store.track(sample.study);
+      return sample;
+    };
+    // Failed scans reject their own callers only. Never retain settled data.
+    const result = (tail?.result ?? Promise.resolve()).then(start, start).finally(() => {
+      if (scans.get(key) === scan) scans.delete(key);
+    });
+    scan = { started: false, preview, adoption, result };
+    scans.set(key, scan);
+  }
+  const sample = await scan.result;
+  return { ...store.dreamingStatus(), ...structuredClone({
+    preview: preview ? sample.preview : undefined, evaluations: sample.evaluations,
+  }) };
 }
 
 // Share IPC and MCP work per open profile. At most one scan per supported
