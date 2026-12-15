@@ -63543,7 +63543,7 @@ button.stepped-bar__tick:focus-visible {
   font: inherit;
 }
 .model-settings__bolt svg { fill: currentColor; stroke: none; }
-.model-settings__bolt svg + svg { margin-left: -4px; }
+.model-settings__bolt > svg:nth-of-type(2) { margin-left: -4px; }
 .model-settings__bolt:hover:not(:disabled):not([aria-disabled="true"]):not([aria-pressed="true"]) { color: var(--text-primary); }
 .model-settings__bolt[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-bright); }
 .model-settings__bolt:disabled,
@@ -63568,7 +63568,7 @@ button.stepped-bar__tick:focus-visible {
   margin-right: -22%;
   transform: scaleX(0.82);
   transform-origin: left;
-  font-weight: 400;
+  font-weight: var(--font-weight-regular);
   letter-spacing: -0.02em;
 }
 .model-settings__toggle-hint b { color: var(--text-secondary); font-weight: 600; }
@@ -63604,6 +63604,7 @@ button.stepped-bar__tick:focus-visible {
   cursor: pointer;
   font: inherit;
   font-size: 12px;
+  line-height: 16px;
   text-align: left;
 }
 
