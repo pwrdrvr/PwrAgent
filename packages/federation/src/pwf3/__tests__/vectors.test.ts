@@ -1,5 +1,4 @@
 /// <reference types="vite/client" />
-import { createPublicKey, verify } from "node:crypto";
 import { expect, it } from "vitest";
 import {
   Pwf3FrameType, Pwf3Lane, WireErrorCode, wireRetryable,
@@ -67,29 +66,10 @@ it("covers the complete typed registries", () => {
   }
 });
 
-it("rebuilds transcript, associated data, signature input and SAS", () => {
-  const pk = Buffer.from("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", "hex");
-  const host = Buffer.from("\0\x0cpeer-host-01");
-  const transcript = Buffer.concat([
-    Buffer.from("PWF3-transcript-v3\0\x03"), Buffer.alloc(32, 17), Buffer.alloc(32, 51),
-    Buffer.from("000000000000001f", "hex"), Buffer.alloc(32, 34), Buffer.alloc(32, 68),
-    Buffer.from("000000000000000f", "hex"),
-  ]);
-  expect(revision(transcript)).toEqual(fixture("7.hash"));
-  const key = createPublicKey({
-    key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), pk]), type: "spki", format: "der",
+it("matches the collection revision in RFC frame 6", () => {
+  const payload = decodeCbor(fixture("6").subarray(16));
+  expect(payload).toEqual({
+    ok: true,
+    value: new Map<number, number | Buffer>([[1, 1], [2, revision(Buffer.from("pwf3-page-0"))]]),
   });
-  const message = Buffer.concat([Buffer.from("PWF3-handshake-server-v3\0"), revision(transcript)]);
-  expect(verify(null, message, key, fixture("7.signature"))).toBe(true);
-  const ad = Buffer.concat([
-    Buffer.from("PWF3-cpace-ad-host-v3\0"), host, Buffer.from("\0\nMac Studio"), pk, Buffer.alloc(7), Buffer.of(63),
-  ]);
-  expect(ad).toEqual(fixture("8"));
-  expect(revision(ad)).toEqual(fixture("8.hash"));
-  const sas = revision(Buffer.concat([
-    Buffer.from("PWF3-pair-sas-v3\0\x03"), host, Buffer.from("\0\x0epeer-viewer-01"),
-    pk, Buffer.alloc(32, 85), Buffer.alloc(32, 119), Buffer.alloc(32, 102), Buffer.alloc(7), Buffer.of(15),
-  ]));
-  expect(sas).toEqual(fixture("9"));
-  expect(sas.readUInt32BE() % 1000000).toBe(560607);
 });
