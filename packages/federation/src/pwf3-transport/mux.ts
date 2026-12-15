@@ -58,6 +58,14 @@ export class Mux {
     this.queues[lane]!.push({ frame: unwrap(Pwf3Codec.decode(bytes)), bytes, queued });
   }
 
+  cancelQueued(streamId: number) {
+    const rpc = this.queues[2]!;
+    const index = rpc.findIndex(({ frame }) => frame.streamId === streamId && frame.frameType === 1);
+    if (index < 0) return false;
+    this.sizes[2] -= rpc.splice(index, 1)[0]!.bytes.length;
+    return true;
+  }
+
   discardData() {
     for (const lane of order) {
       this.queues[lane] = [];

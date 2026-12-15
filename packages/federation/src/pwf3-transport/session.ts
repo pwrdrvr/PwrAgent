@@ -57,6 +57,7 @@ export class Session {
   private keys?: Keys;
   private tx?: crypto.RecordCipher;
   private rx?: crypto.RecordCipher;
+  private frameTime = 0;
   private txEpoch = 0;
   private rxEpoch = 0;
   private expected = 0n;
@@ -111,6 +112,10 @@ export class Session {
       this.lifetime.abort();
       this.lifetime = new AbortController();
       this.mux.discardData();
+      for (const [streamId, remove] of [...this.cleanup]) {
+        remove();
+        this.dispatchError(streamId, E.ERR_SCOPE_DENIED);
+      }
     }
   }
 
@@ -159,7 +164,8 @@ export class Session {
       return;
     }
     const { c2s, s2c } = this.keys;
-    this.tx = new crypto.RecordCipher(this.client ? c2s : s2c, "send", () => this.options.now());
+    this.frameTime = this.options.now();
+    this.tx = new crypto.RecordCipher(this.client ? c2s : s2c, "send", () => this.frameTime);
     this.rx = new crypto.RecordCipher(this.client ? s2c : c2s, "receive", () => this.options.now());
     c2s.fill(0);
     s2c.fill(0);
@@ -169,17 +175,25 @@ export class Session {
 
   request(streamId: number, method: string, remaining: number, params: DetCbor, signal: AbortSignal) {
     signal.throwIfAborted();
-    if (!uint(remaining) || this.cleanup.has(streamId)) throw protocol;
+    if (this.closed || !this.tx || !uint(remaining) || this.cleanup.has(streamId)) throw protocol;
+    if (this.cleanup.size >= 4096) throw flow;
+    const payload = fields(method, remaining, params);
     const cancel = () => {
       this.cleanup.get(streamId)?.();
+      if (this.mux.cancelQueued(streamId)) return;
       this.send({ lane: 2, frameType: 4, streamId, flags: 0, payload: fields(E.ERR_CANCELLED) });
     };
+    const timer = setTimeout(() => {
+      cancel();
+      this.dispatchError(streamId, E.ERR_DEADLINE_EXCEEDED);
+    }, Math.min(remaining, 2147483647));
     signal.addEventListener("abort", cancel, { once: true });
     this.cleanup.set(streamId, () => {
+      clearTimeout(timer);
       signal.removeEventListener("abort", cancel);
       this.cleanup.delete(streamId);
     });
-    this.send({ lane: 2, frameType: 1, streamId, flags: 0, payload: fields(method, remaining, params) });
+    this.send({ lane: 2, frameType: 1, streamId, flags: 0, payload });
   }
 
   send(frame: Pwf3Frame) {
@@ -190,6 +204,16 @@ export class Session {
     } catch (error) {
       this.close(error === flow ? flow : protocol);
     }
+  }
+
+  private scheduleFlush() {
+    queueMicrotask(() => {
+      try {
+        this.flush();
+      } catch (error) {
+        this.close(error === flow ? flow : protocol);
+      }
+    });
   }
 
   private flush() {
@@ -203,13 +227,15 @@ export class Session {
       if (updated.left <= 0) {
         this.cleanup.get(frame.streamId)?.();
         this.dispatchError(frame.streamId, E.ERR_DEADLINE_EXCEEDED);
-        queueMicrotask(() => this.flush());
+        this.scheduleFlush();
         return;
       }
       bytes = unwrap(Pwf3Codec.encode(updated.frame));
     }
     if (frame.lane !== 1) this.mux.credit.change(frame.lane, frame.streamId, bytes.length);
     this.writing = true;
+    // Hold the time-based rotation decision stable across a segmented frame.
+    this.frameTime = this.options.now();
     const records: Buffer[] = [];
     for (let offset = 0; offset < bytes.length; offset += 65535) {
       const next = (this.txEpoch + 1) & 255;
@@ -223,7 +249,7 @@ export class Session {
       if (record) this.port.write(record, write);
       else {
         this.writing = false;
-        queueMicrotask(() => this.flush());
+        this.scheduleFlush();
       }
     };
     write();
@@ -237,6 +263,12 @@ export class Session {
       if (bytes.readBigUInt64BE() !== this.expected) throw protocol;
       const part = this.rx.receive(bytes);
       this.expected++;
+      // The count-based rotation can land between consecutive fragments.
+      if (this.partial.length && this.expected === (1n << 24n) + 1n) {
+        const update = unwrap(Pwf3Codec.decode(part));
+        if (update.lane !== 1 || update.frameType !== 7) throw protocol;
+        return this.onControl(update);
+      }
       const data = this.partial.length ? Buffer.concat([this.partial, part]) : part;
       const header = unwrap(Pwf3Codec.decodeHeader(data));
       if (data.length < header.payloadLen + 16) {

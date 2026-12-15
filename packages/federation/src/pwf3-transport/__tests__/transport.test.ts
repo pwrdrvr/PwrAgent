@@ -27,7 +27,7 @@ function pair(handle: Options["handle"] = async () => {}, scopes = 8191n) {
   function port(target: () => Session) {
     return { pause, resume, close, write(bytes: Buffer, done: () => void) {
       queue.push(() => target().receive(bytes));
-      done();
+      void Promise.resolve().then(done);
     } };
   }
   const shared = { features: 3n, scopes: 8191n, profiles: new Map([[1, 2]]), now: () => time, handle };
@@ -75,6 +75,7 @@ it("renews the narrowed grant first, rekeys, then wipes binding on revocation", 
   expect(p.client.sessionBindingId).toEqual(p.server.sessionBindingId);
   p.advance(3600000);
   p.client.send({ lane: 1, frameType: 3, streamId: 0, flags: 0, payload: fields(1) });
+  await Promise.resolve();
   expect(p.queue).toHaveLength(2);
   p.queue.shift()!();
   p.queue.shift()!();
@@ -89,6 +90,7 @@ it.each(["drop", "reorder"])("closes on ordered carrier fault %s", async fault =
   const p = pair();
   await p.drain();
   p.client.send(bulk(1));
+  await Promise.resolve();
   if (fault === "drop") p.queue.shift();
   else p.queue.reverse();
   await p.drain();
@@ -96,14 +98,15 @@ it.each(["drop", "reorder"])("closes on ordered carrier fault %s", async fault =
 });
 
 it("suspends reads under stalled handlers and resumes after release", async () => {
-  const gate = Promise.withResolvers<void>();
-  const p = pair(() => gate.promise);
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const p = pair(() => gate);
   await p.drain();
   for (let i = 1; i <= 16; i++) p.client.send(bulk(i));
   await p.drain();
   expect(p.pause).toHaveBeenCalledOnce();
   expect(p.resume).not.toHaveBeenCalled();
-  gate.resolve();
+  release();
   await p.drain();
   expect(p.resume).toHaveBeenCalledOnce();
   expect(p.close).not.toHaveBeenCalled();
@@ -143,4 +146,25 @@ it("owns one exponentially delayed dial per peer until stopped", async () => {
   retry.stop("a");
   await vi.advanceTimersByTimeAsync(60000);
   expect(dial).toHaveBeenCalledTimes(3);
+});
+
+it("never dispatches an aborted request still queued behind an active writer", async () => {
+  const handle = vi.fn(async () => {});
+  const p = pair(handle);
+  await p.drain();
+  const caller = new AbortController();
+  p.client.send(bulk(7));
+  p.client.request(1, "collection.read", 500, null, caller.signal);
+  caller.abort();
+  await p.drain();
+  expect(handle).toHaveBeenCalledTimes(1);
+});
+
+it("denies unregistered methods before application dispatch", async () => {
+  const handle = vi.fn(async () => {});
+  const p = pair(handle);
+  await p.drain();
+  p.client.request(1, "unknown", 500, null, new AbortController().signal);
+  await p.drain();
+  expect(handle).toHaveBeenCalledWith(expect.objectContaining({ frameType: 3 }), expect.anything(), p.client);
 });

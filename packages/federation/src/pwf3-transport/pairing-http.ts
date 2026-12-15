@@ -26,6 +26,9 @@ export function pairingHttp(identity: Identity, policy: PairingPolicy, now = () 
   const limiter = new PairingLimiter(now);
   const pending = new Map<string, Pending>();
 
+  const live = new Set<Pending>();
+  let closed = false;
+
   async function route(request: IncomingMessage) {
     const path = request.url;
     checkPairingHeaders(request.headers, policy.hosts);
@@ -45,7 +48,7 @@ export function pairingHttp(identity: Identity, policy: PairingPolicy, now = () 
       chunks.push(chunk);
     }
     const data = unwrap(decodeCbor(Buffer.concat(chunks)));
-    if (!(data instanceof Map)) throw protocol;
+    if (closed || !(data instanceof Map)) throw protocol;
     // Finish {1: pairId, 2: signature or nonce}. Consume before verifying.
     const id = data.get(1);
     const key = data.get(2);
@@ -68,7 +71,7 @@ export function pairingHttp(identity: Identity, policy: PairingPolicy, now = () 
     if (typeof id !== "string" || !id || typeof name !== "string" || !(key instanceof Uint8Array)
       || key.length !== 32 || !(input instanceof Uint8Array) || input.length !== 32
       || typeof scopes !== "number" || !Number.isInteger(scopes) || scopes < 0 || scopes > 8191
-      || (BigInt(scopes) & ~policy.ceiling) || pending.size >= 4) throw protocol;
+      || (BigInt(scopes) & ~policy.ceiling) || live.size >= 4) throw protocol;
     const viewer = { id, key, name, scopes: BigInt(scopes) };
     const host = { id: identity.id, key: identity.key, scopes: policy.ceiling, name: policy.name };
     const expires = now() + 60000;
@@ -96,13 +99,14 @@ export function pairingHttp(identity: Identity, policy: PairingPolicy, now = () 
     }
     const token = path + pairId.toString("hex");
     const cancel = () => {
+      live.delete(state);
       clearTimeout(timer);
       pending.delete(token);
       controller.abort();
       destroy();
     };
     const timer = setTimeout(cancel, 60000);
-    pending.set(token, {
+    const state: Pending = {
       cancel,
       async finish(proof) {
         if (now() >= expires) throw protocol;
@@ -110,13 +114,16 @@ export function pairingHttp(identity: Identity, policy: PairingPolicy, now = () 
         if (controller.signal.aborted || now() >= expires) throw protocol;
         await policy.enroll(viewer);
       },
-    });
+    };
+    pending.set(token, state);
+    live.add(state);
     return response;
   }
 
   return {
     close() {
-      for (const state of pending.values()) state.cancel();
+      closed = true;
+      for (const state of live) state.cancel();
     },
     async handle(request: IncomingMessage, response: ServerResponse) {
       response.setHeader("Cache-Control", "no-store");
