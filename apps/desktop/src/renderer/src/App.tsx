@@ -86,6 +86,7 @@ import {
 import { type ThreadSpendAlert, type ThreadUsageLineRecord } from "@pwragent/shared/token-usage-pricing";
 import { type SubmitServerRequestRequest } from "@pwragent/shared/contracts/agent";
 import { Sidebar } from "./features/navigation/Sidebar";
+import { MoveProjectDialog, type MoveProjectTarget } from "./features/navigation/MoveProjectDialog";
 import type { ProjectRevealRequest } from "./features/navigation/DirectoriesList";
 import { isSubthreadLaunchpadDraft, pendingThreadTitleLine } from "./features/navigation/StartingThreadRow";
 import { isPendingThreadStartSelectionKey } from "./features/navigation/pending-thread-starts";
@@ -3141,6 +3142,24 @@ function DesktopAppShell(props: {
     thread: NavigationThreadSummary;
     returnFocus?: RefObject<HTMLElement | null>;
   }>();
+  // Move or Relink Project: the Directories menu, a project's hover card, a
+  // missing folder's card in the composer, and the launchpad's notice.
+  const [moveProject, setMoveProject] = useState<{
+    target: MoveProjectTarget & { path: string };
+    returnFocus: RefObject<HTMLElement | null>;
+  }>();
+  const preflightMoveProject = desktopApi?.preflightMoveProject;
+  const runMoveProject = desktopApi?.moveProject;
+  const openMoveProject = useEventCallback(
+    (directory: MoveProjectTarget, returnFocus?: HTMLElement | null): void => {
+      if (!directory.path) return;
+      setMoveProject({
+        target: { ...directory, path: directory.path },
+        returnFocus: { current: returnFocus ?? null },
+      });
+    },
+  );
+  const moveProjectAvailable = Boolean(preflightMoveProject && runMoveProject);
   // Thread maintenance: File → Thread Maintenance…, Settings → Thread Maintenance…, or
   // an agent. It works on this machine's threads, so a remote window has none.
   // One session per window: each launch reopens it, minimized or not, and only
@@ -4259,6 +4278,8 @@ function DesktopAppShell(props: {
         onPickAndRegisterDirectory: handlePickAndRegisterDirectory,
         onPickAndAttachDirectoryToThread: handlePickAndAttachDirectoryToThread,
         onPickDirectoryForReference: handlePickDirectoryForReference,
+        onMoveProject: moveProjectAvailable ? openMoveProject : undefined,
+        onRevealPath: revealProjectPath,
         onAttachDirectoryReferences: handleAttachDirectoryReferences,
         onClearPickDirectoryError: navigation.clearPickDirectoryError,
         setExecutionModeError: navigation.setThreadExecutionModeError,
@@ -4518,6 +4539,29 @@ function DesktopAppShell(props: {
           </LiveThreadHandoff>
         ) : null}
         {remoteProjectDialog}
+        {moveProject && preflightMoveProject && runMoveProject ? (
+          <MoveProjectDialog
+            key={moveProject.target.path}
+            target={moveProject.target}
+            preflight={preflightMoveProject}
+            move={runMoveProject}
+            pickFolder={desktopApi?.pickDirectoryFromDisk ? async () => {
+              const picked = await desktopApi.pickDirectoryFromDisk!();
+              return picked.canceled ? undefined : picked.path;
+            } : undefined}
+            returnFocus={moveProject.returnFocus}
+            onClose={() => setMoveProject(undefined)}
+            onMoved={(response) => {
+              const sourceKey = `directory:${response.sourcePath}`;
+              if (
+                navigation.selectedLaunchpad?.directoryKey === sourceKey
+                || navigation.selectedLaunchpad?.directoryKey === moveProject.target.key
+              ) {
+                navigation.selectDirectoryLaunchpad(`directory:${response.targetPath}`);
+              }
+            }}
+          />
+        ) : null}
         {continueAfter ? (
           <ContinueAfterDialog
             key={`${continueAfter.thread.federation?.ref.target.scope === "remote" ? continueAfter.thread.federation.ref.target.instanceId : "local"}:${continueAfter.thread.source}:${continueAfter.thread.id}`}
@@ -4702,6 +4746,7 @@ function DesktopAppShell(props: {
             readOpenThreadContext={readOpenThreadContext}
             platform={desktopApi?.platform}
             onRevealPath={revealProjectPath}
+            onMoveProject={moveProjectAvailable ? openMoveProject : undefined}
             checkFederationTargetProject={checkFederationTargetProject}
             onCreateThreadOnFederationTarget={createThreadOnFederationTarget}
             onSendThreadToMachine={listedThreadHandoffTargets.length > 0

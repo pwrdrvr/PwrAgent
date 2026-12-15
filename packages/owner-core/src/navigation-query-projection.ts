@@ -1737,6 +1737,7 @@ function projectDirectoryGitStatus(status: NavigationDirectoryGitStatus | undefi
     ...(status.ahead !== undefined ? { ahead: status.ahead } : {}),
     ...(status.behind !== undefined ? { behind: status.behind } : {}),
     ...(status.syncState ? { syncState: status.syncState } : {}),
+    ...(status.directoryMissing ? { directoryMissing: true } : {}),
     ...(status.statusUnavailableReason
       ? { statusUnavailableReason: status.statusUnavailableReason }
       : {}),

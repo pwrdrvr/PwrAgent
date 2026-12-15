@@ -429,6 +429,12 @@ export class DesktopDirectoryGitStatus {
     };
   }
 
+  forgetDirectoryStatus(directoryKey: string): void {
+    this.pendingDirectoryGitStatusRefreshes.delete(directoryKey);
+    this.pendingDirectoryGitStatusKeys.delete(directoryKey);
+    this.directoryGitStatusByKey.delete(directoryKey);
+  }
+
   clear(): void {
     this.pendingDirectoryGitStatusRefreshes.clear();
     this.pendingDirectoryGitStatusKeys.clear();

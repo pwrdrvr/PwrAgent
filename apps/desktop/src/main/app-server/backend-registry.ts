@@ -2969,6 +2969,7 @@ export class DesktopBackendRegistry {
       withPendingStartedThreads: (...args: Parameters<typeof this.withPendingStartedThreads>) => this.withPendingStartedThreads(...args),
       get worktreeArchiveService() { return current().worktreeArchiveService; },
       get worktreeRecoveryService() { return current().worktreeRecoveryService; },
+      readProjectPathRedirects: () => current().overlayStore.readProjectPathRedirects?.() ?? [],
       writeThreadLock: (...args: Parameters<typeof this.writeThreadLock>) => this.writeThreadLock(...args),
     };
   }
@@ -8933,6 +8934,22 @@ export class DesktopBackendRegistry {
     request: HandoffThreadWorkspaceRequest,
   ): Promise<HandoffThreadWorkspaceResponse> {
     return this.threadWorkspaceService.handoffThreadWorkspace(request);
+  }
+
+  relinkMovedMainCheckoutThread(
+    request: Parameters<ThreadWorkspaceService["relinkMovedMainCheckoutThread"]>[0],
+  ): Promise<{ warnings: string[] }> {
+    return this.threadWorkspaceService.relinkMovedMainCheckoutThread(request);
+  }
+
+  invalidateAllThreadListCaches(): void {
+    this.invalidateThreadListCache("codex");
+    this.invalidateThreadListCache("claude");
+    this.threadInfoStore.clear();
+  }
+
+  hasActiveTurn(threadId: string, backend: AppServerBackendKind): boolean {
+    return this.threadHasActiveTurn(threadId, backend);
   }
 
   recreateThreadWorktree(

@@ -1133,9 +1133,14 @@ export class GitDirectoryService {
         return status;
       } catch (error) {
         this.directoryStatusLifetime.signal.throwIfAborted();
+        const message = error instanceof Error ? error.message : String(error);
+        const missing = isMissingDirectoryGitError(error, message);
         return {
           syncState: "status-unavailable",
-          statusUnavailableReason: error instanceof Error ? error.message : String(error),
+          ...(missing ? { directoryMissing: true } : {}),
+          statusUnavailableReason: missing
+            ? `Folder not found on disk: ${cwd}`
+            : message,
         };
       }
     }, request);
@@ -2015,4 +2020,11 @@ export class GitDirectoryService {
       };
     }
   }
+}
+
+export function isMissingDirectoryGitError(error: unknown, message?: string): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  if (code === "ENOENT") return true;
+  const text = message ?? (error instanceof Error ? error.message : String(error));
+  return /cannot change to ['"][^'"]+['"]:\s*(?:No such file or directory|The system cannot find the (?:path|file) specified)|ENOENT/i.test(text);
 }

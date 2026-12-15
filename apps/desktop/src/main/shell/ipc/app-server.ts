@@ -274,9 +274,19 @@ import { registerThreadMaintenanceIpc, unregisterThreadMaintenanceIpc } from "./
 import { registerWorktreeReflinkIpc, unregisterWorktreeReflinkIpc } from "./worktree-reflink-ipc";
 import { registerProjectForgeLinksIpc, unregisterProjectForgeLinksIpc } from "./project-forge-links-ipc";
 import { registerThreadGitActionsIpc, unregisterThreadGitActionsIpc } from "./thread-git-actions-ipc";
-import { NAVIGATION_SET_PROJECT_CHECKOUT_GROUP_CHANNEL } from "../../../shared/ipc";
-import type { SetProjectCheckoutGroupRequest } from "@pwragent/shared/contracts/navigation";
+import {
+  NAVIGATION_MOVE_PROJECT_CHANNEL,
+  NAVIGATION_PREFLIGHT_MOVE_PROJECT_CHANNEL,
+  NAVIGATION_SET_PROJECT_CHECKOUT_GROUP_CHANNEL,
+} from "../../../shared/ipc";
+import type {
+  MoveProjectPreflightRequest,
+  MoveProjectRequest,
+  SetProjectCheckoutGroupRequest,
+} from "@pwragent/shared/contracts/navigation";
 import { validateProjectCheckoutGroup } from "../../app-server/project-checkout-groups";
+import { moveProjectDirectory, preflightMoveProjectDirectory, type ProjectMoveDeps } from "../../app-server/project-move-service";
+import { loadLocalNavigationQueryIndex } from "../../app-server/navigation-query-source";
 import { getDesktopOverlayStore } from "../../storage/desktop-overlay-store";
 
 
@@ -555,6 +565,47 @@ export function registerAppServerIpcHandlers(
         method: "navigation/invalidated", params: { sourceMethod: "directory/projectCheckouts/updated" },
       } });
     }
+  });
+  const buildProjectMoveDeps = (): ProjectMoveDeps => {
+    const registry = getDesktopBackendRegistry();
+    const overlayStore = getDesktopOverlayStore();
+    return {
+      loadNavigationState: async () => {
+        const index = await loadLocalNavigationQueryIndex({ callerReason: "move-project" });
+        return { directories: index.directories, threads: index.threads };
+      },
+      getThreadOverlay: (identity) => overlayStore.getThreadOverlayState(identity),
+      countSnapshotsForRepository: (fromPath) => overlayStore.countWorktreeSnapshotsForRepository(fromPath),
+      threadHasActiveTurn: (threadId, backend) => registry.hasActiveTurn(threadId, backend),
+      relinkMovedMainCheckoutThread: (relinkRequest) => registry.relinkMovedMainCheckoutThread(relinkRequest),
+      migrateProjectDirectoryPath: (params) => overlayStore.migrateProjectDirectoryPath(params),
+      onProjectMoved: async ({ sourcePath, targetPath }) => {
+        appServerService.forgetDirectoryGitStatus(`directory:${sourcePath}`);
+        appServerService.forgetDirectoryGitStatus(`directory:${targetPath}`);
+        registry.invalidateAllThreadListCaches();
+        await registry.publishLocalEvent({
+          backend: "codex",
+          notification: {
+            method: "navigation/invalidated",
+            params: { sourceMethod: "directory/projectMoved" },
+          },
+        });
+      },
+    };
+  };
+  ipcMain.removeHandler(NAVIGATION_PREFLIGHT_MOVE_PROJECT_CHANNEL);
+  ipcMain.handle(NAVIGATION_PREFLIGHT_MOVE_PROJECT_CHANNEL, async (event, request: MoveProjectPreflightRequest) => {
+    if (isFederationWindowWebContents(event.sender)) {
+      throw new Error("Move a project on the machine that owns it.");
+    }
+    return await preflightMoveProjectDirectory(request, buildProjectMoveDeps());
+  });
+  ipcMain.removeHandler(NAVIGATION_MOVE_PROJECT_CHANNEL);
+  ipcMain.handle(NAVIGATION_MOVE_PROJECT_CHANNEL, async (event, request: MoveProjectRequest) => {
+    if (isFederationWindowWebContents(event.sender)) {
+      throw new Error("Move a project on the machine that owns it.");
+    }
+    return await moveProjectDirectory(request, buildProjectMoveDeps());
   });
   ipcMain.removeHandler(APP_SERVER_GET_THREAD_ARCHIVE_SWEEP_STATUS_CHANNEL);
   ipcMain.handle(
@@ -2040,6 +2091,8 @@ export async function disposeAppServerIpcHandlers(): Promise<void> {
   unregisterProjectForgeLinksIpc();
   unregisterThreadGitActionsIpc();
   ipcMain.removeHandler(NAVIGATION_SET_PROJECT_CHECKOUT_GROUP_CHANNEL);
+  ipcMain.removeHandler(NAVIGATION_PREFLIGHT_MOVE_PROJECT_CHANNEL);
+  ipcMain.removeHandler(NAVIGATION_MOVE_PROJECT_CHANNEL);
   ipcMain.removeHandler(APP_SERVER_GET_CODEX_RESTART_STATUS_CHANNEL);
   ipcMain.removeHandler(APP_SERVER_RESTART_CODEX_CHANNEL);
   ipcMain.removeHandler(APP_SERVER_GET_THREAD_ARCHIVE_SWEEP_STATUS_CHANNEL);

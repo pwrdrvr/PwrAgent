@@ -23,6 +23,7 @@ import {
   projectRefusesThreadMessages,
 } from "@pwragent/shared/project-forge-automation";
 import { isRemoteLaunchpadStorageKey } from "@pwragent/shared/contracts/navigation";
+import { resolveProjectPathRedirect } from "@pwragent/shared/directory-navigation";
 import { type FederationTarget } from "@pwragent/shared/contracts/federation";
 import {
   THREAD_GIT_NO_CHECKOUT_MESSAGE,
@@ -220,9 +221,9 @@ export interface ThreadWorkspaceServiceHost extends Pick<RegistryHostPorts,
   "assertThreadNotLocked" | "findThreadForWorkspaceHandoff" | "getCachedThreadSummary"
   | "getClient" | "getPendingRequestForThread" | "invalidateThreadListCache" | "isLiveDynamicToolCall"
   | "publishLocalEvent" | "readCausalMessagingContext" | "readDelegatedTurnAncestry"
-  | "renameThread" | "resolveAgentCallerExecutionMode" | "resolveCodexThreadExecutionModeForActiveTurn"
-  | "resolveModelSettings" | "resolveThreadEnvironmentCwd" | "threadHasActiveTurn"
-  | "withCodexThreadClient"
+  | "readProjectPathRedirects" | "renameThread" | "resolveAgentCallerExecutionMode"
+  | "resolveCodexThreadExecutionModeForActiveTurn" | "resolveModelSettings" | "resolveThreadEnvironmentCwd"
+  | "threadHasActiveTurn" | "withCodexThreadClient"
   | "admitNewThreadModelSettings" | "getBackendLaunchpadOptions" | "recordCodexWorktreeOwnerThread"
   | "startThread" | "startTurn"
 > {
@@ -1294,6 +1295,85 @@ export class ThreadWorkspaceService {
   }
 
   /**
+   * Relinks an idle main-checkout thread after its repository directory was
+   * moved or relinked to `targetPath`. Updates the thread's workspace overlay
+   * and provider CWD without moving Git diffs or emitting per-thread sidebar
+   * invalidations (the caller publishes one coalesced project-move update).
+   */
+  async relinkMovedMainCheckoutThread(request: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    targetPath: string;
+  }): Promise<{ warnings: string[] }> {
+    return await this.withWorkspaceMutation(request, async () => {
+      await this.host().assertThreadNotLocked(request.backend, request.threadId);
+      this.host().assertThreadNotHandingOff(request.backend, request.threadId);
+      if (this.host().threadHasActiveTurn(request.threadId, request.backend)) {
+        throw new Error(ACTIVE_TURN_HANDOFF_ERROR);
+      }
+      if (request.backend === "claude") {
+        this.context.providers.claude.assertWorkspaceMovable(request.threadId);
+      }
+      if (isAcpBackendId(request.backend)) {
+        await this.assertAcpWorkspaceHandoffAllowed({
+          backend: request.backend,
+          threadId: request.threadId,
+        });
+      }
+      if (request.backend === "codex") {
+        await this.pendingCodexWorkspaceCwdSyncs.get(request.threadId)?.promise;
+      }
+
+      const targetPath = request.targetPath;
+      const branch = await readCurrentGitBranch(targetPath).catch(() => undefined);
+      const linkedDirectory: LinkedDirectorySummary = {
+        id: `pwragent-handoff:${request.backend}:${request.threadId}`,
+        kind: "local",
+        label: path.basename(targetPath) || targetPath,
+        path: targetPath,
+      };
+      await this.host().replaceWorkspaceLinkedDirectory({
+        backend: request.backend,
+        threadId: request.threadId,
+        directory: linkedDirectory,
+        gitBranch: branch,
+      });
+      const warnings: string[] = [];
+      try {
+        await this.updateThreadWorkspaceCwd({
+          backend: request.backend,
+          threadId: request.threadId,
+          cwd: targetPath,
+          linkedDirectory,
+        });
+      } catch (error) {
+        warnings.push(request.backend === "claude"
+          ? CLAUDE_WORKSPACE_MOVE_FAILED_WARNING
+          : CODEX_WORKSPACE_CWD_SYNC_PENDING_WARNING);
+        backendRegistryLog.warn(
+          "Workspace CWD synchronization failed after project move; will retry",
+          {
+            error: error instanceof Error ? error.message : String(error),
+            threadId: request.threadId,
+            workspaceCwd: targetPath,
+          },
+        );
+      }
+      await this.host().updateThreadGitBranchMetadata({
+        backend: request.backend,
+        threadId: request.threadId,
+        branch,
+      });
+      this.updateAcpSessionWorkspaceAfterHandoff({
+        backend: request.backend,
+        threadId: request.threadId,
+        cwd: targetPath,
+      });
+      return { warnings };
+    });
+  }
+
+  /**
    * Git's lock on one of the thread's worktrees, so the operator can be asked
    * before a handoff removes it. Only someone else's lock is reported.
    */
@@ -1368,13 +1448,24 @@ export class ThreadWorkspaceService {
     if (!directory) {
       throw new Error("This thread no longer works in that worktree. Reopen the thread to see its current workspace.");
     }
+    const redirects = this.host().readProjectPathRedirects?.();
+    const effectiveDirectory: LinkedDirectorySummary = redirects?.length
+      ? { ...directory, path: resolveProjectPathRedirect(directory.path, redirects) }
+      : directory;
+    const rawSnapshots = overlay?.worktreeSnapshots ?? thread?.worktreeSnapshots;
+    const effectiveSnapshots = redirects?.length && rawSnapshots
+      ? rawSnapshots.map((snapshot) => {
+          const redirected = resolveProjectPathRedirect(snapshot.repositoryPath, redirects);
+          return redirected !== snapshot.repositoryPath ? { ...snapshot, repositoryPath: redirected } : snapshot;
+        })
+      : rawSnapshots;
     const missing = await detectMissingThreadWorkspace({
-      linkedDirectories: [directory],
+      linkedDirectories: [effectiveDirectory],
       gitBranch: thread?.gitBranch,
       observedGitBranch: thread?.observedGitBranch,
-      worktreeSnapshots: overlay?.worktreeSnapshots ?? thread?.worktreeSnapshots,
+      worktreeSnapshots: effectiveSnapshots,
     }, { readBranch: readCurrentGitBranch, includeHibernated: true });
-    return { directory, missing };
+    return { directory: effectiveDirectory, missing };
   }
 
   private async assertAcpWorkspaceHandoffAllowed(params: {

@@ -173,12 +173,17 @@ export function attachRemoteThreadsToLocalDirectories(
         lookup?.append(homeIndex);
       }
     } else if (mergedDirectories[homeIndex]!.localAvailability === "unconfigured") {
-      // A later thread finds an earlier thread's placeholder by name. Only
-      // its home project's identity belongs there: a secondary link's name
-      // can match too, and the home repository is a different project.
+      // A later thread finds an earlier thread's placeholder by repository or
+      // name. Merge its home repository identity when either the placeholder
+      // key matches or their normalized repositories already overlap.
       const placeholder = remoteThreadPlaceholderDirectory(thread);
-      if (placeholder?.key === mergedDirectories[homeIndex]!.key) {
-        mergedDirectories[homeIndex] = mergePlaceholderRepositories(mergedDirectories[homeIndex]!, placeholder);
+      if (placeholder) {
+        const existingRepos = repositoriesOf(mergedDirectories[homeIndex]!).map((r) => r.toLowerCase());
+        const incomingRepos = repositoriesOf(placeholder).map((r) => r.toLowerCase());
+        const sharesRepository = incomingRepos.some((repo) => existingRepos.includes(repo));
+        if (placeholder.key === mergedDirectories[homeIndex]!.key || sharesRepository) {
+          mergedDirectories[homeIndex] = mergePlaceholderRepositories(mergedDirectories[homeIndex]!, placeholder);
+        }
       }
     }
     // Every member counts, including one that found the placeholder by

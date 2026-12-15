@@ -924,6 +924,10 @@ export type ThreadViewProps = {
   onPickDirectoryForReference?: () => Promise<
     { label: string; path: string } | undefined
   >;
+  /** Move or Relink Project, from a referenced folder or a missing launchpad folder. */
+  onMoveProject?: ComposerProps["onMoveProject"];
+  /** Show a referenced folder in the platform's file manager. */
+  onRevealPath?: ComposerProps["onRevealPath"];
   onAttachDirectoryReferences?: (
     paths: string[],
     target: {
@@ -3426,6 +3430,8 @@ export function ThreadView(props: ThreadViewProps) {
         codexSkillProfiles={props.codexSkillProfiles}
         onOpenCodexSkillProfiles={props.onOpenCodexSkillProfiles}
         onPickDirectoryForReference={props.onPickDirectoryForReference}
+        onMoveProject={props.onMoveProject}
+        onRevealPath={props.onRevealPath}
         pastedImageMaxPatches={props.pastedImageMaxPatches}
         pdfAnalysisEnabled={props.pdfAnalysisEnabled}
         reviewAutoFixDefault={props.reviewAutoFixDefault}
