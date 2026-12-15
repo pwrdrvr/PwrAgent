@@ -41,6 +41,13 @@ export const FEDERATION_CAPABILITIES = [
   "messaging_original_attachments_v1",
   "pwrsnap_connection",
   "gateway_relay",
+  /**
+   * The sender enforces full split horizon on `federation.peerDirectoryPage`
+   * (never echoing connected or disconnected entries learned from a neighbor
+   * back to that neighbor, and sending only connected downstream peers
+   * upstream to its configured gateway).
+   */
+  "peer_directory_split_horizon_v1",
   "peer_roles_v1",
   /** A member declares its own containment; a contained declaration is sticky at the receiver. */
   "member_role_declaration_v1",
@@ -538,6 +545,8 @@ export type FederationTransferStats = {
 
 /** Receiver-owned permission role, independent of the peer's topology role. */
 export type FederationPeerRole = "full" | "contained";
+
+export const PEER_DIRECTORY_SPLIT_HORIZON_CAPABILITY = "peer_directory_split_horizon_v1" satisfies FederationCapability;
 
 export const OUTPOST_HOST_POLICY_CAPABILITY = "outpost_host_policy_v1" satisfies FederationCapability;
 export const OUTPOST_HOST_POLICY_METHOD = "federation.outpostHostPolicy.read.v1";

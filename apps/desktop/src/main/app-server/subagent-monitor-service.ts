@@ -334,6 +334,7 @@ function rebuildMonitorBatch(entry: ThreadTurnQueueEntry, agentMessages: NonNull
 
 /** Collaborators the composition root builds for this module. */
 export interface SubAgentMonitorServiceDependencies {
+  readonly routing?: import("../turn-routing").TurnRoutingService;
   readonly forgeToolBridge: ForgeToolBridge;
   readonly managedReviewService: ManagedReviewService;
   readonly threadMcpConnections: ThreadMcpConnections;
@@ -435,6 +436,7 @@ export interface SubAgentMonitorServiceHost extends Pick<RegistryHostPorts,
     threadId: string;
   }): ProjectForgeAutomationResolution | undefined;
   startTurnWithoutHandoff(params: {
+    routing?: import("@pwragent/shared/turn-routing").TurnRouteTags;
     backend: AppServerBackendKind;
     threadId: string;
     input: AppServerTurnInputItem[];
@@ -491,6 +493,7 @@ export class SubAgentMonitorService {
   private readonly forgeToolBridge: ForgeToolBridge;
   private readonly managedReviewService: ManagedReviewService;
   private readonly threadMcpConnections: ThreadMcpConnections;
+  private readonly routing?: SubAgentMonitorServiceDependencies["routing"];
   private readonly taskMonitorWakeStore?: TaskMonitorWakeStorage;
   private readonly taskMonitorWakeReviews = new Map<string, Promise<void>>();
 
@@ -505,6 +508,14 @@ export class SubAgentMonitorService {
     this.managedReviewService = dependencies.managedReviewService;
     this.threadMcpConnections = dependencies.threadMcpConnections;
     this.taskMonitorWakeStore = dependencies.taskMonitorWakeStore;
+    this.routing = dependencies.routing;
+  }
+
+  private async monitorModel(backend: AppServerBackendKind, threadId: string, model?: string, reasoningEffort?: string) {
+    const settings = { model, reasoningEffort };
+    return await this.routing?.route({
+      backend, threadId, routing: { callerKind: "subagent", stepKind: "subagent", role: "monitor" },
+    }, settings) ?? settings;
   }
 
   taskMonitorWakesTripped(parent: MonitorParent): boolean {
@@ -5650,6 +5661,7 @@ export class SubAgentMonitorService {
       }));
       this.bindTaskMonitorMcpThread(params.monitorId, thread.threadId, executionMode);
       const turn = await this.host().startTurnWithoutHandoff({
+        routing: { callerKind: "subagent", stepKind: "subagent", role: "monitor" },
         backend: "claude",
         threadId: thread.threadId,
         input: [{ type: "text", text: params.prompt }],
@@ -5720,8 +5732,7 @@ export class SubAgentMonitorService {
           backend,
           threadId: thread.threadId,
           input: [{ type: "text", text: params.prompt }],
-          model: params.runtimeModel,
-          reasoningEffort,
+          ...await this.monitorModel(backend, thread.threadId, params.runtimeModel, reasoningEffort),
         }), cwd);
         this.host().bindStartingTurnOrigin(startingOrigin, turn);
         await this.host().persistStartingTurnOrigin(startingOrigin);
@@ -5778,8 +5789,7 @@ export class SubAgentMonitorService {
           input: [{ type: "text", text: params.prompt }],
           ...(cwd ? { cwd } : {}),
           approvalPolicy: modeSettings.approvalPolicy,
-          model: params.preferredModel,
-          reasoningEffort: params.preferredReasoningEffort,
+          ...await this.monitorModel("codex", thread.threadId, params.preferredModel, params.preferredReasoningEffort),
           approvalsReviewer: modeSettings.approvalsReviewer,
           sandbox: modeSettings.sandbox,
           ...(sourceOverlay?.codexEnvironmentRuntime
@@ -6399,6 +6409,7 @@ export class SubAgentMonitorService {
     try {
       if (record.backend === "claude") {
         const turn = await this.host().startTurnWithoutHandoff({
+          routing: { callerKind: "subagent", stepKind: "subagent", role: "monitor" },
           backend: "claude",
           threadId: record.monitorThreadId,
           input: [{
@@ -6447,11 +6458,8 @@ export class SubAgentMonitorService {
                 }),
               },
             ],
-            model: record.runtimeModel,
-            reasoningEffort:
-              record.preferredReasoningEffort === "provider-default"
-                ? undefined
-                : record.preferredReasoningEffort,
+            ...await this.monitorModel(backend, monitorThreadId, record.runtimeModel,
+              record.preferredReasoningEffort === "provider-default" ? undefined : record.preferredReasoningEffort),
           }), record.cwd);
           this.host().bindStartingTurnOrigin(startingOrigin, turn);
           record.monitorTurnId = turn.turnId;
@@ -6495,8 +6503,7 @@ export class SubAgentMonitorService {
           ],
           ...(record.cwd ? { cwd: record.cwd } : {}),
           approvalPolicy: modeSettings.approvalPolicy,
-          model: record.preferredModel,
-          reasoningEffort: record.preferredReasoningEffort,
+          ...await this.monitorModel("codex", monitorThreadId, record.preferredModel, record.preferredReasoningEffort),
           approvalsReviewer: modeSettings.approvalsReviewer,
           sandbox: modeSettings.sandbox,
           ...(overlay?.codexEnvironmentRuntime

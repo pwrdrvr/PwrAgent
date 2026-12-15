@@ -517,7 +517,10 @@ describe("Claude SDK backend", () => {
     }
   });
 
-  it.skipIf(process.platform !== "darwin")("falls back to HTTP when Claude never answers the native MCP status request", async () => {
+  it.skipIf(process.platform !== "darwin").each([
+    { auth: "provider sign-in", routedApiKeyId: undefined, expectedKey: undefined },
+    { auth: "a routed key", routedApiKeyId: "ak_12345678", expectedKey: "fixture-routed-key" },
+  ])("falls back to HTTP when Claude never answers the native MCP status request with $auth", async ({ routedApiKeyId, expectedKey }) => {
     const status = Promise.withResolvers<Awaited<ReturnType<Query["mcpServerStatus"]>>>();
     const mcpServerStatus = vi.fn(() => status.promise);
     const setMcpServers = vi.fn().mockResolvedValue({ added: [], removed: [], errors: {} });
@@ -526,11 +529,17 @@ describe("Claude SDK backend", () => {
     const sdk = vi.spyOn(claudeSdk, "loadClaudeAgentSdk").mockResolvedValue({
       query: f.run,
     } as unknown as Awaited<ReturnType<typeof claudeSdk.loadClaudeAgentSdk>>);
-    const harness = vi.spyOn(claudeModels, "claudeHarnessOptions").mockImplementation((_command, _env, owner) => {
+    const harness = vi.spyOn(claudeModels, "claudeHarnessOptions").mockImplementation((_command, env, owner) => {
       owner?.spawned(new ChildProcess());
-      return {};
+      return { env };
     });
-    const backend = f.openBackend({ ...f.backendOptions, query: undefined, mcpStartupTimeoutMs: 25 });
+    const backend = f.openBackend({
+      ...f.backendOptions,
+      query: undefined,
+      mcpStartupTimeoutMs: 25,
+      resolveRoutedKey: async () => expectedKey,
+      routedKeyRevision: () => "fixture-revision",
+    });
     const revoke = vi.fn();
     const server = { name: "pwragent", type: "stdio" as const, command: "/fixture/relay",
       args: ["--codex-stdio", "/fixture/socket"] as [string, string], env: {} };
@@ -538,11 +547,12 @@ describe("Claude SDK backend", () => {
     let starting: ReturnType<typeof backend.startTurn> | undefined;
     try {
       const { threadId } = await backend.startThread({ cwd: f.root, executionMode: "default" });
-      starting = backend.startTurn({ threadId, input: [{ type: "text", text: "Continue" }], mcpServers,
+      starting = backend.startTurn({ threadId, input: [{ type: "text", text: "Continue" }], mcpServers, routedApiKeyId,
         registerOwnedMcp: async () => ({ server, bindThread: vi.fn(), revoke }) });
       void starting.catch(() => {});
       await vi.waitFor(() => expect(setMcpServers).toHaveBeenLastCalledWith(mcpServers));
       await starting;
+      expect(f.queries[0]?.env?.ANTHROPIC_API_KEY).toBe(expectedKey);
       expect(setMcpServers.mock.calls).toEqual([[{ pwragent: server }], [mcpServers]]);
       expect(mcpServerStatus).toHaveBeenCalledOnce();
       expect(revoke).toHaveBeenCalledOnce();

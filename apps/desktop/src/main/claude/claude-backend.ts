@@ -129,6 +129,8 @@ import type { NamedReviewPullRequest } from "../../shared/review-command";
 import { formatReviewOutputText, reviewEntryFindings } from "../../shared/review-output";
 
 export type ClaudeBackendOptions = {
+  resolveRoutedKey?: (id: string) => Promise<string | undefined>;
+  routedKeyRevision?: (id: string) => string | undefined;
   assertOwnerAdmission?: () => void;
   store?: ClaudeSessionStore;
   query?: typeof query;
@@ -628,6 +630,8 @@ type ClaudeSessionConfig = {
   strictMcpConfig?: boolean;
   /** The agent tool catalog PwrAgent's MCP server listed when the process started. */
   agentToolCatalogKey?: string;
+  routedApiKeyId?: string;
+  routedKeyRevision?: string;
   jobMonitorCreationEnabled?: boolean | "unverified";
   /** Tools Claude runs without asking, fixed when the process starts. */
   allowedTools: string[];
@@ -760,6 +764,7 @@ type ClaudeTurnParams = {
    * and keeps the list, so a change relaunches the session.
    */
   agentToolCatalogKey?: string;
+  routedApiKeyId?: string;
   /** Expected creation-tool availability in the PwrAgent MCP catalog for this prompt. */
   jobMonitorCreationEnabled?: boolean;
   /** Plan runs this turn in Claude's read-only plan mode. */
@@ -807,6 +812,7 @@ function claudeSessionConfig(
     mcpKey: JSON.stringify(params.mcpServers ?? {}),
     strictMcpConfig: params.strictMcpConfig,
     agentToolCatalogKey: params.agentToolCatalogKey,
+    routedApiKeyId: params.routedApiKeyId,
     jobMonitorCreationEnabled: params.jobMonitorCreationEnabled,
     allowedTools: claudeAllowedTools(params.mcpServers),
     additionalDirectories: claudeAdditionalDirectories(session, params.attachedDirectories),
@@ -1302,7 +1308,12 @@ export class ClaudeBackend {
 
   private resolveTurnConfig(params: ClaudeTurnParams, session: ClaudeSession): ClaudeSessionConfig {
     const model = params.model ?? session.thread.model;
-    return claudeSessionConfig(params, session, this.resolveWireModel(model));
+    const config = claudeSessionConfig(params, session, this.resolveWireModel(model));
+    if (config.routedApiKeyId) {
+      config.routedKeyRevision = this.options.routedKeyRevision?.(config.routedApiKeyId);
+      if (!config.routedKeyRevision) throw new Error("The selected Claude turn key is unavailable.");
+    }
+    return config;
   }
 
   private resolveWireModel(model: string | undefined): ReturnType<typeof resolveClaudeWireModel> {
@@ -1936,7 +1947,7 @@ export class ClaudeBackend {
       const sameConfigDir = configDir && signInConfigDir
         ? path.resolve(session.cwd, configDir) === path.resolve(homedir(), signInConfigDir)
         : configDir === signInConfigDir;
-      current.usesProviderAuth = sameConfigDir && env.ANTHROPIC_PROFILE === providerEnv.ANTHROPIC_PROFILE
+      current.usesProviderAuth = !config.routedApiKeyId && sameConfigDir && env.ANTHROPIC_PROFILE === providerEnv.ANTHROPIC_PROFILE
         && env.HOME === providerEnv.HOME && env.USERPROFILE === providerEnv.USERPROFILE;
       const initializeMcp = supportsClaudeMcpInitialize(version);
       // The native handoff is verified for direct Mach-O launches through
@@ -1957,8 +1968,25 @@ export class ClaudeBackend {
         ? randomUUID() : threadId;
       const resumedSdkSessionId = session.ephemeral ? undefined : session.sdkSessionId ?? session.forkFromSdkSessionId;
       if (resumedSdkSessionId) current.resumed = { sdkSessionId: resumedSdkSessionId, fork: !session.sdkSessionId };
+      // The SDK gets a private environment. Title helpers, discovery, shell
+      // snapshots and session metadata must never inherit a routed key.
+      let launchEnv = env;
+      if (config.routedApiKeyId) {
+        if (this.installation.authMethod === "gateway" || env.ANTHROPIC_BASE_URL
+          || env.CLAUDE_CODE_USE_BEDROCK || env.CLAUDE_CODE_USE_VERTEX || env.CLAUDE_CODE_USE_FOUNDRY) {
+          throw new Error("Claude turn keys require the first-party Anthropic endpoint.");
+        }
+        const key = await this.options.resolveRoutedKey?.(config.routedApiKeyId).catch(() => undefined);
+        if (!key || config.routedKeyRevision !== this.options.routedKeyRevision?.(config.routedApiKeyId)) {
+          throw new Error("The selected Claude turn key is unavailable.");
+        }
+        launchEnv = {
+          ...env, ANTHROPIC_BASE_URL: "https://api.anthropic.com",
+          ANTHROPIC_API_KEY: key, CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1",
+        };
+      }
       const sdkOptions: Options = {
-        ...claudeHarnessOptions(executable, env, registerOwnedMcp ? {
+        ...claudeHarnessOptions(executable, launchEnv, registerOwnedMcp ? {
           closing: () => controller.signal.aborted,
           spawned: (child) => { ownedChild = child; },
         } : undefined),
@@ -2239,6 +2267,10 @@ export class ClaudeBackend {
     const query = live.query;
     if (!query) return false;
     const keepTasks = this.processHoldsWork(live);
+    if (config.routedApiKeyId !== live.config.routedApiKeyId || config.routedKeyRevision !== live.config.routedKeyRevision) {
+      if (keepTasks) throw new Error("Finish Claude background work before changing turn keys.");
+      return false;
+    }
     // The system prompt and the process environment are fixed when the
     // process starts.
     if (config.instructions !== live.config.instructions) {
