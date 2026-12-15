@@ -174,16 +174,26 @@ function schedule(secret: Bytes, remote: Bytes, th: Bytes, kem?: Bytes) {
 const zero = Buffer.alloc(12);
 
 export function initiate(identity: Identity, offer: Negotiation, pinned: Pin, kem?: HybridKem) {
-  const hybrid = kem?.generate();
   const secret = randomBytes(32);
-  const init = { ...offer, ...header(offer.features, secret, hybrid?.publicKey) };
-  const saved = structuredClone(init);
-  check(96 + profiles(saved.profiles).length + (saved.pq?.length ?? 0) <= 4096);
+  let hybrid: ReturnType<HybridKem["generate"]> | undefined;
   let active = true;
   function cancel() {
-    if (active) hybrid?.destroy();
+    if (!active) return;
     active = false;
     secret.fill(0);
+    hybrid?.destroy();
+  }
+
+  let init: ClientInit;
+  let saved: ClientInit;
+  try {
+    hybrid = kem?.generate();
+    init = { ...offer, ...header(offer.features, secret, hybrid?.publicKey) };
+    saved = structuredClone(init);
+    check(96 + profiles(saved.profiles).length + (saved.pq?.length ?? 0) <= 4096);
+  } catch (error) {
+    cancel();
+    throw error;
   }
   const accept = once((reply: ServerAccept) => {
     check(active);

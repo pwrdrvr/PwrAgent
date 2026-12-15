@@ -1,6 +1,6 @@
 import { createPrivateKey, createPublicKey, generateKeyPairSync, sign, type KeyObject } from "node:crypto";
 import fc from "fast-check";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import * as crypto from "../index";
 import { hash } from "../errors";
 
@@ -215,4 +215,43 @@ it("retires the old epoch key at the record threshold and refuses the ceiling", 
   expect(() => writer.send(fill(1), fill(7))).toThrow("ceiling");
   writer.zeroize();
   expect(writer["key"]).toEqual(fill(0));
+});
+
+it("leaves no live hybrid allocation when initiation rejects an offer", () => {
+  let live = 0;
+  const kem = {
+    generate() {
+      live++;
+      return {
+        publicKey: Buffer.alloc(1184),
+        decapsulate: () => fill(7),
+        destroy() { live--; },
+      };
+    },
+    encapsulate: () => ({ ciphertext: Buffer.alloc(1088), secret: fill(7) }),
+  };
+  const profiles = new Map<number, number>();
+  for (let i = 0; i < 513; i++) profiles.set(i, 1);
+  expect(() => crypto.initiate(viewer, { ...offer, profiles }, host, kem)).toThrow();
+  expect(live).toBe(0);
+});
+
+it("leaves no length-prefixed copy of the CPace secret after exchange", () => {
+  const code = crypto.newCode();
+  const client = crypto.startCpace("viewer", viewer, code, fill(4), host, viewer);
+  const server = crypto.startCpace("host", host, code, fill(4), host, viewer);
+  const concat = vi.spyOn(Buffer, "concat");
+  try {
+    client.exchange(server.share);
+    // A wiped 32-byte input identifies the secret among public transcript fields.
+    for (const [parts] of concat.mock.calls) {
+      if (parts.length === 2 && parts[0]?.[0] === 32 && parts[1]?.length === 32) {
+        expect(parts[1].every(byte => byte === 0)).toBe(false);
+      }
+    }
+  } finally {
+    concat.mockRestore();
+    client.cancel();
+    server.cancel();
+  }
 });

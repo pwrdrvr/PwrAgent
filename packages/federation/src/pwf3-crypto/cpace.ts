@@ -11,15 +11,18 @@ export function associatedData(role: "host" | "viewer", peer: Enrollment) {
   return join("PWF3-cpace-ad-", role, "-v3\0", lp(peer.id), lp(peer.name), fixed(peer.key), u64(peer.scopes));
 }
 
-function lv(data: Bytes) {
+function lengthPrefix(n: number) {
   const prefix = [];
-  let n = data.length;
   while (n >= 128) {
     prefix.push((n & 127) | 128);
     n >>>= 7;
   }
   prefix.push(n);
-  return join(Buffer.from(prefix), data);
+  return Buffer.from(prefix);
+}
+
+function lv(data: Bytes) {
+  return join(lengthPrefix(data.length), data);
 }
 
 const p = (1n << 255n) - 19n;
@@ -124,7 +127,8 @@ export function startCpace(role: "viewer" | "host", identity: Identity, code: st
       const viewerShare = role === "viewer" ? share : other;
       const hostShare = role === "host" ? share : other;
       isk = createHash("sha512").update(lv(Buffer.from("CPace255_ISK"))).update(lv(session))
-        .update(lv(shared)).update(lv(viewerShare)).update(lv(viewerAd))
+        .update(lengthPrefix(shared.length)).update(shared)
+        .update(lv(viewerShare)).update(lv(viewerAd))
         .update(lv(hostShare)).update(lv(hostAd)).digest();
       const digest = hash("PWF3-pair-confirm-v3\0", isk, hostAd, viewerAd);
       confirmation = Buffer.from(hkdfSync("sha256", isk, session, "PWF3-pair-confirm-v3\0", 32));
