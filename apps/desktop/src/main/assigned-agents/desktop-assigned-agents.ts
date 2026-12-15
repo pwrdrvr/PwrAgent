@@ -1,6 +1,6 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { AssignedAgentService } from "@pwragent/owner-core/assigned-agent-service";
-import type { AgentDefinition, TaskActor, TaskEdge, TaskThread } from "@pwragent/shared/assigned-agents";
+import { taskPhase, type AgentDefinition, type TaskActor, type TaskEdge, type TaskThread } from "@pwragent/shared/assigned-agents";
 import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import type { PromptValues } from "@pwragent/shared/prompt-template";
 import type { ReadThreadFamilyPricingRequest } from "@pwragent/shared/thread-family-pricing";
@@ -255,7 +255,10 @@ export class DesktopAssignedAgents {
       if (signal.aborted && !early.has(target.turnId!)) abort();
       const result = early.get(target.turnId!) ?? await done.promise;
       if (recordingError) throw recordingError;
-      this.store.finish(target, result.status, result.failure);
+      // A deadline requests interruption, but admission stays held until
+      // the backend confirms it. Preserve a completed or failed outcome.
+      const expired = signal.reason === "timeout" && taskPhase(result.status) === "stopped";
+      this.store.finish(target, expired ? "timeout" : result.status, result.failure);
       signal.throwIfAborted();
       if (result.status !== "completed") throw new Error("Assigned turn " + result.status);
       return { ...target, text: result.text };

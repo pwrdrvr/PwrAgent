@@ -66,6 +66,8 @@ type DescribeTask = (ref: TaskThread) => {
   status: string; title?: string; model?: string; createdAt?: number; updatedAt?: number;
 };
 
+type LineageOptions = { limit?: number; includeContext?: boolean; latest?: boolean };
+
 export class AssignedAgentStore {
   constructor(private readonly state: StateDb, private readonly alive: (pid: number) => boolean) {}
 
@@ -132,9 +134,12 @@ export class AssignedAgentStore {
     const binding = this.state.raw.prepare("SELECT json_extract(definition, '$.activeSingletonThreadRef') FROM assigned_agents WHERE id = ?")
       .pluck().get(id);
     if (typeof binding !== "string") return;
+    // A fan-out can queue many tasks for the same worker and process.
+    // The wait graph needs only one such dependency per owner.
     const waiting = this.state.raw.prepare(`
       SELECT w.pid, json_extract(a.definition, '$.activeSingletonThreadRef') AS target
-      FROM assigned_waiters w JOIN assigned_agents a ON a.id=w.agent WHERE w.caller=?
+      FROM (SELECT DISTINCT agent, pid FROM assigned_waiters WHERE caller=?) w
+      JOIN assigned_agents a ON a.id=w.agent
       UNION ALL
       SELECT pid, target FROM assigned_isolated_starts WHERE caller=?
       UNION ALL
@@ -148,10 +153,15 @@ export class AssignedAgentStore {
       if (key === caller) throw new Error("Assigned agent dispatch cycle");
       reachable.set(key, { backend, threadId });
     };
+    const owners = new Map<number, boolean>();
     visit(binding);
     for (const [key, ref] of reachable) {
       const rows = waiting.all(key, key, ref.backend, ref.threadId) as { pid: number; target: string | null }[];
-      for (const row of rows) if (row.target && row.pid && this.alive(row.pid)) visit(row.target);
+      for (const { pid, target } of rows) {
+        if (!target || !pid) continue;
+        if (!owners.has(pid)) owners.set(pid, this.alive(pid));
+        if (owners.get(pid)) visit(target);
+      }
     }
   }
 
@@ -364,10 +374,14 @@ export class AssignedAgentStore {
     }
   }
 
-  lineage(selection: TaskActor, title: string, describe: DescribeTask, options: {
-    limit?: number; includeContext?: boolean; latest?: boolean;
-  } = {}) {
+  lineage(selection: TaskActor, title: string, describe: DescribeTask, options: LineageOptions = {}) {
     this.reconcileOwners();
+    // Keep the tree, recent turns, workflow exits and prices on one WAL
+    // snapshot. The deferred read transaction never claims a writer lock.
+    return this.state.raw.transaction(() => this.readLineage(selection, title, describe, options)).deferred();
+  }
+
+  private readLineage(selection: TaskActor, title: string, describe: DescribeTask, options: LineageOptions) {
     const now = Date.now();
     const allTurns = options.includeContext && !options.latest && !selection.turnId;
     const turns = options.includeContext ? this.assignedTurns(selection, allTurns ? -1 : 32) : [];

@@ -351,7 +351,7 @@ it("reconciles abandoned edges once, without changing live tasks or extending in
   }
 });
 
-it.each(["interrupt", "persistence"])("keeps admission until the terminal after a failed %s", async (failure) => {
+it.each(["interrupt", "persistence", "timeout", "cancel"])("keeps admission until the terminal on %s", async (failure) => {
   const { dbPath, tempDir } = createTempStateDb("assigned-abort-");
   const db = StateDb.open(dbPath);
   try {
@@ -376,10 +376,12 @@ it.each(["interrupt", "persistence"])("keeps admission until the terminal after 
       record(edge);
     });
     const service = new DesktopAssignedAgents(host, store);
-    const dispatch = service.dispatch(actor, agent.slug, "Task", {}, "assigned_agent", controller.signal);
+    const workflow = failure === "timeout" || failure === "cancel";
+    const dispatch = service.dispatch(actor, agent.slug, "Task", {}, workflow ? "workflow" : "assigned_agent", controller.signal);
     const outcome = dispatch.catch((error: unknown) => error);
     await accepted.promise;
-    if (failure === "interrupt") controller.abort(new Error("cancel"));
+    if (failure === "timeout") controller.abort("timeout");
+    else if (failure !== "persistence") controller.abort(new Error("cancel"));
     await new Promise<void>((resolve) => setImmediate(resolve));
     if (failure === "interrupt") {
       expect(host.interruptTurn).toHaveBeenCalledTimes(1);
@@ -388,10 +390,18 @@ it.each(["interrupt", "persistence"])("keeps admission until the terminal after 
     expect.soft(send).toBeDefined();
     const peer = store.enqueue(agent.id);
     expect.soft(store.first(agent.id, peer)).toBe(false);
-    send?.({ backend: "codex", notification: { method: "turn/completed", params: {
-      threadId: child.threadId, turnId: child.turnId, turn: { id: child.turnId, status: "completed" },
+    send?.({ backend: "codex", notification: { method: workflow ? "turn/cancelled" : "turn/completed", params: {
+      threadId: child.threadId, turnId: child.turnId, turn: { id: child.turnId, status: workflow ? "cancelled" : "completed" },
     } } } as AgentEvent);
-    expect(await outcome).toMatchObject({ message: expect.stringMatching(failure === "interrupt" ? /cancel/ : /accepted.*disk full/i) });
+    if (failure === "timeout") {
+      expect(await outcome).toBe("timeout");
+      expect(service.lineage(actor)).toMatchObject({ failed: 1, root: { children: [
+        { phase: "failed", error: "The step reached its time limit." },
+      ] } });
+    } else {
+      expect(await outcome).toMatchObject({ message: expect.stringMatching(failure === "persistence" ? /accepted.*disk full/i : /cancel/) });
+      if (failure === "cancel") expect(service.lineage(actor).root.children[0]?.phase).toBe("stopped");
+    }
     expect(store.first(agent.id, peer)).toBe(true);
     if (failure === "interrupt") expect(service.lineage(actor).root.children[0]?.status).toBe("completed");
     expect(send).toBeUndefined();
@@ -546,6 +556,65 @@ it.each(["before acceptance", "after acceptance", "refused"])("models an isolate
     remote.release(remote.enqueue(lead.id, child));
   } finally {
     peer.close();
+    db.close();
+    removeTempStateDbDir(tempDir);
+  }
+});
+
+it("reads the selected turn and its counts at one WAL snapshot across an owner completion", () => {
+  const { dbPath, tempDir } = createTempStateDb("assigned-snapshot-");
+  const db = StateDb.open(dbPath);
+  const peer = StateDb.open(dbPath);
+  try {
+    const reader = new AssignedAgentStore(db, () => true);
+    const writer = new AssignedAgentStore(peer, () => true);
+    const child = { backend: actor.backend, threadId: "reviewer", turnId: "review" };
+    writer.start({ parent: actor, child, roleSlug: "reviewer", title: "Review", startedAt: 1, status: "running" });
+    let completed = false;
+    const read = () => reader.lineage(child, "Review", () => {
+      if (!completed) {
+        writer.finish(child, "failed");
+        completed = true;
+      }
+      return { status: "idle" };
+    }, { includeContext: true });
+    const during = read();
+    expect(completed).toBe(true);
+    expect(during).toMatchObject({ failed: 0, root: { status: "running" }, turns: [{ failed: 0 }] });
+    expect(read()).toMatchObject({ failed: 1, root: { status: "failed" }, turns: [{ failed: 1 }] });
+  } finally {
+    peer.close();
+    db.close();
+    removeTempStateDbDir(tempDir);
+  }
+});
+
+it("checks owner liveness once per admission across repeated waits on the same singleton", () => {
+  const { dbPath, tempDir } = createTempStateDb("assigned-wait-scale-");
+  const db = StateDb.open(dbPath);
+  try {
+    const alive = vi.fn(() => true);
+    const store = new AssignedAgentStore(db, alive);
+    const lead = store.upsert({ ...role, toolAllowlist: [] });
+    const worker = store.upsert({ ...role, slug: "builder", toolAllowlist: [] });
+    const builder = { backend: actor.backend, threadId: "builder" };
+    store.bind(lead, actor);
+    store.bind(worker, builder);
+    const counts: number[] = [];
+    db.raw.transaction(() => {
+      for (const width of [16, 32, 64]) {
+        const tickets = Array.from({ length: width }, () => store.enqueue(worker.id, actor));
+        alive.mockClear();
+        for (let i = 0; i < width; i++) {
+          store.release(store.enqueue(lead.id, { backend: actor.backend, threadId: "caller-" + i }));
+        }
+        counts.push(alive.mock.calls.length);
+        expect(() => store.enqueue(lead.id, builder)).toThrow(/cycle/);
+        for (const ticket of tickets) store.release(ticket);
+      }
+    })();
+    expect(counts).toEqual([16, 32, 64]);
+  } finally {
     db.close();
     removeTempStateDbDir(tempDir);
   }

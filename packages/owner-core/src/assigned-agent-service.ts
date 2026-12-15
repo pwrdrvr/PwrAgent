@@ -77,7 +77,9 @@ export class AssignedAgentService {
         signal.throwIfAborted();
         const result = await host.run(agent, thread);
         if (result !== "busy") return result;
-        // Only a proven pre-admission refusal may be retried.
+        // A competing turn can now leave context on the refused thread.
+        // Only a singleton may reuse it after that work finishes.
+        if (agent.mode === "isolated") thread = undefined;
         await host.wait(signal);
       }
     } finally {

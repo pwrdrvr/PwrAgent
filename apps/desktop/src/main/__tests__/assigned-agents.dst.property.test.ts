@@ -232,3 +232,27 @@ it("bounds the first response for wide workflow runs, including late failures in
       failed: 1, live: 1, runs: [{ runId: "run", tasks: size, costMicros: size * 3, failed: 1, live: 1 }] });
   }
 });
+
+it("never retries an isolated dispatch in a thread claimed by competing work", async () => {
+  const agent: AssignedAgent = {
+    slug: "review", id: "1", name: "Review", scope: "profile", description: "", mode: "isolated",
+    defaultBackend: "codex", defaultModel: "test", defaultReasoningEffort: "low", updatedAt: 1, createdAt: 1,
+  };
+  const unexpected = (): never => { throw new Error("Isolated workers do not use singleton tickets"); };
+  const service = new AssignedAgentService({
+    get: () => agent, enqueue: unexpected, first: unexpected, release: unexpected, bind: unexpected,
+  });
+  let created = 0;
+  const attempts: string[] = [];
+  const result = await service.dispatch("review", undefined, {
+    prepare: async () => {}, active: async () => true, busy: () => false, wait: async () => {},
+    create: async () => thread("worker-" + ++created),
+    run: async (_, ref) => {
+      attempts.push(ref.threadId);
+      if (attempts.length === 1) return "busy";
+      return { ...ref, turnId: "accepted", text: "OK" };
+    },
+  }, new AbortController().signal);
+  expect(attempts).toEqual(["worker-1", "worker-2"]);
+  expect(result.threadId).toBe("worker-2");
+});

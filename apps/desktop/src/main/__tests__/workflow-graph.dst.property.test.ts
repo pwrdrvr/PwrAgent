@@ -345,3 +345,24 @@ it("never advertises a successful exit when its terminal commit fails", async ()
   expect(result.exit).toBeUndefined();
   expect(f.latest().exit).toBeUndefined();
 });
+
+it("propagates deadline expiry to remaining fan-out workers even before the timer fires", async () => {
+  const g = graph({ id: "batch", type: "foreach", items: "input.jobs", timeoutMs: 10, concurrency: 2,
+    failure: "collect", action: { type: "tool", name: "job", args: { index: "$item" } } });
+  g.inputs.jobs = "array";
+  g.edges.push({ from: "batch", port: "partial", exit: "partial" });
+  const first = Promise.withResolvers<void>();
+  let now = 0;
+  let reason: unknown;
+  const f = fixture([g], { now: () => now, action: async (_, args, signal) => {
+    if (args.index === 0) return first.promise;
+    now = 10;
+    first.resolve();
+    return new Promise<void>((resolve) => signal.addEventListener("abort", () => {
+      reason = signal.reason;
+      resolve();
+    }));
+  } });
+  expect(await f.run({ jobs: [0, 1, 2] })).toMatchObject({ status: "failed", error: "timeout" });
+  expect(reason).toBe("timeout");
+});

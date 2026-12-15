@@ -352,18 +352,17 @@ export class WorkflowEngine {
         try {
           const result = await Promise.race([
             this.execute(f, node, prepared, combined),
-            this.ports.sleep(remaining, combined).then(() => {
-              local.abort("timeout");
-              throw new Error("timeout");
-            }),
+            this.ports.sleep(remaining, combined).then(() => { throw new Error("timeout"); }),
           ]);
           signal.throwIfAborted();
-          if (this.ports.now() >= f.step.deadline) {
-            local.abort("timeout");
-            throw new Error("timeout");
-          }
+          if (this.ports.now() >= f.step.deadline) throw new Error("timeout");
           run.status = "running";
           this.finish(run, result);
+        } catch (error) {
+          // A fan-out worker can observe expiry before the timer fires.
+          // Give its still-running siblings the same deadline reason.
+          if (error instanceof Error && error.message === "timeout") local.abort("timeout");
+          throw error;
         } finally {
           local.abort();
         }
