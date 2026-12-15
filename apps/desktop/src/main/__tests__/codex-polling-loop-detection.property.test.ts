@@ -235,6 +235,33 @@ describe("Codex empty and short-lived wait/write_stdin polling detection propert
     ));
   });
 
+  it("breaks an empty write_stdin streak when a late yield arrives with nonempty output", () => {
+    const detector = new MonitorJobSuggestionDetector();
+    const second: MonitorJobObservation = {
+      backend: "codex",
+      threadId: "thread-1",
+      turnId: "turn-1",
+      invocationId: "second",
+      toolName: "write_stdin",
+      category: "polling",
+      normalizedCommand: "poll session b",
+      observedAt: 1_000_020,
+      outputChars: 48,
+      emptyPollOutput: true,
+    };
+    expect(detector.observeWithReason({
+      ...second, invocationId: "first", observedAt: 1_000_010, yieldTimeMs: 1,
+    })).toBeUndefined();
+    expect(detector.observeWithReason(second)).toBeUndefined();
+    expect(detector.observeWithReason({
+      ...second, observedAt: 1_000_030, yieldTimeMs: 1, outputChars: 200, emptyPollOutput: false,
+    })).toBeUndefined();
+    // The next empty poll starts a new streak even though the first two reports looked empty.
+    expect(detector.observeWithReason({
+      ...second, invocationId: "third", observedAt: 1_000_040, yieldTimeMs: 1,
+    })).toBeUndefined();
+  });
+
   it("matches the full-history tight-and-sustained polling oracle across arbitrary event streams", () => {
     type Step =
       | {
@@ -282,7 +309,8 @@ describe("Codex empty and short-lived wait/write_stdin polling detection propert
         let lastInvocationId: string | undefined;
         const seen = new Set<string>();
         const checksByKey = new Map<string, number[]>();
-        const emptyStreakByKey = new Map<string, { count: number; tiny: number; lastAt: number }>();
+        type Poll = { id: string; at: number; empty: boolean; yieldTimeMs: number | undefined };
+        const pollsSinceWork = new Map<string, Poll[]>();
 
         for (let index = 0; index < steps.length; index += 1) {
           const step = steps[index]!;
@@ -301,7 +329,7 @@ describe("Codex empty and short-lived wait/write_stdin polling detection propert
             };
             const actual = detector.observeWithReason(obs);
             if (!suggested) {
-              emptyStreakByKey.clear();
+              pollsSinceWork.clear();
             }
             expect(actual).toBeUndefined();
             continue;
@@ -331,34 +359,43 @@ describe("Codex empty and short-lived wait/write_stdin polling detection propert
           };
 
           let expected: MonitorJobSuggestionKind | undefined;
-          if (!suggested && !seen.has(invocationId)) {
+          const polls = pollsSinceWork.get(normalizedCommand) ?? [];
+          const latest = polls.at(-1);
+          const isNew = !seen.has(invocationId);
+          if (isNew) {
             seen.add(invocationId);
-            const key = `turn-1:${normalizedCommand}`;
-            const largeYield = step.yieldTimeMs !== undefined && step.yieldTimeMs > 5_000;
-            const tinyYield = step.yieldTimeMs !== undefined && step.yieldTimeMs <= 1_000;
-            if (!step.empty || largeYield) {
-              emptyStreakByKey.delete(key);
-            } else {
-              const prev = emptyStreakByKey.get(key);
-              const continues = prev !== undefined && now - prev.lastAt >= 0 && now - prev.lastAt <= 15_000;
-              const next = continues
-                ? { count: prev.count + 1, tiny: tinyYield ? prev.tiny + 1 : 0, lastAt: now }
-                : { count: 1, tiny: tinyYield ? 1 : 0, lastAt: now };
-              emptyStreakByKey.set(key, next);
-              if (next.tiny >= 2 || next.count >= 3) {
-                expected = "tight-poll";
-                suggested = true;
-              }
-            }
-            if (!expected) {
-              const history = (checksByKey.get(key) ?? []).filter((time) => now - time <= 10 * 60_000);
-              history.push(now);
-              checksByKey.set(key, history);
+            polls.push({ id: invocationId, at: now, empty: step.empty, yieldTimeMs: step.yieldTimeMs });
+            pollsSinceWork.set(normalizedCommand, polls);
+            const checks = checksByKey.get(normalizedCommand) ?? [];
+            checks.push(now);
+            checksByKey.set(normalizedCommand, checks);
+          } else if (latest?.id === invocationId) {
+            // Reconcile reports in place. Identical duplicates do nothing, nonempty
+            // evidence wins, and only the first known yield belongs to this poll.
+            latest.empty &&= step.empty;
+            latest.yieldTimeMs ??= step.yieldTimeMs;
+          }
+
+          // Walk distinct polls backwards using their original observation times.
+          const streak: Poll[] = [];
+          for (let i = polls.length - 1; i >= 0; i -= 1) {
+            const poll = polls[i]!;
+            const newer = polls[i + 1];
+            if (!poll.empty || (poll.yieldTimeMs ?? 0) > 5_000) break;
+            if (newer && newer.at - poll.at > 15_000) break;
+            streak.push(poll);
+          }
+          if (!suggested) {
+            if (streak.length >= 3
+              || (streak.length === 2 && streak.every((poll) => (poll.yieldTimeMs ?? Infinity) <= 1_000))) {
+              expected = "tight-poll";
+            } else if (isNew) {
+              const history = checksByKey.get(normalizedCommand)!.filter((time) => now - time <= 10 * 60_000);
               if (history.length >= 3 && now - history[0]! >= 30_000) {
                 expected = "sustained-poll";
-                suggested = true;
               }
             }
+            suggested = expected !== undefined;
           }
 
           expect(detector.observeWithReason(obs)).toBe(expected);

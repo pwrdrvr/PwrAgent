@@ -189,22 +189,21 @@ export class MonitorJobSuggestionDetector {
     if (state.suggested) return undefined;
     const ciWait = isCiWaitCommand(record.normalizedCommand ?? "");
     const signal = pollingSignal(record);
+    const isEmpty = record.emptyPollOutput
+      ?? (record.outputChars === undefined ? undefined : record.outputChars === 0);
     if (state.seen.has(record.invocationId)) {
-      // Allow a later Code Mode observation for the same invocationId to
-      // enrich a streak that was first observed via a bare functionCallOutput
-      // without yield_time_ms.
-      if (
-        signal
-        && record.yieldTimeMs !== undefined
-        && isWaitOrWriteStdinPoll(record)
-      ) {
+      // A second report can refine the latest poll, never add a check or move its timestamp.
+      if (signal && isWaitOrWriteStdinPoll(record)) {
         const key = `${record.turnId}:${signal}`;
         const streak = state.emptyStreaks.get(key);
-        if (
-          streak
-          && streak.lastInvocationId === record.invocationId
-          && !streak.lastHadYieldTimeMs
-        ) {
+        if (streak?.lastInvocationId !== record.invocationId) return undefined;
+        // Positive output evidence overrides a provisional empty result. Missing
+        // output metadata still permits a yield-only Code Mode update.
+        if (isEmpty === false) {
+          state.emptyStreaks.delete(key);
+          return undefined;
+        }
+        if (!streak.lastHadYieldTimeMs && record.yieldTimeMs !== undefined) {
           if (record.yieldTimeMs > TIGHT_POLL_SHORT_YIELD_MS) {
             state.emptyStreaks.delete(key);
             return undefined;
@@ -244,9 +243,6 @@ export class MonitorJobSuggestionDetector {
     if (state.seen.size > 100) state.seen.delete(state.seen.values().next().value!);
     const key = `${record.turnId}:${signal}`;
     if (isWaitOrWriteStdinPoll(record)) {
-      const isEmpty =
-        record.emptyPollOutput === true
-        || (record.emptyPollOutput === undefined && record.outputChars === 0);
       const yieldTimeMs = record.yieldTimeMs;
       const isLargeYield =
         yieldTimeMs !== undefined && yieldTimeMs > TIGHT_POLL_SHORT_YIELD_MS;
