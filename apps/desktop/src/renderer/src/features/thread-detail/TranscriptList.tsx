@@ -185,7 +185,7 @@ type TranscriptListProps = {
     | "readTranscriptAudio"
     | "readTranscriptPdf"
     | "renderTranscriptPdfCover"
-  > & Partial<Pick<DesktopApi, "readMcpApp" | "callMcpAppTool" | "readAppMetadata" | "approveGuardianDeniedAction" | "normalizeImageForUpload" | "platform">>;
+  > & Partial<Pick<DesktopApi, "readMcpApp" | "callMcpAppTool" | "readAppMetadata" | "approveGuardianDeniedAction" | "normalizeImageForUpload" | "platform" | "openSubAgentTranscriptWindow">>;
   directoryPaths?: string[];
   entries: AppServerThreadEntry[];
   error?: string;
@@ -2278,6 +2278,8 @@ export function TranscriptList(props: TranscriptListProps) {
               // preparing images belong to the request they came from.
               key={props.pendingUserInput.requestId}
               busy={props.pendingRequestBusy}
+              desktopApi={props.desktopApi}
+              threadLinkSource={props.threadLinkSource}
               imagesUnavailableReason={props.pendingUserInputImagesUnavailableReason}
               normalizeImageForUpload={props.desktopApi?.normalizeImageForUpload}
               state={props.pendingUserInput}

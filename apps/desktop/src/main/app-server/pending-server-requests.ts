@@ -45,17 +45,36 @@ export class PendingServerRequests extends Map<string, PendingServerRequest> {
     return this.requestsByIdentity.get(JSON.stringify([backend, threadId, "turn", turnId]));
   }
 
+  /**
+   * Requests a sub-agent raised that wait on another thread, found by the
+   * sub-agent's thread or by the thread they wait on. Either one closing
+   * leaves nobody able to answer.
+   */
+  forSubAgentThread(backend: AppServerBackendKind, threadId: string): Set<string> {
+    return new Set([
+      ...this.requestsByIdentity.get(JSON.stringify([backend, threadId, "sub-agent"])) ?? [],
+      ...this.requestsByIdentity.get(JSON.stringify([backend, threadId, "sub-agent-owner"])) ?? [],
+    ]);
+  }
+
   private requestKeys(pending: PendingServerRequest): string[] {
     const { notification, owner } = pending;
-    if (notification.method !== "mcpServer/elicitation/request") return [];
+    const elicitation = notification.method === "mcpServer/elicitation/request";
+    // An answerable request outlives its turn; only an MCP elicitation, or a
+    // request a sub-agent raised, ends with the turn that raised it.
+    if (!elicitation && !pending.subAgent) return [];
     const { requestId, serverName, elicitationId } = notification.params;
     const backend = owner?.backend ?? pending.backend;
     const threadId = owner?.threadId ?? notification.params.threadId;
     const turnId = owner ? owner.turnId : notification.params.turnId;
-    const keys = notification.params.mode === "url"
+    const keys = elicitation && notification.params.mode === "url"
       ? completionKeys(backend, threadId, { requestId, serverName, elicitationId: owner?.elicitationId ?? elicitationId }, true)
       : [];
     if (turnId) keys.push(JSON.stringify([backend, threadId, "turn", turnId]));
+    if (pending.subAgent) {
+      keys.push(JSON.stringify([backend, threadId, "sub-agent"]));
+      keys.push(JSON.stringify([pending.backend, notification.params.threadId, "sub-agent-owner"]));
+    }
     return keys;
   }
 

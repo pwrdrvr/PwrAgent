@@ -28,6 +28,7 @@ import {
   type AppServerTurnInputItem,
   type AppServerBackendKind,
   type CodexNativeSubAgentSummary,
+  type PendingRequestSubAgentOrigin,
   type ThreadExecutionMode,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import {
@@ -199,6 +200,7 @@ import {
   readCodexNativeAgentState,
   readCodexNativeSubAgentCalls,
   reliableSubAgentCompletionBoundary,
+  resolveCodexNativeSubAgentRequestOwner,
   truncateSubAgentText,
 } from "./codex-native-subagents";
 import { CodexNativeSubAgentActivityTracker } from "./codex-native-subagent-activity";
@@ -889,6 +891,38 @@ export class SubAgentMonitorService {
       const held = this.liveCodexNativeSubAgentUsage.get(parent)?.get(monitorId);
       if (held) yield held.lines;
     }
+  }
+
+  /**
+   * The visible thread a request a native worker raised waits on, or
+   * undefined for a thread that is not a known worker. Synchronous, so the
+   * request is registered before any later event can end the worker's turn.
+   */
+  codexNativeSubAgentRequestOwner(threadId: string): string | undefined {
+    return resolveCodexNativeSubAgentRequestOwner(threadId, this.codexNativeSubAgentParents);
+  }
+
+  /** Who to name on a native worker's request card. Reads only; it writes nothing. */
+  async describeCodexNativeSubAgent(threadId: string, ownerThreadId: string): Promise<PendingRequestSubAgentOrigin> {
+    const monitorId = codexNativeSubAgentId(threadId);
+    const readCard = async (cardThreadId: string) => await this.context.stores.subAgents
+      .getThreadSubAgent({ backend: "codex", threadId: cardThreadId, monitorId })
+      .catch(() => undefined);
+    // A worker's card lives on the thread that spawned it, or on the visible
+    // owner when a listing grouped it there.
+    const directParentThreadId = this.codexNativeSubAgentParents.get(threadId);
+    const card = (directParentThreadId ? await readCard(directParentThreadId) : undefined)
+      ?? (directParentThreadId !== ownerThreadId ? await readCard(ownerThreadId) : undefined);
+    const task = card && !isCodexNativeSubAgentPlaceholderTask(card.task, threadId)
+      ? card.displayTitle ?? card.task
+      : undefined;
+    const label = card?.agentName ?? task;
+    return {
+      kind: "codex-native",
+      threadId,
+      ...(label ? { label } : {}),
+      ...(card?.agentRole ? { role: card.agentRole } : {}),
+    };
   }
 
   /** Records the parent a thread listing grouped a native worker under. */

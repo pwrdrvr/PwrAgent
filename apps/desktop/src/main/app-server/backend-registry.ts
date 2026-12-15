@@ -299,6 +299,7 @@ import {
   type AppServerPendingThreadStartPhase,
   type AppServerPendingThreadStartReport,
   type AppServerPendingRequestNotification,
+  type PendingRequestSubAgentOrigin,
   type AppServerReadThreadRequest,
   type AppServerReadThreadResponse,
   type AppServerThreadAutoCompactionStatus,
@@ -26136,18 +26137,37 @@ export class DesktopBackendRegistry {
       });
       return reviewDecline;
     }
-    const routedRequest = managedReview
+    // A Codex native worker has no navigation row and its transcript window
+    // takes no answers, so its request waits on the visible thread that owns
+    // it. The answer still resolves the worker's own request. Handoff and
+    // instance threads are ordinary threads and keep their own requests.
+    const subAgentOwnerThreadId = !managedReview && backend === "codex"
+      ? this.subAgentMonitorService.codexNativeSubAgentRequestOwner(request.params.threadId)
+      : undefined;
+    const routedThread = managedReview
+      ? { threadId: managedReview.parentThreadId, turnId: managedReview.turnId }
+      : subAgentOwnerThreadId
+        ? {
+            threadId: subAgentOwnerThreadId,
+            turnId: this.context.turnState.activeTurnIdForThread({ backend, threadId: subAgentOwnerThreadId }) ?? null,
+          }
+        : undefined;
+    const subAgentOrigin: PendingRequestSubAgentOrigin | undefined = subAgentOwnerThreadId
+      ? { kind: "codex-native", threadId: request.params.threadId }
+      : undefined;
+    const routedRequest = routedThread
       ? {
           ...request,
           params: {
             ...request.params,
-            threadId: managedReview.parentThreadId,
-            turnId: managedReview.turnId,
+            threadId: routedThread.threadId,
+            turnId: routedThread.turnId,
+            ...(subAgentOrigin ? { subAgent: subAgentOrigin } : {}),
           },
         } as AppServerPendingRequestNotification
       : request;
     // Elicitation IDs belong to the child server. The parent card is resolved by request ID.
-    if (managedReview && request.method === "mcpServer/elicitation/request" && request.params.mode === "url") {
+    if (routedThread && request.method === "mcpServer/elicitation/request" && request.params.mode === "url") {
       delete routedRequest.params.elicitationId;
     }
     const routedBackend = managedReview?.parentBackend ?? backend;
@@ -26160,6 +26180,15 @@ export class DesktopBackendRegistry {
         reviewBackend: managedReview.backend,
         reviewThreadId: managedReview.reviewThreadId,
         turnId: managedReview.turnId,
+      });
+    }
+    if (subAgentOwnerThreadId) {
+      backendRegistryLog.info("Codex sub-agent request routed to its visible thread", {
+        method: request.method,
+        parentThreadId: subAgentOwnerThreadId,
+        requestId: request.params.requestId,
+        subAgentThreadId: request.params.threadId,
+        subAgentTurnId: request.params.turnId,
       });
     }
 
@@ -26175,10 +26204,11 @@ export class DesktopBackendRegistry {
     let cancelElicitation: (() => void) | undefined;
     const response = await new Promise<SubmitServerRequestRequest["response"]>((resolve, reject) => {
       const pending: PendingServerRequest = {
-        ...(managedReview ? { owner: {
+        ...(routedThread ? { owner: {
           backend, threadId: request.params.threadId, turnId: request.params.turnId ?? undefined,
           ...(typeof request.params.elicitationId === "string" ? { elicitationId: request.params.elicitationId } : {}),
         } } : {}),
+        ...(subAgentOrigin ? { subAgent: true as const } : {}),
         backend: routedBackend,
         notification: routedRequest,
         resolve,
@@ -26197,10 +26227,21 @@ export class DesktopBackendRegistry {
         signal.addEventListener("abort", cancelElicitation, { once: true });
       }
 
-      void this.emit({
-        backend: routedBackend,
-        notification: routedRequest as AppServerNotification,
-      }).catch((error) => {
+      void (async () => {
+        // The request is registered before its card is named, so a worker
+        // whose turn ends meanwhile still withdraws it.
+        if (subAgentOwnerThreadId && subAgentOrigin) {
+          const origin = await this.subAgentMonitorService
+            .describeCodexNativeSubAgent(request.params.threadId, subAgentOwnerThreadId)
+            .catch(() => subAgentOrigin);
+          if (this.pendingServerRequests.get(key) !== pending) return;
+          pending.notification = { ...routedRequest, params: { ...routedRequest.params, subAgent: origin } };
+        }
+        await this.emit({
+          backend: routedBackend,
+          notification: pending.notification as AppServerNotification,
+        });
+      })().catch((error) => {
         backendRegistryLog.error(
           "failed to publish pending server request; keeping request pending",
           {
@@ -29435,6 +29476,8 @@ export class DesktopBackendRegistry {
       }
       // An MCP elicitation cannot keep its provider turn alive after that
       // turn ends. Retaining it lets a later read resurrect the ended turn.
+      // Nor can a request a sub-agent raised on another thread: its card
+      // would answer a turn that is gone.
       // A turn the operator did not stop ended on the agent's own word, so
       // they may still be looking for a card the agent pointed them at.
       const completedTurnStatus = readRecord(readRecord(event.notification.params)?.turn)?.status;
@@ -29450,7 +29493,7 @@ export class DesktopBackendRegistry {
             if (String(request.params.requestId).startsWith(FORGE_TOOL_REQUEST_ID_PREFIX)) withdrawnForgeApprovals.push(request);
           }
         }
-        await this.settleMcpRequests(withdrawn, { action: "cancel", content: null, _meta: null });
+        await this.settlePendingRequests(withdrawn, ({ notification }) => buildHeadlessAutomationRequestCancelResponse(notification));
       }
       delivery.withdrawnForgeApprovals = withdrawnForgeApprovals;
     }
@@ -29835,7 +29878,10 @@ export class DesktopBackendRegistry {
     });
   }
 
-  private async settleMcpRequests(keys: ReadonlySet<string>, response: SubmitServerRequestRequest["response"]): Promise<void> {
+  private async settlePendingRequests(
+    keys: ReadonlySet<string>,
+    response: SubmitServerRequestRequest["response"] | ((pending: PendingServerRequest) => SubmitServerRequestRequest["response"]),
+  ): Promise<void> {
     const resolved: PendingServerRequest[] = [];
     const uncovered = new Map<string, PendingServerRequest>();
     for (const key of keys) {
@@ -29852,7 +29898,7 @@ export class DesktopBackendRegistry {
       resolved.push(pending);
     }
     // Remove the whole batch before resolving any provider promises or notifying listeners.
-    for (const pending of resolved) pending.resolve(response);
+    for (const pending of resolved) pending.resolve(typeof response === "function" ? response(pending) : response);
     for (const { backend, notification } of resolved) {
       const { threadId, turnId, requestId } = notification.params;
       await this.emit({ backend, notification: { method: "serverRequest/resolved", params: {
@@ -29871,7 +29917,23 @@ export class DesktopBackendRegistry {
     const { event } = delivery;
     if (event.notification.method === "mcpServer/elicitation/complete") {
       const { params } = event.notification;
-      await this.settleMcpRequests(this.pendingServerRequests.completions(event.backend, params.threadId, params), { action: "accept" });
+      await this.settlePendingRequests(this.pendingServerRequests.completions(event.backend, params.threadId, params), { action: "accept" });
+      return;
+    }
+    const method: string = event.notification.method;
+    const params = readRecord(event.notification.params);
+    const unloadedThreadId = typeof params?.threadId === "string"
+      && (method === "thread/closed"
+        || (method === "thread/status/changed" && readStatusType(params.status) === "notLoaded"))
+      ? params.threadId
+      : undefined;
+    if (unloadedThreadId) {
+      // A sub-agent's request waiting on another thread has nobody to answer
+      // it once either thread unloads; release the sub-agent.
+      const withdrawn = this.pendingServerRequests.forSubAgentThread(event.backend, unloadedThreadId);
+      if (withdrawn.size > 0) {
+        await this.settlePendingRequests(withdrawn, ({ notification }) => buildHeadlessAutomationRequestCancelResponse(notification));
+      }
       return;
     }
     if (event.notification.method === "serverRequest/resolved") {

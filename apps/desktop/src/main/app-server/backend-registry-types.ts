@@ -608,6 +608,12 @@ export type LiveCodexToolItem = { turnId: string; itemType: string; turnEnded?: 
 
 export type PendingServerRequest = {
   owner?: { backend: AppServerBackendKind; threadId: string; turnId?: string; elicitationId?: string };
+  /**
+   * A sub-agent raised it on `owner`, and it waits on the thread that owns
+   * that sub-agent. It ends with the sub-agent's turn, or when either thread
+   * closes.
+   */
+  subAgent?: true;
   backend: AppServerBackendKind;
   notification: AppServerPendingRequestNotification;
   resolve: (response: SubmitServerRequestRequest["response"]) => void;

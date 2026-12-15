@@ -1,8 +1,10 @@
 import type {
   AppServerToolRequestUserInputNotification,
   AppServerToolRequestUserInputResponse,
+  PendingRequestSubAgentOrigin,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import { questionnairePreview } from "@pwragent/shared/questionnaire-preview";
+import { readPendingRequestSubAgent } from "./pending-approval-model";
 
 export type PendingQuestionnaireOption = {
   key: string;
@@ -71,6 +73,8 @@ export type PendingQuestionnaireState = {
   answers: Array<PendingQuestionnaireAnswer | null>;
   /** Screenshots across every question, in the order they were added. */
   images?: PendingQuestionnaireImage[];
+  /** The sub-agent that asked, when the question waits on the thread that owns it. */
+  subAgent?: PendingRequestSubAgentOrigin;
 };
 
 export function createQuestionnaireState(
@@ -124,6 +128,7 @@ export function createQuestionnaireState(
   if (questions.length === 0) {
     return undefined;
   }
+  const subAgent = readPendingRequestSubAgent(request.params.subAgent);
 
   return {
     method: request.method,
@@ -131,6 +136,7 @@ export function createQuestionnaireState(
     threadId: request.params.threadId,
     ...(request.params.turnId ? { turnId: request.params.turnId } : {}),
     ...(request.params.itemId ? { itemId: request.params.itemId } : {}),
+    ...(subAgent ? { subAgent } : {}),
     questions,
     currentIndex: 0,
     phase: "answering",

@@ -2012,6 +2012,7 @@ export class ClaudeBackend {
           onToolDenied: this.options.tokenMiser
             ? (toolUseId) => { void this.options.tokenMiser?.discardBashCommand(threadId, toolUseId).catch(() => {}); }
             : undefined,
+          describeSubAgent: (agentId) => current.tasks.describeSubAgent(agentId),
           request: this.options.request,
           cancelRequest: (requestId, turnId) => this.options.cancelRequest(threadId, turnId, requestId),
         }),
