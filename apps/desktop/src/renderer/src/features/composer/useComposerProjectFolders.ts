@@ -104,13 +104,13 @@ function useLaunchpadFolderNotice(
         title: "Folder not found",
         message: `${launchpadBranchStatusDirectoryLabel} isn't at ${tildifyPath(launchpadDirectoryMissingPath)} anymore.`,
         detail: canMoveMissingLaunchpadProject
-          ? "Move or relink the project to start threads here. Other machines can still start threads in it."
+          ? "Point PwrAgent at where the folder lives now to start threads here. Other machines can still start threads in it."
           : "Other machines can still start threads in it.",
         tone: "warning",
         ...(canMoveMissingLaunchpadProject
           ? {
             actions: [{
-              label: "Move or Relink…",
+              label: "Locate Folder…",
               tone: "primary" as const,
               onClick: () => moveMissingLaunchpadProjectRef.current?.(),
             }],

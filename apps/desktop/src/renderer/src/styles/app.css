@@ -11340,7 +11340,7 @@ button.stack-display__thread,
 }
 
 /* A checkout gone from disk: the eyebrow names it, and this row says what
-   still works and offers Move or Relink…. Tone sits on the border and the
+   still works and offers Locate Folder…. Tone sits on the border and the
    eyebrow, never a full warning fill. */
 .project-card__eyebrow--missing {
   color: var(--status-warning-text);
@@ -11383,6 +11383,7 @@ button.stack-display__thread,
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  white-space: nowrap;
 }
 
 .project-card__section {

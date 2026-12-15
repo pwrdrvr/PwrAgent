@@ -258,7 +258,6 @@ export function MoveProjectDialog(props: Props) {
     }
     : undefined;
 
-  const verb = mode === "move" ? "Move" : "Relink";
   return createPortal(
     <div className="rename-thread-backdrop" role="presentation">
       <section
@@ -272,7 +271,7 @@ export function MoveProjectDialog(props: Props) {
         tabIndex={-1}
       >
         <header className="move-project-dialog__header">
-          <h2 id={titleId}>Move or Relink Project</h2>
+          <h2 id={titleId}>{sourceExists ? "Move Project" : "Locate Project"}</h2>
           {repositoryKey ? (
             <p className="move-project-dialog__identity">{repositoryKey}</p>
           ) : null}
@@ -296,7 +295,7 @@ export function MoveProjectDialog(props: Props) {
           <div className="move-project-dialog__result" role="status">
             <span className="move-project-dialog__result-title">
               <CheckIcon size={14} aria-hidden="true" />
-              {result.mode === "move" ? "Moved" : "Relinked"} to {tildifyPath(result.targetPath)}
+              {result.mode === "move" ? "Moved" : "Updated"} to {tildifyPath(result.targetPath)}
             </span>
             {resultLines(result).length > 0 ? (
               <ul>
@@ -307,7 +306,7 @@ export function MoveProjectDialog(props: Props) {
         ) : (
           <>
             <div
-              aria-label="Move or relink"
+              aria-label="Project location mode"
               className="move-project-dialog__modes workspace-handoff-dialog__strategy-list"
               role="radiogroup"
               onKeyDown={onModeKeyDown}
@@ -322,8 +321,8 @@ export function MoveProjectDialog(props: Props) {
                 type="button"
                 onClick={() => chooseMode("move")}
               >
-                <span className="workspace-handoff-dialog__strategy-title">Move</span>
-                <span>Move the folder on disk and repair its worktrees.</span>
+                <span className="workspace-handoff-dialog__strategy-title">Move folder</span>
+                <span>Move files on disk to a new path and repair worktrees.</span>
               </button>
               <button
                 aria-checked={mode === "relink"}
@@ -335,14 +334,14 @@ export function MoveProjectDialog(props: Props) {
                 type="button"
                 onClick={() => chooseMode("relink")}
               >
-                <span className="workspace-handoff-dialog__strategy-title">Relink</span>
-                <span>The folder already moved. Point the project at it.</span>
+                <span className="workspace-handoff-dialog__strategy-title">Already moved</span>
+                <span>Leave files where they are and point this project at an existing folder.</span>
               </button>
             </div>
             <fieldset className="move-project-dialog__body" disabled={busy}>
               <div className="move-project-dialog__field">
                 <label className="move-project-dialog__field-label" htmlFor={destinationId}>
-                  New location
+                  {mode === "move" ? "New location" : "Existing folder"}
                 </label>
                 <div className="move-project-dialog__destination">
                   <input
@@ -380,8 +379,8 @@ export function MoveProjectDialog(props: Props) {
                   {trimmed && !usable
                     ? "Enter a full path, starting with / or ~."
                     : mode === "move"
-                      ? "The project folder moves to this path. Choose Folder… places it inside the folder you pick."
-                      : "The checkout that has this project now."}
+                      ? "The folder moves to this path. Choose Folder… places it inside the folder you pick."
+                      : "Pick the existing folder on disk that holds this project now."}
                 </p>
               </div>
               {suggestions.length > 0 ? (
@@ -469,7 +468,9 @@ export function MoveProjectDialog(props: Props) {
                 disabled={!canSubmit}
                 onClick={() => void submit()}
               >
-                {busy ? `${verb === "Move" ? "Moving" : "Relinking"}…` : `${verb} Project`}
+                {busy
+                  ? mode === "move" ? "Moving…" : "Updating…"
+                  : mode === "move" ? "Move Project" : "Update Location"}
               </button>
             </>
           )}

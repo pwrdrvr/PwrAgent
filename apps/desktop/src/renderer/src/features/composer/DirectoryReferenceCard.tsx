@@ -465,7 +465,7 @@ export function DirectoryReferenceCard(props: {
       {target.missing ? (
         <div className="directory-reference-card__warning">
           This folder isn't on this machine anymore.
-          {props.onMoveProject ? " Move or relink the project to keep working in it here." : null}
+          {props.onMoveProject ? " Locate it to keep working in it here." : null}
           {" "}Threads on other machines can still start in it.
         </div>
       ) : null}
@@ -477,7 +477,7 @@ export function DirectoryReferenceCard(props: {
             onClick={props.onMoveProject}
           >
             <HandoffIcon size={13} aria-hidden="true" />
-            <span>Move or Relink…</span>
+            <span>Locate Folder…</span>
           </button>
         ) : null}
         <button
