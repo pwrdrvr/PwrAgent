@@ -22265,7 +22265,10 @@ export class DesktopBackendRegistry {
       if (this.closed || revision !== this.codexModelProviderRevision) return;
       if (this.codexBackendSummary) {
         try {
-          if ((await this.refreshAndPublishCodexProviderCatalogs()).published) return;
+          if ((await this.refreshAndPublishCodexProviderCatalogs()).published) {
+            await this.publishOpenCodeOnlyProviderCatalogs(revision);
+            return;
+          }
         } catch (error) {
           backendRegistryLog.warn("Codex model list unavailable after a model provider change", {
             error: error instanceof Error ? error.message : String(error),
@@ -22283,10 +22286,30 @@ export class DesktopBackendRegistry {
         }
       }
       if (this.closed || revision !== this.codexModelProviderRevision) return;
+      await this.publishOpenCodeOnlyProviderCatalogs(revision);
       await this.emitCodexProviderStatusUpdated();
     });
     this.codexModelProviderPublication = publication.catch(() => undefined);
     return publication;
+  }
+
+  /**
+   * Discover OpenCode-only providers (skipped by Codex's `listModelOptions`)
+   * after a config save and notify windows/peers to re-read OpenCode's
+   * summary once invalidation and discovery have settled.
+   */
+  private async publishOpenCodeOnlyProviderCatalogs(revision: number): Promise<void> {
+    const openCodeOnly = this.resolveCodexModelProvidersFn().filter((provider) =>
+      providerRunsOnHarness(provider, "opencode") && !providerRunsOnHarness(provider, "codex"),
+    );
+    if (openCodeOnly.length > 0) {
+      await this.codexModelProviderCatalog?.discoverProviders(openCodeOnly).catch(() => undefined);
+    }
+    if (this.closed || revision !== this.codexModelProviderRevision) return;
+    await this.emit({
+      backend: "acp:opencode",
+      notification: { method: "backend/providerStatus/updated", params: { backend: "acp:opencode" } },
+    });
   }
 
   /**

@@ -90,6 +90,13 @@ describe("per-provider harnesses properties", () => {
         }
 
         const codexOnly = filterProvidersForHarness(validated, "codex");
+        const openCodeOnly = filterProvidersForHarness(validated, "opencode");
+        expect(codexOnly.map((entry) => entry.id)).toEqual(
+          validated.filter((entry) => providerRunsOnHarness(entry, "codex")).map((entry) => entry.id),
+        );
+        expect(openCodeOnly.map((entry) => entry.id)).toEqual(
+          validated.filter((entry) => providerRunsOnHarness(entry, "opencode")).map((entry) => entry.id),
+        );
         const overrides = buildCodexModelProviderConfigOverrides(validated, keys);
         for (const provider of validated) {
           const hasOverride = overrides.some((line) => line.startsWith(`model_providers.${provider.id}.`));
@@ -97,6 +104,18 @@ describe("per-provider harnesses properties", () => {
         }
       },
     ));
+  });
+
+  it("falls back to both harnesses when resolveModelProviderHarnesses sees only unrecognized entries", () => {
+    expect(resolveModelProviderHarnesses({ harnesses: undefined })).toEqual(["codex", "opencode"]);
+    expect(resolveModelProviderHarnesses({ harnesses: [] })).toEqual(["codex", "opencode"]);
+    expect(resolveModelProviderHarnesses({ harnesses: ["future-harness" as unknown as ModelProviderHarness] })).toEqual([
+      "codex",
+      "opencode",
+    ]);
+    expect(resolveModelProviderHarnesses({ harnesses: ["future-harness" as unknown as ModelProviderHarness, "opencode"] })).toEqual([
+      "opencode",
+    ]);
   });
 
   it("rejects empty or unrecognized harnesses in validateCodexModelProviders", () => {

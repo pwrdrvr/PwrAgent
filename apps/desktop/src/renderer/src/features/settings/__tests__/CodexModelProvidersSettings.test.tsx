@@ -16,6 +16,10 @@ import type { DesktopSettingsSnapshot } from "@pwragent/shared/contracts/setting
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { chooseSelectOption } from "../../../test/select";
 import {
+  checkLabelContentNameMatch,
+  checkNoNestedInteractive,
+} from "../../../test/ui-interaction-invariants";
+import {
   CodexModelProvidersSettings,
   ModelProvidersSettings,
   slugifyProviderId,
@@ -1271,5 +1275,136 @@ describe("CodexModelProvidersSettings", () => {
     fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
     await waitFor(() => expect(testCodexModelProvider).toHaveBeenCalledTimes(1));
     expect(within(runsOnGroup).getByRole("radio", { name: "OpenCode" })).toHaveAttribute("aria-checked", "true");
+  });
+
+  it("preserves explicit Runs on choice across Base URL edits, reverts stale test suggestions on URL change, and cancels in-flight tests on openNewDraftSignal", async () => {
+    let resolvePendingTest: ((value: CodexModelProviderTestResult) => void) | undefined;
+    const testCodexModelProvider = vi.fn(() => new Promise<CodexModelProviderTestResult>((resolve) => {
+      resolvePendingTest = resolve;
+    }));
+    const onSave = vi.fn(async () => true);
+    const onRefresh = vi.fn(async () => undefined);
+    const { rerender } = render(
+      <ModelProvidersSettings
+        harness="codex"
+        openNewDraftSignal={0}
+        desktopApi={{ testCodexModelProvider } as unknown as DesktopApi}
+        providers={[]}
+        saving={false}
+        onRefresh={onRefresh}
+        onSave={onSave}
+      />,
+    );
+
+    // 1. Manual choice on a new draft survives Base URL edits and subsequent Test connection.
+    fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Provider name" }), { target: { value: "Custom" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Base URL" }), { target: { value: "https://one.example/v1" } });
+    const runsOnGroup = screen.getByRole("radiogroup", { name: "Runs on" });
+    fireEvent.click(within(runsOnGroup).getByRole("radio", { name: "Codex" }));
+    expect(within(runsOnGroup).getByRole("radio", { name: "Codex" })).toHaveAttribute("aria-checked", "true");
+
+    // Edit Base URL after explicit manual pick: manual choice stays Codex and is not clobbered by Test connection.
+    fireEvent.change(screen.getByRole("textbox", { name: "Base URL" }), { target: { value: "https://two.example/v1" } });
+    fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+    await act(async () => {
+      resolvePendingTest?.({
+        models: { ok: true, count: 1, items: [{ id: "m1" }] },
+        responses: { ok: false, model: "m1", error: "HTTP 404" },
+        chatCompletions: { ok: true, model: "m1" },
+      });
+    });
+    expect(within(runsOnGroup).getByRole("radio", { name: "Codex" })).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Add and reconnect" }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith([
+      expect.objectContaining({ id: "custom", harnesses: ["codex"] }),
+    ]));
+
+    // 2. Auto-filled suggestion from Test connection reverts to Both if Base URL changes afterward.
+    fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Provider name" }), { target: { value: "Suggested" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Base URL" }), { target: { value: "https://old.example/v1" } });
+    fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+    await act(async () => {
+      resolvePendingTest?.({
+        models: { ok: true, count: 1, items: [{ id: "m1" }] },
+        responses: { ok: false, model: "m1", error: "HTTP 404" },
+        chatCompletions: { ok: true, model: "m1" },
+      });
+    });
+    const nextGroup = screen.getByRole("radiogroup", { name: "Runs on" });
+    expect(within(nextGroup).getByRole("radio", { name: "OpenCode" })).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByText(/Pre-filled from Test connection/u)).toBeInTheDocument();
+
+    fireEvent.change(screen.getByRole("textbox", { name: "Base URL" }), { target: { value: "https://new.example/v1" } });
+    expect(within(nextGroup).getByRole("radio", { name: "Both" })).toHaveAttribute("aria-checked", "true");
+    expect(screen.queryByText(/Pre-filled from Test connection/u)).not.toBeInTheDocument();
+
+    // 3. Incrementing openNewDraftSignal cancels an in-flight test from the prior draft.
+    fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+    const staleResolver = resolvePendingTest;
+    rerender(
+      <ModelProvidersSettings
+        harness="codex"
+        openNewDraftSignal={1}
+        desktopApi={{ testCodexModelProvider } as unknown as DesktopApi}
+        providers={[]}
+        saving={false}
+        onRefresh={onRefresh}
+        onSave={onSave}
+      />,
+    );
+    await act(async () => {
+      staleResolver?.({
+        models: { ok: true, count: 1, items: [{ id: "stale-model" }] },
+        responses: { ok: false, model: "stale-model", error: "HTTP 404" },
+        chatCompletions: { ok: true, model: "stale-model" },
+      });
+    });
+    const freshGroup = screen.getByRole("radiogroup", { name: "Runs on" });
+    expect(within(freshGroup).getByRole("radio", { name: "Both" })).toHaveAttribute("aria-checked", "true");
+    expect(screen.queryByText(/Pre-filled from Test connection/u)).not.toBeInTheDocument();
+  });
+
+  it("satisfies label-content-name, nested-interactive, rovingFocus keyboard, and Codex-only chip invariants on both harnesses", async () => {
+    const codexOnlyProvider: DesktopCodexModelProvider = {
+      ...refuseless,
+      harnesses: ["codex"],
+    };
+    const onSave = vi.fn(async () => true);
+    const onRefresh = vi.fn(async () => undefined);
+    for (const harness of ["codex", "opencode"] as const) {
+      cleanup();
+      const { container } = render(
+        <ModelProvidersSettings
+          harness={harness}
+          providers={[codexOnlyProvider]}
+          saving={false}
+          onRefresh={onRefresh}
+          onSave={onSave}
+        />,
+      );
+      expect(screen.getByText("Codex only")).toBeInTheDocument();
+      expect(checkLabelContentNameMatch(container)).toEqual([]);
+      expect(checkNoNestedInteractive(container)).toEqual([]);
+
+      fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+      expect(checkNoNestedInteractive(container)).toEqual([]);
+
+      const runsOnGroup = screen.getByRole("radiogroup", { name: "Runs on" });
+      expect(checkLabelContentNameMatch(runsOnGroup)).toEqual([]);
+      const codexRadio = within(runsOnGroup).getByRole("radio", { name: "Codex" });
+      expect(codexRadio).toHaveAttribute("aria-checked", "true");
+      codexRadio.focus();
+      fireEvent.keyDown(codexRadio, { key: "ArrowRight" });
+      expect(within(runsOnGroup).getByRole("radio", { name: "OpenCode" })).toHaveAttribute("aria-checked", "true");
+      expect(document.activeElement).toBe(within(runsOnGroup).getByRole("radio", { name: "OpenCode" }));
+
+      onSave.mockClear();
+      fireEvent.click(screen.getByRole("button", { name: "Save and reconnect" }));
+      await waitFor(() => expect(onSave).toHaveBeenCalledWith([
+        expect.objectContaining({ id: "refuseless", harnesses: ["opencode"] }),
+      ]));
+    }
   });
 });

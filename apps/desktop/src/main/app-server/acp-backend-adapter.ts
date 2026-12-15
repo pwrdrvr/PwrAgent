@@ -1949,11 +1949,12 @@ export class AcpBackendAdapter {
       const openCodeCatalog = agent.registryId === "opencode"
         ? this.options.resolveOpenCodeCatalogSummary?.()
         : undefined;
+      const { launchpadOptions: rawLaunchpadOptions, ...withStatusWithoutLaunchpad } = withStatus;
       const launchpadOptions = agent.registryId === "opencode"
-        ? filterOpenCodeLaunchpadOptions(withStatus.launchpadOptions, openCodeCatalog?.excludedProviderIds)
-        : withStatus.launchpadOptions;
+        ? filterOpenCodeLaunchpadOptions(rawLaunchpadOptions, openCodeCatalog?.excludedProviderIds)
+        : rawLaunchpadOptions;
       summaries.push({
-        ...withStatus,
+        ...withStatusWithoutLaunchpad,
         ...(launchpadOptions !== undefined ? { launchpadOptions } : {}),
         ...this.quotaHolds.summary(agent.backendId, account),
         ...(openCodeCatalog?.openCodeModelProviders.length

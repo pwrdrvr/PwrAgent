@@ -187,6 +187,7 @@ export function ModelProvidersSettings(props: ModelProvidersSettingsProps) {
     const nextSignal = props.openNewDraftSignal ?? 0;
     if (nextSignal > lastNewDraftSignal.current) {
       lastNewDraftSignal.current = nextSignal;
+      testGeneration.current += 1;
       revealNewDraft.current = true;
       setDraft(emptyDraft());
       setError(undefined);
@@ -199,7 +200,7 @@ export function ModelProvidersSettings(props: ModelProvidersSettingsProps) {
     if (!draft || !revealNewDraft.current) return;
     revealNewDraft.current = false;
     const name = listRef.current?.querySelector<HTMLInputElement>("input[aria-label='Provider name']");
-    name?.scrollIntoView({ block: "center", behavior: "smooth" });
+    name?.scrollIntoView?.({ block: "center", behavior: "smooth" });
     name?.focus({ preventScroll: true });
   }, [draft]);
   const editing = draft
@@ -1059,6 +1060,7 @@ function ProviderEditor(props: {
           <SegmentedControl
             label="Runs on"
             disabled={props.disabled}
+            rovingFocus
             value={harnessesToSegmentValue(draft.harnesses)}
             options={[
               { value: "both", label: "Both" },
@@ -1814,8 +1816,10 @@ function applyPatch(
   }
   if (patch.baseUrl !== undefined && patch.baseUrl !== draft.baseUrl) {
     next.testModel = undefined;
+    if (draft.harnessesSuggestedFromTest && !draft.harnessesEdited) {
+      next.harnesses = ["codex", "opencode"];
+    }
     next.harnessesSuggestedFromTest = undefined;
-    if (!next.existingId) next.harnessesEdited = false;
   }
   if (patch.name !== undefined && !next.idEdited && !next.existingId) {
     next.id = slugifyProviderId(patch.name);

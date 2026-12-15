@@ -1,6 +1,8 @@
 import fc from "fast-check";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import type { ApiKeyRecord } from "@pwragent/shared/api-keys";
 import {
+  filterProvidersForHarness,
   providerRunsOnHarness,
   resolveModelProviderHarnesses,
   type CodexModelProviderSettings,
@@ -17,10 +19,16 @@ import {
 import { applyTomlEdits } from "../settings/toml-editor";
 import { buildCodexClientArgs } from "../app-server/codex-thread-config";
 import { CodexModelProviderCatalog } from "../app-server/codex-model-provider-catalog";
-import { filterOpenCodeLaunchpadOptions } from "../app-server/acp-backend-adapter";
+import {
+  AcpBackendAdapter,
+  filterOpenCodeLaunchpadOptions,
+} from "../app-server/acp-backend-adapter";
+import type { AcpInstalledAgentRecord } from "../acp/acp-registry-types";
 import {
   buildOpenCodeCatalogSummary,
   buildOpenCodeProviderConfig,
+  classifyOpenCodeVaultRecords,
+  resolveOpenCodeRuntimeConfigFromSettings,
 } from "../acp/opencode-provider-config";
 
 const CONFIG_PATH = "/virtual/config.toml";
@@ -115,6 +123,12 @@ describe("per-provider harnesses config round-trip and exposure properties", () 
       'base_url = "https://forward.example/v1"',
       'harnesses = ["opencode", "future_harness"]',
       "",
+      "[[models.codex.providers]]",
+      'id = "all_unknown"',
+      'name = "All Unknown Harnesses"',
+      'base_url = "https://unknown.example/v1"',
+      'harnesses = ["future_harness_only"]',
+      "",
     ].join("\n");
 
     const parsed = parseDesktopSettingsToml(legacyAndMalformedToml, CONFIG_PATH);
@@ -124,7 +138,19 @@ describe("per-provider harnesses config round-trip and exposure properties", () 
       ["malformed_scalar", undefined, ["codex", "opencode"]],
       ["malformed_empty", undefined, ["codex", "opencode"]],
       ["forward_compat", ["opencode"], ["opencode"]],
+      ["all_unknown", undefined, ["codex", "opencode"]],
     ]);
+
+    // Clearing harnesses back to default Both removes the harnesses field on write.
+    const narrowedToml = applyTomlEdits("", desktopSettingsPatchToEdits({
+      models: { codex: { providers: [{ id: "demo", name: "Demo", baseUrl: "https://demo.example/v1", harnesses: ["codex"] }] } },
+    }));
+    expect(narrowedToml).toContain('harnesses = ["codex"]');
+    const clearedToml = applyTomlEdits(narrowedToml, desktopSettingsPatchToEdits({
+      models: { codex: { providers: [{ id: "demo", name: "Demo", baseUrl: "https://demo.example/v1" }] } },
+    }));
+    expect(clearedToml).not.toContain("harnesses");
+    expect(parseDesktopSettingsToml(clearedToml, CONFIG_PATH).models?.codex?.providers?.[0]?.harnesses).toBeUndefined();
   });
 
   it("property: Codex and OpenCode runtimes, catalogs, and pickers expose only providers enabled for each harness", async () => {
@@ -226,5 +252,225 @@ describe("per-provider harnesses config round-trip and exposure properties", () 
       ),
       { numRuns: 50 },
     );
+  });
+
+  it("exhaustive policy matrix: harness isolation across vault classification, OpenCode config builder, and settings resolution", async () => {
+    const boundKey: ApiKeyRecord = {
+      id: "ak_bound00001",
+      provider: "mathos",
+      name: "MathOS Bound",
+      fingerprint: "sk-…1111",
+      valueSha256Prefix: "aaaaaaaa",
+      allowedFeatures: ["codex_model_provider"],
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+    const unboundSameUrlKey: ApiKeyRecord = {
+      id: "ak_free000002",
+      provider: "mathos",
+      name: "MathOS Unbound",
+      fingerprint: "sk-…2222",
+      valueSha256Prefix: "bbbbbbbb",
+      allowedFeatures: ["codex_model_provider"],
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+
+    const harnessConfigs: Array<ModelProviderHarness[] | undefined> = [
+      undefined,
+      ["codex"],
+      ["opencode"],
+      ["codex", "opencode"],
+    ];
+
+    for (const harnesses of harnessConfigs) {
+      const provider: CodexModelProviderSettings = {
+        id: "mathos",
+        name: "MathOS",
+        baseUrl: "https://os.openmathmodel.org/v1",
+        apiKeyId: boundKey.id,
+        models: ["mathos-1"],
+        discoverModels: false,
+        ...(harnesses ? { harnesses } : {}),
+      };
+      const runsOnOpenCode = providerRunsOnHarness(provider, "opencode");
+
+      // 1. classifyOpenCodeVaultRecords: bound key never leaks; unbound key at same URL is covered iff OpenCode-enabled.
+      const classification = classifyOpenCodeVaultRecords({
+        records: [boundKey, unboundSameUrlKey],
+        coveredProviders: [provider],
+      });
+      expect(classification.kept.some((entry) => entry.record.id === boundKey.id)).toBe(false);
+      if (runsOnOpenCode) {
+        expect(classification.kept).toHaveLength(0);
+        expect(classification.skipped).toEqual([
+          { apiKeyName: "MathOS Unbound", reason: "covered", coveredBy: "OC MathOS" },
+        ]);
+      } else {
+        expect(classification.kept).toHaveLength(1);
+        expect(classification.kept[0]!.record.id).toBe(unboundSameUrlKey.id);
+        // Must reserve the Codex-only provider's id ("mathos") so vault entry gets "mathos-2".
+        expect(classification.kept[0]!.providerId).toBe("mathos-2");
+        expect(classification.skipped).toEqual([]);
+      }
+
+      // 2. buildOpenCodeProviderConfig directly enforces boundKeyIds, takenIds, and deduplicates providers.
+      const runtime = buildOpenCodeProviderConfig({
+        providers: [provider, { ...provider }],
+        providerKeys: { mathos: "sk-bound" },
+        vaultEntries: [
+          { record: boundKey, secret: "sk-bound" },
+          { record: unboundSameUrlKey, secret: "sk-unbound" },
+        ],
+      });
+      if (runsOnOpenCode) {
+        expect(Object.keys(runtime?.config.provider ?? {})).toEqual(["mathos"]);
+        expect(Object.values(runtime?.env ?? {})).toEqual(["sk-bound"]);
+      } else {
+        expect(Object.keys(runtime?.config.provider ?? {})).toEqual(["mathos-2"]);
+        expect(Object.values(runtime?.env ?? {})).toEqual(["sk-unbound"]);
+      }
+
+      // 3. resolveOpenCodeRuntimeConfigFromSettings passes only OpenCode-enabled coveredBaseUrls.
+      const receivedCoveredBaseUrls: string[][] = [];
+      await resolveOpenCodeRuntimeConfigFromSettings({
+        resolveCodexModelProviders: () => [provider],
+        resolveCodexModelProviderKeys: async () => ({ mathos: "sk-bound" }),
+        resolveEligibleOpenCodeVaultEntries: async (coveredBaseUrls) => {
+          receivedCoveredBaseUrls.push([...(coveredBaseUrls ?? [])]);
+          return [];
+        },
+      });
+      expect(receivedCoveredBaseUrls).toEqual([runsOnOpenCode ? [provider.baseUrl] : []]);
+
+      // 4. buildOpenCodeCatalogSummary reports excludedProviderIds iff !runsOnOpenCode.
+      const summary = buildOpenCodeCatalogSummary({
+        providers: [provider],
+        codexCatalogStates: [],
+        vaultRecords: [],
+        readStandaloneState: () => ({ status: "pending" }),
+      });
+      expect(summary.excludedProviderIds).toEqual(runsOnOpenCode ? [] : ["mathos"]);
+      expect(summary.openCodeModelProviders.map((entry) => entry.id)).toEqual(runsOnOpenCode ? ["mathos"] : []);
+    }
+
+    // Direct filterProvidersForHarness check across mixed providers.
+    const mixed: CodexModelProviderSettings[] = [
+      { id: "both", name: "Both", baseUrl: "https://both.example/v1" },
+      { id: "codex-only", name: "Codex", baseUrl: "https://codex.example/v1", harnesses: ["codex"] },
+      { id: "oc-only", name: "OC", baseUrl: "https://oc.example/v1", harnesses: ["opencode"] },
+    ];
+    expect(filterProvidersForHarness(mixed, "codex").map((p) => p.id)).toEqual(["both", "codex-only"]);
+    expect(filterProvidersForHarness(mixed, "opencode").map((p) => p.id)).toEqual(["both", "oc-only"]);
+  });
+
+  it("filterOpenCodeLaunchpadOptions and AcpBackendAdapter strip Codex-only models even when none remain", async () => {
+    expect(filterOpenCodeLaunchpadOptions(undefined, ["mathos"])).toBeUndefined();
+    const mixedOptions = {
+      models: [
+        { id: "opencode/big-pickle", label: "Big Pickle" },
+        { id: "mathos/m1", label: "M1", providerId: "mathos" },
+        { id: "other/m2", label: "M2" },
+      ],
+    };
+    expect(filterOpenCodeLaunchpadOptions(mixedOptions, [])).toBe(mixedOptions);
+    expect(filterOpenCodeLaunchpadOptions(mixedOptions, ["unrelated"])).toBe(mixedOptions);
+    expect(filterOpenCodeLaunchpadOptions(mixedOptions, ["mathos", "other"])?.models?.map((m) => m.id)).toEqual([
+      "opencode/big-pickle",
+    ]);
+    expect(
+      filterOpenCodeLaunchpadOptions(
+        { models: [{ id: "mathos/m1", label: "M1", providerId: "mathos" }] },
+        ["mathos"],
+      ),
+    ).toBeUndefined();
+
+    // Regression for Bug #1: describeInstalledBackends must NOT leak unfiltered
+    // withStatus.launchpadOptions when all cached OpenCode models belong to excluded providers.
+    const openCodeAgent: AcpInstalledAgentRecord = {
+      backendId: "acp:opencode",
+      registryId: "opencode",
+      name: "OpenCode",
+      version: "1.0.0",
+      distributionKind: "binary",
+      distributionSource: "local",
+      installStatus: "installed",
+      authStatus: "not-required",
+      verificationStatus: "verified",
+      allowlistRuleId: "opencode",
+      installedAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_000_000,
+      runtimeCapabilities: {
+        schemaVersion: 1,
+        status: "discovered",
+        models: {
+          availableModels: [{ id: "mathos/m1", label: "MathOS/m1" }],
+        },
+      },
+    };
+    const adapter = new AcpBackendAdapter({
+      captureStores: [],
+      discoverLocalAcpAgents: async () => [openCodeAgent],
+      acpAgentStore: {
+        getInstalledAgent: (id) => (id === "acp:opencode" ? openCodeAgent : undefined),
+        listInstalledAgents: () => [openCodeAgent],
+        upsertInstalledAgent: () => undefined,
+      },
+      acpSessionStore: {
+        getSession: () => undefined,
+        listSessions: () => [],
+        listBackendIds: () => [],
+      },
+      emit: async () => undefined,
+      handleServerRequest: async () => ({}),
+      resolveOpenCodeCatalogSummary: () => ({
+        openCodeModelProviders: [],
+        openCodeSkippedKeys: [],
+        excludedProviderIds: ["mathos"],
+      }),
+    });
+    try {
+      const summaries = await adapter.describeInstalledBackends();
+      const opencode = summaries.find((summary) => summary.kind === "acp:opencode");
+      expect(opencode).toBeDefined();
+      expect(opencode?.launchpadOptions).toBeUndefined();
+      expect(adapter.getLaunchpadOptions("acp:opencode")).toBeUndefined();
+    } finally {
+      await adapter.close();
+    }
+  });
+
+  it("scaling: batch OpenCode provider discovery reads provider keys once instead of O(N) parallel reads", async () => {
+    const providers: CodexModelProviderSettings[] = Array.from({ length: 8 }, (_, index) => ({
+      id: `oc${index}`,
+      name: `OpenCode ${index}`,
+      baseUrl: `https://oc${index}.example/v1`,
+      harnesses: ["opencode"],
+      discoverModels: true,
+    }));
+    const resolveKeys = vi.fn(async () =>
+      Object.fromEntries(providers.map((provider) => [provider.id, `sk-${provider.id}`])),
+    );
+    const fetchMock = vi.fn(async (url: string) => {
+      const id = new URL(url).hostname.split(".")[0]!;
+      return new Response(JSON.stringify({ data: [{ id: `${id}-model` }] }));
+    });
+    const catalog = new CodexModelProviderCatalog({
+      resolveProviders: () => providers,
+      resolveKeys,
+      fetch: fetchMock,
+    });
+
+    await catalog.discoverProviders(providers);
+    expect(resolveKeys).toHaveBeenCalledTimes(1);
+    expect(catalog.catalogStatesForProviders(providers).every((state) => state.status === "ready")).toBe(true);
+
+    // Passing prefetched keys into resolveRuntimeProvider performs zero additional resolveKeys reads.
+    const prefetched = await resolveKeys();
+    resolveKeys.mockClear();
+    catalog.invalidate();
+    await Promise.all(providers.map((provider) => catalog.resolveRuntimeProvider(provider, prefetched)));
+    expect(resolveKeys).toHaveBeenCalledTimes(0);
+    expect(catalog.catalogStatesForProviders(providers).every((state) => state.status === "ready")).toBe(true);
   });
 });

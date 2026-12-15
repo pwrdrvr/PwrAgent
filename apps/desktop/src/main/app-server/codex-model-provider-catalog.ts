@@ -229,11 +229,16 @@ export class CodexModelProviderCatalog {
   }
 
   /** Runtime discovery uses the same bounded, authenticated read as the picker. */
-  async resolveRuntimeProvider(provider: CodexModelProviderSettings): Promise<CodexModelProviderSettings> {
+  async resolveRuntimeProvider(
+    provider: CodexModelProviderSettings,
+    prefetchedKeys?: Readonly<Record<string, string>>,
+  ): Promise<CodexModelProviderSettings> {
     let discovery: Discovery | undefined;
+    let keysForAttempt = prefetchedKeys;
     while (provider.discoverModels !== false) {
       const generation = this.discoveryGeneration;
-      const keys = await this.options.resolveKeys().catch((): Record<string, string> => ({}));
+      const keys = keysForAttempt ?? await this.options.resolveKeys().catch((): Record<string, string> => ({}));
+      keysForAttempt = undefined;
       const state = await this.discover(provider, keys[provider.id], generation);
       if (state && this.discovery.get(provider.id) === state) {
         discovery = state.discovery;
@@ -253,6 +258,21 @@ export class CodexModelProviderCatalog {
       });
     }
     return { ...provider, modelMetadata: [...metadata.values()] };
+  }
+
+  /**
+   * Populate cached discovery states for an explicit provider subset using a
+   * single `resolveKeys()` read, avoiding per-provider secret-store fanout.
+   */
+  async discoverProviders(providers: readonly CodexModelProviderSettings[]): Promise<void> {
+    const discoverable = providers.filter((provider) => provider.discoverModels !== false);
+    if (discoverable.length === 0) return;
+    const generation = this.discoveryGeneration;
+    const keys = await this.options.resolveKeys().catch((): Record<string, string> => ({}));
+    await Promise.all(
+      discoverable.map((provider) =>
+        this.discover(provider, keys[provider.id], generation).catch(() => undefined)),
+    );
   }
 
   async listModelOptions(): Promise<BackendModelOption[]> {
