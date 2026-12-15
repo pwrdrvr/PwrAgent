@@ -218,3 +218,58 @@ it("rejects invalid items even after admitting valid rows", () => {
     }
   }
 });
+
+it("stops reading IDs when the table alone exhausts metadata headroom", () => {
+  let reads = 0;
+  const table = Array.from({ length: 200 }, (_, i) => String(i).padStart(256, "x"));
+  const ids = new Proxy(table, {
+    get(target, key) {
+      if (typeof key === "string" && /^\d+$/.test(key)) reads++;
+      return Reflect.get(target, key);
+    },
+  });
+  const result = Pwf3Codec.encodeCollectionPage([1], () => ({ ...pageMetadata(1), string_table: ids }));
+  expect(result).toEqual(tooLarge);
+  expect(reads).toBeLessThanOrEqual(16);
+});
+
+it("reports metadata overflow consistently above the standalone CBOR limit", () => {
+  const result = Pwf3Codec.encodeCollectionPage([1], () => ({
+    ...pageMetadata(1), string_table: ["x".repeat(262144)],
+  }));
+  expect(result).toEqual(tooLarge);
+});
+
+it("validates structured frames without slicing each embedded byte string", () => {
+  const payload = encodeCbor(Array.from({ length: 100 }, () => new Map([[1, Buffer.of(42)]])));
+  let slices = 0;
+  const original = payload.subarray.bind(payload);
+  payload.subarray = (start, end) => {
+    slices++;
+    return original(start, end);
+  };
+  expect(Pwf3Codec.encode({ ...raw, lane: 2, payload }).ok).toBe(true);
+  expect(slices).toBe(0);
+});
+
+it("accepts the last available metadata byte and rejects the next one", () => {
+  const page = (length: number) => Pwf3Codec.encodeCollectionPage([], () => ({
+    ...pageMetadata(0), string_table: ["x".repeat(length)],
+  }));
+  const sample = page(256);
+  if (!sample.ok) throw new Error("sample page");
+  // Both strings have a two-byte length argument. Only their content grows.
+  const capacity = 256 + 4096 - 16 - sample.value.bytes.length;
+  const full = page(capacity);
+  if (!full.ok) throw new Error("exact metadata budget");
+  expect(full.value.bytes.length + 16).toBe(4096);
+  expect(decodeCollectionResponse(full.value.bytes).ok).toBe(true);
+  expect(page(capacity + 1)).toEqual(tooLarge);
+});
+
+it("checks nested values even when the frame discards the decoded tree", () => {
+  for (const hex of ["81a10161ff", "81a201000100", "a101811800", "a18001", "818141"]) {
+    const payload = Buffer.from(hex, "hex");
+    expect(Pwf3Codec.encode({ ...raw, lane: 2, payload })).toEqual(failure());
+  }
+});

@@ -4,7 +4,7 @@ import {
   Pwf3Flag, Pwf3FrameType, Pwf3Lane, WireErrorCode, wireRetryable,
   type DetCbor, type Pwf3IpcResult, type WireError,
 } from "@pwragent/shared/contracts/pwf3";
-import { check, decodeCbor, encodeCbor, failure } from "./cbor";
+import { check, decodeCbor, encodeCbor, failure, isCanonicalCbor } from "./cbor";
 import { encodeCollectionPage } from "./budget-encoder";
 
 const lanes = {
@@ -86,7 +86,7 @@ function decode(bytes: Uint8Array, options: Options = {}): Pwf3IpcResult<Pwf3Fra
     }
     if (payload.length !== size) return failure();
   }
-  if (fields.lane <= 3 && !decodeCbor(payload).ok) return failure();
+  if (fields.lane <= 3 && !isCanonicalCbor(payload)) return failure();
   const route = routeLen ? { route: bytes.subarray(PWF3_HEADER_BYTES, start) } : {};
   return { ok: true, value: { ...fields, ...route, payload } };
 }
@@ -98,7 +98,7 @@ function encode(frame: Pwf3Frame, options: Options = {}): Pwf3IpcResult<Buffer> 
   if ((route?.length ?? 0) !== routeLen) return failure();
   const ceiling = limit(lane, options);
   if (payload.length + routeLen > ceiling) return failure(WireErrorCode.ERR_FRAME_TOO_LARGE);
-  if (lane <= 3 && !decodeCbor(payload).ok) return failure();
+  if (lane <= 3 && !isCanonicalCbor(payload)) return failure();
   const compressed = flags & Pwf3Flag.COMPRESSED_ZSTD;
   const body = compressed ? zstdCompressSync(payload) : payload;
   const length = routeLen + (compressed ? 4 : 0) + body.length;

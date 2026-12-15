@@ -2,7 +2,7 @@ import {
   PWF3_HEADER_BYTES, WireErrorCode,
   type CollectionResponse, type DetCbor, type Pwf3IpcResult,
 } from "@pwragent/shared/contracts/pwf3";
-import { CborSizeError, check, decodeCbor, encodeCbor, encodePageRow, failure } from "./cbor";
+import { CborSizeError, check, decodeCbor, encodeCbor, encodePageRow, encodeStringTable, failure } from "./cbor";
 
 const headroom = 4096;
 const available = 256 * 1024 - headroom;
@@ -60,15 +60,16 @@ export function encodeCollectionPage(
       check(meta.total_hint >= 0);
       suffix.push(encodeCbor(8), encodeCbor(meta.total_hint));
     }
-    if (meta.string_table) {
-      check(new Set(meta.string_table).size === meta.string_table.length);
-      suffix.push(encodeCbor(9), encodeCbor(meta.string_table));
-    }
-    const map = Buffer.from([160 + 6 + suffix.length / 2]);
+    // The map header and the string-table key each take one byte.
     const overhead = [...prefix, ...suffix].reduce((sum, part) => sum + part.length, PWF3_HEADER_BYTES + 1);
     if (overhead > headroom) return failure(WireErrorCode.ERR_FRAME_TOO_LARGE);
+    if (meta.string_table) {
+      suffix.push(encodeCbor(9), encodeStringTable(meta.string_table, headroom - overhead - 1));
+    }
+    const map = Buffer.from([160 + 6 + suffix.length / 2]);
     return { ok: true, value: { bytes: Buffer.concat([map, ...prefix, ...rows, ...suffix]), count } };
-  } catch {
+  } catch (error) {
+    if (error instanceof CborSizeError) return failure(WireErrorCode.ERR_FRAME_TOO_LARGE);
     return failure(WireErrorCode.ERR_INVALID_REQUEST);
   }
 }

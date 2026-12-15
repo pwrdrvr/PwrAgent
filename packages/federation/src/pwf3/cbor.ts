@@ -21,10 +21,6 @@ export function revision(bytes: Uint8Array) {
 
 export class CborSizeError extends RangeError {}
 
-function checkSize(size: number) {
-  if (size > maxBytes) throw new CborSizeError("CBOR byte limit exceeded");
-}
-
 // Integer-only profile. Large integers retain all 64 bits through bigint.
 export function encodeCbor(value: DetCbor): Buffer {
   return encodeAtDepth(value, 0);
@@ -35,7 +31,18 @@ export function encodePageRow(value: DetCbor): Buffer {
   return encodeAtDepth(value, 2);
 }
 
-function encodeAtDepth(value: DetCbor, initialDepth: number): Buffer {
+export function encodeStringTable(ids: readonly string[], budget: number): Buffer {
+  const bytes = encodeAtDepth(ids, 1, budget);
+  check(new Set(ids).size === ids.length);
+  return bytes;
+}
+
+function encodeAtDepth(value: DetCbor, initialDepth: number, budget = maxBytes): Buffer {
+  check(Number.isSafeInteger(budget) && budget <= maxBytes);
+  function checkSize(size: number) {
+    if (size > budget) throw new CborSizeError("CBOR byte limit exceeded");
+  }
+
   const bytes: number[] = [];
   function head(major: number, n: bigint) {
     check(n >= 0n && n <= 0xffffffffffffffffn);
@@ -61,7 +68,7 @@ function encodeAtDepth(value: DetCbor, initialDepth: number): Buffer {
       if (n < 0n) head(1, -1n - n);
       else head(0, n);
     } else if (typeof item === "string" || item instanceof Uint8Array) {
-      checkSize(item.length);
+      checkSize(bytes.length + item.length);
       const data = typeof item === "string" ? Buffer.from(item) : item;
       if (typeof item === "string") check(utf8.decode(data) === item);
       head(typeof item === "string" ? 3 : 2, BigInt(data.length));
@@ -87,6 +94,16 @@ function encodeAtDepth(value: DetCbor, initialDepth: number): Buffer {
 }
 
 export function decodeCbor(bytes: Uint8Array): Pwf3IpcResult<DetCbor> {
+  return parseCbor(bytes, true);
+}
+
+// Raw frame handling only needs canonicality. Share all checks with the
+// decoder while skipping the result tree and binary views.
+export function isCanonicalCbor(bytes: Uint8Array): boolean {
+  return parseCbor(bytes, false).ok;
+}
+
+function parseCbor(bytes: Uint8Array, materialize: boolean): Pwf3IpcResult<DetCbor> {
   if (bytes.length > maxBytes) return failure(WireErrorCode.ERR_FRAME_TOO_LARGE);
   let offset = 0;
   function read(depth: number): DetCbor {
@@ -113,22 +130,28 @@ export function decodeCbor(bytes: Uint8Array): Pwf3IpcResult<DetCbor> {
     check(value <= BigInt(bytes.length - offset));
     const length = Number(value);
     if (major <= 3) {
-      const data = bytes.subarray(offset, offset + length);
+      const start = offset;
       offset += length;
+      if (major === 2 && !materialize) return null;
+      const data = bytes.subarray(start, offset);
       return major === 2 ? data : utf8.decode(data);
     }
     if (major === 4) {
-      const items: DetCbor[] = [];
-      for (let i = 0; i < length; i++) items.push(read(depth + 1));
+      const items: DetCbor[] | null = materialize ? [] : null;
+      for (let i = 0; i < length; i++) {
+        const item = read(depth + 1);
+        items?.push(item);
+      }
       return items;
     }
-    const fields = new Map<number, DetCbor>();
+    const fields = materialize ? new Map<number, DetCbor>() : null;
     let last = -1;
     for (let i = 0; i < length; i++) {
       const key = read(depth + 1);
       check(typeof key === "number" && key > last);
       last = key;
-      fields.set(key, read(depth + 1));
+      const item = read(depth + 1);
+      fields?.set(key, item);
     }
     return fields;
   }
