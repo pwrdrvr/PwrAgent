@@ -453,24 +453,17 @@ Read this before changing thread lenses, Attention membership/order, unread stat
 ### Unread behavior
 
 - Show unread state as an orange cookie on thread rows in every lens.
-- In all lenses except Attention, clear unread state when the thread gets focus.
-- In Attention, keep unread state when the thread gets focus.
-- In Attention, clear unread state automatically only after the operator sends a reply.
-- The operator can explicitly choose Mark Read for one thread or the selected set.
+- Reading a thread never changes it while the operator is still on it, in every lens and under every filter. Opening a thread writes nothing: the owner keeps it unread, so it keeps its cookie, its counts, and its place in Attention, a narrowed Attention, and a filtered Directories list. A read written on open would drop the thread being read out of any list that shows only unread threads, while the row elsewhere still drew a cookie.
+- Leaving the thread writes its read (`releaseRetainedUnreadThread`). Leaving means selecting another thread or a composer, including through Back and Forward. Switching lenses, or opening another pane with the same thread selected, is not leaving. If another window, peer, or messaging surface already read the thread at or past the revision this window holds, nothing is written, even when later activity made it unread again: a single-thread write sets the watermark exactly and would move a newer one back.
+- The read covers the newest revision this window showed while it was foreground and the thread view visible (`retainedUnreadThread` holds it). Activity that arrived while the window was away or the view was hidden stays unread after the operator leaves.
+- A selection the operator did not make (launch restore, the fallback after an archive) writes nothing when it changes.
+- Replying clears unread at once, while the thread is still selected. The composer reports accepted sends and steers through `onUserRepliedToThread`, which calls `markThreadsSeen`. So does a thread the operator just created here (a fork or a launchpad send).
+- The operator can explicitly choose Mark Read for one thread or the selected set; it writes at once. Mark Unread on the open thread holds until the operator leaves and returns; it stops holding the thread before its write, so leaving during that write does not read it.
 - For a selected set, mark only its unread threads that support the single-thread action.
 - Remote threads support Mark Read from the main window when their peer is connected
   and grants `thread_navigation`; send the read watermark to each thread's owner.
-- The composer reports accepted sends and steers through `onUserRepliedToThread`.
-- That callback calls `markThreadsSeen`.
-- Do not apply reply-only clearing to other lenses.
-- A global rule would leave read threads unread when the operator does not reply.
-- Keep normal focus-based clearing in ordinary browsing lenses.
-- Skip `retainedUnreadThread` in Attention.
-- That mechanism normally clears a retained thread when the operator leaves it.
-- Apply the exemption to the Attention lens, not to a thread.
-- If the operator leaves Attention, clear the selected thread's unread state.
-- This rule applies when the selected thread remains selected in the next lens.
-- Tests in `useThreadNavigation.test.tsx` enforce both parts of this transition.
+- A read is not written when the window closes with the thread selected. The next launch restores that selection as an automatic one, so the thread stays unread until the operator opens it again and leaves it.
+- `useThreadNavigation.unread-departure.model.test.tsx` states these rules over random select, activity, lens, and visibility sequences.
 
 ### Reply acceptance
 
