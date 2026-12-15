@@ -144,7 +144,9 @@ const connectedPeerTargetsMock = vi.fn(() => [] as Array<{
     | "thread_navigation"
   >;
 }>);
-const federationPeerStatusChangedMock = vi.fn(() => () => {});
+const federationPeerStatusChangedMock = vi.fn(
+  (_listener?: (instanceId: string, status: string) => void) => () => {},
+);
 const federationPeerLabelsChangedMock = vi.fn(() => () => {});
 const rendererEventSubscriptions = new Map<number, Array<{
   sourceInstanceId: string;
@@ -604,6 +606,8 @@ vi.mock("../shell/ipc/profiles", () => ({
   registerProfilesIpcHandlers: registerProfilesIpcHandlersMock,
   disposeProfilesIpcHandlers: disposeProfilesIpcHandlersMock,
   listDesktopPwrAgentProfiles: listDesktopPwrAgentProfilesMock,
+  listDesktopPwrAgentProfilesForMenu: () =>
+    listDesktopPwrAgentProfilesMock().profiles,
   openDesktopPwrAgentProfile: openDesktopPwrAgentProfileMock,
 }));
 
@@ -2817,6 +2821,7 @@ describe("bootstrapApp", async () => {
             source: "directory",
           },
           default: false,
+          lastUsed: new Date().toISOString(),
           name: "work",
           profileDir: "/profiles/work",
           showInMenu: true,
@@ -2852,6 +2857,42 @@ describe("bootstrapApp", async () => {
 
     item("New Profile…")?.click?.();
     expect(requestOpenSettingsMock).toHaveBeenLastCalledWith("profiles", "new");
+  });
+
+  it("coalesces burst federation peer status notifications into one menu rebuild and one connectedPeerTargets read", async () => {
+    startupProfilerInstance.start.mockResolvedValue();
+    let statusListener: ((instanceId: string, status: string) => void) | undefined;
+    federationPeerStatusChangedMock.mockImplementation(
+      (listener?: (instanceId: string, status: string) => void) => {
+        statusListener = listener;
+        return () => {
+          statusListener = undefined;
+        };
+      },
+    );
+
+    await import("../shell/index");
+    await flushMicrotasks();
+
+    expect(statusListener).toBeDefined();
+    setApplicationMenuMock.mockClear();
+    connectedPeerTargetsMock.mockClear();
+    connectedPeerTargetsMock.mockReturnValue(
+      Array.from({ length: 12 }, (_, index) => ({
+        target: { scope: "remote" as const, instanceId: `peer_${index}` },
+        label: `Machine ${index}`,
+        capabilities: ["remote_window" as const],
+      })),
+    );
+
+    // Simulate a single peer-directory replacement transitioning 12 peers synchronously.
+    for (let index = 0; index < 12; index += 1) {
+      statusListener?.(`peer_${index}`, "connected");
+    }
+    await flushMicrotasks();
+
+    expect(setApplicationMenuMock).toHaveBeenCalledTimes(1);
+    expect(connectedPeerTargetsMock).toHaveBeenCalledTimes(1);
   });
 
   it("logs startup thread list prewarm failures without blocking startup", async () => {

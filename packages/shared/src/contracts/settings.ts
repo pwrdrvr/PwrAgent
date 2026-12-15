@@ -3076,6 +3076,12 @@ export type DesktopPwrAgentProfileSummary = {
    * Profiles and the CLI; it only gives up its menu row and shortcut.
    */
   showInMenu: boolean;
+  /**
+   * True when another PwrAgent instance currently holds a live runtime
+   * heartbeat for this profile. Keeps long-running open profiles in the
+   * top-level Profiles menu even if they were started more than two weeks ago.
+   */
+  running?: boolean;
 };
 
 export type ListDesktopPwrAgentProfilesResponse = {

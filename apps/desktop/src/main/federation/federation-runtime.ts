@@ -2651,14 +2651,20 @@ export class DesktopFederationRuntime {
     for (const peer of this.shutdown.snapshot()) this.shutdown.disconnected(peer.instanceId);
     this.connectionGeneration += 1;
     this.walkEpoch += 1;
+    const previouslyConnectedPeerIds = new Set<FederationInstanceId>();
     if (isAppStateInitialized()) {
       for (const peer of this.visiblePeers()) {
         if (peer.status === "connected") {
-          this.publishPeerStatus(
-            peer.id,
-            "disconnected",
-            "Federation runtime stopped.",
-          );
+          previouslyConnectedPeerIds.add(peer.id);
+        }
+      }
+    } else {
+      for (const connection of this.router?.listConnections() ?? []) {
+        previouslyConnectedPeerIds.add(connection.peerId);
+      }
+      for (const [peerId, peer] of this.remotePeerDirectory) {
+        if (peer.status === "connected") {
+          previouslyConnectedPeerIds.add(peerId);
         }
       }
     }
@@ -2728,6 +2734,16 @@ export class DesktopFederationRuntime {
     this.remotePeerRoutes.clear();
     this.assignedRoles.clear();
     invalidatePeerActiveDependencies(this);
+    // Notify status listeners only AFTER router and peer directory state are
+    // cleared so synchronous readers (like the application menu) observe zero
+    // connected peers rather than the pre-stop snapshot.
+    for (const peerId of previouslyConnectedPeerIds) {
+      this.publishPeerStatus(
+        peerId,
+        "disconnected",
+        "Federation runtime stopped.",
+      );
+    }
     this.publishedPeerStatuses.clear();
     this.incomingEventSubscriptions.clear();
     this.subscribersViaRelay.clear();
@@ -6495,12 +6511,19 @@ export class DesktopFederationRuntime {
               : "transport_closed",
         });
         this.unregisterPeer(gatewayInstanceId);
-        this.publishPeerStatus(
-          gatewayInstanceId,
-          "disconnected",
-          this.lastConnectionError,
-        );
-        this.disconnectAdvertisedPeers(this.lastConnectionError);
+        const published = this.disconnectAdvertisedPeers(this.lastConnectionError);
+        if (!published.has(gatewayInstanceId)) {
+          this.publishPeerStatus(
+            gatewayInstanceId,
+            "disconnected",
+            this.lastConnectionError,
+          );
+        }
+        // Dual mode: downstream clients must learn immediately that the
+        // upstream gateway and any upstream-relayed siblings are gone.
+        if (this.server) {
+          this.broadcastPeerDirectory();
+        }
         this.endpointStatuses.set(gatewayUrl, {
           ...this.endpointStatuses.get(gatewayUrl),
           state: "idle",
@@ -6758,12 +6781,24 @@ export class DesktopFederationRuntime {
       lastActivityAt: params.connectedAt,
       canRevoke: false,
     };
-    this.remotePeerDirectory.set(params.gatewayInstanceId, gatewaySummary);
-    if (!this.remotePeerDirectoriesBySource.has(params.gatewayInstanceId)) {
-      this.remotePeerDirectoriesBySource.set(
-        params.gatewayInstanceId,
-        new Map([[params.gatewayInstanceId, gatewaySummary]]),
+    const previousSource = this.remotePeerDirectoriesBySource.get(
+      params.gatewayInstanceId,
+    );
+    const hadStaleRelayedPeers =
+      previousSource !== undefined
+      && Array.from(previousSource.keys()).some(
+        (id) => id !== params.gatewayInstanceId,
       );
+    this.remotePeerDirectoriesBySource.set(
+      params.gatewayInstanceId,
+      new Map([[params.gatewayInstanceId, gatewaySummary]]),
+    );
+    if (hadStaleRelayedPeers) {
+      this.reconcileRemotePeerDirectory({
+        disconnectReason: "Federation gateway reconnected.",
+      });
+    } else {
+      this.remotePeerDirectory.set(params.gatewayInstanceId, gatewaySummary);
     }
     this.store().appendAudit({
       peerId: params.gatewayInstanceId,
@@ -6815,14 +6850,14 @@ export class DesktopFederationRuntime {
     if (error instanceof CloudflareSignInRequiredError) {
       this.setCloudflareSignInRequired(this.readRuntimeConfig().cloudflareEndpoint || undefined);
     }
-    if (this.gatewayInstanceId) {
+    const published = this.disconnectAdvertisedPeers(this.lastConnectionError);
+    if (this.gatewayInstanceId && !published.has(this.gatewayInstanceId)) {
       this.publishPeerStatus(
         this.gatewayInstanceId,
         "disconnected",
         this.lastConnectionError,
       );
     }
-    this.disconnectAdvertisedPeers(this.lastConnectionError);
     this.store().appendAudit({
       peerId: this.gatewayInstanceId,
       kind: "error",
@@ -6993,11 +7028,17 @@ export class DesktopFederationRuntime {
     getDesktopNavigationQueryPool().cancelOwner({ scope: "remote", instanceId: peerId }, error);
   }
 
-  private disconnectAdvertisedPeers(reason: string): void {
+  private disconnectAdvertisedPeers(reason: string): Set<FederationInstanceId> {
     const gatewayId = this.gatewayInstanceId;
     if (gatewayId) {
       this.remotePeerDirectoriesBySource.delete(gatewayId);
     }
+    const transitions: Array<{
+      peerId: FederationInstanceId;
+      status: "revoked" | "disconnected";
+    }> = [];
+    let directoryChanged = false;
+    this.connectedDefaultLabels = undefined;
     for (const [peerId, peer] of this.remotePeerDirectory) {
       // Dual mode: a peer directly connected to THIS instance's own
       // gateway — or routed through another live downstream dual hub — is
@@ -7011,21 +7052,20 @@ export class DesktopFederationRuntime {
       }
       this.remotePeerRoutes.delete(peerId);
       void this.filePushReceiver?.disconnect(peerId).catch((error) => log.warn("Unable to suspend incoming blobs", { error }));
+      const nextStatus = peer.status === "revoked" ? "revoked" : "disconnected";
+      if (peer.status !== nextStatus || peer.unavailableReason !== reason) {
+        directoryChanged = true;
+      }
       this.remotePeerDirectory.set(peerId, {
         ...peer,
-        status: peer.status === "revoked" ? "revoked" : "disconnected",
+        status: nextStatus,
         unavailableReason: reason,
       });
       if (peer.status === "connected") {
         this.ptyService?.notifyPeerDisconnected(peerId);
       }
       this.disconnectRelayedPeer(peerId, reason);
-
-      this.publishPeerStatus(
-        peerId,
-        peer.status === "revoked" ? "revoked" : "disconnected",
-        reason,
-      );
+      transitions.push({ peerId, status: nextStatus });
     }
     for (const [peerId, rpc] of this.rpcByPeer) {
       if (this.router?.getConnection(peerId)) continue;
@@ -7039,6 +7079,18 @@ export class DesktopFederationRuntime {
       getDesktopNavigationQueryPool().cancelOwner({ scope: "remote", instanceId: peerId }, error);
       void this.filePushReceiver?.disconnect(peerId).catch((err) => log.warn("Unable to suspend incoming blobs", { error: err }));
     }
+    // Publish only after every affected peer in remotePeerDirectory has been
+    // transitioned so synchronous listeners (such as the application menu)
+    // never observe a partial snapshot where later peers still read connected.
+    const published = new Set<FederationInstanceId>();
+    for (const { peerId, status } of transitions) {
+      this.publishPeerStatus(peerId, status, reason);
+      published.add(peerId);
+    }
+    if (directoryChanged && this.server) {
+      this.broadcastPeerDirectory();
+    }
+    return published;
   }
 
   private async receiveEnvelope(
@@ -7442,6 +7494,28 @@ export class DesktopFederationRuntime {
     return false;
   }
 
+  private isAdvertisedPeerRouteLive(id: FederationInstanceId): boolean {
+    if (!this.router) return true;
+    if (this.syntheticPeerDirectorySources.has(id)) return true;
+    const gatewayId = this.gatewayInstanceId ?? this.configuredGatewayInstanceId();
+    if (gatewayId && id === gatewayId) return false;
+    const route = this.remotePeerRoutes.get(id);
+    if (!route) {
+      // Real runtime peer directories populate remotePeerRoutes for every
+      // connected relayed peer. Only allow an unrouted entry when no directory
+      // sources are tracked (minimal unit harnesses that seed remotePeerDirectory
+      // directly without running applyPeerDirectory).
+      return this.remotePeerDirectoriesBySource.size === 0;
+    }
+    if (route === id) return false;
+    if (this.syntheticPeerDirectorySources.has(route)) return true;
+    return (
+      !this.isPeerLocallyRevoked(route)
+      && this.peerRole(route) !== "contained"
+      && Boolean(this.router.getConnection(route))
+    );
+  }
+
   private resolveEffectivePeer(
     id: FederationInstanceId,
     stored: FederationPeerSummary | undefined,
@@ -7494,9 +7568,12 @@ export class DesktopFederationRuntime {
     if (advertised && stored) {
       // A live relayed route takes precedence over a stale offline direct
       // enrollment while preserving local revocation ownership and never
-      // widening containment. When the advertisement is not connected, keep
-      // the stored peer's metadata with a non-connected status.
-      const live = advertised.status === "connected";
+      // widening containment. When the advertisement is not connected or its
+      // relay route is no longer live in the router, keep the stored peer's
+      // metadata with a non-connected status.
+      const live =
+        advertised.status === "connected"
+        && this.isAdvertisedPeerRouteLive(id);
       if (!live) {
         return {
           ...stored,
@@ -7531,6 +7608,18 @@ export class DesktopFederationRuntime {
     }
 
     if (advertised) {
+      if (
+        advertised.status === "connected"
+        && !this.isAdvertisedPeerRouteLive(id)
+      ) {
+        return {
+          ...advertised,
+          status: "disconnected",
+          navigationQueryProtocol: undefined,
+          resourceCheckoutProtocol: undefined,
+          canRevoke: false,
+        };
+      }
       return {
         ...advertised,
         canRevoke: false,
@@ -7617,12 +7706,16 @@ export class DesktopFederationRuntime {
 
   private buildPeerDirectory(
     recipientPeerId: FederationInstanceId,
+    cache?: { visiblePeers?: readonly FederationPeerSummary[] },
   ): FederationPeerSummary[] {
     const localInstanceId = this.ensureLocalInstanceId();
     const localProfileName = isAppStateInitialized()
       ? desktopFederationState.read("profileName") || undefined
       : undefined;
     const compressionEnabled = this.readRuntimeConfig().compressionEnabled;
+    const visiblePeers = cache
+      ? (cache.visiblePeers ??= this.visiblePeers())
+      : this.visiblePeers();
     const peers: FederationPeerSummary[] = [
       {
         id: localInstanceId,
@@ -7645,7 +7738,7 @@ export class DesktopFederationRuntime {
       },
     ];
 
-    for (const peer of this.visiblePeers()) {
+    for (const peer of visiblePeers) {
       if (peer.id === recipientPeerId) continue;
       // Split horizon: never advertise a peer back to the direct neighbor that
       // currently owns our route to it.
@@ -7665,10 +7758,17 @@ export class DesktopFederationRuntime {
     const router = this.router;
     if (!router) return;
     if (!isAppStateInitialized()) return;
+    const connections = router.listConnections().filter(
+      (connection) => !(excludePeerId && connection.peerId === excludePeerId),
+    );
+    if (connections.length === 0) return;
     const localInstanceId = this.ensureLocalInstanceId();
+    // Share one lazy visiblePeers snapshot across every recipient in this
+    // broadcast so a gateway with N connected clients does one store read
+    // instead of N (while keeping buildPeerDirectory mocks free of store I/O).
+    const broadcastCache: { visiblePeers?: readonly FederationPeerSummary[] } = {};
 
-    for (const connection of router.listConnections()) {
-      if (excludePeerId && connection.peerId === excludePeerId) continue;
+    for (const connection of connections) {
       try {
         if (connection.peerDirectoryPaging !== true) {
           connection.sendEnvelope({ id: `federation-peers:${randomUUID()}`, kind: "error",
@@ -7678,7 +7778,9 @@ export class DesktopFederationRuntime {
             targetInstanceId: connection.peerId, createdAt: Date.now() });
           continue;
         }
-        const payloads = replacementPages(this.buildPeerDirectory(connection.peerId));
+        const payloads = replacementPages(
+          this.buildPeerDirectory(connection.peerId, broadcastCache),
+        );
         for (const params of payloads) connection.sendEnvelope({
           id: `federation-peers:${randomUUID()}`,
           kind: "notification",
@@ -7702,10 +7804,12 @@ export class DesktopFederationRuntime {
     if (this.isPeerLocallyRevoked(sourceId)) return false;
     if (this.peerRole(sourceId) === "contained") return false;
     const router = this.router;
-    if (!router) return true;
+    if (!router) return !requireConnectedNonGateway;
     const gatewayId = this.configuredGatewayInstanceId();
-    if (sourceId === gatewayId) return true;
     const sourceConnection = router.getConnection(sourceId);
+    if (sourceId === gatewayId) {
+      return Boolean(sourceConnection) || !requireConnectedNonGateway;
+    }
     if (!sourceConnection) return !requireConnectedNonGateway;
     return sourceConnection.capabilities.includes("gateway_relay");
   }

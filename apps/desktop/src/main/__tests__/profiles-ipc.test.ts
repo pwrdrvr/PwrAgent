@@ -1006,4 +1006,113 @@ describe("profile IPC helpers", () => {
       heartbeat.stop();
     }
   });
+
+  it("listDesktopPwrAgentProfilesForMenu flags running stale profiles and skips Codex auth discovery", async () => {
+    const root = createRoot();
+    const env = { [PWRAGENT_HOME_ENV]: root } as NodeJS.ProcessEnv;
+    const now = Date.now();
+    const staleIso = new Date(now - 30 * 24 * 60 * 60 * 1000).toISOString();
+    const recentIso = new Date(now - 2 * 24 * 60 * 60 * 1000).toISOString();
+
+    ensureNamedProfileExists("dev", { env });
+    ensureNamedProfileExists("old_running", { env });
+    ensureNamedProfileExists("old_idle", { env });
+    ensureNamedProfileExists("recent", { env });
+    fs.writeFileSync(
+      path.join(root, "profiles.toml"),
+      [
+        "[[profiles]]",
+        'name = "dev"',
+        `last_used = "${staleIso}"`,
+        "",
+        "[[profiles]]",
+        'name = "old_running"',
+        `last_used = "${staleIso}"`,
+        "",
+        "[[profiles]]",
+        'name = "old_idle"',
+        `last_used = "${staleIso}"`,
+        "",
+        "[[profiles]]",
+        'name = "recent"',
+        `last_used = "${recentIso}"`,
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    vi.stubEnv(PWRAGENT_HOME_ENV, root);
+    vi.stubEnv(PWRAGENT_PROFILE_ENV, "dev");
+
+    const codexDiscovery = await import("@pwrdrvr/codex-discovery");
+    const discoverSpy = vi.spyOn(codexDiscovery, "discoverCodexAuthProfiles");
+    const heartbeat = startProfileRuntimeHeartbeat("old_running", {
+      env,
+      intervalMs: 60_000,
+      processId: process.pid,
+    });
+    try {
+      const { listDesktopPwrAgentProfilesForMenu } = await import("../shell/ipc/profiles");
+      const menuProfiles = listDesktopPwrAgentProfilesForMenu(now);
+
+      expect(discoverSpy).not.toHaveBeenCalled();
+      expect(
+        menuProfiles.map((profile) => ({
+          name: profile.name,
+          active: profile.active,
+          running: profile.running ?? false,
+        })),
+      ).toEqual([
+        { name: "dev", active: true, running: false },
+        { name: "old_running", active: false, running: true },
+        { name: "old_idle", active: false, running: false },
+        { name: "recent", active: false, running: false },
+      ]);
+    } finally {
+      heartbeat.stop();
+      discoverSpy.mockRestore();
+    }
+  });
+
+  it("updates last_used when focusing an already-running profile", async () => {
+    const root = createRoot();
+    const env = { [PWRAGENT_HOME_ENV]: root } as NodeJS.ProcessEnv;
+    const staleIso = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+
+    ensureNamedProfileExists("dev", { env });
+    ensureNamedProfileExists("work", { env });
+    fs.writeFileSync(
+      path.join(root, "profiles.toml"),
+      [
+        "[[profiles]]",
+        'name = "dev"',
+        "",
+        "[[profiles]]",
+        'name = "work"',
+        `last_used = "${staleIso}"`,
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    vi.stubEnv(PWRAGENT_HOME_ENV, root);
+    vi.stubEnv(PWRAGENT_PROFILE_ENV, "dev");
+
+    const heartbeat = startProfileRuntimeHeartbeat("work", {
+      env,
+      intervalMs: 60_000,
+      processId: process.pid,
+    });
+    try {
+      const { openDesktopPwrAgentProfile } = await import("../shell/ipc/profiles");
+      const response = await openDesktopPwrAgentProfile({ profile: "work" });
+      expect(response).toEqual({ opened: false, profile: "work", reason: "focused" });
+
+      const updated = readProfilesRegistry({ env }).profiles.find(
+        (entry) => entry.name === "work",
+      );
+      expect(updated?.last_used).toBeDefined();
+      expect(Date.parse(updated!.last_used!)).toBeGreaterThan(Date.parse(staleIso));
+    } finally {
+      heartbeat.stop();
+    }
+  });
 });
