@@ -1,7 +1,9 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import type { AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
+import { recordTranscriptAppend, recordTranscriptPrefix } from "../../../lib/transcript-append";
 import {
+  createPlanReviewFolder,
   derivePlanReviewStates,
   isPlanProposal,
   PLAN_APPROVAL_TEXT,
@@ -9,6 +11,7 @@ import {
   planReviewRequestChangesAction,
   planRevisionText,
   readPlanReplyDecision,
+  planReviewStatesFromFold,
   readPlanReviewRequest,
   type PlanReviewContext,
   type PlanReviewState,
@@ -188,6 +191,61 @@ describe("derivePlanReviewStates", () => {
   it("never reviews a progress checklist", () => {
     const entries = buildEntries([{ kind: "checklist" }], "e");
     expect(derivePlanReviewStates(entries, { threadRunning: false, hasPendingRequest: false }).size).toBe(0);
+  });
+});
+
+describe("createPlanReviewFolder", () => {
+  // Rule: a live window folding a streamed transcript draws exactly what a
+  // full derivation of the same entries draws, however the stream arrived.
+  type Change =
+    | { kind: "append"; step: Step }
+    | { kind: "replaceTail"; step: Step }
+    | { kind: "rebuild"; steps: Step[] };
+  const changeArb: fc.Arbitrary<Change> = fc.oneof(
+    fc.record({ kind: fc.constant("append" as const), step: stepArb }),
+    fc.record({ kind: fc.constant("replaceTail" as const), step: stepArb }),
+    fc.record({ kind: fc.constant("rebuild" as const), steps: fc.array(stepArb, { maxLength: 6 }) }),
+  );
+
+  it("matches a full derivation after every streamed change", () => {
+    fc.assert(fc.property(fc.array(changeArb, { maxLength: 20, size: "max" }), contextArb, (changes, context) => {
+      const folder = createPlanReviewFolder();
+      let entries = buildEntries([], "e");
+      let serial = 0;
+      const one = (step: Step) => buildEntries([step], `c${serial++}-`)[1];
+      expect(planReviewStatesFromFold(folder(entries), context)).toEqual(derivePlanReviewStates(entries, context));
+      for (const change of changes) {
+        if (change.kind === "append") {
+          entries = recordTranscriptAppend(entries, [...entries, one(change.step)]);
+        } else if (change.kind === "replaceTail") {
+          const next = entries.slice();
+          next[next.length - 1] = one(change.step);
+          entries = recordTranscriptPrefix(entries, next, entries.length - 1);
+        } else {
+          entries = buildEntries(change.steps, `r${serial++}-`);
+        }
+        expect(planReviewStatesFromFold(folder(entries), context)).toEqual(derivePlanReviewStates(entries, context));
+      }
+    }));
+  });
+
+  it("reads only the replaced tail on a streamed delta", () => {
+    let reads = 0;
+    const history = buildEntries([{ kind: "proposal" }, { kind: "user", reply: "approve" }, { kind: "activity" }], "h")
+      .map((entry) => new Proxy(entry, {
+        get(target, prop, receiver) {
+          reads += 1;
+          return Reflect.get(target, prop, receiver);
+        },
+      }));
+    const folder = createPlanReviewFolder();
+    const base = [...history, buildEntries([{ kind: "assistant" }], "t0-")[1]];
+    folder(base);
+    reads = 0;
+    const next = base.slice();
+    next[next.length - 1] = buildEntries([{ kind: "assistant" }], "t1-")[1];
+    folder(recordTranscriptPrefix(base, next, base.length - 1));
+    expect(reads).toBe(0);
   });
 });
 

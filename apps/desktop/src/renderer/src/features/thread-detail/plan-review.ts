@@ -5,6 +5,7 @@ import type {
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type { PendingRequestAction } from "@pwragent/shared/pending-request-response";
 import type { SavePlanToWorkspaceResponse } from "../../../../shared/plan-workspace-save";
+import { commonTranscriptPrefixLength } from "../../lib/transcript-append";
 
 /**
  * Where the operator stands on a proposed plan.
@@ -64,47 +65,99 @@ export type PlanReviewContext = {
   localReply?: { planId: string; decision: "approved" | "changes-requested" };
 };
 
+type ResolvedPlanState = Exclude<PlanReviewState, "pending">;
+
+/**
+ * What the transcript so far says about its proposals: the ones a user reply
+ * has answered, and the ones after the last reply, with whether work has
+ * followed each. Folding forward lets a live window resume from the part of
+ * the transcript a streamed delta left unchanged instead of reading it all.
+ */
+export type PlanReviewFold = {
+  readonly resolved: ReadonlyMap<string, ResolvedPlanState>;
+  readonly open: ReadonlyArray<{ readonly id: string; readonly workAfter: boolean }>;
+};
+
+export const EMPTY_PLAN_REVIEW_FOLD: PlanReviewFold = { resolved: new Map(), open: [] };
+
+/** Folds one more entry. Returns `fold` itself when the entry changes nothing. */
+export function foldPlanReviewEntry(fold: PlanReviewFold, entry: AppServerThreadEntry): PlanReviewFold {
+  if (entry.type === "message" && entry.role === "user") {
+    if (fold.open.length === 0) return fold;
+    const decision = readPlanReplyDecision(entry.text) ?? "none";
+    const resolved = new Map(fold.resolved);
+    for (const plan of fold.open) resolved.set(plan.id, decision);
+    return { resolved, open: [] };
+  }
+  const proposal = isPlanProposal(entry);
+  if (!proposal && !isWorkAfterPlan(entry)) return fold;
+  const open = fold.open.map((plan) => (plan.workAfter ? plan : { id: plan.id, workAfter: true }));
+  if (proposal) open.push({ id: entry.id, workAfter: false });
+  return { resolved: fold.resolved, open };
+}
+
+export function planReviewStatesFromFold(
+  fold: PlanReviewFold,
+  context: PlanReviewContext,
+): Map<string, PlanReviewState> {
+  const states = new Map<string, PlanReviewState>(fold.resolved);
+  for (const plan of fold.open) {
+    states.set(plan.id, plan.workAfter
+      ? "none"
+      : context.localReply?.planId === plan.id
+        ? context.localReply.decision
+        : context.threadRunning || context.hasPendingRequest ? "none" : "pending");
+  }
+  return states;
+}
+
 /**
  * Each proposal's review state, keyed by entry id. Derived only from the
  * entries and the thread's run state, so a live window and a cold
- * `thread/read` replay of the same transcript agree. One backward pass.
+ * `thread/read` replay of the same transcript agree.
  */
 export function derivePlanReviewStates(
   entries: readonly AppServerThreadEntry[],
   context: PlanReviewContext,
 ): Map<string, PlanReviewState> {
-  const states = new Map<string, PlanReviewState>();
-  let nextUserText: string | undefined;
-  let workAfter = false;
-  for (let index = entries.length - 1; index >= 0; index -= 1) {
-    const entry = entries[index];
-    if (entry.type === "message" && entry.role === "user") {
-      nextUserText = entry.text;
-      continue;
-    }
-    if (isPlanProposal(entry)) {
-      states.set(entry.id, reviewStateFor(entry, nextUserText, workAfter, context));
-    }
-    if (isWorkAfterPlan(entry)) {
-      workAfter = true;
-    }
-  }
-  return states;
+  let fold = EMPTY_PLAN_REVIEW_FOLD;
+  for (const entry of entries) fold = foldPlanReviewEntry(fold, entry);
+  return planReviewStatesFromFold(fold, context);
 }
 
-function reviewStateFor(
-  entry: AppServerThreadPlanEntry,
-  nextUserText: string | undefined,
-  workAfter: boolean,
-  context: PlanReviewContext,
-): PlanReviewState {
-  if (nextUserText !== undefined) {
-    return readPlanReplyDecision(nextUserText) ?? "none";
-  }
-  if (workAfter) return "none";
-  if (context.localReply?.planId === entry.id) return context.localReply.decision;
-  if (context.threadRunning || context.hasPendingRequest) return "none";
-  return "pending";
+/**
+ * A folder for one transcript as it streams. Each call resumes from a
+ * checkpoint one entry short of the previous call's end, the part a tail
+ * replacement or an append leaves in place, so a streamed delta reads only
+ * the entries it changed. Any other change folds from the start.
+ */
+export function createPlanReviewFolder(): (entries: readonly AppServerThreadEntry[]) => PlanReviewFold {
+  let previous: readonly AppServerThreadEntry[] | undefined;
+  let checkpoint = EMPTY_PLAN_REVIEW_FOLD;
+  let checkpointLength = 0;
+  const unchangedThroughCheckpoint = (entries: readonly AppServerThreadEntry[]): boolean => {
+    if (!previous || entries.length < checkpointLength) return false;
+    // Compares array slots only, so the entries themselves are not read.
+    for (let index = commonTranscriptPrefixLength(previous, entries); index < checkpointLength; index += 1) {
+      if (previous[index] !== entries[index]) return false;
+    }
+    return true;
+  };
+  return (entries) => {
+    let fold = EMPTY_PLAN_REVIEW_FOLD;
+    let index = 0;
+    if (unchangedThroughCheckpoint(entries)) {
+      fold = checkpoint;
+      index = checkpointLength;
+    }
+    const settled = Math.max(entries.length - 1, index);
+    for (; index < settled; index += 1) fold = foldPlanReviewEntry(fold, entries[index]);
+    previous = entries;
+    checkpoint = fold;
+    checkpointLength = settled;
+    for (; index < entries.length; index += 1) fold = foldPlanReviewEntry(fold, entries[index]);
+    return fold;
+  };
 }
 
 /** Grok's request to leave plan mode, which the plan card answers. */
