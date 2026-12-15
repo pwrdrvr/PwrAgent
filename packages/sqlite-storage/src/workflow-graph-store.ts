@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import {
-  workflowSummary, type WorkflowActor, type WorkflowRun, type WorkflowStep, type WorkflowStore, type WorkflowSummary,
+  StaleWorkflowCheckpoint, workflowSummary, type WorkflowActor, type WorkflowRun, type WorkflowStep, type WorkflowStore, type WorkflowSummary,
 } from "@pwragent/owner-core/workflow-graph-engine";
 import { validateWorkflowGraph, type WorkflowGraph } from "@pwragent/shared/workflow-graph";
 import type { StateDb } from "./state-db";
@@ -28,7 +28,17 @@ function scope({ backend, threadId }: WorkflowActor) {
   return JSON.stringify([backend, threadId]);
 }
 
+type Checkpoint = { id: string; checkpoint: string; revision: number; scope: string; summary: string };
+
+function references(run: WorkflowRun) {
+  return new Set(run.frames.flatMap((frame) => [frame.input, ...Object.values(frame.outputs)]));
+}
+
 export class WorkflowGraphStore implements WorkflowStore {
+  // Each payload is written for just one run. Track the last committed set
+  // separately from the mutable stack, including across a recovery claim.
+  private readonly committed = new WeakMap<WorkflowRun, Set<string>>();
+
   constructor(
     private readonly state: StateDb,
     private readonly directory: string,
@@ -105,7 +115,7 @@ export class WorkflowGraphStore implements WorkflowStore {
         } else {
           const row = db.prepare("SELECT checkpoint FROM workflow_graph_runs WHERE id = ? AND revision = ? AND active = 1")
             .get(run.id, run.revision) as { checkpoint: string } | undefined;
-          if (!row) throw new Error("Stale workflow checkpoint");
+          if (!row) throw new StaleWorkflowCheckpoint("Stale workflow checkpoint");
           previous = row.checkpoint;
           db.prepare("UPDATE workflow_graph_runs SET owner = ?, revision = ?, active = ?, summary = ?, checkpoint = ? WHERE id = ?")
             .run(process.pid, revision, active, summary, checkpoint, run.id);
@@ -119,26 +129,85 @@ export class WorkflowGraphStore implements WorkflowStore {
         }
       }).immediate();
     } catch (error) {
-      fs.unlinkSync(path.join(this.directory, checkpoint));
+      this.remove(checkpoint);
       throw error;
     }
     run.revision = revision;
-    if (previous && /^[a-f0-9-]{36}$/.test(previous)) {
-      try { fs.unlinkSync(path.join(this.directory, previous)); } catch { /* Already superseded. */ }
+    const current = references(run);
+    const prior = this.committed.get(run);
+    this.committed.set(run, current);
+    if (previous) this.remove(previous);
+    if (prior) for (const key of prior) if (!current.has(key)) this.remove(key);
+  }
+
+  private remove(key: string) {
+    if (!/^[a-f0-9-]{36}$/.test(key)) return;
+    try { fs.unlinkSync(path.join(this.directory, key)); } catch { /* Best effort after commit. */ }
+  }
+
+  private checkpoint(row: Checkpoint): WorkflowRun {
+    const run = this.read(row.checkpoint) as WorkflowRun;
+    const summary = JSON.parse(row.summary) as WorkflowSummary;
+    if (run.id !== row.id || scope(run.actor) !== row.scope || !run.actor.turnId
+      || !Array.isArray(run.frames) || !run.frames.length || run.frames.length > 8
+      || run.frames.some((frame) => !frame.node || !frame.slug || !Array.isArray(frame.trail)
+        || !frame.cycles || !frame.outputs || !frame.input)) throw new Error("Invalid checkpoint");
+    // A failed disk write can leave only SQLite's terminal metadata current.
+    if (summary.error === "persistence_failed") {
+      run.status = summary.status;
+      run.error = summary.error;
+      run.revision = row.revision;
     }
+    if (run.revision !== row.revision || run.status !== summary.status || run.count !== summary.count
+      || run.micros !== summary.micros || run.frames.at(-1)!.node !== summary.node) throw new Error("Checkpoint mismatch");
+    this.committed.set(run, references(run));
+    return run;
   }
 
   load(actor: WorkflowActor, id: string): WorkflowRun {
-    const row = this.state.raw.prepare("SELECT checkpoint FROM workflow_graph_runs WHERE scope = ? AND id = ?")
-      .get(scope(actor), id) as { checkpoint: string } | undefined;
+    const row = this.state.raw.prepare("SELECT id, checkpoint, revision, scope, summary FROM workflow_graph_runs WHERE scope = ? AND id = ?")
+      .get(scope(actor), id) as Checkpoint | undefined;
     if (!row) throw new Error("Unknown workflow run");
-    return this.read(row.checkpoint) as WorkflowRun;
+    return this.checkpoint(row);
   }
 
-  recover(alive: (pid: number) => boolean) {
-    const rows = this.state.raw.prepare("SELECT owner, checkpoint FROM workflow_graph_runs WHERE active = 1")
-      .all() as { owner: number; checkpoint: string }[];
-    return rows.filter(({ owner }) => !alive(owner)).map(({ checkpoint }) => this.read(checkpoint) as WorkflowRun);
+  // The checkpoint disk may be unwritable. Fence the last committed revision
+  // and close its active steps in SQLite without requiring another file.
+  failActive(id: string, revision: number, error: "checkpoint_unavailable" | "persistence_failed") {
+    const db = this.state.raw;
+    return db.transaction(() => {
+      const row = db.prepare("SELECT summary FROM workflow_graph_runs WHERE id = ? AND revision = ? AND active = 1")
+        .get(id, revision) as { summary: string } | undefined;
+      if (!row) return false;
+      const summary = { ...JSON.parse(row.summary), status: "failed", error };
+      db.prepare("UPDATE workflow_graph_runs SET revision = revision + 1, active = 0, summary = ? WHERE id = ?")
+        .run(JSON.stringify(summary), id);
+      db.prepare("UPDATE workflow_graph_steps SET status = 'failed' WHERE run = ? AND status IN ('running', 'approval', 'waiting')")
+        .run(id);
+      return true;
+    }).immediate();
+  }
+
+  recover(alive: (pid: number) => boolean, report?: (id: string, revision: number, pending: boolean) => void) {
+    const rows = this.state.raw.prepare("SELECT id, owner, revision, checkpoint, scope, summary FROM workflow_graph_runs WHERE active = 1")
+      .all() as (Checkpoint & { owner: number })[];
+    const runs: WorkflowRun[] = [];
+    for (const row of rows) {
+      if (alive(row.owner)) continue;
+      try {
+        runs.push(this.checkpoint(row));
+      } catch {
+        // A winner may already have advanced and removed this file.
+        let pending = false;
+        try {
+          if (!this.failActive(row.id, row.revision, "checkpoint_unavailable")) continue;
+        } catch {
+          pending = true;
+        }
+        report?.(row.id, row.revision, pending);
+      }
+    }
+    return runs;
   }
 
   runs(actor: WorkflowActor, id?: string) {

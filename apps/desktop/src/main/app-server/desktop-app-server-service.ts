@@ -1,3 +1,4 @@
+import { observeWorkflowCondition } from "../workflows/workflow-evidence";
 import { WorkflowService } from "../workflows/workflow-service";
 import { getResourceCheckoutService } from "../resource-checkouts/checkout-runtime";
 import { evaluateDesktopProviderAutomationPolicy } from "../settings/provider-automation-policy-service";
@@ -4370,36 +4371,21 @@ class DesktopAppServerService {
 
   private startWorkflows() {
     if (this.workflows || getAppStateMode() !== "active-profile") return;
-    this.workflows = new WorkflowService(getDesktopBackendRegistry(), async (actor, node) => {
-      if (node.when === "timer") throw new Error("Unexpected timer");
-      const condition: ThreadDependencyCondition = {
-        backend: actor.backend, threadId: actor.threadId,
-        when: node.when === "ci_failed" ? "ci_passed" : node.when,
-        turnId: node.turnId, prUrl: node.prUrl, headSha: node.headSha,
-      };
-      const snapshot = await this.readDependencyThread(condition);
-      const observed = evaluateCondition(condition, snapshot, Date.now(),
-        snapshot.turns.find((turn) => turn.id === condition.turnId),
-        (url) => this.prRepositoryAliases.canonicalizeUrl(url));
-      if (node.workspaceHead && observed.state === "satisfied") {
-        const cwd = await getDesktopBackendRegistry().resolveThreadWorkspaceCwd(actor.backend, actor.threadId);
-        const local = cwd && await readFactoryContinuationWorktreeHead(cwd, (args) => defaultThreadGitRunner(cwd, args));
-        if (!local || !local.headOid || local.dirty) return "failed";
-        // A push can precede the forge event. Never reuse an older green head.
-        if (local.headOid !== observed.headSha) return "waiting";
-      }
-      if (node.when === "ci_failed") {
-        if (observed.reason === "CI failed") return "satisfied";
-        if (observed.state === "satisfied") return "failed";
-      }
-      return observed.state;
-    }, (actor) => {
+    const canonicalize = (url: string) => this.prRepositoryAliases.canonicalizeUrl(url);
+    this.workflows = new WorkflowService(getDesktopBackendRegistry(), (actor, node) =>
+      observeWorkflowCondition(actor, node,
+        (condition) => this.readDependencyThread(condition),
+        canonicalize,
+        async () => {
+          const cwd = await getDesktopBackendRegistry().resolveThreadWorkspaceCwd(actor.backend, actor.threadId);
+          return cwd ? readFactoryContinuationWorktreeHead(cwd, (args) => defaultThreadGitRunner(cwd, args)) : undefined;
+        }), (actor) => {
       const registry = getDesktopBackendRegistry();
       const key = this.threadForgeDirectoryKey(actor);
       return Boolean(key && !registry.resolvePausedThreadProject(actor)
         && getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld
         && hasFactoryAutomaticWorkflowGrant(key, getExistingDesktopConfigStore()?.read("factory")));
-    });
+    }, canonicalize);
     this.workflows.start();
   }
 

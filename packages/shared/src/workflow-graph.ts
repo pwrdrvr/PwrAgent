@@ -14,7 +14,7 @@ export type WorkflowNode = { id: string; timeoutMs: number } & (
   | { type: "match"; path: string; op: "eq" | "ne" | "gt" | "lt" | "gte" | "lte"; value: string | boolean | number | null }
   | { type: "foreach"; items: string; concurrency: number; failure: "collect" | "fail"; action: WorkflowAction }
   | { type: "wait"; when: "ci_passed" | "ci_failed" | "pr_merged" | "turn_completed" | "timer";
-      delayMs?: number; turnId?: string; prUrl?: string; headSha?: string; workspaceHead?: boolean }
+      delayMs?: number; turnId?: string; prUrl?: string; headSha?: string; baseRefName?: string; workspaceHead?: boolean }
   | { type: "approval"; message: string; authority?: "factory" }
   | { type: "sub_workflow"; slug: string; version: number; args?: WorkflowData }
 );
@@ -125,12 +125,16 @@ function ports(raw: unknown, actionOnly = false): string[] {
             fields("when", "turnId");
             label(n.turnId);
           } else {
-            fields("when", "prUrl", "headSha", "workspaceHead");
+            fields("when", "prUrl", "headSha", "baseRefName", "workspaceHead");
             workflowCheck(n.workspaceHead === undefined || (n.when === "ci_passed"
               && typeof n.workspaceHead === "boolean"), "workspace head");
             workflowCheck(["pr_merged", "ci_passed", "ci_failed"].includes(n.when as string), "event");
             if (n.prUrl !== undefined) label(n.prUrl);
             if (n.headSha !== undefined) label(n.headSha);
+            if (n.baseRefName !== undefined) {
+              workflowCheck(n.workspaceHead === true, "base requires workspace head");
+              label(n.baseRefName);
+            }
           }
           break;
         case "approval":

@@ -1,3 +1,4 @@
+import { readFactoryContinuationWorktreeHead } from "../factory/factory-continuation-worktree-head";
 import type { WorkflowHandler } from "../agent-tools/pwragent-workflow-graph-agent-tools";
 import type { ScriptHandler } from "../agent-tools/pwragent-script-agent-tools";
 import { PendingServerRequests } from "./pending-server-requests";
@@ -3599,18 +3600,32 @@ export class DesktopBackendRegistry {
     });
   }
 
-  async workflowGitState(backend: AppServerBackendKind, threadId: string) {
+  async workflowGitState(backend: AppServerBackendKind, threadId: string, pr: PrSummary) {
     const cwd = await this.resolveThreadWorkspaceCwd(backend, threadId);
     if (!cwd) throw new Error("Missing workflow workspace");
-    return this.gitWorkingStateService.readWorkingState(cwd);
+    const local = await readFactoryContinuationWorktreeHead(cwd, (args) => defaultThreadGitRunner(cwd, args));
+    if (!local || local.headOid !== pr.headSha) throw new Error("Checkout does not match the selected PR");
+    const hints = openPrBaseHints([pr]);
+    if (!pr.headSha || !hints.length) throw new Error("Workflow needs a published, open PR");
+    const state = await this.gitWorkingStateService.readWorkingState(cwd, {
+      openPrBaseHints: hints, acceptedPushedCommitShas: [pr.headSha],
+    });
+    const { baseRefName, repositoryKey } = hints[0]!;
+    if (!state?.baseBranch || (state.baseRepository && state.baseRepository !== repositoryKey)
+      || (state.baseBranch !== baseRefName && state.baseBranch.slice(state.baseBranch.indexOf("/") + 1) !== baseRefName)) {
+      throw new Error("Selected PR base is unavailable in this workspace");
+    }
+    return state;
   }
 
   async workflowReview(
     actor: { backend: AppServerBackendKind; threadId: string; turnId: string }, branch: string, signal: AbortSignal,
+    expected?: { prUrl: string; headSha: string; baseRefName: string },
   ) {
     const request = {
       backend: actor.backend, threadId: actor.threadId, runMode: "pwragent-sub-agent" as const,
-      afterReview: "wait" as const, target: { type: "baseBranch" as const, branch },
+      afterReview: "wait" as const,
+      target: expected ? { type: "pullRequest" as const, url: expected.prUrl } : { type: "baseBranch" as const, branch },
     };
     // The agent's start_review queues behind its live turn. Workflow CI can
     // finish hours later. Authorize the same operation before owner dispatch.
@@ -3619,7 +3634,8 @@ export class DesktopBackendRegistry {
     });
     if (denied) throw new Error("Managed workflow review denied");
     signal.throwIfAborted();
-    return this.startReview(request);
+    const attribution = await this.readDelegatedTurnAncestry(actor);
+    return this.managedReviewService.submitWorkflowReview(request, attribution, signal, expected);
   }
 
   async workflowApproval(

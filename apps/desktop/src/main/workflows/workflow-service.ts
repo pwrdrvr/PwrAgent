@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
-  WorkflowEngine, workflowSummary, type WorkflowActor, type WorkflowPorts, type WorkflowRun,
+  StaleWorkflowCheckpoint, WorkflowEngine, workflowSummary, type WorkflowActor, type WorkflowRun,
 } from "@pwragent/owner-core/workflow-graph-engine";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import {
@@ -10,29 +10,40 @@ import {
 import { checkAgentAccessRequest } from "../agent-tools/agent-access-ceiling";
 import type { WorkflowHandler } from "../agent-tools/pwragent-workflow-graph-agent-tools";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
+import { readTurnStatus } from "../app-server/backend-registry-notifications";
+import { getMainLogger } from "../log";
 import { isProcessAlive } from "../profile";
 import { ScriptService } from "../scripts/script-service";
 import { workflowGraphStorage } from "../storage/desktop-workflow-graph-storage";
 import { builtinWorkflows, workflowPrompts } from "./builtin-workflows";
+import type { WorkflowObservation, WorkflowWait as Wait } from "./workflow-evidence";
 
-type Gate = Parameters<WorkflowPorts["gate"]>[0];
-type Wait = Extract<Gate, { type: "wait" }>;
-type Observe = (actor: WorkflowActor, node: Wait) => Promise<"waiting" | "satisfied" | "failed">;
+const log = getMainLogger("pwragent:workflows");
+type Observe = (actor: WorkflowActor, node: Wait) => Promise<WorkflowObservation>;
 
 export class WorkflowService {
   private readonly active = new Map<string, WorkflowEngine>();
+
+  private readonly pending = new Map<string, {
+    revision: number; reason: "checkpoint_unavailable" | "persistence_failed";
+  }>();
 
   constructor(
     private readonly host: DesktopBackendRegistry,
     private readonly observe: Observe,
     private readonly factoryAllowed: (actor: WorkflowActor) => boolean,
+    private readonly canonicalize: (url: string) => string,
     private readonly store = workflowGraphStorage(builtinWorkflows),
     private readonly scripts = new ScriptService(host),
   ) {}
 
   start() {
     this.host.workflowHandler = this.handle;
-    for (const run of this.store.recover(isProcessAlive)) this.launch(run, this.engine(run.actor));
+    const runs = this.store.recover(isProcessAlive, (id, revision, pending) => {
+      log.warn("Workflow checkpoint unavailable", { id, revision, pending });
+      if (pending) this.pending.set(id, { revision, reason: "checkpoint_unavailable" });
+    });
+    for (const run of runs) this.launch(run, this.engine(run.actor));
   }
 
   stop() {
@@ -49,6 +60,8 @@ export class WorkflowService {
   }
 
   readonly handle: WorkflowHandler = async (operation, args, caller) => {
+    // Retry a failed terminal write on demand if SQLite was also unavailable.
+    for (const id of this.pending.keys()) this.reconcile(id);
     const actor = { backend: caller.backend, threadId: caller.threadId, turnId: caller.turnId ?? randomUUID() };
     const version = args.version === undefined ? undefined : workflowNumber(args.version);
     const id = args.runId as string;
@@ -99,10 +112,23 @@ export class WorkflowService {
 
   private launch(run: WorkflowRun, engine: WorkflowEngine) {
     this.active.set(run.id, engine);
-    void engine.drive(run).catch(() => {
-      // Losing a checkpoint race leaves the winner responsible for the run.
+    void engine.drive(run).catch((error: unknown) => {
+      if (error instanceof StaleWorkflowCheckpoint) return;
+      log.warn("Workflow persistence failed", { id: run.id, revision: run.revision });
+      this.pending.set(run.id, { revision: run.revision, reason: "persistence_failed" });
+      this.reconcile(run.id);
     }).finally(() => this.active.delete(run.id));
     return workflowSummary(run);
+  }
+
+  private reconcile(id: string) {
+    const { revision, reason } = this.pending.get(id)!;
+    try {
+      this.store.failActive(id, revision, reason);
+      this.pending.delete(id);
+    } catch {
+      log.warn("Workflow terminal write pending", { id, revision });
+    }
   }
 
   private engine(actor: WorkflowActor) {
@@ -127,8 +153,15 @@ export class WorkflowService {
         signal.throwIfAborted();
         switch (node.type) {
           case "script": {
-            const input = node.slug === "workflow-preflight"
-              ? workflowObject(await this.host.workflowGitState(actor.backend, actor.threadId)) : args;
+            let input = args;
+            if (node.slug === "workflow-preflight") {
+              workflowCheck(typeof args.prUrl === "string" && args.prUrl, "PR URL");
+              const { pr } = await this.observe(actor, {
+                type: "wait", when: "ci_passed", prUrl: args.prUrl,
+              });
+              workflowCheck(pr, "selected PR attachment");
+              input = workflowObject(await this.host.workflowGitState(actor.backend, actor.threadId, pr));
+            }
             return this.scripts.workflow(actor, node.slug, input, signal);
           }
           case "decision": return this.host.callScriptTool(actor, "decisions_invoke", args, signal);
@@ -167,7 +200,7 @@ export class WorkflowService {
     });
   }
 
-  private wait(actor: WorkflowActor, node: Wait, signal: AbortSignal): Promise<"ok"> {
+  private wait(actor: WorkflowActor, node: Wait, signal: AbortSignal): Promise<"ok" | WorkflowData> {
     return new Promise((resolve, reject) => {
       // Subscribe before taking the snapshot, including during restart catch-up.
       let reading = false;
@@ -180,9 +213,15 @@ export class WorkflowService {
         reading = true;
         do {
           dirty = false;
-          const state = await this.observe(actor, node);
+          const { state, pr } = await this.observe(actor, node);
           if (dirty) continue;
-          if (state === "satisfied") resolve("ok");
+          if (state === "satisfied") {
+            if (node.workspaceHead) {
+              workflowCheck(pr?.headSha && pr.baseRefName && (!node.headSha || node.headSha === pr.headSha)
+                && (!node.baseRefName || node.baseRefName === pr.baseRefName), "PR changed");
+              resolve({ prUrl: pr.url, headSha: pr.headSha, baseRefName: pr.baseRefName });
+            } else resolve("ok");
+          }
           if (state === "failed") reject(new Error("Prerequisite failed"));
         } while (dirty && !signal.aborted);
         reading = false;
@@ -193,9 +232,16 @@ export class WorkflowService {
           if (backend !== actor.backend || (notification.method !== "turn/completed"
             && notification.method !== "turn/failed" && notification.method !== "turn/cancelled")
             || notification.params.threadId !== actor.threadId || notification.params.turnId !== node.turnId) return;
+          if (notification.method !== "turn/completed") return reject(new Error("Prerequisite failed"));
+          const status = readTurnStatus(notification.params.turn);
+          if (status === "completed") return resolve("ok");
+          if (status === "interrupted" || status === "cancelled" || status === "failed") {
+            return reject(new Error("Prerequisite failed"));
+          }
         } else if (notification.method === "pullRequest/status/updated") {
           const pr = notification.params.pr;
-          if (node.prUrl && pr && typeof pr === "object" && "url" in pr && pr.url !== node.prUrl) return;
+          if (node.prUrl && pr && typeof pr === "object" && "url" in pr && typeof pr.url === "string"
+            && this.canonicalize(pr.url) !== this.canonicalize(node.prUrl)) return;
         } else if (notification.method !== "thread/pullRequests/updated"
           || backend !== actor.backend || notification.params.threadId !== actor.threadId) return;
         void refresh().catch(reject);
@@ -206,10 +252,17 @@ export class WorkflowService {
   }
 
   private async review(actor: WorkflowActor, args: WorkflowData, signal: AbortSignal) {
-    const { base } = workflowObject(args, ["base"]);
+    const { base, prUrl, headSha, baseRefName } = workflowObject(args, ["base", "prUrl", "headSha", "baseRefName"]);
     workflowCheck(typeof base === "string" && base.length, "review base");
+    let expected: { prUrl: string; headSha: string; baseRefName: string } | undefined;
+    if (prUrl !== undefined || headSha !== undefined || baseRefName !== undefined) {
+      workflowCheck(typeof prUrl === "string" && prUrl && typeof headSha === "string" && headSha
+        && typeof baseRefName === "string" && baseRefName, "review target");
+      workflowCheck(base === baseRefName || base.slice(base.indexOf("/") + 1) === baseRefName, "review base changed");
+      expected = { prUrl, headSha, baseRefName };
+    }
     return this.terminal(signal, async () => {
-      const review = await this.host.workflowReview(actor, base, signal);
+      const review = await this.host.workflowReview(actor, base, signal, expected);
       return { backend: review.backend, threadId: review.reviewThreadId, turnId: review.turnId };
     }, ({ backend, notification }, turnId) => {
       if (backend !== actor.backend || (notification.method !== "item/completed"
@@ -220,8 +273,15 @@ export class WorkflowService {
       if (item.type !== "exitedReviewMode") return;
       const data = workflowObject(item.data);
       workflowCheck(!data.couldNotRun, "review unavailable");
-      const { findings } = workflowObject(data.reviewOutput);
-      workflowCheck(Array.isArray(findings), "review findings");
+      if (expected) {
+        const snapshot = workflowObject(workflowObject(data.context).pullRequestSnapshot);
+        const pr = workflowObject(snapshot.pullRequest);
+        workflowCheck(snapshot.headCommit === expected.headSha && typeof pr.url === "string"
+          && this.canonicalize(pr.url) === this.canonicalize(expected.prUrl)
+          && pr.baseRefName === expected.baseRefName, "review target changed");
+      }
+      const { findings, overall_correctness: verdict } = workflowObject(data.reviewOutput);
+      workflowCheck(Array.isArray(findings) && (findings.length || verdict === "patch is correct"), "review verdict");
       return { openFindings: findings.length, findings };
     });
   }

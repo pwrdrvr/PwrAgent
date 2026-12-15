@@ -29,7 +29,7 @@ function fixture(graphs: WorkflowGraph[], overrides: Partial<WorkflowPorts> = {}
     },
   };
   const engine = () => new WorkflowEngine(store, {
-    action: async () => ({}), gate: async () => "ok", now: () => 0,
+    action: async () => ({}), gate: async () => ({ prUrl: "fixture", headSha: "a", baseRefName: "main" }), now: () => 0,
     sleep: (_, signal) => new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason))),
     ...overrides,
   });
@@ -53,13 +53,13 @@ it("bounds re-entry, step count and reserved cost against an independent review-
         return {};
       } });
       const run = await f.run({ prUrl: "fixture" });
-      // Three setup nodes, then five nodes per repair, then a clean CI, review and match.
-      const clean = 6 + 5 * failures;
+      // Three setup nodes, then five nodes per repair, then a clean CI, review, match and head confirmation.
+      const clean = 7 + 5 * failures;
       const costStop = budget < failures ? 6 + 5 * budget : Infinity;
       const cycleStop = failures > 3 ? 23 : Infinity;
       const count = Math.min(steps, costStop, cycleStop, clean);
       expect(run.count).toBe(count);
-      expect(turns).toBe(Math.max(0, Math.floor((count - 2) / 5)));
+      expect(turns).toBe(Math.min(failures, Math.max(0, Math.floor((count - 2) / 5))));
       expect(run.micros).toBe(turns * 1e6);
       expect(run.status).toBe(clean === count ? "succeeded" : "failed");
       if (count < clean) expect(run.error).toBe(count === cycleStop ? "maxIterations"
@@ -82,7 +82,11 @@ it("joins in input order under scheduled completions with bounded workers and ex
         action: { type: "tool", name: "job", args: { index: "$item" } }, failure: collect ? "collect" : "fail" });
       g.inputs.jobs = "array";
       g.edges[0] = { from: "each", port: "ok", to: "record" };
-      if (collect) g.edges.push({ from: "each", port: "partial", to: "record" });
+      if (collect) {
+        g.edges.push({ from: "each", port: "partial", to: "partial" });
+        g.nodes.push({ ...leaf, id: "partial", args: { results: "$nodes.each" } });
+        g.edges.push({ from: "partial", port: "ok", exit: "partial" });
+      }
       g.nodes.push({ ...leaf, id: "record", args: { results: "$nodes.each" } });
       g.edges.push({ from: "record", port: "ok", exit: "done" });
       let active = 0;
@@ -107,8 +111,12 @@ it("joins in input order under scheduled completions with bounded workers and ex
       expect(peak).toBe(Math.min(failures.length, concurrency));
       const failed = !collect && failures.includes(true);
       expect(run.status).toBe(failed ? "failed" : "succeeded");
+      expect(run.exit).toBe(failed ? undefined : failures.includes(true) ? "partial" : "done");
       expect(joined).toEqual(failed ? undefined : failures.map((bad, value) => bad ? { failed: true } : { port: "ok", value }));
-    }), { numRuns: dstRunCount(8) });
+    }), {
+      numRuns: dstRunCount(8),
+      examples: [[fc.schedulerFor([1]), [true], 1, true]],
+    });
 });
 
 it.each(["wait", "approval"] as const)("restores a %s deadline across a restart, ignoring stale delivery", async (type) => {
@@ -229,4 +237,21 @@ it("rejects invalid paths, extra fields, entry cycles, duplicate ports and unbou
   const ready = structuredClone(builtinWorkflows[0]!);
   Object.assign(ready.nodes[1]!, { path: "input.constructor.prototype" });
   expect(() => validateWorkflowGraph(ready)).toThrow();
+});
+
+it("allows owner cancellation before a synchronous self-loop consumes its budget", async () => {
+  const g = graph(leaf);
+  g.inputs.repeat = "boolean";
+  g.nodes.push({ id: "loop", type: "match", path: "input.repeat", op: "eq", value: true, timeoutMs: 1000 });
+  g.edges = [
+    { from: "work", port: "ok", to: "loop" },
+    { from: "loop", port: "true", to: "loop" },
+    { from: "loop", port: "false", exit: "done" },
+  ];
+  g.limits.maxIterations = 100;
+  const f = fixture([g]);
+  setImmediate(() => f.first.cancel());
+  const run = await f.run({ repeat: true });
+  expect(run.status).toBe("cancelled");
+  expect(run.count).toBeLessThanOrEqual(16);
 });

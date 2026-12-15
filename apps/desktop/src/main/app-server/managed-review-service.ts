@@ -1790,6 +1790,52 @@ export class ManagedReviewService {
       || (queue?.hasActiveReviewAutoFix?.(thread, { includePublishingTerminal: false, ignoringTurnId }) ?? false);
   }
 
+  async submitWorkflowReview(
+    params: StartReviewRequest,
+    turnAttribution: ReturnType<typeof delegatedTurnAttribution>,
+    signal: AbortSignal,
+    expected?: { headSha: string; baseRefName: string },
+  ): Promise<StartReviewResponse> {
+    await this.host().assertThreadNotLocked(params.backend, params.threadId);
+    const request = await this.prepareReviewRequest(params);
+    if (expected) {
+      const snapshot = request.target.type === "pullRequest" && request.target.snapshot;
+      if (!snapshot || snapshot.headCommit !== expected.headSha || snapshot.pullRequest.baseRefName !== expected.baseRefName) {
+        throw new Error("PR changed before workflow review");
+      }
+    }
+    signal.throwIfAborted();
+    const invoking = this.blockingTurnIdForThread(request);
+    const key = "workflow:" + randomUUID();
+    const { pendingReviewId } = this.scheduleReviewStart({
+      request, turnAttribution, agentRequestKey: key, idempotencyKey: key,
+      invokingTurnId: invoking ?? buildPendingTurnId(request.threadId),
+      ...(!invoking || isPendingTurnId(request.threadId, invoking) ? { awaitingTurnBoundary: true as const } : {}),
+    });
+    const started = Promise.withResolvers<StartReviewResponse>();
+    const cancel = () => { this.cancelPendingReview(pendingReviewId, "Workflow cancelled"); };
+    const unsubscribe = this.context.turnState.reviewQueue.observe(pendingReviewId, (receipt) => {
+      if (receipt.status === "started") {
+        started.resolve({
+          backend: receipt.backend, threadId: receipt.threadId,
+          reviewThreadId: receipt.reviewThreadId, turnId: receipt.reviewTurnId,
+        });
+      } else if (receipt.status === "failed" || receipt.status === "cancelled") {
+        started.reject(new Error(receipt.error));
+      } else if (receipt.status === "scheduled" && signal.aborted) {
+        cancel();
+      }
+    });
+    signal.addEventListener("abort", cancel, { once: true });
+    try {
+      this.scheduleDrainDeferredReviewStarts(request);
+      return await started.promise;
+    } finally {
+      signal.removeEventListener("abort", cancel);
+      unsubscribe();
+    }
+  }
+
   async submitReview(params: StartReviewRequest & {
     idempotencyKey?: string;
   }, trustedSnapshot = false): Promise<
@@ -2156,7 +2202,9 @@ export class ManagedReviewService {
             });
             // Messaging already receives the failure event. A separate agent
             // retry prompt would run outside the contact's turn.
-            if (!candidate.request.messagingSource) failures.push({ error: message, target: candidate.request.target });
+            if (!candidate.request.messagingSource && !candidate.agentRequestKey?.startsWith("workflow:")) {
+              failures.push({ error: message, target: candidate.request.target });
+            }
             continue;
           } finally {
             this.guardedDrainReviewRequests.delete(starting.request);

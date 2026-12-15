@@ -11,6 +11,7 @@ function fixture() {
   const startThread = vi.spyOn(client, "startThread").mockResolvedValue({ threadId });
   const startTurn = vi.spyOn(client, "startTurn").mockResolvedValue({ threadId, turnId });
   const order: string[] = [];
+  const outcomes: unknown[] = [];
   const bindThread = vi.fn((id: string) => { order.push(`bind:${id}`); });
   const revoke = vi.fn(() => { order.push("revoke"); });
   const owner = new HeadlessAutomationTurns({
@@ -18,6 +19,7 @@ function fixture() {
     emit: async ({ notification }) => {
       if (notification.method === "thread/turnQueue/updated" && typeof notification.params.status === "string") {
         order.push(notification.params.status);
+        if (notification.params.status === "terminal") outcomes.push(notification.params.terminalStatus);
       }
     },
   }, {
@@ -39,7 +41,7 @@ function fixture() {
     threadStarts: { admit: async (_identity, start) => await start() },
   }));
   return {
-    owner, startThread, startTurn, order, revoke,
+    owner, startThread, startTurn, order, revoke, outcomes,
     start: () => owner.startAutomationHeadlessTurn({
       backend: "codex", agentThreadId: "agent", automationRunId: "run",
       input: [{ type: "text", text: "Fixture prompt" }],
@@ -76,4 +78,17 @@ it.each(["startThread", "startTurn"] as const)("revokes the grant when %s reject
   expect(run.revoke).toHaveBeenCalledTimes(1);
   expect([...run.owner.runningTurns()]).toEqual([]);
   expect(run.order).not.toContain("started");
+});
+
+it.each([
+  ["interrupted", "turn/cancelled"],
+  ["cancelled", "turn/cancelled"],
+  ["completed", "turn/completed"],
+] as const)("mirrors the provider's %s outcome even on turn/completed", async (status, expected) => {
+  const run = fixture();
+  await run.start();
+  await run.owner.emitHeadlessAutomationLifecycle("codex", {
+    method: "turn/completed", params: { threadId, turnId, turn: { id: turnId, status, output: [] } },
+  });
+  expect(run.outcomes).toEqual([expected]);
 });

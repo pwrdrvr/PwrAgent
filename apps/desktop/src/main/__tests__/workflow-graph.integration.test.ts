@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
 import { ScriptRegistry } from "@pwragent/owner-core/script-registry";
@@ -16,10 +17,12 @@ import { compileScript } from "../scripts/script-worker";
 import { StateDb } from "../state/state-db";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { builtinWorkflows } from "../workflows/builtin-workflows";
+import { observeWorkflowCondition } from "../workflows/workflow-evidence";
 import { WorkflowService } from "../workflows/workflow-service";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 
+const canonicalize = (url: string) => url === "alias" ? "canonical" : url;
 const actor = { backend: "codex" as const, threadId: "author", turnId: "turn" };
 const gate: WorkflowGraph = {
   slug: "gate", id: "gate", version: 1, inputs: { private: "string" },
@@ -111,6 +114,7 @@ it("pins immutable versions and fences stale workers after SQLite reopen at each
 });
 
 it("runs both starters from MCP through real BB-2 scripts, BB-3 rendering and simulated owner notifications", async () => {
+  vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
   const { dbPath, tempDir } = createTempStateDb("workflow-starters-");
   const db = StateDb.open(dbPath);
   let terminal = Promise.withResolvers<WorkflowRun>();
@@ -130,12 +134,22 @@ it("runs both starters from MCP through real BB-2 scripts, BB-3 rendering and si
   let mode = "full-access";
   let choice = "flake";
   const tools: string[] = [];
+  const pr = {
+    provider: "github.com" as const, org: "test", repo: "project", number: 7, url: "canonical",
+    headSha: "a".repeat(40), baseRefName: "feature", headRefName: "stack", state: "passing" as const,
+  };
+  const git = vi.fn(async () => ({ dirtyFiles: 0, unpushedCommits: 0, baseBehindCommitCount: 1, baseBranch: "origin/feature" }));
+  let incorrect = false;
+  let pushed = false;
+  let grant = false;
+  const approve = vi.fn(async () => "approved" as const);
   const host = {
     resolveThreadFileAccessRoots: async () => [tempDir],
     resolveThreadWorkspaceCwd: async () => tempDir,
     resolveAgentCallerExecutionMode: async () => mode,
     getThreadAgentMetadata: async () => ({}),
-    workflowGitState: async () => ({ dirtyFiles: 0, unpushedCommits: 0, baseBehindCommitCount: 1, baseBranch: "main" }),
+    workflowGitState: git,
+    workflowApproval: approve,
     promptTemplateOwner: async () => ({ service: new PromptTemplateService(tempDir) }),
     callScriptTool: async (_actor: unknown, tool: string) => {
       tools.push(tool);
@@ -147,10 +161,16 @@ it("runs both starters from MCP through real BB-2 scripts, BB-3 rendering and si
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
-    workflowReview: async () => {
+    workflowReview: async (_actor: unknown, base: string, _signal: AbortSignal, target: unknown) => {
+      expect(base).toBe("origin/feature");
+      expect(target).toEqual({ prUrl: pr.url, headSha: pr.headSha, baseRefName: pr.baseRefName });
       const findings = reviews++ === 0 ? [{ title: "Fix me" }] : [];
       emit("item/completed", { threadId: actor.threadId, turnId: "review",
-        item: { type: "exitedReviewMode", data: { reviewOutput: { findings } } } });
+        item: { type: "exitedReviewMode", data: {
+          context: { pullRequestSnapshot: { headCommit: pr.headSha, pullRequest: { url: pr.url, baseRefName: pr.baseRefName } } },
+          reviewOutput: { findings, overall_correctness: incorrect ? "patch is incorrect" : "patch is correct" },
+        } } });
+      if (pushed) pr.headSha = "b".repeat(40);
       return { ...actor, reviewThreadId: "child", turnId: "review" };
     },
     startAutomationHeadlessTurn: async ({ automationRunId, routing }: { automationRunId: string; routing: { role: string } }) => {
@@ -161,8 +181,8 @@ it("runs both starters from MCP through real BB-2 scripts, BB-3 rendering and si
   } as unknown as DesktopBackendRegistry;
   const scripts = new ScriptRegistry(new ScriptStore(db), new ScriptFileStore(tempDir), builtinScripts, compileScript);
   scripts.upsert({ slug: "workflow-verify", source: "export default async function(ctx) { return { tested: true }; }" });
-  const observe = vi.fn(async () => "satisfied" as const);
-  const service = new WorkflowService(host, observe, () => false, store, new ScriptService(host, scripts));
+  const observe = vi.fn(async () => ({ state: "satisfied" as const, pr: { ...pr } }));
+  const service = new WorkflowService(host, observe, () => grant, canonicalize, store, new ScriptService(host, scripts));
   const router = resolveAgentToolCatalogs({ workflowHandler: service.handle }).find((c) => c.id === "automation_inspection")!.router;
   const call = (tool: string, args: Record<string, unknown>) => router.handleMcpToolCall({ ...actor, tool, args });
   async function run(slug: string, input: Record<string, unknown>) {
@@ -175,7 +195,14 @@ it("runs both starters from MCP through real BB-2 scripts, BB-3 rendering and si
     for (const g of builtinWorkflows) expect(validateWorkflowGraph(g)).toBe(g);
     expect(await run("pr-ready-to-merge", { prUrl: "fixture" })).toMatchObject({ exit: "ready_to_merge" });
     expect(turns).toEqual(["rebase", "autofix"]);
-    expect([reviews, observe.mock.calls.length]).toEqual([2, 2]);
+    expect(git).toHaveBeenCalledWith(actor.backend, actor.threadId, pr);
+    expect(reviews).toBe(2);
+    incorrect = true;
+    expect(await run("pr-ready-to-merge", { prUrl: "fixture" })).toMatchObject({ status: "failed" });
+    incorrect = false;
+    pushed = true;
+    expect(await run("pr-ready-to-merge", { prUrl: "fixture" })).toMatchObject({ status: "failed" });
+    pushed = false;
     turns.length = 0;
     const input = { decisionId: "triage", runId: 1, jobId: 2 };
     expect(await run("ci-red-triage-and-fix", input)).toMatchObject({ exit: "rerun_requested", micros: 1000 });
@@ -192,6 +219,17 @@ it("runs both starters from MCP through real BB-2 scripts, BB-3 rendering and si
     expect((await call("workflow_patch_node", patch)).isError).toBe(true);
     expect((await call("workflow_validate", { graph: { ...gate, nope: true } })).isError).toBe(true);
     expect(await run("factory-issue-delivery", { issue: "fixture", prUrl: "fixture" })).toMatchObject({ status: "failed" });
+    expect(approve).not.toHaveBeenCalled();
+    const factory = { ...gate, id: "authority", slug: "authority", nodes: [{ ...gate.nodes[1], authority: "factory" }],
+      edges: gate.edges.slice(1) };
+    expect((await call("workflow_upsert", { graph: factory })).isError).toBeFalsy();
+    grant = true;
+    approve.mockImplementationOnce(async () => { grant = false; return "approved"; });
+    expect(await run("authority", { private: "value" })).toMatchObject({ status: "failed" });
+    expect(approve).toHaveBeenCalledTimes(1);
+    grant = true;
+    expect(await run("authority", { private: "value" })).toMatchObject({ exit: "done" });
+    expect(approve).toHaveBeenCalledTimes(2);
     const wait = { ...gate, slug: "timer", id: "timer", nodes: [
       { id: "timer", type: "wait", when: "timer", delayMs: 30000, timeoutMs: 60000 },
     ], edges: [{ from: "timer", port: "ok", exit: "done" }] };
@@ -199,13 +237,33 @@ it("runs both starters from MCP through real BB-2 scripts, BB-3 rendering and si
     terminal = Promise.withResolvers<WorkflowRun>();
     const start = await call("workflow_trigger", { slug: "timer", input: { private: "value" } });
     const runId = start.structuredContent?.id;
-    expect((await call("workflow_cancel", { runId })).isError).toBeFalsy();
-    expect((await terminal.promise).status).toBe("cancelled");
+    const cancel = await measureSqliteWrites(async () => {
+      expect((await call("workflow_cancel", { runId })).isError).toBeFalsy();
+      expect((await terminal.promise).status).toBe("cancelled");
+    });
+    expectSqliteWriteBudget({ scenario: "workflow-cancel", note: "Cancel a waiting run and close its active steps", writes: cancel.writes });
     terminal = Promise.withResolvers<WorkflowRun>();
     const retry = await call("workflow_retry", { runId });
     expect(retry.structuredContent?.id).not.toBe(runId);
-    expect((await call("workflow_cancel", { runId: retry.structuredContent?.id })).isError).toBeFalsy();
-    expect((await terminal.promise).status).toBe("cancelled");
+    const retryId = String(retry.structuredContent?.id);
+    vi.spyOn(store, "write").mockImplementationOnce(() => { throw new Error("Disk full"); });
+    const failed = await measureSqliteWrites(async () => {
+      expect((await call("workflow_cancel", { runId: retryId })).isError).toBeFalsy();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(store.load(actor, retryId)).toMatchObject({ status: "failed", error: "persistence_failed" });
+      expect(store.runs(actor, retryId).steps?.map((s) => s.status)).toEqual(["failed"]);
+    });
+    expectSqliteWriteBudget({ scenario: "workflow-write-failure", note: "Fence a failed checkpoint without writing a file", writes: failed.writes });
+    const restarted = await call("workflow_retry", { runId: retryId });
+    expect(restarted.isError).toBeFalsy();
+    const restartedId = String(restarted.structuredContent?.id);
+    vi.spyOn(store, "write").mockImplementationOnce(() => { throw new Error("Disk full"); });
+    vi.spyOn(store, "failActive").mockImplementationOnce(() => { throw new Error("SQLite unavailable"); });
+    expect((await call("workflow_cancel", { runId: restartedId })).isError).toBeFalsy();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(store.runs(actor, restartedId).runs[0]?.status).toBe("waiting");
+    expect((await call("workflow_runs", { runId: restartedId })).isError).toBeFalsy();
+    expect(store.runs(actor, restartedId).runs[0]?.status).toBe("failed");
     expect(store.recover(() => false)).toEqual([]);
     mode = "default";
     expect((await call("workflow_trigger", { slug: "ci-red-triage-and-fix", input })).isError).toBe(true);
@@ -213,7 +271,126 @@ it("runs both starters from MCP through real BB-2 scripts, BB-3 rendering and si
     expect((await call("workflow_list", {})).isError).toBeFalsy();
   } finally {
     service.stop();
+    vi.unstubAllEnvs();
     db.close();
     removeTempStateDbDir(tempDir);
   }
+});
+
+it("recovers healthy runs after a missing checkpoint and reclaims replaced outputs only after commit", async () => {
+  const { dbPath, tempDir } = createTempStateDb("workflow-recovery-");
+  const db = StateDb.open(dbPath);
+  const dir = path.join(tempDir, "graphs");
+  const store = new WorkflowGraphStore(db, dir, [gate]);
+  const engine = new WorkflowEngine(store, {
+    now: () => 1, action: async () => ({}), sleep: async () => {}, gate: async () => "ok",
+  });
+  try {
+    const broken = engine.create(gate, { private: "broken" }, actor);
+    const healthy = engine.create(gate, { private: "healthy" }, actor);
+    const stale = structuredClone(healthy);
+    const output = store.write("large");
+    healthy.frames[0]!.outputs.check = output;
+    store.save(healthy);
+    expect(() => store.save(stale)).toThrow("Stale");
+    expect(store.read(output)).toBe("large");
+    healthy.frames[0]!.outputs.check = store.write("replacement");
+    store.save(healthy);
+    const child = { ...healthy.frames[0]!, input: store.write("child"), outputs: { child: store.write("nested") } };
+    healthy.frames.push(child);
+    store.save(healthy);
+    healthy.frames.pop();
+    store.save(healthy);
+    expect(fs.existsSync(path.join(dir, child.input))).toBe(false);
+    expect(fs.existsSync(path.join(dir, child.outputs.child))).toBe(false);
+    const row = db.raw.prepare("SELECT checkpoint FROM workflow_graph_runs WHERE id = ?").get(broken.id) as { checkpoint: string };
+    fs.unlinkSync(path.join(dir, row.checkpoint));
+    expect(store.recover(() => false).map((r) => r.id)).toEqual([healthy.id]);
+    expect(store.runs(actor, broken.id).runs[0]).toMatchObject({ status: "failed", error: "checkpoint_unavailable" });
+    expect(fs.existsSync(path.join(dir, output))).toBe(false);
+    vi.spyOn(store, "read").mockImplementationOnce(() => {
+      store.save(healthy);
+      throw new Error("Superseded");
+    });
+    const report = vi.fn();
+    expect(store.recover(() => false, report)).toEqual([]);
+    expect(report).not.toHaveBeenCalled();
+    expect(store.recover(() => false)).toEqual([healthy]);
+    const invalid = db.raw.prepare("SELECT checkpoint FROM workflow_graph_runs WHERE id = ?").get(healthy.id) as { checkpoint: string };
+    fs.writeFileSync(path.join(dir, invalid.checkpoint), "{}");
+    expect(store.recover(() => false, report)).toEqual([]);
+    expect(report).toHaveBeenCalledWith(healthy.id, healthy.revision, false);
+    expect(store.runs(actor, healthy.id).runs[0]?.error).toBe("checkpoint_unavailable");
+  } finally {
+    db.close();
+    removeTempStateDbDir(tempDir);
+  }
+});
+
+it.each(["completed", "interrupted", "cancelled", "ci_passed"] as const)("uses live %s evidence without trusting a stale history read", async (outcome) => {
+  const when = outcome === "ci_passed" ? outcome : "turn_completed";
+  const { dbPath, tempDir } = createTempStateDb("workflow-events-");
+  const db = StateDb.open(dbPath);
+  const done = Promise.withResolvers<WorkflowRun>();
+  class TestStore extends WorkflowGraphStore {
+    override save(run: WorkflowRun, step?: WorkflowStep) {
+      super.save(run, step);
+      if (run.status === "succeeded" || run.status === "failed") done.resolve(run);
+    }
+  }
+  const graph: WorkflowGraph = {
+    ...gate, nodes: [{ id: "event", type: "wait", when, timeoutMs: 1000,
+      ...(when === "turn_completed" ? { turnId: "pinned" } : { prUrl: "alias" }) }],
+    edges: [{ from: "event", port: "ok", exit: "done" }],
+  };
+  const store = new TestStore(db, path.join(tempDir, "graphs"), [graph]);
+  const subscribed = Promise.withResolvers<(event: AgentEvent) => void>();
+  const host = {
+    resolveAgentCallerExecutionMode: async () => "full-access",
+    getThreadAgentMetadata: async () => ({}),
+    onEvent: (listener: (event: AgentEvent) => void) => {
+      subscribed.resolve(listener);
+      return () => {};
+    },
+  } as unknown as DesktopBackendRegistry;
+  let observed = false;
+  const observe = vi.fn(async () => ({ state: observed ? "satisfied" as const : "waiting" as const }));
+  const service = new WorkflowService(host, observe, () => false, canonicalize, store, {} as ScriptService);
+  try {
+    await service.handle("workflow_trigger", { slug: graph.slug, input: { private: "data" } }, { ...actor, transport: "mcp" });
+    const emit = await subscribed.promise;
+    if (when === "ci_passed") {
+      emit({ backend: actor.backend, notification: {
+        method: "pullRequest/status/updated", params: { pr: { url: "unrelated" } },
+      } } as AgentEvent);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(observe).toHaveBeenCalledTimes(1);
+    }
+    observed = when === "ci_passed";
+    emit({ backend: actor.backend, notification: when === "ci_passed"
+      ? { method: "pullRequest/status/updated", params: { pr: { url: "canonical" } } }
+      : { method: "turn/completed", params: { threadId: actor.threadId, turnId: "pinned",
+        turn: { id: "pinned", status: outcome, output: [] } } } } as AgentEvent);
+    const success = outcome === "completed" || outcome === "ci_passed";
+    expect(await done.promise).toMatchObject(success ? { exit: "done" } : { status: "failed", error: "step_failed" });
+    if (when === "turn_completed") expect(observe).toHaveBeenCalledTimes(1);
+  } finally {
+    service.stop();
+    db.close();
+    removeTempStateDbDir(tempDir);
+  }
+});
+
+it.each(["passing", "failing", "conflicting"] as const)("requires a matching checkout before accepting %s CI evidence", async (state) => {
+  const pr = {
+    provider: "github.com" as const, org: "test", repo: "project", number: 7, url: "canonical", headSha: "old",
+    state: state === "conflicting" ? "passing" as const : state,
+    ...(state === "conflicting" ? { mergeState: "conflicting" as const } : {}),
+  };
+  const observe = (headOid: string) => observeWorkflowCondition(actor,
+    { type: "wait", when: "ci_passed", workspaceHead: true, prUrl: "alias" },
+    async () => ({ turns: [], prs: [{ pr, fetchedAt: Date.now() }] }),
+    canonicalize, async () => ({ headOid, dirty: false }));
+  expect((await observe("new")).state).toBe("waiting");
+  expect((await observe("old")).state).toBe(state === "passing" ? "satisfied" : "failed");
 });

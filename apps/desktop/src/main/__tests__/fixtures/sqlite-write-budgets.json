@@ -1,4 +1,6 @@
 {
+  "workflow-write-failure": {"commits": 1, "note": "Fence a failed checkpoint without writing a file", "observedWalBytes": 12360, "rowsChanged": 2, "statements": 2},
+  "workflow-cancel": {"commits": 1, "note": "Cancel a waiting run and close its active steps", "observedWalBytes": 12360, "rowsChanged": 2, "statements": 2},
   "workflow-approve": {"commits": 2, "note": "Resume approval and commit the terminal outcome", "observedWalBytes": 20632, "rowsChanged": 4, "statements": 4},
   "workflow-resume": {"commits": 3, "note": "Claim a wait, complete it and pause for approval", "observedWalBytes": 32992, "rowsChanged": 6, "statements": 6},
   "workflow-idle": {"commits": 0, "note": "Read a suspended run without writes", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},

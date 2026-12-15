@@ -1,3 +1,4 @@
+import { setImmediate as yieldToOwner } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import {
@@ -42,6 +43,8 @@ export type WorkflowRun = {
 export type WorkflowSummary = Pick<WorkflowRun, "id" | "count" | "micros" | "status" | "exit" | "error">
   & { slug: string; version: number; node: string };
 
+export class StaleWorkflowCheckpoint extends Error {}
+
 export interface WorkflowStore {
   get(slug: string, version?: number): WorkflowGraph;
   write(value: unknown): string;
@@ -53,7 +56,7 @@ export interface WorkflowStore {
 type Gate = Extract<WorkflowNode, { type: "wait" | "approval" }>;
 export type WorkflowPorts = {
   action: (node: WorkflowAction, args: WorkflowData, signal: AbortSignal) => Promise<unknown>;
-  gate: (node: Gate, signal: AbortSignal) => Promise<"ok" | "approved" | "rejected">;
+  gate: (node: Gate, signal: AbortSignal) => Promise<"ok" | "approved" | "rejected" | WorkflowData>;
   now: () => number;
   sleep: (ms: number, signal: AbortSignal) => Promise<void>;
 };
@@ -249,8 +252,10 @@ export class WorkflowEngine {
           if (remaining > 0) await this.ports.sleep(remaining, signal);
           return { port: "ok", value: null };
         }
-        workflowCheck(await this.ports.gate(bind(node) as Gate, signal) === "ok", "event");
-        return { port: "ok", value: null };
+        {
+          const evidence = await this.ports.gate(bind(node) as Gate, signal);
+          return { port: "ok", value: evidence === "ok" ? null : workflowObject(evidence) };
+        }
       case "approval": {
         const port = await this.ports.gate(node, signal);
         workflowCheck(port === "approved" || port === "rejected", "approval");
@@ -286,7 +291,12 @@ export class WorkflowEngine {
   async drive(run: WorkflowRun) {
     const { signal } = this.controller;
     try {
+      let batch = 0;
       while (["running", "waiting", "approval"].includes(run.status)) {
+        if (batch++ === 8) {
+          await yieldToOwner();
+          batch = 1;
+        }
         signal.throwIfAborted();
         const f = run.frames.at(-1)!;
         const { graph, nodes } = this.index(f);
@@ -336,6 +346,7 @@ export class WorkflowEngine {
         }
       }
     } catch (error) {
+      if (error instanceof StaleWorkflowCheckpoint) throw error;
       if (signal.reason === "shutdown") return workflowSummary(run);
       const message = error instanceof Error ? error.message : "";
       run.status = signal.aborted ? "cancelled" : "failed";

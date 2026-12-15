@@ -32,12 +32,12 @@ Call `workflow_trigger` with `{ slug, version, input }`. Omitting the version se
 | Node | Behavior and ports |
 | --- | --- |
 | script | Runs a registered BB-2 slug with args. Scripts declaring decisions or agent prompts are refused. Success and no-op use ok. |
-| tool | Calls a named owner tool with args. The managed start_review action takes a base branch and waits for structured findings. Success uses ok. |
+| tool | Calls a named owner tool with args. The managed start_review action takes a base branch and queues behind active work. Supply prUrl, headSha and baseRefName together for a pinned PR review. An empty findings list requires an explicit correct verdict. Success uses ok. |
 | decision | Pass a registered decisionId or name and input or inputs in args. The result path selects one of the listed ports. For example, answers.0.choice selects a single classification and state selects a batch outcome. |
 | match | Compare path to a literal value with eq, ne, lt, lte, gt or gte. Ports are true and false. Missing fields fail the step. |
 | foreach | Resolve items from a path and apply action to at most 256 elements with concurrency 1 through 16. Join in input order. Each success carries port and value. Failure policy fail drains all workers then fails the step. Policy collect emits failed markers and takes partial if any failed, otherwise ok. |
 | agent_turn | Render a saved template with vars, then run a headless turn using backend, model, reasoningEffort and role. The workflow caller tag goes through turn routing. Completion uses ok. |
-| wait | Use ci_passed, ci_failed or pr_merged for an attached PR, turn_completed with a pinned turnId, or timer with delayMs. The owner evaluates Continue After evidence on registration, restart and relevant events. Success uses ok. |
+| wait | Use ci_passed, ci_failed or pr_merged for an attached PR, turn_completed with a pinned turnId, or timer with delayMs. The owner evaluates Continue After evidence on registration, restart and relevant events. With workspaceHead enabled, ci_passed requires a clean matching checkout and returns prUrl, headSha and baseRefName. Pin those fields on a later wait to confirm the same target. Success uses ok. |
 | approval | Requests an operator decision with approved and rejected ports. Missing or cancelled decisions fail closed. Setting authority to factory also requires the local Factory lease and project grant before and after approval. |
 | sub_workflow | Pin slug and version and pass args as inputs. The ok output includes the child's exit. No more than eight frames can be active. Recursive calls fail. |
 
@@ -47,10 +47,10 @@ The engine counts each closing edge on the active path against maxIterations. Th
 
 Use `workflow_runs` for this thread's last 100 runs or pass a runId for its last 100 step summaries. Pass the runId to `workflow_cancel` to interrupt a live run. On restart, the owner reattaches waits and asks again for unresolved approvals with the original deadline. It fails an interrupted action whose effect is uncertain. `workflow_retry` starts at entry with the original graph version and inputs. Check earlier effects before retrying.
 
-Profile files under `workflow-graphs/` hold definitions, inputs, outputs and checkpoint data. SQLite holds version pointers, run summaries and step metadata. Treat the files as private project data.
+Profile files under `workflow-graphs/` hold definitions, inputs, outputs and checkpoint data. SQLite holds version pointers, run summaries and step metadata. Superseded node outputs and child payloads are removed after the replacement checkpoint commits. If a checkpoint is unreadable, recovery marks that run failed and continues with other runs. Treat the files as private project data.
 
 ## Starter prerequisites
 
-- **pr-ready-to-merge** takes prUrl for an attached PR. It requires a clean, pushed branch with a known base and a project BB-2 script called workflow-verify. Register that script to invoke your targeted test or model-based test tool and throw on failure. After a repair, CI must pass on the local head before another review. The workflow stops at ready_to_merge and never merges.
+- **pr-ready-to-merge** takes prUrl for an attached GitHub.com PR in a local workspace supported by managed PR review. It requires a clean, pushed branch with a known base and a project BB-2 script called workflow-verify. Register that script to invoke your targeted test or model-based test tool and throw on failure. After a repair, CI must pass on the local head before another review. After a clean review it checks the same head and base again against the attachment, checkout and CI before returning ready_to_merge. It never merges.
 - **ci-red-triage-and-fix** takes a numeric runId and jobId and a decisionId. The registered decision must accept the bounded job log and return a first choice of flake or bug. A flake uses the forge rerun tool without an agent turn.
 - **factory-issue-delivery** takes issue text and an existing PR URL. It gates work on Factory authority and operator approval, runs a builder and the PR preparation graph, then waits for the merge.
