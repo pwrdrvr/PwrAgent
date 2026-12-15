@@ -166,53 +166,67 @@ Flight 1 (plaintext binary):
                                                        (k_hs_s2c, k_hs_c2s, k_app_s2c, k_app_c2s, session_id)
                                                          = HKDF_Expand_Labels(ikm, th_12)
                                                        sig_s = Ed25519_Sign(sk_s,
-                                                         "PWF3-handshake-server-v3\0" || th_12)
+                                                         "PWF3-handshake-server-v3\0" || th_12
+                                                         || lp16(server_peer_id) || server_ed25519_pk
+                                                         || CanonicalProfiles(selected_profiles)
+                                                         || u64_be(granted_scopes))
                                                        enc_s = AEAD_Seal(k_hs_s2c, nonce=0, aad=th_12,
-                                                         CBOR{ server_peer_id, server_ed25519_pk,
-                                                               selected_profiles, granted_scopes, sig_s })
+                                                         ServerAuthPayload)
 
 Flight 2 (header plaintext + AEAD encrypted identity):
   ServerAccept { ver=3, e_s[32], n_s[32],
-    selected_features: u64, pq_ct?: bytes,
-    enc_server_auth: bytes }
+    selected_features: u64, enc_server_auth: bytes,
+    pq_ct?: bytes }
   ◄───────────────────────────────────────────────────
 Verify dh != 0x00^32, derive keys from th_12
 Decrypt enc_server_auth with k_hs_s2c (aad=th_12)
 Verify server_ed25519_pk matches pinned peer key!
-Verify Ed25519_Verify(pk_s, "PWF3-handshake-server-v3\0" || th_12, sig_s)
+Verify Ed25519_Verify(pk_s, ServerSigInput, sig_s)
 Verify anti-escalation:
   (selected_features & ~offered_features) == 0
+  ∀(id, ver) ∈ selected_profiles:
+    id ∈ offered_profiles ∧ ver <= offered_profiles[id]
   (granted_scopes & ~requested_scopes) == 0
 th_full = SHA-256(th_12 || enc_server_auth)
 sig_c = Ed25519_Sign(sk_c,
-  "PWF3-handshake-client-v3\0" || th_full)
+  "PWF3-handshake-client-v3\0" || th_full
+  || lp16(client_peer_id) || client_ed25519_pk)
 enc_c = AEAD_Seal(k_hs_c2s, nonce=0, aad=th_full,
-  CBOR{ client_peer_id, client_ed25519_pk, sig_c })
+  ClientAuthPayload)
 
 Flight 3 (AEAD encrypted client auth; 1st app frames MAY follow immediately):
   ClientFinish { enc_client_auth: bytes }
   ───────────────────────────────────────────────────►
                                                        Decrypt enc_client_auth with k_hs_c2s (aad=th_full)
+                                                       Verify Ed25519_Verify(pk_c, ClientSigInput, sig_c)
                                                        Verify client_ed25519_pk is enrolled & non-revoked
                                                          (constant-time scan over pinned peer set, Dormer ik.rs pattern)
-                                                       Verify Ed25519_Verify(pk_c,
-                                                         "PWF3-handshake-client-v3\0" || th_full, sig_c)
-                                                       Intersect final granted_scopes with peer policy
+                                                       effective_scopes = granted_scopes & peer_stored_grant_scopes
+                                                       If effective_scopes != granted_scopes:
+                                                         immediately enforce effective_scopes and emit
+                                                         Control 0x0A GRANT_RENEW { 1: effective_scopes }
                                                        Session ESTABLISHED (directional AES-256-GCM records)
 ```
 
-#### 3.2.4 Canonical Binary Transcript & HKDF Key Schedule
-All handshake transcript inputs MUST use canonical big-endian binary encoding (NEVER JSON):
+#### 3.2.4 Canonical Binary Transcript, Interoperable Handshake CBOR & HKDF Key Schedule
+All handshake transcript inputs MUST use canonical big-endian binary encoding (NEVER JSON). Every offered and selected capability, profile, and scope is cryptographically authenticated against active narrowing or downgrade:
 ```text
+CanonicalProfiles(map) =
+    u16_be(len(map))                                       (2 B; max 512 entries)
+ || concat over (id, ver) sorted by id ascending of:
+      u16_be(id) || u16_be(ver)                            (4 B each; strictly increasing unique ids)
+
 CanonicalTranscript_1_2 =
-    "PWF3-transcript-v3\0"     (19 B)
- || u8(3)                      (protocol version)
- || e_c                        (32 B)
- || n_c                        (32 B)
- || u64_be(offered_features)   (8 B)
- || e_s                        (32 B)
- || n_s                        (32 B)
- || u64_be(selected_features)  (8 B)
+    "PWF3-transcript-v3\0"                                 (19 B)
+ || u8(3)                                                  (protocol version)
+ || e_c                                                    (32 B)
+ || n_c                                                    (32 B)
+ || u64_be(offered_features)                               (8 B)
+ || CanonicalProfiles(offered_profiles)                    (2 + 4 * N_off B)
+ || u64_be(requested_scopes)                               (8 B)
+ || e_s                                                    (32 B)
+ || n_s                                                    (32 B)
+ || u64_be(selected_features)                              (8 B)
  || [u16_be(len(pq_ek)) || pq_ek || u16_be(len(pq_ct)) || pq_ct  if PQ negotiated]
 
 th_12 = SHA-256(CanonicalTranscript_1_2)
@@ -223,7 +237,30 @@ k_hs_c2s   = HKDF-Expand(prk, "PWF3-hs-c2s\0"   || th_12, 32)
 k_app_s2c  = HKDF-Expand(prk, "PWF3-app-s2c\0"  || th_12, 32)
 k_app_c2s  = HKDF-Expand(prk, "PWF3-app-c2s\0"  || th_12, 32)
 session_id = HKDF-Expand(prk, "PWF3-session\0"  || th_12, 32)
+
+ServerSigInput =
+    "PWF3-handshake-server-v3\0"                           (25 B)
+ || th_12                                                  (32 B)
+ || lp16(server_peer_id)                                   (2 + len B)
+ || server_ed25519_pk                                      (32 B)
+ || CanonicalProfiles(selected_profiles)                   (2 + 4 * N_sel B)
+ || u64_be(granted_scopes)                                 (8 B)
+
+th_full = SHA-256(th_12 || enc_server_auth)
+
+ClientSigInput =
+    "PWF3-handshake-client-v3\0"                           (25 B)
+ || th_full                                                (32 B)
+ || lp16(client_peer_id)                                   (2 + len B)
+ || client_ed25519_pk                                      (32 B)
 ```
+
+All handshake flight envelopes and decrypted auth payloads MUST use **1-indexed RFC 8949 §4.2 Deterministic CBOR** (strictly ascending integer keys, minimal integer encodings, no trailing bytes, `<= 4,096 B` total pre-auth wire size):
+- **`ClientInit` (Flight 1):** `{ 1: ver (uint=3), 2: e_c (bstr[32]), 3: n_c (bstr[32]), 4: offered_features (uint u64), 5: offered_profiles (map<u16,u16>), 6: requested_scopes (uint u64), 7?: pq_ek (bstr[1184]) }`
+- **`ServerAccept` (Flight 2):** `{ 1: ver (uint=3), 2: e_s (bstr[32]), 3: n_s (bstr[32]), 4: selected_features (uint u64), 5: enc_server_auth (bstr), 6?: pq_ct (bstr[1088]) }`
+- **`ServerAuthPayload` (plaintext of `enc_server_auth`):** `{ 1: server_peer_id (tstr, 1..128 UTF-8 B), 2: server_ed25519_pk (bstr[32]), 3: selected_profiles (map<u16,u16>), 4: granted_scopes (uint u64), 5: sig_s (bstr[64]) }`
+- **`ClientFinish` (Flight 3):** `{ 1: enc_client_auth (bstr) }`
+- **`ClientAuthPayload` (plaintext of `enc_client_auth`):** `{ 1: client_peer_id (tstr, 1..128 UTF-8 B), 2: client_ed25519_pk (bstr[32]), 3: sig_c (bstr[64]) }`
 
 #### 3.2.5 Encrypted Record Layer (Dormer `noise.rs` Record Format)
 After handshake completion, every byte on Carrier A travels inside directional **AES-256-GCM** records modeled directly on Dormer's audited `crates/dormer-transport/src/noise.rs`:
@@ -309,7 +346,32 @@ Carrier B carries the **exact same `PWF3` 16-byte frames and lanes** over QUIC v
 2. **Strict Priority + Deficit Round-Robin Scheduler:** Outbound writer drains frames in strict order: `Control` (always first!) → `InteractiveRpc` & `RealtimeIo` (weighted fair share so PTY bursts NEVER starve navigation RPCs or `PING`!) → `EventStream` → `BulkBlob` (yields after every `<= 64 KiB` burst whenever higher-priority lanes have queued frames). No call site may bypass the scheduler (eliminating legacy `sendEnvelopeWithBackpressure` bypasses).
 3. **Inbound Socket Read Pause:** When inbound unread frame bytes exceed `2 MiB`, the transport MUST call `ws._socket.pause()` (or QUIC stops advancing `MAX_DATA`) until handlers drain below `512 KiB`.
 4. **20-Second Reverse-Proxy Heartbeat (`t3code` `socketHeartbeat.ts` Lesson):** Both endpoints emit `Control 0x03 PING { ts_mono_ms }` every **20 seconds** on idle links and answer with `0x04 PONG`, preventing Cloudflare, nginx, and AWS ALB 60-second idle WebSocket timeouts. Because `Control` strictly preempts `RealtimeIo` and `BulkBlob`, keepalives are NEVER starved behind PTY or file output.
-5. **Relative Hop Deadlines & End-to-End Cancellation (Fixing P1-3):** `RPC_REQ` carries `remaining_budget_ms: u32` (NEVER sender wall-clock epoch `deadlineAt`!). Each forwarding hop decrements elapsed monotonic milliseconds and rejects if `<= 0`. When a caller aborts an `AbortSignal`, the client MUST transmit `0x04 RPC_CANCEL { reason_code }` on `StreamId` (or QUIC `STOP_SENDING`), forwarded end-to-end to cancel remote SQLite/Git work immediately.
+5. **Relative Hop Deadlines & End-to-End Cancellation (Fixing P1-3):** `RPC_REQ` carries `remaining_budget_ms: u32` (NEVER sender wall-clock epoch `deadlineAt`!). Each forwarding hop decrements elapsed monotonic milliseconds and rejects if `<= 0`. When a caller aborts an `AbortSignal`, the client MUST transmit `0x04 RPC_CANCEL { 1: reason_code }` on `StreamId` (or QUIC `STOP_SENDING`), forwarded end-to-end to cancel remote SQLite/Git work immediately.
+
+### 4.4 Normative 1-Indexed Deterministic CBOR Key Registry
+
+Every CBOR-encoded `PWF3` frame payload MUST use **1-indexed positive integer map keys** encoded under RFC 8949 §4.2 Deterministic CBOR (keys sorted ascending, minimal length prefixes, no duplicate keys, no indefinite-length items):
+
+| Lane / Frame | CBOR Integer Keys (`1..N`) |
+|---|---|
+| **Handshake** (`ClientInit`, `ServerAccept`, `ServerAuthPayload`, `ClientFinish`, `ClientAuthPayload`) | Defined in §3.2.4 |
+| `Control 0x01 HELLO` / `0x02 HELLO_ACK` (Carrier B) | `{ 1: ver (u8=3), 2: peer_id (tstr), 3: peer_pk (bstr[32]), 4: features (u64), 5: profiles (map<u16,u16>), 6: scopes (u64), 7: sig (bstr[64]) }` |
+| `Control 0x03 PING` / `0x04 PONG` | `{ 1: ts_mono_ms (uint u64) }` |
+| `Control 0x05 ERROR` / `Rpc 0x03 RPC_ERR` | `WireError`: `{ 1: code (u16), 2: retryable (bool), 3?: retry_after_ms (u32), 4?: detail_code (u16), 5?: message (tstr <= 256 B) }` |
+| `Control 0x06 WINDOW_UPDATE` | `{ 1: lane (u8), 2: stream_id (u32), 3: delta_bytes (u32) }` |
+| `Control 0x07 KEY_UPDATE` | `{ 1: next_epoch (u8) }` |
+| `Control 0x08 PEER_DIR_DELTA` | `{ 1: epoch (u64), 2: base_seq (u64), 3: new_seq (u64), 4: upserts (PeerSummary[]), 5: removes (tstr[]) }` |
+| `Control 0x09 CLOSE` | `{ 1: code (u16), 2?: message (tstr <= 256 B) }` |
+| `Control 0x0A GRANT_RENEW` | `{ 1: effective_scopes (u64), 2?: expires_at_ms (u64) }` |
+| `InteractiveRpc 0x01 RPC_REQ` | `{ 1: method (tstr), 2: remaining_budget_ms (u32), 3: params (DetCBOR), 4?: idempotency_key (tstr) }` |
+| `InteractiveRpc 0x02 RPC_OK` | `{ 1: result (DetCBOR) }` (for `collection.read`, `CollectionResponse` keys `1..9` in §8.2) |
+| `InteractiveRpc 0x04 RPC_CANCEL` | `{ 1: reason_code (u16) }` |
+| `InteractiveRpc 0x05 RPC_STREAM_ITEM` | `{ 1: seq (u32), 2: item (DetCBOR) }` |
+| `EventStream 0x01 EVENT_BATCH` | `{ 1: sub_id (u32), 2: base_seq (u64), 3: new_seq (u64), 4: events (DetCBOR[]), 5?: string_table (tstr[]) }` |
+| `EventStream 0x02 SUB_OPEN` | `{ 1: sub_id (u32), 2: collection_id (u16), 3: scope_params (DetCBOR), 4?: resume_seq (u64) }` |
+| `EventStream 0x03 SUB_ACK` | `{ 1: sub_id (u32), 2: current_seq (u64) }` |
+| `EventStream 0x04 SUB_CLOSE` | `{ 1: sub_id (u32), 2?: reason_code (u16) }` |
+| `EventStream 0x05 SUB_RESET` | `{ 1: sub_id (u32), 2: current_seq (u64), 3: reason_code (u16) }` |
 
 ---
 
@@ -327,11 +389,14 @@ Modeled on **Dormer's `pair.rs` / `nearby-pair-and-lock-audit.md` (PWR-544)** an
   ```
   The one-time CPace secret MUST live strictly in the URL **`#code=` fragment**, NEVER in the query string, so reverse proxies, Cloudflare Access logs, and hosted web origins never record it.
 
-### 5.2 Mode 1 — One-Time Code / Link Pairing via CPace PAKE (Cloudflared, Tailscale, Outpost)
+### 5.2 Mode 1 — One-Time Code / Link Pairing via CPace255 PAKE (Cloudflared, Tailscale, Outpost)
 Used whenever peering across WAN, Cloudflared tunnels, Tailscale, or headless Docker/Linux Outposts:
-1. Host generates a short-lived (default 5 min, single-use) high-entropy CPace pairing code (≥ 80 bits entropy, e.g., 16 Crockford base32 characters) and prints/displays the `pwragent://pair?...#code=...` URI / QR code.
-2. Initiator and Host execute **CPace255 (`RFC 9807` / `draft-irtf-cfrg-cpace`)** over `/v3/fed/pair/cpace` using **canonical, domain-separated, big-endian length-prefixed binary associated data** (Dormer P0-8 pattern — NEVER `JSON.stringify`!):
+1. Host generates a short-lived (default 5 min / 300 s TTL, single-use) high-entropy CPace pairing code (16–64 characters from the Crockford Base32 alphabet `0123456789ABCDEFGHJKMNPQRSTVWXYZ`; default 16 chars = 80 bits CSPRNG entropy) and a fresh public session identifier `sid` (16–64 bytes, recommended 16 B CSPRNG), and prints/displays the `pwragent://pair?...#code=...` URI / QR code.
+2. Initiator (`Viewer`, role `A`) and Responder (`Host`, role `B`) execute **CPace255** per **`draft-irtf-cfrg-cpace-17`** (§7.2, Appendix A.5, `transcript_ir` ordering; note: NOT RFC 9807, which specifies OPAQUE) over `/v3/fed/pair/cpace` using **canonical, domain-separated, big-endian length-prefixed binary context and associated data** (Dormer P0-8 pattern — NEVER `JSON.stringify`!):
    ```text
+   DSI = "CPace255"
+   CI  = "PWF3-cpace-v3\0" || lp16(viewer_peer_id) || lp16(host_peer_id)
+
    AD_host =
        "PWF3-cpace-ad-host-v3\0"      (22 B)
     || lp16(host_peer_id)
@@ -346,8 +411,31 @@ Used whenever peering across WAN, Cloudflared tunnels, Tailscale, or headless Do
     || viewer_ed25519_pk              (32 B)
     || u64_be(requested_grant_scopes) (8 B)
    ```
-   where `lp16(s) = u16_be(utf8_len(s)) || utf8_bytes(s)`.
-3. Both sides derive a confirmation key + sealed enrollment key from the CPace `ISK`, verify mutual Ed25519 signatures over `SHA-256("PWF3-pair-confirm-v3\0" || ISK || AD_host || AD_viewer)`, and atomically persist each other's pinned `Ed25519` public key and approved `grant_scopes`.
+   where `lp16(s) = u16_be(utf8_len(s)) || utf8_bytes(s)`, and `lv(b)` is the LEB128 varint length-prefixed byte string defined in `draft-irtf-cfrg-cpace-17` §7.2:
+   ```text
+   len_zpad = max(0, 127 - len(lv("CPace255")) - len(lv(PRS)))
+   gen_str  = lv("CPace255") || lv(PRS) || lv(0x00^len_zpad) || lv(CI) || lv(sid)
+   r_bytes  = SHA-512(gen_str)[0..32];  r_bytes[31] &= 0x7f
+   G        = elligator2_map_to_curve(r_bytes)     // MUST be constant-time GF(2^255 - 19)!
+
+   Ya = X25519(ya, G);  Yb = X25519(yb, G)
+   K  = X25519(ya, Yb) = X25519(yb, Ya)            // MUST reject K == 0x00^32
+   ISK = SHA-512(
+       lv("CPace255_ISK") || lv(sid) || lv(K)
+    || lv(Ya) || lv(AD_viewer)
+    || lv(Yb) || lv(AD_host)
+   )
+   ```
+   **Constant-Time Requirement:** Because `r_bytes` is derived directly from the secret pairing code `PRS`, implementations MUST compute `elligator2_map_to_curve` using constant-time fixed-limb `GF(2^255 - 19)` arithmetic (fixed public-exponent addition chains for `p - 2` and `(p - 1)/2`, branchless conditional select, constant-time canonical reduction, and scratch-buffer zeroization)—NEVER variable-time `BigInt` modular exponentiation or secret-dependent branching.
+3. Both sides compute role-separated mutual Ed25519 confirmation signatures and derive the enrollment key:
+   ```text
+   confirm_digest  = SHA-256("PWF3-pair-confirm-v3\0" || ISK || AD_host || AD_viewer)
+   sig_host        = Ed25519_Sign(sk_host,   "PWF3-pair-confirm-host-v3\0"   || confirm_digest)
+   sig_viewer      = Ed25519_Sign(sk_viewer, "PWF3-pair-confirm-viewer-v3\0" || confirm_digest)
+   confirm_mac_key = HKDF-SHA256(ikm = ISK, salt = sid, info = "PWF3-pair-confirm-v3\0", len = 32)
+   enrollment_key  = HKDF-SHA256(ikm = ISK, salt = confirm_mac_key, info = "PWF3-pair-enrollment-v3\0", len = 32)
+   ```
+   Only after verifying the peer's role-separated confirmation signature does either peer atomically persist the pinned `Ed25519` public key and approved `grant_scopes`.
 
 ### 5.3 Mode 2 — Nearby Zero-Config Commit-Reveal SAS Pairing (LAN / Local Discovery)
 Adopted from **Dormer `pair.rs`**, with the **Dormer PWR-544 audit hardening baked in from day 1**:
@@ -355,7 +443,7 @@ Adopted from **Dormer `pair.rs`**, with the **Dormer PWR-544 audit hardening bak
 2. **Commit (`Viewer → Host`):** Viewer sends `(viewer_peer_id, viewer_ed25519_pk, requested_grant_scopes, commitment)` where `commitment = SHA-256("PWF3-pair-commit-v3\0" || viewer_ed25519_pk || viewer_nonce_32)`.
 3. **Challenge (`Host → Viewer`):** Host sends `(pair_id, host_peer_id, host_ed25519_pk, host_nonce_32)`.
 4. **Reveal (`Viewer → Host`):** Viewer reveals `viewer_nonce_32`. Host verifies `commitment` in constant time (preventing nonce grinding by either side or an on-LAN MITM).
-5. **Full-Transcript SAS (Fixing Dormer Audit Medium Finding):** Both sides compute:
+5. **Full-Transcript SAS & Normative Phonetic Word Encoding (Fixing Dormer Audit Medium Finding):** Both sides compute:
    ```text
    sas_digest = SHA-256(
        "PWF3-pair-sas-v3\0"
@@ -365,8 +453,15 @@ Adopted from **Dormer `pair.rs`**, with the **Dormer PWR-544 audit hardening bak
     || host_nonce_32      || viewer_nonce_32
     || u64_be(requested_grant_scopes)
    )
+
+   SAS_SYLLABLES[0..15] = [
+     "ba", "ce", "di", "fo", "gu", "ha", "je", "ki",
+     "lo", "mu", "na", "pe", "ri", "so", "tu", "va"
+   ]
    ```
-   and display a **6-digit code (`u32_be(sas_digest[0..4]) % 1_000_000`) + 4-word mnemonic (`sas_digest[4..10]`, ~44 bits total)** alongside the exact requested authority summary (e.g., *"Read threads & run turns"* vs *"Watch-only"*).
+   and display BOTH:
+   - **6-digit numeric code:** `String(u32_be(sas_digest[0..4]) % 1_000_000).padStart(6, "0")` (~19.93 bits), AND
+   - **4-word phonetic mnemonic:** Extract the 12 nibbles of `sas_digest[4..10]` (high nibble first per byte), partition into 4 consecutive 3-nibble groups `(n0, n1, n2)`, and map each group to `SAS_SYLLABLES[n0] + SAS_SYLLABLES[n1] + SAS_SYLLABLES[n2]` (48 bits; **~67.9 bits combined** across disjoint digest bytes) alongside the exact requested authority summary (e.g., *"Read threads & run turns"* vs *"Watch-only"*).
 6. **Operator Approval & Signed Pin:** Only after the host operator compares codes and clicks Approve does the host sign and return the approved `grant_scopes` (narrowed to operator selection) and persist the pinned peer.
 
 ### 5.4 Mandatory Credential & Authorization Hygiene (Dormer PWR-544 + `t3code`)
@@ -576,11 +671,11 @@ CollectionId: u16 =
     8?: resume_seq: u64              // Monotonic event sequence (t3code ShellStream pattern)
   }
   ```
-- **Response (`CollectionResponse` — 4 Mutually Exclusive Variants):**
-  1. **`1 = Unchanged { collection_rev: bstr[32], resume_seq: u64 }`** (~46 B total!) — entire collection matches `known_rev`.
-  2. **`2 = RangeUnchanged { collection_rev: bstr[32], range_rev: bstr[32], next_cursor?, resume_seq: u64 }`** (~90 B total!) — requested page window matches `known_baseline.range_rev`.
-  3. **`3 = Page { collection_rev, range_rev, baseline_token, items: Item[], next_cursor?, total_hint?, string_table?, resume_seq }`** — full page encoded in a single `O(k)` pass.
-  4. **`4 = Delta { collection_rev, range_rev, baseline_token, ops: DeltaOp[], next_cursor?, string_table?, resume_seq }`** — unified delta ops shared identically across Federation AND local Electron IPC:
+- **Response (`CollectionResponse` — 4 Mutually Exclusive Variants, 1-indexed DetCBOR keys `1..9`):**
+  1. **`1 = Unchanged`**: `{ 1: 1, 2: collection_rev (bstr[32]), 3: resume_seq (u64) }` (~46 B total!) — entire collection matches `known_rev`.
+  2. **`2 = RangeUnchanged`**: `{ 1: 2, 2: collection_rev (bstr[32]), 3: resume_seq (u64), 4: range_rev (bstr[32]), 7?: next_cursor (bstr <= 64 B) }` (~90 B total!) — requested page window matches `known_baseline.range_rev`.
+  3. **`3 = Page`**: `{ 1: 3, 2: collection_rev (bstr[32]), 3: resume_seq (u64), 4: range_rev (bstr[32]), 5: baseline_token (bstr[16]), 6: items (Item[]), 7?: next_cursor (bstr <= 64 B), 8?: total_hint (u32), 9?: string_table (tstr[]) }` — full page encoded in a single `O(k)` pass.
+  4. **`4 = Delta`**: `{ 1: 4, 2: collection_rev (bstr[32]), 3: resume_seq (u64), 4: range_rev (bstr[32]), 5: baseline_token (bstr[16]), 6: ops (DeltaOp[]), 7?: next_cursor (bstr <= 64 B), 8?: total_hint (u32), 9?: string_table (tstr[]) }` — unified delta ops shared identically across Federation AND local Electron IPC:
      - `Keep(prior_idx: u16)` (supports duplicate rows via multi-index hash buckets `Map<Hash, number[]>`, fixing P1-8!)
      - `Insert(item: Item)`
      - Strict validator enforces `0 <= prior_idx < prior.length` and rejects invalid references fail-closed in one shared `applyCollectionDelta()` function in `packages/federation`.
@@ -607,9 +702,9 @@ Instead of `O(P²)`/`O(P³)` full peer-directory replacement broadcasts on every
 ## 9. Security, Privacy & Operational Considerations
 
 1. **Zero Plaintext Leakage to Cloudflared / Proxies / Relays:** Under Carrier A (SIGMA-I), Cloudflare Tunnel edge nodes and reverse proxies observe only TLS-terminated opaque binary WebSocket frames containing fixed-size AEAD records. Both `server_peer_id` and `client_peer_id` are encrypted in Flights 2 and 3, preventing peer-graph correlation by intermediaries.
-2. **Downgrade & Reflection Resistance:** Both peers sign the canonical transcript hash containing `ver=3`, distinct role-separated domain strings (`"PWF3-handshake-server-v3\0"` vs `"PWF3-handshake-client-v3\0"`), both ephemeral keys, both nonces, and all negotiated features/profiles/scopes. Active version, PQ, or scope downgrade breaks both AEAD authentication and Ed25519 verification.
+2. **Downgrade, Narrowing & Reflection Resistance:** `CanonicalTranscript_1_2` (`th_12`) binds `ver=3`, both ephemeral keys, both nonces, `offered_features`, `CanonicalProfiles(offered_profiles)`, `requested_scopes`, `selected_features`, and optional PQ KEM artifacts into the HKDF key schedule and AEAD AAD. `ServerSigInput` (`sig_s`) additionally binds `server_peer_id`, `server_ed25519_pk`, `CanonicalProfiles(selected_profiles)`, and `granted_scopes` under the server's long-term `Ed25519` key (while keeping them encrypted inside `enc_server_auth`), and `ClientSigInput` (`sig_c`) binds `th_full = SHA-256(th_12 || enc_server_auth)`, `client_peer_id`, and `client_ed25519_pk` using role-separated domain strings (`"PWF3-handshake-server-v3\0"` vs `"PWF3-handshake-client-v3\0"`). Active version, PQ, profile, or scope narrowing/escalation breaks both AEAD authentication and Ed25519 verification.
 3. **Constant-Time Peer Pin Verification:** Following Dormer `noise/ik.rs:148-158`, the server MUST verify `Ed25519` proof of possession BEFORE scanning `enrolled_peers` in constant time, closing any enrolled-peer membership timing oracle.
-4. **Contributory DH & Key Zeroization:** Both ends MUST reject all-zero X25519 shared secrets (RFC 7748 §6.1) and zeroize ephemeral secrets and retired epoch keys immediately.
+4. **Contributory DH, Constant-Time Elligator 2 & Key Zeroization:** Both ends MUST reject all-zero X25519 shared secrets (RFC 7748 §6.1), compute CPace255 Elligator 2 map-to-curve using constant-time fixed-limb `GF(2^255 - 19)` arithmetic (never variable-time `BigInt` modular exponentiation), and zeroize ephemeral secrets, scratch limbs, and retired epoch keys immediately.
 5. **Decompression Bomb & Memory Exhaustion Defense:** Pre-auth frames are capped at `4 KiB`; post-auth frames are capped at `64 KiB` (Control/Event/Realtime) or `256 KiB` (InteractiveRpc/BulkBlob) BOTH on wire and after Zstd decompression. `PayloadLen` and declared `uncompressed_len` are verified BEFORE buffer allocation.
 6. **Route Independence & Loopback Isolation (`t3code` `05_remote.md`):** Saved routes are untrusted hints. Clients MUST verify the pinned `Ed25519` peer identity before transmitting any domain data, MUST NEVER fall back to `127.0.0.1` when a remote route fails, and MUST NEVER downgrade `wss://` to `ws://` for a peer paired over HTTPS.
 7. **Fenced Delegated Work (`t3code` `linkOrigin`):** Threads spawned by a peer lacking `SCOPE_PEER_ADMIN` / full-access scope carry an immutable `link_origin` stamp restricting mutations to that origin's threads and preventing escalation to host settings or further pairing.
@@ -617,9 +712,11 @@ Instead of `O(P²)`/`O(P³)` full peer-directory replacement broadcasts on every
 
 ---
 
-## 10. Canonical Wire Test Vectors
+## 10. Canonical Wire & Cross-Implementation Crypto Test Vectors
 
-All 9 test vectors below are mathematically verified using `node:crypto` (Ed25519 RFC 8032 test vector 1 seed `9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60`, public key `d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a`). Implementations MUST check in the complete 100%-coverage vector file (`packages/federation/test-vectors/pwf3-vectors.hex`) verified by an independent Python oracle and TypeScript exhaustive `satisfies` compile guards.
+Vectors 1–6 are checked by the TypeScript frame codec and the independent Python 3 oracle `verify_pwf3_vectors.py` against `pwf3-vectors.hex`. Vectors 7–10 use the TypeScript crypto implementation and `verify_pwf3_crypto_vectors.py` against the 43 entries in `pwf3-crypto-vectors.hex`. Both fixtures and their standard-library oracles live in `packages/federation/test-vectors/`.
+
+Identity keys use RFC 8032 Ed25519 test vector 1 (host seed `9d61b19d...cae7f60`, pk `d75a9801...f707511a`) and test vector 2 (viewer seed `4ccd089b...4fb8a6fb`, pk `3d4017c3...2af4660c`).
 
 ### Vector 1 — Control `PING` Frame (27 bytes)
 - Header: `magic="PWF3"`, `ver=3`, `lane=0x01 (Control)`, `flags=0x00`, `type=0x03 (PING)`, `stream=0`, `len=11`
@@ -629,12 +726,12 @@ All 9 test vectors below are mathematically verified using `node:crypto` (Ed2551
 a1 01 1b 00 00 01 8b cf e5 68 00
 ```
 
-### Vector 2 — Control `ERROR` Frame (`ERR_ITEM_TOO_LARGE`, 29 bytes)
-- Header: `magic="PWF3"`, `ver=3`, `lane=0x01`, `flags=0x00`, `type=0x05 (ERROR)`, `stream=0`, `len=13`
-- Payload: Deterministic CBOR `{ 1: 0x0402, 2: "budget" }` (illustrative compact error payload)
+### Vector 2 — Control `ERROR` Frame (`ERR_ITEM_TOO_LARGE`, 31 bytes)
+- Header: `magic="PWF3"`, `ver=3`, `lane=0x01`, `flags=0x00`, `type=0x05 (ERROR)`, `stream=0`, `len=15`
+- Payload: Deterministic CBOR `{ 1: 0x0402, 2: false, 5: "budget" }`
 ```hex
-50 57 46 33 03 01 00 05 00 00 00 00 00 00 00 0d
-a2 01 19 04 02 02 66 62 75 64 67 65 74
+50 57 46 33 03 01 00 05 00 00 00 00 00 00 00 0f
+a3 01 19 04 02 02 f4 05 66 62 75 64 67 65 74
 ```
 
 ### Vector 3 — InteractiveRpc `RPC_CANCEL` Frame (21 bytes)
@@ -661,31 +758,49 @@ a1 01 19 01 05
 00 00 00 00 00 00 00 00 de ad be ef
 ```
 
-### Vector 6 — `CollectionResponse.Unchanged` Frame (54 bytes)
-- Header: `magic="PWF3"`, `ver=3`, `lane=0x02`, `flags=0x01 (END_STREAM)`, `type=0x02 (RPC_OK)`, `stream=12 (0x0c)`, `len=38 (0x26)`
-- Payload: Deterministic CBOR `{ 1: 1 (Unchanged), 2: SHA-256("pwf3-page-0") }`
+### Vector 6 — `CollectionResponse.Unchanged` Frame (58 bytes)
+- Header: `magic="PWF3"`, `ver=3`, `lane=0x02`, `flags=0x01 (END_STREAM)`, `type=0x02 (RPC_OK)`, `stream=12 (0x0c)`, `len=42 (0x2a)`
+- Payload: Deterministic CBOR `{ 1: { 1: 1 (Unchanged), 2: SHA-256("pwf3-page-0"), 3: 0 (resume_seq) } }`
 - `rev0 = 6d21077a58052e29b9d114869fa35dfa477664b3dc62b4eca33d98ae7002f225`
 ```hex
-50 57 46 33 03 02 01 02 00 00 00 0c 00 00 00 26
-a2 01 01 02 58 20 6d 21 07 7a 58 05 2e 29 b9 d1
+50 57 46 33 03 02 01 02 00 00 00 0c 00 00 00 2a
+a1 01 a3 01 01 02 58 20 6d 21 07 7a 58 05 2e 29 b9 d1
 14 86 9f a3 5d fa 47 76 64 b3 dc 62 b4 ec a3 3d
-98 ae 70 02 f2 25
+98 ae 70 02 f2 25 03 00
 ```
 
-### Vector 7 — SIGMA-I Canonical Transcript Hash & Server Ed25519 Signature
-- Inputs: `ver=3`, `e_c = 0x11^32`, `n_c = 0x33^32`, `offered_features = 0x000000000000001f`, `e_s = 0x22^32`, `n_s = 0x44^32`, `selected_features = 0x000000000000000f` (164 bytes total)
-- `th_12 = SHA-256(CanonicalTranscript_1_2)`:
+### Vector 7 — Reconciled SIGMA-I Full Transcript, CBOR, HKDF, Mutual Ed25519 & AEAD
+- Inputs: `ver=3`, `e_c_sk = 0x11^32` (`e_c = 7b4e909b...0f73f13`), `e_s_sk = 0x22^32` (`e_s = 0faa684e...78570f20`), `n_c = 0x33^32`, `n_s = 0x44^32`, `offered_features = 0x1f`, `offered_profiles = { 1: 1, 2: 3 }`, `requested_scopes = 0x0f`, `selected_features = 0x0f`, `selected_profiles = { 1: 1, 2: 2 }` (version narrowing `2 <= 3`), `granted_scopes = 0x07`, `server_peer_id = "peer-host-01"` (RFC 8032 vector 1), `client_peer_id = "peer-viewer-01"` (RFC 8032 vector 2)
+- `th_12 = SHA-256(CanonicalTranscript_1_2)` (182 B transcript):
 ```hex
-60f801625e40d4ca2897226603a6abdb909ebcaabd3f85ad7916058ed4cabf55
+aceb824a34a3a26217d49f09a8ec04a2c747c89c6f54117f8c3b76bb3df4fa9b
 ```
-- `sig_s = Ed25519_Sign(rfc8032_seed_1, "PWF3-handshake-server-v3\0" || th_12)` (64 bytes):
+- `dh = X25519(e_c_sk, e_s)`: `9e004098efc091d4ec2663b4e9f5cfd4d7064571690b4bea97ab146ab9f35056`
+- `k_hs_s2c`: `2afbc4637ae75b0a92a6367e3ca3ef031ec273d1619ea6e6456e3ac6d66154b4`
+- `k_hs_c2s`: `6a7415347f84ef1bd11cd0618f40d38a6ddbc98447f0b3b9ef017cc1b61cac5f`
+- `k_app_c2s`: `b0a12da8079d70a1483352b89bdb5574ac0d13de63057e91eeb39cb42ee1eb2a`
+- `k_app_s2c`: `5b3a0cebbaf27687f3cb11ef752306b1fb9946c3d73c332437c6f778249f680e`
+- `session_id`: `06531d3eaf8de3a0c4ddb3f34aac66a39278a805119eb3891751d0afb22d3261`
+- `sig_s = Ed25519_Sign(sk_s, ServerSigInput)` (64 B):
 ```hex
-b04464af43117c86d9f4a2d4938092d4a1eb8939cd6ab197291a25971ef5d017
-fa7061642d12794a50a492424f8af820558504f1494a062dd1af9bbb8acb8703
+2113704fb0f1d219d7613edad6ba8d2431a5ff949453ac49d9ef5328ce975699
+bb900eb0fbd9089f1a4e05c8afe01d88e74fcffdfda010e3d41cf67ebea57b02
 ```
+- `th_full = SHA-256(th_12 || enc_server_auth)`:
+```hex
+1dd0e36d5b58a2d280640e38504c4006d66aa6755ed7f0976429f65651cd137f
+```
+- `sig_c = Ed25519_Sign(sk_c, ClientSigInput)` (64 B):
+```hex
+2c818b1dcf3479973a1e1b6eafa71418e391e8523685ffb915b9985bb37e693e
+1de3eba1c0ba68f9f5bdf7a15f968278dce2e65f0414c9c454b63bd13412eb0b
+```
+*(Full 1-indexed DetCBOR bytes `client_init_cbor`, `server_auth_cbor`, `enc_server_auth`, `server_accept_cbor`, `client_auth_cbor`, `enc_client_auth`, `client_finish_cbor` are checked in `packages/federation/test-vectors/pwf3-crypto-vectors.hex`.)*
 
-### Vector 8 — Canonical CPace `AD_host` Binary Encoding (88 bytes)
-- Inputs: `host_peer_id = "peer-host-01"`, `host_display_name = "Mac Studio"`, `host_ed25519_pk = d75a98...511a`, `offered_grant_scopes = 0x3f`
+### Vector 8 — CPace255 (`draft-irtf-cfrg-cpace-17`) AD, Context, Generator, ISK & Enrollment Key
+- Official `draft-irtf-cfrg-cpace-17` Appendix B.1.1 generator (`PRS="Password"`, `CI=6f630b425f726573706f6e6465720b415f696e69746961746f72`, `sid=7e4b4791d6a8ef019b936c79fb7f2c57`):
+  `64e8099e3ea682cfdc5cb665c057ebb514d06bf23ebc9f743b51b82242327074`
+- `AD_host` (`host_peer_id = "peer-host-01"`, `host_display_name = "Mac Studio"`, `host_ed25519_pk = d75a98...511a`, `offered_grant_scopes = 0x3f`, 88 bytes):
 ```hex
 50 57 46 33 2d 63 70 61 63 65 2d 61 64 2d 68 6f
 73 74 2d 76 33 00 00 0c 70 65 65 72 2d 68 6f 73
@@ -695,11 +810,26 @@ d7 5a 98 01 82 b1 0a b7 d5 4b fe d3 c9 64 07 3a
 00 00 00 00 00 00 00 3f
 ```
 - `SHA-256(AD_host)`: `e25f2328d438f1648b9a7e0ed9913a7cb4b60e710187fdc3d42dede89a6f963f`
+- PWF3 pairing flow (`code="ABCDEFGHJKMNPQRS"`, `sid=0xaa^16`, `viewer=("peer-viewer-01","MacBook Pro",pk_2,0x0f)`, `ya_sk=0x31^32`, `yb_sk=0x42^32`):
+  - `G`: `f14ae1b270718f3b216672bd10c22a393c0c4d93074a927e00499e98118cf229`
+  - `ISK`: `a3f87c13afa37885596fe454e0d83d154270163fdead236f7ae6444eeda6341b084a89db1d36db5ad9ca4e863cb660570a3b0022cc8790c1efe6e10cf9cfc114`
+  - `confirm_digest`: `3112c9d1f560100ff606fe0638a8633fed2261cccf1c8328306131b08e5d224d`
+  - `enrollment_key`: `c4aa0c9e1401931d4f598392de7bf7126ab7c7dc97a2b8807b2e1db0b4031731`
 
 ### Vector 9 — Nearby Commit-Reveal Full-Transcript SAS Derivation
 - Inputs: `ver=3`, `host_peer_id = "peer-host-01"`, `viewer_peer_id = "peer-viewer-01"`, `host_ed25519_pk = d75a98...511a`, `viewer_ed25519_pk = 0x55^32`, `host_nonce = 0x77^32`, `viewer_nonce = 0x66^32`, `requested_grant_scopes = 0x0f` (184 bytes)
+- `commitment = SHA-256("PWF3-pair-commit-v3\0" || 0x55^32 || 0x66^32)`: `cdf352b58e62d59d69a3796be2efaf057ed1ea2abc2d0061b53055b303c475ab`
 - `sas_digest = SHA-256(sas_transcript)`: `4fc8d05f1b0f6f4a3d919baf88b4bcd3b9a52e4f1d5179259f006ad38c56ff98`
 - **6-Digit Display Code:** `560607` (`0x4fc8d05f % 1_000_000`)
+- **4-Word Phonetic Mnemonic:** `cepeba vajeva gunafo somuce` (`sas_digest[4..10] = 1b 0f 6f 4a 3d 91`)
+
+### Vector 10 — Dormer-Style `RecordCipher` AES-256-GCM & Epoch Rekey
+- Key epoch 0 (`k_app_c2s` from Vector 7), counter `0`, plaintext `"pwf3-record-epoch-0"`:
+  `0000000000000000a307eac8bf6b7769e3779ef9327ea5171cc62408948979f700db7311c07b242ba5ff00`
+- Key epoch 1 (`HKDF-Expand(k_app_c2s, "PWF3-rekey-v3\0" || 0x01, 32)`):
+  `193e5ebe612fc38758f59787f4f6e7d37aa9bbc6943d65e73634143cdae98d5f`
+- Record epoch 1, counter `0`, plaintext `"pwf3-record-epoch-1"`:
+  `0000000000000000f06368883f762d3f9d2d20e156794c26aae5f3908f45398f42fcac1b64c4ee3dd3acb8`
 
 ---
 

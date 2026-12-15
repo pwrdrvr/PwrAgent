@@ -86,6 +86,17 @@ Read this before changing thread lenses, Attention membership/order, unread stat
 - If a thread leaves and returns, give it a new rank at the top.
 - The reducer and design rationale are in [attention-order.ts](../apps/desktop/src/renderer/src/features/navigation/attention-order.ts).
 
+### List choreography
+
+- A sidebar list changes shape (which rows it holds, their order, their projects and pins) only through `list-choreography.ts`; row content (status, chips, times, unread) stays live. It applies to every lens, and matters most to the ones that filter: Attention and its narrowed scopes, Updated and Created under an emoji filter, and a filtered Directories list.
+- While the operator is on the list (the pointer on a row, or keyboard focus the keyboard moved there) nothing structural changes, except that a departure already in flight finishes, since its row is already hidden. A keyboard focus hold ends when the pointer leaves the list or the focused row leaves the document. Arrivals still append, as before. A row that no longer belongs stays where it is, dimmed under a faint hatch, with a dashed chip naming where it went (→ In progress, Read, or Moved). The Directories filter holds its members and open projects with the rest of the snapshot (`HoverStableSidebarSnapshot.filter`).
+- A leaving row departs once it has shown its chip for 0.9 s and 250 ms after the list was released. Its envelope (`list-departure-motion.ts`), drawn only for a row inside the visible list, folds the card, seals it, and flies it to the Attention tab's readouts when it started a turn, or off to the side otherwise; the list commits once the envelope has lifted (1.18 s), and the rows below slide up. A full departure lasts 2.8 s; the envelopes of one batch go 140 ms apart, the eighth and later together, so a bulk change never holds blank slots longer than about 2.2 s. A row that starts leaving while a departure is in flight stays, marked, through that commit and then departs on its own beat; a departed row that matches again (or is opened) mid-flight shows again when the departure commits. Changing lenses shows every hidden row again.
+- Any other structural change commits at most once per 2.5 s, so a burst of updates reads as one move. Moved rows slide from where they were (340 ms).
+- The open thread is sticky: it never departs, even after the pointer leaves. It keeps its place and its chip until another thread is opened, then departs like any other.
+- A command the operator chose (a pin, a reorder, a jump, Show more, a reveal) shows its result at once: `reveal` and an explicit `release` bypass the pace and the departure.
+- Reduce Motion keeps the holds and the beat but drops the envelope and the slide. Calm motion folds and fades the envelope in place, with no flight.
+- `list-choreography.model.test.ts` states the timing rules over random hover, update, selection and clock sequences; `useHoverStableSnapshot.choreography.test.tsx` holds the hook to them.
+
 ### Drafts lens
 
 - Drafts is the second state lens.

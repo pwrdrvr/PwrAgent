@@ -3,8 +3,16 @@ import { Editor } from "@tiptap/react";
 import { aroundAll, aroundEach } from "vitest";
 import { getActWarningGuard } from "./act-warning-guard";
 import { getEditorTeardown } from "./editor-teardown";
+import {
+  IMMEDIATE_LIST_CHOREOGRAPHY_TIMING,
+  setListChoreographyTimingOverride,
+} from "../features/navigation/list-choreography";
 
 getEditorTeardown().install(Editor);
+
+// Sidebar lists settle at once unless a test exercises list choreography;
+// such a test sets real timing and drives the clock itself.
+setListChoreographyTimingOverride(IMMEDIATE_LIST_CHOREOGRAPHY_TIMING);
 
 const actWarningGuard = getActWarningGuard();
 actWarningGuard.install();

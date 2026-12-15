@@ -266,8 +266,14 @@ import {
   type RenamingThreadRow,
 } from "./thread-action-hotkeys";
 import { RecentsList } from "./RecentsList";
-import { createHoverStableSidebarHydrator } from "./hover-stable-sidebar-snapshot";
 import { useHoverStableSnapshot } from "./useHoverStableSnapshot";
+import { useRevealPendingCreations } from "./useRevealPendingCreations";
+import { ListLeavingContext } from "./list-leaving-context";
+import {
+  useSidebarLeavingState,
+  useSidebarSnapshot,
+  useSidebarListChoreography,
+} from "./useSidebarListChoreography";
 import {
   formatReviewThreadCount,
   getThreadRowStatus,
@@ -905,6 +911,21 @@ type SidebarProps = {
 // One empty list, so a render with nothing starting hands the lists the same
 // array and their effects keyed on it stay put.
 const NO_STARTING_THREADS: PendingLaunchpadCreation[] = [];
+
+/** The list's reads still in flight: stale pages and pages whose rows have not landed. */
+function outstandingListReads(
+  resources: Iterable<[string, { id: string; state: { stale?: boolean; error?: unknown } }]> | undefined,
+  pagesAwaitingRows: readonly string[] | undefined,
+): string[] {
+  const reads: string[] = [];
+  for (const [, resource] of resources ?? []) {
+    // The Drafts card's off-lens counts are no part of the list.
+    if (resource.state.stale && !resource.state.error && !resource.id.startsWith(DRAFT_REACTIONS_RESOURCE_PREFIX)) {
+      reads.push(resource.id);
+    }
+  }
+  return pagesAwaitingRows ? [...reads, ...pagesAwaitingRows] : reads;
+}
 /**
  * Stands for this machine among the peers the sub-thread worktree list asks,
  * when the parent runs elsewhere. `isFederationInstanceId` admits no colon.
@@ -1711,36 +1732,30 @@ function SidebarContent(props: SidebarProps) {
   });
   const directoryFilter = directoryFilterView.filter;
   const sidebarDirectories = directoryFilterView.directories;
-  const sidebarSnapshot = useMemo(
-    () => ({
-      directories: sidebarDirectories,
-      threads: props.threads,
-      visibleKeys: sidebarPageState.visibleKeys,
-      order: sidebarPageState.order,
-    }),
-    [sidebarDirectories, props.threads, sidebarPageState],
-  );
-  // One hydrator per Sidebar instance: it holds the previous hydrated result
-  // so a render that changes nothing hands the rows back their existing
-  // object identities, which is what lets the memoized rows bail out while
-  // the pointer rests on one.
-  //
-  // Built lazily. `useRef(createHoverStableSidebarHydrator())` would keep the
-  // first hydrator but still evaluate the factory on every render and discard
-  // the result, which is the per-render allocation this whole seam exists to
-  // remove.
-  const hydratorRef = useRef<ReturnType<typeof createHoverStableSidebarHydrator>>(undefined);
-  hydratorRef.current ??= createHoverStableSidebarHydrator();
-  const hydrateHoverStable = hydratorRef.current;
+  // The Directories filter's members are structure too: a row that stops
+  // matching is held (and marked) with the rest of the list.
+  const directoryFilterMatcher = directoryFilterView.matcher;
+  const sidebarSnapshot = useSidebarSnapshot({
+    directories: sidebarDirectories,
+    threads: props.threads,
+    pageState: sidebarPageState,
+    matcher: directoryFilterMatcher,
+  });
+  const { choreography, hydrateFrozenValue, leavingReasonsRef } = useSidebarListChoreography({
+    directoriesLens: props.browseMode === "directories",
+    selectedItemKey: props.selectedItemKey,
+    rowsByKey,
+    // A pin moves a row in Directories and, with a Pinned group, in Updated
+    // and Created (into or out of the group), so none of them may take a new
+    // rank under the pointer.
+    refreshThreadPinRanks: !lensShowsPinOrder(props.browseMode, pinnedThreadsOnTop),
+    // Read at call time: both mount below.
+    scrollRegion: () => scrollRegionRef.current,
+    sidebar: () => sidebarRef.current,
+  });
   const hoverStableSnapshot = useHoverStableSnapshot({
-    hydrateFrozenValue: (frozen, latest) =>
-      hydrateHoverStable(frozen, latest, {
-        // A pin moves a row in Directories and, with a Pinned group, in
-        // Updated and Created (into or out of the group), so none of them
-        // may take a new rank under the pointer.
-        refreshThreadPinRanks: !lensShowsPinOrder(props.browseMode, pinnedThreadsOnTop),
-        removeMissingThreads: props.browseMode === "attention",
-      }),
+    hydrateFrozenValue,
+    choreography,
     scope: hoverStableScope(props.browseMode, attentionScope, reactionFilter, directoryFilter),
     // A pin or reorder settles with its pages invalidated; their re-read,
     // not the command's reply, carries the new order. A failed read stays
@@ -1748,28 +1763,19 @@ function SidebarContent(props: SidebarProps) {
     // following background updates under the pointer until it leaves.
     // A read has landed only once the rows carry it. Freezing in the render
     // where its page arrives would hold the rows from before that page.
-    outstandingReads: [
-      // The Drafts card's off-lens counts are no part of the list.
-      ...[...props.pagedNavigation?.resources.values() ?? []]
-        .filter((resource) => resource.state.stale && !resource.state.error
-          && !resource.id.startsWith(DRAFT_REACTIONS_RESOURCE_PREFIX))
-        .map((resource) => resource.id),
-      ...props.pagesAwaitingRows ?? [],
-    ],
+    outstandingReads: outstandingListReads(props.pagedNavigation?.resources, props.pagesAwaitingRows),
     value: sidebarSnapshot,
   });
-  const creationRevision = JSON.stringify([...props.pendingLaunchpadCreations ?? [], ...props.pendingThreadStartRows ?? []]
-    .map((creation) => [creation.operationId, creation.threadKey]));
-  const revealedCreationRevisionRef = useRef(creationRevision);
-  const revealCreation = hoverStableSnapshot.reveal;
-  useLayoutEffect(() => {
-    if (revealedCreationRevisionRef.current === creationRevision) return;
-    revealedCreationRevisionRef.current = creationRevision;
-    // Submitting from the composer bypasses the sidebar's command wrappers.
-    // Reveal each creation/handoff before paint, then let the existing read
-    // fence freeze its landed position. Background arrivals still append.
-    revealCreation(() => undefined);
-  }, [creationRevision, revealCreation]);
+  useRevealPendingCreations(props.pendingLaunchpadCreations, props.pendingThreadStartRows, hoverStableSnapshot.reveal);
+  // Held filter membership: a row that stopped matching stays until it departs.
+  const heldDirectoryFilter = hoverStableSnapshot.value.filter;
+  const { leavingStore, heldMatcher: heldDirectoryThreadFilter } = useSidebarLeavingState({
+    leavingKeys: hoverStableSnapshot.leavingKeys,
+    latestThreads: props.threads,
+    matcher: directoryFilterMatcher,
+    heldFilter: heldDirectoryFilter,
+    leavingReasonsRef,
+  });
   const renderedDirectories = hoverStableSnapshot.value.directories;
   const presentedThreads = hoverStableSnapshot.value.threads;
   const presentedByKey = useMemo(
@@ -4629,6 +4635,7 @@ function SidebarContent(props: SidebarProps) {
   // Compile JSX separately from setup so both functions stay optimizable by V8.
   function renderSidebarLayout() {
     return (
+      <ListLeavingContext.Provider value={leavingStore}>
       <aside
         ref={sidebarRef}
         className="sidebar"
@@ -4932,6 +4939,8 @@ function SidebarContent(props: SidebarProps) {
             id={scrollRegionId}
             className="sidebar__scroll-region"
             onClickCapture={hoverStableSnapshot.onClickCapture}
+            onFocusCapture={hoverStableSnapshot.onFocusCapture}
+            onBlurCapture={hoverStableSnapshot.onBlurCapture}
             onPointerCancel={hoverStableSnapshot.onPointerCancel}
             onPointerLeave={hoverStableSnapshot.onPointerLeave}
             onPointerOut={hoverStableSnapshot.onPointerOut}
@@ -4968,11 +4977,12 @@ function SidebarContent(props: SidebarProps) {
                 {listStatus}
                 {lensPager}
               </>
-            ) : directoryFilter && directoryFilterView.matches?.keys.size === 0 ? (
+            ) : directoryFilter && directoryFilterView.matches?.keys.size === 0
+              && !heldDirectoryFilter?.membership.size ? (
               <DirectoryFilterEmpty filter={directoryFilter} onChange={props.onDirectoryFilterChange} />
             ) : props.browseMode === "directories" ? (
               <DirectoriesList
-                threadFilter={directoryFilterView.matcher}
+                threadFilter={heldDirectoryThreadFilter}
                 // A start the filter would hide waits until it is cleared.
                 startingThreads={directoryFilter ? NO_STARTING_THREADS : startingThreads}
                 onSelectStartingThread={props.onSelectPendingLaunchpad}
@@ -6528,6 +6538,7 @@ function SidebarContent(props: SidebarProps) {
         ) : null}
 
       </aside>
+      </ListLeavingContext.Provider>
     );
   }
 

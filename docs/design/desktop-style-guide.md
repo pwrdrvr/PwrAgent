@@ -336,6 +336,13 @@ pans it. That is a direct-manipulation depth cue, not decoration — it only
 moves when the map moves, by a tenth as far, and it is pinned under
 `prefers-reduced-motion`. Do not extend it to other surfaces.
 
+A second exception: when a row leaves a filtered sidebar list, it folds into
+an envelope, is sealed, and flies to the readout of where it went
+([list choreography](../thread-navigation-rules.md#list-choreography)). It
+plays once per departing row, never loops, and tells the operator where the
+thread went; Reduce Motion drops it and Calm motion keeps it in place. Do not
+reuse it for other removals.
+
 ### Reduced motion
 
 Every looping animation needs a decision under
