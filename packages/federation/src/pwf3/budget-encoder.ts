@@ -1,0 +1,121 @@
+import {
+  PWF3_HEADER_BYTES, WireErrorCode,
+  type CollectionResponse, type DetCbor, type Pwf3IpcResult,
+} from "@pwragent/shared/contracts/pwf3";
+import { CborSizeError, check, decodeCbor, encodeCbor, encodePageRow, encodeStringTable, failure } from "./cbor";
+
+const headroom = 4096;
+const available = 256 * 1024 - headroom;
+type Page = Extract<CollectionResponse, { kind: "Page" }>;
+type Metadata = Omit<Page, "items" | "kind">;
+
+export const responseTags = {
+  Unchanged: 1, RangeUnchanged: 2, Page: 3, Delta: 4,
+} as const satisfies Record<CollectionResponse["kind"], number>;
+
+// Keys 1..9: tag, revision, sequence, range, token, rows, cursor, total, IDs.
+// Metadata is finalized after admission so the cursor covers only emitted rows.
+export function encodeCollectionPage(
+  items: Iterable<DetCbor>,
+  finalize: (count: number) => Metadata,
+  limit = 50,
+): Pwf3IpcResult<{ bytes: Buffer; count: number }> {
+  if (!Number.isInteger(limit) || limit < 1 || limit > 200) return failure(WireErrorCode.ERR_INVALID_REQUEST);
+  const rows: Buffer[] = [];
+  let running = 0;
+  for (const item of items) {
+    let bytes: Buffer | undefined;
+    try {
+      bytes = encodePageRow(item);
+    } catch (error) {
+      if (!(error instanceof CborSizeError)) return failure(WireErrorCode.ERR_INVALID_REQUEST);
+    }
+    if (!bytes || running + bytes.length > available) {
+      if (!rows.length) return failure(WireErrorCode.ERR_ITEM_TOO_LARGE);
+      break;
+    }
+    rows.push(bytes);
+    running += bytes.length;
+    if (rows.length === limit) break;
+  }
+  const count = rows.length;
+  const meta = finalize(count);
+  try {
+    check(meta.collection_rev.length === 32 && meta.range_rev.length === 32
+      && meta.baseline_token.length === 16 && meta.resume_seq >= 0n);
+    const prefix = [
+      encodeCbor(1), encodeCbor(responseTags.Page),
+      encodeCbor(2), encodeCbor(meta.collection_rev),
+      encodeCbor(3), encodeCbor(meta.resume_seq),
+      encodeCbor(4), encodeCbor(meta.range_rev),
+      encodeCbor(5), encodeCbor(meta.baseline_token),
+      encodeCbor(6), Buffer.from(count < 24 ? [128 + count] : [152, count]),
+    ];
+    const suffix: Buffer[] = [];
+    if (meta.next_cursor) {
+      check(meta.next_cursor.length <= 64);
+      suffix.push(encodeCbor(7), encodeCbor(meta.next_cursor));
+    }
+    if (meta.total_hint !== undefined) {
+      check(meta.total_hint >= 0);
+      suffix.push(encodeCbor(8), encodeCbor(meta.total_hint));
+    }
+    // The map header and the string-table key each take one byte.
+    const overhead = [...prefix, ...suffix].reduce((sum, part) => sum + part.length, PWF3_HEADER_BYTES + 1);
+    if (overhead > headroom) return failure(WireErrorCode.ERR_FRAME_TOO_LARGE);
+    if (meta.string_table) {
+      suffix.push(encodeCbor(9), encodeStringTable(meta.string_table, headroom - overhead - 1));
+    }
+    const map = Buffer.from([160 + 6 + suffix.length / 2]);
+    return { ok: true, value: { bytes: Buffer.concat([map, ...prefix, ...rows, ...suffix]), count } };
+  } catch (error) {
+    if (error instanceof CborSizeError) return failure(WireErrorCode.ERR_FRAME_TOO_LARGE);
+    return failure(WireErrorCode.ERR_INVALID_REQUEST);
+  }
+}
+
+export function decodeCollectionResponse(bytes: Uint8Array): Pwf3IpcResult<CollectionResponse> {
+  const decoded = decodeCbor(bytes);
+  if (!decoded.ok) return decoded;
+  try {
+    const fields = decoded.value;
+    check(fields instanceof Map);
+    function binary(data: unknown, size: number) {
+      check(data instanceof Uint8Array && data.length === size);
+      return data;
+    }
+    const tag = fields.get(1);
+    const seq = fields.get(3);
+    check((typeof seq === "bigint" || typeof seq === "number") && seq >= 0);
+    const base = { collection_rev: binary(fields.get(2), 32), resume_seq: BigInt(seq) };
+    if (tag === responseTags.Unchanged) return { ok: true, value: { ...base, kind: "Unchanged" } };
+    const cursor = fields.get(7);
+    check(cursor === undefined || (cursor instanceof Uint8Array && cursor.length <= 64));
+    const range = { ...base, range_rev: binary(fields.get(4), 32), next_cursor: cursor };
+    if (tag === responseTags.RangeUnchanged) return { ok: true, value: { ...range, kind: "RangeUnchanged" } };
+    const table = fields.get(9);
+    check(table === undefined || (Array.isArray(table) && table.every((id) => typeof id === "string")
+      && new Set(table).size === table.length));
+    const page = { ...range, baseline_token: binary(fields.get(5), 16), string_table: table };
+    const rows = fields.get(6);
+    check(Array.isArray(rows) && rows.length <= 200);
+    if (tag === responseTags.Page) {
+      const total = fields.get(8);
+      check(total === undefined || (Number.isSafeInteger(total) && total >= 0));
+      return { ok: true, value: { ...page, kind: "Page", items: rows, total_hint: total } };
+    }
+    check(tag === responseTags.Delta);
+    const ops = rows.map((row) => {
+      check(Array.isArray(row) && row.length === 2);
+      if (row[0] === 1) {
+        check(Number.isInteger(row[1]) && row[1] >= 0 && row[1] <= 65535);
+        return { kind: "Keep" as const, prior_idx: row[1] };
+      }
+      check(row[0] === 2);
+      return { kind: "Insert" as const, item: row[1] };
+    });
+    return { ok: true, value: { ...page, kind: "Delta", ops } };
+  } catch {
+    return failure();
+  }
+}
