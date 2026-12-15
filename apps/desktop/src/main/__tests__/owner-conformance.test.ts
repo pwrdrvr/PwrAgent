@@ -771,6 +771,8 @@ describe.skipIf(process.platform === "win32")("owner conformance: desktop and th
         }
       }
       const results = readFileSync(path.join(desktop.workspace, "hook-results.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+      // Every publication reaches the SDK exactly once, including duplicate prompts.
+      expect(results.map(result => result.wake)).toEqual(wakes);
       expect(results.every(result => result.outputs.some((output: { decision?: string }) => output.decision === "block"))).toBe(true);
       expect(readFileSync(path.join(desktop.workspace, "native-inputs.jsonl"), "utf8").trim().split("\n")).toHaveLength(1);
       await registry.setThreadLock({ ...ref, locked: false }, { source: "operator" });
