@@ -1716,26 +1716,18 @@ export function ThreadView(props: ThreadViewProps) {
     ? peerOwnerSummaries.backends.find((backend) => backend.kind === selectedThread?.source)
     : selectedThreadBackend;
   const {
-    rewindConfirm,
     setRewindConfirm,
     rewoundPromptRestore,
     handleDraftRestoreHandled,
     threadRewindSupport,
-    rewindProviderLabel,
     rewindableMessageIds,
     hasRewindableMessages,
     rewindDisabledReason,
     openRewindConfirm,
-    executeRewind,
+    transcriptRewind,
     rewindUndo,
-  } = useThreadRewind(props, rewindOwnerBackend);
-  const forkFromTurn = useThreadForkFromTurn(
-    props,
-    rewindOwnerBackend,
-    peerOwnerInstanceId
-      ? selectedThread?.federation?.instanceLabel ?? peerOwnerInstanceId
-      : undefined,
-  );
+    forkFromTurn,
+  } = useThreadRewind(props, rewindOwnerBackend, peerOwnerInstanceId);
   const openLastPromptRewind = (): void => {
     const entries = props.transcriptEntries;
     for (let index = entries.length - 1; index >= 0; index -= 1) {
@@ -3673,31 +3665,7 @@ export function ThreadView(props: ThreadViewProps) {
               entries={visibleTranscriptEntries}
               onOpenArtifactsInDetails={showArtifactsInDetails}
               prContextThread={selectedThread}
-              rewind={
-                rewindableMessageIds && threadRewindSupport
-                  ? {
-                      disabledReason: rewindDisabledReason,
-                      messageIds: rewindableMessageIds,
-                      openMessageId: rewindConfirm?.messageId,
-                      confirmation: rewindConfirm ? (
-                        <ThreadRewindConfirm
-                          key={rewindConfirm.messageId}
-                          busy={rewindConfirm.busy}
-                          error={rewindConfirm.error}
-                          preview={rewindConfirm.preview}
-                          providerLabel={rewindProviderLabel}
-                          summary={rewindConfirm.summary}
-                          support={threadRewindSupport}
-                          onCancel={() => setRewindConfirm(undefined)}
-                          onConfirm={(mode) => {
-                            void executeRewind(mode);
-                          }}
-                        />
-                      ) : undefined,
-                      onOpen: openRewindConfirm,
-                    }
-                  : undefined
-              }
+              rewind={transcriptRewind}
               permissionTransitions={selectedThread!.permissionTransitionLog}
               messagingBindingTransitions={
                 selectedThread!.messagingBindingTransitionLog
@@ -4691,9 +4659,13 @@ function useWorkspaceRecovery({ props, selectedThread, selectedThreadKey, thread
 function useThreadForkFromTurn(
   props: ThreadViewProps,
   ownerBackend: BackendSummary | undefined,
-  peerOwnerLabel: string | undefined,
+  /** The peer that owns the thread, when it is not this window's owner. */
+  peerOwnerInstanceId: string | undefined,
 ) {
   const selectedThread = props.selectedThread;
+  const peerOwnerLabel = peerOwnerInstanceId
+    ? selectedThread?.federation?.instanceLabel ?? peerOwnerInstanceId
+    : undefined;
   const onForkThread = props.onForkThread;
   const [busyMessageId, setBusyMessageId] = useState<string>();
   const busyRef = useRef(false);
@@ -4755,8 +4727,17 @@ function useThreadForkFromTurn(
   );
 }
 
-function useThreadRewind(props: ThreadViewProps, rewindOwnerBackend: BackendSummary | undefined) {
+/**
+ * Rewind and Fork from here: the history controls on transcript messages,
+ * both offered by the thread's owner.
+ */
+function useThreadRewind(
+  props: ThreadViewProps,
+  rewindOwnerBackend: BackendSummary | undefined,
+  peerOwnerInstanceId: string | undefined,
+) {
   const selectedThread = props.selectedThread;
+  const forkFromTurn = useThreadForkFromTurn(props, rewindOwnerBackend, peerOwnerInstanceId);
   const [rewindConfirm, setRewindConfirm] = useState<RewindConfirmState>();
   const rewoundPromptRestoreId = useRef(0);
   const [rewoundPromptRestore, setRewoundPromptRestore] = useState<{
@@ -4965,19 +4946,42 @@ function useThreadRewind(props: ThreadViewProps, rewindOwnerBackend: BackendSumm
       : undefined,
     [canUndoRewind, rewindDisabledReason, rewindUndoBusyId, undoRewind],
   );
+  // The prompts' rewind controls and the open confirmation, as TranscriptList takes them.
+  const transcriptRewind = rewindableMessageIds && threadRewindSupport
+    ? {
+        disabledReason: rewindDisabledReason,
+        messageIds: rewindableMessageIds,
+        openMessageId: rewindConfirm?.messageId,
+        confirmation: rewindConfirm ? (
+          <ThreadRewindConfirm
+            key={rewindConfirm.messageId}
+            busy={rewindConfirm.busy}
+            error={rewindConfirm.error}
+            preview={rewindConfirm.preview}
+            providerLabel={rewindProviderLabel}
+            summary={rewindConfirm.summary}
+            support={threadRewindSupport}
+            onCancel={() => setRewindConfirm(undefined)}
+            onConfirm={(mode) => {
+              void executeRewind(mode);
+            }}
+          />
+        ) : undefined,
+        onOpen: openRewindConfirm,
+      }
+    : undefined;
   return {
-    rewindConfirm,
     setRewindConfirm,
     rewoundPromptRestore,
     handleDraftRestoreHandled,
     threadRewindSupport,
-    rewindProviderLabel,
     rewindableMessageIds,
     hasRewindableMessages,
     rewindDisabledReason,
     openRewindConfirm,
-    executeRewind,
+    transcriptRewind,
     rewindUndo,
+    forkFromTurn,
   };
 }
 

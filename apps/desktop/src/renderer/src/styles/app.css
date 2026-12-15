@@ -67765,7 +67765,8 @@ select.composer__review-input {
      a stopped arc reads as stalled.
    A standalone spinner is the only sign its control is busy, so it keeps
    spinning, as it does under Reduce Motion. The scan line, the Star Map
-   intake pulse and the keyboard example rest as they start. */
+   intake pulse, the Fork from here pulse and the keyboard example rest as
+   they start. */
 @media (prefers-reduced-motion: no-preference) {
   :root[data-motion="calm"] .thinking-scanner__beam {
     animation-iteration-count: 2;
@@ -67794,6 +67795,7 @@ select.composer__review-input {
 
   :root[data-motion="calm"] .missing-worktree-card--busy::before,
   :root[data-motion="calm"] .star-map-intake__status.is-busy,
+  :root[data-motion="calm"] .transcript-fork-button[aria-busy="true"] > svg,
   :root[data-motion="calm"] .settings-keyboard__cap.is-example > span {
     animation-iteration-count: 2;
   }
