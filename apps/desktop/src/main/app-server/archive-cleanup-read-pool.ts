@@ -5,7 +5,7 @@ type Scope = {
   generation: number;
   expiresAt: number;
   evidence?: ArchiveEvidence;
-  pending?: Promise<ArchiveEvidence>;
+  pending?: { generation: number; result: Promise<ArchiveEvidence> };
 };
 
 /** Archive membership has a different lifetime from turn/display metadata. */
@@ -42,6 +42,12 @@ export class ArchiveCleanupReadPool {
     return this.scope(backend).generation === evidence.generation;
   }
 
+  supersededRead(backend: AppServerBackendKind): Promise<ArchiveEvidence> | undefined {
+    const { generation, pending } = this.scope(backend);
+    if (pending && pending.generation !== generation) return pending.result;
+    return undefined;
+  }
+
   async read(
     backend: AppServerBackendKind,
     load: () => Promise<ReadonlySet<string>>,
@@ -61,11 +67,11 @@ export class ArchiveCleanupReadPool {
           }
           return evidence;
         }).finally(() => {
-          if (scope.pending === pending) scope.pending = undefined;
+          if (scope.pending?.result === pending) scope.pending = undefined;
         });
-        scope.pending = pending;
+        scope.pending = { generation, result: pending };
       }
-      const evidence = await scope.pending;
+      const evidence = await scope.pending.result;
       if (this.isCurrent(backend, evidence)) return evidence;
     }
     throw new Error("Archive membership changed during three cleanup reads; retry on the next refresh.");

@@ -11797,7 +11797,7 @@ export class CodexAppServerClient {
   scheduleArchivedThreadMetadataRefresh(
     filter?: string,
     diagnostics?: JsonRpcObserverDiagnostics,
-    pendingMembershipRead?: Promise<unknown>,
+    supersededMembershipRead?: Promise<unknown>,
   ): boolean {
     if (!this.initialized || this.pendingCloses > 0 || this.retired) return false;
     if (this.shouldDeferArchivedThreadMetadataRefresh(filter)) return true;
@@ -11824,10 +11824,9 @@ export class CodexAppServerClient {
         });
       });
     }, 0);
-    // Membership reconciliation may still be retrying a superseded inventory.
-    // A canonical current read fills the display cache. Recheck freshness after
-    // it settles, including on failure, before fetching a display-only copy.
-    if (pendingMembershipRead) void pendingMembershipRead.then(enqueue, enqueue);
+    // Let reconciliation start a current walk before the display's timer.
+    // The display can join that walk or use the cache if it already finished.
+    if (supersededMembershipRead) void supersededMembershipRead.then(enqueue, enqueue);
     else enqueue();
     return true;
   }

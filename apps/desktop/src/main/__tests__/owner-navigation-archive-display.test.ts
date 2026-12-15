@@ -67,16 +67,28 @@ async function fixture(messagingStore: ReturnType<typeof createMessagingArchiveC
   };
 }
 
-it.each(["canonical cursor", "legacy cursor"] as const)("waits for the membership retry before fetching display metadata (%s)", async (cursorShape) => {
+it.each([
+  { cursorShape: "canonical", displayTiming: "before" },
+  { cursorShape: "legacy", displayTiming: "before" },
+  { cursorShape: "legacy", displayTiming: "during" },
+  { cursorShape: "legacy", displayTiming: "both" },
+])("shares archive reads with display demand ($cursorShape cursor, $displayTiming retry)", async ({ cursorShape, displayTiming }) => {
   const store = createMessagingArchiveCleanupStoreMock({ bindings: [{ id: "binding", threadId: "archive-1" }] });
   const f = await fixture(store);
   const start = Date.now();
   const clock = vi.spyOn(Date, "now").mockReturnValue(start);
   try {
     let archiveWalks = 0;
+    const retryRequested = Promise.withResolvers<void>();
     f.transport.listReply = ({ archived, cursor }) => {
-      if (archived && !cursor) archiveWalks++;
-      if (archived && cursor && archiveWalks === 2 && cursorShape === "legacy cursor") {
+      if (archived && !cursor) {
+        archiveWalks++;
+        if (archiveWalks === 2 && displayTiming !== "before") {
+          f.transport.holdNextListing(true);
+          retryRequested.resolve();
+        }
+      }
+      if (archived && cursor && archiveWalks === 2 && cursorShape === "legacy") {
         return { result: { data: [{ id: "archive-50", name: "archive-50", updatedAt: 1 }] } };
       }
       return undefined;
@@ -90,12 +102,23 @@ it.each(["canonical cursor", "legacy cursor"] as const)("waits for the membershi
     // before cleanup rechecks the now-stale archive evidence.
     clock.mockReturnValue(start + 301_000);
     f.transport.rows!.active.push({ id: "new", cwd: "/fixture/project" });
+    if (displayTiming === "during") {
+      await loadLocalNavigationQueryIndex({ callerReason: "owner-navigation-metadata" });
+      f.transport.releaseListings(true);
+      await retryRequested.promise;
+    }
     const pages = await Promise.all([f.display("renderer"), f.display("Federation")]);
     expect(pages.map(page => page.entries.map(({ row }) => row.id))).toEqual([["target"], ["target"]]);
     await flushAsync();
     const whileHeld = f.cursors();
     expect(store.revokedBindingIds).toEqual([]);
 
+    if (displayTiming === "both") {
+      f.transport.releaseListings(true);
+      await retryRequested.promise;
+      await f.display("Federation");
+      await flushAsync();
+    }
     f.transport.releaseListings(true);
     await waitForCondition(() => store.revokedBindingIds.length === 1);
     await f.display("Federation");
@@ -103,10 +126,10 @@ it.each(["canonical cursor", "legacy cursor"] as const)("waits for the membershi
 
     expect(store.revokedBindingIds).toEqual(["binding"]);
     expect({ whileHeld, afterRetry: f.cursors() }).toEqual({
-      whileHeld: [undefined],
-      afterRetry: cursorShape === "canonical cursor"
-        ? [undefined, "50", undefined, "50"]
-        : [undefined, "50", undefined, "50", undefined, "50"],
+      whileHeld: displayTiming === "during" ? [undefined, "50", undefined] : [undefined],
+      afterRetry: cursorShape === "legacy" && displayTiming === "before"
+        ? [undefined, "50", undefined, "50", undefined, "50"]
+        : [undefined, "50", undefined, "50"],
     });
   } finally {
     clock.mockRestore();

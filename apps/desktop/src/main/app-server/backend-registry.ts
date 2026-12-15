@@ -6359,7 +6359,7 @@ export class DesktopBackendRegistry {
       && this.codexClient.scheduleArchivedThreadMetadataRefresh?.(params.filter, {
         callerReason: params.callerReason ?? "thread-list",
         ownerId: this.threadListCacheOwnerId,
-      }, params.filter?.trim() ? undefined : this.threadArchiveCoordinator.pendingCodexArchiveMembershipRetry);
+      }, params.filter?.trim() ? undefined : this.threadArchiveCoordinator.supersededCodexArchiveMembershipRead);
     if (state.archivedMetadataObservation) {
       // A display needs only the active pages to request its sidecar. Its
       // result still waits for the normal worker and overlay projection.
