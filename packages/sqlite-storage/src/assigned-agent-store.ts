@@ -21,7 +21,7 @@ export const ASSIGNED_AGENT_SCHEMA = `
     id TEXT PRIMARY KEY, parent_backend TEXT NOT NULL, parent_thread TEXT NOT NULL,
     backend TEXT NOT NULL, thread TEXT NOT NULL, metadata TEXT NOT NULL
   );
-  CREATE INDEX IF NOT EXISTS task_parent ON task_edges(parent_backend, parent_thread);
+  CREATE INDEX IF NOT EXISTS task_parent ON task_edges(parent_backend, parent_thread, json_extract(metadata, '$.parent.turnId'));
   CREATE INDEX IF NOT EXISTS task_handoff ON threads(
     json_extract(payload, '$.handoffOrigin.sourceBackend'), json_extract(payload, '$.handoffOrigin.sourceThreadId')
   ) WHERE json_valid(payload) AND json_extract(payload, '$.handoffOrigin.sourceThreadId') IS NOT NULL;
@@ -120,16 +120,26 @@ export class AssignedAgentStore {
   }
 
   lineage(root: TaskThread, title: string, describe: (ref: TaskThread) => { status: string; title?: string; model?: string; createdAt?: number; updatedAt?: number }) {
-    // UNION visits each backend/thread once, even for repeated turns and cycles.
+    // Stop at the boundary of each assigned turn. A reused Lead can
+    // have thousands of unrelated descendants from other callers.
+    // UNION visits each task once even when a handoff closes a cycle.
     const rows = this.state.raw.prepare(`
-      WITH RECURSIVE family(b, t) AS (
-        VALUES (?, ?)
-        UNION SELECT e.backend, e.thread FROM family f JOIN task_edges e ON e.parent_backend=f.b AND e.parent_thread=f.t
-        UNION SELECT json_extract(payload, '$.backend'), json_extract(payload, '$.threadId')
+      WITH RECURSIVE family(b, t, turn) AS (
+        VALUES (?, ?, NULL)
+        UNION SELECT e.backend, e.thread, json_extract(e.metadata, '$.child.turnId')
+          FROM family f JOIN task_edges e ON e.parent_backend=f.b AND e.parent_thread=f.t AND f.turn IS NULL
+        UNION SELECT e.backend, e.thread, json_extract(e.metadata, '$.child.turnId')
+          FROM family f JOIN task_edges e ON e.parent_backend=f.b AND e.parent_thread=f.t
+            AND json_extract(e.metadata, '$.parent.turnId')=f.turn
+        UNION SELECT json_extract(payload, '$.backend'), json_extract(payload, '$.threadId'), NULL
           FROM family f JOIN threads ON json_valid(payload) AND json_extract(payload, '$.handoffOrigin.sourceThreadId') IS NOT NULL
             AND json_extract(payload, '$.handoffOrigin.sourceBackend')=f.b AND json_extract(payload, '$.handoffOrigin.sourceThreadId')=f.t
+            AND (f.turn IS NULL OR json_extract(payload, '$.handoffOrigin.sourceTurnId')=f.turn)
       )
+      SELECT e.metadata FROM family f JOIN task_edges e ON e.parent_backend=f.b AND e.parent_thread=f.t AND f.turn IS NULL
+      UNION ALL
       SELECT e.metadata FROM family f JOIN task_edges e ON e.parent_backend=f.b AND e.parent_thread=f.t
+        AND json_extract(e.metadata, '$.parent.turnId')=f.turn
       UNION ALL
       SELECT json_object(
         'parent', json_object('backend', f.b, 'threadId', f.t, 'turnId', json_extract(payload, '$.handoffOrigin.sourceTurnId')),
@@ -138,6 +148,7 @@ export class AssignedAgentStore {
         'startedAt', json_extract(payload, '$.handoffOrigin.createdAt'), 'status', 'handoff', 'model', json_extract(payload, '$.model')
       ) FROM family f JOIN threads ON json_valid(payload) AND json_extract(payload, '$.handoffOrigin.sourceThreadId') IS NOT NULL
         AND json_extract(payload, '$.handoffOrigin.sourceBackend')=f.b AND json_extract(payload, '$.handoffOrigin.sourceThreadId')=f.t
+            AND (f.turn IS NULL OR json_extract(payload, '$.handoffOrigin.sourceTurnId')=f.turn)
     `).pluck().all(root.backend, root.threadId) as string[];
     const edges = rows.map((data) => {
       const edge = JSON.parse(data) as TaskEdge;
@@ -168,12 +179,12 @@ export class AssignedAgentStore {
         FROM json_each(?)
       )
       SELECT i, SUM(total_cost_micros) AS micros, MAX(unpriced_usage_line_count) AS partial, NULL AS model, NULL AS durationMs
-      FROM requested JOIN thread_pricing_summaries ON backend=b AND thread_id=t
+      FROM requested CROSS JOIN thread_pricing_summaries ON backend=b AND thread_id=t
       WHERE turn IS NULL AND currency='USD' GROUP BY i
       UNION ALL
       SELECT i, SUM(CASE WHEN price_status='priced' THEN total_cost_micros ELSE 0 END),
         MAX(price_status!='priced'), MAX(model), NULL
-      FROM requested JOIN thread_usage_lines ON backend=b AND thread_id=t AND turn_id=turn
+      FROM requested CROSS JOIN thread_usage_lines ON backend=b AND thread_id=t AND turn_id=turn
       WHERE turn IS NOT NULL AND status!='superseded' AND currency='USD' GROUP BY i
     `).all(JSON.stringify(tasks)) as (TaskPrice & { i: number })[];
     return new Map(rows.map((row) => [taskKey(tasks[row.i]!), row]));

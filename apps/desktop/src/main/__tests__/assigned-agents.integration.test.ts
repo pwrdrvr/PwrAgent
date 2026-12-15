@@ -47,7 +47,7 @@ it("dispatches through MCP and workflow targets, prices only selected turns and 
       getActiveTurnForThread: () => undefined, getThreadInfo: () => undefined,
       isThreadActiveForService: async () => true,
       startThread: vi.fn(async () => ({ backend: "codex", threadId: "persistent" })),
-      startTurn, onEvent: (listener: (event: AgentEvent) => void) => {
+      startAssignedTurn: startTurn, onEvent: (listener: (event: AgentEvent) => void) => {
         listeners.add(listener);
         return () => listeners.delete(listener);
       },
@@ -74,7 +74,9 @@ it("dispatches through MCP and workflow targets, prices only selected turns and 
     });
     const request = { slug: "lead", task: "PRIVATE BODY", vars: { count: 3 } };
     mode = "default";
-    expect((await call("assigned_agent_dispatch", request)).isError).toBe(true);
+    await measure("assigned-refusal", "Refuse a queued request before starting a thread", async () => {
+      expect((await call("assigned_agent_dispatch", request)).isError).toBe(true);
+    });
     mode = "full-access";
     expect((await call("assigned_agent_dispatch", { ...request, sandbox: "danger-full-access" })).isError).toBe(true);
     await measure("assigned-first", "Admit, restrict, bind and complete the first role turn", async () => {
@@ -117,12 +119,61 @@ it("dispatches through MCP and workflow targets, prices only selected turns and 
       const result = await call("task_lineage_get", {});
       expect(result.structuredContent).toMatchObject({ tasks: 5, agents: 3, totalCostMicros: 600000 });
     });
+    const child = { backend: "codex" as const, threadId: "workflow", turnId: "one" };
+    await measure("assigned-workflow", "Record a headless workflow task through completion", async () => {
+      store.start({ parent: actor, child, title: "Build", startedAt: 1, status: "running" });
+      store.finish(child, "completed");
+    });
     await measure("assigned-delete", "Forget role, retaining lineage and thread restrictions", async () => {
       expect((await call("assigned_agent_delete", { slug: "lead", scope: "profile" })).structuredContent).toEqual({ deleted: true });
     });
+    const persona = { ...role, scope: "project", mode: "isolated", projectKey: "directory:demo" };
+    expect((await call("assigned_agent_upsert", persona)).isError).toBeFalsy();
+    expect((await call("assigned_agent_get", { slug: "lead" })).structuredContent).toMatchObject(persona);
+    expect((await call("assigned_agent_get", { slug: "lead", scope: "profile" })).isError).toBe(true);
+    vi.mocked(host.startThread).mockResolvedValueOnce({ backend: "codex", threadId: "review", executionMode: "full-access" });
+    await measure("assigned-isolated", "Restrict a fresh persona and record one task", async () => {
+      expect((await call("assigned_agent_dispatch", request)).structuredContent).toMatchObject({ threadId: "review" });
+    });
+    expect(store.tools({ backend: "codex", threadId: "review" })).toEqual(["tool_search"]);
   } finally {
     db.close();
     vi.unstubAllEnvs();
+    removeTempStateDbDir(tempDir);
+  }
+});
+
+it("preserves a singleton across profile reopens and fences mutation behind other owners' tickets", () => {
+  const { dbPath, tempDir } = createTempStateDb("assigned-reopen-");
+  let first = StateDb.open(dbPath);
+  const second = StateDb.open(dbPath);
+  try {
+    const left = new AssignedAgentStore(first, () => true);
+    const right = new AssignedAgentStore(second, () => true);
+    const lead = left.upsert({ ...role, toolAllowlist: [] });
+    const a = left.enqueue(lead.id);
+    const b = right.enqueue(lead.id);
+    expect(right.first(lead.id, b)).toBe(false);
+    expect(() => right.delete(lead)).toThrow("pending");
+    const ref = { backend: "codex", threadId: "one" } as const;
+    left.bind(lead, ref);
+    left.release(a);
+    expect(right.first(lead.id, b)).toBe(true);
+    right.release(b);
+    first.close();
+    first = StateDb.open(dbPath);
+    const reopened = new AssignedAgentStore(first, () => false);
+    expect(reopened.get("lead")?.activeSingletonThreadRef).toEqual(ref);
+    right.enqueue(lead.id);
+    const last = reopened.enqueue(lead.id);
+    // A dead owner left its ticket behind. Only the stale ticket is retired.
+    expect(reopened.first(lead.id, last)).toBe(false);
+    expect(reopened.first(lead.id, last)).toBe(true);
+    reopened.release(last);
+    expect(reopened.upsert({ ...role, mode: "isolated", toolAllowlist: [] }).activeSingletonThreadRef).toBeUndefined();
+  } finally {
+    first.close();
+    second.close();
     removeTempStateDbDir(tempDir);
   }
 });

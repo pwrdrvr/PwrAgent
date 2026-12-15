@@ -1,6 +1,7 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { AssignedAgentService } from "@pwragent/owner-core/assigned-agent-service";
 import type { AgentDefinition, TaskActor, TaskEdge, TaskThread } from "@pwragent/shared/assigned-agents";
+import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import type { PromptValues } from "@pwragent/shared/prompt-template";
 import { checkAgentAccessRequest } from "../agent-tools/agent-access-ceiling";
 import type { AssignedAgentHandler } from "../agent-tools/pwragent-assigned-agent-tools";
@@ -10,7 +11,12 @@ import {
 } from "../app-server/backend-registry-notifications";
 import { assignedAgentStorage } from "../storage/desktop-assigned-agent-storage";
 
+type Outcome = { status: string; text: string };
+type Receive = (id: string, outcome: Outcome) => void;
+
 export class DesktopAssignedAgents {
+  private readonly listeners = new Map<string, Receive>();
+  private unsubscribe?: () => void;
   private readonly lifecycle: AssignedAgentService;
   private readonly shutdown = new AbortController();
 
@@ -126,11 +132,12 @@ export class DesktopAssignedAgents {
         signal.throwIfAborted();
         const startedAt = Date.now();
         return this.observe(ref, signal, async () => {
-          const turn = await this.host.startTurn({
+          const turn = await this.host.startAssignedTurn({
             ...ref, executionMode, input: [{ type: "text", text: prompt }],
             model: agent.defaultModel, reasoningEffort: agent.defaultReasoningEffort,
             routing: { callerKind, role: slug, stepKind: slug, projectKey: project },
           });
+          if (turn === "busy") return turn;
           return {
             parent: actor, child: { ...ref, turnId: turn.turnId }, roleName: agent.name, roleSlug: slug, agentMode: agent.mode,
             model: agent.defaultModel, startedAt, status: "running", title: title ?? agent.name,
@@ -141,20 +148,36 @@ export class DesktopAssignedAgents {
     }, signal);
   }
 
-  private async observe(ref: TaskThread, signal: AbortSignal, start: () => Promise<TaskEdge>) {
-    type Outcome = { status: string; text: string };
-    const early = new Map<string, Outcome>();
-    const done = Promise.withResolvers<Outcome>();
-    let target: TaskActor | undefined;
-    const unsubscribe = this.host.onEvent(({ backend, notification, federationTarget }) => {
-      if (federationTarget?.scope === "remote" || backend !== ref.backend
-        || (notification.method !== "turn/completed" && notification.method !== "turn/failed" && notification.method !== "turn/cancelled")
-        || notification.params.threadId !== ref.threadId) return;
+  // Fan-outs share one subscription. Streamed deltas never walk the set of tasks.
+  private listen(ref: TaskThread, receive: Receive) {
+    const key = buildThreadIdentityKey(ref.backend, ref.threadId);
+    if (this.listeners.has(key)) throw new Error("Duplicate assigned thread admission");
+    this.unsubscribe ??= this.host.onEvent(({ backend, notification, federationTarget }) => {
+      if (federationTarget?.scope === "remote"
+        || (notification.method !== "turn/completed" && notification.method !== "turn/failed" && notification.method !== "turn/cancelled")) return;
+      const listener = this.listeners.get(buildThreadIdentityKey(backend, notification.params.threadId));
+      if (!listener) return;
       const id = turnIdFromTerminalNotification(notification);
       if (!id) return;
       const status = notification.method === "turn/completed"
         ? readTurnStatus(notification.params.turn) ?? "completed" : notification.method.slice(5);
-      const outcome = { status, text: finalTextFromTerminalNotification(notification) ?? "" };
+      listener(id, { status, text: finalTextFromTerminalNotification(notification) ?? "" });
+    });
+    this.listeners.set(key, receive);
+    return () => {
+      this.listeners.delete(key);
+      if (!this.listeners.size) {
+        this.unsubscribe?.();
+        this.unsubscribe = undefined;
+      }
+    };
+  }
+
+  private async observe(ref: TaskThread, signal: AbortSignal, start: () => Promise<TaskEdge | "busy">) {
+    const early = new Map<string, Outcome>();
+    const done = Promise.withResolvers<Outcome>();
+    let target: TaskActor | undefined;
+    const unsubscribe = this.listen(ref, (id, outcome) => {
       if (target?.turnId === id) done.resolve(outcome);
       else if (!target && !early.has(id)) early.set(id, outcome);
     });
@@ -164,6 +187,7 @@ export class DesktopAssignedAgents {
     };
     try {
       const edge = await start();
+      if (edge === "busy") return "busy" as const;
       target = edge.child;
       this.store.start(edge);
       signal.addEventListener("abort", abort, { once: true });

@@ -15110,6 +15110,15 @@ export class DesktopBackendRegistry {
     }
   }
 
+  async startAssignedTurn(params: Parameters<DesktopBackendRegistry["startTurn"]>[0]) {
+    try {
+      return await this.startTurn(params);
+    } catch (error) {
+      if (error instanceof ThreadAlreadyActiveError || error instanceof CodexThreadBusyBeforeStartError) return "busy" as const;
+      throw error;
+    }
+  }
+
   async startTurn(params: {
     routing?: ThreadTurnQueueEntry["routing"];
     backend: AppServerBackendKind;

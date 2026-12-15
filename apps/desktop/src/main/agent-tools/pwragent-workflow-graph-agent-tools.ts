@@ -13,7 +13,7 @@ const runId = { type: "string", pattern: "^[a-f0-9-]{36}$" };
 const data = { type: "object", additionalProperties: true };
 const node = {
   ...data, required: ["id", "type", "timeoutMs"],
-  description: "script, tool, decision, match, foreach, wait, approval, sub_workflow or agent_turn. Use $input.key, $nodes.id.key and $item in args. Inspect a starter with workflow_get.",
+  description: "script, tool, decision, match, foreach, wait, approval, sub_workflow or agent_turn. For assigned roles use target.agent with template, vars and costUsd instead of inline model settings. Use $input.key, $nodes.id.key and $item in args. Inspect a starter with workflow_get.",
 };
 const graph = {
   type: "object", additionalProperties: false, required: ["id", "slug", "version", "inputs", "nodes", "edges", "limits"],

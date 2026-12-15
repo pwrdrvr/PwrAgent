@@ -16,12 +16,16 @@ export interface AgentLifecycle {
   busy(ref: TaskThread): boolean;
   prepare(agent: AssignedAgent): Promise<void>;
   create(agent: AssignedAgent): Promise<TaskThread>;
-  run(agent: AssignedAgent, thread: TaskThread): Promise<TaskActor & { text: string }>;
+  run(agent: AssignedAgent, thread: TaskThread): Promise<"busy" | (TaskActor & { text: string })>;
 }
 
 /** Allocate before the first await. Keep the ticket through the terminal
  * event, including when another process owns the next dispatch. */
 export class AssignedAgentService {
+  // Wait on the local predecessor rather than polling SQLite once per
+  // queued request. Only a process's first live ticket checks other owners.
+  private readonly tails = new Map<string, Promise<void>>();
+
   constructor(private readonly registry: AssignedAgentRegistry) {}
 
   async dispatch(slug: string, projectKey: string | undefined, host: AgentLifecycle, signal: AbortSignal) {
@@ -29,8 +33,14 @@ export class AssignedAgentService {
     const initial = this.registry.get(slug, projectKey);
     if (!initial) throw new Error("Unknown assigned agent");
     const ticket = initial.mode === "singleton" ? this.registry.enqueue(initial.id) : undefined;
+    const previous = this.tails.get(initial.id);
+    let wake!: () => void;
+    const next = new Promise<void>((resolve) => { wake = resolve; });
+    if (ticket !== undefined) this.tails.set(initial.id, next);
     try {
       if (ticket !== undefined) {
+        await previous;
+        signal.throwIfAborted();
         while (!this.registry.first(initial.id, ticket)) await host.wait(signal);
       }
       const agent = this.registry.get(slug, projectKey);
@@ -40,18 +50,25 @@ export class AssignedAgentService {
       await host.prepare(agent);
       signal.throwIfAborted();
       let thread = agent.activeSingletonThreadRef;
-      if (thread) {
-        while (host.busy(thread)) await host.wait(signal);
-        if (!await host.active(thread)) thread = undefined;
+      for (;;) {
+        if (thread) {
+          while (host.busy(thread)) await host.wait(signal);
+          if (!await host.active(thread)) thread = undefined;
+        }
+        signal.throwIfAborted();
+        if (!thread) {
+          thread = await host.create(agent);
+          if (ticket !== undefined) this.registry.bind(agent, thread);
+        }
+        signal.throwIfAborted();
+        const result = await host.run(agent, thread);
+        if (result !== "busy") return result;
+        // Only a proven pre-admission refusal may be retried.
+        await host.wait(signal);
       }
-      signal.throwIfAborted();
-      if (!thread) {
-        thread = await host.create(agent);
-        if (ticket !== undefined) this.registry.bind(agent, thread);
-      }
-      signal.throwIfAborted();
-      return await host.run(agent, thread);
     } finally {
+      if (this.tails.get(initial.id) === next) this.tails.delete(initial.id);
+      wake();
       if (ticket !== undefined) this.registry.release(ticket);
     }
   }
@@ -66,14 +83,17 @@ export function taskLineage(
   prices: (tasks: TaskActor[]) => ReadonlyMap<string, TaskPrice>,
 ): TaskLineage {
   const byParent = new Map<string, TaskEdge[]>();
-  const whole = new Set([taskKey(root)]);
-  for (const edge of edges) if (!edge.child.turnId) whole.add(taskKey(edge.child));
+  const byThread = new Map<string, TaskEdge[]>();
+  const whole = new Set<string>();
   for (const edge of edges) {
-    const parent = taskKey({ backend: edge.parent.backend, threadId: edge.parent.threadId });
-    const key = whole.has(parent) ? parent : taskKey(edge.parent);
-    const children = byParent.get(key) ?? [];
-    children.push(edge);
-    byParent.set(key, children);
+    const { backend, threadId } = edge.parent;
+    for (const [index, key] of [
+      [byParent, taskKey(edge.parent)], [byThread, taskKey({ backend, threadId })],
+    ] as const) {
+      const children = index.get(key) ?? [];
+      children.push(edge);
+      index.set(key, children);
+    }
   }
   const nodes = new Map<string, TaskLineageNode>();
   const threads = new Set<string>();
@@ -82,7 +102,9 @@ export function taskLineage(
     const { child, roleSlug, roleName, agentMode, model, status, startedByLabel } = edge;
     const { backend, threadId } = child;
     const nodeId = taskKey(child);
-    if (nodes.has(nodeId) || (child.turnId && whole.has(taskKey({ backend, threadId })))) return;
+    const identity = taskKey({ backend, threadId });
+    if (nodes.has(nodeId) || whole.has(identity) || (!child.turnId && threads.has(identity))) return;
+    if (!child.turnId) whole.add(identity);
     const node: TaskLineageNode = {
       nodeId, parentNodeId: parent?.nodeId, threadRef: { backend, threadId }, backend,
       roleSlug, roleName, agentMode, model, status, title: edge.title, startedByLabel,
@@ -96,7 +118,8 @@ export function taskLineage(
   append({ child: root, parent: root, title, startedAt: now, status: "root" });
   // Map iteration visits newly appended nodes, without recursive stack growth.
   for (const node of nodes.values()) {
-    for (const edge of byParent.get(node.nodeId) ?? []) append(edge, node);
+    const index = whole.has(node.nodeId) ? byThread : byParent;
+    for (const edge of index.get(node.nodeId) ?? []) append(edge, node);
   }
   const costs = prices(actors);
   let totalCostMicros = 0;

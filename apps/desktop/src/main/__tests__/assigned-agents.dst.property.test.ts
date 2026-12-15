@@ -92,3 +92,59 @@ it("totals reachable tasks once in integer micros, regardless of shared workers,
     expect(tree.totalCostMicros).toBe(amounts.reduce((sum, value) => sum + value, 1));
   }), { numRuns: dstRunCount(50) });
 });
+
+it("an orphan handoff cannot hide the reachable dispatch of the same thread", () => {
+  const root = thread("root");
+  const worker = thread("worker");
+  const edge = { title: "Task", startedAt: 0, status: "completed" };
+  const tree = taskLineage(root, "root", [
+    { ...edge, parent: root, child: { ...worker, turnId: "one" } },
+    { ...edge, parent: thread("orphan"), child: worker },
+  ], 1, () => new Map());
+  expect(tree.tasks).toBe(2);
+});
+
+it("retains admission when a competing start claims a previously idle singleton", async () => {
+  const agent: AssignedAgent = {
+    slug: "lead", id: "1", name: "Lead", scope: "profile", description: "", mode: "singleton",
+    defaultBackend: "codex", defaultModel: "test", defaultReasoningEffort: "low", updatedAt: 1, createdAt: 1,
+    activeSingletonThreadRef: thread("bound"),
+  };
+  const events: string[] = [];
+  const service = new AssignedAgentService({
+    get: () => agent, enqueue: () => 1, release: () => events.push("released"), first: () => true,
+    bind: () => { throw new Error("Unexpected rebind"); },
+  });
+  const result = await service.dispatch("lead", undefined, {
+    prepare: async () => {}, active: async () => true, busy: () => false,
+    wait: async () => { events.push("wait"); }, create: async () => { throw new Error("Unexpected create"); },
+    run: async (_, ref) => {
+      events.push("start");
+      if (events.length === 1) return "busy" as const;
+      return { ...ref, turnId: "accepted", text: "OK" };
+    },
+  }, new AbortController().signal);
+  expect(result).toMatchObject({ turnId: "accepted" });
+  expect(events).toEqual(["start", "wait", "start", "released"]);
+});
+
+it("checks the profile queue only once per uncontended local admission", async () => {
+  const role: AssignedAgent = {
+    slug: "lead", id: "1", name: "Lead", scope: "profile", description: "", mode: "singleton",
+    defaultBackend: "codex", defaultModel: "test", defaultReasoningEffort: "low", updatedAt: 1, createdAt: 1,
+  };
+  let ticket = 0;
+  let current = 1;
+  let checks = 0;
+  const service = new AssignedAgentService({
+    get: () => role, enqueue: () => ++ticket,
+    first: (_, id) => { checks++; return id === current; },
+    release: () => { current++; },
+    bind: (_, ref) => { role.activeSingletonThreadRef = ref; },
+  });
+  await Promise.all(Array.from({ length: 16 }, () => service.dispatch("lead", undefined, {
+    prepare: async () => {}, busy: () => false, active: async () => true, wait: async () => {},
+    create: async () => thread("bound"), run: async (_, ref) => ({ ...ref, text: "ok" }),
+  }, new AbortController().signal)));
+  expect(checks).toBe(16);
+});
