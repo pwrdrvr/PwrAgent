@@ -98,6 +98,7 @@ import {
 import { settleFakeTimers } from "../../../test/settle-fake-timers";
 import { REMOTE_NATIVE_PICKER_TOOLTIP } from "../native-picker-boundary";
 import type { AppNoticeToastNotice } from "../../notifications/AppNoticeToast";
+import { ProjectFolderActionsContext } from "../../navigation/useProjectMove";
 import { useComposerDraftStore } from "../useComposerDraftStore";
 import { useDurableComposerDraftStore } from "../useDurableComposerDraftStore";
 import { useNavigationLaunchpadConfiguration } from "../../../lib/useNavigationLaunchpadConfiguration";
@@ -24718,7 +24719,8 @@ describe("Composer", () => {
   // A checkout gone from disk used to raise "Branches unavailable" with Git's
   // `cannot change to …` line. The notice must name the folder and offer the
   // way forward instead, and never repeat the raw Git error.
-  it("raises a missing-folder notice with Move or Relink instead of Git's error", async () => {
+  // The window provides Move or Relink through context; a caller may pass it.
+  it.each(["prop", "window context"] as const)("raises a missing-folder notice with Move or Relink instead of Git's error (%s)", async (source) => {
     const onShowNotice = vi.fn();
     const onMoveProject = vi.fn();
     const directory: NavigationDirectorySummary = {
@@ -24734,7 +24736,7 @@ describe("Composer", () => {
         statusUnavailableReason: "fatal: cannot change to '/repo/lab': No such file or directory",
       },
     };
-    render(
+    const composer = (
       <Composer
         backends={[backendSummary("codex")]}
         directory={directory}
@@ -24750,11 +24752,16 @@ describe("Composer", () => {
           createdAt: 1,
           updatedAt: 1,
         }}
-        onMoveProject={onMoveProject}
+        onMoveProject={source === "prop" ? onMoveProject : undefined}
         onShowNotice={onShowNotice}
         skills={[]}
       />
     );
+    render(source === "prop" ? composer : (
+      <ProjectFolderActionsContext.Provider value={{ onMoveProject }}>
+        {composer}
+      </ProjectFolderActionsContext.Provider>
+    ));
 
     await waitFor(() => expect(onShowNotice).toHaveBeenCalled());
     const notices = onShowNotice.mock.calls.map(([notice]) => notice as AppNoticeToastNotice);

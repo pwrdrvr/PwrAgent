@@ -473,10 +473,9 @@ import {
 import { providerPickerDropdownOptions } from "./provider-picker-options";
 import { ReferencePicker, type ReferencePickerFile } from "./ReferencePicker";
 import { isSkillOriginShortcut, SkillOriginChip, useSkillOriginCard } from "./SkillOriginChip";
-import { isDirectoryMissing, useDirectoryReferenceCard } from "./DirectoryReferenceCard";
+import { isDirectoryMissing } from "./DirectoryReferenceCard";
+import { useComposerProjectFolders } from "./useComposerProjectFolders";
 import { directoryLabelHints } from "../../lib/directory-label-hints";
-import { tildifyPath } from "../../lib/tildify-path";
-import { revealInFileManagerLabel } from "../navigation/project-header-card";
 import type { MoveProjectTarget } from "../navigation/MoveProjectDialog";
 import { REMOTE_NATIVE_PICKER_TOOLTIP } from "./native-picker-boundary";
 import {
@@ -6453,18 +6452,9 @@ function useComposerController(props: ComposerProps) {
       : undefined,
     skills: props.skills,
   });
-  // A peer's folders are paths on that machine: no file manager here, and
-  // its projects move from its own window.
-  const localFilesystem = filesystemFederationTarget?.scope !== "remote";
-  const directoryReferenceCard = useDirectoryReferenceCard({
-    desktopApi: props.desktopApi,
-    directories: props.directories,
-    onMoveProject: localFilesystem ? props.onMoveProject : undefined,
-    onReveal: localFilesystem ? props.onRevealPath : undefined,
-    revealLabel: localFilesystem && props.onRevealPath
-      ? revealInFileManagerLabel(props.desktopApi?.platform)
-      : undefined,
-  });
+  // The folder card and the launchpad's folder notice. A peer's folders are
+  // paths on that machine: no file manager here, and no move from here.
+  const directoryReferenceCard = useComposerProjectFolders(props, filesystemFederationTarget?.scope !== "remote");
   const slashCommandSuggestions = useMemo(() => {
     const commands =
       props.providerCommands?.filter((command) =>
@@ -13021,85 +13011,6 @@ function useComposerController(props: ComposerProps) {
           : [],
       [props.launchpad, props.directory],
     );
-    const launchpadBranchStatusApplies =
-      props.launchpad?.directoryKind === "directory" &&
-      !isSameWorktreeSubthreadLaunchpad(props.launchpad.directoryKey);
-    // A checkout gone from disk is not a Git failure to report: Git's own
-    // `cannot change to …` line says nothing about what to do next.
-    const launchpadDirectoryMissingPath =
-      launchpadBranchStatusApplies && isDirectoryMissing(props.directory)
-        ? props.directory?.path ?? props.launchpad?.directoryPath
-        : undefined;
-    const launchpadBranchStatusError =
-      launchpadBranchStatusApplies &&
-      !launchpadDirectoryMissingPath &&
-      props.directory?.gitStatus?.syncState === "status-unavailable"
-        ? props.directory.gitStatus.statusUnavailableReason ??
-          "Git did not return branch information."
-        : undefined;
-    const launchpadBranchStatusDirectoryKey = props.launchpad?.directoryKey;
-    const launchpadBranchStatusDirectoryLabel = props.launchpad?.directoryLabel;
-    const showLaunchpadBranchStatusNotice = props.onShowNotice;
-    // Read when the notice's button is pressed: the directory row and the
-    // callback change identity on every navigation refresh, and the notice
-    // must not be raised again for each one.
-    const launchpadMissingDirectory = launchpadDirectoryMissingPath ? props.directory : undefined;
-    const moveMissingLaunchpadProjectRef = useRef<(() => void) | undefined>(undefined);
-    moveMissingLaunchpadProjectRef.current = launchpadMissingDirectory && localFilesystem && props.onMoveProject
-      ? () => props.onMoveProject?.(launchpadMissingDirectory)
-      : undefined;
-    const canMoveMissingLaunchpadProject = moveMissingLaunchpadProjectRef.current !== undefined;
-    useEffect(() => {
-      if (
-        !launchpadBranchStatusDirectoryKey ||
-        !launchpadBranchStatusDirectoryLabel ||
-        !showLaunchpadBranchStatusNotice
-      ) {
-        return;
-      }
-      if (launchpadDirectoryMissingPath) {
-        showLaunchpadBranchStatusNotice({
-          autoDismiss: false,
-          revealOnArrival: true,
-          id: `launchpad-directory-missing:${launchpadBranchStatusDirectoryKey}:${launchpadDirectoryMissingPath}`,
-          title: "Folder not found",
-          message: `${launchpadBranchStatusDirectoryLabel} isn't at ${tildifyPath(launchpadDirectoryMissingPath)} anymore.`,
-          detail: canMoveMissingLaunchpadProject
-            ? "Move or relink the project to start threads here. Other machines can still start threads in it."
-            : "Other machines can still start threads in it.",
-          tone: "warning",
-          ...(canMoveMissingLaunchpadProject
-            ? {
-              actions: [{
-                label: "Move or Relink…",
-                tone: "primary" as const,
-                onClick: () => moveMissingLaunchpadProjectRef.current?.(),
-              }],
-            }
-            : {}),
-        });
-        return;
-      }
-      if (!launchpadBranchStatusError) {
-        return;
-      }
-
-      showLaunchpadBranchStatusNotice({
-        autoDismiss: false,
-        id: `launchpad-branches-unavailable:${launchpadBranchStatusDirectoryKey}:${launchpadBranchStatusError}`,
-        title: "Branches unavailable",
-        message: `PwrAgent couldn't load branches for ${launchpadBranchStatusDirectoryLabel}.`,
-        detail: launchpadBranchStatusError,
-        tone: "warning",
-      });
-    }, [
-      launchpadBranchStatusError,
-      launchpadBranchStatusDirectoryKey,
-      launchpadBranchStatusDirectoryLabel,
-      canMoveMissingLaunchpadProject,
-      launchpadDirectoryMissingPath,
-      showLaunchpadBranchStatusNotice,
-    ]);
     const launchpadCodexEnvironmentOptions =
       props.launchpad?.codexEnvironmentOptions ?? [];
     const selectedCodexEnvironment = launchpadCodexEnvironmentOptions.find(
