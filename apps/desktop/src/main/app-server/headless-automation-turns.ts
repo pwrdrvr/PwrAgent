@@ -151,7 +151,7 @@ export class HeadlessAutomationTurns {
     });
     const cwd =
       params.cwd ??
-      (params.backend === "codex"
+      (params.backend === "codex" || params.backend === "claude"
         ? await this.host().resolveThreadEnvironmentCwd(
             params.backend,
             params.agentThreadId,
@@ -255,6 +255,7 @@ export class HeadlessAutomationTurns {
       }), cwd);
     } catch (error) {
       this.headlessAutomationTurns.delete(pendingKey);
+      if (!client) this.claude?.releaseEphemeralThread(headlessThread.threadId);
       for (const registration of mcp?.registrations ?? []) registration.revoke();
       throw error;
     }
@@ -352,6 +353,7 @@ export class HeadlessAutomationTurns {
       ),
     );
     this.headlessAutomationTurns.delete(pendingKey);
+    if (backend === "claude") this.claude?.releaseEphemeralThread(run.executionThreadId);
     for (const registration of run.mcpRegistrations ?? []) registration.revoke();
     backendRegistryLog.info("automation headless turn reached terminal status", {
       agentThreadId: run.agentThreadId,

@@ -103,6 +103,7 @@ export function disposeOpenAIDecisionsRuntime(): void {
  */
 export function createOpenAIDecisionsAgentToolsHandler(params: {
   settings: DecisionSettingsReader;
+  routing?: import("../turn-routing").TurnRoutingService;
   recordUsageLines: (lines: ThreadUsageLineRecord[]) => Promise<void>;
   /** Tells the calling thread's windows a batch moved. */
   announceBatch?: OpenAIDecisionsServiceOptions["announceBatch"];
@@ -137,7 +138,9 @@ export function createOpenAIDecisionsAgentToolsHandler(params: {
       hasDeletedName: (name, caller) => lazyStore().hasDeletedName(name, caller),
     },
     readApiKey: async () => await params.settings.resolveOpenAIDecisionsApiKey(),
-    readApiKeyWithSource: async () => {
+    readApiKeyWithSource: async (caller) => {
+      const routed = await params.routing?.decisionKey(caller.threadId);
+      if (routed) return routed;
       if (params.settings.resolveOpenAIDecisionsApiKeyWithSource) {
         const resolved = await params.settings.resolveOpenAIDecisionsApiKeyWithSource();
         return {

@@ -133,6 +133,55 @@ it("agrees with a map across duplicate writes, replacements and deletes", () => 
   }
 });
 
+it("routes every Claude dispatch kind and never selects an unapproved or foreign key", async () => {
+  const db = openInMemoryStateDb();
+  try {
+    const { service, store, resolveNamedApiKeyById } = fixture(db);
+    store.upsert(parseTurnRoutingRule({ ...rule, set: { apiKeyId: key.id } }));
+    for (const callerKind of ["thread", "handoff", "automation", "factory", "subagent"]) {
+      const result = await service.route({ backend: "claude", threadId: "fixture", routing: { callerKind } }, context);
+      expect(result.routedApiKeyId).toBe(key.id);
+    }
+    for (const provider of ["anthropic", "openai", "custom"] as const) {
+      for (const approved of [true, false]) {
+        for (const pinnedElsewhere of [true, false]) {
+          const isolated = new TurnRoutingService(store, {
+            readApiKeyRecords: () => [{ ...key, provider, allowedFeatures: approved ? ["claude_turn"] : [],
+              baseUrl: pinnedElsewhere ? "https://elsewhere.invalid" : undefined }],
+            resolveNamedApiKeyById,
+          }, async () => ({ models: [{ id: "opus", supportsReasoning: true, reasoningEfforts: ["high"] }] }), () => true);
+          expect((await isolated.test(context)).changed).toBe(provider === "anthropic" && approved && !pinnedElsewhere);
+        }
+      }
+    }
+    expect(resolveNamedApiKeyById).not.toHaveBeenCalled();
+  } finally {
+    db.close();
+  }
+});
+
+it("a fresh handoff can switch backend once and revalidates the destination at dispatch", async () => {
+  const db = openInMemoryStateDb();
+  try {
+    const { service, store } = fixture(db);
+    const tags = { callerKind: "handoff", stepKind: "subagent" };
+    store.upsert(parseTurnRoutingRule({
+      id: "switch", match: { backend: "codex" }, set: { backend: "claude", model: "sonnet", reasoningEffort: "low" },
+    }));
+    const source = { model: "source", reasoningEffort: "high" };
+    const destination = await service.handoff(tags, "codex", source);
+    expect(destination).toMatchObject({ backend: "claude", model: "sonnet" });
+    const dispatch = { backend: "claude" as const, threadId: "child", routing: tags };
+    await service.route(dispatch, { model: "sonnet" });
+    expect(store.recent()[0]).toMatchObject({ original: { backend: "codex" }, effective: destination });
+    await expect(service.route({ ...dispatch, backend: "codex", routing: { ...tags } }, source)).rejects.toThrow("pinned");
+    store.delete("switch");
+    await expect(service.route(dispatch, {})).rejects.toThrow("changed during admission");
+  } finally {
+    db.close();
+  }
+});
+
 it("budgets CRUD, a matched dispatch and idle or duplicate work", async () => {
   vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
   const { tempDir, dbPath } = createTempStateDb("route-budget-");

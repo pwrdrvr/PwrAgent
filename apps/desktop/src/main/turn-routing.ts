@@ -52,28 +52,68 @@ export class TurnRoutingService {
     private readonly fastAllowed: () => boolean,
   ) {}
 
-  async test(context: TurnRouteContext, rules = this.storage.list()) {
+  // Only a fresh handoff can change backend. Its destination is admitted
+  // before creation, then checked again at dispatch against the latest rules.
+  // Keep that authority local to the owner's tag object, never on the wire.
+  private readonly cleanHandoffs = new WeakMap<TurnRouteTags, TurnRouteContext>();
+
+  async handoff(tags: TurnRouteTags, backend: AppServerBackendKind, settings: Model) {
+    const raw = { backend, ...tags, model: settings.model, reasoningEffort: settings.reasoningEffort, serviceTier: settings.serviceTier };
+    const rules = matchingTurnRules(raw, this.storage.list());
+    if (!rules.some((rule) => rule.set.backend && rule.set.backend !== backend)) return undefined;
+    const context = parseTurnRouteContext(Object.fromEntries(Object.entries(raw).filter(([, value]) => value !== undefined)));
+    const decision = await this.test(context, rules, true);
+    if (decision.diagnostics.length) throw new Error(decision.diagnostics.join(" "));
+    if (decision.effective.backend === backend) return undefined;
+    this.cleanHandoffs.set(tags, context);
+    return decision.effective;
+  }
+
+  async test(context: TurnRouteContext, rules = this.storage.list(), allowBackendChange = false) {
     const decision = context.callerKind === "decision";
-    const options = decision ? { models: [{ id: OPENAI_DECISIONS_MODEL }] } : await this.catalog(context.backend);
-    const keys = this.vault?.readApiKeyRecords().filter((key) => eligible(key, context.backend, decision)) ?? [];
+    const backend = allowBackendChange
+      ? matchingTurnRules(context, rules).find((rule) => rule.set.backend)?.set.backend ?? context.backend
+      : context.backend;
+    const options = decision ? { models: [{ id: OPENAI_DECISIONS_MODEL }] } : await this.catalog(backend);
+    const keys = this.vault?.readApiKeyRecords().filter((key) => eligible(key, backend, decision)) ?? [];
     return resolveTurnRoute(context, rules, {
-      ...options, eligibleKeyIds: new Set(keys.map(({ id }) => id)), fastAllowed: this.fastAllowed(),
+      ...options, allowBackendChange, eligibleKeyIds: new Set(keys.map(({ id }) => id)), fastAllowed: this.fastAllowed(),
     });
+  }
+
+  async decisionKey(threadId: string) {
+    const context = { backend: "codex", callerKind: "decision", stepKind: "decision", model: OPENAI_DECISIONS_MODEL } as const;
+    const matches = matchingTurnRules(context, this.storage.list());
+    if (!matches.length) return undefined;
+    const decision = await this.test(context, matches);
+    this.storage.record(decision, threadId);
+    if (decision.diagnostics.length) throw new Error(decision.diagnostics.join(" "));
+    const id = decision.effective.apiKeyId;
+    if (!id) return undefined;
+    const value = this.vault && await resolveRoutedKey(this.vault, id, "codex").catch(() => undefined);
+    if (!value) throw new Error("The selected Decisions key is unavailable.");
+    return { value, apiKeyId: id };
   }
 
   async route(params: Dispatch, settings: Model, projectKey?: string): Promise<Model> {
     const rules = this.storage.list();
-    if (!rules.length) return settings;
+    const source = params.routing && this.cleanHandoffs.get(params.routing);
+    if (!source && !rules.length) return settings;
     const origin = params.messageOrigin;
     const callerKind = params.routing?.callerKind ?? (params.origin === "automation" ? "automation"
       : origin?.kind === "sub-agent" ? "subagent" : origin?.kind ?? params.turnInputSource ?? "thread");
     const stepKind = params.routing?.stepKind ?? (params.reviewFix || origin?.reviewAutoFix ? "autofix" : callerKind);
     const { model, reasoningEffort, serviceTier } = settings;
-    const raw = { backend: params.backend, model, reasoningEffort, serviceTier, projectKey: params.routing?.projectKey ?? projectKey, role: params.routing?.role, callerKind, stepKind };
-    const matches = matchingTurnRules(raw, rules);
-    if (!matches.length) return settings;
-    const context = parseTurnRouteContext(Object.fromEntries(Object.entries(raw).filter(([, value]) => value !== undefined)));
-    const result = await this.test(context, matches);
+    if (callerKind === "decision") throw new Error("Invalid caller for a harness turn.");
+    const raw = {
+      backend: params.backend, model, reasoningEffort, serviceTier, callerKind, stepKind,
+      projectKey: params.routing?.projectKey ?? projectKey, role: params.routing?.role,
+    };
+    const matches = matchingTurnRules(source ?? raw, rules);
+    if (!source && !matches.length) return settings;
+    const context = source ?? parseTurnRouteContext(Object.fromEntries(Object.entries(raw).filter(([, value]) => value !== undefined)));
+    const result = await this.test(context, matches, Boolean(source));
+    if (source && result.effective.backend !== params.backend) throw new Error("Handoff routing changed during admission.");
     this.storage.record(result, params.threadId);
     if (result.diagnostics.length) throw new Error(result.diagnostics.join(" "));
     const target = result.effective;
@@ -87,6 +127,6 @@ export class TurnRoutingService {
   preview(context: TurnRouteContext, candidate?: StoredTurnRoutingRule) {
     const rules = this.storage.list().filter(({ id }) => id !== candidate?.id);
     if (candidate) rules.push(candidate);
-    return this.test(context, rules);
+    return this.test(context, rules, context.callerKind === "handoff");
   }
 }

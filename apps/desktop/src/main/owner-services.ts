@@ -715,6 +715,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   // wakes the thread with a queued turn when it ends.
   let researchServiceRef: ReturnType<typeof initializeResearchRuntime> | undefined;
   const decisionHandler = createOpenAIDecisionsAgentToolsHandler({
+    routing: registry.turnRouting,
     settings: getDesktopSettingsService(),
     recordUsageLines: async (lines) =>
       await registry.recordOpenAIDecisionsUsageLines(lines),

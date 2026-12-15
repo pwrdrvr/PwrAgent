@@ -2142,6 +2142,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     managedReviewCandidateLedger,
   );
   const subAgentMonitorService = new SubAgentMonitorService(context, {
+    routing,
     forgeToolBridge,
     managedReviewService,
     threadMcpConnections,

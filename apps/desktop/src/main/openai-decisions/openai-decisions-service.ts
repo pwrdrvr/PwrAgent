@@ -190,7 +190,7 @@ export type OpenAIDecisionsServiceOptions = {
   /** Reads `openaiDecisionsApiKey`. Called only after local validation passes. */
   readApiKey: () => Promise<string | undefined>;
   /** Optional credential read returning the vault key id only when a named vault key was used. */
-  readApiKeyWithSource?: () => Promise<{ value?: string; apiKeyId?: string }>;
+  readApiKeyWithSource?: (caller: OpenAIDecisionCaller) => Promise<{ value?: string; apiKeyId?: string }>;
   /**
    * The saved Jev or local decision model: endpoint, model and key. Read per
    * request, after validation. Undefined when that provider cannot run.
@@ -1693,7 +1693,7 @@ export class OpenAIDecisionsService {
       };
     }
     const resolvedCredential = this.options.readApiKeyWithSource
-      ? await this.options.readApiKeyWithSource()
+      ? await this.options.readApiKeyWithSource(caller)
       : { value: await this.options.readApiKey() };
     const apiKey = resolvedCredential.value?.trim();
     if (!apiKey) {

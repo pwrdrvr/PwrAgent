@@ -66,7 +66,7 @@ export function routeId(value: unknown): string {
 }
 
 function secretLike(value: string): boolean {
-  return /(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AIza|eyJ[A-Za-z0-9_-]{6}|bearer\s)/i.test(value);
+  return /(?:\bsk-|gh[pousr]_|github_pat_|xox[baprs]-|AIza|eyJ[A-Za-z0-9_-]{6}|bearer\s)/i.test(value);
 }
 
 function parseFields(input: unknown, fields: readonly string[]): Partial<TurnRouteContext> {
@@ -79,7 +79,7 @@ function parseFields(input: unknown, fields: readonly string[]): Partial<TurnRou
       || (key === "backend" && !isAppServerBackendKind(value))
       || (key === "apiKeyId" && !API_KEY_ID_PATTERN.test(value))
       || (key === "projectKey"
-        ? value.length > 512 || /[\x00-\x1f]/.test(value)
+        ? value.length > 512 || Array.from(value).some((char) => char.charCodeAt(0) < 32)
         : !/^[a-zA-Z0-9@][a-zA-Z0-9@._:/[\]-]{0,159}$/.test(value))) {
       throw new Error("Invalid routing value or vault reference.");
     }

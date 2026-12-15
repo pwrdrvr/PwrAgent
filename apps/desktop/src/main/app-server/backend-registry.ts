@@ -1638,6 +1638,7 @@ export class DesktopBackendRegistry {
   private readonly queuedMessageTitler: QueuedMessageTitler;
   private automationInspectionHandler?: AutomationInspectionHandler;
   private readonly routingTools?: RegistryDependencies["routingTools"];
+  get turnRouting() { return this.routingTools?.service; }
   private appManagementHandler?: PwrAgentAppManagementHandler;
   private messagingWorkingUpdatesSettings?: Pick<DesktopSettingsService, "readMessagingSettings" | "setDevelopmentWorkingUpdatesDefault">;
   private starMapHandler?: PwrAgentStarMapHandler;
@@ -2588,6 +2589,7 @@ export class DesktopBackendRegistry {
       get acpSessionPromptLocks() { return current().acpSessionPromptLocks; },
       admitNewThreadModelSettings: (...args: Parameters<typeof this.admitNewThreadModelSettings>) => this.admitNewThreadModelSettings(...args),
       get agentThreadActions() { return current().agentThreadActions; },
+      get turnRouting() { return current().turnRouting; },
       get appManagementHandler() { return current().appManagementHandler; },
       get currentTurnInputSource() { return current().currentTurnInputSource; },
       get isReviewFixTurn() { return current().isReviewFixTurn; },
@@ -15471,7 +15473,11 @@ export class DesktopBackendRegistry {
               || !await this.isFactoryBuilderPrepared(params, this.getCachedThreadSummary(params))) {
             throw new DurableTurnRequestError("request_start_refused");
           }
-          turnParams = {};
+          const original = { model: overlay?.model, reasoningEffort: overlay?.reasoningEffort };
+          const routed = await this.turnRouting?.route({
+            ...params, routing: { callerKind: "factory", role: "builder", stepKind: "factory_dispatch" },
+          }, original, this.routingProjectKey(params));
+          turnParams = routed && routed !== original ? routed : {};
           input = params.input;
           pdfAttachments = [];
           return;
@@ -15539,9 +15545,19 @@ export class DesktopBackendRegistry {
           runtimePreparation, connectionPreparation, inputPreparation, settingsPreparation, cwdPreparation, pdfPreparation, agentToolsMcpPreparation,
         ]);
         cwd = resolvedCwd;
-        turnParams = await this.routingTools?.service.route(factoryBuilder
-          ? { ...params, routing: { callerKind: "factory", role: "builder", stepKind: "factory_dispatch" } }
-          : params, settings, this.routingProjectKey(params)) ?? settings;
+        const collaboration = params.collaborationMode?.settings;
+        const requested = collaboration ? {
+          ...settings, model: collaboration.model ?? settings.model,
+          reasoningEffort: collaboration.reasoningEffort ?? settings.reasoningEffort,
+        } : settings;
+        const routed = await this.turnRouting?.route(params, requested, this.routingProjectKey(params));
+        turnParams = routed && routed !== requested ? routed : settings;
+        if (routed && routed !== requested && params.collaborationMode) {
+          params = { ...params, collaborationMode: {
+            ...params.collaborationMode,
+            settings: { ...collaboration, model: routed.model, reasoningEffort: routed.reasoningEffort },
+          } };
+        }
         input = preparedInput.input;
         pdfAttachments = preparedInput.pdfAttachments;
         fullRegistration = agentToolsRegistration;
@@ -15630,6 +15646,7 @@ export class DesktopBackendRegistry {
             activeTurnMode = "auto";
             return await client.startFactoryBuilderTurn({
               threadId: params.threadId, cwd, input, permissionProfile: OUTPOST_PERMISSION_PROFILE_IDS["workspace-write"],
+              model: turnParams.model, reasoningEffort: turnParams.reasoningEffort, serviceTier: turnParams.serviceTier,
               onBeforeStart: async () => {
                 factoryBuilder.providerMayHaveStarted = await this.matchesFactoryBuilderBounds(params, factoryBuilder.bounds);
                 return factoryBuilder.providerMayHaveStarted;
