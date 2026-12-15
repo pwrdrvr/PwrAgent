@@ -12,6 +12,6 @@ it("keeps assigned bits, collection ids and error codes closed and unique", () =
     Array.from({ length: count }, (_, j) => (i + 1) * 256 + j + 1)));
   for (const code of Object.values(WireErrorCode)) {
     const result = { ok: false, error: { code, retryable: wireRetryable[code] } } satisfies Pwf3IpcResult<void>;
-    expect(structuredClone(result)).toEqual(result);
+    expect(typeof result.error.retryable).toBe("boolean");
   }
 });
