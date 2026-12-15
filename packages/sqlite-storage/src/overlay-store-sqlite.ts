@@ -1649,7 +1649,8 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     if (missing.length > 0) {
       for (const key of missing) values.set(key, null);
       const rows = this.stateDb.raw.prepare(`
-        SELECT thread_id, json_object(
+        WITH projected AS (
+          SELECT thread_id, json_extract(payload, '$.cyberAccessProgram') AS program, json_object(
             'backend', json_extract(payload, '$.backend'),
             'threadId', json_extract(payload, '$.threadId'),
             'executionMode', json_extract(payload, '$.executionMode'),
@@ -1657,7 +1658,6 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
             'model', json_extract(payload, '$.model'),
             'reasoningEffort', json_extract(payload, '$.reasoningEffort'),
             'serviceTier', json_extract(payload, '$.serviceTier'),
-            'cyberAccessProgram', json_extract(payload, '$.cyberAccessProgram'),
             'fastMode', json(CASE json_type(payload, '$.fastMode') WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' END),
             'modelMigrationRevision', json_extract(payload, '$.modelMigrationRevision'),
             'modelSettingsManuallyUpdatedAt', json_extract(payload, '$.modelSettingsManuallyUpdatedAt'),
@@ -1698,7 +1698,12 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
               'createdAt', json_extract(payload, '$.agent.createdAt'),
               'updatedAt', json_extract(payload, '$.agent.updatedAt')
             ) END
-        ) AS compact FROM threads WHERE thread_id IN (SELECT value FROM json_each(?))
+          ) AS compact FROM threads WHERE thread_id IN (SELECT value FROM json_each(?))
+        )
+        -- Keep the common case free of both a null field and a second JSON pass.
+        SELECT thread_id, CASE WHEN program IS NULL THEN compact
+          ELSE json_set(compact, '$.cyberAccessProgram', program)
+        END AS compact FROM projected
       `).iterate(LEGACY_HANDOFF_AGENT_INSTRUCTIONS, JSON.stringify(missing)) as Iterable<{ thread_id: string; compact: string }>;
       for (const row of rows) admit(row.thread_id, row.compact);
       if (cache) {

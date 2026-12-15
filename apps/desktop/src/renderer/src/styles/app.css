@@ -62918,7 +62918,7 @@ button.composer__subthread-source-parent:hover {
   white-space: nowrap;
 }
 .model-settings__access-option svg { flex: none; }
-.model-settings__access-option:hover:not([aria-disabled="true"]) {
+.model-settings__access-option:hover:not([aria-disabled="true"]):not([aria-checked="true"]) {
   border-color: var(--accent-border);
   color: var(--text-primary);
 }
