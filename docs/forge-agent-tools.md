@@ -21,7 +21,7 @@ Agent forge tools**:
 | --- | --- | --- | --- |
 | `enabled` | `true`, `false` | `true` | The whole family, including CI reads |
 | `read` | `allow`, `off` | `allow` | Every read tool below |
-| `pull_requests` | `allow`, `auto`, `ask`, `off` | `auto` | `create_pull_request`, `update_pull_request`, `create_pull_request_stack` |
+| `pull_requests` | `allow`, `auto`, `ask`, `off` | `auto` | `create_pull_request`, `update_pull_request`, `create_pull_request_stack`, `publish_pull_request_artifact`, `delete_pull_request_artifact` (always asks in `auto`) |
 | `comments` | same | `auto` | `add_issue_comment`, `reply_to_review_comment`, `resolve_review_thread`, a `COMMENT` review |
 | `issues` | same | `auto` | `create_issue`, `update_issue` |
 | `ci` | same | `auto` | `rerun_failed_ci_jobs` |
@@ -171,6 +171,11 @@ Reads (`read` group):
 - `list_pull_request_review_threads`: review threads with resolved state and
   up to 20 comments each. Returns the `reviewThreadId` and `commentId` values
   the write tools take.
+- `list_pull_request_artifacts`, `get_pull_request_artifact` (GitHub only):
+  list artifacts in a PR's **Artifacts** tab (omitting bodies by default to keep
+  context bounded) or read one artifact with its version history and bounded
+  `startChar` / `maxChars` body paging. Requires GitHub's **Pull Request
+  Artifacts** Feature Preview.
 - `get_issue`, `search_issues`: search is scoped to the repository, and
   refuses `repo:`, `org:`, `user:` and `owner:` in the query.
 
@@ -193,6 +198,16 @@ Writes:
   Merging a layer on GitHub can also merge the open layers below it.
 - `update_pull_request`: title, body, base, open or closed, draft or ready,
   labels and reviewers.
+- `publish_pull_request_artifact` (GitHub only): create or update the caller's
+  own Markdown (`generic`) or interactive HTML (`embedded_html`) artifact by
+  `artifactName` on a PR. Accepts inline `body` or a confined UTF-8 local
+  `bodyFile` (up to 1 MiB; `.html`/`.htm` infers `embedded_html`). Uses REST
+  directly when `attachments` is omitted and delegates to
+  `gh pr-artifact publish --attach` for `generic` Markdown attachments (requires
+  `gh extension install github/gh-pr-artifact`).
+- `delete_pull_request_artifact` (GitHub only): permanently delete an artifact
+  and all its versions by `artifactNumber` or `artifactName`. Governed by
+  `pull_requests` with a forced approval card in `auto` mode.
 - `add_issue_comment`, `reply_to_review_comment` (by `reviewThreadId` or a
   `commentId`), `submit_pull_request_review` (with inline comments),
   `resolve_review_thread`.

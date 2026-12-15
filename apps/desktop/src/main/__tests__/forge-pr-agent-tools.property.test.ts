@@ -1,8 +1,10 @@
 import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildForgePrToolDefinitions } from "../agent-tools/pwragent-forge-pr-agent-tools";
+import { resolveArtifactType, validateForgePrToolArgs } from "../pr-status/forge-pr-tool-contract";
+import { pageArtifactBody } from "../pr-status/forge-pr-tool-shared";
 import { ForgePrToolService } from "../pr-status/forge-pr-tool-service";
-import { computeGithubStackExtensionDelta } from "../pr-status/github-pr-tool-client";
+import { computeGithubStackExtensionDelta, parseGhPrArtifactPublishOutput } from "../pr-status/github-pr-tool-client";
 import { forgetGithubForgeStacks, recordGithubForgeStack } from "../stacks/github-forge-stacks";
 import { ctx, harness, json, pull, repo } from "./github-pr-tool-test-fixture";
 
@@ -443,5 +445,107 @@ describe("GitHub stack registration", () => {
         message: expect.stringContaining("Check the PR on GitHub for the native stack before retrying. https://github.com/fixture/project/pull/4658"),
       });
     expect(calls.map((call) => call.method)).toEqual(["POST"]);
+  });
+
+  describe("pull request artifacts properties", () => {
+    it("reconstructs any artifact body exactly across pageArtifactBody pages", () => {
+      fc.assert(fc.property(
+        fc.string({ minLength: 0, maxLength: 500 }),
+        fc.integer({ min: 1, max: 120 }),
+        (fullBody, maxChars) => {
+          let reconstructed = "";
+          let startChar = 0;
+          let steps = 0;
+          while (true) {
+            const page = pageArtifactBody(fullBody, { startChar, maxChars });
+            expect(page.trust).toBe("untrusted");
+            expect(page.totalChars).toBe(fullBody.length);
+            expect(page.startChar).toBe(startChar);
+            expect(page.endChar - page.startChar).toBeLessThanOrEqual(maxChars);
+            reconstructed += page.text;
+            steps++;
+            expect(steps).toBeLessThanOrEqual(Math.ceil(fullBody.length / maxChars) + 1);
+            if (!page.next) {
+              expect(page.endChar).toBe(fullBody.length);
+              break;
+            }
+            expect(page.next.startChar).toBe(page.endChar);
+            expect(page.next.startChar).toBeGreaterThan(startChar);
+            startChar = page.next.startChar;
+          }
+          expect(reconstructed).toBe(fullBody);
+        },
+      ), { numRuns: 60 });
+    });
+
+    it("parses non-TTY gh pr-artifact publish TSV rows cleanly", () => {
+      const noControl = fc.string({ minLength: 1, maxLength: 40 }).filter((s) => !/[\r\n\t]/.test(s));
+      fc.assert(fc.property(
+        fc.constantFrom("created" as const, "updated" as const, "skipped" as const, "failed" as const),
+        fc.option(fc.integer({ min: 1, max: 999_999 }), { nil: undefined }),
+        noControl,
+        noControl,
+        fc.option(noControl, { nil: undefined }),
+        fc.constantFrom("\n", "\r\n"),
+        (status, number, name, source, reason, eol) => {
+          const line = [status, number === undefined ? "" : String(number), name, source, ...(reason ? [reason] : [])].join("\t");
+          const parsed = parseGhPrArtifactPublishOutput(`${eol}${line}${eol}`);
+          expect(parsed).toEqual({
+            status,
+            ...(number !== undefined ? { number } : {}),
+            name,
+            source,
+            ...(reason && reason.trim() ? { reason: reason.trim() } : {}),
+          });
+        },
+      ), { numRuns: 60 });
+    });
+
+    it("enforces artifact argument invariants and safe URL path encoding for arbitrary artifact names", () => {
+      const safeName = fc.string({ minLength: 1, maxLength: 80 })
+        .filter((s) => s.trim().length > 0 && ![...s].some((c) => c.charCodeAt(0) < 0x20 || c.charCodeAt(0) === 0x7f));
+      fc.assert(fc.property(
+        safeName,
+        fc.constantFrom(undefined, "generic" as const, "embedded_html" as const),
+        fc.constantFrom("/tmp/report.md", "/tmp/report.html", "/tmp/report.HTM"),
+        fc.boolean(),
+        (artifactName, artifactType, bodyFile, withAttachments) => {
+          // URL-encoding artifactName never injects an extra path segment, query, or fragment.
+          const encoded = encodeURIComponent(artifactName);
+          expect(encoded).not.toMatch(/[/?#]/);
+          expect(decodeURIComponent(encoded)).toBe(artifactName);
+
+          // Mutual exclusion of body and bodyFile always fails before network/CLI execution.
+          expect(() => validateForgePrToolArgs("publish_pull_request_artifact", {
+            number: 1, artifactName, body: "hi", bodyFile,
+          })).toThrow(/exactly one of body or bodyFile/);
+          expect(() => validateForgePrToolArgs("publish_pull_request_artifact", {
+            number: 1, artifactName,
+          })).toThrow(/exactly one of body or bodyFile/);
+
+          // embedded_html (explicit or inferred from .html/.htm) always refuses attachments.
+          const resolved = resolveArtifactType(artifactType, bodyFile);
+          const args = {
+            number: 1,
+            artifactName,
+            ...(artifactType ? { artifactType } : {}),
+            bodyFile,
+            ...(withAttachments ? { attachments: [{ path: "/tmp/shot.png" }] } : {}),
+          };
+          if (resolved === "embedded_html" && withAttachments) {
+            expect(() => validateForgePrToolArgs("publish_pull_request_artifact", args)).toThrow(/embedded_html/);
+          } else {
+            expect(() => validateForgePrToolArgs("publish_pull_request_artifact", args)).not.toThrow();
+          }
+
+          // delete_pull_request_artifact requires exactly one of artifactNumber or artifactName.
+          expect(() => validateForgePrToolArgs("delete_pull_request_artifact", {
+            number: 1, artifactNumber: 7, artifactName,
+          })).toThrow(/exactly one of artifactNumber or artifactName/);
+          expect(() => validateForgePrToolArgs("delete_pull_request_artifact", { number: 1 }))
+            .toThrow(/exactly one of artifactNumber or artifactName/);
+        },
+      ), { numRuns: 60 });
+    });
   });
 });

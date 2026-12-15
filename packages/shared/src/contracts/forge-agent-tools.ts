@@ -102,6 +102,8 @@ export function isForgeAgentToolAccess(
 export const FORGE_AGENT_WRITE_TOOL_GROUPS = {
   create_pull_request: "pull_requests",
   update_pull_request: "pull_requests",
+  publish_pull_request_artifact: "pull_requests",
+  delete_pull_request_artifact: "pull_requests",
   add_issue_comment: "comments",
   reply_to_review_comment: "comments",
   submit_pull_request_review: "comments",

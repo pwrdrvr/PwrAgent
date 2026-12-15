@@ -78,6 +78,8 @@ export type GithubConnectionDraft = {
   toolsets: GithubMcpToolset[];
   readOnly: boolean;
   skills: boolean;
+  pullRequestArtifacts: boolean;
+  issueArtifacts: boolean;
   token: string;
   tokenStored: boolean;
   showAllToolsets: boolean;
@@ -110,6 +112,8 @@ export function emptyGithubConnectionDraft(options: {
     toolsets: normalizeGithubMcpToolsets(defaults.toolsets),
     readOnly: defaults.readOnly,
     skills: defaults.skills,
+    pullRequestArtifacts: false,
+    issueArtifacts: false,
     token: "",
     tokenStored: false,
     showAllToolsets: false,
@@ -134,6 +138,8 @@ export function githubConnectionDraftFromSettings(settings: GithubMcpSettings): 
     toolsets,
     readOnly: settings.readOnly,
     skills: settings.skills,
+    pullRequestArtifacts: settings.pullRequestArtifacts === true,
+    issueArtifacts: settings.issueArtifacts === true,
     token: "",
     tokenStored: settings.account === "token",
     // A saved choice outside the first row stays visible.
@@ -156,6 +162,8 @@ export function githubConnectionInput(draft: GithubConnectionDraft): GithubMcpSe
     toolsets: [...draft.toolsets],
     readOnly: draft.readOnly,
     skills: draft.skills,
+    ...(draft.pullRequestArtifacts ? { pullRequestArtifacts: true } : {}),
+    ...(draft.issueArtifacts ? { issueArtifacts: true } : {}),
     ...(draft.account === "token" && draft.token.trim() ? { token: draft.token.trim() } : {}),
   };
 }
@@ -1142,6 +1150,50 @@ export function GithubConnectionFields(props: {
               <span className="settings-mcp-local__hint">
                 Step-by-step guides GitHub publishes for issue triage, code review, release notes
                 and more. Agents read one when a task matches. A skill grants no extra tool access.
+              </span>
+            </span>
+          </div>
+        </div>
+      </div>
+      <div className="settings-mcp-local__field">
+        <span className="settings-mcp-local__label">
+          Preview features
+          <small>GitHub MCP flags</small>
+        </span>
+        <div className="settings-mcp-local__control">
+          <div className="settings-github-switch">
+            <SettingsSwitch
+              checked={draft.pullRequestArtifacts}
+              describedBy={`${id}-pr-artifacts`}
+              disabled={disabled}
+              label="Pull request artifacts"
+              onChange={(pullRequestArtifacts) => change({ pullRequestArtifacts })}
+            />
+            <span className="settings-github-switch__text" id={`${id}-pr-artifacts`}>
+              <span className="settings-github-switch__label">Pull request artifacts</span>
+              <span className="settings-mcp-local__hint">
+                Sends <code>pull_request_artifacts</code> to GitHub&rsquo;s MCP server.
+                {!draft.toolsets.includes("pull_requests")
+                  ? " Requires the pull_requests toolset above (PwrAgent\u2019s built-in forge tools already support PR artifacts without enabling it)."
+                  : " Requires the Pull Request Artifacts preview on your GitHub account."}
+              </span>
+            </span>
+          </div>
+          <div className="settings-github-switch">
+            <SettingsSwitch
+              checked={draft.issueArtifacts}
+              describedBy={`${id}-issue-artifacts`}
+              disabled={disabled}
+              label="Issue artifacts"
+              onChange={(issueArtifacts) => change({ issueArtifacts })}
+            />
+            <span className="settings-github-switch__text" id={`${id}-issue-artifacts`}>
+              <span className="settings-github-switch__label">Issue artifacts</span>
+              <span className="settings-mcp-local__hint">
+                Sends <code>issue_artifacts</code> to GitHub&rsquo;s MCP server.
+                {!draft.toolsets.includes("issues")
+                  ? " Requires the issues toolset above."
+                  : " Adds issue artifact tools when enabled on your GitHub account."}
               </span>
             </span>
           </div>

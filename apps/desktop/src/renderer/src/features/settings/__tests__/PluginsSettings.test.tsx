@@ -2222,6 +2222,55 @@ describe("PluginsSettings GitHub connection", () => {
     }));
   });
 
+  it("toggles GitHub MCP artifact preview feature flags and hints when pull_requests toolset is off", async () => {
+    const desktopApi = githubApi();
+    render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Set up GitHub" }));
+    await screen.findByText("Signed in as @octo-dev");
+
+    const prArtifactsSwitch = screen.getByRole("switch", { name: "Pull request artifacts" });
+    const issueArtifactsSwitch = screen.getByRole("switch", { name: "Issue artifacts" });
+    expect(prArtifactsSwitch).toHaveAttribute("aria-checked", "false");
+    expect(issueArtifactsSwitch).toHaveAttribute("aria-checked", "false");
+    expect(screen.getByText(/Requires the pull_requests toolset above/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /pull_requests/ }));
+    expect(screen.queryByText(/Requires the pull_requests toolset above/)).not.toBeInTheDocument();
+
+    fireEvent.click(prArtifactsSwitch);
+    fireEvent.click(issueArtifactsSwitch);
+    expect(prArtifactsSwitch).toHaveAttribute("aria-checked", "true");
+    expect(issueArtifactsSwitch).toHaveAttribute("aria-checked", "true");
+
+    fireEvent.click(screen.getByRole("button", { name: "Test" }));
+    expect(await screen.findByText(/Read 52 tools and 14 skills, then disconnected/)).toBeInTheDocument();
+    expect(desktopApi.testGithubMcpConnection).toHaveBeenCalledWith({
+      github: {
+        account: "gh_cli",
+        server: "hosted",
+        toolsets: ["context", "repos", "issues", "users", "pull_requests"],
+        readOnly: false,
+        skills: true,
+        pullRequestArtifacts: true,
+        issueArtifacts: true,
+      },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+    await waitFor(() => expect(desktopApi.createMcpConnection).toHaveBeenCalledWith({
+      displayName: "GitHub",
+      github: {
+        account: "gh_cli",
+        server: "hosted",
+        toolsets: ["context", "repos", "issues", "users", "pull_requests"],
+        readOnly: false,
+        skills: true,
+        pullRequestArtifacts: true,
+        issueArtifacts: true,
+      },
+    }));
+  });
+
   it("names the fix for a signed-out CLI and keeps a pasted token out of everything but the request", async () => {
     const desktopApi = githubApi({
       inspectGithubMcpSetup: vi.fn().mockResolvedValue({ cli: { source: "gh_cli", state: "signed_out" } }),

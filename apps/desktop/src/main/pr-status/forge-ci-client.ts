@@ -89,6 +89,8 @@ export type GithubRequest = {
   /** Last synchronous check after admission and authentication, before sending a write. */
   prepareDispatch?: () => Promise<void>;
   beforeDispatch?: () => void;
+  /** Optional observer for successful HTTP status codes (e.g., 201 Created vs 200 OK). */
+  onStatus?: (status: number) => void;
 };
 const FAILED = new Set(["failure", "failed", "timed_out", "action_required", "startup_failure"]);
 function object(value: unknown): Payload {
@@ -642,8 +644,10 @@ export class ForgeCiClient {
     if (request.downloadArtifact) {
       signal?.throwIfAborted();
       if (!this.options.enabled("github")) throw new ForgeReadError("provider_disabled", "GitHub was disabled before the artifact was saved.");
+      request.onStatus?.(response.status);
       return await saveForgeArtifact(response, request.downloadArtifact, requestSignal);
     }
+    request.onStatus?.(response.status);
     if (response.status === 204) return null;
     const reader = response.body?.getReader();
     // Actions rerun requests return 201 Created with an empty body.

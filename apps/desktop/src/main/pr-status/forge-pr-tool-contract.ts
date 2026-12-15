@@ -1,3 +1,4 @@
+import path from "node:path";
 import {
   FORGE_AGENT_WRITE_TOOL_GROUPS,
   type ForgeAgentToolGroup,
@@ -21,6 +22,8 @@ export const FORGE_PR_READ_OPERATIONS = [
   "get_pull_request_diff",
   "list_pull_request_reviews",
   "list_pull_request_review_threads",
+  "list_pull_request_artifacts",
+  "get_pull_request_artifact",
   "get_issue",
   "list_issue_comments",
   "search_issues",
@@ -73,13 +76,29 @@ export type ForgePrToolArgs = StackToolArgs & {
   commitMessage?: string;
   notifyOnMerge?: boolean;
   registerStack?: boolean;
+  artifactNumber?: number;
+  artifactName?: string;
+  artifactType?: "generic" | "embedded_html";
+  bodyFile?: string;
+  commitOid?: string;
+  includeBody?: boolean;
 };
 
 export const FORGE_BODY_MAX_CHARS = 65_000;
 export const FORGE_ATTACHMENTS_MAX = 10;
 export const FORGE_STACK_MAX_PULL_REQUESTS = 100;
+export const FORGE_ARTIFACT_NAME_MAX_CHARS = 256;
+export const FORGE_ARTIFACT_TYPES = ["generic", "embedded_html"] as const;
+export type ForgeArtifactType = typeof FORGE_ARTIFACT_TYPES[number];
 const SHA = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
 const LABEL_MAX = 50;
+
+/** Infer GitHub PR artifact type from explicit type or bodyFile extension (.html/.htm -> embedded_html). */
+export function resolveArtifactType(artifactType: unknown, bodyFile: unknown): ForgeArtifactType {
+  if (artifactType === "generic" || artifactType === "embedded_html") return artifactType;
+  if (typeof bodyFile === "string" && /\.html?$/i.test(bodyFile)) return "embedded_html";
+  return "generic";
+}
 
 const FIELDS: Record<ForgePrToolOperation, string[]> = {
   list_stacks: [],
@@ -94,11 +113,15 @@ const FIELDS: Record<ForgePrToolOperation, string[]> = {
   get_pull_request_diff: ["number", "path", "maxChars", "startChar", "diffSnapshot"],
   list_pull_request_reviews: ["number", "page", "perPage"],
   list_pull_request_review_threads: ["number", "unresolvedOnly", "perPage", "after"],
+  list_pull_request_artifacts: ["number", "commitOid", "includeBody", "page", "perPage"],
+  get_pull_request_artifact: ["number", "artifactNumber", "maxChars", "startChar"],
   get_issue: ["number"],
   list_issue_comments: ["number", "kind", "page", "perPage"],
   search_issues: ["query", "kind", "state", "page", "perPage"],
   create_pull_request: ["title", "body", "head", "base", "draft", "attachments", "addLabels", "reviewers", "registerStack"],
   update_pull_request: ["number", "title", "body", "base", "state", "draft", "attachments", "addLabels", "removeLabels", "reviewers", "registerStack"],
+  publish_pull_request_artifact: ["number", "artifactName", "artifactType", "body", "bodyFile", "commitOid", "attachments"],
+  delete_pull_request_artifact: ["number", "artifactNumber", "artifactName"],
   add_issue_comment: ["number", "kind", "body", "attachments"],
   reply_to_review_comment: ["number", "commentId", "reviewThreadId", "body"],
   submit_pull_request_review: ["number", "event", "body", "comments", "commitId"],
@@ -117,11 +140,15 @@ const REQUIRED: Partial<Record<ForgePrToolOperation, string[]>> = {
   get_pull_request_diff: ["number"],
   list_pull_request_reviews: ["number"],
   list_pull_request_review_threads: ["number"],
+  list_pull_request_artifacts: ["number"],
+  get_pull_request_artifact: ["number", "artifactNumber"],
   get_issue: ["number"],
   list_issue_comments: ["number"],
   search_issues: ["query"],
   create_pull_request: ["title", "head"],
   update_pull_request: ["number"],
+  publish_pull_request_artifact: ["number", "artifactName"],
+  delete_pull_request_artifact: ["number"],
   add_issue_comment: ["number", "body"],
   reply_to_review_comment: ["number", "body"],
   submit_pull_request_review: ["number", "event"],
@@ -217,6 +244,7 @@ export function validateForgePrToolArgs(operation: string, value: unknown): asse
     if (args.carryChanges && !args.newThread) fail("carryChanges requires newThread.");
   }
   integer(args, "number", 1, Number.MAX_SAFE_INTEGER);
+  integer(args, "artifactNumber", 1, Number.MAX_SAFE_INTEGER);
   integer(args, "runId", 1, Number.MAX_SAFE_INTEGER);
   integer(args, "commentId", 1, Number.MAX_SAFE_INTEGER);
   integer(args, "page", 1, 1000);
@@ -232,19 +260,39 @@ export function validateForgePrToolArgs(operation: string, value: unknown): asse
   text(args, "after", 500);
   text(args, "query", 256);
   text(args, "title", 256);
+  text(args, "artifactName", FORGE_ARTIFACT_NAME_MAX_CHARS);
+  if (typeof args.artifactName === "string" && [...args.artifactName].some((char) => char.charCodeAt(0) < 0x20 || char.charCodeAt(0) === 0x7f)) {
+    fail("artifactName must not contain control characters.");
+  }
+  if (args.bodyFile !== undefined) {
+    if (typeof args.bodyFile !== "string" || !args.bodyFile.trim() || !path.isAbsolute(args.bodyFile) || args.bodyFile.length > 4096
+      || [...args.bodyFile].some((char) => char.charCodeAt(0) < 0x20 || char.charCodeAt(0) === 0x7f)) {
+      fail("bodyFile must be an absolute path without control characters.");
+    }
+  }
   text(args, "body", FORGE_BODY_MAX_CHARS, { allowEmpty: operation === "update_pull_request" || operation === "update_issue" || operation === "create_pull_request" || operation === "create_issue" });
   text(args, "reviewThreadId", 200);
   text(args, "commitTitle", 256);
   text(args, "commitMessage", FORGE_BODY_MAX_CHARS, { allowEmpty: true });
   if (args.diffSnapshot !== undefined && (typeof args.diffSnapshot !== "string" || !/^[a-f0-9]{64}$/.test(args.diffSnapshot))) fail("diffSnapshot must come from next.diffSnapshot.");
-  if ((args.startChar !== undefined && args.startChar !== 0) !== (args.diffSnapshot !== undefined)) fail("Pass both startChar and diffSnapshot from the previous diff page.");
+  if (operation === "get_pull_request_diff" && (args.startChar !== undefined && args.startChar !== 0) !== (args.diffSnapshot !== undefined)) fail("Pass both startChar and diffSnapshot from the previous diff page.");
   for (const key of ["commitId", "expectedHeadSha"]) if (args[key] !== undefined && (typeof args[key] !== "string" || !SHA.test(args[key] as string))) fail(`${key} must be a full commit SHA.`);
+  if (args.commitOid !== undefined) {
+    if (operation === "list_pull_request_artifacts") {
+      if (typeof args.commitOid !== "string" || (args.commitOid !== "current" && args.commitOid !== "all" && !SHA.test(args.commitOid))) {
+        fail("commitOid must be current, all, or a full commit SHA.");
+      }
+    } else if (typeof args.commitOid !== "string" || (args.commitOid !== "" && !SHA.test(args.commitOid))) {
+      fail("commitOid must be a full commit SHA or an empty string for an unassociated artifact.");
+    }
+  }
   oneOf(args, "state", operation === "list_pull_requests" || operation === "search_issues" ? ["open", "closed", "all"] : ["open", "closed"]);
   oneOf(args, "kind", ["pr", "issue"]);
+  oneOf(args, "artifactType", FORGE_ARTIFACT_TYPES);
   oneOf(args, "stateReason", ["completed", "not_planned", "reopened"]);
   oneOf(args, "event", ["COMMENT", "APPROVE", "REQUEST_CHANGES"]);
   oneOf(args, "method", ["merge", "squash", "rebase"]);
-  for (const key of ["draft", "includePatch", "unresolvedOnly", "resolved", "notifyOnMerge", "registerStack"]) bool(args, key);
+  for (const key of ["draft", "includePatch", "includeBody", "unresolvedOnly", "resolved", "notifyOnMerge", "registerStack"]) bool(args, key);
   for (const key of ["addLabels", "removeLabels", "reviewers"]) names(args, key);
   if (typeof args.query === "string" && /(^|\s)-?(?:repo|org|user|owner):/i.test(args.query)) fail("query searches this thread's repository only; remove repo:, org:, user: and owner: qualifiers.");
   if (args.attachments !== undefined) {
@@ -279,5 +327,16 @@ export function validateForgePrToolArgs(operation: string, value: unknown): asse
   if (operation === "reply_to_review_comment" && (args.commentId === undefined) === (args.reviewThreadId === undefined)) fail("reply_to_review_comment needs exactly one of commentId or reviewThreadId.");
   if (operation === "update_pull_request" && !["title", "body", "base", "state", "draft", "attachments", "addLabels", "removeLabels", "reviewers"].some((key) => args[key] !== undefined)) fail("update_pull_request needs at least one change.");
   if (operation === "update_issue" && !["title", "body", "state", "stateReason", "attachments", "addLabels", "removeLabels"].some((key) => args[key] !== undefined)) fail("update_issue needs at least one change.");
+  if (operation === "publish_pull_request_artifact") {
+    if ((args.body === undefined) === (args.bodyFile === undefined)) {
+      fail("publish_pull_request_artifact requires exactly one of body or bodyFile.");
+    }
+    if (resolveArtifactType(args.artifactType, args.bodyFile) === "embedded_html" && Array.isArray(args.attachments) && args.attachments.length > 0) {
+      fail("attachments are only supported for generic Markdown artifacts, not embedded_html.");
+    }
+  }
+  if (operation === "delete_pull_request_artifact" && (args.artifactNumber === undefined) === (args.artifactName === undefined)) {
+    fail("delete_pull_request_artifact requires exactly one of artifactNumber or artifactName.");
+  }
   if (operation === "get_pull_request" && args.url !== undefined && args.number !== undefined) fail("Pass number or url, not both.");
 }

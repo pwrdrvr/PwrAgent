@@ -818,6 +818,30 @@ describe("McpConnectionRegistry GitHub connections", () => {
       .toEqual({ account: "gh_cli", server: "hosted", toolsets: ["repos"], readOnly: false, skills: true });
   });
 
+  it("persists optional GitHub MCP artifact feature flags and clears them when turned off", () => {
+    const target = configPath();
+    const registry = new McpConnectionRegistry({ configPath: target });
+    const created = registry.createGithub({
+      displayName: "GitHub Preview",
+      github: { ...github, pullRequestArtifacts: true, issueArtifacts: true },
+    });
+    const saved = fs.readFileSync(target, "utf8");
+    expect(saved).toContain("pull_request_artifacts = true");
+    expect(saved).toContain("issue_artifacts = true");
+    expect(new McpConnectionRegistry({ configPath: target }).get(created.id)?.github).toEqual({
+      ...github,
+      pullRequestArtifacts: true,
+      issueArtifacts: true,
+    });
+
+    const cleared = registry.update({ connectionId: created.id, github });
+    expect(cleared.launchChanged).toBe(true);
+    const updatedSource = fs.readFileSync(target, "utf8");
+    expect(updatedSource).not.toContain("pull_request_artifacts");
+    expect(updatedSource).not.toContain("issue_artifacts");
+    expect(new McpConnectionRegistry({ configPath: target }).get(created.id)?.github).toEqual(github);
+  });
+
   it("persists remote HTTP headers (plain + secret names only) and custom OAuth client config in config.toml", () => {
     const target = configPath();
     const registry = new McpConnectionRegistry({ configPath: target, randomId: () => "remote1" });

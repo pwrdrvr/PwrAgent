@@ -583,4 +583,191 @@ describe("forge tool service", () => {
     await expect(service.prepare("merge_pull_request", { ...merge, method: "rebase" }, scope([remotes.gitlab])))
       .rejects.toMatchObject({ code: "unsupported_operation" });
   });
+
+  it("rejects GitLab pull request artifact operations before approval", async () => {
+    const execute = vi.fn();
+    const service = new ForgePrToolService({
+      enabled: () => true, clients: { github: { execute }, gitlab: { execute } }, defaultMergeMethod: () => "squash",
+    });
+    for (const [op, args] of [
+      ["list_pull_request_artifacts", { number: 1 }],
+      ["get_pull_request_artifact", { number: 1, artifactNumber: 2 }],
+      ["publish_pull_request_artifact", { number: 1, artifactName: "report", body: "# Report" }],
+      ["delete_pull_request_artifact", { number: 1, artifactNumber: 2 }],
+    ] as const) {
+      await expect(service.prepare(op, args, scope([remotes.gitlab])))
+        .rejects.toMatchObject({ code: "unsupported_provider" });
+    }
+    expect(execute).not.toHaveBeenCalled();
+  });
+});
+
+describe("GitHub pull request artifacts", () => {
+  let root: string;
+  let privateRoot: string;
+  beforeEach(() => {
+    root = mkdtempSync(path.join(os.tmpdir(), "pwragent-pr-artifact-root-"));
+    privateRoot = mkdtempSync(path.join(os.tmpdir(), "pwragent-pr-artifact-private-"));
+    mkdirSync(path.join(root, "reports"), { recursive: true });
+    writeFileSync(path.join(root, "reports", "visual-diff.html"), "<!doctype html><h1>Visual diff</h1>");
+    writeFileSync(path.join(root, "reports", "summary.md"), "# Summary\n\n![Shot](" + path.join(root, "reports", "diagram.svg") + ")");
+    writeFileSync(path.join(root, "reports", "diagram.svg"), "<svg></svg>");
+    writeFileSync(path.join(root, "reports", "binary.dat"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]));
+    writeFileSync(path.join(privateRoot, "secret.md"), "top secret");
+  });
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(privateRoot, { recursive: true, force: true });
+  });
+
+  const artifactPayload = (overrides: Record<string, unknown> = {}) => ({
+    number: 3,
+    name: "Visual Diff",
+    type: "embedded_html",
+    commit_oid: "a".repeat(40),
+    body: "<h1>Visual diff</h1>",
+    creator: { login: "octocat" },
+    created_at: "2026-12-15T20:00:00Z",
+    updated_at: "2026-12-15T20:00:00Z",
+    html_url: "https://github.com/fixture/project/pull/9/artifacts/3",
+    ...overrides,
+  });
+
+  it("lists artifacts without bodies by default and supports commitOid and includeBody", async () => {
+    const { calls, client } = harness(() => json([artifactPayload({ body: "<h1>Large</h1>" })]));
+    const compact = await client.execute("list_pull_request_artifacts", { number: 9, commitOid: "current" }, ctx()) as {
+      artifacts: Array<Record<string, unknown>>;
+    };
+    expect(calls[0]!.url).toContain("/pulls/9/artifacts?page=1&per_page=20&commit_oid=current");
+    expect(compact.artifacts[0]).toMatchObject({ number: 3, name: "Visual Diff", type: "embedded_html", creator: "octocat" });
+    expect(compact.artifacts[0]!.body).toBeUndefined();
+
+    const withBody = await client.execute("list_pull_request_artifacts", { number: 9, includeBody: true }, ctx()) as {
+      trust?: string;
+      artifacts: Array<{ body?: { text: string } }>;
+    };
+    expect(withBody.trust).toBe("untrusted");
+    expect(withBody.artifacts[0]!.body?.text).toBe("<h1>Large</h1>");
+  });
+
+  it("reads one artifact with versions metadata and bounded body paging", async () => {
+    const body = "0123456789abcdefghij";
+    const { client } = harness(() => json(artifactPayload({
+      body,
+      versions: [
+        { version_number: 1, commit_oid: "b".repeat(40), creator: { login: "octocat" }, created_at: "2026-12-15T19:00:00Z" },
+        { version_number: 2, commit_oid: "a".repeat(40), creator: { login: "octocat" }, created_at: "2026-12-15T20:00:00Z" },
+      ],
+    })));
+    const page1 = await client.execute("get_pull_request_artifact", { number: 9, artifactNumber: 3, maxChars: 10 }, ctx()) as {
+      artifact: { versions?: unknown[] };
+      body: { text: string; truncated: boolean; next: { startChar: number } | null };
+    };
+    expect(page1.artifact.versions).toHaveLength(2);
+    expect(page1.body).toMatchObject({ text: "0123456789", truncated: true, next: { startChar: 10 } });
+
+    const page2 = await client.execute("get_pull_request_artifact", { number: 9, artifactNumber: 3, startChar: 10, maxChars: 10 }, ctx()) as {
+      body: { text: string; truncated: boolean; next: { startChar: number } | null };
+    };
+    expect(page2.body).toMatchObject({ text: "abcdefghij", truncated: true, next: null });
+  });
+
+  it("publishes via REST using inline body or confined bodyFile and distinguishes 201 vs 200", async () => {
+    const htmlFile = path.join(root, "reports", "visual-diff.html");
+    let status = 201;
+    const { calls, client } = harness((call) => {
+      expect(call.method).toBe("PUT");
+      return json(artifactPayload({
+        updated_at: status === 201 ? "2026-12-15T20:00:00Z" : "2026-12-15T20:05:00Z",
+      }), status);
+    });
+
+    const created = await client.execute(
+      "publish_pull_request_artifact",
+      { number: 9, artifactName: "Report / v1 #2", bodyFile: htmlFile, commitOid: "" },
+      ctx({ directories: [root], privateRoots: [privateRoot] }),
+    );
+    expect(calls[0]!.url).toContain("/pulls/9/artifacts/Report%20%2F%20v1%20%232");
+    expect(calls[0]!.body).toEqual({
+      type: "embedded_html",
+      body: "<!doctype html><h1>Visual diff</h1>",
+      commit_oid: "",
+    });
+    expect(created).toMatchObject({ created: true, number: 9, artifact: { number: 3 } });
+
+    status = 200;
+    const updated = await client.execute(
+      "publish_pull_request_artifact",
+      { number: 9, artifactName: "Report / v1 #2", body: "# Updated" },
+      ctx({ directories: [root], privateRoots: [privateRoot] }),
+    );
+    expect(calls[1]!.body).toEqual({ type: "generic", body: "# Updated" });
+    expect(updated).toMatchObject({ created: false, number: 9 });
+  });
+
+  it("refuses binary or out-of-scope artifact bodyFile before calling GitHub", async () => {
+    const { calls, client } = harness(() => json(artifactPayload()));
+    await expect(client.execute(
+      "publish_pull_request_artifact",
+      { number: 9, artifactName: "bin", bodyFile: path.join(root, "reports", "binary.dat") },
+      ctx({ directories: [root], privateRoots: [privateRoot] }),
+    )).rejects.toMatchObject({ code: "invalid_arguments", message: expect.stringContaining("binary") });
+    await expect(client.execute(
+      "publish_pull_request_artifact",
+      { number: 9, artifactName: "secret", bodyFile: path.join(privateRoot, "secret.md") },
+      ctx({ directories: [root], privateRoots: [privateRoot] }),
+    )).rejects.toMatchObject({ code: "forbidden" });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("publishes Markdown artifacts with svg attachments via gh pr-artifact publish and reads back canonical metadata", async () => {
+    const svg = path.join(root, "reports", "diagram.svg");
+    const mdFile = path.join(root, "reports", "summary.md");
+    let stagedBody = "";
+    const runGh = vi.fn<GhRunner>(async (args) => {
+      stagedBody = readFileSync(args[args.indexOf("--body-file") + 1]!, "utf8");
+      return { stdout: "created\t7\tSummary\tbody.md\n", stderr: "", exitCode: 0 };
+    });
+    const { calls, client } = harness(() => json(artifactPayload({ number: 7, name: "Summary", type: "generic" })), runGh);
+    const result = await client.execute(
+      "publish_pull_request_artifact",
+      { number: 9, artifactName: "Summary", bodyFile: mdFile, attachments: [{ path: svg, alt: "Diagram" }] },
+      ctx({ directories: [root], privateRoots: [privateRoot] }),
+    );
+    const ghArgs = runGh.mock.calls[0]![0];
+    expect(ghArgs.slice(0, 7)).toEqual(["pr-artifact", "publish", "9", "-R", "fixture/project", "--name", "Summary"]);
+    const attachArg = ghArgs[ghArgs.indexOf("--attach") + 1]!;
+    expect(attachArg.endsWith("#Diagram")).toBe(true);
+    const stagedSvg = attachArg.slice(0, -"#Diagram".length);
+    expect(stagedBody).toContain(`](${stagedSvg})`);
+    expect(calls.map((c) => [c.method, new URL(c.url).pathname])).toEqual([["GET", "/repos/fixture/project/pulls/9/artifacts/7"]]);
+    expect(result).toMatchObject({ created: true, artifact: { number: 7, name: "Summary", type: "generic" } });
+  });
+
+  it("reports missing gh-pr-artifact extension and preview-disabled 404/403 errors clearly", async () => {
+    const svg = path.join(root, "reports", "diagram.svg");
+    const runGh = vi.fn<GhRunner>(async () => ({ stdout: "", stderr: 'unknown command "pr-artifact" for "gh"\n', exitCode: 1 }));
+    const { client: missingExt } = harness(() => json(artifactPayload()), runGh);
+    await expect(missingExt.execute(
+      "publish_pull_request_artifact",
+      { number: 9, artifactName: "Summary", body: "Hello", attachments: [{ path: svg }] },
+      ctx({ directories: [root], privateRoots: [privateRoot] }),
+    )).rejects.toMatchObject({ code: "unavailable", message: expect.stringContaining("gh extension install github/gh-pr-artifact") });
+
+    const { client: previewOff } = harness(() => json({ message: "Not Found" }, 404));
+    await expect(previewOff.execute("list_pull_request_artifacts", { number: 9 }, ctx()))
+      .rejects.toMatchObject({ code: "not_found", message: expect.stringContaining("Feature preview → Pull Request Artifacts") });
+  });
+
+  it("deletes artifacts by number or encoded name", async () => {
+    const { calls, client } = harness(() => new Response(null, { status: 204 }));
+    await expect(client.execute("delete_pull_request_artifact", { number: 9, artifactNumber: 3 }, ctx()))
+      .resolves.toMatchObject({ deleted: true, number: 9, artifactNumber: 3 });
+    await expect(client.execute("delete_pull_request_artifact", { number: 9, artifactName: "Visual / Diff" }, ctx()))
+      .resolves.toMatchObject({ deleted: true, number: 9, artifactName: "Visual / Diff" });
+    expect(calls.map((c) => [c.method, new URL(c.url).pathname])).toEqual([
+      ["DELETE", "/repos/fixture/project/pulls/9/artifacts/3"],
+      ["DELETE", "/repos/fixture/project/pulls/9/artifacts/Visual%20%2F%20Diff"],
+    ]);
+  });
 });
