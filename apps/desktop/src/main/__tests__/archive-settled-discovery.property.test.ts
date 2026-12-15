@@ -10,6 +10,7 @@ import type {
 } from "@pwragent/shared/contracts/navigation";
 import { buildDirectorySummaries } from "@pwragent/shared/directory-navigation";
 import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
+import { NAVIGATION_LIVE_INDEX_RECONCILED_METHOD } from "@pwragent/shared/navigation-query-events";
 import type { MessagingBindingRecord } from "@pwragent/messaging-interface";
 import type { ThreadPullRequestWatchSummary } from "@pwragent/shared/contracts/thread-tools";
 import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
@@ -396,6 +397,25 @@ describe("LiveNavigationIndex viewer retention charging", () => {
   });
 });
 
+// A sidebar seed can return while checkout discovery is still reading the
+// filesystem. Subscribe before the first read so even a fast publication counts.
+async function warmSidebar(
+  params: Parameters<typeof loadSidebarNavigationQueryIndex>[0] & { registry: DesktopBackendRegistry },
+): Promise<NavigationQueryIndex> {
+  const reconciled = Promise.withResolvers<void>();
+  params.registry.publishLocalEvent = async (event) => {
+    if (event.notification.method === "navigation/invalidated"
+      && event.notification.params.sourceMethod === NAVIGATION_LIVE_INDEX_RECONCILED_METHOD) reconciled.resolve();
+  };
+  let index = await loadSidebarNavigationQueryIndex(params);
+  if (index.coverage?.state === "checking") {
+    await reconciled.promise;
+    index = await loadSidebarNavigationQueryIndex(params);
+  }
+  expect(index.coverage).toEqual({ state: "complete" });
+  return index;
+}
+
 describe("Archive Settled discovery isolation and scaling", () => {
   it("does not demand stacks for settled directory or settings queries", () => {
     expect(navigationQueryShowsStacks({ kind: "directory", directoryKey: PROJECT_KEY, roots: "unpinned", settled: "only" }, "main-sidebar")).toBe(false);
@@ -562,22 +582,11 @@ describe("Archive Settled discovery isolation and scaling", () => {
 
       const viewerSource = {};
       const prepare = async () => (local: NavigationQueryIndex) => local;
-      // Warm up the live index once (steady state after startup).
-      await loadSidebarNavigationQueryIndex({
+      await warmSidebar({
         registry,
         callerReason: "renderer-navigation-query",
         viewerPins: { source: viewerSource, prepare, appendsPins: true },
       });
-      // Wait for any initial checkout verification to settle.
-      for (let i = 0; i < 10; i += 1) {
-        const idx = await loadSidebarNavigationQueryIndex({
-          registry,
-          callerReason: "renderer-navigation-query",
-          viewerPins: { source: viewerSource, prepare, appendsPins: true },
-        });
-        if (idx.coverage?.state === "complete") break;
-        await new Promise<void>((resolve) => setImmediate(resolve));
-      }
       listThreads.mockClear();
 
       const store = new NavigationQueryStore();
@@ -883,23 +892,12 @@ describe("Archive Settled discovery isolation and scaling", () => {
       },
     };
 
-    // Warm up sidebar viewer index once and let initial checkout verification settle.
-    let sidebarFirst = await loadSidebarNavigationQueryIndex({
+    const sidebarFirst = await warmSidebar({
       registry,
       callerReason: "renderer-navigation-query",
       includeStacks: true,
       viewerPins,
     });
-    for (let i = 0; i < 10 && sidebarFirst.coverage?.state !== "complete"; i += 1) {
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      sidebarFirst = await loadSidebarNavigationQueryIndex({
-        registry,
-        callerReason: "renderer-navigation-query",
-        includeStacks: true,
-        viewerPins,
-      });
-    }
-    expect(sidebarFirst.coverage).toEqual({ state: "complete" });
     expect(sidebarFirst.threads.some((row) => row.id === "remote-pin-v1")).toBe(true);
     const baselineApplyCount = applyCount;
 

@@ -1,3 +1,5 @@
+import { observeWorkflowCondition } from "../workflows/workflow-evidence";
+import { WorkflowService } from "../workflows/workflow-service";
 import { getResourceCheckoutService } from "../resource-checkouts/checkout-runtime";
 import { evaluateDesktopProviderAutomationPolicy } from "../settings/provider-automation-policy-service";
 import { navigationPathIdentity } from "@pwragent/shared/directory-navigation";
@@ -4365,6 +4367,28 @@ class DesktopAppServerService {
     });
   }
 
+  private workflows?: WorkflowService;
+
+  private startWorkflows() {
+    if (this.workflows || getAppStateMode() !== "active-profile") return;
+    const canonicalize = (url: string) => this.prRepositoryAliases.canonicalizeUrl(url);
+    this.workflows = new WorkflowService(getDesktopBackendRegistry(), (actor, node) =>
+      observeWorkflowCondition(actor, node,
+        (condition) => this.readDependencyThread(condition),
+        canonicalize,
+        async () => {
+          const cwd = await getDesktopBackendRegistry().resolveThreadWorkspaceCwd(actor.backend, actor.threadId);
+          return cwd ? readFactoryContinuationWorktreeHead(cwd, (args) => defaultThreadGitRunner(cwd, args)) : undefined;
+        }), (actor) => {
+      const registry = getDesktopBackendRegistry();
+      const key = this.threadForgeDirectoryKey(actor);
+      return Boolean(key && !registry.resolvePausedThreadProject(actor)
+        && getExistingRuntimeLeaseManager()?.snapshot("factory").leaseHeld
+        && hasFactoryAutomaticWorkflowGrant(key, getExistingDesktopConfigStore()?.read("factory")));
+    }, canonicalize);
+    this.workflows.start();
+  }
+
   async startOwnerNavigation(): Promise<void> {
     if (this.prPollingShuttingDown) return;
     this.ownerNavigationActive = true;
@@ -4382,6 +4406,7 @@ class DesktopAppServerService {
     // Gates read Forge Automation from memory; load it before polling starts.
     await this.hydrateProjectForgeAutomation();
     if (!this.ownerNavigationActive) return;
+    this.startWorkflows();
     this.syncPrPollingSchedulerState();
     const state = getDesktopBackendRegistry().getStartupProviderRefreshStatus()?.state;
     if (state === "ready" || state === "degraded") {
@@ -15264,6 +15289,8 @@ class DesktopAppServerService {
 
   async close(): Promise<void> {
     this.preparePrPollingShutdown();
+    this.workflows?.stop();
+    this.workflows = undefined;
     this.unsubscribeRestartGate?.();
     this.unsubscribeRestartGate = undefined;
     this.pendingWakesCache.clear();

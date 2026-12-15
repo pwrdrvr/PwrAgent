@@ -1,4 +1,12 @@
 {
+  "workflow-nested": {"commits": 5, "note": "Enter child, finish CI and commit approval with parent exit", "observedWalBytes": 61800, "rowsChanged": 11, "statements": 11},
+  "workflow-write-failure": {"commits": 1, "note": "Fence a failed checkpoint without writing a file", "observedWalBytes": 12360, "rowsChanged": 2, "statements": 2},
+  "workflow-cancel": {"commits": 1, "note": "Cancel a waiting run and close its active steps", "observedWalBytes": 12360, "rowsChanged": 2, "statements": 2},
+  "workflow-approve": {"commits": 2, "note": "Resume approval and commit the terminal outcome", "observedWalBytes": 20632, "rowsChanged": 4, "statements": 4},
+  "workflow-resume": {"commits": 3, "note": "Claim a wait, complete it and pause for approval", "observedWalBytes": 32992, "rowsChanged": 6, "statements": 6},
+  "workflow-idle": {"commits": 0, "note": "Read a suspended run without writes", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
+  "workflow-checkpoint": {"commits": 2, "note": "Trigger through durable CI wait registration", "observedWalBytes": 28840, "rowsChanged": 3, "statements": 3},
+  "workflow-publish": {"commits": 1, "note": "Publish an immutable workflow version", "observedWalBytes": 12392, "rowsChanged": 1, "statements": 1},
   "script-delivery": {"commits": 7, "note": "One manual trigger with a delivery marker and metadata receipt", "observedWalBytes": 127720, "rowsChanged": 8, "statements": 9},
   "script-delete": {"commits": 1, "note": "Retire one active version", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
   "script-no-op": {"commits": 6, "note": "One unchanged script trigger including scheduler and history", "observedWalBytes": 115360, "rowsChanged": 6, "statements": 7},

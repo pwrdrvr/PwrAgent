@@ -82,6 +82,19 @@ export class ScriptService {
     }
   };
 
+  async workflow(actor: Actor, slug: string, input: ScriptData, signal: AbortSignal) {
+    const { root, project } = await this.location(actor);
+    const script = this.registry.get(slug, root);
+    const { agentPrompt, decisions, tools } = script.manifest.capabilities;
+    if (agentPrompt || decisions || tools?.some((name) => name.startsWith("workflow_"))) {
+      throw new Error("Workflow scripts must be deterministic");
+    }
+    signal.throwIfAborted();
+    const result = await this.execute(script, project, actor, input, signal);
+    if (result.status !== "succeeded" && result.status !== "no_op") throw new Error("Workflow script failed");
+    return result.result;
+  }
+
   async bind(actor: Actor, binding: AutomationScriptBinding): Promise<AutomationScriptBinding> {
     if (binding.executionMode !== "script") return binding;
     const { root } = await this.location(actor);

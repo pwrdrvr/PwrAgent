@@ -23,6 +23,7 @@ import {
   errorMessageFromTerminalNotification,
   finalTextFromTerminalNotification,
   prependAutomationRuntimeContext,
+  readTurnStatus,
   turnIdFromTerminalNotification,
 } from "./backend-registry-notifications";
 import type { BackendClient } from "./backend-registry-types";
@@ -90,6 +91,7 @@ export class HeadlessAutomationTurns {
   }
 
   async startAutomationHeadlessTurn(params: {
+    routing?: import("@pwragent/shared/turn-routing").TurnRouteTags;
     backend: AppServerBackendKind;
     agentThreadId: string;
     automationName?: string;
@@ -159,7 +161,7 @@ export class HeadlessAutomationTurns {
           )
         : undefined);
     const modelSettings = await this.routing?.route({
-      backend: params.backend, threadId: params.agentThreadId, origin: "automation",
+      backend: params.backend, threadId: params.agentThreadId, origin: "automation", routing: params.routing,
     }, baseSettings, cwd ? `directory:${cwd}` : undefined) ?? baseSettings;
     const input = prependAutomationRuntimeContext({
       approvalPolicy,
@@ -355,7 +357,11 @@ export class HeadlessAutomationTurns {
     this.headlessAutomationTurns.delete(pendingKey);
     if (backend === "claude") this.claude?.releaseEphemeralThread(run.executionThreadId);
     for (const registration of run.mcpRegistrations ?? []) registration.revoke();
+    const status = notification.method === "turn/completed" ? readTurnStatus(notification.params.turn) : undefined;
+    const terminalStatus = status === "interrupted" || status === "cancelled" ? "turn/cancelled"
+      : status === "failed" ? "turn/failed" : notification.method;
     backendRegistryLog.info("automation headless turn reached terminal status", {
+      terminalStatus,
       agentThreadId: run.agentThreadId,
       automationName: run.automationName,
       automationRunId: run.automationRunId,
@@ -381,7 +387,7 @@ export class HeadlessAutomationTurns {
           turnId,
           errorMessage: errorMessageFromTerminalNotification(notification),
           finalText: finalTextFromTerminalNotification(notification),
-          terminalStatus: notification.method,
+          terminalStatus,
           suppressBindingBroadcast: run.suppressBindingBroadcast,
         },
       },

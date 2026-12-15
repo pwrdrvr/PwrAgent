@@ -1,3 +1,5 @@
+import { readFactoryContinuationWorktreeHead } from "../factory/factory-continuation-worktree-head";
+import type { WorkflowHandler } from "../agent-tools/pwragent-workflow-graph-agent-tools";
 import { isDaybreak, isRetiredDaybreakAlias, modelCyberPrograms, threadCyberProgram } from "@pwragent/shared/codex-daybreak";
 import type { ScriptHandler } from "../agent-tools/pwragent-script-agent-tools";
 import { PendingServerRequests } from "./pending-server-requests";
@@ -1650,6 +1652,7 @@ export class DesktopBackendRegistry {
   private starMapHandler?: PwrAgentStarMapHandler;
   private threadTodoHandler?: PwrAgentThreadTodoHandler;
   private terminalOutputHandler?: TerminalOutputToolHandler;
+  workflowHandler?: WorkflowHandler;
   scriptHandler?: ScriptHandler;
   private openAIDecisionsHandler?: PwrAgentOpenAIDecisionsHandler;
   private factoryHandler?: PwrAgentFactoryHandler;
@@ -2147,7 +2150,7 @@ export class DesktopBackendRegistry {
 
   private readonly agentMemory = new AgentMemoryStore(undefined, () => this.assertThreadOwnership());
 
-  private readonly promptTemplateOwner: PromptTemplateOwner = async ({ backend, threadId, turnId }, preview) => {
+  readonly promptTemplateOwner: PromptTemplateOwner = async ({ backend, threadId, turnId }, preview) => {
     const ref = { backend, threadId };
     const overlay = await this.overlayStore.getThreadOverlayState(ref);
     const thread = this.getCachedNavigationThread(ref) ?? await this.resolveThread(ref);
@@ -2930,6 +2933,7 @@ export class DesktopBackendRegistry {
       get threadTodoHandler() { return current().threadTodoHandler; },
       get fileOutlineTool() { return current().fileOutlineTool; },
       get terminalOutputHandler() { return current().terminalOutputHandler; },
+      get workflowHandler() { return current().workflowHandler; },
       get scriptHandler() { return current().scriptHandler; },
       get openAIDecisionsHandler() { return current().openAIDecisionsHandler; },
       get factoryHandler() { return current().factoryHandler; },
@@ -3595,6 +3599,60 @@ export class DesktopBackendRegistry {
       cwd: await this.resolveAcpHelperWorkspace(),
       run: (prompt) => this.acpBackend.runEphemeralPrompt(params.backend, prompt),
     });
+  }
+
+  async workflowGitState(backend: AppServerBackendKind, threadId: string, pr: PrSummary) {
+    const cwd = await this.resolveThreadWorkspaceCwd(backend, threadId);
+    if (!cwd) throw new Error("Missing workflow workspace");
+    const local = await readFactoryContinuationWorktreeHead(cwd, (args) => defaultThreadGitRunner(cwd, args));
+    if (!local || local.headOid !== pr.headSha) throw new Error("Checkout does not match the selected PR");
+    const hints = openPrBaseHints([pr]);
+    if (!pr.headSha || !hints.length) throw new Error("Workflow needs a published, open PR");
+    const state = await this.gitWorkingStateService.readWorkingState(cwd, {
+      openPrBaseHints: hints, acceptedPushedCommitShas: [pr.headSha],
+    });
+    const { baseRefName, repositoryKey } = hints[0]!;
+    if (!state?.baseBranch || (state.baseRepository && state.baseRepository !== repositoryKey)
+      || (state.baseBranch !== baseRefName && state.baseBranch.slice(state.baseBranch.indexOf("/") + 1) !== baseRefName)) {
+      throw new Error("Selected PR base is unavailable in this workspace");
+    }
+    return state;
+  }
+
+  async workflowReview(
+    actor: { backend: AppServerBackendKind; threadId: string; turnId: string }, branch: string, signal: AbortSignal,
+    expected?: { prUrl: string; headSha: string; baseRefName: string },
+  ) {
+    const request = {
+      backend: actor.backend, threadId: actor.threadId, runMode: "pwragent-sub-agent" as const,
+      afterReview: "wait" as const,
+      target: expected ? { type: "pullRequest" as const, url: expected.prUrl } : { type: "baseBranch" as const, branch },
+    };
+    // The agent's start_review queues behind its live turn. Workflow CI can
+    // finish hours later. Authorize the same operation before owner dispatch.
+    const denied = await this.authorizeAgentToolMcpCall({
+      ...actor, catalogId: "thread_orchestration", tool: "start_review", arguments: request,
+    });
+    if (denied) throw new Error("Managed workflow review denied");
+    signal.throwIfAborted();
+    const attribution = await this.readDelegatedTurnAncestry(actor);
+    return this.managedReviewService.submitWorkflowReview(request, attribution, signal, expected);
+  }
+
+  async workflowApproval(
+    actor: { backend: AppServerBackendKind; threadId: string; turnId: string }, message: string, signal: AbortSignal,
+  ) {
+    const response = await this.handleServerRequest(actor.backend, {
+      method: "mcpServer/elicitation/request",
+      params: {
+        threadId: actor.threadId, turnId: actor.turnId, requestId: "workflow-" + randomUUID(),
+        serverName: "PwrAgent Workflow", mode: "form", requestedSchema: { type: "object", properties: {} },
+        message, _meta: null,
+      },
+    }, signal);
+    const action = readRecord(response)?.action;
+    if (action !== "accept" && action !== "decline") throw new Error("Approval unavailable");
+    return action === "accept" ? "approved" as const : "rejected" as const;
   }
 
   async callScriptTool(
@@ -11653,6 +11711,7 @@ export class DesktopBackendRegistry {
       appManagementHandler: this.appManagementHandler,
       currentTurnInputSource: this.currentTurnInputSource,
       automationInspectionHandler: this.automationInspectionHandler,
+      workflowHandler: this.workflowHandler,
       scriptHandler: this.scriptHandler,
       federationHandler: this.federationHandler,
       mcpGatewayTools: this.mcpGatewayTools,
@@ -21634,6 +21693,7 @@ export class DesktopBackendRegistry {
         appManagementAllowed: caller ? await this.canManagePwrAgent(caller, true) : false,
         appManagementHandler: this.appManagementHandler,
         automationInspectionHandler: this.automationInspectionHandler,
+        workflowHandler: this.workflowHandler,
         scriptHandler: this.scriptHandler,
         federationHandler: this.federationHandler,
         mcpGatewayTools: this.mcpGatewayTools,
@@ -25805,6 +25865,7 @@ export class DesktopBackendRegistry {
         appManagementHandler: this.appManagementHandler,
         currentTurnInputSource: this.currentTurnInputSource,
         automationInspectionHandler: this.automationInspectionHandler,
+        workflowHandler: this.workflowHandler,
         scriptHandler: this.scriptHandler,
         federationHandler: this.federationHandler,
         mcpGatewayTools: this.mcpGatewayTools,

@@ -1,0 +1,374 @@
+import { setImmediate as yieldToOwner } from "node:timers/promises";
+import { randomUUID } from "node:crypto";
+import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
+import {
+  workflowCheck, workflowKey, workflowObject,
+  type WorkflowAction, type WorkflowData, type WorkflowGraph, type WorkflowNode,
+} from "@pwragent/shared/workflow-graph";
+
+export type WorkflowActor = { backend: AppServerBackendKind; threadId: string; turnId: string };
+export type WorkflowStep = {
+  seq: number;
+  slug: string;
+  version: number;
+  node: string;
+  status: "running" | "waiting" | "approval" | "succeeded" | "failed" | "cancelled";
+  started: number;
+  deadline: number;
+  micros: number;
+};
+type Frame = {
+  slug: string;
+  version: number;
+  input: string;
+  outputs: Record<string, string>;
+  trail: string[];
+  cycles: Record<string, number>;
+  count: number;
+  micros: number;
+  node: string;
+  step?: WorkflowStep;
+};
+export type WorkflowRun = {
+  id: string;
+  actor: WorkflowActor;
+  revision: number;
+  frames: Frame[];
+  status: WorkflowStep["status"];
+  count: number;
+  micros: number;
+  exit?: string;
+  error?: string;
+};
+export type WorkflowSummary = Pick<WorkflowRun, "id" | "count" | "micros" | "status" | "exit" | "error">
+  & { slug: string; version: number; node: string };
+
+export class StaleWorkflowCheckpoint extends Error {}
+
+export interface WorkflowStore {
+  get(slug: string, version?: number): WorkflowGraph;
+  write(value: unknown): string;
+  read(key: string): unknown;
+  // Compare and advance revision atomically. A stale writer may never start work.
+  save(run: WorkflowRun, ...steps: WorkflowStep[]): void;
+}
+
+type Gate = Extract<WorkflowNode, { type: "wait" | "approval" }>;
+export type WorkflowPorts = {
+  action: (node: WorkflowAction, args: WorkflowData, signal: AbortSignal) => Promise<unknown>;
+  gate: (node: Gate, signal: AbortSignal) => Promise<"ok" | "approved" | "rejected" | WorkflowData>;
+  now: () => number;
+  sleep: (ms: number, signal: AbortSignal) => Promise<void>;
+};
+
+function frame(graph: WorkflowGraph, input: WorkflowData, store: WorkflowStore): Frame {
+  workflowObject(input, Object.keys(graph.inputs));
+  for (const [key, type] of Object.entries(graph.inputs)) {
+    const value = input[key];
+    workflowCheck(Object.hasOwn(input, key) && value !== null
+      && (Array.isArray(value) ? "array" : typeof value) === type, "input " + key);
+  }
+  return {
+    slug: graph.slug, version: graph.version, node: graph.nodes[0]!.id,
+    input: store.write(input), outputs: {}, trail: [], cycles: {}, count: 0, micros: 0,
+  };
+}
+
+function lookup(value: unknown, path: string[]): unknown {
+  for (const part of path) {
+    workflowCheck(value !== null && typeof value === "object"
+      && Object.hasOwn(value, workflowKey(part)), "missing field " + part);
+    value = (value as WorkflowData)[part];
+  }
+  return value;
+}
+
+function matches(node: Extract<WorkflowNode, { type: "match" }>, actual: unknown) {
+  if (node.op === "eq" || node.op === "ne") {
+    workflowCheck(typeof actual === typeof node.value || node.value === null, "predicate type");
+    return (actual === node.value) === (node.op === "eq");
+  }
+  workflowCheck(typeof actual === "number" && typeof node.value === "number", "numeric predicate");
+  switch (node.op) {
+    case "gt": return actual > node.value;
+    case "lt": return actual < node.value;
+    case "gte": return actual >= node.value;
+    case "lte": return actual <= node.value;
+  }
+}
+
+type Result = { port: string; value: unknown };
+type Task = { action: WorkflowAction; args: WorkflowData; micros: number };
+function task(action: WorkflowAction, args: WorkflowData): Task {
+  let micros = 0;
+  if (action.type === "agent_turn") micros = Math.ceil(action.costUsd * 1e6);
+  if (action.type === "decision") {
+    workflowObject(args, ["decisionId", "name", "input", "inputs", "version"]);
+    workflowCheck((args.input !== undefined) !== (args.inputs !== undefined), "decision input");
+    if (args.inputs !== undefined) workflowCheck(Array.isArray(args.inputs) && args.inputs.length
+      && args.inputs.length <= 256, "batch size");
+    micros = 1000 * (Array.isArray(args.inputs) ? args.inputs.length : 1);
+  }
+  return { action, args, micros };
+}
+
+async function dispatch(ports: WorkflowPorts, { action, args }: Task, signal: AbortSignal): Promise<Result> {
+  signal.throwIfAborted();
+  const value = await ports.action(action, args, signal);
+  if (action.type !== "decision") return { port: "ok", value };
+  const port = String(lookup(value, action.path.split(".")));
+  workflowCheck(action.ports.includes(port), "decision result");
+  return { port, value };
+}
+
+async function join(
+  ports: WorkflowPorts, node: Extract<WorkflowNode, { type: "foreach" }>, tasks: Task[], signal: AbortSignal, deadline: number,
+) {
+  let cursor = 0;
+  let failed = false;
+  const results: (Result | { failed: true })[] = [];
+  async function worker() {
+    while (cursor < tasks.length) {
+      signal.throwIfAborted();
+      // A worker may resume in a microtask before the deadline timer fires.
+      // Expiry stops the entire join, including in collect mode.
+      if (ports.now() >= deadline) throw new Error("timeout");
+      const index = cursor++;
+      try {
+        results[index] = await dispatch(ports, tasks[index]!, signal);
+      } catch {
+        failed = true;
+        results[index] = { failed: true };
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(tasks.length, node.concurrency) }, worker));
+  signal.throwIfAborted();
+  if (failed && node.failure === "fail") throw new Error("Fan-out failed");
+  return { port: failed ? "partial" : "ok", value: results };
+}
+
+export function workflowSummary(run: WorkflowRun): WorkflowSummary {
+  const { id, count, micros, status, exit, error } = run;
+  const { slug, version } = run.frames[0]!;
+  return { id, slug, version, count, micros, status, exit, error, node: run.frames.at(-1)!.node };
+}
+
+export class WorkflowEngine {
+  private readonly graphs = new Map<string, {
+    graph: WorkflowGraph;
+    nodes: Map<string, WorkflowNode>;
+    edges: Map<string, WorkflowGraph["edges"][number]>;
+  }>();
+  private readonly controller = new AbortController();
+
+  constructor(private readonly store: WorkflowStore, private readonly ports: WorkflowPorts) {}
+
+  create(graph: WorkflowGraph, input: WorkflowData, actor: WorkflowActor): WorkflowRun {
+    const run: WorkflowRun = {
+      id: randomUUID(), actor, revision: 0, frames: [frame(graph, input, this.store)],
+      count: 0, micros: 0, status: "running",
+    };
+    this.store.save(run);
+    return run;
+  }
+
+  suspend() {
+    this.controller.abort("shutdown");
+  }
+
+  cancel() {
+    this.controller.abort();
+  }
+
+  private index(f: Frame) {
+    const key = f.slug + ":" + f.version;
+    if (!this.graphs.has(key)) {
+      const graph = this.store.get(f.slug, f.version);
+      this.graphs.set(key, {
+        graph, nodes: new Map(graph.nodes.map((n) => [n.id, n])),
+        edges: new Map(graph.edges.map((edge) => [edge.from + ":" + edge.port, edge])),
+      });
+    }
+    return this.graphs.get(key)!;
+  }
+
+  private reserve(run: WorkflowRun, tasks: Task[], fanout: boolean) {
+    const micros = tasks.reduce((sum, t) => sum + t.micros, 0);
+    const count = 1 + (fanout ? tasks.length : 0);
+    for (const f of run.frames) {
+      const { limits } = this.index(f).graph;
+      if (f.count + count > limits.maxStepsPerRun) throw new Error("maxStepsPerRun");
+      if (limits.maxCostUsd !== undefined && f.micros + micros > Math.floor(limits.maxCostUsd * 1e6)) {
+        throw new Error("maxCostUsd");
+      }
+    }
+    for (const f of run.frames) {
+      f.count += count;
+      f.micros += micros;
+    }
+    run.count += count;
+    run.micros += micros;
+    return micros;
+  }
+
+  private prepare(f: Frame, node: WorkflowNode) {
+    const cache = new Map<string, unknown>();
+    const resolve = (path: string, item?: unknown) => {
+      const [scope, ...rest] = path.split(".");
+      if (scope === "item") return lookup(item, rest);
+      const key = scope === "input" ? f.input : scope === "nodes" ? f.outputs[workflowKey(rest.shift())] : undefined;
+      workflowCheck(typeof key === "string", "reference");
+      if (!cache.has(key)) cache.set(key, this.store.read(key));
+      return lookup(cache.get(key), rest);
+    };
+    function bind(value: unknown, item?: unknown): unknown {
+      if (typeof value === "string" && value.startsWith("$")) return resolve(value.slice(1), item);
+      if (Array.isArray(value)) return value.map((v) => bind(v, item));
+      if (value && typeof value === "object") {
+        return Object.fromEntries(Object.entries(value).map(([key, v]) => [key, bind(v, item)]));
+      }
+      return value;
+    }
+    const build = (action: WorkflowAction, item?: unknown) =>
+      task(action, workflowObject(bind((action.type === "agent_turn" ? action.vars : action.args) ?? {}, item)));
+    const tasks: Task[] = [];
+    switch (node.type) {
+      case "foreach": {
+        const items = resolve(node.items);
+        workflowCheck(Array.isArray(items) && items.length <= 256, "fan-out size");
+        for (const item of items) tasks.push(build(node.action, item));
+        break;
+      }
+      case "script": case "tool": case "decision": case "agent_turn":
+        tasks.push(build(node));
+    }
+    return { tasks, resolve, bind };
+  }
+
+  private async execute(f: Frame, node: WorkflowNode, prepared: ReturnType<WorkflowEngine["prepare"]>, signal: AbortSignal): Promise<Result> {
+    const { tasks, resolve, bind } = prepared;
+    switch (node.type) {
+      case "match": return { port: String(matches(node, resolve(node.path))), value: null };
+      case "foreach": return join(this.ports, node, tasks, signal, f.step!.deadline);
+      case "wait":
+        if (node.when === "timer") {
+          const remaining = f.step!.started + node.delayMs! - this.ports.now();
+          if (remaining > 0) await this.ports.sleep(remaining, signal);
+          return { port: "ok", value: null };
+        }
+        {
+          const evidence = await this.ports.gate(bind(node) as Gate, signal);
+          return { port: "ok", value: evidence === "ok" ? null : workflowObject(evidence) };
+        }
+      case "approval": {
+        const port = await this.ports.gate(node, signal);
+        workflowCheck(port === "approved" || port === "rejected", "approval");
+        return { port, value: port };
+      }
+      default: return dispatch(this.ports, tasks[0]!, signal);
+    }
+  }
+
+  private finish(run: WorkflowRun, result: Result) {
+    // A popped child's return value lives only in this stack until the parent
+    // consumes it. Commit the entire unwind and its step history together.
+    const completed: WorkflowStep[] = [];
+    for (;;) {
+      const f = run.frames.at(-1)!;
+      const step = f.step!;
+      const edge = this.index(f).edges.get(f.node + ":" + result.port);
+      workflowCheck(edge, "unwired result");
+      if (edge.to) {
+        f.outputs[f.node] = this.store.write(result.value ?? null);
+        f.node = edge.to;
+      } else if (run.frames.length === 1) {
+        run.exit = edge.exit;
+        run.status = "succeeded";
+      } else {
+        run.frames.pop();
+        result = { port: "ok", value: { exit: edge.exit, result: result.value } };
+      }
+      step.status = "succeeded";
+      delete f.step;
+      completed.push(step);
+      if (edge.to || run.status === "succeeded") {
+        this.store.save(run, ...completed);
+        return;
+      }
+    }
+  }
+
+  async drive(run: WorkflowRun) {
+    const { signal } = this.controller;
+    try {
+      let batch = 0;
+      while (["running", "waiting", "approval"].includes(run.status)) {
+        if (batch++ === 8) {
+          await yieldToOwner();
+          batch = 1;
+        }
+        signal.throwIfAborted();
+        const f = run.frames.at(-1)!;
+        const { graph, nodes } = this.index(f);
+        const node = nodes.get(f.node)!;
+        // The parent's reservation is durable before the child starts. Once
+        // any child step was charged, never replay a missing child frame.
+        const beforeChild = node.type === "sub_workflow" && f.step?.seq === run.count;
+        if (f.step && node.type !== "approval" && node.type !== "wait" && !beforeChild) throw new Error("interrupted");
+        const prepared = this.prepare(f, node);
+        if (!f.step) {
+          const start = f.trail.indexOf(node.id);
+          if (start >= 0) {
+            // Count the closing edge even when different branches lead to it.
+            const cycle = f.trail.at(-1) + ":" + node.id;
+            f.trail.splice(start);
+            f.cycles[cycle] = (f.cycles[cycle] ?? 0) + 1;
+            if (f.cycles[cycle] > graph.limits.maxIterations) throw new Error("maxIterations");
+          }
+          f.trail.push(node.id);
+          const micros = this.reserve(run, prepared.tasks, node.type === "foreach");
+          const started = this.ports.now();
+          run.status = node.type === "wait" ? "waiting" : node.type === "approval" ? "approval" : "running";
+          f.step = {
+            seq: run.count, slug: graph.slug, version: graph.version, node: f.node, started,
+            deadline: Math.min(started + node.timeoutMs, run.frames.at(-2)?.step?.deadline ?? Infinity),
+            status: run.status, micros,
+          };
+        }
+        this.store.save(run, f.step);
+        const remaining = f.step.deadline - this.ports.now();
+        if (remaining <= 0) throw new Error("timeout");
+        if (node.type === "sub_workflow") {
+          if (run.frames.length >= 8 || run.frames.some((parent) => parent.slug === node.slug)) throw new Error("recursion");
+          run.frames.push(frame(this.store.get(node.slug, node.version), workflowObject(prepared.bind(node.args ?? {})), this.store));
+          continue;
+        }
+        const local = new AbortController();
+        const combined = AbortSignal.any([signal, local.signal]);
+        try {
+          const result = await Promise.race([
+            this.execute(f, node, prepared, combined),
+            this.ports.sleep(remaining, combined).then(() => { throw new Error("timeout"); }),
+          ]);
+          signal.throwIfAborted();
+          if (this.ports.now() >= f.step.deadline) throw new Error("timeout");
+          run.status = "running";
+          this.finish(run, result);
+        } finally {
+          local.abort();
+        }
+      }
+    } catch (error) {
+      if (error instanceof StaleWorkflowCheckpoint) throw error;
+      if (signal.reason === "shutdown") return workflowSummary(run);
+      const message = error instanceof Error ? error.message : "";
+      run.status = signal.aborted ? "cancelled" : "failed";
+      delete run.exit;
+      run.error = ["maxIterations", "maxStepsPerRun", "maxCostUsd", "recursion", "timeout", "interrupted"].includes(message)
+        ? message : "step_failed";
+      this.store.save(run);
+    }
+    return workflowSummary(run);
+  }
+}

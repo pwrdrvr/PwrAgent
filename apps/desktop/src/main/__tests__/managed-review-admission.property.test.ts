@@ -23,7 +23,7 @@ function fixture() {
     return { ...thread, reviewThreadId: thread.threadId, turnId: active };
   });
   return {
-    service, starts, state: context.turnState,
+    service, starts, start, state: context.turnState,
     observe(turnId: string) { active = turnId; },
     async submit(index: number) {
       const sha = index.toString(16).padStart(40, "0");
@@ -115,4 +115,36 @@ it("hands off a review queue without rewriting the tail or scanning receipt hist
   // One schedule, claim and final receipt per request, independent of its position.
   expect(writes).toHaveBeenCalledTimes(3 * count);
   expect(reads).not.toHaveBeenCalled();
+});
+
+it.each([false, true])("keeps workflow review attribution through queue contention, cancelled=%s", async (cancel) => {
+  const owner = fixture();
+  const signal = new AbortController();
+  const attribution = { parentTurnId: "original", rootTurnId: "root" };
+  const result = owner.service.submitWorkflowReview({
+    ...thread, target: { type: "commit", sha: "a".repeat(40), title: null },
+  }, attribution, signal.signal);
+  await vi.waitFor(() => expect(owner.state.reviewAdmissions()).toHaveLength(1));
+  expect(owner.starts).toEqual([]);
+  if (cancel) {
+    signal.abort();
+    await expect(result).rejects.toThrow();
+    await owner.finish();
+    expect(owner.starts).toEqual([]);
+  } else {
+    await owner.finish("contender");
+    await owner.finish();
+    expect((await result).turnId).toBe("review-1");
+    expect(owner.start.mock.calls.at(-1)?.[2]).toEqual(attribution);
+  }
+});
+
+it("dispatches a workflow through the same automated queue when the parent is already idle", async () => {
+  const owner = fixture();
+  await owner.finish();
+  const result = await owner.service.submitWorkflowReview({
+    ...thread, target: { type: "commit", sha: "a".repeat(40), title: null },
+  }, {}, new AbortController().signal);
+  expect(result.turnId).toBe("review-1");
+  expect(owner.start.mock.calls[0]?.[2]).toEqual({});
 });

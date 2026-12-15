@@ -16,7 +16,12 @@ type Binding = {
   updatedAt: number;
   members: Set<Entry>;
 };
-type Entry = { receipt: ReviewAdmission; binding?: Binding; joinedRevision: number };
+type Entry = {
+  receipt: ReviewAdmission;
+  binding?: Binding;
+  joinedRevision: number;
+  onChange?: (receipt: ReviewAdmission) => void;
+};
 type Queue = {
   entries: Entry[];
   head: number;
@@ -63,6 +68,15 @@ export class ReviewAdmissionQueue {
   get(id: string): ReviewAdmission | undefined {
     const entry = this.receipts.get(id);
     return entry && snapshot(entry);
+  }
+
+  // A workflow waits for its own admission, including a claim returned to
+  // the FIFO after a competing turn wins. Other requests need no listener.
+  observe(id: string, onChange: (receipt: ReviewAdmission) => void): () => void {
+    const entry = this.receipts.get(id);
+    if (!entry || entry.onChange) throw new Error("Expected a new review admission");
+    entry.onChange = onChange;
+    return () => { delete entry.onChange; };
   }
 
   findRequest(thread: Owner, key: string, agent: boolean): ReviewAdmission | undefined {
@@ -169,5 +183,6 @@ export class ReviewAdmissionQueue {
       if (head === "scheduled" || head === "starting") break;
       queue.head++;
     }
+    entry.onChange?.(receipt);
   }
 }
