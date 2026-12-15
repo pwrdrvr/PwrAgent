@@ -1,3 +1,4 @@
+import type { DesktopAssignedAgents } from "../assigned-agents/desktop-assigned-agents";
 import { readFactoryContinuationWorktreeHead } from "../factory/factory-continuation-worktree-head";
 import type { WorkflowHandler } from "../agent-tools/pwragent-workflow-graph-agent-tools";
 import { isDaybreak, isRetiredDaybreakAlias, modelCyberPrograms, threadCyberProgram } from "@pwragent/shared/codex-daybreak";
@@ -1652,6 +1653,7 @@ export class DesktopBackendRegistry {
   private starMapHandler?: PwrAgentStarMapHandler;
   private threadTodoHandler?: PwrAgentThreadTodoHandler;
   private terminalOutputHandler?: TerminalOutputToolHandler;
+  assignedAgents?: DesktopAssignedAgents;
   workflowHandler?: WorkflowHandler;
   scriptHandler?: ScriptHandler;
   private openAIDecisionsHandler?: PwrAgentOpenAIDecisionsHandler;
@@ -2933,6 +2935,7 @@ export class DesktopBackendRegistry {
       get threadTodoHandler() { return current().threadTodoHandler; },
       get fileOutlineTool() { return current().fileOutlineTool; },
       get terminalOutputHandler() { return current().terminalOutputHandler; },
+      get assignedAgentHandler() { return current().assignedAgents?.handle; },
       get workflowHandler() { return current().workflowHandler; },
       get scriptHandler() { return current().scriptHandler; },
       get openAIDecisionsHandler() { return current().openAIDecisionsHandler; },
@@ -11711,6 +11714,7 @@ export class DesktopBackendRegistry {
       appManagementHandler: this.appManagementHandler,
       currentTurnInputSource: this.currentTurnInputSource,
       automationInspectionHandler: this.automationInspectionHandler,
+      assignedAgentHandler: this.assignedAgents?.handle,
       workflowHandler: this.workflowHandler,
       scriptHandler: this.scriptHandler,
       federationHandler: this.federationHandler,
@@ -21693,6 +21697,7 @@ export class DesktopBackendRegistry {
         appManagementAllowed: caller ? await this.canManagePwrAgent(caller, true) : false,
         appManagementHandler: this.appManagementHandler,
         automationInspectionHandler: this.automationInspectionHandler,
+        assignedAgentHandler: this.assignedAgents?.handle,
         workflowHandler: this.workflowHandler,
         scriptHandler: this.scriptHandler,
         federationHandler: this.federationHandler,
@@ -25670,6 +25675,13 @@ export class DesktopBackendRegistry {
     request: AppServerPendingRequestNotification,
     signal?: AbortSignal,
   ): Promise<unknown> {
+    if (request.method === "item/tool/call") {
+      const allowed = this.assignedAgents?.store.tools({ backend, threadId: request.params.threadId });
+      if (allowed && (typeof request.params.tool !== "string" || !allowed.includes(request.params.tool)
+        || (request.params.namespace != null && request.params.namespace !== "pwragent"))) {
+        return toDynamicToolResponse({ ok: false, code: "forbidden", message: "Tool outside assigned role" });
+      }
+    }
     // A host that restricts agent tools refuses every other tool here, before
     // any route, so a call the model makes up without an advertisement fails
     // the same way as one for a tool that was never wired.
@@ -25865,6 +25877,7 @@ export class DesktopBackendRegistry {
         appManagementHandler: this.appManagementHandler,
         currentTurnInputSource: this.currentTurnInputSource,
         automationInspectionHandler: this.automationInspectionHandler,
+        assignedAgentHandler: this.assignedAgents?.handle,
         workflowHandler: this.workflowHandler,
         scriptHandler: this.scriptHandler,
         federationHandler: this.federationHandler,
@@ -26467,6 +26480,8 @@ export class DesktopBackendRegistry {
     arguments?: unknown;
   }): Promise<string | null> {
     if (this.isFactoryBuilderCall(params.backend, params)) return "Factory builders cannot call owner tools";
+    const allowed = this.assignedAgents?.store.tools(params);
+    if (allowed && !allowed.includes(params.tool)) return "Tool outside assigned role";
     const refusal = localAgentToolRefusal(params.tool);
     if (refusal) return refusal;
     if (params.tool === GET_CURRENT_TURN_INPUT_SOURCE) return null;

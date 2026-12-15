@@ -683,6 +683,7 @@ export function registerAppServerIpcHandlers(
       throw new Error("Thread family pricing needs a backend and thread id.");
     }
     return await appServerService.readThreadFamilyPricing({
+      lineageOnly: request.lineageOnly === true,
       backend: request.backend, threadId: request.threadId, federationTarget: request.federationTarget,
     });
   });

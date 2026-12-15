@@ -6,8 +6,10 @@ export type WorkflowAction =
   | { type: "script"; slug: string; args?: WorkflowData }
   | { type: "tool"; name: string; args?: WorkflowData }
   | { type: "decision"; args: WorkflowData; path: string; ports: string[] }
-  | { type: "agent_turn"; template: string; backend: AppServerBackendKind; model: string;
-      reasoningEffort: string; role: string; vars?: WorkflowData; costUsd: number };
+  | ({ type: "agent_turn"; template: string; vars?: WorkflowData; costUsd: number } & (
+      | { target: { agent: string } }
+      | { target?: never; backend: AppServerBackendKind; model: string; reasoningEffort: string; role: string }
+    ));
 
 export type WorkflowNode = { id: string; timeoutMs: number } & (
   | WorkflowAction
@@ -93,9 +95,15 @@ function ports(raw: unknown, actionOnly = false): string[] {
       return n.ports.map(workflowKey);
     }
     case "agent_turn":
-      fields("template", "backend", "model", "role", "reasoningEffort", "vars", "costUsd");
-      workflowCheck(typeof n.backend === "string" && isAppServerBackendKind(n.backend), "backend");
-      for (const field of [n.template, n.model, n.reasoningEffort, n.role]) label(field);
+      label(n.template);
+      if (n.target !== undefined) {
+        fields("template", "target", "vars", "costUsd");
+        workflowKey(workflowObject(n.target, ["agent"]).agent);
+      } else {
+        fields("template", "backend", "model", "role", "reasoningEffort", "vars", "costUsd");
+        workflowCheck(typeof n.backend === "string" && isAppServerBackendKind(n.backend), "backend");
+        for (const field of [n.model, n.reasoningEffort, n.role]) label(field);
+      }
       if (n.vars !== undefined) workflowObject(n.vars);
       cost(n.costUsd);
       workflowCheck(Number(n.costUsd) > 0, "turn reservation");

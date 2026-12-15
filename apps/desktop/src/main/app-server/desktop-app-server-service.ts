@@ -1,3 +1,4 @@
+import { DesktopAssignedAgents } from "../assigned-agents/desktop-assigned-agents";
 import { observeWorkflowCondition } from "../workflows/workflow-evidence";
 import { WorkflowService } from "../workflows/workflow-service";
 import { getResourceCheckoutService } from "../resource-checkouts/checkout-runtime";
@@ -2148,6 +2149,10 @@ class DesktopAppServerService {
    * this machine asks each one for its part, wherever the root lives.
    */
   async readThreadFamilyPricing(request: ReadThreadFamilyPricingRequest): Promise<ReadThreadFamilyPricingResponse> {
+    if (request.lineageOnly && !request.federationTarget) {
+      const lineage = getDesktopBackendRegistry().assignedAgents?.lineage(request);
+      return { readAt: Date.now(), members: [], lineage: lineage && lineage.tasks > 1 ? lineage : undefined };
+    }
     const federation = getDesktopFederationRuntime();
     // Without health, pins still resolve by their recorded owner; only the
     // alias for this machine's own id is lost.
@@ -2155,7 +2160,7 @@ class DesktopAppServerService {
     const localInstanceId = health?.instanceId;
     const owner = request.federationTarget && isRemoteFederationTarget(request.federationTarget)
       ? request.federationTarget.instanceId : undefined;
-    return await readFederatedThreadFamilyPricing({
+    const family = await readFederatedThreadFamilyPricing({
       root: { backend: request.backend, threadId: request.threadId, ...(owner ? { ownerInstanceId: owner } : {}) },
       readLocal: createLocalThreadFamilyPricingReader(localInstanceId),
       readRemote: (instanceId, root, deadlineAt) => federation.remoteBackend({ scope: "remote", instanceId })
@@ -2163,6 +2168,8 @@ class DesktopAppServerService {
       localInstanceId,
       peerLabel: (instanceId) => health?.peers?.find((peer) => peer.id === instanceId)?.label,
     });
+    const lineage = owner ? undefined : getDesktopBackendRegistry().assignedAgents?.lineage(request);
+    return lineage && lineage.tasks > 1 ? { ...family, lineage } : family;
   }
 
   async analyzeUsageActivity(request: AnalyzeUsageActivityRequest): Promise<AnalyzeUsageActivityResponse> {
@@ -4372,6 +4379,8 @@ class DesktopAppServerService {
   private startWorkflows() {
     if (this.workflows || getAppStateMode() !== "active-profile") return;
     const canonicalize = (url: string) => this.prRepositoryAliases.canonicalizeUrl(url);
+    const registry = getDesktopBackendRegistry();
+    registry.assignedAgents = new DesktopAssignedAgents(registry);
     this.workflows = new WorkflowService(getDesktopBackendRegistry(), (actor, node) =>
       observeWorkflowCondition(actor, node,
         (condition) => this.readDependencyThread(condition),
@@ -15290,6 +15299,7 @@ class DesktopAppServerService {
   async close(): Promise<void> {
     this.preparePrPollingShutdown();
     this.workflows?.stop();
+    if (this.workflows) getDesktopBackendRegistry().assignedAgents?.stop();
     this.workflows = undefined;
     this.unsubscribeRestartGate?.();
     this.unsubscribeRestartGate = undefined;

@@ -1,4 +1,9 @@
 {
+  "assigned-delete": {"commits": 1, "note": "Forget role, retaining lineage and thread restrictions", "observedWalBytes": 12360, "rowsChanged": 1, "statements": 1},
+  "assigned-idle": {"commits": 0, "note": "Read registry and nested lineage with no commits", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
+  "assigned-reuse": {"commits": 4, "note": "Queue and complete a second turn on the same thread", "observedWalBytes": 37080, "rowsChanged": 4, "statements": 4},
+  "assigned-first": {"commits": 6, "note": "Admit, restrict, bind and complete the first role turn", "observedWalBytes": 45320, "rowsChanged": 6, "statements": 6},
+  "assigned-upsert": {"commits": 1, "note": "Register one profile singleton", "observedWalBytes": 12392, "rowsChanged": 1, "statements": 1},
   "workflow-nested": {"commits": 5, "note": "Enter child, finish CI and commit approval with parent exit", "observedWalBytes": 61800, "rowsChanged": 11, "statements": 11},
   "workflow-write-failure": {"commits": 1, "note": "Fence a failed checkpoint without writing a file", "observedWalBytes": 12360, "rowsChanged": 2, "statements": 2},
   "workflow-cancel": {"commits": 1, "note": "Cancel a waiting run and close its active steps", "observedWalBytes": 12360, "rowsChanged": 2, "statements": 2},

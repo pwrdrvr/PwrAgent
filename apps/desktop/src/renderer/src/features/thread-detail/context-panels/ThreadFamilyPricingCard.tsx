@@ -1,3 +1,4 @@
+import { TaskLineageTree } from "./TaskLineageTree";
 import { formatTokenUsageMicrosAsUsd } from "@pwragent/shared/token-usage-pricing";
 import { type AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import { type FederationRemoteTarget } from "@pwragent/shared/contracts/federation";
@@ -16,7 +17,7 @@ type ThreadFamilyPricingCardProps = {
   backend: AppServerBackendKind;
   threadId: string;
   federationTarget?: FederationRemoteTarget;
-  /** Ordinary sub-threads directly under this one; zero renders nothing. */
+  includeLineage?: boolean;
   subThreadCount: number;
 };
 
@@ -43,7 +44,8 @@ type FamilyRead =
  */
 export const ThreadFamilyPricingCard = memo(function ThreadFamilyPricingCard(props: ThreadFamilyPricingCardProps) {
   const read = props.desktopApi?.readThreadFamilyPricing;
-  const enabled = Boolean(read) && props.subThreadCount > 0;
+  const lineageOnly = props.includeLineage && !props.federationTarget && props.subThreadCount === 0;
+  const enabled = Boolean(read) && (props.subThreadCount > 0 || lineageOnly);
   const [result, setResult] = useState<FamilyRead>({ state: "loading" });
   const [refreshes, setRefreshes] = useState(0);
   const [expanded, setExpanded] = useState(false);
@@ -56,16 +58,16 @@ export const ThreadFamilyPricingCard = memo(function ThreadFamilyPricingCard(pro
     let current = true;
     // A re-read keeps the last totals on screen until the new ones land.
     setResult((previous) => previous.state === "ready" ? previous : { state: "loading" });
-    read({ backend: props.backend, threadId: props.threadId,
+    read({ ...(lineageOnly ? { lineageOnly: true } : {}), backend: props.backend, threadId: props.threadId,
       ...(ownerInstanceId ? { federationTarget: { scope: "remote", instanceId: ownerInstanceId } as const } : {}),
     }).then(
       (family) => { if (current) setResult({ state: "ready", family }); },
       () => { if (current) setResult({ state: "failed" }); },
     );
     return () => { current = false; };
-  }, [enabled, read, props.backend, props.threadId, props.subThreadCount, ownerInstanceId, refreshes]);
+  }, [enabled, lineageOnly, read, props.backend, props.threadId, props.subThreadCount, ownerInstanceId, refreshes]);
 
-  if (!enabled) return null;
+  if (!enabled || (lineageOnly && result.state === "loading")) return null;
 
   if (result.state === "loading") {
     return (
@@ -99,7 +101,10 @@ export const ThreadFamilyPricingCard = memo(function ThreadFamilyPricingCard(pro
   const subThreads = members.filter((member) => !member.self);
   // A sub-thread can be archived or removed between the sidebar count and
   // the read; with none left there is no family to total.
-  if (!self || subThreads.length === 0) return null;
+  const lineage = result.family.lineage
+    ? <TaskLineageTree lineage={result.family.lineage} refresh={() => setRefreshes((count) => count + 1)} />
+    : null;
+  if (!self || subThreads.length === 0) return lineage;
 
   const totalMicros = members.reduce((sum, member) => sum + member.totalCostMicros, 0);
   const subThreadMicros = totalMicros - self.totalCostMicros;
@@ -144,6 +149,8 @@ export const ThreadFamilyPricingCard = memo(function ThreadFamilyPricingCard(pro
     member.unavailable || (windowOwner && !member.ownerInstanceId) ? undefined : openThread;
 
   return (
+    <>
+    {lineage}
     <div className="rail-summary-card thread-family-pricing">
       <div className="rail-summary-card__header">
         <span className="rail-summary-card__eyebrow">Thread + sub-threads</span>
@@ -233,6 +240,7 @@ export const ThreadFamilyPricingCard = memo(function ThreadFamilyPricingCard(pro
         </button>
       </div>
     </div>
+    </>
   );
 });
 
