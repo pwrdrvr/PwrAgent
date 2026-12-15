@@ -130,6 +130,7 @@ import {
 import type { ReceivingFolderRequest, ReceivingFolderResponse } from "../shared/federation-receiving-folder";
 import { SETTINGS_RECEIVING_FOLDER_CHANNEL, SETTINGS_WORKTREE_FOLDER_CHECK_CHANNEL } from "../shared/ipc";
 import { WORKTREE_REFLINK_CAPABILITIES_CHANNEL, WORKTREE_REFLINK_RUN_CHANNEL } from "../shared/ipc";
+import type { SavePlanToWorkspaceRequest, SavePlanToWorkspaceResponse } from "../shared/plan-workspace-save";
 import { PROJECT_FORGE_LINKS_READ_CHANNEL } from "../shared/ipc";
 import type {
   ReadProjectForgeLinksRequest,
@@ -1294,6 +1295,7 @@ import {
   APPLICATIONS_READ_CHANNEL,
   APPLICATION_OPEN_CHANNEL,
   MARKDOWN_FILE_READ_CHANNEL,
+  PLAN_SAVE_TO_WORKSPACE_CHANNEL,
   HTML_PREVIEW_ASSETS_READ_CHANNEL,
   TRANSCRIPT_FILES_RESOLVE_CHANNEL,
   MARKDOWN_FILE_VIEWER_OPEN_CHANNEL,
@@ -3023,6 +3025,10 @@ const desktopApi = Object.freeze({
     request: ReadMarkdownFileRequest,
   ): Promise<ReadMarkdownFileResponse> =>
     await ipcRenderer.invoke(MARKDOWN_FILE_READ_CHANNEL, request),
+  savePlanToWorkspace: async (
+    request: SavePlanToWorkspaceRequest,
+  ): Promise<SavePlanToWorkspaceResponse> =>
+    await ipcRenderer.invoke(PLAN_SAVE_TO_WORKSPACE_CHANNEL, request),
   readHtmlPreviewAssets: async (
     request: ReadHtmlPreviewAssetsRequest,
   ): Promise<ReadHtmlPreviewAssetsResponse> =>

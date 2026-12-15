@@ -165,6 +165,12 @@ import { resolvePreferredEditor } from "../../lib/preferred-application";
 import { backendDefaultModel } from "@pwragent/shared/model-defaults";
 import { Composer, type ComposerProps, type ComposerReviewSetup } from "../composer/Composer";
 import { ComposerTerminalToggle } from "../composer/ComposerTerminalToggle";
+import { PLAN_COLLABORATION_MODE } from "../composer/composer-plan-mode";
+import {
+  PLAN_APPROVAL_TEXT,
+  planRevisionText,
+  type TranscriptPlanReviewHandlers,
+} from "./plan-review";
 import type { EnvironmentSetupRowModel } from "../composer/EnvironmentSetupRow";
 import {
   describeLaunchpadMachineOffline,
@@ -2274,6 +2280,29 @@ export function ThreadView(props: ThreadViewProps) {
     threadOwnerKey === mcpThreadOwnerKey
       ? handleAnswerAsyncQuestions("Sign-in completed. Continue with the blocked MCP operation.", "queue")
       : Promise.resolve(false));
+  // A proposed plan is answered by a reply, through the composer's own send
+  // path: Approve implements it, Request changes plans again in Plan mode.
+  const approvePlan = useEventCallback(() => handleAnswerAsyncQuestions(PLAN_APPROVAL_TEXT));
+  const requestPlanChanges = useEventCallback((feedback: string) =>
+    handleAnswerAsyncQuestions(planRevisionText(feedback), undefined, undefined, PLAN_COLLABORATION_MODE));
+  const savePlanThread = selectedThread
+    && !props.composerDisabled
+    && (selectedThread.federation?.ref.target ?? readRendererFederationTarget())?.scope !== "remote"
+    && props.desktopApi?.savePlanToWorkspace
+    ? { backend: selectedThread.source, threadId: selectedThread.id }
+    : undefined;
+  const canSavePlan = savePlanThread !== undefined;
+  const savePlanApi = props.desktopApi?.savePlanToWorkspace;
+  const savePlan = useEventCallback(async (markdown: string) => {
+    if (!savePlanThread || !savePlanApi) {
+      return { ok: false as const, error: "Save the plan on the machine that runs this thread." };
+    }
+    return await savePlanApi({ ...savePlanThread, markdown });
+  });
+  const planReviewHandlers = useMemo<TranscriptPlanReviewHandlers>(() => ({
+    ...(props.composerDisabled ? {} : { onApprove: approvePlan, onRequestChanges: requestPlanChanges }),
+    ...(canSavePlan ? { onSave: savePlan } : {}),
+  }), [props.composerDisabled, approvePlan, requestPlanChanges, canSavePlan, savePlan]);
   const handleBeforeStartTurn = useEventCallback(async (signal?: AbortSignal) => {
     const drifted = await checkSelectedThreadBranchDrift("turn", signal);
     // An aborted check reports no drift. It must still prevent sending.
@@ -3747,6 +3776,7 @@ export function ThreadView(props: ThreadViewProps) {
                 props.composerDisabled ? undefined : handleAnswerAsyncQuestions
               }
               onAsyncQuestionsDismissedChange={handleAsyncQuestionsDismissedChange}
+              planReview={planReviewHandlers}
               onExpandedActivityIdsChange={
                 props.onExpandedTranscriptActivityIdsChange
               }
@@ -5009,6 +5039,7 @@ function useThreadQuestionReplies(
     text: string;
     busyBehavior?: "queue";
     reviewFix?: boolean;
+    collaborationMode?: AppServerCollaborationModeRequest;
   }>();
   // Dismissing Codex's async questions only hides their controls, so it is
   // this window's choice for the session, as skipping is in Codex's own UI.
@@ -5069,6 +5100,7 @@ function useThreadQuestionReplies(
     text: string,
     busyBehavior?: "queue",
     reviewFix?: boolean,
+    collaborationMode?: AppServerCollaborationModeRequest,
   ): Promise<boolean> => {
     // One answer at a time: the composer applies only the newest submission.
     if (
@@ -5095,6 +5127,7 @@ function useThreadQuestionReplies(
         text,
         busyBehavior,
         ...(reviewFix ? { reviewFix: true } : {}),
+        ...(collaborationMode ? { collaborationMode } : {}),
       });
     });
   });

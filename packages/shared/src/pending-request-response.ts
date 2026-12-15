@@ -53,7 +53,8 @@ export type CodexPermissionsApprovalResponse = {
 };
 
 export type PendingRequestResponsePayload =
-  | { decision: unknown }
+  /** `feedback` rides a declined plan review back to the agent (Grok's exit_plan_mode). */
+  | { decision: unknown; feedback?: string }
   | CodexPermissionsApprovalResponse;
 
 export type PendingRequestAction = {

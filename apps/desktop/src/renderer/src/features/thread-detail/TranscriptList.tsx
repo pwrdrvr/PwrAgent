@@ -102,6 +102,13 @@ import { ThinkingScanner } from "./ThinkingScanner";
 import { agentCommandPreview } from "./BackgroundTerminalsView";
 import type { AgentCommandsStatus, ThreadViewportState } from "../../lib/useThreadSessionState";
 import { PendingApprovalCard } from "./PendingApprovalCard";
+import {
+  planReviewApproveAction,
+  planReviewRequestChangesAction,
+  readPlanReviewRequest,
+  type TranscriptPlanReviewHandlers,
+} from "./plan-review";
+import { usePlanReviews } from "./usePlanReviews";
 import { PendingQuestionnaire } from "./PendingQuestionnaire";
 import { TranscriptQuotePopover } from "./TranscriptQuotePopover";
 import { useQuoteTargetForThread } from "../composer/composer-quote-targets";
@@ -304,6 +311,8 @@ type TranscriptListProps = {
   onExpandedWorkPhaseGroupIdsChange?: (groupIds: string[]) => void;
   onViewportChange?: (viewport?: ThreadViewportState) => void;
   onRespondToPendingRequest?: (action: PendingRequestAction) => Promise<void>;
+  /** Approve, Request changes and Save for proposed plans. */
+  planReview?: TranscriptPlanReviewHandlers;
   onPendingMcpInteractionChange?: (state: PendingMcpInteractionState) => void;
   onSubmitPendingMcpInteraction?: (
     state: PendingMcpInteractionState,
@@ -660,6 +669,14 @@ export function TranscriptList(props: TranscriptListProps) {
   const [draftValues] = useState(() => new Map<string, AsyncQuestionDraft[]>());
   const questionDrafts = useMemo(() => ({ scope: threadScope, values: draftValues }), [threadScope, draftValues]);
   const [highlightedMessageId, setHighlightedMessageId] = useState<string>();
+  const planReviewRequest = readPlanReviewRequest(props.pendingRequest);
+  const planReviewFor = usePlanReviews({
+    threadScope,
+    entries: props.entries,
+    threadRunning: props.activeTurnId !== undefined || Boolean(props.pendingStatusText),
+    hasPendingRequest: Boolean(props.pendingRequest || props.pendingUserInput || props.pendingMcpInteraction),
+    handlers: props.planReview,
+  });
   const isGluedToBottomRef = useRef(true);
   // An explicit request for the latest message (the button, End, or a reglue
   // after sending) holds the bottom until the reader's next input, or until
@@ -1545,6 +1562,8 @@ export function TranscriptList(props: TranscriptListProps) {
           directoryPaths={stableDirectoryPaths}
           entry={item.entry}
           fileViewerContext={props.fileViewerContext}
+          review={planReviewFor(item.entry)}
+          onSave={props.planReview?.onSave}
           threadLinkSource={transcriptEntryLinkSource(item.entry.id, props.threadLinkSource, pendingLinkSource)}
         />
       ) : item.entry.type === "reasoning" ? (
@@ -2548,7 +2567,38 @@ export function TranscriptList(props: TranscriptListProps) {
               }}
             />
           ) : null}
-          {props.pendingRequest ? (
+          {props.pendingRequest && planReviewRequest ? (
+            // Grok's request to leave plan mode is answered on the plan
+            // itself. The request is live-only, like every approval card.
+            <TranscriptPlan
+              key={planReviewRequest.requestId}
+              applications={props.applications}
+              desktopApi={props.desktopApi}
+              directoryPaths={stableDirectoryPaths}
+              entry={{
+                type: "plan",
+                id: `plan-review:${planReviewRequest.requestId}`,
+                markdown: planReviewRequest.markdown,
+                steps: [],
+              }}
+              fileViewerContext={props.fileViewerContext}
+              review={{
+                state: "pending",
+                agent: "grok",
+                busy: props.pendingRequestBusy,
+                ...(props.onRespondToPendingRequest ? {
+                  onApprove: async () => {
+                    await props.onRespondToPendingRequest?.(planReviewApproveAction());
+                  },
+                  onRequestChanges: async (feedback: string) => {
+                    await props.onRespondToPendingRequest?.(planReviewRequestChangesAction(feedback));
+                  },
+                } : {}),
+              }}
+              onSave={props.planReview?.onSave}
+              threadLinkSource={props.threadLinkSource}
+            />
+          ) : props.pendingRequest ? (
             <PendingApprovalCard
               actions={pendingRequestActions}
               applications={props.applications}

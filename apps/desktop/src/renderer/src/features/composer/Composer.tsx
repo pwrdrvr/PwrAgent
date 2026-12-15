@@ -651,6 +651,11 @@ export type ComposerProps = {
     busyBehavior?: "queue";
     /** True when submitted from a review card's Auto-fix / Fix control. */
     reviewFix?: boolean;
+    /**
+     * Plan mode for the turn this reply starts, as a plan card's Request
+     * changes asks for. Dropped on a backend without Plan mode.
+     */
+    collaborationMode?: AppServerCollaborationModeRequest;
   };
   onReplySubmissionSettled?: (id: number, accepted: boolean) => void;
   /**
@@ -5216,7 +5221,12 @@ function useComposerController(props: ComposerProps) {
     // that gate opens instead of consuming its id and rejecting it silently.
     if (props.disabled) return;
     appliedReplySubmissionId.current = submission.id;
-    void submitReplyText(submission.text, submission.busyBehavior, submission.reviewFix)
+    void submitReplyText(
+      submission.text,
+      submission.busyBehavior,
+      submission.reviewFix,
+      submission.collaborationMode,
+    )
       .catch(() => false)
       .then((accepted) => props.onReplySubmissionSettled?.(submission.id, accepted));
     // submitReplyText is recreated each render; the id guard sends once.
@@ -10470,6 +10480,7 @@ function useComposerController(props: ComposerProps) {
     text: string,
     busyBehavior?: "queue",
     reviewFix?: boolean,
+    collaborationMode?: AppServerCollaborationModeRequest,
   ): Promise<boolean> => {
     if (
       !props.thread
@@ -10487,6 +10498,9 @@ function useComposerController(props: ComposerProps) {
       id: createQueuedTurnId(),
       text,
       ...(reviewFix ? { reviewFix: true } : {}),
+      // The reply carries its own mode; the composer's Plan toggle stays as
+      // the operator left it.
+      ...(collaborationMode && supportsPlanMode ? { collaborationMode } : {}),
       imageAttachments: [],
       fileAttachments: [],
       input,

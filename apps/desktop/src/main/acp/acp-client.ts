@@ -5326,6 +5326,9 @@ export class AcpAgentClient {
         prompt: request.prompt,
         reason: request.prompt,
         acpMethod: "_x.ai/exit_plan_mode",
+        // The plan card draws the plan itself and answers with Approve, or
+        // with Request changes and the operator's notes.
+        ...(request.planSummary ? { acpPlanMarkdown: request.planSummary } : {}),
       },
     });
     const feedback = typeof asRecord(response)?.feedback === "string"
