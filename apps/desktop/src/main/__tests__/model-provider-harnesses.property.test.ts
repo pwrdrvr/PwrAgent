@@ -2,6 +2,7 @@ import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
 import type { ApiKeyRecord } from "@pwragent/shared/api-keys";
 import {
+  codexModelProviderApiKeyEnv,
   filterProvidersForHarness,
   providerRunsOnHarness,
   resolveModelProviderHarnesses,
@@ -19,6 +20,8 @@ import {
 import { applyTomlEdits } from "../settings/toml-editor";
 import { buildCodexClientArgs } from "../app-server/codex-thread-config";
 import { CodexModelProviderCatalog } from "../app-server/codex-model-provider-catalog";
+import { resolveOpenCodeRuntimeConfigWithNotice } from "../app-server/backend-registry-wiring";
+import { buildPortableProviderProbeArgs } from "../codex-app-server/portable-provider-probe";
 import {
   AcpBackendAdapter,
   filterOpenCodeLaunchpadOptions,
@@ -472,5 +475,143 @@ describe("per-provider harnesses config round-trip and exposure properties", () 
     await Promise.all(providers.map((provider) => catalog.resolveRuntimeProvider(provider, prefetched)));
     expect(resolveKeys).toHaveBeenCalledTimes(0);
     expect(catalog.catalogStatesForProviders(providers).every((state) => state.status === "ready")).toBe(true);
+  });
+
+  it("portable-discovery probes keep base Codex provider config for every harness and skip OpenCode-only tests", async () => {
+    const harnessChoices: ReadonlyArray<ModelProviderHarness[] | undefined> = [
+      undefined,
+      ["codex"],
+      ["opencode"],
+      ["codex", "opencode"],
+    ];
+    const discoveryModes: ReadonlyArray<"portable" | undefined> = [undefined, "portable"];
+
+    for (const harnesses of harnessChoices) {
+      for (const toolDiscovery of discoveryModes) {
+        const provider: CodexModelProviderSettings = {
+          id: "mathos",
+          name: "MathOS",
+          baseUrl: "https://api.mathos.example/v1",
+          models: ["math-1"],
+          ...(toolDiscovery ? { toolDiscovery } : {}),
+          ...(harnesses ? { harnesses } : {}),
+        };
+
+        // Defense in depth: buildPortableProviderProbeArgs always retains the provider's base Codex table.
+        const probeArgs = buildPortableProviderProbeArgs(provider, "sk-test", ["model_providers.mathos.base_url=\"http://127.0.0.1:9999/v1\""]);
+        expect(probeArgs).toContain('model_providers.mathos.name="MathOS"');
+        expect(probeArgs).toContain('model_providers.mathos.wire_api="responses"');
+        expect(probeArgs).toContain("model_providers.mathos.requires_openai_auth=false");
+        expect(probeArgs).toContain(`model_providers.mathos.env_key=${JSON.stringify(codexModelProviderApiKeyEnv("mathos"))}`);
+
+        // CodexModelProviderCatalog.test() invokes verifyPortable iff the provider runs on Codex.
+        const verifyPortable = vi.fn(async () => ({ requests: 3 }));
+        const catalog = new CodexModelProviderCatalog({
+          resolveProviders: () => [provider],
+          resolveKeys: async () => ({ mathos: "sk-test" }),
+          verifyPortable,
+          fetch: async (url) => {
+            if (url.endsWith("/models")) {
+              return new Response(JSON.stringify({ data: [{ id: "math-1" }] }));
+            }
+            if (url.endsWith("/responses")) {
+              // Plain /responses succeeds with a completed text message, while
+              // native tool_search verification fails so autoVerifyPortable fires.
+              return new Response(JSON.stringify({
+                id: "resp_1",
+                status: "completed",
+                output: [{ type: "message", content: [{ type: "output_text", text: "OK" }] }],
+              }));
+            }
+            if (url.endsWith("/chat/completions")) {
+              return new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }));
+            }
+            return new Response("not found", { status: 404 });
+          },
+        });
+        const result = await catalog.test(provider, "sk-test");
+        const runsOnCodex = providerRunsOnHarness(provider, "codex");
+        if (runsOnCodex) {
+          expect(verifyPortable).toHaveBeenCalledTimes(1);
+          expect(result.portableDiscovery?.ok).toBe(true);
+        } else {
+          expect(verifyPortable).not.toHaveBeenCalled();
+          expect(result.portableDiscovery).toBeUndefined();
+        }
+      }
+    }
+  });
+
+  it("resolveOpenCodeRuntimeConfigWithNotice emits providerStatus/updated when OpenCode-only discovery settles", async () => {
+    const ocOnly: CodexModelProviderSettings = {
+      id: "oconly",
+      name: "OpenCode Only",
+      baseUrl: "https://oconly.example/v1",
+      harnesses: ["opencode"],
+      discoverModels: true,
+    };
+    const codexOnly: CodexModelProviderSettings = {
+      id: "cxonly",
+      name: "Codex Only",
+      baseUrl: "https://cxonly.example/v1",
+      harnesses: ["codex"],
+      discoverModels: true,
+    };
+    let endpointUp = true;
+    const fetchMock = vi.fn(async () =>
+      endpointUp
+        ? new Response(JSON.stringify({ data: [{ id: "oc-model-1" }] }))
+        : new Response("down", { status: 503 }),
+    );
+    const catalog = new CodexModelProviderCatalog({
+      resolveProviders: () => [ocOnly, codexOnly],
+      resolveKeys: async () => ({ oconly: "sk-oc", cxonly: "sk-cx" }),
+      fetch: fetchMock,
+    });
+    const emitProviderStatusUpdated = vi.fn(async () => undefined);
+
+    // Cold start: state transitions pending -> ready, emitting once.
+    expect(catalog.catalogStatesForProviders([ocOnly])[0]?.status).toBe("pending");
+    await resolveOpenCodeRuntimeConfigWithNotice({
+      resolveCodexModelProviders: () => [ocOnly, codexOnly],
+      resolveCodexModelProviderKeys: async () => ({ oconly: "sk-oc", cxonly: "sk-cx" }),
+      catalog,
+      emitProviderStatusUpdated,
+    });
+    expect(catalog.catalogStatesForProviders([ocOnly])[0]?.status).toBe("ready");
+    expect(emitProviderStatusUpdated).toHaveBeenCalledTimes(1);
+
+    // Second cached read: state unchanged, emits nothing.
+    await resolveOpenCodeRuntimeConfigWithNotice({
+      resolveCodexModelProviders: () => [ocOnly, codexOnly],
+      resolveCodexModelProviderKeys: async () => ({ oconly: "sk-oc", cxonly: "sk-cx" }),
+      catalog,
+      emitProviderStatusUpdated,
+    });
+    expect(emitProviderStatusUpdated).toHaveBeenCalledTimes(1);
+
+    // Invalidate and fail discovery: pending -> unavailable also emits once.
+    catalog.invalidate();
+    endpointUp = false;
+    await resolveOpenCodeRuntimeConfigWithNotice({
+      resolveCodexModelProviders: () => [ocOnly, codexOnly],
+      resolveCodexModelProviderKeys: async () => ({ oconly: "sk-oc", cxonly: "sk-cx" }),
+      catalog,
+      emitProviderStatusUpdated,
+    });
+    expect(catalog.catalogStatesForProviders([ocOnly])[0]?.status).toBe("unavailable");
+    expect(emitProviderStatusUpdated).toHaveBeenCalledTimes(2);
+
+    // Codex-only providers alone trigger neither discovery nor notification.
+    catalog.invalidate();
+    fetchMock.mockClear();
+    await resolveOpenCodeRuntimeConfigWithNotice({
+      resolveCodexModelProviders: () => [codexOnly],
+      resolveCodexModelProviderKeys: async () => ({ cxonly: "sk-cx" }),
+      catalog,
+      emitProviderStatusUpdated,
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(emitProviderStatusUpdated).toHaveBeenCalledTimes(2);
   });
 });

@@ -1458,4 +1458,68 @@ describe("CodexModelProvidersSettings", () => {
       ]));
     }
   });
+
+  it("hides Codex portable-discovery copy and omits toolDiscovery from Test connection when Runs on is OpenCode", async () => {
+    const portableProvider: DesktopCodexModelProvider = {
+      ...refuseless,
+      models: ["gpt-4.1-mini"],
+      toolDiscovery: "portable",
+    };
+    const { testCodexModelProvider } = renderSettings([portableProvider]);
+    testCodexModelProvider.mockResolvedValue({
+      models: { ok: true, count: 1, items: [{ id: "gpt-4.1-mini" }] },
+      responses: { ok: false, model: "gpt-4.1-mini", error: "HTTP 404" },
+      chatCompletions: { ok: true, model: "gpt-4.1-mini" },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    // While Both is selected, portable discovery copy and model row state are active.
+    expect(screen.getByText(/read-only fixture through Codex/u)).toBeInTheDocument();
+    expect(screen.getByText(/Portable discovery not verified/u)).toBeInTheDocument();
+
+    // Switch to OpenCode-only: portable copy, Codex model-table label, and test payload toolDiscovery all disappear.
+    const runsOnGroup = screen.getByRole("radiogroup", { name: "Runs on" });
+    fireEvent.click(within(runsOnGroup).getByRole("radio", { name: "OpenCode" }));
+    expect(screen.queryByText(/read-only fixture through Codex/u)).not.toBeInTheDocument();
+    expect(screen.getByText(/up to five short requests/u)).toBeInTheDocument();
+    expect(screen.queryByText(/Portable discovery not verified/u)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Tool discovery not enabled/u)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+    await waitFor(() => expect(testCodexModelProvider).toHaveBeenCalledTimes(1));
+    const testedPayload = (testCodexModelProvider.mock.calls as unknown as [{ provider: { toolDiscovery?: string; harnesses?: string[] } }][])[0]![0]!;
+    expect(testedPayload.provider.harnesses).toEqual(["opencode"]);
+    expect(testedPayload.provider.toolDiscovery).toBeUndefined();
+
+    // Switching back to Codex restores the saved portable toolDiscovery field and copy.
+    fireEvent.click(within(runsOnGroup).getByRole("radio", { name: "Codex" }));
+    expect(screen.getByText(/read-only fixture through Codex/u)).toBeInTheDocument();
+    expect(screen.getByText(/Portable discovery not verified/u)).toBeInTheDocument();
+  });
+
+  it("preserves a saved Both provider's Runs on selection across Test connection and warns on conflict", async () => {
+    const savedBoth: DesktopCodexModelProvider = {
+      ...refuseless,
+      harnesses: undefined,
+    };
+    const { testCodexModelProvider } = renderSettings([savedBoth]);
+    testCodexModelProvider.mockResolvedValue({
+      models: { ok: true, count: 1, items: [{ id: "qwen-coder" }] },
+      responses: { ok: false, model: "qwen-coder", error: "HTTP 404" },
+      chatCompletions: { ok: true, model: "qwen-coder" },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    const runsOnGroup = screen.getByRole("radiogroup", { name: "Runs on" });
+    expect(within(runsOnGroup).getByRole("radio", { name: "Both" })).toHaveAttribute("aria-checked", "true");
+
+    fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+    await waitFor(() => expect(testCodexModelProvider).toHaveBeenCalledTimes(1));
+
+    // Saved Both choice must NOT be silently overwritten to OpenCode; instead it surfaces the conflict warning.
+    expect(within(runsOnGroup).getByRole("radio", { name: "Both" })).toHaveAttribute("aria-checked", "true");
+    expect(within(runsOnGroup).getByRole("radio", { name: "OpenCode" })).toHaveAttribute("aria-checked", "false");
+    expect(screen.queryByText(/Pre-filled from Test connection/u)).not.toBeInTheDocument();
+    expect(screen.getByText(/The last test found Codex can't use this endpoint/u)).toBeInTheDocument();
+  });
 });

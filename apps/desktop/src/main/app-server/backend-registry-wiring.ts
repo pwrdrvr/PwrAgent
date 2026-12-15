@@ -5,6 +5,8 @@ import {
   buildOpenCodeProviderConfig,
   classifyOpenCodeVaultRecords,
   resolveOpenCodeStandaloneVaultTarget,
+  type OpenCodeRuntimeConfig,
+  type OpenCodeVaultProviderInput,
 } from "../acp/opencode-provider-config";
 import {
   ProviderConcurrencyScheduler,
@@ -53,6 +55,7 @@ import {
   providerRunsOnHarness,
   type CodexModelProviderSettings,
 } from "@pwragent/shared/codex-model-providers";
+import type { CodexModelProviderCatalogState } from "@pwragent/shared/contracts/backend";
 import { ThreadCorrespondenceStore } from "./thread-correspondence-store";
 import { PendingEnvironmentLaunchStore } from "./pending-environment-launch-store";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -1651,61 +1654,17 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
           ports.codexModelProviderCatalog.standaloneCatalogState(baseUrl),
       });
     },
-    resolveOpenCodeRuntimeConfig: async () => {
-      const configuredProviders = ports.resolveCodexModelProvidersFn();
-      const openCodeProviders = filterProvidersForHarness(configuredProviders, "opencode");
-      const codexOnlyProviders = configuredProviders.filter((provider) => !providerRunsOnHarness(provider, "opencode"));
-      const coveredBaseUrls = openCodeProviders.map((provider) => provider.baseUrl);
-      const [providerKeys, rawVaultEntries] = await Promise.all([
-        ports.resolveCodexModelProviderKeysFn().catch((): Record<string, string> => ({})),
-        settingsService?.resolveEligibleOpenCodeVaultEntries?.(coveredBaseUrls).catch(() => []) ?? Promise.resolve([]),
-      ]);
-      const resolvedOpenCodeProviders = await Promise.all(
-        openCodeProviders.map((provider) =>
-          ports.codexModelProviderCatalog
-            .resolveRuntimeProvider(provider, providerKeys)
-            .catch(() => provider),
-        ),
-      );
-      const providers = [...resolvedOpenCodeProviders, ...codexOnlyProviders];
-      let standaloneStateChanged = false;
-      const vaultEntries = await Promise.all(
-        rawVaultEntries.map(async (entry) => {
-          if (entry.discoveredModels?.length) return entry;
-          const target = resolveOpenCodeStandaloneVaultTarget(entry.record);
-          if (!target) return entry;
-          const before = ports.codexModelProviderCatalog.standaloneCatalogState(target.baseUrl);
-          const discoveredModels = await ports.codexModelProviderCatalog
-            .discoverStandaloneEndpointModels(target.baseUrl, entry.secret)
-            .catch(() => []);
-          const after = ports.codexModelProviderCatalog.standaloneCatalogState(target.baseUrl);
-          if (
-            before.status !== after.status
-            || before.discoveredCount !== after.discoveredCount
-            || before.error !== after.error
-          ) {
-            standaloneStateChanged = true;
-          }
-          return discoveredModels.length > 0
-            ? { ...entry, discoveredModels }
-            : entry;
-        }),
-      );
-      // Settings' vault rows and the Providers step read this cached state;
-      // without a notice they keep saying "not checked" until a manual
-      // refresh. A cached read changes nothing and sends nothing.
-      if (standaloneStateChanged) {
-        void ports.emit({
-          backend: "acp:opencode",
-          notification: { method: "backend/providerStatus/updated", params: { backend: "acp:opencode" } },
-        }).catch(() => undefined);
-      }
-      return buildOpenCodeProviderConfig({
-        providers,
-        providerKeys,
-        vaultEntries,
-      });
-    },
+    resolveOpenCodeRuntimeConfig: async () => await resolveOpenCodeRuntimeConfigWithNotice({
+      resolveCodexModelProviders: ports.resolveCodexModelProvidersFn,
+      resolveCodexModelProviderKeys: ports.resolveCodexModelProviderKeysFn,
+      resolveEligibleOpenCodeVaultEntries: (coveredBaseUrls) =>
+        settingsService?.resolveEligibleOpenCodeVaultEntries?.(coveredBaseUrls) ?? Promise.resolve([]),
+      catalog: ports.codexModelProviderCatalog,
+      emitProviderStatusUpdated: () => ports.emit({
+        backend: "acp:opencode",
+        notification: { method: "backend/providerStatus/updated", params: { backend: "acp:opencode" } },
+      }),
+    }),
     ...(process.platform !== "win32" && tokenMiserHookBridge
       ? {
           antigravityTokenMiserHook: {
@@ -2609,4 +2568,92 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     codexRuntimeSupervisor,
   });
   return registry;
+}
+
+export async function resolveOpenCodeRuntimeConfigWithNotice(params: {
+  resolveCodexModelProviders: () => readonly CodexModelProviderSettings[];
+  resolveCodexModelProviderKeys: () => Promise<Record<string, string>>;
+  resolveEligibleOpenCodeVaultEntries?: (coveredBaseUrls: readonly string[]) => Promise<readonly OpenCodeVaultProviderInput[]>;
+  catalog: Pick<
+    CodexModelProviderCatalog,
+    "catalogStatesForProviders" | "resolveRuntimeProvider" | "standaloneCatalogState" | "discoverStandaloneEndpointModels"
+  >;
+  emitProviderStatusUpdated: () => Promise<unknown>;
+}): Promise<OpenCodeRuntimeConfig | undefined> {
+  const configuredProviders = params.resolveCodexModelProviders();
+  const openCodeProviders = filterProvidersForHarness(configuredProviders, "opencode");
+  const codexOnlyProviders = configuredProviders.filter((provider) => !providerRunsOnHarness(provider, "opencode"));
+  const coveredBaseUrls = openCodeProviders.map((provider) => provider.baseUrl);
+  const [providerKeys, rawVaultEntries] = await Promise.all([
+    params.resolveCodexModelProviderKeys().catch((): Record<string, string> => ({})),
+    params.resolveEligibleOpenCodeVaultEntries?.(coveredBaseUrls).catch(() => []) ?? Promise.resolve([]),
+  ]);
+  const beforeOpenCodeStates = params.catalog.catalogStatesForProviders(openCodeProviders);
+  const resolvedOpenCodeProviders = await Promise.all(
+    openCodeProviders.map((provider) =>
+      params.catalog
+        .resolveRuntimeProvider(provider, providerKeys)
+        .catch(() => provider),
+    ),
+  );
+  const afterOpenCodeStates = params.catalog.catalogStatesForProviders(openCodeProviders);
+  const openCodeProviderStateChanged = didCatalogStatesChange(beforeOpenCodeStates, afterOpenCodeStates);
+  const providers = [...resolvedOpenCodeProviders, ...codexOnlyProviders];
+  let standaloneStateChanged = false;
+  const vaultEntries = await Promise.all(
+    rawVaultEntries.map(async (entry) => {
+      if (entry.discoveredModels?.length) return entry;
+      const target = resolveOpenCodeStandaloneVaultTarget(entry.record);
+      if (!target) return entry;
+      const before = params.catalog.standaloneCatalogState(target.baseUrl);
+      const discoveredModels = await params.catalog
+        .discoverStandaloneEndpointModels(target.baseUrl, entry.secret)
+        .catch(() => []);
+      const after = params.catalog.standaloneCatalogState(target.baseUrl);
+      if (
+        before.status !== after.status
+        || before.discoveredCount !== after.discoveredCount
+        || before.error !== after.error
+      ) {
+        standaloneStateChanged = true;
+      }
+      return discoveredModels.length > 0
+        ? { ...entry, discoveredModels }
+        : entry;
+    }),
+  );
+  // Settings' provider/vault rows and the Providers step read this cached
+  // state; without a notice they keep saying "not checked" or "pending"
+  // until a manual refresh. A cached read changes nothing and sends nothing.
+  if (openCodeProviderStateChanged || standaloneStateChanged) {
+    void params.emitProviderStatusUpdated().catch(() => undefined);
+  }
+  return buildOpenCodeProviderConfig({
+    providers,
+    providerKeys,
+    vaultEntries,
+  });
+}
+
+function didCatalogStatesChange(
+  before: readonly CodexModelProviderCatalogState[],
+  after: readonly CodexModelProviderCatalogState[],
+): boolean {
+  if (before.length !== after.length) return true;
+  for (let i = 0; i < before.length; i += 1) {
+    const prev = before[i];
+    const next = after[i];
+    if (
+      prev.id !== next.id
+      || prev.status !== next.status
+      || prev.discoveredCount !== next.discoveredCount
+      || prev.error !== next.error
+      || prev.truncated !== next.truncated
+      || prev.harnessSupport !== next.harnessSupport
+      || prev.harnessSupportNote !== next.harnessSupportNote
+    ) {
+      return true;
+    }
+  }
+  return false;
 }

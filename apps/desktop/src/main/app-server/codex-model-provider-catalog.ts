@@ -7,6 +7,7 @@ import {
   formatCodexProviderModelId,
   formatProviderConnectionError,
   parseCodexProviderCatalogModel,
+  providerRunsOnHarness,
   type CodexModelProviderSettings,
   type CodexModelProviderTestResult,
   type CodexProviderCatalogModel,
@@ -565,11 +566,13 @@ export class CodexModelProviderCatalog {
         error: redactSecret(formatProviderConnectionError(errorMessage(error), provider.baseUrl), apiKey),
       };
     }
-    const autoVerifyPortable = !responsesError
+    const runsOnCodex = providerRunsOnHarness(provider, "codex");
+    const autoVerifyPortable = runsOnCodex
+      && !responsesError
       && discovery?.ok !== true
       && provider.compatibility !== "bonsai"
       && Boolean(this.options.verifyPortable);
-    if (provider.toolDiscovery === "portable" || autoVerifyPortable) {
+    if (runsOnCodex && (provider.toolDiscovery === "portable" || autoVerifyPortable)) {
       try {
         if (!this.options.verifyPortable) throw new Error("Portable discovery testing is unavailable on this instance.");
         const discoveredModel = models.find((model) => model.id === probeModel);

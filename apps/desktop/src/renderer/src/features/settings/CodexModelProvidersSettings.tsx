@@ -308,6 +308,10 @@ export function ModelProvidersSettings(props: ModelProvidersSettingsProps) {
       if (draft.testModel && offered.some((model) => model.id === draft.testModel)) {
         provider = { ...provider, models: [draft.testModel] };
       }
+      if (!providerRunsOnHarness(provider, "codex") && provider.toolDiscovery) {
+        const { toolDiscovery: _omitted, ...rest } = provider;
+        provider = rest;
+      }
     } catch (problem) {
       setTest({ running: false, error: describeError(problem) });
       return;
@@ -883,6 +887,7 @@ function ProviderEditor(props: {
     : "From the vault. Change the base URL and the key is cleared, so it never goes to a new host.";
   const pickerSnapshot = props.snapshot ?? FALLBACK_KEY_SNAPSHOT;
   const runsOnCodex = draft.harnesses.includes("codex");
+  const portableDiscoveryActive = runsOnCodex && draft.toolDiscovery === "portable";
   const runsOnConflict = runsOnTestConflict(draft.harnesses, props.test?.result, draft.name.trim() || draft.id.trim() || undefined);
   const legacyCodexIds = pickerSnapshot.apiKeys?.legacySlots.codexModelProviderIds ?? [];
   const legacyConfigured = Boolean(
@@ -1039,12 +1044,12 @@ function ProviderEditor(props: {
             ) : null}
             {props.canTest ? (
               <p className="settings-field__help">
-                The test reads /models and sends up to {draft.toolDiscovery === "portable" ? "six" : "five"} short requests, which the provider may bill.
-                {draft.toolDiscovery === "portable"
+                The test reads /models and sends up to {portableDiscoveryActive ? "six" : "five"} short requests, which the provider may bill.
+                {portableDiscoveryActive
                   ? " It also runs a read-only fixture through Codex to check portable discovery and execution."
                   : " It checks /responses and /chat/completions compatibility."}
                 {" "}Save to apply the model metadata.
-                {draft.toolDiscovery !== "portable" ? " A passing check does not validate a full PwrAgent turn." : null}
+                {!portableDiscoveryActive ? " A passing check does not validate a full PwrAgent turn." : null}
               </p>
             ) : null}
           </>
@@ -1280,9 +1285,14 @@ function ProviderModels(props: {
                         {row.label ? <code>{row.id}</code> : null}
                         <span className="codex-provider-models__muted">
                           {metadata.contextWindow ? `${metadata.contextWindow.toLocaleString("en-US")} tokens advertised` : "Context unknown"}
-                          {" · "}{draft.toolDiscovery === "portable"
-                            ? metadata.supportsPortableDiscovery ? "Portable discovery verified" : "Portable discovery not verified"
-                            : draft.compatibility === "bonsai" || metadata.supportsSearchTool === true ? "Tool discovery enabled" : "Tool discovery not enabled"}
+                          {draft.harnesses.includes("codex") ? (
+                            <>
+                              {" · "}
+                              {draft.toolDiscovery === "portable"
+                                ? metadata.supportsPortableDiscovery ? "Portable discovery verified" : "Portable discovery not verified"
+                                : draft.compatibility === "bonsai" || metadata.supportsSearchTool === true ? "Tool discovery enabled" : "Tool discovery not enabled"}
+                            </>
+                          ) : null}
                         </span>
                       </span>
                     </th>
@@ -1812,7 +1822,7 @@ function draftFromProvider(provider: DesktopCodexModelProvider): ProviderDraft {
     catalogPath: provider.catalogPath,
     modelMetadata: provider.modelMetadata,
     harnesses: resolveModelProviderHarnesses(provider),
-    harnessesEdited: provider.harnesses !== undefined,
+    harnessesEdited: true,
   };
 }
 
