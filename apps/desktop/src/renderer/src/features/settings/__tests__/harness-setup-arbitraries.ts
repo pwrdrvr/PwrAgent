@@ -148,32 +148,38 @@ export const codexArb: fc.Arbitrary<CodexSnapshot> = fc.record({
     maxLength: 3,
     selector: (candidate) => `${candidate.command}|${candidateOrigin(candidate.source)}`,
   }),
-  pickFirst: fc.boolean(),
+  pick: fc.option(fc.nat(), { nil: undefined }),
   // How main marks its pick. Live discovery flags the one entry it chose;
-  // the cached last-known-good report keeps no flags or executable bit, so
-  // main flags every entry for the chosen command and reads executable from
-  // a missing failure.
+  // the cached last-known-good report keeps no flags, executable bit or
+  // separate version failure, so main flags every entry for the chosen
+  // command and reads executable from a missing failure.
   cached: fc.boolean(),
   error: maybe(fc.constantFrom("discovery failed")),
   path: fc.constantFrom("", "/Users/me/bin/codex"),
   pathSource: fc.constantFrom("default" as const, "config" as const, "env" as const),
   profiles: fc.array(profileArb, { maxLength: 2 }),
-}).map(({ candidates, pickFirst, cached, error, path, pathSource, profiles }) => {
-  // Main names only a command it validated. Picking any first entry, failed
-  // ones included, also checks the renderer against a report it can't trust.
-  const picked = pickFirst ? candidates[0] : undefined;
+}).map(({ candidates, pick, cached, error, path, pathSource, profiles }) => {
+  // Main names only a command it validated. Picking any entry, failed ones
+  // included, also checks the renderer against a report it can't trust.
+  const picked = pick !== undefined && candidates.length > 0
+    ? candidates[pick % candidates.length]
+    : undefined;
   const selectedCommand = picked?.command;
   return {
     path: { value: path, source: pathSource },
     discovery: {
       ...(selectedCommand ? { selectedCommand } : {}),
-      candidates: candidates.map((candidate) => cached
-        ? {
-            ...candidate,
-            executable: !candidate.failureReason,
-            selected: candidate.command === selectedCommand,
-          }
-        : { ...candidate, selected: candidate === picked }),
+      candidates: candidates.map((candidate) => {
+        if (!cached) return { ...candidate, selected: candidate === picked };
+        const { versionFailureReason, ...recorded } = candidate;
+        const failureReason = candidate.failureReason ?? versionFailureReason;
+        return {
+          ...recorded,
+          failureReason,
+          executable: !failureReason,
+          selected: candidate.command === selectedCommand,
+        };
+      }),
       ...(error ? { error } : {}),
     },
     profiles: { profileRoot: "/Users/me/.codex/profiles", effectiveCodexHome: "/Users/me/.codex", profiles },
