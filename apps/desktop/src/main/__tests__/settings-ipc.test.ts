@@ -3216,6 +3216,7 @@ describe("settings ipc", () => {
 
   describe("refreshCodexDiscovery runtime invalidation", () => {
     async function setupCodexDiscoveryHandler(params: {
+      codexConfig?: string;
       before?: { command?: string; version?: string };
       after?: { command: string; version: string };
     }) {
@@ -3223,9 +3224,14 @@ describe("settings ipc", () => {
         path.join(os.tmpdir(), "pwragent-codex-refresh-ipc-"),
       );
       tempRoots.push(tempRoot);
+      const codexHome = path.join(tempRoot, "codex");
+      if (params.codexConfig) {
+        fs.mkdirSync(codexHome);
+        fs.writeFileSync(path.join(codexHome, "config.toml"), params.codexConfig);
+      }
       const service = new DesktopSettingsService({
         configPath: path.join(tempRoot, "config.toml"),
-        env: {},
+        env: { CODEX_HOME: codexHome },
         secretStore: new MemoryDesktopSecretStore(),
       });
       const base = await service.readSettingsProjection();
@@ -3343,6 +3349,7 @@ describe("settings ipc", () => {
 
     it("isolates local harness setup, progress, and update handlers from federation viewer windows", async () => {
       const { channel, service, tempRoot, refreshCodexDiscovery } = await setupCodexDiscoveryHandler({
+        codexConfig: "[model_providers.fixture]\nbase_url = \"http://127.0.0.1:18080/v1\"\n",
         before: { command: "/opt/homebrew/bin/codex", version: "0.150.0" },
         after: { command: "/opt/homebrew/bin/codex", version: "0.165.0" },
       });
@@ -3513,7 +3520,10 @@ describe("settings ipc", () => {
         // Positive control: local sender invokes Codex profile discovery for import scan.
         await expect(
           handlers.get(SETTINGS_SCAN_CODEX_MODEL_PROVIDER_IMPORTS_CHANNEL)?.(localEvent),
-        ).resolves.toEqual({ candidates: [], skipped: [] });
+        ).resolves.toMatchObject({
+          candidates: [{ sourceId: "fixture", baseUrl: "http://127.0.0.1:18080/v1", local: true }],
+          skipped: [],
+        });
         expect(readCodexProfiles).toHaveBeenCalledTimes(1);
 
         // A local sender against the same seeded state observes all five non-empty results.
