@@ -1584,7 +1584,7 @@ function ProviderModelDefaultsSettings(props: {
   const [status, setStatus] = useState<string | undefined>();
   const providers = buildProviderPickerEntries(props.backends).flatMap((entry) => {
     const backend = props.backends.find((candidate) => candidate.kind === entry.backend);
-    if (!backend || (entry.models.length === 0 && !entry.codexModelProviderId)) return [];
+    if (!backend || (entry.models.length === 0 && !entry.codexModelProviderId && !entry.openCodeProviderId)) return [];
     return [{
       key: entry.value,
       backend: {

@@ -372,7 +372,7 @@ function inputSchemaForOperation(
           backend: {
             type: "string",
             description:
-              "Registered backend override. Omit it to inherit the current backend. Use `acp:grok` for Grok.",
+              "Registered backend override. Omit it to inherit the current backend. Use `acp:grok` for Grok or `acp:opencode` for OpenCode.",
           },
           model: {
             type: "string",

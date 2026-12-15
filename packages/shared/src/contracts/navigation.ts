@@ -1379,14 +1379,15 @@ function normalizeNavigationLaunchpadProviders<T extends NavigationLaunchpadDefa
       backend, settings ? extractNavigationLaunchpadProviderSettings(settings) : settings,
     ]),
   );
-  // Older snapshots kept every Codex endpoint in the codex bucket. Split
-  // its per-model memory and move the selected settings to their provider.
-  const legacy = providerSettings.codex;
-  if (legacy) {
-    const selectedKey = providerPickerValue("codex", legacy.model);
+  // Older snapshots kept every Codex or OpenCode endpoint in the backend-wide
+  // bucket. Split per-model memory and move selected settings to their provider.
+  for (const multiProviderBackend of ["codex", "acp:opencode"] as const) {
+    const legacy = providerSettings[multiProviderBackend];
+    if (!legacy) continue;
+    const selectedKey = providerPickerValue(multiProviderBackend, legacy.model);
     const memories = new Map<string, Record<string, string>>();
     for (const [model, effort] of Object.entries(legacy.reasoningEffortsByModel ?? {})) {
-      const key = providerPickerValue("codex", model);
+      const key = providerPickerValue(multiProviderBackend, model);
       const memory = memories.get(key) ?? {};
       memory[model] = effort;
       memories.set(key, memory);
@@ -1394,11 +1395,11 @@ function normalizeNavigationLaunchpadProviders<T extends NavigationLaunchpadDefa
     const selected = memories.size > 0
       ? { ...legacy, reasoningEffortsByModel: memories.get(selectedKey) }
       : legacy;
-    if (selectedKey !== "codex") {
-      delete providerSettings.codex;
+    if (selectedKey !== multiProviderBackend) {
+      delete providerSettings[multiProviderBackend];
       providerSettings[selectedKey] = { ...selected, ...providerSettings[selectedKey] };
     } else {
-      providerSettings.codex = selected;
+      providerSettings[multiProviderBackend] = selected;
     }
     for (const [key, memory] of memories) {
       providerSettings[key] = {
@@ -1610,7 +1611,11 @@ export function applyNavigationLaunchpadProviderSettingsPatch<
     : patch.model ? codexProviderIdOfModel(patch.model)
     : backend === launchpad.backend ? launchpad.codexModelProviderId ?? codexProviderIdOfModel(launchpad.model)
     : undefined;
-  const providerKey = navigationLaunchpadProviderKey({ backend, codexModelProviderId });
+  const openCodeModel = backend !== "acp:opencode" ? undefined
+    : "model" in patch ? patch.model
+    : backend === launchpad.backend ? launchpad.model
+    : undefined;
+  const providerKey = navigationLaunchpadProviderKey({ backend, codexModelProviderId, model: openCodeModel });
   const switched = providerKey !== navigationLaunchpadProviderKey(launchpad);
 
   if (hasNavigationLaunchpadProviderSettingPatch(patch)) {

@@ -1,5 +1,13 @@
 import { codexProviderIdOfModel } from "./codex-model-providers";
 import { modelMenuEntryProviderId } from "./model-menu";
+import {
+  formatOpenCodeProviderLabel,
+  openCodeProviderIdOfModel,
+} from "./opencode-providers";
+export {
+  formatOpenCodeProviderLabel,
+  openCodeProviderIdOfModel,
+} from "./opencode-providers";
 import type {
   BackendModelOption,
   CodexModelProviderCatalogState,
@@ -21,6 +29,7 @@ import type { DesktopProviderModelDefaults } from "./contracts/settings";
  */
 
 const CODEX_MODEL_PROVIDER_VALUE_PREFIX = "codex-provider:";
+const OPENCODE_MODEL_PROVIDER_VALUE_PREFIX = "opencode-provider:";
 
 /** The catalog fields the picker reads from a backend summary. */
 export type ProviderPickerBackend = {
@@ -35,9 +44,11 @@ export type ProviderPickerEntry = {
   backend: AppServerBackendKind;
   /** Set on a Codex model provider's entry. */
   codexModelProviderId?: string;
-  /** Set on a Codex model provider's entry: its display name. */
+  /** Set on an OpenCode third-party provider's entry. */
+  openCodeProviderId?: string;
+  /** Set on a Codex or OpenCode model provider's entry: its display name. */
   label?: string;
-  /** The models this entry offers. Only a Codex entry lists them. */
+  /** The models this entry offers. */
   models: BackendModelOption[];
   /** The owner's catalog state, when it reported one. */
   catalog?: CodexModelProviderCatalogState;
@@ -47,22 +58,44 @@ export function codexModelProviderPickerValue(providerId: string): string {
   return `${CODEX_MODEL_PROVIDER_VALUE_PREFIX}${providerId}`;
 }
 
+export function openCodeModelProviderPickerValue(providerId: string): string {
+  return `${OPENCODE_MODEL_PROVIDER_VALUE_PREFIX}${providerId}`;
+}
+
 /** The picker entry a backend plus model belongs to. */
 export function providerPickerValue(
   backend: AppServerBackendKind,
   model: string | undefined,
 ): string {
-  const providerId = backend === "codex" ? codexProviderIdOfModel(model) : undefined;
-  return providerId ? codexModelProviderPickerValue(providerId) : backend;
+  if (backend === "codex") {
+    const providerId = codexProviderIdOfModel(model);
+    return providerId ? codexModelProviderPickerValue(providerId) : backend;
+  }
+  if (backend === "acp:opencode") {
+    const providerId = openCodeProviderIdOfModel(model);
+    return providerId ? openCodeModelProviderPickerValue(providerId) : backend;
+  }
+  return backend;
 }
 
 export function parseProviderPickerValue(value: string): {
   backend: AppServerBackendKind;
   codexModelProviderId?: string;
+  openCodeProviderId?: string;
 } {
-  return value.startsWith(CODEX_MODEL_PROVIDER_VALUE_PREFIX)
-    ? { backend: "codex", codexModelProviderId: value.slice(CODEX_MODEL_PROVIDER_VALUE_PREFIX.length) }
-    : { backend: value as AppServerBackendKind };
+  if (value.startsWith(CODEX_MODEL_PROVIDER_VALUE_PREFIX)) {
+    return {
+      backend: "codex",
+      codexModelProviderId: value.slice(CODEX_MODEL_PROVIDER_VALUE_PREFIX.length),
+    };
+  }
+  if (value.startsWith(OPENCODE_MODEL_PROVIDER_VALUE_PREFIX)) {
+    return {
+      backend: "acp:opencode",
+      openCodeProviderId: value.slice(OPENCODE_MODEL_PROVIDER_VALUE_PREFIX.length),
+    };
+  }
+  return { backend: value as AppServerBackendKind };
 }
 
 /**
@@ -74,14 +107,16 @@ export function normalizeModelProviderDefaults(
   defaults: Record<string, DesktopProviderModelDefaults>,
 ): Record<string, DesktopProviderModelDefaults> {
   const result: Record<string, DesktopProviderModelDefaults> = {};
-  const legacy = defaults.codex;
-  if (legacy) {
-    const keys = new Set(["codex", providerPickerValue("codex", legacy.model),
-      ...Object.keys(legacy.reasoningEffortsByModel).map((model) => providerPickerValue("codex", model))]);
+  for (const multiProviderBackend of ["codex", "acp:opencode"] as const) {
+    const legacy = defaults[multiProviderBackend];
+    if (!legacy) continue;
+    const keys = new Set([multiProviderBackend, providerPickerValue(multiProviderBackend, legacy.model),
+      ...Object.keys(legacy.reasoningEffortsByModel).map((model) => providerPickerValue(multiProviderBackend, model))]);
     for (const key of keys) {
-      const model = legacy.model && providerPickerValue("codex", legacy.model) === key ? legacy.model : undefined;
+      const model = legacy.model && providerPickerValue(multiProviderBackend, legacy.model) === key
+        ? legacy.model : undefined;
       const reasoningEffortsByModel = Object.fromEntries(Object.entries(legacy.reasoningEffortsByModel)
-        .filter(([id]) => providerPickerValue("codex", id) === key));
+        .filter(([id]) => providerPickerValue(multiProviderBackend, id) === key));
       if (model || Object.keys(reasoningEffortsByModel).length > 0 || legacy.executionMode) {
         result[key] = {
           ...(model ? { model } : {}), reasoningEffortsByModel,
@@ -91,7 +126,7 @@ export function normalizeModelProviderDefaults(
     }
   }
   for (const [key, preference] of Object.entries(defaults)) {
-    if (key === "codex") continue;
+    if (key === "codex" || key === "acp:opencode") continue;
     const { backend } = parseProviderPickerValue(key);
     const model = preference.model && providerPickerValue(backend, preference.model) === key
       ? preference.model : undefined;
@@ -123,6 +158,34 @@ export function buildProviderPickerEntries(
   const entries: ProviderPickerEntry[] = [];
   for (const backend of backends) {
     const models = backend.launchpadOptions?.models ?? [];
+    if (backend.kind === "acp:opencode") {
+      const ownModels: BackendModelOption[] = [];
+      const byProvider = new Map<string, ProviderPickerEntry>();
+      for (const model of models) {
+        const providerId = modelMenuEntryProviderId(model, "acp:opencode");
+        if (!providerId) {
+          ownModels.push(model);
+          continue;
+        }
+        let entry = byProvider.get(providerId);
+        if (!entry) {
+          entry = {
+            value: openCodeModelProviderPickerValue(providerId),
+            backend: "acp:opencode",
+            openCodeProviderId: providerId,
+            label: formatOpenCodeProviderLabel(model.providerLabel || providerId),
+            models: [],
+          };
+          byProvider.set(providerId, entry);
+        }
+        entry.models.push(model);
+      }
+      if (ownModels.length > 0 || byProvider.size === 0) {
+        entries.push({ value: "acp:opencode", backend: "acp:opencode", models: ownModels });
+      }
+      entries.push(...byProvider.values());
+      continue;
+    }
     if (backend.kind !== "codex") {
       entries.push({ value: backend.kind, backend: backend.kind, models: [...models] });
       continue;
@@ -177,8 +240,9 @@ export function partitionProviderPickerEntries(entries: readonly ProviderPickerE
   const available: ProviderPickerEntry[] = [];
   const unavailable: ProviderPickerEntry[] = [];
   for (const entry of entries) {
-    const out = entry.codexModelProviderId
-      && (entry.catalog?.status === "unavailable" || entry.models.length === 0);
+    const out = (entry.codexModelProviderId
+      && (entry.catalog?.status === "unavailable" || entry.models.length === 0))
+      || (entry.openCodeProviderId !== undefined && entry.models.length === 0);
     (out ? unavailable : available).push(entry);
   }
   return { available, unavailable };
@@ -217,6 +281,55 @@ export function findCodexModelProviderLabel(
   if (state?.name) return state.name;
   return codex?.launchpadOptions?.models?.find((model) =>
     model.providerLabel && modelMenuEntryProviderId(model) === providerId)?.providerLabel;
+}
+
+/**
+ * Each OpenCode third-party provider's display name (`OC <name>`) in an
+ * owner's backend list, keyed by provider id.
+ */
+export function openCodeModelProviderLabels(
+  backends: readonly ProviderPickerBackend[] | undefined,
+): Map<string, string> {
+  const labels = new Map<string, string>();
+  const opencode = backends?.find((backend) => backend.kind === "acp:opencode");
+  for (const model of opencode?.launchpadOptions?.models ?? []) {
+    const providerId = modelMenuEntryProviderId(model, "acp:opencode");
+    if (providerId && !labels.has(providerId)) {
+      labels.set(providerId, formatOpenCodeProviderLabel(model.providerLabel || providerId));
+    }
+  }
+  return labels;
+}
+
+/**
+ * The display name (`OC <name>`) of an OpenCode third-party provider in an
+ * owner's backend list, or `undefined` when that owner reports no such
+ * provider.
+ */
+export function findOpenCodeModelProviderLabel(
+  backends: readonly ProviderPickerBackend[] | undefined,
+  providerId: string,
+): string | undefined {
+  const opencode = backends?.find((backend) => backend.kind === "acp:opencode");
+  const model = opencode?.launchpadOptions?.models?.find(
+    (candidate) => modelMenuEntryProviderId(candidate, "acp:opencode") === providerId,
+  );
+  return model ? formatOpenCodeProviderLabel(model.providerLabel || providerId) : undefined;
+}
+
+/**
+ * The line under an OpenCode third-party provider's picker entry, and whether
+ * the entry can be chosen.
+ */
+export function describeOpenCodeModelProviderEntry(entry: ProviderPickerEntry): {
+  description: string;
+  disabled: boolean;
+} {
+  const count = entry.models.length;
+  if (count === 0) {
+    return { description: "No models. List one in Settings.", disabled: true };
+  }
+  return { description: `Runs on OpenCode · ${countModels(count)}`, disabled: false };
 }
 
 function countModels(count: number): string {
@@ -329,8 +442,15 @@ export function codexModelProviderCatalogNote(
  * An OpenAI thread and a MathOS thread are then two providers.
  */
 export function threadProviderIdentity(backend: string, model: string | undefined): string {
-  const providerId = backend === "codex" ? codexProviderIdOfModel(model) : undefined;
-  return providerId ? `codex:@${providerId}` : backend;
+  if (backend === "codex") {
+    const providerId = codexProviderIdOfModel(model);
+    return providerId ? `codex:@${providerId}` : backend;
+  }
+  if (backend === "acp:opencode") {
+    const providerId = openCodeProviderIdOfModel(model);
+    return providerId ? `acp:opencode:${providerId}` : backend;
+  }
+  return backend;
 }
 
 /**

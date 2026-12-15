@@ -19,6 +19,7 @@
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import {
   apiKeySecretName,
   evaluateApiKeyEligibility,
@@ -35,6 +36,116 @@ export const OPENCODE_CONFIG_SCHEMA_URL = "https://opencode.ai/config.json";
 export const OPENCODE_OPENAI_COMPATIBLE_NPM = "@ai-sdk/openai-compatible";
 export const OPENCODE_MATHOS_DEFAULT_BASE_URL = "https://os.openmathmodel.org/v1";
 export const OPENCODE_OPENROUTER_DEFAULT_BASE_URL = "https://openrouter.ai/api/v1";
+export const OPENCODE_TOKEN_MISER_PLUGIN_FILENAME = "pwragent-token-miser-plugin.mjs";
+
+export function buildOpenCodeTokenMiserPluginSource(bridgeDescriptorEnvVar: string): string {
+  return `import fs from "node:fs";
+import http from "node:http";
+
+const BRIDGE_ENV = ${JSON.stringify(bridgeDescriptorEnvVar)};
+
+function postBridge(endpoint, payload, timeoutMs) {
+  return new Promise((resolve) => {
+    try {
+      const descriptorPath = process.env[BRIDGE_ENV];
+      if (!descriptorPath) return resolve(undefined);
+      const descriptor = JSON.parse(fs.readFileSync(descriptorPath, "utf8"));
+      const url = new URL(descriptor.url);
+      if (
+        descriptor.version !== 1
+        || url.protocol !== "http:"
+        || url.hostname !== "127.0.0.1"
+        || !url.port
+        || typeof descriptor.token !== "string"
+        || !descriptor.token
+      ) {
+        return resolve(undefined);
+      }
+      const body = Buffer.from(JSON.stringify(payload), "utf8");
+      const req = http.request(
+        {
+          hostname: "127.0.0.1",
+          port: url.port,
+          path: endpoint,
+          method: "POST",
+          headers: {
+            Authorization: "Bearer " + descriptor.token,
+            "Content-Type": "application/json",
+            "Content-Length": body.length,
+          },
+        },
+        (res) => {
+          const chunks = [];
+          let bytes = 0;
+          res.on("error", () => resolve(undefined));
+          res.on("data", (chunk) => {
+            bytes += chunk.length;
+            if (bytes > 2 * 1024 * 1024) {
+              res.destroy();
+              resolve(undefined);
+              return;
+            }
+            chunks.push(chunk);
+          });
+          res.on("end", () => {
+            if (res.statusCode !== 200) return resolve(undefined);
+            try {
+              resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+            } catch {
+              resolve(undefined);
+            }
+          });
+        },
+      );
+      req.on("error", () => resolve(undefined));
+      req.setTimeout(timeoutMs, () => {
+        req.destroy();
+        resolve(undefined);
+      });
+      req.end(body);
+    } catch {
+      resolve(undefined);
+    }
+  });
+}
+
+export default {
+  id: "pwragent-token-miser",
+  server: async () => ({
+    "tool.execute.before": async (input, output) => {
+      if (input?.tool !== "bash" || typeof output?.args?.command !== "string") return;
+      const response = await postBridge(
+        "/v1/opencode/pre-tool-use",
+        {
+          sessionID: input.sessionID,
+          callID: input.callID,
+          tool: input.tool,
+          command: output.args.command,
+        },
+        3000,
+      );
+      const wrapped = response?.hookOutput?.command;
+      if (typeof wrapped === "string" && wrapped.length > 0) {
+        output.args.command = wrapped;
+      }
+    },
+    "tool.execute.after": async (input, output) => {
+      if (input?.tool !== "bash") return;
+      await postBridge(
+        "/v1/opencode/post-tool-use",
+        {
+          sessionID: input.sessionID,
+          callID: input.callID,
+          tool: input.tool,
+          output: typeof output?.output === "string" ? output.output : "",
+        },
+        5000,
+      );
+    },
+  }),
+};
+`;
+}
 
 export type OpenCodeModelConfig = {
   name: string;
@@ -65,6 +176,7 @@ export type OpenCodeProviderEntryConfig = {
 
 export type OpenCodeConfigDocument = {
   $schema: typeof OPENCODE_CONFIG_SCHEMA_URL;
+  plugin?: string[];
   provider: Record<string, OpenCodeProviderEntryConfig>;
 };
 
@@ -80,18 +192,23 @@ export type OpenCodeRuntimeConfig = {
 export type StagedOpenCodeRuntimeConfig = {
   directory: string;
   configPath: string;
+  pluginPath?: string;
   env: Record<string, string>;
 };
 
 export type OpenCodeVaultProviderInput = {
   record: ApiKeyRecord;
   secret: string;
+  /** Models discovered via `GET {baseUrl}/models` for this standalone vault entry. */
+  discoveredModels?: readonly CodexProviderCatalogModel[];
 };
 
 export type BuildOpenCodeProviderConfigInput = {
   providers: readonly CodexModelProviderSettings[];
   providerKeys: Readonly<Record<string, string | undefined>>;
   vaultEntries?: readonly OpenCodeVaultProviderInput[];
+  /** Optional `file://` plugin URLs appended to OpenCode's `plugin` array (e.g. Token Miser). */
+  plugins?: readonly string[];
 };
 
 /**
@@ -309,6 +426,26 @@ function standaloneVaultBaseUrl(record: ApiKeyRecord): { baseUrl: string; defaul
   return undefined;
 }
 
+function buildDiscoveredModels(
+  discoveredModels: readonly CodexProviderCatalogModel[] | undefined,
+): Record<string, OpenCodeModelConfig> {
+  const models: Record<string, OpenCodeModelConfig> = {};
+  const seen = new Set<string>();
+  for (const meta of discoveredModels ?? []) {
+    const id = meta.id?.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    setOwnProperty(models, id, buildModelEntry(id, meta, undefined));
+  }
+  return models;
+}
+
+export function resolveOpenCodeStandaloneVaultTarget(
+  record: ApiKeyRecord,
+): { baseUrl: string; defaultName: string; idSeed: string } | undefined {
+  return standaloneVaultBaseUrl(record);
+}
+
 export function isOpenCodeStandaloneVaultRecord(record: ApiKeyRecord): boolean {
   const target = standaloneVaultBaseUrl(record);
   if (!target) return false;
@@ -320,8 +457,8 @@ export function isOpenCodeStandaloneVaultRecord(record: ApiKeyRecord): boolean {
  * providers and eligible standalone API key vault entries into a secret-free
  * OpenCode configuration document plus companion secret env vars.
  *
- * Returns `undefined` when no third-party providers or eligible standalone
- * vault endpoints are configured.
+ * Returns `undefined` when no third-party providers, eligible standalone
+ * vault endpoints, or plugins are configured.
  */
 export function buildOpenCodeProviderConfig(
   input: BuildOpenCodeProviderConfigInput,
@@ -386,18 +523,20 @@ export function buildOpenCodeProviderConfig(
         baseURL: target.baseUrl,
         apiKey: `{env:${envVar}}`,
       },
-      models: {},
+      models: buildDiscoveredModels(entry.discoveredModels),
     });
   }
 
+  const plugins = (input.plugins ?? []).map((entry) => entry.trim()).filter(Boolean);
   const providerCount = Object.keys(providerMap).length;
-  if (providerCount === 0) {
+  if (providerCount === 0 && plugins.length === 0) {
     return undefined;
   }
 
   return {
     config: {
       $schema: OPENCODE_CONFIG_SCHEMA_URL,
+      ...(plugins.length > 0 ? { plugin: plugins } : {}),
       provider: providerMap,
     },
     env,
@@ -406,23 +545,50 @@ export function buildOpenCodeProviderConfig(
 }
 
 /**
- * Write the secret-free OpenCode config JSON to a private temp directory
- * (`0o700`) with file mode `0o600`. The caller owns cleanup of `directory`.
+ * Write the secret-free OpenCode config JSON (and optional Token Miser
+ * plugin) to a private temp directory (`0o700`) with file mode `0o600`.
+ * The caller owns cleanup of `directory`.
  */
 export async function stageOpenCodeRuntimeConfig(
-  runtimeConfig: OpenCodeRuntimeConfig,
-  options?: { tempRoot?: string },
-): Promise<StagedOpenCodeRuntimeConfig> {
+  runtimeConfig: OpenCodeRuntimeConfig | undefined,
+  options?: {
+    tempRoot?: string;
+    tokenMiserBridge?: {
+      envVar: string;
+      descriptorPath: string;
+    };
+  },
+): Promise<StagedOpenCodeRuntimeConfig | undefined> {
+  if (!runtimeConfig && !options?.tokenMiserBridge) {
+    return undefined;
+  }
   const baseTemp = options?.tempRoot ?? os.tmpdir();
   const directory = await mkdtemp(path.join(baseTemp, "pwragent-opencode-cfg-"));
   const configPath = path.join(directory, "opencode.json");
+  let pluginPath: string | undefined;
   try {
     if (process.platform !== "win32") {
       await chmod(directory, 0o700).catch(() => undefined);
     }
+    const existingPlugins = runtimeConfig?.config.plugin ?? [];
+    const plugins = [...existingPlugins];
+    if (options?.tokenMiserBridge) {
+      pluginPath = path.join(directory, OPENCODE_TOKEN_MISER_PLUGIN_FILENAME);
+      await writeFile(
+        pluginPath,
+        buildOpenCodeTokenMiserPluginSource(options.tokenMiserBridge.envVar),
+        { encoding: "utf8", mode: 0o600 },
+      );
+      plugins.push(pathToFileURL(pluginPath).href);
+    }
+    const configDocument: OpenCodeConfigDocument = {
+      $schema: runtimeConfig?.config.$schema ?? OPENCODE_CONFIG_SCHEMA_URL,
+      ...(plugins.length > 0 ? { plugin: plugins } : {}),
+      provider: runtimeConfig?.config.provider ?? {},
+    };
     await writeFile(
       configPath,
-      `${JSON.stringify(runtimeConfig.config, null, 2)}\n`,
+      `${JSON.stringify(configDocument, null, 2)}\n`,
       { encoding: "utf8", mode: 0o600 },
     );
   } catch (error) {
@@ -432,9 +598,13 @@ export async function stageOpenCodeRuntimeConfig(
   return {
     directory,
     configPath,
+    ...(pluginPath ? { pluginPath } : {}),
     env: {
-      ...runtimeConfig.env,
+      ...(runtimeConfig?.env ?? {}),
       OPENCODE_CONFIG: configPath,
+      ...(options?.tokenMiserBridge
+        ? { [options.tokenMiserBridge.envVar]: options.tokenMiserBridge.descriptorPath }
+        : {}),
     },
   };
 }

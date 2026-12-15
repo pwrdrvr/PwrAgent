@@ -17,6 +17,8 @@ export const TOKEN_MISER_ANTIGRAVITY_MODEL_VISIBLE_CAP_BYTES = 10_240;
 export const TOKEN_MISER_CLAUDE_MODEL_VISIBLE_CAP_BYTES = 30_000;
 /** Claude Code `Bash` error-result cap observed on nonzero exits. */
 export const TOKEN_MISER_CLAUDE_ERROR_MODEL_VISIBLE_CAP_BYTES = 10_000;
+/** OpenCode `bash` truncates tool output at 50 KiB (`Truncate.MAX_BYTES`) before model delivery. */
+export const TOKEN_MISER_OPENCODE_MODEL_VISIBLE_CAP_BYTES = 51_200;
 export const TOKEN_MISER_HELPER_INPUT_CAP_BYTES =
   TOKEN_MISER_HELPER_INPUT_CAP_TOKENS
   * TOKEN_MISER_ESTIMATED_BYTES_PER_TOKEN;
@@ -27,6 +29,9 @@ export function tokenMiserProviderModelVisibleCapBytes(
 ): number {
   if (backend === "acp:antigravity") {
     return TOKEN_MISER_ANTIGRAVITY_MODEL_VISIBLE_CAP_BYTES;
+  }
+  if (backend === "acp:opencode") {
+    return TOKEN_MISER_OPENCODE_MODEL_VISIBLE_CAP_BYTES;
   }
   if (backend === "claude") {
     return options?.exitCode !== undefined && options.exitCode !== 0

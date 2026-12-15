@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -12,14 +12,32 @@ import {
   OPENCODE_MATHOS_DEFAULT_BASE_URL,
   OPENCODE_OPENAI_COMPATIBLE_NPM,
   OPENCODE_OPENROUTER_DEFAULT_BASE_URL,
+  OPENCODE_TOKEN_MISER_PLUGIN_FILENAME,
   opencodeProviderApiKeyEnv,
   readEligibleOpenCodeVaultEntries,
   resolveOpenCodeRuntimeConfigFromSettings,
   stageOpenCodeRuntimeConfig,
 } from "../acp/opencode-provider-config";
+import { acpAgentCapabilitiesForRegistryId } from "../acp/acp-agent-capabilities";
+import { AcpAgentClient } from "../acp/acp-client";
+import { AcpSessionStore } from "../storage/acp-session-store";
+import { openInMemoryStateDb } from "./sqlite-test-utils";
 import { AcpStdioJsonRpcTransport } from "../acp/acp-stdio-transport";
 import type { AcpInstalledAgentRecord } from "../acp/acp-registry-types";
-import { AcpBackendAdapter, type AcpRuntimeClient } from "../app-server/acp-backend-adapter";
+import {
+  AcpBackendAdapter,
+  buildAcpLaunchpadOptions,
+  type AcpRuntimeClient,
+} from "../app-server/acp-backend-adapter";
+import {
+  TOKEN_MISER_BRIDGE_DESCRIPTOR_ENV,
+  parseOpenCodePostToolUsePayload,
+  parseOpenCodePreToolUsePayload,
+} from "../token-miser/token-miser-hook-bridge";
+import {
+  TOKEN_MISER_OPENCODE_MODEL_VISIBLE_CAP_BYTES,
+  tokenMiserProviderModelVisibleCapBytes,
+} from "../token-miser/token-miser-types";
 import { DesktopSettingsService } from "../settings/desktop-settings-service";
 import { MemoryDesktopSecretStore } from "../settings/desktop-secret-store";
 
@@ -238,19 +256,20 @@ describe("opencode-provider-config", () => {
     expect(runtimeConfig).toBeDefined();
 
     const staged = await stageOpenCodeRuntimeConfig(runtimeConfig!, { tempRoot });
-    tempDirs.push(staged.directory);
+    expect(staged).toBeDefined();
+    tempDirs.push(staged!.directory);
 
-    expect(staged.directory.startsWith(tempRoot)).toBe(true);
-    expect(staged.env.OPENCODE_CONFIG).toBe(staged.configPath);
-    expect(staged.env[opencodeProviderApiKeyEnv("refuseless")]).toBe("sk-super-secret-value");
+    expect(staged!.directory.startsWith(tempRoot)).toBe(true);
+    expect(staged!.env.OPENCODE_CONFIG).toBe(staged!.configPath);
+    expect(staged!.env[opencodeProviderApiKeyEnv("refuseless")]).toBe("sk-super-secret-value");
 
-    const fileContents = await readFile(staged.configPath, "utf8");
+    const fileContents = await readFile(staged!.configPath, "utf8");
     expect(fileContents).not.toContain("sk-super-secret-value");
     expect(fileContents).toContain(`{env:${opencodeProviderApiKeyEnv("refuseless")}}`);
 
     if (process.platform !== "win32") {
-      const dirStat = await stat(staged.directory);
-      const fileStat = await stat(staged.configPath);
+      const dirStat = await stat(staged!.directory);
+      const fileStat = await stat(staged!.configPath);
       expect(dirStat.mode & 0o777).toBe(0o700);
       expect(fileStat.mode & 0o777).toBe(0o600);
     }
@@ -465,6 +484,311 @@ describe("opencode-provider-config", () => {
       expect(createdCount).toBe(2);
     } finally {
       await adapter.close();
+    }
+  });
+
+  it("emits discovered models for standalone vault entries instead of empty models maps", () => {
+    const built = buildOpenCodeProviderConfig({
+      providers: [],
+      providerKeys: {},
+      vaultEntries: [
+        {
+          record: makeVaultRecord({ id: "k-mathos", name: "MathOS", provider: "mathos" }),
+          secret: "sk-mathos-standalone",
+          discoveredModels: [
+            { id: "mathos-coder-large", label: "MathOS Coder Large", contextWindow: 131_072 },
+          ],
+        },
+      ],
+    });
+    expect(built).toBeDefined();
+    expect(built!.config.provider.mathos?.models["mathos-coder-large"]).toEqual({
+      name: "MathOS Coder Large",
+      tool_call: true,
+      reasoning: true,
+      interleaved: { field: "reasoning_content" },
+      limit: { context: 131_072, output: 32_768 },
+    });
+    expect(JSON.stringify(built!.config)).not.toContain("sk-mathos-standalone");
+  });
+
+  it("stages the OpenCode Token Miser plugin and prepends bundled rg on PATH without leaking secrets", async () => {
+    let capturedEnv: NodeJS.ProcessEnv | undefined;
+    let fakeChild: (EventEmitter & {
+      stdin: PassThrough;
+      stdout: PassThrough;
+      stderr: PassThrough;
+      pid: number | undefined;
+      exitCode: number | null;
+      signalCode: NodeJS.Signals | null;
+      killed: boolean;
+      kill: () => boolean;
+    }) | undefined;
+    const bundledToolsDir = await makeTempDir("pwragent-bundled-tools-");
+    await writeFile(path.join(bundledToolsDir, "rg"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    let bridgeStarted = false;
+
+    const transport = new AcpStdioJsonRpcTransport({
+      launchDescriptor: {
+        backendId: "acp:opencode",
+        registryId: "opencode",
+        distributionKind: "local",
+        command: "/fake/opencode",
+        args: ["acp"],
+        env: {},
+      },
+      baseEnv: { PATH: "/usr/bin:/bin" },
+      bundledToolsDirectory: bundledToolsDir,
+      platform: "darwin",
+      opencodeTokenMiserHook: {
+        bridgeDescriptorPath: "/tmp/pwragent-test-bridge.json",
+        ensureBridgeStarted: async () => {
+          bridgeStarted = true;
+        },
+      },
+      spawn: (_command, _args, options) => {
+        capturedEnv = options.env;
+        const child = Object.assign(new EventEmitter(), {
+          stdin: new PassThrough(),
+          stdout: new PassThrough(),
+          stderr: new PassThrough(),
+          pid: undefined as number | undefined,
+          exitCode: null as number | null,
+          signalCode: null as NodeJS.Signals | null,
+          killed: false,
+          kill: () => {
+            child.killed = true;
+            child.exitCode = 0;
+            queueMicrotask(() => {
+              child.emit("exit", 0, null);
+              child.emit("close", 0, null);
+            });
+            return true;
+          },
+        });
+        fakeChild = child;
+        return child as unknown as ChildProcess;
+      },
+    });
+
+    await transport.connect();
+    try {
+      expect(bridgeStarted).toBe(true);
+      expect(capturedEnv?.PATH?.split(":")[0]).toBe(bundledToolsDir);
+      expect(capturedEnv?.[TOKEN_MISER_BRIDGE_DESCRIPTOR_ENV]).toBe("/tmp/pwragent-test-bridge.json");
+      const configPath = capturedEnv?.OPENCODE_CONFIG;
+      expect(configPath).toBeTruthy();
+      const parsedConfig = JSON.parse(await readFile(configPath!, "utf8")) as {
+        plugin?: string[];
+      };
+      expect(parsedConfig.plugin).toHaveLength(1);
+      expect(parsedConfig.plugin![0]).toContain(OPENCODE_TOKEN_MISER_PLUGIN_FILENAME);
+      const pluginPath = path.join(path.dirname(configPath!), OPENCODE_TOKEN_MISER_PLUGIN_FILENAME);
+      const pluginSource = await readFile(pluginPath, "utf8");
+      expect(pluginSource).toContain("/v1/opencode/pre-tool-use");
+      expect(pluginSource).toContain("/v1/opencode/post-tool-use");
+      expect(pluginSource).toContain("tool.execute.before");
+      expect(pluginSource).toContain("tool.execute.after");
+    } finally {
+      await transport.close();
+      expect(fakeChild?.killed).toBe(true);
+    }
+  });
+
+  it("annotates OpenCode models with OC <name> provider labels and strips redundant prefixes", () => {
+    const launchpad = buildAcpLaunchpadOptions(
+      {
+        schemaVersion: 1,
+        status: "discovered",
+        configOptions: [
+          {
+            id: "model",
+            label: "Model",
+            type: "select",
+            category: "model",
+            currentValue: "refuseless/deepseek-v4.1-flash-fast",
+            values: [
+              { value: "opencode/big-pickle", label: "OpenCode/Big Pickle" },
+              { value: "refuseless/deepseek-v4.1-flash-fast", label: "Refuseless/DeepSeek V4.1 Flash Fast" },
+              { value: "mathos/mathos-1", label: "MathOS/MathOS 1" },
+            ],
+          },
+        ],
+      },
+      "opencode",
+    );
+    expect(launchpad?.models).toEqual([
+      {
+        id: "opencode/big-pickle",
+        label: "Big Pickle",
+        current: false,
+      },
+      {
+        id: "refuseless/deepseek-v4.1-flash-fast",
+        label: "DeepSeek V4.1 Flash Fast",
+        current: true,
+        providerId: "refuseless",
+        providerLabel: "OC Refuseless",
+      },
+      {
+        id: "mathos/mathos-1",
+        label: "MathOS 1",
+        current: false,
+        providerId: "mathos",
+        providerLabel: "OC MathOS",
+      },
+    ]);
+  });
+
+  it("enables managedReview, steerTurn, and OpenCode Token Miser cap/payload parsing", () => {
+    expect(acpAgentCapabilitiesForRegistryId("opencode")).toEqual({
+      conversationRewind: false,
+      liveWorkspaceHandoff: false,
+      managedReview: true,
+      steerTurn: true,
+    });
+    expect(tokenMiserProviderModelVisibleCapBytes("acp:opencode")).toBe(
+      TOKEN_MISER_OPENCODE_MODEL_VISIBLE_CAP_BYTES,
+    );
+    expect(
+      parseOpenCodePreToolUsePayload({
+        sessionID: "ses_1",
+        callID: "call_1",
+        tool: "bash",
+        command: "pnpm test",
+      }),
+    ).toEqual({
+      sessionId: "ses_1",
+      toolUseId: "call_1",
+      toolName: "bash",
+      command: "pnpm test",
+    });
+    expect(
+      parseOpenCodePreToolUsePayload({
+        sessionID: "ses_1",
+        callID: "call_2",
+        tool: "grep",
+        command: "needle",
+      }),
+    ).toBeUndefined();
+    expect(
+      parseOpenCodePostToolUsePayload({
+        sessionID: "ses_1",
+        callID: "call_1",
+        tool: "bash",
+        output: "summary",
+      }),
+    ).toEqual({
+      sessionId: "ses_1",
+      toolUseId: "call_1",
+      output: "summary",
+    });
+  });
+
+  it("steers an active OpenCode turn via concurrent session/prompt and waits for both prompts before completing", async () => {
+    const promptResolvers: Array<(value: unknown) => void> = [];
+    const requests: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const updates: Array<Record<string, unknown>> = [];
+    const promptErrors: Array<unknown> = [];
+    let notifyHandler: ((method: string, params: Record<string, unknown>) => void) | undefined;
+    const db = openInMemoryStateDb();
+    const store = new AcpSessionStore(db);
+    const client = new AcpAgentClient({
+      backendId: "acp:opencode",
+      supportsTurnSteering: true,
+      transport: {
+        request: (method, params) => {
+          requests.push({ method, params: params ?? {} });
+          if (method === "initialize") {
+            return Promise.resolve({
+              protocolVersion: 1,
+              agentCapabilities: { loadSession: true },
+              agentInfo: { name: "OpenCode", version: "1.19.6" },
+            });
+          }
+          if (method === "session/new") {
+            return Promise.resolve({ sessionId: "oc-ses-1" });
+          }
+          if (method === "session/prompt") {
+            return new Promise((resolve) => {
+              promptResolvers.push(resolve);
+            });
+          }
+          return Promise.resolve({});
+        },
+        notify: async () => undefined,
+        onNotification: (handler) => {
+          notifyHandler = handler;
+          return () => {
+            notifyHandler = undefined;
+          };
+        },
+        onRequest: () => () => undefined,
+        onDisconnect: () => () => undefined,
+      },
+      store,
+      onSessionUpdate: (event) => {
+        updates.push(event as unknown as Record<string, unknown>);
+      },
+      onPromptError: (event) => {
+        promptErrors.push(event.error);
+      },
+    });
+
+    try {
+      await client.initialize();
+      const created = await client.startSession({ cwd: "/tmp/ws", executionMode: "default" });
+      const turn = await client.startPrompt({
+        sessionId: created.sessionId,
+        prompt: "First prompt",
+        promptContent: [{ type: "text", text: "First prompt" }],
+      });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(promptResolvers).toHaveLength(1);
+      expect(client.supportsTurnSteering()).toBe(true);
+
+      const steerResult = await client.steerSession({
+        sessionId: created.sessionId,
+        expectedTurnId: turn.turnId,
+        interjectionId: "steer-1",
+        text: "Focus on tests",
+        prompt: "Focus on tests",
+        content: [{ type: "text", text: "Focus on tests" }],
+      });
+      expect(steerResult).toEqual({ delivery: "currentTurn" });
+      expect(promptResolvers).toHaveLength(2);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(
+        updates.some((u) => {
+          const update = u.update as { kind?: string; prompt?: string } | undefined;
+          return update?.kind === "pwragent_steered_user_prompt" && update.prompt === "Focus on tests";
+        }),
+      ).toBe(true);
+
+      notifyHandler?.("session/update", {
+        sessionId: "oc-ses-1",
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Focusing on tests now." },
+        },
+      });
+
+      // Resolving primary prompt while steer prompt is still running must keep turn active.
+      promptResolvers[0]!({ stopReason: "end_turn" });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(client.hasActiveTurns()).toBe(true);
+
+      // Resolving the concurrent steer prompt completes the turn cleanly.
+      promptResolvers[1]!({ stopReason: "end_turn" });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(promptErrors).toEqual([]);
+      expect(client.hasActiveTurns()).toBe(false);
+      expect(
+        updates.some((u) => (u.update as { kind?: string } | undefined)?.kind === "turn_finished"),
+      ).toBe(true);
+    } finally {
+      await client.dispose();
+      db.close();
     }
   });
 });

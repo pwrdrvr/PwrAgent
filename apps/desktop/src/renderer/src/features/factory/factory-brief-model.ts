@@ -117,7 +117,15 @@ export function factoryBriefModelSettings(params: {
           onChange: (value: string) => {
             if (value === providerValue) return;
             const picked = parseProviderPickerValue(value);
-            onPatch({ backend: picked.backend, codexModelProviderId: picked.codexModelProviderId });
+            const pickedEntry = entries.find((candidate) => candidate.value === value);
+            const openCodeModel = picked.backend === "acp:opencode"
+              ? (pickedEntry?.models.find((candidate) => candidate.current) ?? pickedEntry?.models[0])?.id
+              : undefined;
+            onPatch({
+              backend: picked.backend,
+              codexModelProviderId: picked.codexModelProviderId,
+              ...(openCodeModel ? { model: openCodeModel } : {}),
+            });
           },
         },
       } : {}),
@@ -127,7 +135,9 @@ export function factoryBriefModelSettings(params: {
       label: modelLabel,
       kind: settings.backend,
       models,
-      ...(settings.backend === "codex" ? { thread: { model: settings.model } } : {}),
+      ...(settings.backend === "codex" || settings.backend === "acp:opencode"
+        ? { thread: { model: settings.model } }
+        : {}),
       leadingOptions: absent && settings.model
         ? [{
             value: settings.model,

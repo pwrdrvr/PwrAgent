@@ -101,6 +101,7 @@ type DiscoveryState = {
  */
 export class CodexModelProviderCatalog {
   private readonly discovery = new Map<string, DiscoveryState>();
+  private readonly standaloneDiscovery = new Map<string, DiscoveryState>();
   private discoveryGeneration = 0;
 
   constructor(private readonly options: {
@@ -115,6 +116,52 @@ export class CodexModelProviderCatalog {
   invalidate(): void {
     this.discoveryGeneration += 1;
     this.discovery.clear();
+    this.standaloneDiscovery.clear();
+  }
+
+  /**
+   * Bounded, cached `GET {baseUrl}/models` discovery for a standalone API key
+   * vault endpoint (such as MathOS or a custom OpenAI-compatible base URL)
+   * consumed by OpenCode ACP when no Codex provider entry covers that URL.
+   */
+  async discoverStandaloneEndpointModels(
+    baseUrl: string,
+    apiKey: string | undefined,
+  ): Promise<CodexProviderCatalogModel[]> {
+    const normalizedBase = baseUrl.replace(/\/+$/u, "");
+    const cacheKey = normalizedBase.toLowerCase();
+    const generation = this.discoveryGeneration;
+    const now = this.options.now?.() ?? Date.now();
+    const fingerprint = `${normalizedBase}\0${apiKey ?? ""}`;
+    const current = this.standaloneDiscovery.get(cacheKey);
+    if (current && current.fingerprint === fingerprint && (current.promise || current.expiresAt > now)) {
+      if (current.promise) await current.promise;
+      return this.standaloneDiscovery.get(cacheKey) === current
+        ? [...(current.discovery?.models ?? [])]
+        : [];
+    }
+    const state: DiscoveryState = { fingerprint, expiresAt: 0 };
+    state.promise = (async () => {
+      try {
+        const discovery = await this.fetchModels(normalizedBase, apiKey);
+        const finishedAt = this.options.now?.() ?? Date.now();
+        state.discovery = discovery;
+        state.readAt = finishedAt;
+        state.expiresAt = finishedAt + DISCOVERY_TTL_MS;
+      } catch (error) {
+        state.error = redactSecret(errorMessage(error), apiKey);
+        state.expiresAt = (this.options.now?.() ?? Date.now()) + DISCOVERY_FAILURE_TTL_MS;
+      } finally {
+        state.promise = undefined;
+      }
+    })();
+    if (generation === this.discoveryGeneration) {
+      this.standaloneDiscovery.set(cacheKey, state);
+    }
+    await state.promise;
+    return this.standaloneDiscovery.get(cacheKey) === state
+      ? [...(state.discovery?.models ?? [])]
+      : [];
   }
 
   /** Forget one provider's last read, so the next list reads it again. */

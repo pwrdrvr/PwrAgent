@@ -1,6 +1,9 @@
 import { usesManagedAcpConnectionGateway } from "../acp/acp-agent-capabilities";
 import { GrokTurnTargetChanged } from "../acp/grok-native-turn";
-import { buildOpenCodeProviderConfig } from "../acp/opencode-provider-config";
+import {
+  buildOpenCodeProviderConfig,
+  resolveOpenCodeStandaloneVaultTarget,
+} from "../acp/opencode-provider-config";
 import {
   ProviderConcurrencyScheduler,
   type ProviderConcurrencyWaitEntry,
@@ -89,6 +92,8 @@ import {
   getTokenMiserBridgeDescriptorPath,
   parseCodexPostToolUsePayload,
   parseCodexPreToolUsePayload,
+  parseOpenCodePostToolUsePayload,
+  parseOpenCodePreToolUsePayload,
   TokenMiserHookBridge,
 } from "../token-miser/token-miser-hook-bridge";
 import {
@@ -1089,6 +1094,46 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
           ? { decision: "ask", overwrite: { CommandLine: prepared.wrappedCommand } }
           : { decision: "ask" };
       },
+      handleOpenCodePreToolUse: async (payload) => {
+        if (!automaticCommandTokenMiser) return undefined;
+        const parsed = parseOpenCodePreToolUsePayload(payload);
+        if (!parsed) return undefined;
+        const threadId = acpBackend.resolveSessionIdForProtocolSessionId(
+          "acp:opencode",
+          parsed.sessionId,
+        );
+        if (!threadId) return undefined;
+        const turnId = context.turnState.activeTurnIdForThread({
+          backend: "acp:opencode",
+          threadId,
+        });
+        if (!turnId) return undefined;
+        const prepared = await automaticCommandTokenMiser.prepareCommand({
+          backend: "acp:opencode",
+          threadId,
+          turnId,
+          toolUseId: parsed.toolUseId,
+          toolName: parsed.toolName,
+          command: parsed.command,
+        });
+        return prepared ? { command: prepared.wrappedCommand } : undefined;
+      },
+      handleOpenCodePostToolUse: async (payload) => {
+        if (!automaticCommandTokenMiser) return;
+        const parsed = parseOpenCodePostToolUsePayload(payload);
+        if (!parsed) return;
+        const threadId = acpBackend.resolveSessionIdForProtocolSessionId(
+          "acp:opencode",
+          parsed.sessionId,
+        );
+        if (!threadId) return;
+        await automaticCommandTokenMiser.confirmToolCompletion({
+          backend: "acp:opencode",
+          threadId,
+          toolUseId: parsed.toolUseId,
+          output: parsed.output,
+        });
+      },
       handleCodexPreToolUse: async (payload) => {
         if (!automaticCommandTokenMiser || isLegacyCodexTokenMiserActive()) return undefined;
         const parsed = parseCodexPreToolUsePayload(payload);
@@ -1477,12 +1522,32 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     createAcpTransport: options?.createAcpTransport,
     ...(resolveHostSpawnEnvFn ? { resolveBaseEnv: resolveHostSpawnEnvFn } : {}),
     resolveOpenCodeRuntimeConfig: async () => {
-      const providers = ports.resolveCodexModelProvidersFn();
-      const coveredBaseUrls = providers.map((provider) => provider.baseUrl);
-      const [providerKeys, vaultEntries] = await Promise.all([
+      const configuredProviders = ports.resolveCodexModelProvidersFn();
+      const coveredBaseUrls = configuredProviders.map((provider) => provider.baseUrl);
+      const [providers, providerKeys, rawVaultEntries] = await Promise.all([
+        Promise.all(
+          configuredProviders.map((provider) =>
+            ports.codexModelProviderCatalog
+              .resolveRuntimeProvider(provider)
+              .catch(() => provider),
+          ),
+        ),
         ports.resolveCodexModelProviderKeysFn().catch(() => ({})),
         settingsService?.resolveEligibleOpenCodeVaultEntries?.(coveredBaseUrls).catch(() => []) ?? Promise.resolve([]),
       ]);
+      const vaultEntries = await Promise.all(
+        rawVaultEntries.map(async (entry) => {
+          if (entry.discoveredModels?.length) return entry;
+          const target = resolveOpenCodeStandaloneVaultTarget(entry.record);
+          if (!target) return entry;
+          const discoveredModels = await ports.codexModelProviderCatalog
+            .discoverStandaloneEndpointModels(target.baseUrl, entry.secret)
+            .catch(() => []);
+          return discoveredModels.length > 0
+            ? { ...entry, discoveredModels }
+            : entry;
+        }),
+      );
       return buildOpenCodeProviderConfig({
         providers,
         providerKeys,
@@ -1494,6 +1559,12 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
           antigravityTokenMiserHook: {
             executablePath: process.execPath,
             hookEntryPath: resolveMainEntryPath("token-miser-hook.js", __dirname),
+            bridgeDescriptorPath: tokenMiserHookBridge.bridgeDescriptorPath,
+            ensureBridgeStarted: async () => {
+              await tokenMiserHookBridge?.start();
+            },
+          },
+          opencodeTokenMiserHook: {
             bridgeDescriptorPath: tokenMiserHookBridge.bridgeDescriptorPath,
             ensureBridgeStarted: async () => {
               await tokenMiserHookBridge?.start();

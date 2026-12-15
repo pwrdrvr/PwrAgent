@@ -12421,7 +12421,7 @@ function useComposerController(props: ComposerProps) {
     const tokenMiserEnabled = filesystemFederationTarget?.scope === "remote"
       ? backend?.tokenMiser?.enabled
       : (miserBackend === "codex" && props.tokenMiserEnabled)
-        || (props.tokenMiserCaptureEnabled && ["codex", "claude", "acp:antigravity"].includes(miserBackend ?? ""));
+        || (props.tokenMiserCaptureEnabled && ["codex", "claude", "acp:antigravity", "acp:opencode"].includes(miserBackend ?? ""));
     const tokenMiserDefaultEnabled = filesystemFederationTarget?.scope === "remote"
       ? backend?.tokenMiser?.defaultEnabled
       : props.tokenMiserDefaultEnabled;
@@ -12548,7 +12548,8 @@ function useComposerController(props: ComposerProps) {
       [providerOptions],
     );
     // A new chat's Model menu offers the chosen provider's models only.
-    const launchpadModelScope = props.launchpad && backend?.kind === "codex"
+    const launchpadModelScope = props.launchpad
+      && (backend?.kind === "codex" || backend?.kind === "acp:opencode")
       ? { model: selectedModelOption?.id ?? props.launchpad.model }
       : undefined;
     const scopedCodexProviderId = backend?.kind === "codex"
@@ -15952,9 +15953,9 @@ function useComposerController(props: ComposerProps) {
           onChange: (value) => {
             const entry = reviewerProviderEntries.find((candidate) => candidate.value === value);
             if (!entry) return;
-            // A Codex entry names its provider through the model id, so
-            // moving between Codex entries picks that provider's model.
-            const model = entry.backend === "codex"
+            // A Codex or OpenCode entry names its provider through the model id,
+            // so moving between entries picks that provider's model.
+            const model = entry.backend === "codex" || entry.backend === "acp:opencode"
               ? (entry.models.find((candidate) => candidate.current) ?? entry.models[0])?.id
               : undefined;
             patchReviewer(() => ({ backend: entry.backend, ...(model ? { model } : {}) }));
@@ -15966,9 +15967,11 @@ function useComposerController(props: ComposerProps) {
         label: reviewerSelection.model?.label ?? reviewerSelection.model?.id ?? "Default model",
         kind: reviewerBackend,
         models: reviewerModelOptions,
-        // The rail picks the Codex model provider, so the list offers only
-        // that provider's models, as the composer's pill does.
-        ...(reviewerBackend === "codex" ? { thread: { model: reviewerSelection.model?.id } } : {}),
+        // The rail picks the Codex or OpenCode model provider, so the list
+        // offers only that provider's models, as the composer's pill does.
+        ...(reviewerBackend === "codex" || reviewerBackend === "acp:opencode"
+          ? { thread: { model: reviewerSelection.model?.id } }
+          : {}),
         emptyOptions: [{ value: "", label: "Default model" }],
         disabled: reviewerModelOptions.length === 0,
         onChange: (value) => {
@@ -16095,15 +16098,16 @@ function useComposerController(props: ComposerProps) {
         ? nextSummary?.modelProviderDefaults?.[value] ?? (value === nextBackend ? nextSummary?.modelDefaults : undefined)
         : props.providerModelDefaults?.[value] ?? nextSummary?.modelProviderDefaults?.[value]
           ?? (value === nextBackend ? nextSummary?.modelDefaults : undefined);
-      // A Codex entry, OpenAI's own or a model provider's, offers
-      // only that provider's models, so its model is chosen there.
-      const ownerModels = nextBackend === "codex"
+      // A Codex or OpenCode entry offers only that provider's models, so its
+      // model is chosen there.
+      const isScopedProvider = nextBackend === "codex" || nextBackend === "acp:opencode";
+      const ownerModels = isScopedProvider
         ? pickedEntry?.models ?? []
         : nextSummary?.launchpadOptions?.models ?? [];
       const defaultOption = getDefaultModelOption(nextSummary);
       const ownerModel = findModelOption(ownerModels, remembered?.model)
         ?? findModelOption(ownerModels, configuredDefaults?.model)
-        ?? (nextBackend === "codex"
+        ?? (isScopedProvider
           ? ownerModels.find((candidate) => candidate.id === defaultOption?.id) ?? ownerModels[0]
           : defaultOption);
       const ownerEffort = ownerModel
@@ -16119,11 +16123,10 @@ function useComposerController(props: ComposerProps) {
             ?? configuredDefaults?.executionMode
             ?? resolveDefaultLaunchpadExecutionMode(value),
         } : {}),
-        // A local Codex choice names its provider through the model
-        // id, so moving between Codex entries sets the model. The
-        // remembered effort, Fast mode and tier still restore as
-        // they do for any other provider switch.
-        ...(nextBackend === "codex" || filesystemFederationTarget?.scope === "remote" ? {
+        // A Codex or OpenCode choice names its provider through the model
+        // id, so moving between entries sets the model. The remembered effort,
+        // Fast mode and tier still restore as they do for any other provider.
+        ...(isScopedProvider || filesystemFederationTarget?.scope === "remote" ? {
           model: ownerModel?.id,
           reasoningEffort: ownerModel?.supportsReasoning
             ? getReasoningEffortValue(nextSummary, ownerModel, ownerEffort)

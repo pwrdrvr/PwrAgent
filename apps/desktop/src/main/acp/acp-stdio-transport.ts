@@ -71,6 +71,11 @@ export type AntigravityTokenMiserHookConfig = {
   ensureBridgeStarted?: () => Promise<void>;
 };
 
+export type OpenCodeTokenMiserHookConfig = {
+  bridgeDescriptorPath: string;
+  ensureBridgeStarted?: () => Promise<void>;
+};
+
 export type AcpStdioJsonRpcTransportOptions = {
   launchDescriptor: AcpLaunchDescriptor;
   /** Replace the inherited environment for isolated runtime verification. */
@@ -82,6 +87,7 @@ export type AcpStdioJsonRpcTransportOptions = {
   /** Private directory already created and cleaned up by the sign-in flow. */
   isolatedLaunchDirectory?: string;
   antigravityTokenMiserHook?: AntigravityTokenMiserHookConfig;
+  opencodeTokenMiserHook?: OpenCodeTokenMiserHookConfig;
   requestTimeoutMs?: number;
   observer?: JsonRpcObserver;
   spawn?: AcpStdioSpawn;
@@ -537,14 +543,39 @@ class AcpLineStdioTransport implements JsonRpcTransport {
     });
     if (descriptor.backendId !== "acp:antigravity") {
       let launchEnv = env;
+      const effectivePlatform = this.options.platform ?? process.platform;
+      const openCodeHook = effectivePlatform !== "win32"
+        ? this.options.opencodeTokenMiserHook
+        : undefined;
       if (
         descriptor.backendId === "acp:opencode"
         && !launchEnv.OPENCODE_CONFIG?.trim()
-        && this.options.resolveOpenCodeRuntimeConfig
+        && (this.options.resolveOpenCodeRuntimeConfig || openCodeHook)
       ) {
         const staging = Promise.resolve()
-          .then(() => this.options.resolveOpenCodeRuntimeConfig?.())
-          .then((resolved) => (resolved ? stageOpenCodeRuntimeConfig(resolved) : undefined))
+          .then(async () => {
+            const [resolved, tokenMiserBridge] = await Promise.all([
+              this.options.resolveOpenCodeRuntimeConfig
+                ? Promise.resolve(this.options.resolveOpenCodeRuntimeConfig())
+                : Promise.resolve(undefined),
+              openCodeHook
+                ? Promise.resolve(openCodeHook.ensureBridgeStarted?.())
+                    .then(() => ({
+                      envVar: TOKEN_MISER_BRIDGE_DESCRIPTOR_ENV,
+                      descriptorPath: openCodeHook.bridgeDescriptorPath,
+                    }))
+                    .catch((error: unknown) => {
+                      acpTransportLog.warn("could not start OpenCode Token Miser bridge", {
+                        error: asError(error).message,
+                      });
+                      return undefined;
+                    })
+                : Promise.resolve(undefined),
+            ]);
+            return await stageOpenCodeRuntimeConfig(resolved, {
+              ...(tokenMiserBridge ? { tokenMiserBridge } : {}),
+            });
+          })
           .catch((error: unknown) => {
             acpTransportLog.warn("could not stage OpenCode provider config", {
               error: asError(error).message,

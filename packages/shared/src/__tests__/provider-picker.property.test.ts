@@ -7,10 +7,17 @@ import {
   codexModelProviderCatalogNote,
   codexModelProviderOffline,
   describeCodexModelProviderEntry,
+  describeOpenCodeModelProviderEntry,
   findCodexModelProviderLabel,
+  findOpenCodeModelProviderLabel,
+  formatOpenCodeProviderLabel,
+  normalizeModelProviderDefaults,
+  openCodeModelProviderLabels,
+  openCodeProviderIdOfModel,
   parseProviderPickerValue,
   partitionProviderPickerEntries,
   providerPickerValue,
+  threadProviderIdentity,
   type ProviderPickerBackend,
 } from "../provider-picker";
 
@@ -273,5 +280,102 @@ describe("provider picker examples", () => {
     expect(providerPickerValue("codex", "@mathos/gpt-oss-120b")).toBe("codex-provider:mathos");
     expect(providerPickerValue("codex", "gpt-oss-120b")).toBe("codex");
     expect(providerPickerValue("claude", "@mathos/x")).toBe("claude");
+  });
+
+  it("property: OpenCode multi-provider entries partition models as OC <name> without double-prefixing", () => {
+    fc.assert(
+      fc.property(
+        fc.boolean(),
+        fc.uniqueArray(
+          fc.record({
+            id: fc.constantFrom(...PROVIDER_IDS),
+            name: fc.constantFrom(...NAMES, "OC Refuseless"),
+            models: fc.uniqueArray(fc.constantFrom(...UPSTREAM_IDS), { minLength: 1, maxLength: 3 }),
+          }),
+          { selector: (entry) => entry.id, minLength: 1, maxLength: 3 },
+        ),
+        (includeBuiltin, customProviders) => {
+          const models: BackendModelOption[] = [
+            ...(includeBuiltin ? [{ id: "opencode/big-pickle", label: "Big Pickle" }] : []),
+            ...customProviders.flatMap((provider) =>
+              provider.models.map((model): BackendModelOption => ({
+                id: `${provider.id}/${model}`,
+                label: model,
+                providerId: provider.id,
+                providerLabel: formatOpenCodeProviderLabel(provider.name),
+              })),
+            ),
+          ];
+          const backends: ProviderPickerBackend[] = [
+            { kind: "acp:opencode", launchpadOptions: { models } },
+          ];
+          const entries = buildProviderPickerEntries(backends);
+
+          // Hide bare OpenCode when only custom third-party providers exist.
+          expect(entries.some((entry) => entry.value === "acp:opencode")).toBe(includeBuiltin);
+          expect(entries).toHaveLength((includeBuiltin ? 1 : 0) + customProviders.length);
+
+          for (const provider of customProviders) {
+            const expectedLabel = formatOpenCodeProviderLabel(provider.name);
+            expect(expectedLabel.startsWith("OC ")).toBe(true);
+            expect(expectedLabel.startsWith("OC OC ")).toBe(false);
+            expect(formatOpenCodeProviderLabel(expectedLabel)).toBe(expectedLabel);
+
+            const expectedValue = `opencode-provider:${provider.id}`;
+            const entry = entries.find((candidate) => candidate.value === expectedValue);
+            expect(entry).toBeDefined();
+            expect(entry!.openCodeProviderId).toBe(provider.id);
+            expect(entry!.label).toBe(expectedLabel);
+            expect(entry!.models.map((model) => model.id)).toEqual(
+              provider.models.map((model) => `${provider.id}/${model}`),
+            );
+            expect(parseProviderPickerValue(expectedValue)).toEqual({
+              backend: "acp:opencode",
+              openCodeProviderId: provider.id,
+            });
+            expect(findOpenCodeModelProviderLabel(backends, provider.id)).toBe(expectedLabel);
+            expect(openCodeModelProviderLabels(backends).get(provider.id)).toBe(expectedLabel);
+            expect(describeOpenCodeModelProviderEntry(entry!)).toEqual({
+              description: `Runs on OpenCode · ${provider.models.length} ${provider.models.length === 1 ? "model" : "models"}`,
+              disabled: false,
+            });
+
+            for (const model of provider.models) {
+              const qualified = `${provider.id}/${model}`;
+              expect(openCodeProviderIdOfModel(qualified)).toBe(provider.id);
+              expect(providerPickerValue("acp:opencode", qualified)).toBe(expectedValue);
+              expect(threadProviderIdentity("acp:opencode", qualified)).toBe(`acp:opencode:${provider.id}`);
+            }
+          }
+          expect(openCodeProviderIdOfModel("opencode/big-pickle")).toBeUndefined();
+          expect(providerPickerValue("acp:opencode", "opencode/big-pickle")).toBe("acp:opencode");
+          expect(threadProviderIdentity("acp:opencode", "opencode/big-pickle")).toBe("acp:opencode");
+        },
+      ),
+      { numRuns: 40 },
+    );
+  });
+
+  it("splits legacy backend-wide acp:opencode defaults by OpenCode provider", () => {
+    const normalized = normalizeModelProviderDefaults({
+      "acp:opencode": {
+        model: "refuseless/deepseek-v4.1-flash-fast",
+        reasoningEffortsByModel: {
+          "refuseless/deepseek-v4.1-flash-fast": "low",
+          "mathos/mathos-1": "high",
+          "opencode/big-pickle": "medium",
+        },
+      },
+    });
+    expect(normalized["opencode-provider:refuseless"]).toEqual({
+      model: "refuseless/deepseek-v4.1-flash-fast",
+      reasoningEffortsByModel: { "refuseless/deepseek-v4.1-flash-fast": "low" },
+    });
+    expect(normalized["opencode-provider:mathos"]).toEqual({
+      reasoningEffortsByModel: { "mathos/mathos-1": "high" },
+    });
+    expect(normalized["acp:opencode"]).toEqual({
+      reasoningEffortsByModel: { "opencode/big-pickle": "medium" },
+    });
   });
 });
