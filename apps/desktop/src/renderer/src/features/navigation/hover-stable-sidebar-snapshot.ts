@@ -10,7 +10,43 @@ export type HoverStableSidebarSnapshot = {
   visibleKeys: string[];
   directories: NavigationDirectorySummary[];
   threads: NavigationPresentedThread[];
+  /**
+   * The Directories filter's members and open projects, while one is shown.
+   * Held with the rest of the structure, so a row that stops matching stays
+   * (marked as leaving) until the list commits.
+   */
+  filter?: HoverStableSidebarFilter;
 };
+
+export type HoverStableSidebarFilter = {
+  membership: ReadonlySet<string>;
+  openKeys?: ReadonlySet<string>;
+};
+
+function unionSets(frozen: ReadonlySet<string> | undefined, latest: ReadonlySet<string> | undefined): ReadonlySet<string> | undefined {
+  if (!frozen) return latest;
+  if (!latest) return frozen;
+  let union: Set<string> | undefined;
+  for (const key of latest) {
+    if (frozen.has(key)) continue;
+    union ??= new Set(frozen);
+    union.add(key);
+  }
+  return union ?? frozen;
+}
+
+/** Held members stay and new ones join, as held rows do in a lens. */
+function hydrateFilter(
+  frozen: HoverStableSidebarFilter | undefined,
+  latest: HoverStableSidebarFilter | undefined,
+): HoverStableSidebarFilter | undefined {
+  if (!frozen || !latest) return latest;
+  const membership = unionSets(frozen.membership, latest.membership)!;
+  const openKeys = unionSets(frozen.openKeys, latest.openKeys);
+  return membership === frozen.membership && openKeys === frozen.openKeys
+    ? frozen
+    : { membership, ...(openKeys ? { openKeys } : {}) };
+}
 
 export type HydrateHoverStableSidebarOptions = {
   refreshThreadPinRanks?: boolean;
@@ -47,7 +83,9 @@ export function hydrateHoverStableSidebarSnapshot(
   const frozenVisibleKeys = new Set(frozen.visibleKeys);
   const latestVisibleKeys = options?.removeMissingThreads ? new Set(latest.visibleKeys) : undefined;
 
+  const filter = hydrateFilter(frozen.filter, latest.filter);
   return {
+    ...(filter ? { filter } : {}),
     order: retainNavigationPresentationOrder(frozen.order, latest.order),
     visibleKeys: [...frozen.visibleKeys.filter((key) => !latestVisibleKeys || latestVisibleKeys.has(key)),
       ...latest.visibleKeys.filter((key) => !frozenVisibleKeys.has(key))],
@@ -147,6 +185,18 @@ function preserveItems<T extends object>(
   return reusable ? (previous as T[]) : result;
 }
 
+function sameSet(a: ReadonlySet<string> | undefined, b: ReadonlySet<string> | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.size !== b.size) return false;
+  for (const key of a) if (!b.has(key)) return false;
+  return true;
+}
+
+export function sameFilter(a: HoverStableSidebarFilter | undefined, b: HoverStableSidebarFilter | undefined): boolean {
+  return a === b || (a !== undefined && b !== undefined
+    && sameSet(a.membership, b.membership) && sameSet(a.openKeys, b.openKeys));
+}
+
 function preserveKeys(previous: string[], next: string[]): string[] {
   return previous.length === next.length
     && previous.every((key, index) => key === next[index])
@@ -200,7 +250,8 @@ export function createHoverStableSidebarHydrator(): (
     const removeMissingThreads = options?.removeMissingThreads === true;
     if (inputs?.frozen === frozen && inputs.latest.directories === latest.directories
       && inputs.latest.threads === latest.threads && inputs.latest.visibleKeys === latest.visibleKeys
-      && inputs.latest.order === latest.order && inputs.refreshThreadPinRanks === refreshThreadPinRanks
+      && inputs.latest.order === latest.order && inputs.latest.filter === latest.filter
+      && inputs.refreshThreadPinRanks === refreshThreadPinRanks
       && inputs.removeMissingThreads === removeMissingThreads) return previous!;
     inputs = { frozen, latest, refreshThreadPinRanks, removeMissingThreads };
     const next = hydrateHoverStableSidebarSnapshot(frozen, latest, options);
@@ -220,13 +271,15 @@ export function createHoverStableSidebarHydrator(): (
     );
     const visibleKeys = preserveKeys(previous.visibleKeys, next.visibleKeys);
     const order = preserveOrder(previous.order, next.order);
+    const filter = sameFilter(previous.filter, next.filter) ? previous.filter : next.filter;
     previous =
       threads === previous.threads
       && directories === previous.directories
       && visibleKeys === previous.visibleKeys
       && order === previous.order
+      && filter === previous.filter
         ? previous
-        : { directories, order, threads, visibleKeys };
+        : { directories, order, threads, visibleKeys, ...(filter ? { filter } : {}) };
     return previous;
   };
 }

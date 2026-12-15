@@ -62546,6 +62546,104 @@ button.composer__subthread-source-parent:hover {
   outline-offset: 1px;
 }
 
+/* List choreography (features/navigation/list-choreography.ts): a row that
+   no longer belongs to a filtered list stays, dimmed under a faint hatch,
+   with a dashed chip naming where it went, until the list commits. */
+.thread-row-shell[data-list-leaving] {
+  background-image: repeating-linear-gradient(
+    135deg,
+    transparent 0 7px,
+    var(--surface-overlay-faint) 7px 8px
+  );
+  border-radius: 7px;
+}
+
+.thread-row-shell[data-list-leaving] .thread-row__heading,
+.thread-row-shell[data-list-leaving] .thread-row__chips > :not(.thread-row__chip--leaving) {
+  opacity: 0.5;
+}
+
+.thread-row__chip--leaving {
+  border: 1px dashed var(--border-strong);
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+/* A departing row keeps its slot until the list commits; its envelope
+   (list-departure-motion.ts) carries the picture away. */
+.thread-row-shell[data-list-departing] {
+  visibility: hidden;
+}
+
+.list-envelope {
+  position: fixed;
+  z-index: 140;
+  overflow: hidden;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  background:
+    linear-gradient(to top right, transparent calc(50% - 0.6px), var(--border-strong) 50%, transparent calc(50% + 0.6px))
+      left bottom / 50.5% 100% no-repeat,
+    linear-gradient(to top left, transparent calc(50% - 0.6px), var(--border-strong) 50%, transparent calc(50% + 0.6px))
+      right bottom / 50.5% 100% no-repeat,
+    var(--bg-panel-elevated);
+  box-shadow: var(--shadow-popover);
+  pointer-events: none;
+  will-change: transform, opacity;
+}
+
+.list-envelope__paper {
+  position: absolute;
+  inset: 0;
+  background: var(--bg-panel);
+}
+
+.list-envelope__flap {
+  position: absolute;
+  top: -1px;
+  right: -1px;
+  left: -1px;
+  height: 62%;
+  transform-origin: 50% 0;
+  background: color-mix(in srgb, var(--text-primary) 12%, var(--bg-panel-elevated));
+  clip-path: polygon(0 0, 100% 0, 50% 100%);
+}
+
+.list-envelope__seal {
+  position: absolute;
+  top: 62%;
+  left: 50%;
+  width: 9px;
+  height: 9px;
+  margin: -4.5px 0 0 -4.5px;
+  border-radius: 50%;
+  background: var(--accent-bright);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+  transform: scale(0);
+}
+
+.list-envelope-puff,
+.list-envelope-ring {
+  position: fixed;
+  z-index: 141;
+  border-radius: 50%;
+  pointer-events: none;
+}
+
+.list-envelope-puff {
+  width: 5px;
+  height: 5px;
+  margin: -2.5px;
+  background: var(--text-secondary);
+}
+
+.list-envelope-ring {
+  width: 10px;
+  height: 10px;
+  margin: -5px;
+  border: 1.5px solid var(--accent-bright);
+}
+
 /* The empty card that flies between a dialog and its toast (lib/fly-between). */
 .fly-ghost {
   position: fixed;
