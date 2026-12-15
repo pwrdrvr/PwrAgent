@@ -329,3 +329,27 @@ it("returns the plan the sign-in's verifying session reported", async () => {
     dispose();
   }
 });
+
+it("runs Check plan after an automatic check that was already running, instead of joining it", async () => {
+  const refresh = vi.fn(async () => launch);
+  const before = Promise.withResolvers<AntigravityPlanStatus>();
+  const after: AntigravityPlanStatus = { state: "active", name: "Gemini Enterprise Standard", checkedAt: 2 };
+  const checkPlan = vi.fn()
+    .mockImplementationOnce(async () => await before.promise)
+    .mockImplementationOnce(async () => after);
+  const dispose = registerAntigravitySetupIpc({ refresh, checkPlan, now: () => 3 });
+  try {
+    const call = mock.handle.mock.calls[0]![1];
+    // A window opens Settings; the operator finishes `agy login` and clicks
+    // Check plan in another window before that first check returns.
+    const automatic = call(owner(), { action: "check-plan" });
+    const explicit = call(owner(), { action: "check-plan", force: true });
+    before.resolve({ state: "selection-required", checkedAt: 1 });
+    await expect(automatic).resolves.toMatchObject({ plan: { state: "selection-required" } });
+    await expect(explicit).resolves.toEqual({ ok: true, plan: after });
+    expect(checkPlan).toHaveBeenCalledTimes(2);
+    expect(refresh).toHaveBeenLastCalledWith(true);
+  } finally {
+    dispose();
+  }
+});

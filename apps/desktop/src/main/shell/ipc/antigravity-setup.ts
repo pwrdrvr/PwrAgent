@@ -71,7 +71,7 @@ export function registerAntigravitySetupIpc(options: {
   const now = options.now ?? Date.now;
   // The owner's last plan reading, shared by every Settings window.
   let plan: AntigravityPlanStatus | undefined;
-  let planCheck: Promise<AntigravitySetupResult> | undefined;
+  let planCheck: { result: Promise<AntigravitySetupResult>; forced: boolean } | undefined;
 
   function release(current: SignIn): void {
     current.owner.removeListener("destroyed", current.cancel);
@@ -142,7 +142,15 @@ export function registerAntigravitySetupIpc(options: {
     if (!force && plan && now() - plan.checkedAt < ANTIGRAVITY_PLAN_CHECK_MAX_AGE_MS) {
       return { ok: true, plan };
     }
-    if (planCheck) return await planCheck;
+    const inFlight = planCheck;
+    if (inFlight) {
+      // A second window opening Settings joins the running check. Check plan
+      // must not settle for an automatic check that may predate the change
+      // the operator just made, so it runs its own once that one ends.
+      if (!force || inFlight.forced) return await inFlight.result;
+      await inFlight.result;
+      return await checkPlan(true);
+    }
     if (installing || login) return failed("An Antigravity setup action is already running.");
     const run = async (): Promise<AntigravitySetupResult> => {
       const launch = await options.refresh(false).catch(() => undefined);
@@ -160,12 +168,15 @@ export function registerAntigravitySetupIpc(options: {
         return failed("Could not check the Antigravity plan. Try again.");
       }
     };
-    // One check at a time: a second window opening Settings joins this one.
-    const current = run().finally(() => {
-      if (planCheck === current) planCheck = undefined;
-    });
+    // One check at a time.
+    const current = {
+      forced: force,
+      result: run().finally(() => {
+        if (planCheck === current) planCheck = undefined;
+      }),
+    };
     planCheck = current;
-    return await current;
+    return await current.result;
   }
 
   async function checkUpdate(force: boolean): Promise<AntigravitySetupResult> {

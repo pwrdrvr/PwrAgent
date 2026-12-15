@@ -4,6 +4,8 @@ import {
   antigravityPlanNeedsAction,
   antigravityPlanRefusal,
   antigravityPlanTierFromSession,
+  antigravityShownPlan,
+  type AntigravityPlanStatus,
 } from "../antigravity-plan";
 
 // Antigravity 1.5.31's own wording, as `agy acp` returns it inside
@@ -108,5 +110,53 @@ describe("Antigravity plan tier from session/new", () => {
     for (const result of [undefined, null, "session", [], { sessionId: "s" }, { _meta: { antigravity: { tier: "Ultra" } } }, { _meta: { antigravity: [] } }]) {
       expect(antigravityPlanTierFromSession(result)).toBeUndefined();
     }
+  });
+});
+
+describe("Antigravity plan shown in Settings", () => {
+  const PLAN_REQUIRED = `json-rpc error (-32000): ${SELECTION_REQUIRED}`;
+  const time = fc.integer({ min: 1, max: 1_000 });
+  const reading = fc.option(fc.oneof(
+    time.map((checkedAt): AntigravityPlanStatus => ({ state: "active", name: "Google AI Ultra", checkedAt })),
+    time.map((checkedAt): AntigravityPlanStatus => ({ state: "selection-required", checkedAt })),
+    time.map((checkedAt): AntigravityPlanStatus => ({ state: "unavailable", checkedAt })),
+  ), { nil: undefined });
+  const discoveryError = fc.constantFrom(undefined, PLAN_REQUIRED, "Request timed out");
+
+  // Oracle: the newest of the two sources describes the account.
+  it("shows whichever of the reading and discovery is newer", () => {
+    fc.assert(fc.property(reading, discoveryError, time, fc.option(time, { nil: undefined }), (plan, error, updatedAt, lastDiscoveredAt) => {
+      const shown = antigravityShownPlan({ reading: plan, discoveryError: error, updatedAt, lastDiscoveredAt });
+      if (error === PLAN_REQUIRED) {
+        const readingNewer = plan !== undefined && plan.checkedAt >= updatedAt;
+        expect(shown.plan?.state).toBe(readingNewer ? plan.state : "selection-required");
+        expect(shown.recheck).toBe(false);
+        return;
+      }
+      const discoveredLater = error === undefined && lastDiscoveredAt !== undefined
+        && plan !== undefined && plan.checkedAt < lastDiscoveredAt;
+      const staleRefusal = discoveredLater && antigravityPlanNeedsAction(plan);
+      expect(shown.plan).toEqual(staleRefusal ? undefined : plan);
+      expect(shown.recheck).toBe(staleRefusal);
+    }));
+  });
+
+  // Counterexamples: `reading ?? discoveryRefusal` showed these wrong.
+  it("drops a refusal once a later discovery opened a session", () => {
+    expect(antigravityShownPlan({
+      reading: { state: "selection-required", checkedAt: 100 },
+      discoveryError: undefined,
+      updatedAt: 200,
+      lastDiscoveredAt: 200,
+    })).toEqual({ plan: undefined, recheck: true });
+  });
+
+  it("shows a discovery refusal newer than a cached plan", () => {
+    expect(antigravityShownPlan({
+      reading: { state: "active", name: "Google AI Ultra", checkedAt: 100 },
+      discoveryError: PLAN_REQUIRED,
+      updatedAt: 200,
+      lastDiscoveredAt: 50,
+    })).toEqual({ plan: { state: "selection-required", checkedAt: 200 }, recheck: false });
   });
 });

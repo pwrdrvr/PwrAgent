@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AcpAgentSettingsEntry } from "@pwragent/shared/contracts/backend";
 import type { AntigravitySetupRequest, AntigravitySetupResult } from "../../../../../shared/antigravity-setup";
 import type { DesktopApi } from "../../../lib/desktop-api";
+import { antigravityPlanCommand } from "../acp-agent-copy";
 import { AntigravitySetup } from "../AntigravitySetup";
 
 const command = `/Users/contrived/.pwragent/agents/antigravity/versions/1.5.15-${"a".repeat(128)}/agy`;
@@ -223,10 +224,57 @@ describe("Antigravity Plan row", () => {
     expect(screen.queryByRole("button", { name: "Check plan" })).not.toBeInTheDocument();
   });
 
+  it("reads the plan again, past the owner's cache, when a refusal predates a successful check", async () => {
+    // The operator chose a plan in `agy login` and clicked Check again in
+    // Setup: discovery opened a session after the owner's refusal reading.
+    const desktopApi = planApi([
+      { ok: true, plan: { state: "active", name: "Gemini Enterprise Standard", checkedAt: Date.now() } },
+    ]);
+    const base = desktopApi.antigravitySetup.getMockImplementation()!;
+    desktopApi.antigravitySetup.mockImplementation(async (request) => request.action === "read"
+      ? { ...(await base(request)), plan: { state: "selection-required", checkedAt: Date.now() - 60_000 } }
+      : await base(request));
+    render(
+      <AntigravitySetup desktopApi={desktopApi} entry={entry({ lastDiscoveredAt: Date.now() })} onChanged={vi.fn()}>
+        {null}
+      </AntigravitySetup>,
+    );
+    expect(await screen.findByText("Gemini Enterprise Standard")).toBeInTheDocument();
+    expect(desktopApi.antigravitySetup).toHaveBeenCalledWith({ action: "check-plan", force: true });
+    expect(screen.queryByText(/Choose a plan before Antigravity can start threads/)).not.toBeInTheDocument();
+    expect(screen.getByText("Antigravity access verified.")).toBeInTheDocument();
+  });
+
+  it("keeps auto-update off when the guide runs PwrAgent's managed Antigravity", async () => {
+    const desktopApi = planApi([{ ok: true, plan: { state: "active", name: "Google AI Ultra", checkedAt: Date.now() } }]);
+    render(
+      <AntigravitySetup
+        desktopApi={desktopApi}
+        entry={entry({ lastDiscoveredAt: Date.now(), pwrAgentManagedRuntime: true })}
+        onChanged={vi.fn()}
+      >{null}</AntigravitySetup>,
+    );
+    expect(await screen.findByText(
+      `AGY_CLI_DISABLE_AUTO_UPDATE=true '${command}' logout && AGY_CLI_DISABLE_AUTO_UPDATE=true '${command}' login`,
+    )).toBeInTheDocument();
+  });
+
   it("asks for sign-in before it talks about a plan", async () => {
     const desktopApi = planApi([]);
     render(<AntigravitySetup desktopApi={desktopApi} entry={entry()} onChanged={vi.fn()}>{null}</AntigravitySetup>);
     expect(await screen.findByText("Sign in with Google to see your plan.")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Check plan" })).not.toBeInTheDocument();
+  });
+});
+
+describe("Antigravity plan command", () => {
+  it("quotes the selected Antigravity and keeps a managed install's auto-update off in each shell", () => {
+    const agy = "/Users/o'neil/agy";
+    expect(antigravityPlanCommand(agy, false, false)).toBe(`'/Users/o'"'"'neil/agy' login`);
+    expect(antigravityPlanCommand(agy, true, true)).toBe(`& '/Users/o''neil/agy' logout; & '/Users/o''neil/agy' login`);
+    expect(antigravityPlanCommand(agy, true, true, true)).toBe(
+      `$env:AGY_CLI_DISABLE_AUTO_UPDATE='true'; & '/Users/o''neil/agy' logout; & '/Users/o''neil/agy' login`,
+    );
+    expect(antigravityPlanCommand(undefined, false, false, true)).toBe(`AGY_CLI_DISABLE_AUTO_UPDATE=true 'agy' login`);
   });
 });

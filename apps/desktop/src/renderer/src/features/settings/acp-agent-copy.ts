@@ -161,12 +161,21 @@ export function antigravityPlanCommand(
   activeCommand: string | undefined,
   windows: boolean,
   signOutFirst: boolean,
+  /** PwrAgent's managed install: PwrAgent always runs it with auto-update
+   *  off, so the CLI never replaces the release PwrAgent verified. */
+  managed = false,
 ): string {
   const agy = quoteShellExecutable(activeCommand || "agy", windows);
-  return signOutFirst
-    ? `${agy} logout${windows ? ";" : " &&"} ${agy} login`
-    : `${agy} login`;
+  const run = (subcommand: string) => windows || !managed
+    ? `${agy} ${subcommand}`
+    : `${ANTIGRAVITY_NO_AUTO_UPDATE}=true ${agy} ${subcommand}`;
+  const commands = signOutFirst
+    ? `${run("logout")}${windows ? ";" : " &&"} ${run("login")}`
+    : run("login");
+  return windows && managed ? `$env:${ANTIGRAVITY_NO_AUTO_UPDATE}='true'; ${commands}` : commands;
 }
+
+const ANTIGRAVITY_NO_AUTO_UPDATE = "AGY_CLI_DISABLE_AUTO_UPDATE";
 
 /**
  * "2h ago" for a settings status line. Timestamps here report when PwrAgent

@@ -3,6 +3,7 @@ import type { AcpAgentSettingsEntry } from "@pwragent/shared/contracts/backend";
 import {
   antigravityPlanNeedsAction,
   antigravityPlanRefusal,
+  antigravityShownPlan,
   type AntigravityPlanStatus,
 } from "../../../../shared/antigravity-plan";
 import type {
@@ -210,21 +211,27 @@ export function AntigravitySetup(props: {
 
   const verified = Boolean(verifiedCommand && verifiedCommand === entry.activeCommand);
   const accessConfirmed = Boolean(entry.lastDiscoveredAt && !entry.lastDiscoveryError);
-  // Discovery's own session can report the plan refusal before Settings
-  // checks; a newer explicit reading wins.
+  // Discovery's own session can report a plan refusal before Settings checks,
+  // and an operator can fix the plan in `agy login` then check again from
+  // Setup. Whichever of the reading and discovery is newer wins.
   const discoveryRefusal = antigravityPlanRefusal(entry.lastDiscoveryError);
-  const shownPlan: AntigravityPlanStatus | undefined = plan
-    ?? (discoveryRefusal ? { ...discoveryRefusal, checkedAt: entry.updatedAt ?? 0 } : undefined);
+  const { plan: shownPlan, recheck: planStale } = antigravityShownPlan({
+    reading: plan,
+    discoveryError: entry.lastDiscoveryError,
+    updatedAt: entry.updatedAt,
+    lastDiscoveredAt: entry.lastDiscoveredAt,
+  });
   const planNeeded = antigravityPlanNeedsAction(shownPlan);
   const needsSignIn = entry.installed && Boolean(entry.unavailableReason) && !planNeeded;
 
   // Opening the page reads the plan once, when the account is already usable
-  // and the owner has no recent reading. The owner reuses a fresh one.
+  // and the owner has no recent reading. The owner reuses a fresh one; a
+  // stale refusal is read again past the owner's cache.
   const autoCheck = Boolean(request) && readDone && entry.installed && (accessConfirmed || verified)
-    && !plan && !discoveryRefusal;
+    && (!plan || planStale) && !discoveryRefusal;
   useEffect(() => {
-    if (autoCheck) void checkPlanRef.current(false);
-  }, [autoCheck]);
+    if (autoCheck) void checkPlanRef.current(planStale);
+  }, [autoCheck, planStale]);
 
   if (!request) return props.children;
   const view = antigravityRuntimeView({ runtime, release, entry });
@@ -320,6 +327,7 @@ export function AntigravitySetup(props: {
               entry.activeCommand,
               desktopApi?.platform === "win32",
               signOutFirst,
+              entry.pwrAgentManagedRuntime === true,
             )}
             desktopApi={desktopApi}
             onCheck={() => void checkPlan(true)}
@@ -414,7 +422,7 @@ export function AntigravityPlanControl(props: {
       <p className="acp-build__line" role="status">{line}</p>
       {plan?.state === "active" ? (
         <p className="settings-field__help">
-          Antigravity doesn't share the Google Cloud project with other apps. Run <code>agy</code> in a terminal to see it under your account.
+          Antigravity doesn't share the Google Cloud project with other apps. Start the active Antigravity from Detected paths in a terminal to see it under your account.
         </p>
       ) : null}
       <div className="settings-inline-actions">

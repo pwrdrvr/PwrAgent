@@ -87,3 +87,35 @@ export function antigravityPlanNeedsAction(plan: AntigravityPlanStatus | undefin
     || plan?.state === "personal-not-allowed"
     || plan?.state === "project-not-permitted";
 }
+
+/**
+ * The plan Settings shows, from the owner's last reading and the entry's
+ * latest discovery. The newer source wins: a discovery refusal newer than the
+ * reading replaces it, and a refusal reading older than a later successful
+ * discovery is stale (the operator chose a plan in `agy login` and checked
+ * again from Setup), so it is dropped and must be read again with a forced
+ * check, which skips the owner's cached reading.
+ */
+export function antigravityShownPlan(input: {
+  reading: AntigravityPlanStatus | undefined;
+  discoveryError: string | undefined;
+  /** When the entry last changed; for a failed discovery, when it failed. */
+  updatedAt: number | undefined;
+  /** When discovery last opened a session successfully. */
+  lastDiscoveredAt: number | undefined;
+}): { plan: AntigravityPlanStatus | undefined; recheck: boolean } {
+  const { reading } = input;
+  const refusal = antigravityPlanRefusal(input.discoveryError);
+  if (refusal) {
+    const failedAt = input.updatedAt ?? 0;
+    return reading && reading.checkedAt >= failedAt
+      ? { plan: reading, recheck: false }
+      : { plan: { ...refusal, checkedAt: failedAt }, recheck: false };
+  }
+  const discoveredAt = input.discoveryError ? undefined : input.lastDiscoveredAt;
+  if (reading && discoveredAt !== undefined && antigravityPlanNeedsAction(reading)
+    && reading.checkedAt < discoveredAt) {
+    return { plan: undefined, recheck: true };
+  }
+  return { plan: reading, recheck: false };
+}
