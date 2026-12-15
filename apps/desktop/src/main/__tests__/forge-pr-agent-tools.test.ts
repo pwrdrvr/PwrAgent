@@ -652,18 +652,21 @@ describe("GitHub pull request artifacts", () => {
 
   it("reads one artifact with versions metadata and bounded body paging", async () => {
     const body = "0123456789abcdefghij";
-    const { client } = harness(() => json(artifactPayload({
-      body,
+    const { client } = harness(() => json({
+      artifact: artifactPayload({ body }),
       versions: [
-        { version_number: 1, commit_oid: "b".repeat(40), creator: { login: "octocat" }, created_at: "2026-12-15T19:00:00Z" },
-        { version_number: 2, commit_oid: "a".repeat(40), creator: { login: "octocat" }, created_at: "2026-12-15T20:00:00Z" },
+        { version: 1, commit_oid: "b".repeat(40), actor: { login: "octocat" }, created_at: "2026-12-15T19:00:00Z" },
+        { version: 2, commit_oid: "a".repeat(40), actor: { login: "octocat" }, created_at: "2026-12-15T20:00:00Z" },
       ],
-    })));
+      has_next_page: false,
+    }));
     const page1 = await client.execute("get_pull_request_artifact", { number: 9, artifactNumber: 3, maxChars: 10 }, ctx()) as {
-      artifact: { versions?: unknown[] };
+      artifact: { versions?: Array<{ versionNumber?: number; creator?: string }>; hasMoreVersions?: boolean };
       body: { text: string; truncated: boolean; next: { startChar: number } | null };
     };
     expect(page1.artifact.versions).toHaveLength(2);
+    expect(page1.artifact.versions?.[0]).toMatchObject({ versionNumber: 1, creator: "octocat" });
+    expect(page1.artifact.hasMoreVersions).toBe(false);
     expect(page1.body).toMatchObject({ text: "0123456789", truncated: true, next: { startChar: 10 } });
 
     const page2 = await client.execute("get_pull_request_artifact", { number: 9, artifactNumber: 3, startChar: 10, maxChars: 10 }, ctx()) as {
@@ -674,14 +677,19 @@ describe("GitHub pull request artifacts", () => {
 
   it("publishes via REST using inline body or confined bodyFile and distinguishes 201 vs 200", async () => {
     const htmlFile = path.join(root, "reports", "visual-diff.html");
+    const headSha = "A".repeat(40);
     let status = 201;
     const { calls, client } = harness((call) => {
+      if (call.method === "GET" && call.url.endsWith("/pulls/9")) {
+        return json(pull(9, { head: { ref: "feat", sha: headSha } }));
+      }
       expect(call.method).toBe("PUT");
       return json(artifactPayload({
         updated_at: status === 201 ? "2026-12-15T20:00:00Z" : "2026-12-15T20:05:00Z",
       }), status);
     });
 
+    // Explicit commitOid: "" omits commit_oid on REST PUT so GitHub stores an unassociated artifact.
     const created = await client.execute(
       "publish_pull_request_artifact",
       { number: 9, artifactName: "Report / v1 #2", bodyFile: htmlFile, commitOid: "" },
@@ -691,17 +699,19 @@ describe("GitHub pull request artifacts", () => {
     expect(calls[0]!.body).toEqual({
       type: "embedded_html",
       body: "<!doctype html><h1>Visual diff</h1>",
-      commit_oid: "",
     });
     expect(created).toMatchObject({ created: true, number: 9, artifact: { number: 3 } });
 
+    // Omitting commitOid resolves the PR head SHA and normalizes it to lowercase hex.
     status = 200;
     const updated = await client.execute(
       "publish_pull_request_artifact",
       { number: 9, artifactName: "Report / v1 #2", body: "# Updated" },
       ctx({ directories: [root], privateRoots: [privateRoot] }),
     );
-    expect(calls[1]!.body).toEqual({ type: "generic", body: "# Updated" });
+    expect(calls[1]!.method).toBe("GET");
+    expect(calls[2]!.method).toBe("PUT");
+    expect(calls[2]!.body).toEqual({ type: "generic", body: "# Updated", commit_oid: "a".repeat(40) });
     expect(updated).toMatchObject({ created: false, number: 9 });
   });
 
@@ -728,7 +738,7 @@ describe("GitHub pull request artifacts", () => {
       stagedBody = readFileSync(args[args.indexOf("--body-file") + 1]!, "utf8");
       return { stdout: "created\t7\tSummary\tbody.md\n", stderr: "", exitCode: 0 };
     });
-    const { calls, client } = harness(() => json(artifactPayload({ number: 7, name: "Summary", type: "generic" })), runGh);
+    const { calls, client } = harness(() => json({ artifact: artifactPayload({ number: 7, name: "Summary", type: "generic" }), versions: [], has_next_page: false }), runGh);
     const result = await client.execute(
       "publish_pull_request_artifact",
       { number: 9, artifactName: "Summary", bodyFile: mdFile, attachments: [{ path: svg, alt: "Diagram" }] },

@@ -93,12 +93,17 @@ function pullRequestArtifactVersions(value: unknown) {
   return value
     .filter((entry): entry is Payload => Boolean(entry) && typeof entry === "object" && !Array.isArray(entry))
     .map((entry) => ({
-      versionNumber: num(entry.version_number ?? entry.number),
+      versionNumber: num(entry.version ?? entry.version_number ?? entry.number),
       commitOid: str(entry.commit_oid, 64) ?? null,
-      creator: login(entry.creator) ?? login(entry.user),
+      creator: login(entry.actor) ?? login(entry.creator) ?? login(entry.user),
       createdAt: str(entry.created_at, 40),
       updatedAt: str(entry.updated_at, 40),
     }));
+}
+function unwrapPullRequestArtifact(payload: Payload): Payload {
+  return payload.artifact && typeof payload.artifact === "object" && !Array.isArray(payload.artifact)
+    ? payload.artifact as Payload
+    : payload;
 }
 
 export type GhPrArtifactPublishRow = {
@@ -824,14 +829,16 @@ export class GithubPrToolClient {
         });
       }
       case "get_pull_request_artifact": {
-        const p = object(await call("GET", `/pulls/${args.number}/artifacts/${args.artifactNumber}`).catch((error) => artifactPreviewError(error, "read")));
-        const versions = pullRequestArtifactVersions(p.versions);
-        const body = pageArtifactBody(typeof p.body === "string" ? p.body : "", args);
+        const envelope = object(await call("GET", `/pulls/${args.number}/artifacts/${args.artifactNumber}`).catch((error) => artifactPreviewError(error, "read")));
+        const item = unwrapPullRequestArtifact(envelope);
+        const versions = pullRequestArtifactVersions(envelope.versions ?? item.versions);
+        const body = pageArtifactBody(typeof item.body === "string" ? item.body : "", args);
         return done({
           number: args.number,
           artifact: {
-            ...pullRequestArtifactSummary(r, args.number!, p, false),
+            ...pullRequestArtifactSummary(r, args.number!, item, false),
             ...(versions ? { versions } : {}),
+            ...(typeof envelope.has_next_page === "boolean" ? { hasMoreVersions: envelope.has_next_page } : {}),
           },
           body,
           trust: "untrusted",
@@ -848,13 +855,14 @@ export class GithubPrToolClient {
           })).content
           : args.body!;
         if (args.attachments?.length) {
-          const published = await runGhPrArtifactPublish(args.number!, args.artifactName!, content, args.attachments, args.commitOid);
+          const normalizedCommitOid = args.commitOid ? args.commitOid.toLowerCase() : args.commitOid;
+          const published = await runGhPrArtifactPublish(args.number!, args.artifactName!, content, args.attachments, normalizedCommitOid);
           let artifact: ReturnType<typeof pullRequestArtifactSummary> | undefined;
           let readbackWarning: string | undefined;
           if (published.number !== undefined) {
             try {
-              const p = object(await call("GET", `/pulls/${args.number}/artifacts/${published.number}`));
-              artifact = pullRequestArtifactSummary(r, args.number!, p, false);
+              const envelope = object(await call("GET", `/pulls/${args.number}/artifacts/${published.number}`));
+              artifact = pullRequestArtifactSummary(r, args.number!, unwrapPullRequestArtifact(envelope), false);
             } catch (error) {
               if (ctx.signal?.aborted) throw error;
               readbackWarning = error instanceof ForgeReadError ? error.message : "Could not read back published artifact metadata.";
@@ -862,7 +870,7 @@ export class GithubPrToolClient {
                 number: published.number,
                 name: published.name || args.artifactName!,
                 type: artifactType,
-                commitOid: args.commitOid ?? null,
+                commitOid: normalizedCommitOid || null,
                 creator: undefined,
                 createdAt: undefined,
                 updatedAt: undefined,
@@ -878,11 +886,26 @@ export class GithubPrToolClient {
             ...(readbackWarning ? { readbackWarning } : {}),
           });
         }
+        // GitHub's REST PUT rejects `commit_oid: ""` (422) and creates an
+        // unassociated artifact when `commit_oid` is omitted. Resolve the PR's
+        // head SHA when omitted so REST matches `gh pr-artifact publish`, and
+        // omit `commit_oid` when the caller explicitly passes `""`.
+        let resolvedCommitOid: string | undefined;
+        if (args.commitOid === undefined) {
+          try {
+            const pr = await readPullRequest(args.number!, false);
+            if (pr.head.sha) resolvedCommitOid = pr.head.sha.toLowerCase();
+          } catch (error) {
+            if (ctx.signal?.aborted) throw error;
+          }
+        } else if (args.commitOid !== "") {
+          resolvedCommitOid = args.commitOid.toLowerCase();
+        }
         let statusCode: number | undefined;
         const payload = {
           type: artifactType,
           body: content,
-          ...(args.commitOid !== undefined ? { commit_oid: args.commitOid } : {}),
+          ...(resolvedCommitOid !== undefined ? { commit_oid: resolvedCommitOid } : {}),
         };
         const p = object(await call(
           "PUT",
@@ -890,7 +913,7 @@ export class GithubPrToolClient {
           payload,
           { onStatus: (status) => { statusCode = status; } },
         ).catch((error) => artifactPreviewError(error, "write")));
-        const artifact = pullRequestArtifactSummary(r, args.number!, p, false);
+        const artifact = pullRequestArtifactSummary(r, args.number!, unwrapPullRequestArtifact(p), false);
         const created = statusCode !== undefined
           ? statusCode === 201
           : artifact.createdAt !== undefined && artifact.updatedAt !== undefined
