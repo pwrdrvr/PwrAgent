@@ -11,6 +11,7 @@ import {
   findCodexModelProviderLabel,
   findOpenCodeModelProviderLabel,
   formatOpenCodeProviderLabel,
+  modelProviderCatalogNote,
   normalizeModelProviderDefaults,
   openCodeModelProviderLabels,
   openCodeProviderIdOfModel,
@@ -377,5 +378,76 @@ describe("provider picker examples", () => {
     expect(normalized["acp:opencode"]).toEqual({
       reasoningEffortsByModel: { "opencode/big-pickle": "medium" },
     });
+  });
+
+  it("gives OpenCode entries picker state parity with Codex (offline, 401 key rejected, pending, unavailable, truncated, empty)", () => {
+    const openCodeBackend: ProviderPickerBackend = {
+      kind: "acp:opencode",
+      launchpadOptions: {
+        models: [
+          { id: "opencode/big-pickle", label: "Big Pickle" },
+          { id: "refuseless/r2", providerId: "refuseless", providerLabel: "OC Refuseless" },
+          { id: "localbox/qwen", providerId: "localbox", providerLabel: "OC LocalBox" },
+          { id: "bigagg/m1", providerId: "bigagg", providerLabel: "OC BigAgg" },
+        ],
+      },
+      openCodeModelProviders: [
+        { id: "refuseless", name: "Refuseless", label: "OC Refuseless", source: "provider", status: "ready", listedCount: 0, discoveredCount: 1 },
+        { id: "openrouter", name: "OpenRouter", label: "OC OpenRouter", source: "vault", status: "unavailable", listedCount: 0, error: "HTTP 401 Unauthorized" },
+        { id: "localbox", name: "LocalBox", label: "OC LocalBox", source: "provider", status: "unavailable", listedCount: 1, error: "fetch failed" },
+        { id: "stopped", name: "Stopped", label: "OC Stopped", source: "provider", status: "unavailable", listedCount: 0, error: "fetch failed" },
+        { id: "loading", name: "Loading", label: "OC Loading", source: "vault", status: "pending", listedCount: 0 },
+        { id: "empty", name: "Empty", label: "OC Empty", source: "provider", status: "off", listedCount: 0 },
+        { id: "bigagg", name: "BigAgg", label: "OC BigAgg", source: "vault", status: "ready", listedCount: 0, discoveredCount: 2000, truncated: true },
+      ],
+    };
+    const entries = buildProviderPickerEntries([openCodeBackend]);
+    const byId = new Map(entries.map((entry) => [entry.openCodeProviderId ?? entry.value, entry]));
+
+    expect(describeOpenCodeModelProviderEntry(byId.get("refuseless")!)).toEqual({
+      description: "Runs on OpenCode · 1 model",
+      disabled: false,
+    });
+    expect(describeOpenCodeModelProviderEntry(byId.get("openrouter")!)).toEqual({
+      description: "Key rejected (HTTP 401). Fix it in Settings.",
+      disabled: true,
+      tooltip: "HTTP 401 Unauthorized",
+    });
+    expect(describeOpenCodeModelProviderEntry(byId.get("localbox")!)).toEqual({
+      description: "Runs on OpenCode · 1 model · offline",
+      disabled: false,
+      tooltip: "OC LocalBox did not answer (fetch failed). Its models listed in Settings are still offered.",
+    });
+    expect(describeOpenCodeModelProviderEntry(byId.get("stopped")!)).toEqual({
+      description: "Runs on OpenCode · offline",
+      disabled: true,
+      tooltip: "OC Stopped did not answer (fetch failed). Start it, or add a model under Settings → OpenCode → Model providers.",
+    });
+    expect(describeOpenCodeModelProviderEntry(byId.get("loading")!)).toEqual({
+      description: "No models yet. Reading its catalog.",
+      disabled: true,
+    });
+    expect(describeOpenCodeModelProviderEntry(byId.get("empty")!)).toEqual({
+      description: "No models. Add one under Settings → OpenCode → Model providers.",
+      disabled: true,
+    });
+    expect(describeOpenCodeModelProviderEntry(byId.get("bigagg")!)).toEqual({
+      description: "Runs on OpenCode · 1 model (more not loaded)",
+      disabled: false,
+    });
+
+    const partitioned = partitionProviderPickerEntries(entries);
+    expect(partitioned.unavailable.map((entry) => entry.openCodeProviderId)).toEqual([
+      "openrouter",
+      "localbox",
+      "stopped",
+      "loading",
+      "empty",
+    ]);
+
+    expect(modelProviderCatalogNote(byId.get("localbox")!.catalog))
+      .toBe("OC LocalBox is offline. Showing the models listed in Settings.");
+    expect(modelProviderCatalogNote(byId.get("bigagg")!.catalog))
+      .toBe("OC BigAgg lists more models than PwrAgent loads. Showing the first 2,000 models.");
   });
 });

@@ -23930,6 +23930,15 @@ button.stack-display__thread,
   color: var(--text-muted);
 }
 
+.codex-provider-test-verdict {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0 4px;
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
 /* Settings -> Codex -> Model providers -> the editor's Connection and Models
    groups. A group title reads like `.codex-provider-imports__title`. */
 .codex-provider-editor > .codex-provider-editor__group {

@@ -3,7 +3,13 @@ import type { CodexSkillProfile } from "@pwragent/shared/contracts/codex-skill-p
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { CodexSkillProfilesSettings, type SkillProfileDirectory } from "./CodexSkillProfilesSettings";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
-import { buildProviderPickerEntries, providerPickerValue } from "@pwragent/shared/provider-picker";
+import {
+  buildProviderPickerEntries,
+  codexModelProviderLabels,
+  openCodeModelProviderLabels,
+  parseProviderPickerValue,
+  providerPickerValue,
+} from "@pwragent/shared/provider-picker";
 import { DECISION_PROVIDER_IDS, resolveDecisionModelSettings } from "@pwragent/shared/decision-models";
 import { formatFilesystemPath } from "@pwragent/shared/path-display";
 import {
@@ -78,13 +84,19 @@ import {
 import { ClaudeSettings } from "./ClaudeSettings";
 import type { ClaudeSignInControls } from "../notifications/useClaudeSignIn";
 import { claudeProviderStatus } from "./claude-provider-status";
-import { acpSetupStatus, codexSetupStatus } from "./harness-setup-status";
+import {
+  acpSetupStatus,
+  codexSetupStatus,
+  openCodeProvidersAttentionSummary,
+} from "./harness-setup-status";
 import {
   ClaudeSetupChecklist,
   CODEX_AUTH_PROFILE_FIELD_ID,
   CODEX_PATH_FIELD_ID,
   CodexSetupChecklist,
+  OPENCODE_MODEL_PROVIDERS_SECTION_ID,
 } from "./HarnessSetupPanels";
+import { revealSettingsField } from "./HarnessSetupChecklist";
 import { AcpAgentsSettings } from "./AcpAgentsSettings";
 import { HelperModelSettings } from "./HelperModelSettings";
 import { TaskMonitorModelSettings } from "./TaskMonitorModelSettings";
@@ -101,7 +113,10 @@ import {
   type ProviderAutomationPolicyExtensionRenderer,
 } from "./ProviderAutomationPolicySettings";
 import { UsageAccountSettings } from "./UsageAccountSettings";
-import { CodexModelProvidersSettings } from "./CodexModelProvidersSettings";
+import { ModelProvidersSettings } from "./CodexModelProvidersSettings";
+import { AddApiKeyDialog } from "./AddApiKeyDialog";
+import { RotateApiKeyDialog } from "./ApiKeyDialogs";
+import type { DesktopApiKeySnapshotEntry } from "@pwragent/shared/api-keys";
 import {
   ManagedRuntimeProgressStrip,
   useManagedRuntimeProgress,
@@ -301,6 +316,9 @@ export function ModelsSettings(props: {
   const [installingAppleSpeech, setInstallingAppleSpeech] = useState(false);
   const [appleSpeechInstallError, setAppleSpeechInstallError] = useState<string | undefined>();
   const [appleSpeechStatusOverride, setAppleSpeechStatusOverride] = useState<DesktopAppleSpeechStatus | undefined>();
+  const [openCodeNewDraftSignal, setOpenCodeNewDraftSignal] = useState(0);
+  const [openCodeAddKeyOpen, setOpenCodeAddKeyOpen] = useState(false);
+  const [openCodeRotateKey, setOpenCodeRotateKey] = useState<DesktopApiKeySnapshotEntry | undefined>();
   const effectiveAppleSpeechStatus = appleSpeechStatusOverride ?? appleSpeechStatus;
   useEffect(() => {
     if (!appleSpeechStatusOverride || !appleSpeechStatus) return;
@@ -874,6 +892,7 @@ export function ModelsSettings(props: {
     return (
       <ApiKeysScreen
         snapshot={props.snapshot}
+        backends={backends}
         desktopApi={props.desktopApi}
         saving={props.saving}
         onApplySnapshot={applySnapshot}
@@ -1147,7 +1166,8 @@ export function ModelsSettings(props: {
           />
         ) : null}
         {props.onSaveCodexModelProviders ? (
-          <CodexModelProvidersSettings
+          <ModelProvidersSettings
+            harness="codex"
             codexHomesKey={[
               codex.profiles.effectiveCodexHome,
               ...codex.profiles.profiles.map((profile) => profile.codexHome),
@@ -1194,6 +1214,35 @@ export function ModelsSettings(props: {
   }
 
   if (props.focus) {
+    const isOpenCodeFocus = props.focus === "opencode" || focusedAcpEntry?.registryId === "opencode";
+    const openCodeBackend = isOpenCodeFocus
+      ? backends.find((backend) => backend.kind === "acp:opencode")
+      : undefined;
+    const openCodeProviders = openCodeBackend?.openCodeModelProviders;
+    const openCodeTokenMiserEnabled = isOpenCodeFocus
+      && (props.snapshot.runtime?.tokenMiser?.activation?.state === "active"
+        || openCodeBackend?.tokenMiser?.enabled === true);
+    const openCodeModelCount = openCodeBackend?.launchpadOptions?.models?.length;
+    const openReplaceKeyForId = (apiKeyId: string | undefined) => {
+      const record = apiKeyId
+        ? props.snapshot.apiKeys?.keys.find((entry) => entry.id === apiKeyId)
+        : undefined;
+      if (record) {
+        setOpenCodeRotateKey(record);
+      } else {
+        props.onFocusChange?.(API_KEYS_FOCUS);
+      }
+    };
+    const refreshOpenCodeProviderCatalogs = props.desktopApi?.refreshCodexModelProviderCatalogs
+      ? async (providerIds?: string[]) => {
+          await props.desktopApi?.refreshCodexModelProviderCatalogs?.(
+            providerIds?.length ? { providerIds } : undefined,
+          );
+          if (!await refreshCatalog(false)) {
+            throw new Error("The model list was read, but this window could not load it. Reopen Settings to see it.");
+          }
+        }
+      : undefined;
     return (
       <SettingsSectionStack
         paneId={`models-${props.focus}`}
@@ -1202,7 +1251,9 @@ export function ModelsSettings(props: {
         <SettingsPanelHead
           eyebrow="AI Providers"
           title={focusedAcpEntry?.name ?? "Provider"}
-          help="Setup and sign-in, detected binaries, and models for this agent."
+          help={isOpenCodeFocus
+            ? "Runs third-party models over Chat Completions with keys PwrAgent holds. No OpenCode account needed."
+            : "Setup and sign-in, detected binaries, and models for this agent."}
         />
         <AcpAgentsSettings
           catalogRefreshing={catalogBusy}
@@ -1210,6 +1261,29 @@ export function ModelsSettings(props: {
           only={props.focus}
           saving={props.saving}
           snapshot={props.snapshot}
+          openCodeProviders={openCodeProviders}
+          openCodeTokenMiserEnabled={openCodeTokenMiserEnabled}
+          openCodeModelCount={openCodeModelCount}
+          onAddOpenCodeProvider={isOpenCodeFocus && props.onSaveCodexModelProviders
+            ? () => {
+                setOpenCodeNewDraftSignal((value) => value + 1);
+                revealSettingsField(OPENCODE_MODEL_PROVIDERS_SECTION_ID);
+              }
+            : undefined}
+          onAddOpenCodeApiKey={isOpenCodeFocus
+            ? () => setOpenCodeAddKeyOpen(true)
+            : undefined}
+          onReplaceOpenCodeKey={isOpenCodeFocus
+            ? (provider) => openReplaceKeyForId(provider.apiKeyId)
+            : undefined}
+          onRefreshOpenCodeProviders={isOpenCodeFocus && refreshOpenCodeProviderCatalogs
+            ? async () => {
+                const ids = (openCodeProviders ?? [])
+                  .filter((provider) => provider.source === "provider")
+                  .map((provider) => provider.id);
+                await refreshOpenCodeProviderCatalogs(ids.length > 0 ? ids : undefined);
+              }
+            : undefined}
           onSaveProviderAutomationPolicies={props.onSaveProviderAutomationPolicies}
           renderAutomationPolicyExtension={props.renderAutomationPolicyExtension}
           onCliPathChange={props.onAcpCliPathChange}
@@ -1222,6 +1296,30 @@ export function ModelsSettings(props: {
             error={catalogError}
             onEditDefaults={editDefaults}
           />
+          {isOpenCodeFocus && props.onSaveCodexModelProviders ? (
+            <ModelProvidersSettings
+              harness="opencode"
+              sectionId={OPENCODE_MODEL_PROVIDERS_SECTION_ID}
+              openNewDraftSignal={openCodeNewDraftSignal}
+              backends={backends}
+              desktopApi={props.desktopApi}
+              snapshot={props.snapshot}
+              providers={props.snapshot.models.codex.providers ?? []}
+              saving={props.saving}
+              onApplySnapshot={applySnapshot}
+              onRefresh={props.onRefresh}
+              onRefreshCatalogs={refreshOpenCodeProviderCatalogs
+                ? async (providerId: string) => {
+                    await refreshOpenCodeProviderCatalogs([providerId]);
+                  }
+                : undefined}
+              onManageApiKeys={props.onFocusChange
+                ? () => props.onFocusChange?.(API_KEYS_FOCUS)
+                : undefined}
+              onReplaceVaultKey={(apiKeyId) => openReplaceKeyForId(apiKeyId)}
+              onSave={props.onSaveCodexModelProviders}
+            />
+          ) : null}
           {focusedAcpEntry && props.onSaveTaskMonitorModels ? (
             <TaskMonitorModelSettings
               backendId={focusedAcpEntry.backendId}
@@ -1253,6 +1351,29 @@ export function ModelsSettings(props: {
             />
           ) : null}
         </AcpAgentsSettings>
+        {openCodeAddKeyOpen ? (
+          <AddApiKeyDialog
+            snapshot={props.snapshot}
+            desktopApi={props.desktopApi}
+            initialProvider="mathos"
+            onCreated={(_key, nextSnapshot) => {
+              applySnapshot(nextSnapshot);
+              void refreshCatalog(false);
+            }}
+            onClose={() => setOpenCodeAddKeyOpen(false)}
+          />
+        ) : null}
+        {openCodeRotateKey ? (
+          <RotateApiKeyDialog
+            entry={openCodeRotateKey}
+            desktopApi={props.desktopApi}
+            onRotated={(nextSnapshot) => {
+              applySnapshot(nextSnapshot);
+              void refreshCatalog(false);
+            }}
+            onClose={() => setOpenCodeRotateKey(undefined)}
+          />
+        ) : null}
       </SettingsSectionStack>
     );
   }
@@ -1286,13 +1407,21 @@ export function ModelsSettings(props: {
         />
         <div className="settings-index" aria-label="Provider index">
           <ProviderKindGroup kind={PROVIDER_KINDS[0]}>
-            <SettingsIndexRow
-              name="Codex"
-              meta={codex.discovery.selectedCommand ?? "No executable selected"}
-              chip={codexStatus.label}
-              chipKind={codexStatus.tone}
-              onOpen={() => props.onFocusChange?.("codex")}
-            />
+            {(() => {
+              const codexProviders = [...codexModelProviderLabels(backends).values()];
+              const codexMeta = codexProviders.length > 0
+                ? ["OpenAI", ...codexProviders].join(" · ")
+                : codex.discovery.selectedCommand ?? "No executable selected";
+              return (
+                <SettingsIndexRow
+                  name="Codex"
+                  meta={codexMeta}
+                  chip={codexStatus.label}
+                  chipKind={codexStatus.tone}
+                  onOpen={() => props.onFocusChange?.("codex")}
+                />
+              );
+            })()}
             <SettingsIndexRow
               name="Claude"
               meta={claude?.claude?.executable
@@ -1306,14 +1435,41 @@ export function ModelsSettings(props: {
                 props.snapshot,
                 entry.registryId,
               );
-              const status = acpSetupStatus(entry, { enabled });
+              const isOpenCode = entry.registryId === "opencode";
+              const openCodeBackend = isOpenCode
+                ? backends.find((backend) => backend.kind === "acp:opencode")
+                : undefined;
+              const openCodeProviders = openCodeBackend?.openCodeModelProviders;
+              const openCodeAttention = isOpenCode
+                ? openCodeProvidersAttentionSummary(openCodeProviders)
+                : undefined;
+              const status = acpSetupStatus(entry, {
+                enabled,
+                registryId: entry.registryId,
+                ...(isOpenCode
+                  ? {
+                      openCodeProviders,
+                      openCodeModelCount: openCodeBackend?.launchpadOptions?.models?.length,
+                    }
+                  : {}),
+              });
+              const openCodeLabels = isOpenCode
+                ? [...openCodeModelProviderLabels(backends).values()]
+                : [];
+              const meta = isOpenCode && openCodeLabels.length > 0
+                ? openCodeLabels.join(" · ")
+                : isOpenCode && entry.activeCommand
+                  ? formatFilesystemPath(entry.activeCommand)
+                  : entry.version ? `v${entry.version}` : undefined;
+              const chip = openCodeAttention ? openCodeAttention.hubChip : status.label;
+              const chipKind = openCodeAttention ? "warn" : status.tone;
               return (
                 <SettingsIndexRow
                   key={entry.registryId}
                   name={entry.name}
-                  meta={entry.version ? `v${entry.version}` : undefined}
-                  chip={status.label}
-                  chipKind={status.tone}
+                  meta={meta}
+                  chip={chip}
+                  chipKind={chipKind}
                   off={!enabled}
                   onOpen={() => props.onFocusChange?.(entry.registryId)}
                 />
@@ -1499,12 +1655,112 @@ function ModelServiceIndexRow(props: {
 }
 
 /**
+ * Compute the ordered summary chips for `ProviderDefaultsStrip`, surfacing
+ * per-provider defaults (`codex-provider:*`, `opencode-provider:*`) alongside
+ * the native backend default.
+ */
+export function describeProviderDefaultsStrip(params: {
+  backendKind?: string;
+  backends: readonly BackendSummary[];
+  codexFastAllowed?: boolean;
+  defaults: Readonly<Record<string, DesktopProviderModelDefaults>>;
+}): string[] {
+  const { backendKind, backends, codexFastAllowed, defaults } = params;
+  const backend = backends.find(
+    (candidate) => candidate.kind === backendKind,
+  );
+  const pickerEntries = backend ? buildProviderPickerEntries([backend]) : [];
+  const allBackendModels = backend?.launchpadOptions?.models ?? [];
+
+  type EntryDefault = {
+    key: string;
+    label?: string;
+    model: string;
+    effort?: string;
+    models: readonly BackendModelOption[];
+  };
+
+  const entryDefaults: EntryDefault[] = [];
+  const seenKeys = new Set<string>();
+  for (const entry of pickerEntries) {
+    const pref = defaults[entry.value];
+    if (!pref?.model) continue;
+    seenKeys.add(entry.value);
+    entryDefaults.push({
+      key: entry.value,
+      label: entry.label,
+      model: pref.model,
+      effort: pref.reasoningEffortsByModel?.[pref.model],
+      models: entry.models.length > 0 ? entry.models : allBackendModels,
+    });
+  }
+  if (backendKind) {
+    for (const [key, pref] of Object.entries(defaults)) {
+      if (seenKeys.has(key) || !pref?.model) continue;
+      if (parseProviderPickerValue(key).backend !== backendKind) continue;
+      seenKeys.add(key);
+      const parsed = parseProviderPickerValue(key);
+      const fallbackLabel = parsed.openCodeProviderId
+        ? openCodeModelProviderLabels(backends).get(parsed.openCodeProviderId) ?? `OC ${parsed.openCodeProviderId}`
+        : parsed.codexModelProviderId
+          ? codexModelProviderLabels(backends).get(parsed.codexModelProviderId) ?? parsed.codexModelProviderId
+          : undefined;
+      entryDefaults.push({
+        key,
+        label: fallbackLabel,
+        model: pref.model,
+        effort: pref.reasoningEffortsByModel?.[pref.model],
+        models: allBackendModels,
+      });
+    }
+  }
+
+  // Prefer the native backend key if it has a model default; otherwise lead
+  // with the first configured provider default for this backend.
+  const primary = entryDefaults.find((candidate) => candidate.key === backendKind)
+    ?? entryDefaults[0];
+  const otherOwnDefaultsCount = primary
+    ? entryDefaults.filter((candidate) => candidate.key !== primary.key).length
+    : 0;
+
+  const items: string[] = [];
+  if (primary) {
+    if (primary.label) {
+      items.push(primary.label);
+    }
+    const modelLabel = findModelOption(primary.models, primary.model)?.label ?? primary.model;
+    items.push(modelLabel);
+    if (primary.effort) {
+      items.push(`${primary.effort} effort`);
+    }
+  } else {
+    items.push(
+      backendKind === "acp:opencode"
+        ? "OpenCode · built-in default model"
+        : "Catalog default model",
+    );
+  }
+  if (backend && supportsProviderExecutionModeDefault(backend.kind)) {
+    const access = resolveDefaultLaunchpadExecutionMode(backend.kind, defaults);
+    // "Default Access" and "Full Access" already name themselves.
+    items.push(access === "auto" ? "Auto access" : formatExecutionModeLabel(access));
+  }
+  if (codexFastAllowed !== undefined) {
+    items.push(codexFastAllowed ? "Faster speeds allowed" : "Standard speed only");
+  }
+  if (otherOwnDefaultsCount > 0) {
+    items.push(`+${otherOwnDefaultsCount} with own defaults`);
+  }
+  return items;
+}
+
+/**
  * Defaults cross-link strip for focused provider screens. Editing a
  * provider's paths must not strand the operator away from the model
  * defaults, so each screen leads with the hub's current answer for
  * this provider and one action back to the full editor.
  */
-function ProviderDefaultsStrip(props: {
+export function ProviderDefaultsStrip(props: {
   backendKind?: string;
   backends: BackendSummary[];
   /** Codex only: surface the Fast-mode master switch state. */
@@ -1515,31 +1771,12 @@ function ProviderDefaultsStrip(props: {
   error?: string;
   onEditDefaults: () => void;
 }) {
-  const backend = props.backends.find(
-    (candidate) => candidate.kind === props.backendKind,
-  );
-  const providerDefaults = props.backendKind
-    ? props.defaults[props.backendKind]
-    : undefined;
-  const model = providerDefaults?.model;
-  const modelLabel = model
-    ? findModelOption(backend?.launchpadOptions?.models ?? [], model)?.label ?? model
-    : "Catalog default model";
-  const effort = model
-    ? providerDefaults?.reasoningEffortsByModel?.[model]
-    : undefined;
-  const items: ReactNode[] = [modelLabel];
-  if (effort) {
-    items.push(`${effort} effort`);
-  }
-  if (backend && supportsProviderExecutionModeDefault(backend.kind)) {
-    const access = resolveDefaultLaunchpadExecutionMode(backend.kind, props.defaults);
-    // "Default Access" and "Full Access" already name themselves.
-    items.push(access === "auto" ? "Auto access" : formatExecutionModeLabel(access));
-  }
-  if (props.codexFastAllowed !== undefined) {
-    items.push(props.codexFastAllowed ? "Faster speeds allowed" : "Standard speed only");
-  }
+  const items = describeProviderDefaultsStrip({
+    backendKind: props.backendKind,
+    backends: props.backends,
+    codexFastAllowed: props.codexFastAllowed,
+    defaults: props.defaults,
+  });
   return (
     <>
       <SettingsContextStrip

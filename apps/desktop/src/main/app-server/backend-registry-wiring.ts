@@ -1,6 +1,7 @@
 import { usesManagedAcpConnectionGateway } from "../acp/acp-agent-capabilities";
 import { GrokTurnTargetChanged } from "../acp/grok-native-turn";
 import {
+  buildOpenCodeCatalogSummary,
   buildOpenCodeProviderConfig,
   resolveOpenCodeStandaloneVaultTarget,
 } from "../acp/opencode-provider-config";
@@ -855,12 +856,45 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     }
     if (typeof settingsService?.onOpenCodeVaultConfigChanged === "function") {
       ports.unsubscribers.push(settingsService.onOpenCodeVaultConfigChanged(() => {
+        ports.codexModelProviderCatalog?.invalidateStandaloneDiscovery();
         ports.acpBackend.invalidateOpenCodeRuntimeConfig();
+        void ports.emit({
+          backend: "acp:opencode",
+          notification: { method: "backend/providerStatus/updated", params: { backend: "acp:opencode" } },
+        }).catch(() => undefined);
       }));
     }
     if (typeof settingsService?.onCodexModelProviderCatalogRefresh === "function") {
       ports.unsubscribers.push(settingsService.onCodexModelProviderCatalogRefresh(async (providerIds) => {
-        await ports.refreshCodexProviderCatalogs({ rereadProviders: providerIds ?? true });
+        const refreshCodex = ports.refreshCodexProviderCatalogs({ rereadProviders: providerIds ?? true }).catch((error: unknown) => {
+          backendRegistryLog.debug("Codex catalog refresh fell back to configured provider endpoints", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+          return ports.codexModelProviderCatalog.listModelOptions().catch(() => []);
+        });
+        const refreshStandaloneVault = (async () => {
+          ports.codexModelProviderCatalog.invalidateStandaloneDiscovery();
+          const configuredProviders = ports.resolveCodexModelProvidersFn();
+          const coveredBaseUrls = configuredProviders.map((provider) => provider.baseUrl);
+          const vaultEntries = await settingsService
+            ?.resolveEligibleOpenCodeVaultEntries?.(coveredBaseUrls)
+            .catch(() => []) ?? [];
+          await Promise.all(
+            vaultEntries.map(async (entry) => {
+              const target = resolveOpenCodeStandaloneVaultTarget(entry.record);
+              if (!target) return;
+              await ports.codexModelProviderCatalog
+                .discoverStandaloneEndpointModels(target.baseUrl, entry.secret)
+                .catch(() => []);
+            }),
+          );
+          ports.acpBackend.invalidateOpenCodeRuntimeConfig();
+        })();
+        await Promise.all([refreshCodex, refreshStandaloneVault]);
+        await ports.emit({
+          backend: "acp:opencode",
+          notification: { method: "backend/providerStatus/updated", params: { backend: "acp:opencode" } },
+        });
       }));
     }
   });
@@ -1521,6 +1555,14 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     createAcpClient: options?.createAcpClient,
     createAcpTransport: options?.createAcpTransport,
     ...(resolveHostSpawnEnvFn ? { resolveBaseEnv: resolveHostSpawnEnvFn } : {}),
+    resolveOpenCodeCatalogSummary: () =>
+      buildOpenCodeCatalogSummary({
+        providers: ports.resolveCodexModelProvidersFn(),
+        codexCatalogStates: ports.codexModelProviderCatalog.catalogStates(),
+        vaultRecords: settingsService?.readApiKeyRecords?.() ?? [],
+        readStandaloneState: (baseUrl) =>
+          ports.codexModelProviderCatalog.standaloneCatalogState(baseUrl),
+      }),
     resolveOpenCodeRuntimeConfig: async () => {
       const configuredProviders = ports.resolveCodexModelProvidersFn();
       const coveredBaseUrls = configuredProviders.map((provider) => provider.baseUrl);

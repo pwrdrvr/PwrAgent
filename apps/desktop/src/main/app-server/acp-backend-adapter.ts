@@ -42,6 +42,8 @@ import {
   type BackendLaunchpadOptions,
   type BackendModelOption,
   type BackendSummary,
+  type OpenCodeModelProviderCatalogState,
+  type OpenCodeSkippedVaultKey,
 } from "@pwragent/shared/contracts/backend";
 import {
   type UsageLimitObservation,
@@ -570,6 +572,11 @@ export type AcpBackendAdapterOptions = {
   resolveBaseEnv?: () => Promise<NodeJS.ProcessEnv | undefined> | NodeJS.ProcessEnv | undefined;
   /** Resolve secret-free OpenCode provider config + secret env vars at launch time. */
   resolveOpenCodeRuntimeConfig?: () => Promise<OpenCodeRuntimeConfig | undefined> | OpenCodeRuntimeConfig | undefined;
+  /** Resolve in-memory OpenCode provider catalog states and skipped vault keys for BackendSummary. */
+  resolveOpenCodeCatalogSummary?: () => {
+    openCodeModelProviders: OpenCodeModelProviderCatalogState[];
+    openCodeSkippedKeys: OpenCodeSkippedVaultKey[];
+  };
   readAntigravityUsage?: typeof readAntigravityUsage;
   antigravityUsageRoot?: string;
   resolveAntigravityUsageAccountKey?: () => string | undefined;
@@ -1913,7 +1920,19 @@ export class AcpBackendAdapter {
           }
         : summary;
       const account = this.options.resolveQuotaAccountKey?.(agent.backendId);
-      summaries.push({ ...withStatus, ...this.quotaHolds.summary(agent.backendId, account) });
+      const openCodeCatalog = agent.registryId === "opencode"
+        ? this.options.resolveOpenCodeCatalogSummary?.()
+        : undefined;
+      summaries.push({
+        ...withStatus,
+        ...this.quotaHolds.summary(agent.backendId, account),
+        ...(openCodeCatalog?.openCodeModelProviders.length
+          ? { openCodeModelProviders: openCodeCatalog.openCodeModelProviders }
+          : {}),
+        ...(openCodeCatalog?.openCodeSkippedKeys.length
+          ? { openCodeSkippedKeys: openCodeCatalog.openCodeSkippedKeys }
+          : {}),
+      });
     }
     return summaries;
   }

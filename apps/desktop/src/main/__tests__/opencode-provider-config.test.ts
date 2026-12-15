@@ -7,6 +7,7 @@ import type { ChildProcess } from "node:child_process";
 import { apiKeySecretName, type ApiKeyRecord } from "@pwragent/shared/api-keys";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  buildOpenCodeCatalogSummary,
   buildOpenCodeProviderConfig,
   OPENCODE_CONFIG_SCHEMA_URL,
   OPENCODE_MATHOS_DEFAULT_BASE_URL,
@@ -574,7 +575,7 @@ describe("opencode-provider-config", () => {
     await transport.connect();
     try {
       expect(bridgeStarted).toBe(true);
-      expect(capturedEnv?.PATH?.startsWith(`${bundledToolsDir}:`)).toBe(true);
+      expect(capturedEnv?.PATH?.startsWith(`${bundledToolsDir}${path.delimiter}`)).toBe(true);
       expect(capturedEnv?.[TOKEN_MISER_BRIDGE_DESCRIPTOR_ENV]).toBe("/tmp/pwragent-test-bridge.json");
       const configPath = capturedEnv?.OPENCODE_CONFIG;
       expect(configPath).toBeTruthy();
@@ -954,5 +955,105 @@ describe("opencode-provider-config", () => {
       await client.dispose();
       db.close();
     }
+  });
+
+  it("builds in-memory OpenCode catalog summaries combining configured providers, standalone vault entries, and skipped keys", () => {
+    const summary = buildOpenCodeCatalogSummary({
+      providers: [
+        { id: "refuseless", name: "Refuseless", baseUrl: "https://api.refuseless.example/v1", apiKeyId: "ak_bound01" },
+      ],
+      codexCatalogStates: [
+        {
+          id: "refuseless",
+          name: "Refuseless",
+          status: "ready",
+          listedCount: 0,
+          discoveredCount: 14,
+          harnessSupport: "opencode-only",
+        },
+      ],
+      vaultRecords: [
+        {
+          id: "ak_bound01",
+          provider: "custom",
+          name: "Refuseless prod",
+          baseUrl: "https://api.refuseless.example/v1",
+          fingerprint: "sk-…0001",
+          valueSha256Prefix: "11111111",
+          allowedFeatures: ["codex_model_provider"],
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+        {
+          id: "ak_mathos01",
+          provider: "mathos",
+          name: "MathOS personal",
+          fingerprint: "nuc_…0002",
+          valueSha256Prefix: "22222222",
+          allowedFeatures: ["codex_model_provider"],
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+        {
+          id: "ak_mathos02",
+          provider: "mathos",
+          name: "MathOS work",
+          fingerprint: "nuc_…0003",
+          valueSha256Prefix: "33333333",
+          allowedFeatures: ["codex_model_provider"],
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+        {
+          id: "ak_nobase01",
+          provider: "custom",
+          name: "LM Studio",
+          fingerprint: "sk-…0004",
+          valueSha256Prefix: "44444444",
+          allowedFeatures: ["codex_model_provider"],
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+        {
+          id: "ak_anth01",
+          provider: "anthropic",
+          name: "Anthropic main",
+          fingerprint: "sk-…0005",
+          valueSha256Prefix: "55555555",
+          allowedFeatures: ["codex_model_provider"],
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+        },
+      ],
+      readStandaloneState: (baseUrl) =>
+        baseUrl === OPENCODE_MATHOS_DEFAULT_BASE_URL
+          ? { status: "ready", discoveredCount: 6, readAt: 1_700_000_000_000 }
+          : { status: "pending" },
+    });
+
+    expect(summary.openCodeModelProviders).toEqual([
+      expect.objectContaining({
+        id: "refuseless",
+        label: "OC Refuseless",
+        source: "provider",
+        status: "ready",
+        discoveredCount: 14,
+        harnessSupport: "opencode-only",
+      }),
+      expect.objectContaining({
+        id: "mathos",
+        label: "OC MathOS personal",
+        source: "vault",
+        apiKeyId: "ak_mathos01",
+        apiKeyName: "MathOS personal",
+        status: "ready",
+        discoveredCount: 6,
+      }),
+    ]);
+    expect(summary.openCodeSkippedKeys).toEqual([
+      { apiKeyName: "MathOS work", reason: "covered", coveredBy: "OC MathOS personal" },
+      { apiKeyName: "LM Studio", reason: "no-base-url" },
+      { apiKeyName: "Anthropic main", reason: "incompatible" },
+    ]);
   });
 });

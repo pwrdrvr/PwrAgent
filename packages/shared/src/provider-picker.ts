@@ -11,6 +11,7 @@ export {
 import type {
   BackendModelOption,
   CodexModelProviderCatalogState,
+  OpenCodeModelProviderCatalogState,
 } from "./contracts/backend";
 import type { AppServerBackendKind } from "./contracts/normalized-app-server";
 import type { DesktopProviderModelDefaults } from "./contracts/settings";
@@ -37,6 +38,7 @@ export type ProviderPickerBackend = {
   launchpadOptions?: { models?: readonly BackendModelOption[] };
   codexOpenAiProviderEnabled?: false;
   codexModelProviders?: readonly CodexModelProviderCatalogState[];
+  openCodeModelProviders?: readonly OpenCodeModelProviderCatalogState[];
 };
 
 export type ProviderPickerEntry = {
@@ -51,7 +53,7 @@ export type ProviderPickerEntry = {
   /** The models this entry offers. */
   models: BackendModelOption[];
   /** The owner's catalog state, when it reported one. */
-  catalog?: CodexModelProviderCatalogState;
+  catalog?: CodexModelProviderCatalogState | OpenCodeModelProviderCatalogState;
 };
 
 export function codexModelProviderPickerValue(providerId: string): string {
@@ -161,24 +163,30 @@ export function buildProviderPickerEntries(
     if (backend.kind === "acp:opencode") {
       const ownModels: BackendModelOption[] = [];
       const byProvider = new Map<string, ProviderPickerEntry>();
+      const openCodeProviderEntry = (id: string, label: string): ProviderPickerEntry => {
+        let entry = byProvider.get(id);
+        if (!entry) {
+          entry = {
+            value: openCodeModelProviderPickerValue(id),
+            backend: "acp:opencode",
+            openCodeProviderId: id,
+            label: formatOpenCodeProviderLabel(label),
+            models: [],
+          };
+          byProvider.set(id, entry);
+        }
+        return entry;
+      };
+      for (const state of backend.openCodeModelProviders ?? []) {
+        openCodeProviderEntry(state.id, state.label || state.name || state.id).catalog = state;
+      }
       for (const model of models) {
         const providerId = modelMenuEntryProviderId(model, "acp:opencode");
         if (!providerId) {
           ownModels.push(model);
           continue;
         }
-        let entry = byProvider.get(providerId);
-        if (!entry) {
-          entry = {
-            value: openCodeModelProviderPickerValue(providerId),
-            backend: "acp:opencode",
-            openCodeProviderId: providerId,
-            label: formatOpenCodeProviderLabel(model.providerLabel || providerId),
-            models: [],
-          };
-          byProvider.set(providerId, entry);
-        }
-        entry.models.push(model);
+        openCodeProviderEntry(providerId, model.providerLabel || providerId).models.push(model);
       }
       if (ownModels.length > 0 || byProvider.size === 0) {
         entries.push({ value: "acp:opencode", backend: "acp:opencode", models: ownModels });
@@ -242,7 +250,8 @@ export function partitionProviderPickerEntries(entries: readonly ProviderPickerE
   for (const entry of entries) {
     const out = (entry.codexModelProviderId
       && (entry.catalog?.status === "unavailable" || entry.models.length === 0))
-      || (entry.openCodeProviderId !== undefined && entry.models.length === 0);
+      || (entry.openCodeProviderId !== undefined
+        && (entry.catalog?.status === "unavailable" || entry.models.length === 0));
     (out ? unavailable : available).push(entry);
   }
   return { available, unavailable };
@@ -292,6 +301,10 @@ export function openCodeModelProviderLabels(
 ): Map<string, string> {
   const labels = new Map<string, string>();
   const opencode = backends?.find((backend) => backend.kind === "acp:opencode");
+  for (const state of opencode?.openCodeModelProviders ?? []) {
+    const label = state.label || formatOpenCodeProviderLabel(state.name || state.id);
+    labels.set(state.id, label);
+  }
   for (const model of opencode?.launchpadOptions?.models ?? []) {
     const providerId = modelMenuEntryProviderId(model, "acp:opencode");
     if (providerId && !labels.has(providerId)) {
@@ -311,6 +324,8 @@ export function findOpenCodeModelProviderLabel(
   providerId: string,
 ): string | undefined {
   const opencode = backends?.find((backend) => backend.kind === "acp:opencode");
+  const state = opencode?.openCodeModelProviders?.find((candidate) => candidate.id === providerId);
+  if (state) return state.label || formatOpenCodeProviderLabel(state.name || state.id);
   const model = opencode?.launchpadOptions?.models?.find(
     (candidate) => modelMenuEntryProviderId(candidate, "acp:opencode") === providerId,
   );
@@ -319,17 +334,68 @@ export function findOpenCodeModelProviderLabel(
 
 /**
  * The line under an OpenCode third-party provider's picker entry, and whether
- * the entry can be chosen.
+ * the entry can be chosen. Mirrors `describeCodexModelProviderEntry` with
+ * OpenCode wording and explicit 401/403 key-rejection guidance.
  */
 export function describeOpenCodeModelProviderEntry(entry: ProviderPickerEntry): {
   description: string;
   disabled: boolean;
+  tooltip?: string;
 } {
   const count = entry.models.length;
-  if (count === 0) {
-    return { description: "No models. List one in Settings.", disabled: true };
+  const catalog = entry.catalog;
+  if (codexModelProviderOffline(catalog)) {
+    const name = entry.label ?? formatOpenCodeProviderLabel(catalog!.name);
+    const reason = `${name} did not answer (${catalog!.error!.replace(/\.$/u, "")}).`;
+    return count === 0
+      ? {
+        description: "Runs on OpenCode · offline",
+        disabled: true,
+        tooltip: `${reason} Start it, or add a model under Settings → OpenCode → Model providers.`,
+      }
+      : {
+        description: `Runs on OpenCode · ${countModels(count)} · offline`,
+        disabled: false,
+        tooltip: `${reason} Its models listed in Settings are still offered.`,
+      };
   }
-  return { description: `Runs on OpenCode · ${countModels(count)}`, disabled: false };
+  if (count === 0) {
+    const proxyRejected = catalog?.status === "unavailable"
+      && catalog.error !== undefined
+      && /^HTTP 403\b/u.test(catalog.error)
+      && /model key proxy/iu.test(catalog.error);
+    const authMatch = !proxyRejected
+      && catalog?.status === "unavailable"
+      && catalog.error !== undefined
+      ? /^HTTP (401|403)\b/u.exec(catalog.error)
+      : null;
+    if (authMatch) {
+      return {
+        description: `Key rejected (HTTP ${authMatch[1]}). Fix it in Settings.`,
+        disabled: true,
+        tooltip: catalog!.error,
+      };
+    }
+    return {
+      description: catalog?.status === "unavailable" && catalog.error
+        ? proxyRejected
+          ? "No models. The host proxy refused this Outpost's token (HTTP 403)."
+          : `No models. Catalog unavailable: ${catalog.error}`
+        : catalog?.status === "pending"
+          ? "No models yet. Reading its catalog."
+          : "No models. Add one under Settings → OpenCode → Model providers.",
+      disabled: true,
+      ...(proxyRejected
+        ? {
+            tooltip: `${catalog.error} This Outpost's placeholder token doesn't match the host's, or the host hasn't granted it access. Fix it on the host under Settings → Federation → Outpost model access.`,
+          }
+        : {}),
+    };
+  }
+  const suffix = catalog?.status === "unavailable"
+    ? " · catalog unavailable"
+    : catalog?.truncated ? " (more not loaded)" : "";
+  return { description: `Runs on OpenCode · ${countModels(count)}${suffix}`, disabled: false };
 }
 
 function countModels(count: number): string {
@@ -417,24 +483,28 @@ export function describeCodexModelProviderEntry(entry: ProviderPickerEntry): {
 }
 
 /**
- * A note under the Model menu when a provider's catalog is incomplete,
- * or undefined when it is whole.
+ * A note under the Model menu when a Codex or OpenCode model provider's
+ * catalog is incomplete, or undefined when it is whole.
  */
-export function codexModelProviderCatalogNote(
-  catalog: CodexModelProviderCatalogState | undefined,
+export function modelProviderCatalogNote(
+  catalog: CodexModelProviderCatalogState | OpenCodeModelProviderCatalogState | undefined,
 ): string | undefined {
   if (!catalog) return undefined;
+  const displayName = "label" in catalog && catalog.label ? catalog.label : catalog.name;
   if (codexModelProviderOffline(catalog)) {
-    return `${catalog.name} is offline. Showing the models listed in Settings.`;
+    return `${displayName} is offline. Showing the models listed in Settings.`;
   }
   if (catalog.status === "unavailable") {
     return `Catalog unavailable${catalog.error ? `: ${catalog.error}` : ""}. Showing the models listed in Settings.`;
   }
   if (catalog.truncated) {
-    return `${catalog.name} lists more models than PwrAgent loads. Showing the first ${countModels(catalog.discoveredCount ?? 0)}.`;
+    return `${displayName} lists more models than PwrAgent loads. Showing the first ${countModels(catalog.discoveredCount ?? 0)}.`;
   }
   return undefined;
 }
+
+/** Backwards-compatible alias for `modelProviderCatalogNote`. */
+export const codexModelProviderCatalogNote = modelProviderCatalogNote;
 
 /**
  * The provider a thread runs on, as one comparable string: its backend kind,

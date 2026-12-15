@@ -533,8 +533,18 @@ export function SettingsScreen(props: {
         }
         const agent = agents.get(page.key);
         if (agent) {
+          const openCodeBackend = agent.registryId === "opencode"
+            ? props.cachedBackends?.find((backend) => backend.kind === "acp:opencode")
+            : undefined;
           const status = acpSetupStatus(agent, {
             enabled: acpAgentEnabledInSnapshot(snapshot, agent.registryId),
+            registryId: agent.registryId,
+            ...(openCodeBackend
+              ? {
+                  openCodeProviders: openCodeBackend.openCodeModelProviders,
+                  openCodeModelCount: openCodeBackend.launchpadOptions?.models?.length,
+                }
+              : {}),
           });
           return { ...page, dot: status.dot, ...(status.navChip ? { chip: status.navChip } : {}) };
         }

@@ -9,6 +9,7 @@ import {
   type ApiKeyProvider,
   type DesktopApiKeySnapshotEntry,
 } from "@pwragent/shared/api-keys";
+import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type {
   DesktopSettingsSnapshot,
   TestApiKeyResponse,
@@ -147,6 +148,7 @@ function expiryBadge(entry: DesktopApiKeySnapshotEntry): { label: string; kind: 
  */
 export function ApiKeysScreen(props: {
   snapshot: DesktopSettingsSnapshot;
+  backends?: readonly BackendSummary[];
   desktopApi?: DesktopApi;
   saving: boolean;
   onApplySnapshot: (snapshot: DesktopSettingsSnapshot) => void;
@@ -155,6 +157,16 @@ export function ApiKeysScreen(props: {
     () => props.snapshot.apiKeys?.keys ?? [],
     [props.snapshot.apiKeys?.keys],
   );
+  const standaloneOpenCodeLabelByKeyId = useMemo(() => {
+    const map = new Map<string, string>();
+    const opencode = props.backends?.find((backend) => backend.kind === "acp:opencode");
+    for (const provider of opencode?.openCodeModelProviders ?? []) {
+      if (provider.source === "vault" && provider.apiKeyId) {
+        map.set(provider.apiKeyId, provider.label);
+      }
+    }
+    return map;
+  }, [props.backends]);
   const legacyEntries = useMemo(
     () => collectLegacySlotEntries(props.snapshot),
     [props.snapshot],
@@ -321,6 +333,7 @@ export function ApiKeysScreen(props: {
             title={meta.label}
             sectionId={`api-keys-provider-${provider}`}
             chip={String(entries.length)}
+            searchKeywords={["opencode", "OC", "chat completions", "model providers"]}
           >
             <div className="api-keys-list">
               {entries.map((entry) => {
@@ -434,6 +447,14 @@ export function ApiKeysScreen(props: {
                           );
                         })
                       )}
+                      {standaloneOpenCodeLabelByKeyId.has(entry.id) ? (
+                        <span
+                          className="api-key-chip"
+                          title="Live standalone OpenCode provider derived from this API key"
+                        >
+                          {standaloneOpenCodeLabelByKeyId.get(entry.id)}
+                        </span>
+                      ) : null}
                     </div>
 
                     {entry.lastAuthError ? (

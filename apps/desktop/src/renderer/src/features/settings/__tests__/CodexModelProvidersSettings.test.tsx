@@ -14,7 +14,12 @@ import type {
 import type { DesktopSettingsSnapshot } from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { chooseSelectOption } from "../../../test/select";
-import { CodexModelProvidersSettings, slugifyProviderId } from "../CodexModelProvidersSettings";
+import {
+  CodexModelProvidersSettings,
+  ModelProvidersSettings,
+  slugifyProviderId,
+} from "../CodexModelProvidersSettings";
+import { describeProviderDefaultsStrip } from "../ModelsSettings";
 
 afterEach(cleanup);
 
@@ -874,5 +879,247 @@ describe("CodexModelProvidersSettings", () => {
   it("derives an id from a name", () => {
     expect(slugifyProviderId("Refuseless AI")).toBe("refuseless-ai");
     expect(slugifyProviderId("42 Bonsai!")).toBe("bonsai");
+  });
+
+  it("renders OpenCode harness mode with OC rows, vault rows, Make a provider, skipped keys, and no Outposts", async () => {
+    const onSave = vi.fn(async () => true);
+    const onRefresh = vi.fn(async () => undefined);
+    const onManageApiKeys = vi.fn();
+    const onReplaceVaultKey = vi.fn();
+    const testCodexModelProvider = vi.fn(async () => ({
+      models: { ok: true, count: 14 },
+      responses: { ok: false, model: "refuseless-r2", error: "HTTP 404" },
+      chatCompletions: { ok: true, model: "refuseless-r2", latencyMs: 640, reasoningContent: true },
+      latencyMs: 212,
+    }));
+    const openCodeBackend: BackendSummary = {
+      kind: "acp:opencode",
+      label: "OpenCode",
+      available: true,
+      capabilities: {} as BackendSummary["capabilities"],
+      methods: {} as BackendSummary["methods"],
+      executionModes: [],
+      openCodeModelProviders: [
+        {
+          id: "refuseless",
+          name: "Refuseless",
+          label: "OC Refuseless",
+          source: "provider",
+          status: "ready",
+          listedCount: 1,
+          discoveredCount: 14,
+          baseUrl: "https://api.refuseless.example/v1",
+        },
+        {
+          id: "mathos",
+          name: "MathOS",
+          label: "OC MathOS",
+          source: "vault",
+          apiKeyId: "ak_mathos01",
+          apiKeyName: "MathOS personal",
+          baseUrl: "https://os.openmathmodel.org/v1",
+          status: "ready",
+          listedCount: 0,
+          discoveredCount: 6,
+        },
+        {
+          id: "openrouter",
+          name: "OpenRouter",
+          label: "OC OpenRouter",
+          source: "vault",
+          apiKeyId: "ak_or01",
+          apiKeyName: "OpenRouter personal",
+          baseUrl: "https://openrouter.ai/api/v1",
+          status: "unavailable",
+          listedCount: 0,
+          error: "HTTP 401 Unauthorized",
+        },
+      ],
+      openCodeSkippedKeys: [
+        { apiKeyName: "Work OpenRouter", reason: "covered", coveredBy: "OC OpenRouter" },
+        { apiKeyName: "LM Studio", reason: "no-base-url" },
+        { apiKeyName: "Anthropic main", reason: "incompatible" },
+      ],
+    };
+    const snapshot = {
+      federation: { memberRole: { value: "full" }, mode: { value: "dual" }, outpostModelProxies: [] },
+      secretStorage: { available: true, backend: "safeStorage", encrypted: true },
+      apiKeys: {
+        keys: [
+          {
+            id: "ak_mathos01",
+            provider: "mathos",
+            name: "MathOS personal",
+            fingerprint: "nuc_…0001",
+            valueSha256Prefix: "11111111",
+            allowedFeatures: ["codex_model_provider"],
+            createdAt: "2026-01-01T00:00:00.000Z",
+            updatedAt: "2026-01-01T00:00:00.000Z",
+            secretStored: true,
+            boundFeatures: [],
+          },
+        ],
+        legacySlots: {
+          audioTranscription: false,
+          openaiDecisions: false,
+          decisionJev: false,
+          decisionLocal: false,
+          researchMathos: false,
+          codexModelProviderIds: [],
+        },
+      },
+      models: { codex: { providers: [refuseless] } },
+    } as unknown as DesktopSettingsSnapshot;
+    const desktopApi = {
+      readFederationHealth: async () => ({ health: { peers: [], outpostModelProxies: [] } }),
+      testCodexModelProvider,
+    } as unknown as DesktopApi;
+
+    render(
+      <ModelProvidersSettings
+        harness="opencode"
+        backends={[openCodeBackend]}
+        desktopApi={desktopApi}
+        snapshot={snapshot}
+        providers={[refuseless]}
+        saving={false}
+        onManageApiKeys={onManageApiKeys}
+        onReplaceVaultKey={onReplaceVaultKey}
+        onRefresh={onRefresh}
+        onSave={onSave}
+      />,
+    );
+
+    expect(screen.getByText("OC Refuseless")).toBeInTheDocument();
+    expect(screen.getByText("OC MathOS")).toBeInTheDocument();
+    expect(screen.getByText("OC OpenRouter")).toBeInTheDocument();
+    expect(screen.getByText("Keys not used")).toBeInTheDocument();
+    expect(screen.getByText("Work OpenRouter")).toBeInTheDocument();
+    expect(screen.getByText("LM Studio")).toBeInTheDocument();
+    expect(screen.getByText("Anthropic main")).toBeInTheDocument();
+    expect(screen.getByText("Codex or OpenCode?")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Manage API keys" }));
+    expect(onManageApiKeys).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Replace key…" }));
+    expect(onReplaceVaultKey).toHaveBeenCalledWith("ak_or01");
+
+    // Promote vault row into a full provider draft; Outposts stays hidden on OpenCode.
+    fireEvent.click(screen.getByRole("button", { name: "Make a provider" }));
+    expect(screen.getByRole("textbox", { name: "Provider name" })).toHaveValue("MathOS");
+    expect(screen.getByRole("textbox", { name: "Base URL" })).toHaveValue("https://os.openmathmodel.org/v1");
+    expect(screen.queryByText("Share with Outposts")).not.toBeInTheDocument();
+
+    // Connection test displays /chat/completions and verdict line.
+    fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+    await waitFor(() => expect(screen.getByText(/reasoning_content streamed/u)).toBeInTheDocument());
+    expect(screen.getByText("/chat/completions")).toBeInTheDocument();
+    expect(screen.getByText(/Works on OpenCode as OC MathOS/u)).toBeInTheDocument();
+  });
+
+  it("shows vault-only OpenCode keys help line and harness chip on Codex screen", () => {
+    const codexBackend: BackendSummary = {
+      kind: "codex",
+      label: "Codex",
+      available: true,
+      capabilities: {} as BackendSummary["capabilities"],
+      methods: {} as BackendSummary["methods"],
+      executionModes: [],
+      codexModelProviders: [
+        {
+          id: "refuseless",
+          name: "Refuseless",
+          status: "ready",
+          listedCount: 1,
+          discoveredCount: 14,
+          harnessSupport: "opencode-only",
+        },
+      ],
+    };
+    const openCodeBackend: BackendSummary = {
+      kind: "acp:opencode",
+      label: "OpenCode",
+      available: true,
+      capabilities: {} as BackendSummary["capabilities"],
+      methods: {} as BackendSummary["methods"],
+      executionModes: [],
+      openCodeModelProviders: [
+        {
+          id: "mathos",
+          name: "MathOS",
+          label: "OC MathOS",
+          source: "vault",
+          status: "ready",
+          listedCount: 0,
+          discoveredCount: 6,
+        },
+      ],
+    };
+    renderSettings([refuseless], undefined, [codexBackend, openCodeBackend]);
+    expect(screen.getByText("OpenCode only")).toBeInTheDocument();
+    expect(screen.getByText(/1 API key runs only on OpenCode: OC MathOS/u)).toBeInTheDocument();
+  });
+
+  it("describes per-provider defaults and +N with own defaults in ProviderDefaultsStrip", () => {
+    const openCodeBackend: BackendSummary = {
+      kind: "acp:opencode",
+      label: "OpenCode",
+      available: true,
+      capabilities: {} as BackendSummary["capabilities"],
+      methods: {} as BackendSummary["methods"],
+      executionModes: [
+        { mode: "auto", label: "Auto", available: true },
+        { mode: "default", label: "Default", available: true },
+      ],
+      launchpadOptions: {
+        models: [
+          { id: "refuseless/r2", label: "refuseless-r2", providerId: "refuseless", providerLabel: "OC Refuseless" },
+          { id: "mathos/m1", label: "mathos-1", providerId: "mathos", providerLabel: "OC MathOS" },
+          { id: "openrouter/m2", label: "or-2", providerId: "openrouter", providerLabel: "OC OpenRouter" },
+        ],
+      },
+      openCodeModelProviders: [
+        { id: "refuseless", name: "Refuseless", label: "OC Refuseless", source: "provider", status: "ready", listedCount: 0, discoveredCount: 1 },
+        { id: "mathos", name: "MathOS", label: "OC MathOS", source: "vault", status: "ready", listedCount: 0, discoveredCount: 1 },
+        { id: "openrouter", name: "OpenRouter", label: "OC OpenRouter", source: "vault", status: "ready", listedCount: 0, discoveredCount: 1 },
+      ],
+    };
+
+    expect(
+      describeProviderDefaultsStrip({
+        backendKind: "acp:opencode",
+        backends: [openCodeBackend],
+        defaults: {
+          "opencode-provider:refuseless": {
+            model: "refuseless/r2",
+            reasoningEffortsByModel: { "refuseless/r2": "high" },
+          },
+          "opencode-provider:mathos": {
+            model: "mathos/m1",
+            reasoningEffortsByModel: {},
+          },
+          "opencode-provider:openrouter": {
+            model: "openrouter/m2",
+            reasoningEffortsByModel: {},
+          },
+        },
+      }),
+    ).toEqual([
+      "OC Refuseless",
+      "refuseless-r2",
+      "high effort",
+      "+2 with own defaults",
+    ]);
+
+    expect(
+      describeProviderDefaultsStrip({
+        backendKind: "acp:opencode",
+        backends: [openCodeBackend],
+        defaults: {},
+      }),
+    ).toEqual([
+      "OpenCode · built-in default model",
+    ]);
   });
 });

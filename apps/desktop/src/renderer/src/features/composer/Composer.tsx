@@ -20,7 +20,8 @@ import {
 } from "@pwragent/shared/codex-speed";
 import {
   buildProviderPickerEntries,
-  codexModelProviderCatalogNote,
+  modelProviderCatalogNote,
+  openCodeProviderIdOfModel,
   parseProviderPickerValue,
   providerPickerValue,
 } from "@pwragent/shared/provider-picker";
@@ -12560,13 +12561,20 @@ function useComposerController(props: ComposerProps) {
     const scopedCodexProviderId = backend?.kind === "codex"
       ? codexProviderIdOfModel(launchpadModelScope?.model ?? (props.launchpad ? undefined : props.thread?.model))
       : undefined;
+    const scopedOpenCodeProviderId = backend?.kind === "acp:opencode"
+      ? openCodeProviderIdOfModel(launchpadModelScope?.model ?? (props.launchpad ? undefined : props.thread?.model))
+      : undefined;
     const modelMenuFootnote = [
       threadModelMenuFootnote,
       scopedCodexProviderId
-        ? codexModelProviderCatalogNote(
+        ? modelProviderCatalogNote(
             backend?.codexModelProviders?.find((state) => state.id === scopedCodexProviderId),
           )
-        : undefined,
+        : scopedOpenCodeProviderId
+          ? modelProviderCatalogNote(
+              backend?.openCodeModelProviders?.find((state) => state.id === scopedOpenCodeProviderId),
+            )
+          : undefined,
     ].filter(Boolean).join(" ") || undefined;
     // Backends we can hand a review to. `reviewRunner` doubles as the feature
     // probe for reviewer overrides: an instance that predates them never sets
