@@ -19,13 +19,13 @@ export function collectionDelta<T>(prior: readonly T[], next: readonly T[], hash
 export function applyCollectionDelta<T>(prior: readonly T[], ops: readonly DeltaOp<T>[]): Pwf3IpcResult<T[]> {
   const used = new Set<number>();
   const value: T[] = [];
-  if (!Array.isArray(ops)) return failure();
+  if (!Array.isArray(prior) || !Array.isArray(ops)) return failure();
   for (const op of ops) {
     if (op?.kind === "Insert" && op.item !== undefined) {
       value.push(op.item);
     } else if (op?.kind === "Keep") {
       const i = op.prior_idx;
-      if (!Number.isInteger(i) || i < 0 || i > 65535 || i >= prior.length || used.has(i)) return failure();
+      if (!Number.isInteger(i) || i < 0 || i > 65535 || i >= prior.length || !Object.hasOwn(prior, i) || used.has(i)) return failure();
       used.add(i);
       value.push(prior[i]);
     } else {

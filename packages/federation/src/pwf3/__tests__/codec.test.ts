@@ -156,3 +156,12 @@ it("bounds page metadata and encodes one row per admission", () => {
   expect(Pwf3Codec.encodeCollectionPage([], () => ({ ...metadata, string_table: ["x".repeat(4096)] })))
     .toEqual(tooLarge);
 });
+
+it("rejects sparse baseline references and duplicate table entries", () => {
+  expect(applyCollectionDelta(new Array<number>(1), [{ kind: "Keep", prior_idx: 0 }])).toEqual(failure());
+  const result = Pwf3Codec.encodeCollectionPage([], () => ({
+    collection_rev: Buffer.alloc(32), range_rev: Buffer.alloc(32), resume_seq: 0n,
+    baseline_token: Buffer.alloc(16), string_table: ["dup", "dup"],
+  }));
+  expect(result).toEqual(failure(WireErrorCode.ERR_INVALID_REQUEST));
+});

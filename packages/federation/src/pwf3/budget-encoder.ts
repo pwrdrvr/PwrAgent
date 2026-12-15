@@ -60,7 +60,10 @@ export function encodeCollectionPage(
       check(meta.total_hint >= 0);
       suffix.push(encodeCbor(8), encodeCbor(meta.total_hint));
     }
-    if (meta.string_table) suffix.push(encodeCbor(9), encodeCbor(meta.string_table));
+    if (meta.string_table) {
+      check(new Set(meta.string_table).size === meta.string_table.length);
+      suffix.push(encodeCbor(9), encodeCbor(meta.string_table));
+    }
     const map = Buffer.from([160 + 6 + suffix.length / 2]);
     const overhead = [...prefix, ...suffix].reduce((sum, part) => sum + part.length, PWF3_HEADER_BYTES + 1);
     if (overhead > headroom) return failure(WireErrorCode.ERR_FRAME_TOO_LARGE);
