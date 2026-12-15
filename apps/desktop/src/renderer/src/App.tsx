@@ -11,6 +11,7 @@ import { AgentThreadRenameNotice } from "./features/notifications/AgentThreadRen
 import { CloudflareSignInNotice, CLOUDFLARE_SIGN_IN_NOTICE_ID } from "./features/notifications/CloudflareSignInNotice";
 import { CodexAuthProfileLoginDialog } from "./features/settings/CodexAuthProfileSelect";
 import { FactoryReturnBar } from "./features/settings/FactoryReturnBar";
+import { SettingsSheet } from "./features/settings/SettingsSheet";
 import { XrayMode } from "./features/navigation/XrayBadge";
 import { ThreadRowDensityContext } from "./features/navigation/thread-row-density";
 import { navigationIdentityFromThreadKey } from "./lib/navigation-query-state";
@@ -607,7 +608,7 @@ function DesktopAppShell(props: {
   const {
     mainView, layerRef, layerView, setMainView, registerSettingsLeaveGuard,
     settingsInitialSection, settingsInitialSubsection, profileCreateRequested, setProfileCreateRequested, clearProfileCreateRequest, openSettingsSection,
-    settingsOpenRequest, openSettingsTarget, openSettingsSearch,
+    settingsOpenRequest, openSettingsTarget, openSettingsSearch, settingsResumeMemory,
   } = useMainView();
   const settingsSnapshot = props.settings.snapshot;
   const jumpPaletteSettings = useMemo((): JumpPaletteSettingsSource => ({
@@ -5099,7 +5100,7 @@ function DesktopAppShell(props: {
           </main>
 
           {mainView === "settings" ? (
-            <div ref={layerRef} className="app-shell__settings-layer" tabIndex={-1}>
+            <SettingsSheet layerRef={layerRef} onClose={() => setMainView("thread")}>
               <Suspense fallback={null}>
                 <LazySettingsScreen
                   appearanceController={props.appearanceController}
@@ -5112,6 +5113,8 @@ function DesktopAppShell(props: {
                   initialSection={settingsInitialSection}
                   initialSubsection={settingsInitialSubsection}
                   openRequest={settingsOpenRequest}
+                  presentation="sheet"
+                  resume={settingsResumeMemory}
                   pendingGuidedSetup={settingsDeepLink.pendingGuidedSetup}
                   profileCreateRequested={profileCreateRequested}
                   profiles={profiles}
@@ -5132,7 +5135,7 @@ function DesktopAppShell(props: {
                   }}
                 />
               </Suspense>
-            </div>
+            </SettingsSheet>
           ) : null}
 
           {mainView === "automations" ? (
@@ -6089,6 +6092,7 @@ function useMainView() {
     openSettingsSection,
     openSettingsTarget,
     openSettingsSearch,
+    resumeMemory: settingsResumeMemory,
   } = useSettingsRouteRequests(showSettings);
   // Profiles → New Profile… asks Settings → Profiles to open its create form.
   // A one-shot flag rather than a route: ProfilesSettings clears it once the
@@ -6108,7 +6112,7 @@ function useMainView() {
   }, [mainView]);
   return { mainView, layerRef, layerView, setMainView, registerSettingsLeaveGuard,
     settingsInitialSection, settingsInitialSubsection, profileCreateRequested, setProfileCreateRequested, clearProfileCreateRequest, openSettingsSection,
-    settingsOpenRequest, openSettingsTarget, openSettingsSearch,
+    settingsOpenRequest, openSettingsTarget, openSettingsSearch, settingsResumeMemory,
   };
 }
 

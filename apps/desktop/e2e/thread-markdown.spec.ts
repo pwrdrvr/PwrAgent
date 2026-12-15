@@ -70,7 +70,7 @@ test("renders transcript Markdown in both modes through one Electron launch", as
       expect(initial.hasChunk()).toBe(false);
       await toggle.click();
       await expect(toggle).toBeChecked();
-      await nav.getByRole("button", { name: /Exit Settings/i }).click();
+      await nav.page().getByRole("button", { name: /Exit Settings/i }).click();
       await expect(nav).toBeHidden();
       await assertMode("incremental");
       await expect.poll(initial.hasChunk).toBe(true);

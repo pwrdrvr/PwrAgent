@@ -1,5 +1,6 @@
 import { useCallback, useRef, useState } from "react";
 import type { SettingsSection } from "./settings-nav";
+import { createSettingsResumeMemory } from "./settings-resume";
 import type { SettingsOpenRequest, SettingsSearchTarget } from "./settings-search";
 
 /**
@@ -7,7 +8,8 @@ import type { SettingsOpenRequest, SettingsSearchTarget } from "./settings-searc
  * screen it opens at, and what the jump palette asked it to do on arrival.
  * Each open writes all three together, so a deep link never carries an
  * earlier link's sub screen into another section, and a later visit never
- * replays an earlier reveal or query.
+ * replays an earlier reveal or query. An open with no section resumes where
+ * the operator left Settings in this window (`settings-resume.ts`).
  */
 export function useSettingsRouteRequests(showSettings: () => void) {
   // Initial section for SettingsScreen — non-undefined when navigation
@@ -20,6 +22,8 @@ export function useSettingsRouteRequests(showSettings: () => void) {
   const [initialSubsection, setInitialSubsection] = useState<string>();
   const [openRequest, setOpenRequest] = useState<SettingsOpenRequest>();
   const requestIdRef = useRef(0);
+  // Outlives the screen, which unmounts on close.
+  const [resumeMemory] = useState(createSettingsResumeMemory);
 
   const openSettingsSection = useCallback(
     (section: SettingsSection | undefined, subsection?: string) => {
@@ -59,5 +63,6 @@ export function useSettingsRouteRequests(showSettings: () => void) {
     openSettingsSection,
     openSettingsTarget,
     openSettingsSearch,
+    resumeMemory,
   };
 }

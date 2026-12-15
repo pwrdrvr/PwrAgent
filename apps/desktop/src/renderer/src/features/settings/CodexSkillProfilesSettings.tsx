@@ -8,6 +8,7 @@ import type { NavigationDirectorySummary, NavigationThreadSummary } from "@pwrag
 import type { AppServerSkillOrigin, AppServerSkillSummary } from "@pwragent/shared/contracts/normalized-app-server";
 import { withSkillOrigins } from "@pwragent/shared/skill-origin";
 import type { DesktopApi } from "../../lib/desktop-api";
+import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import { SkillOriginChip } from "../composer/SkillOriginChip";
 import { SettingsField, SettingsSection } from "./SettingsLayout";
 import { SettingsPathRow } from "./SettingsPathRow";
@@ -182,6 +183,14 @@ function SkillProfileEditor(props: {
   useEffect(() => {
     if (deleting) keepButton.current?.focus();
   }, [deleting]);
+  // Escape in the delete prompt keeps the profile. A layer, so the Settings
+  // sheet around the editor does not close too.
+  const deletePromptRef = useRef<HTMLDivElement>(null);
+  useDismissableLayer({
+    open: deleting && props.saved !== undefined,
+    surfaceRef: deletePromptRef,
+    onDismiss: () => setDeleting(false),
+  });
   const hidden = useMemo(() => new Set(JSON.parse(draft.values.hidden) as string[]), [draft.values.hidden]);
   const toggleNames = (names: readonly string[], checked: boolean) => {
     const next = new Set(hidden);
@@ -304,9 +313,7 @@ function SkillProfileEditor(props: {
       )}
       {error ? <p role="alert" className="settings-row__error">Couldn’t save. {error}</p> : null}
       {deleting && props.saved ? (
-        <div className="skill-profile-editor__footer" onKeyDown={(event) => {
-          if (event.key === "Escape") { event.stopPropagation(); setDeleting(false); }
-        }}>
+        <div ref={deletePromptRef} className="skill-profile-editor__footer">
           <p>Delete {props.saved.name}? New threads can’t pick it. {previewCount
             ? `${previewCount} threads shown here keep hiding the same skills.`
             : "Threads started with it keep their saved skill list."}</p>

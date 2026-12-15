@@ -1432,6 +1432,7 @@ for (const { colorTheme, darkTheme, lightTheme, theme } of AUDIT_APPEARANCES) {
           await runAxe(app.window, "settings overlay");
 
           await settingsNav
+            .page()
             .getByRole("button", { name: /Exit Settings/i })
             .click();
           await expect(settingsNav).toBeHidden();
@@ -1467,6 +1468,7 @@ for (const { colorTheme, darkTheme, lightTheme, theme } of AUDIT_APPEARANCES) {
 
           await search.fill("");
           await settingsNav
+            .page()
             .getByRole("button", { name: /Exit Settings/i })
             .click();
           await expect(settingsNav).toBeHidden();
@@ -1500,6 +1502,7 @@ for (const { colorTheme, darkTheme, lightTheme, theme } of AUDIT_APPEARANCES) {
           await runAxe(app.window, "settings → updates");
 
           await settingsNav
+            .page()
             .getByRole("button", { name: /Exit Settings/i })
             .click();
           await expect(updateSettings).toBeHidden();
@@ -1523,6 +1526,7 @@ for (const { colorTheme, darkTheme, lightTheme, theme } of AUDIT_APPEARANCES) {
           await runAxe(app.window, "settings → messaging");
 
           await settingsNav
+            .page()
             .getByRole("button", { name: /Exit Settings/i })
             .click();
           await expect(messagingSettings).toBeHidden();
@@ -1552,6 +1556,7 @@ for (const { colorTheme, darkTheme, lightTheme, theme } of AUDIT_APPEARANCES) {
           await app.window.keyboard.press("Escape");
           await expect(guided).toBeHidden();
           await settingsNav
+            .page()
             .getByRole("button", { name: /Exit Settings/i })
             .click();
           await expect(settingsNav).toBeHidden();
@@ -1583,6 +1588,7 @@ for (const { colorTheme, darkTheme, lightTheme, theme } of AUDIT_APPEARANCES) {
 
           await keyboardSettings.getByRole("button", { name: "Cancel" }).click();
           await settingsNav
+            .page()
             .getByRole("button", { name: /Exit Settings/i })
             .click();
           await expect(keyboardSettings).toBeHidden();

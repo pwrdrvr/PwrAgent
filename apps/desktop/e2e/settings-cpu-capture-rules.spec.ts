@@ -61,8 +61,7 @@ test("keeps independent CPU capture rules across edits, toggles and Settings reo
     await expect(spikeThreshold).toBeDisabled();
     await expect(rules.getByRole("combobox", { name: "Slow burn duration", exact: true }))
       .toHaveText("4 s · 2 samples");
-    await page.getByRole("navigation", { name: "Settings sections" })
-      .getByRole("button", { name: /Exit Settings/i }).click();
+    await page.getByRole("button", { name: /Exit Settings/i }).click();
     await openRules();
     await expect(high).not.toBeChecked();
     await expect(slow).toBeChecked();

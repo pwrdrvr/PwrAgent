@@ -15846,6 +15846,70 @@ button.stack-display__thread,
   outline: none;
 }
 
+/* Settings as a sheet over the dimmed app (`SettingsSheet`): the thread and
+   sidebar stay in view behind it, so Settings reads as a layer stepped into,
+   not a different screen. A press on the dim closes it. The inset is the
+   operator's cue; it tightens at narrow windows so the pane keeps its room. */
+.app-shell__settings-layer.app-shell__settings-layer--sheet {
+  justify-content: center;
+  padding: 32px;
+  background: var(--scrim-strong);
+  -webkit-app-region: no-drag;
+}
+
+/* macOS draws the stoplights in the top band; the sheet starts below them
+   and the band stays a window drag region (`.settings-sheet__band`). */
+:root[data-platform="darwin"]:not([data-fullscreen="true"]) .app-shell__settings-layer--sheet {
+  padding-top: var(--chrome-band-h);
+}
+
+.settings-sheet__band {
+  display: none;
+}
+
+:root[data-platform="darwin"]:not([data-fullscreen="true"]) .settings-sheet__band {
+  display: block;
+  position: absolute;
+  top: 0;
+  right: 0;
+  left: 0;
+  height: var(--chrome-band-h);
+  -webkit-app-region: drag;
+}
+
+.settings-sheet {
+  display: flex;
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 1240px;
+  min-height: 0;
+  overflow: hidden;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--bg-app);
+  box-shadow: var(--shadow-popover);
+}
+
+.settings-sheet:focus {
+  outline: none;
+}
+
+/* Without the brand masthead the nav starts at the sheet's top edge. */
+.settings-sheet .settings-nav {
+  padding-top: 8px;
+}
+
+@media (max-width: 1199px) {
+  .app-shell__settings-layer.app-shell__settings-layer--sheet {
+    padding: 12px;
+  }
+
+  :root[data-platform="darwin"]:not([data-fullscreen="true"]) .app-shell__settings-layer--sheet {
+    padding-top: var(--chrome-band-h);
+  }
+}
+
 /* Focus rests here only between a ⌘K jump and the composer taking it
    (tabindex -1); a ring would trace the whole pane. */
 .app-main:focus {
@@ -17937,6 +18001,35 @@ button.stack-display__thread,
 .settings-titlebar .messaging-status-bar,
 .settings-titlebar .messaging-status-bar * {
   -webkit-app-region: no-drag;
+}
+
+/* The sheet's close button, right of the messaging status. Geometry and
+   states match the sidebar's toolbar buttons. */
+.settings-titlebar__close {
+  display: inline-flex;
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  align-items: center;
+  justify-content: center;
+  appearance: none;
+  cursor: pointer;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.settings-titlebar__close:hover {
+  background: var(--bg-panel-hover);
+  color: var(--text-primary);
+}
+
+.settings-titlebar__close:focus-visible {
+  background: var(--bg-panel-hover);
+  color: var(--text-primary);
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
 }
 
 .settings-titlebar__breadcrumb {
