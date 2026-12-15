@@ -564,6 +564,7 @@ type MarkdownRenderState = {
   openImage?: (image: AppServerThreadImagePart) => void;
   editorApplication?: EditorApplication;
   imagePartsByPath?: ReadonlyMap<string, AppServerThreadImagePart>;
+  imageBase?: string;
   skillsByPath: Map<string, AppServerSkillSummary & { path: string }>;
   skillsByToken: Map<string, AppServerSkillSummary & { path: string }>;
   sharedSkillNames: ReturnType<typeof findSharedSkillNames>;
@@ -1000,7 +1001,7 @@ const markdownComponents: Components = {
     return <hr className="transcript-message__rule" />;
   },
   img: function MarkdownImage(imageProps) {
-    const { desktopApi, readSource, imagePartsByPath, openImage } = useContext(MarkdownRenderContext)!;
+    const { desktopApi, readSource, imagePartsByPath, imageBase, openImage } = useContext(MarkdownRenderContext)!;
     const insideLink = useContext(MarkdownLinkContext);
     const altText = typeof imageProps.alt === "string" ? imageProps.alt : "";
     const rawSource = sourceForNode(readSource().markdownText, imageProps.node);
@@ -1010,8 +1011,8 @@ const markdownComponents: Components = {
     // An image the author placed renders where they placed it, a table cell
     // included, when main materialized it. It registers while rendered, so
     // the message's strip leaves it out.
-    const imagePart = findMarkdownLinkedImagePart(imagePartsByPath, href);
-    useRegisterPlacedImage(imagePart ? markdownImagePathFromHref(href) : undefined);
+    const imagePart = findMarkdownLinkedImagePart(imagePartsByPath, href, imageBase);
+    useRegisterPlacedImage(imagePart ? imagePartPlacementKey(imagePart) : undefined);
     const literalFallback = imagePart
       ? undefined
       : classifyMarkdownImageLiteralFallback(href, rawSource, imagePartsByPath);
@@ -1197,7 +1198,7 @@ const markdownComponents: Components = {
           className="thread-markdown__table"
           data-images={hastContainsImage(
             tableProps.node,
-            (src) => Boolean(findMarkdownLinkedImagePart(renderState.imagePartsByPath, src)),
+            (src) => Boolean(findMarkdownLinkedImagePart(renderState.imagePartsByPath, src, renderState.imageBase)),
           ) ? "true" : undefined}
           data-pin-first-col={pinRecommendation !== "none" ? pinRecommendation : undefined}
         >
@@ -1615,6 +1616,7 @@ export const ThreadMarkdown = memo(function ThreadMarkdown(props: ThreadMarkdown
     [effectiveDirectoryPathsKey],
   );
   const isRemote = props.fileViewerContext?.federationTarget?.scope === "remote";
+  const imageBase = markdownImageBase(props);
 
   const renderState = useMemo<MarkdownRenderState>(() => ({
     desktopApi: props.desktopApi,
@@ -1625,6 +1627,7 @@ export const ThreadMarkdown = memo(function ThreadMarkdown(props: ThreadMarkdown
     openImage,
     editorApplication,
     imagePartsByPath,
+    imageBase,
     skillsByPath,
     skillsByToken,
     sharedSkillNames,
@@ -1646,6 +1649,7 @@ export const ThreadMarkdown = memo(function ThreadMarkdown(props: ThreadMarkdown
     openImage,
     editorApplication,
     imagePartsByPath,
+    imageBase,
     skillsByPath,
     skillsByToken,
     sharedSkillNames,
@@ -1988,7 +1992,14 @@ function normalizeWindowsUncPath(filePath: string): string {
     : `//${host}/${share}`;
 }
 
-const normalizeMarkdownUrl: UrlTransform = (url) => normalizeMarkdownUrlValue(url);
+// Only the custom image component consumes these relative destinations. It
+// loads the owner's materialized part, never the Markdown URL itself.
+function normalizeMarkdownImageUrl(url: string): string {
+  return normalizeMarkdownUrlValue(url) || (relativeFileReference(url, undefined) ? url : "");
+}
+
+const normalizeMarkdownUrl: UrlTransform = (url, key, node) =>
+  key === "src" && node.tagName === "img" ? normalizeMarkdownImageUrl(url) : normalizeMarkdownUrlValue(url);
 
 function normalizeMarkdownUrlValue(url: string): string {
   const trimmed = url.trim();
@@ -2454,7 +2465,18 @@ function windowsMarkdownDestinationFromSource(source: string | undefined): strin
     : undefined;
 }
 
-function markdownImagePathFromHref(href: string): string | undefined {
+// A document resolves from its folder. In a thread, the project takes
+// precedence over other linked directories, as in transcriptRelativeLinkBase.
+export function markdownImageBase(
+  props: Pick<ThreadMarkdownProps, "relativeLinkBase" | "fileViewerContext" | "directoryPaths">,
+): string | undefined {
+  return props.relativeLinkBase
+    ?? props.fileViewerContext?.projectPath
+    ?? props.directoryPaths?.[0]
+    ?? props.fileViewerContext?.directoryPaths?.[0];
+}
+
+function markdownImagePathFromHref(href: string, relativeBase?: string): string | undefined {
   let imagePath = href;
   let isUnc = false;
   if (/^file:\/\//i.test(href)) {
@@ -2490,9 +2512,11 @@ function markdownImagePathFromHref(href: string): string | undefined {
   if (isUnc) {
     return normalizeWindowsUncPath(splitFileLineSuffix(imagePath.replace(/\\/g, "/")).path);
   }
-  return imagePath.startsWith("/")
-    ? normalizePosixPath(splitFileLineSuffix(imagePath).path)
-    : undefined;
+  if (imagePath.startsWith("/")) {
+    return normalizePosixPath(splitFileLineSuffix(imagePath).path);
+  }
+  const resolved = relativeBase ? relativeFileReference(href, relativeBase) : undefined;
+  return resolved ? splitFileLineSuffix(resolved).path : undefined;
 }
 
 function indexMarkdownImagePartsByPath(
@@ -2558,6 +2582,7 @@ export function imagePartPlacementKey(imagePart: AppServerThreadImagePart): stri
 export function findPlacedMarkdownImageKeys(
   texts: readonly string[],
   imageParts: AppServerThreadImagePart[] | undefined,
+  imageBase?: string,
 ): ReadonlySet<string> {
   // Cheap gates first: a streaming reply has no linked image parts yet, so it
   // returns here without scanning its text on every chunk.
@@ -2597,8 +2622,8 @@ export function findPlacedMarkdownImageKeys(
       const href = (image.type === "image"
         ? windowsMarkdownDestinationFromSource(sourceForNode(text, image))
         : undefined)
-        ?? normalizeMarkdownUrlValue(url);
-      const placedPath = markdownImagePathFromHref(href);
+        ?? normalizeMarkdownImageUrl(url);
+      const placedPath = markdownImagePathFromHref(href, imageBase);
       if (placedPath && imagePartsByPath.has(placedPath)) {
         placedPaths.add(placedPath);
       }
@@ -2610,11 +2635,12 @@ export function findPlacedMarkdownImageKeys(
 function findMarkdownLinkedImagePart(
   imagePartsByPath: ReadonlyMap<string, AppServerThreadImagePart> | undefined,
   href: string,
+  imageBase?: string,
 ): AppServerThreadImagePart | undefined {
   if (!imagePartsByPath) {
     return undefined;
   }
-  const targetPath = markdownImagePathFromHref(href);
+  const targetPath = markdownImagePathFromHref(href, imageBase);
   return targetPath ? imagePartsByPath.get(targetPath) : undefined;
 }
 

@@ -1,4 +1,4 @@
-import { threadDirectoryPaths } from "@pwragent/shared/path-display";
+import { transcriptDirectoryPaths } from "../../lib/transcript-directory-paths";
 import {
   assertNever,
   parseTranscriptImageUrl,
@@ -4299,7 +4299,7 @@ function useThreadFileViewerContext(
   fileViewerContext: MarkdownFileViewerContext | undefined;
 } {
   const directoryPaths = useMemo(
-    () => (selectedThread ? threadDirectoryPaths(selectedThread) : []),
+    () => (selectedThread ? transcriptDirectoryPaths(selectedThread) : []),
     [selectedThread],
   );
   const fileViewerContext = useMemo<MarkdownFileViewerContext | undefined>(() => {
@@ -4307,10 +4307,7 @@ function useThreadFileViewerContext(
       return undefined;
     }
 
-    const projectPath =
-      selectedThread.projectKey ??
-      selectedThread.linkedDirectories[0]?.worktreePath ??
-      selectedThread.linkedDirectories[0]?.path;
+    const projectPath = directoryPaths[0];
 
     return {
       key: selectedThreadKey,

@@ -2,6 +2,8 @@ import { TranscriptResourceChip } from "../resources/TranscriptResourceChip";
 import { assistantTextStream, type AssistantTextStream } from "../../lib/assistant-text-stream";
 import { PendingMessageBody, pendingMessagePosition } from "./usePendingMarkdownPreview";
 import { useTranscriptDisclosure } from "./transcript-disclosure-state";
+import { fromMarkdown } from "mdast-util-from-markdown";
+import { visit } from "unist-util-visit";
 import {
   memo,
   use,
@@ -65,7 +67,7 @@ import { TranscriptImageGrid, TranscriptImageTile } from "./TranscriptImageTile"
 import { TranscriptFileAttachment } from "./TranscriptFileAttachment";
 import { withAcpLocalFileReferenceParts } from "@pwragent/shared/attached-file-references";
 import { renderMarkdownToClipboardHtml } from "./markdown-clipboard-html";
-import { findPlacedMarkdownImageKeys, imagePartPlacementKey, ThreadMarkdown } from "./ThreadMarkdown";
+import { findPlacedMarkdownImageKeys, imagePartPlacementKey, markdownImageBase, ThreadMarkdown } from "./ThreadMarkdown";
 import {
   createPlacedImageStore,
   PlacedImageStoreContext,
@@ -258,14 +260,16 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
   // The first render estimates placement from the text that renders (a voice
   // request shows only the request); after that the strip follows what the
   // Markdown registered, which knows math, footnotes and the other plugins.
+  const imageBase = markdownImageBase(props);
   const estimatedPlacedKeys = useMemo(
     () => findPlacedMarkdownImageKeys(
       voiceRequest
         ? [voiceRequest.request]
         : contentParts.flatMap((part) => part.type === "text" ? [part.text] : []),
       imageParts,
+      imageBase,
     ),
-    [contentParts, imageParts, voiceRequest],
+    [contentParts, imageBase, imageParts, voiceRequest],
   );
   const placedImageKeys = usePlacedImageKeys(useContext(PlacedImageStoreContext)!, estimatedPlacedKeys);
   const stripParts = useMemo(() => {
@@ -1219,7 +1223,6 @@ function splitMarkdownTableSegment(segment: MessagePartSegment): MessagePartSegm
   // would, so a pipe table without a delimiter row stays text there.
   const text = inferPipeTables(segment.part.text);
   const lines = text.split("\n");
-  const referenceDefinitions = extractMarkdownReferenceDefinitionsFromLines(lines);
   const blocks = splitMarkdownTableBlocksFromLines(lines);
   if (blocks.length === 1 && blocks[0]?.type === "text") {
     return text === segment.part.text
@@ -1227,38 +1230,43 @@ function splitMarkdownTableSegment(segment: MessagePartSegment): MessagePartSegm
       : [{ type: "text", part: { ...segment.part, text } }];
   }
 
+  const references = text.includes("]:") && blocks.some((block) => block.type === "table" && block.wide)
+    ? markdownReferenceDefinitionsByUse(text)
+    : undefined;
   const segments: MessagePartSegment[] = [];
-  let pendingTextBlocks: string[] = [];
-  const flushPendingText = (): void => {
-    if (pendingTextBlocks.length === 0) {
+  let pendingTextBlocks: MarkdownBlock[] = [];
+  let firstLine = 1;
+  const flushPendingText = (lastLine: number): void => {
+    // Keep definitions with the paragraphs and narrow tables that use them.
+    // Definitions alone need no segment after a wide table is split out.
+    if (pendingTextBlocks.every((block) => block.onlyReferenceDefinitions)) {
+      pendingTextBlocks = [];
       return;
     }
+    const body = pendingTextBlocks.map((block) => block.text).join("\n\n");
     segments.push({
       type: "text",
-      part: { type: "text", text: pendingTextBlocks.join("\n\n") },
+      part: { type: "text", text: withMarkdownReferenceDefinitions(body, references, firstLine, lastLine) },
     });
     pendingTextBlocks = [];
   };
 
   for (const block of blocks) {
     if (block.type === "table" && block.wide) {
-      flushPendingText();
+      flushPendingText(block.firstLine - 1);
       segments.push({
         type: "table",
-        text: withMarkdownReferenceDefinitions(block.text, referenceDefinitions),
+        text: withMarkdownReferenceDefinitions(block.text, references, block.firstLine, block.lastLine),
         wide: true,
       });
+      firstLine = block.lastLine + 1;
       continue;
     }
 
-    if (block.onlyReferenceDefinitions) {
-      continue;
-    }
-
-    pendingTextBlocks.push(block.text);
+    pendingTextBlocks.push(block);
   }
 
-  flushPendingText();
+  flushPendingText(lines.length);
   return segments;
 }
 
@@ -1267,7 +1275,7 @@ const MARKDOWN_FENCE_PATTERN = /^\s{0,3}(```+|~~~+)/;
 
 type MarkdownBlock =
   | { type: "text"; text: string; onlyReferenceDefinitions: boolean }
-  | { type: "table"; text: string; wide: boolean; onlyReferenceDefinitions: false };
+  | { type: "table"; text: string; wide: boolean; onlyReferenceDefinitions: false; firstLine: number; lastLine: number };
 
 export function splitMarkdownTableBlocksFromLines(lines: readonly string[]): MarkdownBlock[] {
   const blocks: MarkdownBlock[] = [];
@@ -1332,6 +1340,8 @@ export function splitMarkdownTableBlocksFromLines(lines: readonly string[]): Mar
       blocks.push({
         type: "table",
         text: tableLines.join("\n"),
+        firstLine: index - tableLines.length + 1,
+        lastLine: index,
         wide: headerCellsCount >= 4 || longestRowLength > 140,
         onlyReferenceDefinitions: false,
       });
@@ -1459,18 +1469,45 @@ function trimBlankMarkdownLines(lines: readonly string[]): string[] {
 
 const MARKDOWN_REF_DEF_PATTERN = /^\s{0,3}\[[^\]]+\]:\s+\S/;
 
-function extractMarkdownReferenceDefinitionsFromLines(
-  lines: readonly string[],
-): string[] {
-  return lines.filter((line) => MARKDOWN_REF_DEF_PATTERN.test(line));
+// Resolve references in the original document. A definition can follow a
+// wide table, and a code example that looks like one must never win.
+function markdownReferenceDefinitionsByUse(text: string): Map<number, string[]> {
+  const tree = fromMarkdown(text);
+  const definitions = new Map<string, string>();
+  visit(tree, "definition", (node) => {
+    const start = node.position?.start.offset;
+    const end = node.position?.end.offset;
+    if (start !== undefined && end !== undefined && !definitions.has(node.identifier)) {
+      definitions.set(node.identifier, text.slice(start, end));
+    }
+  });
+  const byLine = new Map<number, string[]>();
+  visit(tree, (node) => {
+    if (node.type !== "imageReference" && node.type !== "linkReference") return;
+    const line = node.position?.start.line;
+    const definition = definitions.get(node.identifier);
+    if (!line || !definition) return;
+    const uses = byLine.get(line) ?? [];
+    uses.push(definition);
+    byLine.set(line, uses);
+  });
+  return byLine;
 }
 
-function withMarkdownReferenceDefinitions(table: string, definitions: string[]): string {
-  if (definitions.length === 0) {
-    return table;
+function withMarkdownReferenceDefinitions(
+  text: string,
+  references: Map<number, string[]> | undefined,
+  firstLine: number,
+  lastLine: number,
+): string {
+  if (!references?.size) return text;
+  const definitions = new Set<string>();
+  for (let line = firstLine; line <= lastLine; line += 1) {
+    for (const definition of references.get(line) ?? []) definitions.add(definition);
   }
-
-  return `${table}\n\n${definitions.join("\n")}`;
+  // Prepend only the definitions this segment uses so the document's first
+  // definition still wins over a later one in the segment itself.
+  return definitions.size ? `${[...definitions].join("\n")}\n\n${text}` : text;
 }
 
 function isOnlyMarkdownReferenceDefinitionLines(lines: readonly string[]): boolean {
