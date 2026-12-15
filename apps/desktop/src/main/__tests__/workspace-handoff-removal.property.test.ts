@@ -318,4 +318,25 @@ describe("moving a branch out of a worktree that stays on disk", () => {
       expect(await git(sourcePath, ["branch", "--show-current"])).toBe("source-branch");
     });
   });
+
+  // MBT counterexample: a tag named like the branch made `refname:short`
+  // print `heads/previous-branch`, so the branch vanished from the list.
+  it("lists a previous branch that shares its name with a tag", async () => {
+    await keptSourceFixture(async ({ handoffService, repositoryPath, sourcePath }) => {
+      await git(repositoryPath, ["tag", "previous-branch"]);
+      expect(await handoffService.readWorktreeRecentBranches(sourcePath)).toEqual(["previous-branch"]);
+    });
+  });
+
+  // MBT counterexample: "previous branch" sanitized to the real branch
+  // `previous-branch`, so the worktree landed on a branch nobody named.
+  it("refuses a leave-on name that is only a branch after sanitizing", async () => {
+    await keptSourceFixture(async ({ handoffService, repositoryPath, sourcePath }) => {
+      await expect(handoffService.handoff({
+        backend: "codex", threadId: "moving", direction: "worktree-to-worktree", strategy: "move-branch",
+        repositoryPath, sourcePath, keepSourceWorktree: true, leaveSourceBranch: "previous branch",
+      })).rejects.toThrow("Branch previous branch was not found");
+      expect(await git(sourcePath, ["branch", "--show-current"])).toBe("source-branch");
+    });
+  });
 });

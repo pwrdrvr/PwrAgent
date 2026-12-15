@@ -1180,10 +1180,14 @@ export class GitWorkspaceHandoffService {
     const requested = raw?.trim() ?? "";
     if (!requested || requested === DETACHED_HEAD_LEAVE_LOCAL_BRANCH) return DETACHED_HEAD_LEAVE_LOCAL_BRANCH;
     const branch = sanitizeBranchName(requested);
+    // Sanitizing must not turn an invalid name into some other real branch.
+    if (!branch || branch !== requested.replace(/^refs\/heads\//, "")) {
+      throw new Error(`Branch ${requested} was not found in this repository.`);
+    }
     if (branch === context.branch) {
       throw new Error("The previous worktree cannot be left on the branch being moved.");
     }
-    if (!branch || !await branchExists(context.repositoryPath, branch, this.gitEnv)) {
+    if (!await branchExists(context.repositoryPath, branch, this.gitEnv)) {
       throw new Error(`Branch ${requested} was not found in this repository.`);
     }
     ensureBranchNotCheckedOutElsewhere({ allowedPath: context.sourcePath, branch, worktrees: context.worktrees });
@@ -1198,10 +1202,11 @@ export class GitWorkspaceHandoffService {
   async readWorktreeRecentBranches(worktreePath: string, limit = 5): Promise<string[]> {
     const [reflog, heads, worktreeList] = await Promise.all([
       runGit(worktreePath, ["reflog", "show", "-n", "200", "--format=%gs", "HEAD"], this.gitEnv),
-      runGit(worktreePath, ["for-each-ref", "--format=%(refname:short)", "refs/heads"], this.gitEnv),
+      // Full names: `:short` turns a branch that shares a tag's name into `heads/<name>`.
+      runGit(worktreePath, ["for-each-ref", "--format=%(refname)", "refs/heads"], this.gitEnv),
       runGit(worktreePath, ["worktree", "list", "--porcelain"], this.gitEnv),
     ]);
-    const existing = new Set(heads.stdout.split("\n").map((line) => line.trim()).filter(Boolean));
+    const existing = new Set(heads.stdout.split("\n").map((line) => line.trim().replace(/^refs\/heads\//, "")).filter(Boolean));
     const held = new Set(parseWorktreeList(worktreeList.stdout).flatMap((worktree) => worktree.branch ? [worktree.branch] : []));
     return listReflogCheckoutBranches(reflog.stdout)
       .filter((branch) => existing.has(branch) && !held.has(branch))
