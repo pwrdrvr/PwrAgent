@@ -1,5 +1,5 @@
 import fc from "fast-check";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { baselineByteLimit, commitProjectionUpdate, NavigationBaselineLruCache } from "../navigation-baseline-lru-cache";
 
 it("evicts a mounted baseline and promotes hits across scopes", () => {
@@ -52,6 +52,10 @@ it("matches an oldest-first array after arbitrary cache operations", () => {
         model = [];
       }
       expect(cache.retainedBytes).toBe(total());
+      expect(cache["idsByScope"].size).toBe(new Set(model.map((entry) => entry.scope)).size);
+      for (const [scope, ids] of cache["idsByScope"]) {
+        expect(ids.size).toBe(model.filter((entry) => entry.scope === scope).length);
+      }
     }
   }), { numRuns: 40 });
 });
@@ -120,4 +124,33 @@ it("rejects out-of-range cursors before apply and still accepts the maximum u64"
   }
   expect(await commitProjectionUpdate(slot, before, { ...before, resumeSeq: max }, apply)).toBe(true);
   expect(slot.current.resumeSeq).toBe(max);
+});
+
+it("invalidates a scope without inspecting unrelated baselines", () => {
+  const cache = new NavigationBaselineLruCache(3);
+  for (const scope of ["a", "b", "c"]) cache.set(scope, "row", new Uint8Array([1]));
+  let unrelatedReads = 0;
+  for (const entry of cache["entries"].values()) {
+    const scope = entry.scope;
+    if (scope !== "a") Object.defineProperty(entry, "scope", {
+      get() {
+        unrelatedReads++;
+        return scope;
+      },
+    });
+  }
+  cache.invalidateScope("a");
+  cache.invalidateScope("missing");
+  expect(unrelatedReads).toBe(0);
+  expect(cache.retainedBytes).toBe(2);
+});
+
+it("replaces a full cache without restarting a key scan per eviction", () => {
+  const cache = new NavigationBaselineLruCache(8);
+  const value = new Uint8Array([1]);
+  for (let i = 0; i < 8; i++) cache.set("a", String(i), value);
+  const scans = vi.spyOn(cache["entries"], "keys");
+  for (let i = 8; i < 16; i++) cache.set("a", String(i), value);
+  expect(scans).not.toHaveBeenCalled();
+  for (let i = 0; i < 16; i++) expect(cache.get("a", String(i))).toEqual(i < 8 ? undefined : value);
 });

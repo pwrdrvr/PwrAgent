@@ -1,9 +1,20 @@
 export const baselineByteLimit = 16 * 1024 * 1024;
 
-// One global insertion order across scopes. Charge encoded payload bytes and
+type Baseline = {
+  id: string;
+  scope: string;
+  bytes: Uint8Array;
+  older?: Baseline;
+  newer?: Baseline;
+};
+
+// One global recency order across scopes. Charge encoded payload bytes and
 // own the allocation so a tiny view cannot keep a large transport frame alive.
 export class NavigationBaselineLruCache {
-  private readonly entries = new Map<string, { scope: string; bytes: Uint8Array }>();
+  private readonly entries = new Map<string, Baseline>();
+  private oldest?: Baseline;
+  private newest?: Baseline;
+  private readonly idsByScope = new Map<string, Set<string>>();
   private retained = 0;
 
   constructor(private readonly capacity = baselineByteLimit) {
@@ -20,8 +31,10 @@ export class NavigationBaselineLruCache {
     const id = JSON.stringify([scope, key]);
     const entry = this.entries.get(id);
     if (!entry) return undefined;
-    this.entries.delete(id);
-    this.entries.set(id, entry);
+    if (entry !== this.newest) {
+      this.unlink(entry);
+      this.append(entry);
+    }
     return entry.bytes.slice();
   }
 
@@ -30,18 +43,46 @@ export class NavigationBaselineLruCache {
     const bytes = new Uint8Array(value);
     const id = JSON.stringify([scope, key]);
     this.remove(id);
-    for (const oldest of this.entries.keys()) {
-      if (this.retained + bytes.byteLength <= this.capacity) break;
-      this.remove(oldest);
+    // Restarting Map.keys() scans deleted slots on every eviction.
+    while (this.oldest && this.retained + bytes.byteLength > this.capacity) {
+      this.remove(this.oldest.id);
     }
-    this.entries.set(id, { scope, bytes });
+    let ids = this.idsByScope.get(scope);
+    if (!ids) {
+      ids = new Set();
+      this.idsByScope.set(scope, ids);
+    }
+    ids.add(id);
+    const entry = { id, scope, bytes };
+    this.entries.set(id, entry);
+    this.append(entry);
     this.retained += bytes.byteLength;
     return true;
+  }
+
+  private append(entry: Baseline): void {
+    entry.older = this.newest;
+    entry.newer = undefined;
+    if (this.newest) this.newest.newer = entry;
+    else this.oldest = entry;
+    this.newest = entry;
+  }
+
+  private unlink(entry: Baseline): void {
+    if (entry.older) entry.older.newer = entry.newer;
+    else this.oldest = entry.newer;
+    if (entry.newer) entry.newer.older = entry.older;
+    else this.newest = entry.older;
   }
 
   private remove(id: string): boolean {
     const entry = this.entries.get(id);
     if (!entry) return false;
+    this.unlink(entry);
+    const { scope } = entry;
+    const ids = this.idsByScope.get(scope);
+    ids?.delete(id);
+    if (ids?.size === 0) this.idsByScope.delete(scope);
     this.retained -= entry.bytes.byteLength;
     return this.entries.delete(id);
   }
@@ -51,13 +92,17 @@ export class NavigationBaselineLruCache {
   }
 
   invalidateScope(scope: string): void {
-    for (const [id, entry] of this.entries) {
-      if (entry.scope === scope) this.remove(id);
-    }
+    const ids = this.idsByScope.get(scope);
+    if (!ids) return;
+    // remove deletes the current ID from this set and unlinks the empty scope.
+    for (const id of ids) this.remove(id);
   }
 
   clear(): void {
+    this.oldest = undefined;
+    this.newest = undefined;
     this.entries.clear();
+    this.idsByScope.clear();
     this.retained = 0;
   }
 }
