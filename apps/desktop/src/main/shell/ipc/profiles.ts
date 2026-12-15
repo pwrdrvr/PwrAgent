@@ -86,7 +86,8 @@ function isStaleProfileRunning(
   now: number,
 ): boolean {
   if (
-    profile.name === activeProfile
+    profile.show_in_menu === false
+    || profile.name === activeProfile
     || profile.name === defaultProfile
     || isProfileRecentlyUsed(profile.last_used, now)
   ) {
@@ -310,6 +311,12 @@ export async function openDesktopPwrAgentProfile(
     ...process.env,
     [PWRAGENT_PROFILE_ENV]: profile,
   });
+  try {
+    updateLastUsed(profile);
+  } catch {
+    // Launching the new profile already succeeded; registry contention should
+    // not turn a successful open into a failure.
+  }
 
   return { opened: true, profile };
 }
@@ -540,8 +547,13 @@ export function registerProfilesIpcHandlers(
     async (
       _event,
       request: OpenDesktopPwrAgentProfileRequest,
-    ): Promise<OpenDesktopPwrAgentProfileResponse> =>
-      openDesktopPwrAgentProfile(request),
+    ): Promise<OpenDesktopPwrAgentProfileResponse> => {
+      const response = await openDesktopPwrAgentProfile(request);
+      if (response.opened || response.reason === "focused") {
+        options.onProfilesChanged?.();
+      }
+      return response;
+    },
   );
 
   ipcMain.removeHandler(PROFILES_CREATE_CHANNEL);

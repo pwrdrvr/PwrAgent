@@ -2895,6 +2895,34 @@ describe("bootstrapApp", async () => {
     expect(connectedPeerTargetsMock).toHaveBeenCalledTimes(1);
   });
 
+  it("cancels a pending federation menu-refresh microtask when shutdown disposes main-process resources", async () => {
+    startupProfilerInstance.start.mockResolvedValue();
+    let statusListener: ((instanceId: string, status: string) => void) | undefined;
+    federationPeerStatusChangedMock.mockImplementation(
+      (listener?: (instanceId: string, status: string) => void) => {
+        statusListener = listener;
+        return () => {
+          statusListener = undefined;
+        };
+      },
+    );
+
+    await import("../shell/index");
+    await flushMicrotasks();
+
+    expect(statusListener).toBeDefined();
+    setApplicationMenuMock.mockClear();
+    connectedPeerTargetsMock.mockClear();
+
+    // Queue a coalesced refresh right before shutdown tears down resources.
+    statusListener?.("peer_1", "disconnected");
+    appEventHandlers.get("will-quit")?.();
+    await flushMicrotasks();
+
+    expect(setApplicationMenuMock).not.toHaveBeenCalled();
+    expect(connectedPeerTargetsMock).not.toHaveBeenCalled();
+  });
+
   it("logs startup thread list prewarm failures without blocking startup", async () => {
     startupProfilerInstance.start.mockResolvedValue();
     listThreadsMock.mockRejectedValue(new Error("codex unavailable"));

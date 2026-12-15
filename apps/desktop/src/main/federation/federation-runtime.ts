@@ -6510,8 +6510,13 @@ export class DesktopFederationRuntime {
               ? `transport_closed:${info.code}`
               : "transport_closed",
         });
-        this.unregisterPeer(gatewayInstanceId);
-        const published = this.disconnectAdvertisedPeers(this.lastConnectionError);
+        // Unregister transport and per-peer state without pre-reconciling the
+        // gateway directory source so disconnectAdvertisedPeers transitions
+        // the gateway and relayed siblings in one batch with lastConnectionError
+        // and broadcasts once to downstream dual-hub clients.
+        this.unregisterPeer(gatewayInstanceId, { skipDirectoryReconcile: true });
+        const { published, directoryChanged } =
+          this.disconnectAdvertisedPeers(this.lastConnectionError);
         if (!published.has(gatewayInstanceId)) {
           this.publishPeerStatus(
             gatewayInstanceId,
@@ -6519,9 +6524,10 @@ export class DesktopFederationRuntime {
             this.lastConnectionError,
           );
         }
-        // Dual mode: downstream clients must learn immediately that the
-        // upstream gateway and any upstream-relayed siblings are gone.
-        if (this.server) {
+        // Dual mode: disconnectAdvertisedPeers already broadcasts when any
+        // advertised entry changed; broadcast here too if the gateway had no
+        // advertised directory entries to transition.
+        if (this.server && !directoryChanged) {
           this.broadcastPeerDirectory();
         }
         this.endpointStatuses.set(gatewayUrl, {
@@ -6850,7 +6856,7 @@ export class DesktopFederationRuntime {
     if (error instanceof CloudflareSignInRequiredError) {
       this.setCloudflareSignInRequired(this.readRuntimeConfig().cloudflareEndpoint || undefined);
     }
-    const published = this.disconnectAdvertisedPeers(this.lastConnectionError);
+    const { published } = this.disconnectAdvertisedPeers(this.lastConnectionError);
     if (this.gatewayInstanceId && !published.has(this.gatewayInstanceId)) {
       this.publishPeerStatus(
         this.gatewayInstanceId,
@@ -6992,7 +6998,10 @@ export class DesktopFederationRuntime {
     this.scheduleOutpostModelProxyReconcileIfConfigured([connection.peerId]);
   }
 
-  private unregisterPeer(peerId: FederationInstanceId): void {
+  private unregisterPeer(
+    peerId: FederationInstanceId,
+    options?: { skipDirectoryReconcile?: boolean },
+  ): void {
     void this.filePushReceiver?.disconnect(peerId).catch((error) => log.warn("Unable to suspend incoming blobs", { error }));
     this.services?.disconnect(peerId);
     this.serviceForwarder.disconnectPeer(peerId);
@@ -7009,7 +7018,7 @@ export class DesktopFederationRuntime {
     this.rpcByPeer.get(peerId)?.rejectAll(peerUnavailable);
     this.rpcByPeer.delete(peerId);
     getDesktopNavigationQueryPool().cancelOwner({ scope: "remote", instanceId: peerId }, peerUnavailable);
-    if (this.remotePeerDirectoriesBySource.delete(peerId)) {
+    if (!options?.skipDirectoryReconcile && this.remotePeerDirectoriesBySource.delete(peerId)) {
       this.reconcileRemotePeerDirectory({
         disconnectReason: "Federation peer connection closed.",
       });
@@ -7028,7 +7037,10 @@ export class DesktopFederationRuntime {
     getDesktopNavigationQueryPool().cancelOwner({ scope: "remote", instanceId: peerId }, error);
   }
 
-  private disconnectAdvertisedPeers(reason: string): Set<FederationInstanceId> {
+  private disconnectAdvertisedPeers(reason: string): {
+    published: Set<FederationInstanceId>;
+    directoryChanged: boolean;
+  } {
     const gatewayId = this.gatewayInstanceId;
     if (gatewayId) {
       this.remotePeerDirectoriesBySource.delete(gatewayId);
@@ -7090,7 +7102,7 @@ export class DesktopFederationRuntime {
     if (directoryChanged && this.server) {
       this.broadcastPeerDirectory();
     }
-    return published;
+    return { published, directoryChanged };
   }
 
   private async receiveEnvelope(

@@ -78,9 +78,15 @@ type RuntimeInternals = {
     envelope: FederationProtocolEnvelope,
     sourcePeerId?: string,
   ) => boolean;
-  disconnectAdvertisedPeers: (reason: string) => Set<FederationInstanceId>;
+  disconnectAdvertisedPeers: (reason: string) => {
+    published: Set<FederationInstanceId>;
+    directoryChanged: boolean;
+  };
   handleClientConnectionFailure: (error: unknown) => void;
-  unregisterPeer: (peerId: FederationInstanceId) => void;
+  unregisterPeer: (
+    peerId: FederationInstanceId,
+    options?: { skipDirectoryReconcile?: boolean },
+  ) => void;
   broadcastPeerDirectory: (excludePeerId?: FederationInstanceId) => void;
   visiblePeers: () => FederationPeerSummary[];
   readRuntimeConfig: () => { compressionEnabled: boolean };
@@ -499,6 +505,66 @@ describe("Profiles menu federation connectivity & scaling invariants", () => {
         .filter((entry) => entry.status === "connected" && entry.id !== DUAL_HUB_ID)
         .map((entry) => entry.id);
       expect(connectedAdvertisedIds).toEqual([]);
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  // Pinned review regression: gateway onClose must skip unregisterPeer's
+  // pre-reconcile so disconnectAdvertisedPeers transitions the gateway and
+  // relayed siblings in one batch with lastConnectionError (no duplicate
+  // gateway disconnect event and no loss of specific close diagnostics).
+  it("preserves close diagnostics and avoids duplicate gateway disconnects on gateway onClose", () => {
+    const f = createMenuFederationFixture({ appStateInitialized: true });
+    try {
+      f.registerDownstreamClient();
+      f.connectGateway();
+      f.internals.applyPeerDirectory(
+        directoryEnvelope(GATEWAY_ID, DUAL_HUB_ID, [
+          { id: GATEWAY_ID, label: "Gateway", role: "gateway", status: "connected", capabilities: CAPABILITIES },
+          { id: "peer_m2", label: "M2 Max", role: "client", status: "connected", capabilities: CAPABILITIES },
+        ]),
+        GATEWAY_ID,
+      );
+      f.downstreamEnvelopes.length = 0;
+
+      const statusEvents: Array<[string, string]> = [];
+      f.runtime.onPeerStatusChanged((id, status) => {
+        statusEvents.push([id, status]);
+      });
+
+      const closeReason = "Another instance connected with this federation identity (4001).";
+      f.internals.unregisterPeer(GATEWAY_ID, { skipDirectoryReconcile: true });
+      const { published, directoryChanged } =
+        f.internals.disconnectAdvertisedPeers(closeReason);
+      if (!published.has(GATEWAY_ID)) {
+        f.internals.publishPeerStatus(GATEWAY_ID, "disconnected", closeReason);
+      }
+      if (!directoryChanged) {
+        f.internals.broadcastPeerDirectory();
+      }
+
+      // Gateway and relayed sibling both keep the specific close reason.
+      const visible = new Map(
+        f.internals.visiblePeers().map((peer) => [peer.id, peer]),
+      );
+      expect(visible.get(GATEWAY_ID)?.status).toBe("disconnected");
+      expect(visible.get(GATEWAY_ID)?.unavailableReason).toBe(closeReason);
+      expect(visible.get("peer_m2")?.status).toBe("disconnected");
+      expect(visible.get("peer_m2")?.unavailableReason).toBe(closeReason);
+
+      // Gateway receives exactly one disconnected transition, not two.
+      expect(statusEvents.filter(([id]) => id === GATEWAY_ID)).toEqual([
+        [GATEWAY_ID, "disconnected"],
+      ]);
+      // Upstream gateway and sibling are gone; the live downstream client stays.
+      expect(f.menuPeerIds()).toEqual([DOWNSTREAM_ID]);
+
+      // Downstream dual-hub client receives one broadcast with zero connected upstream peers.
+      const broadcastPages = f.downstreamEnvelopes.filter(
+        (env) => env.kind === "notification" && env.method === "federation.peerDirectoryPage",
+      );
+      expect(broadcastPages).toHaveLength(1);
     } finally {
       f.cleanup();
     }

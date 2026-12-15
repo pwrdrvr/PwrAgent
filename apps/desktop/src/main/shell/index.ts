@@ -526,10 +526,7 @@ function disposeMainProcessResourcesSync(options?: {
   mainProcessResourcesDisposed = true;
   profileFocusRequestWatcher?.stop();
   profileFocusRequestWatcher = null;
-  unsubscribeFederationPeerStatus?.();
-  unsubscribeFederationPeerStatus = undefined;
-  unsubscribeFederationPeerLabels?.();
-  unsubscribeFederationPeerLabels = undefined;
+  disposeFederationMenuRefreshHandlers();
   startupCpuProfilerForNewWindows = undefined;
   disposeAgentIpcHandlers();
   disposeScheduledActionIpcHandlers();
@@ -1178,11 +1175,17 @@ function installApplicationMenu(options?: {
   reapplyAuxiliaryWindowMenuBars();
 }
 
-function installFederationMenuRefreshHandlers(): void {
+function disposeFederationMenuRefreshHandlers(): void {
   unsubscribeFederationPeerStatus?.();
+  unsubscribeFederationPeerStatus = undefined;
   unsubscribeFederationPeerLabels?.();
+  unsubscribeFederationPeerLabels = undefined;
   federationMenuRefreshGeneration += 1;
   federationMenuRefreshPending = false;
+}
+
+function installFederationMenuRefreshHandlers(): void {
+  disposeFederationMenuRefreshHandlers();
   const generation = federationMenuRefreshGeneration;
   // Profiles → Remote Instances and remote window titles both draw peer
   // labels, which change with connectivity (a reconnect, or a sibling
@@ -1190,10 +1193,15 @@ function installFederationMenuRefreshHandlers(): void {
   // and short names. Coalesce burst transitions from one directory update or
   // disconnect into a single menu and title rebuild.
   const scheduleRefreshPeerLabels = (): void => {
-    if (federationMenuRefreshPending) return;
+    if (federationMenuRefreshPending || mainProcessResourcesDisposed) return;
     federationMenuRefreshPending = true;
     queueMicrotask(() => {
-      if (generation !== federationMenuRefreshGeneration) return;
+      if (
+        generation !== federationMenuRefreshGeneration
+        || mainProcessResourcesDisposed
+      ) {
+        return;
+      }
       federationMenuRefreshPending = false;
       let connectedPeers: ConnectedPeerTargets;
       try {
@@ -1517,10 +1525,7 @@ async function activateGraduatedBootstrapProfile(
     mainLog.info("graduating bootstrap profile in-process", { profile });
     try {
       await disposeSettingsIpcHandlers();
-      unsubscribeFederationPeerStatus?.();
-      unsubscribeFederationPeerStatus = undefined;
-      unsubscribeFederationPeerLabels?.();
-      unsubscribeFederationPeerLabels = undefined;
+      disposeFederationMenuRefreshHandlers();
       await disposeOwnerServicesForBootstrapGraduation();
       integratedTerminalShutdownPromise = undefined;
       if (quitInProgress || mainProcessShutdownPromise) {
