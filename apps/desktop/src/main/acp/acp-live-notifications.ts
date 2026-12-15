@@ -23,6 +23,7 @@ import {
   readAcpToolInvocation,
   readAcpWebFetchUrl,
   readAcpWebSearch,
+  unwrapAutomaticAcpCommand,
 } from "./acp-command-extraction.js";
 import { sanitizeAcpToolOutput } from "./acp-tool-output.js";
 import { extractAcpToolImageParts } from "./acp-tool-images.js";
@@ -218,7 +219,10 @@ export class AcpLiveToolUpdateResolver {
       this.fileReads.set(key, fileRead);
       resolvedFileReads.set(resolved, fileRead);
     }
-    const incomingImages = extractAcpToolImageParts(params.update, readString(resolved, "title"));
+    const incomingImages = extractAcpToolImageParts(
+      params.update,
+      unwrapAutomaticAcpCommand(readString(resolved, "title")),
+    );
     let mergedImages = this.toolImages.get(key);
     if (incomingImages.length > 0) {
       let seen = this.toolImageUrls.get(key);
@@ -643,10 +647,11 @@ export function acpLiveUpdateNotifications(params: {
       return [];
     }
     const id = `acp-terminal:${params.threadId}:${parsed.terminalId}`;
-    const command =
+    const parsedCommand =
       typeof parsed.command === "string" && parsed.command.trim()
-        ? parsed.command.trim()
-        : "Terminal";
+        ? unwrapAutomaticAcpCommand(parsed.command.trim())
+        : undefined;
+    const command = parsedCommand ?? "Terminal";
     const cwd =
       typeof parsed.cwd === "string" && parsed.cwd.trim()
         ? parsed.cwd.trim()
@@ -858,10 +863,11 @@ function liveItemForAcpToolUpdate(
   const mcpToolLabel = readAcpMcpToolLabel(update);
   const description = mcpToolLabel
     ?? (rawCommand ? readAcpToolDescription(update) : undefined);
+  const cleanTitle = unwrapAutomaticAcpCommand(readString(update, "title"));
   const title =
     description ??
-    readString(update, "title") ??
-    readString(update, "command") ??
+    cleanTitle ??
+    rawCommand ??
     readString(update, "name") ??
     readFirstLocationPath(update) ??
     (isGenericAcpToolKind(toolKind)

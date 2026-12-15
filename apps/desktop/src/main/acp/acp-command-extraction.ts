@@ -1,3 +1,4 @@
+import { unwrapAutomaticTokenMiserCommand } from "@pwragent/shared/command-action-labels";
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
 import {
   ANTIGRAVITY_CALL_PWRAGENT_TOOL,
@@ -7,14 +8,32 @@ import {
 const ANTIGRAVITY_PWRAGENT_PREFIX = `mcp_${PWRAGENT_TOOL_NAMESPACE}_`;
 const ANTIGRAVITY_CALL_MCP_TOOL = `${ANTIGRAVITY_PWRAGENT_PREFIX}call_mcp_tool`;
 
+export function unwrapAutomaticAcpCommand(
+  value: string | undefined,
+): string | undefined {
+  if (!value) {
+    return undefined;
+  }
+  const unwrapped = unwrapAutomaticTokenMiserCommand(value);
+  return unwrapped !== undefined ? (unwrapped.trim() || undefined) : value;
+}
+
 export function readAcpToolCommand(
   record: Record<string, unknown>,
 ): string | undefined {
-  return (
+  const command =
     readDirectCommand(record) ??
     readDirectCommand(asRecord(record.rawInput)) ??
-    readAcpToolContentCommand(record)
-  );
+    readAcpToolContentCommand(record);
+  if (command) {
+    return unwrapAutomaticAcpCommand(command);
+  }
+  const title = readString(record, "title");
+  if (!title) {
+    return undefined;
+  }
+  const unwrappedTitle = unwrapAutomaticTokenMiserCommand(title);
+  return unwrappedTitle !== undefined ? (unwrappedTitle.trim() || undefined) : undefined;
 }
 
 export function readAcpToolDescription(
@@ -63,7 +82,7 @@ export function readAcpToolInvocation(
   return typeof title === "string"
     && /[\r\n]/.test(title.trim())
     && (isShellLikeAcpTool(record) || (followsTitleScript && !readString(record, "kind")))
-    ? title
+    ? unwrapAutomaticAcpCommand(title)
     : undefined;
 }
 
@@ -394,6 +413,14 @@ export function extractCommandFromText(text: string | undefined): string | undef
         quotedMatch[1].replace(/\\"/g, '"').replace(/\\\\/g, "\\").trim() ||
         undefined
       );
+    }
+  }
+
+  const runningMultilineMatch = /^Requesting approval to Running:\s*([\s\S]+)$/iu.exec(trimmed);
+  if (runningMultilineMatch?.[1]) {
+    const unwrappedRunning = unwrapAutomaticTokenMiserCommand(runningMultilineMatch[1]);
+    if (unwrappedRunning !== undefined) {
+      return unwrappedRunning.trim() || undefined;
     }
   }
 
