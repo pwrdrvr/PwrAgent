@@ -18,17 +18,38 @@ CREATE TABLE IF NOT EXISTS turn_routing_receipts (
 );`;
 
 type Row = { version: number; rule: string };
+type RuleSnapshot = { version: string | null; count: number; rules: readonly ReturnType<typeof decode>[] };
 
 function decode(row: Row) {
   return { ...parseTurnRoutingRule(JSON.parse(row.rule)), version: row.version };
 }
 
 export class TurnRoutingStore implements TurnRoutingStorage {
+  private snapshot?: RuleSnapshot;
+
   constructor(private readonly state: StateDb) {}
 
   list() {
-    const rows = this.state.raw.prepare("SELECT version, rule FROM turn_routing_rules ORDER BY id").all() as Row[];
-    return rows.map(decode);
+    const db = this.state.raw;
+    // Every insert or replacement advances the version. A deletion alone
+    // changes the count. Read both together so other owners invalidate the
+    // snapshot without writes on reads or unrelated receipt commits.
+    const stamp = db.prepare(`
+      SELECT (SELECT value FROM meta WHERE key = 'turn_routing_version') AS version,
+             (SELECT COUNT(*) FROM turn_routing_rules) AS count
+    `).get() as Pick<RuleSnapshot, "version" | "count">;
+    const previous = this.snapshot;
+    if (previous && previous.version === stamp.version && previous.count === stamp.count) return previous.rules;
+    const rows = db.prepare("SELECT version, rule FROM turn_routing_rules ORDER BY id").all() as Row[];
+    const rules = Object.freeze(rows.map((row) => {
+      const rule = decode(row);
+      Object.freeze(rule.match);
+      Object.freeze(rule.set);
+      return Object.freeze(rule);
+    }));
+    // An enclosing transaction may roll back and reuse its version.
+    if (!db.inTransaction) this.snapshot = { ...stamp, rules };
+    return rules;
   }
 
   get(id: string) {

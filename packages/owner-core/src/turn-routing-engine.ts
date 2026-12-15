@@ -10,7 +10,7 @@ import {
 } from "@pwragent/shared/turn-routing";
 
 export interface TurnRoutingStorage {
-  list(): StoredTurnRoutingRule[];
+  list(): readonly StoredTurnRoutingRule[];
   get(id: string): StoredTurnRoutingRule | undefined;
   upsert(rule: TurnRoutingRule): StoredTurnRoutingRule;
   delete(id: string): boolean;
@@ -35,6 +35,50 @@ export function matchingTurnRules(context: TurnRouteContext, rules: readonly Sto
   return rules.filter(({ match, enabled }) => enabled && Object.entries(match)
     .every(([key, value]) => context[key as keyof TurnRouteContext] === value))
     .sort((a, b) => b.priority - a.priority || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+}
+
+// Index each rule once by a required predicate. Prefer selective fields
+// over a shared backend. Always check the remaining predicates and sort
+// across buckets with the same matcher used by one-off previews.
+export function indexTurnRules(rules: readonly StoredTurnRoutingRule[]) {
+  const all: StoredTurnRoutingRule[] = [];
+  const fields = ["projectKey", "role", "stepKind", "model", "callerKind", "backend", "reasoningEffort", "serviceTier"] as const;
+  const buckets = new Map<typeof fields[number], Map<string, StoredTurnRoutingRule[]>>();
+  for (const rule of rules) {
+    if (!rule.enabled) continue;
+    const field = fields.find((key) => rule.match[key] !== undefined);
+    if (!field) {
+      all.push(rule);
+      continue;
+    }
+    const value = rule.match[field]!;
+    const byValue = buckets.get(field) ?? new Map<string, StoredTurnRoutingRule[]>();
+    const group = byValue.get(value) ?? [];
+    group.push(rule);
+    byValue.set(value, group);
+    buckets.set(field, byValue);
+  }
+  return (context: TurnRouteContext) => {
+    const candidates = [...all];
+    for (const [field, byValue] of buckets) {
+      const value = context[field];
+      if (value !== undefined) candidates.push(...(byValue.get(value) ?? []));
+    }
+    return matchingTurnRules(context, candidates);
+  };
+}
+
+// The host needs the destination before it can supply catalog and vault
+// capabilities. Only inherited credentials are tied to the source backend.
+export function turnRouteDestination(original: TurnRouteTarget, matched: readonly StoredTurnRoutingRule[]) {
+  const backend = matched.find((rule) => rule.set.backend)?.set.backend ?? original.backend;
+  const credential = matched.find((rule) => rule.set.apiKeyId || rule.set.authProfileId)?.set
+    ?? (backend === original.backend ? original : undefined);
+  return {
+    backend,
+    ...(credential?.apiKeyId ? { apiKeyId: credential.apiKeyId } : {}),
+    ...(credential?.authProfileId ? { authProfileId: credential.authProfileId } : {}),
+  };
 }
 
 function invalidTarget(original: TurnRouteTarget, target: TurnRouteTarget, caps: RoutingCapabilities) {
@@ -92,13 +136,10 @@ export function resolveTurnRoute(
       return reject("Project effort exceeds the profile ceiling.");
     }
   }
-  const target = { ...original };
-  for (const rule of matched.slice().reverse()) {
-    if (rule.set.apiKeyId || rule.set.authProfileId || (rule.set.backend && rule.set.backend !== target.backend)) {
-      delete target.apiKeyId;
-      delete target.authProfileId;
-    }
-    Object.assign(target, rule.set);
+  const target: TurnRouteTarget = turnRouteDestination(original, matched);
+  for (const field of ["model", "reasoningEffort", "serviceTier"] as const) {
+    const value = matched.find((rule) => rule.set[field] !== undefined)?.set[field] ?? original[field];
+    if (value !== undefined) target[field] = value;
   }
   const reason = invalidTarget(original, target, caps);
   if (reason) return reject(reason);

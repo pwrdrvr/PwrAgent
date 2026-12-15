@@ -1,5 +1,5 @@
 import {
-  matchingTurnRules, resolveTurnRoute, type TurnRoutingStorage,
+  indexTurnRules, matchingTurnRules, resolveTurnRoute, turnRouteDestination, type TurnRoutingStorage,
 } from "@pwragent/owner-core/turn-routing-engine";
 import { evaluateApiKeyEligibility, type ApiKeyRecord } from "@pwragent/shared/api-keys";
 import type { BackendLaunchpadOptions } from "@pwragent/shared/contracts/backend";
@@ -52,6 +52,14 @@ export class TurnRoutingService {
     private readonly fastAllowed: () => boolean,
   ) {}
 
+  private index?: { rules: readonly StoredTurnRoutingRule[]; match: ReturnType<typeof indexTurnRules> };
+
+  private matches(context: TurnRouteContext, rules = this.storage.list()) {
+    if (!Object.isFrozen(rules)) return matchingTurnRules(context, rules);
+    if (this.index?.rules !== rules) this.index = { rules, match: indexTurnRules(rules) };
+    return this.index.match(context);
+  }
+
   // Only a fresh handoff can change backend. Its destination is admitted
   // before creation, then checked again at dispatch against the latest rules.
   // Keep that authority local to the owner's tag object, never on the wire.
@@ -59,33 +67,38 @@ export class TurnRoutingService {
 
   async handoff(tags: TurnRouteTags, backend: AppServerBackendKind, settings: Model) {
     const raw = { backend, ...tags, model: settings.model, reasoningEffort: settings.reasoningEffort, serviceTier: settings.serviceTier };
-    const rules = matchingTurnRules(raw, this.storage.list());
+    const rules = this.matches(raw);
     if (!rules.some((rule) => rule.set.backend && rule.set.backend !== backend)) return undefined;
     const context = parseTurnRouteContext(Object.fromEntries(Object.entries(raw).filter(([, value]) => value !== undefined)));
-    const decision = await this.test(context, rules, true);
+    const decision = await this.evaluate(context, rules, true);
     if (decision.diagnostics.length) throw new Error(decision.diagnostics.join(" "));
     if (decision.effective.backend === backend) return undefined;
     this.cleanHandoffs.set(tags, context);
     return decision.effective;
   }
 
-  async test(context: TurnRouteContext, rules = this.storage.list(), allowBackendChange = false) {
+  test(context: TurnRouteContext, rules = this.storage.list(), allowBackendChange = false) {
+    return this.evaluate(context, this.matches(context, rules), allowBackendChange);
+  }
+
+  private async evaluate(context: TurnRouteContext, matches: StoredTurnRoutingRule[], allowBackendChange = false) {
     const decision = context.callerKind === "decision";
-    const backend = allowBackendChange
-      ? matchingTurnRules(context, rules).find((rule) => rule.set.backend)?.set.backend ?? context.backend
-      : context.backend;
+    if (!matches.length) return resolveTurnRoute(context, matches, {});
+    const destination = turnRouteDestination(context, matches);
+    const backend = allowBackendChange ? destination.backend : context.backend;
     const options = decision ? { models: [{ id: OPENAI_DECISIONS_MODEL }] } : await this.catalog(backend);
-    const keys = this.vault?.readApiKeyRecords().filter((key) => eligible(key, backend, decision)) ?? [];
-    return resolveTurnRoute(context, rules, {
-      ...options, allowBackendChange, eligibleKeyIds: new Set(keys.map(({ id }) => id)), fastAllowed: this.fastAllowed(),
+    const key = destination.apiKeyId && this.vault?.readApiKeyRecords().find((entry) => entry.id === destination.apiKeyId);
+    return resolveTurnRoute(context, matches, {
+      ...options, allowBackendChange, fastAllowed: this.fastAllowed(),
+      eligibleKeyIds: key && eligible(key, backend, decision) ? new Set([key.id]) : undefined,
     });
   }
 
   async decisionKey(threadId: string) {
     const context = { backend: "codex", callerKind: "decision", stepKind: "decision", model: OPENAI_DECISIONS_MODEL } as const;
-    const matches = matchingTurnRules(context, this.storage.list());
+    const matches = this.matches(context);
     if (!matches.length) return undefined;
-    const decision = await this.test(context, matches);
+    const decision = await this.evaluate(context, matches);
     this.storage.record(decision, threadId);
     if (decision.diagnostics.length) throw new Error(decision.diagnostics.join(" "));
     const id = decision.effective.apiKeyId;
@@ -111,10 +124,10 @@ export class TurnRoutingService {
     };
     // Project identity may only become available after the handoff creates its thread.
     const original = source ? { ...source, projectKey: raw.projectKey ?? source.projectKey } : raw;
-    const matches = matchingTurnRules(original, rules);
+    const matches = this.matches(original, rules);
     if (!source && !matches.length) return settings;
     const context = parseTurnRouteContext(Object.fromEntries(Object.entries(original).filter(([, value]) => value !== undefined)));
-    const result = await this.test(context, matches, Boolean(source));
+    const result = await this.evaluate(context, matches, Boolean(source));
     if (source && result.effective.backend !== params.backend) throw new Error("Handoff routing changed during admission.");
     this.storage.record(result, params.threadId);
     if (result.diagnostics.length) throw new Error(result.diagnostics.join(" "));

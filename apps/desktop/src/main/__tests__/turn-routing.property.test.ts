@@ -188,6 +188,79 @@ it("agrees with a map across duplicate writes, replacements and deletes", () => 
   }
 });
 
+it("does not scan vault metadata for an effort-only dispatch", async () => {
+  const db = openInMemoryStateDb();
+  try {
+    const { service, store } = fixture(db);
+    const read = vi.spyOn(service.vault!, "readApiKeyRecords");
+    store.upsert(parseTurnRoutingRule({ id: "effort", match: {}, set: { reasoningEffort: "low" } }));
+    const result = await service.route({ backend: "claude", threadId: "worker" }, context);
+    expect(result.reasoningEffort).toBe("low");
+    expect(read).not.toHaveBeenCalled();
+  } finally {
+    db.close();
+  }
+});
+
+it("does not revisit unrelated role predicates on every dispatch", async () => {
+  const db = openInMemoryStateDb();
+  try {
+    const { service, store } = fixture(db);
+    const readRole = vi.fn(() => "other");
+    const unrelated = store.upsert(parseTurnRoutingRule({
+      id: "other", match: { role: "other" }, set: { reasoningEffort: "low" },
+    }));
+    const match = Object.freeze({ get role() { return readRole(); } });
+    const snapshot = [Object.freeze({ ...unrelated, match })];
+    Object.freeze(snapshot);
+    vi.spyOn(store, "list").mockReturnValue(snapshot);
+    for (const role of ["builder", "steward", "verifier"]) {
+      const result = await service.route({ backend: "claude", threadId: role, routing: { role } }, context);
+      expect(result).toEqual(context);
+    }
+    expect(readRole.mock.calls.length).toBeLessThan(3);
+    const result = await service.route({ backend: "claude", threadId: "other", routing: { role: "other" } }, context);
+    expect(result.reasoningEffort).toBe("low");
+  } finally {
+    db.close();
+  }
+});
+
+it("reuses decoded rules until another owner replaces or deletes one", async () => {
+  const { tempDir, dbPath } = createTempStateDb("routing-cache-");
+  const db = StateDb.open(dbPath);
+  const peer = StateDb.open(dbPath);
+  try {
+    const { service, store } = fixture(db);
+    const writer = new TurnRoutingStore(peer);
+    const dispatch = () => service.route({ backend: "claude", threadId: "worker" }, context);
+    const input = parseTurnRoutingRule({ id: "effort", match: {}, set: { reasoningEffort: "low" } });
+    writer.upsert(input);
+    expect((await dispatch()).reasoningEffort).toBe("low");
+    const snapshot = store.list();
+    writer.upsert(input);
+    await dispatch();
+    expect(store.list()[0]).toBe(snapshot[0]);
+    expect(Object.isFrozen(snapshot[0].set)).toBe(true);
+    writer.upsert({ ...input, set: { model: "sonnet" } });
+    expect((await dispatch()).model).toBe("sonnet");
+    writer.delete(input.id);
+    expect(await dispatch()).toEqual(context);
+    // The next commit can reuse the version assigned inside a rolled-back transaction.
+    expect(() => db.raw.transaction(() => {
+      store.upsert({ ...input, set: { model: "sonnet" } });
+      expect(store.list()[0].set.model).toBe("sonnet");
+      throw new Error("rollback");
+    })()).toThrow("rollback");
+    writer.upsert(input);
+    expect((await dispatch()).reasoningEffort).toBe("low");
+  } finally {
+    peer.close();
+    db.close();
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
 it("routes every Claude dispatch kind and never selects an unapproved or foreign key", async () => {
   const db = openInMemoryStateDb();
   try {
