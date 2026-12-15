@@ -85,3 +85,62 @@ it("refuses a personal directory redirected to a repository", async () => {
   await symlink(path.join(repo, ".agents/prompts"), path.join(root, "prompts"), "junction");
   await expect(service.upsert({ name: "x", body: "body" })).rejects.toThrow("Linked");
 });
+
+it("uses the composer checkout for both prompt scopes but renders the worktree path", async () => {
+  const worktreePath = path.join(root, "worktree");
+  const worktree = new PromptTemplateService(root, threadPromptContext("one", {
+    id: "one", source: "codex", title: "Review", titleSource: "explicit",
+    linkedDirectories: [{ id: "dir", path: repo, label: "repo", kind: "worktree", worktreePath }],
+  }));
+  await mkdir(path.join(root, "prompts"));
+  await writeFile(path.join(root, "prompts/review.md"), "---\nproject: " + JSON.stringify(repo) + "\n---\nold");
+  await writeFile(path.join(repo, ".agents/prompts/check.md"), "{{repo.path}}");
+  const updated = await worktree.upsert({ name: "review", body: "new" });
+  expect(updated.projectPath).toBe(repo);
+  expect(await worktree.render("check")).toBe(worktreePath);
+  expect(await service.render("review")).toBe("new");
+  expect((await new PromptTemplateService(root).list()).prompts).toEqual([]);
+});
+
+it("overlapping first saves have one identity and either complete body, as in a serial execution", async () => {
+  const bodies = ["first", "second"];
+  const writes = await Promise.all(bodies.map((body) =>
+    new PromptTemplateService(root).upsert({ name: "same", body })));
+  expect(new Set(writes.map(({ id }) => id)).size).toBe(1);
+  expect(bodies).toContain(await service.render("same"));
+  await service.delete("same");
+  expect((await service.list()).prompts).toEqual([]);
+});
+
+it("isolates malformed and oversized files while preserving errors for their own names", async () => {
+  await mkdir(path.join(root, "prompts"));
+  const bad = path.join(root, "prompts/bad.md");
+  const invalid = "---\nvariables: [\n---\nuntouched";
+  await writeFile(bad, invalid);
+  await writeFile(path.join(repo, ".agents/prompts/large.md"), "x".repeat(70000));
+  expect((await service.list()).errors).toHaveLength(2);
+  await service.upsert({ name: "valid", body: "ok" });
+  expect(await service.render("valid")).toBe("ok");
+  await expect(service.upsert({ name: "bad", body: "replace" })).rejects.toThrow("front matter");
+  await expect(service.upsert({ name: "large", body: "replace" })).rejects.toThrow("Larger");
+  expect(await readFile(bad, "utf8")).toBe(invalid);
+});
+
+it("rejects non-scalar overrides, malformed metadata and extra arguments at dispatch", async () => {
+  const name = "input";
+  await service.upsert({ name, body: "original" });
+  expect((await call("preview", { name, vars: { unused: ["nested"] } })).isError).toBe(true);
+  expect((await call("upsert", { name, body: "bad", variables: [{ name: "x", required: 1 }] })).isError).toBe(true);
+  expect((await call("delete", { name, id: "other" })).isError).toBe(true);
+  expect(await service.render(name)).toBe("original");
+});
+
+it("converges on the same suffix when a different project owns the unsuffixed file", async () => {
+  await mkdir(path.join(root, "prompts"));
+  const unrelated = path.join(root, "prompts/same.md");
+  const original = "---\nproject: /different\n---\nprivate";
+  await writeFile(unrelated, original);
+  await Promise.all(["one", "two"].map((body) => service.upsert({ name: "same", body })));
+  expect(path.basename((await service.get("same")).filePath)).toBe("same-2.md");
+  expect(await readFile(unrelated, "utf8")).toBe(original);
+});

@@ -1,6 +1,7 @@
-import { z } from "zod";
+import type { PromptValues } from "@pwragent/shared/prompt-template";
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
 import type { ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
+import { parseSavedPromptSaveRequest } from "../saved-prompts/saved-prompts-store";
 import type { PromptTemplateService } from "../saved-prompts/prompt-template-service";
 import { checkAgentAccessRequest } from "./agent-access-ceiling";
 import {
@@ -12,26 +13,42 @@ export type PromptTemplateOwner = (caller: AgentToolCallContext, preview: boolea
   mode: ThreadExecutionMode;
 }>;
 
-const named = z.strictObject({ name: z.string().min(1) });
+// The headless catalog is built during startup. Keep optional schema libraries
+// out of that graph and reuse the store validator for saves.
+const stringField = { type: "string" };
+const nameField = { ...stringField, minLength: 1 };
+function objectSchema(properties: Record<string, unknown>, required: string[]) {
+  return { type: "object", properties, required, additionalProperties: false };
+}
+
+const named = objectSchema({ name: nameField }, ["name"]);
 const inputs = {
-  list: z.strictObject({}),
+  list: objectSchema({}, []),
   get: named,
-  upsert: named.extend({
-    body: z.string(),
-    description: z.string().optional(),
-    variables: z.array(z.strictObject({
-      name: z.string(),
-      required: z.boolean().optional(),
-      description: z.string().optional(),
-      default: z.string().optional(),
-      enum: z.array(z.string()).optional(),
-    })).optional(),
-  }),
-  preview: named.extend({
-    vars: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).optional(),
-  }),
+  upsert: objectSchema({
+    name: nameField,
+    body: stringField,
+    description: stringField,
+    variables: {
+      type: "array",
+      items: objectSchema({
+        name: nameField, required: { type: "boolean" }, description: stringField,
+        default: stringField, enum: { type: "array", items: stringField },
+      }, ["name"]),
+    },
+  }, ["name", "body"]),
+  preview: objectSchema({
+    name: nameField,
+    vars: { type: "object", additionalProperties: { anyOf: [stringField, { type: "number" }, { type: "boolean" }] } },
+  }, ["name"]),
   delete: named,
 };
+
+function isPromptValues(value: unknown): value is PromptValues {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    && Object.values(value).every((item) => typeof item === "string" || typeof item === "boolean"
+      || (typeof item === "number" && Number.isFinite(item)));
+}
 
 const descriptions = {
   list: "List personal and current repository prompts without their bodies.",
@@ -44,7 +61,7 @@ const descriptions = {
 const definitions = Object.entries(descriptions).map(([key, description]) => {
   const action = key as keyof typeof inputs;
   const write = action === "upsert" || action === "delete";
-  return { action, write, description, inputSchema: z.toJSONSchema(inputs[action]) };
+  return { action, write, description, inputSchema: inputs[action] };
 });
 
 export function buildPromptTemplateToolDefinitions(owner: PromptTemplateOwner): AgentToolDefinition[] {
@@ -56,30 +73,34 @@ export function buildPromptTemplateToolDefinitions(owner: PromptTemplateOwner): 
     annotations: { readOnlyHint: !write },
     async dispatch(args, caller) {
       try {
+        if (Object.keys(args).some((key) => !Object.hasOwn(inputSchema.properties, key))) {
+          throw new Error("Unexpected prompt template argument.");
+        }
         const { service, mode } = await owner(caller, action === "preview");
         if (write) {
           const refusal = checkAgentAccessRequest(mode, { executionMode: "full-access" });
           if (refusal) return agentToolFailure(refusal);
         }
+        if (action === "list") {
+          const { prompts, errors } = await service.list();
+          return agentToolSuccess({
+            prompts: prompts.map(({ name, source, description }) => ({ name, source, description })),
+            errors,
+          });
+        }
+        const { name, vars } = args;
+        if (typeof name !== "string" || !name) throw new Error("A prompt name is required.");
         switch (action) {
-          case "list": {
-            inputs.list.parse(args);
-            const { prompts, errors } = await service.list();
-            return agentToolSuccess({
-              prompts: prompts.map(({ name, source, description }) => ({ name, source, description })),
-              errors,
-            });
-          }
           case "get":
-            return agentToolSuccess(await service.get(named.parse(args).name));
+            return agentToolSuccess(await service.get(name));
           case "upsert":
-            return agentToolSuccess(await service.upsert(inputs.upsert.parse(args)));
+            return agentToolSuccess(await service.upsert(parseSavedPromptSaveRequest(args)));
           case "preview": {
-            const { name, vars } = inputs.preview.parse(args);
+            if (vars !== undefined && !isPromptValues(vars)) throw new Error("Expected scalar values in vars.");
             return agentToolSuccess(await service.preview(name, { vars }));
           }
           case "delete":
-            return agentToolSuccess(await service.delete(named.parse(args).name));
+            return agentToolSuccess(await service.delete(name));
         }
       } catch (error) {
         return agentToolFailure({ code: "invalid_arguments", message: error instanceof Error ? error.message : String(error) });

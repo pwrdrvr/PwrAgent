@@ -2147,11 +2147,15 @@ export class DesktopBackendRegistry {
     const thread = this.getCachedNavigationThread(ref) ?? await this.resolveThread(ref);
     const prs = preview ? overlay?.prs ?? [] : [];
     const canonicalize = this.forgeToolBridge.pullRequestCanonicalizer;
-    const [pr] = canonicalize && prs.length ? await canonicalize(prs) : prs;
+    const attached = canonicalize && prs.length ? await canonicalize(prs) : prs;
     const directory = thread?.linkedDirectories[0];
     const cwd = directory?.worktreePath ?? directory?.path;
-    const live = preview && cwd ? await this.gitWorkingStateService.readWorkingState(cwd).catch(() => undefined) : undefined;
-    const context = threadPromptContext(threadId, thread && live ? { ...thread, gitWorkingState: live } : thread, overlay, pr);
+    const live = preview && cwd
+      ? await this.gitWorkingStateService.readWorkingState(cwd, {
+          openPrBaseHints: openPrBaseHints(attached),
+        }).catch(() => undefined)
+      : undefined;
+    const context = threadPromptContext(threadId, thread && live ? { ...thread, gitWorkingState: live } : thread, overlay, attached[0]);
     const project = thread?.projectKey ?? directory?.path;
     if (preview && thread && project) {
       const key = project.startsWith("directory:") ? project : "directory:" + project;

@@ -9,7 +9,7 @@
  * a hand edit shows the next time the picker opens.
  */
 import { randomUUID } from "node:crypto";
-import { mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { link, lstat, mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { parsePromptVariables } from "@pwragent/shared/prompt-template";
 import {
@@ -225,6 +225,30 @@ async function claimNewPromptFile(directory: string, name: string): Promise<stri
   throw new Error(`Too many saved prompts are named ${name}.`);
 }
 
+// Publish complete files exclusively, including across owner processes. A
+// concurrent creator wins the name, then our upsert replaces that same file.
+// A filename already used by another scope still needs a distinct suffix.
+async function publishNewTemplate(directory: string, name: string, temporary: string): Promise<string> {
+  for (let suffix = 1; suffix <= MAX_NAME_SUFFIX; suffix += 1) {
+    const filePath = path.join(directory, (suffix === 1 ? name : name + "-" + suffix) + SAVED_PROMPT_FILE_EXTENSION);
+    try {
+      await link(temporary, filePath);
+      await unlink(temporary);
+      return filePath;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    const info = await lstat(filePath);
+    if (!info.isFile() || info.size > MAX_FILE_BYTES) continue;
+    const existing = parseSavedPromptFile({ filePath, source: "personal", text: await readFile(filePath, "utf8") });
+    if (existing.name === name && !existing.projectPath && existing.body.trim()) {
+      await rename(temporary, filePath);
+      return filePath;
+    }
+  }
+  throw new Error("Too many saved prompts are named " + name);
+}
+
 /** Whether a file is the one `claimNewPromptFile` would name for `name`. */
 function fileFitsName(filePath: string, name: string): boolean {
   // Case-blind: on a case-insensitive disk `Review.md` is `review.md`.
@@ -242,6 +266,7 @@ function fileFitsName(filePath: string, name: string): boolean {
 export async function saveSavedPrompt(params: {
   directory: string;
   request: SavedPromptSaveRequest;
+  upsertByName?: boolean;
 }): Promise<SavedPrompt> {
   const { directory, request } = params;
   const name = toSavedPromptName(request.name);
@@ -256,17 +281,25 @@ export async function saveSavedPrompt(params: {
   if (Buffer.byteLength(text) > MAX_FILE_BYTES) throw new Error("Prompt metadata is too large.");
   const replacing = request.id ? personalPromptFile(directory, request.id) : undefined;
   await mkdir(directory, { recursive: true });
-  const moving = replacing !== undefined && !fileFitsName(replacing, name);
-  const filePath = replacing && !moving ? replacing : await claimNewPromptFile(directory, name);
-  const claimed = filePath !== replacing;
-  const temporary = `${filePath}.${randomUUID()}.tmp`;
+  const moving = replacing !== undefined && !params.upsertByName && !fileFitsName(replacing, name);
+  const temporary = path.join(directory, randomUUID() + ".tmp");
+  let filePath: string;
   try {
     await writeFile(temporary, text, { encoding: "utf8", flag: "wx" });
-    await rename(temporary, filePath);
+    if (params.upsertByName && !replacing && !request.projectPath) {
+      filePath = await publishNewTemplate(directory, name, temporary);
+    } else {
+      filePath = replacing && !moving ? replacing : await claimNewPromptFile(directory, name);
+      try {
+        await rename(temporary, filePath);
+      } catch (error) {
+        // A new prompt's claimed file is still empty; do not leave it behind.
+        if (filePath !== replacing) await unlink(filePath).catch(() => undefined);
+        throw error;
+      }
+    }
   } catch (error) {
     await unlink(temporary).catch(() => undefined);
-    // A new prompt's claimed file is still empty; do not leave it behind.
-    if (claimed) await unlink(filePath).catch(() => undefined);
     throw error;
   }
   // The new file holds the prompt now; a prompt deleted meanwhile stays gone.

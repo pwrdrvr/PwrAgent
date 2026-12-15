@@ -1,7 +1,7 @@
 import { lstat } from "node:fs/promises";
 import path from "node:path";
 import { previewPromptTemplate, renderPromptTemplate, type PromptValues } from "@pwragent/shared/prompt-template";
-import { isSavedPromptName, type SavedPromptSaveRequest } from "@pwragent/shared/saved-prompts";
+import { isSavedPromptName, toSavedPromptName, type SavedPromptSaveRequest } from "@pwragent/shared/saved-prompts";
 import { promptContextTokens, type PromptContext } from "./prompt-context-tokens";
 import {
   deleteSavedPrompt, listSavedPrompts, parseSavedPromptSaveRequest,
@@ -27,7 +27,7 @@ export class PromptTemplateService {
 
   async list(context = this.context) {
     await rejectLink(this.directory);
-    const projectPath = context.repo?.path;
+    const projectPath = context.projectPath ?? context.repo?.path;
     if (projectPath) {
       await rejectLink(path.join(projectPath, ".agents"));
       await rejectLink(path.join(projectPath, ".agents", "prompts"));
@@ -43,7 +43,14 @@ export class PromptTemplateService {
     if (candidates.length > 1) throw new Error("Ambiguous prompt name: " + name);
     const prompt = candidates[0];
     if (writing && prompt?.source === "repository") throw new Error("Repository prompts are read-only.");
-    if (!prompt && errors?.length) throw new Error(errors.map((error) => error.message).join("\n"));
+    if (!prompt) {
+      const failure = errors?.find(({ filePath }) => {
+        const { name: stem, ext } = path.parse(filePath);
+        // A directory failure prevents determining whether the name exists.
+        return ext.toLowerCase() !== ".md" || toSavedPromptName(stem) === name;
+      });
+      if (failure) throw new Error(failure.message);
+    }
     return prompt;
   }
 
@@ -61,6 +68,7 @@ export class PromptTemplateService {
     return await saveSavedPrompt({
       directory: this.directory,
       request: { name, body, description, variables, id: current?.id, projectPath: current?.projectPath },
+      upsertByName: true,
     });
   }
 

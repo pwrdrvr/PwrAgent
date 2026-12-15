@@ -6,6 +6,8 @@ import type { PrSummary, ThreadOverlayState } from "@pwragent/shared/contracts/n
 import type { PromptValues } from "@pwragent/shared/prompt-template";
 
 export type PromptContext = {
+  /** Composer scope stays on the checkout even when repo.path is a worktree. */
+  projectPath?: string;
   repo?: { name?: string; path?: string };
   git?: { branch?: string; base?: string; diff_stat?: string };
   pr?: Pick<PrSummary, "number" | "title" | "url">;
@@ -39,12 +41,13 @@ export function threadPromptContext(
     ? [git.baseDiffFiles, git.baseDiffAdditions, git.baseDiffDeletions]
     : [git.dirtyFiles, git.dirtyAdditions, git.dirtyDeletions]);
   return {
+    projectPath: directory?.path,
     thread: { id: threadId, title: overlay?.title ?? thread?.title },
     repo: directory && { name: path.basename(directory.path), path: directory.worktreePath ?? directory.path },
     git: {
       branch: overlay?.observedGitBranch ?? thread?.observedGitBranch ?? directory?.gitBranch
         ?? overlay?.gitBranch ?? thread?.gitBranch,
-      base: pr?.baseRefName ?? git?.baseBranch,
+      base: git?.baseBranch ?? pr?.baseRefName,
       diff_stat: diff && diff.every((value) => value !== undefined)
         ? diff[0] + " files, +" + diff[1] + " -" + diff[2] : undefined,
     },
