@@ -1,4 +1,4 @@
-import { ASSIGNED_AGENT_SCHEMA } from "./assigned-agent-store";
+import { ASSIGNED_AGENT_SCHEMA, TASK_HANDOFF_SCHEMA } from "./assigned-agent-store";
 import { WORKFLOW_GRAPH_SCHEMA } from "./workflow-graph-store";
 import { SCRIPT_SCHEMA } from "./script-store";
 import { OPEN_REPLAY_GATE } from "./token-miser-storage-sqlite";
@@ -3358,6 +3358,11 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
     db.exec(SCRIPT_SCHEMA);
     db.exec(WORKFLOW_GRAPH_SCHEMA);
     db.exec(ASSIGNED_AGENT_SCHEMA);
+    if (tableExists(db, "threads") && !tableExists(db, "task_handoffs")) db.exec(TASK_HANDOFF_SCHEMA);
+    if (!tableColumnExists(db, "assigned_waiters", "caller")) {
+      db.exec("ALTER TABLE assigned_waiters ADD COLUMN caller TEXT");
+    }
+    db.exec("CREATE INDEX IF NOT EXISTS assigned_waiter_caller ON assigned_waiters(caller)");
     ensureResearchProjections(db);
     // Profiles that created the table before decisions could run on Jev or a
     // local model. Every row they hold ran on OpenAI.
@@ -4991,6 +4996,7 @@ function tableColumnExists(
   db: BetterSqlite3.Database,
   tableName:
     | "app_runtime_instances"
+    | "assigned_waiters"
     | "automation_pruned_run_costs"
     | "automation_runs"
     | "automations"
@@ -5105,6 +5111,7 @@ function readTableInfo(
   db: BetterSqlite3.Database,
   tableName:
     | "app_runtime_instances"
+    | "assigned_waiters"
     | "automation_pruned_run_costs"
     | "automation_runs"
     | "automations"
@@ -5131,6 +5138,8 @@ function readTableInfo(
       return db.prepare("PRAGMA table_info(openai_decision_versions)").all() as Array<{
         name: string;
       }>;
+    case "assigned_waiters":
+      return db.prepare("PRAGMA table_info(assigned_waiters)").all() as Array<{ name: string }>;
     case "app_runtime_instances":
       return db.prepare("PRAGMA table_info(app_runtime_instances)").all() as Array<{
         name: string;

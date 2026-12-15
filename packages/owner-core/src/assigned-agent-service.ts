@@ -4,13 +4,14 @@ import {
 
 export interface AssignedAgentRegistry {
   get(slug: string, projectKey?: string): AssignedAgent | undefined;
-  enqueue(id: string): number;
+  enqueue(id: string, caller?: TaskThread): number;
   first(id: string, ticket: number): boolean;
   release(ticket: number): void;
   bind(agent: AssignedAgent, ref: TaskThread): void;
 }
 
 export interface AgentLifecycle {
+  caller?: TaskThread;
   wait(signal: AbortSignal): Promise<void>;
   active(ref: TaskThread): Promise<boolean>;
   busy(ref: TaskThread): boolean;
@@ -32,14 +33,26 @@ export class AssignedAgentService {
     signal.throwIfAborted();
     const initial = this.registry.get(slug, projectKey);
     if (!initial) throw new Error("Unknown assigned agent");
-    const ticket = initial.mode === "singleton" ? this.registry.enqueue(initial.id) : undefined;
+    const ticket = initial.mode === "singleton" ? this.registry.enqueue(initial.id, host.caller) : undefined;
     const previous = this.tails.get(initial.id);
     let wake!: () => void;
-    const next = new Promise<void>((resolve) => { wake = resolve; });
+    // If a middle ticket is withdrawn, its successors still await the
+    // original predecessor, even after this caller has returned.
+    const released = new Promise<void>((resolve) => { wake = resolve; });
+    const next = previous ? previous.then(() => released) : released;
     if (ticket !== undefined) this.tails.set(initial.id, next);
     try {
       if (ticket !== undefined) {
-        await previous;
+        if (previous) {
+          let abort!: () => void;
+          const cancelled = new Promise<never>((_, reject) => { abort = () => reject(signal.reason); });
+          signal.addEventListener("abort", abort, { once: true });
+          try {
+            await Promise.race([previous, cancelled]);
+          } finally {
+            signal.removeEventListener("abort", abort);
+          }
+        }
         signal.throwIfAborted();
         while (!this.registry.first(initial.id, ticket)) await host.wait(signal);
       }
@@ -67,7 +80,9 @@ export class AssignedAgentService {
         await host.wait(signal);
       }
     } finally {
-      if (this.tails.get(initial.id) === next) this.tails.delete(initial.id);
+      if (ticket !== undefined) void next.then(() => {
+        if (this.tails.get(initial.id) === next) this.tails.delete(initial.id);
+      });
       wake();
       if (ticket !== undefined) this.registry.release(ticket);
     }
@@ -106,7 +121,7 @@ export function taskLineage(
     if (nodes.has(nodeId) || whole.has(identity) || (!child.turnId && threads.has(identity))) return;
     if (!child.turnId) whole.add(identity);
     const node: TaskLineageNode = {
-      nodeId, parentNodeId: parent?.nodeId, threadRef: { backend, threadId }, backend,
+      nodeId, navigable: edge.navigable, parentNodeId: parent?.nodeId, threadRef: { backend, threadId }, backend,
       roleSlug, roleName, agentMode, model, status, title: edge.title, startedByLabel,
       durationMs: Math.max(0, (edge.finishedAt ?? now) - edge.startedAt), costUsd: 0, children: [],
     };

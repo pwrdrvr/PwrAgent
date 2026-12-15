@@ -203,7 +203,8 @@ export class WorkflowService {
               });
               child = { backend: node.backend, threadId: turn.headlessThreadId, turnId: turn.turnId };
               assigned?.store.start({ parent: actor, child, title: node.template, roleSlug: node.role, model: node.model,
-                agentMode: "isolated", status: "running", startedAt });
+                agentMode: "isolated", navigable: node.backend !== "codex" && node.backend !== "claude",
+                status: "running", startedAt });
               return child;
             }, ({ backend, notification }) => {
               if (backend !== node.backend || notification.method !== "thread/turnQueue/updated") return;

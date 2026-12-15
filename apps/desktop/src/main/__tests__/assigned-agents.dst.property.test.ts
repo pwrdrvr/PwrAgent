@@ -148,3 +148,42 @@ it("checks the profile queue only once per uncontended local admission", async (
   }, new AbortController().signal)));
   expect(checks).toBe(16);
 });
+
+it("cancels a local middle waiter promptly without letting its successor pass the running owner", async () => {
+  const agent: AssignedAgent = {
+    slug: "lead", id: "1", name: "Lead", scope: "profile", description: "", mode: "singleton",
+    defaultBackend: "codex", defaultModel: "test", defaultReasoningEffort: "low", updatedAt: 1, createdAt: 1,
+  };
+  const tickets = new Set<number>();
+  let count = 0;
+  const service = new AssignedAgentService({
+    get: () => agent, enqueue: () => { tickets.add(++count); return count; },
+    release: (id) => { tickets.delete(id); },
+    first: (_, id) => tickets.values().next().value === id,
+    bind: (_, ref) => { agent.activeSingletonThreadRef = ref; },
+  });
+  const gate = Promise.withResolvers<void>();
+  const calls: number[] = [];
+  const middle = new AbortController();
+  const run = (id: number, signal = new AbortController().signal) => service.dispatch("lead", undefined, {
+    prepare: async () => {}, active: async () => true, busy: () => false,
+    wait: async () => { throw new Error("Successor lost its local predecessor"); },
+    create: async () => thread("bound"),
+    run: async (_, ref) => {
+      calls.push(id);
+      await gate.promise;
+      return { ...ref, text: String(id) };
+    },
+  }, signal);
+  const first = run(1);
+  const cancelled = run(2, middle.signal).catch((error: Error) => error.message);
+  const last = run(3);
+  middle.abort(new Error("cancel queued"));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  expect.soft([...tickets]).toEqual([1, 3]);
+  expect.soft(calls).toEqual([1]);
+  gate.resolve();
+  await Promise.all([first, last]);
+  expect(await cancelled).toBe("cancel queued");
+  expect(calls).toEqual([1, 3]);
+});

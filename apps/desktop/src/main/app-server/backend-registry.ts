@@ -15110,9 +15110,9 @@ export class DesktopBackendRegistry {
     }
   }
 
-  async startAssignedTurn(params: Parameters<DesktopBackendRegistry["startTurn"]>[0]) {
+  async startAssignedTurn(params: Parameters<DesktopBackendRegistry["startTurn"]>[0], source: "agent" | "automation") {
     try {
-      return await this.startTurn(params);
+      return await this.startTurn(params, source);
     } catch (error) {
       if (error instanceof ThreadAlreadyActiveError || error instanceof CodexThreadBusyBeforeStartError) return "busy" as const;
       throw error;
@@ -26673,7 +26673,7 @@ export class DesktopBackendRegistry {
     });
   }
 
-  private async buildAgentMessageOrigin(params: {
+  async buildAgentMessageOrigin(params: {
     backend: AppServerBackendKind;
     threadId: string;
     turnId?: string;

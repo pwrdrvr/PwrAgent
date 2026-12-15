@@ -24,6 +24,7 @@ export type AssignedAgent = {
 export type AgentDefinition = Omit<AssignedAgent, "id" | "createdAt" | "updatedAt" | "activeSingletonThreadRef">;
 
 export type TaskEdge = {
+  navigable?: boolean;
   parent: TaskActor;
   child: TaskActor;
   roleSlug?: string;
@@ -37,7 +38,7 @@ export type TaskEdge = {
   startedByLabel?: string;
 };
 
-export type TaskLineageNode = Pick<TaskEdge, "roleSlug" | "roleName" | "agentMode" | "title" | "model" | "status" | "startedByLabel"> & {
+export type TaskLineageNode = Pick<TaskEdge, "navigable" | "roleSlug" | "roleName" | "agentMode" | "title" | "model" | "status" | "startedByLabel"> & {
   nodeId: string;
   threadRef: TaskThread;
   backend: AppServerBackendKind;

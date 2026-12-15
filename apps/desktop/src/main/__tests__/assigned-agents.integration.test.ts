@@ -8,6 +8,7 @@ import { resolveAgentToolCatalogs } from "../agent-tools/agent-tool-catalog-regi
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { DesktopAssignedAgents } from "../assigned-agents/desktop-assigned-agents";
 import { PromptTemplateService } from "../saved-prompts/prompt-template-service";
+import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { StateDb } from "../state/state-db";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { WorkflowService } from "../workflows/workflow-service";
@@ -33,12 +34,30 @@ it("dispatches through MCP and workflow targets, prices only selected turns and 
     let mode = "full-access";
     const startTurn = vi.fn(async ({ backend, threadId }: typeof actor) => {
       const turnId = String(++turn);
+      for (const listener of listeners) {
+        for (const [id, text] of [[turnId, "Progress"], [turnId, "PRIVATE ANSWER"], ["other", "Wrong turn"]]) {
+          listener({ backend, notification: { method: "item/completed", params: {
+            threadId, turnId: id, item: { type: "agentMessage", id: "answer", text },
+          } } } as AgentEvent);
+        }
+      }
       for (const listener of listeners) listener({ backend, notification: {
         method: "turn/completed", params: { threadId, turnId, turn: { id: turnId, status: "completed" } },
       } } as AgentEvent);
       return { backend, threadId, turnId };
     });
     const host = {
+      buildAgentMessageOrigin: async () => ({ kind: "agent", sourceThread: {
+        backend: actor.backend, threadId: actor.threadId, turnId: actor.turnId, title: "Project",
+      } }),
+      startAutomationHeadlessTurn: async ({ automationRunId }: { automationRunId: string }) => {
+        for (const listener of listeners) listener({ backend: "codex", notification: {
+          method: "thread/turnQueue/updated", params: {
+            automationRunId, status: "terminal", terminalStatus: "turn/completed", turnId: "inline",
+          },
+        } } as AgentEvent);
+        return { headlessThreadId: "temporary", turnId: "inline" };
+      },
       getCachedThreadSummary: () => ({ projectKey: "demo", title: "Project" }),
       resolveAgentCallerExecutionMode: async () => mode,
       getThreadAgentMetadata: async () => ({}),
@@ -53,7 +72,7 @@ it("dispatches through MCP and workflow targets, prices only selected turns and 
       },
     } as unknown as DesktopBackendRegistry;
     host.assignedAgents = new DesktopAssignedAgents(host, store);
-    const finished = Promise.withResolvers<WorkflowRun>();
+    let finished = Promise.withResolvers<WorkflowRun>();
     class ObservedStore extends WorkflowGraphStore {
       override save(run: WorkflowRun, ...steps: WorkflowStep[]) {
         super.save(run, ...steps);
@@ -81,8 +100,11 @@ it("dispatches through MCP and workflow targets, prices only selected turns and 
     expect((await call("assigned_agent_dispatch", { ...request, sandbox: "danger-full-access" })).isError).toBe(true);
     await measure("assigned-first", "Admit, restrict, bind and complete the first role turn", async () => {
       const first = await call("assigned_agent_dispatch", request);
-      expect(first.structuredContent).toMatchObject({ threadId: "persistent", turnId: "1" });
+      expect.soft(first.structuredContent).toMatchObject({ threadId: "persistent", turnId: "1", text: "PRIVATE ANSWER" });
     });
+    expect.soft(startTurn.mock.calls[0]).toMatchObject([{
+      messageOrigin: { kind: "agent", sourceThread: { threadId: "manager", turnId: "owner" } },
+    }, "agent"]);
     expect(startTurn.mock.calls[0]![0]).toMatchObject({
       input: [{ text: "Plan 3 for manager\n\nPRIVATE BODY" }], routing: { callerKind: "assigned_agent", role: "lead" },
     });
@@ -90,23 +112,40 @@ it("dispatches through MCP and workflow targets, prices only selected turns and 
       expect((await call("assigned_agent_dispatch", request)).isError).toBeFalsy();
     });
     graphs.publish({
-      id: "test", slug: "test", version: 1, inputs: {}, limits: { maxStepsPerRun: 1, maxIterations: 1 },
-      nodes: [{ type: "agent_turn", id: "step", template: "work", target: { agent: "lead" },
-        timeoutMs: 60000, vars: { count: 4 }, costUsd: 1 }],
-      edges: [{ from: "step", port: "ok", exit: "done" }],
+      id: "test", slug: "test", version: 1, inputs: {}, limits: { maxStepsPerRun: 2, maxIterations: 1 },
+      nodes: [
+        { type: "agent_turn", id: "step", template: "work", target: { agent: "lead" },
+          timeoutMs: 60000, vars: { count: 4 }, costUsd: 1 },
+        { type: "match", id: "answer", path: "nodes.step.text", op: "eq", value: "PRIVATE ANSWER", timeoutMs: 60000 },
+      ],
+      edges: [
+        { from: "step", port: "ok", to: "answer" },
+        { from: "answer", port: "true", exit: "done" },
+        { from: "answer", port: "false", exit: "missing" },
+      ],
     });
     expect((await call("workflow_trigger", { slug: "test", input: {} })).isError).toBeFalsy();
-    expect(await finished.promise).toMatchObject({ status: "succeeded" });
+    expect.soft(await finished.promise).toMatchObject({ status: "succeeded", exit: "done" });
+    expect.soft(startTurn.mock.calls[2]).toMatchObject([{
+      messageOrigin: { kind: "agent", sourceThread: { threadId: "manager" } },
+    }, "automation"]);
     expect(startTurn.mock.calls[2]![0]).toMatchObject({
       input: [{ text: "Plan 4 for manager\n\nImplement 4" }], routing: { callerKind: "workflow", role: "lead" },
     });
     expect(host.startThread).toHaveBeenCalledTimes(1);
     expect(listeners.size).toBe(0);
     expect(JSON.stringify(db.raw.prepare("SELECT * FROM task_edges").all())).not.toContain("PRIVATE BODY");
-    db.raw.prepare("INSERT INTO threads(thread_id, payload) VALUES (?, ?)").run("codex:child", JSON.stringify({
-      backend: "codex", threadId: "child", handoffOrigin: { sourceBackend: "codex", sourceThreadId: "persistent",
-        sourceTurnId: "2", taskTitle: "Review", createdAt: 1 },
-    }));
+    expect(JSON.stringify(db.raw.prepare("SELECT * FROM task_edges").all())).not.toContain("PRIVATE ANSWER");
+    const overlay = new SqliteOverlayStore(db);
+    const handoff = await measureSqliteWrites(async () => {
+      await overlay.setThreadHandoffOrigin({
+        backend: "codex", threadId: "child", handoffOrigin: {
+          sourceBackend: "codex", sourceThreadId: "persistent", sourceTurnId: "2", taskTitle: "Review", createdAt: 1,
+          seedMode: "clean", groupingMode: "none",
+          workspace: { mode: "same", cwd: tempDir, git: { kind: "git_local", worktreeCreationAvailable: true } },
+        },
+      });
+    });
     for (const id of [1, 2, 3, 99]) {
       db.raw.prepare(`INSERT INTO thread_usage_lines(usage_line_id, backend, thread_id, turn_id, source, scope, status,
         created_at, input_tokens, cached_input_tokens, uncached_input_tokens, output_tokens, reasoning_output_tokens,
@@ -119,10 +158,21 @@ it("dispatches through MCP and workflow targets, prices only selected turns and 
       const result = await call("task_lineage_get", {});
       expect(result.structuredContent).toMatchObject({ tasks: 5, agents: 3, totalCostMicros: 600000 });
     });
-    const child = { backend: "codex" as const, threadId: "workflow", turnId: "one" };
-    await measure("assigned-workflow", "Record a headless workflow task through completion", async () => {
-      store.start({ parent: actor, child, title: "Build", startedAt: 1, status: "running" });
-      store.finish(child, "completed");
+    graphs.publish({
+      id: "inline", slug: "inline", version: 1, inputs: {}, limits: { maxStepsPerRun: 1, maxIterations: 1 },
+      nodes: [{ type: "agent_turn", id: "step", template: "work", role: "writer", backend: "codex",
+        model: "test", reasoningEffort: "low", timeoutMs: 60000, vars: { count: 1 }, costUsd: 1 }],
+      edges: [{ from: "step", port: "ok", exit: "done" }],
+    });
+    finished = Promise.withResolvers<WorkflowRun>();
+    await measure("assigned-workflow", "Trigger a one-step inline workflow through terminal lineage and run checkpoints", async () => {
+      expect((await call("workflow_trigger", { slug: "inline", input: {} })).isError).toBeFalsy();
+      expect(await finished.promise).toMatchObject({ status: "succeeded" });
+      const inline = host.assignedAgents!.lineage(actor).root.children.find((node) => node.threadRef.threadId === "temporary");
+      expect.soft(inline).toMatchObject({ status: "completed", navigable: false });
+    });
+    expectSqliteWriteBudget({
+      scenario: "assigned-handoff", note: "Record an ordinary handoff and its parent lookup in one overlay commit", writes: handoff.writes,
     });
     await measure("assigned-delete", "Forget role, retaining lineage and thread restrictions", async () => {
       expect((await call("assigned_agent_delete", { slug: "lead", scope: "profile" })).structuredContent).toEqual({ deleted: true });
@@ -174,6 +224,151 @@ it("preserves a singleton across profile reopens and fences mutation behind othe
   } finally {
     first.close();
     second.close();
+    removeTempStateDbDir(tempDir);
+  }
+});
+
+it("rejects transitive waits atomically across owners and permits the request after release", () => {
+  const { dbPath, tempDir } = createTempStateDb("assigned-cycle-");
+  const db = StateDb.open(dbPath);
+  const other = StateDb.open(dbPath);
+  try {
+    const left = new AssignedAgentStore(db, () => true);
+    const right = new AssignedAgentStore(other, () => true);
+    const [a, b, c] = ["a", "b", "c"].map((slug) => {
+      const ref = { backend: "codex" as const, threadId: slug };
+      const agent = left.upsert({ ...role, slug, toolAllowlist: [] });
+      left.bind(agent, ref);
+      return { ...ref, id: agent.id };
+    });
+    const ab = left.enqueue(b!.id, a!);
+    expect(() => right.enqueue(a!.id, b!)).toThrow(/cycle/i);
+    const bc = right.enqueue(c!.id, b!);
+    expect(() => right.enqueue(a!.id, c!)).toThrow(/cycle/i);
+    expect(db.raw.prepare("SELECT COUNT(*) FROM assigned_waiters").pluck().get()).toBe(2);
+    left.release(ab);
+    right.release(bc);
+    right.release(right.enqueue(a!.id, c!));
+    const child = { backend: "codex" as const, threadId: "persona", turnId: "work" };
+    left.start({ parent: a!, child, agentMode: "isolated", title: "Review", status: "running", startedAt: 1 });
+    const cb = right.enqueue(b!.id, child);
+    expect(() => left.enqueue(a!.id, b!)).toThrow(/cycle/i);
+    left.finish(child, "completed");
+    right.release(cb);
+    right.release(right.enqueue(a!.id, b!));
+  } finally {
+    other.close();
+    db.close();
+    removeTempStateDbDir(tempDir);
+  }
+});
+
+it("reconciles abandoned edges once, without changing live tasks or extending interrupted durations", async () => {
+  vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+  const { dbPath, tempDir } = createTempStateDb("assigned-loss-");
+  const db = StateDb.open(dbPath);
+  try {
+    let alive = true;
+    const store = new AssignedAgentStore(db, () => alive);
+    const child = { backend: "codex" as const, threadId: "orphan", turnId: "one" };
+    store.start({ parent: actor, child, title: "Review", startedAt: 1, status: "running" });
+    const read = () => store.lineage({ backend: actor.backend, threadId: actor.threadId }, "root", () => ({ status: "idle" }));
+    expect(read().root.children[0]?.status).toBe("running");
+    alive = false;
+    const { writes, result } = await measureSqliteWrites(async () => read());
+    expect(result.root.children[0]?.status).toBe("interrupted");
+    expectSqliteWriteBudget({ scenario: "assigned-recovery", note: "Reconcile one dead owner's running task on demand", writes });
+    const again = await measureSqliteWrites(async () => read());
+    expect(again.result.root.children).toEqual(result.root.children);
+    expect(again.writes.commits).toBe(0);
+  } finally {
+    db.close();
+    vi.unstubAllEnvs();
+    removeTempStateDbDir(tempDir);
+  }
+});
+
+it("keeps the admission ticket and listener until the actual terminal after a failed interrupt", async () => {
+  const { dbPath, tempDir } = createTempStateDb("assigned-abort-");
+  const db = StateDb.open(dbPath);
+  try {
+    const store = new AssignedAgentStore(db, () => true);
+    const agent = store.upsert({ ...role, toolAllowlist: [], instructionsTemplateId: undefined });
+    const controller = new AbortController();
+    const accepted = Promise.withResolvers<void>();
+    const child = { backend: "codex" as const, threadId: "active", turnId: "current" };
+    let send: ((event: AgentEvent) => void) | undefined;
+    const host = {
+      resolveAgentCallerExecutionMode: async () => "full-access", getThreadAgentMetadata: async () => ({}),
+      buildAgentMessageOrigin: async () => ({ kind: "agent" }), getCachedThreadSummary: () => undefined,
+      turnRouting: {}, resolveThreadWorkspaceCwd: async () => tempDir,
+      startThread: async () => child, startAssignedTurn: async () => child,
+      interruptTurn: vi.fn(async () => { throw new Error("Interrupt unavailable"); }),
+      onEvent: (listener: (event: AgentEvent) => void) => { send = listener; return () => { send = undefined; }; },
+    } as unknown as DesktopBackendRegistry;
+    const record = store.start.bind(store);
+    vi.spyOn(store, "start").mockImplementation((edge) => { record(edge); accepted.resolve(); });
+    const service = new DesktopAssignedAgents(host, store);
+    const dispatch = service.dispatch(actor, agent.slug, "Task", {}, "assigned_agent", controller.signal);
+    const outcome = expect(dispatch).rejects.toThrow("cancel");
+    await accepted.promise;
+    controller.abort(new Error("cancel"));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(host.interruptTurn).toHaveBeenCalledTimes(1);
+    expect.soft(service.lineage(actor).root.children[0]?.status).toBe("running");
+    const peer = store.enqueue(agent.id);
+    expect.soft(store.first(agent.id, peer)).toBe(false);
+    send?.({ backend: "codex", notification: { method: "turn/completed", params: {
+      threadId: child.threadId, turnId: child.turnId, turn: { id: child.turnId, status: "completed" },
+    } } } as AgentEvent);
+    await outcome;
+    expect(store.first(agent.id, peer)).toBe(true);
+    expect(service.lineage(actor).root.children[0]?.status).toBe("completed");
+    expect(send).toBeUndefined();
+  } finally {
+    db.close();
+    removeTempStateDbDir(tempDir);
+  }
+});
+
+it("counts child charges once, excludes unrelated singleton turns and flags ambiguous helper prices", () => {
+  const { dbPath, tempDir } = createTempStateDb("assigned-helpers-");
+  const db = StateDb.open(dbPath);
+  try {
+    const store = new AssignedAgentStore(db, () => true);
+    const root = { backend: actor.backend, threadId: actor.threadId };
+    const read = () => store.lineage(root, "root", () => ({ status: "idle" }));
+    db.raw.prepare(`INSERT INTO thread_pricing_summaries(provider, backend, thread_id, currency, usage_line_count,
+      priced_usage_line_count, unpriced_usage_line_count, input_tokens, cached_input_tokens, uncached_input_tokens,
+      output_tokens, reasoning_output_tokens, total_tokens, total_cost_micros, updated_at)
+      VALUES ('openai','codex','manager','USD',1,1,0,0,0,0,0,0,0,1,1)`).run();
+    for (const turnId of ["1", "2"]) {
+      store.start({ parent: actor, child: { backend: "codex", threadId: "worker", turnId },
+        title: "Task", startedAt: 1, status: "completed" });
+    }
+    const add = (id: string, thread: string, turn: string | null, cost: number) => {
+      db.raw.prepare(`INSERT INTO thread_usage_lines(usage_line_id, backend, thread_id, turn_id, source, scope, status,
+        created_at, input_tokens, cached_input_tokens, uncached_input_tokens, output_tokens, reasoning_output_tokens,
+        total_tokens, price_status, currency, uncached_input_cost_micros, cached_input_cost_micros, output_cost_micros,
+        total_cost_micros, updated_at, parent_thread_id, source_item_id)
+        VALUES (?, 'codex', ?, ?, 'test', 'turn', 'final',1,0,0,0,0,0,0,'priced','USD',0,0,0,?,1,?,?)`)
+        .run(id, thread, turn, cost, thread === "worker" ? null : "worker", id);
+    };
+    add("one", "worker", "1", 10);
+    add("two", "worker", "2", 20);
+    add("third", "worker", "3", 300);
+    add("extra", "helper", "1", 40);
+    add("elsewhere", "helper", "3", 500);
+    add("monitor", "native", "native-turn", 60);
+    db.raw.prepare(`INSERT INTO thread_sub_agents(thread_id, monitor_id, created_at, updated_at, status, card, monitor_thread_id)
+      VALUES ('codex:worker', 'monitor', 1, 1, 'completed', ?, 'native')`).run(JSON.stringify({ parentTurnId: "2" }));
+    expect.soft(read()).toMatchObject({ totalCostMicros: 131, partial: false });
+    add("native-more", "native", "another-turn", 70);
+    expect.soft(read()).toMatchObject({ totalCostMicros: 201, partial: false });
+    add("ambiguous", "another", null, 700);
+    expect(read()).toMatchObject({ totalCostMicros: 201, partial: true });
+  } finally {
+    db.close();
     removeTempStateDbDir(tempDir);
   }
 });

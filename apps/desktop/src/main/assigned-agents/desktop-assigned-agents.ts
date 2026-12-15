@@ -12,7 +12,7 @@ import {
 import { assignedAgentStorage } from "../storage/desktop-assigned-agent-storage";
 
 type Outcome = { status: string; text: string };
-type Receive = (id: string, outcome: Outcome) => void;
+type Receive = (id: string, outcome: Outcome | string) => void;
 
 export class DesktopAssignedAgents {
   private readonly listeners = new Map<string, Receive>();
@@ -92,6 +92,7 @@ export class DesktopAssignedAgents {
     }
     let prompt = task;
     return this.lifecycle.dispatch(slug, projectKey, {
+      caller: actor,
       wait: async (signal) => { await sleep(200, undefined, { signal }); },
       active: async (ref) => {
         if (this.host.getThreadInfo(ref)?.archived) return false;
@@ -128,15 +129,16 @@ export class DesktopAssignedAgents {
       },
       run: async (agent, ref) => {
         await this.authorize(actor);
+        const messageOrigin = await this.host.buildAgentMessageOrigin(actor);
         const executionMode = await this.host.resolveAgentCallerExecutionMode(ref);
         signal.throwIfAborted();
         const startedAt = Date.now();
         return this.observe(ref, signal, async () => {
           const turn = await this.host.startAssignedTurn({
-            ...ref, executionMode, input: [{ type: "text", text: prompt }],
+            ...ref, executionMode, messageOrigin, input: [{ type: "text", text: prompt }],
             model: agent.defaultModel, reasoningEffort: agent.defaultReasoningEffort,
             routing: { callerKind, role: slug, stepKind: slug, projectKey: project },
-          });
+          }, callerKind === "workflow" ? "automation" : "agent");
           if (turn === "busy") return turn;
           return {
             parent: actor, child: { ...ref, turnId: turn.turnId }, roleName: agent.name, roleSlug: slug, agentMode: agent.mode,
@@ -153,8 +155,18 @@ export class DesktopAssignedAgents {
     const key = buildThreadIdentityKey(ref.backend, ref.threadId);
     if (this.listeners.has(key)) throw new Error("Duplicate assigned thread admission");
     this.unsubscribe ??= this.host.onEvent(({ backend, notification, federationTarget }) => {
-      if (federationTarget?.scope === "remote"
-        || (notification.method !== "turn/completed" && notification.method !== "turn/failed" && notification.method !== "turn/cancelled")) return;
+      if (federationTarget?.scope === "remote") return;
+      if (backend === "codex" && notification.method === "item/completed") {
+        const { item, turnId, threadId } = notification.params;
+        if (turnId && item && typeof item === "object" && "type" in item && item.type === "agentMessage"
+          && "text" in item && typeof item.text === "string" && item.text.trim()
+          && (!("phase" in item) || item.phase !== "commentary")) {
+          this.listeners.get(buildThreadIdentityKey(backend, threadId))?.(turnId, item.text);
+        }
+        return;
+      }
+      if (notification.method !== "turn/completed" && notification.method !== "turn/failed"
+        && notification.method !== "turn/cancelled") return;
       const listener = this.listeners.get(buildThreadIdentityKey(backend, notification.params.threadId));
       if (!listener) return;
       const id = turnIdFromTerminalNotification(notification);
@@ -174,16 +186,25 @@ export class DesktopAssignedAgents {
   }
 
   private async observe(ref: TaskThread, signal: AbortSignal, start: () => Promise<TaskEdge | "busy">) {
+    // Codex emits its answer separately, sometimes before start resolves.
+    // Keep only the last completed message for each pending turn, in memory.
+    const answers = new Map<string, string>();
     const early = new Map<string, Outcome>();
     const done = Promise.withResolvers<Outcome>();
     let target: TaskActor | undefined;
-    const unsubscribe = this.listen(ref, (id, outcome) => {
-      if (target?.turnId === id) done.resolve(outcome);
-      else if (!target && !early.has(id)) early.set(id, outcome);
+    const unsubscribe = this.listen(ref, (id, event) => {
+      if ((target && target.turnId !== id) || early.has(id)) return;
+      if (typeof event === "string") {
+        answers.set(id, event);
+        return;
+      }
+      const outcome = { ...event, text: event.text || answers.get(id) || "" };
+      if (target) done.resolve(outcome);
+      else early.set(id, outcome);
     });
     const abort = () => {
+      // Interrupt is a request. Only a matching terminal releases admission.
       if (target?.turnId) void this.host.interruptTurn({ ...target, turnId: target.turnId }).catch(() => undefined);
-      done.resolve({ status: "cancelled", text: "" });
     };
     try {
       const edge = await start();
@@ -191,7 +212,7 @@ export class DesktopAssignedAgents {
       target = edge.child;
       this.store.start(edge);
       signal.addEventListener("abort", abort, { once: true });
-      if (signal.aborted) abort();
+      if (signal.aborted && !early.has(target.turnId!)) abort();
       const result = early.get(target.turnId!) ?? await done.promise;
       this.store.finish(target, result.status);
       signal.throwIfAborted();

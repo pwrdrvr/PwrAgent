@@ -95,6 +95,15 @@ function schemaAtV80(db: StateDb): { sha256: string; objects: number; userVersio
     && row.tbl_name !== "factory_work_item_dag_edges"
     && row.name !== "idx_thread_dependencies_merge_holds"
     && row.tbl_name !== "openai_decision_versions"
+    && row.tbl_name !== "assigned_agents"
+    && row.tbl_name !== "assigned_waiters"
+    && row.tbl_name !== "assigned_threads"
+    && row.tbl_name !== "task_edges"
+    && row.tbl_name !== "task_handoffs"
+    && row.name !== "task_handoff_source"
+    && row.name !== "task_handoff_insert"
+    && row.name !== "task_handoff_update"
+    && row.name !== "task_handoff_delete"
     && row.tbl_name !== "workflow_graph_versions"
     && row.tbl_name !== "workflow_graph_runs"
     && row.tbl_name !== "workflow_graph_steps"
@@ -262,6 +271,7 @@ it("binds desktop adapters and state compatibility exports to one portable imple
 // These are old profile shapes already supported by the versioned ladder.
 // SQLite's schema, rather than a list of expected columns, is the oracle.
 const upgrades = [
+  { version: CURRENT_STATE_DB_USER_VERSION, sql: "DROP TABLE assigned_agents; DROP TABLE assigned_waiters; DROP TABLE assigned_threads; DROP TABLE task_edges; DROP TRIGGER task_handoff_insert; DROP TRIGGER task_handoff_update; DROP TRIGGER task_handoff_delete; DROP VIEW task_handoff_source; DROP TABLE task_handoffs" },
   { version: CURRENT_STATE_DB_USER_VERSION, sql: "DROP TABLE workflow_graph_versions; DROP TABLE workflow_graph_runs; DROP TABLE workflow_graph_steps" },
   { version: CURRENT_STATE_DB_USER_VERSION, sql: "DROP TABLE script_versions; DROP TABLE script_kv; DROP TABLE script_runs" },
   { version: 70, sql: "ALTER TABLE thread_usage_lines DROP COLUMN account_key" },

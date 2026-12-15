@@ -55,8 +55,10 @@ export function TaskLineageTree({ lineage, refresh }: { lineage: TaskLineage; re
                 <span className="task-lineage__status" data-status={node.status}>{node.status}</span>
               </div>
               <span>{node.model ?? node.backend}</span>
-              <button type="button" className="task-lineage__title" disabled={!links}
-                onClick={() => links?.show({ ...node.threadRef, title: node.title })}>{node.title}</button>
+              {links && node.navigable !== false ? (
+                <button type="button" className="task-lineage__title"
+                  onClick={() => links.show({ ...node.threadRef, title: node.title })}>{node.title}</button>
+              ) : <span className="task-lineage__title">{node.title}</span>}
               <div className="task-lineage__bar">
                 <span>${node.costUsd.toFixed(2)} · {duration(node.durationMs)}</span>
                 {count > 0 && (

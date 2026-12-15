@@ -325,3 +325,26 @@ describe("ThreadFamilyPricingCard", () => {
     expect(fold).toHaveTextContent("$0.080+");
   });
 });
+
+it("keeps ephemeral workflow results visible without offering a dead thread link", async () => {
+  const onShowThread = vi.fn();
+  const root = {
+    nodeId: "parent", threadRef: { backend: "codex" as const, threadId: "parent" },
+    backend: "codex" as const, title: "Project overview", durationMs: 100, costUsd: 0, status: "idle",
+  };
+  const lineage = {
+    tasks: 2, agents: 2, totalCostMicros: 0, partial: false,
+    root: { ...root, children: [{ ...root, title: "Inline writer", nodeId: "temporary",
+      threadRef: { ...root.threadRef, threadId: "temporary" }, navigable: false, children: [] }] },
+  };
+  render(
+    <ThreadLinkProvider threads={[]} onShowThread={onShowThread}>
+      <ThreadFamilyPricingCard includeLineage subThreadCount={0} backend="codex" threadId="parent"
+        desktopApi={{ readThreadFamilyPricing: async () => ({ readAt: 0, members: [], lineage }) }} />
+    </ThreadLinkProvider>,
+  );
+  expect(await screen.findByText("Inline writer")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Inline writer" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Project overview" }));
+  expect(onShowThread).toHaveBeenCalledWith(expect.objectContaining({ threadId: "parent" }));
+});
