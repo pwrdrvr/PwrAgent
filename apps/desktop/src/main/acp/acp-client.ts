@@ -162,6 +162,7 @@ import {
   resolveAntigravityMcpToolTarget,
   type AcpMcpPermissionInspection,
 } from "./acp-mcp-permission.js";
+import { systemOrientationCovers } from "../agent-tools/pwragent-capability-orientation.js";
 import { isManagedReviewLedgerToolName } from "../agent-tools/pwragent-managed-review-ledger-tools.js";
 import { getMainLogger } from "../log.js";
 import {
@@ -404,8 +405,8 @@ export { resolveAntigravityMcpToolTarget };
  * tool in that thread with the agent's `allow_once`.
  */
 export const ACP_THREAD_TOOL_GRANT_OPTION_ID = "pwragent_allow_tool_for_thread";
-// System append survives compaction, but only the creating registration
-// can attest to it. Resume/load have no negotiated append guarantee.
+// System append survives compaction and same-process idle reloads.
+// A persisted receipt alone cannot attest to it after a restart.
 const ACP_SYSTEM_CAPABILITY_RECEIPT = "//system";
 
 type AcpSessionMcpServers = {
@@ -5971,7 +5972,12 @@ export class AcpAgentClient {
     });
     this.rememberSessionConfigOptions(protocolSessionId, result);
     this.rememberSessionModeMenu(protocolSessionId, result);
-    this.rememberSessionMcpServers(metadata.sessionId, mcpRegistration, mcpServerWireConfigs);
+    // Antigravity keeps the append when reopening its own idle session.
+    // A fresh client has no such evidence, even with a stored //system receipt.
+    const systemOrientation = this.idleClosedSessions.has(metadata.sessionId)
+      ? this.sessionMcpServers.get(metadata.sessionId)?.systemOrientation
+      : undefined;
+    this.rememberSessionMcpServers(metadata.sessionId, mcpRegistration, mcpServerWireConfigs, systemOrientation);
     await Promise.resolve(mcpRegistration.bindThread?.(metadata.sessionId));
     if (this.disposed) {
       return undefined;
@@ -6414,7 +6420,7 @@ export class AcpAgentClient {
       // A live compaction during preflight invalidates the receipt we read
       // earlier. The new prompt can establish a fresh receipt.
       const systemCapability = registration?.systemOrientation
-        && (isProviderCommand || registration.systemOrientation === orientation)
+        && (isProviderCommand || systemOrientationCovers(registration.systemOrientation, orientation))
         ? retainedSystemCapabilityReceipt(storedReceipt) : undefined;
       const priorReceipt = activeTurn?.compacted ? systemCapability : storedReceipt;
       const [lastPersona, lastOrientation] = (priorReceipt ?? "").split("/");

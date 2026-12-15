@@ -10,6 +10,14 @@ export const ORIENTED_PWRAGENT_TOOLS: ReadonlySet<string> = new Set([
   READ_TOOL_GUIDE,
 ]);
 
+const monitorInstruction = "When available, use create_monitor_delegation for an explicit Job Monitor or a long command without a built-in wait.";
+
+// The system guidance already conditions monitor creation on availability.
+// Removing that capability alone doesn't invalidate the rest of the append.
+export function systemOrientationCovers(system: string, current: string | undefined): boolean {
+  return system === current || system.replace(monitorInstruction + " ", "") === current;
+}
+
 const searchInstructions = {
   codex: "Search exact names with tool_search. In Code Mode use tools.tool_search in exec and invoke the returned tool.",
   codexDirect: "Call the listed PwrAgent tools directly.",
@@ -29,7 +37,7 @@ export function buildPwrAgentCapabilityOrientation(
   return [
     "PwrAgent capabilities.",
     ...(handoff ? ["Delegate scoped work to another PwrAgent thread with handoff_task."] : []),
-    ...(monitor ? ["When available, use create_monitor_delegation for an explicit Job Monitor or a long command without a built-in wait."] : []),
+    ...(monitor ? [monitorInstruction] : []),
     ...(outline ? ["Use file_outline to locate symbols in a source file before reading selected lines."] : []),
     ...(route === "codex" || route === "codexDirect"
       ? ["For wait or write_stdin on running commands or cells, avoid tiny yields (5000ms or less) or repeated empty polls; pass large yield_time_ms (60000-300000ms) or use a durable wait/monitor."]
