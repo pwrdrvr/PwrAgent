@@ -1,0 +1,87 @@
+import { checkRouteScope } from "@pwragent/owner-core/turn-routing-engine";
+import { API_KEY_ID_PATTERN } from "@pwragent/shared/api-keys";
+import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
+import type { ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
+import {
+  parseTurnRouteContext, parseTurnRoutingRule, routeActionFields, routeId, routeMatchFields, routeObject,
+} from "@pwragent/shared/turn-routing";
+import type { TurnRoutingService } from "../turn-routing";
+import { checkAgentAccessRequest } from "./agent-access-ceiling";
+import {
+  agentToolFailure, agentToolSuccess, type AgentToolCallContext, type AgentToolDefinition,
+} from "./agent-tool-definition";
+
+export type RoutingTools = {
+  service: TurnRoutingService;
+  access(context: AgentToolCallContext): Promise<ThreadExecutionMode | undefined>;
+};
+
+const string = { type: "string" };
+const object = (properties: Record<string, unknown>, required: string[] = []) =>
+  ({ type: "object", additionalProperties: false, properties, required });
+const fields = (keys: readonly string[]) => Object.fromEntries(keys.map((name) => [name, string]));
+const rule = object({
+  id: string, enabled: { type: "boolean" }, priority: { type: "integer" },
+  match: object(fields(routeMatchFields)), set: object(fields(routeActionFields)),
+}, ["id", "match", "set"]);
+const byId = object({ id: string }, ["id"]);
+const operations = {
+  routing_rule_list: [true, "List profile turn routing rules and versions.", object({})],
+  routing_rule_get: [true, "Read one routing rule by id.", byId],
+  routing_rule_upsert: [false, "Replace a profile rule. Highest priority wins per field, ties by ascending id. Project matches may only lower effort. Use a vault id or unique name, never a key value.", object({ rule }, ["rule"])],
+  routing_rule_delete: [false, "Delete a profile routing rule by id.", byId],
+  routing_rule_test: [true, "Simulate a turn with optional replacement rule. No dispatch or audit write.", object({
+    context: object(fields([...routeMatchFields, "apiKeyId", "authProfileId"]), ["backend"]), rule,
+  }, ["context"])],
+} as const;
+
+function readRule(service: TurnRoutingService, value: unknown) {
+  const input = routeObject(value, Object.keys(rule.properties));
+  const set = routeObject(input.set, routeActionFields);
+  if (typeof set.apiKeyId === "string" && !API_KEY_ID_PATTERN.test(set.apiKeyId)) {
+    const name = routeId(set.apiKeyId);
+    const keys = service.vault?.readApiKeyRecords().filter((record) => record.name === name);
+    if (keys?.length !== 1) throw new Error("Unknown key.");
+    return parseTurnRoutingRule({ ...input, set: { ...set, apiKeyId: keys[0].id } });
+  }
+  return parseTurnRoutingRule(input);
+}
+
+export function buildTurnRoutingTools(tools: RoutingTools): AgentToolDefinition[] {
+  return (Object.keys(operations) as (keyof typeof operations)[]).map((name) => {
+    const [readOnlyHint, description, inputSchema] = operations[name];
+    return {
+      namespace: PWRAGENT_TOOL_NAMESPACE, name, inputSchema, description, deferLoading: true,
+      annotations: { readOnlyHint },
+      dispatch: async (args, context) => {
+        try {
+          const mode = await tools.access(context);
+          if (!mode || (!readOnlyHint && checkAgentAccessRequest(mode, { executionMode: "full-access" }))) {
+            return agentToolFailure({ code: "forbidden", message: "Routing access denied." });
+          }
+          routeObject(args, Object.keys(inputSchema.properties));
+          const { service } = tools;
+          const { storage } = service;
+          switch (name) {
+            case "routing_rule_list": return agentToolSuccess({ rules: storage.list() });
+            case "routing_rule_get": return agentToolSuccess({ rule: storage.get(routeId(args.id)) ?? null });
+            case "routing_rule_delete": return agentToolSuccess({ deleted: storage.delete(routeId(args.id)) });
+            case "routing_rule_upsert": {
+              const candidate = readRule(service, args.rule);
+              if (!checkRouteScope(candidate)) {
+                return agentToolFailure({ code: "forbidden", message: "Project rules can only lower effort." });
+              }
+              return agentToolSuccess({ rule: storage.upsert(candidate) });
+            }
+            case "routing_rule_test": {
+              const candidate = args.rule === undefined ? undefined : { ...readRule(service, args.rule), version: 0 };
+              return agentToolSuccess(await service.preview(parseTurnRouteContext(args.context), candidate));
+            }
+          }
+        } catch {
+          return agentToolFailure({ code: "invalid_arguments", message: "Check routing fields, scope and vault reference." });
+        }
+      },
+    };
+  });
+}

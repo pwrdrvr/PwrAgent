@@ -3478,6 +3478,7 @@ export class ThreadWorkspaceService {
       });
       onCreated?.({ backend, threadId });
       const turn = await this.host().startTurn({
+        routing: { callerKind: "handoff", stepKind: "subagent" },
         backend,
         threadId,
         input: [

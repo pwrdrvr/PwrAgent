@@ -9,6 +9,7 @@ import type { TokenMiserFocusedSummaries } from "../token-miser/token-miser-focu
 import type { AgentToolCatalogId, AgentToolCatalogSummary } from "@pwragent/shared/contracts/agent-tools";
 import type { ForgeAgentToolPolicy } from "@pwragent/shared/contracts/forge-agent-tools";
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
+import { buildTurnRoutingTools, type RoutingTools } from "./pwragent-turn-routing-agent-tools";
 import type { DynamicToolSpec } from "@pwrdrvr/codex-app-server-protocol/v2";
 import {
   buildAutomationInspectionToolRouter,
@@ -76,6 +77,7 @@ export type ResolvedAgentToolCatalog = {
 };
 
 export function resolveAgentToolCatalogs(params: {
+  routingTools?: RoutingTools;
   appManagementHandler?: PwrAgentAppManagementHandler;
   currentTurnInputSource?: CurrentTurnInputSourceHandler;
   appManagementAllowed?: boolean;
@@ -117,6 +119,7 @@ export function resolveAgentToolCatalogs(params: {
   const automationDynamicTools = automationRouter.buildDynamicToolSpecs();
   const appRouter = new AgentToolRouter([
     ...buildPwrAgentAppToolDefinitions(params.appManagementHandler, { advertise: params.appManagementAllowed === true }),
+    ...(params.routingTools ? buildTurnRoutingTools(params.routingTools) : []),
     buildPwrAgentToolGuideDefinition(),
     ...(params.currentTurnInputSource ? [buildCurrentTurnInputSourceTool(params.currentTurnInputSource)] : []),
   ]);

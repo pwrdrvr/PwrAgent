@@ -1,0 +1,160 @@
+import type { Query, SDKMessage, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+import type { ApiKeyRecord } from "@pwragent/shared/api-keys";
+import { parseTurnRoutingRule } from "@pwragent/shared/turn-routing";
+import fc from "fast-check";
+import { rmSync } from "node:fs";
+import path from "node:path";
+import { expect, it, vi } from "vitest";
+import { AgentToolRouter } from "../agent-tools/agent-tool-router";
+import { buildTurnRoutingTools } from "../agent-tools/pwragent-turn-routing-agent-tools";
+import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
+import { ClaudeSessionStore } from "../claude/claude-session-store";
+import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
+import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
+import { StateDb } from "../state/state-db";
+import { TurnRoutingStore } from "../storage/turn-routing-storage";
+import { TurnRoutingService } from "../turn-routing";
+import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
+import { MockBackendClient } from "./helpers/backend-registry-fixture";
+import { createTempStateDb, openInMemoryStateDb } from "./sqlite-test-utils";
+
+const key: ApiKeyRecord = {
+  id: "ak_12345678", name: "claude-expiring-credits", provider: "anthropic", allowedFeatures: ["claude_turn"],
+  createdAt: "", updatedAt: "", valueSha256Prefix: "00000000", fingerprint: "masked",
+};
+const secret = "sk-ant-fixture-do-not-log";
+const rule = { id: "credits", match: { backend: "claude" }, set: { apiKeyId: key.name } };
+const context = { backend: "claude" as const, model: "opus", reasoningEffort: "high" };
+function fixture(db: StateDb) {
+  const store = new TurnRoutingStore(db);
+  const resolveNamedApiKeyById = vi.fn(async () => secret);
+  const service = new TurnRoutingService(store, { readApiKeyRecords: () => [key], resolveNamedApiKeyById },
+    async () => ({ models: ["opus", "sonnet"].map((id) => ({ id, supportsReasoning: true, reasoningEfforts: ["low", "high"] })) }),
+    () => true);
+  function caller(mode?: "auto" | "default" | "full-access") {
+    const router = new AgentToolRouter(buildTurnRoutingTools({ service, access: async () => mode }));
+    return (tool: string, args: unknown = {}) => router.handleMcpToolCall({
+      backend: "claude", threadId: "agent", turnId: "active", tool, args,
+    });
+  }
+  return { store, service, caller, resolveNamedApiKeyById };
+}
+
+it("routes MCP rules through registry admission to Claude without persisting the SDK key", async () => {
+  const { tempDir, dbPath } = createTempStateDb("routing-");
+  const db = StateDb.open(dbPath);
+  const { caller, service, store, resolveNamedApiKeyById } = fixture(db);
+  const call = caller("full-access");
+  const launches: unknown[] = [];
+  const registry = createDesktopBackendRegistry({
+    turnRouting: service, codexClient: new MockBackendClient({}), overlayStore: new SqliteOverlayStore(db),
+    agentToolMcpServer: null, pdfToolMcpServer: null, messagingStore: null, threadTitleGenerationService: null,
+    claudeBackendOptions: {
+      store: new ClaudeSessionStore(path.join(tempDir, "claude")),
+      inspectInstallation: async () => ({ executable: "/fixture/claude", authStatus: "signed-in" }),
+      getSessionInfo: async () => undefined, discoverModels: async () => [], resolveEnv: async () => ({}),
+      query: ({ options, prompt }) => {
+        launches.push(options);
+        async function* run(): AsyncGenerator<SDKMessage> {
+          yield { type: "system", subtype: "init", session_id: "fixture" } as SDKMessage;
+          for await (const _ of prompt as AsyncIterable<SDKUserMessage>) {
+            yield { type: "result", subtype: "success", result: "OK", is_error: false } as SDKMessage;
+          }
+        }
+        return Object.assign(run(), { close: vi.fn() }) as unknown as Query;
+      },
+    },
+  });
+  try {
+    expect((await call("routing_rule_upsert", { rule })).structuredContent).toMatchObject({ rule: { set: { apiKeyId: key.id } } });
+    const set = { model: "sonnet", reasoningEffort: "low" };
+    expect((await call("routing_rule_upsert", { rule: { ...rule, id: "down", set } })).isError).toBeFalsy();
+    const dry = await call("routing_rule_test", { context });
+    expect(dry.structuredContent).toMatchObject({ effective: { ...set, apiKeyId: key.id }, matchedRuleIds: ["credits", "down"] });
+    expect(store.recent()).toEqual([]);
+    expect(resolveNamedApiKeyById).not.toHaveBeenCalled();
+    const { threadId } = await registry.startThread({ backend: "claude", cwd: tempDir });
+    await registry.startTurn({ ...context, threadId, input: [{ type: "text", text: "fixture prompt" }] });
+    expect(launches[0]).toMatchObject({
+      model: "sonnet", effort: "low", env: { ANTHROPIC_API_KEY: secret, CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1" },
+    });
+    expect(resolveNamedApiKeyById).toHaveBeenCalledWith(key.id, "claude_turn", "https://api.anthropic.com");
+    expect(store.recent()[0]).toMatchObject({ effective: dry.structuredContent?.effective });
+    expect(JSON.stringify([dry, await call("routing_rule_list"), store.recent()])).not.toContain(secret);
+    expect(JSON.stringify(store.recent())).not.toContain("fixture prompt");
+  } finally {
+    await registry.close();
+    db.close();
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+it("separates read and operate and never echoes malformed secret input", async () => {
+  const db = openInMemoryStateDb();
+  try {
+    const { caller, store } = fixture(db);
+    for (const mode of [undefined, "default", "auto", "full-access"] as const) {
+      const call = caller(mode);
+      for (const [name, args] of Object.entries({ list: {}, get: { id: "credits" }, test: { context }, upsert: { rule }, delete: { id: "credits" } })) {
+        const result = await call("routing_rule_" + name, args);
+        expect(Boolean(result.isError)).toBe(!mode || (mode !== "full-access" && ["upsert", "delete"].includes(name)));
+      }
+    }
+    const bad = await caller("full-access")("routing_rule_upsert", { rule: { ...rule, set: { apiKeyId: secret } } });
+    expect(bad.isError).toBe(true);
+    expect(JSON.stringify(bad)).not.toContain(secret);
+    expect(store.list()).toEqual([]);
+  } finally {
+    db.close();
+  }
+});
+
+it("agrees with a map across duplicate writes, replacements and deletes", () => {
+  const db = openInMemoryStateDb();
+  try {
+    const store = new TurnRoutingStore(db);
+    fc.assert(fc.property(fc.array(fc.tuple(fc.constantFrom("a", "b"), fc.integer({ min: -1, max: 2 })), { size: "max", maxLength: 25 }), (ops) => {
+      const model = new Map<string, number>();
+      for (const [id, priority] of ops) {
+        if (priority < 0) {
+          expect(store.delete(id)).toBe(model.delete(id));
+        } else {
+          const input = parseTurnRoutingRule({ id, priority, match: {}, set: { model: "opus" } });
+          const saved = store.upsert(input);
+          expect(store.upsert(input)).toEqual(saved);
+          model.set(id, priority);
+        }
+        expect(store.list().map(({ id, priority }) => [id, priority])).toEqual([...model].sort());
+      }
+      for (const id of model.keys()) store.delete(id);
+    }), { numRuns: 5 });
+  } finally {
+    db.close();
+  }
+});
+
+it("budgets CRUD, a matched dispatch and idle or duplicate work", async () => {
+  vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+  const { tempDir, dbPath } = createTempStateDb("route-budget-");
+  const db = StateDb.open(dbPath);
+  try {
+    const { service, store } = fixture(db);
+    const input = parseTurnRoutingRule({ ...rule, set: { apiKeyId: key.id } });
+    const create = await measureSqliteWrites(() => store.upsert(input));
+    const idle = await measureSqliteWrites(async () => {
+      store.upsert(input);
+      store.delete("missing");
+      await service.test(context);
+      await service.route({ backend: "codex", threadId: "other" }, {});
+    });
+    const dispatch = await measureSqliteWrites(() => service.route({ ...context, threadId: "test" }, context));
+    const remove = await measureSqliteWrites(() => store.delete(rule.id));
+    for (const [name, { writes }] of Object.entries({ create, idle, dispatch, remove })) {
+      expectSqliteWriteBudget({ scenario: "turn-routing-" + name, writes, note: "One routing " + name + " operation" });
+    }
+  } finally {
+    db.close();
+    rmSync(tempDir, { recursive: true, force: true });
+    vi.unstubAllEnvs();
+  }
+});

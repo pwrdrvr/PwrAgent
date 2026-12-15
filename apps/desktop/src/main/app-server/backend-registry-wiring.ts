@@ -10,6 +10,8 @@ import { parseActiveTurnKey } from "./thread-turn-keys";
 import { setProviderConcurrencyStatusResolver } from "../settings/provider-automation-policy-service";
 import { ThreadModelSettings } from "./thread-model-settings";
 import { AcpSessionRuntimeOptions } from "./acp-session-runtime-options";
+import { getTurnRoutingStorage } from "../storage/turn-routing-storage";
+import { resolveRoutedKey, TurnRoutingService } from "../turn-routing";
 import { HeadlessAutomationTurns } from "./headless-automation-turns";
 import { TurnEventObservers, type TurnEventObserver } from "./turn-event-observer";
 import { CodexRuntimeSupervisor } from "./codex-runtime-supervisor";
@@ -1249,6 +1251,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
               ]
             : resolveAgentToolCatalogs({
               appManagementAllowed: true, // Per-actor discovery is checked below for each MCP request.
+              routingTools,
               appManagementHandler: ports.appManagementHandler,
               currentTurnInputSource: ports.currentTurnInputSource,
               automationInspectionHandler: ports.automationInspectionHandler,
@@ -1336,7 +1339,19 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
               ],
             })
           : undefined);
+  const storage = settingsService && getTurnRoutingStorage();
+  const routing = options?.turnRouting ?? (storage ? new TurnRoutingService(storage, settingsService,
+    (backend) => ports.getBackendLaunchpadOptions(backend, "thread-start-defaults"), resolveCodexFastAllowedFn) : undefined);
+  const routingTools: RegistryDependencies["routingTools"] = routing && {
+    service: routing,
+    access: async (caller) => {
+      if (!caller.turnId || !ports.isLiveDynamicToolCall(caller.backend, caller)) return undefined;
+      const mode = await ports.resolveAgentCallerExecutionMode(caller);
+      return await ports.canManagePwrAgent(caller) ? mode : undefined;
+    },
+  };
   const claudeBackend = new ClaudeBackend({
+    resolveRoutedKey: async (id) => routing?.vault && await resolveRoutedKey(routing.vault, id, "claude"),
     inspectInstallation: options?.useMachineClaudeDiscovery
       ? inspectClaudeInstallation
       : async () => ({ authStatus: "unknown" }),
@@ -2120,7 +2135,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     resolveCodexModelProvidersFn,
   }, context.emit, () => ports);
   const acpSessionRuntimeOptions = new AcpSessionRuntimeOptions(acpBackend, overlayStore, context.emit, () => ports);
-  const headlessAutomation = new HeadlessAutomationTurns(context, threadMcpConnections, mcpGatewayTools, () => ports);
+  const headlessAutomation = new HeadlessAutomationTurns(context, threadMcpConnections, mcpGatewayTools, () => ports, routing, claudeBackend);
   const managedReviewService = new ManagedReviewService(
     context,
     () => ports,
@@ -2219,6 +2234,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
   const turnEventObservers = new TurnEventObservers(observers);
 
   const registry = new DesktopBackendRegistry({
+    routingTools,
     context,
     turnEventObservers,
     forgeToolBridge,

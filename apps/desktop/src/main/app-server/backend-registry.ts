@@ -1213,6 +1213,7 @@ class CompactionRecoveryRevoked extends Error {
 }
 
 type IdleSubmission = {
+  routing?: ThreadTurnQueueEntry["routing"];
   backend: AppServerBackendKind;
   threadId: string;
   input: AppServerTurnInputItem[];
@@ -1636,6 +1637,7 @@ export class DesktopBackendRegistry {
   >;
   private readonly queuedMessageTitler: QueuedMessageTitler;
   private automationInspectionHandler?: AutomationInspectionHandler;
+  private readonly routingTools?: RegistryDependencies["routingTools"];
   private appManagementHandler?: PwrAgentAppManagementHandler;
   private messagingWorkingUpdatesSettings?: Pick<DesktopSettingsService, "readMessagingSettings" | "setDevelopmentWorkingUpdatesDefault">;
   private starMapHandler?: PwrAgentStarMapHandler;
@@ -2380,6 +2382,7 @@ export class DesktopBackendRegistry {
     dependencies: RegistryDependencies,
     connect: (ports: ReturnType<DesktopBackendRegistry["constructionPorts"]>) => void,
   ) {
+    this.routingTools = dependencies.routingTools;
     this.context = dependencies.context;
     this.context.turnState.onTurnUnregistered((key) => {
       this.jobMonitorCreationDeferredTurns.delete(key);
@@ -11613,6 +11616,7 @@ export class DesktopBackendRegistry {
       threadTodoHandler: this.threadTodoHandler,
       fileOutlineTool: this.fileOutlineTool,
       terminalOutputHandler: this.terminalOutputHandler,
+      routingTools: this.routingTools,
       openAIDecisionsHandler: this.openAIDecisionsHandler,
       factoryHandler: this.factoryHandler,
       researchHandler: this.advertisedResearchHandler,
@@ -14972,6 +14976,7 @@ export class DesktopBackendRegistry {
   }
 
   async startTurn(params: {
+    routing?: ThreadTurnQueueEntry["routing"];
     backend: AppServerBackendKind;
     threadId: string;
     input: AppServerTurnInputItem[];
@@ -15023,7 +15028,13 @@ export class DesktopBackendRegistry {
     return await withDirectTurnStart(this.threadTurnQueue, params, () => this.startTurnNow(params));
   }
 
+  private routingProjectKey(identity: { backend: AppServerBackendKind; threadId: string }) {
+    const directory = this.getCachedThreadSummary(identity)?.linkedDirectories?.[0];
+    return directory && `directory:${directory.path}`;
+  }
+
   private async startTurnNow(params: {
+    routing?: ThreadTurnQueueEntry["routing"];
     id?: string;
     backend: AppServerBackendKind;
     threadId: string;
@@ -15093,6 +15104,7 @@ export class DesktopBackendRegistry {
   }
 
   private async startTurnWithoutHandoff(params: {
+    routing?: ThreadTurnQueueEntry["routing"];
     id?: string;
     backend: AppServerBackendKind;
     threadId: string;
@@ -15135,10 +15147,11 @@ export class DesktopBackendRegistry {
     }
     if (params.backend === "claude") {
       const overlay = await this.overlayStore.getThreadOverlayState(params);
-      const modelSettings = await this.resolveModelSettings("claude", {
+      const baseSettings = await this.resolveModelSettings("claude", {
         model: params.model ?? overlay?.model,
         reasoningEffort: params.reasoningEffort ?? overlay?.reasoningEffort,
       });
+      const modelSettings = await this.routingTools?.service.route(params, baseSettings, this.routingProjectKey(params)) ?? baseSettings;
       const input = await ownThreadInputAttachments(await enrichLocalFileInputs(params.input, {
         privateStorageRoots: this.localFilePrivateStorageRoots,
       }), params, this.localFilePrivateStorageRoots);
@@ -15180,6 +15193,7 @@ export class DesktopBackendRegistry {
           const claudeCompactTurn = params.isCompactCommand === true || isClaudeCompactTurnInput(params.input);
           prepared = {
             ...params, input, model: modelSettings.model, reasoningEffort: modelSettings.reasoningEffort,
+            routedApiKeyId: "routedApiKeyId" in modelSettings && typeof modelSettings.routedApiKeyId === "string" ? modelSettings.routedApiKeyId : undefined,
             ...(claudeCompactTurn ? { isCompactCommand: true } : {}),
             messageOrigin,
             executionMode: params.executionMode ?? overlay?.executionMode,
@@ -15304,13 +15318,14 @@ export class DesktopBackendRegistry {
           availableModels: availableModels.map((model) => model.id),
         }));
       }
-      const modelSettings = resolveModelSettingsFromOptions(params.backend, launchpadOptions, {
+      const baseSettings = resolveModelSettingsFromOptions(params.backend, launchpadOptions, {
         model: requestedModel,
         reasoningEffort: migrationApplied
           ? overlay?.reasoningEffort
           : params.reasoningEffort ?? overlay?.reasoningEffort,
         reasoningEffortsByModel: overlay?.reasoningEffortsByModel,
       });
+      const modelSettings = await this.routingTools?.service.route(params, baseSettings, this.routingProjectKey(params)) ?? baseSettings;
       const identity = { backend: params.backend, threadId: params.threadId };
       const reservationKey = buildTurnStartReservationKey(params.backend, params.threadId);
       let preparedPdfInput!: Awaited<ReturnType<typeof preparePdfTurnInput>>;
@@ -15524,7 +15539,9 @@ export class DesktopBackendRegistry {
           runtimePreparation, connectionPreparation, inputPreparation, settingsPreparation, cwdPreparation, pdfPreparation, agentToolsMcpPreparation,
         ]);
         cwd = resolvedCwd;
-        turnParams = settings;
+        turnParams = await this.routingTools?.service.route(factoryBuilder
+          ? { ...params, routing: { callerKind: "factory", role: "builder", stepKind: "factory_dispatch" } }
+          : params, settings, this.routingProjectKey(params)) ?? settings;
         input = preparedInput.input;
         pdfAttachments = preparedInput.pdfAttachments;
         fullRegistration = agentToolsRegistration;
@@ -21500,6 +21517,7 @@ export class DesktopBackendRegistry {
         threadTodoHandler: this.threadTodoHandler,
         fileOutlineTool: this.fileOutlineTool,
         terminalOutputHandler: this.terminalOutputHandler,
+        routingTools: this.routingTools,
         openAIDecisionsHandler: this.openAIDecisionsHandler,
         factoryHandler: this.factoryHandler,
         researchHandler: this.advertisedResearchHandler,
@@ -25668,6 +25686,7 @@ export class DesktopBackendRegistry {
         threadTodoHandler: this.threadTodoHandler,
         fileOutlineTool: this.fileOutlineTool,
         terminalOutputHandler: this.terminalOutputHandler,
+        routingTools: this.routingTools,
         openAIDecisionsHandler: this.openAIDecisionsHandler,
         factoryHandler: this.factoryHandler,
         researchHandler: this.advertisedResearchHandler,

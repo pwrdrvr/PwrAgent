@@ -73,6 +73,8 @@ export class HeadlessAutomationTurns {
     private readonly threadMcpConnections: Pick<ThreadMcpConnections, "prepareAutomationMcp">,
     private readonly mcpGatewayTools: McpGatewayToolService | undefined,
     private readonly host: RegistryHost<HeadlessAutomationTurnsHost>,
+    private readonly routing?: import("../turn-routing").TurnRoutingService,
+    private readonly claude?: import("../claude/claude-backend").ClaudeBackend,
   ) {}
 
   runningTurns(): Iterable<Readonly<Pick<HeadlessAutomationTurn,
@@ -138,7 +140,7 @@ export class HeadlessAutomationTurns {
       ? "never"
       : "on-request";
     const sandbox = modeSettings.sandbox;
-    const modelSettings = await this.host().admitNewThreadModelSettings(params.backend, {
+    const baseSettings = await this.host().admitNewThreadModelSettings(params.backend, {
       model: params.model ?? overlay?.model,
       serviceTier: params.serviceTier ?? overlay?.serviceTier,
       reasoningEffort: params.reasoningEffort ?? overlay?.reasoningEffort,
@@ -156,6 +158,9 @@ export class HeadlessAutomationTurns {
             overlay,
           )
         : undefined);
+    const modelSettings = await this.routing?.route({
+      backend: params.backend, threadId: params.agentThreadId, origin: "automation",
+    }, baseSettings, cwd ? `directory:${cwd}` : undefined) ?? baseSettings;
     const input = prependAutomationRuntimeContext({
       approvalPolicy,
       executionMode,
@@ -163,8 +168,8 @@ export class HeadlessAutomationTurns {
       label: modeSettings.label,
       sandbox,
     });
-    const client = this.host().getClient(params.backend, executionMode);
-    const mcp = params.backend === "codex"
+    const client = params.backend === "claude" ? undefined : this.host().getClient(params.backend, executionMode);
+    const mcp = client && params.backend === "codex"
       ? await this.threadMcpConnections.prepareAutomationMcp({ client, agentThreadId: params.agentThreadId, cwd, overlay, mcpAllowlist: params.mcpAllowlist, toolAllowlist: params.toolAllowlist })
       : undefined;
     if (params.backend !== "codex" && (params.mcpAllowlist?.length || params.toolAllowlist?.length)) {
@@ -186,7 +191,10 @@ export class HeadlessAutomationTurns {
     });
     let headlessThread: { threadId: string };
     try {
-      headlessThread = await this.host().withArchiveWorkspaceWrite(cwd ? [cwd] : [], async () => await client.startThread({
+      if (!client && (!this.claude || !cwd)) throw new Error("Claude automation requires a workspace.");
+      headlessThread = await this.host().withArchiveWorkspaceWrite(cwd ? [cwd] : [], async () => !client
+        ? await this.claude!.startThread({ cwd: cwd!, executionMode, model: modelSettings.model, ephemeral: { title: "Automation" } })
+        : await client.startThread({
         ...(cwd ? { cwd } : {}),
         ...modelSettings,
         approvalPolicy,
@@ -234,7 +242,9 @@ export class HeadlessAutomationTurns {
     for (const registration of mcp?.registrations ?? []) registration.bindThread(headlessThread.threadId);
     let turn: Awaited<ReturnType<BackendClient["startTurn"]>>;
     try {
-      turn = await this.host().threadStarts.admit({ backend: params.backend, threadId: headlessThread.threadId }, async () => await client.startTurn({
+      turn = await this.host().threadStarts.admit({ backend: params.backend, threadId: headlessThread.threadId }, async () => !client
+        ? await this.claude!.startTurn({ threadId: headlessThread.threadId, input, executionMode, ...modelSettings, strictMcpConfig: true })
+        : await client.startTurn({
         threadId: headlessThread.threadId,
         input,
         ...(cwd ? { cwd } : {}),
