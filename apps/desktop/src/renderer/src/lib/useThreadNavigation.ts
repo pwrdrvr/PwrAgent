@@ -4460,12 +4460,20 @@ export function useThreadNavigation(
     setRetainedUnreadThread(undefined);
     // The retained revision can be old. If another window, peer, or messaging
     // surface already read the thread, the owner holds a newer watermark, and a
-    // single-thread write sets it exactly: writing ours would move it back
-    // and make the thread unread again.
-    const latestThread = loadedThreadRows(stateRef.current.rows)
-      .find((row) => threadSummaryIdentityKey(row) === retainedThreadKey);
-    if (latestThread && !latestThread.inbox.inInbox && !isThreadWoken(latestThread, Date.now())) {
-      return;
+    // single-thread write sets it exactly: writing ours would move it back.
+    // That holds even when later activity made the thread unread again, so
+    // compare watermarks rather than trusting the unread flag alone.
+    const latestThread = stateRef.current.rows?.threadRows.get(retainedThreadKey);
+    if (latestThread && !isThreadWoken(latestThread, Date.now())) {
+      const ownerSeenUpdatedAt = latestThread.inbox.lastSeenUpdatedAt;
+      if (
+        !latestThread.inbox.inInbox
+        || (ownerSeenUpdatedAt !== undefined
+          && retainedThread.updatedAt !== undefined
+          && ownerSeenUpdatedAt >= retainedThread.updatedAt)
+      ) {
+        return;
+      }
     }
     void markThreadsSeenRef.current([retainedThread]);
   }, []);
