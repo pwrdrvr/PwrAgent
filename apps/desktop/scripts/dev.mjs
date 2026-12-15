@@ -91,7 +91,7 @@ function signalChild(child, signal, platform, killProcess) {
   child.kill(signal);
 }
 
-function hasLiveGroupMembers(pid, killProcess) {
+function hasLiveGroupMembers(pid, platform, killProcess, spawnSnapshot) {
   try {
     killProcess(-pid, 0);
   } catch (error) {
@@ -99,39 +99,47 @@ function hasLiveGroupMembers(pid, killProcess) {
     if (error?.code !== "EPERM") throw error;
   }
   // kill(0) can find an unreaped zombie, which has already released its resources.
-  const snapshot = spawnSync("/bin/ps", ["-ax", "-o", "pgid=,stat="], {
+  const groupId = String(pid);
+  // Node's detached POSIX child starts a session whose ID is also its PGID.
+  const selection = platform === "darwin" ? ["-g", groupId]
+    : platform === "linux" ? ["-s", groupId]
+    : ["-ax"];
+  const snapshot = spawnSnapshot("/bin/ps", [...selection, "-o", "pgid=,stat="], {
     encoding: "utf8",
     timeout: 500,
   });
+  // The last member can disappear between the signal probe and the snapshot.
+  if (selection.length === 2 && snapshot.status === 1 && !snapshot.stdout && !snapshot.stderr) return false;
   if (snapshot.status !== 0) return true;
-  const groupId = String(pid);
   return snapshot.stdout.split("\n").some(row => {
     const [group, state] = row.trim().split(/\s+/);
     return group === groupId && Boolean(state) && !state.startsWith("Z");
   });
 }
 
-async function waitForGroupExit(pid, killProcess, timeoutMs, interrupted = () => false) {
+async function waitForGroupExit(hasLiveMembers, timeoutMs, interrupted = () => false) {
   const deadline = performance.now() + timeoutMs;
-  while (hasLiveGroupMembers(pid, killProcess)) {
+  let delay = 50;
+  while (hasLiveMembers()) {
     const remaining = deadline - performance.now();
     if (remaining <= 0 || interrupted()) return false;
-    await new Promise(resolve => setTimeout(resolve, Math.min(remaining, 50)));
+    await new Promise(resolve => setTimeout(resolve, Math.min(remaining, delay)));
+    delay = Math.min(delay * 2, 250);
   }
   return true;
 }
 
-async function retireDevGroup(pid, shutdown, killProcess, graceMs) {
+async function retireDevGroup(pid, shutdown, killProcess, hasLiveMembers, graceMs) {
   // The Vite process can exit before a child that inherited its group.
   if (!shutdown.forced) {
     if (shutdown.signal === null) signalGroup(pid, "SIGTERM", killProcess);
-    if (await waitForGroupExit(pid, killProcess, graceMs, () => shutdown.forced)) return true;
+    if (await waitForGroupExit(hasLiveMembers, graceMs, () => shutdown.forced)) return true;
     if (!shutdown.forced) {
       shutdown.forced = true;
       signalGroup(pid, "SIGKILL", killProcess);
     }
   }
-  return waitForGroupExit(pid, killProcess, DEV_GROUP_FORCE_EXIT_MS);
+  return waitForGroupExit(hasLiveMembers, DEV_GROUP_FORCE_EXIT_MS);
 }
 
 export async function runLongLived(command, args, env, options = {}) {
@@ -147,6 +155,7 @@ export async function runLongLived(command, args, env, options = {}) {
   });
 
   const shutdown = { signal: null, forced: false };
+  const { promise: shutdownRequested, resolve: beginShutdown } = Promise.withResolvers();
   const signalHandlers = new Map();
   if (child.pid !== undefined) {
     for (const signal of TERMINAL_SHUTDOWN_SIGNALS) {
@@ -160,12 +169,14 @@ export async function runLongLived(command, args, env, options = {}) {
 
         shutdown.signal = signal;
         signalChild(child, signal, platform, killProcess);
+        beginShutdown();
       };
       signalHandlers.set(signal, handler);
       processTarget.on(signal, handler);
     }
   }
 
+  let leaderSettled = false;
   const closed = new Promise((resolve) => {
     child.on("error", (error) => {
       console.error(`[dev] failed to run ${command}: ${error.message}`);
@@ -191,18 +202,28 @@ export async function runLongLived(command, args, env, options = {}) {
       }
       resolve(1);
     });
+  }).then(status => {
+    leaderSettled = true;
+    return status;
   });
   try {
-    const status = await closed;
     if (platform !== "win32" && child.pid !== undefined) {
+      // Electron-Vite waits for Electron to exit. Start the deadline on the
+      // terminal request even if the launcher is still waiting on its child.
+      await Promise.race([closed, shutdownRequested]);
       const graceMs = options.shutdownGraceMs ?? DEV_GROUP_SHUTDOWN_GRACE_MS;
-      const retired = await retireDevGroup(child.pid, shutdown, killProcess, graceMs);
+      const spawnSnapshot = options.spawnSync ?? spawnSync;
+      const hasLiveMembers = () => !leaderSettled
+        || hasLiveGroupMembers(child.pid, platform, killProcess, spawnSnapshot);
+      const retired = await retireDevGroup(child.pid, shutdown, killProcess, hasLiveMembers, graceMs);
       if (!retired) {
         console.error(`[dev] could not confirm process group ${child.pid} exited after SIGKILL`);
-        return status || 1;
+        if (leaderSettled) return (await closed) || 1;
+        child.unref();
+        return 1;
       }
     }
-    return status;
+    return await closed;
   } finally {
     for (const [signal, handler] of signalHandlers) {
       processTarget.off(signal, handler);

@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import { EventEmitter, once } from "node:events";
 import { existsSync } from "node:fs";
 import { createServer } from "node:net";
@@ -290,7 +291,29 @@ describe("dev launch wrapper", () => {
     ]);
   });
 
-  it.skipIf(process.platform === "win32").each([false, true])("retires the dev group after its leader exits (force=%s)", async (force) => {
+  it.each([["darwin", "-g"], ["linux", "-s"]])("scopes the %s process snapshot to the dev group", async (platform, selector) => {
+    const child = createFakeChild(4242);
+    const killProcess = vi.fn();
+    const spawnSync = vi.fn(() => ({ status: 0, stdout: "4242 Z\n", stderr: "" }));
+    const pending = runLongLived("node", [], {}, {
+      platform,
+      killProcess,
+      process: createFakeProcess(),
+      spawn: () => child,
+      spawnSync,
+    });
+    child.emit("close", 23, null);
+
+    await expect(pending).resolves.toBe(23);
+    expect(spawnSync).toHaveBeenCalledExactlyOnceWith(
+      "/bin/ps", [selector, "4242", "-o", "pgid=,stat="], expect.any(Object),
+    );
+    expect(killProcess).toHaveBeenCalledTimes(2);
+  });
+
+  it.skipIf(process.platform === "win32").each(["graceful", "forced", "waiting launcher"])("retires the dev group during %s shutdown", async (mode) => {
+    const waitingLauncher = mode === "waiting launcher";
+    const force = mode !== "graceful";
     let peer;
     let leaseClosed;
     const lease = createServer(socket => {
@@ -313,19 +336,37 @@ describe("dev launch wrapper", () => {
       const child = spawn(process.execPath, ["-e", ${JSON.stringify(descendant)}], {
         stdio: ["ignore", "ignore", "ignore", "ipc"],
       });
-      child.once("message", () => process.exit(23));
+      if (${waitingLauncher}) {
+        // Electron-Vite forwards terminal signals and waits for Electron.
+        process.on("SIGTERM", () => child.kill("SIGTERM"));
+        child.once("close", (code, signal) => process.exit(code ?? (signal ? 1 : 0)));
+        child.once("message", () => process.send("ready"));
+      } else {
+        child.once("message", () => process.exit(23));
+      }
     `;
+    const owner = createFakeProcess();
+    let launcher;
+    let pending;
     let forceRequested = false;
     let forceDelivered = false;
     try {
-      const status = await runLongLived(process.execPath, ["-e", leader], process.env, {
-        shutdownGraceMs: force ? 0 : undefined,
+      pending = runLongLived(process.execPath, ["-e", leader], process.env, {
+        process: owner,
+        spawn(command, args, options) {
+          launcher = spawn(command, args, waitingLauncher
+            ? { ...options, stdio: ["ignore", "ignore", "inherit", "ipc"] }
+            : options);
+          return launcher;
+        },
+        shutdownGraceMs: waitingLauncher ? 20 : force ? 0 : undefined,
         killProcess(pid, signal) {
           // Separate requesting SIGKILL from delivery to the real process.
           // A subsequent liveness probe allows the kernel to deliver it.
           if (signal === "SIGKILL") {
             forceRequested = true;
-            return;
+            if (!waitingLauncher) return;
+            forceDelivered = true;
           }
           if (signal === 0 && forceRequested && !forceDelivered) {
             process.kill(pid, "SIGKILL");
@@ -334,13 +375,23 @@ describe("dev launch wrapper", () => {
           process.kill(pid, signal);
         },
       });
-      expect(status).toBe(23);
+      if (waitingLauncher) {
+        await once(launcher, "message", { signal: AbortSignal.timeout(2000) });
+        expect(peer).toBeDefined();
+        const descendantExited = once(peer, "close", { signal: AbortSignal.timeout(2000) });
+        owner.emit("SIGTERM");
+        const [status] = await Promise.all([pending, descendantExited]);
+        expect(status).not.toBe(0);
+      } else {
+        await expect(pending).resolves.toBe(23);
+      }
       expect(forceDelivered).toBe(force);
       expect(leaseClosed).toBeDefined();
       await leaseClosed;
     } finally {
       peer?.destroy();
       lease.close();
+      await pending;
     }
   });
 });
