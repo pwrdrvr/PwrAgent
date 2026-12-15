@@ -278,6 +278,30 @@ describe("CodexModelProviderCatalog catalogs", () => {
     });
   });
 
+  it("counts a chat completion cut off by the probe's token cap as a pass", async () => {
+    // A reasoning model that spends all 16 tokens on hidden reasoning answers
+    // with `content: null` and `finish_reason: "length"`: OpenCode can run it.
+    const fetch = vi.fn(async (input: string) => {
+      if (input.endsWith("/models")) {
+        return new Response(JSON.stringify({ data: [{ id: "refuseless-r2" }] }), { status: 200 });
+      }
+      if (input.endsWith("/chat/completions")) {
+        return new Response(JSON.stringify({
+          choices: [{ finish_reason: "length", message: { role: "assistant", content: null } }],
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ error: { message: "Not found" } }), { status: 404 });
+    });
+    const catalog = new CodexModelProviderCatalog({
+      resolveProviders: () => [refuseless],
+      resolveKeys: async () => ({ refuseless: "sk-secret-value-1234" }),
+      fetch,
+    });
+    const result = await catalog.test(refuseless, "sk-secret-value-1234");
+    expect(result.chatCompletions).toMatchObject({ ok: true });
+    expect(result.chatCompletions?.reasoningContent).toBeUndefined();
+  });
+
   it("oracle: evaluates every {responses, chatCompletions} verdict combination", () => {
     const cases: Array<{
       responsesOk: boolean;

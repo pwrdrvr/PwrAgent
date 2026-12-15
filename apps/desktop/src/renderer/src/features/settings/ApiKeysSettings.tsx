@@ -142,6 +142,12 @@ function expiryBadge(entry: DesktopApiKeySnapshotEntry): { label: string; kind: 
 }
 
 /**
+ * Vault providers OpenCode runs on their own as `OC <name>`
+ * (`standaloneVaultBaseUrl` in the main process); other keys need a provider.
+ */
+export const OPENCODE_STANDALONE_KEY_PROVIDERS: readonly ApiKeyProvider[] = ["mathos", "openrouter", "custom"];
+
+/**
  * Settings → AI Providers → API Keys.
  * Provider-grouped named API key vault with Edit, Rotate, Delete, opt-in Verify,
  * and one-click promotion for unmigrated legacy single-purpose keys.
@@ -333,7 +339,9 @@ export function ApiKeysScreen(props: {
             title={meta.label}
             sectionId={`api-keys-provider-${provider}`}
             chip={String(entries.length)}
-            searchKeywords={["opencode", "OC", "chat completions", "model providers"]}
+            searchKeywords={OPENCODE_STANDALONE_KEY_PROVIDERS.includes(provider)
+              ? ["opencode", "OC", "chat completions", "model providers"]
+              : undefined}
           >
             <div className="api-keys-list">
               {entries.map((entry) => {
@@ -450,7 +458,7 @@ export function ApiKeysScreen(props: {
                       {standaloneOpenCodeLabelByKeyId.has(entry.id) ? (
                         <span
                           className="api-key-chip"
-                          title="Live standalone OpenCode provider derived from this API key"
+                          title="OpenCode runs this key as this provider. Add it as a model provider to set rates or use it on Codex."
                         >
                           {standaloneOpenCodeLabelByKeyId.get(entry.id)}
                         </span>

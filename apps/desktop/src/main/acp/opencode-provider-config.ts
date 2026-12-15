@@ -207,6 +207,12 @@ export type OpenCodeVaultProviderInput = {
   secret: string;
   /** Models discovered via `GET {baseUrl}/models` for this standalone vault entry. */
   discoveredModels?: readonly CodexProviderCatalogModel[];
+  /**
+   * The id `classifyOpenCodeVaultRecords` gave this entry. Settings reads its
+   * catalog row and the picker reads its `<id>/<model>` models by this id, so
+   * the runtime config keeps it rather than allocating its own.
+   */
+  providerId?: string;
 };
 
 export type BuildOpenCodeProviderConfigInput = {
@@ -516,7 +522,14 @@ export function buildOpenCodeProviderConfig(
     const key = endpointKey(target.baseUrl);
     if (coveredEndpoints.has(key)) continue;
 
-    const id = allocateProviderId(target.idSeed, takenIds, nextIdSuffixByStem);
+    const classifiedId = entry.providerId?.trim();
+    let id: string;
+    if (classifiedId && isValidCodexModelProviderId(classifiedId) && !takenIds.has(classifiedId)) {
+      takenIds.add(classifiedId);
+      id = classifiedId;
+    } else {
+      id = allocateProviderId(target.idSeed, takenIds, nextIdSuffixByStem);
+    }
     coveredEndpoints.add(key);
 
     const envVar = allocateUniqueEnvVar(id, usedEnvVars, nextEnvSuffixByBase);
@@ -716,7 +729,9 @@ export function classifyOpenCodeVaultRecords(params: {
       continue;
     }
     if (!evaluateApiKeyEligibility(record, "codex_model_provider", target.baseUrl).eligible) {
-      skipped.push({ apiKeyName, reason: "incompatible" });
+      // The feature is on and the provider is compatible, so the key is
+      // pinned to another origin than the endpoint OpenCode would call.
+      skipped.push({ apiKeyName, reason: "origin-mismatch" });
       continue;
     }
 
@@ -834,7 +849,7 @@ export async function readOpenCodeVaultEntriesWithSkips(params: {
   for (const item of kept) {
     const secret = await params.getSecret(apiKeySecretName(item.record.id)).catch(() => undefined);
     if (secret?.trim()) {
-      entries.push({ record: item.record, secret: secret.trim() });
+      entries.push({ record: item.record, secret: secret.trim(), providerId: item.providerId });
     }
   }
   return { entries, skipped };
@@ -848,6 +863,7 @@ export async function readOpenCodeVaultEntriesWithSkips(params: {
 export async function readEligibleOpenCodeVaultEntries(params: {
   records: readonly ApiKeyRecord[];
   getSecret: (secretName: ReturnType<typeof apiKeySecretName>) => Promise<string | undefined>;
+  coveredProviders?: readonly Pick<CodexModelProviderSettings, "id" | "name" | "baseUrl" | "apiKeyId">[];
   coveredBaseUrls?: readonly string[];
 }): Promise<OpenCodeVaultProviderInput[]> {
   const { entries } = await readOpenCodeVaultEntriesWithSkips(params);

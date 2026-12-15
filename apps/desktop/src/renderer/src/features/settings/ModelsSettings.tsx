@@ -96,7 +96,6 @@ import {
   CodexSetupChecklist,
   OPENCODE_MODEL_PROVIDERS_SECTION_ID,
 } from "./HarnessSetupPanels";
-import { revealSettingsField } from "./HarnessSetupChecklist";
 import { AcpAgentsSettings } from "./AcpAgentsSettings";
 import { HelperModelSettings } from "./HelperModelSettings";
 import { TaskMonitorModelSettings } from "./TaskMonitorModelSettings";
@@ -142,7 +141,12 @@ import {
   DICTATION_PRICE,
   describeAudioTranscriptionIndexRow,
 } from "../../../../shared/audio-transcription";
-import { API_KEYS_FOCUS, ApiKeysScreen, apiKeysNavSummary } from "./ApiKeysSettings";
+import {
+  API_KEYS_FOCUS,
+  ApiKeysScreen,
+  apiKeysNavSummary,
+  OPENCODE_STANDALONE_KEY_PROVIDERS,
+} from "./ApiKeysSettings";
 import { ApiKeyPicker } from "./ApiKeyPicker";
 import {
   DECISION_PROVIDER_FOCUS,
@@ -1265,10 +1269,7 @@ export function ModelsSettings(props: {
           openCodeTokenMiserEnabled={openCodeTokenMiserEnabled}
           openCodeModelCount={openCodeModelCount}
           onAddOpenCodeProvider={isOpenCodeFocus && props.onSaveCodexModelProviders
-            ? () => {
-                setOpenCodeNewDraftSignal((value) => value + 1);
-                revealSettingsField(OPENCODE_MODEL_PROVIDERS_SECTION_ID);
-              }
+            ? () => setOpenCodeNewDraftSignal((value) => value + 1)
             : undefined}
           onAddOpenCodeApiKey={isOpenCodeFocus
             ? () => setOpenCodeAddKeyOpen(true)
@@ -1299,7 +1300,7 @@ export function ModelsSettings(props: {
           {isOpenCodeFocus && props.onSaveCodexModelProviders ? (
             <ModelProvidersSettings
               harness="opencode"
-              sectionId={OPENCODE_MODEL_PROVIDERS_SECTION_ID}
+              anchorId={OPENCODE_MODEL_PROVIDERS_SECTION_ID}
               openNewDraftSignal={openCodeNewDraftSignal}
               backends={backends}
               desktopApi={props.desktopApi}
@@ -1356,6 +1357,8 @@ export function ModelsSettings(props: {
             snapshot={props.snapshot}
             desktopApi={props.desktopApi}
             initialProvider="mathos"
+            // An OpenAI or Anthropic key added here would land in Keys not used.
+            allowedProviders={OPENCODE_STANDALONE_KEY_PROVIDERS}
             onCreated={(_key, nextSnapshot) => {
               applySnapshot(nextSnapshot);
               void refreshCatalog(false);
@@ -1715,13 +1718,12 @@ export function describeProviderDefaultsStrip(params: {
     }
   }
 
-  // Prefer the native backend key if it has a model default; otherwise lead
-  // with the first configured provider default for this backend.
-  const primary = entryDefaults.find((candidate) => candidate.key === backendKind)
-    ?? entryDefaults[0];
-  const otherOwnDefaultsCount = primary
-    ? entryDefaults.filter((candidate) => candidate.key !== primary.key).length
-    : 0;
+  // A new thread on this backend opens on its own entry, so only that entry's
+  // default leads. Choosing a model provider's entry in the picker applies
+  // that entry's own default, which the count stands for; leading with one of
+  // them would claim new threads start on it.
+  const primary = entryDefaults.find((candidate) => candidate.key === backendKind);
+  const otherOwnDefaultsCount = entryDefaults.filter((candidate) => candidate !== primary).length;
 
   const items: string[] = [];
   if (primary) {

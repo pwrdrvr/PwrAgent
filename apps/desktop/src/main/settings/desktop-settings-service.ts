@@ -4668,9 +4668,13 @@ export class DesktopSettingsService {
   async resolveEligibleOpenCodeVaultEntries(
     coveredBaseUrls?: readonly string[],
   ): Promise<OpenCodeVaultProviderInput[]> {
+    // The same configured providers the Settings summary classifies against
+    // (`buildOpenCodeCatalogSummary`), so a key bound to a provider is never
+    // also launched as a standalone entry, and both sides agree on each id.
     return await readEligibleOpenCodeVaultEntries({
       records: this.readApiKeyRecords(),
       getSecret: (secretName) => this.options.secretStore.getSecret(secretName),
+      coveredProviders: this.resolveCodexModelProviders(),
       coveredBaseUrls,
     });
   }

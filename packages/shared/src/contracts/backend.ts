@@ -338,7 +338,12 @@ export type OpenCodeModelProviderCatalogState = CodexModelProviderCatalogState &
  */
 export type OpenCodeSkippedVaultKey = {
   apiKeyName: string;
-  reason: "covered" | "no-base-url" | "incompatible";
+  /**
+   * `covered`: another entry already uses its endpoint. `no-base-url`: a custom
+   * key without one. `incompatible`: not an OpenAI-compatible provider.
+   * `origin-mismatch`: the key is pinned to another origin than the endpoint.
+   */
+  reason: "covered" | "no-base-url" | "incompatible" | "origin-mismatch";
   coveredBy?: string;
 };
 

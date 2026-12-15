@@ -617,12 +617,16 @@ function parseChatCompletionsProbeResponse(value: unknown): {
   if (!first || typeof first !== "object") return { ok: false, reasoningContent: false };
   const message = (first as { message?: unknown }).message;
   if (!message || typeof message !== "object") return { ok: false, reasoningContent: false };
-  const msg = message as { content?: unknown; reasoning_content?: unknown; tool_calls?: unknown };
+  const msg = message as { role?: unknown; content?: unknown; reasoning_content?: unknown; tool_calls?: unknown };
   const hasContent = typeof msg.content === "string" && msg.content.trim().length > 0;
   const hasReasoning = typeof msg.reasoning_content === "string" && msg.reasoning_content.trim().length > 0;
   const hasToolCalls = Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0;
+  // A reasoning model can spend the probe's 16 tokens on hidden reasoning and
+  // stop at `finish_reason: "length"` with `content: null`. That is still a
+  // chat completion OpenCode can run, so an assistant message counts.
+  const isAssistantMessage = msg.role === "assistant" || msg.content === null || msg.content === "";
   return {
-    ok: hasContent || hasReasoning || hasToolCalls,
+    ok: hasContent || hasReasoning || hasToolCalls || isAssistantMessage,
     reasoningContent: hasReasoning,
   };
 }

@@ -1577,19 +1577,38 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
         ports.resolveCodexModelProviderKeysFn().catch(() => ({})),
         settingsService?.resolveEligibleOpenCodeVaultEntries?.(coveredBaseUrls).catch(() => []) ?? Promise.resolve([]),
       ]);
+      let standaloneStateChanged = false;
       const vaultEntries = await Promise.all(
         rawVaultEntries.map(async (entry) => {
           if (entry.discoveredModels?.length) return entry;
           const target = resolveOpenCodeStandaloneVaultTarget(entry.record);
           if (!target) return entry;
+          const before = ports.codexModelProviderCatalog.standaloneCatalogState(target.baseUrl);
           const discoveredModels = await ports.codexModelProviderCatalog
             .discoverStandaloneEndpointModels(target.baseUrl, entry.secret)
             .catch(() => []);
+          const after = ports.codexModelProviderCatalog.standaloneCatalogState(target.baseUrl);
+          if (
+            before.status !== after.status
+            || before.discoveredCount !== after.discoveredCount
+            || before.error !== after.error
+          ) {
+            standaloneStateChanged = true;
+          }
           return discoveredModels.length > 0
             ? { ...entry, discoveredModels }
             : entry;
         }),
       );
+      // Settings' vault rows and the Providers step read this cached state;
+      // without a notice they keep saying "not checked" until a manual
+      // refresh. A cached read changes nothing and sends nothing.
+      if (standaloneStateChanged) {
+        void ports.emit({
+          backend: "acp:opencode",
+          notification: { method: "backend/providerStatus/updated", params: { backend: "acp:opencode" } },
+        }).catch(() => undefined);
+      }
       return buildOpenCodeProviderConfig({
         providers,
         providerKeys,

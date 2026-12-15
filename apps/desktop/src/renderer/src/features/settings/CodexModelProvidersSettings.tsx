@@ -72,6 +72,8 @@ type ProviderDraft = {
   rates: Record<string, RateDraft>;
   /** The Codex config provider this draft was prefilled from. */
   imported?: CodexModelProviderImportCandidate;
+  /** The vault key "Make a provider" prefilled this draft from. */
+  fromApiKeyName?: string;
   compatibility?: "bonsai";
   toolDiscovery?: "portable";
   catalogPath?: string;
@@ -101,7 +103,12 @@ export type ModelProvidersHarness = "codex" | "opencode";
 
 export type ModelProvidersSettingsProps = {
   harness?: ModelProvidersHarness;
-  sectionId?: string;
+  /**
+   * DOM id on the provider list, so Setup's "Add provider" and the Providers
+   * step's Change can `revealSettingsField` it. A `SettingsSection` renders no
+   * id of its own, and its search slug must stay the literal title.
+   */
+  anchorId?: string;
   /** Incrementing signal from Setup's "Add provider" button to open an empty draft. */
   openNewDraftSignal?: number;
   desktopApi?: DesktopApi;
@@ -162,15 +169,27 @@ export function ModelProvidersSettings(props: ModelProvidersSettingsProps) {
     };
   }, [scanImports, props.codexHomesKey]);
   const lastNewDraftSignal = useRef(props.openNewDraftSignal ?? 0);
+  const listRef = useRef<HTMLDivElement>(null);
+  const revealNewDraft = useRef(false);
   useEffect(() => {
     const nextSignal = props.openNewDraftSignal ?? 0;
     if (nextSignal > lastNewDraftSignal.current) {
       lastNewDraftSignal.current = nextSignal;
+      revealNewDraft.current = true;
       setDraft(emptyDraft());
       setError(undefined);
       setTest(undefined);
     }
   }, [props.openNewDraftSignal]);
+  // Setup's "Add provider" sits above this section: bring the new form into
+  // view once it has rendered, with the Name field focused.
+  useEffect(() => {
+    if (!draft || !revealNewDraft.current) return;
+    revealNewDraft.current = false;
+    const name = listRef.current?.querySelector<HTMLInputElement>("input[aria-label='Provider name']");
+    name?.scrollIntoView({ block: "center", behavior: "smooth" });
+    name?.focus({ preventScroll: true });
+  }, [draft]);
   const editing = draft
     ? props.providers.find((provider) => provider.id === draft.existingId)
     : undefined;
@@ -417,7 +436,6 @@ export function ModelProvidersSettings(props: ModelProvidersSettingsProps) {
     <SettingsSection
       eyebrow={isOpenCode ? "OpenCode" : "Codex"}
       title="Model providers"
-      sectionId={props.sectionId}
       description={isOpenCode
         ? "OpenAI-compatible endpoints OpenCode runs as OC <name> over Chat Completions. Codex shares this list. Change a provider on either screen and both use the change."
         : "OpenAI-compatible endpoints Codex runs over Responses, such as a second API account, a hosted open-weight model or a local server. OpenCode shares this list. A thread keeps the provider it starts on."}
@@ -429,6 +447,8 @@ export function ModelProvidersSettings(props: ModelProvidersSettingsProps) {
       <div
         className="settings-paths"
         aria-label={isOpenCode ? "OpenCode model providers" : "Codex model providers"}
+        id={props.anchorId}
+        ref={listRef}
         role="group"
       >
         {totalSectionCount === 0 && !draft ? (
@@ -529,7 +549,9 @@ export function ModelProvidersSettings(props: ModelProvidersSettingsProps) {
             <SettingsPathRow
               title={draft.existingId
                 ? (isOpenCode ? formatOpenCodeProviderLabel(draft.name.trim() || draft.existingId) : (draft.name.trim() || draft.existingId))
-                : draft.imported ? `Import ${draft.imported.name}` : "New provider"}
+                : draft.imported
+                  ? `Import ${draft.imported.name}`
+                  : draft.fromApiKeyName ? `New provider from “${draft.fromApiKeyName}”` : "New provider"}
               selected={false}
             />
             {editor}
@@ -584,7 +606,9 @@ export function ModelProvidersSettings(props: ModelProvidersSettingsProps) {
                   ? `same endpoint as ${skip.coveredBy ?? "another provider"}, whose key comes first`
                   : skip.reason === "no-base-url"
                     ? "no base URL. Edit the key and add one."
-                    : "not an OpenAI-compatible endpoint"}
+                    : skip.reason === "origin-mismatch"
+                      ? "pinned to another endpoint. Add a provider for that endpoint to use it."
+                      : "not an OpenAI-compatible endpoint"}
               </li>
             ))}
           </ul>
@@ -1083,7 +1107,7 @@ function ProviderEditor(props: {
         </div>
       </div>
       <p className="settings-field__help">
-        Codex reconnects when no turn is running. Threads already on this provider keep it.
+        Codex reconnects when no turn is running, and new OpenCode sessions use the change. Threads already on this provider keep it.
       </p>
     </div>
   );
@@ -1355,9 +1379,11 @@ function ProviderTestResult(props: {
   const responses = result.responses;
   const chat = result.chatCompletions;
   const verdict = evaluateCodexModelProviderTestVerdict(result, props.providerName);
+  // One live region for the lines and the verdict. A `status` role on the
+  // `<ul>` itself replaced its list role and orphaned every `<li>` (axe).
   return (
-    <>
-      <ul className="codex-provider-test" role="status">
+    <div role="status">
+      <ul className="codex-provider-test">
         <li className={result.models.ok ? "is-ok" : "is-err"}>
           <strong>/models</strong>{" "}
           {result.models.ok
@@ -1401,11 +1427,11 @@ function ProviderTestResult(props: {
           </li>
         ) : null}
       </ul>
-      <p className="codex-provider-test-verdict" role="status">
+      <p className="codex-provider-test-verdict">
         <span className={`status-dot status-dot--${verdict.tone}`} aria-hidden="true" />
         <span>{verdict.text}</span>
       </p>
-    </>
+    </div>
   );
 }
 
@@ -1590,6 +1616,7 @@ function draftFromVaultKey(
     apiKeyId: entry.apiKeyId ?? record?.id,
     discoverModels: true,
     toolDiscovery: undefined,
+    ...(entry.apiKeyName ?? record?.name ? { fromApiKeyName: entry.apiKeyName ?? record?.name } : {}),
   };
 }
 

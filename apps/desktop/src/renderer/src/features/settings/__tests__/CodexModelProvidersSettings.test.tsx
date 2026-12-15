@@ -1007,6 +1007,8 @@ describe("CodexModelProvidersSettings", () => {
 
     // Promote vault row into a full provider draft; Outposts stays hidden on OpenCode.
     fireEvent.click(screen.getByRole("button", { name: "Make a provider" }));
+    // The form says which key it came from; "New provider" alone hid that.
+    expect(screen.getByText("New provider from “MathOS personal”")).toBeInTheDocument();
     expect(screen.getByRole("textbox", { name: "Provider name" })).toHaveValue("MathOS");
     expect(screen.getByRole("textbox", { name: "Base URL" })).toHaveValue("https://os.openmathmodel.org/v1");
     expect(screen.queryByText("Share with Outposts")).not.toBeInTheDocument();
@@ -1016,6 +1018,34 @@ describe("CodexModelProvidersSettings", () => {
     await waitFor(() => expect(screen.getByText(/reasoning_content streamed/u)).toBeInTheDocument());
     expect(screen.getByText("/chat/completions")).toBeInTheDocument();
     expect(screen.getByText(/Works on OpenCode as OC MathOS/u)).toBeInTheDocument();
+  });
+
+  it("Setup's Add provider opens a new draft and focuses its Name field", () => {
+    // Setup sits above this section. Before the fix it revealed an element id
+    // no `SettingsSection` renders, so nothing scrolled and focus stayed put.
+    const scrollIntoView = vi.fn();
+    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, value: scrollIntoView });
+    try {
+      const props = {
+        harness: "opencode" as const,
+        anchorId: "settings-opencode-model-providers",
+        providers: [refuseless],
+        saving: false,
+        onRefresh: vi.fn(async () => undefined),
+        onSave: vi.fn(async () => true),
+      };
+      const { rerender } = render(<ModelProvidersSettings {...props} openNewDraftSignal={0} />);
+      expect(document.getElementById("settings-opencode-model-providers")).not.toBeNull();
+      expect(screen.queryByRole("textbox", { name: "Provider name" })).not.toBeInTheDocument();
+
+      rerender(<ModelProvidersSettings {...props} openNewDraftSignal={1} />);
+      const name = screen.getByRole("textbox", { name: "Provider name" });
+      expect(name).toHaveValue("");
+      expect(name).toHaveFocus();
+      expect(scrollIntoView).toHaveBeenCalled();
+    } finally {
+      delete (HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+    }
   });
 
   it("shows vault-only OpenCode keys help line and harness chip on Codex screen", () => {
@@ -1106,10 +1136,25 @@ describe("CodexModelProvidersSettings", () => {
         },
       }),
     ).toEqual([
-      "OC Refuseless",
-      "refuseless-r2",
-      "high effort",
-      "+2 with own defaults",
+      // A new OpenCode thread opens on OpenCode's own entry (the Composer reads
+      // `providerModelDefaults["acp:opencode"]`), so a provider's default never
+      // leads the strip; it is one of the entries counted.
+      "OpenCode · built-in default model",
+      "+3 with own defaults",
+    ]);
+
+    expect(
+      describeProviderDefaultsStrip({
+        backendKind: "acp:opencode",
+        backends: [openCodeBackend],
+        defaults: {
+          "acp:opencode": { model: "opencode/grok-code", reasoningEffortsByModel: {} },
+          "opencode-provider:mathos": { model: "mathos/m1", reasoningEffortsByModel: {} },
+        },
+      }),
+    ).toEqual([
+      "opencode/grok-code",
+      "+1 with own defaults",
     ]);
 
     expect(
