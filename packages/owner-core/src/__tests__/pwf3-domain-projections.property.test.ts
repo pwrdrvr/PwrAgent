@@ -48,7 +48,8 @@ it("round trips overlapping lists including duplicates and conflicting details",
       const local = input.branchDetails.filter((d) => d.name === key);
       const base = input.baseBranchDetails.filter((d) => d.name === key);
       const tips = [...local, ...base];
-      expect(entry.flags).toBe((local.length || input.localBranches.includes(key) ? 1 : 0)
+      expect(entry.flags).toBe((local.length || input.localBranches.includes(key)
+        || ((base.length || input.baseBranches.includes(key)) && !input.remoteBranches.includes(key)) ? 1 : 0)
         + (input.remoteBranches.includes(key) ? 2 : 0)
         + (base.length || input.baseBranches.includes(key) ? 4 : 0)
         + (tips.some((d) => d.inUse) ? 8 : 0)
@@ -113,4 +114,36 @@ it("reads linearly many peer IDs and emits only joins, leaves and changes", () =
     expect(delta.upserts.map((p) => p.peerId)).toEqual(["1", String(count)]);
     expect(size(delta.upserts[0])).toBeLessThanOrEqual(90);
   }), { numRuns: 30 });
+});
+
+it("requires inventory classification for base refs missing from the capped local list", () => {
+  const status = {
+    branches: ["feature/local"],
+    baseBranches: ["feature/local", "origin/main"],
+    baseBranchDetails: [{ name: "origin/main" }, { name: "release/old" }],
+  };
+  expect(() => projectBranches(status)).toThrow(RangeError);
+  const inventory = new Map([["origin/main", 2], ["release/old", 1]]);
+  expect(projectBranches(status, inventory).entries).toEqual([
+    { name: "feature/local", flags: 5 },
+    { name: "origin/main", flags: 6 },
+    { name: "release/old", flags: 5 },
+  ]);
+});
+
+it("accepts only u16 profile IDs and versions", () => {
+  const cursor = { epoch: 1n, baseSeq: 1n, newSeq: 2n };
+  fc.assert(fc.property(fc.constantFrom(-1, 0.5, 65536, Infinity, NaN), fc.boolean(), (invalid, key) => {
+    const domainProfiles = new Map([[key ? invalid : 0, key ? 0 : invalid]]);
+    const peer = { peerId: "a", displayName: "A", coreFeatures: 0n, statusFlags: 0, domainProfiles };
+    expect(() => buildPeerDirDelta([], [peer], cursor)).toThrow(RangeError);
+  }), { numRuns: 20, examples: [[-1, false], [65536, true], [0.5, false]] });
+});
+
+it("snapshots peer profiles at the advertised sequence", () => {
+  const domainProfiles = new Map([[0, 65535], [65535, 0]]);
+  const peer = { peerId: "a", displayName: "A", coreFeatures: 0n, statusFlags: 0, domainProfiles };
+  const delta = buildPeerDirDelta([], [peer], { epoch: 1n, baseSeq: 1n, newSeq: 2n });
+  domainProfiles.clear();
+  expect([...delta.upserts[0].domainProfiles]).toEqual([[0, 65535], [65535, 0]]);
 });

@@ -119,6 +119,8 @@ type BranchProjection = {
   details: Partial<Record<Details, (Omit<NavigationGitBranchDetail, "name"> & { index: number })[]>>;
 };
 
+// Git caps the local and combined inventories separately. For base-only refs,
+// supply LOCAL/REMOTE flags from full refnames or an exhaustive remoteBranches list.
 export function projectBranches(input: BranchLists, flags: ReadonlyMap<string, number> = new Map()): BranchProjection {
   const entries: BranchEntry[] = [];
   const indexes = new Map<string, number>();
@@ -159,6 +161,12 @@ export function projectBranches(input: BranchLists, flags: ReadonlyMap<string, n
       return { index, ...detail };
     });
   }
+  for (const entry of entries) {
+    if ((entry.flags & BranchFlag.BASE) && !(entry.flags & (BranchFlag.LOCAL | BranchFlag.REMOTE))) {
+      if (input.remoteBranches === undefined) throw new RangeError("Missing base ref classification");
+      entry.flags |= BranchFlag.LOCAL;
+    }
+  }
   return { entries, order, details };
 }
 
@@ -187,11 +195,16 @@ export function buildPeerDirDelta(
   for (const { peerId, displayName, coreFeatures, domainProfiles, statusFlags } of current) {
     const old = remaining.get(peerId);
     remaining.delete(peerId);
+    const profiles = new Map<number, number>();
+    let profilesChanged = old?.domainProfiles.size !== domainProfiles.size;
+    for (const [id, version] of domainProfiles) {
+      profiles.set(unsigned(id), unsigned(version));
+      if (old?.domainProfiles.get(id) !== version) profilesChanged = true;
+    }
     if (!old || old.displayName !== displayName || old.coreFeatures !== coreFeatures
-      || old.statusFlags !== statusFlags || old.domainProfiles.size !== domainProfiles.size
-      || Array.from(domainProfiles).some(([id, version]) => old.domainProfiles.get(id) !== version)) {
+      || old.statusFlags !== statusFlags || profilesChanged) {
       upserts.push({
-        peerId, displayName, coreFeatures: u64(coreFeatures), domainProfiles, statusFlags: unsigned(statusFlags),
+        peerId, displayName, coreFeatures: u64(coreFeatures), domainProfiles: profiles, statusFlags: unsigned(statusFlags),
       });
     }
   }

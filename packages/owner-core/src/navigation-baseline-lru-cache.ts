@@ -86,7 +86,9 @@ export async function commitProjectionUpdate<T>(
   const valid = () => slot.current === baseline && !signal?.aborted;
   const { generation } = baseline;
   const { resumeSeq } = update;
-  if (!valid() || resumeSeq < baseline.resumeSeq) return false;
+  if (!valid()) return false;
+  if (resumeSeq < 0n || resumeSeq > 0xffffffffffffffffn) throw new RangeError("Invalid resume sequence");
+  if (resumeSeq < baseline.resumeSeq) return false;
   if (update.rangeRev.length !== 32) throw new RangeError("Invalid range revision");
   const rangeRev = new Uint8Array(update.rangeRev);
   const state = await apply(structuredClone(baseline.state));

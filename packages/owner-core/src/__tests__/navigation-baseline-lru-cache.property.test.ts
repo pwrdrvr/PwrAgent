@@ -103,3 +103,21 @@ it("does not publish a draft when cancellation arrives during apply", async () =
   expect(slot.current).toBe(before);
   expect(slot.current.fresh).toBe(false);
 });
+
+it("rejects out-of-range cursors before apply and still accepts the maximum u64", async () => {
+  const before = snapshot(1);
+  const slot = { current: before, transportHealthy: true };
+  let calls = 0;
+  const apply = (draft: number[]) => {
+    calls++;
+    return draft;
+  };
+  const max = (1n << 64n) - 1n;
+  for (const resumeSeq of [max + 1n, -1n]) {
+    await expect(commitProjectionUpdate(slot, before, { ...before, resumeSeq }, apply)).rejects.toThrow(RangeError);
+    expect(calls).toBe(0);
+    expect(slot.current).toBe(before);
+  }
+  expect(await commitProjectionUpdate(slot, before, { ...before, resumeSeq: max }, apply)).toBe(true);
+  expect(slot.current.resumeSeq).toBe(max);
+});
