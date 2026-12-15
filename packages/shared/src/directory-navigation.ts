@@ -5,6 +5,7 @@ import type {
   NavigationDirectorySummary,
   NavigationThreadSummary,
   ProjectCheckoutGroup,
+  ProjectPathRedirect,
 } from "./contracts/navigation.js";
 import type { LinkedDirectorySummary } from "./contracts/normalized-app-server.js";
 import {
@@ -308,6 +309,7 @@ export function classifyDirectoryInProfile(
 function collectStablePathByLabel(
   threads: NavigationThreadSummary[],
   workspaceRoots: readonly string[] | undefined,
+  redirectMap: ReadonlyMap<string, string>,
 ): Map<string, string | undefined> {
   const pathsByLabel = new Map<string, Set<string>>();
 
@@ -320,10 +322,25 @@ function collectStablePathByLabel(
       if (isToolManagedWorktreePath(descriptor.path)) {
         continue;
       }
-
-      const paths = pathsByLabel.get(descriptor.label) ?? new Set<string>();
-      paths.add(descriptor.path);
-      pathsByLabel.set(descriptor.label, paths);
+      const effectivePath =
+        redirectMap.size > 0
+          ? redirectMap.get(redirectPathIdentity(descriptor.path)) ?? descriptor.path
+          : descriptor.path;
+      const effectiveLabel = effectivePath !== descriptor.path
+        ? displayDirectoryLabel({
+            kind: "directory",
+            label: pathBaseName(effectivePath),
+            path: effectivePath,
+          })
+        : descriptor.label;
+      const paths = pathsByLabel.get(effectiveLabel) ?? new Set<string>();
+      paths.add(effectivePath);
+      pathsByLabel.set(effectiveLabel, paths);
+      if (effectiveLabel !== descriptor.label) {
+        const legacyPaths = pathsByLabel.get(descriptor.label) ?? new Set<string>();
+        legacyPaths.add(effectivePath);
+        pathsByLabel.set(descriptor.label, legacyPaths);
+      }
     }
   }
 
@@ -627,6 +644,72 @@ export function applyNavigationDirectoryOverlay(summary: NavigationDirectorySumm
   }
 }
 
+function redirectPathIdentity(value: string): string {
+  const canonical = canonicalizeNavigationPath(value);
+  return navigationPathIdentity(canonical, /^[A-Za-z]:\//.test(canonical));
+}
+
+/**
+ * Build a flattened, cycle-safe lookup map from moved/relinked source paths to
+ * their final canonical destination paths. Keyed by `redirectPathIdentity` so
+ * Windows drive paths match case-insensitively and separator spellings match.
+ */
+export function buildProjectPathRedirectMap(
+  redirects?: readonly ProjectPathRedirect[],
+): Map<string, string> {
+  const direct = new Map<string, string>();
+  for (const redirect of redirects ?? []) {
+    const from = canonicalizeNavigationPath(redirect.fromPath?.trim() ?? "");
+    const to = canonicalizeNavigationPath(redirect.toPath?.trim() ?? "");
+    if (!from || !to) continue;
+    const fromId = redirectPathIdentity(from);
+    const toId = redirectPathIdentity(to);
+    if (fromId === toId) {
+      direct.delete(fromId);
+      continue;
+    }
+    direct.set(fromId, to);
+  }
+  const flattened = new Map<string, string>();
+  for (const [fromId, firstTarget] of direct) {
+    let current = firstTarget;
+    const visited = new Set<string>([fromId]);
+    let hitCycle = false;
+    while (true) {
+      const currentId = redirectPathIdentity(current);
+      if (visited.has(currentId)) {
+        hitCycle = true;
+        break;
+      }
+      visited.add(currentId);
+      const next = direct.get(currentId);
+      if (!next) break;
+      current = next;
+    }
+    if (!hitCycle && redirectPathIdentity(current) !== fromId) {
+      flattened.set(fromId, current);
+    }
+  }
+  return flattened;
+}
+
+/**
+ * Resolve a checkout path through recorded project-move redirects, returning
+ * the final canonical path when redirected or the canonical input otherwise.
+ */
+export function resolveProjectPathRedirect(
+  inputPath: string,
+  redirects?: readonly ProjectPathRedirect[] | ReadonlyMap<string, string>,
+): string {
+  const canonical = canonicalizeNavigationPath(inputPath);
+  if (!canonical || !redirects) return canonical;
+  const map: ReadonlyMap<string, string> = redirects instanceof Map
+    ? redirects
+    : buildProjectPathRedirectMap(redirects as readonly ProjectPathRedirect[]);
+  if (!map.size) return canonical;
+  return map.get(redirectPathIdentity(canonical)) ?? canonical;
+}
+
 export function buildDirectorySummaries(params: {
   threads: NavigationThreadSummary[];
   launchpadsByKey?: Record<string, DirectoryLaunchpadOverlayState | undefined>;
@@ -644,9 +727,11 @@ export function buildDirectorySummaries(params: {
   directoryOverlayByKey?: Record<string, DirectoryOverlayState | undefined>;
   workspaceRoots?: string[];
   checkoutGroups?: readonly ProjectCheckoutGroup[];
+  pathRedirects?: readonly ProjectPathRedirect[];
 }): NavigationDirectorySummary[] {
   const summaries = new Map<string, NavigationDirectorySummary>();
-  const stablePathByLabel = collectStablePathByLabel(params.threads, params.workspaceRoots);
+  const redirectMap = buildProjectPathRedirectMap(params.pathRedirects);
+  const stablePathByLabel = collectStablePathByLabel(params.threads, params.workspaceRoots, redirectMap);
   const managedWorktreeDescriptorByOrigin =
     collectManagedWorktreeDescriptorByOrigin(params.threads);
   const allowedWorkspaceRoots = workspaceRootSet(params.workspaceRoots);
@@ -683,10 +768,26 @@ export function buildDirectorySummaries(params: {
         descriptor.path && isToolManagedWorktreePath(descriptor.path) && origin
           ? managedWorktreeDescriptorByOrigin.get(origin)
           : undefined;
-      const normalizedDescriptor = normalizeDirectoryDescriptor(descriptor, {
+      const baseNormalizedDescriptor = normalizeDirectoryDescriptor(descriptor, {
         managedWorktreeOriginDescriptor,
         stablePath,
       });
+      const redirectedPath =
+        baseNormalizedDescriptor.kind === "directory" && baseNormalizedDescriptor.path && redirectMap.size > 0
+          ? redirectMap.get(redirectPathIdentity(baseNormalizedDescriptor.path))
+          : undefined;
+      const normalizedDescriptor = redirectedPath
+        ? {
+            ...baseNormalizedDescriptor,
+            key: `directory:${redirectedPath}`,
+            label: displayDirectoryLabel({
+              kind: "directory",
+              label: pathBaseName(redirectedPath),
+              path: redirectedPath,
+            }),
+            path: redirectedPath,
+          }
+        : baseNormalizedDescriptor;
       if (!isAllowedWorkspaceRoot(normalizedDescriptor, allowedWorkspaceRoots)) {
         continue;
       }
@@ -733,6 +834,14 @@ export function buildDirectorySummaries(params: {
       continue;
     }
     const launchpadPath = launchpad.directoryPath ?? pathFromDirectoryKey(directoryKey);
+    if (
+      launchpad.directoryKind === "directory"
+      && launchpadPath
+      && redirectMap.size > 0
+      && redirectMap.has(redirectPathIdentity(launchpadPath))
+    ) {
+      continue;
+    }
     const launchpadLabel = displayDirectoryLabel({
       kind: launchpad.directoryKind,
       label: launchpad.directoryLabel,

@@ -86,6 +86,7 @@ import {
 import { type ThreadSpendAlert, type ThreadUsageLineRecord } from "@pwragent/shared/token-usage-pricing";
 import { type SubmitServerRequestRequest } from "@pwragent/shared/contracts/agent";
 import { Sidebar } from "./features/navigation/Sidebar";
+import { ProjectFolderActionsContext, useProjectMove } from "./features/navigation/useProjectMove";
 import type { ProjectRevealRequest } from "./features/navigation/DirectoriesList";
 import { isSubthreadLaunchpadDraft, pendingThreadTitleLine } from "./features/navigation/StartingThreadRow";
 import { isPendingThreadStartSelectionKey } from "./features/navigation/pending-thread-starts";
@@ -3105,6 +3106,9 @@ function DesktopAppShell(props: {
       : undefined,
     [revealPath, showAppNotice],
   );
+  // Move or Relink Project: the Directories menu, a project's hover card, a
+  // missing folder's card in the composer, and the launchpad's notice.
+  const projectMove = useProjectMove(desktopApi, revealProjectPath, dismissAppNotice, navigation);
 
   const createThreadOnFederationTarget = async (
     instanceId: string,
@@ -4465,6 +4469,7 @@ function DesktopAppShell(props: {
       >
       <ThreadProvidersContext.Provider value={threadProviders}>
       <ThreadProviderCatalogsContext.Provider value={threadProviderCatalogs}>
+      <ProjectFolderActionsContext.Provider value={projectMove.actions}>
       <ThreadHandoffBandContext.Provider value={threadHandoffBand}>
       <ThreadMaintenanceLauncherContext.Provider value={canMaintainThreads ? openThreadMaintenance : undefined}>
       <ArchiveSettledLauncherContext.Provider value={settledRun.openArchiveSettled}>
@@ -4518,6 +4523,7 @@ function DesktopAppShell(props: {
           </LiveThreadHandoff>
         ) : null}
         {remoteProjectDialog}
+        {projectMove.dialog}
         {continueAfter ? (
           <ContinueAfterDialog
             key={`${continueAfter.thread.federation?.ref.target.scope === "remote" ? continueAfter.thread.federation.ref.target.instanceId : "local"}:${continueAfter.thread.source}:${continueAfter.thread.id}`}
@@ -4702,6 +4708,7 @@ function DesktopAppShell(props: {
             readOpenThreadContext={readOpenThreadContext}
             platform={desktopApi?.platform}
             onRevealPath={revealProjectPath}
+            onMoveProject={projectMove.actions.onMoveProject}
             checkFederationTargetProject={checkFederationTargetProject}
             onCreateThreadOnFederationTarget={createThreadOnFederationTarget}
             onSendThreadToMachine={listedThreadHandoffTargets.length > 0
@@ -5284,6 +5291,7 @@ function DesktopAppShell(props: {
       </ArchiveSettledLauncherContext.Provider>
       </ThreadMaintenanceLauncherContext.Provider>
       </ThreadHandoffBandContext.Provider>
+      </ProjectFolderActionsContext.Provider>
       </ThreadProviderCatalogsContext.Provider>
       </ThreadProvidersContext.Provider>
       </PullRequestMergeProvider>

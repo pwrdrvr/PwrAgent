@@ -247,6 +247,7 @@ import {
 } from "@pwragent/shared/codex-environment-action-runs";
 import { usageLimitProviderForBackend } from "@pwragent/shared/contracts/usage-activity";
 import {
+  AlertCircleIcon,
   ArrowUpIcon,
   BranchIcon,
   CheckIcon,
@@ -320,7 +321,6 @@ import { isSameWorktreeSubthreadLaunchpad } from "../../lib/subthread-launchpads
 import {
   buildDirectoryReferenceInsertText,
   buildDirectoryReferenceMarkdown,
-  buildDirectoryReferenceTooltip,
   buildFileReferenceTooltip,
   fileLabelFromPath,
   findDirectoryReferenceTrigger,
@@ -473,6 +473,10 @@ import {
 import { providerPickerDropdownOptions } from "./provider-picker-options";
 import { ReferencePicker, type ReferencePickerFile } from "./ReferencePicker";
 import { isSkillOriginShortcut, SkillOriginChip, useSkillOriginCard } from "./SkillOriginChip";
+import { isDirectoryMissing } from "./DirectoryReferenceCard";
+import { useComposerProjectFolders } from "./useComposerProjectFolders";
+import { directoryLabelHints } from "../../lib/directory-label-hints";
+import type { MoveProjectTarget } from "../navigation/MoveProjectDialog";
 import { REMOTE_NATIVE_PICKER_TOOLTIP } from "./native-picker-boundary";
 import {
   canPushToRemoteTarget,
@@ -598,6 +602,17 @@ export type ComposerProps = {
    * AppNoticeToast stack in App.tsx.
    */
   onShowNotice?: (notice: AppNoticeToastNotice) => void;
+  /**
+   * Opens Move or Relink Project for a project whose folder is referenced
+   * here: from a missing folder's card, and from the new-thread notice that
+   * the launchpad's folder is gone.
+   */
+  onMoveProject?: (
+    directory: MoveProjectTarget,
+    returnFocus?: HTMLElement | null,
+  ) => void;
+  /** Show in Finder (or the platform's file manager) for a referenced folder. */
+  onRevealPath?: (path: string, label: string) => void;
   onProviderSelected?: (
     backend: NavigationLaunchpadDraft["backend"],
   ) => BackendSummary | undefined | Promise<BackendSummary | undefined>;
@@ -6443,6 +6458,9 @@ function useComposerController(props: ComposerProps) {
       : undefined,
     skills: props.skills,
   });
+  // The folder card and the launchpad's folder notice. A peer's folders are
+  // paths on that machine: no file manager here, and no move from here.
+  const directoryReferenceCard = useComposerProjectFolders(props, filesystemFederationTarget?.scope !== "remote");
   const slashCommandSuggestions = useMemo(() => {
     const commands =
       props.providerCommands?.filter((command) =>
@@ -6494,6 +6512,17 @@ function useComposerController(props: ComposerProps) {
       mentionNavigation.ownerRankedDirectoryQuery,
     );
   }, [mentionNavigation.directories, mentionNavigation.instances, mentionNavigation.ownerRankedDirectoryQuery, directoryRefTrigger]);
+  const directoryRefHints = useMemo(
+    () => directoryLabelHints(filteredDirectoryRefs.flatMap((directory) =>
+      directory.kind === "instance"
+        ? []
+        : [{
+          key: directory.key,
+          label: formatDirectoryDisplayLabel(directory) ?? directory.label,
+          path: directory.path,
+        }])),
+    [filteredDirectoryRefs],
+  );
   const {
     hasSeenPullRequests: hasSeenHashPullRequests,
     numericOrder: hashNumericOrder,
@@ -12989,40 +13018,6 @@ function useComposerController(props: ComposerProps) {
           : [],
       [props.launchpad, props.directory],
     );
-    const launchpadBranchStatusError =
-      props.launchpad?.directoryKind === "directory" &&
-      !isSameWorktreeSubthreadLaunchpad(props.launchpad.directoryKey) &&
-      props.directory?.gitStatus?.syncState === "status-unavailable"
-        ? props.directory.gitStatus.statusUnavailableReason ??
-          "Git did not return branch information."
-        : undefined;
-    const launchpadBranchStatusDirectoryKey = props.launchpad?.directoryKey;
-    const launchpadBranchStatusDirectoryLabel = props.launchpad?.directoryLabel;
-    const showLaunchpadBranchStatusNotice = props.onShowNotice;
-    useEffect(() => {
-      if (
-        !launchpadBranchStatusError ||
-        !launchpadBranchStatusDirectoryKey ||
-        !launchpadBranchStatusDirectoryLabel ||
-        !showLaunchpadBranchStatusNotice
-      ) {
-        return;
-      }
-
-      showLaunchpadBranchStatusNotice({
-        autoDismiss: false,
-        id: `launchpad-branches-unavailable:${launchpadBranchStatusDirectoryKey}:${launchpadBranchStatusError}`,
-        title: "Branches unavailable",
-        message: `PwrAgent couldn't load branches for ${launchpadBranchStatusDirectoryLabel}.`,
-        detail: launchpadBranchStatusError,
-        tone: "warning",
-      });
-    }, [
-      launchpadBranchStatusError,
-      launchpadBranchStatusDirectoryKey,
-      launchpadBranchStatusDirectoryLabel,
-      showLaunchpadBranchStatusNotice,
-    ]);
     const launchpadCodexEnvironmentOptions =
       props.launchpad?.codexEnvironmentOptions ?? [];
     const selectedCodexEnvironment = launchpadCodexEnvironmentOptions.find(
@@ -15760,6 +15755,14 @@ function useComposerController(props: ComposerProps) {
                       : formatDirectoryDisplayLabel(directory) ?? directory.label}
                     query={directoryRefTrigger?.query ?? ""}
                   />
+                  {directory.kind !== "instance" && directoryRefHints.has(directory.key) ? (
+                    <>
+                      {" "}
+                      <span className="directory-label-hint">
+                        {directoryRefHints.get(directory.key)}
+                      </span>
+                    </>
+                  ) : null}
                 </span>
                 <span className="composer__autocomplete-meta">
                   {directory.kind === "instance"
@@ -17429,22 +17432,50 @@ function useComposerController(props: ComposerProps) {
    * above the control row rather than in it.
    */
   function renderComposerDirectoryReferences(): ReactNode {
-    return referencedDirectories.length > 0 ? (
+    if (referencedDirectories.length === 0) return null;
+    // Two references with one name read apart by their parent folders.
+    const hints = directoryLabelHints(referencedDirectories.map((directory) => ({
+      key: directory.key,
+      label: directory.label,
+      path: directory.path,
+    })));
+    return (
       <div className="composer__directory-references" role="group" aria-label="Referenced folders">
-        {referencedDirectories.map((directory) => (
-          <span
-            key={directory.key}
-            className="composer__directory-reference tooltip-target"
-            data-tooltip={buildDirectoryReferenceTooltip(directory.path ?? "")}
-          >
-            <FolderIcon size={13} aria-hidden="true" />
-            <span className="composer__directory-reference-label">
-              {directory.label}
-            </span>
-          </span>
-        ))}
+        {referencedDirectories.map((directory) => {
+          const path = directory.path ?? "";
+          const hint = hints.get(directory.key);
+          const missing = isDirectoryMissing(directory);
+          const target = { path, label: directory.label, directory, ...(hint ? { hint } : {}) };
+          return (
+            <button
+              key={directory.key}
+              aria-describedby={directoryReferenceCard.describedBy(path)}
+              aria-expanded={directoryReferenceCard.isOpenFor(path)}
+              aria-label={`${directory.label}${hint ? ` ${hint}` : ""}${missing ? ", folder missing" : ""}`}
+              className="composer__directory-reference"
+              data-missing={missing ? "" : undefined}
+              type="button"
+              onClick={(event) => directoryReferenceCard.toggleFromPress(target, event.currentTarget)}
+              onPointerEnter={(event) => directoryReferenceCard.hoverAnchor(target, event.currentTarget)}
+              onPointerLeave={directoryReferenceCard.leaveAnchor}
+            >
+              {missing
+                ? <AlertCircleIcon size={13} aria-hidden="true" />
+                : <FolderIcon size={13} aria-hidden="true" />}
+              <span className="composer__directory-reference-label">
+                {directory.label}
+              </span>
+              {hint ? (
+                <>
+                  {" "}
+                  <span className="composer__directory-reference-hint">{hint}</span>
+                </>
+              ) : null}
+            </button>
+          );
+        })}
       </div>
-    ) : null;
+    );
   }
 
   function renderDictationButton(): ReactNode {
@@ -18408,12 +18439,15 @@ function useComposerController(props: ComposerProps) {
               onKeyDown={handleTiptapComposerKeyDown}
               onSkillChipPointerEnter={skillOriginCard.hoverAnchor}
               onSkillChipPointerLeave={skillOriginCard.leaveAnchor}
+              onDirectoryChipPointerEnter={directoryReferenceCard.hoverAnchor}
+              onDirectoryChipPointerLeave={directoryReferenceCard.leaveAnchor}
             />
           )}
           {/* One card for the picker's origin chips and the draft's `$skill`
             chips. It portals to the body, so where it sits here only decides
             that it outlives the picker. */}
           {skillOriginCard.cardNode}
+          {directoryReferenceCard.cardNode}
 
           {renderComposerAutocomplete()}
         </div>

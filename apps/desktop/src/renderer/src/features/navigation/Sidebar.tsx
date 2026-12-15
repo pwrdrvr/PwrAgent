@@ -444,6 +444,7 @@ import { sidebarPrepareMenuSection, SidebarPreparationDialog, type PreparationIt
 import { FactorySidebarButton } from "../factory/FactorySidebarButton";
 import { ThreadLockDialog } from "../thread-lock/ThreadLockDialog";
 import { ProjectCheckoutsDialog } from "./ProjectCheckoutsDialog";
+import type { MoveProjectTarget } from "./MoveProjectDialog";
 import type { SetProjectCheckoutGroupRequest } from "@pwragent/shared/contracts/navigation";
 import { readThreadDependencyIndicator, useThreadDependencyIndicatorsContext } from "../thread-dependencies/useThreadDependencyIndicators";
 
@@ -779,6 +780,11 @@ type SidebarProps = {
   ) => Promise<void>;
   onSetProjectCheckoutGroup?: (request: SetProjectCheckoutGroupRequest) => Promise<void>;
   onPickProjectCheckout?: () => Promise<string | undefined>;
+  /**
+   * Opens Move or Relink Project for a local project. `returnFocus` is where
+   * focus goes when the dialog closes: the menu's or card's trigger.
+   */
+  onMoveProject?: (directory: MoveProjectTarget, returnFocus?: HTMLElement | null) => void;
   onReorderDirectoryPins?: (directoryKeys: string[], move?: NavigationRelativePinMove) => Promise<void>;
   onSetDirectoryThreadsCollapsed?: (
     directory: NavigationDirectorySummary,
@@ -3125,6 +3131,7 @@ function SidebarContent(props: SidebarProps) {
       : undefined,
     revealLabel: canRevealPath ? revealInFileManagerLabel(props.platform) : undefined,
     onReveal: canRevealPath ? revealProjectPath : undefined,
+    onMoveProject: federationViewer ? undefined : props.onMoveProject,
     onStartLocal: startProjectCardThreadHere,
     peers: listedFederationThreadTargets,
     onStartOnPeer: canStartOnPeer ? startProjectCardThreadOnPeer : undefined,
@@ -3139,6 +3146,7 @@ function SidebarContent(props: SidebarProps) {
     listedFederationThreadTargets,
     openProjectCardOtherMachines,
     props.localMachineLabel,
+    props.onMoveProject,
     props.platform,
     revealProjectPath,
     startProjectCardThreadHere,
@@ -6302,6 +6310,22 @@ function SidebarContent(props: SidebarProps) {
                       setProjectCheckoutsDirectory(directoryContextMenu.directory);
                       setDirectoryContextMenu(undefined);
                     }}>Project Checkouts…</button>
+                  ) : null}
+                {props.onMoveProject && !federationViewer && !directoryContextMenuIsBulk
+                  && directoryContextMenu.directory.kind === "directory"
+                  && directoryContextMenu.directory.localAvailability !== "unconfigured" ? (
+                    <button role="menuitem" type="button" onClick={() => {
+                      const directory = directoryContextMenu.directory;
+                      setDirectoryContextMenu(undefined);
+                      props.onMoveProject?.(
+                        { ...directory, path: directoryMenuPath },
+                        directoryContextMenuOpenerRef.current,
+                      );
+                    }}>
+                      {directoryContextMenu.directory.gitStatus?.directoryMissing
+                        ? "Move or Relink Project…"
+                        : "Move Project…"}
+                    </button>
                   ) : null}
               </div>
             ) : null,

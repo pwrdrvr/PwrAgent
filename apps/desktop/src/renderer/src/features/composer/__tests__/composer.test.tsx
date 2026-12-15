@@ -97,6 +97,8 @@ import {
 } from "../../../test/model-catalog";
 import { settleFakeTimers } from "../../../test/settle-fake-timers";
 import { REMOTE_NATIVE_PICKER_TOOLTIP } from "../native-picker-boundary";
+import type { AppNoticeToastNotice } from "../../notifications/AppNoticeToast";
+import { ProjectFolderActionsContext } from "../../navigation/useProjectMove";
 import { useComposerDraftStore } from "../useComposerDraftStore";
 import { useDurableComposerDraftStore } from "../useDurableComposerDraftStore";
 import { useNavigationLaunchpadConfiguration } from "../../../lib/useNavigationLaunchpadConfiguration";
@@ -24712,6 +24714,127 @@ describe("Composer", () => {
         tone: "warning",
       });
     });
+  });
+
+  // A checkout gone from disk used to raise "Branches unavailable" with Git's
+  // `cannot change to …` line. The notice must name the folder and offer the
+  // way forward instead, and never repeat the raw Git error.
+  // The window provides Move or Relink through context; a caller may pass it.
+  it.each(["prop", "window context"] as const)("raises a missing-folder notice with Move or Relink instead of Git's error (%s)", async (source) => {
+    const onShowNotice = vi.fn();
+    const onMoveProject = vi.fn();
+    const directory: NavigationDirectorySummary = {
+      key: "directory:/repo/lab",
+      kind: "directory",
+      label: "PwrSuiteLab",
+      path: "/repo/lab",
+      threadKeys: [],
+      needsAttentionCount: 0,
+      gitStatus: {
+        syncState: "status-unavailable",
+        directoryMissing: true,
+        statusUnavailableReason: "fatal: cannot change to '/repo/lab': No such file or directory",
+      },
+    };
+    const composer = (
+      <Composer
+        backends={[backendSummary("codex")]}
+        directory={directory}
+        launchpad={{
+          directoryKey: directory.key,
+          directoryKind: "directory",
+          directoryLabel: "PwrSuiteLab",
+          directoryPath: "/repo/lab",
+          backend: "codex",
+          executionMode: "default",
+          prompt: "",
+          workMode: "local",
+          createdAt: 1,
+          updatedAt: 1,
+        }}
+        onMoveProject={source === "prop" ? onMoveProject : undefined}
+        onShowNotice={onShowNotice}
+        skills={[]}
+      />
+    );
+    render(source === "prop" ? composer : (
+      <ProjectFolderActionsContext.Provider value={{ onMoveProject }}>
+        {composer}
+      </ProjectFolderActionsContext.Provider>
+    ));
+
+    await waitFor(() => expect(onShowNotice).toHaveBeenCalled());
+    const notices = onShowNotice.mock.calls.map(([notice]) => notice as AppNoticeToastNotice);
+    expect(notices.some((notice) => notice.title === "Branches unavailable")).toBe(false);
+    expect(JSON.stringify(notices)).not.toContain("cannot change to");
+    const notice = notices.find((candidate) => candidate.title === "Folder not found");
+    expect(notice).toMatchObject({
+      autoDismiss: false,
+      revealOnArrival: true,
+      message: "PwrSuiteLab isn't at /repo/lab anymore.",
+      tone: "warning",
+    });
+    expect(notice?.actions?.map((action) => action.label)).toEqual(["Move or Relink…"]);
+    notice?.actions?.[0]?.onClick();
+    expect(onMoveProject).toHaveBeenCalledWith(expect.objectContaining({ key: directory.key, path: "/repo/lab" }));
+  });
+
+  it("tells same-named referenced folders apart and marks a missing one", async () => {
+    const pwrdrvr: NavigationDirectorySummary = {
+      key: "directory:/src/pwrdrvr/PwrSuiteLab",
+      kind: "directory",
+      label: "PwrSuiteLab",
+      path: "/src/pwrdrvr/PwrSuiteLab",
+      threadKeys: [],
+      needsAttentionCount: 0,
+    };
+    const github: NavigationDirectorySummary = {
+      key: "directory:/src/github/PwrSuiteLab",
+      kind: "directory",
+      label: "PwrSuiteLab",
+      path: "/src/github/PwrSuiteLab",
+      threadKeys: [],
+      needsAttentionCount: 0,
+      gitStatus: { syncState: "status-unavailable", directoryMissing: true },
+    };
+    const draftStore = createComposerDraftStore();
+    draftStore.set(buildThreadComposerScopeKey("codex", "thread-same-names"), {
+      ...hydrateComposerDraft(
+        `compare ${buildDirectoryReferenceMarkdown({ label: "PwrSuiteLab", path: pwrdrvr.path! })}`
+          + ` with ${buildDirectoryReferenceMarkdown({ label: "PwrSuiteLab", path: github.path! })}`,
+        [],
+        undefined,
+        undefined,
+      ),
+      imageAttachments: [],
+    });
+    render(
+      <Composer
+        backends={[backendSummary("codex")]}
+        directories={[pwrdrvr, github]}
+        draftStore={draftStore}
+        skills={[]}
+        thread={{
+          id: "thread-same-names",
+          title: "Same names",
+          titleSource: "explicit",
+          source: "codex",
+          executionMode: "default",
+          linkedDirectories: [],
+          inbox: { inInbox: false },
+        }}
+      />,
+    );
+    await act(async () => undefined);
+    const group = await screen.findByRole("group", { name: "Referenced folders" });
+    const pills = within(group).getAllByRole("button");
+    expect(pills.map((pill) => pill.getAttribute("aria-label"))).toEqual([
+      "PwrSuiteLab pwrdrvr",
+      "PwrSuiteLab github, folder missing",
+    ]);
+    expect(pills.map((pill) => pill.textContent)).toEqual(["PwrSuiteLab pwrdrvr", "PwrSuiteLab github"]);
+    expect(pills[0]).not.toHaveAttribute("data-missing");
+    expect(pills[1]).toHaveAttribute("data-missing");
   });
 
   it("shows recency, current, and in-use metadata in the branch picker and filters by query", () => {

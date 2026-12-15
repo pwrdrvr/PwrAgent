@@ -11339,6 +11339,39 @@ button.stack-display__thread,
   line-height: 1.4;
 }
 
+/* A checkout gone from disk: the eyebrow names it, and this row says what
+   still works and offers Move or Relink…. Tone sits on the border and the
+   eyebrow, never a full warning fill. */
+.project-card__eyebrow--missing {
+  color: var(--status-warning-text);
+}
+
+.project-card__path--missing {
+  color: var(--text-muted);
+}
+
+.project-card__missing {
+  margin-top: 8px;
+  padding: 7px 9px;
+  border: 1px solid var(--warning-border);
+  border-radius: 6px;
+  background: var(--warning-surface);
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.project-card__action--relink {
+  border: 1px solid var(--accent-border);
+  background: var(--bg-row-active);
+  color: var(--accent-bright);
+}
+
+.project-card__action--relink:hover {
+  background: var(--accent-fill);
+  color: var(--button-text);
+}
+
 .project-card__actions {
   display: flex;
   flex-wrap: wrap;
@@ -15005,6 +15038,300 @@ button.stack-display__thread,
   font-weight: var(--font-weight-medium);
   letter-spacing: 0;
   text-transform: none;
+}
+
+/* Move or Relink Project (`MoveProjectDialog`): the Project Checkouts frame,
+   the handoff dialog's two strategy cards for the mode, a destination field
+   with Choose Folder…, suggested checkouts, and what the change touches.
+   Capped to the backdrop like Project Checkouts, so Move stays reachable. */
+.move-project-dialog {
+  display: flex;
+  flex-direction: column;
+  width: min(560px, 100%);
+  max-height: calc(100vh - 2 * var(--dialog-backdrop-inset));
+  overflow-y: auto;
+}
+
+.move-project-dialog:focus {
+  outline: none;
+}
+
+.move-project-dialog__header {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.move-project-dialog__identity {
+  margin: 0;
+  overflow: hidden;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.move-project-dialog__section-title {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.move-project-dialog__source {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  margin-top: 14px;
+  padding: 8px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-panel);
+}
+
+.move-project-dialog__source[data-missing] {
+  border-style: dashed;
+  border-color: var(--warning-border);
+  background: var(--warning-surface);
+}
+
+.move-project-dialog__source > svg {
+  color: var(--text-muted);
+}
+
+.move-project-dialog__source[data-missing] > svg {
+  color: var(--status-warning-text);
+}
+
+.move-project-dialog__source-path {
+  min-width: 0;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.move-project-dialog__source-state {
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.move-project-dialog__source[data-missing] .move-project-dialog__source-state {
+  color: var(--status-warning-text);
+}
+
+.move-project-dialog__body {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+  margin: 14px 0 0;
+  padding: 0;
+  border: 0;
+}
+
+.move-project-dialog__modes {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 14px;
+}
+
+.move-project-dialog__field {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.move-project-dialog__field-label {
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.move-project-dialog__destination {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  min-width: 0;
+}
+
+.move-project-dialog__destination .workspace-handoff-dialog__text-input {
+  flex: 1 1 auto;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.move-project-dialog__choose {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.move-project-dialog__suggestions {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.move-project-dialog__suggestion {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 40px;
+  padding: 6px 12px;
+  border: 1px dashed var(--border-subtle);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.move-project-dialog__suggestion:hover:not(:disabled):not([aria-pressed="true"]) {
+  border-color: var(--border-strong);
+  background: var(--surface-overlay-hover);
+  color: var(--text-primary);
+}
+
+.move-project-dialog__suggestion[aria-pressed="true"] {
+  border-style: solid;
+  border-color: var(--accent-border);
+  background: var(--bg-row-active);
+  color: var(--text-primary);
+}
+
+.move-project-dialog__suggestion:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.move-project-dialog__suggestion > svg {
+  color: var(--text-muted);
+}
+
+.move-project-dialog__suggestion-path {
+  min-width: 0;
+  overflow: hidden;
+  font-family: var(--font-mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.move-project-dialog__suggestion-repo {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.move-project-dialog__impact {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-panel);
+  list-style: none;
+}
+
+.move-project-dialog__impact li {
+  display: grid;
+  grid-template-columns: 3ch minmax(0, 1fr);
+  align-items: baseline;
+  gap: 10px;
+  padding: 3px 0;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.move-project-dialog__impact-count {
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.move-project-dialog__impact li[data-zero] .move-project-dialog__impact-count {
+  color: var(--text-muted);
+}
+
+.move-project-dialog__checking {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.move-project-dialog__blockers {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--warning-border);
+  border-radius: 6px;
+  background: var(--warning-surface);
+  list-style: none;
+}
+
+.move-project-dialog__blockers li {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr);
+  gap: 8px;
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.move-project-dialog__blockers svg {
+  margin-top: 2px;
+  color: var(--status-warning-text);
+}
+
+.move-project-dialog__result {
+  display: grid;
+  gap: 6px;
+  margin-top: 14px;
+  padding: 10px 12px;
+  border: 1px solid var(--success-border);
+  border-radius: 6px;
+  background: var(--success-soft);
+  color: var(--text-primary);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.move-project-dialog__result-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--success-text);
+  font-weight: 600;
+}
+
+.move-project-dialog__result ul {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding-left: 18px;
+  color: var(--text-secondary);
+  font-size: 12px;
 }
 
 /* Forge Automation and its Resume step: the lock dialog's frame. The
@@ -32359,6 +32686,21 @@ button.stack-display__thread,
 
 .compact-composer__mention-meta:empty {
   display: none;
+}
+
+/* Beside a project row's name in either `@` picker when another row shares
+   the name: the parent folders that tell them apart, so the two read
+   differently before the path under them is read. */
+.directory-label-hint {
+  flex: none;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 0.85em;
+  font-weight: var(--font-weight-medium);
+}
+
+.is-active .directory-label-hint {
+  color: var(--text-secondary);
 }
 
 .compact-composer__mention-option.is-active .compact-composer__mention-meta {
@@ -60506,13 +60848,55 @@ button.composer__subthread-source-parent:hover {
   padding: 0 10px;
   border: 1px dashed var(--border-subtle);
   border-radius: 6px;
+  background: transparent;
   color: var(--text-secondary);
+  font: inherit;
   font-size: 12px;
+  cursor: pointer;
+}
+
+/* A pill is a button now: it opens the folder's card, from the keyboard
+   too. Hover lifts the border, as a bordered card does; the ring is the
+   chip offset. */
+.composer__directory-reference:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.composer__directory-reference:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.composer__directory-reference > svg {
+  flex: none;
+}
+
+/* A folder that is gone from disk: the warning glyph replaces the folder
+   one, so the state does not ride on the border tone alone. */
+.composer__directory-reference[data-missing] {
+  border-color: var(--warning-border);
+}
+
+.composer__directory-reference[data-missing] > svg {
+  color: var(--status-warning-text);
 }
 
 .composer__directory-reference-label {
   max-width: 160px;
   overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The parent folders that tell two same-named references apart
+   (`~/pwrdrvr/PwrSuiteLab`, `~/github/PwrSuiteLab`). */
+.composer__directory-reference-hint {
+  max-width: 120px;
+  overflow: hidden;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -64841,6 +65225,178 @@ button.stepped-bar__tick:focus-visible {
 }
 
 .skill-origin-card__action.is-copied > svg {
+  color: var(--success-text);
+}
+
+/* The hover card behind a referenced folder (`DirectoryReferenceCard`): an
+   `@directory` chip in the editor, or a folder pill under it. It keeps the
+   skill origin card's frame and buttons, so the composer's enterable cards
+   read as one family. A folder missing on disk adds a warning row and Move
+   or Relink…, and its eyebrow says so in words as well as tone. */
+.directory-reference-card {
+  position: fixed;
+  z-index: 140;
+  display: flex;
+  width: 340px;
+  max-width: calc(100vw - 16px);
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--bg-panel-elevated);
+  box-shadow: 0 12px 28px var(--shadow-tint-soft);
+  color: var(--text-primary);
+  text-align: left;
+}
+
+.directory-reference-card__eyebrow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-muted);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.directory-reference-card[data-missing] .directory-reference-card__eyebrow {
+  color: var(--status-warning-text);
+}
+
+.directory-reference-card__title {
+  display: flex;
+  min-width: 0;
+  align-items: baseline;
+  gap: 8px;
+  margin-top: -4px;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.directory-reference-card__hint {
+  flex: none;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: var(--font-weight-medium);
+}
+
+.directory-reference-card__path {
+  padding: 7px 9px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-sidebar);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.directory-reference-card[data-missing] .directory-reference-card__path {
+  border-style: dashed;
+  color: var(--text-muted);
+}
+
+.directory-reference-card__repo {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.directory-reference-card__repo > svg {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.directory-reference-card__warning {
+  padding: 8px 10px;
+  border: 1px solid var(--warning-border);
+  border-radius: 6px;
+  background: var(--warning-surface);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.directory-reference-card__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.directory-reference-card__action {
+  display: inline-flex;
+  min-height: 26px;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--bg-panel-elevated);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.directory-reference-card__action > svg {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.directory-reference-card__action:hover,
+.directory-reference-card__action:focus-visible {
+  background: var(--bg-panel-hover);
+}
+
+.directory-reference-card__action:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.directory-reference-card__action--quiet {
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+/* Move or Relink… is the card's one way forward when the folder is gone,
+   so it takes the primary button's paint. */
+.directory-reference-card__action--primary {
+  border-color: var(--accent-border);
+  background: var(--bg-row-active);
+  color: var(--accent-bright);
+}
+
+.directory-reference-card__action--primary > svg {
+  color: currentColor;
+}
+
+.directory-reference-card__action--primary:hover {
+  background: var(--accent-fill);
+  color: var(--button-text);
+}
+
+.directory-reference-card__action.is-copied {
+  border-color: var(--success-border);
+  background: var(--success-soft);
+  color: var(--success-text);
+}
+
+.directory-reference-card__action.is-copied > svg {
   color: var(--success-text);
 }
 

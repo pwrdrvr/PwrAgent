@@ -22,6 +22,7 @@ import {
   buildDirectoryReferenceInsertText,
   findDirectoryReferenceTrigger,
 } from "../../lib/directory-references";
+import { directoryLabelHints } from "../../lib/directory-label-hints";
 import { formatDirectoryDisplayLabel } from "../../lib/scratch-workspace-labels";
 import {
   buildHashReferenceOptions,
@@ -349,6 +350,17 @@ export function useComposerMentions(params: {
         ? []
         : filterAtReferenceCandidates(directories, instances, directoryQuery, ownerRankedDirectoryQuery),
     [directories, instances, directoryQuery, ownerRankedDirectoryQuery],
+  );
+  const directoryHints = useMemo(
+    () => directoryLabelHints(directoryOptions.flatMap((directory) =>
+      directory.kind === "instance"
+        ? []
+        : [{
+          key: directory.key,
+          label: formatDirectoryDisplayLabel(directory) ?? directory.label,
+          path: directory.path,
+        }])),
+    [directoryOptions],
   );
   const emojiOptions = useMemo(
     () =>
@@ -968,6 +980,12 @@ export function useComposerMentions(params: {
                 : formatDirectoryDisplayLabel(directory) ?? directory.label}
               query={query}
             />
+            {directory.kind !== "instance" && directoryHints.has(directory.key) ? (
+              <>
+                {" "}
+                <span className="directory-label-hint">{directoryHints.get(directory.key)}</span>
+              </>
+            ) : null}
           </span>
           <span className="compact-composer__mention-meta">
             {directory.kind === "instance"

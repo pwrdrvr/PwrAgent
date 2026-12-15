@@ -106,3 +106,14 @@ export async function unlockBeforeExternalRemoval(params: {
 }): Promise<void> {
   await unlockPwrAgentWorktreeLock(params);
 }
+
+/**
+ * Repairs administrative links between a moved or relinked repository and its
+ * linked Git worktrees.
+ */
+export async function repairManagedWorktrees<T>(params: {
+  worktreePaths: readonly string[];
+  git: GitRunner<T>;
+}): Promise<T> {
+  return await params.git(["worktree", "repair", "--", ...params.worktreePaths]);
+}
