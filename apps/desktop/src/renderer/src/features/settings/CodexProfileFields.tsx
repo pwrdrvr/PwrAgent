@@ -49,6 +49,7 @@ export function CodexConfigProfileField(props: {
       control={(
         <Select
           aria-label="Codex config profile"
+          className="settings-input"
           disabled={props.disabled}
           options={options}
           value={current}

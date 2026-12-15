@@ -296,6 +296,7 @@ function GatewayHeaderRow(props: {
             />
             <Select
               aria-label={`${label} API key`}
+              className="settings-input"
               disabled={props.disabled || !keyOptions.length}
               options={keyOptions}
               placeholder={keyOptions.length ? "Choose a key" : "Add a key in API Keys"}
