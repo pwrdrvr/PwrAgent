@@ -51,6 +51,17 @@ function samePlacement(a: PresentedThread, b: PresentedThread): boolean {
 function sameThreadPlacements(a: readonly PresentedThread[], b: readonly PresentedThread[]): boolean {
   if (a === b) return true;
   if (a.length !== b.length) return false;
+  // Rows usually keep their order between snapshots: compare in place, and
+  // index the other side only when they do not.
+  let index = 0;
+  for (; index < a.length; index += 1) {
+    const thread = a[index]!;
+    const other = b[index]!;
+    if (thread === other) continue;
+    if (threadSummaryIdentityKey(thread) !== threadSummaryIdentityKey(other)) break;
+    if (!samePlacement(thread, other)) return false;
+  }
+  if (index === a.length) return true;
   const byKey = new Map(b.map((thread) => [threadSummaryIdentityKey(thread), thread]));
   for (const thread of a) {
     const other = byKey.get(threadSummaryIdentityKey(thread));
@@ -103,14 +114,30 @@ export function sidebarLeavingKeys(shown: HoverStableSidebarSnapshot, latest: Ho
   return [...leaving];
 }
 
-function insertAt<T>(list: T[], index: number, item: T): void {
-  list.splice(Math.min(index, list.length), 0, item);
+type ShownInsert<T> = { index: number; item: T };
+
+/**
+ * `latest` with each item put back at its shown index, in one pass: the same
+ * result as inserting them one by one in shown order, without a splice (and
+ * a search) per kept row when a bulk change keeps many.
+ */
+function mergeAtShownIndexes<T>(latest: readonly T[], inserts: ShownInsert<T>[]): T[] {
+  inserts.sort((a, b) => a.index - b.index);
+  const merged: T[] = [];
+  let next = 0;
+  for (const { index, item } of inserts) {
+    while (merged.length < index && next < latest.length) merged.push(latest[next++]!);
+    merged.push(item);
+  }
+  while (next < latest.length) merged.push(latest[next++]!);
+  return merged;
 }
 
 /**
- * The latest snapshot with each sticky row the latest one dropped put back
+ * The latest snapshot with each kept row the latest one dropped put back
  * where the shown one had it, so committing other changes never moves or
- * removes the open thread.
+ * removes the open thread, or a row still waiting for its own departure.
+ * Linear in the rows shown, however many are kept.
  */
 export function withStickySidebarRows(
   shown: HoverStableSidebarSnapshot,
@@ -119,31 +146,41 @@ export function withStickySidebarRows(
 ): HoverStableSidebarSnapshot {
   const latestVisible = new Set(latest.visibleKeys);
   const latestMembers = latest.filter?.membership;
-  const kept = [...stickyKeys].filter((key) =>
-    (shown.visibleKeys.includes(key) && !latestVisible.has(key))
-    || (shown.filter?.membership.has(key) === true && latestMembers?.has(key) !== true));
-  if (kept.length === 0) return latest;
+  const shownVisibleIndex = new Map(shown.visibleKeys.map((key, index) => [key, index]));
+  const kept = new Set([...stickyKeys].filter((key) =>
+    (shownVisibleIndex.has(key) && !latestVisible.has(key))
+    || (shown.filter?.membership.has(key) === true && latestMembers?.has(key) !== true)));
+  if (kept.size === 0) return latest;
 
-  const visibleKeys = [...latest.visibleKeys];
+  const visibleInserts: ShownInsert<string>[] = [];
+  for (const key of kept) {
+    const index = shownVisibleIndex.get(key);
+    if (index !== undefined && !latestVisible.has(key)) visibleInserts.push({ index, item: key });
+  }
+  const visibleKeys = mergeAtShownIndexes(latest.visibleKeys, visibleInserts);
+
   const order = new Map(latest.order);
-  const threads = [...latest.threads];
+  for (const [id, entries] of shown.order) {
+    let inserts: ShownInsert<(typeof entries)[number]>[] | undefined;
+    entries.forEach((entry, index) => {
+      if (kept.has(entry.key)) (inserts ??= []).push({ index, item: entry });
+    });
+    if (!inserts) continue;
+    const latestEntries = order.get(id) ?? [];
+    const latestEntryKeys = new Set(latestEntries.map((entry) => entry.key));
+    const missing = inserts.filter((insert) => !latestEntryKeys.has(insert.item.key));
+    if (missing.length > 0) order.set(id, mergeAtShownIndexes(latestEntries, missing));
+  }
+
   const latestThreadKeys = new Set(latest.threads.map(threadSummaryIdentityKey));
+  const threads = [...latest.threads];
+  for (const thread of shown.threads) {
+    const key = threadSummaryIdentityKey(thread);
+    if (kept.has(key) && !latestThreadKeys.has(key)) threads.push(thread);
+  }
+
   let membership = latestMembers ? new Set(latestMembers) : undefined;
   for (const key of kept) {
-    const shownIndex = shown.visibleKeys.indexOf(key);
-    if (shownIndex >= 0 && !visibleKeys.includes(key)) insertAt(visibleKeys, shownIndex, key);
-    for (const [id, entries] of shown.order) {
-      const entryIndex = entries.findIndex((entry) => entry.key === key);
-      if (entryIndex < 0) continue;
-      const latestEntries = [...order.get(id) ?? []];
-      if (latestEntries.some((entry) => entry.key === key)) continue;
-      insertAt(latestEntries, entryIndex, entries[entryIndex]!);
-      order.set(id, latestEntries);
-    }
-    if (!latestThreadKeys.has(key)) {
-      const thread = shown.threads.find((candidate) => threadSummaryIdentityKey(candidate) === key);
-      if (thread) threads.push(thread);
-    }
     if (shown.filter?.membership.has(key)) {
       membership ??= new Set();
       membership.add(key);

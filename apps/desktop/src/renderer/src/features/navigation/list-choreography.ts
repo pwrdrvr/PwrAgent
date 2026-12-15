@@ -29,9 +29,21 @@ export type ListChoreographyTiming = {
   departMs: number;
   /** The part of `departMs` before the list commits (the envelope has lifted). */
   liftMs: number;
-  /** Delay between successive departures in one batch. */
+  /** Delay between successive departures in one batch (capped, see `departureDelayMs`). */
   staggerMs: number;
 };
+
+/**
+ * Departures past this many in one batch start with the last one: a bulk
+ * change (Mark Read on a project) must not hold blank slots for a stagger
+ * that grows with the number of rows leaving.
+ */
+export const MAX_STAGGERED_DEPARTURES = 8;
+
+/** When the `index`th departure of a batch starts. */
+export function departureDelayMs(index: number, timing: ListChoreographyTiming): number {
+  return timing.staggerMs * Math.min(Math.max(index, 0), MAX_STAGGERED_DEPARTURES - 1);
+}
 
 export const LIST_CHOREOGRAPHY_TIMING: ListChoreographyTiming = {
   paceMs: 2_500,
@@ -88,6 +100,8 @@ export type ListChoreographyClock = {
   releasedAt: number;
   /** A departure in flight: the list commits at this time. */
   departingUntil?: number;
+  /** The rows that departure sent off; only they leave when it commits. */
+  departingKeys?: readonly string[];
 };
 
 export const INITIAL_LIST_CHOREOGRAPHY_CLOCK: ListChoreographyClock = {
@@ -108,7 +122,7 @@ export function decideListChoreography(input: {
   now: number;
   /** The operator is on the list. */
   held: boolean;
-  /** The latest structure (with sticky rows kept) differs from the shown one. */
+  /** The latest structure (with `keptListChoreographyKeys` kept) differs from the shown one. */
   structureChanged: boolean;
   /** Shown rows the latest structure no longer holds. */
   leavingKeys: readonly string[];
@@ -134,12 +148,27 @@ export function decideListChoreography(input: {
     return {
       kind: "depart",
       keys: departing,
-      commitAt: now + timing.liftMs + timing.staggerMs * (departing.length - 1),
+      commitAt: now + timing.liftMs + departureDelayMs(departing.length - 1, timing),
     };
   }
   if (!input.structureChanged) return { kind: "commit" };
   const due = clock.lastCommitAt + timing.paceMs;
   return now < due ? { kind: "hold", wakeAt: due } : { kind: "commit" };
+}
+
+/**
+ * Leaving rows the next commit keeps: sticky rows, and while a departure is
+ * in flight, every leaving row it did not send off. A row that starts leaving
+ * mid-flight waits for its own beat and envelope instead of vanishing with
+ * the commit that ends someone else's departure.
+ */
+export function keptListChoreographyKeys(
+  leavingKeys: readonly string[],
+  stickyKeys: ReadonlySet<string>,
+  clock: ListChoreographyClock,
+): Set<string> {
+  const departing = clock.departingUntil === undefined ? undefined : new Set(clock.departingKeys);
+  return new Set(leavingKeys.filter((key) => stickyKeys.has(key) || (departing !== undefined && !departing.has(key))));
 }
 
 /** The operator released the list: stamp it before deciding, so the grace counts from now. */
@@ -177,10 +206,10 @@ export function advanceListChoreographyClock(
   let next: ListChoreographyClock = markedAt ? { ...clock, markedAt } : clock;
   const decision = params.decision;
   if (decision?.kind === "depart") {
-    next = { ...next, departingUntil: decision.commitAt };
+    next = { ...next, departingUntil: decision.commitAt, departingKeys: decision.keys };
   } else if (decision?.kind === "commit") {
     if (next.departingUntil !== undefined) {
-      const { departingUntil: _done, ...rest } = next;
+      const { departingUntil: _done, departingKeys: _sent, ...rest } = next;
       next = rest;
     }
     if (params.committedStructure) next = { ...next, lastCommitAt: params.now };

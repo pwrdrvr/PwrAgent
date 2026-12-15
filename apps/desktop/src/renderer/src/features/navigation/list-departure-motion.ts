@@ -1,4 +1,4 @@
-import type { ListChoreographyTiming } from "./list-choreography";
+import { departureDelayMs, type ListChoreographyTiming } from "./list-choreography";
 
 /**
  * The DOM side of list choreography (`list-choreography.ts`): rows that
@@ -266,12 +266,13 @@ export function departListRows(
     if (motion !== "reduced" && onScreen) {
       sendEnvelope(row, {
         durationMs: options.timing.departMs,
-        delayMs: index * options.timing.staggerMs,
+        // Only envelopes take turns; a row that just leaves waits for none.
+        delayMs: departureDelayMs(index, options.timing),
         target: options.reasons.get(key) === "progress" ? options.progressTarget : null,
         calm: motion === "calm",
       });
+      index += 1;
     }
     row.setAttribute(DEPARTING_ATTRIBUTE, "true");
-    index += 1;
   }
 }

@@ -5,6 +5,7 @@ import {
   advanceListChoreographyClock,
   decideListChoreography,
   isImmediateListChoreographyTiming,
+  keptListChoreographyKeys,
   releaseListChoreographyClock,
   type ListChoreographyTiming,
 } from "./list-choreography";
@@ -139,6 +140,8 @@ export function useHoverStableSnapshot<T>(params: {
     frozenValueRef.current = params.value;
     shownValueRef.current = params.value;
     clockRef.current = INITIAL_LIST_CHOREOGRAPHY_CLOCK;
+    // Rows hidden for a departure in the old list are shown again.
+    flushRef.current = true;
   }
   if (revealing && hoveringRowRef.current) {
     frozenValueRef.current = params.value;
@@ -310,9 +313,10 @@ export function useHoverStableSnapshot<T>(params: {
     for (let pass = 0; pass < 3; pass += 1) {
       const shown = shownValueRef.current;
       const leavingKeys = current.leavingKeys(shown, latest);
-      const keptSticky = new Set(leavingKeys.filter((key) => current.stickyKeys.has(key)));
-      const target = keptSticky.size > 0 ? current.withSticky(shown, latest, keptSticky) : latest;
+      const kept = keptListChoreographyKeys(leavingKeys, current.stickyKeys, clockRef.current);
+      const target = kept.size > 0 ? current.withSticky(shown, latest, kept) : latest;
       const structureChanged = !current.sameStructure(shown, target);
+      const endingDeparture = clockRef.current.departingUntil !== undefined;
       if (releasedRef.current) {
         releasedRef.current = false;
         clockRef.current = releaseListChoreographyClock(clockRef.current, now);
@@ -338,6 +342,10 @@ export function useHoverStableSnapshot<T>(params: {
           measuredRef.current ??= { before: current.measure?.() };
           shownValueRef.current = target;
           renderLatestValue();
+        } else if (endingDeparture) {
+          // The rows it sent off match again (or are open now): nothing
+          // moves, but their hidden slots must show again.
+          current.settle?.();
         }
         break;
       }

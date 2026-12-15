@@ -170,6 +170,26 @@ describe("useHoverStableSnapshot choreography", () => {
     container.remove();
   });
 
+  it("shows rows hidden for a departure again when the list changes scope", () => {
+    const depart = vi.fn<(keys: string[]) => void>();
+    const settle = vi.fn();
+    const choreography = { ...choreographyFor([], depart), settle };
+    const view = renderHook((props: { scope: string; value: List }) => useHoverStableSnapshot({
+      scope: props.scope,
+      value: props.value,
+      choreography,
+    }), { initialProps: { scope: "inbox", value: ["a", "b"] as List } });
+    view.rerender({ scope: "inbox", value: ["a"] });
+    act(() => {
+      vi.advanceTimersByTime(timing.beatMs);
+    });
+    expect(depart).toHaveBeenCalledWith(["b"]);
+    settle.mockClear();
+    // Another lens mid-flight: its rows may reuse the hidden slots.
+    view.rerender({ scope: "attention", value: ["a", "b"] });
+    expect(settle).toHaveBeenCalled();
+  });
+
   it("shows the latest list at once when a caller releases it on purpose", () => {
     const list = renderList(["a", "b"]);
     list.enter();

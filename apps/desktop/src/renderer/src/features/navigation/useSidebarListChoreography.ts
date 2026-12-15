@@ -32,6 +32,12 @@ type DirectoryThreadMatcher = {
 
 const NO_LEAVING_REASONS: ReadonlyMap<string, ListDepartureReason> = new Map();
 
+function sameReasons(a: ReadonlyMap<string, ListDepartureReason>, b: ReadonlyMap<string, ListDepartureReason>): boolean {
+  if (a.size !== b.size) return false;
+  for (const [key, reason] of a) if (b.get(key) !== reason) return false;
+  return true;
+}
+
 /**
  * The sidebar's list choreography (`list-choreography.ts`): which rows are
  * sticky, how a commit is measured and slid, and how a departure starts.
@@ -141,6 +147,7 @@ export function useSidebarLeavingState(params: {
   heldMatcher: DirectoryThreadMatcher | undefined;
 } {
   const { leavingKeys, latestThreads, matcher, heldFilter } = params;
+  const previousReasonsRef = useRef(NO_LEAVING_REASONS);
   const leavingReasons = useMemo(() => {
     if (leavingKeys.length === 0) return NO_LEAVING_REASONS;
     const leaving = new Set(leavingKeys);
@@ -151,8 +158,12 @@ export function useSidebarLeavingState(params: {
       if (isNavigationThreadRunning(thread)) reasons.set(key, "progress");
       else if (!thread.inbox.inInbox) reasons.set(key, "read");
     }
-    return reasons;
+    // Every streamed update brings new threads; the same reasons keep the
+    // same map, so the store does not wake every row for nothing.
+    const previous = previousReasonsRef.current;
+    return sameReasons(previous, reasons) ? previous : reasons;
   }, [leavingKeys, latestThreads]);
+  previousReasonsRef.current = leavingReasons;
   params.leavingReasonsRef.current = leavingReasons;
   const storeRef = useRef<ListLeavingStore>(undefined);
   storeRef.current ??= new ListLeavingStore();

@@ -3,8 +3,11 @@ import { describe, expect, it } from "vitest";
 import {
   INITIAL_LIST_CHOREOGRAPHY_CLOCK,
   LIST_CHOREOGRAPHY_TIMING,
+  MAX_STAGGERED_DEPARTURES,
   advanceListChoreographyClock,
   decideListChoreography,
+  departureDelayMs,
+  keptListChoreographyKeys,
   releaseListChoreographyClock,
   type ListChoreographyClock,
   type ListChoreographyDecision,
@@ -46,11 +49,15 @@ function run(commands: Command[]) {
   const pacedCommitTimes: number[] = [];
   const violations: string[] = [];
 
-  const target = () => {
-    // Sticky rows keep their shown place when the latest list drops them.
+  // Rows sent off by a departure since they were last shown unmarked.
+  const departed = new Set<string>();
+
+  const target = (kept: ReadonlySet<string> = sticky) => {
+    // Kept rows (sticky ones, and leavers a departure in flight did not send
+    // off) keep their shown place when the latest list drops them.
     const next = [...latest];
     shown.forEach((key, index) => {
-      if (sticky.has(key) && !latest.includes(key)) next.splice(Math.min(index, next.length), 0, key);
+      if (kept.has(key) && !latest.includes(key)) next.splice(Math.min(index, next.length), 0, key);
     });
     return next;
   };
@@ -61,8 +68,8 @@ function run(commands: Command[]) {
       lastReleasedAt = now;
       clock = releaseListChoreographyClock(clock, now);
     }
-    const next = target();
     const leavingKeys = shown.filter((key) => !latest.includes(key));
+    const next = target(keptListChoreographyKeys(leavingKeys, sticky, clock));
     const structureChanged = next.join() !== shown.join();
     const departingBefore = clock.departingUntil !== undefined;
     const decision: ListChoreographyDecision = decideListChoreography({
@@ -74,6 +81,7 @@ function run(commands: Command[]) {
     if (held && decision.kind === "commit" && structureChanged && !departingBefore) violations.push(`commit while held at ${now}`);
     if (decision.kind === "depart") {
       for (const key of decision.keys) {
+        departed.add(key);
         if (sticky.has(key)) violations.push(`sticky ${key} departed`);
         const marked = clock.markedAt.get(key);
         if (marked !== undefined && now - marked < timing.beatMs) violations.push(`${key} departed ${now - marked}ms after its mark`);
@@ -88,6 +96,9 @@ function run(commands: Command[]) {
         if (last !== undefined && now - last < timing.paceMs) violations.push(`paced commits ${now - last}ms apart`);
         pacedCommitTimes.push(now);
       }
+      // A row leaves only by its own departure, never with someone else's.
+      for (const key of shown) if (!next.includes(key) && !departed.has(key)) violations.push(`${key} left without departing at ${now}`);
+      for (const key of next) if (!shown.includes(key)) departed.delete(key);
       shown = next;
     }
     clock = advanceListChoreographyClock(clock, {
@@ -162,6 +173,32 @@ describe("list choreography", () => {
       { kind: "tick", ms: 6_000 },
     ]);
     expect(result).toEqual({ violations: [], settled: true });
+  });
+
+  it("keeps a row that stops matching during another row's departure until its own departure", () => {
+    // Shrunk counterexample: t0 vanished with the commit that ended t1's
+    // departure, with no mark beat and no envelope.
+    const result = run([
+      { kind: "update", keys: [1, 0] },
+      { kind: "update", keys: [0] },
+      { kind: "tick", ms: 900 },
+      { kind: "update", keys: [] },
+    ]);
+    expect(result).toEqual({ violations: [], settled: true });
+  });
+
+  it("holds a bulk departure's blank slots for a capped stagger, not one per row", () => {
+    const leavingKeys = Array.from({ length: 500 }, (_, index) => `t${index}`);
+    let clock = advanceListChoreographyClock(INITIAL_LIST_CHOREOGRAPHY_CLOCK, { now: 0, leavingKeys });
+    clock = releaseListChoreographyClock(clock, 0);
+    const decision = decideListChoreography({
+      now: 2_000, held: false, structureChanged: true, leavingKeys, stickyKeys: new Set(), clock, timing,
+    });
+    expect(decision).toEqual({
+      kind: "depart",
+      keys: leavingKeys,
+      commitAt: 2_000 + timing.liftMs + departureDelayMs(MAX_STAGGERED_DEPARTURES - 1, timing),
+    });
   });
 
   it("does not depart a row that matches again before its beat ends", () => {
