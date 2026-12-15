@@ -51,7 +51,8 @@ export function expectedNavigationReadFailure(error: unknown): NavigationReadFai
     if (error.name === "NavigationQueryError" || error.name === "FederationPeerUnavailableError") {
       const mapped = legacyCodes.get(legacy)!;
       return { ok: false, code: legacy, ...instance,
-        error: { code: mapped, retryable: wireRetryable[mapped], message: error.message } };
+        error: { code: mapped, retryable: wireRetryable[mapped], message: error.message,
+          ...("detail_code" in error && typeof error.detail_code === "number" ? { detail_code: error.detail_code } : {}) } };
     }
     return { navigationReadFailure: true, code: legacy, message: error.message, ...instance };
   }

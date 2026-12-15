@@ -1,3 +1,4 @@
+import { retainedPageBudgetDetail } from "@pwragent/shared/contracts/pwf3-domain";
 import { WireErrorCode as Code } from "@pwragent/shared/contracts/pwf3";
 import { typedNavigationCode } from "../../../shared/navigation-ipc-result";
 import {
@@ -42,6 +43,7 @@ export type NavigationPageState = {
   stale: boolean;
   error?: string;
   errorCode?: Code;
+  errorDetail?: number;
   /** Exact ancestry cannot supply presentation after a failed authority read. */
   ancestryWithdrawn?: boolean;
   rebaselineRequired?: boolean;
@@ -231,7 +233,7 @@ export function applyNavigationPage(params: {
       || page.entries.length || page.directories?.length || page.modelGroups?.length) {
       throw new Error("Navigation range acknowledgment has no matching retained range.");
     }
-    return { ...state, acceptedSequence: sequence, stale: false, error: undefined, errorCode: undefined, rebaselineRequired: false,
+    return { ...state, acceptedSequence: sequence, stale: false, error: undefined, errorCode: undefined, errorDetail: undefined, rebaselineRequired: false,
       page: { ...page, entries: previous.entries, directories: previous.directories,
         modelGroups: previous.modelGroups, rangeUnchanged: undefined } };
   }
@@ -240,7 +242,7 @@ export function applyNavigationPage(params: {
       || page.countsRevision !== previous.countsRevision || page.ownerEpoch !== previous.ownerEpoch) {
       throw new Error("Navigation unchanged response has no complete matching baseline.");
     }
-    return { ...state, acceptedSequence: sequence, stale: false, error: undefined, errorCode: undefined,
+    return { ...state, acceptedSequence: sequence, stale: false, error: undefined, errorCode: undefined, errorDetail: undefined,
       page: navigationPagePredates(previous, page) ? { ...previous, observation: page.observation } : previous };
   }
   if (cursor) {
@@ -257,7 +259,7 @@ export function applyNavigationPage(params: {
     return {
       ...state,
       stale: false,
-      error: undefined, errorCode: undefined,
+      error: undefined, errorCode: undefined, errorDetail: undefined,
       page: {
         ...page,
         rangeStart: previous.rangeStart ?? 0,
@@ -267,7 +269,7 @@ export function applyNavigationPage(params: {
       },
     };
   }
-  return { ...state, page, ownerRows: undefined, acceptedSequence: sequence, stale: false, error: undefined, errorCode: undefined,
+  return { ...state, page, ownerRows: undefined, acceptedSequence: sequence, stale: false, error: undefined, errorCode: undefined, errorDetail: undefined,
     rebaselineRequired: false, ancestryWithdrawn: undefined };
 }
 
@@ -329,25 +331,21 @@ export type NavigationPageErrorKind =
   | "viewer-upgrade"
   | "read-failed";
 
-/**
- * What a failed page read means to the operator, or nothing to report.
- *
- * An offline peer is not a failure: its rows simply aren't there, as in every
- * lens that merges peers in main. Main returns that case as data, so it never
- * reaches the log either; the federation runtime logs the outage itself. Any
- * other failure is thrown, and the owner's message is in the main log
- * ("Error occurred in handler for 'navigation:get-query-page'"); Electron's
- * IPC wrapper around it is not something an operator can act on.
- */
+function errorDetail(error: unknown) {
+  return error && typeof error === "object" && "detail_code" in error && typeof error.detail_code === "number"
+    ? error.detail_code : undefined;
+}
+
 export function navigationPageErrorKind(
   error: string | Error | undefined,
   wireCode = typedNavigationCode(error),
+  detail = errorDetail(error),
 ): NavigationPageErrorKind | undefined {
   if (wireCode !== undefined) {
     if (isNavigationPeerUnavailable(undefined, wireCode)) return undefined;
     if (wireCode === Code.ERR_UPGRADE_REQUIRED) return "owner-upgrade";
     if (wireCode === Code.ERR_ITEM_TOO_LARGE) return "item-too-large";
-    if (wireCode === Code.ERR_FLOW_CONTROL_EXCEEDED) return "page-budget";
+    if (wireCode === Code.ERR_OVERLOADED_BUSY && detail === retainedPageBudgetDetail) return "page-budget";
     return "read-failed";
   }
   return legacyPageKind(error);
@@ -377,7 +375,7 @@ export function failNavigationPageRead(
   const expired = isNavigationCursorExpired(error) || isNavigationAnchorMissing(error);
   const ancestryWithdrawn = state.ancestryWithdrawn
     || (state.request.query.kind === "exact" && state.request.query.ancestryScope === "directory" && !navigationReadWasBusy(message, errorCode));
-  return { ...state, stale: Boolean(state.page), error: message, errorCode, rebaselineRequired: state.rebaselineRequired || expired,
+  return { ...state, stale: Boolean(state.page), error: message, errorCode, errorDetail: errorDetail(error), rebaselineRequired: state.rebaselineRequired || expired,
     ...(ancestryWithdrawn ? { ancestryWithdrawn } : {}) };
 }
 

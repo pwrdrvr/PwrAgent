@@ -85,3 +85,6 @@ export type PeerDirDelta = {
   upserts: PeerDirectoryEntry[];
   removes: string[];
 };
+
+// Navigation detail_code scoped to ERR_OVERLOADED_BUSY.
+export const retainedPageBudgetDetail = 1;

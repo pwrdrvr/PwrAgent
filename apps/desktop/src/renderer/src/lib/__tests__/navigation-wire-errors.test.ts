@@ -1,3 +1,4 @@
+import { retainedPageBudgetDetail } from "@pwragent/shared/contracts/pwf3-domain";
 import { expect, it } from "vitest";
 import { WireErrorCode as Code } from "@pwragent/shared/contracts/pwf3";
 import {
@@ -11,10 +12,13 @@ it.each(Object.values(Code))("ignores conflicting legacy markers for typed code 
   expect(isNavigationAnchorMissing(error)).toBe(code === Code.ERR_ANCHOR_NOT_FOUND);
   expect(navigationReadWasBusy(message, code)).toBe(code === Code.ERR_OVERLOADED_BUSY);
   const expected = new Map<number, string>([
-    [Code.ERR_FLOW_CONTROL_EXCEEDED, "page-budget"],
     [Code.ERR_ITEM_TOO_LARGE, "item-too-large"],
     [Code.ERR_UPGRADE_REQUIRED, "owner-upgrade"],
   ]);
   expect(navigationPageErrorKind(error)).toBe(code === Code.ERR_PEER_OFFLINE || code === Code.ERR_PEER_DISCONNECTED
     ? undefined : expected.get(code) ?? "read-failed");
+});
+
+it("distinguishes retained memory from contention without owner copy", () => {
+  expect(navigationPageErrorKind("Opaque", Code.ERR_OVERLOADED_BUSY, retainedPageBudgetDetail)).toBe("page-budget");
 });

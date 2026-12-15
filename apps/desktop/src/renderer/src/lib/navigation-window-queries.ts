@@ -1,3 +1,4 @@
+import { retainedPageBudgetDetail } from "@pwragent/shared/contracts/pwf3-domain";
 import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import { navigationDiagnosticCause, navigationDiagnosticTrigger, safeNavigationDiagnosticTrigger, type NavigationDiagnosticCause } from "../../../shared/navigation-diagnostic-cause";
 import {
@@ -627,7 +628,7 @@ export class NavigationWindowQueries {
     const previousValue = resource.value;
     const previous = previousValue.state.page;
     const bytes = this.activePageBytes + this.pageBytes(state.page) - this.pageBytes(previous);
-    if (bytes > MAX_RETAINED_BYTES) throw Object.assign(new Error("Navigation retained-page budget reached. Collapse a directory or change lens to release pages."), { code: WireErrorCode.ERR_FLOW_CONTROL_EXCEEDED });
+    if (bytes > MAX_RETAINED_BYTES) throw retainedPageError();
     const nextValue: NavigationWindowResource = {
       ...previousValue,
       state,
@@ -1816,7 +1817,7 @@ export class NavigationWindowQueries {
         if (!this.api.getNavigationQueryPage) throw new Error("Navigation query protocol 2 is required. Upgrade this instance.");
         const assertRetained = (next: NavigationPageState) => {
           const retainedBytes = this.activePageBytes - this.pageBytes(resource.value.state.page) + this.pageBytes(next.page);
-          if (retainedBytes > MAX_RETAINED_BYTES) throw Object.assign(new Error("Navigation retained-page budget reached. Collapse a directory or change lens to release pages."), { code: WireErrorCode.ERR_FLOW_CONTROL_EXCEEDED });
+          if (retainedBytes > MAX_RETAINED_BYTES) throw retainedPageError();
         };
         // Rows already on screen are restored outside the saved-depth budget.
         const readPage = async (request: NavigationQueryRequest, restoringDisplayed = false, preceding?: RetainableState) => {
@@ -2226,4 +2227,11 @@ export class NavigationWindowQueries {
     this.publish();
     this.listeners.clear();
   }
+}
+
+
+function retainedPageError() {
+  return Object.assign(new Error("Navigation retained-page budget reached. Collapse a directory or change lens to release pages."), {
+    code: WireErrorCode.ERR_OVERLOADED_BUSY, detail_code: retainedPageBudgetDetail,
+  });
 }

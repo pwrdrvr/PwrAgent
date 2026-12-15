@@ -46,7 +46,7 @@ export function navigationReadErrorNoticeId(kind: NavigationPageErrorKind): stri
 export const NAVIGATION_READ_ERROR_NOTICE_IDS: readonly string[] =
   (Object.keys(NAVIGATION_READ_ERROR_NOTICES) as NavigationPageErrorKind[]).map(navigationReadErrorNoticeId);
 
-type NavigationReadError = { error?: string; errorCode?: WireErrorCode; instanceId?: string };
+type NavigationReadError = { error?: string; errorCode?: WireErrorCode; errorDetail?: number; instanceId?: string };
 type FederationInstanceLabel = { instanceId: string; label: string };
 
 /**
@@ -61,14 +61,14 @@ export function resolveNavigationReadErrorNotices(params: {
   const errorsByKind = new Map<NavigationPageErrorKind, Map<string, NavigationReadError>>();
   const add = (kind: NavigationPageErrorKind, failure: NavigationReadError) => {
     const errors = errorsByKind.get(kind) ?? new Map<string, NavigationReadError>();
-    const key = JSON.stringify([failure.instanceId ?? null, failure.error, failure.errorCode]);
+    const key = JSON.stringify([failure.instanceId ?? null, failure.error, failure.errorCode, failure.errorDetail]);
     if (!errors.has(key)) errors.set(key, failure);
     errorsByKind.set(kind, errors);
   };
   if (params.admissionError) add("page-budget", { error: params.admissionError });
   for (const failure of params.pageErrors) {
     const { error } = failure;
-    const kind = navigationPageErrorKind(error, failure.errorCode);
+    const kind = navigationPageErrorKind(error, failure.errorCode, failure.errorDetail);
     if (kind && error) add(kind, failure);
   }
   const labels = new Map(params.instances?.map((instance) => [instance.instanceId, instance.label]));
@@ -135,7 +135,7 @@ export function useNavigationReadErrorNotices(
       const previous = settledErrorsRef.current.get(id);
       const source = resource.loading && !resource.state.error && previous?.instanceId === instanceId
         ? previous : resource.state;
-      settled.set(id, { instanceId, error: source?.error, errorCode: source?.errorCode });
+      settled.set(id, { instanceId, error: source?.error, errorCode: source?.errorCode, errorDetail: source?.errorDetail });
     }
     settledErrorsRef.current = settled;
     const notices = resolveNavigationReadErrorNotices({ admissionError, pageErrors: settled.values(), instances });
