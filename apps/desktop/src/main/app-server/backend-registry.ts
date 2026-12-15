@@ -678,7 +678,7 @@ import {
 } from "../agent-tools/agent-tool-router";
 import { buildTokenMiserToolDefinitions } from "../agent-tools/token-miser-agent-tools";
 import { buildFileOutlineTool } from "../agent-tools/file-outline-tool";
-import { buildPwrAgentCapabilityOrientation, CREATE_JOB_MONITOR, FILE_OUTLINE, ORIENTED_PWRAGENT_TOOLS } from "../agent-tools/pwragent-capability-orientation";
+import { allowsForgeHint, buildPwrAgentCapabilityOrientation, CAPABILITY_PROMPT_TOOLS, CREATE_JOB_MONITOR, FILE_OUTLINE } from "../agent-tools/pwragent-capability-orientation";
 import { VOICE_MANAGER_AGENT_NAME } from "../../shared/native-voice";
 import {
   buildPwrAgentToolSearchDefinition,
@@ -21550,8 +21550,10 @@ export class DesktopBackendRegistry {
     if (!mcp && !catalog) return undefined;
     const monitor = (mcp || catalog?.includes(CREATE_JOB_MONITOR)) && await this.isJobMonitorCreationEnabled(params);
     const search = mcp || (catalog?.includes(PWRAGENT_TOOL_SEARCH) && isAgentToolAdvertisedLocally(PWRAGENT_TOOL_SEARCH));
+    const forgePolicy = this.forgeToolBridge.resolveForgeToolPolicy();
     return buildPwrAgentCapabilityOrientation(
       (name) => isAgentToolAdvertisedLocally(name)
+        && allowsForgeHint(name, forgePolicy)
         && (mcp || catalog?.includes(name) === true)
         && (name !== FILE_OUTLINE || this.fileOutlineEnabled)
         && (name !== CREATE_JOB_MONITOR || monitor === true),
@@ -29841,7 +29843,7 @@ function codexCapabilityToolNames(
 ): string[] {
   return catalog.flatMap((entry) => entry.type === "namespace" && entry.name === PWRAGENT_TOOL_NAMESPACE
     ? entry.tools.filter(({ name }) => (
-      ORIENTED_PWRAGENT_TOOLS.has(name)
+      CAPABILITY_PROMPT_TOOLS.has(name)
       || name === PWRAGENT_TOOL_SEARCH
       || name === "research_start"
       || name.startsWith("resource_checkout_")
