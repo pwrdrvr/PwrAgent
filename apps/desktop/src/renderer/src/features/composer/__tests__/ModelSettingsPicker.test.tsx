@@ -1,4 +1,6 @@
 import "@testing-library/jest-dom/vitest";
+import { useState } from "react";
+import type { CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ModelSettingsPicker, ModelSettingsQuickList } from "../ModelSettingsPicker";
@@ -8,10 +10,40 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe("Speed bolts", () => {
+  it.each([
+    { tiers: [] }, { tiers: ["fast"] }, { tiers: ["ultrafast"] }, { tiers: ["fast", "ultrafast"] },
+  ] as const)(
+    "only draws the advertised tiers %j and unsets a pressed tier",
+    ({ tiers }) => {
+      const onChange = vi.fn();
+      const model = { value: "sol", label: "Sol", kind: "codex" as const, models: [], onChange: vi.fn() };
+      const { rerender } = render(<ModelSettingsPicker model={model} speed={{
+        options: ["standard", ...tiers], value: "standard", onChange,
+      }} />);
+      fireEvent.click(screen.getByRole("button", { name: /^Model settings/ }));
+      const group = screen.queryByRole("group", { name: "Speed" });
+      if (!tiers.length) {
+        expect(group).toBeNull();
+        return;
+      }
+      expect(within(group!).getAllByRole("button")).toHaveLength(tiers.length);
+      const tier = tiers[0]!;
+      const bolt = within(group!).getByRole("button", { name: tier === "fast" ? "Fast" : "Ultrafast" });
+      expect(bolt.querySelectorAll("svg")).toHaveLength(tier === "fast" ? 1 : 2);
+      fireEvent.click(bolt);
+      rerender(<ModelSettingsPicker model={model} speed={{ options: ["standard", ...tiers], value: tier, onChange }} />);
+      expect(bolt).toHaveAttribute("aria-pressed", "true");
+      fireEvent.click(bolt);
+      expect(onChange.mock.calls).toEqual([[tier], ["standard"]]);
+    },
+  );
+});
+
 describe("Cyber access", () => {
-  it.each(["blue", "red"] as const)("offers a named replacement for a saved %s alias", (color) => {
+  it.each(["blue", "red"] as const)("warns about a saved %s alias without enabling a replacement", (color) => {
     const onSelect = vi.fn();
-    const program = color === "red" ? "daybreakRed" : "daybreakBlue";
+    const label = color === "red" ? "Daybreak Red" : "Daybreak Blue";
     const alias = `gpt-daybreak-${color}-latest`;
     render(
       <ModelSettingsPicker model={{
@@ -23,9 +55,30 @@ describe("Cyber access", () => {
       }} />
     );
     fireEvent.click(screen.getByRole("button", { name: /^Model settings/ }));
-    expect(screen.queryByRole("radio", { name: "Standard" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: /^Switch to/ }));
-    expect(onSelect).toHaveBeenCalledWith(program, color === "red" ? "gpt-6-luna" : "gpt-6-sol");
+    const toggle = screen.getByRole("button", { name: label });
+    expect(toggle).toHaveAttribute("data-program", "warning");
+    expect(toggle).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("status")).toHaveTextContent(label + " Latest retires Dec 18.");
+    expect(onSelect).not.toHaveBeenCalled();
+  });
+
+  it("shows a focusable lock and a request link without changing the program", () => {
+    const onSelect = vi.fn();
+    render(
+      <ModelSettingsPicker model={{
+        value: "sol", label: "Sol", kind: "codex", cyber: { onSelect }, onChange: vi.fn(),
+        models: [{ id: "sol", availableAccessPrograms: { cyber: ["standard"], daybreakAvailability: "enrollmentRequired" } }],
+      }} />
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^Model settings/ }));
+    const toggle = screen.getByRole("button", { name: "Daybreak Blue" });
+    toggle.focus();
+    expect(toggle).toHaveFocus();
+    expect(toggle).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(toggle);
+    expect(screen.getByRole("status")).toHaveTextContent("Needs Trusted Access for Cyber");
+    expect(screen.getByRole("button", { name: /Request/ })).toBeEnabled();
+    expect(onSelect).not.toHaveBeenCalled();
   });
 
   it("requires an explicit choice when the account loses access", () => {
@@ -37,10 +90,11 @@ describe("Cyber access", () => {
       }} />
     );
     fireEvent.click(screen.getByRole("button", { name: /Daybreak unavailable/ }));
-    expect(screen.getByRole("radio", { name: "Daybreak Blue" })).toHaveAttribute("aria-disabled", "true");
-    expect(screen.getByRole("status")).toHaveTextContent(/enrollment/);
+    const stale = screen.getByRole("button", { name: "Daybreak Blue" });
+    expect(stale).toHaveAttribute("data-program", "warning");
+    expect(stale).toHaveAttribute("aria-pressed", "true");
     expect(onSelect).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("radio", { name: "Standard" }));
+    fireEvent.click(stale);
     expect(onSelect).toHaveBeenCalledWith("standard");
   });
 
@@ -58,16 +112,59 @@ describe("Cyber access", () => {
       }} />
     );
     fireEvent.click(screen.getByRole("button", { name: /^Model settings/ }));
-    const button = screen.getByRole("radio", { name: label });
+    const button = screen.getByRole("button", { name: label });
     expect(button).toHaveAttribute("aria-disabled", "true");
+    expect(button).toHaveAttribute("data-tooltip", "Current runs Standard only");
     fireEvent.click(button);
-    expect(onSelect).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Switch to Older with " + label }));
-    expect(onSelect).toHaveBeenCalledWith(program, "gpt-6-sol");
+    expect(button).toHaveAttribute("aria-describedby", screen.getByRole("status").id);
+    expect(screen.getByRole("status")).toHaveTextContent("Current runs Standard only.");
     fireEvent.click(screen.getByRole("button", { name: /Other/ }));
     fireEvent.click(screen.getByRole("option", { name: /Older/ }));
     expect(onChange).toHaveBeenCalledWith("gpt-6-sol");
-    expect(onSelect).toHaveBeenCalledTimes(1);
+    expect(onSelect).not.toHaveBeenCalled();
+  });
+
+  it("never enables Daybreak on model selection, including a return after automatic switch-off", () => {
+    const selected = vi.fn();
+    function Picker() {
+      const [value, setValue] = useState("astra");
+      const [program, setProgram] = useState<CyberAccessProgram>("standard");
+      return <ModelSettingsPicker model={{
+        value, label: value, kind: "codex", onChange: setValue,
+        models: [
+          { id: "astra", current: true, availableAccessPrograms: { cyber: ["standard"] } },
+          { id: "sol", current: true, availableAccessPrograms: { cyber: ["standard", "daybreakBlue"] } },
+        ],
+        cyber: { program, onSelect: (next, model) => {
+          selected(next);
+          if (model) setValue(model);
+          setProgram(next);
+        } },
+      }} />;
+    }
+    render(<Picker />);
+    fireEvent.click(screen.getByRole("button", { name: /^Model settings/ }));
+    const blue = screen.getByRole("button", { name: "Daybreak Blue" });
+    const choose = (name: string) => fireEvent.click(screen.getByRole("option", { name: new RegExp(name) }));
+    choose("sol");
+    expect(blue).toHaveAttribute("aria-pressed", "false");
+    expect(selected).not.toHaveBeenCalled();
+    fireEvent.click(blue);
+    expect(blue).toHaveAttribute("aria-pressed", "true");
+    choose("astra");
+    expect(screen.getByRole("status")).toHaveTextContent("Daybreak Blue off for astra");
+    expect(screen.getByRole("button", { name: "Undo" })).toBeEnabled();
+    choose("sol");
+    expect(blue).toHaveAttribute("aria-pressed", "false");
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(selected.mock.calls).toEqual([["daybreakBlue"], ["standard"]]);
+    fireEvent.click(blue);
+    choose("astra");
+    expect(screen.getByRole("button", { name: "Undo" })).toBeEnabled();
+    fireEvent.click(blue);
+    expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
+    expect(blue).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByRole("status")).toHaveTextContent("runs Standard only");
   });
 
   it("keeps the existing picker for a standard-only account", () => {
@@ -78,7 +175,7 @@ describe("Cyber access", () => {
       }} />
     );
     fireEvent.click(screen.getByRole("button", { name: /^Model settings/ }));
-    expect(screen.queryByRole("radiogroup", { name: "Cyber access" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Daybreak/ })).toBeNull();
   });
 });
 

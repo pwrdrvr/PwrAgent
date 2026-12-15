@@ -600,8 +600,9 @@ describe("to-do dispatch target", () => {
     expect(chip(MODEL).getAttribute("data-speed")).toBe("standard");
     expect(chip(MODEL).querySelector(".model-settings__pill-bolt")).toBeNull();
     const panel = await openModelPanel();
-    expect(within(panel).getAllByRole("radio").map((radio) => radio.textContent)).toEqual(["Standard"]);
-    expect(within(panel).getByText("Fast mode is turned off in Settings → Models on win-lab / dev.")).toBeTruthy();
+    const bolt = within(panel).getByRole("button", { name: "Fast" });
+    expect(bolt.getAttribute("aria-disabled")).toBe("true");
+    expect(bolt.getAttribute("data-tooltip")).toBe("Fast mode is off in Settings → Models on win-lab / dev.");
   });
 
   it("follows this machine's Allow Fast mode setting for a Codex thread, and inherits its speed when allowed", async () => {
@@ -612,7 +613,8 @@ describe("to-do dispatch target", () => {
     await settle();
     expect(chip(MODEL).getAttribute("data-speed")).toBe("standard");
     const panel = await openModelPanel();
-    expect(within(panel).getByText("Fast mode is turned off in Settings → Models.")).toBeTruthy();
+    expect(within(panel).getByRole("button", { name: "Fast" }).getAttribute("data-tooltip"))
+      .toBe("Fast mode is off in Settings → Models.");
     unmount();
 
     const allowed = setup({ todo });

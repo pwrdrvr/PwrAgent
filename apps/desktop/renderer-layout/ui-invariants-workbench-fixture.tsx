@@ -51,7 +51,7 @@ export type WorkbenchConfig = {
    * `margin-top: auto`) so launchpad MCP docking CSS rules actually match.
    */
   launchpadOnly?: boolean;
-  daybreakCatalog?: boolean;
+  daybreakCatalog?: boolean | "alias" | "locked";
   composerReviewOpen?: boolean;
   composerMcpPanelOpen?: boolean;
   composerDictationEnabled?: boolean;
@@ -143,9 +143,21 @@ const DAYBREAK_BACKEND: BackendSummary = {
       supportsReasoning: true,
       reasoningEfforts: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
       defaultReasoningEffort: "high",
+      supportsFast: true,
+      serviceTiers: ["ultrafast"],
       availableAccessPrograms: index < 3
         ? { cyber: ["standard"], daybreakAvailability: "unavailableForModel" }
         : { cyber: ["standard", "daybreakBlue"], daybreakAvailability: "available" },
+    })),
+  },
+};
+
+const LOCKED_DAYBREAK_BACKEND: BackendSummary = {
+  ...DAYBREAK_BACKEND,
+  launchpadOptions: {
+    models: DAYBREAK_BACKEND.launchpadOptions!.models!.map((model) => ({
+      ...model,
+      availableAccessPrograms: { cyber: ["standard"], daybreakAvailability: "enrollmentRequired" },
     })),
   },
 };
@@ -564,6 +576,8 @@ function WorkbenchApp({
         [threadSummaryIdentityKey(threads[1]!)]: true,
       }
     : { [defaultSelectedKey]: true };
+  const codexBackend = config.daybreakCatalog === "locked" ? LOCKED_DAYBREAK_BACKEND
+    : config.daybreakCatalog ? DAYBREAK_BACKEND : CODEX_BACKEND;
   const [launchpad, setLaunchpad] = useState<NavigationLaunchpadDraft>({
     directoryKey: directories[0]!.key,
     directoryKind: "directory",
@@ -572,7 +586,8 @@ function WorkbenchApp({
     backend: "codex",
     executionMode: "default",
     workMode: "local",
-    model: config.daybreakCatalog ? "gpt-6.3-astra" : "gpt-5.4",
+    model: config.daybreakCatalog === "alias" ? "gpt-daybreak-blue-latest"
+      : config.daybreakCatalog ? "gpt-6.3-astra" : "gpt-5.4",
     reasoningEffort: config.daybreakCatalog ? "high" : "medium",
     prompt: "Check layout stability across viewport widths.",
     createdAt: NOW,
@@ -723,7 +738,8 @@ function WorkbenchApp({
                 {config.composerMode === "launchpad"
                   ? (
                     <Composer
-                      backends={[config.daybreakCatalog ? DAYBREAK_BACKEND : CODEX_BACKEND, CLAUDE_BACKEND]}
+                      backends={[codexBackend, CLAUDE_BACKEND]}
+                      codexFastAllowed={config.daybreakCatalog === "locked" ? false : undefined}
                       desktopApi={WORKBENCH_DESKTOP_API}
                       dictationAvailable={config.composerDictationEnabled}
                       dictationProvider={config.composerDictationEnabled ? "apple" : undefined}

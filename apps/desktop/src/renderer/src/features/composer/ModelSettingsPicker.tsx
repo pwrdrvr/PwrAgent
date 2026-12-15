@@ -1,4 +1,4 @@
-import { isDaybreak, modelCyberPrograms, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
+import { isDaybreak, isRetiredDaybreakAlias, modelCyberPrograms, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import {
   useCallback,
   useEffect,
@@ -125,7 +125,7 @@ export type ModelSettingsPickerProps = {
   speed?: {
     options: CodexSpeed[];
     value: CodexSpeed;
-    /** Shown on the row when only Standard is offered. */
+    /** A disabled bolt explains why Settings restrict this model to Standard. */
     lockedReason?: string;
     disabled?: boolean;
     onChange: (value: CodexSpeed) => void;
@@ -181,7 +181,12 @@ export function ModelSettingsPicker(props: ModelSettingsPickerProps) {
   const recents = rail ? props.recents : undefined;
   const recentsStartOpen = Boolean(recents?.startOpen);
   const showRecents = Boolean(recents) && view === "recent";
+  const [reason, setReason] = useState<CyberAccessProgram>();
   const [undo, setUndo] = useState<{ from: string; program: CyberAccessProgram }>();
+  const clearHint = () => {
+    setUndo(undefined);
+    setReason(undefined);
+  };
   const rememberAccess = () => {
     const program = props.model.cyber?.program;
     if (!isDaybreak(program)) return;
@@ -190,7 +195,8 @@ export function ModelSettingsPicker(props: ModelSettingsPickerProps) {
   };
   const accessChange = {
     rememberAccess,
-    clearUndo: () => setUndo(undefined),
+    reason,
+    explain: setReason,
     undo: undo && props.model.cyber && !isDaybreak(props.model.cyber.program) ? {
       program: undo.program,
       restore: () => {
@@ -203,7 +209,10 @@ export function ModelSettingsPicker(props: ModelSettingsPickerProps) {
   const setOpenState = useCallback((next: boolean) => {
     // Each opening starts where the host says: on Recent for a new thread.
     if (next) setView(recentsStartOpen ? "recent" : "editor");
-    else setUndo(undefined);
+    else {
+      setUndo(undefined);
+      setReason(undefined);
+    }
     setOpen(next);
     onOpenChange?.(next);
   }, [onOpenChange, recentsStartOpen]);
@@ -377,7 +386,6 @@ export function ModelSettingsPicker(props: ModelSettingsPickerProps) {
       className={[
         "model-settings__panel",
         rail ? "model-settings__panel--rail" : "",
-        hasCyberChoices(props.model) ? "model-settings__panel--cyber" : "",
         portalled ? "model-settings__panel--below" : "",
       ].filter(Boolean).join(" ")}
       data-testid={props.testId ? `${props.testId}-panel` : undefined}
@@ -390,18 +398,26 @@ export function ModelSettingsPicker(props: ModelSettingsPickerProps) {
       // panel stays put but takes no picks: its handlers read the props of
       // the last render, so a second pick would undo the first.
       onClickCapture={(event) => {
-        if (!props.disabled) return;
+        if (!props.disabled) {
+          // Keep the hint mounted until its own action has received the click.
+          if (!(event.target as Element).closest(".model-settings__toggle-action")) clearHint();
+          return;
+        }
         event.preventDefault();
         event.stopPropagation();
       }}
       onPointerDownCapture={(event) => {
         if (props.disabled) event.stopPropagation();
+        else if ((event.target as Element).closest('[role="slider"]')) clearHint();
       }}
       onKeyDownCapture={(event) => {
-        if (!props.disabled) return;
-        const role = (event.target as HTMLElement).getAttribute("role");
-        const picks = event.key === "Enter" || event.key === " "
-          || ((role === "slider" || role === "radio") && event.key !== "Tab" && event.key !== "Escape");
+        const sliderPick = (event.target as HTMLElement).getAttribute("role") === "slider"
+          && event.key !== "Tab" && event.key !== "Escape";
+        if (!props.disabled) {
+          if (sliderPick) clearHint();
+          return;
+        }
+        const picks = event.key === "Enter" || event.key === " " || sliderPick;
         if (!picks) return;
         event.preventDefault();
         event.stopPropagation();
@@ -585,7 +601,8 @@ function EffortMeter(props: { count: number; index: number }) {
 
 type AccessChange = {
   rememberAccess: () => void;
-  clearUndo: () => void;
+  reason?: CyberAccessProgram;
+  explain: (program: CyberAccessProgram) => void;
   undo?: { program: CyberAccessProgram; restore: () => void };
 };
 
@@ -594,14 +611,24 @@ function PanelSections({ props, lastEffortLevel, accessChange }: {
   lastEffortLevel?: string;
   accessChange: AccessChange;
 }) {
-  const speed = props.speed;
-  const showSpeed = Boolean(speed && (speed.options.length > 1 || speed.lockedReason));
-  const showEffort = Boolean(props.effort && (props.effort.stops.length > 0 || props.effort.defaultOption));
+  const { effort, speed, model } = props;
+  const showEffort = effort && (effort.stops.length > 0 || effort.defaultOption);
+  const toggles = (
+    <CyberAccess
+      model={model}
+      undo={accessChange.undo}
+      reason={accessChange.reason}
+      explain={accessChange.explain}
+      persistent={effort?.stops.includes(PERSISTENT_EFFORT)
+        ? <PersistentToggle effort={effort} lastLevel={lastEffortLevel} /> : null}
+      speed={speed && (speed.lockedReason || speed.options.some((option) => option !== "standard"))
+        ? <SpeedBolts speed={speed} /> : null}
+    />
+  );
   return (
     <>
-      <ModelAndAccess model={props.model} accessChange={accessChange} />
-      {showEffort && props.effort ? <EffortSection effort={props.effort} lastLevel={lastEffortLevel} /> : null}
-      {showSpeed && speed ? <SpeedSection speed={speed} /> : null}
+      <ModelList model={model} rememberAccess={accessChange.rememberAccess} />
+      {showEffort && effort ? <EffortSection effort={effort}>{toggles}</EffortSection> : toggles}
     </>
   );
 }
@@ -897,7 +924,7 @@ function toModelChoices(
   return choices;
 }
 
-function ModelAndAccess({ model, accessChange }: { model: ModelSettingsPickerProps["model"]; accessChange: AccessChange }) {
+function ModelList({ model, rememberAccess }: { model: ModelSettingsPickerProps["model"]; rememberAccess: () => void }) {
   const program = model.cyber?.program;
   const showAccess = hasCyberChoices(model);
   const menu = buildModelMenu({ kind: model.kind, models: model.models, thread: model.thread });
@@ -906,10 +933,9 @@ function ModelAndAccess({ model, accessChange }: { model: ModelSettingsPickerPro
   const otherProgramLabel = otherPrograms.size === 1 ? cyberLabel([...otherPrograms][0]!) : "Daybreak";
   const onSelect = (value: string) => {
     if (model.disabled) return;
-    accessChange.clearUndo();
     const programs = modelCyberPrograms(model.models.find((option) => option.id === value));
     if (model.cyber && isDaybreak(program) && !programs.includes(program) && programs.includes("standard")) {
-      accessChange.rememberAccess();
+      rememberAccess();
       model.cyber.onSelect("standard", value);
     } else {
       model.onChange(value);
@@ -917,13 +943,20 @@ function ModelAndAccess({ model, accessChange }: { model: ModelSettingsPickerPro
   };
   const tag = (option: BackendModelOption) => {
     if (!showAccess) return undefined;
+    if (isRetiredDaybreakAlias(option.id)) {
+      return (
+        <span className="model-settings__access-tag" data-program="warning">
+          <AlertCircleIcon size={11} /> Retires Dec 18
+        </span>
+      );
+    }
     const available = modelCyberPrograms(option).filter(isDaybreak);
-    if (available.length === 0 && !isDaybreak(program)) return undefined;
+    if (!available.length) return undefined;
     return (
-      <span className="model-settings__access-tag" data-program={available[0] ?? "standard"}
-        role="img" aria-label={available.length ? available.map(cyberLabel).join(" or ") : "Standard only"}>
-        {available.length ? <DaybreakIcon size={11} /> : null}
-        {available.length ? available.map((value) => cyberLabel(value).replace("Daybreak ", "")).join(" / ") : "Standard only"}
+      <span className="model-settings__access-tag" data-program={available[0]}
+        role="img" aria-label={available.map(cyberLabel).join(" or ")}>
+        <DaybreakIcon size={11} />
+        {available.map((value) => cyberLabel(value).replace("Daybreak ", "")).join(" / ")}
       </span>
     );
   };
@@ -935,7 +968,9 @@ function ModelAndAccess({ model, accessChange }: { model: ModelSettingsPickerPro
     trailing: tag(option),
     ...(!model.thread && option.providerLabel ? { selectedLabel: formatModelOptionLabel(option) } : {}),
   });
-  const leading = model.leadingOptions ?? [];
+  const leading = (model.leadingOptions ?? []).map((choice) => showAccess && isRetiredDaybreakAlias(choice.value)
+    ? { ...choice, description: undefined, trailing: tag({ id: choice.value }) }
+    : choice);
   const primary = model.models.length === 0 && model.emptyOptions
     ? [...leading, ...model.emptyOptions.map((choice) => model.disabled ? { ...choice, disabled: true } : choice)]
     : [...leading, ...toModelChoices(menu.primary, toChoice)];
@@ -947,7 +982,7 @@ function ModelAndAccess({ model, accessChange }: { model: ModelSettingsPickerPro
   const value = leading.some((choice) => choice.value === model.value)
     ? model.value
     : findModelOption(model.models, model.value)?.id ?? model.value;
-  const list = (
+  return (
     <section aria-label="Model" className="model-settings__section model-settings__models">
       <div aria-hidden="true" className="model-settings__label">Model</div>
       <ChoiceListbox
@@ -978,34 +1013,19 @@ function ModelAndAccess({ model, accessChange }: { model: ModelSettingsPickerPro
       ) : null}
     </section>
   );
-  return (
-    <>
-      {list}
-      {showAccess ? (
-        <CyberAccess model={model} undo={accessChange.undo} clearUndo={accessChange.clearUndo} />
-      ) : null}
-    </>
-  );
 }
 
-function EffortSection({ effort, lastLevel }: {
+function EffortSection({ effort, children }: {
   effort: NonNullable<ModelSettingsPickerProps["effort"]>;
-  lastLevel?: string;
+  children: ReactNode;
 }) {
-  const { levels, persistent } = effortBar(effort.stops);
+  const { levels } = effortBar(effort.stops);
   const count = levels.length;
   const index = levels.indexOf(effort.value ?? "");
   const [preview, setPreview] = useState<number>();
-  const persistentNoteId = useId();
   const shown = preview ?? index;
   const isDefault = Boolean(effort.defaultOption) && effort.value === effort.defaultOption?.value;
   const isPersistent = effort.value === PERSISTENT_EFFORT;
-  // With no level and no model default to return to, a chosen Persistent is
-  // the only effort the model offers: it shows as fixed, not as a switch.
-  const effortOffPersistent = isPersistent
-    ? effortAfterPersistent(levels, lastLevel, effort.defaultOption?.value)
-    : PERSISTENT_EFFORT;
-  const persistentFixed = effortOffPersistent === undefined;
   const heading = shown >= 0
     ? levels[shown]
     : isDefault
@@ -1057,83 +1077,71 @@ function EffortSection({ effort, lastLevel }: {
           />
         ) : null}
       </div>
-      {persistent ? (
-        <div className="model-settings__persistent">
-          <button
-            aria-describedby={persistentNoteId}
-            aria-pressed={isPersistent}
-            className={`model-settings__persistent-toggle${isPersistent ? " is-on" : ""}`}
-            disabled={effort.disabled || persistentFixed}
-            type="button"
-            onClick={() => {
-              if (effortOffPersistent !== undefined) effort.onChange(effortOffPersistent);
-            }}
-          >
-            <span aria-hidden="true" className="model-settings__persistent-switch" />
-            Persistent
-          </button>
-          <p className="model-settings__persistent-note" id={persistentNoteId}>
-            {persistentFixed
-              ? `${PERSISTENT_EFFORT_DESCRIPTION} ${PERSISTENT_ONLY_EFFORT_NOTE}`
-              : PERSISTENT_EFFORT_DESCRIPTION}
-          </p>
-        </div>
-      ) : null}
+      {children}
     </section>
+  );
+}
+
+function PersistentToggle({ effort, lastLevel }: {
+  effort: NonNullable<ModelSettingsPickerProps["effort"]>;
+  lastLevel?: string;
+}) {
+  const on = effort.value === PERSISTENT_EFFORT;
+  const next = on
+    ? effortAfterPersistent(effortBar(effort.stops).levels, lastLevel, effort.defaultOption?.value)
+    : PERSISTENT_EFFORT;
+  const description = next === undefined
+    ? `${PERSISTENT_EFFORT_DESCRIPTION} ${PERSISTENT_ONLY_EFFORT_NOTE}`
+    : PERSISTENT_EFFORT_DESCRIPTION;
+  return (
+    <button
+      aria-description={description}
+      aria-pressed={on}
+      className={`model-settings__persistent-toggle tooltip-target${on ? " is-on" : ""}`}
+      data-tooltip={description}
+      disabled={effort.disabled || next === undefined}
+      type="button"
+      onClick={() => {
+        if (next !== undefined) effort.onChange(next);
+      }}
+    >
+      <span aria-hidden="true" className="model-settings__persistent-switch" />
+      Persistent
+    </button>
   );
 }
 
 const SPEED_BOLTS: Record<CodexSpeed, number> = { standard: 0, fast: 1, ultrafast: 2 };
 
-function SpeedSection({ speed }: { speed: NonNullable<ModelSettingsPickerProps["speed"]> }) {
-  const groupRef = useRef<HTMLDivElement>(null);
-  const options = speed.options.length > 0 ? speed.options : (["standard"] as CodexSpeed[]);
+function SpeedBolts({ speed }: { speed: NonNullable<ModelSettingsPickerProps["speed"]> }) {
+  const tiers = speed.lockedReason ? ["fast"] as const : speed.options.filter((tier) => tier !== "standard");
   return (
-    <section aria-label="Speed" className="model-settings__section">
-      <div aria-hidden="true" className="model-settings__label">Speed</div>
-      <div
-        aria-label="Speed"
-        className="model-settings__speed"
-        ref={groupRef}
-        role="radiogroup"
-        onKeyDown={(event) => {
-          const step = event.key === "ArrowRight" || event.key === "ArrowDown" ? 1
-            : event.key === "ArrowLeft" || event.key === "ArrowUp" ? -1 : 0;
-          if (step === 0 || speed.disabled) return;
-          event.preventDefault();
-          const at = options.indexOf(speed.value);
-          const next = options[(at + step + options.length) % options.length]!;
-          speed.onChange(next);
-          requestAnimationFrame(() => {
-            groupRef.current?.querySelector<HTMLElement>(`[data-speed="${next}"]`)?.focus();
-          });
-        }}
-      >
-        {options.map((option) => (
+    <div className="model-settings__bolts" role="group" aria-label="Speed">
+      {tiers.map((tier) => {
+        const on = !speed.lockedReason && speed.value === tier;
+        const label = CODEX_SPEED_LABELS[tier];
+        const description = speed.lockedReason ?? CODEX_SPEED_DESCRIPTIONS[tier];
+        return (
           <button
-            aria-checked={option === speed.value}
-            aria-description={CODEX_SPEED_DESCRIPTIONS[option]}
-            className={`model-settings__speed-option tooltip-target${option === speed.value ? " is-on" : ""}`}
-            data-tooltip={CODEX_SPEED_DESCRIPTIONS[option]}
-            data-speed={option}
-            disabled={speed.disabled}
-            key={option}
-            role="radio"
-            tabIndex={option === speed.value ? 0 : -1}
+            key={tier}
             type="button"
+            className="model-settings__bolt tooltip-target"
+            aria-label={label}
+            aria-description={description}
+            aria-pressed={on}
+            aria-disabled={Boolean(speed.lockedReason) || undefined}
+            disabled={speed.disabled}
+            data-tooltip={speed.lockedReason ?? `${label}: ${description}`}
             onClick={() => {
-              if (option !== speed.value) speed.onChange(option);
+              if (!speed.lockedReason) speed.onChange(on ? "standard" : tier);
             }}
           >
-            {Array.from({ length: SPEED_BOLTS[option] }, (_, index) => (
-              <LightningIcon aria-hidden="true" key={index} size={11} />
-            ))}
-            {CODEX_SPEED_LABELS[option]}
+            <LightningIcon size={11} />
+            {tier === "ultrafast" ? <LightningIcon size={11} /> : null}
           </button>
-        ))}
-      </div>
-      {speed.lockedReason ? <p className="model-settings__note">{speed.lockedReason}</p> : null}
-    </section>
+        );
+      })}
+    </div>
   );
 }
 

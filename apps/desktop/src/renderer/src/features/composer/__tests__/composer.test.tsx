@@ -2521,8 +2521,9 @@ describe("Composer", () => {
     );
     expect(pill.getAttribute("aria-label")?.endsWith(`, ${label}`)).toBe(active);
     const panel = openModelSettings();
-    expect(within(panel).getByRole("radio", { name: label })).toHaveAttribute("aria-checked", "true");
-    expect(within(panel).getByRole("radio", { name: "Ultrafast" })).toHaveAccessibleDescription(
+    const bolts = within(panel).getByRole("group", { name: "Speed" });
+    expect(within(bolts).queryByRole("button", { pressed: true })?.getAttribute("aria-label")).toBe(active ? label : undefined);
+    expect(within(bolts).getByRole("button", { name: "Ultrafast" })).toHaveAccessibleDescription(
       "The fastest tier this model offers",
     );
   });
@@ -18782,7 +18783,7 @@ describe("Composer", () => {
     });
   });
 
-  it("hides Fast controls when the profile prohibits Codex Fast mode", () => {
+  it("explains the disabled Fast bolt when the profile prohibits Codex Fast mode", () => {
     render(
       <Composer
         backends={[
@@ -18816,6 +18817,10 @@ describe("Composer", () => {
 
     expect(modelSettingsPill()).not.toHaveAttribute("data-speed", "fast");
     expect(speedChoices()).toEqual([]);
+    const bolt = within(openModelSettings()).getByRole("button", { name: "Fast" });
+    expect(bolt).toHaveAttribute("aria-disabled", "true");
+    expect(bolt).toHaveAttribute("aria-pressed", "false");
+    expect(bolt).toHaveAttribute("data-tooltip", "Fast mode is off in Settings → Models.");
   });
 
   it("routes slash review to startReview instead of startTurn", async () => {

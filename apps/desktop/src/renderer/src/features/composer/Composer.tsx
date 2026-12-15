@@ -48,7 +48,7 @@ import {
   newThreadRecents,
   type NewThreadRecent,
 } from "../../lib/model-settings-recents";
-import { MODEL_DEFAULT_EFFORT, splitEffortChoices } from "./model-settings-picker-model";
+import { FAST_MODE_OFF, MODEL_DEFAULT_EFFORT, splitEffortChoices } from "./model-settings-picker-model";
 import { ThreadHandoffComposerBand } from "../federation/ThreadHandoffProgress";
 import { mayContainLinearPastedImages } from "@pwragent/shared/linear-paste";
 import { NativeVoiceBar, isNativeVoiceApi, threadVoiceTarget } from "../native-voice/NativeVoice";
@@ -12281,6 +12281,7 @@ function useComposerController(props: ComposerProps) {
     profileReasoningEffort,
     launchpadDiffersFromProfileDefaults,
     supportsFast,
+    fastModeOff,
     speedOptions,
     selectedSpeed,
     selectedServiceTier,
@@ -12515,24 +12516,15 @@ function useComposerController(props: ComposerProps) {
           && props.launchpad?.reasoningEffort !== profileReasoningEffort
         )
       );
-    const supportsFast =
-      backend?.kind === "codex"
-      && (filesystemFederationTarget?.scope === "remote"
-        ? backend?.codexFastAllowed !== false
-        : props.codexFastAllowed !== false)
-        ? selectedModelOption?.supportsFast ??
-          backend.launchpadOptions?.supportsFastMode ??
-          false
-        : false;
-    const speedOptions = backend?.kind === "codex"
-      ? codexSpeedOptions(
-          selectedModelOption,
-          filesystemFederationTarget?.scope === "remote"
-            ? backend.codexFastAllowed !== false
-            : props.codexFastAllowed !== false,
-          supportsFast,
-        )
+    const fastAllowed = filesystemFederationTarget?.scope === "remote"
+      ? backend?.codexFastAllowed !== false
+      : props.codexFastAllowed !== false;
+    const fastTiers = backend?.kind === "codex"
+      ? codexSpeedOptions(selectedModelOption, true, backend.launchpadOptions?.supportsFastMode)
       : [];
+    const fastModeOff = !fastAllowed && fastTiers.length > 1;
+    const speedOptions = fastModeOff ? FAST_MODE_OFF.options : fastTiers;
+    const supportsFast = speedOptions.includes("fast");
     const selectedSpeed = selectedCodexSpeed(currentSettings ?? {});
     const selectedServiceTier =
       currentSettings?.serviceTier ?? backend?.launchpadOptions?.serviceTiers?.[0];
@@ -13993,6 +13985,7 @@ function useComposerController(props: ComposerProps) {
       profileReasoningEffort,
       launchpadDiffersFromProfileDefaults,
       supportsFast,
+      fastModeOff,
       speedOptions,
       selectedSpeed,
       selectedServiceTier,
@@ -16360,7 +16353,7 @@ function useComposerController(props: ComposerProps) {
           onChange: (reasoningEffort: string) => applySettings({ reasoningEffort }),
         },
       } : {}),
-      ...(speedOptions.includes("ultrafast") ? {
+      ...(fastModeOff ? { speed: FAST_MODE_OFF } : speedOptions.includes("ultrafast") ? {
         speed: {
           options: speedOptions,
           value: selectedSpeed,
