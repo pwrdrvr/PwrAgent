@@ -5,8 +5,9 @@
  * Only `config.toml` is read, in the active Codex home and in each Codex auth
  * profile home Settings lists. The main process picks those paths itself; the
  * renderer cannot name a file. Key material stays in the file: an `env_key`
- * is reported by name only, and a bearer token or header value is never
- * copied into a candidate.
+ * is reported by name only, a bearer token is never copied, and a header or
+ * query value that looks like a credential comes across by name only.
+ * Notes and skip reasons name a header or parameter, never its value.
  */
 
 import { readFile, stat } from "node:fs/promises";
@@ -22,6 +23,16 @@ import {
   type CodexModelProviderImportSkip,
   type CodexModelProviderImportSource,
 } from "@pwragent/shared/codex-model-providers";
+import {
+  CODEX_PROVIDER_HEADER_LIMIT,
+  CODEX_PROVIDER_QUERY_PARAM_LIMIT,
+  isValidCodexProviderHeaderEnvName,
+  isValidCodexProviderHeaderName,
+  isValidCodexProviderQueryParamName,
+  looksLikeCredential,
+  type CodexProviderHeader,
+  type CodexProviderQueryParam,
+} from "@pwragent/shared/codex-provider-gateway";
 import { type DesktopCodexAuthProfileDiscoverySnapshot } from "@pwragent/shared/contracts/settings";
 import {
   CodexConfigTomlError,
@@ -143,6 +154,9 @@ export async function scanCodexModelProviderImports(
       existing.notes = [...new Set([...existing.notes, ...entry.notes])];
       existing.compatibility ??= entry.compatibility;
       existing.catalogPath ??= entry.catalogPath;
+      // The first home, the active one, decides a shared endpoint's gateway settings.
+      if (!existing.headers && entry.headers) existing.headers = entry.headers;
+      if (!existing.queryParams && entry.queryParams) existing.queryParams = entry.queryParams;
     }
   }
   return {
@@ -217,9 +231,6 @@ export function codexModelProviderImportsFromConfig(
     } catch (error) {
       return skip(`Its base_url cannot be used. ${error instanceof Error ? error.message : ""}`.trim(), name);
     }
-    if (isCodexTomlTable(entry.query_params) && Object.keys(entry.query_params).length > 0) {
-      return skip("It sends query_params, which a PwrAgent provider cannot send.", name);
-    }
     if (entry.aws !== undefined) {
       return skip("It signs requests with AWS credentials, which a PwrAgent provider cannot do.", name);
     }
@@ -272,9 +283,8 @@ export function codexModelProviderImportsFromConfig(
     if (hasBearerToken) notes.push("The file's bearer token is not copied.");
     if (usesAuthCommand) notes.push("Its auth command is not run.");
     if (usesOpenAiAuth) notes.push("It signed in with the OpenAI account. Here it needs an API key.");
-    if (entry.http_headers !== undefined || entry.env_http_headers !== undefined) {
-      notes.push("Its HTTP headers are not imported.");
-    }
+    const gateway = gatewaySettingsFromConfig(entry);
+    notes.push(...gateway.notes);
     return {
       sourceId,
       name,
@@ -287,8 +297,112 @@ export function codexModelProviderImportsFromConfig(
       sources: [source],
       ...(supportedBonsai ? { compatibility: "bonsai" as const } : {}),
       ...(supportedBonsai && catalogPaths.length ? { catalogPath: catalogPaths[0] } : {}),
+      ...(gateway.headers.length ? { headers: gateway.headers } : {}),
+      ...(gateway.queryParams.length ? { queryParams: gateway.queryParams } : {}),
     };
   });
+}
+
+const SINGLE_LINE = /^[^\0\r\n]*$/u;
+
+/**
+ * A provider table's gateway headers and query parameters, as PwrAgent keeps
+ * them. Values that look like credentials are not copied; notes name what
+ * happened to each, without its value.
+ */
+export function gatewaySettingsFromConfig(entry: CodexTomlTable): {
+  headers: CodexProviderHeader[];
+  queryParams: CodexProviderQueryParam[];
+  notes: string[];
+} {
+  const headers: CodexProviderHeader[] = [];
+  const queryParams: CodexProviderQueryParam[] = [];
+  const notes: string[] = [];
+  const seenHeaders = new Set<string>();
+  const addHeader = (header: CodexProviderHeader): boolean => {
+    const key = header.name.toLowerCase();
+    if (seenHeaders.has(key) || headers.length >= CODEX_PROVIDER_HEADER_LIMIT) return false;
+    seenHeaders.add(key);
+    headers.push(header);
+    return true;
+  };
+  const unusableHeaders: string[] = [];
+  // Codex reads env_http_headers at request time, so they carry no secret.
+  if (entry.env_http_headers !== undefined) {
+    if (!isCodexTomlTable(entry.env_http_headers)) {
+      notes.push("Its env_http_headers setting is not a table, so those headers were not imported.");
+    } else {
+      for (const [rawName, env] of Object.entries(entry.env_http_headers)) {
+        const name = rawName.trim();
+        if (!isValidCodexProviderHeaderName(name) || typeof env !== "string" || !isValidCodexProviderHeaderEnvName(env.trim())) {
+          unusableHeaders.push(name);
+          continue;
+        }
+        if (!addHeader({ name, source: "env", env: env.trim() })) unusableHeaders.push(name);
+      }
+    }
+  }
+  if (entry.http_headers !== undefined) {
+    if (!isCodexTomlTable(entry.http_headers)) {
+      notes.push("Its http_headers setting is not a table, so those headers were not imported.");
+    } else {
+      for (const [rawName, value] of Object.entries(entry.http_headers)) {
+        const name = rawName.trim();
+        if (!isValidCodexProviderHeaderName(name) || typeof value !== "string" || !value.trim()
+          || !SINGLE_LINE.test(value) || value.length > 4096) {
+          unusableHeaders.push(name);
+          continue;
+        }
+        if (looksLikeCredential(name, value)) {
+          if (addHeader({ name, source: "apiKey" })) {
+            notes.push(`The ${name} header looks like a credential, so its value was not copied. Choose an API key for it.`);
+          } else {
+            unusableHeaders.push(name);
+          }
+          continue;
+        }
+        if (!addHeader({ name, source: "value", value: value.trim() })) unusableHeaders.push(name);
+      }
+    }
+  }
+  // A name is shown only when it is a usable header name; anything else
+  // could be pasted key material.
+  const shownUnusable = unusableHeaders.filter((name) => isValidCodexProviderHeaderName(name));
+  if (unusableHeaders.length) {
+    notes.push(shownUnusable.length === unusableHeaders.length
+      ? `These headers were not imported: ${shownUnusable.join(", ")}.`
+      : `${unusableHeaders.length === 1 ? "A header was" : `${unusableHeaders.length} headers were`} not imported.`);
+  }
+  if (entry.query_params !== undefined) {
+    if (!isCodexTomlTable(entry.query_params)) {
+      notes.push("Its query_params setting is not a table, so those parameters were not imported.");
+    } else {
+      const leftOut: string[] = [];
+      let unusable = 0;
+      for (const [rawName, value] of Object.entries(entry.query_params)) {
+        const name = rawName.trim();
+        if (!isValidCodexProviderQueryParamName(name) || typeof value !== "string"
+          || !SINGLE_LINE.test(value) || value.length > 2048
+          || queryParams.length >= CODEX_PROVIDER_QUERY_PARAM_LIMIT
+          || queryParams.some((param) => param.name === name)) {
+          unusable += 1;
+          continue;
+        }
+        if (looksLikeCredential(name, value)) {
+          leftOut.push(name);
+          continue;
+        }
+        queryParams.push({ name, value: value.trim() });
+      }
+      if (leftOut.length) {
+        notes.push(`${leftOut.length === 1 ? "The query parameter" : "The query parameters"} ${leftOut.join(", ")} ${leftOut.length === 1 ? "looks" : "look"} like a credential and ${leftOut.length === 1 ? "was" : "were"} left out. PwrAgent cannot send a secret query parameter.`);
+      }
+      if (unusable) {
+        notes.push(`${unusable === 1 ? "A query parameter was" : `${unusable} query parameters were`} not imported.`);
+      }
+    }
+  }
+  return { headers, queryParams, notes };
 }
 
 /** Inspect only settings associated with this provider, including profile inheritance. */

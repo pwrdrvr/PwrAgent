@@ -44,6 +44,15 @@ import { cleanComposerErrorMessage } from "../composer/composer-error-message";
 import { formatRelativeTime } from "../navigation/thread-time";
 import { ApiKeyPicker } from "./ApiKeyPicker";
 import {
+  ProviderGatewayFields,
+  headerDraftsFromSettings,
+  headersFromDrafts,
+  queryParamDraftsFromSettings,
+  queryParamsFromDrafts,
+  type GatewayHeaderDraft,
+  type GatewayQueryParamDraft,
+} from "./CodexProviderGatewayFields";
+import {
   isOutpostDiagnosticPeer,
   MIN_OUTPOST_MODEL_SYNC_VERSION,
   validateOutpostModelProxies,
@@ -92,6 +101,8 @@ type ProviderDraft = {
   harnessesEdited: boolean;
   /** True when `harnesses` was auto-filled from the latest connection test verdict. */
   harnessesSuggestedFromTest?: boolean;
+  headers: GatewayHeaderDraft[];
+  queryParams: GatewayQueryParamDraft[];
 };
 
 const EMPTY_RATE: RateDraft = { input: "", output: "", cached: "" };
@@ -1096,6 +1107,20 @@ function ProviderEditor(props: {
           onChange={(sharing) => props.onChange({ sharing })}
         />
       ) : null}
+      {runsOnCodex ? (
+        <>
+          <p className="codex-provider-editor__group">Gateway</p>
+          <ProviderGatewayFields
+            baseUrl={draft.baseUrl}
+            disabled={props.disabled}
+            headers={draft.headers}
+            queryParams={draft.queryParams}
+            runsOnOpenCode={draft.harnesses.includes("opencode")}
+            snapshot={pickerSnapshot}
+            onChange={props.onChange}
+          />
+        </>
+      ) : null}
       <p className="codex-provider-editor__group">Models</p>
       <ProviderModels
         catalog={props.catalog}
@@ -1726,12 +1751,31 @@ function importChips(candidate: CodexModelProviderImportCandidate): SettingsPath
     });
   }
   if (candidate.local) chips.push({ key: "local", label: "local", tone: "muted" });
-  if (candidate.needsApiKey) {
+  if (candidate.headers?.length) {
+    chips.push({
+      key: "headers",
+      label: candidate.headers.length === 1 ? "1 header" : `${candidate.headers.length} headers`,
+      tone: "muted",
+      title: candidate.headers.map((header) => header.name).join("\n"),
+    });
+  }
+  if (candidate.queryParams?.length) {
+    chips.push({
+      key: "query",
+      label: candidate.queryParams.length === 1 ? "1 query parameter" : `${candidate.queryParams.length} query parameters`,
+      tone: "muted",
+      title: candidate.queryParams.map((param) => param.name).join("\n"),
+    });
+  }
+  const keyedHeaders = candidate.headers?.filter((header) => header.source === "apiKey") ?? [];
+  if (candidate.needsApiKey || keyedHeaders.length) {
     chips.push({
       key: "key",
       label: "needs key",
       tone: "warn",
-      title: "Keys are not copied from files. Paste it in the form.",
+      title: keyedHeaders.length
+        ? `Keys are not copied from files. Choose one for: ${keyedHeaders.map((header) => header.name).join(", ")}.`
+        : "Keys are not copied from files. Paste it in the form.",
     });
   }
   return chips;
@@ -1753,6 +1797,8 @@ function draftFromImport(
     imported: candidate,
     compatibility: candidate.compatibility,
     catalogPath: candidate.catalogPath,
+    headers: headerDraftsFromSettings(candidate.headers),
+    queryParams: queryParamDraftsFromSettings(candidate.queryParams),
   };
 }
 
@@ -1806,6 +1852,8 @@ function emptyDraft(): ProviderDraft {
     rates: {},
     harnesses: ["codex", "opencode"],
     harnessesEdited: false,
+    headers: [],
+    queryParams: [],
   };
 }
 
@@ -1837,6 +1885,8 @@ function draftFromProvider(provider: DesktopCodexModelProvider): ProviderDraft {
     modelMetadata: provider.modelMetadata,
     harnesses: resolveModelProviderHarnesses(provider),
     harnessesEdited: true,
+    headers: headerDraftsFromSettings(provider.headers),
+    queryParams: queryParamDraftsFromSettings(provider.queryParams),
   };
 }
 
@@ -1906,6 +1956,8 @@ function providerFromDraft(draft: ProviderDraft, discovered: readonly CodexProvi
   }
   const resolvedHarnesses = resolveModelProviderHarnesses({ harnesses: draft.harnesses });
   const harnesses = resolvedHarnesses.length < 2 ? resolvedHarnesses : undefined;
+  const headers = headersFromDrafts(draft.headers);
+  const queryParams = queryParamsFromDrafts(draft.queryParams);
   return {
     id: draft.id.trim(),
     name: draft.name.trim() || draft.id.trim(),
@@ -1921,6 +1973,8 @@ function providerFromDraft(draft: ProviderDraft, discovered: readonly CodexProvi
     ...(contextWindowCap === undefined ? {} : { contextWindowCap }),
     ...(draft.apiKeyId ? { apiKeyId: draft.apiKeyId } : {}),
     ...(harnesses ? { harnesses } : {}),
+    ...(headers.length ? { headers } : {}),
+    ...(queryParams.length ? { queryParams } : {}),
   };
 }
 
@@ -1939,6 +1993,8 @@ function isDraftDirty(draft: ProviderDraft, saved: DesktopCodexModelProvider | u
       || draft.baseUrl.trim()
       || draft.listed.length
       || draft.apiKeyId
+      || draft.headers.length
+      || draft.queryParams.length
       || resolveModelProviderHarnesses({ harnesses: draft.harnesses }).length < 2,
     );
   }

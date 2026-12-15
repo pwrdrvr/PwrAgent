@@ -6,6 +6,7 @@ import {
   buildCodexModelProviderConfigOverrides,
   buildCodexModelProviderShellEnvOverrides,
   codexModelProviderApiKeyEnv,
+  codexModelProviderPrivateEnvNames,
   type CodexModelProviderSettings,
 } from "@pwragent/shared/codex-model-providers";
 import { CodexAppServerClient } from "./desktop-client";
@@ -20,13 +21,20 @@ export function buildPortableProviderProbeArgs(
   provider: CodexModelProviderSettings,
   apiKey: string | undefined,
   runtimeOverrides: readonly string[],
+  headerEnv: Readonly<Record<string, string>> = {},
 ): string[] {
+  const probeProvider = { ...provider, harnesses: undefined };
+  const hasEnv = (name: string) => Boolean(headerEnv[name]);
   return [
     ...buildCodexModelProviderConfigOverrides(
-      [{ ...provider, harnesses: undefined }],
+      [probeProvider],
       new Set(apiKey ? [provider.id] : []),
+      hasEnv,
     ),
-    ...buildCodexModelProviderShellEnvOverrides([provider.id]),
+    ...buildCodexModelProviderShellEnvOverrides(
+      [provider.id],
+      codexModelProviderPrivateEnvNames([probeProvider], [], hasEnv),
+    ),
     ...runtimeOverrides,
   ].flatMap((value) => ["-c", value]);
 }
@@ -36,6 +44,8 @@ export async function verifyPortableProvider(
   provider: CodexModelProviderSettings,
   apiKey: string | undefined,
   command: string,
+  /** Gateway header values (`resolveCodexProviderHeaderEnv`); private to this probe's Codex. */
+  headerEnv: Readonly<Record<string, string>> = {},
 ): Promise<{ requests: number; initialToolBytes?: number; initialRequestBytes?: number }> {
   const home = await mkdtemp(path.join(tmpdir(), "pwragent-portable-check-"));
   const model = provider.models?.[0];
@@ -63,8 +73,9 @@ export async function verifyPortableProvider(
     });
     client = new CodexAppServerClient({
       command, portableDiscovery: true, authenticationRecovery: false,
-      args: buildPortableProviderProbeArgs(provider, apiKey, runtime.overrides),
+      args: buildPortableProviderProbeArgs(provider, apiKey, runtime.overrides, headerEnv),
       env: { HOME: process.env.HOME, PATH: process.env.PATH, TMPDIR: process.env.TMPDIR, CODEX_HOME: home,
+        ...headerEnv,
         ...(apiKey ? { [codexModelProviderApiKeyEnv(provider.id)]: apiKey } : {}) },
       resolveModelProviderIds: () => new Set([provider.id]),
     });

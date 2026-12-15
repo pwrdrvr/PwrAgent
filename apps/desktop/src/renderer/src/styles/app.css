@@ -24589,6 +24589,66 @@ button.stack-display__thread,
   font-weight: var(--font-weight-medium);
 }
 
+/* Gateway headers and query parameters in the model provider editor. */
+.codex-provider-gateway {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.codex-provider-gateway__header {
+  display: grid;
+  grid-template-columns: minmax(120px, 0.8fr) auto minmax(180px, 1.4fr) auto;
+  gap: 8px;
+  align-items: center;
+  min-width: 0;
+}
+
+.codex-provider-gateway__param {
+  display: grid;
+  grid-template-columns: minmax(120px, 0.8fr) minmax(180px, 1.4fr) auto;
+  gap: 8px;
+  align-items: center;
+  min-width: 0;
+}
+
+.codex-provider-gateway__value {
+  display: flex;
+  gap: 6px;
+  min-width: 0;
+}
+
+.codex-provider-gateway__value > * {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.codex-provider-gateway__value > .codex-provider-gateway__prefix {
+  flex: 0 0 84px;
+}
+
+.codex-provider-gateway__note {
+  display: block;
+}
+
+@media (max-width: 900px) {
+  .codex-provider-gateway__header {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .codex-provider-gateway__header > .settings-segmented,
+  .codex-provider-gateway__header > .codex-provider-gateway__value {
+    grid-column: 1 / -1;
+  }
+}
+
+.codex-config-profile__status {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: baseline;
+}
+
 .settings-pathrow__action {
   flex: 0 0 auto;
 }

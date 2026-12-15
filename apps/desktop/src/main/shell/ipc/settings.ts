@@ -2408,8 +2408,10 @@ export function registerSettingsIpcHandlers(
       return await new CodexModelProviderCatalog({
         resolveProviders: () => [provider],
         resolveKeys: async () => (apiKey ? { [provider.id]: apiKey } : {}),
+        resolveGateway: async (draft) => await service.resolveCodexProviderGateway(draft),
         verifyPortable: async (draft, key) => await verifyPortableProvider(draft, key,
-          await resolveCodexCommandForProfileWorkflow(service)),
+          await resolveCodexCommandForProfileWorkflow(service),
+          await service.resolveCodexProviderHeaderEnv(draft)),
       }).test(provider, apiKey);
     },
   );

@@ -79,6 +79,15 @@ import {
   type CodexModelProviderSettings,
   type ModelProviderHarness,
 } from "@pwragent/shared/codex-model-providers";
+import { isValidCodexConfigProfileName } from "@pwragent/shared/codex-config-profile";
+import {
+  CODEX_PROVIDER_HEADER_LIMIT,
+  CODEX_PROVIDER_QUERY_PARAM_LIMIT,
+  validateCodexProviderHeaders,
+  validateCodexProviderQueryParams,
+  type CodexProviderHeader,
+  type CodexProviderQueryParam,
+} from "@pwragent/shared/codex-provider-gateway";
 import {
   validateOutpostModelProxies,
   type OutpostModelProxyConfig,
@@ -527,7 +536,15 @@ export type DesktopSettingsConfig = {
     };
     codex?: {
       path?: string;
+      /**
+       * The Codex auth profile: which Codex home folder Codex runs in. Read
+       * from `auth_profile`, then the legacy `profile` key.
+       */
       profile?: string;
+      /** `config_profile`: Codex's own `--profile <name>`. */
+      configProfile?: string;
+      /** `auth_overlay`: auth-profile homes share the default home's history. */
+      authOverlay?: boolean;
       allowFast?: boolean;
       /** Download and use PwrAgent's own Codex build. Token Miser implies it. */
       managedBuilds?: boolean;
@@ -853,6 +870,15 @@ const FEDERATION_RESOURCE_CHECKOUTS = ["federation", "resource_checkouts_enabled
 const LEGACY_CAPTURE_HELPER = ["experimental", "token_miser_bounded_helper"] as const;
 const LEGACY_CAPTURE_HELPER_LAST_VERSION = "1.5.2";
 const LEGACY_CAPTURE_HELPER_SHAPE = "excerpt-selector";
+/**
+ * `[models.codex] profile` named the Codex auth profile (which Codex home).
+ * Codex's own `--profile` means something else, so the key moved to
+ * `auth_profile` and `config_profile` holds Codex's.
+ */
+const LEGACY_CODEX_PROFILE = ["models", "codex", "profile"] as const;
+const LEGACY_CODEX_PROFILE_LAST_VERSION = "1.6.23";
+const LEGACY_CODEX_PROFILE_SHAPE = "string";
+const CODEX_AUTH_PROFILE = ["models", "codex", "auth_profile"] as const;
 const LEGACY_GROK_MANAGED_BUILDS = ["acp_agents", "grok", "managed_builds"] as const;
 const LEGACY_GROK_MANAGED_BUILD_CHANNEL = ["acp_agents", "grok", "managed_build_channel"] as const;
 export const LEGACY_SETTINGS_RETIREMENTS: readonly LegacySettingRetirement[] = [
@@ -868,6 +894,7 @@ export const LEGACY_SETTINGS_RETIREMENTS: readonly LegacySettingRetirement[] = [
       return enabled === undefined ? [] : [{ op: "set", path: FEDERATION_RESOURCE_CHECKOUTS, value: enabled }];
     },
   },
+  { legacy: LEGACY_CODEX_PROFILE, current: CODEX_AUTH_PROFILE, keptThroughSeries: "1.7" },
   // PwrAgent retired its custom Grok Build fork in favor of SpaceXAI's official release.
   { legacy: LEGACY_GROK_MANAGED_BUILDS, keptThroughSeries: "1.6" },
   { legacy: LEGACY_GROK_MANAGED_BUILD_CHANNEL, keptThroughSeries: "1.6" },
@@ -2470,7 +2497,7 @@ export function desktopSettingsPatchToEdits(
     // `[models.claude] context_window`: a new key with no legacy shape.
     set(["models", "claude", "context_window"], patch.models.claudeContextWindow);
   }
-  appendCodexSettingsEdits(patch.models?.codex, set, edits, currentTables["models.codex"]?.providers);
+  appendCodexSettingsEdits(patch.models?.codex, set, edits, currentTables["models.codex"]?.providers, currentTables["models.codex"]);
   if (patch.models?.providerEnvOverlays) edits.push(...providerEnvOverlayEdits(patch.models.providerEnvOverlays));
   if (patch.models?.providerDefaults !== undefined) {
     const providerDefaults = normalizeProviderModelDefaults(
@@ -3461,12 +3488,23 @@ function normalizeDesktopConfig(
       ...(providerEnvOverlays ? { providerEnvOverlays } : {}),
       codex: {
         path: readString(codex?.path),
-        profile: readString(codex?.profile),
+        // Newest shape first; a wrong-shaped `auth_profile` falls back to `profile`.
+        profile: readString(codex?.[CODEX_AUTH_PROFILE[2]]) ?? readString(codex?.[LEGACY_CODEX_PROFILE[2]]),
+        configProfile: (() => {
+          const name = readString(codex?.config_profile);
+          return isValidCodexConfigProfileName(name) ? name : undefined;
+        })(),
+        authOverlay: readBoolean(codex?.auth_overlay),
         allowFast: readBoolean(codex?.allow_fast),
         managedBuilds: readBoolean(codex?.managed_builds),
         managedBuildChannel: readUpdateChannel(codex?.managed_build_channel),
         localModelIds: codex?.local_model_ids === undefined ? undefined : validateLocalModelIds(codex.local_model_ids),
-        providers: readCodexModelProviders(codex?.providers, codex?.provider_rates, codex?.provider_model_metadata),
+        providers: readCodexModelProviders(
+          codex?.providers,
+          codex?.provider_rates,
+          codex?.provider_model_metadata,
+          { headers: codex?.provider_headers, queryParams: codex?.provider_query_params },
+        ),
         configOverrides: codex?.config_overrides === undefined
           ? undefined
           : validateCodexConfigOverrides(codex.config_overrides),
@@ -5448,6 +5486,7 @@ function readCodexModelProviders(
   value: unknown,
   ratesValue: unknown,
   metadataValue?: unknown,
+  gatewayValues: { headers?: unknown; queryParams?: unknown } = {},
 ): CodexModelProviderSettings[] | undefined {
   if (value === undefined) return undefined;
   if (!Array.isArray(value)) {
@@ -5455,9 +5494,13 @@ function readCodexModelProviders(
   }
   const rateRows = Array.isArray(ratesValue) ? ratesValue : [];
   const metadataRows = Array.isArray(metadataValue) ? metadataValue : [];
+  const headerRows = Array.isArray(gatewayValues.headers) ? gatewayValues.headers : [];
+  const queryRows = Array.isArray(gatewayValues.queryParams) ? gatewayValues.queryParams : [];
   return validateCodexModelProviders(value.map((row) => {
     const entry = row && typeof row === "object" ? row as Record<string, unknown> : {};
     const id = typeof entry.id === "string" ? entry.id.trim() : entry.id;
+    const headers = readCodexProviderHeaderRows(headerRows, id);
+    const queryParams = readCodexProviderQueryParamRows(queryRows, id);
     const harnesses = readModelProviderHarnesses(entry.harnesses);
     const modelMetadata = metadataRows.filter((row) => row?.provider === id && row.base_url === entry.base_url);
     const rates = rateRows
@@ -5485,6 +5528,8 @@ function readCodexModelProviders(
       ...(entry.context_window_cap === undefined ? {} : { contextWindowCap: entry.context_window_cap }),
       ...(entry.api_key_id === undefined ? {} : { apiKeyId: entry.api_key_id }),
       ...(harnesses ? { harnesses } : {}),
+      ...(headers.length ? { headers } : {}),
+      ...(queryParams.length ? { queryParams } : {}),
       ...(modelMetadata.length ? { modelMetadata: modelMetadata.map((row) => ({
         id: row.model,
         ...(row.label === undefined ? {} : { label: row.label }),
@@ -5506,12 +5551,37 @@ function appendCodexSettingsEdits(
   set: (path: readonly string[], value: string | number | boolean | readonly string[] | undefined) => void,
   edits: TomlEdit[],
   existingProviderRows?: unknown,
+  codexTable?: Record<string, unknown>,
 ): void {
   if (codex?.path !== undefined) {
     set(["models", "codex", "path"], codex.path);
   }
   if (codex?.profile !== undefined) {
-    set(["models", "codex", "profile"], codex.profile);
+    // Keep a recognized legacy `profile` updated for older clients, marked
+    // once; a config without one gets only the canonical key.
+    if (readString(codexTable?.[LEGACY_CODEX_PROFILE[2]] as TomlScalar | undefined) !== undefined) {
+      edits.push({
+        op: "ensureCommentBefore",
+        path: LEGACY_CODEX_PROFILE,
+        marker: `${LEGACY_SETTINGS_MARKER} key=${LEGACY_CODEX_PROFILE[2]} `,
+        comment: `# ${LEGACY_SETTINGS_MARKER} key=${LEGACY_CODEX_PROFILE[2]} shape=${LEGACY_CODEX_PROFILE_SHAPE} used_through=${LEGACY_CODEX_PROFILE_LAST_VERSION} kept_for_older_clients`,
+      });
+      set(LEGACY_CODEX_PROFILE, codex.profile);
+    }
+    set(CODEX_AUTH_PROFILE, codex.profile);
+  }
+  if (codex?.configProfile !== undefined) {
+    const name = codex.configProfile.trim();
+    if (!name) {
+      edits.push({ op: "delete", path: ["models", "codex", "config_profile"] });
+    } else if (!isValidCodexConfigProfileName(name)) {
+      throw new Error("A Codex config profile name uses letters, digits, _ and -, up to 64 characters.");
+    } else {
+      set(["models", "codex", "config_profile"], name);
+    }
+  }
+  if (codex?.authOverlay !== undefined) {
+    set(["models", "codex", "auth_overlay"], codex.authOverlay);
   }
   if (codex?.configOverrides !== undefined) {
     set(
@@ -5583,6 +5653,55 @@ function readCodexSkillProfiles(value: unknown): CodexSkillProfile[] | undefined
   })), false);
 }
 
+/**
+ * `[[models.codex.provider_headers]]` rows for one provider. Each row is
+ * checked alone: a hand-edited bad row is dropped, not the whole providers
+ * section. A later row with a name already used is dropped too.
+ */
+function readCodexProviderHeaderRows(rows: readonly unknown[], providerId: unknown): CodexProviderHeader[] {
+  const headers: CodexProviderHeader[] = [];
+  for (const row of rows) {
+    const entry = row && typeof row === "object" && !Array.isArray(row) ? row as Record<string, unknown> : undefined;
+    if (!entry || entry.provider !== providerId) continue;
+    const source = entry.source === "env" ? "env" : entry.source === "api_key" ? "apiKey" : entry.source === "value" ? "value" : undefined;
+    if (!source) continue;
+    try {
+      const [header] = validateCodexProviderHeaders([{
+        name: entry.name,
+        source,
+        value: entry.value,
+        env: entry.env,
+        apiKeyId: entry.api_key_id,
+        prefix: entry.prefix,
+      }], "models.codex.provider_headers");
+      if (headers.length < CODEX_PROVIDER_HEADER_LIMIT
+        && !headers.some((existing) => existing.name.toLowerCase() === header.name.toLowerCase())) {
+        headers.push(header);
+      }
+    } catch {
+      // Not a header Codex could send; leave it out.
+    }
+  }
+  return headers;
+}
+
+function readCodexProviderQueryParamRows(rows: readonly unknown[], providerId: unknown): CodexProviderQueryParam[] {
+  const params: CodexProviderQueryParam[] = [];
+  for (const row of rows) {
+    const entry = row && typeof row === "object" && !Array.isArray(row) ? row as Record<string, unknown> : undefined;
+    if (!entry || entry.provider !== providerId) continue;
+    try {
+      const [param] = validateCodexProviderQueryParams([{ name: entry.name, value: entry.value }], "models.codex.provider_query_params");
+      if (params.length < CODEX_PROVIDER_QUERY_PARAM_LIMIT && !params.some((existing) => existing.name === param.name)) {
+        params.push(param);
+      }
+    } catch {
+      // Not a parameter Codex could send; leave it out.
+    }
+  }
+  return params;
+}
+
 function codexModelProviderTableEdits(
   providers: readonly CodexModelProviderSettings[],
 ): TomlEdit[] {
@@ -5619,10 +5738,34 @@ function codexModelProviderTableEdits(
     ...(model.supportsSearchTool === undefined ? {} : { supports_search_tool: model.supportsSearchTool }),
     ...(model.supportsPortableDiscovery === undefined ? {} : { supports_portable_discovery: model.supportsPortableDiscovery }),
   })));
+  const headerRows = providers.flatMap((provider) => (provider.headers ?? []).map((header) => ({
+    provider: provider.id,
+    name: header.name,
+    ...(header.source === "value"
+      ? { source: "value", value: header.value }
+      : header.source === "env"
+        ? { source: "env", env: header.env }
+        : {
+            source: "api_key",
+            ...(header.apiKeyId ? { api_key_id: header.apiKeyId } : {}),
+            ...(header.prefix ? { prefix: header.prefix } : {}),
+          }),
+  })));
+  const queryRows = providers.flatMap((provider) => (provider.queryParams ?? []).map((param) => ({
+    provider: provider.id,
+    name: param.name,
+    value: param.value,
+  })));
   return [
     providerRows.length
       ? { op: "setTableArray", path: ["models", "codex", "providers"], value: providerRows }
       : { op: "deleteTableArray", path: ["models", "codex", "providers"] },
+    headerRows.length
+      ? { op: "setTableArray", path: ["models", "codex", "provider_headers"], value: headerRows }
+      : { op: "deleteTableArray", path: ["models", "codex", "provider_headers"] },
+    queryRows.length
+      ? { op: "setTableArray", path: ["models", "codex", "provider_query_params"], value: queryRows }
+      : { op: "deleteTableArray", path: ["models", "codex", "provider_query_params"] },
     rateRows.length
       ? { op: "setTableArray", path: ["models", "codex", "provider_rates"], value: rateRows }
       : { op: "deleteTableArray", path: ["models", "codex", "provider_rates"] },

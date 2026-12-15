@@ -21,6 +21,15 @@ import { OPENROUTER_ASSUMED_PRICING_CATALOG_ID } from "./openrouter-assumed-pric
 import { isValidApiKeyId } from "./api-keys";
 import { findOfferedModelOption } from "./model-context-variant";
 import { formatOpenCodeProviderLabel, openCodeProviderIdOfModel } from "./opencode-providers";
+import {
+  codexProviderEnvHttpHeaders,
+  codexProviderHeaderEnvNames,
+  tomlInlineStringTable,
+  validateCodexProviderHeaders,
+  validateCodexProviderQueryParams,
+  type CodexProviderHeader,
+  type CodexProviderQueryParam,
+} from "./codex-provider-gateway";
 
 // This package compiles without DOM or Node types. Every runtime it ships to
 // (Electron main, renderer, Node tests) has the WHATWG URL global.
@@ -85,6 +94,13 @@ export type CodexModelProviderSettings = {
    * defaults to `["codex", "opencode"]` for backwards compatibility.
    */
   harnesses?: ModelProviderHarness[];
+  /**
+   * Gateway headers Codex sends with every request to this provider. Values
+   * reach Codex through the App Server's environment, never its arguments.
+   */
+  headers?: CodexProviderHeader[];
+  /** Gateway query parameters Codex adds to every request URL. Not secret. */
+  queryParams?: CodexProviderQueryParam[];
 };
 
 export function isModelProviderHarness(value: unknown): value is ModelProviderHarness {
@@ -317,8 +333,8 @@ export type CodexModelProviderImportSource = {
 
 /**
  * A `model_providers` table in a Codex config file that Settings can turn
- * into a provider. It carries no key material: a file's key, token or
- * headers are never read into it.
+ * into a provider. It carries no key material: a file's key, token, and any
+ * header or query value that looks like a credential are never read into it.
  */
 export type CodexModelProviderImportCandidate = {
   /** The table's key in `model_providers`, such as `bonsai`. */
@@ -333,11 +349,20 @@ export type CodexModelProviderImportCandidate = {
   needsApiKey: boolean;
   /** The `env_key` variable the file names. A name, never its value. */
   apiKeyEnv?: string;
-  /** Settings the import leaves behind, such as custom HTTP headers. */
+  /** What the import changed or left behind, such as a header value it did not copy. */
   notes: string[];
   sources: CodexModelProviderImportSource[];
   compatibility?: "bonsai";
   catalogPath?: string;
+  /**
+   * Gateway headers. An `env_http_headers` entry comes across exactly; an
+   * `http_headers` value is copied only when it does not look like a
+   * credential, and otherwise comes across by name as an `apiKey` header
+   * with no key chosen.
+   */
+  headers?: CodexProviderHeader[];
+  /** Query parameters whose name and value do not look like a credential. */
+  queryParams?: CodexProviderQueryParam[];
 };
 
 /** A provider, or a whole file, that cannot be imported, and why. */
@@ -592,6 +617,10 @@ export function validateCodexModelProviders(value: unknown): CodexModelProviderS
       }
       harnesses = MODEL_PROVIDER_HARNESSES.filter((harness) => selected.has(harness));
     }
+    const headers = entry.headers === undefined ? undefined : validateCodexProviderHeaders(entry.headers, label);
+    const queryParams = entry.queryParams === undefined
+      ? undefined
+      : validateCodexProviderQueryParams(entry.queryParams, label);
     return {
       id,
       name,
@@ -608,6 +637,8 @@ export function validateCodexModelProviders(value: unknown): CodexModelProviderS
       ...(entry.contextWindowCap === undefined ? {} : { contextWindowCap: entry.contextWindowCap as number }),
       ...(apiKeyId ? { apiKeyId } : {}),
       ...(harnesses ? { harnesses } : {}),
+      ...(headers?.length ? { headers } : {}),
+      ...(queryParams?.length ? { queryParams } : {}),
     };
   });
 }
@@ -648,13 +679,16 @@ function tomlString(value: string): string {
 }
 
 /**
- * Process-level `-c` overrides that define each provider for Codex. Keys are
- * passed by environment variable, never as an argument, because process
- * arguments are visible to every local user.
+ * Process-level `-c` overrides that define each provider for Codex. Keys and
+ * gateway header values are passed by environment variable, never as an
+ * argument, because process arguments are visible to every local user.
+ * `hasEnv` says whether a variable is in this spawn's environment; a header
+ * PwrAgent supplies is named only when its variable is there.
  */
 export function buildCodexModelProviderConfigOverrides(
   providers: readonly CodexModelProviderSettings[],
   providerIdsWithKeys: ReadonlySet<string>,
+  hasEnv: (name: string) => boolean = () => false,
 ): string[] {
   return filterProvidersForHarness(providers, "codex").flatMap((provider) => {
     const prefix = `model_providers.${provider.id}`;
@@ -669,8 +703,40 @@ export function buildCodexModelProviderConfigOverrides(
       ...(providerIdsWithKeys.has(provider.id)
         ? [`${prefix}.env_key=${tomlString(codexModelProviderApiKeyEnv(provider.id))}`]
         : []),
+      ...codexModelProviderGatewayOverrides(provider, hasEnv),
     ];
   });
+}
+
+function codexModelProviderGatewayOverrides(
+  provider: CodexModelProviderSettings,
+  hasEnv: (name: string) => boolean,
+): string[] {
+  const prefix = `model_providers.${provider.id}`;
+  const envHeaders = codexProviderEnvHttpHeaders(provider.id, provider.headers ?? [], hasEnv);
+  const queryParams = (provider.queryParams ?? []).map(({ name, value }) => [name, value] as const);
+  return [
+    ...(envHeaders.length ? [`${prefix}.env_http_headers=${tomlInlineStringTable(envHeaders)}`] : []),
+    ...(queryParams.length ? [`${prefix}.query_params=${tomlInlineStringTable(queryParams)}`] : []),
+  ];
+}
+
+/**
+ * The private variables that carry provider keys and gateway header values
+ * into the App Server. Commands the model runs must never inherit them.
+ */
+export function codexModelProviderPrivateEnvNames(
+  providers: readonly CodexModelProviderSettings[],
+  providerIdsWithKeys: Iterable<string>,
+  hasEnv: (name: string) => boolean,
+): string[] {
+  const names = [...providerIdsWithKeys].map((id) => codexModelProviderApiKeyEnv(id));
+  for (const provider of filterProvidersForHarness(providers, "codex")) {
+    for (const env of codexProviderHeaderEnvNames(provider.id, provider.headers ?? []).values()) {
+      if (hasEnv(env)) names.push(env);
+    }
+  }
+  return names;
 }
 
 /**
@@ -682,9 +748,13 @@ export function buildCodexModelProviderConfigOverrides(
  */
 export function buildCodexModelProviderShellEnvOverrides(
   providerIdsWithKeys: Iterable<string>,
+  privateEnvNames: Iterable<string> = [],
 ): string[] {
-  return [...providerIdsWithKeys].map((id) =>
-    `shell_environment_policy.set.${codexModelProviderApiKeyEnv(id)}=""`);
+  const names = new Set([
+    ...[...providerIdsWithKeys].map((id) => codexModelProviderApiKeyEnv(id)),
+    ...privateEnvNames,
+  ]);
+  return [...names].map((name) => `shell_environment_policy.set.${name}=""`);
 }
 
 export function findCodexModelProviderRate(
