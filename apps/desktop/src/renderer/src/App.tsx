@@ -37,7 +37,6 @@ import {
   useState,
   type ComponentType,
   type CSSProperties,
-  type Dispatch,
   type PointerEvent,
   type RefObject,
   type SetStateAction,
@@ -658,17 +657,10 @@ function DesktopAppShell(props: {
   // triggers the slim "set up `foo`?" confirmation step; everything
   // else uses the standard first-run / replay flow.
   const [bootInfo, setBootInfo] = useState<DesktopBootInfo | null>(null);
-  // Durable notices are retained in arrival order and shown one at a time.
-  // This is intentionally a queue rather than one slot per producer: backend
-  // failures can arrive while another safety notice is already visible, and
-  // every failure must remain individually reviewable and dismissible.
-  const [appNotices, dispatchAppNotice] = useReducer(
-    appNoticeReducer,
-    INITIAL_APP_NOTICE_STATE,
-  );
-  const visibleNotices = useRef(appNotices);
-  useLayoutEffect(() => { visibleNotices.current = appNotices; }, [appNotices]);
   const {
+    appNotices,
+    dispatchAppNotice,
+    visibleNotices,
     codexLoginProfile,
     setCodexLoginProfile,
     showAppNotice,
@@ -676,7 +668,7 @@ function DesktopAppShell(props: {
     openCodexLogin,
     openCodexReauthentication,
     handleThreadActionError,
-  } = useAppNoticeProducers(props, dispatchAppNotice);
+  } = useAppNotices(props);
   const [githubPrSamlEvents, setGithubPrSamlEvents] =
     useState<GithubPrSamlEnforcementEvent[]>([]);
   const [githubPrAuthenticationFailure, setGithubPrAuthenticationFailure] =
@@ -6168,11 +6160,21 @@ function usePendingThreadSpendAlerts({
   }, [acknowledge, capacity, desktopApi, enabled, show]);
 }
 
-function useAppNoticeProducers(props: {
+function useAppNotices(props: {
   desktopApi?: DesktopApi;
   settings: DesktopSettingsState;
   bootstrapConfig: DesktopConfigBootstrapState;
-}, dispatchAppNotice: Dispatch<Parameters<typeof appNoticeReducer>[1]>) {
+}) {
+  // Durable notices are retained in arrival order and shown one at a time.
+  // This is intentionally a queue rather than one slot per producer: backend
+  // failures can arrive while another safety notice is already visible, and
+  // every failure must remain individually reviewable and dismissible.
+  const [appNotices, dispatchAppNotice] = useReducer(
+    appNoticeReducer,
+    INITIAL_APP_NOTICE_STATE,
+  );
+  const visibleNotices = useRef(appNotices);
+  useLayoutEffect(() => { visibleNotices.current = appNotices; }, [appNotices]);
   const [codexLoginProfile, setCodexLoginProfile] = useState<{
     name: string;
     displayName: string;
@@ -6282,6 +6284,9 @@ function useAppNoticeProducers(props: {
     });
   }, [dispatchAppNotice]);
   return {
+    appNotices,
+    dispatchAppNotice,
+    visibleNotices,
     codexLoginProfile,
     setCodexLoginProfile,
     showAppNotice,
