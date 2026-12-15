@@ -109,9 +109,11 @@ export class TurnRoutingService {
       backend: params.backend, model, reasoningEffort, serviceTier, callerKind, stepKind,
       projectKey: params.routing?.projectKey ?? projectKey, role: params.routing?.role,
     };
-    const matches = matchingTurnRules(source ?? raw, rules);
+    // Project identity may only become available after the handoff creates its thread.
+    const original = source ? { ...source, projectKey: raw.projectKey ?? source.projectKey } : raw;
+    const matches = matchingTurnRules(original, rules);
     if (!source && !matches.length) return settings;
-    const context = source ?? parseTurnRouteContext(Object.fromEntries(Object.entries(raw).filter(([, value]) => value !== undefined)));
+    const context = parseTurnRouteContext(Object.fromEntries(Object.entries(original).filter(([, value]) => value !== undefined)));
     const result = await this.test(context, matches, Boolean(source));
     if (source && result.effective.backend !== params.backend) throw new Error("Handoff routing changed during admission.");
     this.storage.record(result, params.threadId);

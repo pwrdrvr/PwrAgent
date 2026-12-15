@@ -151,8 +151,8 @@ export function createOpenAIDecisionsAgentToolsHandler(params: {
       const value = await params.settings.resolveOpenAIDecisionsApiKey();
       return value ? { value } : {};
     },
-    readAccountSettings: () => {
-      const { organizationId, projectId } = params.settings.resolveOpenAIDecisionsSettings();
+    readAccountSettings: (apiKeyId) => {
+      const { organizationId, projectId } = params.settings.resolveOpenAIDecisionsSettings(apiKeyId);
       return { ...(organizationId ? { organizationId } : {}), ...(projectId ? { projectId } : {}) };
     },
     onCredentialRejected: ({ apiKeyId, status, detail }) => {

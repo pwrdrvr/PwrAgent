@@ -1351,6 +1351,10 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     },
   };
   const claudeBackend = new ClaudeBackend({
+    routedKeyRevision: (id) => {
+      const key = routing?.vault?.readApiKeyRecords().find((record) => record.id === id);
+      return key && `${key.updatedAt}:${key.valueSha256Prefix}`;
+    },
     resolveRoutedKey: async (id) => routing?.vault && await resolveRoutedKey(routing.vault, id, "claude"),
     inspectInstallation: options?.useMachineClaudeDiscovery
       ? inspectClaudeInstallation

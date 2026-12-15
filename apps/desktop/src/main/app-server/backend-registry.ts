@@ -15436,6 +15436,8 @@ export class DesktopBackendRegistry {
     let startReservation: object | undefined;
     let overlay: ThreadOverlayState | undefined;
     let turnParams!: ModelSettings;
+    let preferenceSettings: ModelSettings = {};
+    let dispatchCollaborationMode = params.collaborationMode;
     let cwd: string | undefined;
     let activeTurnMode: ThreadExecutionMode | undefined;
     let codexThreadConfig: CodexThreadStartParams["config"] | undefined;
@@ -15545,6 +15547,7 @@ export class DesktopBackendRegistry {
           runtimePreparation, connectionPreparation, inputPreparation, settingsPreparation, cwdPreparation, pdfPreparation, agentToolsMcpPreparation,
         ]);
         cwd = resolvedCwd;
+        preferenceSettings = settings;
         const collaboration = params.collaborationMode?.settings;
         const requested = collaboration ? {
           ...settings, model: collaboration.model ?? settings.model,
@@ -15553,10 +15556,10 @@ export class DesktopBackendRegistry {
         const routed = await this.turnRouting?.route(params, requested, this.routingProjectKey(params));
         turnParams = routed && routed !== requested ? routed : settings;
         if (routed && routed !== requested && params.collaborationMode) {
-          params = { ...params, collaborationMode: {
+          dispatchCollaborationMode = {
             ...params.collaborationMode,
             settings: { ...collaboration, model: routed.model, reasoningEffort: routed.reasoningEffort },
-          } };
+          };
         }
         input = preparedInput.input;
         pdfAttachments = preparedInput.pdfAttachments;
@@ -15602,6 +15605,7 @@ export class DesktopBackendRegistry {
               threadId: params.threadId,
               input: params.input,
               origin: params.origin,
+              routing: params.routing,
               turnInputSource: params.turnInputSource,
               reviewFix: params.reviewFix,
               executionMode: params.executionMode,
@@ -15717,7 +15721,7 @@ export class DesktopBackendRegistry {
               },
             } : {}),
             ...(cwd ? { cwd } : {}),
-            collaborationMode: params.collaborationMode,
+            collaborationMode: dispatchCollaborationMode,
             ...turnParams,
             ...(params.clientUserMessageId
               ? { clientUserMessageId: params.clientUserMessageId }
@@ -15797,7 +15801,7 @@ export class DesktopBackendRegistry {
       && this.codexRuntimeSupervisor.hasObservedCodexTurnTerminal(retryableCodexTurnStart, result.turnId));
     if (!retryTerminalObserved()) this.bindCodexTurnToolAvailability(result.threadId, result.turnId);
     return await this.threadStarts.finalizeCodex({
-      identity: params, turn: result, settings: turnParams, executionMode: factoryBuilder ? undefined : params.executionMode,
+      identity: params, turn: result, settings: preferenceSettings, executionMode: factoryBuilder ? undefined : params.executionMode,
       bindOrigin: () => this.bindStartingTurnOrigin(startingOrigin, result, retryTerminalObserved()),
       bindRetry: () => {
         if (retryableCodexTurnStart) this.codexRuntimeSupervisor.bindCodexTurnResponse(retryableCodexTurnStart, result.turnId);
@@ -15833,7 +15837,7 @@ export class DesktopBackendRegistry {
       persistModel: () => this.overlayStore.setThreadModelSettings({
         backend: params.backend,
         threadId: result.threadId,
-        ...turnParams,
+        ...preferenceSettings,
       }),
       persistExecutionMode: () => this.overlayStore.setThreadExecutionMode({
         backend: params.backend,

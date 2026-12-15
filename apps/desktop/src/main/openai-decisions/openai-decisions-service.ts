@@ -206,7 +206,7 @@ export type OpenAIDecisionsServiceOptions = {
    * update and invoke. Absent = every provider is on.
    */
   isProviderEnabled?: (provider: RegisteredDecisionProvider) => boolean;
-  readAccountSettings: () => { organizationId?: string; projectId?: string };
+  readAccountSettings: (apiKeyId?: string) => { organizationId?: string; projectId?: string };
   /** Called when a provider rejects the credential with HTTP 401/403. */
   onCredentialRejected?: (event: {
     provider: RegisteredDecisionProvider;
@@ -1944,7 +1944,7 @@ export class OpenAIDecisionsService {
     authority?: FactoryDecisionAuthority,
     apiKeyId?: string,
   ): Promise<DecisionItemResult> {
-    const account = this.options.readAccountSettings();
+    const account = this.options.readAccountSettings(apiKeyId);
     const body = buildOpenAIDecisionsRequestBody({
       questions: record.questions,
       prefix: record.prefix,

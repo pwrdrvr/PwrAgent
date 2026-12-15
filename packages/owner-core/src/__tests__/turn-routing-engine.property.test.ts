@@ -40,6 +40,26 @@ it("rejects an invalid tuple atomically", () => {
   }));
 });
 
+it("compares only the winning project effort to the independent profile ceiling", () => {
+  const efforts = ["low", "medium", "high"];
+  const caps = { models: [{ id: "source", supportsReasoning: true, reasoningEfforts: efforts }] };
+  const match = { projectKey: "p" };
+  for (const ceiling of efforts) {
+    for (const winner of efforts) {
+      for (const loser of efforts) {
+        const result = resolveTurnRoute({ ...context, ...match }, [
+          { ...rule({ reasoningEffort: ceiling }), id: "profile" },
+          { ...rule({ reasoningEffort: loser }), match, priority: 1 },
+          { ...rule({ reasoningEffort: winner }), match, priority: 2, id: "winner" },
+        ], caps);
+        const rejected = efforts.indexOf(winner) > efforts.indexOf(ceiling);
+        expect(result.auditReason === "rejected").toBe(rejected);
+        expect(result.effective.reasoningEffort).toBe(rejected ? context.reasoningEffort : winner);
+      }
+    }
+  }
+});
+
 it("a project cannot change provider, billing, credential or raise effort", () => {
   for (const set of [
     { backend: "claude" as const }, { model: "source" }, { serviceTier: "priority" },

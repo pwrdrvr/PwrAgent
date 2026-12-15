@@ -82,15 +82,18 @@ export function resolveTurnRoute(
   };
   if (!matched.length) return result;
   const reject = (reason: string): TurnRouteDecision => ({ ...result, auditReason: "rejected", diagnostics: [reason] });
+  if (!matched.every(checkRouteScope)) return reject("Project rules can only lower effort.");
+  const effortWinner = matched.find((rule) => rule.set.reasoningEffort);
+  if (effortWinner?.match.projectKey) {
+    const profile = matched.find((rule) => !rule.match.projectKey && rule.set.reasoningEffort);
+    const ceiling = profile?.set.reasoningEffort ?? original.reasoningEffort;
+    const next = effortOrder.indexOf(effortWinner.set.reasoningEffort ?? "");
+    if (next < 0 || next > effortOrder.indexOf(ceiling ?? "")) {
+      return reject("Project effort exceeds the profile ceiling.");
+    }
+  }
   const target = { ...original };
   for (const rule of matched.slice().reverse()) {
-    if (!checkRouteScope(rule)) return reject("Project rules can only lower effort.");
-    if (rule.match.projectKey) {
-      const next = effortOrder.indexOf(rule.set.reasoningEffort ?? "");
-      if (next < 0 || next > effortOrder.indexOf(target.reasoningEffort ?? "")) {
-        return reject("Project effort exceeds the profile ceiling.");
-      }
-    }
     if (rule.set.apiKeyId || rule.set.authProfileId || (rule.set.backend && rule.set.backend !== target.backend)) {
       delete target.apiKeyId;
       delete target.authProfileId;

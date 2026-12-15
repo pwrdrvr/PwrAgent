@@ -8,6 +8,7 @@ import { expect, it, vi } from "vitest";
 import { AgentToolRouter } from "../agent-tools/agent-tool-router";
 import { buildTurnRoutingTools } from "../agent-tools/pwragent-turn-routing-agent-tools";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
+import { CodexRuntimeSupervisor } from "../app-server/codex-runtime-supervisor";
 import { ClaudeSessionStore } from "../claude/claude-session-store";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
@@ -86,6 +87,55 @@ it("routes MCP rules through registry admission to Claude without persisting the
     await registry.close();
     db.close();
     rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+it("dispatches the routed Codex model but retains preferences and original retry predicates", async () => {
+  const db = openInMemoryStateDb();
+  const { service, store } = fixture(db);
+  const overlayStore = new SqliteOverlayStore(db);
+  const codexClient = new MockBackendClient({
+    models: ["opus", "sonnet"].map((id) => ({ id, supportsReasoning: true, reasoningEfforts: ["low", "high"] })),
+  });
+  const registry = createDesktopBackendRegistry({
+    turnRouting: service, codexClient, overlayStore, agentToolMcpServer: null,
+    pdfToolMcpServer: null, messagingStore: null, threadTitleGenerationService: null,
+  });
+  const retry = vi.spyOn(CodexRuntimeSupervisor.prototype, "beginCodexTurnResponse");
+  try {
+    const identity = { backend: "codex" as const, threadId: "thread-1" };
+    const routing = { callerKind: "factory", role: "verifier" };
+    const settings = { model: "opus", reasoningEffort: "high" };
+    const set = { model: "sonnet", reasoningEffort: "low" };
+    store.upsert(parseTurnRoutingRule({ id: "verify", match: routing, set }));
+    const collaborationMode = { mode: "plan" as const, settings };
+    await registry.startTurn({ ...identity, ...settings, routing, collaborationMode, input: [{ type: "text", text: "Check" }] });
+    expect(codexClient.lastStartTurnParams).toMatchObject({ ...set, collaborationMode: { settings: set } });
+    expect.soft(await overlayStore.getThreadOverlayState(identity)).toMatchObject(settings);
+    const receipt = retry.mock.calls[0][0].params;
+    expect.soft(receipt.routing).toBe(routing);
+    expect(receipt).toMatchObject({ ...settings, collaborationMode });
+  } finally {
+    retry.mockRestore();
+    await registry.close();
+    db.close();
+  }
+});
+
+it("resolves vault display names to opaque IDs and rejects ambiguous names", async () => {
+  const db = openInMemoryStateDb();
+  try {
+    const { service, caller, store } = fixture(db);
+    const records = [{ ...key, name: "Anthropic 2" }];
+    vi.spyOn(service.vault!, "readApiKeyRecords").mockImplementation(() => records);
+    const call = caller("full-access");
+    const args = { rule: { ...rule, set: { apiKeyId: " Anthropic 2 " } } };
+    expect((await call("routing_rule_upsert", args)).isError).toBeFalsy();
+    expect(store.get(rule.id)?.set).toEqual({ apiKeyId: key.id });
+    records.push({ ...key, name: "anthropic 2", id: "ak_99999999" });
+    expect((await call("routing_rule_upsert", args)).isError).toBe(true);
+  } finally {
+    db.close();
   }
 });
 
@@ -171,7 +221,10 @@ it("a fresh handoff can switch backend once and revalidates the destination at d
     const { service, store } = fixture(db);
     const tags = { callerKind: "handoff", stepKind: "subagent" };
     store.upsert(parseTurnRoutingRule({
-      id: "switch", match: { backend: "codex" }, set: { backend: "claude", model: "sonnet", reasoningEffort: "low" },
+      id: "switch", match: { backend: "codex" }, set: { backend: "claude", model: "sonnet", reasoningEffort: "high" },
+    }));
+    store.upsert(parseTurnRoutingRule({
+      id: "project", priority: 1, match: { projectKey: "p", backend: "codex" }, set: { reasoningEffort: "low" },
     }));
     const source = { model: "source", reasoningEffort: "high" };
     const destination = await service.handoff(tags, "codex", source);
@@ -179,6 +232,8 @@ it("a fresh handoff can switch backend once and revalidates the destination at d
     const dispatch = { backend: "claude" as const, threadId: "child", routing: tags };
     await service.route(dispatch, { model: "sonnet" });
     expect(store.recent()[0]).toMatchObject({ original: { backend: "codex" }, effective: destination });
+    expect(await service.route(dispatch, { model: "sonnet" }, "p")).toMatchObject({ reasoningEffort: "low" });
+    expect(store.recent()[0].matchedRuleIds).toEqual(["project", "switch"]);
     await expect(service.route({ ...dispatch, backend: "codex", routing: { ...tags } }, source)).rejects.toThrow("pinned");
     store.delete("switch");
     await expect(service.route(dispatch, {})).rejects.toThrow("changed during admission");

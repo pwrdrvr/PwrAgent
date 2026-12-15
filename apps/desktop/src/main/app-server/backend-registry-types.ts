@@ -1486,6 +1486,7 @@ export type AcceptedActiveTurnControlRequest = {
 export type CodexRetryableTurnStart = {
   kind: "turn";
   params: {
+    routing?: ThreadTurnQueueEntry["routing"];
     backend: "codex";
     threadId: string;
     input: AppServerTurnInputItem[];

@@ -128,6 +128,7 @@ import { formatReviewOutputText, reviewEntryFindings } from "../../shared/review
 
 export type ClaudeBackendOptions = {
   resolveRoutedKey?: (id: string) => Promise<string | undefined>;
+  routedKeyRevision?: (id: string) => string | undefined;
   assertOwnerAdmission?: () => void;
   store?: ClaudeSessionStore;
   query?: typeof query;
@@ -622,6 +623,7 @@ type ClaudeSessionConfig = {
   /** The agent tool catalog PwrAgent's MCP server listed when the process started. */
   agentToolCatalogKey?: string;
   routedApiKeyId?: string;
+  routedKeyRevision?: string;
   jobMonitorCreationEnabled?: boolean | "unverified";
   /** Tools Claude runs without asking, fixed when the process starts. */
   allowedTools: string[];
@@ -1296,7 +1298,12 @@ export class ClaudeBackend {
 
   private resolveTurnConfig(params: ClaudeTurnParams, session: ClaudeSession): ClaudeSessionConfig {
     const model = params.model ?? session.thread.model;
-    return claudeSessionConfig(params, session, this.resolveWireModel(model));
+    const config = claudeSessionConfig(params, session, this.resolveWireModel(model));
+    if (config.routedApiKeyId) {
+      config.routedKeyRevision = this.options.routedKeyRevision?.(config.routedApiKeyId);
+      if (!config.routedKeyRevision) throw new Error("The selected Claude turn key is unavailable.");
+    }
+    return config;
   }
 
   private resolveWireModel(model: string | undefined): ReturnType<typeof resolveClaudeWireModel> {
@@ -1951,7 +1958,9 @@ export class ClaudeBackend {
           throw new Error("Claude turn keys require the first-party Anthropic endpoint.");
         }
         const key = await this.options.resolveRoutedKey?.(config.routedApiKeyId).catch(() => undefined);
-        if (!key) throw new Error("The selected Claude turn key is unavailable.");
+        if (!key || config.routedKeyRevision !== this.options.routedKeyRevision?.(config.routedApiKeyId)) {
+          throw new Error("The selected Claude turn key is unavailable.");
+        }
         launchEnv = {
           ...env, ANTHROPIC_BASE_URL: "https://api.anthropic.com",
           ANTHROPIC_API_KEY: key, CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1",
@@ -2211,7 +2220,7 @@ export class ClaudeBackend {
     const query = live.query;
     if (!query) return false;
     const keepTasks = this.processHoldsWork(live);
-    if (config.routedApiKeyId !== live.config.routedApiKeyId) {
+    if (config.routedApiKeyId !== live.config.routedApiKeyId || config.routedKeyRevision !== live.config.routedKeyRevision) {
       if (keepTasks) throw new Error("Finish Claude background work before changing turn keys.");
       return false;
     }

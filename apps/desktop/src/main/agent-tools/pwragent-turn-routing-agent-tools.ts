@@ -1,5 +1,5 @@
 import { checkRouteScope } from "@pwragent/owner-core/turn-routing-engine";
-import { API_KEY_ID_PATTERN } from "@pwragent/shared/api-keys";
+import { API_KEY_ID_PATTERN, validateApiKeyName } from "@pwragent/shared/api-keys";
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
 import type { ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
 import {
@@ -39,9 +39,11 @@ function readRule(service: TurnRoutingService, value: unknown) {
   const input = routeObject(value, Object.keys(rule.properties));
   const set = routeObject(input.set, routeActionFields);
   if (typeof set.apiKeyId === "string" && !API_KEY_ID_PATTERN.test(set.apiKeyId)) {
-    const name = routeId(set.apiKeyId);
-    const keys = service.vault?.readApiKeyRecords().filter((record) => record.name === name);
-    if (keys?.length !== 1) throw new Error("Unknown key.");
+    const name = set.apiKeyId.trim().toLowerCase();
+    const keys = service.vault?.readApiKeyRecords().filter((record) => record.name.trim().toLowerCase() === name);
+    if (keys?.length !== 1 || validateApiKeyName(set.apiKeyId, keys[0].provider, [])) {
+      throw new Error("Unknown or ambiguous key.");
+    }
     return parseTurnRoutingRule({ ...input, set: { ...set, apiKeyId: keys[0].id } });
   }
   return parseTurnRoutingRule(input);
