@@ -884,6 +884,7 @@ describe("McpConnectionRegistry new-thread default", () => {
    */
   it("starts every created kind on in new threads unless told otherwise, and keeps it", () => {
     const launch = { command: "/opt/fixture/bin/server", args: [], env: [] };
+    const ipcUrl = process.platform === "win32" ? "pipe:///pipe/fixture#/mcp" : "unix:///tmp/fixture/server.sock#/mcp";
     const github = {
       account: "gh_cli" as const,
       server: "hosted" as const,
@@ -913,9 +914,7 @@ describe("McpConnectionRegistry new-thread default", () => {
                 ? registry.createGithub({ displayName, github, ...choice })
                 : registry.create({
                   displayName,
-                  serverUrl: step.kind === "ipc"
-                    ? "unix:///tmp/fixture/server.sock#/mcp"
-                    : `https://mcp${index}.example.com/mcp`,
+                  serverUrl: step.kind === "ipc" ? ipcUrl : `https://mcp${index}.example.com/mcp`,
                   ...choice,
                 });
             expect(created.selectForNewThreads).toBe(step.choice ?? true);
