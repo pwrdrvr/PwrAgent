@@ -499,7 +499,7 @@ export function installThreadTodoRuntime(params: {
       if (typeof turnId === "string") endedTurnIds.add(turnId);
       if (typeof event.relatedReviewTurnId === "string") endedTurnIds.add(event.relatedReviewTurnId);
       for (const endedTurnId of endedTurnIds) {
-        reviewAutoFix.turnEnded({ backend: event.backend, threadId }, endedTurnId);
+        reviewAutoFix.turnEnded({ backend: event.backend, threadId }, endedTurnId, event.notification.method === "turn/completed");
       }
       reviewAutoFixDispatcher.onTurnEnded({ backend: event.backend, threadId }, endedTurnIds);
     }
@@ -529,12 +529,19 @@ export function installThreadTodoRuntime(params: {
       const resolvedReviewTurnId = completed.turnId
         ? registry.resolveReviewTurnId?.({ ...completed.identity, turnId: completed.turnId })
         : undefined;
-      if (reviewAutoFix.takeOnCompletion(completed.identity, completed.turnId, resolvedReviewTurnId) && review) {
-        reviewAutoFixDispatcher.onReviewLanded(review.id, completed.identity, resolvedReviewTurnId ?? completed.turnId);
+      const reviewTurnId = resolvedReviewTurnId ?? completed.turnId;
+      const fix = reviewAutoFix.takeOnCompletion(completed.identity, completed.turnId, resolvedReviewTurnId, (text, autoFix) => {
+        if (review) reviewAutoFixDispatcher.onSuccessfulReview(review, reviewTurnId, text, autoFix);
+      });
+      if (fix && review) {
+        reviewAutoFixDispatcher.onReviewLanded(review.id, completed.identity, reviewTurnId);
       }
     }
     const autoFixQueue = reviewAutoFixQueueEvent(event);
     if (autoFixQueue) {
+      reviewAutoFixDispatcher.onFixQueue(
+        autoFixQueue.thread, autoFixQueue.reviewId, autoFixQueue.status, autoFixQueue.terminalStatus,
+      );
       reviewAutoFixRuns.record(autoFixQueue.thread, autoFixQueue.reviewId, {
         kind: "queue", status: autoFixQueue.status, at: Date.now(),
         ...(autoFixQueue.errorMessage ? { errorMessage: autoFixQueue.errorMessage } : {}),
@@ -1408,11 +1415,12 @@ function reviewAutoFixQueueEvent(event: AgentEvent): {
   thread: { backend: AppServerBackendKind; threadId: string };
   reviewId: string;
   status: string;
+  terminalStatus?: string;
   errorMessage?: string;
 } | undefined {
   if (event.notification.method !== "thread/turnQueue/updated") return undefined;
   const params = event.notification.params as {
-    threadId?: unknown; status?: unknown; errorMessage?: unknown;
+    threadId?: unknown; status?: unknown; errorMessage?: unknown; terminalStatus?: unknown;
     messageOrigin?: AppServerThreadMessageOrigin;
   };
   const reviewId = params.messageOrigin?.reviewAutoFix?.reviewId;
@@ -1421,6 +1429,7 @@ function reviewAutoFixQueueEvent(event: AgentEvent): {
     thread: { backend: event.backend, threadId: params.threadId },
     reviewId,
     status: params.status,
+    ...(typeof params.terminalStatus === "string" ? { terminalStatus: params.terminalStatus } : {}),
     ...(typeof params.errorMessage === "string" ? { errorMessage: params.errorMessage } : {}),
   };
 }

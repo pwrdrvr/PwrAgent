@@ -957,6 +957,7 @@ export type AgentAntigravityReviewAccess = {
 };
 
 export type PendingReviewStartRecord = {
+  continuation?: string;
   agentRequestKey?: string;
   agentAntigravityAccess?: AgentAntigravityReviewAccess;
   turnAttribution?: ReturnType<typeof delegatedTurnAttribution>;

@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import {
+  ReviewAutoFixArming,
   ReviewAutoFixDispatcher,
   ReviewAutoFixRuns,
 } from "../thread-reviews/review-auto-fix";
@@ -41,6 +42,90 @@ function makeReview(id: string, open = true): ThreadReview {
  * Dispatch suspensions always return to zero.
  */
 describe("review auto-fix dispatcher", () => {
+  // The next user step belongs to the last successful turn in the chain.
+  for (const findings of [false, true]) {
+    it(`resumes once after ${findings ? "the matching fix" : "a clean review"} succeeds`, async () => {
+      const review = makeReview("review");
+      if (!findings) review.items = [];
+      const sends: string[] = [];
+      const dispatcher = new ReviewAutoFixDispatcher({
+        getReview: () => review,
+        isThreadArchived: () => false,
+        submitTurn: async (request) => { sends.push(request.messageOrigin.reviewAutoFix ? "fix" : request.input[0].text); },
+        submitTurnIfIdle: async () => { throw new Error("unexpected idle admission"); },
+        recordRun: () => {},
+      });
+      const arming = new ReviewAutoFixArming();
+      const start = arming.starting(THREAD, "auto-fix", "Make a PR");
+      start.accepted("review-turn");
+      const land = () => arming.takeOnCompletion(THREAD, "review-turn", undefined,
+        (text, fix) => dispatcher.onSuccessfulReview(review, "review-turn", text, fix));
+      land();
+      land();
+      expect(sends).toEqual([]);
+      arming.turnEnded(THREAD, "review-turn", true);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(sends).toEqual(findings ? ["fix"] : ["Make a PR"]);
+      dispatcher.onFixQueue(THREAD, "other", "terminal", "turn/completed");
+      dispatcher.onFixQueue(THREAD, review.id, "started");
+      expect(sends).toEqual(findings ? ["fix"] : ["Make a PR"]);
+      dispatcher.onFixQueue(THREAD, review.id, "terminal", "turn/completed");
+      dispatcher.onFixQueue(THREAD, review.id, "terminal", "turn/completed");
+      expect(sends).toEqual(findings ? ["fix", "Make a PR"] : ["Make a PR"]);
+      dispatcher.dispose();
+    });
+  }
+
+  it("ignores a stale artifact before acceptance and resumes a wait review without fixing", () => {
+    const arming = new ReviewAutoFixArming();
+    const start = arming.starting(THREAD, "wait", "report findings");
+    const sends: string[] = [];
+    arming.takeOnCompletion(THREAD, "stale", undefined, () => sends.push("stale"));
+    start.accepted("current");
+    arming.takeOnCompletion(THREAD, "current", undefined, (text, fix) => sends.push(fix ? "fix" : text));
+    arming.turnEnded(THREAD, "current", true);
+    arming.turnEnded(THREAD, "current", true);
+    expect(sends).toEqual(["report findings"]);
+  });
+
+  it("models late acknowledgements, failed turns and duplicate queue outcomes", async () => {
+    for (const late of [true, false]) {
+      for (const outcome of ["refused", "failed", "cancelled", "turn/failed", "turn/cancelled", "turn/completed"]) {
+        const sends: string[] = [];
+        const review = makeReview("tracked");
+        const dispatcher = new ReviewAutoFixDispatcher({
+          getReview: () => review,
+          isThreadArchived: () => false,
+          submitTurn: async ({ messageOrigin, input }) => {
+            if (!messageOrigin.reviewAutoFix) {
+              sends.push(input[0].text);
+              return;
+            }
+            sends.push("fix");
+            // Even a terminal published during admission must be consumed once.
+            dispatcher.onFixQueue(THREAD, review.id, outcome === "cancelled" ? "cancelled" : "terminal", outcome);
+            dispatcher.onFixQueue(THREAD, review.id, "terminal", "turn/completed");
+          },
+          submitTurnIfIdle: async () => { throw new Error("unexpected idle admission"); },
+          recordRun: () => {},
+        });
+        const arming = new ReviewAutoFixArming();
+        const start = arming.starting(THREAD, "auto-fix", "resume");
+        const settle = () => outcome === "refused" ? start.refused() : start.accepted("review");
+        if (!late) settle();
+        arming.takeOnCompletion(THREAD, "review", undefined,
+          (text, fix) => dispatcher.onSuccessfulReview(review, "review", text, fix));
+        arming.turnEnded(THREAD, "review", outcome !== "failed");
+        if (late) settle();
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        const expected = outcome === "refused" || outcome === "failed" ? []
+          : outcome === "turn/completed" ? ["fix", "resume"] : ["fix"];
+        expect({ late, outcome, sends }).toEqual({ late, outcome, sends: expected });
+        dispatcher.dispose();
+      }
+    }
+  });
+
   it("retries only the review with unavailable evidence without a PR update", async () => {
     const unavailable = makeReview("unavailable");
     const held = { ...makeReview("held"), threadId: "other-owner" };

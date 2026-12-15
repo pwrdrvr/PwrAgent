@@ -53,6 +53,58 @@ const findings = {
 describe("review Auto-fix handoff", () => {
   afterEach(() => vi.restoreAllMocks());
 
+  it.each([false, true])("continues the tool request after the final successful turn (findings=%s)", async (hasFindings) => {
+    const temp = createTempStateDb("pwragent-review-continuation-");
+    db = StateDb.open(temp.dbPath);
+    const client = new MockBackendClient({
+      initializeResult: { methods: ["turn/start", "review/start"] },
+      startTurnResults: (hasFindings ? ["repair", "resume"] : ["resume"]).map((turnId) => ({
+        threadId: thread.threadId, turnId,
+      })),
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient: client, overlayStore: createOverlayStoreMock(), threadTitleGenerationService: null,
+    });
+    try {
+      installThreadTodoRuntime({
+        registry, broadcast: () => {}, listProjects: async () => [], readDefaultMergeMethod: () => "squash",
+        feed: { loadOwners: async () => [], managedThreadKeys: () => new Set(), onDelta: () => {} },
+        readReviewStackHold: async () => undefined,
+      });
+      await client.emit({ method: "turn/started",
+        params: { threadId: thread.threadId, turnId: "request", turn: { id: "request" } } });
+      const result = await registry["performServerRequest"]("codex", {
+        method: "item/tool/call",
+        params: { threadId: thread.threadId, turnId: "request", callId: "review", requestId: "review",
+          namespace: "pwragent", tool: "start_review",
+          arguments: { target: { type: "uncommittedChanges" }, runMode: "codex-sub-agent",
+            afterReview: "auto-fix", continuation: "Make a PR" } },
+      });
+      expect(result).toMatchObject({ success: true });
+      await client.emit(completed("request"));
+      await vi.waitFor(() => expect(readReviewAutoFixStatus(thread).armedTurnIds).toEqual([reviewTurnId]));
+      const artifact = structuredClone(findings);
+      if (!hasFindings) artifact.params.item.reviewOutput.findings = [];
+      await client.emit(artifact);
+      expect(client.startTurnCalls).toHaveLength(0);
+      await client.emit(completed(reviewTurnId));
+      if (hasFindings) {
+        await vi.waitFor(() => expect(client.startTurnCalls).toHaveLength(1));
+        expect(client.startTurnCalls[0]?.input[0]).toMatchObject({ text: expect.stringContaining("Preserve the draft") });
+        await client.emit(completed("repair"));
+      }
+      await vi.waitFor(() => expect(client.startTurnCalls).toHaveLength(hasFindings ? 2 : 1));
+      expect(client.startTurnCalls.at(-1)?.input[0]).toMatchObject({ text: "Make a PR" });
+      await client.emit(completed("resume"));
+    } finally {
+      resetThreadTodoServiceForTests();
+      resetReviewAutoFixArmingForTests();
+      await registry.close();
+      db.close();
+      removeTempStateDbDir(temp.tempDir);
+    }
+  });
+
   it("checks concurrent requests and retries against the actor but currently runs the one repair as owner automation", async () => {
     const f = await messagingAccessHarness();
     db = f.db;

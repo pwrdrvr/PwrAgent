@@ -240,10 +240,13 @@ export const START_REVIEW_REQUEST_AGENT_TOOL_POLICY = {
   fastMode: "tool_arg",
 } as const satisfies Record<keyof StartReviewRequest, StartReviewRequestAgentToolFieldPolicy>;
 
-export type StartReviewToolArgKey = {
+type ReviewRequestArgKey = {
   [K in keyof typeof START_REVIEW_REQUEST_AGENT_TOOL_POLICY]:
     (typeof START_REVIEW_REQUEST_AGENT_TOOL_POLICY)[K] extends "tool_arg" ? K : never;
 }[keyof typeof START_REVIEW_REQUEST_AGENT_TOOL_POLICY];
+
+// Continuation belongs to the calling thread, never to the reviewer.
+export type StartReviewToolArgKey = ReviewRequestArgKey | "continuation";
 
 export const START_REVIEW_TOOL_ARG_KEYS = (
   Object.entries(START_REVIEW_REQUEST_AGENT_TOOL_POLICY) as Array<
@@ -251,7 +254,8 @@ export const START_REVIEW_TOOL_ARG_KEYS = (
   >
 )
   .filter(([, policy]) => policy === "tool_arg")
-  .map(([key]) => key) as readonly StartReviewToolArgKey[];
+  .map<StartReviewToolArgKey>(([key]) => key as ReviewRequestArgKey)
+  .concat("continuation") as readonly StartReviewToolArgKey[];
 
 /**
  * Exhaustive classification of every `AppServerReviewTarget["type"]` variant
@@ -272,7 +276,7 @@ export const START_REVIEW_TARGET_TYPES = Object.keys(
   START_REVIEW_TARGET_AGENT_TOOL_POLICY,
 ) as readonly AppServerReviewTarget["type"][];
 
-export type StartReviewToolArgs = Pick<StartReviewRequest, StartReviewToolArgKey>;
+export type StartReviewToolArgs = Pick<StartReviewRequest, ReviewRequestArgKey> & { continuation?: string };
 
 export type MoveThreadWorkspaceToolArgs = {
   /**
@@ -623,6 +627,7 @@ export type SteerThreadResult = {
 };
 
 export type StartReviewToolResult = {
+  continuation?: string;
   backend: AppServerBackendKind;
   threadId: ThreadIdentifier;
   pendingReviewId: string;
