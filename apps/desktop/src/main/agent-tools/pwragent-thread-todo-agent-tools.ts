@@ -870,7 +870,7 @@ function inputSchemaForOperation(
               },
               backend: {
                 type: "string",
-                description: "start_thread only: registered destination backend id from list_instance_projects, such as claude or acp:kimi. Omit to inherit this thread's provider. An explicit provider proposal overrides remembered dispatch settings. The operator can still pick settings on the card.",
+                description: "start_thread only: registered destination backend id from list_instance_projects, such as claude, acp:kimi, or acp:opencode. Omit to inherit this thread's provider. An explicit provider proposal overrides remembered dispatch settings. The operator can still pick settings on the card.",
               },
               model: {
                 type: "string",

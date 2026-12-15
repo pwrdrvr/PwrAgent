@@ -16,14 +16,17 @@ function startableProviders(backends: readonly BackendSummary[]): BackendSummary
   return backends.filter((backend) => backend.available && backend.capabilities.createThread);
 }
 
-/** The catalog a provider entry offers: a Codex entry lists only its own provider's models. */
+/** The catalog a provider entry offers: a Codex or OpenCode entry lists only its own provider's models. */
 function entryModels(settings: NavigationLaunchpadDefaults, backends: readonly BackendSummary[]): readonly BackendModelOption[] {
   const summary = backends.find((backend) => backend.kind === settings.backend);
-  if (settings.backend !== "codex") return summary?.launchpadOptions?.models ?? [];
+  if (settings.backend !== "codex" && settings.backend !== "acp:opencode") {
+    return summary?.launchpadOptions?.models ?? [];
+  }
   const key = navigationLaunchpadProviderKey(settings);
-  return buildProviderPickerEntries(startableProviders(backends)).find((entry) => entry.value === key)?.models
-    ?? summary?.launchpadOptions?.models
-    ?? [];
+  const entry = buildProviderPickerEntries(startableProviders(backends)).find((candidate) => candidate.value === key);
+  if (entry) return entry.models;
+  if (settings.backend === "acp:opencode" && key !== "acp:opencode") return [];
+  return summary?.launchpadOptions?.models ?? [];
 }
 
 function effortsFor(
@@ -117,7 +120,19 @@ export function factoryBriefModelSettings(params: {
           onChange: (value: string) => {
             if (value === providerValue) return;
             const picked = parseProviderPickerValue(value);
-            onPatch({ backend: picked.backend, codexModelProviderId: picked.codexModelProviderId });
+            const pickedEntry = entries.find((candidate) => candidate.value === value);
+            const rememberedOpenCodeModel = picked.backend === "acp:opencode"
+              ? findModelOption(pickedEntry?.models ?? [], settings.providerSettings?.[value]?.model)?.id
+              : undefined;
+            const openCodeModel = picked.backend === "acp:opencode"
+              ? rememberedOpenCodeModel
+                ?? (pickedEntry?.models.find((candidate) => candidate.current) ?? pickedEntry?.models[0])?.id
+              : undefined;
+            onPatch({
+              backend: picked.backend,
+              codexModelProviderId: picked.codexModelProviderId,
+              ...(openCodeModel ? { model: openCodeModel } : {}),
+            });
           },
         },
       } : {}),
@@ -127,7 +142,9 @@ export function factoryBriefModelSettings(params: {
       label: modelLabel,
       kind: settings.backend,
       models,
-      ...(settings.backend === "codex" ? { thread: { model: settings.model } } : {}),
+      ...(settings.backend === "codex" || settings.backend === "acp:opencode"
+        ? { thread: { model: settings.model } }
+        : {}),
       leadingOptions: absent && settings.model
         ? [{
             value: settings.model,

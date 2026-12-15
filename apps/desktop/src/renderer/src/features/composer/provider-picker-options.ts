@@ -1,6 +1,8 @@
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import {
   describeCodexModelProviderEntry,
+  describeOpenCodeModelProviderEntry,
+  formatOpenCodeProviderLabel,
   partitionProviderPickerEntries,
   type ProviderPickerEntry,
 } from "@pwragent/shared/provider-picker";
@@ -11,13 +13,21 @@ function providerPickerOption(
   entry: ProviderPickerEntry,
   backends: BackendSummary[] | undefined,
 ): ComposerDropdownOption {
-  return entry.codexModelProviderId
-    ? {
+  if (entry.codexModelProviderId) {
+    return {
       label: entry.label ?? entry.codexModelProviderId,
       value: entry.value,
       ...describeCodexModelProviderEntry(entry),
-    }
-    : { label: formatBackendLabel(entry.backend, backends), value: entry.value };
+    };
+  }
+  if (entry.openCodeProviderId) {
+    return {
+      label: entry.label ?? formatOpenCodeProviderLabel(entry.openCodeProviderId),
+      value: entry.value,
+      ...describeOpenCodeModelProviderEntry(entry),
+    };
+  }
+  return { label: formatBackendLabel(entry.backend, backends), value: entry.value };
 }
 
 /**

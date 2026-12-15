@@ -50,11 +50,15 @@ async function runSequence(name, steps) {
 }
 
 async function runModelBenchmark() {
+  const openCodeNativeBin = `${modelRuntimeDir}/node_modules/opencode-linux-x64/bin/opencode`;
   const env = {
     PWRAGENT_MODEL_BENCH_CODEX: `${modelRuntimeDir}/node_modules/.bin/codex`,
     PWRAGENT_MODEL_BENCH_AGY: `${modelRuntimeDir}/agy`,
     PWRAGENT_MODEL_BENCH_GEMINI: `${modelRuntimeDir}/node_modules/.bin/gemini`,
     PWRAGENT_MODEL_BENCH_KIMI: `${modelRuntimeDir}/node_modules/.bin/kimi`,
+    PWRAGENT_MODEL_BENCH_OPENCODE: existsSync(openCodeNativeBin)
+      ? openCodeNativeBin
+      : `${modelRuntimeDir}/node_modules/.bin/opencode`,
     PWRAGENT_MODEL_BENCH_RESULT: `${process.env.RUNNER_TEMP}/model-request-result.json`,
     PWRAGENT_MODEL_BENCH_MCP_RESULT: `${process.env.RUNNER_TEMP}/model-request-mcp-result.json`,
     PWRAGENT_MODEL_BENCH_WIRE_RESULT: `${process.env.RUNNER_TEMP}/model-request-five-turn.jsonl`,

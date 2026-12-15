@@ -1,5 +1,8 @@
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
-import type { AcpAgentSettingsEntry } from "@pwragent/shared/contracts/backend";
+import type {
+  AcpAgentSettingsEntry,
+  OpenCodeModelProviderCatalogState,
+} from "@pwragent/shared/contracts/backend";
 import type {
   DesktopSettingsSnapshot,
   DesktopSettingsValue,
@@ -88,6 +91,15 @@ export function AcpAgentsSettings(props: {
   ) => Promise<boolean>;
   /** Optional provider-specific automation policy extension slot. */
   renderAutomationPolicyExtension?: ProviderAutomationPolicyExtensionRenderer;
+  /** OpenCode-only: catalog state for Setup's Providers step. */
+  openCodeProviders?: readonly OpenCodeModelProviderCatalogState[];
+  openCodeTokenMiserEnabled?: boolean;
+  openCodeModelCount?: number;
+  onAddOpenCodeProvider?: () => void;
+  onAddOpenCodeApiKey?: () => void;
+  onReplaceOpenCodeKey?: (provider: OpenCodeModelProviderCatalogState) => void;
+  /** Called alongside `Check again` on OpenCode to also refresh provider model catalogs. */
+  onRefreshOpenCodeProviders?: () => Promise<void>;
   /** The focused screen's other sections, shown between the Setup
    *  checklist and the agent's runtime details. Only with `only`. */
   children?: ReactNode;
@@ -165,7 +177,13 @@ export function AcpAgentsSettings(props: {
     setChecking(true);
     setCheckError(undefined);
     try {
-      if (!await refresh(true, true)) {
+      const [ok] = await Promise.all([
+        refresh(true, true),
+        props.only === "opencode" && props.onRefreshOpenCodeProviders
+          ? props.onRefreshOpenCodeProviders().catch(() => undefined)
+          : Promise.resolve(),
+      ]);
+      if (!ok) {
         setCheckError("PwrAgent couldn't check this agent. Try again.");
       }
     } finally {
@@ -185,6 +203,12 @@ export function AcpAgentsSettings(props: {
           busy={props.saving === true || props.catalogRefreshing === true}
           checking={checking || refreshing}
           checkError={checkError}
+          openCodeProviders={props.openCodeProviders}
+          openCodeTokenMiserEnabled={props.openCodeTokenMiserEnabled}
+          openCodeModelCount={props.openCodeModelCount}
+          onAddOpenCodeProvider={props.onAddOpenCodeProvider}
+          onAddOpenCodeApiKey={props.onAddOpenCodeApiKey}
+          onReplaceOpenCodeKey={props.onReplaceOpenCodeKey}
           onCheck={() => void checkFocused()}
           onEnable={props.onEnabledChange
             ? async () => {

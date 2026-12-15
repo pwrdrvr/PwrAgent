@@ -108,6 +108,46 @@ export type CodexPreToolUseHookOutput = {
   };
 };
 
+export type OpenCodePreToolUseHookOutput = {
+  command?: string;
+};
+
+export function parseOpenCodePreToolUsePayload(payload: unknown): {
+  sessionId: string;
+  toolUseId: string;
+  toolName: string;
+  command: string;
+} | undefined {
+  if (!payload || typeof payload !== "object") return undefined;
+  const record = payload as Record<string, unknown>;
+  const toolName = typeof record.tool === "string" ? record.tool.trim() : "";
+  if (toolName !== "bash") return undefined;
+  const sessionId = typeof record.sessionID === "string" ? record.sessionID.trim() : "";
+  const toolUseId = typeof record.callID === "string" ? record.callID.trim() : "";
+  const command = typeof record.command === "string" ? record.command : "";
+  if (!sessionId || !toolUseId || !command) return undefined;
+  return { sessionId, toolUseId, toolName, command };
+}
+
+export function parseOpenCodePostToolUsePayload(payload: unknown): {
+  sessionId: string;
+  toolUseId: string;
+  output: string;
+} | undefined {
+  if (!payload || typeof payload !== "object") return undefined;
+  const record = payload as Record<string, unknown>;
+  const toolName = typeof record.tool === "string" ? record.tool.trim() : "";
+  if (toolName !== "bash") return undefined;
+  const sessionId = typeof record.sessionID === "string" ? record.sessionID.trim() : "";
+  const toolUseId = typeof record.callID === "string" ? record.callID.trim() : "";
+  if (!sessionId || !toolUseId) return undefined;
+  return {
+    sessionId,
+    toolUseId,
+    output: typeof record.output === "string" ? record.output : "",
+  };
+}
+
 export function parseCodexPreToolUsePayload(payload: unknown): {
   threadId: string;
   turnId: string;
@@ -236,6 +276,12 @@ export class TokenMiserHookBridge {
       handleAntigravityPreToolUse?: (
         payload: unknown,
       ) => Promise<AntigravityPreToolUseHookOutput>;
+      handleOpenCodePreToolUse?: (
+        payload: unknown,
+      ) => Promise<OpenCodePreToolUseHookOutput | undefined>;
+      handleOpenCodePostToolUse?: (
+        payload: unknown,
+      ) => Promise<void>;
       handleCodexPreToolUse?: (
         payload: unknown,
       ) => Promise<CodexPreToolUseHookOutput | undefined>;
@@ -400,6 +446,14 @@ export class TokenMiserHookBridge {
       await this.handleAntigravityPreToolUseRequest(request, response);
       return;
     }
+    if (request.url === "/v1/opencode/pre-tool-use") {
+      await this.handleOpenCodePreToolUseRequest(request, response);
+      return;
+    }
+    if (request.url === "/v1/opencode/post-tool-use") {
+      await this.handleOpenCodePostToolUseRequest(request, response);
+      return;
+    }
     if (request.url === "/v1/codex/pre-tool-use") {
       await this.handleCodexPreToolUseRequest(request, response);
       return;
@@ -560,6 +614,42 @@ export class TokenMiserHookBridge {
     } catch (error) {
       const status = error instanceof RequestTooLargeError ? 413 : 200;
       sendJson(response, status, { hookOutput: { decision: "ask" } });
+    }
+  }
+
+  private async handleOpenCodePreToolUseRequest(
+    request: IncomingMessage,
+    response: ServerResponse,
+  ): Promise<void> {
+    try {
+      const body = await readBody(request);
+      const payload: unknown = JSON.parse(body);
+      const hookOutput = this.options.handleOpenCodePreToolUse
+        ? await this.options.handleOpenCodePreToolUse(payload)
+            .catch((): undefined => undefined)
+        : undefined;
+      sendJson(response, 200, { hookOutput: hookOutput ?? null });
+    } catch (error) {
+      const status = error instanceof RequestTooLargeError ? 413 : 200;
+      sendJson(response, status, { hookOutput: null });
+    }
+  }
+
+  private async handleOpenCodePostToolUseRequest(
+    request: IncomingMessage,
+    response: ServerResponse,
+  ): Promise<void> {
+    try {
+      const body = await readBody(request);
+      const payload: unknown = JSON.parse(body);
+      if (this.options.handleOpenCodePostToolUse) {
+        await this.options.handleOpenCodePostToolUse(payload)
+          .catch(() => undefined);
+      }
+      sendJson(response, 200, { hookOutput: null });
+    } catch (error) {
+      const status = error instanceof RequestTooLargeError ? 413 : 200;
+      sendJson(response, status, { hookOutput: null });
     }
   }
 
@@ -859,6 +949,7 @@ function sendJson(
       | TokenMiserHookOutput
       | AntigravityPreToolUseHookOutput
       | CodexPreToolUseHookOutput
+      | OpenCodePreToolUseHookOutput
       | null;
     replacement?: TokenMiserCodeModeReductionOutput["replacement"];
     response_id?: string;

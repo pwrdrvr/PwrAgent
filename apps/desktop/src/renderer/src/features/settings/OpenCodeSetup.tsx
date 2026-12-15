@@ -128,7 +128,7 @@ export function OpenCodeSetup(props: {
         layout="stacked"
         label="Runtime"
         fieldId={OPENCODE_RUNTIME_FIELD_ID}
-        sub="PwrAgent downloads OpenCode's official native binary from npm, verifies its SHA-512 checksum and version, and passes configured OpenAI-compatible providers and API keys over Chat Completions without writing keys to disk."
+        sub="OpenCode’s official build, installed and updated by PwrAgent."
         error={progress?.phase === "failed" ? undefined : runtimeError ?? checkError}
         control={
           <div className="settings-paths">

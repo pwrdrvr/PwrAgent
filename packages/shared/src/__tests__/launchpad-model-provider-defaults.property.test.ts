@@ -168,4 +168,106 @@ describe("launchpad model-provider isolation", () => {
       expect(normalizeModelProviderDefaults(result)).toEqual(result);
     }));
   });
+
+  it("isolates OpenCode OC <name> provider settings across arbitrary switching sequences", () => {
+    fc.assert(
+      fc.property(
+        fc.array(
+          fc.record({
+            key: fc.constantFrom(
+              "acp:opencode",
+              "opencode-provider:refuseless",
+              "opencode-provider:mathos",
+            ),
+            modelIndex: fc.integer({ min: 0, max: 2 }),
+            effort,
+            access,
+          }),
+          { minLength: 1, maxLength: 20, size: "max" },
+        ),
+        (steps) => {
+          let launchpad: NavigationLaunchpadDefaults = {
+            backend: "acp:opencode",
+            model: "opencode/big-pickle",
+            reasoningEffort: "low",
+            executionMode: "default",
+          };
+          const memory = new Map<
+            string,
+            { model: string; reasoningEffort: string; executionMode: string }
+          >([
+            [
+              "acp:opencode",
+              { model: "opencode/big-pickle", reasoningEffort: "low", executionMode: "default" },
+            ],
+          ]);
+          for (const step of steps) {
+            const id = step.key === "acp:opencode"
+              ? undefined
+              : step.key.slice("opencode-provider:".length);
+            const targetModel = id
+              ? `${id}/model-${step.modelIndex}`
+              : `opencode/model-${step.modelIndex}`;
+            const saved = memory.get(step.key);
+            launchpad = applyNavigationLaunchpadProviderSettingsPatch(launchpad, {
+              backend: "acp:opencode",
+              model: saved?.model ?? targetModel,
+            });
+            expect(navigationLaunchpadProviderKey(launchpad)).toBe(step.key);
+            if (saved) {
+              expect(launchpad.model).toBe(saved.model);
+              expect(launchpad.reasoningEffort).toBe(saved.reasoningEffort);
+              expect(launchpad.executionMode).toBe(saved.executionMode);
+            }
+            launchpad = applyNavigationLaunchpadProviderSettingsPatch(launchpad, {
+              model: targetModel,
+              reasoningEffort: step.effort,
+              executionMode: step.access,
+            });
+            memory.set(step.key, {
+              model: targetModel,
+              reasoningEffort: step.effort,
+              executionMode: step.access,
+            });
+          }
+        },
+      ),
+    );
+  });
+
+  it("preserves OpenCode OC <name> defaults when filing inactive provider patches and files non-model opencode-provider patches under that provider", () => {
+    fc.assert(
+      fc.property(
+        fc.constantFrom("refuseless", "mathos"),
+        effort,
+        access,
+        fc.constantFrom("claude", "codex", "opencode-provider:other"),
+        (activeId, targetEffort, targetAccess, inactiveProvider) => {
+          const activeDefaults: NavigationLaunchpadDefaults = {
+            backend: "acp:opencode",
+            model: `${activeId}/model-1`,
+            reasoningEffort: "low",
+            executionMode: "default",
+          };
+          const filedOther = applyNavigationLaunchpadDefaultsPatch(
+            activeDefaults,
+            { executionMode: targetAccess, reasoningEffort: targetEffort },
+            inactiveProvider,
+          );
+          expect(navigationLaunchpadProviderKey(filedOther)).toBe(`opencode-provider:${activeId}`);
+          expect(filedOther.model).toBe(`${activeId}/model-1`);
+          expect(filedOther.executionMode).toBe("default");
+          expect(filedOther.reasoningEffort).toBe("low");
+          expect(filedOther.providerSettings?.[inactiveProvider]).toMatchObject({
+            executionMode: targetAccess,
+            reasoningEffort: targetEffort,
+          });
+          // Filing a non-model patch for an inactive opencode-provider:* must never pollute bare acp:opencode.
+          if (inactiveProvider.startsWith("opencode-provider:")) {
+            expect(filedOther.providerSettings?.["acp:opencode"]).toBeUndefined();
+          }
+        },
+      ),
+    );
+  });
 });

@@ -26,6 +26,7 @@ const STATE_MARK: Partial<Record<HarnessSetupStepState, string>> = {
  */
 export function HarnessSetupChecklist(props: {
   providerName: string;
+  description?: string;
   status: HarnessSetupStatus;
   /** Controls for a step while it is current: its button, command, note. */
   controls?: Partial<Record<HarnessSetupStepId, ReactNode>>;
@@ -62,7 +63,7 @@ export function HarnessSetupChecklist(props: {
     <SettingsSection
       title="Setup"
       sectionId="setup"
-      description="Runtime, then account, then ready for new threads."
+      description={props.description ?? "Runtime, then account, then ready for new threads."}
       chip={status.label}
       chipKind={status.tone}
     >

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type {
   AcpAgentSettingsEntry,
   BackendSummary,
+  OpenCodeModelProviderCatalogState,
 } from "@pwragent/shared/contracts/backend";
 import type { DesktopSettingsSnapshot } from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../lib/desktop-api";
@@ -15,6 +16,7 @@ import {
   acpSetupStatus,
   claudeSetupStatus,
   codexSetupStatus,
+  isOpenCodeProviderHttpError,
 } from "./harness-setup-status";
 import { HarnessSetupChecklist, revealSettingsField } from "./HarnessSetupChecklist";
 import { ManagedRuntimeProgressStrip } from "./ManagedRuntimeProgress";
@@ -37,6 +39,7 @@ import { OPENCODE_RUNTIME_FIELD_ID } from "./OpenCodeSetup";
 export const CODEX_PATH_FIELD_ID = "settings-codex-path";
 export const CODEX_AUTH_PROFILE_FIELD_ID = "settings-codex-auth-profile";
 export { CLAUDE_SIGN_IN_FIELD_ID } from "./ClaudeSignInMethod";
+export const OPENCODE_MODEL_PROVIDERS_SECTION_ID = "settings-opencode-model-providers";
 export const acpPathsFieldId = (registryId: string) => `settings-acp-${registryId}-paths`;
 export const acpManualPathFieldId = (registryId: string) => `settings-acp-${registryId}-manual-path`;
 
@@ -444,12 +447,32 @@ export function AcpSetupChecklist(props: {
   busy?: boolean;
   checking?: boolean;
   checkError?: string;
+  openCodeProviders?: readonly OpenCodeModelProviderCatalogState[];
+  openCodeTokenMiserEnabled?: boolean;
+  openCodeModelCount?: number;
+  onAddOpenCodeProvider?: () => void;
+  onAddOpenCodeApiKey?: () => void;
+  onReplaceOpenCodeKey?: (provider: OpenCodeModelProviderCatalogState) => void;
   onCheck: () => void;
   onEnable?: () => Promise<void>;
 }) {
   const launch = useGuidedSetupLauncher();
   const { entry, registryId } = props;
-  const status = acpSetupStatus(entry, { enabled: props.enabled });
+  const isOpenCode = registryId === "opencode";
+  const status = acpSetupStatus(entry, {
+    enabled: props.enabled,
+    registryId,
+    ...(isOpenCode
+      ? {
+          openCodeProviders: props.openCodeProviders,
+          openCodeTokenMiserEnabled: props.openCodeTokenMiserEnabled,
+          openCodeModelCount: props.openCodeModelCount,
+        }
+      : {}),
+  });
+  const firstFailingOpenCodeProvider = isOpenCode
+    ? props.openCodeProviders?.find(isOpenCodeProviderHttpError)
+    : undefined;
   const [enabling, setEnabling] = useState(false);
   const busy = props.busy === true || props.checking === true || enabling;
   const wizardAgent = guidedAgent(registryId);
@@ -468,6 +491,7 @@ export function AcpSetupChecklist(props: {
   return (
     <HarnessSetupChecklist
       providerName={props.name}
+      description={isOpenCode ? "Runtime, then providers, then ready for new threads." : undefined}
       status={status}
       checkedAt={entry?.lastDiscoveredAt}
       checking={props.checking}
@@ -478,8 +502,14 @@ export function AcpSetupChecklist(props: {
         status.action === "check"
         || status.action === "terminal-sign-in"
         || status.action === "tui-sign-in"
+        || status.action === "replace-key"
       }
-      onChange={{ runtime: () => revealSettingsField(acpPathsFieldId(registryId)) }}
+      onChange={{
+        runtime: () => revealSettingsField(acpPathsFieldId(registryId)),
+        ...(isOpenCode
+          ? { providers: () => revealSettingsField(OPENCODE_MODEL_PROVIDERS_SECTION_ID) }
+          : {}),
+      }}
       controls={{
         enable: props.onEnable ? (
           <div className="settings-inline-actions">
@@ -536,6 +566,48 @@ export function AcpSetupChecklist(props: {
             </button>
           </div>
         ),
+        providers: status.action === "add-provider" ? (
+          <div className="settings-inline-actions">
+            {props.onAddOpenCodeProvider ? (
+              <button
+                type="button"
+                className="button button--primary"
+                disabled={busy}
+                onClick={props.onAddOpenCodeProvider}
+              >
+                Add provider
+              </button>
+            ) : null}
+            {props.onAddOpenCodeApiKey ? (
+              <button
+                type="button"
+                className="button button--secondary"
+                disabled={busy}
+                onClick={props.onAddOpenCodeApiKey}
+              >
+                Add API key…
+              </button>
+            ) : null}
+          </div>
+        ) : status.action === "replace-key" ? (
+          <div className="settings-inline-actions">
+            {firstFailingOpenCodeProvider && props.onReplaceOpenCodeKey ? (
+              <button
+                type="button"
+                className="button button--primary"
+                disabled={busy}
+                onClick={() => props.onReplaceOpenCodeKey?.(firstFailingOpenCodeProvider)}
+              >
+                Replace key…
+              </button>
+            ) : null}
+            <button type="button" className="button button--secondary" disabled={busy} onClick={props.onCheck}>
+              {props.checking ? "Checking…" : "Check again"}
+            </button>
+          </div>
+        ) : status.action === "check" ? (
+          <div className="settings-inline-actions">{checkButton}</div>
+        ) : undefined,
         account: status.action === "terminal-sign-in" && signInCommand ? (
           <>
             <SettingsCopyValue

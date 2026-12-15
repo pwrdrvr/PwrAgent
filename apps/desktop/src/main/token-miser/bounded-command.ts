@@ -165,7 +165,10 @@ export class BoundedCommandCapture {
   }
 
   observeIntent({ backend, federationTarget, notification }: AgentEvent, captureEnabled: () => boolean) {
-    if (federationTarget || (backend !== "codex" && backend !== "claude" && backend !== "acp:antigravity")) return;
+    if (
+      federationTarget
+      || (backend !== "codex" && backend !== "claude" && backend !== "acp:antigravity" && backend !== "acp:opencode")
+    ) return;
     if (notification.method === "turn/started") {
       if (this.closed || this.intents.size >= 256 || !captureEnabled()) return;
       const turnId = readRecord(notification.params.turn)?.id;
@@ -223,7 +226,7 @@ export class BoundedCommandCapture {
     const callerScope = scope(caller);
     const intent = this.intents.get(callerScope)?.text.trim() || undefined;
     if (!caller.turnId || process.platform === "win32" || !isCommand(command)
-      || !["acp:antigravity", "claude", "codex"].includes(caller.backend)
+      || !["acp:antigravity", "acp:opencode", "claude", "codex"].includes(caller.backend)
       || !await this.eligible(caller)) throw new Error("Bounded command unavailable for this turn or command.");
     if (this.closed || this.tickets.size + this.preparations.size >= 24) throw new Error("Capture unavailable or busy.");
     const lifetime = new AbortController();
@@ -281,7 +284,9 @@ export class BoundedCommandCapture {
     if (!this.tickets.size) return;
     const callerScope = scope(caller);
     const command = item.command;
-    const directShell = caller.backend === "claude" || caller.backend === "acp:antigravity"
+    const directShell = caller.backend === "claude"
+      || caller.backend === "acp:antigravity"
+      || caller.backend === "acp:opencode"
       ? command?.replace(CAPTURE_CD_PREFIX, "")
       : command;
     let loginShell: string | undefined;

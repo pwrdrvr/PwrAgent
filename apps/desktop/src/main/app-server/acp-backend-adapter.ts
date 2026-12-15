@@ -42,12 +42,18 @@ import {
   type BackendLaunchpadOptions,
   type BackendModelOption,
   type BackendSummary,
+  type OpenCodeModelProviderCatalogState,
+  type OpenCodeSkippedVaultKey,
 } from "@pwragent/shared/contracts/backend";
 import {
   type UsageLimitObservation,
   usageLimitProviderForBackend,
 } from "@pwragent/shared/contracts/usage-activity";
 import { isAcpBackendId } from "@pwragent/shared/contracts/navigation";
+import {
+  formatOpenCodeProviderLabel,
+  openCodeProviderIdOfModel,
+} from "@pwragent/shared/provider-picker";
 import { subAgentActivityChanges } from "@pwragent/shared/sub-agent-activity-lines";
 import type { AcpAgentStorage } from "@pwragent/owner-core/acp-storage";
 import { isBannedAcpRegistryId } from "../acp/acp-agent-allowlist";
@@ -165,6 +171,7 @@ import {
   AcpStdioJsonRpcTransport,
   buildAcpChildProcessEnv,
   type AntigravityTokenMiserHookConfig,
+  type OpenCodeTokenMiserHookConfig,
 } from "../acp/acp-stdio-transport";
 import type { OpenCodeRuntimeConfig } from "../acp/opencode-provider-config";
 import {
@@ -565,6 +572,11 @@ export type AcpBackendAdapterOptions = {
   resolveBaseEnv?: () => Promise<NodeJS.ProcessEnv | undefined> | NodeJS.ProcessEnv | undefined;
   /** Resolve secret-free OpenCode provider config + secret env vars at launch time. */
   resolveOpenCodeRuntimeConfig?: () => Promise<OpenCodeRuntimeConfig | undefined> | OpenCodeRuntimeConfig | undefined;
+  /** Resolve in-memory OpenCode provider catalog states and skipped vault keys for BackendSummary. */
+  resolveOpenCodeCatalogSummary?: () => {
+    openCodeModelProviders: OpenCodeModelProviderCatalogState[];
+    openCodeSkippedKeys: OpenCodeSkippedVaultKey[];
+  };
   readAntigravityUsage?: typeof readAntigravityUsage;
   antigravityUsageRoot?: string;
   resolveAntigravityUsageAccountKey?: () => string | undefined;
@@ -572,6 +584,7 @@ export type AcpBackendAdapterOptions = {
   quotaHoldStorage?: AcpQuotaHoldStorage;
   onQuotaHoldEntered?: (backend: AcpBackendId) => void;
   antigravityTokenMiserHook?: AntigravityTokenMiserHookConfig;
+  opencodeTokenMiserHook?: OpenCodeTokenMiserHookConfig;
   /**
    * Required so no caller can silently inherit machine-wide discovery.
    * Production passes `createLocalAcpAgentDiscovery(...)`; tests pass a stub.
@@ -1055,14 +1068,15 @@ function effectiveAcpAgentCapabilities(
     // PwrAgent owns managed review. Older discovery records can have a stale value.
     managedReview: catalog.managedReview,
     // Official Grok Build steers natively via `_x.ai/interject`.
-    // Antigravity 1.5.0+ steers natively through overlapping session/prompt;
-    // 1.4.x queues concurrent prompts instead.
+    // Antigravity 1.5.0+ and OpenCode steer natively through overlapping
+    // `session/prompt` calls; Antigravity 1.4.x queues concurrent prompts instead.
     steerTurn:
       (agent.registryId === "antigravity"
         && isAntigravitySteerableVersion(
           agent.runtimeCapabilities?.agentInfo?.version ?? agent.version,
         ))
-      || agent.registryId === "grok",
+      || agent.registryId === "grok"
+      || agent.registryId === "opencode",
     liveWorkspaceHandoff:
       configured.liveWorkspaceHandoff ||
       agent.runtimeCapabilities?.agentCapabilities?.loadSession === true,
@@ -1154,6 +1168,32 @@ function buildAcpExecutionModes(
   ];
 }
 
+function annotateOpenCodeModelOption(option: BackendModelOption): BackendModelOption {
+  const providerId = openCodeProviderIdOfModel(option.id);
+  const rawLabel = option.label?.trim();
+  let prefixLabel: string | undefined;
+  let cleanLabel = rawLabel;
+  if (rawLabel) {
+    const slash = rawLabel.indexOf("/");
+    if (slash > 0 && slash < rawLabel.length - 1) {
+      prefixLabel = rawLabel.slice(0, slash).trim() || undefined;
+      cleanLabel = rawLabel.slice(slash + 1).trim() || rawLabel;
+    }
+  }
+  if (!providerId) {
+    return cleanLabel && cleanLabel !== option.label
+      ? { ...option, label: cleanLabel }
+      : option;
+  }
+  const providerName = option.providerLabel?.trim() || prefixLabel || providerId;
+  return {
+    ...option,
+    ...(cleanLabel ? { label: cleanLabel } : {}),
+    providerId,
+    providerLabel: formatOpenCodeProviderLabel(providerName),
+  };
+}
+
 export function buildAcpLaunchpadOptions(
   runtimeCapabilities: BackendAcpRuntimeCapabilities | undefined,
   registryId?: string,
@@ -1196,7 +1236,10 @@ export function buildAcpLaunchpadOptions(
           ),
         }),
       ) ?? [];
-  const models = modelOptions.length > 0 ? modelOptions : configModelOption;
+  const rawModels = modelOptions.length > 0 ? modelOptions : configModelOption;
+  const models = registryId === "opencode"
+    ? rawModels.map(annotateOpenCodeModelOption)
+    : rawModels;
   return models.length > 0 ? { models } : undefined;
 }
 
@@ -1877,7 +1920,19 @@ export class AcpBackendAdapter {
           }
         : summary;
       const account = this.options.resolveQuotaAccountKey?.(agent.backendId);
-      summaries.push({ ...withStatus, ...this.quotaHolds.summary(agent.backendId, account) });
+      const openCodeCatalog = agent.registryId === "opencode"
+        ? this.options.resolveOpenCodeCatalogSummary?.()
+        : undefined;
+      summaries.push({
+        ...withStatus,
+        ...this.quotaHolds.summary(agent.backendId, account),
+        ...(openCodeCatalog?.openCodeModelProviders.length
+          ? { openCodeModelProviders: openCodeCatalog.openCodeModelProviders }
+          : {}),
+        ...(openCodeCatalog?.openCodeSkippedKeys.length
+          ? { openCodeSkippedKeys: openCodeCatalog.openCodeSkippedKeys }
+          : {}),
+      });
     }
     return summaries;
   }
@@ -3052,7 +3107,11 @@ export class AcpBackendAdapter {
     sessionId: string;
     text: string;
   }): Promise<{ delivery: "currentTurn" | "nextTurn" }> {
-    if (params.backend !== "acp:grok" && params.backend !== "acp:antigravity") {
+    if (
+      params.backend !== "acp:grok"
+      && params.backend !== "acp:antigravity"
+      && params.backend !== "acp:opencode"
+    ) {
       throw new Error(`ACP backend ${params.backend} does not support turn steering`);
     }
     const session = this.getSession(params.backend, params.sessionId);
@@ -3060,7 +3119,11 @@ export class AcpBackendAdapter {
       throw new Error(`ACP session not found: ${params.sessionId}`);
     }
     if (session.status !== "active") {
-      const label = params.backend === "acp:antigravity" ? "Antigravity" : "Grok";
+      const label = params.backend === "acp:antigravity"
+        ? "Antigravity"
+        : params.backend === "acp:opencode"
+          ? "OpenCode"
+          : "Grok";
       throw new Error(`The ${label} turn finished before steering was accepted`);
     }
     const owner = usesMultiSlotAccess(params.backend)
@@ -3075,7 +3138,9 @@ export class AcpBackendAdapter {
       throw new Error(
         params.backend === "acp:antigravity"
           ? "Installed Antigravity CLI does not support turn steering over ACP"
-          : "Installed Grok Build does not support turn steering over ACP",
+          : params.backend === "acp:opencode"
+            ? "Installed OpenCode CLI does not support turn steering over ACP"
+            : "Installed Grok Build does not support turn steering over ACP",
       );
     }
     this.assertQuotaAvailable(params.backend, params.sessionId);
@@ -5093,6 +5158,9 @@ export class AcpBackendAdapter {
           ...(this.resolveBaseEnv ? { resolveBaseEnv: this.resolveBaseEnv } : {}),
           ...(agent.backendId === "acp:opencode" && this.options.resolveOpenCodeRuntimeConfig
             ? { resolveOpenCodeRuntimeConfig: this.options.resolveOpenCodeRuntimeConfig }
+            : {}),
+          ...(agent.backendId === "acp:opencode" && this.options.opencodeTokenMiserHook
+            ? { opencodeTokenMiserHook: this.options.opencodeTokenMiserHook }
             : {}),
           ...(antigravity && this.options.antigravityTokenMiserHook
             ? { antigravityTokenMiserHook: this.options.antigravityTokenMiserHook }

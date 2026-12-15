@@ -19,6 +19,7 @@
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import {
   apiKeySecretName,
   evaluateApiKeyEligibility,
@@ -30,11 +31,127 @@ import {
   type CodexModelProviderSettings,
   type CodexProviderCatalogModel,
 } from "@pwragent/shared/codex-model-providers";
+import type {
+  CodexModelProviderCatalogState,
+  OpenCodeModelProviderCatalogState,
+  OpenCodeSkippedVaultKey,
+} from "@pwragent/shared/contracts/backend";
+import { formatOpenCodeProviderLabel } from "@pwragent/shared/opencode-providers";
 
 export const OPENCODE_CONFIG_SCHEMA_URL = "https://opencode.ai/config.json";
 export const OPENCODE_OPENAI_COMPATIBLE_NPM = "@ai-sdk/openai-compatible";
 export const OPENCODE_MATHOS_DEFAULT_BASE_URL = "https://os.openmathmodel.org/v1";
 export const OPENCODE_OPENROUTER_DEFAULT_BASE_URL = "https://openrouter.ai/api/v1";
+export const OPENCODE_TOKEN_MISER_PLUGIN_FILENAME = "pwragent-token-miser-plugin.mjs";
+
+export function buildOpenCodeTokenMiserPluginSource(bridgeDescriptorEnvVar: string): string {
+  return `import fs from "node:fs";
+import http from "node:http";
+
+const BRIDGE_ENV = ${JSON.stringify(bridgeDescriptorEnvVar)};
+
+function postBridge(endpoint, payload, timeoutMs) {
+  return new Promise((resolve) => {
+    try {
+      const descriptorPath = process.env[BRIDGE_ENV];
+      if (!descriptorPath) return resolve(undefined);
+      const descriptor = JSON.parse(fs.readFileSync(descriptorPath, "utf8"));
+      const url = new URL(descriptor.url);
+      if (
+        descriptor.version !== 1
+        || url.protocol !== "http:"
+        || url.hostname !== "127.0.0.1"
+        || !url.port
+        || typeof descriptor.token !== "string"
+        || !descriptor.token
+      ) {
+        return resolve(undefined);
+      }
+      const body = Buffer.from(JSON.stringify(payload), "utf8");
+      const req = http.request(
+        {
+          hostname: "127.0.0.1",
+          port: url.port,
+          path: endpoint,
+          method: "POST",
+          headers: {
+            Authorization: "Bearer " + descriptor.token,
+            "Content-Type": "application/json",
+            "Content-Length": body.length,
+          },
+        },
+        (res) => {
+          const chunks = [];
+          let bytes = 0;
+          res.on("error", () => resolve(undefined));
+          res.on("data", (chunk) => {
+            bytes += chunk.length;
+            if (bytes > 2 * 1024 * 1024) {
+              res.destroy();
+              resolve(undefined);
+              return;
+            }
+            chunks.push(chunk);
+          });
+          res.on("end", () => {
+            if (res.statusCode !== 200) return resolve(undefined);
+            try {
+              resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+            } catch {
+              resolve(undefined);
+            }
+          });
+        },
+      );
+      req.on("error", () => resolve(undefined));
+      req.setTimeout(timeoutMs, () => {
+        req.destroy();
+        resolve(undefined);
+      });
+      req.end(body);
+    } catch {
+      resolve(undefined);
+    }
+  });
+}
+
+export default {
+  id: "pwragent-token-miser",
+  server: async () => ({
+    "tool.execute.before": async (input, output) => {
+      if (input?.tool !== "bash" || typeof output?.args?.command !== "string") return;
+      const response = await postBridge(
+        "/v1/opencode/pre-tool-use",
+        {
+          sessionID: input.sessionID,
+          callID: input.callID,
+          tool: input.tool,
+          command: output.args.command,
+        },
+        3000,
+      );
+      const wrapped = response?.hookOutput?.command;
+      if (typeof wrapped === "string" && wrapped.length > 0) {
+        output.args.command = wrapped;
+      }
+    },
+    "tool.execute.after": async (input, output) => {
+      if (input?.tool !== "bash") return;
+      await postBridge(
+        "/v1/opencode/post-tool-use",
+        {
+          sessionID: input.sessionID,
+          callID: input.callID,
+          tool: input.tool,
+          output: typeof output?.output === "string" ? output.output : "",
+        },
+        5000,
+      );
+    },
+  }),
+};
+`;
+}
 
 export type OpenCodeModelConfig = {
   name: string;
@@ -65,6 +182,7 @@ export type OpenCodeProviderEntryConfig = {
 
 export type OpenCodeConfigDocument = {
   $schema: typeof OPENCODE_CONFIG_SCHEMA_URL;
+  plugin?: string[];
   provider: Record<string, OpenCodeProviderEntryConfig>;
 };
 
@@ -80,18 +198,29 @@ export type OpenCodeRuntimeConfig = {
 export type StagedOpenCodeRuntimeConfig = {
   directory: string;
   configPath: string;
+  pluginPath?: string;
   env: Record<string, string>;
 };
 
 export type OpenCodeVaultProviderInput = {
   record: ApiKeyRecord;
   secret: string;
+  /** Models discovered via `GET {baseUrl}/models` for this standalone vault entry. */
+  discoveredModels?: readonly CodexProviderCatalogModel[];
+  /**
+   * The id `classifyOpenCodeVaultRecords` gave this entry. Settings reads its
+   * catalog row and the picker reads its `<id>/<model>` models by this id, so
+   * the runtime config keeps it rather than allocating its own.
+   */
+  providerId?: string;
 };
 
 export type BuildOpenCodeProviderConfigInput = {
   providers: readonly CodexModelProviderSettings[];
   providerKeys: Readonly<Record<string, string | undefined>>;
   vaultEntries?: readonly OpenCodeVaultProviderInput[];
+  /** Optional `file://` plugin URLs appended to OpenCode's `plugin` array (e.g. Token Miser). */
+  plugins?: readonly string[];
 };
 
 /**
@@ -309,6 +438,26 @@ function standaloneVaultBaseUrl(record: ApiKeyRecord): { baseUrl: string; defaul
   return undefined;
 }
 
+function buildDiscoveredModels(
+  discoveredModels: readonly CodexProviderCatalogModel[] | undefined,
+): Record<string, OpenCodeModelConfig> {
+  const models: Record<string, OpenCodeModelConfig> = {};
+  const seen = new Set<string>();
+  for (const meta of discoveredModels ?? []) {
+    const id = meta.id?.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    setOwnProperty(models, id, buildModelEntry(id, meta, undefined));
+  }
+  return models;
+}
+
+export function resolveOpenCodeStandaloneVaultTarget(
+  record: ApiKeyRecord,
+): { baseUrl: string; defaultName: string; idSeed: string } | undefined {
+  return standaloneVaultBaseUrl(record);
+}
+
 export function isOpenCodeStandaloneVaultRecord(record: ApiKeyRecord): boolean {
   const target = standaloneVaultBaseUrl(record);
   if (!target) return false;
@@ -320,8 +469,8 @@ export function isOpenCodeStandaloneVaultRecord(record: ApiKeyRecord): boolean {
  * providers and eligible standalone API key vault entries into a secret-free
  * OpenCode configuration document plus companion secret env vars.
  *
- * Returns `undefined` when no third-party providers or eligible standalone
- * vault endpoints are configured.
+ * Returns `undefined` when no third-party providers, eligible standalone
+ * vault endpoints, or plugins are configured.
  */
 export function buildOpenCodeProviderConfig(
   input: BuildOpenCodeProviderConfigInput,
@@ -373,7 +522,14 @@ export function buildOpenCodeProviderConfig(
     const key = endpointKey(target.baseUrl);
     if (coveredEndpoints.has(key)) continue;
 
-    const id = allocateProviderId(target.idSeed, takenIds, nextIdSuffixByStem);
+    const classifiedId = entry.providerId?.trim();
+    let id: string;
+    if (classifiedId && isValidCodexModelProviderId(classifiedId) && !takenIds.has(classifiedId)) {
+      takenIds.add(classifiedId);
+      id = classifiedId;
+    } else {
+      id = allocateProviderId(target.idSeed, takenIds, nextIdSuffixByStem);
+    }
     coveredEndpoints.add(key);
 
     const envVar = allocateUniqueEnvVar(id, usedEnvVars, nextEnvSuffixByBase);
@@ -386,18 +542,20 @@ export function buildOpenCodeProviderConfig(
         baseURL: target.baseUrl,
         apiKey: `{env:${envVar}}`,
       },
-      models: {},
+      models: buildDiscoveredModels(entry.discoveredModels),
     });
   }
 
+  const plugins = (input.plugins ?? []).map((entry) => entry.trim()).filter(Boolean);
   const providerCount = Object.keys(providerMap).length;
-  if (providerCount === 0) {
+  if (providerCount === 0 && plugins.length === 0) {
     return undefined;
   }
 
   return {
     config: {
       $schema: OPENCODE_CONFIG_SCHEMA_URL,
+      ...(plugins.length > 0 ? { plugin: plugins } : {}),
       provider: providerMap,
     },
     env,
@@ -406,23 +564,50 @@ export function buildOpenCodeProviderConfig(
 }
 
 /**
- * Write the secret-free OpenCode config JSON to a private temp directory
- * (`0o700`) with file mode `0o600`. The caller owns cleanup of `directory`.
+ * Write the secret-free OpenCode config JSON (and optional Token Miser
+ * plugin) to a private temp directory (`0o700`) with file mode `0o600`.
+ * The caller owns cleanup of `directory`.
  */
 export async function stageOpenCodeRuntimeConfig(
-  runtimeConfig: OpenCodeRuntimeConfig,
-  options?: { tempRoot?: string },
-): Promise<StagedOpenCodeRuntimeConfig> {
+  runtimeConfig: OpenCodeRuntimeConfig | undefined,
+  options?: {
+    tempRoot?: string;
+    tokenMiserBridge?: {
+      envVar: string;
+      descriptorPath: string;
+    };
+  },
+): Promise<StagedOpenCodeRuntimeConfig | undefined> {
+  if (!runtimeConfig && !options?.tokenMiserBridge) {
+    return undefined;
+  }
   const baseTemp = options?.tempRoot ?? os.tmpdir();
   const directory = await mkdtemp(path.join(baseTemp, "pwragent-opencode-cfg-"));
   const configPath = path.join(directory, "opencode.json");
+  let pluginPath: string | undefined;
   try {
     if (process.platform !== "win32") {
       await chmod(directory, 0o700).catch(() => undefined);
     }
+    const existingPlugins = runtimeConfig?.config.plugin ?? [];
+    const plugins = [...existingPlugins];
+    if (options?.tokenMiserBridge) {
+      pluginPath = path.join(directory, OPENCODE_TOKEN_MISER_PLUGIN_FILENAME);
+      await writeFile(
+        pluginPath,
+        buildOpenCodeTokenMiserPluginSource(options.tokenMiserBridge.envVar),
+        { encoding: "utf8", mode: 0o600 },
+      );
+      plugins.push(pathToFileURL(pluginPath).href);
+    }
+    const configDocument: OpenCodeConfigDocument = {
+      $schema: runtimeConfig?.config.$schema ?? OPENCODE_CONFIG_SCHEMA_URL,
+      ...(plugins.length > 0 ? { plugin: plugins } : {}),
+      provider: runtimeConfig?.config.provider ?? {},
+    };
     await writeFile(
       configPath,
-      `${JSON.stringify(runtimeConfig.config, null, 2)}\n`,
+      `${JSON.stringify(configDocument, null, 2)}\n`,
       { encoding: "utf8", mode: 0o600 },
     );
   } catch (error) {
@@ -432,9 +617,13 @@ export async function stageOpenCodeRuntimeConfig(
   return {
     directory,
     configPath,
+    ...(pluginPath ? { pluginPath } : {}),
     env: {
-      ...runtimeConfig.env,
+      ...(runtimeConfig?.env ?? {}),
       OPENCODE_CONFIG: configPath,
+      ...(options?.tokenMiserBridge
+        ? { [options.tokenMiserBridge.envVar]: options.tokenMiserBridge.descriptorPath }
+        : {}),
     },
   };
 }
@@ -444,6 +633,7 @@ export type OpenCodeSettingsProviderSource = {
   resolveCodexModelProviderKeys(): Promise<Record<string, string>>;
   resolveEligibleOpenCodeVaultEntries?(
     coveredBaseUrls?: readonly string[],
+    options?: { onlyProviderIds?: readonly string[] },
   ): Promise<OpenCodeVaultProviderInput[]>;
 };
 
@@ -468,6 +658,207 @@ export async function resolveOpenCodeRuntimeConfigFromSettings(
   });
 }
 
+export type OpenCodeClassifiedVaultEntry = {
+  record: ApiKeyRecord;
+  target: { baseUrl: string; defaultName: string; idSeed: string };
+  providerId: string;
+  name: string;
+  label: string;
+};
+
+export type OpenCodeVaultClassification = {
+  kept: OpenCodeClassifiedVaultEntry[];
+  skipped: OpenCodeSkippedVaultKey[];
+};
+
+/**
+ * Pure classification of API key vault records opted into `codex_model_provider`
+ * (excluding keys already bound to a configured model provider).
+ *
+ * Partitions every eligible-feature, unbound record into `kept` (each getting a
+ * deterministic OpenCode provider id and `OC <name>` label) or `skipped` (each
+ * carrying exactly one reason: `covered`, `no-base-url`, or `incompatible`).
+ */
+export function classifyOpenCodeVaultRecords(params: {
+  records: readonly ApiKeyRecord[];
+  coveredProviders?: readonly Pick<CodexModelProviderSettings, "id" | "name" | "baseUrl" | "apiKeyId">[];
+  coveredBaseUrls?: readonly string[];
+}): OpenCodeVaultClassification {
+  const takenIds = new Set<string>();
+  const nextIdSuffixByStem = new Map<string, number>();
+  const coveredEndpoints = new Map<string, string>();
+  const boundKeyIds = new Set<string>();
+
+  for (const provider of params.coveredProviders ?? []) {
+    const trimmedId = provider.id.trim();
+    if (trimmedId) takenIds.add(trimmedId);
+    if (provider.apiKeyId) boundKeyIds.add(provider.apiKeyId);
+    const normalized = normalizeBaseUrl(provider.baseUrl);
+    if (normalized) {
+      const key = endpointKey(normalized);
+      if (!coveredEndpoints.has(key)) {
+        coveredEndpoints.set(key, formatOpenCodeProviderLabel(provider.name.trim() || trimmedId || normalized));
+      }
+    }
+  }
+  for (const rawUrl of params.coveredBaseUrls ?? []) {
+    const normalized = normalizeBaseUrl(rawUrl);
+    if (normalized) {
+      const key = endpointKey(normalized);
+      if (!coveredEndpoints.has(key)) {
+        coveredEndpoints.set(key, normalized);
+      }
+    }
+  }
+
+  const kept: OpenCodeClassifiedVaultEntry[] = [];
+  const skipped: OpenCodeSkippedVaultKey[] = [];
+
+  for (const record of params.records) {
+    if (!record.allowedFeatures.includes("codex_model_provider")) continue;
+    if (boundKeyIds.has(record.id)) continue;
+
+    const apiKeyName = record.name.trim() || record.id;
+    if (record.provider === "custom" && !normalizeBaseUrl(record.baseUrl)) {
+      skipped.push({ apiKeyName, reason: "no-base-url" });
+      continue;
+    }
+
+    const target = standaloneVaultBaseUrl(record);
+    if (!target) {
+      skipped.push({ apiKeyName, reason: "incompatible" });
+      continue;
+    }
+    if (!evaluateApiKeyEligibility(record, "codex_model_provider", target.baseUrl).eligible) {
+      // The feature is on and the provider is compatible, so the key is
+      // pinned to another origin than the endpoint OpenCode would call.
+      skipped.push({ apiKeyName, reason: "origin-mismatch" });
+      continue;
+    }
+
+    const key = endpointKey(target.baseUrl);
+    const coveredBy = coveredEndpoints.get(key);
+    if (coveredBy !== undefined) {
+      skipped.push({ apiKeyName, reason: "covered", coveredBy });
+      continue;
+    }
+
+    const providerId = allocateProviderId(target.idSeed, takenIds, nextIdSuffixByStem);
+    const name = record.name.trim() || target.defaultName;
+    const label = formatOpenCodeProviderLabel(name);
+    coveredEndpoints.set(key, label);
+    kept.push({ record, target, providerId, name, label });
+  }
+
+  return { kept, skipped };
+}
+
+/**
+ * Build OpenCode's in-memory catalog summary (`openCodeModelProviders` and
+ * `openCodeSkippedKeys`) for `BackendSummary` without reading any secrets or
+ * performing any network or SQLite writes.
+ */
+export function buildOpenCodeCatalogSummary(params: {
+  providers: readonly CodexModelProviderSettings[];
+  codexCatalogStates: readonly CodexModelProviderCatalogState[];
+  vaultRecords: readonly ApiKeyRecord[];
+  readStandaloneState: (
+    baseUrl: string,
+  ) => Pick<CodexModelProviderCatalogState, "status" | "discoveredCount" | "truncated" | "error" | "readAt">;
+}): {
+  openCodeModelProviders: OpenCodeModelProviderCatalogState[];
+  openCodeSkippedKeys: OpenCodeSkippedVaultKey[];
+} {
+  const stateById = new Map(params.codexCatalogStates.map((state) => [state.id, state]));
+  const openCodeModelProviders: OpenCodeModelProviderCatalogState[] = [];
+
+  for (const provider of params.providers) {
+    const baseUrl = normalizeBaseUrl(provider.baseUrl);
+    if (!baseUrl) continue;
+    const id = provider.id.trim();
+    if (!id) continue;
+    const codexState = stateById.get(id);
+    const name = provider.name.trim() || id;
+    openCodeModelProviders.push({
+      id,
+      name,
+      status: codexState?.status ?? (provider.discoverModels === false ? "off" : "pending"),
+      listedCount: codexState?.listedCount ?? (provider.models?.length ?? 0),
+      ...(codexState?.discoveredCount === undefined ? {} : { discoveredCount: codexState.discoveredCount }),
+      ...(codexState?.truncated ? { truncated: true } : {}),
+      ...(codexState?.error === undefined ? {} : { error: codexState.error }),
+      ...(codexState?.readAt === undefined ? {} : { readAt: codexState.readAt }),
+      ...(codexState?.harnessSupport ? { harnessSupport: codexState.harnessSupport } : {}),
+      ...(codexState?.harnessSupportNote ? { harnessSupportNote: codexState.harnessSupportNote } : {}),
+      source: "provider",
+      ...(provider.apiKeyId ? { apiKeyId: provider.apiKeyId } : {}),
+      baseUrl,
+      label: formatOpenCodeProviderLabel(name),
+    });
+  }
+
+  const classification = classifyOpenCodeVaultRecords({
+    records: params.vaultRecords,
+    coveredProviders: params.providers,
+  });
+
+  for (const entry of classification.kept) {
+    const standalone = params.readStandaloneState(entry.target.baseUrl);
+    openCodeModelProviders.push({
+      id: entry.providerId,
+      name: entry.name,
+      status: standalone.status,
+      listedCount: 0,
+      ...(standalone.discoveredCount === undefined ? {} : { discoveredCount: standalone.discoveredCount }),
+      ...(standalone.truncated ? { truncated: true } : {}),
+      ...(standalone.error === undefined ? {} : { error: standalone.error }),
+      ...(standalone.readAt === undefined ? {} : { readAt: standalone.readAt }),
+      source: "vault",
+      apiKeyId: entry.record.id,
+      apiKeyName: entry.record.name,
+      baseUrl: entry.target.baseUrl,
+      label: entry.label,
+    });
+  }
+
+  return {
+    openCodeModelProviders,
+    openCodeSkippedKeys: classification.skipped,
+  };
+}
+
+/**
+ * Resolve standalone eligible API key vault entries AND skipped keys from a
+ * raw record list + secret reader, keeping vault secret lookups bounded to
+ * unique uncovered OpenAI-compatible vault endpoints.
+ */
+export async function readOpenCodeVaultEntriesWithSkips(params: {
+  records: readonly ApiKeyRecord[];
+  getSecret: (secretName: ReturnType<typeof apiKeySecretName>) => Promise<string | undefined>;
+  coveredProviders?: readonly Pick<CodexModelProviderSettings, "id" | "name" | "baseUrl" | "apiKeyId">[];
+  coveredBaseUrls?: readonly string[];
+  onlyProviderIds?: readonly string[];
+}): Promise<{
+  entries: OpenCodeVaultProviderInput[];
+  skipped: OpenCodeSkippedVaultKey[];
+}> {
+  const { kept, skipped } = classifyOpenCodeVaultRecords({
+    records: params.records,
+    coveredProviders: params.coveredProviders,
+    coveredBaseUrls: params.coveredBaseUrls,
+  });
+  const allowedIds = params.onlyProviderIds ? new Set(params.onlyProviderIds) : undefined;
+  const entries: OpenCodeVaultProviderInput[] = [];
+  for (const item of kept) {
+    if (allowedIds && !allowedIds.has(item.providerId)) continue;
+    const secret = await params.getSecret(apiKeySecretName(item.record.id)).catch(() => undefined);
+    if (secret?.trim()) {
+      entries.push({ record: item.record, secret: secret.trim(), providerId: item.providerId });
+    }
+  }
+  return { entries, skipped };
+}
+
 /**
  * Resolve standalone eligible API key vault entries from a raw record list +
  * secret reader, keeping vault secret lookups bounded to unique uncovered
@@ -476,29 +867,10 @@ export async function resolveOpenCodeRuntimeConfigFromSettings(
 export async function readEligibleOpenCodeVaultEntries(params: {
   records: readonly ApiKeyRecord[];
   getSecret: (secretName: ReturnType<typeof apiKeySecretName>) => Promise<string | undefined>;
+  coveredProviders?: readonly Pick<CodexModelProviderSettings, "id" | "name" | "baseUrl" | "apiKeyId">[];
   coveredBaseUrls?: readonly string[];
+  onlyProviderIds?: readonly string[];
 }): Promise<OpenCodeVaultProviderInput[]> {
-  const coveredEndpoints = new Set<string>();
-  for (const rawUrl of params.coveredBaseUrls ?? []) {
-    const normalized = normalizeBaseUrl(rawUrl);
-    if (normalized) {
-      coveredEndpoints.add(endpointKey(normalized));
-    }
-  }
-  const results: OpenCodeVaultProviderInput[] = [];
-  for (const record of params.records) {
-    const target = standaloneVaultBaseUrl(record);
-    if (!target) continue;
-    if (!evaluateApiKeyEligibility(record, "codex_model_provider", target.baseUrl).eligible) {
-      continue;
-    }
-    const key = endpointKey(target.baseUrl);
-    if (coveredEndpoints.has(key)) continue;
-    const secret = await params.getSecret(apiKeySecretName(record.id)).catch(() => undefined);
-    if (secret?.trim()) {
-      coveredEndpoints.add(key);
-      results.push({ record, secret: secret.trim() });
-    }
-  }
-  return results;
+  const { entries } = await readOpenCodeVaultEntriesWithSkips(params);
+  return entries;
 }

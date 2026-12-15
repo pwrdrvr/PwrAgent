@@ -1,17 +1,21 @@
 import { codexModelFamily } from "./codex-model-order";
 import { codexProviderIdOfModel } from "./codex-model-providers";
+import { openCodeProviderIdOfModel } from "./opencode-providers";
 
 /**
- * The Codex model provider that serves a catalog entry: its `providerId`, or,
- * for a Codex catalog, the provider its qualified `@<provider>/` id names when
- * an owner reported the id without one. Another backend's ids are its own,
- * whatever they look like.
+ * The model provider that serves a catalog entry: its `providerId`, or for a
+ * Codex or OpenCode catalog, the provider encoded in its model id
+ * (`@<provider>/…` or `<provider>/…`) when an owner reported the id without
+ * one. Another backend's ids are its own, whatever they look like.
  */
 export function modelMenuEntryProviderId(
   model: { id: string; providerId?: string },
   kind: string | undefined = "codex",
 ): string | undefined {
-  return model.providerId ?? (kind === "codex" ? codexProviderIdOfModel(model.id) : undefined);
+  if (model.providerId) return model.providerId;
+  if (kind === "codex") return codexProviderIdOfModel(model.id);
+  if (kind === "acp:opencode") return openCodeProviderIdOfModel(model.id);
+  return undefined;
 }
 
 /** The catalog fields the menu rule reads. */
@@ -122,8 +126,10 @@ export function buildModelMenu<T extends ModelMenuEntry>(params: {
   thread?: { model?: string };
 }): ModelMenu<T> {
   const { kind, models } = params;
-  if (params.thread && kind === "codex") {
-    const provider = codexProviderIdOfModel(params.thread.model);
+  if (params.thread && (kind === "codex" || kind === "acp:opencode")) {
+    const provider = kind === "codex"
+      ? codexProviderIdOfModel(params.thread.model)
+      : openCodeProviderIdOfModel(params.thread.model);
     const own = models.filter((model) => modelMenuEntryProviderId(model, kind) === provider);
     return { ...splitModelMenuOptions(kind, own), providerGroups: [] };
   }

@@ -1,6 +1,10 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import type { AcpAgentSettingsEntry, BackendSummary } from "@pwragent/shared/contracts/backend";
+import type {
+  AcpAgentSettingsEntry,
+  BackendSummary,
+  OpenCodeModelProviderCatalogState,
+} from "@pwragent/shared/contracts/backend";
 import type { ManagedRuntimeProgress } from "../../../../../shared/managed-runtime-progress";
 import {
   acpSetupStatus,
@@ -372,6 +376,121 @@ describe("harness setup status", () => {
       const status = acpSetupStatus(grok({ lastDiscoveryError: "Request timed out" }), { enabled: true });
       expect(currentSetupStep(status.steps)).toMatchObject({ id: "ready", action: "check" });
       expect(status.steps.find((step) => step.id === "account")).toMatchObject({ state: "waiting" });
+    });
+
+    it("property: OpenCode replaces Account with a Providers step that derives done/next/attention from provider states", () => {
+      const openCodeEntry: AcpAgentSettingsEntry = {
+        backendId: "acp:opencode",
+        registryId: "opencode",
+        name: "OpenCode",
+        authors: [],
+        distributionKind: "local",
+        distributionSource: "opencode",
+        installable: true,
+        installed: true,
+        installStatus: "installed",
+        authStatus: "not-required",
+        verificationStatus: "not-applicable",
+        activeCommand: "/Users/me/.pwragent/runtimes/opencode/1.19.6/opencode",
+        version: "1.19.6",
+        pwrAgentManagedRuntime: true,
+        lastDiscoveredAt: 1_000,
+      };
+      const kindArb = fc.constantFrom(
+        "ready",
+        "offline",
+        "http-401",
+        "http-500",
+        "pending",
+        "off-with-listed",
+        "off-empty",
+      );
+      fc.assert(
+        fc.property(
+          fc.array(kindArb, { minLength: 0, maxLength: 6 }),
+          fc.boolean(),
+          (kinds, tokenMiserEnabled) => {
+            const providers: OpenCodeModelProviderCatalogState[] = kinds.map((kind, index) => {
+              const id = `p${index}`;
+              const label = `OC P${index}`;
+              const base: OpenCodeModelProviderCatalogState = {
+                id,
+                name: `P${index}`,
+                label,
+                source: index % 2 === 0 ? "provider" : "vault",
+                status: "ready",
+                listedCount: 0,
+                baseUrl: `https://p${index}.example/v1`,
+              };
+              switch (kind) {
+                case "ready":
+                  return { ...base, status: "ready", discoveredCount: 4 };
+                case "offline":
+                  return { ...base, status: "unavailable", error: "fetch failed (ECONNREFUSED)" };
+                case "http-401":
+                  return { ...base, status: "unavailable", error: "HTTP 401 Unauthorized", apiKeyName: "Bad Key" };
+                case "http-500":
+                  return { ...base, status: "unavailable", error: "HTTP 500 Internal Server Error" };
+                case "pending":
+                  return { ...base, status: "pending" };
+                case "off-with-listed":
+                  return { ...base, status: "off", listedCount: 2 };
+                case "off-empty":
+                  return { ...base, status: "off", listedCount: 0 };
+              }
+            });
+
+            const status = acpSetupStatus(openCodeEntry, {
+              enabled: true,
+              registryId: "opencode",
+              openCodeProviders: providers,
+              openCodeTokenMiserEnabled: tokenMiserEnabled,
+              openCodeModelCount: 12,
+            });
+
+            // Never shows an Account step for OpenCode; always shows Providers.
+            expect(status.steps.some((step) => step.id === "account")).toBe(false);
+            const providersStep = status.steps.find((step) => step.id === "providers");
+            expect(providersStep).toBeDefined();
+
+            // Ready step stays done (providers never block built-in models).
+            expect(status.steps.find((step) => step.id === "ready")?.state).toBe("done");
+
+            // Runtime step carries Token Miser fact iff enabled.
+            const runtimeFacts = status.steps.find((step) => step.id === "runtime")?.facts ?? [];
+            expect(runtimeFacts.includes("Token Miser plugin on")).toBe(tokenMiserEnabled);
+
+            const hasHttpError = kinds.includes("http-401") || kinds.includes("http-500");
+            const hasUsable = kinds.includes("ready") || kinds.includes("off-with-listed");
+            if (hasHttpError) {
+              expect(providersStep!.state).toBe("attention");
+              expect(status.tone).toBe("warn");
+              expect(status.dot).toBe("warn");
+            } else if (kinds.length === 0) {
+              expect(providersStep!.state).toBe("next");
+              expect(status.label).toBe("Built-in models only");
+              expect(status.tone).toBe("muted");
+            } else if (hasUsable) {
+              expect(providersStep!.state).toBe("done");
+              expect(providersStep!.label).toBe(`${kinds.length} from PwrAgent`);
+              expect(providersStep!.facts).toContain("plus OpenCode’s built-in models");
+              if (kinds.includes("offline")) {
+                expect(providersStep!.facts?.some((fact) => fact.endsWith(" offline"))).toBe(true);
+              }
+              expect(status.tone).toBe("ok");
+            } else if (kinds.includes("offline")) {
+              // Offline local servers stay done with an "offline" fact rather than escalating to attention.
+              expect(providersStep!.state).toBe("done");
+              expect(providersStep!.facts?.some((fact) => fact.endsWith(" offline"))).toBe(true);
+            } else if (kinds.includes("pending")) {
+              expect(providersStep!.state).toBe("unknown");
+            } else {
+              expect(providersStep!.state).toBe("next");
+            }
+          },
+        ),
+        { numRuns: 80 },
+      );
     });
   });
 });
