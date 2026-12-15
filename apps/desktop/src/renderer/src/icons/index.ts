@@ -41,6 +41,7 @@ export { FolderIcon } from "./FolderIcon";
 export { FolderPlusIcon } from "./FolderPlusIcon";
 export { GitHubIcon } from "./GitHubIcon";
 export { GitLabIcon } from "./GitLabIcon";
+export { ForkIcon } from "./ForkIcon";
 export { GitIcon } from "./GitIcon";
 export { GlobeIcon } from "./GlobeIcon";
 export { GrokIcon } from "./GrokIcon";

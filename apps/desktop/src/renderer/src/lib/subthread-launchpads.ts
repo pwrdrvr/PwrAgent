@@ -10,6 +10,13 @@ import type { ProjectIdentity } from "./federation-project-match";
 
 export type ThreadWorkspaceMode = "local" | "same-worktree" | "new-worktree" | "new-workspace";
 
+/**
+ * Where a fork's history ends. Omitted, the fork keeps the whole thread;
+ * `lastTurnId` keeps that turn and every earlier one. Send it only to an
+ * owner whose backend advertises `threadForkFromTurn.scope: "any-turn"`.
+ */
+export type ThreadForkTurnTarget = { lastTurnId: string };
+
 export type ThreadWorktreeAvailability = { available: boolean; thread: NavigationThreadSummary };
 
 /** Where a sub-thread in a new workspace or worktree starts. */

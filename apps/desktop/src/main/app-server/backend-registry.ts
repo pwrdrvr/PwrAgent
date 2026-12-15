@@ -12257,6 +12257,14 @@ export class DesktopBackendRegistry {
     if (backend !== "codex" && backend !== "claude" && !isAcpBackendId(backend)) {
       throw new Error("Thread forking is supported by the Codex, Claude, and ACP backends.");
     }
+    // ACP `session/fork` takes no turn boundary. Refuse one here, before any
+    // workspace is prepared, rather than fork the whole thread.
+    if (
+      isAcpBackendId(backend)
+      && (request.lastTurnId?.trim() || request.beforeTurnId?.trim())
+    ) {
+      throw new Error("This agent can fork only from its latest reply.");
+    }
 
     return await this.withPendingThreadStart(
       { ...request, backend, cwd: request.directoryPath },
@@ -12353,6 +12361,8 @@ export class DesktopBackendRegistry {
           cwd: cwd!,
           model: modelSettings.model,
           executionMode,
+          ...(request.lastTurnId?.trim() ? { lastTurnId: request.lastTurnId.trim() } : {}),
+          ...(request.beforeTurnId?.trim() ? { beforeTurnId: request.beforeTurnId.trim() } : {}),
           linkedDirectories: dedupeLinkedDirectoriesByNormalizedIdentity(
             linkedDirectories.map(normalizeLinkedDirectoryKind),
           ),

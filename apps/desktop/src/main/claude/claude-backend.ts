@@ -100,6 +100,7 @@ import { PlanLimitStore } from "../app-server/plan-limit-store";
 import { claudeCommandActivity, groupClaudeActivities } from "./claude-activity";
 import { ClaudeTurnReasoningTracker, type ClaudeReasoningMutation } from "./claude-reasoning";
 import { claudeSubAgentTranscriptEntries } from "./claude-subagent-transcript";
+import { claudeForkCut, type ClaudeForkBoundary } from "./claude-fork-boundary";
 import { backUpRewindFiles, recordRewoundFiles, restoreRewindFiles } from "./claude-rewind-backup";
 import { ClaudeSessionStore, type ClaudeSession } from "./claude-session-store";
 import { ClaudeSessionWakeTracker, claudeSessionWakeHooks } from "./claude-session-wakes";
@@ -1076,6 +1077,8 @@ export class ClaudeBackend {
         reviewClaudeCodeReview: true,
         // File checkpoints restore what Edit, Write, and NotebookEdit changed.
         threadRewind: { files: true, undo: true },
+        // A fork resumes Claude's session at the last message of its turn.
+        threadForkFromTurn: { scope: "any-turn" },
       },
       executionModes: [
         { mode: "default", label: "Default", available: true, isDefault: true },
@@ -1371,7 +1374,7 @@ export class ClaudeBackend {
   async forkThread(params: {
     sourceThreadId: string; cwd: string; model?: string; executionMode: ThreadExecutionMode;
     linkedDirectories?: AppServerThreadSummary["linkedDirectories"];
-  }): Promise<{ threadId: string }> {
+  } & ClaudeForkBoundary): Promise<{ threadId: string }> {
     await this.requireInstallation();
     // A running turn's entries are unfinished, and would stay so in the fork.
     const live = this.sessions.get(params.sourceThreadId);
@@ -1382,6 +1385,28 @@ export class ClaudeBackend {
     // A fork that has not sent a message yet still continues its source's session.
     const forkFromSdkSessionId = source.sdkSessionId ?? source.forkFromSdkSessionId;
     if (!forkFromSdkSessionId) throw new Error("This Claude thread has no conversation to fork yet.");
+    let entries = await this.store.entries(params.sourceThreadId);
+    // A pending rewind point is where the source's conversation continues.
+    let resumeSessionAt = source.resumeSessionAt;
+    const cut = claudeForkCut(entries, { lastTurnId: params.lastTurnId, beforeTurnId: params.beforeTurnId });
+    if (cut) {
+      // The fork continues Claude's conversation at the last message before
+      // the first prompt it leaves out, as a rewind to that prompt would.
+      let point: ClaudeRewindPoint;
+      try {
+        point = await this.rewindPoint(
+          { ...source, sdkSessionId: forkFromSdkSessionId },
+          { messageId: cut.prompt.id, ...(cut.prompt.turn?.id ? { turnId: cut.prompt.turn.id } : {}) },
+        );
+      } catch (error) {
+        if (error instanceof ClaudeRewindSessionGoneError) throw error;
+        throw new Error("Claude's conversation no longer has the turn after this reply, so it cannot fork from here. "
+          + "Turns from before rewind support, or before Claude compacted the conversation, cannot be forked.", { cause: error });
+      }
+      if (!point.keptUuid) throw new Error("Nothing comes before this turn, so there is nothing to fork.");
+      resumeSessionAt = point.keptUuid;
+      entries = entries.slice(0, cut.index);
+    }
     const id = randomUUID();
     const now = Date.now();
     await this.store.save({
@@ -1393,13 +1418,14 @@ export class ClaudeBackend {
       },
       forkFromSdkSessionId,
       ...(source.resetSessionIds ? { resetSessionIds: source.resetSessionIds } : {}),
-      // A pending rewind point is where the source's conversation continues.
-      ...(source.resumeSessionAt ? { resumeSessionAt: source.resumeSessionAt } : {}),
-      ...(source.contextWindow ? { contextWindow: source.contextWindow } : {}),
+      ...(resumeSessionAt ? { resumeSessionAt } : {}),
+      // A fork that ends earlier resumes a shorter context, which Claude
+      // measures on its first turn.
+      ...(source.contextWindow && !cut ? { contextWindow: source.contextWindow } : {}),
       // The fork keeps the source's name; it never asks Claude for another.
       titleGenerationAttempted: true,
     });
-    await this.store.append(id, await this.store.entries(params.sourceThreadId));
+    await this.store.append(id, entries);
     return { threadId: id };
   }
 

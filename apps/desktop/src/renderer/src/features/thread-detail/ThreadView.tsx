@@ -152,7 +152,7 @@ import { useBackendSummaries } from "../../lib/useBackendSummaries";
 import { isThreadRemoteWorkHere } from "../navigation/ThreadRowStatus";
 import type { IntegratedTerminalsController } from "../../lib/useIntegratedTerminals";
 import type { ThreadContextWindowState, ThreadViewportState } from "../../lib/useThreadSessionState";
-import type { PendingForkEnvironmentSetup, PendingLaunchpadCreation } from "../../lib/useThreadNavigation";
+import type { PendingForkEnvironmentSetup, PendingLaunchpadCreation, ThreadWorkspaceMode } from "../../lib/useThreadNavigation";
 import { useTranscriptWindow } from "./useTranscriptWindow";
 import { formatBackendLabel } from "../../lib/backend-label";
 import { formatOwnerProviderLabel } from "../../lib/thread-provider-label";
@@ -235,6 +235,11 @@ import { detachTranscriptBottomGlue } from "./transcript-scroll-fit";
 import { useThreadLaunchedTodos } from "./useThreadLaunchedTodos";
 import { TranscriptMessage } from "./TranscriptMessage";
 import { ThreadRewindConfirm, type ThreadRewindPreview } from "./ThreadRewindConfirm";
+import {
+  latestAnswerId,
+  resolveTurnForkAvailability,
+  turnForkControlFor,
+} from "./thread-fork-from-turn";
 import {
   collectRewindableMessageIds,
   rewoundPrompt,
@@ -1724,6 +1729,13 @@ export function ThreadView(props: ThreadViewProps) {
     executeRewind,
     rewindUndo,
   } = useThreadRewind(props, rewindOwnerBackend);
+  const forkFromTurn = useThreadForkFromTurn(
+    props,
+    rewindOwnerBackend,
+    peerOwnerInstanceId
+      ? selectedThread?.federation?.instanceLabel ?? peerOwnerInstanceId
+      : undefined,
+  );
   const openLastPromptRewind = (): void => {
     const entries = props.transcriptEntries;
     for (let index = entries.length - 1; index >= 0; index -= 1) {
@@ -3695,6 +3707,7 @@ export function ThreadView(props: ThreadViewProps) {
               }
               turnFailures={selectedThread!.turnFailureLog}
               rewinds={selectedThread!.rewindLog}
+              forkFromTurn={forkFromTurn}
               launchedThreads={selectedThread!.launchedThreadLog}
               launchedTodos={launchedTodos}
               onOpenLaunchedTodoThread={props.threadTodos?.openStartedThread}
@@ -4670,6 +4683,78 @@ function useWorkspaceRecovery({ props, selectedThread, selectedThreadKey, thread
 }
 
 // Rewind preview, execution, prompt restoration and undo share one owner context.
+/**
+ * Fork from here on answers. The thread's owner decides how far back a fork
+ * can end (`threadForkFromTurn`); a fork uses the same workspace `/fork`
+ * does, and navigation opens it once the owner has created it.
+ */
+function useThreadForkFromTurn(
+  props: ThreadViewProps,
+  ownerBackend: BackendSummary | undefined,
+  peerOwnerLabel: string | undefined,
+) {
+  const selectedThread = props.selectedThread;
+  const onForkThread = props.onForkThread;
+  const [busyMessageId, setBusyMessageId] = useState<string>();
+  const busyRef = useRef(false);
+  const ownerAvailable = ownerBackend?.available === true;
+  const canFork = ownerBackend?.capabilities.forkThread === true;
+  const forkScope = ownerBackend?.capabilities.threadForkFromTurn?.scope;
+  const providerLabel = ownerBackend?.label ?? "The provider";
+  const backend = selectedThread?.source;
+  const threadBusy = Boolean(props.threadBusy);
+  const availability = useMemo(
+    () => backend && onForkThread && ownerAvailable
+      ? resolveTurnForkAvailability({
+          capabilities: {
+            forkThread: canFork,
+            ...(forkScope ? { threadForkFromTurn: { scope: forkScope } } : {}),
+          },
+          backend,
+          providerLabel,
+          ...(peerOwnerLabel ? { peerOwnerLabel } : {}),
+          threadBusy,
+        })
+      : undefined,
+    [backend, canFork, forkScope, onForkThread, ownerAvailable, peerOwnerLabel, providerLabel, threadBusy],
+  );
+  // While a turn runs every answer waits, so skip the scan as it streams.
+  const latestAnswer = useMemo(
+    () => availability && !availability.busyReason ? latestAnswerId(props.transcriptEntries) : undefined,
+    [availability, props.transcriptEntries],
+  );
+  const activeTurnId = props.activeTurnId;
+  const controlFor = useCallback(
+    (message: AppServerThreadMessageEntry) => turnForkControlFor(message, availability, {
+      latestAnswerId: latestAnswer,
+      activeTurnId,
+    }),
+    [activeTurnId, availability, latestAnswer],
+  );
+  const onFork = useEventCallback((message: AppServerThreadMessageEntry): void => {
+    const control = controlFor(message);
+    const thread = selectedThread;
+    if (!thread || !onForkThread || !control || control.disabledReason || busyRef.current) {
+      return;
+    }
+    // The workspace `/fork` uses: the source's worktree when it has one.
+    const mode: ThreadWorkspaceMode = thread.linkedDirectories.some((directory) => directory.kind === "worktree")
+      ? "same-worktree"
+      : "local";
+    busyRef.current = true;
+    setBusyMessageId(message.id);
+    // Navigation reports a failed fork itself; this only ends the busy state.
+    void onForkThread(thread, mode, control.target).catch(() => false).finally(() => {
+      busyRef.current = false;
+      setBusyMessageId(undefined);
+    });
+  });
+  return useMemo(
+    () => availability ? { controlFor, busyMessageId, onFork } : undefined,
+    [availability, busyMessageId, controlFor, onFork],
+  );
+}
+
 function useThreadRewind(props: ThreadViewProps, rewindOwnerBackend: BackendSummary | undefined) {
   const selectedThread = props.selectedThread;
   const [rewindConfirm, setRewindConfirm] = useState<RewindConfirmState>();

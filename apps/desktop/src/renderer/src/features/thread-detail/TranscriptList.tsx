@@ -75,6 +75,7 @@ import {
   undoableRewindId,
 } from "./rewind-marker-entries";
 import { TranscriptRewindMarker } from "./TranscriptRewindMarker";
+import type { TurnForkControl } from "./thread-fork-from-turn";
 import { injectTurnFailures } from "./turn-failure-entries";
 import {
   buildWorkPhaseGroupToggleDescriptors,
@@ -154,6 +155,16 @@ type TranscriptListProps = {
   };
   /** The thread's rewinds, each drawn as a marker where its turns were. */
   rewinds?: ThreadRewindRecord[];
+  /**
+   * Fork from here on answers: the control each answer gets (a stable
+   * function of the answer), the answer a fork is being created from, and the
+   * stable opener.
+   */
+  forkFromTurn?: {
+    controlFor: (message: AppServerThreadMessageEntry) => TurnForkControl | undefined;
+    busyMessageId?: string;
+    onFork: (message: AppServerThreadMessageEntry) => void;
+  };
   /** Completed handoff to-do cards that launched a thread from this thread. */
   launchedTodos?: readonly ThreadTodo[];
   /** Child threads launched from this thread via agent tools (`handoff_task`, `create_instance_thread`). */
@@ -532,6 +543,24 @@ function reconcileWorkPhaseRows(
  * line up with the turns that replace them. The frame is not the scroller and
  * never takes focus. The error state keeps its own inset.
  */
+/** Fork from here props for one answer: none, dimmed with a reason, or live. */
+function forkMessageProps(
+  message: AppServerThreadMessageEntry,
+  controlFor: ((message: AppServerThreadMessageEntry) => TurnForkControl | undefined) | undefined,
+  onFork: ((message: AppServerThreadMessageEntry) => void) | undefined,
+  busyMessageId: string | undefined,
+): { onForkFromHere?: typeof onFork; forkDisabledReason?: string; forkBusy?: boolean } {
+  const control = onFork ? controlFor?.(message) : undefined;
+  if (!control) {
+    return {};
+  }
+  return {
+    onForkFromHere: onFork,
+    ...(control.disabledReason ? { forkDisabledReason: control.disabledReason } : {}),
+    ...(busyMessageId === message.id ? { forkBusy: true } : {}),
+  };
+}
+
 function TranscriptPlaceholderFrame(props: { children: ReactNode }) {
   return (
     <div className="transcript-list" data-fade-top="hidden" data-fade-bottom="hidden">
@@ -1248,6 +1277,9 @@ export function TranscriptList(props: TranscriptListProps) {
   const openRewindMessageId = props.rewind?.openMessageId;
   const rewindConfirmation = props.rewind?.confirmation;
   const rewindUndo = undoableRewind ? props.rewindUndo : undefined;
+  const forkControlFor = props.forkFromTurn?.controlFor;
+  const onForkFromHere = props.forkFromTurn?.onFork;
+  const forkBusyMessageId = props.forkFromTurn?.busyMessageId;
   // A sidebar update or a pending request can change the surrounding view while
   // every history row stays the same. Keep its DOM anchor ids with the same rows.
   const activityControlled = controlledExpandedActivityIds !== undefined;
@@ -1465,6 +1497,7 @@ export function TranscriptList(props: TranscriptListProps) {
           }
           rewindDisabledReason={rewindDisabledReason}
           rewindOpen={openRewindMessageId === item.entry.id}
+          {...forkMessageProps(item.entry, forkControlFor, onForkFromHere, forkBusyMessageId)}
         />
       );
     return (
@@ -1504,7 +1537,7 @@ export function TranscriptList(props: TranscriptListProps) {
     asyncQuestionReplies, props.sentAsyncQuestionAnswers, props.dismissedAsyncQuestionMessageIds,
     props.onAnswerAsyncQuestions, props.onAsyncQuestionsDismissedChange,
     undoableRewind, rewindUndo, rewindMessageIds, onOpenRewind, rewindDisabledReason,
-    openRewindMessageId, rewindConfirmation,
+    openRewindMessageId, rewindConfirmation, forkControlFor, onForkFromHere, forkBusyMessageId,
   ]);
   const committedReadingRowIds = useRef<readonly string[]>([]);
   const captureSnapshot = useCallback((): ScrollSnapshot | undefined => {

@@ -348,6 +348,60 @@ describe("CodexAppServerClient PRD 02 protocol gaps", () => {
     await client.close();
   });
 
+  it("refuses a fork boundary the App Server predates instead of forking the whole thread", async () => {
+    const { client, requests } = createFakeCodexClient((method) => (
+      method === "thread/fork" ? { thread: { id: "thread-forked", cwd: "/repo" } } : {}
+    ), {}, "0.143.0");
+    await expect(client.forkThread({ threadId: "thread-1", lastTurnId: "turn-2" }))
+      .rejects.toThrow("cannot fork from an earlier turn");
+    await expect(client.forkThread({ threadId: "thread-1", beforeTurnId: "turn-2" }))
+      .rejects.toThrow("cannot fork before a turn");
+    expect(requests.some((request) => request.method === "thread/fork")).toBe(false);
+    // The tip fork still works there.
+    await expect(client.forkThread({ threadId: "thread-1" })).resolves.toEqual({ threadId: "thread-forked" });
+    await client.close();
+  });
+
+  it("sends a fork's turn boundary exactly when the App Server supports it", async () => {
+    // Versions straddle each field's floor: lastTurnId 0.144.0, beforeTurnId 0.159.2.
+    const versions = ["0.143.9", "0.144.0", "0.159.1", "0.159.2", "0.174.0"] as const;
+    const supports = (version: string, field: "lastTurnId" | "beforeTurnId") => {
+      const [, minor, patch] = version.split(".").map(Number) as [number, number, number];
+      return field === "lastTurnId" ? minor >= 144 : minor > 159 || (minor === 159 && patch >= 2);
+    };
+    await fc.assert(fc.asyncProperty(
+      fc.constantFrom(...versions),
+      fc.option(fc.constantFrom("turn-1", " turn-2 "), { nil: undefined }),
+      fc.option(fc.constantFrom("turn-3", " turn-4 "), { nil: undefined }),
+      async (version, lastTurnId, beforeTurnId) => {
+        const { client, requests } = createFakeCodexClient((method) => (
+          method === "thread/fork" ? { thread: { id: "thread-forked", cwd: "/repo" } } : {}
+        ), {}, version);
+        try {
+          const call = client.forkThread({
+            threadId: "thread-1",
+            ...(lastTurnId ? { lastTurnId } : {}),
+            ...(beforeTurnId ? { beforeTurnId } : {}),
+          });
+          const refused = Boolean(lastTurnId && beforeTurnId)
+            || Boolean(lastTurnId && !supports(version, "lastTurnId"))
+            || Boolean(beforeTurnId && !supports(version, "beforeTurnId"));
+          if (refused) {
+            await expect(call).rejects.toThrow();
+            expect(requests.some((request) => request.method === "thread/fork")).toBe(false);
+            return;
+          }
+          await call;
+          const params = requests.find((request) => request.method === "thread/fork")?.params as Record<string, unknown>;
+          expect(params.lastTurnId).toBe(lastTurnId?.trim());
+          expect(params.beforeTurnId).toBe(beforeTurnId?.trim());
+        } finally {
+          await client.close();
+        }
+      },
+    ), { numRuns: 40 });
+  });
+
   it("wires approveGuardianDeniedAction, listHooks, batchWriteConfig, readConfigRequirements, consumeRateLimitResetCredit, and thread/sample", async () => {
     const { client, requests } = createFakeCodexClient((method) => {
       switch (method) {

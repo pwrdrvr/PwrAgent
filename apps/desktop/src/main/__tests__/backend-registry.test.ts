@@ -9920,6 +9920,60 @@ describe("DesktopBackendRegistry", () => {
     await registry.close();
   });
 
+  it.each([
+    { boundary: { lastTurnId: "turn-2" } },
+    { boundary: { beforeTurnId: "turn-3" } },
+  ])("refuses an ACP fork with a turn boundary instead of forking the tip ($boundary)", async ({ boundary }) => {
+    const { registry, acpBackendId } = createKimiAcpRegistry({
+      overlayStore: createOverlayStoreMock(),
+      sessionId: "acp-parent",
+    });
+    const forkSession = vi.fn();
+    (registry as unknown as { acpBackend: { forkSession: typeof forkSession } }).acpBackend.forkSession = forkSession;
+
+    await expect(registry.forkThread({
+      backend: acpBackendId,
+      sourceThreadId: "acp-parent",
+      directoryKind: "directory",
+      directoryPath: expectedDir("/fixture/acp-primary"),
+      workMode: "local",
+      ...boundary,
+    })).rejects.toThrow("can fork only from its latest reply");
+    expect(forkSession).not.toHaveBeenCalled();
+    await registry.close();
+  });
+
+  it.each([
+    { boundary: { lastTurnId: "turn-2" }, expected: { lastTurnId: "turn-2" } },
+    { boundary: { beforeTurnId: " turn-3 " }, expected: { beforeTurnId: "turn-3" } },
+  ])("forwards a fork's turn boundary to Codex and Claude ($boundary)", async ({ boundary, expected }) => {
+    const codexClient = new MockBackendClient({ initializeResult: { methods: ["thread/fork"] } });
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      overlayStore: createOverlayStoreMock(),
+      agentToolMcpServer: null,
+      pdfToolMcpServer: null,
+      createScratchProjectDirectory: vi.fn(async () => "/tmp/fork-from-turn"),
+      claudeBackendOptions: {
+        inspectInstallation: async () => ({ executable: "/fixture/claude", authStatus: "signed-in" as const }),
+      },
+    });
+    const claudeFork = vi.fn(async () => ({ threadId: "claude-fork" }));
+    (registry as unknown as { claudeBackend: { forkThread: typeof claudeFork } }).claudeBackend.forkThread = claudeFork;
+    try {
+      await registry.forkThread({
+        backend: "codex", sourceThreadId: "thread-parent", directoryKind: "workspace", workMode: "local", ...boundary,
+      });
+      expect(codexClient.lastForkThreadParams).toMatchObject({ threadId: "thread-parent", ...expected });
+      await registry.forkThread({
+        backend: "claude", sourceThreadId: "claude-parent", directoryKind: "workspace", workMode: "local", ...boundary,
+      });
+      expect(claudeFork).toHaveBeenCalledWith(expect.objectContaining({ sourceThreadId: "claude-parent", ...expected }));
+    } finally {
+      await registry.close();
+    }
+  });
+
   it("forks a Claude thread through the shared workspace path", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-claude-fork-"));
     const sessions = new ClaudeSessionStore(path.join(root, "sessions"));

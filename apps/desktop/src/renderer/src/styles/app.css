@@ -38891,6 +38891,60 @@ a.transcript-message__messaging-origin:focus-visible {
   background: transparent;
 }
 
+/* Fork from here leads an answer's row with Copy's ghost chrome and draws
+   ForkIcon in place of the copy mask. Unavailable, it dims like Rewind and
+   keeps its tooltip, which says why. */
+.transcript-fork-button::before {
+  content: none;
+}
+
+.transcript-fork-button.is-disabled {
+  color: var(--text-subtle);
+  cursor: default;
+}
+
+.transcript-fork-button.is-disabled:hover,
+.transcript-fork-button.is-disabled:focus-visible {
+  border-color: var(--border-strong);
+  color: var(--text-muted);
+  background: transparent;
+}
+
+/* While the fork is created, its row stays shown and the button keeps the
+   accent frame, so the reply the new thread ends at stays marked. */
+.transcript-fork-button[aria-busy="true"] {
+  border-color: var(--accent-border);
+  color: var(--accent-bright);
+  background: var(--accent-soft);
+  opacity: 1;
+  cursor: progress;
+}
+
+.transcript-message__answer-actions:has(> .transcript-fork-button[aria-busy="true"]) {
+  position: sticky;
+  opacity: 1;
+}
+
+.transcript-fork-button[aria-busy="true"] > svg {
+  animation: transcript-fork-pulse 900ms ease-in-out infinite alternate;
+}
+
+@keyframes transcript-fork-pulse {
+  from {
+    opacity: 1;
+  }
+
+  to {
+    opacity: 0.35;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .transcript-fork-button[aria-busy="true"] > svg {
+    animation: none;
+  }
+}
+
 .transcript-message__text {
   margin: 4px 0 0;
   display: flex;
