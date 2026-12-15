@@ -221,10 +221,10 @@ function threadBelongsToSourcePath(
     ...(overlay?.extraLinkedDirectories ?? []),
     ...(thread.linkedDirectories ?? []),
   ];
-  if (dirs.some((directory) => isSamePathIdentity(directory.path, sourcePath))) {
+  if (dirs.some((directory) => isSamePathIdentity(directory.path, sourcePath) || isPathStrictlyInside(directory.path, sourcePath))) {
     return true;
   }
-  if (thread.projectKey && isSamePathIdentity(thread.projectKey, sourcePath)) {
+  if (thread.projectKey && (isSamePathIdentity(thread.projectKey, sourcePath) || isPathStrictlyInside(thread.projectKey, sourcePath))) {
     return true;
   }
   return false;
@@ -248,8 +248,61 @@ function collectThreadWorktreePaths(
   return paths;
 }
 
+function remapMovedSubpath(liveCwd: string, sourcePath: string, targetPath: string): string {
+  if (isSamePathIdentity(liveCwd, sourcePath)) {
+    return targetPath;
+  }
+  const canonLive = canonicalizeNavigationPath(liveCwd);
+  const canonSource = canonicalizeNavigationPath(sourcePath);
+  const canonTarget = canonicalizeNavigationPath(targetPath);
+  const suffix = canonLive.slice(canonSource.length).replace(/^\/+/, "");
+  return suffix ? `${canonTarget.replace(/\/+$/, "")}/${suffix}` : canonTarget;
+}
+
+function collectThreadMoveBlockers(
+  thread: NavigationThreadSummary,
+  overlay: ThreadOverlayState | undefined,
+  deps: Pick<ProjectMoveDeps, "threadHasActiveTurn">,
+  blockers: MoveProjectBlocker[],
+): void {
+  if (deps.threadHasActiveTurn(thread.id, thread.source)) {
+    blockers.push({
+      code: "active-turn",
+      message: `Wait for the active turn in "${thread.title}" to finish before moving this project.`,
+      threadId: thread.id,
+      threadTitle: thread.title,
+    });
+  }
+  if (thread.lock) {
+    blockers.push({
+      code: "locked-thread",
+      message: `Unlock "${thread.title}" before moving this project.`,
+      threadId: thread.id,
+      threadTitle: thread.title,
+    });
+  }
+  const runtime = overlay?.codexEnvironmentRuntime;
+  if (
+    runtime
+    && (runtime.actionStatus === "started"
+      || runtime.actionRuns?.some((run) => run.status === "started"))
+  ) {
+    blockers.push({
+      code: "running-environment",
+      message: `Stop running environment actions in "${thread.title}" before moving this project.`,
+      threadId: thread.id,
+      threadTitle: thread.title,
+    });
+  }
+}
+
+type ActiveMainCheckoutThreadEntry = {
+  thread: NavigationThreadSummary;
+  liveCwd: string;
+};
+
 type ClassifiedProjectThreads = {
-  activeMainCheckoutThreads: NavigationThreadSummary[];
+  activeMainCheckoutThreads: ActiveMainCheckoutThreadEntry[];
   worktreeThreads: NavigationThreadSummary[];
   settledThreads: NavigationThreadSummary[];
   threadWorktreePaths: string[];
@@ -261,7 +314,7 @@ async function classifySourceThreads(
   sourcePath: string,
   deps: Pick<ProjectMoveDeps, "getThreadOverlay" | "threadHasActiveTurn">,
 ): Promise<ClassifiedProjectThreads> {
-  const activeMainCheckoutThreads: NavigationThreadSummary[] = [];
+  const activeMainCheckoutThreads: ActiveMainCheckoutThreadEntry[] = [];
   const worktreeThreads: NavigationThreadSummary[] = [];
   const settledThreads: NavigationThreadSummary[] = [];
   const worktreePathSet = new Map<string, string>();
@@ -290,45 +343,18 @@ async function classifySourceThreads(
     const isWorktree = threadWorkspaceIsWorktree(thread, overlay?.extraLinkedDirectories);
     if (isWorktree) {
       worktreeThreads.push(thread);
+      collectThreadMoveBlockers(thread, overlay, deps, blockers);
       continue;
     }
 
     const liveCwd = resolveThreadWorkspaceCwd(thread, overlay?.extraLinkedDirectories);
-    if (!liveCwd || !isSamePathIdentity(liveCwd, sourcePath)) {
+    if (!liveCwd || (!isSamePathIdentity(liveCwd, sourcePath) && !isPathStrictlyInside(liveCwd, sourcePath))) {
       // Secondary @-referenced directory, not the thread's active workspace.
       continue;
     }
 
-    activeMainCheckoutThreads.push(thread);
-    if (deps.threadHasActiveTurn(thread.id, thread.source)) {
-      blockers.push({
-        code: "active-turn",
-        message: `Wait for the active turn in "${thread.title}" to finish before moving this project.`,
-        threadId: thread.id,
-        threadTitle: thread.title,
-      });
-    }
-    if (thread.lock) {
-      blockers.push({
-        code: "locked-thread",
-        message: `Unlock "${thread.title}" before moving this project.`,
-        threadId: thread.id,
-        threadTitle: thread.title,
-      });
-    }
-    const runtime = overlay?.codexEnvironmentRuntime;
-    if (
-      runtime
-      && (runtime.actionStatus === "started"
-        || runtime.actionRuns?.some((run) => run.status === "started"))
-    ) {
-      blockers.push({
-        code: "running-environment",
-        message: `Stop running environment actions in "${thread.title}" before moving this project.`,
-        threadId: thread.id,
-        threadTitle: thread.title,
-      });
-    }
+    activeMainCheckoutThreads.push({ thread, liveCwd });
+    collectThreadMoveBlockers(thread, overlay, deps, blockers);
   }
 
   return {
@@ -396,7 +422,7 @@ async function preflightMoveProjectDirectoryInternal(
     deps.loadNavigationState(),
   ]);
 
-  const mode: "move" | "relink" = request.mode ?? (sourceInfo.exists ? "move" : "relink");
+  const mode: "move" | "relink" = request.mode ?? (sourceInfo.exists && sourceInfo.isDirectory ? "move" : "relink");
   const sourceDir = navigation.directories.find(
     (directory) => directory.kind === "directory" && directory.path && isSamePathIdentity(directory.path, sourcePath),
   );
@@ -421,10 +447,12 @@ async function preflightMoveProjectDirectoryInternal(
       message: "Linked Git worktrees cannot be moved as a project. Move the primary checkout instead.",
     });
   }
-  if (mode === "move" && !sourceInfo.exists) {
+  if (mode === "move" && (!sourceInfo.exists || !sourceInfo.isDirectory)) {
     blockers.push({
       code: "source-missing-for-move",
-      message: `Folder not found at ${sourcePath}. Switch to Relink to point this project at its new location.`,
+      message: sourceInfo.exists
+        ? `Source path is not a folder: ${sourcePath}.`
+        : `Folder not found at ${sourcePath}. Switch to Relink to point this project at its new location.`,
     });
   }
   if (targetPath && targetInfo) {
@@ -620,15 +648,17 @@ export async function moveProjectDirectory(
     ? await repairLinkedWorktrees(targetPath, [...allWorktrees.values()])
     : { repaired: [], warnings: [] };
 
-  // 3. Relink non-settled, non-archived main-checkout threads onto targetPath.
+  // 3. Relink non-settled, non-archived main-checkout threads onto targetPath
+  // (preserving any relative subdirectory inside the moved checkout).
   let movedMainCheckoutThreads = 0;
   const skippedThreads: MoveProjectResponse["skippedThreads"] = [];
-  for (const thread of classified.activeMainCheckoutThreads) {
+  for (const { thread, liveCwd } of classified.activeMainCheckoutThreads) {
+    const threadTargetPath = remapMovedSubpath(liveCwd, sourcePath, targetPath);
     try {
       const outcome = await deps.relinkMovedMainCheckoutThread({
         backend: thread.source,
         threadId: thread.id,
-        targetPath,
+        targetPath: threadTargetPath,
       });
       movedMainCheckoutThreads += 1;
       warnings.push(...outcome.warnings);
@@ -643,7 +673,7 @@ export async function moveProjectDirectory(
         backend: thread.source,
         threadId: thread.id,
         sourcePath,
-        targetPath,
+        targetPath: threadTargetPath,
         error: reason,
       });
     }

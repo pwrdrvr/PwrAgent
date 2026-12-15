@@ -1,4 +1,4 @@
-import { access, mkdir, realpath, rm } from "node:fs/promises";
+import { access, mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
@@ -12,7 +12,11 @@ import type {
 } from "@pwragent/shared/contracts/navigation";
 import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
 import type { WorktreeSnapshotSummary } from "@pwragent/shared/contracts/normalized-app-server";
-import { GitDirectoryService } from "../app-server/git-directory-service";
+import {
+  GitDirectoryService,
+  isMissingDirectoryGitError,
+  MissingProjectDirectoryError,
+} from "../app-server/git-directory-service";
 import { runGitCommand } from "../app-server/git-executable";
 import { attachRemoteThreadsToLocalDirectories } from "../app-server/navigation-viewer-pins";
 import {
@@ -185,18 +189,14 @@ it("moves a Git repository, repairs linked worktrees, relinks active main thread
     expect(ready.archivedOrHibernatedSnapshotCount).toBe(1);
     expect(ready.linkedWorktreePaths).toContain(worktreePath);
 
-    // Measure the entire moveProjectDirectory SQLite cost for our write budget.
-    const { result, writes } = await measureSqliteWrites(() =>
-      moveProjectDirectory(
-        { sourcePath: oldPath, targetPath: newPath, mode: "move" },
-        baseDeps,
-      ),
+    // Run the full moveProjectDirectory flow and verify disk move, worktree repair,
+    // main-checkout relink, snapshot rewrite, redirect, and coalesced sidebar projection.
+    // (The SQLite write budget for store.migrateProjectDirectoryPath is measured directly
+    // below without stubbing any SQLite writes inside the measured closure.)
+    const result = await moveProjectDirectory(
+      { sourcePath: oldPath, targetPath: newPath, mode: "move" },
+      baseDeps,
     );
-    expectSqliteWriteBudget({
-      scenario: "project-move-migrate",
-      note: "One project move migrates redirects, launchpad, directory overlay, git status, and thread overlays in a single SQLite transaction.",
-      writes,
-    });
 
     expect(result.movedOnDisk).toBe(true);
     expect(result.movedMainCheckoutThreads).toBe(1);
@@ -602,4 +602,237 @@ it("avoids spawning git subprocesses when reading status of a missing directory"
     service.closeStatusReads();
     await rm(tempDir, { recursive: true, force: true });
   }
+});
+
+it("measures store.migrateProjectDirectoryPath directly against the single-commit SQLite write budget", async () => {
+  vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+  const { dbPath, tempDir } = createTempStateDb("pwragent-project-move-budget-");
+  const db = StateDb.open(dbPath);
+  try {
+    const store = new SqliteOverlayStore(db);
+    const oldPath = "/Users/op/github/PwrSuiteLab";
+    const newPath = "/Users/op/pwrdrvr/PwrSuiteLab";
+
+    await store.upsertDirectoryLaunchpad({
+      directoryKey: `directory:${oldPath}`,
+      directoryKind: "directory",
+      directoryLabel: "PwrSuiteLab",
+      directoryPath: oldPath,
+      backend: "codex",
+      executionMode: "default",
+      workMode: "local",
+      prompt: "Keep draft",
+      registeredAt: 1_000,
+      createdAt: 1_000,
+      updatedAt: 1_000,
+    });
+    await store.setDirectoryThreadsCollapsed({
+      directoryKey: `directory:${oldPath}`,
+      collapsed: true,
+    });
+    const snapshot: WorktreeSnapshotSummary = {
+      id: "snap-budget-1",
+      backend: "codex",
+      threadId: "thread-hib",
+      worktreePath: path.join(tempDir, "wt-budget-1"),
+      repositoryPath: oldPath,
+      snapshotRef: "refs/pwragent/snapshots/snap-budget-1",
+      snapshotCommit: "0123456789abcdef0123456789abcdef01234567",
+      sourceBranch: "feat/old",
+      sourceHead: "0123456789abcdef0123456789abcdef01234567",
+      createdAt: 1_000,
+      ignoredFilesExcluded: false,
+      state: "hibernated",
+    };
+    await store.upsertWorktreeSnapshot({
+      backend: "codex",
+      threadId: "thread-hib",
+      snapshot,
+    });
+    await store.addLinkedDirectory({
+      backend: "codex",
+      threadId: "thread-wt",
+      directory: {
+        id: oldPath,
+        kind: "worktree",
+        label: "PwrSuiteLab",
+        path: oldPath,
+        worktreePath: path.join(tempDir, "wt-live-1"),
+      },
+    });
+
+    const { result, writes } = await measureSqliteWrites(() =>
+      store.migrateProjectDirectoryPath({
+        fromPath: oldPath,
+        toPath: newPath,
+        movedAt: 2_000,
+        repositoryKey: "github.com/pwrdrvr/pwrsuitelab",
+      }),
+    );
+    expectSqliteWriteBudget({
+      scenario: "project-move-migrate",
+      note: "One project move migrates redirects, launchpad, directory overlay, git status, and thread overlays in a single SQLite transaction.",
+      writes,
+    });
+    expect(result.updatedSnapshots).toBe(1);
+    expect(resolveProjectPathRedirect(oldPath, store.readProjectPathRedirects())).toBe(newPath);
+  } finally {
+    db.close();
+    vi.unstubAllEnvs();
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+it("blocks project move when linked worktree or subdirectory threads are active, locked, or running environment actions, and relinks subdirectory CWDs", async () => {
+  const { dbPath, tempDir } = createTempStateDb("pwragent-project-move-blockers-");
+  const db = StateDb.open(dbPath);
+  try {
+    const root = await realpath(tempDir);
+    const sourcePath = canonicalizeNavigationPath(path.join(root, "source", "Monorepo"));
+    const targetPath = canonicalizeNavigationPath(path.join(root, "dest", "Monorepo"));
+    const subPath = `${sourcePath}/packages/api`;
+    const worktreePath = canonicalizeNavigationPath(path.join(root, "worktrees", "wt-1"));
+    await mkdir(subPath, { recursive: true });
+    await mkdir(worktreePath, { recursive: true });
+
+    const store = new SqliteOverlayStore(db);
+    await store.setThreadCodexEnvironmentRuntime({
+      backend: "codex",
+      threadId: "thread-wt-env",
+      codexEnvironmentRuntime: {
+        environmentId: "env-1",
+        environmentName: "Dev",
+        executionTarget: "local",
+        actionStatus: "started",
+      },
+    });
+
+    const threads: NavigationThreadSummary[] = [
+      {
+        id: "thread-wt-active",
+        source: "codex",
+        title: "Active worktree",
+        titleSource: "derived",
+        linkedDirectories: [{ id: sourcePath, kind: "worktree", label: "Monorepo", path: sourcePath, worktreePath }],
+        inbox: { inInbox: false },
+      },
+      {
+        id: "thread-wt-env",
+        source: "codex",
+        title: "Worktree env",
+        titleSource: "derived",
+        linkedDirectories: [{ id: sourcePath, kind: "worktree", label: "Monorepo", path: sourcePath, worktreePath }],
+        inbox: { inInbox: false },
+      },
+      {
+        id: "thread-subdir",
+        source: "codex",
+        title: "Subdirectory thread",
+        titleSource: "derived",
+        linkedDirectories: [{ id: subPath, kind: "local", label: "api", path: subPath }],
+        inbox: { inInbox: false },
+      },
+    ];
+
+    const relinkCalls: Array<{ threadId: string; targetPath: string }> = [];
+    const baseDeps: ProjectMoveDeps = {
+      loadNavigationState: async () => ({ directories: [], threads }),
+      getThreadOverlay: (identity) => store.getThreadOverlayState(identity),
+      countSnapshotsForRepository: () => 0,
+      threadHasActiveTurn: (id) => id === "thread-wt-active" || id === "thread-subdir",
+      relinkMovedMainCheckoutThread: async ({ threadId, targetPath: dest }) => {
+        relinkCalls.push({ threadId, targetPath: dest });
+        return { warnings: [] };
+      },
+      migrateProjectDirectoryPath: (params) => store.migrateProjectDirectoryPath(params),
+      now: () => 2_000,
+    };
+
+    const blocked = await preflightMoveProjectDirectory(
+      { sourcePath, targetPath, mode: "move" },
+      baseDeps,
+    );
+    expect(blocked.canProceed).toBe(false);
+    expect(blocked.activeMainCheckoutThreadCount).toBe(1);
+    expect(blocked.worktreeThreadCount).toBe(2);
+    expect(blocked.blockers).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ code: "active-turn", threadId: "thread-wt-active" }),
+        expect.objectContaining({ code: "running-environment", threadId: "thread-wt-env" }),
+        expect.objectContaining({ code: "active-turn", threadId: "thread-subdir" }),
+      ]),
+    );
+
+    // Clear blockers and verify the subdirectory thread is relinked to <targetPath>/packages/api.
+    await store.setThreadCodexEnvironmentRuntime({
+      backend: "codex",
+      threadId: "thread-wt-env",
+      codexEnvironmentRuntime: {
+        environmentId: "env-1",
+        environmentName: "Dev",
+        executionTarget: "local",
+        actionStatus: "exited",
+      },
+    });
+    const moved = await moveProjectDirectory(
+      { sourcePath, targetPath, mode: "move" },
+      { ...baseDeps, threadHasActiveTurn: () => false },
+    );
+    expect(moved.movedMainCheckoutThreads).toBe(1);
+    expect(relinkCalls).toEqual([{ threadId: "thread-subdir", targetPath: `${targetPath}/packages/api` }]);
+  } finally {
+    db.close();
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+it("refuses to move a regular file when sourcePath is not a directory", async () => {
+  const { tempDir } = createTempStateDb("pwragent-project-move-file-");
+  try {
+    const root = await realpath(tempDir);
+    const filePath = canonicalizeNavigationPath(path.join(root, "not-a-dir.txt"));
+    const targetPath = canonicalizeNavigationPath(path.join(root, "moved-dir"));
+    await writeFile(filePath, "hello", "utf8");
+
+    const deps: ProjectMoveDeps = {
+      loadNavigationState: async () => ({ directories: [], threads: [] }),
+      getThreadOverlay: async () => undefined,
+      countSnapshotsForRepository: () => 0,
+      threadHasActiveTurn: () => false,
+      relinkMovedMainCheckoutThread: async () => ({ warnings: [] }),
+      migrateProjectDirectoryPath: () => ({ updatedOverlays: 0, updatedSnapshots: 0 }),
+    };
+
+    const preflight = await preflightMoveProjectDirectory(
+      { sourcePath: filePath, targetPath, mode: "move" },
+      deps,
+    );
+    expect(preflight.sourceExists).toBe(false);
+    expect(preflight.canProceed).toBe(false);
+    expect(preflight.blockers.map((b) => b.code)).toContain("source-missing-for-move");
+    await expect(
+      moveProjectDirectory({ sourcePath: filePath, targetPath, mode: "move" }, deps),
+    ).rejects.toThrow(/not a folder/i);
+    expect(await exists(filePath)).toBe(true);
+    expect(await exists(targetPath)).toBe(false);
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+it("does not misclassify a missing Git executable ENOENT as a missing project folder", () => {
+  const spawnGitEnoent = Object.assign(new Error("spawn /missing/git ENOENT"), { code: "ENOENT" });
+  expect(isMissingDirectoryGitError(spawnGitEnoent)).toBe(false);
+  expect(isMissingDirectoryGitError(new Error("ENOENT: no such file or directory, open '.git/config'"))).toBe(false);
+  expect(isMissingDirectoryGitError(new MissingProjectDirectoryError("/missing/repo"))).toBe(true);
+  expect(
+    isMissingDirectoryGitError(
+      new Error("fatal: cannot change to '/missing/repo': No such file or directory"),
+    ),
+  ).toBe(true);
+  expect(
+    isMissingDirectoryGitError(
+      new Error("fatal: cannot change to 'C:/missing/repo': The system cannot find the path specified"),
+    ),
+  ).toBe(true);
 });

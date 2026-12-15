@@ -188,10 +188,20 @@ describe("federated project destinations", () => {
       fc.array(dirArb, { minLength: 0, maxLength: 6 }),
       labelArb,
       repoArb,
-      (rawDirs, label, repo) => {
+      fc.boolean(),
+      (rawDirs, label, repo, isCheckoutProject) => {
         const seen = new Set<string>();
         const dirs = rawDirs.filter((d) => !seen.has(d.key) && Boolean(seen.add(d.key)));
         const thread = {
+          ...(isCheckoutProject
+            ? {
+                checkoutProject: {
+                  key: `directory:/peer/${label}`,
+                  label,
+                  ...(repo ? { repositoryKey: repo } : {}),
+                },
+              }
+            : {}),
           linkedDirectories: [{
             id: `/peer/${label}`,
             kind: "local" as const,
@@ -209,20 +219,96 @@ describe("federated project destinations", () => {
 
   it("flattens multi-hop and cyclic project path redirects safely", () => {
     const paths = ["/Users/op/a/Repo", "/Users/op/b/Repo", "/Users/op/c/Repo", "/Users/op/d/Repo"];
+    // Deterministic multi-hop, cycle, and self-loop examples.
+    const chainMap = buildProjectPathRedirectMap([
+      { fromPath: "/Users/op/a/Repo", toPath: "/Users/op/b/Repo", movedAt: 1 },
+      { fromPath: "/Users/op/b/Repo", toPath: "/Users/op/c/Repo", movedAt: 2 },
+    ]);
+    expect(resolveProjectPathRedirect("/Users/op/a/Repo", chainMap)).toBe("/Users/op/c/Repo");
+    expect(resolveProjectPathRedirect("/Users/op/b/Repo", chainMap)).toBe("/Users/op/c/Repo");
+
+    const cycleMap = buildProjectPathRedirectMap([
+      { fromPath: "/Users/op/a/Repo", toPath: "/Users/op/b/Repo", movedAt: 1 },
+      { fromPath: "/Users/op/b/Repo", toPath: "/Users/op/a/Repo", movedAt: 2 },
+      { fromPath: "/Users/op/c/Repo", toPath: "/Users/op/c/Repo", movedAt: 3 },
+    ]);
+    expect(resolveProjectPathRedirect("/Users/op/a/Repo", cycleMap)).toBe("/Users/op/a/Repo");
+    expect(resolveProjectPathRedirect("/Users/op/b/Repo", cycleMap)).toBe("/Users/op/b/Repo");
+    expect(resolveProjectPathRedirect("/Users/op/c/Repo", cycleMap)).toBe("/Users/op/c/Repo");
+
     fc.assert(fc.property(
       fc.array(fc.tuple(fc.constantFrom(...paths), fc.constantFrom(...paths)), { maxLength: 8 }),
       (edges) => {
         const redirects = edges.map(([fromPath, toPath], i) => ({ fromPath, toPath, movedAt: i + 1 }));
         const map = buildProjectPathRedirectMap(redirects);
+
+        // Reference oracle: last-write-wins direct map, then walk hops with cycle detection.
+        const direct = new Map<string, string>();
+        for (const { fromPath, toPath } of redirects) {
+          direct.set(fromPath, toPath);
+        }
+        const expectedSink = (start: string): string => {
+          const visited = new Set<string>([start]);
+          let current = start;
+          while (true) {
+            const next = direct.get(current);
+            if (!next || next === current) {
+              return current;
+            }
+            if (visited.has(next)) {
+              // Cycle detected: drop redirect so caller stays at start.
+              return start;
+            }
+            visited.add(next);
+            current = next;
+          }
+        };
+
         for (const p of paths) {
+          const expected = expectedSink(p);
           const once = resolveProjectPathRedirect(p, map);
           const twice = resolveProjectPathRedirect(once, map);
-          // Resolving must always terminate and reach a fixed point when acyclic.
-          expect(typeof once).toBe("string");
-          expect(typeof twice).toBe("string");
+          expect(once).toBe(expected);
+          expect(twice).toBe(once);
+          if (expected === p) {
+            expect(map.has(p)).toBe(false);
+          } else {
+            expect(map.get(p)).toBe(expected);
+          }
         }
       },
-    ), { numRuns: 50 });
+    ), { numRuns: 60 });
+  });
+
+  it("coalesces differently-named checkoutProject threads onto one unconfigured placeholder by repository key", () => {
+    const placeholder: RemoteHomeCandidate = {
+      key: "remote-project:pwragnt",
+      kind: "directory",
+      label: "PwrAgnt",
+      localAvailability: "unconfigured",
+      repositoryKey: "github.com/pwrdrvr/pwragnt",
+      repositoryKeys: ["github.com/pwrdrvr/pwragnt"],
+    };
+    const windowsCheckoutThread = {
+      checkoutProject: {
+        key: "directory:C:/Users/op/PwrAgent",
+        label: "PwrAgent",
+        repositoryKey: "github.com/pwrdrvr/pwragnt",
+      },
+      gitOriginUrl: "https://github.com/pwrdrvr/PwrAgnt.git",
+      linkedDirectories: [{
+        id: "C:/Users/op/PwrAgent",
+        kind: "local" as const,
+        label: "PwrAgent",
+        path: "C:/Users/op/PwrAgent",
+        repositoryKey: "github.com/pwrdrvr/pwragnt",
+      }],
+    };
+    const dirs = [placeholder];
+    expect(findRemoteHomeDirectoryIndex(dirs, windowsCheckoutThread)).toBe(0);
+    expect(
+      findRemoteHomeDirectoryIndex(dirs, windowsCheckoutThread, indexRemoteHomeDirectories(dirs)),
+    ).toBe(0);
   });
 
   it("prefers a healthy shared-remote checkout over a missing origin-matching checkout", () => {

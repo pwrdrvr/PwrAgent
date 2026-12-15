@@ -388,7 +388,19 @@ export function findRemoteHomeDirectoryIndex(
   const home = linkedByHomePreference[0];
   if (home && thread.checkoutProject) {
     const effectiveHome = withThreadRepositoryFallback(home, thread.gitOriginUrl);
-    return lookup ? lookup.findCheckout(effectiveHome) : matchCheckoutHome(effectiveHome, directories);
+    const checkoutMatch = lookup
+      ? lookup.findCheckout(effectiveHome)
+      : matchCheckoutHome(effectiveHome, directories);
+    if (checkoutMatch !== undefined) {
+      return checkoutMatch;
+    }
+    const checkoutRepos = repositoryIdentities(effectiveHome);
+    if (checkoutRepos.length > 0) {
+      return lookup
+        ? lookup.findPlaceholderByRepository(checkoutRepos)
+        : matchPlaceholderRepositoryHome(checkoutRepos, directories);
+    }
+    return undefined;
   }
   if (home && classifyDirectory(home).kind === "workspace") {
     if (lookup) return lookup.workspace;

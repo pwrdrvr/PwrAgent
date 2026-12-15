@@ -664,22 +664,29 @@ export function buildProjectPathRedirectMap(
     if (!from || !to) continue;
     const fromId = redirectPathIdentity(from);
     const toId = redirectPathIdentity(to);
-    if (fromId === toId) continue;
+    if (fromId === toId) {
+      direct.delete(fromId);
+      continue;
+    }
     direct.set(fromId, to);
   }
   const flattened = new Map<string, string>();
   for (const [fromId, firstTarget] of direct) {
     let current = firstTarget;
     const visited = new Set<string>([fromId]);
+    let hitCycle = false;
     while (true) {
       const currentId = redirectPathIdentity(current);
-      if (visited.has(currentId)) break;
+      if (visited.has(currentId)) {
+        hitCycle = true;
+        break;
+      }
       visited.add(currentId);
       const next = direct.get(currentId);
       if (!next) break;
       current = next;
     }
-    if (redirectPathIdentity(current) !== fromId) {
+    if (!hitCycle && redirectPathIdentity(current) !== fromId) {
       flattened.set(fromId, current);
     }
   }

@@ -4553,6 +4553,9 @@ function DesktopAppShell(props: {
             onClose={() => setMoveProject(undefined)}
             onMoved={(response) => {
               const sourceKey = `directory:${response.sourcePath}`;
+              dismissAppNotice(`launchpad-directory-missing:${sourceKey}:${response.sourcePath}`);
+              dismissAppNotice(`launchpad-directory-missing:${moveProject.target.key}:${response.sourcePath}`);
+              dismissAppNotice(`launchpad-directory-missing:${moveProject.target.key}:${moveProject.target.path}`);
               if (
                 navigation.selectedLaunchpad?.directoryKey === sourceKey
                 || navigation.selectedLaunchpad?.directoryKey === moveProject.target.key

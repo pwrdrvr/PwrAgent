@@ -139,11 +139,18 @@ function emptyUnlessGitCircuitOpen(error: unknown): string {
 
 const DIRECTORY_GIT_EXECUTABLE_CHANGED = new Error("Git executable changed before the directory status read");
 
+export class MissingProjectDirectoryError extends Error {
+  readonly code = "ENOENT";
+
+  constructor(cwd: string) {
+    super(`Folder not found on disk: ${cwd}`);
+    this.name = "MissingProjectDirectoryError";
+  }
+}
+
 async function assertDirectoryExistsBeforeGitSpawn(cwd: string): Promise<void> {
   if (await statIfPresent(cwd)) return;
-  const error = new Error(`Folder not found on disk: ${cwd}`) as NodeJS.ErrnoException;
-  error.code = "ENOENT";
-  throw error;
+  throw new MissingProjectDirectoryError(cwd);
 }
 
 async function readBundledDirectoryHead(cwd: string, env: NodeJS.ProcessEnv, metadataRead: { signal: AbortSignal; selected: () => boolean }) {
@@ -2036,8 +2043,7 @@ export class GitDirectoryService {
 }
 
 export function isMissingDirectoryGitError(error: unknown, message?: string): boolean {
-  const code = (error as NodeJS.ErrnoException | undefined)?.code;
-  if (code === "ENOENT") return true;
+  if (error instanceof MissingProjectDirectoryError) return true;
   const text = message ?? (error instanceof Error ? error.message : String(error));
-  return /cannot change to ['"][^'"]+['"]:\s*(?:No such file or directory|The system cannot find the (?:path|file) specified)|ENOENT/i.test(text);
+  return /cannot change to ['"][^'"]+['"]:\s*(?:No such file or directory|The system cannot find the (?:path|file) specified)/i.test(text);
 }

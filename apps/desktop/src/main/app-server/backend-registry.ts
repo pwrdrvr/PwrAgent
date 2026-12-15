@@ -8943,8 +8943,7 @@ export class DesktopBackendRegistry {
   }
 
   invalidateAllThreadListCaches(): void {
-    this.invalidateThreadListCache("codex");
-    this.invalidateThreadListCache("claude");
+    this.invalidateThreadListCache(undefined, true);
     this.threadInfoStore.clear();
   }
 
