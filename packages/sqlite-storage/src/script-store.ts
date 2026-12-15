@@ -1,5 +1,6 @@
 import type { ScriptStorePort } from "@pwragent/owner-core/script-registry";
 import type { ScriptManifest, ScriptRunRecord } from "@pwragent/shared/scripts";
+import { AutomationSavingsStore } from "./automation-savings-store";
 import type { StateDb } from "./state-db";
 
 export const SCRIPT_SCHEMA = `
@@ -67,6 +68,13 @@ export class ScriptStore implements ScriptStorePort {
     const metadata = { runId, slug, version, status, durationMs, toolCallCount, decisionCallCount, agentPromptCount, frontierCostMicros };
     db.transaction(() => {
       if (status === "succeeded" || status === "no_op") {
+        // A workflow accounts for its own steps. Do not credit the same action twice.
+        if (!record.workflow && !agentPromptCount) {
+          new AutomationSavingsStore(this.state).record("script:" + runId, {
+            at: Date.now(), kind: "script", slug, runId, units: 1,
+            measuredMicros: 0, estimatedMicros: 0, ...record.decisionSpend,
+          });
+        }
         for (const [key, value] of changes) {
           if (value === null) db.prepare("DELETE FROM script_kv WHERE scope = ? AND key = ?").run(scope, key);
           else db.prepare("INSERT OR REPLACE INTO script_kv (scope, key, value) VALUES (?, ?, ?)").run(scope, key, value);

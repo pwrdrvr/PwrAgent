@@ -1,3 +1,5 @@
+import { automationSavings } from "@pwragent/owner-core/automation-savings-ledger";
+import { savingsRequest } from "@pwragent/shared/automation-savings";
 import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
@@ -15,6 +17,7 @@ import { getMainLogger } from "../log";
 import { isProcessAlive } from "../profile";
 import { ScriptService } from "../scripts/script-service";
 import { workflowGraphStorage } from "../storage/desktop-workflow-graph-storage";
+import { dreamingCards, dreamingDecision } from "./dreaming-workflow";
 import { builtinWorkflows, workflowPrompts } from "./builtin-workflows";
 import type { WorkflowObservation, WorkflowWait as Wait } from "./workflow-evidence";
 
@@ -73,6 +76,7 @@ export class WorkflowService {
     const version = args.version === undefined ? undefined : workflowNumber(args.version);
     const id = args.runId as string;
     switch (operation) {
+      case "automation_savings_summary": return automationSavings(this.store.savings(), savingsRequest(args));
       case "workflow_list": return this.store.list();
       case "workflow_get": return this.store.get(workflowKey(args.slug), version);
       case "workflow_runs": return this.store.runs(actor, id);
@@ -156,12 +160,13 @@ export class WorkflowService {
         }
         return this.wait(actor, node, signal);
       },
-      action: async (node, args, signal) => {
+      action: async (node, args, signal, accepted) => {
         await this.authorize(actor, args);
         signal.throwIfAborted();
         switch (node.type) {
           case "script": {
             let input = args;
+            if (node.slug === "dreaming-scan") input = { signals: this.store.savings().signals() };
             if (node.slug === "workflow-preflight") {
               workflowCheck(typeof args.prUrl === "string" && args.prUrl, "PR URL");
               const { pr } = await this.observe(actor, {
@@ -170,9 +175,13 @@ export class WorkflowService {
               workflowCheck(pr, "selected PR attachment");
               input = workflowObject(await this.host.workflowGitState(actor.backend, actor.threadId, pr));
             }
-            return this.scripts.workflow(actor, node.slug, input, signal);
+            const output = await this.scripts.workflow(actor, node.slug, input, signal);
+            return node.slug === "dreaming-select" ? dreamingCards(output) : output;
           }
-          case "decision": return this.host.callScriptTool(actor, "decisions_invoke", args, signal);
+          case "decision": {
+            const request = args.name === "dreaming_classify" ? dreamingDecision(args.inputs) : args;
+            return this.host.callScriptTool(actor, "decisions_invoke", request, signal);
+          }
           case "tool":
             if (node.name === "start_review") return this.review(actor, args, signal);
             return this.host.callScriptTool(actor, node.name, args, signal);
@@ -194,7 +203,9 @@ export class WorkflowService {
                 automationRunId, automationName: "Workflow " + node.role, suppressBindingBroadcast: true,
                 routing: { callerKind: "workflow", role: node.role, stepKind: node.role },
               });
-              return { backend: node.backend, threadId: turn.headlessThreadId, turnId: turn.turnId };
+              const target = { backend: node.backend, threadId: turn.headlessThreadId, turnId: turn.turnId };
+              accepted(target);
+              return target;
             }, ({ backend, notification }) => {
               if (backend !== node.backend || notification.method !== "thread/turnQueue/updated") return;
               const p = notification.params;

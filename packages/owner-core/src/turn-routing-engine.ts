@@ -1,3 +1,4 @@
+import { estimateTokenUsageCost } from "@pwragent/shared/token-usage-pricing";
 import type { BackendLaunchpadOptions } from "@pwragent/shared/contracts/backend";
 import { findOfferedModelOption, modelMenuEntryProviderId } from "@pwragent/shared/model-menu";
 import {
@@ -15,6 +16,7 @@ export interface TurnRoutingStorage {
   upsert(rule: TurnRoutingRule): StoredTurnRoutingRule;
   delete(id: string): boolean;
   record(decision: TurnRouteDecision, threadId: string): void;
+  recordDownshift?(rule: string, turn: { backend: string; threadId: string; turnId: string }): void;
 }
 
 export type RoutingCapabilities = BackendLaunchpadOptions & {
@@ -24,6 +26,23 @@ export type RoutingCapabilities = BackendLaunchpadOptions & {
 };
 
 const effortOrder = ["off", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+
+export function isRoutingDownshift({ original, effective }: TurnRouteDecision) {
+  const before = effortOrder.indexOf(original.reasoningEffort ?? "");
+  const after = effortOrder.indexOf(effective.reasoningEffort ?? "");
+  if (original.model !== effective.model || original.backend !== effective.backend) {
+    const price = (target: TurnRouteTarget) => estimateTokenUsageCost({
+      model: target.model, serviceTier: target.serviceTier, uncachedInputTokens: 1000,
+      cachedInputTokens: 0, outputTokens: 1000,
+    })?.totalCostMicros;
+    const from = price(original);
+    const to = price(effective);
+    return from !== undefined && to !== undefined && to < from;
+  }
+  return (after >= 0 && after < before)
+    || (["priority", "fast"].includes(original.serviceTier ?? "")
+      && !["priority", "fast"].includes(effective.serviceTier ?? ""));
+}
 
 // Project predicates may only lower a known effort. A project cannot opt
 // itself into a more expensive model, a different endpoint or another key.

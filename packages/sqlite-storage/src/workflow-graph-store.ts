@@ -5,6 +5,7 @@ import {
   StaleWorkflowCheckpoint, workflowSummary, type WorkflowActor, type WorkflowRun, type WorkflowStep, type WorkflowStore, type WorkflowSummary,
 } from "@pwragent/owner-core/workflow-graph-engine";
 import { validateWorkflowGraph, type WorkflowGraph } from "@pwragent/shared/workflow-graph";
+import { AutomationSavingsStore } from "./automation-savings-store";
 import type { StateDb } from "./state-db";
 
 export const WORKFLOW_GRAPH_SCHEMA = `
@@ -100,6 +101,8 @@ export class WorkflowGraphStore implements WorkflowStore {
     return validateWorkflowGraph(this.read(row.file));
   }
 
+  readonly savings = () => new AutomationSavingsStore(this.state);
+
   save(run: WorkflowRun, ...steps: WorkflowStep[]) {
     const db = this.state.raw;
     const revision = run.revision + 1;
@@ -119,6 +122,15 @@ export class WorkflowGraphStore implements WorkflowStore {
           previous = row.checkpoint;
           db.prepare("UPDATE workflow_graph_runs SET owner = ?, revision = ?, active = ?, summary = ?, checkpoint = ? WHERE id = ?")
             .run(process.pid, revision, active, summary, checkpoint, run.id);
+        }
+        const savings = new AutomationSavingsStore(this.state);
+        const completed = active || steps.length ? steps : run.frames.flatMap((f) => f.step ?? []);
+        for (const step of completed) {
+          for (const [index, receipt] of (step.accounting ?? []).entries()) {
+            savings.record("workflow:" + run.id + ":" + step.seq + ":" + index, {
+              ...receipt, at: Date.now(), runId: run.id, slug: run.frames[0]!.slug, kind: "workflow",
+            }, receipt.turn);
+          }
         }
         if (steps.length) {
           const saveStep = db.prepare(`INSERT OR REPLACE INTO workflow_graph_steps (run, seq, status, metadata) VALUES (?, ?, ?, ?)`);

@@ -6,8 +6,11 @@ import {
   type WorkflowAction, type WorkflowData, type WorkflowGraph, type WorkflowNode,
 } from "@pwragent/shared/workflow-graph";
 
+import { decisionSpend } from "./automation-savings-ledger";
+
 export type WorkflowActor = { backend: AppServerBackendKind; threadId: string; turnId: string };
 export type WorkflowStep = {
+  accounting?: { units: number; measuredMicros: number; estimatedMicros: number; tokens: number; turn?: WorkflowActor }[];
   seq: number;
   slug: string;
   version: number;
@@ -55,7 +58,7 @@ export interface WorkflowStore {
 
 type Gate = Extract<WorkflowNode, { type: "wait" | "approval" }>;
 export type WorkflowPorts = {
-  action: (node: WorkflowAction, args: WorkflowData, signal: AbortSignal) => Promise<unknown>;
+  action: (node: WorkflowAction, args: WorkflowData, signal: AbortSignal, accepted: (turn: WorkflowActor) => void) => Promise<unknown>;
   gate: (node: Gate, signal: AbortSignal) => Promise<"ok" | "approved" | "rejected" | WorkflowData>;
   now: () => number;
   sleep: (ms: number, signal: AbortSignal) => Promise<void>;
@@ -112,9 +115,17 @@ function task(action: WorkflowAction, args: WorkflowData): Task {
   return { action, args, micros };
 }
 
-async function dispatch(ports: WorkflowPorts, { action, args }: Task, signal: AbortSignal): Promise<Result> {
+async function dispatch(ports: WorkflowPorts, { action, args, micros }: Task, signal: AbortSignal, step: WorkflowStep): Promise<Result> {
   signal.throwIfAborted();
-  const value = await ports.action(action, args, signal);
+  const accounting = step.accounting ??= [];
+  const receipt: typeof accounting[number] = { units: 0, measuredMicros: 0, estimatedMicros: micros, tokens: 0 };
+  const value = await ports.action(action, args, signal, (turn) => {
+    receipt.turn = turn;
+    accounting.push(receipt);
+  });
+  receipt.units = action.type === "decision" && Array.isArray(args.inputs) ? args.inputs.length : 1;
+  if (action.type === "decision") Object.assign(receipt, decisionSpend(value, micros));
+  if (!receipt.turn) accounting.push(receipt);
   if (action.type !== "decision") return { port: "ok", value };
   const port = String(lookup(value, action.path.split(".")));
   workflowCheck(action.ports.includes(port), "decision result");
@@ -122,7 +133,7 @@ async function dispatch(ports: WorkflowPorts, { action, args }: Task, signal: Ab
 }
 
 async function join(
-  ports: WorkflowPorts, node: Extract<WorkflowNode, { type: "foreach" }>, tasks: Task[], signal: AbortSignal, deadline: number,
+  ports: WorkflowPorts, node: Extract<WorkflowNode, { type: "foreach" }>, tasks: Task[], signal: AbortSignal, step: WorkflowStep,
 ) {
   let cursor = 0;
   let failed = false;
@@ -132,10 +143,10 @@ async function join(
       signal.throwIfAborted();
       // A worker may resume in a microtask before the deadline timer fires.
       // Expiry stops the entire join, including in collect mode.
-      if (ports.now() >= deadline) throw new Error("timeout");
+      if (ports.now() >= step.deadline) throw new Error("timeout");
       const index = cursor++;
       try {
-        results[index] = await dispatch(ports, tasks[index]!, signal);
+        results[index] = await dispatch(ports, tasks[index]!, signal, step);
       } catch {
         failed = true;
         results[index] = { failed: true };
@@ -250,7 +261,7 @@ export class WorkflowEngine {
     const { tasks, resolve, bind } = prepared;
     switch (node.type) {
       case "match": return { port: String(matches(node, resolve(node.path))), value: null };
-      case "foreach": return join(this.ports, node, tasks, signal, f.step!.deadline);
+      case "foreach": return join(this.ports, node, tasks, signal, f.step!);
       case "wait":
         if (node.when === "timer") {
           const remaining = f.step!.started + node.delayMs! - this.ports.now();
@@ -266,7 +277,7 @@ export class WorkflowEngine {
         workflowCheck(port === "approved" || port === "rejected", "approval");
         return { port, value: port };
       }
-      default: return dispatch(this.ports, tasks[0]!, signal);
+      default: return dispatch(this.ports, tasks[0]!, signal, f.step!);
     }
   }
 

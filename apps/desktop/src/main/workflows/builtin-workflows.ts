@@ -1,5 +1,7 @@
 import type { WorkflowGraph, WorkflowNode } from "@pwragent/shared/workflow-graph";
 
+import { dreamingWorkflow } from "./dreaming-workflow";
+
 function turn(id: string, role: string, vars: Record<string, string> = {}): WorkflowNode {
   const mechanical = role === "rebase";
   return {
@@ -92,4 +94,4 @@ const delivery: WorkflowGraph = {
   ],
 };
 
-export const builtinWorkflows = [ready, triage, delivery];
+export const builtinWorkflows = [ready, triage, delivery, dreamingWorkflow];

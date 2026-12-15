@@ -74,7 +74,7 @@ it("pins immutable versions and fences stale workers after SQLite reopen at each
     await measure("workflow-idle", "Read a suspended run without writes", async () => {
       expect(store.runs(actor).runs[0]?.status).toBe("waiting");
       expect(store.recover(() => true)).toEqual([]);
-      expect(store.list()).toHaveLength(4);
+      expect(store.list()).toHaveLength(builtinWorkflows.length + 1);
     });
     store.publish({ ...gate, version: 2 });
     db.close();

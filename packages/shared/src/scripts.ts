@@ -33,6 +33,8 @@ export type ScriptRunRecord = {
   result?: unknown;
   error?: string;
   frontierCostMicros?: number;
+  decisionSpend?: { measuredMicros: number; estimatedMicros: number; tokens: number };
+  workflow?: boolean;
 };
 
 export type ScriptPrompt = {

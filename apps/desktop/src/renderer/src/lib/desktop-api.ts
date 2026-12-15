@@ -1589,6 +1589,8 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   manageThreadPendingWakes?: (
     request: import("@pwragent/shared/contracts/thread-pending-wakes").ThreadPendingWakesRequest,
   ) => Promise<import("@pwragent/shared/contracts/thread-pending-wakes").ThreadPendingWakesResponse>;
+  readAutomationSavings?: (request: import("@pwragent/shared/automation-savings").SavingsRequest) =>
+    Promise<import("@pwragent/shared/automation-savings").AutomationSavingsSummary>;
   readUsageActivity?: (request: ReadUsageActivityRequest) => Promise<ReadUsageActivityResponse>;
   /** Stored totals for a local thread and every sub-thread under it. */
   readThreadFamilyPricing?: (request: ReadThreadFamilyPricingRequest) => Promise<ReadThreadFamilyPricingResponse>;

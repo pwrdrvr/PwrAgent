@@ -26,12 +26,16 @@ const graph = {
   },
 };
 const operations = {
+  automation_savings_summary: ["Read profile automation savings in UTC. Presets model avoided turns. Estimates are separate from measured usage.", {
+    days: { type: "integer", enum: [7, 30, 90] },
+    baseline: { type: "string", enum: ["smol", "regular", "smart", "ultra"] },
+  }, []],
   workflow_upsert: ["Publish the next immutable graph version, beginning at 1. Copy starters under new IDs and slugs.", { graph }, ["graph"]],
   workflow_patch_node: ["Replace an existing node by ID against the specified version and publish its successor.", { slug, version, node }, ["slug", "version", "node"]],
   workflow_get: ["Read a graph version, default latest.", { slug, version }, ["slug"]],
   workflow_list: ["List available graphs and their latest versions.", {}, []],
   workflow_validate: ["Check a graph without executing or publishing it. The first node is the entry. Wire each port to one node or named exit.", { graph }, ["graph"]],
-  workflow_trigger: ["Start a bounded workflow as this Agent. Cost caps apply to reserved costs. Inspect workflow_runs for progress.", { slug, version, input: data }, ["slug"]],
+  workflow_trigger: ["Start a bounded workflow as this Agent. Use slug dreaming with no input for reviewable optimization proposals, or schedule the dreaming script in Automations. Cost caps apply to reserved costs. Inspect workflow_runs for progress.", { slug, version, input: data }, ["slug"]],
   workflow_runs: ["List this thread's recent runs. Include runId for the last 100 step checkpoints.", { runId }, []],
   workflow_cancel: ["Cancel this thread's active workflow and abort pending work.", { runId }, ["runId"]],
   workflow_retry: ["Start a new run from entry using a failed or cancelled run's version and inputs. Earlier effects may repeat.", { runId }, ["runId"]],
@@ -45,7 +49,7 @@ export function workflowTools(handler?: WorkflowHandler): AgentToolDefinition[] 
     const [description, properties, required] = operations[name];
     return {
       name, description, namespace: PWRAGENT_TOOL_NAMESPACE, deferLoading: true,
-      annotations: { readOnlyHint: ["workflow_list", "workflow_get", "workflow_validate", "workflow_runs"].includes(name) },
+      annotations: { readOnlyHint: ["automation_savings_summary", "workflow_list", "workflow_get", "workflow_validate", "workflow_runs"].includes(name) },
       inputSchema: { type: "object", additionalProperties: false, properties, required },
       async dispatch(args, context) {
         try {

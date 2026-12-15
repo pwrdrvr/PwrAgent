@@ -8,6 +8,7 @@ import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { type AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import { type DesktopHelperModelSettings } from "@pwragent/shared/helper-models";
 import { formatFederationPeerDisplayLabelParts, type FederationTarget } from "@pwragent/shared/contracts/federation";
+import { UsageSavingsView } from "./UsageSavingsView";
 import { UsageTimeline, type UsageChartForecast, type UsageChartMember } from "./UsageTimeline";
 import { UsageLimitsBand } from "./UsageLimitsBand";
 import { UsageAccountTokenTrend } from "./UsageAccountTokenTrend";
@@ -129,11 +130,17 @@ function nameList(names: string[]) {
   return names.length <= 3 ? names.join(", ") : `${names.slice(0, 2).join(", ")} and ${names.length - 2} more`;
 }
 
-export function UsageActivity({ desktopApi, initialProvider }: {
+export function UsageActivity({ desktopApi, initialProvider, onLensChange }: {
   desktopApi?: DesktopApi;
   /** Focus this provider's account limits, as the surface that opened the window asked. */
   initialProvider?: string;
+  onLensChange?: (savings: boolean) => void;
 }) {
+  const [savings, setSavings] = useState(false);
+  const showLens = useCallback((next: boolean) => {
+    setSavings(next);
+    onLensChange?.(next);
+  }, [onLensChange]);
   const [sources, setSources] = useState<Source[]>([{ label: "This instance", target: { scope: "local" } }]);
   // Until discovery settles, a read would miss every peer and immediately be
   // replaced; the first read waits for it.
@@ -211,12 +218,13 @@ export function UsageActivity({ desktopApi, initialProvider }: {
   useEffect(() => desktopApi?.onUsageActivityFocusProvider?.((value) => {
     const provider = parseUsageLimitProvider(value);
     if (!provider) return;
+    showLens(false);
     setFocusProvider(provider);
     setFocusKey(undefined);
     // A filter on another provider's account would hide the one asked for.
     const filter = accountFilterRef.current;
     if (filter && usageAccountProvider(filter) !== provider) selectAccountRef.current("");
-  }), [desktopApi]);
+  }), [desktopApi, showLens]);
   useEffect(() => {
     const readModelSettings = () => void desktopApi?.readSettings?.({}).then((value) => {
       if (!mounted.current) return;
@@ -717,8 +725,15 @@ export function UsageActivity({ desktopApi, initialProvider }: {
 
   const effectiveResultsHeight = dragHeightRef.current ?? resultsHeight;
 
+  const lens = <div className="usage-segmented usage-lens" role="group" aria-label="Usage view">
+    <button type="button" aria-pressed={!savings} onClick={() => showLens(false)}>Limits and spend</button>
+    <button type="button" aria-pressed={savings} onClick={() => showLens(true)}>Savings</button>
+  </div>;
+  if (savings) return <UsageSavingsView desktopApi={desktopApi} lens={lens} />;
+
   return <div className="usage-workspace" aria-label="Usage Activity" aria-busy={pending}>
     <div className="usage-controls" title={`Times in ${LOCAL_TIME_ZONE}`}>
+      {lens}
       <div className="usage-instances" role="group" aria-label="Instances">
         {sources.map((source) => {
           const id = sourceId(source.target);

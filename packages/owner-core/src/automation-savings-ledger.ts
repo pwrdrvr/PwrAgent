@@ -1,0 +1,121 @@
+import {
+  savingsRequest, type AutomationSavingsSummary, type SavingsLeader, type SavingsRequest,
+} from "@pwragent/shared/automation-savings";
+
+export type SavingsEvent = {
+  at: number;
+  kind: "script" | "workflow" | "routing";
+  slug: string;
+  runId: string;
+  units: number;
+  measuredMicros: number;
+  estimatedMicros: number;
+  tokens?: number;
+};
+
+export interface SavingsReader {
+  read(from: number, to: number, limit: number): SavingsEvent[];
+}
+
+const dayMs = 86_400_000;
+const maxRows = 20_000;
+const usd = (micros: number) => micros / 1e6;
+// Scenario assumptions per avoided turn. No sampled percentiles or billing claims.
+function range(p50: number) {
+  return { low: p50 / 2, p50, high: p50 * 2 };
+}
+const assumptions = {
+  smol: { usd: range(0.1), minutes: range(1) },
+  regular: { usd: range(0.5), minutes: range(5) },
+  smart: { usd: range(1), minutes: range(10) },
+  ultra: { usd: range(3), minutes: range(30) },
+};
+
+type Group = { slug: string; micros: number; runs: Set<string> };
+function leaders(groups: Map<string, Group>): SavingsLeader[] {
+  const ranked = [...groups.values()].sort((a, b) => b.micros - a.micros || a.slug.localeCompare(b.slug));
+  const total = ranked.reduce((sum, g) => sum + g.micros, 0);
+  // Keep shares and totals additive even when many small entries round down.
+  if (ranked.length > 10) {
+    const rest = ranked.splice(10);
+    ranked.push({
+      slug: "Other entries", micros: rest.reduce((sum, g) => sum + g.micros, 0),
+      runs: new Set(rest.flatMap((g) => [...g.runs])),
+    });
+  }
+  let cumulative = 0;
+  let allocated = 0;
+  return ranked.map(({ slug, micros, runs }) => {
+    cumulative += micros;
+    const next = total ? Math.round(cumulative / total * 10_000) : 0;
+    const sharePct = (next - allocated) / 100;
+    allocated = next;
+    return { slug, sharePct, runs: runs.size, savedUsd: usd(micros), avgSavedUsd: usd(micros) / runs.size };
+  });
+}
+
+export function decisionSpend(value: unknown, reserved: number) {
+  const usage = (value as { usage?: { estimatedCostUsd?: number; inputTokens?: number; outputTokens?: number } })?.usage;
+  const cost = Math.round((usage?.estimatedCostUsd ?? NaN) * 1e6);
+  const tokens = (usage?.inputTokens ?? 0) + (usage?.outputTokens ?? 0);
+  return {
+    measuredMicros: Number.isSafeInteger(cost) && cost >= 0 ? cost : 0,
+    estimatedMicros: Number.isSafeInteger(cost) && cost >= 0 ? 0 : reserved,
+    tokens: Number.isSafeInteger(tokens) && tokens > 0 ? tokens : 0,
+  };
+}
+
+export function automationSavings(reader: SavingsReader, request: SavingsRequest, now = Date.now()): AutomationSavingsSummary {
+  const { baseline, days } = savingsRequest(request);
+  const from = Math.floor(now / dayMs) * dayMs - (days - 1) * dayMs;
+  const events = reader.read(from, now, maxRows + 1);
+  const assumption = assumptions[baseline];
+  const daily = Array.from({ length: days }, (_, index) => ({
+    date: new Date(from + index * dayMs).toISOString().slice(0, 10),
+    saved: 0, measured: 0, llm: 0, substituted: 0,
+  }));
+  const groups = { workflow: new Map<string, Group>(), script: new Map<string, Group>() };
+  const saved = { low: 0, p50: 0, high: 0 };
+  let measured = 0;
+  let estimated = 0;
+  let measuredTokens = 0;
+  let substitutions = 0;
+  let routing = 0;
+  for (const e of events.slice(0, maxRows)) {
+    const bucket = daily[Math.floor((e.at - from) / dayMs)]!;
+    const spend = e.measuredMicros + e.estimatedMicros;
+    const gross = Math.round(assumption.usd.p50 * 1e6) * e.units;
+    const net = Math.max(0, gross - spend);
+    saved.low += Math.max(0, gross / 2 - spend);
+    saved.p50 += net;
+    saved.high += Math.max(0, gross * 2 - spend);
+    substitutions += e.units;
+    measured += e.measuredMicros;
+    measuredTokens += e.tokens ?? 0;
+    estimated += e.estimatedMicros;
+    bucket.saved += net;
+    bucket.measured += e.measuredMicros;
+    bucket.llm += spend;
+    bucket.substituted += gross;
+    if (e.kind === "routing") routing += net;
+    else {
+      const map = groups[e.kind];
+      const group = map.get(e.slug) ?? { slug: e.slug, micros: 0, runs: new Set<string>() };
+      group.micros += net;
+      group.runs.add(e.runId);
+      map.set(e.slug, group);
+    }
+  }
+  return {
+    baseline, days, assumption, substitutions, measuredTokens, partial: events.length > maxRows,
+    savedUsd: { low: usd(saved.low), p50: usd(saved.p50), high: usd(saved.high) },
+    agentHours: range(substitutions * assumption.minutes.p50 / 60),
+    measuredUsd: usd(measured), estimatedUsd: usd(estimated), routingSavedUsd: usd(routing),
+    multiplier: measured + estimated ? saved.p50 / (measured + estimated) : null,
+    daily: daily.map((d) => ({
+      date: d.date, savedUsd: usd(d.saved), measuredUsd: usd(d.measured),
+      llmUsd: usd(d.llm), substitutedUsd: usd(d.substituted),
+    })),
+    topScripts: leaders(groups.script), topWorkflows: leaders(groups.workflow),
+  };
+}

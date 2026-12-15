@@ -1,3 +1,4 @@
+import { AUTOMATION_SAVINGS_SCHEMA } from "./automation-savings-store";
 import { WORKFLOW_GRAPH_SCHEMA } from "./workflow-graph-store";
 import { SCRIPT_SCHEMA } from "./script-store";
 import { OPEN_REPLAY_GATE } from "./token-miser-storage-sqlite";
@@ -3356,6 +3357,7 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
     db.exec(RESEARCH_SCHEMA);
     db.exec(SCRIPT_SCHEMA);
     db.exec(WORKFLOW_GRAPH_SCHEMA);
+    db.exec(AUTOMATION_SAVINGS_SCHEMA);
     ensureResearchProjections(db);
     // Profiles that created the table before decisions could run on Jev or a
     // local model. Every row they hold ran on OpenAI.

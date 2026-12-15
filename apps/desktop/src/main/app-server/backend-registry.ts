@@ -15241,9 +15241,15 @@ export class DesktopBackendRegistry {
         && this.tokenMiserServerCapabilitiesForTurn.getStore()
           ? this.correspondenceStore.pendingStackNotices(params)
           : [];
-      const result = await this.startTurnWithoutHandoff(notices.length ? {
+      const request = notices.length ? {
         ...params, input: [...notices.map(({ text }) => ({ type: "text" as const, text })), ...params.input],
-      } : params);
+      } : params;
+      const result = await this.startTurnWithoutHandoff(request);
+      try {
+        this.turnRouting?.accepted(request, result);
+      } catch {
+        backendRegistryLog.warn("turn_downshift_accounting_failed");
+      }
       for (const { id } of notices) {
         this.updateCorrespondenceStatus(params, id, { state: "started", stackDelivered: true });
       }
@@ -15624,7 +15630,7 @@ export class DesktopBackendRegistry {
           const original = { model: overlay?.model, reasoningEffort: overlay?.reasoningEffort };
           const routed = await this.turnRouting?.route({
             ...params, routing: { callerKind: "factory", role: "builder", stepKind: "factory_dispatch" },
-          }, original, this.routingProjectKey(params));
+          }, original, this.routingProjectKey(params), params);
           turnParams = routed && routed !== original ? routed : {};
           input = params.input;
           pdfAttachments = [];

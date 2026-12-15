@@ -1,6 +1,9 @@
 import { defineScript } from "@pwragent/owner-core/script-registry";
 
+import { dreamingScripts } from "./dreaming-scripts";
+
 export const builtinScripts = [
+  ...dreamingScripts,
   defineScript({
     slug: "pr-preflight-check", name: "PR preflight check",
     description: "Read cached forge observations for an optional url. Skip unchanged PRs.",
