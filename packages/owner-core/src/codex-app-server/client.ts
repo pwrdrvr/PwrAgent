@@ -11797,6 +11797,7 @@ export class CodexAppServerClient {
   scheduleArchivedThreadMetadataRefresh(
     filter?: string,
     diagnostics?: JsonRpcObserverDiagnostics,
+    pendingMembershipRead?: Promise<unknown>,
   ): boolean {
     if (!this.initialized || this.pendingCloses > 0 || this.retired) return false;
     if (this.shouldDeferArchivedThreadMetadataRefresh(filter)) return true;
@@ -11808,7 +11809,7 @@ export class CodexAppServerClient {
     this.archivedThreadMetadataScheduledByFilter.add(cacheKey);
     const serverGeneration = this.serverGeneration;
     const generation = this.archivedThreadListingGeneration;
-    setTimeout(() => {
+    const enqueue = () => setTimeout(() => {
       // A new display may already hold the reservation after an archive mutation.
       if (generation !== this.archivedThreadListingGeneration) return;
       this.archivedThreadMetadataScheduledByFilter.delete(cacheKey);
@@ -11823,6 +11824,11 @@ export class CodexAppServerClient {
         });
       });
     }, 0);
+    // Membership reconciliation may still be retrying a superseded inventory.
+    // A canonical current read fills the display cache. Recheck freshness after
+    // it settles, including on failure, before fetching a display-only copy.
+    if (pendingMembershipRead) void pendingMembershipRead.then(enqueue, enqueue);
+    else enqueue();
     return true;
   }
 

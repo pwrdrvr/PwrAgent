@@ -2,7 +2,7 @@ import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
 import type { NavigationQueryRequest, PrSummary } from "@pwragent/shared/contracts/navigation";
-import { flushAsync } from "./helpers/backend-registry-fixture";
+import { createMessagingArchiveCleanupStoreMock, flushAsync, waitForCondition } from "./helpers/backend-registry-fixture";
 import { ArchiveCleanupTransport } from "./fixtures/archive-cleanup-transport";
 import { CodexAppServerClient } from "../codex-app-server/desktop-client";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
@@ -15,14 +15,14 @@ import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { resetDesktopOverlayStoreForTests, setDesktopOverlayStoreForTests } from "../storage/desktop-overlay-store";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 
-async function fixture() {
+async function fixture(messagingStore: ReturnType<typeof createMessagingArchiveCleanupStoreMock> | null = null) {
   const temp = createTempStateDb("owner-navigation-archive-");
   const db = StateDb.open(temp.dbPath);
   const overlay = new SqliteOverlayStore(db);
   setDesktopOverlayStoreForTests(overlay);
   const client = new CodexAppServerClient({ directoryResolver: async () => [] });
   const registry = initializeDesktopBackendRegistry(() => createDesktopBackendRegistry({
-    codexClient: client, messagingStore: null, overlayStore: overlay,
+    codexClient: client, messagingStore, overlayStore: overlay,
     resolveCodexRuntimeCommand: async () => ({ command: "/fixture/codex", version: "0.160.0" }),
   }));
   vi.spyOn(registry, "getStartupProviderRefreshStatus").mockReturnValue({ state: "ready" });
@@ -66,6 +66,53 @@ async function fixture() {
     },
   };
 }
+
+it.each(["canonical cursor", "legacy cursor"] as const)("waits for the membership retry before fetching display metadata (%s)", async (cursorShape) => {
+  const store = createMessagingArchiveCleanupStoreMock({ bindings: [{ id: "binding", threadId: "archive-1" }] });
+  const f = await fixture(store);
+  const start = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+  try {
+    let archiveWalks = 0;
+    f.transport.listReply = ({ archived, cursor }) => {
+      if (archived && !cursor) archiveWalks++;
+      if (archived && cursor && archiveWalks === 2 && cursorShape === "legacy cursor") {
+        return { result: { data: [{ id: "archive-50", name: "archive-50", updatedAt: 1 }] } };
+      }
+      return undefined;
+    };
+    f.transport.holdNextListing(true);
+    await loadLocalNavigationQueryIndex({ callerReason: "owner-navigation-metadata" });
+    await f.transport.whenListing(true);
+
+    // A complete active inventory discovers a new thread while the older
+    // membership read is still outstanding. Both navigation calls can render
+    // before cleanup rechecks the now-stale archive evidence.
+    clock.mockReturnValue(start + 301_000);
+    f.transport.rows!.active.push({ id: "new", cwd: "/fixture/project" });
+    const pages = await Promise.all([f.display("renderer"), f.display("Federation")]);
+    expect(pages.map(page => page.entries.map(({ row }) => row.id))).toEqual([["target"], ["target"]]);
+    await flushAsync();
+    const whileHeld = f.cursors();
+    expect(store.revokedBindingIds).toEqual([]);
+
+    f.transport.releaseListings(true);
+    await waitForCondition(() => store.revokedBindingIds.length === 1);
+    await f.display("Federation");
+    await flushAsync();
+
+    expect(store.revokedBindingIds).toEqual(["binding"]);
+    expect({ whileHeld, afterRetry: f.cursors() }).toEqual({
+      whileHeld: [undefined],
+      afterRetry: cursorShape === "canonical cursor"
+        ? [undefined, "50", undefined, "50"]
+        : [undefined, "50", undefined, "50", undefined, "50"],
+    });
+  } finally {
+    clock.mockRestore();
+    await f.close();
+  }
+});
 
 it("starting owner navigation without a display reads only the active inventory", async () => {
   const f = await fixture();

@@ -336,6 +336,12 @@ export class ThreadArchiveCoordinator {
     return this.archiveCleanupReads.generation(backend);
   }
 
+  get pendingCodexArchiveMembershipRetry(): Promise<unknown> | undefined {
+    const pending = this.codexArchiveMembershipRead;
+    if (pending && pending.generation !== this.archiveCleanupReadGeneration("codex")) return pending.read;
+    return undefined;
+  }
+
   invalidateNonCodexArchiveCleanupReads(): void {
     this.archiveCleanupReads.invalidateExcept("codex");
   }
@@ -409,6 +415,7 @@ export class ThreadArchiveCoordinator {
   private readonly archiveLifecycleMutationPaths = new Map<string, Set<readonly string[]>>();
 
   private readonly archiveCleanupReads = new ArchiveCleanupReadPool(THREAD_LIST_REUSE_WINDOW_MS);
+  private codexArchiveMembershipRead?: { generation: number; read: Promise<unknown> };
 
   private archiveCleanupProgressVisible = false;
 
@@ -3060,7 +3067,7 @@ export class ThreadArchiveCoordinator {
       // Both transition and binding candidates need the same archive authority.
       // Turn/status invalidations still refresh active summaries, but cannot
       // change this membership. Use cheap IDs and one shared paginated walk.
-      const evidence = await this.archiveCleanupReads.read(params.backend, async () => {
+      const read = this.archiveCleanupReads.read(params.backend, async () => {
         if (this.context.lifecycle.closed) throw new Error("Registry closed during archive cleanup.");
         let incomplete = false;
         const threads = await this.host().getClient(params.backend).listThreads({
@@ -3073,6 +3080,14 @@ export class ThreadArchiveCoordinator {
         if (incomplete) throw new Error("Archived thread discovery ended before the cursor was exhausted.");
         return new Set(threads.map((thread) => thread.id));
       });
+      if (params.backend === "codex" && !this.codexArchiveMembershipRead) {
+        // Keep the original owner until its generation check and any retries
+        // finish. A later caller can still be waiting on that same stale walk.
+        this.codexArchiveMembershipRead = { generation: this.archiveCleanupReadGeneration("codex"), read };
+        const clear = () => { this.codexArchiveMembershipRead = undefined; };
+        void read.then(clear, clear);
+      }
+      const evidence = await read;
       if (this.context.lifecycle.closed || !this.archiveCleanupReads.isCurrent(params.backend, evidence)) return;
       const activeThreadIds = this.activeObservationsByBackend.get(params.backend);
       await Promise.all(
