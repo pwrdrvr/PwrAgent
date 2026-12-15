@@ -121,6 +121,16 @@ import { ViewerQuestionDrafts } from "./AsyncQuestionCard";
 import type { AsyncQuestionDraft } from "./async-question-drafts";
 import type { TranscriptWindowRow } from "./transcript-window-navigation";
 import { TranscriptVirtualRows } from "./TranscriptVirtualRows";
+import { TranscriptTurnOutline } from "./TranscriptTurnOutline";
+import {
+  finalizeTurnOutline,
+  scanTurnOutline,
+  stabilizeTurnOutline,
+  TURN_OUTLINE_MIN_TURNS,
+  type TurnOutlineItem,
+  type TurnOutlineScan,
+} from "./turn-outline";
+import { scanUnreadBoundary, type UnreadBoundaryScan } from "./unread-boundary";
 import { transcriptWindowIn } from "./transcript-window-navigation";
 import { createTranscriptReadingAnchor } from "./transcript-reading-anchor";
 import {
@@ -305,6 +315,12 @@ type TranscriptListProps = {
   quoteThreadKey?: string;
   onLoadOlder: () => Promise<void>;
   onLinkedMessageHandled?: () => void;
+  /**
+   * The seen watermark the thread had when this visit opened it unread
+   * (`useUnreadVisitWatermark`). Draws the "New" line above the first row
+   * after it.
+   */
+  unreadWatermark?: number;
 };
 
 type ScrollSnapshot = {
@@ -327,6 +343,10 @@ const LEGACY_BOTTOM_THRESHOLD_PX = 24;
 const BOTTOM_ROUNDING_PX = 1;
 // Frames without a re-pin before an explicit jump stops holding the bottom.
 // A running smooth scroll delivers movement every frame until it ends.
+// Clears the 18px top fade with room to spare.
+const TURN_JUMP_TOP_INSET_PX = 24;
+// When a browser without `scrollend` checks a jump's landing.
+const TURN_JUMP_SETTLE_MS = 700;
 const HOLD_QUIET_FRAMES = 2;
 const LOAD_OLDER_THRESHOLD_PX = 160;
 // Callers that do not need skill links should not invalidate every memoized
@@ -1323,14 +1343,19 @@ export function TranscriptList(props: TranscriptListProps) {
     items: WorkPhaseRows["items"];
     rows: TranscriptWindowRow[];
     counts: { occurrences: Map<string | number, number>; groupOccurrences: Map<string, number>; length: number };
+    positions: Map<string, number>;
   }>(undefined);
   const rowSnapshot = useMemo(() => {
     const prior = rowCache.current;
     const append = prior && prior.counts.length === prior.items.length && isRecordedTranscriptAppend(prior.items, transcriptRenderItems);
     const counts = append ? prior.counts : { occurrences: new Map<string | number, number>(), groupOccurrences: new Map<string, number>(), length: 0 };
     const { occurrences, groupOccurrences } = counts;
+    // Row id → index, extended on append like the counts. An older render
+    // can share the map; lookups check the index against its own row count.
+    const positions = append ? prior.positions : new Map<string, number>();
+    const offset = append ? prior.items.length : 0;
     const changed = append ? transcriptRenderItems.slice(prior.items.length) : transcriptRenderItems;
-    const added = changed.map(item => {
+    const added = changed.map((item, at) => {
       const key =
         item.type === "workPhaseGroup"
           ? item.rowKey
@@ -1347,8 +1372,10 @@ export function TranscriptList(props: TranscriptListProps) {
           : item.type === "turnArtifacts"
             ? item.turn
             : item.entry.turn;
+      const id = readingRowPrefix + JSON.stringify([props.threadId, key, occurrence]);
+      positions.set(id, offset + at);
       return {
-        id: readingRowPrefix + JSON.stringify([props.threadId, key, occurrence]),
+        id,
         key:
           item.type === "entry"
             ? JSON.stringify(["entry", item.entry.id, occurrence])
@@ -1362,10 +1389,50 @@ export function TranscriptList(props: TranscriptListProps) {
       };
     });
     counts.length = transcriptRenderItems.length;
-    return { items: transcriptRenderItems, counts, rows: append ? appendTranscriptSnapshot(prior.rows, added) : added };
+    return { items: transcriptRenderItems, counts, positions, rows: append ? appendTranscriptSnapshot(prior.rows, added) : added };
   }, [props.threadId, readingRowPrefix, transcriptRenderItems]);
   useLayoutEffect(() => { rowCache.current = rowSnapshot; }, [rowSnapshot]);
   const rows = rowSnapshot.rows;
+  // The row the "New" line sits above, by id: older pages prepend rows and
+  // move its index, and a moved index alone must not re-render every row.
+  // Both scans below resume on an append, as the rows do: a streamed append
+  // must not read the history above it.
+  const boundaryCache = useRef<{ items: WorkPhaseRows["items"]; scan: UnreadBoundaryScan }>(undefined);
+  const unreadBoundary = useMemo(() => {
+    const prior = boundaryCache.current;
+    const resume = prior && isRecordedTranscriptAppend(prior.items, transcriptRenderItems) ? prior.scan : undefined;
+    return { items: transcriptRenderItems, scan: scanUnreadBoundary(transcriptRenderItems, props.unreadWatermark, resume) };
+  }, [props.unreadWatermark, transcriptRenderItems]);
+  useLayoutEffect(() => { boundaryCache.current = unreadBoundary; }, [unreadBoundary]);
+  const unreadBoundaryIndex = unreadBoundary.scan.index;
+  const unreadBoundaryRowId = unreadBoundaryIndex === undefined ? undefined : rows[unreadBoundaryIndex]?.id;
+  const failedTurnIds = useMemo(
+    () => new Set((props.turnFailures ?? []).map(failure => failure.turnId)),
+    [props.turnFailures],
+  );
+  const waitingOnOperator = Boolean(props.pendingRequest || props.pendingMcpInteraction || props.pendingUserInput);
+  const turnScanCache = useRef<{ items: WorkPhaseRows["items"]; scan: TurnOutlineScan }>(undefined);
+  const turnScan = useMemo(() => {
+    const prior = turnScanCache.current;
+    const resume = prior && isRecordedTranscriptAppend(prior.items, transcriptRenderItems) ? prior.scan : undefined;
+    return { items: transcriptRenderItems, scan: scanTurnOutline(transcriptRenderItems, rows, resume) };
+  }, [rows, transcriptRenderItems]);
+  useLayoutEffect(() => { turnScanCache.current = turnScan; }, [turnScan]);
+  const committedTurnOutline = useRef<readonly TurnOutlineItem[]>(undefined);
+  const turnOutline = useMemo(
+    () => stabilizeTurnOutline(committedTurnOutline.current, finalizeTurnOutline(turnScan.scan, {
+      activeTurnId: props.activeTurnId,
+      failedTurnIds,
+      waitingOnOperator,
+    })),
+    [failedTurnIds, props.activeTurnId, turnScan, waitingOnOperator],
+  );
+  useLayoutEffect(() => { committedTurnOutline.current = turnOutline; }, [turnOutline]);
+  const rowPositions = rowSnapshot.positions;
+  const rowIndexOf = useEventCallback((rowId: string) => {
+    const index = rowPositions.get(rowId);
+    return index !== undefined && index < rows.length ? index : undefined;
+  });
   const renderRow = useCallback((index: number) => {
     const item = transcriptRenderItems[index]!;
     const { id: readingRowId, turnId, turnTime } = rows[index]!;
@@ -1534,6 +1601,11 @@ export function TranscriptList(props: TranscriptListProps) {
           typeof turnTime === "number" ? turnTime : undefined
         }
       >
+        {readingRowId === unreadBoundaryRowId ? (
+          // Inside the row, so a windowed transcript measures the row with
+          // its line. The label is CSS content: find and copy skip it.
+          <div className="transcript-new-divider" role="separator" aria-label="New since you last read" />
+        ) : null}
         {body}
         {item.type === "entry"
         && item.entry.id === openRewindMessageId
@@ -1552,6 +1624,7 @@ export function TranscriptList(props: TranscriptListProps) {
     props.onAnswerAsyncQuestions, props.onAsyncQuestionsDismissedChange,
     undoableRewind, rewindUndo, rewindMessageIds, onOpenRewind, rewindDisabledReason,
     openRewindMessageId, rewindConfirmation, forkControlFor, onForkFromHere, forkBusyMessageId,
+    unreadBoundaryRowId,
   ]);
   const committedReadingRowIds = useRef<readonly string[]>([]);
   const captureSnapshot = useCallback((): ScrollSnapshot | undefined => {
@@ -1770,6 +1843,47 @@ export function TranscriptList(props: TranscriptListProps) {
       });
     }
   }, [releaseHold]);
+
+  // A jump from the turn outline. The prompt lands just below the top fade.
+  // A windowed transcript mounts an unmeasured prompt first (`reveal` scrolls
+  // to its estimated offset); the rows measured on the way can still move
+  // it, so the landing is checked once more when the scroll settles.
+  const jumpToTurn = useEventCallback((turn: TurnOutlineItem) => {
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    disableBottomGlue();
+    readingAnchor.clear();
+    const smooth = !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    const landed = (row: HTMLElement) => {
+      const offset = () =>
+        transcriptItemBox(row).getBoundingClientRect().top
+        - container.getBoundingClientRect().top
+        - TURN_JUMP_TOP_INSET_PX;
+      // `fallback` is read only when `settle` runs, after it is assigned.
+      const settle = () => {
+        container.removeEventListener("scrollend", settle);
+        window.clearTimeout(fallback);
+        if (!row.isConnected) return;
+        const drift = offset();
+        if (Math.abs(drift) > 1) container.scrollTop += drift;
+      };
+      container.addEventListener("scrollend", settle);
+      const fallback = window.setTimeout(settle, TURN_JUMP_SETTLE_MS);
+      const top = container.scrollTop + offset();
+      if (smooth && typeof container.scrollTo === "function") {
+        container.scrollTo({ top, behavior: "smooth" });
+      } else {
+        container.scrollTop = top;
+      }
+    };
+    const navigation = transcriptWindowIn(container);
+    if (navigation?.rows.some(row => row.id === turn.rowId)) {
+      navigation.reveal(turn.rowId, landed);
+      return;
+    }
+    const row = container.ownerDocument.getElementById(turn.rowId);
+    if (row && container.contains(row)) landed(row);
+  });
 
   useEffect(() => {
     if (!highlightedMessageId) {
@@ -2385,6 +2499,16 @@ export function TranscriptList(props: TranscriptListProps) {
         aria-hidden="true"
         className="transcript-list__fade transcript-list__fade--bottom"
       />
+
+      {turnOutline.length >= TURN_OUTLINE_MIN_TURNS ? (
+        <TranscriptTurnOutline
+          turns={turnOutline}
+          scrollContainerRef={scrollContainerRef}
+          mountedRowIds={committedReadingRowIds}
+          rowIndexOf={rowIndexOf}
+          onJump={jumpToTurn}
+        />
+      ) : null}
 
       {hasContentBelow ? (
         <button

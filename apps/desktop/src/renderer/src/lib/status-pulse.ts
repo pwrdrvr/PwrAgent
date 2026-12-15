@@ -52,6 +52,7 @@ export const STATUS_PULSE_SELECTOR = [
   ".status-dot--blink",
   ".rail-chip__dot--blink",
   ".pr-chip--checks-running .pr-chip__dot",
+  ".turn-outline__pulse",
 ].join(", ");
 
 // `ease-in-out` on each half, as the CSS keyframes' timing function was.

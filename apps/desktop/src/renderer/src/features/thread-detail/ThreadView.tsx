@@ -279,6 +279,7 @@ import {
   type WorkspaceRecoveryOutcome,
 } from "../workspace-recovery/MissingWorktreeCard";
 import { ArchivedThreadCard } from "../workspace-recovery/ArchivedThreadCard";
+import { useUnreadVisitWatermark } from "./useUnreadVisitWatermark";
 import { HibernatedCheckoutCard } from "../workspace-recovery/HibernatedCheckoutCard";
 import { ThreadLockDialog } from "../thread-lock/ThreadLockDialog";
 
@@ -1541,6 +1542,7 @@ export function ThreadView(props: ThreadViewProps) {
   const threadTodoKey = selectedThread
     ? threadSummaryIdentityKey(selectedThread)
     : undefined;
+  const unreadWatermark = useUnreadVisitWatermark(threadTodoKey, selectedThread?.inbox);
   const threadTodoDirectory = selectedThread?.linkedDirectories[0];
   const transcriptThreadLinkTarget =
     selectedThread?.federation?.ref.target ?? readRendererFederationTarget();
@@ -3740,6 +3742,7 @@ export function ThreadView(props: ThreadViewProps) {
               threadId={`${selectedThread!.source}:${selectedThread!.id}`}
               onLoadOlder={loadOlderTranscript}
               onLinkedMessageHandled={props.onLinkedMessageHandled}
+              unreadWatermark={unreadWatermark}
               onOpenImage={openImageGallery}
               dismissedAsyncQuestionMessageIds={dismissedAsyncQuestionMessageIds}
               sentAsyncQuestionAnswers={threadSentAsyncQuestionAnswers}
