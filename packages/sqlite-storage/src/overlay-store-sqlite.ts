@@ -1,3 +1,4 @@
+import type { CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import { FACTORY_WORKTREE_SNAPSHOT_REF_PREFIX } from "@pwragent/shared/factory-delivery-loop";
 import type {
   PrAutoDispatchPendingRecord,
@@ -1656,6 +1657,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
             'model', json_extract(payload, '$.model'),
             'reasoningEffort', json_extract(payload, '$.reasoningEffort'),
             'serviceTier', json_extract(payload, '$.serviceTier'),
+            'cyberAccessProgram', json_extract(payload, '$.cyberAccessProgram'),
             'fastMode', json(CASE json_type(payload, '$.fastMode') WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' END),
             'modelMigrationRevision', json_extract(payload, '$.modelMigrationRevision'),
             'modelSettingsManuallyUpdatedAt', json_extract(payload, '$.modelSettingsManuallyUpdatedAt'),
@@ -1793,6 +1795,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
           reasoningEffort: current?.reasoningEffort ?? thread.reasoningEffort,
           serviceTier: current?.serviceTier ?? thread.serviceTier,
           fastMode: current?.fastMode ?? thread.fastMode,
+          cyberAccessProgram: current?.cyberAccessProgram ?? thread.cyberAccessProgram,
           agent: current?.agent,
           gitBranch: current?.gitBranch,
           observedGitBranch: current?.observedGitBranch,
@@ -9854,6 +9857,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     reasoningEffort?: string;
     serviceTier?: string;
     fastMode?: boolean;
+    cyberAccessProgram?: CyberAccessProgram;
     modelMigrationRevision?: string;
     modelSettingsManuallyUpdatedAt?: number;
   }): Promise<ThreadOverlayState> {
@@ -9886,6 +9890,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         ?? current.modelSettingsManuallyUpdatedAt,
       serviceTier: params.serviceTier,
       fastMode: params.fastMode,
+      cyberAccessProgram: params.cyberAccessProgram ?? current.cyberAccessProgram,
     };
     // Every turn start re-asserts the thread's settings; unchanged ones
     // write nothing. Compared whole, so a field added above is covered.

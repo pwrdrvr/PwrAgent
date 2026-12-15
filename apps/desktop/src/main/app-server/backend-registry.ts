@@ -1,3 +1,4 @@
+import { isRetiredDaybreakAlias, modelCyberPrograms } from "@pwragent/shared/codex-daybreak";
 import { PendingServerRequests } from "./pending-server-requests";
 import { unwrapAutomaticTokenMiserCommand } from "@pwragent/shared/command-action-labels";
 import { ArchiveDisplayDemand } from "./archive-display-demand";
@@ -4918,6 +4919,7 @@ export class DesktopBackendRegistry {
         reasoningEffort: overlay?.reasoningEffort ?? thread.reasoningEffort,
         serviceTier: overlay?.serviceTier ?? thread.serviceTier,
         fastMode: overlay?.fastMode ?? thread.fastMode,
+        cyberAccessProgram: overlay?.cyberAccessProgram ?? thread.cyberAccessProgram,
         linkedDirectories: dedupeLinkedDirectoriesByNormalizedIdentity([
           ...thread.linkedDirectories,
           ...(overlay?.extraLinkedDirectories ?? []),
@@ -11199,6 +11201,7 @@ export class DesktopBackendRegistry {
     serviceTier?: string;
     reasoningEffort?: string;
     fastMode?: boolean;
+    cyberAccessProgram?: StartThreadRequest["cyberAccessProgram"];
     mcpConnectionIds?: string[];
     mcpProviderServersEnabled?: boolean;
     codexSkillProfileId?: string;
@@ -12442,6 +12445,7 @@ export class DesktopBackendRegistry {
         modelSettings.reasoningEffort !== undefined ||
         modelSettings.serviceTier !== undefined ||
         modelSettings.fastMode !== undefined ||
+        modelSettings.cyberAccessProgram !== undefined ||
         currentMigration !== undefined
       ) {
         await this.overlayStore.setThreadModelSettings({
@@ -15469,6 +15473,10 @@ export class DesktopBackendRegistry {
             overlay?.tokenMiserEnabled,
           );
         }
+        const turnModel = migrationApplied ? overlay?.model : params.model ?? overlay?.model;
+        if (isRetiredDaybreakAlias(turnModel ?? this.getCachedThreadSummary(params)?.model)) {
+          throw new Error("Replace this Daybreak alias with a named model and select Cyber access in the model picker.");
+        }
         // Permission/agent changes above own the lifecycle boundary. Everything
         // here uses that resulting overlay; only input preparation needs the PDF
         // bridge result, and only config inventory needs the resolved cwd.
@@ -15511,9 +15519,8 @@ export class DesktopBackendRegistry {
           ...(this.codexOpenAiProviderEnabled ? {} : {
             codexModelProviderId: this.codexClient.modelProviderForThread?.(params.threadId),
           }),
-          model: migrationApplied
-            ? overlay?.model
-            : params.model ?? overlay?.model,
+          model: turnModel,
+          cyberAccessProgram: overlay?.cyberAccessProgram,
           serviceTier: params.serviceTier ?? overlay?.serviceTier,
           reasoningEffort: migrationApplied
             ? overlay?.reasoningEffort
@@ -15799,7 +15806,12 @@ export class DesktopBackendRegistry {
       persistModel: () => this.overlayStore.setThreadModelSettings({
         backend: params.backend,
         threadId: result.threadId,
-        ...turnParams,
+        // Access is a thread preference. Acknowledging this turn must
+        // not restore a program the operator changed while it started.
+        model: turnParams.model,
+        reasoningEffort: turnParams.reasoningEffort,
+        serviceTier: turnParams.serviceTier,
+        fastMode: turnParams.fastMode,
       }),
       persistExecutionMode: () => this.overlayStore.setThreadExecutionMode({
         backend: params.backend,
@@ -20948,6 +20960,15 @@ export class DesktopBackendRegistry {
     if (backend === "codex" && !this.codexOpenAiProviderEnabled
       && navigationLaunchpadProviderKey({ backend, ...settings }) === "codex") return settings;
     const options = await this.getBackendLaunchpadOptions(backend, callerReason);
+    // Keep a stale selection editable when opening a saved draft. Admission
+    // still checks the owner's live catalog before starting any thread.
+    if (backend === "codex" && callerReason === "launchpad-defaults"
+      && (isRetiredDaybreakAlias(settings.model) || settings.cyberAccessProgram !== undefined)) {
+      const model = options?.models?.find((candidate) => candidate.id === settings.model);
+      if (!model || !modelCyberPrograms(model).includes(settings.cyberAccessProgram ?? "standard")) {
+        return { model: settings.model, reasoningEffort: settings.reasoningEffort, cyberAccessProgram: settings.cyberAccessProgram };
+      }
+    }
     const resolved = resolveModelSettingsFromOptions(backend, options, settings);
     return this.applyCodexFastPolicy(backend, resolved);
   }
@@ -23039,6 +23060,7 @@ export class DesktopBackendRegistry {
         reasoningEffort: overlay?.reasoningEffort ?? thread.reasoningEffort,
         serviceTier: overlay?.serviceTier ?? thread.serviceTier,
         fastMode: overlay?.fastMode ?? thread.fastMode,
+        cyberAccessProgram: overlay?.cyberAccessProgram ?? thread.cyberAccessProgram,
         linkedDirectories: dedupeLinkedDirectoriesByNormalizedIdentity(
           thread.linkedDirectories,
         ),
@@ -23177,6 +23199,7 @@ export class DesktopBackendRegistry {
             ? { serviceTier: pendingThread.serviceTier }
             : {}),
           ...(pendingThread.fastMode !== undefined ? { fastMode: pendingThread.fastMode } : {}),
+          ...(pendingThread.cyberAccessProgram ? { cyberAccessProgram: pendingThread.cyberAccessProgram } : {}),
           ...(pendingThread.acpRuntime !== undefined
             ? { acpRuntime: pendingThread.acpRuntime }
             : {}),

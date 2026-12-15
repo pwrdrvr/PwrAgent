@@ -1,3 +1,4 @@
+import { isDaybreak, modelCyberPrograms, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import {
   useCallback,
   useEffect,
@@ -19,7 +20,7 @@ import {
   modelContextBaseId,
   modelMenuOtherLabel,
 } from "@pwragent/shared/model-menu";
-import { CheckIcon, ChevronDownIcon, ChevronRightIcon, HistoryIcon, LightningIcon } from "../../icons";
+import { AlertCircleIcon, CheckIcon, ChevronDownIcon, ChevronRightIcon, HistoryIcon, LightningIcon } from "../../icons";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import {
   CODEX_SPEED_DESCRIPTIONS,
@@ -37,6 +38,8 @@ import {
   type ModelSettingsPanelPlacement,
 } from "./model-settings-picker-model";
 import { SteppedLevelBar } from "./SteppedLevelBar";
+import { cyberLabel, DaybreakIcon } from "../DaybreakIndicator";
+import { CyberAccess, cyberStatus, hasCyberChoices, type CyberPickerSettings } from "./CyberAccess";
 
 /** One row of the provider rail or the model list. */
 export type ModelSettingsChoice = {
@@ -47,6 +50,7 @@ export type ModelSettingsChoice = {
   disabled?: boolean;
   /** What the closed pill shows when this row is chosen. Defaults to `label`. */
   selectedLabel?: string;
+  trailing?: ReactNode;
   /** Longer help, such as why the row cannot be chosen. */
   tooltip?: string;
   /** Paired 200k / 1M Claude variants rendered as one line with inline chips. */
@@ -107,6 +111,7 @@ export type ModelSettingsPickerProps = {
     emptyOptions?: ModelSettingsChoice[];
     disabled?: boolean;
     onChange: (value: string) => void;
+    cyber?: CyberPickerSettings;
   };
   effort?: {
     /** The bar's stops in catalog order, without a `default` entry. */
@@ -137,7 +142,7 @@ export type ModelSettingsPickerProps = {
    * Whole settings to start from, behind a Recent tab at the top of the
    * provider rail (shown only with one). `startOpen` opens the panel on it.
    */
-  recents?: { content: (close: () => void) => ReactNode; startOpen?: boolean };
+  recents?: { content: (close: () => void, showUndo: () => void) => ReactNode; startOpen?: boolean };
   footnote?: ReactNode;
   onOpenChange?: (open: boolean) => void;
 };
@@ -176,10 +181,29 @@ export function ModelSettingsPicker(props: ModelSettingsPickerProps) {
   const recents = rail ? props.recents : undefined;
   const recentsStartOpen = Boolean(recents?.startOpen);
   const showRecents = Boolean(recents) && view === "recent";
+  const [undo, setUndo] = useState<{ from: string; program: CyberAccessProgram }>();
+  const rememberAccess = () => {
+    const program = props.model.cyber?.program;
+    if (!isDaybreak(program)) return;
+    setUndo({ from: props.model.value, program });
+    setView("editor");
+  };
+  const accessChange = {
+    rememberAccess,
+    clearUndo: () => setUndo(undefined),
+    undo: undo && props.model.cyber && !isDaybreak(props.model.cyber.program) ? {
+      program: undo.program,
+      restore: () => {
+        setUndo(undefined);
+        props.model.cyber?.onSelect(undo.program, undo.from);
+      },
+    } : undefined,
+  };
 
   const setOpenState = useCallback((next: boolean) => {
     // Each opening starts where the host says: on Recent for a new thread.
     if (next) setView(recentsStartOpen ? "recent" : "editor");
+    else setUndo(undefined);
     setOpen(next);
     onOpenChange?.(next);
   }, [onOpenChange, recentsStartOpen]);
@@ -324,13 +348,16 @@ export function ModelSettingsPicker(props: ModelSettingsPickerProps) {
   const showEffortInPill = Boolean(props.effort && effortText);
   const speed = props.speed?.value;
   const providerInPill = props.provider?.showInPill ? props.provider.label : undefined;
+  const access = cyberStatus(props.model);
+  const activeProgram = isDaybreak(props.model.cyber?.program) && access === cyberLabel(props.model.cyber.program)
+    ? props.model.cyber.program : undefined;
   const summary = modelSettingsSummary({
     label: ariaLabel,
     provider: providerInPill,
     model: props.model.label,
     effort: showEffortInPill ? effortText : undefined,
     speed,
-  });
+  }) + (access ? ", " + access + (activeProgram ? " on" : "") : "");
 
   const panelStyle = portalled
     ? placement
@@ -350,6 +377,7 @@ export function ModelSettingsPicker(props: ModelSettingsPickerProps) {
       className={[
         "model-settings__panel",
         rail ? "model-settings__panel--rail" : "",
+        hasCyberChoices(props.model) ? "model-settings__panel--cyber" : "",
         portalled ? "model-settings__panel--below" : "",
       ].filter(Boolean).join(" ")}
       data-testid={props.testId ? `${props.testId}-panel` : undefined}
@@ -420,9 +448,9 @@ export function ModelSettingsPicker(props: ModelSettingsPickerProps) {
           />
           <div className="model-settings__main">
             {showRecents && recents ? (
-              <div className="model-settings__recent">{recents.content(closeAndFocus)}</div>
+              <div className="model-settings__recent">{recents.content(closeAndFocus, rememberAccess)}</div>
             ) : (
-              <PanelSections lastEffortLevel={lastEffortLevelRef.current} props={props} />
+              <PanelSections accessChange={accessChange} lastEffortLevel={lastEffortLevelRef.current} props={props} />
             )}
           </div>
         </div>
@@ -437,7 +465,7 @@ export function ModelSettingsPicker(props: ModelSettingsPickerProps) {
             </div>
           ) : null}
           <div className="model-settings__main">
-            <PanelSections lastEffortLevel={lastEffortLevelRef.current} props={props} />
+            <PanelSections accessChange={accessChange} lastEffortLevel={lastEffortLevelRef.current} props={props} />
           </div>
         </>
       )}
@@ -452,6 +480,7 @@ export function ModelSettingsPicker(props: ModelSettingsPickerProps) {
           className="model-settings__reset"
           type="button"
           onClick={() => {
+            rememberAccess();
             props.reset?.onSelect();
           }}
         >
@@ -482,6 +511,7 @@ export function ModelSettingsPicker(props: ModelSettingsPickerProps) {
         className={`model-settings__pill${open ? "" : " tooltip-target"}`}
         data-effort={props.effort?.value || undefined}
         data-model={props.model.value || undefined}
+        data-program={access ? activeProgram ?? "warning" : undefined}
         data-provider={props.provider?.choices?.value}
         data-speed={speed}
         data-testid={props.testId}
@@ -517,6 +547,11 @@ export function ModelSettingsPicker(props: ModelSettingsPickerProps) {
             {speed === "ultrafast" ? <LightningIcon size={size === "card" ? 11 : 12} /> : null}
           </span>
         ) : null}
+        {access ? (
+          <span className="model-settings__pill-access">
+            {activeProgram ? <DaybreakIcon /> : <AlertCircleIcon size={13} />} {activeProgram ? access.replace("Daybreak ", "") : access}
+          </span>
+        ) : null}
         {size === "composer" ? null : (
           <span aria-hidden="true" className="model-settings__pill-chevron">
             <ChevronDownIcon size={size === "card" ? 11 : 12} />
@@ -548,13 +583,23 @@ function EffortMeter(props: { count: number; index: number }) {
   );
 }
 
-function PanelSections({ props, lastEffortLevel }: { props: ModelSettingsPickerProps; lastEffortLevel?: string }) {
+type AccessChange = {
+  rememberAccess: () => void;
+  clearUndo: () => void;
+  undo?: { program: CyberAccessProgram; restore: () => void };
+};
+
+function PanelSections({ props, lastEffortLevel, accessChange }: {
+  props: ModelSettingsPickerProps;
+  lastEffortLevel?: string;
+  accessChange: AccessChange;
+}) {
   const speed = props.speed;
   const showSpeed = Boolean(speed && (speed.options.length > 1 || speed.lockedReason));
   const showEffort = Boolean(props.effort && (props.effort.stops.length > 0 || props.effort.defaultOption));
   return (
     <>
-      <ModelList model={props.model} />
+      <ModelAndAccess model={props.model} accessChange={accessChange} />
       {showEffort && props.effort ? <EffortSection effort={props.effort} lastLevel={lastEffortLevel} /> : null}
       {showSpeed && speed ? <SpeedSection speed={speed} /> : null}
     </>
@@ -673,6 +718,7 @@ function ChoiceOption(props: {
           </span>
         ) : null}
       </span>
+      {props.choice.trailing}
     </button>
   );
 }
@@ -726,8 +772,11 @@ function ChoiceListbox(props: {
 }
 
 /** A row that shows more rows in place: Other models, Unavailable providers. */
-function Disclosure(props: { label: string; children: ReactNode; startOpen?: boolean }) {
+function Disclosure(props: { label: string; hint?: ReactNode; children: ReactNode; startOpen?: boolean }) {
   const [expanded, setExpanded] = useState(Boolean(props.startOpen));
+  useEffect(() => {
+    if (props.startOpen) setExpanded(true);
+  }, [props.startOpen]);
   return (
     <>
       <button
@@ -738,6 +787,7 @@ function Disclosure(props: { label: string; children: ReactNode; startOpen?: boo
       >
         <span aria-hidden="true" className="model-settings__check" />
         <span className="model-settings__option-label">{props.label}</span>
+        {props.hint}
         <span aria-hidden="true" className={`model-settings__disclosure-mark${expanded ? " is-open" : ""}`}>
           <ChevronRightIcon size={11} />
         </span>
@@ -847,13 +897,42 @@ function toModelChoices(
   return choices;
 }
 
-function ModelList({ model }: { model: ModelSettingsPickerProps["model"] }) {
+function ModelAndAccess({ model, accessChange }: { model: ModelSettingsPickerProps["model"]; accessChange: AccessChange }) {
+  const program = model.cyber?.program;
+  const showAccess = hasCyberChoices(model);
   const menu = buildModelMenu({ kind: model.kind, models: model.models, thread: model.thread });
+  const otherEligible = showAccess ? menu.other.filter((option) => modelCyberPrograms(option).some(isDaybreak)) : [];
+  const otherPrograms = new Set(otherEligible.flatMap(modelCyberPrograms).filter(isDaybreak));
+  const otherProgramLabel = otherPrograms.size === 1 ? cyberLabel([...otherPrograms][0]!) : "Daybreak";
+  const onSelect = (value: string) => {
+    if (model.disabled) return;
+    accessChange.clearUndo();
+    const programs = modelCyberPrograms(model.models.find((option) => option.id === value));
+    if (model.cyber && isDaybreak(program) && !programs.includes(program) && programs.includes("standard")) {
+      accessChange.rememberAccess();
+      model.cyber.onSelect("standard", value);
+    } else {
+      model.onChange(value);
+    }
+  };
+  const tag = (option: BackendModelOption) => {
+    if (!showAccess) return undefined;
+    const available = modelCyberPrograms(option).filter(isDaybreak);
+    if (available.length === 0 && !isDaybreak(program)) return undefined;
+    return (
+      <span className="model-settings__access-tag" data-program={available[0] ?? "standard"}
+        role="img" aria-label={available.length ? available.map(cyberLabel).join(" or ") : "Standard only"}>
+        {available.length ? <DaybreakIcon size={11} /> : null}
+        {available.length ? available.map((value) => cyberLabel(value).replace("Daybreak ", "")).join(" / ") : "Standard only"}
+      </span>
+    );
+  };
   // A menu scoped to one provider names the model alone; an unscoped one
   // qualifies a Codex model provider's models with that provider.
   const toChoice = (option: BackendModelOption): ModelSettingsChoice => ({
     value: option.id,
     label: option.label ?? option.id,
+    trailing: tag(option),
     ...(!model.thread && option.providerLabel ? { selectedLabel: formatModelOptionLabel(option) } : {}),
   });
   const leading = model.leadingOptions ?? [];
@@ -868,10 +947,7 @@ function ModelList({ model }: { model: ModelSettingsPickerProps["model"] }) {
   const value = leading.some((choice) => choice.value === model.value)
     ? model.value
     : findModelOption(model.models, model.value)?.id ?? model.value;
-  const onPick = (value: string) => {
-    if (!model.disabled) model.onChange(value);
-  };
-  return (
+  const list = (
     <section aria-label="Model" className="model-settings__section model-settings__models">
       <div aria-hidden="true" className="model-settings__label">Model</div>
       <ChoiceListbox
@@ -879,20 +955,36 @@ function ModelList({ model }: { model: ModelSettingsPickerProps["model"] }) {
         label="Model"
         list="model"
         value={value}
-        onPick={onPick}
+        onPick={onSelect}
       />
       {other.length > 0 ? (
-        <Disclosure label={otherLabel} startOpen={other.some((choice) => choiceMatchesValue(choice, value))}>
+        <Disclosure
+          label={otherLabel}
+          hint={otherEligible.length ? (
+            <span className="model-settings__disclosure-hint">
+              <DaybreakIcon size={11} /> {otherEligible.length} {otherEligible.length === 1 ? "runs" : "run"} {otherProgramLabel}
+            </span>
+          ) : null}
+          startOpen={other.some((choice) => choiceMatchesValue(choice, value))}
+        >
           <ChoiceListbox
             groups={[{ choices: other }]}
             label={`Model: ${otherLabel}`}
             list="model"
             value={value}
-            onPick={onPick}
+            onPick={onSelect}
           />
         </Disclosure>
       ) : null}
     </section>
+  );
+  return (
+    <>
+      {list}
+      {showAccess ? (
+        <CyberAccess model={model} undo={accessChange.undo} clearUndo={accessChange.clearUndo} />
+      ) : null}
+    </>
   );
 }
 

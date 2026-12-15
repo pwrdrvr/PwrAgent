@@ -1698,6 +1698,7 @@ function projectNavigationRow(params: {
       ? { reasoningEffort: thread.reasoningEffort }
       : {}),
     ...(thread.fastMode !== undefined ? { fastMode: thread.fastMode } : {}),
+    ...(thread.cyberAccessProgram !== undefined ? { cyberAccessProgram: thread.cyberAccessProgram } : {}),
     ...(thread.workspaceHandoff
       ? { workspaceHandoff: thread.workspaceHandoff }
       : {}),

@@ -9130,6 +9130,55 @@ describe("DesktopBackendRegistry", () => {
     await registry.close();
   });
 
+  it.each(["daybreakBlue", "daybreakRed"] as const)("keeps %s on its thread until explicitly disabled", async (program) => {
+    const codexClient = new MockBackendClient({
+      initializeResult: { methods: ["thread/start", "turn/start"] },
+      models: [
+        { id: "gpt-6-sol", current: true, availableAccessPrograms: { cyber: ["standard", program], daybreakAvailability: "available" } },
+        { id: "gpt-6.2-sol", availableAccessPrograms: { cyber: ["standard"], daybreakAvailability: "unavailableForModel" } },
+      ],
+    });
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore: createOverlayStoreMock() });
+    const identity = { backend: "codex" as const, threadId: "thread-daybreak" };
+    try {
+      const directoryKey = "directory:/repo-a";
+      await registry.ensureDirectoryLaunchpad({ directoryKey, directoryKind: "directory", directoryLabel: "Repo A", directoryPath: "/repo-a" });
+      const updated = await registry.updateDirectoryLaunchpad({
+        directoryKey, patch: { model: "gpt-6-sol", cyberAccessProgram: program, prompt: "Start", workMode: "local" },
+        stickySettingsChanged: true,
+      });
+      expect(updated.launchpad.cyberAccessProgram).toBe(program);
+      expect(updated.defaults.cyberAccessProgram).toBeUndefined();
+      await registry.materializeDirectoryLaunchpad({
+        directoryKey, launchpad: updated.launchpad,
+      });
+      expect(codexClient.lastStartThreadParams).toMatchObject({ model: "gpt-6-sol", cyberAccessProgram: program });
+      expect(codexClient.lastStartTurnParams).toMatchObject({ model: "gpt-6-sol", cyberAccessProgram: program });
+      const next = await registry.ensureDirectoryLaunchpad({
+        directoryKey, directoryKind: "directory", directoryLabel: "Repo A", directoryPath: "/repo-a",
+      });
+      expect(next.launchpad.cyberAccessProgram).toBeUndefined();
+      expect(next.launchpad.providerSettings?.codex?.cyberAccessProgram).toBeUndefined();
+      await registry.setThreadModelSettings({ ...identity, model: "gpt-6-sol", cyberAccessProgram: program });
+      expect(codexClient.lastUpdateThreadMetadataParams).toMatchObject({ daybreakEnabled: true });
+      await expect(registry.setThreadModelSettings({ ...identity, model: "gpt-6.2-sol" })).rejects.toThrow(/Cyber/);
+      await expect(registry.startTurn({
+        ...identity, model: "gpt-6.2-sol", input: [{ type: "text", text: "Incompatible override" }],
+      })).rejects.toThrow(/Cyber/);
+      await registry.startTurn({ ...identity, input: [{ type: "text", text: "Continue" }] });
+      expect(codexClient.lastStartTurnParams).toMatchObject({ model: "gpt-6-sol", cyberAccessProgram: program });
+      await codexClient.emit({ method: "turn/completed", params: {
+        threadId: identity.threadId, turnId: "turn-1", turn: { id: "turn-1", status: "completed", output: [] },
+      } });
+      await registry.setThreadModelSettings({ ...identity, model: "gpt-6.2-sol", cyberAccessProgram: "standard" });
+      expect(codexClient.lastUpdateThreadMetadataParams).toMatchObject({ daybreakEnabled: false });
+      await registry.startTurn({ ...identity, input: [{ type: "text", text: "Continue" }] });
+      expect(codexClient.lastStartTurnParams).toMatchObject({ model: "gpt-6.2-sol", cyberAccessProgram: "standard" });
+    } finally {
+      await registry.close();
+    }
+  });
+
   it.each([true, false])("retains Ultrafast through sticky launchpads and turns only when advertised (%s)", async (available) => {
     const codexClient = new MockBackendClient({
       initializeResult: { methods: ["thread/start", "turn/start"] },

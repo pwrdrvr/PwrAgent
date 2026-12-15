@@ -1,3 +1,4 @@
+import type { CyberAccessProgram } from "../codex-daybreak";
 import type {
   AppServerApprovalPolicy,
   AppServerBackendKind,
@@ -55,6 +56,7 @@ export type StartThreadRequest = {
   serviceTier?: string;
   reasoningEffort?: string;
   fastMode?: boolean;
+  cyberAccessProgram?: CyberAccessProgram;
   mcpConnectionIds?: string[];
   mcpProviderServersEnabled?: boolean;
   codexSkillProfileId?: string;
@@ -144,6 +146,7 @@ export type ForkThreadRequest = {
   serviceTier?: string;
   reasoningEffort?: string;
   fastMode?: boolean;
+  cyberAccessProgram?: CyberAccessProgram;
   /** Inclusive turn id for mid-thread fork (turns after `lastTurnId` are omitted). */
   lastTurnId?: string;
   /** Exclusive turn id for mid-thread fork (this turn and later turns are omitted). */
@@ -953,6 +956,7 @@ export type SetThreadModelSettingsRequest = {
   serviceTier?: string;
   reasoningEffort?: string;
   fastMode?: boolean;
+  cyberAccessProgram?: CyberAccessProgram;
 };
 
 export type SetThreadModelSettingsResponse = SetThreadModelSettingsRequest;
@@ -1276,6 +1280,7 @@ export type UpdateDirectoryLaunchpadRequest = {
       | "reasoningEffort"
       | "serviceTier"
       | "fastMode"
+      | "cyberAccessProgram"
       | "acpRuntime"
       | "prAutoDispatchEnabled"
       | "tokenMiserEnabled"

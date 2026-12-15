@@ -8,6 +8,80 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe("Cyber access", () => {
+  it.each(["blue", "red"] as const)("offers a named replacement for a saved %s alias", (color) => {
+    const onSelect = vi.fn();
+    const program = color === "red" ? "daybreakRed" : "daybreakBlue";
+    const alias = `gpt-daybreak-${color}-latest`;
+    render(
+      <ModelSettingsPicker model={{
+        value: alias, label: alias, kind: "codex", cyber: { onSelect }, onChange: vi.fn(),
+        models: [
+          { id: "gpt-6-sol", label: "Sol", availableAccessPrograms: { cyber: ["standard", "daybreakBlue"] } },
+          { id: "gpt-6-luna", label: "Luna", availableAccessPrograms: { cyber: ["standard", "daybreakRed"] } },
+        ],
+      }} />
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^Model settings/ }));
+    expect(screen.queryByRole("radio", { name: "Standard" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /^Switch to/ }));
+    expect(onSelect).toHaveBeenCalledWith(program, color === "red" ? "gpt-6-luna" : "gpt-6-sol");
+  });
+
+  it("requires an explicit choice when the account loses access", () => {
+    const onSelect = vi.fn();
+    render(
+      <ModelSettingsPicker model={{
+        value: "sol", label: "Sol", kind: "codex", cyber: { program: "daybreakBlue", onSelect }, onChange: vi.fn(),
+        models: [{ id: "sol", availableAccessPrograms: { cyber: ["standard"], daybreakAvailability: "enrollmentRequired" } }],
+      }} />
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Daybreak unavailable/ }));
+    expect(screen.getByRole("radio", { name: "Daybreak Blue" })).toHaveAttribute("aria-disabled", "true");
+    expect(screen.getByRole("status")).toHaveTextContent(/enrollment/);
+    expect(onSelect).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("radio", { name: "Standard" }));
+    expect(onSelect).toHaveBeenCalledWith("standard");
+  });
+
+  it.each(["daybreakBlue", "daybreakRed"] as const)("makes %s discoverable without implicitly enabling it", (program) => {
+    const onSelect = vi.fn();
+    const onChange = vi.fn();
+    const label = program === "daybreakBlue" ? "Daybreak Blue" : "Daybreak Red";
+    render(
+      <ModelSettingsPicker model={{
+        value: "gpt-6.2-sol", label: "Current", kind: "codex", cyber: { onSelect }, onChange,
+        models: [
+          { id: "gpt-6.2-sol", label: "Current", availableAccessPrograms: { cyber: ["standard"] } },
+          { id: "gpt-6-sol", label: "Older", availableAccessPrograms: { cyber: ["standard", program] } },
+        ],
+      }} />
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^Model settings/ }));
+    const button = screen.getByRole("radio", { name: label });
+    expect(button).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(button);
+    expect(onSelect).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Switch to Older with " + label }));
+    expect(onSelect).toHaveBeenCalledWith(program, "gpt-6-sol");
+    fireEvent.click(screen.getByRole("button", { name: /Other/ }));
+    fireEvent.click(screen.getByRole("option", { name: /Older/ }));
+    expect(onChange).toHaveBeenCalledWith("gpt-6-sol");
+    expect(onSelect).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the existing picker for a standard-only account", () => {
+    render(
+      <ModelSettingsPicker model={{
+        value: "sol", label: "Sol", kind: "codex", cyber: { onSelect: vi.fn() }, onChange: vi.fn(),
+        models: [{ id: "sol", availableAccessPrograms: { cyber: ["standard"] } }],
+      }} />
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^Model settings/ }));
+    expect(screen.queryByRole("radiogroup", { name: "Cyber access" })).toBeNull();
+  });
+});
+
 function renderPicker() {
   render(
     <>

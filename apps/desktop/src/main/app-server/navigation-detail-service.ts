@@ -395,6 +395,7 @@ export class NavigationDetailService {
       reasoningEffort: storedLaunchpad.reasoningEffort,
       serviceTier: storedLaunchpad.serviceTier,
       fastMode: storedLaunchpad.fastMode,
+      cyberAccessProgram: storedLaunchpad.cyberAccessProgram,
       acpRuntime: storedLaunchpad.acpRuntime,
       providerSettings: storedLaunchpad.providerSettings,
       directoryKey: storedLaunchpad.directoryKey,

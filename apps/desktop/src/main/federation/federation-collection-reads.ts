@@ -152,6 +152,7 @@ export const FEDERATION_ARCHIVED_THREAD_SUMMARY_POLICY = {
   serviceTier: "strip",
   reasoningEffort: "strip",
   fastMode: "strip",
+  cyberAccessProgram: "strip",
   acpRuntime: "strip",
   jobMonitorCreationControl: "strip",
   workspaceHandoff: "strip",

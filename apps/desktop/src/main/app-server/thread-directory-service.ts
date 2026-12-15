@@ -795,6 +795,7 @@ export class ThreadDirectoryService {
         || "reasoningEffort" in patch
         || "serviceTier" in patch
         || "fastMode" in patch
+        || "cyberAccessProgram" in patch
       )
     ) {
       const projectedLaunchpad =
@@ -2015,6 +2016,7 @@ export class ThreadDirectoryService {
       reasoningEffort: launchpad.reasoningEffort,
       serviceTier: launchpad.serviceTier,
       fastMode: launchpad.backend === "codex" ? launchpad.fastMode : undefined,
+      cyberAccessProgram: launchpad.backend === "codex" ? launchpad.cyberAccessProgram : undefined,
       codexSkillProfileId: launchpad.backend === "codex" ? launchpad.codexSkillProfileId ?? undefined : undefined,
       mcpConnectionIds: launchpad.mcpConnectionIds,
       // Same Codex-only guard as `fastMode` above: switching a draft's
@@ -2218,6 +2220,8 @@ export class ThreadDirectoryService {
         reasoningEffort: admitted.reasoningEffort,
         serviceTier: admitted.serviceTier,
         fastMode: admitted.fastMode,
+        // Daybreak is a per-thread choice. A new draft starts without it.
+        cyberAccessProgram: undefined,
         acpRuntime: admitted.acpRuntime,
         workMode: effectiveWorkMode,
         branchName: isDirectory ? (submitted.branchName ?? admitted.branchName ?? current?.branchName) : undefined,
@@ -2256,6 +2260,7 @@ export class ThreadDirectoryService {
         || current.reasoningEffort !== patched.reasoningEffort
         || current.serviceTier !== patched.serviceTier
         || current.fastMode !== patched.fastMode
+        || current.cyberAccessProgram !== patched.cyberAccessProgram
         || !isDeepStrictEqual(current.acpRuntime, patched.acpRuntime)
         || !isDeepStrictEqual(current.providerSettings, patched.providerSettings)
         || current.workMode !== patched.workMode
@@ -2618,6 +2623,7 @@ export class ThreadDirectoryService {
             reasoningEffort: undefined,
             serviceTier: undefined,
             fastMode: undefined,
+            cyberAccessProgram: undefined,
             acpRuntime: undefined,
           });
     // A policy fallback is a launch choice. Keep the saved OpenAI preset

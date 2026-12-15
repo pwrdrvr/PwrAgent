@@ -51,6 +51,7 @@ export type WorkbenchConfig = {
    * `margin-top: auto`) so launchpad MCP docking CSS rules actually match.
    */
   launchpadOnly?: boolean;
+  daybreakCatalog?: boolean;
   composerReviewOpen?: boolean;
   composerMcpPanelOpen?: boolean;
   composerDictationEnabled?: boolean;
@@ -129,6 +130,23 @@ const CODEX_BACKEND: BackendSummary = {
     ],
     reasoningEfforts: ["low", "medium", "high"],
     supportsFastMode: true,
+  },
+};
+
+const DAYBREAK_BACKEND: BackendSummary = {
+  ...CODEX_BACKEND,
+  launchpadOptions: {
+    models: ["GPT-6.3-Astra", "GPT-6.2-Sol", "GPT-6.1-Terra", "GPT-6-Luna", "GPT-6-Sol", "GPT-5.6-Sol"].map((label, index) => ({
+      id: label.toLowerCase(),
+      label,
+      current: index === 0,
+      supportsReasoning: true,
+      reasoningEfforts: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+      defaultReasoningEffort: "high",
+      availableAccessPrograms: index < 3
+        ? { cyber: ["standard"], daybreakAvailability: "unavailableForModel" }
+        : { cyber: ["standard", "daybreakBlue"], daybreakAvailability: "available" },
+    })),
   },
 };
 
@@ -554,8 +572,8 @@ function WorkbenchApp({
     backend: "codex",
     executionMode: "default",
     workMode: "local",
-    model: "gpt-5.4",
-    reasoningEffort: "medium",
+    model: config.daybreakCatalog ? "gpt-6.3-astra" : "gpt-5.4",
+    reasoningEffort: config.daybreakCatalog ? "high" : "medium",
     prompt: "Check layout stability across viewport widths.",
     createdAt: NOW,
     updatedAt: NOW,
@@ -705,7 +723,7 @@ function WorkbenchApp({
                 {config.composerMode === "launchpad"
                   ? (
                     <Composer
-                      backends={[CODEX_BACKEND, CLAUDE_BACKEND]}
+                      backends={[config.daybreakCatalog ? DAYBREAK_BACKEND : CODEX_BACKEND, CLAUDE_BACKEND]}
                       desktopApi={WORKBENCH_DESKTOP_API}
                       dictationAvailable={config.composerDictationEnabled}
                       dictationProvider={config.composerDictationEnabled ? "apple" : undefined}

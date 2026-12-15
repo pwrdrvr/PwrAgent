@@ -118,7 +118,7 @@ export interface ThreadCreationOptions {
   mcpSelection: boolean;
   agent: boolean;
   environment: boolean;
-  modelSettings: Pick<SetThreadModelSettingsRequest, "model" | "reasoningEffort" | "serviceTier" | "fastMode">;
+  modelSettings: Pick<SetThreadModelSettingsRequest, "model" | "reasoningEffort" | "serviceTier" | "fastMode" | "cyberAccessProgram">;
   parent: boolean;
 }
 

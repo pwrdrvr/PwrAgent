@@ -203,9 +203,20 @@ export async function resetLaunchpadAfterMaterialize(params: {
     hiddenAtRelease = current ? current.hiddenFromDirectoryList
       : launchpad.hiddenFromDirectoryList || (launchpad.registeredAt !== undefined ? true : undefined);
     if (current?.registeredAt !== undefined || retainOwnerSticky || retainRemoteEnvironment) {
+      // A consumed draft may retain sticky directory settings, but Cyber
+      // access belongs to the submitted thread only.
       const base = current!;
+      // The user may have switched providers before submitting the draft.
+      const codex = base.providerSettings?.codex;
       return {
         ...base,
+        cyberAccessProgram: undefined,
+        ...(codex?.cyberAccessProgram ? {
+          providerSettings: {
+            ...base.providerSettings,
+            codex: { ...codex, cyberAccessProgram: undefined },
+          },
+        } : {}),
         prompt: "",
         draftEditId: randomUUID(),
         pendingModelPreference: undefined,

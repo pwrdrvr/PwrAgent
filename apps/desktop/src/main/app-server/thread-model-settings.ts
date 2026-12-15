@@ -1,3 +1,4 @@
+import { isDaybreak } from "@pwragent/shared/codex-daybreak";
 import { buildThreadIdentityKey, isAcpBackendId } from "@pwragent/shared/contracts/navigation";
 import {
   parseCodexProviderModelId,
@@ -45,7 +46,7 @@ export class ThreadModelSettings {
 
   constructor(
     private readonly overlayStore: Pick<RegistryContext["stores"]["threads"], "getThreadOverlayState" | "setThreadModelSettings">,
-    private readonly codexClient: Pick<BackendClient, "modelProviderForThread" | "readThreadModelSettings" | "reportedModelProviderForThread">,
+    private readonly codexClient: Pick<BackendClient, "updateThreadMetadata" | "modelProviderForThread" | "readThreadModelSettings" | "reportedModelProviderForThread">,
     private readonly acpBackend:
       Pick<AcpBackendAdapter, "acquireClientForSession" | "getInstalledAgent" | "getSession">
       & Partial<Pick<AcpBackendAdapter, "getLaunchpadOptions" | "upsertSession">>,
@@ -64,7 +65,7 @@ export class ThreadModelSettings {
     params: SetThreadModelSettingsRequest
   ): Promise<SetThreadModelSettingsResponse> {
     const modelSettingsManuallyUpdatedAt =
-      "model" in params || "reasoningEffort" in params
+      "model" in params || "reasoningEffort" in params || "cyberAccessProgram" in params
         ? Date.now()
         : undefined;
     return await this.threadModelSettingsLocks.run(
@@ -160,6 +161,7 @@ export class ThreadModelSettings {
               ? undefined
               : current?.serviceTier,
         fastMode: "fastMode" in params ? params.fastMode : current?.fastMode,
+        cyberAccessProgram: params.cyberAccessProgram ?? current?.cyberAccessProgram,
       },
       "settings-refresh",
     );
@@ -167,6 +169,14 @@ export class ThreadModelSettings {
       modelSettings.model !== current?.model ||
       modelSettings.reasoningEffort !== current?.reasoningEffort;
     const persistModelSettings = async (): Promise<void> => {
+      if (params.backend === "codex" && params.cyberAccessProgram !== undefined
+        && params.cyberAccessProgram !== current?.cyberAccessProgram) {
+        if (!this.codexClient.updateThreadMetadata) throw new Error("This Codex version cannot save Daybreak settings.");
+        await this.codexClient.updateThreadMetadata({
+          threadId: params.threadId,
+          daybreakEnabled: isDaybreak(params.cyberAccessProgram),
+        });
+      }
       await this.overlayStore.setThreadModelSettings({
         backend: params.backend,
         threadId: params.threadId,

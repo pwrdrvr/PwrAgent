@@ -271,6 +271,7 @@ export function compactNavigationProviderRow(thread: AppServerThreadSummary): Ap
     gitBranch: thread.gitBranch, gitOriginUrl: thread.gitOriginUrl, observedGitBranch: thread.observedGitBranch,
     gitWorkingState: thread.gitWorkingState, executionMode: thread.executionMode, model: thread.model,
     serviceTier: thread.serviceTier, reasoningEffort: thread.reasoningEffort, fastMode: thread.fastMode,
+    cyberAccessProgram: thread.cyberAccessProgram,
     workspaceHandoff: thread.workspaceHandoff, codexNativeSubAgent: thread.codexNativeSubAgent,
     ...(thread.contextWindow ? { contextWindow: thread.contextWindow } : {}),
   };
@@ -345,6 +346,7 @@ export function materializeNavigationThreads(params: {
         : {}),
       serviceTier: overlay?.serviceTier ?? thread.serviceTier,
       fastMode: overlay?.fastMode ?? thread.fastMode,
+      cyberAccessProgram: overlay?.cyberAccessProgram ?? thread.cyberAccessProgram,
       tokenMiserEnabled: overlay?.tokenMiserEnabled,
       codexSkillProfile: overlay?.codexSkillProfile,
       monitorJobSuggestionsEnabled: overlay?.monitorJobSuggestionsEnabled,
@@ -631,6 +633,7 @@ export function serializeNavigationSnapshotForHash(params: {
       reasoningEffort: thread.reasoningEffort ?? null,
       serviceTier: thread.serviceTier ?? null,
       fastMode: thread.fastMode ?? null,
+      cyberAccessProgram: thread.cyberAccessProgram ?? null,
       tokenMiserEnabled: thread.tokenMiserEnabled ?? null,
       monitorJobSuggestionsEnabled: thread.monitorJobSuggestionsEnabled ?? null,
       jobMonitorCreationEnabled: thread.jobMonitorCreationEnabled ?? null,

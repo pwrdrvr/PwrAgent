@@ -24,6 +24,45 @@ const A11Y_EXTRA_RULES = [
 ];
 
 test.describe("Geometric & interaction UI invariants workbench", () => {
+  test("Daybreak keeps eligible older models reachable and makes a change to Standard reversible", async ({ page }) => {
+    await page.goto("/ui-invariants-workbench.html");
+    await page.waitForFunction(() => document.body.dataset.workbenchReady === "true");
+    for (const width of [650, 1200]) {
+      await page.setViewportSize({ width, height: 760 });
+      await page.evaluate((theme) => window.uiInvariantsWorkbench!.mount({
+        theme, composerMode: "launchpad", daybreakCatalog: true, sidebarHidden: true,
+      }), width === 650 ? "dark" as const : "light" as const);
+      const pill = page.getByTestId("composer-model-settings");
+      await pill.click();
+      const panel = page.getByTestId("composer-model-settings-panel");
+      const blue = panel.getByRole("radio", { name: "Daybreak Blue" });
+      await expect(blue).toHaveAttribute("aria-disabled", "true");
+      await panel.getByRole("radio", { name: "Standard" }).press("ArrowRight");
+      await expect(blue).toBeFocused();
+      await expect(blue).toHaveAttribute("aria-checked", "false");
+      const list = panel.locator(".model-settings__models");
+      expect(await list.evaluate((node) => node.scrollHeight - node.clientHeight)).toBeLessThanOrEqual(1);
+      await panel.getByRole("button", { name: "Switch to GPT-6-Sol with Daybreak Blue" }).click();
+      await expect(pill).toHaveAccessibleName(/GPT-6-Sol.*Daybreak Blue on/);
+      await expect(blue).toHaveAttribute("aria-checked", "true");
+      await expect(panel.getByRole("option", { name: /GPT-6-Sol/ })).toHaveAttribute("aria-selected", "true");
+      await expect(panel).toBeInViewport({ ratio: 1 });
+      expect(await panel.evaluate((node) => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
+      await panel.getByRole("option", { name: /GPT-6.3-Astra/ }).click();
+      await expect(panel.getByRole("status")).toContainText("Daybreak Blue is off");
+      await expect(pill).not.toContainText("Blue");
+      await panel.getByRole("button", { name: "Undo" }).click();
+      await expect(pill).toHaveAccessibleName(/GPT-6-Sol.*Daybreak Blue on/);
+      await panel.getByRole("button", { name: /Use AI Providers default/ }).click();
+      await expect(panel.getByRole("status")).toContainText("Daybreak Blue is off");
+      await panel.getByRole("button", { name: "Undo" }).click();
+      await expect(pill).toHaveAccessibleName(/GPT-6-Sol.*Daybreak Blue on/);
+      await page.keyboard.press("Escape");
+      await expect(panel).toBeHidden();
+      await expect(pill).toBeFocused();
+    }
+  });
+
   test("universal layout, overflow, hit-test, and layout-box laws hold across 650px-1440px", async ({ page }) => {
     const pageErrors: string[] = [];
     page.on("pageerror", (error) => pageErrors.push(error.stack ?? error.message));

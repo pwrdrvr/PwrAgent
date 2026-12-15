@@ -1,3 +1,4 @@
+import type { CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import {
   archiveSkippedBusyText,
   threadArchiveRefusalText,
@@ -1268,6 +1269,7 @@ function threadSummariesEqual(
     left.reasoningEffort === right.reasoningEffort &&
     left.serviceTier === right.serviceTier &&
     left.fastMode === right.fastMode &&
+    left.cyberAccessProgram === right.cyberAccessProgram &&
     left.tokenMiserEnabled === right.tokenMiserEnabled &&
     left.prAutoDispatchEnabled === right.prAutoDispatchEnabled &&
     JSON.stringify(left.prAutoDispatchPending ?? null) ===
@@ -2596,6 +2598,7 @@ function applyThreadModelSettingsUpdate(
     reasoningEffort?: string;
     serviceTier?: string;
     fastMode?: boolean;
+    cyberAccessProgram?: CyberAccessProgram;
   }
 ): NavigationLoadedRows | undefined {
   if (!snapshot) {
@@ -2619,6 +2622,7 @@ function applyThreadModelSettingsUpdate(
         : {}),
       ...("serviceTier" in params ? { serviceTier: params.serviceTier } : {}),
       ...("fastMode" in params ? { fastMode: params.fastMode } : {}),
+      ...("cyberAccessProgram" in params ? { cyberAccessProgram: params.cyberAccessProgram } : {}),
     };
   });
 
@@ -2982,6 +2986,7 @@ function mergeLaunchpadUpdateResponse(
   preserveSetting("reasoningEffort");
   preserveSetting("serviceTier");
   preserveSetting("fastMode");
+  preserveSetting("cyberAccessProgram");
   preserveSetting("workMode");
   preserveSetting("branchName");
   preserveSetting("federationTarget");
@@ -3107,6 +3112,7 @@ function buildOptimisticThreadFromLaunchpad(params: {
     reasoningEffort: params.launchpad.reasoningEffort,
     serviceTier: params.launchpad.serviceTier,
     fastMode: params.launchpad.fastMode,
+    cyberAccessProgram: params.launchpad.cyberAccessProgram,
     tokenMiserEnabled: params.launchpad.tokenMiserEnabled,
     ...(params.codexSkillProfile ? { codexSkillProfile: params.codexSkillProfile } : {}),
     ...(params.launchpad.agent
@@ -3675,7 +3681,7 @@ export function useThreadNavigation(
     patch: Partial<
       Pick<
       NavigationThreadSummary,
-      "model" | "reasoningEffort" | "serviceTier" | "fastMode"
+      "model" | "reasoningEffort" | "serviceTier" | "fastMode" | "cyberAccessProgram"
       >
     >
   ) => Promise<void>;
@@ -6054,6 +6060,7 @@ export function useThreadNavigation(
           reasoningEffort?: string;
           serviceTier?: string;
           fastMode?: boolean;
+          cyberAccessProgram?: CyberAccessProgram;
         };
         const modelSettingsPatch = {
           ...("model" in params ? { model: params.model } : {}),
@@ -6064,6 +6071,7 @@ export function useThreadNavigation(
             ? { serviceTier: params.serviceTier }
             : {}),
           ...("fastMode" in params ? { fastMode: params.fastMode } : {}),
+          ...("cyberAccessProgram" in params ? { cyberAccessProgram: params.cyberAccessProgram } : {}),
         };
         setState((current) => ({
           ...current,
@@ -8198,6 +8206,7 @@ export function useThreadNavigation(
           reasoningEffort: parent.reasoningEffort,
           serviceTier: parent.serviceTier,
           fastMode: parent.fastMode,
+          cyberAccessProgram: parent.cyberAccessProgram,
           ...(pendingForkEnvironmentSetup
             ? {
                 codexEnvironmentSetupProgressKey:
@@ -8230,6 +8239,7 @@ export function useThreadNavigation(
           reasoningEffort: parent.reasoningEffort,
           serviceTier: parent.serviceTier,
           fastMode: parent.fastMode,
+          cyberAccessProgram: parent.cyberAccessProgram,
           gitBranch:
             response.gitBranch ??
             (response.workMode === "worktree"
@@ -12118,7 +12128,7 @@ export function useThreadNavigation(
       patch: Partial<
         Pick<
           NavigationThreadSummary,
-          "model" | "reasoningEffort" | "serviceTier" | "fastMode"
+          "model" | "reasoningEffort" | "serviceTier" | "fastMode" | "cyberAccessProgram"
         >
       >
     ): Promise<void> => {
@@ -12151,6 +12161,9 @@ export function useThreadNavigation(
         ...("serviceTier" in patch ? { serviceTier: patch.serviceTier } : {}),
         ...(thread.source === "codex" && "fastMode" in patch
           ? { fastMode: patch.fastMode }
+          : {}),
+        ...(thread.source === "codex" && patch.cyberAccessProgram
+          ? { cyberAccessProgram: patch.cyberAccessProgram }
           : {}),
       };
 
