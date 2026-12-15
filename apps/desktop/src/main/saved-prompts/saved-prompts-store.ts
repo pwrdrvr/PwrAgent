@@ -8,8 +8,10 @@
  * Reads happen when the composer's `/` picker opens, so there is no watcher:
  * a hand edit shows the next time the picker opens.
  */
+import { randomUUID } from "node:crypto";
 import { mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { parsePromptVariables } from "@pwragent/shared/prompt-template";
 import {
   REPOSITORY_PROMPTS_DIRECTORY,
   SAVED_PROMPT_BODY_MAX_BYTES,
@@ -186,6 +188,7 @@ export function parseSavedPromptSaveRequest(payload: unknown): SavedPromptSaveRe
   return {
     name: request.name,
     body: request.body,
+    ...(request.variables !== undefined ? { variables: parsePromptVariables(request.variables) } : {}),
     ...(description ? { description } : {}),
     ...(projectPath ? { projectPath } : {}),
     ...(request.id ? { id: request.id } : {}),
@@ -246,17 +249,19 @@ export async function saveSavedPrompt(params: {
   const text = serializeSavedPromptFile({
     name,
     description: request.description,
+    variables: request.variables,
     body,
     projectPath: request.projectPath,
   });
+  if (Buffer.byteLength(text) > MAX_FILE_BYTES) throw new Error("Prompt metadata is too large.");
   const replacing = request.id ? personalPromptFile(directory, request.id) : undefined;
   await mkdir(directory, { recursive: true });
   const moving = replacing !== undefined && !fileFitsName(replacing, name);
   const filePath = replacing && !moving ? replacing : await claimNewPromptFile(directory, name);
   const claimed = filePath !== replacing;
-  const temporary = `${filePath}.${process.pid}.tmp`;
+  const temporary = `${filePath}.${randomUUID()}.tmp`;
   try {
-    await writeFile(temporary, text, "utf8");
+    await writeFile(temporary, text, { encoding: "utf8", flag: "wx" });
     await rename(temporary, filePath);
   } catch (error) {
     await unlink(temporary).catch(() => undefined);

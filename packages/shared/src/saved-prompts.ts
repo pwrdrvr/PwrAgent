@@ -22,6 +22,9 @@
  * body, named after the file.
  */
 
+import { parseDocument } from "yaml";
+import { parsePromptVariables, type PromptVariable } from "./prompt-template";
+
 export type SavedPromptSource = "personal" | "repository";
 
 export type SavedPrompt = {
@@ -32,6 +35,7 @@ export type SavedPrompt = {
   description?: string;
   /** Canonical composer Markdown. */
   body: string;
+  variables?: PromptVariable[];
   source: SavedPromptSource;
   /**
    * The project checkout a personal prompt belongs to; absent for a prompt
@@ -66,6 +70,7 @@ export type SavedPromptSaveRequest = {
   name: string;
   description?: string;
   body: string;
+  variables?: PromptVariable[];
   /** Absent saves for every project. */
   projectPath?: string;
   /** Replace this personal prompt's file instead of adding one. */
@@ -105,7 +110,7 @@ export function toSavedPromptName(value: string): string {
     .replace(/[._-]+$/, "");
 }
 
-type FrontMatter = Partial<Record<"name" | "description" | "project", string>>;
+type FrontMatter = { variables?: PromptVariable[] } & Partial<Record<"name" | "description" | "project", string>>;
 
 const FRONT_MATTER_KEYS = new Set(["name", "description", "project"]);
 
@@ -148,12 +153,22 @@ function splitFrontMatter(text: string): { frontMatter: FrontMatter; body: strin
   }
   const closeEnd = close + 4;
   const frontMatter: FrontMatter = {};
-  for (const line of normalized.slice(4, close).split("\n")) {
+  const header = normalized.slice(4, close);
+  if (/^variables[ \t]*:/m.test(header)) {
+    const document = parseDocument(header, { stringKeys: true });
+    if (document.errors.length || document.warnings.length) {
+      throw new Error("Invalid prompt front matter: " + (document.errors[0] ?? document.warnings[0]).message);
+    }
+    const metadata = document.toJS({ maxAliasCount: 0 }) as Record<string, unknown>;
+    frontMatter.variables = parsePromptVariables(metadata.variables);
+  }
+  for (const line of header.split("\n")) {
+    if (frontMatter.variables && /^\s/.test(line)) continue;
     const colon = line.indexOf(":");
     if (colon <= 0) continue;
     const key = line.slice(0, colon).trim();
     if (!FRONT_MATTER_KEYS.has(key)) continue;
-    frontMatter[key as keyof FrontMatter] = parseScalar(line.slice(colon + 1));
+    frontMatter[key as "name" | "description" | "project"] = parseScalar(line.slice(colon + 1));
   }
   return { frontMatter, body: normalized.slice(closeEnd + 1) };
 }
@@ -188,6 +203,7 @@ export function parseSavedPromptFile(params: {
     name,
     ...(description ? { description } : {}),
     body: body.endsWith("\n") ? body.slice(0, -1) : body,
+    ...(frontMatter.variables ? { variables: frontMatter.variables } : {}),
     source: params.source,
     ...(projectPath ? { projectPath } : {}),
     filePath: params.filePath,
@@ -210,12 +226,14 @@ export function serializeSavedPromptFile(prompt: {
   name: string;
   description?: string;
   body: string;
+  variables?: PromptVariable[];
   projectPath?: string;
 }): string {
   const lines = ["---", `name: ${formatScalar(prompt.name)}`];
   const description = prompt.description?.trim();
   if (description) lines.push(`description: ${formatScalar(description)}`);
   if (prompt.projectPath) lines.push(`project: ${formatScalar(prompt.projectPath)}`);
+  if (prompt.variables) lines.push("variables: " + JSON.stringify(parsePromptVariables(prompt.variables)));
   lines.push("---", prompt.body);
   return `${lines.join("\n")}\n`;
 }

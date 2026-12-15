@@ -656,6 +656,10 @@ import {
 } from "../agent-tools/pwragent-thread-todo-agent-tools";
 import type { TerminalOutputToolHandler } from "../agent-tools/pwragent-terminal-output-tools";
 import type { PwrAgentOpenAIDecisionsHandler } from "../agent-tools/pwragent-openai-decisions-agent-tools";
+import type { PromptTemplateOwner } from "../agent-tools/pwragent-prompt-template-agent-tools";
+import { PromptTemplateService } from "../saved-prompts/prompt-template-service";
+import { createFactoryDeliveryLoopStorage } from "../storage/factory-admission-storage";
+import { threadPromptContext, threadPromptIssue } from "../saved-prompts/prompt-context-tokens";
 import type { PwrAgentFactoryHandler } from "../agent-tools/pwragent-factory-agent-tools";
 import { ThreadTodoError } from "../thread-todos/thread-todo-service";
 import type { DynamicToolPermissionCheck, DynamicToolPermissionResult, MessagingAgentToolService } from "../messaging/messaging-agent-tool-service";
@@ -2137,6 +2141,28 @@ export class DesktopBackendRegistry {
 
   private readonly agentMemory = new AgentMemoryStore(undefined, () => this.assertThreadOwnership());
 
+  private readonly promptTemplateOwner: PromptTemplateOwner = async ({ backend, threadId, turnId }, preview) => {
+    const ref = { backend, threadId };
+    const overlay = await this.overlayStore.getThreadOverlayState(ref);
+    const thread = this.getCachedNavigationThread(ref) ?? await this.resolveThread(ref);
+    const prs = preview ? overlay?.prs ?? [] : [];
+    const canonicalize = this.forgeToolBridge.pullRequestCanonicalizer;
+    const [pr] = canonicalize && prs.length ? await canonicalize(prs) : prs;
+    const directory = thread?.linkedDirectories[0];
+    const cwd = directory?.worktreePath ?? directory?.path;
+    const live = preview && cwd ? await this.gitWorkingStateService.readWorkingState(cwd).catch(() => undefined) : undefined;
+    const context = threadPromptContext(threadId, thread && live ? { ...thread, gitWorkingState: live } : thread, overlay, pr);
+    const project = thread?.projectKey ?? directory?.path;
+    if (preview && thread && project) {
+      const key = project.startsWith("directory:") ? project : "directory:" + project;
+      context.issue = threadPromptIssue(thread, createFactoryDeliveryLoopStorage().listIssues(key));
+    }
+    return {
+      mode: await this.resolveAgentCallerExecutionMode({ ...ref, turnId, overlay }),
+      service: new PromptTemplateService(resolvePwragentRoot(), context),
+    };
+  };
+
   private readonly threadInspectionHandler: PwrAgentThreadInspectionHandler = async (request) => {
     if (request.operation !== "agent_memory") {
       return await this.threadInspectionTools.handleThreadInspectionRequest(request);
@@ -2881,6 +2907,7 @@ export class DesktopBackendRegistry {
       threadHasBlockingWorkspaceMove: (...args: Parameters<ThreadWorkspaceService["threadHasBlockingWorkspaceMove"]>) => this.threadWorkspaceService.threadHasBlockingWorkspaceMove(...args),
       threadCheckoutReserved: (...args: Parameters<ThreadWorkspaceService["threadCheckoutReserved"]>) => this.threadWorkspaceService.threadCheckoutReserved(...args),
       get threadInfoStore() { return current().threadInfoStore; },
+      get promptTemplateOwner() { return current().promptTemplateOwner; },
       get threadInspectionHandler() { return current().threadInspectionHandler; },
       get threadLifecycleLocks() { return current().threadLifecycleLocks; },
       get threadListCacheOwnerId() { return current().threadListCacheOwnerId; },
@@ -11598,6 +11625,7 @@ export class DesktopBackendRegistry {
       messagingWorkingUpdatesHandler: this.messagingWorkingUpdatesHandler,
       taskMonitorHandler: async (request) =>
         await this.handleAgentTaskMonitorRequest(request),
+      promptTemplateOwner: this.promptTemplateOwner,
       threadInspectionHandler: this.threadInspectionHandler,
       forgeReadHandler: this.forgeToolBridge.gatedForgeReadHandler,
       forgePrToolHandler: this.forgeToolBridge.gatedForgePrToolHandler,
@@ -21489,6 +21517,7 @@ export class DesktopBackendRegistry {
         messagingWorkingUpdatesHandler: this.messagingWorkingUpdatesHandler,
         taskMonitorHandler: async (request) =>
           await this.handleAgentTaskMonitorRequest(request),
+        promptTemplateOwner: this.promptTemplateOwner,
         threadInspectionHandler: this.threadInspectionHandler,
         forgeReadHandler: this.forgeToolBridge.gatedForgeReadHandler,
         forgePrToolHandler: this.forgeToolBridge.gatedForgePrToolHandler,
@@ -25655,6 +25684,7 @@ export class DesktopBackendRegistry {
         messagingWorkingUpdatesHandler: this.messagingWorkingUpdatesHandler,
         taskMonitorHandler: async (monitorRequest) =>
           await this.handleAgentTaskMonitorRequest(monitorRequest),
+        promptTemplateOwner: this.promptTemplateOwner,
         threadInspectionHandler: this.threadInspectionHandler,
         forgeReadHandler: this.forgeToolBridge.gatedForgeReadHandler,
         forgePrToolHandler: this.forgeToolBridge.gatedForgePrToolHandler,

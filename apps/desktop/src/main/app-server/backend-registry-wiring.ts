@@ -1260,6 +1260,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
               messagingWorkingUpdatesHandler: ports.messagingWorkingUpdatesHandler,
               taskMonitorHandler: async (request) =>
                 await ports.handleAgentTaskMonitorRequest(request),
+              promptTemplateOwner: ports.promptTemplateOwner,
               threadInspectionHandler: ports.threadInspectionHandler,
               forgeReadHandler: ports.gatedForgeReadHandler,
               forgePrToolHandler: ports.gatedForgePrToolHandler,
