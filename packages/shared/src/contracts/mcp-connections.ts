@@ -1526,9 +1526,11 @@ export function resolveMcpConnectionSetup(
     return build(
       "ready",
       "Ready",
-      connection.selectForNewThreads
-        ? "On in every new thread, and starts on this computer for each thread that uses it."
-        : "Off in new threads. Starts on this computer for each thread that turns it on.",
+      !connection.selectForNewThreads
+        ? "Off in new threads. Starts on this computer for each thread that turns it on."
+        : canSeedNewThreadMcpConnection(connection)
+          ? "On in every new thread, and starts on this computer for each thread that uses it."
+          : NEW_THREADS_SKIP_UNTIL_SIGNED_IN,
       "ok",
     );
   }
@@ -1645,12 +1647,22 @@ export function resolveMcpConnectionSetup(
   return build(
     "ready",
     "Ready",
-    connection.selectForNewThreads
-      ? "On in every new thread. Turn it off for one thread under MCP access."
-      : "Off in new threads. Turn it on for a thread under MCP access.",
+    !connection.selectForNewThreads
+      ? "Off in new threads. Turn it on for a thread under MCP access."
+      : canSeedNewThreadMcpConnection(connection)
+        ? "On in every new thread. Turn it off for one thread under MCP access."
+        : NEW_THREADS_SKIP_UNTIL_SIGNED_IN,
     "ok",
   );
 }
+
+/**
+ * A selected connection the seeding passes over (a recent sign-in failure at
+ * discovery): its switch still shows the stored choice, so the line says what
+ * the next thread actually gets.
+ */
+const NEW_THREADS_SKIP_UNTIL_SIGNED_IN =
+  "On in new threads, but they skip it until it is signed in again.";
 
 /**
  * The detail line of a GitHub connection: who it acts as, through what, and

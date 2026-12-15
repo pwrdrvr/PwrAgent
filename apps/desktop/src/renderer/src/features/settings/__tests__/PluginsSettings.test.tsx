@@ -2205,6 +2205,15 @@ describe("PluginsSettings GitHub connection", () => {
       return { desktopApi, state };
     }
 
+    /** A reveal lands an effect or two after the row does; let it. */
+    async function settleReveal(): Promise<void> {
+      for (let tick = 0; tick < 3; tick += 1) {
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        });
+      }
+    }
+
     function boatRow(): HTMLElement | null {
       return document.querySelector<HTMLElement>("[data-connection-id='builtin:boat']");
     }
@@ -2247,6 +2256,33 @@ describe("PluginsSettings GitHub connection", () => {
       await waitFor(() => {
         expect(screen.getByRole("switch", { name: "Enable Boat" })).toBeInTheDocument();
       });
+      await settleReveal();
+      expect(boatRow()).not.toHaveClass("settings-mcp-row--revealed");
+      expect(scrolled).not.toContain(boatRow());
+    });
+
+    // A rejected key ends the setup started here. Boat set up some other way
+    // later must not pull the pane, and focus, away from what is open then.
+    it("lets go of a setup that failed", async () => {
+      const { desktopApi, state } = boatApi({
+        connectBoat: vi.fn(async () => {
+          throw new Error("Boat rejected that key.");
+        }),
+      });
+      render(<PluginsSettings desktopApi={desktopApi} snapshot={createSnapshot()} />);
+
+      fireEvent.change(await screen.findByLabelText("Boat API key"), {
+        target: { value: "boat_fixturekey123" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Connect with key" }));
+      expect(await screen.findByText("Boat rejected that key.")).toBeInTheDocument();
+
+      state.connected = true;
+      fireEvent.click(screen.getByRole("switch", { name: "Enable Datadog" }));
+      await waitFor(() => {
+        expect(screen.getByRole("switch", { name: "Enable Boat" })).toBeInTheDocument();
+      });
+      await settleReveal();
       expect(boatRow()).not.toHaveClass("settings-mcp-row--revealed");
       expect(scrolled).not.toContain(boatRow());
     });

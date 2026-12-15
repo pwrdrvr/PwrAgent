@@ -202,8 +202,12 @@ export function BoatSetupDetail(props: {
   disabled: boolean;
   onChanged: () => void;
   onNotice: (notice: Notice) => void;
-  /** Called as a key or sign-in starts: the row is about to move up. */
-  onSetUpStarted?: () => void;
+  /**
+   * Called as a key or sign-in starts: the row is about to move up. Returns
+   * the undo for a setup that failed, so the pane does not jump to Boat when
+   * it is set up some other way later.
+   */
+  onSetUpStarted?: () => () => void;
 }) {
   const [value, setValue] = useState("");
   const [invalid, setInvalid] = useState<string>();
@@ -238,7 +242,7 @@ export function BoatSetupDetail(props: {
     connectingRef.current = true;
     setConnecting(true);
     setInvalid(undefined);
-    props.onSetUpStarted?.();
+    const abandonSetUp = props.onSetUpStarted?.();
     try {
       await connect({ apiKey });
       setValue("");
@@ -250,6 +254,7 @@ export function BoatSetupDetail(props: {
       });
       props.onChanged();
     } catch (error) {
+      abandonSetUp?.();
       setInvalid(errorText(error));
     } finally {
       connectingRef.current = false;
@@ -281,10 +286,13 @@ export function BoatSetupDetail(props: {
     if (!startSignIn || signingIn) return;
     setSigningIn(true);
     setSignInError(undefined);
-    props.onSetUpStarted?.();
+    const abandonSetUp = props.onSetUpStarted?.();
     void startSignIn(method).then(
       () => props.onChanged(),
-      (error: unknown) => setSignInError(errorText(error)),
+      (error: unknown) => {
+        abandonSetUp?.();
+        setSignInError(errorText(error));
+      },
     ).finally(() => setSigningIn(false));
   };
   const keyForm = (

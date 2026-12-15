@@ -1511,6 +1511,11 @@ export function PluginsSettings(props: {
   const followedSetUpsRef = useRef(new Set<string>());
   const followSetUp = useCallback((connectionId: string) => {
     followedSetUpsRef.current.add(connectionId);
+    // A setup that failed lets go, so the row does not pull the pane away
+    // when it is set up some other way much later.
+    return () => {
+      followedSetUpsRef.current.delete(connectionId);
+    };
   }, []);
   useEffect(() => {
     const followed = followedSetUpsRef.current;
@@ -1978,7 +1983,7 @@ export function PluginsSettings(props: {
 
   const renderConnectionRow = (
     connection: McpConnectionStatus,
-    options: { onSetUpStarted?: () => void } = {},
+    options: { onSetUpStarted?: () => () => void } = {},
   ) => (
     <ManagedMcpConnectionRow
       key={connection.id}
@@ -3497,9 +3502,10 @@ function ManagedMcpConnectionRow(props: {
   signIns: number;
   /**
    * A Suggested row only: the operator started setting it up here, so the
-   * pane follows the row when it moves up into Installed.
+   * pane follows the row when it moves up into Installed. Returns the undo
+   * for a setup that failed.
    */
-  onSetUpStarted?: () => void;
+  onSetUpStarted?: () => () => void;
   onAuthorize: () => void;
   onCancelAuthorization: () => void;
   onAvailabilityChange?: (enabled: boolean) => void;
@@ -4204,19 +4210,22 @@ function SuggestedPwrSuiteRow(props: {
   onChanged: () => void;
   onNotice: (notice: ActionNotice) => void;
   /** The operator acted on this row; see `ManagedMcpConnectionRow`'s. */
-  onSetUpStarted: () => void;
+  onSetUpStarted: () => () => void;
 }) {
   const app = props.connection.kind === "pwrgit" ? "PwrGit" : "PwrSnap";
   const { status, refresh } = useLocalConnectionStatus(app, props.desktopApi);
   const onChanged = props.onChanged;
   const onSetUpStarted = props.onSetUpStarted;
-  // Every action here (Get, Open, Connect) reports back through this, and
-  // each is a step toward setting the app up.
+  // Open and Connect finish setting the app up here, so the pane follows it.
+  // Get and Update only open a download page: the app lands minutes later,
+  // and following it then would pull the pane from whatever is open.
+  const readyToStart = props.connection.configured
+    && (status?.availability === "installed" || status?.availability === "running");
   const refreshStatus = useCallback(() => {
-    onSetUpStarted();
+    if (readyToStart) onSetUpStarted();
     void refresh();
     onChanged();
-  }, [onChanged, onSetUpStarted, refresh]);
+  }, [onChanged, onSetUpStarted, readyToStart, refresh]);
   return (
     <CompactMcpConnectionRow
       connectionId={props.connection.id}

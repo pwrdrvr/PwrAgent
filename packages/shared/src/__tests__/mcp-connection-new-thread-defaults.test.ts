@@ -1,3 +1,4 @@
+import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
   mcpConnectionIdsForNewThread,
@@ -83,5 +84,49 @@ describe("resolveMcpConnectionSetup", () => {
         gatewayEnabled: true,
       }).detail,
     ).toMatch(/^Off in new threads/);
+  });
+
+  /*
+   * The oracle is the seeding itself: a ready row claims "On in every new
+   * thread" exactly when the next thread will start with it on. A recent
+   * sign-in failure at discovery makes seeding skip a selected connection,
+   * and the row used to keep saying it was on.
+   */
+  it("says on in new threads only for a connection new threads will start with", () => {
+    fc.assert(
+      fc.property(
+        fc.record({
+          kind: fc.constantFrom("remote" as const, "stdio" as const),
+          selectForNewThreads: fc.boolean(),
+          discovery: fc.constantFrom("none", "ready", "failed", "authFailed", "staleAuthFailed"),
+        }),
+        (input) => {
+          const now = Date.now();
+          const discovery: McpConnectionStatus["discovery"] = input.discovery === "none"
+            ? undefined
+            : input.discovery === "ready"
+              ? { state: "ready", lastSuccessAt: now }
+              : {
+                state: "failed",
+                authFailed: input.discovery !== "failed",
+                lastFailure: {
+                  at: input.discovery === "staleAuthFailed" ? now - 2 * 60 * 60_000 : now - 60_000,
+                  message: "Sign-in failed.",
+                },
+              };
+          const subject = connection({
+            id: "subject",
+            kind: input.kind,
+            authMode: input.kind === "stdio" ? "none" : "oauth",
+            selectForNewThreads: input.selectForNewThreads,
+            ...(discovery ? { discovery } : {}),
+          });
+          const summary = resolveMcpConnectionSetup({ connection: subject, gatewayEnabled: true });
+          expect(summary.state).toBe("ready");
+          const seeded = mcpConnectionIdsForNewThread([subject]).includes("subject");
+          expect(/^On in every new thread/.test(summary.detail)).toBe(seeded);
+        },
+      ),
+    );
   });
 });
