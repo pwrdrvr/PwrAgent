@@ -35,6 +35,7 @@ function assistantMessage(text: string, parts: AppServerThreadImagePart[], math 
       <TranscriptMessage
         parentThreadId="placed-images-thread"
         parentThreadBackend="claude"
+        fileViewerContext={{ key: "placed-images-thread", title: "Files", projectPath: "/work" }}
         skills={[]}
         desktopApi={{ copyText: async () => undefined }}
         message={message}
@@ -95,6 +96,76 @@ describe("images placed in Markdown", () => {
         expectEachImageOnceInPlace(container, placements, withToolImage);
       },
     ), { numRuns: 5 });
+  });
+
+  it("places the two Daybreak embeds in their paragraphs and keeps only ordinary links in the strip", () => {
+    const folder = ".local/daybreak-design/screenshots";
+    const names = ["built-dark-on", "built-light-off", "built-dark-reason", "built-locked", "built-alias"];
+    const parts = names.map((name, index) => ({
+      ...materializedPart(index),
+      sourceUrl: `file:///work/${folder}/${name}.png`,
+    }));
+    const text = [
+      "**Built picker**",
+      `![Daybreak enabled](${folder}/built-dark-on.png)`,
+      `![Automatic switch-off with Undo](${folder}/built-light-off.png)`,
+      `[Disabled](${folder}/built-dark-reason.png) · [Enrollment](${folder}/built-locked.png) · [Retiring alias](${folder}/built-alias.png)`,
+    ].join("\n\n");
+    const { container } = renderAssistant(text, parts);
+    const images = [...container.querySelectorAll<HTMLImageElement>("img")];
+    expect(images.map(where)).toEqual(["paragraph", "paragraph", "strip", "strip", "strip"]);
+    expect(images.map((image) => image.getAttribute("src"))).toEqual(parts.map((part) => part.url));
+    expect(images.slice(0, 2).map((image) => image.alt)).toEqual(["Daybreak enabled", "Automatic switch-off with Undo"]);
+    expect(container.querySelector(".thread-markdown__image-literal")).toBeNull();
+  });
+
+  it("matches a relative reference in a table by its full path and preserves missing destinations", () => {
+    const { container } = renderAssistant([
+      "| Preview | Missing |",
+      "|---|---|",
+      "| ![shot-0][preview] | ![missing](other/shot-0.png) |",
+      "",
+      "[preview]: ./.local/shot-0.png",
+    ].join("\n"), [materializedPart(0)]);
+    expectEachImageOnceInPlace(container, ["table"], false);
+    expect(container.querySelector("table")).toHaveAttribute("data-images", "true");
+    expect(container.querySelector(".thread-markdown__image-literal")).toHaveTextContent("![missing](other/shot-0.png)");
+  });
+
+  it("resolves paragraph and narrow table images from definitions after a wide table", () => {
+    const { container } = renderAssistant([
+      "![shot-0][first]",
+      "",
+      "| Preview | Note |",
+      "|---|---|",
+      "| ![shot-1][second] | narrow |",
+      "",
+      "| A | B | C | D |",
+      "|---|---|---|---|",
+      "| 1 | 2 | 3 | 4 |",
+      "",
+      "[first]: ./.local/shot-0.png",
+      "[second]: ./.local/shot-1.png",
+    ].join("\n"), [materializedPart(0), materializedPart(1)]);
+    expectEachImageOnceInPlace(container, ["paragraph", "table"], false);
+    expect(container.querySelector(".transcript-message__image-grid")).toBeNull();
+  });
+
+  it("keeps the first definition across wide tables even if the later segment redefines it", () => {
+    const { container } = renderAssistant([
+      "[shot]: ./.local/shot-0.png",
+      "",
+      "| A | B | C | D |",
+      "|---|---|---|---|",
+      "| ![wide][shot] | 2 | 3 | 4 |",
+      "",
+      "![after][shot]",
+      "",
+      "[SHOT]: ./.local/shot-1.png",
+    ].join("\n"), [materializedPart(0), materializedPart(1)]);
+    const images = [...container.querySelectorAll(".thread-markdown__inline-image img")];
+    expect(images.map((image) => image.getAttribute("src"))).toEqual([materializedPart(0).url, materializedPart(0).url]);
+    expect(container.querySelector(".transcript-message__image-grid img")).toHaveAttribute("src", materializedPart(1).url);
   });
 
   // The report that found this: a before/after table rendered empty cells

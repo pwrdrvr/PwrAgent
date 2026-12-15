@@ -41,6 +41,16 @@ describe("findPlacedMarkdownImageKeys", () => {
     expect(placed.has(imagePartPlacementKey(lower)!)).toBe(true);
   });
 
+  it.each([
+    ["/work", "file:///work/images/a%20b.png"],
+    ["D:\\work", "file:///D:/work/images/a%20b.png"],
+    ["\\\\host\\share\\work", "file://host/share/work/images/a%20b.png"],
+  ])("estimates relative placements against %s before the first render", (base, sourceUrl) => {
+    const parts = [{ ...materializedPart(0), sourceUrl }, materializedPart(1)];
+    const text = "![a](./tmp/../images/a%20b.png#L5)\n\n[link](.local/shot-1.png)";
+    expect(findPlacedMarkdownImageKeys([text], parts, base)).toEqual(new Set([imagePartPlacementKey(parts[0])]));
+  });
+
   it("finds nothing when no part has a source path", () => {
     expect(findPlacedMarkdownImageKeys(["![x](/work/x.png)"], [TOOL_IMAGE]).size).toBe(0);
   });

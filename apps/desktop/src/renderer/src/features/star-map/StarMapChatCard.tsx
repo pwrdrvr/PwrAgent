@@ -19,7 +19,7 @@ import {
 } from "@pwragent/shared/contracts/navigation";
 import { isCelestialIconId, type CelestialIconId } from "@pwragent/shared/contracts/celestial";
 import { isRemoteFederationTarget } from "@pwragent/shared/contracts/federation";
-import { threadDirectoryPaths } from "@pwragent/shared/path-display";
+import { transcriptDirectoryPaths } from "../../lib/transcript-directory-paths";
 import {
   type AppServerThreadImagePart,
   type ThreadExecutionMode,
@@ -2285,7 +2285,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
             activeTurnId={session.activeTurnId}
             activeTurnStartedAt={session.activeTurnStartedAt}
             desktopApi={desktopApi}
-            directoryPaths={threadDirectoryPaths(thread)}
+            directoryPaths={transcriptDirectoryPaths(thread)}
             entries={transcriptWindow.visibleEntries}
             error={session.error}
             launchedThreads={selectedConfiguration?.launchedThreadLog ?? thread.launchedThreadLog}

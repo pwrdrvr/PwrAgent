@@ -1866,13 +1866,14 @@ async function appendMarkdownLinkImageParts<T extends AppServerThreadMessage>(
   });
 
   const existingParts = message.parts ?? textParts;
-  const existingSourceUrls = new Set(
-    existingParts.flatMap((part) =>
-      part.type === "image"
-        ? [part.sourceUrl, isFileImageUrl(part.url) ? part.url : undefined]
-        : [],
-    ).filter((url): url is string => Boolean(url)),
-  );
+  const existingSourceUrls = new Set<string>();
+  const nativeFiles = new Map<string, number>();
+  existingParts.forEach((part, index) => {
+    if (part.type !== "image") return;
+    if (part.sourceUrl) existingSourceUrls.add(part.sourceUrl);
+    if (isFileImageUrl(part.url)) nativeFiles.set(part.url, index);
+  });
+  let updatedParts: AppServerThreadMessagePart[] | undefined;
   const imageParts: AppServerThreadImagePart[] = [];
 
   for (const imageLink of imageLinks) {
@@ -1894,6 +1895,18 @@ async function appendMarkdownLinkImageParts<T extends AppServerThreadMessage>(
       continue;
     }
     existingSourceUrls.add(image.sourceUrl);
+    const nativeIndex = nativeFiles.get(image.sourceUrl);
+    if (nativeIndex !== undefined) {
+      // A native file and its Markdown embed share one tile. Keep its
+      // metadata and position, but use the approved snapshot and source
+      // identity so it remains placeable after the original disappears.
+      const part = existingParts[nativeIndex];
+      if (part.type === "image" && !part.sourceUrl) {
+        updatedParts ??= [...existingParts];
+        updatedParts[nativeIndex] = { ...part, url: image.url, sourceUrl: image.sourceUrl };
+      }
+      continue;
+    }
     imageParts.push({
       type: "image",
       url: image.url,
@@ -1902,13 +1915,13 @@ async function appendMarkdownLinkImageParts<T extends AppServerThreadMessage>(
     });
   }
 
-  if (imageParts.length === 0) {
+  if (!updatedParts && imageParts.length === 0) {
     return message;
   }
 
   return {
     ...message,
-    parts: [...existingParts, ...imageParts],
+    parts: [...(updatedParts ?? existingParts), ...imageParts],
   };
 }
 
