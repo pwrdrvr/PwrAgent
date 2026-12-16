@@ -157,6 +157,13 @@ app behind them.
   [`useDismissableLayer`](../src/renderer/src/lib/useDismissableLayer.ts),** or
   the dialog takes its Escape and both close. Move to Project's destination
   list (`ProjectDestinationCombobox`) is the example.
+- **A popover portalled out of a dialog, with Tab stops of its own, passes
+  `tabThrough` and its `triggerRef`.** The dialog's trap then leaves Tab to
+  it while it holds focus (`tabThroughLayerHolds`): Tab walks its controls,
+  and past either end it closes and moves on from the trigger. Without
+  `tabThrough` the trap treats focus in the popover as stray and pulls it to
+  the dialog's first control, leaving the popover open. The Messaging Routes
+  surface picker inside the Settings sheet is the example.
 - **A claimed Escape is prevented and stopped.** A window listener that closes
   something on Escape must check `defaultPrevented`, as `ThreadFindBar` and
   the composer autocomplete do. The stop is for React handlers in a tree the

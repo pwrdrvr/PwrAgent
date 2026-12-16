@@ -799,6 +799,7 @@ export function SettingsScreen(props: {
         || event.ctrlKey
         || event.altKey
         || isEditableTarget(event)
+        || insideOpenPopup(event)
         || !searchInputRef.current
         || dialogOverSettings(searchInputRef.current)
       ) {
@@ -2105,6 +2106,19 @@ function SettingsSectionBody(props: {
 
 /** A dialog opened over Settings owns the keyboard. The Settings sheet is
  *  itself a modal dialog, so only one that does not hold the field counts. */
+/**
+ * A key pressed in a popover open over Settings belongs to that popover. The
+ * Messaging Routes surface picker portals a non-modal dialog to <body>; "/"
+ * on its manual-entry action moved focus to the search field and left the
+ * panel open over the sheet.
+ */
+function insideOpenPopup(event: KeyboardEvent): boolean {
+  return event.target instanceof Element
+    && event.target.closest(
+      '[role="dialog"]:not([aria-modal="true"]),[role="menu"],[role="listbox"]',
+    ) !== null;
+}
+
 function dialogOverSettings(field: HTMLElement): boolean {
   return Array.from(document.querySelectorAll("[aria-modal='true']"))
     .some((dialog) => !dialog.contains(field));
