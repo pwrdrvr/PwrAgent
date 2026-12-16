@@ -98,11 +98,18 @@ export function isNavigationBusy(error: unknown): boolean {
   return error instanceof Error && "code" in error && (error.code === "navigation_busy" || error.code === Code.ERR_OVERLOADED_BUSY);
 }
 
-/** Only data crosses contextBridge. Renderer code restores rejected Errors. */
+function directRead<Request, Result>(
+  read: (request: Request, consumerId?: string) => Promise<Pwf3IpcResult<Result>>,
+) {
+  return async (request: Request, consumerId?: string) => unwrapNavigationRead<Result>(await read(request, consumerId));
+}
+
+/** Direct window.pwragent callers expect payloads. The renderer uses the
+ * nested reads so it can reconstruct errors after crossing contextBridge. */
 export function navigationBridgeReads(
   invoke: <T>(request: OwnerNavigationRequest, consumerId?: string) => Promise<Pwf3IpcResult<T>>,
 ) {
-  return {
+  const navigationResults = {
     getNavigationQueryPage: async (
       request: NavigationQueryRequest,
       consumerId?: string,
@@ -123,5 +130,12 @@ export function navigationBridgeReads(
       consumerId?: string,
     ): Promise<Pwf3IpcResult<NavigationQueueProjection>> =>
       invoke({ method: "backend.getNavigationQueueProjection", params: request }, consumerId),
+  };
+  return {
+    navigationResults,
+    getNavigationQueryPage: directRead(navigationResults.getNavigationQueryPage),
+    getNavigationLaunchpadConfig: directRead(navigationResults.getNavigationLaunchpadConfig),
+    getNavigationSelectedDetail: directRead(navigationResults.getNavigationSelectedDetail),
+    getNavigationQueueProjection: directRead(navigationResults.getNavigationQueueProjection),
   };
 }

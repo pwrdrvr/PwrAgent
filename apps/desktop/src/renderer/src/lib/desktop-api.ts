@@ -2901,9 +2901,11 @@ function withExpandedTransportData(api: DesktopApi): DesktopApi {
     // Expand plan changes after the context bridge and share the result across window listeners.
     const subscribeFrames = api.onAgentEventFrame;
     const subscribeEvents = subscribeFrames && subscribeToDecodedAgentEvents(subscribeFrames);
+    const results = Reflect.get(api, "navigationResults");
     const member = (key: string | symbol): unknown => {
       if (key === "onAgentEvent" && subscribeEvents) return subscribeEvents;
-      const value: unknown = Reflect.get(api, key);
+      const value: unknown = results && Object.hasOwn(results, key)
+        ? Reflect.get(results, key) : Reflect.get(api, key);
       if (typeof value !== "function") return value;
       if (key === "getNavigationQueryPage") return filledNavigationRead(value as NavigationPageRead);
       if (key === "getNavigationLaunchpadConfig" || key === "getNavigationSelectedDetail"
