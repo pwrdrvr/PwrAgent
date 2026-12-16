@@ -1,8 +1,11 @@
+import type { ChildProcess } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import fc from "fast-check";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { AcpSessionMetadata } from "@pwragent/owner-core/acp-storage";
 import type { CodexModelProviderSettings } from "@pwragent/shared/codex-model-providers";
 import type { ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
@@ -15,6 +18,7 @@ import {
 import { discoverLocalAcpAgentRecords } from "../acp/acp-instance-discovery";
 import type { AcpInstalledAgentRecord } from "../acp/acp-registry-types";
 import { AcpRolloutStore } from "../acp/acp-rollout-store";
+import { AcpStdioJsonRpcTransport } from "../acp/acp-stdio-transport";
 import {
   buildOpenCodeCatalogSummary,
   buildOpenCodeProviderConfig,
@@ -27,11 +31,16 @@ import {
   AcpBackendAdapter,
   type AcpSessionStoreLike,
 } from "../app-server/acp-backend-adapter";
+import { MAX_QUEUE_FLUSH_ATTEMPTS } from "../app-server/backend-registry-runtime-helpers";
+import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
 import { expandOutpostProxyGrants } from "../federation/outpost-model-proxy-manager";
 import { canonicalOutpostPath } from "../headless/outpost-codex-sandbox";
+import { getOwnerHostServices, installOwnerHostServices } from "../owner-host";
 import { createOutpostRuntimePolicy, type OwnerRuntimePolicy } from "../owner-runtime-policy";
 import { issueProviderDiscoveryPermit } from "../settings/provider-discovery-permit";
 import { mergeOutpostProviders } from "../settings/outpost-model-providers";
+import { TOKEN_MISER_BRIDGE_DESCRIPTOR_ENV } from "../token-miser/token-miser-hook-bridge";
+import { createOverlayStoreMock, MockBackendClient } from "./helpers/backend-registry-fixture";
 
 const tempDirs: string[] = [];
 
@@ -520,6 +529,7 @@ process.exit(0);
     expect(staged).toBeDefined();
     expect(staged!.pluginPath).toBeUndefined();
     expect(staged!.skillsPluginPath).toBeUndefined();
+    expect(staged!.skillsLoaded).toBe(true);
     const doc = JSON.parse(readFileSync(staged!.configPath, "utf8")) as Record<string, unknown>;
     expect(doc.autoupdate).toBe(false);
     expect(doc.enabled_providers).toEqual([]);
@@ -529,6 +539,74 @@ process.exit(0);
     expect((doc.permission as Record<string, unknown>).bash).toBe("deny");
     expect(staged!.env.OPENCODE_DISABLE_AUTOUPDATE).toBe("true");
     expect(staged!.env.OPENCODE_DISABLE_MODELS_FETCH).toBe("true");
+    expect(staged!.env.PWRAGENT_TM_BRIDGE).toBeUndefined();
+
+    const stagedWithoutSkills = await stageOpenCodeRuntimeConfig(config, {
+      tempRoot,
+      tokenMiserBridge: { envVar: "PWRAGENT_TM_BRIDGE", descriptorPath: "/tmp/bridge.json" },
+    });
+    expect(stagedWithoutSkills?.skillsLoaded).toBe(false);
+    expect(stagedWithoutSkills?.env.PWRAGENT_TM_BRIDGE).toBeUndefined();
+
+    // AcpStdioJsonRpcTransport marks pwragentSkillsLoaded=true when Outpost stages native skills.paths
+    // and never leaks the suppressed Token Miser bridge env var into the child process.
+    const capture: { env?: NodeJS.ProcessEnv } = {};
+    const fakeSpawn = ((_cmd: string, _args: readonly string[], options: { env?: NodeJS.ProcessEnv }) => {
+      capture.env = options.env;
+      const child = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(),
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        pid: undefined as number | undefined,
+        exitCode: null as number | null,
+        signalCode: null as NodeJS.Signals | null,
+        killed: false,
+        kill: () => {
+          child.killed = true;
+          child.exitCode = 0;
+          queueMicrotask(() => {
+            child.emit("exit", 0, null);
+            child.emit("close", 0, null);
+          });
+          return true;
+        },
+      });
+      return child as unknown as ChildProcess;
+    }) as unknown as typeof import("node:child_process").spawn;
+    const transport = new AcpStdioJsonRpcTransport({
+      launchDescriptor: {
+        backendId: "acp:opencode",
+        registryId: "opencode",
+        distributionKind: "local",
+        command: "/opt/outpost-tools/node_modules/.bin/opencode",
+        args: ["acp"],
+        env: {},
+      },
+      baseEnv: {},
+      enforceOpenCodeRuntimeConfig: true,
+      resolveOpenCodeRuntimeConfig: async () => config,
+      resolveOpenCodeSkillRoots: async () => ["/tmp/bundled-skills"],
+      opencodeTokenMiserHook: {
+        bridgeDescriptorPath: "/tmp/bridge.json",
+        ensureBridgeStarted: async () => {},
+      },
+      spawn: fakeSpawn,
+    });
+    try {
+      await transport.connect();
+      expect(transport.pwragentSkillsLoaded).toBe(true);
+      expect(capture.env?.[TOKEN_MISER_BRIDGE_DESCRIPTOR_ENV]).toBeUndefined();
+      expect(capture.env?.OPENCODE_DISABLE_AUTOUPDATE).toBe("true");
+      expect(capture.env?.OPENCODE_DISABLE_MODELS_FETCH).toBe("true");
+      const stagedDoc = JSON.parse(readFileSync(capture.env!.OPENCODE_CONFIG!, "utf8")) as {
+        plugin?: string[];
+        skills?: { paths?: string[] };
+      };
+      expect(stagedDoc.plugin).toBeUndefined();
+      expect(stagedDoc.skills?.paths).toEqual(["/tmp/bundled-skills"]);
+    } finally {
+      await transport.close();
+    }
   });
 
   it("refuses protected roots, auto-denies approvals when unattended, re-probes synced Refuseless models, and resumes marker history across restart", async () => {
@@ -769,5 +847,1022 @@ process.exit(0);
     expect(assistantTexts.at(-1)).toContain("ALPHA-9412");
     expect(replay.contextWindow?.modelContextWindow).toBe(1_048_576);
     await adapter2.close();
+  });
+
+  it("refuses ancestor directories containing protected roots on both adapter and client boundaries", async () => {
+    const root = makeTempDir("pwragent-oc-ancestor-");
+    const pwragentHome = path.join(root, "state");
+    const codexHome = path.join(root, "codex");
+    const workspace = path.join(root, "workspace");
+    const sibling = path.join(root, "state-other");
+    mkdirSync(path.join(pwragentHome, "profiles", "docker"), { recursive: true });
+    mkdirSync(codexHome, { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(sibling, { recursive: true });
+
+    const runtimePolicy = createOutpostRuntimePolicy({
+      PWRAGENT_HOME: pwragentHome,
+      PWRAGENT_CODEX_HOME: codexHome,
+      PWRAGENT_OUTPOST_OPENCODE: "on",
+      PWRAGENT_OPENCODE_COMMAND: "/opt/outpost-tools/node_modules/.bin/opencode",
+      PWRAGENT_OUTPOST_EXECUTION_MODES: "default,auto",
+    });
+
+    const agentStore = new InMemoryAcpAgentStore();
+    const sessionStore = new InMemoryAcpSessionStore();
+    const persistedHistory = new Map<string, string[]>();
+    const adapter = new AcpBackendAdapter({
+      runtimePolicy,
+      captureStores: [],
+      acpAgentStore: agentStore,
+      acpSessionStore: sessionStore,
+      discoverLocalAcpAgents: async () => [makeOpenCodeRecord(runtimePolicy.opencodeCommand!)],
+      isAcpAgentEnabled: (registryId) => registryId === "opencode",
+      createAcpTransport: () => new FakeOpenCodeAcpTransport({
+        models: [{ value: "refuseless/glm-5.3-abliterated", name: "Refuseless/glm-5.3-abliterated" }],
+        contextWindow: 1_048_576,
+        persistedHistory,
+      }),
+      emit: async () => {},
+      handleServerRequest: async () => ({}),
+    });
+    await adapter.discoverAvailableAgents(issueProviderDiscoveryPermit("startup"));
+
+    try {
+      const ancestors = [pwragentHome, root, path.parse(root).root];
+      for (const ancestor of ancestors) {
+        await expect(
+          adapter.acquireClientForNewSession("acp:opencode", "default", ancestor),
+        ).rejects.toThrow(/refuses a working directory/i);
+      }
+
+      // Sibling outside protected roots is allowed, and adding an ancestor as an additional directory is refused.
+      using lease = await adapter.acquireClientForNewSession("acp:opencode", "default", sibling);
+      const session = await lease.client.startSession({
+        cwd: sibling,
+        executionMode: "default",
+      });
+      lease.bindSession(session.sessionId);
+      for (const ancestor of ancestors) {
+        await expect(
+          lease.client.startSession({
+            cwd: ancestor,
+            executionMode: "default",
+          }),
+        ).rejects.toThrow(/refuses a working directory/i);
+        expect(() => {
+          lease.client.setSessionAdditionalDirectories?.(session.sessionId, [ancestor]);
+        }).toThrow(/refuses a working directory/i);
+      }
+      expect(() => {
+        lease.client.setSessionAdditionalDirectories?.(session.sessionId, [workspace]);
+      }).not.toThrow();
+    } finally {
+      await adapter.close();
+    }
+  });
+
+  it("restoreWorktreeSession preserves Outpost OpenCode process mode, launch identity, and multi-slot claim", async () => {
+    const root = makeTempDir("pwragent-oc-restore-");
+    const pwragentHome = path.join(root, "state");
+    const codexHome = path.join(root, "codex");
+    const workspace = path.join(root, "workspace");
+    mkdirSync(path.join(pwragentHome, "profiles", "docker"), { recursive: true });
+    mkdirSync(codexHome, { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+
+    const runtimePolicy = createOutpostRuntimePolicy({
+      PWRAGENT_HOME: pwragentHome,
+      PWRAGENT_CODEX_HOME: codexHome,
+      PWRAGENT_OUTPOST_OPENCODE: "on",
+      PWRAGENT_OPENCODE_COMMAND: "/opt/outpost-tools/node_modules/.bin/opencode",
+      PWRAGENT_OUTPOST_EXECUTION_MODES: "default,auto,full-access",
+    });
+
+    const agentStore = new InMemoryAcpAgentStore();
+    const sessionStore = new InMemoryAcpSessionStore();
+    const persistedHistory = new Map<string, string[]>();
+    const events: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const adapter = new AcpBackendAdapter({
+      runtimePolicy,
+      captureStores: [],
+      acpAgentStore: agentStore,
+      acpSessionStore: sessionStore,
+      discoverLocalAcpAgents: async () => [makeOpenCodeRecord(runtimePolicy.opencodeCommand!)],
+      isAcpAgentEnabled: (registryId) => registryId === "opencode",
+      resolveOpenCodeRuntimeConfig: async (context) => buildOpenCodeProviderConfig({
+        providers: [],
+        providerKeys: {},
+        outpostPolicy: {
+          runtimePolicy,
+          executionMode: context?.executionMode ?? "default",
+        },
+      }),
+      createAcpTransport: () => new FakeOpenCodeAcpTransport({
+        models: [{ value: "refuseless/glm-5.3-abliterated", name: "Refuseless/glm-5.3-abliterated" }],
+        contextWindow: 1_048_576,
+        persistedHistory,
+      }),
+      emit: async (event) => {
+        events.push({
+          method: event.notification.method,
+          params: event.notification.params as Record<string, unknown>,
+        });
+      },
+      handleServerRequest: async () => ({}),
+    });
+    await adapter.discoverAvailableAgents(issueProviderDiscoveryPermit("startup"));
+
+    try {
+      let sessionId = "";
+      {
+        using lease = await adapter.acquireClientForNewSession("acp:opencode", "auto", workspace);
+        const session = await lease.client.startSession({
+          cwd: workspace,
+          executionMode: "auto",
+        });
+        sessionId = session.sessionId;
+        lease.bindSession(sessionId);
+      }
+
+      const stored = sessionStore.getSession("acp:opencode", sessionId)!;
+      expect(stored.executionMode).toBe("auto");
+      sessionStore.upsertSession({
+        ...stored,
+        archivedAt: Date.now(),
+        status: "idle",
+      });
+
+      await adapter.restoreWorktreeSession("acp:opencode", sessionId);
+
+      // Unarchive and send a follow-up prompt; if process mode, launchIdentity, or multi-slot claim
+      // were dropped by restoreWorktreeSessionLocked, assertSessionAccess / assertSessionOwner throws.
+      const restored = sessionStore.getSession("acp:opencode", sessionId)!;
+      sessionStore.upsertSession({
+        ...restored,
+        archivedAt: undefined,
+      });
+      {
+        using lease = await adapter.acquireClientForSession("acp:opencode", sessionId);
+        const started = await lease.client.startPrompt({
+          sessionId,
+          prompt: "Post-restore check",
+        });
+        await vi.waitFor(() => {
+          expect(events.some((event) =>
+            event.method === "turn/completed"
+            && (event.params.turn as { id?: string } | undefined)?.id === started.turnId,
+          )).toBe(true);
+        });
+      }
+      expect(sessionStore.getSession("acp:opencode", sessionId)?.executionMode).toBe("auto");
+    } finally {
+      await adapter.close();
+    }
+  });
+
+  it("DesktopBackendRegistry preserves Outpost OpenCode full-access starts, downgrades to default, flushes queued changes, and holds failed downgrades", async () => {
+    const root = makeTempDir("pwragent-oc-registry-");
+    const pwragentHome = path.join(root, "state");
+    const codexHome = path.join(root, "codex");
+    const workspace = path.join(root, "workspace");
+    mkdirSync(path.join(pwragentHome, "profiles", "docker"), { recursive: true });
+    mkdirSync(codexHome, { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+
+    const runtimePolicy = createOutpostRuntimePolicy({
+      PWRAGENT_HOME: pwragentHome,
+      PWRAGENT_CODEX_HOME: codexHome,
+      PWRAGENT_OUTPOST_OPENCODE: "on",
+      PWRAGENT_OPENCODE_COMMAND: "/opt/outpost-tools/node_modules/.bin/opencode",
+      PWRAGENT_OUTPOST_EXECUTION_MODES: "default,auto,full-access",
+      PWRAGENT_OUTPOST_APPROVALS: "ask",
+    });
+
+    const previousHost = getOwnerHostServices();
+    installOwnerHostServices({ ...previousHost, runtimePolicy });
+    onTestFinished(() => installOwnerHostServices(previousHost));
+
+    const agentStore = new InMemoryAcpAgentStore();
+    const record: AcpInstalledAgentRecord = {
+      ...makeOpenCodeRecord(runtimePolicy.opencodeCommand!),
+      runtimeCapabilities: {
+        schemaVersion: 1,
+        status: "discovered",
+        discoveredAt: Date.now(),
+        agentCapabilities: { loadSession: true, prompt: { image: true } },
+        modes: {
+          availableModes: [
+            { id: "build", label: "Build" },
+            { id: "plan", label: "Plan" },
+          ],
+          currentModeId: "build",
+        },
+        models: {
+          availableModels: [{ id: "refuseless/glm-5.3-abliterated", label: "Refuseless/glm-5.3-abliterated" }],
+          currentModelId: "refuseless/glm-5.3-abliterated",
+        },
+      },
+    };
+    agentStore.upsertInstalledAgent(record);
+
+    const sessionStore = new InMemoryAcpSessionStore();
+    const overlayStore = createOverlayStoreMock();
+    const persistedHistory = new Map<string, string[]>();
+    let loadCalls = 0;
+    let failLoadCount = 0;
+    let activePrompt: { release: () => void } | undefined;
+    let sessionSeq = 0;
+
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }),
+      overlayStore,
+      acpAgentStore: agentStore,
+      acpSessionStore: sessionStore,
+      discoverLocalAcpAgents: async () => [record],
+      isAcpAgentEnabled: (registryId) => registryId === "opencode",
+      createAcpTransport: () => {
+        const listeners = new Set<(method: string, params: Record<string, unknown>) => void>();
+        const emit = (method: string, params: Record<string, unknown>) => {
+          for (const listener of listeners) listener(method, params);
+        };
+        const transport: AcpJsonRpcTransport = {
+          close: async () => {},
+          disableReconnect: () => {},
+          onNotification: (listener) => {
+            listeners.add(listener);
+            return () => listeners.delete(listener);
+          },
+          onRequest: () => () => {},
+          onDisconnect: () => () => {},
+          notify: async () => {},
+          request: async (method, params) => {
+            if (method === "initialize") {
+              return {
+                protocolVersion: 1,
+                agentInfo: { name: "opencode", version: "1.19.6" },
+                agentCapabilities: { loadSession: true },
+              };
+            }
+            if (method === "session/new") {
+              sessionSeq += 1;
+              const sessionId = `ses_oc_reg_${sessionSeq}`;
+              persistedHistory.set(sessionId, []);
+              return {
+                sessionId,
+                modes: {
+                  availableModes: [
+                    { id: "build", label: "Build" },
+                    { id: "plan", label: "Plan" },
+                  ],
+                  currentModeId: "build",
+                },
+                configOptions: [{
+                  id: "model",
+                  name: "Model",
+                  category: "model",
+                  type: "select",
+                  currentValue: "refuseless/glm-5.3-abliterated",
+                  options: [{ value: "refuseless/glm-5.3-abliterated", name: "Refuseless/glm-5.3-abliterated" }],
+                }],
+              };
+            }
+            if (method === "session/load") {
+              loadCalls += 1;
+              if (failLoadCount > 0) {
+                failLoadCount -= 1;
+                throw new Error("Simulated OpenCode slot load failure");
+              }
+              return {
+                modes: {
+                  availableModes: [
+                    { id: "build", label: "Build" },
+                    { id: "plan", label: "Plan" },
+                  ],
+                  currentModeId: "build",
+                },
+              };
+            }
+            if (method === "session/prompt") {
+              const sessionId = String(params?.sessionId ?? "");
+              if (sessionId !== "ses_oc_reg_1") {
+                return { stopReason: "end_turn" };
+              }
+              const deferred = Promise.withResolvers<void>();
+              activePrompt = { release: deferred.resolve };
+              await deferred.promise;
+              activePrompt = undefined;
+              emit("session/update", {
+                sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "ok" },
+                },
+              });
+              return { stopReason: "end_turn" };
+            }
+            if (method === "session/cancel") {
+              activePrompt?.release();
+              return {};
+            }
+            if (method === "session/close") {
+              return {};
+            }
+            return {};
+          },
+        };
+        return transport;
+      },
+    });
+    onTestFinished(async () => {
+      activePrompt?.release();
+      await registry.close();
+    });
+
+    const completedTurns = new Set<string>();
+    const unsubscribe = registry.onEvent((event) => {
+      if (event.backend === "acp:opencode" && event.notification.method === "turn/completed") {
+        const turnId = (event.notification.params as { turn?: { id?: string } }).turn?.id;
+        if (turnId) completedTurns.add(turnId);
+      }
+    });
+    onTestFinished(() => unsubscribe());
+
+    const runOneTurn = async (threadId: string, executionMode?: ThreadExecutionMode) => {
+      const started = await registry.startTurn({
+        backend: "acp:opencode",
+        threadId,
+        input: [{ type: "text", text: "ping" }],
+        ...(executionMode ? { executionMode } : {}),
+      });
+      await vi.waitFor(() => {
+        expect(activePrompt).toBeDefined();
+      });
+      activePrompt!.release();
+      await vi.waitFor(() => {
+        expect(completedTurns.has(started.turnId)).toBe(true);
+      });
+    };
+
+    // 1. Full-access start must NOT be overwritten to "default" when OpenCode reports native mode "build".
+    const startedThread = await registry.startThread({
+      backend: "acp:opencode",
+      cwd: workspace,
+      executionMode: "full-access",
+    });
+    const threadId = startedThread.threadId;
+    expect(startedThread.executionMode).toBe("full-access");
+    expect(sessionStore.getSession("acp:opencode", threadId)?.executionMode).toBe("full-access");
+
+    // Stale overlay state must not shadow authoritative session.executionMode in summary/list/handoff readers.
+    await overlayStore.setThreadExecutionMode({
+      backend: "acp:opencode",
+      threadId,
+      executionMode: "default",
+    });
+    const link = await registry.readNavigationThreadLink({ backend: "acp:opencode", threadId });
+    expect(link?.thread.executionMode).toBe("full-access");
+    const listed = await registry.listThreads({ backend: "acp:opencode" });
+    expect(listed.find((t) => t.id === threadId)?.executionMode).toBe("full-access");
+    expect(await registry.resolveAgentCallerExecutionMode({ backend: "acp:opencode", threadId })).toBe("full-access");
+
+    // A turn in the full-access thread must succeed on the full-access process slot.
+    await runOneTurn(threadId);
+
+    // 2. Property check: arbitrary idle execution-mode transitions (including downgrades back to default)
+    // always move to the requested mode, and re-selecting the same mode is a no-op without session/load.
+    await fc.assert(
+      fc.asyncProperty(
+        fc.array(fc.constantFrom<ThreadExecutionMode>("default", "auto", "full-access"), {
+          minLength: 4,
+          maxLength: 8,
+        }),
+        async (sequence) => {
+          for (const target of sequence) {
+            const before = sessionStore.getSession("acp:opencode", threadId)?.executionMode ?? "default";
+            const loadsBefore = loadCalls;
+            const res = await registry.setThreadExecutionMode({
+              backend: "acp:opencode",
+              threadId,
+              executionMode: target,
+            });
+            expect(res.executionMode).toBe(target);
+            expect(sessionStore.getSession("acp:opencode", threadId)?.executionMode).toBe(target);
+            if (target === before) {
+              expect(loadCalls).toBe(loadsBefore);
+            } else {
+              expect(loadCalls).toBe(loadsBefore + 1);
+            }
+          }
+          // Explicitly verify downgrade back to default always succeeds.
+          await registry.setThreadExecutionMode({
+            backend: "acp:opencode",
+            threadId,
+            executionMode: "default",
+          });
+          expect(sessionStore.getSession("acp:opencode", threadId)?.executionMode).toBe("default");
+        },
+      ),
+      { numRuns: 10 },
+    );
+
+    // 3. Active-turn queued execution-mode transition must defer mid-turn and flush automatically on turn end.
+    await registry.setThreadExecutionMode({
+      backend: "acp:opencode",
+      threadId,
+      executionMode: "auto",
+    });
+    expect(sessionStore.getSession("acp:opencode", threadId)?.executionMode).toBe("auto");
+
+    const activeTurn = await registry.startTurn({
+      backend: "acp:opencode",
+      threadId,
+      input: [{ type: "text", text: "hold turn" }],
+    });
+    await vi.waitFor(() => {
+      expect(activePrompt).toBeDefined();
+    });
+    const loadsBeforeQueue = loadCalls;
+    const queued = await registry.setThreadExecutionMode({
+      backend: "acp:opencode",
+      threadId,
+      executionMode: "default",
+    });
+    expect(queued.executionMode).toBe("default");
+    // Must not move mid-turn.
+    expect(sessionStore.getSession("acp:opencode", threadId)?.executionMode).toBe("auto");
+    expect(loadCalls).toBe(loadsBeforeQueue);
+
+    // Complete turn -> queued downgrade flushes automatically.
+    activePrompt!.release();
+    await vi.waitFor(() => {
+      expect(completedTurns.has(activeTurn.turnId)).toBe(true);
+      expect(sessionStore.getSession("acp:opencode", threadId)?.executionMode).toBe("default");
+    });
+    expect(loadCalls).toBe(loadsBeforeQueue + 1);
+    await runOneTurn(threadId);
+
+    // 4. Failed privilege downgrade must NOT auto-cancel and must block subsequent privileged turns.
+    await registry.setThreadExecutionMode({
+      backend: "acp:opencode",
+      threadId,
+      executionMode: "full-access",
+    });
+    expect(sessionStore.getSession("acp:opencode", threadId)?.executionMode).toBe("full-access");
+
+    // Single-turn lower-access reservation in full-access is refused.
+    await expect(
+      registry.startTurn({
+        backend: "acp:opencode",
+        threadId,
+        input: [{ type: "text", text: "lower access turn" }],
+        executionMode: "default",
+      }),
+    ).rejects.toThrow(/OpenCode cannot apply a lower access mode for one turn/i);
+
+    const heldTurn = await registry.startTurn({
+      backend: "acp:opencode",
+      threadId,
+      input: [{ type: "text", text: "active full-access turn" }],
+    });
+    await vi.waitFor(() => {
+      expect(activePrompt).toBeDefined();
+    });
+    await registry.setThreadExecutionMode({
+      backend: "acp:opencode",
+      threadId,
+      executionMode: "default",
+    });
+    // Fail initial flush plus MAX_QUEUE_FLUSH_ATTEMPTS retries.
+    failLoadCount = MAX_QUEUE_FLUSH_ATTEMPTS + 2;
+    activePrompt!.release();
+    await vi.waitFor(() => {
+      expect(completedTurns.has(heldTurn.turnId)).toBe(true);
+    });
+
+    for (let attempt = 0; attempt < MAX_QUEUE_FLUSH_ATTEMPTS + 1; attempt += 1) {
+      await expect(
+        registry.startTurn({
+          backend: "acp:opencode",
+          threadId,
+          input: [{ type: "text", text: `blocked attempt ${attempt}` }],
+        }),
+      ).rejects.toThrow(/OpenCode must finish switching to a lower access mode/i);
+    }
+    expect(sessionStore.getSession("acp:opencode", threadId)?.executionMode).toBe("full-access");
+
+    // Once load recovers, explicit downgrade retry clears the hold and allows the next turn in default mode.
+    failLoadCount = 0;
+    await registry.setThreadExecutionMode({
+      backend: "acp:opencode",
+      threadId,
+      executionMode: "default",
+    });
+    expect(sessionStore.getSession("acp:opencode", threadId)?.executionMode).toBe("default");
+    await runOneTurn(threadId);
+  });
+
+  it("omits empty-models Outpost providers from opencode.json until discovery populates models", () => {
+    const runtimePolicy = createOutpostRuntimePolicy({
+      PWRAGENT_HOME: "/tmp/outpost-empty-models-state",
+      PWRAGENT_CODEX_HOME: "/tmp/outpost-empty-models-codex",
+      PWRAGENT_OUTPOST_OPENCODE: "on",
+      PWRAGENT_OPENCODE_COMMAND: "/opt/outpost-tools/node_modules/.bin/opencode",
+    });
+    const built = buildOpenCodeProviderConfig({
+      providers: [
+        {
+          id: "refuseless",
+          name: "Refuseless",
+          baseUrl: "http://pwragent-outpost-egress:8787/ph_token/v1",
+          managedByGateway: "pwr_m5_gateway",
+          discoverModels: true,
+          models: [],
+        },
+      ],
+      providerKeys: {},
+      outpostPolicy: { runtimePolicy, executionMode: "default" },
+    });
+    expect(built).toBeDefined();
+    expect(built!.config.enabled_providers).toEqual([]);
+    expect(Object.keys(built!.config.provider)).toEqual([]);
+  });
+
+  it("coalesces Outpost invalidateOpenCodeRuntimeConfig bursts to O(1) probes and never probes on Desktop", async () => {
+    const record = makeOpenCodeRecord("/opt/outpost-tools/node_modules/.bin/opencode");
+
+    // 1. Desktop (runtimePolicy === undefined): N invalidations trigger 0 background probes.
+    const desktopAgentStore = new InMemoryAcpAgentStore();
+    desktopAgentStore.upsertInstalledAgent(record);
+    const desktopProbe = vi.fn(async (agent: AcpInstalledAgentRecord) => agent);
+    const desktopAdapter = new AcpBackendAdapter({
+      captureStores: [],
+      acpAgentStore: desktopAgentStore,
+      acpSessionStore: new InMemoryAcpSessionStore(),
+      discoverLocalAcpAgents: async () => [record],
+      isAcpAgentEnabled: () => true,
+      probeAcpRuntimeCapabilities: desktopProbe,
+      emit: async () => {},
+      handleServerRequest: async () => ({}),
+    });
+    for (let i = 0; i < 25; i += 1) {
+      desktopAdapter.invalidateOpenCodeRuntimeConfig();
+    }
+    await new Promise<void>((resolve) => setTimeout(resolve, 25));
+    expect(desktopProbe).not.toHaveBeenCalled();
+    await desktopAdapter.close();
+
+    // 2. Outpost: bursts of N = 10, 20, 40 invalidations while a probe is in flight coalesce to <= 2 probes.
+    const runtimePolicy = createOutpostRuntimePolicy({
+      PWRAGENT_HOME: "/tmp/outpost-burst-state",
+      PWRAGENT_CODEX_HOME: "/tmp/outpost-burst-codex",
+      PWRAGENT_OUTPOST_OPENCODE: "on",
+      PWRAGENT_OPENCODE_COMMAND: "/opt/outpost-tools/node_modules/.bin/opencode",
+    });
+    for (const burstSize of [10, 20, 40]) {
+      const outpostAgentStore = new InMemoryAcpAgentStore();
+      outpostAgentStore.upsertInstalledAgent(record);
+      let modelVersion = 0;
+      let probeCount = 0;
+      let firstProbeGate: ReturnType<typeof Promise.withResolvers<void>> | undefined;
+      const outpostAdapter = new AcpBackendAdapter({
+        runtimePolicy,
+        captureStores: [],
+        acpAgentStore: outpostAgentStore,
+        acpSessionStore: new InMemoryAcpSessionStore(),
+        discoverLocalAcpAgents: async () => [record],
+        isAcpAgentEnabled: (id) => id === "opencode",
+        probeAcpRuntimeCapabilities: async (agent) => {
+          probeCount += 1;
+          const capturedVersion = modelVersion;
+          if (probeCount === 1) {
+            firstProbeGate = Promise.withResolvers<void>();
+            await firstProbeGate.promise;
+          }
+          return {
+            ...agent,
+            runtimeCapabilities: {
+              schemaVersion: 1,
+              status: "discovered",
+              discoveredAt: Date.now(),
+              models: {
+                availableModels: [{ id: `refuseless/model-v${capturedVersion}`, label: `v${capturedVersion}` }],
+                currentModelId: `refuseless/model-v${capturedVersion}`,
+              },
+            },
+          };
+        },
+        emit: async () => {},
+        handleServerRequest: async () => ({}),
+      });
+
+      modelVersion = 1;
+      outpostAdapter.invalidateOpenCodeRuntimeConfig();
+      await vi.waitFor(() => {
+        expect(firstProbeGate).toBeDefined();
+      });
+      for (let i = 2; i <= burstSize; i += 1) {
+        modelVersion = i;
+        outpostAdapter.invalidateOpenCodeRuntimeConfig();
+      }
+      firstProbeGate!.resolve();
+      await vi.waitFor(() => {
+        const stored = outpostAgentStore.getInstalledAgent("acp:opencode");
+        expect(stored?.runtimeCapabilities?.models?.currentModelId).toBe(`refuseless/model-v${burstSize}`);
+      });
+      expect(probeCount).toBeLessThanOrEqual(2);
+      await outpostAdapter.close();
+    }
+  });
+
+  it("model-based state machine: DesktopBackendRegistry Outpost OpenCode execution modes stay consistent across active turns, queues, downgrades, and stale overlays", async () => {
+    const modeRank: Record<ThreadExecutionMode, number> = {
+      default: 0,
+      auto: 1,
+      "full-access": 2,
+    };
+    const lowerMode = (a: ThreadExecutionMode, b: ThreadExecutionMode): ThreadExecutionMode =>
+      modeRank[a] <= modeRank[b] ? a : b;
+
+    type MbtOp =
+      | { kind: "select"; mode: ThreadExecutionMode }
+      | { kind: "startTurn"; override?: ThreadExecutionMode }
+      | { kind: "completeTurn" }
+      | { kind: "staleOverlay"; mode: ThreadExecutionMode }
+      | { kind: "toggleLoadFailure"; fail: boolean };
+
+    const modeArb = fc.constantFrom<ThreadExecutionMode>("default", "auto", "full-access");
+    const opArb: fc.Arbitrary<MbtOp> = fc.oneof(
+      fc.record({ kind: fc.constant("select" as const), mode: modeArb }),
+      fc.record({
+        kind: fc.constant("startTurn" as const),
+        override: fc.option(modeArb, { nil: undefined }),
+      }),
+      fc.constant({ kind: "completeTurn" as const }),
+      fc.record({ kind: fc.constant("staleOverlay" as const), mode: modeArb }),
+      fc.record({ kind: fc.constant("toggleLoadFailure" as const), fail: fc.boolean() }),
+    );
+    const scenarioArb = fc.tuple(
+      modeArb,
+      fc.array(opArb, { minLength: 6, maxLength: 16, size: "max" }),
+    );
+
+    const root = makeTempDir("pwragent-oc-mbt-");
+    const pwragentHome = path.join(root, "state");
+    const codexHome = path.join(root, "codex");
+    const workspace = path.join(root, "workspace");
+    mkdirSync(path.join(pwragentHome, "profiles", "docker"), { recursive: true });
+    mkdirSync(codexHome, { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+
+    const runtimePolicy = createOutpostRuntimePolicy({
+      PWRAGENT_HOME: pwragentHome,
+      PWRAGENT_CODEX_HOME: codexHome,
+      PWRAGENT_OUTPOST_OPENCODE: "on",
+      PWRAGENT_OPENCODE_COMMAND: "/opt/outpost-tools/node_modules/.bin/opencode",
+      PWRAGENT_OUTPOST_EXECUTION_MODES: "default,auto,full-access",
+      PWRAGENT_OUTPOST_APPROVALS: "ask",
+    });
+
+    const previousHost = getOwnerHostServices();
+    installOwnerHostServices({ ...previousHost, runtimePolicy });
+    onTestFinished(() => installOwnerHostServices(previousHost));
+
+    const record: AcpInstalledAgentRecord = {
+      ...makeOpenCodeRecord(runtimePolicy.opencodeCommand!),
+      runtimeCapabilities: {
+        schemaVersion: 1,
+        status: "discovered",
+        discoveredAt: Date.now(),
+        agentCapabilities: { loadSession: true, prompt: { image: true } },
+        modes: {
+          availableModes: [{ id: "build", label: "Build" }],
+          currentModeId: "build",
+        },
+        models: {
+          availableModels: [{ id: "refuseless/glm-5.3-abliterated", label: "Refuseless/glm-5.3-abliterated" }],
+          currentModelId: "refuseless/glm-5.3-abliterated",
+        },
+      },
+    };
+
+    const replay = async ([initialMode, ops]: [ThreadExecutionMode, MbtOp[]]) => {
+      const agentStore = new InMemoryAcpAgentStore();
+      agentStore.upsertInstalledAgent(record);
+      const sessionStore = new InMemoryAcpSessionStore();
+      const overlayStore = createOverlayStoreMock();
+      let loadFails = false;
+      let activeTurnState: { turnId: string; release: () => void } | undefined;
+      let loadCallsDuringActiveTurn = 0;
+      let sessionSeq = 0;
+      let mainSessionId: string | undefined;
+
+      const registry = createDesktopBackendRegistry({
+        codexClient: new MockBackendClient({ threads: [] }),
+        overlayStore,
+        acpAgentStore: agentStore,
+        acpSessionStore: sessionStore,
+        discoverLocalAcpAgents: async () => [record],
+        isAcpAgentEnabled: (id) => id === "opencode",
+        createAcpTransport: () => {
+          const listeners = new Set<(method: string, params: Record<string, unknown>) => void>();
+          const emit = (method: string, params: Record<string, unknown>) => {
+            for (const listener of listeners) listener(method, params);
+          };
+          return {
+            close: async () => {},
+            disableReconnect: () => {},
+            onNotification: (listener) => {
+              listeners.add(listener);
+              return () => listeners.delete(listener);
+            },
+            onRequest: () => () => {},
+            onDisconnect: () => () => {},
+            notify: async () => {},
+            request: async (method, params) => {
+              if (method === "initialize") {
+                return {
+                  protocolVersion: 1,
+                  agentInfo: { name: "opencode", version: "1.19.6" },
+                  agentCapabilities: { loadSession: true },
+                };
+              }
+              if (method === "session/new") {
+                sessionSeq += 1;
+                const sessionId = `ses_mbt_${sessionSeq}`;
+                if (!mainSessionId) mainSessionId = sessionId;
+                return {
+                  sessionId,
+                  modes: {
+                    availableModes: [{ id: "build", label: "Build" }],
+                    currentModeId: "build",
+                  },
+                };
+              }
+              if (method === "session/load") {
+                if (activeTurnState) loadCallsDuringActiveTurn += 1;
+                if (loadFails) throw new Error("Simulated MBT load failure");
+                return {
+                  modes: {
+                    availableModes: [{ id: "build", label: "Build" }],
+                    currentModeId: "build",
+                  },
+                };
+              }
+              if (method === "session/prompt") {
+                const sessionId = String(params?.sessionId ?? "");
+                if (mainSessionId && sessionId !== mainSessionId) {
+                  return { stopReason: "end_turn" };
+                }
+                const deferred = Promise.withResolvers<void>();
+                activeTurnState = { turnId: "", release: deferred.resolve };
+                await deferred.promise;
+                activeTurnState = undefined;
+                emit("session/update", {
+                  sessionId,
+                  update: {
+                    sessionUpdate: "agent_message_chunk",
+                    content: { type: "text", text: "ok" },
+                  },
+                });
+                return { stopReason: "end_turn" };
+              }
+              if (method === "session/cancel") {
+                activeTurnState?.release();
+                return {};
+              }
+              if (method === "session/close") return {};
+              return {};
+            },
+          };
+        },
+      });
+
+      const completedTurns = new Set<string>();
+      const failedTurns: Array<{ turnId?: string; message?: string }> = [];
+      const unsubscribe = registry.onEvent((event) => {
+        if (event.backend === "acp:opencode" && event.notification.method === "turn/completed") {
+          const turnId = (event.notification.params as { turn?: { id?: string } }).turn?.id;
+          if (turnId) completedTurns.add(turnId);
+        }
+        if (event.backend === "acp:opencode" && event.notification.method === "turn/failed") {
+          const turn = (event.notification.params as { turn?: { id?: string; error?: { message?: string } } }).turn;
+          failedTurns.push({ turnId: turn?.id, message: turn?.error?.message });
+        }
+      });
+
+      const model: {
+        applied: ThreadExecutionMode;
+        active: boolean;
+        loaded: boolean;
+        queued?: ThreadExecutionMode;
+        queuedAttempts: number;
+      } = {
+        applied: initialMode,
+        active: false,
+        loaded: true,
+        queued: undefined,
+        queuedAttempts: 0,
+      };
+
+      try {
+        const started = await registry.startThread({
+          backend: "acp:opencode",
+          cwd: workspace,
+          executionMode: initialMode,
+        });
+        const threadId = started.threadId;
+
+        const verifyAllLayers = async (stepLabel: string) => {
+          const stored = sessionStore.getSession("acp:opencode", threadId)?.executionMode;
+          const summary = (await registry.readNavigationThreadLink({ backend: "acp:opencode", threadId }))?.thread.executionMode;
+          const listed = (await registry.listThreads({ backend: "acp:opencode" }))
+            .find((t) => t.id === threadId)?.executionMode;
+          const callerEffective = await registry.resolveAgentCallerExecutionMode({
+            backend: "acp:opencode",
+            threadId,
+          });
+          const expectedCaller = model.queued ? lowerMode(model.applied, model.queued) : model.applied;
+          expect({ stepLabel, stored, summary, listed, callerEffective, loadCallsDuringActiveTurn }).toEqual({
+            stepLabel,
+            stored: model.applied,
+            summary: model.applied,
+            listed: model.applied,
+            callerEffective: expectedCaller,
+            loadCallsDuringActiveTurn: 0,
+          });
+        };
+
+        await verifyAllLayers("init");
+
+        for (const [index, op] of ops.entries()) {
+          if (op.kind === "toggleLoadFailure") {
+            loadFails = op.fail;
+          } else if (op.kind === "staleOverlay") {
+            await overlayStore.setThreadExecutionMode({
+              backend: "acp:opencode",
+              threadId,
+              executionMode: op.mode,
+            });
+          } else if (op.kind === "select") {
+            if (op.mode === model.applied) {
+              const res = await registry.setThreadExecutionMode({
+                backend: "acp:opencode",
+                threadId,
+                executionMode: op.mode,
+              });
+              expect(res.executionMode).toBe(model.applied);
+              model.queued = undefined;
+              model.queuedAttempts = 0;
+            } else if (model.active) {
+              const res = await registry.setThreadExecutionMode({
+                backend: "acp:opencode",
+                threadId,
+                executionMode: op.mode,
+              });
+              expect(res.executionMode).toBe(op.mode);
+              if (model.queued !== op.mode) {
+                model.queued = op.mode;
+                model.queuedAttempts = 0;
+              }
+            } else if (loadFails) {
+              await expect(
+                registry.setThreadExecutionMode({
+                  backend: "acp:opencode",
+                  threadId,
+                  executionMode: op.mode,
+                }),
+              ).rejects.toThrow(/Simulated MBT load failure/i);
+              // Source slot detached the session before attempting target load so two slots
+              // never concurrently own the same session; failed idle switch keeps applied mode.
+              model.loaded = false;
+            } else {
+              const res = await registry.setThreadExecutionMode({
+                backend: "acp:opencode",
+                threadId,
+                executionMode: op.mode,
+              });
+              expect(res.executionMode).toBe(op.mode);
+              model.applied = op.mode;
+              model.loaded = true;
+              model.queued = undefined;
+              model.queuedAttempts = 0;
+            }
+          } else if (op.kind === "startTurn") {
+            if (model.active) continue;
+            // Flushing any pending queue happens at startTurn entry.
+            if (model.queued) {
+              if (!loadFails) {
+                model.applied = model.queued;
+                model.loaded = true;
+                model.queued = undefined;
+                model.queuedAttempts = 0;
+              } else {
+                const isDowngrade = modeRank[model.queued] < modeRank[model.applied];
+                model.loaded = false;
+                model.queuedAttempts += 1;
+                if (model.queuedAttempts >= MAX_QUEUE_FLUSH_ATTEMPTS && !isDowngrade) {
+                  model.queued = undefined;
+                  model.queuedAttempts = 0;
+                }
+              }
+            }
+            const downgradeHeld = model.queued !== undefined && modeRank[model.queued] < modeRank[model.applied];
+            const lowerOverride = op.override !== undefined && modeRank[op.override] < modeRank[model.applied];
+            if (downgradeHeld) {
+              await expect(
+                registry.startTurn({
+                  backend: "acp:opencode",
+                  threadId,
+                  input: [{ type: "text", text: `step-${index}` }],
+                  ...(op.override ? { executionMode: op.override } : {}),
+                }),
+              ).rejects.toThrow(/OpenCode must finish switching to a lower access mode/i);
+            } else if (lowerOverride) {
+              await expect(
+                registry.startTurn({
+                  backend: "acp:opencode",
+                  threadId,
+                  input: [{ type: "text", text: `step-${index}` }],
+                  executionMode: op.override,
+                }),
+              ).rejects.toThrow(/OpenCode cannot apply a lower access mode for one turn/i);
+            } else if (!model.loaded && loadFails) {
+              await expect(
+                registry.startTurn({
+                  backend: "acp:opencode",
+                  threadId,
+                  input: [{ type: "text", text: `step-${index}` }],
+                  ...(op.override ? { executionMode: op.override } : {}),
+                }),
+              ).rejects.toThrow(/Simulated MBT load failure/i);
+            } else {
+              const turn = await registry.startTurn({
+                backend: "acp:opencode",
+                threadId,
+                input: [{ type: "text", text: `step-${index}` }],
+                ...(op.override ? { executionMode: op.override } : {}),
+              });
+              await vi.waitFor(() => {
+                expect(activeTurnState).toBeDefined();
+              });
+              activeTurnState!.turnId = turn.turnId;
+              model.loaded = true;
+              model.active = true;
+            }
+          } else if (op.kind === "completeTurn") {
+            if (!model.active || !activeTurnState) continue;
+            const turnId = activeTurnState.turnId;
+            activeTurnState.release();
+            await vi.waitFor(() => {
+              expect({
+                completed: completedTurns.has(turnId),
+                turnId,
+                completedTurns: [...completedTurns],
+                failedTurns,
+              }).toEqual({
+                completed: true,
+                turnId,
+                completedTurns: [...completedTurns],
+                failedTurns: [],
+              });
+            }, { timeout: 2000 });
+            model.active = false;
+            // Background flush runs on turn completion; wait for it to settle.
+            if (model.queued) {
+              if (!loadFails) {
+                const target = model.queued;
+                await vi.waitFor(() => {
+                  expect(sessionStore.getSession("acp:opencode", threadId)?.executionMode).toBe(target);
+                });
+                model.applied = target;
+                model.loaded = true;
+                model.queued = undefined;
+                model.queuedAttempts = 0;
+              } else {
+                // Allow background flush microtasks to run and fail once.
+                await new Promise<void>((resolve) => setTimeout(resolve, 15));
+                const isDowngrade = modeRank[model.queued] < modeRank[model.applied];
+                model.loaded = false;
+                model.queuedAttempts += 1;
+                if (model.queuedAttempts >= MAX_QUEUE_FLUSH_ATTEMPTS && !isDowngrade) {
+                  model.queued = undefined;
+                  model.queuedAttempts = 0;
+                }
+              }
+            }
+          }
+          await verifyAllLayers(`step-${index}:${op.kind}`);
+        }
+      } finally {
+        activeTurnState?.release();
+        unsubscribe();
+        await registry.close();
+      }
+    };
+
+    await fc.assert(fc.asyncProperty(scenarioArb, replay), {
+      numRuns: Number(process.env.MBT_RUNS ?? 5),
+    });
   });
 });

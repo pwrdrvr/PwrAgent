@@ -118,8 +118,9 @@ export function expandOutpostProxyGrants(
   }[],
   enrolled: readonly string[] = [],
 ): ProxyGrant[] {
+  const providersById = new Map(providers.map((provider) => [provider.id, provider]));
   return proxies.flatMap((proxy) => {
-    const linked = providers.find((provider) => provider.id === proxy.codexProviderId);
+    const linked = proxy.codexProviderId ? providersById.get(proxy.codexProviderId) : undefined;
     const upstreamUrl = proxy.codexProviderId ? linked?.baseUrl ?? "" : proxy.upstreamUrl;
     const linkedLocal = linked && isLocalCodexModelProvider(linked) ? true : linked?.local;
     return outpostProxyPeers(proxy, enrolled).map((peer) => ({

@@ -636,7 +636,7 @@ class AcpLineStdioTransport implements JsonRpcTransport {
         this.opencodeConfigDirectory = handledStaging.then((staged) => staged?.directory, () => undefined);
         const stagedConfig = await handledStaging;
         this.assertOpen();
-        this.pwragentSkillsLoaded = Boolean(stagedConfig?.skillsPluginPath);
+        this.pwragentSkillsLoaded = Boolean(stagedConfig?.skillsLoaded ?? stagedConfig?.skillsPluginPath);
         this.openCodeSessionPluginLoaded = Boolean(stagedConfig?.sessionPluginPath);
         if (stagedConfig) {
           launchEnv = {

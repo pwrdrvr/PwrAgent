@@ -285,6 +285,8 @@ export type StagedOpenCodeRuntimeConfig = {
   pluginPath?: string;
   /** The plugin that adds PwrAgent's bundled skill folders, when staged. */
   skillsPluginPath?: string;
+  /** True when PwrAgent's bundled skill folders were staged via plugin or native `skills.paths`. */
+  skillsLoaded: boolean;
   env: Record<string, string>;
 };
 
@@ -774,6 +776,15 @@ export function buildOpenCodeProviderConfig(
 
     emittedProviderIds.add(id);
     coveredEndpoints.add(endpointKey(baseUrl));
+    const models = buildProviderModels(provider, readOwnNumber(input.localContextWindows, id));
+    const modelIds = Object.keys(models);
+    if (input.outpostPolicy && modelIds.length === 0) {
+      // On an Outpost, never emit an empty-models provider without a whitelist:
+      // OpenCode merges its built-in models.dev snapshot for matching provider
+      // IDs (such as `refuseless`), surfacing phantom unserved models until
+      // `/models` discovery completes.
+      continue;
+    }
     if (isLocalCodexModelProvider(provider)) servesLocalProvider = true;
 
     const secret = readOwnString(input.providerKeys, id)?.trim();
@@ -784,12 +795,10 @@ export function buildOpenCodeProviderConfig(
       apiKeyPlaceholder = `{env:${envVar}}`;
     }
 
-    const models = buildProviderModels(provider, readOwnNumber(input.localContextWindows, id));
-    const modelIds = Object.keys(models);
     setOwnProperty(providerMap, id, {
       name: provider.name.trim() || id,
       npm: OPENCODE_OPENAI_COMPATIBLE_NPM,
-      ...(input.outpostPolicy && modelIds.length > 0 ? { whitelist: modelIds } : {}),
+      ...(input.outpostPolicy ? { whitelist: modelIds } : {}),
       options: {
         baseURL: baseUrl,
         ...(apiKeyPlaceholder ? { apiKey: apiKeyPlaceholder } : {}),
@@ -979,16 +988,19 @@ export async function stageOpenCodeRuntimeConfig(
     await rm(directory, { recursive: true, force: true }).catch(() => undefined);
     throw error;
   }
+  const outpostEnforced = runtimeConfig?.outpostEnforced === true;
+  const skillsLoaded = Boolean(skillsPluginPath || (outpostEnforced && skillRoots.length > 0));
   return {
     directory,
     configPath,
     ...(sessionPluginPath ? { sessionPluginPath } : {}),
     ...(pluginPath ? { pluginPath } : {}),
     ...(skillsPluginPath ? { skillsPluginPath } : {}),
+    skillsLoaded,
     env: {
       ...(runtimeConfig?.env ?? {}),
       OPENCODE_CONFIG: configPath,
-      ...(options?.tokenMiserBridge
+      ...(pluginPath && options?.tokenMiserBridge
         ? { [options.tokenMiserBridge.envVar]: options.tokenMiserBridge.descriptorPath }
         : {}),
     },

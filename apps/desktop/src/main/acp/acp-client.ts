@@ -1485,13 +1485,18 @@ export class AcpAgentClient {
   }
 
   async closeSessionForTransfer(sessionId: string): Promise<void> {
-    const label = this.options.backendId === "acp:grok" ? "Grok" : "Antigravity";
+    const label = this.options.backendId === "acp:grok"
+      ? "Grok"
+      : this.options.backendId === "acp:opencode"
+        ? "OpenCode"
+        : "Antigravity";
     if (this.sessionTransferBusy(sessionId)) {
       const waiter = this.transferWaiters.get(sessionId) ?? Promise.withResolvers<void>();
       this.transferWaiters.set(sessionId, waiter);
       throw new AcpSessionTransferBusyError(waiter.promise, label);
     }
-    if (!await this.closeOwnedSession(sessionId, true)) {
+    const allowLocalDetachWithoutClose = this.options.backendId === "acp:opencode";
+    if (!await this.closeOwnedSession(sessionId, true, undefined, allowLocalDetachWithoutClose)) {
       throw new Error(`This ${label} runtime cannot close the session for transfer.`);
     }
     this.normalizers.delete(sessionId);
@@ -1541,16 +1546,22 @@ export class AcpAgentClient {
     }
   }
 
-  private async closeOwnedSession(sessionId: string, retainMcpGrants = false, timeoutMs?: number): Promise<boolean> {
+  private async closeOwnedSession(
+    sessionId: string,
+    retainMcpGrants = false,
+    timeoutMs?: number,
+    allowLocalDetachWithoutClose = false,
+  ): Promise<boolean> {
     const protocolSessionId = this.agentSessionIdsByAppSessionId.get(sessionId);
     if (!protocolSessionId) return true;
-    if (!this.supportsSessionClose()) return false;
+    const canCloseRemotely = this.supportsSessionClose();
+    if (!canCloseRemotely && !allowLocalDetachWithoutClose) return false;
     return await this.withOperation(async () => {
       const idleClosed = this.idleClosedSessions.get(sessionId);
       await idleClosed?.closed;
       await idleClosed?.reopening?.catch(() => undefined);
       // An idle close already released it, unless a request reloaded it.
-      if (!idleClosed || idleClosed.workerOpen || this.idleClosedSessions.get(sessionId) !== idleClosed) {
+      if (canCloseRemotely && (!idleClosed || idleClosed.workerOpen || this.idleClosedSessions.get(sessionId) !== idleClosed)) {
         await this.options.transport.request("session/close", { sessionId: protocolSessionId }, timeoutMs);
       }
       await this.cleanupSessionClientHosts(sessionId);
@@ -7260,11 +7271,17 @@ export class AcpAgentClient {
     for (const raw of directories) {
       if (typeof raw !== "string" || !raw.trim()) continue;
       const candidate = canonicalOutpostPath(raw.trim());
+      const candidatePrefix = candidate.endsWith(path.sep) ? candidate : candidate + path.sep;
       for (const refused of refusedRoots) {
         if (/[*?[\]]/u.test(refused)) continue;
         const normalized = canonicalOutpostPath(refused);
-        if (candidate === normalized || candidate.startsWith(normalized.endsWith(path.sep) ? normalized : normalized + path.sep)) {
-          throw new Error("This Outpost refuses a working directory inside its own state or Codex home.");
+        const normalizedPrefix = normalized.endsWith(path.sep) ? normalized : normalized + path.sep;
+        if (
+          candidate === normalized
+          || candidate.startsWith(normalizedPrefix)
+          || normalized.startsWith(candidatePrefix)
+        ) {
+          throw new Error("This Outpost refuses a working directory inside or containing its own state or Codex home.");
         }
       }
     }

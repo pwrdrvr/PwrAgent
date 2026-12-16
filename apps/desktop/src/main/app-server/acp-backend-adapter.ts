@@ -2425,8 +2425,14 @@ export class AcpBackendAdapter {
    */
   invalidateOpenCodeRuntimeConfig(): void {
     this.openCodeConfigGeneration += 1;
+    if (!this.options.runtimePolicy) return;
     const agent = this.getInstalledAgent("acp:opencode");
-    if (agent && agent.installStatus === "installed" && agent.launchDescriptor) {
+    if (
+      agent
+      && agent.installStatus === "installed"
+      && agent.launchDescriptor
+      && (this.isAcpAgentEnabled?.(agent.registryId) ?? true)
+    ) {
       this.probeChangedRuntimesInBackground([agent], true);
     }
   }
@@ -2939,16 +2945,11 @@ export class AcpBackendAdapter {
     const key = JSON.stringify([backend, sessionId]);
     const previous = this.environmentClients.get(key);
     const agent = withAcpProcessAccess(await this.resolveInstalledAgent(backend), session.executionMode, this.options.runtimePolicy);
-    if (!agent.launchDescriptor) throw new Error(`ACP backend ${backend} has no launch descriptor`);
-    const baseEnv = (await this.resolveBaseEnv?.()) ?? await resolveHostSpawnEnv();
-    const configuredAgent = {
-      ...agent,
-      launchDescriptor: await withAcpSessionEnvironment(agent.launchDescriptor, previous?.shellEnvironment, baseEnv),
-    };
+    const configuredAgent = await this.configureAgentWithSessionEnvironment(agent, previous?.shellEnvironment);
     const client = this.createAcpClient(configuredAgent);
     const entry: AcpClientEntry = {
       client,
-      launchIdentity: acpAgentLaunchIdentity(configuredAgent),
+      launchIdentity: this.clientLaunchIdentity(configuredAgent),
       promise: Promise.resolve(client),
       supportsSessionLoad: true,
     };
@@ -2960,7 +2961,7 @@ export class AcpBackendAdapter {
         if (client.supportsArchivedSessionRestore?.({ attemptingRestore: true }) !== true) {
           throw new Error("This ACP provider cannot reload the archived session.");
         }
-        if (backend === "acp:antigravity" || backend === "acp:grok") {
+        if (usesMultiSlotAccess(backend, this.options.runtimePolicy)) {
           await this.claimMultiSlotSession(backend, sessionId, entry);
         }
         await client.ensureSession(session);
@@ -3626,11 +3627,17 @@ export class AcpBackendAdapter {
     for (const raw of directories) {
       if (typeof raw !== "string" || !raw.trim()) continue;
       const candidate = canonicalOutpostPath(raw.trim());
+      const candidatePrefix = candidate.endsWith(path.sep) ? candidate : candidate + path.sep;
       for (const refused of refusedRoots) {
         if (/[*?[\]]/u.test(refused)) continue;
         const normalized = canonicalOutpostPath(refused);
-        if (candidate === normalized || candidate.startsWith(normalized.endsWith(path.sep) ? normalized : normalized + path.sep)) {
-          throw new Error("This Outpost refuses a working directory inside its own state or Codex home.");
+        const normalizedPrefix = normalized.endsWith(path.sep) ? normalized : normalized + path.sep;
+        if (
+          candidate === normalized
+          || candidate.startsWith(normalizedPrefix)
+          || normalized.startsWith(candidatePrefix)
+        ) {
+          throw new Error("This Outpost refuses a working directory inside or containing its own state or Codex home.");
         }
       }
     }
