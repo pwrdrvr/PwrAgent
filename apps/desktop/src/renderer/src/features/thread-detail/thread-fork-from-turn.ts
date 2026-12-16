@@ -12,6 +12,7 @@ export const FORK_FROM_HERE_TOOLTIP =
   "Fork from here\nThe new thread keeps this reply and everything before it.";
 export const FORK_WAIT_FOR_TURN_REASON = "Wait for the active turn to finish before forking";
 export const FORK_REPLY_WITHOUT_TURN_REASON = "This reply has no turn to fork from";
+export const FORK_IN_PROGRESS_REASON = "Wait for the current fork to finish";
 
 /** Whether, and how far back, the selected thread's owner can fork. */
 export type TurnForkAvailability = {

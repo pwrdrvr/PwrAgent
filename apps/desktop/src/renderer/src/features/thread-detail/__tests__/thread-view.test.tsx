@@ -633,8 +633,10 @@ describe("ThreadView", () => {
       "local",
       { lastTurnId: "turn-1" },
     );
-    // While the owner creates the fork, the reply stays marked and a second click waits.
+    // While the owner creates the fork, the reply stays marked and the others wait and say so.
     expect(forkButtonOf("Added RetryBudget.")).toHaveAttribute("aria-busy", "true");
+    expect(forkButtonOf("Persisted the budget.")).toHaveAccessibleName("Wait for the current fork to finish");
+    expect(forkButtonOf("Persisted the budget.")).toHaveAttribute("aria-disabled", "true");
     fireEvent.click(forkButtonOf("Persisted the budget."));
     expect(onForkThread).toHaveBeenCalledTimes(1);
     await act(async () => { finish(true); });

@@ -236,6 +236,7 @@ import { useThreadLaunchedTodos } from "./useThreadLaunchedTodos";
 import { TranscriptMessage } from "./TranscriptMessage";
 import { ThreadRewindConfirm, type ThreadRewindPreview } from "./ThreadRewindConfirm";
 import {
+  FORK_IN_PROGRESS_REASON,
   latestAnswerId,
   resolveTurnForkAvailability,
   turnForkControlFor,
@@ -4697,11 +4698,17 @@ function useThreadForkFromTurn(
   );
   const activeTurnId = props.activeTurnId;
   const controlFor = useCallback(
-    (message: AppServerThreadMessageEntry) => turnForkControlFor(message, availability, {
-      latestAnswerId: latestAnswer,
-      activeTurnId,
-    }),
-    [activeTurnId, availability, latestAnswer],
+    (message: AppServerThreadMessageEntry) => {
+      const control = turnForkControlFor(message, availability, {
+        latestAnswerId: latestAnswer,
+        activeTurnId,
+      });
+      // One fork at a time: the others say why they wait instead of ignoring a click.
+      return control && !control.disabledReason && busyMessageId && busyMessageId !== message.id
+        ? { disabledReason: FORK_IN_PROGRESS_REASON }
+        : control;
+    },
+    [activeTurnId, availability, busyMessageId, latestAnswer],
   );
   const onFork = useEventCallback((message: AppServerThreadMessageEntry): void => {
     const control = controlFor(message);

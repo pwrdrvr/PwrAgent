@@ -9943,6 +9943,30 @@ describe("DesktopBackendRegistry", () => {
     await registry.close();
   });
 
+  it("refuses a turn boundary an older Codex cannot honour before preparing a workspace", async () => {
+    const codexClient = new MockBackendClient({ initializeResult: { methods: ["thread/fork"] } });
+    const prepareLaunchpadWorkspace = vi.fn(async () => ({ cwd: "/repo/.worktrees/fork", workMode: "worktree" as const }));
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      overlayStore: createOverlayStoreMock(),
+      gitDirectoryService: { prepareLaunchpadWorkspace } as never,
+    });
+    // The summary a Codex App Server before 0.144 is described by.
+    (registry as unknown as { codexBackendSummary: unknown }).codexBackendSummary = {
+      capabilities: { forkThread: true, threadForkFromTurn: { scope: "latest-turn" } },
+    };
+    try {
+      await expect(registry.forkThread({
+        backend: "codex", sourceThreadId: "thread-parent", directoryKind: "directory",
+        directoryPath: "/repo", workMode: "worktree", lastTurnId: "turn-2",
+      })).rejects.toThrow("cannot fork from an earlier turn");
+      expect(prepareLaunchpadWorkspace).not.toHaveBeenCalled();
+      expect(codexClient.lastForkThreadParams).toBeUndefined();
+    } finally {
+      await registry.close();
+    }
+  });
+
   it.each([
     { boundary: { lastTurnId: "turn-2" }, expected: { lastTurnId: "turn-2" } },
     { boundary: { beforeTurnId: " turn-3 " }, expected: { beforeTurnId: "turn-3" } },
