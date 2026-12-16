@@ -6361,7 +6361,7 @@ describe("SettingsScreen", () => {
     );
 
     const panel = screen.getByRole("heading", { name: "Git" }).closest("section")!;
-    const warning = within(panel).queryByText(/Git LFS is not installed outside PwrAgent/);
+    const warning = within(panel).queryByText(/PwrAgent found no git-lfs on your own PATH/);
     if (installedLfs) {
       expect(warning).toBeNull();
       return;
