@@ -116,6 +116,14 @@ async function replay(ops: readonly Op[]): Promise<void> {
               .toBe("satisfied");
             continue;
           }
+          // Mark Done, Settle and archive replace the waiting evidence, so
+          // the hold ends with it (docs/thread-dependencies.md, holds), even
+          // one an older wait in the chain still shows.
+          if (evidence(item, condition)?.state === "satisfied") {
+            expect(evidence(item, condition)?.hold, `${label}: ${condition.threadId}'s decided prerequisite kept a hold on ${item.id}`)
+              .toBeUndefined();
+            continue;
+          }
           // The newest hold anywhere in the plan's chain is the one it shows.
           const newest = [item, ...ancestors(item.id)].map((wait) => evidence(wait, condition)?.hold)
             .reduce((best, hold) => hold && (!best || hold.heldAt > best.heldAt) ? hold : best, undefined);
@@ -201,6 +209,25 @@ describe("rolling re-registration of a marked_done plan", () => {
   it("keeps a worker's hold when the plan is re-registered on a later turn", async () => {
     await replay([
       { kind: "pace" }, { kind: "register" }, { kind: "hold", worker: "w1", operator: true }, { kind: "pace" }, { kind: "register" },
+    ]);
+  });
+
+  // Shrunk counterexample (model fix): w1 held the plan, a re-registration
+  // carried the hold into the replacement, and Settle then ended the hold
+  // with the waiting evidence. The model compared the replacement against
+  // the hold the replaced wait still showed.
+  it("ends a carried hold when its worker is settled after the plan is re-registered", async () => {
+    await replay([
+      { kind: "pace" }, { kind: "register" }, { kind: "hold", worker: "w1", operator: false }, { kind: "pace" }, { kind: "register" },
+      { kind: "settle", worker: "w1" },
+    ]);
+  });
+
+  // The same rule for Mark Done on the replacement.
+  it("ends a carried hold when its worker marks the replacement done", async () => {
+    await replay([
+      { kind: "pace" }, { kind: "register" }, { kind: "hold", worker: "w1", operator: true }, { kind: "pace" }, { kind: "register" },
+      { kind: "markDone", worker: "w1" },
     ]);
   });
 
