@@ -77,6 +77,22 @@ export type ProviderEnvOverlayResolution = {
 };
 
 /**
+ * The overlay a launch that is not a turn applies: every row, or none when a
+ * vault key cannot be used. Never apply part of the rows: a base URL without
+ * its token would send the agent's own sign-in to that host.
+ */
+export function wholeProviderEnvOverlay(
+  resolution: ProviderEnvOverlayResolution,
+  onSkipped: (problems: readonly string[]) => void,
+): ResolvedProviderEnvOverlay | undefined {
+  if (resolution.problems.length) {
+    onSkipped(resolution.problems);
+    return undefined;
+  }
+  return resolution.overlay?.names.length ? resolution.overlay : undefined;
+}
+
+/**
  * A fingerprint of everything that changes the launch environment: the saved
  * rows, and each referenced key's rotation stamp. It holds no secret, so a
  * live session can compare it to decide whether to relaunch.

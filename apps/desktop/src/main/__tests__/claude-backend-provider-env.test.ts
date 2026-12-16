@@ -1,3 +1,5 @@
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -107,6 +109,41 @@ describe("Claude Settings environment", () => {
         CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1",
         PWRAGENT_BACKEND: "claude",
       });
+    } finally {
+      await backend.close();
+    }
+  });
+
+  // Claude Code's own scrub (CLAUDE_CODE_SUBPROCESS_ENV_SCRUB, 2.1.332) keeps
+  // GITHUB_TOKEN and names it does not read as credentials, such as
+  // ROUTER_BEARER, in its commands' environment. The turn's CLAUDE_ENV_FILE,
+  // sourced before every command, unsets every vault row.
+  it.skipIf(process.platform === "win32")("unsets every vault row for the commands Claude Code runs", async () => {
+    const overlay: ProviderEnvOverlay = {
+      env: [
+        { name: "ANTHROPIC_BASE_URL", value: { kind: "literal", value: "https://llm.corp.example" } },
+        { name: "ROUTER_BEARER", value: { kind: "secretRef", apiKeyId: KEY.id } },
+        { name: "GITHUB_TOKEN", value: { kind: "secretRef", apiKeyId: KEY.id } },
+      ],
+      customModels: [],
+    };
+    const { backend, launches, settled } = harness({ overlay: () => overlay });
+    try {
+      const { threadId } = await backend.startThread({ cwd: root, executionMode: "default" });
+      await backend.startTurn({ threadId, input: [{ type: "text", text: "Go" }] });
+      await settled.current.promise;
+      const env = launches[0]!.env!;
+      expect({ router: env.ROUTER_BEARER, github: env.GITHUB_TOKEN }).toEqual({ router: SECRET, github: SECRET });
+      const envFile = env.CLAUDE_ENV_FILE;
+      expect(envFile).toBeTypeOf("string");
+      // A command's shell inherits Claude Code's environment, then sources the file.
+      const output = execFileSync("/bin/sh", ["-c", `. "$1"; env`, "sh", envFile!], {
+        encoding: "utf8",
+        env: { PATH: "/usr/bin:/bin", ROUTER_BEARER: SECRET, GITHUB_TOKEN: SECRET, ANTHROPIC_BASE_URL: "https://llm.corp.example" },
+      });
+      expect(output).not.toContain(SECRET);
+      expect(output).toContain("ANTHROPIC_BASE_URL=https://llm.corp.example");
+      expect(readFileSync(envFile!, "utf8")).not.toContain(SECRET);
     } finally {
       await backend.close();
     }

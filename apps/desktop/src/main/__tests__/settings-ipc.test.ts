@@ -2019,6 +2019,103 @@ describe("settings ipc", () => {
     }
   });
 
+  // A Settings model refresh launches the agent itself. It must reach the
+  // endpoint and account the agent's turns use, and like any launch outside
+  // a turn it applies every row or none.
+  it.each([true, false])(
+    "gives a Settings probe the agent's environment rows, all or none (vault key usable: %s)",
+    async (usable) => {
+      const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pwragent-settings-ipc-"));
+      tempRoots.push(tempRoot);
+      vi.stubEnv("PWRAGENT_HOME", tempRoot);
+      localAcpDiscoveryMock.discoverLocalAcpAgentRecords.mockResolvedValue([
+        {
+          backendId: "acp:gemini",
+          registryId: "gemini",
+          name: "Gemini CLI",
+          version: "0.42.0",
+          distributionKind: "local",
+          distributionSource: "gemini --acp --skip-trust",
+          installStatus: "installed",
+          authStatus: "not-required",
+          verificationStatus: "not-applicable",
+          allowlistRuleId: "local-gemini-cli",
+          installedAt: 1234,
+          updatedAt: 1234,
+          launchDescriptor: {
+            backendId: "acp:gemini",
+            registryId: "gemini",
+            distributionKind: "local",
+            command: "gemini",
+            args: ["--acp", "--skip-trust"],
+            env: {},
+          },
+        },
+      ]);
+      const { initializeAppState, disposeAppState } = await import("../state/app-state");
+      const { registerSettingsIpcHandlers } = await import("../shell/ipc/settings");
+      const { ACP_AGENTS_LIST_CHANNEL } = await import("../../shared/ipc");
+      const { applyDesktopSettingsPatch } = await import("../settings/desktop-config");
+      const service = new DesktopSettingsService({
+        configPath: path.join(tempRoot, "config.toml"),
+        env: {},
+        secretStore: new MemoryDesktopSecretStore(),
+        now: () => 20,
+      });
+      const secret = "AIza-settings-probe-value";
+
+      initializeAppState("bootstrap");
+      try {
+        const created = await service.createApiKey({
+          provider: "custom",
+          name: "Gemini team key",
+          value: secret,
+          allowedFeatures: ["agent_environment"],
+        });
+        const keyId = created.key!.id;
+        await service.writeConfigPatchTargeted({
+          models: {
+            providerEnvOverlays: {
+              "acp:gemini": {
+                env: [
+                  { name: "GOOGLE_CLOUD_LOCATION", value: { kind: "literal", value: "us-central1" } },
+                  { name: "GEMINI_API_KEY", value: { kind: "secretRef", apiKeyId: keyId } },
+                ],
+                customModels: [],
+              },
+            },
+          },
+        });
+        if (!usable) await service.deleteApiKey({ id: keyId });
+        registerSettingsIpcHandlers(service);
+        applyDesktopSettingsPatch(
+          path.join(tempRoot, ".bootstrap", "config.toml"),
+          { acpAgents: { gemini: { enabled: true } } },
+        );
+        await handlers.get(ACP_AGENTS_LIST_CHANNEL)?.(
+          {},
+          { refresh: true, discoveryIntent: "settings-user-action", force: true, registryIds: ["gemini"] },
+        );
+        const probeOptions = acpRuntimeDiscoveryMock.discoverAcpRuntimeCapabilities.mock.calls
+          .map((call) => (call as unknown[])[1] as {
+            resolveProviderEnvOverlay?: () => Promise<{ applyTo: (env: NodeJS.ProcessEnv) => NodeJS.ProcessEnv } | undefined>;
+          })
+          .at(-1);
+        expect(probeOptions?.resolveProviderEnvOverlay).toBeTypeOf("function");
+        const overlay = await probeOptions!.resolveProviderEnvOverlay!();
+        const launched = overlay?.applyTo({ PATH: "/usr/bin" }) ?? { PATH: "/usr/bin" };
+        expect({
+          location: launched.GOOGLE_CLOUD_LOCATION,
+          key: launched.GEMINI_API_KEY,
+        }).toEqual(usable
+          ? { location: "us-central1", key: secret }
+          : { location: undefined, key: undefined });
+      } finally {
+        disposeAppState();
+      }
+    },
+  );
+
   it.each(["signed-in", "sign-in-required"] as const)(
     "uses the Claude profile environment during bootstrap when auth status is %s",
     async (authStatus) => {

@@ -458,7 +458,9 @@ import type { ProviderEnvOverlay } from "@pwragent/shared/provider-env-overlays"
 import {
   providerEnvOverlayRevision,
   resolveProviderEnvOverlay,
+  wholeProviderEnvOverlay,
   type ProviderEnvOverlayResolution,
+  type ResolvedProviderEnvOverlay,
 } from "./provider-env-overlay-resolver";
 import type {
   ManagedCodexCheckMode,
@@ -4636,6 +4638,17 @@ export class DesktopSettingsService {
       readOverlay: (id) => this.readProviderEnvOverlay(id),
       readApiKeyRecords: () => this.readApiKeyRecords(),
       readSecret: async (id) => await this.options.secretStore.getSecret(apiKeySecretName(id)),
+    });
+  }
+
+  /**
+   * The rows a Settings check of the agent applies: all of them, or none
+   * when a vault key cannot be used, so the check reaches the same endpoint
+   * and account as the agent's turns.
+   */
+  async resolveCheckProviderEnvOverlay(backend: string): Promise<ResolvedProviderEnvOverlay | undefined> {
+    return wholeProviderEnvOverlay(await this.resolveProviderEnvOverlay(backend), (problems) => {
+      settingsLog.warn("provider_env_rows_skipped_for_check", { backend, problems });
     });
   }
 

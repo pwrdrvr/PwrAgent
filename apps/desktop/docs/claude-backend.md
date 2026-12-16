@@ -65,10 +65,19 @@ resolution in
 - Rows are applied after `claudeEnvironment()`, so they may set
   `ANTHROPIC_AUTH_TOKEN` or `ANTHROPIC_API_KEY`, which it drops from the
   inherited environment. With a vault value present, the launch also sets
-  `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`, so the commands Claude runs do not
-  inherit it.
-- A turn refuses to start when a row's vault key cannot be used; helper
-  launches (discovery, titles, the slash-command probe) leave that row out.
+  `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`. That scrub (checked on Claude Code
+  2.1.332) drops names it reads as credentials (`…TOKEN`, `…KEY`, `…PASS…`,
+  `…AUTH…`) but keeps `GITHUB_TOKEN` and other names such as `ROUTER_BEARER`,
+  so the turn's `CLAUDE_ENV_FILE` also unsets every vault row before the
+  operator's own env file and the thread's environment run. Commands Claude
+  runs never inherit a vault value. Windows launches stage no
+  `CLAUDE_ENV_FILE`, so there only the scrub applies.
+- A turn refuses to start when a row's vault key cannot be used. Every other
+  launch applies all rows or none: helper launches (discovery, titles, the
+  slash-command probe), ACP capability probes, and the agent checks Settings
+  runs itself (model refresh, Antigravity sign-in, plan and billing checks).
+  Antigravity's sign-in and plan check still leave out alternate credentials
+  such as `GEMINI_API_KEY`, so they report the Google sign-in's own plan.
 - The rows' revision (row text plus each key's rotation stamp, no value)
   is part of the session config: an idle session relaunches with a new
   environment before its next turn, and a session holding background work

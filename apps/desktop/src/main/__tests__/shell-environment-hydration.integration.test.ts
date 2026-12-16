@@ -3,7 +3,9 @@ import { existsSync, statSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
+import { isBlockedCapturedShellEnvironmentKey } from "@pwragent/owner-core/agent-setup-variables";
 import { mergeCodexShellEnvironmentPolicyConfig } from "@pwragent/owner-core/codex-app-server/client";
 import { AcpBackendAdapter, type AcpBackendAdapterOptions } from "../app-server/acp-backend-adapter";
 import { applyLocalCodexEnvironmentSelection } from "../app-server/codex-environment-runtime";
@@ -335,6 +337,59 @@ describePosix("Claude CLAUDE_ENV_FILE real shell oracle", () => {
       expect(existsSync(createdPath)).toBe(false);
     } finally {
       envFile?.cleanup();
+      await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  });
+});
+
+describePosix("Claude CLAUDE_ENV_FILE vault rows real shell oracle", () => {
+  // Claude Code's scrub keeps GITHUB_TOKEN and names it does not read as
+  // credentials. Promise: after a command's shell sources the file, no
+  // variable keeps a Settings vault value, while the operator's own env file
+  // and the thread's environment still set what they set.
+  it("unsets every vault row before the operator's and the thread's values", async () => {
+    const NAMES = ["GITHUB_TOKEN", "ROUTER_BEARER", "MY_GATEWAY_TOKEN", "GATEWAY_ROUTE"];
+    const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-claude-env-vault-"));
+    try {
+      await fc.assert(fc.asyncProperty(
+        fc.subarray(NAMES, { minLength: 1 }),
+        fc.subarray(NAMES),
+        fc.subarray(NAMES),
+        async (vault, thread, operator) => {
+          const inherited = path.join(root, "user-env.sh");
+          await writeFile(inherited, operator.map((name) => `export ${name}='operator-${name}'\n`).join(""));
+          const shellEnvironment = thread.length
+            ? Object.fromEntries([["PATH", "/usr/bin:/bin"], ...thread.map((name) => [name, `thread-${name}`])])
+            : undefined;
+          const envFile = createClaudeEnvFile(shellEnvironment, { inheritedEnvFile: inherited, unsetNames: vault, tempRoot: root });
+          expect(envFile).toBeDefined();
+          try {
+            const output = execFileSync("/bin/sh", ["-c", '. "$1"; env', "sh", envFile!.filePath], {
+              encoding: "utf8",
+              env: { PATH: "/usr/bin:/bin", ...Object.fromEntries(vault.map((name) => [name, "vault-value"])) },
+            });
+            expect(output).not.toContain("vault-value");
+            for (const name of NAMES) {
+              const exported = thread.includes(name) && !isBlockedCapturedShellEnvironmentKey(name);
+              const expected = exported ? `thread-${name}` : operator.includes(name) ? `operator-${name}` : undefined;
+              const line = output.split("\n").find((entry) => entry.startsWith(`${name}=`));
+              expect({ vault, thread, operator, name, line })
+                .toEqual({ vault, thread, operator, name, line: expected === undefined ? undefined : `${name}=${expected}` });
+            }
+          } finally {
+            envFile!.cleanup();
+          }
+        },
+      ), {
+        // One real shell per run. The examples pin the names Claude Code's
+        // scrub keeps, alone and set again by the operator and the thread.
+        numRuns: 5,
+        examples: [
+          [["GITHUB_TOKEN", "ROUTER_BEARER"], [], []],
+          [["GITHUB_TOKEN", "GATEWAY_ROUTE"], ["GATEWAY_ROUTE", "GITHUB_TOKEN"], ["GITHUB_TOKEN", "GATEWAY_ROUTE"]],
+        ],
+      });
+    } finally {
       await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });

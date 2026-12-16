@@ -166,6 +166,7 @@ import {
 import type { ManagedRuntimeProgress } from "../../../shared/managed-runtime-progress";
 import { readManagedRuntimeProgress } from "../../managed-runtime-progress";
 import type { DesktopSettingsService } from "../../settings/desktop-settings-service";
+import type { ResolvedProviderEnvOverlay } from "../../settings/provider-env-overlay-resolver";
 import { checkDecisionProvider, listDecisionModels } from "../../decision/decision-provider-check";
 import type { DecisionModelListing, DecisionProviderId } from "@pwragent/shared/decision-models";
 import {
@@ -454,6 +455,7 @@ async function refreshAntigravitySetup(
   const records = await listInstalledAndLocalAcpAgents(store, {
     permit: issueProviderDiscoveryPermit("settings-user-action"),
     readProviders: () => settingsService.readProvidersConfig(),
+    resolveProviderEnvOverlay: (backend) => settingsService.resolveCheckProviderEnvOverlay(backend),
     refreshLocal: true,
     registryIds,
     probeCapabilities,
@@ -485,6 +487,7 @@ async function refreshGrokSetup(
   await listInstalledAndLocalAcpAgents(store, {
     permit: issueProviderDiscoveryPermit("settings-user-action"),
     readProviders: () => settingsService.readProvidersConfig(),
+    resolveProviderEnvOverlay: (backend) => settingsService.resolveCheckProviderEnvOverlay(backend),
     refreshLocal: true,
     registryIds,
     probeCapabilities,
@@ -508,6 +511,7 @@ async function refreshOpenCodeSetup(
   await listInstalledAndLocalAcpAgents(store, {
     permit: issueProviderDiscoveryPermit("settings-user-action"),
     readProviders: () => settingsService.readProvidersConfig(),
+    resolveProviderEnvOverlay: (backend) => settingsService.resolveCheckProviderEnvOverlay(backend),
     resolveOpenCodeRuntimeConfig: () => settingsService.resolveOpenCodeRuntimeConfig(),
     refreshLocal: true,
     registryIds,
@@ -700,6 +704,7 @@ async function listAcpAgentSettingsImpl(
   const installed = await listInstalledAndLocalAcpAgents(store, {
     ...(permit ? { permit } : {}),
     readProviders: () => settingsService.readProvidersConfig(),
+    resolveProviderEnvOverlay: (backend) => settingsService.resolveCheckProviderEnvOverlay(backend),
     resolveOpenCodeRuntimeConfig: () => settingsService.resolveOpenCodeRuntimeConfig(),
     refreshLocal: request.refresh === true,
     ...(request.force === true ? { force: true } : {}),
@@ -837,6 +842,7 @@ async function probeInstalledAcpAgent(
   options: {
     baseEnv?: NodeJS.ProcessEnv;
     resolveOpenCodeRuntimeConfig?: () => Promise<OpenCodeRuntimeConfig | undefined> | OpenCodeRuntimeConfig | undefined;
+    resolveProviderEnvOverlay?: (backend: string) => Promise<ResolvedProviderEnvOverlay | undefined>;
     cwd: string;
     probeTimeoutMs?: number;
     report: (
@@ -865,6 +871,11 @@ async function probeInstalledAcpAgent(
         ...(options.resolveOpenCodeRuntimeConfig
           ? { resolveOpenCodeRuntimeConfig: options.resolveOpenCodeRuntimeConfig }
           : {}),
+        // The agent's Settings environment rows, so the probe reaches the
+        // endpoint and account its turns use.
+        ...(options.resolveProviderEnvOverlay
+          ? { resolveProviderEnvOverlay: () => options.resolveProviderEnvOverlay!(record.backendId) }
+          : {}),
         ...(options.signal ? { signal: options.signal } : {}),
         onStage: (stage) =>
           options.report(registryId, { status: "running", detail: stage }),
@@ -891,6 +902,7 @@ async function listInstalledAndLocalAcpAgents(
     permit?: ProviderDiscoveryPermit;
     readProviders?: DesktopSettingsService["readProvidersConfig"];
     resolveOpenCodeRuntimeConfig?: () => Promise<OpenCodeRuntimeConfig | undefined> | OpenCodeRuntimeConfig | undefined;
+    resolveProviderEnvOverlay?: (backend: string) => Promise<ResolvedProviderEnvOverlay | undefined>;
     refreshLocal?: boolean;
     force?: boolean;
     probeCapabilities?: boolean;
@@ -1083,6 +1095,9 @@ async function listInstalledAndLocalAcpAgents(
               ...(options.env ? { baseEnv: options.env } : {}),
               ...(options.resolveOpenCodeRuntimeConfig
                 ? { resolveOpenCodeRuntimeConfig: options.resolveOpenCodeRuntimeConfig }
+                : {}),
+              ...(options.resolveProviderEnvOverlay
+                ? { resolveProviderEnvOverlay: options.resolveProviderEnvOverlay }
                 : {}),
               cwd: discoveryCwd,
               report,
@@ -1974,6 +1989,7 @@ export function registerSettingsIpcHandlers(
   disposeAntigravitySetup?.();
   disposeAntigravitySetup = registerAntigravitySetupIpc({
     refresh: (probeCapabilities, installedCommand) => refreshAntigravitySetup(service, probeCapabilities, installedCommand),
+    resolveProviderEnvOverlay: () => service.resolveCheckProviderEnvOverlay("acp:antigravity"),
     readBillingStatus: () => {
       const record = new AcpAgentService().getInstalledAgent("acp:antigravity");
       return getAntigravityBillingDetector().getStatus({
@@ -1990,7 +2006,11 @@ export function registerSettingsIpcHandlers(
         launch = await refreshAntigravitySetup(service, false).catch(() => undefined);
         record = store.getInstalledAgent("acp:antigravity");
       }
-      const env = await service.resolveTerminalSpawnEnvAsync().catch(() => process.env);
+      const shellEnv = await service.resolveTerminalSpawnEnvAsync().catch(() => process.env);
+      // A vault key row such as GEMINI_API_KEY bills Antigravity's turns to
+      // that key, so the billing check sees the rows too.
+      const overlay = await service.resolveCheckProviderEnvOverlay("acp:antigravity");
+      const env = overlay ? overlay.applyTo(shellEnv) : shellEnv;
       return await getAntigravityBillingDetector().refresh({
         launch,
         env,
