@@ -45,6 +45,7 @@ import {
   stageOpenCodeRuntimeConfig,
   type OpenCodeRuntimeConfig,
 } from "./opencode-provider-config.js";
+import { OPENCODE_SESSION_SIGNAL_METHOD, prepareOpenCodePrompt } from "./opencode-session-plugin.js";
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 10 * 60_000;
 const PROCESS_CLOSE_TIMEOUT_MS = 5_000;
@@ -376,6 +377,7 @@ export class AcpStdioJsonRpcTransport implements AcpJsonRpcTransport {
     );
     rpc.setNotificationHandler((method, params) => {
       if (line.stopped) return;
+      if (method === OPENCODE_SESSION_SIGNAL_METHOD && !line.openCodeSessionPluginLoaded) return;
       const normalizedParams = asRecord(params) ?? {};
       for (const listener of this.notificationListeners) {
         listener(method, normalizedParams);
@@ -428,6 +430,9 @@ export class AcpStdioJsonRpcTransport implements AcpJsonRpcTransport {
   ): Promise<unknown> {
     const { line, rpc, captureOutboundRequestId, quotaRetryReceivers } = await this.connectToChild();
     line.assertOpen();
+    if (this.options.launchDescriptor.backendId === "acp:opencode" && method === "session/prompt" && params) {
+      params = prepareOpenCodePrompt(params, line.openCodeSessionPluginLoaded);
+    }
     let requestId: JsonRpcId | undefined;
     let retryDelay: number | undefined;
     try {
@@ -506,6 +511,7 @@ class AcpLineStdioTransport implements JsonRpcTransport {
   private opencodeConfigDirectory?: Promise<string | undefined>;
   /** Whether this process's staged config adds PwrAgent's bundled skills. */
   pwragentSkillsLoaded = false;
+  openCodeSessionPluginLoaded = false;
   /** Masks this process's Settings vault values in what it writes to stderr. */
   private providerEnvOverlay?: ResolvedProviderEnvOverlay;
   private messageHandler: (message: string) => void = () => undefined;
@@ -574,7 +580,6 @@ class AcpLineStdioTransport implements JsonRpcTransport {
       if (
         descriptor.backendId === "acp:opencode"
         && !launchEnv.OPENCODE_CONFIG?.trim()
-        && (this.options.resolveOpenCodeRuntimeConfig || openCodeHook || this.options.resolveOpenCodeSkillRoots)
       ) {
         const staging = Promise.resolve()
           .then(async () => {
@@ -605,6 +610,7 @@ class AcpLineStdioTransport implements JsonRpcTransport {
                 : Promise.resolve(undefined),
             ]);
             return await stageOpenCodeRuntimeConfig(resolved, {
+              sessionPlugin: true,
               ...(tokenMiserBridge ? { tokenMiserBridge } : {}),
               ...(skillRoots?.length ? { skillRoots } : {}),
             });
@@ -619,6 +625,7 @@ class AcpLineStdioTransport implements JsonRpcTransport {
         const stagedConfig = await staging;
         this.assertOpen();
         this.pwragentSkillsLoaded = Boolean(stagedConfig?.skillsPluginPath);
+        this.openCodeSessionPluginLoaded = Boolean(stagedConfig);
         if (stagedConfig) {
           launchEnv = {
             ...launchEnv,
@@ -805,7 +812,8 @@ class AcpLineStdioTransport implements JsonRpcTransport {
     });
     let stderrPreview = "";
     stderr.on("data", (chunk: Buffer | string) => {
-      const preview = appendStderrPreview(stderrPreview, String(chunk));
+      const text = String(chunk);
+      const preview = appendStderrPreview(stderrPreview, text);
       stderrPreview = this.providerEnvOverlay?.redact(preview) ?? preview;
     });
     child.on("close", () => {

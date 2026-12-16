@@ -1,6 +1,7 @@
 import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -10,6 +11,7 @@ import {
 import { deriveInboxState } from "@pwragent/shared/inbox";
 import type { AppServerPendingRequestNotification } from "@pwragent/shared/contracts/normalized-app-server";
 import { AcpAgentClient, AcpSessionTransferBusyError, resolveAntigravityMcpToolTarget } from "../acp/acp-client";
+import { buildOpenCodeSessionPluginSource, OPENCODE_PROMPT_ID_META, OPENCODE_SESSION_SIGNAL_METHOD } from "../acp/opencode-session-plugin";
 import { pwragentToolSkipsAgentApproval } from "../app-server/acp-host-tool-approval";
 import { acpLiveUpdateNotifications } from "../acp/acp-live-notifications";
 import { AcpRolloutStore } from "../acp/acp-rollout-store";
@@ -27,6 +29,11 @@ import {
 let tempDir: string;
 let stateDb: StateDb;
 let store: AcpSessionStore;
+
+function openCodePromptIds(transport: FakeAcpAgentTransport) {
+  return transport.requests.flatMap(({ method, params }) => method === "session/prompt"
+    ? [(params?._meta as Record<string, unknown> | undefined)?.[OPENCODE_PROMPT_ID_META]] : []);
+}
 
 beforeEach(() => {
   tempDir = mkdtempSync(path.join(os.tmpdir(), "pwragent-acp-client-"));
@@ -6939,6 +6946,343 @@ describe("AcpAgentClient", () => {
       type: "activity",
       summary: "Turn failed",
     }));
+  });
+
+  it("settles an OpenCode terminal provider error for the affected turn and keeps its partial answer", async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const promptResponse = createDeferred<unknown>();
+    const transport = new FakeAcpAgentTransport({ "session/prompt": promptResponse.promise });
+    const onPromptError = vi.fn();
+    const client = new AcpAgentClient({ backendId: "acp:opencode", store, transport, onPromptError });
+    await client.initialize();
+    const session = await client.startSession({ cwd: "/repo", executionMode: "default" });
+    const sessionId = session.sessionId;
+    await client.startPrompt({ sessionId, prompt: "Continue analyzing.", turnId: "turn-1" });
+    const promptId = openCodePromptIds(transport)[0];
+    transport.emitSessionUpdate(sessionId, {
+      sessionUpdate: "agent_message_chunk",
+      messageId: "msg_answer",
+      content: { type: "text", text: "The first check passed." },
+    });
+    transport.emitNotification(OPENCODE_SESSION_SIGNAL_METHOD, {
+      sessionId: "ses_other",
+      kind: "failure",
+      reason: "free-usage-limit",
+      promptId,
+    });
+    transport.emitNotification(OPENCODE_SESSION_SIGNAL_METHOD, {
+      sessionId,
+      kind: "retry",
+      attempt: 1,
+      reason: "free-usage-limit",
+      promptId,
+    });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(onPromptError).not.toHaveBeenCalled();
+    expect(client.readReplay(sessionId).threadStatus).toBe("active");
+    expect(client.readReplay(sessionId).entries).toContainEqual(expect.objectContaining({
+      type: "activity",
+      summary: "Retrying model request · attempt 1",
+      details: [expect.objectContaining({ label: expect.stringContaining("free usage limit") })],
+    }));
+
+    const failure = { sessionId, kind: "failure", reason: "free-usage-limit", promptId };
+    transport.emitNotification(OPENCODE_SESSION_SIGNAL_METHOD, failure);
+    transport.emitNotification(OPENCODE_SESSION_SIGNAL_METHOD, failure);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(onPromptError).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      sessionId,
+      turnId: "turn-1",
+      error: expect.objectContaining({ message: expect.stringContaining("free usage limit") }),
+      completedAssistantMessage: expect.objectContaining({ text: "The first check passed." }),
+    }));
+    expect(transport.notifications).toContainEqual({ method: "session/cancel", params: { sessionId } });
+    expect(client.readReplay(sessionId).threadStatus).toBe("idle");
+    promptResponse.resolve({ stopReason: "cancelled" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onPromptError).toHaveBeenCalledTimes(1);
+    await client.dispose();
+  });
+
+  it.each(["a newer attempt", "model progress"] as const)(
+    "ignores a redelivered OpenCode retry after %s without dropping a new retry",
+    async (phase) => {
+      const promptResponse = createDeferred<unknown>();
+      const transport = new FakeAcpAgentTransport({ "session/prompt": promptResponse.promise });
+      let now = 1_000;
+      const client = new AcpAgentClient({ backendId: "acp:opencode", store, transport, now: () => now });
+      await client.initialize();
+      const { sessionId } = await client.startSession({ cwd: "/repo", executionMode: "default" });
+      await client.startPrompt({ sessionId, prompt: "Analyze.", turnId: "turn-1" });
+      const retry = { sessionId, kind: "retry", attempt: 1, next: 20_000, reason: "provider-request",
+        promptId: openCodePromptIds(transport)[0] };
+      const retryRows = () => client.readReplay(sessionId).entries.filter(
+        (entry) => entry.type === "activity" && /^Retr(?:ied|ying) model request/.test(entry.summary),
+      );
+      try {
+        transport.emitNotification(OPENCODE_SESSION_SIGNAL_METHOD, retry);
+        transport.emitNotification(OPENCODE_SESSION_SIGNAL_METHOD, retry);
+        expect(retryRows()).toHaveLength(1);
+        if (phase === "a newer attempt") {
+          now = 21_000;
+          transport.emitNotification(OPENCODE_SESSION_SIGNAL_METHOD, { ...retry, attempt: 2, next: 40_000 });
+          transport.emitNotification(OPENCODE_SESSION_SIGNAL_METHOD, retry);
+          expect(retryRows()).toHaveLength(1);
+          expect(retryRows()[0]).toMatchObject({ summary: "Retrying model request · attempt 2" });
+        }
+        now = 41_000;
+        transport.emitSessionUpdate(sessionId, {
+          sessionUpdate: "agent_thought_chunk",
+          messageId: "thought",
+          content: { type: "text", text: "Working." },
+        });
+        transport.emitNotification(OPENCODE_SESSION_SIGNAL_METHOD, retry);
+        expect(retryRows()).toHaveLength(1);
+        now = 42_000;
+        transport.emitNotification(OPENCODE_SESSION_SIGNAL_METHOD, { ...retry, next: 60_000 });
+        expect(retryRows()).toHaveLength(2);
+      } finally {
+        promptResponse.resolve({ stopReason: "cancelled" });
+        await client.dispose();
+      }
+    },
+  );
+
+  it("projects each OpenCode retry episode once across ordered attempts and delayed duplicate signals", async () => {
+    const episode = fc.array(fc.nat(20), { minLength: 1, maxLength: 4, size: "max" });
+    let fixture = 0;
+    await fc.assert(fc.asyncProperty(
+      fc.array(episode, { minLength: 1, maxLength: 5, size: "max" }),
+      async (episodes) => {
+        const sessionId = `ses_retry_model_${fixture++}`;
+        const promptResponse = createDeferred<unknown>();
+        const transport = new FakeAcpAgentTransport({
+          "session/new": { sessionId },
+          "session/prompt": promptResponse.promise,
+        });
+        let now = 1_000;
+        const client = new AcpAgentClient({ backendId: "acp:opencode", store, transport, now: () => now });
+        const sent: Record<string, unknown>[] = [];
+        const signal = (params: Record<string, unknown>) => {
+          transport.emitNotification(OPENCODE_SESSION_SIGNAL_METHOD, params);
+        };
+        try {
+          await client.initialize();
+          await client.startSession({ cwd: "/repo", executionMode: "default" });
+          await client.startPrompt({ sessionId, prompt: "Analyze.", turnId: "turn-1" });
+          const promptId = openCodePromptIds(transport)[0];
+          for (const [episodeIndex, attempts] of episodes.entries()) {
+            for (const [attemptIndex, replayIndex] of attempts.entries()) {
+              const attempt = attemptIndex + 1;
+              const retry = {
+                sessionId, promptId, kind: "retry", attempt, next: now + 1_000, reason: "provider-request",
+              };
+              sent.push(retry);
+              signal(retry);
+              signal(sent[replayIndex % sent.length]!);
+              const rows = client.readReplay(sessionId).entries.flatMap((entry) =>
+                entry.type === "activity" && /^Retr(?:ied|ying) model request/.test(entry.summary)
+                  ? [entry]
+                  : []
+              );
+              expect(rows.map((row) => row.status)).toEqual([
+                ...Array.from({ length: episodeIndex }, () => "completed"),
+                "in_progress",
+              ]);
+              expect(rows.at(-1)?.summary).toBe(`Retrying model request · attempt ${attempt}`);
+              now += 1_000;
+            }
+            transport.emitSessionUpdate(sessionId, {
+              sessionUpdate: "agent_thought_chunk",
+              messageId: `thought-${episodeIndex}`,
+              content: { type: "text", text: "Working." },
+            });
+          }
+        } finally {
+          promptResponse.resolve({ stopReason: "cancelled" });
+          await client.dispose();
+        }
+      },
+    ), { numRuns: 5 });
+  });
+
+  it("keeps a delayed OpenCode failure on the settled prompt", async () => {
+    const first = createDeferred<unknown>();
+    const second = createDeferred<unknown>();
+    const transport = new FakeAcpAgentTransport();
+    const request = transport.request.bind(transport);
+    vi.spyOn(transport, "request").mockImplementation((method, params, timeoutMs) => {
+      const result = request(method, params, timeoutMs);
+      if (method !== "session/prompt") return result;
+      return openCodePromptIds(transport).length === 1 ? first.promise : second.promise;
+    });
+    const settlement = createAcpPromptSettlement();
+    const onPromptError = vi.fn(settlement.callbacks.onPromptError);
+    const client = new AcpAgentClient({
+      backendId: "acp:opencode", store, transport, ...settlement.callbacks, onPromptError,
+    });
+    try {
+      await client.initialize();
+      const { sessionId } = await client.startSession({ cwd: "/repo", executionMode: "default" });
+      const settled = settlement.finish(client, { sessionId, prompt: "First" });
+      await vi.waitFor(() => expect(openCodePromptIds(transport)).toHaveLength(1));
+      const [promptId] = openCodePromptIds(transport);
+      first.reject(new Error("The first request failed"));
+      await settled;
+      const next = settlement.finish(client, { sessionId, prompt: "Second" });
+      await vi.waitFor(() => expect(openCodePromptIds(transport)).toHaveLength(2));
+      expect(openCodePromptIds(transport)[1]).not.toBe(promptId);
+      transport.emitNotification(OPENCODE_SESSION_SIGNAL_METHOD, {
+        sessionId, kind: "failure", reason: "free-usage-limit", promptId,
+      });
+      transport.emitSessionUpdate(sessionId, {
+        sessionUpdate: "agent_message_chunk", messageId: "msg_second", content: { type: "text", text: "Second answer." },
+      });
+      second.resolve({ stopReason: "end_turn" });
+      await next;
+      expect(onPromptError).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ turnId: "test-turn-1" }));
+    } finally {
+      second.resolve({ stopReason: "cancelled" });
+      await client.dispose();
+    }
+  });
+
+  it("redelivers OpenCode instructions after a compaction reported after prompt settlement", async () => {
+    vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+    const db = StateDb.open(path.join(tempDir, "opencode-late-compaction.db"));
+    const sessions = new AcpSessionStore(db);
+    const transport = new FakeAcpAgentTransport({ "session/prompt": { stopReason: "end_turn" } });
+    const request = transport.request.bind(transport);
+    vi.spyOn(transport, "request").mockImplementation((method, params, timeoutMs) => {
+      const result = request(method, params, timeoutMs);
+      if (method === "session/prompt") {
+        transport.emitSessionUpdate(String(params?.sessionId), {
+          sessionUpdate: "agent_message_chunk", messageId: `answer-${openCodePromptIds(transport).length}`,
+          content: { type: "text", text: "Done." },
+        });
+      }
+      return result;
+    });
+    const settlement = createAcpPromptSettlement();
+    const backendId = "acp:opencode";
+    const client = new AcpAgentClient({ backendId, store: sessions, transport, ...settlement.callbacks });
+    try {
+      await client.initialize();
+      const { sessionId } = await client.startSession({ cwd: "/repo", executionMode: "default" });
+      const agentInstructions = "Follow the operator's repository instructions.";
+      await settlement.finish(client, { sessionId, prompt: "First", agentInstructions });
+      expect(sessions.getSession(backendId, sessionId)?.agentInstructionsDigest).toBeTruthy();
+      const { writes } = await measureSqliteWrites(() => {
+        for (let copy = 0; copy < 5; copy++) {
+          transport.emitNotification(OPENCODE_SESSION_SIGNAL_METHOD, { sessionId, kind: "compacted" });
+        }
+      });
+      expect(sessions.getSession(backendId, sessionId)?.agentInstructionsDigest).toBeUndefined();
+      await settlement.finish(client, { sessionId, prompt: "Second", agentInstructions });
+      expect(transport.requests.at(-1)?.params?.prompt).toEqual(expect.arrayContaining([
+        expect.objectContaining({ text: expect.stringContaining(agentInstructions) }),
+      ]));
+      expectSqliteWriteBudget({ scenario: "opencode-late-compaction-instruction-receipt", writes,
+        note: "Five completion deliveries after prompt settlement clear one stored instruction receipt." });
+    } finally {
+      await client.dispose();
+      db.close();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each(["early", "late"] as const)("converges live and cold OpenCode replay with %s summary metadata", async (order) => {
+    const pluginFile = path.join(tempDir, "opencode-session-plugin.mjs");
+    writeFileSync(pluginFile, buildOpenCodeSessionPluginSource());
+    type NativeMessage = { id: string; sessionID: string; role: string; summary: boolean };
+    const { createOpenCodeAcpWriter } = await import(/* @vite-ignore */ pathToFileURL(pluginFile).href) as {
+      createOpenCodeAcpWriter: (
+        write: (chunk: string, callback: () => void) => boolean,
+        readMessage: (sessionId: string, id: string) => Promise<NativeMessage>,
+      ) => { write: (chunk: string, callback: () => void) => boolean; record: (info: NativeMessage) => void };
+    };
+    const sessionId = "ses_compaction_parity";
+    const summary = { role: "assistant", sessionID: sessionId, id: "msg_summary", summary: true };
+    const answer = { ...summary, id: "msg_answer", summary: false };
+    const nativeFrames = [
+      { sessionUpdate: "agent_message_chunk", messageId: summary.id, content: { type: "text", text: "Internal summary." } },
+      { sessionUpdate: "agent_message_chunk", messageId: answer.id, content: { type: "text", text: "Answer" } },
+      { sessionUpdate: "agent_message_chunk", messageId: answer.id, content: { type: "text", text: "." } },
+    ];
+    const promptResponse = createDeferred<unknown>();
+    const live = new FakeAcpAgentTransport({ "session/new": { sessionId }, "session/prompt": promptResponse.promise });
+    const settlement = createAcpPromptSettlement();
+    const readLive = createDeferred<NativeMessage>();
+    const liveLookup = vi.fn(() => readLive.promise);
+    function stream(transport: FakeAcpAgentTransport, lookup: (id: string, message: string) => Promise<NativeMessage>) {
+      return createOpenCodeAcpWriter((chunk, callback) => {
+        const frame = JSON.parse(chunk);
+        if (frame.result) promptResponse.resolve(frame.result);
+        else transport.emitSessionUpdate(sessionId, frame.params.update);
+        callback();
+        return true;
+      }, lookup);
+    }
+    function enqueue(writer: ReturnType<typeof stream>) {
+      return Promise.all(nativeFrames.map((update) => new Promise<void>((resolve) => {
+        writer.write(JSON.stringify({ method: "session/update", params: { sessionId, update } }) + "\n", resolve);
+      })));
+    }
+    const rolloutStore = new AcpRolloutStore(path.join(tempDir, "opencode-rollout"));
+    const client = new AcpAgentClient({ backendId: "acp:opencode", store, transport: live, rolloutStore, ...settlement.callbacks });
+    try {
+      await client.initialize();
+      await client.startSession({ cwd: "/repo", executionMode: "default" });
+      const turn = settlement.finish(client, { sessionId, prompt: "Analyze." });
+      await vi.waitFor(() => expect(openCodePromptIds(live)).toHaveLength(1));
+      const writer = stream(live, liveLookup);
+      writer.record(answer);
+      if (order === "early") writer.record(summary);
+      const flushed = enqueue(writer);
+      const replied = new Promise<void>((resolve) => {
+        writer.write(JSON.stringify({ id: 1, result: { stopReason: "end_turn" } }) + "\n", resolve);
+      });
+      if (order === "late") {
+        expect(client.readReplay(sessionId).messages.map((message) => message.text)).toEqual(["Analyze."]);
+        expect(liveLookup).toHaveBeenCalledExactlyOnceWith(sessionId, summary.id);
+        writer.record(summary);
+      } else {
+        expect(liveLookup).not.toHaveBeenCalled();
+      }
+      readLive.resolve(summary);
+      await Promise.all([flushed, replied]);
+      await turn;
+      const liveMessages = client.readReplay(sessionId).messages.map((message) => message.text);
+      expect(liveMessages).toEqual(["Analyze.", "Answer."]);
+      expect(JSON.stringify(rolloutStore.readUpdates({ backendId: "acp:opencode", sessionId }))).not.toContain("Internal summary.");
+
+      const cold = new FakeAcpAgentTransport({ initialize: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+      const readCold = vi.fn(async (_session: string, id: string) => id === summary.id ? summary : answer);
+      const coldWriter = stream(cold, readCold);
+      const request = cold.request.bind(cold);
+      vi.spyOn(cold, "request").mockImplementation(async (method, params, timeoutMs) => {
+        if (method === "session/load") {
+          cold.emitSessionUpdate(sessionId, { sessionUpdate: "user_message_chunk", content: { type: "text", text: "Analyze." } });
+          await enqueue(coldWriter);
+        }
+        return request(method, params, timeoutMs);
+      });
+      const restarted = new AcpAgentClient({ backendId: "acp:opencode", store, transport: cold });
+      try {
+        await restarted.initialize();
+        const replay = await restarted.loadSession(store.getSession("acp:opencode", sessionId)!);
+        expect(replay.messages.map((message) => message.text)).toEqual(liveMessages);
+        expect(readCold.mock.calls).toEqual([[sessionId, summary.id], [sessionId, answer.id]]);
+      } finally {
+        await restarted.dispose();
+      }
+    } finally {
+      promptResponse.resolve({ stopReason: "cancelled" });
+      await client.dispose();
+    }
   });
 
   it("keeps a working turn open for hours, so Stop can still cancel it", async () => {
