@@ -131,7 +131,9 @@ import { type OwnerHostServices, getOwnerHostServices, rendererSubscribers } fro
 import { initializeDesktopConfigStore } from "./settings/config-store/desktop-config-store-singleton";
 import { initializeDesktopSettingsService } from "./settings/desktop-settings-singleton";
 import { initializeDesktopBackendRegistry } from "./app-server/backend-registry";
-import { readCreationNavigationIndex } from "./app-server/navigation-query-source";
+import { readCreationNavigationIndex, readPublishedCreationNavigationIndex } from "./app-server/navigation-query-source";
+import { appendViewerNavigationPins, loadViewerNavigationPins } from "./app-server/navigation-viewer-pins";
+import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import { disposeDesktopAppServerService, getDesktopAppServerService, initializeDesktopAppServerService, startAppServerOwnerNavigation } from "./app-server/desktop-app-server-service";
 import { GithubPrFetcher, setGithubThreadMergeObserver } from "./pr-status/github-pr-fetcher";
 import { setGitLabThreadMergeObserver } from "./pr-status/gitlab-pr-fetcher";
@@ -598,7 +600,6 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     useMachineAcpDiscovery: !host.runtimePolicy || host.runtimePolicy.enabledBackends.some(isAcpBackendId),
     useMachineClaudeDiscovery: !host.runtimePolicy || host.runtimePolicy.enabledBackends.includes("claude"),
   }));
-  registry.setCreationNavigationReader((signal) => readCreationNavigationIndex(registry, signal));
   const service = initializeDesktopAppServerService();
   ownerSubscriptions.add(installGithubMergeStackTransport({
     requestGithubForOperatorMergePreflight: (...args) => service.getForgeCiClient().requestGithubForOperatorMergePreflight(...args),
@@ -617,6 +618,17 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     });
   }
   const federationRuntime = initializeDesktopFederationRuntime();
+  const creationViewerPins = {
+    prepare: async () => {
+      const pins = await loadViewerNavigationPins(launchpadStore, federationRuntime.remoteThreadSummaries(), { reconcileMounts: false });
+      return (index: NavigationQueryIndex) =>
+        pins.length ? appendViewerNavigationPins(index, pins) : index;
+    },
+  };
+  registry.setCreationNavigationReader(
+    (signal) => readCreationNavigationIndex(registry, signal, creationViewerPins),
+    (signal) => readPublishedCreationNavigationIndex(registry, signal, creationViewerPins),
+  );
   if (bootMode === "active-profile") {
     federationRuntime.setRemoteProjectService(new RemoteProjectService({
       roots: () => host.runtimePolicy

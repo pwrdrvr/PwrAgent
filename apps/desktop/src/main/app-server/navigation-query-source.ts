@@ -736,7 +736,11 @@ export async function loadLocalNavigationQueryIndex(params: {
 }
 
 /** Creation needs authority to infer that a project's Unpinned section is empty. */
-export async function readCreationNavigationIndex(registry: DesktopBackendRegistry, signal: AbortSignal): Promise<NavigationQueryIndex | undefined> {
+export async function readCreationNavigationIndex(
+  registry: DesktopBackendRegistry,
+  signal: AbortSignal,
+  viewerPins?: Pick<NavigationViewerProjection, "prepare">,
+): Promise<NavigationQueryIndex | undefined> {
   if (registry.getStartupProviderRefreshStatus()?.state === "checking") {
     const ready = Promise.withResolvers<void>();
     const check = () => {
@@ -757,18 +761,37 @@ export async function readCreationNavigationIndex(registry: DesktopBackendRegist
     signal.throwIfAborted();
     const checkpoint = registry.navigationDirectoryScope.checkpoint();
     const version = navigationIndexVersion(registry, overlay, false);
+    const viewerVersion = viewerPins && overlay.readViewerNavigationSourceVersion?.();
     const owner = liveOwners.get(registry);
     const live = owner?.overlay === overlay ? owner.scopes.get("all")?.reference.deref() : undefined;
     const settled = live && liveVisibilityCheckpoints.get(live) === checkpoint
       ? await waitForSidebarRead(live.readComplete(), signal) : undefined;
     const index = settled ?? await loadLocalNavigationQueryIndex({ registry, callerReason: "created-thread-visibility", signal });
+    const project = index.coverage?.state === "complete" && viewerPins
+      ? await waitForSidebarRead(viewerPins.prepare(), signal) : undefined;
     if (checkpoint === registry.navigationDirectoryScope.checkpoint()
-      && version === navigationIndexVersion(registry, overlay, false)) {
-      return index.coverage?.state === "complete" ? index : undefined;
+      && version === navigationIndexVersion(registry, overlay, false)
+      && (!viewerPins || viewerVersion === overlay.readViewerNavigationSourceVersion?.())) {
+      if (index.coverage?.state !== "complete") return undefined;
+      return project ? project(index) : index;
     }
     // A membership or placement change overtook the observation. The next
     // read joins the pool at the new revision, within the original deadline.
   }
+}
+
+/** Published sidebar rows can indicate a pin without waiting for provider coverage. */
+export async function readPublishedCreationNavigationIndex(
+  registry: DesktopBackendRegistry,
+  signal: AbortSignal,
+  viewerPins?: Pick<NavigationViewerProjection, "prepare">,
+): Promise<NavigationQueryIndex | undefined> {
+  const owner = liveOwners.get(registry);
+  const index = owner?.overlay === getDesktopOverlayStore()
+    ? owner.scopes.get("all")?.reference.deref()?.readPublished() : undefined;
+  if (!index || !viewerPins) return index;
+  const project = await waitForSidebarRead(viewerPins.prepare(), signal);
+  return project(index);
 }
 
 async function readNavigationQueryIndex(

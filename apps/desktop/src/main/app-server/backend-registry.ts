@@ -1246,6 +1246,11 @@ type JoinedSubmissionResult =
   | ThreadTurnQueueImmediateSubmissionResult
   | Extract<ThreadTurnQueueSubmissionResult, { status: "queued" }>;
 
+type CreationNavigationIndex = {
+  directories: NavigationDirectorySummary[];
+  threads: NavigationThreadSummary[];
+};
+
 function executionModePrivilegeRank(mode: ThreadExecutionMode | undefined): number {
   if (mode === "full-access") {
     return 2;
@@ -1410,10 +1415,9 @@ export class DesktopBackendRegistry {
     string,
     CreatedThreadDirectoryVisibility
   >();
-  private readCreationNavigation?: (signal: AbortSignal) => Promise<{
-    directories: NavigationDirectorySummary[];
-    threads: NavigationThreadSummary[];
-  } | undefined>;
+  private readCreationNavigation?: (signal: AbortSignal) => Promise<CreationNavigationIndex | undefined>;
+  private readPublishedCreationNavigation?: DesktopBackendRegistry["readCreationNavigation"];
+  private readonly pendingCreationPlacement = new Set<string>();
   private readonly creationVisibilityRows = new WeakMap<NavigationThreadSummary[], ReadonlyMap<string, NavigationThreadSummary>>();
   private navigationDirectoriesByKey = new Map<
     string,
@@ -4269,8 +4273,12 @@ export class DesktopBackendRegistry {
     this.rememberNavigationVisibilityIndex(snapshot);
   }
 
-  setCreationNavigationReader(read: NonNullable<DesktopBackendRegistry["readCreationNavigation"]>): void {
+  setCreationNavigationReader(
+    read: NonNullable<DesktopBackendRegistry["readCreationNavigation"]>,
+    readPublished: NonNullable<DesktopBackendRegistry["readPublishedCreationNavigation"]>,
+  ): void {
     this.readCreationNavigation = read;
+    this.readPublishedCreationNavigation = readPublished;
   }
 
   rememberNavigationVisibilityIndex(snapshot: {
@@ -4311,6 +4319,12 @@ export class DesktopBackendRegistry {
       : buildThreadIdentityKey(thread.source, thread.id), thread]));
     this.creationVisibilityRows.set(threads, rows);
     return rows;
+  }
+
+  private creationDirectoryFromIndex(index: CreationNavigationIndex | undefined, directoryKey: string): CreatedThreadDirectoryVisibility | undefined {
+    const directory = index?.directories.find((entry) => entry.key === directoryKey || entry.caseAliasKeys?.includes(directoryKey));
+    if (!index || !directory) return undefined;
+    return this.readCreatedThreadDirectoryVisibility(directory, this.creationVisibilityRowsByKey(index.threads));
   }
 
   private readCreatedThreadDirectoryVisibility(
@@ -11173,11 +11187,14 @@ export class DesktopBackendRegistry {
     created: { backend: AppServerBackendKind; threadId: string },
   ): Promise<boolean> {
     const now = Date.now();
-    const isCreated = (row: CreatedThreadVisibilityRow): boolean =>
-      !row.remote && row.backend === created.backend && row.threadId === created.threadId;
+    // A provider can publish sibling roots before either launch chooses a slot.
+    const unfinished = new Set(this.pendingCreationPlacement);
+    unfinished.add(buildThreadIdentityKey(created.backend, created.threadId));
+    const awaitsPlacement = (row: CreatedThreadVisibilityRow): boolean =>
+      !row.remote && unfinished.has(buildThreadIdentityKey(row.backend, row.threadId));
     const localRowsByBackend = new Map<AppServerBackendKind, Map<string, CreatedThreadVisibilityRow>>();
     const queueLocalOverlay = (threadKey: string, row: CreatedThreadVisibilityRow): void => {
-      if (row.remote || isCreated(row)) return;
+      if (row.remote || awaitsPlacement(row)) return;
       let byKey = localRowsByBackend.get(row.backend);
       if (!byKey) {
         byKey = new Map();
@@ -11201,8 +11218,7 @@ export class DesktopBackendRegistry {
         else if (row.settledAt === undefined && !isThreadSnoozed(row, now)) return false;
         continue;
       }
-      // The provider can list the new root before creation finishes.
-      if (isCreated(row)) continue;
+      if (awaitsPlacement(row)) continue;
       localRootKeys.add(threadKey);
       queueLocalOverlay(threadKey, row);
     }
@@ -11260,7 +11276,7 @@ export class DesktopBackendRegistry {
       const localChildrenToLoad = new Map<AppServerBackendKind, Map<string, CreatedThreadVisibilityRow>>();
       const childrenOfSettledParents: Array<[string, CreatedThreadVisibilityRow]> = [];
       for (const [threadKey, row] of childEntries) {
-        if (!row.parentKey || isCreated(row)) continue;
+        if (!row.parentKey || awaitsPlacement(row)) continue;
         const parent = directory.rowsByThreadKey.get(row.parentKey);
         if (!parent || !isRowSettled(row.parentKey, parent)) continue;
         if (row.remote) {
@@ -11363,12 +11379,19 @@ export class DesktopBackendRegistry {
         // A launchpad can open from saved sidebar rows while startup discovery
         // or a newer owner scan is still running. Empty Unpinned requires a
         // current owner observation; the saved fold above can stand on its own.
-        const projectKey = directoryKey;
-        const index = await this.readCreationNavigation(AbortSignal.timeout(5_000));
-        const current = index?.directories.find((entry) => entry.key === projectKey || entry.caseAliasKeys?.includes(projectKey));
-        if (!index || !current) return {};
-        directoryKey = current.key;
-        directory = this.readCreatedThreadDirectoryVisibility(current, this.creationVisibilityRowsByKey(index.threads));
+        const signal = AbortSignal.timeout(5_000);
+        try {
+          if (!directory?.hasPinnedTopLevelThread) {
+            const published = await this.readPublishedCreationNavigation?.(signal);
+            if (!this.creationDirectoryFromIndex(published, directoryKey)?.hasPinnedTopLevelThread) return {};
+          }
+          directory = this.creationDirectoryFromIndex(await this.readCreationNavigation(signal), directoryKey);
+        } catch {
+          // Unavailable inventory leaves placement unknown. No pin was attempted.
+          return {};
+        }
+        if (!directory) return {};
+        directoryKey = directory.key;
         const saved = await this.overlayStore.getDirectoryOverlayState?.({ directoryKey });
         collapsed = saved?.directoryThreadsCollapsed ?? directory.directoryThreadsCollapsed;
       }
@@ -11414,6 +11437,8 @@ export class DesktopBackendRegistry {
         threadId: params.threadId,
       });
       return { autoPinFailure: { message } };
+    } finally {
+      this.pendingCreationPlacement.delete(buildThreadIdentityKey(params.backend, params.threadId));
     }
   }
 
@@ -12056,10 +12081,11 @@ export class DesktopBackendRegistry {
       rejection: (error) => userActionableMcpConnectionConfigError(error, mcpConnectionRegistrations),
       bindPdf: ({ threadId }) => { pdfMcpRegistration?.bindThread(threadId); },
       rememberPending: async ({ threadId }) => {
+        const pendingThreadKey = buildThreadIdentityKey(backend, threadId);
+        this.pendingCreationPlacement.add(pendingThreadKey);
         // Before the thread can reach a list, so its starting row hands over.
         await pending?.land(threadId, codexEnvironmentStartupFailure);
         const startedAt = Date.now();
-        const pendingThreadKey = buildThreadIdentityKey(backend, threadId);
         gitBranch = cwd ? await readCurrentGitBranch(cwd).catch(() => undefined) : undefined;
         this.pendingStartedThreads.set(
           pendingThreadKey,
@@ -12614,11 +12640,13 @@ export class DesktopBackendRegistry {
       }
     }
     if (backend === "claude" || isAcpBackendId(backend)) await pending?.land(result.threadId, codexEnvironmentStartupFailure);
+    const pendingThreadKey = buildThreadIdentityKey(backend, result.threadId);
+    this.pendingCreationPlacement.add(pendingThreadKey);
     let gitBranch: string | undefined;
     try {
       const forkedAt = Date.now();
       gitBranch = cwd ? await readCurrentGitBranch(cwd).catch(() => undefined) : undefined;
-      this.pendingStartedThreads.set(buildThreadIdentityKey(backend, result.threadId), {
+      this.pendingStartedThreads.set(pendingThreadKey, {
         id: result.threadId,
         source: backend,
         title: "Forked thread",
@@ -12763,7 +12791,8 @@ export class DesktopBackendRegistry {
       });
       this.invalidateThreadListCache(backend, true, result.threadId, cwd ? [cwd] : []);
     } catch (error) {
-      this.pendingStartedThreads.delete(buildThreadIdentityKey(backend, result.threadId));
+      this.pendingCreationPlacement.delete(pendingThreadKey);
+      this.pendingStartedThreads.delete(pendingThreadKey);
       await preparedWorkspace.rollback?.();
       request.onPreparedWorkspaceRollback?.(undefined);
       throw error;

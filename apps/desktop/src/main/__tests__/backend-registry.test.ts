@@ -117,7 +117,8 @@ import { issueProviderDiscoveryPermit } from "../settings/provider-discovery-per
 import { type CodexEnvironmentCommandRunner } from "../app-server/codex-environment-runtime";
 import { GitDirectoryService } from "../app-server/git-directory-service";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
-import { loadSidebarNavigationQueryIndex, readCreationNavigationIndex } from "../app-server/navigation-query-source";
+import { loadSidebarNavigationQueryIndex, readCreationNavigationIndex, readPublishedCreationNavigationIndex } from "../app-server/navigation-query-source";
+import { appendViewerNavigationPins, loadViewerNavigationPins } from "../app-server/navigation-viewer-pins";
 import { StateDb } from "../state/state-db";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { AcpSessionStore } from "../storage/acp-session-store";
@@ -5719,36 +5720,89 @@ describe("DesktopBackendRegistry", () => {
   });
 
   it.each([
-    { atFinalization: "checking", anotherRoot: false },
-    { atFinalization: "ready", anotherRoot: false },
-    { atFinalization: "ready", anotherRoot: true },
-  ])("uses complete owner coverage at launchpad finalization ($atFinalization, another root: $anotherRoot)", async ({ atFinalization, anotherRoot }) => {
+    { scenario: "startup checking", checking: true },
+    { scenario: "startup ready" },
+    { scenario: "another native root", anotherRoot: true },
+    { scenario: "a mounted peer root without a local rank", peerRoot: true },
+    { scenario: "a mounted peer root with a local rank", peerRoot: true, peerRank: "2048" },
+    { scenario: "a mounted peer supplies the only pin", peerRoot: true, peerRank: "1024", noLocalPins: true },
+    { scenario: "overlapping starts", concurrent: true, checking: true },
+    { scenario: "no project pins during startup checking", noLocalPins: true, checking: true },
+    { scenario: "coverage times out", timeout: true, checking: true },
+  ])("places a launchpad root with $scenario", async ({ checking, anotherRoot, peerRoot, peerRank, concurrent, noLocalPins, timeout }) => {
     const directoryPath = expectedDir(path.join(os.tmpdir(), "pwragent-startup-all-pinned"));
     const directoryKey = `directory:${directoryPath}`;
     const db = openInMemoryStateDb();
     const overlayStore = new SqliteOverlayStore(db);
     const store = vi.spyOn(desktopOverlayStore, "getDesktopOverlayStore").mockReturnValue(overlayStore);
     const keptRank = String(-(2 ** 40));
-    await overlayStore.setThreadPin({ backend: "codex", threadId: "kept", pinnedRank: keptRank });
-    await overlayStore.setThreadPin({ backend: "codex", threadId: "existing", pinnedRank: "1024" });
+    if (!noLocalPins) {
+      await overlayStore.setThreadPin({ backend: "codex", threadId: "kept", pinnedRank: keptRank });
+      await overlayStore.setThreadPin({ backend: "codex", threadId: "existing", pinnedRank: "1024" });
+    }
     const threads = ["kept", "existing"].map((id) => ({
       id, title: id, titleSource: "explicit" as const, source: "codex" as const, updatedAt: 1000,
       linkedDirectories: [{ id: directoryKey, kind: "local" as const, label: "Project", path: directoryPath }],
     }));
+    if (noLocalPins) {
+      // A pin elsewhere does not justify a project inventory wait.
+      const pathElsewhere = expectedDir(path.join(os.tmpdir(), "pwragent-startup-other-project"));
+      await overlayStore.setThreadPin({ backend: "codex", threadId: "elsewhere", pinnedRank: keptRank });
+      overlayStore.setThreadsSettled({ threads: [{ backend: "codex", threadId: "settled" }], settled: true, at: 1000 });
+      threads.splice(0, threads.length, { ...threads[0]!, id: "settled" }, {
+        ...threads[0]!, id: "elsewhere", linkedDirectories: [{
+          id: `directory:${pathElsewhere}`, kind: "local", label: "Elsewhere", path: pathElsewhere,
+        }],
+      });
+    }
+    const peerRef = buildFederatedThreadRef({ backend: "codex", threadId: "peer-root", instanceId: "peer" });
+    const peer: NavigationThreadSummary = {
+      ...threads[0]!, id: peerRef.threadId, inbox: { inInbox: false }, pinnedRank: "8192",
+      linkedDirectories: [{ id: directoryKey, kind: "local", label: "Project", path: directoryPath }],
+      federation: { ref: peerRef, instanceLabel: "Peer" },
+    };
+    if (peerRoot) {
+      await overlayStore.addRemoteThreadPin({ ref: peerRef, instanceLabel: "Peer", summary: peer, pinnedVia: "child" });
+      if (peerRank) await overlayStore.setRemoteThreadLocalPin({ ref: peerRef, pinnedRank: peerRank });
+    }
+    const readViewer = async () => {
+      const pins = await loadViewerNavigationPins(overlayStore, {
+        resolvePinnedThreads: async (mounted) => ({ threads: mounted.length ? [peer] : [], archived: [], refreshed: [] }),
+      }, { reconcileMounts: false });
+      return (index: Awaited<ReturnType<typeof loadSidebarNavigationQueryIndex>>) => pins.length ? appendViewerNavigationPins(index, pins) : index;
+    };
+    const viewerPins = { source: {}, prepare: readViewer, appendsPins: true as const };
     const client = new MockBackendClient({ threads });
+    if (concurrent) {
+      let starts = 0;
+      vi.spyOn(client, "startThread").mockImplementation(async () => {
+        const threadId = `new-${++starts}`;
+        threads.push({ ...threads[0]!, id: threadId, title: threadId });
+        return { threadId };
+      });
+    }
     const registry = createDesktopBackendRegistry({ codexClient: client, overlayStore });
     registry.markStartupProviderRefreshPending();
     const remember = vi.spyOn(registry, "rememberNavigationVisibilityIndex");
     const reading = Promise.withResolvers<void>();
+    let reads = 0;
     registry.setCreationNavigationReader((signal) => {
-      reading.resolve();
-      return readCreationNavigationIndex(registry, signal);
-    });
+      if (++reads === (concurrent ? 2 : 1)) reading.resolve();
+      if (timeout) return Promise.reject(new DOMException("Inventory timed out", "TimeoutError"));
+      return readCreationNavigationIndex(registry, signal, viewerPins);
+    }, (signal) => readPublishedCreationNavigationIndex(registry, signal, viewerPins));
     try {
-      const sidebar = await loadSidebarNavigationQueryIndex({ registry, callerReason: "renderer-navigation-query" });
+      const sidebar = await loadSidebarNavigationQueryIndex({ registry, callerReason: "renderer-navigation-query", viewerPins });
       expect(sidebar.coverage?.state).toBe("checking");
-      expect(sidebar.directories).toContainEqual(expect.objectContaining({ key: directoryKey }));
-      expect(sidebar.threads.map(({ pinnedRank }) => pinnedRank).sort()).toEqual([keptRank, "1024"]);
+      const project = sidebar.directories.find(({ key }) => key === directoryKey);
+      expect(project).toBeDefined();
+      expect(sidebar.threads.filter(({ federation, id, pinnedRank }) =>
+        !federation && pinnedRank && project?.threadKeys.includes(buildThreadIdentityKey("codex", id)))
+        .map(({ pinnedRank }) => pinnedRank).sort()).toEqual(noLocalPins ? [] : [keptRank, "1024"]);
+      if (peerRoot) {
+        expect(project?.threadKeys).toContain(federatedThreadIdentityKey(peerRef));
+        expect(sidebar.threads.find(({ id }) => id === peerRef.threadId)?.pinnedRank).toBe(peerRank);
+      }
       expect(remember).not.toHaveBeenCalled();
 
       const allowProjection = Promise.withResolvers<void>();
@@ -5758,22 +5812,27 @@ describe("DesktopBackendRegistry", () => {
         return readGitStatus();
       });
       if (anotherRoot) threads.push({ ...threads[0]!, id: "unpinned", title: "Unpinned root" });
-      if (atFinalization === "ready") await registry.refreshProvidersAtStartup(issueProviderDiscoveryPermit("startup"));
-      const starting = registry.startThread({ backend: "codex", cwd: directoryPath, directoryKey });
+      if (!checking) await registry.refreshProvidersAtStartup(issueProviderDiscoveryPermit("startup"));
+      const start = () => registry.startThread({ backend: "codex", cwd: directoryPath, directoryKey });
+      const starting = Promise.all(concurrent ? [start(), start()] : [start()]);
+      let first: "reading" | "started";
       try {
-        expect(await Promise.race([reading.promise.then(() => "reading"), starting.then(() => "started")])).toBe("reading");
+        first = await Promise.race([reading.promise.then(() => "reading" as const), starting.then(() => "started" as const)]);
       } finally {
         allowProjection.resolve();
-        if (atFinalization === "checking") await registry.refreshProvidersAtStartup(issueProviderDiscoveryPermit("startup"));
+        if (checking) await registry.refreshProvidersAtStartup(issueProviderDiscoveryPermit("startup"));
       }
-      const response = await starting;
+      const responses = await starting;
 
-      // Only the complete project can say whether Unpinned is empty.
-      const rank = anotherRoot ? undefined : "0";
-      expect(response.pinnedRank).toBe(rank);
-      const overlays = await overlayStore.getThreadOverlayStates({ backend: "codex", threadIds: ["kept", "existing", response.threadId] });
-      expect([overlays.kept?.pinnedRank, overlays[response.threadId]?.pinnedRank, overlays.existing?.pinnedRank])
-        .toEqual([keptRank, rank, "1024"]);
+      // Only a project with a known pin needs an inventory before placement.
+      const noPins = noLocalPins && !peerRank;
+      expect(first).toBe(noPins ? "started" : "reading");
+      expect(responses.every(({ autoPinFailure }) => autoPinFailure === undefined)).toBe(true);
+      const ranks = anotherRoot || (peerRoot && !peerRank) || noPins || timeout ? [undefined] : concurrent ? ["-1024", "0"] : ["0"];
+      expect(responses.map(({ pinnedRank }) => pinnedRank).sort()).toEqual(ranks);
+      const overlays = await overlayStore.getThreadOverlayStates({ backend: "codex", threadIds: ["kept", "existing", ...responses.map(({ threadId }) => threadId)] });
+      expect([overlays.kept?.pinnedRank, overlays.existing?.pinnedRank]).toEqual(noLocalPins ? [undefined, undefined] : [keptRank, "1024"]);
+      expect(responses.map(({ threadId }) => overlays[threadId]?.pinnedRank).sort()).toEqual(ranks);
     } finally {
       await registry.close();
       store.mockRestore();
