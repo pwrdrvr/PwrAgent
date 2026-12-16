@@ -320,6 +320,33 @@ it("serializes PTY handlers per stream without blocking other streams", async ()
   expect(completed).toEqual([3, 1, 2]);
 });
 
+it("lets a crossed envelope ACK unblock a thread read with the same RPC ID", async () => {
+  let acknowledge!: () => void;
+  const ack = new Promise<void>(resolve => { acknowledge = resolve; });
+  const received: number[] = [];
+  const p = pair(async ({ frameType, streamId }, _, session) => {
+    if (frameType === 1) {
+      if (session.peer === viewer.id) {
+        // The owner's outbound envelope queue waits for its previous ACK
+        // before it can stream the response to the viewer's read.
+        await ack;
+        await session.sendStream({ lane: 2, streamId, flags: 0, frameType: 5, payload: fields(0, Buffer.of(1)) });
+      }
+      session.send({ lane: 2, streamId, flags: 0, frameType: 2, payload: fields(true) });
+    } else if (session.peer === viewer.id && frameType === 2) {
+      acknowledge();
+    } else {
+      received.push(frameType);
+    }
+  });
+  await p.drain();
+  // Each endpoint allocates its own first ID before either message arrives.
+  p.server.request(1, "federation.envelope", 1000, null, p.server.signal);
+  p.client.request(1, "backend.readThread", 1000, null, p.client.signal);
+  await p.drain();
+  expect(received).toEqual([5, 2]);
+});
+
 it("delivers a terminal RPC reply only after earlier stream items settle", async () => {
   const completed: number[] = [];
   let release!: () => void;

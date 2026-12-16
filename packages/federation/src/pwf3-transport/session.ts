@@ -461,8 +461,11 @@ export class Session {
       this.paused = true;
       this.port.pause();
     }
+    // Each peer allocates its own RPC IDs. A request can wait for an ACK
+    // on our same-numbered call. Keep its handler off the reply queue,
+    // where stream items and the terminal response must stay ordered.
+    const key = lane === 2 && frame.frameType === 1 ? "request/" + streamId : lane + "/" + streamId;
     // RPC_CANCEL must be able to interrupt a handler waiting on its abort signal.
-    const key = lane + "/" + streamId;
     const cancel = lane === 2 && frame.frameType === 4;
     const previous = cancel ? undefined : this.deliveries.get(key);
     const run = () => this.closed ? undefined : this.dispatch(frame);
