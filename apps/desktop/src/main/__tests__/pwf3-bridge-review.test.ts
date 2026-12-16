@@ -55,3 +55,32 @@ it("refuses an unnegotiated resume before opening a stage or sending a suffix", 
   expect(open).not.toHaveBeenCalled();
   expect(send).toHaveBeenCalledWith(blobFrame(1, 5));
 });
+
+it.each(["open", "append", "commit"])("revocation during %s leaves other lanes alive and waits for staging", async phase => {
+  const controller = new AbortController();
+  const events: string[] = [];
+  const send = vi.fn();
+  const session = { send, features: 0n } as unknown as Session;
+  async function step(name: string) {
+    if (name !== phase) return;
+    controller.abort();
+    await Promise.resolve();
+    events.push("settled");
+    controller.signal.throwIfAborted();
+  }
+  const bridge = new BlobBridge(() => async () => {
+    await step("open");
+    return {
+      prefix: Buffer.alloc(0),
+      append: () => step("append"),
+      commit: () => step("commit"),
+      discard: async () => { events.push("discard"); },
+    };
+  });
+  for (const frame of blobFrames(1, Buffer.alloc(1))) {
+    await bridge.handle(frame, controller.signal, session);
+    if (controller.signal.aborted) break;
+  }
+  expect(events).toEqual(phase === "open" ? ["settled"] : ["settled", "discard"]);
+  expect(send).toHaveBeenCalledTimes(["open", "append", "commit"].indexOf(phase));
+});

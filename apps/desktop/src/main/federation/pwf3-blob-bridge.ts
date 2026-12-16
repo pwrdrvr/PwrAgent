@@ -7,8 +7,13 @@ interface Pending {
   reject(error: Error): void;
 }
 
+interface Incoming {
+  receiver: BlobReceiver;
+  abort: () => void;
+}
+
 export class BlobBridge {
-  private readonly incoming = new WeakMap<Session, Map<number, { receiver: BlobReceiver; dispose(): void }>>();
+  private readonly incoming = new WeakMap<Session, Map<number, Incoming>>();
   // Stop-and-wait leaves at most one reply in flight per cancelled stream.
   private readonly cancelled = new WeakMap<Session, Set<number>>();
   private readonly outgoing = new WeakMap<Session, Map<number, Pending>>();
@@ -24,7 +29,7 @@ export class BlobBridge {
       if (!pending) throw new Error("Unexpected blob acknowledgement");
       return pending.accept(frame.payload);
     }
-    const streams = this.incoming.get(session) ?? new Map<number, { receiver: BlobReceiver; dispose(): void }>();
+    const streams = this.incoming.get(session) ?? new Map<number, Incoming>();
     this.incoming.set(session, streams);
     let entry = streams.get(streamId);
     if (!entry) {
@@ -41,16 +46,27 @@ export class BlobBridge {
         streams.delete(streamId);
         void receiver.abort().catch(() => {});
       };
-      signal.addEventListener("abort", abort, { once: true });
-      entry = { receiver, dispose: () => signal.removeEventListener("abort", abort) };
+      entry = { receiver, abort };
       streams.set(streamId, entry);
     }
-    const ack = await entry.receiver.receive(frame, signal);
-    if (frameType >= 4) {
-      entry.dispose();
+    // Session serializes frames per stream. While staging owns the bytes it
+    // observes cancellation itself. Only idle stages need an abort listener.
+    signal.removeEventListener("abort", entry.abort);
+    try {
+      const ack = await entry.receiver.receive(frame, signal);
+      if (signal.aborted) {
+        await entry.receiver.abort();
+        return;
+      }
+      if (frameType < 4) signal.addEventListener("abort", entry.abort, { once: true });
+      if (ack) session.send(ack);
+    } catch (error) {
+      // A revoked scope cancels this transfer. Rejected handlers close every lane.
       streams.delete(streamId);
+      if (!signal.aborted) throw error;
+    } finally {
+      if (signal.aborted || frameType >= 4) streams.delete(streamId);
     }
-    if (ack) session.send(ack);
   };
 
   async push(session: Session, streamId: number, bytes: Uint8Array, signal: AbortSignal, start = 0) {

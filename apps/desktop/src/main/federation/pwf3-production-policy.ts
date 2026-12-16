@@ -70,8 +70,20 @@ export class ProductionPolicy {
     this.refresh();
   }
 
+  // A synchronous refresh may visit many sessions. Share the disk and role
+  // reads only during that traversal, keyed by the exact policy build.
+  private snapshots?: Map<() => Pin[], Pin[]>;
+
   refresh() {
-    for (const refresh of this.listeners) refresh();
+    const outer = this.snapshots;
+    this.snapshots = new Map();
+    try {
+      for (const refresh of this.listeners) refresh();
+    } finally {
+      // A nested grant change invalidates the outer traversal's earlier view.
+      outer?.clear();
+      this.snapshots = outer;
+    }
   }
 
   build(settings: Settings, id: string, directory: string, hosts: string[], restrict: (pin: Pin) => Pin) {
@@ -79,7 +91,7 @@ export class ProductionPolicy {
     if (!state?.available || !state.encrypted || state.backend !== "safeStorage") return;
     const root = join(directory, createHash("sha256").update(id).digest("hex"));
     const path = (peer: string) => join(root, createHash("sha256").update(peer).digest("hex") + ".pin");
-    const pins = () => {
+    const readPins = (): Pin[] => {
       try {
         return readdirSync(root).filter(name => name.endsWith(".pin")).map(name => {
           const file = join(root, name);
@@ -91,6 +103,13 @@ export class ProductionPolicy {
       } catch {
         return [];
       }
+    };
+    const pins = () => {
+      const cached = this.snapshots?.get(readPins);
+      if (cached) return cached;
+      const current = readPins();
+      this.snapshots?.set(readPins, current);
+      return current;
     };
     const enroll = async (peer: Enrollment) => {
       if (peer.id === id || peer.key.length !== 32 || (peer.scopes & ~ceiling)) throw new Error("Invalid enrollment");
