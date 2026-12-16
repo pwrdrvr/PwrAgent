@@ -85,9 +85,12 @@ OpenCode forwarded PwrAgent's own text block in all three runs, and its
 title request carried the same content. The agent's prompt capabilities say
 nothing about the session's model, so PwrAgent reads the model's
 `modalities` from the config it stages for OpenCode (`supportsImage` on the
-provider model). For a model that cannot view images, the text block becomes
-`[Image attached: <name>. This model cannot view images; ask the operator to
-describe it.]`. A text-only local model that saw only `[Local image: <name>]`
+provider model). Its model options carry that as `supportsImage`, so the
+composer refuses an image for a text-only model, as it does for an agent
+advertising `prompt.image: false`. An image that still arrives (a steer,
+another surface, or a turn sent before the config resolved) gets the text
+block `[Image attached: <name>. This model cannot view images; ask the
+operator to describe it.]`. A text-only local model that saw only `[Local image: <name>]`
 spent two minutes of a turn running `find /` for the file. Transcript replay
 parses both forms. Raw captures, the stub and the runner are in the ignored
 `apps/desktop/.local/protocol-captures/opencode-text-only-image/`.

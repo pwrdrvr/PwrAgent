@@ -238,6 +238,69 @@ describe("AcpBackendAdapter.resolveImageInput", () => {
   });
 });
 
+describe("OpenCode model options", () => {
+  it("mark a text-only model so the composer refuses its images, once the staged config resolves", async () => {
+    let supportsImage: boolean | undefined;
+    const resolveOpenCodeRuntimeConfig = vi.fn(async () => ({ config: openCodeConfig(supportsImage), env: {}, providerCount: 1 }));
+    const agent = {
+      backendId: "acp:opencode",
+      registryId: "opencode",
+      name: "OpenCode",
+      distributionKind: "local",
+      installStatus: "installed",
+      runtimeCapabilities: {
+        schemaVersion: 1,
+        status: "discovered",
+        checkedAt: 1,
+        agentCapabilities: { prompt: { image: true } },
+        models: {
+          currentModelId: "flint/flint",
+          availableModels: [
+            { id: "flint/flint", label: "Flint/Flint" },
+            { id: "opencode/big-pickle", label: "OpenCode Zen/Big Pickle" },
+          ],
+        },
+      },
+    } as unknown as AcpInstalledAgentRecord;
+    const emitted: string[] = [];
+    const adapter = new AcpBackendAdapter({
+      captureStores: [],
+      discoverLocalAcpAgents: async () => [],
+      acpAgentStore: { getInstalledAgent: () => agent, listInstalledAgents: () => [agent], upsertInstalledAgent: () => {} },
+      acpSessionStore: { getSession: () => undefined, listSessions: () => [] },
+      emit: async (event) => { emitted.push(event.notification.method); },
+      handleServerRequest: async () => ({}),
+      resolveOpenCodeRuntimeConfig,
+    });
+    const imageSupport = () => Object.fromEntries(
+      (adapter.getLaunchpadOptions("acp:opencode")?.models ?? []).map((model) => [model.id, model.supportsImage]),
+    );
+    try {
+      // Before the config is known the options go out unmarked, and one
+      // background resolve starts however often they are read.
+      expect(imageSupport()).toEqual({ "flint/flint": undefined, "opencode/big-pickle": undefined });
+      expect(imageSupport()).toEqual({ "flint/flint": undefined, "opencode/big-pickle": undefined });
+      await vi.waitFor(() => expect(emitted).toEqual(["backend/providerStatus/updated"]));
+      expect(resolveOpenCodeRuntimeConfig).toHaveBeenCalledTimes(1);
+
+      // No `supports_image`: OpenCode gives the model text only. Its own
+      // catalog's models are not PwrAgent's to judge.
+      expect(imageSupport()).toEqual({ "flint/flint": false, "opencode/big-pickle": undefined });
+      const summary = (await adapter.describeInstalledBackends()).find((entry) => entry.kind === "acp:opencode");
+      expect(summary?.launchpadOptions?.models?.find((model) => model.id === "flint/flint")?.supportsImage).toBe(false);
+
+      supportsImage = true;
+      adapter.invalidateOpenCodeRuntimeConfig();
+      expect(imageSupport()["flint/flint"]).toBeUndefined();
+      await vi.waitFor(() => expect(emitted).toHaveLength(2));
+      expect(imageSupport()).toEqual({ "flint/flint": true, "opencode/big-pickle": undefined });
+      expect(resolveOpenCodeRuntimeConfig).toHaveBeenCalledTimes(2);
+    } finally {
+      await adapter.close();
+    }
+  });
+});
+
 describe("parseAcpImageLine", () => {
   it.each([
     ["[Local image: shot.png]", "shot.png"],

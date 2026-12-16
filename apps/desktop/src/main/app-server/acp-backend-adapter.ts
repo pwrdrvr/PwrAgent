@@ -181,6 +181,7 @@ import {
   formatAcpLocalImageLine,
   formatAcpUnviewableImageNotice,
   resolveAcpImageInput,
+  withOpenCodeModelImageSupport,
   type AcpImageInput,
 } from "../acp/acp-image-input";
 import {
@@ -1853,6 +1854,8 @@ export class AcpBackendAdapter {
   private openCodeConfigGeneration = 0;
   /** The config last resolved for OpenCode, for the generation it was resolved in. */
   private openCodeLaunchConfig?: { generation: number; config: OpenCodeConfigDocument | undefined };
+  /** The config generation a background resolve last started for. */
+  private openCodeConfigRefreshGeneration?: number;
 
   /**
    * Resolves OpenCode's provider config for a launch and keeps the document,
@@ -2000,12 +2003,15 @@ export class AcpBackendAdapter {
       const openCodeCatalog = agent.registryId === "opencode"
         ? this.options.resolveOpenCodeCatalogSummary?.()
         : undefined;
-      const launchpadOptions = this.withCustomModels(agent.backendId, agent.registryId === "opencode"
+      const withCustomModels = this.withCustomModels(agent.backendId, agent.registryId === "opencode"
         ? filterOpenCodeLaunchpadOptions(
             withStatus.launchpadOptions,
             openCodeCatalog?.excludedProviderIds,
           )
         : withStatus.launchpadOptions);
+      const launchpadOptions = agent.registryId === "opencode"
+        ? this.withOpenCodeImageSupport(agent.backendId, withCustomModels)
+        : withCustomModels;
       summaries.push({
         ...withStatus,
         launchpadOptions,
@@ -2955,7 +2961,10 @@ export class AcpBackendAdapter {
     );
     if (agent?.registryId === "opencode") {
       const excluded = this.options.resolveOpenCodeCatalogSummary?.().excludedProviderIds;
-      return this.withCustomModels(backend, filterOpenCodeLaunchpadOptions(options, excluded));
+      return this.withOpenCodeImageSupport(
+        backend,
+        this.withCustomModels(backend, filterOpenCodeLaunchpadOptions(options, excluded)),
+      );
     }
     return this.withCustomModels(backend, options);
   }
@@ -2994,6 +3003,45 @@ export class AcpBackendAdapter {
         return overlay?.names.length ? overlay : undefined;
       },
     };
+  }
+
+  /**
+   * Marks OpenCode's model options with image support from the config it is
+   * given. While that config is unknown or stale, the options go out as they
+   * are, the config is resolved in the background, and a provider status
+   * update tells windows to read the options again.
+   */
+  private withOpenCodeImageSupport(
+    backend: AcpBackendId,
+    options: BackendLaunchpadOptions | undefined,
+  ): BackendLaunchpadOptions | undefined {
+    if (!options?.models?.length) return options;
+    const generation = this.openCodeConfigGeneration;
+    if (this.openCodeLaunchConfig?.generation !== generation) {
+      this.refreshOpenCodeLaunchConfigInBackground(backend, generation);
+      return options;
+    }
+    return { ...options, models: withOpenCodeModelImageSupport(options.models, this.openCodeLaunchConfig.config) };
+  }
+
+  private refreshOpenCodeLaunchConfigInBackground(backend: AcpBackendId, generation: number): void {
+    // One attempt per config generation: a failed resolve is not retried
+    // until Settings changes the config again.
+    if (!this.options.resolveOpenCodeRuntimeConfig || this.openCodeConfigRefreshGeneration === generation) return;
+    this.openCodeConfigRefreshGeneration = generation;
+    void this.recordOpenCodeRuntimeConfig()
+      .then(async () => {
+        if (this.closed || this.openCodeLaunchConfig?.generation !== generation) return;
+        await this.emit({
+          backend,
+          notification: { method: "backend/providerStatus/updated", params: { backend } },
+        });
+      })
+      .catch((error: unknown) => {
+        acpBackendAdapterLog.warn("could not resolve OpenCode provider config for model image support", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
   }
 
   async readReplay(

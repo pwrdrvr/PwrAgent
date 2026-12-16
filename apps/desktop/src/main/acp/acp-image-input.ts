@@ -40,25 +40,52 @@ export function resolveAcpImageInput(params: {
   if (params.modelOption?.supportsImage === false) {
     return "unviewable";
   }
-  const model = params.model?.trim();
-  if (params.openCodeConfig && model) {
-    const slash = model.indexOf("/");
-    const providerId = slash > 0 ? model.slice(0, slash) : undefined;
-    const modelId = slash > 0 ? model.slice(slash + 1) : undefined;
-    const providers = params.openCodeConfig.provider;
-    const provider = providerId && Object.hasOwn(providers, providerId) ? providers[providerId] : undefined;
-    const entry = provider && modelId && Object.hasOwn(provider.models, modelId)
-      ? provider.models[modelId]
-      : undefined;
-    if (entry) {
-      // No `modalities` is text-only to OpenCode, the same as `["text"]`.
-      return entry.modalities?.input.includes("image") ? "viewable" : "unviewable";
-    }
+  const openCodeImage = openCodeModelSupportsImage(params.openCodeConfig, params.model);
+  if (openCodeImage !== undefined) {
+    return openCodeImage ? "viewable" : "unviewable";
   }
   if (params.modelOption?.supportsImage === true) {
     return "viewable";
   }
   return "unknown";
+}
+
+/**
+ * Whether OpenCode gives `<provider>/<model>` image input under `config`, or
+ * undefined when the config does not define that model.
+ */
+function openCodeModelSupportsImage(
+  config: OpenCodeConfigDocument | undefined,
+  model: string | undefined,
+): boolean | undefined {
+  const trimmed = model?.trim();
+  if (!config || !trimmed) return undefined;
+  const slash = trimmed.indexOf("/");
+  if (slash <= 0) return undefined;
+  const providerId = trimmed.slice(0, slash);
+  const modelId = trimmed.slice(slash + 1);
+  const provider = Object.hasOwn(config.provider, providerId) ? config.provider[providerId] : undefined;
+  const entry = provider && Object.hasOwn(provider.models, modelId) ? provider.models[modelId] : undefined;
+  // No `modalities` is text-only to OpenCode, the same as `["text"]`.
+  return entry ? entry.modalities?.input.includes("image") === true : undefined;
+}
+
+/**
+ * Marks each OpenCode model the config defines with whether it takes images,
+ * so the composer refuses an image for a text-only model the way it does for
+ * an agent without image prompts. Models the config does not define are left
+ * as they are.
+ */
+export function withOpenCodeModelImageSupport<T extends Pick<BackendModelOption, "id" | "supportsImage">>(
+  models: readonly T[],
+  config: OpenCodeConfigDocument | undefined,
+): T[] {
+  return models.map((model) => {
+    const supportsImage = openCodeModelSupportsImage(config, model.id);
+    return supportsImage === undefined || model.supportsImage === supportsImage
+      ? model
+      : { ...model, supportsImage };
+  });
 }
 
 /** The line naming an attached local image for a model that can view it. */
