@@ -1659,7 +1659,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     return providers ? acpProviderEnabledFromSnapshot(providers, registryId) : true;
   } : undefined);
   const grokHelperEnabled = () => (isAcpAgentEnabled?.("grok") ?? true)
-    && (runtimePolicy?.enabledBackends.includes("acp:grok") ?? true);
+    && (getOwnerHostServices().runtimePolicy?.enabledBackends.includes("acp:grok") ?? true);
   const acpBackend = new AcpBackendAdapter({
     ...(runtimePolicy ? { runtimePolicy } : {}),
     assertOwnerAdmission: () => ports.assertThreadOwnership(),

@@ -480,9 +480,13 @@ describe("Outpost OpenCode backend invariants", () => {
     mkdirSync(pinnedDir, { recursive: true });
     mkdirSync(decoyDir, { recursive: true });
 
-    const pinnedBin = path.join(pinnedDir, "opencode");
-    const decoyBin = path.join(decoyDir, "opencode");
-    const fakeScript = (version: string) => `#!/usr/bin/env node
+    const binName = process.platform === "win32" ? "opencode.cmd" : "opencode";
+    const pinnedBin = path.join(pinnedDir, binName);
+    const decoyBin = path.join(decoyDir, binName);
+    const fakeScript = (version: string) =>
+      process.platform === "win32"
+        ? `@echo off\r\nif "%~1"=="--version" (\r\n  echo ${version}\r\n  exit /b 0\r\n)\r\nif "%~1"=="acp" (\r\n  echo opencode acp - Agent Client Protocol\r\n  exit /b 0\r\n)\r\nexit /b 0\r\n`
+        : `#!/usr/bin/env node
 if (process.argv.includes("--version")) { console.log("${version}"); process.exit(0); }
 if (process.argv.includes("acp") && process.argv.includes("--help")) { console.log("opencode acp - Agent Client Protocol"); process.exit(0); }
 process.exit(0);

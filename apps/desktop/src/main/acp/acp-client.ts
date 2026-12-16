@@ -2663,7 +2663,7 @@ export class AcpAgentClient {
     }
     if (this.options.processExecutionMode !== undefined
       && this.options.processExecutionMode !== (params.executionMode ?? "default")) {
-      const label = this.options.agentDisplayName ?? "ACP";
+      const label = this.processExecutionModeLabel();
       throw new Error(`The ${label} process does not match the new thread's access.`);
     }
     this.assertWorkspaceAllowed([params.cwd, ...(params.additionalDirectories ?? [])]);
@@ -7259,10 +7259,18 @@ export class AcpAgentClient {
       this.options.assertSessionOwner?.(sessionId);
       const session = this.options.store.getSession(this.options.backendId, sessionId);
       if (!session || acpSessionExecutionMode(session) !== processMode) {
-        const label = this.options.agentDisplayName ?? "ACP";
+        const label = this.processExecutionModeLabel();
         throw new Error(`The ${label} process does not match the thread's applied access. Try again.`);
       }
     }
+  }
+
+  private processExecutionModeLabel(): string {
+    const configured = this.options.agentDisplayName?.trim();
+    if (configured) return configured;
+    if (this.options.backendId === "acp:grok") return "Grok";
+    if (this.options.backendId === "acp:opencode") return "OpenCode";
+    return "ACP";
   }
 
   private assertWorkspaceAllowed(directories: readonly (string | undefined)[]): void {
