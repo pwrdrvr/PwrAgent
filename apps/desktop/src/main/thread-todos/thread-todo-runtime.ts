@@ -37,7 +37,8 @@ import {
   threadTodoPlacementParent,
   threadTodoProjectIsChoosable,
 } from "@pwragent/shared/contracts/thread-todos";
-import { NAVIGATION_QUERY_MAX_PAGE_ROWS } from "@pwragent/shared/contracts/navigation";
+import { resolveThreadParentKey } from "@pwragent/shared/subthreads";
+import { buildThreadIdentityKey, NAVIGATION_QUERY_MAX_PAGE_ROWS } from "@pwragent/shared/contracts/navigation";
 import { defaultModelOption } from "@pwragent/shared/model-defaults";
 import { normalizePullRequestUrl } from "@pwragent/shared/pull-request-review";
 import { resolveThreadTodoStartAccess } from "@pwragent/shared/thread-todo-access";
@@ -50,6 +51,7 @@ import {
 } from "@pwragent/shared/contracts/thread-dependencies";
 import { threadReviewTodo } from "@pwragent/shared/contracts/thread-reviews";
 import { checkAgentAccessRequest } from "../agent-tools/agent-access-ceiling";
+import type { LegacyParentResolver } from "../agent-tools/pwragent-thread-todo-agent-tools";
 import type { PwrAgentFederationHandler } from "../agent-tools/pwragent-federation-agent-tools.js";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry.js";
 import { getMainLogger } from "../log.js";
@@ -695,7 +697,34 @@ export function installThreadTodoRuntime(params: {
       },
     };
   };
+  const loadLegacyParents = async (): Promise<LegacyParentResolver> => {
+    // Index the complete local inventory once, only for pre-backend links.
+    type Candidate = { id: string; source: AppServerBackendKind; parentThreadId?: string };
+    const byId = new Map<string, Map<string, Candidate>>();
+    for (const { id, source, federation, archivedAt } of await params.feed.loadOwners()) {
+      if (federation || archivedAt !== undefined) continue;
+      const candidates = byId.get(id) ?? new Map<string, Candidate>();
+      candidates.set(buildThreadIdentityKey(source, id), { id, source });
+      byId.set(id, candidates);
+    }
+    return (child, parentThreadId) => {
+      const candidates = byId.get(parentThreadId);
+      if (!candidates) return undefined;
+      const key = resolveThreadParentKey<Candidate>({
+        id: child.threadId, source: child.backend, parentThreadId,
+      }, candidates);
+      return key ? candidates.get(key)?.source : undefined;
+    };
+  };
+  // Batch only requests queued before the inventory starts. A later request
+  // must see new providers and newly ambiguous IDs, even while a read runs.
+  let batch: Promise<LegacyParentResolver> | undefined;
   registry.setPwrAgentThreadTodoHandler({
+    loadLegacyParentResolver: () => batch ??= Promise.resolve().then(() => {
+      batch = undefined;
+      return loadLegacyParents();
+    }),
+    readParentSnapshot: (inspect) => getDesktopOverlayStore().readThreadParentSnapshot(inspect),
     reviews: {
       record: async (identity, input) => {
         const [cwd, directory, projects] = await Promise.all([
