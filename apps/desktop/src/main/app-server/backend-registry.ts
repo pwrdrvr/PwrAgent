@@ -6254,6 +6254,15 @@ export class DesktopBackendRegistry {
     }
   }
 
+  async readMemoryThreadSummary({ backend, threadId }: { backend: AppServerBackendKind; threadId: string }) {
+    if (isAcpBackendId(backend)) {
+      const session = this.acpBackend.getSession(backend, threadId);
+      return session && this.acpBackend.sessionToThreadSummary(session);
+    }
+    if (backend === "claude") return this.claudeBackend.readThreadSummary(threadId);
+    return this.withCodexThreadClient(threadId, async (client) => client.readThreadSummary?.(threadId), undefined, false);
+  }
+
   async accessAgentMemorySettings(request: AgentMemoryRequest): Promise<AgentMemoryResult> {
     this.assertNotBootstrap("accessAgentMemorySettings");
     const { operation } = request;
@@ -6262,13 +6271,7 @@ export class DesktopBackendRegistry {
     }
     const authorize = async () => {
       await this.requireMemoryAgent(request);
-      const { backend, threadId } = request;
-      const exists = isAcpBackendId(backend)
-        ? Boolean(this.acpBackend.getSession(backend, threadId))
-        : backend === "claude"
-          ? Boolean(await this.claudeBackend.readThreadSummary(threadId))
-          : await this.withCodexThreadClient(threadId, async (client) =>
-            Boolean(await client.readThreadSummary?.(threadId)), undefined, false);
+      const exists = await this.readMemoryThreadSummary(request);
       if (!exists) throw new AgentMemoryError("forbidden", "The owner could not find this Agent thread.");
     };
     if (request.scope !== undefined) {

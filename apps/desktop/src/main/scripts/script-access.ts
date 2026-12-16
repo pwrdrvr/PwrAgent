@@ -59,6 +59,10 @@ export function scriptRequestAllowed(
       || checkAgentAccessRequest(profile.executionMode, args)))) return false;
   if (capabilities && !scriptDeclared(capabilities, name, args)) return false;
   if (role && !role.includes(name)) return false;
+  if (name === "agent_memory" && args.scope !== undefined
+    && args.action !== "list" && args.action !== "read_index" && args.action !== "read_note"
+    && !(args.action === "consolidate" && args.dryRun === true)
+    && (mode !== "full-access" || (profile?.executionMode && profile.executionMode !== "full-access"))) return false;
   if (name === EMBEDDINGS_EMBED_TOOL) return automationMcpToolAllowed(profile?.toolAllowlist, ["pwragent"], name);
   if (name !== "call_mcp_tool") return !profile?.toolAllowlist?.length || profile.toolAllowlist.includes(name);
 

@@ -55,9 +55,13 @@ export class DesktopAssignedAgents {
   }
 
   async memoryScopes(ref: TaskThread) {
-    const key = this.project(ref);
-    const cwd = key ? undefined : await this.host.resolveThreadWorkspaceCwd(ref.backend, ref.threadId);
-    return this.memory.scopes(ref, key ?? (cwd && "directory:" + cwd), (slug, project) => this.store.get(slug, project, true));
+    // A cold owner may not have listed this thread yet. Resolve one identity
+    // through the backend instead of scanning the thread inventory.
+    const thread = this.host.getCachedNavigationThread(ref) ?? await this.host.readMemoryThreadSummary(ref);
+    const primary = thread?.linkedDirectories[0];
+    const key = primary?.kind === "worktree" ? primary.path : thread?.projectKey ?? primary?.path;
+    const project = key && !key.startsWith("directory:") ? "directory:" + key : key;
+    return this.memory.scopes(ref, project, (slug, key) => this.store.get(slug, key, true));
   }
 
   private async authorize(actor: TaskActor) {

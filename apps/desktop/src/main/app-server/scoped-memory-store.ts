@@ -22,6 +22,13 @@ function invalid(message: string): never {
   throw new AgentMemoryError("invalid_arguments", message);
 }
 
+function document(key: string, id: string | undefined, value?: string) {
+  return {
+    content: sanitizeMemory(value ?? ""), exists: value !== undefined,
+    revision: digest(JSON.stringify([key, id, value])),
+  };
+}
+
 function checkRevision(expected: string | undefined, actual: string) {
   if (expected !== undefined && expected !== actual) {
     throw new AgentMemoryError("conflict", "Memory changed. Reload before saving.");
@@ -144,22 +151,26 @@ export class ScopedMemoryStore {
         const revision = digest(JSON.stringify([key, raw?.revision, changes]));
         checkRevision(args.revision, revision);
         if (!args.dryRun && changes.length) await commit(next);
-        return { content: next.index, exists: !!raw?.exists, revision, plan: { changes, applied: !args.dryRun } };
+        // A preview guards the whole scope. After apply the editor resumes
+        // ordinary index editing, so return its new per-document revision.
+        const index = document(key, undefined, next.index);
+        return { ...index, revision: args.dryRun ? revision : index.revision, plan: { changes, applied: !args.dryRun } };
       }
       const id = "noteId" in args ? args.noteId : undefined;
       const note = id ? snapshot.notes.find((n) => n.id === id) : undefined;
       const current = id ? note?.content : snapshot.index;
-      const document = (value?: string) => ({
-        content: sanitizeMemory(value ?? ""), exists: value !== undefined,
-        revision: digest(JSON.stringify([key, id, value])),
-      });
-      if (read) return document(current);
-      if ("revision" in args) checkRevision(args.revision, document(current).revision);
-      if (!operator && protectedMemory(current ?? "")) invalid("Only the operator can change protected memory.");
+      if (read) return document(key, id, current);
+      if ("revision" in args) checkRevision(args.revision, document(key, id, current).revision);
       const value = "content" in args ? args.content : undefined;
-      if (value === current) return document(current);
+      if (!operator) {
+        const markers = (content = "") => content.split("\n").filter(protectedMemory);
+        if (id ? protectedMemory(current ?? "") || protectedMemory(value ?? "")
+          : JSON.stringify(markers(current)) !== JSON.stringify(markers(value))) {
+          invalid("Only the operator can change protected memory.");
+        }
+      }
+      if (value === current) return document(key, id, current);
       if (value !== undefined) {
-        if (!operator && protectedMemory(value)) invalid("Only the operator can protect memory.");
         if (value !== sanitizeMemory(value)) invalid("Remove secrets before saving.");
         if (Buffer.byteLength(value) > (id ? AGENT_MEMORY_NOTE_BYTES : AGENT_MEMORY_INDEX_BYTES)) invalid("Memory exceeds its byte limit.");
       }
@@ -171,7 +182,7 @@ export class ScopedMemoryStore {
         }
       } else if (value !== undefined) snapshot.index = value;
       await commit(snapshot);
-      return document(value);
+      return document(key, id, value);
     });
     if (!read) this.pending.add(work);
     try { return await work; }
