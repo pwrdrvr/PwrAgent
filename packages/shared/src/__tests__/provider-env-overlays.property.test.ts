@@ -138,6 +138,62 @@ describe("provider env overlay TOML rows", () => {
   });
 });
 
+describe("parseProviderEnvOverlayTable work", () => {
+  /** The pre-linear reader: keep a row when the kept rows plus it still validate. */
+  function prefixOracle(backend: string, table: { env: unknown[]; custom_models: unknown[] }) {
+    const env: ProviderEnvEntry[] = [];
+    for (const raw of table.env) {
+      const parsed = parseProviderEnvOverlayTable(backend, { env: [raw] })?.env[0];
+      if (!parsed || env.length >= 32) continue;
+      if (validateProviderEnvEntries(backend, [...env, parsed]).length === 0) env.push(parsed);
+    }
+    const customModels: ProviderCustomModel[] = [];
+    for (const raw of table.custom_models) {
+      const parsed = parseProviderEnvOverlayTable(backend, { custom_models: [raw] })?.customModels[0];
+      if (!parsed || customModels.length >= 64) continue;
+      if (validateProviderCustomModels([...customModels, parsed]).length === 0) customModels.push(parsed);
+    }
+    return env.length || customModels.length ? { env, customModels } : undefined;
+  }
+
+  it("keeps the same rows as re-validating the kept rows for each new one", () => {
+    const rawEnv = fc.record({
+      name: fc.constantFrom("AWS_REGION", "aws_region", "PATH", "OPENAI_API_KEY", "NO_PROXY", "bad name"),
+      value: fc.constantFrom("us-east-1", "", "sk-ant-api03-abcdefghij"),
+    });
+    const rawModel = fc.record({
+      id: fc.constantFrom("model-a", "MODEL-A", "model-b", "bad id", ""),
+      context_window: fc.constantFrom(200_000, 5, undefined),
+    }).map(({ id, context_window }) => (context_window === undefined ? { id } : { id, context_window }));
+    fc.assert(fc.property(
+      fc.array(rawEnv, { maxLength: 40, size: "max" }),
+      fc.array(rawModel, { maxLength: 70, size: "max" }),
+      (env, custom_models) => {
+        expect(parseProviderEnvOverlayTable("claude", { env, custom_models })).toEqual(prefixOracle("claude", { env, custom_models }));
+      },
+    ));
+  });
+
+  // Reading re-validated the kept rows for every new row: 1,056 set
+  // insertions for 32 variables and 32 models, against 64 now.
+  it("reads a table in work linear in its rows", () => {
+    const env = Array.from({ length: 32 }, (_, i) => ({ name: `VAR_${i}`, value: "x" }));
+    const models = Array.from({ length: 64 }, (_, i) => ({ id: `model-${i}` }));
+    const add = Set.prototype.add;
+    let insertions = 0;
+    Set.prototype.add = function <T>(this: Set<T>, value: T) {
+      insertions++;
+      return add.call(this, value) as Set<T>;
+    };
+    try {
+      parseProviderEnvOverlayTable("claude", { env, custom_models: models });
+    } finally {
+      Set.prototype.add = add;
+    }
+    expect(insertions).toBeLessThanOrEqual(2 * (env.length + models.length));
+  });
+});
+
 describe("validateProviderEnvEntries", () => {
   const leakedValues = [
     "sk-ant-api03-abcdefghijkl",

@@ -15,6 +15,7 @@ import type { DesktopApi } from "../../lib/desktop-api";
 import { ApiKeyPicker } from "./ApiKeyPicker";
 import { SegmentedControl, SettingsSection } from "./SettingsLayout";
 import { providerEnvHint, providerEnvPresets } from "./provider-env-presets";
+import { appendRowKeys, displayRowKeys, removeRowKey } from "./provider-env-row-keys";
 import { useSettingsDraft } from "./useSettingsDraft";
 import { useUnsavedSettingsChanges } from "./UnsavedSettingsChanges";
 import "./provider-environment-settings.css";
@@ -113,18 +114,16 @@ export function ProviderEnvironmentSettings(props: {
   const [modelDraft, setModelDraft] = useState({ id: "", label: "", contextWindow: "" });
   const [modelError, setModelError] = useState<string>();
   const sectionRef = useRef<HTMLDivElement>(null);
-  // React keys for the rows, kept out of the saved JSON so dirty tracking
-  // compares only what is saved. A removal takes its key along, so the rows
-  // after it keep theirs (and their pickers' state).
+  // React keys for the rows (provider-env-row-keys.ts). A removal takes its
+  // key along, so the rows after it keep theirs and their pickers' state.
   const nextRowKey = useRef(0);
-  const [rowKeys, setRowKeys] = useState<number[]>([]);
-  const keyForRow = (index: number) => rowKeys[index] ?? -1 - index;
-  const withRowKeysFor = (length: number) => {
-    setRowKeys((current) => {
-      const keys = state.env.map((_, i) => current[i] ?? -1 - i);
-      while (keys.length < length) keys.push(nextRowKey.current++);
-      return keys;
-    });
+  const [storedRowKeys, setStoredRowKeys] = useState<string[]>([]);
+  const rowKeys = displayRowKeys(storedRowKeys, state.env.length);
+  const addRowKeys = (count: number) => setStoredRowKeys(appendRowKeys(rowKeys, count, () => `new-${nextRowKey.current++}`));
+  const discardDraft = () => {
+    draft.discard();
+    // The saved rows come back; their keys start over from their positions.
+    setStoredRowKeys([]);
   };
   const presets = providerEnvPresets(props.backendId);
   const baseUrl = providerEnvBaseUrl(overlay.env);
@@ -161,7 +160,7 @@ export function ProviderEnvironmentSettings(props: {
   };
 
   useUnsavedSettingsChanges(draft.dirty
-    ? { label: `${props.providerLabel} environment and models`, save: submit, discard: () => draft.discard() }
+    ? { label: `${props.providerLabel} environment and models`, save: submit, discard: discardDraft }
     : undefined);
 
   const addModel = (event: FormEvent) => {
@@ -222,7 +221,7 @@ export function ProviderEnvironmentSettings(props: {
                         apiKeyId: "",
                       }));
                     setSaved(false);
-                    withRowKeysFor(state.env.length + added.length);
+                    addRowKeys(added.length);
                     setState({ ...state, env: [...state.env, ...added] });
                   }}
                 >
@@ -250,7 +249,7 @@ export function ProviderEnvironmentSettings(props: {
                 const metaId = `provider-env-${props.backendId}-${index}-meta`;
                 const label = row.name.trim() || `variable ${index + 1}`;
                 return (
-                  <li key={keyForRow(index)} className={`provider-env__row${problem ? " provider-env__row--error" : ""}`}>
+                  <li key={rowKeys[index]} className={`provider-env__row${problem ? " provider-env__row--error" : ""}`}>
                     <input
                       aria-describedby={problem || hint ? metaId : undefined}
                       aria-invalid={problem ? "true" : undefined}
@@ -310,7 +309,7 @@ export function ProviderEnvironmentSettings(props: {
                       type="button"
                       onClick={() => {
                         setSaved(false);
-                        setRowKeys(state.env.map((_, i) => keyForRow(i)).filter((_, i) => i !== index));
+                        setStoredRowKeys(removeRowKey(rowKeys, index));
                         setState({ ...state, env: state.env.filter((_, i) => i !== index) });
                       }}
                     >
@@ -337,7 +336,7 @@ export function ProviderEnvironmentSettings(props: {
               type="button"
               onClick={() => {
                 setSaved(false);
-                withRowKeysFor(state.env.length + 1);
+                addRowKeys(1);
                 setState({ ...state, env: [...state.env, { name: "", kind: "literal", value: "", apiKeyId: "" }] });
               }}
             >
@@ -440,7 +439,7 @@ export function ProviderEnvironmentSettings(props: {
             disabled={props.saving || !draft.dirty}
             type="button"
             onClick={() => {
-              draft.discard();
+              discardDraft();
               setAttempted(false);
               setSaveError(undefined);
             }}

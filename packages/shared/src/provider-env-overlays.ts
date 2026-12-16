@@ -259,6 +259,27 @@ export function validateProviderEnvEntries(
   return problems;
 }
 
+/** A custom model's own problem, apart from duplicates. */
+function customModelProblem(model: ProviderCustomModel): Omit<ProviderCustomModelProblem, "index"> | undefined {
+  if (!model.id) return { code: "id-missing", message: "Enter the model ID the provider expects." };
+  if (!PROVIDER_CUSTOM_MODEL_ID_PATTERN.test(model.id)) {
+    return { code: "id-invalid", message: "Model IDs use letters, digits and . _ : / @ [ ] -, up to 160 characters." };
+  }
+  if (model.label !== undefined && (model.label.length > PROVIDER_CUSTOM_MODEL_LABEL_MAX_LENGTH || /[\0\r\n]/.test(model.label))) {
+    return {
+      code: "label-too-long",
+      message: `Labels are one line of at most ${PROVIDER_CUSTOM_MODEL_LABEL_MAX_LENGTH} characters.`,
+    };
+  }
+  if (model.contextWindow !== undefined && !isValidContextWindow(model.contextWindow)) {
+    return {
+      code: "context-window-invalid",
+      message: "Context window is a whole number of tokens from 1,000 to 10,000,000, or blank.",
+    };
+  }
+  return undefined;
+}
+
 export function validateProviderCustomModels(
   models: readonly ProviderCustomModel[],
 ): ProviderCustomModelProblem[] {
@@ -269,16 +290,10 @@ export function validateProviderCustomModels(
       problems.push({ index, code: "too-many", message: `Up to ${PROVIDER_CUSTOM_MODEL_MAX_COUNT} custom models.` });
       return;
     }
-    if (!model.id) {
-      problems.push({ index, code: "id-missing", message: "Enter the model ID the provider expects." });
-      return;
-    }
-    if (!PROVIDER_CUSTOM_MODEL_ID_PATTERN.test(model.id)) {
-      problems.push({
-        index,
-        code: "id-invalid",
-        message: "Model IDs use letters, digits and . _ : / @ [ ] -, up to 160 characters.",
-      });
+    // An invalid id is reported before a duplicate, as the editor shows it.
+    const own = customModelProblem(model);
+    if (own && (own.code === "id-missing" || own.code === "id-invalid")) {
+      problems.push({ index, ...own });
       return;
     }
     const key = model.id.toLowerCase();
@@ -287,21 +302,7 @@ export function validateProviderCustomModels(
       return;
     }
     seen.add(key);
-    if (model.label !== undefined && (model.label.length > PROVIDER_CUSTOM_MODEL_LABEL_MAX_LENGTH || /[\0\r\n]/.test(model.label))) {
-      problems.push({
-        index,
-        code: "label-too-long",
-        message: `Labels are one line of at most ${PROVIDER_CUSTOM_MODEL_LABEL_MAX_LENGTH} characters.`,
-      });
-      return;
-    }
-    if (model.contextWindow !== undefined && !isValidContextWindow(model.contextWindow)) {
-      problems.push({
-        index,
-        code: "context-window-invalid",
-        message: "Context window is a whole number of tokens from 1,000 to 10,000,000, or blank.",
-      });
-    }
+    if (own) problems.push({ index, ...own });
   });
   return problems;
 }
@@ -382,21 +383,29 @@ export function parseProviderEnvOverlayTable(
   table: Record<string, unknown> | undefined,
 ): ProviderEnvOverlay | undefined {
   if (!table) return undefined;
+  // Each row is checked once against the rows kept so far, so reading is
+  // linear in the rows (re-validating the kept prefix made it quadratic).
   const env: ProviderEnvEntry[] = [];
+  const envNames = new Set<string>();
   if (Array.isArray(table.env)) {
     for (const raw of table.env) {
       const entry = parseEnvRow(raw);
-      if (!entry || env.length >= PROVIDER_ENV_MAX_ENTRIES) continue;
-      if (validateProviderEnvEntries(backend, [...env, entry]).length > 0) continue;
+      if (!entry || env.length >= PROVIDER_ENV_MAX_ENTRIES || entryProblem(backend, entry)) continue;
+      const name = entry.name.toUpperCase();
+      if (envNames.has(name)) continue;
+      envNames.add(name);
       env.push(entry);
     }
   }
   const customModels: ProviderCustomModel[] = [];
+  const modelIds = new Set<string>();
   if (Array.isArray(table.custom_models)) {
     for (const raw of table.custom_models) {
       const model = parseModelRow(raw);
-      if (!model || customModels.length >= PROVIDER_CUSTOM_MODEL_MAX_COUNT) continue;
-      if (validateProviderCustomModels([...customModels, model]).length > 0) continue;
+      if (!model || customModels.length >= PROVIDER_CUSTOM_MODEL_MAX_COUNT || customModelProblem(model)) continue;
+      const id = model.id.toLowerCase();
+      if (modelIds.has(id)) continue;
+      modelIds.add(id);
       customModels.push(model);
     }
   }

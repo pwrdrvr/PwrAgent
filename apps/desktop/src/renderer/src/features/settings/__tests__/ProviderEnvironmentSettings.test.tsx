@@ -123,6 +123,25 @@ describe("ProviderEnvironmentSettings", () => {
     expect(document.activeElement).toBe(second);
   });
 
+  it("gives every row its own key after a removal is discarded", () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      renderSection({
+        claude: {
+          env: ["FIRST_VAR", "SECOND_VAR"].map((name) => ({ name, value: { kind: "literal" as const, value: "" } })),
+          customModels: [],
+        },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Remove FIRST_VAR" }));
+      fireEvent.click(screen.getByRole("button", { name: "Discard environment and models changes" }));
+      expect(screen.getAllByRole("textbox", { name: /^Name of / }).map((input) => (input as HTMLInputElement).value))
+        .toEqual(["FIRST_VAR", "SECOND_VAR"]);
+      expect(errors.mock.calls.filter(([message]) => String(message).includes("same key"))).toEqual([]);
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
   it("explains that turn keys stop working with another endpoint", () => {
     renderSection({
       claude: { env: [{ name: "ANTHROPIC_BASE_URL", value: { kind: "literal", value: "https://openrouter.ai/api" } }], customModels: [] },
