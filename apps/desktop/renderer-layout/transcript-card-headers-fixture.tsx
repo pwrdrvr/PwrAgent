@@ -38,7 +38,7 @@ export type CardHeaderScenario = {
   setupFailed: boolean;
   /** Launches on another machine, which adds the chip's remote-viewer pop-out. */
   remote: boolean;
-  /** The activity, plan, and review header text, and the turn failure's error. */
+  /** The activity, warning, plan, and review header text. */
   summary: string;
   /** How long ago the entries happened; older entries print a date too. */
   age: "today" | "yesterday" | "older";
@@ -104,10 +104,16 @@ function launch(scenario: CardHeaderScenario, id: string, occurredAt: number): T
   };
 }
 
-/** The accent-tinted card a failed turn adds to the transcript. */
-function turnFailureEntry(scenario: CardHeaderScenario, occurredAt: number) {
-  const failure: ThreadTurnFailure = { id: "failure", turnId: "failed-turn", error: scenario.summary, occurredAt };
-  return buildTurnFailureActivityEntries([failure])[0]!;
+const TURN_FAILURE_ERROR = "The model connection closed before the response finished.";
+
+/**
+ * The accent-tinted card a failed turn adds to the transcript. Other warning
+ * entries (Codex repair notices, backend warning tones) carry any summary, so
+ * its label follows the scenario like the other cards'.
+ */
+function warningEntry(scenario: CardHeaderScenario, occurredAt: number) {
+  const failure: ThreadTurnFailure = { id: "failure", turnId: "failed-turn", error: TURN_FAILURE_ERROR, occurredAt };
+  return { ...buildTurnFailureActivityEntries([failure])[0]!, summary: scenario.summary };
 }
 
 function Card(props: { kind: CardHeaderKind; children: ReactNode }) {
@@ -164,7 +170,7 @@ const fixture = {
           />
         </Card>
         <Card kind="warningActivity">
-          <TranscriptActivity entry={turnFailureEntry(scenario, createdAt)} />
+          <TranscriptActivity entry={warningEntry(scenario, createdAt)} />
         </Card>
         <Card kind="plan">
           <TranscriptPlan

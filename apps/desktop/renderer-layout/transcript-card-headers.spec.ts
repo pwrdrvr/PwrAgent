@@ -235,19 +235,38 @@ test("keeps every transcript card's time on its header row and elides long label
   expect(pageErrors).toEqual([]);
 });
 
-test("a failed turn's card passes axe on its accent tint in both themes", async ({ page }) => {
+// Every color theme repaints the tint and the text ladder, so each is audited
+// in the one scheme it renders in, as e2e/a11y.spec.ts gates them. The
+// Tangerine pair also covers both time formats.
+const WARNING_CARD_APPEARANCES: Array<{
+  theme: CardHeaderScenario["theme"];
+  colorTheme?: string;
+  ages: Array<CardHeaderScenario["age"]>;
+}> = [
+  { theme: "dark", ages: ["today", "older"] },
+  { theme: "light", ages: ["today", "older"] },
+  ...["catppuccin-mocha", "solarized-dark", "gray-dark", "blue-dark", "phosphor-dark"]
+    .map((colorTheme) => ({ theme: "dark" as const, colorTheme, ages: ["older" as const] })),
+  ...["catppuccin-latte", "solarized-light", "gray-light", "blue-light"]
+    .map((colorTheme) => ({ theme: "light" as const, colorTheme, ages: ["older" as const] })),
+];
+
+test("a failed turn's card passes axe on its accent tint in every theme", async ({ page }) => {
   // The card paints --accent-soft under its text, so a token floored only
   // against the flat surfaces can miss here: light --text-muted read 4.47:1
   // on the time.
   await open(page);
   const card = page.locator('[data-card-kind="warningActivity"]');
-  for (const theme of ["dark", "light"] as const) {
-    for (const age of ["today", "older"] as const) {
-      await test.step(`${theme}, ${age}`, async () => {
-        await page.evaluate(async (input) => {
-          window.transcriptCardHeaders.render(input);
+  for (const { theme, colorTheme, ages } of WARNING_CARD_APPEARANCES) {
+    for (const age of ages) {
+      const at = `${colorTheme ?? `tangerine-${theme}`} ${age}`;
+      await test.step(at, async () => {
+        await page.evaluate(async ({ scenario, colorTheme }) => {
+          window.transcriptCardHeaders.render(scenario);
+          if (colorTheme) document.documentElement.dataset.colorTheme = colorTheme;
+          else delete document.documentElement.dataset.colorTheme;
           await document.fonts.ready;
-        }, { ...base, theme, age, summary: "The model connection closed before the response finished." });
+        }, { scenario: { ...base, theme, age, summary: "Turn failed" }, colorTheme });
         await expect(card.locator(".transcript-activity__time")).toBeVisible();
         // Collapsed, then open on the error the operator expands to read. The
         // disclosure outlives a re-render, so set it rather than toggle it.
@@ -260,10 +279,10 @@ test("a failed turn's card passes axe on its accent tint in both themes", async 
             await expect(card.getByText("The model connection closed")).toBeVisible();
           }
           const audit = await runAxeAudit(page, '[data-card-kind="warningActivity"]');
-          expect.soft(audit.violations, `${theme} ${age} ${state}`).toEqual([]);
+          expect.soft(audit.violations, `${at} ${state}`).toEqual([]);
           expect.soft(
             audit.incomplete.filter((result) => result.id === "color-contrast"),
-            `${theme} ${age} ${state}: contrast axe could not decide`,
+            `${at} ${state}: contrast axe could not decide`,
           ).toEqual([]);
         }
       });

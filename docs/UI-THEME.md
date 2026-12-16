@@ -228,7 +228,7 @@ The light block is **not** uniformly AA-clean. These predate the accent retune a
 | `--text-subtle` `rgba(26,22,18,.43)` | 2.71:1 | 3 |
 | `--status-ok` `#2c7b3b` | 4.53:1 | 2 (marginal) |
 
-Light `--text-muted` is floored against the flat surfaces only, not the accent tints: on `--accent-soft` over white it reads 4.47:1. Text on an `--accent-soft` card reads `--text-secondary` instead, as the turn-failure card's time does (`.transcript-activity--warning`, audited in `renderer-layout/transcript-card-headers.spec.ts`).
+Light `--text-muted` is floored against the flat surfaces only, not the accent tints: on `--accent-soft` over white it reads 4.47:1. Muted text on an `--accent-soft` card reads `--text-secondary` instead (accent labels there stay `--accent-bright`), as the turn-failure card's time does (`.transcript-activity--warning`, audited in `renderer-layout/transcript-card-headers.spec.ts`).
 
 `apps/desktop/e2e/a11y.spec.ts` gates both themes across its audited surfaces (including `GetStarted`). **A green gate is not a claim about unaudited surfaces.**
 
