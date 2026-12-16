@@ -51354,6 +51354,12 @@ div.composer-error-row__toggle {
   background: var(--bg-app);
 }
 
+/* Transparent over a matched row's --accent-soft tint, where --accent
+   misses AA; --accent-bright is floored against the tint. */
+.automation-preview__item.is-match .automation-preview__use-sender {
+  color: var(--accent-bright);
+}
+
 .automation-prompt-field__label-row {
   display: flex;
   align-items: center;
