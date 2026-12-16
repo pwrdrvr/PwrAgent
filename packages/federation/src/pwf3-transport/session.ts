@@ -41,13 +41,15 @@ function uint(value: DetCbor | undefined) {
 
 const methods = new Map<string, readonly [bigint, number, number]>([
   ["collection.read", [1n, 1, 1]],
+  ["navigation.read", [1n, 1, 1]],
+  ["collection.subscribe", [1n, 1, 1]],
   ["thread.interrupt", [4n, 2, 1]],
 ]);
 
 function dataScope({ lane, frameType }: Pwf3Frame) {
   if (lane === 4) return frameType <= 2 ? 64n : 128n;
   if (lane === 5) return 512n;
-  return lane === 3 ? 1n : 0n;
+  return lane === 3 || (lane === 1 && frameType === 8) ? 1n : 0n;
 }
 
 function budget(frame: Pwf3Frame, elapsed: number) {
@@ -223,10 +225,22 @@ export class Session {
     this.send({ lane: 2, frameType: 1, streamId, flags: 0, payload });
   }
 
+  sendPeerDirDelta(payload: Uint8Array) {
+    if (this.features & Pwf3CoreFeature.CORE_PEER_DIR_DELTA) {
+      this.send({ lane: 1, frameType: 8, streamId: 0, flags: 0, payload });
+    }
+  }
+
+  private navigationAllowed(frame: Pwf3Frame) {
+    return (this.scopes & 1n) !== 0n && (this.profiles?.get(1) ?? 0) >= 1
+      && (frame.lane !== 1 || !!(this.features & Pwf3CoreFeature.CORE_PEER_DIR_DELTA));
+  }
+
   send(frame: Pwf3Frame) {
     if (this.closed || !this.tx) return;
     try {
       let required = dataScope(frame);
+      if (required === 1n && !this.navigationAllowed(frame)) return;
       if (frame.lane === 2) {
         if (frame.frameType === 1) required = this.pendingRpc.get(frame.streamId)?.required ?? 0n;
         if (frame.frameType === 2 || frame.frameType === 5) {
@@ -343,6 +357,9 @@ export class Session {
         this.expected = 0n;
         this.rx!.acceptKeyUpdate();
         break;
+      case 8:
+        void this.dispatch(frame).catch(() => this.close(protocol));
+        break;
       case 10:
         if (typeof first !== "number" && typeof first !== "bigint") throw protocol;
         this.narrow(BigInt(first));
@@ -407,7 +424,7 @@ export class Session {
     const { lane, streamId, frameType } = frame;
     if (lane !== 2) {
       const scope = dataScope(frame);
-      if (!(this.scopes & scope)) return this.close(E.ERR_SCOPE_DENIED);
+      if (!(this.scopes & scope) || (scope === 1n && !this.navigationAllowed(frame))) return this.close(E.ERR_SCOPE_DENIED);
       let task = this.dataTasks.get(scope);
       if (!task) {
         task = new AbortController();

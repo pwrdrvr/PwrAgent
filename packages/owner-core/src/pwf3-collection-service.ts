@@ -38,7 +38,7 @@ export class Pwf3CollectionService {
 
   constructor(private readonly codec: CollectionCodec, private readonly cache: NavigationBaselineLruCache) {}
 
-  read(peer: string, request: CollectionRead, sources: CollectionSources): Pwf3IpcResult<CollectionResponse> {
+  read(peer: string, request: CollectionRead, sources: CollectionSources, encodedPage?: (bytes: Uint8Array) => void): Pwf3IpcResult<CollectionResponse> {
     const { collection_id, scope_params, cursor, anchor_id, known_rev, known_baseline, page_limit = 50 } = request;
     if (!Object.values(Pwf3CollectionId).includes(collection_id)
       || !Number.isInteger(page_limit) || page_limit < 1 || page_limit > 200
@@ -150,6 +150,7 @@ export class Pwf3CollectionService {
         return { ok: true, value: { kind: "Delta", ...meta, ops } };
       }
     }
+    encodedPage?.(encoded.value.bytes);
     return { ok: true, value: { kind: "Page", ...meta, items } };
   }
 }
