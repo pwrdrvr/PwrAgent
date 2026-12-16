@@ -193,6 +193,10 @@ names available entry points (`get_pull_request`, `create_pull_request` and
 `get_forge_status`) before an agent decides whether to run a shell command.
 Search loads schemas on demand. The existing `read_tool_guide` tool serves
 the detailed workflow, including where ordinary local Git commands fit.
+The orientation ends with the bundled skill index: one line where the harness
+loads PwrAgent's skills natively, a compact listing where it cannot. Before
+changing bundled skills or how a harness receives them, read
+[bundled-agent-skills.md](bundled-agent-skills.md).
 
 Keep prompt discovery separate from access. `CAPABILITY_PROMPT_TOOLS` tracks
 names for Codex and the narrow MCP lookup. `ORIENTED_PWRAGENT_TOOLS` also

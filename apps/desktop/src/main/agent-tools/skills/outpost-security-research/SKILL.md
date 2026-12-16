@@ -1,6 +1,6 @@
 ---
 name: outpost-security-research
-description: Set up and operate a contained PwrAgent Outpost in Docker for security research with models you do not trust. The container has no network; its Codex reaches only one model through host PwrAgent's durable in-process model proxy (backed by host Secure Storage), Docker Compose keeps the Outpost and egress relay running, repositories move in and out by docker exec, and dependencies install offline. Use when asked to run research or abliterated models against code without network access, to add or migrate a model provider behind a host-owned model proxy, or to push a repository into an Outpost.
+description: Set up and operate a contained PwrAgent Outpost in Docker for security research with models you do not trust: no container network, one model reached through host PwrAgent's model proxy, repositories moved by docker exec, and offline dependency installs. Use when asked to run research or abliterated models against code without network access, to add or migrate a model provider behind the host-owned model proxy, or to push a repository into an Outpost. Not when an ordinary thread, Outpost, or sandbox with network access will do.
 ---
 
 # Outpost Security Research

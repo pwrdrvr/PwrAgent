@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import path from "node:path";
 import factoryProjectSetup from "./skills/factory-project-setup/SKILL.md?raw";
 import waitingOnWork from "./skills/waiting-on-work/SKILL.md?raw";
 import toolGuide from "./skills/tool-guide/SKILL.md?raw";
@@ -114,15 +115,39 @@ export const PWRAGENT_WORKFLOW_SKILLS = [
 ];
 
 /**
- * Skills Codex loads from disk. Codex reaches PwrAgent through dynamic tools,
- * not this MCP server, so it gets these as files under an extra skill root.
- * The workflow skills already reach it through `read_tool_guide`.
+ * Skills each harness loads from disk as its own native skills: Codex through
+ * an extra skill root, Claude Code through a local plugin, and OpenCode through
+ * a skills path. Every bundled skill goes to every harness; see
+ * docs/bundled-agent-skills.md for the rule.
  */
-export const PWRAGENT_CODEX_SKILLS = [
-  OUTPOST_SECURITY_RESEARCH_SKILL,
-  FACTORY_PROJECT_SETUP_SKILL,
-  PROVIDER_TUNING_SKILL,
-];
+export const PWRAGENT_NATIVE_SKILLS: readonly BundledSkill[] = PWRAGENT_WORKFLOW_SKILLS;
+
+/**
+ * Backends whose PwrAgent threads load the bundled skills natively. Every
+ * other agent gets `buildPwrAgentSkillListing` instead.
+ */
+const NATIVE_SKILL_BACKENDS: ReadonlySet<string> = new Set(["codex", "claude", "acp:opencode"]);
+
+export function loadsPwrAgentSkillsNatively(backend: string): boolean {
+  return NATIVE_SKILL_BACKENDS.has(backend);
+}
+
+/** The one line a harness that lists native skills itself needs. */
+export const PWRAGENT_NATIVE_SKILLS_LINE =
+  "PwrAgent's workflow skills are installed as native skills; load one when its description matches the task.";
+
+/**
+ * The skill index for a harness that cannot load skills natively: each
+ * skill's name, description and absolute SKILL.md path under `root`, where
+ * the files have been written.
+ */
+export function buildPwrAgentSkillListing(root: string, skills: readonly BundledSkill[] = PWRAGENT_NATIVE_SKILLS): string {
+  return [
+    "PwrAgent skills: read a skill's SKILL.md before acting when its description matches the task.",
+    ...skills.map((skill) =>
+      `- ${skill.name}: ${skill.entry.frontmatter.description} (${path.join(root, skill.name, "SKILL.md")})`),
+  ].join("\n");
+}
 
 // Tools-only clients can still load the same authored guidance. Keep the
 // read_tool_guide response envelope and both its text and structured surfaces.

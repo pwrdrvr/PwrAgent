@@ -41,6 +41,9 @@ import {
   type AgentMcpToolCallResponse,
 } from "./agent-tool-router.js";
 import {
+  buildPwrAgentSkillListing,
+  loadsPwrAgentSkillsNatively,
+  PWRAGENT_NATIVE_SKILLS_LINE,
   PWRAGENT_SKILLS_EXTENSION,
   PWRAGENT_WORKFLOW_SKILLS,
 } from "./pwragent-workflow-skills.js";
@@ -250,6 +253,11 @@ export type AgentToolMcpServerOptions = {
   ) => Promise<string | undefined>;
   /** Overrides AGENT_TOOL_MCP_PROGRESS_INTERVAL_MS. */
   progressIntervalMs?: number;
+  /**
+   * Writes the bundled skills to disk and returns their folder, so an agent
+   * that cannot load them natively can be told where each SKILL.md is.
+   */
+  resolveBundledSkillRoot?: () => Promise<string>;
 };
 
 export class AgentToolMcpServer implements AgentToolMcpServerLike {
@@ -309,9 +317,10 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
         if (!current || current.managedReview) return undefined;
         const catalog = await this.resolveMcpTools(current, CAPABILITY_PROMPT_TOOLS);
         const discovery = await this.resolveAcpDiscoveryTools(current, catalog);
+        const skills = await this.skillIndex(current);
         // A session can close or bind to a different thread during lookup.
         if (this.contextsByToken.get(token) !== current) return undefined;
-        return this.capabilityOrientation(current, catalog, discovery);
+        return this.capabilityOrientation(current, catalog, discovery, skills);
       },
       readTool: async (name, scope = "listed") => {
         const current = this.contextsByToken.get(token);
@@ -941,13 +950,28 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     context: AgentToolMcpClientContext,
     catalog: readonly AgentMcpTool[],
     discoveryTools: readonly AgentMcpTool[],
+    skills?: string,
   ): string | undefined {
     const search = canDeferAcpTools(discoveryTools);
     if (context.managedReview || context.taskMonitor || (context.stdioFallback && !search)) return undefined;
     return buildPwrAgentCapabilityOrientation(
       (name) => catalog.some((tool) => tool.name === name),
       context.backend === "claude" ? "claude" : context.backend === "codex" ? "codex" : search ? "acp" : "acpDirect",
+      skills,
     );
+  }
+
+  /** One line where the harness lists the bundled skills, else where each one is. */
+  private async skillIndex(context: AgentToolMcpClientContext): Promise<string | undefined> {
+    if (context.managedReview || context.taskMonitor) return undefined;
+    if (loadsPwrAgentSkillsNatively(context.backend)) return PWRAGENT_NATIVE_SKILLS_LINE;
+    try {
+      const root = await this.options.resolveBundledSkillRoot?.();
+      return root ? buildPwrAgentSkillListing(root) : undefined;
+    } catch (error) {
+      agentToolMcpLog.warn("could not write bundled skills for an agent listing", { error: String(error) });
+      return undefined;
+    }
   }
 
   /** One tool in the full allowed catalog, without checking the others. */

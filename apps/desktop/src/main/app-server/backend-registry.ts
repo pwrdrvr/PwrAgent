@@ -685,6 +685,7 @@ import {
 import { buildTokenMiserToolDefinitions } from "../agent-tools/token-miser-agent-tools";
 import { buildFileOutlineTool } from "../agent-tools/file-outline-tool";
 import { allowsForgeHint, buildPwrAgentCapabilityOrientation, CAPABILITY_PROMPT_TOOLS, CREATE_JOB_MONITOR, FILE_OUTLINE } from "../agent-tools/pwragent-capability-orientation";
+import { PWRAGENT_NATIVE_SKILLS_LINE } from "../agent-tools/pwragent-workflow-skills";
 import { VOICE_MANAGER_AGENT_NAME } from "../../shared/native-voice";
 import {
   buildPwrAgentToolSearchDefinition,
@@ -15400,6 +15401,8 @@ export class DesktopBackendRegistry {
             readAgentMemory: this.readAgentMemoryContext.bind(this, { backend: params.backend, threadId: params.threadId }),
             mcpServers,
             ...(this.subAgentMonitorService.taskMonitorForThread(params) ? { strictMcpConfig: true } : {}),
+            // A thread with PwrAgent's tools gets the skills that drive them.
+            ...(owned && !isClaudeTaskMonitor ? { pwragentSkills: true } : {}),
             // PwrAgent's server lists tools by this member's containment.
             ...(owned ? { agentToolCatalogKey: localMemberRole() } : {}),
             ...(owned && !this.subAgentMonitorService.isTaskMonitorThread(params)
@@ -21736,6 +21739,7 @@ export class DesktopBackendRegistry {
         && (name !== FILE_OUTLINE || this.fileOutlineEnabled)
         && (name !== CREATE_JOB_MONITOR || monitor === true),
       search ? "codex" : "codexDirect",
+      PWRAGENT_NATIVE_SKILLS_LINE,
     );
   }
 

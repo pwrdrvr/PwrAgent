@@ -50,9 +50,15 @@ const searchInstructions = {
   acpDirect: "Call the listed PwrAgent MCP tools directly.",
 };
 
+/**
+ * @param skills The harness-aware skill index: one line where the harness
+ * lists PwrAgent's skills natively, the compact listing where it cannot.
+ * Sent only with the workflow tools the skills drive.
+ */
 export function buildPwrAgentCapabilityOrientation(
   has: (name: string) => boolean,
   route: keyof typeof searchInstructions,
+  skills?: string,
 ): string | undefined {
   const handoff = has(HANDOFF_TASK);
   const monitor = has(CREATE_JOB_MONITOR);
@@ -70,5 +76,6 @@ export function buildPwrAgentCapabilityOrientation(
       : []),
     searchInstructions[route],
     ...(has(READ_TOOL_GUIDE) ? ["Use read_tool_guide for workflow guidance."] : []),
+    ...(skills && has(READ_TOOL_GUIDE) ? [skills] : []),
   ].join(" ");
 }

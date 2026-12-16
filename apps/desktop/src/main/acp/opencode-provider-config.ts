@@ -47,6 +47,31 @@ export const OPENCODE_OPENAI_COMPATIBLE_NPM = "@ai-sdk/openai-compatible";
 export const OPENCODE_MATHOS_DEFAULT_BASE_URL = "https://os.openmathmodel.org/v1";
 export const OPENCODE_OPENROUTER_DEFAULT_BASE_URL = "https://openrouter.ai/api/v1";
 export const OPENCODE_TOKEN_MISER_PLUGIN_FILENAME = "pwragent-token-miser-plugin.mjs";
+export const OPENCODE_SKILLS_PLUGIN_FILENAME = "pwragent-skills-plugin.mjs";
+
+/**
+ * An OpenCode plugin that adds skill folders through the `config` hook.
+ *
+ * A `skills.paths` key in the staged `OPENCODE_CONFIG` would replace the
+ * operator's own `skills.paths` from their global config, because OpenCode
+ * merges arrays by replacement (measured with OpenCode 1.19.6 and
+ * `opencode debug skill`). The hook runs on the merged configuration and
+ * appends, so the operator's and the project's skill folders stay.
+ */
+export function buildOpenCodeSkillsPluginSource(skillRoots: readonly string[]): string {
+  return `const SKILL_ROOTS = ${JSON.stringify(skillRoots)};
+
+export const PwrAgentSkills = async () => ({
+  config: async (config) => {
+    const paths = config.skills?.paths ?? [];
+    config.skills = {
+      ...config.skills,
+      paths: [...paths, ...SKILL_ROOTS.filter((root) => !paths.includes(root))],
+    };
+  },
+});
+`;
+}
 
 export function buildOpenCodeTokenMiserPluginSource(bridgeDescriptorEnvVar: string): string {
   return `import fs from "node:fs";
@@ -639,9 +664,12 @@ export async function stageOpenCodeRuntimeConfig(
       envVar: string;
       descriptorPath: string;
     };
+    /** Folders of PwrAgent's bundled skills, added by a staged plugin. */
+    skillRoots?: readonly string[];
   },
 ): Promise<StagedOpenCodeRuntimeConfig | undefined> {
-  if (!runtimeConfig && !options?.tokenMiserBridge) {
+  const skillRoots = options?.skillRoots ?? [];
+  if (!runtimeConfig && !options?.tokenMiserBridge && skillRoots.length === 0) {
     return undefined;
   }
   const baseTemp = options?.tempRoot ?? os.tmpdir();
@@ -662,6 +690,11 @@ export async function stageOpenCodeRuntimeConfig(
         { encoding: "utf8", mode: 0o600 },
       );
       plugins.push(pathToFileURL(pluginPath).href);
+    }
+    if (skillRoots.length > 0) {
+      const skillsPluginPath = path.join(directory, OPENCODE_SKILLS_PLUGIN_FILENAME);
+      await writeFile(skillsPluginPath, buildOpenCodeSkillsPluginSource(skillRoots), { encoding: "utf8", mode: 0o600 });
+      plugins.push(pathToFileURL(skillsPluginPath).href);
     }
     const configDocument: OpenCodeConfigDocument = {
       $schema: runtimeConfig?.config.$schema ?? OPENCODE_CONFIG_SCHEMA_URL,

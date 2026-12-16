@@ -476,6 +476,27 @@ describe("Claude SDK backend", () => {
     await f.backend.close();
   });
 
+  it("loads PwrAgent's skills plugin only for a turn that asks for it, and survives a failed write", async () => {
+    const f = await fixture();
+    const resolveSkillPlugin = vi.fn(async () => "/fixture/pwragent/skills");
+    const backend = f.openBackend({ ...f.backendOptions, resolveSkillPlugin });
+    const withSkills = await backend.startThread({ cwd: f.root, executionMode: "default" });
+    await backend.startTurn({ threadId: withSkills.threadId, input: [{ type: "text", text: "Hi" }], pwragentSkills: true });
+    await f.waitForTurn();
+    const without = await backend.startThread({ cwd: f.root, executionMode: "default" });
+    await backend.startTurn({ threadId: without.threadId, input: [{ type: "text", text: "Hi" }] });
+    await f.waitForTurn();
+    expect(f.queries[f.queries.length - 2].plugins).toEqual([{ type: "local", path: "/fixture/pwragent/skills" }]);
+    expect(f.queries[f.queries.length - 1].plugins).toBeUndefined();
+    expect(resolveSkillPlugin).toHaveBeenCalledTimes(1);
+
+    const failing = f.openBackend({ ...f.backendOptions, resolveSkillPlugin: async () => { throw new Error("read-only root"); } });
+    const unwritable = await failing.startThread({ cwd: f.root, executionMode: "default" });
+    await failing.startTurn({ threadId: unwritable.threadId, input: [{ type: "text", text: "Hi" }], pwragentSkills: true });
+    await f.waitForTurn();
+    expect(f.queries[f.queries.length - 1].plugins).toBeUndefined();
+  });
+
   it("lets PwrAgent's gateway and forge policy ask for their own calls when PwrAgent's server is attached", async () => {
     const f = await fixture();
     const pwragent = { type: "http" as const, url: "http://127.0.0.1:9/mcp" };

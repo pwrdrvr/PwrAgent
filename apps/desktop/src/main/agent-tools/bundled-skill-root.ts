@@ -3,12 +3,30 @@ import { realpathSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { resolvePwragentRoot } from "../profile";
-import { PWRAGENT_CODEX_SKILLS, type BundledSkill } from "./pwragent-workflow-skills";
+import { PWRAGENT_NATIVE_SKILLS, type BundledSkill } from "./pwragent-workflow-skills";
 
-/** The folder Codex scans for the skills PwrAgent ships. PwrAgent owns it. */
-export function bundledSkillRoot(pwragentRoot = resolvePwragentRoot()): string {
-  return path.join(pwragentRoot, "skills", "bundled");
+/**
+ * The Claude Code plugin that carries the bundled skills. PwrAgent owns it.
+ * Its manifest points at `bundled/`, so every harness reads the same files.
+ */
+export function bundledSkillPluginRoot(pwragentRoot = resolvePwragentRoot()): string {
+  return path.join(pwragentRoot, "skills");
 }
+
+/** The folder Codex and OpenCode scan for the skills PwrAgent ships. PwrAgent owns it. */
+export function bundledSkillRoot(pwragentRoot = resolvePwragentRoot()): string {
+  return path.join(bundledSkillPluginRoot(pwragentRoot), "bundled");
+}
+
+/** Claude Code names each skill of this plugin `pwragent:<skill>`. */
+export const BUNDLED_SKILL_PLUGIN_NAME = "pwragent";
+
+const BUNDLED_SKILL_PLUGIN_MANIFEST = `${JSON.stringify({
+  name: BUNDLED_SKILL_PLUGIN_NAME,
+  description: "Workflow skills PwrAgent ships for its own threads.",
+  author: { name: "PwrDrvr LLC" },
+  skills: "./bundled",
+}, null, 2)}\n`;
 
 /**
  * The bundled root as configured and, when a symlink is on the way, as the
@@ -63,7 +81,7 @@ async function writeIfChanged(file: string, text: string, mode: number): Promise
  */
 export async function materializeBundledSkills(
   root: string,
-  skills: readonly BundledSkill[] = PWRAGENT_CODEX_SKILLS,
+  skills: readonly BundledSkill[] = PWRAGENT_NATIVE_SKILLS,
   now = Date.now(),
 ): Promise<string> {
   await fs.mkdir(root, { recursive: true });
@@ -95,4 +113,19 @@ export async function materializeBundledSkills(
     await writeIfChanged(file, text, mode);
   }
   return root;
+}
+
+/**
+ * Writes the bundled skills and the manifest that makes `pluginRoot` a local
+ * Claude Code plugin, and returns `pluginRoot`. PwrAgent passes it to Claude
+ * Code for its own sessions only; nothing is installed for the operator's
+ * other Claude Code sessions.
+ */
+export async function materializeBundledSkillPlugin(
+  pluginRoot = bundledSkillPluginRoot(),
+  skills: readonly BundledSkill[] = PWRAGENT_NATIVE_SKILLS,
+): Promise<string> {
+  await materializeBundledSkills(path.join(pluginRoot, "bundled"), skills);
+  await writeIfChanged(path.join(pluginRoot, ".claude-plugin", "plugin.json"), BUNDLED_SKILL_PLUGIN_MANIFEST, 0o644);
+  return pluginRoot;
 }

@@ -21,9 +21,10 @@ descriptions and schemas. `tool-guide` owns the short tool selection guide.
 the same authored skill bodies for clients that can only consume tools.
 
 Desktop Codex gets PwrAgent's tools as dynamic tools. It can read the workflow
-guidance through `read_tool_guide`. PwrAgent materializes native Codex skills
-under `~/.pwragent/skills/bundled` and registers the root with the App Server.
-That native catalog currently contains `outpost-security-research`.
+guidance through `read_tool_guide`. Every bundled skill is also delivered as a
+native skill: to Codex, Claude Code and OpenCode from
+`~/.pwragent/skills/bundled`, and to other ACP agents as a listing of each
+`SKILL.md` path. See [bundled-agent-skills.md](bundled-agent-skills.md).
 
 ## Client evidence (2026-10-30)
 
@@ -46,7 +47,7 @@ The Claude row is a runtime observation at connection startup. The other rows
 are documentation/source audits, not paid model behavior tests. Absence claims
 are limited to the identified client interfaces and discovery paths; future
 agent versions or separately installed native skills can behave differently.
-PwrAgent does not install files into these agents' skill directories.
+PwrAgent does not install files into these agents' own skill directories.
 
 ### Reproduce the Claude discovery probe
 
