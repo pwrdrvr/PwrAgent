@@ -139,7 +139,8 @@ file_push_directory = ${JSON.stringify(join(home, "downloads"))}
   const legacyCapabilities = await directoryCapabilities();
   const backend = <T>(viewer: Name, owner: Name, method: string, params: unknown) =>
     call<T>(viewer, "backend", { id: ids[owner], method, params });
-  const routes = [["B", "A"], ["C", "A"], ["D", "C"], ["D", "A"], ["B", "D"], ["D", "B"]] as const;
+  const routes = [["B", "A"], ["A", "B"], ["C", "A"], ["A", "C"], ["D", "C"], ["C", "D"],
+    ["D", "A"], ["A", "D"], ["B", "D"], ["D", "B"]] as const;
 
   async function exerciseTurns(phase: string) {
     for (const [viewer, owner] of routes) {
