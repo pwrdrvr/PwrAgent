@@ -13,6 +13,7 @@ import {
 import { stripAgentMemoryChunk } from "@pwragent/shared/contracts/agent-memory";
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
 import { ACP_AGENT_ELICITATION_META_KEY } from "@pwragent/shared/mcp-elicitation-purpose";
+import { readPlanReplyDecision } from "@pwragent/shared/plan-review-replies";
 import { buildAcpAgentInstructionBlock } from "../../shared/agent-instruction-delivery.js";
 import { isAcpCompactPromptBlocks, isAcpSlashCommandPrompt } from "./acp-compact";
 import { grokAdvertisedSkill, grokListedSkills } from "./grok-skills.js";
@@ -222,6 +223,13 @@ const GROK_SKILLS_LIST_TIMEOUT_MS = 20_000;
 const ACP_REWIND_REQUEST_TIMEOUT_MS = 20_000;
 const ACP_SESSION_CLOSE_REQUEST_TIMEOUT_MS = 20_000;
 const ACP_MAX_OPEN_URL_ELICITATIONS = 64;
+/**
+ * What Grok hears when its plan is shown instead of approved. It ends the
+ * turn; the operator's reply decides what comes next.
+ */
+const GROK_PLAN_SHOWN_FEEDBACK =
+  "PwrAgent showed your plan to the user. Stop here and wait for their reply: "
+  + "they will ask you to implement it or tell you what to change.";
 /** Most sessions `closeIdleSessions` releases in one pass. */
 const ACP_IDLE_SESSION_CLOSE_LIMIT = 16;
 
@@ -4657,7 +4665,7 @@ export class AcpAgentClient {
     }
     const exitPlanMode = this.dialect.parseExitPlanModeRequest?.(method, params);
     if (exitPlanMode) {
-      return await this.handleExitPlanModeRequest(exitPlanMode, id);
+      return this.handleExitPlanModeRequest(exitPlanMode);
     }
     const dialectQuestion = this.dialect.parseUserQuestionRequest?.(method, params);
     if (dialectQuestion) {
@@ -5303,38 +5311,33 @@ export class AcpAgentClient {
     }
   }
 
-  private async handleExitPlanModeRequest(
+  /**
+   * A plan turn ends with the plan, as Claude's and Codex's do: the
+   * transcript shows it as a proposed plan (built from Grok's own plan-file
+   * edits, see `grok-exit-plan.ts`), and the operator approves or revises it
+   * by replying. Grok's request to leave plan mode is answered at once, so
+   * its turn ends instead of waiting on a card. `abandoned` also takes Grok
+   * out of plan mode (Grok 1.0.92), so the approval reply starts the work.
+   * Should Grok ask again after that reply, the request is accepted.
+   */
+  private handleExitPlanModeRequest(
     request: NonNullable<ReturnType<NonNullable<AcpDialect["parseExitPlanModeRequest"]>>>,
-    id?: JsonRpcId,
-  ): Promise<unknown> {
-    if (id == null || !this.options.onRequest) {
-      return request.formatResponse(false);
-    }
+  ): unknown {
     const sessionId = this.appSessionIdFor(request.sessionId);
-    const session = this.options.store.getSession(this.options.backendId, sessionId);
-    if (session?.approvalPolicy === "deny-all") {
-      return request.formatResponse(false);
+    return this.latestUserReplyApprovesPlan(sessionId)
+      ? request.formatResponse("accepted")
+      : request.formatResponse("abandoned", GROK_PLAN_SHOWN_FEEDBACK);
+  }
+
+  private latestUserReplyApprovesPlan(sessionId: string): boolean {
+    const entries = this.readReplay(sessionId).entries;
+    for (let index = entries.length - 1; index >= 0; index -= 1) {
+      const entry = entries[index];
+      if (entry.type === "message" && entry.role === "user") {
+        return readPlanReplyDecision(entry.text) === "approved";
+      }
     }
-    const turnId = this.activeTurns.get(sessionId)?.turnId;
-    const response = await this.askOperator(sessionId, {
-      method: "item/commandExecution/requestApproval",
-      params: {
-        threadId: sessionId,
-        ...(turnId ? { turnId } : {}),
-        ...(request.toolCallId ? { acpToolCallId: request.toolCallId } : {}),
-        requestId: String(id),
-        prompt: request.prompt,
-        reason: request.prompt,
-        acpMethod: "_x.ai/exit_plan_mode",
-        // The plan card draws the plan itself and answers with Approve, or
-        // with Request changes and the operator's notes.
-        ...(request.planSummary ? { acpPlanMarkdown: request.planSummary } : {}),
-      },
-    });
-    const feedback = typeof asRecord(response)?.feedback === "string"
-      ? String(asRecord(response)?.feedback)
-      : undefined;
-    return request.formatResponse(isApprovalGrantedResponse(response), feedback);
+    return false;
   }
 
   private async handleDialectUserQuestion(

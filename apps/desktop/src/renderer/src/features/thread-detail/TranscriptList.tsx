@@ -103,9 +103,6 @@ import { agentCommandPreview } from "./BackgroundTerminalsView";
 import type { AgentCommandsStatus, ThreadViewportState } from "../../lib/useThreadSessionState";
 import { PendingApprovalCard } from "./PendingApprovalCard";
 import {
-  planReviewApproveAction,
-  planReviewRequestChangesAction,
-  readPlanReviewRequest,
   type PlanFeedbackDraft,
   type PlanFeedbackDrafts,
   type TranscriptPlanReviewHandlers,
@@ -312,8 +309,7 @@ type TranscriptListProps = {
   onAsyncQuestionsDismissedChange?: (messageId: string, dismissed: boolean) => void;
   onExpandedWorkPhaseGroupIdsChange?: (groupIds: string[]) => void;
   onViewportChange?: (viewport?: ThreadViewportState) => void;
-  /** Resolves false when the answer did not reach the owner. */
-  onRespondToPendingRequest?: (action: PendingRequestAction) => Promise<boolean | void>;
+  onRespondToPendingRequest?: (action: PendingRequestAction) => Promise<void>;
   /** Approve, Request changes and Save for proposed plans. */
   planReview?: TranscriptPlanReviewHandlers;
   onPendingMcpInteractionChange?: (state: PendingMcpInteractionState) => void;
@@ -672,7 +668,6 @@ export function TranscriptList(props: TranscriptListProps) {
   const [draftValues] = useState(() => new Map<string, AsyncQuestionDraft[]>());
   const questionDrafts = useMemo(() => ({ scope: threadScope, values: draftValues }), [threadScope, draftValues]);
   const [highlightedMessageId, setHighlightedMessageId] = useState<string>();
-  const planReviewRequest = readPlanReviewRequest(props.pendingRequest);
   const [planDraftValues] = useState(() => new Map<string, PlanFeedbackDraft>());
   const planFeedbackDrafts = useMemo<PlanFeedbackDrafts>(() => ({
     read: (planId) => planDraftValues.get(`${threadScope}\0${planId}`),
@@ -1675,6 +1670,7 @@ export function TranscriptList(props: TranscriptListProps) {
     undoableRewind, rewindUndo, rewindMessageIds, onOpenRewind, rewindDisabledReason,
     openRewindMessageId, rewindConfirmation, forkControlFor, onForkFromHere, forkBusyMessageId,
     unreadBoundaryRowId,
+    planReviewFor, planFeedbackDrafts, props.planReview?.onSave,
   ]);
   const committedReadingRowIds = useRef<readonly string[]>([]);
   const captureSnapshot = useCallback((): ScrollSnapshot | undefined => {
@@ -2580,40 +2576,7 @@ export function TranscriptList(props: TranscriptListProps) {
               }}
             />
           ) : null}
-          {props.pendingRequest && planReviewRequest ? (
-            // Grok's request to leave plan mode is answered on the plan
-            // itself. The request is live-only, like every approval card.
-            <TranscriptPlan
-              key={planReviewRequest.requestId}
-              applications={props.applications}
-              desktopApi={props.desktopApi}
-              directoryPaths={stableDirectoryPaths}
-              entry={{
-                type: "plan",
-                id: `plan-review:${planReviewRequest.requestId}`,
-                markdown: planReviewRequest.markdown,
-                steps: [],
-              }}
-              fileViewerContext={props.fileViewerContext}
-              review={{
-                state: "pending",
-                agent: "grok",
-                busy: props.pendingRequestBusy,
-                ...(props.onRespondToPendingRequest ? {
-                  // A failed answer keeps the card, and the operator's notes, open.
-                  onApprove: async () =>
-                    await props.onRespondToPendingRequest?.(planReviewApproveAction()) !== false,
-                  onRequestChanges: async (feedback: string) =>
-                    await props.onRespondToPendingRequest?.(planReviewRequestChangesAction(feedback)) !== false,
-                } : {}),
-              }}
-              // The placeholder is not a plan: nothing to copy or save.
-              tools={planReviewRequest.hasPlan}
-              feedbackDrafts={planFeedbackDrafts}
-              onSave={props.planReview?.onSave}
-              threadLinkSource={props.threadLinkSource}
-            />
-          ) : props.pendingRequest ? (
+          {props.pendingRequest ? (
             <PendingApprovalCard
               actions={pendingRequestActions}
               applications={props.applications}

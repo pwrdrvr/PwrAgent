@@ -2541,10 +2541,6 @@ export type AppServerPendingRequestNotification = {
     acpMcpToolName?: string;
     /** Redacted, bounded invocation detail (such as formatted arguments) for an MCP tool approval. */
     acpMcpToolDetail?: string;
-    /** The ACP vendor method that raised this approval, such as Grok's `_x.ai/exit_plan_mode`. */
-    acpMethod?: string;
-    /** The plan an exit_plan_mode request carries; the transcript's plan card draws it. */
-    acpPlanMarkdown?: string;
     options?: string[];
     /** The sub-agent that asked, when the request waits on the thread that owns it. */
     subAgent?: PendingRequestSubAgentOrigin;

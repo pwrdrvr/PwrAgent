@@ -1,9 +1,8 @@
 import type {
-  AppServerPendingRequestNotification,
   AppServerThreadEntry,
   AppServerThreadPlanEntry,
 } from "@pwragent/shared/contracts/normalized-app-server";
-import type { PendingRequestAction } from "@pwragent/shared/pending-request-response";
+import { readPlanReplyDecision } from "@pwragent/shared/plan-review-replies";
 import type { SavePlanToWorkspaceResponse } from "../../../../shared/plan-workspace-save";
 import { commonTranscriptPrefixLength } from "../../lib/transcript-append";
 
@@ -18,26 +17,13 @@ import { commonTranscriptPrefixLength } from "../../lib/transcript-append";
  */
 export type PlanReviewState = "pending" | "approved" | "changes-requested" | "none";
 
-/**
- * The reply Approve sends. The transcript keeps it, so a cold reload reads
- * the same decision a live window drew.
- */
-export const PLAN_APPROVAL_TEXT = "Implement the plan.";
-
-/** The first line of the reply Request changes sends, ahead of the notes. */
-export const PLAN_REVISION_PREFIX = "Revise the plan before implementing it:";
-
-export function planRevisionText(feedback: string): string {
-  return `${PLAN_REVISION_PREFIX}\n\n${feedback.trim()}`;
-}
-
-/** The decision a user message records about the plan before it, if any. */
-export function readPlanReplyDecision(text: string): "approved" | "changes-requested" | undefined {
-  const trimmed = text.trim();
-  if (trimmed === PLAN_APPROVAL_TEXT) return "approved";
-  if (trimmed.startsWith(PLAN_REVISION_PREFIX)) return "changes-requested";
-  return undefined;
-}
+// The replies Approve and Request changes send. The owner reads them too.
+export {
+  PLAN_APPROVAL_TEXT,
+  PLAN_REVISION_PREFIX,
+  planRevisionText,
+  readPlanReplyDecision,
+} from "@pwragent/shared/plan-review-replies";
 
 /**
  * A plan the agent proposes for review: Codex's plan item, Claude's
@@ -157,54 +143,6 @@ export function createPlanReviewFolder(): (entries: readonly AppServerThreadEntr
     checkpointLength = settled;
     for (; index < entries.length; index += 1) fold = foldPlanReviewEntry(fold, entries[index]);
     return fold;
-  };
-}
-
-/** Grok's request to leave plan mode, which the plan card answers. */
-export const GROK_EXIT_PLAN_MODE_METHOD = "_x.ai/exit_plan_mode";
-
-export type PlanReviewRequest = {
-  requestId: string;
-  markdown: string;
-  /** False when Grok sent no plan and `markdown` is only the card's placeholder. */
-  hasPlan: boolean;
-};
-
-export function readPlanReviewRequest(
-  request: AppServerPendingRequestNotification | undefined,
-): PlanReviewRequest | undefined {
-  if (!request || request.params.acpMethod !== GROK_EXIT_PLAN_MODE_METHOD) return undefined;
-  const markdown = typeof request.params.acpPlanMarkdown === "string"
-    ? request.params.acpPlanMarkdown.trim()
-    : "";
-  return {
-    requestId: request.params.requestId,
-    markdown: markdown || "Grok has finished planning and is ready to start the work.",
-    hasPlan: markdown.length > 0,
-  };
-}
-
-/** Approve answers Grok's request; Grok leaves plan mode and starts. */
-export function planReviewApproveAction(): PendingRequestAction {
-  return {
-    id: "plan-review:approve",
-    label: "Approve",
-    decision: "accept",
-    style: "primary",
-    fallbackText: "1",
-    response: { decision: "accept" },
-  };
-}
-
-/** Request changes declines with the notes; Grok keeps planning. */
-export function planReviewRequestChangesAction(feedback: string): PendingRequestAction {
-  return {
-    id: "plan-review:request-changes",
-    label: "Request changes",
-    decision: "decline",
-    style: "secondary",
-    fallbackText: "2",
-    response: { decision: "decline", feedback: feedback.trim() },
   };
 }
 

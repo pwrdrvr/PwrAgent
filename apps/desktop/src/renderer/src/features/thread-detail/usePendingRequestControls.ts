@@ -70,11 +70,11 @@ export function usePendingRequestControls({
     buildResponse: () => RequestResponse,
     nextStatus?: string,
     buildImageUploads?: () => Promise<QuestionnaireAnswerImageUpload[]>,
-  ): Promise<boolean> {
+  ): Promise<void> {
     const request = { threadKey, id: requestId };
     if (!desktopApi?.submitServerRequest || !thread) {
       setError({ request, message: "Desktop bridge is missing submitServerRequest()." });
-      return false;
+      return;
     }
 
     setPendingRequestBusy(true);
@@ -93,20 +93,17 @@ export function usePendingRequestControls({
         ...(answerImageUploads?.length ? { answerImageUploads } : {}),
       });
       clearPendingRequest(requestId, nextStatus);
-      return true;
     } catch (error) {
       const rawMessage = error instanceof Error ? error.message : String(error);
       setError({ request, message: cleanComposerErrorMessage(rawMessage) || rawMessage });
-      return false;
     } finally {
       setPendingRequestBusy(false);
     }
   }
 
-  /** Resolves true once the owner took the answer; a failure shows as the request's error. */
-  async function onRespondToPendingRequest(action: PendingRequestAction): Promise<boolean> {
+  async function onRespondToPendingRequest(action: PendingRequestAction): Promise<void> {
     if (!pendingRequest) {
-      return false;
+      return;
     }
 
     const continuesTurn =
@@ -114,7 +111,7 @@ export function usePendingRequestControls({
       action.decision === "accept_for_session" ||
       action.decision === "accept_with_execpolicy_amendment" ||
       action.decision === "apply_network_policy_amendment";
-    return await submitRequest(
+    await submitRequest(
       pendingRequest.params.requestId,
       pendingRequest.params.turnId,
       () => buildPendingRequestResponse(pendingRequest, action),

@@ -15,10 +15,6 @@ import { TranscriptTime } from "./TranscriptTime";
 /** The decision controls a proposed plan carries. */
 export type TranscriptPlanReview = {
   state: PlanReviewState;
-  /** The plan answers Grok's request to leave plan mode. */
-  agent?: "grok";
-  /** An answer is on its way; the controls wait for it. */
-  busy?: boolean;
   /** Resolves false when the reply was not sent, so the card stays open. */
   onApprove?: () => Promise<boolean | void>;
   onRequestChanges?: (feedback: string) => Promise<boolean | void>;
@@ -36,8 +32,6 @@ type TranscriptPlanProps = {
   review?: TranscriptPlanReview;
   /** Saves the plan into the thread's working folder; absent for a peer's thread. */
   onSave?: (markdown: string) => Promise<SavePlanToWorkspaceResponse>;
-  /** False hides Copy and Save, as for a request that carried no plan. */
-  tools?: boolean;
   /** Keeps an unsent Request changes note when the row unmounts. */
   feedbackDrafts?: PlanFeedbackDrafts;
   threadLinkSource?: ThreadLinkSource;
@@ -78,7 +72,6 @@ export function TranscriptPlan(props: TranscriptPlanProps) {
   const onRequestChanges = review?.onRequestChanges;
   const pending = review?.state === "pending" && Boolean(onApprove && onRequestChanges);
   const stateLabel = review ? STATE_LABELS[review.state] : undefined;
-  const grok = review?.agent === "grok";
 
   const [copied, setCopied] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -88,7 +81,7 @@ export function TranscriptPlan(props: TranscriptPlanProps) {
   const [editing, setEditing] = useState(() => feedbackDrafts?.read(planId)?.editing ?? false);
   const [feedback, setFeedback] = useState(() => feedbackDrafts?.read(planId)?.text ?? "");
   const [sending, setSending] = useState<"approve" | "changes">();
-  const busy = Boolean(sending) || Boolean(review?.busy);
+  const busy = Boolean(sending);
   const feedbackId = useId();
   const feedbackRef = useRef<HTMLTextAreaElement>(null);
   const requestChangesRef = useRef<HTMLButtonElement>(null);
@@ -199,14 +192,14 @@ export function TranscriptPlan(props: TranscriptPlanProps) {
             {props.entry.steps.length > 0
               ? formatPlanSummary(completedCount, props.entry.steps.length)
               : isProposal
-                ? grok ? "Grok's plan" : "Proposed plan"
+                ? "Proposed plan"
                 : "Plan update"}
           </p>
           {props.entry.explanation ? (
             <p className="transcript-plan__explanation">{props.entry.explanation}</p>
           ) : null}
         </div>
-        {isProposal && props.tools !== false ? (
+        {isProposal ? (
           <div className="transcript-plan__aside">
             <button
               className="button button--ghost transcript-plan__tool"
@@ -312,9 +305,7 @@ export function TranscriptPlan(props: TranscriptPlanProps) {
             </button>
           </div>
           <p className="transcript-plan__hint">
-            {grok
-              ? "Grok gets your notes and keeps planning."
-              : "Your notes go back in Plan mode, so the agent revises the plan before changing anything."}
+            Your notes go back in Plan mode, so the agent revises the plan before changing anything.
           </p>
         </form>
       ) : pending ? (
@@ -344,9 +335,7 @@ export function TranscriptPlan(props: TranscriptPlanProps) {
             </button>
           </div>
           <p className="transcript-plan__hint">
-            {grok
-              ? "Grok is waiting. Approve lets it leave plan mode and start the work."
-              : "Approve starts a turn that implements this plan."}
+            Approve starts a turn that implements this plan.
           </p>
         </div>
       ) : null}
