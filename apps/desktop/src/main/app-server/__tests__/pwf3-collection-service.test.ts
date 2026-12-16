@@ -99,3 +99,20 @@ it("advances only past admitted rows when the byte budget binds before the count
   expect(service.read("local", request, sources(projectCollection([new Uint8Array(253 * 1024)], 1n))))
     .toMatchObject({ error: { code: WireErrorCode.ERR_ITEM_TOO_LARGE } });
 });
+
+it("refreshes a retained range without revisiting rows and preserves its continuation", () => {
+  const service = createCollectionService();
+  const request = { collection_id: Id.THREAD_LIST, scope_params: null, page_limit: 2 };
+  const snapshot = projectCollection(["a", "b", "c"], 1n);
+  const page = service.read("local", request, sources(snapshot));
+  if (!page.ok || page.value.kind !== "Page") throw new Error("Missing page");
+  let visits = 0;
+  const result = service.read("local", { ...request, known_baseline: page.value }, sources({
+    ...snapshot, seq: 2n, row(i) {
+      visits++;
+      return snapshot.row(i);
+    },
+  }));
+  expect(result).toMatchObject({ value: { kind: "RangeUnchanged", resume_seq: 2n, next_cursor: page.value.next_cursor } });
+  expect(visits).toBe(0);
+});

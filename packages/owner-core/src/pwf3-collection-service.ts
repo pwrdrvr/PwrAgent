@@ -77,6 +77,24 @@ export class Pwf3CollectionService {
       return { ok: true, value: { kind: "Unchanged", ...common } };
     }
 
+    const window = this.codec.encode([start, page_limit]);
+    const token = (range: Uint8Array) => createHmac("sha256", this.secret)
+      .update(scope).update(window).update(range).digest().subarray(0, 16);
+    const prior = known_baseline && token(known_baseline.range_rev).equals(known_baseline.baseline_token)
+      ? known_baseline : undefined;
+    // Cache layout: collection SHA-256, admitted count (0..200), then row
+    // hashes. Read only the header when refreshing an unchanged snapshot.
+    const key = prior && Buffer.from(prior.baseline_token).toString("hex");
+    const headerSize = 33;
+    const header = key && this.cache.get(peer, key, headerSize);
+    const continuation = (count: number) => start + count < snapshot.length
+      ? { next_cursor: mintCursor(start + count) } : {};
+    if (prior && header && Buffer.from(snapshot.revision).equals(header.subarray(0, 32))) {
+      return { ok: true, value: {
+        kind: "RangeUnchanged", ...common, range_rev: prior.range_rev, ...continuation(header[32]),
+      } };
+    }
+
     const items: DetCbor[] = [];
     const hashes: Uint8Array[] = [];
     function* rows() {
@@ -88,29 +106,25 @@ export class Pwf3CollectionService {
         yield item;
       }
     }
-    const window = this.codec.encode([start, page_limit]);
-    const token = (range: Uint8Array) => createHmac("sha256", this.secret)
-      .update(scope).update(window).update(range).digest().subarray(0, 16);
     let meta!: Metadata;
     const encoded = this.codec.page(rows(), (count) => {
       items.length = hashes.length = count;
       const range_rev = createHash("sha256").update(this.codec.encode(hashes)).digest();
       meta = {
         ...common, range_rev, baseline_token: token(range_rev), total_hint: snapshot.length,
-        ...(start + count < snapshot.length ? { next_cursor: mintCursor(start + count) } : {}),
+        ...continuation(count),
       };
       return meta;
     }, page_limit);
     if (!encoded.ok) return encoded;
-    const prior = known_baseline && token(known_baseline.range_rev).equals(known_baseline.baseline_token)
-      ? known_baseline : undefined;
+    const old = key && header && this.cache.get(peer, key)?.subarray(headerSize);
+    this.cache.set(peer, Buffer.from(meta.baseline_token).toString("hex"),
+      Buffer.concat([snapshot.revision, Uint8Array.of(items.length), ...hashes]));
     if (prior && Buffer.from(meta.range_rev).equals(prior.range_rev)) {
       return { ok: true, value: {
         kind: "RangeUnchanged", ...common, range_rev: meta.range_rev, next_cursor: meta.next_cursor,
       } };
     }
-    const old = prior && this.cache.get(peer, Buffer.from(prior.baseline_token).toString("hex"));
-    this.cache.set(peer, Buffer.from(meta.baseline_token).toString("hex"), Buffer.concat(hashes));
     // Even the worst-case operation wrappers fit when reserving 8 bytes per row.
     if (old && encoded.value.bytes.length + items.length * 8 <= 256 * 1024) {
       const slots = new Map<string, number[]>();
