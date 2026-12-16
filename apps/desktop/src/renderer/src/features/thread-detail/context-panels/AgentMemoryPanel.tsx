@@ -277,8 +277,8 @@ function MemoryEditor({ access, scope, canEdit, open }: {
   if (unavailable) {
     return (
       <div className="agent-memory-editor" aria-busy={busy}>
-        <p className="context-empty">{scopeName} memory is unavailable for this thread.</p>
-        <p className="context-list__meta">{unavailable}</p>
+        <p className="context-list__meta">{scopeName} memory is unavailable for this thread.</p>
+        <p className="context-empty">{unavailable}</p>
         <div className="agent-memory-editor__actions">
           <button className="context-list__action" type="button" disabled={busy}
             onClick={() => setAttempt((count) => count + 1)}>Try again</button>
