@@ -8536,16 +8536,25 @@ class DesktopAppServerService {
     return archived.threads.find(thread => thread.id === threadId);
   }
 
-  /** The repositories, PRs and branch a forge tool may act on for one local thread. */
-  private async resolveForgeThreadScope(backend: string, threadId: string) {
+  private async resolveForgeThreadCheckoutScope(backend: string, threadId: string) {
     if (!isAppServerBackendKind(backend)) throw new ForgeReadError("invalid_arguments", "Unknown PwrAgent backend.");
     const thread = await this.findForgeToolThread(backend, threadId);
     if (!thread) throw new ForgeReadError("thread_not_found", "Thread is not owned by this instance.");
     const overlay = await this.getOverlayStore().getThreadOverlayState({ backend, threadId });
     const directories = resolveThreadPullRequestDirectoryPaths({ linkedDirectories: [...(thread.linkedDirectories ?? []), ...(overlay?.extraLinkedDirectories ?? [])] });
     if (directories.length > 20) throw new ForgeReadError("scope_too_large", "Forge reads support up to 20 linked directories per thread.");
+    return { backend, thread, overlay, directories };
+  }
+
+  async readForgeThreadMergeDirectories(backend: AppServerBackendKind, threadId: string) {
+    return (await this.resolveForgeThreadCheckoutScope(backend, threadId)).directories;
+  }
+
+  /** The repositories, PRs and branch a forge tool may act on for one local thread. */
+  private async resolveForgeThreadScope(backend: string, threadId: string) {
+    const { backend: kind, thread, overlay, directories } = await this.resolveForgeThreadCheckoutScope(backend, threadId);
     const remotes = (await Promise.all(directories.map((cwd) => readForgeRepositoryRemotes(cwd)))).flat();
-    return { backend, thread, overlay, directories, remotes, attached: overlay?.prs ?? [], branch: thread.observedGitBranch ?? thread.gitBranch };
+    return { backend: kind, thread, overlay, directories, remotes, attached: overlay?.prs ?? [], branch: thread.observedGitBranch ?? thread.gitBranch };
   }
 
   /** The calling thread's repositories, PRs, branch and directories. */
@@ -8779,15 +8788,39 @@ class DesktopAppServerService {
     const candidates = new Map(prs.filter((pr) => !isTerminalPullRequest(pr) && pr.headSha)
       .map((pr) => [getPrStatusKey(pr), pr]));
     if (!parents.length) return [...candidates.values()];
+    const repositoryKey = ({ provider, org, repo }: Pick<PrSummary, "provider" | "org" | "repo">) => `${provider}:${org}/${repo}`.toLowerCase();
+    const merged = new Set<string>();
+    const parentsByBranch = new Map<string, PrSummary[]>();
+    for (const parent of parents) {
+      const repository = repositoryKey(parent);
+      merged.add(`${repository}#${parent.number}`);
+      if (parent.headRefName === undefined || parent.mergedAt === undefined
+        || (parent.sourceRepository && repositoryKey(parent.sourceRepository) !== repository)) continue;
+      const key = `${repository}:${parent.headRefName}`;
+      const latest = [...(parentsByBranch.get(key) ?? []), parent].sort((a, b) => b.mergedAt! - a.mergedAt!);
+      const first = latest[0]!;
+      // Keep one other MR so replayed observations cannot make a PR its own parent.
+      const second = latest.find((entry) => entry.number !== first.number);
+      parentsByBranch.set(key, second ? [first, second] : [first]);
+    }
+    const trackedChildren = new Set<string>();
+    for (const { repository, layers } of this.publishedStacks) {
+      for (let index = 1; index < layers.length; index++) {
+        const parent = layers[index - 1]?.pullRequest?.number;
+        const child = layers[index]?.pullRequest?.number;
+        if (child !== undefined && parent !== undefined && merged.has(`${repository}#${parent}`)) {
+          trackedChildren.add(`${repository}#${child}`);
+        }
+      }
+    }
     for (const { pr } of this.prStatusRegistry.values()) {
       const key = getPrStatusKey(pr);
       if (candidates.has(key) || !this.primaryPrThreadsByKey.has(key) || isTerminalPullRequest(pr) || !pr.headSha) continue;
-      const parent = parents.some((entry) => isObservedStackParent(entry, pr)
-        || this.publishedStacks.some((stack) => stack.repository === `${pr.provider}:${pr.org}/${pr.repo}`.toLowerCase()
-          && entry.provider === pr.provider && entry.org.toLowerCase() === pr.org.toLowerCase() && entry.repo.toLowerCase() === pr.repo.toLowerCase()
-          && stack.layers.some((layer, index) => layer.pullRequest?.number === pr.number
-            && stack.layers[index - 1]?.pullRequest?.number === entry.number)));
-      if (parent) candidates.set(key, pr);
+      const repository = repositoryKey(pr);
+      const possibleParents = pr.baseRefName === undefined ? undefined : parentsByBranch.get(`${repository}:${pr.baseRefName}`);
+      if (trackedChildren.has(`${repository}#${pr.number}`) || possibleParents?.some((parent) => isObservedStackParent(parent, pr))) {
+        candidates.set(key, pr);
+      }
     }
     return [...candidates.values()];
   }
@@ -17119,7 +17152,8 @@ export let appServerService: DesktopAppServerService;
 export function initializeDesktopAppServerService(): DesktopAppServerService {
   // Reads the live binding, so a service swapped in by a test answers too.
   setPullRequestBaseLookup((thread, pullRequest) => appServerService?.readThreadPullRequestBaseRef(thread, pullRequest));
-  setSharedGitLabPrFetcher(() => appServerService?.getGitLabPrFetcher());
+  setSharedGitLabPrFetcher(() => appServerService?.getGitLabPrFetcher(),
+    async ({ backend, threadId }) => await appServerService?.readForgeThreadMergeDirectories(backend, threadId));
   return appServerService ??= new DesktopAppServerService();
 }
 

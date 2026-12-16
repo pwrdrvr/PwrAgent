@@ -3,13 +3,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, inject, it, onTestFinished, vi } from "vitest";
 import { StackGit } from "@pwragent/owner-core/stacks/engine/git";
-import type { GhStack } from "@pwragent/shared/stacks/catalog";
+import type { GhStack, GhStackCatalog } from "@pwragent/shared/stacks/catalog";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
+import { mergeForgePullRequest, setSharedGitLabPrFetcher } from "../pr-status/forge-thread-pull-request-merge";
 import type { GitLabPrFetcher } from "../pr-status/gitlab-pr-fetcher";
+import { stackPublishRemote } from "../stacks/forge-stack-publish";
 import { assertGitLabStackMergeAllowed } from "../stacks/gitlab-stack-merge";
 import { GitLabStackPublisher } from "../stacks/gitlab-stack-publish";
 import { GhStackCatalogStore, stackGitRunner } from "../stacks/stack-engine-ports";
 import { StackOperationsService } from "../stacks/stack-operations-service";
+import * as stackReader from "../stacks/stack-reader";
 import { resetDesktopOverlayStoreForTests, setDesktopOverlayStoreForTests } from "../storage/desktop-overlay-store";
 import { SqliteOverlayStore } from "../storage/overlay-store-sqlite";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
@@ -23,7 +26,13 @@ const sample = (iid: number, branch: string, base: string, head: string) => ({
   iid, state: "opened", source_branch: branch, target_branch: base, sha: head, project_id: 7, source_project_id: 7, target_project_id: 7,
 });
 
-it("retries a GitLab link after a rejected leased push and advances it after a squash merge", async () => {
+const replayScenarios = [
+  ["independent upper and unnumbered tail", false, "main"],
+  ["advanced lower and upper targeting trunk", true, "main"],
+  ["advanced lower and upper targeting lower", true, "lower"],
+] as const;
+
+it.each(replayScenarios)("replays only the upper changes and can retry publication (%s)", async (_scenario, lowerAdvanced, initialBase) => {
   const parentDir = await realpath(await mkdtemp(join(tmpdir(), "pwragent-gitlab-stack-")));
   const cwd = join(parentDir, "workspace");
   const bare = join(parentDir, "remote.git");
@@ -43,24 +52,30 @@ it("retries a GitLab link after a rejected leased push and advances it after a s
   await git.output(["config", "user.email", "fixture@example.invalid"]);
   await git.output(["config", "user.name", "Fixture"]);
   await git.output(["config", "commit.gpgSign", "false"]);
-  const commit = async (file: string) => {
-    await writeFile(join(cwd, `${file}.txt`), `${file}\n`);
+  const commit = async (file: string, content = file) => {
+    await writeFile(join(cwd, `${file}.txt`), `${content}\n`);
     await git.output(["add", `${file}.txt`]);
     await git.output(["commit", "-m", file]);
   };
   await commit("trunk");
+  const trunk = (await git.tip("main"))!;
   await git.output(["switch", "-c", "lower"]);
-  await commit("lower");
-  await git.output(["switch", "-c", "upper", "main"]);
+  await commit("trunk", "lower first edit");
+  await git.output(["switch", "-c", "upper", lowerAdvanced ? "lower" : "main"]);
   await commit("upper");
   const original = (await git.tip("upper"))!;
+  if (lowerAdvanced) {
+    await git.output(["switch", "lower"]);
+    await commit("trunk", "lower second edit");
+    await git.output(["switch", "upper"]);
+  }
   const lower = (await git.tip("lower"))!;
   await git.output(["push", bare, "main", "lower", "upper"]);
   await git.output(["remote", "add", "origin", "https://gitlab.com/fixture/subgroup/stack.git"]);
 
   let rejected = false;
   let lowerIntegration: string | undefined;
-  let upperBase = "main";
+  let upperBase: string = initialBase;
   const retargets: string[] = [];
   const leases: string[][] = [];
   const run = stackGitRunner.run;
@@ -86,7 +101,7 @@ it("retries a GitLab link after a rejected leased push and advances it after a s
       switch (path) {
         case root: return { id: 7, default_branch: "main" } as T;
         case `${root}/merge_requests/1`: return {
-          ...sample(1, "lower", "main", lower),
+          ...sample(1, "lower", "main", (await remote.tip("lower"))!),
           ...(lowerIntegration && { state: "merged", squash_commit_sha: lowerIntegration }),
         } as T;
         case `${root}/merge_requests/2`: return sample(2, "upper", upperBase, (await remote.tip("upper"))!) as T;
@@ -120,15 +135,37 @@ it("retries a GitLab link after a rejected leased push and advances it after a s
     await service.verifyPublishHead(request, "upper", original, link);
     return { ...request, link, readGate: async () => undefined, readTarget: publisher.target(link) };
   };
+  const commonDir = join(cwd, ".git");
+  const store = new GhStackCatalogStore();
+  if (!lowerAdvanced) {
+    const stack = { trunk: { branch: "main", head: trunk }, branches: [{ branch: "lower", head: lower, base: trunk }] };
+    const catalog: GhStackCatalog = { schemaVersion: 1, repository: "gitlab.com:fixture/subgroup/stack", stacks: [stack] };
+    const wrong = { ...stack, branches: [{ ...stack.branches[0]!, pullRequest: { number: 9 } }] };
+    await store.writeIfUnchanged(commonDir, { ...catalog, stacks: [wrong] }, "");
+    await expect(service.publish(await linkRequest(), registry)).rejects.toMatchObject({ code: "ambiguous_layer" });
+    await store.writeIfUnchanged(commonDir, { ...catalog, stacks: [stack] }, (await store.read(commonDir)).sha256);
+  }
   await expect(service.publish(await linkRequest(), registry)).rejects.toThrow("Fixture rejected the first push");
   const replayed = (await git.tip("upper"))!;
   expect(replayed).not.toBe(original);
   expect(await remote.tip("upper")).toBe(original);
   expect(await git.tip("lower")).toBe(lower);
   await expect(service.publish(await linkRequest(), registry)).resolves.toEqual({ head: replayed, pushed: true, base: "lower" });
-  expect(retargets).toEqual(["lower"]);
+  expect(retargets).toEqual(initialBase === "lower" ? [] : ["lower"]);
   expect(leases).toEqual(Array.from({ length: 2 }, () => [`--force-with-lease=refs/heads/upper:${original}`]));
   expect((await remote.output(["log", "--format=%s", "lower..upper"])).trim()).toBe("upper");
+
+  if (initialBase === "lower") {
+    await git.output(["switch", "lower"]);
+    await commit("bottom-repair");
+    const repaired = (await git.tip("lower"))!;
+    const layer = { branch: "lower", parent: "main", health: "needs_push", role: "layer" } as const;
+    const stack = { key: "fixture", name: "lower", repository: "gitlab.com:fixture/subgroup/stack", inferred: false, trunk: "main", layers: [] };
+    await expect(service.publish({ ...request, number: 1, expectedHead: lower, readGate: async () => ({ layer, stack }),
+      readTarget: publisher.target() }, registry)).resolves.toEqual({ head: repaired, pushed: true, base: "main" });
+    expect(await remote.tip("lower")).toBe(repaired);
+    expect(leases.at(-1)).toEqual([`--force-with-lease=refs/heads/lower:${lower}`]);
+  }
 
   await git.output(["switch", "main"]);
   await git.output(["merge", "--squash", "lower"]);
@@ -139,9 +176,10 @@ it("retries a GitLab link after a rejected leased push and advances it after a s
   const layer = { branch: "upper", parent: "lower", health: "parent_merged", role: "layer" } as const;
   const stack = { key: "fixture", name: "lower", repository: "gitlab.com:fixture/subgroup/stack", inferred: false, trunk: "main", layers: [] };
   const result = await service.publish({ ...request, expectedHead: replayed,
-    readGate: async () => ({ layer, stack }), readTarget: publisher.target() }, registry);
+    readGate: async () => ({ layer, stack: { ...stack, layers: [{ branch: "lower", parent: "main", health: "in_sync",
+      role: "layer", pullRequest: { number: 1 } }, layer] } }), readTarget: publisher.target() }, registry);
   expect(result).toEqual({ head: await remote.tip("upper"), pushed: true, base: "main" });
-  expect(retargets).toEqual(["lower", "main"]);
+  expect(retargets).toEqual(initialBase === "lower" ? ["main"] : ["lower", "main"]);
   expect(leases.at(-1)).toEqual([`--force-with-lease=refs/heads/upper:${replayed}`]);
   expect((await remote.output(["log", "--format=%s", "main..upper"])).trim()).toBe("upper");
   await expect(new GhStackCatalogStore().read(join(cwd, ".git"))).resolves.toMatchObject({ catalog: { stacks: [{ branches: [
@@ -156,6 +194,79 @@ const lowerSha = "b".repeat(40);
 const tracked: GhStack = { trunk: { branch: "main" }, branches: [
   { branch: "lower", pullRequest: { number: 1 } }, { branch: "upper", pullRequest: { number: 2 } },
 ] };
+
+it("blocks an operator merge when the upper MR is tracked in a secondary checkout", async () => {
+  const catalog: GhStackCatalog = { schemaVersion: 1, repository: "gitlab.com:fixture/subgroup/stack", stacks: [tracked] };
+  const primary = "/fixture/primary";
+  const secondary = "/fixture/secondary";
+  const catalogs = vi.spyOn(stackReader, "readLiveStackCatalogs").mockImplementation(async (dirs) =>
+    dirs.includes(secondary) ? [{ status: "ok", catalog }] : []);
+  const mergeMergeRequest = vi.fn(async (params: { stackCatalogs?: Parameters<typeof assertGitLabStackMergeAllowed>[3] }) => {
+    await assertGitLabStackMergeAllowed(repository, 2, sample(2, "upper", "main", upperSha), params.stackCatalogs ?? [],
+      async (route) => route.includes("?") ? [] : sample(1, "lower", "main", lowerSha));
+    return { summary: "Merged" };
+  });
+  const thread = { backend: actor.backend, threadId: actor.threadId };
+  const readDirectories = vi.fn(async () => [primary, secondary]);
+  setSharedGitLabPrFetcher(() => ({ mergeMergeRequest }) as unknown as GitLabPrFetcher, readDirectories);
+  onTestFinished(() => {
+    setSharedGitLabPrFetcher(undefined);
+    catalogs.mockRestore();
+  });
+  await expect(mergeForgePullRequest({ cwd: primary, thread, method: "merge", checkStackOrder: true,
+    pullRequest: "https://gitlab.com/fixture/subgroup/stack/-/merge_requests/2" })).rejects.toMatchObject({ code: "stack_parent_open" });
+  expect(readDirectories).toHaveBeenCalledWith(thread);
+});
+
+it("rechecks a bottom layer against trunk without reading or updating a parent MR", async () => {
+  let base = "main";
+  const readApi = vi.fn(async (_host: string, path: string) => {
+    expect(path).toBe(`${root}/merge_requests/1`);
+    return sample(1, "lower", base, lowerSha);
+  });
+  const writeApi = vi.fn();
+  const publisher = new GitLabStackPublisher(repository, { readApi: readApi as GitLabPrFetcher["readApi"], writeApi });
+  const target = await publisher.target()(tracked, 0, 1, undefined, lowerSha);
+  await expect(target.retarget()).resolves.toBeUndefined();
+  base = "unrelated";
+  await expect(target.retarget()).rejects.toMatchObject({ code: "stale_plan" });
+  await expect(publisher.target()(tracked, 0, 1, undefined, lowerSha)).rejects.toMatchObject({ code: "stale_plan" });
+  expect(writeApi).not.toHaveBeenCalled();
+});
+
+it("verifies both effective SSH destinations for a GitLab subgroup", async () => {
+  let push = "ssh://git@push-alias/fixture/subgroup/stack.git";
+  const git = new StackGit({ run: async (_cwd, args) => ({
+    stdout: args.length === 1 ? "origin\n" : args.includes("--push") ? push : "git@fetch-alias:fixture/subgroup/stack.git",
+    stderr: "", exitCode: 0,
+  }) }, "/fixture");
+  const resolve = vi.fn(async (host: string) => host.endsWith("-alias") ? "gitlab.com" : host);
+  await expect(stackPublishRemote(git, repository, resolve)).resolves.toBe("origin");
+  expect(resolve.mock.calls).toEqual([["fetch-alias"], ["push-alias"]]);
+  for (const wrong of ["git@other.example:fixture/subgroup/stack.git", "git@push-alias:fixture/other/stack.git",
+    "git@push-alias:fixture/subgroup/stack.git\ngit@other.example:fixture/subgroup/stack.git"]) {
+    push = wrong;
+    await expect(stackPublishRemote(git, repository, resolve)).rejects.toMatchObject({ code: "ambiguous_repository" });
+  }
+});
+
+it.each(["merged", "opened", "fork", "wrong target", "ambiguous"])(
+  "requires unique, same-project branch and target evidence for an unnumbered lower layer (%s)", async (evidence) => {
+    const stack = { ...tracked, branches: [{ branch: "lower" }, tracked.branches[1]!] };
+    const catalog: GhStackCatalog = { schemaVersion: 1, repository: "gitlab.com:fixture/subgroup/stack", stacks: [stack] };
+    const row = { ...sample(1, "lower", "main", lowerSha), state: evidence === "opened" ? "opened" : "merged",
+      ...(evidence === "fork" && { source_project_id: 8 }), ...(evidence === "wrong target" && { target_branch: "other" }) };
+    const check = assertGitLabStackMergeAllowed(repository, 2, sample(2, "upper", "main", upperSha), [catalog], async (path) => {
+      if (path.startsWith("/merge_requests?")) {
+        expect(new URLSearchParams(path.split("?")[1]).get("source_branch")).toBe("lower");
+        return evidence === "ambiguous" ? [row, { ...row, iid: 3 }] : [row];
+      }
+      expect(path).toBe("/merge_requests/1");
+      return row;
+    });
+    if (evidence === "merged") await expect(check).resolves.toBeUndefined();
+    else await expect(check).rejects.toMatchObject({ code: "stack_parent_open" });
+  });
 
 it("accepts matching source and target project IDs when GitLab omits project_id", async () => {
   const api = {
@@ -189,8 +300,8 @@ it.each([
 });
 
 it.each(["opened", "merged"])("requires the tracked lower MR to merge even after the upper targets trunk (%s)", async (state) => {
-  const catalog = { schemaVersion: 1, repository: "gitlab.com:fixture/subgroup/stack", stacks: [tracked] } as const;
-  const check = assertGitLabStackMergeAllowed(repository, 2, sample(2, "upper", "main", upperSha), [{ ...catalog, stacks: [tracked] }],
+  const catalog: GhStackCatalog = { schemaVersion: 1, repository: "gitlab.com:fixture/subgroup/stack", stacks: [tracked] };
+  const check = assertGitLabStackMergeAllowed(repository, 2, sample(2, "upper", "main", upperSha), [catalog],
     async (path) => {
       expect(path).toBe("/merge_requests/1");
       return { ...sample(1, "lower", "main", lowerSha), state };

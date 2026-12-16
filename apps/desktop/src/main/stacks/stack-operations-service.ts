@@ -131,7 +131,8 @@ async function planStackLink(git: StackGit, catalog: GhStackCatalog, repoKey: st
     const index = occupied.branches.findIndex(({ branch }) => branch === link.childBranch);
     const previous = occupied.branches[index - 1];
     if (occupied.trunk.branch !== link.trunk || previous?.branch !== link.parentBranch
-      || previous.pullRequest?.number !== link.parentNumber || occupied.branches[index]?.pullRequest?.number !== number) {
+      || (previous.pullRequest && previous.pullRequest.number !== link.parentNumber)
+      || occupied.branches[index]?.pullRequest?.number !== number) {
       throw new ForgeReadError("ambiguous_layer", "The upper branch already belongs to a different tracked stack.");
     }
     return undefined;
@@ -141,18 +142,21 @@ async function planStackLink(git: StackGit, catalog: GhStackCatalog, repoKey: st
   if (tracked) {
     const tail = tracked.branches.at(-1);
     const tailBase = tracked.branches.at(-2)?.branch ?? link.trunk;
-    if (tracked.trunk.branch !== link.trunk || tail?.branch !== link.parentBranch || tail.pullRequest?.number !== link.parentNumber
+    if (tracked.trunk.branch !== link.trunk || tail?.branch !== link.parentBranch
+      || (tail.pullRequest && tail.pullRequest.number !== link.parentNumber)
       || (link.parentBase !== tailBase && !(link.parentBase === link.trunk && tracked.branches.slice(0, -1).every((layer) => layer.pullRequest?.merged)))) {
       throw new ForgeReadError("ambiguous_layer", "Add the upper merge request above the last layer of the tracked stack.");
     }
   } else if (link.parentBase !== link.trunk) {
     throw new ForgeReadError("ambiguous_layer", "Adopt the lower merge request's existing stack before extending it.");
   }
-  const onParent = await git.ancestor(parent, tip);
-  if (link.childBase === link.parentBranch && !onParent) {
-    throw new ForgeReadError("stale_plan", "The upper MR already targets the lower branch, but its local replay boundary could not be verified.");
+  // Lower may have advanced since upper forked. A trunk comparison would
+  // include inherited lower-layer commits in the replay range.
+  const common = await git.run(["merge-base", "--all", parent, tip]);
+  const base = common.stdout.trim();
+  if (common.exitCode !== 0 || !isOid(base)) {
+    throw new ForgeReadError("stale_plan", "Could not verify a single replay boundary for the two GitLab layers.");
   }
-  const base = onParent ? parent : (await git.output(["merge-base", trunkTip, tip])).trim();
   const stack = tracked ? structuredClone(tracked) : {
     trunk: { branch: link.trunk, head: trunkTip },
     branches: [{ branch: link.parentBranch, head: parent, base: (await git.output(["merge-base", trunkTip, parent])).trim(),
@@ -348,7 +352,7 @@ export class StackOperationsService {
         if (!stack) throw new Error("Stack moved before publishing");
         const index = stack.branches.findIndex(({ branch }) => branch === branchName);
         const branch = stack.branches[index]!;
-        const observedParent = current?.stack.layers[index - 1]?.pullRequest?.number;
+        const observedParent = link?.parentNumber ?? current?.stack.layers[index - 1]?.pullRequest?.number;
         const target = await readTarget(stack, index, number, observedParent, request.expectedHead);
         const { remoteHead, merged } = target;
         if (layer?.health === "parent_merged" && !merged) throw new Error("The parent merge could not be verified");

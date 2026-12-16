@@ -8,16 +8,20 @@ import type { ThreadPullRequestMergeResult } from "./thread-pull-request-merge";
 import { readLiveStackCatalogs } from "../stacks/stack-reader";
 
 type SharedGitLabPrFetcherReader = () => GitLabPrFetcher | undefined;
+type ReadMergeDirectories = (thread: ThreadPullRequestMergeTarget) => Promise<readonly string[] | undefined>;
 
 let readSharedGitLabPrFetcher: SharedGitLabPrFetcherReader | undefined;
+let readMergeDirectories: ReadMergeDirectories | undefined;
 
 /**
  * Share the owner's live `GitLabPrFetcher` with PR-card and to-do merges so
  * they reuse its cached project settings (`merge_trains_enabled`,
  * `squash_option`), `glab` discovery, cooldowns, and request slots.
  */
-export function setSharedGitLabPrFetcher(reader: SharedGitLabPrFetcherReader | undefined): void {
+export function setSharedGitLabPrFetcher(reader: SharedGitLabPrFetcherReader | undefined,
+  directories?: ReadMergeDirectories): void {
   readSharedGitLabPrFetcher = reader;
+  readMergeDirectories = directories;
 }
 
 export async function mergeForgePullRequest(params: {
@@ -36,8 +40,11 @@ export async function mergeForgePullRequest(params: {
   const reference = parsePullRequestReferenceUrl(params.pullRequest);
   if (reference?.kind === "gitlab") {
     const gitlab = readSharedGitLabPrFetcher?.() ?? new GitLabPrFetcher();
-    const stackEvidence = params.checkStackOrder && params.cwd
-      ? await readLiveStackCatalogs([params.cwd], undefined, "merge-preflight") : [];
+    const directories = params.checkStackOrder && params.thread
+      ? await readMergeDirectories?.(params.thread) : params.cwd ? [params.cwd] : [];
+    if (!directories) throw new ForgeReadError("unavailable", "Could not verify linked checkouts for the merge.");
+    const stackEvidence = params.checkStackOrder
+      ? await readLiveStackCatalogs(directories, undefined, "merge-preflight") : [];
     if (stackEvidence.some(({ status }) => status === "unavailable")) {
       throw new ForgeReadError("unavailable", "Could not verify local stack evidence. Retry the merge when the checkout is available.");
     }

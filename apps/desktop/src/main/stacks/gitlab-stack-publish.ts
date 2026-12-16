@@ -76,40 +76,59 @@ export class GitLabStackPublisher {
   target(link?: StackLinkEvidence): ReadStackPublishTarget {
     return async (stack, index, number, observedParent, expectedHead): Promise<StackPublishTarget> => {
       const branch = stack.branches[index];
+      if (!branch) return stale("The GitLab layer is no longer tracked.");
+      const trunk = stack.trunk.branch;
       const parentBranch = stack.branches[index - 1];
       const parentNumber = parentBranch?.pullRequest?.number ?? observedParent;
-      if (!branch || !parentBranch || !parentNumber || parentNumber === number) return stale("This GitLab layer needs a tracked parent MR.");
-      const [child, parent] = await Promise.all([this.read(number), this.read(parentNumber)]);
-      const trunk = stack.trunk.branch;
+      if ((index !== 0 || link) && (!parentBranch || !parentNumber || parentNumber === number)) {
+        return stale("This GitLab layer needs a tracked parent MR.");
+      }
+      const [child, parent] = await Promise.all([this.read(number), parentBranch && parentNumber ? this.read(parentNumber) : undefined]);
+      const checkChild = (current: MergeRequest, head: string, bases: readonly string[]) => {
+        if (current.state !== "open" || current.project !== child.project || current.branch !== branch.branch
+          || current.head !== head || !bases.includes(current.base)) {
+          return stale(`GitLab merge request !${number} changed during stack publication.`);
+        }
+      };
+      const verifyPublished = async (head: string, base: string) => {
+        const verified = await this.read(number);
+        if (head !== child.head && verified.head === child.head && verified.base === base) {
+          throw new ForgeReadError("unavailable", `The push completed, but GitLab has not reported the new head of !${number} yet. Read the MR before retrying.`);
+        }
+        checkChild(verified, head, [base]);
+        return base;
+      };
+      if (!parent) {
+        checkChild(child, expectedHead ?? child.head, [trunk]);
+        return {
+          remoteHead: child.head,
+          retarget: async () => checkChild(await this.read(number), child.head, [trunk]),
+          verifyPublished: async (head) => await verifyPublished(head, trunk),
+        };
+      }
       const merged = parent.state === "merged" && parent.base === trunk
-        ? { number: parentNumber, head: parent.head, commit: parent.integration } : undefined;
+        ? { number: parent.number, head: parent.head, commit: parent.integration } : undefined;
       const oldBase = link?.childBase ?? parent.branch;
       const newBase = merged ? trunk : parent.branch;
       const lowerBase = stack.branches[index - 2]?.branch ?? trunk;
       const lowerAtTrunk = parent.base === trunk && stack.branches.slice(0, index - 1).every((layer) => layer.pullRequest?.merged);
       if (child.state !== "open" || child.branch !== branch.branch || (expectedHead && child.head !== expectedHead)
-        || parent.project !== child.project || parent.branch !== parentBranch.branch || (parent.state === "merged" && !merged)
+        || parent.project !== child.project || parent.branch !== parentBranch?.branch || (parent.state === "merged" && !merged)
         || (!link && !merged && parent.base !== lowerBase && !lowerAtTrunk)
         || (link && (child.base !== link.childBase || parent.state !== "open" || parent.head !== link.parentHead || parent.base !== link.parentBase))
         || (child.base !== oldBase && child.base !== newBase)) {
-        return stale(`GitLab stack evidence changed for !${number} or !${parentNumber} before publication.`);
+        return stale(`GitLab stack evidence changed for !${number} or !${parent.number} before publication.`);
       }
-      const checkChild = (current: MergeRequest, head: string, bases: readonly string[]) => {
-        if (current.state !== "open" || current.project !== child.project || current.branch !== child.branch
-          || current.head !== head || !bases.includes(current.base)) {
-          return stale(`GitLab merge request !${number} changed during stack publication.`);
-        }
-      };
       return {
         remoteHead: child.head,
         merged,
         parentHead: merged ? undefined : parent.head,
         retarget: async () => {
-          const [fresh, lower] = await Promise.all([this.read(number), this.read(parentNumber)]);
+          const [fresh, lower] = await Promise.all([this.read(number), this.read(parent.number)]);
           checkChild(fresh, child.head, [oldBase, newBase]);
           if (lower.project !== parent.project || lower.state !== parent.state || lower.branch !== parent.branch
             || lower.base !== parent.base || lower.head !== parent.head || lower.integration !== parent.integration) {
-            return stale(`GitLab parent merge request !${parentNumber} changed before publication.`);
+            return stale(`GitLab parent merge request !${parent.number} changed before publication.`);
           }
           if (fresh.base !== newBase) {
             this.signal?.throwIfAborted();
@@ -119,14 +138,7 @@ export class GitLabStackPublisher {
             checkChild(updated, child.head, [newBase]);
           }
         },
-        verifyPublished: async (head) => {
-          const verified = await this.read(number);
-          if (head !== child.head && verified.head === child.head && verified.base === newBase) {
-            throw new ForgeReadError("unavailable", `The push completed, but GitLab has not reported the new head of !${number} yet. Read the MR before retrying.`);
-          }
-          checkChild(verified, head, [newBase]);
-          return newBase;
-        },
+        verifyPublished: async (head) => await verifyPublished(head, newBase),
       };
     };
   }

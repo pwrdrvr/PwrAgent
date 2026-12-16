@@ -1,7 +1,7 @@
 import { branchRef, isOid, type StackGit } from "@pwragent/owner-core/stacks/engine/git";
 import type { GhStack } from "@pwragent/shared/stacks/catalog";
 import type { ForgeCiClient } from "../pr-status/forge-ci-client";
-import { parseForgeRemote, parseGitHubRemote } from "../pr-status/git-remote";
+import { createScopedSshResolver, parseGitHubRemote, resolveForgeRemoteUrl } from "../pr-status/git-remote";
 import { ForgeReadError, type ForgeRepository } from "../pr-status/forge-tool-contract";
 import type { GithubStackPull } from "./github-stack-evidence";
 
@@ -32,13 +32,16 @@ export async function readGithubStackPublishHead(
   return head;
 }
 
-export async function stackPublishRemote(git: StackGit, repository: ForgeRepository): Promise<string> {
-  const matches = (url: string) => {
+export async function stackPublishRemote(git: StackGit, repository: ForgeRepository,
+  resolveSsh?: Parameters<typeof createScopedSshResolver>[0]): Promise<string> {
+  const resolve = createScopedSshResolver(resolveSsh);
+  const matches = async (url: string) => {
     if (/[\r\n]/.test(url)) return false;
-    const parsed = repository.provider === "gitlab" ? parseForgeRemote(url) : parseGitHubRemote(url);
     if (repository.provider === "gitlab") {
+      const parsed = await resolveForgeRemoteUrl(url, resolve);
       return parsed?.host === repository.host.toLowerCase() && parsed.owner === repository.owner && parsed.repo === repository.repo;
     }
+    const parsed = parseGitHubRemote(url);
     return parsed && `${parsed.host}/${parsed.owner}/${parsed.repo}`.toLowerCase()
       === `${repository.host}/${repository.owner}/${repository.repo}`.toLowerCase();
   };
@@ -46,7 +49,7 @@ export async function stackPublishRemote(git: StackGit, repository: ForgeReposit
     if (!/^[\w][\w.-]*$/.test(remote)) continue;
     const fetch = (await git.output(["remote", "get-url", "--all", remote])).trim();
     const push = (await git.output(["remote", "get-url", "--push", "--all", remote])).trim();
-    if (matches(fetch) && matches(push)) return remote;
+    if (await matches(fetch) && await matches(push)) return remote;
   }
   throw new ForgeReadError("ambiguous_repository", "No single fetch and push destination matches the stack repository");
 }
