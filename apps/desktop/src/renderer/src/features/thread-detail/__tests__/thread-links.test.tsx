@@ -5,7 +5,10 @@ import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { act, fireEvent, render, renderHook, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ReactNode } from "react";
+import { getDesktopApi, type DesktopApi } from "../../../lib/desktop-api";
+import { readThreadLinkRow } from "../../../lib/thread-link-rows";
 import { ThreadLinkProvider, useThreadLinks } from "../../../lib/thread-links";
+import { navigationQueryFixture } from "../../../test/navigation-query-fixture";
 import { ThreadChip, threadCopyTargets } from "../ThreadChip";
 import { ThreadMarkdown } from "../ThreadMarkdown";
 import { AppNoticeToast } from "../../notifications/AppNoticeToast";
@@ -624,6 +627,41 @@ describe("thread links in transcript markdown", () => {
       });
     },
   );
+
+  it("shares a pending title read when the transcript streams another reference to the same thread", async () => {
+    const title = "Owner's title";
+    const ownerRead = Promise.withResolvers<void>();
+    const read = vi.fn<NonNullable<DesktopApi["getNavigationQueryPage"]>>(async (request) => {
+      if (request.query.kind !== "exact" || request.query.identities[0].threadId !== CHILD_THREAD_ID) {
+        return navigationQueryFixture(request, {});
+      }
+      await ownerRead.promise;
+      return navigationQueryFixture(request, { threads: [threadSummary({ title })] });
+    });
+    const target = { backend: "codex", threadId: CHILD_THREAD_ID } as const;
+    const code = `\`${buildThreadIdentityKey(target.backend, target.threadId)}\``;
+    const onShowThread = vi.fn();
+    const view = (text: string) => (
+      <ThreadLinkProvider threads={[]} onShowThread={onShowThread}>
+        <ThreadMarkdown text={text} />
+      </ThreadLinkProvider>
+    );
+
+    vi.stubGlobal("pwragent", { getNavigationQueryPage: read });
+    try {
+      const { rerender } = render(view(`First ${code}`));
+      const api = getDesktopApi()!;
+      await Promise.all(Array.from({ length: 256 }, (_, index) =>
+        readThreadLinkRow(api, { backend: "codex", threadId: `other-${index}` }, undefined)));
+      rerender(view(`First ${code}\n\nAgain ${code}`));
+      await act(async () => ownerRead.resolve());
+
+      expect(screen.getAllByRole("button", { name: `Open thread ${title}` })).toHaveLength(2);
+      expect(read).toHaveBeenCalledTimes(257);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 
   it("leaves inline code alone when it is not a known thread id", () => {
     const tokens = [
