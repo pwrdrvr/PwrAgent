@@ -130,9 +130,10 @@ import {
   claudeMonitorSuggestionHooks, mergeClaudeHooks, type ClaudeMonitorSuggestionRequest,
 } from "./claude-monitor-suggestion";
 import { createClaudeEnvFile } from "./claude-env-file";
-import type {
-  ProviderEnvOverlayResolution,
-  ResolvedProviderEnvOverlay,
+import {
+  wholeProviderEnvOverlay,
+  type ProviderEnvOverlayResolution,
+  type ResolvedProviderEnvOverlay,
 } from "../settings/provider-env-overlay-resolver";
 import type { NamedReviewPullRequest } from "../../shared/review-command";
 import { formatReviewOutputText, reviewEntryFindings } from "../../shared/review-output";
@@ -1400,20 +1401,19 @@ export class ClaudeBackend {
     env: NodeJS.ProcessEnv,
     strict: boolean,
   ): Promise<{ env: NodeJS.ProcessEnv; overlay?: ResolvedProviderEnvOverlay }> {
-    if (!this.options.resolveProviderEnvOverlay) return { env };
-    const { overlay, problems } = await this.options.resolveProviderEnvOverlay();
-    if (problems.length) {
-      if (strict) throw new Error(`Claude environment in Settings: ${problems[0]}`);
-      // Never apply part of the rows: a base URL without its token would send
-      // Claude Code's own sign-in to that host.
-      claudeBackendLog.warn("Starting a Claude helper without the Settings environment rows", { problems });
-      return { env };
+    const overlay = await this.resolveSettingsEnvOverlay(strict);
+    return { env: applySettingsEnvOverlay(env, overlay), ...(overlay ? { overlay } : {}) };
+  }
+
+  private async resolveSettingsEnvOverlay(strict: boolean): Promise<ResolvedProviderEnvOverlay | undefined> {
+    if (!this.options.resolveProviderEnvOverlay) return undefined;
+    const resolution = await this.options.resolveProviderEnvOverlay();
+    if (strict && resolution.problems.length) {
+      throw new Error(`Claude environment in Settings: ${resolution.problems[0]}`);
     }
-    if (!overlay?.names.length) return { env };
-    const applied = overlay.applyTo(env);
-    // Claude Code removes credentials from the environment of the commands
-    // it runs, so a vault key reaches Claude Code and not its tools.
-    return { env: overlay.hasSecrets ? { ...applied, CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1" } : applied, overlay };
+    return wholeProviderEnvOverlay(resolution, (problems) => {
+      claudeBackendLog.warn("Starting a Claude helper without the Settings environment rows", { problems });
+    });
   }
 
   /** Settings changed Claude Code's environment rows or custom models. */
@@ -2049,18 +2049,25 @@ export class ClaudeBackend {
       // CLAUDE_ENV_FILE runs after Claude's shell snapshot so lazy version-manager
       // shell functions and login-shell PATH reordering cannot override it.
       const providerEnv = await this.options.resolveEnv?.() ?? await resolveHostSpawnEnv();
+      const overlay = await this.resolveSettingsEnvOverlay(true);
       const claudeEnvFile = createClaudeEnvFile(config.shellEnvironment, {
         inheritedEnvFile: providerEnv.CLAUDE_ENV_FILE,
+        // Claude Code's scrub keeps GITHUB_TOKEN and any name it does not
+        // read as a credential, so the commands it runs unset every vault row.
+        unsetNames: overlay?.secretNames,
       });
       current.envFileCleanup = claudeEnvFile?.cleanup;
+      if (!claudeEnvFile && overlay?.secretNames.length && process.platform !== "win32") {
+        throw new Error("Claude environment in Settings: could not prepare the environment that keeps vault keys out of Claude's commands.");
+      }
       const filteredTurnShellEnv = filterClaudeTurnShellEnvironment(config.shellEnvironment);
-      const { env, overlay } = await this.withProviderEnvOverlay(claudeEnvironment({
+      const env = applySettingsEnvOverlay(claudeEnvironment({
         ...providerEnv,
         ...filteredTurnShellEnv,
         ...(claudeEnvFile ? { CLAUDE_ENV_FILE: claudeEnvFile.filePath } : {}),
         PWRAGENT_BACKEND: "claude",
         PWRAGENT_THREAD_ID: threadId,
-      }, { contextWindow: config.contextWindow }), true);
+      }, { contextWindow: config.contextWindow }), overlay);
       if (overlay?.hasSecrets) current.redactSecrets = (text) => overlay.redact(text);
       controller.signal.throwIfAborted();
       current.titleEnv = env;
@@ -5354,6 +5361,17 @@ const CLAUDE_TURN_EXPLICIT_PROFILE_KEYS = new Set([
   "CLAUDE_CONFIG_DIR",
   "ANTHROPIC_PROFILE",
 ]);
+
+/**
+ * Add the operator's Settings environment rows. Claude Code removes the
+ * credentials it recognizes from its commands' environment; the turn's
+ * `CLAUDE_ENV_FILE` unsets the other vault rows.
+ */
+function applySettingsEnvOverlay(env: NodeJS.ProcessEnv, overlay: ResolvedProviderEnvOverlay | undefined): NodeJS.ProcessEnv {
+  if (!overlay) return env;
+  const applied = overlay.applyTo(env);
+  return overlay.hasSecrets ? { ...applied, CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1" } : applied;
+}
 
 /**
  * Filter caller-supplied or persisted `shellEnvironment` before spreading into

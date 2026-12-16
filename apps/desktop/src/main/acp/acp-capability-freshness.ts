@@ -36,9 +36,14 @@ export function shouldReprobeAcpCapabilities(
   cached: AcpInstalledAgentRecord | undefined,
   discoveredVersion: string | undefined,
   now: number,
-  options?: { force?: boolean; maxAgeMs?: number },
+  options?: { force?: boolean; maxAgeMs?: number; providerEnvRevision?: string },
 ): boolean {
   if (options?.force === true) {
+    return true;
+  }
+  // Saved environment rows changed since the probe: the catalog may describe
+  // another endpoint or account.
+  if (cached && cached.providerEnvRevision !== options?.providerEnvRevision) {
     return true;
   }
   // Never probed, or a probe that completed but yielded no capabilities. The
@@ -128,6 +133,9 @@ export function retainAntigravityModelCatalog(
   return { ...capabilities, models: catalog.models, configOptions: configOptions.length ? configOptions : undefined };
 }
 
+/** Never a real revision (those are hex digests), so a record holding it is always re-probed. */
+export const MIXED_PROVIDER_ENV_REVISION = "mixed";
+
 /**
  * The record update for capabilities learned from a live session rather than a
  * probe.
@@ -143,15 +151,24 @@ export function retainAntigravityModelCatalog(
  *
  * `lastDiscoveryError` is preserved for the same reason. It records what the
  * last probe did, and no session reply can answer for a probe.
+ *
+ * `launchEnvRevision` is the environment row revision the reporting process
+ * started with. A process started under other rows than the last probe (one
+ * still running after a Settings save) mixes its menus into that probe's
+ * record, so the record stops matching any revision and is probed again.
  */
 export function recordWithSessionRuntimeCapabilities(
   current: AcpInstalledAgentRecord,
   runtimeCapabilities: AcpInstalledAgentRecord["runtimeCapabilities"],
   now: number,
   reportedModelMenu = true,
+  launchEnvRevision?: string,
 ): AcpInstalledAgentRecord {
   return {
     ...current,
+    providerEnvRevision: launchEnvRevision === current.providerEnvRevision
+      ? current.providerEnvRevision
+      : MIXED_PROVIDER_ENV_REVISION,
     runtimeCapabilities: current.registryId === "antigravity"
       ? reportedModelMenu
         ? withAntigravityModelCatalog(runtimeCapabilities, current.runtimeCapabilities)

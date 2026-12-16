@@ -174,7 +174,7 @@ import {
   type AntigravityTokenMiserHookConfig,
   type OpenCodeTokenMiserHookConfig,
 } from "../acp/acp-stdio-transport";
-import type { ProviderEnvOverlayResolution } from "../settings/provider-env-overlay-resolver";
+import { wholeProviderEnvOverlay, type ProviderEnvOverlayResolution } from "../settings/provider-env-overlay-resolver";
 import { mergeProviderCustomModels, type ProviderCustomModel } from "@pwragent/shared/provider-env-overlays";
 import type { OpenCodeConfigDocument, OpenCodeRuntimeConfig } from "../acp/opencode-provider-config";
 import {
@@ -1933,6 +1933,7 @@ export class AcpBackendAdapter {
                     signal,
                     ...(this.resolveBaseEnv ? { resolveBaseEnv: this.resolveBaseEnv } : {}),
                     ...this.providerEnvTransportOptions(agent.backendId, false),
+                    providerEnvRevision: this.options.providerEnvRevision?.(agent.backendId),
                     ...(this.options.resolveOpenCodeRuntimeConfig
                       ? { resolveOpenCodeRuntimeConfig: this.recordOpenCodeRuntimeConfig }
                       : {}),
@@ -3016,15 +3017,13 @@ export class AcpBackendAdapter {
     if (!resolve) return {};
     return {
       resolveProviderEnvOverlay: async () => {
-        const { overlay, problems } = await resolve(backend);
-        if (problems.length) {
-          if (strict) throw new Error(`${backend} environment in Settings: ${problems[0]}`);
-          // Never apply part of the rows: a base URL without its key would
-          // send the agent's own sign-in to that host.
-          acpBackendAdapterLog.warn("acp_provider_env_rows_skipped", { backend, problems });
-          return undefined;
+        const resolution = await resolve(backend);
+        if (strict && resolution.problems.length) {
+          throw new Error(`${backend} environment in Settings: ${resolution.problems[0]}`);
         }
-        return overlay?.names.length ? overlay : undefined;
+        return wholeProviderEnvOverlay(resolution, (problems) => {
+          acpBackendAdapterLog.warn("acp_provider_env_rows_skipped", { backend, problems });
+        });
       },
     };
   }
@@ -4777,6 +4776,7 @@ export class AcpBackendAdapter {
         runtimeCapabilities: capabilities,
         lastDiscoveredAt: probed.lastDiscoveredAt,
         lastDiscoveryError: probed.lastDiscoveryError,
+        providerEnvRevision: useCurrentCapabilities ? current.providerEnvRevision : probed.providerEnvRevision,
         updatedAt: Math.max(current.updatedAt, probed.updatedAt),
       });
       acpBackendAdapterLog.info("background_acp_capability_probe_completed", {
@@ -4919,6 +4919,9 @@ export class AcpBackendAdapter {
           : {}),
         ...(sameRuntime && cached?.lastDiscoveryError !== undefined
           ? { lastDiscoveryError: cached.lastDiscoveryError }
+          : {}),
+        ...(sameRuntime && cached?.providerEnvRevision !== undefined
+          ? { providerEnvRevision: cached.providerEnvRevision }
           : {}),
         // A PwrAgent-supplied Grok build follows the verified GitHub release
         // feed, so a cached vendor-updater result must not ride along with it.
@@ -5337,6 +5340,8 @@ export class AcpBackendAdapter {
     }
     const readPreference = this.readJobMonitorCreationPreference;
     const observeJobMonitorCatalog = !!readPreference && verifiedJobMonitorCatalogBuild(agent);
+    // The rows this process starts with, as its launch identity counted them.
+    const launchEnvRevision = this.options.providerEnvRevision?.(agent.backendId);
     const client = new AcpAgentClient({
       backendId: agent.backendId,
       clientCapabilities: { clientInfo: readAcpClientInfo() },
@@ -6059,7 +6064,9 @@ export class AcpBackendAdapter {
             && current.configDependencyFingerprint === agent.configDependencyFingerprint
             && current.launchDescriptor?.command === agent.launchDescriptor?.command
             && this.isRuntimeSelectionCurrent(current))) {
-          const updated = recordWithSessionRuntimeCapabilities(current, runtimeCapabilities, now, reportedModelMenu);
+          const updated = recordWithSessionRuntimeCapabilities(
+            current, runtimeCapabilities, now, reportedModelMenu, launchEnvRevision,
+          );
           this.acpAgentStore?.upsertInstalledAgent(updated);
           if (agent.registryId === "antigravity" && sessionId && reportedModelMenu) {
             this.antigravityCatalogRevision++;

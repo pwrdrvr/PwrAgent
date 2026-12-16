@@ -14,6 +14,7 @@ import { checkAntigravityPlan } from "../../acp/antigravity-plan";
 import { resolveAntigravityCommandPath } from "../../acp/antigravity-runtime-retention";
 import { AntigravitySignIn, ANTIGRAVITY_SIGN_IN_TIMEOUT_MS, type AntigravitySignInAttempt } from "../../acp/antigravity-sign-in";
 import { createManagedRuntimeProgressReporter } from "../../managed-runtime-progress";
+import type { ResolvedProviderEnvOverlay } from "../../settings/provider-env-overlay-resolver";
 import { isFederationWindowWebContents } from "../federation-window-registry";
 
 /** Opening Settings, or a window starting, reuses a check this recent. */
@@ -43,6 +44,11 @@ export function registerAntigravitySetupIpc(options: {
    */
   onSignInCompleted?: (verifiedCommand: string) => void | Promise<void>;
   onVerifiedSignIn?: () => void;
+  /**
+   * Antigravity's Settings environment rows, for sign-in and the plan check,
+   * so they reach Google the way its turns do (through a proxy row, say).
+   */
+  resolveProviderEnvOverlay?: () => Promise<ResolvedProviderEnvOverlay | undefined>;
   /** Open one session through the selected Antigravity and read its plan. */
   checkPlan?: (launch: AcpLaunchDescriptor, signal: AbortSignal) => Promise<AntigravityPlanStatus>;
   now?: () => number;
@@ -61,6 +67,7 @@ export function registerAntigravitySetupIpc(options: {
   };
   const signIn = new AntigravitySignIn({
     openExternal: (url) => openExternal(url),
+    ...(options.resolveProviderEnvOverlay ? { resolveProviderEnvOverlay: options.resolveProviderEnvOverlay } : {}),
     onSignInCompleted: async (verifiedCommand) => {
       await notifySignInCompleted(login?.id, verifiedCommand);
     },
@@ -170,7 +177,11 @@ export function registerAntigravitySetupIpc(options: {
       const launch = await options.refresh(false).catch(() => undefined);
       if (!launch) return failed("Select an Antigravity installation before checking the plan.");
       try {
-        const reading = await (options.checkPlan ?? checkAntigravityPlan)(launch, lifecycle.signal);
+        const reading = options.checkPlan
+          ? await options.checkPlan(launch, lifecycle.signal)
+          : await checkAntigravityPlan(launch, lifecycle.signal, {
+            ...(options.resolveProviderEnvOverlay ? { resolveProviderEnvOverlay: options.resolveProviderEnvOverlay } : {}),
+          });
         const current = recordPlan(reading, startedAt);
         // An explicit check that found a usable plan also re-runs discovery,
         // so a stale "plan required" diagnostic clears without Check again.
