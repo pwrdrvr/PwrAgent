@@ -1,5 +1,5 @@
 import fc from "fast-check";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import { recordTranscriptAppend, recordTranscriptPrefix } from "../../../lib/transcript-append";
 import {
@@ -243,6 +243,55 @@ describe("createPlanReviewFolder", () => {
     next[next.length - 1] = buildEntries([{ kind: "assistant" }], "t1-")[1];
     folder(recordTranscriptPrefix(base, next, base.length - 1));
     expect(reads).toBe(0);
+  });
+});
+
+describe("plan review work budgets", () => {
+  // From the scaling audit. Before: every streamed activity delta built a new
+  // fold, so the card states (one per plan in the thread) were rebuilt on each
+  // delta; and each answering reply copied every earlier answer, so a cold
+  // fold of P plan cycles made about P²/2 map writes (3.7 s at 8,000 plans).
+  const idle: PlanReviewContext = { threadRunning: false, hasPendingRequest: false };
+
+  function streamTail(history: readonly Step[], deltas: number) {
+    const folder = createPlanReviewFolder();
+    let entries = buildEntries([...history, { kind: "activity" }], "h");
+    const folds = [folder(entries)];
+    for (let delta = 0; delta < deltas; delta += 1) {
+      const next = entries.slice();
+      next[next.length - 1] = buildEntries([{ kind: "activity" }], `d${delta}-`)[1];
+      entries = recordTranscriptPrefix(entries, next, entries.length - 1);
+      folds.push(folder(entries));
+    }
+    return { folds, entries, folder };
+  }
+
+  it("keeps the fold while streamed work follows answered plans", () => {
+    const { folds } = streamTail([{ kind: "proposal" }, { kind: "user", reply: "approve" }], 3);
+    expect(new Set(folds).size).toBe(1);
+  });
+
+  it("keeps the fold while streamed work follows an unanswered plan", () => {
+    const { folds, entries } = streamTail([{ kind: "user", reply: "approve" }, { kind: "proposal" }], 3);
+    expect(new Set(folds).size).toBe(1);
+    expect(orderedStates(entries, planReviewStatesFromFold(folds.at(-1)!, idle))).toEqual(["none"]);
+  });
+
+  it("writes each plan's state once, however many replies answered plans before it", () => {
+    const plans = 200;
+    const entries = buildEntries(
+      Array.from({ length: plans }, (): Step[] => [{ kind: "proposal" }, { kind: "user", reply: "approve" }]).flat(),
+      "c",
+    );
+    const set = vi.spyOn(Map.prototype, "set");
+    let writes: number;
+    try {
+      derivePlanReviewStates(entries, idle);
+    } finally {
+      writes = set.mock.calls.length;
+      set.mockRestore();
+    }
+    expect(writes).toBe(plans);
   });
 });
 

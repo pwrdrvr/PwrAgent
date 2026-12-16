@@ -53,47 +53,64 @@ export type PlanReviewContext = {
 
 type ResolvedPlanState = Exclude<PlanReviewState, "pending">;
 
+/** Plan ids, newest first. Folds share their tails, so a step never copies one. */
+type PlanIds = { readonly id: string; readonly older: PlanIds } | undefined;
+
+/** The proposals one user reply answered, newest reply first. */
+type AnsweredPlans = {
+  readonly plans: PlanIds;
+  readonly state: ResolvedPlanState;
+  readonly older: AnsweredPlans;
+} | undefined;
+
 /**
- * What the transcript so far says about its proposals: the ones a user reply
- * has answered, and the ones after the last reply, with whether work has
- * followed each. Folding forward lets a live window resume from the part of
- * the transcript a streamed delta left unchanged instead of reading it all.
+ * What the transcript so far says about its proposals: the ones each user
+ * reply answered; the unanswered ones work has already followed; and the
+ * newest proposal when nothing has followed it, the only one that can still
+ * ask for a decision. Folding forward lets a live window resume from the
+ * part of the transcript a streamed delta left unchanged, and each step costs
+ * the same however long the history is.
  */
 export type PlanReviewFold = {
-  readonly resolved: ReadonlyMap<string, ResolvedPlanState>;
-  readonly open: ReadonlyArray<{ readonly id: string; readonly workAfter: boolean }>;
+  readonly answered: AnsweredPlans;
+  readonly passed: PlanIds;
+  readonly fresh?: string;
 };
 
-export const EMPTY_PLAN_REVIEW_FOLD: PlanReviewFold = { resolved: new Map(), open: [] };
+export const EMPTY_PLAN_REVIEW_FOLD: PlanReviewFold = { answered: undefined, passed: undefined };
 
 /** Folds one more entry. Returns `fold` itself when the entry changes nothing. */
 export function foldPlanReviewEntry(fold: PlanReviewFold, entry: AppServerThreadEntry): PlanReviewFold {
+  const passed = fold.fresh === undefined ? fold.passed : { id: fold.fresh, older: fold.passed };
   if (entry.type === "message" && entry.role === "user") {
-    if (fold.open.length === 0) return fold;
-    const decision = readPlanReplyDecision(entry.text) ?? "none";
-    const resolved = new Map(fold.resolved);
-    for (const plan of fold.open) resolved.set(plan.id, decision);
-    return { resolved, open: [] };
+    if (passed === undefined) return fold;
+    const state = readPlanReplyDecision(entry.text) ?? "none";
+    return { answered: { plans: passed, state, older: fold.answered }, passed: undefined };
   }
-  const proposal = isPlanProposal(entry);
-  if (!proposal && !isWorkAfterPlan(entry)) return fold;
-  const open = fold.open.map((plan) => (plan.workAfter ? plan : { id: plan.id, workAfter: true }));
-  if (proposal) open.push({ id: entry.id, workAfter: false });
-  return { resolved: fold.resolved, open };
+  if (isPlanProposal(entry)) return { answered: fold.answered, passed, fresh: entry.id };
+  // Streamed work after work keeps the fold, so nothing downstream recomputes.
+  if (fold.fresh === undefined || !isWorkAfterPlan(entry)) return fold;
+  return { answered: fold.answered, passed };
 }
 
 export function planReviewStatesFromFold(
   fold: PlanReviewFold,
   context: PlanReviewContext,
 ): Map<string, PlanReviewState> {
-  const states = new Map<string, PlanReviewState>(fold.resolved);
-  for (const plan of fold.open) {
-    states.set(plan.id, plan.workAfter
-      ? "none"
-      : context.localReply?.planId === plan.id
-        ? context.localReply.decision
-        : context.threadRunning || context.hasPendingRequest ? "none" : "pending");
+  // Newest first, keeping the first state seen: a later fact about an id wins.
+  const states = new Map<string, PlanReviewState>();
+  const add = (plans: PlanIds, state: PlanReviewState) => {
+    for (let plan = plans; plan; plan = plan.older) {
+      if (!states.has(plan.id)) states.set(plan.id, state);
+    }
+  };
+  if (fold.fresh !== undefined) {
+    states.set(fold.fresh, context.localReply?.planId === fold.fresh
+      ? context.localReply.decision
+      : context.threadRunning || context.hasPendingRequest ? "none" : "pending");
   }
+  add(fold.passed, "none");
+  for (let answered = fold.answered; answered; answered = answered.older) add(answered.plans, answered.state);
   return states;
 }
 
@@ -121,6 +138,14 @@ export function createPlanReviewFolder(): (entries: readonly AppServerThreadEntr
   let previous: readonly AppServerThreadEntry[] | undefined;
   let checkpoint = EMPTY_PLAN_REVIEW_FOLD;
   let checkpointLength = 0;
+  let result = EMPTY_PLAN_REVIEW_FOLD;
+  // A refolded tail that says what the last call said returns that fold, so
+  // streamed work after a proposal does not recompute every plan's state.
+  const sameAsResult = (fold: PlanReviewFold): boolean =>
+    fold === result
+    || (fold.answered === result.answered && fold.fresh === result.fresh
+      && (fold.passed === result.passed
+        || (fold.passed?.id === result.passed?.id && fold.passed?.older === result.passed?.older)));
   const unchangedThroughCheckpoint = (entries: readonly AppServerThreadEntry[]): boolean => {
     if (!previous || entries.length < checkpointLength) return false;
     // Compares array slots only, so the entries themselves are not read.
@@ -142,7 +167,8 @@ export function createPlanReviewFolder(): (entries: readonly AppServerThreadEntr
     checkpoint = fold;
     checkpointLength = settled;
     for (; index < entries.length; index += 1) fold = foldPlanReviewEntry(fold, entries[index]);
-    return fold;
+    if (!sameAsResult(fold)) result = fold;
+    return result;
   };
 }
 
