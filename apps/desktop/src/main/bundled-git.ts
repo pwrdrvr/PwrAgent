@@ -230,6 +230,14 @@ export function operatorSearchPath(
 const installedLfsBySearch = new Map<string, string | undefined>();
 
 /**
+ * A Git installation's helper directory. Git puts its own on PATH only for
+ * the commands and hooks it runs, so no shell PATH needs one to find git-lfs.
+ */
+function isGitHelperDirectory(entry: string): boolean {
+  return path.basename(entry) === "git-core" && path.basename(path.dirname(entry)) === "libexec";
+}
+
+/**
  * The operator's own git-lfs, found by following their PATH exactly as the
  * `command -v git-lfs` test at the top of every Git LFS hook does.
  *
@@ -237,9 +245,19 @@ const installedLfsBySearch = new Map<string, string | undefined>();
  * only inside the processes PwrAgent launches, so finding git-lfs there says
  * nothing about whether the
  * operator's own shell can push a repository the bundle set Git LFS up in.
+ *
+ * The PATH is judged without the entries PwrAgent's own Git environment adds:
+ * the bundle ahead of what it inherited and the borrowed keychain helper's
+ * `libexec/git-core` after it. Built from launchd's PATH after a relaunch,
+ * that environment otherwise looks like a shell's, and the install
+ * directories `operatorSearchPath` restores are never searched.
  */
 export function installedGitLfs(env: NodeJS.ProcessEnv): string | undefined {
-  const searchPath = operatorSearchPath(searchPathOf(env), { home: env.HOME });
+  const inheritedPath = searchPathOf(env)
+    .split(path.delimiter)
+    .filter((entry) => entry.length > 0 && !isPwrAgentGitPath(entry) && !isGitHelperDirectory(entry))
+    .join(path.delimiter);
+  const searchPath = operatorSearchPath(inheritedPath, { home: env.HOME });
   const cached = installedLfsBySearch.get(searchPath);
   if (cached ? existsSync(cached) : installedLfsBySearch.has(searchPath)) return cached;
   const executable = process.platform === "win32" ? "git-lfs.exe" : "git-lfs";
