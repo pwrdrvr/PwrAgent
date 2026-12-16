@@ -279,6 +279,11 @@ export function resetElectronShutdownCircuit(
   seedFile?: string,
 ): void {
   if (!stateFile) {
+    if (seedFile) {
+      throw new Error(
+        `${E2E_SHUTDOWN_CIRCUIT_SEED_FILE_ENV} needs ${E2E_SHUTDOWN_CIRCUIT_STATE_FILE_ENV}`,
+      );
+    }
     return;
   }
   rmSync(stateFile, { force: true });
@@ -291,9 +296,15 @@ export function resetElectronShutdownCircuit(
   } catch {
     // Reported below with the file name.
   }
-  if (!seed || seed.open) {
+  // Matches the retry gate in scripts/ci/retry-failures.mjs.
+  if (
+    !seed
+    || seed.open
+    || seed.consecutiveAbnormalCloses >= ABNORMAL_ELECTRON_CLOSE_LIMIT
+    || (seed.consecutiveAbnormalCloses > 0 && seed.forceKilledInStreak)
+  ) {
     throw new Error(
-      `${E2E_SHUTDOWN_CIRCUIT_SEED_FILE_ENV} must name a closed circuit state: ${seedFile}`,
+      `${E2E_SHUTDOWN_CIRCUIT_SEED_FILE_ENV} must name a closed circuit state without a force-kill in its streak: ${seedFile}`,
     );
   }
   writeCircuitState(stateFile, seed);

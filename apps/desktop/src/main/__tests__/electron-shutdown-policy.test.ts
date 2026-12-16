@@ -127,6 +127,18 @@ describe("Electron shutdown policy", () => {
       }));
       expect(() => resetElectronShutdownCircuit(stateFile, seedFile))
         .toThrow(/closed circuit state/);
+
+      // Seeds the retry gate refuses are refused here too.
+      for (const refused of [
+        advanceElectronShutdownCircuit(CLOSED_STATE, "force-killed"),
+        { ...CLOSED_STATE, consecutiveAbnormalCloses: 2 },
+      ]) {
+        writeFileSync(seedFile, JSON.stringify(refused));
+        expect(() => resetElectronShutdownCircuit(stateFile, seedFile))
+          .toThrow(/closed circuit state/);
+      }
+      expect(() => resetElectronShutdownCircuit(undefined, seedFile))
+        .toThrow(/needs PWRAGENT_E2E_SHUTDOWN_CIRCUIT_STATE_FILE/);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

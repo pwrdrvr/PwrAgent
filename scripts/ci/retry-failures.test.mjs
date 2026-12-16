@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -212,6 +212,9 @@ describe("E2E retry selection", () => {
       expect(slow.status, slow.stdout).toBe(0);
       expect(slow.stdout).toContain("continues the Electron shutdown circuit at 1 consecutive abnormal close");
       const seed = path.join(retryDir, "e2e-shutdown-circuit-seed.json");
+      // The macOS retry step must pass the file this step just wrote.
+      const workflow = readFileSync(fileURLToPath(new URL("../../.github/workflows/ci.yml", import.meta.url)), "utf8");
+      expect(workflow).toContain("PWRAGENT_E2E_SHUTDOWN_CIRCUIT_SEED_FILE: ${{ github.workspace }}/.local/ci/retry/e2e-shutdown-circuit-seed.json");
       const retryState = path.join(cwd, "retry-circuit.json");
       resetElectronShutdownCircuit(retryState, seed);
       expect(recordElectronShutdownCircuit({ classification: "slow", enabled: true, stateFile: retryState }).tripped).toBe(true);
