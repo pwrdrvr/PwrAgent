@@ -204,6 +204,10 @@ it("rejects non-canonical CBOR handshake encodings (0-indexed keys, unsorted pro
   // Swap [1:1, 2:3] (01 01 02 03) -> [2:3, 1:1] (02 03 01 01)
   const idx = encoded.indexOf(hex("a201010203"));
   expect(idx).toBeGreaterThan(0);
+  const zeroProfile = Buffer.from(encoded);
+  zeroProfile[idx + 1] = 0;
+  expect(() => crypto.decodeClientInit(zeroProfile)).toThrow();
+  expect(() => crypto.encodeClientInit({ ...client.init, profiles: new Map([[0, 1]]) })).toThrow();
   const unsorted = Buffer.from(encoded);
   hex("a202030101").copy(unsorted, idx);
   expect(() => crypto.decodeClientInit(unsorted)).toThrow();

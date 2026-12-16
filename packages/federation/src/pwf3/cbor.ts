@@ -82,7 +82,7 @@ function encodeAtDepth(value: DetCbor, initialDepth: number, budget = maxBytes):
       checkSize(bytes.length + 2 * item.size);
       head(5, BigInt(item.size));
       for (const key of [...item.keys()].sort((a, b) => a - b)) {
-        check(Number.isSafeInteger(key) && key >= 0);
+        check(Number.isSafeInteger(key) && key > 0);
         head(0, BigInt(key));
         write(item.get(key), depth + 1);
       }
@@ -145,7 +145,7 @@ function parseCbor(bytes: Uint8Array, materialize: boolean): Pwf3IpcResult<DetCb
       return items;
     }
     const fields = materialize ? new Map<number, DetCbor>() : null;
-    let last = -1;
+    let last = 0;
     for (let i = 0; i < length; i++) {
       const key = read(depth + 1);
       check(typeof key === "number" && key > last);
