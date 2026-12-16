@@ -496,6 +496,7 @@ type AcpActiveTurn = {
   sentAgentMemory?: boolean;
   sentWorkspaceContext?: boolean;
   cancelBeforePrompt?: () => void;
+  cancelDelivery?: Promise<void>;
   onTerminalUpdate?: () => void;
   terminalResponseGraceStarted?: boolean;
   terminalResponseGraceTimer?: ReturnType<typeof setTimeout>;
@@ -737,6 +738,7 @@ export class AcpAgentClient {
   >();
   /** Permission requests the agent is waiting on, by app session id. */
   private readonly pendingPermissionRequests = new Map<string, number>();
+  private readonly promptPermissionScopes = new Map<string, AbortController>();
   /**
    * Sessions that must load before the next request. An Antigravity worker
    * can still be open here if mode confirmation and cleanup both failed.
@@ -1841,6 +1843,7 @@ export class AcpAgentClient {
     this.sessionContextFill.delete(sessionId);
     this.idleClosedSessions.delete(sessionId);
     this.pendingPermissionRequests.delete(sessionId);
+    this.promptPermissionScopes.delete(sessionId);
     this.sessionsWithoutFaithfulReload.delete(sessionId);
     this.pendingCommandDiscoveryCloses.delete(sessionId);
     this.retireManagedReviewSession(sessionId);
@@ -1974,6 +1977,8 @@ export class AcpAgentClient {
       }
       activeTurn.cancelBeforePrompt?.();
     }
+    for (const scope of this.promptPermissionScopes.values()) scope.abort();
+    this.promptPermissionScopes.clear();
     this.activeTurns.clear();
     this.rejectPendingV2PromptWaiters(new Error("ACP client disposed before prompt settled"));
     this.embeddedTerminalToolCalls.clear();
@@ -3635,17 +3640,43 @@ export class AcpAgentClient {
   }
 
   private async cancelSessionOperation(sessionId: string): Promise<void> {
-    const cancelBeforePrompt = this.activeTurns.get(sessionId)?.cancelBeforePrompt;
+    const turn = this.activeTurns.get(sessionId);
+    const cancelBeforePrompt = turn?.cancelBeforePrompt;
     if (cancelBeforePrompt) {
+      this.promptPermissionScope(sessionId).abort();
       cancelBeforePrompt();
       return;
     }
     if (!this.options.transport.notify) {
       throw new Error("ACP transport does not support notifications");
     }
-    await this.options.transport.notify("session/cancel", {
-      sessionId: this.protocolSessionIdFor(sessionId),
-    });
+    if (turn?.cancelDelivery) return await turn.cancelDelivery;
+    const permissions = turn ? this.promptPermissionScope(sessionId) : undefined;
+    // Close permission admission before the transport can dispatch another
+    // request. The old prompt stays tracked until its response arrives.
+    permissions?.abort();
+    try {
+      const delivery = this.options.transport.notify("session/cancel", {
+        sessionId: this.protocolSessionIdFor(sessionId),
+      });
+      if (turn) turn.cancelDelivery = delivery;
+      await delivery;
+    } catch (error) {
+      if (turn && this.activeTurns.get(sessionId) === turn) {
+        turn.cancelDelivery = undefined;
+        this.promptPermissionScopes.delete(sessionId);
+      }
+      throw error;
+    }
+  }
+
+  private promptPermissionScope(sessionId: string): AbortController {
+    let scope = this.promptPermissionScopes.get(sessionId);
+    if (!scope) {
+      scope = new AbortController();
+      this.promptPermissionScopes.set(sessionId, scope);
+    }
+    return scope;
   }
 
   async sendControlPrompt(params: {
@@ -4127,7 +4158,13 @@ export class AcpAgentClient {
   }
 
   readReplay(sessionId: string): AppServerThreadReplay {
-    return this.normalizerFor(sessionId).replay();
+    const replay = this.normalizerFor(sessionId).replay();
+    // Stop ends the visible turn as soon as session/cancel is sent. Keep
+    // tracking the wire prompt so its final tool updates and usage still land.
+    return this.activeTurns.get(sessionId)?.cancelDelivery
+      && this.promptPermissionScopes.get(sessionId)?.signal.aborted
+      ? { ...replay, threadStatus: "idle" }
+      : replay;
   }
 
   /**
@@ -4675,6 +4712,11 @@ export class AcpAgentClient {
     if (session?.approvalPolicy === "deny-all") {
       return cancelledPermissionOutcome();
     }
+    const turn = appSessionId ? this.activeTurns.get(appSessionId) : undefined;
+    const signal = appSessionId
+      ? (turn ? this.promptPermissionScope(appSessionId) : this.promptPermissionScopes.get(appSessionId))?.signal
+      : undefined;
+    if (signal?.aborted) return cancelledPermissionOutcome();
 
     const permissionQuestion = this.dialect.parsePermissionAsQuestion?.(params);
     if (permissionQuestion && id != null && this.options.onRequest) {
@@ -4689,7 +4731,8 @@ export class AcpAgentClient {
           requestId: String(id),
           questions: permissionQuestion.questions,
         },
-      }));
+      }, signal));
+      if (signal?.aborted) return cancelledPermissionOutcome();
       return permissionQuestion.formatPermissionOutcome(answers);
     }
 
@@ -4724,6 +4767,9 @@ export class AcpAgentClient {
         permissionOptions,
       )
       : undefined;
+    if (signal?.aborted || (appSessionId && this.activeTurns.get(appSessionId) !== turn)) {
+      return cancelledPermissionOutcome();
+    }
     if (allowedWithoutOperator) {
       return { outcome: { outcome: "selected", optionId: allowedWithoutOperator } };
     }
@@ -4734,7 +4780,8 @@ export class AcpAgentClient {
     }
 
     const sessionId = request.params.threadId;
-    const response = await this.askOperator(sessionId, request);
+    const response = await this.askOperator(sessionId, request, signal);
+    if (signal?.aborted) return cancelledPermissionOutcome();
     const grantKey = mcpInspection?.grantKey;
     const allowOnce = allowOncePermissionOptionId(permissionOptions);
     if (grantKey && allowOnce && isThreadToolGrantResponse(response, request)) {
@@ -6539,6 +6586,7 @@ export class AcpAgentClient {
       turnId,
       promptGeneration: 1,
     };
+    this.promptPermissionScopes.delete(sessionId);
     this.activeTurns.set(sessionId, activeTurn);
     this.touchSession(sessionId);
     this.updateSessionStatus(sessionId, "active");
@@ -6742,6 +6790,13 @@ export class AcpAgentClient {
       activeTurn.terminalResponseGraceTimer = undefined;
     }
     if (activeTurn?.grokPromptId) this.grokPrompts.get(sessionId)?.settled.add(activeTurn.grokPromptId);
+    const permissions = this.promptPermissionScopes.get(sessionId);
+    if (options.status === "interrupted") {
+      this.promptPermissionScope(sessionId).abort();
+    } else if (permissions && !permissions.signal.aborted) {
+      this.promptPermissionScopes.delete(sessionId);
+      permissions.abort();
+    }
     this.activeTurns.delete(sessionId);
     this.resolveReadyTransfers();
     this.retireManagedReviewSession(sessionId);

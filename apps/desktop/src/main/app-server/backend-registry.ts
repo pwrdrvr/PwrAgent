@@ -8554,16 +8554,17 @@ export class DesktopBackendRegistry {
       },
     });
 
-    // Grok can start its own turn while the operator prompt is being prepared.
-    // Publish the operator start at dispatch, when the client owns the turn.
-    const grok = params.backend === "acp:grok";
-    if (!grok) await publishStarted();
+    // Grok can start its own turn during preparation. Antigravity can receive
+    // Stop as soon as this event is visible. Publish at dispatch so both paths
+    // have a client-owned prompt to target.
+    const publishAtDispatch = params.backend === "acp:grok" || params.backend === "acp:antigravity";
+    if (!publishAtDispatch) await publishStarted();
     let result: Awaited<ReturnType<typeof client.startPrompt>>;
     const promptSentAt = Date.now();
     try {
       result = await client.startPrompt({
         sessionId: params.threadId,
-        ...(grok ? { publishStarted } : {}),
+        ...(publishAtDispatch ? { publishStarted } : {}),
         prompt: promptPayload.prompt,
         promptContent: promptPayload.promptContent,
         parts: promptPayload.parts,
@@ -8581,7 +8582,7 @@ export class DesktopBackendRegistry {
         }
         throw error;
       }
-      if (grok) await publishStarted();
+      if (publishAtDispatch) await publishStarted();
       await this.emit({
         backend: params.backend,
         notification: {
@@ -8604,7 +8605,7 @@ export class DesktopBackendRegistry {
       throw error;
     }
     // Runtime clients that acknowledge dispatch directly also need an owner start.
-    if (grok && !startPublication) await publishStarted();
+    if (publishAtDispatch && !startPublication) await publishStarted();
     this.invalidateThreadListCache(params.backend);
     // ACP agents report no user item for the prompt itself. Publish the copy
     // the owner just recorded, under the replay's id, so a window that holds
@@ -16894,9 +16895,10 @@ export class DesktopBackendRegistry {
     using lease = params.backend === "acp:antigravity"
       ? undefined
       : await this.acpBackend.acquireClientForSession(params.backend, params.threadId);
-    if (validateActiveTurn) {
+    if (validateActiveTurn || params.backend === "acp:antigravity") {
       const active = this.getActiveTurnForThread(params);
       if (!active) {
+        if (!validateActiveTurn) return params;
         throw new ActiveTurnControlPreconditionError(
           "no_active_turn",
           `Thread ${params.threadId} has no active turn.`,
@@ -25842,6 +25844,7 @@ export class DesktopBackendRegistry {
     request: AppServerPendingRequestNotification,
     signal?: AbortSignal,
   ): Promise<unknown> {
+    if (signal?.aborted) return buildHeadlessAutomationRequestCancelResponse(request);
     if (request.method === "item/tool/call") {
       const allowed = this.assignedAgents?.store.tools({ backend, threadId: request.params.threadId });
       if (allowed && (typeof request.params.tool !== "string" || !allowed.includes(request.params.tool)
@@ -26342,10 +26345,8 @@ export class DesktopBackendRegistry {
       requestId: routedRequest.params.requestId,
     });
 
-    const cancellation = { action: "cancel" as const, content: null, _meta: null };
-    if (signal?.aborted) return request.method === "mcpServer/elicitation/request"
-      ? cancellation : { decision: "cancel" };
-    let cancelElicitation: (() => void) | undefined;
+    if (signal?.aborted) return buildHeadlessAutomationRequestCancelResponse(request);
+    let cancelRequest: (() => void) | undefined;
     const response = await new Promise<SubmitServerRequestRequest["response"]>((resolve, reject) => {
       const pending: PendingServerRequest = {
         ...(subAgentRoute ? { owner: subAgentRoute.owner, subAgent: true as const } : {}),
@@ -26359,16 +26360,13 @@ export class DesktopBackendRegistry {
         reject,
       };
       this.pendingServerRequests.set(key, pending);
-      if (signal && request.method === "mcpServer/elicitation/request") {
-        cancelElicitation = () => {
+      if (signal) {
+        cancelRequest = () => {
           if (this.pendingServerRequests.get(key) !== pending) return;
-          void this.submitServerRequest({
-            backend: routedBackend, threadId: routedRequest.params.threadId,
-            turnId: routedRequest.params.turnId ?? undefined, requestId: routedRequest.params.requestId,
-            response: cancellation,
-          }).catch((error) => backendRegistryLog.warn("Could not withdraw elicitation", { error: String(error) }));
+          void this.settlePendingRequests(new Set([key]), buildHeadlessAutomationRequestCancelResponse(request))
+            .catch((error) => backendRegistryLog.warn("Could not publish server request withdrawal", { error: String(error) }));
         };
-        signal.addEventListener("abort", cancelElicitation, { once: true });
+        signal.addEventListener("abort", cancelRequest, { once: true });
       }
 
       void (async () => {
@@ -26395,7 +26393,7 @@ export class DesktopBackendRegistry {
         );
       });
     }).finally(() => {
-      if (cancelElicitation) signal?.removeEventListener("abort", cancelElicitation);
+      if (cancelRequest) signal?.removeEventListener("abort", cancelRequest);
     });
     if (backend === "codex") {
       this.discardCodexCommandSlotIfRejected(request, response);

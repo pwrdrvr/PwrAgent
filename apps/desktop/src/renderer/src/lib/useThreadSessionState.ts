@@ -84,7 +84,7 @@ import {
 import { matchesMcpElicitationCompletion, normalizeMcpElicitationMode } from "@pwragent/shared/mcp-elicitation-purpose";
 import type { MessagingChannelKind, MessagingConversationKind } from "@pwragent/shared/contracts/messaging";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
-import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
+import { isAcpBackendId, isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { isCelestialIconId } from "@pwragent/shared/contracts/celestial";
 import { isProviderResponseBlockEntry } from "@pwragent/shared/provider-response-block";
 import { threadTodoMessageOriginFromUnknown } from "@pwragent/shared/contracts/thread-todos";
@@ -8630,9 +8630,13 @@ export function useThreadSessionState(params: {
             bridgesRetainedRows && !skipsProviderTurns && previousPageTurnIds
               ? new Set([...previousPageTurnIds, ...pageTurnIds])
               : pageTurnIds;
-          const hydratedPendingRequest = lifecycleChangedDuringRead
-            ? undefined
-            : response.pendingRequest;
+          const pendingRequestTurnId = response.pendingRequest
+            ? readNotificationTurnId(response.pendingRequest)
+            : undefined;
+          const endedAcpPermission = response.pendingRequest?.params.acpMethod === "session/request_permission"
+            && pendingRequestTurnId
+            && consumedOptimisticActiveTurnKeysRef.current.has(`${targetThreadKey}:${pendingRequestTurnId}`);
+          const hydratedPendingRequest = lifecycleChangedDuringRead || endedAcpPermission ? undefined : response.pendingRequest;
           const hydratedPendingUserInput =
             hydratedPendingRequest && isRequestUserInputNotification(hydratedPendingRequest)
               ? restoreQuestionnaireState(hydratedPendingRequest, current.pendingUserInput)
@@ -8670,9 +8674,16 @@ export function useThreadSessionState(params: {
             ? current.completionHydrationRetries + 1
             : 0;
           const thinkingReasons = describeThinkingState(current);
-          const responseThreadStatus = lifecycleChangedDuringRead
+          const reportedThreadStatus = lifecycleChangedDuringRead
             ? undefined
             : readResponseThreadStatus(response);
+          const reportedActiveTurn = reportedThreadStatus === "active"
+            ? readTrailingInProgressTurn(responseWithRetainedTail)
+            : undefined;
+          const reportedEndedAcpTurn = isAcpBackendId(response.backend)
+            && reportedActiveTurn
+            && consumedOptimisticActiveTurnKeysRef.current.has(`${targetThreadKey}:${reportedActiveTurn.id}`);
+          const responseThreadStatus = reportedEndedAcpTurn ? undefined : reportedThreadStatus;
           const responseThreadInactive = isInactiveThreadStatus(responseThreadStatus);
           const backendReportedActive =
             responseThreadStatus === "active"
@@ -8740,7 +8751,7 @@ export function useThreadSessionState(params: {
           // "previous messages" groups while the turn is still writing them.
           const trailingInProgressTurn =
             !shouldClearStaleThinking && responseThreadStatus === "active"
-              ? readTrailingInProgressTurn(responseWithRetainedTail)
+              ? reportedActiveTurn
               : undefined;
           const pageSharesPreviousTurn =
             Boolean(previousPageTurnIds?.size)
@@ -9570,6 +9581,10 @@ export function useThreadSessionState(params: {
         || event.notification.method === "turn/failed"
         || event.notification.method === "turn/cancelled"
       ) {
+        if (isAcpBackendId(event.backend)) {
+          const terminalTurnId = readNotificationTurnId(event.notification);
+          if (terminalTurnId) consumedOptimisticActiveTurnKeysRef.current.add(`${targetThreadKey}:${terminalTurnId}`);
+        }
         if (event.relatedReviewTurnId) {
           consumedOptimisticActiveTurnKeysRef.current.add(`${targetThreadKey}:${event.relatedReviewTurnId}`);
           const terminalTurnId = readNotificationTurnId(event.notification);
@@ -9901,6 +9916,11 @@ export function useThreadSessionState(params: {
 
         if (isApprovalRequestNotification(event.notification)) {
           const notificationTurnId = readNotificationTurnId(event.notification);
+          if (event.notification.params.acpMethod === "session/request_permission"
+            && notificationTurnId
+            && consumedOptimisticActiveTurnKeysRef.current.has(`${targetThreadKey}:${notificationTurnId}`)) {
+            return current;
+          }
           return {
             ...current,
             activeTurnId: notificationTurnId ?? current.activeTurnId,
