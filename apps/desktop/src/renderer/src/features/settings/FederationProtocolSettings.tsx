@@ -55,7 +55,7 @@ export function FederationProtocolSettings(props: {
           sub={configuredModeNote(protocolMode.value)}
           help="Changing this restarts Federation connections."
           source={sourceBadge(protocolMode)}
-          searchKeywords={["PWF3", "protocol_mode", "federation protocol"]}
+          searchKeywords={["PWF3", "protocol_mode"]}
           onChange={async (value) => {
             await props.onWriteConfig({ federation: { protocolMode: federationProtocolModeFor(value) } });
           }}

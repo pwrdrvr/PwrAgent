@@ -44,7 +44,7 @@ describe("FederationProtocolSettings", () => {
     const { section } = renderSettings({ value: "legacy", source: "default" });
     expect(protocolSwitch()).not.toBeChecked();
     expect(protocolSwitch()).toBeEnabled();
-    expect(section).toHaveTextContent("Off");
+    expect(section.querySelector(".settings-card__chip")).toHaveTextContent(/^Off$/);
     expect(section.querySelector(".settings-source")).toBeNull();
     expect(screen.queryByText(/config\.toml sets protocol_mode/)).toBeNull();
   });
@@ -59,7 +59,7 @@ describe("FederationProtocolSettings", () => {
   it("shows auto from config as on, and turning it off writes legacy", async () => {
     const { onWriteConfig, section } = renderSettings({ value: "auto", source: "config" });
     expect(protocolSwitch()).toBeChecked();
-    expect(section).toHaveTextContent("On");
+    expect(section.querySelector(".settings-card__chip")).toHaveTextContent(/^On$/);
     expect(section.querySelector(".settings-source")).toHaveTextContent("config");
     fireEvent.click(protocolSwitch());
     await waitFor(() => expect(onWriteConfig).toHaveBeenCalledTimes(1));
@@ -78,7 +78,7 @@ describe("FederationProtocolSettings", () => {
   it("shows a hand-set force_legacy rollback as off and names it", async () => {
     const { onWriteConfig, section } = renderSettings({ value: "force_legacy", source: "config" });
     expect(protocolSwitch()).not.toBeChecked();
-    expect(section).toHaveTextContent("Off");
+    expect(section.querySelector(".settings-card__chip")).toHaveTextContent(/^Off$/);
     expect(screen.getByText(/config\.toml sets protocol_mode = "force_legacy"/)).toBeInTheDocument();
     fireEvent.click(protocolSwitch());
     await waitFor(() => expect(onWriteConfig).toHaveBeenCalledTimes(1));
