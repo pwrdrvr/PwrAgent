@@ -1,0 +1,304 @@
+// Standalone macOS proof. Only a disposable Simulator receives the test CA.
+// Bundle into .local as described in apps/iphone/README.md.
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, request as httpsRequest } from "node:https";
+import { createServer as createOrigin } from "node:http";
+import { createRequire } from "node:module";
+import { connect } from "node:net";
+import { join, resolve } from "node:path";
+import { test } from "node:test";
+import { ConnectReads } from "../apps/desktop/src/main/federation/connect-reads";
+import { PhonePairing } from "../apps/desktop/src/main/federation/connect-pairing";
+import { Pwf3IdentityKeyStore } from "../apps/desktop/src/main/federation/pwf3-identity-key-store";
+import { createConnectRoute, phonePath } from "../packages/federation/src/pwf3-transport/connect-host";
+import { generateFederationIdentityKeyPair } from "../packages/federation/src/federation-identity";
+import { DurableTurnRequestService } from "../packages/owner-core/src/durable-turn-request-service";
+import { durableFederationCallerScope } from "../packages/shared/src/contracts/durable-turn-requests";
+import { DURABLE_TURN_REQUEST_SCHEMA } from "../packages/sqlite-storage/src/durable-turn-request-schema";
+import { SqliteDurableTurnRequestStore } from "../packages/sqlite-storage/src/durable-turn-request-store";
+
+const { buildSync } = createRequire(resolve("package.json"))("esbuild");
+const tool = (cmd: string, ...args: string[]) => execFileSync(cmd, args, { encoding: "utf8", timeout: 180000 }).trim();
+const sim = (...args: string[]) => tool("xcrun", "simctl", ...args);
+
+test("installed iPhone app pairs, reads, sends once and sees a new page over encrypted PWF3", { timeout: 300000 }, async t => {
+  const dir = mkdtempSync(resolve(".local/iphone-test-"));
+  const device = sim("create", "PwrAgent Connect Test", process.env.PHONE_TYPE ?? "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro",
+    process.env.PHONE_RUNTIME ?? "com.apple.CoreSimulator.SimRuntime.iOS-26-2");
+  t.after(() => {
+    try { sim("shutdown", device); } finally { sim("delete", device); rmSync(dir, { recursive: true, force: true }); }
+  });
+  const capture = (name: string) => sim("io", device, "screenshot", resolve(".local/iphone-" + name + ".png"));
+  sim("bootstatus", device, "-b");
+  const id = randomUUID();
+  const identity = Pwf3IdentityKeyStore.fromPem(id, generateFederationIdentityKeyPair().privateKeyPem);
+  const pair = new PhonePairing();
+  const qr = pair.begin();
+  const params = new URLSearchParams({ id, name: "Studio", host: "gateway.example.com",
+    access: "oauth", team: "fixture.cloudflareaccess.com",
+    key: Buffer.from(identity.key).toString("base64url"), nonce: qr.nonce, expires: String(qr.expires) });
+  const lifetime = new AbortController();
+  t.after(() => lifetime.abort());
+  let approved: string | undefined;
+  let refresh = () => {};
+  let sends = 0;
+  let requestId: string | undefined;
+  let receipts = 0;
+  let drop = () => {};
+  const messages = [{ id: "1", role: "assistant", text: "The preview is ready. Which screen should we check first?" }];
+  const Database = createRequire(resolve("packages/sqlite-storage/package.json"))("better-sqlite3");
+  const file = join(dir, "receipts.db");
+  let raw = new Database(file);
+  raw.exec(DURABLE_TURN_REQUEST_SCHEMA);
+  const owner = () => new DurableTurnRequestService({
+    ownerInstanceId: id,
+    storage: new SqliteDurableTurnRequestStore({ raw } as ConstructorParameters<typeof SqliteDurableTurnRequestStore>[0]),
+    authorize: async (scope, request) => {
+      assert.equal(scope, durableFederationCallerScope(id, "phone:device-" + approved));
+      assert.equal(request.threadId, "a");
+      assert.equal(request.backend, "codex");
+    },
+    dispatch: async request => {
+      sends++;
+      assert.deepEqual(request.input, [{ type: "text", text: "Check pairing first." }]);
+      messages.push({ id: "2", role: "user", text: "Check pairing first." },
+        { id: "3", role: "assistant", text: "Pairing verified. Both screens show the same code." });
+      return { backend: "codex", threadId: "a", turnId: "one" };
+    },
+  });
+  let ledger = owner();
+  const service = new ConnectReads({
+    index: async () => ({ threads: [{ id: "a", title: "Review the iPhone preview", source: "codex", updatedAt: 1 }] }),
+    read: async () => ({ replay: { messages, pagination: { hasPreviousPage: false } } }),
+    replies: {
+      ownerId: () => id,
+      submit: async (scope, submission) => {
+        const { clientRequest, request } = submission;
+        assert.equal(scope, "phone:device-" + approved);
+        assert.deepEqual(request, { backend: "codex", threadId: "a", input: [{ type: "text", text: "Check pairing first." }] });
+        requestId = clientRequest.id;
+        const receipt = await ledger.submit(durableFederationCallerScope(id, scope), submission);
+        // Lose the reply after dispatch. Reconnect must query the receipt,
+        // without resubmitting the user's text.
+        drop();
+        raw.close();
+        raw = new Database(file);
+        ledger = owner();
+        return receipt;
+      },
+      get: async (scope, request) => {
+        assert.equal(scope, "phone:device-" + approved);
+        assert.equal(request.id, requestId);
+        receipts++;
+        messages.push({ id: "4", role: "assistant", text: "Back online." });
+        service.invalidate(new Set([JSON.stringify(["codex", "a"])]));
+        return ledger.get(durableFederationCallerScope(id, scope), request);
+      },
+    },
+  });
+  const route = createConnectRoute({
+    identity, signal: lifetime.signal, origin: "null", handle: service.handle, closed: service.closed,
+    local: {
+      pins: () => approved ? [{ id: "device-" + approved, key: Buffer.from(approved, "base64url"), scopes: 7n }] : [],
+      pairing: () => !!pair.current,
+      observe: pair.observe,
+      subscribe: callback => { refresh = callback; return () => {}; },
+    },
+  }, { hostname: "gateway.example.com", verify: async (_, token) => token === "edge-assertion" });
+  let origins = 0, refreshes = 0, signIns = 0, refused = 0;
+  const origin = createOrigin((_, response) => {
+    origins++;
+    response.writeHead(404).end();
+  });
+  origin.on("upgrade", (req, socket, head) => {
+    origins++;
+    route.upgrade(req, socket, head);
+  });
+  origin.listen(0, "127.0.0.1");
+  await once(origin, "listening");
+  const port = origin.address().port;
+  t.after(() => origin.close());
+  const cert = join(dir, "cert.pem"), key = join(dir, "key.pem");
+  tool("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-keyout", key, "-out", cert,
+    "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost", "-addext", "extendedKeyUsage=serverAuth");
+  sim("keychain", device, "add-root-cert", cert);
+  const result = Promise.withResolvers<void>();
+  const seen = new Set<string>();
+  let challenge = "", redirect = "";
+  const proxy = createServer({ key: readFileSync(key), cert: readFileSync(cert) }, async (req, res) => {
+    const url = new URL(req.url!, edge);
+    const json = (data: object) => res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(data));
+    const body: Buffer[] = [];
+    for await (const chunk of req) body.push(chunk);
+    const raw = Buffer.concat(body).toString();
+    if (url.pathname === "/.well-known/oauth-authorization-server") {
+      return json({ authorization_endpoint: edge + "/authorize", registration_endpoint: edge + "/register",
+        token_endpoint: edge + "/token", code_challenge_methods_supported: ["S256"] });
+    }
+    if (url.pathname === "/register") {
+      const registration = JSON.parse(raw);
+      assert.equal(registration.token_endpoint_auth_method, "none");
+      redirect = registration.redirect_uris[0];
+      assert.match(redirect, /^http:\/\/127\.0\.0\.1:\d+\/callback$/);
+      return json({ client_id: "phone" });
+    }
+    if (url.pathname === "/authorize") {
+      const query = url.searchParams;
+      assert.equal(query.get("redirect_uri"), redirect);
+      assert.equal(query.get("resource"), "https://gateway.example.com");
+      assert.equal(query.get("code_challenge_method"), "S256");
+      challenge = query.get("code_challenge")!;
+      return res.writeHead(302, { Location: redirect + "?code=fixture&state=" + query.get("state") }).end();
+    }
+    if (url.pathname === "/token") {
+      const form = new URLSearchParams(raw);
+      assert.equal(form.get("resource"), "https://gateway.example.com");
+      assert.equal(form.get("client_id"), "phone");
+      if (form.get("grant_type") === "authorization_code") {
+        assert.equal(form.get("code"), "fixture");
+        assert.equal(form.get("redirect_uri"), redirect);
+        assert.equal(createHash("sha256").update(form.get("code_verifier")!).digest("base64url"), challenge);
+        if (++signIns === 1) return json({ access_token: "denied", refresh_token: "unused", expires_in: 900 });
+        return json({ access_token: "first", refresh_token: "rotate+once", expires_in: 10 });
+      }
+      assert.equal(form.get("grant_type"), "refresh_token");
+      assert.equal(form.get("refresh_token"), "rotate+once");
+      refreshes++;
+      return json({ access_token: "next", refresh_token: "rotated", expires_in: 900 });
+    }
+    res.writeHead(401).end();
+  });
+  proxy.on("upgrade", (request, socket, head) => {
+    if (request.url?.startsWith("/test/")) {
+      const event = request.url.slice(6);
+      socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+      if (seen.has(event)) return;
+      if (!event.startsWith("code/") || pair.current?.candidate) seen.add(event);
+      if (event.startsWith("code/") && pair.current?.candidate) {
+        const { code, key } = pair.current.candidate;
+        if (event.slice(5) !== code) result.reject(new Error("Different approval code"));
+        else {
+          capture("approval");
+          approved = pair.consume(qr.nonce, key);
+        }
+      }
+      if (event === "sent") {
+        capture("sent");
+        approved = undefined;
+        refresh();
+      }
+      if (event === "revoked") result.resolve();
+      if (event.startsWith("error")) result.reject(new Error(event));
+      return;
+    }
+    assert.equal(request.url, phonePath);
+    if (request.headers.authorization !== "Bearer " + (refreshes ? "next" : "first")) {
+      if (request.headers.authorization === "Bearer denied") {
+        assert.equal(origins, 0);
+        refused++;
+      }
+      socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+      return;
+    }
+    delete request.headers.authorization;
+    request.headers.host = "gateway.example.com";
+    request.headers["cf-access-jwt-assertion"] = "edge-assertion";
+    const upstream = connect(port, "127.0.0.1");
+    drop = () => { socket.destroy(); upstream.destroy(); };
+    socket.on("error", () => upstream.destroy());
+    socket.on("close", () => upstream.destroy());
+    upstream.on("error", () => socket.destroy());
+    upstream.on("close", () => socket.destroy());
+    upstream.write("GET " + request.url + " HTTP/1.1\r\n" + Object.entries(request.headers)
+      .map(([k, v]) => k + ": " + v).join("\r\n") + "\r\n\r\n");
+    upstream.write(head);
+    socket.pipe(upstream).pipe(socket);
+  });
+  proxy.listen(0, "127.0.0.1");
+  await once(proxy, "listening");
+  t.after(() => { proxy.close(); proxy.closeAllConnections(); });
+  const endpoint = "wss://127.0.0.1:" + proxy.address().port;
+  const edge = endpoint.replace("wss:", "https:");
+  for (const upgrade of [true, false]) {
+    const denied = httpsRequest(edge + phonePath, { ca: readFileSync(cert), agent: false, headers: upgrade
+      ? { Connection: "Upgrade", Upgrade: "websocket", "Sec-WebSocket-Protocol": "pwragent-fed.v3" } : {} });
+    denied.end();
+    const [response] = await once(denied, "response");
+    assert.equal(response.statusCode, 401);
+    response.resume();
+  }
+  assert.equal(origins, 0);
+  const app = join(dir, "iphone");
+  mkdirSync(app);
+  for (const name of ["Web", "PwrAgent.swift", "Info.plist", "PwrAgent.xcodeproj"]) {
+    cpSync(resolve("apps/iphone", name), join(app, name), { recursive: true });
+  }
+  const page = join(app, "Web/index.html");
+  writeFileSync(page, readFileSync(page, "utf8").replace("connect-src 'none'", "connect-src " + endpoint));
+  // Use the real native client, PKCE, callback listener and Keychain. Only the
+  // disposable target maps Access to local TLS and replaces the browser click.
+  const swift = readFileSync("apps/iphone/Access.swift", "utf8")
+    .replace('let origin = "https://" + host', 'let origin = "' + edge + '"')
+    .replace('url.port == nil,', 'url.port == ' + proxy.address().port + ',')
+    .replace("url.host == host || url.host == team", 'url.host == "127.0.0.1"')
+    .replace('"wss://" + host + "/v3/fed/phone"', '"' + endpoint + phonePath + '"')
+    .replace(/let browser = ASWebAuthenticationSession[\s\S]*?if !browser.start\(\) \{ self.close\(\) \}/, `
+              let http = URLSession(configuration: .ephemeral, delegate: Transport(), delegateQueue: .main)
+              let (_, response) = try await http.data(from: url)
+              guard let location = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Location"),
+                let destination = URL(string: location), destination.host == "127.0.0.1"
+              else { throw AccessError.invalid }
+              let (_, result) = try await http.data(from: destination)
+              guard (result as? HTTPURLResponse)?.statusCode == 302, let code = self.code else { throw AccessError.invalid }
+              self.complete?(.success(code))
+              self.complete = nil
+    `);
+  assert.ok(!swift.includes("let browser = ASWebAuthenticationSession"));
+  writeFileSync(join(app, "Access.swift"), swift);
+  buildSync({ entryPoints: ["apps/iphone/client.ts"], bundle: true, platform: "browser", target: "safari18",
+    outfile: join(app, "Web/client.js"), banner: { js: `
+      const RealSocket = WebSocket;
+      window.WebSocket = class { constructor() { throw Error("Unexpected browser socket"); } };
+      function notify(event) { new RealSocket("${endpoint}/test/" + event); }
+      window.onerror = (message, file, line) => notify("error/" + line + "/" + encodeURIComponent(message));
+    ` }, footer: { js: `
+      window.pairPhone("pwragent-mobile://pair?${params}");
+      let clicked = false, sent = false;
+      setInterval(() => {
+        const q = s => document.querySelector(s);
+        if (q("#main .primary")) q("#main .primary").click();
+        if (q("code")) notify("code/" + q("code").textContent);
+        if (q(".thread")) q(".thread").click();
+        if (!clicked && !q("footer").hidden && q("article")) {
+          clicked = true;
+          q("textarea").value = "Check pairing first.";
+          q("#send").click(); q("#send").click();
+        }
+        if (!sent && q("#main").textContent.includes("Back online.") && q("#receipt").textContent === "Sent") {
+          sent = true; notify("sent");
+        }
+        if (sent && q("#status").textContent.includes("Offline") && !q("article")) notify("revoked");
+      }, 500);
+    ` } });
+  const output = join(dir, "DerivedData");
+  tool("xcodebuild", "-quiet", "-project", join(app, "PwrAgent.xcodeproj"), "-scheme", "PwrAgent", "-configuration",
+    "Debug", "-destination", "id=" + device, "-derivedDataPath", output, "-jobs", "4", "build");
+  sim("install", device, join(output, "Build/Products/Debug-iphonesimulator/PwrAgent.app"));
+  sim("launch", device, "com.pwrdrvr.pwragent.mobile");
+  const timer = setTimeout(() => { capture("failure"); result.reject(new Error("Simulator did not finish")); }, 45000);
+  try { await result.promise; } finally {
+    clearTimeout(timer);
+    sim("terminate", device, "com.pwrdrvr.pwragent.mobile");
+    raw.close();
+  }
+  assert.ok(origins >= 3);
+  assert.equal(refused, 1);
+  assert.equal(signIns, 2);
+  assert.equal(refreshes, 1);
+  assert.equal(sends, 1);
+  assert.equal(receipts, 1);
+});

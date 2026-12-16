@@ -446,13 +446,21 @@ export function respond(identity: Identity, init: ClientInit, selection: Negotia
     encodeServerAccept(reply);
     const full = hash(th, encrypted);
     let active = true;
-    const complete = once(({ finish, pins }: { finish: Bytes; pins: readonly Pin[] }) => {
+    const complete = once(({ finish, pins, observePairing }: {
+      finish: Bytes; pins: readonly Pin[]; observePairing?: (peer: Peer) => void;
+    }) => {
       check(active);
       active = false;
       try {
         encodeClientFinish({ auth: finish });
         const remote = decodeClientAuthPayload(open(state.c, zero, full, finish));
         verifyIdentity(remote.peer.key, clientSignatureInput(full, remote.peer), remote.signature);
+        // A signed pairing request can notify the local owner but never
+        // establish a session. Approval takes effect on a fresh handshake.
+        if (observePairing && remote.peer.id.startsWith("pair-")) {
+          observePairing(remote.peer);
+          check(false, "pairing requires a new connection");
+        }
         const scopes = pinnedScopes(remote.peer, pins) & selected.scopes;
         return {
           ...state.establish(remote.peer, scopes, selected.profiles),

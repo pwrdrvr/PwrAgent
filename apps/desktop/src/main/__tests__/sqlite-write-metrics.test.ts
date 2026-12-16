@@ -31,6 +31,10 @@ import { AutomationStore } from "../storage/automation-store";
 import { AutomationScheduler } from "../automations/automation-scheduler";
 import { DesktopAutomationService } from "../automations/desktop-automation-service";
 import { RuntimeLeaseManager } from "../runtime-lease-manager";
+import { DurableTurnRequestService } from "@pwragent/owner-core/durable-turn-request-service";
+import { SqliteDurableTurnRequestStore } from "../storage/durable-turn-request-store";
+import { canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
+import { createHash, randomUUID } from "node:crypto";
 import { ScheduledThreadActionService } from "../scheduled-actions/scheduled-thread-action-service";
 import { ScheduledThreadActionStore } from "../storage/scheduled-thread-action-store";
 import { ThreadTodoStore } from "../storage/thread-todo-store";
@@ -4998,6 +5002,43 @@ describe("sqlite write metrics", () => {
       note: "clear one child-owner parent overlay and refresh its root-owner pin",
       scenario: "federated-child-archive-ungroup",
       writes,
+    });
+  });
+
+  it("Connect dispatches a durable phone reply only once across retries and receipt reads", async () => {
+    const dispatch = vi.fn(async () => ({ backend: "codex" as const, threadId: "a", turnId: "turn" }));
+    const service = new DurableTurnRequestService({
+      storage: new SqliteDurableTurnRequestStore(stateDb), ownerInstanceId: "owner", authorize: async () => {}, dispatch,
+    });
+    const request = { backend: "codex" as const, threadId: "a", input: [{ type: "text" as const, text: "hello" }] };
+    const clientRequest = { version: 1 as const, id: randomUUID(), createdAt: Date.now(), payloadHash: "" };
+    clientRequest.payloadHash = createHash("sha256").update(canonicalDurableTurnRequest("owner", { clientRequest, request })).digest("hex");
+    const { writes } = await measureSqliteWrites(async () => {
+      for (let i = 0; i < 2; i++) {
+        expect((await service.submit("phone:device", { request, clientRequest })).state).toBe("dispatched");
+        expect((await service.get("phone:device", { backend: "codex", threadId: "a", id: clientRequest.id }))?.state).toBe("dispatched");
+      }
+    });
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expectSqliteWriteBudget({ scenario: "connect-phone-reply", note: "one text turn, one retry and two receipt reads", writes });
+  });
+
+  it("Connect shares the profile lease without writing per read or reconnect", async () => {
+    const leases = new RuntimeLeaseManager({
+      instanceId: "connect-owner", processId: 1234, profileName: "default",
+      store: new AppRuntimeInstanceStore(stateDb),
+    });
+    leases.acquire("messaging");
+    const { writes } = await measureSqliteWrites(() => {
+      expect(leases.acquire("federation", "connect").acquired).toBe(true);
+      for (let i = 0; i < 10; i++) {
+        expect(leases.acquire("federation", "connect").acquired).toBe(true);
+        expect(leases.snapshot("federation").leaseHeld).toBe(true);
+      }
+      leases.release("federation", "connect");
+    });
+    expectSqliteWriteBudget({
+      scenario: "connect-profile-lease", note: "link, ten reconnects and unlink on an active profile", writes,
     });
   });
 

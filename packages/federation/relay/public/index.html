@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="color-scheme" content="dark light">
+  <title>PwrAgent Connect</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header><strong>PwrAgent Connect</strong><button id="logout">Sign out</button></header>
+  <main>
+    <nav><button hidden id="back">Back</button><button hidden id="refresh">Refresh</button></nav>
+    <p id="status" role="status">Signing in…</p>
+    <h1 tabindex="-1" id="title">Computers</h1>
+    <button id="update" hidden>New activity · Refresh</button>
+    <section id="content" aria-labelledby="title"></section>
+    <button hidden id="more"></button>
+  </main>
+</body>
+</html>

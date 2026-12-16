@@ -9,6 +9,12 @@ loopback gateway listener published through Cloudflare Tunnel. Direct
 localhost/LAN WebSocket URLs use the same PwrAgent enrollment and peer
 authentication.
 
+[PwrAgent Connect for iPhone](../apps/iphone/README.md) reuses the owner's
+Cloudflare Access gateway with Managed OAuth. Scan a QR code, sign in on
+the phone and approve the device on the computer for reading or reading and
+sending. Only local threads are available. This PWF3-only route leaves ad hoc
+Federation, desktop invites and the peer roster unchanged.
+
 ## Security Boundaries
 
 Federation uses two independent admission layers:

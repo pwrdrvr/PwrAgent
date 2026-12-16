@@ -1,0 +1,241 @@
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import WebSocket from "ws";
+import { afterEach, expect, it, vi } from "vitest";
+import { generateFederationIdentityKeyPair } from "@pwragent/federation/federation-identity";
+import { bindSocket, subprotocol } from "@pwragent/federation/pwf3-transport/ws-carrier";
+import { phonePath } from "@pwragent/federation/pwf3-transport/connect-host";
+import { FederationGatewayWebSocketServer } from "@pwragent/federation/federation-transport";
+import { tuple } from "@pwragent/federation/pwf3-navigation/wire";
+import { Pwf3CollectionId } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3IdentityKeyStore } from "../federation/pwf3-identity-key-store";
+import type { ConnectRegistration } from "../federation/cloudflare-setup-storage";
+import { disposeManagedConnect, getManagedConnect } from "../federation/connect-service";
+
+const hostname = "gateway.example.com";
+const setup = {
+  hostname, gate: "oauth", listenPort: 12345, dnsId: "dns", applicationId: "app", applicationAud: "aud",
+  teamDomain: "team.cloudflareaccess.com", verifier: { clientId: "fixture", clientSecret: "private" },
+};
+const state = vi.hoisted(() => ({
+  saved: undefined as ConnectRegistration | undefined,
+  release: vi.fn(), secure: vi.fn(), load: vi.fn(), boundary: vi.fn(), probe: vi.fn(),
+  version: 1,
+}));
+let gateway: FederationGatewayWebSocketServer;
+let endpoint = "";
+vi.mock("../federation/federation-runtime", () => ({ getDesktopFederationRuntime: () => ({ phoneGateway: () => gateway }) }));
+vi.mock("../federation/cloudflare-security-validation", () => ({ validateCloudflareBoundary: state.boundary }));
+vi.mock("../federation/cloudflare-access-sign-in", () => ({ getCloudflareAccessSignIn: () => ({ probe: state.probe }) }));
+vi.mock("../app-server/backend-registry", () => ({ getDesktopBackendRegistry: () => ({ onEvent: () => () => {} }) }));
+vi.mock("../app-server/navigation-query-source", () => ({ loadLocalNavigationQueryIndex: async () => ({ threads: [] }) }));
+vi.mock("../runtime-lease-manager", () => ({
+  getRuntimeLeaseManager: () => ({
+    acquire: () => ({ acquired: true }), release: state.release, snapshot: () => ({ leaseHeld: true }),
+  }),
+}));
+vi.mock("../federation/cloudflare-setup-storage", () => ({
+  requireSecureStorage: state.secure,
+  loadCloudflareSetup: state.load,
+  getCloudflareSetupStorageVersion: () => state.version,
+  loadConnectRegistration: async () => state.saved,
+  saveConnectRegistration: async (registration?: ConnectRegistration) => { state.saved = registration; },
+}));
+async function prepare(verify: (token: string) => boolean | Promise<boolean> = token => token === "valid") {
+  const keys = generateFederationIdentityKeyPair();
+  gateway = new FederationGatewayWebSocketServer({
+    gatewayInstanceId: "gateway_one", host: "127.0.0.1", port: 0,
+    gatewayPrivateKeyPem: keys.privateKeyPem, gatewayPublicKeyPem: keys.publicKeyPem,
+    store: {
+      upsertPeer: vi.fn(), getPeer: vi.fn(), createEnrollment: vi.fn(),
+      findMatchingPendingEnrollment: vi.fn(), markEnrollmentUsed: vi.fn(), appendAudit: vi.fn(),
+    },
+    verifyCloudflareAccessAssertion: ({ token }) => verify(token),
+  });
+  endpoint = (await gateway.start()).url + phonePath;
+  state.load.mockResolvedValue(setup);
+  state.boundary.mockResolvedValue(Array.from({ length: 4 }, () => ({ passed: true })));
+  state.probe.mockResolvedValue(hostname);
+}
+
+afterEach(async () => {
+  await disposeManagedConnect();
+  await gateway?.stop();
+  state.saved = undefined;
+  vi.unstubAllGlobals();
+  vi.clearAllMocks();
+});
+
+it("binds only to the existing verified gateway and unlinks without stopping it", async () => {
+  await prepare();
+  const service = getManagedConnect();
+  await service.run({ action: "connect-gateway" });
+  expect(service.status).toMatchObject({ linked: true, state: "online", hostname, devices: [] });
+  expect(state.boundary).toHaveBeenCalledWith(expect.objectContaining({ endpoint: "https://" + hostname + phonePath }));
+  expect(JSON.stringify(service.status)).not.toContain("private");
+  expect(JSON.stringify(state.saved)).not.toContain("fixture");
+  expect(state.saved).not.toHaveProperty("credentials");
+  await service.run({ action: "connect-unlink" });
+  expect(state.saved).toBeUndefined();
+  expect(state.release).toHaveBeenCalledWith("federation", "connect");
+  expect((await gateway.start()).url + phonePath).toBe(endpoint);
+});
+
+it("requires both authenticated and anonymous controls for HTTP and upgrade, including after restart", async () => {
+  await prepare();
+  const service = getManagedConnect();
+  for (let mask = 0; mask < 16; mask++) {
+    state.boundary.mockResolvedValueOnce(Array.from({ length: 4 }, (_, bit) => ({ passed: !!(mask & 1 << bit) })));
+    await service.run({ action: "connect-gateway" });
+    expect(service.status.state === "online").toBe(mask === 15);
+    expect(!!state.saved).toBe(mask === 15);
+  }
+  await disposeManagedConnect();
+  state.boundary.mockResolvedValueOnce([]);
+  await getManagedConnect().run({ action: "restore" });
+  await expect(getManagedConnect().run({ action: "connect-pair" })).rejects.toThrow("offline");
+});
+
+it("rejects an Access change while validation is in flight", async () => {
+  await prepare();
+  state.probe.mockImplementationOnce(async () => { state.version++; });
+  await getManagedConnect().run({ action: "connect-gateway" });
+  expect(state.saved).toBeUndefined();
+  expect(getManagedConnect().status.state).toBe("failed");
+});
+
+it("cannot migrate a phone grant to a different Access boundary on restart", async () => {
+  await prepare();
+  await getManagedConnect().run({ action: "connect-gateway" });
+  const linked = state.saved;
+  expect(linked?.gateway).toEqual({ applicationId: "app", audience: "aud", team: setup.teamDomain });
+  await disposeManagedConnect();
+  state.boundary.mockClear();
+  for (const change of [
+    { gate: "service-token" }, { verifier: { ...setup.verifier, revoked: true } },
+    { hostname: "other.example.com" }, { applicationId: "another" }, { applicationAud: "another" },
+    { teamDomain: "another.cloudflareaccess.com" }, { dnsId: undefined },
+  ]) {
+    state.load.mockResolvedValueOnce({ ...setup, ...change });
+    await getManagedConnect().run({ action: "restore" });
+    expect(getManagedConnect().status).toMatchObject({ linked: true, state: "failed" });
+    expect(state.saved).toEqual(linked);
+  }
+  expect(state.boundary).not.toHaveBeenCalled();
+});
+
+it("never admits a pairing upgrade across an Access application change", async () => {
+  const verifying = Promise.withResolvers<void>();
+  const verified = Promise.withResolvers<boolean>();
+  await prepare(() => {
+    verifying.resolve();
+    return verified.promise;
+  });
+  const service = getManagedConnect();
+  await service.run({ action: "connect-gateway" });
+  await service.run({ action: "connect-pair" });
+  const socket = new WebSocket(endpoint, subprotocol, {
+    headers: { host: hostname, "cf-access-jwt-assertion": "valid" },
+  });
+  const opened = once(socket, "open").then(() => true, () => false);
+  await verifying.promise;
+  state.version++;
+  verified.resolve(true);
+  expect(await opened).toBe(false);
+  expect(service.status.invite).toBeUndefined();
+});
+
+it("cannot begin provisioning without secure storage", async () => {
+  state.secure.mockImplementationOnce(() => { throw new Error("Locked"); });
+  await getManagedConnect().run({ action: "connect-gateway" });
+  expect(getManagedConnect().status.state).toBe("failed");
+  expect(getManagedConnect().status.detail).toContain("requires secure storage");
+  expect(state.load).not.toHaveBeenCalled();
+});
+
+it("requires the exact host and a validated Access assertion even during pairing", async () => {
+  await prepare();
+  await getManagedConnect().run({ action: "connect-gateway" });
+  await getManagedConnect().run({ action: "connect-pair" });
+  for (const host of ["wrong.example.com", hostname]) {
+    for (const token of ["", "invalid", "valid"]) {
+      const socket = new WebSocket(endpoint, subprotocol, {
+        headers: { host, ...(token ? { "cf-access-jwt-assertion": token } : {}) },
+      });
+      if (host === hostname && token === "valid") {
+        await once(socket, "open");
+        const closed = once(socket, "close");
+        gateway.closeCloudflareConnections();
+        await closed;
+      } else await expect(once(socket, "open")).rejects.toThrow("403");
+    }
+  }
+});
+
+it.each([false, true])("restores only explicitly approved phone keys and persists revocation (send=%s)", async send => {
+  await prepare();
+  await getManagedConnect().run({ action: "connect-gateway" });
+  const phone = Pwf3IdentityKeyStore.fromPem("test", generateFederationIdentityKeyPair().privateKeyPem);
+  const key = Buffer.from(phone.key).toString("base64url");
+  const restore = async () => {
+    const service = getManagedConnect();
+    await service.run({ action: "restore" });
+    expect(service.status.state).toBe("online");
+    return service;
+  };
+  const service = getManagedConnect();
+  await service.run({ action: "connect-pair" });
+  const invitation = service.status.invite!;
+  const params = new URL(invitation.url).searchParams;
+  const pin = { id: params.get("id")!, key: Buffer.from(params.get("key")!, "base64url"), scopes: 7n };
+  const read = Promise.withResolvers<number>();
+  expect(params.get("access")).toBe("oauth");
+  expect(params.get("host")).toBe(hostname);
+  expect(params.get("team")).toBe(setup.teamDomain);
+  const connect = async (id: string) => {
+    const socket = new WebSocket(endpoint, subprotocol, { headers: { host: hostname, "cf-access-jwt-assertion": "valid" } });
+    await once(socket, "open");
+    const closed = once(socket, "close");
+    const ready = Promise.withResolvers<void>();
+    socket.once("close", () => ready.reject(new Error("Connection closed")));
+    const session = bindSocket(socket, {
+      identity: { ...phone, id }, pins: () => [pin], now: () => performance.now(),
+      features: 32n, profiles: new Map([[1, 1], [2, 1]]), scopes: 7n,
+      ready: () => ready.resolve(),
+      handle: async frame => { if (frame.streamId === 1) read.resolve(frame.frameType); },
+    }, pin);
+    await ready.promise;
+    return { session, closed };
+  };
+  const proposal = await connect("pair-" + params.get("nonce"));
+  await proposal!.closed;
+  expect(state.saved?.devices).toEqual([]);
+  expect(service.status.invite?.candidate?.key).toBe(key);
+  await service.run({ action: "connect-approve", nonce: invitation.nonce, key, send });
+  expect(service.status.invite).toBeUndefined();
+  await disposeManagedConnect();
+  const restored = await restore();
+  expect(restored.status.devices).toEqual([{ key, send }]);
+  const admitted = await connect("device-" + key);
+  expect(admitted).toBeDefined();
+  admitted!.session.request(1, "collection.read", 2000, tuple(Pwf3CollectionId.THREAD_LIST, null), AbortSignal.timeout(3000));
+  expect(await read.promise).toBe(2);
+  expect(admitted!.session.scopes).toBe(send ? 7n : 3n);
+  await restored.run({ action: "connect-revoke", key });
+  await admitted!.closed;
+  await disposeManagedConnect();
+  expect((await restore()).status.devices).toEqual([]);
+  await expect(connect("device-" + key)).rejects.toBeDefined();
+});
+
+it("never restarts a tunnel with no edge authentication, even with approved phones", async () => {
+  const host = randomUUID();
+  state.saved = { host, hostname: "pwa-" + host + ".example.com",
+    privateKeyPem: generateFederationIdentityKeyPair().privateKeyPem, devices: [{ key: "A".repeat(43), send: true }] };
+  for (const action of ["restore", "connect-retry"] as const) {
+    await getManagedConnect().run({ action });
+    expect(state.boundary).not.toHaveBeenCalled();
+    expect(getManagedConnect().status.state).toBe("failed");
+    expect(getManagedConnect().status.invite).toBeUndefined();
+  }
+});

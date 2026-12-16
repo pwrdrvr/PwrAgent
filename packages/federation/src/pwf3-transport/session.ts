@@ -15,7 +15,11 @@ export interface Port {
 
 export interface Options extends crypto.Negotiation {
   identity: crypto.Identity;
+  /** Enable only on a dedicated reader endpoint with an owner-side handler. */
+  transcriptPages?: boolean;
+  phoneReplies?: boolean;
   pins(): readonly crypto.Pin[];
+  observePairing?: (peer: crypto.Peer) => void;
   now(): number;
   ready?(session: Session): void;
   handle(frame: Pwf3Frame, signal: AbortSignal, session: Session): Promise<void>;
@@ -48,6 +52,9 @@ const methods = new Map<string, readonly [bigint, number, number]>([
   ["federation.envelope", [1n, 1, 1]],
   ["backend.readThread", [2n, 1, 1]],
   ["navigation.read", [1n, 1, 1]],
+  ["thread.readPage", [2n, 2, 1]],
+  ["thread.reply", [7n, 2, 1]],
+  ["thread.receipt", [7n, 2, 1]],
   ["collection.subscribe", [1n, 1, 1]],
   ["thread.interrupt", [4n, 2, 1]],
 ]);
@@ -217,6 +224,7 @@ export class Session {
     } else if (this.server) {
       const result = this.server.complete({
         finish: crypto.decodeClientFinish(bytes).auth, pins: this.options.pins(),
+        observePairing: this.options.observePairing,
       });
       this.keys = result;
       if (result.grantRenewRequired) this.mux.push(control(10, result.scopes), this.options.now());
@@ -519,7 +527,9 @@ export class Session {
     const envelope = body(frame);
     const method = envelope.get(1);
     const rule = rpcRule(method, envelope.get(3));
-    if (!rule || (this.scopes & rule[0]) !== rule[0] || (this.profiles?.get(rule[1]) ?? 0) < rule[2]) {
+    if (!rule || (method === "thread.readPage" && !this.options.transcriptPages)
+      || ((method === "thread.reply" || method === "thread.receipt") && !this.options.phoneReplies)
+      || (this.scopes & rule[0]) !== rule[0] || (this.profiles?.get(rule[1]) ?? 0) < rule[2]) {
       return this.dispatchError(streamId, E.ERR_SCOPE_DENIED, true);
     }
     if (rule[0] & 1n && !this.profiles?.get(1)) {

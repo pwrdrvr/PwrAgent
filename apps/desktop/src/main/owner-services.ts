@@ -139,6 +139,7 @@ import { GithubPrFetcher, setGithubThreadMergeObserver } from "./pr-status/githu
 import { setGitLabThreadMergeObserver } from "./pr-status/gitlab-pr-fetcher";
 import { createGitHubRepositoryParentLookup } from "./pr-status/github-repository-parent";
 import { initializeDesktopFederationRuntime } from "./federation/federation-runtime";
+import { disposeManagedConnect, getManagedConnect } from "./federation/connect-service";
 import { initializeDesktopMessagingRuntime } from "./messaging/messaging-runtime";
 import { reconcileAppUpdateRestart, subscribeAgentUpdateNotices } from "./messaging/agent-update-notices";
 import { MessagingAppUpdateControls, sameTarget } from "./messaging/app-update-controls";
@@ -527,6 +528,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
             // Registry events can continue through the app-server drain. Renderer
             // delivery needs federation to hydrate and route those events.
             disposeOwnerRendererEvents();
+            await disposeManagedConnect();
             await disposeDesktopFederationRuntime();
             // Release the profile lease only after the listener is down: a
             // replacement that acquired while the old socket was still bound
@@ -2803,6 +2805,7 @@ wireOwnerRendererEvents();
     }
     return runtime;
   })() : undefined;
+  if (bootMode === "active-profile") void getManagedConnect().run({ action: "restore" });
   return {
     isRunning, registry, service, config, settings, federationRuntime, messagingRuntime,
     mcpGateway, scheduledActions, automations, leaseManager, federationLease, messagingLease,

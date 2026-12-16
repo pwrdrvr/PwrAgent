@@ -2920,6 +2920,12 @@ export class DesktopFederationRuntime {
     }
   }
 
+  phoneGateway(listenPort: number) {
+    if (this.stopping || this.loopbackListenPort() !== listenPort
+      || getDesktopSettingsService().readFederationConfig().cloudflareGatewayEnabled === false) return undefined;
+    return this.server;
+  }
+
   cloudflareSecurityProbes(listenPort: number) {
     if (!Number.isInteger(listenPort) || listenPort < 1 || listenPort > 65535
       || this.stopping || !this.server || this.loopbackListenPort() !== listenPort) {

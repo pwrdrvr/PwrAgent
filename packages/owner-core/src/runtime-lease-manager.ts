@@ -19,7 +19,7 @@ const RUNTIME_BOOT_TIME_TOLERANCE_MS = 5_000;
  * enabled, disabled or fail independently of the others.
  */
 export type RuntimeLeaseKind = "messaging" | "federation" | "mcp_connections" | "background" | "factory";
-export type RuntimeLeaseClaim = "runtime" | "thread_owner";
+export type RuntimeLeaseClaim = "runtime" | "thread_owner" | "connect";
 
 export type RuntimeLeaseHolder = {
   instanceId: string;
@@ -202,7 +202,7 @@ export class RuntimeLeaseManager {
     }
     // Repeated thread operations only read the held lease. Service acquisition
     // retains its original persistence lifecycle and write budget.
-    if (claim === "thread_owner" && this.snapshot(kind).leaseHeld) {
+    if (claim !== "runtime" && this.snapshot(kind).leaseHeld) {
       this.addClaim(kind, claim);
       return { acquired: true };
     }

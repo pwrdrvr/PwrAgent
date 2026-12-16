@@ -16,6 +16,29 @@ function stateFile(name: string) {
 const SETUP_FILE = "cloudflare-federation.enc";
 const SESSION_FILE = "cloudflare-access-session.enc";
 const DRAFT_FILE = "cloudflare-federation-draft.json";
+const CONNECT_FILE = "connect-personal-v3.enc";
+
+export interface ConnectRegistration {
+  host: string;
+  hostname: string;
+  // Absent on early direct-tunnel registrations. Never reconnect those.
+  gateway?: { applicationId: string; audience: string; team: string };
+  devices: { key: string; send: boolean }[];
+  privateKeyPem: string;
+}
+
+export async function loadConnectRegistration(): Promise<ConnectRegistration | undefined> {
+  const data = await readOptional(CONNECT_FILE);
+  if (!data) return undefined;
+  requireSecureStorage();
+  return JSON.parse(secretEncryption.decryptString(data)) as ConnectRegistration;
+}
+
+export async function saveConnectRegistration(value?: ConnectRegistration) {
+  if (!value) return fs.rm(stateFile(CONNECT_FILE), { force: true });
+  requireSecureStorage();
+  await writeAtomic(CONNECT_FILE, secretEncryption.encryptString(JSON.stringify(value)));
+}
 
 let cloudflareSetupStorageVersion = 0;
 
@@ -107,7 +130,7 @@ export class CloudflareAccessVerificationTargetCache {
   }
 }
 
-function requireSecureStorage() {
+export function requireSecureStorage() {
   if (!secretEncryption.isEncryptionAvailable()
     || (process.platform === "linux" && secretEncryption.getSelectedStorageBackend?.() === "basic_text")
     || isSecretStorageDisabledByEnv()) {

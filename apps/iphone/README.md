@@ -1,0 +1,161 @@
+# PwrAgent Connect for iPhone
+
+Connect links an installed iPhone app to one or more PwrAgent computers.
+Each computer uses its owner's existing Federation gateway and Cloudflare
+Access application. Access authenticates the phone before the WebSocket
+upgrade enters the tunnel. PWF3 then authenticates the approved device and
+encrypts its session with the computer. Ad hoc Federation stays independent.
+
+## Try it from this checkout
+
+1. On a Mac, run `pnpm install` at the repository root. Open
+   [PwrAgent.xcodeproj](PwrAgent.xcodeproj) in Xcode. Select the PwrAgent
+   scheme, your signing team and an iPhone running iOS 18 or newer. Run the app.
+   Xcode bundles the local TypeScript client using the worktree's esbuild.
+   [Developer Mode](https://developer.apple.com/documentation/xcode/enabling-developer-mode-on-a-device)
+   is required for development builds. The bundle ID
+   `com.pwrdrvr.pwragent.mobile` replaces a previously installed prototype
+   with that ID. Use a distinct ID for a separate installation.
+2. Run the desktop from this branch on the computer that owns your threads.
+   Under **Settings → Federation → Cloudflare Access**, use an online gateway
+   set up on this profile with **Sign in with an identity**. First-time users
+   can jump there from **PwrAgent Connect → Set up Cloudflare Access**.
+   Keep Managed OAuth and the 127.0.0.1 callback enabled. The Access application
+   must cover the whole hostname including `/v3/fed/phone`. Keep the gateway's
+   validation service token active. The phone receives no service token.
+3. In **PwrAgent Connect**, choose **Use protected gateway**. Once **Online**,
+   choose **Pair iPhone**. Scan the QR with Camera or paste the link in the app.
+   Check the hostname, tap **Sign in and pair** and sign in to Cloudflare Access
+   with an allowed identity. Compare the eight characters on both devices.
+   If they differ, cancel on the desktop and generate a new QR. Each invitation
+   expires after five minutes and can approve one device.
+4. Choose **Allow reading** or **Allow reading and sending** on the computer.
+   Sending can start agent work with the existing thread's permissions and
+   incur provider charges. Browse local threads, open one, load earlier messages
+   and send plain text. Reopen the app and pick the saved computer to reconnect.
+   Pair each additional computer independently.
+5. **Revoke** on the computer removes one phone's grant and closes its session.
+   Already accepted work can continue. **Forget** on the phone clears its key,
+   local Access grant and pending receipt. **Unlink this computer** removes all
+   phone access and leaves the shared gateway, Access application and DNS intact.
+   Keep the owner awake and online.
+
+**Online** requires a successful check of the exact phone URL. For both
+HTTPS and WebSocket upgrades, the gateway must observe the authenticated
+control, and Cloudflare must refuse the anonymous control without it reaching
+the gateway. OAuth discovery must also succeed. If a check fails, check the
+gateway profile, Access policy, service token, Managed OAuth and secure
+storage. A bare hostname, a client-only setup or a tunnel alone is insufficient.
+
+An earlier prototype created a separate tunnel without Access. Those links
+cannot reconnect. Unlink the old registration, remove only the matching
+prototype DNS record and named tunnel in Cloudflare, then pair again. If the
+owner key or Access application changes, verify the computer out of band,
+forget the old entry and pair again.
+
+## What the phone can do
+
+The list covers local threads only. The active screen refreshes on owner
+invalidations. A scrolled view offers a manual refresh. Updates arrive at
+turn and item boundaries, without token streaming or background push. Paged
+replay returns message text. It omits terminal access, tools, attachments,
+workspace transfers, new threads, steering, approvals and remote routing.
+A phone can save 32 computers and view one at a time. Each owner allows up
+to 16 devices.
+
+An approved sender can submit one pending text reply per computer, up to
+16 KiB. The phone stores an ID and pending reply in the device Keychain before
+transmission. The computer validates the pinned device, grant and local thread,
+constructs the turn itself and uses its durable request ledger. A queued turn
+is labeled queued. On ambiguous delivery, use **Check delivery**. The phone
+checks the original receipt after reconnect and never resubmits automatically.
+Check the thread before clearing an unresolved receipt or sending a new copy.
+Unsubmitted drafts stay in memory on the phone.
+
+## Security and protocol
+
+* Cloudflare serves public login and OAuth discovery at the edge. The native
+  client uses [Managed OAuth](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/managed-oauth/),
+  authorization code with S256 PKCE, random state and a temporary loopback
+  callback. The browser dismissal link carries no code. Keychain stores the
+  host-bound grant. Swift refreshes it before reconnecting and supplies the
+  bearer on the WebSocket upgrade. WebKit never receives the tokens.
+* The gateway requires the configured hostname, a loopback connection from
+  cloudflared and a signed Access assertion for its team and application
+  audience. Only `pwragent-fed.v3` is accepted on `/v3/fed/phone`. An identity
+  admitted by Access can reach this route. It still needs owner approval to
+  read or send. The encrypted phone registration contains the owner ID,
+  private key, gateway identity and per-device keys and grants.
+* The desktop checks edge enforcement on activation and restoration. Removing
+  Access or adding a bypass later can allow anonymous traffic into the tunnel.
+  Origin validation still blocks phone upgrades without a valid assertion.
+  Access checks the upgrade. To disconnect an active phone, revoke it on
+  the owner. Cloudflare terminates TLS and sees the login identity, hostname,
+  network addresses, timing, sizes and public handshake metadata. No PwrAgent
+  Worker or Durable Object receives phone traffic.
+* The QR carries the owner ID, label, hostname, Access team, public key, random
+  challenge and expiry. It cannot grant access. A verified phone signature
+  only proposes a candidate. Authorization requires a matching local approval
+  and a fresh handshake. iOS holds a different Ed25519 signing key per computer
+  in the unlocked-device-only Keychain. Only a signed, app-bundled WebKit client
+  can ask the native bridge to sign PWF3 client proofs. The app loads no hosted
+  code. Protect both devices and the app signing and update process.
+* PWF3 authenticates both endpoints with Ed25519 and uses ephemeral X25519
+  and AES-GCM records between the phone and computer. Noise is absent from
+  Connect. The network operator has no traffic keys or device approval role.
+  Provider secrets, execution, authoritative transcripts and durable receipts
+  remain on the owner. Each viewer gets an independent encrypted session.
+  A future shared forwarding service could route by opaque recipient handles
+  without decrypting records. Reusing one ciphertext across devices would
+  need separate authenticated key wrapping and membership rotation.
+* `collection.read` lists threads and an invalidation feed triggers refreshes.
+  `thread.readPage` takes ID, backend and optional earlier cursor. Its three
+  result fields are messages, older cursor and send permission. On this endpoint
+  only, grant 7 includes `thread.reply` and `thread.receipt`. Grant 3 allows
+  reading only. Both new calls take thread ID, backend and request UUID.
+  Replies also carry creation time in milliseconds and text. The returned
+  fields are receipt state, optional outcome and request UUID. There is no
+  client-selected execution mode, routing envelope or generic backend RPC.
+* The listener caps connections at 32, sessions at 16 and concurrent requests
+  at eight. Records are bounded at 65,559 bytes and RPC payloads at 256 KiB.
+  The phone bounds queues and socket backlog, times out the handshake after
+  15 seconds and requests after ten. Reconnection reauthenticates and reloads
+  the active view. Oversized pages may fail. There is no offline transcript cache.
+
+## Comparison and verification
+
+[T3 Connect](https://t3.codes/docs/remote-access) offers account discovery and
+a managed endpoint. Here each owner operates a protected gateway in their
+own account and approves each phone. There is no central directory of users
+or third-party provisioning in the developer's account. The separate
+[managed directory experiment](../../packages/federation/relay/README.md)
+records workerd tests and historical measurements for a different design.
+
+From the repository root on macOS with Xcode, Node 24, OpenSSL and an iOS
+Simulator runtime, run the following. Set `PHONE_TYPE` and `PHONE_RUNTIME`
+to installed simulator identifiers if needed. The defaults are iPhone 17 Pro
+and iOS 26.2.
+
+```sh
+mkdir -p .local
+pnpm exec esbuild scripts/connect-iphone.test.ts --bundle --platform=node --format=cjs --outfile=.local/connect-iphone.cjs
+node --test .local/connect-iphone.cjs
+pnpm exec vitest run --config vitest.workspace.mts --maxWorkers=4 \
+  apps/desktop/src/main/__tests__/connect- \
+  apps/desktop/src/renderer/src/features/settings/__tests__/ConnectSetup.test.tsx
+```
+
+The disposable simulator uses an isolated CA and a local TLS fixture in
+place of Cloudflare and the browser tap. It checks anonymous HTTP and
+upgrade rejection with zero origin requests, a denied bearer, reauthentication,
+PKCE, the loopback callback and token rotation. The app pairs with the PWF3
+owner, reads a synthetic thread, taps Send twice and loses the connection
+after dispatch. The owner reopens the SQLite ledger. The phone checks the
+receipt once after reconnect, receives an update and disconnects on revocation.
+The simulator and CA are deleted. Live Managed OAuth, physical-device behavior
+and public edge performance still need verification. A previous public test
+used the retired tunnel without Access and cannot verify this flow.
+
+The owner storage test measured three
+commits and 24,752 WAL bytes for one submission, one retry and two lookups.
+At 140 such submissions per day that is 3.47 MB/day, excluding normal agent work.

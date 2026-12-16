@@ -1,3 +1,4 @@
+import { createConnectRoute, phonePath, type ConnectHostOptions } from "./pwf3-transport/connect-host";
 import type { createRoutes } from "./pwf3-transport/gateway";
 import type {
   FederationConnectionVia,
@@ -613,6 +614,26 @@ export class FederationGatewayWebSocketServer {
   readonly securityProbes = new CloudflareOriginProbes();
   private readonly envelopeDiagnostics = new FederationEnvelopeDiagnostics();
   private pwf3?: ReturnType<typeof createRoutes>;
+  private phone?: ReturnType<typeof createConnectRoute>;
+
+  attachPhone(hostname: string, options: ConnectHostOptions) {
+    const verify = this.options.verifyCloudflareAccessAssertion;
+    if (!verify || !this.httpServer || this.stopping || this.phone || this.options.cloudflareEnabled?.() === false) {
+      throw new Error("Protected gateway unavailable");
+    }
+    const route = createConnectRoute(options, {
+      hostname,
+      verify: async (request, token) => isLoopbackAddress(request.socket.remoteAddress)
+        && await verify({ token, request }) === true && this.phone === route && !this.cloudflareDisabled(request)
+        && this.options.cloudflareEnabled?.() !== false,
+    });
+    this.phone = route;
+    options.signal.addEventListener("abort", () => {
+      if (this.phone === route) this.phone = undefined;
+    }, { once: true });
+    return () => this.phone === route;
+  }
+
   private httpServer?: http.Server;
   private wsServer?: WebSocketServer;
   private sweepTimer?: ReturnType<typeof setInterval>;
@@ -682,15 +703,21 @@ export class FederationGatewayWebSocketServer {
         socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n", closeAfterFlush);
         return;
       }
+      const proof = this.securityProbes.observe(request);
+      if (proof) {
+        socket.end(`HTTP/1.1 204 No Content\r\nConnection: close\r\nCache-Control: no-store\r\nX-PwrAgent-Probe-Proof: ${proof}\r\n\r\n`, closeAfterFlush);
+        return;
+      }
+      // Never let a phone upgrade reach desktop pairing, peer RPC or a legacy handler.
+      if (request.url === phonePath) {
+        if (this.phone) this.phone.upgrade(request, socket, head);
+        else socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n", closeAfterFlush);
+        return;
+      }
       if (request.url?.startsWith("/v3/fed/") || request.headers["sec-websocket-protocol"]?.split(",")
         .some(value => value.trim() === "pwragent-fed.v3")) {
         if (this.pwf3) this.pwf3.upgrade(request, socket, head);
         else socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n", closeAfterFlush);
-        return;
-      }
-      const proof = this.securityProbes.observe(request);
-      if (proof) {
-        socket.end(`HTTP/1.1 204 No Content\r\nConnection: close\r\nCache-Control: no-store\r\nX-PwrAgent-Probe-Proof: ${proof}\r\n\r\n`, closeAfterFlush);
         return;
       }
       this.wsServer?.handleUpgrade(request, socket, head, (client) => {
@@ -756,6 +783,8 @@ export class FederationGatewayWebSocketServer {
     const httpServer = this.httpServer;
     this.wsServer = undefined;
     this.httpServer = undefined;
+    this.phone?.close();
+    this.phone = undefined;
     this.pwf3?.stop();
     this.pwf3 = undefined;
     this.connections.clear();
@@ -882,6 +911,8 @@ export class FederationGatewayWebSocketServer {
   }
 
   closeCloudflareConnections(): void {
+    this.phone?.close();
+    this.phone = undefined;
     for (const connection of this.connections.values()) {
       if (connection.via === "cloudflare-tunnel") (connection.terminate ?? connection.close)();
     }

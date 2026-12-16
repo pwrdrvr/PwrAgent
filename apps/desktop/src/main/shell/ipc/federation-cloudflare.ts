@@ -15,6 +15,7 @@ import {
   saveCloudflareSetupDraft,
 } from "../../federation/cloudflare-setup-storage";
 import { cloudflareConnector } from "../../federation/cloudflare-connector";
+import { getManagedConnect } from "../../federation/connect-service";
 import { CLOUDFLARE_LINKS, cloudflareTokenTemplateUrl, resolveCloudflareLink } from "../../federation/cloudflare-links";
 import { compareCloudflaredVersions, createCloudflaredReleaseCheck } from "../../federation/cloudflared-release";
 import { getCloudflareAccessSignIn } from "../../federation/cloudflare-access-sign-in";
@@ -129,11 +130,17 @@ function signInEndpoint(): string {
   return endpoint;
 }
 
+// Status polling must never repeat the gateway's network checks.
+function connectStatus(): CloudflareSetupStatus {
+  return { connect: getManagedConnect().status, connected: false, connectorRunning: false, connectorInstalled: false, clients: [] };
+}
+
 export function registerCloudflareSetupIpc(): void {
   ipcMain.removeHandler(FEDERATION_CLOUDFLARE_SETUP_CHANNEL);
   ipcMain.handle(FEDERATION_CLOUDFLARE_SETUP_CHANNEL, async (_event, request: CloudflareSetupRequest): Promise<CloudflareSetupStatus> => {
     if (!request || typeof request !== "object") throw new Error("Invalid Cloudflare setup request.");
     if (request.action === "status") return describe(undefined, { refreshConnector: request.refresh === true });
+    if (request.action === "connect-status") return connectStatus();
     // Outside the latch: it exists to release a sign-in that holds it.
     if (request.action === "cancel-sign-in") {
       getCloudflareAccessSignIn().cancel();
@@ -166,6 +173,15 @@ export function registerCloudflareSetupIpc(): void {
     busy = true;
     try {
       switch (request.action) {
+        case "connect-gateway":
+        case "connect-unlink":
+        case "connect-retry":
+        case "connect-pair":
+        case "connect-dismiss":
+        case "connect-approve":
+        case "connect-revoke":
+          await getManagedConnect().run(request);
+          return connectStatus();
         case "token-link": {
           const current = await loadCloudflareSetup().catch(() => undefined);
           const draft = await loadCloudflareSetupDraft().catch(() => undefined);
