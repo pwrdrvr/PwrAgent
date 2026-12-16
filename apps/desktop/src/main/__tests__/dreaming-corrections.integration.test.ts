@@ -1,0 +1,217 @@
+import { readdirSync } from "node:fs";
+import path from "node:path";
+import { expect, it, vi } from "vitest";
+import { ScriptRegistry } from "@pwragent/owner-core/script-registry";
+import type { WorkflowRun, WorkflowStep } from "@pwragent/owner-core/workflow-graph-engine";
+import { parseOpenAIDecisionAdHocDefinition } from "@pwragent/shared/openai-decisions";
+import { ScriptStore } from "@pwragent/sqlite-storage/script-store";
+import { ThreadTodoStore } from "@pwragent/sqlite-storage/thread-todo-store";
+import { WorkflowGraphStore } from "@pwragent/sqlite-storage/workflow-graph-store";
+import { DesktopBackendRegistry } from "../app-server/backend-registry";
+import { builtinScripts } from "../scripts/builtin-scripts";
+import { ScriptFileStore } from "../scripts/script-file-store";
+import { ScriptService } from "../scripts/script-service";
+import { compileScript } from "../scripts/script-worker";
+import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
+import { StateDb } from "../state/state-db";
+import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
+import { ThreadTodoService } from "../thread-todos/thread-todo-service";
+import { builtinWorkflows } from "../workflows/builtin-workflows";
+import { scanCorrections } from "../workflows/dreaming-corrections";
+import { WorkflowService } from "../workflows/workflow-service";
+import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
+import { savingsWorker } from "./helpers/savings-worker";
+import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
+
+it("mines local corrections once, with one capped decision and only human-review To-dos", async () => {
+  vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+  const { dbPath, tempDir } = createTempStateDb("corrections-");
+  const db = StateDb.open(dbPath);
+  const actor = { backend: "codex" as const, threadId: "operator", turnId: "one" };
+  const terminal = Promise.withResolvers<WorkflowRun>();
+  class Observed extends WorkflowGraphStore {
+    override save(run: WorkflowRun, ...steps: WorkflowStep[]) {
+      super.save(run, ...steps);
+      if (run.status === "failed" || run.status === "succeeded") terminal.resolve(run);
+    }
+  }
+  const store = new Observed(db, path.join(tempDir, "graphs"), builtinWorkflows);
+  const records = new ThreadTodoStore(db);
+  const todos = new ThreadTodoService({ store: records });
+  const now = Date.now();
+  const rules = ["Prefer pnpm.", "Always run lint before pushing."];
+  const ids = ["019dd225-74fb-7a83-b4e4-5970680d9382", "fb28c38b-37ca-4348-bbae-010a4bc027de"];
+  const calls: string[] = [];
+  const host = {
+    resolveThreadFileAccessRoots: async () => [tempDir], resolveAgentCallerExecutionMode: async () => "full-access",
+    getThreadAgentMetadata: async () => ({}),
+    getCachedThreadSummary: () => ({ linkedDirectories: [{ path: tempDir }] }),
+    assertNotBootstrap: vi.fn(),
+    assertOrdinaryThread: vi.fn(),
+    overlayStore: new SqliteOverlayStore(db),
+    threadTodoHandler: { importReviews: vi.fn(() => db.setMeta("unexpected.import", "yes")) },
+    withCodexThreadClient: async (_id: string, read: (client: unknown) => Promise<unknown>) =>
+      read({ readThread: async () => ({ entries: [
+        { type: "review", id: "unseen", review: "untracked finding", createdAt: now },
+        ...rules.flatMap((rule, i) => [
+          { type: "message", id: "a" + i, role: "assistant", text: "private reply", createdAt: now - 1 },
+          { type: "message", id: "u" + i, role: "user", text: rule, createdAt: now },
+        ]),
+      ] }) }),
+    callScriptTool: async (_caller: unknown, name: string, args: Record<string, unknown>) => {
+      calls.push(name);
+      if (name === "add_todo") return todos.add({ ...actor, input: args as { title: string } });
+      if (name !== "decisions_invoke") throw new Error("Unexpected tool");
+      expect(parseOpenAIDecisionAdHocDefinition(args.definition).ok).toBe(true);
+      expect(JSON.stringify(args.inputs)).not.toMatch(/private|thread-/i);
+      expect(args.inputs).toHaveLength(2);
+      return { state: "completed", succeeded: 2, results: ["personal_skill", "repo_skill"].map((choice, index) =>
+        ({ index, ok: true, answers: [{ choice }] })) };
+    },
+  } as unknown as DesktopBackendRegistry;
+  Object.setPrototypeOf(host, DesktopBackendRegistry.prototype);
+  const replays = vi.spyOn(host, "readDreamingEntries");
+  const scripts = new ScriptRegistry(new ScriptStore(db), new ScriptFileStore(tempDir), builtinScripts, compileScript);
+  const service = new WorkflowService(host, async () => { throw new Error(); }, () => false, String, store,
+    new ScriptService(host, scripts));
+  try {
+    await savingsWorker(tempDir);
+    for (const id of ids) {
+      db.raw.prepare(`INSERT INTO thread_usage_turns
+        (usage_turn_id, provider, backend, thread_id, observed_at, completed_at, updated_at)
+        VALUES (?, 'openai', 'codex', ?, ?, ?, ?)`).run(id, id, now, now, now);
+      if (id === ids[0]) {
+        const single = await service.dreaming({ action: "preview" }, () => undefined);
+        expect(single.preview).toMatchObject({ candidates: [], estimatedUsd: 0 });
+        expect.soft(replays).not.toHaveBeenCalled();
+        replays.mockClear();
+      }
+    }
+    const inspect = () => service.dreaming({ action: "preview" }, () => undefined);
+    const [preview, concurrent] = await Promise.all([inspect(), inspect()]);
+    expect.soft(replays).toHaveBeenCalledTimes(2);
+    expect(concurrent).toEqual(preview);
+    expect(concurrent.preview).not.toBe(preview.preview);
+    replays.mockClear();
+    // Requests arriving after sampling starts need a fresh snapshot. Hold
+    // one replay open while two separate requests join the next preview.
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    replays.mockImplementationOnce(async () => {
+      started.resolve();
+      await release.promise;
+      return [];
+    });
+    const first = inspect();
+    await started.promise;
+    const late = inspect();
+    await Promise.resolve();
+    const last = inspect();
+    release.resolve();
+    expect((await first).preview?.candidates).toEqual([]);
+    expect((await late).preview).toEqual(preview.preview);
+    expect((await last).preview).toEqual(preview.preview);
+    expect(replays).toHaveBeenCalledTimes(4);
+    replays.mockClear();
+    expect(preview.preview).toMatchObject({ estimatedUsd: 0.002, candidates: [{ source: "correction" }, { source: "correction" }] });
+    expect(calls).toHaveLength(0);
+    expect(db.getMeta("unexpected.import")).toBeUndefined();
+    const before = readdirSync(tempDir).filter(name => name !== "graphs");
+    const { writes } = await measureSqliteWrites(async () => {
+      await service.dreaming({ action: "run", actor }, () => undefined);
+      expect(await terminal.promise).toMatchObject({ exit: "review_ready", micros: 2000 });
+    });
+    expect(calls).toEqual(["decisions_invoke", "add_todo", "add_todo"]);
+    expect(replays).toHaveBeenCalledTimes(2);
+    const cards = todos.list();
+    expect(cards).toHaveLength(2);
+    expect(JSON.stringify(cards)).not.toMatch(/private|No, /i);
+    const persisted = db.raw.prepare("SELECT title, detail, action_json FROM thread_todos").all();
+    expect(JSON.stringify(persisted)).not.toMatch(/Always run lint before pushing|Prefer pnpm|private reply/i);
+    for (const card of cards) {
+      expect(card.action).toBeUndefined();
+      for (const id of ids) expect(card.detail).toContain(id);
+      for (const rule of rules) expect(JSON.stringify(card).toLowerCase()).not.toContain(rule.toLowerCase());
+      expect(card.detail).toContain("@@ -0,0");
+      expect(card.detail).toContain("+description:");
+    }
+    expect(cards.some(card => card.detail?.includes("~/.agents/skills/"))).toBe(true);
+    expect(cards.some(card => card.detail?.includes("+++ b/.agents/skills/"))).toBe(true);
+    expect(readdirSync(tempDir).filter(name => name !== "graphs")).toEqual(before);
+    const ledger = store.savings();
+    const keys = cards.map(card => card.key!);
+    const scan = () => scanCorrections(host, ledger, now, new AbortController().signal);
+    expect(ledger.correctionOutcomes(keys).map(entry => entry.status)).toEqual(["drafted", "drafted"]);
+    expect(await scan()).toEqual([]);
+    const { writes: settled } = await measureSqliteWrites(async () => {
+      records.setStatus({ id: cards[0]!.id, status: "done", now });
+      records.setStatus({ id: cards[1]!.id, status: "dismissed", now });
+    });
+    const { writes: idle } = await measureSqliteWrites(async () => {
+      expect(ledger.correctionOutcomes(keys).map(entry => entry.status).sort()).toEqual(["adopted", "dismissed"]);
+      expect(await scan()).toEqual([]);
+    });
+    expectSqliteWriteBudget({ scenario: "corrections-idle", note: "Rescan after adoption and dismissal", writes: idle });
+    expectSqliteWriteBudget({ scenario: "corrections-settled", note: "One adoption and one dismissal", writes: settled });
+    expectSqliteWriteBudget({ scenario: "corrections-drafted", note: "Two reviewed targets in one Dreaming batch", writes });
+  } finally {
+    service.stop();
+    db.close();
+    removeTempStateDbDir(tempDir);
+    vi.unstubAllEnvs();
+  }
+});
+
+it("bounds owner reads by distinct recent local threads even with duplicate deliveries", async () => {
+  const now = Date.now();
+  const readThread = vi.fn(async () => undefined);
+  const host = { getCachedThreadSummary: () => ({ linkedDirectories: [], projectKey: "proj" }), readDreamingEntries: readThread } as unknown as DesktopBackendRegistry;
+  for (const count of [8, 16, 32, 64]) {
+    readThread.mockClear();
+    const threads = Array.from({ length: count }, (_, i) => ({ backend: "codex", threadId: "t" + i }));
+    const ledger = { correctionSources: () => ({ threads: [...threads, ...threads], reviews: [] }),
+      correctionOutcomes: () => [] } as unknown as ReturnType<WorkflowGraphStore["savings"]>;
+    expect(await scanCorrections(host, ledger, now, new AbortController().signal)).toEqual([]);
+    expect(readThread).toHaveBeenCalledTimes(Math.min(24, count));
+  }
+});
+
+it("skips cold and ambiguous projects and never opens a review-only replay", async () => {
+  const now = Date.now();
+  const reviews = ["first", "second"].map(threadId => ({ backend: "codex", threadId,
+    items: [{ status: "declined", resolution: { actor: "user", at: now, note: "Use pnpm instead of npm" } }] }));
+  const ledger = { correctionSources: () => ({ threads: [], reviews }), correctionOutcomes: () => [] } as unknown as ReturnType<WorkflowGraphStore["savings"]>;
+  for (const summary of [undefined, { linkedDirectories: [{ path: "a" }, { path: "b" }] },
+    { linkedDirectories: [], projectKey: "shared" }]) {
+    const readThread = vi.fn(async () => undefined);
+    const host = { getCachedThreadSummary: () => summary, readThread, readDreamingEntries: readThread } as unknown as DesktopBackendRegistry;
+    const candidates = await scanCorrections(host, ledger, now, new AbortController().signal);
+    expect.soft(candidates.length).toBe(Number(!!summary && !summary.linkedDirectories.length));
+    expect.soft(readThread).not.toHaveBeenCalled();
+  }
+});
+
+it("skips singleton projects but keeps a corroborating review outside the replay sample", async () => {
+  const now = Date.now();
+  const threads = Array.from({ length: 25 }, (_, i) => ({ backend: "codex", threadId: "t" + i }));
+  const ledger = {
+    correctionSources: () => ({ threads, reviews: [{ ...threads[24], items: [
+      { id: "r", status: "declined", resolution: { actor: "user", at: now, note: "Prefer pnpm." } },
+    ] }] }),
+    correctionOutcomes: () => [],
+  } as unknown as ReturnType<WorkflowGraphStore["savings"]>;
+  const read = vi.fn(async () => [
+    { type: "message", id: "a", role: "assistant", createdAt: now },
+    { type: "message", id: "u", role: "user", text: "Prefer pnpm.", createdAt: now },
+  ]);
+  const host = {
+    getCachedThreadSummary: ({ threadId }: { threadId: string }) => ({
+      linkedDirectories: [], projectKey: threadId === "t24" ? "t0" : threadId,
+    }),
+    readDreamingEntries: read,
+  } as unknown as DesktopBackendRegistry;
+  const result = await scanCorrections(host, ledger, now, new AbortController().signal);
+  expect(result).toMatchObject([{ runs: 2, declined: 1 }]);
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(read).toHaveBeenCalledWith(threads[0]);
+});
