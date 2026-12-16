@@ -109,7 +109,7 @@
     "@xterm/addon-web-links": "0.13.0-beta.331",
     "@xterm/addon-webgl": "0.20.0-beta.330",
     "@xterm/headless": "6.1.0-beta.335",
-    "@xterm/xterm": "6.1.0-beta.337",
+    "@xterm/xterm": "6.1.0-beta.340",
     "abort-controller": "3.0.0",
     "ajv": "8.20.0",
     "better-sqlite3": "^13.0.3",
