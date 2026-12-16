@@ -17,10 +17,16 @@ export class Credit {
   private lanes = new Map<number, number>();
   private streams = new Map<string, number>();
 
+  constructor(private readonly changed?: (lane: number, stream: number) => void) {}
+
+  streamAllows(lane: number, stream: number, bytes: number) {
+    return (this.streams.get(lane + "/" + stream) ?? 0) + bytes <= streamLimit;
+  }
+
   allows(lane: number, stream: number, bytes: number) {
     return this.total + bytes <= connectionLimit
       && (this.lanes.get(lane) ?? 0) + bytes <= connectionLimit
-      && (this.streams.get(lane + "/" + stream) ?? 0) + bytes <= streamLimit;
+      && this.streamAllows(lane, stream, bytes);
   }
 
   change(lane: number, stream: number, bytes: number) {
@@ -31,6 +37,7 @@ export class Credit {
     this.lanes.set(lane, (this.lanes.get(lane) ?? 0) + bytes);
     if (next) this.streams.set(key, next);
     else this.streams.delete(key);
+    this.changed?.(lane, stream);
   }
 }
 
@@ -43,57 +50,127 @@ interface Item {
 const order = [2, 4, 3, 5];
 const quantum = [0, 0, 65536, 32768, 65536, 16384];
 
+// Both ready streams and frames need constant-time removal from the middle.
+interface Link<T> {
+  value: T;
+  prev?: Link<T>;
+  next?: Link<T>;
+}
+
+class Queue<T> {
+  first?: Link<T>;
+  private last?: Link<T>;
+
+  append(value: T) {
+    const link: Link<T> = { value, prev: this.last };
+    if (this.last) this.last.next = link;
+    else this.first = link;
+    this.last = link;
+    return link;
+  }
+
+  remove(link: Link<T>) {
+    if (link.prev) link.prev.next = link.next;
+    else this.first = link.next;
+    if (link.next) link.next.prev = link.prev;
+    else this.last = link.prev;
+  }
+}
+
+interface Stream {
+  items: Queue<Item>;
+  ready?: Link<number>;
+  request?: Link<Item>;
+}
+
+class Lane {
+  readonly streams = new Map<number, Stream>();
+  readonly ready = new Queue<number>();
+  bytes = 0;
+  count = 0;
+  deficit = 0;
+}
+
 export class Mux {
-  private queues = Array.from({ length: 6 }, () => [] as Item[]);
-  private sizes = Array<number>(6).fill(0);
-  private deficit = Array<number>(6).fill(0);
+  private lanes = Array.from({ length: 6 }, () => new Lane());
   private cursor = 0;
-  readonly credit = new Credit();
+  readonly credit = new Credit((lane, id) => this.refresh(lane, id));
+
+  // Revisit just the changed stream on a debit, WINDOW_UPDATE or head change.
+  private refresh(lane: number, id: number) {
+    const queue = this.lanes[lane]!;
+    const stream = queue.streams.get(id);
+    if (!stream) return;
+    const item = stream.items.first?.value;
+    if (item && this.credit.streamAllows(lane, id, item.bytes.length)) {
+      stream.ready ??= queue.ready.append(id);
+    } else if (stream.ready) {
+      queue.ready.remove(stream.ready);
+      stream.ready = undefined;
+    }
+    if (!item) queue.streams.delete(id);
+  }
 
   push(frame: Pwf3Frame, queued: number) {
     const bytes = unwrap(Pwf3Codec.encode(frame));
-    const lane = frame.lane;
-    if (this.sizes[lane]! + bytes.length > connectionLimit || this.queues[lane]!.length >= 4096) throw flow;
-    this.sizes[lane] += bytes.length;
-    this.queues[lane]!.push({ frame: unwrap(Pwf3Codec.decode(bytes)), bytes, queued });
+    const { lane, streamId } = frame;
+    const queue = this.lanes[lane]!;
+    if (queue.bytes + bytes.length > connectionLimit || queue.count >= 4096) throw flow;
+    const item = { frame: unwrap(Pwf3Codec.decode(bytes)), bytes, queued };
+    const stream: Stream = queue.streams.get(streamId) ?? { items: new Queue<Item>() };
+    const request = lane === 2 && frame.frameType === 1;
+    if (request && stream.request) throw protocol;
+    queue.streams.set(streamId, stream);
+    const link = stream.items.append(item);
+    if (request) stream.request = link;
+    queue.count++;
+    queue.bytes += bytes.length;
+    this.refresh(lane, streamId);
+  }
+
+  private remove(stream: Stream, link: Link<Item>) {
+    const { lane, streamId } = link.value.frame;
+    const queue = this.lanes[lane]!;
+    stream.items.remove(link);
+    if (stream.request === link) stream.request = undefined;
+    queue.count--;
+    queue.bytes -= link.value.bytes.length;
+    this.refresh(lane, streamId);
+    return link.value;
   }
 
   cancelQueued(streamId: number) {
-    const rpc = this.queues[2]!;
-    const index = rpc.findIndex(({ frame }) => frame.streamId === streamId && frame.frameType === 1);
-    if (index < 0) return false;
-    this.sizes[2] -= rpc.splice(index, 1)[0]!.bytes.length;
+    const stream = this.lanes[2]!.streams.get(streamId);
+    if (!stream?.request) return false;
+    this.remove(stream, stream.request);
     return true;
   }
 
   discardData() {
-    for (const lane of order) {
-      this.queues[lane] = [];
-      this.sizes[lane] = 0;
-    }
+    for (const lane of order) this.lanes[lane] = new Lane();
   }
 
   take() {
-    const control = this.queues[1]!.shift();
-    if (control) {
-      this.sizes[1] -= control.bytes.length;
-      return control;
-    }
+    const control = this.lanes[1]!.streams.get(0);
+    if (control) return this.remove(control, control.items.first!);
     // At most 17 rounds to pay for a maximum-size frame with the smallest quantum.
-    for (let i = 0; i < 18 * order.length; i++) {
+    let idle = 0;
+    while (idle < order.length) {
       const lane = order[this.cursor]!;
-      const queue = this.queues[lane]!;
-      const item = queue[0];
-      if (item && this.credit.allows(lane, item.frame.streamId, item.bytes.length)) {
-        if (this.deficit[lane]! >= item.bytes.length) {
-          this.deficit[lane] -= item.bytes.length;
-          this.sizes[lane] -= item.bytes.length;
-          queue.shift();
-          return item;
+      const queue = this.lanes[lane]!;
+      const id = queue.ready.first?.value;
+      const stream = id === undefined ? undefined : queue.streams.get(id);
+      const link = stream?.items.first;
+      if (stream && link && this.credit.allows(lane, link.value.frame.streamId, link.value.bytes.length)) {
+        if (queue.deficit >= link.value.bytes.length) {
+          queue.deficit -= link.value.bytes.length;
+          return this.remove(stream, link);
         }
-        this.deficit[lane] += quantum[lane]!;
+        queue.deficit += quantum[lane]!;
+        idle = 0;
       } else {
-        this.deficit[lane] = 0;
+        queue.deficit = 0;
+        idle++;
       }
       this.cursor = (this.cursor + 1) % order.length;
     }

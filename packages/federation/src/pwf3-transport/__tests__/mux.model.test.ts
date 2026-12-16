@@ -1,0 +1,94 @@
+import fc from "fast-check";
+import { expect, it, vi } from "vitest";
+import { Pwf3Codec } from "../../pwf3/codec";
+import { Mux } from "../mux";
+import { fields } from "../session";
+
+function request(streamId: number) {
+  return { lane: 2 as const, streamId, flags: 0, frameType: 1, payload: fields("collection.read", 500, null) };
+}
+
+type Step = [op: "send" | "cancel" | "block" | "update" | "take", id: number];
+
+function replay(steps: Step[]) {
+  const mux = new Mux();
+  const blocked = new Set<number>();
+  const queued = new Set<number>();
+  for (const [op, id] of steps) {
+    if (op === "send" && !queued.has(id)) {
+      queued.add(id);
+      mux.push(request(id), 0);
+    } else if (op === "cancel") {
+      expect(mux.cancelQueued(id)).toBe(queued.delete(id));
+    } else if (op === "block" && !blocked.has(id)) {
+      blocked.add(id);
+      mux.credit.change(2, id, 524288);
+    } else if (op === "update" && blocked.delete(id)) {
+      mux.credit.change(2, id, -524288);
+    } else if (op === "take") {
+      const eligible = [...queued].filter(stream => !blocked.has(stream));
+      const next = mux.take()?.frame.streamId;
+      if (eligible.length) expect(eligible).toContain(next);
+      else expect(next).toBeUndefined();
+      if (next !== undefined) queued.delete(next);
+    }
+  }
+}
+
+it("dispatches an independent RPC past an exhausted stream", () => {
+  replay([["send", 1], ["block", 1], ["send", 3], ["take", 0], ["update", 1], ["take", 0]]);
+});
+
+it("agrees with eligible streams under credit changes and cancellation", () => {
+  const step = fc.tuple(fc.constantFrom("send", "cancel", "block", "update", "take"), fc.constantFrom(1, 3, 5));
+  fc.assert(fc.property(fc.array(step, { minLength: 1, maxLength: 50, size: "max" }), replay), {
+    numRuns: Number(process.env.MBT_RUNS ?? 5),
+  });
+});
+
+// Count visits to stored frames, independent of JS engine timing or array optimizations.
+function cancellationWork(n: number) {
+  const mux = new Mux();
+  let reads = 0;
+  const decode = Pwf3Codec.decode;
+  const spy = vi.spyOn(Pwf3Codec, "decode").mockImplementation(bytes => {
+    const result = decode(bytes);
+    if (result.ok) {
+      const id = result.value.streamId;
+      Object.defineProperty(result.value, "streamId", { get() { reads++; return id; } });
+    }
+    return result;
+  });
+  try {
+    for (let i = 1; i <= n; i++) mux.push(request(i), 0);
+    for (let i = n; i >= 1; i--) expect(mux.cancelQueued(i)).toBe(true);
+    expect(mux.take()).toBeUndefined();
+    return reads;
+  } finally {
+    spy.mockRestore();
+  }
+}
+
+it("bounds reverse cancellation work by the number of requests", () => {
+  const work = [64, 128, 256].map(cancellationWork);
+  expect(work.every((reads, i) => reads <= 4 * (64 << i))).toBe(true);
+});
+
+it("preserves PTY order while a second stream bypasses a full window", () => {
+  const mux = new Mux();
+  for (let i = 0; i < 10; i++) {
+    const payload = Buffer.alloc(65536 - 16, i);
+    mux.push({ lane: 4, streamId: 1, frameType: 1, flags: 0, payload }, i);
+  }
+  mux.push({ lane: 4, streamId: 3, frameType: 1, flags: 0, payload: Buffer.of(10) }, 10);
+  const sent = [];
+  for (let i = 0; i < 9; i++) {
+    const item = mux.take()!;
+    sent.push(item.queued);
+    mux.credit.change(4, item.frame.streamId, item.bytes.length);
+  }
+  expect(sent.filter(i => i !== 10)).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
+  expect(mux.take()).toBeUndefined();
+  mux.credit.change(4, 1, -131072);
+  expect([mux.take()?.queued, mux.take()?.queued]).toEqual([8, 9]);
+});
