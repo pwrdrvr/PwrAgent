@@ -194,7 +194,7 @@ export function ArtifactPreviewShelf(props: {
     >
       <div className="artifact-shelf__head">
         <span>PR Artifacts</span>
-        <span>{`${surviving.length} · ${prNumbers.map((num) => `#${num}`).join(", ")}`}</span>
+        <span className="artifact-shelf__count">{`${surviving.length} · ${prNumbers.map((num) => `#${num}`).join(", ")}`}</span>
       </div>
       <div className="artifact-shelf__grid" data-count={gridCount}>
         {shown.map((mention) => (

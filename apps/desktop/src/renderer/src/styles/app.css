@@ -55087,7 +55087,7 @@ div.composer-error-row__toggle {
   text-transform: uppercase;
 }
 
-.artifact-shelf__head span + span {
+.artifact-shelf__count {
   font-family: var(--font-mono);
   font-size: 11px;
   font-weight: var(--font-weight-medium);
