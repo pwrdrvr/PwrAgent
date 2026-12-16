@@ -104,6 +104,10 @@ function recordProfileStartup(profile: { profileName: string; profileDir: string
 export function initializeAppState(
   mode: AppStateMode = "active-profile",
   onPeriodicCleanup?: () => void,
+  options?: {
+    /** This host shows a renderer and will call `markProfileRendererReady`. */
+    recordsRendererReady?: boolean;
+  },
 ): {
   autoVacuum: AutoVacuumConversion | null;
   stateDb: StateDb;
@@ -157,6 +161,7 @@ export function initializeAppState(
     profileRuntimeHeartbeat = startProfileRuntimeHeartbeat(profileName, {
       instanceId: processIdentity.instanceId,
       startedAt: processIdentity.startedAt,
+      recordsRendererReady: options?.recordsRendererReady === true,
     });
   }
 

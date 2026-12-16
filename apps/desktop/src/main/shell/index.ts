@@ -1545,6 +1545,7 @@ async function activateGraduatedBootstrapProfile(
         {
           bootMode: "active-profile",
           startedAt: mainProcessStartedAt,
+          recordsRendererReady: true,
           onStateInitialized: (state) => reportAutoVacuumConversion(state.autoVacuum),
           shutdown: ownerServiceShutdownOptions(),
         },
@@ -1759,6 +1760,7 @@ export function bootstrapApp(): void {
     const ownerServices = await startOwnerServices(createDesktopOwnerHostServices(), {
       bootMode,
       startedAt: mainProcessStartedAt,
+      recordsRendererReady: true,
       onStateInitialized: (state) => reportAutoVacuumConversion(state.autoVacuum),
       shutdown: ownerServiceShutdownOptions(),
     });
