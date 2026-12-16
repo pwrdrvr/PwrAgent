@@ -45,6 +45,7 @@ interface Item {
   frame: Pwf3Frame;
   bytes: Buffer;
   queued: number;
+  required: bigint;
 }
 
 const order = [2, 4, 3, 5];
@@ -111,12 +112,12 @@ export class Mux {
     if (!item) queue.streams.delete(id);
   }
 
-  push(frame: Pwf3Frame, queued: number) {
+  push(frame: Pwf3Frame, queued: number, required = 0n) {
     const bytes = unwrap(Pwf3Codec.encode(frame));
     const { lane, streamId } = frame;
     const queue = this.lanes[lane]!;
     if (queue.bytes + bytes.length > connectionLimit || queue.count >= 4096) throw flow;
-    const item = { frame: unwrap(Pwf3Codec.decode(bytes)), bytes, queued };
+    const item = { frame: unwrap(Pwf3Codec.decode(bytes)), bytes, queued, required };
     const stream: Stream = queue.streams.get(streamId) ?? { items: new Queue<Item>() };
     const request = lane === 2 && frame.frameType === 1;
     if (request && stream.request) throw protocol;
@@ -146,8 +147,14 @@ export class Mux {
     return true;
   }
 
-  discardData() {
-    for (const lane of order) this.lanes[lane] = new Lane();
+  discardRevoked(lost: bigint) {
+    for (const lane of order) {
+      for (const stream of this.lanes[lane]!.streams.values()) {
+        for (let link = stream.items.first; link; link = link.next) {
+          if (link.value.required & lost) this.remove(stream, link);
+        }
+      }
+    }
   }
 
   take() {

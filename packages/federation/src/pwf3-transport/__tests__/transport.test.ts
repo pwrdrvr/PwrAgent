@@ -168,3 +168,70 @@ it("denies unregistered methods before application dispatch", async () => {
   await p.drain();
   expect(handle).toHaveBeenCalledWith(expect.objectContaining({ frameType: 3 }), expect.anything(), p.client);
 });
+
+async function renew(keep: bigint) {
+  const active = new Map<number, AbortSignal>();
+  const replies: number[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const p = pair(async (frame, signal, session) => {
+    if (frame.lane === 2 && frame.frameType !== 1) {
+      replies.push(frame.frameType);
+      return;
+    }
+    active.set(frame.streamId, signal);
+    await gate;
+    if (frame.lane === 2 && !signal.aborted) {
+      session.send({ ...frame, frameType: 2, payload: fields(true) });
+    }
+  });
+  try {
+    await p.drain();
+    p.client.request(1, "collection.read", 500, null, new AbortController().signal);
+    p.client.send({ lane: 4, streamId: 3, frameType: 1, flags: 0, payload: Buffer.of(1) });
+    await p.drain();
+    p.pin.scopes = keep;
+    p.server.refresh();
+    await p.drain();
+    release();
+    await p.drain();
+    expect({
+      rpcCancelled: active.get(1)?.aborted, terminalCancelled: active.get(3)?.aborted, replies,
+    }).toEqual({
+      rpcCancelled: !(keep & 1n), terminalCancelled: !(keep & 64n), replies: [keep & 1n ? 2 : 3],
+    });
+    expect(p.close).not.toHaveBeenCalled();
+  } finally {
+    release();
+    p.server.close();
+    p.client.close();
+  }
+}
+
+it("keeps authorized RPCs running when PTY access is removed", () => renew(1n));
+it("keeps the PTY alive when navigation access is removed", () => renew(64n));
+it("renews only the affected streams", async () => {
+  await fc.assert(fc.asyncProperty(fc.integer({ min: 0, max: 8190 }), mask => renew(BigInt(mask))), {
+    numRuns: Number(process.env.MBT_RUNS ?? 5),
+  });
+});
+
+it("keeps queued navigation calls across renewal and drops only revoked PTY writes", async () => {
+  const delivered: number[] = [];
+  const p = pair(async frame => { delivered.push(frame.streamId); });
+  try {
+    await p.drain();
+    // The first call owns the writer until its completion microtask runs.
+    p.server.request(1, "collection.read", 500, null, new AbortController().signal);
+    p.server.send({ lane: 4, streamId: 3, frameType: 1, flags: 0, payload: Buffer.of(1) });
+    p.server.request(5, "collection.read", 500, null, new AbortController().signal);
+    p.pin.scopes = 1n;
+    p.server.refresh();
+    await p.drain();
+    expect(delivered).toEqual([1, 5]);
+    expect(p.close).not.toHaveBeenCalled();
+  } finally {
+    p.server.close();
+    p.client.close();
+  }
+});

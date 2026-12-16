@@ -44,6 +44,12 @@ const methods = new Map<string, readonly [bigint, number, number]>([
   ["thread.interrupt", [4n, 2, 1]],
 ]);
 
+function dataScope({ lane, frameType }: Pwf3Frame) {
+  if (lane === 4) return frameType <= 2 ? 64n : 128n;
+  if (lane === 5) return 512n;
+  return lane === 3 ? 1n : 0n;
+}
+
 function budget(frame: Pwf3Frame, elapsed: number) {
   const map = body(frame);
   const left = uint(map.get(2)) - Math.ceil(elapsed);
@@ -69,9 +75,10 @@ export class Session {
   private paused = false;
   private closed = false;
   private ping?: number;
-  private running = new Map<number, AbortController>();
+  private running = new Map<number, { task: AbortController; required: bigint }>();
+  private dataTasks = new Map<bigint, AbortController>();
   private lifetime = new AbortController();
-  private cleanup = new Map<number, () => void>();
+  private pendingRpc = new Map<number, { remove: () => void; required: bigint }>();
   private timer: ReturnType<typeof setInterval>;
   private selected = 0n;
 
@@ -107,12 +114,20 @@ export class Session {
   private narrow(next: bigint) {
     if (!this.keys || next < 0n || (next & ~this.scopes)) throw protocol;
     if (next !== this.scopes) {
+      const lost = this.scopes & ~next;
       this.keys.scopes = next;
-      for (const task of this.running.values()) task.abort();
-      this.lifetime.abort();
-      this.lifetime = new AbortController();
-      this.mux.discardData();
-      for (const [streamId, remove] of [...this.cleanup]) {
+      this.mux.discardRevoked(lost);
+      for (const { task, required } of this.running.values()) {
+        if (required & lost) task.abort();
+      }
+      for (const [scope, task] of this.dataTasks) {
+        if (scope & lost) {
+          this.dataTasks.delete(scope);
+          task.abort();
+        }
+      }
+      for (const [streamId, { remove, required }] of [...this.pendingRpc]) {
+        if (!(required & lost)) continue;
         remove();
         this.dispatchError(streamId, E.ERR_SCOPE_DENIED);
       }
@@ -129,8 +144,9 @@ export class Session {
     this.rx?.zeroize();
     this.keys?.zeroize();
     this.lifetime.abort();
-    for (const task of this.running.values()) task.abort();
-    for (const remove of this.cleanup.values()) remove();
+    for (const { task } of this.running.values()) task.abort();
+    for (const task of this.dataTasks.values()) task.abort();
+    for (const { remove } of this.pendingRpc.values()) remove();
     this.port.close(code);
   }
 
@@ -175,11 +191,11 @@ export class Session {
 
   request(streamId: number, method: string, remaining: number, params: DetCbor, signal: AbortSignal) {
     signal.throwIfAborted();
-    if (this.closed || !this.tx || !uint(remaining) || this.cleanup.has(streamId)) throw protocol;
-    if (this.cleanup.size >= 4096) throw flow;
+    if (this.closed || !this.tx || !uint(remaining) || this.pendingRpc.has(streamId)) throw protocol;
+    if (this.pendingRpc.size >= 4096) throw flow;
     const payload = fields(method, remaining, params);
     const cancel = () => {
-      this.cleanup.get(streamId)?.();
+      this.pendingRpc.get(streamId)?.remove();
       if (this.mux.cancelQueued(streamId)) return;
       this.send({ lane: 2, frameType: 4, streamId, flags: 0, payload: fields(E.ERR_CANCELLED) });
     };
@@ -188,18 +204,28 @@ export class Session {
       this.dispatchError(streamId, E.ERR_DEADLINE_EXCEEDED);
     }, Math.min(remaining, 2147483647));
     signal.addEventListener("abort", cancel, { once: true });
-    this.cleanup.set(streamId, () => {
+    const remove = () => {
       clearTimeout(timer);
       signal.removeEventListener("abort", cancel);
-      this.cleanup.delete(streamId);
-    });
+      this.pendingRpc.delete(streamId);
+    };
+    this.pendingRpc.set(streamId, { remove, required: methods.get(method)?.[0] ?? 0n });
     this.send({ lane: 2, frameType: 1, streamId, flags: 0, payload });
   }
 
   send(frame: Pwf3Frame) {
     if (this.closed || !this.tx) return;
     try {
-      this.mux.push(frame, this.options.now());
+      let required = dataScope(frame);
+      if (frame.lane === 2) {
+        if (frame.frameType === 1) required = this.pendingRpc.get(frame.streamId)?.required ?? 0n;
+        if (frame.frameType === 2 || frame.frameType === 5) {
+          const rpc = this.running.get(frame.streamId);
+          if (rpc?.task.signal.aborted) return;
+          required = rpc?.required ?? 0n;
+        }
+      }
+      this.mux.push(frame, this.options.now(), required);
       this.flush();
     } catch (error) {
       this.close(error === flow ? flow : protocol);
@@ -225,7 +251,7 @@ export class Session {
     if (frame.lane === 2 && frame.frameType === 1) {
       const updated = budget(frame, this.options.now() - item.queued);
       if (updated.left <= 0) {
-        this.cleanup.get(frame.streamId)?.();
+        this.pendingRpc.get(frame.streamId)?.remove();
         this.dispatchError(frame.streamId, E.ERR_DEADLINE_EXCEEDED);
         this.scheduleFlush();
         return;
@@ -349,29 +375,34 @@ export class Session {
   private async dispatch(frame: Pwf3Frame) {
     const { lane, streamId, frameType } = frame;
     if (lane !== 2) {
-      const scope = lane === 4 ? (frameType <= 2 ? 64n : 128n) : lane === 5 ? 512n : 1n;
+      const scope = dataScope(frame);
       if (!(this.scopes & scope)) return this.close(E.ERR_SCOPE_DENIED);
-      return this.options.handle(frame, this.lifetime.signal, this);
+      let task = this.dataTasks.get(scope);
+      if (!task) {
+        task = new AbortController();
+        this.dataTasks.set(scope, task);
+      }
+      return this.options.handle(frame, task.signal, this);
     }
     if (frameType === 4) {
-      this.running.get(streamId)?.abort();
+      this.running.get(streamId)?.task.abort();
       return;
     }
     if (frameType !== 1) {
-      if (!this.cleanup.has(streamId)) return;
-      if (frameType !== 5) this.cleanup.get(streamId)?.();
+      if (!this.pendingRpc.has(streamId)) return;
+      if (frameType !== 5) this.pendingRpc.get(streamId)?.remove();
       return this.options.handle(frame, this.lifetime.signal, this);
     }
     const method = body(frame).get(1);
     const rule = typeof method === "string" && methods.get(method);
-    if (!rule || !(this.scopes & rule[0]) || (this.profiles?.get(rule[1]) ?? 0) < rule[2]) {
+    if (!rule || (this.scopes & rule[0]) !== rule[0] || (this.profiles?.get(rule[1]) ?? 0) < rule[2]) {
       return this.dispatchError(streamId, E.ERR_SCOPE_DENIED, true);
     }
     const { left } = budget(frame, 0);
     if (!left) return this.dispatchError(streamId, E.ERR_DEADLINE_EXCEEDED, true);
     if (this.running.has(streamId)) throw protocol;
     const task = new AbortController();
-    this.running.set(streamId, task);
+    this.running.set(streamId, { task, required: rule[0] });
     const timer = setTimeout(() => task.abort(), Math.min(left, 2147483647));
     try {
       await this.options.handle(frame, task.signal, this);
