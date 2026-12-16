@@ -268,8 +268,10 @@ describe("Grok plan review request", () => {
 
   it("reads only exit_plan_mode requests, with the plan they carry", () => {
     expect(readPlanReviewRequest(request({ acpMethod: "_x.ai/exit_plan_mode", acpPlanMarkdown: " ## Plan " })))
-      .toEqual({ requestId: "7", markdown: "## Plan" });
-    expect(readPlanReviewRequest(request({ acpMethod: "_x.ai/exit_plan_mode" }))?.markdown).toBeTruthy();
+      .toEqual({ requestId: "7", markdown: "## Plan", hasPlan: true });
+    // With no plan the card shows a placeholder, which is not a plan to copy or save.
+    expect(readPlanReviewRequest(request({ acpMethod: "_x.ai/exit_plan_mode" })))
+      .toMatchObject({ hasPlan: false, markdown: expect.stringContaining("Grok") });
     expect(readPlanReviewRequest(request({ acpMethod: "session/request_permission" }))).toBeUndefined();
     expect(readPlanReviewRequest(undefined)).toBeUndefined();
   });

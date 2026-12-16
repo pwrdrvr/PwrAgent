@@ -106,6 +106,8 @@ import {
   planReviewApproveAction,
   planReviewRequestChangesAction,
   readPlanReviewRequest,
+  type PlanFeedbackDraft,
+  type PlanFeedbackDrafts,
   type TranscriptPlanReviewHandlers,
 } from "./plan-review";
 import { usePlanReviews } from "./usePlanReviews";
@@ -310,7 +312,8 @@ type TranscriptListProps = {
   onAsyncQuestionsDismissedChange?: (messageId: string, dismissed: boolean) => void;
   onExpandedWorkPhaseGroupIdsChange?: (groupIds: string[]) => void;
   onViewportChange?: (viewport?: ThreadViewportState) => void;
-  onRespondToPendingRequest?: (action: PendingRequestAction) => Promise<void>;
+  /** Resolves false when the answer did not reach the owner. */
+  onRespondToPendingRequest?: (action: PendingRequestAction) => Promise<boolean | void>;
   /** Approve, Request changes and Save for proposed plans. */
   planReview?: TranscriptPlanReviewHandlers;
   onPendingMcpInteractionChange?: (state: PendingMcpInteractionState) => void;
@@ -670,6 +673,15 @@ export function TranscriptList(props: TranscriptListProps) {
   const questionDrafts = useMemo(() => ({ scope: threadScope, values: draftValues }), [threadScope, draftValues]);
   const [highlightedMessageId, setHighlightedMessageId] = useState<string>();
   const planReviewRequest = readPlanReviewRequest(props.pendingRequest);
+  const [planDraftValues] = useState(() => new Map<string, PlanFeedbackDraft>());
+  const planFeedbackDrafts = useMemo<PlanFeedbackDrafts>(() => ({
+    read: (planId) => planDraftValues.get(`${threadScope}\0${planId}`),
+    write: (planId, draft) => {
+      const key = `${threadScope}\0${planId}`;
+      if (draft) planDraftValues.set(key, draft);
+      else planDraftValues.delete(key);
+    },
+  }), [planDraftValues, threadScope]);
   const planReviewFor = usePlanReviews({
     threadScope,
     entries: props.entries,
@@ -1563,6 +1575,7 @@ export function TranscriptList(props: TranscriptListProps) {
           entry={item.entry}
           fileViewerContext={props.fileViewerContext}
           review={planReviewFor(item.entry)}
+          feedbackDrafts={planFeedbackDrafts}
           onSave={props.planReview?.onSave}
           threadLinkSource={transcriptEntryLinkSource(item.entry.id, props.threadLinkSource, pendingLinkSource)}
         />
@@ -2587,14 +2600,16 @@ export function TranscriptList(props: TranscriptListProps) {
                 agent: "grok",
                 busy: props.pendingRequestBusy,
                 ...(props.onRespondToPendingRequest ? {
-                  onApprove: async () => {
-                    await props.onRespondToPendingRequest?.(planReviewApproveAction());
-                  },
-                  onRequestChanges: async (feedback: string) => {
-                    await props.onRespondToPendingRequest?.(planReviewRequestChangesAction(feedback));
-                  },
+                  // A failed answer keeps the card, and the operator's notes, open.
+                  onApprove: async () =>
+                    await props.onRespondToPendingRequest?.(planReviewApproveAction()) !== false,
+                  onRequestChanges: async (feedback: string) =>
+                    await props.onRespondToPendingRequest?.(planReviewRequestChangesAction(feedback)) !== false,
                 } : {}),
               }}
+              // The placeholder is not a plan: nothing to copy or save.
+              tools={planReviewRequest.hasPlan}
+              feedbackDrafts={planFeedbackDrafts}
               onSave={props.planReview?.onSave}
               threadLinkSource={props.threadLinkSource}
             />

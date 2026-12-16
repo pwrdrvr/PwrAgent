@@ -76,7 +76,7 @@ export type PendingApprovalCardProps = {
   directoryPaths?: string[];
   request: AppServerPendingRequestNotification;
   threadLinkSource?: ThreadLinkSource;
-  onRespond?: (action: PendingRequestAction) => Promise<void> | void;
+  onRespond?: (action: PendingRequestAction) => Promise<unknown> | void;
 };
 
 export const PendingApprovalCard = memo(function PendingApprovalCard(

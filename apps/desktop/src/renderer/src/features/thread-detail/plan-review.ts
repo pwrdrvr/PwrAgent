@@ -166,6 +166,8 @@ export const GROK_EXIT_PLAN_MODE_METHOD = "_x.ai/exit_plan_mode";
 export type PlanReviewRequest = {
   requestId: string;
   markdown: string;
+  /** False when Grok sent no plan and `markdown` is only the card's placeholder. */
+  hasPlan: boolean;
 };
 
 export function readPlanReviewRequest(
@@ -178,6 +180,7 @@ export function readPlanReviewRequest(
   return {
     requestId: request.params.requestId,
     markdown: markdown || "Grok has finished planning and is ready to start the work.",
+    hasPlan: markdown.length > 0,
   };
 }
 
@@ -204,6 +207,15 @@ export function planReviewRequestChangesAction(feedback: string): PendingRequest
     response: { decision: "decline", feedback: feedback.trim() },
   };
 }
+
+/** An unsent Request changes note, kept while the plan's row is windowed out. */
+export type PlanFeedbackDraft = { editing: boolean; text: string };
+
+/** The transcript's unsent plan notes, by plan id. Viewer-local; never sent anywhere. */
+export type PlanFeedbackDrafts = {
+  read(planId: string): PlanFeedbackDraft | undefined;
+  write(planId: string, draft: PlanFeedbackDraft | undefined): void;
+};
 
 /** What a thread view gives its transcript for proposed plans. */
 export type TranscriptPlanReviewHandlers = {

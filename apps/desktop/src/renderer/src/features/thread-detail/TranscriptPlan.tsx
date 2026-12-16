@@ -8,7 +8,7 @@ import type { SavePlanToWorkspaceResponse } from "../../../../shared/plan-worksp
 import { copyText } from "../../lib/copy-text";
 import type { DesktopApi } from "../../lib/desktop-api";
 import type { ThreadLinkSource } from "../../lib/thread-links";
-import type { PlanReviewState } from "./plan-review";
+import type { PlanFeedbackDrafts, PlanReviewState } from "./plan-review";
 import { ThreadMarkdown } from "./ThreadMarkdown";
 import { TranscriptTime } from "./TranscriptTime";
 
@@ -36,6 +36,10 @@ type TranscriptPlanProps = {
   review?: TranscriptPlanReview;
   /** Saves the plan into the thread's working folder; absent for a peer's thread. */
   onSave?: (markdown: string) => Promise<SavePlanToWorkspaceResponse>;
+  /** False hides Copy and Save, as for a request that carried no plan. */
+  tools?: boolean;
+  /** Keeps an unsent Request changes note when the row unmounts. */
+  feedbackDrafts?: PlanFeedbackDrafts;
   threadLinkSource?: ThreadLinkSource;
 };
 
@@ -79,14 +83,21 @@ export function TranscriptPlan(props: TranscriptPlanProps) {
   const [copied, setCopied] = useState(false);
   const [saving, setSaving] = useState(false);
   const [status, setStatus] = useState<CardStatus>();
-  const [editing, setEditing] = useState(false);
-  const [feedback, setFeedback] = useState("");
+  const planId = props.entry.id;
+  const feedbackDrafts = props.feedbackDrafts;
+  const [editing, setEditing] = useState(() => feedbackDrafts?.read(planId)?.editing ?? false);
+  const [feedback, setFeedback] = useState(() => feedbackDrafts?.read(planId)?.text ?? "");
   const [sending, setSending] = useState<"approve" | "changes">();
   const busy = Boolean(sending) || Boolean(review?.busy);
   const feedbackId = useId();
   const feedbackRef = useRef<HTMLTextAreaElement>(null);
   const requestChangesRef = useRef<HTMLButtonElement>(null);
   const focusAfterEdit = useRef<"input" | "button" | undefined>(undefined);
+
+  // A transcript row unmounts when windowed out; the note waits for it.
+  useEffect(() => {
+    feedbackDrafts?.write(planId, editing || feedback ? { editing, text: feedback } : undefined);
+  }, [feedbackDrafts, planId, editing, feedback]);
 
   useEffect(() => {
     if (!copied) return;
@@ -195,7 +206,7 @@ export function TranscriptPlan(props: TranscriptPlanProps) {
             <p className="transcript-plan__explanation">{props.entry.explanation}</p>
           ) : null}
         </div>
-        {isProposal ? (
+        {isProposal && props.tools !== false ? (
           <div className="transcript-plan__aside">
             <button
               className="button button--ghost transcript-plan__tool"

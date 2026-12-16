@@ -2,6 +2,8 @@ import "@testing-library/jest-dom/vitest";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import type { AppServerThreadPlanEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import { describe, expect, it, vi } from "vitest";
+import type { PlanFeedbackDraft } from "../plan-review";
+import { TranscriptList } from "../TranscriptList";
 import { TranscriptPlan, type TranscriptPlanReview } from "../TranscriptPlan";
 
 const proposal: AppServerThreadPlanEntry = {
@@ -120,5 +122,64 @@ describe("TranscriptPlan review", () => {
     const { card } = renderPlan({ state: "pending", agent: "grok", onApprove: vi.fn(), onRequestChanges: vi.fn() });
     expect(within(card).getByText("Grok's plan")).toBeInTheDocument();
     expect(within(card).getByText(/Approve lets it leave plan mode/)).toBeInTheDocument();
+  });
+
+  it("keeps an unsent note when the row unmounts and mounts again", () => {
+    const values = new Map<string, PlanFeedbackDraft>();
+    const feedbackDrafts = {
+      read: (id: string) => values.get(id),
+      write: (id: string, draft: PlanFeedbackDraft | undefined) => {
+        if (draft) values.set(id, draft);
+        else values.delete(id);
+      },
+    };
+    const review: TranscriptPlanReview = { state: "pending", onApprove: vi.fn(async () => true), onRequestChanges: vi.fn(async () => true) };
+    const first = render(<TranscriptPlan entry={proposal} review={review} feedbackDrafts={feedbackDrafts} />);
+    fireEvent.click(screen.getByRole("button", { name: "Request changes" }));
+    fireEvent.change(screen.getByLabelText("What should change?"), { target: { value: "Smaller steps" } });
+    first.unmount();
+    render(<TranscriptPlan entry={proposal} review={review} feedbackDrafts={feedbackDrafts} />);
+    expect(screen.getByLabelText("What should change?")).toHaveValue("Smaller steps");
+  });
+});
+
+describe("Grok exit_plan_mode card", () => {
+  const grokRequest = (acpPlanMarkdown?: string) => ({
+    method: "item/commandExecution/requestApproval",
+    params: {
+      threadId: "t-1", requestId: "41", acpMethod: "_x.ai/exit_plan_mode",
+      ...(acpPlanMarkdown ? { acpPlanMarkdown } : {}),
+    },
+  });
+
+  function renderGrok(onRespond: () => Promise<boolean | void>, plan?: string) {
+    render(
+      <TranscriptList
+        entries={[]}
+        loading={false}
+        loadingMore={false}
+        onLoadOlder={async () => {}}
+        threadId="acp:grok:t-1"
+        pendingRequest={grokRequest(plan)}
+        onRespondToPendingRequest={onRespond}
+      />,
+    );
+    return screen.getByRole("group", { name: "Proposed plan" });
+  }
+
+  it("keeps the notes open when the answer does not reach Grok", async () => {
+    const card = renderGrok(vi.fn(async () => false), "## Retry uploads");
+    fireEvent.click(within(card).getByRole("button", { name: "Request changes" }));
+    fireEvent.change(within(card).getByLabelText("What should change?"), { target: { value: "Keep it small." } });
+    await act(async () => {
+      fireEvent.click(within(card).getByRole("button", { name: "Send changes" }));
+    });
+    expect(within(card).getByLabelText("What should change?")).toHaveValue("Keep it small.");
+  });
+
+  it("offers nothing to copy or save when Grok sent no plan", () => {
+    const card = renderGrok(vi.fn(async () => true));
+    expect(within(card).queryByRole("button", { name: "Copy" })).not.toBeInTheDocument();
+    expect(within(card).getByRole("button", { name: "Approve" })).toBeInTheDocument();
   });
 });
