@@ -1893,6 +1893,9 @@ export function ThreadView(props: ThreadViewProps) {
     [onSetThreadLock],
   );
   const onLoadOlder = props.onLoadOlder;
+  const composerTranscriptEntriesRef = useRef(props.transcriptEntries);
+  composerTranscriptEntriesRef.current = props.transcriptEntries;
+  const readComposerTranscriptEntries = useCallback(() => composerTranscriptEntriesRef.current, []);
   const onRenderedTranscriptEntryLimitChange =
     props.onRenderedTranscriptEntryLimitChange;
   // Shared with the Star Map's chat cards, which mount the same transcript
@@ -3241,6 +3244,7 @@ export function ThreadView(props: ThreadViewProps) {
           pickingDirectory: props.pickingDirectory,
         }
       : {
+          readTranscriptEntries: readComposerTranscriptEntries,
           activeTurnConfirmed: props.activeTurnConfirmed,
           activeTurnId: props.activeTurnId,
           addOptimisticReviewEntry: props.addOptimisticReviewEntry,

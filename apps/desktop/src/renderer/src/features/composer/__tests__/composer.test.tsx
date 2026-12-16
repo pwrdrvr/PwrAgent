@@ -28626,14 +28626,14 @@ describe("Composer", () => {
         scopeKind: "thread",
         backend: "codex",
         threadId: "thread-1",
-        text: "Recovered unsent draft",
+        text: "Recovered parked draft",
         skillTokens: [],
         imageAttachments: [recoveredImageAttachment],
-        status: "unsent",
+        status: "abandoned",
         createdAt: 1,
         updatedAt: 3,
         contentHash: "h1",
-        charCount: "Recovered unsent draft".length,
+        charCount: "Recovered parked draft".length,
       },
       {
         scopeKey: buildThreadComposerScopeKey("codex", "thread-1"),
@@ -28676,7 +28676,7 @@ describe("Composer", () => {
     fireEvent.keyDown(input, { key: "ArrowUp" });
 
     await waitFor(() => {
-      expect(input).toHaveValue("Recovered unsent draft");
+      expect(input).toHaveValue("Recovered parked draft");
       expect((input as HTMLTextAreaElement).selectionStart).toBe(0);
     });
     expect(draftStore.listRecoveryCandidates).toHaveBeenCalledWith(
@@ -28696,7 +28696,7 @@ describe("Composer", () => {
     fireEvent.keyDown(input, { key: "ArrowDown" });
 
     await waitFor(() => {
-      expect(input).toHaveValue("Recovered unsent draft");
+      expect(input).toHaveValue("Recovered parked draft");
       expect((input as HTMLTextAreaElement).selectionStart).toBe(0);
     });
 
@@ -28771,7 +28771,7 @@ describe("Composer", () => {
     expect(input).toHaveValue("New user draft");
   });
 
-  it("falls back to global recovery candidates from a blank composer", async () => {
+  async function expectBlankComposerToIgnoreForeignHistory(status: "abandoned" | "sent") {
     const draftStore = createComposerDraftStore();
     const globalCandidate: ComposerDraftRecoveryCandidate = {
       scopeKey: buildThreadComposerScopeKey("codex", "other-thread"),
@@ -28781,7 +28781,7 @@ describe("Composer", () => {
       text: "Recovered draft from another composer",
       skillTokens: [],
       imageAttachments: [],
-      status: "abandoned",
+      status,
       createdAt: 1,
       updatedAt: 2,
       contentHash: "h-global",
@@ -28792,7 +28792,7 @@ describe("Composer", () => {
       .mockResolvedValueOnce([])
       .mockResolvedValueOnce([globalCandidate]);
 
-    render(
+    const view = render(
       <Composer
         desktopApi={{
           onAgentEvent: () => () => undefined,
@@ -28812,26 +28812,32 @@ describe("Composer", () => {
       />
     );
 
-    const input = screen.getByLabelText("Reply");
-    fireEvent.keyDown(input, { key: "ArrowUp" });
+    try {
+      const input = screen.getByLabelText("Reply");
+      fireEvent.keyDown(input, { key: "ArrowUp" });
+      await flushReactUpdates();
+      expect(input).toHaveValue("");
+      expect(draftStore.listRecoveryCandidates).toHaveBeenCalledOnce();
+      expect(draftStore.listRecoveryCandidates).toHaveBeenCalledWith(
+        expect.objectContaining({
+          includeSent: true,
+          scopeKey: buildThreadComposerScopeKey("codex", "thread-1"),
+        }),
+      );
+    } finally {
+      view.unmount();
+    }
+  }
 
-    await waitFor(() => {
-      expect(input).toHaveValue("Recovered draft from another composer");
-    });
-    expect(draftStore.listRecoveryCandidates).toHaveBeenNthCalledWith(
-      1,
-      expect.objectContaining({
-        includeSent: true,
-        scopeKey: buildThreadComposerScopeKey("codex", "thread-1"),
-      }),
-    );
-    expect(draftStore.listRecoveryCandidates).toHaveBeenNthCalledWith(
-      2,
-      {
-        includeSent: true,
-        limit: 20,
-      },
-    );
+  it("keeps a blank reply empty when the only parked draft is from another thread", async () => {
+    await expectBlankComposerToIgnoreForeignHistory("abandoned");
+  });
+
+  it("only recalls messages from the active composer's scope", async () => {
+    await fc.assert(fc.asyncProperty(
+      fc.constantFrom("abandoned" as const, "sent" as const),
+      expectBlankComposerToIgnoreForeignHistory,
+    ), { numRuns: 5 });
   });
 
   it("recovers a meaningful unsent draft after the user deletes it", async () => {

@@ -129,6 +129,8 @@ export type ListComposerDraftRecoveryCandidatesRequest = {
   backend?: AppServerBackendKind;
   directoryKey?: string;
   includeSent?: boolean;
+  /** Include still-editable drafts and legacy autosave revisions. Defaults to true. */
+  includeUnsent?: boolean;
   limit?: number;
   scopeKey?: string;
   threadId?: ThreadIdentifier;

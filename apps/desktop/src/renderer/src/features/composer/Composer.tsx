@@ -169,6 +169,7 @@ import type {
   AppServerReviewTarget,
   AppServerSkillSummary,
   AppServerThreadImagePart,
+  AppServerThreadEntry,
   AppServerTurnInputItem,
   CodexEnvironmentActionRun,
   CodexThreadEnvironmentRuntime,
@@ -284,6 +285,7 @@ import type { AppNoticeToastNotice } from "../notifications/AppNoticeToast";
 import { formatBackendLabel } from "../../lib/backend-label";
 import type { ComposerConfigurationPreview } from "../../lib/useComposerConfigurationPreview";
 import type { DesktopApi } from "../../lib/desktop-api";
+import { isPendingEntryId } from "../../lib/pending-entry-id";
 import type { ThreadProviderCommand } from "../../lib/useThreadSkills";
 import { LaunchpadFirstTurnError, LaunchpadStartupCancelledError } from "../../lib/launchpad-creation-client";
 import { BACKEND_SUMMARIES_REFRESH_EVENT } from "../../lib/useBackendSummaries";
@@ -566,6 +568,7 @@ function isEditingOutsideComposer(): boolean {
 export type { ComposerReviewSetup } from "./useReviewCardStart";
 
 export type ComposerProps = {
+  readTranscriptEntries?: () => readonly AppServerThreadEntry[];
   codexSkillProfiles?: readonly CodexSkillProfile[];
   onOpenCodexSkillProfiles?: () => void;
   activeTurnConfirmed?: boolean;
@@ -5398,7 +5401,7 @@ function useComposerController(props: ComposerProps) {
   const recordComposerDraftHistory = (
     scopeKey: string,
     state: ComposerDraftSnapshot,
-    status: "unsent" | "sent" | "abandoned",
+    status: "sent" | "abandoned",
   ): void => {
     if (!isDraftStoreScope(scopeKey)) {
       return;
@@ -5422,9 +5425,7 @@ function useComposerController(props: ComposerProps) {
     const latest = latestDraftSnapshotRef.current;
     if (
       latest.scopeKey === scopeKey
-      && (latest.snapshot.draft.trim()
-        || latest.snapshot.skillTokens.length > 0
-        || latest.snapshot.imageAttachments.length > 0)
+      && hasComposerDraftSnapshotContent(latest.snapshot)
     ) {
       recordComposerDraftHistory(scopeKey, latest.snapshot, "abandoned");
     }
@@ -5532,7 +5533,7 @@ function useComposerController(props: ComposerProps) {
     snapshot: ComposerDraftSnapshot,
   ): boolean => {
     if (hasNewLiveComposerContentSinceSubmittedClear(snapshot)) {
-      recordComposerDraftHistory(composerScopeKey, snapshot, "unsent");
+      recordComposerDraftHistory(composerScopeKey, snapshot, "abandoned");
       return false;
     }
 
@@ -5610,6 +5611,7 @@ function useComposerController(props: ComposerProps) {
   const isRecoveryLookupCurrent = (
     request: RecoveryLookupRequest,
   ): boolean =>
+    composerMountedRef.current &&
     recoveryLookupSequenceRef.current === request.lookupId &&
     recoveryEligibilityVersionRef.current === request.version &&
     activeComposerScopeKeyRef.current === request.scopeKey &&
@@ -5620,58 +5622,64 @@ function useComposerController(props: ComposerProps) {
   ): Promise<
     NonNullable<typeof recoveryCycleRef.current> | undefined
   > => {
-    if (!draftStore.listRecoveryCandidates) {
-      return undefined;
-    }
-
     let cycle = recoveryCycleRef.current;
     if (!cycle || cycle.scopeKey !== composerScopeKey) {
-      let response = await draftStore
-        .listRecoveryCandidates({
-          backend: props.thread?.source,
-          directoryKey: props.launchpad?.directoryKey ?? props.directory?.key,
-          includeSent: true,
-          limit: 20,
-          scopeKey: composerScopeKey,
-          threadId: props.thread?.id,
-        })
+      const historyLimit = 20;
+      const response = await draftStore.listRecoveryCandidates?.({
+        includeSent: true,
+        includeUnsent: false,
+        limit: historyLimit,
+        scopeKey: composerScopeKey,
+      })
         .catch((error) => {
           console.warn("Failed to list composer draft recovery candidates", error);
           return [];
         });
-      if (response.length === 0) {
-        response = await draftStore
-          .listRecoveryCandidates({
-            includeSent: true,
-            limit: 20,
-          })
-          .catch((error) => {
-            console.warn(
-              "Failed to list global composer draft recovery candidates",
-              error,
-            );
-            return [];
-          });
-      }
       if (request && !isRecoveryLookupCurrent(request)) {
         return undefined;
       }
-      const candidates = response
-        .map((candidate) => ({
+      const sentTexts = new Set<string>();
+      const candidates: Array<{ snapshot: ComposerDraftSnapshot; updatedAt: number; parked: boolean }> = [];
+      for (const candidate of response ?? []) {
+        if (candidate.scopeKey !== composerScopeKey
+          || (candidate.status !== "abandoned" && candidate.status !== "sent")) {
+          continue;
+        }
+        const snapshot: ComposerDraftSnapshot = {
           draft: candidate.text,
           editorDocument: candidate.editorDocument as JSONContent | undefined,
           imageAttachments: candidate.imageAttachments,
           fileAttachments: candidate.fileAttachments,
           skillTokens: candidate.skillTokens as ComposerSkillToken[],
-        }))
-        .filter(
-          (candidate) =>
-            candidate.draft.trim() ||
-            candidate.skillTokens.length > 0 ||
-            candidate.imageAttachments.length > 0 ||
-            (candidate.fileAttachments?.length ?? 0) > 0,
-        );
-      const uniqueCandidates = dedupeComposerDraftSnapshots(candidates);
+        };
+        if (!hasComposerDraftSnapshotContent(snapshot)) continue;
+        if (candidate.status === "sent") {
+          sentTexts.add(serializeDraftWithSkillTokens(snapshot.draft, snapshot.skillTokens).trim());
+        }
+        candidates.push({ snapshot, updatedAt: candidate.updatedAt, parked: candidate.status === "abandoned" });
+      }
+
+      // The thread transcript also covers prompts sent on the owner and prompts
+      // that have aged out of the viewer's local draft journal.
+      const entries = props.readTranscriptEntries?.() ?? [];
+      for (let index = entries.length - 1, added = 0; index >= 0 && added < historyLimit; index -= 1) {
+        const entry = entries[index];
+        if (entry.type !== "message" || entry.role !== "user" || entry.origin || isPendingEntryId(entry.id)) {
+          continue;
+        }
+        const text = entry.text.trim();
+        if (!text || sentTexts.has(text)) continue;
+        sentTexts.add(text);
+        candidates.push({
+          snapshot: { ...createEmptyComposerDraftSnapshot(), draft: entry.text },
+          updatedAt: entry.createdAt ?? entry.startedAtMs ?? entry.turn?.startedAt ?? 0,
+          parked: false,
+        });
+        added += 1;
+      }
+      const uniqueCandidates = dedupeComposerDraftSnapshots(candidates
+        .sort((left, right) => Number(right.parked) - Number(left.parked) || right.updatedAt - left.updatedAt)
+        .map((candidate) => candidate.snapshot)).slice(0, historyLimit);
       if (uniqueCandidates.length === 0) {
         return;
       }
@@ -9527,7 +9535,7 @@ function useComposerController(props: ComposerProps) {
         recordComposerDraftHistory(
           composerScopeKey,
           latestDraftSnapshotRef.current.snapshot,
-          "unsent",
+          "abandoned",
         );
         clearComposerDraftSnapshot(composerScopeKey);
         clearComposerDraft();
@@ -9593,7 +9601,7 @@ function useComposerController(props: ComposerProps) {
         recordComposerDraftHistory(
           composerScopeKey,
           latestDraftSnapshotRef.current.snapshot,
-          "unsent",
+          "abandoned",
         );
       }
       resetComposerDraftAndState(composerScopeKey);
@@ -9716,7 +9724,7 @@ function useComposerController(props: ComposerProps) {
           recordComposerDraftHistory(
             submittedScopeKey,
             submittedSnapshot,
-            "unsent",
+            "abandoned",
           );
         }
         return true as const;
@@ -10011,7 +10019,7 @@ function useComposerController(props: ComposerProps) {
         recordComposerDraftHistory(
           expectedScopeKey,
           latestDraftSnapshotRef.current.snapshot,
-          "unsent",
+          "abandoned",
         );
         clearComposerDraftSnapshot(expectedScopeKey);
         clearComposerDraft();
