@@ -8108,10 +8108,11 @@ describe("Sidebar", () => {
       toJSON: () => ({}),
     }) as DOMRect;
     // Stuck under the header when clicked; back in its place after the
-    // collapse, 400px further up, since the rows below it are gone.
+    // collapse, 400px further up, since the rows below it are gone. Where it
+    // rests follows the scroll, as layout does.
     vi.spyOn(divider, "getBoundingClientRect")
       .mockReturnValueOnce(rectAt(26))
-      .mockReturnValue(rectAt(-374));
+      .mockImplementation(() => rectAt(-374 + 900 - scrollTop));
 
     await clickElement(divider);
     // The owner has not applied the collapse yet: nothing moves.
