@@ -6,6 +6,15 @@ type Baseline = {
   bytes: Uint8Array;
   older?: Baseline;
   newer?: Baseline;
+  scopeOlder?: Baseline;
+  scopeNewer?: Baseline;
+};
+
+type ScopeOrder = {
+  size: number;
+  bytes: number;
+  oldest?: Baseline;
+  newest?: Baseline;
 };
 
 // One global recency order across scopes. Charge encoded payload bytes and
@@ -14,10 +23,8 @@ export class NavigationBaselineLruCache {
   private readonly entries = new Map<string, Baseline>();
   private oldest?: Baseline;
   private newest?: Baseline;
-  private readonly idsByScope = new Map<string, Set<string>>();
+  private readonly idsByScope = new Map<string, ScopeOrder>();
   private retained = 0;
-
-  private readonly scopeBytes = new Map<string, number>();
 
   constructor(private readonly capacity = baselineByteLimit, private readonly scopeLimit = capacity) {
     if (!Number.isSafeInteger(scopeLimit) || scopeLimit < 0) throw new RangeError("Invalid scope limit");
@@ -30,18 +37,15 @@ export class NavigationBaselineLruCache {
     return this.retained;
   }
 
-  get(scope: string, key: string): Uint8Array | undefined {
+  get(scope: string, key: string, prefixBytes?: number): Uint8Array | undefined {
     const id = JSON.stringify([scope, key]);
     const entry = this.entries.get(id);
     if (!entry) return undefined;
     if (entry !== this.newest) {
-      const ids = this.idsByScope.get(scope)!;
-      ids.delete(id);
-      ids.add(id);
       this.unlink(entry);
       this.append(entry);
     }
-    return entry.bytes.slice();
+    return entry.bytes.slice(0, prefixBytes);
   }
 
   set(scope: string, key: string, value: Uint8Array): boolean {
@@ -49,20 +53,13 @@ export class NavigationBaselineLruCache {
     const bytes = new Uint8Array(value);
     const id = JSON.stringify([scope, key]);
     this.remove(id);
-    while (this.scopeLimit < this.capacity && (this.scopeBytes.get(scope) ?? 0) + bytes.byteLength > this.scopeLimit) {
-      this.remove(this.idsByScope.get(scope)!.values().next().value!);
+    while (this.scopeLimit < this.capacity && (this.idsByScope.get(scope)?.bytes ?? 0) + bytes.byteLength > this.scopeLimit) {
+      this.remove(this.idsByScope.get(scope)!.oldest!.id);
     }
     // Restarting Map.keys() scans deleted slots on every eviction.
     while (this.oldest && this.retained + bytes.byteLength > this.capacity) {
       this.remove(this.oldest.id);
     }
-    let ids = this.idsByScope.get(scope);
-    if (!ids) {
-      ids = new Set();
-      this.idsByScope.set(scope, ids);
-    }
-    ids.add(id);
-    this.scopeBytes.set(scope, (this.scopeBytes.get(scope) ?? 0) + bytes.byteLength);
     const entry = { id, scope, bytes };
     this.entries.set(id, entry);
     this.append(entry);
@@ -76,6 +73,21 @@ export class NavigationBaselineLruCache {
     if (this.newest) this.newest.newer = entry;
     else this.oldest = entry;
     this.newest = entry;
+
+    // Keep the scope head directly. Restarting a Set iterator would scan
+    // all deleted slots again on every eviction during sustained churn.
+    let order = this.idsByScope.get(entry.scope);
+    if (!order) {
+      order = { size: 0, bytes: 0 };
+      this.idsByScope.set(entry.scope, order);
+    }
+    entry.scopeOlder = order.newest;
+    entry.scopeNewer = undefined;
+    if (order.newest) order.newest.scopeNewer = entry;
+    else order.oldest = entry;
+    order.newest = entry;
+    order.size++;
+    order.bytes += entry.bytes.byteLength;
   }
 
   private unlink(entry: Baseline): void {
@@ -83,21 +95,20 @@ export class NavigationBaselineLruCache {
     else this.oldest = entry.newer;
     if (entry.newer) entry.newer.older = entry.older;
     else this.newest = entry.older;
+
+    const order = this.idsByScope.get(entry.scope)!;
+    if (entry.scopeOlder) entry.scopeOlder.scopeNewer = entry.scopeNewer;
+    else order.oldest = entry.scopeNewer;
+    if (entry.scopeNewer) entry.scopeNewer.scopeOlder = entry.scopeOlder;
+    else order.newest = entry.scopeOlder;
+    order.bytes -= entry.bytes.byteLength;
+    if (--order.size === 0) this.idsByScope.delete(entry.scope);
   }
 
   private remove(id: string): boolean {
     const entry = this.entries.get(id);
     if (!entry) return false;
     this.unlink(entry);
-    const { scope } = entry;
-    const ids = this.idsByScope.get(scope);
-    ids?.delete(id);
-    if (ids?.size === 0) {
-      this.idsByScope.delete(scope);
-      this.scopeBytes.delete(scope);
-    } else {
-      this.scopeBytes.set(scope, this.scopeBytes.get(scope)! - entry.bytes.byteLength);
-    }
     this.retained -= entry.bytes.byteLength;
     return this.entries.delete(id);
   }
@@ -107,10 +118,8 @@ export class NavigationBaselineLruCache {
   }
 
   invalidateScope(scope: string): void {
-    const ids = this.idsByScope.get(scope);
-    if (!ids) return;
-    // remove deletes the current ID from this set and unlinks the empty scope.
-    for (const id of ids) this.remove(id);
+    const order = this.idsByScope.get(scope);
+    while (order?.oldest) this.remove(order.oldest.id);
   }
 
   clear(): void {
@@ -118,7 +127,6 @@ export class NavigationBaselineLruCache {
     this.newest = undefined;
     this.entries.clear();
     this.idsByScope.clear();
-    this.scopeBytes.clear();
     this.retained = 0;
   }
 }

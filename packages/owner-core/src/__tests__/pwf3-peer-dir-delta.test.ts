@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import type { PeerDirectoryEntry } from "@pwragent/shared/contracts/pwf3-domain";
 import { applyPeerDirDelta, buildPeerDirDelta, type DirectorySnapshot } from "../pwf3-peer-dir-delta";
 import { NavigationBaselineLruCache } from "../navigation-baseline-lru-cache";
@@ -45,4 +45,20 @@ it("preserves global eviction order without a tighter peer quota", () => {
   cache.set("a", "y", new Uint8Array(2));
   cache.set("a", "x", new Uint8Array(7));
   expect(cache.retainedBytes).toBe(7);
+});
+
+it("replaces a peer quota without restarting a set scan per eviction", () => {
+  const cache = new NavigationBaselineLruCache(16, 8);
+  const value = new Uint8Array(1);
+  for (let i = 0; i < 8; i++) cache.set("a", String(i), value);
+  const scans = vi.spyOn(Set.prototype, "values");
+  let count: number;
+  try {
+    for (let i = 8; i < 16; i++) cache.set("a", String(i), value);
+    count = scans.mock.calls.length;
+  } finally {
+    scans.mockRestore();
+  }
+  expect(count).toBe(0);
+  for (let i = 0; i < 16; i++) expect(cache.get("a", String(i))).toEqual(i < 8 ? undefined : value);
 });
