@@ -69,12 +69,7 @@ async function replay(phase: string, event: "revoke" | "storage" | "close") {
     );
     await drain();
     try {
-      // Before the first ACK there may be no incoming lane signal. Expiry
-      // must still settle locally without sending ABORT on a revoked scope.
-      if (event === "revoke" && phase === "open") {
-        await vi.advanceTimersByTimeAsync(30000);
-        await drain();
-      }
+      // No timeout advances. Grant loss or close must wake even the first OPEN.
       expect(outcome).toBe("failed");
       expect(sent.mock.calls.filter(([frame]) => frame.lane === 5 && frame.frameType === 5)).toHaveLength(0);
       if (event === "close") return;
@@ -96,7 +91,7 @@ async function replay(phase: string, event: "revoke" | "storage" | "close") {
 
 it.each(["open", "append", "commit"])("isolates a storage failure during %s", phase => replay(phase, "storage"));
 it.each(["open", "append", "commit"])("stops awaiting the %s ACK on grant loss", phase => replay(phase, "revoke"));
-it("stops waiting when the sending session closes", () => replay("append", "close"));
+it.each(["open", "append"])("stops awaiting the %s ACK when the sending session closes", phase => replay(phase, "close"));
 
 it("still rejects malformed input even when discarding the stage fails", async () => {
   const bridge = new BlobBridge(() => async () => ({

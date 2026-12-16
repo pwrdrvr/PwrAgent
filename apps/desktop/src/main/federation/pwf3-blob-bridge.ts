@@ -1,5 +1,5 @@
 import { Pwf3CoreFeature } from "@pwragent/shared/contracts/pwf3";
-import { BlobReceiver, BlobStageError, SCOPE_BLOB, blobFrame, blobFrames, type OpenStage } from "@pwragent/federation/pwf3-streams/bulk-blob";
+import { BlobReceiver, BlobStageError, blobFrame, blobFrames, type OpenStage } from "@pwragent/federation/pwf3-streams/bulk-blob";
 import type { Options, Session } from "@pwragent/federation/pwf3-transport/session";
 
 interface Pending {
@@ -16,22 +16,12 @@ export class BlobBridge {
   private readonly incoming = new WeakMap<Session, Map<number, Incoming>>();
   // Stop-and-wait leaves at most one reply in flight per cancelled stream.
   private readonly cancelled = new WeakMap<Session, Set<number>>();
-  private readonly grants = new WeakMap<Session, AbortSignal>();
   private readonly outgoing = new WeakMap<Session, Map<number, Pending>>();
 
   constructor(private readonly open: (session: Session, streamId: number) => OpenStage) {}
 
   readonly handle: Options["handle"] = async (frame, signal, session) => {
     const { streamId, frameType } = frame;
-    // Session shares this signal across all frames for the same grant.
-    if (!this.grants.has(session)) {
-      this.grants.set(session, signal);
-      signal.addEventListener("abort", () => {
-        for (const pending of this.outgoing.get(session)?.values() ?? []) {
-          pending.reject(new Error("Blob grant ended"));
-        }
-      }, { once: true });
-    }
     if ((frameType === 3 || frameType === 5) && this.cancelled.get(session)?.delete(streamId)) return;
     const pending = this.outgoing.get(session)?.get(streamId);
     if (pending && frameType === 5) return pending.reject(new Error("Blob aborted"));
@@ -81,10 +71,11 @@ export class BlobBridge {
     }
   };
 
-  async push(session: Session, streamId: number, bytes: Uint8Array, signal: AbortSignal, start = 0) {
-    signal.throwIfAborted();
-    const granted = () => !!(session.scopes & SCOPE_BLOB) && !this.grants.get(session)?.aborted;
-    if (!granted()) throw new Error("Blob grant unavailable");
+  async push(session: Session, streamId: number, bytes: Uint8Array, caller: AbortSignal, start = 0) {
+    caller.throwIfAborted();
+    const grant = session.blobSignal;
+    if (grant.aborted) throw new Error("Blob grant unavailable");
+    const signal = AbortSignal.any([caller, grant]);
     if (start && !(session.features & Pwf3CoreFeature.CORE_BULK_RESUME)) throw new Error("Blob resume not negotiated");
     const cancelled = this.cancelled.get(session) ?? new Set<number>();
     this.cancelled.set(session, cancelled);
@@ -98,11 +89,10 @@ export class BlobBridge {
     try {
       for (const frame of blobFrames(streamId, bytes, start)) {
         signal.throwIfAborted();
-        if (!granted()) throw new Error("Blob grant ended");
         if (frame.frameType === 2) offset += frame.payload.length - 8;
         await new Promise<void>((resolve, reject) => {
           const abort = () => {
-            if (granted()) cancelled.add(streamId);
+            if (!grant.aborted) cancelled.add(streamId);
             finish(new Error("Blob transfer interrupted"));
           };
           const timer = setTimeout(abort, 30000);
@@ -130,7 +120,7 @@ export class BlobBridge {
         });
       }
     } catch (error) {
-      if (opened && !remoteAbort && granted()) session.send(blobFrame(streamId, 5));
+      if (opened && !remoteAbort && !grant.aborted) session.send(blobFrame(streamId, 5));
       throw error;
     } finally {
       streams.delete(streamId);

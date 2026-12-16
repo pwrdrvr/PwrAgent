@@ -6,7 +6,7 @@ import { pairingAuthorities } from "../federation/pwf3-production-policy";
 
 function fixture() {
   const send = vi.fn();
-  const session = { send, features: 0n, scopes: SCOPE_BLOB } as unknown as Session;
+  const session = { send, features: 0n, scopes: SCOPE_BLOB, blobSignal: new AbortController().signal } as unknown as Session;
   const open = vi.fn(() => { throw new Error("Unexpected staging"); });
   const bridge = new BlobBridge(open);
   const controller = new AbortController();

@@ -54,9 +54,11 @@ function rpcRule(method: DetCbor | undefined, params: DetCbor | undefined) {
   return collection ? [collection[0], collection[1], 1] as const : base;
 }
 
+const blobScope = 512n;
+
 function dataScope({ lane, frameType }: Pwf3Frame) {
   if (lane === 4) return frameType <= 2 ? 64n : 128n;
-  if (lane === 5) return 512n;
+  if (lane === 5) return blobScope;
   return lane === 3 || (lane === 1 && frameType === 8) ? 1n : 0n;
 }
 
@@ -110,6 +112,22 @@ export class Session {
   get features() { return this.selected; }
   get scopes() { return this.keys?.scopes ?? 0n; }
   get profiles() { return this.keys?.profiles; }
+
+  // Outbound transfers can be waiting for their first ACK before dispatch
+  // has seen any blob frame. Both directions share the same grant lifetime.
+  get blobSignal(): AbortSignal {
+    if (this.closed || !(this.scopes & blobScope)) return AbortSignal.abort();
+    return this.dataSignal(blobScope);
+  }
+
+  private dataSignal(scope: bigint) {
+    let task = this.dataTasks.get(scope);
+    if (!task) {
+      task = new AbortController();
+      this.dataTasks.set(scope, task);
+    }
+    return task.signal;
+  }
 
   refresh() {
     if (!this.keys || this.closed) return;
@@ -438,12 +456,7 @@ export class Session {
     if (lane !== 2) {
       const scope = dataScope(frame);
       if (!(this.scopes & scope) || (scope === 1n && !this.navigationAllowed(frame))) return this.close(E.ERR_SCOPE_DENIED);
-      let task = this.dataTasks.get(scope);
-      if (!task) {
-        task = new AbortController();
-        this.dataTasks.set(scope, task);
-      }
-      return this.options.handle(frame, task.signal, this);
+      return this.options.handle(frame, this.dataSignal(scope), this);
     }
     if (frameType === 4) {
       this.running.get(streamId)?.task.abort();
