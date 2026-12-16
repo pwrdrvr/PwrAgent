@@ -1,11 +1,11 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { afterEach, expect, it, onTestFinished, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, expect, it, onTestFinished, vi } from "vitest";
 import { factoryAdmissionSubject, type FactoryAdmissionRow } from "@pwragent/owner-core/factory-admission";
 import type { FactoryWorkItem } from "@pwragent/shared/factory-work-item";
 import { SqliteFactoryAdmissionStore } from "@pwragent/sqlite-storage/factory-admission-store";
@@ -73,9 +73,57 @@ const policy = {
   acceptOperatorAttestedScaling: true,
 };
 
+const localGit = async (cwd: string, args: string[]) => (await runGitCommand(cwd, args)).stdout.trim();
+const commit = (cwd: string, title: string) => localGit(cwd, [
+  "-c", "user.name=Factory", "-c", "user.email=factory@example.invalid", "-c", "commit.gpgsign=false",
+  "commit", "--allow-empty", "-m", title,
+]);
+const fixtureTempDir = process.platform === "win32" ? tmpdir() : "/tmp";
+let seedRoot: string | undefined;
+let repoSeeds: ReturnType<typeof createRepoSeeds>;
+
+async function createRepoSeed(project: string, standing: boolean) {
+  await mkdir(project);
+  await localGit(project, ["init", "--template=", "-b", "main"]);
+  await localGit(project, ["config", "core.autocrlf", "false"]);
+  if (standing) {
+    await mkdir(path.join(project, "docs"));
+    await writeFile(path.join(project, "docs/guide.md"), "A small readme.\n");
+    await localGit(project, ["add", "docs/guide.md"]);
+  }
+  await commit(project, "base");
+  const baseOid = await localGit(project, ["rev-parse", "HEAD"]);
+  await localGit(project, ["switch", "-c", branch]);
+  const modifiedPath = standing ? "docs/guide.md" : "candidate";
+  await writeFile(path.join(project, modifiedPath), "fixture\n");
+  await localGit(project, ["add", modifiedPath]);
+  await commit(project, "candidate");
+  const headOid = await localGit(project, ["rev-parse", "HEAD"]);
+  await localGit(project, ["switch", "main"]);
+  await localGit(project, ["remote", "add", "origin", `https://github.com/${repository}.git`]);
+  return { project, baseOid, headOid };
+}
+
+async function createRepoSeeds() {
+  seedRoot = await mkdtemp(path.join(fixtureTempDir, "fp-seed-"));
+  const ordinary = await createRepoSeed(path.join(seedRoot, "ordinary"), false);
+  const standing = await createRepoSeed(path.join(seedRoot, "standing"), true);
+  return { ordinary, standing };
+}
+
+beforeAll(async () => {
+  repoSeeds = createRepoSeeds();
+  await repoSeeds;
+});
+
+afterAll(async () => {
+  await repoSeeds?.catch(() => {});
+  if (seedRoot) await rm(seedRoot, { recursive: true, force: true });
+});
+
 async function fixture(workItem?: FactoryWorkItem, standing = false, selectedBaseRef = baseRef) {
   const baseRef = selectedBaseRef;
-  const root = await mkdtemp(path.join(process.platform === "win32" ? tmpdir() : "/tmp", "fp-"));
+  const root = await mkdtemp(path.join(fixtureTempDir, "fp-"));
   let db: StateDb | undefined;
   let server: net.Server | undefined;
   onTestFinished(async () => {
@@ -89,27 +137,11 @@ async function fixture(workItem?: FactoryWorkItem, standing = false, selectedBas
   const project = path.join(root, "project");
   const worktree = path.join(root, "worktree");
   const dbPath = path.join(root, "factory.db");
-  await mkdir(project);
-  const localGit = async (cwd: string, args: string[]) => (await runGitCommand(cwd, args)).stdout.trim();
-  const commit = (cwd: string, title: string) => localGit(cwd, [
-    "-c", "user.name=Factory", "-c", "user.email=factory@example.invalid", "-c", "commit.gpgsign=false",
-    "commit", "--allow-empty", "-m", title,
-  ]);
-  await localGit(project, ["init", "--template=", "-b", "main"]);
-  if (standing) {
-    await mkdir(path.join(project, "docs"));
-    await writeFile(path.join(project, "docs/guide.md"), "A small readme.\n");
-    await localGit(project, ["add", "docs/guide.md"]);
-  }
-  await commit(project, "base");
-  const baseOid = await localGit(project, ["rev-parse", "HEAD"]);
-  await localGit(project, ["worktree", "add", "-b", branch, worktree]);
-  const modifiedPath = standing ? "docs/guide.md" : "candidate";
-  await writeFile(path.join(worktree, modifiedPath), "fixture\n");
-  await localGit(worktree, ["add", modifiedPath]);
-  await commit(worktree, "candidate");
-  const headOid = await localGit(worktree, ["rev-parse", "HEAD"]);
-  await localGit(project, ["remote", "add", "origin", `https://github.com/${repository}.git`]);
+  const { ordinary, standing: standingSeed } = await repoSeeds;
+  const { project: seed, baseOid, headOid } = standing ? standingSeed : ordinary;
+  // Git must register the linked worktree against this case's own checkout.
+  await cp(seed, project, { recursive: true });
+  await localGit(project, ["worktree", "add", worktree, branch]);
   await localGit(project, ["update-ref", baseRef, baseOid]);
   const projectKey = `directory:${project}`;
   const selection = { branch, baseRef, headOid, baseOid };

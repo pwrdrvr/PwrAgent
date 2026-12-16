@@ -1,8 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { chmod, link, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, cp, link, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { expect, inject, it, onTestFinished, vi } from "vitest";
+import { afterAll, beforeAll, expect, inject, it, onTestFinished, vi } from "vitest";
 import { StackGit } from "@pwragent/owner-core/stacks/engine/git";
 import { ThreadStartNotAdmittedError } from "@pwragent/owner-core/thread-creation-lifecycle";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
@@ -34,9 +34,50 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 
 const actor = { backend: "codex" as const, threadId: "lead" };
 const child = { backend: "codex" as const, threadId: "accepted" };
+const repository = "github.com:fixture/stack";
 type Fault = "before checkout" | "after checkout" | "after carry" | "lost acceptance" | "after acceptance"
   | "unlisted empty session" | "vanished empty session" | "definite refusal" | "failed hook";
 const crashed = () => new Error("Injected host crash");
+
+let seedRoot: string | undefined;
+let repoSeed: Promise<{ cwd: string; tip: string }>;
+
+async function createRepoSeed() {
+  seedRoot = await mkdtemp(join(tmpdir(), "pwragent-stack-provision-seed-"));
+  const cwd = join(seedRoot, "repo");
+  const git = new StackGit(stackGitRunner, seedRoot);
+  await git.output(["init", "--template=", "-b", "main", cwd]);
+  const repo = new StackGit(stackGitRunner, cwd);
+  await repo.output(["config", "user.email", "fixture@example.invalid"]);
+  await repo.output(["config", "user.name", "Fixture"]);
+  await repo.output(["config", "commit.gpgSign", "false"]);
+  await repo.output(["config", "core.autocrlf", "false"]);
+  await writeFile(join(cwd, "tracked.txt"), "base\n");
+  await repo.output(["add", "tracked.txt"]);
+  await repo.output(["commit", "-m", "Fixture"]);
+  const tip = (await repo.tip("main"))!;
+  await repo.output(["switch", "-c", "parent"]);
+  await writeFile(join(cwd, "tracked.txt"), "staged\n");
+  await repo.output(["add", "tracked.txt"]);
+  await writeFile(join(cwd, "tracked.txt"), "unstaged\n");
+  await writeFile(join(cwd, "carry.txt"), "untracked\n");
+  await repo.output(["remote", "add", "origin", "https://github.com/fixture/stack.git"]);
+  await writeFile(join(cwd, ".git", "gh-stack"), JSON.stringify({
+    schemaVersion: 1, repository, stacks: [{ trunk: { branch: "main", head: tip }, branches: [{ branch: "parent", head: tip, base: tip }] }],
+  }));
+  return { cwd, tip };
+}
+
+beforeAll(async () => {
+  repoSeed = createRepoSeed();
+  await repoSeed;
+});
+
+afterAll(async () => {
+  // The setup hook can time out before Git has finished writing the seed.
+  await repoSeed?.catch(() => {});
+  if (seedRoot) await rm(seedRoot, { recursive: true, force: true });
+});
 
 it("keeps each case's overlay when an earlier case finishes late", async () => {
   const earlierDb = openInMemoryStateDb();
@@ -99,21 +140,10 @@ async function setupProvisioning(fault: Fault, root: string, storage: SqliteOver
     reached: Promise.withResolvers<void>(), release: Promise.withResolvers<void>(),
   } : undefined;
   const cwd = join(root, "repo");
-  const git = new StackGit(stackGitRunner, root);
-  await git.output(["init", "-b", "main", cwd]);
+  const { cwd: seed, tip } = await repoSeed;
+  // Copy the index and working files before Git creates case-local worktree metadata.
+  await cp(seed, cwd, { recursive: true });
   const repo = new StackGit(stackGitRunner, cwd);
-  await repo.output(["config", "user.email", "fixture@example.invalid"]);
-  await repo.output(["config", "user.name", "Fixture"]);
-  await repo.output(["config", "commit.gpgSign", "false"]);
-  await writeFile(join(cwd, "tracked.txt"), "base\n");
-  await repo.output(["add", "tracked.txt"]);
-  await repo.output(["commit", "-m", "Fixture"]);
-  const tip = (await repo.tip("main"))!;
-  await repo.output(["switch", "-c", "parent"]);
-  await writeFile(join(cwd, "tracked.txt"), "staged\n");
-  await repo.output(["add", "tracked.txt"]);
-  await writeFile(join(cwd, "tracked.txt"), "unstaged\n");
-  await writeFile(join(cwd, "carry.txt"), "untracked\n");
   const unrelated = join(root, "unrelated");
   await repo.output(["worktree", "add", unrelated, "main"]);
   await writeFile(join(unrelated, "keep.txt"), "unrelated edit\n");
@@ -125,14 +155,9 @@ async function setupProvisioning(fault: Fault, root: string, storage: SqliteOver
     await chmod(hook, 0o755);
     await repo.output(["config", "core.hooksPath", hooks]);
   }
-  const repository = "github.com:fixture/stack";
-  await repo.output(["remote", "add", "origin", "https://github.com/fixture/stack.git"]);
   const commonDir = await realpath(join(cwd, ".git"));
   const journalPath = join(commonDir, "pwragent-stack-op.json");
   const readJournal = async () => JSON.parse(await readFile(journalPath, "utf8")) as RuntimeJournal;
-  await writeFile(join(commonDir, "gh-stack"), JSON.stringify({
-    schemaVersion: 1, repository, stacks: [{ trunk: { branch: "main", head: tip }, branches: [{ branch: "parent", head: tip, base: tip }] }],
-  }));
   const hookOutput = join(root, "hook-output");
   const other = join(root, "other");
   let gitEnv: NodeJS.ProcessEnv | undefined;
