@@ -40,6 +40,7 @@ export class Pwf3NavigationBridge {
     if (publisher) {
       this.unsubscribe = publisher.subscribe(payload => {
         session.sendPeerDirDelta(payload);
+        this.events.publishCollection(Id.PEER_DIRECTORY, publisher.currentSeq, [payload]);
       });
     }
   }

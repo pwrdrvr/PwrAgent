@@ -4844,7 +4844,8 @@ export class DesktopFederationRuntime {
   remotePty(target: FederationRemoteTarget): FederationRemotePtyOperations {
     const peer = this.visiblePeers().find((candidate) => candidate.id === target.instanceId);
     if (peer?.receiverPermissions?.remoteShells === false) throw new Error("The target does not allow remote shells.");
-    return new FederationRemotePtyClient(this.rpcFor(target));
+    const client = new FederationRemotePtyClient(this.rpcFor(target));
+    return this.application?.remotePty(target.instanceId, client) ?? client;
   }
 
   onRemotePtyEvent(
@@ -6190,7 +6191,13 @@ export class DesktopFederationRuntime {
       },
     });
     this.releaseWorktreeTerminalOwner = registerWorktreeTerminalOwner(this.ptyService);
-    registerFederationPtyHandlers({ router, service: this.ptyService });
+    registerFederationPtyHandlers({
+      router, service: this.ptyService,
+      openRaw: async (peer, request) => {
+        if (!this.application) throw new Error("No PWF3 terminal session");
+        return this.application.openRaw(peer, request);
+      },
+    });
     // One random prefix and a counter name every stream frame, as the RPC endpoint does.
     const serviceFramePrefix = `federation-service:${randomUUID()}:`;
     let serviceFrames = 0;
@@ -6296,6 +6303,10 @@ export class DesktopFederationRuntime {
               }
               return undefined;
             },
+            commit: async (sourcePeerId, envelope) => {
+              const result = await router.routeEnvelope({ sourcePeerId, envelope });
+              if (result.status === "rejected") throw new Error(result.message);
+            },
             connected: connection => this.registerGatewayConnection(connection),
             disconnected: connection => this.unregisterGatewayConnection(connection),
             callbacks: peerId => ({
@@ -6309,6 +6320,14 @@ export class DesktopFederationRuntime {
             full: peer => this.peerRole(peer) === "full",
             permissions: () => this.receiverPermissions(),
             pty: () => this.ptyService,
+            output: (peer, sessionId, seq, bytes) => {
+              this.publishRemotePtyStreamEvent({
+                kind: "notification", method: FEDERATION_PTY_OUTPUT_METHOD, id: randomUUID(),
+                sourceInstanceId: peer, targetInstanceId: localInstanceId,
+                createdAt: Date.now(), protocolVersion: FEDERATION_PROTOCOL_VERSION,
+                params: { sessionId, seq, dataBase64: Buffer.from(bytes).toString("base64") },
+              }, peer);
+            },
             services: () => this.threadServices(),
           });
         }
@@ -6889,6 +6908,7 @@ export class DesktopFederationRuntime {
     this.router?.registerConnection({
       peerId: gatewayInstanceId,
       capabilities: client.capabilities,
+      streamBarrier: client.streamBarrier,
       peerDirectoryPaging: client.peerDirectoryPaging,
       resourceCheckoutProtocol: client.resourceCheckoutProtocol,
       navigationQueryProtocol: client.navigationQueryProtocol,
@@ -7296,6 +7316,7 @@ export class DesktopFederationRuntime {
       peerId: connection.peerId,
       capabilities: connection.capabilities,
       relaySupported: connection.relaySupported ?? connection.capabilities.includes("gateway_relay"),
+      streamBarrier: connection.streamBarrier,
       peerDirectoryPaging: connection.peerDirectoryPaging,
       resourceCheckoutProtocol: connection.resourceCheckoutProtocol,
       navigationQueryProtocol: connection.navigationQueryProtocol,

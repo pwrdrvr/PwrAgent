@@ -78,7 +78,7 @@ export class EnvelopeLink {
       return work;
     };
     this.client = {
-      capabilities, navigationQueryProtocol: 2, peerDirectoryPaging: true,
+      streamBarrier: true, capabilities, navigationQueryProtocol: 2, peerDirectoryPaging: true,
       sessionId: "federation-session:" + Buffer.from(session.sessionBindingId!).toString("hex"),
       close: () => session.close(), sendEnvelope: send, sendEnvelopeWithBackpressure: envelope => enqueue(envelope),
       startReceiving: () => {
@@ -88,6 +88,12 @@ export class EnvelopeLink {
         this.buffered = 0;
       },
     };
+  }
+
+  async commitBlob(envelope: Envelope, size: number, commit: () => Promise<void>) {
+    if (!this.receiving || this.session.signal.aborted) throw new Error("Federation link unavailable");
+    await commit();
+    this.callbacks.onEnvelopeTransfer?.({ direction: "received", envelope, byteCount: size, dataByteCount: size });
   }
 
   deliver(envelope: Envelope, size: number) {

@@ -98,6 +98,7 @@ export const FEDERATION_PTY_MAX_SESSIONS_PER_PEER = 16;
 export const FEDERATION_PTY_PAUSED_ACK_TIMEOUT_MS = 60_000;
 
 export type FederationPtyOpenRequest = {
+  pwf3StreamId?: number;
   backend: AppServerBackendKind;
   threadId: string;
   cols: number;
@@ -800,12 +801,12 @@ export class FederationPtyService {
     if (this.sessionsById.get(session.sessionId) !== session) return;
     // Chunk on character boundaries (never mid-code-point) but meter flow
     // control in transported bytes, matching the viewer's ack accounting.
-    for (
-      let offset = 0;
-      offset < data.length;
-      offset += FEDERATION_PTY_OUTPUT_CHUNK_CHARS
-    ) {
-      const chunk = data.slice(offset, offset + FEDERATION_PTY_OUTPUT_CHUNK_CHARS);
+    const limit = session.rawOutput ? 16 * 1024 : FEDERATION_PTY_OUTPUT_CHUNK_CHARS;
+    for (let offset = 0; offset < data.length;) {
+      let end = Math.min(data.length, offset + limit);
+      if (end < data.length && /[\uD800-\uDBFF]/.test(data[end - 1]!)) end--;
+      const chunk = data.slice(offset, end);
+      offset = end;
       const bytes = Buffer.from(chunk, "utf8");
       session.seq = session.replay.append(chunk, this.now()).seq;
       session.unackedBytes += bytes.length;
@@ -1099,6 +1100,7 @@ export class FederationPtyService {
 export function registerFederationPtyHandlers(params: {
   router: FederationRouter;
   service: FederationPtyService;
+  openRaw?: (peer: string, request: FederationPtyOpenRequest) => Promise<FederationPtyOpenResponse>;
 }): void {
   const requester = (
     envelope: FederationRequestEnvelope,
@@ -1130,11 +1132,15 @@ export function registerFederationPtyHandlers(params: {
   });
   params.router.registerHandler(
     FEDERATION_PTY_METHODS.open,
-    async (envelope, sourcePeerId) =>
-      await params.service.open(
-        requester(envelope, sourcePeerId),
-        envelope.params as FederationPtyOpenRequest,
-      ),
+    async (envelope, sourcePeerId) => {
+      const peer = requester(envelope, sourcePeerId);
+      const request = envelope.params as FederationPtyOpenRequest;
+      if (request.pwf3StreamId !== undefined) {
+        if (sourcePeerId !== peer || !params.openRaw) throw new Error("Direct terminal link required");
+        return params.openRaw(peer, request);
+      }
+      return params.service.open(peer, request);
+    },
   );
   params.router.registerHandler(
     FEDERATION_PTY_METHODS.input,

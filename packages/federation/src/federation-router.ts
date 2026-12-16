@@ -17,6 +17,7 @@ import { DurableTurnRequestError } from "./errors";
 import type { FederationEnvelopeSendCallbacks } from "./federation-outbound-queue";
 
 export type FederationRouterConnection = {
+  streamBarrier?: boolean;
   peerDirectoryPaging?: boolean;
   navigationQueryProtocol?: 2;
   resourceCheckoutProtocol?: 2;
@@ -515,6 +516,10 @@ export class FederationRouter {
     const relayed = { ...params.envelope, hopCount: hopCount + 1 };
     // Only bulk data waits; control messages and replies bypass this queue.
     if (params.envelope.kind === "blob_chunk" && target.sendEnvelopeWithBackpressure) {
+      if (target.streamBarrier) {
+        await target.sendEnvelopeWithBackpressure(relayed);
+        return { status: "relayed", targetInstanceId };
+      }
       const key = JSON.stringify([params.envelope.sourceInstanceId, targetInstanceId, params.envelope.transferId]);
       const prior = this.relayBlobTails.get(key) ?? Promise.resolve();
       const work = prior.then(() => target.sendEnvelopeWithBackpressure!(relayed));
@@ -523,7 +528,7 @@ export class FederationRouter {
         if (this.relayBlobTails.get(key) === work) this.relayBlobTails.delete(key);
       }
     } else {
-      if (params.envelope.kind === "request" && params.envelope.method === "file.push.checkpoint") {
+      if (!target.streamBarrier && params.envelope.kind === "request" && params.envelope.method === "file.push.checkpoint") {
         const transferId = (params.envelope.params as { transferId?: string })?.transferId;
         const key = JSON.stringify([params.envelope.sourceInstanceId, targetInstanceId, transferId]);
         // This barrier follows its transfer's data through every relay. Other

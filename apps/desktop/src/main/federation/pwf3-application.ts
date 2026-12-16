@@ -1,13 +1,13 @@
 import { PeerDirectoryPublisher } from "@pwragent/federation/pwf3-navigation/directory";
-import { tcpClose, writeRealtime } from "@pwragent/federation/pwf3-streams/realtime-io";
+import { resize, tcpClose, tcpOpen, writeRealtime } from "@pwragent/federation/pwf3-streams/realtime-io";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
-import type { FederationCapability, FederationPeerSummary } from "@pwragent/shared/contracts/federation";
+import type { FederationBlobChunkEnvelope, FederationCapability, FederationPeerSummary } from "@pwragent/shared/contracts/federation";
 import { getDesktopNavigationQueryPool } from "../app-server/navigation-query-pool";
 import { LiveCollections } from "../app-server/pwf3-live-collections";
 import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
 import { federationEnvelopeCodec, type FederationGatewayConnection } from "./federation-transport";
 import type { FederationServices } from "./federation-services";
-import type { FederationPtyService } from "./federation-pty-service";
+import type { FederationPtyService, FederationPtyOpenRequest, FederationRemotePtyOperations } from "./federation-pty-service";
 import type { CarrierConfig } from "./pwf3-carrier-host";
 import { EnvelopeLink } from "./pwf3-envelope";
 import { Pwf3NavigationBridge } from "./pwf3-navigation-bridge";
@@ -18,6 +18,7 @@ type Tunnel = Awaited<ReturnType<FederationServices["openRaw"]>>;
 
 interface Host {
   capabilities(peer: string, upstream: boolean): FederationCapability[] | undefined;
+  commit(peer: string, envelope: FederationBlobChunkEnvelope): Promise<void>;
   connected(connection: FederationGatewayConnection): void;
   disconnected(connection: FederationGatewayConnection): void;
   directory(peer: string): FederationPeerSummary[];
@@ -26,6 +27,7 @@ interface Host {
   permissions(): { remoteShells: boolean; portForwarding: boolean; filePush: boolean };
   services(): FederationServices;
   pty(): FederationPtyService | undefined;
+  output(peer: string, id: string, seq: number, bytes: Uint8Array): void;
 }
 
 function entry(peer: FederationPeerSummary) {
@@ -34,12 +36,17 @@ function entry(peer: FederationPeerSummary) {
 }
 
 export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig, host: Host) {
+  const byPeer = new Map<string, Session>();
+  type Output = { id?: string; seq: number; queued: Uint8Array[]; size: number };
   const sessions = new Map<Session, {
     link: EnvelopeLink;
     navigation: Pwf3NavigationBridge;
     directory: PeerDirectoryPublisher;
     tunnels: Map<number, Tunnel>;
+    receivers: Map<number, (bytes: Buffer) => void>;
     terminals: Map<number, string>;
+    outputs: Map<number, Output>;
+    upstream: boolean;
   }>();
   const get = (session: Session) => {
     const state = sessions.get(session);
@@ -61,6 +68,17 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     if (!host.full(peer)) throw new Error("Remote stream denied");
     const { streamId } = event;
     if (event.frameType === 1 || event.frameType === 2) {
+      const output = get(session).outputs.get(streamId);
+      if (output && event.frameType === 1) {
+        if (output.id) host.output(peer, output.id, ++output.seq, event.bytes);
+        else {
+          if ((output.size += event.bytes.length) > 1024 * 1024 || output.queued.length >= 4096) {
+            throw new Error("Terminal startup queue full");
+          }
+          output.queued.push(event.bytes);
+        }
+        return;
+      }
       const id = terminals.get(streamId);
       const service = host.pty();
       if (!host.permissions().remoteShells || !id || !service) throw new Error("Terminal unavailable");
@@ -69,6 +87,10 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       return;
     }
     if (!host.permissions().portForwarding) throw new Error("Port forwarding disabled");
+    const receivers = get(session).receivers;
+    const receiver = receivers.get(streamId);
+    if (receiver && event.frameType === 4) return receiver(Buffer.from(event.bytes));
+    if (event.frameType === 5 && receivers.delete(streamId)) return;
     const existing = tunnels.get(streamId);
     if (event.frameType === 3) {
       if (existing) throw new Error("Duplicate TCP stream");
@@ -95,7 +117,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
       if (event.frameType === 5) existing.close();
       else await new Promise<void>((resolve, reject) =>
         existing.socket.write(event.bytes, error => error ? reject(error) : resolve()));
-    } else throw new Error("Unknown TCP stream");
+    } else if (event.frameType !== 5) throw new Error("Unknown TCP stream");
   }, session => async (size, _digest, offset) => {
     const allowed = () => host.full(session.peer!) && host.permissions().filePush;
     if (!allowed() || offset || size > 4 * 1024 * 1024) throw new Error("Blob transfer denied");
@@ -108,7 +130,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         signal.throwIfAborted();
         const envelope = federationEnvelopeCodec.decodeEnvelope(Buffer.concat(chunks, size));
         if (!allowed() || envelope?.kind !== "blob_chunk") throw new Error("Invalid staged blob");
-        get(session).link.deliver(envelope, size);
+        await get(session).link.commitBlob(envelope, size, () => host.commit(session.peer!, envelope));
       },
     };
   });
@@ -132,10 +154,15 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     });
     const navigation = new Pwf3NavigationBridge(session, getDesktopNavigationQueryPool(), owner,
       () => session.allocateRpcId(), directory);
-    sessions.set(session, { link, navigation, directory, tunnels: new Map(), terminals: new Map() });
+    sessions.set(session, { link, navigation, directory, tunnels: new Map(), terminals: new Map(),
+      outputs: new Map(), receivers: new Map(), upstream: !!callbacks });
+    const old = byPeer.get(peer);
+    byPeer.set(peer, session);
+    old?.close();
     const connection = callbacks ? undefined : { ...link.client, peerId: peer };
     session.signal.addEventListener("abort", () => {
       sessions.delete(session);
+      if (byPeer.get(peer) === session) byPeer.delete(peer);
       navigation.dispose();
       if (connection) host.disconnected(connection);
     }, { once: true });
@@ -150,6 +177,99 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
   carrier.adaptClient = (session, callbacks) => attach(session, callbacks);
   carrier.ready = session => { if (!sessions.has(session)) attach(session); };
   return {
+    async connectTcp(peer: string, leaseId: string, port: number, receive: (bytes: Buffer) => void) {
+      const session = byPeer.get(peer);
+      if (!session || !(session.scopes & 128n) || !host.full(peer)) throw new Error("TCP grant unavailable");
+      const { receivers, upstream } = get(session);
+      const streamId = session.allocateRpcId() * 2 + Number(upstream);
+      receivers.set(streamId, receive);
+      await session.sendStream(tcpOpen(streamId, leaseId, port));
+      return {
+        async write(bytes: Uint8Array) {
+          if (!receivers.has(streamId)) throw new Error("TCP stream closed");
+          await writeRealtime(streamId, 4, (async function* () { yield bytes; })(),
+            frame => session.sendStream(frame), session.signal);
+        },
+        async close() {
+          if (receivers.delete(streamId)) await session.sendStream(tcpClose(streamId));
+        },
+      };
+    },
+    navigation(peer: string) {
+      const session = byPeer.get(peer);
+      return session && get(session).navigation;
+    },
+    async openRaw(peer: string, request: FederationPtyOpenRequest) {
+      const session = byPeer.get(peer);
+      const service = host.pty();
+      const streamId = request.pwf3StreamId!;
+      if (!session || !service || !host.full(peer) || !(session.scopes & 64n) || !host.permissions().remoteShells
+        || !Number.isInteger(streamId) || streamId <= 0 || streamId > 0x7fffffff) throw new Error("Terminal denied");
+      const { terminals, upstream } = get(session);
+      if (streamId % 2 !== Number(!upstream) || terminals.has(streamId)) throw new Error("Invalid terminal stream");
+      terminals.set(streamId, "");
+      let writing = Promise.resolve();
+      try {
+        const result = await service.open(peer, request, (_id, _seq, bytes) => {
+          writing = writing.then(async () => {
+            if (!(session.scopes & 64n) || !host.full(peer) || !host.permissions().remoteShells) return;
+            await session.sendStream({ lane: 4, frameType: 1, flags: 0, streamId, payload: bytes });
+          }).catch(() => session.close());
+        });
+        session.signal.throwIfAborted();
+        terminals.set(streamId, result.sessionId);
+        return result;
+      } catch (error) {
+        terminals.delete(streamId);
+        throw error;
+      }
+    },
+    remotePty(peer: string, legacy: FederationRemotePtyOperations): FederationRemotePtyOperations {
+      const session = byPeer.get(peer);
+      if (!session) return legacy;
+      const { outputs, upstream } = get(session);
+      const lookup = (id: string) => {
+        for (const [stream, output] of outputs) if (output.id === id) return stream;
+      };
+      return {
+        list: request => legacy.list!(request),
+        snapshot: request => legacy.snapshot!(request),
+        rename: request => legacy.rename!(request),
+        ack: request => legacy.ack(request),
+        async open(request) {
+          if (!(session.scopes & 64n)) throw new Error("Terminal grant unavailable");
+          const streamId = session.allocateRpcId() * 2 + Number(upstream);
+          const output: Output = { seq: 0, queued: [], size: 0 };
+          outputs.set(streamId, output);
+          try {
+            const result = await legacy.open({ ...request, pwf3StreamId: streamId });
+            output.id = result.sessionId;
+            for (const bytes of output.queued.splice(0)) host.output(peer, result.sessionId, ++output.seq, bytes);
+            return result;
+          } catch (error) {
+            outputs.delete(streamId);
+            throw error;
+          }
+        },
+        async input(request) {
+          const streamId = lookup(request.sessionId);
+          if (!streamId) return legacy.input(request);
+          const bytes = Buffer.from(request.dataBase64, "base64");
+          await writeRealtime(streamId, 1, (async function* () { yield bytes; })(),
+            frame => session.sendStream(frame), session.signal);
+        },
+        async resize(request) {
+          const streamId = lookup(request.sessionId);
+          if (!streamId) return legacy.resize(request);
+          await session.sendStream(resize(streamId, request.cols, request.rows));
+        },
+        async close(request) {
+          const streamId = lookup(request.sessionId);
+          await legacy.close(request);
+          if (streamId) outputs.delete(streamId);
+        },
+      };
+    },
     update(peer: string, peers: FederationPeerSummary[]) {
       for (const [session, { directory }] of sessions) {
         if (session.peer !== peer) continue;

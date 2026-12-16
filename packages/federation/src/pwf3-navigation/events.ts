@@ -51,6 +51,12 @@ export class EventStream {
     if (this.views.delete(id) || this.feeds.delete(id)) this.send(4, id);
   }
 
+  publishCollection(collectionId: number, next: bigint, events: DetCbor[]) {
+    for (const [id, feed] of this.feeds) {
+      if (feed.request.collection_id === collectionId && feed.current < next) this.publish(id, next, events);
+    }
+  }
+
   publish(id: number, next: bigint, events: DetCbor[], strings?: string[]) {
     const feed = this.feeds.get(id);
     if (!feed) return;

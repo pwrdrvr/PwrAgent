@@ -1,11 +1,19 @@
+import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createServer } from "node:net";
+import { Pwf3CollectionId } from "@pwragent/shared/contracts/pwf3";
+import type { Session } from "@pwragent/federation/pwf3-transport/session";
+import type { bindApplication } from "../federation/pwf3-application";
 import http from "node:http";
-import { expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createFederationEnrollmentInvite } from "../federation/federation-enrollment";
 import { generateFederationIdentityKeyPair } from "../federation/federation-identity";
 import { generateFederationNoiseStaticKeyPair, generateNoiseStaticKeyPair } from "../federation/federation-noise";
 import { DesktopFederationRuntime } from "../federation/federation-runtime";
 import { resolveFederationRuntimeConfig, type FederationRuntimeConfig } from "../federation/federation-runtime-config";
-import { connectFederationClient } from "../federation/federation-transport";
+import { connectFederationClient, type FederationClientWebSocketClient } from "../federation/federation-transport";
 import { FederationStore } from "../storage/federation-store";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
 
@@ -13,6 +21,13 @@ const mocks = vi.hoisted(() => ({
   settings: vi.fn(),
   db: vi.fn(),
   warn: vi.fn(),
+  profile: "",
+  shellInput: vi.fn(),
+  transcript: "text".repeat(200000),
+}));
+vi.mock("../profile", async importOriginal => ({
+  ...await importOriginal<typeof import("../profile")>(),
+  resolveActiveProfilePath: (name: string) => join(mocks.profile, name),
 }));
 vi.mock("../log", () => ({
   getMainLogger: () => ({ warn: mocks.warn, info: vi.fn(), debug: vi.fn(), error: vi.fn() }),
@@ -20,8 +35,28 @@ vi.mock("../log", () => ({
 vi.mock("../settings/desktop-settings-singleton", () => ({ getDesktopSettingsService: mocks.settings }));
 vi.mock("../state/app-state", () => ({ isAppStateInitialized: () => false, getAppStateDb: mocks.db }));
 vi.mock("../app-server/backend-registry", () => ({
-  getDesktopBackendRegistry: () => ({ onEvent: () => () => {}, listThreads: async () => [] }),
+  getDesktopBackendRegistry: () => ({
+    onEvent: () => () => {},
+    listThreads: async () => [{ id: "thread_one", linkedDirectories: [], projectKey: "/tmp" }],
+    isThreadActiveForService: async () => true,
+    readThread: async () => ({ replay: { entries: [], messages: [], pagination: { supportsPagination: true } }, text: mocks.transcript }),
+  }),
 }));
+vi.mock("../terminal/integrated-terminal-service", () => ({
+  spawnTerminalPty: async () => {
+    let echo: (text: string) => void = () => {};
+    const exits = new Set<(event: { exitCode: number }) => void>();
+    return { cwd: "/tmp", shell: { file: "/bin/sh", args: [] }, pty: {
+      pid: 0, pause() {}, resume() {}, resize() {}, kill() { for (const listener of exits) listener({ exitCode: 0 }); },
+      write(text: string) { mocks.shellInput(text); echo(text); },
+      onData(listener: typeof echo) { echo = listener; return { dispose() {} }; },
+      onExit(listener: (event: { exitCode: number }) => void) { exits.add(listener); return { dispose() { exits.delete(listener); } }; },
+    } };
+  },
+}));
+
+beforeEach(() => { mocks.profile = mkdtempSync(join(tmpdir(), "pwf3-runtime-")); });
+afterEach(() => rmSync(mocks.profile, { force: true, recursive: true }));
 
 function status(url: string, path: string) {
   return new Promise<number | undefined>((resolve, reject) => {
@@ -159,13 +194,18 @@ it("migrates a stored legacy peer to a file-key client on the next connection", 
       rpcFor(target: object): { request(input: object): Promise<unknown> };
       migrationFailed: boolean;
       migratedGateway?: { id: string };
-      pwf3Session?: { peer: string };
+      client: FederationClientWebSocketClient;
+      pwf3Session?: Session;
+      application: ReturnType<typeof bindApplication>;
+      threadServices: DesktopFederationRuntime["threadServices"];
+      remotePty: DesktopFederationRuntime["remotePty"];
+      onRemotePtyEvent: DesktopFederationRuntime["onRemotePtyEvent"];
       stop(): Promise<void>;
     };
   }
   const gateway = runtime("gateway_one", store);
   const client = runtime("client_one", new FederationStore(viewer));
-  const settings = { protocolMode: "auto" as const, listenHost: "127.0.0.1", listenPort: 0 };
+  const settings = { allowPortForwarding: true, allowFilePush: true, protocolMode: "auto" as const, listenHost: "127.0.0.1", listenPort: 0 };
   const configure = (host: boolean) => {
     const config = { ...settings, mode: host ? "gateway" as const : "client" as const,
       gatewayEndpoints: host ? [] : [gateway.listenUrl] };
@@ -187,6 +227,65 @@ it("migrates a stored legacy peer to a file-key client on the next connection", 
     const rpc = client.rpcFor({ scope: "remote", instanceId: "gateway_one" });
     await expect(rpc.request({ method: "federation.peerRole.v1", params: {}, timeoutMs: 1500 }))
       .resolves.toEqual({ role: "full" });
+    const navigation = client.application.navigation("gateway_one")!;
+    await vi.waitFor(() => expect(navigation.directory?.peers.has("gateway_one")).toBe(true));
+    const request = { collection_id: Pwf3CollectionId.PEER_DIRECTORY, scope_params: null, page_limit: 25 };
+    const [page, read] = await Promise.all([
+      navigation.read(request, 2000, new AbortController().signal),
+      rpc.request({ method: "backend.readThread", params: { threadId: "thread_one", backend: "codex" }, timeoutMs: 2000 }),
+    ]);
+    expect(page.ok).toBe(true);
+    expect((read as { text: string }).text?.length).toBe(mocks.transcript.length);
+    const subscription = {
+      current: { state: 0, rangeRev: new Uint8Array(32), resumeSeq: navigation.directory!.seq },
+      apply: async (state: number) => ({ state: state + 1, rangeRev: new Uint8Array(32) }),
+      reset: vi.fn(),
+    };
+    navigation.events.open(123, request, subscription);
+    await rpc.request({ method: "federation.peerRole.v1", params: {}, timeoutMs: 1500 });
+    gateway.application.update("client_one", [{
+      id: "gateway_one", label: "Renamed", role: "gateway", status: "connected", capabilities: [],
+    }]);
+    await vi.waitFor(() => expect(subscription.current.state).toBe(1));
+    expect(navigation.directory?.peers.get("gateway_one")?.displayName).toBe("Renamed");
+    navigation.events.close(123);
+    const data = Buffer.alloc(512 * 1024, 17);
+    const sha256 = createHash("sha256").update(data).digest("hex");
+    await client.client.sendEnvelopeWithBackpressure!({
+      id: "test_blob", sourceInstanceId: "client_one", targetInstanceId: "gateway_one",
+      protocolVersion: 1, createdAt: Date.now(), transferId: "blob_one", kind: "blob_chunk",
+      chunkIndex: 0, chunkCount: 1, totalSize: data.length, sha256, name: "proof.bin", inputType: "localFile", data,
+    });
+    const persisted = readFileSync(join(mocks.profile, "state/federation-turn-inputs/client_one", sha256, "proof.bin"));
+    expect(persisted.equals(data)).toBe(true);
+    const thread = { backend: "codex" as const, threadId: "thread_one" };
+    const terminal = client.remotePty({ scope: "remote", instanceId: "gateway_one" });
+    const events = vi.fn();
+    const unsubscribe = client.onRemotePtyEvent(events);
+    const { sessionId } = await terminal.open({ ...thread, cols: 80, rows: 25 });
+    const dataBase64 = Buffer.from("hello 雪").toString("base64");
+    await terminal.input({ sessionId, dataBase64 });
+    await vi.waitFor(() => expect(events).toHaveBeenCalledWith(expect.objectContaining({
+      kind: "output", params: expect.objectContaining({ sessionId, dataBase64 }),
+    })));
+    expect(mocks.shellInput).toHaveBeenCalledWith("hello 雪");
+    await terminal.close({ sessionId });
+    unsubscribe();
+    const server = createServer(socket => socket.pipe(socket));
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const port = (server.address() as { port: number }).port;
+      const services = gateway.threadServices();
+      const service = await services.advertise(thread, { name: "echo", protocol: "tcp", port });
+      const { leaseId } = await services.lease("client_one", thread, service.serviceId);
+      const output = vi.fn();
+      const tcp = await client.application.connectTcp("gateway_one", leaseId, port, output);
+      await tcp.write(Buffer.from("echo"));
+      await vi.waitFor(() => expect(output).toHaveBeenCalledWith(Buffer.from("echo")));
+      await tcp.close();
+    } finally {
+      server.close();
+    }
     expect(store.getPeer("client_one")?.pinnedPublicKeyPem).toBe(viewerKeys.publicKeyPem);
   } finally {
     await client.stop();
