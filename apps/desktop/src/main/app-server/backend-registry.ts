@@ -2514,14 +2514,6 @@ export class DesktopBackendRegistry {
     this.headlessAutomation = dependencies.headlessAutomation;
     this.managedReviewService = dependencies.managedReviewService;
     this.subAgentMonitorService = dependencies.subAgentMonitorService;
-    this.subAgentMonitorService.onCodexNativeSubAgentLinked((threadId) => {
-      void this.rerouteCodexNativeSubAgentRequests(threadId).catch((error: unknown) => {
-        backendRegistryLog.warn("Codex sub-agent requests could not move to their visible thread", {
-          error: error instanceof Error ? error.message : String(error),
-          threadId,
-        });
-      });
-    });
     this.threadUsageLedger = dependencies.threadUsageLedger;
     this.threadArchiveCoordinator = dependencies.threadArchiveCoordinator;
     this.threadWorkspaceService = dependencies.threadWorkspaceService;
@@ -2736,6 +2728,7 @@ export class DesktopBackendRegistry {
         this.isJobMonitorCreationEnabled({ ...context, turnId: this.jobMonitorCreationTurnId(context) }, { forCatalog: true }),
       handleCodexAppServerUnexpectedExit: (...args: Parameters<typeof this.codexRuntimeSupervisor.handleCodexAppServerUnexpectedExit>) => this.codexRuntimeSupervisor.handleCodexAppServerUnexpectedExit(...args),
       handleServerRequest: (...args: Parameters<typeof this.handleServerRequest>) => this.handleServerRequest(...args),
+      rerouteCodexNativeSubAgentRequests: (threadId: string) => this.rerouteCodexNativeSubAgentRequests(threadId),
       handoffThreadWorkspace: (...args: Parameters<ThreadWorkspaceService["handoffThreadWorkspace"]>) => this.threadWorkspaceService.handoffThreadWorkspace(...args),
       hasActiveCodexWork: (...args: Parameters<typeof this.hasActiveCodexWork>) => this.hasActiveCodexWork(...args),
       holdBackendSelfStartedTurn: (...args: Parameters<typeof this.holdBackendSelfStartedTurn>) => this.holdBackendSelfStartedTurn(...args),
