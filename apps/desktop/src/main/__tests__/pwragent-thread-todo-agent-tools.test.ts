@@ -120,6 +120,7 @@ async function reviewTodoRuntime(
     feed: { loadOwners: async () => [], managedThreadKeys: () => new Set(), onDelta: () => {} },
   });
   return {
+    overlay,
     handler: () => handler!,
     dispatchAdd: (args: Record<string, unknown>, context: AgentToolCallContext) => tool("add_todo", handler).dispatch(args, context),
     federation,
@@ -515,6 +516,67 @@ describe("thread to-do tool dispatch", () => {
       { backend: "codex", threadId: "thread-a" },
       { title: "Check the docs" },
     );
+  });
+
+  it.each(["parent", "handoff"] as const)("scopes both tools to the current subtree via %s", async (edge) => {
+    const runtime = await reviewTodoRuntime(process.cwd());
+    const handler = runtime.handler();
+    const ref = (threadId: string) => ({ backend: "codex" as const, threadId });
+    const parents = new Map([
+      ["child", "thread-a"], ["leaf", "child"], ["sibling", "root"], ["thread-a", "root"],
+      ["cycle", "loop"], ["loop", "cycle"], ["remote", "thread-a"], ["unrelated", "other-root"],
+    ]);
+    vi.spyOn(runtime.overlay, "getThreadOverlayState").mockImplementation(async ({ backend, threadId }) => {
+      const parent = parents.get(threadId);
+      if (!parent || backend !== "codex") return undefined;
+      return {
+        backend, threadId, executionMode: "default", extraLinkedDirectories: [],
+        ...(edge === "parent" || threadId === "remote"
+          ? { parentThreadId: parent, ...(threadId === "remote" ? { parentThreadInstanceId: "peer" } : {}) }
+          : { handoffOrigin: {
+              sourceBackend: backend, sourceThreadId: parent, groupingMode: "subthread", seedMode: "clean",
+              createdAt: 1, workspace: {
+                mode: "none", git: { kind: "none", worktreeCreationAvailable: false, unavailableReason: "none" },
+              },
+            } }),
+      };
+    });
+    const list = tool("list_todos", handler);
+    const resolve = tool("resolve_todo", handler);
+    for (const [id, status] of [["child", "dismissed"], ["leaf", "done"]] as const) {
+      const target = ref(id);
+      const { todo } = await handler.add(target, { title: id, key: "shared" });
+      expect(await list.dispatch(target, CONTEXT)).toMatchObject({ ok: true, data: { todos: [{ id: todo.id }] } });
+      expect(await resolve.dispatch({ ...target, key: "shared", status }, CONTEXT)).toMatchObject({ ok: true });
+      expect(await handler.list(target, status)).toMatchObject([{ id: todo.id }]);
+    }
+    const { todo } = await handler.add(ref("thread-a"), { title: "Keep", key: "shared" });
+    for (const target of [
+      ref("root"), ref("sibling"), ref("unrelated"), ref("missing"), ref("cycle"), ref("remote"),
+    ]) {
+      const denied = { ok: false, code: "not_found" };
+      expect(await list.dispatch(target, CONTEXT)).toMatchObject(denied);
+      expect(await resolve.dispatch({ ...target, key: "shared" }, CONTEXT)).toMatchObject(denied);
+    }
+    for (const target of [
+      { ...ref("child"), instanceId: "peer" }, { ...ref("child"), backend: "invalid" },
+      { threadId: "child" }, { backend: "codex" },
+    ]) {
+      const invalid = { ok: false, code: "invalid_arguments" };
+      expect(await list.dispatch(target, CONTEXT)).toMatchObject(invalid);
+      expect(await resolve.dispatch({ ...target, key: "shared" }, CONTEXT)).toMatchObject(invalid);
+    }
+    const leaf = ref("leaf");
+    const card = await handler.add(leaf, { title: "Still open" });
+    expect(await resolve.dispatch({ ...leaf, id: todo.id }, CONTEXT)).toMatchObject({ ok: false });
+    expect(await resolve.dispatch({ ...leaf, id: card.todo.id, resolution: "sent_here" }, CONTEXT))
+      .toMatchObject({ ok: false, code: "invalid_arguments" });
+    parents.set("root", "leaf");
+    expect(await list.dispatch(leaf, CONTEXT)).toMatchObject({ ok: false, code: "not_found" });
+    expect(await resolve.dispatch({ ...leaf, id: card.todo.id }, CONTEXT))
+      .toMatchObject({ ok: false, code: "not_found" });
+    expect(await handler.list(leaf, "open")).toMatchObject([{ id: card.todo.id }]);
+    expect(await handler.list(CONTEXT, "open")).toMatchObject([{ id: todo.id }]);
   });
 
   it("defaults list to open and resolve to done", async () => {

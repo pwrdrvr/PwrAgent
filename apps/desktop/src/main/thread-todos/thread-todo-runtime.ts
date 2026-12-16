@@ -696,6 +696,7 @@ export function installThreadTodoRuntime(params: {
     };
   };
   registry.setPwrAgentThreadTodoHandler({
+    readOverlay: (owner) => getDesktopOverlayStore().getThreadOverlayState(owner),
     reviews: {
       record: async (identity, input) => {
         const [cwd, directory, projects] = await Promise.all([
