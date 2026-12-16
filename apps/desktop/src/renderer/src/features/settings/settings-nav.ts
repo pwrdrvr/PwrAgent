@@ -16,6 +16,7 @@ export type SettingsSection =
   | "keyboard"
   | "saved-prompts"
   | "updates"
+  | "network"
   | "git"
   | "experimental"
   | "messaging"
@@ -41,6 +42,7 @@ export const SETTINGS_SECTIONS: ReadonlyArray<{ id: SettingsSection; label: stri
   { id: "saved-prompts", label: "Saved Prompts" },
   { id: "updates", label: "Updates" },
   { id: "applications", label: "Applications" },
+  { id: "network", label: "Network & Proxy" },
   { id: "plugins", label: "Plugins & MCPs" },
   { id: "agent-presets", label: "Agent Presets" },
   { id: "profiles", label: "Profiles" },
@@ -83,7 +85,7 @@ export const SETTINGS_NAV_CATEGORIES = [
   {
     id: "app",
     label: "App",
-    sections: ["general", "keyboard", "saved-prompts", "updates", "applications", "profiles"],
+    sections: ["general", "keyboard", "saved-prompts", "updates", "applications", "network", "profiles"],
   },
   { id: "agents", label: "Agents", sections: ["models", "plugins", "agent-presets", "pricing"] },
   {

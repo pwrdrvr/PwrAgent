@@ -13,7 +13,7 @@ import { expect, test, type Page } from "@playwright/test";
 // settings-nav.ts pulls brand SVGs the Playwright loader cannot parse. The
 // first test below fails when the nav gains a pane this list lacks.
 const PANES = [
-  "general", "keyboard", "saved-prompts", "updates", "applications", "plugins",
+  "general", "keyboard", "saved-prompts", "updates", "applications", "network", "plugins",
   "agent-presets", "profiles", "models", "pricing", "messaging", "access-control",
   "git", "federation", "worktrees", "environments", "factory", "thread-management",
   "archived", "experimental", "troubleshooting", "about",

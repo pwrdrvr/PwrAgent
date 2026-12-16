@@ -1,3 +1,4 @@
+import { redactUrlCredentials } from "@pwragent/shared/network-proxy";
 import { markPlanSteps } from "@pwragent/shared/plan-step-stream";
 import { isBlockedCapturedShellEnvironmentKey } from "@pwragent/owner-core/agent-setup-variables";
 import { projectClaudeSessionThread } from "@pwragent/owner-core/claude-profile-storage";
@@ -383,9 +384,12 @@ function claudeResumedSessionGone(message: SDKResultMessage, resumed: LiveSessio
 }
 
 function claudeExceptionMessage(error: unknown, stderr: string): string {
-  return (error instanceof Error ? error.message : String(error)).trim()
-    || stderr.trim()
-    || "Claude failed without providing error details.";
+  // Shown in the thread: a proxy URL in either may carry a password.
+  return redactUrlCredentials(
+    (error instanceof Error ? error.message : String(error)).trim()
+      || stderr.trim()
+      || "Claude failed without providing error details.",
+  );
 }
 
 /**

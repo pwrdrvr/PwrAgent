@@ -37,6 +37,7 @@ import { AccessControlSettings } from "./AccessControlSettings";
 import { ExperimentalSettings } from "./ExperimentalSettings";
 import { FederationSettings } from "./FederationSettings";
 import { GeneralSettings } from "./GeneralSettings";
+import { NetworkSettings } from "./NetworkSettings";
 import { UpdatesSettings } from "./UpdatesSettings";
 import { FactorySettings } from "./FactorySettings";
 import { GitSettings } from "./GitSettings";
@@ -1205,6 +1206,18 @@ function SettingsSectionBody(props: {
 
   if (props.section === "saved-prompts") {
     return <SavedPromptsSettings desktopApi={props.desktopApi} />;
+  }
+
+  if (props.section === "network") {
+    return (
+      <NetworkSettings
+        saving={props.settings.saving}
+        snapshot={props.snapshot}
+        onClearSecret={props.settings.clearSecret}
+        onReplaceSecret={props.settings.replaceSecret}
+        onWriteConfig={props.settings.writeConfig}
+      />
+    );
   }
 
   if (props.section === "updates") {
