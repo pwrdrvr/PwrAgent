@@ -8513,6 +8513,15 @@ class DesktopAppServerService {
     this.forgeCiClient ??= new ForgeCiClient({
       gitlab: this.getPrFetcher().gitlab,
       enabled: (provider) => getDesktopSettingsService().isForgeEnabled(provider),
+      refundToken: (key) => {
+        const bucket = this.prStatusTokenBuckets.forKey(key);
+        bucket.refund();
+        this.prActivity.record({
+          category: "budget", budget: "polling", source: "Forge request", prKeys: [], threadKeys: [],
+          delta: 1, availableTokens: bucket.availableTokens,
+          message: "Request budget returned after cache validation or skipped dispatch",
+        });
+      },
       takeToken: (source, bucketKey) => {
         if (source === "merge_offer") return this.takePrPollingToken("Review offer stack check", [], [], 4, bucketKey);
         const label = source === "operator_merge_preflight"

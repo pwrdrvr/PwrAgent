@@ -1,8 +1,11 @@
 import { forgeHostBucketKey } from "@pwragent/shared/forge-hosts";
 import type { ForgeKind } from "@pwragent/shared/forge-product";
 
-export const PR_STATUS_TOKEN_BUCKET_CAPACITY = 20;
-export const PR_STATUS_TOKEN_BUCKET_REFILL_PER_MINUTE = 20;
+export const PR_STATUS_TOKEN_BUCKET_CAPACITY = 120;
+export const PR_STATUS_TOKEN_BUCKET_REFILL_PER_MINUTE = 40;
+
+// One minute of millisecond ticks per token keeps repeated partial refills exact.
+const UNITS_PER_TOKEN = 60_000;
 
 export interface PrStatusTokenBucketOptions {
   capacity?: number;
@@ -17,42 +20,46 @@ export interface PrStatusTokenBucketOptions {
 export class PrStatusTokenBucket {
   private readonly capacity: number;
   private readonly refillPerMinute: number;
-  private tokens: number;
+  private units: number;
   private updatedAt = Date.now();
 
   constructor(options?: PrStatusTokenBucketOptions) {
     this.capacity = options?.capacity ?? PR_STATUS_TOKEN_BUCKET_CAPACITY;
     this.refillPerMinute = options?.refillPerMinute ?? PR_STATUS_TOKEN_BUCKET_REFILL_PER_MINUTE;
-    this.tokens = this.capacity;
+    this.units = this.capacity * UNITS_PER_TOKEN;
   }
 
-  get availableTokens(): number { return Math.floor(this.tokens); }
+  get availableTokens(): number { return Math.floor(this.units / UNITS_PER_TOKEN); }
 
   /** The balance a take at `now` would see, without spending or refilling. */
   peek(now = Date.now()): number {
-    return Math.floor(this.refilled(now));
+    return Math.floor(this.refilled(now) / UNITS_PER_TOKEN);
   }
 
   tryTake(now = Date.now(), minimumRemaining = 0): boolean {
-    this.tokens = this.refilled(now);
+    this.update(now);
+    if (this.units < (1 + minimumRemaining) * UNITS_PER_TOKEN) return false;
+    this.units -= UNITS_PER_TOKEN;
+    return true;
+  }
+
+  refund(now = Date.now()): void {
+    this.update(now);
+    this.units = Math.min(this.capacity * UNITS_PER_TOKEN, this.units + UNITS_PER_TOKEN);
+  }
+
+  private update(now: number): void {
+    this.units = this.refilled(now);
     // Never rewind the high-water mark on a backward clock step, or returning to
     // the prior time would mint refill tokens for elapsed time that never passed.
     this.updatedAt = Math.max(this.updatedAt, now);
-
-    if (this.tokens < 1 + minimumRemaining) {
-      return false;
-    }
-
-    this.tokens -= 1;
-    return true;
   }
 
   private refilled(now: number): number {
     const elapsedMs = Math.max(0, now - this.updatedAt);
     return Math.min(
-      this.capacity,
-      this.tokens +
-        (elapsedMs * this.refillPerMinute) / 60_000,
+      this.capacity * UNITS_PER_TOKEN,
+      this.units + elapsedMs * this.refillPerMinute,
     );
   }
 }
