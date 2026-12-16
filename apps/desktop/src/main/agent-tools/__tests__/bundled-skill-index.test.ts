@@ -76,7 +76,9 @@ describe("bundled skill index", () => {
       expect(listing).toContain(`- ${skill.native.name}: ${skill.entry.frontmatter.description} (${path.join(root, skill.native.name, "SKILL.md")}; skill://${skill.name}/SKILL.md)`);
     }
     // Sent once per agent session; keep it a compact index, not a guide.
-    expect(listing.length).toBeLessThan(2_500);
+    // Each entry stays short, and five skills came to about 2.5 KB.
+    for (const line of listing.split("\n")) expect(line.length, line.slice(0, 40)).toBeLessThan(700);
+    expect(listing.length).toBeLessThan(3_500);
 
     expect(["codex", "claude", "acp:opencode"].every(loadsPwrAgentSkillsNatively)).toBe(true);
     expect(["acp:gemini", "acp:antigravity", "acp:grok", "acp:kimi", "acp:qwen"].some(loadsPwrAgentSkillsNatively)).toBe(false);
