@@ -164,10 +164,13 @@ describe("ApiKeysScreen, AddApiKeyDialog, and ApiKeyPicker (PWR-252)", () => {
     expect(screen.getByText(/Available to pick \(keeps current key\)/)).toBeTruthy();
     expect(screen.getAllByText(/Will auto-select \(currently unset\)/).length).toBe(2);
 
-    // All compatible features checked by default -> 1-click Clear all -> 1-click Select all
-    const clearAllBtn = screen.getByRole("button", { name: "Clear all" });
-    fireEvent.click(clearAllBtn);
-    expect(screen.getByRole("button", { name: "Select all" })).toBeTruthy();
+    // Compatible features start checked except opt-in Agent environment ->
+    // 1-click Select all -> 1-click Clear all
+    expect((screen.getByLabelText(/Audio transcription/) as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByLabelText(/Agent environment/) as HTMLInputElement).checked).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Select all" }));
+    expect((screen.getByLabelText(/Agent environment/) as HTMLInputElement).checked).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Clear all" }));
     expect((screen.getByLabelText(/Audio transcription/) as HTMLInputElement).checked).toBe(false);
     fireEvent.click(screen.getByRole("button", { name: "Select all" }));
     expect((screen.getByLabelText(/Audio transcription/) as HTMLInputElement).checked).toBe(true);

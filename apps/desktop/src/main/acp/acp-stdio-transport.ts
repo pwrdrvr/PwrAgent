@@ -24,6 +24,7 @@ import { buildPwrAgentChildProcessEnv } from "../child-process-env.js";
 import { prependBundledToolsToPath } from "../bundled-tools.js";
 import { customGitEnvironment } from "../git-runtime.js";
 import { resolveHostSpawnEnv } from "../host-spawn-env.js";
+import type { ResolvedProviderEnvOverlay } from "../settings/provider-env-overlay-resolver.js";
 import { getMainLogger } from "../log.js";
 import { AcpQuotaRpcError, readAcpRetryDelayMs } from "./acp-quota-holds.js";
 import { createAntigravityLaunchDirectory } from "./antigravity-launch-directory.js";
@@ -83,6 +84,12 @@ export type AcpStdioJsonRpcTransportOptions = {
   baseEnv?: NodeJS.ProcessEnv;
   /** Resolve the base process environment asynchronously before launch (e.g. hydrated login-shell env). */
   resolveBaseEnv?: () => Promise<NodeJS.ProcessEnv | undefined> | NodeJS.ProcessEnv | undefined;
+  /**
+   * The operator's Settings environment rows for this agent, with vault keys
+   * read. Applied to the launch environment only: never to the launch
+   * descriptor, which is stored with the agent record.
+   */
+  resolveProviderEnvOverlay?: () => Promise<ResolvedProviderEnvOverlay | undefined>;
   /** Resolve secret-free OpenCode provider config + secret env vars at launch time. */
   resolveOpenCodeRuntimeConfig?: () => Promise<OpenCodeRuntimeConfig | undefined> | OpenCodeRuntimeConfig | undefined;
   /** Private directory already created and cleaned up by the sign-in flow. */
@@ -499,6 +506,8 @@ class AcpLineStdioTransport implements JsonRpcTransport {
   private opencodeConfigDirectory?: Promise<string | undefined>;
   /** Whether this process's staged config adds PwrAgent's bundled skills. */
   pwragentSkillsLoaded = false;
+  /** Masks this process's Settings vault values in what it writes to stderr. */
+  private providerEnvOverlay?: ResolvedProviderEnvOverlay;
   private messageHandler: (message: string) => void = () => undefined;
   private closeHandler: (error?: Error) => void = () => undefined;
   private failure?: Error;
@@ -546,10 +555,16 @@ class AcpLineStdioTransport implements JsonRpcTransport {
       ?? await this.options.resolveBaseEnv?.()
       ?? await resolveHostSpawnEnv();
     this.assertOpen();
-    const env = buildAcpChildProcessEnv(resolvedBaseEnv, descriptor.env, {
+    const providerEnvOverlay = await this.options.resolveProviderEnvOverlay?.();
+    this.assertOpen();
+    this.providerEnvOverlay = providerEnvOverlay;
+    const builtEnv = buildAcpChildProcessEnv(resolvedBaseEnv, descriptor.env, {
       bundledToolsDirectory: this.options.bundledToolsDirectory,
       platform: this.options.platform,
     });
+    const env = providerEnvOverlay
+      ? providerEnvOverlay.applyTo(builtEnv, this.options.platform ?? process.platform)
+      : builtEnv;
     if (descriptor.backendId !== "acp:antigravity") {
       let launchEnv = env;
       const effectivePlatform = this.options.platform ?? process.platform;
@@ -790,7 +805,8 @@ class AcpLineStdioTransport implements JsonRpcTransport {
     });
     let stderrPreview = "";
     stderr.on("data", (chunk: Buffer | string) => {
-      stderrPreview = appendStderrPreview(stderrPreview, String(chunk));
+      const preview = appendStderrPreview(stderrPreview, String(chunk));
+      stderrPreview = this.providerEnvOverlay?.redact(preview) ?? preview;
     });
     child.on("close", () => {
       if (this.stopped) return;

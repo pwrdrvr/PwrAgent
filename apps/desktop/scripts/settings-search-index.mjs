@@ -94,6 +94,7 @@ export const DATA_NAMED_COMPONENTS = {
   NetworkSettings: "One URL row per proxy variable, named from the proxy-variable catalog.",
   OutpostModelProxiesSettings: "Access switches are named after enrolled Outposts.",
   ProviderOutposts: "One sharing switch per enrolled Outpost.",
+  ProviderEnvironmentSettings: "One vault picker per environment row, named after the variable.",
   ProviderModelDefaultField: "One row per backend, named from the backend list.",
   PwrAgentProfileCard: "Each profile's switch is named after the profile.",
   SavedPromptsSettings: "Groups are named after projects.",

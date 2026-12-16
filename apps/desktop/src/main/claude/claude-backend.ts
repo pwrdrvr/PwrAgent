@@ -1,5 +1,10 @@
 import { redactUrlCredentials } from "@pwragent/shared/network-proxy";
 import { markPlanSteps } from "@pwragent/shared/plan-step-stream";
+import {
+  CLAUDE_ALTERNATE_ENDPOINT_ENV_NAMES,
+  mergeProviderCustomModels,
+  type ProviderCustomModel,
+} from "@pwragent/shared/provider-env-overlays";
 import { isBlockedCapturedShellEnvironmentKey } from "@pwragent/owner-core/agent-setup-variables";
 import { projectClaudeSessionThread } from "@pwragent/owner-core/claude-profile-storage";
 import { ThreadStartNotAdmittedError } from "@pwragent/owner-core/thread-creation-lifecycle";
@@ -125,6 +130,10 @@ import {
   claudeMonitorSuggestionHooks, mergeClaudeHooks, type ClaudeMonitorSuggestionRequest,
 } from "./claude-monitor-suggestion";
 import { createClaudeEnvFile } from "./claude-env-file";
+import type {
+  ProviderEnvOverlayResolution,
+  ResolvedProviderEnvOverlay,
+} from "../settings/provider-env-overlay-resolver";
 import type { NamedReviewPullRequest } from "../../shared/review-command";
 import { formatReviewOutputText, reviewEntryFindings } from "../../shared/review-output";
 
@@ -168,6 +177,16 @@ export type ClaudeBackendOptions = {
    * loads it, so the operator's other Claude Code sessions never see them.
    */
   resolveSkillPlugin?: () => Promise<string>;
+  /**
+   * The operator's Settings environment rows for Claude Code, with vault keys
+   * read. Applied after `claudeEnvironment()`, so a row may set a variable it
+   * drops from the inherited environment, such as `ANTHROPIC_AUTH_TOKEN`.
+   */
+  resolveProviderEnvOverlay?: () => Promise<ProviderEnvOverlayResolution>;
+  /** Changes whenever the overlay's launch environment would; holds no secret. */
+  providerEnvRevision?: () => string | undefined;
+  /** Model IDs the operator added in Settings, offered beside the discovered catalog. */
+  readCustomModels?: () => readonly ProviderCustomModel[] | undefined;
   /** The operator's Claude context window setting; Claude Code's default when absent. */
   readContextWindow?: () => ClaudeContextWindowPreference | undefined;
   emit: (event: AgentEvent) => Promise<void>;
@@ -389,14 +408,25 @@ function claudeResumedSessionGone(message: SDKResultMessage, resumed: LiveSessio
   return resumed.fork ? CLAUDE_FORK_SOURCE_GONE_MESSAGE : CLAUDE_SESSION_GONE_MESSAGE;
 }
 
-function claudeExceptionMessage(error: unknown, stderr: string): string {
-  // Shown in the thread: a proxy URL in either may carry a password.
-  return redactUrlCredentials(
+function claudeExceptionMessage(error: unknown, stderr: string, redact?: (text: string) => string): string {
+  // Shown in the thread: a proxy URL in either may carry a password, and a
+  // provider error may repeat a Settings vault value.
+  const message = redactUrlCredentials(
     (error instanceof Error ? error.message : String(error)).trim()
       || stderr.trim()
       || "Claude failed without providing error details.",
   );
+  return redact ? redact(message) : message;
 }
+
+/** Variables that change which account or endpoint Claude Code's requests use. */
+const CLAUDE_AUTH_CHANGING_ENV_NAMES = new Set<string>([
+  ...CLAUDE_ALTERNATE_ENDPOINT_ENV_NAMES,
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "CLAUDE_CODE_OAUTH_TOKEN",
+  "ANTHROPIC_PROFILE",
+]);
 
 /**
  * How long a settled task may go unanswered before the session closes without
@@ -637,6 +667,8 @@ type ClaudeSessionConfig = {
   agentToolCatalogKey?: string;
   routedApiKeyId?: string;
   routedKeyRevision?: string;
+  /** The Settings environment the process started with; a change relaunches it between turns. */
+  providerEnvRevision?: string;
   jobMonitorCreationEnabled?: boolean | "unverified";
   /** Tools Claude runs without asking, fixed when the process starts. */
   allowedTools: string[];
@@ -725,8 +757,10 @@ type LiveSession = {
    * in its own result. The init and banner a dropped prompt emits open no turn.
    */
   heldSelfStarts: number;
-  /** Keep only a bounded tail; emit it only when a turn fails. */
+  /** Keep only a bounded tail; emit it only when a turn fails. Vault values are masked. */
   stderr: string;
+  /** Masks the Settings vault values this process was started with. */
+  redactSecrets?: (text: string) => string;
   /** Protocol features the CLI advertised at init. */
   capabilities?: string[];
 };
@@ -1118,11 +1152,12 @@ export class ClaudeBackend {
         { mode: "full-access", label: "Full Access", available: true },
       ],
       // Stable aliases remain usable until global discovery reports models.
-      launchpadOptions: { models: this.models ?? [
+      // Settings' custom model IDs follow the discovered catalog.
+      launchpadOptions: { models: mergeProviderCustomModels(this.models ?? [
         { id: "sonnet", label: "Sonnet", supportsImage: true },
         { id: "opus", label: "Opus", supportsImage: true },
         { id: "haiku", label: "Haiku", supportsImage: true },
-      ] },
+      ], this.options.readCustomModels?.()) },
     };
   }
 
@@ -1334,6 +1369,8 @@ export class ClaudeBackend {
   private resolveTurnConfig(params: ClaudeTurnParams, session: ClaudeSession): ClaudeSessionConfig {
     const model = params.model ?? session.thread.model;
     const config = claudeSessionConfig(params, session, this.resolveWireModel(model));
+    const providerEnvRevision = this.options.providerEnvRevision?.();
+    if (providerEnvRevision) config.providerEnvRevision = providerEnvRevision;
     if (config.routedApiKeyId) {
       config.routedKeyRevision = this.options.routedKeyRevision?.(config.routedApiKeyId);
       if (!config.routedKeyRevision) throw new Error("The selected Claude turn key is unavailable.");
@@ -1350,7 +1387,44 @@ export class ClaudeBackend {
 
   /** The environment every Claude Code launch outside a thread's turn uses. */
   private async launchEnvironment(options: { contextWindow?: ClaudeContextWindowPreference } = this.launchOptions()): Promise<NodeJS.ProcessEnv> {
-    return claudeEnvironment(await this.options.resolveEnv?.() ?? await resolveHostSpawnEnv(), options);
+    const env = claudeEnvironment(await this.options.resolveEnv?.() ?? await resolveHostSpawnEnv(), options);
+    return (await this.withProviderEnvOverlay(env, false)).env;
+  }
+
+  /**
+   * Add the operator's Settings environment rows. A turn refuses to start
+   * when a vault key cannot be used, so it never falls back to another
+   * account; helper launches use the rows that resolved.
+   */
+  private async withProviderEnvOverlay(
+    env: NodeJS.ProcessEnv,
+    strict: boolean,
+  ): Promise<{ env: NodeJS.ProcessEnv; overlay?: ResolvedProviderEnvOverlay }> {
+    if (!this.options.resolveProviderEnvOverlay) return { env };
+    const { overlay, problems } = await this.options.resolveProviderEnvOverlay();
+    if (problems.length) {
+      if (strict) throw new Error(`Claude environment in Settings: ${problems[0]}`);
+      // Never apply part of the rows: a base URL without its token would send
+      // Claude Code's own sign-in to that host.
+      claudeBackendLog.warn("Starting a Claude helper without the Settings environment rows", { problems });
+      return { env };
+    }
+    if (!overlay?.names.length) return { env };
+    const applied = overlay.applyTo(env);
+    // Claude Code removes credentials from the environment of the commands
+    // it runs, so a vault key reaches Claude Code and not its tools.
+    return { env: overlay.hasSecrets ? { ...applied, CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1" } : applied, overlay };
+  }
+
+  /** Settings changed Claude Code's environment rows or custom models. */
+  async providerEnvironmentChanged(change: { env: boolean }): Promise<void> {
+    if (this.closing) return;
+    if (change.env) {
+      await this.waitForDiscovery();
+      await this.discoverAfterSignInChange("provider environment");
+      return;
+    }
+    await this.reportAuthStatus();
   }
 
   private async reportAuthStatus(): Promise<void> {
@@ -1980,13 +2054,14 @@ export class ClaudeBackend {
       });
       current.envFileCleanup = claudeEnvFile?.cleanup;
       const filteredTurnShellEnv = filterClaudeTurnShellEnvironment(config.shellEnvironment);
-      const env = claudeEnvironment({
+      const { env, overlay } = await this.withProviderEnvOverlay(claudeEnvironment({
         ...providerEnv,
         ...filteredTurnShellEnv,
         ...(claudeEnvFile ? { CLAUDE_ENV_FILE: claudeEnvFile.filePath } : {}),
         PWRAGENT_BACKEND: "claude",
         PWRAGENT_THREAD_ID: threadId,
-      }, { contextWindow: config.contextWindow });
+      }, { contextWindow: config.contextWindow }), true);
+      if (overlay?.hasSecrets) current.redactSecrets = (text) => overlay.redact(text);
       controller.signal.throwIfAborted();
       current.titleEnv = env;
       // Only the account the Settings sign-in can reach may affect its status.
@@ -1995,7 +2070,9 @@ export class ClaudeBackend {
       const sameConfigDir = configDir && signInConfigDir
         ? path.resolve(session.cwd, configDir) === path.resolve(homedir(), signInConfigDir)
         : configDir === signInConfigDir;
-      current.usesProviderAuth = !config.routedApiKeyId && sameConfigDir && env.ANTHROPIC_PROFILE === providerEnv.ANTHROPIC_PROFILE
+      const overlayChangesAuth = overlay?.names.some((name) => CLAUDE_AUTH_CHANGING_ENV_NAMES.has(name.toUpperCase())) ?? false;
+      current.usesProviderAuth = !config.routedApiKeyId && !overlayChangesAuth && sameConfigDir
+        && env.ANTHROPIC_PROFILE === providerEnv.ANTHROPIC_PROFILE
         && env.HOME === providerEnv.HOME && env.USERPROFILE === providerEnv.USERPROFILE;
       const initializeMcp = supportsClaudeMcpInitialize(version);
       // The thread id names its first SDK session. A rewind past the first
@@ -2054,7 +2131,10 @@ export class ClaudeBackend {
         // Claude Code still chooses whether and how much to think.
         ...(supportsClaudeThinkingDisplay(version) ? { extraArgs: { "thinking-display": "summarized" } } : {}),
         abortController: controller,
-        stderr: (data) => { current.stderr = (current.stderr + data).slice(-MAX_TURN_STDERR_LENGTH); },
+        stderr: (data) => {
+          const tail = current.stderr + data;
+          current.stderr = (current.redactSecrets?.(tail) ?? tail).slice(-MAX_TURN_STDERR_LENGTH);
+        },
         ...(initializeMcp ? { mcpServers: config.mcpServers, mcpServersDelivery: "initialize" } : {}),
         ...(config.strictMcpConfig ? { strictMcpConfig: true } : {}),
         // PwrAgent's gateway and forge policy ask for their own calls, so Claude
@@ -2183,7 +2263,7 @@ export class ClaudeBackend {
       return { backend: "claude", threadId, turnId: turn.turnId };
     } catch (error) {
       const cancelled = controller.signal.aborted;
-      const failure = cancelled ? "Claude turn cancelled before sending the prompt." : claudeExceptionMessage(error, live?.stderr ?? "");
+      const failure = cancelled ? "Claude turn cancelled before sending the prompt." : claudeExceptionMessage(error, live?.stderr ?? "", live?.redactSecrets);
       if (!cancelled) claudeBackendLog.warn("Claude turn failed during startup", {
         threadId, turnId: turn.turnId, error: failure, stderr: live?.stderr.slice(-320),
       });
@@ -2259,7 +2339,7 @@ export class ClaudeBackend {
     } catch (error) {
       turn.ending = true;
       if (live.turn === turn) live.turn = undefined;
-      const failure = claudeExceptionMessage(error, "");
+      const failure = claudeExceptionMessage(error, "", live.redactSecrets);
       claudeBackendLog.warn("Claude turn failed to start in a live session", { threadId, turnId: turn.turnId, error: failure });
       // A session that closed meanwhile has already ended a started turn.
       if (turn.started && !turn.ended.settled) await this.finishUnsentTurn(threadId, turn, failure, live.usesProviderAuth);
@@ -2283,6 +2363,15 @@ export class ClaudeBackend {
     if (config.routedApiKeyId !== live.config.routedApiKeyId || config.routedKeyRevision !== live.config.routedKeyRevision) {
       if (keepTasks) throw new Error("Finish Claude background work before changing turn keys.");
       return false;
+    }
+    // Settings environment rows are fixed when the process starts. Background
+    // work keeps the old environment until the session relaunches.
+    if (config.providerEnvRevision !== live.config.providerEnvRevision) {
+      if (!keepTasks) return false;
+      claudeBackendLog.info("Deferring a new Claude environment until the session relaunches", {
+        threadId: live.session.thread.id, taskCount: live.tasks.active().length,
+      });
+      config.providerEnvRevision = live.config.providerEnvRevision;
     }
     // The system prompt and the process environment are fixed when the
     // process starts.
@@ -2852,7 +2941,9 @@ export class ClaudeBackend {
                 turn.goneOwnSdkSessionId = live.resumed!.sdkSessionId;
               }
             }
-            turn.resultFailure ??= sessionGone ?? claudeResultFailure(message);
+            const resultFailure = claudeResultFailure(message);
+            turn.resultFailure ??= sessionGone
+              ?? (resultFailure && live.redactSecrets ? live.redactSecrets(resultFailure) : resultFailure);
             // The totals are cumulative. A turn stopped after this result must
             // not bill its spend to the next turn.
             if (claudeHasModelUsage(message.modelUsage)) session.modelUsage = message.modelUsage;
@@ -2890,7 +2981,7 @@ export class ClaudeBackend {
         await this.drainExitNotices(live, iterator, pendingExitRead);
       }
     } catch (error) {
-      failure ??= claudeExceptionMessage(error, live.stderr);
+      failure ??= claudeExceptionMessage(error, live.stderr, live.redactSecrets);
     } finally {
       await this.finishSession(live, failure);
     }
@@ -3078,7 +3169,7 @@ export class ClaudeBackend {
     try {
       failure = await this.turnFailure(live, turn);
     } catch (error) {
-      failure = claudeExceptionMessage(error, live.stderr);
+      failure = claudeExceptionMessage(error, live.stderr, live.redactSecrets);
     }
     await this.settleInputWrites(live);
     await live.contextRefresh?.promise;
@@ -3121,7 +3212,7 @@ export class ClaudeBackend {
     // releasing the workspace, including failed and interrupted turns.
     await turn?.titleUpdate;
     try { live.query?.close(); }
-    catch (error) { failure ??= claudeExceptionMessage(error, live.stderr); }
+    catch (error) { failure ??= claudeExceptionMessage(error, live.stderr, live.redactSecrets); }
     const cancelled = live.controller.signal.aborted;
     await this.closeOrphanedTaskRows(live, cancelled);
     // Claude's sub-agents end with its process.
