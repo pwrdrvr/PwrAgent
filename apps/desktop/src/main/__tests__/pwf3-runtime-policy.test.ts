@@ -63,3 +63,20 @@ it.each(["safeStorage", "file-key"] as const)("requires encrypted %s storage, pe
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+it("binds migration to both identities, the authenticated session and the narrower grant", async () => {
+  const { migrationProof, verifyMigration } = await import("../federation/pwf3-migration");
+  const keys = pair();
+  const identity = Pwf3IdentityKeyStore.fromPem("client", keys.privateKeyPem);
+  const pin = { id: identity.id, key: identity.key, scopes: 1n };
+  const proof = migrationProof(identity, "gateway", "live", 65n);
+  const check = (value: unknown, session = "live", recipient = "gateway") =>
+    verifyMigration(value, pin, keys.publicKeyPem, recipient, session);
+  expect(check(proof)).toEqual(pin);
+  expect(() => check(proof, "old")).toThrow();
+  expect(() => check(proof, "live", "relay")).toThrow();
+  expect(() => check({ ...proof, scopes: "1" })).toThrow();
+  expect(() => check({ ...proof, key: "00".repeat(32) })).toThrow();
+  expect(() => check({ ...proof, signature: "A".repeat(88) })).toThrow();
+  expect(() => verifyMigration(proof, { ...pin, revoked: true }, keys.publicKeyPem, "gateway", "live")).toThrow();
+});
