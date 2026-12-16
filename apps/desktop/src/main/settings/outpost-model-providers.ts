@@ -11,7 +11,9 @@ export function mergeOutpostProviders(
     throw new Error("Invalid provider list.");
   }
   const retained = current.filter((provider) => provider.managedByGateway !== gateway);
-  const next = [...retained];
+  const retainedById = new Map(retained.map((provider) => [provider.id, provider]));
+  const adoptedIds = new Set<string>();
+  const added: CodexModelProviderSettings[] = [];
   const conflicts: string[] = [];
   for (const row of declarations) {
     if (!row || typeof row.id !== "string" || !isValidOutpostModelProxyId(row.id)
@@ -26,21 +28,28 @@ export function mergeOutpostProviders(
       conflicts.push(row.id);
       continue;
     }
-    const existing = retained.find((provider) => provider.id === row.id);
+    const existing = retainedById.get(row.id);
     if (existing) {
       // Adopt only the exact keyless manual snippet this grant would produce.
       if (existing.baseUrl !== baseUrl || Object.keys(existing).some((key) => !["id", "baseUrl", "name"].includes(key))) {
         conflicts.push(row.id);
         continue;
       }
-      next.splice(next.indexOf(existing), 1);
+      adoptedIds.add(existing.id);
     }
-    next.push({
+    added.push({
       id: row.id, name: row.name, baseUrl, managedByGateway: gateway,
       ...(row.models !== undefined ? { models: row.models } : {}),
       ...(typeof row.discoverModels === "boolean" ? { discoverModels: row.discoverModels } : {}),
+      ...(row.contextWindowCap !== undefined ? { contextWindowCap: row.contextWindowCap } : {}),
+      ...(row.harnesses !== undefined ? { harnesses: row.harnesses } : {}),
+      ...(typeof row.local === "boolean" ? { local: row.local } : {}),
     });
   }
+  const next = [
+    ...retained.filter((provider) => !adoptedIds.has(provider.id)),
+    ...added,
+  ];
   const providers = validateCodexModelProviders(next);
   return {
     providers: isDeepStrictEqual(providers, current) ? current : providers,

@@ -169,6 +169,7 @@ import {
 import { systemOrientationCovers } from "../agent-tools/pwragent-capability-orientation.js";
 import { isManagedReviewLedgerToolName } from "../agent-tools/pwragent-managed-review-ledger-tools.js";
 import { getMainLogger } from "../log.js";
+import { canonicalOutpostPath } from "../headless/outpost-codex-sandbox.js";
 import {
   ACP_WORKSPACE_HANDOFF_RECORD,
   ACP_WORKSPACE_HISTORY_URI,
@@ -601,8 +602,12 @@ export type AcpAgentClientOptions = {
   agentDisplayName?: string;
   antigravityFullAccess?: boolean;
   antigravityWorkspaceCwd?: string;
-  /** Process-level execution mode enforced by launch flags (e.g. Grok multi-slot). */
+  /** Process-level execution mode enforced by launch flags or staged config (e.g. Grok / Outpost OpenCode multi-slot). */
   processExecutionMode?: ThreadExecutionMode;
+  /** Cancel all permission and elicitation prompts without waiting for an operator (Outpost `approvals = "never"`). */
+  denyPermissions?: boolean;
+  /** Canonical filesystem roots refused as a session `cwd` or additional directory (Outpost protected roots). */
+  refusedWorkspaceRoots?: readonly string[];
   assertSessionOwner?: (sessionId: string) => void;
   initialRuntimeCapabilities?: BackendAcpRuntimeCapabilities;
   supportsTurnSteering?: boolean;
@@ -1209,6 +1214,7 @@ export class AcpAgentClient {
         params.additionalDirectories
         ?? this.sessionAdditionalDirectories.get(params.sessionId)
         ?? sourceMetadata?.additionalDirectories;
+      this.assertWorkspaceAllowed([cwd, ...(additionalDirectories ?? [])]);
       const mcpRegistration = await this.buildMcpServers({
         cwd,
       });
@@ -1479,13 +1485,18 @@ export class AcpAgentClient {
   }
 
   async closeSessionForTransfer(sessionId: string): Promise<void> {
-    const label = this.options.backendId === "acp:grok" ? "Grok" : "Antigravity";
+    const label = this.options.backendId === "acp:grok"
+      ? "Grok"
+      : this.options.backendId === "acp:opencode"
+        ? "OpenCode"
+        : "Antigravity";
     if (this.sessionTransferBusy(sessionId)) {
       const waiter = this.transferWaiters.get(sessionId) ?? Promise.withResolvers<void>();
       this.transferWaiters.set(sessionId, waiter);
       throw new AcpSessionTransferBusyError(waiter.promise, label);
     }
-    if (!await this.closeOwnedSession(sessionId, true)) {
+    const allowLocalDetachWithoutClose = this.options.backendId === "acp:opencode";
+    if (!await this.closeOwnedSession(sessionId, true, undefined, allowLocalDetachWithoutClose)) {
       throw new Error(`This ${label} runtime cannot close the session for transfer.`);
     }
     this.normalizers.delete(sessionId);
@@ -1535,16 +1546,22 @@ export class AcpAgentClient {
     }
   }
 
-  private async closeOwnedSession(sessionId: string, retainMcpGrants = false, timeoutMs?: number): Promise<boolean> {
+  private async closeOwnedSession(
+    sessionId: string,
+    retainMcpGrants = false,
+    timeoutMs?: number,
+    allowLocalDetachWithoutClose = false,
+  ): Promise<boolean> {
     const protocolSessionId = this.agentSessionIdsByAppSessionId.get(sessionId);
     if (!protocolSessionId) return true;
-    if (!this.supportsSessionClose()) return false;
+    const canCloseRemotely = this.supportsSessionClose();
+    if (!canCloseRemotely && !allowLocalDetachWithoutClose) return false;
     return await this.withOperation(async () => {
       const idleClosed = this.idleClosedSessions.get(sessionId);
       await idleClosed?.closed;
       await idleClosed?.reopening?.catch(() => undefined);
       // An idle close already released it, unless a request reloaded it.
-      if (!idleClosed || idleClosed.workerOpen || this.idleClosedSessions.get(sessionId) !== idleClosed) {
+      if (canCloseRemotely && (!idleClosed || idleClosed.workerOpen || this.idleClosedSessions.get(sessionId) !== idleClosed)) {
         await this.options.transport.request("session/close", { sessionId: protocolSessionId }, timeoutMs);
       }
       await this.cleanupSessionClientHosts(sessionId);
@@ -2646,8 +2663,10 @@ export class AcpAgentClient {
     }
     if (this.options.processExecutionMode !== undefined
       && this.options.processExecutionMode !== (params.executionMode ?? "default")) {
-      throw new Error("The Grok process does not match the new thread's access.");
+      const label = this.processExecutionModeLabel();
+      throw new Error(`The ${label} process does not match the new thread's access.`);
     }
+    this.assertWorkspaceAllowed([params.cwd, ...(params.additionalDirectories ?? [])]);
     const handoff = params.workspaceHandoff;
     const rolloutStore = this.options.rolloutStore;
     if (handoff && !rolloutStore) throw new Error("The ACP rollout store is unavailable for workspace handoff.");
@@ -3062,6 +3081,12 @@ export class AcpAgentClient {
       this.options.backendId,
       metadata.sessionId,
     );
+    this.assertWorkspaceAllowed([
+      metadata.cwd,
+      ...(options.additionalDirectories ?? []),
+      ...(metadata.additionalDirectories ?? []),
+      ...(stored?.additionalDirectories ?? []),
+    ]);
     const storedDigest = stored?.agentInstructionsDigest;
     metadata = {
       ...captured,
@@ -4802,7 +4827,7 @@ export class AcpAgentClient {
     const session = appSessionId
       ? this.options.store.getSession(this.options.backendId, appSessionId)
       : undefined;
-    if (session?.approvalPolicy === "deny-all") {
+    if (this.options.denyPermissions || session?.approvalPolicy === "deny-all") {
       return cancelledPermissionOutcome();
     }
     const turn = appSessionId ? this.activeTurns.get(appSessionId) : undefined;
@@ -4898,6 +4923,7 @@ export class AcpAgentClient {
         .map((dir) => dir.trim())
         .filter((dir) => dir.length > 0),
     )];
+    this.assertWorkspaceAllowed(normalized);
     if (normalized.length > 0) {
       this.sessionAdditionalDirectories.set(sessionId, normalized);
     } else {
@@ -4914,7 +4940,7 @@ export class AcpAgentClient {
       );
       existingHandler.configure({
         executionMode,
-        approvalPolicy: metadata?.approvalPolicy,
+        approvalPolicy: this.options.denyPermissions ? "deny-all" : metadata?.approvalPolicy,
         workspaceRoots,
       });
     }
@@ -4952,7 +4978,7 @@ export class AcpAgentClient {
     return {
       sessionId: appSessionId,
       executionMode,
-      approvalPolicy: metadata?.approvalPolicy,
+      approvalPolicy: this.options.denyPermissions ? "deny-all" : metadata?.approvalPolicy,
       workspaceRoots,
     };
   }
@@ -5408,7 +5434,7 @@ export class AcpAgentClient {
       }
       const threadId = this.appSessionIdsByAgentSessionId.get(protocolId);
       const session = threadId ? this.options.store.getSession(this.options.backendId, threadId) : undefined;
-      if (!threadId || !session || session.hidden || session.approvalPolicy === "deny-all" || controller.signal.aborted) return reject;
+      if (!threadId || !session || session.hidden || this.options.denyPermissions || session.approvalPolicy === "deny-all" || controller.signal.aborted) return reject;
 
       if (!session.cwd || !path.isAbsolute(session.cwd)) return reject;
       if (path.relative(session.cwd, cwd) !== "") {
@@ -5454,6 +5480,10 @@ export class AcpAgentClient {
     request: NonNullable<ReturnType<NonNullable<AcpDialect["parseExitPlanModeRequest"]>>>,
   ): unknown {
     const sessionId = this.appSessionIdFor(request.sessionId);
+    const session = this.options.store.getSession(this.options.backendId, sessionId);
+    if (this.options.denyPermissions || session?.approvalPolicy === "deny-all") {
+      return request.formatResponse("abandoned");
+    }
     return this.latestUserReplyApprovesPlan(sessionId)
       ? request.formatResponse("accepted")
       : request.formatResponse("abandoned", GROK_PLAN_SHOWN_FEEDBACK);
@@ -5479,7 +5509,7 @@ export class AcpAgentClient {
     }
     const sessionId = this.appSessionIdFor(input.sessionId);
     const session = this.options.store.getSession(this.options.backendId, sessionId);
-    if (session?.approvalPolicy === "deny-all") {
+    if (this.options.denyPermissions || session?.approvalPolicy === "deny-all") {
       return input.formatResponse(undefined);
     }
     const turnId = this.activeTurns.get(sessionId)?.turnId;
@@ -5578,7 +5608,7 @@ export class AcpAgentClient {
     }
     const sessionId = this.appSessionIdFor(protocolSessionId);
     const session = this.options.store.getSession(this.options.backendId, sessionId);
-    if (session?.approvalPolicy === "deny-all" || !this.options.onRequest) {
+    if (this.options.denyPermissions || session?.approvalPolicy === "deny-all" || !this.options.onRequest) {
       return { action: "cancel" };
     }
     const turnId = this.activeTurns.get(sessionId)?.turnId;
@@ -5627,7 +5657,7 @@ export class AcpAgentClient {
     }
     const sessionId = this.appSessionIdFor(parsed.data.sessionId);
     const session = this.options.store.getSession(this.options.backendId, sessionId);
-    if (session?.approvalPolicy === "deny-all" || !this.options.onRequest) {
+    if (this.options.denyPermissions || session?.approvalPolicy === "deny-all" || !this.options.onRequest) {
       return { action: "cancel" };
     }
     const { elicitationId } = parsed.data;
@@ -7229,7 +7259,38 @@ export class AcpAgentClient {
       this.options.assertSessionOwner?.(sessionId);
       const session = this.options.store.getSession(this.options.backendId, sessionId);
       if (!session || acpSessionExecutionMode(session) !== processMode) {
-        throw new Error("The Grok process does not match the thread's applied access. Try again.");
+        const label = this.processExecutionModeLabel();
+        throw new Error(`The ${label} process does not match the thread's applied access. Try again.`);
+      }
+    }
+  }
+
+  private processExecutionModeLabel(): string {
+    const configured = this.options.agentDisplayName?.trim();
+    if (configured) return configured;
+    if (this.options.backendId === "acp:grok") return "Grok";
+    if (this.options.backendId === "acp:opencode") return "OpenCode";
+    return "ACP";
+  }
+
+  private assertWorkspaceAllowed(directories: readonly (string | undefined)[]): void {
+    const refusedRoots = this.options.refusedWorkspaceRoots;
+    if (!refusedRoots?.length) return;
+    for (const raw of directories) {
+      if (typeof raw !== "string" || !raw.trim()) continue;
+      const candidate = canonicalOutpostPath(raw.trim());
+      const candidatePrefix = candidate.endsWith(path.sep) ? candidate : candidate + path.sep;
+      for (const refused of refusedRoots) {
+        if (/[*?[\]]/u.test(refused)) continue;
+        const normalized = canonicalOutpostPath(refused);
+        const normalizedPrefix = normalized.endsWith(path.sep) ? normalized : normalized + path.sep;
+        if (
+          candidate === normalized
+          || candidate.startsWith(normalizedPrefix)
+          || normalized.startsWith(candidatePrefix)
+        ) {
+          throw new Error("This Outpost refuses a working directory inside or containing its own state or Codex home.");
+        }
       }
     }
   }

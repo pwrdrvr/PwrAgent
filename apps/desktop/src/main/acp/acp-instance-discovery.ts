@@ -95,6 +95,12 @@ export type AcpInstanceDiscovery = {
 export type DiscoverAcpAgentInstancesOptions = {
   /** Per-agent (registryId) path preferences (override + picked). */
   preferences?: Record<string, AcpAgentPreference>;
+  /**
+   * Exact absolute executable paths pinned by host policy (e.g. Outpost
+   * `--opencode-bin`). A pinned strategy probes ONLY this path, with no PATH
+   * scan, fallback paths, config override, or managed runtime substitution.
+   */
+  pinnedCommands?: Readonly<Record<string, string>>;
   /** Registry ids to discover. Undefined means all built-in strategies. */
   enabledRegistryIds?: readonly string[];
   /** Env used for PATH enumeration + (default probe) spawns. */
@@ -342,7 +348,11 @@ async function resolveAntigravityDiscoverySelection(
 }
 
 async function discoverAcpGroups(options: DiscoverAcpAgentInstancesOptions | undefined) {
-  const strategies = strategiesForEnabledRegistryIds(options?.enabledRegistryIds, options?.fallbackRootDir);
+  const strategies = strategiesForEnabledRegistryIds(
+    options?.enabledRegistryIds,
+    options?.fallbackRootDir,
+    options?.pinnedCommands,
+  );
   const discover = options?.discover ?? discoverLocalAcpAgentInstances;
   const [discoveredGroups, managedGrok, managedAntigravity, managedOpenCode] = await Promise.all([
     discover(kitDiscoveryOptions(options, strategies)),
@@ -365,7 +375,11 @@ async function resolveManagedOpenCode(
   options: DiscoverAcpAgentInstancesOptions | undefined,
   strategies: readonly AcpAgentStrategy[],
 ): Promise<ManagedOpenCodeRuntime | undefined> {
-  if (!options?.useManagedOpenCode || !strategies.some((strategy) => strategy.id === "opencode")) {
+  if (
+    !options?.useManagedOpenCode
+    || options.pinnedCommands?.opencode
+    || !strategies.some((strategy) => strategy.id === "opencode")
+  ) {
     return undefined;
   }
   const readStatus = options.readManagedOpenCode ?? readManagedOpenCodeStatus;
@@ -737,24 +751,39 @@ function kitDiscoveryOptions(
       overrides[registryId] = override;
     }
   }
+  for (const [registryId, pinned] of Object.entries(options?.pinnedCommands ?? {})) {
+    const trimmed = pinned.trim();
+    if (trimmed) {
+      overrides[registryId] = trimmed;
+    }
+  }
+  const allStrategiesPinned =
+    strategies.length > 0
+    && strategies.every((strategy) => Boolean(options?.pinnedCommands?.[strategy.id]?.trim()));
   return {
     strategies: pathProbeRootDir === undefined
       ? strategies
-      : strategies.map((strategy) => ({
-          ...strategy,
-          discoveryProbe: {
-            ...strategy.discoveryProbe,
-            // An absolute command bypasses the kit's PATH lister and prevents
-            // Windows from resolving a bare command from the working directory.
-            command: path.resolve(pathProbeRootDir, strategy.discoveryProbe.command),
-          },
-        })),
+      : strategies.map((strategy) =>
+          options?.pinnedCommands?.[strategy.id]?.trim()
+            ? strategy
+            : {
+                ...strategy,
+                discoveryProbe: {
+                  ...strategy.discoveryProbe,
+                  // An absolute command bypasses the kit's PATH lister and prevents
+                  // Windows from resolving a bare command from the working directory.
+                  command: path.resolve(pathProbeRootDir, strategy.discoveryProbe.command),
+                },
+              },
+        ),
     ...(Object.keys(overrides).length > 0 ? { overrides } : {}),
     ...(options?.env ? { env: options.env } : {}),
     ...(options?.now ? { now: options.now } : {}),
     ...(options?.listExecutables
       ? { listExecutables: options.listExecutables }
-      : {}),
+      : allStrategiesPinned
+        ? { listExecutables: () => [] }
+        : {}),
     includeRejectedCandidates: true,
   };
 }
@@ -762,17 +791,33 @@ function kitDiscoveryOptions(
 function strategiesForEnabledRegistryIds(
   enabledRegistryIds: readonly string[] | undefined,
   fallbackRootDir: string | undefined,
+  pinnedCommands?: Readonly<Record<string, string>>,
 ): readonly AcpAgentStrategy[] {
   let strategies = ACP_DISCOVERY_STRATEGIES;
   if (enabledRegistryIds !== undefined) {
     const enabled = new Set(enabledRegistryIds);
     strategies = strategies.filter((strategy) => enabled.has(strategy.id));
   }
-  return fallbackRootDir === undefined
-    ? strategies
-    : strategies.map((strategy) =>
-        withRebasedFallbackCommands(strategy, fallbackRootDir),
-      );
+  return strategies.map((strategy) => {
+    const pinned = pinnedCommands?.[strategy.id]?.trim();
+    if (pinned) {
+      return {
+        ...strategy,
+        discoveryProbe: {
+          ...strategy.discoveryProbe,
+          command: pinned,
+          fallbackCommands: [],
+        },
+        spawn: {
+          ...strategy.spawn,
+          command: pinned,
+        },
+      };
+    }
+    return fallbackRootDir === undefined
+      ? strategy
+      : withRebasedFallbackCommands(strategy, fallbackRootDir);
+  });
 }
 
 /**

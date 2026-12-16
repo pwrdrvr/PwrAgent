@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import type { ProxyDeclaration } from "./outpost-model-sync";
+import { isLocalCodexModelProvider, type CodexModelProviderSettings, type ModelProviderHarness } from "@pwragent/shared/codex-model-providers";
 import type { FederationPeerRole } from "@pwragent/shared/contracts/federation";
 import {
   DEFAULT_OUTPOST_MODEL_PROXY_LISTEN_HOST,
@@ -100,16 +101,28 @@ function originOf(url: string): string {
   }
 }
 
-type ProxyGrant = OutpostModelProxyConfig & Pick<ProxyDeclaration, "models" | "discoverModels">;
+type ProxyGrant = OutpostModelProxyConfig
+  & Pick<ProxyDeclaration, "models" | "discoverModels" | "contextWindowCap" | "harnesses" | "local">;
 
 export function expandOutpostProxyGrants(
   proxies: readonly OutpostModelProxyConfig[],
-  providers: readonly { id: string; baseUrl: string; models?: string[]; discoverModels?: boolean }[],
+  providers: readonly {
+    id: string;
+    baseUrl: string;
+    models?: string[];
+    discoverModels?: boolean;
+    contextWindowCap?: number;
+    harnesses?: ModelProviderHarness[];
+    local?: boolean;
+    compatibility?: CodexModelProviderSettings["compatibility"];
+  }[],
   enrolled: readonly string[] = [],
 ): ProxyGrant[] {
+  const providersById = new Map(providers.map((provider) => [provider.id, provider]));
   return proxies.flatMap((proxy) => {
-    const linked = providers.find((provider) => provider.id === proxy.codexProviderId);
+    const linked = proxy.codexProviderId ? providersById.get(proxy.codexProviderId) : undefined;
     const upstreamUrl = proxy.codexProviderId ? linked?.baseUrl ?? "" : proxy.upstreamUrl;
+    const linkedLocal = linked && isLocalCodexModelProvider(linked) ? true : linked?.local;
     return outpostProxyPeers(proxy, enrolled).map((peer) => ({
       ...proxy,
       id: outpostProxyGrantId(proxy.id, peer),
@@ -117,6 +130,9 @@ export function expandOutpostProxyGrants(
       upstreamUrl,
       ...(linked?.models ? { models: linked.models } : {}),
       ...(linked?.discoverModels !== undefined ? { discoverModels: linked.discoverModels } : {}),
+      ...(linked?.contextWindowCap !== undefined ? { contextWindowCap: linked.contextWindowCap } : {}),
+      ...(linked?.harnesses ? { harnesses: linked.harnesses } : {}),
+      ...(linkedLocal !== undefined ? { local: linkedLocal } : {}),
     }));
   });
 }
@@ -962,6 +978,9 @@ export class OutpostModelProxyManager {
             id: status.id, name: status.name, port: status.boundPort, placeholder: route.placeholder,
             ...(config.models ? { models: config.models } : {}),
             ...(config.discoverModels !== undefined ? { discoverModels: config.discoverModels } : {}),
+            ...(config.contextWindowCap !== undefined ? { contextWindowCap: config.contextWindowCap } : {}),
+            ...(config.harnesses ? { harnesses: config.harnesses } : {}),
+            ...(config.local !== undefined ? { local: config.local } : {}),
           });
           byPeer.set(route.authorizedPeerId, rows);
         }

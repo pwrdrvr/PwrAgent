@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import type { FederationRouter } from "@pwragent/federation/federation-router";
+import type { ModelProviderHarness } from "@pwragent/shared/codex-model-providers";
 import type {
   OutpostModelProxyProvisioningReason,
   OutpostModelProxyStatusEntry,
@@ -14,6 +15,9 @@ export type ProxyDeclaration = {
   placeholder: string;
   models?: string[];
   discoverModels?: boolean;
+  contextWindowCap?: number;
+  harnesses?: ModelProviderHarness[];
+  local?: boolean;
 };
 const conflict = "Codex reserves this ID or a manual [[models.codex.providers]] entry already uses it on the Outpost. Remove the manual entry on the Outpost or choose another proxy ID.";
 const failure = "The Outpost could not save the provider list. Check its config and provider limit.";

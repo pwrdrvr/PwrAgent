@@ -186,3 +186,46 @@ it("the operator's approvals and federation role are read exactly, defaulting to
     },
   ));
 });
+
+it("OpenCode is opt-in, defaults to off, requires an absolute pinned binary when on, and honors execution policy", () => {
+  fc.assert(fc.property(
+    fc.constantFrom(undefined, "", "off", " OFF ", "on", " ON "),
+    fc.constantFrom(undefined, "", "opencode", "/opt/outpost-tools/node_modules/.bin/opencode"),
+    fc.subarray(["default", "auto", "full-access"] as const, { minLength: 1 }),
+    fc.constantFrom("ask", "never"),
+    (setting, command, modes, approvals) => {
+      const env: NodeJS.ProcessEnv = {
+        ...(setting !== undefined ? { PWRAGENT_OUTPOST_OPENCODE: setting } : {}),
+        ...(command !== undefined ? { PWRAGENT_OPENCODE_COMMAND: command } : {}),
+        PWRAGENT_OUTPOST_EXECUTION_MODES: modes.join(","),
+        PWRAGENT_OUTPOST_APPROVALS: approvals,
+      };
+      const enabled = setting?.trim().toLowerCase() === "on";
+      const validCommand = Boolean(command && path.isAbsolute(command));
+      if (enabled && !validCommand) {
+        expect(() => createOutpostRuntimePolicy(env)).toThrow(/absolute --opencode-bin/i);
+        return;
+      }
+      const host = createOutpostRuntimePolicy(env);
+      expect(host.enabledBackends).toEqual(enabled ? ["codex", "acp:opencode"] : ["codex"]);
+      for (const executionMode of ["default", "auto", "full-access"] as const) {
+        const request = { backend: "acp:opencode" as const, executionMode };
+        if (enabled && modes.includes(executionMode)) {
+          expect(() => assertOwnerExecutionPolicy(host, request)).not.toThrow();
+        } else {
+          expect(() => assertOwnerExecutionPolicy(host, request)).toThrow();
+        }
+      }
+    },
+  ));
+  expect(() => createOutpostRuntimePolicy({
+    PWRAGENT_OUTPOST_OPENCODE: "yes",
+    PWRAGENT_OPENCODE_COMMAND: "/opt/outpost-tools/node_modules/.bin/opencode",
+  })).toThrow(/must be on or off/);
+  const fromConfig = createOutpostRuntimePolicy(
+    { PWRAGENT_OPENCODE_COMMAND: "/opt/outpost-tools/node_modules/.bin/opencode" },
+    { outpost: { opencode: "on" } },
+  );
+  expect(fromConfig.enabledBackends).toEqual(["codex", "acp:opencode"]);
+  expect(fromConfig.opencodeCommand).toBe("/opt/outpost-tools/node_modules/.bin/opencode");
+});

@@ -93,6 +93,12 @@ export type AcpStdioJsonRpcTransportOptions = {
   resolveProviderEnvOverlay?: () => Promise<ResolvedProviderEnvOverlay | undefined>;
   /** Resolve secret-free OpenCode provider config + secret env vars at launch time. */
   resolveOpenCodeRuntimeConfig?: () => Promise<OpenCodeRuntimeConfig | undefined> | OpenCodeRuntimeConfig | undefined;
+  /**
+   * Fail closed if staging OpenCode's runtime config fails, and ignore any
+   * inherited `OPENCODE_CONFIG` env var (used on Outposts so policy rules
+   * cannot be bypassed).
+   */
+  enforceOpenCodeRuntimeConfig?: boolean;
   /** Private directory already created and cleaned up by the sign-in flow. */
   isolatedLaunchDirectory?: string;
   antigravityTokenMiserHook?: AntigravityTokenMiserHookConfig;
@@ -577,9 +583,10 @@ class AcpLineStdioTransport implements JsonRpcTransport {
       const openCodeHook = effectivePlatform !== "win32"
         ? this.options.opencodeTokenMiserHook
         : undefined;
+      const enforceOpenCodeConfig = this.options.enforceOpenCodeRuntimeConfig === true;
       if (
         descriptor.backendId === "acp:opencode"
-        && !launchEnv.OPENCODE_CONFIG?.trim()
+        && (enforceOpenCodeConfig || !launchEnv.OPENCODE_CONFIG?.trim())
       ) {
         const staging = Promise.resolve()
           .then(async () => {
@@ -609,27 +616,39 @@ class AcpLineStdioTransport implements JsonRpcTransport {
                   })
                 : Promise.resolve(undefined),
             ]);
+            if (enforceOpenCodeConfig && !resolved) {
+              throw new Error("Outpost OpenCode requires a staged runtime policy configuration.");
+            }
             return await stageOpenCodeRuntimeConfig(resolved, {
-              sessionPlugin: true,
+              sessionPlugin: !enforceOpenCodeConfig,
               ...(tokenMiserBridge ? { tokenMiserBridge } : {}),
               ...(skillRoots?.length ? { skillRoots } : {}),
             });
-          })
-          .catch((error: unknown) => {
-            acpTransportLog.warn("could not stage OpenCode provider config", {
-              error: asError(error).message,
-            });
-            return undefined;
           });
-        this.opencodeConfigDirectory = staging.then((staged) => staged?.directory);
-        const stagedConfig = await staging;
+        const handledStaging = enforceOpenCodeConfig
+          ? staging
+          : staging.catch((error: unknown) => {
+              acpTransportLog.warn("could not stage OpenCode provider config", {
+                error: asError(error).message,
+              });
+              return undefined;
+            });
+        this.opencodeConfigDirectory = handledStaging.then((staged) => staged?.directory, () => undefined);
+        const stagedConfig = await handledStaging;
         this.assertOpen();
-        this.pwragentSkillsLoaded = Boolean(stagedConfig?.skillsPluginPath);
-        this.openCodeSessionPluginLoaded = Boolean(stagedConfig);
+        this.pwragentSkillsLoaded = Boolean(stagedConfig?.skillsLoaded ?? stagedConfig?.skillsPluginPath);
+        this.openCodeSessionPluginLoaded = Boolean(stagedConfig?.sessionPluginPath);
         if (stagedConfig) {
           launchEnv = {
             ...launchEnv,
             ...stagedConfig.env,
+          };
+        }
+        if (enforceOpenCodeConfig) {
+          launchEnv = {
+            ...launchEnv,
+            OPENCODE_DISABLE_AUTOUPDATE: "true",
+            OPENCODE_DISABLE_MODELS_FETCH: "true",
           };
         }
       }

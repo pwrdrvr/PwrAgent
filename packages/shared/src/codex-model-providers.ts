@@ -1091,9 +1091,14 @@ export const LOCAL_CODEX_PROVIDER_CONTEXT_WINDOW = 65_536;
  * cache and waits behind its turn. Helper work never runs on it.
  */
 export function isLocalCodexModelProvider(
-  provider: Pick<CodexModelProviderSettings, "local" | "compatibility" | "baseUrl">,
+  provider: Pick<CodexModelProviderSettings, "local" | "compatibility" | "baseUrl" | "managedByGateway">,
 ): boolean {
-  return provider.local === true || provider.compatibility === "bonsai" || isLoopbackCodexBaseUrl(provider.baseUrl);
+  if (provider.local === true || provider.compatibility === "bonsai") return true;
+  // A gateway-managed Outpost proxy is often reached through a loopback TCP
+  // relay (`http://127.0.0.1:47830/ph_.../v1`). Do not treat that relay as a
+  // local Ollama/llama.cpp server unless the host explicitly marked it local.
+  if (provider.managedByGateway?.trim()) return false;
+  return isLoopbackCodexBaseUrl(provider.baseUrl);
 }
 
 /**
@@ -1125,7 +1130,7 @@ type AcpLocalProviderSources<Provider> = {
  * `<providerId>/<modelId>`; every other ACP agent calls its own service.
  */
 export function acpModelRunsOnLocalProvider(params: AcpLocalProviderSources<
-  Pick<CodexModelProviderSettings, "id" | "local" | "compatibility" | "baseUrl">
+  Pick<CodexModelProviderSettings, "id" | "local" | "compatibility" | "baseUrl" | "managedByGateway">
 > & {
   backend: string;
   model: string | undefined;
@@ -1145,7 +1150,7 @@ export function acpModelRunsOnLocalProvider(params: AcpLocalProviderSources<
  * OpenCode runs any local provider, since the agent then picks its default.
  */
 export function acpModelMayRunOnLocalProvider(params: AcpLocalProviderSources<
-  Pick<CodexModelProviderSettings, "id" | "local" | "compatibility" | "baseUrl" | "harnesses">
+  Pick<CodexModelProviderSettings, "id" | "local" | "compatibility" | "baseUrl" | "harnesses" | "managedByGateway">
 > & {
   backend: string;
   model: string | undefined;

@@ -50,7 +50,9 @@ import {
   isCodexProviderAuthorizationHeader,
   type CodexProviderGatewayRequest,
 } from "@pwragent/shared/codex-provider-gateway";
+import type { ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
 import { formatOpenCodeProviderLabel } from "@pwragent/shared/opencode-providers";
+import type { OwnerRuntimePolicy } from "../owner-runtime-policy";
 import { buildOpenCodeSessionPluginSource, OPENCODE_SESSION_PLUGIN_FILENAME } from "./opencode-session-plugin.js";
 
 export const OPENCODE_CONFIG_SCHEMA_URL = "https://opencode.ai/config.json";
@@ -213,6 +215,7 @@ export type OpenCodeModelConfig = {
 export type OpenCodeProviderEntryConfig = {
   name: string;
   npm: typeof OPENCODE_OPENAI_COMPATIBLE_NPM;
+  whitelist?: string[];
   options: {
     baseURL: string;
     apiKey?: string;
@@ -222,6 +225,26 @@ export type OpenCodeProviderEntryConfig = {
     queryParams?: Record<string, string>;
   };
   models: Record<string, OpenCodeModelConfig>;
+};
+
+export type OpenCodePermissionAction = "allow" | "ask" | "deny";
+export type OpenCodePermissionValue =
+  | OpenCodePermissionAction
+  | Record<string, OpenCodePermissionAction>;
+export type OpenCodePermissionConfig = Record<string, OpenCodePermissionValue>;
+
+export type OpenCodeCompactionConfig = {
+  auto?: boolean;
+  prune?: boolean;
+  reserved?: number;
+};
+
+export type OpenCodeOutpostPolicyInput = {
+  runtimePolicy: Pick<
+    OwnerRuntimePolicy,
+    "approvals" | "agentNetworkByMode" | "codexProtectedRoots" | "codexReadOnlyRoots"
+  >;
+  executionMode: ThreadExecutionMode;
 };
 
 /**
@@ -234,6 +257,11 @@ export type OpenCodeAgentsConfig = {
 
 export type OpenCodeConfigDocument = {
   $schema: typeof OPENCODE_CONFIG_SCHEMA_URL;
+  autoupdate?: boolean;
+  enabled_providers?: string[];
+  compaction?: OpenCodeCompactionConfig;
+  permission?: OpenCodePermissionConfig;
+  skills?: { paths: string[] };
   plugin?: string[];
   agent?: OpenCodeAgentsConfig;
   provider: Record<string, OpenCodeProviderEntryConfig>;
@@ -246,14 +274,19 @@ export type OpenCodeRuntimeConfig = {
   env: Record<string, string>;
   /** Number of providers emitted into `config.provider`. */
   providerCount: number;
+  /** True when Outpost policy restrictions are embedded in this config. */
+  outpostEnforced?: boolean;
 };
 
 export type StagedOpenCodeRuntimeConfig = {
   directory: string;
   configPath: string;
+  sessionPluginPath?: string;
   pluginPath?: string;
   /** The plugin that adds PwrAgent's bundled skill folders, when staged. */
   skillsPluginPath?: string;
+  /** True when PwrAgent's bundled skill folders were staged via plugin or native `skills.paths`. */
+  skillsLoaded: boolean;
   env: Record<string, string>;
 };
 
@@ -287,7 +320,85 @@ export type BuildOpenCodeProviderConfigInput = {
    * with header values resolved as PwrAgent's own requests send them.
    */
   gateways?: Readonly<Record<string, CodexProviderGatewayRequest | undefined>>;
+  /** Outpost host policy and execution mode enforced inside staged `opencode.json`. */
+  outpostPolicy?: OpenCodeOutpostPolicyInput;
 };
+
+/**
+ * Build OpenCode `permission` rules enforcing Outpost protected roots,
+ * execution mode, approvals, and agent network boundaries.
+ *
+ * Unlike Codex, OpenCode has no bundled bubblewrap OS sandbox around `bash`,
+ * so `bash` is never silently allowed in `default` or `auto` mode (`ask` when
+ * approvals are on, `deny` when unattended). Protected roots (`$PWRAGENT_HOME/profiles`
+ * and `$CODEX_HOME`) are always denied for `read` and `edit` in locked-down
+ * modes, and `external_directory` is denied outside `full-access`.
+ */
+export function buildOutpostOpenCodePermissions(
+  runtimePolicy: OpenCodeOutpostPolicyInput["runtimePolicy"],
+  executionMode: ThreadExecutionMode,
+): OpenCodePermissionConfig {
+  const denyProtectedRoots: Record<string, OpenCodePermissionAction> = {};
+  const uniqueRoots = new Set([
+    ...runtimePolicy.codexProtectedRoots,
+    ...runtimePolicy.codexReadOnlyRoots,
+  ]);
+  for (const rawRoot of uniqueRoots) {
+    const root = rawRoot.trim();
+    if (!root) continue;
+    setOwnProperty(denyProtectedRoots, root, "deny");
+    if (!/[*?[\]]/u.test(root)) {
+      const normalized = root.replace(/\/+$/u, "");
+      if (normalized) {
+        setOwnProperty(denyProtectedRoots, `${normalized}/**`, "deny");
+      }
+    }
+  }
+  const readRules: Record<string, OpenCodePermissionAction> = {
+    "*": "allow",
+    ...denyProtectedRoots,
+  };
+  const approvals = runtimePolicy.approvals;
+  const fullAccess = executionMode === "full-access";
+  const networkAllowed = fullAccess
+    ? true
+    : executionMode === "auto"
+      ? runtimePolicy.agentNetworkByMode?.auto === true
+      : runtimePolicy.agentNetworkByMode?.default === true;
+  const networkAction: OpenCodePermissionAction = !networkAllowed
+    ? "deny"
+    : fullAccess
+      ? "allow"
+      : approvals === "never"
+        ? "allow"
+        : "ask";
+  const editRule: OpenCodePermissionValue = executionMode === "default"
+    ? "deny"
+    : fullAccess
+      ? "allow"
+      : { "*": "allow", ...denyProtectedRoots };
+  const bashAction: OpenCodePermissionAction = fullAccess
+    ? "allow"
+    : approvals === "never"
+      ? "deny"
+      : "ask";
+  const externalDirectoryAction: OpenCodePermissionAction = fullAccess ? "allow" : "deny";
+
+  return {
+    "*": "deny",
+    read: readRules,
+    glob: "allow",
+    grep: "allow",
+    list: "allow",
+    edit: editRule,
+    bash: bashAction,
+    external_directory: externalDirectoryAction,
+    webfetch: networkAction,
+    websearch: networkAction,
+    codesearch: networkAction,
+    "pwragent_*": "allow",
+  };
+}
 
 /**
  * Environment variable name carrying one third-party provider's API key into
@@ -665,6 +776,15 @@ export function buildOpenCodeProviderConfig(
 
     emittedProviderIds.add(id);
     coveredEndpoints.add(endpointKey(baseUrl));
+    const models = buildProviderModels(provider, readOwnNumber(input.localContextWindows, id));
+    const modelIds = Object.keys(models);
+    if (input.outpostPolicy && modelIds.length === 0) {
+      // On an Outpost, never emit an empty-models provider without a whitelist:
+      // OpenCode merges its built-in models.dev snapshot for matching provider
+      // IDs (such as `refuseless`), surfacing phantom unserved models until
+      // `/models` discovery completes.
+      continue;
+    }
     if (isLocalCodexModelProvider(provider)) servesLocalProvider = true;
 
     const secret = readOwnString(input.providerKeys, id)?.trim();
@@ -678,6 +798,7 @@ export function buildOpenCodeProviderConfig(
     setOwnProperty(providerMap, id, {
       name: provider.name.trim() || id,
       npm: OPENCODE_OPENAI_COMPATIBLE_NPM,
+      ...(input.outpostPolicy ? { whitelist: modelIds } : {}),
       options: {
         baseURL: baseUrl,
         ...(apiKeyPlaceholder ? { apiKey: apiKeyPlaceholder } : {}),
@@ -689,7 +810,7 @@ export function buildOpenCodeProviderConfig(
           Boolean(apiKeyPlaceholder),
         ),
       },
-      models: buildProviderModels(provider, readOwnNumber(input.localContextWindows, id)),
+      models,
     });
   }
 
@@ -738,23 +859,41 @@ export function buildOpenCodeProviderConfig(
 
   const plugins = (input.plugins ?? []).map((entry) => entry.trim()).filter(Boolean);
   const providerCount = Object.keys(providerMap).length;
-  if (providerCount === 0 && plugins.length === 0) {
+  const outpostPolicy = input.outpostPolicy;
+  if (providerCount === 0 && plugins.length === 0 && !outpostPolicy) {
     return undefined;
+  }
+
+  if (outpostPolicy) {
+    setOwnProperty(env, "OPENCODE_DISABLE_AUTOUPDATE", "true");
+    setOwnProperty(env, "OPENCODE_DISABLE_MODELS_FETCH", "true");
   }
 
   return {
     config: {
       $schema: OPENCODE_CONFIG_SCHEMA_URL,
+      ...(outpostPolicy
+        ? {
+            autoupdate: false,
+            enabled_providers: Object.keys(providerMap),
+            compaction: { auto: true, prune: true },
+            permission: buildOutpostOpenCodePermissions(
+              outpostPolicy.runtimePolicy,
+              outpostPolicy.executionMode,
+            ),
+          }
+        : {}),
       ...(plugins.length > 0 ? { plugin: plugins } : {}),
       // OpenCode titles a session on that session's model. On a local server
-      // that request queues behind the turn and evicts its prompt cache.
-      // PwrAgent names threads itself, so the title agent is off for every
-      // session this process runs.
-      ...(servesLocalProvider ? { agent: { title: { disable: true } } } : {}),
+      // or Outpost proxy that request queues behind the turn or makes
+      // unrequested traffic. PwrAgent names threads itself, so the title agent
+      // is off.
+      ...(servesLocalProvider || outpostPolicy ? { agent: { title: { disable: true } } } : {}),
       provider: providerMap,
     },
     env,
     providerCount,
+    ...(outpostPolicy ? { outpostEnforced: true } : {}),
   };
 }
 
@@ -783,20 +922,26 @@ export async function stageOpenCodeRuntimeConfig(
   const baseTemp = options?.tempRoot ?? os.tmpdir();
   const directory = await mkdtemp(path.join(baseTemp, "pwragent-opencode-cfg-"));
   const configPath = path.join(directory, "opencode.json");
+  let sessionPluginPath: string | undefined;
   let pluginPath: string | undefined;
   let skillsPluginPath: string | undefined;
   try {
     if (process.platform !== "win32") {
       await chmod(directory, 0o700).catch(() => undefined);
     }
-    const existingPlugins = runtimeConfig?.config.plugin ?? [];
+    const outpostEnforced = runtimeConfig?.outpostEnforced === true;
+    // OpenCode triggers an online plugin-runtime bootstrap (`@opencode-ai/plugin`)
+    // whenever `plugin` is populated, which stalls offline/airgapped Outpost
+    // containers. On an Outpost, omit `plugin` entries and pass bundled skill
+    // roots via native `skills.paths` instead.
+    const existingPlugins = outpostEnforced ? [] : (runtimeConfig?.config.plugin ?? []);
     const plugins = [...existingPlugins];
-    if (options?.sessionPlugin) {
-      const sessionPluginPath = path.join(directory, OPENCODE_SESSION_PLUGIN_FILENAME);
+    if (!outpostEnforced && options?.sessionPlugin) {
+      sessionPluginPath = path.join(directory, OPENCODE_SESSION_PLUGIN_FILENAME);
       await writeFile(sessionPluginPath, buildOpenCodeSessionPluginSource(), { encoding: "utf8", mode: 0o600 });
       plugins.push(pathToFileURL(sessionPluginPath).href);
     }
-    if (options?.tokenMiserBridge) {
+    if (!outpostEnforced && options?.tokenMiserBridge) {
       pluginPath = path.join(directory, OPENCODE_TOKEN_MISER_PLUGIN_FILENAME);
       await writeFile(
         pluginPath,
@@ -805,13 +950,31 @@ export async function stageOpenCodeRuntimeConfig(
       );
       plugins.push(pathToFileURL(pluginPath).href);
     }
-    if (skillRoots.length > 0) {
+    if (!outpostEnforced && skillRoots.length > 0) {
       skillsPluginPath = path.join(directory, OPENCODE_SKILLS_PLUGIN_FILENAME);
       await writeFile(skillsPluginPath, buildOpenCodeSkillsPluginSource(skillRoots), { encoding: "utf8", mode: 0o600 });
       plugins.push(pathToFileURL(skillsPluginPath).href);
     }
+    const nativeSkillPaths = outpostEnforced && skillRoots.length > 0
+      ? [...skillRoots]
+      : runtimeConfig?.config.skills?.paths;
     const configDocument: OpenCodeConfigDocument = {
       $schema: runtimeConfig?.config.$schema ?? OPENCODE_CONFIG_SCHEMA_URL,
+      ...(runtimeConfig?.config.autoupdate !== undefined
+        ? { autoupdate: runtimeConfig.config.autoupdate }
+        : {}),
+      ...(runtimeConfig?.config.enabled_providers !== undefined
+        ? { enabled_providers: [...runtimeConfig.config.enabled_providers] }
+        : {}),
+      ...(runtimeConfig?.config.compaction
+        ? { compaction: runtimeConfig.config.compaction }
+        : {}),
+      ...(runtimeConfig?.config.permission
+        ? { permission: runtimeConfig.config.permission }
+        : {}),
+      ...(nativeSkillPaths && nativeSkillPaths.length > 0
+        ? { skills: { paths: nativeSkillPaths } }
+        : {}),
       ...(plugins.length > 0 ? { plugin: plugins } : {}),
       ...(runtimeConfig?.config.agent ? { agent: runtimeConfig.config.agent } : {}),
       provider: runtimeConfig?.config.provider ?? {},
@@ -825,15 +988,19 @@ export async function stageOpenCodeRuntimeConfig(
     await rm(directory, { recursive: true, force: true }).catch(() => undefined);
     throw error;
   }
+  const outpostEnforced = runtimeConfig?.outpostEnforced === true;
+  const skillsLoaded = Boolean(skillsPluginPath || (outpostEnforced && skillRoots.length > 0));
   return {
     directory,
     configPath,
+    ...(sessionPluginPath ? { sessionPluginPath } : {}),
     ...(pluginPath ? { pluginPath } : {}),
     ...(skillsPluginPath ? { skillsPluginPath } : {}),
+    skillsLoaded,
     env: {
       ...(runtimeConfig?.env ?? {}),
       OPENCODE_CONFIG: configPath,
-      ...(options?.tokenMiserBridge
+      ...(pluginPath && options?.tokenMiserBridge
         ? { [options.tokenMiserBridge.envVar]: options.tokenMiserBridge.descriptorPath }
         : {}),
     },
@@ -1040,6 +1207,23 @@ export function classifyOpenCodeVaultProviderEndpoints(params: {
   }));
 }
 
+function sanitizeOpenCodeCatalogBaseUrl(
+  baseUrl: string,
+  managedByGateway?: string,
+): string | undefined {
+  if (managedByGateway?.trim()) return undefined;
+  try {
+    const parsed = new URL(baseUrl);
+    if (/\/ph_[A-Za-z0-9_-]+(?:\/|$)/u.test(parsed.pathname)) {
+      parsed.pathname = parsed.pathname.replace(/\/ph_[A-Za-z0-9_-]+(?=\/|$)/gu, "/redacted");
+      return parsed.toString().replace(/\/+$/u, "");
+    }
+  } catch {
+    // Fall through to validated string.
+  }
+  return baseUrl;
+}
+
 /**
  * Build OpenCode's in-memory catalog summary (`openCodeModelProviders` and
  * `openCodeSkippedKeys`) for `BackendSummary` without reading any secrets or
@@ -1072,6 +1256,7 @@ export function buildOpenCodeCatalogSummary(params: {
     if (!id) continue;
     const codexState = stateById.get(id);
     const name = provider.name.trim() || id;
+    const sanitizedBaseUrl = sanitizeOpenCodeCatalogBaseUrl(baseUrl, provider.managedByGateway);
     openCodeModelProviders.push({
       id,
       name,
@@ -1085,7 +1270,7 @@ export function buildOpenCodeCatalogSummary(params: {
       ...(codexState?.harnessSupportNote ? { harnessSupportNote: codexState.harnessSupportNote } : {}),
       source: "provider",
       ...(provider.apiKeyId ? { apiKeyId: provider.apiKeyId } : {}),
-      baseUrl,
+      ...(sanitizedBaseUrl ? { baseUrl: sanitizedBaseUrl } : {}),
       label: formatOpenCodeProviderLabel(name),
     });
   }

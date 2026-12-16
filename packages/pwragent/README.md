@@ -147,10 +147,11 @@ shown separately from the local candidate revision.
 
 ## Unattended execution
 
-An Outpost is a headless PwrAgent instance that can join a federation. The host
-enables only Codex. Default mode is read-only. Auto mode can also write the
-thread's workspace. By default, Full Access is unavailable and tool network
-access is disabled.
+An Outpost is a headless PwrAgent instance that can join a federation. By
+default, the host enables only Codex. OpenCode ACP can be enabled as an opt-in
+second backend (see "OpenCode (opt-in)" below). Default mode is read-only.
+Auto mode can also write the thread's workspace. By default, Full Access is
+unavailable and tool network access is disabled.
 
 The operator sets host policy in the Outpost profile's `config.toml`. The
 owner reads the settings once per start. Container environment variables
@@ -162,6 +163,7 @@ federation_role = "contained"
 execution_modes = ["default", "auto"]
 approvals = "never"
 codex_openai_provider = "on"
+opencode = "off"
 
 [outpost.agent_network]
 default = "off"
@@ -177,6 +179,8 @@ auto = "off"
 | `PWRAGENT_OUTPOST_APPROVALS` | `ask` or `never` | `never` for new Outposts. Existing profiles with no setting retain `ask`. |
 | `PWRAGENT_OUTPOST_FEDERATION_ROLE` | `contained` or `full` | `contained` |
 | `PWRAGENT_OUTPOST_OPENAI_PROVIDER` | `on` or `off` for Codex's built-in OpenAI provider | `on` |
+| `PWRAGENT_OUTPOST_OPENCODE` | `on` or `off` to enable the opt-in OpenCode ACP backend | `off` |
+| `PWRAGENT_OPENCODE_COMMAND` | Absolute path to pinned OpenCode binary (or pass `--opencode-bin`) | unset |
 
 The per-mode environment variable takes precedence over the shared network
 variable. Setting the shared variable keeps its existing effect on both modes
@@ -203,6 +207,67 @@ owner selects an available configured model. Existing OpenAI threads remain
 readable and keep their model metadata. To continue their work through a proxy,
 start a new thread on that provider. Thread naming uses the first prompt as
 its fallback while the OpenAI title helper is disabled.
+
+### OpenCode (opt-in)
+
+OpenCode (`acp:opencode`) is disabled by default so upgrading an Outpost never
+adds a new runtime or widens host capabilities. It reuses the desktop OpenCode
+ACP backend, generated `opencode.json` provider configuration, `/models`
+discovery, and per-model metadata (`contextWindow`, image support, and
+compaction limits), including providers synced from a host-owned Outpost model
+proxy without copying any upstream API key to the Outpost.
+
+**Installation and startup**
+
+- **Docker image:** pass `--build-arg OPENCODE_VERSION=1.19.6` when building
+  `packages/pwragent/Dockerfile` (or the security-research `Dockerfile`). This
+  installs `opencode-ai@1.19.6` under read-only `/opt/outpost-tools/node_modules/.bin/opencode`.
+- **Host / systemd:** install `opencode-ai` independently into a root-owned
+  prefix and note its absolute path.
+- **Enable at runtime:** set `PWRAGENT_OUTPOST_OPENCODE=on` (or `opencode = "on"`
+  under `[outpost]` in `config.toml`) and pin the binary with
+  `--opencode-bin /opt/outpost-tools/node_modules/.bin/opencode` (or
+  `PWRAGENT_OPENCODE_COMMAND`). Startup refuses to enable OpenCode without an
+  absolute pinned executable and never scans `PATH`, `$HOME`, or managed
+  downloads.
+
+**Model selection**
+
+Providers synced from the enrolled desktop gateway (such as Refuseless through
+the host-owned Outpost model proxy) or configured under `[[models.codex.providers]]`
+with `"opencode"` enabled automatically populate OpenCode's staged
+`opencode.json` and appear in remote desktop viewers under the same
+`OC <Provider>` entry (model IDs `<provider>/<model>`, e.g.
+`refuseless/glm-5.3-abliterated`; agents pass `backend: "acp:opencode"` and
+`model: "<provider>/<model>"` to `create_instance_thread`). OpenCode's built-in
+providers and automatic model fetches are disabled on Outposts
+(`enabled_providers` contains only configured/synced Outpost providers, each
+provider sets `whitelist` to its discovered/configured models so built-in
+`models.dev` entries cannot leak in, and `OPENCODE_DISABLE_AUTOUPDATE=true`
+plus `OPENCODE_DISABLE_MODELS_FETCH=true` keep airgapped Outposts from stalling
+or exposing cloud free models). OpenCode catalog snapshots and `pwragent status`
+omit gateway-managed proxy URLs and redact `/ph_...` placeholder segments so
+proxy tokens never leak. OpenCode session storage lives under
+`$HOME/.local/share/opencode` on the Outpost's persisted volume, so threads
+resume across Outpost restarts via `session/load`, while existing Codex threads
+and their history remain untouched.
+
+**Boundaries**
+
+- **Federation & MCP tools:** Contained federation role and the Outpost agent
+  tool allowlist apply identically to Codex and OpenCode sessions.
+- **Protected roots & workspaces:** `cwd` and additional directories inside
+  `$PWRAGENT_HOME/profiles` or `$CODEX_HOME` are refused, and staged
+  `opencode.json` denies `read`/`edit` on those paths plus `external_directory`
+  in `default` and `auto` modes.
+- **Execution modes, commands, and network:** Each execution mode runs in its
+  own isolated OpenCode process slot with staged `permission` rules. Because
+  OpenCode does not run a bundled bubblewrap sandbox around `bash`, `bash` is
+  `ask` in `default` and `auto` when `approvals = "ask"` and `deny` when
+  `approvals = "never"` (and `edit` is always `deny` in `default`). `webfetch`,
+  `websearch`, and `codesearch` are `deny` whenever `outpost.agent_network` is
+  off for that mode. `full-access` requires explicit opt-in via
+  `PWRAGENT_OUTPOST_EXECUTION_MODES`.
 
 ### Durable host-owned model proxies
 

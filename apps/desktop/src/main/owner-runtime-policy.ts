@@ -21,6 +21,8 @@ export type OutpostAgentNetworkByMode = Readonly<Record<OutpostLockedDownMode, b
 export interface OwnerRuntimePolicy {
   codexCommand?: string;
   codexHome?: string;
+  /** Pinned OpenCode executable path on an Outpost (from `--opencode-bin` or `PWRAGENT_OPENCODE_COMMAND`). */
+  opencodeCommand?: string;
   exclusiveProfileOwner?: boolean;
   /** Runtime instances the host proved gone; their profile leases are reclaimed at once. */
   exitedRuntimeInstanceIds?: readonly string[];
@@ -171,6 +173,14 @@ export function parseOutpostFederationRole(value: string | undefined, setting = 
   throw new Error(`${setting} must be contained or full, not "${value}".`);
 }
 
+/** PWRAGENT_OUTPOST_OPENCODE: `on` enables OpenCode ACP as an opt-in Outpost backend. Default off. */
+export function parseOutpostOpenCode(value: string | undefined, setting = "PWRAGENT_OUTPOST_OPENCODE"): boolean {
+  const normalized = value?.trim().toLowerCase();
+  if (normalized === undefined || normalized === "" || normalized === "off") return false;
+  if (normalized === "on") return true;
+  throw new Error(`${setting} must be on or off, not "${value}".`);
+}
+
 type OutpostConfig = Record<string, Record<string, unknown>>;
 
 function configuredString(value: unknown, setting: string): string | undefined {
@@ -198,6 +208,17 @@ export function createOutpostRuntimePolicy(env: NodeJS.ProcessEnv = process.env,
   const openAiProvider = env.PWRAGENT_OUTPOST_OPENAI_PROVIDER !== undefined
     ? env.PWRAGENT_OUTPOST_OPENAI_PROVIDER
     : configuredString(outpost?.codex_openai_provider, "outpost.codex_openai_provider");
+  const openCodeSetting = env.PWRAGENT_OUTPOST_OPENCODE !== undefined
+    ? env.PWRAGENT_OUTPOST_OPENCODE
+    : configuredString(outpost?.opencode, "outpost.opencode");
+  const openCodeEnabled = parseOutpostOpenCode(
+    openCodeSetting,
+    env.PWRAGENT_OUTPOST_OPENCODE !== undefined ? "PWRAGENT_OUTPOST_OPENCODE" : "outpost.opencode",
+  );
+  const opencodeCommand = env.PWRAGENT_OPENCODE_COMMAND?.trim() || undefined;
+  if (openCodeEnabled && (!opencodeCommand || !path.isAbsolute(opencodeCommand))) {
+    throw new Error("Outpost OpenCode requires an absolute --opencode-bin path (or PWRAGENT_OPENCODE_COMMAND).");
+  }
   const networkFor = (mode: OutpostLockedDownMode, key: "PWRAGENT_OUTPOST_AGENT_NETWORK_DEFAULT" | "PWRAGENT_OUTPOST_AGENT_NETWORK_AUTO") => {
     if (env[key] !== undefined) return parseOutpostAgentNetwork(env[key], key);
     if (env.PWRAGENT_OUTPOST_AGENT_NETWORK !== undefined) return parseOutpostAgentNetwork(env.PWRAGENT_OUTPOST_AGENT_NETWORK);
@@ -207,7 +228,10 @@ export function createOutpostRuntimePolicy(env: NodeJS.ProcessEnv = process.env,
   // The Codex home whose credentials agent commands must not read: the
   // daemon's `--codex-home`, else the one Codex itself would use.
   const codexHome = env.PWRAGENT_CODEX_HOME?.trim() || env.CODEX_HOME?.trim() || path.join(env.HOME?.trim() || os.homedir(), ".codex");
-  return { exclusiveProfileOwner: true, codexCommand: env.PWRAGENT_CODEX_COMMAND, codexHome: env.PWRAGENT_CODEX_HOME, enabledBackends: ["codex"],
+  const enabledBackends: AppServerBackendKind[] = openCodeEnabled ? ["codex", "acp:opencode"] : ["codex"];
+  return { exclusiveProfileOwner: true, codexCommand: env.PWRAGENT_CODEX_COMMAND, codexHome: env.PWRAGENT_CODEX_HOME,
+    ...(opencodeCommand ? { opencodeCommand } : {}),
+    enabledBackends,
     codexOpenAiProviderEnabled: parseOutpostAgentNetwork(openAiProvider?.trim() || "on",
       env.PWRAGENT_OUTPOST_OPENAI_PROVIDER !== undefined ? "PWRAGENT_OUTPOST_OPENAI_PROVIDER" : "outpost.codex_openai_provider"),
     approvals: env.PWRAGENT_OUTPOST_APPROVALS !== undefined
