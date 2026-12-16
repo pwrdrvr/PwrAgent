@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from
 import { createPortal } from "react-dom";
 import type { MessagingConversationKind } from "@pwragent/shared/contracts/messaging";
 import { SearchIcon } from "../icons";
+import { useDismissableLayer } from "../lib/useDismissableLayer";
 import { portalViewportTop } from "../lib/useViewportTooltip";
 
 /**
@@ -317,6 +318,15 @@ export function MessagingSurfacePicker(props: {
     setOpen(false);
     trigger.current?.focus();
   };
+  const dismiss = useCallback(() => setOpen(false), []);
+  // A layer, not a key handler of its own. Inside the Settings sheet a
+  // private Escape handler raced the sheet's, and the sheet's focus trap saw
+  // focus in this portalled panel as stray and pulled it to the sheet's first
+  // control on the first Tab, leaving the panel open over it. The layer stack
+  // gives Escape to the panel first and returns focus to the trigger; Tab
+  // walks the panel's controls and, past either end, closes it and moves on
+  // from the trigger.
+  useDismissableLayer({ open, onDismiss: dismiss, surfaceRef: panel, triggerRef: trigger, tabThrough: true });
   const choose = (value: string) => {
     props.onChange(value);
     close();
@@ -372,13 +382,6 @@ export function MessagingSurfacePicker(props: {
       // it closes the panel in the frame it opened — it flashed and vanished.
       // `pointerdown` outside and Escape are what the composer pickers use,
       // and they have no such ordering hazard.
-      onKeyDown={(event) => {
-        if (event.key === "Escape" && open) {
-          event.preventDefault();
-          event.stopPropagation();
-          close();
-        }
-      }}
     >
       <button ref={trigger} type="button" className="settings-select messaging-surface-picker__trigger"
         // An `aria-label` overrides the visible text, so it has to carry both
