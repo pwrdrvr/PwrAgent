@@ -320,6 +320,33 @@ it("serializes PTY handlers per stream without blocking other streams", async ()
   expect(completed).toEqual([3, 1, 2]);
 });
 
+it("lets a crossed envelope ACK unblock a thread read with the same RPC ID", async () => {
+  let acknowledge!: () => void;
+  const ack = new Promise<void>(resolve => { acknowledge = resolve; });
+  const received: number[] = [];
+  const p = pair(async ({ frameType, streamId }, _, session) => {
+    if (frameType === 1) {
+      if (session.peer === viewer.id) {
+        // The owner's outbound envelope queue waits for its previous ACK
+        // before it can stream the response to the viewer's read.
+        await ack;
+        await session.sendStream({ lane: 2, streamId, flags: 0, frameType: 5, payload: fields(0, Buffer.of(1)) });
+      }
+      session.send({ lane: 2, streamId, flags: 0, frameType: 2, payload: fields(true) });
+    } else if (session.peer === viewer.id && frameType === 2) {
+      acknowledge();
+    } else {
+      received.push(frameType);
+    }
+  });
+  await p.drain();
+  // Each endpoint allocates its own first ID before either message arrives.
+  p.server.request(1, "federation.envelope", 1000, null, p.server.signal);
+  p.client.request(1, "backend.readThread", 1000, null, p.client.signal);
+  await p.drain();
+  expect(received).toEqual([5, 2]);
+});
+
 it("delivers a terminal RPC reply only after earlier stream items settle", async () => {
   const completed: number[] = [];
   let release!: () => void;
@@ -373,4 +400,31 @@ it("allocates increasing RPC IDs even across explicit callers", async () => {
     p.client.close();
     p.server.close();
   }
+});
+
+it("flushes a crossed reply when cancellation removes a credit-blocked request", async () => {
+  const received: number[] = [];
+  const p = pair(async ({ frameType }, _, session) => {
+    if (session.peer === viewer.id) received.push(frameType);
+  });
+  await p.drain();
+  p.server.request(1, "collection.read", 1000, null, p.server.signal);
+  await p.drain();
+  // Hold delivery to the server. Two stream items leave room for the
+  // terminal reply, but not a new request in the opposite direction.
+  const frame = { lane: 2 as const, streamId: 1, flags: 0 };
+  for (let i = 0; i < 2; i++) {
+    await p.client.sendStream({ ...frame, frameType: 5, payload: fields(i, Buffer.alloc(262000)) });
+  }
+  const caller = new AbortController();
+  await Promise.resolve();
+  p.client.request(1, "collection.read", 1000, Buffer.alloc(512), caller.signal);
+  p.client.send({ ...frame, frameType: 2, payload: fields(true) });
+  const before = p.queue.length;
+  caller.abort();
+  await Promise.resolve();
+  // No WINDOW_UPDATE or heartbeat should be needed to start this write.
+  expect(p.queue.length).toBe(before + 1);
+  await p.drain();
+  expect(received).toEqual([5, 5, 2]);
 });

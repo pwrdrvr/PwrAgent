@@ -108,3 +108,37 @@ it("uses the last KiB of connection credit for a smaller ready RPC", () => parti
 it("matches eligible streams across partial connection windows", () => {
   fc.assert(fc.property(fc.integer({ min: 64, max: 65536 }), partialWindow), { numRuns: 10 });
 });
+
+function partialUpdateWork(streams: number, updates: number) {
+  const mux = new Mux();
+  for (let i = 1; i <= 8; i++) mux.credit.change(5, i, 524288);
+  for (let i = 1; i <= streams; i++) {
+    mux.push({ ...request(i), payload: fields("collection.read", 500, Buffer.alloc(8192)) }, 0);
+  }
+  const visits = vi.spyOn(mux.credit, "allows");
+  expect(mux.take()).toBeUndefined();
+  for (let i = 0; i < updates; i++) {
+    mux.credit.change(5, 1, -24);
+    expect(mux.take()).toBeUndefined();
+  }
+  const work = visits.mock.calls.length;
+  mux.credit.change(5, 1, -16384);
+  expect(mux.take()?.frame.streamId).toBe(1);
+  return work;
+}
+
+it("bounds credit checks across a burst of small window updates", () => {
+  expect(partialUpdateWork(16, 16)).toBeLessThanOrEqual(64);
+});
+
+it("keeps the oldest fitting request first after cancellations and new arrivals", () => {
+  const mux = new Mux();
+  for (let i = 1; i <= 8; i++) mux.credit.change(5, i, 524288 - (i === 8 ? 256 : 0));
+  mux.push({ ...request(1), payload: fields("collection.read", 500, Buffer.alloc(512)) }, 0);
+  for (let i = 2; i <= 8; i++) mux.push(request(i), 0);
+  for (const id of [2, 4, 5, 7]) mux.cancelQueued(id);
+  for (let i = 9; i <= 16; i++) mux.push(request(i), 0);
+  expect(mux.take()?.frame.streamId).toBe(3);
+  mux.credit.change(5, 1, -1024);
+  expect([mux.take()?.frame.streamId, mux.take()?.frame.streamId]).toEqual([1, 6]);
+});

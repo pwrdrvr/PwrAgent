@@ -246,7 +246,11 @@ export class Session {
     this.lastRequestId = streamId;
     const cancel = () => {
       this.pendingRpc.get(streamId)?.remove();
-      if (this.mux.cancelQueued(streamId)) return;
+      if (this.mux.cancelQueued(streamId)) {
+        // Removing a blocked request can expose a smaller same-ID reply.
+        this.scheduleFlush();
+        return;
+      }
       this.send({ lane: 2, frameType: 4, streamId, flags: 0, payload: fields(E.ERR_CANCELLED) });
     };
     const timer = setTimeout(() => {
@@ -461,8 +465,11 @@ export class Session {
       this.paused = true;
       this.port.pause();
     }
+    // Each peer allocates its own RPC IDs. A request can wait for an ACK
+    // on our same-numbered call. Keep its handler off the reply queue,
+    // where stream items and the terminal response must stay ordered.
+    const key = lane === 2 && frame.frameType === 1 ? "request/" + streamId : lane + "/" + streamId;
     // RPC_CANCEL must be able to interrupt a handler waiting on its abort signal.
-    const key = lane + "/" + streamId;
     const cancel = lane === 2 && frame.frameType === 4;
     const previous = cancel ? undefined : this.deliveries.get(key);
     const run = () => this.closed ? undefined : this.dispatch(frame);

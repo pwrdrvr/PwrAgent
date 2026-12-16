@@ -19,6 +19,11 @@ export class Credit {
 
   constructor(private readonly changed?: (lane: number, stream: number, delta: number) => void) {}
 
+  get available() {
+    // Lane and connection limits are equal, so total usage is the tighter bound.
+    return connectionLimit - this.total;
+  }
+
   streamAllows(lane: number, stream: number, bytes: number) {
     return (this.streams.get(lane + "/" + stream) ?? 0) + bytes <= streamLimit;
   }
@@ -53,7 +58,7 @@ interface Item {
 const order = [2, 4, 3, 5];
 const quantum = [0, 0, 65536, 32768, 65536, 16384];
 
-// Both ready streams and frames need constant-time removal from the middle.
+// Queued frames need constant-time removal from the middle.
 interface Link<T> {
   value: T;
   prev?: Link<T>;
@@ -82,20 +87,65 @@ class Queue<T> {
 
 interface Stream {
   items: Queue<Item>;
-  ready?: Link<number>;
+  slot?: number;
   request?: Link<Item>;
 }
 
 class Lane {
   readonly streams = new Map<number, Stream>();
-  readonly ready = new Queue<number>();
-  candidate?: Link<number>;
+  // FIFO leaves with the smallest frame size in each subtree. Find the
+  // oldest fitting head without rescanning a blocked prefix on every update.
+  private ready: (Stream | undefined)[] = [];
+  private minimum = new Float64Array(16).fill(Infinity);
+
+  private update(slot: number, bytes: number) {
+    let index = this.minimum.length / 2 + slot;
+    this.minimum[index] = bytes;
+    while (index > 1) {
+      index >>= 1;
+      this.minimum[index] = Math.min(this.minimum[index * 2]!, this.minimum[index * 2 + 1]!);
+    }
+  }
+
+  list(stream: Stream, bytes: number) {
+    if (stream.slot !== undefined) return;
+    if (this.ready.length === this.minimum.length / 2) {
+      // Leave at least half the slots free so rebuilds amortize over appends.
+      const live = this.ready.filter((entry): entry is Stream => !!entry);
+      let capacity = 8;
+      while (capacity < 2 * live.length) capacity *= 2;
+      this.minimum = new Float64Array(2 * capacity).fill(Infinity);
+      this.ready = live;
+      for (const [slot, entry] of live.entries()) {
+        entry.slot = slot;
+        this.minimum[capacity + slot] = entry.items.first!.value.bytes.length;
+      }
+      for (let i = capacity - 1; i > 0; i--) {
+        this.minimum[i] = Math.min(this.minimum[2 * i]!, this.minimum[2 * i + 1]!);
+      }
+    }
+    stream.slot = this.ready.length;
+    this.ready.push(stream);
+    this.update(stream.slot, bytes);
+  }
 
   unlist(stream: Stream) {
-    if (!stream.ready) return;
-    if (this.candidate === stream.ready) this.candidate = stream.ready.next;
-    this.ready.remove(stream.ready);
-    stream.ready = undefined;
+    if (stream.slot === undefined) return;
+    this.ready[stream.slot] = undefined;
+    this.update(stream.slot, Infinity);
+    stream.slot = undefined;
+    if (this.minimum[1] === Infinity) this.ready.length = 0;
+  }
+
+  firstFitting(bytes: number) {
+    if (this.minimum[1]! > bytes) return undefined;
+    let index = 1;
+    const base = this.minimum.length / 2;
+    while (index < base) {
+      index *= 2;
+      if (this.minimum[index]! > bytes) index++;
+    }
+    return this.ready[index - base];
   }
 
   bytes = 0;
@@ -108,13 +158,7 @@ export class Mux {
 
   private lanes = Array.from({ length: 6 }, () => new Lane());
   private cursor = 0;
-  readonly credit = new Credit((lane, id, delta) => {
-    this.refresh(lane, id);
-    // Replenishment on any stream restores shared connection credit.
-    if (delta < 0) {
-      for (const queue of this.lanes) queue.candidate = queue.ready.first;
-    }
-  });
+  readonly credit = new Credit((lane, id) => this.refresh(lane, id));
 
   // Revisit just the changed stream on a debit, WINDOW_UPDATE or head change.
   private refresh(lane: number, id: number) {
@@ -122,11 +166,8 @@ export class Mux {
     const stream = queue.streams.get(id);
     if (!stream) return;
     const item = stream.items.first?.value;
-    if (item && this.credit.streamAllows(lane, id, item.bytes.length)) {
-      if (!stream.ready) {
-        stream.ready = queue.ready.append(id);
-        queue.candidate ??= stream.ready;
-      }
+    if (lane !== 1 && item && this.credit.streamAllows(lane, id, item.bytes.length)) {
+      queue.list(stream, item.bytes.length);
     } else {
       queue.unlist(stream);
     }
@@ -185,21 +226,14 @@ export class Mux {
   take() {
     const control = this.lanes[1]!.streams.get(0);
     if (control) return this.remove(control, control.items.first!);
+    const available = this.credit.available;
     // At most 17 rounds to pay for a maximum-size frame with the smallest quantum.
     let idle = 0;
     while (idle < order.length) {
       const lane = order[this.cursor]!;
       const queue = this.lanes[lane]!;
-      // Credit only decreases between updates. Skip each oversized head once
-      // until credit returns, without disturbing its place in the ready list.
-      while (queue.candidate) {
-        const id = queue.candidate.value;
-        const head = queue.streams.get(id)!.items.first!;
-        if (this.credit.allows(lane, id, head.value.bytes.length)) break;
-        queue.candidate = queue.candidate.next;
-      }
-      if (queue.candidate) {
-        const stream = queue.streams.get(queue.candidate.value)!;
+      const stream = queue.firstFitting(available);
+      if (stream) {
         const link = stream.items.first!;
         if (queue.deficit >= link.value.bytes.length) {
           queue.deficit -= link.value.bytes.length;
