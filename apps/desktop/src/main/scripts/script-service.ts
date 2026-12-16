@@ -24,6 +24,7 @@ import { ScriptFileStore } from "./script-file-store";
 import { FORGE_PR_READ_OPERATIONS } from "../pr-status/forge-pr-tool-contract";
 import { FORGE_READ_OPERATIONS } from "../pr-status/forge-tool-contract";
 import { CiReadCache } from "./ci-read-cache";
+import { memoryConsolidate } from "./memory-consolidation-scripts";
 import { builtinScripts } from "./builtin-scripts";
 import { compileScript } from "./script-worker";
 import { runScript, runScriptFixture } from "./script-runner";
@@ -229,6 +230,9 @@ export class ScriptService {
         scriptProject: name.startsWith("prompt_template_") ? forge?.project : undefined,
       });
     };
+    // Return the verified revision even when the memory plan must stay out of script history.
+    const store = script.source === memoryConsolidate.source && script.manifest.slug === memoryConsolidate.manifest.slug
+      ? undefined : scriptRunStore(this.registry.store, script.manifest, script.revision);
     return runScript(script, input, {
       workflow, reportSpend,
       project: cursorProject(this.registry, project, actor, script),
@@ -257,7 +261,7 @@ export class ScriptService {
         if (timeoutMs <= 0) throw Error("Script deadline exceeded");
         return this.prompt({ ...spec, ...selected }, project, abort, timeoutMs);
       },
-    }, scriptRunStore(this.registry.store, script.manifest, script.revision), signal, runTimeoutMs)
+    }, store, signal, runTimeoutMs)
       .then((record) => ({ ...record, revision: script.revision, sourceHash: script.manifest.sourceHash }));
   }
 

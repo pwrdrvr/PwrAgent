@@ -3,7 +3,10 @@ export const AGENT_MEMORY_NOTE_BYTES = 16 * 1024;
 export const AGENT_MEMORY_NOTE_COUNT = 128;
 export const AGENT_MEMORY_NOTE_ID_PATTERN = "^[a-z0-9][a-z0-9-]{0,63}$";
 
+export type SharedMemoryScope = "role" | "project";
+export type MemoryChange = { file: string; reason: string; beforeBytes: number; afterBytes: number };
 export type AgentMemoryArgs =
+  | { action: "consolidate"; dryRun: boolean; revision?: string }
   | { action: "list" | "read_index" }
   | { action: "write_index"; content: string; revision?: string }
   | { action: "read_note"; noteId: string }
@@ -14,12 +17,13 @@ export type AgentMemoryRequest = {
   backend: import("./normalized-app-server").AppServerBackendKind;
   threadId: string;
   federationTarget?: import("./federation").FederationTarget;
+  scope?: SharedMemoryScope;
   operation: AgentMemoryArgs;
 };
 
 export type AgentMemoryResult =
   | { noteIds: string[] }
-  | { content: string; revision: string; exists: boolean };
+  | { content: string; revision: string; exists: boolean; plan?: { changes: MemoryChange[]; applied: boolean } };
 
 const memoryOpen = [
   "<pwragent-agent-memory>",
@@ -64,5 +68,6 @@ export function stripAgentMemoryChunk(
 
 /** The owner checks the action again before dispatching either grant. */
 export function isAgentMemoryRead(operation: AgentMemoryArgs): boolean {
-  return operation?.action === "list" || operation?.action === "read_index" || operation?.action === "read_note";
+  return (operation?.action === "consolidate" && operation.dryRun === true)
+    || operation?.action === "list" || operation?.action === "read_index" || operation?.action === "read_note";
 }

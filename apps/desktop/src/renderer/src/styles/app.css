@@ -78328,6 +78328,194 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   gap: 8px;
 }
 
+/* Details › Agent › Memory: Thread, Role and Project scopes over one editor
+   each. The scope switch reuses the Settings segmented control. */
+.agent-memory-panel {
+  display: grid;
+  gap: 8px;
+  margin-top: 8px;
+  min-width: 0;
+}
+
+.agent-memory-panel__scope {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.agent-memory-panel__caption {
+  margin: 0;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.agent-memory-panel .agent-memory-editor {
+  margin-top: 0;
+}
+
+/* Pinned and Locked are facts about the note, so they read as a quiet
+   label, not a tinted panel. */
+.agent-memory-editor__marker {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+}
+
+.agent-memory-editor__badge {
+  padding: 1px 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  color: var(--text-primary);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+}
+
+.agent-memory-editor__stale {
+  display: grid;
+  gap: 4px;
+  padding-left: 10px;
+  border-left: 2px solid var(--warning-border);
+}
+
+.agent-memory-editor__stale-title {
+  margin: 0;
+  color: var(--status-warning-text);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.agent-memory-plan {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.agent-memory-plan__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.agent-memory-plan__heading {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.agent-memory-plan__summary {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.agent-memory-plan__changes {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+}
+
+.agent-memory-plan__change {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  padding: 6px 8px;
+}
+
+.agent-memory-plan__change + .agent-memory-plan__change {
+  border-top: 1px solid var(--border-subtle);
+}
+
+.agent-memory-plan__change-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.agent-memory-plan__file {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-memory-plan__bytes {
+  flex: none;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.agent-memory-plan__reason {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.agent-memory-plan__delta {
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.agent-memory-plan__disclosure {
+  justify-self: start;
+}
+
+.agent-memory-plan__index {
+  max-height: 220px;
+  margin: 0;
+  padding: 8px;
+  overflow: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-app);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.agent-memory-plan__index:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.agent-memory-plan__apply {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
+.agent-memory-plan__apply:hover,
+.agent-memory-plan__apply:focus-visible {
+  border-color: var(--accent);
+}
+
+.agent-memory-editor__notice {
+  color: var(--success-text);
+}
+
 /* Settings → AI providers → Auto-compaction. */
 .auto-compaction-rule__summary {
   color: var(--text-secondary);

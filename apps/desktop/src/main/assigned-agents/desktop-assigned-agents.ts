@@ -11,6 +11,7 @@ import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import {
   finalTextFromTerminalNotification, readTurnStatus, turnIdFromTerminalNotification,
 } from "../app-server/backend-registry-notifications";
+import { AssignedMemory } from "./assigned-memory";
 import { assignedAgentStorage } from "../storage/desktop-assigned-agent-storage";
 
 type Outcome = { status: string; text: string; failure?: TaskEdge["failure"] };
@@ -38,7 +39,8 @@ export class DesktopAssignedAgents {
   private readonly lifecycle: AssignedAgentService;
   private readonly shutdown = new AbortController();
 
-  constructor(private readonly host: DesktopBackendRegistry, readonly store = assignedAgentStorage()) {
+  constructor(private readonly host: DesktopBackendRegistry, readonly store = assignedAgentStorage(),
+    private readonly memory = new AssignedMemory()) {
     this.lifecycle = new AssignedAgentService(store);
   }
 
@@ -50,6 +52,12 @@ export class DesktopAssignedAgents {
     const summary = this.host.getCachedThreadSummary(ref);
     const key = summary?.projectKey ?? summary?.linkedDirectories[0]?.path;
     return key && !key.startsWith("directory:") ? "directory:" + key : key;
+  }
+
+  async memoryScopes(ref: TaskThread) {
+    const key = this.project(ref);
+    const cwd = key ? undefined : await this.host.resolveThreadWorkspaceCwd(ref.backend, ref.threadId);
+    return this.memory.scopes(ref, key ?? (cwd && "directory:" + cwd), (slug, project) => this.store.get(slug, project, true));
   }
 
   private async authorize(actor: TaskActor) {
@@ -156,6 +164,7 @@ export class DesktopAssignedAgents {
       },
       run: async (agent, ref) => {
         await this.authorize(actor);
+        await this.memory.bind(ref, agent);
         const messageOrigin = await this.host.buildAgentMessageOrigin(actor);
         const executionMode = await this.host.resolveAgentCallerExecutionMode(ref);
         signal.throwIfAborted();

@@ -2,7 +2,7 @@ import { memo, useCallback, useEffect, useId, useState } from "react";
 import type { AgentMemoryArgs } from "@pwragent/shared/contracts/agent-memory";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
-import { AgentMemoryPanel } from "./AgentMemoryPanel";
+import { AgentMemoryPanel, type AgentMemoryScope } from "./AgentMemoryPanel";
 import { SaveAgentPresetButton } from "./SaveAgentPresetButton";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { copyText } from "../../../lib/copy-text";
@@ -42,12 +42,13 @@ export const DetailsAgentSection = memo(function DetailsAgentSection(props: Deta
   const memoryAccess = props.desktopApi?.accessAgentMemory;
   const { id, source, federation } = props.thread;
   const instanceId = federation?.ref.target.scope === "remote" ? federation.ref.target.instanceId : undefined;
-  const accessMemory = useCallback(async (operation: AgentMemoryArgs) => {
+  const accessMemory = useCallback(async (operation: AgentMemoryArgs, scope: AgentMemoryScope) => {
     if (!memoryAccess) throw new Error("Agent memory is unavailable.");
     return await memoryAccess({
       threadId: id,
       backend: source,
       federationTarget: instanceId ? { scope: "remote", instanceId } : readRendererFederationTarget(),
+      ...(scope === "thread" ? {} : { scope }),
       operation,
     });
   }, [id, instanceId, memoryAccess, source]);
@@ -145,6 +146,7 @@ export const DetailsAgentSection = memo(function DetailsAgentSection(props: Deta
       {memoryAccess && props.thread.agent ? (
         <AgentMemoryPanel key={JSON.stringify([instanceId, source, id])}
           access={accessMemory}
+          projectLabel={formatMemoryProjectLabel(props.thread)}
           canEdit={!federation || federation.capabilities?.includes("turn_control") === true} />
       ) : null}
       {props.thread.agent && props.desktopApi && !instanceId && !readRendererFederationTarget() ? (
@@ -181,6 +183,13 @@ export const DetailsAgentSection = memo(function DetailsAgentSection(props: Deta
     </section>
   );
 });
+
+/** The project a thread shares Project memory with, named as its directory row is. */
+function formatMemoryProjectLabel(thread: NavigationThreadSummary): string | undefined {
+  const label = thread.linkedDirectories[0]?.label;
+  if (label) return label;
+  return thread.projectKey?.replace(/[\\/]+$/u, "").split(/[\\/]/u).pop() || undefined;
+}
 
 /**
  * The execution context, one copyable row per fact: what the Thread info

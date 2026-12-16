@@ -1,5 +1,6 @@
 import { Select } from "../../../components/Select";
-import { useEffect, useId, useState } from "react";
+import { SegmentedControl } from "../../settings/SettingsLayout";
+import { useCallback, useEffect, useId, useState } from "react";
 import {
   AGENT_MEMORY_INDEX_BYTES,
   AGENT_MEMORY_NOTE_BYTES,
@@ -9,28 +10,117 @@ import {
 } from "@pwragent/shared/contracts/agent-memory";
 
 type MemoryDocument = Extract<AgentMemoryResult, { revision: string }>;
+type MemoryPlan = NonNullable<MemoryDocument["plan"]>;
+type MemoryPreview = MemoryDocument & { plan: MemoryPlan };
 
-export function AgentMemoryPanel({ access, canEdit }: {
-  access: (operation: AgentMemoryArgs) => Promise<AgentMemoryResult>;
+/** Thread memory is the default; Role and Project are shared by other Agent threads. */
+export type AgentMemoryScope = "thread" | "role" | "project";
+export type AgentMemoryAccess = (operation: AgentMemoryArgs, scope: AgentMemoryScope) => Promise<AgentMemoryResult>;
+
+const SCOPE_NAMES: Record<AgentMemoryScope, string> = { thread: "Thread", role: "Role", project: "Project" };
+const SCOPES = Object.keys(SCOPE_NAMES) as AgentMemoryScope[];
+
+/**
+ * A note that opens with a pinned or locked marker is kept as written by
+ * consolidation. This mirrors the owner's `protectedMemory` test, which the
+ * renderer cannot import.
+ */
+export function readAgentMemoryNoteMarker(content: string): "pinned" | "locked" | undefined {
+  const match = /^\s*<!--\s*(pinned|locked)\s*-->/iu.exec(content);
+  return match ? match[1].toLowerCase() as "pinned" | "locked" : undefined;
+}
+
+/** The owner rejects a write or an apply whose revision no longer matches the stored files. */
+function isStaleRevision(failure: unknown): boolean {
+  return failure instanceof Error && /memory changed|stale|revision/iu.test(failure.message);
+}
+
+/** The owner names a thread with no assigned role or no project; anything else is shown as sent. */
+function describeUnavailable(scope: AgentMemoryScope, message: string): string {
+  if (scope === "role" && /no assigned role/iu.test(message)) return "This thread was not started from an assigned role.";
+  if (scope === "project" && /no project/iu.test(message)) return "This thread is not linked to a project.";
+  return message;
+}
+
+function describeFailure(failure: unknown, fallback: string): string {
+  return failure instanceof Error && failure.message ? failure.message : fallback;
+}
+
+/** The owner's consolidation reasons, as the operator reads them. An unknown reason shows as sent. */
+const CHANGE_REASONS: Record<string, string> = {
+  duplicate: "Repeats another note",
+  archived: "Not updated recently; summarized in the archive",
+  redacted: "Secrets redacted",
+  shortened: "Trimmed to the note size limit",
+  compacted: "Repeated and overflow lines removed",
+  summarized: "Archived notes summarized",
+};
+
+function formatChangeReason(reason: string): string {
+  return CHANGE_REASONS[reason] ?? reason;
+}
+
+function formatBytes(bytes: number): string {
+  return `${bytes.toLocaleString()} B`;
+}
+
+function formatByteDelta(before: number, after: number): string {
+  const delta = after - before;
+  return delta === 0 ? "No size change" : `${delta < 0 ? "−" : "+"}${formatBytes(Math.abs(delta))}`;
+}
+
+export function AgentMemoryPanel({ access, canEdit, projectLabel }: {
+  access: AgentMemoryAccess;
   canEdit: boolean;
+  /** The project this thread shares Project memory with. */
+  projectLabel?: string;
 }) {
   const [open, setOpen] = useState(false);
-  const [opened, setOpened] = useState(false);
+  const [scope, setScope] = useState<AgentMemoryScope>("thread");
+  // Each visited scope keeps its editor mounted, so a draft survives a scope switch.
+  const [visited, setVisited] = useState<AgentMemoryScope[]>([]);
+
+  const visit = (next: AgentMemoryScope) => {
+    setScope(next);
+    setVisited((current) => current.includes(next) ? current : [...current, next]);
+  };
+
+  const captions: Record<AgentMemoryScope, string> = {
+    thread: "Only this thread reads these notes.",
+    // Role memory belongs to the assigned role definition, not the Agent's display name.
+    role: "Shared across runs of this assigned role.",
+    project: projectLabel ? `Shared by Agent threads in ${projectLabel}.` : "Shared by Agent threads in this project.",
+  };
+
   return (
     <>
       <button className="context-list__action" type="button" aria-expanded={open}
-        onClick={() => { setOpened(true); setOpen(!open); }}>
+        onClick={() => { visit(scope); setOpen(!open); }}>
         {open ? "Hide memory" : "Memory"}
       </button>
-      {opened ? <div hidden={!open}><MemoryEditor access={access} canEdit={canEdit} open={open} /></div> : null}
+      {visited.length ? (
+        <div className="agent-memory-panel" hidden={!open}>
+          <div className="agent-memory-panel__scope">
+            <SegmentedControl label="Memory scope" rovingFocus value={scope} onChange={visit}
+              options={SCOPES.map((value) => ({ value, label: SCOPE_NAMES[value] }))} />
+            <p className="context-list__meta agent-memory-panel__caption">{captions[scope]}</p>
+          </div>
+          {visited.map((entry) => (
+            <div key={entry} hidden={entry !== scope}>
+              <MemoryEditor access={access} scope={entry} canEdit={canEdit} open={open && entry === scope} />
+            </div>
+          ))}
+        </div>
+      ) : null}
     </>
   );
 }
 
-function MemoryEditor({ access, canEdit, open }: {
-  open: boolean;
-  access: (operation: AgentMemoryArgs) => Promise<AgentMemoryResult>;
+function MemoryEditor({ access, scope, canEdit, open }: {
+  access: AgentMemoryAccess;
+  scope: AgentMemoryScope;
   canEdit: boolean;
+  open: boolean;
 }) {
   const [notes, setNotes] = useState<string[]>([]);
   const [selected, setSelected] = useState("");
@@ -41,47 +131,68 @@ function MemoryEditor({ access, canEdit, open }: {
   const [listing, setListing] = useState(false);
   const busy = working || listing;
   const [error, setError] = useState("");
+  const [unavailable, setUnavailable] = useState("");
+  const [attempt, setAttempt] = useState(0);
+  const [stale, setStale] = useState<"file" | "plan">();
+  const [preview, setPreview] = useState<MemoryPreview>();
+  const [showPreviewIndex, setShowPreviewIndex] = useState(false);
+  const [notice, setNotice] = useState("");
   const [confirmDelete, setConfirmDelete] = useState(false);
   const noteNameHintId = useId();
+  const planHeadingId = useId();
+  const previewIndexId = useId();
+  const scoped = useCallback((operation: AgentMemoryArgs) => access(operation, scope), [access, scope]);
+  const shared = scope !== "thread";
+  const scopeName = SCOPE_NAMES[scope];
   const dirty = file !== undefined && draft !== file.content;
   const size = new TextEncoder().encode(draft).byteLength;
   const limit = selected ? AGENT_MEMORY_NOTE_BYTES : AGENT_MEMORY_INDEX_BYTES;
   const newNoteValid = newNote !== undefined && new RegExp(AGENT_MEMORY_NOTE_ID_PATTERN, "u").test(newNote);
+  const marker = selected && file?.exists ? readAgentMemoryNoteMarker(file.content) : undefined;
 
   useEffect(() => {
     let dispose = false;
-    void access({ action: "read_index" }).then((index) => {
+    setBusy(true);
+    setUnavailable("");
+    setError("");
+    void scoped({ action: "read_index" }).then((index) => {
       if (dispose) return;
       if ("content" in index) {
         setFile(index);
         setDraft(index.content);
       }
     }).catch((failure: unknown) => {
-      if (!dispose) setError(failure instanceof Error ? failure.message : "Could not open Agent memory.");
+      if (dispose) return;
+      const message = describeFailure(failure, `Could not open ${scopeName} memory.`);
+      if (shared) setUnavailable(describeUnavailable(scope, message));
+      else setError(message);
     }).finally(() => { if (!dispose) setBusy(false); });
     return () => { dispose = true; };
-  }, [access]);
+  }, [scoped, scope, scopeName, shared, attempt]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || unavailable) return;
     let dispose = false;
     setListing(true);
-    void access({ action: "list" }).then((list) => {
+    void scoped({ action: "list" }).then((list) => {
       if (!dispose && "noteIds" in list) setNotes(list.noteIds);
     }).catch((failure: unknown) => {
-      if (!dispose) setError(failure instanceof Error ? failure.message : "Could not list Agent memory notes.");
+      if (!dispose) setError(describeFailure(failure, "Could not list Agent memory notes."));
     }).finally(() => { if (!dispose) setListing(false); });
     return () => { dispose = true; };
-  }, [access, open]);
+  }, [scoped, open, unavailable]);
 
-  async function run(operation: () => Promise<void>) {
+  async function run(operation: () => Promise<void>, staleKind: "file" | "plan" = "file") {
     setBusy(true);
     setError("");
+    setNotice("");
+    setStale(undefined);
     setConfirmDelete(false);
     try {
       await operation();
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : "Could not access Agent memory.");
+      if (isStaleRevision(failure)) setStale(staleKind);
+      else setError(describeFailure(failure, "Could not access Agent memory."));
     } finally {
       setBusy(false);
     }
@@ -90,8 +201,8 @@ function MemoryEditor({ access, canEdit, open }: {
   async function select(noteId: string, reload = false) {
     await run(async () => {
       const [result, list] = await Promise.all([
-        access(noteId ? { action: "read_note", noteId } : { action: "read_index" }),
-        reload ? access({ action: "list" }) : undefined,
+        scoped(noteId ? { action: "read_note", noteId } : { action: "read_index" }),
+        reload ? scoped({ action: "list" }) : undefined,
       ]);
       if (list && "noteIds" in list) setNotes(list.noteIds);
       if (!("content" in result)) return;
@@ -102,16 +213,25 @@ function MemoryEditor({ access, canEdit, open }: {
     });
   }
 
+  /** Takes the newer revision and leaves the operator's edits in the editor to save or discard. */
+  async function reloadKeepingDraft() {
+    await run(async () => {
+      const result = await scoped(selected ? { action: "read_note", noteId: selected } : { action: "read_index" });
+      if ("content" in result) setFile(result);
+    });
+  }
+
   async function save() {
     if (!file) return;
     await run(async () => {
       const update = { content: draft, revision: file.revision };
-      const result = await access(selected
+      const result = await scoped(selected
         ? { ...update, action: "write_note", noteId: selected }
         : { ...update, action: "write_index" });
       if (!("content" in result)) return;
       setFile(result);
       setDraft(result.content);
+      setPreview(undefined);
       if (selected) setNotes((current) => current.includes(selected) ? current : [...current, selected].sort());
     });
   }
@@ -119,13 +239,56 @@ function MemoryEditor({ access, canEdit, open }: {
   async function remove() {
     if (!file || !selected) return;
     await run(async () => {
-      const result = await access({ action: "delete_note", noteId: selected, revision: file.revision });
+      const result = await scoped({ action: "delete_note", noteId: selected, revision: file.revision });
       if (!("content" in result)) return;
       setNotes((current) => current.filter((note) => note !== selected));
       setFile(result);
       setDraft("");
+      setPreview(undefined);
     });
   }
+
+  async function previewConsolidation() {
+    await run(async () => {
+      const result = await scoped({ action: "consolidate", dryRun: true });
+      if (!("content" in result) || !result.plan) return;
+      setPreview({ ...result, plan: result.plan });
+      setShowPreviewIndex(false);
+    }, "plan");
+  }
+
+  async function applyConsolidation() {
+    if (!preview) return;
+    await run(async () => {
+      const result = await scoped({ action: "consolidate", dryRun: false, revision: preview.revision });
+      const list = await scoped({ action: "list" });
+      if ("noteIds" in list) setNotes(list.noteIds);
+      if (!("content" in result)) return;
+      const changed = result.plan?.changes.length ?? preview.plan.changes.length;
+      setPreview(undefined);
+      setSelected("");
+      setNewNote(undefined);
+      setFile(result);
+      setDraft(result.content);
+      setNotice(`Consolidated ${changed.toLocaleString()} ${changed === 1 ? "file" : "files"}.`);
+    }, "plan");
+  }
+
+  if (unavailable) {
+    return (
+      <div className="agent-memory-editor" aria-busy={busy}>
+        <p className="context-empty">{scopeName} memory is unavailable for this thread.</p>
+        <p className="context-list__meta">{unavailable}</p>
+        <div className="agent-memory-editor__actions">
+          <button className="context-list__action" type="button" disabled={busy}
+            onClick={() => setAttempt((count) => count + 1)}>Try again</button>
+        </div>
+      </div>
+    );
+  }
+
+  const changes = preview?.plan.changes ?? [];
+  const savedBytes = changes.reduce((total, change) => total + change.beforeBytes - change.afterBytes, 0);
 
   return (
     <div className="agent-memory-editor" aria-busy={busy}>
@@ -170,6 +333,14 @@ function MemoryEditor({ access, canEdit, open }: {
           </p>
         </div>
       ) : null}
+      {marker ? (
+        <p className="agent-memory-editor__marker">
+          <span className="agent-memory-editor__badge">{marker === "pinned" ? "Pinned" : "Locked"}</span>
+          <span className="context-list__meta">
+            {marker === "pinned" ? "Consolidation keeps this note." : "Consolidation never changes this note."}
+          </span>
+        </p>
+      ) : null}
       {file ? (
         <>
           <textarea className="agent-memory-editor__text" aria-label={selected || "Index"} rows={8} value={draft} readOnly={busy || !canEdit}
@@ -177,14 +348,26 @@ function MemoryEditor({ access, canEdit, open }: {
           <p className={size > limit ? "context-empty context-empty--error" : "context-list__meta"}>
             {size.toLocaleString()} / {limit.toLocaleString()} bytes
           </p>
+          {stale === "file" ? (
+            <div className="agent-memory-editor__stale" role="alert">
+              <p className="agent-memory-editor__stale-title">This file changed since you opened it.</p>
+              <p className="context-list__meta">Reload takes the newer version. Your edits stay here until you save or discard them.</p>
+              <div className="agent-memory-editor__actions">
+                <button className="context-list__action" type="button" disabled={busy}
+                  onClick={() => void reloadKeepingDraft()}>Reload</button>
+              </div>
+            </div>
+          ) : null}
           {canEdit ? (
             <div className="agent-memory-editor__actions">
               <button className="context-list__action" type="button" disabled={busy || !dirty || size > limit}
                 onClick={() => void save()}>Save</button>
               {dirty ? <button className="context-list__action" type="button" disabled={busy}
                 onClick={() => setDraft(file.content)}>Discard edits</button> : null}
-              <button className="context-list__action" type="button" disabled={busy || dirty}
-                onClick={() => void select(selected, true)}>Reload</button>
+              {stale === "file" ? null : (
+                <button className="context-list__action" type="button" disabled={busy || dirty}
+                  onClick={() => void select(selected, true)}>Reload</button>
+              )}
               {selected && file.exists ? (
                 <button className="context-list__action context-list__action--danger" type="button"
                   disabled={busy || dirty} onClick={() => confirmDelete ? void remove() : setConfirmDelete(true)}>
@@ -195,6 +378,82 @@ function MemoryEditor({ access, canEdit, open }: {
           ) : null}
         </>
       ) : null}
+      {shared && file ? (
+        <section className="agent-memory-plan" aria-labelledby={planHeadingId}>
+          <div className="agent-memory-plan__header">
+            <h4 id={planHeadingId} className="agent-memory-plan__heading">Consolidation</h4>
+            {preview ? null : (
+              <button className="context-list__action" type="button" disabled={busy || dirty}
+                onClick={() => void previewConsolidation()}>Preview</button>
+            )}
+          </div>
+          {preview ? null : (
+            <p className="context-list__meta">
+              {dirty
+                ? "Save or discard your edits to preview consolidation."
+                : `Review how ${scopeName} memory would be merged and trimmed${
+                  canEdit ? " before anything changes" : ""}. Pinned and locked notes stay as written.`}
+            </p>
+          )}
+          {stale === "plan" ? (
+            <div className="agent-memory-editor__stale" role="alert">
+              <p className="agent-memory-editor__stale-title">Memory changed after this preview.</p>
+              <p className="context-list__meta">Preview again to review the current files.</p>
+              <div className="agent-memory-editor__actions">
+                <button className="context-list__action" type="button" disabled={busy}
+                  onClick={() => { setPreview(undefined); void previewConsolidation(); }}>Preview again</button>
+              </div>
+            </div>
+          ) : null}
+          {preview ? (
+            <>
+              <p className="agent-memory-plan__summary" role="status">
+                {changes.length
+                  ? `${changes.length.toLocaleString()} ${changes.length === 1 ? "file" : "files"} would change${
+                    savedBytes > 0 ? ` · ${formatBytes(savedBytes)} smaller` : ""}`
+                  : "Already consolidated. Nothing would change."}
+              </p>
+              {changes.length ? (
+                <ul className="agent-memory-plan__changes" aria-label="Planned changes">
+                  {changes.map((change) => (
+                    <li key={change.file} className="agent-memory-plan__change">
+                      <div className="agent-memory-plan__change-head">
+                        <span className="agent-memory-plan__file">{change.file}</span>
+                        <span className="agent-memory-plan__bytes">
+                          {change.afterBytes === 0
+                            ? "Removed"
+                            : `${formatBytes(change.beforeBytes)} → ${formatBytes(change.afterBytes)}`}
+                        </span>
+                      </div>
+                      <p className="agent-memory-plan__reason">
+                        {formatChangeReason(change.reason)}
+                        <span className="agent-memory-plan__delta"> · {formatByteDelta(change.beforeBytes, change.afterBytes)}</span>
+                      </p>
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+              <button className="context-list__action agent-memory-plan__disclosure" type="button"
+                aria-expanded={showPreviewIndex} aria-controls={previewIndexId}
+                onClick={() => setShowPreviewIndex(!showPreviewIndex)}>
+                {showPreviewIndex ? "Hide new index" : "Show new index"}
+              </button>
+              <pre id={previewIndexId} className="agent-memory-plan__index" hidden={!showPreviewIndex}
+                tabIndex={0} aria-label="Index after consolidation">{preview.content}</pre>
+              <div className="agent-memory-editor__actions">
+                {canEdit ? (
+                  <button className="context-list__action agent-memory-plan__apply" type="button"
+                    disabled={busy || changes.length === 0 || stale === "plan"}
+                    onClick={() => void applyConsolidation()}>Apply</button>
+                ) : null}
+                <button className="context-list__action" type="button" disabled={busy}
+                  onClick={() => { setPreview(undefined); setStale(undefined); }}>Discard preview</button>
+              </div>
+            </>
+          ) : null}
+        </section>
+      ) : null}
+      {notice ? <p className="context-list__meta agent-memory-editor__notice" role="status">{notice}</p> : null}
       {busy && !file ? <p className="context-list__meta" role="status">Loading memory…</p> : null}
       {error ? <p className="context-empty context-empty--error" role="alert">{error}</p> : null}
     </div>

@@ -1,0 +1,245 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import type { AgentMemoryArgs, AgentMemoryResult } from "@pwragent/shared/contracts/agent-memory";
+import { afterEach, expect, it, vi } from "vitest";
+import { AgentMemoryPanel, readAgentMemoryNoteMarker, type AgentMemoryScope } from "../AgentMemoryPanel";
+
+afterEach(cleanup);
+
+const CONFLICT = "Error invoking remote method 'app-server:access-agent-memory': Error: Agent memory changed. Reload this file before saving.";
+
+type Handler = (operation: AgentMemoryArgs, scope: AgentMemoryScope) => AgentMemoryResult | undefined;
+
+/** One owner store per scope; `override` answers first so a test can reject or plan. */
+function createStore(override?: Handler) {
+  const files: Record<AgentMemoryScope, { index: string; revision: string; notes: Record<string, string> }> = {
+    thread: { index: "Thread index", revision: "thread-1", notes: {} },
+    role: { index: "Role index", revision: "role-1", notes: { "deploy-steps": "<!-- pinned -->\nTag, then publish." } },
+    project: { index: "Project index", revision: "project-1", notes: {} },
+  };
+  const access = vi.fn(async (operation: AgentMemoryArgs, scope: AgentMemoryScope): Promise<AgentMemoryResult> => {
+    const answer = override?.(operation, scope);
+    if (answer) return answer;
+    const store = files[scope];
+    switch (operation.action) {
+      case "list":
+        return { noteIds: Object.keys(store.notes) };
+      case "read_index":
+        return { content: store.index, revision: store.revision, exists: true };
+      case "read_note":
+        return { content: store.notes[operation.noteId] ?? "", revision: store.revision, exists: operation.noteId in store.notes };
+      case "write_index":
+        store.index = operation.content;
+        store.revision = `${scope}-${Number(store.revision.split("-")[1]) + 1}`;
+        return { content: store.index, revision: store.revision, exists: true };
+      default:
+        throw new Error(`Unexpected ${operation.action}`);
+    }
+  });
+  return { access, files };
+}
+
+function scopesCalled(access: ReturnType<typeof createStore>["access"]): AgentMemoryScope[] {
+  return access.mock.calls.map(([, scope]) => scope);
+}
+
+async function openMemory(store: ReturnType<typeof createStore>, props: { canEdit?: boolean } = {}) {
+  render(<AgentMemoryPanel access={store.access} canEdit={props.canEdit ?? true}
+    projectLabel="PwrAgnt" />);
+  fireEvent.click(screen.getByRole("button", { name: "Memory" }));
+  return await screen.findByRole("textbox", { name: "Index" }) as HTMLTextAreaElement;
+}
+
+async function switchScope(name: "Thread" | "Role" | "Project") {
+  fireEvent.click(screen.getByRole("radio", { name }));
+  await waitFor(() => expect(screen.getByRole("radio", { name }).getAttribute("aria-checked")).toBe("true"));
+}
+
+it("opens Thread memory untouched by default and keeps each scope's draft across switches", async () => {
+  const store = createStore();
+  const thread = await openMemory(store);
+  expect(thread.value).toBe("Thread index");
+  expect(screen.getByRole("radiogroup", { name: "Memory scope" })).toBeTruthy();
+  expect(screen.getByRole("radio", { name: "Thread" }).getAttribute("aria-checked")).toBe("true");
+  expect(screen.getByText("Only this thread reads these notes.")).toBeTruthy();
+  // Thread memory never asks the owner for a shared scope until the operator picks one.
+  await waitFor(() => expect(scopesCalled(store.access)).toEqual(["thread", "thread"]));
+  expect(screen.queryByRole("heading", { name: "Consolidation" })).toBeNull();
+
+  fireEvent.change(thread, { target: { value: "Thread draft" } });
+  await switchScope("Role");
+  const role = await screen.findByRole("textbox", { name: "Index" }) as HTMLTextAreaElement;
+  await waitFor(() => expect(role.value).toBe("Role index"));
+  expect(screen.getByText("Shared across runs of this assigned role.")).toBeTruthy();
+  expect(store.access).toHaveBeenCalledWith({ action: "read_index" }, "role");
+
+  await switchScope("Project");
+  await waitFor(() => expect((screen.getByRole("textbox", { name: "Index" }) as HTMLTextAreaElement).value).toBe("Project index"));
+  expect(screen.getByText("Shared by Agent threads in PwrAgnt.")).toBeTruthy();
+
+  await switchScope("Thread");
+  expect((screen.getByRole("textbox", { name: "Index" }) as HTMLTextAreaElement).value).toBe("Thread draft");
+  expect(screen.getByRole("button", { name: "Discard edits" })).toBeTruthy();
+});
+
+it("explains an unavailable shared scope and retries it", async () => {
+  let available = false;
+  const store = createStore((operation, scope) => {
+    if (scope === "role") throw new Error("Error invoking remote method: Error: Agent memory: this thread has no assigned role.");
+    if (scope === "project" && !available) throw new Error("Error invoking remote method: Error: Agent memory: this thread has no project.");
+    return undefined;
+  });
+  await openMemory(store);
+  await switchScope("Role");
+  expect(await screen.findByText("Role memory is unavailable for this thread.")).toBeTruthy();
+  expect(screen.getByText("This thread was not started from an assigned role.")).toBeTruthy();
+  await switchScope("Project");
+  expect(await screen.findByText("Project memory is unavailable for this thread.")).toBeTruthy();
+  expect(screen.getByText("This thread is not linked to a project.")).toBeTruthy();
+  expect(screen.queryByRole("textbox", { name: "Index" })).toBeNull();
+  expect(screen.queryByRole("alert")).toBeNull();
+
+  available = true;
+  fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+  await waitFor(() => expect((screen.getByRole("textbox", { name: "Index" }) as HTMLTextAreaElement).value).toBe("Project index"));
+  expect(screen.queryByText("Project memory is unavailable for this thread.")).toBeNull();
+});
+
+const PLAN: AgentMemoryResult = {
+  content: "# Release captain\n- deploy-steps: tag, then publish",
+  revision: "role-snapshot-7",
+  exists: true,
+  plan: {
+    applied: false,
+    changes: [
+      { file: "note-release-notes-draft.md", reason: "duplicate", beforeBytes: 2048, afterBytes: 0 },
+      { file: "index.md", reason: "Dropped links to removed notes", beforeBytes: 1200, afterBytes: 800 },
+    ],
+  },
+};
+
+it("previews consolidation, shows each change, and applies with the preview's revision", async () => {
+  const store = createStore((operation) => {
+    if (operation.action !== "consolidate") return undefined;
+    return operation.dryRun
+      ? PLAN
+      : { content: "Consolidated role index", revision: "role-snapshot-8", exists: true, plan: { ...PLAN.plan!, applied: true } };
+  });
+  await openMemory(store);
+  await switchScope("Role");
+  const role = await screen.findByRole("textbox", { name: "Index" }) as HTMLTextAreaElement;
+  await waitFor(() => expect(role.value).toBe("Role index"));
+
+  const plan = screen.getByRole("region", { name: "Consolidation" });
+  fireEvent.change(role, { target: { value: "Unsaved role edit" } });
+  expect((within(plan).getByRole("button", { name: "Preview" }) as HTMLButtonElement).disabled).toBe(true);
+  expect(within(plan).getByText("Save or discard your edits to preview consolidation.")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Discard edits" }));
+
+  await waitFor(() => expect((within(plan).getByRole("button", { name: "Preview" }) as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(within(plan).getByRole("button", { name: "Preview" }));
+  expect(await within(plan).findByText("2 files would change · 2,448 B smaller")).toBeTruthy();
+  expect(store.access).toHaveBeenCalledWith({ action: "consolidate", dryRun: true }, "role");
+  const changes = within(plan).getAllByRole("listitem");
+  expect(changes.map((item) => item.textContent)).toEqual([
+    "note-release-notes-draft.mdRemovedRepeats another note · −2,048 B",
+    "index.md1,200 B → 800 BDropped links to removed notes · −400 B",
+  ]);
+
+  const disclosure = within(plan).getByRole("button", { name: "Show new index" });
+  expect(disclosure.getAttribute("aria-expanded")).toBe("false");
+  fireEvent.click(disclosure);
+  expect(within(plan).getByLabelText("Index after consolidation").textContent).toBe(PLAN.content);
+
+  fireEvent.click(within(plan).getByRole("button", { name: "Apply" }));
+  expect(await screen.findByText("Consolidated 2 files.")).toBeTruthy();
+  expect(store.access).toHaveBeenCalledWith({ action: "consolidate", dryRun: false, revision: "role-snapshot-7" }, "role");
+  expect((screen.getByRole("textbox", { name: "Index" }) as HTMLTextAreaElement).value).toBe("Consolidated role index");
+  expect(within(plan).queryByRole("button", { name: "Apply" })).toBeNull();
+  expect(scopesCalled(store.access).filter((scope) => scope === "thread")).toHaveLength(2);
+});
+
+it("lets a view-only operator preview consolidation but not apply it", async () => {
+  const store = createStore((operation) => operation.action === "consolidate" ? PLAN : undefined);
+  await openMemory(store, { canEdit: false });
+  await switchScope("Project");
+  const plan = await screen.findByRole("region", { name: "Consolidation" });
+  await waitFor(() => expect((within(plan).getByRole("button", { name: "Preview" }) as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(within(plan).getByRole("button", { name: "Preview" }));
+  expect(await within(plan).findByText("2 files would change · 2,448 B smaller")).toBeTruthy();
+  expect(within(plan).queryByRole("button", { name: "Apply" })).toBeNull();
+  expect(store.access.mock.calls.some(([operation]) => operation.action === "consolidate" && !operation.dryRun)).toBe(false);
+});
+
+it("keeps the operator's edits when a save meets a newer revision, then saves against it", async () => {
+  let conflicts = 1;
+  const store = createStore((operation) => {
+    if (operation.action === "write_index" && conflicts-- > 0) throw new Error(CONFLICT);
+    return undefined;
+  });
+  const thread = await openMemory(store);
+  await waitFor(() => expect((screen.getByRole("button", { name: "Reload" }) as HTMLButtonElement).disabled).toBe(false));
+  store.files.thread.index = "Edited on another machine";
+  store.files.thread.revision = "thread-5";
+  fireEvent.change(thread, { target: { value: "Operator draft" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toContain("This file changed since you opened it.");
+  expect(screen.getAllByRole("button", { name: "Reload" })).toHaveLength(1);
+  fireEvent.click(within(alert).getByRole("button", { name: "Reload" }));
+  await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  expect(thread.value).toBe("Operator draft");
+
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(store.files.thread.index).toBe("Operator draft"));
+  expect(store.access).toHaveBeenCalledWith({ action: "write_index", content: "Operator draft", revision: "thread-5" }, "thread");
+});
+
+it("blocks a stale consolidation and offers a fresh preview", async () => {
+  const store = createStore((operation) => {
+    if (operation.action !== "consolidate") return undefined;
+    if (!operation.dryRun) throw new Error(CONFLICT);
+    return PLAN;
+  });
+  await openMemory(store);
+  await switchScope("Role");
+  const plan = await screen.findByRole("region", { name: "Consolidation" });
+  await waitFor(() => expect((within(plan).getByRole("button", { name: "Preview" }) as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(within(plan).getByRole("button", { name: "Preview" }));
+  fireEvent.click(await within(plan).findByRole("button", { name: "Apply" }));
+
+  const alert = await within(plan).findByRole("alert");
+  expect(alert.textContent).toContain("Memory changed after this preview.");
+  expect((within(plan).getByRole("button", { name: "Apply" }) as HTMLButtonElement).disabled).toBe(true);
+  const previews = () => store.access.mock.calls.filter(([operation]) => operation.action === "consolidate" && operation.dryRun).length;
+  expect(previews()).toBe(1);
+  fireEvent.click(within(alert).getByRole("button", { name: "Preview again" }));
+  await waitFor(() => expect(previews()).toBe(2));
+  await waitFor(() => expect(within(plan).queryByRole("alert")).toBeNull());
+  expect((within(plan).getByRole("button", { name: "Apply" }) as HTMLButtonElement).disabled).toBe(false);
+});
+
+it("marks a pinned note that consolidation keeps", async () => {
+  const store = createStore();
+  await openMemory(store);
+  await switchScope("Role");
+  const picker = screen.getByRole("combobox", { name: "File" }) as HTMLButtonElement;
+  await waitFor(() => expect(picker.disabled).toBe(false));
+  fireEvent.keyDown(picker, { key: "ArrowDown" });
+  fireEvent.click(screen.getByRole("option", { name: "deploy-steps" }));
+  await waitFor(() => expect((screen.getByRole("textbox", { name: "deploy-steps" }) as HTMLTextAreaElement).value)
+    .toBe("<!-- pinned -->\nTag, then publish."));
+  expect(screen.getByText("Pinned")).toBeTruthy();
+  expect(screen.getByText("Consolidation keeps this note.")).toBeTruthy();
+});
+
+it("reads a pinned or locked marker only where the owner's consolidation honours it", () => {
+  expect(readAgentMemoryNoteMarker("<!-- pinned -->\nbody")).toBe("pinned");
+  expect(readAgentMemoryNoteMarker("<!-- locked -->\r\nbody")).toBe("locked");
+  expect(readAgentMemoryNoteMarker("<!-- locked -->")).toBe("locked");
+  expect(readAgentMemoryNoteMarker("  <!--PINNED-->\nbody")).toBe("pinned");
+  expect(readAgentMemoryNoteMarker("\n<!-- locked -->\nbody")).toBe("locked");
+  expect(readAgentMemoryNoteMarker("body\n<!-- pinned -->")).toBeUndefined();
+  expect(readAgentMemoryNoteMarker("<!-- pinned: release -->\nbody")).toBeUndefined();
+});
