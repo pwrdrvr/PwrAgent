@@ -95,6 +95,50 @@ function ThreadView(props: Omit<ThreadViewProps, "terminals">): ReactElement {
   );
 }
 
+it("recalls a remote thread's sent prompt when the viewer journal is empty", async () => {
+  const threadId = "thread-remote-recall";
+  const selectedThread: NavigationThreadSummary = {
+    ...buildTimestampTargetThread(threadId, "Release stats"),
+    federation: {
+      instanceLabel: "Owner",
+      ref: { backend: "codex", threadId, target: { scope: "remote", instanceId: "peer" } },
+    },
+  };
+  const entries: AppServerThreadEntry[] = [
+    { type: "message", id: "prompt", role: "user", text: "how about now" },
+    { type: "message", id: "reply", role: "assistant", text: "The release is ready." },
+    { type: "message", id: "images", role: "user", text: "", parts: [
+      { type: "image", alt: "Inline screenshot", url: "data:image/png;base64,AQID" },
+      { type: "image", alt: "Owner file", url: "pwragent-image://file/%2Fprivate%2Fimage.png" },
+    ] },
+    { type: "message", id: "optimistic-prompt", role: "user", text: "Pending delivery" },
+  ];
+  render(
+    <ThreadView
+      addOptimisticUserMessage={() => "optimistic-1"}
+      backends={[]}
+      clearPendingRequest={() => undefined}
+      composerDisabled={false}
+      desktopApi={{}}
+      loading={false}
+      loadingMore={false}
+      messageCount={entries.length}
+      onLoadOlder={async () => undefined}
+      removeOptimisticMessage={() => undefined}
+      selectedThread={selectedThread}
+      skills={[]}
+      transcriptEntries={entries}
+    />,
+  );
+  const input = screen.getByLabelText("Reply");
+  fireEvent.keyDown(input, { key: "ArrowUp" });
+  await waitFor(() => expect(screen.getByRole("button", { name: "Remove Inline screenshot" })).toBeInTheDocument());
+  expect(screen.queryByRole("button", { name: "Remove Owner file" })).toBeNull();
+  expect(input.textContent).toBe("");
+  fireEvent.keyDown(input, { key: "ArrowUp" });
+  await waitFor(() => expect(input).toHaveTextContent("how about now"));
+});
+
 function buildTimestampPricingLine(params: {
   createdAt: number;
   threadId: string;

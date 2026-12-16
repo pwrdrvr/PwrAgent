@@ -5,6 +5,7 @@ import {
   buildCodexModelProviderConfigOverrides,
   buildCodexModelProviderShellEnvOverrides,
   codexModelProviderApiKeyEnv,
+  codexModelProviderPrivateEnvNames,
   filterProvidersForHarness,
   type CodexModelProviderSettings,
 } from "@pwragent/shared/codex-model-providers";
@@ -47,9 +48,10 @@ export function buildCodexClientArgs(
   const providerIdsWithKeys = new Set(codexProviders
     .filter((provider) => env?.[codexModelProviderApiKeyEnv(provider.id)])
     .map((provider) => provider.id));
+  const hasEnv = (name: string) => Boolean(env?.[name]);
   const args = [
     // Provider tables first, so an operator's own override still wins.
-    ...buildCodexModelProviderConfigOverrides(codexProviders, providerIdsWithKeys)
+    ...buildCodexModelProviderConfigOverrides(codexProviders, providerIdsWithKeys, hasEnv)
       .flatMap((override) => ["-c", override]),
     ...validateCodexConfigOverrides(configOverrides).flatMap((override) => {
       if (policy && isOutpostManagedConfigKey(override.slice(0, override.indexOf("=")))) {
@@ -89,9 +91,12 @@ export function buildCodexClientArgs(
       `shell_environment_policy.set.CODEX_HOME=${formatTomlString(codexHome)}`,
     );
   }
-  // Last, so no operator override can hand a provider key to model commands.
-  args.push(...buildCodexModelProviderShellEnvOverrides(providerIdsWithKeys)
-    .flatMap((override) => ["-c", override]));
+  // Last, so no operator override can hand a provider key or gateway header
+  // value to model commands.
+  args.push(...buildCodexModelProviderShellEnvOverrides(
+    providerIdsWithKeys,
+    codexModelProviderPrivateEnvNames(codexProviders, providerIdsWithKeys, hasEnv),
+  ).flatMap((override) => ["-c", override]));
   return args;
 }
 

@@ -102,6 +102,12 @@ import { ThinkingScanner } from "./ThinkingScanner";
 import { agentCommandPreview } from "./BackgroundTerminalsView";
 import type { AgentCommandsStatus, ThreadViewportState } from "../../lib/useThreadSessionState";
 import { PendingApprovalCard } from "./PendingApprovalCard";
+import {
+  type PlanFeedbackDraft,
+  type PlanFeedbackDrafts,
+  type TranscriptPlanReviewHandlers,
+} from "./plan-review";
+import { usePlanReviews } from "./usePlanReviews";
 import { PendingQuestionnaire } from "./PendingQuestionnaire";
 import { TranscriptQuotePopover } from "./TranscriptQuotePopover";
 import { useQuoteTargetForThread } from "../composer/composer-quote-targets";
@@ -304,6 +310,8 @@ type TranscriptListProps = {
   onExpandedWorkPhaseGroupIdsChange?: (groupIds: string[]) => void;
   onViewportChange?: (viewport?: ThreadViewportState) => void;
   onRespondToPendingRequest?: (action: PendingRequestAction) => Promise<void>;
+  /** Approve, Request changes and Save for proposed plans. */
+  planReview?: TranscriptPlanReviewHandlers;
   onPendingMcpInteractionChange?: (state: PendingMcpInteractionState) => void;
   onSubmitPendingMcpInteraction?: (
     state: PendingMcpInteractionState,
@@ -660,6 +668,22 @@ export function TranscriptList(props: TranscriptListProps) {
   const [draftValues] = useState(() => new Map<string, AsyncQuestionDraft[]>());
   const questionDrafts = useMemo(() => ({ scope: threadScope, values: draftValues }), [threadScope, draftValues]);
   const [highlightedMessageId, setHighlightedMessageId] = useState<string>();
+  const [planDraftValues] = useState(() => new Map<string, PlanFeedbackDraft>());
+  const planFeedbackDrafts = useMemo<PlanFeedbackDrafts>(() => ({
+    read: (planId) => planDraftValues.get(`${threadScope}\0${planId}`),
+    write: (planId, draft) => {
+      const key = `${threadScope}\0${planId}`;
+      if (draft) planDraftValues.set(key, draft);
+      else planDraftValues.delete(key);
+    },
+  }), [planDraftValues, threadScope]);
+  const planReviewFor = usePlanReviews({
+    threadScope,
+    entries: props.entries,
+    threadRunning: props.activeTurnId !== undefined || Boolean(props.pendingStatusText),
+    hasPendingRequest: Boolean(props.pendingRequest || props.pendingUserInput || props.pendingMcpInteraction),
+    handlers: props.planReview,
+  });
   const isGluedToBottomRef = useRef(true);
   // An explicit request for the latest message (the button, End, or a reglue
   // after sending) holds the bottom until the reader's next input, or until
@@ -1545,6 +1569,9 @@ export function TranscriptList(props: TranscriptListProps) {
           directoryPaths={stableDirectoryPaths}
           entry={item.entry}
           fileViewerContext={props.fileViewerContext}
+          review={planReviewFor(item.entry)}
+          feedbackDrafts={planFeedbackDrafts}
+          onSave={props.planReview?.onSave}
           threadLinkSource={transcriptEntryLinkSource(item.entry.id, props.threadLinkSource, pendingLinkSource)}
         />
       ) : item.entry.type === "reasoning" ? (
@@ -1643,6 +1670,7 @@ export function TranscriptList(props: TranscriptListProps) {
     undoableRewind, rewindUndo, rewindMessageIds, onOpenRewind, rewindDisabledReason,
     openRewindMessageId, rewindConfirmation, forkControlFor, onForkFromHere, forkBusyMessageId,
     unreadBoundaryRowId,
+    planReviewFor, planFeedbackDrafts, props.planReview?.onSave,
   ]);
   const committedReadingRowIds = useRef<readonly string[]>([]);
   const captureSnapshot = useCallback((): ScrollSnapshot | undefined => {

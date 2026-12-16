@@ -13,6 +13,10 @@
 //   OpenCode's `{env:PWRAGENT_OPENCODE_PROVIDER_<ID>_API_KEY}` placeholder,
 //   and the actual secret values are injected only into the child process's
 //   ephemeral launch environment.
+// - Gateway header values (PWR-290) follow the same rule: each one rides in
+//   its own `PWRAGENT_OPENCODE_PROVIDER_<ID>_HEADER_<n>` variable, named in
+//   `options.headers` as `{env:...}`. Query parameters are not secret and
+//   go in `options.queryParams` as written.
 // - The staged `opencode.json` lives in an OS temp directory (`0o700`) owned
 //   by the ACP transport and removed when the transport closes.
 
@@ -42,6 +46,10 @@ import type {
   OpenCodeModelProviderCatalogState,
   OpenCodeSkippedVaultKey,
 } from "@pwragent/shared/contracts/backend";
+import {
+  isCodexProviderAuthorizationHeader,
+  type CodexProviderGatewayRequest,
+} from "@pwragent/shared/codex-provider-gateway";
 import { formatOpenCodeProviderLabel } from "@pwragent/shared/opencode-providers";
 import { buildOpenCodeSessionPluginSource, OPENCODE_SESSION_PLUGIN_FILENAME } from "./opencode-session-plugin.js";
 
@@ -208,6 +216,10 @@ export type OpenCodeProviderEntryConfig = {
   options: {
     baseURL: string;
     apiKey?: string;
+    /** Gateway headers, each value an `{env:...}` placeholder. */
+    headers?: Record<string, string>;
+    /** Gateway query parameters, which are not secret. */
+    queryParams?: Record<string, string>;
   };
   models: Record<string, OpenCodeModelConfig>;
 };
@@ -270,6 +282,11 @@ export type BuildOpenCodeProviderConfigInput = {
    * when the operator set none.
    */
   localContextWindows?: Readonly<Record<string, number>>;
+  /**
+   * Each provider's gateway headers and query parameters, by provider id,
+   * with header values resolved as PwrAgent's own requests send them.
+   */
+  gateways?: Readonly<Record<string, CodexProviderGatewayRequest | undefined>>;
 };
 
 /**
@@ -328,6 +345,69 @@ function allocateUniqueEnvVar(
       return candidate;
     }
   }
+}
+
+/**
+ * The text an `{env:NAME}` placeholder's variable must hold. OpenCode
+ * substitutes it into the raw config text before parsing the JSON, then
+ * expands any `{file:...}` the result contains, so the value goes in as the
+ * body of a JSON string with every `{` escaped: it parses back to itself and
+ * can never open another placeholder.
+ */
+function openCodeEnvText(value: string): string {
+  return JSON.stringify(value).slice(1, -1).replace(/\{/gu, "\\u007b");
+}
+
+/** A variable for one gateway header or query value, unique across this config. */
+function allocateGatewayEnvVar(
+  providerId: string,
+  kind: "HEADER" | "QUERY",
+  index: number,
+  usedEnvVars: Set<string>,
+): string {
+  const base = `PWRAGENT_OPENCODE_PROVIDER_${providerId.toUpperCase().replace(/[^A-Z0-9]/g, "_")}_${kind}_${index}`;
+  let candidate = base;
+  for (let suffix = 2; usedEnvVars.has(candidate); suffix += 1) candidate = `${base}_${suffix}`;
+  usedEnvVars.add(candidate);
+  return candidate;
+}
+
+/**
+ * A provider's gateway settings in OpenCode's form: header values move to
+ * `env` and the options name them, so no value reaches the staged file.
+ */
+function openCodeGatewayOptions(
+  providerId: string,
+  gateway: CodexProviderGatewayRequest | undefined,
+  env: Record<string, string>,
+  usedEnvVars: Set<string>,
+  hasOwnKey: boolean,
+): Pick<OpenCodeProviderEntryConfig["options"], "headers" | "queryParams"> {
+  if (!gateway) return {};
+  const headers: Record<string, string> = {};
+  Object.entries(gateway.headers).forEach(([name, value], index) => {
+    // The provider's own key is already its Authorization header.
+    if (!value || (hasOwnKey && isCodexProviderAuthorizationHeader({ name }))) return;
+    const envVar = allocateGatewayEnvVar(providerId, "HEADER", index, usedEnvVars);
+    setOwnProperty(env, envVar, openCodeEnvText(value));
+    setOwnProperty(headers, name, `{env:${envVar}}`);
+  });
+  const queryParams: Record<string, string> = {};
+  gateway.query.forEach(([name, value], index) => {
+    // A literal `{env:...}` or `{file:...}` here would be expanded by
+    // OpenCode, so such a value travels by variable too.
+    if (!value.includes("{")) {
+      setOwnProperty(queryParams, name, value);
+      return;
+    }
+    const envVar = allocateGatewayEnvVar(providerId, "QUERY", index, usedEnvVars);
+    setOwnProperty(env, envVar, openCodeEnvText(value));
+    setOwnProperty(queryParams, name, `{env:${envVar}}`);
+  });
+  return {
+    ...(Object.keys(headers).length > 0 ? { headers } : {}),
+    ...(Object.keys(queryParams).length > 0 ? { queryParams } : {}),
+  };
 }
 
 function normalizeProviderStem(base: string): string {
@@ -591,7 +671,7 @@ export function buildOpenCodeProviderConfig(
     let apiKeyPlaceholder: string | undefined;
     if (secret) {
       const envVar = allocateUniqueEnvVar(id, usedEnvVars, nextEnvSuffixByBase);
-      setOwnProperty(env, envVar, secret);
+      setOwnProperty(env, envVar, openCodeEnvText(secret));
       apiKeyPlaceholder = `{env:${envVar}}`;
     }
 
@@ -601,6 +681,13 @@ export function buildOpenCodeProviderConfig(
       options: {
         baseURL: baseUrl,
         ...(apiKeyPlaceholder ? { apiKey: apiKeyPlaceholder } : {}),
+        ...openCodeGatewayOptions(
+          id,
+          input.gateways && Object.hasOwn(input.gateways, id) ? input.gateways[id] : undefined,
+          env,
+          usedEnvVars,
+          Boolean(apiKeyPlaceholder),
+        ),
       },
       models: buildProviderModels(provider, readOwnNumber(input.localContextWindows, id)),
     });
@@ -632,7 +719,7 @@ export function buildOpenCodeProviderConfig(
     if (local) servesLocalProvider = true;
 
     const envVar = allocateUniqueEnvVar(id, usedEnvVars, nextEnvSuffixByBase);
-    setOwnProperty(env, envVar, secret);
+    setOwnProperty(env, envVar, openCodeEnvText(secret));
 
     setOwnProperty(providerMap, id, {
       name: entry.record.name.trim() || target.defaultName,
@@ -760,6 +847,10 @@ export type OpenCodeSettingsProviderSource = {
     coveredBaseUrls?: readonly string[],
     options?: { onlyProviderIds?: readonly string[] },
   ): Promise<OpenCodeVaultProviderInput[]>;
+  /** Gateway headers and query parameters by provider id, values resolved. */
+  resolveCodexProviderGateways?(
+    providers: readonly CodexModelProviderSettings[],
+  ): Promise<Record<string, CodexProviderGatewayRequest>>;
 };
 
 /**
@@ -779,11 +870,12 @@ export async function resolveOpenCodeRuntimeConfigFromSettings(
   const coveredBaseUrls = openCodeProviders.map((provider) => provider.baseUrl);
   const vaultEntriesRead = source.resolveEligibleOpenCodeVaultEntries?.(coveredBaseUrls).catch(() => [])
     ?? Promise.resolve([]);
-  const [providerKeys, vaultEntries, providerWindows, vaultWindows] = await Promise.all([
+  const [providerKeys, vaultEntries, providerWindows, vaultWindows, gateways] = await Promise.all([
     source.resolveCodexModelProviderKeys().catch(() => ({})),
     vaultEntriesRead,
     probeLocalContextWindows(openCodeProviders, options?.probeLocalContextWindow),
     vaultEntriesRead.then((entries) => probeLocalVaultContextWindows(entries, options?.probeLocalContextWindow)),
+    source.resolveCodexProviderGateways?.(openCodeProviders).catch(() => ({})) ?? Promise.resolve({}),
   ]);
   return buildOpenCodeProviderConfig({
     providers,
@@ -791,6 +883,7 @@ export async function resolveOpenCodeRuntimeConfigFromSettings(
     vaultEntries,
     // Vault ids never repeat a configured provider's id.
     localContextWindows: { ...providerWindows, ...vaultWindows },
+    gateways,
   });
 }
 

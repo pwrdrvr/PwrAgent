@@ -1,4 +1,5 @@
 {
+  "composer-short-draft-finalization": {"commits": 2, "note": "Clearing one short draft commits its final journal entry and removes the live draft in a second commit.", "observedWalBytes": 32960, "rowsChanged": 2, "statements": 2},
   "corrections-drafted": {"commits": 15, "note": "Two reviewed targets in one Dreaming batch", "observedWalBytes": 230720, "rowsChanged": 27, "statements": 29},
   "corrections-settled": {"commits": 2, "note": "One adoption and one dismissal", "observedWalBytes": 32960, "rowsChanged": 2, "statements": 2},
   "corrections-idle": {"commits": 0, "note": "Rescan after adoption and dismissal", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},

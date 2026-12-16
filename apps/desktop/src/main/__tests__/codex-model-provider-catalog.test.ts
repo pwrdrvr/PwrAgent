@@ -127,6 +127,26 @@ describe("CodexModelProviderCatalog catalogs", () => {
     }
   });
 
+  // Counterexample: a key saved before named keys sat beside a hand-edited
+  // Authorization header, and fetch merged both into one header value.
+  it("sends a provider's own key alone as its Authorization, leaving out a gateway Authorization", async () => {
+    const sent: Array<[string, string][]> = [];
+    const catalog = new CodexModelProviderCatalog({
+      resolveProviders: () => [{ ...mathos, headers: [{ name: "Authorization", source: "value", value: "Bearer gateway" }] }],
+      resolveKeys: async () => ({ mathos: "mathos-key" }),
+      resolveGateway: async () => ({ headers: { Authorization: "Bearer gateway", "X-Team": "tools" }, query: [] }),
+      fetch: async (_input: string, init?: RequestInit) => {
+        sent.push([...new Headers(init?.headers as Record<string, string>).entries()]);
+        return new Response(JSON.stringify({ data: [{ id: "m" }] }), { status: 200 });
+      },
+    });
+    await catalog.listModelOptions();
+    expect(sent.length).toBeGreaterThan(0);
+    for (const headers of sent) {
+      expect(Object.fromEntries(headers)).toMatchObject({ authorization: "Bearer mathos-key", "x-team": "tools" });
+    }
+  });
+
   it("reports a failed read truthfully, keeps the listed models, and never returns the key", async () => {
     const { fetch } = fakeFetch([
       { baseUrl: mathos.baseUrl, status: 401, errorMessage: "Incorrect API key provided: sk-live-ABCDEFGH1234. Check it." },

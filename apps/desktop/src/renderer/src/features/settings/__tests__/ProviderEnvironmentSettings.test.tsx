@@ -5,7 +5,7 @@ import type { DesktopApiKeySnapshotEntry } from "@pwragent/shared/api-keys";
 import type { DesktopSettingsSnapshot } from "@pwragent/shared/contracts/settings";
 import type { ProviderEnvOverlay, ProviderEnvOverlays } from "@pwragent/shared/provider-env-overlays";
 import { chooseSelectOption } from "../../../test/select";
-import { ProviderEnvironmentSettings } from "../ProviderEnvironmentSettings";
+import { ProviderEnvironmentSettings, providerEnvRowProblems } from "../ProviderEnvironmentSettings";
 
 afterEach(() => {
   cleanup();
@@ -168,5 +168,26 @@ describe("ProviderEnvironmentSettings", () => {
     expect(onSave.mock.calls[0][0].customModels).toEqual([
       { id: "claude-opus-4-1@20250805", label: "Opus 4.1 · Vertex", contextWindow: 200000 },
     ]);
+  });
+});
+
+describe("providerEnvRowProblems work", () => {
+  // The editor recomputes row problems on every render; each vault row used
+  // to scan every row for the base URL and every key for its own.
+  it.each([8, 16, 32])("reads %i rows a fixed number of times each", (count) => {
+    let reads = 0;
+    const rows = Array.from({ length: count }, (_, index) => ({
+      name: `ROW${index}_TOKEN`,
+      value: { kind: "secretRef" as const, apiKeyId: `ak_${String(index).padStart(10, "0")}` },
+    }));
+    const env = new Proxy(rows, {
+      get(target, property, receiver) {
+        if (typeof property === "string" && /^\d+$/.test(property)) reads++;
+        return Reflect.get(target, property, receiver);
+      },
+    });
+    const keys = rows.map((row) => ({ ...BEDROCK_KEY, id: row.value.apiKeyId }));
+    providerEnvRowProblems("claude", { env, customModels: [] }, keys);
+    expect(reads).toBeLessThanOrEqual(12 * count);
   });
 });

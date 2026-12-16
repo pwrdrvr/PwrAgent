@@ -79,6 +79,22 @@ import {
   isValidCodexModelProviderId,
   type CodexModelProviderSettings,
 } from "@pwragent/shared/codex-model-providers";
+import {
+  ensureCodexHomeOverlay,
+  inspectCodexHomeOverlay,
+  isSharedCodexHome,
+  nodeCodexHomeOverlayFs,
+  removeCodexHomeOverlay,
+  type CodexHomeOverlayFs,
+  type CodexHomeOverlayResult,
+} from "./codex-home-overlay";
+import {
+  codexProviderHeaderEnv,
+  codexProviderHeaderEnvNames,
+  codexProviderHeaderEnvValue,
+  type CodexProviderGatewayRequest,
+  type CodexProviderHeader,
+} from "@pwragent/shared/codex-provider-gateway";
 import { mergeOutpostProviders } from "./outpost-model-providers";
 import {
   isValidOutpostModelProxyId,
@@ -143,6 +159,8 @@ import type {
   DesktopTelegramPairingGrants,
   DesktopTelegramConnection,
   SaveTelegramConnectionRequest,
+  DesktopCodexAuthOverlayProfileStatus,
+  DesktopCodexAuthProfileCandidate,
   DesktopCodexAuthProfileDiscoverySnapshot,
   DesktopCodexCandidateSource,
   DesktopCodexDiscoverySnapshot,
@@ -385,6 +403,7 @@ import {
   discoverCodexAuthProfiles,
   readCommandVersion,
   resolveCodexHomeForProfile,
+  resolveDefaultCodexHome,
   type ResolvedCodexCommandCandidate,
 } from "@pwrdrvr/codex-discovery";
 import { discoverDesktopApplications, withApplicationIcons } from "./application-discovery";
@@ -458,7 +477,9 @@ import type { ProviderEnvOverlay } from "@pwragent/shared/provider-env-overlays"
 import {
   providerEnvOverlayRevision,
   resolveProviderEnvOverlay,
+  wholeProviderEnvOverlay,
   type ProviderEnvOverlayResolution,
+  type ResolvedProviderEnvOverlay,
 } from "./provider-env-overlay-resolver";
 import type {
   ManagedCodexCheckMode,
@@ -503,6 +524,8 @@ function normalizeCodexProfilesSnapshot(
 }
 
 type DesktopSettingsServiceOptions = {
+  /** Filesystem for shared-history links; tests inject an in-memory one. */
+  codexHomeOverlayFs?: CodexHomeOverlayFs;
   telegramPairingStorage?: Pick<MessagingPairingStorage, "readTelegramGrants" | "dismissTelegramGrantWarning">;
   reserveTelegramConnectionId?: (attempt: string, proposedId: string) => string;
   releaseTelegramConnectionId?: (attempt: string, id: string) => void;
@@ -579,6 +602,13 @@ export type ManagedCodexSelectionChange = {
   enabled: boolean;
   reason: "availability" | "update";
   runtime?: ManagedCodexRuntime;
+};
+
+/** Reads shared while resolving several providers' gateway headers. */
+type GatewayResolution = {
+  /** Vault secrets by API key id. */
+  secrets: Map<string, string | undefined>;
+  spawnEnv?: NodeJS.ProcessEnv;
 };
 
 type ConfigReadResult = {
@@ -863,6 +893,8 @@ export class DesktopSettingsService {
     snapshot: Promise<DesktopApplicationsSnapshot>;
   };
   private codexProfiles: DesktopCodexAuthProfileDiscoverySnapshot;
+  /** The last failed shared-history pass per Codex home, shown in Settings. */
+  private readonly codexAuthOverlayErrors = new Map<string, string>();
   private managedCodexError?: string;
   private readonly codexDiscoveryCoordinator: Pick<
     CodexDiscoveryCoordinator,
@@ -2053,6 +2085,12 @@ export class DesktopSettingsService {
           ...(codexVersionAdvisory ? { versionAdvisory: codexVersionAdvisory } : {}),
           discovery: codexDiscovery,
           profiles: codexProfiles,
+          authOverlay: this.resolveConfigBoolean(config.models?.codex?.authOverlay, false),
+          // Settings shows each home's links only while shared history is
+          // on; off, no Settings read (startup's included) touches the homes.
+          authOverlayStatus: config.models?.codex?.authOverlay === true
+            ? await this.readCodexAuthOverlayStatus(codexProfiles)
+            : [],
         },
       },
       acpAgents: {
@@ -2404,6 +2442,83 @@ export class DesktopSettingsService {
       if (codexAuthState.isBlocked(profile.codexHome)) profile.authenticationRequired = true;
     }
     return snapshot;
+  }
+
+  private codexSharedHome(): string | undefined {
+    return this.codexProfiles.profiles.find((profile) => profile.source === "default")?.codexHome
+      || resolveDefaultCodexHome({ env: this.env });
+  }
+
+  /** Auth-profile homes that can link to the shared home: they exist and are not it. */
+  private codexOverlayHomes(
+    profiles: DesktopCodexAuthProfileDiscoverySnapshot = this.codexProfiles,
+  ): DesktopCodexAuthProfileCandidate[] {
+    const shared = this.codexSharedHome();
+    if (!shared) return [];
+    return profiles.profiles.filter((profile) =>
+      profile.source !== "default"
+      && profile.exists
+      && profile.codexHome
+      && !isSharedCodexHome(profile.codexHome, shared, process.platform));
+  }
+
+  private recordCodexAuthOverlayResult(codexHome: string, result: CodexHomeOverlayResult): void {
+    if (result.error) {
+      this.codexAuthOverlayErrors.set(codexHome, result.error);
+      settingsLog.warn("codex shared history pass failed", { codexHome, error: result.error });
+    } else {
+      this.codexAuthOverlayErrors.delete(codexHome);
+    }
+  }
+
+  /**
+   * Before a Codex launch: when shared history is on, link the active
+   * auth-profile home's history folders to the default home. A failed pass
+   * undoes itself and Codex runs on the profile's own folders.
+   */
+  async prepareCodexHomeOverlay(): Promise<void> {
+    if (this.readModelsConfig().codex?.authOverlay !== true) return;
+    const shared = this.codexSharedHome();
+    const home = this.startupCodexHome;
+    if (!shared || !home || isSharedCodexHome(home, shared, process.platform)) return;
+    const result = await ensureCodexHomeOverlay({
+      overlayHome: home,
+      sharedHome: shared,
+      fs: this.options.codexHomeOverlayFs ?? nodeCodexHomeOverlayFs,
+    });
+    this.recordCodexAuthOverlayResult(home, result);
+  }
+
+  /** Turning shared history on links every auth-profile home; off removes only PwrAgent's links. */
+  private async applyCodexAuthOverlaySetting(enabled: boolean): Promise<void> {
+    const shared = this.codexSharedHome();
+    if (!shared) return;
+    const fs = this.options.codexHomeOverlayFs ?? nodeCodexHomeOverlayFs;
+    for (const profile of this.codexOverlayHomes()) {
+      const options = { overlayHome: profile.codexHome, sharedHome: shared, fs };
+      const result = enabled ? await ensureCodexHomeOverlay(options) : await removeCodexHomeOverlay(options);
+      this.recordCodexAuthOverlayResult(profile.codexHome, result);
+    }
+  }
+
+  private async readCodexAuthOverlayStatus(
+    profiles: DesktopCodexAuthProfileDiscoverySnapshot,
+  ): Promise<DesktopCodexAuthOverlayProfileStatus[]> {
+    const shared = this.codexSharedHome();
+    if (!shared) return [];
+    const fs = this.options.codexHomeOverlayFs ?? nodeCodexHomeOverlayFs;
+    return await Promise.all(this.codexOverlayHomes(profiles).map(async (profile) => {
+      const error = this.codexAuthOverlayErrors.get(profile.codexHome);
+      const entries = await inspectCodexHomeOverlay({ overlayHome: profile.codexHome, sharedHome: shared, fs })
+        .catch(() => []);
+      return {
+        profile: profile.name,
+        displayName: profile.displayName,
+        codexHome: profile.codexHome,
+        entries,
+        ...(error ? { error } : {}),
+      };
+    }));
   }
 
   // Applications discovery is config-independent (depends only on this.env
@@ -3145,6 +3260,9 @@ export class DesktopSettingsService {
     const update = await this.configStore.write(patch, CONFIG_DOMAIN_KEYS);
     if (patch.models?.codex?.providers !== undefined) {
       this.emitCodexModelProviderKeysChanged();
+    }
+    if (patch.models?.codex?.authOverlay !== undefined) {
+      await this.applyCodexAuthOverlaySetting(patch.models.codex.authOverlay);
     }
     if (patch.federation?.outpostModelProxies !== undefined) {
       const validIds = new Set(this.resolveOutpostModelProxies().flatMap((entry) =>
@@ -4639,6 +4757,17 @@ export class DesktopSettingsService {
     });
   }
 
+  /**
+   * The rows a Settings check of the agent applies: all of them, or none
+   * when a vault key cannot be used, so the check reaches the same endpoint
+   * and account as the agent's turns.
+   */
+  async resolveCheckProviderEnvOverlay(backend: string): Promise<ResolvedProviderEnvOverlay | undefined> {
+    return wholeProviderEnvOverlay(await this.resolveProviderEnvOverlay(backend), (problems) => {
+      settingsLog.warn("provider_env_rows_skipped_for_check", { backend, problems });
+    });
+  }
+
   /** Changes whenever a backend's launch environment would; holds no secret. */
   providerEnvOverlayRevision(backend: string): string | undefined {
     return providerEnvOverlayRevision(this.readProviderEnvOverlay(backend), this.readApiKeyRecords());
@@ -4715,8 +4844,121 @@ export class DesktopSettingsService {
    */
   async resolveCodexModelProviderEnv(): Promise<Record<string, string>> {
     const keys = await this.resolveCodexModelProviderKeys();
-    return Object.fromEntries(filterProvidersForHarness(this.resolveCodexModelProviders(), "codex").flatMap((provider) =>
+    const providers = filterProvidersForHarness(this.resolveCodexModelProviders(), "codex");
+    const env: Record<string, string> = Object.fromEntries(providers.flatMap((provider) =>
       keys[provider.id] ? [[codexModelProviderApiKeyEnv(provider.id), keys[provider.id]]] : []));
+    // Gateway header values ride the same private channel as keys: the App
+    // Server's environment, named by `env_http_headers`.
+    const secrets = new Map<string, string | undefined>();
+    for (const provider of providers) {
+      if (provider.managedByGateway) continue;
+      for (const [index, name] of codexProviderHeaderEnvNames(provider.id, provider.headers ?? [])) {
+        const header = provider.headers![index];
+        const value = codexProviderHeaderEnvValue(
+          header,
+          await this.readGatewayHeaderSecret(provider, header, secrets),
+        );
+        if (value) env[name] = value;
+      }
+    }
+    return env;
+  }
+
+  /**
+   * The headers and query parameters PwrAgent's own requests to a provider
+   * send (model discovery, Test connection), with each header value
+   * resolved. Main process only. An `env` header reads the same login-shell
+   * environment Codex gets; a header with no value is left out.
+   */
+  async resolveCodexProviderGateway(
+    provider: CodexModelProviderSettings,
+    shared: GatewayResolution = { secrets: new Map() },
+  ): Promise<CodexProviderGatewayRequest> {
+    const headers: Record<string, string> = {};
+    for (const header of provider.headers ?? []) {
+      let value: string | undefined;
+      if (header.source === "env") {
+        shared.spawnEnv ??= await this.resolveHostSpawnEnvAsync();
+        value = shared.spawnEnv[header.env] || undefined;
+      } else {
+        value = codexProviderHeaderEnvValue(
+          header,
+          await this.readGatewayHeaderSecret(provider, header, shared.secrets),
+        );
+      }
+      if (value) headers[header.name] = value;
+    }
+    return {
+      headers,
+      query: (provider.queryParams ?? []).map(({ name, value }) => [name, value]),
+    };
+  }
+
+  /**
+   * Gateway settings for every provider that has any, by provider id, for
+   * OpenCode's config. Each vault key and the login-shell environment are
+   * read once for the whole set. Gateway-managed providers are left out, as
+   * for Codex.
+   */
+  async resolveCodexProviderGateways(
+    providers: readonly CodexModelProviderSettings[],
+  ): Promise<Record<string, CodexProviderGatewayRequest>> {
+    const gateways: Record<string, CodexProviderGatewayRequest> = {};
+    const shared: GatewayResolution = { secrets: new Map() };
+    for (const provider of providers) {
+      if (provider.managedByGateway) continue;
+      if (!provider.headers?.length && !provider.queryParams?.length) continue;
+      Object.defineProperty(gateways, provider.id, {
+        value: await this.resolveCodexProviderGateway(provider, shared),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return gateways;
+  }
+
+  /**
+   * Environment entries one provider's gateway headers need in a Codex
+   * process of its own, such as the portable discovery probe, whose
+   * environment holds nothing else from the operator's.
+   */
+  async resolveCodexProviderHeaderEnv(
+    provider: CodexModelProviderSettings,
+  ): Promise<Record<string, string>> {
+    const env: Record<string, string> = {};
+    const secrets = new Map<string, string | undefined>();
+    let spawnEnv: NodeJS.ProcessEnv | undefined;
+    for (const [index, header] of (provider.headers ?? []).entries()) {
+      if (header.source === "env") {
+        spawnEnv ??= await this.resolveHostSpawnEnvAsync();
+        const value = spawnEnv[header.env];
+        if (value) env[header.env] = value;
+        continue;
+      }
+      const value = codexProviderHeaderEnvValue(header, await this.readGatewayHeaderSecret(provider, header, secrets));
+      if (value) env[codexProviderHeaderEnv(provider.id, index)] = value;
+    }
+    return env;
+  }
+
+  /** The vault key an `apiKey` header names, when it may be used for this provider. */
+  private async readGatewayHeaderSecret(
+    provider: CodexModelProviderSettings,
+    header: CodexProviderHeader,
+    cache: Map<string, string | undefined>,
+  ): Promise<string | undefined> {
+    if (header.source !== "apiKey" || !header.apiKeyId) return undefined;
+    // Eligibility depends on the provider's endpoint, so it is checked for
+    // each provider; only the vault read is shared, once per key.
+    const record = this.readApiKeyRecords().find((candidate) => candidate.id === header.apiKeyId);
+    if (!record || !evaluateApiKeyEligibility(record, "codex_model_provider", provider.baseUrl).eligible) {
+      return undefined;
+    }
+    if (cache.has(record.id)) return cache.get(record.id);
+    const secret = await this.options.secretStore.getSecret(apiKeySecretName(record.id)).catch(() => undefined);
+    cache.set(record.id, secret);
+    return secret;
   }
 
   /**

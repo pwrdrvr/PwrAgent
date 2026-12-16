@@ -169,6 +169,7 @@ import type {
   AppServerReviewTarget,
   AppServerSkillSummary,
   AppServerThreadImagePart,
+  AppServerThreadEntry,
   AppServerTurnInputItem,
   CodexEnvironmentActionRun,
   CodexThreadEnvironmentRuntime,
@@ -320,7 +321,6 @@ import {
 import { isSameWorktreeSubthreadLaunchpad } from "../../lib/subthread-launchpads";
 import {
   buildDirectoryReferenceInsertText,
-  buildDirectoryReferenceMarkdown,
   buildFileReferenceTooltip,
   fileLabelFromPath,
   findDirectoryReferenceTrigger,
@@ -534,6 +534,8 @@ import {
   type LaunchpadBranchOption,
 } from "./BranchPicker";
 import { useOwnedComposerDraftStore } from "./useOwnedComposerDraftStore";
+import { appendFileReferenceMarkdown, buildComposerPromptRecall } from "./composer-prompt-recall";
+import { snapshotFromDraftRecord } from "./useDurableComposerDraftStore";
 import { useComposerTip } from "./useComposerTip";
 import { useComposerFocusRetention } from "./useComposerFocusRetention";
 import { PendingSpinner } from "../../components/PendingSpinner";
@@ -566,6 +568,7 @@ function isEditingOutsideComposer(): boolean {
 export type { ComposerReviewSetup } from "./useReviewCardStart";
 
 export type ComposerProps = {
+  readTranscriptEntries?: () => readonly AppServerThreadEntry[];
   codexSkillProfiles?: readonly CodexSkillProfile[];
   onOpenCodexSkillProfiles?: () => void;
   activeTurnConfirmed?: boolean;
@@ -651,6 +654,11 @@ export type ComposerProps = {
     busyBehavior?: "queue";
     /** True when submitted from a review card's Auto-fix / Fix control. */
     reviewFix?: boolean;
+    /**
+     * Plan mode for the turn this reply starts, as a plan card's Request
+     * changes asks for. Dropped on a backend without Plan mode.
+     */
+    collaborationMode?: AppServerCollaborationModeRequest;
   };
   onReplySubmissionSettled?: (id: number, accepted: boolean) => void;
   /**
@@ -2148,29 +2156,6 @@ function reviewSubmissionKey(command: {
  * populations ($ skills, / commands, @ directories) keep the leading-run
  * highlight so the emphasis always sits on what was typed.
  */
-/**
- * Append path-only file references to outgoing text as one
- * `[@label](~/path)` line per file, separated from the typed draft by a
- * blank line. A files-only message is just the reference block.
- */
-function appendFileReferenceMarkdown(
-  text: string,
-  fileRefs: ComposerFileAttachment[],
-): string {
-  if (fileRefs.length === 0) {
-    return text;
-  }
-  const referenceBlock = fileRefs.filter((fileRef) => !fileRef.originalInput)
-    .map((fileRef) =>
-      buildDirectoryReferenceMarkdown({
-        label: fileRef.label,
-        path: fileRef.path,
-      }),
-    )
-    .join("\n");
-  return referenceBlock ? (text ? `${text}\n\n${referenceBlock}` : referenceBlock) : text;
-}
-
 /**
  * Paths carried by an explicit Composer reference. We intentionally do not
  * scan arbitrary text for filesystem-looking values: a tray attachment or an
@@ -5149,9 +5134,8 @@ function useComposerController(props: ComposerProps) {
   const updateVisibleDraft = (
     nextDraft: string,
     nextSkillTokens?: ComposerSkillToken[],
-    options?: { preserveRecoveryCycle?: boolean },
   ): void => {
-    if (!recoveringDraftRef.current && !options?.preserveRecoveryCycle) {
+    if (!recoveringDraftRef.current) {
       recoveryCycleRef.current = undefined;
     }
     deletedSkillTokenHistoryRef.current = [];
@@ -5216,7 +5200,12 @@ function useComposerController(props: ComposerProps) {
     // that gate opens instead of consuming its id and rejecting it silently.
     if (props.disabled) return;
     appliedReplySubmissionId.current = submission.id;
-    void submitReplyText(submission.text, submission.busyBehavior, submission.reviewFix)
+    void submitReplyText(
+      submission.text,
+      submission.busyBehavior,
+      submission.reviewFix,
+      submission.collaborationMode,
+    )
       .catch(() => false)
       .then((accepted) => props.onReplySubmissionSettled?.(submission.id, accepted));
     // submitReplyText is recreated each render; the id guard sends once.
@@ -5398,12 +5387,17 @@ function useComposerController(props: ComposerProps) {
   const recordComposerDraftHistory = (
     scopeKey: string,
     state: ComposerDraftSnapshot,
-    status: "unsent" | "sent" | "abandoned",
+    status: "sent" | "abandoned",
+    sentText?: string,
   ): void => {
     if (!isDraftStoreScope(scopeKey)) {
       return;
     }
-    draftStore.recordHistory?.(scopeKey, state, status);
+    if (sentText === undefined) {
+      draftStore.recordHistory?.(scopeKey, state, status);
+    } else {
+      draftStore.recordHistory?.(scopeKey, state, status, sentText);
+    }
   };
   /**
    * Discard the draft for `scopeKey` without destroying it: park whatever the
@@ -5422,9 +5416,7 @@ function useComposerController(props: ComposerProps) {
     const latest = latestDraftSnapshotRef.current;
     if (
       latest.scopeKey === scopeKey
-      && (latest.snapshot.draft.trim()
-        || latest.snapshot.skillTokens.length > 0
-        || latest.snapshot.imageAttachments.length > 0)
+      && hasComposerDraftSnapshotContent(latest.snapshot)
     ) {
       recordComposerDraftHistory(scopeKey, latest.snapshot, "abandoned");
     }
@@ -5532,7 +5524,7 @@ function useComposerController(props: ComposerProps) {
     snapshot: ComposerDraftSnapshot,
   ): boolean => {
     if (hasNewLiveComposerContentSinceSubmittedClear(snapshot)) {
-      recordComposerDraftHistory(composerScopeKey, snapshot, "unsent");
+      recordComposerDraftHistory(composerScopeKey, snapshot, "abandoned");
       return false;
     }
 
@@ -5610,6 +5602,7 @@ function useComposerController(props: ComposerProps) {
   const isRecoveryLookupCurrent = (
     request: RecoveryLookupRequest,
   ): boolean =>
+    composerMountedRef.current &&
     recoveryLookupSequenceRef.current === request.lookupId &&
     recoveryEligibilityVersionRef.current === request.version &&
     activeComposerScopeKeyRef.current === request.scopeKey &&
@@ -5620,58 +5613,35 @@ function useComposerController(props: ComposerProps) {
   ): Promise<
     NonNullable<typeof recoveryCycleRef.current> | undefined
   > => {
-    if (!draftStore.listRecoveryCandidates) {
-      return undefined;
-    }
-
     let cycle = recoveryCycleRef.current;
     if (!cycle || cycle.scopeKey !== composerScopeKey) {
-      let response = await draftStore
-        .listRecoveryCandidates({
-          backend: props.thread?.source,
-          directoryKey: props.launchpad?.directoryKey ?? props.directory?.key,
-          includeSent: true,
-          limit: 20,
-          scopeKey: composerScopeKey,
-          threadId: props.thread?.id,
-        })
+      const historyLimit = 20;
+      const directoryKey = props.launchpad?.directoryKey;
+      const launchpadDirectoryKey = composerScopeKey === `launchpad:${directoryKey}` ? directoryKey : undefined;
+      const response = await draftStore.listRecoveryCandidates?.({
+        includeSent: true,
+        includeUnsent: false,
+        ...(launchpadDirectoryKey ? { directoryKey: launchpadDirectoryKey, includeLiveDraftAliases: true } : {}),
+        limit: historyLimit,
+        scopeKey: composerScopeKey,
+      })
         .catch((error) => {
           console.warn("Failed to list composer draft recovery candidates", error);
           return [];
         });
-      if (response.length === 0) {
-        response = await draftStore
-          .listRecoveryCandidates({
-            includeSent: true,
-            limit: 20,
-          })
-          .catch((error) => {
-            console.warn(
-              "Failed to list global composer draft recovery candidates",
-              error,
-            );
-            return [];
-          });
-      }
       if (request && !isRecoveryLookupCurrent(request)) {
         return undefined;
       }
-      const candidates = response
-        .map((candidate) => ({
-          draft: candidate.text,
-          editorDocument: candidate.editorDocument as JSONContent | undefined,
-          imageAttachments: candidate.imageAttachments,
-          fileAttachments: candidate.fileAttachments,
-          skillTokens: candidate.skillTokens as ComposerSkillToken[],
-        }))
-        .filter(
-          (candidate) =>
-            candidate.draft.trim() ||
-            candidate.skillTokens.length > 0 ||
-            candidate.imageAttachments.length > 0 ||
-            (candidate.fileAttachments?.length ?? 0) > 0,
-        );
-      const uniqueCandidates = dedupeComposerDraftSnapshots(candidates);
+      const liveAlias = response?.find((candidate) => candidate.status === "unsent"
+        && candidate.journalId === undefined && candidate.scopeKey !== composerScopeKey);
+      if (launchpadDirectoryKey && liveAlias) {
+        applyRecoveredComposerDraft(snapshotFromDraftRecord(liveAlias, true));
+        return undefined;
+      }
+      const uniqueCandidates = dedupeComposerDraftSnapshots(buildComposerPromptRecall(
+        response ?? [], props.readTranscriptEntries?.() ?? [], composerScopeKey,
+        composerRequestOwner === undefined, historyLimit,
+      )).slice(0, historyLimit);
       if (uniqueCandidates.length === 0) {
         return;
       }
@@ -5703,7 +5673,8 @@ function useComposerController(props: ComposerProps) {
     }
 
     const activeIndex = cycle.activeIndex ?? -1;
-    const nextIndex = Math.min(activeIndex + 1, cycle.candidates.length - 1);
+    const nextIndex = activeIndex + 1;
+    if (nextIndex >= cycle.candidates.length) return;
     const candidate = cycle.candidates[nextIndex];
     recoveryCycleRef.current = {
       ...cycle,
@@ -9218,6 +9189,7 @@ function useComposerController(props: ComposerProps) {
           composerScopeKey,
           submittedSnapshot,
           "sent",
+          payload.displayText,
         );
       }
       return true;
@@ -9527,7 +9499,7 @@ function useComposerController(props: ComposerProps) {
         recordComposerDraftHistory(
           composerScopeKey,
           latestDraftSnapshotRef.current.snapshot,
-          "unsent",
+          "abandoned",
         );
         clearComposerDraftSnapshot(composerScopeKey);
         clearComposerDraft();
@@ -9593,7 +9565,7 @@ function useComposerController(props: ComposerProps) {
         recordComposerDraftHistory(
           composerScopeKey,
           latestDraftSnapshotRef.current.snapshot,
-          "unsent",
+          "abandoned",
         );
       }
       resetComposerDraftAndState(composerScopeKey);
@@ -9716,7 +9688,7 @@ function useComposerController(props: ComposerProps) {
           recordComposerDraftHistory(
             submittedScopeKey,
             submittedSnapshot,
-            "unsent",
+            "abandoned",
           );
         }
         return true as const;
@@ -10011,7 +9983,7 @@ function useComposerController(props: ComposerProps) {
         recordComposerDraftHistory(
           expectedScopeKey,
           latestDraftSnapshotRef.current.snapshot,
-          "unsent",
+          "abandoned",
         );
         clearComposerDraftSnapshot(expectedScopeKey);
         clearComposerDraft();
@@ -10470,6 +10442,7 @@ function useComposerController(props: ComposerProps) {
     text: string,
     busyBehavior?: "queue",
     reviewFix?: boolean,
+    collaborationMode?: AppServerCollaborationModeRequest,
   ): Promise<boolean> => {
     if (
       !props.thread
@@ -10487,6 +10460,9 @@ function useComposerController(props: ComposerProps) {
       id: createQueuedTurnId(),
       text,
       ...(reviewFix ? { reviewFix: true } : {}),
+      // The reply carries its own mode; the composer's Plan toggle stays as
+      // the operator left it.
+      ...(collaborationMode && supportsPlanMode ? { collaborationMode } : {}),
       imageAttachments: [],
       fileAttachments: [],
       input,
@@ -13693,21 +13669,7 @@ function useComposerController(props: ComposerProps) {
             })()
           : undefined;
       const storedSkillTokens = nextSkillTokens ?? skillTokens;
-      const preserveRecoveryCycle =
-        !recoveringDraftRef.current &&
-        recoveryCycleRef.current?.candidates.some(
-          (candidate) =>
-            getComposerDraftSnapshotSignature(candidate) ===
-            getComposerDraftSnapshotSignature({
-              draft: nextDraft,
-              editorDocument: metadata?.editorDocument,
-              imageAttachments,
-              fileAttachments,
-              skillTokens: storedSkillTokens,
-            }),
-        ) === true;
-
-      updateVisibleDraft(nextDraft, nextSkillTokens, { preserveRecoveryCycle });
+      updateVisibleDraft(nextDraft, nextSkillTokens);
       setEditorDocument(metadata?.editorDocument);
       saveComposerDraftSnapshot(composerScopeKey, {
         draft: nextDraft,

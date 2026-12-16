@@ -161,9 +161,11 @@ describe("codexModelProviderImportsFromConfig", () => {
       apiKeyEnv: "HOSTED_API_KEY",
     });
     expect(JSON.stringify(candidate)).not.toMatch(/sk-secret-token|sk-header-secret/u);
+    // The header comes across by name and asks for a vault key.
+    expect("headers" in candidate && candidate.headers).toEqual([{ name: "X-Api-Key", source: "apiKey" }]);
     expect("notes" in candidate && candidate.notes).toEqual([
       "The file's bearer token is not copied.",
-      "Its HTTP headers are not imported.",
+      "The X-Api-Key header looks like a credential, so its value was not copied. Choose an API key for it.",
     ]);
   });
 
@@ -186,10 +188,14 @@ describe("codexModelProviderImportsFromConfig", () => {
       "[model_providers.badurl]",
       "base_url = \"ftp://files.example/v1\"",
     ].join("\n"));
-    expect(entries.map((entry) => "reason" in entry ? [entry.sourceId, entry.reason] : entry)).toEqual([
+    // query_params no longer block an import; they come across as plain values.
+    const azure = entries.find((entry) => !("reason" in entry) && entry.sourceId === "azure_like");
+    expect(azure && "queryParams" in azure && azure.queryParams).toEqual([
+      { name: "api-version", value: "2025-04-01-preview" },
+    ]);
+    expect(entries.filter((entry) => "reason" in entry).map((entry) => [entry.sourceId, entry.reason])).toEqual([
       ["legacy", "It uses wire_api = \"chat\". Codex 0.164 and later speak only the Responses API."],
       ["nourl", "It has no base_url."],
-      ["azure_like", "It sends query_params, which a PwrAgent provider cannot send."],
       ["bedrock_like", "It signs requests with AWS credentials, which a PwrAgent provider cannot do."],
       ["inurl", "Its base_url holds credentials, which are not copied."],
       ["badurl", "Its base_url cannot be used. The base URL must use http or https."],

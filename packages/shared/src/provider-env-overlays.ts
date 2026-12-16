@@ -95,6 +95,13 @@ const RESERVED_OPENCODE = new Set(["OPENCODE_CONFIG"]);
 
 // Whole underscore-separated words only: MAX_THINKING_TOKENS is a limit, not a token.
 const CREDENTIAL_NAME = /(?:^|_)(?:API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|PRIVATE_?KEY|ACCESS_?KEY|COOKIE|AUTH_?HEADER)(?:$|_)/i;
+/**
+ * Credential names Claude Code's subprocess scrub leaves in place, so `gh`
+ * keeps working (documented, and captured with Claude Code 2.1.332).
+ */
+const CLAUDE_SCRUB_KEPT_NAMES = new Set(["GITHUB_TOKEN", "GH_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"]);
+/** Claude Code's own credential variables, which its scrub removes whatever they are named. */
+const CLAUDE_SCRUBBED_NAMES = new Set(["ANTHROPIC_CUSTOM_HEADERS"]);
 /** Names that point at a credential instead of holding one. */
 const CREDENTIAL_LOCATOR_NAME = /(_FILE|_PATH|_DIR|_URL|_PROFILE)$|^GOOGLE_APPLICATION_CREDENTIALS$/i;
 const SECRET_LITERAL = new RegExp([
@@ -141,6 +148,7 @@ export type ProviderEnvProblemCode =
   | "credential-literal"
   | "secret-literal"
   | "secret-ref-invalid"
+  | "secret-name-exposed"
   | "too-many";
 
 export type ProviderEnvProblem = {
@@ -187,6 +195,21 @@ export function isReservedProviderEnvName(backend: string, name: string): boolea
 /** Whether a variable's name says it holds a credential. */
 export function isCredentialEnvName(name: string): boolean {
   return CREDENTIAL_NAME.test(name) && !CREDENTIAL_LOCATOR_NAME.test(name);
+}
+
+/**
+ * Why a vault value may not use this name, or undefined when it may. Claude
+ * Code hands its environment to the commands, hooks and stdio MCP servers it
+ * starts, scrubbing only names that look like credentials (and never GitHub
+ * tokens). A vault value under any other name would reach every one of them.
+ */
+export function providerEnvSecretNameProblem(backend: string, name: string): string | undefined {
+  if (backend !== "claude") return undefined;
+  const upper = name.toUpperCase();
+  if (CLAUDE_SCRUBBED_NAMES.has(upper)) return undefined;
+  if (isCredentialEnvName(name) && !CLAUDE_SCRUB_KEPT_NAMES.has(upper)) return undefined;
+  return `Claude Code passes ${upper} to the commands, hooks and MCP servers it runs, so it can't hold a vault key. `
+    + "Use a variable whose name marks a credential, such as one ending in _TOKEN or _API_KEY.";
 }
 
 /** Whether a literal looks like a key, token, password or private key. */
@@ -247,6 +270,13 @@ export function validateProviderEnvEntries(
     const problem = entryProblem(backend, entry);
     if (problem) {
       problems.push({ index, ...problem });
+      return;
+    }
+    // Checked on save, not when config.toml is read: dropping one row there
+    // would apply the rest. The resolver refuses the whole overlay instead.
+    const exposed = entry.value.kind === "secretRef" ? providerEnvSecretNameProblem(backend, entry.name) : undefined;
+    if (exposed) {
+      problems.push({ index, code: "secret-name-exposed", message: exposed });
       return;
     }
     const key = entry.name.toUpperCase();
@@ -447,7 +477,17 @@ export function evaluateProviderEnvKeyEligibility(
   record: Pick<ApiKeyRecord, "provider" | "allowedFeatures" | "baseUrl">,
   entries: readonly ProviderEnvEntry[],
 ): ApiKeyEligibility {
-  const baseUrl = providerEnvBaseUrl(entries);
+  return providerEnvKeyEligibilityAt(record, providerEnvBaseUrl(entries));
+}
+
+/**
+ * `evaluateProviderEnvKeyEligibility` for rows whose base URL is already
+ * known, so checking every vault row reads the rows once, not once per row.
+ */
+export function providerEnvKeyEligibilityAt(
+  record: Pick<ApiKeyRecord, "provider" | "allowedFeatures" | "baseUrl">,
+  baseUrl: string | undefined,
+): ApiKeyEligibility {
   const result = evaluateApiKeyEligibility(record, "agent_environment", baseUrl);
   if (record.baseUrl && !baseUrl) {
     return { ...result, originMismatch: true, eligible: false };

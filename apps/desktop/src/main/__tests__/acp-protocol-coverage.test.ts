@@ -545,12 +545,14 @@ describe("ACP MCP-over-ACP bridge, core RPCs, URL elicitation, dialects & allowl
     });
     await grokClient.initialize();
     const grokSession = await grokClient.startSession({ cwd: workspaceDir, executionMode: "default" });
+    // A plan turn ends with the plan: the request is answered at once and
+    // the operator replies to approve it (acp-grok-exit-plan-mode.test.ts).
     await expect(
       grokTransport.emitRequest("_x.ai/exit_plan_mode", {
         sessionId: grokSession.sessionId,
-        plan: "Step 1: Ship",
+        planContent: "Step 1: Ship",
       }, 10),
-    ).resolves.toEqual({ outcome: "accepted", approved: true });
+    ).resolves.toMatchObject({ outcome: "abandoned" });
     await grokClient.interjectSession({ sessionId: grokSession.sessionId, text: "Check tests" });
     await grokClient.cancelSubAgent({ sessionId: grokSession.sessionId, subagentId: "sub-1" });
     await grokClient.killBackgroundTask({ sessionId: grokSession.sessionId, taskId: "task-1" });

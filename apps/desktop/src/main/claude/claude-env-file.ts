@@ -41,15 +41,18 @@ function quotePosixShellSingle(value: string): string {
  * clearing lazy version-manager functions and re-exporting the hydrated
  * variables here ensures the project's toolchain survives macOS `path_helper`,
  * `brew shellenv`, and oh-my-zsh lazy `nvm` wrappers.
+ *
+ * `unsetNames` are variables that hold a Settings vault value in Claude
+ * Code's own process. They are unset first, so a command never inherits one;
+ * the operator's own files and the thread's environment may still set them.
  */
 export function buildClaudeEnvFileScript(
   shellEnvironment: Record<string, string> | undefined,
   inheritedEnvFile?: string,
+  unsetNames: readonly string[] = [],
 ): string | undefined {
-  if (!shellEnvironment) {
-    return undefined;
-  }
-  const entries = Object.entries(shellEnvironment)
+  const unset = [...new Set(unsetNames.filter((name) => POSIX_ENV_NAME_PATTERN.test(name)))].sort();
+  const entries = Object.entries(shellEnvironment ?? {})
     .filter(([key, value]) =>
       key !== "CLAUDE_ENV_FILE"
       && POSIX_ENV_NAME_PATTERN.test(key)
@@ -58,18 +61,21 @@ export function buildClaudeEnvFileScript(
       && !isBlockedCapturedShellEnvironmentKey(key),
     )
     .sort(([left], [right]) => left.localeCompare(right));
-  if (entries.length === 0) {
+  if (entries.length === 0 && unset.length === 0) {
     return undefined;
   }
 
   const lines: string[] = [
     "# PwrAgent hydrated shell environment for Claude Code",
   ];
+  if (unset.length) lines.push(`unset ${unset.join(" ")}`);
   const inherited = inheritedEnvFile?.trim();
   if (inherited && !inherited.includes("\0")) {
     const quotedInherited = quotePosixShellSingle(inherited);
     lines.push(`[ -r ${quotedInherited} ] && . ${quotedInherited}`);
   }
+  // With no hydrated environment the shell keeps its own toolchain.
+  if (entries.length === 0) return `${lines.join("\n")}\n`;
 
   const shims = CLAUDE_LAZY_SHIM_FUNCTIONS.join(" ");
   lines.push(
@@ -101,6 +107,8 @@ export function createClaudeEnvFile(
   shellEnvironment: Record<string, string> | undefined,
   options: {
     inheritedEnvFile?: string;
+    /** Variables to unset for every command; see `buildClaudeEnvFileScript`. */
+    unsetNames?: readonly string[];
     platform?: NodeJS.Platform;
     tempRoot?: string;
   } = {},
@@ -108,7 +116,7 @@ export function createClaudeEnvFile(
   if ((options.platform ?? process.platform) === "win32") {
     return undefined;
   }
-  const script = buildClaudeEnvFileScript(shellEnvironment, options.inheritedEnvFile);
+  const script = buildClaudeEnvFileScript(shellEnvironment, options.inheritedEnvFile, options.unsetNames);
   if (!script) {
     return undefined;
   }

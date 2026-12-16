@@ -225,6 +225,22 @@ describe("useDurableComposerDraftStore", () => {
       );
     });
 
+    it("updates the live draft without journaling partial revisions", async () => {
+      const { result, saveComposerDraft } = setup();
+      const scopeKey = "thread:codex:thread-1";
+      const revisions = ["first wording ", "revised wording "].map((text) => text.repeat(12));
+      for (const text of revisions) {
+        act(() => {
+          result.current.set(scopeKey, buildSnapshot(text));
+          vi.advanceTimersByTime(5_000);
+        });
+      }
+
+      expect(saveComposerDraft.mock.calls.map(([request]) => request.draft.text)).toEqual(revisions);
+      expect(saveComposerDraft.mock.calls.some(([request]) => request.recordHistory)).toBe(false);
+      expect(await result.current.listRecoveryCandidates?.({ scopeKey })).toEqual([]);
+    });
+
     it("still writes while typing continuously, rather than waiting for a pause", () => {
       // A trailing debounce would fail this: someone typing without a gap
       // would never reach the quiet window and nothing would persist at all.
@@ -497,7 +513,7 @@ describe("useDurableComposerDraftStore", () => {
     resolveRecordHistory?.({ candidate: draft! });
   });
 
-  it("replaces the optimistic unsubmitted prefix candidate with the longer draft", async () => {
+  it("keeps explicitly parked prefix drafts before the durable history is updated", async () => {
     const recordComposerDraftHistory = vi.fn<
       NonNullable<DesktopApi["recordComposerDraftHistory"]>
     >(async (request) => ({ candidate: request.draft }));
@@ -516,14 +532,14 @@ describe("useDurableComposerDraftStore", () => {
       result.current.recordHistory?.(
         "thread:codex:thread-1",
         buildSnapshot(
-          "the quick fox typed enough context to be treated as a complete recoverable draft before it grew past the minimum recovery threshold",
+          "the quick fox",
         ),
         "abandoned",
       );
       result.current.recordHistory?.(
         "thread:codex:thread-1",
         buildSnapshot(
-          "the quick fox typed enough context to be treated as a complete recoverable draft before it grew past the minimum recovery threshold into a longer coherent prompt",
+          "the quick fox jumped",
         ),
         "abandoned",
       );
@@ -537,7 +553,10 @@ describe("useDurableComposerDraftStore", () => {
 
     expect(candidates).toEqual([
       expect.objectContaining({
-        text: "the quick fox typed enough context to be treated as a complete recoverable draft before it grew past the minimum recovery threshold into a longer coherent prompt",
+        text: "the quick fox jumped",
+      }),
+      expect.objectContaining({
+        text: "the quick fox",
       }),
     ]);
   });

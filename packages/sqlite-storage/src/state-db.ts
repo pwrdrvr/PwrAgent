@@ -2827,8 +2827,8 @@ export class StateDb {
  * applies, so it removes exactly what the fixed code would never have written
  * and nothing else:
  *
- * - Only `unsent`/`abandoned` rows participate, matching the runtime's
- *   previous-row query. `sent` rows are never read and never deleted.
+ * - Only legacy `unsent` autosave rows participate. Sent messages and
+ *   explicitly abandoned drafts each record a completed editing session.
  * - Within a scope, rows are walked oldest-first and a row is dropped only
  *   when the NEXT surviving row's trimmed text starts with it — i.e. the later
  *   row already contains everything the earlier one held. The longest text in
@@ -2853,7 +2853,7 @@ function collapseComposerDraftJournalPrefixChains(
     .prepare(
       `SELECT id, scope_key, payload
        FROM composer_draft_journal
-       WHERE status IN ('unsent', 'abandoned')
+       WHERE status = 'unsent'
        ORDER BY scope_key, updated_at, id`,
     )
     .all() as Array<{ id: number; payload: string; scope_key: string }>;

@@ -26,8 +26,11 @@ const overlayArb: fc.Arbitrary<ProviderEnvOverlay> = fc.record({
           .map((value) => ({ kind: "literal" as const, value })),
         fc.constantFrom("ak_0123456789", "ak_abcdefghij").map((apiKeyId) => ({ kind: "secretRef" as const, apiKeyId })),
       ),
-    }).filter((entry) => entry.name !== "ANTHROPIC_AUTH_TOKEN" || entry.value.kind === "secretRef"
-      || entry.value.value === ""),
+    // A credential name holds only a vault key or nothing; a vault key needs a
+    // credential name, since Claude Code passes any other name to its tools.
+    }).filter((entry) => entry.name === "ANTHROPIC_AUTH_TOKEN"
+      ? entry.value.kind === "secretRef" || entry.value.value === ""
+      : entry.value.kind === "literal"),
     { maxLength: 4, selector: (entry) => entry.name },
   ),
   customModels: fc.uniqueArray(

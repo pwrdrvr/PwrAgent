@@ -174,3 +174,117 @@ describe("Claude Settings environment lifecycle model", () => {
     });
   });
 });
+
+/**
+ * Model of what one Claude turn and its helper launches receive for any saved
+ * rows (claude-backend.md, "Settings environment rows"):
+ * - a turn starts with every row, or does not start when any vault row's key
+ *   cannot be used or its name is one Claude Code passes to its subprocesses;
+ * - a helper launch gets every row or none, never part of them;
+ * - no launch carries a vault value under a name Claude Code's scrub keeps.
+ */
+type RowSpec = { name: string; vault: boolean; usable: boolean };
+
+const BROKEN_KEY: ApiKeyRecord = { ...KEY, id: "ak_broken00001", allowedFeatures: [] };
+const KEPT_NAMES = new Set(["ROUTER_BEARER", "GITHUB_TOKEN"]);
+
+const rowsArb: fc.Arbitrary<RowSpec[]> = fc.uniqueArray(
+  fc.record({
+    name: fc.constantFrom("ANTHROPIC_BASE_URL", "AWS_REGION", "ANTHROPIC_AUTH_TOKEN", "MY_GATEWAY_TOKEN", "ROUTER_BEARER", "GITHUB_TOKEN"),
+    vault: fc.boolean(),
+    usable: fc.boolean(),
+  }).map((row) => ({ ...row, vault: row.name.endsWith("_TOKEN") || row.name === "ROUTER_BEARER" ? true : false })),
+  { minLength: 1, maxLength: 4, selector: (row) => row.name },
+);
+
+async function replayLaunchEnvironments(rows: readonly RowSpec[]): Promise<void> {
+  const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-claude-env-rows-"));
+  const overlay: ProviderEnvOverlay = {
+    env: rows.map((row) => ({
+      name: row.name,
+      value: row.vault
+        ? { kind: "secretRef", apiKeyId: row.usable ? KEY.id : BROKEN_KEY.id }
+        : { kind: "literal", value: `literal-${row.name}` },
+    })),
+    customModels: [],
+  };
+  const launches: Options[] = [];
+  const helpers: NodeJS.ProcessEnv[] = [];
+  const backend = new ClaudeBackend({
+    store: new ClaudeSessionStore(root),
+    query: (args) => {
+      launches.push(args.options ?? {});
+      async function* stream() {
+        for await (const _ of args.prompt as AsyncIterable<SDKUserMessage>) {
+          yield { type: "result", subtype: "success", is_error: false, result: "OK" } as SDKMessage;
+        }
+      }
+      return Object.assign(stream(), { close: vi.fn() }) as unknown as Query;
+    },
+    inspectInstallation: async (options) => {
+      helpers.push(options?.env ?? {});
+      return { executable: "/fixture/claude", authStatus: "signed-in" };
+    },
+    resolveEnv: async () => ({ PATH: "/fixture" }),
+    resolveProviderEnvOverlay: async () => await resolveProviderEnvOverlay("claude", {
+      readOverlay: () => overlay,
+      readApiKeyRecords: () => [KEY, BROKEN_KEY],
+      readSecret: async () => SECRET,
+    }),
+    providerEnvRevision: () => providerEnvOverlayRevision(overlay, [KEY, BROKEN_KEY]),
+    discoverModels: async () => [],
+    emit: async () => {},
+    request: async () => ({ decision: "accept" }),
+    cancelRequest: async () => {},
+  });
+  const vaultRows = rows.filter((row) => row.vault);
+  const turnAllowed = vaultRows.every((row) => row.usable && !KEPT_NAMES.has(row.name));
+  const expectedValue = (row: RowSpec) => row.vault ? SECRET : `literal-${row.name}`;
+  const carried = (env: NodeJS.ProcessEnv) => rows.filter((row) => env[row.name] === expectedValue(row)).map((row) => row.name);
+  try {
+    const { threadId } = await backend.startThread({ cwd: root, executionMode: "default" });
+    const started = backend.startTurn({ threadId, input: [{ type: "text", text: "Go" }] });
+    if (turnAllowed) {
+      await started;
+      await vi.waitFor(() => expect(launches.length).toBe(1));
+      expect({ rows, turn: carried(launches[0]!.env!) }).toEqual({ rows, turn: rows.map((row) => row.name) });
+    } else {
+      await expect(started).rejects.toThrow(/Claude environment in Settings/);
+      expect({ rows, launches: launches.length }).toEqual({ rows, launches: 0 });
+    }
+    for (const env of helpers) {
+      const got = carried(env);
+      expect({ rows, helper: got.length === 0 || got.length === rows.length }).toEqual({ rows, helper: true });
+    }
+    for (const env of [...helpers, ...launches.map((launch) => launch.env ?? {})]) {
+      for (const name of KEPT_NAMES) expect({ rows, name, leaked: env[name] === SECRET }).toEqual({ rows, name, leaked: false });
+    }
+  } finally {
+    await backend.close();
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+describe("Claude Settings environment launch model", () => {
+  // A broken token beside a base URL: helpers must not get the base URL alone.
+  it("gives helpers no rows when the token row's key is unusable", async () => {
+    await replayLaunchEnvironments([
+      { name: "ANTHROPIC_BASE_URL", vault: false, usable: true },
+      { name: "ANTHROPIC_AUTH_TOKEN", vault: true, usable: false },
+    ]);
+  });
+
+  it("refuses a vault row under a name Claude Code passes to its subprocesses", async () => {
+    await replayLaunchEnvironments([
+      { name: "ANTHROPIC_BASE_URL", vault: false, usable: true },
+      { name: "ROUTER_BEARER", vault: true, usable: true },
+    ]);
+  });
+
+  it("starts each turn with every row or none, and keeps vault values from names the scrub keeps", async () => {
+    await fc.assert(fc.asyncProperty(rowsArb, replayLaunchEnvironments), {
+      // A real ClaudeBackend per run; MBT_RUNS=300 searches locally.
+      numRuns: Number(process.env.MBT_RUNS ?? 3),
+    });
+  });
+});
