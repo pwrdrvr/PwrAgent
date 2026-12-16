@@ -238,6 +238,11 @@ export interface OwnerStartOptions {
     observer?: Parameters<typeof createShutdownBarrier>[0]["observer"];
   };
   approvedLabCheckouts?: ReadonlyMap<string, ApprovedLabCheckout>;
+  /**
+   * The host shows a renderer and stamps the profile runtime marker when it
+   * is ready, so launchers waiting for readiness wait for that stamp.
+   */
+  recordsRendererReady?: boolean;
   onStateInitialized?: (state: ReturnType<typeof initializeDesktopState>) => void;
 }
 
@@ -558,7 +563,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   const readDiagnosticRetentionHours = () => getDesktopConfigStore().read("general").settings.diagnosticCaptureRetentionHours;
   const state = initializeDesktopState(bootMode, bootMode === "active-profile" ? () => {
     if (!ownerShutdownStarted) void runDiagnosticCaptureMaintenance(readDiagnosticRetentionHours());
-  } : undefined);
+  } : undefined, { recordsRendererReady: options.recordsRendererReady });
   options.onStateInitialized?.(state);
   // The startup maintenance worker serializes rollout replacement with this
   // registration before the ACP registry can accept work for the profile.

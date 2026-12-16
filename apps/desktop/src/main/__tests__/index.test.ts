@@ -2187,6 +2187,7 @@ describe("bootstrapApp", async () => {
 
     expect(createMainWindowMock).toHaveBeenCalledTimes(2);
     expect(createMainWindowMock).toHaveBeenNthCalledWith(2, {
+      onShown: expect.any(Function),
       startupCpuProfiler: startupProfilerInstance,
     });
     expect(appFocusMock).toHaveBeenCalledWith({ steal: true });
@@ -3138,6 +3139,7 @@ describe("bootstrapApp", async () => {
       startupCpuProfiler: startupProfilerInstance,
     });
     expect(createMainWindowMock).toHaveBeenNthCalledWith(2, {
+      onShown: expect.any(Function),
       startupCpuProfiler: startupProfilerInstance,
     });
   });
@@ -3758,7 +3760,9 @@ describe("bootstrapApp", async () => {
     // Open decision → today's flow. No bootstrap cleanup needed
     // mid-boot (the previous-boot's bootstrap dir, if any, gets
     // wiped only on `open` decisions — see comment in index.ts).
-    expect(initializeAppStateMock).toHaveBeenCalledWith("active-profile", expect.any(Function));
+    expect(initializeAppStateMock).toHaveBeenCalledWith("active-profile", expect.any(Function), {
+      recordsRendererReady: true,
+    });
     expect(cleanupBootstrapProfileMock).toHaveBeenCalledTimes(1);
   });
 
@@ -3782,7 +3786,9 @@ describe("bootstrapApp", async () => {
     // Bootstrap mode runs the wizard against the .bootstrap/ dir.
     // No cleanup at boot — we ARE the bootstrap session that will
     // own that dir; cleanup happens at graduation in Task E.
-    expect(initializeAppStateMock).toHaveBeenCalledWith("bootstrap", undefined);
+    expect(initializeAppStateMock).toHaveBeenCalledWith("bootstrap", undefined, {
+      recordsRendererReady: true,
+    });
     expect(runStartupStorageMaintenanceMock).not.toHaveBeenCalled();
     expect(cleanupBootstrapProfileMock).not.toHaveBeenCalled();
     if (process.platform === "darwin") {
@@ -3830,7 +3836,9 @@ describe("bootstrapApp", async () => {
     // profile dir: pre-#524 silently materialized one. Now we drop
     // into bootstrap mode so the wizard can ask "set up ghost,
     // or exit?" before committing anything to disk.
-    expect(initializeAppStateMock).toHaveBeenCalledWith("bootstrap", undefined);
+    expect(initializeAppStateMock).toHaveBeenCalledWith("bootstrap", undefined, {
+      recordsRendererReady: true,
+    });
   });
 
   it("does not register runtime identity IPC in production", async () => {
@@ -4215,7 +4223,9 @@ describe("bootstrapApp", async () => {
 
     // Active-profile state must never have been initialized after quit began.
     expect(initializeAppStateMock).toHaveBeenCalledTimes(1);
-    expect(initializeAppStateMock).toHaveBeenCalledWith("bootstrap", undefined);
+    expect(initializeAppStateMock).toHaveBeenCalledWith("bootstrap", undefined, {
+      recordsRendererReady: true,
+    });
     expect(rebindAutoUpdaterConfigStoreSubscriptionMock).not.toHaveBeenCalled();
   });
 });

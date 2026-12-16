@@ -780,6 +780,7 @@ export function startProfileRuntimeHeartbeat(
     now?: () => number;
     processId?: number;
     startedAt?: number;
+    recordsRendererReady?: boolean;
   },
 ): ProfileRuntimeHeartbeat {
   if (!normalizeProfileName(profileName)) {
