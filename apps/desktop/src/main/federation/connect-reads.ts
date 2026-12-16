@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { Pwf3CollectionId as Id, WireErrorCode as E, wireRetryable } from "@pwragent/shared/contracts/pwf3";
 import { canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
 import type { DurableTurnPayload, DurableTurnReceipt, SubmitDurableTurnRequest, GetDurableTurnRequest } from "@pwragent/shared/contracts/durable-turn-requests";
-import { hostId } from "@pwragent/federation/connect";
+import { connectOrigin, hostId } from "@pwragent/federation/connect";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import type { AppServerReadThreadRequest, AppServerThreadReplay } from "@pwragent/shared/contracts/normalized-app-server";
 import { CborSizeError, failure } from "@pwragent/federation/pwf3/cbor";
@@ -150,7 +150,7 @@ export class ConnectReads {
         session.refresh();
         signal.throwIfAborted();
         session.send({ lane: 2, streamId, flags: 0, frameType: 2,
-          payload: fields(tuple(receipt?.state ?? "missing", receipt?.outcome, requestId)) });
+          payload: fields(tuple(receipt?.state ?? "missing", receipt?.outcome, requestId, receipt?.result?.queueStatus)) });
         return;
       }
       const before = args.has(3) ? string(args.get(3)) : undefined;
@@ -169,11 +169,13 @@ export class ConnectReads {
       signal.throwIfAborted();
       const latest = await this.inventory(signal);
       session.refresh();
-      if (!latest.members.has(key) || signal.aborted) return refuse(E.ERR_SCOPE_DENIED);
-      const messages = replay.messages.map(message => tuple(message.id, message.role, message.text));
+      const current = latest.members.get(key);
+      if (!current || signal.aborted) return refuse(E.ERR_SCOPE_DENIED);
+      const messages = replay.messages.map(message =>
+        tuple(message.id, message.role, message.text, connectOrigin(message.origin?.kind)));
       const cursor = replay.pagination.hasPreviousPage ? replay.pagination.previousCursor : undefined;
       const maySend = this.owner.replies && (session.scopes & 7n) === 7n;
-      session.send({ lane: 2, streamId, flags: 0, frameType: 2, payload: fields(tuple(messages, cursor, maySend)) });
+      session.send({ lane: 2, streamId, flags: 0, frameType: 2, payload: fields(tuple(messages, cursor, maySend, current.title)) });
     } catch (error) {
       refuse(error instanceof CborSizeError ? E.ERR_ITEM_TOO_LARGE : E.ERR_INVALID_REQUEST);
     } finally {

@@ -56,7 +56,8 @@ forget the old entry and pair again.
 ## What the phone can do
 
 The list covers local threads only. The active screen refreshes on owner
-invalidations. A scrolled view offers a manual refresh. Updates arrive at
+invalidations, including renames and rewinds. A scrolled transcript requires
+a refresh before sending when the owner reports changes. Updates arrive at
 turn and item boundaries, without token streaming or background push. Paged
 replay returns message text. It omits terminal access, tools, attachments,
 workspace transfers, new threads, steering, approvals and remote routing.
@@ -66,10 +67,12 @@ to 16 devices.
 An approved sender can submit one pending text reply per computer, up to
 16 KiB. The phone stores an ID and pending reply in the device Keychain before
 transmission. The computer validates the pinned device, grant and local thread,
-constructs the turn itself and uses its durable request ledger. A queued turn
-is labeled queued. On ambiguous delivery, use **Check delivery**. The phone
-checks the original receipt after reconnect and never resubmits automatically.
-Check the thread before clearing an unresolved receipt or sending a new copy.
+constructs the turn itself and uses its durable request ledger. Only a confirmed
+queue result shows **Queued on computer**. On ambiguous delivery, use **Check
+delivery**. The phone checks the original receipt after reconnect and never
+resubmits automatically. **Resolve** lets you copy the original text or restore
+it to an empty draft before clearing the receipt. Check the thread before
+sending another copy. Clearing the receipt cannot cancel work on the computer.
 Unsubmitted drafts stay in memory on the phone.
 
 ## Security and protocol
@@ -109,12 +112,15 @@ Unsubmitted drafts stay in memory on the phone.
   without decrypting records. Reusing one ciphertext across devices would
   need separate authenticated key wrapping and membership rotation.
 * `collection.read` lists threads and an invalidation feed triggers refreshes.
-  `thread.readPage` takes ID, backend and optional earlier cursor. Its three
-  result fields are messages, older cursor and send permission. On this endpoint
+  `thread.readPage` takes ID, backend and optional earlier cursor. Its result
+  fields are messages, older cursor, send permission and current title.
+  Each message carries ID, role, text and an optional origin kind. The owner's
+  private origin details stay local. On this endpoint
   only, grant 7 includes `thread.reply` and `thread.receipt`. Grant 3 allows
   reading only. Both new calls take thread ID, backend and request UUID.
   Replies also carry creation time in milliseconds and text. The returned
-  fields are receipt state, optional outcome and request UUID. There is no
+  fields are receipt state, optional outcome, request UUID and optional
+  queue status. There is no
   client-selected execution mode, routing envelope or generic backend RPC.
 * The listener caps connections at 32, sessions at 16 and concurrent requests
   at eight. Records are bounded at 65,559 bytes and RPC payloads at 256 KiB.
@@ -149,9 +155,10 @@ The disposable simulator uses an isolated CA and a local TLS fixture in
 place of Cloudflare and the browser tap. It checks anonymous HTTP and
 upgrade rejection with zero origin requests, a denied bearer, reauthentication,
 PKCE, the loopback callback and token rotation. The app pairs with the PWF3
-owner, reads a synthetic thread, taps Send twice and loses the connection
-after dispatch. The owner reopens the SQLite ledger. The phone checks the
-receipt once after reconnect, receives an update and disconnects on revocation.
+owner, reads an automated message, recovers a refused submission, taps Send
+twice and loses the connection after dispatch. The owner reopens the SQLite
+ledger. The fixture models provisional and queued receipts before returning
+the saved dispatch result. The phone receives an update and disconnects on revocation.
 The simulator and CA are deleted. Live Managed OAuth, physical-device behavior
 and public edge performance still need verification. A previous public test
 used the retired tunnel without Access and cannot verify this flow.
@@ -159,3 +166,7 @@ used the retired tunnel without Access and cannot verify this flow.
 The owner storage test measured three
 commits and 24,752 WAL bytes for one submission, one retry and two lookups.
 At 140 such submissions per day that is 3.47 MB/day, excluding normal agent work.
+Restoring a saved link with no gateway made zero writes across the initial
+attempt and five retries. With a running gateway, five retries shared its
+lease. Gateway startup and shutdown together cost two commits and 20,600 WAL
+bytes, about 0.021 MB/day at one start and stop per day.

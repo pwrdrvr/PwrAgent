@@ -1,3 +1,26 @@
+import type { AppServerThreadMessageOriginKind } from "@pwragent/shared/contracts/normalized-app-server";
+
+// Keep the origin's private routing metadata on the owner. Both viewers use
+// the same finite vocabulary, including when reading from an older owner.
+const originLabels = {
+  agent: "Agent",
+  automation: "Automation",
+  messaging: "Messaging",
+  pwragent: "PwrAgent",
+  "sub-agent": "Sub-agent",
+} satisfies Record<AppServerThreadMessageOriginKind, string>;
+
+export function connectOrigin(value: unknown) {
+  return typeof value === "string" && Object.hasOwn(originLabels, value)
+    ? value as AppServerThreadMessageOriginKind : undefined;
+}
+
+export function connectAuthor(role: string, origin: unknown) {
+  const kind = connectOrigin(origin);
+  if (kind) return originLabels[kind];
+  return role === "assistant" ? "Assistant" : "User";
+}
+
 export interface ConnectLink {
   account: string;
   host: string;

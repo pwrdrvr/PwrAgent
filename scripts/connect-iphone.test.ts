@@ -48,8 +48,13 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   let sends = 0;
   let requestId: string | undefined;
   let receipts = 0;
+  let refusedReply: string | undefined;
+  let missing = 0;
   let drop = () => {};
-  const messages = [{ id: "1", role: "assistant", text: "The preview is ready. Which screen should we check first?" }];
+  const messages = [
+    { id: "0", role: "user", origin: { kind: "automation" }, text: "Check the preview." },
+    { id: "1", role: "assistant", text: "The preview is ready. Which screen should we check first?" },
+  ];
   const Database = createRequire(resolve("packages/sqlite-storage/package.json"))("better-sqlite3");
   const file = join(dir, "receipts.db");
   let raw = new Database(file);
@@ -72,13 +77,19 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   });
   let ledger = owner();
   const service = new ConnectReads({
-    index: async () => ({ threads: [{ id: "a", title: "Review the iPhone preview", source: "codex", updatedAt: 1 }] }),
+    index: async () => ({ threads: [{ id: "a", title: receipts === 4 ? "Renamed thread" : "Review the iPhone preview",
+      source: "codex", updatedAt: 1 }] }),
     read: async () => ({ replay: { messages, pagination: { hasPreviousPage: false } } }),
     replies: {
       ownerId: () => id,
       submit: async (scope, submission) => {
         const { clientRequest, request } = submission;
         assert.equal(scope, "phone:device-" + approved);
+        if (request.input[0].text === "Recover this draft.") {
+          assert.equal(refusedReply, undefined);
+          refusedReply = clientRequest.id;
+          throw new Error("Refused before creating a receipt");
+        }
         assert.deepEqual(request, { backend: "codex", threadId: "a", input: [{ type: "text", text: "Check pairing first." }] });
         requestId = clientRequest.id;
         const receipt = await ledger.submit(durableFederationCallerScope(id, scope), submission);
@@ -92,11 +103,20 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
       },
       get: async (scope, request) => {
         assert.equal(scope, "phone:device-" + approved);
+        if (request.id === refusedReply) {
+          missing++;
+          return null;
+        }
         assert.equal(request.id, requestId);
         receipts++;
+        // Exercise the observable stages of a queued turn before replaying
+        // the real, persisted dispatch result.
+        const saved = await ledger.get(durableFederationCallerScope(id, scope), request);
+        if (receipts <= 2) return { ...saved, state: receipts === 1 ? "accepted" : "dispatching", result: undefined };
+        if (receipts === 3) return { ...saved, state: "accepted", result: { ...saved.result, queueStatus: "queued" } };
         messages.push({ id: "4", role: "assistant", text: "Back online." });
         service.invalidate(new Set([JSON.stringify(["codex", "a"])]));
-        return ledger.get(durableFederationCallerScope(id, scope), request);
+        return saved;
       },
     },
   });
@@ -267,21 +287,52 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
       window.onerror = (message, file, line) => notify("error/" + line + "/" + encodeURIComponent(message));
     ` }, footer: { js: `
       window.pairPhone("pwragent-mobile://pair?${params}");
-      let clicked = false, sent = false;
+      let step = 0, sent = false;
       setInterval(() => {
         const q = s => document.querySelector(s);
+        const action = name => [...document.querySelectorAll("#receipt button")].find(b => b.textContent === name);
         if (q("#main .primary")) q("#main .primary").click();
         if (q("code")) notify("code/" + q("code").textContent);
         if (q(".thread")) q(".thread").click();
-        if (!clicked && !q("footer").hidden && q("article")) {
-          clicked = true;
-          q("textarea").value = "Check pairing first.";
+        const editor = q("footer .row textarea");
+        if (sent && q("#status").textContent.includes("Offline") && !q("article")) notify("revoked");
+        if (q("footer").hidden) return;
+        if (step === 0 && q("article")) {
+          if (q("article small").textContent !== "Automation") return notify("error/message-origin");
+          step++;
+          editor.value = "Recover this draft.";
+          q("#send").click();
+        } else if (step === 1 && action("Check delivery")) {
+          step++;
+          action("Check delivery").click();
+        } else if (step === 2 && action("Resolve")) {
+          step++;
+          editor.value = "Newer draft";
+          editor.dispatchEvent(new Event("input"));
+          action("Resolve").click();
+          if (action("Restore draft") || q("#receipt textarea")?.value !== "Recover this draft."
+            || editor.value !== "Newer draft") return notify("error/draft-conflict");
+          action("Back").click();
+          editor.value = "";
+          editor.dispatchEvent(new Event("input"));
+          action("Resolve").click();
+          if (!action("Restore draft")) return notify("error/no-recovery");
+          action("Restore draft").click();
+        } else if (step === 3 && !q("#send").disabled) {
+          if (editor.value !== "Recover this draft.") return notify("error/lost-text");
+          step++;
+          editor.value = "Check pairing first.";
           q("#send").click(); q("#send").click();
+        } else if (step >= 4 && step <= 6 && action("Check delivery")) {
+          const queued = q("#receipt").textContent.includes("Queued on computer");
+          if (queued !== (step === 6)) return notify("error/wrong-queue-status-" + step);
+          step++;
+          action("Check delivery").click();
         }
         if (!sent && q("#main").textContent.includes("Back online.") && q("#receipt").textContent === "Sent") {
+          if (q("#title").textContent !== "Renamed thread" || q("#send").disabled) return notify("error/stale-view");
           sent = true; notify("sent");
         }
-        if (sent && q("#status").textContent.includes("Offline") && !q("article")) notify("revoked");
       }, 500);
     ` } });
   const output = join(dir, "DerivedData");
@@ -300,5 +351,6 @@ test("installed iPhone app pairs, reads, sends once and sees a new page over enc
   assert.equal(signIns, 2);
   assert.equal(refreshes, 1);
   assert.equal(sends, 1);
-  assert.equal(receipts, 1);
+  assert.equal(missing, 1);
+  assert.equal(receipts, 4);
 });

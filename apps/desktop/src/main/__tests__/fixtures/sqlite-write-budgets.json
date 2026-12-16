@@ -1,9 +1,10 @@
 {
+  "connect-missing-gateway": {"commits": 0, "note": "restore and five retries before the listener starts", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},
   "messaging-plan-review-approve": {"commits": 7, "note": "Approve on the plan card, once per operator decision: one pending-intent delete, then the ordinary reply path's delivery and observed-surface rows and the card's closing update.", "observedWalBytes": 98880, "rowsChanged": 7, "statements": 7},
   "messaging-plan-review-present": {"commits": 5, "note": "A turn that proposed a plan ends, once per proposing turn and binding: three delivery rows (the plan message, the card, the turn end) and two pending-intent commits (the card, then its surface).", "observedWalBytes": 70040, "rowsChanged": 5, "statements": 5},
   "composer-short-draft-finalization": {"commits": 2, "note": "Clearing one short draft commits its final journal entry and removes the live draft in a second commit.", "observedWalBytes": 32960, "rowsChanged": 2, "statements": 2},
   "connect-phone-reply": {"commits": 3, "note": "one text turn, one retry and two receipt reads", "observedWalBytes": 24752, "rowsChanged": 3, "statements": 4},
-  "connect-profile-lease": {"commits": 2, "note": "link, ten reconnects and unlink on an active profile", "observedWalBytes": 20600, "rowsChanged": 2, "statements": 2},
+  "connect-profile-lease": {"commits": 2, "note": "gateway start, Connect restore and five tunnel retries, gateway stop", "observedWalBytes": 20600, "rowsChanged": 2, "statements": 2},
   "corrections-drafted": {"commits": 15, "note": "Two reviewed targets in one Dreaming batch", "observedWalBytes": 230720, "rowsChanged": 27, "statements": 29},
   "corrections-settled": {"commits": 2, "note": "One adoption and one dismissal", "observedWalBytes": 32960, "rowsChanged": 2, "statements": 2},
   "corrections-idle": {"commits": 0, "note": "Rescan after adoption and dismissal", "observedWalBytes": 0, "rowsChanged": 0, "statements": 0},

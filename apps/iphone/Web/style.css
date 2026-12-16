@@ -23,5 +23,7 @@ h1 { font-size: 1.65rem; letter-spacing: -.035em; }
 p { line-height: 1.5; color: #d3cec7; }
 code { color: #ffad66; font-size: 1.4rem; letter-spacing: .12em; }
 footer { background: #090909; padding: 0 12px 10px; border-top: 1px solid #262626; }
-#receipt { padding: 6px 0; }
+#receipt:empty { display: none; }
+#receipt { max-height: 38dvh; overflow-y: auto; overflow-wrap: anywhere; }
+#receipt textarea { display: block; margin-top: 6px; }
 #receipt button { margin-left: 10px; }

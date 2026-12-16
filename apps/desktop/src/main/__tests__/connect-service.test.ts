@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { IncomingMessage } from "node:http";
 import { once } from "node:events";
 import WebSocket from "ws";
 import { afterEach, expect, it, vi } from "vitest";
@@ -11,6 +12,7 @@ import { Pwf3CollectionId } from "@pwragent/shared/contracts/pwf3";
 import { Pwf3IdentityKeyStore } from "../federation/pwf3-identity-key-store";
 import type { ConnectRegistration } from "../federation/cloudflare-setup-storage";
 import { disposeManagedConnect, getManagedConnect } from "../federation/connect-service";
+import { ConnectReads } from "../federation/connect-reads";
 
 const hostname = "gateway.example.com";
 const setup = {
@@ -20,14 +22,14 @@ const setup = {
 const state = vi.hoisted(() => ({
   saved: undefined as ConnectRegistration | undefined,
   release: vi.fn(), secure: vi.fn(), load: vi.fn(), boundary: vi.fn(), probe: vi.fn(),
-  version: 1,
+  version: 1, subscribe: vi.fn<(listener: (change: object) => void) => () => void>(() => () => {}),
 }));
 let gateway: FederationGatewayWebSocketServer;
 let endpoint = "";
 vi.mock("../federation/federation-runtime", () => ({ getDesktopFederationRuntime: () => ({ phoneGateway: () => gateway }) }));
 vi.mock("../federation/cloudflare-security-validation", () => ({ validateCloudflareBoundary: state.boundary }));
 vi.mock("../federation/cloudflare-access-sign-in", () => ({ getCloudflareAccessSignIn: () => ({ probe: state.probe }) }));
-vi.mock("../app-server/backend-registry", () => ({ getDesktopBackendRegistry: () => ({ onEvent: () => () => {} }) }));
+vi.mock("../app-server/backend-registry", () => ({ getDesktopBackendRegistry: () => ({ onEvent: state.subscribe }) }));
 vi.mock("../app-server/navigation-query-source", () => ({ loadLocalNavigationQueryIndex: async () => ({ threads: [] }) }));
 vi.mock("../runtime-lease-manager", () => ({
   getRuntimeLeaseManager: () => ({
@@ -60,6 +62,8 @@ async function prepare(verify: (token: string) => boolean | Promise<boolean> = t
 
 afterEach(async () => {
   await disposeManagedConnect();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
   await gateway?.stop();
   state.saved = undefined;
   vi.unstubAllGlobals();
@@ -94,6 +98,70 @@ it("requires both authenticated and anonymous controls for HTTP and upgrade, inc
   state.boundary.mockResolvedValueOnce([]);
   await getManagedConnect().run({ action: "restore" });
   await expect(getManagedConnect().run({ action: "connect-pair" })).rejects.toThrow("offline");
+});
+
+it.each(["starting", "denied", "bypass"] as const)("only retries an unavailable tunnel during restore (%s)", async reason => {
+  await prepare();
+  await getManagedConnect().run({ action: "connect-gateway" });
+  await disposeManagedConnect();
+  const { validateCloudflareBoundary } = await vi.importActual<typeof import("../federation/cloudflare-security-validation")>(
+    "../federation/cloudflare-security-validation");
+  state.boundary.mockImplementationOnce(options => validateCloudflareBoundary({
+    ...options, request: async input => {
+      if (input.credentials) return { status: reason === "denied" ? 403 : 530, ray: "edge" };
+      if (reason === "bypass") gateway.securityProbes.observe({
+        headers: { "x-pwragent-security-probe": input.id },
+      } as unknown as IncomingMessage);
+      return { status: 401, ray: "edge" };
+    },
+  }));
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const service = getManagedConnect();
+  await service.run({ action: "restore" });
+  await expect(service.run({ action: "connect-pair" })).rejects.toThrow("offline");
+  expect(service.status.state).toBe(reason === "starting" ? "reconnecting" : "failed");
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(service.status.state).toBe(reason === "starting" ? "online" : "failed");
+});
+
+it.each(["boundary", "probe"] as const)("cancels the active %s on shutdown before waiting for validation", async phase => {
+  await prepare();
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let signal: AbortSignal | undefined;
+  state[phase].mockImplementationOnce((options, abort) => {
+    signal = phase === "boundary" ? options.signal : abort;
+    entered.resolve();
+    return release.promise;
+  });
+  const service = getManagedConnect();
+  const startup = service.run({ action: "connect-gateway" });
+  await entered.promise;
+  const closed = disposeManagedConnect();
+  const aborted = signal?.aborted;
+  release.resolve();
+  await Promise.all([startup, closed]);
+  expect(aborted).toBe(true);
+  expect(service.status.state).toBe("off");
+  expect(state.saved).toBeUndefined();
+});
+
+it("coalesces local navigation changes and invalidates the watched transcript on rewind", async () => {
+  await prepare();
+  const changes: Set<string>[] = [];
+  vi.spyOn(ConnectReads.prototype, "invalidate").mockImplementation(keys => { changes.push(new Set(keys)); });
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  await getManagedConnect().run({ action: "connect-gateway" });
+  const [event] = state.subscribe.mock.calls[0];
+  const emit = (method: string, threadId: string, extra = {}) =>
+    event({ backend: "codex", notification: { method, params: { threadId } }, ...extra });
+  emit("thread/rewound", "remote", { federationTarget: { scope: "remote" } });
+  emit("item/agentMessage/delta", "stream");
+  emit("thread/rewound", "a");
+  emit("thread/name/updated", "b");
+  emit("thread/archived", "c");
+  await vi.advanceTimersByTimeAsync(300);
+  expect(changes).toEqual([new Set(["a", "b", "c"].map(id => JSON.stringify(["codex", id])))]);
 });
 
 it("rejects an Access change while validation is in flight", async () => {

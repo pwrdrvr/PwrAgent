@@ -165,7 +165,7 @@ test("Connect account, PWF3 browser and owner interoperate over a managed tunnel
       assert.equal(request.preserveAutomaticArchive, true);
       assert.equal(request.limit, 10);
       return { replay: {
-        messages: [{ id: request.before ?? "latest", role: "user",
+        messages: [{ id: request.before ?? "latest", role: "user", origin: { kind: "automation" },
           text: request.before ? "Earlier from owner" : "Latest from owner " + "x".repeat(70000) }],
         pagination: request.before ? { hasPreviousPage: false } : { hasPreviousPage: true, previousCursor: "cursor" },
       } };
@@ -245,6 +245,7 @@ test("Connect account, PWF3 browser and owner interoperate over a managed tunnel
   await expect(page.getByText("Invisible")).toHaveCount(0);
   await tap("Local thread 0");
   await expect(page.getByText(/Latest from owner/)).toBeVisible();
+  await expect(page.getByText("Automation", { exact: true })).toBeVisible();
   assert.ok(await fits());
   await tap("Earlier messages");
   await expect(page.getByText("Earlier from owner")).toBeVisible();

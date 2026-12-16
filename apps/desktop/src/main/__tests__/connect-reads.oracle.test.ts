@@ -8,6 +8,8 @@ import { body, record, tuple } from "@pwragent/federation/pwf3-navigation/wire";
 import { decodeWireError, type Pwf3Frame } from "@pwragent/federation/pwf3/codec";
 import { Pwf3CollectionId as Id, WireErrorCode as E, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import type { DurableTurnReceipt } from "@pwragent/shared/contracts/durable-turn-requests";
+import type { AppServerThreadMessageOriginKind } from "@pwragent/shared/contracts/normalized-app-server";
 import { ConnectReads } from "../federation/connect-reads";
 import { Pwf3IdentityKeyStore } from "../federation/pwf3-identity-key-store";
 
@@ -118,6 +120,39 @@ it("refreshes only the open backend and thread, then resumes all list updates on
     const list = f.nextEvent();
     f.invalidate([]);
     expect(Number(body((await list).payload).get(3))).toBe(5);
+  } finally { f.close(); }
+});
+
+it("projects only the origin kind of each message and the current title", async () => {
+  const kinds: AppServerThreadMessageOriginKind[] = ["automation", "agent", "sub-agent", "messaging", "pwragent"];
+  const messages = kinds.map(kind => ({ id: kind, role: "user" as const, text: "Instruction",
+    origin: { kind, dependencyId: "owner-private" } }));
+  const f = await fixture(async () => ({ replay: { ...empty.replay, messages } }));
+  try {
+    const page = record(body((await f.call("thread.readPage", tuple("a", "codex"))).payload).get(1));
+    expect(page.get(1)).toEqual(kinds.map(kind => tuple(kind, "user", "Instruction", kind)));
+    expect(page.get(4)).toBe("Local");
+  } finally { f.close(); }
+});
+
+it("projects a confirmed queue entry only after the owner's queue result, on submit and lookup", async () => {
+  const id = randomUUID();
+  const base = { version: 1, id, payloadHash: "hash", ownerInstanceId: owner.id, backend: "codex",
+    threadId: "a", queueEntryId: id, acceptedAt: 1, updatedAt: 1, expiresAt: 2 } as const;
+  let receipt: DurableTurnReceipt = { ...base, state: "accepted" };
+  const f = await fixture(async () => empty, { ownerId: () => owner.id,
+    submit: async () => receipt, get: async () => receipt }, true);
+  try {
+    for (const [state, queued] of [["accepted", false], ["dispatching", false], ["accepted", true],
+      ["dispatched", false], ["uncertain", false]] as const) {
+      receipt = { ...base, state, result: queued
+        ? { backend: "codex", threadId: "a", turnId: "", queueStatus: "queued" } : undefined };
+      for (const method of ["thread.reply", "thread.receipt"]) {
+        const params = method === "thread.reply" ? tuple("a", "codex", id, Date.now(), "Hello") : tuple("a", "codex", id);
+        const result = record(body((await f.call(method, params)).payload).get(1));
+        expect(result).toEqual(tuple(state, undefined, id, queued ? "queued" : undefined));
+      }
+    }
   } finally { f.close(); }
 });
 

@@ -5023,23 +5023,65 @@ describe("sqlite write metrics", () => {
     expectSqliteWriteBudget({ scenario: "connect-phone-reply", note: "one text turn, one retry and two receipt reads", writes });
   });
 
-  it("Connect shares the profile lease without writing per read or reconnect", async () => {
+  it("Connect budgets real restoration retries with a missing listener and a shared gateway", async () => {
+    const storage = await import("../federation/cloudflare-setup-storage");
+    const federation = await import("../federation/federation-runtime");
+    const validation = await import("../federation/cloudflare-security-validation");
+    const runtime = await import("../runtime-lease-manager");
+    const { getManagedConnect, disposeManagedConnect } = await import("../federation/connect-service");
     const leases = new RuntimeLeaseManager({
       instanceId: "connect-owner", processId: 1234, profileName: "default",
       store: new AppRuntimeInstanceStore(stateDb),
     });
     leases.acquire("messaging");
-    const { writes } = await measureSqliteWrites(() => {
-      expect(leases.acquire("federation", "connect").acquired).toBe(true);
-      for (let i = 0; i < 10; i++) {
-        expect(leases.acquire("federation", "connect").acquired).toBe(true);
+    const hostname = "test.example.com";
+    const gateway = { team: "team.cloudflareaccess.com", applicationId: "app", audience: "aud" };
+    const phoneGateway = vi.fn<() => object | undefined>();
+    const mocks = [
+      vi.spyOn(runtime, "getRuntimeLeaseManager").mockReturnValue(leases),
+      vi.spyOn(federation, "getDesktopFederationRuntime").mockReturnValue({ phoneGateway } as unknown as ReturnType<typeof federation.getDesktopFederationRuntime>),
+      vi.spyOn(storage, "requireSecureStorage").mockImplementation(() => {}),
+      vi.spyOn(storage, "loadConnectRegistration").mockResolvedValue({
+        host: randomUUID(), hostname, gateway, devices: [], privateKeyPem: "unused",
+      }),
+      vi.spyOn(storage, "saveConnectRegistration").mockResolvedValue(undefined),
+      vi.spyOn(storage, "loadCloudflareSetup").mockResolvedValue({
+        version: 1, hostname, accountId: "a", zoneId: "z", zoneName: "example.com", name: "test", listenPort: 1,
+        gate: "oauth", teamDomain: gateway.team, applicationId: "app", applicationAud: "aud", dnsId: "dns",
+        clients: [], verifier: { id: "id", label: "test", expiresAt: "", revoked: false, clientId: "id", clientSecret: "test" },
+      }),
+      vi.spyOn(validation, "validateCloudflareBoundary").mockRejectedValue(new Error("Tunnel starting")),
+    ];
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const restore = async () => {
+      phoneGateway.mockClear();
+      const service = getManagedConnect();
+      await service.run({ action: "restore" });
+      await vi.advanceTimersByTimeAsync(62_000);
+      expect(phoneGateway).toHaveBeenCalledTimes(6);
+      expect(service.status.state).toBe("failed");
+      await disposeManagedConnect();
+    };
+    try {
+      const missing = await measureSqliteWrites(restore);
+      expectSqliteWriteBudget({
+        scenario: "connect-missing-gateway", note: "restore and five retries before the listener starts", writes: missing.writes,
+      });
+      const { writes } = await measureSqliteWrites(async () => {
+        leases.acquire("federation");
+        phoneGateway.mockReturnValue({ securityProbes: {} });
+        await restore();
         expect(leases.snapshot("federation").leaseHeld).toBe(true);
-      }
-      leases.release("federation", "connect");
-    });
-    expectSqliteWriteBudget({
-      scenario: "connect-profile-lease", note: "link, ten reconnects and unlink on an active profile", writes,
-    });
+        leases.release("federation");
+      });
+      expectSqliteWriteBudget({
+        scenario: "connect-profile-lease", note: "gateway start, Connect restore and five tunnel retries, gateway stop", writes,
+      });
+    } finally {
+      await disposeManagedConnect();
+      vi.useRealTimers();
+      for (const mock of mocks) mock.mockRestore();
+    }
   });
 
   it("holds runtime lease acquisition and release to its budget", async () => {

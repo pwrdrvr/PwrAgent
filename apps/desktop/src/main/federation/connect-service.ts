@@ -4,6 +4,7 @@ import type { Pin } from "@pwragent/federation/pwf3-crypto/index";
 import { generateFederationIdentityKeyPair } from "@pwragent/federation/federation-identity";
 import { phonePath } from "@pwragent/federation/pwf3-transport/connect-host";
 import type { CloudflareSetupRequest, CloudflareSetupStatus } from "@pwragent/shared/contracts/federation-cloudflare";
+import { navigationQueryEventRequiresRefresh } from "@pwragent/shared/navigation-query-events";
 import { getDesktopBackendRegistry } from "../app-server/backend-registry";
 import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
 import { getRuntimeLeaseManager } from "../runtime-lease-manager";
@@ -23,7 +24,7 @@ type Action = Extract<CloudflareSetupRequest, { action: `connect-${string}` }> |
 
 class SetupFailure extends Error {}
 
-async function protectedGateway(record: ConnectRegistration | undefined, signal: AbortSignal) {
+async function protectedGateway(record: ConnectRegistration | undefined, signal: AbortSignal, claim: () => void) {
   if (record && !record.gateway) {
     throw new SetupFailure("This older link has no edge authentication. Unlink it and pair again through Cloudflare Access.");
   }
@@ -42,17 +43,23 @@ async function protectedGateway(record: ConnectRegistration | undefined, signal:
   const current = () => getDesktopFederationRuntime().phoneGateway(listenPort);
   const gateway = current();
   if (!gateway) throw new Error("Gateway unavailable");
+  // Join the running listener's lease. A timer waiting for a listener must
+  // neither take ownership of Federation nor persist a lease on every retry.
+  claim();
   const endpoint = "https://" + hostname;
   // Check the exact phone route. A policy on the root alone is insufficient.
   const checks = await validateCloudflareBoundary({
-    endpoint: endpoint + phonePath, gate: "oauth", probes: gateway.securityProbes,
+    endpoint: endpoint + phonePath, gate: "oauth", probes: gateway.securityProbes, signal,
     credentials: { accessClientId: setup.verifier.clientId, accessClientSecret: setup.verifier.clientSecret },
   });
   signal.throwIfAborted();
   if (checks.length !== 4 || !checks.every(check => check.passed)) {
+    if (checks.length === 4 && checks.every(check => check.passed || check.transient)) {
+      throw new Error("Gateway temporarily unavailable");
+    }
     throw new SetupFailure("Cloudflare Access could not confirm edge protection for the iPhone route. Check the Access policy and retry.");
   }
-  await getCloudflareAccessSignIn().probe(endpoint);
+  await getCloudflareAccessSignIn().probe(endpoint, signal);
   signal.throwIfAborted();
   const active = () => getCloudflareSetupStorageVersion() === version && current() === gateway;
   if (!active()) throw new Error("Gateway changed during setup");
@@ -94,7 +101,14 @@ class ManagedConnect {
 
   cancel() { this.controller?.abort(); }
 
-  private async stop() {
+  private claim = () => {
+    if (!getRuntimeLeaseManager().acquire("federation", "connect").acquired) {
+      throw new SetupFailure("Another instance is using Federation for this profile.");
+    }
+    this.held = true;
+  };
+
+  private stop() {
     clearTimeout(this.retry);
     this.cancel();
     this.pairing.cancel();
@@ -110,7 +124,7 @@ class ManagedConnect {
     this.stopped = true;
     this.cancel();
     await this.work;
-    await this.stop();
+    this.stop();
     this.state = { linked: false, state: "off" };
   }
 
@@ -143,7 +157,7 @@ class ManagedConnect {
     if (action === "connect-status") return;
 
     let linked = this.state.linked;
-    await this.stop();
+    this.stop();
     const controller = this.controller = new AbortController();
     const { signal } = controller;
     try {
@@ -154,14 +168,10 @@ class ManagedConnect {
         this.state = { linked: false, state: "off" };
         return;
       }
-      if (!getRuntimeLeaseManager().acquire("federation", "connect").acquired) {
-        this.state = { linked, state: "failed", detail: "Another instance is using Federation for this profile." };
-        return;
-      }
-      this.held = true;
       if (action === "connect-unlink") {
+        this.claim();
         await saveConnectRegistration(undefined);
-        await this.stop();
+        this.stop();
         this.state = { linked: false, state: "off", detail: record?.gateway
           ? "Phone access removed. Your gateway is unchanged."
           : "Remove the unused DNS record for " + record?.hostname + " and tunnel pwragent-" + record?.host + " in Cloudflare." };
@@ -173,7 +183,7 @@ class ManagedConnect {
         throw new SetupFailure("Connect requires secure storage. Use a signed PwrAgent build with OS credential storage enabled.");
       }
       this.state = { linked, state: "starting" };
-      const target = await protectedGateway(record, signal);
+      const target = await protectedGateway(record, signal, this.claim);
       if (!record) {
         record = { host: randomUUID(), hostname: target.hostname, gateway: target.policy,
           privateKeyPem: generateFederationIdentityKeyPair().privateKeyPem, devices: [] };
@@ -188,7 +198,7 @@ class ManagedConnect {
       this.failures = 0;
     } catch (error) {
       const cancelled = signal.aborted;
-      await this.stop();
+      this.stop();
       if (cancelled && !linked) {
         this.state = { linked: false, state: "off" };
         return;
@@ -237,8 +247,8 @@ class ManagedConnect {
     const unsubscribe = registry.onEvent(event => {
       if (event.federationLocalOnly || event.federationTarget?.scope === "remote") return;
       const { method, params } = event.notification;
+      if (method !== "item/completed" && !navigationQueryEventRequiresRefresh(method, params)) return;
       if (method !== "navigation/invalidated") {
-        if (method !== "turn/completed" && method !== "turn/started" && method !== "item/completed") return;
         const id = (params as { threadId?: unknown } | undefined)?.threadId;
         if (typeof id !== "string" || changed.size >= 64) all = true;
         else changed.add(JSON.stringify([event.backend, id]));

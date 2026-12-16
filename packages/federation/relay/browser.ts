@@ -1,4 +1,5 @@
 import { check } from "../src/pwf3/cbor-values";
+import { connectAuthor } from "../src/connect";
 import { deviceId, fields, openViewer, ReadError, tuple, type Machine } from "./viewer";
 
 const byId = (id: string) => document.getElementById(id)!;
@@ -141,6 +142,7 @@ function displayHost(host: Machine) {
       if (generation !== display) return;
       const rows = page.get(thread ? 1 : 6);
       check(Array.isArray(rows));
+      if (thread && page.has(4)) title.textContent = thread.title = String(page.get(4) || "Untitled thread");
       const fragment = new DocumentFragment();
       for (const item of rows) {
         const row = fields(item);
@@ -148,7 +150,7 @@ function displayHost(host: Machine) {
           const role = String(row.get(2));
           const article = element("article");
           if (role === "user") article.className = "user";
-          article.append(element("strong", role === "user" ? "You" : "Assistant"), element("p", String(row.get(3))));
+          article.append(element("strong", connectAuthor(role, row.get(4))), element("p", String(row.get(3))));
           fragment.append(article);
         } else {
           const id = row.get(1), backend = row.get(17);

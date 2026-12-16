@@ -1,6 +1,6 @@
 import { fields, openViewer, tuple, type Machine, type PhoneIdentity, type ViewerSocket } from "../../packages/federation/relay/viewer";
 import { check } from "../../packages/federation/src/pwf3/cbor-values";
-import { connectKey, hostId } from "../../packages/federation/src/connect";
+import { connectAuthor, connectKey, hostId } from "../../packages/federation/src/connect";
 
 type Thread = { id: string; backend: string; title: string };
 type Computer = Machine & { device: string; team: string };
@@ -209,6 +209,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   let retry: ReturnType<typeof setTimeout>;
   let update: ReturnType<typeof setTimeout>;
   let pending: Pending | undefined;
+  let resolving = false, stale = false;
   let pairing = invite;
   let pageRows: HTMLElement[] = [];
   const draftKey = (thread: Thread) => JSON.stringify([host.id, thread.backend, thread.id]);
@@ -219,18 +220,47 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   rejoin = () => connect(host, selected, pairing);
   const online = () => { status.textContent = "Encrypted · " + host.label; };
 
-  function showPending() {
+  function showPending(outcome?: "failed" | "cancelled") {
     if (!pending) return;
+    resolving = false;
     send.disabled = true;
-    receipt.replaceChildren(element("span", "Unconfirmed reply · " + pending.thread.title),
+    const label = outcome ? "Turn " + outcome : "Unconfirmed reply";
+    receipt.replaceChildren(element("span", label + " · " + pending.thread.title),
       button("Check delivery", () => void checkDelivery()),
-      button("Resolve", () => {
-        if (submitting || !pending) return;
-        receipt.replaceChildren(element("span", "The reply may have been delivered. Check the thread first."),
-          button("Keep checking", showPending), button("Clear local receipt", () => {
-            if (pending && !submitting) void finish(pending, "Receipt cleared").catch(storageFailure);
-          }));
-      }));
+      button("Resolve", () => resolvePending(outcome)));
+  }
+
+  function resolvePending(outcome?: "failed" | "cancelled") {
+    const item = pending;
+    if (submitting || !item) return;
+    resolving = true;
+    const original = element("textarea", "");
+    original.readOnly = true;
+    original.value = item.text;
+    original.setAttribute("aria-label", "Original reply");
+    const key = draftKey(item.thread);
+    const hasDraft = () => drafts.get(key) || (same(item.thread) && editor.value);
+    const resolve = async (restore: boolean) => {
+      if (signal.aborted || submitting || pending !== item) return;
+      if (restore) {
+        // A newer draft belongs to the operator. Keep both texts available.
+        if (hasDraft()) return resolvePending(outcome);
+        drafts.set(key, item.text);
+        if (same(item.thread)) editor.value = item.text;
+      }
+      submitting = true;
+      try {
+        await finish(item, restore ? "Draft restored. Check the thread before sending again." : "Receipt cleared");
+      } catch { storageFailure(); }
+      finally { submitting = false; }
+    };
+    const warning = outcome ? "Turn " + outcome + "." : "This reply may have arrived.";
+    receipt.replaceChildren(element("span", warning + " Check the thread before resending."), original,
+      button("Back", () => showPending(outcome)));
+    if (!hasDraft()) {
+      receipt.append(button("Restore draft", () => void resolve(true)));
+    } else receipt.append(element("span", "Copy the original above to keep your newer draft."));
+    receipt.append(button("Clear local receipt", () => void resolve(false)));
   }
 
   async function finish(item: Pending, message: string) {
@@ -238,13 +268,14 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
     await vault("write", host.id, "");
     if (signal.aborted) return;
     pending = undefined;
+    resolving = false;
     receipt.textContent = message;
-    send.disabled = false;
+    send.disabled = stale;
   }
 
   async function checkDelivery(submit = false) {
     const item = pending;
-    if (!item || submitting || !viewer || signal.aborted) return;
+    if (!item || submitting || resolving || !viewer || signal.aborted) return;
     submitting = true;
     send.disabled = true;
     receipt.textContent = submit ? "Sending…" : "Checking delivery…";
@@ -253,8 +284,9 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       if (submit) {
         await vault("write", host.id, JSON.stringify(item));
         if (signal.aborted) return;
-        drafts.delete(draftKey(item.thread));
-        if (same(item.thread)) editor.value = "";
+        const key = draftKey(item.thread);
+        if (drafts.get(key) === item.text) drafts.delete(key);
+        if (same(item.thread) && editor.value === item.text) editor.value = "";
       }
       const result = await viewer.read(submit ? "thread.reply" : "thread.receipt",
         tuple(item.thread.id, item.thread.backend, item.id, submit ? item.created : undefined, submit ? item.text : undefined));
@@ -262,12 +294,13 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       check(result.get(3) === item.id);
       const state = result.get(1), outcome = result.get(2);
       if (state === "completed" && (outcome === "failed" || outcome === "cancelled")) {
+        if (drafts.get(draftKey(item.thread))) return showPending(outcome);
         drafts.set(draftKey(item.thread), item.text);
         if (same(item.thread) && !editor.value) editor.value = item.text;
         await finish(item, "Turn " + outcome + ". Check the thread before resending.");
       } else if (state === "dispatched" || state === "completed") {
         await finish(item, state === "completed" ? "Completed" : "Sent");
-      } else if (state === "accepted" || state === "dispatching") {
+      } else if (state === "accepted" && result.get(4) === "queued") {
         receipt.replaceChildren(element("span", "Queued on computer"), button("Check delivery", () => void checkDelivery()));
       } else showPending();
     } catch {
@@ -289,7 +322,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
 
   editor.oninput = () => { if (selected) drafts.set(draftKey(selected), editor.value); };
   send.onclick = () => {
-    if (!viewer || !selected || pending || submitting || !editor.value.trim() || signal.aborted) return;
+    if (!viewer || !selected || stale || pending || submitting || !editor.value.trim() || signal.aborted) return;
     if (new TextEncoder().encode(editor.value).length > 16384) {
       receipt.textContent = "Your message exceeds 16 KiB.";
       return;
@@ -315,12 +348,13 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       if (signal.aborted || revision !== version) return;
       const rows = page.get(thread ? 1 : 6);
       check(Array.isArray(rows));
+      if (thread && page.has(4)) title.textContent = thread.title = String(page.get(4) || "Untitled thread");
       const incoming = rows.map(item => {
         const row = fields(item);
         if (thread) {
           const role = String(row.get(2));
           const node = element("article", "", role === "user" ? "user" : "");
-          node.append(element("small", role === "user" ? "You" : role === "assistant" ? "Assistant" : role), document.createTextNode(String(row.get(3))));
+          node.append(element("small", connectAuthor(role, row.get(4))), document.createTextNode(String(row.get(3))));
           node.dataset.key = String(row.get(1));
           return node;
         }
@@ -340,11 +374,14 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
         if (thread) content.prepend(more); else content.append(more);
       }
       footer.hidden = !thread || page.get(3) !== true;
+      if (!cursor && !dirty) stale = false;
+      send.disabled = stale || !!pending;
       if (thread && cursor) content.scrollTop = top + content.scrollHeight - height;
       else if (thread && wasBottom) content.scrollTop = content.scrollHeight;
       else content.scrollTop = top;
       if (!footer.hidden && pending) void checkDelivery();
-      online();
+      if (stale) status.textContent = "New activity · Refresh for latest";
+      else online();
     } catch {
       if (!signal.aborted && version === revision) status.textContent = "Unable to read this page. Try refreshing.";
     } finally {
@@ -354,6 +391,10 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
   }
 
   function changed() {
+    if (selected) {
+      stale = true;
+      send.disabled = true;
+    }
     if (loading) { dirty = true; return; }
     clearTimeout(update);
     update = setTimeout(() => {
@@ -426,6 +467,7 @@ function connect(host: Computer, selected?: Thread, invite?: { expires: number; 
       }
       pending = JSON.parse(await vault("read", host.id) || "null") ?? undefined;
       if (signal.aborted || !viewer) return;
+      if (pending) showPending();
       send.disabled = !!pending;
       attempts = 0;
       refresh.hidden = false;
