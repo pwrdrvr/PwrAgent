@@ -201,13 +201,13 @@ function replay(commands: Command[]): void {
   pane.getBoundingClientRect = () => ({
     top: 0, bottom: 700, left: 0, right: 800, width: 800, height: 700, x: 0, y: 0, toJSON: () => ({}),
   });
-  const popover = document.querySelector<HTMLElement>(".transcript-quote-popover")!;
   const model: Model = { selection: "none", dragging: false, open: false, now: 0 };
   try {
     for (const [index, cmd] of commands.entries()) {
       perform(pane, cmd);
       step(model, cmd);
-      expect({ index, cmd, open: popover.dataset.open === "true" }).toEqual({ index, cmd, open: model.open });
+      const open = document.querySelector<HTMLElement>(".transcript-quote-popover")?.dataset.open === "true";
+      expect({ index, cmd, open }).toEqual({ index, cmd, open: model.open });
     }
   } finally {
     cleanup();

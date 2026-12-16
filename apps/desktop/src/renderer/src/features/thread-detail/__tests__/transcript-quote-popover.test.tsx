@@ -68,8 +68,17 @@ function setup() {
   pane.getBoundingClientRect = () => ({
     top: 0, bottom: 700, left: 0, right: 800, width: 800, height: 700, x: 0, y: 0, toJSON: () => ({}),
   });
-  const popover = document.querySelector<HTMLElement>(".transcript-quote-popover")!;
-  return { onQuote, pane, popover };
+  // Nothing joins <body> until a selection calls for the button.
+  expect(popoverElement()).toBeNull();
+  return { onQuote, pane };
+}
+
+function popoverElement(): HTMLElement | null {
+  return document.querySelector<HTMLElement>(".transcript-quote-popover");
+}
+
+function isOpen(): boolean {
+  return popoverElement()?.dataset.open === "true";
 }
 
 function selectBetween(start: Node, startOffset: number, end: Node, endOffset: number): Range {
@@ -104,13 +113,13 @@ function textOf(testId: string): Text {
 
 describe("TranscriptQuotePopover", () => {
   it("opens above a selection in an answer and quotes it into the draft", async () => {
-    const { onQuote, pane, popover } = setup();
-    expect(popover).toHaveAttribute("data-open", "false");
+    const { onQuote, pane } = setup();
+    expect(isOpen()).toBe(false);
     await dragSelect(pane, () => selectBetween(textOf("first"), 4, textOf("first"), 25));
-    expect(popover).toHaveAttribute("data-open", "true");
-    expect(popover).toHaveAttribute("data-side", "above");
+    expect(isOpen()).toBe(true);
+    expect(popoverElement()).toHaveAttribute("data-side", "above");
     // Centred over the line, 8px above it.
-    expect(popover.style.top).toBe(`${LINE.top - 8 - popover.offsetHeight}px`);
+    expect(popoverElement()!.style.top).toBe(`${LINE.top - 8 - popoverElement()!.offsetHeight}px`);
 
     const button = screen.getByRole("button", { name: "Quote in composer" });
     // Pressing it must not drop the selection before the click reads it.
@@ -118,7 +127,7 @@ describe("TranscriptQuotePopover", () => {
     fireEvent.click(button);
     expect(onQuote).toHaveBeenCalledWith("> server resets the con");
     expect(document.getSelection()!.isCollapsed).toBe(true);
-    expect(popover).toHaveAttribute("data-open", "false");
+    expect(isOpen()).toBe(false);
   });
 
   it("quotes a passage across paragraphs, a list and a code block as Markdown", async () => {
@@ -141,84 +150,84 @@ describe("TranscriptQuotePopover", () => {
   });
 
   it("clamps a triple-click that ends at the start of the next message to the answer", async () => {
-    const { onQuote, pane, popover } = setup();
+    const { onQuote, pane } = setup();
     await dragSelect(pane, () => selectBetween(textOf("last"), 0, textOf("second-answer"), 0));
-    expect(popover).toHaveAttribute("data-open", "true");
+    expect(isOpen()).toBe(true);
     fireEvent.click(screen.getByRole("button", { name: "Quote in composer" }));
     expect(onQuote).toHaveBeenCalledWith("> It passed 500 runs.");
   });
 
   it("offers nothing for a selection that leaves its answer", async () => {
-    const { pane, popover } = setup();
+    const { pane } = setup();
     await dragSelect(pane, () => selectBetween(textOf("user"), 0, textOf("first"), 10));
-    expect(popover).toHaveAttribute("data-open", "false");
+    expect(isOpen()).toBe(false);
     await dragSelect(pane, () => selectBetween(textOf("last"), 0, textOf("second-answer"), 5));
-    expect(popover).toHaveAttribute("data-open", "false");
+    expect(isOpen()).toBe(false);
     await dragSelect(pane, () => selectBetween(textOf("user"), 0, textOf("user"), 8));
-    expect(popover).toHaveAttribute("data-open", "false");
+    expect(isOpen()).toBe(false);
   });
 
   it("closes when the selection collapses, and while a drag is under way", async () => {
-    const { pane, popover } = setup();
+    const { pane } = setup();
     await dragSelect(pane, () => selectBetween(textOf("first"), 0, textOf("first"), 10));
-    expect(popover).toHaveAttribute("data-open", "true");
+    expect(isOpen()).toBe(true);
     fireEvent.pointerDown(pane, { button: 0 });
-    expect(popover).toHaveAttribute("data-open", "false");
+    expect(isOpen()).toBe(false);
     fireEvent.pointerUp(document);
     document.getSelection()!.collapseToEnd();
     document.dispatchEvent(new Event("selectionchange"));
     await nextFrame();
-    expect(popover).toHaveAttribute("data-open", "false");
+    expect(isOpen()).toBe(false);
   });
 
   it("closes on scroll and returns once the scroll settles", async () => {
-    const { pane, popover } = setup();
+    const { pane } = setup();
     await dragSelect(pane, () => selectBetween(textOf("first"), 0, textOf("first"), 10));
     vi.useFakeTimers();
     fireEvent.scroll(pane);
-    expect(popover).toHaveAttribute("data-open", "false");
+    expect(isOpen()).toBe(false);
     act(() => {
       vi.advanceTimersByTime(QUOTE_POPOVER_SCROLL_SETTLE_MS - 1);
     });
-    expect(popover).toHaveAttribute("data-open", "false");
+    expect(isOpen()).toBe(false);
     act(() => {
       vi.advanceTimersByTime(1);
     });
-    expect(popover).toHaveAttribute("data-open", "true");
+    expect(isOpen()).toBe(true);
   });
 
   it("closes when the window loses focus", async () => {
-    const { pane, popover } = setup();
+    const { pane } = setup();
     await dragSelect(pane, () => selectBetween(textOf("first"), 0, textOf("first"), 10));
     act(() => {
       window.dispatchEvent(new Event("blur"));
     });
-    expect(popover).toHaveAttribute("data-open", "false");
+    expect(isOpen()).toBe(false);
   });
 
   it("stays closed after Escape until the selection changes", async () => {
-    const { pane, popover } = setup();
+    const { pane } = setup();
     await dragSelect(pane, () => selectBetween(textOf("first"), 0, textOf("first"), 10));
     fireEvent.keyDown(document.body, { key: "Escape" });
-    expect(popover).toHaveAttribute("data-open", "false");
+    expect(isOpen()).toBe(false);
     expect(document.getSelection()!.isCollapsed).toBe(false);
     vi.useFakeTimers();
     fireEvent.scroll(pane);
     act(() => {
       vi.advanceTimersByTime(QUOTE_POPOVER_SCROLL_SETTLE_MS);
     });
-    expect(popover).toHaveAttribute("data-open", "false");
+    expect(isOpen()).toBe(false);
     vi.useRealTimers();
     await dragSelect(pane, () => selectBetween(textOf("first"), 0, textOf("first"), 12));
-    expect(popover).toHaveAttribute("data-open", "true");
+    expect(isOpen()).toBe(true);
   });
 
   it("offers the button again when a dismissed selection is made again", async () => {
-    const { pane, popover } = setup();
+    const { pane } = setup();
     const select = () => selectBetween(textOf("first"), 4, textOf("first"), 10);
     await dragSelect(pane, select);
     fireEvent.keyDown(document.body, { key: "Escape" });
-    expect(popover).toHaveAttribute("data-open", "false");
+    expect(isOpen()).toBe(false);
     document.getSelection()!.collapseToEnd();
     document.dispatchEvent(new Event("selectionchange"));
     await nextFrame();
@@ -226,7 +235,7 @@ describe("TranscriptQuotePopover", () => {
     select();
     document.dispatchEvent(new Event("selectionchange"));
     await nextFrame();
-    expect(popover).toHaveAttribute("data-open", "true");
+    expect(isOpen()).toBe(true);
   });
 
   it("returns focus to the transcript when Escape closes the focused button", async () => {
@@ -239,24 +248,24 @@ describe("TranscriptQuotePopover", () => {
   });
 
   it("closes when the selected row leaves the virtual window", async () => {
-    const { pane, popover } = setup();
+    const { pane } = setup();
     await dragSelect(pane, () => selectBetween(textOf("first"), 0, textOf("first"), 10));
     act(() => {
       screen.getByTestId("answer").closest("article")!.remove();
     });
     document.dispatchEvent(new Event("selectionchange"));
     await nextFrame();
-    expect(popover).toHaveAttribute("data-open", "false");
+    expect(isOpen()).toBe(false);
   });
 
   it("closes when the selection moves into the composer", async () => {
-    const { pane, popover } = setup();
+    const { pane } = setup();
     await dragSelect(pane, () => selectBetween(textOf("first"), 0, textOf("first"), 10));
     act(() => screen.getByRole("textbox", { name: "Message" }).focus());
     document.getSelection()!.removeAllRanges();
     document.dispatchEvent(new Event("selectionchange"));
     await nextFrame();
-    expect(popover).toHaveAttribute("data-open", "false");
+    expect(isOpen()).toBe(false);
   });
 });
 

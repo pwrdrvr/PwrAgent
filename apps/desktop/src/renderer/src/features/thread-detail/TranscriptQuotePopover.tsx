@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { QuoteIcon } from "../../icons";
 import { useDismissableLayer } from "../../lib/useDismissableLayer";
@@ -92,6 +92,11 @@ export function TranscriptQuotePopover(props: {
 }) {
   const surfaceRef = useRef<HTMLDivElement>(null);
   const [view, setView] = useState<{ placement?: QuotePopoverPlacement; open: boolean }>({ open: false });
+  // The surface joins <body> only once there is a selection to show it for.
+  // Every open tooltip watches <body>'s children for changes that could move
+  // its anchor, so a surface mounted with the transcript (or each time its
+  // thread's composer comes and goes) cost those tooltips a layout read.
+  const [mounted, setMounted] = useState(false);
   const openRef = useRef(view.open);
   openRef.current = view.open;
   const draggingRef = useRef(false);
@@ -110,7 +115,7 @@ export function TranscriptQuotePopover(props: {
     const scroller = props.scrollContainerRef.current;
     const surface = surfaceRef.current;
     const quotable = scroller ? readQuotableSelection(scroller) : undefined;
-    if (!scroller || !surface || !quotable) {
+    if (!scroller || !quotable) {
       // A selection that went away may come back with the same ends, as a
       // second double-click on the same word does; it gets its button again.
       dismissedRef.current = undefined;
@@ -118,6 +123,12 @@ export function TranscriptQuotePopover(props: {
       return;
     }
     if (sameEnds(dismissedRef.current, quotable.selected)) return;
+    if (!surface) {
+      // First selection worth a button: mount the surface, then place it once
+      // it can be measured (the layout effect below looks again).
+      setMounted(true);
+      return;
+    }
     dismissedRef.current = undefined;
     const lines = typeof quotable.range.getClientRects === "function"
       ? Array.from(quotable.range.getClientRects(), toBox)
@@ -246,6 +257,11 @@ export function TranscriptQuotePopover(props: {
     onQuoteRef.current(formatQuoteBlock(markdown));
   };
 
+  useLayoutEffect(() => {
+    if (mounted) evaluate();
+  }, [mounted, evaluate]);
+
+  if (!mounted) return null;
   const placement = view.placement;
   return createPortal(
     <div
