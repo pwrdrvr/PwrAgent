@@ -125,6 +125,62 @@ describe("NetworkSettings", () => {
     );
   });
 
+  it("does not delete a saved URL whose edit was left invalid behind another mode", async () => {
+    const { onWriteConfig, onClearSecret } = renderPane({
+      httpsProxy: { value: "http://alice@proxy.corp.example:3128", source: "config" },
+      passwords: {
+        http: { configured: false, source: "unset", writable: true },
+        https: { configured: true, source: "keychain", writable: true },
+        all: { configured: false, source: "unset", writable: true },
+      },
+    });
+    fireEvent.change(screen.getByRole("textbox", { name: "HTTPS proxy URL" }), {
+      target: { value: "proxy.corp.example:3128" },
+    });
+    fireEvent.click(screen.getByRole("radio", { name: /System/ }));
+    save();
+    await waitFor(() => expect(onWriteConfig).toHaveBeenCalledWith(
+      { network: { proxy: { mode: "system" } } },
+      expect.any(Function),
+    ));
+    expect(onClearSecret).not.toHaveBeenCalled();
+  });
+
+  it("leaves hand-edited bypass entries alone on an unrelated save, and keeps them when adding", async () => {
+    const { onWriteConfig } = renderPane({
+      noProxy: { value: ["<local>", "Corp.Example"], source: "config" },
+    });
+    fireEvent.click(screen.getByRole("radio", { name: /System/ }));
+    save();
+    await waitFor(() => expect(onWriteConfig).toHaveBeenCalledWith(
+      { network: { proxy: { mode: "system" } } },
+      expect.any(Function),
+    ));
+
+    cleanup();
+    renderPane({ noProxy: { value: ["<local>", "Corp.Example"], source: "config" } });
+    const add = screen.getByRole("textbox", { name: "Add hosts to bypass" });
+    fireEvent.change(add, { target: { value: "10.0.0.0/8" } });
+    fireEvent.keyDown(add, { key: "Enter" });
+    const own = screen.getByRole("list", { name: "Your bypass entries" });
+    expect(within(own).getAllByRole("listitem").map((item) => item.firstChild?.textContent))
+      .toEqual(["<local>", "Corp.Example", "10.0.0.0/8"]);
+  });
+
+  it("refuses to drop a typed password whose URL names no user", () => {
+    const { onWriteConfig, onReplaceSecret } = renderPane({
+      httpProxy: { value: "http://alice@proxy.corp.example:3128", source: "config" },
+    });
+    fireEvent.change(screen.getByLabelText("HTTP proxy password"), { target: { value: "s3cret" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "HTTP proxy URL" }), {
+      target: { value: "http://proxy.corp.example:3128" },
+    });
+    save();
+    expect(screen.getByText("HTTP proxy: add a user name to the URL to save its password.")).toBeInTheDocument();
+    expect(onWriteConfig).not.toHaveBeenCalled();
+    expect(onReplaceSecret).not.toHaveBeenCalled();
+  });
+
   it("lists the shell's proxy variables in System mode and previews loopback in front", () => {
     renderPane({
       mode: { value: "system", source: "default" },

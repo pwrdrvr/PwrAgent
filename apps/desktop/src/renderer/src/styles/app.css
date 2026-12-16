@@ -33643,12 +33643,14 @@ button.stack-display__thread,
   height: 10px;
 }
 
-/* 24px: the WCAG 2.2 target-size floor. */
+/* 24px square: the WCAG 2.2 target-size floor. The negative block margin
+   lets it overhang the chip's 2px padding so the chip stays 24px tall. */
 .network-proxy__chip-remove {
   display: inline-grid;
   place-items: center;
   width: 24px;
-  height: 20px;
+  height: 24px;
+  margin-block: -2px;
   border: 0;
   border-radius: 4px;
   background: transparent;

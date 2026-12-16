@@ -1721,7 +1721,14 @@ export class McpConnectionGatewayService {
       connectionLog.warn("login-shell environment unavailable for a local MCP command", {
         error: error instanceof Error ? error.message : String(error),
       });
-      return process.env;
+      // The cached host env still carries the Network & Proxy settings (and
+      // loopback in NO_PROXY); raw process.env would hand a local server
+      // whatever proxy PwrAgent itself was started with.
+      try {
+        return getDesktopSettingsService().readHostSpawnEnvSnapshot();
+      } catch {
+        return process.env;
+      }
     }
   }
 

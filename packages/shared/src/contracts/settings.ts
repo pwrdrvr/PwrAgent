@@ -1156,12 +1156,6 @@ export const NETWORK_PROXY_PASSWORD_SECRETS: Readonly<Record<NetworkProxyKind, N
   all: "networkAllProxyPassword",
 };
 
-export function isNetworkProxyPasswordSecret(name: string): name is NetworkProxyPasswordSecretName {
-  return name === "networkHttpProxyPassword"
-    || name === "networkHttpsProxyPassword"
-    || name === "networkAllProxyPassword";
-}
-
 /** Settings → Network & Proxy. `[network.proxy]` as read, plus password presence. */
 export type DesktopNetworkSettingsSnapshot = {
   proxy: {

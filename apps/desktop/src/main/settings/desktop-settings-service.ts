@@ -421,6 +421,9 @@ import {
   describeProxyEnvironment,
   networkProxyCacheKey,
   networkProxyUrlFor,
+  redactUrlCredentials,
+  validateProxyUrl,
+  type NetworkProxyKind,
   type NetworkProxyPasswords,
   type NetworkProxySettings,
 } from "@pwragent/shared/network-proxy";
@@ -5376,6 +5379,13 @@ export class DesktopSettingsService {
     const proxy = config.network?.proxy;
     const value = <T,>(saved: T | undefined, fallback: T): DesktopSettingsValue<T> =>
       saved !== undefined ? { value: saved, source: "config" } : { value: fallback, source: "default" };
+    // A password typed into config.toml by hand still reaches the launcher,
+    // but never the renderer: show the URL without it.
+    const url = (saved: string | undefined, kind: NetworkProxyKind): string | undefined => {
+      if (saved === undefined) return undefined;
+      const result = validateProxyUrl(saved, kind);
+      return result.ok && !result.empty ? result.url : redactUrlCredentials(saved);
+    };
     const passwordStates = await Promise.all(NETWORK_PROXY_KINDS.map(async (spec) => [
       spec.kind,
       await this.readSecretState(NETWORK_PROXY_PASSWORD_SECRETS[spec.kind], undefined, storageAvailable),
@@ -5383,9 +5393,9 @@ export class DesktopSettingsService {
     return {
       proxy: {
         mode: value(proxy?.mode, DEFAULT_NETWORK_PROXY_MODE),
-        httpProxy: value(proxy?.httpProxy, ""),
-        httpsProxy: value(proxy?.httpsProxy, ""),
-        allProxy: value(proxy?.allProxy, ""),
+        httpProxy: value(url(proxy?.httpProxy, "http"), ""),
+        httpsProxy: value(url(proxy?.httpsProxy, "https"), ""),
+        allProxy: value(url(proxy?.allProxy, "all"), ""),
         noProxy: value(proxy?.noProxy, []),
         passwords: Object.fromEntries(passwordStates) as DesktopNetworkSettingsSnapshot["proxy"]["passwords"],
         // What System mode passes on: the login-shell env before PwrAgent's

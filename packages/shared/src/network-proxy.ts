@@ -32,8 +32,6 @@ declare const URL: new (input: string) => ParsedUrl;
 
 export type NetworkProxyMode = "system" | "manual" | "none";
 
-export const NETWORK_PROXY_MODES: readonly NetworkProxyMode[] = ["system", "manual", "none"];
-
 export const DEFAULT_NETWORK_PROXY_MODE: NetworkProxyMode = "system";
 
 export function isNetworkProxyMode(value: unknown): value is NetworkProxyMode {
@@ -215,7 +213,9 @@ export function proxyUrlWithPassword(url: string, password: string | undefined):
 // `'`, `(`, `)`, `*` and `!` are legal unencoded in userinfo
 // (`encodeURIComponent` leaves them), so only whitespace, the authority
 // terminators and characters that can't appear unencoded end the match.
-const URL_CREDENTIALS = /([a-z][a-z0-9+.-]*:\/\/)[^\s/?#"<>]+@/gi;
+// Both parts are bounded: this runs on every log line, and an unbounded
+// scheme rescans a long alphanumeric run from each of its characters.
+const URL_CREDENTIALS = /([a-z][a-z0-9+.-]{0,31}:\/\/)[^\s/?#"<>]{1,1024}@/gi;
 
 /**
  * Replace the userinfo of every URL in `text` with `***`. Covers a password,
@@ -294,10 +294,6 @@ function canonicalNoProxyEntry(entry: string): string {
   // `[::1]` and `::1` name the same host; keep the bare form readers agree on.
   const bracketed = /^\[([^\]]+)\]$/.exec(lowered);
   return bracketed ? bracketed[1]! : lowered;
-}
-
-export function isProtectedNoProxyEntry(entry: string): boolean {
-  return (PROTECTED_NO_PROXY_HOSTS as readonly string[]).includes(canonicalNoProxyEntry(entry.trim()));
 }
 
 export type NoProxyParseResult = {

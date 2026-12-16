@@ -189,6 +189,22 @@ describe("network proxy in the host spawn environment", () => {
   });
 });
 
+describe("a password typed into config.toml by hand", () => {
+  it("reaches the launcher but not the Settings snapshot", async () => {
+    const { service } = await proxiedService({
+      toml: `[network.proxy]
+mode = "manual"
+https_proxy = "http://bob:HandTyped99@proxy.corp.example:3128"
+`,
+    });
+    const snapshot = await service.readSettingsProjection();
+    expect(snapshot.network?.proxy.httpsProxy.value).toBe("http://bob@proxy.corp.example:3128");
+    expect(JSON.stringify(snapshot)).not.toContain("HandTyped99");
+    expect(pickProxyEnvironment(await service.resolveHostSpawnEnvAsync()).HTTPS_PROXY)
+      .toBe("http://bob:HandTyped99@proxy.corp.example:3128");
+  });
+});
+
 describe("network proxy at each launcher", () => {
   it("reaches the Codex app server", async () => {
     const { root, service } = await proxiedService({ toml: MANUAL_TOML, password: PASSWORD });

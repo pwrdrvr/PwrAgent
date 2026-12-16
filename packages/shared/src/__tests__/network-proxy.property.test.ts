@@ -277,6 +277,16 @@ describe("redactUrlCredentials", () => {
     expect(redactUrlCredentials(url)).toBe("http://***@a:3128");
   });
 
+  // Every log line runs through this. An unbounded scheme pattern rescanned a
+  // long alphanumeric run from each of its characters: 1.4 s for this 50 KB
+  // line before the fix, a few milliseconds after.
+  it("stays linear on a long alphanumeric run followed by an @", () => {
+    const text = `${"a".repeat(50_000)} mail@example.com`;
+    const started = Date.now();
+    expect(redactUrlCredentials(text)).toBe(text);
+    expect(Date.now() - started).toBeLessThan(250);
+  });
+
   it("leaves text without URL credentials untouched", () => {
     for (const text of ["no urls here", "mail me@example.com", "http://proxy.example.com:3128", "a@b c://d"]) {
       expect(redactUrlCredentials(text)).toBe(text);

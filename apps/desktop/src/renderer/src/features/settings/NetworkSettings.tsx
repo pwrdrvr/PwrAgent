@@ -178,14 +178,15 @@ export function NetworkSettings(props: {
   };
 
   const addEntries = () => {
-    const parsed = parseNoProxyEntries([...entries, addValue]);
     const typed = parseNoProxyEntries(addValue);
     if (typed.invalid.length > 0) {
       setAddProblem(`Not a host name, domain, IP address or CIDR range: ${typed.invalid.join(", ")}`);
       return;
     }
     const repeated = typed.entries.filter((entry) => entries.includes(entry)).concat(typed.duplicates);
-    draft.set("noProxy", parsed.entries.join(","));
+    // Append only: re-parsing the existing chips would drop a hand-edited one.
+    const added = typed.entries.filter((entry) => !entries.includes(entry));
+    draft.set("noProxy", [...entries, ...added].join(","));
     setAddValue("");
     setAddProblem(repeated.length > 0 ? `Already listed: ${repeated.join(", ")}` : undefined);
   };
@@ -199,20 +200,29 @@ export function NetworkSettings(props: {
     const secretWrites: Array<() => Promise<boolean>> = [];
     for (const field of FIELDS) {
       const split = splitUrl(values[field.urlKey], field.kind);
+      // Only Manual shows the URLs, so only Manual reports their problems. An
+      // edit left invalid behind another mode is not saved, and neither is
+      // anything that depends on it: writing it as "" would delete the URL.
+      if (split.error !== undefined) continue;
       const url = split.url ?? "";
       if (url !== proxy[field.urlKey].value) proxyPatch[field.urlKey] = url;
       const secret = NETWORK_PROXY_PASSWORD_SECRETS[field.kind];
       const typedPassword = values[field.passwordKey] || split.password || "";
       const stored = proxy.passwords[field.kind].configured;
-      if (typedPassword && split.username) {
+      if (typedPassword && !split.username) {
+        setSaveError(`${field.label}: add a user name to the URL to save its password.`);
+        return false;
+      }
+      if (typedPassword) {
         secretWrites.push(() => props.onReplaceSecret(secret, typedPassword));
       } else if (stored && (values[field.removeKey] || !split.username)) {
         // No user name left to go with it: a password alone means nothing.
         secretWrites.push(() => props.onClearSecret(secret));
       }
     }
-    const noProxy = parseNoProxyEntries(entries).entries;
-    if (noProxy.join(",") !== proxy.noProxy.value.join(",")) proxyPatch.noProxy = noProxy;
+    // Only a list the operator changed is written. Re-parsing the saved list
+    // would rewrite hand-edited entries on an unrelated save.
+    if (values.noProxy !== proxy.noProxy.value.join(",")) proxyPatch.noProxy = entries;
     setBusy(true);
     try {
       if (Object.keys(proxyPatch).length > 0) {
