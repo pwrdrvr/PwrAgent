@@ -5605,7 +5605,11 @@ function appendCodexSettingsEdits(
   }
   if (codex?.providers !== undefined) {
     const validated = validateCodexModelProviders(codex.providers);
-    const providers = unbindCodexProviderKeysOnOriginChange(validated, existingProviderRows);
+    const providers = unbindCodexProviderHeaderKeysOnOriginChange(
+      unbindCodexProviderKeysOnOriginChange(validated, existingProviderRows),
+      existingProviderRows,
+      codexTable?.provider_headers,
+    );
     edits.push(...codexModelProviderTableEdits(providers));
   }
   if (codex?.allowFast !== undefined) {
@@ -5651,6 +5655,50 @@ function readCodexSkillProfiles(value: unknown): CodexSkillProfile[] | undefined
     name: row?.name,
     hiddenSkills: row?.hidden_skills ?? [],
   })), false);
+}
+
+/**
+ * Origin-change safety for gateway headers, as for a provider's own key: a
+ * header still bound to the vault key it was saved with loses that key when
+ * its provider's endpoint moves to another origin, so the secret is never
+ * redirected to a different host.
+ */
+function unbindCodexProviderHeaderKeysOnOriginChange(
+  providers: readonly CodexModelProviderSettings[],
+  existingProviderRows: unknown,
+  existingHeaderRows: unknown,
+): CodexModelProviderSettings[] {
+  if (!Array.isArray(existingProviderRows) || !Array.isArray(existingHeaderRows)) return [...providers];
+  const previousBaseUrls = new Map<string, string>();
+  for (const row of existingProviderRows) {
+    if (row && typeof row === "object" && typeof row.id === "string" && typeof row.base_url === "string") {
+      previousBaseUrls.set(row.id.trim(), row.base_url);
+    }
+  }
+  const previousKeys = new Map<string, Set<string>>();
+  for (const row of existingHeaderRows) {
+    if (!row || typeof row !== "object" || typeof row.provider !== "string") continue;
+    if (row.source !== "api_key" || typeof row.api_key_id !== "string") continue;
+    const keys = previousKeys.get(row.provider) ?? new Set<string>();
+    keys.add(row.api_key_id);
+    previousKeys.set(row.provider, keys);
+  }
+  return providers.map((provider) => {
+    const keys = previousKeys.get(provider.id);
+    const previousBaseUrl = previousBaseUrls.get(provider.id);
+    if (!keys?.size || !provider.headers?.length || previousBaseUrl === undefined
+      || !didEndpointOriginChange(previousBaseUrl, provider.baseUrl)) {
+      return provider;
+    }
+    return {
+      ...provider,
+      headers: provider.headers.map((header): CodexProviderHeader => {
+        if (header.source !== "apiKey" || !header.apiKeyId || !keys.has(header.apiKeyId)) return header;
+        const { apiKeyId: _unbound, ...rest } = header;
+        return rest;
+      }),
+    };
+  });
 }
 
 /**

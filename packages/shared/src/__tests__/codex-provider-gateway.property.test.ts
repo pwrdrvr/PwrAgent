@@ -89,6 +89,22 @@ describe("gateway headers reach Codex only through its environment", () => {
   });
 });
 
+describe("codexProviderHeaderEnv", () => {
+  it("gives distinct provider ids distinct variables, even when they differ only by - and _", () => {
+    expect(codexProviderHeaderEnv("acme-gw", 0)).not.toBe(codexProviderHeaderEnv("acme_gw", 0));
+    fc.assert(fc.property(
+      fc.stringMatching(/^[a-z][a-z0-9_-]{0,12}$/u),
+      fc.stringMatching(/^[a-z][a-z0-9_-]{0,12}$/u),
+      fc.nat({ max: 31 }),
+      (left, right, index) => {
+        fc.pre(left !== right);
+        expect(codexProviderHeaderEnv(left, index)).not.toBe(codexProviderHeaderEnv(right, index));
+        expect(codexProviderHeaderEnv(left, index)).toMatch(/^[A-Z0-9_]+$/u);
+      },
+    ));
+  });
+});
+
 describe("validation messages", () => {
   it("never echo a value", () => {
     fc.assert(fc.property(secretValue, fc.constantFrom("\n", "\r", "\0"), (value, breakChar) => {

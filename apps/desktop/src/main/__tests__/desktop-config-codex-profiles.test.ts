@@ -117,6 +117,15 @@ describe("Codex provider gateway headers and query parameters", () => {
     expect(codexOf(broken)?.providers?.[0].headers).toEqual(provider.headers);
   });
 
+  it("unbinds a header's vault key when the provider's endpoint moves to another origin", () => {
+    const written = save("", { models: { codex: { providers: [provider] } } });
+    const moved = save(written, { models: { codex: { providers: [{ ...provider, baseUrl: "https://other.example/v1" }] } } });
+    expect(codexOf(moved)?.providers?.[0].headers?.[0]).toEqual({ name: "Authorization", source: "apiKey", prefix: "Bearer " });
+    // A path change on the same origin keeps the key.
+    const samePlace = save(written, { models: { codex: { providers: [{ ...provider, baseUrl: "https://llm-gw.acme.example/v2" }] } } });
+    expect(codexOf(samePlace)?.providers?.[0].headers?.[0]).toEqual(provider.headers[0]);
+  });
+
   it("removes the sidecar rows when a provider's headers are cleared", () => {
     const written = save("", { models: { codex: { providers: [provider] } } });
     const cleared = save(written, { models: { codex: { providers: [{ ...provider, headers: [], queryParams: [] }] } } });

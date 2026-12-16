@@ -37,11 +37,18 @@ describe("CodexAppServerProfileSupport", () => {
     expect(run).toHaveBeenCalledTimes(2);
   });
 
-  it("counts a failed help read as no", async () => {
+  it("counts a failed help read as no for that launch and asks again on the next", async () => {
+    let attempts = 0;
     const support = new CodexAppServerProfileSupport(async () => {
-      throw new Error("spawn ENOENT");
+      attempts += 1;
+      if (attempts === 1) throw new Error("timed out");
+      return "  -p, --profile <CONFIG_PROFILE_V2>\n";
     });
-    expect(await support.check("/missing/codex", undefined, {})).toBe(false);
+    expect(await support.check("/bin/codex", "0.180.0", {})).toBe(false);
+    expect(support.peekLatest("/bin/codex")).toBeUndefined();
+    expect(await support.check("/bin/codex", "0.180.0", {})).toBe(true);
+    expect(support.peekLatest("/bin/codex")).toEqual({ supported: true, version: "0.180.0" });
+    expect(attempts).toBe(2);
   });
 });
 
@@ -128,6 +135,16 @@ describe("DesktopSettingsService gateway headers", () => {
       },
       query: [["api-version", "2025-04-01-preview"]],
     });
+
+    // A key pinned to this endpoint never answers for another provider that
+    // names the same key, whatever order they resolve in.
+    await service.writeConfigPatchTargeted({ models: { codex: { providers: [
+      provider,
+      { ...provider, id: "other", name: "Other", baseUrl: "https://other.example/v1", headers: [provider.headers[0]], queryParams: [] },
+    ] } } });
+    const both = await service.resolveCodexModelProviderEnv();
+    expect(both[codexProviderHeaderEnv("other", 0)]).toBeUndefined();
+    expect(both[codexProviderHeaderEnv("acme", 0)]).toBe("Bearer gw-secret-0123456789");
 
     // The renderer snapshot names the key, never its value.
     const snapshot = JSON.stringify(await service.readSettingsProjection());

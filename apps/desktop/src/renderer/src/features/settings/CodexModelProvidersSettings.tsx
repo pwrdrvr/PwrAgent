@@ -1905,6 +1905,18 @@ function applyPatch(
     next.originUnboundNotice =
       "Endpoint origin changed — the previous API key was unbound so it is never sent to a different host.";
   }
+  if (
+    patch.baseUrl !== undefined
+    && patch.baseUrl !== draft.baseUrl
+    && next.headers.some((header) => header.source === "apiKey" && header.apiKeyId)
+    && didEndpointOriginChange(draft.baseUrl, patch.baseUrl)
+  ) {
+    // Gateway header keys follow the same rule as the provider's own key.
+    next.headers = next.headers.map((header) =>
+      header.source === "apiKey" ? { ...header, apiKeyId: undefined } : header);
+    next.originUnboundNotice =
+      "Endpoint origin changed — API keys were unbound so they are never sent to a different host.";
+  }
   if ((patch.baseUrl !== undefined && patch.baseUrl !== draft.baseUrl)
     || ("apiKeyId" in patch && patch.apiKeyId !== draft.apiKeyId)
     || (patch.removeKey !== undefined && patch.removeKey !== draft.removeKey)) {

@@ -2087,7 +2087,7 @@ export class DesktopSettingsService {
           discovery: codexDiscovery,
           profiles: codexProfiles,
           configProfile: this.resolveConfigString(config.models?.codex?.configProfile),
-          configProfiles: await this.readCodexConfigProfiles(codexProfiles, codexDiscovery),
+          configProfiles: await this.readCodexConfigProfiles(codexProfiles, codexDiscovery, this.resolveActiveCodexCommand(config)),
           authOverlay: this.resolveConfigBoolean(config.models?.codex?.authOverlay, false),
           authOverlayStatus: await this.readCodexAuthOverlayStatus(codexProfiles),
         },
@@ -2450,6 +2450,7 @@ export class DesktopSettingsService {
   private async readCodexConfigProfiles(
     profiles: DesktopCodexAuthProfileDiscoverySnapshot,
     discovery: DesktopCodexDiscoverySnapshot,
+    activeCommand: string | undefined,
   ): Promise<DesktopCodexConfigProfileSnapshot> {
     let available: string[] = [];
     const home = profiles.effectiveCodexHome;
@@ -2461,14 +2462,14 @@ export class DesktopSettingsService {
         // A missing or unreadable home lists no profiles.
       }
     }
-    const selected = discovery.candidates.find((candidate) => candidate.command === discovery.selectedCommand);
-    const supported = discovery.selectedCommand
-      ? this.codexProfileSupport.peek(discovery.selectedCommand, selected?.version)
-      : undefined;
+    // The command a launch checks: the managed runtime when it is in use,
+    // otherwise the discovered one.
+    const command = activeCommand ?? discovery.selectedCommand;
+    const latest = command ? this.codexProfileSupport.peekLatest(command) : undefined;
     return {
       available,
-      ...(supported === undefined ? {} : { appServerSupportsProfile: supported }),
-      ...(supported !== undefined && selected?.version ? { codexVersion: selected.version } : {}),
+      ...(latest ? { appServerSupportsProfile: latest.supported } : {}),
+      ...(latest?.version ? { codexVersion: latest.version } : {}),
     };
   }
 
@@ -4971,13 +4972,16 @@ export class DesktopSettingsService {
     cache: Map<string, string | undefined>,
   ): Promise<string | undefined> {
     if (header.source !== "apiKey" || !header.apiKeyId) return undefined;
-    if (cache.has(header.apiKeyId)) return cache.get(header.apiKeyId);
+    // Eligibility depends on the provider's endpoint, so one key read for
+    // one provider never answers for another.
+    const cacheKey = `${header.apiKeyId}\u0000${provider.baseUrl}`;
+    if (cache.has(cacheKey)) return cache.get(cacheKey);
     const record = this.readApiKeyRecords().find((candidate) => candidate.id === header.apiKeyId);
     let secret: string | undefined;
     if (record && evaluateApiKeyEligibility(record, "codex_model_provider", provider.baseUrl).eligible) {
       secret = await this.options.secretStore.getSecret(apiKeySecretName(record.id)).catch(() => undefined);
     }
-    cache.set(header.apiKeyId, secret);
+    cache.set(cacheKey, secret);
     return secret;
   }
 

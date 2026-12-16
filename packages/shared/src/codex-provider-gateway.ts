@@ -162,7 +162,20 @@ export function validateCodexProviderQueryParams(value: unknown, label: string):
  * Server. Positional, so renaming a header never leaves a stale variable.
  */
 export function codexProviderHeaderEnv(providerId: string, index: number): string {
-  return `PWRAGENT_CODEX_PROVIDER_${providerId.toUpperCase().replace(/[^A-Z0-9]/g, "_")}_HEADER_${index}`;
+  // Ids may differ only by - and _, which both become _ here, so a hash of
+  // the exact id keeps one provider's header out of another's variable.
+  const readable = providerId.toUpperCase().replace(/[^A-Z0-9]/g, "_");
+  return `PWRAGENT_CODEX_PROVIDER_${readable}_${providerIdHash(providerId)}_HEADER_${index}`;
+}
+
+/** FNV-1a over the id's UTF-16 code units, as 7 base-36 characters. */
+function providerIdHash(providerId: string): string {
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < providerId.length; index += 1) {
+    hash ^= providerId.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(36).toUpperCase().padStart(7, "0");
 }
 
 /**
