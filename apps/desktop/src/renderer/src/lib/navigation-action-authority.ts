@@ -1,3 +1,4 @@
+import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
 import type { FederationTarget } from "@pwragent/shared/contracts/federation";
 import type {
@@ -55,7 +56,9 @@ export async function readNavigationActionDetail(params: {
     throw new Error("Thread configuration belongs to a different owner.");
   }
   if (params.includeWorkspaceConfiguration && !detail.workspaceDirectories) {
-    throw new Error("Upgrade the owning instance to load exact workspace configuration before performing this action.");
+    throw Object.assign(new Error("Upgrade the owning instance to load exact workspace configuration before performing this action."), {
+      code: WireErrorCode.ERR_UPGRADE_REQUIRED,
+    });
   }
   let workspaceDirectories = detail.workspaceDirectories;
   let workspaceDirectoriesIncomplete = detail.workspaceDirectoriesIncomplete;

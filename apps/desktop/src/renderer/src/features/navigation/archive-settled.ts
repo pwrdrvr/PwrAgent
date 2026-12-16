@@ -1,3 +1,5 @@
+import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
+import { isNavigationCursorExpired } from "../../lib/navigation-query-state";
 import { classifyDirectory } from "@pwragent/shared/directory-navigation";
 import {
   isNavigationThreadRunning,
@@ -397,11 +399,6 @@ export async function discoverArchiveSettledPlan(params: {
   const rootsWithDetachedSettledChildren = new Set<string>();
   if (api?.getNavigationQueryPage) {
     const deadlineAt = Date.now() + 10_000;
-    const isRetryableCursorError = (error: unknown): boolean => {
-      const message = error instanceof Error ? error.message : String(error);
-      return message.includes("[navigation_cursor_expired]")
-        || message === "Settled threads changed while reading them. Try again.";
-    };
     const scanDirectory = async (): Promise<NavigationThreadSummary[]> => {
       const token = `archive-settled:${++nextSettledScan}`;
       const discovered: NavigationThreadSummary[] = [];
@@ -441,7 +438,9 @@ export async function discoverArchiveSettledPlan(params: {
             || page.coverage.state !== "complete"
             || (generation && (generation !== page.generation || epoch !== page.ownerEpoch))
           ) {
-            throw new Error("Settled threads changed while reading them. Try again.");
+            throw Object.assign(new Error("Settled threads changed while reading them. Try again."), {
+              code: WireErrorCode.ERR_CURSOR_EXPIRED,
+            });
           }
           generation = page.generation;
           epoch = page.ownerEpoch;
@@ -484,7 +483,7 @@ export async function discoverArchiveSettledPlan(params: {
       try {
         roots = await scanDirectory();
       } catch (error) {
-        if (!isRetryableCursorError(error) || Date.now() >= deadlineAt) throw error;
+        if (!isNavigationCursorExpired(error) || Date.now() >= deadlineAt) throw error;
         roots = await scanDirectory();
       }
     } catch (error) {

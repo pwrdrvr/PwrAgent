@@ -67,7 +67,8 @@ import type {
 
 import { listingDiagnostics, listingRequestFields } from "../../diagnostics/listing-diagnostics";
 
-import { expectedNavigationReadFailure, type NavigationReadFailure } from "../../../shared/navigation-ipc-result";
+import { navigationIpcFailure } from "../../../shared/navigation-ipc-result";
+import { WireErrorCode, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import { NavigationAttentionViewLeases } from "../../app-server/navigation-attention-view-leases";
 import type { NavigationAttentionViewReleaseRequest } from "@pwragent/shared/contracts/navigation";
 
@@ -350,10 +351,11 @@ const threadSearchControllers = new Map<number, AbortController>();
 const navigationQueryConsumersBySender = new Map<number, Set<string>>();
 let nextTransientNavigationConsumer = 0;
 async function withNavigationConsumer<T>(event: IpcMainInvokeEvent, consumerId: string | undefined,
-  read: (token: string) => Promise<T>): Promise<T | NavigationReadFailure> {
+  read: (token: string) => Promise<T>): Promise<Pwf3IpcResult<T>> {
   if (consumerId !== undefined
     && (typeof consumerId !== "string" || consumerId.length < 1 || consumerId.length > 128)) {
-    throw new Error("Navigation consumer identity must contain 1 to 128 characters.");
+    return navigationIpcFailure({ code: WireErrorCode.ERR_INVALID_REQUEST,
+      message: "Navigation consumer identity must contain 1 to 128 characters." });
   }
   const senderId = event.sender.id;
   let consumers = navigationQueryConsumersBySender.get(senderId);
@@ -368,15 +370,15 @@ async function withNavigationConsumer<T>(event: IpcMainInvokeEvent, consumerId: 
     });
   }
   const token = JSON.stringify([senderId, consumerId ?? ++nextTransientNavigationConsumer]);
-  if (!consumers.has(token) && consumers.size >= 256) throw new Error("Navigation consumer budget is occupied.");
-  consumers.add(token);
-  try { return await read(token); }
-  catch (error) {
-    const offline = expectedNavigationReadFailure(error);
-    if (offline) return offline;
-    throw error;
+  if (!consumers.has(token) && consumers.size >= 256) {
+    return navigationIpcFailure({ code: WireErrorCode.ERR_OVERLOADED_BUSY, message: "Navigation consumer budget is occupied." });
   }
-  finally {
+  consumers.add(token);
+  try {
+    return { ok: true, value: await read(token) };
+  } catch (error) {
+    return navigationIpcFailure(error);
+  } finally {
     if (consumerId === undefined) {
       consumers.delete(token);
       getDesktopNavigationQueryPool().release(token);

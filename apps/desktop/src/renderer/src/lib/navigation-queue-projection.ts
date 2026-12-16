@@ -1,3 +1,4 @@
+import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import {
   NAVIGATION_QUERY_MAX_PAGE_ROWS,
   NAVIGATION_QUERY_MAX_RESULT_BYTES,
@@ -80,7 +81,7 @@ export async function readCompleteNavigationQueue(params: {
           return params.previous;
         }
         if (baseline && baseline.revision !== page.revision) {
-          throw Object.assign(new Error("Queue changed while paging."), { code: "navigation_cursor_expired" });
+          throw Object.assign(new Error("Queue changed while paging."), { code: WireErrorCode.ERR_CURSOR_EXPIRED });
         }
         if (retainedBytes + pageBytes > NAVIGATION_QUEUE_MAX_BASELINE_BYTES) {
           throw new Error("Queue exceeds the complete-read memory budget; existing queued replies were retained.");
