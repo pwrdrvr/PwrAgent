@@ -729,7 +729,13 @@ export async function resolveOpenCodeRuntimeConfigFromSettings(
   });
 }
 
-async function probeLocalContextWindows(
+/**
+ * The context size each unsized local provider's server reports, by provider
+ * id, for `buildOpenCodeProviderConfig`'s `localContextWindows`. Every
+ * resolver that builds OpenCode's config goes through this, so Settings and
+ * the threads OpenCode runs size a local model the same way.
+ */
+export async function probeLocalContextWindows(
   providers: readonly CodexModelProviderSettings[],
   probe: ((baseUrl: string) => Promise<number | undefined>) | undefined,
 ): Promise<Record<string, number>> {

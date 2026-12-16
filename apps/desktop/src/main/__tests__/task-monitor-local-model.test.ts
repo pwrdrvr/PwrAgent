@@ -1,5 +1,10 @@
+import fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import type { CodexModelProviderSettings } from "@pwragent/shared/codex-model-providers";
+import {
+  acpModelRunsOnLocalProvider,
+  type CodexModelProviderSettings,
+} from "@pwragent/shared/codex-model-providers";
+import type { DesktopTaskMonitorModelChoice } from "@pwragent/shared/helper-models";
 import { SubAgentMonitorService } from "../app-server/subagent-monitor-service";
 
 // Rule: a task monitor never runs on a model a local server serves. Such a
@@ -26,16 +31,17 @@ type ResolveMonitorModel = (params: {
 }) => Promise<{ monitorBackend: string; preferredModel: string; runtimeModel?: string }>;
 
 function resolverFor(
-  parentModel: string,
+  parentModel: string | undefined,
   models: string[],
   readCodexModels: () => Promise<unknown[]> = async () => [
     { id: "gpt-6-luna", label: "GPT-6-Luna", supportsReasoning: true },
   ],
+  choice?: DesktopTaskMonitorModelChoice,
 ): ResolveMonitorModel {
   const service = Object.create(SubAgentMonitorService.prototype) as Record<string, unknown>;
   Object.assign(service, {
     host: () => ({
-      resolveTaskMonitorModelsFn: () => ({}),
+      resolveTaskMonitorModelsFn: () => (choice ? { "acp:opencode": choice } : {}),
       resolveCodexModelProvidersFn: () => [flint, refuseless],
       resolveHelperModelSettingsFn: () => ({ helpers: {} }),
       readCodexDefaultModelsOnce: readCodexModels,
@@ -44,7 +50,7 @@ function resolverFor(
       providers: {
         acp: {
           getLaunchpadOptions: () => ({ models: models.map((id) => ({ id, label: id, supportsReasoning: false })) }),
-          getSession: () => ({ acpRuntime: { currentModelId: parentModel } }),
+          getSession: () => ({ acpRuntime: parentModel ? { currentModelId: parentModel } : undefined }),
           getInstalledAgent: () => undefined,
         },
       },
@@ -78,5 +84,45 @@ describe("task monitor model for an OpenCode parent", () => {
       monitorBackend: "acp:opencode",
       preferredModel: "refuseless/glm-5",
     });
+  });
+
+  // Counterexample: before OpenCode's model menu is read the catalog is
+  // empty and the parent names no model, so the monitor started on
+  // OpenCode's default model, which may be the local one.
+  it("runs on the Helper model when its OpenCode model is unknown", async () => {
+    const resolve = resolverFor(undefined, []);
+    await expect(resolve({ backend: "acp:opencode", parentThreadId: "ses_new" })).resolves.toMatchObject({
+      monitorBackend: "codex",
+    });
+  });
+
+  it("never leaves a monitor on OpenCode with a local or unknown model", async () => {
+    const ids = ["flint/flint", "flint/flint-mini", "refuseless/glm-5", "refuseless/glm-5-mini"];
+    await fc.assert(fc.asyncProperty(
+      fc.option(fc.constantFrom(...ids), { nil: undefined }),
+      fc.subarray(ids),
+      fc.option(fc.constantFrom(...ids), { nil: undefined }),
+      fc.option(fc.constantFrom(...ids), { nil: undefined }),
+      async (parentModel, models, requested, chosen) => {
+        const resolve = resolverFor(
+          parentModel,
+          models,
+          undefined,
+          chosen ? { source: "provider", model: chosen } : undefined,
+        );
+        const result = await resolve({
+          backend: "acp:opencode",
+          parentThreadId: "ses_any",
+          ...(requested ? { preferredModel: requested } : {}),
+        });
+        if (result.monitorBackend !== "acp:opencode") return;
+        expect(result.runtimeModel).toBeDefined();
+        expect(acpModelRunsOnLocalProvider({
+          backend: "acp:opencode",
+          model: result.runtimeModel,
+          providers: [flint, refuseless],
+        })).toBe(false);
+      },
+    ), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
   });
 });

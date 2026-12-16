@@ -1032,6 +1032,22 @@ export function acpModelRunsOnLocalProvider(params: {
   return provider !== undefined && isLocalCodexModelProvider(provider);
 }
 
+/**
+ * Whether helper work on an ACP model could land on a local server. A model
+ * PwrAgent cannot name yet (before the agent reports one) counts when
+ * OpenCode runs any local provider, since the agent then picks its default.
+ */
+export function acpModelMayRunOnLocalProvider(params: {
+  backend: string;
+  model: string | undefined;
+  providers: readonly Pick<CodexModelProviderSettings, "id" | "local" | "compatibility" | "baseUrl" | "harnesses">[];
+}): boolean {
+  if (params.backend !== "acp:opencode") return false;
+  if (params.model?.trim()) return acpModelRunsOnLocalProvider(params);
+  return params.providers.some((provider) =>
+    providerRunsOnHarness(provider, "opencode") && isLocalCodexModelProvider(provider));
+}
+
 export function codexProviderContextWindow(provider: CodexModelProviderSettings, model: CodexProviderCatalogModel): number {
   const local = isLocalCodexModelProvider(provider);
   const cap = provider.contextWindowCap ?? (local ? LOCAL_CODEX_PROVIDER_CONTEXT_WINDOW : undefined);

@@ -30,11 +30,12 @@ export type AcpThreadTitleGeneratorOptions = {
     threadId: string,
   ) => AcpSessionMetadata | undefined;
   /**
-   * Whether the thread's model is served by a local provider. A title helper
-   * there opens a second session on a server that answers one request at a
-   * time: it waits behind the turn, then evicts the thread's prompt cache.
+   * Whether the thread's model may be served by a local provider; undefined
+   * when no model is known yet. A title helper there opens a second session
+   * on a server that answers one request at a time: it waits behind the
+   * turn, then evicts the thread's prompt cache.
    */
-  modelRunsLocally?: (model: string) => boolean;
+  modelRunsLocally?: (model: string | undefined) => boolean;
   /** Names a thread whose model runs locally; without it, the prompt-derived title stays. */
   localModelFallback?: ThreadTitleGenerator;
 };
@@ -54,7 +55,7 @@ export class AcpThreadTitleGenerator implements ThreadTitleGenerator {
     backend: AcpBackendId,
     threadId: string,
   ) => AcpSessionMetadata | undefined;
-  private readonly modelRunsLocally?: (model: string) => boolean;
+  private readonly modelRunsLocally?: (model: string | undefined) => boolean;
   private readonly localModelFallback?: ThreadTitleGenerator;
 
   constructor(options: AcpThreadTitleGeneratorOptions) {
@@ -121,9 +122,9 @@ export class AcpThreadTitleGenerator implements ThreadTitleGenerator {
           : {}),
       });
       // Without a parent model the session starts on the agent's default,
-      // which may be the local one. Nothing has been sent to it yet.
+      // which may be the local one, named or not. Nothing has been sent yet.
       const startedModel = resolveAcpTitleModel(helperSession.acpRuntime);
-      if (!parentModel && startedModel && this.modelRunsLocally?.(startedModel)) {
+      if (!parentModel && this.modelRunsLocally?.(startedModel)) {
         return await this.generateWithoutLocalModel(params);
       }
       await this.configureHelperSession?.({

@@ -1,9 +1,11 @@
 import { usesManagedAcpConnectionGateway } from "../acp/acp-agent-capabilities";
 import { GrokTurnTargetChanged } from "../acp/grok-native-turn";
+import { probeLocalModelContextWindow } from "../acp/local-model-server-probe";
 import {
   buildOpenCodeCatalogSummary,
   buildOpenCodeProviderConfig,
   classifyOpenCodeVaultRecords,
+  probeLocalContextWindows,
   resolveOpenCodeStandaloneVaultTarget,
   type OpenCodeRuntimeConfig,
   type OpenCodeVaultProviderInput,
@@ -50,7 +52,7 @@ import { bonsaiNativeMcpOverrides } from "../codex-app-server/bonsai-runtime";
 import { createProviderRuntimeResourceController } from "../codex-app-server/portable-provider-runtime";
 import { verifyPortableProvider } from "../codex-app-server/portable-provider-probe";
 import {
-  acpModelRunsOnLocalProvider,
+  acpModelMayRunOnLocalProvider,
   codexModelProviderApiKeyEnv,
   filterProvidersForHarness,
   providerRunsOnHarness,
@@ -1669,6 +1671,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
         backend: "acp:opencode",
         notification: { method: "backend/providerStatus/updated", params: { backend: "acp:opencode" } },
       }),
+      probeLocalContextWindow: (baseUrl) => probeLocalModelContextWindow(baseUrl),
     }),
     ...(process.platform !== "win32" && tokenMiserHookBridge
       ? {
@@ -1873,7 +1876,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
                     ports.acpBackend.getClient(acpBackend),
                   getSession: (acpBackend, threadId) =>
                     ports.acpBackend.getSession(acpBackend, threadId),
-                  modelRunsLocally: (model) => acpModelRunsOnLocalProvider({
+                  modelRunsLocally: (model) => acpModelMayRunOnLocalProvider({
                     backend,
                     model,
                     providers: ports.resolveCodexModelProvidersFn(),
@@ -2597,14 +2600,17 @@ export async function resolveOpenCodeRuntimeConfigWithNotice(params: {
     "catalogStatesForProviders" | "resolveRuntimeProvider" | "standaloneCatalogState" | "discoverStandaloneEndpointModels"
   >;
   emitProviderStatusUpdated: () => Promise<unknown>;
+  /** Reads the context size a local server serves; undefined when it cannot say. */
+  probeLocalContextWindow?: (baseUrl: string) => Promise<number | undefined>;
 }): Promise<OpenCodeRuntimeConfig | undefined> {
   const configuredProviders = params.resolveCodexModelProviders();
   const openCodeProviders = filterProvidersForHarness(configuredProviders, "opencode");
   const codexOnlyProviders = configuredProviders.filter((provider) => !providerRunsOnHarness(provider, "opencode"));
   const coveredBaseUrls = openCodeProviders.map((provider) => provider.baseUrl);
-  const [providerKeys, rawVaultEntries] = await Promise.all([
+  const [providerKeys, rawVaultEntries, localContextWindows] = await Promise.all([
     params.resolveCodexModelProviderKeys().catch((): Record<string, string> => ({})),
     params.resolveEligibleOpenCodeVaultEntries?.(coveredBaseUrls).catch(() => []) ?? Promise.resolve([]),
+    probeLocalContextWindows(openCodeProviders, params.probeLocalContextWindow),
   ]);
   const beforeOpenCodeStates = params.catalog.catalogStatesForProviders(openCodeProviders);
   const resolvedOpenCodeProviders = await Promise.all(
@@ -2650,6 +2656,7 @@ export async function resolveOpenCodeRuntimeConfigWithNotice(params: {
     providers,
     providerKeys,
     vaultEntries,
+    localContextWindows,
   });
 }
 
