@@ -11,6 +11,7 @@ import type {
   ThreadIdentifier,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type { FederationTarget } from "@pwragent/shared/contracts/federation";
+import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import {
   MESSAGING_PLAN_REVIEW_APPROVE_ACTION_ID,
   MESSAGING_PLAN_REVIEW_BACK_ACTION_ID,
@@ -107,10 +108,19 @@ export function planReviewIntentId(bindingId: string, planId: string): string {
  */
 export class MessagingPlanReviewWorkflow {
   private readonly presentedKeys = new Set<string>();
-  /** Cards this process presented and has not closed, by thread. */
-  private readonly openCardIdsByThreadKey = new Map<string, Set<string>>();
-  /** Cards whose decision is being sent; a second tap meanwhile is ignored. */
-  private readonly answeringIds = new Set<string>();
+  /** Cards this process presented and has not closed, by thread: each card's plan key. */
+  private readonly openCardIdsByThreadKey = new Map<string, Map<string, string>>();
+  /**
+   * One change at a time to a plan's cards: a stage change, a decision's
+   * retirement or restoration, a close. None is held across sending the
+   * reply, whose own turn start closes the plan's other cards.
+   */
+  private readonly planLocks = new Map<string, Promise<void>>();
+  /**
+   * Plans whose decision is being sent, by thread. A second answer meanwhile,
+   * from the same card or another conversation's, is not sent.
+   */
+  private readonly answeringPlanKeys = new Set<string>();
 
   constructor(private readonly context: MessagingPlanReviewContext) {}
 
@@ -150,7 +160,7 @@ export class MessagingPlanReviewWorkflow {
     rememberBoundedKey(this.presentedKeys, id, MAX_PRESENTED_PLAN_KEYS);
     if (await this.context.store.getPendingIntent(id, { now: this.context.now() })) {
       // Presented before a restart: a new turn still closes it.
-      this.rememberOpenCard(binding, id);
+      this.rememberOpenCard(binding, id, planKeyFor(binding.backend, binding.threadId, plan.id));
       return;
     }
     const threadKey = threadKeyForBinding(binding);
@@ -194,7 +204,7 @@ export class MessagingPlanReviewWorkflow {
     if (delivery.surface) {
       await this.context.store.upsertPendingIntent({ ...pendingIntent, surface: delivery.surface });
     }
-    this.rememberOpenCard(binding, pendingIntent.id);
+    this.rememberOpenCard(binding, pendingIntent.id, planKeyFor(binding.backend, binding.threadId, plan.id));
   }
 
   /**
@@ -221,12 +231,34 @@ export class MessagingPlanReviewWorkflow {
       ? "notes"
       : action.id === MESSAGING_PLAN_REVIEW_BACK_ACTION_ID ? "decide" : undefined;
     if (!stage || stage === review.stage) return;
-    const updated = { ...review, stage } satisfies MessagingPlanReview;
-    const result = await this.deliverCard(pendingIntent, updated, event);
-    await this.context.store.upsertPendingIntent({
-      ...pendingIntent,
-      intent: { ...pendingIntent.intent, ...cardFields(pendingIntent, updated) },
-      surface: result.surface ?? pendingIntent.surface,
+    await this.withPlanLock(planKeyOf(review), async () => {
+      // The card as it is now: a reply or a new turn may have retired it.
+      const card = await this.readCard(pendingIntent.id);
+      const current = card && planReviewOf(card);
+      if (!card || !current || current.outcome || stage === current.stage) return;
+      // A card presented before a restart missed the turns since: the plan
+      // must still be waiting, or the card closes.
+      const binding = card.bindingId ? await this.context.store.getBinding(card.bindingId) : undefined;
+      if (binding && !binding.revokedAt) {
+        const pending = await this.tryReadPendingPlan({
+          backend: binding.backend,
+          federationTarget: federationTargetForBinding(binding),
+          threadId: binding.threadId,
+        });
+        if (pending.ok && pending.plan?.id !== current.planId) {
+          await this.close(card, binding, event);
+          return;
+        }
+      }
+      const updated = { ...current, stage } satisfies MessagingPlanReview;
+      const result = await this.deliverCard(card, updated, event);
+      await this.context.store.upsertPendingIntent({
+        ...card,
+        intent: { ...card.intent, ...cardFields(card, updated) },
+        surface: result.surface ?? card.surface,
+      });
+      // The next turn closes it, though this process did not present it.
+      if (binding) this.rememberOpenCard(binding, card.id, planKeyOf(current));
     });
   }
 
@@ -259,28 +291,76 @@ export class MessagingPlanReviewWorkflow {
     decision: PlanReviewDecision,
     notes?: string,
   ): Promise<boolean> {
-    // Both taps read the plan as still waiting before either reply lands.
-    if (this.answeringIds.has(pendingIntent.id)) return true;
-    this.answeringIds.add(pendingIntent.id);
+    // Both answers read the plan as still waiting before either reply lands,
+    // from one card or two conversations' cards. A typed reply meanwhile goes
+    // to the thread as an ordinary message.
+    const planKey = planKeyOf(review);
+    if (this.answeringPlanKeys.has(planKey)) return false;
+    this.answeringPlanKeys.add(planKey);
     try {
-      return await this.sendDecision(pendingIntent, review, event, decision, notes);
+      const retired = await this.withPlanLock(planKey, () => this.retireForDecision(pendingIntent.id, event, decision));
+      if (!("card" in retired)) return retired.handled;
+      const { binding, card } = retired;
+      const text = decision === "approved" ? PLAN_APPROVAL_TEXT : planRevisionText(notes ?? "");
+      const started = await this.context.host().startPreparedInput({
+        binding,
+        event,
+        input: [{ type: "text", text }],
+        preview: decision === "approved" ? "Approved the plan" : "Requested changes to the plan",
+        threadKey: threadKeyForBinding(binding),
+        ...(decision === "changes-requested" && PLAN_MODE_BACKENDS.has(binding.backend)
+          ? { collaborationMode: PLAN_COLLABORATION_MODE }
+          : {}),
+      });
+      await this.withPlanLock(planKey, async () => {
+        if (started === "failed") {
+          // The card returns for another try, unless a turn that started
+          // meanwhile moved past the plan.
+          const pending = await this.tryReadPendingPlan({
+            backend: binding.backend,
+            federationTarget: federationTargetForBinding(binding),
+            threadId: binding.threadId,
+          });
+          if (pending.ok && pending.plan?.id !== retired.review.planId) {
+            await this.close(card, binding, event);
+            return;
+          }
+          await this.context.store.upsertPendingIntent(card);
+          this.rememberOpenCard(binding, card.id, planKey);
+          return;
+        }
+        await this.deliverCard(card, { ...retired.review, outcome: decision }, event);
+      });
+      return true;
     } finally {
-      this.answeringIds.delete(pendingIntent.id);
+      this.answeringPlanKeys.delete(planKey);
     }
   }
 
-  private async sendDecision(
-    pendingIntent: MessagingPendingIntentRecord,
-    review: MessagingPlanReview,
+  /**
+   * Retires the card before its reply is sent, so the reply's own turn start
+   * does not close it a second time. Returns what to send, or whether the
+   * card handled the answer without a reply.
+   */
+  private async retireForDecision(
+    id: string,
     event: MessagingInboundCallbackEvent | MessagingInboundTextEvent,
     decision: PlanReviewDecision,
-    notes?: string,
-  ): Promise<boolean> {
-    const binding = pendingIntent.bindingId
-      ? await this.context.store.getBinding(pendingIntent.bindingId)
+  ): Promise<
+    | { binding: MessagingBindingRecord; card: MessagingPendingIntentRecord; review: MessagingPlanReview }
+    | { handled: boolean }
+  > {
+    // The card as it is now: another answer or a new turn may have retired it.
+    const card = await this.readCard(id);
+    const review = card && planReviewOf(card);
+    if (!card || !review || review.outcome) return { handled: false };
+    // Notes answer only a card that asked for them.
+    if (decision === "changes-requested" && review.stage !== "notes") return { handled: false };
+    const binding = card.bindingId
+      ? await this.context.store.getBinding(card.bindingId)
       : undefined;
     if (!binding || binding.revokedAt) {
-      await this.context.store.deletePendingIntent(pendingIntent.id);
+      await this.context.store.deletePendingIntent(card.id);
       await this.context.host().deliver(
         buildErrorIntent({
           id: this.context.host().newIntentId("plan-review-unavailable"),
@@ -292,10 +372,10 @@ export class MessagingPlanReviewWorkflow {
         undefined,
         event,
       );
-      return true;
+      return { handled: true };
     }
     if (!(await this.context.host().requireRemoteScopeForBinding(event, binding, "plan-review:reply:remote-instance"))) {
-      return true;
+      return { handled: true };
     }
     const pending = await this.tryReadPendingPlan({
       backend: binding.backend,
@@ -315,35 +395,15 @@ export class MessagingPlanReviewWorkflow {
         binding,
         event,
       );
-      return true;
+      return { handled: true };
     }
     if (pending.plan?.id !== review.planId) {
-      await this.close(pendingIntent, binding, event);
-      return false;
+      await this.close(card, binding, event);
+      return { handled: false };
     }
-
-    // Retire the card before sending, so the reply's own turn start does
-    // not close it a second time.
-    await this.context.store.deletePendingIntent(pendingIntent.id);
-    this.forgetOpenCard(binding, pendingIntent.id);
-    const text = decision === "approved" ? PLAN_APPROVAL_TEXT : planRevisionText(notes ?? "");
-    const started = await this.context.host().startPreparedInput({
-      binding,
-      event,
-      input: [{ type: "text", text }],
-      preview: decision === "approved" ? "Approved the plan" : "Requested changes to the plan",
-      threadKey: threadKeyForBinding(binding),
-      ...(decision === "changes-requested" && PLAN_MODE_BACKENDS.has(binding.backend)
-        ? { collaborationMode: PLAN_COLLABORATION_MODE }
-        : {}),
-    });
-    if (started === "failed") {
-      await this.context.store.upsertPendingIntent(pendingIntent);
-      this.rememberOpenCard(binding, pendingIntent.id);
-      return true;
-    }
-    await this.deliverCard(pendingIntent, { ...review, outcome: decision }, event);
-    return true;
+    await this.context.store.deletePendingIntent(card.id);
+    this.forgetOpenCard(binding, card.id);
+    return { binding, card, review };
   }
 
   private async closeOpenCards(
@@ -352,17 +412,21 @@ export class MessagingPlanReviewWorkflow {
   ): Promise<void> {
     const open = this.openCardIdsByThreadKey.get(threadKey);
     if (!open) return;
-    for (const id of [...open]) {
-      const record = await this.context.store.getPendingIntent(id, { now: this.context.now() });
-      if (!record) {
+    for (const [id, planKey] of [...open]) {
+      await this.withPlanLock(planKey, async () => {
+        const record = await this.readCard(id);
+        if (!record) {
+          open.delete(id);
+          return;
+        }
+        if (!matches(record)) return;
         open.delete(id);
-        continue;
-      }
-      if (!matches(record)) continue;
-      open.delete(id);
-      await this.close(record);
+        await this.close(record);
+      });
     }
-    if (open.size === 0) this.openCardIdsByThreadKey.delete(threadKey);
+    if (open.size === 0 && this.openCardIdsByThreadKey.get(threadKey) === open) {
+      this.openCardIdsByThreadKey.delete(threadKey);
+    }
   }
 
   private async close(
@@ -398,10 +462,31 @@ export class MessagingPlanReviewWorkflow {
     return await this.context.host().deliver(intent, binding, event);
   }
 
-  private rememberOpenCard(binding: MessagingBindingRecord, id: string): void {
+  private async readCard(id: string): Promise<MessagingPendingIntentRecord | undefined> {
+    return await this.context.store.getPendingIntent(id, { now: this.context.now() });
+  }
+
+  private async withPlanLock<T>(planKey: string, run: () => Promise<T>): Promise<T> {
+    const previous = this.planLocks.get(planKey) ?? Promise.resolve();
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = previous.then(() => held);
+    this.planLocks.set(planKey, tail);
+    try {
+      await previous;
+      return await run();
+    } finally {
+      release();
+      if (this.planLocks.get(planKey) === tail) this.planLocks.delete(planKey);
+    }
+  }
+
+  private rememberOpenCard(binding: MessagingBindingRecord, id: string, planKey: string): void {
     const threadKey = threadKeyForBinding(binding);
-    const open = this.openCardIdsByThreadKey.get(threadKey) ?? new Set<string>();
-    open.add(id);
+    const open = this.openCardIdsByThreadKey.get(threadKey) ?? new Map<string, string>();
+    open.set(id, planKey);
     this.openCardIdsByThreadKey.set(threadKey, open);
   }
 
@@ -411,6 +496,15 @@ export class MessagingPlanReviewWorkflow {
     open?.delete(id);
     if (open?.size === 0) this.openCardIdsByThreadKey.delete(threadKey);
   }
+}
+
+/** Identifies a plan across the conversations bound to its thread. */
+function planKeyFor(backend: AppServerBackendKind, threadId: ThreadIdentifier, planId: string): string {
+  return `${buildThreadIdentityKey(backend, threadId)}\0${planId}`;
+}
+
+function planKeyOf(review: MessagingPlanReview): string {
+  return planKeyFor(review.backend, review.threadId, review.planId);
 }
 
 function planReviewOf(pendingIntent: MessagingPendingIntentRecord): MessagingPlanReview | undefined {

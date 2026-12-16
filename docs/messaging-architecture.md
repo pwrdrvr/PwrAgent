@@ -472,6 +472,14 @@ the transcript again and sends nothing if the plan is no longer pending. The
 card closes when the thread starts another turn, whether the plan was answered
 from desktop or elsewhere, or work continued past it.
 
+Changes to one plan's cards run one at a time and re-read the card first, so a
+tap never reopens a card a reply or a turn start retired. Only one decision per
+plan is sent at a time, even from two conversations bound to the thread.
+Request changes and Back also check that the plan is still pending. The
+controller tracks open cards in memory, so after a restart a card closes on the
+next turn only once an operator has used it; an untouched one closes when
+tapped. `messaging-plan-review-workflow.property.test.ts` models these rules.
+
 ## 1:1 controller:adapter mapping
 
 Each adapter gets its own controller. Backend events broadcast to all controllers in parallel; each one decides whether the event is relevant to any of its bindings and renders to its own adapter.
