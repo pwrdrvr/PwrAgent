@@ -109,6 +109,8 @@ export class MessagingPlanReviewWorkflow {
   private readonly presentedKeys = new Set<string>();
   /** Cards this process presented and has not closed, by thread. */
   private readonly openCardIdsByThreadKey = new Map<string, Set<string>>();
+  /** Cards whose decision is being sent; a second tap meanwhile is ignored. */
+  private readonly answeringIds = new Set<string>();
 
   constructor(private readonly context: MessagingPlanReviewContext) {}
 
@@ -183,8 +185,10 @@ export class MessagingPlanReviewWorkflow {
     const pendingIntent = await this.context.host().storePendingIntent(intent, binding);
     const delivery = await this.context.host().deliver(intent, binding);
     if (delivery.outcome === "failed") {
-      // A card nobody can see must not take the next message as notes.
+      // A card nobody can see must not take the next message as notes, and
+      // a repeated turn end may offer it again.
       await this.context.store.deletePendingIntent(pendingIntent.id);
+      this.presentedKeys.delete(id);
       return;
     }
     if (delivery.surface) {
@@ -249,6 +253,23 @@ export class MessagingPlanReviewWorkflow {
    * take the reply.
    */
   private async answer(
+    pendingIntent: MessagingPendingIntentRecord,
+    review: MessagingPlanReview,
+    event: MessagingInboundCallbackEvent | MessagingInboundTextEvent,
+    decision: PlanReviewDecision,
+    notes?: string,
+  ): Promise<boolean> {
+    // Both taps read the plan as still waiting before either reply lands.
+    if (this.answeringIds.has(pendingIntent.id)) return true;
+    this.answeringIds.add(pendingIntent.id);
+    try {
+      return await this.sendDecision(pendingIntent, review, event, decision, notes);
+    } finally {
+      this.answeringIds.delete(pendingIntent.id);
+    }
+  }
+
+  private async sendDecision(
     pendingIntent: MessagingPendingIntentRecord,
     review: MessagingPlanReview,
     event: MessagingInboundCallbackEvent | MessagingInboundTextEvent,

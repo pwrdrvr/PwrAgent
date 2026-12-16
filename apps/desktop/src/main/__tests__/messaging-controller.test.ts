@@ -31949,6 +31949,50 @@ describe("proposed plan review", () => {
     expect(harness.startTurn).not.toHaveBeenCalled();
     expect(planCards(harness.delivered).at(-1)?.planReview?.outcome).toBe("closed");
   });
+
+  it("never lets an old card's button answer a newer plan", async () => {
+    const { harness, entries } = await createPlanHarness();
+    await proposePlan(harness);
+    const oldCard = await harness.store.findActivePendingIntentForChannel({
+      actorId: "user-1", channel: buildCallbackEvent({ actionId: "plan-review:approve" }).channel, now: 1000,
+    });
+    expect(oldCard?.surface).toBeDefined();
+    // The operator revised from desktop, and the next turn proposed plan-2.
+    entries.push({ type: "message", id: "desktop-revision", role: "user", text: planRevisionText("Smaller steps.") });
+    await harness.controller.handleBackendEvent(turnEvent("turn/started", "turn-2"));
+    entries.push({ type: "plan", id: "plan-2", createdAt: 2, markdown: PLAN_MARKDOWN, steps: [], turn: { id: "turn-2" } });
+    await harness.controller.handleBackendEvent({
+      backend: "codex",
+      notification: {
+        method: "item/completed",
+        params: { threadId: "thread-1", turnId: "turn-2", item: { id: "plan-2", type: "plan", text: PLAN_MARKDOWN } },
+      },
+    });
+    await harness.controller.handleBackendEvent(turnEvent("turn/completed", "turn-2"));
+    expect(planCards(harness.delivered).at(-1)?.planReview?.planId).toBe("plan-2");
+    harness.startTurn.mockClear();
+
+    await harness.controller.handleInboundEvent(buildCallbackEvent({
+      actionId: "plan-review:approve",
+      sourceSurface: oldCard!.surface,
+    }));
+
+    expect(harness.startTurn).not.toHaveBeenCalled();
+    expect(derivePlanReviewStates(entries, idle).get("plan-2")).toBe("pending");
+  });
+
+  it("sends one approval when Approve is tapped twice at once", async () => {
+    const { harness } = await createPlanHarness();
+    await proposePlan(harness);
+    harness.startTurn.mockClear();
+
+    await Promise.all([
+      clickCard(harness, "plan-review:approve"),
+      clickCard(harness, "plan-review:approve"),
+    ]);
+
+    expect(harness.startTurn).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("automation messaging targets", () => {

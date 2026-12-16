@@ -574,11 +574,15 @@ export class MessagingCallbackHandlers {
         channel: event.channel,
         now: this.context.now(),
       });
-      return candidates.find((candidate) =>
+      const clickedCard = candidates.find((candidate) =>
         candidate.intent.kind === "questionnaire"
         && candidate.intent.planReview
         && isSameMessagingSurface(clicked, candidate.surface)
-      ) ?? newest;
+      );
+      if (clickedCard) return clickedCard;
+      // Only a card whose surface was never recorded can be the clicked one;
+      // an old card's button must never answer a newer plan.
+      return newest && !newest.surface ? newest : undefined;
     }
     const binding = await this.context.store.findActiveBindingForChannel(event.channel);
     if (!binding) {

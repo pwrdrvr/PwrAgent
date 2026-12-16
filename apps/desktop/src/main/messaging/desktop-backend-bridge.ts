@@ -873,7 +873,7 @@ export class DesktopMessagingBackendBridge implements MessagingBackendBridge {
     return pendingPlanProposal(response.replay.entries);
   }
 
-    async resolveAssistantMessageImages(request: AssistantImageRequest): Promise<MessagingImagePart[]> {
+  async resolveAssistantMessageImages(request: AssistantImageRequest): Promise<MessagingImagePart[]> {
     const target = request.federationTarget;
     const key = [
       target && isRemoteFederationTarget(target) ? target.instanceId : "",
