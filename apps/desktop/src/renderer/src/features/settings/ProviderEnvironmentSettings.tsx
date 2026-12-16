@@ -113,6 +113,19 @@ export function ProviderEnvironmentSettings(props: {
   const [modelDraft, setModelDraft] = useState({ id: "", label: "", contextWindow: "" });
   const [modelError, setModelError] = useState<string>();
   const sectionRef = useRef<HTMLDivElement>(null);
+  // React keys for the rows, kept out of the saved JSON so dirty tracking
+  // compares only what is saved. A removal takes its key along, so the rows
+  // after it keep theirs (and their pickers' state).
+  const nextRowKey = useRef(0);
+  const [rowKeys, setRowKeys] = useState<number[]>([]);
+  const keyForRow = (index: number) => rowKeys[index] ?? -1 - index;
+  const withRowKeysFor = (length: number) => {
+    setRowKeys((current) => {
+      const keys = state.env.map((_, i) => current[i] ?? -1 - i);
+      while (keys.length < length) keys.push(nextRowKey.current++);
+      return keys;
+    });
+  };
   const presets = providerEnvPresets(props.backendId);
   const baseUrl = providerEnvBaseUrl(overlay.env);
   const exampleModels = presets.find((preset) => preset.rows.every((row) =>
@@ -209,6 +222,7 @@ export function ProviderEnvironmentSettings(props: {
                         apiKeyId: "",
                       }));
                     setSaved(false);
+                    withRowKeysFor(state.env.length + added.length);
                     setState({ ...state, env: [...state.env, ...added] });
                   }}
                 >
@@ -236,8 +250,7 @@ export function ProviderEnvironmentSettings(props: {
                 const metaId = `provider-env-${props.backendId}-${index}-meta`;
                 const label = row.name.trim() || `variable ${index + 1}`;
                 return (
-                  // Rows have no identity of their own; inputs are controlled.
-                  <li key={index} className={`provider-env__row${problem ? " provider-env__row--error" : ""}`}>
+                  <li key={keyForRow(index)} className={`provider-env__row${problem ? " provider-env__row--error" : ""}`}>
                     <input
                       aria-describedby={problem || hint ? metaId : undefined}
                       aria-invalid={problem ? "true" : undefined}
@@ -297,6 +310,7 @@ export function ProviderEnvironmentSettings(props: {
                       type="button"
                       onClick={() => {
                         setSaved(false);
+                        setRowKeys(state.env.map((_, i) => keyForRow(i)).filter((_, i) => i !== index));
                         setState({ ...state, env: state.env.filter((_, i) => i !== index) });
                       }}
                     >
@@ -323,6 +337,7 @@ export function ProviderEnvironmentSettings(props: {
               type="button"
               onClick={() => {
                 setSaved(false);
+                withRowKeysFor(state.env.length + 1);
                 setState({ ...state, env: [...state.env, { name: "", kind: "literal", value: "", apiKeyId: "" }] });
               }}
             >

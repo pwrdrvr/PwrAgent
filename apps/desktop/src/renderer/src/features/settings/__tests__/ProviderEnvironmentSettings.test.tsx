@@ -109,6 +109,20 @@ describe("ProviderEnvironmentSettings", () => {
     expect(screen.getByText("This vault key was deleted. Choose another.")).toBeTruthy();
   });
 
+  it("keeps each row's own controls when an earlier row is removed", () => {
+    renderSection({
+      claude: {
+        env: ["FIRST_VAR", "SECOND_VAR", "THIRD_VAR"].map((name) => ({ name, value: { kind: "literal" as const, value: "" } })),
+        customModels: [],
+      },
+    });
+    const second = screen.getByRole("textbox", { name: "Name of SECOND_VAR" }) as HTMLInputElement;
+    second.focus();
+    fireEvent.click(screen.getByRole("button", { name: "Remove FIRST_VAR" }));
+    expect((document.activeElement as HTMLInputElement).value).toBe("SECOND_VAR");
+    expect(document.activeElement).toBe(second);
+  });
+
   it("explains that turn keys stop working with another endpoint", () => {
     renderSection({
       claude: { env: [{ name: "ANTHROPIC_BASE_URL", value: { kind: "literal", value: "https://openrouter.ai/api" } }], customModels: [] },

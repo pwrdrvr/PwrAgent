@@ -1106,6 +1106,7 @@ export function ModelsSettings(props: {
           backend={claude}
           contextWindow={props.snapshot.models.claudeContextWindow?.value}
           onContextWindowChange={props.onClaudeContextWindowChange}
+          customModelIds={props.snapshot.models.providerEnvOverlays?.claude?.customModels.map((model) => model.id)}
         />
         {props.onSaveProviderEnvOverlay ? (
           <ProviderEnvironmentSettings

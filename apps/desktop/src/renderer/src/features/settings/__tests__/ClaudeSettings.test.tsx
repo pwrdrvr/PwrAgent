@@ -328,4 +328,19 @@ describe("Claude settings", () => {
     expect(screen.getByText("Opus 5.5, Sonnet 5.5 and 2 older models")).toBeInTheDocument();
     expect(screen.getByText(/What your gateway offers/)).toBeInTheDocument();
   });
+
+  it("leaves Settings custom model IDs out of what Claude Code offers", () => {
+    render(<ClaudeSettings
+      customModelIds={["us.anthropic.claude-opus-4-1-20250805-v1:0"]}
+      backend={{
+        ...claudeBackend({ executable: "/fixture/claude", authStatus: "signed-in", authMethod: "external" }),
+        launchpadOptions: { models: [
+          { id: "claude-opus-5-5", label: "Opus 5.5" },
+          { id: "us.anthropic.claude-opus-4-1-20250805-v1:0", label: "Opus 4.1 · Bedrock" },
+        ] },
+      } as BackendSummary}
+    />);
+    expect(screen.getByText("Opus 5.5")).toBeInTheDocument();
+    expect(screen.queryByText(/Opus 4\.1 · Bedrock/)).not.toBeInTheDocument();
+  });
 });
