@@ -453,6 +453,7 @@ import {
   type ResolveTranscriptFilesRequest,
   type ResolveTranscriptFilesResponse,
   type DesktopApplicationsSnapshot,
+  DESKTOP_FEDERATION_PROTOCOL_MODE_DEFAULT,
   type DesktopFederationMode,
   type OpenDesktopApplicationRequest,
 } from "@pwragent/shared/contracts/settings";
@@ -1955,6 +1956,26 @@ export class DesktopFederationRuntime {
   }
 
   private productionCarrier?: CarrierConfig;
+  private carrierStartupFailed = false;
+
+  private protocolMode() {
+    return getDesktopSettingsService().readFederationConfig().protocolMode ?? DESKTOP_FEDERATION_PROTOCOL_MODE_DEFAULT;
+  }
+
+  private activeCarrier() {
+    const mode = this.protocolMode();
+    if (mode === "force_legacy" || this.carrierStartupFailed) return;
+    // Explicit test carriers can exercise the transport with default settings.
+    return this.pwf3Config ?? (mode === "experimental_v3" ? this.productionCarrier : undefined);
+  }
+
+  private disableCarrierForStartup() {
+    this.productionCarrier = undefined;
+    this.carrierStartupFailed = true;
+    // Key-store errors can include sensitive material. Never log their text.
+    log.warn("PWF3 initialization failed. Continuing with legacy federation for this startup.");
+  }
+
   private carrierAbort?: AbortController;
   pwf3Session?: Pwf3Session;
 
@@ -1963,7 +1984,7 @@ export class DesktopFederationRuntime {
     epoch: number,
     generation: number,
   ) {
-    const carrier = this.pwf3Config ?? this.productionCarrier;
+    const carrier = this.activeCarrier();
     if (!carrier?.adaptClient) return;
     const current = () => !this.stopping && this.walkEpoch === epoch && this.connectionGeneration === generation;
     if (!current()) return;
@@ -6162,24 +6183,41 @@ export class DesktopFederationRuntime {
     );
 
     const pairingHosts: string[] = [];
-    if (!this.pwf3Config) {
-      this.productionCarrier = this.pwf3Policy.build(
-        getDesktopSettingsService(), localInstanceId, resolveActiveProfilePath("state/pwf3"),
-        pairingHosts,
-        pin => {
-          const peer = this.store().getPeer(pin.id);
-          if (peer?.revokedAt || peer?.status === "revoked") return { ...pin, revoked: true };
-          return peer?.permissionRole === "contained" ? { ...pin, scopes: pin.scopes & 1n } : pin;
-        },
-      );
+    this.productionCarrier = undefined;
+    this.carrierStartupFailed = false;
+    if (!this.pwf3Config && this.protocolMode() === "experimental_v3") {
+      try {
+        this.productionCarrier = this.pwf3Policy.build(
+          getDesktopSettingsService(), localInstanceId, resolveActiveProfilePath("state/pwf3"),
+          pairingHosts,
+          pin => {
+            const peer = this.store().getPeer(pin.id);
+            if (peer?.revokedAt || peer?.status === "revoked") return { ...pin, revoked: true };
+            return peer?.permissionRole === "contained" ? { ...pin, scopes: pin.scopes & 1n } : pin;
+          },
+        );
+      } catch {
+        this.disableCarrierForStartup();
+      }
     }
     if (mode === "gateway" || mode === "dual") {
       const gatewayIdentity = await getDesktopSettingsService()
         .getOrCreateFederationIdentityKeyPair();
       if (startupAborted()) return;
-      const carrier = this.pwf3Config ?? this.productionCarrier;
-      const pwf3 = carrier ? await prepareCarrier(carrier) : undefined;
-      if (startupAborted()) return;
+      const carrier = this.activeCarrier();
+      let pwf3: Awaited<ReturnType<typeof prepareCarrier>> | undefined;
+      if (carrier) {
+        try {
+          const create = await prepareCarrier(carrier);
+          if (startupAborted()) return;
+          // Route initialization subscribes to pin changes and can itself fail.
+          const routes = create();
+          pwf3 = () => routes;
+        } catch {
+          if (startupAborted()) return;
+          this.disableCarrierForStartup();
+        }
+      }
       const server = new FederationGatewayWebSocketServer({
         pwf3,
         instanceLabel: (id) => this.diagnosticInstanceLabel(id),

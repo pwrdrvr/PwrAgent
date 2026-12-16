@@ -6,6 +6,7 @@ import { DesktopFederationRuntime } from "../federation/federation-runtime";
 const mocks = vi.hoisted(() => ({
   meta: new Map<string, string>(),
   dial: vi.fn(),
+  protocolMode: undefined as string | undefined,
   noise: vi.fn(),
 }));
 vi.mock("@pwragent/federation/pwf3-transport/client-dialer", () => ({ dial: mocks.dial }));
@@ -15,7 +16,7 @@ vi.mock("../state/app-state", () => ({
 }));
 vi.mock("../settings/desktop-settings-singleton", () => ({
   getDesktopSettingsService: () => ({
-    readFederationConfig: () => ({}),
+    readFederationConfig: () => ({ protocolMode: mocks.protocolMode }),
     resolveFederationCloudflareCredentials: async () => ({}),
     getOrCreateFederationIdentityKeyPair: async () => ({}),
     getOrCreateFederationNoiseStaticKeyPair: mocks.noise,
@@ -76,5 +77,30 @@ it.each(["connected", "credentials", "handshake"])("publishes only current, rout
     expect(registerConnection).not.toHaveBeenCalled();
     if (phase === "credentials") expect(mocks.dial).not.toHaveBeenCalled();
     else expect(session.close).toHaveBeenCalledOnce();
+  }
+});
+
+it.each(["legacy", "force_legacy", "experimental_v3"])("checks %s before accessing an outbound carrier", async protocolMode => {
+  mocks.protocolMode = protocolMode;
+  const keys = generateKeyPairSync("ed25519");
+  const pem = keys.publicKey.export({ type: "spki", format: "pem" }).toString();
+  const loadOrCreate = vi.fn(async () => ({}));
+  const carrier = { keys: { loadOrCreate }, adaptClient: vi.fn() };
+  const runtime = new DesktopFederationRuntime() as unknown as {
+    connectPwf3(options: object, epoch: number, generation: number): Promise<unknown>;
+  };
+  Object.assign(runtime, {
+    stopping: false, walkEpoch: 1, connectionGeneration: 1,
+    productionCarrier: carrier,
+    pwf3Config: protocolMode === "force_legacy" ? carrier : undefined,
+  });
+  mocks.dial.mockReset().mockResolvedValue(undefined);
+  try {
+    await runtime.connectPwf3({ gatewayInstanceId: "gateway", gatewayPublicKeyPem: pem }, 1, 1);
+    const calls = protocolMode === "experimental_v3" ? 1 : 0;
+    expect(loadOrCreate).toHaveBeenCalledTimes(calls);
+    expect(mocks.dial).toHaveBeenCalledTimes(calls);
+  } finally {
+    mocks.protocolMode = undefined;
   }
 });
