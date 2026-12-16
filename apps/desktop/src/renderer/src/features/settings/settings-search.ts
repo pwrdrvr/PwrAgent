@@ -9,6 +9,8 @@ export type SettingsSearchRequirement =
   | "boat-connection"
   | "codex"
   | "embeddings-agent-access"
+  | "embeddings-endpoint"
+  | "embeddings-key"
   | "embeddings-local"
   | "embeddings-provider"
   | "linear-connection";

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import {
   EMBEDDING_LIMITS,
   EMBEDDING_LOCAL_DEFAULT_ENDPOINT,
@@ -8,10 +8,11 @@ import {
   EMBEDDING_OPENROUTER_ENDPOINT,
   EMBEDDING_QWEN_QUERY_PREFIX,
   defaultOpenAIEmbeddingDimensions,
+  embeddingKeyMatchesProvider,
   normalizeEmbeddingEndpoint,
   type EmbeddingSettings,
 } from "@pwragent/shared/embeddings";
-import { didEndpointOriginChange } from "@pwragent/shared/api-keys";
+import { didEndpointOriginChange, type ApiKeyRecord } from "@pwragent/shared/api-keys";
 import type { DesktopSettingsSnapshot } from "@pwragent/shared/contracts/settings";
 import { Select, type SelectOption } from "../../components/Select";
 import type { DesktopApi } from "../../lib/desktop-api";
@@ -48,9 +49,30 @@ export function embeddingProviderLabel(provider: EmbeddingProviderChoice): strin
   return PROVIDER_OPTIONS.find((option) => option.value === provider)?.label ?? provider;
 }
 
+type KeyedEmbeddingProvider = "openai" | "openrouter" | "custom";
+
 /** Providers that need an API key from the vault. Local never takes one. */
-export function embeddingProviderNeedsKey(provider: EmbeddingProviderChoice): boolean {
+export function embeddingProviderNeedsKey(provider: EmbeddingProviderChoice): provider is KeyedEmbeddingProvider {
   return provider === "openai" || provider === "openrouter" || provider === "custom";
+}
+
+type EmbeddingKeyCandidate = Pick<ApiKeyRecord, "id" | "provider" | "allowedFeatures" | "baseUrl">;
+
+/**
+ * `apiKeyId` when that vault key can serve this provider at this address,
+ * otherwise "". The picker offers, and Save stores, only keys that pass the
+ * same shared rule the owner applies.
+ */
+export function usableEmbeddingKeyId(
+  keys: readonly EmbeddingKeyCandidate[],
+  provider: EmbeddingProviderChoice,
+  endpoint: string,
+  apiKeyId: string,
+): string {
+  if (!apiKeyId || !embeddingProviderNeedsKey(provider)) return "";
+  const key = keys.find((entry) => entry.id === apiKeyId);
+  if (!key) return "";
+  return embeddingKeyMatchesProvider(key, provider, normalizeEmbeddingEndpoint(provider, endpoint)) ? apiKeyId : "";
 }
 
 /** The only providers whose agent tool access can be turned on. */
@@ -158,14 +180,19 @@ export type EmbeddingDraft = {
   agentAccess: boolean;
 };
 
-function draftFromSaved(saved: EmbeddingSettings | undefined): EmbeddingDraft {
+function draftFromSaved(
+  saved: EmbeddingSettings | undefined,
+  keys: readonly EmbeddingKeyCandidate[],
+): EmbeddingDraft {
   const provider = saved?.provider ?? "off";
   return {
     provider,
     model: saved?.model ?? (provider === "openai" ? EMBEDDING_OPENAI_DEFAULT_MODEL : ""),
     dimensions: saved?.dimensions === undefined ? "" : String(saved.dimensions),
     endpoint: saved?.endpoint ?? "",
-    apiKeyId: saved?.apiKeyId ?? "",
+    // A saved key that no longer fits (its provider, pin or embeddings access
+    // changed in the vault) starts unselected, as the picker shows it.
+    apiKeyId: usableEmbeddingKeyId(keys, provider, saved?.endpoint ?? "", saved?.apiKeyId ?? ""),
     queryPrefix: saved?.queryPrefix ?? "",
     documentPrefix: saved?.documentPrefix ?? "",
     configVersion: saved?.configVersion ?? "",
@@ -183,6 +210,7 @@ const utf8 = new TextEncoder();
  */
 export function embeddingSettingsFromDraft(
   draft: EmbeddingDraft,
+  keys: readonly EmbeddingKeyCandidate[],
 ): { ok: true; settings: EmbeddingSettings } | { ok: false; error: FieldError } {
   const provider = draft.provider;
   if (provider === "off") return { ok: true, settings: { provider: "off" } };
@@ -228,6 +256,17 @@ export function embeddingSettingsFromDraft(
   }
 
   const apiKeyId = embeddingProviderNeedsKey(provider) ? draft.apiKeyId : "";
+  if (apiKeyId && usableEmbeddingKeyId(keys, provider, draft.endpoint, apiKeyId) !== apiKeyId) {
+    return {
+      ok: false,
+      error: {
+        field: "apiKeyId",
+        message: provider === "custom"
+          ? "The selected key is not a custom key pinned to this address and enabled for embeddings. Choose another key."
+          : `The selected key is not an ${embeddingProviderLabel(provider)} key enabled for embeddings. Choose another key.`,
+      },
+    };
+  }
   const configVersion = draft.configVersion.trim();
   const mcpAccess = draft.agentAccess ? mcpAccessFor(provider) : undefined;
   return {
@@ -267,16 +306,34 @@ export function EmbeddingsScreen(props: {
 }) {
   const saved = props.snapshot.models.embeddings;
   const savedProvider = saved?.provider ?? "off";
-  const draft = useSettingsDraft<EmbeddingDraft>(draftFromSaved(saved));
+  const keys = props.snapshot.apiKeys?.keys ?? [];
+  const draft = useSettingsDraft<EmbeddingDraft>(draftFromSaved(saved, keys));
   const values = draft.values;
   const provider = values.provider;
+  // What the picker shows is what Save stores: a key the vault no longer
+  // lets serve this provider and address is neither.
+  const apiKeyId = usableEmbeddingKeyId(keys, provider, values.endpoint, values.apiKeyId);
+  const savedKeyUnusable = Boolean(saved?.apiKeyId)
+    && provider === savedProvider
+    && !apiKeyId
+    && usableEmbeddingKeyId(keys, savedProvider, saved?.endpoint ?? "", saved?.apiKeyId ?? "") === "";
+  const keyEndpoint = embeddingProviderNeedsKey(provider) ? normalizeEmbeddingEndpoint(provider, values.endpoint) : undefined;
+  const keyMatches = useCallback(
+    (key: Pick<ApiKeyRecord, "provider" | "allowedFeatures" | "baseUrl">) =>
+      embeddingKeyMatchesProvider(key, provider, keyEndpoint),
+    [keyEndpoint, provider],
+  );
+  const keyProviders = useMemo(
+    () => (embeddingProviderNeedsKey(provider) ? [provider] : undefined),
+    [provider],
+  );
   const [error, setError] = useState<{ field?: keyof EmbeddingDraft; message: string }>();
   const [writing, setWriting] = useState(false);
   const disabled = props.saving || writing;
   const fieldError = (field: keyof EmbeddingDraft) => (error?.field === field ? error.message : undefined);
 
   const save = async (): Promise<boolean> => {
-    const result = embeddingSettingsFromDraft(values);
+    const result = embeddingSettingsFromDraft({ ...values, apiKeyId }, keys);
     if (!result.ok) {
       setError(result.error);
       return false;
@@ -320,7 +377,7 @@ export function EmbeddingsScreen(props: {
     ? "Off"
     : !embeddingProviderNeedsKey(provider)
       ? "No key needed"
-      : values.apiKeyId ? "Key selected" : "No API key";
+      : apiKeyId ? "Key selected" : "No API key";
   const customEndpoint = provider === "custom" ? normalizeEmbeddingEndpoint("custom", values.endpoint) : undefined;
   const openAIDimensions = provider === "openai" ? defaultOpenAIEmbeddingDimensions(values.model) : undefined;
 
@@ -335,7 +392,7 @@ export function EmbeddingsScreen(props: {
         title="Provider"
         sectionId="embeddings-provider"
         chip={sectionChip}
-        chipKind={provider === "off" || (embeddingProviderNeedsKey(provider) && !values.apiKeyId) ? "muted" : "ok"}
+        chipKind={provider === "off" || (embeddingProviderNeedsKey(provider) && !apiKeyId) ? "muted" : "ok"}
       >
         <div className="settings-fields">
           <SettingsField
@@ -369,6 +426,7 @@ export function EmbeddingsScreen(props: {
             <SettingsField
               layout="stacked"
               label="Base URL"
+              searchRequires="embeddings-endpoint"
               sub={provider === "local"
                 ? "An OpenAI-compatible server on this computer. Use 127.0.0.1 or [::1]; PwrAgent appends /embeddings."
                 : "An HTTPS OpenAI-compatible base URL. PwrAgent appends /embeddings."}
@@ -384,7 +442,7 @@ export function EmbeddingsScreen(props: {
                   onChange={(event) => {
                     const nextEndpoint = event.target.value;
                     // A key is pinned to an origin; a new origin needs its own key.
-                    if (values.apiKeyId && values.endpoint && didEndpointOriginChange(values.endpoint, nextEndpoint)) {
+                    if (apiKeyId && values.endpoint && didEndpointOriginChange(values.endpoint, nextEndpoint)) {
                       draft.set("apiKeyId", "");
                     }
                     draft.set("endpoint", nextEndpoint);
@@ -397,6 +455,7 @@ export function EmbeddingsScreen(props: {
             <ApiKeyPicker
               deferBind
               label="API key"
+              searchRequires="embeddings-key"
               sub={provider === "custom"
                 ? "A custom key pinned to this service’s address. Keys pinned elsewhere are not offered."
                 : provider === "openrouter"
@@ -405,17 +464,24 @@ export function EmbeddingsScreen(props: {
               feature="embeddings"
               snapshot={props.snapshot}
               desktopApi={props.desktopApi}
-              selectedKeyId={values.apiKeyId || undefined}
+              selectedKeyId={apiKeyId || undefined}
               {...(provider === "custom"
                 ? { endpointUrl: customEndpoint ?? (values.endpoint || undefined) }
                 : { endpointUrl: provider === "openai" ? EMBEDDING_OPENAI_ENDPOINT : EMBEDDING_OPENROUTER_ENDPOINT })}
-              {...(provider === "custom" ? { preferredProvider: "custom" as const } : {})}
-              {...(provider === "openrouter" ? { preferredProvider: "openrouter" as const } : {})}
+              preferredProvider={provider}
+              providers={keyProviders}
+              keyMatches={keyMatches}
               disabled={disabled || (provider === "custom" && !customEndpoint)}
-              notice={provider === "custom" && !customEndpoint ? "Enter the base URL first; the key is pinned to its address." : undefined}
+              notice={provider === "custom" && !customEndpoint
+                ? "Enter the base URL first; the key is pinned to its address."
+                : fieldError("apiKeyId")
+                  ?? (savedKeyUnusable
+                    ? "The saved key can no longer be used here: its provider, address pin or embeddings access changed. Choose another key; saving clears it."
+                    : undefined)}
               onApplySnapshot={props.onApplySnapshot}
-              onSelectKeyId={(apiKeyId) => {
-                draft.set("apiKeyId", apiKeyId ?? "");
+              onSelectKeyId={(nextKeyId) => {
+                if (error?.field === "apiKeyId") setError(undefined);
+                draft.set("apiKeyId", nextKeyId ?? "");
               }}
             />
           ) : null}
@@ -583,12 +649,13 @@ export function EmbeddingsScreen(props: {
             kind="embeddings"
             icon={<span aria-hidden="true">E</span>}
             defaultName={`${embeddingProviderLabel(savedProvider)} · ${saved?.model ?? ""}`}
-            defaultSub={`Sends one short synthetic text to the saved settings and checks the vector size.${embeddingProviderNeedsKey(savedProvider) ? " The provider bills those tokens." : ""}`}
+            defaultSub={`Sends one short fixed test text${saved?.documentPrefix ? ", with your document prefix," : ""} to the saved settings and checks the vector size. No thread content is sent.${embeddingProviderNeedsKey(savedProvider) ? " The provider bills those tokens." : ""}`}
             prerequisites={[
               { label: "Changes saved", met: !draft.dirty },
               ...(embeddingProviderNeedsKey(savedProvider) ? [{ label: "API key", met: keyPresent }] : []),
             ]}
             desktopApi={props.desktopApi}
+            scope={{ configurationId: props.snapshot.models.embeddingsConfigurationId }}
           />
         </SettingsSection>
       ) : null}

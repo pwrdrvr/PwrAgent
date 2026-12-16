@@ -91,6 +91,16 @@ export function settingsSearchRequirements(
       reason: "Choose OpenAI or Local embeddings first",
       fix: embeddingsPage,
     };
+    requirements["embeddings-endpoint"] = {
+      available: embeddingsProvider === "custom" || embeddingsProvider === "local",
+      reason: "Choose Custom hosted or Local embeddings first",
+      fix: embeddingsPage,
+    };
+    requirements["embeddings-key"] = {
+      available: embeddingsProvider === "openai" || embeddingsProvider === "openrouter" || embeddingsProvider === "custom",
+      reason: "Choose a hosted embeddings provider first",
+      fix: embeddingsPage,
+    };
     requirements["embeddings-local"] = {
       available: embeddingsProvider === "local",
       reason: "Choose Local embeddings first",

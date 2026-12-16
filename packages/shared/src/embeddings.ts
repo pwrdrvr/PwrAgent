@@ -1,3 +1,5 @@
+import { evaluateApiKeyEligibility, type ApiKeyRecord } from "./api-keys";
+
 /** Byte limits apply to the exact UTF-8 input after adding the purpose prefix. */
 export const EMBEDDING_LIMITS = {
   maxInputs: 16,
@@ -59,6 +61,16 @@ export type EmbeddingResult = Pick<EmbeddingSpace, "provider" | "model" | "dimen
 
 export function defaultOpenAIEmbeddingDimensions(model: string): number {
   return model === "text-embedding-3-large" ? 3072 : 1536;
+}
+
+export function embeddingKeyMatchesProvider(
+  key: Pick<ApiKeyRecord, "provider" | "allowedFeatures" | "baseUrl">,
+  provider: EmbeddingSettings["provider"],
+  endpoint?: string,
+): boolean {
+  return key.provider === provider
+    && (provider !== "custom" || Boolean(key.baseUrl && endpoint))
+    && evaluateApiKeyEligibility(key, "embeddings", endpoint).eligible;
 }
 
 type EmbeddingUrl = {

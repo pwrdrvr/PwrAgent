@@ -4971,7 +4971,7 @@ function appendDecisionAndOpenAIModelPatchEdits(
     const keys: [string, TomlEditScalar | undefined][] = [
       ["provider", normalized?.provider ?? "off"],
       ["model", normalized?.model],
-      ["dimensions", normalized?.dimensions],
+      ["dimensions", normalized ? input.dimensions : undefined],
       ["endpoint", normalized?.provider === "local" || normalized?.provider === "custom" ? normalized.endpoint : undefined],
       ["api_key_id", normalized?.apiKeyId],
       ["query_prefix", normalized?.queryPrefix],
@@ -5313,17 +5313,19 @@ function readEmbeddingsTable(table?: Record<string, TomlScalar>): EmbeddingSetti
     return undefined;
   }
   const access = table?.mcp_access;
-  return resolveEmbeddingSettings({
+  const dimensions = readNumber(table?.dimensions);
+  const resolved = resolveEmbeddingSettings({
     provider,
     model: readString(table?.model),
-    dimensions: readNumber(table?.dimensions),
+    dimensions,
     endpoint: readString(table?.endpoint),
     apiKeyId: readString(table?.api_key_id),
     configVersion: readString(table?.config_version),
     queryPrefix: typeof table?.query_prefix === "string" ? table.query_prefix : undefined,
     documentPrefix: typeof table?.document_prefix === "string" ? table.document_prefix : undefined,
     mcpAccess: access === "local" || access === "openai" ? access : "off",
-  }) ?? undefined;
+  });
+  return resolved ? { ...resolved, dimensions } : undefined;
 }
 
 function readString(value: TomlScalar | undefined): string | undefined {

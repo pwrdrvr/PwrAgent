@@ -1,12 +1,15 @@
+import { createHash } from "node:crypto";
+import { createEmbeddingSpace } from "@pwragent/owner-core/embeddings";
 import {
   EMBEDDING_LIMITS,
   EMBEDDING_OPENAI_DEFAULT_MODEL,
   EMBEDDING_OPENAI_MODELS,
   defaultOpenAIEmbeddingDimensions,
+  embeddingKeyMatchesProvider,
   normalizeEmbeddingEndpoint,
   type EmbeddingSettings,
 } from "@pwragent/shared/embeddings";
-import { evaluateApiKeyEligibility, isValidApiKeyId, type ApiKeyRecord } from "@pwragent/shared/api-keys";
+import { isValidApiKeyId, type ApiKeyRecord } from "@pwragent/shared/api-keys";
 
 export type ActiveEmbeddingSettings = EmbeddingSettings & {
   provider: Exclude<EmbeddingSettings["provider"], "off">;
@@ -50,7 +53,27 @@ export function eligibleEmbeddingKey(
 ): ApiKeyRecord | undefined {
   if (settings.provider === "local") return undefined;
   return records.find((record) => record.id === settings.apiKeyId
-    && record.provider === settings.provider
-    && (record.provider !== "custom" || Boolean(record.baseUrl))
-    && evaluateApiKeyEligibility(record, "embeddings", settings.endpoint).eligible);
+    && embeddingKeyMatchesProvider(record, settings.provider, settings.endpoint));
+}
+
+export function embeddingSpaceForSettings(settings: ActiveEmbeddingSettings) {
+  const { provider, model, dimensions, endpoint, configVersion } = settings;
+  return createEmbeddingSpace({
+    provider, model, dimensions, configVersion,
+    queryPrefix: settings.queryPrefix ?? "",
+    documentPrefix: settings.documentPrefix ?? "",
+    locality: provider === "local" ? "local" : "external",
+  }, endpoint);
+}
+
+export function embeddingConfigurationId(
+  settings: ActiveEmbeddingSettings,
+  key: ApiKeyRecord | undefined,
+  keyPresent: boolean,
+): string {
+  const identity = JSON.stringify([
+    embeddingSpaceForSettings(settings).id, settings.apiKeyId, key?.valueSha256Prefix,
+    key?.organizationId, key?.projectId, keyPresent,
+  ]);
+  return createHash("sha256").update(identity).digest("hex");
 }

@@ -1,12 +1,11 @@
 import {
   EmbeddingError,
   createEmbeddingService,
-  createEmbeddingSpace,
   type EmbeddingProvider,
 } from "@pwragent/owner-core/embeddings";
 import type { ApiKeyRecord } from "@pwragent/shared/api-keys";
 import type { EmbeddingSettings } from "@pwragent/shared/embeddings";
-import { eligibleEmbeddingKey, resolveEmbeddingSettings } from "./embedding-config";
+import { eligibleEmbeddingKey, embeddingSpaceForSettings, resolveEmbeddingSettings } from "./embedding-config";
 import { postEmbeddingBatch, requestEmbeddingHttp, type EmbeddingHttpRequest } from "./embedding-http";
 
 type EmbeddingRuntimePorts = {
@@ -17,6 +16,26 @@ type EmbeddingRuntimePorts = {
   recordAuthError(id: string, status: number): void;
   request?: EmbeddingHttpRequest;
 };
+
+type OwnerEmbeddingSettings = Pick<import("../settings/desktop-settings-service").DesktopSettingsService,
+  "readModelsConfig" | "readApiKeyRecords" | "hasNamedApiKeySecretSync" | "resolveNamedApiKeyById" | "recordApiKeyAuthError">;
+
+export function createOwnerEmbeddingRuntime(
+  settings: OwnerEmbeddingSettings,
+  isRunning: () => boolean,
+  request?: EmbeddingHttpRequest,
+) {
+  return createEmbeddingRuntime({
+    readSettings: () => isRunning() ? settings.readModelsConfig().embeddings : undefined,
+    readKeyRecords: () => settings.readApiKeyRecords(),
+    keyPresent: (keyId) => settings.hasNamedApiKeySecretSync(keyId),
+    resolveKey: (keyId, endpoint) => settings.resolveNamedApiKeyById(keyId, "embeddings", endpoint),
+    recordAuthError: (keyId, statusCode) => settings.recordApiKeyAuthError(keyId, {
+      statusCode, feature: "embeddings", message: "The embedding provider rejected this API key.",
+    }),
+    request,
+  });
+}
 
 export function createEmbeddingRuntime(ports: EmbeddingRuntimePorts) {
   function selectProvider(requireMcp = false): EmbeddingProvider | null {
@@ -29,13 +48,8 @@ export function createEmbeddingRuntime(ports: EmbeddingRuntimePorts) {
         if (!record || !ports.keyPresent(record.id)) return null;
       }
     }
-    const { provider, model, dimensions, endpoint, configVersion } = settings;
-    const space = createEmbeddingSpace({
-      provider, model, dimensions, configVersion,
-      queryPrefix: settings.queryPrefix ?? "",
-      documentPrefix: settings.documentPrefix ?? "",
-      locality: provider === "local" ? "local" : "external",
-    }, endpoint);
+    const { provider, endpoint } = settings;
+    const space = embeddingSpaceForSettings(settings);
     return {
       space,
       async embed(inputs, _purpose, signal) {
@@ -50,6 +64,7 @@ export function createEmbeddingRuntime(ports: EmbeddingRuntimePorts) {
           const liveKey = current && eligibleEmbeddingKey(current, ports.readKeyRecords());
           if (!key || !liveKey || liveKey.id !== record.id
             || liveKey.valueSha256Prefix !== record.valueSha256Prefix
+            || liveKey.organizationId !== record.organizationId || liveKey.projectId !== record.projectId
             || selectProvider(requireMcp)?.space.id !== space.id) throw new EmbeddingError("unavailable");
           headers.Authorization = `Bearer ${key}`;
           if (provider === "openai" && record.organizationId) headers["OpenAI-Organization"] = record.organizationId;

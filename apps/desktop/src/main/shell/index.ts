@@ -1444,7 +1444,7 @@ function wireOwnerBoundIpcHandlers(ownerServices: OwnerServices): void {
   registerMcpConnectionIpcHandlers();
   registerSettingsIpcHandlers(undefined, {
     isOwnerRunning: ownerServices.isRunning,
-    testEmbeddings: () => probeEmbeddings(ownerServices.embeddings),
+    testEmbeddings: () => probeEmbeddings(ownerServices.embeddings, ownerServices.settings.readEmbeddingConfigurationId()),
     onConfigPatchWritten: async (patch) => {
       await ownerServices.onConfigPatchWritten(patch);
       if (!ownerServices.isRunning()) return;

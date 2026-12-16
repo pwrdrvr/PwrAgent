@@ -1,7 +1,10 @@
 import { EmbeddingError, type EmbeddingService } from "@pwragent/owner-core/embeddings";
 import type { SettingsCredentialTestResult } from "@pwragent/shared/contracts/settings";
 
-export async function probeEmbeddings(service: EmbeddingService): Promise<SettingsCredentialTestResult> {
+export async function probeEmbeddings(
+  service: EmbeddingService,
+  configurationId: string | undefined,
+): Promise<SettingsCredentialTestResult> {
   const startedAt = Date.now();
   const kind = "embeddings";
   const space = service.describe();
@@ -13,10 +16,10 @@ export async function probeEmbeddings(service: EmbeddingService): Promise<Settin
       expectedSpaceId: space.id,
       allowExternal: true,
     });
-    return { kind, status: "ok", testedAt: Date.now(), durationMs: Date.now() - startedAt,
+    return { kind, configurationId, status: "ok", testedAt: Date.now(), durationMs: Date.now() - startedAt,
       detail: `Received a ${space.dimensions}-dimension vector.` };
   } catch (error) {
-    return { kind, status: "failed", testedAt: Date.now(), durationMs: Date.now() - startedAt,
+    return { kind, configurationId, status: "failed", testedAt: Date.now(), durationMs: Date.now() - startedAt,
       errorMessage: error instanceof EmbeddingError ? error.message : "The embedding provider is unavailable." };
   }
 }

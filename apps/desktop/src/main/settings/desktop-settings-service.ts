@@ -1,4 +1,4 @@
-import { eligibleEmbeddingKey, resolveEmbeddingSettings } from "../embeddings/embedding-config";
+import { eligibleEmbeddingKey, embeddingConfigurationId, resolveEmbeddingSettings } from "../embeddings/embedding-config";
 import { randomBytes } from "node:crypto";
 import { buildProviderAutomationStatus } from "@pwragent/owner-core/provider-automation-policy";
 import {
@@ -1178,7 +1178,8 @@ export class DesktopSettingsService {
       hasBoundKey("decision_jev", config.models?.decisionModels?.jev?.apiKeyId),
     );
     const embeddingSettings = resolveEmbeddingSettings(config.models?.embeddings);
-    const embeddingKey = embeddingSettings && eligibleEmbeddingKey(embeddingSettings, config.apiKeys?.keys ?? []);
+    const embeddingKey = embeddingSettings
+      ? eligibleEmbeddingKey(embeddingSettings, config.apiKeys?.keys ?? []) : undefined;
     const embeddingsKeyPresent = Boolean(embeddingSettings && embeddingKey
       && await this.hasBoundApiKey("embeddings", embeddingKey.id, embeddingSettings.endpoint));
     const openaiDecisionsApiKey = effectiveSecretState(
@@ -2028,6 +2029,8 @@ export class DesktopSettingsService {
         ),
         embeddings: config.models?.embeddings,
         embeddingsKeyPresent,
+        embeddingsConfigurationId: embeddingSettings
+          ? embeddingConfigurationId(embeddingSettings, embeddingKey, embeddingsKeyPresent) : undefined,
         decisionModels: config.models?.decisionModels ?? {},
         decisionSecrets: { localApiKey: decisionLocalApiKey, jevApiKey: typesafeJevApiKey },
         openaiDecisions: {
@@ -3211,6 +3214,14 @@ export class DesktopSettingsService {
     }
     if (patch.network?.proxy) {
       assertNetworkProxyPatch(patch.network.proxy, this.configStore.read("network").proxy);
+    }
+    const embeddingPatch = patch.models?.embeddings;
+    if (embeddingPatch?.apiKeyId) {
+      const resolved = resolveEmbeddingSettings(embeddingPatch);
+      const keys = patch.apiKeys?.keys ?? this.readApiKeyRecords();
+      if (!resolved || !eligibleEmbeddingKey(resolved, keys)) {
+        throw new Error("Choose an embedding API key authorized for the selected provider and endpoint.");
+      }
     }
     const fileStatus = this.configStore.fileStatus();
     if (fileStatus.kind === "invalid") {
@@ -7022,6 +7033,13 @@ export class DesktopSettingsService {
 
   clearApiKeyAuthError(keyId: string): void {
     this.apiKeyAuthErrors.delete(keyId);
+  }
+
+  readEmbeddingConfigurationId(): string | undefined {
+    const settings = resolveEmbeddingSettings(this.readModelsConfig().embeddings);
+    if (!settings) return undefined;
+    const key = eligibleEmbeddingKey(settings, this.readApiKeyRecords());
+    return embeddingConfigurationId(settings, key, key ? this.hasNamedApiKeySecretSync(key.id) : false);
   }
 
   hasNamedApiKeySecretSync(keyId: string): boolean {

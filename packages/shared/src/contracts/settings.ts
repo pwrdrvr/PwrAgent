@@ -2178,6 +2178,7 @@ export type DesktopSettingsSnapshot = {
     /** The decision model and its providers. Absent on older builds. */
     embeddings?: EmbeddingSettings;
     embeddingsKeyPresent?: boolean;
+    embeddingsConfigurationId?: string;
     decisionModels?: DesktopDecisionModelSettings;
     decisionSecrets?: {
       /** Optional; sent as a bearer token to the local decision server. */
@@ -3824,6 +3825,8 @@ export type SettingsCredentialTestResult = {
   status: SettingsCredentialTestStatus;
   /** Wall-clock ms when the test finished. */
   testedAt: number;
+  /** Saved configuration used by the probe, when the probe has one. */
+  configurationId?: string;
   /** Round-trip duration in ms (subprocess wall-clock or HTTP). */
   durationMs: number;
   /** Identity returned by the probe — bot username, account name, etc.
@@ -3839,6 +3842,8 @@ export type SettingsCredentialTestResult = {
 
 export type SettingsCredentialTestRequest = {
   kind: SettingsCredentialTestKind;
+  /** Bind a probe to the settings the operator saw when requesting it. */
+  configurationId?: string;
 };
 
 export type LineRichMenuSetupRequest =
