@@ -189,7 +189,7 @@ import {
   type OpenPrBaseHint,
 } from "../../shared/pull-request-publication";
 import {
-  acpModelRunsOnLocalProvider,
+  acpModelMayRunOnLocalProvider,
   attributeCodexProviderUsageLine,
   codexProviderIdOfModel,
   providerRunsOnHarness,
@@ -594,6 +594,7 @@ import {
   type AcpRuntimeClient,
   type AcpSessionMetadata,
 } from "./acp-backend-adapter";
+import { routeAcpTitleHelper } from "./acp-thread-title-generator";
 import { acpStartedExecutionMode, applyAcpRuntimeSelection } from "./acp-runtime-selection";
 import {
   CodexThreadBusyBeforeStartError,
@@ -25624,14 +25625,21 @@ export class DesktopBackendRegistry {
       (typeof session?.acpRuntime?.configValues?.model === "string"
         ? session.acpRuntime.configValues.model
         : undefined);
-    // A thread on a local model is named by the Codex title helper instead.
-    if (acpModelRunsOnLocalProvider({
+    // The generator's own route (`routeAcpTitleHelper`, with the predicate
+    // the wiring gives it): a thread on a local model is named by the Codex
+    // title helper; an unknown model is settled once the helper session
+    // starts, and the result then records the runtime that ran.
+    const route = routeAcpTitleHelper(model, (candidate) => acpModelMayRunOnLocalProvider({
       backend: params.backend,
-      model,
+      model: candidate,
       providers: this.resolveCodexModelProvidersFn(),
       vaultProviders: this.resolveOpenCodeVaultProvidersFn(),
-    })) {
+    }));
+    if (route === "local-fallback") {
       return await codexTitleRuntime();
+    }
+    if (route === "after-session-start") {
+      return {};
     }
     const reasoningEffort =
       params.backend === "acp:grok"
