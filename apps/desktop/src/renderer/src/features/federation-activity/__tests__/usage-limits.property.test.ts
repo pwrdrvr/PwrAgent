@@ -19,31 +19,43 @@ type UpgradeReplay = {
   baseline: number;
   addedUsage: number;
   elapsedHours: number;
-  relay: "drop" | "later deadline";
+  relay: "drop" | "later deadline" | "tied deadline" | "unlabelled after" | "unlabelled after with later deadline" | "expired old plan";
   reverseDelivery: boolean;
 };
 
 function checkUpgradeReplay({ baseline, addedUsage, elapsedHours, relay, reverseDelivery }: UpgradeReplay) {
   const upgradedAt = START + 2 * HOUR;
   const resetAt = START + WEEK;
-  const prior = { ...weekly(upgradedAt - HOUR, baseline, resetAt), planType: "pro" };
+  const priorReset = relay === "expired old plan" ? upgradedAt + HOUR / 4 : resetAt;
+  const prior = { ...weekly(upgradedAt - HOUR, baseline, priorReset), planType: "pro" };
   const upgraded = { ...weekly(upgradedAt, baseline, resetAt), planType: "promax" };
-  const anonymous = weekly(upgradedAt + HOUR / 2, 0, relay === "drop" ? resetAt : resetAt + HOUR);
   const current = {
     ...weekly(upgradedAt + elapsedHours * HOUR, baseline + addedUsage, resetAt),
     planType: "promax",
   };
+  const later = current.observedAt + HOUR / 4;
+  const sameDeadline = relay === "drop" || relay === "unlabelled after";
+  const afterCurrent = relay === "unlabelled after" || relay === "unlabelled after with later deadline";
+  const peerReading = relay === "expired old plan" ? { ...prior, observedAt: later }
+    : weekly(afterCurrent ? later : relay === "tied deadline" ? upgradedAt : upgradedAt + HOUR / 2,
+      afterCurrent ? baseline + addedUsage : 0, sameDeadline ? resetAt : resetAt + HOUR);
   const local = { ...fixtureOwner, current, history: [prior, upgraded] };
   const peer = {
     owner: "Peer", target: { scope: "remote" as const, instanceId: "peer" },
-    history: [anonymous, upgraded, prior],
+    history: [peerReading, upgraded, prior],
   };
   const [account] = buildLimitAccounts(reverseDelivery ? [peer, local] : [local, peer]);
   const live = current.limits[0];
-  const visible = limitRowPace(live, live.usedPercent, account, current.observedAt);
-  expect({ observedAt: visible?.series.latest.at, pace: visible?.series.pacePerHour }).toEqual({
-    observedAt: current.observedAt, pace: addedUsage / elapsedHours,
+  const visible = limitRowPace(live, live.usedPercent, account, Math.max(peerReading.observedAt, current.observedAt));
+  expect({
+    plan: account.planType, observedAt: account.observedAt,
+    latest: visible?.series.latest.at, reset: visible?.series.latest.resetAt, pace: visible?.series.pacePerHour,
+  }).toEqual({
+    plan: "promax", observedAt: current.observedAt,
+    latest: current.observedAt, reset: resetAt, pace: addedUsage / elapsedHours,
   });
+  if (afterCurrent) expect(visible?.series.points.some((point) => point.at === later)).toBe(true);
+  if (relay === "expired old plan") expect(visible?.series.points.some((point) => point.at === later)).toBe(false);
 }
 
 describe("usage limit schedule properties", () => {
@@ -57,14 +69,57 @@ describe("usage limit schedule properties", () => {
     checkUpgradeReplay({ ...upgrade, relay: "later deadline" });
   });
 
+  it("rejects a lagging peer's expired deadline and old plan after an upgrade", () => {
+    checkUpgradeReplay({ ...upgrade, relay: "expired old plan" });
+  });
+
+  it.each([false, true])("resolves a tie with the first labelled upgrade in either order (%s)", (reverseDelivery) => {
+    checkUpgradeReplay({ ...upgrade, relay: "tied deadline", reverseDelivery });
+  });
+
+  it("anchors a three-peer timestamp tie to the newest deadline before comparing usage", () => {
+    const observedAt = START + HOUR;
+    const resetAt = START + WEEK;
+    const relays = [0, 10, 20].map((minutes, index) => ({
+      owner: `Peer ${index}`, target: { scope: "remote" as const, instanceId: `peer-${index}` },
+      current: weekly(observedAt, 60 - index * 20, resetAt + minutes * 60_000),
+    }));
+    for (const sources of [relays, [...relays].reverse(), [relays[1], relays[0], relays[2]]]) {
+      const [account] = buildLimitAccounts(sources);
+      expect(sinceResetSeries(account)?.latest.usedPercent).toBe(40);
+    }
+  });
+
+  it.each(["unlabelled after", "unlabelled after with later deadline"] as const)(
+    "keeps a confirmed forecast and its deadline when a later peer reading lacks a plan (%s)", (relay) => {
+      checkUpgradeReplay({ ...upgrade, relay });
+    },
+  );
+
   it("projects the same new-plan pace through federated redelivery and unlabelled readings", () => {
     fc.assert(fc.property(fc.record({
       baseline: fc.integer({ min: 2, max: 60 }),
       addedUsage: fc.integer({ min: 1, max: 30 }),
       elapsedHours: fc.integer({ min: 1, max: 24 }),
-      relay: fc.constantFrom("drop" as const, "later deadline" as const),
+      relay: fc.constantFrom<UpgradeReplay["relay"]>("drop", "later deadline", "tied deadline",
+        "unlabelled after", "unlabelled after with later deadline", "expired old plan"),
       reverseDelivery: fc.boolean(),
     }), checkUpgradeReplay));
+  });
+
+  it("counts an unlabelled renewal once when the next plan reports the same deadline", () => {
+    const old = { ...weekly(START - 2 * HOUR, 80, START), planType: "pro" };
+    const renewed = weekly(START + HOUR, 3, START + WEEK);
+    const upgraded = { ...weekly(START + 2 * HOUR, 3, START + WEEK), planType: "promax" };
+    const [atUpgrade] = buildLimitAccounts([{ ...fixtureOwner, history: [old, renewed], current: upgraded }]);
+    expect(sinceResetSeries(atUpgrade)?.resets).toEqual([
+      { at: START, kind: "scheduled", after: old.observedAt, before: renewed.observedAt },
+    ]);
+    expect(projectLimit(sinceResetSeries(atUpgrade)!)).toBeUndefined();
+
+    const current = { ...weekly(START + 3 * HOUR, 4, START + WEEK), planType: "promax" };
+    const [stable] = buildLimitAccounts([{ ...fixtureOwner, history: [old, renewed, upgraded], current }]);
+    expect(sinceResetSeries(stable)?.pacePerHour).toBe(1);
   });
 
   it("forecasts from the new plan's usage delta when its reset deadline stays put", () => {
