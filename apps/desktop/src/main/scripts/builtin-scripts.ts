@@ -1,5 +1,7 @@
 import { defineScript } from "@pwragent/owner-core/script-registry";
 
+import { dreamingScripts } from "./dreaming-scripts";
+
 export const builtinScripts = [
   defineScript({
     slug: "pr-preflight-check", name: "PR preflight check",
@@ -67,4 +69,5 @@ export const builtinScripts = [
     if (log.error) throw Error("Job log unavailable");
     return log;
   }`),
+  ...dreamingScripts,
 ];

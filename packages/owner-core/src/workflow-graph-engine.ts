@@ -6,8 +6,11 @@ import {
   type WorkflowAction, type WorkflowData, type WorkflowGraph, type WorkflowNode,
 } from "@pwragent/shared/workflow-graph";
 
+import { decisionSpend } from "./automation-savings-ledger";
+
 export type WorkflowActor = { backend: AppServerBackendKind; threadId: string; turnId: string };
 export type WorkflowStep = {
+  accounting?: { units: number; measuredMicros: number; estimatedMicros: number; tokens: number; turn?: WorkflowActor }[];
   seq: number;
   slug: string;
   version: number;
@@ -51,11 +54,17 @@ export interface WorkflowStore {
   read(key: string): unknown;
   // Compare and advance revision atomically. A stale writer may never start work.
   save(run: WorkflowRun, ...steps: WorkflowStep[]): void;
+  // A single receipt can be committed without rewriting the entire fan-out.
+  admitTurn(run: WorkflowRun, step: WorkflowStep, index: number): void;
 }
 
+type Admission = (step: WorkflowStep, index: number) => void;
 type Gate = Extract<WorkflowNode, { type: "wait" | "approval" }>;
 export type WorkflowPorts = {
-  action: (node: WorkflowAction, args: WorkflowData, signal: AbortSignal) => Promise<unknown>;
+  action: (
+    node: WorkflowAction, args: WorkflowData, signal: AbortSignal,
+    accepted: (turn: WorkflowActor) => void, step: Pick<WorkflowStep, "slug" | "node">,
+  ) => Promise<unknown>;
   gate: (node: Gate, signal: AbortSignal) => Promise<"ok" | "approved" | "rejected" | WorkflowData>;
   now: () => number;
   sleep: (ms: number, signal: AbortSignal) => Promise<void>;
@@ -112,17 +121,37 @@ function task(action: WorkflowAction, args: WorkflowData): Task {
   return { action, args, micros };
 }
 
-async function dispatch(ports: WorkflowPorts, { action, args }: Task, signal: AbortSignal): Promise<Result> {
+async function dispatch(
+  ports: WorkflowPorts, { action, args, micros }: Task, signal: AbortSignal, step: WorkflowStep, admitted: Admission,
+): Promise<Result> {
   signal.throwIfAborted();
-  const value = await ports.action(action, args, signal);
-  if (action.type !== "decision") return { port: "ok", value };
+  const accounting = step.accounting ??= [];
+  const receipt: typeof accounting[number] = { units: 0, measuredMicros: 0, estimatedMicros: micros, tokens: 0 };
+  const value = await ports.action(action, args, signal, (turn) => {
+    receipt.turn = turn;
+    const index = accounting.push(receipt) - 1;
+    admitted(step, index);
+  }, step);
+  if (!receipt.turn) accounting.push(receipt);
+  if (action.type !== "decision") {
+    receipt.units = 1;
+    return { port: "ok", value };
+  }
+  Object.assign(receipt, decisionSpend(value, micros));
   const port = String(lookup(value, action.path.split(".")));
   workflowCheck(action.ports.includes(port), "decision result");
+  if (Array.isArray(args.inputs)) {
+    const count = (value as { succeeded?: number }).succeeded;
+    if (typeof count === "number" && Number.isInteger(count) && count >= 0 && count <= args.inputs.length) receipt.units = count;
+  } else {
+    receipt.units = 1;
+  }
   return { port, value };
 }
 
 async function join(
-  ports: WorkflowPorts, node: Extract<WorkflowNode, { type: "foreach" }>, tasks: Task[], signal: AbortSignal, deadline: number,
+  ports: WorkflowPorts, node: Extract<WorkflowNode, { type: "foreach" }>, tasks: Task[], signal: AbortSignal, step: WorkflowStep,
+  admitted: Admission,
 ) {
   let cursor = 0;
   let failed = false;
@@ -132,10 +161,10 @@ async function join(
       signal.throwIfAborted();
       // A worker may resume in a microtask before the deadline timer fires.
       // Expiry stops the entire join, including in collect mode.
-      if (ports.now() >= deadline) throw new Error("timeout");
+      if (ports.now() >= step.deadline) throw new Error("timeout");
       const index = cursor++;
       try {
-        results[index] = await dispatch(ports, tasks[index]!, signal);
+        results[index] = await dispatch(ports, tasks[index]!, signal, step, admitted);
       } catch {
         failed = true;
         results[index] = { failed: true };
@@ -246,11 +275,13 @@ export class WorkflowEngine {
     return { tasks, resolve, bind };
   }
 
-  private async execute(f: Frame, node: WorkflowNode, prepared: ReturnType<WorkflowEngine["prepare"]>, signal: AbortSignal): Promise<Result> {
+  private async execute(
+    f: Frame, node: WorkflowNode, prepared: ReturnType<WorkflowEngine["prepare"]>, signal: AbortSignal, admitted: Admission,
+  ): Promise<Result> {
     const { tasks, resolve, bind } = prepared;
     switch (node.type) {
       case "match": return { port: String(matches(node, resolve(node.path))), value: null };
-      case "foreach": return join(this.ports, node, tasks, signal, f.step!.deadline);
+      case "foreach": return join(this.ports, node, tasks, signal, f.step!, admitted);
       case "wait":
         if (node.when === "timer") {
           const remaining = f.step!.started + node.delayMs! - this.ports.now();
@@ -266,7 +297,7 @@ export class WorkflowEngine {
         workflowCheck(port === "approved" || port === "rejected", "approval");
         return { port, value: port };
       }
-      default: return dispatch(this.ports, tasks[0]!, signal);
+      default: return dispatch(this.ports, tasks[0]!, signal, f.step!, admitted);
     }
   }
 
@@ -340,6 +371,8 @@ export class WorkflowEngine {
         const remaining = f.step.deadline - this.ports.now();
         if (remaining <= 0) throw new Error("timeout");
         if (node.type === "sub_workflow") {
+          // Dreaming owns a profile-wide admission and budget at its root.
+          if (node.slug === "dreaming") throw new Error("Dreaming requires a direct trigger");
           if (run.frames.length >= 8 || run.frames.some((parent) => parent.slug === node.slug)) throw new Error("recursion");
           run.frames.push(frame(this.store.get(node.slug, node.version), workflowObject(prepared.bind(node.args ?? {})), this.store));
           continue;
@@ -348,7 +381,7 @@ export class WorkflowEngine {
         const combined = AbortSignal.any([signal, local.signal]);
         try {
           const result = await Promise.race([
-            this.execute(f, node, prepared, combined),
+            this.execute(f, node, prepared, combined, (step, index) => this.store.admitTurn(run, step, index)),
             this.ports.sleep(remaining, combined).then(() => { throw new Error("timeout"); }),
           ]);
           signal.throwIfAborted();

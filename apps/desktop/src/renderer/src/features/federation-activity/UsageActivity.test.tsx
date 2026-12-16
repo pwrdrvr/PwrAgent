@@ -637,6 +637,23 @@ it("rereads when the period or instances change, and on focus once the data is s
   await waitFor(() => expect(readUsageActivity).toHaveBeenCalledTimes(8));
 });
 
+it("defers stale usage and peer reads until leaving Savings", async () => {
+  let now = Date.UTC(2026, 8, 28, 12);
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+  const readUsageActivity = vi.fn(async () => ({ rows: [], readAt: now, rateLimits: [], truncated: false }));
+  const readFederationActivity = vi.fn(peers([]));
+  render(<UsageActivity desktopApi={{ readUsageActivity, readFederationActivity }} />);
+  await waitFor(() => expect(readUsageActivity).toHaveBeenCalledTimes(1));
+  fireEvent.click(screen.getByRole("button", { name: "Savings" }));
+  now += HOUR;
+  await act(async () => { window.dispatchEvent(new Event("focus")); });
+  expect(readFederationActivity).toHaveBeenCalledTimes(1);
+  expect(readUsageActivity).toHaveBeenCalledTimes(1);
+  fireEvent.click(screen.getByRole("button", { name: "Limits and spend" }));
+  await waitFor(() => expect(readUsageActivity).toHaveBeenCalledTimes(2));
+  expect(readFederationActivity).toHaveBeenCalledTimes(2);
+});
+
 it("does not poll an open or closed window and advances bounds only on requested refreshes", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   let now = new Date(2026, 8, 28, 12).getTime();

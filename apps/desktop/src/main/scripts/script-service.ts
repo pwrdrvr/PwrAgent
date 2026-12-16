@@ -90,7 +90,7 @@ export class ScriptService {
       throw new Error("Workflow scripts must be deterministic");
     }
     signal.throwIfAborted();
-    const result = await this.execute(script, project, actor, input, signal);
+    const result = await this.execute(script, project, actor, input, signal, undefined, true);
     if (result.status !== "succeeded" && result.status !== "no_op") throw new Error("Workflow script failed");
     return result.result;
   }
@@ -114,7 +114,7 @@ export class ScriptService {
 
   private execute(
     script: ScriptDefinition, project: string, actor: Actor, input: ScriptData,
-    signal?: AbortSignal, profile?: AutomationRecord["executionProfile"],
+    signal?: AbortSignal, profile?: AutomationRecord["executionProfile"], workflow = false,
   ) {
     const context = { backend: actor.backend, threadId: actor.threadId, turnId: actor.turnId ?? randomUUID() };
     const tool = async (name: string, args: ScriptData, abort: AbortSignal) => {
@@ -129,6 +129,7 @@ export class ScriptService {
       return this.host.callScriptTool(context, name, args, abort);
     };
     return runScript(script, input, {
+      workflow,
       project: cursorProject(project, actor, script.manifest.slug),
       // The gateway is a transport. Check the underlying tool against its
       // qualified name in scriptRequestAllowed before forwarding the call.

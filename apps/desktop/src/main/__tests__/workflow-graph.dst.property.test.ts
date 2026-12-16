@@ -21,6 +21,7 @@ function fixture(
   const saves: WorkflowRun["status"][] = [];
   let checkpoint: WorkflowRun;
   const store: WorkflowStore = {
+    admitTurn() {},
     write(value) { return String(files.push(value) - 1); },
     read(key) { return files[Number(key)]; },
     get(slug) { return graphs.find((g) => g.slug === slug)!; },

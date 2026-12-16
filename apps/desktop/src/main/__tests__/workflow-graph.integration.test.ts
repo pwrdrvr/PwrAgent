@@ -74,7 +74,7 @@ it("pins immutable versions and fences stale workers after SQLite reopen at each
     await measure("workflow-idle", "Read a suspended run without writes", async () => {
       expect(store.runs(actor).runs[0]?.status).toBe("waiting");
       expect(store.recover(() => true)).toEqual([]);
-      expect(store.list()).toHaveLength(4);
+      expect(store.list()).toHaveLength(builtinWorkflows.length + 1);
     });
     store.publish({ ...gate, version: 2 });
     db.close();
@@ -212,6 +212,9 @@ it("runs both starters from MCP through real BB-2 scripts, BB-3 rendering and si
     expect(turns).toEqual(["rebase", "autofix"]);
     expect(git).toHaveBeenCalledWith(actor.backend, actor.threadId, pr);
     expect(reviews).toBe(2);
+    expect(db.raw.prepare(`SELECT units FROM automation_savings WHERE kind = 'workflow'
+      AND backend = ? AND thread_id = 'child' AND turn_id = 'review'`).all(actor.backend))
+      .toEqual([{ units: 1 }, { units: 1 }]);
     incorrect = true;
     expect(await run("pr-ready-to-merge", { prUrl: "fixture" })).toMatchObject({ status: "failed" });
     incorrect = false;

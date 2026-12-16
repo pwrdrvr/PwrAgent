@@ -50,6 +50,7 @@ import {
   buildLegacyEncodedThreadIdentityKey,
   buildThreadIdentityKey,
 } from "@pwragent/shared/contracts/navigation";
+import type { DreamingSchedule } from "@pwragent/shared/automation-savings";
 import type { StateDb } from "./state-db.js";
 import { mergeTranscriptEvents } from "@pwragent/owner-core/automation-transcript-merge";
 import type { AutomationRunAdmission, AutomationRunPricingTarget, AutomationStorage, AutomationRecord, CreateAutomationInput, UpdateAutomationInput, CreateAutomationRunInput, PrunedAutomationRunCost, StartupReconciliationInput, StartupReconciliationResult, UpsertAutomationRunArtifactInput } from "@pwragent/owner-core/automation-storage";
@@ -204,6 +205,15 @@ type AutomationRunArtifactPayload = {
   actionResults?: AutomationOutputActionResult[];
   transcriptEvents: AutomationRunTranscriptEvent[];
 };
+
+// The partial index sorts enabled before paused. Bound candidate decoding
+// even when there are many inbound-only or unsupported script bindings.
+export const dreamingScheduleSql = `
+  SELECT * FROM automations INDEXED BY automation_dreaming_schedule
+  WHERE status IN ('enabled', 'paused')
+    AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.scriptSlug') END = 'dreaming'
+  ORDER BY status, updated_at DESC, automation_id LIMIT 16
+`;
 
 export class AutomationStore implements AutomationStorage {
   /**
@@ -458,6 +468,16 @@ export class AutomationStore implements AutomationStorage {
     if (!record) return undefined;
     if (!options.includeDeleted && record.status === "deleted") return undefined;
     return record;
+  }
+
+  dreamingSchedule(): DreamingSchedule | undefined {
+    for (const row of this.stateDb.raw.prepare(dreamingScheduleSql).iterate()) {
+      const record = this.recordFromRow(row as AutomationRow);
+      if (!record?.schedule || record.executionMode !== "script") continue;
+      const { backend, threadId, status, nextRunAt, lastRunAt, lastRunStatus } = record;
+      return { id: record.id, backend, threadId, status, schedule: record.schedule, nextRunAt, lastRunAt, lastRunStatus };
+    }
+    return undefined;
   }
 
   listAutomations(options: { includeDeleted?: boolean } = {}): AutomationRecord[] {

@@ -2,6 +2,7 @@ import type { TurnRoutingStorage } from "@pwragent/owner-core/turn-routing-engin
 import {
   parseTurnRoutingRule, type TurnRoutingRule, type TurnRouteDecision,
 } from "@pwragent/shared/turn-routing";
+import { AutomationSavingsStore, type SavingsTurn } from "./automation-savings-store";
 import type { StateDb } from "./state-db";
 
 export const TURN_ROUTING_SCHEMA = `
@@ -83,6 +84,13 @@ export class TurnRoutingStore implements TurnRoutingStorage {
       db.prepare("DELETE FROM turn_routing_rules WHERE id = ?").run(id);
       return true;
     }).immediate();
+  }
+
+  recordDownshift(rule: string, turn: SavingsTurn) {
+    const runId = JSON.stringify([turn.backend, turn.threadId, turn.turnId]);
+    new AutomationSavingsStore(this.state).record("routing:" + runId, {
+      kind: "routing", slug: rule, runId, at: Date.now(), units: 1, measuredMicros: 0, estimatedMicros: 0,
+    }, turn);
   }
 
   record(decision: TurnRouteDecision, threadId: string) {

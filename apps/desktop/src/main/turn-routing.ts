@@ -1,5 +1,5 @@
 import {
-  indexTurnRules, matchingTurnRules, resolveTurnRoute, turnRouteDestination, type TurnRoutingStorage,
+  isRoutingDownshift, indexTurnRules, matchingTurnRules, resolveTurnRoute, turnRouteDestination, type TurnRoutingStorage,
 } from "@pwragent/owner-core/turn-routing-engine";
 import { evaluateApiKeyEligibility, type ApiKeyRecord } from "@pwragent/shared/api-keys";
 import type { BackendLaunchpadOptions } from "@pwragent/shared/contracts/backend";
@@ -8,6 +8,7 @@ import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
 import {
   parseTurnRouteContext, type TurnRouteContext, type TurnRouteTags, type StoredTurnRoutingRule,
 } from "@pwragent/shared/turn-routing";
+import { getMainLogger } from "./log";
 
 export type RoutingVault = {
   readApiKeyRecords(): ApiKeyRecord[];
@@ -108,7 +109,21 @@ export class TurnRoutingService {
     return { value, apiKeyId: id };
   }
 
-  async route(params: Dispatch, settings: Model, projectKey?: string): Promise<Model> {
+  private readonly downshifts = new WeakMap<Dispatch, string>();
+
+  accepted(request: Dispatch, turn: { backend: string; threadId: string; turnId: string }) {
+    const rule = this.downshifts.get(request);
+    this.downshifts.delete(request);
+    if (!rule) return;
+    try {
+      this.storage.recordDownshift?.(rule, turn);
+    } catch {
+      // An accounting failure cannot revoke a backend's acceptance.
+      getMainLogger("pwragent:turn-routing").warn("turn_downshift_accounting_failed");
+    }
+  }
+
+  async route(params: Dispatch, settings: Model, projectKey?: string, request = params): Promise<Model> {
     const rules = this.storage.list();
     const source = params.routing && this.cleanHandoffs.get(params.routing);
     if (!source && !rules.length) return settings;
@@ -131,6 +146,10 @@ export class TurnRoutingService {
     if (source && result.effective.backend !== params.backend) throw new Error("Handoff routing changed during admission.");
     this.storage.record(result, params.threadId);
     if (result.diagnostics.length) throw new Error(result.diagnostics.join(" "));
+    // Workflow turns are already priced against the same substituted baseline.
+    if (callerKind !== "workflow" && result.matchedRuleIds.length && isRoutingDownshift(result)) {
+      this.downshifts.set(request, result.matchedRuleIds[0]!);
+    }
     const target = result.effective;
     return {
       ...settings, model: target.model, reasoningEffort: target.reasoningEffort, serviceTier: target.serviceTier,
