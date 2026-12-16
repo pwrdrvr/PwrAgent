@@ -18,6 +18,8 @@ type Route = CodexClientRoute;
 export const CODEX_CLIENT_ROUTES: Record<keyof CodexAppServerClient, Route> = {
   close: "all",
   getAppServerRestartStatus: "primary",
+  // Every runtime registers the same bundled skill roots at its handshake.
+  readSkillExtraRoots: "primary",
   onAppServerRestartStatusChanged: "primary",
   onAppServerUnexpectedExit: "subscribe",
   restartAppServer: "all",

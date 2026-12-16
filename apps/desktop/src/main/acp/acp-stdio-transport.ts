@@ -282,6 +282,10 @@ export class AcpStdioJsonRpcTransport implements AcpJsonRpcTransport {
     return this.current?.line.antigravityPlain ?? false;
   }
 
+  get pwragentSkillsLoaded(): boolean {
+    return this.current?.line.pwragentSkillsLoaded ?? false;
+  }
+
   disableReconnect(): void {
     this.reconnect = false;
   }
@@ -492,6 +496,8 @@ class AcpLineStdioTransport implements JsonRpcTransport {
   private launchDirectory?: Promise<string>;
   private sandboxGitConfigDirectory?: Promise<string | undefined>;
   private opencodeConfigDirectory?: Promise<string | undefined>;
+  /** Whether this process's staged config adds PwrAgent's bundled skills. */
+  pwragentSkillsLoaded = false;
   private messageHandler: (message: string) => void = () => undefined;
   private closeHandler: (error?: Error) => void = () => undefined;
   private failure?: Error;
@@ -596,6 +602,7 @@ class AcpLineStdioTransport implements JsonRpcTransport {
         this.opencodeConfigDirectory = staging.then((staged) => staged?.directory);
         const stagedConfig = await staging;
         this.assertOpen();
+        this.pwragentSkillsLoaded = Boolean(stagedConfig?.skillsPluginPath);
         if (stagedConfig) {
           launchEnv = {
             ...launchEnv,

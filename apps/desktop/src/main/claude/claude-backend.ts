@@ -627,8 +627,8 @@ type ClaudeSessionConfig = {
   mcpServers?: Options["mcpServers"];
   mcpKey: string;
   strictMcpConfig?: boolean;
-  /** Whether the process loads the plugin with PwrAgent's bundled skills. */
-  pwragentSkills?: boolean;
+  /** The plugin with PwrAgent's bundled skills the process loads, if any. */
+  skillPlugin?: string;
   /** The agent tool catalog PwrAgent's MCP server listed when the process started. */
   agentToolCatalogKey?: string;
   routedApiKeyId?: string;
@@ -757,8 +757,11 @@ type ClaudeTurnParams = {
   readAgentMemory?: () => Promise<string | undefined>;
   mcpServers?: Options["mcpServers"];
   strictMcpConfig?: boolean;
-  /** Load PwrAgent's bundled skills, for a thread that has the tools they drive. */
-  pwragentSkills?: boolean;
+  /**
+   * The plugin with PwrAgent's bundled skills, from `prepareSkillPlugin`,
+   * for a thread that has the tools they drive.
+   */
+  skillPlugin?: string;
   /**
    * Names the agent tool catalog PwrAgent's MCP server lists now, such as a
    * federation member's role. Claude lists a server's tools when it connects
@@ -812,7 +815,7 @@ function claudeSessionConfig(
     mcpServers: params.mcpServers,
     mcpKey: JSON.stringify(params.mcpServers ?? {}),
     strictMcpConfig: params.strictMcpConfig,
-    pwragentSkills: params.pwragentSkills,
+    skillPlugin: params.skillPlugin,
     agentToolCatalogKey: params.agentToolCatalogKey,
     routedApiKeyId: params.routedApiKeyId,
     jobMonitorCreationEnabled: params.jobMonitorCreationEnabled,
@@ -998,8 +1001,12 @@ export class ClaudeBackend {
     await discovery.models;
   }
 
-  /** The skills plugin's folder, or none when it cannot be written: a turn never waits on it. */
-  private async resolveSkillPlugin(): Promise<string | undefined> {
+  /**
+   * Writes the plugin with PwrAgent's bundled skills and returns its folder,
+   * or nothing when it cannot be written: a turn never fails on it. The caller
+   * tells the agent about the skills by whether a folder came back.
+   */
+  async prepareSkillPlugin(): Promise<string | undefined> {
     try {
       return await this.options.resolveSkillPlugin?.();
     } catch (error) {
@@ -2013,11 +2020,9 @@ export class ClaudeBackend {
           ANTHROPIC_API_KEY: key, CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1",
         };
       }
-      const skillPlugin = config.pwragentSkills ? await this.resolveSkillPlugin() : undefined;
-      controller.signal.throwIfAborted();
       const sdkOptions: Options = {
         ...claudeHarnessOptions(executable, launchEnv),
-        ...(skillPlugin ? { plugins: [{ type: "local", path: skillPlugin }] } : {}),
+        ...(config.skillPlugin ? { plugins: [{ type: "local", path: config.skillPlugin }] } : {}),
         cwd: session.cwd,
         ...(resumedSdkSessionId
           ? {
@@ -2310,7 +2315,7 @@ export class ClaudeBackend {
       });
     }
     if (config.strictMcpConfig !== live.config.strictMcpConfig) return false;
-    if (Boolean(config.pwragentSkills) !== Boolean(live.config.pwragentSkills)) {
+    if (config.skillPlugin !== live.config.skillPlugin) {
       if (!keepTasks) return false;
       claudeBackendLog.info("Deferring PwrAgent skills until the session relaunches", {
         threadId: live.session.thread.id, taskCount: live.tasks.active().length,

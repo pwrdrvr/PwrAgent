@@ -46,6 +46,7 @@ import {
   PWRAGENT_NATIVE_SKILLS_LINE,
   PWRAGENT_SKILLS_EXTENSION,
   PWRAGENT_WORKFLOW_SKILLS,
+  type PwrAgentSkillDelivery,
 } from "./pwragent-workflow-skills.js";
 import {
   buildPwrAgentCapabilityOrientation,
@@ -185,7 +186,11 @@ export type AgentToolMcpRegistration = {
   readListedCheckoutTools?: () => readonly string[] | undefined;
   /** The live tool description. Use catalog scope for a deferred invocation's target. */
   readTool?: (name: string, scope?: "listed" | "catalog") => Promise<AgentMcpTool | undefined>;
-  readCapabilityOrientation?: () => Promise<string | undefined>;
+  /**
+   * `skillDelivery` reports how the harness actually received the bundled
+   * skills; without it the backend's usual delivery is assumed.
+   */
+  readCapabilityOrientation?: (options?: { skillDelivery?: PwrAgentSkillDelivery }) => Promise<string | undefined>;
 };
 
 type JobMonitorCatalogListing = { scope: string; enabled?: boolean };
@@ -313,12 +318,14 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
         readListedJobMonitorCreation: () => this.jobMonitorListings.get(token) === listing ? listing.enabled : undefined,
       } : {}),
       readListedCheckoutTools: () => this.codexCheckoutListings.get(token),
-      readCapabilityOrientation: async () => {
+      readCapabilityOrientation: async (options) => {
         const current = this.contextsByToken.get(token);
         if (!current || current.managedReview) return undefined;
         const catalog = await this.resolveMcpTools(current, CAPABILITY_PROMPT_TOOLS);
         const discovery = await this.resolveAcpDiscoveryTools(current, catalog);
-        const skills = catalog.some(({ name }) => name === READ_TOOL_GUIDE) ? await this.skillIndex(current) : undefined;
+        const skills = catalog.some(({ name }) => name === READ_TOOL_GUIDE)
+          ? await this.skillIndex(current, options?.skillDelivery)
+          : undefined;
         // A session can close or bind to a different thread during lookup.
         if (this.contextsByToken.get(token) !== current) return undefined;
         return this.capabilityOrientation(current, catalog, discovery, skills);
@@ -962,10 +969,13 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     );
   }
 
-  /** One line where the harness lists the bundled skills, else where each one is. */
-  private async skillIndex(context: AgentToolMcpClientContext): Promise<string | undefined> {
-    if (context.managedReview || context.taskMonitor) return undefined;
-    if (loadsPwrAgentSkillsNatively(context.backend)) return PWRAGENT_NATIVE_SKILLS_LINE;
+  /** One line where the harness loaded the bundled skills, else where each one is. */
+  private async skillIndex(
+    context: AgentToolMcpClientContext,
+    delivery: PwrAgentSkillDelivery = loadsPwrAgentSkillsNatively(context.backend) ? "native" : "listed",
+  ): Promise<string | undefined> {
+    if (context.managedReview || context.taskMonitor || delivery === "none") return undefined;
+    if (delivery === "native") return PWRAGENT_NATIVE_SKILLS_LINE;
     try {
       const root = await this.options.resolveBundledSkillRoot?.();
       return root ? buildPwrAgentSkillListing(root) : undefined;

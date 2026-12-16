@@ -237,6 +237,8 @@ export type StagedOpenCodeRuntimeConfig = {
   directory: string;
   configPath: string;
   pluginPath?: string;
+  /** The plugin that adds PwrAgent's bundled skill folders, when staged. */
+  skillsPluginPath?: string;
   env: Record<string, string>;
 };
 
@@ -676,6 +678,7 @@ export async function stageOpenCodeRuntimeConfig(
   const directory = await mkdtemp(path.join(baseTemp, "pwragent-opencode-cfg-"));
   const configPath = path.join(directory, "opencode.json");
   let pluginPath: string | undefined;
+  let skillsPluginPath: string | undefined;
   try {
     if (process.platform !== "win32") {
       await chmod(directory, 0o700).catch(() => undefined);
@@ -692,7 +695,7 @@ export async function stageOpenCodeRuntimeConfig(
       plugins.push(pathToFileURL(pluginPath).href);
     }
     if (skillRoots.length > 0) {
-      const skillsPluginPath = path.join(directory, OPENCODE_SKILLS_PLUGIN_FILENAME);
+      skillsPluginPath = path.join(directory, OPENCODE_SKILLS_PLUGIN_FILENAME);
       await writeFile(skillsPluginPath, buildOpenCodeSkillsPluginSource(skillRoots), { encoding: "utf8", mode: 0o600 });
       plugins.push(pathToFileURL(skillsPluginPath).href);
     }
@@ -715,6 +718,7 @@ export async function stageOpenCodeRuntimeConfig(
     directory,
     configPath,
     ...(pluginPath ? { pluginPath } : {}),
+    ...(skillsPluginPath ? { skillsPluginPath } : {}),
     env: {
       ...(runtimeConfig?.env ?? {}),
       OPENCODE_CONFIG: configPath,

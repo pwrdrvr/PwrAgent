@@ -55,9 +55,25 @@ The index line is part of the capability orientation
 (`buildPwrAgentCapabilityOrientation`) and is sent only with
 `read_tool_guide`, the marker of a catalog with the workflow tools. Managed
 reviews and Job Monitor sessions get neither the skills nor the index.
-`NATIVE_SKILL_BACKENDS` in `pwragent-workflow-skills.ts` decides which form a
-backend gets. The MCP server instructions keep their 900-character budget and
-carry no listing.
+The MCP server instructions keep their 900-character budget and carry no
+listing.
+
+### The index follows what the harness loaded
+
+The one-line index says the skills are installed, so it is sent only when
+the session's harness actually received them. Otherwise the agent gets the
+listing, which works without native loading:
+
+| Harness | Reported by | Loaded | Not loaded |
+|---|---|---|---|
+| Codex | `readSkillExtraRoots()` on the thread's App Server client | `skills/extraRoots/set` succeeded at the last handshake | The method is missing or failed: listing of the written folder. Nothing written: no index |
+| Claude Code | `ClaudeBackend.prepareSkillPlugin()`, called by the registry before the orientation is built | A plugin folder came back and is passed to the launch | The write failed: listing, and the launch has no plugin |
+| OpenCode | `pwragentSkillsLoaded` on the ACP transport | The staged config includes the skills plugin | The operator set `OPENCODE_CONFIG`, or the skills could not be written: listing |
+| Other ACP agents | The transport reports `false` | — | Always the listing |
+
+`NATIVE_SKILL_BACKENDS` in `pwragent-workflow-skills.ts` is the default for a
+caller that cannot report delivery. `bundled-skill-delivery.test.ts` checks
+each row at the boundary that reports it.
 
 ### Why OpenCode uses a plugin
 
@@ -70,8 +86,9 @@ operator plugin, a global `skills.paths` and a project `skills.paths`, all
 three sets of skills loaded. `opencode-skills-plugin.test.ts` holds the
 append rule as a property.
 
-When the operator sets `OPENCODE_CONFIG` themselves, PwrAgent stages nothing,
-and OpenCode reaches the skills only through the MCP resources.
+When the operator sets `OPENCODE_CONFIG` themselves, PwrAgent stages nothing.
+The agent then gets the listing, and reads the files or their `skill://`
+resources.
 
 ### Why the listing names both a path and a resource
 

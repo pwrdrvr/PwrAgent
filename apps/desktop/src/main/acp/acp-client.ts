@@ -184,6 +184,8 @@ const SLOW_LOCAL_HISTORY_MS = 100;
 
 export type AcpJsonRpcTransport = {
   readonly disconnected?: boolean;
+  /** Whether the agent process was started with PwrAgent's bundled skills. */
+  readonly pwragentSkillsLoaded?: boolean;
   readonly antigravityPlain?: boolean;
   disableReconnect?(): void;
   onDisconnect?(listener: () => void): () => void;
@@ -288,7 +290,7 @@ export type AcpMcpServerRegistration = {
   bindThread?: (threadId: string) => Promise<void> | void;
   releaseSessionRegistration?: () => void;
   readListedJobMonitorCreation?: () => boolean | undefined;
-  readCapabilityOrientation?: () => Promise<string | undefined>;
+  readCapabilityOrientation?: (options?: { skillDelivery?: "native" | "listed" | "none" }) => Promise<string | undefined>;
   /**
    * Whether the agent's permission prompt for `toolName` on the named server
    * can be answered without the operator: PwrAgent approves that call itself
@@ -2650,7 +2652,7 @@ export class AcpAgentClient {
         );
     const mcpServerWireConfigs = this.sessionMcpWireConfigs(mcpRegistration);
     const orientation = this.supportsAntigravitySystemPromptAppend
-      ? await mcpRegistration.readCapabilityOrientation?.()
+      ? await mcpRegistration.readCapabilityOrientation?.(this.skillDeliveryOptions())
       : undefined;
     const sessionMeta = orientation ? withAntigravitySystemPrompt(params.sessionMeta, orientation) : params.sessionMeta;
     const wireAdditionalDirectories = await this.wireAdditionalDirectories(
@@ -6315,6 +6317,16 @@ export class AcpAgentClient {
     return merged.length > 0 ? merged : undefined;
   }
 
+  /**
+   * The agent process says whether it started with PwrAgent's bundled skills,
+   * so the skill index names them as loaded only when they were. A transport
+   * that cannot say leaves the backend's usual delivery.
+   */
+  private skillDeliveryOptions(): { skillDelivery: "native" | "listed" } | undefined {
+    const loaded = this.options.transport.pwragentSkillsLoaded;
+    return loaded === undefined ? undefined : { skillDelivery: loaded ? "native" : "listed" };
+  }
+
   private sessionMcpWireConfigs(registration: AcpMcpServerRegistration): ReturnType<typeof toAcpMcpServerWireConfigs> {
     const servers = toAcpMcpServerWireConfigs(registration.servers);
     if (this.options.transport.antigravityPlain !== true || !registration.releaseSessionRegistration) return servers;
@@ -6616,7 +6628,7 @@ export class AcpAgentClient {
       const registration = this.sessionMcpServers.get(params.sessionId);
       const readOrientation = isProviderCommand ? undefined : registration?.readCapabilityOrientation;
       // A session without an orientation reader can dispatch in this tick.
-      const orientation = readOrientation ? await readOrientation() : undefined;
+      const orientation = readOrientation ? await readOrientation(this.skillDeliveryOptions()) : undefined;
       if (cancelledBeforePrompt) return cancelled;
       this.assertPromptAccess(params.sessionId);
       params.onDispatch?.();
