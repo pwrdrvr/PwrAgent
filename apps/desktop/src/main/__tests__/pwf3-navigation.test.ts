@@ -210,7 +210,7 @@ it("denies Git reads without Git scope and preserves numeric deadline and cancel
 });
 
 it("reads every live inventory projection and rejects scopes outside the authorized index", async () => {
-  const index = {
+  let index = {
     directories: [{ key: "d", label: "repo", path: "/repo", gitStatus: {
       branches: ["main"], recentCommits: [{ sha: "12345678", shortSha: "1234", subject: "subject" }],
     } }],
@@ -240,9 +240,123 @@ it("reads every live inventory projection and rejects scopes outside the authori
       expect(result).toMatchObject({ ok: true, value: { kind: "Page", total_hint: 1 } });
       expect(result).toEqual(local);
     }
-    index.threads.length = 0;
+    index = { ...index, threads: [] };
     expect(await p.read({ collection_id: Id.THREAD_TODOS, scope_params: tuple("t", "codex") }))
       .toMatchObject({ error: { code: E.ERR_SCOPE_DENIED } });
+  } finally {
+    p.close();
+  }
+});
+
+function directoryPeer(peerId: string) {
+  return { peerId, displayName: peerId, coreFeatures: 0n, domainProfiles: new Map<number, number>(), statusFlags: 0 };
+}
+
+async function replayDirectories(commands: number[]) {
+  const shared = new LiveCollections();
+  const sessions: Awaited<ReturnType<typeof pair>>[] = [];
+  try {
+    for (const action of commands) {
+      if (action === sessions.length && action < 2) {
+        sessions.push(await pair(new PeerDirectoryPublisher(1n, [directoryPeer(String(action))]), 8191n, shared));
+      } else if (action >= 2 && sessions[action - 2]) {
+        const page = await sessions[action - 2].read({ collection_id: Id.PEER_DIRECTORY, scope_params: null });
+        if (!page.ok || page.value.kind !== "Page") throw new Error("Missing peer page");
+        expect(page.value.items.map(item => item instanceof Map && item.get(1))).toEqual([String(action - 2)]);
+      }
+    }
+  } finally {
+    for (const session of sessions) session.close();
+  }
+}
+
+it("keeps the first directory visible after a second bridge attaches", () => replayDirectories([0, 1, 2]));
+
+it("isolates directory reads across bridge attachment orders", async () => {
+  await fc.assert(fc.asyncProperty(fc.array(fc.integer({ min: 0, max: 3 }), { maxLength: 16 }),
+    replayDirectories), { numRuns: 5 });
+});
+
+async function pageAll(p: Awaited<ReturnType<typeof pair>>, request: CollectionRead) {
+  let cursor: Uint8Array | undefined;
+  let count = 0;
+  do {
+    const result = await p.read({ ...request, cursor });
+    if (!result.ok || result.value.kind !== "Page") throw new Error("Missing page");
+    count += result.value.items.length;
+    cursor = result.value.next_cursor;
+  } while (cursor);
+  return count;
+}
+
+it("projects each published directory once across pages and readers", async () => {
+  const size = 8;
+  let visits = 0;
+  class CountingPublisher extends PeerDirectoryPublisher {
+    override snapshot() {
+      const result = super.snapshot();
+      visits += result.peers.size;
+      return result;
+    }
+  }
+  const publisher = new CountingPublisher(1n, Array.from({ length: size }, (_, i) => directoryPeer(String(i))));
+  const request = { collection_id: Id.PEER_DIRECTORY, scope_params: null, page_limit: 4 };
+  const first = await pair(publisher);
+  const second = await pair(publisher);
+  try {
+    expect(await pageAll(first, request)).toBe(size);
+    expect(await pageAll(second, request)).toBe(size);
+    expect(visits).toBe(size);
+    publisher.change(directoryPeer("added"));
+    publisher.flush();
+    expect(await pageAll(first, request)).toBe(size + 1);
+    expect(visits).toBe(2 * size + 1);
+  } finally {
+    first.close();
+    second.close();
+  }
+});
+
+it("projects live commits once across cursor pages and refreshes on replacement", async () => {
+  const size = 8;
+  let visits = 0;
+  const inventory = (version: string) => ({
+    threads: [], directories: [{ key: "d", gitStatus: {
+      recentCommits: Array.from({ length: size }, (_, i) => ({
+        sha: String(i), shortSha: String(i), get subject() { visits++; return version; },
+      })),
+    } }],
+  }) as unknown as NavigationQueryIndex;
+  let index = inventory("one");
+  const owner = new LiveCollections({ index: async () => index, peers: () => [], todos: async () => [], dependencies: async () => [] });
+  const p = await pair(undefined, 8191n, owner);
+  const request = { collection_id: Id.WORKSPACE_COMMITS, scope_params: tuple("d"), page_limit: 4 };
+  try {
+    expect(await pageAll(p, request)).toBe(size);
+    expect(visits).toBe(size);
+    index = inventory("two");
+    const result = await p.read(request);
+    expect(result).toMatchObject({ ok: true, value: { items: expect.arrayContaining([tuple("0", "0", "two")]) } });
+    expect(visits).toBe(2 * size);
+  } finally {
+    p.close();
+  }
+});
+
+it.each([Id.THREAD_LIST, Id.PROJECT_DIRS])("projects inventory %i once per immutable observation", async id => {
+  const size = 8;
+  let visits = 0;
+  const keys = Array.from({ length: size }, (_, i) => String(i));
+  const index = {
+    threads: keys.map(key => ({ id: key, source: "codex", inbox: { inInbox: false }, linkedDirectories: [],
+      get title() { visits++; return key; } })),
+    directories: keys.map(key => ({ key, get label() { visits++; return key; } })),
+  } as unknown as NavigationQueryIndex;
+  const owner = new LiveCollections({ index: async () => index, peers: () => [], todos: async () => [], dependencies: async () => [] });
+  const p = await pair(undefined, 8191n, owner);
+  try {
+    expect(await pageAll(p, { collection_id: id, scope_params: null, page_limit: 4 })).toBe(size);
+    expect(visits).toBe(size);
   } finally {
     p.close();
   }

@@ -40,6 +40,8 @@ export class PeerDirectoryPublisher {
     for (const peer of initial) this.peers.set(peer.peerId, structuredClone(peer));
   }
 
+  get currentSeq() { return this.sequence; }
+
   snapshot() {
     return { epoch: this.epoch, seq: this.sequence, peers: structuredClone(this.peers) };
   }

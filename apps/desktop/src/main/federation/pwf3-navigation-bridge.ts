@@ -10,27 +10,34 @@ import { Pwf3CollectionId as Id, type CollectionRead } from "@pwragent/shared/co
 import type { LiveCollections } from "../app-server/pwf3-live-collections";
 import type { NavigationQueryPool } from "../app-server/navigation-query-pool";
 
+// A publisher represents one visibility cohort. Share its immutable projection
+// across subscribers without altering any other bridge's owner providers.
+const directories = new WeakMap<PeerDirectoryPublisher, ReturnType<typeof projectCollection>>();
+
+function directoryProjection(publisher: PeerDirectoryPublisher) {
+  const prior = directories.get(publisher);
+  if (prior && prior.seq === publisher.currentSeq) return prior;
+  const snapshot = publisher.snapshot();
+  const projection = projectCollection(Array.from(snapshot.peers.values(), peerRow), snapshot.seq);
+  directories.set(publisher, projection);
+  return projection;
+}
+
 export class Pwf3NavigationBridge {
   readonly events: EventStream;
   private readonly rpc: CollectionRpc;
-  private readonly published: boolean;
   private recovering?: Promise<void>;
   private unsubscribe?: () => void;
   directory?: DirectorySnapshot;
 
   constructor(private readonly session: Session, private readonly pool: Pick<NavigationQueryPool, "readCollection">,
-    private readonly owner: LiveCollections, nextId: () => number, publisher?: PeerDirectoryPublisher) {
-    this.published = !!publisher;
+    private readonly owner: LiveCollections, nextId: () => number, private readonly publisher?: PeerDirectoryPublisher) {
     this.rpc = new CollectionRpc(nextId);
     this.events = new EventStream(session, async (request, signal) => {
       const sources = await this.sources(request, signal);
       return sources[request.collection_id](request.scope_params).seq;
     });
     if (publisher) {
-      owner.sources[Id.PEER_DIRECTORY] = () => {
-        const snapshot = publisher.snapshot();
-        return projectCollection(Array.from(snapshot.peers.values(), peerRow), snapshot.seq);
-      };
       this.unsubscribe = publisher.subscribe(payload => {
         session.sendPeerDirDelta(payload);
       });
@@ -38,8 +45,11 @@ export class Pwf3NavigationBridge {
   }
 
   private async sources(request: CollectionRead, signal: AbortSignal) {
-    return this.published && request.collection_id === Id.PEER_DIRECTORY
-      ? this.owner.sources : this.owner.forRead(request, signal);
+    const publisher = this.publisher;
+    if (publisher && request.collection_id === Id.PEER_DIRECTORY) {
+      return { ...this.owner.sources, [Id.PEER_DIRECTORY]: () => directoryProjection(publisher) };
+    }
+    return this.owner.forRead(request, signal);
   }
 
   dispose() {
