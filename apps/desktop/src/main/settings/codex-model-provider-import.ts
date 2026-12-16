@@ -26,6 +26,7 @@ import {
 import {
   CODEX_PROVIDER_HEADER_LIMIT,
   CODEX_PROVIDER_QUERY_PARAM_LIMIT,
+  codexProviderHeaderAuthScheme,
   isValidCodexProviderHeaderEnvName,
   isValidCodexProviderHeaderName,
   isValidCodexProviderQueryParamName,
@@ -354,8 +355,12 @@ export function gatewaySettingsFromConfig(entry: CodexTomlTable): {
           continue;
         }
         if (looksLikeCredential(name, value)) {
-          if (addHeader({ name, source: "apiKey" })) {
-            notes.push(`The ${name} header looks like a credential, so its value was not copied. Choose an API key for it.`);
+          // The scheme is kept, so the chosen key completes the same header.
+          const prefix = codexProviderHeaderAuthScheme(value);
+          if (addHeader({ name, source: "apiKey", ...(prefix ? { prefix } : {}) })) {
+            notes.push(prefix
+              ? `The ${name} header looks like a credential, so its value was not copied. Choose an API key for it; the ${prefix.trim()} scheme is kept.`
+              : `The ${name} header looks like a credential, so its value was not copied. Choose an API key for it.`);
           } else {
             unusableHeaders.push(name);
           }

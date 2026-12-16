@@ -2077,7 +2077,11 @@ export class DesktopSettingsService {
           discovery: codexDiscovery,
           profiles: codexProfiles,
           authOverlay: this.resolveConfigBoolean(config.models?.codex?.authOverlay, false),
-          authOverlayStatus: await this.readCodexAuthOverlayStatus(codexProfiles),
+          // Settings shows each home's links only while shared history is
+          // on; off, no Settings read (startup's included) touches the homes.
+          authOverlayStatus: config.models?.codex?.authOverlay === true
+            ? await this.readCodexAuthOverlayStatus(codexProfiles)
+            : [],
         },
       },
       acpAgents: {
@@ -4899,16 +4903,15 @@ export class DesktopSettingsService {
     cache: Map<string, string | undefined>,
   ): Promise<string | undefined> {
     if (header.source !== "apiKey" || !header.apiKeyId) return undefined;
-    // Eligibility depends on the provider's endpoint, so one key read for
-    // one provider never answers for another.
-    const cacheKey = `${header.apiKeyId}\u0000${provider.baseUrl}`;
-    if (cache.has(cacheKey)) return cache.get(cacheKey);
+    // Eligibility depends on the provider's endpoint, so it is checked for
+    // each provider; only the vault read is shared, once per key.
     const record = this.readApiKeyRecords().find((candidate) => candidate.id === header.apiKeyId);
-    let secret: string | undefined;
-    if (record && evaluateApiKeyEligibility(record, "codex_model_provider", provider.baseUrl).eligible) {
-      secret = await this.options.secretStore.getSecret(apiKeySecretName(record.id)).catch(() => undefined);
+    if (!record || !evaluateApiKeyEligibility(record, "codex_model_provider", provider.baseUrl).eligible) {
+      return undefined;
     }
-    cache.set(cacheKey, secret);
+    if (cache.has(record.id)) return cache.get(record.id);
+    const secret = await this.options.secretStore.getSecret(apiKeySecretName(record.id)).catch(() => undefined);
+    cache.set(record.id, secret);
     return secret;
   }
 

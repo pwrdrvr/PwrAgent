@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { codexProviderHeaderEnv } from "@pwragent/shared/codex-provider-gateway";
 import { DesktopSettingsService } from "../settings/desktop-settings-service";
 import { MemoryDesktopSecretStore } from "../settings/desktop-secret-store";
+import { nodeCodexHomeOverlayFs, type CodexHomeOverlayFs } from "../settings/codex-home-overlay";
 
 vi.mock("@pwrdrvr/codex-discovery", async (importOriginal) => {
   const { stubbedCodexDiscovery } = await import("./helpers/codex-discovery-stub");
@@ -33,6 +34,36 @@ describe("DesktopSettingsService shared history setting", () => {
     const codex = (await service.readSettingsProjection()).models.codex;
     expect(codex.authOverlay).toEqual({ value: false, source: "default" });
     expect(codex.authOverlayStatus).toEqual([]);
+  });
+
+  // Scaling audit: every Settings read, startup's included, inspected each
+  // auth-profile home (4 calls per profile) even with shared history off.
+  it("reads no auth-profile home while shared history is off, and each one's links while on", async () => {
+    const root = tempRoot();
+    const codexHome = path.join(root, "codex");
+    for (const name of ["work", "personal"]) fs.mkdirSync(path.join(codexHome, "profiles", name), { recursive: true });
+    let calls = 0;
+    const countingFs = Object.fromEntries(Object.entries(nodeCodexHomeOverlayFs).map(([name, call]) => [
+      name,
+      (...args: unknown[]) => {
+        calls += 1;
+        return (call as (...callArgs: unknown[]) => unknown)(...args);
+      },
+    ])) as CodexHomeOverlayFs;
+    const projectWith = async (enabled: boolean) => {
+      fs.writeFileSync(path.join(root, "config.toml"), `[models.codex]\nauth_overlay = ${enabled}\n`);
+      const service = new DesktopSettingsService({
+        configPath: path.join(root, "config.toml"),
+        env: { CODEX_HOME: codexHome },
+        secretStore: new MemoryDesktopSecretStore(),
+        codexHomeOverlayFs: countingFs,
+      });
+      calls = 0;
+      const status = (await service.readSettingsProjection()).models.codex.authOverlayStatus;
+      return { status: status?.length, calls };
+    };
+    expect(await projectWith(false)).toEqual({ status: 0, calls: 0 });
+    expect((await projectWith(true)).status).toBe(2);
   });
 });
 
@@ -91,6 +122,18 @@ describe("DesktopSettingsService gateway headers", () => {
     const both = await service.resolveCodexModelProviderEnv();
     expect(both[codexProviderHeaderEnv("other", 0)]).toBeUndefined();
     expect(both[codexProviderHeaderEnv("acme", 0)]).toBe("Bearer gw-secret-0123456789");
+
+    // One vault read per key, however many providers and endpoints use it.
+    const reads = vi.spyOn(secretStore, "getSecret");
+    await service.writeConfigPatchTargeted({ models: { codex: { providers: [
+      { ...provider, baseUrl: "https://llm-gw.acme.example/v1" },
+      { ...provider, id: "second", name: "Second", baseUrl: "https://llm-gw.acme.example/v2", headers: [provider.headers[0]], queryParams: [] },
+      { ...provider, id: "third", name: "Third", baseUrl: "https://llm-gw.acme.example/v3", headers: [provider.headers[0]], queryParams: [] },
+    ] } } });
+    reads.mockClear();
+    const three = await service.resolveCodexModelProviderEnv();
+    expect(three[codexProviderHeaderEnv("third", 0)]).toBe("Bearer gw-secret-0123456789");
+    expect(reads.mock.calls.filter(([name]) => name.includes(keyId))).toHaveLength(1);
 
     // The renderer snapshot names the key, never its value.
     const snapshot = JSON.stringify(await service.readSettingsProjection());

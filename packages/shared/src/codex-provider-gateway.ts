@@ -239,6 +239,17 @@ export function codexProviderHeaderEnvValue(
 
 const CREDENTIAL_NAME = /(?:^|[-_.])(?:auth|authorization|api[-_]?key|key|token|secret|cookie|session|signature|sig|password|passwd|pwd|credential|credentials|bearer|jwt|code)(?:$|[-_.])|apikey|token|secret|password|cookie|signature|credential/iu;
 const CREDENTIAL_VALUE = /^(?:bearer|basic|token|digest|negotiate)\s+\S/iu;
+const AUTH_SCHEME = /^(?:bearer|basic|token|digest|negotiate)[ \t]+(?=\S)/iu;
+
+/**
+ * The auth scheme that opens a header value, such as `Bearer `, exactly as
+ * written, or undefined. It is not secret: an imported credential header
+ * keeps it as its prefix, so the vault key holds the credential alone and
+ * the header goes out as the file sent it.
+ */
+export function codexProviderHeaderAuthScheme(value: string): string | undefined {
+  return AUTH_SCHEME.exec(value.trim())?.[0];
+}
 const LONG_UNBROKEN = /^[A-Za-z0-9+/=_.:-]{24,}$/u;
 
 /**
