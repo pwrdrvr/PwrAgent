@@ -487,6 +487,16 @@ type ParsedHttpUrl = {
 
 const MAX_SUGGESTED_NAME_LENGTH = 80;
 
+/** Remote metadata is untrusted. Only offer a single, visible line that fits the Name field. */
+export function usableRemoteMcpDisplayName(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const name = value.trim();
+  if (name.length > MAX_SUGGESTED_NAME_LENGTH
+    || /[\p{Cc}\p{Cs}\p{Zl}\p{Zp}\p{Bidi_Control}]/u.test(name)
+    || !/[^\s\p{Default_Ignorable_Code_Point}]/u.test(name)) return undefined;
+  return usableMcpServerInfoName(name);
+}
+
 function clampSuggestedName(raw: string): string {
   const collapsed = raw.trim().replace(/\s+/g, " ");
   if (!collapsed) return "MCP server";

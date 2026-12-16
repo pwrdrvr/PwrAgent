@@ -1,10 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
 import { probeMcpConnectionUrl } from "../mcp-connections/mcp-connection-probe";
 
+const resourceMetadata = vi.hoisted(() => vi.fn<() => unknown>());
+
 vi.mock("@modelcontextprotocol/sdk/client/auth.js", () => ({
   discoverOAuthServerInfo: vi.fn(async (url: URL) => {
     if (url.host === "oauth.example.com") {
       return {
+        resourceMetadata: resourceMetadata(),
         authorizationServerUrl: "https://oauth.example.com",
         authorizationServerMetadata: {
           issuer: "https://oauth.example.com",
@@ -14,6 +17,7 @@ vi.mock("@modelcontextprotocol/sdk/client/auth.js", () => ({
     }
     if (url.host === "nodcr.example.com") {
       return {
+        resourceMetadata: resourceMetadata(),
         authorizationServerUrl: "https://accounts.google.com",
         authorizationServerMetadata: {
           issuer: "https://accounts.google.com",
@@ -91,7 +95,42 @@ describe("probeMcpConnectionUrl", () => {
     });
   });
 
+  it.each([
+    { label: "  Project Atlas  ", expected: "Project Atlas" },
+    { label: "  ", expected: undefined },
+    { label: 42, expected: undefined },
+    { label: "MCP Server", expected: undefined },
+    { label: "Atlas\nAdmin", expected: undefined },
+    { label: "Atlas\u202eAdmin", expected: undefined },
+    { label: "a".repeat(81), expected: undefined },
+  ])("uses the same display text rule for resource_name and initialize title ($label)", async ({ label, expected }) => {
+    resourceMetadata.mockReturnValueOnce({ resource_name: label });
+    const fetchFn = vi.fn();
+    const oauth = await probeMcpConnectionUrl("https://oauth.example.com/mcp", fetchFn);
+    expect(oauth).toEqual({
+      ok: true,
+      serverUrl: "https://oauth.example.com/mcp",
+      authMode: "oauth",
+      issuer: "https://oauth.example.com",
+      serverName: expected,
+    });
+    expect(fetchFn).not.toHaveBeenCalled();
+
+    const open = await probeMcpConnectionUrl("https://open.example.com/mcp", async () =>
+      jsonResponse({ jsonrpc: "2.0", result: { serverInfo: { title: label, name: "atlas-api" } } }),
+    );
+    expect(open).toMatchObject({ ok: true, authMode: "none", serverName: expected ?? "atlas-api" });
+  });
+
+  it("leaves the URL fallback available when neither initialize field is usable", async () => {
+    const result = await probeMcpConnectionUrl("https://open.example.com/mcp", async () =>
+      jsonResponse({ jsonrpc: "2.0", result: { serverInfo: { title: {}, name: "rmcp" } } }),
+    );
+    expect(result).toEqual({ ok: true, serverUrl: "https://open.example.com/mcp", authMode: "none" });
+  });
+
   it("flags OAuth servers that lack dynamic client registration as requiring a custom OAuth client", async () => {
+    resourceMetadata.mockReturnValueOnce({ resource_name: "Project Atlas" });
     const result = await probeMcpConnectionUrl(
       "https://nodcr.example.com/mcp",
       vi.fn() as never,
@@ -101,6 +140,7 @@ describe("probeMcpConnectionUrl", () => {
       serverUrl: "https://nodcr.example.com/mcp",
       authMode: "oauth",
       issuer: "https://accounts.google.com",
+      serverName: "Project Atlas",
       requiresCustomOAuthClient: true,
     });
   });
@@ -109,7 +149,7 @@ describe("probeMcpConnectionUrl", () => {
     const fetchFn = vi.fn(async (_input: string | URL, init?: RequestInit) => {
       const headers = new Headers(init?.headers);
       if (headers.get("authorization") === "Bearer live-secret") {
-        return jsonResponse({ jsonrpc: "2.0", id: 1, result: { serverInfo: { name: "Acme API" } } });
+        return jsonResponse({ jsonrpc: "2.0", id: 1, result: { serverInfo: { name: "acme", title: "Acme API" } } });
       }
       return {
         ok: false,

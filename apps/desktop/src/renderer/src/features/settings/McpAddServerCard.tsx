@@ -174,31 +174,36 @@ export function connectionsAtAddress(
   return connections.filter((connection) => connection.kind === "remote" && mcpAddressKey(connection.serverUrl) === key);
 }
 
+/** The registry counts UTF-16 units. Leave out a character that straddles the limit. */
+function connectionNamePrefix(value: string, limit: number): string {
+  return value.slice(0, limit).replace(/[\uD800-\uDBFF]$/, "").trimEnd();
+}
+
 /**
  * A name for a new connection at an address that may already have some:
  * `base`, or `base 2`, `base 3`… when one of them already uses it.
  */
 export function suggestDistinctConnectionName(base: string, sameAddress: readonly McpConnectionStatus[]): string {
   const taken = new Set(sameAddress.map((connection) => normalizeConnectionNameKey(connection.displayName)));
-  const clean = base.trim().replace(/\s+/g, " ").slice(0, MAX_CONNECTION_NAME_LENGTH).trim();
+  const clean = connectionNamePrefix(base.trim().replace(/\s+/g, " "), MAX_CONNECTION_NAME_LENGTH);
   if (!clean) return "";
   if (!taken.has(clean.toLowerCase())) return clean;
   for (let n = 2; ; n += 1) {
     const suffix = ` ${n}`;
-    const head = clean.slice(0, MAX_CONNECTION_NAME_LENGTH - suffix.length).trimEnd();
+    const head = connectionNamePrefix(clean, MAX_CONNECTION_NAME_LENGTH - suffix.length);
     const candidate = `${head}${suffix}`;
     if (!taken.has(candidate.toLowerCase())) return candidate;
   }
 }
 
-/** Auto-derived distinct name for a remote server when the operator has not typed one. */
+/** Use only the indexed connections at the target address when suggesting a name. */
 export function deriveRemoteConnectionName(
-  connections: readonly McpConnectionStatus[],
+  sameAddress: readonly McpConnectionStatus[],
   serverUrl: string,
   serverName?: string,
 ): string {
   const base = usableMcpServerInfoName(serverName) || suggestMcpConnectionNameFromUrl(serverUrl);
-  return suggestDistinctConnectionName(base, connectionsAtAddress(connections, serverUrl));
+  return suggestDistinctConnectionName(base, sameAddress);
 }
 
 /** Auto-derived name for a local command when the operator has not typed one. */
@@ -408,7 +413,7 @@ export function McpAddServerCard(props: {
   const [open, setOpen] = useState(false);
   const [kind, setKind] = useState<AddKind>("remote");
   const [source, setSource] = useState("");
-  const [name, setName] = useState("");
+  const [draftName, setName] = useState("");
   /** The operator typed the name; nothing derived overwrites it after that. */
   const [nameTouched, setNameTouched] = useState(false);
   const [nameError, setNameError] = useState<string>();
@@ -470,6 +475,13 @@ export function McpAddServerCard(props: {
       ? connectionsFor(probeResult?.ok ? probeResult.serverUrl : source)
       : EMPTY_CONNECTIONS,
     [connectionsFor, kind, probeResult, source],
+  );
+  // A cached probe can outlive a paste or a change to the saved accounts.
+  const name = useMemo(
+    () => !nameTouched && probeResult?.ok
+      ? deriveRemoteConnectionName(sameAddress, probeResult.serverUrl, probeResult.serverName)
+      : draftName,
+    [draftName, nameTouched, probeResult, sameAddress],
   );
 
   const clearProbeTimer = useCallback(() => {
@@ -535,6 +547,8 @@ export function McpAddServerCard(props: {
   }, [clearProbeTimer, probeQueue, props.desktopApi]);
 
   useEffect(() => {
+    // A canceled generation cannot supply a result if the operator restores its URL.
+    if (probe && !probe.result && !hasProbeForCurrentKey) setProbe(undefined);
     if (!open || !urlKey) {
       clearProbeTimer();
       if (probeQueue.inFlightKey !== undefined) {
@@ -571,13 +585,10 @@ export function McpAddServerCard(props: {
     return probeQueue.wait();
   };
 
-  // Derived name and the forms a probe asks for.
+  // Reveal the forms a probe asks for.
   useEffect(() => {
     if (!probeResult?.ok) return;
-    if (!nameTouched) {
-      setName(deriveRemoteConnectionName(props.connections, probeResult.serverUrl, probeResult.serverName));
-      setNameError(undefined);
-    }
+    if (!nameTouched) setNameError(undefined);
     if (probeResult.requiresCustomOAuthClient && !remoteDraft.oauthClient.clientId.trim()) {
       setOAuthExpanded(true);
       setOAuthRevealed(true);
@@ -667,6 +678,7 @@ export function McpAddServerCard(props: {
     setParseError(undefined);
     setError(undefined);
     setNameError(undefined);
+    if (!nameTouched && text !== source) setName("");
     const trimmed = text.trim();
     if (!trimmed) {
       setKind("remote");
@@ -683,7 +695,7 @@ export function McpAddServerCard(props: {
         probeNowRef.current = true;
         // A name to start from; the server's own name replaces it when the probe has one.
         if (!nameTouched && isProbeableMcpUrl(trimmed)) {
-          setName(deriveRemoteConnectionName(props.connections, trimmed));
+          setName(deriveRemoteConnectionName(connectionsFor(trimmed), trimmed));
         }
       }
       return true;
@@ -863,7 +875,7 @@ export function McpAddServerCard(props: {
       return;
     }
     if (issuerPinHost(result, remoteDraft)) return;
-    const derivedName = deriveRemoteConnectionName(props.connections, result.serverUrl, result.serverName);
+    const derivedName = deriveRemoteConnectionName(connectionsFor(result.serverUrl), result.serverUrl, result.serverName);
     const displayName = !nameTouched && derivedName ? derivedName : resolvedName(derivedName);
     if (!displayName) {
       setNameError("");
