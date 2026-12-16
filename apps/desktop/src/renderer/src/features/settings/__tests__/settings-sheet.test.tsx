@@ -139,6 +139,36 @@ describe("the Settings sheet", () => {
       .getByRole("button", { name: "Exit Settings" })).toBeInTheDocument();
   });
 
+  it("leaves the messaging status to the app's title bar behind it", async () => {
+    // The status bar belongs to the window's chrome. Settings carries its own
+    // only when it fills the window; over the app it would be a second copy.
+    const getMessagingPlatformStatuses = vi.fn(async () => [
+      { platform: "slack" as const, health: "enabled" as const, changedAt: 0 },
+    ]);
+    const desktopApi = { getMessagingPlatformStatuses } as unknown as Parameters<
+      typeof SettingsScreen
+    >[0]["desktopApi"];
+    for (const presentation of ["layer", "sheet"] as const) {
+      const view = render(
+        <SettingsScreen
+          desktopApi={desktopApi}
+          initialSection="general"
+          presentation={presentation}
+          settings={settingsState()}
+          onClose={() => undefined}
+        />,
+      );
+      await act(async () => {
+        await Promise.resolve();
+      });
+      const titlebar = view.container.querySelector<HTMLElement>(".settings-titlebar")!;
+      const bar = titlebar.querySelector(".messaging-status-bar");
+      if (presentation === "sheet") expect(bar).toBeNull();
+      else expect(bar?.querySelector("img")).not.toBeNull();
+      view.unmount();
+    }
+  });
+
   it("closes on Escape, the close button, and a press on the dimmed app", () => {
     const onClose = openSheet();
     fireEvent.keyDown(screen.getByRole("dialog", { name: "Settings" }), { key: "Escape" });
