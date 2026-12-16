@@ -55,6 +55,7 @@ import {
   HANDOFF_TASK,
   FILE_OUTLINE,
   ORIENTED_PWRAGENT_TOOLS,
+  READ_TOOL_GUIDE,
 } from "./pwragent-capability-orientation.js";
 import {
   PWRAGENT_TOOL_SEARCH,
@@ -317,7 +318,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
         if (!current || current.managedReview) return undefined;
         const catalog = await this.resolveMcpTools(current, CAPABILITY_PROMPT_TOOLS);
         const discovery = await this.resolveAcpDiscoveryTools(current, catalog);
-        const skills = await this.skillIndex(current);
+        const skills = catalog.some(({ name }) => name === READ_TOOL_GUIDE) ? await this.skillIndex(current) : undefined;
         // A session can close or bind to a different thread during lookup.
         if (this.contextsByToken.get(token) !== current) return undefined;
         return this.capabilityOrientation(current, catalog, discovery, skills);

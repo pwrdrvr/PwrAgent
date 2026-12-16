@@ -11,26 +11,33 @@ never see them.
 
 ## Where the files live
 
-PwrAgent writes every bundled skill under the PwrAgent root:
+PwrAgent writes its bundled skills under the PwrAgent root, one folder per
+skill set:
 
 ```
-<pwragentRoot>/skills/
-  .claude-plugin/plugin.json   name "pwragent", skills "./bundled"
-  bundled/pwragent-<skill>/SKILL.md   plus each skill's supporting files
+<pwragentRoot>/skills/sets/<set id>/
+  .claude-plugin/plugin.json          name "pwragent", skills "./skills"
+  skills/pwragent-<skill>/SKILL.md    plus each skill's supporting files
 ```
 
-`materializeBundledSkills` (`bundled-skill-root.ts`) rewrites a file only when
-its content differs and removes what an earlier release shipped. The same
-files serve every harness.
+The set id is a hash of the set's content. Profiles share the PwrAgent root,
+so a release and a development build can run at the same time with different
+skills. Each build writes and sweeps only its own set, so neither deletes the
+files the other's sessions are reading. `materializeBundledSkillSet`
+(`bundled-skill-root.ts`) rewrites a file only when its content differs, marks
+the set in use, and removes another set only after it has gone unused for
+`BUNDLED_SKILL_SET_RETENTION_MS` (seven days). Releases before skill sets used
+`skills/bundled`; a build leaves that folder to them. The same files serve
+every harness.
 
 ## Delivery per harness
 
 | Harness | How the skills load | Index in the capability orientation |
 |---|---|---|
-| Codex | `skills/extraRoots/set` with `skills/bundled` after each handshake | One line |
-| Claude Code | The Agent SDK `plugins: [{ type: "local", path: <root>/skills }]` option, set only for a thread turn that has PwrAgent's MCP tools. Skills appear as `pwragent:pwragent-<skill>` | One line |
-| OpenCode | A plugin staged beside the temporary `OPENCODE_CONFIG` whose `config` hook appends `skills/bundled` to `skills.paths` | One line |
-| Every other ACP agent | Not natively. The orientation lists each skill's name, description and absolute `SKILL.md` path | Compact listing |
+| Codex | `skills/extraRoots/set` with the set's `skills` folder after each handshake | One line |
+| Claude Code | The Agent SDK `plugins: [{ type: "local", path: <set folder> }]` option, set only for a thread turn that has PwrAgent's MCP tools. Skills appear as `pwragent:pwragent-<skill>` | One line |
+| OpenCode | A plugin staged beside the temporary `OPENCODE_CONFIG` whose `config` hook appends the set's `skills` folder to `skills.paths` | One line |
+| Every other ACP agent | Not natively. The orientation lists each skill's name, description, absolute `SKILL.md` path and `skill://` resource | Compact listing |
 
 The `skill://<name>/<path>` MCP resources and `skills/list` stay as they are
 for MCP clients, and Codex still reads the workflow guidance through
@@ -58,14 +65,22 @@ append rule as a property.
 When the operator sets `OPENCODE_CONFIG` themselves, PwrAgent stages nothing,
 and OpenCode reaches the skills only through the MCP resources.
 
-### Why Claude Code points at `./bundled`
+### Why the listing names both a path and a resource
+
+Gemini CLI and Qwen Code read files only inside the session's workspace
+directories, and Antigravity's Auto-mode sandbox cannot read the PwrAgent root.
+A listed path outside those folders cannot be opened, so each entry also names
+its `skill://` resource, which those agents read through the pwragent MCP
+server.
+
+### Claude Code's plugin manifest
 
 A local plugin's manifest may name its skills folder. The Claude Code that
-Agent SDK 0.3.332 bundles loads `"skills": "./bundled"` and lists each skill as
+Agent SDK 0.3.332 bundles loads a custom `"skills": "./bundled"` and lists each skill as
 `pwragent:<name>` (measured with `initializationResult()`, no prompt sent), so a
-bundled skill appears as `pwragent:pwragent-<skill>`. The
-plugin therefore needs no symlinked `skills/` folder, and the namespace keeps
-its skills from colliding with one the operator already has.
+bundled skill appears as `pwragent:pwragent-<skill>`. The set's manifest names
+`./skills` explicitly. The namespace keeps its skills from colliding with one
+the operator already has.
 
 ## Names
 
@@ -79,8 +94,7 @@ OpenCode 1.19.6 and an isolated `HOME`: when a skill in `~/.agents/skills` or
 OpenCode logs `level=WARN message="duplicate skill name"` and keeps the
 config path's copy. An unprefixed bundled skill such as `tool-guide` would
 therefore hide an operator's own skill of that name in PwrAgent sessions. The
-prefix keeps bundled names out of the operator's namespace. A folder an
-earlier release wrote under a plain name is removed on the next write.
+prefix keeps bundled names out of the operator's namespace.
 
 OpenCode also grants its agent `external_directory` read access to each skill
 folder (`opencode debug agent build`), so the agent can read a skill's

@@ -1,22 +1,9 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { realpathSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { resolvePwragentRoot } from "../profile";
 import { PWRAGENT_NATIVE_SKILLS, type BundledSkill } from "./pwragent-workflow-skills";
-
-/**
- * The Claude Code plugin that carries the bundled skills. PwrAgent owns it.
- * Its manifest points at `bundled/`, so every harness reads the same files.
- */
-export function bundledSkillPluginRoot(pwragentRoot = resolvePwragentRoot()): string {
-  return path.join(pwragentRoot, "skills");
-}
-
-/** The folder Codex and OpenCode scan for the skills PwrAgent ships. PwrAgent owns it. */
-export function bundledSkillRoot(pwragentRoot = resolvePwragentRoot()): string {
-  return path.join(bundledSkillPluginRoot(pwragentRoot), "bundled");
-}
 
 /** Claude Code names each skill of this plugin `pwragent:<native name>`. */
 export const BUNDLED_SKILL_PLUGIN_NAME = "pwragent";
@@ -25,8 +12,59 @@ const BUNDLED_SKILL_PLUGIN_MANIFEST = `${JSON.stringify({
   name: BUNDLED_SKILL_PLUGIN_NAME,
   description: "Workflow skills PwrAgent ships for its own threads.",
   author: { name: "PwrDrvr LLC" },
-  skills: "./bundled",
+  skills: "./skills",
 }, null, 2)}\n`;
+
+/**
+ * How long another build's skill set may go unused before a build removes
+ * it. A build marks its set in use each time it writes it.
+ */
+export const BUNDLED_SKILL_SET_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+
+const skillSetIds = new WeakMap<readonly BundledSkill[], string>();
+
+/** Names a skill set by its content, so builds with different skills never share a folder. */
+function skillSetId(skills: readonly BundledSkill[]): string {
+  let id = skillSetIds.get(skills);
+  if (!id) {
+    const hash = createHash("sha256").update(BUNDLED_SKILL_PLUGIN_MANIFEST);
+    for (const skill of skills) {
+      for (const file of skill.native.files) {
+        hash.update(JSON.stringify([skill.native.name, file.path, file.executable, file.text]));
+      }
+    }
+    id = hash.digest("hex").slice(0, 16);
+    skillSetIds.set(skills, id);
+  }
+  return id;
+}
+
+function bundledSkillSetsRoot(pwragentRoot: string): string {
+  return path.join(pwragentRoot, "skills", "sets");
+}
+
+/**
+ * The Claude Code plugin that carries this build's skills. PwrAgent owns it.
+ *
+ * Profiles share the PwrAgent root, so a release and a development build can
+ * run at once. Each build writes its own skill set to a folder named by the
+ * set's content and never sweeps another build's, so neither deletes the
+ * skills the other's sessions are reading.
+ */
+export function bundledSkillPluginRoot(
+  pwragentRoot = resolvePwragentRoot(),
+  skills: readonly BundledSkill[] = PWRAGENT_NATIVE_SKILLS,
+): string {
+  return path.join(bundledSkillSetsRoot(pwragentRoot), skillSetId(skills));
+}
+
+/** The folder Codex and OpenCode scan for this build's skills. PwrAgent owns it. */
+export function bundledSkillRoot(
+  pwragentRoot = resolvePwragentRoot(),
+  skills: readonly BundledSkill[] = PWRAGENT_NATIVE_SKILLS,
+): string {
+  return path.join(bundledSkillPluginRoot(pwragentRoot, skills), "skills");
+}
 
 /**
  * The bundled root as configured and, when a symlink is on the way, as the
@@ -116,16 +154,29 @@ export async function materializeBundledSkills(
 }
 
 /**
- * Writes the bundled skills and the manifest that makes `pluginRoot` a local
- * Claude Code plugin, and returns `pluginRoot`. PwrAgent passes it to Claude
- * Code for its own sessions only; nothing is installed for the operator's
- * other Claude Code sessions.
+ * Writes this build's skill set: the skills, and the manifest that makes the
+ * set a local Claude Code plugin. Marks the set in use and removes other
+ * builds' sets unused for `BUNDLED_SKILL_SET_RETENTION_MS`. PwrAgent passes
+ * these folders to its own sessions only; nothing is installed for the
+ * operator's other Codex, Claude Code or OpenCode sessions.
  */
-export async function materializeBundledSkillPlugin(
-  pluginRoot = bundledSkillPluginRoot(),
+export async function materializeBundledSkillSet(
+  pwragentRoot = resolvePwragentRoot(),
   skills: readonly BundledSkill[] = PWRAGENT_NATIVE_SKILLS,
-): Promise<string> {
-  await materializeBundledSkills(path.join(pluginRoot, "bundled"), skills);
+  now = Date.now(),
+): Promise<{ pluginRoot: string; skillRoot: string }> {
+  const pluginRoot = bundledSkillPluginRoot(pwragentRoot, skills);
+  const skillRoot = await materializeBundledSkills(path.join(pluginRoot, "skills"), skills, now);
   await writeIfChanged(path.join(pluginRoot, ".claude-plugin", "plugin.json"), BUNDLED_SKILL_PLUGIN_MANIFEST, 0o644);
-  return pluginRoot;
+  await fs.utimes(pluginRoot, now / 1000, now / 1000);
+  const setsRoot = bundledSkillSetsRoot(pwragentRoot);
+  for (const entry of await fs.readdir(setsRoot, { withFileTypes: true })) {
+    const set = path.join(setsRoot, entry.name);
+    if (set === pluginRoot) continue;
+    const stat = await fs.stat(set).catch(() => undefined);
+    if (stat && now - stat.mtimeMs > BUNDLED_SKILL_SET_RETENTION_MS) {
+      await fs.rm(set, { recursive: true, force: true });
+    }
+  }
+  return { pluginRoot, skillRoot };
 }

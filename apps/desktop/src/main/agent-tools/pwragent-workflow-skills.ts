@@ -160,13 +160,16 @@ export const PWRAGENT_NATIVE_SKILLS_LINE =
 /**
  * The skill index for a harness that cannot load skills natively: each
  * skill's name, description and absolute SKILL.md path under `root`, where
- * the files have been written.
+ * the files have been written. Agents such as Gemini CLI and Qwen Code read
+ * files only inside the session's workspace, and Antigravity's sandbox cannot
+ * read the PwrAgent root, so each entry also names its MCP resource.
  */
 export function buildPwrAgentSkillListing(root: string, skills: readonly BundledSkill[] = PWRAGENT_NATIVE_SKILLS): string {
   return [
-    "PwrAgent skills: read a skill's SKILL.md before acting when its description matches the task.",
+    "PwrAgent skills: when a description matches the task, read that skill's SKILL.md before acting."
+      + " If the file is outside the folders you can read, read its skill:// resource from the pwragent MCP server.",
     ...skills.map((skill) =>
-      `- ${skill.native.name}: ${skill.entry.frontmatter.description} (${path.join(root, skill.native.name, "SKILL.md")})`),
+      `- ${skill.native.name}: ${skill.entry.frontmatter.description} (${path.join(root, skill.native.name, "SKILL.md")}; ${skill.entry.uri})`),
   ].join("\n");
 }
 

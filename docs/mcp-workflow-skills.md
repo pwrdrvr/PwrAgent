@@ -23,7 +23,7 @@ the same authored skill bodies for clients that can only consume tools.
 Desktop Codex gets PwrAgent's tools as dynamic tools. It can read the workflow
 guidance through `read_tool_guide`. Every bundled skill is also delivered as a
 native skill: to Codex, Claude Code and OpenCode from
-`~/.pwragent/skills/bundled`, and to other ACP agents as a listing of each
+`~/.pwragent/skills/sets/<set id>/skills`, and to other ACP agents as a listing of each
 `SKILL.md` path. See [bundled-agent-skills.md](bundled-agent-skills.md).
 
 ## Client evidence (2026-10-30)
