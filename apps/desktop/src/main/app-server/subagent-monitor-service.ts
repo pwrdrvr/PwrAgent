@@ -83,6 +83,7 @@ import {
 import {
   acpModelMayRunOnLocalProvider,
   type CodexModelProviderSettings,
+  type OpenCodeVaultProviderEndpoint,
 } from "@pwragent/shared/codex-model-providers";
 import { formatProviderAutomationRestrictionReason } from "@pwragent/shared/provider-automation-policy";
 import {
@@ -371,6 +372,7 @@ export interface SubAgentMonitorServiceHost extends Pick<RegistryHostPorts,
   readonly resolveHelperModelSettingsFn: () => DesktopHelperModelSettings;
   readonly resolveTaskMonitorModelsFn: () => Record<string, DesktopTaskMonitorModelChoice>;
   readonly resolveCodexModelProvidersFn: () => CodexModelProviderSettings[];
+  readonly resolveOpenCodeVaultProvidersFn: () => OpenCodeVaultProviderEndpoint[];
   readonly runtimeInstanceId: string;
   readonly shutdownRequested: boolean;
   readonly stoppingRunningTurnsForShutdown: boolean;
@@ -5439,6 +5441,7 @@ export class SubAgentMonitorService {
         backend: params.backend,
         model: acpModel,
         providers: this.host().resolveCodexModelProvidersFn(),
+        vaultProviders: this.host().resolveOpenCodeVaultProvidersFn(),
       });
       if (!runsLocally) {
         return { monitorBackend: params.backend, ...acpSettings };

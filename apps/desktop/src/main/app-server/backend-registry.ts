@@ -196,6 +196,7 @@ import {
   withCodexProviderSnapshotRates,
   parseCodexProviderModelId,
   type CodexModelProviderSettings,
+  type OpenCodeVaultProviderEndpoint,
 } from "@pwragent/shared/codex-model-providers";
 import {
   isThreadLockRefusal,
@@ -2299,6 +2300,7 @@ export class DesktopBackendRegistry {
   private readonly resolveCodexFastAllowedFn: () => boolean;
   private readonly resolveCodexLocalModelIdsFn: () => string[];
   private readonly resolveCodexModelProvidersFn: () => CodexModelProviderSettings[];
+  private readonly resolveOpenCodeVaultProvidersFn: () => OpenCodeVaultProviderEndpoint[];
   private readonly resolveCodexModelProviderKeysFn: () => Promise<Record<string, string>>;
   private readonly codexModelProviderCatalog: CodexModelProviderCatalog;
   private readonly codexProviderCatalogRetry: CodexProviderCatalogRetry;
@@ -2460,6 +2462,7 @@ export class DesktopBackendRegistry {
     this.resolveProviderThreadModelMigrationsFn = dependencies.resolveProviderThreadModelMigrationsFn;
     this.resolveCodexLocalModelIdsFn = dependencies.resolveCodexLocalModelIdsFn;
     this.resolveCodexModelProvidersFn = dependencies.resolveCodexModelProvidersFn;
+    this.resolveOpenCodeVaultProvidersFn = dependencies.resolveOpenCodeVaultProvidersFn;
     this.resolveCodexModelProviderKeysFn = dependencies.resolveCodexModelProviderKeysFn;
     this.resolveCodexFastAllowedFn = dependencies.resolveCodexFastAllowedFn;
     this.resolvePdfAnalysisEnabledFn = dependencies.resolvePdfAnalysisEnabledFn;
@@ -2830,6 +2833,7 @@ export class DesktopBackendRegistry {
       get resolveCodexLocalModelIdsFn() { return current().resolveCodexLocalModelIdsFn; },
       get resolveCodexModelProviderKeysFn() { return current().resolveCodexModelProviderKeysFn; },
       get resolveCodexModelProvidersFn() { return current().resolveCodexModelProvidersFn; },
+      get resolveOpenCodeVaultProvidersFn() { return current().resolveOpenCodeVaultProvidersFn; },
       resolveCodexThreadExecutionModeForActiveTurn: (...args: Parameters<typeof this.resolveCodexThreadExecutionModeForActiveTurn>) => this.resolveCodexThreadExecutionModeForActiveTurn(...args),
       resolveCodexAgentToolsMcpResumeConfig: (...args: Parameters<typeof this.resolveCodexAgentToolsMcpResumeConfig>) => this.resolveCodexAgentToolsMcpResumeConfig(...args),
       resolveCodexToolCallExecutionMode: (...args: Parameters<typeof this.resolveCodexToolCallExecutionMode>) => this.resolveCodexToolCallExecutionMode(...args),
@@ -25622,6 +25626,7 @@ export class DesktopBackendRegistry {
       backend: params.backend,
       model,
       providers: this.resolveCodexModelProvidersFn(),
+      vaultProviders: this.resolveOpenCodeVaultProvidersFn(),
     })) {
       return await codexTitleRuntime();
     }

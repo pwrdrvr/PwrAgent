@@ -28,12 +28,14 @@ import {
 import {
   filterProvidersForHarness,
   isLocalCodexModelProvider,
+  isLocalOpenCodeVaultProvider,
   isValidCodexModelProviderId,
   LOCAL_CODEX_PROVIDER_CONTEXT_WINDOW,
   providerRunsOnHarness,
   validateCodexBaseUrl,
   type CodexModelProviderSettings,
   type CodexProviderCatalogModel,
+  type OpenCodeVaultProviderEndpoint,
 } from "@pwragent/shared/codex-model-providers";
 import type {
   CodexModelProviderCatalogState,
@@ -262,8 +264,9 @@ export type BuildOpenCodeProviderConfigInput = {
   /** Optional `file://` plugin URLs appended to OpenCode's `plugin` array (e.g. Token Miser). */
   plugins?: readonly string[];
   /**
-   * Context size a local provider's server reported, by provider id. It
-   * stands in for a configured window when the operator set none.
+   * Context size a local provider's server reported, by provider id (a vault
+   * entry's classified id included). It stands in for a configured window
+   * when the operator set none.
    */
   localContextWindows?: Readonly<Record<string, number>>;
 };
@@ -431,21 +434,27 @@ function buildModelEntry(
  * The window OpenCode budgets a provider's models against: the operator's
  * cap, else for a local server the size it reported, else the local default.
  * Without one OpenCode never compacts early and runs into the server's limit.
+ * Configured providers and standalone vault entries share this rule.
  */
-function providerContextWindowCap(
-  provider: CodexModelProviderSettings,
-  reportedContextWindow: number | undefined,
-): number | undefined {
-  if (provider.contextWindowCap !== undefined) return provider.contextWindowCap;
-  if (!isLocalCodexModelProvider(provider)) return undefined;
-  return reportedContextWindow ?? LOCAL_CODEX_PROVIDER_CONTEXT_WINDOW;
+function providerContextWindowCap(params: {
+  configuredCap: number | undefined;
+  local: boolean;
+  reportedContextWindow: number | undefined;
+}): number | undefined {
+  if (params.configuredCap !== undefined) return params.configuredCap;
+  if (!params.local) return undefined;
+  return params.reportedContextWindow ?? LOCAL_CODEX_PROVIDER_CONTEXT_WINDOW;
 }
 
 function buildProviderModels(
   provider: CodexModelProviderSettings,
   reportedContextWindow?: number,
 ): Record<string, OpenCodeModelConfig> {
-  const contextWindowCap = providerContextWindowCap(provider, reportedContextWindow);
+  const contextWindowCap = providerContextWindowCap({
+    configuredCap: provider.contextWindowCap,
+    local: isLocalCodexModelProvider(provider),
+    reportedContextWindow,
+  });
   const metaById = new Map<string, CodexProviderCatalogModel>();
   for (const meta of provider.modelMetadata ?? []) {
     if (meta.id && !metaById.has(meta.id)) {
@@ -510,6 +519,7 @@ function standaloneVaultBaseUrl(record: ApiKeyRecord): { baseUrl: string; defaul
 
 function buildDiscoveredModels(
   discoveredModels: readonly CodexProviderCatalogModel[] | undefined,
+  contextWindowCap: number | undefined,
 ): Record<string, OpenCodeModelConfig> {
   const models: Record<string, OpenCodeModelConfig> = {};
   const seen = new Set<string>();
@@ -517,7 +527,7 @@ function buildDiscoveredModels(
     const id = meta.id?.trim();
     if (!id || seen.has(id)) continue;
     seen.add(id);
-    setOwnProperty(models, id, buildModelEntry(id, meta, undefined));
+    setOwnProperty(models, id, buildModelEntry(id, meta, contextWindowCap));
   }
   return models;
 }
@@ -616,6 +626,9 @@ export function buildOpenCodeProviderConfig(
       id = allocateProviderId(target.idSeed, takenIds, nextIdSuffixByStem);
     }
     coveredEndpoints.add(key);
+    // A loopback vault entry is as local as a configured loopback provider.
+    const local = isLocalOpenCodeVaultProvider(target);
+    if (local) servesLocalProvider = true;
 
     const envVar = allocateUniqueEnvVar(id, usedEnvVars, nextEnvSuffixByBase);
     setOwnProperty(env, envVar, secret);
@@ -627,7 +640,11 @@ export function buildOpenCodeProviderConfig(
         baseURL: target.baseUrl,
         apiKey: `{env:${envVar}}`,
       },
-      models: buildDiscoveredModels(entry.discoveredModels),
+      models: buildDiscoveredModels(entry.discoveredModels, providerContextWindowCap({
+        configuredCap: undefined,
+        local,
+        reportedContextWindow: readOwnNumber(input.localContextWindows, id),
+      })),
     });
   }
 
@@ -753,16 +770,20 @@ export async function resolveOpenCodeRuntimeConfigFromSettings(
   const providers = source.resolveCodexModelProviders();
   const openCodeProviders = filterProvidersForHarness(providers, "opencode");
   const coveredBaseUrls = openCodeProviders.map((provider) => provider.baseUrl);
-  const [providerKeys, vaultEntries, localContextWindows] = await Promise.all([
+  const vaultEntriesRead = source.resolveEligibleOpenCodeVaultEntries?.(coveredBaseUrls).catch(() => [])
+    ?? Promise.resolve([]);
+  const [providerKeys, vaultEntries, providerWindows, vaultWindows] = await Promise.all([
     source.resolveCodexModelProviderKeys().catch(() => ({})),
-    source.resolveEligibleOpenCodeVaultEntries?.(coveredBaseUrls).catch(() => []) ?? Promise.resolve([]),
+    vaultEntriesRead,
     probeLocalContextWindows(openCodeProviders, options?.probeLocalContextWindow),
+    vaultEntriesRead.then((entries) => probeLocalVaultContextWindows(entries, options?.probeLocalContextWindow)),
   ]);
   return buildOpenCodeProviderConfig({
     providers,
     providerKeys,
     vaultEntries,
-    localContextWindows,
+    // Vault ids never repeat a configured provider's id.
+    localContextWindows: { ...providerWindows, ...vaultWindows },
   });
 }
 
@@ -783,6 +804,27 @@ export async function probeLocalContextWindows(
   await Promise.all(unsized.map(async (provider) => {
     const contextWindow = await probe(provider.baseUrl).catch(() => undefined);
     if (contextWindow !== undefined) setOwnProperty(windows, provider.id.trim(), contextWindow);
+  }));
+  return windows;
+}
+
+/**
+ * The context size each loopback vault entry's server reports, by the id
+ * classification gave the entry. A vault entry has no configured window, so
+ * every loopback one is asked.
+ */
+export async function probeLocalVaultContextWindows(
+  entries: readonly OpenCodeVaultProviderInput[],
+  probe: ((baseUrl: string) => Promise<number | undefined>) | undefined,
+): Promise<Record<string, number>> {
+  const windows: Record<string, number> = {};
+  if (!probe) return windows;
+  await Promise.all(entries.map(async (entry) => {
+    const id = entry.providerId?.trim();
+    const target = standaloneVaultBaseUrl(entry.record);
+    if (!id || !target || !isLocalOpenCodeVaultProvider(target)) return;
+    const contextWindow = await probe(target.baseUrl).catch(() => undefined);
+    if (contextWindow !== undefined) setOwnProperty(windows, id, contextWindow);
   }));
   return windows;
 }
@@ -881,6 +923,21 @@ export function classifyOpenCodeVaultRecords(params: {
   }
 
   return { kept, skipped };
+}
+
+/**
+ * The standalone vault providers OpenCode runs, by classified id and target
+ * URL, without reading secrets. Helper routing reads these to tell whether an
+ * OpenCode model runs on a local server.
+ */
+export function classifyOpenCodeVaultProviderEndpoints(params: {
+  records: readonly ApiKeyRecord[];
+  coveredProviders: readonly Pick<CodexModelProviderSettings, "id" | "name" | "baseUrl" | "apiKeyId" | "harnesses">[];
+}): OpenCodeVaultProviderEndpoint[] {
+  return classifyOpenCodeVaultRecords(params).kept.map((entry) => ({
+    id: entry.providerId,
+    baseUrl: entry.target.baseUrl,
+  }));
 }
 
 /**

@@ -1,12 +1,16 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
+import type { ApiKeyRecord } from "@pwragent/shared/api-keys";
 import {
   acpModelRunsOnLocalProvider,
   type CodexModelProviderSettings,
 } from "@pwragent/shared/codex-model-providers";
 import {
+  classifyOpenCodeVaultProviderEndpoints,
+  classifyOpenCodeVaultRecords,
   resolveOpenCodeRuntimeConfigFromSettings,
   type OpenCodeRuntimeConfig,
+  type OpenCodeVaultProviderInput,
 } from "../acp/opencode-provider-config";
 import { resolveOpenCodeRuntimeConfigWithNotice } from "../app-server/backend-registry-wiring";
 
@@ -18,6 +22,7 @@ import { resolveOpenCodeRuntimeConfigWithNotice } from "../app-server/backend-re
 //  2. The staged config and acpModelRunsOnLocalProvider agree: a model the
 //     predicate calls local has a context limit and its process has
 //     OpenCode's title agent off; with no local model, the agent stays on.
+//     Standalone `custom` vault entries count: a loopback one is local.
 
 type ProbeAnswer = number | "none" | "refused";
 
@@ -38,16 +43,56 @@ const providerArb = (id: string): fc.Arbitrary<CodexModelProviderSettings> => fc
   ),
 }, { requiredKeys: ["id", "name", "baseUrl", "models"] });
 
+const VAULT_LOOPBACK = "http://127.0.0.1:1234/v1";
+const VAULT_REMOTE = "https://gateway.example.com/v1";
+
+function vaultRecord(id: string, baseUrl: string): ApiKeyRecord {
+  return {
+    id,
+    provider: "custom",
+    name: id,
+    baseUrl,
+    fingerprint: "sk-…1234",
+    valueSha256Prefix: "abcdef12",
+    allowedFeatures: ["codex_model_provider"],
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+  };
+}
+
+const vaultRecordsArb = fc.subarray(["lm-studio", "gateway"]).chain((ids) => fc.tuple(
+  // A vault URL may repeat a configured provider's, which then covers it.
+  ...ids.map((id) => fc.constantFrom(VAULT_LOOPBACK, VAULT_REMOTE, LOOPBACK[0]).map((url) => vaultRecord(id, url))),
+));
+
 const scenarioArb = fc.record({
   providers: fc.subarray(["flint", "bonsai", "refuseless", "lan"], { minLength: 1 })
     .chain((ids) => fc.tuple(...ids.map(providerArb))),
+  vaultRecords: vaultRecordsArb,
   probe: fc.dictionary(
-    fc.constantFrom(...LOOPBACK, ...REMOTE),
+    fc.constantFrom(...LOOPBACK, ...REMOTE, VAULT_LOOPBACK, VAULT_REMOTE),
     fc.constantFrom<ProbeAnswer>(32_768, 65_536, 8_192, "none", "refused"),
   ),
 });
 
-type Scenario = { providers: CodexModelProviderSettings[]; probe: Partial<Record<string, ProbeAnswer>> };
+type Scenario = {
+  providers: CodexModelProviderSettings[];
+  vaultRecords?: ApiKeyRecord[];
+  probe: Partial<Record<string, ProbeAnswer>>;
+};
+
+/** What the settings service hands the resolvers: classified, with secrets and discovered models. */
+function vaultEntriesFor(scenario: Scenario): OpenCodeVaultProviderInput[] {
+  return classifyOpenCodeVaultRecords({
+    records: scenario.vaultRecords ?? [],
+    coveredProviders: scenario.providers,
+  }).kept.map((entry) => ({
+    record: entry.record,
+    secret: `sk-${entry.providerId}`,
+    providerId: entry.providerId,
+    discoveredModels: [{ id: "qwen3-coder" }],
+  }));
+}
 
 function probeFor(scenario: Scenario) {
   return async (baseUrl: string): Promise<number | undefined> => {
@@ -70,13 +115,16 @@ async function resolveBoth(scenario: Scenario): Promise<{
   threads: OpenCodeRuntimeConfig | undefined;
 }> {
   const probeLocalContextWindow = probeFor(scenario);
+  const resolveEligibleOpenCodeVaultEntries = async () => vaultEntriesFor(scenario);
   const settings = await resolveOpenCodeRuntimeConfigFromSettings({
     resolveCodexModelProviders: () => scenario.providers,
     resolveCodexModelProviderKeys: async () => ({}),
+    resolveEligibleOpenCodeVaultEntries,
   }, { probeLocalContextWindow });
   const threads = await resolveOpenCodeRuntimeConfigWithNotice({
     resolveCodexModelProviders: () => scenario.providers,
     resolveCodexModelProviderKeys: async () => ({}),
+    resolveEligibleOpenCodeVaultEntries,
     catalog: passThroughCatalog as unknown as Parameters<typeof resolveOpenCodeRuntimeConfigWithNotice>[0]["catalog"],
     emitProviderStatusUpdated: async () => undefined,
     probeLocalContextWindow,
@@ -89,6 +137,11 @@ async function replay(scenario: Scenario): Promise<void> {
   expect(threads?.config).toEqual(settings?.config);
 
   const config = threads?.config;
+  // What the title helper and task monitors read for the same settings.
+  const vaultProviders = classifyOpenCodeVaultProviderEndpoints({
+    records: scenario.vaultRecords ?? [],
+    coveredProviders: scenario.providers,
+  });
   let anyLocal = false;
   for (const [providerId, entry] of Object.entries(config?.provider ?? {})) {
     for (const modelId of Object.keys(entry.models)) {
@@ -96,6 +149,7 @@ async function replay(scenario: Scenario): Promise<void> {
         backend: "acp:opencode",
         model: `${providerId}/${modelId}`,
         providers: scenario.providers,
+        vaultProviders,
       });
       if (!local) continue;
       anyLocal = true;
@@ -124,6 +178,20 @@ describe("OpenCode config for local providers", () => {
       probe: { "http://127.0.0.1:18081/v1": 32_768 },
     });
     expect(threads?.config.provider.flint?.models.flint?.limit?.context).toBe(32_768);
+  });
+
+  // Counterexample: an LM Studio server saved only as a loopback `custom` API
+  // key got no context limit, OpenCode's title agent stayed on, and the
+  // predicate called its model remote.
+  it("treats a loopback vault entry as local on both paths", async () => {
+    const scenario: Scenario = {
+      providers: [{ id: "refuseless", name: "Refuseless", baseUrl: "https://api.refuseless.com/v1", models: ["glm-5"] }],
+      vaultRecords: [vaultRecord("lm-studio", VAULT_LOOPBACK)],
+      probe: { [VAULT_LOOPBACK]: 32_768 },
+    };
+    const { threads } = await resolveBoth(scenario);
+    expect(threads?.config.provider["lm-studio"]?.models["qwen3-coder"]?.limit?.context).toBe(32_768);
+    await replay(scenario);
   });
 
   // Work bound: one /props request per unsized local provider per resolve,
