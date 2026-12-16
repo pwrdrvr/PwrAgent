@@ -4,6 +4,7 @@ import type { MessagingDeliveryRecord, MessagingReplyReceipt, MessagingReplyRece
 import { OPEN_REPLY_RECEIPT_PREFIX, claimReplyReceipt, decideOpenReplyReceipt, isAcceptedDeliveryOutcome, releaseReplyReceipt } from "./messaging-reply-receipts";
 import { MessagingAssistantStreams } from "./messaging-assistant-streams";
 import { MessagingPendingRequestWorkflow } from "./messaging-pending-request-workflow";
+import { MessagingPlanReviewWorkflow } from "./messaging-plan-review-workflow";
 import type { MessagingPendingRequestHost } from "./messaging-pending-request-context";
 import { MessagingAgentTools } from "./messaging-agent-tools";
 import type { MessagingAgentToolHost } from "./messaging-agent-tool-context";
@@ -399,6 +400,7 @@ export class MessagingController {
   private monitorHostPorts?: MessagingMonitorHost;
 
   private readonly pendingRequests: MessagingPendingRequestWorkflow;
+  private readonly planReviews: MessagingPlanReviewWorkflow;
   private pendingRequestHostPorts?: MessagingPendingRequestHost;
 
   constructor(private readonly options: MessagingControllerOptions) {
@@ -480,6 +482,21 @@ export class MessagingController {
       now: () => this.now(),
       get logger() { return readLogger(); },
       host: () => this.pendingRequestHost(),
+    });
+    this.planReviews = new MessagingPlanReviewWorkflow({
+      get store() { return readStore(); },
+      get backend() { return readBackend(); },
+      now: () => this.now(),
+      get logger() { return readLogger(); },
+      host: () => ({
+        deliver: (...args) => this.deliver(...args),
+        deliverArtifactForBinding: (...args) => this.outboundDelivery.deliverArtifactForBinding(...args),
+        storePendingIntent: (...args) => this.storePendingIntent(...args),
+        newIntentId: (...args) => this.newIntentId(...args),
+        requirePermission: (...args) => this.accessControl.requirePermission(...args),
+        requireRemoteScopeForBinding: (...args) => this.accessControl.requireRemoteScopeForBinding(...args),
+        startPreparedInput: (...args) => this.inboundTurns.startPreparedInput(...args),
+      }),
     });
     const readAgentToolConfig = () => this.options;
     const readPrivateResponses = () => this.privateResponses;
@@ -936,6 +953,7 @@ export class MessagingController {
       presentUnavailableModelPicker: (...args) => this.threadSettings.presentUnavailableModelPicker(...args),
       handleReviewTextAnswer: (...args) => this.reviewWorkflow.handleReviewTextAnswer(...args),
       handleQuestionnaireTextAnswer: (...args) => this.pendingRequests.handleQuestionnaireTextAnswer(...args),
+      handlePlanReviewTextAnswer: (...args) => this.planReviews.handleTextAnswer(...args),
       deliver: (...args) => this.deliver(...args),
       newIntentId: (...args) => this.newIntentId(...args),
       cycleToolUpdateMode: (...args) => this.threadSettings.cycleToolUpdateMode(...args),
@@ -1250,6 +1268,7 @@ export class MessagingController {
       retireApprovalIntent: (...args) => this.pendingRequests.retireApprovalIntent(...args),
       resumeBindingForPendingIntent: (...args) => this.pendingRequests.resumeBindingForPendingIntent(...args),
       handleQuestionnaireAction: (...args) => this.pendingRequests.handleQuestionnaireAction(...args),
+      handlePlanReviewAction: (...args) => this.planReviews.handleAction(...args),
       handleReviewAction: (...args) => this.reviewWorkflow.handleReviewAction(...args),
       get turnAdmission() { return readController().turnAdmission; },
       isDisposed: () => this.disposed,
@@ -1420,6 +1439,9 @@ export class MessagingController {
       deliverTurnFailureMessage: (...args) => this.deliverTurnFailureMessage(...args),
       deliverResponseBlockedNotice: (...args) => this.deliverResponseBlockedNotice(...args),
       deliverArtifactForBinding: (...args) => this.outboundDelivery.deliverArtifactForBinding(...args),
+      readPendingPlan: (...args) => this.planReviews.readPendingPlan(...args),
+      presentPlanReview: (...args) => this.planReviews.present(...args),
+      closePlanReviews: (...args) => this.planReviews.closeForThread(...args),
       renderAutomaticBindingStatus: (...args) => this.bindingService.renderAutomaticBindingStatus(...args),
       threadContextWithNameFromEvent: (...args) => this.bindingService.threadContextWithNameFromEvent(...args),
       signalTurnActivity: (...args) => this.signalTurnActivity(...args),

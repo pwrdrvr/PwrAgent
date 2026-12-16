@@ -14,7 +14,7 @@ import type {
   AppServerThreadPlanEntry,
   AppServerThreadReviewEntry,
 } from "@pwragent/shared/contracts/normalized-app-server";
-import type { MessagingBindingRecord } from "@pwragent/messaging-interface";
+import type { MessagingActiveTurnSummary, MessagingBindingRecord } from "@pwragent/messaging-interface";
 import { buildErrorIntent } from "./messaging-renderer.js";
 import { artifactFromPlanEntry, artifactFromReviewEntry } from "./messaging-artifact-renderer.js";
 import { artifactFromMarkdownFileSelection, MessagingMarkdownFileAttachmentSelector } from "./messaging-markdown-file-attachment-selector.js";
@@ -44,6 +44,7 @@ import {
   reviewStartOutcomeForBackendEvent,
   automationRunUpdateForBackendEvent,
   planEntryForBackendEvent,
+  proposesPlanForBackendEvent,
   isThreadStatusIdleEvent,
   assistantDeltaForBackendEvent,
   isUnphasedAssistantMessageEvent,
@@ -69,6 +70,8 @@ export class MessagingBackendEventRouter {
   >();
   private readonly pendingReviewAssistantTextByTurnKey = new Map<string, string>();
   private readonly planArtifactsByTurnKey = new Map<string, AppServerThreadPlanEntry>();
+  /** Turns that proposed a plan; their end reads it from the transcript. */
+  private readonly planProposalTurnKeys = new Set<string>();
   private readonly markdownFileAttachmentSelector =
     new MessagingMarkdownFileAttachmentSelector();
   private readonly pendingTurnFailureHandlersByThreadKey = new Map<
@@ -265,6 +268,7 @@ export class MessagingBackendEventRouter {
     const eventTurnKey = eventTurnId
       ? artifactTurnKey(event.backend, threadId, eventTurnId)
       : undefined;
+    this.notePlanProposal(event, eventTurnKey);
     if (eventTurnKey && isReviewTurnMarkerEvent(event)) {
       rememberBoundedKey(
         this.reviewTurnKeys,
@@ -624,17 +628,9 @@ export class MessagingBackendEventRouter {
       }
       return;
     }
-    const planUpdate = planEntryForBackendEvent(event, this.context.now());
-    if (planUpdate) {
-      const key = artifactTurnKey(event.backend, threadId, planUpdate.turn?.id ?? planUpdate.id);
-      if (planUpdate.steps.length || planUpdate.explanation) this.planArtifactsByTurnKey.set(key, planUpdate);
-      else this.planArtifactsByTurnKey.delete(key);
-    }
+    const plans = await this.plansForTurnEvent(event, threadId, lifecycle, bindings);
     const markdownFileArtifactSelection =
       this.markdownFileAttachmentSelector.selectFromBackendEvent(event);
-    const completedPlan = lifecycle && isTerminalTurnLifecycle(lifecycle)
-      ? this.planArtifactsByTurnKey.get(artifactTurnKey(event.backend, threadId, lifecycle.turnId))
-      : undefined;
     const reviewArtifactToDeliver = completedReviewArtifact ? artifactFromReviewEntry(completedReviewArtifact) : undefined;
     for (const binding of bindings) {
       let activeTurn = this.context.host().getActiveTurn(binding);
@@ -962,13 +958,7 @@ export class MessagingBackendEventRouter {
         }
       }
 
-      if (completedPlan && !automationTurnEvent && !suppressSourceResponse) {
-        await this.context.host().deliverArtifactForBinding({
-          artifact: artifactFromPlanEntry(completedPlan),
-          binding,
-          intentId: `artifact:plan:${completedPlan.turn?.id ?? completedPlan.id}:${binding.id}`,
-        });
-      }
+      if (!automationTurnEvent && !suppressSourceResponse) await this.deliverTurnPlan(plans, binding);
 
       if (
         completedReviewArtifact && reviewArtifactToDeliver
@@ -1067,10 +1057,71 @@ export class MessagingBackendEventRouter {
       this.context.host().privateResponses.completeReply(turnKey);
       this.context.host().forgetAutomationTurn(event.backend, threadId, lifecycle.turnId);
       this.context.host().forgetAgentMessagingOrigin(event.backend, threadId, lifecycle.turnId);
-      this.planArtifactsByTurnKey.delete(artifactTurnKey(event.backend, threadId, lifecycle.turnId));
+      this.forgetTurnPlans(artifactTurnKey(event.backend, threadId, lifecycle.turnId));
     }
   }
+
+  /** A turn that signals a proposed plan reads it from the transcript at its end. */
+  private notePlanProposal(event: AgentEvent, eventTurnKey: string | undefined): void {
+    if (eventTurnKey && proposesPlanForBackendEvent(event)) {
+      rememberBoundedKey(this.planProposalTurnKeys, eventTurnKey, MAX_TRACKED_REVIEW_TURNS);
+    }
+  }
+
+  /**
+   * Tracks the turn's plan updates. At a turn's end, returns its plan, and
+   * the plan still waiting for review when the turn proposed one; at a
+   * turn's start, closes the plan cards it answers or moves past.
+   */
+  private async plansForTurnEvent(
+    event: AgentEvent,
+    threadId: string,
+    lifecycle: MessagingActiveTurnSummary | undefined,
+    bindings: readonly MessagingBindingRecord[],
+  ): Promise<TurnPlans> {
+    const planUpdate = planEntryForBackendEvent(event, this.context.now());
+    if (planUpdate) {
+      const key = artifactTurnKey(event.backend, threadId, planUpdate.turn?.id ?? planUpdate.id);
+      if (planUpdate.steps.length || planUpdate.explanation) this.planArtifactsByTurnKey.set(key, planUpdate);
+      else this.planArtifactsByTurnKey.delete(key);
+    }
+    if (event.notification.method === "turn/started") {
+      // A new turn answers the plan or moves past it, as desktop's card shows.
+      for (const binding of bindings) await this.context.host().closePlanReviews(binding);
+    }
+    if (!lifecycle || !isTerminalTurnLifecycle(lifecycle)) return {};
+    const turnKey = artifactTurnKey(event.backend, threadId, lifecycle.turnId);
+    // Read once for every binding, and only after a turn that proposed one.
+    const proposed = bindings.length > 0 && this.planProposalTurnKeys.has(turnKey)
+      ? await this.context.host().readPendingPlan({
+          backend: event.backend,
+          federationTarget: event.federationTarget,
+          threadId,
+        })
+      : undefined;
+    return { completed: this.planArtifactsByTurnKey.get(turnKey), proposed };
+  }
+
+  /** A proposed plan gets its review card; any other plan is shown as is. */
+  private async deliverTurnPlan(plans: TurnPlans, binding: MessagingBindingRecord): Promise<void> {
+    if (plans.proposed) {
+      await this.context.host().presentPlanReview(plans.proposed, binding);
+    } else if (plans.completed) {
+      await this.context.host().deliverArtifactForBinding({
+        artifact: artifactFromPlanEntry(plans.completed),
+        binding,
+        intentId: `artifact:plan:${plans.completed.turn?.id ?? plans.completed.id}:${binding.id}`,
+      });
+    }
+  }
+
+  private forgetTurnPlans(turnKey: string): void {
+    this.planArtifactsByTurnKey.delete(turnKey);
+    this.planProposalTurnKeys.delete(turnKey);
+  }
 }
+
+type TurnPlans = { completed?: AppServerThreadPlanEntry; proposed?: AppServerThreadPlanEntry };
 
 function guardianReviewForBackendEvent(
   event: AgentEvent,

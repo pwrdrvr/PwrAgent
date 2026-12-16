@@ -36,6 +36,7 @@ export interface MessagingInboundHost {
   readonly presentUnavailableModelPicker: (binding: MessagingBindingRecord, event: MessagingInboundEvent, unavailableModel: string) => Promise<void>;
   readonly handleReviewTextAnswer: (pendingIntent: MessagingPendingIntentRecord, event: MessagingInboundTextEvent) => Promise<boolean>;
   readonly handleQuestionnaireTextAnswer: (pendingIntent: MessagingPendingIntentRecord, event: MessagingInboundTextEvent) => Promise<boolean>;
+  readonly handlePlanReviewTextAnswer: (pendingIntent: MessagingPendingIntentRecord, event: MessagingInboundTextEvent) => Promise<boolean>;
   readonly deliver: (intent: MessagingSurfaceIntent, binding?: MessagingBindingRecord, event?: MessagingInboundEvent, guard?: MessagingDeliveryGuard) => Promise<MessagingDeliveryResult>;
   readonly newIntentId: (prefix: string) => string;
   readonly cycleToolUpdateMode: (binding: MessagingBindingRecord, event: MessagingInboundEvent) => Promise<void>;

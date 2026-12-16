@@ -4,6 +4,19 @@
  * tell an approval from any other reply (Grok's exit_plan_mode reads it).
  */
 
+import type { AppServerCollaborationModeRequest } from "./contracts/agent";
+
+/** The collaboration mode a Plan send, and a Request changes reply, asks the backend for. */
+export const PLAN_COLLABORATION_MODE = {
+  mode: "plan",
+  settings: {
+    developerInstructions: null,
+  },
+} as const satisfies AppServerCollaborationModeRequest;
+
+/** Backends whose turns take Plan: Codex's collaboration mode, Claude's plan permission mode. */
+export const PLAN_MODE_BACKENDS: ReadonlySet<string> = new Set(["codex", "claude"]);
+
 /** The reply Approve sends. */
 export const PLAN_APPROVAL_TEXT = "Implement the plan.";
 

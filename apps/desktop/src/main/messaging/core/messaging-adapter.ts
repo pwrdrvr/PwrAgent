@@ -42,6 +42,7 @@ import type {
   AppServerListSkillsRequest,
   AppServerListSkillsResponse,
   AppServerThreadMessageOrigin,
+  AppServerThreadPlanEntry,
   AppServerThreadStatus,
   HandoffThreadWorkspaceRequest,
   HandoffThreadWorkspaceResponse,
@@ -268,6 +269,15 @@ export type MessagingBackendBridge = {
     turnId: string;
     itemId: string;
   }): Promise<string | undefined>;
+  /**
+   * The proposed plan still waiting on the operator, read from the end of the
+   * thread's transcript with the rules desktop's plan card uses.
+   */
+  readThreadPendingPlan?(request: {
+    backend: AppServerBackendKind;
+    federationTarget?: FederationTarget;
+    threadId: string;
+  }): Promise<AppServerThreadPlanEntry | undefined>;
   resolveAssistantMessageImages?(request: {
     backend: AppServerBackendKind;
     federationTarget?: FederationTarget;

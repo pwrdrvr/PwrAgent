@@ -33,9 +33,13 @@ import type {
   AppServerBackendKind,
   AppServerListSkillsResponse,
   AppServerPendingRequestNotification,
+  AppServerThreadEntry,
   AppServerTurnInputItem,
   HandoffThreadWorkspaceRequest,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import { PLAN_APPROVAL_TEXT, PLAN_COLLABORATION_MODE, planRevisionText } from "@pwragent/shared/plan-review-replies";
+import { pendingPlanProposal } from "@pwragent/shared/plan-review";
+import { derivePlanReviewStates } from "../../renderer/src/features/thread-detail/plan-review";
 import type { BackendSummary, ListBackendsResponse } from "@pwragent/shared/contracts/backend";
 import type { MessagingToolUpdateMode } from "@pwragent/shared/contracts/messaging";
 import type { NavigationSnapshot } from "@pwragent/shared/contracts/navigation";
@@ -31711,6 +31715,285 @@ function buildCallbackEvent(params: {
   };
 }
 
+
+describe("proposed plan review", () => {
+  type QuestionnaireIntent = Extract<MessagingSurfaceIntent, { kind: "questionnaire" }>;
+  const PLAN_MARKDOWN = "## Retry uploads\n1. Add backoff\n2. Cap attempts";
+  const idle = { threadRunning: false, hasPendingRequest: false };
+
+  /**
+   * The owner's transcript. The bridge reads the pending plan from it with
+   * the shared rules, and a reply the conversation starts lands in it as the
+   * user message desktop's plan card reads.
+   */
+  async function createPlanHarness(backend: AppServerBackendKind = "codex") {
+    const entries: AppServerThreadEntry[] = [
+      { type: "message", id: "prompt", role: "user", text: "Plan how to retry uploads." },
+      { type: "plan", id: "plan-1", createdAt: 1, markdown: PLAN_MARKDOWN, steps: [], turn: { id: "turn-1" } },
+    ];
+    const readThreadPendingPlan = vi.fn(async () => pendingPlanProposal(entries));
+    const navigation = buildNavigationSnapshot();
+    navigation.threads[0]!.source = backend;
+    const harness = await createHarness({
+      navigation,
+      listBackends: async (): Promise<ListBackendsResponse> => ({
+        fetchedAt: 1000,
+        backends: [buildBackendSummary(), ...(backend === "codex" ? [] : [buildBackendSummary({ kind: backend })])],
+      }),
+      backendOverrides: { readThreadPendingPlan },
+      startTurn: async (request: StartTurnRequest) => {
+        const text = request.input.map((item) => item.type === "text" ? item.text : "").join("");
+        entries.push({ type: "message", id: `reply-${entries.length}`, role: "user", text });
+        return { backend: request.backend, threadId: request.threadId, turnId: "turn-2" };
+      },
+    });
+    await bindThreadToBackend(harness, backend);
+    harness.delivered.length = 0;
+    return { harness, entries, readThreadPendingPlan, backend };
+  }
+
+  const planItemEvent = (backend: AppServerBackendKind = "codex"): AgentEvent => ({
+    backend,
+    notification: {
+      method: "item/completed",
+      params: { threadId: "thread-1", turnId: "turn-1", item: { id: "plan-1", type: "plan", text: PLAN_MARKDOWN } },
+    },
+  });
+  const turnEvent = (method: "turn/started" | "turn/completed", turnId: string, backend: AppServerBackendKind = "codex"): AgentEvent => ({
+    backend,
+    notification: {
+      method,
+      params: {
+        threadId: "thread-1",
+        turnId,
+        turn: { id: turnId, status: method === "turn/started" ? "inProgress" : "completed", output: [] },
+      },
+    },
+  } as AgentEvent);
+  const planCards = (delivered: MessagingSurfaceIntent[]) =>
+    delivered.filter((intent): intent is QuestionnaireIntent =>
+      intent.kind === "questionnaire" && intent.planReview !== undefined);
+  async function proposePlan(
+    harness: Awaited<ReturnType<typeof createHarness>>,
+    backend: AppServerBackendKind = "codex",
+    proposal: AgentEvent = planItemEvent(backend),
+  ) {
+    await harness.controller.handleBackendEvent(proposal);
+    await harness.controller.handleBackendEvent(turnEvent("turn/completed", "turn-1", backend));
+  }
+  async function clickCard(harness: Awaited<ReturnType<typeof createHarness>>, actionId: string) {
+    const surface = planCards(harness.delivered).at(-1);
+    const pending = await harness.store.findActivePendingIntentForChannel({
+      actorId: "user-1", channel: buildCallbackEvent({ actionId }).channel, now: 1000,
+    });
+    await harness.controller.handleInboundEvent(buildCallbackEvent({
+      actionId,
+      sourceSurface: pending?.surface ?? (surface ? { channel: "telegram", id: `surface:${surface.id}` } : undefined),
+    }));
+  }
+
+  it("shows the plan with Approve and Request changes when its turn ends", async () => {
+    const { harness, readThreadPendingPlan } = await createPlanHarness();
+
+    await proposePlan(harness);
+
+    expect(readThreadPendingPlan).toHaveBeenCalledTimes(1);
+    const artifact = harness.delivered.find((intent) =>
+      intent.kind === "message" && "artifactDelivery" in intent);
+    expect(JSON.stringify(artifact)).toContain("Retry uploads");
+    const [card] = planCards(harness.delivered);
+    expect(card?.planReview).toMatchObject({ planId: "plan-1", stage: "decide", threadId: "thread-1" });
+    expect(messagingQuestionnaireActions(card!).map((action) => action.label))
+      .toEqual(["Approve", "Request changes"]);
+    expect(formatMessagingQuestionnaireText(card!)).toContain("Approve it to start the work");
+  });
+
+  it("reads the transcript only after a turn that proposed a plan", async () => {
+    const { harness, readThreadPendingPlan } = await createPlanHarness();
+
+    await harness.controller.handleBackendEvent(turnEvent("turn/completed", "turn-1"));
+
+    expect(readThreadPendingPlan).not.toHaveBeenCalled();
+    expect(planCards(harness.delivered)).toEqual([]);
+  });
+
+  it("approves with desktop's reply, and desktop's card reads it as approved", async () => {
+    const { harness, entries } = await createPlanHarness();
+    await proposePlan(harness);
+    harness.startTurn.mockClear();
+
+    await clickCard(harness, "plan-review:approve");
+
+    expect(harness.startTurn).toHaveBeenCalledTimes(1);
+    const request = harness.startTurn.mock.calls[0]![0];
+    expect(request.input).toEqual([{ type: "text", text: PLAN_APPROVAL_TEXT }]);
+    expect(request.collaborationMode).toBeUndefined();
+    expect(derivePlanReviewStates(entries, idle).get("plan-1")).toBe("approved");
+    const closed = planCards(harness.delivered).at(-1)!;
+    expect(closed.planReview?.outcome).toBe("approved");
+    expect(messagingQuestionnaireActions(closed)).toEqual([]);
+  });
+
+  it("collects notes for Request changes and revises in Plan mode, which desktop reads as changes requested", async () => {
+    const { harness, entries } = await createPlanHarness();
+    await proposePlan(harness);
+    harness.startTurn.mockClear();
+
+    await clickCard(harness, "plan-review:request-changes");
+    const notesCard = planCards(harness.delivered).at(-1)!;
+    expect(notesCard.planReview?.stage).toBe("notes");
+    expect(formatMessagingQuestionnaireText(notesCard)).toContain("Reply with what should change");
+    expect(harness.startTurn).not.toHaveBeenCalled();
+
+    await harness.controller.handleInboundEvent(buildTextEvent("Keep the retry budget configurable."));
+    await vi.waitFor(() => expect(harness.startTurn).toHaveBeenCalledTimes(1));
+
+    const request = harness.startTurn.mock.calls[0]![0];
+    expect(request.input).toEqual([
+      { type: "text", text: planRevisionText("Keep the retry budget configurable.") },
+    ]);
+    expect(request.collaborationMode).toEqual(PLAN_COLLABORATION_MODE);
+    expect(derivePlanReviewStates(entries, idle).get("plan-1")).toBe("changes-requested");
+    expect(planCards(harness.delivered).at(-1)?.planReview?.outcome).toBe("changes-requested");
+  });
+
+  it("offers Grok's plan from its exit_plan_mode call and revises without Plan mode", async () => {
+    const { harness, entries } = await createPlanHarness("acp:grok");
+    // Grok's plan lives in the transcript; its live call only says it proposed one.
+    await proposePlan(harness, "acp:grok", {
+      backend: "acp:grok",
+      notification: {
+        method: "item/completed",
+        params: {
+          threadId: "thread-1",
+          turnId: "turn-1",
+          item: { id: "call-exit", type: "commandExecution", status: "completed", proposesPlan: true },
+        },
+      },
+    } as AgentEvent);
+    expect(planCards(harness.delivered)).toHaveLength(1);
+    harness.startTurn.mockClear();
+
+    await clickCard(harness, "plan-review:request-changes");
+    await harness.controller.handleInboundEvent(buildTextEvent("Drop step two."));
+    await vi.waitFor(() => expect(harness.startTurn).toHaveBeenCalledTimes(1));
+
+    expect(harness.startTurn.mock.calls[0]![0].collaborationMode).toBeUndefined();
+    expect(derivePlanReviewStates(entries, idle).get("plan-1")).toBe("changes-requested");
+  });
+
+  it("goes Back from notes to the decision without sending anything", async () => {
+    const { harness } = await createPlanHarness();
+    await proposePlan(harness);
+    harness.startTurn.mockClear();
+
+    await clickCard(harness, "plan-review:request-changes");
+    await clickCard(harness, "plan-review:back");
+
+    expect(planCards(harness.delivered).at(-1)?.planReview?.stage).toBe("decide");
+    expect(harness.startTurn).not.toHaveBeenCalled();
+  });
+
+  it("passes any other reply to the thread as an ordinary message", async () => {
+    const { harness, entries } = await createPlanHarness();
+    await proposePlan(harness);
+    harness.startTurn.mockClear();
+
+    await harness.controller.handleInboundEvent(buildTextEvent("hmm"));
+    await vi.waitFor(() => expect(harness.startTurn).toHaveBeenCalledTimes(1));
+
+    expect(harness.startTurn.mock.calls[0]![0].input)
+      .toEqual([expect.objectContaining({ type: "text", text: "hmm" })]);
+    expect(harness.delivered.some((intent) =>
+      intent.kind === "confirmation" && intent.title === "Choose an option")).toBe(false);
+    expect(derivePlanReviewStates(entries, idle).get("plan-1")).toBe("none");
+  });
+
+  it("closes the card when a new turn starts on the thread", async () => {
+    const { harness } = await createPlanHarness();
+    await proposePlan(harness);
+
+    await harness.controller.handleBackendEvent(turnEvent("turn/started", "turn-2"));
+
+    expect(planCards(harness.delivered).at(-1)?.planReview?.outcome).toBe("closed");
+    expect(await harness.store.findActivePendingIntentForChannel({
+      actorId: "user-1", channel: buildTextEvent("").channel, now: 1000,
+    })).toBeUndefined();
+  });
+
+  it("keeps the card when the transcript cannot be read, so Approve can be retried", async () => {
+    const { harness, readThreadPendingPlan } = await createPlanHarness();
+    await proposePlan(harness);
+    harness.startTurn.mockClear();
+    readThreadPendingPlan.mockRejectedValueOnce(new Error("The owning instance is offline."));
+
+    await clickCard(harness, "plan-review:approve");
+
+    expect(harness.startTurn).not.toHaveBeenCalled();
+    expect(harness.delivered.at(-1)).toMatchObject({ kind: "error", title: "Plan reply could not be sent" });
+    expect(planCards(harness.delivered).at(-1)?.planReview?.outcome).toBeUndefined();
+
+    await clickCard(harness, "plan-review:approve");
+    expect(harness.startTurn).toHaveBeenCalledTimes(1);
+  });
+
+  it("never answers a plan someone already answered elsewhere", async () => {
+    const { harness, entries } = await createPlanHarness();
+    await proposePlan(harness);
+    // Desktop approved it while this process missed the turn start.
+    entries.push({ type: "message", id: "desktop-reply", role: "user", text: PLAN_APPROVAL_TEXT });
+    harness.startTurn.mockClear();
+
+    await clickCard(harness, "plan-review:approve");
+
+    expect(harness.startTurn).not.toHaveBeenCalled();
+    expect(planCards(harness.delivered).at(-1)?.planReview?.outcome).toBe("closed");
+  });
+
+  it("never lets an old card's button answer a newer plan", async () => {
+    const { harness, entries } = await createPlanHarness();
+    await proposePlan(harness);
+    const oldCard = await harness.store.findActivePendingIntentForChannel({
+      actorId: "user-1", channel: buildCallbackEvent({ actionId: "plan-review:approve" }).channel, now: 1000,
+    });
+    expect(oldCard?.surface).toBeDefined();
+    // The operator revised from desktop, and the next turn proposed plan-2.
+    entries.push({ type: "message", id: "desktop-revision", role: "user", text: planRevisionText("Smaller steps.") });
+    await harness.controller.handleBackendEvent(turnEvent("turn/started", "turn-2"));
+    entries.push({ type: "plan", id: "plan-2", createdAt: 2, markdown: PLAN_MARKDOWN, steps: [], turn: { id: "turn-2" } });
+    await harness.controller.handleBackendEvent({
+      backend: "codex",
+      notification: {
+        method: "item/completed",
+        params: { threadId: "thread-1", turnId: "turn-2", item: { id: "plan-2", type: "plan", text: PLAN_MARKDOWN } },
+      },
+    });
+    await harness.controller.handleBackendEvent(turnEvent("turn/completed", "turn-2"));
+    expect(planCards(harness.delivered).at(-1)?.planReview?.planId).toBe("plan-2");
+    harness.startTurn.mockClear();
+
+    await harness.controller.handleInboundEvent(buildCallbackEvent({
+      actionId: "plan-review:approve",
+      sourceSurface: oldCard!.surface,
+    }));
+
+    expect(harness.startTurn).not.toHaveBeenCalled();
+    expect(derivePlanReviewStates(entries, idle).get("plan-2")).toBe("pending");
+  });
+
+  it("sends one approval when Approve is tapped twice at once", async () => {
+    const { harness } = await createPlanHarness();
+    await proposePlan(harness);
+    harness.startTurn.mockClear();
+
+    await Promise.all([
+      clickCard(harness, "plan-review:approve"),
+      clickCard(harness, "plan-review:approve"),
+    ]);
+
+    expect(harness.startTurn).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe("automation messaging targets", () => {
   it.each(["telegram", "discord", "slack", "mattermost", "feishu", "line"] as const)(

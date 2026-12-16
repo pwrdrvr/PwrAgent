@@ -421,10 +421,11 @@ export class MessagingOutboundDelivery {
   ): Promise<MessagingDeliveryResult> {
     if (binding && shouldFlushToolUpdatesBeforeIntent(intent)) {
       await this.context.flushToolUpdatesForBinding(binding, { clear: false });
-      // A question asked without pausing the turn leaves the agent working.
+      // A question asked without pausing the turn leaves the agent working,
+      // and a plan card is shown after its turn ended.
       if (
         intent.kind === "approval"
-        || (intent.kind === "questionnaire" && !intent.asyncReply)
+        || (intent.kind === "questionnaire" && !intent.asyncReply && !intent.planReview)
       ) {
         await this.context.markWorkingCardWaiting(binding);
       }
