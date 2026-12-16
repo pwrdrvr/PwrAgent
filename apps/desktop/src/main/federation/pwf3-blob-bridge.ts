@@ -1,3 +1,4 @@
+import { Pwf3CoreFeature } from "@pwragent/shared/contracts/pwf3";
 import { BlobReceiver, blobFrame, blobFrames, type OpenStage } from "@pwragent/federation/pwf3-streams/bulk-blob";
 import type { Options, Session } from "@pwragent/federation/pwf3-transport/session";
 
@@ -8,12 +9,15 @@ interface Pending {
 
 export class BlobBridge {
   private readonly incoming = new WeakMap<Session, Map<number, { receiver: BlobReceiver; dispose(): void }>>();
+  // Stop-and-wait leaves at most one reply in flight per cancelled stream.
+  private readonly cancelled = new WeakMap<Session, Set<number>>();
   private readonly outgoing = new WeakMap<Session, Map<number, Pending>>();
 
   constructor(private readonly open: (session: Session, streamId: number) => OpenStage) {}
 
   readonly handle: Options["handle"] = async (frame, signal, session) => {
     const { streamId, frameType } = frame;
+    if ((frameType === 3 || frameType === 5) && this.cancelled.get(session)?.delete(streamId)) return;
     const pending = this.outgoing.get(session)?.get(streamId);
     if (pending && frameType === 5) return pending.reject(new Error("Blob aborted"));
     if (frameType === 3) {
@@ -24,6 +28,13 @@ export class BlobBridge {
     this.incoming.set(session, streams);
     let entry = streams.get(streamId);
     if (!entry) {
+      // An abort may cross the final barrier ACK after the stage was committed.
+      if (frameType === 5) return;
+      if (frameType === 1 && frame.payload.length === 48 && !(session.features & Pwf3CoreFeature.CORE_BULK_RESUME)
+        && Buffer.from(frame.payload).readBigUInt64BE(8) !== 0n) {
+        session.send(blobFrame(streamId, 5));
+        return;
+      }
       if (frameType !== 1 || streams.size >= 8) throw new Error("Invalid blob stream");
       const receiver = new BlobReceiver(this.open(session, streamId));
       const abort = () => {
@@ -43,16 +54,26 @@ export class BlobBridge {
   };
 
   async push(session: Session, streamId: number, bytes: Uint8Array, signal: AbortSignal, start = 0) {
+    signal.throwIfAborted();
+    if (start && !(session.features & Pwf3CoreFeature.CORE_BULK_RESUME)) throw new Error("Blob resume not negotiated");
+    const cancelled = this.cancelled.get(session) ?? new Set<number>();
+    this.cancelled.set(session, cancelled);
     const streams = this.outgoing.get(session) ?? new Map<number, Pending>();
     this.outgoing.set(session, streams);
-    if (streams.has(streamId) || streams.size >= 8) throw new Error("Blob stream busy");
+    if (cancelled.has(streamId) || streams.has(streamId) || streams.size >= 8
+      || streams.size + cancelled.size >= 128) throw new Error("Blob stream busy");
     let offset = start;
+    let opened = false;
+    let remoteAbort = false;
     try {
       for (const frame of blobFrames(streamId, bytes, start)) {
         signal.throwIfAborted();
         if (frame.frameType === 2) offset += frame.payload.length - 8;
         await new Promise<void>((resolve, reject) => {
-          const abort = () => finish(new Error("Blob transfer interrupted"));
+          const abort = () => {
+            cancelled.add(streamId);
+            finish(new Error("Blob transfer interrupted"));
+          };
           const timer = setTimeout(abort, 30000);
           function finish(error?: Error) {
             clearTimeout(timer);
@@ -62,7 +83,10 @@ export class BlobBridge {
           }
           signal.addEventListener("abort", abort, { once: true });
           streams.set(streamId, {
-            reject: finish,
+            reject(error) {
+              remoteAbort = true;
+              finish(error);
+            },
             accept(payload) {
               if (payload.length !== 8 || Buffer.from(payload).readBigUInt64BE() !== BigInt(offset)) {
                 return finish(new Error("Invalid blob offset"));
@@ -70,11 +94,12 @@ export class BlobBridge {
               finish();
             },
           });
+          opened = true;
           session.send(frame);
         });
       }
     } catch (error) {
-      session.send(blobFrame(streamId, 5));
+      if (opened && !remoteAbort) session.send(blobFrame(streamId, 5));
       throw error;
     } finally {
       streams.delete(streamId);

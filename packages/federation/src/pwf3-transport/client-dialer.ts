@@ -25,8 +25,13 @@ export function carrierUrl(endpoint: string, securePairing: boolean) {
 export async function dial(options: DialOptions, signal: AbortSignal) {
   signal.throwIfAborted();
   const { pin } = options;
-  const scopes = pinnedScopes(pin, options.pins()) & options.scopes & pin.scopes;
-  if (!scopes || pin.revoked) throw new Error("Untrusted federation peer");
+  let scopes: bigint;
+  try {
+    scopes = pinnedScopes(pin, options.pins()) & options.scopes & pin.scopes;
+  } catch (cause) {
+    throw new Error("Unexpected federation auth response (untrusted PWF3 peer)", { cause });
+  }
+  if (!scopes || pin.revoked) throw new Error("Unexpected federation auth response (PWF3 grant denied)");
   const url = carrierUrl(options.endpoint, options.securePairing);
   return new Promise<{ session: Session; closed: Promise<void> } | undefined>((resolve, reject) => {
     const socket = new WebSocket(url, subprotocol, {
@@ -36,11 +41,14 @@ export async function dial(options: DialOptions, signal: AbortSignal) {
     const abort = () => socket.terminate();
     const timer = setTimeout(abort, 15000);
     signal.addEventListener("abort", abort, { once: true });
-    const closed = new Promise<void>(finish => socket.once("close", () => {
+    const closed = new Promise<void>(finish => socket.once("close", code => {
       clearTimeout(timer);
       signal.removeEventListener("abort", abort);
       unsubscribe?.();
-      reject(new Error("Unexpected federation auth response (PWF3 handshake closed)"));
+      // bindSocket maps protocol and policy rejection to 1003 and 1008.
+      reject(new Error(code === 1003 || code === 1008
+        ? "Unexpected federation auth response (PWF3 handshake rejected)"
+        : "PWF3 transport closed during handshake"));
       finish();
     }));
     let missingProtocol = false;
@@ -51,7 +59,9 @@ export async function dial(options: DialOptions, signal: AbortSignal) {
     });
     socket.once("unexpected-response", (_, response) => {
       if (!signal.aborted && (response.statusCode === 404 || response.statusCode === 426)) resolve(undefined);
-      else reject(new Error("Unexpected federation auth response (PWF3 upgrade refused)"));
+      else if (response.statusCode === 401 || response.statusCode === 403) {
+        reject(new Error("Unexpected federation auth response (PWF3 upgrade refused)"));
+      } else reject(new Error("PWF3 upgrade failed (HTTP " + response.statusCode + ")"));
       response.destroy();
       abort();
     });
@@ -73,6 +83,13 @@ export async function dial(options: DialOptions, signal: AbortSignal) {
             resolve({ session: active, closed });
           },
         }, pin);
+        // Session verifies ServerAccept synchronously. Preserve an explicit
+        // authentication failure even if the peer never echoes our close code.
+        socket.once("message", () => {
+          if (!signal.aborted && socket.readyState === WebSocket.CLOSING) {
+            reject(new Error("Unexpected federation auth response (invalid PWF3 ServerAccept)"));
+          }
+        });
         unsubscribe = options.subscribePins(() => session.refresh());
       } catch (error) {
         reject(error);

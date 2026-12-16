@@ -14,6 +14,21 @@ const ceiling = 1n | 64n | 128n | 512n;
 type Settings = Pick<DesktopSettingsService, "readSecretStorageState" | "getOrCreateFederationIdentityKeyPair">;
 type Handler = Options["handle"];
 
+export function pairingAuthorities(bound: string, advertised: readonly string[]) {
+  const hosts = new Set<string>();
+  for (const endpoint of [bound, ...advertised]) {
+    try {
+      const url = new URL(endpoint);
+      if (!["ws:", "wss:", "http:", "https:"].includes(url.protocol)
+        || ["0.0.0.0", "[::]"].includes(url.hostname) || url.port === "0") continue;
+      hosts.add(url.host);
+    } catch {
+      // Unparseable addresses cannot authorize a Host header.
+    }
+  }
+  return [...hosts];
+}
+
 export function gatewayPin(id: string, pem: string): Pin {
   const key = createPublicKey(pem);
   if (key.asymmetricKeyType !== "ed25519") throw new Error("Expected Ed25519 gateway");
@@ -46,8 +61,6 @@ export class ProductionPolicy {
   setPwf3RpcDelegate(handler: Handler) {
     return this.registerPwf3LaneHandler(2, handler);
   }
-
-  get connectedHandlers() { return this.handlers.has(2); }
 
   private updateGrant?: (peer: string, scopes: bigint | undefined) => void;
 
