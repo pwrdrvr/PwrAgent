@@ -33,6 +33,7 @@ type Observe = (actor: WorkflowActor, node: Wait) => Promise<WorkflowObservation
 
 export class WorkflowService {
   private stopped = false;
+  private previewTail?: { started: boolean; result: Promise<DreamingResult> };
   private readonly active = new Map<string, WorkflowEngine>();
   private readonly terminals = new Map<string, Set<TerminalListener>>();
   private unsubscribeTerminals?: () => void;
@@ -74,19 +75,38 @@ export class WorkflowService {
     };
   }
 
+  private async previewDreaming(): Promise<DreamingResult> {
+    const savings = this.store.savings();
+    const result = await readDreaming(savings, true);
+    const batch = await dreamingBatch(this.host, savings, Date.now(), AbortSignal.timeout(30_000), result.preview!.candidates);
+    const candidates = batch.map(item => "rule" in item ? {
+      slug: draftRule(item.rule)!.replaceAll("**", ""), source: item.source, runs: item.runs, tokens: 0, micros: 0,
+    } : item);
+    return { ...result, preview: { candidates, estimatedUsd: batch.length / 1000,
+      sampled: result.preview!.sampled || batch.some(item => "rule" in item) } };
+  }
+
   async dreaming(request: DreamingRequest, readTodo: (id: string) => ThreadTodo | undefined): Promise<DreamingResult> {
     workflowCheck(!this.stopped, "owner stopped");
+    if (request.action === "preview") {
+      // Serialize the entire preview, including provider reads after the
+      // savings worker exits. Late callers share the next fresh snapshot.
+      const tail = this.previewTail;
+      if (tail && !tail.started) return structuredClone(await tail.result);
+      const start = () => {
+        scan.started = true;
+        workflowCheck(!this.stopped, "owner stopped");
+        return this.previewDreaming();
+      };
+      const result = (tail?.result ?? Promise.resolve()).then(start, start).finally(() => {
+        if (this.previewTail === scan) this.previewTail = undefined;
+      });
+      const scan = { started: false, result };
+      this.previewTail = scan;
+      return result;
+    }
     const savings = this.store.savings();
     if (request.action === "status") return readDreaming(savings);
-    if (request.action === "preview") {
-      const result = await readDreaming(savings, true);
-      const batch = await dreamingBatch(this.host, savings, Date.now(), AbortSignal.timeout(30_000), result.preview!.candidates);
-      const candidates = batch.map(item => "rule" in item ? {
-        slug: draftRule(item.rule)!.replaceAll("**", ""), source: item.source, runs: item.runs, tokens: 0, micros: 0,
-      } : item);
-      return { ...result, preview: { candidates, estimatedUsd: batch.length / 1000,
-        sampled: result.preview!.sampled || batch.some(item => "rule" in item) } };
-    }
     workflowCheck(request.action === "run" || request.action === "test" || request.action === "track", "action");
     const { backend, threadId } = request.actor;
     workflowCheck(isAppServerBackendKind(backend) && typeof threadId === "string" && threadId.length > 0, "agent");

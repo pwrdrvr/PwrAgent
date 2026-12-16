@@ -28,26 +28,38 @@ export async function scanCorrections(host: DesktopBackendRegistry, ledger: Ledg
     if (source) source.items.push(...review.items.slice(0, 32));
   }
 
-  // One recent page per local thread, no archive, accounting, listing, or
-  // selected-thread enrichment. Review-only sources need no transcript read.
+  // Freeze the sample before starting provider reads. An isolated project
+  // cannot meet the two-thread threshold, even with many turns in one thread.
   const rows: ReturnType<typeof correctionSignals> = [];
-  const queue = sources.values();
+  const projects = new Map<string, number>();
+  const sample = [];
   let remaining = 24;
-  async function worker() {
-    for (const { backend, threadId, items, usage } of queue) {
-      signal.throwIfAborted();
-      if (!items.length && remaining <= 0) continue;
-      const actor = { backend, threadId };
-      const summary = host.getCachedThreadSummary(actor);
-      if (!summary || summary.linkedDirectories.length > 1) continue;
-      const root = summary.linkedDirectories[0]?.path;
-      if (!root && !summary.projectKey) continue;
-      const project = root ? "repo:" + root : "project:" + summary.projectKey;
-      const source = { ...actor, project, repo: !!root };
-      if (items.length) rows.push(...correctionSignals(source, [], items, now));
-      if (!usage || remaining <= 0) continue;
+  for (const { backend, threadId, items, usage } of sources.values()) {
+    signal.throwIfAborted();
+    if (!items.length && remaining <= 0) continue;
+    const summary = host.getCachedThreadSummary({ backend, threadId });
+    if (!summary || summary.linkedDirectories.length > 1) continue;
+    const root = summary.linkedDirectories[0]?.path;
+    if (!root && !summary.projectKey) continue;
+    const project = root ? "repo:" + root : "project:" + summary.projectKey;
+    const source = { backend, threadId, project, repo: !!root };
+    const evidence = items.length ? correctionSignals(source, [], items, now) : [];
+    const replay = usage && remaining > 0;
+    if (!replay && !evidence.length) continue;
+    projects.set(project, (projects.get(project) ?? 0) + 1);
+    rows.push(...evidence);
+    if (replay) {
       remaining--;
-      const entries = await host.readDreamingEntries(actor).catch(() => undefined);
+      sample.push(source);
+    }
+  }
+
+  const queue = sample.filter(source => projects.get(source.project)! >= 2).values();
+  async function worker() {
+    for (const source of queue) {
+      signal.throwIfAborted();
+      const { backend, threadId } = source;
+      const entries = await host.readDreamingEntries({ backend, threadId }).catch(() => undefined);
       if (entries) rows.push(...correctionSignals(source, entries, [], now));
     }
   }

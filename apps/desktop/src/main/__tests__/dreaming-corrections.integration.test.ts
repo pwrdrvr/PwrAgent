@@ -70,6 +70,7 @@ it("mines local corrections once, with one capped decision and only human-review
     },
   } as unknown as DesktopBackendRegistry;
   Object.setPrototypeOf(host, DesktopBackendRegistry.prototype);
+  const replays = vi.spyOn(host, "readDreamingEntries");
   const scripts = new ScriptRegistry(new ScriptStore(db), new ScriptFileStore(tempDir), builtinScripts, compileScript);
   const service = new WorkflowService(host, async () => { throw new Error(); }, () => false, String, store,
     new ScriptService(host, scripts));
@@ -82,9 +83,36 @@ it("mines local corrections once, with one capped decision and only human-review
       if (id === ids[0]) {
         const single = await service.dreaming({ action: "preview" }, () => undefined);
         expect(single.preview).toMatchObject({ candidates: [], estimatedUsd: 0 });
+        expect.soft(replays).not.toHaveBeenCalled();
+        replays.mockClear();
       }
     }
-    const preview = await service.dreaming({ action: "preview" }, () => undefined);
+    const inspect = () => service.dreaming({ action: "preview" }, () => undefined);
+    const [preview, concurrent] = await Promise.all([inspect(), inspect()]);
+    expect.soft(replays).toHaveBeenCalledTimes(2);
+    expect(concurrent).toEqual(preview);
+    expect(concurrent.preview).not.toBe(preview.preview);
+    replays.mockClear();
+    // Requests arriving after sampling starts need a fresh snapshot. Hold
+    // one replay open while two separate requests join the next preview.
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    replays.mockImplementationOnce(async () => {
+      started.resolve();
+      await release.promise;
+      return [];
+    });
+    const first = inspect();
+    await started.promise;
+    const late = inspect();
+    await Promise.resolve();
+    const last = inspect();
+    release.resolve();
+    expect((await first).preview?.candidates).toEqual([]);
+    expect((await late).preview).toEqual(preview.preview);
+    expect((await last).preview).toEqual(preview.preview);
+    expect(replays).toHaveBeenCalledTimes(4);
+    replays.mockClear();
     expect(preview.preview).toMatchObject({ estimatedUsd: 0.002, candidates: [{ source: "correction" }, { source: "correction" }] });
     expect(calls).toHaveLength(0);
     expect(db.getMeta("unexpected.import")).toBeUndefined();
@@ -94,6 +122,7 @@ it("mines local corrections once, with one capped decision and only human-review
       expect(await terminal.promise).toMatchObject({ exit: "review_ready", micros: 2000 });
     });
     expect(calls).toEqual(["decisions_invoke", "add_todo", "add_todo"]);
+    expect(replays).toHaveBeenCalledTimes(2);
     const cards = todos.list();
     expect(cards).toHaveLength(2);
     expect(JSON.stringify(cards)).not.toMatch(/private|No, /i);
@@ -160,4 +189,29 @@ it("skips cold and ambiguous projects and never opens a review-only replay", asy
     expect.soft(candidates.length).toBe(Number(!!summary && !summary.linkedDirectories.length));
     expect.soft(readThread).not.toHaveBeenCalled();
   }
+});
+
+it("skips singleton projects but keeps a corroborating review outside the replay sample", async () => {
+  const now = Date.now();
+  const threads = Array.from({ length: 25 }, (_, i) => ({ backend: "codex", threadId: "t" + i }));
+  const ledger = {
+    correctionSources: () => ({ threads, reviews: [{ ...threads[24], items: [
+      { id: "r", status: "declined", resolution: { actor: "user", at: now, note: "Prefer pnpm." } },
+    ] }] }),
+    correctionOutcomes: () => [],
+  } as unknown as ReturnType<WorkflowGraphStore["savings"]>;
+  const read = vi.fn(async () => [
+    { type: "message", id: "a", role: "assistant", createdAt: now },
+    { type: "message", id: "u", role: "user", text: "Prefer pnpm.", createdAt: now },
+  ]);
+  const host = {
+    getCachedThreadSummary: ({ threadId }: { threadId: string }) => ({
+      linkedDirectories: [], projectKey: threadId === "t24" ? "t0" : threadId,
+    }),
+    readDreamingEntries: read,
+  } as unknown as DesktopBackendRegistry;
+  const result = await scanCorrections(host, ledger, now, new AbortController().signal);
+  expect(result).toMatchObject([{ runs: 2, declined: 1 }]);
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(read).toHaveBeenCalledWith(threads[0]);
 });

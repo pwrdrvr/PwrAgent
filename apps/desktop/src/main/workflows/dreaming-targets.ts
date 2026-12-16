@@ -18,8 +18,9 @@ export function safeTarget(file: string) {
 
 // Match scripts/check-agent-instructions-size.mjs, including overrides.
 // Memoize each directory's inherited bytes for sibling and deep chains.
-export function fitsGuidance(sizes: Record<string, number>) {
-  if ((sizes["AGENTS.md"] ?? 0) > 24 * 1024 || (sizes["apps/desktop/AGENTS.md"] ?? 0) > 16 * 1024) return false;
+export function guidanceHeadroom(sizes: Record<string, number>) {
+  if ((sizes["apps/desktop/AGENTS.md"] ?? 0) > 16 * 1024) return -1;
+  let remaining = 24 * 1024 - (sizes["AGENTS.md"] ?? 0);
   const totals = new Map<string, number>();
   function count(dir: string): number {
     const cached = totals.get(dir);
@@ -29,7 +30,13 @@ export function fitsGuidance(sizes: Record<string, number>) {
     totals.set(dir, total);
     return total;
   }
-  return Object.keys(sizes).every(file => count(file.slice(0, file.lastIndexOf("/") + 1)) <= 32 * 1024);
+  for (const file of Object.keys(sizes)) {
+    const room = 32 * 1024 - count(file.slice(0, file.lastIndexOf("/") + 1));
+    if (room < 0) return -1;
+    // A root override excludes AGENTS.md from every effective chain.
+    if (sizes["AGENTS.override.md"] === undefined) remaining = Math.min(remaining, room);
+  }
+  return remaining;
 }
 
 export async function validSkill(text: string, name: string) {
@@ -61,7 +68,9 @@ async function inspect(root: string, file: string) {
   throw new Error("Directory target");
 }
 
-async function guidanceBudget(root: string, extra: number, signal: AbortSignal) {
+async function guidanceBudget(root: string, signal: AbortSignal) {
+  const rootSize = await inspect(root, "AGENTS.md");
+  if (rootSize !== undefined && rootSize >= 24576) return;
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)));
   const { stdout } = await runGitCommand(root, ["ls-files", "--cached", "--others", "--exclude-standard", "-z", "--",
     "AGENTS.md", "AGENTS.override.md", ":(glob)**/AGENTS.md", ":(glob)**/AGENTS.override.md"], {
@@ -69,21 +78,64 @@ async function guidanceBudget(root: string, extra: number, signal: AbortSignal) 
   });
   const files = new Set(stdout.split("\0").filter(Boolean));
   files.add("AGENTS.md");
-  if (files.size > 128) return false;
+  if (files.size > 128) return;
   const sizes: Record<string, number> = {};
   for (const file of files) {
     signal.throwIfAborted();
-    if (file.split("/").length > 32) return false;
-    const size = await inspect(root, file);
+    if (file.split("/").length > 32) return;
+    const size = file === "AGENTS.md" ? rootSize : await inspect(root, file);
     if (size !== undefined) sizes[file] = size;
   }
-  sizes["AGENTS.md"] = (sizes["AGENTS.md"] ?? 0) + extra;
-  return fitsGuidance(sizes);
+  return { existing: sizes["AGENTS.md"] !== undefined, remaining: guidanceHeadroom(sizes) };
+}
+
+async function linkedDocs(root: string) {
+  const size = await inspect(root, "AGENTS.md");
+  if (!size || size > 24576) return;
+  const guidance = await readFile(path.join(root, "AGENTS.md"), "utf8");
+  const first = new Map<string, { file: string; index: number }>();
+  for (const match of guidance.matchAll(/\]\((docs\/[a-z0-9-]+\.md)\)/g)) {
+    const file = match[1]!;
+    for (const word of file.slice(5, -3).split("-")) {
+      if (!first.has(word)) first.set(word, { file, index: match.index });
+    }
+  }
+  return (rule: string) => {
+    let earliest: { file: string; index: number } | undefined;
+    for (const word of rule.toLowerCase().split(/\W+/)) {
+      const link = first.get(word);
+      if (link && (!earliest || link.index < earliest.index)) earliest = link;
+    }
+    return earliest?.file;
+  };
+}
+
+// Share successful and failed reads only for this batch. A later run must
+// revalidate the filesystem and the Agent's instruction delivery mode.
+function perRoot<T>(read: (root: string) => Promise<T>) {
+  const pending = new Map<string, Promise<T>>();
+  return (root: string) => {
+    let result = pending.get(root);
+    if (!result) {
+      result = read(root);
+      pending.set(root, result);
+    }
+    return result;
+  };
+}
+
+function targetReads(host: DesktopBackendRegistry, actor: WorkflowActor, signal: AbortSignal) {
+  let agent: ReturnType<DesktopBackendRegistry["getThreadAgentMetadata"]> | undefined;
+  return {
+    budget: perRoot(root => guidanceBudget(root, signal)),
+    docs: perRoot(linkedDocs),
+    agent: () => agent ??= host.getThreadAgentMetadata(actor),
+  };
 }
 
 type Proposal = CorrectionCluster & { choice: CorrectionTarget };
 
-async function preview(p: Proposal, host: DesktopBackendRegistry, actor: WorkflowActor, signal: AbortSignal) {
+async function preview(p: Proposal, host: DesktopBackendRegistry, reads: ReturnType<typeof targetReads>) {
   const rule = draftRule(p.rule);
   if (!correctionTargets.includes(p.choice) || !rule
     || !/^correction-[a-f0-9]{64}$/.test(p.key) || p.runs < 2 || p.citations.length < 2) return;
@@ -103,25 +155,22 @@ async function preview(p: Proposal, host: DesktopBackendRegistry, actor: Workflo
     if (!root) return;
   }
   switch (p.choice) {
-    case "repo_guidance":
+    case "repo_guidance": {
       file = "AGENTS.md";
-      existing = await inspect(root!, file) !== undefined;
-      if (!await guidanceBudget(root!, Buffer.byteLength(text + "\n"), signal)) return;
+      const budget = await reads.budget(root!);
+      if (!budget || Buffer.byteLength(text + "\n") > budget.remaining) return;
+      existing = budget.existing;
       break;
+    }
     case "repo_doc": {
-      const size = await inspect(root!, "AGENTS.md");
-      if (!size || size > 24576) return;
-      const guidance = await readFile(path.join(root!, "AGENTS.md"), "utf8");
-      const links = [...guidance.matchAll(/\]\((docs\/[a-z0-9-]+\.md)\)/g)];
-      const words = new Set(rule.toLowerCase().split(/\W+/));
-      const linked = links.find(match => match[1]!.slice(5, -3).split("-").some(word => words.has(word)))?.[1];
+      const linked = (await reads.docs(root!))?.(rule);
       if (!linked || !safeTarget(linked) || await inspect(root!, linked) === undefined) return;
       file = linked;
       existing = true;
       break;
     }
     case "agent_instructions": {
-      const agent = await host.getThreadAgentMetadata(actor);
+      const agent = await reads.agent();
       if (!agent || agent.instructionsDelivery === "workspace-file") return;
       file = "agent.instructions";
       existing = true;
@@ -161,10 +210,11 @@ export async function correctionCards(output: unknown, host: DesktopBackendRegis
   const { proposals } = workflowObject(output);
   const cards = [];
   if (Array.isArray(proposals)) {
+    const reads = targetReads(host, actor, signal);
     for (const proposal of proposals) {
       if (proposal.source !== "correction") continue;
       signal.throwIfAborted();
-      const card = await preview(proposal, host, actor, signal).catch(() => undefined);
+      const card = await preview(proposal, host, reads).catch(() => undefined);
       if (card) cards.push(card);
     }
   }

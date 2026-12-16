@@ -1,19 +1,31 @@
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { correctionTargets } from "@pwragent/shared/dreaming-corrections";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
-import { correctionCards, fitsGuidance, safeTarget, validSkill } from "../workflows/dreaming-targets";
+import { runGitCommand } from "../app-server/git-executable";
+import { correctionCards, guidanceHeadroom, safeTarget, validSkill } from "../workflows/dreaming-targets";
 
 it("enforces byte limits on every guidance chain, counting overrides in place of sibling files", () => {
   fc.assert(fc.property(fc.integer({ min: -5, max: 5 }), delta => {
     const sizes = { "AGENTS.md": 24000, "src/AGENTS.md": 1, "src/AGENTS.override.md": 8768 + delta };
-    expect(fitsGuidance(sizes)).toBe(delta <= 0);
-    expect(fitsGuidance({ "AGENTS.md": 24576 + delta })).toBe(delta <= 0);
-    expect(fitsGuidance({ "apps/desktop/AGENTS.md": 16384 + delta })).toBe(delta <= 0);
+    expect(guidanceHeadroom(sizes) >= 0).toBe(delta <= 0);
+    expect(guidanceHeadroom({ "AGENTS.md": 24576 + delta }) >= 0).toBe(delta <= 0);
+    expect(guidanceHeadroom({ "apps/desktop/AGENTS.md": 16384 + delta }) >= 0).toBe(delta <= 0);
   }));
+});
+
+it("computes the root patch budget for every chain, including a shadowed root", () => {
+  fc.assert(fc.property(fc.integer({ min: 0, max: 24576 }), fc.integer({ min: 0, max: 32768 }),
+    fc.integer({ min: 0, max: 1024 }), fc.boolean(), (root, child, extra, override) => {
+      const sizes = { "AGENTS.md": root, "src/AGENTS.md": child, "src/sub/AGENTS.md": 100,
+        ...(override ? { "AGENTS.override.md": 1234 } : {}) };
+      const fits = root + extra <= 24576 && (override ? 1234 : root + extra) + child + 100 <= 32768;
+      expect(extra <= guidanceHeadroom(sizes)).toBe(fits);
+    }));
 });
 
 it("confines every generated target to the approved path grammar", () => {
@@ -47,7 +59,70 @@ it("rejects sensitive target names and nested skills", () => {
   }
 });
 
-vi.mock("../app-server/git-executable", () => ({ runGitCommand: async () => ({ stdout: "AGENTS.md\0" }) }));
+vi.mock("../app-server/git-executable", () => ({ runGitCommand: vi.fn(async () => ({ stdout: "AGENTS.md\0" })) }));
+vi.mock("node:fs/promises", async importOriginal => {
+  const fs = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...fs, readFile: vi.fn(fs.readFile) };
+});
+
+it("reads each linked guidance file and Agent metadata once while preserving link order", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "dreaming-links-"));
+  const actor = { backend: "codex" as const, threadId: "operator", turnId: "t" };
+  const metadata = vi.fn(async () => ({}));
+  const host = {
+    getCachedThreadSummary: () => ({ linkedDirectories: [{ path: root }] }),
+    getThreadAgentMetadata: metadata,
+  } as unknown as DesktopBackendRegistry;
+  const proposals = ["repo_doc", "agent_instructions", "repo_doc", "agent_instructions"].map((choice, i) => ({
+    source: "correction", choice, key: "correction-" + String(i).repeat(64), repo: true, runs: 2,
+    rule: { action: "run", subject: i < 2 ? "lint before build" : "lint", policy: "require" },
+    citations: ["a", "b"].map(threadId => ({ backend: "codex", threadId })),
+  }));
+  try {
+    mkdirSync(path.join(root, "docs"));
+    writeFileSync(path.join(root, "AGENTS.md"), "[lint](docs/lint.md) [build](docs/build.md)");
+    writeFileSync(path.join(root, "docs/lint.md"), "");
+    vi.mocked(readFile).mockClear();
+    const cards = await correctionCards({ proposals }, host, actor, new AbortController().signal);
+    expect(cards.map(card => card.key)).toEqual(proposals.map(p => p.key));
+    expect(cards[0]!.detail).toContain("+++ b/docs/lint.md");
+    expect.soft(readFile).toHaveBeenCalledTimes(1);
+    expect(metadata).toHaveBeenCalledTimes(1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("lists guidance once per repo per batch and checks each patch against the current byte budget", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "dreaming-budget-"));
+  const actor = { backend: "codex" as const, threadId: "operator", turnId: "t" };
+  const other = path.join(root, "other");
+  const host = {
+    getCachedThreadSummary: ({ threadId }: { threadId: string }) => ({
+      linkedDirectories: [{ path: threadId.startsWith("other") ? other : root }],
+    }),
+  } as unknown as DesktopBackendRegistry;
+  const proposals = ["lint before pushing", "tests before pushing", "lint", "lint"].map((subject, i) => ({
+    source: "correction", choice: "repo_guidance", key: "correction-" + String(i).repeat(64),
+    rule: { action: "run", subject, policy: "require" }, repo: true, runs: 2,
+    citations: ["a", "b"].map(id => ({ backend: "codex", threadId: (i === 2 ? "other" : "") + id })),
+  }));
+  const batch = () => correctionCards({ proposals }, host, actor, new AbortController().signal);
+  try {
+    mkdirSync(other);
+    const file = path.join(root, "AGENTS.md");
+    writeFileSync(file, "x".repeat(24576 - Buffer.byteLength("- Before pushing, run lint.\n")));
+    vi.mocked(runGitCommand).mockClear();
+    const cards = await batch();
+    expect(cards.map(card => card.key)).toEqual([proposals[0]!.key, proposals[2]!.key, proposals[3]!.key]);
+    expect.soft(runGitCommand).toHaveBeenCalledTimes(2);
+    writeFileSync(file, "x".repeat(24575));
+    expect((await batch()).map(card => card.key)).toEqual([proposals[2]!.key]);
+    expect(runGitCommand).toHaveBeenCalledTimes(4);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 it("drafts all seven targets without changing guidance or copying its contents", async () => {
   const root = mkdtempSync(path.join(tmpdir(), "dreaming-targets-"));
