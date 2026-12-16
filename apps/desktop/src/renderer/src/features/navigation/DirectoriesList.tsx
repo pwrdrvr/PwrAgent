@@ -127,6 +127,8 @@ import {
 } from "./project-index";
 import {
   TOP_DOCK_RESERVE_CHANGE_EVENT,
+  holdThreadDock,
+  releaseThreadDockHold,
   topDockRegionOf,
   topDockReserve,
 } from "./selected-thread-dock-reserve";
@@ -677,7 +679,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
   const selectedStartingDirectoryKeys = useMemo(() => new Set(selectedStartingThread
     ? startingThreadDirectoryKeys(selectedStartingThread) : []), [selectedStartingThread, startingThreadDirectoryKeys]);
   const projectHeaders = useRef(new Map<string, HTMLButtonElement>());
-  const recordDisclosurePress = useDisclosurePressAnchor({
+  const { onClickCapture: recordDisclosurePress, release: releaseDisclosurePress } = useDisclosurePressAnchor({
     listRef: directoryListRef,
     projectHeader: (key) => projectHeaders.current.get(key),
   });
@@ -798,13 +800,19 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
     // growing the tail by what the list is short.
     const tailHeight = tail.offsetHeight;
     const reserve = topDockReserve(list);
+    const listBox = list.getBoundingClientRect();
+    // Where the content ends, in the list's scroll coordinates: it can end
+    // above the viewport's bottom, which `scrollHeight` does not report.
+    const contentHeight = tail.getBoundingClientRect().bottom - listBox.top - list.clientTop + list.scrollTop
+      + (Number.parseFloat(getComputedStyle(list).paddingBottom) || 0);
     const plan = jumpScrollPlan({
       scrollTop: list.scrollTop,
-      blockTop: section.getBoundingClientRect().top - list.getBoundingClientRect().top,
+      blockTop: section.getBoundingClientRect().top - listBox.top,
       scrollHeight: list.scrollHeight,
       clientHeight: list.clientHeight,
       tailHeight,
       topInset: reserve,
+      contentHeight: Math.min(list.scrollHeight, contentHeight),
     });
     if (plan.tailHeight !== tailHeight) tail.style.height = `${plan.tailHeight}px`;
     list.scrollTop = plan.scrollTop;
@@ -823,6 +831,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
     const region = list ? topDockRegionOf(list) : null;
     if (!list || !region) return;
     const release = (): void => {
+      if (jumpLandingRef.current) releaseThreadDockHold(region);
       jumpLandingRef.current = undefined;
     };
     const reland = (): void => {
@@ -834,7 +843,17 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
         return;
       }
       const next = jumpRelanding(landing, topDockReserve(list));
-      if (next && !landJump(landing.key, next.lowered)) release();
+      if (!next) return;
+      if (!landJump(landing.key, next.lowered)) {
+        release();
+        return;
+      }
+      // Landing under a dock that arrived can bring the open thread's row
+      // out from under the stuck headers by the dock's own measure, which
+      // judges it as if the dock were not there; the dock would leave and
+      // the jump land again above, and back. Hold the dock where the
+      // project landed under it, while the list rests there.
+      if (next.reserve > 0) holdThreadDock(region, list.scrollTop);
     };
     const intents = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
     region.addEventListener(TOP_DOCK_RESERVE_CHANGE_EVENT, reland);
@@ -1026,6 +1045,9 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
       // section's normal-flow start.
       const section = header.closest(".directory-row");
       jumpLandingRef.current = undefined;
+      // The operator moved on from any press: it must not follow the dock
+      // this move brings and scroll the project away again.
+      releaseDisclosurePress();
       if (!(request.jump && landJump(request.key, false))) {
         section?.scrollIntoView?.({ block: "start" });
       }
@@ -1065,7 +1087,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
       onProjectRevealComplete?.();
     });
     return () => cancelAnimationFrame(frame);
-  }, [projectReveal, onProjectRevealComplete, selectedItemKeyForReveal, visibleDirectories, expandedByKey, setExpandedByKey, jumpWait, revealPagesInFlight, landJump]);
+  }, [projectReveal, onProjectRevealComplete, selectedItemKeyForReveal, visibleDirectories, expandedByKey, setExpandedByKey, jumpWait, revealPagesInFlight, landJump, releaseDisclosurePress]);
 
   // Released monotonically: once the rows have been handed a request it is
   // never taken back. ThreadRow re-runs its scroll on EVERY change of the

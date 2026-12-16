@@ -54,7 +54,9 @@ export type DisclosureAction =
     via: "pointer" | "keyboard";
     /** A wheel scroll made while a late fold is pending. */
     wheel: number | undefined;
-  };
+  }
+  /** A Project Index jump, when the case shows the index. */
+  | { kind: "jump"; pick: number };
 
 /** How the owner answers a section or sub-thread fold. */
 export type DisclosureOwnerAnswer = { kind: "now" } | { kind: "late"; delayMs: number } | { kind: "never" };
@@ -86,6 +88,8 @@ export type DisclosureProbe = {
    * the control's middle. Null when the control is gone.
    */
   topStackEdge(id: string): number | null;
+  /** The mirror at the bottom: where the control's bottom is when its disclosure rests just above that stack. */
+  bottomStackEdge(id: string): number | null;
 };
 
 declare global {

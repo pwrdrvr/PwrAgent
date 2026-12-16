@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, type MouseEvent, type RefObject } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, type MouseEvent, type RefObject } from "react";
 import {
   isStuckToListBottom,
   restingTop,
@@ -122,12 +122,14 @@ function clearOfTopStack(list: HTMLElement, control: HTMLElement): void {
  * on a divider's bar beside its label scrolls to the section's start, and so
  * does opening a section from where its divider sticks to the bottom.
  *
- * Returns the list's click-capture handler.
+ * Returns the list's click-capture handler, and `release` for whatever
+ * else moves the list on the operator's behalf (a Project Index jump, a
+ * reveal): the press then no longer decides where the list rests.
  */
 export function useDisclosurePressAnchor(options: {
   listRef: RefObject<HTMLDivElement | null>;
   projectHeader: (directoryKey: string) => HTMLElement | undefined;
-}): (event: MouseEvent<HTMLDivElement>) => void {
+}): { onClickCapture: (event: MouseEvent<HTMLDivElement>) => void; release: () => void } {
   const { listRef } = options;
   const projectHeaderRef = useRef(options.projectHeader);
   projectHeaderRef.current = options.projectHeader;
@@ -269,7 +271,18 @@ export function useDisclosurePressAnchor(options: {
     attachedRef.current = undefined;
   }, []);
 
-  return (event) => {
+  // A press is held until the operator moves on, which they do from outside
+  // the list as well: left held, it would follow the dock a jump brings and
+  // scroll the jumped-to project away again.
+  const release = useCallback((): void => {
+    pendingRef.current = undefined;
+    appliedRef.current = undefined;
+    heldRef.current = undefined;
+    const region = listRef.current ? topDockRegionOf(listRef.current) : null;
+    if (region) releaseThreadDockHold(region);
+  }, [listRef]);
+
+  const onClickCapture = (event: MouseEvent<HTMLDivElement>): void => {
     const list = event.currentTarget;
     const target = event.target instanceof Element ? event.target : null;
     const control = target?.closest<HTMLElement>(DISCLOSURE_CONTROL_SELECTOR);
@@ -317,4 +330,6 @@ export function useDisclosurePressAnchor(options: {
       at: Date.now(),
     };
   };
+
+  return { onClickCapture, release };
 }

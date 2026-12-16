@@ -64,10 +64,8 @@ const world: fc.Arbitrary<World> = fc
         height: rowPick.height,
       };
     }
-    // A list that fits its viewport has nowhere to scroll a jump to; the
-    // last project takes up the difference.
-    const short = viewport - sections.reduce((sum, height) => sum + height, 0);
-    if (short > 0) sections[sections.length - 1]! += short;
+    // A list can be shorter than its viewport: a jump still lands its
+    // project at the top, on a tail that fills the rest.
     const content = sections.reduce((sum, height) => sum + height, 0);
     return {
       viewport, header, sections, row, reserve,
@@ -127,6 +125,7 @@ class List {
       clientHeight: this.w.viewport,
       tailHeight: this.tail,
       topInset: reserve,
+      contentHeight: this.content + this.tail,
     });
     this.tail = plan.tailHeight;
     // The tail makes the plan's offset reachable.

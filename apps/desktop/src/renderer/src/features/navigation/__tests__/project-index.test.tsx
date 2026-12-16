@@ -71,6 +71,15 @@ describe("project index rules", () => {
     expect(jumpScrollPlan({
       scrollTop: 1500, blockTop: 300, scrollHeight: 2100, clientHeight: 500, tailHeight: 100,
     })).toEqual({ scrollTop: 1800, tailHeight: 300 });
+    // A list shorter than its viewport: the DOM reports the viewport's
+    // height, so the tail must also make up the 160px free below the content.
+    expect(jumpScrollPlan({
+      scrollTop: 0, blockTop: 26, scrollHeight: 560, clientHeight: 560, tailHeight: 0, contentHeight: 400,
+    })).toEqual({ scrollTop: 26, tailHeight: 186 });
+    // Already at the top of a short list: nothing to grow.
+    expect(jumpScrollPlan({
+      scrollTop: 0, blockTop: 0, scrollHeight: 560, clientHeight: 560, tailHeight: 0, contentHeight: 400,
+    })).toEqual({ scrollTop: 0, tailHeight: 0 });
   });
 
   it("drops the tail only once none of it is on screen", () => {

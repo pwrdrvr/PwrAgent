@@ -523,6 +523,22 @@ describe("SelectedThreadDock", () => {
       expect(dock()).toBeNull();
     });
 
+    it("reads a project holder's header without searching the rows below it", () => {
+      // Measured on every scroll frame: a query over an open project's
+      // section visits each of its rows.
+      const region = mountList(900, { hidden: true });
+      const queried: Element[] = [];
+      const querySelector = Element.prototype.querySelector;
+      vi.spyOn(Element.prototype, "querySelector").mockImplementation(function (this: Element, selector: string) {
+        if (selector.includes("directory-row__summary")) queried.push(this);
+        return querySelector.call(this, selector);
+      });
+      renderDock(region, "open", { directoryKeys: ["pwragent"] });
+      expect(dock()?.dataset.edge).toBe("bottom");
+      expect(queried.length).toBeGreaterThan(0);
+      expect(queried.every((element) => element.classList.contains("directory-row__header"))).toBe(true);
+    });
+
     it("judges a closed project by its header, not the section's few pixels above it", () => {
       // A pressed header held where it was pressed, at the list's top edge:
       // the section's box starts just above the edge, the header inside it.

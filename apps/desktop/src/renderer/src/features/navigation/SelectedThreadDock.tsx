@@ -180,13 +180,23 @@ function isProjectSection(element: Element): boolean {
   return element.classList.contains("directory-row");
 }
 
-const CLOSED_PROJECT_HEADER = ".directory-row__summary[aria-expanded='false']";
+const CLOSED_PROJECT_SUMMARY = ".directory-row__summary[aria-expanded='false']";
+
+// A project section's summary button, when the project is closed. Read from
+// the header that leads the section: a query over the section would visit
+// every row of an open project, on every frame the dock is measured.
+function closedProjectSummary(section: Element): Element | null {
+  for (const child of section.children) {
+    if (child.classList.contains("directory-row__header")) return child.querySelector(CLOSED_PROJECT_SUMMARY);
+  }
+  return null;
+}
 
 // A closed project that holds the open thread draws its header selected. An
 // open one shows nothing for a thread it has not drawn a row for: one past
 // the loaded page, or under a collapsed Unpinned divider.
 function speaksForThread(holder: Element): boolean {
-  return !isProjectSection(holder) || holder.querySelector(CLOSED_PROJECT_HEADER) !== null;
+  return !isProjectSection(holder) || closedProjectSummary(holder) !== null;
 }
 
 // What of a holder stands where the thread would be. A closed project does
@@ -195,7 +205,7 @@ function speaksForThread(holder: Element): boolean {
 // section's own few pixels above it, and bring the dock for a thread whose
 // project is in plain view.
 function holderFace(holder: Element): Element {
-  return isProjectSection(holder) ? holder.querySelector(CLOSED_PROJECT_HEADER) ?? holder : holder;
+  return isProjectSection(holder) ? closedProjectSummary(holder) ?? holder : holder;
 }
 
 type DockElements = {

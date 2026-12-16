@@ -287,36 +287,48 @@ window.disclosureProbe = {
       scroller.scrollTop += row.getBoundingClientRect().top - scroller.getBoundingClientRect().top + past;
     }
   },
-  topStackEdge: (id) => {
-    const control = controlElements().find((candidate) => candidate.id === id)?.element;
-    const scroller = lane();
-    if (!control || !scroller) return null;
-    const box = control.getBoundingClientRect();
-    const x = (box.left + box.right) / 2;
-    let edge = scroller.getBoundingClientRect().top;
-    for (let guard = 0; guard < 12; guard++) {
-      const hit = elementAt(x, edge + 0.5);
-      if (!hit || control.contains(hit)) break;
-      const dock = hit.closest(".selected-thread-dock, .selected-thread-dock-band");
-      const sticky = dock ? null : hit.closest<HTMLElement>(".directory-row__header, .directory-row__thread-divider");
-      let stuck = false;
-      if (sticky && getComputedStyle(sticky).position === "sticky") {
-        const drawn = sticky.getBoundingClientRect().top;
-        const position = sticky.style.position;
-        sticky.style.position = "static";
-        stuck = drawn > sticky.getBoundingClientRect().top + 1;
-        sticky.style.position = position;
-      }
-      const member = dock ?? (stuck ? sticky : null);
-      if (!member) break;
-      const bottom = member.getBoundingClientRect().bottom;
-      if (bottom <= edge) break;
-      edge = bottom;
-    }
-    const disclosure = control.closest(".directory-row__thread-divider, .directory-row__summary") ?? control;
-    return edge + box.top - disclosure.getBoundingClientRect().top;
-  },
+  topStackEdge: (id) => stackEdge(id, "top"),
+  bottomStackEdge: (id) => stackEdge(id, "bottom"),
 };
+
+// Where the stack stuck to one edge of the list ends, read along the
+// control's middle from that edge: the dock, then each header or divider
+// stuck there, up to the control's own disclosure. Given as where the
+// control's own top (or bottom) is when its disclosure rests against it.
+function stackEdge(id: string, side: "top" | "bottom"): number | null {
+  const control = controlElements().find((candidate) => candidate.id === id)?.element;
+  const scroller = lane();
+  if (!control || !scroller) return null;
+  const disclosure = control.closest(".directory-row__thread-divider, .directory-row__summary") ?? control;
+  const box = control.getBoundingClientRect();
+  const x = (box.left + box.right) / 2;
+  const bounds = scroller.getBoundingClientRect();
+  let edge = side === "top" ? bounds.top : bounds.bottom;
+  for (let guard = 0; guard < 12; guard++) {
+    // A couple of pixels in: the region can clip the list's last pixel row.
+    const hit = elementAt(x, side === "top" ? edge + 2 : edge - 2);
+    if (!hit || disclosure.contains(hit) || control.contains(hit)) break;
+    const dock = hit.closest(".selected-thread-dock, .selected-thread-dock-band");
+    const sticky = dock ? null : hit.closest<HTMLElement>(".directory-row__header, .directory-row__thread-divider");
+    let stuck = false;
+    if (sticky && getComputedStyle(sticky).position === "sticky") {
+      const drawn = sticky.getBoundingClientRect().top;
+      const position = sticky.style.position;
+      sticky.style.position = "static";
+      const resting = sticky.getBoundingClientRect().top;
+      sticky.style.position = position;
+      stuck = side === "top" ? drawn > resting + 1 : drawn < resting - 1;
+    }
+    const member = dock ?? (stuck ? sticky : null);
+    if (!member) break;
+    const memberBox = member.getBoundingClientRect();
+    const next = side === "top" ? memberBox.bottom : memberBox.top;
+    if (side === "top" ? next <= edge : next >= edge) break;
+    edge = next;
+  }
+  const outer = disclosure.getBoundingClientRect();
+  return side === "top" ? edge + box.top - outer.top : edge - (outer.bottom - box.bottom);
+}
 
 // Which control each pointer press landed on. Layout can still change between
 // choosing a point and pressing it (the selected-thread dock arrives with a
