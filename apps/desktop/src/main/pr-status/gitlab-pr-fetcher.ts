@@ -31,6 +31,8 @@ const DEFERRED_OBSERVATION_TTL_MS = 60_000;
 const MAX_DIFF_STATS = 512;
 /** How long a head whose diff stats could not be read waits before it is asked again. */
 const DIFF_STATS_RETRY_MS = 10 * 60_000;
+/** GitLab prepares a pushed head's diff in seconds; ask again soon, not in ten minutes. */
+const DIFF_STATS_PREPARING_RETRY_MS = 60_000;
 const MAX_DEFERRED_OBSERVATIONS = 64;
 /** Concurrent `glab` subprocesses admitted at once. */
 const API_CONCURRENCY = 3;
@@ -227,6 +229,11 @@ export function readGitLabDiffStats(node: GitLabDiffStatsNode): GitLabDiffStats 
 function diffStatsKey(host: string, project: string, iid: number, head: string): string {
   return JSON.stringify([host.toLowerCase(), project.toLowerCase(), iid, head]);
 }
+
+type GitLabDiffStatsGraphql = {
+  data?: { project?: { mergeRequest?: GitLabDiffStatsNode | null } | null };
+  errors?: Array<{ message?: string; extensions?: { code?: string } }>;
+};
 
 /** The single-MR read for an observation the poll did not supply stats for. */
 export function diffStatsQuery(project: string, iid: number): string {
@@ -1309,22 +1316,33 @@ export class GitLabPrFetcher {
     }
     if (cached) return cached;
     if (known && "retryAt" in known && known.retryAt > Date.now()) return {};
-    const command = poll?.command ?? (await this.discover()).selectedCommand;
-    if (!command || (this.graphqlUnavailableUntil.get(`${command}\0${pr.provider}`) ?? 0) > Date.now()) return {};
+    let retryMs = DIFF_STATS_RETRY_MS;
     try {
-      const response = await this.api<{ data?: { project?: { mergeRequest?: GitLabDiffStatsNode | null } | null } }>(
+      const command = poll?.command ?? (await this.discover()).selectedCommand;
+      const route = `${command}\0${pr.provider}`;
+      if (!command || (this.graphqlUnavailableUntil.get(route) ?? 0) > Date.now()) return {};
+      const response = await this.api<GitLabDiffStatsGraphql>(
         pr.provider, "graphql", { reportFailure: true, quiet: true, includeHeaders: true, poll, query: diffStatsQuery(project, pr.number) });
+      if (response?.errors?.some((error) => ["undefinedField", "argumentNotAccepted"].includes(error.extensions?.code ?? ""))) {
+        // The poll asks for the same fields, so the host refuses both.
+        this.graphqlUnavailableUntil.set(route, Date.now() + GRAPHQL_COMPATIBILITY_RETRY_MS);
+        return {};
+      }
       const node = response?.data?.project?.mergeRequest;
       // A head pushed after the status read belongs to the next observation.
-      const stats = node && node.diffHeadSha === head ? readGitLabDiffStats(node) : undefined;
-      if (stats) {
-        this.rememberDiffStats(key, stats);
-        return stats;
+      if (node && node.diffHeadSha === head) {
+        const stats = readGitLabDiffStats(node);
+        if (stats) {
+          this.rememberDiffStats(key, stats);
+          return stats;
+        }
+        // GitLab is still preparing this head's diff, as it is just after a push.
+        retryMs = DIFF_STATS_PREPARING_RETRY_MS;
       }
     } catch (error) {
       if (gitLabAdmissionDeferred(error) || providerRetryAt(error) !== undefined) return {};
     }
-    this.rememberDiffStats(key, { retryAt: Date.now() + DIFF_STATS_RETRY_MS });
+    this.rememberDiffStats(key, { retryAt: Date.now() + retryMs });
     return {};
   }
 

@@ -434,8 +434,9 @@ describe("review regressions", () => {
     expect(tryTakeRequestToken).toHaveBeenCalledTimes(3);
   });
 
-  it("asks the poll page for diff stats inside GitLab's complexity budget", () => {
-    // Measured on gitlab.com: 67 of 250 points for eight MRs, 66 with labels.
+  it("asks the poll page for diff stats", () => {
+    // Complexity is not checked here. Measured on gitlab.com with
+    // queryComplexity: 67 of 250 points for eight MRs, 66 with labels.
     const query = pollQuery("team/project", [1, 2].map((number) => ({ ...ref, number })), 2, null);
     expect(query).toContain("commitCount");
     expect(query).toContain("diffStatsSummary { additions deletions fileCount }");
@@ -460,6 +461,37 @@ describe("review regressions", () => {
     expect(fetcher.getLastError("gitlab.com")).toBeUndefined();
     expect(await fetcher.fetchByRef(ref)).not.toHaveProperty("additions");
     expect(statsReads()).toBe(1);
+  });
+
+  it("asks again soon for a diff GitLab is still preparing, and stops on a schema refusal", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      let answer: unknown = { data: { project: { mergeRequest: { diffHeadSha: "new-head", commitCount: 1, diffStatsSummary: null } } } };
+      const run = vi.fn(async (_command: string, args: string[]) => JSON.stringify(args.at(-1) === "graphql" ? answer : mr));
+      const statsReads = () => run.mock.calls.filter(([, args]) => args.at(-1) === "graphql").length;
+      const fetcher = new GitLabPrFetcher({ discover: async () => discovery, run });
+      // Just after a push: no stats yet, and not ten minutes without them.
+      expect(await fetcher.fetchByRef(ref)).not.toHaveProperty("additions");
+      answer = diffStats;
+      expect(await fetcher.fetchByRef(ref)).not.toHaveProperty("additions");
+      expect(statsReads()).toBe(1);
+      vi.setSystemTime(Date.now() + 61_000);
+      expect(await fetcher.fetchByRef(ref)).toMatchObject({ additions: 348, deletions: 44, changedFiles: 2, commitCount: 2 });
+      expect(statsReads()).toBe(2);
+
+      // A host whose schema refuses the fields is not asked again per head.
+      const refusal = { errors: [{ message: "Field 'diffStatsSummary' doesn't exist", extensions: { code: "undefinedField" } }] };
+      let head = "new-head";
+      const old = vi.fn(async (_command: string, args: string[]) => JSON.stringify(args.at(-1) === "graphql" ? refusal
+        : { ...mr, sha: head, head_pipeline: { status: "success", sha: head } }));
+      const oldFetcher = new GitLabPrFetcher({ discover: async () => discovery, run: old });
+      expect(await oldFetcher.fetchByRef(ref)).toMatchObject({ headSha: "new-head", checkState: "passing" });
+      head = "pushed-head";
+      expect(await oldFetcher.fetchByRef(ref)).toMatchObject({ headSha: "pushed-head", checkState: "passing" });
+      expect(old.mock.calls.filter(([, args]) => args.at(-1) === "graphql")).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("runs three subprocesses at a time and sheds only spillover beyond the waiting limit", async () => {
