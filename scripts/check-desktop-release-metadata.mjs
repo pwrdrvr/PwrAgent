@@ -136,14 +136,17 @@ function assertReleaseJobNeeds(jobName, dependency) {
   }
 }
 
-function assertWorkflowStepContainsText(workflow, workflowPath, jobName, stepName, expected) {
+function assertWorkflowStepContainsText(workflow, workflowPath, jobName, stepName, expected, { endsAtTokenBoundary = false } = {}) {
   const jobBody = workflowJobBody(workflow, workflowPath, jobName);
   const stepPattern = new RegExp(`^      - name: ${escapeRegex(stepName)}\\n`, "m");
   const match = jobBody.match(stepPattern);
   const remainder = match ? jobBody.slice(match.index + match[0].length) : "";
   const nextStepOffset = remainder.search(/^      - /m);
   const stepBody = nextStepOffset === -1 ? remainder : remainder.slice(0, nextStepOffset);
-  if (!stepBody.includes(expected)) {
+  const containsExpected = endsAtTokenBoundary
+    ? new RegExp(`${escapeRegex(expected)}(?=\\s|$)`).test(stepBody)
+    : stepBody.includes(expected);
+  if (!containsExpected) {
     fail(`${workflowPath} ${jobName} ${stepName} must contain ${JSON.stringify(expected)}`);
   }
 }
@@ -472,12 +475,13 @@ assertWorkflowJobContainsText(
   ciWorkflow, ".github/workflows/ci.yml", "test-macos",
   "lane: ${{ fromJSON(needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.unit_macos_lanes || '[1, 2, 3, 4, 5, 6]') }}",
 );
-for (const expected of [
-  'PWRAGENT_REQUIRE_ACTOOL: "1"',
-  fullMacosUnitCommand(6),
-]) {
-  assertWorkflowStepContainsText(ciWorkflow, ".github/workflows/ci.yml", "test-macos", "Test (unit)", expected);
-}
+assertWorkflowStepContainsText(
+  ciWorkflow, ".github/workflows/ci.yml", "test-macos", "Test (unit)", 'PWRAGENT_REQUIRE_ACTOOL: "1"',
+);
+assertWorkflowStepContainsText(
+  ciWorkflow, ".github/workflows/ci.yml", "test-macos", "Test (unit)", fullMacosUnitCommand(6),
+  { endsAtTokenBoundary: true },
+);
 for (const expected of [
   "environment: apple-signing",
   "path: .release-input",
@@ -583,6 +587,7 @@ assertWorkflowStepContainsText(
 assertWorkflowJobContainsText(releaseWorkflow, ".github/workflows/release.yml", "test", "lane: [1, 2, 3, 4]");
 assertWorkflowStepContainsText(
   releaseWorkflow, ".github/workflows/release.yml", "test", "Test (unit)", `run: ${fullMacosUnitCommand(4)}`,
+  { endsAtTokenBoundary: true },
 );
 assertWorkflowJobRunner(
   previewBuildWorkflow,

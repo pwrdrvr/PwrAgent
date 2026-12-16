@@ -1,5 +1,8 @@
 import { readFileSync } from "node:fs";
 import { expect, test } from "vitest";
+import { parse } from "yaml";
+
+const shardArgument = /(--shard=\$\{\{ matrix\.lane \}\}\/)([0-9]+)(?=\s|$)/;
 
 function unitSteps(workflow, job) {
   const source = readFileSync(new URL(`../.github/workflows/${workflow}`, import.meta.url), "utf8");
@@ -8,10 +11,14 @@ function unitSteps(workflow, job) {
   const ignored = workflow === "ci.yml"
     ? /^\s*(?:#|PWRAGENT_(?:NATIVE_ORACLE_PROFILE|GIT_BUNDLE_HANDOFF_TRACE_DIR):)/
     : /^\s*#/;
-  return steps.filter((step) => /^ {8}id: unit-(?:tests|completion|retry)$/m.test(step))
-    .map((step) => step.split("\n").filter((line) => !ignored.test(line)).join("\n").trim()
-      // The release metadata checks enforce each workflow's shard count.
-      .replace(/(--shard=\$\{\{ matrix\.lane \}\}\/)[0-9]+\b/, "$1<lanes>"));
+  const unit = steps.filter((step) => /^ {8}id: unit-(?:tests|completion|retry)$/m.test(step));
+  if (workflow === "release.yml") {
+    const releaseLanes = parse(source).jobs[job].strategy.matrix.lane;
+    const testStep = unit.find((step) => /^ {8}id: unit-tests$/m.test(step));
+    expect(testStep?.match(shardArgument)?.[2]).toBe(String(releaseLanes.length));
+  }
+  return unit.map((step) => step.split("\n").filter((line) => !ignored.test(line)).join("\n").trim()
+    .replace(shardArgument, "$1<lanes>"));
 }
 
 test("release and full macOS CI use the same reporters, completion checks, and retry environment", () => {
