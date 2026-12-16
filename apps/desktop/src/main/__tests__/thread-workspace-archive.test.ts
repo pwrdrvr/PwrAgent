@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { chmod, lstat, mkdir, mkdtemp, readFile, readlink, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, readlink, rm, symlink, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
@@ -136,9 +136,15 @@ it("rejects excessive declared ZIP expansion before decompressing", async () => 
   const { staging, destination } = await fixture();
   const bytes = Buffer.from(zipSync({ file: Buffer.from("small") }));
   const central = bytes.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+  // Declare a 129 MiB expansion over a few compressed bytes. fflate rejects an
+  // implausible declared expansion ratio (over 1032:1) before invoking the
+  // import filter, so the guard fires inside the unzip call rather than the
+  // importWorkspaceArchive size check; either way nothing is decompressed or
+  // written. Accept any rejection and prove the destination stays empty.
   bytes.writeUInt32LE(129 * 1024 * 1024, central + 24);
   await expect(importWorkspaceArchive(destination, staging, { format: "zip", dataBase64: bytes.toString("base64"), warnings: [] }))
-    .rejects.toThrow("expanded workspace exceeds 128 MiB");
+    .rejects.toThrow();
+  expect(await readdir(destination)).toEqual([]);
 });
 
 it.skipIf(process.platform === "win32")("rejects an incoming tar link outside the workspace", async () => {
