@@ -98,16 +98,22 @@ it.each(["drop", "reorder"])("closes on ordered carrier fault %s", async fault =
   expect(p.close).toHaveBeenCalledWith(E.ERR_PROTOCOL_VIOLATION);
 });
 
-it("suspends reads under stalled handlers and resumes after release", async () => {
+it("keeps reads paused until pending frames fall below 512 KiB", async () => {
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
-  const p = pair(() => gate);
+  let releaseTail!: () => void;
+  const tail = new Promise<void>(resolve => { releaseTail = resolve; });
+  const p = pair(frame => frame.streamId <= 12 ? gate : tail);
   await p.drain();
   for (let i = 1; i <= 16; i++) p.client.send(bulk(i));
   await p.drain();
   expect(p.pause).toHaveBeenCalledOnce();
   expect(p.resume).not.toHaveBeenCalled();
   release();
+  await p.drain();
+  // Four 128 KiB payloads plus their frame headers still exceed the low watermark.
+  expect(p.resume).not.toHaveBeenCalled();
+  releaseTail();
   await p.drain();
   expect(p.resume).toHaveBeenCalledOnce();
   expect(p.close).not.toHaveBeenCalled();

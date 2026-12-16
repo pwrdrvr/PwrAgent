@@ -13,6 +13,25 @@ import {
 import { AcpSessionReplayNormalizer, acpSessionReplayNormalizerOptions } from "../acp/acp-session-normalizer";
 
 describe("acpToolUpdateNotifications", () => {
+  it("marks Grok's exit_plan_mode call as proposing a plan, and no other call", () => {
+    const item = (update: Record<string, unknown>) => (acpToolUpdateNotifications({
+      threadId: "session-1",
+      turnId: "turn-1",
+      update,
+    })[0]?.params as { item?: Record<string, unknown> } | undefined)?.item;
+
+    // Grok 1.0.92 capture shape: the plan file edit, then the exit call.
+    expect(item({
+      sessionUpdate: "tool_call", toolCallId: "call-2", title: "exit_plan_mode", rawInput: {},
+      _meta: { "x.ai/tool": { name: "exit_plan_mode", kind: "exit_plan" } },
+    })?.proposesPlan).toBe(true);
+    expect(item({
+      sessionUpdate: "tool_call", toolCallId: "call-1", status: "completed",
+      rawInput: { variant: "SearchReplace", file_path: "/home/operator/.grok/sessions/%2Fwork/01a27f20/plan.md", old_string: "", new_string: "# Plan" },
+      _meta: { "x.ai/tool": { name: "search_replace" } },
+    })).not.toHaveProperty("proposesPlan");
+  });
+
   it("exposes the invoked Grok MCP tool and arguments rather than its UseTool wrapper", () => {
     const notifications = acpToolUpdateNotifications({
       threadId: "session-1",

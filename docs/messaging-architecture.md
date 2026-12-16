@@ -441,6 +441,45 @@ suppresses later work events from re-arming that activity. Before it reports
 success, the controller cancels queued and in-flight source streams, prose, and
 tool updates and retracts any surface returned after cancellation.
 
+### Proposed plan review
+
+A turn that ends with a proposed plan shows the plan on each bound
+conversation, followed by a card with **Approve** and **Request changes**. A
+proposed plan is a transcript `plan` entry with markdown: a Codex plan item,
+Claude's ExitPlanMode plan, an ACP markdown plan, or Grok's plan, rebuilt from
+its plan.md edits. A turn's events only signal a proposal: a plan item, an
+explanation-only `turn/plan/updated`, or a live tool item marked
+`proposesPlan` (Grok's `exit_plan_mode`). At the end of such a turn, the
+controller reads the end of the transcript once through
+`readThreadPendingPlan`. Turns without a signal cause no read. The pending
+plan is found with `@pwragent/shared/plan-review`, the rules desktop's plan
+card uses.
+
+The card is a questionnaire intent with a `planReview` marker. The interface
+helpers `formatMessagingQuestionnaireText` and `messagingQuestionnaireActions`
+draw it, so every provider renders it without changes. **Request changes**
+moves the card to a notes stage, where the operator's next text reply supplies
+the notes. Providers without buttons map the replies `approve`,
+`request changes`, and `back`. Any other reply in the decision stage is an
+ordinary message to the thread.
+
+The decisions send the replies in `@pwragent/shared/plan-review-replies`
+through `startPreparedInput`, the same path as any reply from the
+conversation. A revision is sent in Plan collaboration mode on backends that
+support it (`PLAN_MODE_BACKENDS`). The transcript records the reply, so
+desktop's card shows the same decision. Before sending, the controller reads
+the transcript again and sends nothing if the plan is no longer pending. The
+card closes when the thread starts another turn, whether the plan was answered
+from desktop or elsewhere, or work continued past it.
+
+Changes to one plan's cards run one at a time and re-read the card first, so a
+tap never reopens a card a reply or a turn start retired. Only one decision per
+plan is sent at a time, even from two conversations bound to the thread.
+Request changes and Back also check that the plan is still pending. The
+controller tracks open cards in memory, so after a restart a card closes on the
+next turn only once an operator has used it; an untouched one closes when
+tapped. `messaging-plan-review-workflow.property.test.ts` models these rules.
+
 ## 1:1 controller:adapter mapping
 
 Each adapter gets its own controller. Backend events broadcast to all controllers in parallel; each one decides whether the event is relevant to any of its bindings and renders to its own adapter.
@@ -977,6 +1016,7 @@ The full hands-on walkthrough — including a capability-profile workshop, the i
 | `apps/desktop/src/main/messaging/core/messaging-monitor-helpers.ts` | Pure monitor preferences, topic identities/proposal formatting, navigation identities and permanent-target classification |
 | `apps/desktop/src/main/messaging/core/messaging-assistant-streams.ts` | Assistant stream buffering, serialized delivery per stream, terminal flush and private-response cancellation. The backend event router requests operations without accessing the stream collections. |
 | `apps/desktop/src/main/messaging/core/messaging-outbound-delivery.ts` | Routes outbound intents, admits them through the provider budget and lane, selects the live adapter, and records delivery and permanent-target failures. |
+| `apps/desktop/src/main/messaging/core/messaging-plan-review-workflow.ts` | Proposed plan review cards: presentation after a plan turn, Approve and Request changes replies, staleness check, closing on the next turn |
 | `apps/desktop/src/main/messaging/core/messaging-pending-request-workflow.ts` | Pending-request presentation reservations, approvals, questionnaires and async answer settlement; canonical turn and admission effects use their existing owners |
 | `apps/desktop/src/main/messaging/core/messaging-pending-request-context.ts` | Six store methods, three backend methods and 22 lazy host ports with original signatures, receivers and error boundaries |
 | `apps/desktop/src/main/messaging/core/messaging-pending-request-helpers.ts` | Approval response context and questionnaire answer encoding |

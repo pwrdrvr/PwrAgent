@@ -13,6 +13,7 @@ import {
 } from "@pwragent/shared/unavailable-model";
 import type { AppServerTurnInputItem } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
+  AppServerCollaborationModeRequest,
   CodexEnvironmentSetupProgressEvent,
   MaterializedDirectoryLaunchpadThread,
 } from "@pwragent/shared/contracts/agent";
@@ -199,7 +200,16 @@ export class MessagingInboundTurns {
         ) {
           return;
         }
+        const planReviewCard = pendingIntent.intent.kind === "questionnaire"
+          && pendingIntent.intent.planReview !== undefined;
         if (
+          planReviewCard
+          && await this.context.host().handlePlanReviewTextAnswer(pendingIntent, event)
+        ) {
+          return;
+        }
+        if (
+          !planReviewCard &&
           pendingIntent.intent.kind === "questionnaire" &&
           await this.context.host().handleQuestionnaireTextAnswer(pendingIntent, event)
         ) {
@@ -209,9 +219,10 @@ export class MessagingInboundTurns {
           await this.appendPendingNewThreadPrompt(pendingNewThread, event);
           return;
         }
+        // Any other reply to a plan card is an ordinary message, as on desktop.
         if (isSkillSelectionNoticeIntent(pendingIntent.intent)) {
           await this.context.store.deletePendingIntent(pendingIntent.id);
-        } else if (mapped.kind === "ambiguous") {
+        } else if (mapped.kind === "ambiguous" && !planReviewCard) {
           await this.context.host().deliver(
             buildConfirmationIntent({
               id: this.context.host().newIntentId("ambiguous-reply"),
@@ -1426,6 +1437,8 @@ export class MessagingInboundTurns {
   async startPreparedInput(params: {
     admissionState?: MessagingThreadAdmissionState;
     binding: MessagingBindingRecord;
+    /** Plan mode for a Request changes reply, on a backend that takes it. */
+    collaborationMode?: AppServerCollaborationModeRequest;
     event?: MessagingInboundEvent;
     input: AppServerTurnInputItem[];
     navigation?: MessagingNavigationContext;
@@ -1611,6 +1624,7 @@ export class MessagingInboundTurns {
         input: params.input,
         messageOrigin: messageOriginForInboundEvent(params.event, startingOrigin?.source?.ref),
         ...turnSettings,
+        ...(params.collaborationMode ? { collaborationMode: params.collaborationMode } : {}),
       });
       const startTurnAcceptedAt = this.context.now();
       const acceptanceTiming = params.event

@@ -141,6 +141,7 @@ import {
 } from "./useQueuedRowReorder";
 import { notificationIncludesDraftContent, restoreQueuedMessage } from "./queued-message-content";
 import { PLAN_NOT_APPLIED_TO_STEER, planModeForSend, withPlanMode } from "./composer-plan-mode";
+import { PLAN_MODE_BACKENDS } from "@pwragent/shared/plan-review-replies";
 import {
   Fragment,
   memo,
@@ -1240,9 +1241,6 @@ type ReviewWorkspaceOption = {
   path: string;
 };
 
-
-/** Backends whose turns take Plan: Codex's collaboration mode, Claude's plan permission mode. */
-const PLAN_MODE_BACKENDS: ReadonlySet<string> = new Set(["codex", "claude"]);
 
 const SCHEDULED_SEND_OPTIONS = [
   { label: "Send in 15m", delayMs: 15 * 60_000 },

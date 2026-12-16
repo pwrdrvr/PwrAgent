@@ -31,6 +31,14 @@ Where our sibling PwrDrvr protocols (**Dormer DRM1**, **Riser `riser-ssh/1`**) a
 
 ---
 
+## 1.6.x status at `d1f54911a`
+
+The counts below describe the original v1/nav-v2 baseline. [PWF3 §11](pwragent-federation-protocol-v3.md#11-16x--170-implementation-order-of-operations--legacy-removal) defines the opt-in rollout and rollback rules.
+
+- Native PWF3 links provide credit scheduling, bounded decoding, typed errors, negotiated grants and carrier authentication. Post-land corrections enforce the §4.3 resume threshold and §4.4 positive map keys. Legacy remains the default.
+- Native collection reads use authorized projections, bounded retention and typed cursor recovery (P0-10, P0-11). Direct peers can exchange directory deltas and raw I/O (P1-1, P1-2). Relays still use the compatibility router.
+- Keep legacy framing, paging, cancellation and capability findings open for the remaining paths until PWR-767 removes them in 1.7.0. Successful migration alone does not close those findings.
+
 ## Priority Summary
 
 | Tier | Count | Redesign Gate | Summary |

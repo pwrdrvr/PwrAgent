@@ -472,7 +472,7 @@ export class Session {
       this.inbound.change(lane, streamId, -size);
       this.pending -= retained;
       this.send(control(6, lane, streamId, size));
-      if (this.paused && this.pending <= 1048576) {
+      if (this.paused && this.pending < 512 * 1024) {
         this.paused = false;
         this.port.resume();
       }

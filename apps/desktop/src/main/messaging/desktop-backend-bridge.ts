@@ -7,6 +7,7 @@ import { getDesktopNavigationQueryPool } from "../app-server/navigation-query-po
 import { getDesktopNavigationQueryStore } from "../app-server/navigation-query-store";
 import { createThreadSettlementReader } from "../app-server/thread-settlement-placement";
 import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
+import { pendingPlanProposal } from "@pwragent/shared/plan-review";
 import type { SavedPromptsListRequest, SavedPromptsListResult } from "@pwragent/shared/saved-prompts";
 import { resolvePwragentRoot } from "../profile";
 import {
@@ -55,6 +56,7 @@ import type {
   AppServerBackendKind,
   AppServerThreadMessageOrigin,
   AppServerThreadMessage,
+  AppServerThreadPlanEntry,
   AppServerThreadReplay,
   AppServerListSkillsRequest,
   AppServerListSkillsResponse,
@@ -854,6 +856,21 @@ export class DesktopMessagingBackendBridge implements MessagingBackendBridge {
       limit: 50,
     });
     return findAssistantEntryText(response.replay, request.turnId, request.itemId);
+  }
+
+  async readThreadPendingPlan(request: {
+    backend: AppServerBackendKind;
+    federationTarget?: FederationTarget;
+    threadId: string;
+  }): Promise<AppServerThreadPlanEntry | undefined> {
+    // Only the entries after a proposal decide whether it still waits, and
+    // any work after it settles that, so the transcript's tail is enough.
+    const response = await this.readThread({
+      ...request,
+      countsAsActivity: false,
+      limit: 20,
+    });
+    return pendingPlanProposal(response.replay.entries);
   }
 
   async resolveAssistantMessageImages(request: AssistantImageRequest): Promise<MessagingImagePart[]> {

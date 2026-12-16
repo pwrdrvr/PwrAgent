@@ -13,6 +13,7 @@ import {
   type PlanReviewContext,
   type PlanReviewState,
 } from "../plan-review";
+import { pendingPlanProposal } from "@pwragent/shared/plan-review";
 
 // Rules (from the plan review card's design):
 // - A proposal's state follows the first user reply after it: the approval
@@ -303,5 +304,32 @@ describe("plan replies", () => {
     expect(readPlanReplyDecision(PLAN_APPROVAL_TEXT)).toBe("approved");
     expect(readPlanReplyDecision(`  ${PLAN_APPROVAL_TEXT}\n`)).toBe("approved");
     expect(readPlanReplyDecision("Implement the plan. Also add tests.")).toBeUndefined();
+  });
+});
+
+// Messaging offers a plan's decisions after reading only the end of the
+// transcript (the owner's bridge reads its last entries). The plan it finds
+// must be the one this card shows as pending for the whole transcript.
+describe("pendingPlanProposal", () => {
+  const idle: PlanReviewContext = { threadRunning: false, hasPendingRequest: false };
+
+  it("finds, in any tail that holds it, the plan the card shows as pending", () => {
+    fc.assert(fc.property(stepsArb, fc.nat(), (steps, cut) => {
+      const entries = buildEntries(steps, "e");
+      const start = cut % (entries.length + 1);
+      const pending = [...oracle(entries, idle)].find(([, state]) => state === "pending")?.[0];
+      const tail = entries.slice(start);
+      const expected = pending !== undefined && tail.some((entry) => entry.id === pending) ? pending : undefined;
+      expect(pendingPlanProposal(tail)?.id).toBe(expected);
+    }));
+  });
+
+  it("finds none once a reply answers the plan, whatever the reply says", () => {
+    for (const text of [PLAN_APPROVAL_TEXT, planRevisionText("Split the migration."), "Let's park this."]) {
+      const entries = buildEntries([{ kind: "proposal" }], "e");
+      expect(pendingPlanProposal(entries)?.id).toBe("e0");
+      entries.push({ type: "message", id: "reply", role: "user", text });
+      expect(pendingPlanProposal(entries)).toBeUndefined();
+    }
   });
 });
