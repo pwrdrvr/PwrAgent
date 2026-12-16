@@ -41,6 +41,7 @@ function uint(value: DetCbor | undefined) {
 }
 
 const methods = new Map<string, readonly [bigint, number, number]>([
+  ["relay.collection.read", [1n, 1, 1]],
   ["collection.read", [1n, 1, 1]],
   ["federation.envelope", [1n, 1, 1]],
   ["backend.readThread", [2n, 1, 1]],
@@ -51,7 +52,7 @@ const methods = new Map<string, readonly [bigint, number, number]>([
 
 function rpcRule(method: DetCbor | undefined, params: DetCbor | undefined) {
   const base = typeof method === "string" ? methods.get(method) : undefined;
-  if (!base || !(params instanceof Map) || (method !== "collection.read" && method !== "collection.subscribe")) return base;
+  if (!base || !(params instanceof Map) || (method !== "relay.collection.read" && method !== "collection.read" && method !== "collection.subscribe")) return base;
   const collection = collectionRule(params.get(1));
   return collection ? [collection[0], collection[1], 1] as const : base;
 }

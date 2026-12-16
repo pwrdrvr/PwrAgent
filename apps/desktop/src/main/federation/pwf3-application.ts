@@ -1,3 +1,6 @@
+import { denied } from "@pwragent/federation/pwf3-navigation/policy";
+import type { RelayRead } from "@pwragent/federation/pwf3-navigation/rpc";
+import { failure } from "@pwragent/federation/pwf3/cbor";
 import { PeerDirectoryPublisher } from "@pwragent/federation/pwf3-navigation/directory";
 import { resize, tcpClose, tcpOpen, writeRealtime } from "@pwragent/federation/pwf3-streams/realtime-io";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
@@ -21,6 +24,12 @@ type Callbacks = Parameters<NonNullable<CarrierConfig["adaptClient"]>>[1];
 type Tunnel = Awaited<ReturnType<FederationServices["openRaw"]>>;
 
 interface Host {
+  routing?: {
+    local: string;
+    next(target: string): string | undefined;
+    revoked(peer: string): boolean;
+    source(peer: string, via: string): FederationCapability[] | undefined;
+  };
   originRoot: string;
   resourceCheckoutProtocol(peer: string, upstream: boolean): 2 | undefined;
   capabilities(peer: string, upstream: boolean): FederationCapability[] | undefined;
@@ -65,9 +74,39 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     if (!state || session.signal.aborted) throw new Error("Inactive federation session");
     return state;
   };
+  const relay = (session: Session): RelayRead => async ({ target, path }, budget, request, signal, page) => {
+    const routing = host.routing;
+    const from = session.peer!;
+    const source = path[0];
+    const reject = () => failure(WireErrorCode.ERR_SCOPE_DENIED);
+    if (!routing || !get(session).legacy || path.at(-1) !== from || path.includes(routing.local)
+      || path.includes(target) || new Set(path).size !== path.length) return reject();
+    if (routing.revoked(source) || routing.revoked(from) || routing.revoked(target)) {
+      return failure(WireErrorCode.ERR_PEER_REVOKED);
+    }
+    const authorize = () => host.full(from) && host.full(source) && routing.source(source, from);
+    const capabilities = authorize();
+    if (!capabilities) return reject();
+    if (target === routing.local) {
+      const owner = collections(source, capabilities, () => host.directory(source).map(entry));
+      const result = await get(session).navigation.serve(source, owner)(request, signal, page);
+      const current = authorize();
+      return current && capabilities.every(cap => current.includes(cap)) ? result : reject();
+    }
+    if (path.length >= 8) return reject();
+    const hop = routing.next(target);
+    if (!hop || path.includes(hop) || !host.full(hop) || !host.full(target)) return reject();
+    const next = byPeer.get(hop);
+    if (!next) return failure(WireErrorCode.ERR_UPGRADE_REQUIRED);
+    const code = denied(next, request.collection_id);
+    if (code) return failure(code);
+    const result = await get(next).navigation.read(request, budget, signal, { target, path: [...path, routing.local] });
+    return authorize() && byPeer.get(hop) === next ? result : reject();
+  };
+
   const removeRpc = policy.setPwf3RpcDelegate(async (frame, signal, session) => {
     const { link, navigation, legacy } = get(session);
-    if (!await navigation.handle(frame, signal) && (!legacy || !await link.handle(frame, signal))) {
+    if (!await navigation.handle(frame, signal, relay(session)) && (!legacy || !await link.handle(frame, signal))) {
       throw new Error("Unregistered federation RPC");
     }
   });
@@ -160,22 +199,14 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     };
   });
 
-  function attach(session: Session, callbacks?: Callbacks) {
-    const peer = session.peer!;
-    const capabilities = host.capabilities(peer, !!callbacks);
-    // A new SAS/CPace pin has no authenticated legacy capability list. Keep
-    // it out of the router, including all implicit relay and mutation rights.
-    if ((callbacks && !capabilities) || session.signal.aborted) throw new Error("No authenticated application grant");
-    const link = new EnvelopeLink(session, capabilities ?? [], callbacks ?? host.callbacks(peer), streams.blobs,
-      capabilities && host.resourceCheckoutProtocol(peer, !!callbacks));
-    const inventory = () => capabilities ? host.directory(peer).map(entry) : [];
-    const directory = new PeerDirectoryPublisher(BigInt(Date.now()));
+  function collections(peer: string, capabilities: FederationCapability[] | undefined,
+    inventory: () => ReturnType<typeof entry>[]) {
     const requireCapability = (capability: FederationCapability) => {
       if (!host.full(peer) || !capabilities?.includes(capability)) {
         throw Object.assign(new Error("Collection access denied"), { code: WireErrorCode.ERR_SCOPE_DENIED });
       }
     };
-    const owner = new LiveCollections({
+    return new LiveCollections({
       attentionOrder: localAttentionOrder,
       index: async signal => {
         signal.throwIfAborted();
@@ -205,6 +236,19 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
         return readPwf3Scheduled(thread, signal);
       },
     });
+  }
+
+  function attach(session: Session, callbacks?: Callbacks) {
+    const peer = session.peer!;
+    const capabilities = host.capabilities(peer, !!callbacks);
+    // A new SAS/CPace pin has no authenticated legacy capability list. Keep
+    // it out of the router, including all implicit relay and mutation rights.
+    if ((callbacks && !capabilities) || session.signal.aborted) throw new Error("No authenticated application grant");
+    const link = new EnvelopeLink(session, capabilities ?? [], callbacks ?? host.callbacks(peer), streams.blobs,
+      capabilities && host.resourceCheckoutProtocol(peer, !!callbacks));
+    const inventory = () => capabilities ? host.directory(peer).map(entry) : [];
+    const directory = new PeerDirectoryPublisher(BigInt(Date.now()));
+    const owner = collections(peer, capabilities, inventory);
     const navigation = new Pwf3NavigationBridge(session, getDesktopNavigationQueryPool(), owner,
       () => session.allocateRpcId(), directory);
     sessions.set(session, { link, legacy: !!capabilities, navigation, directory, tunnels: new Map(), terminals: new Map(),
@@ -251,6 +295,15 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
           if (receivers.delete(streamId)) await session.sendStream(tcpClose(streamId));
         },
       };
+    },
+    reader(peer: string) {
+      const routing = host.routing;
+      const hop = routing?.next(peer);
+      const session = hop && byPeer.get(hop);
+      if (!routing || !session || !host.full(hop) || !host.full(peer)) return;
+      const { navigation } = get(session);
+      return { read: (request: Parameters<typeof navigation.read>[0], budget: number, signal: AbortSignal) =>
+        navigation.read(request, budget, signal, { target: peer, path: [routing.local] }) };
     },
     navigation(peer: string) {
       const session = byPeer.get(peer);

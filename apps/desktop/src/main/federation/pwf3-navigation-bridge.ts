@@ -1,6 +1,6 @@
 import { projectCollection } from "../app-server/pwf3-collection-service";
 import { EventStream } from "@pwragent/federation/pwf3-navigation/events";
-import { CollectionRpc } from "@pwragent/federation/pwf3-navigation/rpc";
+import { CollectionRpc, type CollectionRoute, type RelayRead, type Read } from "@pwragent/federation/pwf3-navigation/rpc";
 import { guardMutation, stampOrigin } from "@pwragent/federation/pwf3-navigation/origin";
 import { peerRow, readDelta, readPeer, type PeerDirectoryPublisher } from "@pwragent/federation/pwf3-navigation/directory";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
@@ -70,11 +70,11 @@ export class Pwf3NavigationBridge {
     guardMutation(this.session, thread, patch);
   }
 
-  read(request: CollectionRead, budget: number, signal: AbortSignal) {
-    return this.rpc.read(this.session, request, budget, signal);
+  read(request: CollectionRead, budget: number, signal: AbortSignal, route?: CollectionRoute) {
+    return this.rpc.read(this.session, request, budget, signal, route);
   }
 
-  async handle(frame: Pwf3Frame, signal: AbortSignal) {
+  async handle(frame: Pwf3Frame, signal: AbortSignal, relay?: RelayRead) {
     if (frame.lane === 3) {
       await this.events.handle(frame, signal);
       return true;
@@ -97,12 +97,15 @@ export class Pwf3NavigationBridge {
       }
       return true;
     }
-    return this.rpc.handle(this.session, frame, signal, async (request, abort, page) => {
-      const peer = this.session.peer;
+    return this.rpc.handle(this.session, frame, signal, this.serve(this.session.peer), relay);
+  }
+
+  serve(peer: string | undefined, owner?: LiveCollections): Read {
+    return async (request, abort, page) => {
       if (!peer) throw new Error("Unauthenticated navigation");
       try {
         const { result, encodedPage } = await this.pool.readPwf3(peer, request, abort, async ({ signal: admitted }) => {
-          const sources = await this.sources(request, admitted);
+          const sources = owner ? await owner.forRead(request, admitted) : await this.sources(request, admitted);
           admitted.throwIfAborted();
           let encodedPage: Uint8Array | undefined;
           const result = this.pool.readCollection(request, sources, peer, bytes => { encodedPage = bytes; });
@@ -116,7 +119,7 @@ export class Pwf3NavigationBridge {
         }
         throw error;
       }
-    });
+    };
   }
 
   private async resync(epoch: bigint, signal: AbortSignal) {

@@ -43,7 +43,14 @@ it.skipIf(process.platform === "win32")("keeps the paired four-node topology on 
       rmSync(root, { recursive: true, force: true });
     }
   });
-  const guard = await buildOwnerFixture(bundle, "headless", 'export { getAppOverlayStore } from "../state/app-state";');
+  const guard = await buildOwnerFixture(bundle, "headless", `
+    export { getAppOverlayStore } from "../state/app-state";
+    export { readRemoteCollectionIpc } from "../app-server/pwf3-collection-ipc";
+    export { Session } from "@pwragent/federation/pwf3-transport/session";
+    export { requestMap } from "@pwragent/federation/pwf3-navigation/wire";
+    export { encodeCbor } from "@pwragent/federation/pwf3/cbor";
+    export { decodeCollectionResponse } from "@pwragent/federation/pwf3/budget-encoder";
+  `);
   const work = (name: Name) => join(root, name, "workspace");
   const pwrHome = (name: Name) => join(root, name, "pwragent");
   const profileConfig = (name: Name) => join(pwrHome(name), "profiles/t/config.toml");
@@ -205,7 +212,6 @@ file_push_directory = ${JSON.stringify(join(home, "downloads"))}
       const result = await call(viewer, "readCollection", { id, ref, request: { collection_id, page_limit: 25 } });
       expect(result, `collection ${collection_id} on ${viewer} → ${owner}`).toMatchObject({ ok: true, count });
     };
-    const native = Boolean((await state(viewer)).direct[id]);
     await call(owner, "seedDetail", ref);
     await expect(remote("attachDirectoryToThread", { ...ref, path: folder })).resolves.toMatchObject({ ok: true });
     await wait(async () => {
@@ -244,7 +250,7 @@ file_push_directory = ${JSON.stringify(join(home, "downloads"))}
       .resolves.toMatchObject({ queueStatus: "queued", queueEntryId });
     await expect(remote("getNavigationQueueProjection", { protocol: 2, ref }))
       .resolves.toMatchObject({ entries: [expect.objectContaining({ queueEntryId })] });
-    if (native) await nativeCollection(Pwf3CollectionId.THREAD_QUEUE, 1);
+    await nativeCollection(Pwf3CollectionId.THREAD_QUEUE, 1);
     const attention = await remote<{ entries: Array<{ row: { ref: { threadId: string } } }> }>("getNavigationQueryPage", {
       protocol: 2, consumer: "remote-window", query: { kind: "lens", lens: "attention" },
     });
@@ -265,7 +271,7 @@ file_push_directory = ${JSON.stringify(join(home, "downloads"))}
       scheduledFor: Date.now() + 60 * 60_000, displayText: "Scheduled fixture", manualReleaseRequired: true,
       turn: { input: [{ type: "text", text: "Scheduled fixture" }] } });
     await expect(remote("listScheduledThreadActions", { ...ref, projectionProtocol: 2 })).resolves.toMatchObject({ actions: [action.action] });
-    if (native) await nativeCollection(Pwf3CollectionId.SCHEDULED_ACTIONS, 1);
+    await nativeCollection(Pwf3CollectionId.SCHEDULED_ACTIONS, 1);
     await remote("cancelScheduledThreadAction", { id: action.action.id });
 
     const todo = (operation: string, params: unknown) => call(viewer, "todo", { id, operation, params });
@@ -282,12 +288,10 @@ file_push_directory = ${JSON.stringify(join(home, "downloads"))}
     await expect(remote("manageThreadDependencies", { ...ref, action: "list" })).resolves.toMatchObject({
       dependencies: [expect.objectContaining({ mode: "all" })],
     });
-    if (native) {
-      for (const [collection_id, count] of [[Pwf3CollectionId.WORKSPACE_DIRS, 2], [Pwf3CollectionId.THREAD_TODOS, 1],
-        [Pwf3CollectionId.THREAD_DEPENDENCIES, 1], [Pwf3CollectionId.THREAD_SUBAGENTS, 1], [Pwf3CollectionId.THREAD_PRS, 1],
-        [Pwf3CollectionId.THREAD_AUDIT_LOGS, 1]] as const) {
-        await nativeCollection(collection_id, count);
-      }
+    for (const [collection_id, count] of [[Pwf3CollectionId.WORKSPACE_DIRS, 2], [Pwf3CollectionId.THREAD_TODOS, 1],
+      [Pwf3CollectionId.THREAD_DEPENDENCIES, 1], [Pwf3CollectionId.THREAD_SUBAGENTS, 1], [Pwf3CollectionId.THREAD_PRS, 1],
+      [Pwf3CollectionId.THREAD_AUDIT_LOGS, 1]] as const) {
+      await nativeCollection(collection_id, count);
     }
     await remote("markThreadSeen", ref);
     await wait(async () => expect((await remote<{ turnId?: string }>("resolveActiveTurn", ref)).turnId).toBeUndefined());

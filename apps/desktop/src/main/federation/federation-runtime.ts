@@ -4849,7 +4849,7 @@ export class DesktopFederationRuntime {
   }
 
   async readPwf3Collection(target: FederationRemoteTarget, request: CollectionRead) {
-    const navigation = this.application?.navigation(target.instanceId);
+    const navigation = this.application?.navigation(target.instanceId) ?? this.application?.reader(target.instanceId);
     if (!navigation) {
       const code = this.listVisiblePeers().some(peer => peer.instanceId === target.instanceId && peer.status === "connected")
         ? WireErrorCode.ERR_UPGRADE_REQUIRED : WireErrorCode.ERR_PEER_OFFLINE;
@@ -6313,6 +6313,21 @@ export class DesktopFederationRuntime {
             },
           };
           this.application = bindApplication(this.pwf3Policy, carrier, {
+            routing: {
+              local: localInstanceId,
+              revoked: id => this.isPeerLocallyRevoked(id),
+              next: id => {
+                if (this.navigationPeer(id)?.status !== "connected") return;
+                return router.getConnection(id) ? id : this.nextHopPeerId(id);
+              },
+              source: (id, via) => {
+                if (id !== via && !this.authenticatesRelayedOrigin(id, via)) return;
+                const peer = this.navigationPeer(id);
+                if (peer?.status !== "connected") return;
+                const stored = this.safeGetStoredPeer(id);
+                return peer.remembered.capabilities.filter(cap => !stored || stored.capabilities.includes(cap));
+              },
+            },
             originRoot: resolveActiveProfilePath("state/pwf3/thread-origins"),
             resourceCheckoutProtocol: (id, upstream) => {
               if (upstream) return this.gatewayCheckoutV2 ? 2 : undefined;

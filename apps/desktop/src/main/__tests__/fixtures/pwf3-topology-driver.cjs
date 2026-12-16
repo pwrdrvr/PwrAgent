@@ -122,7 +122,9 @@ async function run() {
     pull: ({ id, params }) => runtime.pullMarkdownFile(target(id), params),
     readCollection: async ({ id, request, ref }) => {
       const scoped = ref ? { ...request, scope_params: new Map([[1, ref.threadId], [2, ref.backend]]) } : request;
-      const result = await runtime.readPwf3Collection(target(id), scoped);
+      const ipc = await app.readRemoteCollectionIpc(app.encodeCbor(app.requestMap(scoped)),
+        read => runtime.readPwf3Collection(target(id), read));
+      const result = ipc.ok ? app.decodeCollectionResponse(ipc.value) : ipc;
       return result.ok ? { ok: true, count: result.value.items?.length } : result;
     },
   };
