@@ -477,7 +477,17 @@ export function evaluateProviderEnvKeyEligibility(
   record: Pick<ApiKeyRecord, "provider" | "allowedFeatures" | "baseUrl">,
   entries: readonly ProviderEnvEntry[],
 ): ApiKeyEligibility {
-  const baseUrl = providerEnvBaseUrl(entries);
+  return providerEnvKeyEligibilityAt(record, providerEnvBaseUrl(entries));
+}
+
+/**
+ * `evaluateProviderEnvKeyEligibility` for rows whose base URL is already
+ * known, so checking every vault row reads the rows once, not once per row.
+ */
+export function providerEnvKeyEligibilityAt(
+  record: Pick<ApiKeyRecord, "provider" | "allowedFeatures" | "baseUrl">,
+  baseUrl: string | undefined,
+): ApiKeyEligibility {
   const result = evaluateApiKeyEligibility(record, "agent_environment", baseUrl);
   if (record.baseUrl && !baseUrl) {
     return { ...result, originMismatch: true, eligible: false };

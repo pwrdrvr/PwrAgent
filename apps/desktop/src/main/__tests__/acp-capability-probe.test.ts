@@ -1,7 +1,7 @@
 import os from "node:os";
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
-import { shouldReprobeAcpCapabilities } from "../acp/acp-capability-freshness";
+import { recordWithSessionRuntimeCapabilities, shouldReprobeAcpCapabilities } from "../acp/acp-capability-freshness";
 import { probeAcpRuntimeCapabilities, refreshAcpRuntimeCapabilities } from "../acp/acp-capability-probe";
 import type { AcpInstalledAgentRecord } from "../acp/acp-registry-types";
 import { discoverAcpRuntimeCapabilities } from "../acp/acp-runtime-discovery";
@@ -142,40 +142,71 @@ it("recovers Gemini CLI after the consumer account is replaced", async () => {
 });
 
 // Model of an ACP agent's cached capabilities across Settings saves of its
-// environment rows. Promise: whenever a non-forced refresh treats the cache
-// as fresh, the cache was probed with the rows saved now; a failed probe
-// never marks old capabilities as probed with new rows.
-it("re-probes capabilities after the agent's environment rows change", async () => {
+// environment rows, Settings probes, and agent processes (each started under
+// the rows saved at launch) reporting session capabilities. Promise: whenever
+// a non-forced refresh treats the cache as fresh, its capabilities came from
+// the rows saved now; a failed probe never marks old capabilities as new.
+type CapabilityOp =
+  | { kind: "save"; revision: string | undefined }
+  | { kind: "refresh"; succeeds: boolean }
+  | { kind: "launch" }
+  | { kind: "report"; process: number };
+
+async function replayCapabilities(ops: readonly CapabilityOp[]): Promise<void> {
   const discover = vi.mocked(discoverAcpRuntimeCapabilities);
   const now = 2_000_000_000_000;
-  type Op = { kind: "save"; revision: string | undefined } | { kind: "refresh"; succeeds: boolean };
-  const op: fc.Arbitrary<Op> = fc.oneof(
-    fc.record({ kind: fc.constant("save" as const), revision: fc.constantFrom(undefined, "rev-a", "rev-b") }),
-    fc.record({ kind: fc.constant("refresh" as const), succeeds: fc.boolean() }),
-  );
-  await fc.assert(fc.asyncProperty(fc.array(op, { minLength: 1, maxLength: 12, size: "max" }), async (ops) => {
-    let saved: string | undefined;
-    let record: AcpInstalledAgentRecord = {
-      ...managedAntigravity, backendId: "acp:gemini", registryId: "gemini", launchDescriptor: undefined,
-      runtimeCapabilities: { discoveredAt: now } as never, lastDiscoveredAt: now,
-    };
-    let probedWith: string | undefined;
-    for (const step of ops) {
-      if (step.kind === "save") {
-        saved = step.revision;
-        continue;
-      }
-      if (!shouldReprobeAcpCapabilities(record, record.version, now, { providerEnvRevision: saved })) {
-        expect({ ops, cached: probedWith }).toEqual({ ops, cached: saved });
-        continue;
-      }
+  let saved: string | undefined;
+  let record: AcpInstalledAgentRecord = {
+    ...managedAntigravity, backendId: "acp:gemini", registryId: "gemini", launchDescriptor: undefined,
+    runtimeCapabilities: { discoveredAt: now } as never, lastDiscoveredAt: now,
+  };
+  // The rows the cached capabilities' content came from.
+  let contentFrom: string | undefined;
+  const processes: Array<string | undefined> = [];
+  for (const [step, op] of ops.entries()) {
+    if (op.kind === "save") {
+      saved = op.revision;
+    } else if (op.kind === "launch") {
+      processes.push(saved);
+    } else if (op.kind === "report") {
+      if (!processes.length) continue;
+      const launched = processes[op.process % processes.length];
+      record = recordWithSessionRuntimeCapabilities(record, { discoveredAt: now } as never, now, true, launched);
+      contentFrom = launched;
+    } else if (shouldReprobeAcpCapabilities(record, record.version, now, { providerEnvRevision: saved })) {
       discover.mockReset();
-      if (step.succeeds) discover.mockResolvedValueOnce({ runtimeCapabilities: { discoveredAt: now } as never });
+      if (op.succeeds) discover.mockResolvedValueOnce({ runtimeCapabilities: { discoveredAt: now } as never });
       else discover.mockRejectedValueOnce(new Error("ACP request timed out"));
       record = (await probeAcpRuntimeCapabilities(record, os.tmpdir(), undefined, { providerEnvRevision: saved })).record;
-      if (step.succeeds) probedWith = saved;
+      if (op.succeeds) contentFrom = saved;
+    } else {
+      expect({ step, cachedFrom: contentFrom }).toEqual({ step, cachedFrom: saved });
     }
-  }));
+  }
+}
+
+const capabilityOp: fc.Arbitrary<CapabilityOp> = fc.oneof(
+  fc.record({ kind: fc.constant("save" as const), revision: fc.constantFrom(undefined, "rev-a", "rev-b") }),
+  fc.record({ kind: fc.constant("refresh" as const), succeeds: fc.boolean() }),
+  fc.constant({ kind: "launch" as const }),
+  fc.record({ kind: fc.constant("report" as const), process: fc.nat({ max: 3 }) }),
+);
+
+// Shrunk from the model with session reports keeping the probe's stamp: a
+// process started under old rows reported after the new rows' probe.
+it("re-probes after a process started under old rows reports over a new probe", async () => {
+  await replayCapabilities([
+    { kind: "save", revision: "rev-a" },
+    { kind: "launch" },
+    { kind: "save", revision: "rev-b" },
+    { kind: "refresh", succeeds: true },
+    { kind: "report", process: 0 },
+    { kind: "refresh", succeeds: false },
+  ]);
+});
+
+it("re-probes capabilities after the agent's environment rows change", async () => {
+  await fc.assert(fc.asyncProperty(fc.array(capabilityOp, { minLength: 1, maxLength: 14, size: "max" }), replayCapabilities));
 });
 
 it("gives a managed Antigravity probe with other environment rows its own process", async () => {

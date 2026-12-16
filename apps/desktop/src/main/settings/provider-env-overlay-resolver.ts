@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import type { ApiKeyRecord } from "@pwragent/shared/api-keys";
 import {
-  evaluateProviderEnvKeyEligibility,
   mergeProviderEnv,
+  providerEnvBaseUrl,
+  providerEnvKeyEligibilityAt,
   providerEnvSecretNameProblem,
   redactProviderEnvSecrets,
   type ProviderEnvOverlay,
@@ -117,9 +118,9 @@ export function providerEnvOverlayRevision(
   return createHash("sha256").update(JSON.stringify(material)).digest("hex").slice(0, 16);
 }
 
-function keyProblem(name: string, record: ApiKeyRecord | undefined, overlay: ProviderEnvOverlay, now: number): string | undefined {
+function keyProblem(name: string, record: ApiKeyRecord | undefined, baseUrl: string | undefined, now: number): string | undefined {
   if (!record) return `${name}: its vault key was deleted. Choose another in Settings.`;
-  const eligibility = evaluateProviderEnvKeyEligibility(record, overlay.env);
+  const eligibility = providerEnvKeyEligibilityAt(record, baseUrl);
   if (!eligibility.compatible || !eligibility.enabled) {
     return `${name}: the vault key "${record.name}" is not enabled for Agent environment.`;
   }
@@ -146,6 +147,8 @@ export async function resolveProviderEnvOverlay(
   const records = source.readApiKeyRecords();
   const byId = new Map(records.map((record) => [record.id, record]));
   const now = source.now?.() ?? Date.now();
+  // Read once: every vault row checks its key against the same base URL.
+  const baseUrl = providerEnvBaseUrl(overlay.env);
   const values = new Map<string, string>();
   const secretNames: string[] = [];
   const problems: string[] = [];
@@ -158,7 +161,7 @@ export async function resolveProviderEnvOverlay(
     // A row saved before this rule, or written by hand, is refused here so
     // the value never reaches a launch.
     const exposed = providerEnvSecretNameProblem(backend, entry.name);
-    const problem = exposed ? `${entry.name}: ${exposed}` : keyProblem(entry.name, record, overlay, now);
+    const problem = exposed ? `${entry.name}: ${exposed}` : keyProblem(entry.name, record, baseUrl, now);
     if (problem) {
       problems.push(problem);
       continue;

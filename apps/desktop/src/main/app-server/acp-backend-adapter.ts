@@ -5340,6 +5340,8 @@ export class AcpBackendAdapter {
     }
     const readPreference = this.readJobMonitorCreationPreference;
     const observeJobMonitorCatalog = !!readPreference && verifiedJobMonitorCatalogBuild(agent);
+    // The rows this process starts with, as its launch identity counted them.
+    const launchEnvRevision = this.options.providerEnvRevision?.(agent.backendId);
     const client = new AcpAgentClient({
       backendId: agent.backendId,
       clientCapabilities: { clientInfo: readAcpClientInfo() },
@@ -6062,7 +6064,9 @@ export class AcpBackendAdapter {
             && current.configDependencyFingerprint === agent.configDependencyFingerprint
             && current.launchDescriptor?.command === agent.launchDescriptor?.command
             && this.isRuntimeSelectionCurrent(current))) {
-          const updated = recordWithSessionRuntimeCapabilities(current, runtimeCapabilities, now, reportedModelMenu);
+          const updated = recordWithSessionRuntimeCapabilities(
+            current, runtimeCapabilities, now, reportedModelMenu, launchEnvRevision,
+          );
           this.acpAgentStore?.upsertInstalledAgent(updated);
           if (agent.registryId === "antigravity" && sessionId && reportedModelMenu) {
             this.antigravityCatalogRevision++;

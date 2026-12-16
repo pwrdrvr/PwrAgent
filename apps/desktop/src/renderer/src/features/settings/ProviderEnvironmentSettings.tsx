@@ -2,7 +2,7 @@ import { useMemo, useRef, useState, type FormEvent } from "react";
 import type { DesktopSettingsSnapshot } from "@pwragent/shared/contracts/settings";
 import {
   claudeOverlayUsesAlternateEndpoint,
-  evaluateProviderEnvKeyEligibility,
+  providerEnvKeyEligibilityAt,
   providerEnvBaseUrl,
   tidyProviderEnvOverlay,
   validateProviderCustomModels,
@@ -61,15 +61,17 @@ export function providerEnvRowProblems(
   for (const problem of validateProviderEnvEntries(backendId, overlay.env)) {
     problems.set(problem.index, problem.message);
   }
+  // Looked up once for all rows, so a render reads the rows a fixed number of times.
+  const baseUrl = providerEnvBaseUrl(overlay.env);
+  const keysById = new Map(keys.map((key) => [key.id, key]));
   overlay.env.forEach((entry, index) => {
     if (problems.has(index) || entry.value.kind !== "secretRef") return;
-    const apiKeyId = entry.value.apiKeyId;
-    const record = keys.find((key) => key.id === apiKeyId);
+    const record = keysById.get(entry.value.apiKeyId);
     if (!record) {
       problems.set(index, "This vault key was deleted. Choose another.");
       return;
     }
-    const eligibility = evaluateProviderEnvKeyEligibility(record, overlay.env);
+    const eligibility = providerEnvKeyEligibilityAt(record, baseUrl);
     if (!eligibility.enabled) {
       problems.set(index, `${record.name} is not enabled for Agent environment.`);
     } else if (eligibility.originMismatch) {
