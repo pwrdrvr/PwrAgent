@@ -1,13 +1,18 @@
 import type { ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
-import type { NavigationThreadSummary, ThreadLaunchedThread } from "@pwragent/shared/contracts/navigation";
+import type {
+  NavigationThreadSummary,
+  ThreadLaunchedThread,
+  ThreadTurnFailure,
+} from "@pwragent/shared/contracts/navigation";
 import "../src/renderer/src/styles/fonts.css";
 import "../src/renderer/src/styles/app.css";
 import { TranscriptActivity } from "../src/renderer/src/features/thread-detail/TranscriptActivity";
 import { TranscriptLaunchedTodo } from "../src/renderer/src/features/thread-detail/TranscriptLaunchedTodo";
 import { TranscriptPlan } from "../src/renderer/src/features/thread-detail/TranscriptPlan";
 import { TranscriptReview } from "../src/renderer/src/features/thread-detail/TranscriptReview";
+import { buildTurnFailureActivityEntries } from "../src/renderer/src/features/thread-detail/turn-failure-entries";
 import { ThreadLinkProvider } from "../src/renderer/src/lib/thread-links";
 
 /**
@@ -18,6 +23,7 @@ export type CardHeaderKind =
   | "launchedChip"
   | "launchedPlainChip"
   | "activity"
+  | "warningActivity"
   | "plan"
   | "review";
 
@@ -32,7 +38,7 @@ export type CardHeaderScenario = {
   setupFailed: boolean;
   /** Launches on another machine, which adds the chip's remote-viewer pop-out. */
   remote: boolean;
-  /** The activity, plan, and review header text. */
+  /** The activity, warning, plan, and review header text. */
   summary: string;
   /** How long ago the entries happened; older entries print a date too. */
   age: "today" | "yesterday" | "older";
@@ -98,6 +104,18 @@ function launch(scenario: CardHeaderScenario, id: string, occurredAt: number): T
   };
 }
 
+const TURN_FAILURE_ERROR = "The model connection closed before the response finished.";
+
+/**
+ * The accent-tinted card a failed turn adds to the transcript. Other warning
+ * entries (Codex repair notices, backend warning tones) carry any summary, so
+ * its label follows the scenario like the other cards'.
+ */
+function warningEntry(scenario: CardHeaderScenario, occurredAt: number) {
+  const failure: ThreadTurnFailure = { id: "failure", turnId: "failed-turn", error: TURN_FAILURE_ERROR, occurredAt };
+  return { ...buildTurnFailureActivityEntries([failure])[0]!, summary: scenario.summary };
+}
+
 function Card(props: { kind: CardHeaderKind; children: ReactNode }) {
   return <div data-card-kind={props.kind} style={{ display: "flex", flexDirection: "column", minWidth: 0 }}>{props.children}</div>;
 }
@@ -150,6 +168,9 @@ const fixture = {
           <TranscriptActivity
             entry={{ type: "activity", id: "activity", summary: scenario.summary, status: "completed", createdAt, details: [] }}
           />
+        </Card>
+        <Card kind="warningActivity">
+          <TranscriptActivity entry={warningEntry(scenario, createdAt)} />
         </Card>
         <Card kind="plan">
           <TranscriptPlan
@@ -232,6 +253,7 @@ const HEADERS: Record<CardHeaderKind, string> = {
   launchedChip: ".transcript-launched-todo__header",
   launchedPlainChip: ".transcript-launched-todo__header",
   activity: ".transcript-activity__header",
+  warningActivity: ".transcript-activity__header",
   plan: ".transcript-plan__header",
   review: ".transcript-review__header",
 };
@@ -241,6 +263,7 @@ const LEADS: Record<CardHeaderKind, string> = {
   launchedChip: ".transcript-launched-todo__verb",
   launchedPlainChip: ".transcript-launched-todo__verb",
   activity: ".transcript-activity__label",
+  warningActivity: ".transcript-activity__label",
   plan: ".transcript-plan__summary",
   review: ".transcript-review__eyebrow",
 };
