@@ -25,6 +25,18 @@ http.Server.prototype.emit = function (event, ...args) {
 
 const app = require(path.join(process.argv[2], "dist/index.js"));
 
+// Observe decrypted inbound frames before application dispatch. Keep only
+// counters so the probe cannot retain sessions, frames or shell contents.
+const frames = {};
+const dispatch = app.Session.prototype.dispatch;
+app.Session.prototype.dispatch = function (frame) {
+  const { lane, frameType, streamId, payload } = frame;
+  const method = lane === 2 && frameType === 1 ? app.body(payload).get(1) : frameType;
+  const key = [this.peer, lane, method, lane === 4 && streamId >= 0x40000000 ? "relay" : "plain"].join("/");
+  frames[key] = (frames[key] ?? 0) + 1;
+  return dispatch.call(this, frame);
+};
+
 async function run() {
   await app.prepareOutpostProfile("t");
   const services = await app.startHeadlessHost(undefined, { manageSignals: false });
@@ -43,7 +55,28 @@ async function run() {
     return receiveEnvelope(envelope, from);
   };
   const target = instanceId => ({ scope: "remote", instanceId });
+  let readAbort;
+  let blocked = "idle";
   const calls = {
+    holdRead: source => {
+      const pool = app.getDesktopNavigationQueryPool();
+      const original = pool.readPwf3;
+      pool.readPwf3 = function (peer, request, signal, load) {
+        if (source !== peer) return original.call(this, peer, request, signal, load);
+        pool.readPwf3 = original;
+        blocked = "started";
+        return new Promise((_resolve, reject) => signal.addEventListener("abort", () => {
+          blocked = "cancelled";
+          reject(signal.reason);
+        }, { once: true }));
+      };
+    },
+    blocked: () => blocked,
+    cancel: () => readAbort.abort(),
+    cancellableRead: ({ id, request }) => {
+      readAbort = new AbortController();
+      return runtime.application.reader(id).read(request, 5000, readAbort.signal);
+    },
     async state() {
       const { instanceId, listenUrl, status, peers } = await runtime.health();
       const direct = Object.fromEntries(peers.flatMap(peer => {
@@ -56,6 +89,13 @@ async function run() {
         upstream: runtime.gatewayInstanceId, pwf3: runtime.pwf3Session?.peer,
         paths, migrations, outbound, directoryFrames, peerStatusListeners: runtime.peerStatusListeners.size };
     },
+    frames: () => frames,
+    usage: () => {
+      global.gc();
+      return { heap: process.memoryUsage().heapUsed, listeners: runtime.peerStatusListeners.size,
+        abort: require("node:events").getEventListeners(runtime.pwf3Session.signal, "abort").length };
+    },
+    denyWorkspace: () => runtime.pwf3Session.narrow(runtime.pwf3Session.scopes & ~16n),
     invite: () => runtime.generateInvite({}),
     pair: invite => runtime.importInvite(invite),
     upgrade: async () => {
