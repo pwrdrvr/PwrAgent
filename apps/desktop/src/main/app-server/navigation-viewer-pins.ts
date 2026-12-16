@@ -21,9 +21,23 @@ export async function loadViewerNavigationPins(
   store: Pick<DesktopOwnerStorage, "readMountedRemoteThreadPinNavigationRows" | "updateRemoteThreadPinSnapshots" | "removeRemoteThreadPin">
     & Partial<Pick<DesktopOwnerStorage, "removeRemoteThreadPins">>,
   cache: Pick<RemoteThreadSummaryCache, "resolvePinnedThreads">,
+  options?: { reconcileMounts?: false },
 ): Promise<NavigationThreadSummary[]> {
   const pins = await store.readMountedRemoteThreadPinNavigationRows();
   const resolved = await cache.resolvePinnedThreads(pins);
+  if (options?.reconcileMounts !== false) await reconcileViewerNavigationPins(store, pins, resolved);
+  const ranks = new Map(pins.map((pin) => [federatedThreadIdentityKey(pin.ref), pin.localPinnedRank]));
+  return resolved.threads.map(({ pinnedRank: _ownerRank, ...thread }) => {
+    const rank = thread.federation ? ranks.get(federatedThreadIdentityKey(thread.federation.ref)) : undefined;
+    return rank ? { ...thread, pinnedRank: rank } : thread;
+  });
+}
+
+async function reconcileViewerNavigationPins(
+  store: Parameters<typeof loadViewerNavigationPins>[0],
+  pins: RemoteThreadPin[],
+  resolved: Awaited<ReturnType<RemoteThreadSummaryCache["resolvePinnedThreads"]>>,
+): Promise<void> {
   const mountsToRemove = archivedRemoteThreadPinMounts(pins, [...resolved.archived, ...(resolved.settled ?? [])]);
   if (mountsToRemove.length > 0) {
     const deleted = typeof store.removeRemoteThreadPins === "function"
@@ -40,11 +54,6 @@ export async function loadViewerNavigationPins(
     }
   }
   await store.updateRemoteThreadPinSnapshots(resolved.refreshed);
-  const ranks = new Map(pins.map((pin) => [federatedThreadIdentityKey(pin.ref), pin.localPinnedRank]));
-  return resolved.threads.map(({ pinnedRank: _ownerRank, ...thread }) => {
-    const rank = thread.federation ? ranks.get(federatedThreadIdentityKey(thread.federation.ref)) : undefined;
-    return rank ? { ...thread, pinnedRank: rank } : thread;
-  });
 }
 
 /** Delete only the mount that supplied the archived view. */
