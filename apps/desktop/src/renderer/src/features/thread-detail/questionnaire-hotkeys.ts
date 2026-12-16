@@ -13,13 +13,16 @@ export function questionnaireHotkey(index: number): string | undefined {
 
 export type QuestionnaireHotkeyEvent = Pick<
   KeyboardEvent,
-  "key" | "altKey" | "ctrlKey" | "metaKey" | "shiftKey" | "repeat" | "defaultPrevented" | "isComposing"
+  "key" | "altKey" | "ctrlKey" | "metaKey" | "repeat" | "defaultPrevented" | "isComposing"
 >;
 
 /**
  * The option a key press picks, or undefined when the press is not a
  * hotkey: another handler took it, it is a chord, a held key repeating, an
  * IME composition, or a digit past the options on screen.
+ *
+ * Shift is not a chord here: AZERTY layouts type their digits with it, and
+ * on layouts where Shift turns a digit into a symbol, `key` is that symbol.
  */
 export function questionnaireHotkeyIndex(
   event: QuestionnaireHotkeyEvent,
@@ -32,7 +35,6 @@ export function questionnaireHotkeyIndex(
     || event.altKey
     || event.ctrlKey
     || event.metaKey
-    || event.shiftKey
     || !/^[1-9]$/u.test(event.key)
   ) {
     return undefined;
@@ -67,6 +69,9 @@ const LAYER_SELECTOR = [
 /** The transcript pane a card sits in: focus anywhere in it can answer. */
 const QUESTIONNAIRE_SCOPE_SELECTOR = ".transcript-list__items";
 
+/** Every pending question card; the Star Map can show several at once. */
+const QUESTIONNAIRE_CARD_SELECTOR = ".transcript-questionnaire";
+
 /** True when focus is in a field, or in something that edits text. */
 export function isTypingTarget(element: Element | null): boolean {
   if (!element) return false;
@@ -77,9 +82,11 @@ export function isTypingTarget(element: Element | null): boolean {
 /**
  * Whether a digit pressed with focus on `active` may answer `card`.
  *
- * Focus must be in the card's transcript pane or nowhere in particular
- * (`<body>`). Never in a field, never in or under a dialog, menu or list
- * that is open elsewhere, and never while the card itself is inert.
+ * Focus must be in the card's transcript pane, or nowhere in particular
+ * (`<body>`) while this is the only question card in the window, so one key
+ * never answers several threads. Never in a field, never in or under a
+ * dialog, menu or list that is open elsewhere, never while the card itself
+ * is inert, and never while the card is scrolled out of sight.
  */
 export function questionnaireHotkeyFocusAllowed(active: Element | null, card: Element): boolean {
   if (!card.isConnected || card.closest("[inert]")) return false;
@@ -90,11 +97,33 @@ export function questionnaireHotkeyFocusAllowed(active: Element | null, card: El
     const modal = layer.getAttribute("aria-modal") === "true";
     if (modal || (active !== null && layer.contains(active))) return false;
   }
+  const scope = card.closest(QUESTIONNAIRE_SCOPE_SELECTOR);
   const nowhere = active === null
     || active === ownerDocument.body
     || active === ownerDocument.documentElement
     || !active.isConnected;
-  if (nowhere) return true;
-  const scope = card.closest(QUESTIONNAIRE_SCOPE_SELECTOR) ?? card;
-  return scope.contains(active);
+  if (nowhere) {
+    if (ownerDocument.querySelectorAll(QUESTIONNAIRE_CARD_SELECTOR).length > 1) return false;
+  } else if (!(scope ?? card).contains(active)) {
+    return false;
+  }
+  return isCardInView(card, scope);
+}
+
+/**
+ * Whether any of `card` shows inside its pane and the window. A box with no
+ * height has no layout to judge (a DOM without layout), so it does not block.
+ */
+function isCardInView(card: Element, scope: Element | null): boolean {
+  const box = card.getBoundingClientRect();
+  if (box.height === 0) return true;
+  const view = card.ownerDocument.defaultView;
+  let top = 0;
+  let bottom = view?.innerHeight ?? Number.POSITIVE_INFINITY;
+  const pane = scope?.getBoundingClientRect();
+  if (pane && pane.height > 0) {
+    top = Math.max(top, pane.top);
+    bottom = Math.min(bottom, pane.bottom);
+  }
+  return box.bottom > top && box.top < bottom;
 }

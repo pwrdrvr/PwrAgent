@@ -18,7 +18,9 @@ const markdownLine = fc.oneof(
   fc.constant("- item"),
   fc.constant("    indented code"),
   fc.constant("> already quoted"),
-  fc.string({ maxLength: 12 }).map((text) => text.replace(/[\r\n]/gu, "")),
+  // Fences come only from the lines above, which the oracle models; free text
+  // stays clear of backticks and tildes so it never opens one.
+  fc.string({ maxLength: 12 }).map((text) => text.replace(/[\r\n`~]/gu, "")),
 );
 const markdown = fc
   .array(markdownLine, { maxLength: 12 })
@@ -29,15 +31,20 @@ function unquote(quote: string): string[] {
   return quote === "" ? [] : quote.split("\n").map((line) => line.replace(/^> ?/u, ""));
 }
 
-/** Oracle: trailing spaces off, outer blank lines off, inner blank runs to one. */
+/**
+ * Oracle: trailing spaces off, outer blank lines off, blank runs between
+ * blocks to one, every blank line inside a ``` fence kept.
+ */
 function expectedQuoteLines(source: string): string[] {
   const lines = source.split(/\r?\n|\r/u).map((line) => line.trimEnd());
   const out: string[] = [];
+  let inFence = false;
   for (const line of lines) {
     if (line.trim() === "") {
-      if (out.length > 0 && out.at(-1) !== "") out.push("");
+      if (out.length > 0 && (inFence || out.at(-1) !== "")) out.push("");
     } else {
       out.push(line);
+      if (line.startsWith("```")) inFence = inFence ? line !== "```" : true;
     }
   }
   while (out.at(-1) === "") out.pop();
@@ -57,13 +64,14 @@ describe("formatQuoteBlock", () => {
     );
   });
 
-  it("keeps a code fence and its blank line inside one quote", () => {
-    expect(formatQuoteBlock("Use this:\n\n```ts\nconst a = 1;\n\nconst b = 2;\n```\n\n\n")).toBe(
+  it("keeps a code fence and every blank line inside it in one quote", () => {
+    expect(formatQuoteBlock("Use this:\n\n\n```ts\nconst a = 1;\n\n\nconst b = 2;\n```\n\n\n")).toBe(
       [
         "> Use this:",
         ">",
         "> ```ts",
         "> const a = 1;",
+        ">",
         ">",
         "> const b = 2;",
         "> ```",

@@ -184,12 +184,59 @@ describe("PendingQuestionnaire number keys", () => {
     ["Cmd", { metaKey: true }],
     ["Ctrl", { ctrlKey: true }],
     ["Alt", { altKey: true }],
-    ["Shift", { shiftKey: true }],
     ["a held key", { repeat: true }],
   ])("ignores %s", (_what, init) => {
     const card = renderCard(buildState());
     expect(press(document.body, "1", init)).toBe(true);
     expect(card.onChange).not.toHaveBeenCalled();
+  });
+
+  it("takes a digit typed with Shift, as AZERTY layouts type it, and ignores the symbol Shift makes elsewhere", () => {
+    const card = renderCard(buildState({ multiSelect: true }));
+    expect(press(document.body, "!", { shiftKey: true })).toBe(true);
+    expect(card.onChange).not.toHaveBeenCalled();
+    expect(press(document.body, "2", { shiftKey: true })).toBe(false);
+    expect(card.state().answers[0]).toEqual(expect.objectContaining({ kind: "multi", optionKeys: ["B"] }));
+  });
+
+  it("answers no card from nowhere while several are on screen, and only its own from its pane", () => {
+    const onChangeA = vi.fn();
+    const onChangeB = vi.fn();
+    render(
+      <div>
+        <div className="transcript-list__items" tabIndex={0} data-testid="pane-a">
+          <PendingQuestionnaire state={buildState()} onChange={onChangeA} onSubmit={vi.fn()} />
+        </div>
+        <div className="transcript-list__items" tabIndex={0} data-testid="pane-b">
+          <PendingQuestionnaire state={buildState()} onChange={onChangeB} onSubmit={vi.fn()} />
+        </div>
+      </div>,
+    );
+    expect(press(document.body, "1")).toBe(true);
+    expect(onChangeA).not.toHaveBeenCalled();
+    expect(onChangeB).not.toHaveBeenCalled();
+    const paneB = screen.getByTestId("pane-b");
+    act(() => paneB.focus());
+    press(paneB, "2");
+    expect(onChangeA).not.toHaveBeenCalled();
+    expect(onChangeB).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves a card that is scrolled out of its pane alone", () => {
+    const card = renderCard(buildState());
+    const pane = screen.getByTestId("pane");
+    const box = (top: number, height: number) => ({
+      top, bottom: top + height, left: 0, right: 600, width: 600, height, x: 0, y: top, toJSON: () => ({}),
+    });
+    pane.getBoundingClientRect = () => box(0, 400);
+    const questionnaire = pane.querySelector<HTMLElement>(".transcript-questionnaire")!;
+    questionnaire.getBoundingClientRect = () => box(900, 300);
+    act(() => pane.focus());
+    expect(press(pane, "1")).toBe(true);
+    expect(card.onChange).not.toHaveBeenCalled();
+    questionnaire.getBoundingClientRect = () => box(300, 300);
+    expect(press(pane, "1")).toBe(false);
+    expect(card.onChange).toHaveBeenCalledTimes(1);
   });
 
   it("ignores a digit past the options and any digit while the card is busy", () => {

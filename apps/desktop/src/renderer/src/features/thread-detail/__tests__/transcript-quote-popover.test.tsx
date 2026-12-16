@@ -24,7 +24,7 @@ function Transcript(props: { onQuote: (quote: string) => void }) {
   const paneRef = useRef<HTMLDivElement>(null);
   return (
     <>
-      <div ref={paneRef} className="transcript-list__items" data-testid="pane">
+      <div ref={paneRef} className="transcript-list__items" data-testid="pane" tabIndex={0}>
         <article className="transcript-message transcript-message--user">
           <div className="transcript-message__text">
             <p data-testid="user">Why does the reconnect test fail on Windows?</p>
@@ -140,6 +140,14 @@ describe("TranscriptQuotePopover", () => {
     ].join("\n"));
   });
 
+  it("clamps a triple-click that ends at the start of the next message to the answer", async () => {
+    const { onQuote, pane, popover } = setup();
+    await dragSelect(pane, () => selectBetween(textOf("last"), 0, textOf("second-answer"), 0));
+    expect(popover).toHaveAttribute("data-open", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Quote in composer" }));
+    expect(onQuote).toHaveBeenCalledWith("> It passed 500 runs.");
+  });
+
   it("offers nothing for a selection that leaves its answer", async () => {
     const { pane, popover } = setup();
     await dragSelect(pane, () => selectBetween(textOf("user"), 0, textOf("first"), 10));
@@ -203,6 +211,31 @@ describe("TranscriptQuotePopover", () => {
     vi.useRealTimers();
     await dragSelect(pane, () => selectBetween(textOf("first"), 0, textOf("first"), 12));
     expect(popover).toHaveAttribute("data-open", "true");
+  });
+
+  it("offers the button again when a dismissed selection is made again", async () => {
+    const { pane, popover } = setup();
+    const select = () => selectBetween(textOf("first"), 4, textOf("first"), 10);
+    await dragSelect(pane, select);
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    expect(popover).toHaveAttribute("data-open", "false");
+    document.getSelection()!.collapseToEnd();
+    document.dispatchEvent(new Event("selectionchange"));
+    await nextFrame();
+    // A second double-click on the same word: the same nodes and offsets.
+    select();
+    document.dispatchEvent(new Event("selectionchange"));
+    await nextFrame();
+    expect(popover).toHaveAttribute("data-open", "true");
+  });
+
+  it("returns focus to the transcript when Escape closes the focused button", async () => {
+    const { pane } = setup();
+    await dragSelect(pane, () => selectBetween(textOf("first"), 0, textOf("first"), 10));
+    const button = screen.getByRole("button", { name: "Quote in composer" });
+    act(() => button.focus());
+    fireEvent.keyDown(button, { key: "Escape" });
+    expect(pane).toHaveFocus();
   });
 
   it("closes when the selected row leaves the virtual window", async () => {

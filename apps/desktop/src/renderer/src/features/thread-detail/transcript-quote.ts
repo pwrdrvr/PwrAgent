@@ -14,9 +14,10 @@ export const QUOTABLE_ANSWER_SELECTOR =
 /**
  * Prefixes every line of `markdown` with a blockquote marker.
  *
- * Blank lines at either end are dropped and runs of blank lines inside fold
- * to one, which keeps the quote one block. A blank line inside the quote
- * becomes a bare `>`, so paragraphs stay paragraphs inside the quote.
+ * Blank lines at either end are dropped and runs of blank lines between
+ * blocks fold to one, which keeps the quote one block. Inside a fenced code
+ * block every blank line is kept, so quoted code reads as written. A blank
+ * line inside the quote becomes a bare `>`, so paragraphs stay paragraphs.
  */
 export function formatQuoteBlock(markdown: string): string {
   const lines = markdown
@@ -28,10 +29,15 @@ export function formatQuoteBlock(markdown: string): string {
   while (start < end && lines[start].trim() === "") start += 1;
   while (end > start && lines[end - 1].trim() === "") end -= 1;
   const kept: string[] = [];
+  let fence: string | undefined;
   for (const line of lines.slice(start, end)) {
     const blank = line.trim() === "";
-    if (blank && kept.at(-1) === "") continue;
+    if (blank && fence === undefined && kept.at(-1) === "") continue;
     kept.push(blank ? "" : line);
+    const marker = /^ {0,3}(`{3,}|~{3,})/u.exec(line)?.[1];
+    if (marker === undefined) continue;
+    if (fence === undefined) fence = marker;
+    else if (marker[0] === fence[0] && marker.length >= fence.length && line.trim() === marker) fence = undefined;
   }
   return kept.map((line) => (line ? `> ${line}` : ">")).join("\n");
 }
@@ -52,6 +58,44 @@ export function quotableAnswerForRange(range: Range, within: Element): Element |
   if (!start || !within.contains(start)) return undefined;
   const end = closestElement(range.endContainer)?.closest(QUOTABLE_ANSWER_SELECTOR);
   return end === start ? start : undefined;
+}
+
+/**
+ * The part of `range` to quote and the answer it lies in, or undefined.
+ *
+ * A triple-click, or a drag past an answer's last line, ends the selection
+ * just outside the answer, at the start of whatever follows. When only
+ * whitespace lies outside the answer, the selection is clamped to it. Any
+ * other text outside, such as your own message or the next answer, means
+ * there is nothing to quote.
+ */
+export function quotableSelection(
+  range: Range,
+  within: Element,
+): { range: Range; answer: Element } | undefined {
+  const exact = quotableAnswerForRange(range, within);
+  if (exact) return { range, answer: exact };
+  const startAnswer = closestElement(range.startContainer)?.closest(QUOTABLE_ANSWER_SELECTOR);
+  const endAnswer = closestElement(range.endContainer)?.closest(QUOTABLE_ANSWER_SELECTOR);
+  const answer = startAnswer ?? endAnswer;
+  if (!answer || !within.contains(answer)) return undefined;
+  const document = answer.ownerDocument;
+  const clamped = range.cloneRange();
+  if (!answer.contains(range.startContainer)) {
+    const lead = document.createRange();
+    lead.setStart(range.startContainer, range.startOffset);
+    lead.setEnd(answer, 0);
+    if (lead.toString().trim()) return undefined;
+    clamped.setStart(answer, 0);
+  }
+  if (!answer.contains(range.endContainer)) {
+    const tail = document.createRange();
+    tail.setStart(answer, answer.childNodes.length);
+    tail.setEnd(range.endContainer, range.endOffset);
+    if (tail.toString().trim()) return undefined;
+    clamped.setEnd(answer, answer.childNodes.length);
+  }
+  return clamped.toString().trim() ? { range: clamped, answer } : undefined;
 }
 
 /**

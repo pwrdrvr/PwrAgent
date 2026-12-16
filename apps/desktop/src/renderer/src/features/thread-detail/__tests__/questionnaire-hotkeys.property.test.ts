@@ -15,7 +15,6 @@ const keyEvent = fc.record({
   altKey: fc.boolean(),
   ctrlKey: fc.boolean(),
   metaKey: fc.boolean(),
-  shiftKey: fc.boolean(),
   repeat: fc.boolean(),
   defaultPrevented: fc.boolean(),
   isComposing: fc.boolean(),
@@ -25,7 +24,8 @@ describe("questionnaireHotkeyIndex", () => {
   it("picks option n for a plain press of digit n, and nothing else", () => {
     fc.assert(
       fc.property(keyEvent, fc.integer({ min: 0, max: 14 }), (event, optionCount) => {
-        const plain = !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey
+        // Shift is no chord: AZERTY types its digits with it.
+        const plain = !event.altKey && !event.ctrlKey && !event.metaKey
           && !event.repeat && !event.defaultPrevented && !event.isComposing;
         const digits = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
         const position = digits.indexOf(event.key);

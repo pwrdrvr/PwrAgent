@@ -5,7 +5,7 @@ import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import {
   formatQuoteBlock,
   placeQuotePopover,
-  quotableAnswerForRange,
+  quotableSelection,
   selectionToQuoteMarkdown,
   type QuoteBox,
   type QuotePopoverPlacement,
@@ -27,16 +27,20 @@ function sameEnds(left: SelectionEnds | undefined, right: SelectionEnds): boolea
     && left.endOffset === right.endOffset;
 }
 
-/** The selection's range when it lies inside one answer's prose in `scroller`. */
-function readQuotableSelection(scroller: Element): { range: Range; answer: Element } | undefined {
+/**
+ * The selected part of one answer's prose in `scroller`, and that answer.
+ * `selected` is the live selection range, which a dismissal is keyed to.
+ */
+function readQuotableSelection(
+  scroller: Element,
+): { range: Range; answer: Element; selected: Range } | undefined {
   const selection = document.getSelection();
   if (!selection || selection.isCollapsed || selection.rangeCount === 0) return undefined;
-  const range = selection.getRangeAt(0);
+  const selected = selection.getRangeAt(0);
   // A virtual row that unmounted takes its text nodes with it.
-  if (!range.startContainer.isConnected || !range.endContainer.isConnected) return undefined;
-  const answer = quotableAnswerForRange(range, scroller);
-  if (!answer || !range.toString().trim()) return undefined;
-  return { range, answer };
+  if (!selected.startContainer.isConnected || !selected.endContainer.isConnected) return undefined;
+  const quotable = quotableSelection(selected, scroller);
+  return quotable ? { ...quotable, selected } : undefined;
 }
 
 function toBox(rect: DOMRect | DOMRectReadOnly): QuoteBox {
@@ -97,10 +101,13 @@ export function TranscriptQuotePopover(props: {
     const surface = surfaceRef.current;
     const quotable = scroller ? readQuotableSelection(scroller) : undefined;
     if (!scroller || !surface || !quotable) {
+      // A selection that went away may come back with the same ends, as a
+      // second double-click on the same word does; it gets its button again.
+      dismissedRef.current = undefined;
       hide();
       return;
     }
-    if (sameEnds(dismissedRef.current, quotable.range)) return;
+    if (sameEnds(dismissedRef.current, quotable.selected)) return;
     dismissedRef.current = undefined;
     const lines = typeof quotable.range.getClientRects === "function"
       ? Array.from(quotable.range.getClientRects(), toBox)
@@ -143,6 +150,7 @@ export function TranscriptQuotePopover(props: {
     const onPointerDown = (event: PointerEvent) => {
       if (event.button !== 0) return;
       draggingRef.current = true;
+      dismissedRef.current = undefined;
       hide();
     };
     const onPointerUp = () => {
@@ -192,8 +200,13 @@ export function TranscriptQuotePopover(props: {
       const scroller = props.scrollContainerRef.current;
       const quotable = scroller ? readQuotableSelection(scroller) : undefined;
       if (quotable) {
-        const { startContainer, startOffset, endContainer, endOffset } = quotable.range;
+        const { startContainer, startOffset, endContainer, endOffset } = quotable.selected;
         dismissedRef.current = { startContainer, startOffset, endContainer, endOffset };
+      }
+      // The button is about to hide; a keyboard user who was on it goes back
+      // to the transcript rather than to nowhere.
+      if (surfaceRef.current?.contains(document.activeElement)) {
+        scroller?.focus({ preventScroll: true });
       }
       hide();
     },
