@@ -1,5 +1,9 @@
 import { readRetainedTranscriptAudio } from "../../app-server/transcript-audio";
 import type { FactoryAdmission } from "@pwragent/owner-core/factory-admission";
+import { LiveCollections } from "../../app-server/pwf3-live-collections";
+import { localAttentionOrder } from "../../app-server/pwf3-attention-order";
+import { localThreadTodoOperations } from "../../thread-todos/thread-todo-operations";
+import { readCollectionIpc } from "../../app-server/pwf3-collection-ipc";
 import { NavigationWindowPageDeltas } from "../../app-server/navigation-window-page-deltas";
 import { isAppServerBackendKind, type NavigationQueryPage } from "@pwragent/shared/contracts/navigation";
 import type { SetTranscriptForgeReferencesRequest, TranscriptForgeReferenceStatuses } from "@pwragent/shared/contracts/forge-references";
@@ -971,6 +975,27 @@ export function registerAppServerIpcHandlers(
   ipcMain.removeHandler(NAVIGATION_SNAPSHOT_CHANNEL);
   ipcMain.handle(NAVIGATION_SNAPSHOT_CHANNEL, async () => {
     throw new Error("Full navigation snapshots are retired. Upgrade this window and its owning instance to navigation query protocol 2.");
+  });
+  const collections = new LiveCollections({
+    attentionOrder: localAttentionOrder,
+    index: () => loadLocalNavigationQueryIndex({ callerReason: "collection.read", reuseSettledLive: true }),
+    todos: async thread => (await localThreadTodoOperations.listTodos({
+      backend: thread.source, threadId: thread.id, status: "all",
+    })).todos,
+    dependencies: async thread => (await appServerService.manageThreadDependencies({
+      action: "list", backend: thread.source, threadId: thread.id,
+    })).dependencies,
+    peers: () => getDesktopFederationRuntime().listVisiblePeers().map(peer => ({
+      peerId: peer.instanceId, displayName: peer.label, coreFeatures: 0n,
+      domainProfiles: new Map(), statusFlags: peer.status === "connected" ? 1 : 0,
+    })),
+  });
+  ipcMain.removeHandler("pwf3:collection.read");
+  ipcMain.handle("pwf3:collection.read", async (event, bytes: Uint8Array) => {
+    if (federationWindowTargetForWebContents(event.sender)) {
+      return navigationIpcFailure({ code: WireErrorCode.ERR_SCOPE_DENIED });
+    }
+    return readCollectionIpc(collections, getDesktopNavigationQueryPool(), bytes);
   });
   ipcMain.removeHandler(OWNER_REQUEST_CHANNEL);
   ipcMain.handle(OWNER_REQUEST_CHANNEL, async (event, request: OwnerNavigationRequest, consumerId?: string) => {
@@ -2069,6 +2094,7 @@ export async function disposeAppServerIpcHandlers(): Promise<void> {
   for (const controller of threadSearchControllers.values()) controller.abort(new Error("Search service stopped."));
   threadSearchControllers.clear();
   ipcMain.removeHandler(NAVIGATION_SNAPSHOT_CHANNEL);
+  ipcMain.removeHandler("pwf3:collection.read");
   ipcMain.removeHandler(OWNER_REQUEST_CHANNEL);
   ipcMain.removeHandler(NAVIGATION_REMOVE_DIRECTORY_CHANNEL);
   ipcMain.removeHandler(NAVIGATION_SET_BROWSE_MODE_CHANNEL);

@@ -2,6 +2,7 @@ import { Pwf3CoreFeature, WireErrorCode as E, wireRetryable, type DetCbor } from
 import * as crypto from "../pwf3-crypto/index";
 import { decodeCbor, encodeCbor } from "../pwf3/cbor";
 import { Pwf3Codec, encodeWireError, type Pwf3Frame } from "../pwf3/codec";
+import { collectionRule } from "../pwf3-navigation/policy";
 import { Credit, flow, Mux, protocol, unwrap } from "./mux";
 
 type Keys = ReturnType<ReturnType<typeof crypto.initiate>["accept"]>["session"];
@@ -41,13 +42,22 @@ function uint(value: DetCbor | undefined) {
 
 const methods = new Map<string, readonly [bigint, number, number]>([
   ["collection.read", [1n, 1, 1]],
+  ["navigation.read", [1n, 1, 1]],
+  ["collection.subscribe", [1n, 1, 1]],
   ["thread.interrupt", [4n, 2, 1]],
 ]);
+
+function rpcRule(method: DetCbor | undefined, params: DetCbor | undefined) {
+  const base = typeof method === "string" ? methods.get(method) : undefined;
+  if (!base || !(params instanceof Map) || (method !== "collection.read" && method !== "collection.subscribe")) return base;
+  const collection = collectionRule(params.get(1));
+  return collection ? [collection[0], collection[1], 1] as const : base;
+}
 
 function dataScope({ lane, frameType }: Pwf3Frame) {
   if (lane === 4) return frameType <= 2 ? 64n : 128n;
   if (lane === 5) return 512n;
-  return lane === 3 ? 1n : 0n;
+  return lane === 3 || (lane === 1 && frameType === 8) ? 1n : 0n;
 }
 
 function budget(frame: Pwf3Frame, elapsed: number) {
@@ -219,14 +229,31 @@ export class Session {
       signal.removeEventListener("abort", cancel);
       this.pendingRpc.delete(streamId);
     };
-    this.pendingRpc.set(streamId, { remove, required: methods.get(method)?.[0] ?? 0n });
+    this.pendingRpc.set(streamId, { remove, required: rpcRule(method, params)?.[0] ?? 0n });
     this.send({ lane: 2, frameType: 1, streamId, flags: 0, payload });
   }
 
-  send(frame: Pwf3Frame) {
+  sendPeerDirDelta(payload: Uint8Array) {
+    if (this.features & Pwf3CoreFeature.CORE_PEER_DIR_DELTA) {
+      this.send({ lane: 1, frameType: 8, streamId: 0, flags: 0, payload });
+    }
+  }
+
+  private navigationAllowed(frame: Pwf3Frame) {
+    return (this.scopes & 1n) !== 0n && (this.profiles?.get(1) ?? 0) >= 1
+      && (frame.lane !== 1 || !!(this.features & Pwf3CoreFeature.CORE_PEER_DIR_DELTA));
+  }
+
+  send(frame: Pwf3Frame, eventCollection?: number) {
     if (this.closed || !this.tx) return;
     try {
       let required = dataScope(frame);
+      if (required === 1n && !this.navigationAllowed(frame)) return;
+      if (frame.lane === 3 && eventCollection !== undefined) {
+        const rule = collectionRule(eventCollection);
+        if (!rule || (this.scopes & rule[0]) !== rule[0] || !this.profiles?.get(rule[1])) return;
+        required = rule[0];
+      }
       if (frame.lane === 2) {
         if (frame.frameType === 1) required = this.pendingRpc.get(frame.streamId)?.required ?? 0n;
         if (frame.frameType === 2 || frame.frameType === 5) {
@@ -343,6 +370,9 @@ export class Session {
         this.expected = 0n;
         this.rx!.acceptKeyUpdate();
         break;
+      case 8:
+        void this.dispatch(frame).catch(() => this.close(protocol));
+        break;
       case 10:
         if (typeof first !== "number" && typeof first !== "bigint") throw protocol;
         this.narrow(BigInt(first));
@@ -407,7 +437,7 @@ export class Session {
     const { lane, streamId, frameType } = frame;
     if (lane !== 2) {
       const scope = dataScope(frame);
-      if (!(this.scopes & scope)) return this.close(E.ERR_SCOPE_DENIED);
+      if (!(this.scopes & scope) || (scope === 1n && !this.navigationAllowed(frame))) return this.close(E.ERR_SCOPE_DENIED);
       let task = this.dataTasks.get(scope);
       if (!task) {
         task = new AbortController();
@@ -424,10 +454,14 @@ export class Session {
       if (frameType !== 5) this.pendingRpc.get(streamId)?.remove();
       return this.options.handle(frame, this.lifetime.signal, this);
     }
-    const method = body(frame).get(1);
-    const rule = typeof method === "string" && methods.get(method);
+    const envelope = body(frame);
+    const method = envelope.get(1);
+    const rule = rpcRule(method, envelope.get(3));
     if (!rule || (this.scopes & rule[0]) !== rule[0] || (this.profiles?.get(rule[1]) ?? 0) < rule[2]) {
       return this.dispatchError(streamId, E.ERR_SCOPE_DENIED, true);
+    }
+    if (rule[0] & 1n && !this.profiles?.get(1)) {
+      return this.dispatchError(streamId, E.ERR_PROFILE_UNSUPPORTED, true);
     }
     const { left } = budget(frame, 0);
     if (!left) return this.dispatchError(streamId, E.ERR_DEADLINE_EXCEEDED, true);
