@@ -1820,6 +1820,10 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
           void ports.emit({
             backend,
             notification: { method: "backend/providerStatus/updated", params: { backend } },
+          }).catch((error: unknown) => {
+            backendRegistryLog.warn("Could not republish an agent after a Settings environment change", {
+              backend, error: error instanceof Error ? error.message : String(error),
+            });
           });
         }
       }

@@ -1404,7 +1404,10 @@ export class ClaudeBackend {
     const { overlay, problems } = await this.options.resolveProviderEnvOverlay();
     if (problems.length) {
       if (strict) throw new Error(`Claude environment in Settings: ${problems[0]}`);
-      claudeBackendLog.warn("Leaving unusable Claude environment rows out of a helper launch", { problems });
+      // Never apply part of the rows: a base URL without its token would send
+      // Claude Code's own sign-in to that host.
+      claudeBackendLog.warn("Starting a Claude helper without the Settings environment rows", { problems });
+      return { env };
     }
     if (!overlay?.names.length) return { env };
     const applied = overlay.applyTo(env);
@@ -2938,7 +2941,9 @@ export class ClaudeBackend {
                 turn.goneOwnSdkSessionId = live.resumed!.sdkSessionId;
               }
             }
-            turn.resultFailure ??= sessionGone ?? claudeResultFailure(message);
+            const resultFailure = claudeResultFailure(message);
+            turn.resultFailure ??= sessionGone
+              ?? (resultFailure && live.redactSecrets ? live.redactSecrets(resultFailure) : resultFailure);
             // The totals are cumulative. A turn stopped after this result must
             // not bill its spend to the next turn.
             if (claudeHasModelUsage(message.modelUsage)) session.modelUsage = message.modelUsage;

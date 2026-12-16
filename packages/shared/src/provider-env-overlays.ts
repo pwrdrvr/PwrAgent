@@ -93,7 +93,8 @@ const RESERVED_CLAUDE = new Set([
 /** OpenCode's staged provider config is PwrAgent's. */
 const RESERVED_OPENCODE = new Set(["OPENCODE_CONFIG"]);
 
-const CREDENTIAL_NAME = /(API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_?KEY|ACCESS_?KEY|COOKIE|AUTH_?HEADER)/i;
+// Whole underscore-separated words only: MAX_THINKING_TOKENS is a limit, not a token.
+const CREDENTIAL_NAME = /(?:^|_)(?:API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|PRIVATE_?KEY|ACCESS_?KEY|COOKIE|AUTH_?HEADER)(?:$|_)/i;
 /** Names that point at a credential instead of holding one. */
 const CREDENTIAL_LOCATOR_NAME = /(_FILE|_PATH|_DIR|_URL|_PROFILE)$|^GOOGLE_APPLICATION_CREDENTIALS$/i;
 const SECRET_LITERAL = new RegExp([

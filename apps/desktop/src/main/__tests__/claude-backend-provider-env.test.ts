@@ -40,6 +40,8 @@ function harness(params: {
   keys?: () => ApiKeyRecord[];
   revision?: () => string | undefined;
   fail?: boolean;
+  failResult?: boolean;
+  inspected?: NodeJS.ProcessEnv[];
 }) {
   const launches: Options[] = [];
   const terminal: Array<{ method: string; params: Record<string, unknown> }> = [];
@@ -48,6 +50,11 @@ function harness(params: {
     launches.push(args.options ?? {});
     async function* stream() {
       for await (const _ of args.prompt as AsyncIterable<SDKUserMessage>) {
+        if (params.failResult) {
+          yield { type: "result", subtype: "success", is_error: true,
+            result: `API Error: 401 invalid bearer ${SECRET}` } as SDKMessage;
+          continue;
+        }
         if (params.fail) {
           args.options?.stderr?.(`gateway said: bearer ${SECRET} is not valid\n`);
           throw new Error(`Bedrock rejected the token ${SECRET}`);
@@ -65,7 +72,10 @@ function harness(params: {
   const backend = new ClaudeBackend({
     store: new ClaudeSessionStore(root),
     query: run,
-    inspectInstallation: async () => ({ executable: "/fixture/claude", authStatus: "signed-in" }),
+    inspectInstallation: async (options) => {
+      params.inspected?.push(options?.env ?? {});
+      return { executable: "/fixture/claude", authStatus: "signed-in" };
+    },
     resolveEnv: async () => ({ PATH: "/fixture", AWS_BEARER_TOKEN_BEDROCK: "from-the-shell" }),
     resolveProviderEnvOverlay: resolve,
     providerEnvRevision: params.revision ?? (() => "rev-1"),
@@ -134,6 +144,40 @@ describe("Claude Settings environment", () => {
       const failure = JSON.stringify(terminal);
       expect(failure).toContain("turn/failed");
       expect(failure).not.toContain(SECRET);
+    } finally {
+      await backend.close();
+    }
+  });
+
+  it("masks the vault value in an error result from Claude Code", async () => {
+    const { backend, terminal, settled } = harness({ overlay: () => BEDROCK, failResult: true });
+    try {
+      const { threadId } = await backend.startThread({ cwd: root, executionMode: "default" });
+      await backend.startTurn({ threadId, input: [{ type: "text", text: "Go" }] }).catch(() => {});
+      await settled.current.promise;
+      const failure = JSON.stringify(terminal);
+      expect(failure).toContain("401 invalid bearer");
+      expect(failure).not.toContain(SECRET);
+    } finally {
+      await backend.close();
+    }
+  });
+
+  it("starts helpers without any rows when one row's vault key cannot be used", async () => {
+    const gateway: ProviderEnvOverlay = {
+      env: [
+        { name: "ANTHROPIC_BASE_URL", value: { kind: "literal", value: "https://llm.corp.example" } },
+        { name: "ANTHROPIC_AUTH_TOKEN", value: { kind: "secretRef", apiKeyId: KEY.id } },
+      ],
+      customModels: [],
+    };
+    const inspected: NodeJS.ProcessEnv[] = [];
+    const { backend } = harness({ overlay: () => gateway, keys: () => [{ ...KEY, allowedFeatures: [] }], inspected });
+    try {
+      await backend.discover({ models: false });
+      expect(inspected.length).toBeGreaterThan(0);
+      expect(inspected.at(-1)?.ANTHROPIC_BASE_URL).toBeUndefined();
+      expect(inspected.at(-1)?.ANTHROPIC_AUTH_TOKEN).toBeUndefined();
     } finally {
       await backend.close();
     }

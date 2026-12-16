@@ -176,7 +176,6 @@ export function ProviderEnvironmentSettings(props: {
     setModelDraft({ id: "", label: "", contextWindow: "" });
   };
 
-  const showRowProblems = attempted || draft.dirty;
   const routesAway = props.backendId === "claude" && claudeOverlayUsesAlternateEndpoint(overlay.env);
 
   return (
@@ -229,7 +228,9 @@ export function ProviderEnvironmentSettings(props: {
           ) : (
             <ul className="provider-env__rows">
               {state.env.map((row, index) => {
-                const problem = showRowProblems ? rowProblems.get(index) : undefined;
+                // Saved rows show their problems too: a vault key can be
+                // deleted, disabled or expire after the rows were saved.
+                const problem = rowProblems.get(index);
                 const hint = providerEnvHint(row.name);
                 const nameId = `provider-env-${props.backendId}-${index}-name`;
                 const metaId = `provider-env-${props.backendId}-${index}-meta`;

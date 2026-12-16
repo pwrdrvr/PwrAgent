@@ -2913,7 +2913,10 @@ export class AcpBackendAdapter {
         const { overlay, problems } = await resolve(backend);
         if (problems.length) {
           if (strict) throw new Error(`${backend} environment in Settings: ${problems[0]}`);
+          // Never apply part of the rows: a base URL without its key would
+          // send the agent's own sign-in to that host.
           acpBackendAdapterLog.warn("acp_provider_env_rows_skipped", { backend, problems });
+          return undefined;
         }
         return overlay?.names.length ? overlay : undefined;
       },

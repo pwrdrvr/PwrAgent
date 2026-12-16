@@ -171,6 +171,13 @@ describe("validateProviderEnvEntries", () => {
     ));
   });
 
+  it.each(["CLAUDE_CODE_MAX_OUTPUT_TOKENS", "MAX_THINKING_TOKENS", "AWS_REGION", "ANTHROPIC_SMALL_FAST_MODEL"])(
+    "takes the limit or setting %s as a plain value",
+    (name) => {
+      expect(validateProviderEnvEntries("claude", [{ name, value: { kind: "literal", value: "4096" } }])).toEqual([]);
+    },
+  );
+
   it.each([
     ["claude", "PATH"],
     ["claude", "node_options"],

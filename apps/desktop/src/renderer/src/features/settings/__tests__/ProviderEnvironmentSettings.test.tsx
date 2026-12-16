@@ -99,6 +99,16 @@ describe("ProviderEnvironmentSettings", () => {
     expect(document.activeElement?.getAttribute("aria-label")).toBe("Name of ANTHROPIC_AUTH_TOKEN");
   });
 
+  it("shows a saved row whose vault key was deleted without waiting for an edit", () => {
+    renderSection({
+      claude: {
+        env: [{ name: "AWS_BEARER_TOKEN_BEDROCK", value: { kind: "secretRef", apiKeyId: "ak_deleted0001" } }],
+        customModels: [],
+      },
+    });
+    expect(screen.getByText("This vault key was deleted. Choose another.")).toBeTruthy();
+  });
+
   it("explains that turn keys stop working with another endpoint", () => {
     renderSection({
       claude: { env: [{ name: "ANTHROPIC_BASE_URL", value: { kind: "literal", value: "https://openrouter.ai/api" } }], customModels: [] },
