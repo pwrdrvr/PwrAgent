@@ -246,7 +246,11 @@ export class Session {
     this.lastRequestId = streamId;
     const cancel = () => {
       this.pendingRpc.get(streamId)?.remove();
-      if (this.mux.cancelQueued(streamId)) return;
+      if (this.mux.cancelQueued(streamId)) {
+        // Removing a blocked request can expose a smaller same-ID reply.
+        this.scheduleFlush();
+        return;
+      }
       this.send({ lane: 2, frameType: 4, streamId, flags: 0, payload: fields(E.ERR_CANCELLED) });
     };
     const timer = setTimeout(() => {

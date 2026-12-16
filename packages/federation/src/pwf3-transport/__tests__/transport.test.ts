@@ -401,3 +401,30 @@ it("allocates increasing RPC IDs even across explicit callers", async () => {
     p.server.close();
   }
 });
+
+it("flushes a crossed reply when cancellation removes a credit-blocked request", async () => {
+  const received: number[] = [];
+  const p = pair(async ({ frameType }, _, session) => {
+    if (session.peer === viewer.id) received.push(frameType);
+  });
+  await p.drain();
+  p.server.request(1, "collection.read", 1000, null, p.server.signal);
+  await p.drain();
+  // Hold delivery to the server. Two stream items leave room for the
+  // terminal reply, but not a new request in the opposite direction.
+  const frame = { lane: 2 as const, streamId: 1, flags: 0 };
+  for (let i = 0; i < 2; i++) {
+    await p.client.sendStream({ ...frame, frameType: 5, payload: fields(i, Buffer.alloc(262000)) });
+  }
+  const caller = new AbortController();
+  await Promise.resolve();
+  p.client.request(1, "collection.read", 1000, Buffer.alloc(512), caller.signal);
+  p.client.send({ ...frame, frameType: 2, payload: fields(true) });
+  const before = p.queue.length;
+  caller.abort();
+  await Promise.resolve();
+  // No WINDOW_UPDATE or heartbeat should be needed to start this write.
+  expect(p.queue.length).toBe(before + 1);
+  await p.drain();
+  expect(received).toEqual([5, 5, 2]);
+});
