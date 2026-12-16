@@ -22,8 +22,10 @@ import { isValidApiKeyId } from "./api-keys";
 import { findOfferedModelOption } from "./model-context-variant";
 import { formatOpenCodeProviderLabel, openCodeProviderIdOfModel } from "./opencode-providers";
 import {
+  CODEX_PROVIDER_AUTHORIZATION_CLASH_MESSAGE,
   codexProviderEnvHttpHeaders,
   codexProviderHeaderEnvNames,
+  findCodexProviderAuthorizationHeader,
   tomlInlineStringTable,
   validateCodexProviderHeaders,
   validateCodexProviderQueryParams,
@@ -618,6 +620,9 @@ export function validateCodexModelProviders(value: unknown): CodexModelProviderS
       harnesses = MODEL_PROVIDER_HARNESSES.filter((harness) => selected.has(harness));
     }
     const headers = entry.headers === undefined ? undefined : validateCodexProviderHeaders(entry.headers, label);
+    if (apiKeyId && findCodexProviderAuthorizationHeader(headers)) {
+      throw new Error(`${label} ${CODEX_PROVIDER_AUTHORIZATION_CLASH_MESSAGE}`);
+    }
     const queryParams = entry.queryParams === undefined
       ? undefined
       : validateCodexProviderQueryParams(entry.queryParams, label);

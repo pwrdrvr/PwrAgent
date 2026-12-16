@@ -602,6 +602,13 @@ export type ManagedCodexSelectionChange = {
   runtime?: ManagedCodexRuntime;
 };
 
+/** Reads shared while resolving several providers' gateway headers. */
+type GatewayResolution = {
+  /** Vault secrets by API key id. */
+  secrets: Map<string, string | undefined>;
+  spawnEnv?: NodeJS.ProcessEnv;
+};
+
 type ConfigReadResult = {
   config: DesktopSettingsConfig;
   error?: string;
@@ -4852,17 +4859,19 @@ export class DesktopSettingsService {
    */
   async resolveCodexProviderGateway(
     provider: CodexModelProviderSettings,
+    shared: GatewayResolution = { secrets: new Map() },
   ): Promise<CodexProviderGatewayRequest> {
     const headers: Record<string, string> = {};
-    const secrets = new Map<string, string | undefined>();
-    let spawnEnv: NodeJS.ProcessEnv | undefined;
     for (const header of provider.headers ?? []) {
       let value: string | undefined;
       if (header.source === "env") {
-        spawnEnv ??= await this.resolveHostSpawnEnvAsync();
-        value = spawnEnv[header.env] || undefined;
+        shared.spawnEnv ??= await this.resolveHostSpawnEnvAsync();
+        value = shared.spawnEnv[header.env] || undefined;
       } else {
-        value = codexProviderHeaderEnvValue(header, await this.readGatewayHeaderSecret(provider, header, secrets));
+        value = codexProviderHeaderEnvValue(
+          header,
+          await this.readGatewayHeaderSecret(provider, header, shared.secrets),
+        );
       }
       if (value) headers[header.name] = value;
     }
@@ -4870,6 +4879,30 @@ export class DesktopSettingsService {
       headers,
       query: (provider.queryParams ?? []).map(({ name, value }) => [name, value]),
     };
+  }
+
+  /**
+   * Gateway settings for every provider that has any, by provider id, for
+   * OpenCode's config. Each vault key and the login-shell environment are
+   * read once for the whole set. Gateway-managed providers are left out, as
+   * for Codex.
+   */
+  async resolveCodexProviderGateways(
+    providers: readonly CodexModelProviderSettings[],
+  ): Promise<Record<string, CodexProviderGatewayRequest>> {
+    const gateways: Record<string, CodexProviderGatewayRequest> = {};
+    const shared: GatewayResolution = { secrets: new Map() };
+    for (const provider of providers) {
+      if (provider.managedByGateway) continue;
+      if (!provider.headers?.length && !provider.queryParams?.length) continue;
+      Object.defineProperty(gateways, provider.id, {
+        value: await this.resolveCodexProviderGateway(provider, shared),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return gateways;
   }
 
   /**

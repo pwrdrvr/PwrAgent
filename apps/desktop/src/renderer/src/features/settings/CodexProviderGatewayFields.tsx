@@ -114,7 +114,6 @@ export function ProviderGatewayFields(props: {
   baseUrl: string;
   snapshot: DesktopSettingsSnapshot;
   disabled?: boolean;
-  runsOnOpenCode: boolean;
   onChange: (patch: { headers?: GatewayHeaderDraft[]; queryParams?: GatewayQueryParamDraft[] }) => void;
 }) {
   const keyOptions = (props.snapshot.apiKeys?.keys ?? [])
@@ -131,7 +130,7 @@ export function ProviderGatewayFields(props: {
       <SettingsField
         layout="stacked"
         label="Headers"
-        sub="Sent with every request to this provider. Values never appear in Codex's command line or in logs."
+        sub="Sent with every request to this provider. Values never appear on a command line, in a config file PwrAgent writes, or in logs."
         control={(
           <div aria-label="Gateway headers" className="codex-provider-gateway" role="group">
             {props.headers.map((row) => (
@@ -158,7 +157,7 @@ export function ProviderGatewayFields(props: {
             </div>
           </div>
         )}
-        help={keyedHeaders.length || props.runsOnOpenCode ? (
+        help={keyedHeaders.length ? (
           <>
             {keyedHeaders.map((row) => (
               <span key={row.key} className="codex-provider-gateway__note">
@@ -168,16 +167,13 @@ export function ProviderGatewayFields(props: {
                   : "needs an API key. Until one is chosen, it is not sent."}
               </span>
             ))}
-            {props.runsOnOpenCode && (props.headers.length || props.queryParams.length) ? (
-              <span className="codex-provider-gateway__note">Headers and query parameters apply to Codex. OpenCode does not send them.</span>
-            ) : null}
           </>
         ) : undefined}
       />
       <SettingsField
         layout="stacked"
         label="Query parameters"
-        sub={<>Added to every request URL. Saved in <code>config.toml</code> and passed to Codex in plain text, so don't put secrets here.</>}
+        sub={<>Added to every request URL. Saved in <code>config.toml</code> and passed to Codex and OpenCode in plain text, so don't put secrets here.</>}
         control={(
           <div aria-label="Query parameters" className="codex-provider-gateway" role="group">
             {props.queryParams.map((row) => {

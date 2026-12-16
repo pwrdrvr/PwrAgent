@@ -37,6 +37,10 @@ import {
   formatOpenCodeProviderLabel,
   openCodeProviderIdOfModel,
 } from "@pwragent/shared/opencode-providers";
+import {
+  CODEX_PROVIDER_AUTHORIZATION_CLASH_MESSAGE,
+  findCodexProviderAuthorizationHeader,
+} from "@pwragent/shared/codex-provider-gateway";
 import { codexModelProviderOffline } from "@pwragent/shared/provider-picker";
 import type { DesktopSettingsSnapshot } from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../lib/desktop-api";
@@ -243,6 +247,12 @@ export function ModelProvidersSettings(props: ModelProvidersSettingsProps) {
       const provider = providerFromDraft(draft, providerModelSource(draft, editingCatalog, test).models);
       if (providerRunsOnHarness(provider, "codex") && provider.toolDiscovery === "portable" && !provider.modelMetadata?.some(model => model.supportsPortableDiscovery)) {
         throw new Error("Choose a model and run Test connection to verify portable discovery before saving.");
+      }
+      // A key saved before named keys is not in the provider's settings, so
+      // the shared validator cannot see it.
+      if (editing?.hasApiKey && !draft.removeKey && !provider.apiKeyId
+        && findCodexProviderAuthorizationHeader(provider.headers)) {
+        throw new Error(`This provider ${CODEX_PROVIDER_AUTHORIZATION_CLASH_MESSAGE}`);
       }
       const others = props.providers
         .filter((entry) => entry.id !== draft.existingId)
@@ -1107,20 +1117,15 @@ function ProviderEditor(props: {
           onChange={(sharing) => props.onChange({ sharing })}
         />
       ) : null}
-      {runsOnCodex ? (
-        <>
-          <p className="codex-provider-editor__group">Gateway</p>
-          <ProviderGatewayFields
-            baseUrl={draft.baseUrl}
-            disabled={props.disabled}
-            headers={draft.headers}
-            queryParams={draft.queryParams}
-            runsOnOpenCode={draft.harnesses.includes("opencode")}
-            snapshot={pickerSnapshot}
-            onChange={props.onChange}
-          />
-        </>
-      ) : null}
+      <p className="codex-provider-editor__group">Gateway</p>
+      <ProviderGatewayFields
+        baseUrl={draft.baseUrl}
+        disabled={props.disabled}
+        headers={draft.headers}
+        queryParams={draft.queryParams}
+        snapshot={pickerSnapshot}
+        onChange={props.onChange}
+      />
       <p className="codex-provider-editor__group">Models</p>
       <ProviderModels
         catalog={props.catalog}

@@ -134,6 +134,25 @@ export function validateCodexProviderHeaders(value: unknown, label: string): Cod
   });
 }
 
+/**
+ * Whether a gateway header is `Authorization`. A provider's own API key also
+ * goes out as `Authorization`, so the two never combine.
+ */
+export function isCodexProviderAuthorizationHeader(header: Pick<CodexProviderHeader, "name">): boolean {
+  return header.name.trim().toLowerCase() === "authorization";
+}
+
+/** A provider's `Authorization` gateway header, if it has one. */
+export function findCodexProviderAuthorizationHeader(
+  headers: readonly CodexProviderHeader[] | undefined,
+): CodexProviderHeader | undefined {
+  return headers?.find(isCodexProviderAuthorizationHeader);
+}
+
+/** Shown when a provider has both its own API key and an `Authorization` header. */
+export const CODEX_PROVIDER_AUTHORIZATION_CLASH_MESSAGE =
+  "has its own API key, which is sent as the Authorization header, so it cannot also have an Authorization gateway header. Remove the header or the key.";
+
 export function validateCodexProviderQueryParams(value: unknown, label: string): CodexProviderQueryParam[] {
   if (!Array.isArray(value) || value.length > CODEX_PROVIDER_QUERY_PARAM_LIMIT) {
     throw new Error(`${label}.queryParams must be a list of at most ${CODEX_PROVIDER_QUERY_PARAM_LIMIT} parameters.`);

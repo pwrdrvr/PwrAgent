@@ -82,6 +82,7 @@ import {
 import {
   CODEX_PROVIDER_HEADER_LIMIT,
   CODEX_PROVIDER_QUERY_PARAM_LIMIT,
+  isCodexProviderAuthorizationHeader,
   validateCodexProviderHeaders,
   validateCodexProviderQueryParams,
   type CodexProviderHeader,
@@ -5492,7 +5493,11 @@ function readCodexModelProviders(
   return validateCodexModelProviders(value.map((row) => {
     const entry = row && typeof row === "object" ? row as Record<string, unknown> : {};
     const id = typeof entry.id === "string" ? entry.id.trim() : entry.id;
-    const headers = readCodexProviderHeaderRows(headerRows, id);
+    // A provider's own key is its Authorization header, so a hand-edited one
+    // beside it is dropped on read like any other row Codex could not send.
+    const hasOwnKey = typeof entry.api_key_id === "string" && entry.api_key_id.trim() !== "";
+    const headers = readCodexProviderHeaderRows(headerRows, id)
+      .filter((header) => !hasOwnKey || !isCodexProviderAuthorizationHeader(header));
     const queryParams = readCodexProviderQueryParamRows(queryRows, id);
     const harnesses = readModelProviderHarnesses(entry.harnesses);
     const modelMetadata = metadataRows.filter((row) => row?.provider === id && row.base_url === entry.base_url);

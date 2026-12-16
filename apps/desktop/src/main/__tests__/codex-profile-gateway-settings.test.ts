@@ -139,4 +139,76 @@ describe("DesktopSettingsService gateway headers", () => {
     const snapshot = JSON.stringify(await service.readSettingsProjection());
     expect(snapshot).not.toContain("gw-secret-0123456789");
   });
+
+  // OpenCode used to reach the gateway with none of these, so a gateway that
+  // requires them refused every OpenCode request.
+  it("sends the same headers and query parameters from OpenCode, with no value in its config file", async () => {
+    const root = tempRoot();
+    const secretStore = new MemoryDesktopSecretStore();
+    const service = new DesktopSettingsService({
+      configPath: path.join(root, "config.toml"),
+      env: { CODEX_HOME: path.join(root, "codex"), ACME_REQUEST_SOURCE: "source-from-env" },
+      secretStore,
+    });
+    const keyFor = async (name: string, value: string) => (await service.createApiKey({
+      provider: "custom",
+      name,
+      value,
+      baseUrl: "https://llm-gw.acme.example/openai/v1",
+      allowedFeatures: ["codex_model_provider"],
+    })).key!.id;
+    const keyId = await keyFor("Acme gateway token", "gw-secret-0123456789");
+    const codexOnlyKeyId = await keyFor("Codex-only token", "codex-only-secret-987654");
+    const authorization = { name: "Authorization", source: "apiKey" as const, apiKeyId: keyId, prefix: "Bearer " };
+    await service.writeConfigPatchTargeted({ models: { codex: { providers: [
+      {
+        id: "acme",
+        name: "Acme Gateway",
+        baseUrl: "https://llm-gw.acme.example/openai/v1",
+        headers: [
+          authorization,
+          { name: "X-Acme-Team", source: "value" as const, value: "platform-tools" },
+          { name: "X-Request-Source", source: "env" as const, env: "ACME_REQUEST_SOURCE" },
+        ],
+        queryParams: [{ name: "api-version", value: "2025-04-01-preview" }],
+      },
+      { id: "second", name: "Second", baseUrl: "https://llm-gw.acme.example/v2", headers: [authorization] },
+      {
+        id: "codexonly",
+        name: "Codex only",
+        baseUrl: "https://llm-gw.acme.example/v3",
+        harnesses: ["codex" as const],
+        headers: [{ ...authorization, apiKeyId: codexOnlyKeyId }],
+      },
+    ] } } });
+
+    const reads = vi.spyOn(secretStore, "getSecret");
+    const runtime = (await service.resolveOpenCodeRuntimeConfig())!;
+    const staged = JSON.stringify(runtime.config);
+    for (const value of ["gw-secret-0123456789", "platform-tools", "source-from-env", "codex-only-secret-987654"]) {
+      expect(staged).not.toContain(value);
+    }
+    const sent = (id: string) => {
+      const options = runtime.config.provider[id]?.options;
+      return {
+        headers: Object.fromEntries(Object.entries(options?.headers ?? {}).map(([name, placeholder]) =>
+          [name, runtime.env[/^\{env:([A-Z0-9_]+)\}$/u.exec(placeholder)![1]]])),
+        queryParams: options?.queryParams,
+      };
+    };
+    expect(sent("acme")).toEqual({
+      headers: {
+        Authorization: "Bearer gw-secret-0123456789",
+        "X-Acme-Team": "platform-tools",
+        "X-Request-Source": "source-from-env",
+      },
+      queryParams: { "api-version": "2025-04-01-preview" },
+    });
+    expect(sent("second")).toEqual({ headers: { Authorization: "Bearer gw-secret-0123456789" }, queryParams: undefined });
+    expect(runtime.config.provider.codexonly).toBeUndefined();
+    // One vault read for the key both providers share; none for a key only
+    // a Codex-only provider uses.
+    expect(reads.mock.calls.filter(([name]) => name.includes(keyId))).toHaveLength(1);
+    expect(reads.mock.calls.filter(([name]) => name.includes(codexOnlyKeyId))).toHaveLength(0);
+  });
 });

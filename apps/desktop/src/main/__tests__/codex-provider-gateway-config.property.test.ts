@@ -1,8 +1,9 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import type { CodexModelProviderSettings } from "@pwragent/shared/codex-model-providers";
+import { validateCodexModelProviders, type CodexModelProviderSettings } from "@pwragent/shared/codex-model-providers";
 import {
   codexProviderHeaderEnvValue,
+  findCodexProviderAuthorizationHeader,
   type CodexProviderHeader,
   type CodexProviderQueryParam,
 } from "@pwragent/shared/codex-provider-gateway";
@@ -120,7 +121,7 @@ const provider: fc.Arbitrary<CodexModelProviderSettings> = fc.record({
   ...(apiKeyId ? { apiKeyId } : {}),
   ...(headers.length ? { headers } : {}),
   ...(queryParams.length ? { queryParams } : {}),
-}));
+})).filter((entry) => !entry.apiKeyId || !findCodexProviderAuthorizationHeader(entry.headers));
 const save$ = fc.uniqueArray(provider, { maxLength: 2, selector: (entry) => entry.id });
 
 type Step = { kind: "save"; providers: CodexModelProviderSettings[] } | { kind: "handEditBadRow"; provider: string };
@@ -176,5 +177,57 @@ function replay(steps: readonly Step[]): void {
 describe("gateway settings across saves", () => {
   it("match a model of origin-scoped key binding after every save and hand edit", () => {
     fc.assert(fc.property(fc.array(step, { minLength: 1, maxLength: 8 }), replay), { numRuns: RUNS });
+  });
+});
+
+// --- A provider's own key and an Authorization header ---
+
+describe("a provider's own API key and an Authorization gateway header", () => {
+  // Codex sends the key as `Authorization: Bearer …` and the header through
+  // `env_http_headers`, while PwrAgent's own requests let the key win, so
+  // the two paths authenticated differently.
+  it("never combine: settings with both are refused without naming the value", () => {
+    const named = fc.constantFrom("Authorization", "authorization", "AUTHORIZATION", "X-Team", "Proxy-Authorization");
+    const headerOf = fc.record({ name: named, value: secret }).map(({ name, value }): CodexProviderHeader =>
+      ({ name, source: "value", value }));
+    fc.assert(fc.property(
+      fc.option(fc.constantFrom(...KEYS), { nil: undefined }),
+      fc.uniqueArray(headerOf, { maxLength: 3, selector: (entry) => entry.name.toLowerCase() }),
+      (apiKeyId, headers) => {
+        const clash = Boolean(apiKeyId) && headers.some((entry) => entry.name.toLowerCase() === "authorization");
+        const attempt = () => validateCodexModelProviders([
+          { id: "acme", name: "Acme", baseUrl: URLS[0], ...(apiKeyId ? { apiKeyId } : {}), headers },
+        ]);
+        if (!clash) {
+          expect(attempt).not.toThrow();
+          return;
+        }
+        expect(attempt).toThrow(/Authorization gateway header/u);
+        try {
+          attempt();
+        } catch (problem) {
+          for (const entry of headers) {
+            if (entry.source === "value") expect((problem as Error).message).not.toContain(entry.value);
+          }
+        }
+      },
+    ), { numRuns: Math.max(RUNS, 20) });
+  });
+
+  it("drops a hand-edited Authorization row beside the provider's own key on read, keeping the rest", () => {
+    const text = `${save("", [{
+      id: "acme",
+      name: "acme",
+      baseUrl: URLS[0],
+      apiKeyId: KEYS[0],
+      headers: [{ name: "X-Team", source: "value", value: "one" }],
+    }])}\n[[models.codex.provider_headers]]\nprovider = "acme"\nname = "authorization"\nsource = "value"\nvalue = "Bearer hand-edited"\n`;
+    expect(providersOf(text)).toEqual([{
+      id: "acme",
+      name: "acme",
+      baseUrl: URLS[0],
+      apiKeyId: KEYS[0],
+      headers: [{ name: "X-Team", source: "value", value: "one" }],
+    }]);
   });
 });
