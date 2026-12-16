@@ -14,7 +14,7 @@ const frameCases = {
   Control: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
   InteractiveRpc: [1, 2, 3, 4, 5],
   EventStream: [1, 2, 3, 4, 5],
-  RealtimeIo: [1, 2, 3, 4, 5],
+  RealtimeIo: [1, 2, 3, 4, 5, 6],
   BulkBlob: [1, 2, 3, 4, 5],
 } satisfies Record<keyof typeof Pwf3FrameType, number[]>;
 

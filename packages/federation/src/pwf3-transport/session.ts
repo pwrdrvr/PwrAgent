@@ -41,6 +41,9 @@ function uint(value: DetCbor | undefined) {
 }
 
 const methods = new Map<string, readonly [bigint, number, number]>([
+  ["relay.pty", [64n, 1, 1]],
+  ["relay.tcp", [128n, 1, 1]],
+  ["relay.collection.read", [1n, 1, 1]],
   ["collection.read", [1n, 1, 1]],
   ["federation.envelope", [1n, 1, 1]],
   ["backend.readThread", [2n, 1, 1]],
@@ -51,7 +54,7 @@ const methods = new Map<string, readonly [bigint, number, number]>([
 
 function rpcRule(method: DetCbor | undefined, params: DetCbor | undefined) {
   const base = typeof method === "string" ? methods.get(method) : undefined;
-  if (!base || !(params instanceof Map) || (method !== "collection.read" && method !== "collection.subscribe")) return base;
+  if (!base || !(params instanceof Map) || (method !== "relay.collection.read" && method !== "collection.read" && method !== "collection.subscribe")) return base;
   const collection = collectionRule(params.get(1));
   return collection ? [collection[0], collection[1], 1] as const : base;
 }
@@ -59,7 +62,7 @@ function rpcRule(method: DetCbor | undefined, params: DetCbor | undefined) {
 const blobScope = 512n;
 
 function dataScope({ lane, frameType }: Pwf3Frame) {
-  if (lane === 4) return frameType <= 2 ? 64n : 128n;
+  if (lane === 4) return frameType <= 2 || frameType === 6 ? 64n : 128n;
   if (lane === 5) return blobScope;
   return lane === 3 || (lane === 1 && frameType === 8) ? 1n : 0n;
 }
@@ -130,6 +133,11 @@ export class Session {
   get blobSignal(): AbortSignal {
     if (this.closed || !(this.scopes & blobScope)) return AbortSignal.abort();
     return this.dataSignal(blobScope);
+  }
+
+  streamSignal(scope: bigint) {
+    if (this.closed || !(this.scopes & scope)) return AbortSignal.abort();
+    return this.dataSignal(scope);
   }
 
   private dataSignal(scope: bigint) {

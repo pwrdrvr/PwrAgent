@@ -1,0 +1,231 @@
+import { body, record, tuple, uint } from "@pwragent/federation/pwf3-navigation/wire";
+import { decodeWireError, encodeWireError, type Pwf3Frame } from "@pwragent/federation/pwf3/codec";
+import { fields, type Session } from "@pwragent/federation/pwf3-transport/session";
+import { Pwf3CoreFeature, WireErrorCode as E, wireRetryable } from "@pwragent/shared/contracts/pwf3";
+import type { FederationCapability } from "@pwragent/shared/contracts/federation";
+
+export interface Routing {
+  local: string;
+  next(target: string): string | undefined;
+  revoked(peer: string): boolean;
+  source(peer: string, via: string, required?: FederationCapability): FederationCapability[] | undefined;
+}
+
+export function remainingBudget(started: number, budget: number) {
+  return Math.max(0, budget - Math.ceil(performance.now() - started));
+}
+
+export function validPath(path: string[], local: string, from: string, target: string) {
+  return path.length > 0 && path.length <= 8 && path.at(-1) === from && !path.includes(local)
+    && !path.includes(target) && new Set(path).size === path.length;
+}
+
+type Leg = { session: Session; id: number };
+type Kind = "relay.pty" | "relay.tcp";
+type Binding = {
+  peer: string;
+  kind: Kind;
+  other?: Leg;
+  allowed(): boolean;
+  stop(skip?: Session): void;
+};
+const base = 0x40000000;
+const scope = (kind: Kind) => kind === "relay.pty" ? 64n : 128n;
+const error = (code: E) => Object.assign(new Error("PWF3 relay unavailable"), { code });
+const supported = (session: Session) => Boolean(session.features & Pwf3CoreFeature.CORE_STREAM_RELAY);
+
+export class StreamRelay {
+  private readonly routes = new WeakMap<Session, Map<number, Binding>>();
+  private readonly pending = new WeakMap<Session, Map<number, (frame?: Pwf3Frame) => void>>();
+
+  constructor(private readonly host: {
+    routing?: Routing;
+    full(peer: string): boolean;
+    direct(peer: string): Session | undefined;
+    upstream(session: Session): boolean;
+    clear(session: Session, id: number, peer: string): void;
+  }) {}
+
+  resolve(peer: string) {
+    const direct = this.host.direct(peer);
+    if (direct) return direct;
+    const hop = this.host.routing?.next(peer);
+    const session = hop && this.host.direct(hop);
+    return session && supported(session) ? session : undefined;
+  }
+
+  allocate(session: Session, routed: boolean) {
+    const id = session.allocateRpcId() * 2 + Number(this.host.upstream(session));
+    if (id >= base) throw error(E.ERR_OVERLOADED_BUSY);
+    return routed ? base + id : id;
+  }
+
+  private bind(leg: Leg, peer: string, kind: Kind, allowed: () => boolean, setup: AbortController, other?: Leg) {
+    const legs = other ? [leg, other] : [leg];
+    const signals = legs.map(({ session }) => session.streamSignal(scope(kind)));
+    const abort = () => stop();
+    let stopped = false;
+    const stop = (skip?: Session) => {
+      if (stopped) return;
+      stopped = true;
+      // Lane 4 reset can overtake the Lane 2 setup reply. Cancel the
+      // associated RPC before releasing either stream ID.
+      setup.abort();
+      for (const signal of signals) signal.removeEventListener("abort", abort);
+      for (const { session, id } of legs) {
+        if (!this.routes.get(session)?.delete(id)) continue;
+        this.host.clear(session, id, peer);
+        if (session !== skip && !session.signal.aborted && (session.scopes & scope(kind))) {
+          session.send({ lane: 4, frameType: kind === "relay.pty" ? 6 : 5, streamId: id, flags: 0, payload: Buffer.alloc(0) });
+        }
+      }
+    };
+    if (signals.some(signal => signal.aborted) || !allowed()) throw error(E.ERR_SCOPE_DENIED);
+    for (const { session, id } of legs) {
+      const map = this.routes.get(session);
+      if (map && (map.has(id) || map.size >= 64)) throw error(E.ERR_OVERLOADED_BUSY);
+    }
+    for (const item of legs) {
+      const map = this.routes.get(item.session) ?? new Map<number, Binding>();
+      this.routes.set(item.session, map);
+      map.set(item.id, { peer, kind, allowed, stop, other: item === leg ? other : leg });
+    }
+    for (const signal of signals) signal.addEventListener("abort", abort, { once: true });
+    return stop;
+  }
+
+  stop(session: Session, id: number) {
+    this.routes.get(session)?.get(id)?.stop();
+  }
+
+  owns(session: Session, id: number, peer: string) {
+    if (id < base) return session.peer === peer;
+    const binding = this.routes.get(session)?.get(id);
+    return binding && !binding.other && binding.kind === "relay.pty" && binding.peer === peer && binding.allowed();
+  }
+
+  async forward(session: Session, frame: Pwf3Frame) {
+    if (frame.streamId < base) return frame.frameType === 6 ? undefined : session.peer;
+    if (!supported(session)) return;
+    const binding = this.routes.get(session)?.get(frame.streamId);
+    if (!binding) return;
+    const pty = frame.frameType <= 2 || frame.frameType === 6;
+    if (pty !== (binding.kind === "relay.pty") || !binding.allowed()) return binding.stop();
+    if (frame.frameType === 6 && frame.payload.length) return binding.stop();
+    if (frame.frameType === 6 || frame.frameType === 5) return binding.stop(session);
+    if (!binding.other) return binding.peer;
+    const { session: next, id } = binding.other;
+    try {
+      await next.sendStream({ ...frame, streamId: id });
+    } catch {
+      binding.stop();
+    }
+  }
+
+  async open(session: Session, id: number, peer: string, kind: Kind) {
+    if (session.peer === peer) return id;
+    const routing = this.host.routing!;
+    const setup = new AbortController();
+    const stop = this.bind({ session, id }, peer, kind, () =>
+      this.host.full(peer) && this.host.full(session.peer!) && routing.next(peer) === session.peer, setup);
+    try {
+      const remote = await this.request({ session, id }, kind, peer, [routing.local], 5000, setup.signal);
+      if (this.routes.get(session)?.get(id)?.stop !== stop) throw error(E.ERR_PEER_DISCONNECTED);
+      return remote;
+    } catch (cause) {
+      stop();
+      throw cause;
+    }
+  }
+
+  private request({ session, id }: Leg, kind: Kind, target: string, path: string[], budget: number, signal: AbortSignal) {
+    const rpc = session.allocateRpcId();
+    const map = this.pending.get(session) ?? new Map<number, (frame?: Pwf3Frame) => void>();
+    this.pending.set(session, map);
+    return new Promise<number>((resolve, reject) => {
+      const cancel = () => finish();
+      const disconnected = () => finish();
+      const finish = (frame?: Pwf3Frame) => {
+        map.delete(rpc);
+        signal.removeEventListener("abort", cancel);
+        session.signal.removeEventListener("abort", disconnected);
+        try {
+          if (!frame) throw error(session.signal.aborted ? E.ERR_PEER_DISCONNECTED : E.ERR_CANCELLED);
+          if (frame.frameType === 3) {
+            const result = decodeWireError(frame.payload);
+            throw error(result.ok ? result.value.code : E.ERR_PROTOCOL_VIOLATION);
+          }
+          const remote = uint(body(frame.payload).get(1), 0x7fffffff);
+          if (remote < base) throw error(E.ERR_PROTOCOL_VIOLATION);
+          resolve(remote);
+        } catch (cause) {
+          reject(cause);
+        }
+      };
+      map.set(rpc, finish);
+      if (signal.aborted || session.signal.aborted) return finish();
+      signal.addEventListener("abort", cancel, { once: true });
+      session.signal.addEventListener("abort", disconnected, { once: true });
+      try {
+        session.request(rpc, kind, budget, tuple(target, path, id), signal);
+      } catch {
+        cancel();
+      }
+    });
+  }
+
+  async handle(session: Session, frame: Pwf3Frame, signal: AbortSignal) {
+    const { streamId, frameType } = frame;
+    if (frameType !== 1) {
+      const finish = this.pending.get(session)?.get(streamId);
+      if (!finish) return false;
+      finish(frame);
+      return true;
+    }
+    const started = performance.now();
+    const rpc = body(frame.payload);
+    const kind = rpc.get(1);
+    if (kind !== "relay.pty" && kind !== "relay.tcp") return false;
+    let stop: Binding["stop"] | undefined;
+    try {
+      const routing = this.host.routing;
+      const params = record(rpc.get(3));
+      const target = params.get(1);
+      const path = params.get(2);
+      const id = uint(params.get(3), 0x7fffffff);
+      const from = session.peer!;
+      if (!routing || this.host.direct(from) !== session || !supported(session) || !Array.isArray(path) || !path.every(v => typeof v === "string" && v)
+        || typeof target !== "string" || !validPath(path, routing.local, from, target)
+        || id < base || id % 2 === Number(this.host.upstream(session))) throw error(E.ERR_SCOPE_DENIED);
+      const source = path[0];
+      if (routing.revoked(source) || routing.revoked(target)) throw error(E.ERR_PEER_REVOKED);
+      const hop = target === routing.local ? undefined : routing.next(target);
+      const next = hop && this.host.direct(hop);
+      if (target !== routing.local && (!next || !supported(next))) throw error(E.ERR_UPGRADE_REQUIRED);
+      if (hop && (path.includes(hop) || path.length >= 8)) throw error(E.ERR_SCOPE_DENIED);
+      const capability = kind === "relay.pty" ? "remote_pty" : "service_forward_v2";
+      const allowed = () => this.host.direct(from) === session && this.host.full(from) && this.host.full(source)
+        && !!routing.source(source, from, capability)?.includes(capability)
+        && (!hop || (this.host.full(hop) && this.host.full(target) && routing.next(target) === hop));
+      const other = next ? { session: next, id: this.allocate(next, true) } : undefined;
+      const setup = new AbortController();
+      stop = this.bind({ session, id }, source, kind, allowed, setup, other);
+      const remaining = remainingBudget(started, uint(rpc.get(2)));
+      if (!remaining) throw error(E.ERR_DEADLINE_EXCEEDED);
+      const remote = other ? await this.request(other, kind, target, [...path, routing.local], remaining,
+        AbortSignal.any([signal, setup.signal])) : id;
+      signal.throwIfAborted();
+      if (!allowed() || this.routes.get(session)?.get(id)?.stop !== stop) throw error(E.ERR_SCOPE_DENIED);
+      session.send({ lane: 2, frameType: 2, streamId, flags: 0, payload: fields(remote) });
+    } catch (cause) {
+      // The incoming leg gets the typed RPC error. Sending a reset first
+      // would turn that failure into cancellation at the previous gateway.
+      stop?.(signal.aborted ? undefined : session);
+      const code = cause instanceof Error && "code" in cause && typeof cause.code === "number"
+        && Object.hasOwn(wireRetryable, cause.code) ? cause.code as E : E.ERR_SCOPE_DENIED;
+      if (!signal.aborted) session.send({ lane: 2, frameType: 3, streamId, flags: 0,
+        payload: encodeWireError({ code, retryable: wireRetryable[code] }) });
+    }
+    return true;
+  }
+}

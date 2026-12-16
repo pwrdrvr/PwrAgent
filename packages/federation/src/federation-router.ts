@@ -180,10 +180,7 @@ export class FederationRouter {
     this.serviceDataHandler = handler;
   }
 
-  async routeEnvelope(params: {
-    envelope: FederationProtocolEnvelope;
-    sourcePeerId?: FederationInstanceId;
-  }): Promise<FederationRouteResult> {
+  async routeEnvelope(params: Omit<FederationRouteParams, "beforeRefusalReply">): Promise<FederationRouteResult> {
     // The audit line is written before the refusal reply leaves, so a peer
     // that observes a refusal can never read an audit that lacks it.
     let audited = false;
@@ -520,6 +517,10 @@ export class FederationRouter {
     }
 
     const relayed = { ...params.envelope, hopCount: hopCount + 1 };
+    if (relayed.kind === "blob_chunk" && target.streamBarrier && params.forwardBlob) {
+      await params.forwardBlob(target.peerId, relayed);
+      return { status: "relayed", targetInstanceId };
+    }
     // Only bulk data waits; control messages and replies bypass this queue.
     if (params.envelope.kind === "blob_chunk" && target.sendEnvelopeWithBackpressure) {
       if (target.streamBarrier) {
@@ -664,6 +665,7 @@ export class FederationRouter {
 type FederationRouteParams = {
   envelope: FederationProtocolEnvelope;
   sourcePeerId?: FederationInstanceId;
+  forwardBlob?: (hop: FederationInstanceId, envelope: FederationBlobChunkEnvelope) => Promise<void>;
   /** Runs before an error reply is sent, so the refusal is audited first. */
   beforeRefusalReply?: () => void;
 };

@@ -4640,7 +4640,11 @@ export class DesktopFederationRuntime {
       // Windowed streams need both ends; an older gateway refuses the open and the forward falls back to v1.
       const streams = this.viewerCapabilitiesFor(instanceId, remotePeer)
         .includes(FEDERATION_SERVICE_V2_CAPABILITY) ? 2 : 1;
-      const forward = await this.serviceForwarder.connect(windowId, service, rpc, { streams });
+      const forward = await this.serviceForwarder.connect(windowId, service, rpc, {
+        streams,
+        openTcp: streams === 2 ? async (lease, port, receive, closed) =>
+          this.application?.tryTcp(instanceId, lease, port, receive, closed) : undefined,
+      });
       try { assertViewing(); }
       catch (error) { this.serviceForwarder.disconnect(windowId, forward.forwardId); throw error; }
     }
@@ -4849,7 +4853,7 @@ export class DesktopFederationRuntime {
   }
 
   async readPwf3Collection(target: FederationRemoteTarget, request: CollectionRead) {
-    const navigation = this.application?.navigation(target.instanceId);
+    const navigation = this.application?.navigation(target.instanceId) ?? this.application?.reader(target.instanceId);
     if (!navigation) {
       const code = this.listVisiblePeers().some(peer => peer.instanceId === target.instanceId && peer.status === "connected")
         ? WireErrorCode.ERR_UPGRADE_REQUIRED : WireErrorCode.ERR_PEER_OFFLINE;
@@ -6208,6 +6212,14 @@ export class DesktopFederationRuntime {
     this.releaseWorktreeTerminalOwner = registerWorktreeTerminalOwner(this.ptyService);
     registerFederationPtyHandlers({
       router, service: this.ptyService,
+      snapshotRaw: async (via, peer, request) => {
+        if (!this.application) throw new Error("No PWF3 terminal session");
+        return this.application.openRaw(peer, request, via);
+      },
+      openRelayed: async (via, peer, request) => {
+        if (!this.application) throw new Error("No PWF3 terminal relay");
+        return this.application.openRaw(peer, request, via);
+      },
       openRaw: async (peer, request) => {
         if (!this.application) throw new Error("No PWF3 terminal session");
         return this.application.openRaw(peer, request);
@@ -6313,6 +6325,29 @@ export class DesktopFederationRuntime {
             },
           };
           this.application = bindApplication(this.pwf3Policy, carrier, {
+            routing: {
+              local: localInstanceId,
+              revoked: id => this.isPeerLocallyRevoked(id),
+              next: id => {
+                if (this.navigationPeer(id)?.status !== "connected") return;
+                return router.getConnection(id) ? id : this.nextHopPeerId(id);
+              },
+              source: (id, via, required) => {
+                if (!router.getConnection(via)?.capabilities.includes("gateway_relay")) return;
+                if (id !== via && !this.authenticatesRelayedOrigin(id, via)) return;
+                const peer = this.navigationPeer(id);
+                if (peer?.status !== "connected") return;
+                const stored = this.safeGetStoredPeer(id);
+                if (stored?.status === "disabled" || stored?.status === "rejected") return;
+                const advertised = peer.remembered.capabilities;
+                if (required) {
+                  return advertised.includes(required) && (!stored || stored.capabilities.includes(required))
+                    ? [required] : undefined;
+                }
+                const granted = stored && new Set(stored.capabilities);
+                return advertised.filter(cap => !granted || granted.has(cap));
+              },
+            },
             originRoot: resolveActiveProfilePath("state/pwf3/thread-origins"),
             resourceCheckoutProtocol: (id, upstream) => {
               if (upstream) return this.gatewayCheckoutV2 ? 2 : undefined;
@@ -6327,8 +6362,8 @@ export class DesktopFederationRuntime {
               }
               return undefined;
             },
-            commit: async (sourcePeerId, envelope) => {
-              const result = await router.routeEnvelope({ sourcePeerId, envelope });
+            commit: async (sourcePeerId, envelope, forwardBlob) => {
+              const result = await router.routeEnvelope({ sourcePeerId, envelope, forwardBlob });
               if (result.status === "rejected") throw new Error(result.message);
             },
             connected: connection => this.registerGatewayConnection(connection),

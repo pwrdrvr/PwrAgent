@@ -335,7 +335,7 @@ Carrier B carries the **exact same `PWF3` 16-byte frames and lanes** over QUIC v
 | **`Control`** | `0x01` | Det. CBOR | **64 KiB** (`65,536` B; `4 KiB` pre-auth) | 1 (Highest, preemptive) | `0x01 HELLO`, `0x02 HELLO_ACK`, `0x03 PING`, `0x04 PONG`, `0x05 ERROR`, `0x06 WINDOW_UPDATE`, `0x07 KEY_UPDATE`, `0x08 PEER_DIR_DELTA`, `0x09 CLOSE`, `0x0A GRANT_RENEW` |
 | **`InteractiveRpc`** | `0x02` | Det. CBOR | **256 KiB** (`262,144` B) | 2 (Interactive) | `0x01 RPC_REQ`, `0x02 RPC_OK`, `0x03 RPC_ERR`, `0x04 RPC_CANCEL`, `0x05 RPC_STREAM_ITEM` |
 | **`EventStream`** | `0x03` | Det. CBOR | **64 KiB** (`65,536` B) | 3 (Live updates) | `0x01 EVENT_BATCH`, `0x02 SUB_OPEN`, `0x03 SUB_ACK`, `0x04 SUB_CLOSE`, `0x05 SUB_RESET` |
-| **`RealtimeIo`** | `0x04` | **Raw binary** | **64 KiB** (`65,536` B) | 2 (Latency-sensitive, bounded quota) | `0x01 PTY_DATA`, `0x02 PTY_RESIZE`, `0x03 TCP_OPEN`, `0x04 TCP_DATA`, `0x05 TCP_CLOSE` |
+| **`RealtimeIo`** | `0x04` | **Raw binary** | **64 KiB** (`65,536` B) | 2 (Latency-sensitive, bounded quota) | `0x01 PTY_DATA`, `0x02 PTY_RESIZE`, `0x03 TCP_OPEN`, `0x04 TCP_DATA`, `0x05 TCP_CLOSE`, `0x06 PTY_RESET` |
 | **`BulkBlob`** | `0x05` | **Raw binary** | **256 KiB** (`262,144` B) | 4 (Background) | `0x01 BLOB_OPEN`, `0x02 BLOB_CHUNK` (`u64_be(offset) \|\| bytes`), `0x03 BLOB_ACK`, `0x04 STREAM_BARRIER`, `0x05 BLOB_ABORT` |
 
 **Payload accounting (P0-9).** After authentication the table limits apply to `PayloadLen` and to the decoded payload, including any routing prefix. The fixed 16-byte header is additional and counts toward flow-control credit. Before authentication the 4 KiB limit includes the header. Large responses MUST stream within these limits. In 1.6.x `backend.readThread` uses Lane 2 `RPC_STREAM_ITEM`. Lane 5 carries binary blob chunks with an eight-byte offset and commits staged data at `STREAM_BARRIER`.
@@ -489,7 +489,8 @@ Adopted from **Dormer `pair.rs`**, with the **Dormer PWR-544 audit hardening bak
    | `4` | `CORE_PQ_MLKEM768` | Hybrid `X25519MLKEM768` KEX enabled |
    | `5` | `CORE_RPC_CANCEL` | End-to-end `RPC_CANCEL` propagation supported |
    | `6` | `CORE_BULK_RESUME` | Resumable Lane 5 `BulkBlob` transfers supported |
-   | `7..63` | Reserved | MUST be `0` in v3.0; unknown bits MUST be ignored during intersection (`offered & supported`) |
+   | `7` | `CORE_STREAM_RELAY` | Lane 4 relay setup, PTY reset and snapshot rebinding (§11.3) |
+   | `8..63` | Reserved | MUST be `0` in v3.0; unknown bits MUST be ignored during intersection (`offered & supported`) |
 
 2. **`domain_profiles: Map<u16, u16>` (Compact Feature-Group Version Table):**
    Collapses all 77 legacy granular strings into **12 versioned domain profiles** (~36 bytes total in CBOR vs. 1,843 bytes in v1 JSON!):
@@ -526,7 +527,7 @@ Adopted from **Dormer `pair.rs`**, with the **Dormer PWR-544 audit hardening bak
    | `12` | `SCOPE_PEER_ADMIN` | Pair/revoke peers, relay administration, update host |
    | `13..63` | Reserved | MUST be `0` |
 
-**1.6.x production offer.** The tables define the registry. The desktop host offers `0x28` (`CORE_PEER_DIR_DELTA` and `CORE_RPC_CANCEL`) and version 1 of profiles 1 through 6. Its scope ceiling includes navigation read, transcript read, Git read, PTY, TCP and blob write. A ceiling is an upper bound. The effective grant can be narrower. In particular, support for a codec or a compatibility RPC does not advertise its corresponding optional feature.
+**1.6.x production offer.** The tables define the registry. The desktop host offers `0xa8` (`CORE_PEER_DIR_DELTA`, `CORE_RPC_CANCEL` and `CORE_STREAM_RELAY`) and version 1 of profiles 1 through 6. Its scope ceiling includes navigation read, transcript read, Git read, PTY, TCP and blob write. A ceiling is an upper bound. The effective grant can be narrower. In particular, support for a codec or a compatibility RPC does not advertise its corresponding optional feature.
 
 ### 6.2 Strict Intersection, Anti-Escalation & Static Per-RPC Enforcement
 - **Server Intersection:**
@@ -864,7 +865,17 @@ Changing the switch writes `auto` or `legacy`. An unchanged effective configurat
 
 ### 11.3 Relay compatibility and 1.7.0 removal (PWR-767)
 
-A dual-role node negotiates its upstream and downstream links independently. Direct sessions can use native collections, PTY and TCP streams, and blobs. In 1.6.x `EnvelopeLink` also carries existing router envelopes over PWF3, including multi-hop traffic. It fragments ordinary envelopes into acknowledged Lane 2 `federation.envelope` requests of up to 128 KiB of envelope data each, with a 32 MiB reassembly limit. The final `backend.readThread` request fragment selects a streamed Lane 2 reply. A PWF3 hop does not establish a direct navigation session with a relayed destination or imply native end-to-end cancellation across legacy routers.
+Each adjacent pair negotiates an independent pinned SIGMA-I session. This is trusted gateway forwarding. A gateway terminates its two sessions and can see the forwarded content. No end-to-end cryptographic session between nonadjacent peers is implied. The native routes below use Lane 2 setup metadata and session-local IDs. They leave `HAS_ROUTE_HOP` clear.
+
+**Route admission.** A path is an ordered array of one to eight distinct instance IDs, starting at the requester and ending at the authenticated sender. Neither the receiver nor destination may occur in it. The receiver MUST authenticate the origin against the live reverse route through the sender, check the local role and capabilities of the origin, and enforce the receiving session's grant. A gateway MUST select a live next hop outside the path, append itself and enforce the next session's grant. A ninth link is forbidden. A path is never proof of authority. Reject revoked identities with `ERR_PEER_REVOKED` and insufficient rights with `ERR_SCOPE_DENIED`. Failure of authentication, signatures or pin checks never selects a legacy route.
+
+**Collections.** Direct reads retain `collection.read`. For a remote destination behind a gateway, use Lane 2 `relay.collection.read` with the same parameter map plus key 9 (destination text) and key 10 (path). The distinct method prevents an older gateway from answering with its own inventory. Apply the requested collection's scope and profile on every link. Each gateway allocates a fresh RPC ID, forwards the remaining budget and propagates cancellation via `RPC_CANCEL`. The owner projects for the original requester. Responses and errors have the ordinary collection encoding. The federation window selects the destination outside the caller's CBOR.
+
+**Realtime streams.** Require `CORE_STREAM_RELAY` on each link for Lane 2 `relay.pty` (PTY scope) or `relay.tcp` (TCP scope). Both use profile 1 and the parameter map `{1: destination, 2: path, 3: link_stream_id}`. IDs in `0x40000000..0x7fffffff` are reserved for relays. The low bit is 1 for the connection initiator and 0 for the responder. Each gateway pairs the incoming ID with a fresh outgoing ID. The success map `{1: owner_link_stream_id}` returns the final ID through the chain. Limit each session to 64 relay bindings. The setup budget starts at 5000 ms.
+
+The existing authenticated `pty.open` or `pty.snapshot` control request names the owner-link ID in `pwf3StreamId`. Match both the source and the last gateway to the binding. A running snapshot may rebind a shell after transport loss. Keep PTY control and exit notifications on the router. Lane 4 carries raw input, resize and output with its existing eight-byte output sequence prefix. `TCP_OPEN` still names an owner-issued lease and port. Forward Lane 4 payloads unchanged, replacing only the stream ID and awaiting downstream credit before releasing incoming credit. `PTY_RESET` (empty payload), `TCP_CLOSE`, scope loss or link loss retires the binding and propagates closure to the surviving leg. Drop late frames in the reserved range. Unsupported routes may use existing legacy PTY controls without a stream ID.
+
+**Blobs and compatibility.** On a PWF3 link a serialized `blob_chunk` is a Lane 5 transfer. Stage at most eight incoming streams per session and 4 MiB per stream. Validate the digest, purpose and router authorization. The gateway waits for the next hop's barrier before acknowledging commit. Each hop has its own credit, ACKs and aborts. The existing router enforces the blob hop budget. Ordinary compatibility envelopes still use acknowledged Lane 2 `federation.envelope` fragments of at most 128 KiB with a 32 MiB reassembly limit. The final `backend.readThread` request fragment selects a streamed Lane 2 reply. Legacy links retain their previous transport and cancellation behavior.
 
 For 1.7.0, replace the bridge with native routing before removing legacy codecs. Retire the mode switch, migration exchange and saved-state dependency together with the S6 surfaces. Preserve supported endpoint coverage and verify the dual-gateway topology with native relays before removal.
 
