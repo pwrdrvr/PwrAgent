@@ -33,7 +33,12 @@ export type ThreadDependencyMergeBuildObservation = {
   /** `cancelled` when nothing failed but a check was cancelled, as a newer push to the branch does. */
   conclusion?: "success" | "failure" | "cancelled";
   checks?: { total: number; passed: number; failed: number; cancelled: number; running: number; queued: number; skipped: number };
-  failedChecks?: { name: string; url: string }[];
+  failedChecks?: {
+    name: string;
+    url: string;
+    /** Run identity and optional metadata from the forge. */
+    workflowRun?: { url: string; name?: string; event?: string };
+  }[];
   /**
    * Set once a newer push to the target branch cancelled the merge build:
    * the checks above are then the build of this later commit on the branch,

@@ -17,7 +17,7 @@ import {
 } from "@pwragent/shared/contracts/thread-system-messages";
 import { mergeCausalMessagingContext } from "@pwragent/shared/messaging-causal-context";
 import { describeCiRunObservation } from "./thread-dependency-ci-runs";
-import { describeMergeBuildObservation } from "./thread-dependency-merge-builds";
+import { describeMergeBuildObservation, mergeBuildFailureGuidance } from "./thread-dependency-merge-builds";
 
 /** Shown while ready agent waits briefly wait to batch with sibling waits on the same thread. */
 export const COALESCING_ADMISSION = "Coalescing with other waiting dependencies.";
@@ -149,10 +149,6 @@ export function buildCoalescedDependencyPrompt(
 
   const hasLocalFile = claims.some((item) => item.conditions.some((condition) => condition.localFile));
   const hasCiRun = claims.some((item) => item.conditions.some((condition) => condition.ciRun));
-  const hasFailedMergeBuild = claims.some((item) =>
-    item.outcome !== "success" && item.conditions.some((condition) => condition.when === "merge_build"));
-  const hasFollowedFailedMergeBuild = claims.some((item) =>
-    item.outcome !== "success" && item.evidence.some((entry) => entry.condition.when === "merge_build" && entry.mergeBuild?.followedSha));
 
   return [
     `${THREAD_DEPENDENCY_PROMPT_INTRO}${claims.length}${THREAD_DEPENDENCY_PROMPT_COALESCED_SUFFIX}.`,
@@ -168,12 +164,7 @@ export function buildCoalescedDependencyPrompt(
     ...(hasCiRun
       ? ["A CI run wait is one-shot. To continue after the run's next milestone, register a new ci_run wait. PwrAgent never approves a deployment; the operator does."]
       : []),
-    ...(hasFailedMergeBuild
-      ? ["A merge build ran on the target branch after its PR merged, so a failure there may come from that PR combined with others merged before it. Read the failed checks' logs, compare with the target branch's previous build, and report what broke and which change likely caused it. Fix it only in a new branch and PR, and only if the operator already authorized that."]
-      : []),
-    ...(hasFollowedFailedMergeBuild
-      ? ["A newer push cancelled the merge commit's own build, so these checks are from a later commit on the branch. A failure may come from a change pushed after that merge."]
-      : []),
+    ...mergeBuildFailureGuidance(claims.flatMap((item) => item.outcome === "success" ? [] : item.evidence)),
   ].join("\n");
 }
 

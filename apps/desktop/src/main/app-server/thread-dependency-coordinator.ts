@@ -64,9 +64,11 @@ import { ThreadDependencyRegistrationRefusedError, type ThreadDependencyStorage 
 import { indexPossiblePrRenames, isSameNumberInAnotherRepository, parsePullRequestReferenceUrl } from "../pr-status/forge-reference";
 import { CI_RUN_URL_FORMS, describeCiRunObservation, evaluateCiRunCondition, mergeCiRunCheck, parseCiRunUrl, type CiRunUrlOptions } from "./thread-dependency-ci-runs";
 import {
+  describeMergeBuildFailedChecks,
   describeMergeBuildObservation,
   evaluateMergeBuildCondition,
   MERGE_BUILD_WAITING_REASON,
+  mergeBuildFailureGuidance,
   mergeMergeBuildCheck,
 } from "./thread-dependency-merge-builds";
 import {
@@ -2921,12 +2923,7 @@ export function buildDependencyPrompt(item: ThreadDependency): string {
     ...item.conditions.some((condition) => condition.ciRun)
       ? ["A CI run wait is one-shot. To continue after the run's next milestone, register a new ci_run wait. PwrAgent never approves a deployment; the operator does."]
       : [],
-    ...item.conditions.some((condition) => condition.when === "merge_build") && !satisfied
-      ? ["The merge build ran on the target branch after the PR merged, so a failure there may come from this PR combined with others merged before it. Read the failed checks' logs, compare with the target branch's previous build, and report what broke and which change likely caused it. Fix it only in a new branch and PR, and only if the operator already authorized that."]
-      : [],
-    ...!satisfied && item.evidence.some((entry) => entry.condition.when === "merge_build" && entry.mergeBuild?.followedSha)
-      ? ["A newer push cancelled the merge commit's own build, so these checks are from a later commit on the branch. A failure may come from a change pushed after this merge."]
-      : [],
+    ...!satisfied ? mergeBuildFailureGuidance(item.evidence) : [],
     `Dependency ${item.id} (mode ${item.mode}, outcome ${item.outcome}); prerequisites: ${item.conditions.map((condition) => condition.ciRun
       ? `${condition.ciRun.url} (${condition.when})`
       : condition.localFile ? `${condition.localFile.path} (${condition.when})`
@@ -3016,16 +3013,24 @@ export function buildDependencyTodo(item: ThreadDependency): DependencyTodoCard 
     return `• ${prerequisiteLabel(entry, 120)} (${state}): ${entry.reason}${entry.prUrl ? ` ${entry.prUrl}` : ""}`;
   });
   const steps = success ? item.steps ?? [] : [];
-  const detail = [
+  let detail = clip([
     ...success
       ? (title !== fullTitle || steps.length > 0) && continuation && continuation !== steps.join("\n") ? [continuation, ""] : []
       : continuation ? [`Not started: ${continuation}`, ""] : [],
     ...evidence,
-  ].join("\n");
+  ].join("\n"), THREAD_TODO_DETAIL_MAX_LENGTH);
+  const failedChecks = item.evidence.flatMap((entry) => entry.state === "failed" && entry.mergeBuild && !entry.mergeBuild.error
+    ? [...item.evidence.length > 1 ? [`  ${prerequisiteLabel(entry)} failed checks`] : [], ...describeMergeBuildFailedChecks(entry.mergeBuild)]
+    : []);
+  for (const line of failedChecks) {
+    // Preserve the full URL of every run or check included in the card.
+    if (detail.length + line.length + 1 > THREAD_TODO_DETAIL_MAX_LENGTH) break;
+    detail += `\n${line}`;
+  }
   return {
     backend: item.backend, threadId: item.threadId, dependencyId: item.id,
     key: threadDependencyTodoKey(item.id), title,
-    ...(detail ? { detail: clip(detail, THREAD_TODO_DETAIL_MAX_LENGTH) } : {}),
+    ...(detail ? { detail } : {}),
     // Never offer to start dependent work after a prerequisite failed.
     ...(item.handoff && success && continuation ? { action: { type: "start_thread" as const, prompt: continuation } } : {}),
     ...(steps.length ? { items: steps.map((text, index) => ({ id: `step-${index + 1}`, text, checked: false })) } : {}),

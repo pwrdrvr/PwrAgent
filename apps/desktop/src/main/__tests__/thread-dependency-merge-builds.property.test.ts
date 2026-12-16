@@ -9,7 +9,8 @@ import type {
 } from "@pwragent/shared/contracts/thread-dependencies";
 import { StateDb } from "../state/state-db";
 import { ThreadDependencyStore } from "../state/thread-dependency-store";
-import { ThreadDependencyCoordinator, buildDependencyPrompt, validateDependencyCreate } from "../app-server/thread-dependency-coordinator";
+import { ThreadDependencyCoordinator, buildDependencyPrompt, buildDependencyTodo, validateDependencyCreate } from "../app-server/thread-dependency-coordinator";
+import { buildCoalescedDependencyPrompt } from "../app-server/thread-dependency-coalescing";
 import { readFederationThreadDependenciesRequest } from "../app-server/thread-dependencies-federation";
 import {
   cancelMergeBuildWatches,
@@ -24,6 +25,8 @@ import {
   MERGE_BUILD_SETTLE_MS,
   MERGE_BUILD_WAITING_FOR_MERGE_REASON,
   MERGE_BUILD_WAITING_REASON,
+  MergeBuildReadCache,
+  describeMergeBuildObservation,
   evaluateMergeBuildCondition,
   mergeCommitOf,
   mergeMergeBuildCheck,
@@ -35,6 +38,7 @@ import type { ForgeRepository } from "../pr-status/forge-tool-contract";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 import { measureSqliteWrites } from "../state/sqlite-write-metrics";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
+import { ciRunUrl, failedCheckRuns, mergeSha, prHeadSha, repoUrl, updaterRunUrl, workflowRuns } from "./fixtures/merge-build-pr-5426";
 
 const PR_URL = "https://github.com/example/app/pull/41";
 const MERGE_SHA = "9c1e3a7f0b2d4c6e8a0b1c2d3e4f5a6b7c8d9e0f";
@@ -186,6 +190,105 @@ describe("merge build checks", () => {
 });
 
 describe("reading a merge build", () => {
+  const incidentTarget: MergeBuildTarget = {
+    ...TARGET, repository: { ...GITHUB, owner: "pwrdrvr", repo: "PwrAgent" }, mergeCommitSha: mergeSha,
+  };
+  const incidentPr = { ...mergedPr, prUrl: `${repoUrl}/pull/5426`, headSha: prHeadSha };
+  const incidentCondition = { ...condition, prUrl: incidentPr.prUrl };
+  const incidentRepo = "repos/pwrdrvr/PwrAgent";
+  const runsPath = `${incidentRepo}/actions/runs?head_sha=${mergeSha}&per_page=100`;
+  const externalStatus = { context: "External CI", state: "failure", target_url: `${repoUrl}/checks` };
+  const incidentGet = (checkRuns = failedCheckRuns, runs: () => unknown = () => workflowRuns,
+    statuses = [externalStatus]) => vi.fn(async (_repo: ForgeRepository, path: string) => {
+    if (path.includes("/check-runs?")) return { total_count: checkRuns.length, check_runs: checkRuns };
+    if (path.includes("/status?")) return { statuses };
+    if (path === runsPath) return runs();
+    throw new Error(`unexpected ${path}`);
+  });
+
+  it("groups the #5426 failures by workflow run in the wake and operator notice", async () => {
+    const get = incidentGet();
+    const now = MERGED_AT + MERGE_BUILD_SETTLE_MS;
+    const cachedGet = new MergeBuildReadCache({ now: () => now }).wrap(get);
+    const [seen, sameCommit] = await Promise.all([readMergeBuild(cachedGet, incidentTarget, now), readMergeBuild(cachedGet, incidentTarget, now)]);
+    expect(sameCommit).toEqual(seen);
+    const evidence = evaluateMergeBuildCondition(incidentCondition, incidentPr, seen, undefined, now);
+    expect(evidence.state).toBe("failed");
+    expect(seen.checks?.failed).toBe(4);
+    const dependency = {
+      id: "merge-build", backend: "codex" as const, threadId: "feature", conditions: [incidentCondition],
+      mode: "all" as const, onFailure: "notify" as const, status: "ready" as const, outcome: "failure" as const,
+      evidence: [evidence], createdAt: now, updatedAt: now,
+    };
+    const prompt = buildDependencyPrompt(dependency);
+    const coalesced = buildCoalescedDependencyPrompt([dependency, { ...dependency, id: "other-merge-build" }], buildDependencyPrompt);
+    for (const report of [prompt, buildDependencyTodo(dependency).detail ?? ""]) {
+      const ciStart = report.indexOf(`CI (push): ${ciRunUrl}`);
+      const updaterStart = report.indexOf(`(dynamic): ${updaterRunUrl}`);
+      const unknownStart = report.indexOf("Workflow unknown");
+      expect(ciStart).toBeGreaterThanOrEqual(0);
+      expect(updaterStart).toBeGreaterThan(ciStart);
+      expect(unknownStart).toBeGreaterThan(updaterStart);
+      expect(report.slice(ciStart, updaterStart)).toContain(`Test: ${failedCheckRuns[0]!.html_url}`);
+      expect(report.slice(ciStart, updaterStart)).toContain(`Renderer layout (Chromium, shard 2 of 2): ${failedCheckRuns[1]!.html_url}`);
+      expect(report.slice(updaterStart, unknownStart)).toContain(`Dependabot: ${failedCheckRuns[2]!.html_url}`);
+      expect(report.slice(unknownStart)).toContain(`External CI: ${repoUrl}/checks`);
+    }
+    for (const wake of [prompt, coalesced]) {
+      expect(wake).toContain(prHeadSha);
+      expect(wake).toContain("If CI passed on the PR head");
+      expect(wake).toContain("label any remaining hypothesis as unconfirmed");
+      expect(wake).toContain("If they show that an aggregate check reported another job's failure");
+      expect(wake).toContain("only if the operator already authorized");
+    }
+    expect(get.mock.calls.map(([, path]) => path)).toEqual([
+      `${incidentRepo}/commits/${mergeSha}/check-runs?filter=latest&per_page=100&page=1`,
+      `${incidentRepo}/commits/${mergeSha}/status?per_page=100`,
+      runsPath,
+    ]);
+  });
+
+  it("keeps run and job links when the workflow metadata read fails", async () => {
+    const get = incidentGet([failedCheckRuns[2]!], () => { throw new Error("Actions read denied"); }, []);
+    const now = MERGED_AT + MERGE_BUILD_SETTLE_MS;
+    const seen = await readMergeBuild(get, incidentTarget, now);
+    expect(seen.conclusion).toBe("failure");
+    expect(evaluateMergeBuildCondition(incidentCondition, incidentPr, seen, undefined, now).state).toBe("failed");
+    expect(describeMergeBuildObservation(seen).join("\n")).toContain(`GitHub Actions run: ${updaterRunUrl}`);
+    expect(describeMergeBuildObservation(seen).join("\n")).toContain(`Dependabot: ${failedCheckRuns[2]!.html_url}`);
+  });
+
+  it("matches a check suite without a run link and rejects metadata from another SHA", async () => {
+    const genericJobUrl = `${repoUrl}/runs/153123260078`;
+    const get = incidentGet([{ ...failedCheckRuns[0]!, html_url: genericJobUrl }, failedCheckRuns[2]!], () => ({
+      workflow_runs: workflowRuns.workflow_runs.map((run) => run.event === "dynamic" ? { ...run, head_sha: prHeadSha } : run),
+    }));
+    const seen = await readMergeBuild(get, incidentTarget, MERGED_AT + MERGE_BUILD_SETTLE_MS);
+    expect(seen.failedChecks).toMatchObject([
+      { url: genericJobUrl, workflowRun: { name: "CI", event: "push", url: ciRunUrl } },
+      { workflowRun: { url: updaterRunUrl } },
+      { name: "External CI" },
+    ]);
+    expect(seen.failedChecks?.[1]?.workflowRun?.name).toBeUndefined();
+  });
+
+  it("skips workflow metadata before settlement, while any check is running, and on success", async () => {
+    const running = incidentGet([...failedCheckRuns, { ...failedCheckRuns[1]!, status: "in_progress" }]);
+    const pending = incidentGet(failedCheckRuns, () => workflowRuns, [{ ...externalStatus, state: "pending" }]);
+    const unsettled = incidentGet();
+    const passing = incidentGet(failedCheckRuns.map((check) => ({ ...check, conclusion: "success" })), () => workflowRuns, []);
+    expect((await readMergeBuild(running, incidentTarget, MERGED_AT + MERGE_BUILD_SETTLE_MS)).status).toBe("running");
+    expect((await readMergeBuild(pending, incidentTarget, MERGED_AT + MERGE_BUILD_SETTLE_MS)).status).toBe("running");
+    await readMergeBuild(unsettled, incidentTarget, MERGED_AT + MERGE_BUILD_SETTLE_MS - 1);
+    expect((await readMergeBuild(passing, incidentTarget, MERGED_AT + MERGE_BUILD_SETTLE_MS)).conclusion).toBe("success");
+    expect(running.mock.calls.map(([, path]) => path)).toEqual([
+      `${incidentRepo}/commits/${mergeSha}/check-runs?filter=latest&per_page=100&page=1`,
+    ]);
+    expect(pending.mock.calls.map(([, path]) => path)).not.toContain(runsPath);
+    expect(unsettled.mock.calls.map(([, path]) => path)).not.toContain(runsPath);
+    expect(passing.mock.calls.map(([, path]) => path)).not.toContain(runsPath);
+  });
+
   it("reads every page of check runs and the commit statuses, and links failed checks", async () => {
     const checks: RawCheck[] = [
       ...Array.from({ length: 150 }, () => ({ kind: "run" as const, status: "completed" as const, conclusion: "success" })),
@@ -316,8 +419,8 @@ describe("Continue After a merge build", () => {
     const prompt = submit.mock.calls[0]![0].input[0]!.text;
     expect(prompt).toContain("Merge build failed on main: 1 of 3 checks failed (unit (ubuntu))");
     expect(prompt).toContain(`Merge commit ${MERGE_SHA} on main`);
-    expect(prompt).toContain("Failed check: unit (ubuntu); https://github.com/example/app/actions/runs/5/job/9");
-    expect(prompt).toContain("combined with others merged before it");
+    expect(prompt).toContain("Workflow unknown\n    - unit (ubuntu): https://github.com/example/app/actions/runs/5/job/9");
+    expect(prompt).toContain("If CI passed on the PR head");
     expect(prompt).not.toContain("A newer push cancelled");
     expect(agent.mergeBuildUrls()).toEqual([]);
     expect(store.list("codex", "feature")[0]).toMatchObject({ status: "delivered", outcome: "failure" });
