@@ -139,11 +139,29 @@ file_push_directory = ${JSON.stringify(join(home, "downloads"))}
   const legacyCapabilities = await directoryCapabilities();
   const backend = <T>(viewer: Name, owner: Name, method: string, params: unknown) =>
     call<T>(viewer, "backend", { id: ids[owner], method, params });
-  const routes = [["B", "A"], ["A", "B"], ["C", "A"], ["A", "C"], ["D", "C"], ["C", "D"],
-    ["D", "A"], ["A", "D"], ["B", "C"], ["C", "B"], ["B", "D"], ["D", "B"]] as const;
+  // Each round has disjoint endpoints so no two operations own the same
+  // viewer event queue, provider fixture or workspace at the same time.
+  const rounds = [
+    [["B", "A"], ["D", "C"]], [["A", "B"], ["C", "D"]],
+    [["C", "A"], ["B", "D"]], [["A", "C"], ["D", "B"]],
+    [["D", "A"], ["B", "C"]], [["A", "D"], ["C", "B"]],
+  ] as const;
+
+  async function exerciseRoutes<T>(exercise: (viewer: Name, owner: Name) => Promise<T>) {
+    const results = new Map<string, T>();
+    for (const round of rounds) {
+      const settled = await Promise.allSettled(round.map(async ([viewer, owner]) => {
+        results.set(viewer + owner, await exercise(viewer, owner));
+      }));
+      for (const result of settled) {
+        if (result.status === "rejected") throw result.reason;
+      }
+    }
+    return results;
+  }
 
   async function exerciseTurns(phase: string) {
-    for (const [viewer, owner] of routes) {
+    await exerciseRoutes(async (viewer, owner) => {
       const { threadId } = await backend<{ threadId: string }>(viewer, owner, "startThread", {
         backend: "codex", cwd: work(owner), executionMode: "auto",
       });
@@ -171,7 +189,7 @@ file_push_directory = ${JSON.stringify(join(home, "downloads"))}
         protocol: 2, consumer: "remote-window", query: { kind: "directory", directoryKey: directory!.key },
       });
       expect(page.entries.map(entry => entry.row.ref.threadId), suffix).toContain(threadId);
-    }
+    });
   }
   await exerciseTurns("legacy");
 
@@ -342,9 +360,11 @@ file_push_directory = ${JSON.stringify(join(home, "downloads"))}
     });
     const name = `payload-${viewer}-${owner}.bin`;
     const source = join(work(viewer), name);
-    const bytes = Buffer.alloc(2_300_000, 0xa5);
-    writeFileSync(source, bytes);
     const disconnectAtCheckpoint = viewer === "B" && owner === "A";
+    // Cross a frame boundary on every route. Only the resume case needs
+    // multiple 1 MiB checkpoints before the final partial chunk.
+    const bytes = Buffer.alloc(disconnectAtCheckpoint ? 2_300_000 : 300_000, 0xa5);
+    writeFileSync(source, bytes);
     const listenersBefore = (await state(viewer)).peerStatusListeners;
     const transfer = await call<{ path: string; sha256: string; sizeBytes: number; dropped: boolean; resumedFromBytes?: number }>(viewer, "push", {
       id, source, name, disconnectAtCheckpoint,
@@ -394,9 +414,9 @@ file_push_directory = ${JSON.stringify(join(home, "downloads"))}
       request: { collection_id: Pwf3CollectionId.PEER_DIRECTORY, scope_params: null, page_limit: 25 } }))
       .resolves.toMatchObject({ ok: true });
   }
-  for (const [viewer, owner] of routes) await exerciseThreadFeatures(viewer, owner);
-  const ptyRef = await exerciseBinary("B", "A");
-  for (const [viewer, owner] of routes.slice(1)) await exerciseBinary(viewer, owner);
+  await exerciseRoutes(exerciseThreadFeatures);
+  const binaryRefs = await exerciseRoutes(exerciseBinary);
+  const ptyRef = binaryRefs.get("BA")!;
   const { threadId: durableThreadId } = await backend<{ threadId: string }>("D", "A", "startThread", {
     backend: "codex", cwd: work("A"), executionMode: "auto",
   });
