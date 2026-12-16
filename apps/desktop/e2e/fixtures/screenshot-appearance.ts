@@ -9,7 +9,7 @@
  * Defaults match what `launchElectronApp` already does for every E2E
  * launch (theme=dark, density=mission-control) — the committed PNGs
  * (README captures under `docs/assets/screenshots/` here; docs-site
- * captures in the sibling pwrdrvr/docs.pwragent.ai repo) were all
+ * captures in the pwrdrvr/pwragent.ai repo) were all
  * captured under those defaults, so omitting the env vars keeps the
  * existing pipeline pixel-stable.
  *

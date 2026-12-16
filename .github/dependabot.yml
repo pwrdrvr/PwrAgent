@@ -180,6 +180,4 @@ updates:
           - "version-update:semver-patch"
           - "version-update:semver-minor"
 
-# docs-site dependabot entries (bundler + docker for /docs-site)
-# moved to pwrdrvr/docs.pwragent.ai when the docs split out of this
-# repo on 2026-05-25. Add new entries to that repo's dependabot.yml.
+# pwrdrvr/pwragent.ai owns the operator docs and the site's Ruby and Docker dependencies.

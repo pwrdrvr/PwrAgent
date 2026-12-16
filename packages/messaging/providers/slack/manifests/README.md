@@ -11,6 +11,7 @@ Do not put a PwrAgent client secret, OAuth redirect, or Marketplace listing
 here. Token rotation, PKCE, and org-wide deploy stay off. Socket Mode stays
 on.
 
-Operator walkthroughs live in the docs.pwragent.ai repo (`providers/slack`).
+The [Slack setup guide](https://pwragent.ai/docs/providers/slack/) lives in
+[`pwrdrvr/pwragent.ai/docs/providers/slack.md`](https://github.com/pwrdrvr/pwragent.ai/blob/main/docs/providers/slack.md).
 This folder is the contributor source of truth for scopes, events, and the
 twelve `pwragent_*` slash commands.

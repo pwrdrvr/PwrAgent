@@ -177,7 +177,7 @@ export function buildSlackHomeView(params: {
         elements: [
           {
             type: "mrkdwn",
-            text: "<https://docs.pwragent.ai/using-codex/|Usage guide>  •  <https://docs.pwragent.ai/providers/slack/|Slack setup>  •  <https://github.com/pwrdrvr/PwrAgent|Source on GitHub>",
+            text: "<https://pwragent.ai/docs/using-agents/|Usage guide>  •  <https://pwragent.ai/docs/providers/slack/|Slack setup>  •  <https://github.com/pwrdrvr/PwrAgent|Source on GitHub>",
           },
         ],
       },

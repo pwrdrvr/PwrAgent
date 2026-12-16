@@ -2567,7 +2567,7 @@ describe("bootstrapApp", async () => {
 
     await item("PwrAgent Documentation").click?.();
     expect(shellOpenExternalMock).toHaveBeenCalledWith(
-      "https://docs.pwragent.ai",
+      "https://pwragent.ai/docs/",
     );
 
     await item("Report an Issue…").click?.();

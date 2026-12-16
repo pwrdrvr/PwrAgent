@@ -2633,7 +2633,7 @@ describe("SettingsScreen", () => {
             buildIdentity: { kind: "packaged" as const },
             copyright: "Copyright © 2026 PwrDrvr LLC.",
             homepage: "https://pwragent.ai",
-            documentationUrl: "https://docs.pwragent.ai",
+            documentationUrl: "https://pwragent.ai/docs/",
             electronVersion: "41.2.1",
             chromeVersion: "142.0.0.0",
             nodeVersion: "24.0.0",
@@ -9906,7 +9906,7 @@ describe("SettingsScreen", () => {
         applicationVersion: "1.0.0-alpha.8",
         copyright: "Copyright © 2026 PwrDrvr LLC.",
         homepage: "https://pwragent.ai",
-        documentationUrl: "https://docs.pwragent.ai",
+        documentationUrl: "https://pwragent.ai/docs/",
         electronVersion: "41.2.1",
         chromeVersion: "142.0.0.0",
         nodeVersion: "24.0.0",
@@ -9927,7 +9927,7 @@ describe("SettingsScreen", () => {
 
     expect(await screen.findByText("PwrAgent is licensed under MIT.")).toBeInTheDocument();
     expect(screen.getByText("https://pwragent.ai")).toBeInTheDocument();
-    expect(screen.getByText("https://docs.pwragent.ai")).toBeInTheDocument();
+    expect(screen.getByText("https://pwragent.ai/docs/")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Open changelog" }));
     expect(openChangelogWindow).toHaveBeenCalledOnce();
@@ -9958,7 +9958,7 @@ describe("SettingsScreen", () => {
         applicationVersion: "1.0.6",
         copyright: "Copyright © 2026 PwrDrvr LLC.",
         homepage: "https://pwragent.ai",
-        documentationUrl: "https://docs.pwragent.ai",
+        documentationUrl: "https://pwragent.ai/docs/",
         electronVersion: "41.2.1",
         chromeVersion: "142.0.0.0",
         nodeVersion: "24.0.0",
