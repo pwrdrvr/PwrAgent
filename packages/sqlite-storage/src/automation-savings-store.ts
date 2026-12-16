@@ -1,3 +1,5 @@
+import { normalizeThreadReview, type ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
+import type { CorrectionOutcome } from "@pwragent/shared/dreaming-corrections";
 import { dreamingOverhead, type SavingsEvent, type SavingsReader } from "@pwragent/owner-core/automation-savings-ledger";
 import {
   dreamingCooldown, evaluateStudies, recurringSpend, startStudy, studyWindow, type Observation, type Study,
@@ -7,6 +9,9 @@ import type { StateDb } from "./state-db";
 import { sqliteUsageActivityChangeVersion } from "./sqlite-usage-activity-change-version";
 
 export const AUTOMATION_SAVINGS_SCHEMA = `
+  CREATE INDEX IF NOT EXISTS dreaming_corrections ON thread_todos(todo_key, updated_at DESC)
+    WHERE todo_key GLOB 'correction-*';
+  CREATE INDEX IF NOT EXISTS dreaming_reviews ON thread_reviews(updated_at DESC, review_id);
   CREATE INDEX IF NOT EXISTS automation_dreaming_schedule ON automations(status, updated_at DESC, automation_id)
     WHERE status IN ('enabled', 'paused')
       AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.scriptSlug') END = 'dreaming';
@@ -192,6 +197,35 @@ export class AutomationSavingsStore implements SavingsReader {
 
   signals(now = Date.now()) {
     return dreamingSample(this.state.raw, now, [], true).preview!.candidates;
+  }
+
+  correctionSources(now: number) {
+    const from = now - studyWindow;
+    const threads = this.state.raw.prepare(`SELECT backend, thread_id AS threadId FROM thread_usage_turns
+      WHERE completed_at BETWEEN ? AND ? ORDER BY completed_at DESC, usage_turn_id LIMIT 512`)
+      .all(from, now) as { backend: string; threadId: string }[];
+    const reviews: ThreadReview[] = [];
+    const rows = this.state.raw.prepare(`SELECT CASE WHEN length(CAST(payload AS BLOB)) <= 65536 THEN payload END
+      FROM thread_reviews WHERE updated_at BETWEEN ? AND ? ORDER BY updated_at DESC, review_id LIMIT 64`)
+      .pluck().iterate(from, now);
+    for (const payload of rows) {
+      if (typeof payload !== "string") continue;
+      try {
+        const review = JSON.parse(payload) as ThreadReview;
+        if (!review.federationTarget && Array.isArray(review.items)) reviews.push(normalizeThreadReview(review));
+      } catch { /* An unreadable review is not evidence. */ }
+    }
+    return { threads, reviews };
+  }
+
+  // The To-do is the lifecycle record. Resolve it in place, including after
+  // restart or a change of owner Agent, without a second ledger write.
+  correctionOutcomes(keys: string[]): CorrectionOutcome[] {
+    if (!keys.length) return [];
+    return this.state.raw.prepare(`SELECT todo_key AS key, updated_at AS at,
+      CASE status WHEN 'done' THEN 'adopted' WHEN 'dismissed' THEN 'dismissed' ELSE 'drafted' END AS status
+      FROM thread_todos WHERE todo_key GLOB 'correction-*' AND todo_key IN (SELECT value FROM json_each(?))`)
+      .all(JSON.stringify(keys)) as CorrectionOutcome[];
   }
 
   // Pin one latest run. The graph checkpoint remains the authority for

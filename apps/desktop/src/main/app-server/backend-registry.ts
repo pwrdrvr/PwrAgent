@@ -28188,17 +28188,29 @@ export class DesktopBackendRegistry {
     return await this.ownerThreadSearchService.search(request, signal);
   });
 
+  // Dreaming needs human-message provenance, but must not trigger the
+  // selected-thread read's importReviews, status reconciliation or repairs.
+  async readDreamingEntries(actor: { backend: AppServerBackendKind; threadId: string }) {
+    this.assertOrdinaryThread(actor.backend, actor.threadId);
+    const { replay } = await this.readThreadForContentSearch({ ...actor, limit: 16 }, true);
+    const entries = replay.entries.slice(-128);
+    const messageIds = entries.flatMap(entry => entry.type === "message" && entry.role === "user" ? [entry.id] : []);
+    const origins = await this.overlayStore.readThreadMessageOrigins?.({ ...actor, messageIds }) ?? {};
+    return entries.map(entry => entry.type === "message" && origins[entry.id]
+      ? { ...entry, origin: origins[entry.id] } : entry);
+  }
+
   /** Search needs provider text, not selection-time directory, review, or usage hydration. */
   private async readThreadForContentSearch(request: {
     backend: AppServerBackendKind;
     threadId: string;
     limit: number;
-  }): Promise<AppServerReadThreadResponse> {
+  }, bounded = false): Promise<AppServerReadThreadResponse> {
     this.assertNotBootstrap("readThreadForContentSearch");
     const { backend, threadId, limit } = request;
     const replay = backend === "claude"
-      // The whole transcript is already in memory; search all of it.
-      ? await this.claudeBackend.readThread(threadId)
+      // Search uses the whole in-memory transcript. Background sampling needs only a page.
+      ? await this.claudeBackend.readThread(threadId, bounded ? { limit } : undefined)
       : isAcpBackendId(backend)
         ? pageNormalizedReplay(await this.acpBackend.readReplay(backend, threadId), request)
         : await this.withCodexThreadClient(threadId,

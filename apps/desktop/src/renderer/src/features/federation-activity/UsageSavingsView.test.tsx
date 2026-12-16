@@ -405,3 +405,18 @@ it("reports a failed read", async () => {
   render(<UsageSavingsView desktopApi={{ readAutomationSavings: vi.fn(async () => { throw new Error("busy"); }) }} lens={null} />);
   expect(await screen.findByRole("alert")).toHaveTextContent("Couldn’t read savings. Refresh to try again.");
 });
+
+it("shows the correction preview without spending or offering test and tracking actions", async () => {
+  const desktopApi = api(empty, { schedule, result: {
+    last: { actor: schedule, status: "succeeded", at: Date.now(), exit: "review_ready" },
+  } });
+  desktopApi.listThreadTodos.mockResolvedValue({ todos: [{ ...card, key: "correction-" + "a".repeat(64),
+    title: "Review repo guidance", detail: "2 corrections in 7 days.\n\n--- a/AGENTS.md\n+++ b/AGENTS.md\n@@ -0,0 +1 @@\n+Use pnpm." }] });
+  view(desktopApi);
+  const list = await screen.findByRole("list", { name: "Open Dreaming corrections" });
+  expect(screen.getByText("Proposals ready for review")).toBeVisible();
+  expect(within(list).queryByRole("button", { name: /Test|I adopted/ })).toBeNull();
+  fireEvent.click(within(list).getByRole("button", { name: /draft|diff/i }));
+  expect(list).toHaveTextContent("+++ b/AGENTS.md");
+  expect(desktopApi.dreaming).toHaveBeenCalledTimes(1);
+});

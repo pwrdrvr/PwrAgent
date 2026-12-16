@@ -113,7 +113,8 @@
   white-space: nowrap;
 }
 .savings-proposals b { color: var(--text-primary); font-family: var(--font-mono); font-weight: var(--font-weight-medium); }
-.savings-proposals small { display: block; color: var(--text-muted); font-size: 11px; }
+.savings-path { font-family: var(--font-mono); }
+.savings-proposals small { display: block; overflow-wrap: anywhere; color: var(--text-muted); font-size: 11px; }
 .savings-proposal__actions { display: inline-flex; gap: 12px; align-items: center; justify-self: end; }
 .savings-proposal__more { grid-column: 2 / -1; min-width: 0; }
 .savings-proposals code {
@@ -121,6 +122,7 @@
   padding: 8px;
   background: var(--bg-panel);
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
   font-family: var(--font-mono);
   font-size: 11px;
 }

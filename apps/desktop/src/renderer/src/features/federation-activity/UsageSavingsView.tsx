@@ -165,12 +165,13 @@ function PreviewScan({ preview }: { preview: NonNullable<DreamingResult["preview
       ? <table aria-label="Preview candidates">
         <thead><tr><th scope="col">Name</th><th scope="col">Source</th><th scope="col">Runs</th>
           <th scope="col">Spend</th><th scope="col">Tokens</th></tr></thead>
-        <tbody>{candidates.map((candidate: DreamingCandidate) => <tr key={candidate.source + candidate.slug}>
+        <tbody>{candidates.map((candidate: DreamingCandidate, index) => <tr key={candidate.source + candidate.slug + index}>
           <th scope="row">{candidate.slug}</th><td>{candidate.source}</td><td>{candidate.runs.toLocaleString("en-US")}</td>
-          <td>{dollars(candidate.micros / 1e6)}</td><td>{compact.format(candidate.tokens)}</td>
+          {candidate.source === "correction" ? <><td>—</td><td>—</td></>
+            : <><td>{dollars(candidate.micros / 1e6)}</td><td>{compact.format(candidate.tokens)}</td></>}
         </tr>)}</tbody>
       </table>
-      : <p>No recurring spend worth replacing.</p>}
+      : <p>No repeated corrections or recurring spend to review.</p>}
   </section>;
 }
 
@@ -210,6 +211,34 @@ function Evaluations({ evaluations, now }: { evaluations: DreamingEvaluation[]; 
       })}</tbody>
     </table>
   </section>;
+}
+
+function CorrectionRow({ proposal }: { proposal: DreamingProposal }) {
+  const [open, setOpen] = useState(false);
+  const id = useId();
+  return <li>
+    <span className="savings-kind">{proposal.kind}</span>
+    <span>{proposal.slug}<small>{proposal.evidence}{proposal.file && <> · <span className="savings-path">{proposal.file}</span></>}</small></span>
+    <span className="savings-proposal__actions">
+      {proposal.draft && <button type="button" className="savings-link" aria-expanded={open} aria-controls={id}
+        aria-label={"Diff for " + proposal.slug} onClick={() => setOpen(!open)}>Diff</button>}
+      <span className="savings-tracking">Review only</span>
+    </span>
+    {open && <code id={id} className="savings-proposal__more">{proposal.draft}</code>}
+  </li>;
+}
+
+function Corrections({ rows }: { rows: DreamingProposal[] }) {
+  const [expanded, setExpanded] = useState(false);
+  return <div className="savings-dreaming__group">
+    <h4>{count(rows.length, "correction")} to review</h4>
+    <ul className="savings-proposals" aria-label="Open Dreaming corrections">
+      {(expanded ? rows : rows.slice(0, 3)).map(row => <CorrectionRow key={row.id} proposal={row} />)}
+    </ul>
+    {rows.length > 3 && <button type="button" className="savings-link" aria-expanded={expanded}
+      onClick={() => setExpanded(!expanded)}>{expanded ? "Show fewer corrections" : "Show all " + rows.length + " corrections"}</button>}
+    <p className="savings-note">Apply changes manually. In the Dreaming thread, mark the To-do Done to record adoption or dismiss it.</p>
+  </div>;
 }
 
 function ProposalRow({ proposal, tracking, disabled, onTest, onTrack }: {
@@ -272,7 +301,9 @@ function DreamingSection({ dreaming, update, desktopApi }: {
 }) {
   const headingId = useId();
   const agentLabelId = useId();
-  const { schedule, result, proposals } = dreaming;
+  const { schedule, result } = dreaming;
+  const proposals = dreaming.proposals.filter(row => !row.reviewOnly);
+  const corrections = dreaming.proposals.filter(row => row.reviewOnly);
   const evaluations = result?.evaluations ?? [];
   const last = result?.last;
   const { agents, loading } = useLocalAgents(desktopApi, !schedule);
@@ -362,7 +393,7 @@ function DreamingSection({ dreaming, update, desktopApi }: {
       {last ? <>
         <span>Last run {timeLabel(last.at)}</span>
         <strong className={dreamingFailed(last.status) ? "is-failed" : undefined}>{dreamingStatusLabel(last.status)}</strong>
-        {last.exit && <span>{dreamingExitLabel(last.exit, proposals.length)}</span>}
+        {last.exit && <span>{dreamingExitLabel(last.exit, dreaming.proposals.length)}</span>}
       </> : schedule?.lastRunAt !== undefined
         ? <span>Last run {timeLabel(schedule.lastRunAt)}</span>
         : <span>No runs yet</span>}
@@ -393,6 +424,7 @@ function DreamingSection({ dreaming, update, desktopApi }: {
         onClick={() => setExpanded(!expanded)}>{expanded ? "Show fewer" : "Show all " + proposals.length + " proposals"}</button>}
       <p className="savings-note">Testing a draft changes no configuration. Open the thread to ask for deeper analysis.</p>
     </div>}
+    {corrections.length > 0 && <Corrections rows={corrections} />}
     {evaluations.length > 0 && <Evaluations evaluations={evaluations} now={now} />}
   </section>;
 }
@@ -413,12 +445,11 @@ function SavingsStart({ dreaming, update, desktopApi }: {
     <ol className="savings-steps">
       <li className={ran ? "is-done" : undefined}><div>
         <strong>Run Dreaming</strong>
-        <p>Dreaming reads 7 days of Token Miser, automation and Factory activity and drafts scripts, routing rules and
-          workflow changes.</p>
+        <p>Dreaming looks for repeated corrections and recurring spend in the last 7 days of local activity.</p>
       </div></li>
       <li className={dreaming?.result?.evaluations.length ? "is-done" : undefined}><div>
         <strong>Review proposals</strong>
-        <p>Test each draft here. Mark the ones you adopt to compare their runs before and after.</p>
+        <p>Review instruction changes in To-dos. Test spend proposals here and track the ones you adopt.</p>
       </div></li>
       <li><div>
         <strong>Savings appear here</strong>

@@ -1,0 +1,93 @@
+import fc from "fast-check";
+import { expect, it } from "vitest";
+import { clusterCorrections, correctionSignals, correctionRule, sensitive } from "../dreaming-corrections";
+import { studyWindow } from "../dreaming-study";
+
+const now = studyWindow * 2;
+const signal = (threadId: string) => ({
+  backend: "codex", threadId, project: "local", id: "one", at: now,
+  rule: { policy: "require" as const, action: "use", subject: "pnpm instead of npm" }, kind: "redirect" as const,
+});
+
+it("requires two threads, counts distinct evidence monotonically and suppresses any prior outcome", () => {
+  fc.assert(fc.property(fc.array(fc.integer({ min: 0, max: 9 }), { maxLength: 32, size: "max" }), ids => {
+    const rows = ids.map(id => signal(String(id)));
+    const count = new Set(ids).size;
+    const groups = clusterCorrections(rows, now);
+    expect(groups.length).toBe(Number(count >= 2));
+    if (count < 2) return;
+    const first = groups[0]!;
+    expect(first.runs).toBe(count);
+    expect(clusterCorrections([...rows].reverse(), now)).toEqual(groups);
+    expect(clusterCorrections([...rows, signal("more")], now)[0]).toMatchObject({ key: first.key, runs: count + 1 });
+    expect(clusterCorrections(rows, now, () => new Set([first.key]))).toEqual([]);
+  }));
+});
+
+it("rejects stale, future, cross-project and same-thread evidence", () => {
+  const a = signal("a");
+  const b = signal("b");
+  expect(clusterCorrections([a, { ...b, at: now - studyWindow }], now)).toHaveLength(1);
+  for (const second of [{ ...b, at: now - studyWindow - 1 }, { ...b, at: now + 1 },
+    { ...b, project: "other" }, { ...a, id: "another" }]) {
+    expect(clusterCorrections([a, second], now)).toEqual([]);
+  }
+});
+
+it("rejects secrets anywhere in the correction, even beyond the excerpt", () => {
+  fc.assert(fc.property(fc.string(), tail => {
+    for (const prefix of ["sk-", "ghp_", "xoxb-", "Bearer ", "password=", "AKIA", "ASIA9", "-----BEGIN PRIVATE KEY-----",
+      "apikey", "api-key", "http:", "https:", "a".repeat(32)]) {
+      const text = "No, use pnpm instead of npm. " + prefix + tail;
+      expect(sensitive(text)).toBe(true);
+      expect(correctionRule(text)).toBeUndefined();
+    }
+  }));
+  expect(sensitive("a".repeat(31))).toBe(false);
+});
+
+it("counts one correction when a command is retried, never agent prompts or initial requests", () => {
+  const user = { type: "message" as const, id: "user", role: "user" as const, text: "No, use pnpm instead of npm.", createdAt: now };
+  const command = { id: "cmd", type: "activity" as const, summary: "tool", createdAt: now,
+    details: [{ kind: "command" as const, id: "d", label: "test", command: { displayCommand: "pnpm test" } }] };
+  const reply = { ...user, role: "assistant" as const, id: "reply" };
+  const rows = correctionSignals({ backend: "codex", threadId: "a", project: "repo" },
+    [user, command, reply, user, command, reply, { ...user, id: "auto", origin: { kind: "automation" } }], [], now);
+  expect(rows).toMatchObject([{ rule: { policy: "require" as const, action: "use", subject: "pnpm instead of npm" }, kind: "rerun" }]);
+});
+
+it("uses declined rationales, never the rejected instruction itself", () => {
+  const item = { id: "item", title: "Use npm", status: "declined" as const, updatedAt: now, createdAt: now };
+  expect(correctionSignals(signal("t"), [], [
+    item, { ...item, resolution: { note: "Use pnpm instead of npm", actor: "user", at: now } },
+  ], now)).toMatchObject([{ rule: { policy: "require" as const, action: "use", subject: "pnpm instead of npm" }, kind: "declined" }]);
+});
+
+it("rejects ambiguous directives even when a later clause supplies a correction cue", () => {
+  for (const text of ["Deploy to production? Never do that.", "Run lint. Never run lint.", "Never run lint?"]) {
+    expect(correctionRule(text)).toBeUndefined();
+    expect(correctionRule(text, true)).toBeUndefined();
+  }
+});
+
+it("requires a human resolution for a declined review", () => {
+  for (const actor of ["user", "agent", "system"] as const) {
+    const rows = correctionSignals(signal("t"), [], [{ id: "i", title: "Title", status: "declined",
+      updatedAt: now, createdAt: now, resolution: { actor, at: now, note: "Use pnpm instead of npm" } }], now);
+    expect(rows.length).toBe(Number(actor === "user"));
+  }
+});
+
+it("permits UUIDs as citations but never as free-form evidence", () => {
+  fc.assert(fc.property(fc.uuid(), fc.uuid(), (a, b) => {
+    expect(clusterCorrections([signal(a), signal(b)], now).length).toBe(Number(a !== b));
+    expect(correctionRule("Never use " + a)).toBeUndefined();
+  }));
+});
+
+it("keeps a negative instruction distinct and canonicalizes equivalent redirects", () => {
+  const a = correctionRule("No, use pnpm, not npm.");
+  expect(a).toEqual({ policy: "require", action: "use", subject: "pnpm instead of npm" });
+  expect(correctionRule("Actually, use pnpm rather than npm.")).toEqual(a);
+  expect(correctionRule("Don't use pnpm.")).toEqual({ policy: "forbid", action: "use", subject: "pnpm" });
+});
