@@ -118,26 +118,6 @@ export function ArtifactPreviewShelf(props: {
 
   useSyncExternalStore(subscribe, getStoreVersion, () => 0);
 
-  useEffect(() => {
-    const element = shelfRef.current;
-    if (!element) return;
-    return observeElementVisibility(element, (isVisible) => {
-      setVisible(isVisible);
-      if (isVisible) setSeen(true);
-    });
-  }, [mentions.length]);
-
-  useEffect(() => {
-    if (!artifactsStore || (!seen && !visible)) return;
-    for (const [storeKey, pr] of uniquePrs) {
-      artifactsStore.ensureFetched(storeKey, pr);
-    }
-  }, [artifactsStore, seen, uniquePrs, visible]);
-
-  if (remoteViewer || mentions.length === 0) {
-    return null;
-  }
-
   const getSnapshotFor = (mention: RegisteredArtifactMention): PullRequestArtifactsListSnapshot => {
     if (!artifactsStore) return LINK_ONLY_SNAPSHOT;
     const storeKey = pullRequestArtifactsStoreKey(mention.link.pr);
@@ -146,20 +126,20 @@ export function ArtifactPreviewShelf(props: {
 
   // First filter out confirmed-missing items, then keep a tab mention only when
   // no surviving item mention exists for the same PR.
-  const survivingItems: RegisteredArtifactMention[] = [];
+  const survivingItems = new Set<RegisteredArtifactMention>();
   const prKeysWithItems = new Set<string>();
   for (const mention of mentions) {
     if (mention.link.kind !== "item") continue;
     const resolved = resolvePullRequestArtifactItem(getSnapshotFor(mention), mention.link.artifactNumber);
     if (resolved.status === "missing") continue;
-    survivingItems.push(mention);
+    survivingItems.add(mention);
     prKeysWithItems.add(mention.prKey);
   }
 
   const surviving: RegisteredArtifactMention[] = [];
   for (const mention of mentions) {
     if (mention.link.kind === "item") {
-      if (survivingItems.includes(mention)) {
+      if (survivingItems.has(mention)) {
         surviving.push(mention);
       }
     } else if (!prKeysWithItems.has(mention.prKey)) {
@@ -167,7 +147,29 @@ export function ArtifactPreviewShelf(props: {
     }
   }
 
-  if (surviving.length === 0) {
+  const shelfRendered = !remoteViewer && surviving.length > 0;
+
+  useEffect(() => {
+    if (!shelfRendered) {
+      setVisible(false);
+      return;
+    }
+    const element = shelfRef.current;
+    if (!element) return;
+    return observeElementVisibility(element, (isVisible) => {
+      setVisible(isVisible);
+      if (isVisible) setSeen(true);
+    });
+  }, [shelfRendered]);
+
+  useEffect(() => {
+    if (!artifactsStore || (!seen && !visible)) return;
+    for (const [storeKey, pr] of uniquePrs) {
+      artifactsStore.ensureFetched(storeKey, pr);
+    }
+  }, [artifactsStore, seen, uniquePrs, visible]);
+
+  if (!shelfRendered) {
     return null;
   }
 

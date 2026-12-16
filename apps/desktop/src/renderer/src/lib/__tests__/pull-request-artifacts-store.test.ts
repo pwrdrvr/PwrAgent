@@ -224,4 +224,32 @@ describe("PullRequestArtifactsStore", () => {
     const readyTruncated = { ...readyComplete, hasMore: true };
     expect(resolvePullRequestArtifactItem(readyTruncated, 99).status).toBe("unknown");
   });
+
+  it("does not leave inFlight stuck when listArtifacts throws synchronously", async () => {
+    let calls = 0;
+    const listArtifacts = vi.fn((_req: ListPullRequestArtifactsRequest): Promise<ListPullRequestArtifactsResponse> => {
+      calls += 1;
+      if (calls === 1) {
+        throw new Error("contextBridge synchronous failure");
+      }
+      return Promise.resolve({
+        ok: true,
+        artifacts: [],
+        hasMore: false,
+        artifactsTabUrl: "https://github.com/pwrdrvr/PwrAgent/pull/5517/artifacts",
+      });
+    });
+
+    const store = new PullRequestArtifactsStore(listArtifacts, () => 1_000);
+    const key = pullRequestArtifactsStoreKey(PR_MIXED)!;
+
+    store.ensureFetched(key, PR_MIXED);
+    expect(store.getSnapshot(key).status).toBe("error");
+
+    store.retry(key, PR_MIXED);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(store.getSnapshot(key).status).toBe("ready");
+    expect(listArtifacts).toHaveBeenCalledTimes(2);
+  });
 });

@@ -9,16 +9,18 @@ import type {
   ListPullRequestArtifactsResponse,
   PullRequestArtifactListItem,
 } from "@pwragent/shared/contracts/pull-request-artifacts";
-import type { TranscriptPullRequestStatuses } from "@pwragent/shared/contracts/navigation";
-import type { DesktopApi } from "../../../lib/desktop-api";
+import type { PrSummary, TranscriptPullRequestStatuses } from "@pwragent/shared/contracts/navigation";
+import { getDesktopApi, type DesktopApi } from "../../../lib/desktop-api";
 import { appendAssistantText } from "../../../lib/assistant-text-stream";
 import { PullRequestLinkProvider } from "../../../lib/pull-request-links";
+import { getPullRequestArtifactsStore, pullRequestArtifactsStoreKey } from "../../../lib/pull-request-artifacts-store";
 import { ThreadMarkdown } from "../../thread-detail/ThreadMarkdown";
 import { TranscriptMessage } from "../../thread-detail/TranscriptMessage";
 import { buildSelectionClipboard } from "../../thread-detail/selection-clipboard";
 import { pendingMessagePosition } from "../../thread-detail/usePendingMarkdownPreview";
 import { parsePullRequestArtifactUrl } from "@pwragent/shared/contracts/pull-request-artifacts";
 import { PrArtifactLinkChip } from "../PrArtifactLinkChip";
+import { formatArtifactAge } from "../pr-artifact-format";
 import { ArtifactShelfStoreContext, createArtifactShelfStore } from "../pr-artifact-shelf-context";
 
 const ARTIFACT_1: PullRequestArtifactListItem = {
@@ -82,11 +84,12 @@ function createHarness(options?: {
   );
   const openExternalUrl = vi.fn().mockResolvedValue(undefined);
   const copyText = vi.fn().mockResolvedValue(undefined);
+  const setTranscriptPullRequests = vi.fn().mockResolvedValue({ statuses: [] });
   const api = {
     listPullRequestArtifacts,
     openExternalUrl,
     copyText,
-    setTranscriptPullRequests: vi.fn().mockResolvedValue({ statuses: [] }),
+    setTranscriptPullRequests,
     onTranscriptPullRequestStatuses: (cb: (statuses: TranscriptPullRequestStatuses) => void) => {
       publishPrStatuses = cb;
       return () => {};
@@ -98,7 +101,8 @@ function createHarness(options?: {
     listPullRequestArtifacts,
     openExternalUrl,
     copyText,
-    publishPr: () => {
+    setTranscriptPullRequests,
+    publishPr: (overrides?: Partial<PrSummary>) => {
       act(() => {
         publishPrStatuses?.({
           statuses: [
@@ -119,6 +123,7 @@ function createHarness(options?: {
                 changedFiles: 39,
                 commitCount: 9,
                 url: "https://github.com/pwrdrvr/PwrAgent/pull/5517",
+                ...overrides,
               },
             },
           ],
@@ -507,5 +512,252 @@ describe("PR Artifact inline chips, 2-page hover card, and message preview shelf
     expect(hRemote.listPullRequestArtifacts).not.toHaveBeenCalled();
     expect(remoteRender.container.querySelectorAll("[data-pr-artifact-chip]")).toHaveLength(4);
     expect(screen.queryByRole("group", { name: "Artifacts linked in this message" })).toBeNull();
+  });
+
+  it("clears visibility interest and dismisses an open hover card when a loading artifact resolves to missing", async () => {
+    vi.useFakeTimers();
+    try {
+      let resolveList!: (response: ListPullRequestArtifactsResponse) => void;
+      const h = createHarness();
+      h.listPullRequestArtifacts.mockImplementationOnce(
+        () => new Promise<ListPullRequestArtifactsResponse>((resolve) => {
+          resolveList = resolve;
+        }),
+      );
+
+      const { container } = render(
+        <PullRequestLinkProvider threads={[]}>
+          <TranscriptMessage
+            desktopApi={h.api}
+            message={createAssistantMessage("See [Deleted report](https://github.com/pwrdrvr/PwrAgent/pull/5517/artifacts/99).")}
+            parentThreadId="thread-1"
+            skills={[]}
+          />
+        </PullRequestLinkProvider>,
+      );
+
+      // Chip is loading and visible -> PR visibility interest is registered as visible.
+      const chip = container.querySelector('[data-pr-artifact-chip="item"]') as HTMLElement;
+      expect(chip).not.toBeNull();
+      fireEvent.focus(chip);
+      expect(screen.getByRole("dialog")).toBeInTheDocument();
+
+      // Flush TranscriptPrStatusStore's 50ms debounce for visible=true.
+      await act(async () => {
+        vi.advanceTimersByTime(60);
+        await Promise.resolve();
+      });
+      expect(h.setTranscriptPullRequests).toHaveBeenCalled();
+      const beforeCall = h.setTranscriptPullRequests.mock.calls.at(-1)?.[0] as {
+        updates?: Array<{ url: string; visible: boolean }>;
+      };
+      expect(beforeCall?.updates?.some((entry) => entry.visible)).toBe(true);
+
+      // Resolve with hasMore=false missing #99 -> chip degrades to plain link,
+      // open dialog is dismissed, and PR visibility interest drops to visible=false.
+      await act(async () => {
+        resolveList({
+          ok: true,
+          artifacts: [ARTIFACT_1],
+          hasMore: false,
+          artifactsTabUrl: "https://github.com/pwrdrvr/PwrAgent/pull/5517/artifacts",
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(60);
+        await Promise.resolve();
+      });
+
+      expect(container.querySelector('[data-pr-artifact-chip="item"]')).toBeNull();
+      expect(screen.queryByRole("dialog")).toBeNull();
+      const afterCall = h.setTranscriptPullRequests.mock.calls.at(-1)?.[0] as {
+        updates?: Array<{ url: string; visible: boolean }>;
+      };
+      expect(afterCall?.updates?.some((entry) => entry.visible)).toBe(false);
+      expect(afterCall?.updates?.some((entry) => entry.visible === false)).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("unobserves the shelf when all artifacts resolve missing and attaches observer when the shelf later appears", async () => {
+    const observed = new Set<Element>();
+    const unobserveSpy = vi.fn((el: Element) => {
+      observed.delete(el);
+    });
+    const observeSpy = vi.fn((el: Element) => {
+      observed.add(el);
+    });
+    let ioCallback: IntersectionObserverCallback | undefined;
+    class TrackingIntersectionObserver implements IntersectionObserver {
+      readonly root = null;
+      readonly rootMargin = "";
+      readonly scrollMargin = "";
+      readonly thresholds = [0];
+      constructor(cb: IntersectionObserverCallback) {
+        ioCallback = cb;
+      }
+      observe = observeSpy;
+      unobserve = unobserveSpy;
+      disconnect = () => {};
+      takeRecords = () => [];
+    }
+    vi.stubGlobal("IntersectionObserver", TrackingIntersectionObserver);
+
+    let resolveFirst!: (response: ListPullRequestArtifactsResponse) => void;
+    const h = createHarness();
+    h.listPullRequestArtifacts
+      .mockImplementationOnce(
+        () => new Promise<ListPullRequestArtifactsResponse>((resolve) => {
+          resolveFirst = resolve;
+        }),
+      )
+      .mockResolvedValueOnce({
+        ok: true,
+        artifacts: [
+          {
+            ...ARTIFACT_1,
+            number: 99,
+            name: "Late-arriving report",
+            url: "https://github.com/pwrdrvr/PwrAgent/pull/5517/artifacts/99",
+          },
+        ],
+        hasMore: false,
+        artifactsTabUrl: "https://github.com/pwrdrvr/PwrAgent/pull/5517/artifacts",
+      });
+
+    render(
+      <PullRequestLinkProvider threads={[]}>
+        <TranscriptMessage
+          desktopApi={h.api}
+          message={createAssistantMessage("See [Late-arriving report](https://github.com/pwrdrvr/PwrAgent/pull/5517/artifacts/99).")}
+          parentThreadId="thread-1"
+          skills={[]}
+        />
+      </PullRequestLinkProvider>,
+    );
+
+    const shelfEl = screen.getByRole("group", { name: "Artifacts linked in this message" });
+    expect(observed.has(shelfEl)).toBe(true);
+
+    // Intersect the shelf so the initial fetch starts.
+    act(() => {
+      ioCallback?.(
+        [{ target: shelfEl, isIntersecting: true } as unknown as IntersectionObserverEntry],
+        {} as IntersectionObserver,
+      );
+    });
+
+    // Resolve with missing #99 -> shelf unmounts and its element is unobserved.
+    await act(async () => {
+      resolveFirst({
+        ok: true,
+        artifacts: [ARTIFACT_1],
+        hasMore: false,
+        artifactsTabUrl: "https://github.com/pwrdrvr/PwrAgent/pull/5517/artifacts",
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole("group", { name: "Artifacts linked in this message" })).toBeNull();
+    expect(unobserveSpy).toHaveBeenCalledWith(shelfEl);
+    expect(observed.has(shelfEl)).toBe(false);
+
+    // Refresh populates #99 -> shelf remounts and attaches a fresh observer.
+    const store = getPullRequestArtifactsStore(getDesktopApi())!;
+    const prRef = parsePullRequestArtifactUrl("https://github.com/pwrdrvr/PwrAgent/pull/5517/artifacts/99")!.pr;
+    await act(async () => {
+      store.retry(pullRequestArtifactsStoreKey(prRef)!, prRef);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const remountedShelf = screen.getByRole("group", { name: "Artifacts linked in this message" });
+    expect(remountedShelf).not.toBe(shelfEl);
+    expect(observed.has(remountedShelf)).toBe(true);
+  });
+
+  it("updates an already-open hover card when PR lifecycleState changes without changing check state", async () => {
+    const h = createHarness();
+    const { container } = render(
+      <PullRequestLinkProvider threads={[]}>
+        <ThreadMarkdown
+          text="See [Consolidation scaling report](https://github.com/pwrdrvr/PwrAgent/pull/5517/artifacts/2)."
+          desktopApi={h.api}
+        />
+      </PullRequestLinkProvider>,
+    );
+
+    h.publishPr({ lifecycleState: "open", state: "passing" });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const chip = container.querySelector('[data-pr-artifact-chip="item"]') as HTMLElement;
+    fireEvent.focus(chip);
+    const dialog = screen.getByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("tab", { name: /Pull request #5517/i }));
+    expect(within(dialog).getByText("open")).toBeInTheDocument();
+
+    // PR transitions to merged while check state stays "passing".
+    h.publishPr({
+      lifecycleState: "merged",
+      state: "passing",
+      mergedAt: Date.now() - 60_000,
+    });
+    expect(screen.getByRole("dialog").querySelector(".pr-status-card__phase")).toHaveTextContent("merged");
+  });
+
+  it("snaps back to the current page on pointercancel instead of committing a drag", async () => {
+    const h = createHarness();
+    const { container } = render(
+      <PullRequestLinkProvider threads={[]}>
+        <ThreadMarkdown
+          text="See [Consolidation scaling report](https://github.com/pwrdrvr/PwrAgent/pull/5517/artifacts/2)."
+          desktopApi={h.api}
+        />
+      </PullRequestLinkProvider>,
+    );
+    h.publishPr();
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const chip = container.querySelector('[data-pr-artifact-chip="item"]') as HTMLElement;
+    fireEvent.focus(chip);
+    const dialog = screen.getByRole("dialog");
+    const viewport = dialog.querySelector(".pr-artifact-card__viewport") as HTMLElement;
+    Object.defineProperty(viewport, "offsetWidth", { configurable: true, value: 272 });
+
+    // Drag well past the 25% commit threshold, then cancel -> stays on page 0.
+    fireEvent.pointerDown(viewport, { pointerId: 1, button: 0, clientX: 200, clientY: 40 });
+    fireEvent.pointerMove(viewport, { pointerId: 1, clientX: 60, clientY: 40 });
+    fireEvent.pointerCancel(viewport, { pointerId: 1, clientX: 60, clientY: 40 });
+    expect(dialog.querySelector(".pr-artifact-card__inner")).toHaveAttribute("data-page", "0");
+
+    // Same displacement ending in pointerUp commits to page 1.
+    fireEvent.pointerDown(viewport, { pointerId: 2, button: 0, clientX: 200, clientY: 40 });
+    fireEvent.pointerMove(viewport, { pointerId: 2, clientX: 60, clientY: 40 });
+    fireEvent.pointerUp(viewport, { pointerId: 2, clientX: 60, clientY: 40 });
+    expect(dialog.querySelector(".pr-artifact-card__inner")).toHaveAttribute("data-page", "1");
+  });
+
+  it("respects injected now when formatArtifactAge formats timestamps 7+ days old", () => {
+    const nowTimestamp = Date.now();
+    const isoNearWallClock = new Date(nowTimestamp).toISOString();
+    const tenDaysLater = nowTimestamp + 10 * 24 * 60 * 60 * 1000;
+    const expectedCalendarDate = new Intl.DateTimeFormat(undefined, {
+      month: "short",
+      day: "numeric",
+    }).format(nowTimestamp);
+
+    const formatted = formatArtifactAge(isoNearWallClock, tenDaysLater);
+    expect(formatted?.relative).toBe(expectedCalendarDate);
+    expect(formatted?.relative).not.toBe("now");
+    expect(formatted?.relative).not.toBe("just now");
   });
 });

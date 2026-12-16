@@ -10,6 +10,8 @@ import { isFederationViewerWindow } from "./federation-window";
 
 /** Re-request in the background when a hover card opens on a result older than 60s. */
 export const PR_ARTIFACTS_STALE_AFTER_MS = 60_000;
+/** Maximum unsubscribed PR entries retained in memory per renderer window. */
+export const PR_ARTIFACTS_MAX_CACHED_ENTRIES = 128;
 
 export type PullRequestArtifactsListSnapshot =
   | { status: "idle" }
@@ -51,7 +53,7 @@ const LINK_ONLY_SNAPSHOT: PullRequestArtifactsListSnapshot = { status: "link_onl
 type StoreEntry = {
   target: PullRequestArtifactTarget;
   snapshot: PullRequestArtifactsListSnapshot;
-  inFlight: Promise<void> | undefined;
+  fetching: boolean;
   listeners: Set<() => void>;
 };
 
@@ -76,7 +78,12 @@ export class PullRequestArtifactsStore {
   constructor(
     private readonly listArtifacts: NonNullable<DesktopApi["listPullRequestArtifacts"]>,
     private readonly now: () => number = () => Date.now(),
+    private readonly maxEntries: number = PR_ARTIFACTS_MAX_CACHED_ENTRIES,
   ) {}
+
+  get cachedEntryCount(): number {
+    return this.entries.size;
+  }
 
   getSnapshot(key: string): PullRequestArtifactsListSnapshot {
     return this.entries.get(key)?.snapshot ?? IDLE_SNAPSHOT;
@@ -87,19 +94,20 @@ export class PullRequestArtifactsStore {
     entry.listeners.add(listener);
     return () => {
       entry.listeners.delete(listener);
+      this.evictIfNeeded();
     };
   }
 
   ensureFetched(key: string, target: PullRequestArtifactTarget): void {
     const entry = this.getOrCreate(key, target);
-    if (entry.snapshot.status === "idle" && !entry.inFlight) {
+    if (entry.snapshot.status === "idle" && !entry.fetching) {
       this.startFetch(entry);
     }
   }
 
   refreshOnCardOpen(key: string, target: PullRequestArtifactTarget): void {
     const entry = this.getOrCreate(key, target);
-    if (entry.inFlight) return;
+    if (entry.fetching) return;
     if (entry.snapshot.status === "idle") {
       this.startFetch(entry);
       return;
@@ -115,22 +123,37 @@ export class PullRequestArtifactsStore {
 
   retry(key: string, target: PullRequestArtifactTarget): void {
     const entry = this.getOrCreate(key, target);
-    if (entry.inFlight) return;
+    if (entry.fetching) return;
     this.startFetch(entry);
   }
 
   private getOrCreate(key: string, target: PullRequestArtifactTarget): StoreEntry {
-    let entry = this.entries.get(key);
-    if (!entry) {
-      entry = {
-        target,
-        snapshot: IDLE_SNAPSHOT,
-        inFlight: undefined,
-        listeners: new Set(),
-      };
-      this.entries.set(key, entry);
+    const existing = this.entries.get(key);
+    if (existing) {
+      // Refresh LRU recency in O(1).
+      this.entries.delete(key);
+      this.entries.set(key, existing);
+      return existing;
     }
+    const entry: StoreEntry = {
+      target,
+      snapshot: IDLE_SNAPSHOT,
+      fetching: false,
+      listeners: new Set(),
+    };
+    this.entries.set(key, entry);
+    this.evictIfNeeded();
     return entry;
+  }
+
+  private evictIfNeeded(): void {
+    if (this.entries.size <= this.maxEntries) return;
+    for (const [candidateKey, candidate] of this.entries) {
+      if (this.entries.size <= this.maxEntries) break;
+      if (candidate.listeners.size === 0 && !candidate.fetching) {
+        this.entries.delete(candidateKey);
+      }
+    }
   }
 
   private notify(entry: StoreEntry): void {
@@ -140,6 +163,11 @@ export class PullRequestArtifactsStore {
   }
 
   private startFetch(entry: StoreEntry): void {
+    // Mark fetching before notifying listeners so re-entrant calls from
+    // synchronous subscribers (or synchronous throws from listArtifacts)
+    // can never launch a concurrent second IPC call, recurse endlessly, or
+    // stick in-flight.
+    entry.fetching = true;
     const previous = entry.snapshot;
     if (previous.status === "ready") {
       // Keep showing prior data while revalidating against main's ETag cache.
@@ -149,19 +177,40 @@ export class PullRequestArtifactsStore {
     }
     this.notify(entry);
 
-    let request: Promise<void> | undefined;
-    request = (async () => {
+    let request: ReturnType<NonNullable<DesktopApi["listPullRequestArtifacts"]>>;
+    try {
+      request = this.listArtifacts({
+        pr: {
+          provider: entry.target.provider,
+          org: entry.target.org,
+          repo: entry.target.repo,
+          number: entry.target.number,
+          url: entry.target.url,
+        },
+        commitOid: "all",
+      });
+    } catch (error: unknown) {
+      entry.snapshot = {
+        status: "error",
+        code: "failed",
+        message: error instanceof Error ? error.message : "Could not load pull request artifacts.",
+        fetchedAt: this.now(),
+      };
       try {
-        const response = await this.listArtifacts({
-          pr: {
-            provider: entry.target.provider,
-            org: entry.target.org,
-            repo: entry.target.repo,
-            number: entry.target.number,
-            url: entry.target.url,
-          },
-          commitOid: "all",
-        });
+        // Keep entry.fetching true during synchronous error notification so a
+        // listener that calls retry() cannot synchronously re-enter startFetch
+        // and overflow the call stack.
+        this.notify(entry);
+      } finally {
+        entry.fetching = false;
+        this.evictIfNeeded();
+      }
+      return;
+    }
+
+    void (async () => {
+      try {
+        const response = await request;
         const fetchedAt = this.now();
         if (response.ok) {
           entry.snapshot = {
@@ -195,15 +244,34 @@ export class PullRequestArtifactsStore {
           fetchedAt: this.now(),
         };
       } finally {
-        if (entry.inFlight === request) {
-          entry.inFlight = undefined;
-        }
+        entry.fetching = false;
         this.notify(entry);
+        this.evictIfNeeded();
       }
     })();
-
-    entry.inFlight = request;
   }
+}
+
+const artifactIndexCache = new WeakMap<
+  readonly PullRequestArtifactListItem[],
+  ReadonlyMap<number, PullRequestArtifactListItem>
+>();
+
+function getArtifactIndex(
+  artifacts: readonly PullRequestArtifactListItem[],
+): ReadonlyMap<number, PullRequestArtifactListItem> {
+  let index = artifactIndexCache.get(artifacts);
+  if (!index) {
+    const map = new Map<number, PullRequestArtifactListItem>();
+    for (const item of artifacts) {
+      if (!map.has(item.number)) {
+        map.set(item.number, item);
+      }
+    }
+    artifactIndexCache.set(artifacts, map);
+    index = map;
+  }
+  return index;
 }
 
 export function resolvePullRequestArtifactItem(
@@ -221,7 +289,7 @@ export function resolvePullRequestArtifactItem(
     case "error":
       return { status: "error", code: snapshot.code, message: snapshot.message };
     case "ready": {
-      const item = snapshot.artifacts.find((candidate) => candidate.number === artifactNumber);
+      const item = getArtifactIndex(snapshot.artifacts).get(artifactNumber);
       if (item) {
         return { status: "ready", item, artifactsTabUrl: snapshot.artifactsTabUrl };
       }

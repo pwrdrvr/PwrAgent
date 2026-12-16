@@ -4,8 +4,13 @@ import {
   type PullRequestArtifactListItem,
 } from "@pwragent/shared/contracts/pull-request-artifacts";
 import type { ChipContextMenuItem } from "../chrome/ChipContextMenu";
-import { formatFullTimestamp, formatRelativeTime } from "../navigation/thread-time";
+import { formatFullTimestamp } from "../navigation/thread-time";
 import { openExternalUrl } from "../../lib/open-external-url";
+
+const artifactAbsoluteDateFormatter = new Intl.DateTimeFormat(undefined, {
+  month: "short",
+  day: "numeric",
+});
 
 export type ArtifactFormatKind = "generic" | "embedded_html" | "unknown";
 
@@ -100,7 +105,7 @@ export function formatArtifactAge(
       if (deltaDays < 7) {
         relative = `${deltaDays}d ago`;
       } else {
-        relative = formatRelativeTime(ms);
+        relative = artifactAbsoluteDateFormatter.format(ms);
       }
     }
   }

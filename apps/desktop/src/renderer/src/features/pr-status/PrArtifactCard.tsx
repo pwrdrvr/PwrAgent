@@ -259,9 +259,11 @@ export function PrArtifactCard(props: PrArtifactCardProps) {
     dragRef.current = null;
     if (!drag.active) return;
     setDragging(false);
+    const cancelled = event.type === "pointercancel";
     const elapsed = Math.max(1, (drag.lastTime || event.timeStamp) - drag.startTime);
     const velocity = Math.abs(drag.dx) / elapsed;
-    const commit = Math.abs(drag.dx) > drag.width * DRAG_COMMIT_RATIO || velocity > DRAG_COMMIT_VELOCITY;
+    const commit = !cancelled
+      && (Math.abs(drag.dx) > drag.width * DRAG_COMMIT_RATIO || velocity > DRAG_COMMIT_VELOCITY);
     const nextPage = commit
       ? pageRef.current + (drag.dx < 0 ? 1 : -1)
       : pageRef.current;

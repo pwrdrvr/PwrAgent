@@ -238,33 +238,76 @@ export const PrArtifactLinkChip = memo(function PrArtifactLinkChip(props: {
   // Push fresh artifact or PR data into an already-open card without remounting it.
   const cardKey = [
     artifactKey,
+    authoredLabel,
     listSnapshot.status,
     listSnapshot.status === "ready"
-      ? `${listSnapshot.fetchedAt}:${listSnapshot.hasMore}:${listSnapshot.artifacts.length}`
+      ? `${listSnapshot.fetchedAt}:${listSnapshot.hasMore}:${listSnapshot.artifacts.length}:${listSnapshot.refreshing}`
       : listSnapshot.status === "error" || listSnapshot.status === "signed_out"
         ? `${listSnapshot.fetchedAt}:${listSnapshot.code}`
         : "",
+    pr.org,
+    pr.repo,
+    pr.number,
     pr.title,
     pr.state,
+    pr.checkState,
+    pr.lifecycleState,
     pr.headSha,
     pr.headRefName,
+    pr.baseRefName,
+    pr.url,
     pr.additions,
     pr.deletions,
     pr.changedFiles,
     pr.commitCount,
+    pr.createdAt,
+    pr.mergedAt,
+    pr.closedAt,
     pr.reviewState,
     pr.mergeState,
-    Boolean(merge),
+    pr.checksStillRunning,
+    pr.mergeQueue?.state,
+    pr.mergeQueue?.kind,
+    pr.allowedMergeMethods?.join(","),
+    pr.viewerCanMerge,
+    pr.labels?.join(","),
+    branchDrift?.baseBranch,
+    branchDrift?.behind,
+    branchDrift?.ahead,
+    branchDrift?.upstreamBranch,
+    branchDrift?.upstreamBehind,
+    watch?.ci?.runAttempt,
+    watch?.ci?.notifyOn.join(","),
     Boolean(watch?.ci),
+    Boolean(watch?.terminal),
+    Boolean(watch?.autoFix),
+    watch?.autoFixBlocked?.reason,
+    watch?.autoFixBlocked?.reason === "handled_by_other_thread"
+      ? watch.autoFixBlocked.threadTitle
+      : undefined,
+    merge?.thread.backend,
+    merge?.thread.threadId,
+    merge?.thread.federationTarget?.scope === "remote" ? merge.thread.federationTarget.instanceId : undefined,
+    JSON.stringify(merge?.threadLink),
+    Boolean(merge?.service),
   ].join("|");
-  const pushedCardKeyRef = useRef(cardKey);
+  const mergeBuildWatch = watch?.mergeBuild;
+  const pushedCardRef = useRef<{ key: string; mergeBuildWatch: typeof mergeBuildWatch } | undefined>(undefined);
   useEffect(() => {
-    const moved = pushedCardKeyRef.current !== cardKey;
-    pushedCardKeyRef.current = cardKey;
+    const previous = pushedCardRef.current;
+    const moved = previous?.key !== cardKey || previous.mergeBuildWatch !== mergeBuildWatch;
+    pushedCardRef.current = { key: cardKey, mergeBuildWatch };
     if (moved && visible) {
       updateTooltip(latestCardRef.current);
     }
-  }, [cardKey, updateTooltip, visible]);
+  }, [cardKey, mergeBuildWatch, updateTooltip, visible]);
+
+  useEffect(() => {
+    if (!isMissing) return;
+    onVisibilityChange(false);
+    dismissCard();
+    sidebarPrCardBridge.hidden(bridgeCardRef.current);
+  }, [dismissCard, isMissing, onVisibilityChange]);
 
   useEffect(() => {
     const bridgeCard = bridgeCardRef.current;

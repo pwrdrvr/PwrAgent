@@ -12,11 +12,6 @@ export type RegisteredArtifactMention = {
   authoredLabel?: string;
 };
 
-type MentionEntry = {
-  id: number;
-  mention: RegisteredArtifactMention;
-};
-
 /**
  * Per-message coordination store between inline `PrArtifactLinkChip` instances
  * and the message's bottom `ArtifactPreviewShelf`.
@@ -37,7 +32,11 @@ export type ArtifactShelfStore = {
 
 export function createArtifactShelfStore(): ArtifactShelfStore {
   let nextId = 1;
-  const entries: MentionEntry[] = [];
+  // Insertion-ordered Map gives O(1) mount/unmount while preserving first-mention order.
+  const entries = new Map<number, RegisteredArtifactMention>();
+  // Tracks insertion-ordered mention ids per deduped artifact key so non-first
+  // duplicates never bump `version` or trigger redundant shelf re-renders.
+  const idsByKey = new Map<string, Set<number>>();
   const listeners = new Set<() => void>();
   const elementsByKey = new Map<string, Set<HTMLElement>>();
   const activeSourcesByKey = new Map<string, Set<object>>();
@@ -66,23 +65,36 @@ export function createArtifactShelfStore(): ArtifactShelfStore {
       const prKey = pullRequestArtifactPrKey(link.pr)
         ?? `${link.pr.provider.toLowerCase()}/${link.pr.org.toLowerCase()}/${link.pr.repo.toLowerCase()}#${link.pr.number}`;
       const id = nextId++;
-      entries.push({
-        id,
-        mention: {
-          key,
-          prKey,
-          link,
-          ...(authoredLabel ? { authoredLabel } : {}),
-        },
-      });
-      notify();
+      const mention: RegisteredArtifactMention = {
+        key,
+        prKey,
+        link,
+        ...(authoredLabel ? { authoredLabel } : {}),
+      };
+      entries.set(id, mention);
+      let keyIds = idsByKey.get(key);
+      const isNewKey = !keyIds;
+      if (!keyIds) {
+        keyIds = new Set();
+        idsByKey.set(key, keyIds);
+      }
+      keyIds.add(id);
+      if (isNewKey) {
+        notify();
+      }
       let active = true;
       return () => {
         if (!active) return;
         active = false;
-        const index = entries.findIndex((candidate) => candidate.id === id);
-        if (index >= 0) {
-          entries.splice(index, 1);
+        entries.delete(id);
+        const currentIds = idsByKey.get(key);
+        if (!currentIds) return;
+        const firstId = currentIds.values().next().value;
+        currentIds.delete(id);
+        if (currentIds.size === 0) {
+          idsByKey.delete(key);
+        }
+        if (firstId === id) {
           notify();
         }
       };
@@ -143,10 +155,10 @@ export function createArtifactShelfStore(): ArtifactShelfStore {
       }
       const seen = new Set<string>();
       const unique: RegisteredArtifactMention[] = [];
-      for (const entry of entries) {
-        if (seen.has(entry.mention.key)) continue;
-        seen.add(entry.mention.key);
-        unique.push(entry.mention);
+      for (const mention of entries.values()) {
+        if (seen.has(mention.key)) continue;
+        seen.add(mention.key);
+        unique.push(mention);
       }
       cachedMentions = { version, items: unique };
       return unique;
