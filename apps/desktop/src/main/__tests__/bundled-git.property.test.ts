@@ -248,12 +248,14 @@ const step: fc.Arbitrary<Step> = fc.oneof(
 
 /**
  * A shell PATH, so no install directory is restored and the oracle is the
- * set of PATH directories holding git-lfs. Wrapping is covered above.
+ * set of PATH directories holding git-lfs. Wrapping is covered above. The
+ * PATH holds only fixture folders: a runner's own git-lfs, such as Linux's
+ * /usr/bin/git-lfs, would otherwise answer every check.
  */
 async function replayInstalls(steps: Step[]): Promise<void> {
   const root = await freshRoot();
   const source = {
-    PATH: inheritedPath(root, ["shell", "launchd", "helpers"]),
+    PATH: inheritedPath(root, ["shell", "helpers"]),
     HOME: path.join(root, "home"),
   };
   const wrapped = bundledGitEnvironment(source);
