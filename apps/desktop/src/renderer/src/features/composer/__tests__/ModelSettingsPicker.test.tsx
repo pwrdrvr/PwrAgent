@@ -163,6 +163,52 @@ describe("Cyber access", () => {
     expect(onChange).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { program: undefined, pick: "Blue", expected: "daybreakBlue" },
+    { program: undefined, pick: "Red", expected: "daybreakRed" },
+    { program: "daybreakBlue", pick: "Red", expected: "daybreakRed" },
+    { program: "daybreakRed", pick: "Blue", expected: "daybreakBlue" },
+  ] as const)("turns on the program whose name is clicked in a two-program badge ($pick, thread $program)", ({ program, pick, expected }) => {
+    const onSelect = vi.fn();
+    render(
+      <ModelSettingsPicker model={{
+        value: "gpt-6.2-sol", label: "Current", kind: "codex",
+        cyber: { ...(program ? { program } : {}), onSelect }, onChange: vi.fn(),
+        models: [
+          { id: "gpt-6.2-sol", label: "Current", availableAccessPrograms: { cyber: ["standard"] } },
+          { id: "gpt-6-sol", label: "Older", availableAccessPrograms: { cyber: ["standard", "daybreakBlue", "daybreakRed"] } },
+        ],
+      }} />
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^Model settings/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Other/ }));
+    const option = screen.getByRole("option", { name: /Older/ });
+    const segment = option.querySelector(`[data-trailing-pick="${expected}"]`)!;
+    expect(segment).toHaveTextContent(pick);
+    expect(segment).toHaveAttribute("data-tooltip", `Use Older with Daybreak ${pick}`);
+    fireEvent.click(segment);
+    expect(onSelect.mock.calls).toEqual([[expected, "gpt-6-sol"]]);
+  });
+
+  it("leaves the badge inert while the model picker is disabled", () => {
+    const onSelect = vi.fn();
+    render(
+      <ModelSettingsPicker model={{
+        value: "gpt-6-sol", label: "Older", kind: "codex", disabled: true,
+        cyber: { program: "standard", onSelect }, onChange: vi.fn(),
+        models: [
+          { id: "gpt-6-sol", label: "Older", availableAccessPrograms: { cyber: ["standard", "daybreakBlue"] } },
+        ],
+      }} />
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^Model settings/ }));
+    const option = screen.getByRole("option", { name: /Older/ });
+    const badge = within(option).getByRole("img", { name: "Daybreak Blue" });
+    expect(badge).not.toHaveAttribute("data-trailing-pick");
+    fireEvent.click(badge);
+    expect(onSelect).not.toHaveBeenCalled();
+  });
+
   it("never enables Daybreak on model selection, including a return after automatic switch-off", () => {
     const selected = vi.fn();
     function Picker() {
