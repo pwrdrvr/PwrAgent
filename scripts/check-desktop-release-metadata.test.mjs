@@ -235,8 +235,20 @@ test("rejects a release test matrix that omits half the suite", () => {
 });
 
 test.each([
-  ["unit_macos_lanes || '[1, 2, 3, 4]'", "unit_macos_lanes || '[1, 2]'"],
-  ["--config vitest.macos-ci.mts --shard=${{ matrix.lane }}/4", "--config vitest.macos-ci.mts --shard=${{ matrix.lane }}/2"],
+  ["release.yml", "test", 4, 40],
+  ["ci.yml", "test-macos", 6, 60],
+])("rejects an incorrect shard divisor in %s", (file, job, lanes, wrongLanes) => {
+  const root = fixture();
+  const shard = "--config vitest.macos-ci.mts --shard=${{ matrix.lane }}/";
+  replace(root, `.github/workflows/${file}`, `${shard}${lanes} `, `${shard}${wrongLanes} `);
+  const result = check(root);
+  expect(result.status, result.stderr).toBe(1);
+  expect(result.stderr).toContain(`${file} ${job} Test (unit) must contain`);
+});
+
+test.each([
+  ["unit_macos_lanes || '[1, 2, 3, 4, 5, 6]'", "unit_macos_lanes || '[1, 2, 3, 4]'"],
+  ["--config vitest.macos-ci.mts --shard=${{ matrix.lane }}/6", "--config vitest.macos-ci.mts --shard=${{ matrix.lane }}/4"],
 ])("rejects a truncated full macOS CI fallback at %s", (before, after) => {
   const root = fixture();
   replace(root, ".github/workflows/ci.yml", before, after);

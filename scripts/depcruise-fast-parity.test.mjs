@@ -207,6 +207,16 @@ describe("depcruise incremental content cache parity", () => {
     return JSON.parse(readFileSync(join(cacheFolder, "cache.json"), "utf8"));
   }
 
+  async function inWorkspace(root, action) {
+    const prev = process.cwd();
+    try {
+      process.chdir(root);
+      return await action();
+    } finally {
+      process.chdir(prev);
+    }
+  }
+
   async function runCruise(
     root,
     {
@@ -217,9 +227,7 @@ describe("depcruise incremental content cache parity", () => {
       targets = ["packages", "apps/desktop/src"],
     } = {},
   ) {
-    const prev = process.cwd();
-    try {
-      process.chdir(root);
+    return inWorkspace(root, async () => {
       const hasTsConfig = existsSync(join(root, "tsconfig.base.json"));
       const repoOptions = useRepoOptions
         ? {
@@ -282,9 +290,7 @@ describe("depcruise incremental content cache parity", () => {
           extractedCount: Math.max(0, visitedCount - reusedCount),
         },
       };
-    } finally {
-      process.chdir(prev);
-    }
+    });
   }
 
   function violationSignature(cruiseResult) {
@@ -718,22 +724,31 @@ describe("depcruise incremental content cache parity", () => {
         ],
       },
     };
-    await cacheA.canServeFromCache(optsRuleA, cachedStub);
-    await cacheA.write(cacheFolder, {
-      ...cachedStub,
-      summary: { ...cachedStub.summary, optionsUsed: optsRuleA },
-    });
-    const savedA = await cacheA.read(cacheFolder);
+    // The content scan resolves the relative "packages" argument from cwd.
+    await inWorkspace(root, async () => {
+      await cacheA.canServeFromCache(optsRuleA, cachedStub);
+      await cacheA.write(cacheFolder, {
+        ...cachedStub,
+        summary: { ...cachedStub.summary, optionsUsed: optsRuleA },
+      });
+      const savedA = await cacheA.read(cacheFolder);
+      expect(savedA.revisionData.changes.map((change) => change.name).sort()).toEqual([
+        "custom-rules.cjs",
+        "package.json",
+        "packages/shared/src/a.ts",
+        "packages/shared/src/b.ts",
+      ]);
 
-    const cacheB = new Cache("content", false);
-    const hitWithDifferentRule = await cacheB.canServeFromCache(optsRuleB, savedA);
-    expect(hitWithDifferentRule).toBe(false);
-    await cacheB.write(cacheFolder, {
-      ...cachedStub,
-      summary: { ...cachedStub.summary, optionsUsed: optsRuleB },
+      const cacheB = new Cache("content", false);
+      const hitWithDifferentRule = await cacheB.canServeFromCache(optsRuleB, savedA);
+      expect(hitWithDifferentRule).toBe(false);
+      await cacheB.write(cacheFolder, {
+        ...cachedStub,
+        summary: { ...cachedStub.summary, optionsUsed: optsRuleB },
+      });
+      const savedB = await cacheB.read(cacheFolder);
+      expect(savedB.revisionData.ruleSetDigest).not.toBe(savedA.revisionData.ruleSetDigest);
     });
-    const savedB = await cacheB.read(cacheFolder);
-    expect(savedB.revisionData.ruleSetDigest).not.toBe(savedA.revisionData.ruleSetDigest);
   });
 
   it("handles PR #1137 edge cases: symlinked config files, non-serializable transpileOptions, active vs ignored license rules, and query-suffixed unresolved imports", async () => {

@@ -387,15 +387,20 @@ describe("queued-steer and compaction dispatch races", () => {
       }
 
       const heldEvents: unknown[] = [];
+      const followUpDispatch = createDeferred<unknown>();
       registry.onEvent((event) => {
-        if (event.notification.method === "thread/turnQueue/updated") {
+        if (event.backend === spec.backend && event.notification.method === "thread/turnQueue/updated") {
           const params = event.notification.params;
+          if (params.threadId !== threadId) return;
           if (
             params.status === "blocked"
             || params.status === "held"
             || params.manualReleaseRequired
           ) {
             heldEvents.push(params);
+          }
+          if (params.status !== "queued" || params.manualReleaseRequired) {
+            followUpDispatch.resolve(params);
           }
         }
       });
@@ -421,8 +426,10 @@ describe("queued-steer and compaction dispatch races", () => {
         await completeTurn(registry, spec.backend, threadId, activeTurnId);
       }
 
-      await waitForCondition(() => startedFollowUps.length === 1);
-      expect(startedFollowUps[0]).toContain("prerequisites were met");
+      // Terminal delivery and the replacement turn can yield to host I/O.
+      // The queue event confirms the replacement was accepted.
+      expect(await followUpDispatch.promise).toMatchObject({ status: "started" });
+      expect(startedFollowUps).toEqual([expect.stringContaining("prerequisites were met")]);
       expect(heldEvents).toEqual([]);
     },
   );
