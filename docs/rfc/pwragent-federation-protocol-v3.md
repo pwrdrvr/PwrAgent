@@ -2,7 +2,7 @@
 
 ```text
 Protocol:       PwrAgent Wire Federation v3 (PWF3)
-Status:         RFC Proposal — Pre-Implementation Design Freeze
+Status:         Normative specification with the 1.6.x compatibility rules in §11
 Target Release: Introduce PWF3 in PwrAgent 1.6.x (baseline: 1.6.22);
                 remove legacy Federation v1 & Navigation v2 completely in PwrAgent 1.7.0
 Baseline SHA:   889676ad885f8983354c40c80fa6392537532f87
@@ -271,7 +271,7 @@ After handshake completion, every byte on Carrier A travels inside directional *
 ```
 - **Nonce:** `0x00000000 (4 B) || counter (u64 BE, 8 B)` (12-byte GCM nonce; directional keys guarantee zero nonce reuse across directions).
 - **AAD:** `u8(key_epoch) || u64_be(counter)`.
-- **Maximum Record Plaintext:** **`65,535` bytes** (`64 KiB - 1`). A `PWF3` frame larger than `65,535` B (up to `256 KiB` on Lanes 2 & 5) is transparently segmented across consecutive records of the same transport byte stream—never encrypted as a single multi-megabyte GCM blob.
+- **Maximum Record Plaintext:** **`65,535` bytes** (`64 KiB - 1`). A `PWF3` frame larger than `65,535` B (up to `256 KiB` of payload plus the 16-byte header on Lanes 2 & 5) is transparently segmented across consecutive records of the same transport byte stream—never encrypted as a single multi-megabyte GCM blob.
 - **Replay Protection:** Receiver maintains a 128-counter sliding window (or strict monotonic `counter == expected` on ordered TCP/WS); authentication failures MUST NOT advance the window.
 - **Automatic Key Update (`KEY_UPDATE`):** Senders MUST initiate a directional `KEY_UPDATE` (Lane 1 `0x07`) after **`2^24` records** or **1 hour** (whichever comes first):
   `k_next = HKDF-Expand(k_current, "PWF3-rekey-v3\0" || u8(next_epoch), 32)`, resetting `counter = 0`.
@@ -338,14 +338,14 @@ Carrier B carries the **exact same `PWF3` 16-byte frames and lanes** over QUIC v
 | **`RealtimeIo`** | `0x04` | **Raw binary** | **64 KiB** (`65,536` B) | 2 (Latency-sensitive, bounded quota) | `0x01 PTY_DATA`, `0x02 PTY_RESIZE`, `0x03 TCP_OPEN`, `0x04 TCP_DATA`, `0x05 TCP_CLOSE` |
 | **`BulkBlob`** | `0x05` | **Raw binary** | **256 KiB** (`262,144` B) | 4 (Background) | `0x01 BLOB_OPEN`, `0x02 BLOB_CHUNK` (`u64_be(offset) \|\| bytes`), `0x03 BLOB_ACK`, `0x04 STREAM_BARRIER`, `0x05 BLOB_ABORT` |
 
-**Hard Amplification Ceiling (Fixing P0-9):** No single `PWF3` frame—compressed OR decompressed—may EVER exceed **`256 KiB`** (`262,144` B). Multi-megabyte transcripts (`backend.readThread`), attachments, and file pushes MUST stream as sequential `<= 256 KiB` chunks on Lane 2 (`RPC_STREAM_ITEM`) or Lane 5 (`BLOB_CHUNK`), eliminating synchronous 64 MiB Brotli main-thread freezes permanently.
+**Payload accounting (P0-9).** After authentication the table limits apply to `PayloadLen` and to the decoded payload, including any routing prefix. The fixed 16-byte header is additional and counts toward flow-control credit. Before authentication the 4 KiB limit includes the header. Large responses MUST stream within these limits. In 1.6.x `backend.readThread` uses Lane 2 `RPC_STREAM_ITEM`. Lane 5 carries binary blob chunks with an eight-byte offset and commits staged data at `STREAM_BARRIER`.
 
 ### 4.3 Bounded Credit Flow Control, Priority Scheduling & Heartbeat
 
 1. **No Unbounded Queues (Fixing P0-1):** On Carrier A (WebSocket / SSH), every lane has a bounded outbound queue and an explicit per-stream + per-lane byte credit window (`initial_stream_window = 512 KiB`, `initial_conn_window = 4 MiB`), replenished by `0x06 WINDOW_UPDATE { lane, stream_id, delta_bytes }`.
-2. **Strict Priority + Deficit Round-Robin Scheduler:** Outbound writer drains frames in strict order: `Control` (always first!) → `InteractiveRpc` & `RealtimeIo` (weighted fair share so PTY bursts NEVER starve navigation RPCs or `PING`!) → `EventStream` → `BulkBlob` (yields after every `<= 64 KiB` burst whenever higher-priority lanes have queued frames). No call site may bypass the scheduler (eliminating legacy `sendEnvelopeWithBackpressure` bypasses).
-3. **Inbound Socket Read Pause:** When inbound unread frame bytes exceed `2 MiB`, the transport MUST call `ws._socket.pause()` (or QUIC stops advancing `MAX_DATA`) until handlers drain below `512 KiB`.
-4. **20-Second Reverse-Proxy Heartbeat (`t3code` `socketHeartbeat.ts` Lesson):** Both endpoints emit `Control 0x03 PING { ts_mono_ms }` every **20 seconds** on idle links and answer with `0x04 PONG`, preventing Cloudflare, nginx, and AWS ALB 60-second idle WebSocket timeouts. Because `Control` strictly preempts `RealtimeIo` and `BulkBlob`, keepalives are NEVER starved behind PTY or file output.
+2. **Control priority and deficit round-robin.** At each frame boundary the writer MUST service queued Control first. The 1.6.x mux visits InteractiveRpc, RealtimeIo, EventStream and BulkBlob in that order with respective byte quanta of 64, 64, 32 and 16 KiB. Credit-blocked streams yield to eligible streams. Deficits accumulate so even a full blob frame can make progress under load. A quantum is a scheduling weight, not a chunk size.
+3. **Inbound backpressure.** The receiver MUST pause socket reads at 2 MiB of pending work and resume only below 512 KiB. Charge the larger of encoded frame size and decoded payload size until the handler completes. Return credit with `WINDOW_UPDATE` on completion.
+4. **Heartbeat.** Both endpoints send Control `PING` every 20 seconds on established links, including busy links. The receiver MUST echo the monotonic timestamp in `PONG`. An unanswered ping at the next tick closes the session.
 5. **Relative Hop Deadlines & End-to-End Cancellation (Fixing P1-3):** `RPC_REQ` carries `remaining_budget_ms: u32` (NEVER sender wall-clock epoch `deadlineAt`!). Each forwarding hop decrements elapsed monotonic milliseconds and rejects if `<= 0`. When a caller aborts an `AbortSignal`, the client MUST transmit `0x04 RPC_CANCEL { 1: reason_code }` on `StreamId` (or QUIC `STOP_SENDING`), forwarded end-to-end to cancel remote SQLite/Git work immediately.
 
 ### 4.4 Normative 1-Indexed Deterministic CBOR Key Registry
@@ -465,7 +465,7 @@ Adopted from **Dormer `pair.rs`**, with the **Dormer PWR-544 audit hardening bak
 6. **Operator Approval & Signed Pin:** Only after the host operator compares codes and clicks Approve does the host sign and return the approved `grant_scopes` (narrowed to operator selection) and persist the pinned peer.
 
 ### 5.4 Mandatory Credential & Authorization Hygiene (Dormer PWR-544 + `t3code`)
-1. **OS Credential Store Protection:** Stable `Ed25519` private keys MUST be stored in macOS Keychain, Windows DPAPI/CNG, or Linux Secret Service where available. If headless/container environments fall back to file storage, enforce `0700` dir / `0600` file, verify owner/mode on every load, and surface an explicit degraded-storage indicator.
+1. **OS Credential Store Protection:** Stable `Ed25519` private keys MUST be stored in macOS Keychain, Windows DPAPI/CNG, or Linux Secret Service where available. If headless/container environments fall back to file storage, enforce `0700` dir / `0600` file, verify owner/mode on every load, and surface an explicit degraded-storage indicator. The 1.6.x `Pwf3IdentityKeyStore` requires an available, encrypted backend. Desktop uses Electron `safeStorage`. Headless Outposts may use `file-key`. An unavailable or plaintext backend MUST NOT enable the carrier.
 2. **Explicit Unattended-Access Labeling & Least Privilege:** Pairing UI MUST state explicitly what durable authority is being granted (Read-Only Viewer, Interactive Operator, Full Outpost/Admin) and default to the narrowest requested scope.
 3. **Immediate Teardown on Revocation:** Revoking a peer in the Paired Devices UI MUST atomically (a) delete/tombstone the peer pin, (b) immediately terminate all active `PWF3` sessions and relayed routes for that peer with `0x0203 ERR_PEER_REVOKED`, and (c) cancel all in-flight RPCs/PTYs/forwards belonging to that peer.
 4. **Per-Source + Global Rate Limiting:** Pairing HTTP routes MUST enforce BOTH per-source token buckets (e.g., 5 attempts / 60 s per source IP/subnet) AND a global ceiling (e.g., 20 attempts / 60 s, max 4 pending SAS prompts), preventing LAN DoS starvation.
@@ -533,7 +533,7 @@ Adopted from **Dormer `pair.rs`**, with the **Dormer PWR-544 audit hardening bak
   - `effective_scopes = client.requested_scopes & peer_stored_grant_scopes & server.policy_ceiling_scopes`
 - **Client Anti-Escalation Check (Dormer P0-1):** Client MUST verify `(selected_features & ~offered_features) === 0`, every `selected_profiles[k] <= offered_profiles[k]`, and `(granted_scopes & ~requested_scopes) === 0`; any violation MUST abort the connection with `0x0101 ERR_PROTOCOL_VIOLATION`.
 - **Static Per-RPC Scope Table (`t3code` `RpcAuthorization.ts` Pattern):** Every `PWF3` RPC method MUST statically declare its required `grant_scopes` bit(s) and `domain_profile` minimum version in a single compile-time exhaustive map. The router checks `(session.effective_scopes & method.required_scopes) === method.required_scopes` on **every** incoming `RPC_REQ`—a connected session NEVER grants implicit authority.
-- **In-Place Scope Narrowing / Renewal (`0x0A GRANT_RENEW`):** Policy updates or narrower scope refreshes apply in-place on the live session without tearing down healthy streams (`t3code` `09_connection-runtime.md` pattern); revoking a scope cancels only streams requiring that scope.
+- **In-Place Scope Narrowing / Renewal (`0x0A GRANT_RENEW`):** Policy updates or narrower scope refreshes apply in-place on the live session without tearing down healthy streams (`t3code` `09_connection-runtime.md` pattern); revoking a scope cancels only streams requiring that scope. After client authentication the responder intersects selected scopes with the current pin. If that narrows the selection it MUST send `GRANT_RENEW`. Each reconnect repeats negotiation under current policy, including after migration.
 
 ---
 
@@ -689,6 +689,10 @@ CollectionId: u16 =
    - A stateless **Single-Flight Coalescer & FIFO Concurrency Gate** (no dead retained pages, no thundering-herd `wake()`), PLUS
    - An explicit, bounded **LRU Baseline Cache** (byte-capped at `16 MiB` globally across ALL queries, evicting oldest entries even for mounted queries!) that actually serves cache hits and delta baselines, committing `(state, range_rev, resume_seq)` atomically only after apply completes (`t3code` `09_connection-runtime.md` invariant).
 
+**1.6.x collection backing.** The owner query pool MUST share a 64 MiB projection budget across viewers and scopes. Reserve six active slots of at most 8 MiB each and a process-wide retained LRU of at most 16 MiB and 256 entries. Evict the least recently used projections to satisfy both bounds. Viewer keys MUST NOT retain evicted backing or expose another viewer’s snapshot. This accounting is separate from the 16 MiB baseline cache above.
+
+`LiveCollections.forRead` projects the authorized inventory for the requested collection and scope. Unchanged revisions reuse their sequence. A stale continuation returns `ERR_CURSOR_EXPIRED`. Closing a session during a read completes pending requests with `ERR_PEER_DISCONNECTED`. Both are retryable. The federation window uses `pwf3:collection.read` and receives `Pwf3IpcResult<T>`. Remote reads require a direct navigation session. A connected target without one returns `ERR_UPGRADE_REQUIRED`, an offline target `ERR_PEER_OFFLINE`.
+
 ### 8.4 Incremental Peer Directory Sync (`PEER_DIR_DELTA`, Fixing P1-1)
 
 Instead of `O(P²)`/`O(P³)` full peer-directory replacement broadcasts on every connect/disconnect:
@@ -705,7 +709,7 @@ Instead of `O(P²)`/`O(P³)` full peer-directory replacement broadcasts on every
 2. **Downgrade, Narrowing & Reflection Resistance:** `CanonicalTranscript_1_2` (`th_12`) binds `ver=3`, both ephemeral keys, both nonces, `offered_features`, `CanonicalProfiles(offered_profiles)`, `requested_scopes`, `selected_features`, and optional PQ KEM artifacts into the HKDF key schedule and AEAD AAD. `ServerSigInput` (`sig_s`) additionally binds `server_peer_id`, `server_ed25519_pk`, `CanonicalProfiles(selected_profiles)`, and `granted_scopes` under the server's long-term `Ed25519` key (while keeping them encrypted inside `enc_server_auth`), and `ClientSigInput` (`sig_c`) binds `th_full = SHA-256(th_12 || enc_server_auth)`, `client_peer_id`, and `client_ed25519_pk` using role-separated domain strings (`"PWF3-handshake-server-v3\0"` vs `"PWF3-handshake-client-v3\0"`). Active version, PQ, profile, or scope narrowing/escalation breaks both AEAD authentication and Ed25519 verification.
 3. **Constant-Time Peer Pin Verification:** Following Dormer `noise/ik.rs:148-158`, the server MUST verify `Ed25519` proof of possession BEFORE scanning `enrolled_peers` in constant time, closing any enrolled-peer membership timing oracle.
 4. **Contributory DH, Constant-Time Elligator 2 & Key Zeroization:** Both ends MUST reject all-zero X25519 shared secrets (RFC 7748 §6.1), compute CPace255 Elligator 2 map-to-curve using constant-time fixed-limb `GF(2^255 - 19)` arithmetic (never variable-time `BigInt` modular exponentiation), and zeroize ephemeral secrets, scratch limbs, and retired epoch keys immediately.
-5. **Decompression Bomb & Memory Exhaustion Defense:** Pre-auth frames are capped at `4 KiB`; post-auth frames are capped at `64 KiB` (Control/Event/Realtime) or `256 KiB` (InteractiveRpc/BulkBlob) BOTH on wire and after Zstd decompression. `PayloadLen` and declared `uncompressed_len` are verified BEFORE buffer allocation.
+5. **Decompression Bomb & Memory Exhaustion Defense:** Pre-auth frames are capped at `4 KiB`; post-auth payloads are capped at `64 KiB` (Control/Event/Realtime) or `256 KiB` (InteractiveRpc/BulkBlob) BOTH on wire and after Zstd decompression. `PayloadLen` and declared `uncompressed_len` are verified BEFORE buffer allocation.
 6. **Route Independence & Loopback Isolation (`t3code` `05_remote.md`):** Saved routes are untrusted hints. Clients MUST verify the pinned `Ed25519` peer identity before transmitting any domain data, MUST NEVER fall back to `127.0.0.1` when a remote route fails, and MUST NEVER downgrade `wss://` to `ws://` for a peer paired over HTTPS.
 7. **Fenced Delegated Work (`t3code` `linkOrigin`):** Threads spawned by a peer lacking `SCOPE_PEER_ADMIN` / full-access scope carry an immutable `link_origin` stamp restricting mutations to that origin's threads and preventing escalation to host settings or further pairing.
 8. **Auditability Without Secrets:** Security audit logs record `(ts_ms, event_kind, peer_id, granted_scopes, close_code)` and MUST NEVER log CPace codes, ephemeral keys, session keys, or thread content.
@@ -835,7 +839,34 @@ d7 5a 98 01 82 b1 0a b7 d5 4b fe d3 c9 64 07 3a
 
 ## 11. 1.6.x → 1.7.0 Implementation Order of Operations & Legacy Removal
 
-Because only the operator uses Federation today, PwrAgent adopts a **fast, disciplined two-release cutover**—introducing `PWF3` in **PwrAgent `1.6.x`** and **removing legacy Federation v1 & Navigation v2 completely in PwrAgent `1.7.0`** with zero perpetual compatibility tax.
+### 11.1 Protocol selection in 1.6.x
+
+The following compatibility rules apply through 1.6.x. The stage table records the rollout plan. Its exit criteria do not imply that every route has migrated.
+
+| `[federation] protocol_mode` | Experimental switch | Production behavior |
+|---|---|---|
+| `legacy` (default) | Off | Use legacy connections. |
+| `auto` | On | Offer PWF3 and upgrade eligible paired links. |
+| `experimental_v3` | On | Same migration and route rules as `auto`. |
+| `force_legacy` | Off | Disable PWF3 even with an explicit carrier override. |
+
+Changing the switch writes `auto` or `legacy`. An unchanged effective configuration MUST NOT restart Federation. A Settings write already handled by the config subscription MUST await the pending restart. `FederationRestartCoalescer` serializes passes and combines changes arriving during a pass into one pending pass.
+
+### 11.2 Direct gateway migration
+
+1. For an eligible paired route without saved state, start on authenticated legacy. Advertise `pwf3_ready_v1` only when ready. If either side lacks support, keep the legacy link. Pending invitations, SSH endpoints and Cloudflare routes using mTLS, Access or sign-in retain their existing connection paths.
+2. Only direct authenticated peers advertising readiness may use `federation.pwf3.prepareMigration`. Verify the signed proofs against the pinned identities, intended recipient and legacy session. Persist `gatewayPwf3Migration` with session ID, gateway proof, legacy capabilities and checkout-v2 support before closing the old client. The reconnect supervisor schedules one immediate replacement.
+3. On restart verify the saved proof again. It selects the carrier. Authorization MUST come from the new handshake and current grants (§6.2). Invalid saved state fails the attempt. If an eligible migrated endpoint lacks PWF3, the client MUST NOT silently retry legacy on it. The endpoint walker may still try another configured route under the same pin.
+4. Rollback to a legacy mode bypasses the saved migration. Re-enabling an upgrade mode reuses a valid record without repeating preparation.
+
+### 11.3 Relay compatibility and 1.7.0 removal (PWR-767)
+
+A dual-role node negotiates its upstream and downstream links independently. Direct sessions can use native collections, PTY and TCP streams, and blobs. In 1.6.x `EnvelopeLink` also carries existing router envelopes over PWF3, including multi-hop traffic. It fragments ordinary envelopes into acknowledged Lane 2 `federation.envelope` requests of up to 128 KiB of envelope data each, with a 32 MiB reassembly limit. The final `backend.readThread` request fragment selects a streamed Lane 2 reply. A PWF3 hop does not establish a direct navigation session with a relayed destination or imply native end-to-end cancellation across legacy routers.
+
+For 1.7.0, replace the bridge with native routing before removing legacy codecs. Retire the mode switch, migration exchange and saved-state dependency together with the S6 surfaces. Preserve supported endpoint coverage and verify the dual-gateway topology with native relays before removal.
+
+### 11.4 Rollout stages
+
 
 | Step | Target Release | Scope & Deliverable | Gaps Closed | Gate / Verification |
 |---|---|---|---|---|
@@ -843,6 +874,6 @@ Because only the operator uses Federation today, PwrAgent adopts a **fast, disci
 | **S2 — Pure `PWF3` Wire Codec, Error Registry & Test Vectors** | `1.6.x` | Build zero-I/O `packages/federation/src/pwf3/` codec (16 B BE header, Deterministic CBOR + `string_table`, 5-lane ceilings, closed `WireErrorCode: u16`, `Pwf3IpcResult<T>`, `O(k)` single-pass budget encoder, `applyCollectionDelta`) + `pwf3-vectors.hex` + Python oracle + compile-time exhaustive guards. | P0-3, P0-6, P0-9, P0-12, P1-6, P1-8, P1-9, P1-10 | 100% vector pass in TS + independent Python oracle; fuzz/property decode tests |
 | **S3 — SIGMA-I Inner E2EE Carrier, 5-Lane Mux & Dormer Pairing** | `1.6.x` | Implement `/v3/fed/ws` (`Sec-WebSocket-Protocol: pwragent-fed.v3`) + 1-RTT SIGMA-I inner E2EE (64 KiB AES-256-GCM records, 128-counter window, `2^24` key update, optional `X25519MLKEM768`), 5-lane priority credit scheduler + socket read-pause + 20 s heartbeat + `RPC_CANCEL`, and `/v3/fed/pair/{info,cpace,sas}` (CPace `#code=` + Nearby Commit-Reveal SAS + OS Keychain + per-source rate limits + immediate teardown on revoke). | P0-1, P0-2, P0-7, P0-8, P0-9, P1-3, P1-4, P1-5, P1-7 | DST fault-injection tests, Cloudflared + Tailscale + LAN live soak, crypto transcript vectors |
 | **S4 — Normalized Domain Schemas & Unified `CollectionRead` + `PEER_DIR_DELTA`** | `1.6.x` | Implement `ThreadIndexRow`, `ThreadDetailHeader`, `WorkspaceGitSummary`, deduplicated `BranchEntry`, unified `collection.read` (`Unchanged` / `RangeUnchanged` / `Page` / `Delta`), `PEER_DIR_DELTA`, static per-RPC scope table, and clean `NavigationQueryPool` split (single-flight gate + real 16 MiB LRU baseline cache). Wire Electron IPC to `Pwf3IpcResult<T>`. | P0-4, P0-5, P0-6, P0-10, P0-11, P1-1 | Differential local-vs-federated parity MBT, 100-repo multi-repo test, scaling audit (`O(k)` & `O(P)`) |
-| **S5 — Lane 4 Realtime I/O (`PTY` & `TCP`) + Lane 5 `BulkBlob` Cutover** | `1.6.x` | Move `remote_pty` and `service_forward` to raw binary Lane 4 streams (eliminating base64 & `service_forward_v1` polling) and `file_push`/`file_pull`/`resumable_blobs`/large transcripts to Lane 5 chunked streams with native `STREAM_BARRIER` (removing router method hacks). Enable `PWF3` as preferred protocol across desktop & Outpost in `1.6.x`. | P0-1, P1-2 | Throughput + latency benchmarks under PTY/blob load confirming zero Control/RPC starvation |
+| **S5 — Lane 4 Realtime I/O (`PTY` & `TCP`) + Lane 5 `BulkBlob` Cutover** | `1.6.x` | Move `remote_pty` and `service_forward` to raw binary Lane 4 streams (eliminating base64 & `service_forward_v1` polling) and `file_push`/`file_pull`/`resumable_blobs` to Lane 5 chunked streams with native `STREAM_BARRIER` (removing router method hacks). Stream `backend.readThread` on Lane 2. Prefer `PWF3` on eligible migrated links in `1.6.x`. | P0-1, P1-2 | Throughput + latency benchmarks under PTY/blob load confirming zero Control/RPC starvation |
 | **S6 — PwrAgent `1.7.0` Hard Removal of Legacy v1 & Navigation v2** | **`1.7.0`** | Delete legacy Federation v1 (`PWB1`, `PWRBLOB1`, `federation-noise.ts`, 77-string `FEDERATION_CAPABILITIES`, 3 legacy pairing URLs, plaintext tunnel mode, `service_forward_v1`, base64 PTY/file RPCs), legacy Navigation v2 delta/proof engines (`ownerPagePatch`, `windowPagePatch`, `windowProjectProof`, 7 legacy paging codecs), string-matched IPC error matchers, and `JSON.stringify` byte-budgeting lint-banned across repo. | Complete closure of all 12 P0 & 10 P1 gaps | Full CI + `pnpm lint:boundaries` + `pnpm lint:oxlint:typed` + `pnpm test:sqlite-writes` + Outpost Docker & Cloudflared E2E |
 | **S7 — Native QUIC v1 Carrier (`pwragent-fed/3`) & Zero-Knowledge SNI Relay (Post-1.7.0)** | `1.7.x+` (`v3.1`) | Add Carrier B (native QUIC v1 + TLS 1.3 `X25519MLKEM768` + `EXPORTER-pwragent-fed-v3`, `1× E2EE`, direct LAN/Tailscale UDP + optional `dormer relay`-style SNI passthrough) beneath the identical `PWF3` framing layer, plus P2 extensions (STUN hole-punching, delegated Ed25519 grants, browser WebTransport). | P2-1..P2-6 | Native UDP zero-HoL latency & connection-migration benchmarks |
