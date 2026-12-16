@@ -9,6 +9,7 @@ import {
   expandGithubScopes,
   extractGithubMcpStdioHost,
   githubMcpDeployment,
+  githubMcpFeatures,
   githubMcpHostedHeaders,
   githubMcpHostedHost,
   githubMcpHostedUrl,
@@ -24,7 +25,13 @@ import {
 
 const toolset = fc.constantFrom(...GITHUB_MCP_TOOLSETS);
 const toolsets = fc.uniqueArray(toolset, { minLength: 1 }).map(normalizeGithubMcpToolsets);
-const settings = fc.record({ toolsets, readOnly: fc.boolean(), skills: fc.boolean() });
+const settings = fc.record({
+  toolsets,
+  readOnly: fc.boolean(),
+  skills: fc.boolean(),
+  pullRequestArtifacts: fc.boolean(),
+  issueArtifacts: fc.boolean(),
+});
 const SCOPES = [
   "repo", "public_repo", "repo:status", "security_events", "notifications", "project", "read:project",
   "gist", "read:org", "write:org", "admin:org", "workflow", "read:discussion", "write:discussion", "user",
@@ -40,10 +47,13 @@ const scopes = fc.uniqueArray(fc.constantFrom(...SCOPES));
 function hostedReading(headers: Record<string, string>) {
   const lower = new Map(Object.entries(headers).map(([name, value]) => [name.toLowerCase(), value]));
   const readOnlyValue = (lower.get("x-mcp-readonly") ?? "").trim().toLowerCase();
+  const featureList = (lower.get("x-mcp-features") ?? "").split(",").map((item) => item.trim()).filter(Boolean);
   return {
     toolsets: (lower.get("x-mcp-toolsets") ?? "").split(",").map((item) => item.trim()).filter(Boolean),
     readOnly: !["", "false", "f", "no", "n", "0", "off"].includes(readOnlyValue),
-    skills: (lower.get("x-mcp-features") ?? "").split(",").map((item) => item.trim()).includes("skills"),
+    skills: featureList.includes("skills"),
+    pullRequestArtifacts: featureList.includes("pull_request_artifacts"),
+    issueArtifacts: featureList.includes("issue_artifacts"),
   };
 }
 
@@ -62,7 +72,14 @@ function localReading(args: string[]) {
     else if (flag === "--features") features = (value ?? "").split(",").filter(Boolean);
     else throw new Error(`unexpected argument ${arg}`);
   }
-  return { ...(ghHost ? { ghHost } : {}), toolsets: toolsetList, readOnly, skills: features.includes("skills") };
+  return {
+    ...(ghHost ? { ghHost } : {}),
+    toolsets: toolsetList,
+    readOnly,
+    skills: features.includes("skills"),
+    pullRequestArtifacts: features.includes("pull_request_artifacts"),
+    issueArtifacts: features.includes("issue_artifacts"),
+  };
 }
 
 describe("GitHub MCP settings", () => {
@@ -90,7 +107,11 @@ describe("GitHub MCP settings", () => {
 
   it("says to the hosted server exactly what the settings say", () => {
     fc.assert(fc.property(settings, (value) => {
-      expect(hostedReading(githubMcpHostedHeaders(value))).toEqual(value);
+      const headers = githubMcpHostedHeaders(value);
+      expect(hostedReading(headers)).toEqual(value);
+      const features = githubMcpFeatures(value);
+      if (features.length === 0) expect(headers["X-MCP-Features"]).toBeUndefined();
+      else expect(headers["X-MCP-Features"]).toBe(features.join(","));
     }));
   });
 
@@ -102,7 +123,11 @@ describe("GitHub MCP settings", () => {
         const expected = host && host !== GITHUB_MCP_PUBLIC_HOST
           ? { ghHost: `https://${host}`, ...value }
           : value;
-        expect(localReading(githubMcpLocalArgs({ ...value, ...(host ? { host } : {}) }))).toEqual(expected);
+        const args = githubMcpLocalArgs({ ...value, ...(host ? { host } : {}) });
+        expect(localReading(args)).toEqual(expected);
+        const features = githubMcpFeatures(value);
+        if (features.length === 0) expect(args.some((arg) => arg.startsWith("--features="))).toBe(false);
+        else expect(args).toContain(`--features=${features.join(",")}`);
       },
     ));
   });

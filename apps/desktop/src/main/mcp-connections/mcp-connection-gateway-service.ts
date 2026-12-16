@@ -1649,6 +1649,8 @@ export class McpConnectionGatewayService {
         toolsets,
         readOnly: input.readOnly === true,
         skills: input.skills !== false,
+        ...(input.pullRequestArtifacts === true ? { pullRequestArtifacts: true } : {}),
+        ...(input.issueArtifacts === true ? { issueArtifacts: true } : {}),
       },
       ...(token ? { token } : {}),
     };

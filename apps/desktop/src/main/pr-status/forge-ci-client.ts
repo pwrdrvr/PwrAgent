@@ -36,7 +36,8 @@ export const PROJECT_CARD_TOKEN_BUCKET_CAPACITY = 24;
 export const PROJECT_CARD_TOKEN_BUCKET_REFILL_PER_MINUTE = 24;
 
 const forgeCiLog = getMainLogger("pwragent:forge-ci");
-const MAX_CONDITIONAL_CACHE_ENTRIES = 256;
+export const MAX_CONDITIONAL_CACHE_ENTRIES = 256;
+export const MAX_CONDITIONAL_CACHE_BYTES = 16 * 1024 * 1024;
 
 type HostCooldownState = {
   /** Deadline for background/shared requests (rate limit or transient outage). */
@@ -89,6 +90,8 @@ export type GithubRequest = {
   /** Last synchronous check after admission and authentication, before sending a write. */
   prepareDispatch?: () => Promise<void>;
   beforeDispatch?: () => void;
+  /** Optional observer for successful HTTP status codes (e.g., 201 Created vs 200 OK). */
+  onStatus?: (status: number) => void;
 };
 const FAILED = new Set(["failure", "failed", "timed_out", "action_required", "startup_failure"]);
 function object(value: unknown): Payload {
@@ -172,7 +175,10 @@ async function readGithubErrorReason(response: Response): Promise<string | undef
 export class ForgeCiClient {
   private readonly slotsByHost = new Map<string, ForgeRequestSlots>();
   private readonly cooldowns = new Map<string, HostCooldownState>();
-  private readonly conditionalCache = new Map<string, { etag?: string; value?: unknown; seq: number }>();
+  private readonly conditionalCache = new Map<string, { etag?: string; value?: unknown; seq: number; bytes: number }>();
+  private conditionalCacheBytes = 0;
+  private readonly maxConditionalCacheEntries: number;
+  private readonly maxConditionalCacheBytes: number;
   private conditionalSeq = 0;
   private readonly operatorMergePreflightBudgets = new ForgeHostTokenBuckets();
   private readonly factoryBoardBudgets = new ForgeHostTokenBuckets({
@@ -191,7 +197,12 @@ export class ForgeCiClient {
     fetch?: typeof fetch;
     githubToken?: (host: string) => Promise<string | null>;
     logger?: { warn(message: string, details?: Record<string, unknown>): void };
-  }) {}
+    maxConditionalCacheEntries?: number;
+    maxConditionalCacheBytes?: number;
+  }) {
+    this.maxConditionalCacheEntries = Math.max(1, Math.floor(options.maxConditionalCacheEntries ?? MAX_CONDITIONAL_CACHE_ENTRIES));
+    this.maxConditionalCacheBytes = Math.max(0, Math.floor(options.maxConditionalCacheBytes ?? MAX_CONDITIONAL_CACHE_BYTES));
+  }
 
   private slotsFor(key: string): ForgeRequestSlots {
     let slots = this.slotsByHost.get(key);
@@ -501,13 +512,26 @@ export class ForgeCiClient {
     }
   }
 
-  private writeConditionalCache(key: string, entry: { etag?: string; value?: unknown; seq: number }): void {
-    this.conditionalCache.delete(key);
-    this.conditionalCache.set(key, entry);
-    while (this.conditionalCache.size > MAX_CONDITIONAL_CACHE_ENTRIES) {
-      const oldest = this.conditionalCache.keys().next().value;
-      if (oldest === undefined) break;
-      this.conditionalCache.delete(oldest);
+  private writeConditionalCache(key: string, entry: { etag?: string; value?: unknown; seq: number; bytes: number }): void {
+    const existing = this.conditionalCache.get(key);
+    if (existing) {
+      this.conditionalCacheBytes -= existing.bytes;
+      this.conditionalCache.delete(key);
+    }
+    const stored = entry.bytes > this.maxConditionalCacheBytes
+      ? { seq: entry.seq, bytes: 0 }
+      : entry;
+    this.conditionalCache.set(key, stored);
+    this.conditionalCacheBytes += stored.bytes;
+    while (
+      this.conditionalCache.size > this.maxConditionalCacheEntries
+      || this.conditionalCacheBytes > this.maxConditionalCacheBytes
+    ) {
+      const oldest = this.conditionalCache.entries().next().value;
+      if (!oldest) break;
+      const [oldestKey, oldestEntry] = oldest;
+      this.conditionalCache.delete(oldestKey);
+      this.conditionalCacheBytes -= oldestEntry.bytes;
     }
   }
 
@@ -589,7 +613,12 @@ export class ForgeCiClient {
         const nextEtag = response.headers.get("etag") ?? cachedConditionalEtag;
         // Preserve `current.seq` on 304 so a 304 confirming an older validator
         // never prevents a concurrent 200 response from superseding it.
-        this.writeConditionalCache(conditionalKey, { etag: nextEtag, value: cachedConditional.value, seq: current.seq });
+        this.writeConditionalCache(conditionalKey, {
+          etag: nextEtag,
+          value: cachedConditional.value,
+          seq: current.seq,
+          bytes: current.bytes,
+        });
       }
       return cachedConditional.value;
     }
@@ -642,8 +671,10 @@ export class ForgeCiClient {
     if (request.downloadArtifact) {
       signal?.throwIfAborted();
       if (!this.options.enabled("github")) throw new ForgeReadError("provider_disabled", "GitHub was disabled before the artifact was saved.");
+      request.onStatus?.(response.status);
       return await saveForgeArtifact(response, request.downloadArtifact, requestSignal);
     }
+    request.onStatus?.(response.status);
     if (response.status === 204) return null;
     const reader = response.body?.getReader();
     // Actions rerun requests return 201 Created with an empty body.
@@ -692,7 +723,7 @@ export class ForgeCiClient {
         // response cannot resurrect a superseded validator.
         this.writeConditionalCache(
           conditionalKey,
-          etag ? { etag, value: parsed, seq: conditionalDispatchSeq } : { seq: conditionalDispatchSeq },
+          etag ? { etag, value: parsed, seq: conditionalDispatchSeq, bytes: size } : { seq: conditionalDispatchSeq, bytes: 0 },
         );
       }
     }

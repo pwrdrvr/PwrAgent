@@ -194,7 +194,7 @@ export async function checkGithubMcpAccount(
 export function githubMcpHostedFetch(
   fetchFn: FetchLike,
   token: string,
-  settings: Pick<GithubMcpSettings, "host" | "toolsets" | "readOnly" | "skills">,
+  settings: Pick<GithubMcpSettings, "host" | "toolsets" | "readOnly" | "skills" | "pullRequestArtifacts" | "issueArtifacts">,
 ): FetchLike {
   const hostedUrl = githubMcpHostedUrl(githubMcpHost(settings));
   if (!hostedUrl) {

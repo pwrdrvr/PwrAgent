@@ -111,6 +111,15 @@ export function normalizeGithubMcpToolsets(values: unknown): GithubMcpToolset[] 
   return GITHUB_MCP_TOOLSETS.filter((toolset) => chosen.has(toolset));
 }
 
+/** Optional GitHub MCP feature flags sent via `X-MCP-Features` / `--features`. */
+export const GITHUB_MCP_FEATURE_FLAGS = [
+  "skills",
+  "pull_request_artifacts",
+  "issue_artifacts",
+] as const;
+
+export type GithubMcpFeatureFlag = (typeof GITHUB_MCP_FEATURE_FLAGS)[number];
+
 /** A GitHub connection as stored. */
 export type GithubMcpSettings = {
   /**
@@ -129,6 +138,10 @@ export type GithubMcpSettings = {
   toolsets: GithubMcpToolset[];
   readOnly: boolean;
   skills: boolean;
+  /** Enable GitHub MCP's `pull_request_artifacts` preview feature flag. */
+  pullRequestArtifacts?: boolean;
+  /** Enable GitHub MCP's `issue_artifacts` preview feature flag. */
+  issueArtifacts?: boolean;
 };
 
 /** A GitHub connection as the Settings form submits it. */
@@ -147,6 +160,8 @@ export type GithubMcpSettingsInput = {
   toolsets: string[];
   readOnly: boolean;
   skills: boolean;
+  pullRequestArtifacts?: boolean;
+  issueArtifacts?: boolean;
   /**
    * A personal access token, for the token account only. On an edit,
    * omitting it keeps the stored one, so the window never reads it back.
@@ -462,31 +477,47 @@ export function extractGithubMcpStdioHost(input: {
 }
 
 /**
+ * Active GitHub MCP feature flags in canonical catalog order, for both
+ * hosted `X-MCP-Features` and local `--features=...`.
+ */
+export function githubMcpFeatures(
+  settings: Pick<GithubMcpSettings, "skills" | "pullRequestArtifacts" | "issueArtifacts">,
+): GithubMcpFeatureFlag[] {
+  const features: GithubMcpFeatureFlag[] = [];
+  if (settings.skills) features.push("skills");
+  if (settings.pullRequestArtifacts) features.push("pull_request_artifacts");
+  if (settings.issueArtifacts) features.push("issue_artifacts");
+  return features;
+}
+
+/**
  * The headers the hosted server reads its configuration from
- * (`docs/remote-server.md`). Skills use the feature-flag header
+ * (`docs/remote-server.md`). Feature flags use `X-MCP-Features`
  * (`docs/feature-flags.md`). The token is not here: the transport adds it.
  */
 export function githubMcpHostedHeaders(
-  settings: Pick<GithubMcpSettings, "toolsets" | "readOnly" | "skills">,
+  settings: Pick<GithubMcpSettings, "toolsets" | "readOnly" | "skills" | "pullRequestArtifacts" | "issueArtifacts">,
 ): Record<string, string> {
+  const features = githubMcpFeatures(settings);
   return {
     "X-MCP-Toolsets": settings.toolsets.join(","),
     ...(settings.readOnly ? { "X-MCP-Readonly": "true" } : {}),
-    ...(settings.skills ? { "X-MCP-Features": "skills" } : {}),
+    ...(features.length > 0 ? { "X-MCP-Features": features.join(",") } : {}),
   };
 }
 
 /** The arguments of `github-mcp-server` (`cmd/github-mcp-server/main.go`). */
 export function githubMcpLocalArgs(
-  settings: Pick<GithubMcpSettings, "host" | "toolsets" | "readOnly" | "skills">,
+  settings: Pick<GithubMcpSettings, "host" | "toolsets" | "readOnly" | "skills" | "pullRequestArtifacts" | "issueArtifacts">,
 ): string[] {
   const host = githubMcpHost(settings);
+  const features = githubMcpFeatures(settings);
   return [
     "stdio",
     ...(host !== GITHUB_MCP_PUBLIC_HOST ? [`--gh-host=https://${host}`] : []),
     `--toolsets=${settings.toolsets.join(",")}`,
     ...(settings.readOnly ? ["--read-only"] : []),
-    ...(settings.skills ? ["--features=skills"] : []),
+    ...(features.length > 0 ? [`--features=${features.join(",")}`] : []),
   ];
 }
 

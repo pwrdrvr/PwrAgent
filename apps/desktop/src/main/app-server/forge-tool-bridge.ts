@@ -623,6 +623,7 @@ export class ForgeToolBridge {
     const resolution = resolveForgeAgentToolAccess(this.resolveForgeToolPolicy(), group, repository, identity);
     const access = resolution.level;
     const stackInterrupt = operation === "manage_stack_operation" && args.action === "interrupt";
+    const forceApprovalInAuto = operation === "delete_pull_request_artifact";
     const rule = resolution.source === "project_rule" ? resolution.rule : undefined;
     // What the agent reads names the repository; what the operator reads
     // names the project, as the sidebar and Settings do.
@@ -666,7 +667,7 @@ export class ForgeToolBridge {
       pwragent_approval_kind: "mcp_tool_call",
       ...(sessionGrant ? { persist: ["session"] } : {}),
       ...(repository ? { connector_name: `${repository.owner}/${repository.repo}` } : {}),
-      ...(group === "approve_merge" || group === "stack_publish" ? { riskLevel: "high" } : {}),
+      ...(group === "approve_merge" || group === "stack_publish" || operation === "delete_pull_request_artifact" ? { riskLevel: "high" } : {}),
       // `subtitle` is set below, once the call is known to need a card.
       tool_params_display: forgeToolParamsDisplay(args),
     };
@@ -685,7 +686,7 @@ export class ForgeToolBridge {
       },
     };
     const automation = this.host().findHeadlessAutomationTurnForRequest(context.backend, notification);
-    if (!stackInterrupt && access === "auto" && await this.forgeAutoRunsWithoutApproval(group, context, automation)) {
+    if (!stackInterrupt && !forceApprovalInAuto && access === "auto" && await this.forgeAutoRunsWithoutApproval(group, context, automation)) {
       signal.throwIfAborted();
       backendRegistryLog.info("running Auto forge write without an approval card", {
         backend: context.backend,
@@ -717,11 +718,13 @@ export class ForgeToolBridge {
     if (sessionGrant && this.forgeToolSessionApprovals.get(sessionKey)?.get(grantTarget) === grantKey) return {};
     const cardWording = { ...wording, projectLabel: await this.forgeProjectLabel(repository) };
     signal.throwIfAborted();
-    meta.subtitle = rule
-      ? `${forgeAgentToolRuleSentence(rule, group, access, cardWording)}${grantNote}`
-      : resolution.source === "unreadable_rule"
-        ? `${forgeAgentToolUnreadableRuleSentence(resolution.repository, group, cardWording)}${grantNote}`
-        : `${label} is set to ${levelName} in Settings → Git → Agent forge tools.${grantNote}`;
+    meta.subtitle = forceApprovalInAuto && access === "auto"
+      ? `Deleting a pull request artifact permanently removes all its versions, so Auto still asks.${grantNote}`
+      : rule
+        ? `${forgeAgentToolRuleSentence(rule, group, access, cardWording)}${grantNote}`
+        : resolution.source === "unreadable_rule"
+          ? `${forgeAgentToolUnreadableRuleSentence(resolution.repository, group, cardWording)}${grantNote}`
+          : `${label} is set to ${levelName} in Settings → Git → Agent forge tools.${grantNote}`;
     // "Always allow" choices for this card. Only offered options can be
     // chosen, and only for this request.
     const ruleRepository = repository ? normalizeForgeRuleRepository(repository) : undefined;

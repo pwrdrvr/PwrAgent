@@ -818,6 +818,8 @@ export class McpConnectionRegistry {
         if (!next.github?.host) delete merged.host;
         if (!next.github?.command) delete merged.command;
         if (!next.github?.readOnly) delete merged.read_only;
+        if (!next.github?.pullRequestArtifacts) delete merged.pull_request_artifacts;
+        if (!next.github?.issueArtifacts) delete merged.issue_artifacts;
       }
       if (next.kind === "remote") {
         if (!next.headers?.some((entry) => !entry.secret)) delete merged.headers;
@@ -1146,6 +1148,8 @@ function cloneGithubSettings(github: GithubMcpSettings): GithubMcpSettings {
     toolsets: normalizeGithubMcpToolsets(github.toolsets),
     readOnly: github.readOnly,
     skills: github.skills,
+    ...(github.pullRequestArtifacts === true ? { pullRequestArtifacts: true } : {}),
+    ...(github.issueArtifacts === true ? { issueArtifacts: true } : {}),
   };
 }
 
@@ -1185,6 +1189,8 @@ function githubConnectionToRow(
     toolsets: [...github.toolsets],
     ...(github.readOnly ? { read_only: true } : {}),
     skills: github.skills,
+    ...(github.pullRequestArtifacts === true ? { pull_request_artifacts: true } : {}),
+    ...(github.issueArtifacts === true ? { issue_artifacts: true } : {}),
     enabled: connection.enabled,
     ...(connection.selectForNewThreads ? { select_for_new_threads: true } : {}),
     ...(readToolApproval(connection.toolApproval) === "auto"
@@ -1225,6 +1231,8 @@ function githubSettingsFromRow(row: StoredConnectionRow): GithubMcpSettings | un
     // On unless the row says otherwise: a hand-written row gets GitHub's
     // workflow skills, as the form's default does.
     skills: row.skills !== false,
+    ...(row.pull_request_artifacts === true ? { pullRequestArtifacts: true } : {}),
+    ...(row.issue_artifacts === true ? { issueArtifacts: true } : {}),
   };
 }
 

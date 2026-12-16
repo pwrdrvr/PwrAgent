@@ -326,6 +326,11 @@ export class GitlabPrToolClient {
           usage: "Reply with reply_to_review_comment and reviewThreadId; resolve with resolve_review_thread, reviewThreadId and number.",
         });
       }
+      case "list_pull_request_artifacts":
+      case "get_pull_request_artifact":
+      case "publish_pull_request_artifact":
+      case "delete_pull_request_artifact":
+        throw new ForgeReadError("unsupported_provider", "Pull request artifacts are only available on GitHub.");
       case "get_issue": {
         const p = object(await get(`/issues/${args.number}`));
         return done({ issue: { ...issueSummary(r, p), body: untrusted(p.description, BODY_READ_MAX_CHARS) }, trust: "untrusted", warning: UNTRUSTED, scope: "GitLab numbers issues and merge requests separately. Use get_pull_request for a merge request." });

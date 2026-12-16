@@ -59,8 +59,9 @@ describe("PwrAgent task monitor agent tools", () => {
     // 125 with bulk mutate_threads,
     // 126 with review_factory_pr,
     // 127 with manage_thread_reactions,
-    // 128 with detach_thread_pull_request.
-    expect(dynamicTools).toHaveLength(128);
+    // 128 with detach_thread_pull_request,
+    // 132 with the four GitHub pull request artifact tools.
+    expect(dynamicTools).toHaveLength(132);
     for (const name of [
       "agent_memory",
       "detach_thread_pull_request",
