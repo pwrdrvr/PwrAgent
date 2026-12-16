@@ -655,6 +655,7 @@ import {
 } from "./federation-short-names";
 import { generateFederationShortNames } from "./federation-short-name-generator";
 import { FederationActivityLedger } from "./federation-activity-ledger";
+import { FederationRestartCoalescer } from "./federation-restart-coalescer";
 import { FederationTransferLedger } from "./federation-transfer-ledger";
 import { lookupFederationArchivedThreads, readFederationPinnedSnapshot } from "./federation-collection-client";
 import {
@@ -2263,8 +2264,7 @@ export class DesktopFederationRuntime {
   private readonly transcriptSubscribers = new TranscriptSubscribers();
   private readonly localEventStream = new StreamingDeltaCoalescer((event) => this.broadcastLocalBackendEvent(event));
   private unsubscribeLocalBackendEvents?: () => void;
-  private restartPromise: Promise<void> | undefined;
-  private restartRequested = false;
+  private readonly restarts = new FederationRestartCoalescer(() => this.restartNow());
   private remoteThreadSummaryCache: RemoteThreadSummaryCache | undefined;
   private reconnectTimer?: ReturnType<typeof setTimeout>;
   private accessRefreshTimer?: ReturnType<typeof setTimeout>;
@@ -2724,7 +2724,7 @@ export class DesktopFederationRuntime {
   async setEnabledForSession(enabled: boolean): Promise<void> {
     // A settings-driven restart may already be running. Apply this choice after
     // it finishes so restart() cannot coalesce away the operator's toggle.
-    await this.restartPromise?.catch(() => undefined);
+    await this.restarts.pending()?.catch(() => undefined);
     this.sessionEnabledOverride = enabled;
     await this.restart();
   }
@@ -2733,25 +2733,17 @@ export class DesktopFederationRuntime {
     // Startup reads config before asynchronous host/key/lease work. A later
     // request may carry an invite or mode change that startup has not seen.
     // Coalesce requests into another pass, and await all passes before returning.
-    this.restartRequested = true;
-    this.restartPromise ??= this.drainRestarts();
-    return await this.restartPromise;
+    return await this.restarts.request();
   }
 
   /** Resolves once any start or restart already in flight has finished, without starting another. */
   async whenRestartSettled(): Promise<void> {
-    await this.restartPromise?.catch(() => undefined);
+    await this.restarts.pending()?.catch(() => undefined);
   }
 
-  private async drainRestarts(): Promise<void> {
-    try {
-      do {
-        this.restartRequested = false;
-        await this.restartNow();
-      } while (this.restartRequested);
-    } finally {
-      this.restartPromise = undefined;
-    }
+  /** The start or restart passes in flight, rejecting if one fails, without starting another. */
+  pendingRestart(): Promise<void> | undefined {
+    return this.restarts.pending();
   }
 
   async stop(): Promise<void> {

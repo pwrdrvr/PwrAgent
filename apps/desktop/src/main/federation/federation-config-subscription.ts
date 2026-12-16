@@ -4,10 +4,20 @@ import type { DesktopConfigStore } from "../settings/config-store/desktop-config
 
 type Runtime = {
   restart: () => Promise<void>;
+  /** The restart passes in flight, if any, without requesting another. */
+  pendingRestart: () => Promise<void> | undefined;
   applyCloudflareGatewaySetting: () => Promise<void>;
   reconcileOutpostModelProxies?: () => Promise<unknown>;
 };
 
+/**
+ * Awaits the runtime's response to a patch just written through the config
+ * store. The store's subscription (`subscribeFederationConfig`) has already
+ * requested any restart while the write published, so this waits for those
+ * passes instead of requesting another: a second request runs a second full
+ * pass, which disconnects every peer again, and a write that changed nothing
+ * the runtime reads needs no restart at all.
+ */
 export function applyFederationConfigPatch(
   runtime: Runtime,
   patch: NonNullable<DesktopSettingsConfigPatch["federation"]>,
@@ -19,7 +29,7 @@ export function applyFederationConfigPatch(
       && key !== "resourceCheckoutsEnabled",
   );
   if (needsFullRestart) {
-    return runtime.restart();
+    return runtime.pendingRestart() ?? Promise.resolve();
   }
   const tasks: Promise<void>[] = [];
   if (patch.cloudflareGatewayEnabled !== undefined) {
