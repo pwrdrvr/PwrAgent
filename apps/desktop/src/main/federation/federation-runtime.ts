@@ -1,3 +1,7 @@
+import { dial as dialPwf3 } from "@pwragent/federation/pwf3-transport/client-dialer";
+import type { Session as Pwf3Session } from "@pwragent/federation/pwf3-transport/session";
+import { gatewayPin, ProductionPolicy } from "./pwf3-production-policy";
+import { resolveActiveProfilePath } from "../profile";
 import { prepareCarrier, type CarrierConfig } from "./pwf3-carrier-host";
 import { readRetainedTranscriptAudio } from "../app-server/transcript-audio";
 import { parseTranscriptImageUrl } from "@pwragent/shared/transcript-image-sources";
@@ -1941,6 +1945,44 @@ export class DesktopFederationRuntime {
   private router?: FederationRouter;
   private server?: FederationGatewayWebSocketServer;
   pwf3Config?: CarrierConfig;
+  readonly pwf3Policy = new ProductionPolicy();
+  registerPwf3LaneHandler(...args: Parameters<ProductionPolicy["registerPwf3LaneHandler"]>) {
+    return this.pwf3Policy.registerPwf3LaneHandler(...args);
+  }
+
+  setPwf3RpcDelegate(...args: Parameters<ProductionPolicy["setPwf3RpcDelegate"]>) {
+    return this.pwf3Policy.setPwf3RpcDelegate(...args);
+  }
+
+  private productionCarrier?: CarrierConfig;
+  private carrierAbort?: AbortController;
+  pwf3Session?: Pwf3Session;
+
+  private async connectPwf3(endpoint: string, id: string, pem: string) {
+    const carrier = this.pwf3Config ?? this.productionCarrier;
+    if (!carrier || (!this.pwf3Config && !this.pwf3Policy.connectedHandlers)) return false;
+    const pin = gatewayPin(id, pem);
+    this.carrierAbort?.abort();
+    const controller = new AbortController();
+    this.carrierAbort = controller;
+    const result = await dialPwf3({
+      ...carrier, endpoint, pin, identity: await carrier.keys.loadOrCreate(),
+      securePairing: this.configuredEndpoints.some(url => /^(https|wss):/i.test(url)),
+      pins: () => desktopFederationState.read("gatewayInstanceId") === id
+        && desktopFederationState.read("gatewayPublicKey") === pem ? [pin] : [],
+    }, controller.signal);
+    controller.signal.throwIfAborted();
+    if (!result) return false;
+    this.pwf3Session = result.session;
+    this.gatewayUrl = endpoint;
+    this.endpointStatuses.set(endpoint, { state: "active", lastConnectedAt: Date.now() });
+    void result.closed.then(() => {
+      if (this.pwf3Session !== result.session) return;
+      this.pwf3Session = undefined;
+      if (!controller.signal.aborted && !this.stopping) this.scheduleReconnect();
+    });
+    return true;
+  }
   private readonly cloudflareGateway = new CloudflareGateway({
     load: loadCloudflareSetup,
     enabled: () => getDesktopSettingsService().readFederationConfig().cloudflareGatewayEnabled !== false,
@@ -2669,6 +2711,9 @@ export class DesktopFederationRuntime {
     await this.outpostModelProxyManager.stop();
     this.connectionAttempt = undefined;
     for (const peer of this.shutdown.snapshot()) this.shutdown.disconnected(peer.instanceId);
+    this.carrierAbort?.abort();
+    this.pwf3Session = undefined;
+    this.productionCarrier = undefined;
     this.connectionGeneration += 1;
     this.walkEpoch += 1;
     const previouslyConnectedPeerIds = new Set<FederationInstanceId>();
@@ -2813,7 +2858,7 @@ export class DesktopFederationRuntime {
       configuredMode: resolveFederationRuntimeConfig(
         getDesktopSettingsService().readFederationConfig(),
       ).mode,
-      running: Boolean(this.listenUrl || this.client || this.reconnectTimer || this.connectionAttempt || this.parked),
+      running: Boolean(this.listenUrl || this.pwf3Session || this.client || this.reconnectTimer || this.connectionAttempt || this.parked),
     };
   }
 
@@ -3542,6 +3587,7 @@ export class DesktopFederationRuntime {
   async setPeerRole(peerId: string, role: FederationPeerRole): Promise<FederationPeerSummary> {
     this.checkoutRoster = undefined;
     this.store().setPeerRole(peerId, role, Date.now());
+    this.pwf3Policy.refresh();
     const connection = this.router?.getConnection(peerId);
     if (connection && role === "contained") {
       connection.capabilities = connection.capabilities.filter((capability) => capability !== "gateway_relay");
@@ -3573,6 +3619,7 @@ export class DesktopFederationRuntime {
     const revokedAt = Date.now();
     this.checkoutRoster = undefined;
     store.revokePeer(peerId, revokedAt);
+    this.pwf3Policy.refresh();
     this.server?.closePeer(peerId);
     this.unregisterPeer(peerId);
     if (peer.capabilities.includes("turn_control")) {
@@ -6100,11 +6147,23 @@ export class DesktopFederationRuntime {
       Buffer.from(noise.privateKeyBase64, "base64"),
     );
 
+    if (!this.pwf3Config) {
+      this.productionCarrier = this.pwf3Policy.build(
+        getDesktopSettingsService(), localInstanceId, resolveActiveProfilePath("state/pwf3"),
+        [config.listenHost + ":" + config.listenPort],
+        pin => {
+          const peer = this.store().getPeer(pin.id);
+          if (peer?.revokedAt || peer?.status === "revoked") return { ...pin, revoked: true };
+          return peer?.permissionRole === "contained" ? { ...pin, scopes: pin.scopes & 1n } : pin;
+        },
+      );
+    }
     if (mode === "gateway" || mode === "dual") {
       const gatewayIdentity = await getDesktopSettingsService()
         .getOrCreateFederationIdentityKeyPair();
       if (startupAborted()) return;
-      const pwf3 = this.pwf3Config ? await prepareCarrier(this.pwf3Config) : undefined;
+      const carrier = this.pwf3Config ?? this.productionCarrier;
+      const pwf3 = carrier ? await prepareCarrier(carrier) : undefined;
       if (startupAborted()) return;
       const server = new FederationGatewayWebSocketServer({
         pwf3,
@@ -6407,6 +6466,9 @@ export class DesktopFederationRuntime {
     // Node reports a failed ssh dial as a generic "socket hang up", so keep the
     // real cause (auth, host key, timeout) and report that instead.
     const sshFailure: { error?: Error } = {};
+    if (!pendingInviteToken && !sshEndpoint && !cloudflareMtlsEnabled && !cloudflareAccessEnabled
+      && !cloudflareSignInEnabled && await this.connectPwf3(gatewayUrl, gatewayInstanceId, gatewayPublicKeyPem)) return;
+    if (this.stopping || this.walkEpoch !== noticeEpoch) return;
     const client = await connectFederationClient({
       deferReceiving: true,
       url: sshEndpoint

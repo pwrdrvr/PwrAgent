@@ -2,7 +2,7 @@ import { createRoutes, type GatewayOptions } from "@pwragent/federation/pwf3-tra
 import type { Pwf3IdentityKeyStore } from "./pwf3-identity-key-store";
 
 export interface CarrierConfig extends Omit<GatewayOptions, "identity"> {
-  keys: Pwf3IdentityKeyStore;
+  keys: Pick<Pwf3IdentityKeyStore, "loadOrCreate">;
 }
 
 export async function prepareCarrier({ keys, ...options }: CarrierConfig) {

@@ -12,6 +12,13 @@ export class Pwf3IdentityKeyStore implements KeyStore {
     return this.loading;
   }
 
+  static fromPem(id: string, pem: string): Identity {
+    const secret = createPrivateKey(pem);
+    if (secret.asymmetricKeyType !== "ed25519") throw new Error("Invalid federation identity");
+    const key = createPublicKey(secret).export({ type: "spki", format: "der" }).subarray(-32);
+    return { id, key, sign: message => sign(null, message, secret) };
+  }
+
   private async load(): Promise<Identity> {
     const state = this.store.describe();
     if (!state.available || !state.encrypted || state.backend !== "safeStorage") {
@@ -28,9 +35,6 @@ export class Pwf3IdentityKeyStore implements KeyStore {
       pem = await this.store.getSecret(slot);
       if (pem !== generated) throw new Error("Federation identity persistence failed");
     }
-    const secret = createPrivateKey(pem);
-    if (secret.asymmetricKeyType !== "ed25519") throw new Error("Invalid federation identity");
-    const key = createPublicKey(secret).export({ type: "spki", format: "der" }).subarray(-32);
-    return { id: this.id, key, sign: message => sign(null, message, secret) };
+    return Pwf3IdentityKeyStore.fromPem(this.id, pem);
   }
 }
