@@ -59,6 +59,7 @@ it("dispatches through MCP and workflow targets, prices only selected turns and 
         return { headlessThreadId: "temporary", turnId: "inline" };
       },
       getCachedThreadSummary: () => ({ projectKey: "demo", title: "Project" }),
+      getCachedNavigationThread: () => ({ projectKey: "demo", linkedDirectories: [] }),
       resolveAgentCallerExecutionMode: async () => mode,
       getThreadAgentMetadata: async () => ({}),
       promptTemplateOwner: async () => ({ service }), turnRouting: {},
@@ -419,6 +420,7 @@ it.each(["interrupt", "persistence", "timeout", "cancel"])("keeps admission unti
     const host = {
       resolveAgentCallerExecutionMode: async () => "full-access", getThreadAgentMetadata: async () => ({}),
       buildAgentMessageOrigin: async () => ({ kind: "agent" }), getCachedThreadSummary: () => undefined,
+      getCachedNavigationThread: () => undefined, readMemoryThreadSummary: async () => undefined,
       turnRouting: {}, resolveThreadWorkspaceCwd: async () => tempDir,
       startThread: async () => child, startAssignedTurn: async () => child,
       interruptTurn: vi.fn(async () => { throw new Error("Interrupt unavailable"); }),
@@ -662,6 +664,7 @@ it.each(["before acceptance", "after acceptance", "refused"])("models an isolate
     const host = {
       resolveAgentCallerExecutionMode: async () => "full-access", getThreadAgentMetadata: async () => ({}),
       buildAgentMessageOrigin: async () => ({ kind: "agent" }), getCachedThreadSummary: () => undefined,
+      getCachedNavigationThread: () => undefined, readMemoryThreadSummary: async () => undefined,
       turnRouting: {}, resolveThreadWorkspaceCwd: async () => tempDir,
       startThread: async () => child,
       startAssignedTurn: async () => {

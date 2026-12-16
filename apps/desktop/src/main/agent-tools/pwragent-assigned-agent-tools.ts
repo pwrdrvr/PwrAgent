@@ -1,3 +1,4 @@
+import { ASSIGNED_AGENT_SLUG_PATTERN } from "@pwragent/shared/assigned-agents";
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import { workflowObject } from "@pwragent/shared/workflow-graph";
@@ -6,7 +7,7 @@ import { redactSecretStringValue } from "../util/redact-mcp-tool-args";
 import { agentToolFailure, agentToolSuccess, type AgentToolCallContext, type AgentToolDefinition } from "./agent-tool-definition";
 
 const string = { type: "string", minLength: 1, maxLength: 256 };
-const slug = { ...string, pattern: "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$" };
+const slug = { ...string, pattern: ASSIGNED_AGENT_SLUG_PATTERN };
 const roleTool = /^(?!mcp__)[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/;
 const scope = { type: "string", enum: ["profile", "project"] };
 const key = { slug, scope, projectKey: { type: "string" } };

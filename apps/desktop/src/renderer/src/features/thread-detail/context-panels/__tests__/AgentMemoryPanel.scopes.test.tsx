@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { AgentMemoryArgs, AgentMemoryResult } from "@pwragent/shared/contracts/agent-memory";
 import { afterEach, expect, it, vi } from "vitest";
 import { AgentMemoryPanel, readAgentMemoryNoteMarker, type AgentMemoryScope } from "../AgentMemoryPanel";
@@ -8,7 +8,7 @@ afterEach(cleanup);
 
 const CONFLICT = "Error invoking remote method 'app-server:access-agent-memory': Error: Agent memory changed. Reload this file before saving.";
 
-type Handler = (operation: AgentMemoryArgs, scope: AgentMemoryScope) => AgentMemoryResult | undefined;
+type Handler = (operation: AgentMemoryArgs, scope: AgentMemoryScope) => AgentMemoryResult | Promise<AgentMemoryResult> | undefined;
 
 /** One owner store per scope; `override` answers first so a test can reject or plan. */
 function createStore(override?: Handler) {
@@ -105,6 +105,30 @@ it("explains an unavailable shared scope and retries it", async () => {
   expect(screen.queryByText("Project memory is unavailable for this thread.")).toBeNull();
 });
 
+it("can retry a failed index read before the abandoned listing settles", async () => {
+  const index = Promise.withResolvers<AgentMemoryResult>();
+  const listing = Promise.withResolvers<AgentMemoryResult>();
+  let first = true;
+  const store = createStore((operation, scope) => {
+    if (scope !== "role" || !first) return;
+    if (operation.action === "read_index") return index.promise;
+    if (operation.action === "list") return listing.promise;
+  });
+  await openMemory(store);
+  await switchScope("Role");
+  expect(store.access).toHaveBeenCalledWith({ action: "list" }, "role");
+  first = false;
+  await act(async () => index.reject(new Error("Disconnected")));
+  const retry = await screen.findByRole("button", { name: "Try again" }) as HTMLButtonElement;
+  expect(retry.disabled).toBe(false);
+  fireEvent.click(retry);
+  await screen.findByDisplayValue("Role index");
+  await act(async () => listing.resolve({ noteIds: ["obsolete"] }));
+  fireEvent.keyDown(screen.getByRole("combobox", { name: "File" }), { key: "ArrowDown" });
+  expect(screen.getByRole("option", { name: "deploy-steps" })).toBeTruthy();
+  expect(screen.queryByRole("option", { name: "obsolete" })).toBeNull();
+});
+
 const PLAN: AgentMemoryResult = {
   content: "# Release captain\n- deploy-steps: tag, then publish",
   revision: "role-snapshot-7",
@@ -157,6 +181,49 @@ it("previews consolidation, shows each change, and applies with the preview's re
   expect((screen.getByRole("textbox", { name: "Index" }) as HTMLTextAreaElement).value).toBe("Consolidated role index");
   expect(within(plan).queryByRole("button", { name: "Apply" })).toBeNull();
   expect(scopesCalled(store.access).filter((scope) => scope === "thread")).toHaveLength(2);
+});
+
+it.each(["Index", "deploy-steps"])("protects edits to %s made after a preview", async (name) => {
+  const store = createStore((operation) => operation.action === "consolidate" ? PLAN : undefined);
+  await openMemory(store);
+  await switchScope("Role");
+  await screen.findByDisplayValue("Role index");
+  fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+  const apply = await screen.findByRole("button", { name: "Apply" }) as HTMLButtonElement;
+  expect(apply.disabled).toBe(false);
+  if (name !== "Index") {
+    fireEvent.keyDown(screen.getByRole("combobox", { name: "File" }), { key: "ArrowDown" });
+    fireEvent.click(screen.getByRole("option", { name }));
+  }
+  const editor = await screen.findByRole("textbox", { name }) as HTMLTextAreaElement;
+  fireEvent.change(editor, { target: { value: "Draft" } });
+  expect(apply.disabled).toBe(true);
+  fireEvent.click(apply);
+  expect(store.access.mock.calls.some(([op]) => op.action === "consolidate" && !op.dryRun)).toBe(false);
+  expect(editor.value).toBe("Draft");
+});
+
+it("keeps a committed revision when the subsequent note listing fails", async () => {
+  let applied = false;
+  const store = createStore((operation) => {
+    if (operation.action === "list" && applied) throw new Error("Stale connection");
+    if (operation.action !== "consolidate") return;
+    if (operation.dryRun) return PLAN;
+    applied = true;
+    return { content: "Committed", revision: "new", exists: true, plan: { ...PLAN.plan!, applied: true } };
+  });
+  await openMemory(store);
+  await switchScope("Role");
+  await screen.findByDisplayValue("Role index");
+  fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Apply" }));
+  expect((await screen.findByRole("alert")).textContent).toMatch(/refresh.*note list/i);
+  expect(screen.getByText("Consolidated 2 files.")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Apply" })).toBeNull();
+  fireEvent.change(screen.getByDisplayValue("Committed"), { target: { value: "Edited" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(store.access).toHaveBeenCalledWith(
+    { action: "write_index", revision: "new", content: "Edited" }, "role"));
 });
 
 it("lets a view-only operator preview consolidation but not apply it", async () => {

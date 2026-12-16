@@ -1,6 +1,7 @@
 import { AssignedAgentStore } from "@pwragent/sqlite-storage/assigned-agent-store";
 import { DesktopAssignedAgents } from "../assigned-agents/desktop-assigned-agents";
 import { AssignedMemory } from "../assigned-agents/assigned-memory";
+import { ScopedMemoryStore } from "../app-server/scoped-memory-store";
 import { ProfileThreadOwnerAdmission } from "@pwragent/owner-core/thread-owner-admission";
 import { RuntimeLeaseManager } from "@pwragent/owner-core/runtime-lease-manager";
 import { AppRuntimeInstanceStore } from "@pwragent/sqlite-storage/app-runtime-instance-store";
@@ -989,6 +990,94 @@ it("gates memory mutations on the profile owner across independent database conn
     .rejects.toThrow("Agent memory changed");
   await expect(second.accessAgentMemorySettings({ ...identity, operation: { action: "read_index" } }))
     .resolves.toMatchObject({ content: "winner" });
+});
+
+it("preserves the assigned project across cold reads and worktree discovery", async () => {
+  const { root, open } = await createFixture();
+  const { registry, db } = open();
+  const store = new AssignedAgentStore(db, () => true);
+  const bindings = new AssignedMemory();
+  const assigned = new DesktopAssignedAgents(registry, store, bindings);
+  const backend = "codex";
+  const { threadId } = await registry.startThread({ backend, cwd: root, agent: agent(FIRST), executionMode: "full-access" });
+  const owner = { backend, threadId } as const;
+  const summary = registry.getCachedNavigationThread(owner)!;
+  const projectKey = "directory:" + root;
+  const def = store.upsert({ slug: "lead", name: "Lead", description: "", scope: "project", projectKey, mode: "isolated",
+    defaultBackend: backend, defaultModel: "test", defaultReasoningEffort: "low", toolAllowlist: ["agent_memory"] });
+  await bindings.bind(owner, def);
+  const expected = await bindings.scopes(owner, projectKey, (slug, key) => store.get(slug, key, true));
+  expect(expected.role).toBeTruthy();
+  const primary = { id: "checkout", label: "Checkout", path: root, kind: "local" } as const;
+  const cold = { ...summary, projectKey: root, linkedDirectories: [primary] };
+  const cached = vi.spyOn(registry, "getCachedNavigationThread").mockReturnValue(undefined);
+  const read = vi.spyOn(registry, "readMemoryThreadSummary").mockResolvedValue(cold);
+  vi.spyOn(registry, "resolveAgentCallerExecutionMode").mockResolvedValue("full-access");
+  const lookup = () => assigned.handle("assigned_agent_get", { scope: "project", slug: def.slug, projectKey },
+    { ...owner, turnId: "turn", transport: "mcp" });
+  expect(await assigned.memoryScopes(owner)).toEqual(expected);
+  await expect.soft(lookup()).resolves.toMatchObject({ id: def.id });
+  read.mockClear();
+  const worktree = { ...primary, kind: "worktree", path: path.dirname(root), worktreePath: root } as const;
+  for (const key of [root, projectKey, undefined]) {
+    cached.mockReturnValue({ ...cold, projectKey: key, linkedDirectories: [worktree] });
+    expect.soft(await assigned.memoryScopes(owner)).toEqual(expected);
+    await expect.soft(lookup()).resolves.toMatchObject({ id: def.id });
+  }
+  expect(read).not.toHaveBeenCalled();
+  cached.mockReturnValue({ ...cold, projectKey: path.dirname(root) });
+  expect(await assigned.memoryScopes(owner)).toEqual({});
+});
+
+it("permanent deletion forgets only the deleted thread's role binding", async () => {
+  const { root, open } = await createFixture();
+  const { registry, db } = open();
+  const store = new AssignedAgentStore(db, () => true);
+  const bindings = new AssignedMemory();
+  registry.assignedAgents = new DesktopAssignedAgents(registry, store, bindings);
+  const backend = "codex";
+  const { threadId } = await registry.startThread({ backend, cwd: root, agent: agent(FIRST), executionMode: "full-access" });
+  const owner = { backend, threadId } as const;
+  const other = { backend, threadId: "other" } as const;
+  const def = store.upsert({ slug: "lead", name: "Lead", description: "", scope: "profile", mode: "isolated",
+    defaultBackend: backend, defaultModel: "test", defaultReasoningEffort: "low" });
+  await bindings.bind(owner, def);
+  await bindings.bind(other, def);
+  const role = async (ref: typeof owner) => (await bindings.scopes(ref, undefined, () => def)).role;
+  const key = await role(owner);
+  if (!key) throw new Error("Expected an assigned role");
+  vi.spyOn(registry, "resolveAgentCallerExecutionMode").mockResolvedValue("full-access");
+  await registry.accessAgentMemory(owner, { scope: "role", action: "write_index", content: "Keep" });
+  await registry.publishLocalEvent({ backend, notification: { method: "thread/archived", params: { threadId } } });
+  expect(await role(owner)).toBe(key);
+  await registry.publishLocalEvent({ backend, notification: { method: "thread/deleted", params: { threadId } } });
+  expect(await role(owner)).toBeUndefined();
+  expect(await role(other)).toBe(key);
+  await expect(new ScopedMemoryStore().access({ scope: "role", key }, { action: "read_index" }, async () => {}))
+    .resolves.toMatchObject({ content: "Keep" });
+});
+
+it("checks device names on qualified role directories and validates the raw assignment slug", async () => {
+  const { open } = await createFixture();
+  const { db } = open();
+  const store = new AssignedAgentStore(db, () => true);
+  const bindings = new AssignedMemory();
+  const owner = { backend: "codex", threadId: "worker" } as const;
+  const def = store.upsert({ slug: "lead", name: "Lead", description: "", scope: "profile", mode: "isolated",
+    defaultBackend: owner.backend, defaultModel: "test", defaultReasoningEffort: "low" });
+  for (const slug of ["con", "aux", "COM1", "a".repeat(80)]) {
+    const agent = { ...def, slug };
+    await bindings.bind(owner, agent);
+    const scopes = await bindings.scopes(owner, "directory:/a", () => agent);
+    expect(scopes.role).toMatch(new RegExp("^" + slug + "-[a-f0-9]{32}$"));
+    expect(scopes.project).toBeTruthy();
+  }
+  for (const slug of ["../other", "a".repeat(81)]) {
+    await bindings.bind(owner, { ...def, slug });
+    const lookup = vi.fn(() => def);
+    await expect(bindings.scopes(owner, undefined, lookup)).rejects.toThrow();
+    expect(lookup).not.toHaveBeenCalled();
+  }
 });
 
 it("resolves isolated workers by owner assignment and enforces role and project boundaries without SQLite mutations", async () => {

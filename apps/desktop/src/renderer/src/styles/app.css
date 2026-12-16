@@ -78330,7 +78330,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 
 /* Details › Agent › Memory: Thread, Role and Project scopes over one editor
    each. The scope switch reuses the Settings segmented control. */
-.agent-memory-panel {
+.agent-memory-panel:not([hidden]) {
   display: grid;
   gap: 8px;
   margin-top: 8px;

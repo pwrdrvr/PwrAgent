@@ -6320,6 +6320,7 @@ export class DesktopBackendRegistry {
 
   private async deleteOwnedThreadAssets(owner: ThreadAssetOwner): Promise<void> {
     await this.agentMemory.purge(owner);
+    await this.assignedAgents?.purgeMemoryAssignment(owner, () => this.assertThreadOwnership());
     await deleteThreadAssets(owner);
   }
 

@@ -312,13 +312,20 @@ owner. The files are excluded from synchronization and handoff bundles.
 
 ### Shared role and project memory
 
-The same owner request can select `role` or `project`. Omitting the scope
-keeps the thread-only behavior. A role is the assigned definition, independent
+The owner request can select `role` or `project`. Omitting the scope
+keeps the thread-only behavior. Federated viewers use separate read and
+write methods for shared memory. An older owner without these methods
+rejects the request. The viewer never retries against private thread files.
+
+A role is the assigned definition, independent
 of the thread's display name. PwrAgent records the binding before starting
 the assigned turn and checks it against the current definition on access.
 A new isolated run shares the role's notes. A singleton keeps them on reuse.
-Deleting and recreating a definition gives it a new identity. Project memory
-uses the primary project from the owner's thread metadata.
+Permanent thread deletion removes its assignment and leaves shared files
+intact. Deleting and recreating a definition gives it a new identity.
+Project memory uses the same owner project key as assigned role dispatch.
+If the key is absent, the primary checkout path identifies the project.
+Discovering a worktree's parent repository keeps that checkout's identity.
 
 The active profile holds one Markdown snapshot under
 `state/roles/<qualified-slug>/memory/index.md` or

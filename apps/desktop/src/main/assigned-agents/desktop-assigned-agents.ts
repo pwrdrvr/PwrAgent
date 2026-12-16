@@ -48,20 +48,22 @@ export class DesktopAssignedAgents {
     this.shutdown.abort();
   }
 
-  private project(ref: TaskThread) {
-    const summary = this.host.getCachedThreadSummary(ref);
-    const key = summary?.projectKey ?? summary?.linkedDirectories[0]?.path;
+  private async project(ref: TaskThread) {
+    // Discovery may replace the checkout path with the repository root in
+    // primary.path. Keep the owner's project key across that transition.
+    const summary = this.host.getCachedNavigationThread(ref) ?? await this.host.readMemoryThreadSummary(ref);
+    const primary = summary?.linkedDirectories[0];
+    const key = summary?.projectKey ?? primary?.worktreePath ?? primary?.path;
     return key && !key.startsWith("directory:") ? "directory:" + key : key;
   }
 
   async memoryScopes(ref: TaskThread) {
-    // A cold owner may not have listed this thread yet. Resolve one identity
-    // through the backend instead of scanning the thread inventory.
-    const thread = this.host.getCachedNavigationThread(ref) ?? await this.host.readMemoryThreadSummary(ref);
-    const primary = thread?.linkedDirectories[0];
-    const key = primary?.kind === "worktree" ? primary.path : thread?.projectKey ?? primary?.path;
-    const project = key && !key.startsWith("directory:") ? "directory:" + key : key;
+    const project = await this.project(ref);
     return this.memory.scopes(ref, project, (slug, key) => this.store.get(slug, key, true));
+  }
+
+  purgeMemoryAssignment(ref: TaskThread, assertOwner: () => void) {
+    return this.memory.purge(ref, assertOwner);
   }
 
   private async authorize(actor: TaskActor) {
@@ -88,13 +90,13 @@ export class DesktopAssignedAgents {
   readonly handle: AssignedAgentHandler = async (operation, args, caller) => {
     const { backend, threadId, turnId } = caller;
     const actor = { backend, threadId, turnId };
-    const project = this.project(actor);
+    const project = await this.project(actor);
     if ((args.projectKey !== undefined && args.projectKey !== project) || (args.scope === "project" && !project)
       || (args.scope === "profile" && args.projectKey !== undefined)) throw new Error("Invalid role project");
     const projectKey = args.scope === "profile" ? undefined : project;
     const slug = args.slug as string;
     if (operation === "assigned_agent_dispatch") {
-      return this.dispatch(actor, slug, args.task as string, args.vars as PromptValues ?? {}, "assigned_agent",
+      return this.dispatchInProject(project, actor, slug, args.task as string, args.vars as PromptValues ?? {}, "assigned_agent",
         caller.signal, args.title as string | undefined, args.scope as AgentDefinition["scope"] | undefined);
     }
     await this.authorize(actor);
@@ -119,10 +121,15 @@ export class DesktopAssignedAgents {
     }
   };
 
-  dispatch(actor: TaskActor, slug: string, task: string, vars: PromptValues, callerKind: "assigned_agent" | "workflow",
+  async dispatch(actor: TaskActor, slug: string, task: string, vars: PromptValues, callerKind: "assigned_agent" | "workflow",
+    cancellation?: AbortSignal, title?: string, scope?: AgentDefinition["scope"], workflow?: WorkflowDispatch) {
+    return this.dispatchInProject(await this.project(actor), actor, slug, task, vars, callerKind, cancellation, title, scope, workflow);
+  }
+
+  private dispatchInProject(project: string | undefined, actor: TaskActor, slug: string, task: string,
+    vars: PromptValues, callerKind: "assigned_agent" | "workflow",
     cancellation?: AbortSignal, title?: string, scope?: AgentDefinition["scope"], workflow?: WorkflowDispatch) {
     const signal = cancellation ? AbortSignal.any([this.shutdown.signal, cancellation]) : this.shutdown.signal;
-    const project = this.project(actor);
     const projectKey = scope === "profile" ? undefined : project;
     const initial = this.store.get(slug, projectKey, scope !== undefined);
     if (!initial || (scope && initial.scope !== scope)) throw new Error("Unknown assigned agent");

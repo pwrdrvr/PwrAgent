@@ -36,6 +36,10 @@ const STATES: readonly State[] = [
     enter: async (page) => {
       await agent(page).getByRole("button", { name: "Memory", exact: true }).click();
       await expect(agent(page).getByRole("textbox", { name: "Index", exact: true })).toHaveValue(/Release captain/);
+      await agent(page).getByRole("button", { name: "Hide memory" }).click();
+      await expect(agent(page).locator(".agent-memory-panel")).toBeHidden();
+      await agent(page).getByRole("button", { name: "Memory", exact: true }).click();
+      await expect(agent(page).locator(".agent-memory-panel")).toBeVisible();
     },
   },
   {

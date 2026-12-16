@@ -171,7 +171,10 @@ function MemoryEditor({ access, scope, canEdit, open }: {
   }, [scoped, scope, scopeName, shared, attempt]);
 
   useEffect(() => {
-    if (!open || unavailable) return;
+    if (!open || unavailable) {
+      setListing(false);
+      return;
+    }
     let dispose = false;
     setListing(true);
     void scoped({ action: "list" }).then((list) => {
@@ -258,11 +261,9 @@ function MemoryEditor({ access, scope, canEdit, open }: {
   }
 
   async function applyConsolidation() {
-    if (!preview) return;
+    if (!preview || dirty) return;
     await run(async () => {
       const result = await scoped({ action: "consolidate", dryRun: false, revision: preview.revision });
-      const list = await scoped({ action: "list" });
-      if ("noteIds" in list) setNotes(list.noteIds);
       if (!("content" in result)) return;
       const changed = result.plan?.changes.length ?? preview.plan.changes.length;
       setPreview(undefined);
@@ -271,6 +272,13 @@ function MemoryEditor({ access, scope, canEdit, open }: {
       setFile(result);
       setDraft(result.content);
       setNotice(`Consolidated ${changed.toLocaleString()} ${changed === 1 ? "file" : "files"}.`);
+      setNotes([]);
+      try {
+        const list = await scoped({ action: "list" });
+        if ("noteIds" in list) setNotes(list.noteIds);
+      } catch {
+        setError("Could not refresh the note list. Reload to try again.");
+      }
     }, "plan");
   }
 
@@ -443,7 +451,7 @@ function MemoryEditor({ access, scope, canEdit, open }: {
               <div className="agent-memory-editor__actions">
                 {canEdit ? (
                   <button className="context-list__action agent-memory-plan__apply" type="button"
-                    disabled={busy || changes.length === 0 || stale === "plan"}
+                    disabled={busy || dirty || changes.length === 0 || stale === "plan"}
                     onClick={() => void applyConsolidation()}>Apply</button>
                 ) : null}
                 <button className="context-list__action" type="button" disabled={busy}
