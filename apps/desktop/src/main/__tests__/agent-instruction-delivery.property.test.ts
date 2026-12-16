@@ -883,12 +883,14 @@ describe("Agent memory at the provider boundary", () => {
           ? { memory: claudeLaunches.at(-1)?.memory.at(-1) }
           : {})
         : acpTransport.prompts().at(-1) ?? "";
-    const assigned = {
-      store: { tools: () => ["agent_memory"] },
-      memoryScopes: async () => ({ role: "lead", project: "project-one" }),
-      stop: () => {},
-    } as unknown as NonNullable<typeof first.registry.assignedAgents>;
-    first.registry.assignedAgents = assigned;
+    const store = new AssignedAgentStore(first.db, () => true);
+    const bindings = new AssignedMemory();
+    const lead = store.upsert({ slug: "lead", name: "Lead", description: "", scope: "profile", mode: "singleton",
+      defaultBackend: backend, defaultModel: "test", defaultReasoningEffort: "low", toolAllowlist: ["agent_memory"] });
+    store.bind(lead, identity);
+    store.restrict(identity, ["agent_memory"]);
+    await bindings.bind(identity, lead);
+    first.registry.assignedAgents = new DesktopAssignedAgents(first.registry, store, bindings);
     for (const scope of ["role", "project"] as const) {
       const current = await first.registry.accessAgentMemorySettings({ ...identity, scope, operation: { action: "read_index" } });
       if (!("revision" in current)) throw Error("Expected index");
@@ -927,10 +929,11 @@ describe("Agent memory at the provider boundary", () => {
     await first.registry.close();
     registries.splice(registries.indexOf(first.registry), 1);
     const second = open();
-    second.registry.assignedAgents = assigned;
+    second.registry.assignedAgents = new DesktopAssignedAgents(second.registry, new AssignedAgentStore(second.db, () => true));
     await second.registry.startTurn({ ...identity, input });
-    for (const scope of ["role", "project"]) await vi.waitFor(() => expect(observe()).toContain(scope + "-fixture"));
     await vi.waitFor(() => expect(observe()).toContain("resumed-memory-fixture"));
+    expect(observe()).toContain("updated-role-fixture");
+    expect(observe()).toContain("project-fixture");
     expect(observe()).not.toContain("first-memory-fixture");
     if (backend === "codex") expect(codexFrames("thread/resume").at(-1)?.threadId).toBe(started.threadId);
     if (backend === "claude") expect(claudeLaunches.at(-1)?.resume).toBeDefined();

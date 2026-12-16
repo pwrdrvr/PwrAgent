@@ -78343,6 +78343,17 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   min-width: 0;
 }
 
+/* The switch spans the rail in equal segments, like a tab bar, so the
+   three scopes read as one choice at every rail width. */
+.agent-memory-panel__scope .settings-segmented {
+  display: flex;
+}
+
+.agent-memory-panel__scope .settings-segmented__button {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
 .agent-memory-panel__caption {
   margin: 0;
   font-size: 12px;

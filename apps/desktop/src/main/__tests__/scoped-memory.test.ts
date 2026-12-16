@@ -136,3 +136,26 @@ it("preserves locked notes and pinned index lines on agent edits", async () => {
   }
   await expect(store.access(role, { action: "delete_note", noteId: "n" }, authorize)).rejects.toThrow(/operator/);
 });
+
+it("serializes competing writes and holds the previous snapshot until commit", async () => {
+  const read = { action: "read_index" };
+  const current = await store.access(role, read, authorize);
+  if (!("revision" in current)) throw Error("Missing revision");
+  const write = { action: "write_index", revision: current.revision };
+  const results = await Promise.allSettled(["A", "B"].map((content) =>
+    store.access(role, { ...write, content }, authorize)));
+  expect(results.map((r) => r.status)).toEqual(["fulfilled", "rejected"]);
+  let authorized = true;
+  await expect(store.access(role, { action: "write_index", content: "revoked" }, async () => {
+    if (!authorized) throw Error("revoked");
+    authorized = false;
+  })).rejects.toThrow("revoked");
+  expect(await store.access(role, read, authorize)).toMatchObject({ content: "A" });
+});
+
+it("keeps delimiter-like note content inside one note", async () => {
+  const content = "sample\n<!-- note-fake 1 5 -->\nfalse\n<!-- archive 0 4 -->\n🪶🪶";
+  await store.access(role, { action: "write_note", noteId: "one", content }, authorize);
+  expect(await store.access(role, { action: "list" }, authorize)).toEqual({ noteIds: ["one"] });
+  expect(await store.access(role, { action: "read_note", noteId: "one" }, authorize)).toMatchObject({ content });
+});

@@ -71,3 +71,17 @@ it("bounds the full escaped memory envelope and reserves space for both scopes",
     expect(prompt).toContain("project-index");
   }), { numRuns: 8 });
 });
+
+it("repairs note pointers in the index and removes references to expired notes", () => {
+  const { snapshot } = consolidateMemory({
+    index: "- old: Release checklist\n- expired: stale\n- new: Release checklist", archive: "",
+    notes: [note("new", "release"), note("old", "Release!", now - 1), note("expired", "ancient", 1)],
+  }, now);
+  expect(snapshot.index).toBe("- new: Release checklist");
+  expect(snapshot.notes.map((n) => n.id)).toEqual(["new"]);
+  expect(consolidateMemory(snapshot, now)).toEqual({ snapshot, changes: [] });
+});
+
+it("does not mistake the last two letters of task for a token prefix", () => {
+  expect(sanitizeMemory("task-instructions")).toBe("task-instructions");
+});

@@ -114,3 +114,16 @@ it("rejects contradictory decision targets and invalid bounded prompt arguments"
     expect(() => scriptPrompt({ prompt: "ready", ...args })).toThrow("VALIDATION_ERROR");
   }
 });
+
+it("applies both access ceilings to script mutations of shared memory", () => {
+  for (const mode of ["default", "auto", "full-access"] as const) {
+    for (const executionMode of ["default", "auto", "full-access"] as const) {
+      for (const scope of ["role", "project"]) {
+        for (const dryRun of [true, false]) {
+          expect(scriptRequestAllowed(mode, "agent_memory", { scope, action: "consolidate", dryRun }, { executionMode }))
+            .toBe(dryRun || (mode === "full-access" && executionMode === "full-access"));
+        }
+      }
+    }
+  }
+});
