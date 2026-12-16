@@ -318,7 +318,14 @@ export function MessagingSurfacePicker(props: {
     setOpen(false);
     trigger.current?.focus();
   };
-  const dismiss = useCallback(() => setOpen(false), []);
+  const dismiss = useCallback(() => {
+    setOpen(false);
+    // The layer stack returns focus to the trigger only from the panel or the
+    // trigger. From nowhere (<body>), the next Tab would land on the sheet's
+    // first control rather than past the field, so bring it back here too.
+    const active = document.activeElement;
+    if (active === null || active === document.body) trigger.current?.focus();
+  }, []);
   // A layer, not a key handler of its own. Inside the Settings sheet a
   // private Escape handler raced the sheet's, and the sheet's focus trap saw
   // focus in this portalled panel as stray and pulled it to the sheet's first

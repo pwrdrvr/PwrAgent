@@ -5,7 +5,7 @@
 // and left the panel open over the sheet.
 import "@testing-library/jest-dom/vitest";
 import { createRef } from "react";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MessagingSurfacePicker } from "../../../components/MessagingSurfacePicker";
 import { pressEscape, pressTab } from "../../../test/tab-walk";
@@ -96,6 +96,18 @@ describe("the surface picker inside the Settings sheet", () => {
 
     pressEscape();
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns focus to the trigger on Escape from nowhere", () => {
+    // The layer stack hands focus back only from the panel or the trigger.
+    // With focus dropped to <body>, the next Tab went to the sheet's first
+    // control instead of continuing past the field.
+    const { onClose, trigger } = renderPickerInSheet();
+    act(() => (document.activeElement as HTMLElement).blur());
+    pressEscape();
+    expect(panelOpen()).toBe(false);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(trigger).toHaveFocus();
   });
 
   it("closes the picker on Escape from the manual-entry action", () => {
