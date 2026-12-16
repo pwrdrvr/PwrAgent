@@ -48,7 +48,10 @@ import { ForkIcon } from "../../icons/ForkIcon";
 import { HistoryIcon } from "../../icons/HistoryIcon";
 import { SavePromptButton } from "../saved-prompts/SavePrompt";
 import type { DesktopApi } from "../../lib/desktop-api";
-import { readRendererFederationTarget } from "../../lib/federation-window";
+import {
+  isFederationViewerWindow,
+  readRendererFederationTarget,
+} from "../../lib/federation-window";
 import {
   formatMessagingPlatformName,
   MESSAGING_PLATFORM_ICONS,
@@ -74,6 +77,11 @@ import {
   PlacedImageStoreContext,
   usePlacedImageKeys,
 } from "./placed-image-store";
+import {
+  ArtifactShelfStoreContext,
+  createArtifactShelfStore,
+} from "../pr-status/pr-artifact-shelf-context";
+import { ArtifactPreviewShelf } from "./ArtifactPreviewShelf";
 import { TranscriptActivity } from "./TranscriptActivity";
 import { TranscriptCopyButton } from "./TranscriptCopyButton";
 import { FORK_FROM_HERE_LABEL, FORK_FROM_HERE_TOOLTIP } from "./thread-fork-from-turn";
@@ -156,36 +164,41 @@ const EMPTY_IMAGE_PARTS: AppServerThreadImagePart[] = [];
 
 export const TranscriptMessage = memo(function TranscriptMessage(props: TranscriptMessageProps) {
   // Only the live leaf subscribes. Its DOM survives promotion to replay.
-  const message = pendingMessagePosition in props.message ? use(PendingMessageBody) ?? props.message : props.message;
+  const isPendingStream = pendingMessagePosition in props.message;
+  const message = isPendingStream ? use(PendingMessageBody) ?? props.message : props.message;
   const browserCompletion = codexBrowserCompletionActivity(message, props.parentThreadBackend);
-  // One store per message: its Markdown reports the images it placed.
+  // One store per message: its Markdown reports the images it placed and any
+  // GitHub PR artifact links rendered in place for the bottom preview shelf.
   const [placedImageStore] = useState(createPlacedImageStore);
+  const [artifactShelfStore] = useState(createArtifactShelfStore);
   return (
     <PlacedImageStoreContext.Provider value={placedImageStore}>
-      {browserCompletion
-        ? <TranscriptActivity entry={browserCompletion} desktopApi={props.desktopApi} />
-        : <TranscriptMessageContent {...props} message={message} />}
-      {message.role === "assistant" && message.memoryCitation ? (
-        <details className="transcript-message__memory-citation">
-          <summary>Memory sources</summary>
-          <ul>
-            {message.memoryCitation.entries.map((entry, index) => (
-              <li key={index}>
-                <code>{entry.path}:{entry.lineStart}{entry.lineEnd !== entry.lineStart ? `–${entry.lineEnd}` : ""}</code>
-                {entry.note ? ` — ${entry.note}` : ""}
-              </li>
-            ))}
-            {message.memoryCitation.threadIds.map((id, index) => (
-              <li key={`thread-${index}`}>Thread <code>{id}</code></li>
-            ))}
-          </ul>
-        </details>
-      ) : null}
+      <ArtifactShelfStoreContext.Provider value={artifactShelfStore}>
+        {browserCompletion
+          ? <TranscriptActivity entry={browserCompletion} desktopApi={props.desktopApi} />
+          : <TranscriptMessageContent {...props} message={message} isPendingStream={isPendingStream} />}
+        {message.role === "assistant" && message.memoryCitation ? (
+          <details className="transcript-message__memory-citation">
+            <summary>Memory sources</summary>
+            <ul>
+              {message.memoryCitation.entries.map((entry, index) => (
+                <li key={index}>
+                  <code>{entry.path}:{entry.lineStart}{entry.lineEnd !== entry.lineStart ? `–${entry.lineEnd}` : ""}</code>
+                  {entry.note ? ` — ${entry.note}` : ""}
+                </li>
+              ))}
+              {message.memoryCitation.threadIds.map((id, index) => (
+                <li key={`thread-${index}`}>Thread <code>{id}</code></li>
+              ))}
+            </ul>
+          </details>
+        ) : null}
+      </ArtifactShelfStoreContext.Provider>
     </PlacedImageStoreContext.Provider>
   );
 });
 
-function TranscriptMessageContent(props: TranscriptMessageProps) {
+function TranscriptMessageContent(props: TranscriptMessageProps & { isPendingStream?: boolean }) {
   const threadLinks = useThreadLinks();
   const origin = props.message.origin;
   const sourceThread = origin?.sourceThread;
@@ -1058,6 +1071,14 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
   // A message on your side split around a wide table keeps its time, rewind
   // and copy under its last segment, as an answer keeps its row.
   const splitControls = onYourSide && lastIndex > 0;
+  // Bottom-of-message PR artifact preview shelf: completed assistant messages
+  // only, never during streaming and never in remote Federation viewer windows.
+  const showArtifactShelf =
+    props.message.role === "assistant"
+    && !props.isPendingStream
+    && !assistantTextStream(props.message)
+    && props.message.phase !== "partial"
+    && !isFederationViewerWindow();
 
   return (
     <>
@@ -1112,6 +1133,9 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
               controlsHere: !splitControls,
             })}
             {text}
+            {index === lastIndex && showArtifactShelf ? (
+              <ArtifactPreviewShelf />
+            ) : null}
             {index === lastIndex && splitControls
               ? renderOutsideControls({
                   desktopApi: props.desktopApi,

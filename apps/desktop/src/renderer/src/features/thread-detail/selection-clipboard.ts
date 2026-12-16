@@ -182,15 +182,17 @@ function cloneSelectedNode(node: Node, range: Range): Node | null {
   }
 
   // A PR chip renders a short `org/repo#n` label; the URL is what can
-  // hydrate again wherever the text lands.
+  // hydrate again wherever the text lands. An artifact chip with authored
+  // prose keeps `[label](url)` so pasting rehydrates the same chip.
   if (node.hasAttribute("data-pr-chip")) {
     const href = node.getAttribute("data-pr-url");
     if (!href) {
       return document.createTextNode(node.textContent ?? "");
     }
+    const authoredLabel = node.getAttribute("data-pr-chip-label");
     const link = document.createElement("a");
     link.href = href;
-    link.textContent = href;
+    link.textContent = authoredLabel || href;
     return link;
   }
 

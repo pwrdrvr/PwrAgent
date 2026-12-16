@@ -82,6 +82,8 @@ import {
   PullRequestNumberLinkChip,
 } from "../pr-status/PullRequestLinkChip";
 import { parseForgeReferenceUrl } from "@pwragent/shared/contracts/forge-references";
+import { parsePullRequestArtifactUrl } from "@pwragent/shared/contracts/pull-request-artifacts";
+import { PrArtifactLinkChip } from "../pr-status/PrArtifactLinkChip";
 import { ThreadChip } from "./ThreadChip";
 import { useRegisterPlacedImage } from "./placed-image-store";
 import { TranscriptImage } from "./TranscriptImage";
@@ -629,6 +631,23 @@ function MarkdownFragmentAnchor(anchorProps: MarkdownAnchorProps & { href: strin
   );
 }
 
+function normalizeUrlForBareCheck(value: string): string {
+  return value.trim().replace(/\/+$/, "").toLowerCase();
+}
+
+function isBareArtifactLinkText(
+  label: string,
+  href: string,
+  canonicalUrl: string,
+): boolean {
+  if (!label) return true;
+  const normalizedLabel = normalizeUrlForBareCheck(label);
+  return (
+    normalizedLabel === normalizeUrlForBareCheck(href)
+    || normalizedLabel === normalizeUrlForBareCheck(canonicalUrl)
+  );
+}
+
 function MarkdownExternalAnchor(anchorProps: MarkdownAnchorProps & { href: string }) {
   const {
     desktopApi,
@@ -739,6 +758,20 @@ function MarkdownExternalAnchor(anchorProps: MarkdownAnchorProps & { href: strin
       {linkedChildren}
     </a>
   );
+  const pullRequestArtifact = parsePullRequestArtifactUrl(href);
+  if (pullRequestArtifact) {
+    const authoredLabel = isBareArtifactLinkText(label, href, pullRequestArtifact.url)
+      ? undefined
+      : label;
+    return (
+      <PrArtifactLinkChip
+        link={pullRequestArtifact}
+        authoredLabel={authoredLabel}
+        fallback={plainForgeLink}
+      />
+    );
+  }
+
   const pullRequest = resolvePullRequestHref(href, pullRequestLinks);
   if (pullRequest) {
     return <PullRequestLinkChip pr={pullRequest} fallback={plainForgeLink} />;
