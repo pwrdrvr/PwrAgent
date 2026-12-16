@@ -79,6 +79,8 @@ import { readNavigationActionDetail, readNavigationActionThread } from "./naviga
 import { applyLaunchpadEnvironmentSetupProgress, type LaunchpadEnvironmentSetupProgress } from "./launchpad-setup-progress";
 import {
   applyPendingThreadStartReport,
+  expireUncollectedStarts,
+  pendingThreadStartAwaitingSince,
   isPendingThreadStartSelectionKey,
   pendingThreadStartSelectionKey,
   pendingThreadStartOpenTarget,
@@ -3337,6 +3339,11 @@ export type PendingLaunchpadCreation = {
   threadKey?: string;
   /** Startup finished, and the row is holding its place until a collection admits it. */
   awaitingCollection?: boolean;
+  /**
+   * When this window's launch finished, on its monotonic clock. The row
+   * holds its place at most `LANDED_START_COLLECTION_GRACE_MS` after it.
+   */
+  landedAt?: number;
   /** Status-only until an owner start has a view or an openable thread. */
   selectable?: boolean;
   title: string;
@@ -4983,6 +4990,31 @@ export function useThreadNavigation(
     }
   }, [acceptedPages, archivedThreadKeys, attentionScope, boundedNavigation.directories, boundedNavigation.resources, landingLaunchpadRows, localFederationInstanceId, pendingThreadStartRowList, rendererFederationTarget, shownBrowseMode, state.rows?.threadRows]);
 
+  // A landed start whose thread never reaches this view (it lands in a
+  // collapsed section, Settled, or under a filter) is never admitted above.
+  // Once its owner is done, stop holding its slot after a bounded grace so
+  // the row cannot stay Starting indefinitely.
+  const [collectionGraceTick, setCollectionGraceTick] = useState(0);
+  useEffect(() => {
+    if (!pendingThreadStarts.length && !landingLaunchpadRows.length) return;
+    const now = performance.now();
+    const starts = expireUncollectedStarts(pendingThreadStarts, pendingThreadStartAwaitingSince, now);
+    const landings = expireUncollectedStarts(landingLaunchpadRows, (row) => row.landedAt, now);
+    if (starts.expired.length) {
+      const retired = retiredPendingThreadStartIdsRef.current;
+      for (const { start } of starts.expired) retired.add(start.startId);
+      setPendingThreadStarts((current) => current.filter(({ start }) => !retired.has(start.startId)));
+    }
+    if (landings.expired.length) {
+      const expired = new Set(landings.expired);
+      setLandingLaunchpadRows((current) => current.filter((row) => !expired.has(row)));
+    }
+    const deadlines = [starts.nextDeadline, landings.nextDeadline].filter((deadline) => deadline !== undefined);
+    if (!deadlines.length) return;
+    const timer = setTimeout(() => setCollectionGraceTick((tick) => tick + 1), Math.max(0, Math.min(...deadlines) - now));
+    return () => clearTimeout(timer);
+  }, [collectionGraceTick, landingLaunchpadRows, pendingThreadStarts]);
+
   useLayoutEffect(() => {
     if (!state.refreshing && !pagesAwaitingRows.length) contextWindows.settlePages(state.rows?.threadRows);
   }, [contextWindows, pagesAwaitingRows, state.refreshing, state.rows?.threadRows]);
@@ -5332,7 +5364,8 @@ export function useThreadNavigation(
             return;
           }
         }
-        setPendingThreadStarts((current) => applyPendingThreadStartReport(current, report, retired));
+        const receivedAt = performance.now();
+        setPendingThreadStarts((current) => applyPendingThreadStartReport(current, report, retired, receivedAt));
         if (report.phase !== "ended") return;
         void refresh(undefined, undefined, false, {
           invalidatedOnly: true, includeDirectoryIndex: true, diagnosticTrigger: "event/thread-start-ended",
@@ -6586,8 +6619,9 @@ export function useThreadNavigation(
     let active = true;
     void desktopApi.listPendingThreadStarts().then((reports) => {
       if (!active) return;
+      const receivedAt = performance.now();
       setPendingThreadStarts((current) => reports.reduce(
-        (starts, report) => applyPendingThreadStartReport(starts, report, retiredPendingThreadStartIdsRef.current),
+        (starts, report) => applyPendingThreadStartReport(starts, report, retiredPendingThreadStartIdsRef.current, receivedAt),
         current,
       ));
     }).catch((error: unknown) => {
@@ -10021,7 +10055,8 @@ export function useThreadNavigation(
       } finally {
         const landing = pendingLaunchpadCreationsRef.current.get(launchpadSelectionKey);
         if (materialized && landing?.threadKey) {
-          setLandingLaunchpadRows((current) => [...current, { ...landing, input: [], onCancel: undefined }]);
+          const landedAt = performance.now();
+          setLandingLaunchpadRows((current) => [...current, { ...landing, input: [], onCancel: undefined, landedAt }]);
         }
         pendingLaunchpadCreationsRef.current.delete(launchpadSelectionKey);
         setPendingLaunchpadCreations([...pendingLaunchpadCreationsRef.current.values()]);
