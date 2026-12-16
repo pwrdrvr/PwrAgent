@@ -1,3 +1,4 @@
+import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
@@ -576,7 +577,10 @@ it("offers adoption only in the effective workspace, even when another repo is l
   const read = (projectKey: string) => projectFactoryRepoThreads({
     projectKey, threads: [thread], localHostLabel: "Local", hasActiveTurn: () => false,
   });
-  expect(read("directory:/work/aster")[0]).toMatchObject({ adoptionAllowed: true, worktreePath: "/worktrees/aster" });
+  expect(read("directory:/work/aster")[0]).toMatchObject({
+    adoptionAllowed: true,
+    worktreePath: path.join(path.sep, "worktrees", "aster"),
+  });
   expect(read("directory:/work/birch")[0]).toMatchObject({ adoptionAllowed: false });
   expect(read("directory:/work/birch")[0]?.worktreePath).toBeUndefined();
 });

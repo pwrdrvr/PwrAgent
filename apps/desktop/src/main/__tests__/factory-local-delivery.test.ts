@@ -21,8 +21,9 @@ async function fixture(): Promise<FactoryLocalLandingInput> {
   await localDeliveryGit(projectPath, ["init", "--initial-branch=trunk"]);
   await localDeliveryGit(projectPath, ["config", "user.email", "fixture@example.invalid"]);
   await localDeliveryGit(projectPath, ["config", "user.name", "Factory fixture"]);
+  await writeFile(path.join(projectPath, ".gitattributes"), "example.txt text eol=lf\n");
   await writeFile(path.join(projectPath, "example.txt"), "base\n");
-  await localDeliveryGit(projectPath, ["add", "example.txt"]);
+  await localDeliveryGit(projectPath, ["add", ".gitattributes", "example.txt"]);
   await localDeliveryGit(projectPath, ["commit", "-m", "Base"]);
   const baseOid = await localDeliveryGit(projectPath, ["rev-parse", "HEAD"]);
   await localDeliveryGit(projectPath, ["worktree", "add", "-b", "feature", cwd]);
