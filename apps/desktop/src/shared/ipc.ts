@@ -579,6 +579,10 @@ export const NAVIGATION_SET_DIRECTORY_PIN_CHANNEL =
   "navigation:set-directory-pin";
 export const NAVIGATION_SET_PROJECT_CHECKOUT_GROUP_CHANNEL =
   "navigation:set-project-checkout-group";
+export const NAVIGATION_PREFLIGHT_MOVE_PROJECT_CHANNEL =
+  "navigation:preflight-move-project";
+export const NAVIGATION_MOVE_PROJECT_CHANNEL =
+  "navigation:move-project";
 export const NAVIGATION_REORDER_DIRECTORY_PINS_CHANNEL =
   "navigation:reorder-directory-pins";
 export const NAVIGATION_SET_DIRECTORY_THREADS_COLLAPSED_CHANNEL =
@@ -1197,6 +1201,9 @@ export const NAVIGATION_MARK_DIRECTORY_SEEN_CHANNEL = "navigation:mark-directory
 
 export const NAVIGATION_ATTENTION_VIEW_RELEASE_CHANNEL = "navigation:release-attention-view";
 
+export const DREAMING_CHANNEL = "usage-activity:dreaming";
+export const DREAMING_SCHEDULE_CHANNEL = "usage-activity:dreamingSchedule";
+export const AUTOMATION_SAVINGS_CHANNEL = "usage-activity:automationSavings";
 export const USAGE_ACTIVITY_READ_CHANNEL = "usage-activity:readUsageActivity";
 export const FACTORY_MERGE_PR_CHANNEL = "factory:mergeFactoryPullRequest";
 export const FACTORY_LIST_SNOOZES_CHANNEL = "factory:list-snoozes";

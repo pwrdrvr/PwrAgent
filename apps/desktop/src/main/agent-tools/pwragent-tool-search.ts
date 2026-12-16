@@ -4,6 +4,8 @@ import type { DynamicToolSpec } from "@pwrdrvr/codex-app-server-protocol/v2";
 import { agentToolFailure, agentToolSuccess, type AgentToolDefinition } from "./agent-tool-definition";
 import { AgentToolRouter, type AgentMcpTool } from "./agent-tool-router";
 import type { TokenMiserStore } from "../token-miser/token-miser-store";
+import { FORGE_PR_TOOL_OPERATIONS } from "../pr-status/forge-pr-tool-contract";
+import { FORGE_READ_OPERATIONS } from "../pr-status/forge-tool-contract";
 import { GET_CURRENT_TURN_INPUT_SOURCE } from "./current-turn-input-source-tool";
 
 export const PWRAGENT_TOOL_SEARCH = "tool_search";
@@ -209,13 +211,60 @@ function words(text: string): string[] {
   return text.toLowerCase().split(/[^a-z0-9]+/).filter((word) => word && !STOP_WORDS.has(word));
 }
 
+const forgeNames = new Set<string>([...FORGE_PR_TOOL_OPERATIONS, ...FORGE_READ_OPERATIONS]);
+
 function exactToolNames(query: string): string[] {
   return (query.toLowerCase().match(/[a-z0-9_.]+/g) ?? [])
-    .map((token) => token.replace(/^(?:tools\.|mcp__)/, "").replace(/^pwragent(?:__|\.)/, ""));
+    .map((token) => token.replace(/\.+$/, "").replace(/^(?:tools\.|mcp__)/, "").replace(/^pwragent(?:__|\.)/, ""));
 }
 
 function hasAnyWord(terms: ReadonlySet<string>, text: string): boolean {
   return words(text).some((word) => terms.has(word));
+}
+
+// Short CLI-style searches otherwise tie with stack and Factory operations.
+const prActions = new Map([
+  ["view", "get_pull_request"],
+  ["list", "list_pull_requests"],
+  ["create", "create_pull_request"],
+  ["edit", "update_pull_request"],
+  ["diff", "get_pull_request_diff"],
+  ["checks", "get_forge_status"],
+  ["status", "get_forge_status"],
+  ["merge", "merge_pull_request"],
+  ["comment", "add_issue_comment"],
+]);
+
+function preferredPrTool(query: string): string | undefined {
+  const match = /^(?:(?:gh|glab)\s+)?(?:pr|mr|pull request|merge request)\s+(\w+)$/i.exec(query.trim());
+  if (match) return prActions.get(match[1].toLowerCase());
+  const action = /^(\w+)\s+(?:pr|mr|pull request|merge request)$/i.exec(query.trim());
+  return action ? prActions.get(action[1].toLowerCase()) : undefined;
+}
+
+// A stack name alone asks for the catalog. Restrict the vocabulary so a
+// restack, merge, operation status or unrelated stack trace keeps its intent.
+const stackReadWords = new Set(words(
+  "stack stacks stacked gh github pr prs pull request requests get read view show list inspect find this current order layer layers status health branches catalog",
+));
+
+function preferredStackTool(terms: string[]): string | undefined {
+  if (!terms.some(term => term === "stack" || term === "stacks" || term === "stacked")) return undefined;
+  if (terms.every(term => stackReadWords.has(term) || /^\d+$/.test(term))) return "list_stacks";
+  const action = terms.join(" ");
+  if (/^(?:create|register) (?:github )?(?:pr |pull request )?stack$/.test(action)) return "create_pull_request_stack";
+  if (action === "gh stack create") return "create_pull_request_stack";
+  if (action === "publish stack layer") return "publish_stack_layer";
+  if (action === "plan stack operation") return "plan_stack_operation";
+  if (action === "apply stack operation") return "apply_stack_operation";
+  if (/^(?:manage|undo|abort|continue) stack operation$/.test(action)) return "manage_stack_operation";
+  return undefined;
+}
+
+function isLocalDiff(terms: ReadonlySet<string>): boolean {
+  return terms.has("diff")
+    && hasAnyWord(terms, "git local unstaged staged cached")
+    && !hasAnyWord(terms, "pr mr pull merge github gitlab");
 }
 
 function preferredWaitTool(query: string): string | undefined {
@@ -306,7 +355,8 @@ function rankPwrAgentTools<T extends { name: string; description: string }, Defi
   // A named tool is a request, not a ranking hint. The 2026-10-01 Voice
   // manager turn asked for four names with limit 2, got two, then spent six
   // more searches recovering the rest. The limit caps only ranked matches.
-  const exact = new Map<string, T[]>(exactToolNames(query).map((name) => [name, []]));
+  const requested = exactToolNames(query);
+  const exact = new Map<string, T[]>(requested.map((name) => [name, []]));
   const remaining: T[] = [];
   for (const tool of tools) {
     const matches = exact.get(tool.name);
@@ -314,13 +364,41 @@ function rankPwrAgentTools<T extends { name: string; description: string }, Defi
     else remaining.push(tool);
   }
   const result = [...exact.values()].flatMap((matches) => matches.map((tool) => definitionFor(tool, "exact")));
+  // Pure forge lookups need no ranked fill, even for a stale tool name.
+  // Mixed queries still use the remaining words to discover related tools.
+  if (requested.length && requested.every((name) => forgeNames.has(name))) return result;
   const bounded = Math.min(5, Math.max(1, Number.isFinite(limit) ? Math.trunc(limit) : 3));
   if (result.length >= bounded) return result;
 
-  const terms = [...new Set(words(query))];
+  // A single inferred tool name can carry the same namespace prefixes as
+  // an exact lookup. Keep those prefixes out of the stack intent vocabulary.
+  const tokens = words(requested.length === 1 ? requested[0] : query);
+  const uniqueTerms = new Set(tokens);
+  if (!result.length) {
+    // A specific intent must never fall through to a different operation
+    // when its tool is missing from the live catalog.
+    const target = preferredPrTool(query) ?? preferredStackTool(tokens);
+    if (target) {
+      const match = remaining.find(tool => tool.name === target);
+      return match ? [definitionFor(match, "ranked")] : [];
+    }
+  }
+  // A local diff can be the subject of another action, such as a code
+  // review. Rank that action without scoring the local Git context.
+  const localDiff = isLocalDiff(uniqueTerms);
+  if (localDiff) {
+    for (const term of ["diff", "git", "local", "unstaged", "staged", "cached", "repository", "repo"]) {
+      uniqueTerms.delete(term);
+    }
+    if (!uniqueTerms.size) return result;
+  }
+  const terms = [...uniqueTerms];
   const runtimeModelDiscovery = isRuntimeModelDiscoveryQuery(query);
   const preferred = preferredWaitTool(query);
-  const ranked = remaining.filter((tool) => !runtimeModelDiscovery || describesRuntimeModelDiscovery(tool)).map((tool) => {
+  const ranked = remaining.filter((tool) =>
+    (!localDiff || tool.name !== "get_pull_request_diff")
+    && (!runtimeModelDiscovery || describesRuntimeModelDiscovery(tool)),
+  ).map((tool) => {
     const toolName = tool.name;
     const name = new Set(words(toolName));
     const aliases = new Set(words(SEARCH_ALIASES[toolName] ?? ""));

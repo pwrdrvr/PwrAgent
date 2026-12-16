@@ -16,6 +16,7 @@ import {
   FolderIcon,
   GitHubIcon,
   GitLabIcon,
+  HandoffIcon,
   NewThreadIcon,
 } from "../../icons";
 import { copyText } from "../../lib/copy-text";
@@ -29,6 +30,7 @@ import {
 } from "../../lib/hover-card-bridge";
 import type { NavigationDirectoryView } from "../../lib/navigation-loaded-rows";
 import { formatDirectoryDisplayLabel } from "../../lib/scratch-workspace-labels";
+import type { MoveProjectTarget } from "./MoveProjectDialog";
 import { tildifyPath } from "../../lib/tildify-path";
 import { useViewportTooltip } from "../../lib/useViewportTooltip";
 import type { FederationThreadTarget } from "../chrome/federation-thread-targets";
@@ -53,6 +55,11 @@ export type ProjectHeaderCardOptions = {
   /** "Show in Finder" and the like; absent where the folder cannot be shown. */
   revealLabel?: string;
   onReveal?: (path: string, label: string) => void;
+  /**
+   * Opens Move or Relink Project. The card offers it only while the
+   * checkout is missing from disk; the project's menu offers it always.
+   */
+  onMoveProject?: (directory: MoveProjectTarget, returnFocus?: HTMLElement | null) => void;
   /**
    * Opens a forge page; the OS browser by default. The card links the
    * project's repository and, for a fork, its upstream, except in a window
@@ -263,6 +270,9 @@ export function ProjectHeaderCard(props: {
   useEffect(() => () => window.clearTimeout(copiedTimer.current), []);
   // A peer's project with no checkout here: no path, no local row.
   const unconfigured = directory.localAvailability === "unconfigured";
+  // The checkout this machine had is gone: peers still start threads, the
+  // local row would fail, and the way forward is Move or Relink….
+  const missing = !unconfigured && directory.gitStatus?.directoryMissing === true;
   const path = unconfigured ? undefined : directory.path;
   // A remote window's path is on the peer: the local home must not shorten it.
   const displayPath = path
@@ -279,7 +289,8 @@ export function ProjectHeaderCard(props: {
     ? rankProjectCardPeers(options.peers, options.threads)
     : { peers: [], more: false };
   const showMore = more && Boolean(options.onOtherMachines);
-  const canReveal = Boolean(path && options.revealLabel && options.onReveal);
+  const canReveal = Boolean(path && !missing && options.revealLabel && options.onReveal);
+  const canMove = missing && directory.kind === "directory" && Boolean(options.onMoveProject);
   const openForgeLink = options.remoteMachineLabel
     ? undefined
     : options.onOpenForgeLink ?? openExternalUrl;
@@ -297,15 +308,16 @@ export function ProjectHeaderCard(props: {
   return (
     <>
       <div className="pr-status-card__header">
-        <span className="pr-status-card__eyebrow">
+        <span className={`pr-status-card__eyebrow${missing ? " project-card__eyebrow--missing" : ""}`}>
           {options.remoteMachineLabel ? `Project on ${options.remoteMachineLabel}` : "Project"}
+          {missing ? " · Missing folder" : null}
         </span>
       </div>
       <div className="pr-status-card__title">
         {formatDirectoryDisplayLabel(directory) ?? directory.label}
       </div>
       {parts && displayPath ? (
-        <div className="project-card__path">
+        <div className={`project-card__path${missing ? " project-card__path--missing" : ""}`}>
           <span className="project-card__path-head" aria-hidden="true">{parts.head}</span>
           <span className="project-card__path-tail" aria-hidden="true">{parts.tail}</span>
           <span className="pr-status-card__branch-full">{displayPath}</span>
@@ -335,6 +347,12 @@ export function ProjectHeaderCard(props: {
           </span>
         </div>
       ) : null}
+      {missing ? (
+        <div className="project-card__missing">
+          The folder isn't on {options.remoteMachineLabel ?? "this machine"} anymore.
+          {peers.length > 0 ? " Threads on other machines can still start here." : null}
+        </div>
+      ) : null}
       {unconfigured ? (
         <div className="project-card__caption">
           Not set up on this machine. Start a thread on a machine that has it, or use Add Directory to connect it here.
@@ -345,6 +363,20 @@ export function ProjectHeaderCard(props: {
           menu, and new threads from the header's + and its machine menu. */}
       {path ? (
         <div className="project-card__actions" aria-hidden="true">
+          {canMove ? (
+            <button
+              type="button"
+              tabIndex={-1}
+              className="pr-status-card__action project-card__action project-card__action--relink"
+              onClick={() => {
+                onDone();
+                options.onMoveProject?.(directory, props.trigger);
+              }}
+            >
+              <HandoffIcon size={13} />
+              Move or Relink…
+            </button>
+          ) : null}
           {canReveal ? (
             <button
               type="button"
@@ -388,59 +420,61 @@ export function ProjectHeaderCard(props: {
           }}
         />
       ) : null}
-      <div className="project-card__section" aria-hidden="true">
-        <span className="pr-status-card__section-title project-card__section-title">
-          New thread on
-        </span>
-        {unconfigured ? null : (
-          <button
-            type="button"
-            tabIndex={-1}
-            className="project-card__target"
-            onClick={() => {
-              onDone();
-              options.onStartLocal(directory);
-            }}
-          >
-            <NewThreadIcon size={14} />
-            <span className="project-card__target-name">{options.localLabel}</span>
-            {options.localDetail ? (
-              <span className="project-card__target-state">{options.localDetail}</span>
-            ) : null}
-          </button>
-        )}
-        {peers.map((peer) => (
-          <button
-            key={peer.instanceId}
-            type="button"
-            tabIndex={-1}
-            className="project-card__target"
-            title={peer.shortLabel ? peer.label : undefined}
-            onClick={() => {
-              onDone();
-              options.onStartOnPeer?.(peer.instanceId, directory);
-            }}
-          >
-            <span className="project-card__target-dot" aria-hidden="true" />
-            <span className="project-card__target-name">{peer.shortLabel ?? peer.label}</span>
-          </button>
-        ))}
-        {showMore ? (
-          <button
-            type="button"
-            tabIndex={-1}
-            className="project-card__target project-card__target--more"
-            onClick={(event) => {
-              const anchor = event.currentTarget;
-              options.onOtherMachines?.(directory, anchor, props.trigger);
-              onDone();
-            }}
-          >
-            <span className="project-card__target-dot project-card__target-dot--spacer" aria-hidden="true" />
-            <span className="project-card__target-name">Other machines…</span>
-          </button>
-        ) : null}
-      </div>
+      {missing && peers.length === 0 && !showMore ? null : (
+        <div className="project-card__section" aria-hidden="true">
+          <span className="pr-status-card__section-title project-card__section-title">
+            New thread on
+          </span>
+          {unconfigured || missing ? null : (
+            <button
+              type="button"
+              tabIndex={-1}
+              className="project-card__target"
+              onClick={() => {
+                onDone();
+                options.onStartLocal(directory);
+              }}
+            >
+              <NewThreadIcon size={14} />
+              <span className="project-card__target-name">{options.localLabel}</span>
+              {options.localDetail ? (
+                <span className="project-card__target-state">{options.localDetail}</span>
+              ) : null}
+            </button>
+          )}
+          {peers.map((peer) => (
+            <button
+              key={peer.instanceId}
+              type="button"
+              tabIndex={-1}
+              className="project-card__target"
+              title={peer.shortLabel ? peer.label : undefined}
+              onClick={() => {
+                onDone();
+                options.onStartOnPeer?.(peer.instanceId, directory);
+              }}
+            >
+              <span className="project-card__target-dot" aria-hidden="true" />
+              <span className="project-card__target-name">{peer.shortLabel ?? peer.label}</span>
+            </button>
+          ))}
+          {showMore ? (
+            <button
+              type="button"
+              tabIndex={-1}
+              className="project-card__target project-card__target--more"
+              onClick={(event) => {
+                const anchor = event.currentTarget;
+                options.onOtherMachines?.(directory, anchor, props.trigger);
+                onDone();
+              }}
+            >
+              <span className="project-card__target-dot project-card__target-dot--spacer" aria-hidden="true" />
+              <span className="project-card__target-name">Other machines…</span>
+            </button>
+          ) : null}
+        </div>
+      )}
     </>
   );
 }

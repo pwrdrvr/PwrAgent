@@ -70,10 +70,14 @@ function schemaAtV80(db: StateDb): { sha256: string; objects: number; userVersio
   // subthread lookup indexes, pin mount tokens, lifetime automation cost,
   // transcript accounting indexes, pending ACP compaction storage, Factory
   // workflow tables (review coverage verdicts too), the active merge-hold
-  // lookup, active notice protection, Factory owner device name, and turn routing.
+  // lookup, active notice protection, Factory owner device name, turn routing, and automation savings.
   // Restore the v80 SQL for the indexes replaced by v83 and v84.
   const compared = rows.filter(row =>
     row.tbl_name !== "owner_jobs"
+    && row.tbl_name !== "automation_savings"
+    && row.tbl_name !== "automation_savings_usage"
+    && row.name !== "automation_runs_completed"
+    && row.name !== "automation_dreaming_schedule"
     && row.tbl_name !== "turn_routing_rules"
     && row.tbl_name !== "turn_routing_receipts"
     && row.tbl_name !== "factory_admission"
@@ -95,6 +99,9 @@ function schemaAtV80(db: StateDb): { sha256: string; objects: number; userVersio
     && row.tbl_name !== "factory_work_item_dag_edges"
     && row.name !== "idx_thread_dependencies_merge_holds"
     && row.tbl_name !== "openai_decision_versions"
+    && row.tbl_name !== "workflow_graph_versions"
+    && row.tbl_name !== "workflow_graph_runs"
+    && row.tbl_name !== "workflow_graph_steps"
     && row.tbl_name !== "script_versions"
     && row.tbl_name !== "script_kv"
     && row.tbl_name !== "script_runs"
@@ -259,6 +266,8 @@ it("binds desktop adapters and state compatibility exports to one portable imple
 // These are old profile shapes already supported by the versioned ladder.
 // SQLite's schema, rather than a list of expected columns, is the oracle.
 const upgrades = [
+  { version: CURRENT_STATE_DB_USER_VERSION, sql: "DROP TABLE automation_savings; DROP VIEW automation_savings_usage; DROP INDEX automation_runs_completed; DROP INDEX automation_dreaming_schedule; ALTER TABLE factory_workflow_runs DROP COLUMN turn_ids_json" },
+  { version: CURRENT_STATE_DB_USER_VERSION, sql: "DROP TABLE workflow_graph_versions; DROP TABLE workflow_graph_runs; DROP TABLE workflow_graph_steps" },
   { version: CURRENT_STATE_DB_USER_VERSION, sql: "DROP TABLE script_versions; DROP TABLE script_kv; DROP TABLE script_runs" },
   { version: 70, sql: "ALTER TABLE thread_usage_lines DROP COLUMN account_key" },
   { version: 72, sql: "ALTER TABLE thread_todos DROP COLUMN items_json" },

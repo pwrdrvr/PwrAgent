@@ -626,4 +626,206 @@ describe("registry facades and reads", () => {
       await registry.close();
     }
   });
+
+  it("evicts all backend thread list caches (including ACP) and advances archive workspace revision on invalidateAllThreadListCaches", async () => {
+    const registry = registryFixture();
+    try {
+      const archiveCoordinator = registryModules(registry).threadArchiveCoordinator;
+      const advanceSpy = vi.spyOn(archiveCoordinator, "advanceArchiveWorkspaceRevision");
+      const invalidateReadsSpy = vi.spyOn(archiveCoordinator, "invalidateArchiveCleanupReads");
+      const cache = (registry as unknown as { threadListCache: Map<string, unknown> }).threadListCache;
+      cache.set("codex:active", { fetchedAt: Date.now(), threads: [] });
+      cache.set("acp:antigravity:active", { fetchedAt: Date.now(), threads: [] });
+
+      registry.invalidateAllThreadListCaches();
+
+      expect(cache.size).toBe(0);
+      expect(advanceSpy).toHaveBeenCalledTimes(1);
+      expect(invalidateReadsSpy).toHaveBeenCalledWith(undefined, undefined, true);
+    } finally {
+      await registry.close();
+    }
+  });
+});
+
+describe("relinkMovedMainCheckoutThread", () => {
+  it("enforces lock, active turn, Claude movability, and ACP handoff guards", async () => {
+    const idleQueueHost = {
+      threadStarts: { hasPending: () => false },
+      threadTurnQueue: {
+        hasDispatchInFlight: () => false,
+        scheduleThreadDrain: () => {},
+      },
+    };
+    const lockedService = workspaceService({
+      host: {
+        ...idleQueueHost,
+        assertThreadNotLocked: async () => { throw new Error("Thread is locked"); },
+        assertThreadNotHandingOff: () => {},
+        threadHasActiveTurn: () => false,
+      },
+    });
+    await expect(
+      lockedService.relinkMovedMainCheckoutThread({
+        backend: "codex",
+        threadId: "t-locked",
+        targetPath: "/contrived/new",
+      }),
+    ).rejects.toThrow("Thread is locked");
+
+    const activeService = workspaceService({
+      host: {
+        ...idleQueueHost,
+        assertThreadNotLocked: async () => {},
+        assertThreadNotHandingOff: () => {},
+        threadHasActiveTurn: () => true,
+      },
+    });
+    await expect(
+      activeService.relinkMovedMainCheckoutThread({
+        backend: "codex",
+        threadId: "t-active",
+        targetPath: "/contrived/new",
+      }),
+    ).rejects.toThrow(/turn is in progress/i);
+
+    const claudeService = workspaceService({
+      providers: {
+        claude: {
+          assertWorkspaceMovable: () => { throw new Error("Claude session busy"); },
+        },
+      },
+      host: {
+        ...idleQueueHost,
+        assertThreadNotLocked: async () => {},
+        assertThreadNotHandingOff: () => {},
+        threadHasActiveTurn: () => false,
+      },
+    });
+    await expect(
+      claudeService.relinkMovedMainCheckoutThread({
+        backend: "claude",
+        threadId: "t-claude",
+        targetPath: "/contrived/new",
+      }),
+    ).rejects.toThrow("Claude session busy");
+
+    const acpService = workspaceService({
+      providers: {
+        acp: {
+          hasActiveTurn: () => true,
+        },
+      },
+      host: {
+        ...idleQueueHost,
+        assertThreadNotLocked: async () => {},
+        assertThreadNotHandingOff: () => {},
+        threadHasActiveTurn: () => false,
+      },
+    });
+    const acpGuardSpy = vi
+      .spyOn(acpService as unknown as { assertAcpWorkspaceHandoffAllowed: (arg: unknown) => Promise<void> }, "assertAcpWorkspaceHandoffAllowed")
+      .mockRejectedValueOnce(new Error("ACP workspace move blocked"));
+    await expect(
+      acpService.relinkMovedMainCheckoutThread({
+        backend: "acp:antigravity",
+        threadId: "t-acp",
+        targetPath: "/contrived/new",
+      }),
+    ).rejects.toThrow("ACP workspace move blocked");
+    expect(acpGuardSpy).toHaveBeenCalledWith({ backend: "acp:antigravity", threadId: "t-acp" });
+  });
+
+  it("updates linked directory, provider CWD, git branch metadata, and ACP session state, and warns cleanly when CWD sync fails", async () => {
+    const replaceWorkspaceLinkedDirectory = vi.fn(async () => {});
+    const updateThreadGitBranchMetadata = vi.fn(async () => {});
+    const service = workspaceService({
+      providers: {
+        claude: {
+          assertWorkspaceMovable: () => {},
+        },
+      },
+      host: {
+        threadStarts: { hasPending: () => false },
+        threadTurnQueue: {
+          hasDispatchInFlight: () => false,
+          scheduleThreadDrain: () => {},
+        },
+        assertThreadNotLocked: async () => {},
+        assertThreadNotHandingOff: () => {},
+        threadHasActiveTurn: () => false,
+        replaceWorkspaceLinkedDirectory,
+        updateThreadGitBranchMetadata,
+      },
+    });
+    const updateCwdSpy = vi
+      .spyOn(service as unknown as { updateThreadWorkspaceCwd: (arg: unknown) => Promise<void> }, "updateThreadWorkspaceCwd")
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("codex offline"))
+      .mockRejectedValueOnce(new Error("claude move failed"))
+      .mockResolvedValueOnce(undefined);
+    const acpGuardSpy = vi
+      .spyOn(service as unknown as { assertAcpWorkspaceHandoffAllowed: (arg: unknown) => Promise<void> }, "assertAcpWorkspaceHandoffAllowed")
+      .mockResolvedValue(undefined);
+    const acpUpdateSpy = vi
+      .spyOn(service as unknown as { updateAcpSessionWorkspaceAfterHandoff: (arg: unknown) => void }, "updateAcpSessionWorkspaceAfterHandoff")
+      .mockImplementation(() => {});
+
+    // 1. Codex happy path
+    const codexOk = await service.relinkMovedMainCheckoutThread({
+      backend: "codex",
+      threadId: "t-codex-ok",
+      targetPath: "/contrived/new/Repo",
+    });
+    expect(codexOk.warnings).toEqual([]);
+    expect(replaceWorkspaceLinkedDirectory).toHaveBeenCalledWith(expect.objectContaining({
+      backend: "codex",
+      threadId: "t-codex-ok",
+      directory: expect.objectContaining({ kind: "local", path: "/contrived/new/Repo", label: "Repo" }),
+    }));
+    expect(updateCwdSpy).toHaveBeenCalledWith(expect.objectContaining({
+      backend: "codex",
+      threadId: "t-codex-ok",
+      cwd: "/contrived/new/Repo",
+    }));
+    expect(updateThreadGitBranchMetadata).toHaveBeenCalledWith(expect.objectContaining({
+      backend: "codex",
+      threadId: "t-codex-ok",
+    }));
+
+    // 2. Codex CWD sync failure falls back to warning without dropping metadata update
+    const codexWarn = await service.relinkMovedMainCheckoutThread({
+      backend: "codex",
+      threadId: "t-codex-warn",
+      targetPath: "/contrived/new/Repo",
+    });
+    expect(codexWarn.warnings).toHaveLength(1);
+    expect(updateThreadGitBranchMetadata).toHaveBeenCalledWith(expect.objectContaining({
+      backend: "codex",
+      threadId: "t-codex-warn",
+    }));
+
+    // 3. Claude CWD sync failure surfaces Claude-specific warning
+    const claudeWarn = await service.relinkMovedMainCheckoutThread({
+      backend: "claude",
+      threadId: "t-claude-warn",
+      targetPath: "/contrived/new/Repo",
+    });
+    expect(claudeWarn.warnings).toHaveLength(1);
+    expect(claudeWarn.warnings[0]).not.toBe(codexWarn.warnings[0]);
+
+    // 4. ACP happy path invokes ACP handoff guard + session workspace updater
+    const acpOk = await service.relinkMovedMainCheckoutThread({
+      backend: "acp:antigravity",
+      threadId: "t-acp-ok",
+      targetPath: "/contrived/new/Repo",
+    });
+    expect(acpOk.warnings).toEqual([]);
+    expect(acpGuardSpy).toHaveBeenCalledWith({ backend: "acp:antigravity", threadId: "t-acp-ok" });
+    expect(acpUpdateSpy).toHaveBeenCalledWith({
+      backend: "acp:antigravity",
+      threadId: "t-acp-ok",
+      cwd: "/contrived/new/Repo",
+    });
+  });
 });

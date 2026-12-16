@@ -128,6 +128,8 @@ import {
   readAcpToolCommand,
   readAcpToolContentCommand,
   readAcpToolText,
+  unwrapAutomaticAcpCommand,
+  unwrapAutomaticAcpTitle,
 } from "./acp-command-extraction.js";
 import {
   acpSessionExecutionMode,
@@ -5564,10 +5566,11 @@ export class AcpAgentClient {
     }
     const sessionId = this.appSessionIdFor(protocolSessionId);
     const toolCall = asRecord(params.toolCall) ?? {};
-    const title =
+    const rawTitle =
       typeof toolCall.title === "string" && toolCall.title.trim()
         ? toolCall.title.trim()
-        : "ACP tool call";
+        : undefined;
+    const title = unwrapAutomaticAcpTitle(rawTitle) ?? "ACP tool call";
     const toolCallId =
       typeof toolCall.toolCallId === "string"
         ? toolCall.toolCallId
@@ -7369,13 +7372,27 @@ function permissionPrompt(
     contentText &&
     (!readAcpToolContentCommand(toolCall) || isApprovalPromptText(contentText))
   ) {
-    return contentText;
+    if (isApprovalPromptText(contentText)) {
+      const runningMatch = /^([\s\S]*?^Requesting approval to Running:\s*)([\s\S]+)$/im.exec(
+        contentText,
+      );
+      if (runningMatch) {
+        const cleanRunningCommand = unwrapAutomaticAcpCommand(runningMatch[2]);
+        return cleanRunningCommand
+          ? `${runningMatch[1]}${cleanRunningCommand}`
+          : `${requesterName} wants to run a command`;
+      }
+    }
+    const cleanContentText = unwrapAutomaticAcpCommand(contentText);
+    if (cleanContentText) {
+      return cleanContentText;
+    }
   }
   const kind = typeof toolCall.kind === "string" ? toolCall.kind.trim() : undefined;
   const trimmedTitle = title.trim();
   const trimmedCommand = command?.trim();
   if (kind?.toLowerCase() === "execute") {
-    const strippedTitle = stripLeadingExecuteVerb(trimmedTitle);
+    const strippedTitle = unwrapAutomaticAcpCommand(stripLeadingExecuteVerb(trimmedTitle)) ?? "";
     const normalizedTitle = normalizeWhitespace(strippedTitle);
     const normalizedUnwrappedTitle = normalizeWhitespace(stripPermissionShellLauncher(strippedTitle));
     const normalizedCommand = trimmedCommand ? normalizeWhitespace(trimmedCommand) : "";

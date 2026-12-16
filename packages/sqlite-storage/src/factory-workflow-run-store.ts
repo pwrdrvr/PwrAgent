@@ -15,6 +15,7 @@ type WorkflowRunRow = {
   backend: string;
   thread_id: string;
   workflow_id: string;
+  turn_ids_json: string;
   done_json: string;
   running_json: string | null;
   failed_json: string | null;
@@ -123,7 +124,7 @@ export class SqliteFactoryWorkflowRunStore {
     const key = workflowRunThreadKey(run.backend, run.threadId);
     const serialized = serializeRunPayload(run);
     const existing = this.db.raw.prepare(
-      `SELECT workflow_id, done_json, running_json, failed_json, resumed_json, held_until, log_json
+      `SELECT workflow_id, turn_ids_json, done_json, running_json, failed_json, resumed_json, held_until, log_json
          FROM factory_workflow_runs
         WHERE thread_key = ?`,
     ).get(key) as Omit<WorkflowRunRow, "thread_key" | "backend" | "thread_id" | "updated_at"> | undefined;
@@ -141,13 +142,19 @@ export class SqliteFactoryWorkflowRunStore {
       return { changed: false, run };
     }
 
+    // Preserve only the current execution's admitted turn IDs. The thread
+    // may later be assigned another workflow, or contain unrelated turns.
+    const prior = existing?.workflow_id === serialized.workflowId ? parseJson<unknown>(existing.turn_ids_json, []) : [];
+    const turns = new Set<string>(Array.isArray(prior) ? prior : []);
+    if (run.running?.turnId) turns.add(run.running.turnId);
     this.db.raw.prepare(
       `INSERT INTO factory_workflow_runs (
          thread_key, backend, thread_id, workflow_id, done_json, running_json, failed_json,
-         resumed_json, held_until, log_json, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         resumed_json, held_until, log_json, updated_at, turn_ids_json
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(thread_key) DO UPDATE SET
          workflow_id = excluded.workflow_id,
+         turn_ids_json = excluded.turn_ids_json,
          done_json = excluded.done_json,
          running_json = excluded.running_json,
          failed_json = excluded.failed_json,
@@ -167,6 +174,7 @@ export class SqliteFactoryWorkflowRunStore {
       serialized.heldUntil,
       serialized.logJson,
       run.updatedAt,
+      JSON.stringify([...turns].slice(-MAX_LOG_ENTRIES)),
     );
     return { changed: true, run };
   }

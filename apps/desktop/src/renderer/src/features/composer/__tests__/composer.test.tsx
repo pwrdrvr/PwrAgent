@@ -97,6 +97,8 @@ import {
 } from "../../../test/model-catalog";
 import { settleFakeTimers } from "../../../test/settle-fake-timers";
 import { REMOTE_NATIVE_PICKER_TOOLTIP } from "../native-picker-boundary";
+import type { AppNoticeToastNotice } from "../../notifications/AppNoticeToast";
+import { ProjectFolderActionsContext } from "../../navigation/useProjectMove";
 import { useComposerDraftStore } from "../useComposerDraftStore";
 import { useDurableComposerDraftStore } from "../useDurableComposerDraftStore";
 import { useNavigationLaunchpadConfiguration } from "../../../lib/useNavigationLaunchpadConfiguration";
@@ -2521,8 +2523,9 @@ describe("Composer", () => {
     );
     expect(pill.getAttribute("aria-label")?.endsWith(`, ${label}`)).toBe(active);
     const panel = openModelSettings();
-    expect(within(panel).getByRole("radio", { name: label })).toHaveAttribute("aria-checked", "true");
-    expect(within(panel).getByRole("radio", { name: "Ultrafast" })).toHaveAccessibleDescription(
+    const bolts = within(panel).getByRole("group", { name: "Speed" });
+    expect(within(bolts).queryByRole("button", { pressed: true })?.getAttribute("aria-label")).toBe(active ? label : undefined);
+    expect(within(bolts).getByRole("button", { name: "Ultrafast" })).toHaveAccessibleDescription(
       "The fastest tier this model offers",
     );
   });
@@ -18782,7 +18785,7 @@ describe("Composer", () => {
     });
   });
 
-  it("hides Fast controls when the profile prohibits Codex Fast mode", () => {
+  it("explains the disabled Fast bolt when the profile prohibits Codex Fast mode", () => {
     render(
       <Composer
         backends={[
@@ -18816,6 +18819,10 @@ describe("Composer", () => {
 
     expect(modelSettingsPill()).not.toHaveAttribute("data-speed", "fast");
     expect(speedChoices()).toEqual([]);
+    const bolt = within(openModelSettings()).getByRole("button", { name: "Fast" });
+    expect(bolt).toHaveAttribute("aria-disabled", "true");
+    expect(bolt).toHaveAttribute("aria-pressed", "false");
+    expect(bolt).toHaveAttribute("data-tooltip", "Fast mode is off in Settings → Models.");
   });
 
   it("routes slash review to startReview instead of startTurn", async () => {
@@ -22305,6 +22312,41 @@ describe("Composer", () => {
     expect(startTurn).not.toHaveBeenCalled();
   });
 
+  it.each(["standard", "daybreakBlue"] as const)("offers a reset for stale %s without starting inference", (cyberAccessProgram) => {
+    const onSetThreadModelSettings = vi.fn();
+    render(<Composer skills={[]} backends={[backendSummary("codex", { models: [{ id: "sol", current: true }] })]}
+      onSetThreadModelSettings={onSetThreadModelSettings}
+      thread={{ id: "lost", title: "Lost catalog", titleSource: "explicit", source: "codex", model: "sol",
+        cyberAccessProgram, linkedDirectories: [], inbox: { inInbox: false } }} />);
+    fireEvent.change(screen.getByLabelText("Reply"), { target: { value: "Hello" } });
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Reset to automatic" }));
+    expect(onSetThreadModelSettings).toHaveBeenCalledExactlyOnceWith({ cyberAccessProgram: undefined });
+  });
+
+  it("keeps /lock and /goal local while a retired Daybreak alias blocks model turns", async () => {
+    const startTurn = vi.fn();
+    const onLockThread = vi.fn(async () => undefined);
+    const readThreadGoal = vi.fn(async () => ({ supported: true, goal: null }));
+    render(<Composer skills={[]} backends={[backendSummary("codex")]} onLockThread={onLockThread}
+      desktopApi={{ startTurn, readThreadGoal, onAgentEvent: () => () => undefined }}
+      thread={{ id: "thread-alias", title: "Alias", titleSource: "explicit", source: "codex",
+        model: "gpt-daybreak-blue-latest", linkedDirectories: [], inbox: { inInbox: false } }} />);
+    const textarea = screen.getByLabelText("Reply");
+    fireEvent.change(textarea, { target: { value: "Message" } });
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    fireEvent.change(textarea, { target: { value: "/lock hold" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(onLockThread).toHaveBeenCalledWith("hold"));
+    await waitFor(() => expect(textarea).toHaveValue(""));
+    readThreadGoal.mockClear();
+    fireEvent.change(textarea, { target: { value: "/goal" } });
+    fireEvent.click(screen.getByRole("button", { name: "Show goal" }));
+    await waitFor(() => expect(readThreadGoal).toHaveBeenCalledWith("thread-alias"));
+    expect(startTurn).not.toHaveBeenCalled();
+    expect(screen.getByText(/then turn on Daybreak Blue/)).toBeInTheDocument();
+  });
+
   it("locks the thread from /lock with the rest of the line as its note", async () => {
     const onLockThread = vi.fn(async () => undefined);
     const startTurn = vi.fn(async () => ({
@@ -24674,6 +24716,127 @@ describe("Composer", () => {
     });
   });
 
+  // A checkout gone from disk used to raise "Branches unavailable" with Git's
+  // `cannot change to …` line. The notice must name the folder and offer the
+  // way forward instead, and never repeat the raw Git error.
+  // The window provides Move or Relink through context; a caller may pass it.
+  it.each(["prop", "window context"] as const)("raises a missing-folder notice with Move or Relink instead of Git's error (%s)", async (source) => {
+    const onShowNotice = vi.fn();
+    const onMoveProject = vi.fn();
+    const directory: NavigationDirectorySummary = {
+      key: "directory:/repo/lab",
+      kind: "directory",
+      label: "PwrSuiteLab",
+      path: "/repo/lab",
+      threadKeys: [],
+      needsAttentionCount: 0,
+      gitStatus: {
+        syncState: "status-unavailable",
+        directoryMissing: true,
+        statusUnavailableReason: "fatal: cannot change to '/repo/lab': No such file or directory",
+      },
+    };
+    const composer = (
+      <Composer
+        backends={[backendSummary("codex")]}
+        directory={directory}
+        launchpad={{
+          directoryKey: directory.key,
+          directoryKind: "directory",
+          directoryLabel: "PwrSuiteLab",
+          directoryPath: "/repo/lab",
+          backend: "codex",
+          executionMode: "default",
+          prompt: "",
+          workMode: "local",
+          createdAt: 1,
+          updatedAt: 1,
+        }}
+        onMoveProject={source === "prop" ? onMoveProject : undefined}
+        onShowNotice={onShowNotice}
+        skills={[]}
+      />
+    );
+    render(source === "prop" ? composer : (
+      <ProjectFolderActionsContext.Provider value={{ onMoveProject }}>
+        {composer}
+      </ProjectFolderActionsContext.Provider>
+    ));
+
+    await waitFor(() => expect(onShowNotice).toHaveBeenCalled());
+    const notices = onShowNotice.mock.calls.map(([notice]) => notice as AppNoticeToastNotice);
+    expect(notices.some((notice) => notice.title === "Branches unavailable")).toBe(false);
+    expect(JSON.stringify(notices)).not.toContain("cannot change to");
+    const notice = notices.find((candidate) => candidate.title === "Folder not found");
+    expect(notice).toMatchObject({
+      autoDismiss: false,
+      revealOnArrival: true,
+      message: "PwrSuiteLab isn't at /repo/lab anymore.",
+      tone: "warning",
+    });
+    expect(notice?.actions?.map((action) => action.label)).toEqual(["Move or Relink…"]);
+    notice?.actions?.[0]?.onClick();
+    expect(onMoveProject).toHaveBeenCalledWith(expect.objectContaining({ key: directory.key, path: "/repo/lab" }));
+  });
+
+  it("tells same-named referenced folders apart and marks a missing one", async () => {
+    const pwrdrvr: NavigationDirectorySummary = {
+      key: "directory:/src/pwrdrvr/PwrSuiteLab",
+      kind: "directory",
+      label: "PwrSuiteLab",
+      path: "/src/pwrdrvr/PwrSuiteLab",
+      threadKeys: [],
+      needsAttentionCount: 0,
+    };
+    const github: NavigationDirectorySummary = {
+      key: "directory:/src/github/PwrSuiteLab",
+      kind: "directory",
+      label: "PwrSuiteLab",
+      path: "/src/github/PwrSuiteLab",
+      threadKeys: [],
+      needsAttentionCount: 0,
+      gitStatus: { syncState: "status-unavailable", directoryMissing: true },
+    };
+    const draftStore = createComposerDraftStore();
+    draftStore.set(buildThreadComposerScopeKey("codex", "thread-same-names"), {
+      ...hydrateComposerDraft(
+        `compare ${buildDirectoryReferenceMarkdown({ label: "PwrSuiteLab", path: pwrdrvr.path! })}`
+          + ` with ${buildDirectoryReferenceMarkdown({ label: "PwrSuiteLab", path: github.path! })}`,
+        [],
+        undefined,
+        undefined,
+      ),
+      imageAttachments: [],
+    });
+    render(
+      <Composer
+        backends={[backendSummary("codex")]}
+        directories={[pwrdrvr, github]}
+        draftStore={draftStore}
+        skills={[]}
+        thread={{
+          id: "thread-same-names",
+          title: "Same names",
+          titleSource: "explicit",
+          source: "codex",
+          executionMode: "default",
+          linkedDirectories: [],
+          inbox: { inInbox: false },
+        }}
+      />,
+    );
+    await act(async () => undefined);
+    const group = await screen.findByRole("group", { name: "Referenced folders" });
+    const pills = within(group).getAllByRole("button");
+    expect(pills.map((pill) => pill.getAttribute("aria-label"))).toEqual([
+      "PwrSuiteLab pwrdrvr",
+      "PwrSuiteLab github, folder missing",
+    ]);
+    expect(pills.map((pill) => pill.textContent)).toEqual(["PwrSuiteLab pwrdrvr", "PwrSuiteLab github"]);
+    expect(pills[0]).not.toHaveAttribute("data-missing");
+    expect(pills[1]).toHaveAttribute("data-missing");
+  });
+
   it("shows recency, current, and in-use metadata in the branch picker and filters by query", () => {
     const nowSeconds = Math.floor(Date.now() / 1000);
     render(
@@ -25055,6 +25218,76 @@ describe("Composer", () => {
       direction: "worktree-to-local", sourcePath: worktreePath, approvedLockReason: lockReason,
     })));
     expect(readThreadWorktreeLock).toHaveBeenCalledWith(expect.objectContaining({ backend: "codex", threadId: "thread-1", worktreePath }));
+  });
+
+  it("offers the branches a shared worktree was on before when its branch moves out", async () => {
+    const worktreePath = "/repo/.worktrees/pwragent-feature";
+    const readThreadWorktreeLock = vi.fn(async () => ({ worktreePath, recentBranches: ["fix/other-thread"] }));
+    const onHandoffThreadWorkspace = vi.fn(async () => undefined);
+    render(<Composer
+      backends={[backendSummary("codex")]}
+      desktopApi={{ readThreadWorktreeLock }}
+      directory={{ key: "directory:/repo", kind: "directory", label: "PwrAgent", path: "/repo",
+        gitStatus: { currentBranch: "main", branches: ["main", "feature/handoff", "fix/other-thread", "zeta"] } }}
+      onHandoffThreadWorkspace={onHandoffThreadWorkspace}
+      skills={[]}
+      thread={{
+        id: "thread-1", title: "Worktree thread", titleSource: "explicit", source: "codex", executionMode: "default",
+        gitBranch: "feature/handoff", inbox: { inInbox: false },
+        linkedDirectories: [{ id: "dir-1", label: "PwrAgent", path: "/repo", worktreePath, kind: "worktree" }],
+      }}
+    />);
+    openWherePanel();
+    fireEvent.click(screen.getByRole("button", { name: "Handoff to New Worktree" }));
+    const dialog = screen.getByRole("dialog", { name: "Handoff to New Worktree" });
+    fireEvent.click(within(dialog).getByRole("radio", { name: /^Handoff Current Branch/ }));
+    const leaveOn = within(dialog).getByRole("button", { name: /^If another thread still uses this worktree, leave it on(?::|$)/ });
+    expect(leaveOn).toHaveAccessibleName("If another thread still uses this worktree, leave it on: Detached HEAD");
+    await waitFor(() => expect(readThreadWorktreeLock).toHaveBeenCalled());
+    fireEvent.click(leaveOn);
+    const readOptions = () => within(screen.getByRole("listbox", { name: "If another thread still uses this worktree, leave it on options" }))
+      .getAllByRole("option").map((option) => option.getAttribute("aria-label"));
+    // Detached HEAD, then where this worktree was before, then the rest; never the moving branch.
+    await waitFor(() => expect(readOptions().slice(0, 2)).toEqual(["Detached HEAD", "fix/other-thread"]));
+    const options = readOptions();
+    expect(options).not.toContain("feature/handoff");
+    expect(options).toContain("zeta");
+    fireEvent.click(screen.getByRole("option", { name: "fix/other-thread" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Handoff" }));
+    await waitFor(() => expect(onHandoffThreadWorkspace).toHaveBeenCalledWith(expect.objectContaining({
+      direction: "worktree-to-worktree", strategy: "move-branch", sourcePath: worktreePath, leaveSourceBranch: "fix/other-thread",
+    })));
+  });
+
+  it("offers a worktree created outside PwrAgent its previous branches without a lock prompt", async () => {
+    const worktreePath = "/repo/.worktrees/outside";
+    const readThreadWorktreeLock = vi.fn(async () => ({
+      worktreePath,
+      recentBranches: ["fix/other-thread"],
+      lock: { reason: "worktree-locked" as const, worktreePath, lockReason: "someone else" },
+    }));
+    render(<Composer
+      backends={[backendSummary("codex")]}
+      desktopApi={{ readThreadWorktreeLock }}
+      directory={{ key: "directory:/repo", kind: "directory", label: "PwrAgent", path: "/repo",
+        gitStatus: { currentBranch: "main", branches: ["main", "feature/handoff", "fix/other-thread"] } }}
+      onHandoffThreadWorkspace={vi.fn(async () => undefined)}
+      skills={[]}
+      thread={{
+        id: "thread-1", title: "Worktree thread", titleSource: "explicit", source: "codex", executionMode: "default",
+        gitBranch: "feature/handoff", inbox: { inInbox: false },
+        linkedDirectories: [{ id: "dir-1", label: "PwrAgent", path: "/repo", worktreePath, kind: "worktree", worktreeOwnership: "external" }],
+      }}
+    />);
+    openWherePanel();
+    fireEvent.click(screen.getByRole("button", { name: "Handoff to New Worktree" }));
+    const dialog = screen.getByRole("dialog", { name: "Handoff to New Worktree" });
+    fireEvent.click(within(dialog).getByRole("radio", { name: /^Handoff Current Branch/ }));
+    await waitFor(() => expect(readThreadWorktreeLock).toHaveBeenCalledWith(expect.objectContaining({ worktreePath })));
+    fireEvent.click(within(dialog).getByRole("button", { name: /^If another thread still uses this worktree, leave it on(?::|$)/ }));
+    await waitFor(() => expect(screen.getByRole("option", { name: "fix/other-thread" })).toBeInTheDocument());
+    // Nothing archives an outside worktree, so its lock is not the operator's question.
+    expect(within(dialog).queryByRole("group", { name: "Git has this worktree locked" })).toBeNull();
   });
 
   it("hands a Claude worktree thread to a new worktree", async () => {

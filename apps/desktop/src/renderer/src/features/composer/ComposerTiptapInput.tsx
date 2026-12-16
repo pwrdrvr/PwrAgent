@@ -130,6 +130,15 @@ type ComposerTiptapInputProps = {
     anchor: HTMLElement,
   ) => void;
   onSkillChipPointerLeave?: () => void;
+  /**
+   * The pointer entered an `@directory` chip; the host anchors its folder
+   * card to the chip, as it does the skill card.
+   */
+  onDirectoryChipPointerEnter?: (
+    reference: { path: string; label: string },
+    anchor: HTMLElement,
+  ) => void;
+  onDirectoryChipPointerLeave?: () => void;
   placeholder: string;
   resolveThreadLink?: (link: ThreadLinkRef) => ThreadChipMenuLink | undefined;
   selectionRequest?: {
@@ -248,7 +257,7 @@ const SkillMention = Mention.extend({
       return [
         "span",
         {
-          class: "chip thread-chip composer-tiptap-input__mention",
+          class: `chip thread-chip composer-tiptap-input__mention${path ? " tooltip-target" : ""}`,
           dir: "ltr",
           "data-type": "mention",
           "data-mention-kind": "thread",
@@ -350,7 +359,7 @@ const SkillMention = Mention.extend({
       const fullLabel =
         typeof node.attrs.description === "string" ? node.attrs.description : "";
       return ["span", {
-        class: "chip chip--instance composer-tiptap-input__mention",
+        class: "chip chip--instance composer-tiptap-input__mention tooltip-target",
         dir: "ltr",
         "data-type": "mention",
         "data-mention-kind": "instance",
@@ -380,8 +389,11 @@ const SkillMention = Mention.extend({
       return [
         "span",
         {
+          // A folder chip's tooltip is the host's enterable folder card
+          // (`onDirectoryChipPointerEnter`), so only a file chip opts into
+          // the plain data-tooltip layer.
           class: isFile
-            ? "chip file-chip composer-tiptap-input__mention"
+            ? `chip file-chip composer-tiptap-input__mention${tooltip ? " tooltip-target" : ""}`
             : "chip directory-chip composer-tiptap-input__mention",
           dir: "ltr",
           "data-type": "mention",
@@ -4609,9 +4621,10 @@ export const ComposerTiptapInput = forwardRef<
     );
   }, [editor, props.selectionRequest, readMode]);
 
-  // `$skill` chips are Tiptap DOM, so their hover is delegated from the editor
-  // root instead of wired per chip. `pointerover` and `pointerout` bubble; a
-  // move between one chip's own children is neither an enter nor a leave.
+  // `$skill` and `@directory` chips are Tiptap DOM, so their hover is
+  // delegated from the editor root instead of wired per chip. `pointerover`
+  // and `pointerout` bubble; a move between one chip's own children is
+  // neither an enter nor a leave.
   useEffect(() => {
     if (!editor) {
       return;
@@ -4621,6 +4634,30 @@ export const ComposerTiptapInput = forwardRef<
       target instanceof Element
         ? target.closest<HTMLElement>(".skill-chip.composer-tiptap-input__mention")
         : null;
+    const directoryChipAt = (target: EventTarget | null): HTMLElement | null =>
+      target instanceof Element
+        ? target.closest<HTMLElement>(".directory-chip.composer-tiptap-input__mention")
+        : null;
+    const onDirectoryPointerOver = (event: PointerEvent): void => {
+      const chip = directoryChipAt(event.target);
+      const path = chip?.getAttribute("data-skill-path");
+      if (!chip || !path || chip === directoryChipAt(event.relatedTarget)) {
+        return;
+      }
+      propsRef.current.onDirectoryChipPointerEnter?.(
+        { path, label: chip.getAttribute("data-skill-name") || path },
+        chip,
+      );
+    };
+    const onDirectoryPointerOut = (event: PointerEvent): void => {
+      const chip = directoryChipAt(event.target);
+      if (!chip || chip === directoryChipAt(event.relatedTarget)) {
+        return;
+      }
+      propsRef.current.onDirectoryChipPointerLeave?.();
+    };
+    root.addEventListener("pointerover", onDirectoryPointerOver);
+    root.addEventListener("pointerout", onDirectoryPointerOut);
     const onPointerOver = (event: PointerEvent): void => {
       const chip = skillChipAt(event.target);
       const name = chip?.getAttribute("data-skill-name");
@@ -4650,6 +4687,8 @@ export const ComposerTiptapInput = forwardRef<
     root.addEventListener("pointerover", onPointerOver);
     root.addEventListener("pointerout", onPointerOut);
     return () => {
+      root.removeEventListener("pointerover", onDirectoryPointerOver);
+      root.removeEventListener("pointerout", onDirectoryPointerOut);
       root.removeEventListener("pointerover", onPointerOver);
       root.removeEventListener("pointerout", onPointerOut);
     };

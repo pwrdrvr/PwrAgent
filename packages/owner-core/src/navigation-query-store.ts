@@ -1,3 +1,4 @@
+import { retainedPageBudgetDetail } from "@pwragent/shared/contracts/pwf3-domain";
 import { createHash, randomUUID } from "node:crypto";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { NavigationIdentity, NavigationQueryPage, NavigationQueryRequest, PrSummary } from "@pwragent/shared/contracts/navigation";
@@ -57,7 +58,7 @@ export type NavigationQueryErrorCode =
 export class NavigationQueryError extends Error {
   readonly code: NavigationQueryErrorCode;
 
-  constructor(code: NavigationQueryErrorCode, message: string) {
+  constructor(code: NavigationQueryErrorCode, message: string, readonly detail_code?: number) {
     // Electron serializes Error.message but drops custom fields such as code.
     super(`[${code}] ${message}`);
     this.name = "NavigationQueryError";
@@ -431,7 +432,7 @@ function fingerprintEntries(entries: NavigationQueryMaterialization["entries"], 
       leaf = { hash: createHash("sha256").update(json).digest("base64url"), bytes: Buffer.byteLength(json) };
     }
     bytes += leaf.bytes;
-    if (bytes > NAVIGATION_QUERY_MAX_RETAINED_BYTES) throw new NavigationQueryError("navigation_busy", "Navigation query exceeds the process retained-memory budget.");
+    if (bytes > NAVIGATION_QUERY_MAX_RETAINED_BYTES) throw new NavigationQueryError("navigation_busy", "Navigation query exceeds the process retained-memory budget.", retainedPageBudgetDetail);
     return leaf;
   });
   const tree = [level];
@@ -468,7 +469,7 @@ export function fingerprintNavigationMaterialization(materialization: Navigation
   const append = (value: string, bytes = Buffer.byteLength(value, "utf8")) => {
     retainedBytes += bytes;
     if (retainedBytes > NAVIGATION_QUERY_MAX_RETAINED_BYTES) {
-      throw new NavigationQueryError("navigation_busy", "Navigation query exceeds the process retained-memory budget.");
+      throw new NavigationQueryError("navigation_busy", "Navigation query exceeds the process retained-memory budget.", retainedPageBudgetDetail);
     }
     hash.update(value);
   };
@@ -752,7 +753,7 @@ export class NavigationQueryStore {
             attentionRevision,
           };
           if (generation.retainedBytes > NAVIGATION_QUERY_MAX_RETAINED_BYTES) {
-            throw new NavigationQueryError("navigation_busy", "Navigation query exceeds the process retained-memory budget.");
+            throw new NavigationQueryError("navigation_busy", "Navigation query exceeds the process retained-memory budget.", retainedPageBudgetDetail);
           }
           newCurrentKey = currentKey;
         }
@@ -996,7 +997,7 @@ export class NavigationQueryStore {
         }
       }
       const bytes = previous.bytes + memberBytes - previous.memberBytes + removedBytes - previous.removedBytes;
-      if (bytes > budget) throw new NavigationQueryError("navigation_busy", "Attention metadata exceeds its retained budget.");
+      if (bytes > budget) throw new NavigationQueryError("navigation_busy", "Attention metadata exceeds its retained budget.", retainedPageBudgetDetail);
       for (const [id, member] of patch.members) {
         if (member) previous.order.members.set(id, member);
         else previous.order.members.delete(id);
@@ -1044,7 +1045,7 @@ export class NavigationQueryStore {
     let removedBytes = 0;
     for (const id of order.removed?.keys() ?? []) removedBytes += attentionRemovalBytes(id);
     const bytes = 128 + memberBytes + removedBytes + serializedBytes([...remoteMembers]);
-    if (bytes > budget) throw new NavigationQueryError("navigation_busy", "Attention metadata exceeds its retained budget.");
+    if (bytes > budget) throw new NavigationQueryError("navigation_busy", "Attention metadata exceeds its retained budget.", retainedPageBudgetDetail);
     const view: AttentionView = { order, bytes, memberBytes, removedBytes, promoteOnTurnEnd, backend: request.backend,
       remoteMembers, indexToken, observedAt, overtaken, listed, pending: new Set(), latestBoundary: 0, revision: Symbol("attention-view") };
     this.attentionViews.set(key, view);
@@ -1240,6 +1241,7 @@ export class NavigationQueryStore {
       throw new NavigationQueryError(
         "navigation_busy",
         "Navigation query exceeds the process retained-memory budget.",
+        retainedPageBudgetDetail,
       );
     }
     this.generations.delete(generation.generation);

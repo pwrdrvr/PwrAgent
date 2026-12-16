@@ -206,11 +206,26 @@ const columnFit = {
   },
   async measure() {
     // Focus and resize are fitted on the next animation frame; xterm fits and
-    // redraws on the frames after. Read once all of them have run.
-    for (let frame = 0; frame < 4; frame += 1) {
-      await new Promise(requestAnimationFrame);
-    }
+    // redraws on the frames after. Read once all of them have run and a whole
+    // frame has passed with no fit write: a slow runner can spread a fit that
+    // re-measures (a terminal resize feeding the next run) past four frames.
     const column = document.querySelector<HTMLElement>(".thread-view__primary")!;
+    let writes = 0;
+    const settle = new MutationObserver((records) => { writes += records.length; });
+    settle.observe(column, {
+      attributes: true,
+      attributeFilter: ["data-column-fit", "data-terminal-maximized", "data-transcript-short", "style"],
+    });
+    for (let frame = 0; frame < 60; frame += 1) {
+      writes = 0;
+      await new Promise(requestAnimationFrame);
+      // Check once the frame's other rAF callbacks (a fit run registered
+      // after this one) and its resize observers have run, not from inside it.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      writes += settle.takeRecords().length;
+      if (writes === 0 && frame >= 3) break;
+    }
+    settle.disconnect();
     const transcript = rect(".transcript-panel")!;
     const composer = document.querySelector<HTMLElement>(".composer")!;
     const terminal = rect(".thread-terminal-panel:not([hidden])");

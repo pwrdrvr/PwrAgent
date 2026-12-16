@@ -1,3 +1,5 @@
+import { unwrapAutomaticTokenMiserCommand } from "@pwragent/shared/command-action-labels";
+
 const SECRET_FRAGMENT_PATTERN =
   /((?:--?)?(?:api[-_]?key|token|secret|password|authorization)(?:=|\s+))("[^"]*"|'[^']*'|\S+)/gi;
 const ASSIGNMENT_SECRET_PATTERN =
@@ -16,7 +18,9 @@ export function safeCommandTitle(command: string | undefined): string {
     return "Ran command";
   }
 
-  const stripped = command
+  const unwrapped = unwrapAutomaticTokenMiserCommand(command);
+  const source = unwrapped !== undefined ? unwrapped : command;
+  const stripped = source
     .replace(/^\/bin\/[a-z]+ -lc /, "")
     .replace(/^['"]|['"]$/g, "");
   const collapsed = redactCommandText(stripped);

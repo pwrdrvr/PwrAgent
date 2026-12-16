@@ -1,3 +1,4 @@
+import { threadCyberProgram } from "./codex-daybreak.js";
 import type {
   DirectoryLaunchpadOverlayState,
   DirectoryOverlayState,
@@ -8,6 +9,7 @@ import type {
   NavigationThreadSummary,
   NavigationLaunchpadDefaults,
   ProjectCheckoutGroup,
+  ProjectPathRedirect,
   ThreadOverlayState,
 } from "./contracts/navigation.js";
 import type { AutomationThreadSummary } from "./contracts/automations.js";
@@ -271,6 +273,7 @@ export function compactNavigationProviderRow(thread: AppServerThreadSummary): Ap
     gitBranch: thread.gitBranch, gitOriginUrl: thread.gitOriginUrl, observedGitBranch: thread.observedGitBranch,
     gitWorkingState: thread.gitWorkingState, executionMode: thread.executionMode, model: thread.model,
     serviceTier: thread.serviceTier, reasoningEffort: thread.reasoningEffort, fastMode: thread.fastMode,
+    cyberAccessProgram: thread.cyberAccessProgram,
     workspaceHandoff: thread.workspaceHandoff, codexNativeSubAgent: thread.codexNativeSubAgent,
     ...(thread.contextWindow ? { contextWindow: thread.contextWindow } : {}),
   };
@@ -345,6 +348,7 @@ export function materializeNavigationThreads(params: {
         : {}),
       serviceTier: overlay?.serviceTier ?? thread.serviceTier,
       fastMode: overlay?.fastMode ?? thread.fastMode,
+      cyberAccessProgram: threadCyberProgram(overlay, thread),
       tokenMiserEnabled: overlay?.tokenMiserEnabled,
       codexSkillProfile: overlay?.codexSkillProfile,
       monitorJobSuggestionsEnabled: overlay?.monitorJobSuggestionsEnabled,
@@ -409,6 +413,7 @@ export function buildNavigationSnapshot(params: {
    */
   directoryOverlayByKey?: Record<string, DirectoryOverlayState | undefined>;
   checkoutGroups?: readonly ProjectCheckoutGroup[];
+  pathRedirects?: readonly ProjectPathRedirect[];
   messagingBindingsByThreadKey?: Record<string, MessagingThreadBindingSummary[] | undefined>;
   automationsByThreadKey?: Record<string, AutomationThreadSummary | undefined>;
   overlayByThreadKey: Record<string, ThreadOverlayState | undefined>;
@@ -440,6 +445,7 @@ export function buildNavigationSnapshot(params: {
       gitStatusByKey: params.gitStatusByDirectoryKey,
       directoryOverlayByKey: params.directoryOverlayByKey,
       checkoutGroups: params.checkoutGroups,
+      pathRedirects: params.pathRedirects,
       workspaceRoots: params.workspaceRoots,
     }),
     launchpadDefaults: params.launchpadDefaults ?? {
@@ -631,6 +637,7 @@ export function serializeNavigationSnapshotForHash(params: {
       reasoningEffort: thread.reasoningEffort ?? null,
       serviceTier: thread.serviceTier ?? null,
       fastMode: thread.fastMode ?? null,
+      cyberAccessProgram: thread.cyberAccessProgram ?? null,
       tokenMiserEnabled: thread.tokenMiserEnabled ?? null,
       monitorJobSuggestionsEnabled: thread.monitorJobSuggestionsEnabled ?? null,
       jobMonitorCreationEnabled: thread.jobMonitorCreationEnabled ?? null,

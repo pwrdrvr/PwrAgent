@@ -101,8 +101,10 @@ describe("navigation boundary recovery", () => {
     expect(window.current.selectedItemKey).toBeUndefined();
   });
 
-  it.each(["inbox", "attention"] as const)("retains manual focus and %s unread policy", async (lens) => {
-    let population = snapshot();
+  it.each(["inbox", "attention"] as const)("retains manual focus and the %s unread rule", async (lens) => {
+    const other: NavigationThreadSummary = { ...thread(), id: "thread-two", title: "Other thread", updatedAt: 500,
+      inbox: { inInbox: false, lastSeenUpdatedAt: 500 } };
+    let population = snapshot([thread(), other]);
     const markThreadSeen = vi.fn<NonNullable<DesktopApi["markThreadSeen"]>>(async (request) => ({
       backend: request.backend, threadId: request.threadId, seenAt: Date.now(), seenUpdatedAt: request.seenUpdatedAt,
     }));
@@ -112,19 +114,22 @@ describe("navigation boundary recovery", () => {
       window.current.setBrowseMode(lens);
     });
     act(() => window.current.selectThread(window.current.selectedThread!));
-    if (lens === "inbox") await waitFor(() => expect(markThreadSeen).toHaveBeenCalled());
     window.remount();
     await waitFor(() => expect(window.current.selectedThread?.id).toBe("thread-one"));
-    markThreadSeen.mockClear();
-    population = snapshot([thread(2_000)]);
+    population = snapshot([thread(2_000), other]);
     await act(async () => { await window.current.refresh(); });
-    if (lens === "inbox") {
-      await waitFor(() => expect(markThreadSeen).toHaveBeenCalledWith({ backend: "codex", threadId: "thread-one", seenUpdatedAt: 2_000 }));
-    } else {
-      expect(window.current.browseMode).toBe("attention");
-      expect(markThreadSeen).not.toHaveBeenCalled();
-      expect(window.current.selectedThread?.inbox.inInbox).toBe(true);
-    }
+    expect(window.current.browseMode).toBe(lens);
+    // Still on the thread in every lens: nothing is written.
+    expect(markThreadSeen).not.toHaveBeenCalled();
+    expect(window.current.selectedThread?.inbox.inInbox).toBe(true);
+    // A lens switch is not leaving the thread.
+    act(() => window.current.setBrowseMode("inbox"));
+    await waitFor(() => expect(window.current.threads.some((row) => row.id === "thread-two")).toBe(true));
+    expect(markThreadSeen).not.toHaveBeenCalled();
+    // Leaving reads it, which only a manual focus does.
+    act(() => window.current.selectThread(window.current.threads.find((row) => row.id === "thread-two")!));
+    await waitFor(() => expect(markThreadSeen).toHaveBeenCalledWith({ backend: "codex", threadId: "thread-one", seenUpdatedAt: 2_000 }));
+    expect(markThreadSeen).toHaveBeenCalledTimes(1);
   });
 
   it("does not turn an automatic startup selection into manual focus on recovery", async () => {
@@ -139,21 +144,23 @@ describe("navigation boundary recovery", () => {
     expect(markThreadSeen).not.toHaveBeenCalled();
   });
 
-  it("does not repeat an already submitted seen write when recovery reads stale unread rows", async () => {
-    let population = snapshot([thread(2_000)]);
+  it("holds an opened unread thread across recovery and reads its newest revision once on departure", async () => {
+    const other: NavigationThreadSummary = { ...thread(), id: "thread-two", title: "Other thread", updatedAt: 500,
+      inbox: { inInbox: false, lastSeenUpdatedAt: 500 } };
+    let population = snapshot([thread(2_000), other]);
     const markThreadSeen = vi.fn<NonNullable<DesktopApi["markThreadSeen"]>>(async (request) => ({
       backend: request.backend, threadId: request.threadId, seenAt: Date.now(), seenUpdatedAt: request.seenUpdatedAt,
     }));
     const window = createWindow({ readPopulation: async () => population, markThreadSeen });
     await waitFor(() => expect(window.current.selectedThread?.id).toBe("thread-one"));
     act(() => window.current.selectThread(window.current.selectedThread!));
-    await waitFor(() => expect(markThreadSeen).toHaveBeenCalledTimes(1));
     window.remount();
     await waitFor(() => expect(window.current.selectedThread?.inbox.inInbox).toBe(true));
-    expect(markThreadSeen).toHaveBeenCalledTimes(1);
-    population = snapshot([thread(3_000)]);
+    population = snapshot([thread(3_000), other]);
     await act(async () => { await window.current.refresh(); });
-    await waitFor(() => expect(markThreadSeen).toHaveBeenCalledTimes(2));
+    expect(markThreadSeen).not.toHaveBeenCalled();
+    act(() => window.current.selectThread(window.current.threads.find((row) => row.id === "thread-two")!));
+    await waitFor(() => expect(markThreadSeen).toHaveBeenCalledTimes(1));
     expect(markThreadSeen).toHaveBeenLastCalledWith({ backend: "codex", threadId: "thread-one", seenUpdatedAt: 3_000 });
   });
 

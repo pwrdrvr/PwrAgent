@@ -38,6 +38,7 @@ import {
   MIN_SPEND_ALERT_THRESHOLD_USD,
 } from "@pwragent/shared/contracts/settings";
 import type { AntigravityApiBillingAttestation } from "@pwragent/shared/antigravity-billing";
+import { filterProvidersForHarness } from "@pwragent/shared/codex-model-providers";
 import {
   normalizeProviderAutomationGlobalDefault,
   normalizeProviderAutomationPolicies,
@@ -239,10 +240,15 @@ export function normalizeConfigDomains(params: {
                 enabled,
                 provider,
                 configOverrides: config.models?.codex?.configOverrides,
-                // Rates do not change a launch. Every custom provider runs an
-                // isolated runtime with its own model catalog, context budget,
-                // and discovery mode, so changes to those reconnect at idle.
-                codexModelProviders: config.models?.codex?.providers?.map(
+                // Rates do not change a launch. Every Codex-enabled custom
+                // provider runs an isolated runtime with its own model catalog,
+                // context budget, and discovery mode, so changes to those
+                // reconnect at idle. OpenCode-only providers stay off Codex's
+                // launch fingerprint.
+                codexModelProviders: filterProvidersForHarness(
+                  config.models?.codex?.providers ?? [],
+                  "codex",
+                ).map(
                   (entry) => `${entry.id}\u0000${entry.name}\u0000${entry.baseUrl}\u0000${entry.apiKeyId ?? ""}\u0000${JSON.stringify({
                     compatibility: entry.compatibility,
                     toolDiscovery: entry.toolDiscovery,

@@ -86,6 +86,17 @@ Read this before changing thread lenses, Attention membership/order, unread stat
 - If a thread leaves and returns, give it a new rank at the top.
 - The reducer and design rationale are in [attention-order.ts](../apps/desktop/src/renderer/src/features/navigation/attention-order.ts).
 
+### List choreography
+
+- A sidebar list changes shape (which rows it holds, their order, their projects and pins) only through `list-choreography.ts`; row content (status, chips, times, unread) stays live. It applies to every lens, and matters most to the ones that filter: Attention and its narrowed scopes, Updated and Created under an emoji filter, and a filtered Directories list.
+- While the operator is on the list (the pointer on a row, or keyboard focus the keyboard moved there) nothing structural changes, except that a departure already in flight finishes, since its row is already hidden. A keyboard focus hold ends when the pointer leaves the list or the focused row leaves the document. Arrivals still append, as before. A row that no longer belongs stays where it is, dimmed under a faint hatch, with a dashed chip naming where it went (→ In progress, Read, or Moved). The Directories filter holds its members and open projects with the rest of the snapshot (`HoverStableSidebarSnapshot.filter`).
+- A leaving row departs once it has shown its chip for 0.9 s and 250 ms after the list was released. Its envelope (`list-departure-motion.ts`), drawn only for a row inside the visible list, folds the card, seals it, and flies it to the Attention tab's readouts when it started a turn, or off to the side otherwise; the list commits once the envelope has lifted (1.18 s), and the rows below slide up. A full departure lasts 2.8 s; the envelopes of one batch go 140 ms apart, the eighth and later together, so a bulk change never holds blank slots longer than about 2.2 s. A row that starts leaving while a departure is in flight stays, marked, through that commit and then departs on its own beat; a departed row that matches again (or is opened) mid-flight shows again when the departure commits. Changing lenses shows every hidden row again.
+- Any other structural change commits at most once per 2.5 s, so a burst of updates reads as one move. Moved rows slide from where they were (340 ms).
+- The open thread is sticky: it never departs, even after the pointer leaves. It keeps its place and its chip until another thread is opened, then departs like any other.
+- A command the operator chose (a pin, a reorder, a jump, Show more, a reveal) shows its result at once: `reveal` and an explicit `release` bypass the pace and the departure.
+- Reduce Motion keeps the holds and the beat but drops the envelope and the slide. Calm motion folds and fades the envelope in place, with no flight.
+- `list-choreography.model.test.ts` states the timing rules over random hover, update, selection and clock sequences; `useHoverStableSnapshot.choreography.test.tsx` holds the hook to them.
+
 ### Drafts lens
 
 - Drafts is the second state lens.
@@ -171,6 +182,9 @@ Read this before changing thread lenses, Attention membership/order, unread stat
     A project with pins and no roots in **Unpinned** also auto-pins new roots.
     The empty section is hidden and treated as folded, including when its
     former roots are in **Settled** or **Snoozed**.
+    A child whose parent belongs to a peer is a root here unless this owner
+    holds a remote pin of that parent, so a peer agent's
+    `create_instance_thread` follows the same rule.
     Allocate the rank against the saved local and peer pins in the same
     transaction as the pin. Keep any pin the operator already gave the row.
   - Cross tiers only explicitly: the **Keep at Top** check item in the
@@ -433,12 +447,12 @@ Read this before changing thread lenses, Attention membership/order, unread stat
   - `setup` with the latest environment setup progress, keyed to the start.
   - `landed` with the thread id once the provider creates it, before the owner announces the thread (its parent, pin, or `thread/started`). The owner holds provider `thread/started` notifications and newly read active Codex lists during a reported fork's provider request until the fork's row can identify its thread. See [the Codex start-order capture](../apps/desktop/docs/protocol-captures.md#codex-thread-start-and-navigation).
   - `ended` exactly once, last, after a refused start has rolled its worktree back.
-- A refused start's row goes at `ended`. A landed start's row stays available until a collection in the displayed lens contains its thread, or the thread is archived. Thread-detail reads, hidden-lens arrivals, and empty, failed, or superseded refreshes leave the handoff in place.
+- A refused start's row goes at `ended`. A landed start's row stays available until a collection in the displayed lens contains its thread, the thread is archived, or 15 seconds (`LANDED_START_COLLECTION_GRACE_MS`) pass after the window receives `ended`, whichever comes first. Thread-detail reads, hidden-lens arrivals, and empty, failed, or superseded refreshes leave the handoff in place within that bound. The bound covers a thread that lands where the view draws nothing (a collapsed **Unpinned** section or project, **Settled**, a filter), which no collection ever admits. The same bound applies to a renderer launchpad's landed row. A start the owner has not ended never expires.
 - Attention hides a completed starting row once known thread state places it outside the current scope. Its handoff remains available in other lenses.
 - Sidebar loading and provider checks keep starting rows and already admitted rows visible.
 - The owner keeps in-flight reports in memory. Local windows subscribe to live reports before reading that snapshot. A terminal report wins over a late snapshot and the newest setup sequence wins over older output. Federation viewers see the created thread through regular navigation.
 - Selecting a to-do start opens its submitted prompt, elapsed time, and live setup output. Completing the start opens the created thread. A refused owner start returns to its source when present and drops out of history. Only a refused renderer launchpad can restore a composer visit. Windows that see a created thread's setup fail retain the warning even when its start had no preview prompt. A thread waiting on a setup decision still offers Continue and cleanup. A handoff's row opens its local source while it is starting. A starting row with no view or thread to open is status-only until it lands.
-- `thread-start-pending-row.property.test.ts` and `pending-thread-starts.test.ts` hold these rules.
+- `thread-start-pending-row.property.test.ts`, `pending-thread-starts.test.ts`, and `pending-thread-start-collection.dst.property.test.ts` hold these rules.
 
 ### Group archive
 
@@ -453,24 +467,17 @@ Read this before changing thread lenses, Attention membership/order, unread stat
 ### Unread behavior
 
 - Show unread state as an orange cookie on thread rows in every lens.
-- In all lenses except Attention, clear unread state when the thread gets focus.
-- In Attention, keep unread state when the thread gets focus.
-- In Attention, clear unread state automatically only after the operator sends a reply.
-- The operator can explicitly choose Mark Read for one thread or the selected set.
+- Reading a thread never changes it while the operator is still on it, in every lens and under every filter. Opening a thread writes nothing: the owner keeps it unread, so it keeps its cookie, its counts, and its place in Attention, a narrowed Attention, and a filtered Directories list. A read written on open would drop the thread being read out of any list that shows only unread threads, while the row elsewhere still drew a cookie.
+- Leaving the thread writes its read (`releaseRetainedUnreadThread`). Leaving means selecting another thread or a composer, including through Back and Forward. Switching lenses, or opening another pane with the same thread selected, is not leaving. If another window, peer, or messaging surface already read the thread at or past the revision this window holds, nothing is written, even when later activity made it unread again: a single-thread write sets the watermark exactly and would move a newer one back.
+- The read covers the newest revision this window showed while it was foreground and the thread view visible (`retainedUnreadThread` holds it). Activity that arrived while the window was away or the view was hidden stays unread after the operator leaves.
+- A selection the operator did not make (launch restore, the fallback after an archive) writes nothing when it changes.
+- Replying clears unread at once, while the thread is still selected. The composer reports accepted sends and steers through `onUserRepliedToThread`, which calls `markThreadsSeen`. So does a thread the operator just created here (a fork or a launchpad send).
+- The operator can explicitly choose Mark Read for one thread or the selected set; it writes at once. Mark Unread on the open thread holds until the operator leaves and returns; it stops holding the thread before its write, so leaving during that write does not read it.
 - For a selected set, mark only its unread threads that support the single-thread action.
 - Remote threads support Mark Read from the main window when their peer is connected
   and grants `thread_navigation`; send the read watermark to each thread's owner.
-- The composer reports accepted sends and steers through `onUserRepliedToThread`.
-- That callback calls `markThreadsSeen`.
-- Do not apply reply-only clearing to other lenses.
-- A global rule would leave read threads unread when the operator does not reply.
-- Keep normal focus-based clearing in ordinary browsing lenses.
-- Skip `retainedUnreadThread` in Attention.
-- That mechanism normally clears a retained thread when the operator leaves it.
-- Apply the exemption to the Attention lens, not to a thread.
-- If the operator leaves Attention, clear the selected thread's unread state.
-- This rule applies when the selected thread remains selected in the next lens.
-- Tests in `useThreadNavigation.test.tsx` enforce both parts of this transition.
+- A read is not written when the window closes with the thread selected. The next launch restores that selection as an automatic one, so the thread stays unread until the operator opens it again and leaves it.
+- `useThreadNavigation.unread-departure.model.test.tsx` states these rules over random select, activity, lens, and visibility sequences.
 
 ### Reply acceptance
 

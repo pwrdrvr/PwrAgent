@@ -4,6 +4,7 @@ import { scriptObject, type ScriptStorePort } from "./script-registry";
 
 export type ScriptCaller = {
   project: string;
+  workflow?: boolean;
   toolAllowlist?: readonly string[];
   tool(name: string, args: ScriptData, signal: AbortSignal): Promise<unknown>;
   decision(args: ScriptData, signal: AbortSignal): Promise<unknown>;

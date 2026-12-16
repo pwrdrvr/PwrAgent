@@ -7,6 +7,13 @@ import { CODEX_SPEED_LABELS, type CodexSpeed } from "@pwragent/shared/codex-spee
  */
 export const MODEL_DEFAULT_EFFORT = "default";
 
+export const FAST_MODE_OFF = {
+  options: ["standard"] as CodexSpeed[],
+  value: "standard" as const,
+  lockedReason: "Fast mode is off in Settings → Models.",
+  onChange: () => undefined,
+};
+
 // Fast keeps the old Fast toggle's tooltip copy. Ultrafast claims only what
 // the catalog proves: the model advertises it, and nothing is priced yet.
 export const CODEX_SPEED_DESCRIPTIONS: Record<CodexSpeed, string> = {

@@ -3460,7 +3460,11 @@ describe("settings ipc", () => {
         const refreshGitDiscovery = vi.spyOn(service, "refreshGitDiscovery");
         const managedGitAction = vi.spyOn(service, "managedGitAction");
         const refreshProviderCatalogs = vi.spyOn(service, "refreshCodexModelProviderCatalogs");
-        const readCodexProfiles = vi.spyOn(service, "readCodexProfiles");
+        const readCodexProfiles = vi.spyOn(service, "readCodexProfiles").mockReturnValue({
+          profileRoot: path.join(tempRoot, "profiles"),
+          effectiveCodexHome: path.join(tempRoot, "codex"),
+          profiles: [],
+        });
 
         const activeRefresh = (await handlers.get(PROVIDER_CATALOG_REFRESH_START_CHANNEL)?.(
           localEvent,

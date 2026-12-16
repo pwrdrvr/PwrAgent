@@ -191,6 +191,31 @@ describe("ThreadView project breadcrumb", () => {
     expect(header.queryByText("Inventory")).not.toBeInTheDocument();
   });
 
+  it("places the owner's worktree image even when an earlier local directory has the same filename", () => {
+    const selectedThread = thread("first", "Catalog");
+    selectedThread.linkedDirectories.push({
+      id: "project-Inventory", kind: "local", label: "Inventory", path: "/repo/Inventory", worktreePath: "/work",
+    });
+    const text = "![Preview](./shot.png)\n\n[Other](/repo/Catalog/shot.png)";
+    const { container } = render(
+      <ThreadView
+        {...baseProps}
+        selectedThread={selectedThread}
+        messageCount={1}
+        transcriptEntries={[{
+          type: "message", id: "preview", role: "assistant", text,
+          parts: [
+            { type: "text", text },
+            { type: "image", url: "pwragent-image://file/work", sourceUrl: "file:///work/shot.png" },
+            { type: "image", url: "pwragent-image://file/other", sourceUrl: "file:///repo/Catalog/shot.png" },
+          ],
+        }]}
+      />,
+    );
+    expect(container.querySelector(".thread-markdown__inline-image img")).toHaveAttribute("src", "pwragent-image://file/work");
+    expect(container.querySelector(".transcript-message__image-grid img")).toHaveAttribute("src", "pwragent-image://file/other");
+  });
+
   it("uses the directory summary label when it arrives", () => {
     const selectedThread = thread("first", "Catalog");
     const view = render(<ThreadView {...baseProps} selectedThread={selectedThread} />);

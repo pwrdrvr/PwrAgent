@@ -1,3 +1,4 @@
+import { DaybreakIndicator } from "../DaybreakIndicator";
 import {
   memo,
   useCallback,
@@ -40,6 +41,7 @@ import { repositoryIdentityKey, threadPrimaryRepository } from "../pr-status/thr
 import { resolvePrOverflow } from "../pr-status/pr-rollup";
 import { ThreadRowPrChip, ThreadRowPrRollupChip } from "./ThreadRowPrChips";
 import { ThreadRowDensityContext } from "./thread-row-density";
+import { LIST_LEAVING_LABELS, useListLeaving } from "./list-leaving-context";
 import { ReactionPicker } from "./ReactionPicker";
 import { ThreadMetaChips } from "./ThreadMetaChips";
 import { stackHoldForPr } from "../stacks/stack-presentation";
@@ -307,6 +309,7 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
   // PR watches reach the chips through ThreadRowPrChips, which read their
   // context themselves: a watch change must not re-render every row body.
   const density = useContext(ThreadRowDensityContext);
+  const leaving = useListLeaving(threadKey);
   // What this row reports back to the list that owns it, so the list can keep
   // one handler for every row instead of a closure per row. See `ThreadRowRef`.
   const rowIdentity: ThreadRowRef = {
@@ -470,6 +473,7 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
       data-thread-directory-key={props.directoryKey}
       data-thread-pin-key={props.threadPinState ? threadKey : undefined}
       data-thread-pin-state={props.threadPinState}
+      data-list-leaving={leaving}
       data-nested-depth={props.nested ? props.nestedDepth ?? 1 : undefined}
       role="listitem"
       onPointerDown={
@@ -645,6 +649,7 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
             ) : (
               <span className="thread-row__title">{props.thread.title}</span>
             )}
+            <DaybreakIndicator compact model={props.thread.model} program={props.thread.cyberAccessProgram} />
             {agentCommandRunning ? (
               <span
                 aria-label="Agent command running"
@@ -864,6 +869,11 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
               : undefined
           }
         >
+          {leaving ? (
+            <span className="thread-row__chip thread-row__chip--leaving">
+              {LIST_LEAVING_LABELS[leaving]}
+            </span>
+          ) : null}
           <ThreadMetaChips
             // The sidebar's thread card shows the folders, branch and Git state.
             detailsInThreadCard

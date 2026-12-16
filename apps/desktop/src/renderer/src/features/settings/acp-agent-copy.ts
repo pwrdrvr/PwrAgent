@@ -152,6 +152,32 @@ export function acpSignInCommand(
 }
 
 /**
+ * The terminal command that reaches Antigravity's own Select plan screen for
+ * the selected executable. Choosing a plan the first time needs only
+ * `agy login`; changing it signs out first, because Antigravity keeps the
+ * chosen plan with its saved sign-in.
+ */
+export function antigravityPlanCommand(
+  activeCommand: string | undefined,
+  windows: boolean,
+  signOutFirst: boolean,
+  /** PwrAgent's managed install: PwrAgent always runs it with auto-update
+   *  off, so the CLI never replaces the release PwrAgent verified. */
+  managed = false,
+): string {
+  const agy = quoteShellExecutable(activeCommand || "agy", windows);
+  const run = (subcommand: string) => windows || !managed
+    ? `${agy} ${subcommand}`
+    : `${ANTIGRAVITY_NO_AUTO_UPDATE}=true ${agy} ${subcommand}`;
+  const commands = signOutFirst
+    ? `${run("logout")}${windows ? ";" : " &&"} ${run("login")}`
+    : run("login");
+  return windows && managed ? `$env:${ANTIGRAVITY_NO_AUTO_UPDATE}='true'; ${commands}` : commands;
+}
+
+const ANTIGRAVITY_NO_AUTO_UPDATE = "AGY_CLI_DISABLE_AUTO_UPDATE";
+
+/**
  * "2h ago" for a settings status line. Timestamps here report when PwrAgent
  * last did something on the operator's behalf (a release check), and the exact
  * clock time is never the question being asked.

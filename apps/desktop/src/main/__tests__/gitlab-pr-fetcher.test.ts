@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
-import { GitLabPrFetcher, parseGitLabMr, parseGitLabMrUrl } from "../pr-status/gitlab-pr-fetcher";
+import { GitLabPrFetcher, diffStatsQuery, parseGitLabMr, parseGitLabMrUrl, pollQuery } from "../pr-status/gitlab-pr-fetcher";
 import { mergeForgePullRequest, setSharedGitLabPrFetcher } from "../pr-status/forge-thread-pull-request-merge";
 import { ForgePrFetcher, parseForgePrRefFromUrl } from "../pr-status/forge-pr-fetcher";
 import { parsePrRefFromUrl } from "../pr-status/github-graphql-client";
@@ -15,6 +15,12 @@ const mr = {
   state: "opened", source_branch: "feature/a+b", target_branch: "main", sha: "new-head",
   detailed_merge_status: "mergeable", head_pipeline: { status: "success", sha: "new-head" },
 };
+// GitLab's REST detail has no line counts; one GraphQL read per head adds them.
+const diffStats = { data: { project: { mergeRequest: {
+  diffHeadSha: "new-head", commitCount: 2, diffStatsSummary: { additions: 348, deletions: 44, fileCount: 2 },
+} } } };
+const diffStatsCall = () => ["api", "--hostname", "gitlab.com", "--method", "POST", "--include", "--raw-field",
+  `query=${diffStatsQuery("team/sub/group/project", 17)}`, "graphql"];
 const discovery = { selectedCommand: "/fixture/glab", candidates: [{ command: "/fixture/glab", source: "config" as const, executable: true, selected: true, version: "1.75.0" }] };
 
 function fixture(respond: (endpoint: string) => unknown) {
@@ -217,17 +223,24 @@ describe("GitLab MR routing and status", () => {
   });
 
   it("queries the exact encoded project and branch and hydrates pipeline details", async () => {
-    const { fetcher, run } = fixture((endpoint) => endpoint.includes("source_branch") ? [mr] : mr);
+    const { fetcher, run } = fixture((endpoint) => endpoint === "graphql" ? diffStats
+      : endpoint.includes("source_branch") ? [mr] : mr);
     expect(await fetcher.fetchForBranch("/fixture", "feature/a+b")).toEqual([expect.objectContaining({
       provider: "gitlab.com", org: "team/sub/group", repo: "project", number: 17,
       checkState: "passing", headSha: "new-head", mergeState: "mergeable",
+      additions: 348, deletions: 44, changedFiles: 2, commitCount: 2,
     })]);
     expect(run.mock.calls.map((call) => call[1])).toEqual([
       ["api", "--hostname", "gitlab.com", "--method", "GET", "projects/team%2Fsub%2Fgroup%2Fproject/merge_requests?scope=all&state=all&source_branch=feature%2Fa%2Bb&per_page=100&page=1"],
       ["api", "--hostname", "gitlab.com", "--method", "GET", "--include", "projects/team%2Fsub%2Fgroup%2Fproject/merge_requests/17"],
       // Merge trains are a project setting, read once per project and cached.
       ["api", "--hostname", "gitlab.com", "--method", "GET", "--include", "projects/team%2Fsub%2Fgroup%2Fproject"],
+      diffStatsCall(),
     ]);
+    // The head's stats are cached: a refresh of the same head reads only status.
+    run.mockClear();
+    expect(await fetcher.fetchByRef(ref)).toMatchObject({ additions: 348, deletions: 44, changedFiles: 2, commitCount: 2 });
+    expect(run).toHaveBeenCalledOnce();
   });
 
   it("finds the MR whose head is a commit, and treats an unknown commit as no MR", async () => {
@@ -243,6 +256,7 @@ describe("GitLab MR routing and status", () => {
       ["api", "--hostname", "gitlab.com", "--method", "GET", "--include", "projects/team%2Fsub%2Fgroup%2Fproject/merge_requests/17"],
       // Merge trains are a project setting, read once per project and cached.
       ["api", "--hostname", "gitlab.com", "--method", "GET", "--include", "projects/team%2Fsub%2Fgroup%2Fproject"],
+      diffStatsCall(),
     ]);
 
     const missing = vi.fn(async () => {
@@ -285,8 +299,8 @@ describe("GitLab MR routing and status", () => {
   it("coalesces concurrent reads and does not leak CLI diagnostics", async () => {
     const { fetcher, run } = fixture(() => mr);
     await Promise.all([fetcher.fetchByRef(ref), fetcher.fetchByRef(ref)]);
-    // One MR read and one merge trains setting read, each shared.
-    expect(run).toHaveBeenCalledTimes(2);
+    // One MR read, one merge trains setting read, and one diff stats read, each shared.
+    expect(run).toHaveBeenCalledTimes(3);
     run.mockRejectedValue(new Error("PRIVATE-TOKEN: glpat-secret-do-not-publish"));
     await expect(fetcher.fetchByRef(ref)).rejects.toThrow("GitLab request failed on gitlab.com");
     await expect(fetcher.fetchByRef(ref)).rejects.not.toThrow("glpat");
@@ -413,10 +427,71 @@ describe("review regressions", () => {
     const fetcher = new GitLabPrFetcher({ discover: async () => discovery, run, tryTakeRequestToken });
     const takeFirstRequestToken = vi.fn(() => true);
     expect(await fetcher.pollProject([ref], { takeFirstRequestToken, defer: vi.fn() })).toMatchObject([{ checkState: "passing" }]);
-    // The commit verification and the merge trains setting each take a token.
+    // The commit verification, the merge trains setting, and the head's diff
+    // stats each take a token.
     expect(takeFirstRequestToken).toHaveBeenCalledOnce();
-    expect(run).toHaveBeenCalledTimes(3);
-    expect(tryTakeRequestToken).toHaveBeenCalledTimes(2);
+    expect(run).toHaveBeenCalledTimes(4);
+    expect(tryTakeRequestToken).toHaveBeenCalledTimes(3);
+  });
+
+  it("asks the poll page for diff stats", () => {
+    // Complexity is not checked here. Measured on gitlab.com with
+    // queryComplexity: 67 of 250 points for eight MRs, 66 with labels.
+    const query = pollQuery("team/project", [1, 2].map((number) => ({ ...ref, number })), 2, null);
+    expect(query).toContain("commitCount");
+    expect(query).toContain("diffStatsSummary { additions deletions fileCount }");
+  });
+
+  it("keeps an MR's status when its diff stats read is refused or out of budget", async () => {
+    const run = vi.fn(async (_command: string, args: string[]) => {
+      if (args.at(-1) !== "graphql") return JSON.stringify(mr);
+      throw Object.assign(new Error("exit 1"), { stdout: "HTTP/2 403\r\n\r\n{}" });
+    });
+    const statsReads = () => run.mock.calls.filter(([, args]) => args.at(-1) === "graphql").length;
+    // Enough for the MR and merge trains setting reads, not the stats read.
+    let tokens = 2;
+    const fetcher = new GitLabPrFetcher({ discover: async () => discovery, run, tryTakeRequestToken: () => tokens-- > 0 });
+    expect(await fetcher.fetchByRef(ref)).toMatchObject({ headSha: "new-head", checkState: "passing" });
+    expect(statsReads()).toBe(0);
+    // Out of budget is not an answer: the next observation asks again. A
+    // refusal keeps the status, does not report the host as failing, and is
+    // not asked again on every poll of that head.
+    tokens = Infinity;
+    expect(await fetcher.fetchByRef(ref)).not.toHaveProperty("additions");
+    expect(fetcher.getLastError("gitlab.com")).toBeUndefined();
+    expect(await fetcher.fetchByRef(ref)).not.toHaveProperty("additions");
+    expect(statsReads()).toBe(1);
+  });
+
+  it("asks again soon for a diff GitLab is still preparing, and stops on a schema refusal", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      let answer: unknown = { data: { project: { mergeRequest: { diffHeadSha: "new-head", commitCount: 1, diffStatsSummary: null } } } };
+      const run = vi.fn(async (_command: string, args: string[]) => JSON.stringify(args.at(-1) === "graphql" ? answer : mr));
+      const statsReads = () => run.mock.calls.filter(([, args]) => args.at(-1) === "graphql").length;
+      const fetcher = new GitLabPrFetcher({ discover: async () => discovery, run });
+      // Just after a push: no stats yet, and not ten minutes without them.
+      expect(await fetcher.fetchByRef(ref)).not.toHaveProperty("additions");
+      answer = diffStats;
+      expect(await fetcher.fetchByRef(ref)).not.toHaveProperty("additions");
+      expect(statsReads()).toBe(1);
+      vi.setSystemTime(Date.now() + 61_000);
+      expect(await fetcher.fetchByRef(ref)).toMatchObject({ additions: 348, deletions: 44, changedFiles: 2, commitCount: 2 });
+      expect(statsReads()).toBe(2);
+
+      // A host whose schema refuses the fields is not asked again per head.
+      const refusal = { errors: [{ message: "Field 'diffStatsSummary' doesn't exist", extensions: { code: "undefinedField" } }] };
+      let head = "new-head";
+      const old = vi.fn(async (_command: string, args: string[]) => JSON.stringify(args.at(-1) === "graphql" ? refusal
+        : { ...mr, sha: head, head_pipeline: { status: "success", sha: head } }));
+      const oldFetcher = new GitLabPrFetcher({ discover: async () => discovery, run: old });
+      expect(await oldFetcher.fetchByRef(ref)).toMatchObject({ headSha: "new-head", checkState: "passing" });
+      head = "pushed-head";
+      expect(await oldFetcher.fetchByRef(ref)).toMatchObject({ headSha: "pushed-head", checkState: "passing" });
+      expect(old.mock.calls.filter(([, args]) => args.at(-1) === "graphql")).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("runs three subprocesses at a time and sheds only spillover beyond the waiting limit", async () => {
@@ -441,8 +516,9 @@ describe("review regressions", () => {
     expect(results.filter((result) => result.status === "rejected")).toEqual(
       Array.from({ length: 5 }, () => ({ status: "rejected", reason: expect.objectContaining({ message: expect.stringContaining("request queue is full") }) })),
     );
-    // Three active MR reads, 32 waiting, and one shared merge trains setting read.
-    expect(tryTakeRequestToken).toHaveBeenCalledTimes(36);
+    // Three active MR reads, 32 waiting, one shared merge trains setting read,
+    // and one diff stats read for each of the 35 observed heads.
+    expect(tryTakeRequestToken).toHaveBeenCalledTimes(71);
   });
 });
 

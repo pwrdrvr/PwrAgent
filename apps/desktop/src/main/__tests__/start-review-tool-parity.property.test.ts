@@ -53,6 +53,7 @@ const reviewTargetArb: fc.Arbitrary<AppServerReviewTarget> = fc.oneof(
 const startReviewToolArgsSpec: SchemaArbitrary<StartReviewToolArgs> = {
   target: reviewTargetArb,
   runMode: fc.constantFrom(...START_REVIEW_RUN_MODES),
+  continuation: fc.constant("Make a PR"),
   afterReview: fc.constantFrom(...START_REVIEW_AFTER_ACTIONS),
   cwd: fc.constantFrom("/repo/app", "/repo/worktrees/feature"),
   reviewBackend: fc.constantFrom<AppServerBackendKind>("codex", "acp:grok", "acp:antigravity"),
@@ -182,6 +183,7 @@ describe("start_review tool boundary parity and option forwarding", () => {
       { label: "primitive target", args: { target: "main" }, expectedError: "structured target" },
       { label: "array target", args: { target: [] }, expectedError: "structured target" },
       { label: "unknown runMode", args: { target: baseTarget, runMode: "invalid-mode" }, expectedError: "runMode" },
+      { label: "blank continuation", args: { target: baseTarget, continuation: " " }, expectedError: "continuation" },
       { label: "unknown afterReview", args: { target: baseTarget, afterReview: "fix-now" }, expectedError: "afterReview" },
       { label: "blank reviewBackend", args: { target: baseTarget, reviewBackend: "   " }, expectedError: "reviewBackend" },
       { label: "blank model", args: { target: baseTarget, model: "  " }, expectedError: "model" },
@@ -318,6 +320,7 @@ describe("start_review tool boundary parity and option forwarding", () => {
           model: "Astra 6.2",
           reasoningEffort: "HIGH",
           afterReview: "auto-fix",
+          continuation: "Make a PR",
           target: { type: "baseBranch", branch: "main" },
         },
       });
@@ -330,6 +333,7 @@ describe("start_review tool boundary parity and option forwarding", () => {
           status: "scheduled",
           runMode: "pwragent-sub-agent",
           afterReview: "auto-fix",
+          continuation: "Make a PR",
           reviewBackend: "codex",
           model: "gpt-6.2-astra",
           reasoningEffort: "high",
@@ -349,6 +353,7 @@ describe("start_review tool boundary parity and option forwarding", () => {
           model: "Astra 6.2",
           reasoningEffort: "HIGH",
           afterReview: "auto-fix",
+          continuation: "Make a PR",
           target: { type: "baseBranch", branch: "main" },
         },
       });
@@ -370,7 +375,8 @@ describe("start_review tool boundary parity and option forwarding", () => {
           runMode: "pwragent-sub-agent",
           model: "Astra 6.2",
           reasoningEffort: "HIGH",
-          afterReview: "wait",
+          afterReview: "auto-fix",
+          continuation: "Do something else",
           target: { type: "baseBranch", branch: "main" },
         },
       });
@@ -398,6 +404,7 @@ describe("start_review tool boundary parity and option forwarding", () => {
       expect(autoFixStartingSpy).toHaveBeenCalledWith(
         { backend: "codex", threadId: "thread-1" },
         "auto-fix",
+        "Make a PR",
       );
       // One-off review settings must not overwrite the parent thread's own model/effort.
       expect(setModelSpy).not.toHaveBeenCalled();
@@ -576,6 +583,30 @@ describe("start_review tool boundary parity and option forwarding", () => {
       });
       expect(rejectedNative).toMatchObject({ isError: true });
       expect(JSON.stringify(rejectedNative)).toContain("pwragent-sub-agent");
+
+      // A permitted reviewer cannot wake a restricted parent. Refusal must
+      // leave this turn free to request the review without a continuation.
+      setProviderAutomationPoliciesResolver(() => ({
+        codex: { provider: "codex", mode: "require_human_dispatch" },
+      }));
+      try {
+        const blocked = await callRegistryMcpTool({
+          registry,
+          backend: "codex",
+          threadId: "codex-parent",
+          turnId: "turn-1",
+          tool: "start_review",
+          args: {
+            reviewBackend: "acp:kimi",
+            continuation: "Make a PR",
+            target: { type: "uncommittedChanges" },
+          },
+        });
+        expect(blocked).toMatchObject({ isError: true, structuredContent: { code: "forbidden" } });
+        expect(JSON.stringify(blocked)).toContain("without continuation");
+      } finally {
+        setProviderAutomationPoliciesResolver(undefined);
+      }
 
       const scheduled = await callRegistryMcpTool({
         registry,

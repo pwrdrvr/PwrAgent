@@ -92,7 +92,10 @@ it.each([
   const pinnedRows: NavigationThreadSummary[] = [{ ...mount("mount", "100"), linkedDirectories: [remoteLink],
     checkoutProject: { key: "directory:/other/machine", label: remoteLink.label, repositoryKey: remoteLink.repositoryKey } }];
   // The first pin creates a placeholder that wins ahead of the legacy pin's second link.
-  if (legacy) pinnedRows.push({ ...mount("legacy", "200"), linkedDirectories: [remoteLink, projectLink(1)] });
+  if (legacy) pinnedRows.push({
+    ...mount("legacy", "200"),
+    linkedDirectories: [{ ...remoteLink, repositoryKey: undefined }, projectLink(1)],
+  });
   const pins = { source: {}, appendsPins: true as const, prepare: async () => (index: Awaited<ReturnType<typeof live.read>>) =>
     appendViewerNavigationPins({ ...index, localInstanceId: "viewer" }, pinnedRows) };
   const window = new NavigationWindowQueries({ getNavigationQueryPage: (request) => {

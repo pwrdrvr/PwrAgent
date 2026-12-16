@@ -246,6 +246,7 @@ export type ThreadRewindSupport = {
 };
 
 export type BackendModelOption = {
+  availableAccessPrograms?: import("../codex-daybreak").ModelAccessPrograms;
   id: string;
   label?: string;
   /**

@@ -1,39 +1,43 @@
 import type Database from "better-sqlite3";
 
-const versions = new WeakMap<Database.Database, { value: number }>();
-
-/** Tables `materializeUsageActivity` reads on this connection. */
-const USAGE_ACTIVITY_TABLES = [
-  "thread_usage_lines",
-  "thread_usage_turns",
-  "thread_search_documents",
-  "thread_usage_titles",
-  "automation_runs",
-  "automations",
-] as const;
+const tables = {
+  ledger: ["thread_usage_lines", "thread_usage_turns"],
+  activity: ["thread_search_documents", "thread_usage_titles", "automation_runs", "automations"],
+  savings: ["automation_savings"],
+} as const;
+type Group = keyof typeof tables;
+const versions = new WeakMap<Database.Database, Partial<Record<Group, { value: number }>>>();
 
 /**
- * Connection-local Usage Activity invalidation without persistent rows or WAL
- * writes. TEMP triggers watch only the tables `materializeUsageActivity` reads,
- * so unrelated writes (thread overlays, meta, tool invocations, PR status,
- * Factory state) do not thrash the Usage Activity cache. External commits are
- * still caught by `data_version` at the caller; callers must not cache
- * transaction reads because JS counters survive rollback.
+ * One TEMP trigger per operation and table, shared by Usage and Savings.
+ * No persistent rows or WAL writes. Local changes outside the selected
+ * tables (overlays, meta, tool invocations, PR status) leave caches intact.
+ * External commits still require data_version at the caller. JS counters
+ * survive rollback, so never cache a transaction's snapshot.
  */
-export function sqliteUsageActivityChangeVersion(db: Database.Database): number | undefined {
-  let version = versions.get(db);
+function changeVersion(db: Database.Database, group: Group): number | undefined {
+  const groups = versions.get(db) ?? {};
+  let version = groups[group];
   if (!version && db.inTransaction) return undefined;
   if (!version) {
     version = { value: 0 };
     const counter = version;
-    db.function("pwragent_usage_activity_changed", () => ++counter.value);
-    for (const table of USAGE_ACTIVITY_TABLES) {
+    const name = "pwragent_usage_" + group + "_revision";
+    db.function(name, () => ++counter.value);
+    for (const table of tables[group]) {
       for (const operation of ["INSERT", "UPDATE", "DELETE"]) {
         db.exec(`CREATE TEMP TRIGGER pwragent_usage_activity_${table}_${operation.toLowerCase()}
-          AFTER ${operation} ON main.${table} BEGIN SELECT pwragent_usage_activity_changed(); END`);
+          AFTER ${operation} ON main.${table} BEGIN SELECT ${name}(); END`);
       }
     }
-    versions.set(db, version);
+    groups[group] = version;
+    versions.set(db, groups);
   }
   return version.value;
+}
+
+export function sqliteUsageActivityChangeVersion(db: Database.Database, view: "activity" | "savings" = "activity"): number | undefined {
+  const ledger = changeVersion(db, "ledger");
+  const specific = changeVersion(db, view);
+  return ledger === undefined || specific === undefined ? undefined : ledger + specific;
 }

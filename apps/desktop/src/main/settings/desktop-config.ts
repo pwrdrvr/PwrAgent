@@ -59,8 +59,11 @@ import {
 } from "@pwragent/shared/provider-automation-policy";
 import { normalizeModelProviderDefaults, providerPickerValue } from "@pwragent/shared/provider-picker";
 import {
+  MODEL_PROVIDER_HARNESSES,
+  isModelProviderHarness,
   validateCodexModelProviders,
   type CodexModelProviderSettings,
+  type ModelProviderHarness,
 } from "@pwragent/shared/codex-model-providers";
 import {
   validateOutpostModelProxies,
@@ -5330,6 +5333,24 @@ function normalizeHelperModelChoice(
  * Malformed entries fail the read, as config overrides do, so Codex keeps the
  * last-known-good providers instead of losing one.
  */
+/**
+ * Read optional per-provider `harnesses` with `docs/config-file-evolution.md`
+ * fallback: omitted or wrong-shaped values fall back to default both
+ * (`undefined`, resolved as `["codex", "opencode"]`) instead of discarding the
+ * whole `[[models.codex.providers]]` section.
+ */
+function readModelProviderHarnesses(value: unknown): ModelProviderHarness[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const selected = new Set<ModelProviderHarness>();
+  for (const item of value) {
+    if (isModelProviderHarness(item)) {
+      selected.add(item);
+    }
+  }
+  if (selected.size === 0) return undefined;
+  return MODEL_PROVIDER_HARNESSES.filter((harness) => selected.has(harness));
+}
+
 function readCodexModelProviders(
   value: unknown,
   ratesValue: unknown,
@@ -5344,6 +5365,7 @@ function readCodexModelProviders(
   return validateCodexModelProviders(value.map((row) => {
     const entry = row && typeof row === "object" ? row as Record<string, unknown> : {};
     const id = typeof entry.id === "string" ? entry.id.trim() : entry.id;
+    const harnesses = readModelProviderHarnesses(entry.harnesses);
     const modelMetadata = metadataRows.filter((row) => row?.provider === id && row.base_url === entry.base_url);
     const rates = rateRows
       .filter((rate) => rate && typeof rate === "object" && (rate as Record<string, unknown>).provider === id)
@@ -5369,6 +5391,7 @@ function readCodexModelProviders(
       ...(entry.catalog_path === undefined ? {} : { catalogPath: entry.catalog_path }),
       ...(entry.context_window_cap === undefined ? {} : { contextWindowCap: entry.context_window_cap }),
       ...(entry.api_key_id === undefined ? {} : { apiKeyId: entry.api_key_id }),
+      ...(harnesses ? { harnesses } : {}),
       ...(modelMetadata.length ? { modelMetadata: modelMetadata.map((row) => ({
         id: row.model,
         ...(row.label === undefined ? {} : { label: row.label }),
@@ -5483,6 +5506,7 @@ function codexModelProviderTableEdits(
     ...(provider.catalogPath ? { catalog_path: provider.catalogPath } : {}),
     ...(provider.contextWindowCap === undefined ? {} : { context_window_cap: provider.contextWindowCap }),
     ...(provider.apiKeyId ? { api_key_id: provider.apiKeyId } : {}),
+    ...(provider.harnesses?.length ? { harnesses: provider.harnesses } : {}),
   }));
   const rateRows = providers.flatMap((provider) => (provider.rates ?? []).map((rate) => ({
     provider: provider.id,

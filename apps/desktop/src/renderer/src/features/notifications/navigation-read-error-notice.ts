@@ -1,5 +1,6 @@
+import type { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import { useEffect, useRef } from "react";
-import { navigationPageErrorKind, type NavigationPageErrorKind } from "../../lib/navigation-query-state";
+import { navigationPageErrorKind, navigationReadWasBusy, type NavigationPageErrorKind } from "../../lib/navigation-query-state";
 import type { NavigationWindowResource } from "../../lib/navigation-window-queries";
 import type { AppNoticeToastNotice } from "./AppNoticeToast";
 import type { AppNoticeAction } from "./app-notice-state";
@@ -45,7 +46,7 @@ export function navigationReadErrorNoticeId(kind: NavigationPageErrorKind): stri
 export const NAVIGATION_READ_ERROR_NOTICE_IDS: readonly string[] =
   (Object.keys(NAVIGATION_READ_ERROR_NOTICES) as NavigationPageErrorKind[]).map(navigationReadErrorNoticeId);
 
-type NavigationReadError = { error?: string; instanceId?: string };
+type NavigationReadError = { error?: string; errorCode?: WireErrorCode; errorDetail?: number; instanceId?: string };
 type FederationInstanceLabel = { instanceId: string; label: string };
 
 /**
@@ -60,14 +61,14 @@ export function resolveNavigationReadErrorNotices(params: {
   const errorsByKind = new Map<NavigationPageErrorKind, Map<string, NavigationReadError>>();
   const add = (kind: NavigationPageErrorKind, failure: NavigationReadError) => {
     const errors = errorsByKind.get(kind) ?? new Map<string, NavigationReadError>();
-    const key = JSON.stringify([failure.instanceId ?? null, failure.error]);
+    const key = JSON.stringify([failure.instanceId ?? null, failure.error, failure.errorCode, failure.errorDetail]);
     if (!errors.has(key)) errors.set(key, failure);
     errorsByKind.set(kind, errors);
   };
   if (params.admissionError) add("page-budget", { error: params.admissionError });
   for (const failure of params.pageErrors) {
     const { error } = failure;
-    const kind = navigationPageErrorKind(error);
+    const kind = navigationPageErrorKind(error, failure.errorCode, failure.errorDetail);
     if (kind && error) add(kind, failure);
   }
   const labels = new Map(params.instances?.map((instance) => [instance.instanceId, instance.label]));
@@ -85,7 +86,7 @@ export function resolveNavigationReadErrorNotices(params: {
     if (kind === "read-failed") {
       // Busy includes admission contention and cancellation, not just a slow
       // connection. Do not diagnose a network timeout from this shared code.
-      if (failures.every(({ error }) => error?.includes("[navigation_busy]"))) {
+      if (failures.every(({ error, errorCode }) => navigationReadWasBusy(error ?? "", errorCode))) {
         title = "Thread loading delayed";
         message = !local
           ? `Thread lists from ${remote.length === 1 ? "this federation instance are" : "these federation instances are"} busy or taking too long to load.`
@@ -132,8 +133,9 @@ export function useNavigationReadErrorNotices(
       const target = resource.state.request.federationTarget;
       const instanceId = target?.scope === "remote" ? target.instanceId : undefined;
       const previous = settledErrorsRef.current.get(id);
-      settled.set(id, { instanceId, error: resource.loading && !resource.state.error && previous?.instanceId === instanceId
-        ? previous?.error : resource.state.error });
+      const source = resource.loading && !resource.state.error && previous?.instanceId === instanceId
+        ? previous : resource.state;
+      settled.set(id, { instanceId, error: source?.error, errorCode: source?.errorCode, errorDetail: source?.errorDetail });
     }
     settledErrorsRef.current = settled;
     const notices = resolveNavigationReadErrorNotices({ admissionError, pageErrors: settled.values(), instances });

@@ -28,14 +28,27 @@ export type PendingThreadStart = {
   start: AppServerPendingThreadStart;
   /** The thread, once the owner reports it landed. */
   createdThreadId?: string;
-  /** The owner finished the start. A landed start stays until its row is read. */
-  ended?: boolean;
+  /**
+   * When this window received the owner's `ended` report, on its monotonic
+   * clock. A landed start stays until its row is read, or until
+   * `LANDED_START_COLLECTION_GRACE_MS` after this.
+   */
+  endedAt?: number;
   /** The owner's furthest steps; each report carries all of them. */
   stages?: ThreadStartupStage[];
   setupProgress?: LaunchpadEnvironmentSetupProgress;
 };
 
 export type PendingThreadStartReport = AppServerPendingThreadStartReport;
+
+/**
+ * How long a landed start's row waits, after the owner ends the start, for a
+ * collection in the displayed view to admit its thread. A thread can land
+ * where the view draws nothing (a collapsed Unpinned section or project,
+ * Settled, a filter), and no read will ever admit it there. Measured on the
+ * window's monotonic clock from when the window received `ended`.
+ */
+export const LANDED_START_COLLECTION_GRACE_MS = 15_000;
 
 const SELECTION_PREFIX = "pending-thread-start:";
 
@@ -50,17 +63,20 @@ export function isPendingThreadStartSelectionKey(selectionKey: string | undefine
 /**
  * The starts after one report. `retired` holds the starts already gone, so a
  * report that arrives after its start ended never draws the row again.
+ * `receivedAt` is the window's monotonic time; an `ended` report keeps the
+ * first one.
  */
 export function applyPendingThreadStartReport(
   starts: readonly PendingThreadStart[],
   report: PendingThreadStartReport,
   retired: { has: (startId: string) => boolean },
+  receivedAt: number,
 ): readonly PendingThreadStart[] {
   const { start, phase, createdThreadId } = report;
   if (retired.has(start.startId)) return starts;
   const index = starts.findIndex((entry) => entry.start.startId === start.startId);
   const current = index >= 0 ? starts[index] : undefined;
-  if (current?.ended) return starts;
+  if (current?.endedAt !== undefined) return starts;
   const landedThreadId = current?.createdThreadId ?? createdThreadId;
   if (phase === "ended" && !landedThreadId) {
     // Nothing was created: the row goes at once.
@@ -75,10 +91,38 @@ export function applyPendingThreadStartReport(
     ...(stages ? { stages } : {}),
     ...(setupProgress ? { setupProgress } : {}),
     ...(landedThreadId ? { createdThreadId: landedThreadId } : {}),
-    ...(phase === "ended" ? { ended: true } : {}),
+    ...(phase === "ended" ? { endedAt: receivedAt } : {}),
   };
   if (index < 0) return [...starts, next];
   return starts.map((entry, at) => (at === index ? next : entry));
+}
+
+/**
+ * Entries whose collection grace ran out by `now`, and the earliest deadline
+ * still ahead. `awaitingSince` gives when an entry stopped depending on its
+ * owner (undefined while the owner is still working on it, which never
+ * expires).
+ */
+export function expireUncollectedStarts<Entry>(
+  entries: readonly Entry[],
+  awaitingSince: (entry: Entry) => number | undefined,
+  now: number,
+): { expired: Entry[]; nextDeadline?: number } {
+  const expired: Entry[] = [];
+  let nextDeadline: number | undefined;
+  for (const entry of entries) {
+    const since = awaitingSince(entry);
+    if (since === undefined) continue;
+    const deadline = since + LANDED_START_COLLECTION_GRACE_MS;
+    if (deadline <= now) expired.push(entry);
+    else if (nextDeadline === undefined || deadline < nextDeadline) nextDeadline = deadline;
+  }
+  return { expired, ...(nextDeadline === undefined ? {} : { nextDeadline }) };
+}
+
+/** When a landed start stopped waiting on its owner. */
+export function pendingThreadStartAwaitingSince(entry: PendingThreadStart): number | undefined {
+  return entry.createdThreadId ? entry.endedAt : undefined;
 }
 
 /** Removes a start whose thread row has been read since it ended. */
@@ -263,7 +307,7 @@ export function pendingThreadStartRows(
   starts: readonly PendingThreadStart[],
   localInstanceId: string | undefined,
 ): PendingLaunchpadCreation[] {
-  return starts.map(({ start, createdThreadId, ended, stages, setupProgress }) => {
+  return starts.map(({ start, createdThreadId, endedAt, stages, setupProgress }) => {
     const directoryPath = start.cwd?.trim() || undefined;
     const directoryKey = start.directoryKey ?? (directoryPath ? `directory:${directoryPath}` : "");
     const directoryLabel = start.directoryLabel || pathLabel(directoryPath) || "No project";
@@ -275,7 +319,7 @@ export function pendingThreadStartRows(
       directoryKey,
       directoryLabel,
       setupProgressKey: start.startId,
-      ...(ended ? { awaitingCollection: true } : {}),
+      ...(endedAt !== undefined ? { awaitingCollection: true } : {}),
       ...(stages ? { stages } : {}),
       ...(setupProgress ? { setupProgress } : {}),
       launchpad: {

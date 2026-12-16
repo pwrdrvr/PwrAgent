@@ -1,4 +1,4 @@
-import { threadDirectoryPaths } from "@pwragent/shared/path-display";
+import { transcriptDirectoryPaths } from "../../lib/transcript-directory-paths";
 import {
   assertNever,
   parseTranscriptImageUrl,
@@ -1142,7 +1142,7 @@ export type ThreadViewProps = {
     patch: Partial<
       Pick<
       NavigationThreadSummary,
-      "model" | "reasoningEffort" | "serviceTier" | "fastMode"
+      "model" | "reasoningEffort" | "serviceTier" | "fastMode" | "cyberAccessProgram"
       >
     >
   ) => Promise<void>;
@@ -1179,6 +1179,7 @@ export type ThreadViewProps = {
         | "reasoningEffort"
         | "serviceTier"
         | "fastMode"
+        | "cyberAccessProgram"
         | "tokenMiserEnabled"
         | "workMode"
         | "branchName"
@@ -4299,7 +4300,7 @@ function useThreadFileViewerContext(
   fileViewerContext: MarkdownFileViewerContext | undefined;
 } {
   const directoryPaths = useMemo(
-    () => (selectedThread ? threadDirectoryPaths(selectedThread) : []),
+    () => (selectedThread ? transcriptDirectoryPaths(selectedThread) : []),
     [selectedThread],
   );
   const fileViewerContext = useMemo<MarkdownFileViewerContext | undefined>(() => {
@@ -4307,10 +4308,7 @@ function useThreadFileViewerContext(
       return undefined;
     }
 
-    const projectPath =
-      selectedThread.projectKey ??
-      selectedThread.linkedDirectories[0]?.worktreePath ??
-      selectedThread.linkedDirectories[0]?.path;
+    const projectPath = directoryPaths[0];
 
     return {
       key: selectedThreadKey,

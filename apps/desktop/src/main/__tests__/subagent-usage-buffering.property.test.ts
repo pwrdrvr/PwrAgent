@@ -7,6 +7,8 @@ import type { AcpSessionMetadata } from "@pwragent/owner-core/acp-storage";
 import type { ThreadSubAgentSummary } from "@pwragent/shared/contracts/navigation";
 import { describe, expect, it, vi } from "vitest";
 import { createDesktopBackendRegistry, registryModules } from "../app-server/backend-registry-wiring";
+import { TurnRoutingStore } from "@pwragent/sqlite-storage/turn-routing-store";
+import { TurnRoutingService } from "../turn-routing";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import {
   createDeferred,
@@ -86,8 +88,11 @@ async function replayBufferedSubAgentUsage(commands: readonly ScenarioCommand[])
     monitorTurnSequence += 1;
     return { threadId, turnId: `mbt-monitor-turn-${monitorTurnSequence}` };
   };
+  const turnRouting = new TurnRoutingService(new TurnRoutingStore(stateDb), undefined, async () => undefined, () => true);
+  const routes = vi.spyOn(turnRouting, "route");
+  const accepted = vi.spyOn(turnRouting, "accepted");
   const registry = createDesktopBackendRegistry({
-    codexClient,
+    codexClient, turnRouting,
     overlayStore: store,
     resolveManagedReviewEnabled: () => true,
     runningTurnShutdownStopTimeoutMs: 10,
@@ -398,6 +403,13 @@ async function replayBufferedSubAgentUsage(commands: readonly ScenarioCommand[])
     }
 
     await assertLiveParity("before-close");
+    const monitorRoutes = routes.mock.calls.filter(([request]) => request.routing?.role === "monitor");
+    expect(monitorRoutes).toHaveLength(monitorTurnSequence);
+    for (const [index, [request]] of monitorRoutes.entries()) {
+      expect(accepted.mock.calls.find(([original]) => original === request)?.[1]).toMatchObject({
+        backend: "codex", threadId: "mbt-monitor-thread", turnId: "mbt-monitor-turn-" + (index + 1),
+      });
+    }
     // Flush on shutdown (covers both mid-turn shutdown and post-settlement close).
     await registry.close();
     closed = true;

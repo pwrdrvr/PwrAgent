@@ -254,6 +254,56 @@ describe("Antigravity personal sign-in", () => {
     }
   });
 
+  // Antigravity asks for a plan only after it has the Google account, so a
+  // plan refusal on the verifying session proves sign-in. It must reach the
+  // operator as the plan to choose, not as a failed sign-in.
+  it("reports a plan refusal or the reported plan instead of failing a finished sign-in", async () => {
+    const outcomes = fc.constantFrom(
+      {
+        response: { error: { code: -32000, message: "billing plan selection is required; run 'agy login' or launch interactively to select a plan" } },
+        plan: { state: "selection-required" },
+      },
+      {
+        response: { error: { code: -32603, message: "Personal plans are not allowed for this Google Account. Contact your administrator or choose another plan." } },
+        plan: { state: "personal-not-allowed" },
+      },
+      {
+        response: { error: { code: -32000, message: 'GCP project "my-gcp-project" is not permitted by administrator policy (required: "acme-gemini-enterprise")' } },
+        plan: { state: "project-not-permitted", requiredProject: "acme-gemini-enterprise" },
+      },
+      {
+        response: { result: { sessionId: "fixture-session", _meta: { antigravity: { tier: { name: "Gemini Enterprise Standard", id: "ge-standard", upgradeUri: "" } } } } },
+        plan: { state: "active", name: "Gemini Enterprise Standard", id: "ge-standard" },
+      },
+      {
+        response: { result: { sessionId: "fixture-session" } },
+        plan: { state: "unreported" },
+      },
+    );
+    await fc.assert(fc.asyncProperty(outcomes, async (outcome) => {
+      const { login, started, spawn, signIn } = fixture();
+      const probe = new FixtureChild();
+      probe.stdin.on("data", (chunk) => {
+        const { id, method } = JSON.parse(String(chunk));
+        const response = method === "initialize" ? { result: { protocolVersion: 1 } } : outcome.response;
+        probe.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, ...response })}\n`);
+      });
+      const attempt = signIn.start(SELECTED);
+      try {
+        await started;
+        spawn.mockImplementation(() => probe);
+        login.stdout.write(`${AUTH_URL}\n`);
+        await attempt.ready;
+        attempt.submitCode(FIXTURE_CODE);
+        login.close(0);
+        await expect(attempt.completed).resolves.toBeTypeOf("string");
+        expect(attempt.plan()).toEqual({ ...outcome.plan, checkedAt: expect.any(Number) });
+      } finally {
+        await attempt.cancel();
+      }
+    }), { numRuns: 5 });
+  });
+
   it("passes only the exact Google OAuth destination through the opener regardless of chunking", async () => {
     const url = fc.constantFrom(
       AUTH_URL,

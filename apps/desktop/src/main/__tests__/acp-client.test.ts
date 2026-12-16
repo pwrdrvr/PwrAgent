@@ -3380,6 +3380,190 @@ describe("AcpAgentClient", () => {
     });
   });
 
+  it("unwraps automatic Token Miser shell wrappers in ACP permission requests", async () => {
+    const transport = new FakeAcpAgentTransport();
+    const requests: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const client = new AcpAgentClient({
+      backendId: "acp:opencode",
+      agentDisplayName: "OpenCode",
+      store,
+      transport,
+      now: () => 1000,
+      onRequest: (request) => {
+        requests.push(request);
+        return { decision: "accept" };
+      },
+    });
+
+    await client.initialize();
+    const session = await client.startSession({
+      cwd: "/repo",
+      executionMode: "default",
+    });
+
+    const originalCommand = "node --test noisy.test.mjs";
+    const wrappedCommand = [
+      "__tm_w=0",
+      "if ( : >> '/tmp/tm.out' && : >> '/tmp/tm.done' ) 2>/dev/null; then",
+      "  __tm_w=1",
+      "fi",
+      `( if [ "$__tm_w" -eq 1 ]; then exec >| '/tmp/tm.out' 2>&1; fi`,
+      originalCommand,
+      ")",
+      "__tm_rc=$?",
+      `if [ "$__tm_w" -eq 1 ]; then`,
+      `  __tm_sz=$(command wc -c < '/tmp/tm.out' 2>/dev/null | command tr -d '[:space:]')`,
+      `  if [ -n "$__tm_sz" ] && [ "$__tm_sz" -gt 5000 ]; then`,
+      `    printf '%s\\n' "$__tm_rc" >| '/tmp/tm.done'`,
+      "    __tm_i=0",
+      `    while [ ! -s '/tmp/tm.ready' ] && [ "$__tm_i" -lt 1440 ]; do`,
+      "      command sleep 0.025 2>/dev/null || command sleep 1",
+      "      __tm_i=$((__tm_i + 1))",
+      "    done",
+      `    if [ -s '/tmp/tm.resp' ]; then`,
+      "      command cat '/tmp/tm.resp'",
+      "    else",
+      "      command cat '/tmp/tm.out'",
+      "    fi",
+      "  else",
+      "    command cat '/tmp/tm.out'",
+      "  fi",
+      "fi",
+      '(exit "$__tm_rc")',
+    ].join("\n");
+
+    await transport.emitRequest(
+      "session/request_permission",
+      {
+        sessionId: session.sessionId,
+        toolCall: {
+          toolCallId: "bash_wrapped_1",
+          kind: "execute",
+          title: wrappedCommand,
+          rawInput: { command: wrappedCommand },
+        },
+        options: [{ optionId: "proceed_once", kind: "allow_once" }],
+      },
+      1,
+    );
+
+    await transport.emitRequest(
+      "session/request_permission",
+      {
+        sessionId: session.sessionId,
+        toolCall: {
+          toolCallId: "bash_wrapped_2",
+          kind: "execute",
+          title: "Bash",
+          content: [
+            {
+              type: "content",
+              content: {
+                type: "text",
+                text: `Requesting approval to Running: ${wrappedCommand}`,
+              },
+            },
+          ],
+        },
+        options: [{ optionId: "proceed_once", kind: "allow_once" }],
+      },
+      2,
+    );
+
+    await transport.emitRequest(
+      "session/request_permission",
+      {
+        sessionId: session.sessionId,
+        toolCall: {
+          toolCallId: "bash_wrapped_3",
+          kind: "execute",
+          title: "Bash",
+          content: [
+            {
+              type: "content",
+              content: {
+                type: "text",
+                text: "Shell tool requested.",
+              },
+            },
+            {
+              type: "content",
+              content: {
+                type: "text",
+                text: `Requesting approval to Running: ${wrappedCommand}`,
+              },
+            },
+          ],
+        },
+        options: [{ optionId: "proceed_once", kind: "allow_once" }],
+      },
+      3,
+    );
+
+    await transport.emitRequest(
+      "session/request_permission",
+      {
+        sessionId: session.sessionId,
+        toolCall: {
+          toolCallId: "bash_wrapped_4",
+          kind: "execute",
+          title: `Run ${wrappedCommand}`,
+        },
+        options: [{ optionId: "proceed_once", kind: "allow_once" }],
+      },
+      4,
+    );
+
+    await transport.emitRequest(
+      "session/request_permission",
+      {
+        sessionId: session.sessionId,
+        toolCall: {
+          toolCallId: "bash_wrapped_5",
+          title: `Execute ${wrappedCommand}`,
+        },
+        options: [{ optionId: "proceed_once", kind: "allow_once" }],
+      },
+      5,
+    );
+
+    expect(requests[0]).toMatchObject({
+      params: {
+        prompt: "OpenCode wants to run a command",
+        command: originalCommand,
+        displayCommand: originalCommand,
+      },
+    });
+    expect(requests[1]).toMatchObject({
+      params: {
+        prompt: `Requesting approval to Running: ${originalCommand}`,
+        command: originalCommand,
+        displayCommand: originalCommand,
+      },
+    });
+    expect(requests[2]).toMatchObject({
+      params: {
+        prompt: `Shell tool requested.\nRequesting approval to Running: ${originalCommand}`,
+        command: originalCommand,
+        displayCommand: originalCommand,
+      },
+    });
+    expect(requests[3]).toMatchObject({
+      params: {
+        prompt: "OpenCode wants to run a command",
+        command: originalCommand,
+        displayCommand: originalCommand,
+      },
+    });
+    expect(requests[4]).toMatchObject({
+      params: {
+        prompt: `OpenCode wants to run Execute ${originalCommand}`,
+        command: originalCommand,
+        displayCommand: originalCommand,
+      },
+    });
+  });
+
   it("captures ACP runtime modes and models from session setup", async () => {
     const runtimeEvents: unknown[] = [];
     const transport = new FakeAcpAgentTransport({

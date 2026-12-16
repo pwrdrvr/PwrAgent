@@ -485,7 +485,7 @@ export const unitGroups = {
   "windows-main": { config: "vitest.windows-ci.mts", lanes: 4, laneSize: 25, projects: ["desktop-main"] },
   "windows-renderer": {
     config: "vitest.workspace.mts", lanes: 2, laneSize: 150,
-    projects: ["desktop-renderer", "desktop-renderer-node", "messaging", "owner-core", "shared"],
+    projects: ["desktop-renderer", "desktop-renderer-node", "federation", "messaging", "owner-core", "shared"],
   },
 };
 

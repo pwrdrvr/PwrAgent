@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isCyberAccessProgram, isDaybreak, isRetiredDaybreakAlias, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import { ReplayConversationMessages } from "./replay-conversation-messages";
 import { callMcpAppTool, readMcpAppDocument, readMcpAppRegistration, resolveMcpAppItem } from "./mcp-app";
 import type { ReadMcpAppRequest, CallMcpAppToolRequest } from "@pwragent/shared/contracts/agent";
@@ -6843,6 +6844,16 @@ function pickReasoningEfforts(record: Record<string, unknown>): string[] | undef
   return efforts;
 }
 
+function codexAccessPrograms(value: unknown): Pick<BackendModelOption, "availableAccessPrograms"> {
+  const access = asRecord(value);
+  if (!Array.isArray(access?.cyber)) return {};
+  const cyber = [...new Set(access.cyber.filter(isCyberAccessProgram))];
+  const availability = access.daybreakAvailability;
+  if (availability !== undefined && availability !== "available" && availability !== "default"
+    && availability !== "unavailableForModel" && availability !== "enrollmentRequired") return {};
+  return { availableAccessPrograms: { cyber, daybreakAvailability: availability } };
+}
+
 function extractModelOptions(value: unknown): BackendModelOption[] {
   const record = asRecord(value);
   const data = Array.isArray(record?.data)
@@ -6857,7 +6868,7 @@ function extractModelOptions(value: unknown): BackendModelOption[] {
       return [];
     }
     const id = pickString(modelRecord, ["id", "name", "model"]);
-    if (!id || pickBoolean(modelRecord, ["hidden"]) === true) {
+    if (!id || isRetiredDaybreakAlias(id) || pickBoolean(modelRecord, ["hidden"]) === true) {
       return [];
     }
     const inputModalities = modelRecord.inputModalities ?? modelRecord.input_modalities;
@@ -6885,6 +6896,7 @@ function extractModelOptions(value: unknown): BackendModelOption[] {
           "supports_reasoning",
         ]) ?? (pickReasoningEfforts(modelRecord)?.length === 0 ? false : undefined),
         supportsFast: pickModelSupportsFast(modelRecord),
+        ...codexAccessPrograms(modelRecord.availableAccessPrograms),
         serviceTiers: pickModelServiceTierIds(modelRecord)
           ?? pickModelAdditionalSpeedTiers(modelRecord),
         supportsSteering: pickBoolean(modelRecord, [
@@ -6981,6 +6993,7 @@ type ConsumedCodexModel = Pick<
   // Discovery may advertise modalities added after our generated protocol.
   // Only the capabilities PwrAgent understands are projected below.
   inputModalities: string[];
+  availableAccessPrograms?: CodexModel["availableAccessPrograms"];
   serviceTiers: Array<
     Pick<CodexModel["serviceTiers"][number], "id">
   >;
@@ -7081,7 +7094,7 @@ function extractGeneratedModelOptions(
   response: ConsumedCodexModelListResponse,
 ): BackendModelOption[] {
   const models = response.data.flatMap((model): BackendModelOption[] => {
-    if (model.hidden) {
+    if (model.hidden || isRetiredDaybreakAlias(model.id)) {
       return [];
     }
 
@@ -7094,6 +7107,7 @@ function extractGeneratedModelOptions(
     return [
       {
         id: model.id,
+        ...codexAccessPrograms(model.availableAccessPrograms),
         label: formatCodexModelLabel(model.id, model.displayName),
         current: model.isDefault,
         defaultReasoningEffort: model.defaultReasoningEffort,
@@ -7143,9 +7157,6 @@ function isSparkModelId(id: string): boolean {
 }
 
 function formatCodexModelLabel(id: string, displayName?: string): string {
-  if (id.toLowerCase() === "gpt-daybreak-blue-latest") {
-    return "Daybreak Blue Latest";
-  }
   const match = /^gpt-([^-]+)(?:-(.+))?$/i.exec(id.trim());
   if (!match) {
     return displayName?.trim() || id;
@@ -7199,7 +7210,7 @@ function extractThreadRecords(value: unknown): Record<string, unknown>[] {
   return output;
 }
 
-function isMethodUnavailableError(error: unknown, method?: string): boolean {
+export function isMethodUnavailableError(error: unknown, method?: string): boolean {
   const text = error instanceof Error ? error.message : String(error);
   const normalized = text.toLowerCase();
 
@@ -7823,6 +7834,7 @@ function buildThreadStartPayload(params: {
   sandbox?: string;
   serviceTier?: string | null;
   fastMode?: boolean;
+  cyberAccessProgram?: CyberAccessProgram;
   ephemeral?: boolean;
   codexEnvironmentRuntime?: CodexThreadEnvironmentRuntime;
   config?: CodexThreadStartParams["config"];
@@ -7835,6 +7847,7 @@ function buildThreadStartPayload(params: {
 }, compatibility: CodexProtocolCompatibility): CodexThreadStartPayload {
   const base: CodexThreadStartPayload = {
     experimentalRawEvents: false,
+    ...(params.cyberAccessProgram && !params.ephemeral ? { daybreakEnabled: isDaybreak(params.cyberAccessProgram) } : {}),
   };
   if (compatibility.includePersistExtendedHistory) {
     base.persistExtendedHistory = false;
@@ -8418,6 +8431,7 @@ function buildTurnStartPayload(params: {
   reasoningSummary?: AppServerReasoningSummary;
   serviceTier?: string | null;
   fastMode?: boolean;
+  cyberAccessProgram?: CyberAccessProgram;
   approvalPolicy?: AppServerApprovalPolicy;
   approvalsReviewer?: ApprovalsReviewer;
   sandbox?: string;
@@ -8430,6 +8444,7 @@ function buildTurnStartPayload(params: {
   const base: CodexTurnStartPayload = {
     threadId: params.threadId,
     input: params.input,
+    ...(params.cyberAccessProgram ? { cyberAccessProgram: params.cyberAccessProgram } : {}),
     ...(params.clientUserMessageId?.trim()
       ? { clientUserMessageId: params.clientUserMessageId.trim() }
       : {}),
@@ -11786,6 +11801,7 @@ export class CodexAppServerClient {
   scheduleArchivedThreadMetadataRefresh(
     filter?: string,
     diagnostics?: JsonRpcObserverDiagnostics,
+    supersededMembershipRead?: Promise<unknown>,
   ): boolean {
     if (!this.initialized || this.pendingCloses > 0 || this.retired) return false;
     if (this.shouldDeferArchivedThreadMetadataRefresh(filter)) return true;
@@ -11797,7 +11813,7 @@ export class CodexAppServerClient {
     this.archivedThreadMetadataScheduledByFilter.add(cacheKey);
     const serverGeneration = this.serverGeneration;
     const generation = this.archivedThreadListingGeneration;
-    setTimeout(() => {
+    const enqueue = () => setTimeout(() => {
       // A new display may already hold the reservation after an archive mutation.
       if (generation !== this.archivedThreadListingGeneration) return;
       this.archivedThreadMetadataScheduledByFilter.delete(cacheKey);
@@ -11812,6 +11828,10 @@ export class CodexAppServerClient {
         });
       });
     }, 0);
+    // Let reconciliation start a current walk before the display's timer.
+    // The display can join that walk or use the cache if it already finished.
+    if (supersededMembershipRead) void supersededMembershipRead.then(enqueue, enqueue);
+    else enqueue();
     return true;
   }
 
@@ -13466,6 +13486,7 @@ export class CodexAppServerClient {
     serviceTier?: string | null;
     reasoningEffort?: string;
     fastMode?: boolean;
+    cyberAccessProgram?: CyberAccessProgram;
     codexEnvironmentRuntime?: CodexThreadEnvironmentRuntime;
     config?: CodexThreadStartParams["config"];
     skillExclusions?: readonly string[];
@@ -13764,6 +13785,7 @@ export class CodexAppServerClient {
     reasoningEffort?: string;
     reasoningSummary?: AppServerReasoningSummary;
     fastMode?: boolean;
+    cyberAccessProgram?: CyberAccessProgram;
     codexEnvironmentRuntime?: CodexThreadEnvironmentRuntime;
     config?: CodexThreadResumeParams["config"];
     defaultModeRequestUserInput?: boolean;
@@ -13938,6 +13960,7 @@ export class CodexAppServerClient {
         rootTurnId: params.rootTurnId,
         cwd: params.cwd,
         model: params.model,
+        cyberAccessProgram: params.cyberAccessProgram,
         reasoningEffort: params.reasoningEffort,
         reasoningSummary: params.reasoningSummary,
         serviceTier: params.serviceTier,
@@ -14740,6 +14763,7 @@ export class CodexAppServerClient {
   }
 
   async updateThreadMetadata(params: {
+    daybreakEnabled?: boolean;
     threadId: string;
     gitInfo?: {
       branch?: string | null;
@@ -14756,6 +14780,7 @@ export class CodexAppServerClient {
         {
           threadId: params.threadId,
           gitInfo: params.gitInfo,
+          daybreakEnabled: params.daybreakEnabled,
         },
       ],
       timeoutMs: this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,

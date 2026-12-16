@@ -1,4 +1,6 @@
+import { workflowTools, type WorkflowHandler } from "./pwragent-workflow-graph-agent-tools";
 import { scriptTools, type ScriptHandler } from "./pwragent-script-agent-tools";
+import { allowsForgeHint, forgeEntryPoints } from "./pwragent-capability-orientation";
 import { buildResourceCheckoutToolDefinitions, type CheckoutToolHandler, type CheckoutToolMode } from "./pwragent-resource-checkout-agent-tools";
 import type { ForgeReadHandler } from "./pwragent-forge-agent-tools";
 import { buildForgeToolDefinitions, type ForgePrToolHandler } from "./pwragent-forge-pr-agent-tools";
@@ -79,6 +81,7 @@ export type ResolvedAgentToolCatalog = {
 };
 
 type McpLookupCatalog = Pick<ResolvedAgentToolCatalog, "id" | "router">;
+let forgeDeclarations: ReturnType<typeof buildForgeToolDefinitions> | undefined;
 let parentDeclarations: McpLookupCatalog[] | undefined;
 
 // Ordinary parent threads only. The wiring selects managed review and
@@ -86,6 +89,7 @@ let parentDeclarations: McpLookupCatalog[] | undefined;
 export function resolveParentMcpLookup(
   scope: "orientation" | "file_outline",
   fileOutlineTool: import("./agent-tool-definition").AgentToolDefinition | undefined,
+  forgePolicy?: ForgeAgentToolPolicy,
 ): McpLookupCatalog[] {
   const catalogs: McpLookupCatalog[] = [];
   if (fileOutlineTool) {
@@ -94,6 +98,9 @@ export function resolveParentMcpLookup(
   if (scope === "orientation") {
     // Share only handler-free declarations. Per-thread visibility is still
     // checked by the server on each read, and outline availability is live.
+    forgeDeclarations ??= buildForgeToolDefinitions({}).filter(({ name }) => forgeEntryPoints.includes(name));
+    const visible = forgePolicy ? forgeDeclarations.filter(({ name }) => allowsForgeHint(name, forgePolicy)) : forgeDeclarations;
+    if (visible.length) catalogs.push({ id: "forge", router: new AgentToolRouter(visible) });
     parentDeclarations ??= [
       { id: "app_management", router: new AgentToolRouter([buildPwrAgentToolGuideDefinition()]) },
       { id: "thread_orchestration", router: new AgentToolRouter([
@@ -112,6 +119,7 @@ export function resolveAgentToolCatalogs(params: {
   currentTurnInputSource?: CurrentTurnInputSourceHandler;
   appManagementAllowed?: boolean;
   automationInspectionHandler?: AutomationInspectionHandler;
+  workflowHandler?: WorkflowHandler;
   scriptHandler?: ScriptHandler;
   federationHandler?: PwrAgentFederationHandler;
   mcpConnectionHandler?: PwrAgentMcpConnectionHandler;
@@ -147,6 +155,7 @@ export function resolveAgentToolCatalogs(params: {
 }): ResolvedAgentToolCatalog[] {
   const automationRouter = new AgentToolRouter([
     ...buildAutomationInspectionToolDefinitions(params.automationInspectionHandler),
+    ...workflowTools(params.workflowHandler),
     ...scriptTools(params.scriptHandler),
   ], { unsupportedMessage: "Unsupported PwrAgent automation tool." });
   const automationDynamicTools = automationRouter.buildDynamicToolSpecs();

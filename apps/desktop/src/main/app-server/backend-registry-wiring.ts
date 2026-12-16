@@ -5,6 +5,8 @@ import {
   buildOpenCodeProviderConfig,
   classifyOpenCodeVaultRecords,
   resolveOpenCodeStandaloneVaultTarget,
+  type OpenCodeRuntimeConfig,
+  type OpenCodeVaultProviderInput,
 } from "../acp/opencode-provider-config";
 import {
   ProviderConcurrencyScheduler,
@@ -49,8 +51,11 @@ import { createProviderRuntimeResourceController } from "../codex-app-server/por
 import { verifyPortableProvider } from "../codex-app-server/portable-provider-probe";
 import {
   codexModelProviderApiKeyEnv,
+  filterProvidersForHarness,
+  providerRunsOnHarness,
   type CodexModelProviderSettings,
 } from "@pwragent/shared/codex-model-providers";
+import type { CodexModelProviderCatalogState } from "@pwragent/shared/contracts/backend";
 import { ThreadCorrespondenceStore } from "./thread-correspondence-store";
 import { PendingEnvironmentLaunchStore } from "./pending-environment-launch-store";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -736,7 +741,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
         const args = buildCodexClientArgs(
             env,
             configOverrides,
-            settingsService?.resolveCodexModelProviders?.() ?? [],
+            filterProvidersForHarness(settingsService?.resolveCodexModelProviders?.() ?? [], "codex"),
             getOwnerHostServices().runtimePolicy,
           );
         if (tokenMiserStateDir) {
@@ -782,7 +787,8 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
           })!
         : undefined,
       resolveModelProviderIds: () => new Set(
-        (settingsService?.resolveCodexModelProviders?.() ?? []).map((provider) => provider.id),
+        filterProvidersForHarness(settingsService?.resolveCodexModelProviders?.() ?? [], "codex")
+          .map((provider) => provider.id),
       ),
       // Codex reaches PwrAgent through dynamic tools, so the skills PwrAgent
       // ships reach it as files under a root it scans.
@@ -836,7 +842,10 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
   const codexClient: RegistryDependencies["codexClient"] = options?.codexClient ?? replayClients?.codexClient ?? createProviderRuntimeClient(
     createCodexGenerations(),
     {
-      resolveProviders: () => settingsService?.resolveCodexModelProviders?.() ?? [],
+      resolveProviders: () => filterProvidersForHarness(
+        settingsService?.resolveCodexModelProviders?.() ?? [],
+        "codex",
+      ),
       create: createCodexGenerations,
       resolveTitleHelperModels: () => {
         const settings = ports.resolveHelperModelSettingsFn();
@@ -874,13 +883,20 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     if (typeof settingsService?.onCodexModelProviderCatalogRefresh === "function") {
       ports.unsubscribers.push(settingsService.onCodexModelProviderCatalogRefresh(async (providerIds) => {
         const configuredProviders = ports.resolveCodexModelProvidersFn();
-        const coveredBaseUrls = configuredProviders.map((provider) => provider.baseUrl);
+        const codexProviders = filterProvidersForHarness(configuredProviders, "codex");
+        const openCodeProviders = filterProvidersForHarness(configuredProviders, "opencode");
+        const openCodeOnlyProviders = openCodeProviders.filter((provider) => !providerRunsOnHarness(provider, "codex"));
+        const coveredBaseUrls = openCodeProviders.map((provider) => provider.baseUrl);
         const requestedIds = providerIds && providerIds.length > 0 ? new Set(providerIds) : undefined;
-        const configuredIds = new Set(configuredProviders.map((provider) => provider.id));
+        const codexIds = new Set(codexProviders.map((provider) => provider.id));
         const requestedCodexIds = requestedIds
-          ? [...requestedIds].filter((id) => configuredIds.has(id))
+          ? [...requestedIds].filter((id) => codexIds.has(id))
           : undefined;
         const shouldRefreshCodex = requestedIds === undefined || (requestedCodexIds?.length ?? 0) > 0;
+        const requestedOpenCodeOnlyProviders = requestedIds
+          ? openCodeOnlyProviders.filter((provider) => requestedIds.has(provider.id))
+          : openCodeOnlyProviders;
+        const shouldRefreshOpenCodeOnly = requestedOpenCodeOnlyProviders.length > 0;
 
         // Classify standalone vault keys without reading secrets so refreshing
         // one configured provider or one vault key never fans out across all
@@ -902,6 +918,17 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
               });
               return ports.codexModelProviderCatalog.listModelOptions().catch(() => []);
             })
+          : Promise.resolve();
+
+        const refreshOpenCodeOnly = shouldRefreshOpenCodeOnly
+          ? (async () => {
+              for (const provider of requestedOpenCodeOnlyProviders) {
+                ports.codexModelProviderCatalog.invalidateProvider(provider.id);
+              }
+              await ports.codexModelProviderCatalog
+                .discoverProviders(requestedOpenCodeOnlyProviders)
+                .catch(() => undefined);
+            })()
           : Promise.resolve();
 
         const refreshStandaloneVault = shouldRefreshStandalone
@@ -933,8 +960,8 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
             })()
           : Promise.resolve();
 
-        await Promise.all([refreshCodex, refreshStandaloneVault]);
-        if (shouldRefreshCodex || shouldRefreshStandalone) {
+        await Promise.all([refreshCodex, refreshOpenCodeOnly, refreshStandaloneVault]);
+        if (shouldRefreshCodex || shouldRefreshOpenCodeOnly || shouldRefreshStandalone) {
           ports.acpBackend.invalidateOpenCodeRuntimeConfig();
           await ports.emit({
             backend: "acp:opencode",
@@ -1372,13 +1399,14 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
                 { id: "mcp_connections", router: new AgentToolRouter(buildMcpGatewayToolDefinitions(ports.mcpGatewayTools)) },
                 { id: "forge", router: new AgentToolRouter(ports.buildTaskMonitorForgeToolDefinitions(ports.resolveForgeToolPolicy())) },
               ]
-            : scope ? resolveParentMcpLookup(scope, ports.fileOutlineTool)
+            : scope ? resolveParentMcpLookup(scope, ports.fileOutlineTool, scope === "orientation" ? ports.resolveForgeToolPolicy() : undefined)
             : resolveAgentToolCatalogs({
               appManagementAllowed: true, // Per-actor discovery is checked below for each MCP request.
               routingTools,
               appManagementHandler: ports.appManagementHandler,
               currentTurnInputSource: ports.currentTurnInputSource,
               automationInspectionHandler: ports.automationInspectionHandler,
+              workflowHandler: ports.workflowHandler,
               scriptHandler: ports.scriptHandler,
               federationHandler: ports.federationHandler,
               mcpGatewayTools: ports.mcpGatewayTools,
@@ -1621,66 +1649,27 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     createAcpClient: options?.createAcpClient,
     createAcpTransport: options?.createAcpTransport,
     ...(resolveHostSpawnEnvFn ? { resolveBaseEnv: resolveHostSpawnEnvFn } : {}),
-    resolveOpenCodeCatalogSummary: () =>
-      buildOpenCodeCatalogSummary({
-        providers: ports.resolveCodexModelProvidersFn(),
-        codexCatalogStates: ports.codexModelProviderCatalog.catalogStates(),
+    resolveOpenCodeCatalogSummary: () => {
+      const configuredProviders = ports.resolveCodexModelProvidersFn();
+      return buildOpenCodeCatalogSummary({
+        providers: configuredProviders,
+        codexCatalogStates: ports.codexModelProviderCatalog.catalogStatesForProviders(configuredProviders),
         vaultRecords: settingsService?.readApiKeyRecords?.() ?? [],
         readStandaloneState: (baseUrl) =>
           ports.codexModelProviderCatalog.standaloneCatalogState(baseUrl),
-      }),
-    resolveOpenCodeRuntimeConfig: async () => {
-      const configuredProviders = ports.resolveCodexModelProvidersFn();
-      const coveredBaseUrls = configuredProviders.map((provider) => provider.baseUrl);
-      const [providers, providerKeys, rawVaultEntries] = await Promise.all([
-        Promise.all(
-          configuredProviders.map((provider) =>
-            ports.codexModelProviderCatalog
-              .resolveRuntimeProvider(provider)
-              .catch(() => provider),
-          ),
-        ),
-        ports.resolveCodexModelProviderKeysFn().catch(() => ({})),
-        settingsService?.resolveEligibleOpenCodeVaultEntries?.(coveredBaseUrls).catch(() => []) ?? Promise.resolve([]),
-      ]);
-      let standaloneStateChanged = false;
-      const vaultEntries = await Promise.all(
-        rawVaultEntries.map(async (entry) => {
-          if (entry.discoveredModels?.length) return entry;
-          const target = resolveOpenCodeStandaloneVaultTarget(entry.record);
-          if (!target) return entry;
-          const before = ports.codexModelProviderCatalog.standaloneCatalogState(target.baseUrl);
-          const discoveredModels = await ports.codexModelProviderCatalog
-            .discoverStandaloneEndpointModels(target.baseUrl, entry.secret)
-            .catch(() => []);
-          const after = ports.codexModelProviderCatalog.standaloneCatalogState(target.baseUrl);
-          if (
-            before.status !== after.status
-            || before.discoveredCount !== after.discoveredCount
-            || before.error !== after.error
-          ) {
-            standaloneStateChanged = true;
-          }
-          return discoveredModels.length > 0
-            ? { ...entry, discoveredModels }
-            : entry;
-        }),
-      );
-      // Settings' vault rows and the Providers step read this cached state;
-      // without a notice they keep saying "not checked" until a manual
-      // refresh. A cached read changes nothing and sends nothing.
-      if (standaloneStateChanged) {
-        void ports.emit({
-          backend: "acp:opencode",
-          notification: { method: "backend/providerStatus/updated", params: { backend: "acp:opencode" } },
-        }).catch(() => undefined);
-      }
-      return buildOpenCodeProviderConfig({
-        providers,
-        providerKeys,
-        vaultEntries,
       });
     },
+    resolveOpenCodeRuntimeConfig: async () => await resolveOpenCodeRuntimeConfigWithNotice({
+      resolveCodexModelProviders: ports.resolveCodexModelProvidersFn,
+      resolveCodexModelProviderKeys: ports.resolveCodexModelProviderKeysFn,
+      resolveEligibleOpenCodeVaultEntries: (coveredBaseUrls) =>
+        settingsService?.resolveEligibleOpenCodeVaultEntries?.(coveredBaseUrls) ?? Promise.resolve([]),
+      catalog: ports.codexModelProviderCatalog,
+      emitProviderStatusUpdated: () => ports.emit({
+        backend: "acp:opencode",
+        notification: { method: "backend/providerStatus/updated", params: { backend: "acp:opencode" } },
+      }),
+    }),
     ...(process.platform !== "win32" && tokenMiserHookBridge
       ? {
           antigravityTokenMiserHook: {
@@ -1910,7 +1899,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     codex: {
       // Codex's own catalog, then every configured provider's models. A
       // provider that cannot be reached must not hide Codex's models.
-      listModels: !openAiProviderEnabled || codexModelClient.listModels || resolveCodexModelProvidersFn().length
+      listModels: !openAiProviderEnabled || codexModelClient.listModels || Boolean(options?.resolveCodexModelProviders || settingsService)
         ? async (diagnostics) => [
             ...(openAiProviderEnabled ? await codexModelClient.listModels?.(diagnostics) ?? [] : []),
             ...await ports.codexModelProviderCatalog.listModelOptions().catch((error: unknown) => {
@@ -2470,7 +2459,12 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     resolveBoundedCommandHelper: (caller) => {
       try {
         const origin = caller.backend;
-        if (origin !== "codex" && origin !== "claude" && origin !== "acp:antigravity") return;
+        if (
+          origin !== "codex"
+          && origin !== "claude"
+          && origin !== "acp:antigravity"
+          && origin !== "acp:opencode"
+        ) return;
         return boundedCommandHelper(settingsService ?? getDesktopSettingsService(), codexClient, async (usage, helperBackend) => {
           if (caller.turnId) await threadUsageLedger.recordTokenMiserHelperInference({
             threadId: caller.threadId, turnId: caller.turnId, inferenceId: randomUUID(), usage,
@@ -2585,4 +2579,92 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     codexRuntimeSupervisor,
   });
   return registry;
+}
+
+export async function resolveOpenCodeRuntimeConfigWithNotice(params: {
+  resolveCodexModelProviders: () => readonly CodexModelProviderSettings[];
+  resolveCodexModelProviderKeys: () => Promise<Record<string, string>>;
+  resolveEligibleOpenCodeVaultEntries?: (coveredBaseUrls: readonly string[]) => Promise<readonly OpenCodeVaultProviderInput[]>;
+  catalog: Pick<
+    CodexModelProviderCatalog,
+    "catalogStatesForProviders" | "resolveRuntimeProvider" | "standaloneCatalogState" | "discoverStandaloneEndpointModels"
+  >;
+  emitProviderStatusUpdated: () => Promise<unknown>;
+}): Promise<OpenCodeRuntimeConfig | undefined> {
+  const configuredProviders = params.resolveCodexModelProviders();
+  const openCodeProviders = filterProvidersForHarness(configuredProviders, "opencode");
+  const codexOnlyProviders = configuredProviders.filter((provider) => !providerRunsOnHarness(provider, "opencode"));
+  const coveredBaseUrls = openCodeProviders.map((provider) => provider.baseUrl);
+  const [providerKeys, rawVaultEntries] = await Promise.all([
+    params.resolveCodexModelProviderKeys().catch((): Record<string, string> => ({})),
+    params.resolveEligibleOpenCodeVaultEntries?.(coveredBaseUrls).catch(() => []) ?? Promise.resolve([]),
+  ]);
+  const beforeOpenCodeStates = params.catalog.catalogStatesForProviders(openCodeProviders);
+  const resolvedOpenCodeProviders = await Promise.all(
+    openCodeProviders.map((provider) =>
+      params.catalog
+        .resolveRuntimeProvider(provider, providerKeys)
+        .catch(() => provider),
+    ),
+  );
+  const afterOpenCodeStates = params.catalog.catalogStatesForProviders(openCodeProviders);
+  const openCodeProviderStateChanged = didCatalogStatesChange(beforeOpenCodeStates, afterOpenCodeStates);
+  const providers = [...resolvedOpenCodeProviders, ...codexOnlyProviders];
+  let standaloneStateChanged = false;
+  const vaultEntries = await Promise.all(
+    rawVaultEntries.map(async (entry) => {
+      if (entry.discoveredModels?.length) return entry;
+      const target = resolveOpenCodeStandaloneVaultTarget(entry.record);
+      if (!target) return entry;
+      const before = params.catalog.standaloneCatalogState(target.baseUrl);
+      const discoveredModels = await params.catalog
+        .discoverStandaloneEndpointModels(target.baseUrl, entry.secret)
+        .catch(() => []);
+      const after = params.catalog.standaloneCatalogState(target.baseUrl);
+      if (
+        before.status !== after.status
+        || before.discoveredCount !== after.discoveredCount
+        || before.error !== after.error
+      ) {
+        standaloneStateChanged = true;
+      }
+      return discoveredModels.length > 0
+        ? { ...entry, discoveredModels }
+        : entry;
+    }),
+  );
+  // Settings' provider/vault rows and the Providers step read this cached
+  // state; without a notice they keep saying "not checked" or "pending"
+  // until a manual refresh. A cached read changes nothing and sends nothing.
+  if (openCodeProviderStateChanged || standaloneStateChanged) {
+    void params.emitProviderStatusUpdated().catch(() => undefined);
+  }
+  return buildOpenCodeProviderConfig({
+    providers,
+    providerKeys,
+    vaultEntries,
+  });
+}
+
+function didCatalogStatesChange(
+  before: readonly CodexModelProviderCatalogState[],
+  after: readonly CodexModelProviderCatalogState[],
+): boolean {
+  if (before.length !== after.length) return true;
+  for (let i = 0; i < before.length; i += 1) {
+    const prev = before[i];
+    const next = after[i];
+    if (
+      prev.id !== next.id
+      || prev.status !== next.status
+      || prev.discoveredCount !== next.discoveredCount
+      || prev.error !== next.error
+      || prev.truncated !== next.truncated
+      || prev.harnessSupport !== next.harnessSupport
+      || prev.harnessSupportNote !== next.harnessSupportNote
+    ) {
+      return true;
+    }
+  }
+  return false;
 }

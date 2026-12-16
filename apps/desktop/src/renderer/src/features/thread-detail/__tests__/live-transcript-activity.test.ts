@@ -1603,3 +1603,60 @@ describe("summarizeLiveActivity for cd-prefixed commands", () => {
     expect(summarizeLiveActivity([replay])).toBe(summarizeLiveActivity(live));
   });
 });
+
+describe("buildLiveToolDetails for automatic Token Miser wrappers", () => {
+  const originalCommand = "node --test noisy.test.mjs";
+  const wrappedCommand = [
+    "__tm_w=0",
+    "if ( : >> '/tmp/tm.out' && : >> '/tmp/tm.done' ) 2>/dev/null; then",
+    "  __tm_w=1",
+    "fi",
+    `( if [ "$__tm_w" -eq 1 ]; then exec >| '/tmp/tm.out' 2>&1; fi`,
+    originalCommand,
+    ")",
+    "__tm_rc=$?",
+    `if [ "$__tm_w" -eq 1 ]; then`,
+    `  __tm_sz=$(command wc -c < '/tmp/tm.out' 2>/dev/null | command tr -d '[:space:]')`,
+    `  if [ -n "$__tm_sz" ] && [ "$__tm_sz" -gt 5000 ]; then`,
+    `    printf '%s\\n' "$__tm_rc" >| '/tmp/tm.done'`,
+    "    __tm_i=0",
+    `    while [ ! -s '/tmp/tm.ready' ] && [ "$__tm_i" -lt 1440 ]; do`,
+    "      command sleep 0.025 2>/dev/null || command sleep 1",
+    "      __tm_i=$((__tm_i + 1))",
+    "    done",
+    `    if [ -s '/tmp/tm.resp' ]; then`,
+    "      command cat '/tmp/tm.resp'",
+    "    else",
+    "      command cat '/tmp/tm.out'",
+    "    fi",
+    "  else",
+    "    command cat '/tmp/tm.out'",
+    "  fi",
+    "fi",
+    '(exit "$__tm_rc")',
+  ].join("\n");
+
+  it("unwraps rawCommand, displayCommand, and commandActions fallback names without leaking wrapper text", () => {
+    const shellDetails = buildLiveToolDetails({
+      id: "cmd-shell",
+      type: "commandExecution",
+      command: wrappedCommand,
+      commandSource: "shell",
+      commandActions: [{ type: "unknown", name: wrappedCommand }],
+      status: "completed",
+    });
+    expect(shellDetails[0]?.label).toBe(originalCommand);
+    expect(shellDetails[0]?.command?.displayCommand).toBe(originalCommand);
+    expect(shellDetails[0]?.command?.rawCommand).toBe(originalCommand);
+
+    const toolDetails = buildLiveToolDetails({
+      id: "cmd-tool",
+      type: "commandExecution",
+      command: wrappedCommand,
+      commandSource: "tool",
+      status: "completed",
+    });
+    expect(toolDetails[0]?.label).toBe(originalCommand);
+    expect(toolDetails[0]?.command?.displayCommand).toBe(originalCommand);
+  });
+});

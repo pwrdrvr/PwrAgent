@@ -1,0 +1,325 @@
+import fc from "fast-check";
+import { expect, it } from "vitest";
+import {
+  WorkflowEngine, type WorkflowPorts, type WorkflowRun, type WorkflowStore,
+} from "@pwragent/owner-core/workflow-graph-engine";
+import { validateWorkflowGraph, type WorkflowGraph, type WorkflowNode } from "@pwragent/shared/workflow-graph";
+import { builtinWorkflows } from "../workflows/builtin-workflows";
+import { createSimulatedClock, drainSchedulerUntil, dstRunCount } from "./helpers/dst-kit";
+
+const actor = { backend: "codex" as const, threadId: "agent", turnId: "turn" };
+const graph = (node: WorkflowNode, slug = "test"): WorkflowGraph => ({
+  id: slug, slug, version: 1, inputs: {}, nodes: [node], limits: { maxStepsPerRun: 512, maxIterations: 3 },
+  edges: [{ from: node.id, port: "ok", exit: "done" }],
+});
+const leaf = { id: "work", type: "tool", name: "test", timeoutMs: 1000 } as const;
+
+function fixture(
+  graphs: WorkflowGraph[], overrides: Partial<WorkflowPorts> = {}, beforeCommit?: (run: WorkflowRun) => void,
+) {
+  const files: unknown[] = [];
+  const saves: WorkflowRun["status"][] = [];
+  let checkpoint: WorkflowRun;
+  const store: WorkflowStore = {
+    admitTurn() {},
+    write(value) { return String(files.push(value) - 1); },
+    read(key) { return files[Number(key)]; },
+    get(slug) { return graphs.find((g) => g.slug === slug)!; },
+    save(run) {
+      beforeCommit?.(run);
+      run.revision++;
+      saves.push(run.status);
+      checkpoint = structuredClone(run);
+    },
+  };
+  const engine = () => new WorkflowEngine(store, {
+    action: async () => ({}), gate: async () => ({ prUrl: "fixture", headSha: "a", baseRefName: "main" }), now: () => 0,
+    sleep: (_, signal) => new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason))),
+    ...overrides,
+  });
+  const first = engine();
+  const run = (input = {}) => first.drive(first.create(validateWorkflowGraph(graphs[0]), input, actor));
+  return { first, engine, run, saves, latest: () => checkpoint };
+}
+
+it("bounds re-entry, step count and reserved cost against an independent review-loop model", async () => {
+  await fc.assert(fc.asyncProperty(fc.integer({ min: 0, max: 7 }), fc.integer({ min: 1, max: 32 }),
+    fc.integer({ min: 0, max: 5 }), async (failures, steps, budget) => {
+      const ready = structuredClone(builtinWorkflows[0]!);
+      ready.limits.maxStepsPerRun = steps;
+      ready.limits.maxCostUsd = budget;
+      let reviews = 0;
+      let turns = 0;
+      const f = fixture([ready], { action: async (action) => {
+        if (action.type === "script") return { dirty: false, behind: 0, base: "main" };
+        if (action.type === "tool") return { openFindings: Number(reviews++ < failures), findings: [] };
+        turns++;
+        return {};
+      } });
+      const run = await f.run({ prUrl: "fixture" });
+      // Three setup nodes, then five nodes per repair, then a clean CI, review, match and head confirmation.
+      const clean = 7 + 5 * failures;
+      const costStop = budget < failures ? 6 + 5 * budget : Infinity;
+      const cycleStop = failures > 3 ? 23 : Infinity;
+      const count = Math.min(steps, costStop, cycleStop, clean);
+      expect(run.count).toBe(count);
+      expect(turns).toBe(Math.min(failures, Math.max(0, Math.floor((count - 2) / 5))));
+      expect(run.micros).toBe(turns * 1e6);
+      expect(run.status).toBe(clean === count ? "succeeded" : "failed");
+      if (count < clean) expect(run.error).toBe(count === cycleStop ? "maxIterations"
+        : count === steps ? "maxStepsPerRun" : "maxCostUsd");
+    }), { numRuns: dstRunCount(12) });
+});
+
+it("halts before a second decision exceeds the budget", async () => {
+  const g = graph({ id: "work", timeoutMs: 1000, type: "decision", args: { decisionId: "d", inputs: [1, 2] }, path: "state", ports: ["ok"] });
+  g.limits.maxCostUsd = 0.001;
+  let calls = 0;
+  const run = await fixture([g], { action: async () => ++calls }).run();
+  expect([run.error, calls]).toEqual(["maxCostUsd", 0]);
+});
+
+it("joins in input order under scheduled completions with bounded workers and explicit partial outcomes", async () => {
+  await fc.assert(fc.asyncProperty(fc.scheduler(), fc.array(fc.boolean(), { minLength: 1, maxLength: 24 }),
+    fc.integer({ min: 1, max: 6 }), fc.boolean(), async (scheduler, failures, concurrency, collect) => {
+      const g = graph({ id: "each", type: "foreach", timeoutMs: 1000, concurrency, items: "input.jobs",
+        action: { type: "tool", name: "job", args: { index: "$item" } }, failure: collect ? "collect" : "fail" });
+      g.inputs.jobs = "array";
+      g.edges[0] = { from: "each", port: "ok", to: "record" };
+      if (collect) {
+        g.edges.push({ from: "each", port: "partial", to: "partial" });
+        g.nodes.push({ ...leaf, id: "partial", args: { results: "$nodes.each" } });
+        g.edges.push({ from: "partial", port: "ok", exit: "partial" });
+      }
+      g.nodes.push({ ...leaf, id: "record", args: { results: "$nodes.each" } });
+      g.edges.push({ from: "record", port: "ok", exit: "done" });
+      let active = 0;
+      let peak = 0;
+      let joined: unknown;
+      const f = fixture([g], { action: async (_, args) => {
+        if (args.results) {
+          joined = args.results;
+          return {};
+        }
+        peak = Math.max(peak, ++active);
+        const index = await scheduler.schedule(Promise.resolve(Number(args.index)));
+        active--;
+        if (failures[index]) throw new Error("job failed");
+        return index;
+      } });
+      let done = false;
+      const result = f.run({ jobs: failures.map((_, i) => i) }).finally(() => { done = true; });
+      await drainSchedulerUntil(scheduler, () => done);
+      const run = await result;
+      expect(active).toBe(0);
+      expect(peak).toBe(Math.min(failures.length, concurrency));
+      const failed = !collect && failures.includes(true);
+      expect(run.status).toBe(failed ? "failed" : "succeeded");
+      expect(run.exit).toBe(failed ? undefined : failures.includes(true) ? "partial" : "done");
+      expect(joined).toEqual(failed ? undefined : failures.map((bad, value) => bad ? { failed: true } : { port: "ok", value }));
+    }), {
+      numRuns: dstRunCount(8),
+      examples: [[fc.schedulerFor([1]), [true], 1, true]],
+    });
+});
+
+it.each(["wait", "approval"] as const)("restores a %s deadline across a restart, ignoring stale delivery", async (type) => {
+  const clock = createSimulatedClock();
+  try {
+    const g = graph(type === "wait" ? { id: "gate", type, when: "ci_passed", timeoutMs: 1000 }
+      : { id: "gate", type, message: "Continue?", timeoutMs: 1000 });
+    if (type === "approval") g.edges = ["approved", "rejected"].map((port) => ({ from: "gate", port, exit: port }));
+    const pending = Promise.withResolvers<"approved" | "ok">();
+    let calls = 0;
+    const f = fixture([g], { now: clock.now, gate: async () => {
+      if (++calls === 1) return pending.promise;
+      return type === "approval" ? "rejected" : "ok";
+    } });
+    const interrupted = f.run();
+    const checkpoint = f.latest();
+    f.first.suspend();
+    await interrupted;
+    clock.jump(-10);
+    clock.advance(900);
+    const resumed = await f.engine().drive(checkpoint);
+    pending.resolve(type === "approval" ? "approved" : "ok");
+    expect(resumed).toMatchObject({ status: "succeeded", count: 1, exit: type === "approval" ? "rejected" : "done" });
+    expect(f.saves.filter((s) => s === "succeeded")).toHaveLength(1);
+  } finally {
+    clock.restore();
+  }
+});
+
+it("never dispatches after an expired wait or an ambiguous interrupted action", async () => {
+  for (const node of [leaf, { id: "gate", type: "wait", when: "ci_failed", timeoutMs: 10 } as const]) {
+    let now = 0;
+    let calls = 0;
+    const hang = () => { calls++; return new Promise<never>(() => {}); };
+    const f = fixture([graph(node)], { now: () => now, gate: hang, action: hang });
+    const result = f.run();
+    f.first.suspend();
+    await result;
+    now = 10;
+    const resumed = await f.engine().drive(f.latest());
+    expect(resumed.error).toBe(node.type === "wait" ? "timeout" : "interrupted");
+    expect(calls).toBe(1);
+  }
+});
+
+function nested(depth: number) {
+  return Array.from({ length: depth }, (_, i) => graph(i === depth - 1 ? leaf
+    : { id: "child", type: "sub_workflow", slug: "g" + (i + 1), version: 1, timeoutMs: 100 }, "g" + i));
+}
+
+it.each([1, 7, 8, 9])("enforces nesting depth %d and never spawns orphan runs", async (length) => {
+  const graphs = nested(length);
+  const result = await fixture(graphs).run();
+  expect(result.status).toBe(length > 8 ? "failed" : "succeeded");
+  graphs.at(-1)!.nodes[0] = { id: "work", type: "sub_workflow", slug: "g0", version: 1, timeoutMs: 100 };
+  expect((await fixture(graphs).run()).error).toBe("recursion");
+});
+
+it.each([16, 32, 64])("does one dispatch per item and constant checkpoints for %d jobs", async (size) => {
+  const g = graph({ id: "each", type: "foreach", items: "input.jobs", timeoutMs: 1000, concurrency: 4,
+    failure: "fail", action: { type: "tool", name: "job" } });
+  g.inputs.jobs = "array";
+  let calls = 0;
+  const f = fixture([g], { action: async () => ++calls });
+  const run = await f.run({ jobs: Array.from({ length: size }, (_, i) => i) });
+  expect([calls, run.count, f.saves.length]).toEqual([size, size + 1, 3]);
+});
+
+it("refuses the first repair at zero cost even with one step remaining", async () => {
+  const ready = structuredClone(builtinWorkflows[0]!);
+  ready.limits = { maxIterations: 3, maxStepsPerRun: 7, maxCostUsd: 0 };
+  let turns = 0;
+  const f = fixture([ready], { action: async (action) => {
+    if (action.type === "script") return { dirty: false, behind: 0, base: "main" };
+    if (action.type === "tool") return { openFindings: 1, findings: ["fix"] };
+    turns++;
+    return {};
+  } });
+  expect(await f.run({ prUrl: "fixture" })).toMatchObject({ error: "maxCostUsd", count: 6 });
+  expect(turns).toBe(0);
+});
+
+it("an expired node aborts the outstanding action and ignores late completion", async () => {
+  const action = Promise.withResolvers<void>();
+  let aborted = false;
+  const f = fixture([graph(leaf)], {
+    action: async (_, __, signal) => {
+      signal.addEventListener("abort", () => { aborted = true; });
+      return action.promise;
+    },
+    sleep: async () => undefined,
+  });
+  expect(await f.run()).toMatchObject({ status: "failed", error: "timeout" });
+  action.resolve();
+  await action.promise;
+  expect(aborted).toBe(true);
+  expect(f.saves).toEqual(["running", "running", "failed"]);
+});
+
+it("charges nested steps to the parent and stops before any unaffordable fan-out", async () => {
+  const parent = graph({ id: "nested", type: "sub_workflow", slug: "child", version: 1, timeoutMs: 1000 });
+  parent.limits.maxStepsPerRun = 3;
+  const child = graph({ id: "bulk", type: "foreach", items: "input.list", concurrency: 2,
+    failure: "collect", action: { type: "tool", name: "sample" }, timeoutMs: 1000 }, "child");
+  child.inputs.list = "array";
+  child.edges.push({ from: "bulk", port: "partial", exit: "partial" });
+  Object.assign(parent.nodes[0]!, { args: { list: [1, 2] } });
+  let calls = 0;
+  expect(await fixture([parent, child], { action: async () => ++calls }).run()).toMatchObject({
+    status: "failed", count: 1, error: "maxStepsPerRun",
+  });
+  expect(calls).toBe(0);
+});
+
+it("rejects invalid paths, extra fields, entry cycles, duplicate ports and unbounded fan-out", () => {
+  const g = graph(leaf);
+  expect(() => validateWorkflowGraph({ ...g, edges: [{ from: "work", port: "ok", to: "work" }] })).toThrow();
+  expect(() => validateWorkflowGraph({ ...g, edges: [...g.edges, ...g.edges] })).toThrow();
+  expect(() => validateWorkflowGraph({ ...g, nodes: [{ ...leaf, extra: true }] })).toThrow();
+  expect(() => validateWorkflowGraph(graph({ id: "each", type: "foreach", items: "input.jobs", timeoutMs: 1000,
+    concurrency: 17, failure: "fail", action: { type: "tool", name: "job" } }))).toThrow();
+  const ready = structuredClone(builtinWorkflows[0]!);
+  Object.assign(ready.nodes[1]!, { path: "input.constructor.prototype" });
+  expect(() => validateWorkflowGraph(ready)).toThrow();
+});
+
+it("allows owner cancellation before a synchronous self-loop consumes its budget", async () => {
+  const g = graph(leaf);
+  g.inputs.repeat = "boolean";
+  g.nodes.push({ id: "loop", type: "match", path: "input.repeat", op: "eq", value: true, timeoutMs: 1000 });
+  g.edges = [
+    { from: "work", port: "ok", to: "loop" },
+    { from: "loop", port: "true", to: "loop" },
+    { from: "loop", port: "false", exit: "done" },
+  ];
+  g.limits.maxIterations = 100;
+  const f = fixture([g]);
+  setImmediate(() => f.first.cancel());
+  const run = await f.run({ repeat: true });
+  expect(run.status).toBe("cancelled");
+  expect(run.count).toBeLessThanOrEqual(16);
+});
+
+it("stops admitting fan-out work at the deadline even before the timeout callback runs", async () => {
+  const clock = createSimulatedClock();
+  try {
+    const g = graph({ id: "batch", type: "foreach", items: "input.jobs", timeoutMs: 10, concurrency: 1,
+      failure: "collect", action: { type: "tool", name: "job", args: { index: "$item" } } });
+    g.inputs.jobs = "array";
+    g.edges.push({ from: "batch", port: "partial", exit: "partial" });
+    const started: unknown[] = [];
+    const f = fixture([g], { now: clock.now, action: async (_, args) => {
+      started.push(args.index);
+      clock.advance(10);
+    } });
+    expect(await f.run({ jobs: [0, 1] })).toMatchObject({ status: "failed", error: "timeout" });
+    expect(started).toEqual([0]);
+  } finally {
+    clock.restore();
+  }
+});
+
+it("resumes a reserved sub-workflow before its first child step without charging twice", async () => {
+  let calls = 0;
+  const f = fixture(nested(2), { action: async () => ++calls }, (run) => {
+    if (run.count === 1) f.first.suspend();
+  });
+  await f.run();
+  expect(calls).toBe(0);
+  const reserved = f.latest();
+  expect(reserved.count).toBe(1);
+  // A checkpoint from an earlier build may already have popped a finished
+  // child. Its higher counter proves dispatch, so re-entry would duplicate it.
+  const lost = structuredClone(reserved);
+  lost.count++;
+  lost.frames[0]!.count++;
+  expect(await f.engine().drive(lost)).toMatchObject({ status: "failed", error: "interrupted" });
+  expect(calls).toBe(0);
+  expect(await f.engine().drive(reserved)).toMatchObject({ status: "succeeded", count: 2, exit: "done" });
+  expect(calls).toBe(1);
+});
+
+it.each([2, 4, 8])("publishes no checkpoint with a lost child result when unwinding %d frames", async (depth) => {
+  const checkpoints: string[] = [];
+  const f = fixture(nested(depth), {}, (run) => {
+    if (run.count === depth) checkpoints.push(run.status + ":" + run.frames.length);
+  });
+  expect((await f.run()).exit).toBe("done");
+  // Once the leaf effect has returned, the next durable state must include
+  // the parent's transition. An intermediate pop would lose the in-memory result.
+  expect(checkpoints).toEqual(["running:" + depth, "succeeded:1"]);
+});
+
+it("never advertises a successful exit when its terminal commit fails", async () => {
+  const f = fixture([graph(leaf)], {}, (run) => {
+    if (run.status === "succeeded") throw new Error("Commit failed");
+  });
+  const result = await f.run();
+  expect(result.status).toBe("failed");
+  expect(result.exit).toBeUndefined();
+  expect(f.latest().exit).toBeUndefined();
+});

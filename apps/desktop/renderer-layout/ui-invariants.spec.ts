@@ -24,6 +24,99 @@ const A11Y_EXTRA_RULES = [
 ];
 
 test.describe("Geometric & interaction UI invariants workbench", () => {
+  test("Daybreak keeps eligible older models reachable and makes a change to Standard reversible", async ({ page }) => {
+    await page.goto("/ui-invariants-workbench.html");
+    await page.waitForFunction(() => document.body.dataset.workbenchReady === "true");
+    for (const width of [650, 1200]) {
+      await page.setViewportSize({ width, height: 760 });
+      await page.evaluate((theme) => window.uiInvariantsWorkbench!.mount({
+        theme, composerMode: "launchpad", daybreakCatalog: true, sidebarHidden: true,
+      }), width === 650 ? "dark" as const : "light" as const);
+      const pill = page.getByTestId("composer-model-settings");
+      await pill.click();
+      const panel = page.getByTestId("composer-model-settings-panel");
+      const grid = panel.locator(".model-settings__grid");
+      const row = panel.locator(".model-settings__toggles");
+      const blue = panel.getByRole("button", { name: "Daybreak Blue", exact: true });
+      const checkCompact = async () => {
+        expect(Math.round((await panel.boundingBox())!.height)).toBe(367);
+        await expect(grid).toHaveCSS("height", "320px");
+        await expect(row).toHaveCSS("height", "30px");
+        await expect(panel).toBeInViewport({ ratio: 1 });
+        const hint = panel.getByRole("status");
+        if (await hint.count()) expect((await hint.boundingBox())!.height).toBeLessThanOrEqual(20);
+      };
+      await page.evaluate(() => document.fonts.ready.then(() => undefined));
+      await checkCompact();
+      await expect(blue).toHaveAttribute("aria-disabled", "true");
+      await blue.press("Enter");
+      await expect(blue).toBeFocused();
+      await expect(blue).toHaveAttribute("aria-pressed", "false");
+      await expect(panel.getByRole("status")).toContainText("GPT-6.3-Astra runs Standard only");
+      await checkCompact();
+      await panel.getByRole("button", { name: /Other/ }).click();
+      await panel.getByRole("option", { name: /GPT-6-Sol/ }).click();
+      await expect(blue).toHaveAttribute("aria-pressed", "false");
+      await blue.click();
+      await checkCompact();
+      await expect(pill).toHaveAccessibleName(/GPT-6-Sol.*Daybreak Blue on/);
+      await expect(blue).toHaveAttribute("aria-pressed", "true");
+      const bolts = panel.getByRole("group", { name: "Speed" });
+      const fast = bolts.getByRole("button", { name: "Fast", exact: true });
+      const ultra = bolts.getByRole("button", { name: "Ultrafast" });
+      await fast.click();
+      await expect(fast).toHaveAttribute("aria-pressed", "true");
+      await ultra.click();
+      await expect(fast).toHaveAttribute("aria-pressed", "false");
+      await expect(ultra).toHaveAttribute("aria-pressed", "true");
+      await ultra.click();
+      await expect(ultra).toHaveAttribute("aria-pressed", "false");
+      const axe = await runAxeAudit(page, ".model-settings__panel");
+      expect(axe.violations.map((v) => v.id)).toEqual([]);
+      await expect(panel.getByRole("option", { name: /GPT-6-Sol/ })).toHaveAttribute("aria-selected", "true");
+      await expect(panel).toBeInViewport({ ratio: 1 });
+      expect(await panel.evaluate((node) => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
+      await panel.getByRole("option", { name: /GPT-6.3-Astra/ }).click();
+      await expect(panel.getByRole("status")).toContainText("Daybreak Blue off");
+      await checkCompact();
+      await expect(pill).not.toContainText("Blue");
+      await expect(blue).toHaveAttribute("aria-pressed", "false");
+      await panel.getByRole("button", { name: "Undo" }).click();
+      await expect(pill).toHaveAccessibleName(/GPT-6-Sol.*Daybreak Blue on/);
+      await panel.getByRole("button", { name: /Use AI Providers default/ }).click();
+      await expect(panel.getByRole("status")).toContainText("Daybreak Blue off");
+      await checkCompact();
+      await panel.getByRole("button", { name: "Undo" }).click();
+      await expect(pill).toHaveAccessibleName(/GPT-6-Sol.*Daybreak Blue on/);
+      await page.keyboard.press("Escape");
+      await expect(panel).toBeHidden();
+      await expect(pill).toBeFocused();
+    }
+  });
+
+  test("Daybreak retirement and enrollment hints stay on one line", async ({ page }) => {
+    await page.goto("/ui-invariants-workbench.html");
+    await page.waitForFunction(() => document.body.dataset.workbenchReady === "true");
+    for (const state of ["alias", "locked"] as const) {
+      await page.evaluate((daybreakCatalog) => window.uiInvariantsWorkbench!.mount({
+        daybreakCatalog, composerMode: "launchpad", sidebarHidden: true,
+      }), state);
+      await page.getByTestId("composer-model-settings").click();
+      const panel = page.getByTestId("composer-model-settings-panel");
+      const hint = panel.getByRole("status");
+      await page.evaluate(() => document.fonts.ready.then(() => undefined));
+      await expect(hint).toContainText(state === "alias" ? "retires Dec 18" : "Needs Trusted Access for Cyber");
+      expect((await hint.boundingBox())!.height).toBeLessThanOrEqual(20);
+      if (state === "locked") {
+        const fast = panel.getByRole("button", { name: "Fast", exact: true });
+        await fast.press("Enter");
+        await expect(fast).toBeFocused();
+        await expect(fast).toHaveAttribute("aria-pressed", "false");
+        await expect(fast).toHaveAttribute("data-tooltip", "Fast mode is off in Settings → Models.");
+      }
+    }
+  });
+
   test("universal layout, overflow, hit-test, and layout-box laws hold across 650px-1440px", async ({ page }) => {
     const pageErrors: string[] = [];
     page.on("pageerror", (error) => pageErrors.push(error.stack ?? error.message));

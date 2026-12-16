@@ -1,3 +1,6 @@
+import { readFactoryContinuationWorktreeHead } from "../factory/factory-continuation-worktree-head";
+import type { WorkflowHandler } from "../agent-tools/pwragent-workflow-graph-agent-tools";
+import { isDaybreak, isRetiredDaybreakAlias, modelCyberPrograms, threadCyberProgram } from "@pwragent/shared/codex-daybreak";
 import type { ScriptHandler } from "../agent-tools/pwragent-script-agent-tools";
 import { PendingServerRequests } from "./pending-server-requests";
 import { unwrapAutomaticTokenMiserCommand } from "@pwragent/shared/command-action-labels";
@@ -187,6 +190,7 @@ import {
 import {
   attributeCodexProviderUsageLine,
   codexProviderIdOfModel,
+  providerRunsOnHarness,
   withCodexProviderSnapshotRates,
   parseCodexProviderModelId,
   type CodexModelProviderSettings,
@@ -499,7 +503,7 @@ import { buildThreadMarkdownLink, buildThreadUrl } from "@pwragent/shared/contra
 import { isThreadSnoozed } from "@pwragent/shared/contracts/thread-snooze";
 import { isTokenMiserSubAgent, parseClaudeSubAgentTranscriptThreadId } from "@pwragent/shared/subagent-kind";
 import { shortenDerivedThreadTitle } from "@pwragent/shared/thread-titles";
-import { type FederationInstanceId, federatedThreadIdentityKey } from "@pwragent/shared/contracts/federation";
+import { type FederationInstanceId, federatedThreadIdentityKey, isRemoteFederationTarget } from "@pwragent/shared/contracts/federation";
 import {
   type InspectTokenMiserOutputRequest,
   type InspectTokenMiserOutputResponse,
@@ -678,7 +682,7 @@ import {
 } from "../agent-tools/agent-tool-router";
 import { buildTokenMiserToolDefinitions } from "../agent-tools/token-miser-agent-tools";
 import { buildFileOutlineTool } from "../agent-tools/file-outline-tool";
-import { buildPwrAgentCapabilityOrientation, CREATE_JOB_MONITOR, FILE_OUTLINE, ORIENTED_PWRAGENT_TOOLS } from "../agent-tools/pwragent-capability-orientation";
+import { allowsForgeHint, buildPwrAgentCapabilityOrientation, CAPABILITY_PROMPT_TOOLS, CREATE_JOB_MONITOR, FILE_OUTLINE } from "../agent-tools/pwragent-capability-orientation";
 import { VOICE_MANAGER_AGENT_NAME } from "../../shared/native-voice";
 import {
   buildPwrAgentToolSearchDefinition,
@@ -1651,6 +1655,7 @@ export class DesktopBackendRegistry {
   private starMapHandler?: PwrAgentStarMapHandler;
   private threadTodoHandler?: PwrAgentThreadTodoHandler;
   private terminalOutputHandler?: TerminalOutputToolHandler;
+  workflowHandler?: WorkflowHandler;
   scriptHandler?: ScriptHandler;
   private openAIDecisionsHandler?: PwrAgentOpenAIDecisionsHandler;
   private factoryHandler?: PwrAgentFactoryHandler;
@@ -2148,7 +2153,7 @@ export class DesktopBackendRegistry {
 
   private readonly agentMemory = new AgentMemoryStore(undefined, () => this.assertThreadOwnership());
 
-  private readonly promptTemplateOwner: PromptTemplateOwner = async ({ backend, threadId, turnId }, preview) => {
+  readonly promptTemplateOwner: PromptTemplateOwner = async ({ backend, threadId, turnId }, preview) => {
     const ref = { backend, threadId };
     const overlay = await this.overlayStore.getThreadOverlayState(ref);
     const thread = this.getCachedNavigationThread(ref) ?? await this.resolveThread(ref);
@@ -2937,6 +2942,7 @@ export class DesktopBackendRegistry {
       get threadTodoHandler() { return current().threadTodoHandler; },
       get fileOutlineTool() { return current().fileOutlineTool; },
       get terminalOutputHandler() { return current().terminalOutputHandler; },
+      get workflowHandler() { return current().workflowHandler; },
       get scriptHandler() { return current().scriptHandler; },
       get openAIDecisionsHandler() { return current().openAIDecisionsHandler; },
       get factoryHandler() { return current().factoryHandler; },
@@ -2971,6 +2977,7 @@ export class DesktopBackendRegistry {
       withPendingStartedThreads: (...args: Parameters<typeof this.withPendingStartedThreads>) => this.withPendingStartedThreads(...args),
       get worktreeArchiveService() { return current().worktreeArchiveService; },
       get worktreeRecoveryService() { return current().worktreeRecoveryService; },
+      readProjectPathRedirects: () => current().overlayStore.readProjectPathRedirects?.() ?? [],
       writeThreadLock: (...args: Parameters<typeof this.writeThreadLock>) => this.writeThreadLock(...args),
     };
   }
@@ -3602,6 +3609,60 @@ export class DesktopBackendRegistry {
       cwd: await this.resolveAcpHelperWorkspace(),
       run: (prompt) => this.acpBackend.runEphemeralPrompt(params.backend, prompt),
     });
+  }
+
+  async workflowGitState(backend: AppServerBackendKind, threadId: string, pr: PrSummary) {
+    const cwd = await this.resolveThreadWorkspaceCwd(backend, threadId);
+    if (!cwd) throw new Error("Missing workflow workspace");
+    const local = await readFactoryContinuationWorktreeHead(cwd, (args) => defaultThreadGitRunner(cwd, args));
+    if (!local || local.headOid !== pr.headSha) throw new Error("Checkout does not match the selected PR");
+    const hints = openPrBaseHints([pr]);
+    if (!pr.headSha || !hints.length) throw new Error("Workflow needs a published, open PR");
+    const state = await this.gitWorkingStateService.readWorkingState(cwd, {
+      openPrBaseHints: hints, acceptedPushedCommitShas: [pr.headSha],
+    });
+    const { baseRefName, repositoryKey } = hints[0]!;
+    if (!state?.baseBranch || (state.baseRepository && state.baseRepository !== repositoryKey)
+      || (state.baseBranch !== baseRefName && state.baseBranch.slice(state.baseBranch.indexOf("/") + 1) !== baseRefName)) {
+      throw new Error("Selected PR base is unavailable in this workspace");
+    }
+    return state;
+  }
+
+  async workflowReview(
+    actor: { backend: AppServerBackendKind; threadId: string; turnId: string }, branch: string, signal: AbortSignal,
+    expected?: { prUrl: string; headSha: string; baseRefName: string },
+  ) {
+    const request = {
+      backend: actor.backend, threadId: actor.threadId, runMode: "pwragent-sub-agent" as const,
+      afterReview: "wait" as const,
+      target: expected ? { type: "pullRequest" as const, url: expected.prUrl } : { type: "baseBranch" as const, branch },
+    };
+    // The agent's start_review queues behind its live turn. Workflow CI can
+    // finish hours later. Authorize the same operation before owner dispatch.
+    const denied = await this.authorizeAgentToolMcpCall({
+      ...actor, catalogId: "thread_orchestration", tool: "start_review", arguments: request,
+    });
+    if (denied) throw new Error("Managed workflow review denied");
+    signal.throwIfAborted();
+    const attribution = await this.readDelegatedTurnAncestry(actor);
+    return this.managedReviewService.submitWorkflowReview(request, attribution, signal, expected);
+  }
+
+  async workflowApproval(
+    actor: { backend: AppServerBackendKind; threadId: string; turnId: string }, message: string, signal: AbortSignal,
+  ) {
+    const response = await this.handleServerRequest(actor.backend, {
+      method: "mcpServer/elicitation/request",
+      params: {
+        threadId: actor.threadId, turnId: actor.turnId, requestId: "workflow-" + randomUUID(),
+        serverName: "PwrAgent Workflow", mode: "form", requestedSchema: { type: "object", properties: {} },
+        message, _meta: null,
+      },
+    }, signal);
+    const action = readRecord(response)?.action;
+    if (action !== "accept" && action !== "decline") throw new Error("Approval unavailable");
+    return action === "accept" ? "approved" as const : "rejected" as const;
   }
 
   async callScriptTool(
@@ -4983,6 +5044,7 @@ export class DesktopBackendRegistry {
         reasoningEffort: overlay?.reasoningEffort ?? thread.reasoningEffort,
         serviceTier: overlay?.serviceTier ?? thread.serviceTier,
         fastMode: overlay?.fastMode ?? thread.fastMode,
+        cyberAccessProgram: threadCyberProgram(overlay, thread),
         linkedDirectories: dedupeLinkedDirectoriesByNormalizedIdentity([
           ...thread.linkedDirectories,
           ...(overlay?.extraLinkedDirectories ?? []),
@@ -6306,7 +6368,7 @@ export class DesktopBackendRegistry {
       && this.codexClient.scheduleArchivedThreadMetadataRefresh?.(params.filter, {
         callerReason: params.callerReason ?? "thread-list",
         ownerId: this.threadListCacheOwnerId,
-      });
+      }, params.filter?.trim() ? undefined : this.threadArchiveCoordinator.supersededCodexArchiveMembershipRead);
     if (state.archivedMetadataObservation) {
       // A display needs only the active pages to request its sidecar. Its
       // result still waits for the normal worker and overlay projection.
@@ -8883,6 +8945,21 @@ export class DesktopBackendRegistry {
     return this.threadWorkspaceService.handoffThreadWorkspace(request);
   }
 
+  relinkMovedMainCheckoutThread(
+    request: Parameters<ThreadWorkspaceService["relinkMovedMainCheckoutThread"]>[0],
+  ): Promise<{ warnings: string[] }> {
+    return this.threadWorkspaceService.relinkMovedMainCheckoutThread(request);
+  }
+
+  invalidateAllThreadListCaches(): void {
+    this.invalidateThreadListCache(undefined, true);
+    this.threadInfoStore.clear();
+  }
+
+  hasActiveTurn(threadId: string, backend: AppServerBackendKind): boolean {
+    return this.threadHasActiveTurn(threadId, backend);
+  }
+
   recreateThreadWorktree(
     request: RecreateThreadWorktreeRequest,
   ): Promise<RecreateThreadWorktreeResponse> {
@@ -11015,6 +11092,25 @@ export class DesktopBackendRegistry {
     }
   }
 
+  /**
+   * Whether a peer-owned parent can render in this owner's list, which takes
+   * a remote pin of it here. Any such pin counts, wherever it files the row:
+   * staying unpinned is the safe side, since a pinned child nested under a
+   * rendered parent would hold a pin no row offers to remove.
+   */
+  private async peerParentMayRenderHere(parent: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    instanceId: string;
+  }): Promise<boolean> {
+    if (typeof this.overlayStore.listRemoteThreadPins !== "function") return true;
+    const pins = await this.overlayStore.listRemoteThreadPins();
+    return pins.some(({ ref }) => ref.backend === parent.backend
+      && ref.threadId === parent.threadId
+      && isRemoteFederationTarget(ref.target)
+      && ref.target.instanceId === parent.instanceId);
+  }
+
   private async prependCreatedThreadPin(params: {
     backend: AppServerBackendKind;
     threadId: string;
@@ -11206,7 +11302,9 @@ export class DesktopBackendRegistry {
   }): Promise<Pick<StartThreadResponse, "pinnedRank" | "autoPinFailure">> {
     try {
       const parentThreadId = params.parentThreadId?.trim();
-      if (parentThreadId && !params.parentThreadInstanceId) {
+      // A parent named by this owner's own instance id is a local thread.
+      const parentInstanceId = this.ownerRelativeInstanceId(params.parentThreadInstanceId);
+      if (parentThreadId && !parentInstanceId) {
         await this.uncollapseCreatedThreadParentChain({
           backend: params.parentThreadBackend ?? params.backend,
           threadId: parentThreadId,
@@ -11227,8 +11325,16 @@ export class DesktopBackendRegistry {
       // pin while the parent renders, and a top-level row the operator never
       // pinned as soon as it does not. So walk to the top-level ancestor and
       // make *that* row show its tray.
-      if (parentThreadId) {
-        if (params.parentThreadInstanceId) return {};
+      if (parentThreadId && parentInstanceId) {
+        // A peer's thread renders in this owner's list only as a remote pin.
+        // While it does, the child is nested under it (and its group is the
+        // peer's to reveal); otherwise the child is a top-level row here.
+        if (await this.peerParentMayRenderHere({
+          backend: params.parentThreadBackend ?? params.backend,
+          threadId: parentThreadId,
+          instanceId: parentInstanceId,
+        })) return {};
+      } else if (parentThreadId) {
         const parent = { backend: params.parentThreadBackend ?? params.backend, threadId: parentThreadId };
         const indexed = directory ? this.resolveCreatedThreadVisibilityAncestor({ ...parent, directory }) : undefined;
         const ancestor = indexed ?? await this.resolveUnindexedCreatedThreadParent(parent, directoryKey, checkoutGroups);
@@ -11268,6 +11374,7 @@ export class DesktopBackendRegistry {
     serviceTier?: string;
     reasoningEffort?: string;
     fastMode?: boolean;
+    cyberAccessProgram?: StartThreadRequest["cyberAccessProgram"];
     mcpConnectionIds?: string[];
     mcpProviderServersEnabled?: boolean;
     codexSkillProfileId?: string;
@@ -11659,6 +11766,7 @@ export class DesktopBackendRegistry {
       appManagementHandler: this.appManagementHandler,
       currentTurnInputSource: this.currentTurnInputSource,
       automationInspectionHandler: this.automationInspectionHandler,
+      workflowHandler: this.workflowHandler,
       scriptHandler: this.scriptHandler,
       federationHandler: this.federationHandler,
       mcpGatewayTools: this.mcpGatewayTools,
@@ -12323,6 +12431,9 @@ export class DesktopBackendRegistry {
         if (!client.forkThread) {
           throw new Error("Selected backend does not support thread/fork.");
         }
+        if (request.cyberAccessProgram !== undefined && !client.updateThreadMetadata) {
+          throw new Error("This Codex version cannot save Daybreak settings on a fork.");
+        }
         const sourceHasPdfMcpToolCatalog = this.hasPdfMcpToolCatalog(sourceOverlay);
         pdfMcpRegistration =
           sourceHasPdfMcpToolCatalog && this.resolvePdfAnalysisEnabledFn()
@@ -12419,6 +12530,12 @@ export class DesktopBackendRegistry {
           skillExclusions: sourceOverlay?.codexSkillProfile?.hiddenSkills,
           ...(codexThreadConfig ? { config: codexThreadConfig } : {}),
         }, pending, codexEnvironmentStartupFailure));
+        if (request.cyberAccessProgram !== undefined) {
+          await client.updateThreadMetadata!({
+            threadId: result.threadId,
+            daybreakEnabled: isDaybreak(request.cyberAccessProgram),
+          });
+        }
         pdfMcpRegistration?.bindThread(result.threadId);
         agentToolsMcpRegistration?.bindThread(result.threadId);
       } catch (error) {
@@ -12522,6 +12639,7 @@ export class DesktopBackendRegistry {
         modelSettings.reasoningEffort !== undefined ||
         modelSettings.serviceTier !== undefined ||
         modelSettings.fastMode !== undefined ||
+        modelSettings.cyberAccessProgram !== undefined ||
         currentMigration !== undefined
       ) {
         await this.overlayStore.setThreadModelSettings({
@@ -15190,9 +15308,11 @@ export class DesktopBackendRegistry {
         && this.tokenMiserServerCapabilitiesForTurn.getStore()
           ? this.correspondenceStore.pendingStackNotices(params)
           : [];
-      const result = await this.startTurnWithoutHandoff(notices.length ? {
+      const request = notices.length ? {
         ...params, input: [...notices.map(({ text }) => ({ type: "text" as const, text })), ...params.input],
-      } : params);
+      } : params;
+      const result = await this.startTurnWithoutHandoff(request);
+      this.turnRouting?.accepted(request, result);
       for (const { id } of notices) {
         this.updateCorrespondenceStatus(params, id, { state: "started", stackDelivered: true });
       }
@@ -15578,7 +15698,7 @@ export class DesktopBackendRegistry {
           const original = { model: overlay?.model, reasoningEffort: overlay?.reasoningEffort };
           const routed = await this.turnRouting?.route({
             ...params, routing: { callerKind: "factory", role: "builder", stepKind: "factory_dispatch" },
-          }, original, this.routingProjectKey(params));
+          }, original, this.routingProjectKey(params), params);
           turnParams = routed && routed !== original ? routed : {};
           input = params.input;
           pdfAttachments = [];
@@ -15591,6 +15711,10 @@ export class DesktopBackendRegistry {
           tokenMiserEnabledForThread = this.resolveCodexTokenMiserEnabledForOverride(
             overlay?.tokenMiserEnabled,
           );
+        }
+        const turnModel = migrationApplied ? overlay?.model : params.model ?? overlay?.model;
+        if (isRetiredDaybreakAlias(turnModel ?? this.getCachedThreadSummary(params)?.model)) {
+          throw new Error("Replace this Daybreak alias with a named model and select Cyber access in the model picker.");
         }
         // Permission/agent changes above own the lifecycle boundary. Everything
         // here uses that resulting overlay; only input preparation needs the PDF
@@ -15634,9 +15758,8 @@ export class DesktopBackendRegistry {
           ...(this.codexOpenAiProviderEnabled ? {} : {
             codexModelProviderId: this.codexClient.modelProviderForThread?.(params.threadId),
           }),
-          model: migrationApplied
-            ? overlay?.model
-            : params.model ?? overlay?.model,
+          model: turnModel,
+          cyberAccessProgram: overlay?.cyberAccessProgram,
           serviceTier: params.serviceTier ?? overlay?.serviceTier,
           reasoningEffort: migrationApplied
             ? overlay?.reasoningEffort
@@ -15660,6 +15783,18 @@ export class DesktopBackendRegistry {
             ...params.collaborationMode,
             settings: { ...collaboration, model: routed.model, reasoningEffort: routed.reasoningEffort },
           };
+        }
+        // Codex applies collaboration settings last, including any routed override.
+        const dispatchModel = dispatchCollaborationMode?.settings?.model?.trim() || turnParams.model?.trim();
+        if (isRetiredDaybreakAlias(dispatchModel)) {
+          throw new Error("Replace the Daybreak alias with a named model before starting this turn.");
+        }
+        if (turnParams.cyberAccessProgram !== undefined && dispatchModel !== settings.model) {
+          const options = await this.getBackendLaunchpadOptions(params.backend, "model-override-admission");
+          resolveModelSettingsFromOptions(params.backend, options, {
+            model: dispatchModel,
+            cyberAccessProgram: turnParams.cyberAccessProgram,
+          });
         }
         input = preparedInput.input;
         pdfAttachments = preparedInput.pdfAttachments;
@@ -15939,7 +16074,19 @@ export class DesktopBackendRegistry {
       persistModel: () => this.overlayStore.setThreadModelSettings({
         backend: params.backend,
         threadId: result.threadId,
-        ...preferenceSettings,
+        // Compare at the write, including edits made while waiting for Codex.
+        expectedPreferences: {
+          modelSettingsManuallyUpdatedAt: overlay?.modelSettingsManuallyUpdatedAt,
+          model: overlay?.model,
+          reasoningEffort: overlay?.reasoningEffort,
+          serviceTier: overlay?.serviceTier,
+          fastMode: overlay?.fastMode,
+          cyberAccessProgram: overlay?.cyberAccessProgram,
+        },
+        model: preferenceSettings.model,
+        reasoningEffort: preferenceSettings.reasoningEffort,
+        serviceTier: preferenceSettings.serviceTier,
+        fastMode: preferenceSettings.fastMode,
       }),
       persistExecutionMode: () => this.overlayStore.setThreadExecutionMode({
         backend: params.backend,
@@ -21086,12 +21233,22 @@ export class DesktopBackendRegistry {
     backend: AppServerBackendKind,
     settings: ModelSettings,
     callerReason: BackendModelCatalogCallerReason = "thread-start-defaults",
+    catalog?: BackendLaunchpadOptions,
   ): Promise<ModelSettings> {
     // Preserve OpenAI settings when reading a stored draft or thread. The
     // proxy substitution belongs to launch admission and view projection.
     if (backend === "codex" && !this.codexOpenAiProviderEnabled
       && navigationLaunchpadProviderKey({ backend, ...settings }) === "codex") return settings;
-    const options = await this.getBackendLaunchpadOptions(backend, callerReason);
+    const options = catalog ?? await this.getBackendLaunchpadOptions(backend, callerReason);
+    // Keep a stale selection editable when opening a saved draft. Admission
+    // still checks the owner's live catalog before starting any thread.
+    if (backend === "codex" && callerReason === "launchpad-defaults"
+      && (isRetiredDaybreakAlias(settings.model) || settings.cyberAccessProgram !== undefined)) {
+      const model = options?.models?.find((candidate) => candidate.id === settings.model);
+      if (!model || !modelCyberPrograms(model).includes(settings.cyberAccessProgram ?? "standard")) {
+        return { model: settings.model, reasoningEffort: settings.reasoningEffort, cyberAccessProgram: settings.cyberAccessProgram };
+      }
+    }
     const resolved = resolveModelSettingsFromOptions(backend, options, settings);
     return this.applyCodexFastPolicy(backend, resolved);
   }
@@ -21153,7 +21310,8 @@ export class DesktopBackendRegistry {
     const providerId = this.codexClient.modelProviderForThread?.(params.threadId)
       ?? this.codexClient.reportedModelProviderForThread?.(params.threadId);
     assertOutpostCodexProvider(providerId);
-    if (!this.resolveCodexModelProvidersFn().some((provider) => provider.id === providerId)) {
+    if (!this.resolveCodexModelProvidersFn().some((provider) =>
+      provider.id === providerId && providerRunsOnHarness(provider, "codex"))) {
       throw new Error(`Codex model provider ${providerId} is no longer configured on this Outpost.`);
     }
     const collaborationModel = params.collaborationMode?.settings?.model;
@@ -21595,8 +21753,10 @@ export class DesktopBackendRegistry {
     if (!mcp && !catalog) return undefined;
     const monitor = (mcp || catalog?.includes(CREATE_JOB_MONITOR)) && await this.isJobMonitorCreationEnabled(params);
     const search = mcp || (catalog?.includes(PWRAGENT_TOOL_SEARCH) && isAgentToolAdvertisedLocally(PWRAGENT_TOOL_SEARCH));
+    const forgePolicy = this.forgeToolBridge.resolveForgeToolPolicy();
     return buildPwrAgentCapabilityOrientation(
       (name) => isAgentToolAdvertisedLocally(name)
+        && allowsForgeHint(name, forgePolicy)
         && (mcp || catalog?.includes(name) === true)
         && (name !== FILE_OUTLINE || this.fileOutlineEnabled)
         && (name !== CREATE_JOB_MONITOR || monitor === true),
@@ -21627,6 +21787,7 @@ export class DesktopBackendRegistry {
         appManagementAllowed: caller ? await this.canManagePwrAgent(caller, true) : false,
         appManagementHandler: this.appManagementHandler,
         automationInspectionHandler: this.automationInspectionHandler,
+        workflowHandler: this.workflowHandler,
         scriptHandler: this.scriptHandler,
         federationHandler: this.federationHandler,
         mcpGatewayTools: this.mcpGatewayTools,
@@ -22256,7 +22417,10 @@ export class DesktopBackendRegistry {
       if (this.closed || revision !== this.codexModelProviderRevision) return;
       if (this.codexBackendSummary) {
         try {
-          if ((await this.refreshAndPublishCodexProviderCatalogs()).published) return;
+          if ((await this.refreshAndPublishCodexProviderCatalogs()).published) {
+            await this.publishOpenCodeOnlyProviderCatalogs(revision);
+            return;
+          }
         } catch (error) {
           backendRegistryLog.warn("Codex model list unavailable after a model provider change", {
             error: error instanceof Error ? error.message : String(error),
@@ -22274,10 +22438,30 @@ export class DesktopBackendRegistry {
         }
       }
       if (this.closed || revision !== this.codexModelProviderRevision) return;
+      await this.publishOpenCodeOnlyProviderCatalogs(revision);
       await this.emitCodexProviderStatusUpdated();
     });
     this.codexModelProviderPublication = publication.catch(() => undefined);
     return publication;
+  }
+
+  /**
+   * Discover OpenCode-only providers (skipped by Codex's `listModelOptions`)
+   * after a config save and notify windows/peers to re-read OpenCode's
+   * summary once invalidation and discovery have settled.
+   */
+  private async publishOpenCodeOnlyProviderCatalogs(revision: number): Promise<void> {
+    const openCodeOnly = this.resolveCodexModelProvidersFn().filter((provider) =>
+      providerRunsOnHarness(provider, "opencode") && !providerRunsOnHarness(provider, "codex"),
+    );
+    if (openCodeOnly.length > 0) {
+      await this.codexModelProviderCatalog?.discoverProviders(openCodeOnly).catch(() => undefined);
+    }
+    if (this.closed || revision !== this.codexModelProviderRevision) return;
+    await this.emit({
+      backend: "acp:opencode",
+      notification: { method: "backend/providerStatus/updated", params: { backend: "acp:opencode" } },
+    });
   }
 
   /**
@@ -22427,7 +22611,8 @@ export class DesktopBackendRegistry {
 
   private isConfiguredCodexHelperModel(model: string | undefined): boolean {
     const providerId = model ? parseCodexProviderModelId(model).providerId : undefined;
-    return this.resolveCodexModelProvidersFn().some((provider) => provider.id === providerId);
+    return this.resolveCodexModelProvidersFn().some((provider) =>
+      provider.id === providerId && providerRunsOnHarness(provider, "codex"));
   }
 
   private listActiveCodexWorkThreadIds(): string[] {
@@ -23188,6 +23373,7 @@ export class DesktopBackendRegistry {
         reasoningEffort: overlay?.reasoningEffort ?? thread.reasoningEffort,
         serviceTier: overlay?.serviceTier ?? thread.serviceTier,
         fastMode: overlay?.fastMode ?? thread.fastMode,
+        cyberAccessProgram: threadCyberProgram(overlay, thread),
         linkedDirectories: dedupeLinkedDirectoriesByNormalizedIdentity(
           thread.linkedDirectories,
         ),
@@ -23326,6 +23512,7 @@ export class DesktopBackendRegistry {
             ? { serviceTier: pendingThread.serviceTier }
             : {}),
           ...(pendingThread.fastMode !== undefined ? { fastMode: pendingThread.fastMode } : {}),
+          ...(pendingThread.cyberAccessProgram ? { cyberAccessProgram: pendingThread.cyberAccessProgram } : {}),
           ...(pendingThread.acpRuntime !== undefined
             ? { acpRuntime: pendingThread.acpRuntime }
             : {}),
@@ -25798,6 +25985,7 @@ export class DesktopBackendRegistry {
         appManagementHandler: this.appManagementHandler,
         currentTurnInputSource: this.currentTurnInputSource,
         automationInspectionHandler: this.automationInspectionHandler,
+        workflowHandler: this.workflowHandler,
         scriptHandler: this.scriptHandler,
         federationHandler: this.federationHandler,
         mcpGatewayTools: this.mcpGatewayTools,
@@ -29888,7 +30076,7 @@ function codexCapabilityToolNames(
 ): string[] {
   return catalog.flatMap((entry) => entry.type === "namespace" && entry.name === PWRAGENT_TOOL_NAMESPACE
     ? entry.tools.filter(({ name }) => (
-      ORIENTED_PWRAGENT_TOOLS.has(name)
+      CAPABILITY_PROMPT_TOOLS.has(name)
       || name === PWRAGENT_TOOL_SEARCH
       || name === "research_start"
       || name.startsWith("resource_checkout_")

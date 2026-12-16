@@ -33,7 +33,11 @@ import type {
   BackendModelOption,
 } from "@pwragent/shared/contracts/backend";
 import type { MessagingDynamicToolCategory } from "@pwragent/shared/contracts/rbac";
-import type { NavigationLaunchpadDraft, ThreadOverlayState } from "@pwragent/shared/contracts/navigation";
+import type {
+  NavigationLaunchpadDraft,
+  ProjectPathRedirect,
+  ThreadOverlayState,
+} from "@pwragent/shared/contracts/navigation";
 import type { AgentToolCallContext } from "../agent-tools/agent-tool-definition";
 import type {
   BackendClient,
@@ -198,6 +202,7 @@ export interface RegistryHostPorts {
     backend: AppServerBackendKind,
     settings: ModelSettings,
     callerReason?: BackendModelCatalogCallerReason,
+    catalog?: BackendLaunchpadOptions,
   ): Promise<ModelSettings>;
   resolveThreadEnvironmentCwd(
     backend: AppServerBackendKind,
@@ -246,6 +251,7 @@ export interface RegistryHostPorts {
     serviceTier?: string;
     reasoningEffort?: string;
     fastMode?: boolean;
+    cyberAccessProgram?: StartThreadRequest["cyberAccessProgram"];
     mcpConnectionIds?: string[];
     mcpProviderServersEnabled?: boolean;
     codexSkillProfileId?: string;
@@ -332,6 +338,7 @@ export interface RegistryHostPorts {
     boundedStart?: BoundedDurableTurnStart;
     factoryBuilderIsolation?: typeof FACTORY_BUILDER_ISOLATION;
   }, turnInputSource?: TurnInputSource): Promise<ThreadTurnQueueSubmissionResult>;
+  readProjectPathRedirects(): ProjectPathRedirect[];
   taskMonitorForThread(context: { backend: AppServerBackendKind; threadId: string }): TaskMonitorDelegationRecord | undefined;
   threadHasActiveTurn(
     threadId: string,

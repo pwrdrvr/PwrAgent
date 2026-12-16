@@ -139,6 +139,20 @@ function emptyUnlessGitCircuitOpen(error: unknown): string {
 
 const DIRECTORY_GIT_EXECUTABLE_CHANGED = new Error("Git executable changed before the directory status read");
 
+export class MissingProjectDirectoryError extends Error {
+  readonly code = "ENOENT";
+
+  constructor(cwd: string) {
+    super(`Folder not found on disk: ${cwd}`);
+    this.name = "MissingProjectDirectoryError";
+  }
+}
+
+async function assertDirectoryExistsBeforeGitSpawn(cwd: string): Promise<void> {
+  if (await statIfPresent(cwd)) return;
+  throw new MissingProjectDirectoryError(cwd);
+}
+
 async function readBundledDirectoryHead(cwd: string, env: NodeJS.ProcessEnv, metadataRead: { signal: AbortSignal; selected: () => boolean }) {
   const preference = gitCommandPreference(env);
   if (preference ? !isPackagedBundledGit(preference) : getSelectedManagedGit()) return undefined;
@@ -151,8 +165,9 @@ async function readBundledDirectoryHead(cwd: string, env: NodeJS.ProcessEnv, met
       env,
       purpose: "directory-status",
       metadataRead,
-      beforeSpawn(executable) {
+      async beforeSpawn(executable) {
         if (executable !== bundled) throw DIRECTORY_GIT_EXECUTABLE_CHANGED;
+        await assertDirectoryExistsBeforeGitSpawn(cwd);
       },
     });
     const [repoRoot, commonGitDir, insideWorktree, branch, ...rest] = stdout.trimEnd().split(/\r?\n/);
@@ -1133,9 +1148,14 @@ export class GitDirectoryService {
         return status;
       } catch (error) {
         this.directoryStatusLifetime.signal.throwIfAborted();
+        const message = error instanceof Error ? error.message : String(error);
+        const missing = isMissingDirectoryGitError(error, message);
         return {
           syncState: "status-unavailable",
-          statusUnavailableReason: error instanceof Error ? error.message : String(error),
+          ...(missing ? { directoryMissing: true } : {}),
+          statusUnavailableReason: missing
+            ? `Folder not found on disk: ${cwd}`
+            : message,
         };
       }
     }, request);
@@ -1149,7 +1169,12 @@ export class GitDirectoryService {
     if (this.runGitCommand !== defaultRunGit) return this.runGitCommand;
     const metadataRead = { signal: this.directoryStatusLifetime.signal, selected: () => selected };
     return async (cwd, args, env) =>
-      (await runGitCommand(cwd, args, { env, purpose: "directory-status", metadataRead })).stdout.trim();
+      (await runGitCommand(cwd, args, {
+        env,
+        purpose: "directory-status",
+        metadataRead,
+        beforeSpawn: () => assertDirectoryExistsBeforeGitSpawn(cwd),
+      })).stdout.trim();
   }
 
   invalidateDirectoryStatus(directoryPath?: string): void {
@@ -2015,4 +2040,10 @@ export class GitDirectoryService {
       };
     }
   }
+}
+
+export function isMissingDirectoryGitError(error: unknown, message?: string): boolean {
+  if (error instanceof MissingProjectDirectoryError) return true;
+  const text = message ?? (error instanceof Error ? error.message : String(error));
+  return /cannot change to ['"][^'"]+['"]:\s*(?:No such file or directory|The system cannot find the (?:path|file) specified)/i.test(text);
 }

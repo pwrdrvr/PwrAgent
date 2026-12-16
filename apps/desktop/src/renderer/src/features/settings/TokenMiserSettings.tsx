@@ -354,9 +354,10 @@ function summarizerOptions(helperName: string): SelectOption<TokenMiserSummarize
 
 /**
  * Settings → Experimental → Token Miser (v2): automatic command output
- * reduction in Claude and Antigravity threads plus bounded command capture
- * across Codex, Claude and Antigravity threads without requiring a managed
- * Codex build, together with the decision model and helper summarizer.
+ * reduction in Claude, Antigravity and OpenCode threads plus bounded command
+ * capture across Codex, Claude, Antigravity and OpenCode threads without
+ * requiring a managed Codex build, together with the decision model and helper
+ * summarizer.
  */
 function TokenMiserHookApprovalSettings(props: { api: DesktopApi; openOnLoad: boolean }) {
   const [summary, setSummary] = useState<CodexTokenMiserHookConsent | null>(null);
@@ -455,7 +456,7 @@ export function TokenMiserV2Settings(props: {
       eyebrow="Experimental"
       title="Token Miser (v2)"
       sectionId="token-miser-v2"
-      description="Keep long command output out of the agent’s context without requiring a custom Codex build. Automatically reduces oversized command output in Claude Code and Antigravity threads and supports bounded command capture in Codex, Claude and Antigravity."
+      description="Keep long command output out of the agent’s context without requiring a custom Codex build. Automatically reduces oversized command output in Claude Code, Antigravity and OpenCode threads and supports bounded command capture in Codex, Claude, Antigravity and OpenCode."
       chip={!captureSupported ? "Unavailable" : captureEnabled ? "On" : "Off"}
       chipKind={captureEnabled ? "ok" : "default"}
     >
@@ -466,7 +467,7 @@ export function TokenMiserV2Settings(props: {
           label="Capture command output"
           switchQualifier="Token Miser (v2)"
           sub={captureSupported
-            ? "Automatically bounds noisy command output in Claude Code and Antigravity threads, and enables bounded command capture across Codex, Claude and Antigravity using stock Codex."
+            ? "Automatically bounds noisy command output in Claude Code, Antigravity and OpenCode threads, and enables bounded command capture across Codex, Claude, Antigravity and OpenCode using stock Codex."
             : "Needs macOS or Linux. This machine cannot capture command output."}
           help="Off: commands print into the thread as they always have. Does not switch Codex to a managed build."
           source={sourceBadge(boundedCommands)}
@@ -575,7 +576,7 @@ export function TokenMiserV2Settings(props: {
                     Automatic reduction sends up to 48 KB of output to pass coherent output through unchanged or write a summary (up to 640 bytes, or up to 1.6 KB when output exceeds the harness cap); bounded captures send up to 2 KB for a 640-byte summary — always in its own turn, not in the thread. If a thread type’s model can’t run, that thread type gets the digest only.
                   </Line>
                   {summarizer.value === "helper" ? (
-                    captureRowLine(helperState, "Codex, Claude and Antigravity", props.backends, true)
+                    captureRowLine(helperState, "Codex, Claude, Antigravity and OpenCode", props.backends, true)
                   ) : (
                     <div className="settings-token-miser__origins">
                       {CAPTURE_ORIGINS.map((entry) => (

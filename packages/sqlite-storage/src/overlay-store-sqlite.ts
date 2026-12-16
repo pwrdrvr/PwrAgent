@@ -1,3 +1,4 @@
+import { threadCyberProgram, type CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import { FACTORY_WORKTREE_SNAPSHOT_REF_PREFIX } from "@pwragent/shared/factory-delivery-loop";
 import type {
   PrAutoDispatchPendingRecord,
@@ -56,6 +57,7 @@ import { watchPricingRows } from "./sqlite-pricing-row-changes";
 import { sqliteUsageLedgerVersions, watchPricingPage } from "./sqlite-usage-ledger-change-version";
 import {
   PROJECT_CHECKOUT_GROUPS_META_KEY,
+  PROJECT_PATH_REDIRECTS_META_KEY,
   sqliteNavigationChangeVersion,
   sqliteOwnerNavigationChangeVersion, sqliteViewerNavigationChangeVersion,
 } from "./sqlite-navigation-change-version";
@@ -98,6 +100,7 @@ import type {
   NavigationSnapshot,
   NavigationThreadSummary,
   ProjectCheckoutGroup,
+  ProjectPathRedirect,
   SetProjectCheckoutGroupRequest,
   PrSummary,
   ThreadMessagingBindingTransition,
@@ -220,7 +223,7 @@ import {
   compactNavigationProviderRow,
   serializeNavigationSnapshotForHash,
 } from "@pwragent/shared/navigation-state";
-import { buildDirectorySummaries, hasPersistableLaunchpadState, navigationPathIdentity } from "@pwragent/shared/directory-navigation";
+import { buildDirectorySummaries, canonicalizeNavigationPath, hasPersistableLaunchpadState, navigationPathIdentity } from "@pwragent/shared/directory-navigation";
 import {
   estimateTokenUsageCost,
   listTokenUsagePricingRates,
@@ -1612,7 +1615,8 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     const directoryOverlays = this.readAllDirectoryOverlaysSync();
     const directories = buildDirectorySummaries({ threads, launchpadsByKey: launchpads, launchpadPresenceKeys,
       directoryOverlayByKey: directoryOverlays, workspaceRoots,
-      checkoutGroups: this.readProjectCheckoutGroups() });
+      checkoutGroups: this.readProjectCheckoutGroups(),
+      pathRedirects: this.readProjectPathRedirects() });
     return { directories, directoryOverlays };
   }
 
@@ -1648,7 +1652,8 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     if (missing.length > 0) {
       for (const key of missing) values.set(key, null);
       const rows = this.stateDb.raw.prepare(`
-        SELECT thread_id, json_object(
+        WITH projected AS (
+          SELECT thread_id, json_extract(payload, '$.cyberAccessProgram') AS program, json_object(
             'backend', json_extract(payload, '$.backend'),
             'threadId', json_extract(payload, '$.threadId'),
             'executionMode', json_extract(payload, '$.executionMode'),
@@ -1696,7 +1701,12 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
               'createdAt', json_extract(payload, '$.agent.createdAt'),
               'updatedAt', json_extract(payload, '$.agent.updatedAt')
             ) END
-        ) AS compact FROM threads WHERE thread_id IN (SELECT value FROM json_each(?))
+          ) AS compact FROM threads WHERE thread_id IN (SELECT value FROM json_each(?))
+        )
+        -- Keep the common case free of both a null field and a second JSON pass.
+        SELECT thread_id, CASE WHEN program IS NULL THEN compact
+          ELSE json_set(compact, '$.cyberAccessProgram', program)
+        END AS compact FROM projected
       `).iterate(LEGACY_HANDOFF_AGENT_INSTRUCTIONS, JSON.stringify(missing)) as Iterable<{ thread_id: string; compact: string }>;
       for (const row of rows) admit(row.thread_id, row.compact);
       if (cache) {
@@ -1793,6 +1803,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
           reasoningEffort: current?.reasoningEffort ?? thread.reasoningEffort,
           serviceTier: current?.serviceTier ?? thread.serviceTier,
           fastMode: current?.fastMode ?? thread.fastMode,
+          cyberAccessProgram: threadCyberProgram(current, thread),
           agent: current?.agent,
           gitBranch: current?.gitBranch,
           observedGitBranch: current?.observedGitBranch,
@@ -1927,6 +1938,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       launchpadsByKey,
       directoryOverlayByKey,
       checkoutGroups: this.readProjectCheckoutGroups(),
+      pathRedirects: this.readProjectPathRedirects(),
       automationsByThreadKey: params.automationsByThreadKey,
       messagingBindingsByThreadKey: params.messagingBindingsByThreadKey,
       overlayByThreadKey,
@@ -8705,6 +8717,293 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     }).immediate();
   }
 
+  readProjectPathRedirects(): ProjectPathRedirect[] {
+    const payload = this.stateDb.getMeta(PROJECT_PATH_REDIRECTS_META_KEY);
+    if (!payload) return [];
+    let redirects: unknown;
+    try {
+      redirects = JSON.parse(payload);
+    } catch {
+      return [];
+    }
+    return Array.isArray(redirects)
+      ? redirects.filter((entry): entry is ProjectPathRedirect =>
+          typeof entry?.fromPath === "string"
+          && typeof entry?.toPath === "string"
+          && typeof entry?.movedAt === "number")
+      : [];
+  }
+
+  /**
+   * Atomically migrate PwrAgent-owned metadata for a moved or relinked project
+   * checkout in a single SQLite transaction: records a flattened path redirect,
+   * transfers/clears launchpad + directory overlay + git status + checkout
+   * groups, and updates thread overlay directory links and worktree snapshots
+   * referencing `fromPath`.
+   */
+  migrateProjectDirectoryPath(params: {
+    fromPath: string;
+    toPath: string;
+    movedAt: number;
+    repositoryKey?: string;
+  }): { updatedOverlays: number; updatedSnapshots: number } {
+    const fromPath = canonicalizeNavigationPath(params.fromPath);
+    const toPath = canonicalizeNavigationPath(params.toPath);
+    const ignoreCase = process.platform === "win32";
+    const fromId = navigationPathIdentity(fromPath, ignoreCase);
+    const toId = navigationPathIdentity(toPath, ignoreCase);
+    if (!fromPath || !toPath || fromId === toId) {
+      return { updatedOverlays: 0, updatedSnapshots: 0 };
+    }
+    const fromKey = `directory:${fromPath}`;
+    const toKey = `directory:${toPath}`;
+    const toLabel = path.posix.basename(toPath) || toPath;
+    let launchpadChanged = false;
+
+    const result = this.stateDb.raw.transaction(() => {
+      // 1. Update flattened redirect table (collapse A->B + B->C into A->C, drop self-cycles).
+      const existingRedirects = this.readProjectPathRedirects();
+      const nextRedirects: ProjectPathRedirect[] = [];
+      for (const entry of existingRedirects) {
+        const entryFrom = canonicalizeNavigationPath(entry.fromPath);
+        const entryTo = canonicalizeNavigationPath(entry.toPath);
+        const entryFromId = navigationPathIdentity(entryFrom, ignoreCase);
+        const entryToId = navigationPathIdentity(entryTo, ignoreCase);
+        // Drop any old entry with the same source (replaced below) or inverse self-loop.
+        if (entryFromId === fromId || entryFromId === toId) continue;
+        if (entryToId === fromId) {
+          nextRedirects.push({
+            fromPath: entryFrom,
+            toPath,
+            movedAt: params.movedAt,
+            ...(params.repositoryKey ?? entry.repositoryKey
+              ? { repositoryKey: params.repositoryKey ?? entry.repositoryKey }
+              : {}),
+          });
+        } else {
+          nextRedirects.push({
+            fromPath: entryFrom,
+            toPath: entryTo,
+            movedAt: entry.movedAt,
+            ...(entry.repositoryKey ? { repositoryKey: entry.repositoryKey } : {}),
+          });
+        }
+      }
+      nextRedirects.push({
+        fromPath,
+        toPath,
+        movedAt: params.movedAt,
+        ...(params.repositoryKey ? { repositoryKey: params.repositoryKey } : {}),
+      });
+      this.stateDb.setMeta(PROJECT_PATH_REDIRECTS_META_KEY, JSON.stringify(nextRedirects));
+
+      // 2. Migrate directory launchpad (transfer settings to target if absent, delete old).
+      const fromLaunchpad = this.readDirectoryLaunchpad(fromKey);
+      const toLaunchpad = this.readDirectoryLaunchpad(toKey);
+      if (fromLaunchpad) {
+        if (!toLaunchpad) {
+          this.writeDirectoryLaunchpad({
+            ...fromLaunchpad,
+            directoryKey: toKey,
+            directoryPath: toPath,
+            directoryLabel: toLabel,
+            updatedAt: Math.max(fromLaunchpad.updatedAt, params.movedAt),
+          });
+        } else if (toLaunchpad.hiddenFromDirectoryList && !fromLaunchpad.hiddenFromDirectoryList) {
+          this.writeDirectoryLaunchpad({
+            ...toLaunchpad,
+            hiddenFromDirectoryList: undefined,
+            registeredAt: toLaunchpad.registeredAt ?? fromLaunchpad.registeredAt ?? params.movedAt,
+            updatedAt: Math.max(toLaunchpad.updatedAt, params.movedAt),
+          });
+        }
+        this.stateDb.raw.prepare("DELETE FROM directory_launchpads WHERE directory_path = ?").run(fromKey);
+        launchpadChanged = true;
+      }
+
+      // 3. Migrate directory overlay (pin rank, folds, forge automation).
+      const fromOverlay = this.getDirectoryOverlay(fromKey);
+      if (fromOverlay) {
+        const toOverlay = this.getDirectoryOverlay(toKey);
+        const mergedOverlay: DirectoryOverlayState = {
+          directoryKey: toKey,
+          ...(toOverlay?.pinnedRank ?? fromOverlay.pinnedRank
+            ? { pinnedRank: toOverlay?.pinnedRank ?? fromOverlay.pinnedRank }
+            : {}),
+          ...(toOverlay?.directoryThreadsCollapsed !== undefined
+            ? { directoryThreadsCollapsed: toOverlay.directoryThreadsCollapsed }
+            : fromOverlay.directoryThreadsCollapsed !== undefined
+              ? { directoryThreadsCollapsed: fromOverlay.directoryThreadsCollapsed }
+              : {}),
+          ...(toOverlay?.settledCollapsed !== undefined
+            ? { settledCollapsed: toOverlay.settledCollapsed }
+            : fromOverlay.settledCollapsed !== undefined
+              ? { settledCollapsed: fromOverlay.settledCollapsed }
+              : {}),
+          ...(toOverlay?.snoozedCollapsed !== undefined
+            ? { snoozedCollapsed: toOverlay.snoozedCollapsed }
+            : fromOverlay.snoozedCollapsed !== undefined
+              ? { snoozedCollapsed: fromOverlay.snoozedCollapsed }
+              : {}),
+          ...(toOverlay?.forgeAutomation ?? fromOverlay.forgeAutomation
+            ? { forgeAutomation: toOverlay?.forgeAutomation ?? fromOverlay.forgeAutomation }
+            : {}),
+        };
+        this.putDirectoryOverlay(toKey, mergedOverlay);
+        this.stateDb.raw.prepare("DELETE FROM directory_overlay WHERE directory_key = ?").run(fromKey);
+      }
+
+      // 4. Clear stale cached git status for the old path.
+      this.stateDb.raw.prepare("DELETE FROM directory_git_status WHERE directory_key = ?").run(fromKey);
+
+      // 5. Rewrite project checkout groups referencing fromPath.
+      const groups = this.readProjectCheckoutGroups();
+      let groupsChanged = false;
+      const nextGroups: ProjectCheckoutGroup[] = [];
+      for (const group of groups) {
+        const hasFrom = group.paths.some((candidate) => navigationPathIdentity(canonicalizeNavigationPath(candidate), ignoreCase) === fromId)
+          || navigationPathIdentity(canonicalizeNavigationPath(group.preferredPath), ignoreCase) === fromId;
+        if (!hasFrom) {
+          nextGroups.push(group);
+          continue;
+        }
+        groupsChanged = true;
+        const rewrittenPaths: string[] = [];
+        const seenIds = new Set<string>();
+        for (const candidate of group.paths) {
+          const canonical = canonicalizeNavigationPath(candidate);
+          const replaced = navigationPathIdentity(canonical, ignoreCase) === fromId ? toPath : canonical;
+          const id = navigationPathIdentity(replaced, ignoreCase);
+          if (!seenIds.has(id)) {
+            seenIds.add(id);
+            rewrittenPaths.push(replaced);
+          }
+        }
+        if (rewrittenPaths.length > 1) {
+          const preferredCanonical = canonicalizeNavigationPath(group.preferredPath);
+          const nextPreferred = navigationPathIdentity(preferredCanonical, ignoreCase) === fromId ? toPath : preferredCanonical;
+          const nextPreferredId = navigationPathIdentity(nextPreferred, ignoreCase);
+          const matchedPreferred = rewrittenPaths.find(
+            (candidate) => navigationPathIdentity(candidate, ignoreCase) === nextPreferredId,
+          );
+          nextGroups.push({
+            preferredPath: matchedPreferred ?? rewrittenPaths[0]!,
+            paths: rewrittenPaths,
+            ...(params.repositoryKey ?? group.repositoryKey
+              ? { repositoryKey: params.repositoryKey ?? group.repositoryKey }
+              : {}),
+          });
+        }
+      }
+      if (groupsChanged) {
+        this.stateDb.setMeta(PROJECT_CHECKOUT_GROUPS_META_KEY, JSON.stringify(nextGroups));
+      }
+
+      // 6. Rewrite thread overlays whose extraLinkedDirectories or worktreeSnapshots reference fromPath.
+      // Pre-filter on the folder basename so Windows backslash-escaped JSON paths match before exact JS filtering.
+      let updatedOverlays = 0;
+      let updatedSnapshots = 0;
+      const likeSeed = path.posix.basename(fromPath) || fromPath;
+      const escapedNeedle = likeSeed.replace(/[%_\\]/g, "\\$&");
+      const candidateRows = this.stateDb.raw
+        .prepare("SELECT thread_id, payload FROM threads WHERE payload LIKE ? ESCAPE '\\'")
+        .all(`%${escapedNeedle}%`) as Array<{ thread_id: string; payload: string }>;
+      for (const row of candidateRows) {
+        let overlay: ThreadOverlayState;
+        try {
+          overlay = JSON.parse(row.payload) as ThreadOverlayState;
+        } catch {
+          continue;
+        }
+        let changed = false;
+        let nextExtra = overlay.extraLinkedDirectories;
+        if (Array.isArray(overlay.extraLinkedDirectories) && overlay.extraLinkedDirectories.length > 0) {
+          const rewritten = overlay.extraLinkedDirectories.map((directory) => {
+            const canonical = canonicalizeNavigationPath(directory.path);
+            if (navigationPathIdentity(canonical, ignoreCase) !== fromId) return directory;
+            changed = true;
+            const nextId = navigationPathIdentity(canonicalizeNavigationPath(directory.id), ignoreCase) === fromId
+              ? toPath
+              : directory.id;
+            return {
+              ...directory,
+              id: nextId,
+              path: toPath,
+              label: toLabel,
+            };
+          });
+          if (changed) {
+            const seenExtra = new Set<string>();
+            nextExtra = rewritten.filter((directory) => {
+              const dirPathId = navigationPathIdentity(canonicalizeNavigationPath(directory.path), ignoreCase);
+              const wtPathId = directory.worktreePath
+                ? navigationPathIdentity(canonicalizeNavigationPath(directory.worktreePath), ignoreCase)
+                : "";
+              const dedupeKey = `${directory.kind}\0${dirPathId}\0${wtPathId}`;
+              if (seenExtra.has(dedupeKey)) return false;
+              seenExtra.add(dedupeKey);
+              return true;
+            });
+          }
+        }
+        let nextSnapshots = overlay.worktreeSnapshots;
+        if (Array.isArray(overlay.worktreeSnapshots) && overlay.worktreeSnapshots.length > 0) {
+          nextSnapshots = overlay.worktreeSnapshots.map((snapshot) => {
+            const canonical = canonicalizeNavigationPath(snapshot.repositoryPath);
+            if (navigationPathIdentity(canonical, ignoreCase) !== fromId) return snapshot;
+            changed = true;
+            updatedSnapshots += 1;
+            return {
+              ...snapshot,
+              repositoryPath: toPath,
+            };
+          });
+        }
+        if (changed) {
+          updatedOverlays += 1;
+          this.putThread(row.thread_id, {
+            ...overlay,
+            extraLinkedDirectories: nextExtra,
+            ...(nextSnapshots ? { worktreeSnapshots: nextSnapshots } : {}),
+          });
+        }
+      }
+
+      return { updatedOverlays, updatedSnapshots };
+    }).immediate();
+
+    if (launchpadChanged) this.notifyDirectoryLaunchpadsChanged();
+    return result;
+  }
+
+  countWorktreeSnapshotsForRepository(fromPath: string): number {
+    const canonical = canonicalizeNavigationPath(fromPath);
+    const ignoreCase = process.platform === "win32";
+    const targetId = navigationPathIdentity(canonical, ignoreCase);
+    if (!canonical) return 0;
+    const likeSeed = path.posix.basename(canonical) || canonical;
+    const escapedNeedle = likeSeed.replace(/[%_\\]/g, "\\$&");
+    const rows = this.stateDb.raw
+      .prepare(
+        "SELECT payload FROM threads WHERE payload LIKE '%\"worktreeSnapshots\"%' AND payload LIKE ? ESCAPE '\\'",
+      )
+      .all(`%${escapedNeedle}%`) as Array<{ payload: string }>;
+    let count = 0;
+    for (const row of rows) {
+      try {
+        const overlay = JSON.parse(row.payload) as ThreadOverlayState;
+        for (const snapshot of overlay.worktreeSnapshots ?? []) {
+          if (navigationPathIdentity(canonicalizeNavigationPath(snapshot.repositoryPath), ignoreCase) === targetId) {
+            count += 1;
+          }
+        }
+      } catch {
+        // Ignore malformed overlay rows.
+      }
+    }
+    return count;
+  }
+
   async setDirectoryThreadsCollapsed(params: {
     directoryKey: string;
     collapsed: boolean;
@@ -9857,6 +10156,11 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     reasoningEffort?: string;
     serviceTier?: string;
     fastMode?: boolean;
+    cyberAccessProgram?: CyberAccessProgram;
+    resetCyberAccess?: true;
+    /** A delayed turn acknowledgement must still match the preferences it observed. */
+    expectedPreferences?: Pick<ThreadOverlayState,
+      "model" | "reasoningEffort" | "serviceTier" | "fastMode" | "cyberAccessProgram" | "modelSettingsManuallyUpdatedAt">;
     modelMigrationRevision?: string;
     modelSettingsManuallyUpdatedAt?: number;
   }): Promise<ThreadOverlayState> {
@@ -9868,6 +10172,13 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       executionMode: "default" as const,
       extraLinkedDirectories: [],
     };
+    const expected = params.expectedPreferences;
+    if (expected && (
+      current.modelSettingsManuallyUpdatedAt !== expected.modelSettingsManuallyUpdatedAt
+      || current.model !== expected.model || current.reasoningEffort !== expected.reasoningEffort
+      || current.serviceTier !== expected.serviceTier || current.fastMode !== expected.fastMode
+      || current.cyberAccessProgram !== expected.cyberAccessProgram
+    )) return current;
     const reasoningEffortsByModel = {
       ...(current.reasoningEffortsByModel ?? {}),
     };
@@ -9889,6 +10200,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         ?? current.modelSettingsManuallyUpdatedAt,
       serviceTier: params.serviceTier,
       fastMode: params.fastMode,
+      cyberAccessProgram: params.resetCyberAccess ? undefined : params.cyberAccessProgram ?? current.cyberAccessProgram,
     };
     // Every turn start re-asserts the thread's settings; unchanged ones
     // write nothing. Compared whole, so a field added above is covered.

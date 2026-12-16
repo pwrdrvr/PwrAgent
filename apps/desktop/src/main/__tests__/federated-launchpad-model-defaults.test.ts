@@ -160,6 +160,18 @@ it("serves the model and effort from an accepted peer launch to the next compose
   expect(start).toHaveBeenCalledTimes(2);
 });
 
+it("keeps Daybreak and its model on the owner's unconsumed draft after a peer launch", async () => {
+  const { store, edit, submit } = await setup();
+  const owner = { model: sol, cyberAccessProgram: "daybreakBlue" as const };
+  await store.upsertDirectoryLaunchpad({
+    ...launchpad, ...owner, prompt: "Owner draft", providerSettings: { codex: owner },
+  });
+  await submit(await edit(pick(terra, "high")));
+  expect(await store.getDirectoryLaunchpad({ directoryKey: launchpad.directoryKey })).toMatchObject({
+    ...owner, prompt: "Owner draft", providerSettings: { codex: owner },
+  });
+});
+
 it("updates owner sticky provider, model, effort, access, workMode, and branch from an accepted peer launch", async () => {
   const { store, viewer, read, open, edit, submit } = await setup({ directoryPath: "/fixture/project" });
   await store.setLaunchpadDefaults({ backend: "claude", model: "opus" });

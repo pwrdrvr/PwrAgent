@@ -84,6 +84,7 @@ import type {
   MathosSwarmsResult,
 } from "@pwragent/shared/research-harness";
 import type { ResearchProfileRunsPage, ResearchProfileRunsQuery } from "@pwragent/shared/research";
+import { unwrapNavigationRead } from "../../../shared/navigation-ipc-result";
 import { expandNavigationRemoteOwner } from "@pwragent/shared/navigation-remote-owner";
 import type {
   ResearchThreadRequest,
@@ -217,7 +218,13 @@ import type {
   RemoveNavigationDirectoryRequest,
   RemoveNavigationDirectoryResponse,
 } from "@pwragent/shared/contracts/navigation";
-import type { SetProjectCheckoutGroupRequest } from "@pwragent/shared/contracts/navigation";
+import type {
+  MoveProjectPreflightRequest,
+  MoveProjectPreflightResponse,
+  MoveProjectRequest,
+  MoveProjectResponse,
+  SetProjectCheckoutGroupRequest,
+} from "@pwragent/shared/contracts/navigation";
 import { useEffect, useState } from "react";
 import type { ReceivingFolderRequest, ReceivingFolderResponse } from "../../../shared/federation-receiving-folder";
 import type { RendererErrorReport } from "../../../shared/renderer-error";
@@ -1583,6 +1590,11 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   manageThreadPendingWakes?: (
     request: import("@pwragent/shared/contracts/thread-pending-wakes").ThreadPendingWakesRequest,
   ) => Promise<import("@pwragent/shared/contracts/thread-pending-wakes").ThreadPendingWakesResponse>;
+  dreaming?: (request: import("@pwragent/shared/automation-savings").DreamingRequest) =>
+    Promise<import("@pwragent/shared/automation-savings").DreamingResult>;
+  readDreamingSchedule?: () => Promise<import("@pwragent/shared/automation-savings").DreamingSchedule | undefined>;
+  readAutomationSavings?: (request: import("@pwragent/shared/automation-savings").SavingsRequest) =>
+    Promise<import("@pwragent/shared/automation-savings").AutomationSavingsSummary>;
   readUsageActivity?: (request: ReadUsageActivityRequest) => Promise<ReadUsageActivityResponse>;
   /** Stored totals for a local thread and every sub-thread under it. */
   readThreadFamilyPricing?: (request: ReadThreadFamilyPricingRequest) => Promise<ReadThreadFamilyPricingResponse>;
@@ -1972,6 +1984,8 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   markNavigationDirectorySeen?: (request: MarkNavigationDirectorySeenRequest) => Promise<MarkNavigationDirectorySeenResponse>;
   removeNavigationDirectory?: (request: RemoveNavigationDirectoryRequest) => Promise<RemoveNavigationDirectoryResponse>;
   setProjectCheckoutGroup?: (request: SetProjectCheckoutGroupRequest) => Promise<void>;
+  preflightMoveProject?: (request: MoveProjectPreflightRequest) => Promise<MoveProjectPreflightResponse>;
+  moveProject?: (request: MoveProjectRequest) => Promise<MoveProjectResponse>;
   getNavigationLaunchpadConfig?: (
     request: NavigationLaunchpadConfigRequest,
     consumerId?: string,
@@ -2892,11 +2906,16 @@ function withExpandedTransportData(api: DesktopApi): DesktopApi {
     // Expand plan changes after the context bridge and share the result across window listeners.
     const subscribeFrames = api.onAgentEventFrame;
     const subscribeEvents = subscribeFrames && subscribeToDecodedAgentEvents(subscribeFrames);
+    const results = Reflect.get(api, "navigationResults");
     const member = (key: string | symbol): unknown => {
       if (key === "onAgentEvent" && subscribeEvents) return subscribeEvents;
-      const value: unknown = Reflect.get(api, key);
-      return key === "getNavigationQueryPage" && typeof value === "function"
-        ? filledNavigationRead(value as NavigationPageRead) : value;
+      const value: unknown = results && Object.hasOwn(results, key)
+        ? Reflect.get(results, key) : Reflect.get(api, key);
+      if (typeof value !== "function") return value;
+      if (key === "getNavigationQueryPage") return filledNavigationRead(value as NavigationPageRead);
+      if (key === "getNavigationLaunchpadConfig" || key === "getNavigationSelectedDetail"
+        || key === "getNavigationQueueProjection") return rendererNavigationRead(value as BridgeRead);
+      return value;
     };
     // A view, not a copy: tests and the preload may replace a member of the
     // underlying object later, and every other member must stay live.
@@ -2924,6 +2943,20 @@ function withExpandedTransportData(api: DesktopApi): DesktopApi {
   return filled;
 }
 
+// Reject only in the renderer. Electron copies Error across contextBridge
+// without the owner code, retry metadata or instance identity.
+type BridgeRead = (...args: unknown[]) => Promise<unknown>;
+const rendererReads = new WeakMap<BridgeRead, BridgeRead>();
+
+function rendererNavigationRead(read: BridgeRead): BridgeRead {
+  let wrapped = rendererReads.get(read);
+  if (!wrapped) {
+    wrapped = async (...args) => unwrapNavigationRead(await read(...args));
+    rendererReads.set(read, wrapped);
+  }
+  return wrapped;
+}
+
 type NavigationPageRead = NonNullable<DesktopApi["getNavigationQueryPage"]>;
 const filledNavigationReads = new WeakMap<NavigationPageRead, NavigationPageRead>();
 
@@ -2931,7 +2964,7 @@ const filledNavigationReads = new WeakMap<NavigationPageRead, NavigationPageRead
 function filledNavigationRead(read: NavigationPageRead): NavigationPageRead {
   let filled = filledNavigationReads.get(read);
   if (!filled) {
-    filled = async (...args) => expandNavigationRemoteOwner(await read(...args));
+    filled = async (...args) => expandNavigationRemoteOwner(unwrapNavigationRead<NavigationQueryPage>(await read(...args)));
     filledNavigationReads.set(read, filled);
   }
   return filled;

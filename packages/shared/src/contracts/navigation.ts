@@ -1,3 +1,4 @@
+import type { CyberAccessProgram } from "../codex-daybreak";
 import type { ForgeCli } from "../forge-product";
 import type { FACTORY_BUILDER_ISOLATION } from "./durable-turn-requests";
 import type { CodexThreadSkillProfile } from "./codex-skill-profiles";
@@ -1324,6 +1325,7 @@ export type NavigationLaunchpadDefaults = {
   reasoningEffort?: string;
   serviceTier?: string;
   fastMode?: boolean;
+  cyberAccessProgram?: CyberAccessProgram;
   acpRuntime?: BackendAcpSessionRuntimeState;
   providerSettings?: Partial<Record<string, NavigationLaunchpadProviderSettings>>;
 };
@@ -1343,6 +1345,7 @@ export type NavigationLaunchpadProviderSettings = {
   reasoningEffortsByModel?: Record<string, string>;
   serviceTier?: string;
   fastMode?: boolean;
+  cyberAccessProgram?: CyberAccessProgram;
   acpRuntime?: BackendAcpSessionRuntimeState;
   /** @deprecated Read only to migrate legacy provider-specific environment choices. */
   codexEnvironmentId?: string;
@@ -1360,6 +1363,7 @@ const NAVIGATION_LAUNCHPAD_PROVIDER_SETTING_KEYS = [
   "reasoningEffortsByModel",
   "serviceTier",
   "fastMode",
+  "cyberAccessProgram",
   "acpRuntime",
 ] as const satisfies readonly (keyof NavigationLaunchpadProviderSettings)[];
 
@@ -1567,6 +1571,7 @@ function clearNavigationLaunchpadProviderFields<T extends NavigationLaunchpadDef
     reasoningEffort: undefined,
     serviceTier: undefined,
     fastMode: undefined,
+    cyberAccessProgram: undefined,
     acpRuntime: undefined,
   };
 }
@@ -1595,6 +1600,7 @@ export function projectNavigationLaunchpadProviderSettings<
     reasoningEffort: settings.reasoningEffort,
     serviceTier: settings.serviceTier,
     fastMode: settings.fastMode,
+    cyberAccessProgram: settings.cyberAccessProgram,
     acpRuntime: settings.acpRuntime,
   };
 }
@@ -2035,6 +2041,8 @@ export type NavigationDirectoryGitStatus = {
     | "diverged"
     | "untracked"
     | "status-unavailable";
+  /** True when the local directory path no longer exists on disk. */
+  directoryMissing?: boolean;
   statusUnavailableReason?: string;
 };
 
@@ -2042,6 +2050,86 @@ export type ProjectCheckoutGroup = {
   preferredPath: string;
   paths: string[];
   repositoryKey?: string;
+};
+
+export type ProjectPathRedirect = {
+  /** Canonical previous project checkout path that was moved or relinked. */
+  fromPath: string;
+  /** Canonical destination project checkout path. */
+  toPath: string;
+  /** Epoch ms when the move or relink was recorded. */
+  movedAt: number;
+  /** Normalized repository identity when known. */
+  repositoryKey?: string;
+};
+
+export type MoveProjectBlockerCode =
+  | "active-turn"
+  | "running-environment"
+  | "locked-thread"
+  | "source-is-worktree"
+  | "source-missing-for-move"
+  | "target-exists-for-move"
+  | "target-missing-for-relink"
+  | "target-inside-source"
+  | "same-path"
+  | "target-not-git-repo";
+
+export type MoveProjectBlocker = {
+  code: MoveProjectBlockerCode;
+  message: string;
+  threadId?: string;
+  threadTitle?: string;
+};
+
+export type MoveProjectSuggestedTarget = {
+  path: string;
+  label: string;
+  repositoryKey?: string;
+};
+
+export type MoveProjectPreflightRequest = {
+  sourcePath: string;
+  targetPath?: string;
+  mode?: "move" | "relink";
+};
+
+export type MoveProjectPreflightResponse = {
+  sourcePath: string;
+  sourceExists: boolean;
+  sourceIsGitRepo: boolean;
+  sourceIsWorktree: boolean;
+  repositoryKey?: string;
+  suggestedTargets: MoveProjectSuggestedTarget[];
+  activeMainCheckoutThreadCount: number;
+  worktreeThreadCount: number;
+  settledThreadCount: number;
+  archivedOrHibernatedSnapshotCount: number;
+  linkedWorktreePaths: string[];
+  blockers: MoveProjectBlocker[];
+  canProceed: boolean;
+};
+
+export type MoveProjectRequest = {
+  sourcePath: string;
+  targetPath: string;
+  mode: "move" | "relink";
+};
+
+export type MoveProjectResponse = {
+  sourcePath: string;
+  targetPath: string;
+  mode: "move" | "relink";
+  movedOnDisk: boolean;
+  repairedWorktreePaths: string[];
+  movedMainCheckoutThreads: number;
+  skippedThreads: Array<{
+    threadId: string;
+    title?: string;
+    reason: string;
+  }>;
+  updatedSnapshots: number;
+  warnings: string[];
 };
 
 export type SetProjectCheckoutGroupRequest = {
@@ -2938,6 +3026,7 @@ export type NavigationRow = {
   serviceTier?: string;
   reasoningEffort?: string;
   fastMode?: boolean;
+  cyberAccessProgram?: CyberAccessProgram;
   workspaceHandoff?: {
     available: boolean;
     unavailableReason?: string;
@@ -3056,6 +3145,7 @@ export type NavigationDirectoryRow = {
     ahead?: number;
     behind?: number;
     syncState?: NavigationDirectoryGitStatus["syncState"];
+    directoryMissing?: boolean;
     statusUnavailableReason?: string;
     worktreeCreationAvailable?: boolean;
     worktreeCreationUnavailableReason?: string;
@@ -3434,6 +3524,7 @@ export type NavigationLaunchpadConfiguration = Pick<NavigationLaunchpadDraft,
   | "reasoningEffort"
   | "serviceTier"
   | "fastMode"
+  | "cyberAccessProgram"
   | "acpRuntime"
   | "providerSettings"
   | "directoryKey"
@@ -4512,6 +4603,7 @@ export type ThreadOverlayState = {
   modelSettingsManuallyUpdatedAt?: number;
   serviceTier?: string;
   fastMode?: boolean;
+  cyberAccessProgram?: CyberAccessProgram;
   /** MCP connections supplied to this thread's harness. */
   mcpConnectionIds?: string[];
   /**

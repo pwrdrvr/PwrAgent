@@ -9,11 +9,17 @@ import type {
 import type {
   CodexModelProviderImportScan,
   CodexModelProviderSettings,
+  CodexModelProviderTestResult,
   DesktopCodexModelProvider,
 } from "@pwragent/shared/codex-model-providers";
+import { usesPortableCodexToolDiscovery } from "@pwragent/shared/codex-model-providers";
 import type { DesktopSettingsSnapshot } from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { chooseSelectOption } from "../../../test/select";
+import {
+  checkLabelContentNameMatch,
+  checkNoNestedInteractive,
+} from "../../../test/ui-interaction-invariants";
 import {
   CodexModelProvidersSettings,
   ModelProvidersSettings,
@@ -83,7 +89,7 @@ function renderSettings(
       models: { codex: { providers } },
     } as unknown as DesktopSettingsSnapshot),
   }));
-  const testCodexModelProvider = vi.fn(async () => ({
+  const testCodexModelProvider = vi.fn(async (): Promise<CodexModelProviderTestResult> => ({
     models: { ok: true, count: 4 },
     responses: { ok: false, model: "glm-5.3-abliterated", error: "HTTP 404" },
     latencyMs: 120,
@@ -217,6 +223,48 @@ it("lets the operator verify portable discovery, save it with native support fal
   await waitFor(() => expect(onSave).toHaveBeenCalledWith([expect.objectContaining({
     toolDiscovery: "portable", modelMetadata: [{ id: "glm-5.3-abliterated", supportsSearchTool: false, supportsPortableDiscovery: true }],
   })]));
+});
+
+// The runtime defaults every non-Bonsai provider to portable discovery unless
+// native tool_search is verified for every known model, and the test then
+// runs the portable fixture, so the row label and cost disclosure follow that.
+it.each<[string, Partial<DesktopCodexModelProvider>, string, RegExp]>([
+  ["a default provider without native search", { modelMetadata: [{ id: "glm-5.3-abliterated", supportsSearchTool: false }] },
+    "Portable discovery (default, not verified)", /up to ten short \/responses requests and one \/chat\/completions request, .*When native tool discovery is unsupported, it also runs a read-only fixture through Codex/],
+  ["a default provider with untested models", {},
+    "Portable discovery (default, not verified)", /up to ten short/],
+  ["a default provider whose portable fixture passed", { modelMetadata: [{ id: "glm-5.3-abliterated", supportsSearchTool: false, supportsPortableDiscovery: true }] },
+    "Portable discovery verified (default)", /up to ten short/],
+  ["a provider with native search on every model", { modelMetadata: [{ id: "glm-5.3-abliterated", supportsSearchTool: true }] },
+    "Tool discovery enabled", /up to ten short/],
+  ["an explicit Portable provider", { toolDiscovery: "portable", modelMetadata: [{ id: "glm-5.3-abliterated", supportsPortableDiscovery: false }] },
+    "Portable discovery not verified", /up to ten short.*It also runs a read-only fixture through Codex/],
+  ["a Bonsai provider", { compatibility: "bonsai" },
+    "Tool discovery enabled", /up to five short requests/],
+])("labels tool discovery and the test cost for %s", async (_name, patch, label, disclosure) => {
+  renderSettings([{ ...refuseless, ...patch }]);
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Edit" })); });
+  expect(screen.getByText(new RegExp(`· ${label.replace(/[()]/g, "\\$&")}$`))).toBeInTheDocument();
+  expect(screen.queryByText(/Tool discovery not enabled/)).toBeNull();
+  expect(screen.getByText(/The test reads \/models/).textContent).toMatch(disclosure);
+});
+
+// The runtime decides from the saved provider alone, so a model the endpoint
+// lists without saved metadata must not flip the label away from that decision.
+it("labels discovery by the saved provider's routing, not by unsaved listed models", async () => {
+  const saved: DesktopCodexModelProvider = {
+    ...mathos,
+    modelMetadata: [{ id: "deepseek-v4.1-flash", supportsSearchTool: true }],
+  };
+  expect(usesPortableCodexToolDiscovery(saved)).toBe(false);
+  renderSettings([saved], undefined, [codexSummary([
+    mathosModel("deepseek-v4.1-flash"),
+    mathosModel("mistral-large-4-0"),
+  ])]);
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Edit" })); });
+  const table = screen.getByRole("table", { name: "Provider models" });
+  expect(within(table).getAllByText(/· Tool discovery enabled$/)).toHaveLength(2);
+  expect(within(table).queryByText(/Portable discovery/)).toBeNull();
 });
 
 /** The owner's Codex summary after it read MathOS's `GET /models`. */
@@ -1166,5 +1214,355 @@ describe("CodexModelProvidersSettings", () => {
     ).toEqual([
       "OpenCode · built-in default model",
     ]);
+  });
+
+  it("pre-fills Runs on from Test connection verdict and saves harnesses when narrowed", async () => {
+    const onSave = vi.fn(async () => true);
+    const onRefresh = vi.fn(async () => undefined);
+    const testCodexModelProvider = vi.fn(async (): Promise<CodexModelProviderTestResult> => ({
+      models: { ok: true, count: 1, items: [{ id: "deepseek-v4" }] },
+      responses: { ok: false, model: "deepseek-v4", error: "HTTP 404" },
+      chatCompletions: { ok: true, model: "deepseek-v4", latencyMs: 32, reasoningContent: true },
+      latencyMs: 25,
+    }));
+    render(
+      <ModelProvidersSettings
+        harness="opencode"
+        desktopApi={{ testCodexModelProvider } as unknown as DesktopApi}
+        providers={[]}
+        saving={false}
+        onRefresh={onRefresh}
+        onSave={onSave}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Provider name" }), { target: { value: "DeepSeek" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Base URL" }), { target: { value: "https://api.deepseek.example/v1" } });
+
+    const runsOnGroup = screen.getByRole("radiogroup", { name: "Runs on" });
+    expect(within(runsOnGroup).getByRole("radio", { name: "Both" })).toHaveAttribute("aria-checked", "true");
+
+    fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+    await waitFor(() => {
+      expect(within(runsOnGroup).getByRole("radio", { name: "OpenCode" })).toHaveAttribute("aria-checked", "true");
+    });
+    expect(screen.getByText(/Pre-filled from Test connection/u)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Add and reconnect" }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+    expect(onSave).toHaveBeenCalledWith([
+      expect.objectContaining({
+        id: "deepseek",
+        name: "DeepSeek",
+        baseUrl: "https://api.deepseek.example/v1",
+        harnesses: ["opencode"],
+      }),
+    ]);
+  });
+
+  it("pre-fills Runs on to Codex when /responses passes and /chat/completions fails, and respects manual override", async () => {
+    const { onSave, testCodexModelProvider } = renderSettings([]);
+    testCodexModelProvider.mockResolvedValue({
+      models: { ok: true, count: 1, items: [{ id: "o4-mini" }] },
+      responses: { ok: true, model: "o4-mini" },
+      chatCompletions: { ok: false, model: "o4-mini", error: "HTTP 404" },
+      latencyMs: 18,
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Provider name" }), { target: { value: "ResponsesOnly" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Base URL" }), { target: { value: "https://api.responses.example/v1" } });
+
+    const runsOnGroup = screen.getByRole("radiogroup", { name: "Runs on" });
+    fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+    await waitFor(() => {
+      expect(within(runsOnGroup).getByRole("radio", { name: "Codex" })).toHaveAttribute("aria-checked", "true");
+    });
+
+    // Manually choosing Both overrides the suggestion and is not clobbered by a re-test.
+    fireEvent.click(within(runsOnGroup).getByRole("radio", { name: "Both" }));
+    expect(within(runsOnGroup).getByRole("radio", { name: "Both" })).toHaveAttribute("aria-checked", "true");
+    expect(screen.queryByText(/Pre-filled from Test connection/u)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+    await waitFor(() => expect(testCodexModelProvider).toHaveBeenCalledTimes(2));
+    expect(within(runsOnGroup).getByRole("radio", { name: "Both" })).toHaveAttribute("aria-checked", "true");
+
+    fireEvent.click(screen.getByRole("button", { name: "Add and reconnect" }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+    const saved = (onSave.mock.calls as unknown as [Array<{ id: string; harnesses?: string[] }>][])[0]![0]![0]!;
+    expect(saved.id).toBe("responsesonly");
+    // Default Both omits `harnesses` for backwards compatibility with older configs.
+    expect(saved.harnesses).toBeUndefined();
+  });
+
+  it("loads saved explicit harnesses in the editor and keeps them intact across Test connection", async () => {
+    const openCodeProvider: DesktopCodexModelProvider = {
+      ...refuseless,
+      harnesses: ["opencode"],
+    };
+    const { testCodexModelProvider } = renderSettings([openCodeProvider]);
+    testCodexModelProvider.mockResolvedValue({
+      models: { ok: true, count: 1, items: [{ id: "glm-5.3-abliterated" }] },
+      responses: { ok: true, model: "glm-5.3-abliterated" },
+      chatCompletions: { ok: true, model: "glm-5.3-abliterated" },
+      latencyMs: 20,
+    });
+
+    expect(screen.getByText("OpenCode only")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    const runsOnGroup = screen.getByRole("radiogroup", { name: "Runs on" });
+    expect(within(runsOnGroup).getByRole("radio", { name: "OpenCode" })).toHaveAttribute("aria-checked", "true");
+
+    fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+    await waitFor(() => expect(testCodexModelProvider).toHaveBeenCalledTimes(1));
+    expect(within(runsOnGroup).getByRole("radio", { name: "OpenCode" })).toHaveAttribute("aria-checked", "true");
+  });
+
+  it("warns when a manual Runs on choice includes a harness the last test ruled out, and hides Codex-only Tool discovery for OpenCode", async () => {
+    const { testCodexModelProvider } = renderSettings([]);
+    testCodexModelProvider.mockResolvedValue({
+      models: { ok: true, count: 1, items: [{ id: "deepseek-v4" }] },
+      responses: { ok: false, model: "deepseek-v4", error: "HTTP 404" },
+      chatCompletions: { ok: true, model: "deepseek-v4" },
+      latencyMs: 12,
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Provider name" }), { target: { value: "DeepSeek" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Base URL" }), { target: { value: "https://api.deepseek.example/v1" } });
+    expect(screen.getByRole("combobox", { name: "Tool discovery" })).toBeInTheDocument();
+
+    const runsOnGroup = screen.getByRole("radiogroup", { name: "Runs on" });
+    fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+    await waitFor(() => {
+      expect(within(runsOnGroup).getByRole("radio", { name: "OpenCode" })).toHaveAttribute("aria-checked", "true");
+    });
+    // Tool discovery only changes how Codex loads tools.
+    expect(screen.queryByRole("combobox", { name: "Tool discovery" })).not.toBeInTheDocument();
+    expect(screen.queryByText(/can't use this endpoint/u)).not.toBeInTheDocument();
+
+    fireEvent.click(within(runsOnGroup).getByRole("radio", { name: "Both" }));
+    expect(screen.getByRole("combobox", { name: "Tool discovery" })).toBeInTheDocument();
+    expect(screen.getByText("The last test found Codex can't use this endpoint. Its models may fail there."))
+      .toBeInTheDocument();
+    expect(screen.queryByText(/Pre-filled from Test connection/u)).not.toBeInTheDocument();
+
+    // The verdict belongs to the tested URL, so a new URL drops the warning.
+    fireEvent.change(screen.getByRole("textbox", { name: "Base URL" }), { target: { value: "https://api.other.example/v1" } });
+    expect(screen.queryByText(/can't use this endpoint/u)).not.toBeInTheDocument();
+  });
+
+  it("marks a pinned harness chip as a warning when the last test found that harness cannot use the endpoint", async () => {
+    const { testCodexModelProvider } = renderSettings([{ ...refuseless, harnesses: ["codex"] }]);
+    testCodexModelProvider.mockResolvedValue({
+      models: { ok: true, count: 1, items: [{ id: "glm-5.3-abliterated" }] },
+      responses: { ok: false, model: "glm-5.3-abliterated", error: "HTTP 404" },
+      chatCompletions: { ok: true, model: "glm-5.3-abliterated" },
+      latencyMs: 20,
+    });
+
+    expect(screen.getByText("Codex only")).not.toHaveClass("settings-pathrow__chip--warn");
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+    await waitFor(() => expect(screen.getByText(/can't use this endpoint/u)).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.getByText("Codex only")).toHaveClass("settings-pathrow__chip--warn");
+  });
+
+  it("preserves explicit Runs on choice across Base URL edits, reverts stale test suggestions on URL change, and cancels in-flight tests on openNewDraftSignal", async () => {
+    let resolvePendingTest: ((value: CodexModelProviderTestResult) => void) | undefined;
+    const testCodexModelProvider = vi.fn(() => new Promise<CodexModelProviderTestResult>((resolve) => {
+      resolvePendingTest = resolve;
+    }));
+    const onSave = vi.fn(async () => true);
+    const onRefresh = vi.fn(async () => undefined);
+    const { rerender } = render(
+      <ModelProvidersSettings
+        harness="codex"
+        openNewDraftSignal={0}
+        desktopApi={{ testCodexModelProvider } as unknown as DesktopApi}
+        providers={[]}
+        saving={false}
+        onRefresh={onRefresh}
+        onSave={onSave}
+      />,
+    );
+
+    // 1. Manual choice on a new draft survives Base URL edits and subsequent Test connection.
+    fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Provider name" }), { target: { value: "Custom" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Base URL" }), { target: { value: "https://one.example/v1" } });
+    const runsOnGroup = screen.getByRole("radiogroup", { name: "Runs on" });
+    fireEvent.click(within(runsOnGroup).getByRole("radio", { name: "Codex" }));
+    expect(within(runsOnGroup).getByRole("radio", { name: "Codex" })).toHaveAttribute("aria-checked", "true");
+
+    // Edit Base URL after explicit manual pick: manual choice stays Codex and is not clobbered by Test connection.
+    fireEvent.change(screen.getByRole("textbox", { name: "Base URL" }), { target: { value: "https://two.example/v1" } });
+    fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+    await act(async () => {
+      resolvePendingTest?.({
+        models: { ok: true, count: 1, items: [{ id: "m1" }] },
+        responses: { ok: false, model: "m1", error: "HTTP 404" },
+        chatCompletions: { ok: true, model: "m1" },
+      });
+    });
+    expect(within(runsOnGroup).getByRole("radio", { name: "Codex" })).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Add and reconnect" }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith([
+      expect.objectContaining({ id: "custom", harnesses: ["codex"] }),
+    ]));
+
+    // 2. Auto-filled suggestion from Test connection reverts to Both if Base URL changes afterward.
+    fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Provider name" }), { target: { value: "Suggested" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Base URL" }), { target: { value: "https://old.example/v1" } });
+    fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+    await act(async () => {
+      resolvePendingTest?.({
+        models: { ok: true, count: 1, items: [{ id: "m1" }] },
+        responses: { ok: false, model: "m1", error: "HTTP 404" },
+        chatCompletions: { ok: true, model: "m1" },
+      });
+    });
+    const nextGroup = screen.getByRole("radiogroup", { name: "Runs on" });
+    expect(within(nextGroup).getByRole("radio", { name: "OpenCode" })).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByText(/Pre-filled from Test connection/u)).toBeInTheDocument();
+
+    fireEvent.change(screen.getByRole("textbox", { name: "Base URL" }), { target: { value: "https://new.example/v1" } });
+    expect(within(nextGroup).getByRole("radio", { name: "Both" })).toHaveAttribute("aria-checked", "true");
+    expect(screen.queryByText(/Pre-filled from Test connection/u)).not.toBeInTheDocument();
+
+    // 3. Incrementing openNewDraftSignal cancels an in-flight test from the prior draft.
+    fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+    const staleResolver = resolvePendingTest;
+    rerender(
+      <ModelProvidersSettings
+        harness="codex"
+        openNewDraftSignal={1}
+        desktopApi={{ testCodexModelProvider } as unknown as DesktopApi}
+        providers={[]}
+        saving={false}
+        onRefresh={onRefresh}
+        onSave={onSave}
+      />,
+    );
+    await act(async () => {
+      staleResolver?.({
+        models: { ok: true, count: 1, items: [{ id: "stale-model" }] },
+        responses: { ok: false, model: "stale-model", error: "HTTP 404" },
+        chatCompletions: { ok: true, model: "stale-model" },
+      });
+    });
+    const freshGroup = screen.getByRole("radiogroup", { name: "Runs on" });
+    expect(within(freshGroup).getByRole("radio", { name: "Both" })).toHaveAttribute("aria-checked", "true");
+    expect(screen.queryByText(/Pre-filled from Test connection/u)).not.toBeInTheDocument();
+  });
+
+  it("satisfies label-content-name, nested-interactive, rovingFocus keyboard, and Codex-only chip invariants on both harnesses", async () => {
+    const codexOnlyProvider: DesktopCodexModelProvider = {
+      ...refuseless,
+      harnesses: ["codex"],
+    };
+    const onSave = vi.fn(async () => true);
+    const onRefresh = vi.fn(async () => undefined);
+    for (const harness of ["codex", "opencode"] as const) {
+      cleanup();
+      const { container } = render(
+        <ModelProvidersSettings
+          harness={harness}
+          providers={[codexOnlyProvider]}
+          saving={false}
+          onRefresh={onRefresh}
+          onSave={onSave}
+        />,
+      );
+      expect(screen.getByText("Codex only")).toBeInTheDocument();
+      expect(checkLabelContentNameMatch(container)).toEqual([]);
+      expect(checkNoNestedInteractive(container)).toEqual([]);
+
+      fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+      expect(checkNoNestedInteractive(container)).toEqual([]);
+
+      const runsOnGroup = screen.getByRole("radiogroup", { name: "Runs on" });
+      expect(checkLabelContentNameMatch(runsOnGroup)).toEqual([]);
+      const codexRadio = within(runsOnGroup).getByRole("radio", { name: "Codex" });
+      expect(codexRadio).toHaveAttribute("aria-checked", "true");
+      codexRadio.focus();
+      fireEvent.keyDown(codexRadio, { key: "ArrowRight" });
+      expect(within(runsOnGroup).getByRole("radio", { name: "OpenCode" })).toHaveAttribute("aria-checked", "true");
+      expect(document.activeElement).toBe(within(runsOnGroup).getByRole("radio", { name: "OpenCode" }));
+
+      onSave.mockClear();
+      fireEvent.click(screen.getByRole("button", { name: "Save and reconnect" }));
+      await waitFor(() => expect(onSave).toHaveBeenCalledWith([
+        expect.objectContaining({ id: "refuseless", harnesses: ["opencode"] }),
+      ]));
+    }
+  });
+
+  it("hides Codex portable-discovery copy and omits toolDiscovery from Test connection when Runs on is OpenCode", async () => {
+    const portableProvider: DesktopCodexModelProvider = {
+      ...refuseless,
+      models: ["gpt-4.1-mini"],
+      toolDiscovery: "portable",
+    };
+    const { testCodexModelProvider } = renderSettings([portableProvider]);
+    testCodexModelProvider.mockResolvedValue({
+      models: { ok: true, count: 1, items: [{ id: "gpt-4.1-mini" }] },
+      responses: { ok: false, model: "gpt-4.1-mini", error: "HTTP 404" },
+      chatCompletions: { ok: true, model: "gpt-4.1-mini" },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    // While Both is selected, portable discovery copy and model row state are active.
+    expect(screen.getByText(/read-only fixture through Codex/u)).toBeInTheDocument();
+    expect(screen.getByText(/Portable discovery not verified/u)).toBeInTheDocument();
+
+    // Switch to OpenCode-only: portable copy, Codex model-table label, and test payload toolDiscovery all disappear.
+    const runsOnGroup = screen.getByRole("radiogroup", { name: "Runs on" });
+    fireEvent.click(within(runsOnGroup).getByRole("radio", { name: "OpenCode" }));
+    expect(screen.queryByText(/read-only fixture through Codex/u)).not.toBeInTheDocument();
+    expect(screen.getByText(/up to five short requests/u)).toBeInTheDocument();
+    expect(screen.queryByText(/Portable discovery not verified/u)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Tool discovery not enabled/u)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+    await waitFor(() => expect(testCodexModelProvider).toHaveBeenCalledTimes(1));
+    const testedPayload = (testCodexModelProvider.mock.calls as unknown as [{ provider: { toolDiscovery?: string; harnesses?: string[] } }][])[0]![0]!;
+    expect(testedPayload.provider.harnesses).toEqual(["opencode"]);
+    expect(testedPayload.provider.toolDiscovery).toBeUndefined();
+
+    // Switching back to Codex restores the saved portable toolDiscovery field and copy.
+    fireEvent.click(within(runsOnGroup).getByRole("radio", { name: "Codex" }));
+    expect(screen.getByText(/read-only fixture through Codex/u)).toBeInTheDocument();
+    expect(screen.getByText(/Portable discovery not verified/u)).toBeInTheDocument();
+  });
+
+  it("preserves a saved Both provider's Runs on selection across Test connection and warns on conflict", async () => {
+    const savedBoth: DesktopCodexModelProvider = {
+      ...refuseless,
+      harnesses: undefined,
+    };
+    const { testCodexModelProvider } = renderSettings([savedBoth]);
+    testCodexModelProvider.mockResolvedValue({
+      models: { ok: true, count: 1, items: [{ id: "qwen-coder" }] },
+      responses: { ok: false, model: "qwen-coder", error: "HTTP 404" },
+      chatCompletions: { ok: true, model: "qwen-coder" },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    const runsOnGroup = screen.getByRole("radiogroup", { name: "Runs on" });
+    expect(within(runsOnGroup).getByRole("radio", { name: "Both" })).toHaveAttribute("aria-checked", "true");
+
+    fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+    await waitFor(() => expect(testCodexModelProvider).toHaveBeenCalledTimes(1));
+
+    // Saved Both choice must NOT be silently overwritten to OpenCode; instead it surfaces the conflict warning.
+    expect(within(runsOnGroup).getByRole("radio", { name: "Both" })).toHaveAttribute("aria-checked", "true");
+    expect(within(runsOnGroup).getByRole("radio", { name: "OpenCode" })).toHaveAttribute("aria-checked", "false");
+    expect(screen.queryByText(/Pre-filled from Test connection/u)).not.toBeInTheDocument();
+    expect(screen.getByText(/The last test found Codex can't use this endpoint/u)).toBeInTheDocument();
   });
 });

@@ -1,3 +1,5 @@
+import { WireErrorCode, wireRetryable } from "@pwragent/shared/contracts/pwf3";
+import { unwrapNavigationRead } from "../../shared/navigation-ipc-result";
 import fc from "fast-check";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -318,7 +320,8 @@ const readLocalHeadPastPrHead = vi.hoisted(() =>
 
 const handlers = new Map<string, (...args: unknown[]) => Promise<unknown>>();
 function navigationReadHandler(method: string): (...args: unknown[]) => Promise<unknown> {
-  return (event, params, consumerId) => handlers.get("owner:request")!(event, { method, params }, consumerId);
+  return async (event, params, consumerId) =>
+    unwrapNavigationRead(await handlers.get("owner:request")!(event, { method, params }, consumerId));
 }
 
 const getStartupProviderRefreshStatus = vi.fn();
@@ -7739,10 +7742,27 @@ describe("app server ipc", () => {
           const request = { protocol: 2, inventory: "viewer", query: { kind: "lens", lens: "inbox" } };
           const result = await dispatch!({ sender: { id: senderId, once: vi.fn() } },
             { method: `backend.${method}`, params: request }, consumerId);
-          expect(result).toEqual(response);
+          expect(result).toEqual({ ok: true, value: response });
           expect(read).toHaveBeenCalledExactlyOnceWith(request, JSON.stringify([senderId, consumerId]));
         } finally { read.mockRestore(); }
       }));
+  });
+
+  it("returns all typed navigation failures as data through the registered handler", async () => {
+    const { registerAppServerIpcHandlers, appServerService } = await import("../shell/ipc/app-server");
+    registerAppServerIpcHandlers();
+    const read = vi.spyOn(appServerService, "getNavigationQueryWirePage");
+    try {
+      for (const code of Object.values(WireErrorCode)) {
+        const error = { code, retryable: wireRetryable[code], message: "[navigation_busy] retained-page budget",
+          detail_code: 17, retry_after_ms: 123 };
+        read.mockRejectedValueOnce(error);
+        const result = await handlers.get("owner:request")!({ sender: { id: 99509, once: vi.fn() } }, {
+          method: "backend.getNavigationQueryPage", params: { protocol: 2, query: { kind: "lens", lens: "inbox" } },
+        });
+        expect(structuredClone(result)).toEqual({ ok: false, error });
+      }
+    } finally { read.mockRestore(); }
   });
 
   it("admits native demand before allocating an Attention lease", async () => {
@@ -7755,7 +7775,7 @@ describe("app server ipc", () => {
         await expect(handlers.get("owner:request")!({ sender: { id: 99501, once: vi.fn() } }, {
           method: "backend.getNavigationQueryPage", params: { protocol: 2, consumer: "main-sidebar",
             query: { kind: "lens", lens: "attention" }, attentionView: { id: "invalid-demand", promoteOnTurnEnd: true } },
-        }, consumer)).rejects.toThrow("Navigation consumer identity must contain 1 to 128 characters.");
+        }, consumer)).resolves.toMatchObject({ ok: false, error: { code: WireErrorCode.ERR_INVALID_REQUEST } });
         expect(qualify).not.toHaveBeenCalled();
       }));
     } finally { qualify.mockRestore(); }
@@ -8109,7 +8129,7 @@ describe("app server ipc", () => {
     expect(federationMock.runtime.remoteNavigationQueryPage).not.toHaveBeenCalled();
   });
 
-  it.each(["FEDERATION_PEER_UNAVAILABLE", "navigation_busy"])("returns expected %s state without rejecting the Electron handler, but still rejects unexpected failures", async (code) => {
+  it.each(["FEDERATION_PEER_UNAVAILABLE", "navigation_busy"])("transports %s and unexpected failures through the Electron result", async (code) => {
     const { registerAppServerIpcHandlers } = await import("../shell/ipc/app-server");
     registerAppServerIpcHandlers();
     const handler = navigationReadHandler("backend.getNavigationQueryPage")!;
@@ -8120,8 +8140,10 @@ describe("app server ipc", () => {
       code, instanceId: "offline-peer",
     });
     federationMock.runtime.remoteNavigationQueryPage.mockRejectedValueOnce(offline);
-    await expect(handler(event, request)).resolves.toEqual({ navigationReadFailure: true,
-      code: offline.code, instanceId: offline.instanceId, message: offline.message });
+    await expect(handler(event, request)).rejects.toMatchObject({
+      code: code === "navigation_busy" ? WireErrorCode.ERR_OVERLOADED_BUSY : WireErrorCode.ERR_PEER_OFFLINE,
+      instanceId: offline.instanceId, message: offline.message,
+    });
     federationMock.runtime.remoteNavigationQueryPage.mockRejectedValueOnce(new Error("Unexpected projection failure"));
     await expect(handler(event, request)).rejects.toThrow("Unexpected projection failure");
   });
@@ -8136,7 +8158,7 @@ describe("app server ipc", () => {
     await expect(navigationReadHandler("backend.getNavigationQueryPage")!({ sender: { id: 90010, once: vi.fn() } }, {
       protocol: 2, consumer: "main-sidebar", federationTarget: { scope: "remote", instanceId: "busy-peer" },
       query: { kind: "directory-index" },
-    })).resolves.toEqual({ navigationReadFailure: true, code: "navigation_busy", message: error.message });
+    })).rejects.toMatchObject({ code: WireErrorCode.ERR_OVERLOADED_BUSY, message: error.message });
   });
 
   it("overlays only a bounded remote page's viewer directory preferences without accepting owner-only unchanged proof", async () => {
@@ -8259,8 +8281,8 @@ describe("app server ipc", () => {
     onDestroyed();
     expect(options.signal.aborted).toBe(true);
     expect(await settled).toEqual([
-      expect.objectContaining({ status: "fulfilled", value: expect.objectContaining({ navigationReadFailure: true, code: "navigation_busy" }) }),
-      expect.objectContaining({ status: "fulfilled", value: expect.objectContaining({ navigationReadFailure: true, code: "navigation_busy" }) }),
+      expect.objectContaining({ status: "rejected", reason: expect.objectContaining({ code: WireErrorCode.ERR_OVERLOADED_BUSY }) }),
+      expect.objectContaining({ status: "rejected", reason: expect.objectContaining({ code: WireErrorCode.ERR_OVERLOADED_BUSY }) }),
     ]);
     finish({ protocol: 2, ref: request.ref, revision: "late", readiness: "ready", identity: "unresolved" });
   });
@@ -8291,7 +8313,7 @@ describe("app server ipc", () => {
     for (const done of finish) done();
     await Promise.all(active);
     for (let index = 0; index < 8; index += 1) await release(event, `active-${index}`);
-    expect(result).toMatchObject({ status: "fulfilled", value: { navigationReadFailure: true, code: "navigation_busy" } });
+    expect(result).toMatchObject({ status: "rejected", reason: { code: WireErrorCode.ERR_OVERLOADED_BUSY } });
   });
 
   it("overlays viewer-owned directory disclosure state on remote snapshots", async () => {

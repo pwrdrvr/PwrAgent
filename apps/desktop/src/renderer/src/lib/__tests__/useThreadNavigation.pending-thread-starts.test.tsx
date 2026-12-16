@@ -8,6 +8,7 @@ import { useComposerDraftStore } from "../../features/composer/useComposerDraftS
 import { navigationOwnerApiFixture, type NavigationOwnerFixtureApi as DesktopApi } from "../../test/navigation-owner-api-fixture";
 import { navigationQueryFixture } from "../../test/navigation-query-fixture";
 import { useThreadNavigation as useRealThreadNavigation } from "../useThreadNavigation";
+import { LANDED_START_COLLECTION_GRACE_MS } from "../../features/navigation/pending-thread-starts";
 
 /**
  * The hook's side of a pending start: it draws only this machine's starts,
@@ -140,6 +141,48 @@ describe("useThreadNavigation pending thread starts", () => {
     // A late repeat of the start's reports never draws it again.
     emit(report("starting"));
     expect(result.current.pendingThreadStartRows[0]).toMatchObject({ threadKey: "codex:child" });
+  });
+
+  it("retires a landed start whose thread never reaches the displayed list", async () => {
+    // The thread lands where this view draws nothing, such as a project's
+    // collapsed Unpinned section, so no collection read ever admits it. The
+    // owner finished the start, so the row must not stay Starting.
+    const { result, emit } = mount();
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    emit(report("starting"));
+    emit(report("landed", {}, "child"));
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    try {
+      await act(async () => {
+        emit(report("ended", {}, "child"));
+        await result.current.refresh();
+      });
+      expect(result.current.pendingThreadStartRows[0]).toMatchObject({ threadKey: "codex:child", awaitingCollection: true });
+
+      act(() => { vi.advanceTimersByTime(LANDED_START_COLLECTION_GRACE_MS - 1); });
+      expect(result.current.pendingThreadStartRows).toHaveLength(1);
+      act(() => { vi.advanceTimersByTime(1); });
+      expect(result.current.pendingThreadStartRows).toEqual([]);
+      // A late repeat of its reports never draws it again.
+      emit(report("landed", {}, "child"));
+      expect(result.current.pendingThreadStartRows).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a start the owner is still preparing however long it takes", async () => {
+    const { result, emit } = mount();
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    try {
+      emit(report("starting"));
+      emit(report("landed", {}, "child"));
+      act(() => { vi.advanceTimersByTime(10 * LANDED_START_COLLECTION_GRACE_MS); });
+      expect(result.current.pendingThreadStartRows).toEqual([expect.objectContaining({ threadKey: "codex:child" })]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("drops a refused start as soon as it ends", async () => {

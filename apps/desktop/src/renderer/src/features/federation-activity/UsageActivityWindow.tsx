@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { parseUsageLimitProvider } from "@pwragent/shared/contracts/usage-activity";
 import { useDesktopApi } from "../../lib/desktop-api";
 import { BrandLockup } from "../chrome/BrandLockup";
@@ -12,6 +12,7 @@ function hashProvider(): string | undefined {
 }
 
 export function UsageActivityWindow() {
+  const [savings, setSavings] = useState(false);
   const desktopApi = useDesktopApi();
   useEffect(() => { document.title = "Usage Activity"; }, []);
   return <div className="messaging-activity-window"><section aria-label="Usage activity" className="activity-screen">
@@ -19,10 +20,10 @@ export function UsageActivityWindow() {
       <BrandLockup variant="activity-titlebar" />
       <div className="activity-titlebar__breadcrumb"><span className="activity-titlebar__eyebrow">Usage</span>
         <span aria-hidden="true" className="activity-titlebar__separator">›</span>
-        <span className="activity-titlebar__current">Limits and spend</span></div>
+        <span className="activity-titlebar__current">{savings ? "Savings" : "Limits and spend"}</span></div>
       <div className="activity-titlebar__spacer" />
       <WindowControls />
     </header>
-    <div className="activity-content usage-activity-content"><UsageActivity desktopApi={desktopApi} initialProvider={hashProvider()} /></div>
+    <div className="activity-content usage-activity-content"><UsageActivity onLensChange={setSavings} desktopApi={desktopApi} initialProvider={hashProvider()} /></div>
   </section></div>;
 }

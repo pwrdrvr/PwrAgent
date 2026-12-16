@@ -133,7 +133,7 @@ describe("pending thread starts in the list", () => {
       const lastRead = new Map<number, ReturnType<typeof readThread>>();
       for (const { index, step } of order) {
         if (step.kind === "report") {
-          starts = applyPendingThreadStartReport(starts, step.report, retired);
+          starts = applyPendingThreadStartReport(starts, step.report, retired, 0);
           if (step.report.phase === "starting") begun.add(index);
           // The window retires a refused start as soon as it ends.
           if (step.report.phase === "ended" && !step.report.createdThreadId) {
@@ -146,7 +146,7 @@ describe("pending thread starts in the list", () => {
         }
         const read = lastRead.get(index);
         const entry = starts.find(({ start: candidate }) => candidate.startId === start(index).startId);
-        if (read && entry?.ended && entry.createdThreadId
+        if (read && entry?.endedAt !== undefined && entry.createdThreadId
           && settledStartingThreadKeys(new Set([`codex:${entry.createdThreadId}`]), read).size > 0) {
           retired.add(entry.start.startId);
           starts = retirePendingThreadStart(starts, entry.start.startId);
@@ -207,7 +207,7 @@ describe("pending thread starts in the list", () => {
     const newer = report(2, outputs[1]);
     const order = snapshotFirst ? [older, newer] : [newer, older];
     const starts = order.reduce<readonly PendingThreadStart[]>(
-      (current, next) => applyPendingThreadStartReport(current, next, new Set()), [],
+      (current, next) => applyPendingThreadStartReport(current, next, new Set(), 0), [],
     );
     expect(pendingThreadStartRows(starts, undefined)[0]).toMatchObject({
       input: [{ type: "text", text: "Review the fixture." }],
@@ -225,7 +225,7 @@ describe("pending thread starts in the list", () => {
   });
 
   it("files a sub-thread start under its parent and keys its landed thread", () => {
-    let starts = applyPendingThreadStartReport([], { start: start(0), phase: "starting" }, new Set());
+    let starts = applyPendingThreadStartReport([], { start: start(0), phase: "starting" }, new Set(), 0);
     expect(pendingThreadStartRows(starts, undefined)).toEqual([expect.objectContaining({
       directoryKey: "directory:/repo/project",
       directoryLabel: "project",
@@ -234,7 +234,7 @@ describe("pending thread starts in the list", () => {
       launchpad: expect.objectContaining({ workMode: "worktree", backend: "codex" }),
     })]);
     expect(pendingThreadStartRows(starts, undefined)[0]).not.toHaveProperty("threadKey");
-    starts = applyPendingThreadStartReport(starts, { start: start(0), phase: "landed", createdThreadId: "thread-0" }, new Set());
+    starts = applyPendingThreadStartReport(starts, { start: start(0), phase: "landed", createdThreadId: "thread-0" }, new Set(), 0);
     expect(pendingThreadStartRows(starts, undefined)[0]).toMatchObject({ threadKey: "codex:thread-0" });
   });
 
@@ -246,7 +246,7 @@ describe("pending thread starts in the list", () => {
         const checkoutPath = `${root}/${name}`;
         const cwd = checkoutPath.replaceAll("/", "\\");
         const directStart = { ...start(0), cwd, parentThreadId: undefined, progressThread: undefined };
-        const starts = applyPendingThreadStartReport([], { start: directStart, phase: "starting" }, new Set());
+        const starts = applyPendingThreadStartReport([], { start: directStart, phase: "starting" }, new Set(), 0);
         const [row] = pendingThreadStartRows(starts, undefined);
         const checkout = { key: `directory:${checkoutPath}`, kind: "directory" as const, label: "Checkout" };
         const project = { ...checkout, key: `directory:${root}/Main`, label: "Project",
@@ -274,16 +274,16 @@ describe("pending thread starts in the list", () => {
   it("keys a peer parent by its machine, and a parent on this machine locally", () => {
     const onPeer = { ...start(0), parentThreadInstanceId: "peer" };
     const rows = (localInstanceId: string | undefined) => pendingThreadStartRows(
-      applyPendingThreadStartReport([], { start: onPeer, phase: "starting" }, new Set()), localInstanceId);
+      applyPendingThreadStartReport([], { start: onPeer, phase: "starting" }, new Set(), 0), localInstanceId);
     expect(rows("peer")[0]!.parentThreadKey).toBe("codex:parent");
     expect(rows("this-machine")[0]!.parentThreadKey).not.toBe("codex:parent");
   });
 
   it("opens the thread whose tray reports the start, then the started thread", () => {
-    let starts = applyPendingThreadStartReport([], { start: start(0), phase: "starting" }, new Set());
+    let starts = applyPendingThreadStartReport([], { start: start(0), phase: "starting" }, new Set(), 0);
     const selectionKey = pendingThreadStartRows(starts, undefined)[0]!.selectionKey;
     expect(pendingThreadStartOpenTarget(starts, selectionKey)).toEqual({ backend: "codex", threadId: "parent" });
-    starts = applyPendingThreadStartReport(starts, { start: start(0), phase: "landed", createdThreadId: "thread-0" }, new Set());
+    starts = applyPendingThreadStartReport(starts, { start: start(0), phase: "landed", createdThreadId: "thread-0" }, new Set(), 0);
     expect(pendingThreadStartOpenTarget(starts, selectionKey)).toEqual({ backend: "codex", threadId: "thread-0" });
   });
 
@@ -525,8 +525,8 @@ describe("pending thread starts in the list", () => {
             });
           }
         }
-        let starts = applyPendingThreadStartReport([], { start: start(0), phase: "starting" }, new Set());
-        starts = applyPendingThreadStartReport(starts, { start: start(0), phase: "ended", createdThreadId: "thread-0" }, new Set());
+        let starts = applyPendingThreadStartReport([], { start: start(0), phase: "starting" }, new Set(), 0);
+        starts = applyPendingThreadStartReport(starts, { start: start(0), phase: "ended", createdThreadId: "thread-0" }, new Set(), 0);
         const keys = new Set(["codex:thread-0"]);
         const settled = settledStartingThreadKeys(keys, {
           browseMode,

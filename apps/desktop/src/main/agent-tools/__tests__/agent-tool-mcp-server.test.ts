@@ -1,3 +1,4 @@
+import { DEFAULT_FORGE_AGENT_TOOL_POLICY } from "@pwragent/shared/contracts/forge-agent-tools";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { buildTerminalOutputToolDefinitions } from "../pwragent-terminal-output-tools";
 import { TerminalOutputReader } from "../../terminal/terminal-output-reader";
@@ -24,7 +25,7 @@ import {
   type AgentToolMcpRegistration,
 } from "../agent-tool-mcp-server";
 import { agentToolSuccess, type AgentToolDefinition } from "../agent-tool-definition";
-import { ORIENTED_PWRAGENT_TOOLS } from "../pwragent-capability-orientation";
+import { CAPABILITY_PROMPT_TOOLS } from "../pwragent-capability-orientation";
 import { resolveAgentToolCatalogs, resolveParentMcpLookup, type ResolvedAgentToolCatalog } from "../agent-tool-catalog-registry";
 import { buildPwrAgentMessagingPdfToolRouter } from "../pwragent-messaging-agent-tools";
 import { buildPwrAgentToolGuideDefinition, PWRAGENT_TOOL_GUIDE } from "../pwragent-tool-guide";
@@ -41,6 +42,21 @@ describe("AgentToolMcpServer", () => {
     await Promise.all(openServers.splice(0).map(async (server) => server.close()));
   });
 
+  it("keeps orientation in sync with changes to forge visibility", () => {
+    const defaults = DEFAULT_FORGE_AGENT_TOOL_POLICY;
+    for (const forgeToolPolicy of [
+      { ...defaults, enabled: false },
+      { ...defaults, access: { ...defaults.access, read: "off" as const } },
+      { ...defaults, access: { ...defaults.access, pull_requests: "off" as const } },
+      defaults,
+    ]) {
+      const full = resolveAgentToolCatalogs({ forgeToolPolicy });
+      const expected = full.find(({ id }) => id === "forge")!.router.buildMcpTools(CAPABILITY_PROMPT_TOOLS);
+      const narrow = resolveParentMcpLookup("orientation", undefined, forgeToolPolicy);
+      expect(narrow.find(({ id }) => id === "forge")?.router.buildMcpTools(CAPABILITY_PROMPT_TOOLS) ?? []).toEqual(expected);
+    }
+  });
+
   it.each([true, false])("matches the full parent catalog for narrow lookups (outline=%s)", enabled => {
     const fileOutlineTool: AgentToolDefinition | undefined = enabled ? {
       namespace: "pwragent", name: "file_outline", description: "outline",
@@ -48,7 +64,7 @@ describe("AgentToolMcpServer", () => {
     } : undefined;
     const full = resolveAgentToolCatalogs({ fileOutlineTool }, { taskMonitorRole: "parent" });
     for (const scope of ["orientation", "file_outline"] as const) {
-      const names = scope === "orientation" ? ORIENTED_PWRAGENT_TOOLS : new Set(["file_outline"]);
+      const names = scope === "orientation" ? CAPABILITY_PROMPT_TOOLS : new Set(["file_outline"]);
       const expected = full.flatMap(({ id, router }) => router.buildMcpTools()
         .filter(tool => names.has(tool.name)).map(tool => ({ id, tool })));
       const actual = resolveParentMcpLookup(scope, fileOutlineTool)

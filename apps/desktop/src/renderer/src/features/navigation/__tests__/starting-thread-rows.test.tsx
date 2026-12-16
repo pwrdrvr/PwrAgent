@@ -573,7 +573,7 @@ describe("a to-do card's thread while its worktree and setup run", () => {
   });
   const rowsFor = (start: AppServerPendingThreadStart, createdThreadId?: string) => pendingThreadStartRows(
     applyPendingThreadStartReport([], { start, phase: createdThreadId ? "landed" : "starting",
-      ...(createdThreadId ? { createdThreadId } : {}) }, new Set()),
+      ...(createdThreadId ? { createdThreadId } : {}) }, new Set(), 0),
     undefined,
   );
 

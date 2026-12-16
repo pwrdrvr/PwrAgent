@@ -176,7 +176,7 @@ import {
   FACTORY_OPEN_WINDOW_CHANNEL, FACTORY_PROJECT_READ_CHANNEL, FACTORY_PROJECTS_CHANNEL,
   FACTORY_OPEN_SETTINGS_CHANNEL, FACTORY_READ_SETTINGS_RETURN_CHANNEL,
   FACTORY_COMPLETE_SETTINGS_RETURN_CHANNEL, FACTORY_TAKE_SETTINGS_RESTORE_CHANNEL, FACTORY_SETTINGS_RESTORE_READY_CHANNEL,
-  FACTORY_UI_COMMAND_CHANNEL, FACTORY_UI_COMMAND_RESULT_CHANNEL, USAGE_ACTIVITY_READ_CHANNEL,
+  DREAMING_CHANNEL, DREAMING_SCHEDULE_CHANNEL, AUTOMATION_SAVINGS_CHANNEL, FACTORY_UI_COMMAND_CHANNEL, FACTORY_UI_COMMAND_RESULT_CHANNEL, USAGE_ACTIVITY_READ_CHANNEL,
   FACTORY_READ_LOCAL_ITEMS_CHANNEL, FACTORY_ADVANCE_LOCAL_STEP_CHANNEL, FACTORY_OPEN_LOCAL_PR_CHANNEL,
   FACTORY_CONTROL_THREAD_CONTINUATION_CHANNEL,
   FACTORY_LIST_PROJECT_SKILLS_CHANNEL, FACTORY_READ_WORKFLOW_LIBRARY_CHANNEL, FACTORY_SAVE_WORKFLOW_LIBRARY_CHANNEL,
@@ -265,7 +265,7 @@ import type {
 import type { PrActivitySnapshot } from "@pwragent/shared/contracts/pr-activity";
 import { subscribeBundledGitLfsAdvisory } from "./bundled-git-lfs-advisory";
 import { subscribeGithubPrAuthenticationFailure } from "./github-pr-authentication-notice";
-import { unwrapNavigationRead } from "../shared/navigation-ipc-result";
+import { navigationBridgeReads, unwrapNavigationRead } from "../shared/navigation-ipc-result";
 import {
   KEYBINDINGS_CHANGED_CHANNEL,
   KEYBINDINGS_READ_CHANNEL,
@@ -295,8 +295,18 @@ import type {
   RemoveNavigationDirectoryRequest,
   RemoveNavigationDirectoryResponse,
 } from "@pwragent/shared/contracts/navigation";
-import type { SetProjectCheckoutGroupRequest } from "@pwragent/shared/contracts/navigation";
-import { NAVIGATION_SET_PROJECT_CHECKOUT_GROUP_CHANNEL } from "../shared/ipc";
+import type {
+  MoveProjectPreflightRequest,
+  MoveProjectPreflightResponse,
+  MoveProjectRequest,
+  MoveProjectResponse,
+  SetProjectCheckoutGroupRequest,
+} from "@pwragent/shared/contracts/navigation";
+import {
+  NAVIGATION_MOVE_PROJECT_CHANNEL,
+  NAVIGATION_PREFLIGHT_MOVE_PROJECT_CHANNEL,
+  NAVIGATION_SET_PROJECT_CHECKOUT_GROUP_CHANNEL,
+} from "../shared/ipc";
 import { contextBridge, ipcRenderer, webUtils } from "electron";
 import {
   DEFAULT_NAVIGATION_BROWSE_MODE,
@@ -754,14 +764,6 @@ import type {
   SetThreadJobMonitorCreationRequest,
   SetThreadJobMonitorCreationResponse,
   SetThreadAgentResponse,
-  NavigationQueryPage,
-  NavigationQueryRequest,
-  NavigationQueueProjection,
-  NavigationQueueProjectionRequest,
-  NavigationLaunchpadConfigRequest,
-  NavigationLaunchpadConfigResponse,
-  NavigationSelectedDetailRequest,
-  NavigationSelectedDetailResponse,
   GetNavigationSnapshotRequest,
   GetNavigationSnapshotTransportRequest,
   NavigationBrowseMode,
@@ -3226,6 +3228,11 @@ const desktopApi = Object.freeze({
       APP_SERVER_READ_THREAD_CHANNEL,
       request,
     ),
+  dreaming: async (request: import("@pwragent/shared/automation-savings").DreamingRequest) =>
+    await ipcRenderer.invoke(DREAMING_CHANNEL, request),
+  readDreamingSchedule: async () => await ipcRenderer.invoke(DREAMING_SCHEDULE_CHANNEL),
+  readAutomationSavings: async (request: import("@pwragent/shared/automation-savings").SavingsRequest) =>
+    await ipcRenderer.invoke(AUTOMATION_SAVINGS_CHANNEL, request),
   readUsageActivity: async (request: ReadUsageActivityRequest): Promise<ReadUsageActivityResponse> =>
     await ipcRenderer.invoke(USAGE_ACTIVITY_READ_CHANNEL, request),
   factoryLanding: async (request: unknown): Promise<unknown> =>
@@ -3845,11 +3852,7 @@ const desktopApi = Object.freeze({
       NAVIGATION_SNAPSHOT_CHANNEL,
       request,
     ),
-  getNavigationQueryPage: async (
-    request: NavigationQueryRequest,
-    consumerId?: string,
-  ): Promise<NavigationQueryPage> =>
-    unwrapNavigationRead(await ipcRenderer.invoke(OWNER_REQUEST_CHANNEL, { method: "backend.getNavigationQueryPage", params: request }, consumerId)),
+  ...navigationBridgeReads((request, consumerId) => ipcRenderer.invoke(OWNER_REQUEST_CHANNEL, request, consumerId)),
   releaseNavigationQuery: async (consumerId: string): Promise<void> =>
     await ipcRenderer.invoke(NAVIGATION_QUERY_RELEASE_CHANNEL, consumerId),
   getNavigationProjectProof: async (view: string, token: string): Promise<readonly string[] | undefined> =>
@@ -3862,21 +3865,10 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke(NAVIGATION_REMOVE_DIRECTORY_CHANNEL, request),
   setProjectCheckoutGroup: async (request: SetProjectCheckoutGroupRequest): Promise<void> =>
     await ipcRenderer.invoke(NAVIGATION_SET_PROJECT_CHECKOUT_GROUP_CHANNEL, request),
-  getNavigationLaunchpadConfig: async (
-    request: NavigationLaunchpadConfigRequest,
-    consumerId?: string,
-  ): Promise<NavigationLaunchpadConfigResponse> =>
-    unwrapNavigationRead(await ipcRenderer.invoke(OWNER_REQUEST_CHANNEL, { method: "backend.getNavigationLaunchpadConfig", params: request }, consumerId)),
-  getNavigationSelectedDetail: async (
-    request: NavigationSelectedDetailRequest,
-    consumerId?: string,
-  ): Promise<NavigationSelectedDetailResponse> =>
-    unwrapNavigationRead(await ipcRenderer.invoke(OWNER_REQUEST_CHANNEL, { method: "backend.getNavigationSelectedDetail", params: request }, consumerId)),
-  getNavigationQueueProjection: async (
-    request: NavigationQueueProjectionRequest,
-    consumerId?: string,
-  ): Promise<NavigationQueueProjection> =>
-    unwrapNavigationRead(await ipcRenderer.invoke(OWNER_REQUEST_CHANNEL, { method: "backend.getNavigationQueueProjection", params: request }, consumerId)),
+  preflightMoveProject: async (request: MoveProjectPreflightRequest): Promise<MoveProjectPreflightResponse> =>
+    await ipcRenderer.invoke(NAVIGATION_PREFLIGHT_MOVE_PROJECT_CHANNEL, request),
+  moveProject: async (request: MoveProjectRequest): Promise<MoveProjectResponse> =>
+    await ipcRenderer.invoke(NAVIGATION_MOVE_PROJECT_CHANNEL, request),
   getNavigationSnapshotTransport: async (
     request: GetNavigationSnapshotTransportRequest,
   ): Promise<NavigationSnapshotTransportResponse> =>

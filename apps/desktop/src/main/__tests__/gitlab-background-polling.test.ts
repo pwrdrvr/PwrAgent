@@ -147,6 +147,8 @@ it("orders a page and a later fallback around an overlapping foreground observat
   const gitlab = new GitLabPrFetcher({ discover, getObservationTimestamp: nextAt, run: async (_command, args) => {
     const endpoint = args.at(-1)!;
     if (endpoint === "graphql") {
+      // The REST fallback's diff stats read is not a poll page.
+      if (args.some((arg) => arg.includes("PwrAgentMergeRequestDiffStats"))) return "{}";
       if (args.some((arg) => arg.includes('after: "next"'))) return graphPage([rows[1]!]);
       // The first page started already. A foreground refresh of all rows
       // completes before the next page and the singleton fallback start.
@@ -204,7 +206,8 @@ it("keeps a transcript-only MR pending until provider cooldown ends with backgro
     expect(run).toHaveBeenCalledOnce();
     expect(subscriptions.pendingTargets()).toHaveLength(1);
     await vi.advanceTimersByTimeAsync(15_000);
-    expect(run).toHaveBeenCalledTimes(3);
+    // The MR, its project's merge trains setting, and its head's diff stats.
+    expect(run).toHaveBeenCalledTimes(4);
     expect(subscriptions.pendingTargets()).toEqual([]);
     expect(subscriptions.targets()[0]?.pr.checkState).toBe("passing");
   } finally {
@@ -247,7 +250,8 @@ it("shares one in-flight detail read and its original timestamp with a manual re
   expect(run).toHaveBeenCalledOnce();
   gate.resolve(JSON.stringify(fixtureMr(1)));
   expect(await background).toEqual([await manual]);
-  expect(paid).toHaveBeenCalledTimes(2);
+  // The shared MR read, the merge trains setting, and the head's diff stats.
+  expect(paid).toHaveBeenCalledTimes(3);
   expect(recordObservation).toHaveBeenCalledWith(expect.objectContaining({ number: 1 }), 100);
 });
 
@@ -325,6 +329,8 @@ it("reduces a truncated page, pays for every cursor, and keeps valid siblings of
     const endpoint = args.at(-1)!;
     if (endpoint === "graphql") {
       const query = args.find((arg) => arg.startsWith("query="))!;
+      // The moved MR's REST fallback reads its head's diff stats once.
+      if (query.includes("PwrAgentMergeRequestDiffStats")) return "{}";
       queries.push(query);
       if (query.includes("first: 4")) throw Object.assign(new Error(), { code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" });
       if (query.includes('after: "page-two"')) {
@@ -342,9 +348,9 @@ it("reduces a truncated page, pays for every cursor, and keeps valid siblings of
   const actual = await gitlab.pollProject([ref(1), ref(2), ref(3), ref(4)], { takeFirstRequestToken, defer: vi.fn() });
   expect(actual).toEqual([parseGitLabMr(fixtureMr(1)), parseGitLabMr(fixtureMr(4)), parseGitLabMr(moved)]);
   expect(queries.map((query) => query.match(/first: (\d+)/)?.[1])).toEqual(["4", "2", "2"]);
-  expect(run).toHaveBeenCalledTimes(7);
+  expect(run).toHaveBeenCalledTimes(8);
   expect(takeFirstRequestToken).toHaveBeenCalledOnce();
-  expect(takeToken).toHaveBeenCalledTimes(6);
+  expect(takeToken).toHaveBeenCalledTimes(7);
 });
 
 it("uses fresh REST detail for older schemas and keeps merge-train observations per MR", async () => {

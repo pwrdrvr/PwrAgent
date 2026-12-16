@@ -42,7 +42,9 @@ import {
   stopRemoteThreadPendingWake,
 } from "../../app-server/thread-pending-wakes";
 import { USAGE_ACTIVITY_ANALYZE_CHANNEL } from "../../../shared/ipc";
-import { USAGE_ACTIVITY_READ_CHANNEL } from "../../../shared/ipc";
+import { readAutomationSavings } from "../../automation-savings/summary";
+import { readDreamingSchedule } from "../../storage/desktop-automation-savings";
+import { AUTOMATION_SAVINGS_CHANNEL, DREAMING_CHANNEL, DREAMING_SCHEDULE_CHANNEL, USAGE_ACTIVITY_READ_CHANNEL } from "../../../shared/ipc";
 import { THREAD_FAMILY_PRICING_READ_CHANNEL } from "../../../shared/ipc";
 import {
   USAGE_ACTIVITY_OPEN_THREAD_CHANNEL,
@@ -67,7 +69,8 @@ import type {
 
 import { listingDiagnostics, listingRequestFields } from "../../diagnostics/listing-diagnostics";
 
-import { expectedNavigationReadFailure, type NavigationReadFailure } from "../../../shared/navigation-ipc-result";
+import { navigationIpcFailure } from "../../../shared/navigation-ipc-result";
+import { WireErrorCode, type Pwf3IpcResult } from "@pwragent/shared/contracts/pwf3";
 import { NavigationAttentionViewLeases } from "../../app-server/navigation-attention-view-leases";
 import type { NavigationAttentionViewReleaseRequest } from "@pwragent/shared/contracts/navigation";
 
@@ -274,9 +277,19 @@ import { registerThreadMaintenanceIpc, unregisterThreadMaintenanceIpc } from "./
 import { registerWorktreeReflinkIpc, unregisterWorktreeReflinkIpc } from "./worktree-reflink-ipc";
 import { registerProjectForgeLinksIpc, unregisterProjectForgeLinksIpc } from "./project-forge-links-ipc";
 import { registerThreadGitActionsIpc, unregisterThreadGitActionsIpc } from "./thread-git-actions-ipc";
-import { NAVIGATION_SET_PROJECT_CHECKOUT_GROUP_CHANNEL } from "../../../shared/ipc";
-import type { SetProjectCheckoutGroupRequest } from "@pwragent/shared/contracts/navigation";
+import {
+  NAVIGATION_MOVE_PROJECT_CHANNEL,
+  NAVIGATION_PREFLIGHT_MOVE_PROJECT_CHANNEL,
+  NAVIGATION_SET_PROJECT_CHECKOUT_GROUP_CHANNEL,
+} from "../../../shared/ipc";
+import type {
+  MoveProjectPreflightRequest,
+  MoveProjectRequest,
+  SetProjectCheckoutGroupRequest,
+} from "@pwragent/shared/contracts/navigation";
 import { validateProjectCheckoutGroup } from "../../app-server/project-checkout-groups";
+import { moveProjectDirectory, preflightMoveProjectDirectory, type ProjectMoveDeps } from "../../app-server/project-move-service";
+import { loadLocalNavigationQueryIndex } from "../../app-server/navigation-query-source";
 import { getDesktopOverlayStore } from "../../storage/desktop-overlay-store";
 
 
@@ -340,10 +353,11 @@ const threadSearchControllers = new Map<number, AbortController>();
 const navigationQueryConsumersBySender = new Map<number, Set<string>>();
 let nextTransientNavigationConsumer = 0;
 async function withNavigationConsumer<T>(event: IpcMainInvokeEvent, consumerId: string | undefined,
-  read: (token: string) => Promise<T>): Promise<T | NavigationReadFailure> {
+  read: (token: string) => Promise<T>): Promise<Pwf3IpcResult<T>> {
   if (consumerId !== undefined
     && (typeof consumerId !== "string" || consumerId.length < 1 || consumerId.length > 128)) {
-    throw new Error("Navigation consumer identity must contain 1 to 128 characters.");
+    return navigationIpcFailure({ code: WireErrorCode.ERR_INVALID_REQUEST,
+      message: "Navigation consumer identity must contain 1 to 128 characters." });
   }
   const senderId = event.sender.id;
   let consumers = navigationQueryConsumersBySender.get(senderId);
@@ -358,15 +372,15 @@ async function withNavigationConsumer<T>(event: IpcMainInvokeEvent, consumerId: 
     });
   }
   const token = JSON.stringify([senderId, consumerId ?? ++nextTransientNavigationConsumer]);
-  if (!consumers.has(token) && consumers.size >= 256) throw new Error("Navigation consumer budget is occupied.");
-  consumers.add(token);
-  try { return await read(token); }
-  catch (error) {
-    const offline = expectedNavigationReadFailure(error);
-    if (offline) return offline;
-    throw error;
+  if (!consumers.has(token) && consumers.size >= 256) {
+    return navigationIpcFailure({ code: WireErrorCode.ERR_OVERLOADED_BUSY, message: "Navigation consumer budget is occupied." });
   }
-  finally {
+  consumers.add(token);
+  try {
+    return { ok: true, value: await read(token) };
+  } catch (error) {
+    return navigationIpcFailure(error);
+  } finally {
     if (consumerId === undefined) {
       consumers.delete(token);
       getDesktopNavigationQueryPool().release(token);
@@ -556,6 +570,47 @@ export function registerAppServerIpcHandlers(
       } });
     }
   });
+  const buildProjectMoveDeps = (): ProjectMoveDeps => {
+    const registry = getDesktopBackendRegistry();
+    const overlayStore = getDesktopOverlayStore();
+    return {
+      loadNavigationState: async () => {
+        const index = await loadLocalNavigationQueryIndex({ callerReason: "move-project" });
+        return { directories: index.directories, threads: index.threads };
+      },
+      getThreadOverlay: (identity) => overlayStore.getThreadOverlayState(identity),
+      countSnapshotsForRepository: (fromPath) => overlayStore.countWorktreeSnapshotsForRepository(fromPath),
+      threadHasActiveTurn: (threadId, backend) => registry.hasActiveTurn(threadId, backend),
+      relinkMovedMainCheckoutThread: (relinkRequest) => registry.relinkMovedMainCheckoutThread(relinkRequest),
+      migrateProjectDirectoryPath: (params) => overlayStore.migrateProjectDirectoryPath(params),
+      onProjectMoved: async ({ sourcePath, targetPath }) => {
+        appServerService.forgetDirectoryGitStatus(`directory:${sourcePath}`);
+        appServerService.forgetDirectoryGitStatus(`directory:${targetPath}`);
+        registry.invalidateAllThreadListCaches();
+        await registry.publishLocalEvent({
+          backend: "codex",
+          notification: {
+            method: "navigation/invalidated",
+            params: { sourceMethod: "directory/projectMoved" },
+          },
+        });
+      },
+    };
+  };
+  ipcMain.removeHandler(NAVIGATION_PREFLIGHT_MOVE_PROJECT_CHANNEL);
+  ipcMain.handle(NAVIGATION_PREFLIGHT_MOVE_PROJECT_CHANNEL, async (event, request: MoveProjectPreflightRequest) => {
+    if (isFederationWindowWebContents(event.sender)) {
+      throw new Error("Move a project on the machine that owns it.");
+    }
+    return await preflightMoveProjectDirectory(request, buildProjectMoveDeps());
+  });
+  ipcMain.removeHandler(NAVIGATION_MOVE_PROJECT_CHANNEL);
+  ipcMain.handle(NAVIGATION_MOVE_PROJECT_CHANNEL, async (event, request: MoveProjectRequest) => {
+    if (isFederationWindowWebContents(event.sender)) {
+      throw new Error("Move a project on the machine that owns it.");
+    }
+    return await moveProjectDirectory(request, buildProjectMoveDeps());
+  });
   ipcMain.removeHandler(APP_SERVER_GET_THREAD_ARCHIVE_SWEEP_STATUS_CHANNEL);
   ipcMain.handle(
     APP_SERVER_GET_THREAD_ARCHIVE_SWEEP_STATUS_CHANNEL,
@@ -674,6 +729,13 @@ export function registerAppServerIpcHandlers(
       });
     }
   );
+  ipcMain.removeHandler(DREAMING_CHANNEL);
+  ipcMain.handle(DREAMING_CHANNEL, (_event, request: import("@pwragent/shared/automation-savings").DreamingRequest) =>
+    appServerService.dreaming(request));
+  ipcMain.removeHandler(DREAMING_SCHEDULE_CHANNEL);
+  ipcMain.handle(DREAMING_SCHEDULE_CHANNEL, () => readDreamingSchedule());
+  ipcMain.removeHandler(AUTOMATION_SAVINGS_CHANNEL);
+  ipcMain.handle(AUTOMATION_SAVINGS_CHANNEL, (_event, request: unknown) => readAutomationSavings(request));
   ipcMain.removeHandler(USAGE_ACTIVITY_READ_CHANNEL);
   ipcMain.handle(USAGE_ACTIVITY_READ_CHANNEL, async (_event, request: ReadUsageActivityRequest): Promise<ReadUsageActivityResponse> =>
     await appServerService.readUsageActivity(request));
@@ -2040,6 +2102,8 @@ export async function disposeAppServerIpcHandlers(): Promise<void> {
   unregisterProjectForgeLinksIpc();
   unregisterThreadGitActionsIpc();
   ipcMain.removeHandler(NAVIGATION_SET_PROJECT_CHECKOUT_GROUP_CHANNEL);
+  ipcMain.removeHandler(NAVIGATION_PREFLIGHT_MOVE_PROJECT_CHANNEL);
+  ipcMain.removeHandler(NAVIGATION_MOVE_PROJECT_CHANNEL);
   ipcMain.removeHandler(APP_SERVER_GET_CODEX_RESTART_STATUS_CHANNEL);
   ipcMain.removeHandler(APP_SERVER_RESTART_CODEX_CHANNEL);
   ipcMain.removeHandler(APP_SERVER_GET_THREAD_ARCHIVE_SWEEP_STATUS_CHANNEL);

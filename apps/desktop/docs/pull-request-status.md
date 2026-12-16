@@ -278,6 +278,23 @@ same rule: the REST detail carries them, and the GraphQL poll adds
 `labels(first: 20)` only for those projects, on pages of four merge requests
 so the label connection stays inside GitLab's default complexity budget.
 
+The PR card's Changes section (lines added and removed, files, commits)
+comes from GitHub's PR fields and from GitLab's `diffStatsSummary` and
+`commitCount`. GitLab's REST detail has no line counts, so a merge request
+observed through REST (a lone watched MR, an attach, a manual refresh, or a
+poll node GraphQL cannot vouch for) reads them with one small GraphQL query,
+after its status reads so it never spends their budget. The fetcher keeps
+the result per merge request head, so a head costs one stats read however
+often it is polled, and alternating poll and REST observations never drop
+the section. The counts are all or nothing: GitLab answers null while it
+prepares a new head's diff, and the card then shows the head's earlier
+answer or no section. A diff still being prepared, as it is just after a
+push, is asked again after a minute; a refused read waits ten minutes; a
+read that is out of budget is asked again on the next observation. A host
+whose schema refuses the fields is marked as having no usable GraphQL, as
+the poll does. The property test is
+`apps/desktop/src/main/__tests__/gitlab-diff-stats.property.test.ts`.
+
 The sidebar's PR card lists a PR's labels when they were read, marking the
 one a rule matched, and its Auto-fix row links to the project's Forge
 Automation; so does the composer's Auto-fix menu. Both open the sidebar's

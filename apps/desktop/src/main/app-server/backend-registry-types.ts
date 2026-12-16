@@ -1,3 +1,4 @@
+import type { CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import type { ArchiveDisplayDemand } from "./archive-display-demand";
 import type { UsageLimitObservation } from "@pwragent/shared/contracts/usage-activity";
 import type { LivePricingLines } from "./live-pricing-lines";
@@ -291,6 +292,7 @@ export type BackendClient = {
   restoreThread?(params: { threadId: string }): Promise<{ threadId: string }>;
   renameThread?(params: { threadId: string; name: string }): Promise<{ threadId: string }>;
   updateThreadMetadata?(params: {
+    daybreakEnabled?: boolean;
     threadId: string;
     gitInfo?: {
       branch?: string | null;
@@ -383,6 +385,7 @@ export type BackendClient = {
     serviceTier?: string;
     reasoningEffort?: string;
     fastMode?: boolean;
+    cyberAccessProgram?: CyberAccessProgram;
     codexEnvironmentRuntime?: CodexThreadEnvironmentRuntime;
     config?: CodexThreadStartParams["config"];
     defaultModeRequestUserInput?: boolean;
@@ -431,6 +434,7 @@ export type BackendClient = {
     reasoningEffort?: string;
     reasoningSummary?: AppServerReasoningSummary;
     fastMode?: boolean;
+    cyberAccessProgram?: CyberAccessProgram;
     codexEnvironmentRuntime?: CodexThreadEnvironmentRuntime;
     config?: CodexThreadStartParams["config"];
     defaultModeRequestUserInput?: boolean;
@@ -957,6 +961,7 @@ export type AgentAntigravityReviewAccess = {
 };
 
 export type PendingReviewStartRecord = {
+  continuation?: string;
   agentRequestKey?: string;
   agentAntigravityAccess?: AgentAntigravityReviewAccess;
   turnAttribution?: ReturnType<typeof delegatedTurnAttribution>;
@@ -1121,6 +1126,7 @@ export type ModelSettings = {
   fallbackReasoningEfforts?: readonly (string | undefined)[];
   serviceTier?: string;
   fastMode?: boolean;
+  cyberAccessProgram?: CyberAccessProgram;
   providerSettings?: NavigationLaunchpadDefaults["providerSettings"];
 };
 
@@ -1526,6 +1532,9 @@ export type BackendRegistryOverlayStoreLike = OverlayStoreLike & Partial<Pick<Ow
     | "readUsageActivity"
     | "listRemoteThreadPins"
     | "readProjectCheckoutGroups"
+    | "readProjectPathRedirects"
+    | "migrateProjectDirectoryPath"
+    | "countWorktreeSnapshotsForRepository"
     | "listThreadCompactions"
     | "readLatestThreadCompactionAt"
     | "readThreadContextWindow"

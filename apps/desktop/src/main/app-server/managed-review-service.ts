@@ -768,6 +768,7 @@ export class ManagedReviewService {
     turnAttribution?: ReturnType<typeof delegatedTurnAttribution>,
     agentAntigravityAccess?: AgentAntigravityReviewAccess,
     pinnedBranchReview?: PinnedManagedBranchReview,
+    continuation?: string,
   ): Promise<StartReviewResponse> {
     this.host().assertThreadOwnership();
     const threadKey = buildThreadIdentityKey(params.backend, params.threadId);
@@ -797,6 +798,7 @@ export class ManagedReviewService {
     const autoFix = getReviewAutoFixArming().starting(
       { backend: params.backend, threadId: params.threadId },
       params.messagingSource || params.runMode === "claude-code-review" ? "wait" : params.afterReview,
+      continuation,
     );
     try {
       const response = params.runMode === "claude-code-review"
@@ -1792,6 +1794,52 @@ export class ManagedReviewService {
       || (queue?.hasActiveReviewAutoFix?.(thread, { includePublishingTerminal: false, ignoringTurnId }) ?? false);
   }
 
+  async submitWorkflowReview(
+    params: StartReviewRequest,
+    turnAttribution: ReturnType<typeof delegatedTurnAttribution>,
+    signal: AbortSignal,
+    expected?: { headSha: string; baseRefName: string },
+  ): Promise<StartReviewResponse> {
+    await this.host().assertThreadNotLocked(params.backend, params.threadId);
+    const request = await this.prepareReviewRequest(params);
+    if (expected) {
+      const snapshot = request.target.type === "pullRequest" && request.target.snapshot;
+      if (!snapshot || snapshot.headCommit !== expected.headSha || snapshot.pullRequest.baseRefName !== expected.baseRefName) {
+        throw new Error("PR changed before workflow review");
+      }
+    }
+    signal.throwIfAborted();
+    const invoking = this.blockingTurnIdForThread(request);
+    const key = "workflow:" + randomUUID();
+    const { pendingReviewId } = this.scheduleReviewStart({
+      request, turnAttribution, agentRequestKey: key, idempotencyKey: key,
+      invokingTurnId: invoking ?? buildPendingTurnId(request.threadId),
+      ...(!invoking || isPendingTurnId(request.threadId, invoking) ? { awaitingTurnBoundary: true as const } : {}),
+    });
+    const started = Promise.withResolvers<StartReviewResponse>();
+    const cancel = () => { this.cancelPendingReview(pendingReviewId, "Workflow cancelled"); };
+    const unsubscribe = this.context.turnState.reviewQueue.observe(pendingReviewId, (receipt) => {
+      if (receipt.status === "started") {
+        started.resolve({
+          backend: receipt.backend, threadId: receipt.threadId,
+          reviewThreadId: receipt.reviewThreadId, turnId: receipt.reviewTurnId,
+        });
+      } else if (receipt.status === "failed" || receipt.status === "cancelled") {
+        started.reject(new Error(receipt.error));
+      } else if (receipt.status === "scheduled" && signal.aborted) {
+        cancel();
+      }
+    });
+    signal.addEventListener("abort", cancel, { once: true });
+    try {
+      this.scheduleDrainDeferredReviewStarts(request);
+      return await started.promise;
+    } finally {
+      signal.removeEventListener("abort", cancel);
+      unsubscribe();
+    }
+  }
+
   async submitReview(params: StartReviewRequest & {
     idempotencyKey?: string;
   }, trustedSnapshot = false): Promise<
@@ -1892,6 +1940,7 @@ export class ManagedReviewService {
   }
 
   private scheduleReviewStart(params: {
+    continuation?: string;
     agentRequestKey?: string;
     agentAntigravityAccess?: AgentAntigravityReviewAccess;
     turnAttribution?: ReturnType<typeof delegatedTurnAttribution>;
@@ -1911,6 +1960,7 @@ export class ManagedReviewService {
 
     const now = Date.now();
     const pending: PendingReviewStartRecord = {
+      ...(params.continuation ? { continuation: params.continuation } : {}),
       ...(params.agentRequestKey ? { agentRequestKey: params.agentRequestKey } : {}),
       ...(params.agentAntigravityAccess ? { agentAntigravityAccess: params.agentAntigravityAccess } : {}),
       ...(params.turnAttribution ? { turnAttribution: params.turnAttribution } : {}),
@@ -2123,6 +2173,8 @@ export class ManagedReviewService {
               true,
               starting.turnAttribution,
               starting.agentAntigravityAccess,
+              undefined,
+              starting.continuation,
             );
           } catch (error) {
             if (error instanceof ThreadAlreadyActiveError) {
@@ -2158,7 +2210,9 @@ export class ManagedReviewService {
             });
             // Messaging already receives the failure event. A separate agent
             // retry prompt would run outside the contact's turn.
-            if (!candidate.request.messagingSource) failures.push({ error: message, target: candidate.request.target });
+            if (!candidate.request.messagingSource && !candidate.agentRequestKey?.startsWith("workflow:")) {
+              failures.push({ error: message, target: candidate.request.target });
+            }
             continue;
           } finally {
             this.guardedDrainReviewRequests.delete(starting.request);
@@ -3584,6 +3638,14 @@ export class ManagedReviewService {
       if (isAlreadyReviewed(prepared.target)) {
         return this.agentReviewRefused("already_reviewed");
       }
+      if (request.args.continuation && evaluateDesktopProviderAutomationPolicy({
+        provider: backend, callerOrigin: "automation",
+      }).decision === "require_human_dispatch") {
+        return threadOrchestrationFailure(
+          "forbidden",
+          `${providerAutomationDisplayName(backend)} requires manual dispatch on this thread. No review was scheduled. Retry without continuation and ask the operator to send the next instruction after review.`,
+        );
+      }
       const operatorTurn = isOperatorTurn();
       this.host().assertThreadOwnership();
       const claimRefusal = this.context.stores.reviews.claimAgentReview({
@@ -3592,6 +3654,7 @@ export class ManagedReviewService {
       if (claimRefusal) return this.agentReviewRefused(claimRefusal);
       const pending = this.scheduleReviewStart({
         agentRequestKey: requestKey,
+        continuation: request.args.continuation,
         agentAntigravityAccess,
         invokingTurnId,
         turnAttribution: ancestry,
@@ -3652,6 +3715,7 @@ export class ManagedReviewService {
         backend: pending.backend,
         threadId: pending.threadId,
         pendingReviewId: pending.pendingReviewId,
+        ...(pending.continuation ? { continuation: pending.continuation } : {}),
         status: "scheduled",
         target,
         ...(runMode ? { runMode } : {}),
@@ -3664,9 +3728,11 @@ export class ManagedReviewService {
         ...(cwd ? { cwd } : {}),
         invokingTurnId: pending.invokingTurnId,
         createdAt: pending.createdAt,
-        message: providerDiffers && providerName
-          ? `Review scheduled to run on ${providerName}. Stop work and let this turn complete; PwrAgent will start the review automatically.`
-          : "Review scheduled. Stop work and let this turn complete; PwrAgent will start the review automatically.",
+        message: pending.continuation
+          ? `Review scheduled${providerDiffers && providerName ? ` on ${providerName}` : ""}. End this turn. PwrAgent will resume this thread after the review and any requested Auto-fix succeed. Do not schedule a follow-up.`
+          : providerDiffers && providerName
+            ? `Review scheduled to run on ${providerName}. Stop work and let this turn complete; PwrAgent will start the review automatically.`
+            : "Review scheduled. Stop work and let this turn complete; PwrAgent will start the review automatically.",
       } satisfies StartReviewToolResult,
     };
   }

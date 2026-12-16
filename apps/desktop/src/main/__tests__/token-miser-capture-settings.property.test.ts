@@ -35,7 +35,7 @@ const BACKENDS = (["codex", "claude", "acp:grok"] as const).map((kind) => ({
 })) as unknown as BackendSummary[];
 
 const choice = fc.record({
-  backend: fc.constantFrom(undefined, "codex", "claude", "acp:grok", "acp:antigravity", "unknown"),
+  backend: fc.constantFrom(undefined, "codex", "claude", "acp:grok", "acp:antigravity", "acp:opencode", "unknown"),
   model: fc.constantFrom(undefined, ...MODELS),
   reasoningEffort: fc.constantFrom(undefined, "low", "high"),
 }).map((row): DesktopHelperModelChoice => Object.fromEntries(
@@ -48,12 +48,14 @@ const settingsArbitrary = fc.record({
   codex: fc.option(choice, { nil: undefined }),
   claude: fc.option(choice, { nil: undefined }),
   antigravity: fc.option(choice, { nil: undefined }),
+  opencode: fc.option(choice, { nil: undefined }),
   other: fc.option(choice, { nil: undefined }),
 }).map((value): DesktopHelperModelSettings => {
   const helpers: Record<string, DesktopHelperModelChoice> = {};
   if (value.codex) helpers[CAPTURE_HELPER_IDS.codex] = value.codex;
   if (value.claude) helpers[CAPTURE_HELPER_IDS.claude] = value.claude;
   if (value.antigravity) helpers[CAPTURE_HELPER_IDS["acp:antigravity"]] = value.antigravity;
+  if (value.opencode) helpers[CAPTURE_HELPER_IDS["acp:opencode"]] = value.opencode;
   // Rows Settings must carry through untouched, known or not.
   if (value.other) {
     helpers.thread_titles = value.other;
@@ -85,6 +87,10 @@ function ownerRoute(
 }
 
 describe("Token Miser (v2) capture rows in Settings", () => {
+  it("lists a Settings row for every capture origin in CAPTURE_HELPER_IDS", () => {
+    expect(CAPTURE_ORIGINS.map((entry) => entry.origin)).toEqual(Object.keys(CAPTURE_HELPER_IDS));
+  });
+
   // Differential: the line under each Settings row must agree with the
   // owner's routing about whether, and with what, a thread type picks.
   it("names exactly the backend, model and effort the owner will run", () => {

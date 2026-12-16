@@ -1698,6 +1698,7 @@ function projectNavigationRow(params: {
       ? { reasoningEffort: thread.reasoningEffort }
       : {}),
     ...(thread.fastMode !== undefined ? { fastMode: thread.fastMode } : {}),
+    ...(thread.cyberAccessProgram !== undefined ? { cyberAccessProgram: thread.cyberAccessProgram } : {}),
     ...(thread.workspaceHandoff
       ? { workspaceHandoff: thread.workspaceHandoff }
       : {}),
@@ -1736,6 +1737,7 @@ function projectDirectoryGitStatus(status: NavigationDirectoryGitStatus | undefi
     ...(status.ahead !== undefined ? { ahead: status.ahead } : {}),
     ...(status.behind !== undefined ? { behind: status.behind } : {}),
     ...(status.syncState ? { syncState: status.syncState } : {}),
+    ...(status.directoryMissing ? { directoryMissing: true } : {}),
     ...(status.statusUnavailableReason
       ? { statusUnavailableReason: status.statusUnavailableReason }
       : {}),

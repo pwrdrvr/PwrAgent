@@ -1,3 +1,4 @@
+import type { CyberAccessProgram } from "@pwragent/shared/codex-daybreak";
 import {
   archiveSkippedBusyText,
   threadArchiveRefusalText,
@@ -78,6 +79,8 @@ import { readNavigationActionDetail, readNavigationActionThread } from "./naviga
 import { applyLaunchpadEnvironmentSetupProgress, type LaunchpadEnvironmentSetupProgress } from "./launchpad-setup-progress";
 import {
   applyPendingThreadStartReport,
+  expireUncollectedStarts,
+  pendingThreadStartAwaitingSince,
   isPendingThreadStartSelectionKey,
   pendingThreadStartSelectionKey,
   pendingThreadStartOpenTarget,
@@ -1268,6 +1271,7 @@ function threadSummariesEqual(
     left.reasoningEffort === right.reasoningEffort &&
     left.serviceTier === right.serviceTier &&
     left.fastMode === right.fastMode &&
+    left.cyberAccessProgram === right.cyberAccessProgram &&
     left.tokenMiserEnabled === right.tokenMiserEnabled &&
     left.prAutoDispatchEnabled === right.prAutoDispatchEnabled &&
     JSON.stringify(left.prAutoDispatchPending ?? null) ===
@@ -2596,6 +2600,7 @@ function applyThreadModelSettingsUpdate(
     reasoningEffort?: string;
     serviceTier?: string;
     fastMode?: boolean;
+    cyberAccessProgram?: CyberAccessProgram;
   }
 ): NavigationLoadedRows | undefined {
   if (!snapshot) {
@@ -2619,6 +2624,7 @@ function applyThreadModelSettingsUpdate(
         : {}),
       ...("serviceTier" in params ? { serviceTier: params.serviceTier } : {}),
       ...("fastMode" in params ? { fastMode: params.fastMode } : {}),
+      ...("cyberAccessProgram" in params ? { cyberAccessProgram: params.cyberAccessProgram } : {}),
     };
   });
 
@@ -2982,6 +2988,7 @@ function mergeLaunchpadUpdateResponse(
   preserveSetting("reasoningEffort");
   preserveSetting("serviceTier");
   preserveSetting("fastMode");
+  preserveSetting("cyberAccessProgram");
   preserveSetting("workMode");
   preserveSetting("branchName");
   preserveSetting("federationTarget");
@@ -3107,6 +3114,7 @@ function buildOptimisticThreadFromLaunchpad(params: {
     reasoningEffort: params.launchpad.reasoningEffort,
     serviceTier: params.launchpad.serviceTier,
     fastMode: params.launchpad.fastMode,
+    cyberAccessProgram: params.launchpad.cyberAccessProgram,
     tokenMiserEnabled: params.launchpad.tokenMiserEnabled,
     ...(params.codexSkillProfile ? { codexSkillProfile: params.codexSkillProfile } : {}),
     ...(params.launchpad.agent
@@ -3331,6 +3339,11 @@ export type PendingLaunchpadCreation = {
   threadKey?: string;
   /** Startup finished, and the row is holding its place until a collection admits it. */
   awaitingCollection?: boolean;
+  /**
+   * When this window's launch finished, on its monotonic clock. The row
+   * holds its place at most `LANDED_START_COLLECTION_GRACE_MS` after it.
+   */
+  landedAt?: number;
   /** Status-only until an owner start has a view or an openable thread. */
   selectable?: boolean;
   title: string;
@@ -3675,7 +3688,7 @@ export function useThreadNavigation(
     patch: Partial<
       Pick<
       NavigationThreadSummary,
-      "model" | "reasoningEffort" | "serviceTier" | "fastMode"
+      "model" | "reasoningEffort" | "serviceTier" | "fastMode" | "cyberAccessProgram"
       >
     >
   ) => Promise<void>;
@@ -3908,7 +3921,6 @@ export function useThreadNavigation(
     });
   }, [setLoadedRowsByQuery]);
   const { setUnpinnedExpandedByKey, setSettledExpandedByKey, setSnoozedExpandedByKey } = directoryDisclosure;
-  const submittedWokeSeenUntilByThreadKeyRef = useRef(new Map<string, number>());
   const markThreadSeen = desktopApi?.markThreadSeen;
   const forkThreadRequest = desktopApi?.forkThread;
   const archiveThreadRequest = desktopApi?.archiveThread;
@@ -4297,7 +4309,6 @@ export function useThreadNavigation(
   const retainedUnreadThreadRef = useRef<NavigationThreadSummary | undefined>(undefined);
   const selectedItemKeyRef = useRef<string | undefined>(undefined);
   const manuallySelectedThreadKeysRef = useRecoverableRef("navigation.manualSelections", () => new Set<string>());
-  const submittedSeenUpdatedAtByThreadKeyRef = useRecoverableRef("navigation.submittedSeenUpdates", () => new Map<string, number | undefined>());
   const refreshInFlightRef = useRef(false);
   const refreshCompletionRef = useRef<Promise<void> | undefined>(undefined);
   const archiveRefreshBatchesRef = useRef(0);
@@ -4433,7 +4444,14 @@ export function useThreadNavigation(
     void setPinnedGroupCollapsedRequest?.({ collapsed }).catch(() => undefined);
   }, [setPinnedGroupCollapsedRequest, setPinnedGroupCollapsedState]);
 
-  const snapshotReadSequencesRef = useRef<() => Map<string, { request: unknown; sequence: number }>>(() => new Map());
+  // Set below, once `markThreadsSeen` exists. Leaving a thread commits its
+  // read through the same path as an explicit Mark Read.
+  const markThreadsSeenRef = useRef<(threads: NavigationThreadSummary[]) => Promise<void>>(async () => undefined);
+  // The operator has left the thread they were reading: write its read
+  // watermark now. The watermark is the newest revision this window showed
+  // while it was foreground and visible, so activity that landed while the
+  // window was away stays unread. Until this runs, the owner still has the
+  // thread unread, so every count and filter keeps the thread being read.
   const releaseRetainedUnreadThread = useCallback((nextSelectionKey?: string): void => {
     const retainedThread = retainedUnreadThreadRef.current;
     if (!retainedThread) {
@@ -4445,36 +4463,26 @@ export function useThreadNavigation(
       return;
     }
 
-    optimisticOverlayRef.current?.recordEventPatch(
-      retainedThreadKey,
-      {
-        field: "seen",
-        inInbox: false,
-        seenUpdatedAt: retainedThread.updatedAt,
-        lastSeenAt: Math.max(Date.now(), retainedThread.snoozedUntil ?? 0),
-      },
-      snapshotReadSequencesRef.current(),
-    );
-    setState((current) => {
-      const nextRows = markThreadSeenInLoadedRows(current.rows, {
-        backend: retainedThread.source,
-        federationTarget: retainedThread.federation?.ref.target,
-        threadId: retainedThread.id,
-        seenUpdatedAt: retainedThread.updatedAt,
-      });
-      if (nextRows === current.rows) return current;
-      if (nextRows) {
-        rowMutationMetaRef.current.set(nextRows, {
-          trigger: "navigation/thread/seen",
-          restoredFromCache: false,
-        });
-      }
-      return {
-        ...current,
-        rows: nextRows,
-      };
-    });
+    retainedUnreadThreadRef.current = undefined;
     setRetainedUnreadThread(undefined);
+    // The retained revision can be old. If another window, peer, or messaging
+    // surface already read the thread, the owner holds a newer watermark, and a
+    // single-thread write sets it exactly: writing ours would move it back.
+    // That holds even when later activity made the thread unread again, so
+    // compare watermarks rather than trusting the unread flag alone.
+    const latestThread = stateRef.current.rows?.threadRows.get(retainedThreadKey);
+    if (latestThread && !isThreadWoken(latestThread, Date.now())) {
+      const ownerSeenUpdatedAt = latestThread.inbox.lastSeenUpdatedAt;
+      if (
+        !latestThread.inbox.inInbox
+        || (ownerSeenUpdatedAt !== undefined
+          && retainedThread.updatedAt !== undefined
+          && ownerSeenUpdatedAt >= retainedThread.updatedAt)
+      ) {
+        return;
+      }
+    }
+    void markThreadsSeenRef.current([retainedThread]);
   }, []);
 
   const attentionViewId = useId();
@@ -4556,7 +4564,6 @@ export function useThreadNavigation(
   });
   const { invalidate: invalidateNavigation, refresh: refreshBoundedNavigation, snapshotReadSequences: boundedReadSequences } = boundedNavigation;
   const snapshotReadSequences = useCallback(() => boundedReadSequences?.() ?? new Map(), [boundedReadSequences]);
-  snapshotReadSequencesRef.current = snapshotReadSequences;
   const snoozeWakeTimestamps = useMemo(() => {
     const timestamps: number[] = [];
     for (const directory of boundedNavigation.directories) {
@@ -4983,6 +4990,31 @@ export function useThreadNavigation(
     }
   }, [acceptedPages, archivedThreadKeys, attentionScope, boundedNavigation.directories, boundedNavigation.resources, landingLaunchpadRows, localFederationInstanceId, pendingThreadStartRowList, rendererFederationTarget, shownBrowseMode, state.rows?.threadRows]);
 
+  // A landed start whose thread never reaches this view (it lands in a
+  // collapsed section, Settled, or under a filter) is never admitted above.
+  // Once its owner is done, stop holding its slot after a bounded grace so
+  // the row cannot stay Starting indefinitely.
+  const [collectionGraceTick, setCollectionGraceTick] = useState(0);
+  useEffect(() => {
+    if (!pendingThreadStarts.length && !landingLaunchpadRows.length) return;
+    const now = performance.now();
+    const starts = expireUncollectedStarts(pendingThreadStarts, pendingThreadStartAwaitingSince, now);
+    const landings = expireUncollectedStarts(landingLaunchpadRows, (row) => row.landedAt, now);
+    if (starts.expired.length) {
+      const retired = retiredPendingThreadStartIdsRef.current;
+      for (const { start } of starts.expired) retired.add(start.startId);
+      setPendingThreadStarts((current) => current.filter(({ start }) => !retired.has(start.startId)));
+    }
+    if (landings.expired.length) {
+      const expired = new Set(landings.expired);
+      setLandingLaunchpadRows((current) => current.filter((row) => !expired.has(row)));
+    }
+    const deadlines = [starts.nextDeadline, landings.nextDeadline].filter((deadline) => deadline !== undefined);
+    if (!deadlines.length) return;
+    const timer = setTimeout(() => setCollectionGraceTick((tick) => tick + 1), Math.max(0, Math.min(...deadlines) - now));
+    return () => clearTimeout(timer);
+  }, [collectionGraceTick, landingLaunchpadRows, pendingThreadStarts]);
+
   useLayoutEffect(() => {
     if (!state.refreshing && !pagesAwaitingRows.length) contextWindows.settlePages(state.rows?.threadRows);
   }, [contextWindows, pagesAwaitingRows, state.refreshing, state.rows?.threadRows]);
@@ -5332,7 +5364,8 @@ export function useThreadNavigation(
             return;
           }
         }
-        setPendingThreadStarts((current) => applyPendingThreadStartReport(current, report, retired));
+        const receivedAt = performance.now();
+        setPendingThreadStarts((current) => applyPendingThreadStartReport(current, report, retired, receivedAt));
         if (report.phase !== "ended") return;
         void refresh(undefined, undefined, false, {
           invalidatedOnly: true, includeDirectoryIndex: true, diagnosticTrigger: "event/thread-start-ended",
@@ -6054,6 +6087,7 @@ export function useThreadNavigation(
           reasoningEffort?: string;
           serviceTier?: string;
           fastMode?: boolean;
+          cyberAccessProgram?: CyberAccessProgram | null;
         };
         const modelSettingsPatch = {
           ...("model" in params ? { model: params.model } : {}),
@@ -6064,6 +6098,7 @@ export function useThreadNavigation(
             ? { serviceTier: params.serviceTier }
             : {}),
           ...("fastMode" in params ? { fastMode: params.fastMode } : {}),
+          ...("cyberAccessProgram" in params ? { cyberAccessProgram: params.cyberAccessProgram ?? undefined } : {}),
         };
         setState((current) => ({
           ...current,
@@ -6584,8 +6619,9 @@ export function useThreadNavigation(
     let active = true;
     void desktopApi.listPendingThreadStarts().then((reports) => {
       if (!active) return;
+      const receivedAt = performance.now();
       setPendingThreadStarts((current) => reports.reduce(
-        (starts, report) => applyPendingThreadStartReport(starts, report, retiredPendingThreadStartIdsRef.current),
+        (starts, report) => applyPendingThreadStartReport(starts, report, retiredPendingThreadStartIdsRef.current, receivedAt),
         current,
       ));
     }).catch((error: unknown) => {
@@ -6612,12 +6648,8 @@ export function useThreadNavigation(
   }, [desktopApi, enabled, invalidateNavigation, markNavigationActivity, scheduleRefresh]);
 
   const threads = useMemo(() => {
-    const retainedKey = browseMode !== "attention" && retainedUnreadThread ? threadSummaryIdentityKey(retainedUnreadThread) : undefined;
-    const currentThreads = loadedThreadRows(state.rows).map((row) => {
-      const thread = restorePendingEnvironmentFailure(row, pendingEnvironmentFailures[threadSummaryIdentityKey(row)]);
-      return threadSummaryIdentityKey(thread) === retainedKey
-        ? { ...thread, inbox: { ...thread.inbox, inInbox: true } } : thread;
-    });
+    const currentThreads = loadedThreadRows(state.rows).map((row) =>
+      restorePendingEnvironmentFailure(row, pendingEnvironmentFailures[threadSummaryIdentityKey(row)]));
     if (!optimisticThread) {
       return currentThreads;
     }
@@ -6636,7 +6668,7 @@ export function useThreadNavigation(
     }
 
     return [optimisticThread, ...currentThreads];
-  }, [optimisticThread, pendingEnvironmentFailures, state.rows, browseMode, retainedUnreadThread]);
+  }, [optimisticThread, pendingEnvironmentFailures, state.rows]);
 
   const directories = useMemo(
     () => {
@@ -7154,34 +7186,29 @@ export function useThreadNavigation(
   }, [releaseRetainedUnreadThread, retainedUnreadThread, selectedItemKey]);
 
   // Sidebar unread state can advance independently of selected detail when an
-  // unrelated thread event refreshes the population. Mark the row's revision
-  // seen; the detail snapshot remains authoritative for thread configuration.
+  // unrelated thread event refreshes the population. Track the row's revision;
+  // the detail snapshot remains authoritative for thread configuration.
   const selectedThreadForSeen = selectedRow ?? selectedThread;
 
+  // A thread the operator just created here (a fork, or a launchpad send)
+  // starts read: like a reply, writing it was the operator's own act. Its
+  // first row revision is written once it lands. Opening an existing thread
+  // never uses this path (see the retention effect below).
   useEffect(() => {
-    const submitMarkThreadSeen = markThreadSeen;
-
     if (
       !pendingSeenThreadKey ||
       !selectedThreadForSeen ||
       pendingSeenThreadKey !== threadSummaryIdentityKey(selectedThreadForSeen) ||
-      !submitMarkThreadSeen
+      !markThreadSeen
     ) {
       return;
     }
 
-    const markThreadSeenRequest = submitMarkThreadSeen;
+    const markThreadSeenRequest = markThreadSeen;
     const threadToMarkSeen = selectedThreadForSeen;
 
     async function markSeen(): Promise<void> {
       const threadKey = threadSummaryIdentityKey(threadToMarkSeen);
-      submittedSeenUpdatedAtByThreadKeyRef.current.set(
-        threadKey,
-        threadToMarkSeen.updatedAt
-      );
-      if (threadToMarkSeen.snoozedUntil !== undefined && isThreadWoken(threadToMarkSeen, snoozeClockNow)) {
-        submittedWokeSeenUntilByThreadKeyRef.current.set(threadKey, threadToMarkSeen.snoozedUntil);
-      }
 
       try {
         await markThreadSeenRequest({
@@ -7193,26 +7220,19 @@ export function useThreadNavigation(
           seenUpdatedAt: threadToMarkSeen.updatedAt,
         });
         if (mountedRef.current) {
-          const retainedThread = retainedUnreadThreadRef.current;
-          if (
-            !retainedThread ||
-            threadSummaryIdentityKey(retainedThread) !== threadKey
-          ) {
-            setState((current) => ({
-              ...current,
-              rows: markThreadSeenInLoadedRows(current.rows, {
-                backend: threadToMarkSeen.source,
-                federationTarget: threadToMarkSeen.federation?.ref.target,
-                threadId: threadToMarkSeen.id,
-                seenUpdatedAt: threadToMarkSeen.updatedAt,
-              }),
-            }));
-          }
+          setState((current) => ({
+            ...current,
+            rows: markThreadSeenInLoadedRows(current.rows, {
+              backend: threadToMarkSeen.source,
+              federationTarget: threadToMarkSeen.federation?.ref.target,
+              threadId: threadToMarkSeen.id,
+              seenUpdatedAt: threadToMarkSeen.updatedAt,
+            }),
+          }));
         }
       } catch {
-        // A selected remote thread can become unreachable between the
-        // navigation snapshot and this write. Keep its unread state intact;
-        // selecting it again will submit a fresh attempt.
+        // A remote owner can become unreachable before the new row lands.
+        // The thread then stays unread like any other.
       } finally {
         if (mountedRef.current) {
           setPendingSeenThreadKey((current) =>
@@ -7223,7 +7243,7 @@ export function useThreadNavigation(
     }
 
     void markSeen();
-  }, [markThreadSeen, pendingSeenThreadKey, selectedThreadForSeen, snoozeClockNow, submittedSeenUpdatedAtByThreadKeyRef]);
+  }, [markThreadSeen, pendingSeenThreadKey, selectedThreadForSeen]);
 
   const refreshThreadDirectoryGitStatuses = useCallback(
     (threadKey: string): void => {
@@ -7243,59 +7263,48 @@ export function useThreadNavigation(
     [desktopApi, rendererFederationTarget],
   );
 
+  // Reading a thread never changes it while the operator is still on it, in
+  // any lens: the owner keeps it unread, so it keeps its cookie, its counts,
+  // and its place in Attention and in a filtered list. This effect only
+  // records the newest unread revision shown here while the window is
+  // foreground and the thread view visible; leaving the thread writes that
+  // revision (`releaseRetainedUnreadThread`). Replying and Mark Read still
+  // write at once (`markThreadsSeen`).
   useEffect(() => {
-    const wokeNeedsSeen = selectedThreadForSeen !== undefined
-      && isThreadWoken(selectedThreadForSeen, snoozeClockNow);
     if (
       !selectedThreadForSeen ||
-      (selectedThreadForSeen.inbox.reason !== "updated-since-seen" && !wokeNeedsSeen) ||
       !viewForeground ||
       !threadViewVisible ||
-      // The Attention lens is a work queue: opening something to look at it
-      // must not silently empty the queue. Only a reply clears unread there
-      // (see `markThreadsSeen`, called from the composer on a sent turn).
-      browseMode === "attention"
+      (!selectedThreadForSeen.inbox.inInbox
+        && !isThreadWoken(selectedThreadForSeen, snoozeClockNow))
     ) {
       return;
     }
 
     const threadKey = threadSummaryIdentityKey(selectedThreadForSeen);
+    // An automatic selection (launch restore, the fallback after an archive)
+    // was never opened by the operator, so leaving it reads nothing.
     if (!manuallySelectedThreadKeysRef.current.has(threadKey)) {
       return;
     }
-    const retainedThreadKey = retainedUnreadThread
-      ? threadSummaryIdentityKey(retainedUnreadThread)
-      : undefined;
-
-    if (
-      retainedThreadKey === threadKey &&
-      retainedUnreadThread?.updatedAt !== selectedThreadForSeen.updatedAt
-    ) {
-      setRetainedUnreadThread(selectedThreadForSeen);
-    }
-
-    const wokeAlreadySubmitted = wokeNeedsSeen
-      && submittedWokeSeenUntilByThreadKeyRef.current.get(threadKey) === selectedThreadForSeen.snoozedUntil;
-    const unreadAlreadySubmitted = selectedThreadForSeen.inbox.lastSeenUpdatedAt === selectedThreadForSeen.updatedAt
-      || submittedSeenUpdatedAtByThreadKeyRef.current.get(threadKey) === selectedThreadForSeen.updatedAt;
-    if (
-      pendingSeenThreadKey === threadKey ||
-      (wokeNeedsSeen ? wokeAlreadySubmitted : unreadAlreadySubmitted)
-    ) {
+    if (selectedItemKeyRef.current !== threadKey) {
       return;
     }
 
-    setPendingSeenThreadKey(threadKey);
+    setRetainedUnreadThread((current) =>
+      current
+        && threadSummaryIdentityKey(current) === threadKey
+        && current.updatedAt === selectedThreadForSeen.updatedAt
+        && current.snoozedUntil === selectedThreadForSeen.snoozedUntil
+        ? current
+        : selectedThreadForSeen
+    );
   }, [
-    browseMode,
-    pendingSeenThreadKey,
-    retainedUnreadThread,
     selectedThreadForSeen,
     snoozeClockNow,
     threadViewVisible,
     viewForeground,
     manuallySelectedThreadKeysRef,
-    submittedSeenUpdatedAtByThreadKeyRef,
   ]);
 
   const selectThread = useCallback((thread: NavigationThreadSummary): void => {
@@ -7309,30 +7318,19 @@ export function useThreadNavigation(
     setSetThreadExecutionModeError(undefined);
     setSetThreadModelSettingsError(undefined);
     setSelectedItemKey(threadKey);
-    // Focusing a thread from the Attention work queue must not empty the
-    // queue — only a reply does. Every other lens marks seen on focus.
-    //
-    // `retainedUnreadThread` is skipped along with it, and deliberately: it
-    // holds the cookie visible on a thread that HAS been marked seen and then
-    // clears it on the way out (`releaseRetainedUnreadThread`). With nothing
-    // marked seen here, retaining would do no work on arrival and would clear
-    // the thread on departure — the exact behavior this lens exists to avoid.
-    //
-    // Scoped to these two statements rather than an early return, so that
-    // anything added to the end of this function later still runs in every
-    // lens.
-    if (browseMode !== "attention") {
-      setPendingSeenThreadKey(threadKey);
-      if (thread.inbox.inInbox && thread.inbox.reason === "updated-since-seen") {
-        setRetainedUnreadThread(thread);
-      }
+    // The operator opened it, so this window is showing it: leaving will read
+    // the revision they opened. The retention effect advances that revision
+    // only while the window stays foreground and the thread view visible.
+    if (thread.inbox.inInbox || isThreadWoken(thread, snoozeClockNow)) {
+      retainedUnreadThreadRef.current = thread;
+      setRetainedUnreadThread(thread);
     }
   }, [
-    browseMode,
     refreshThreadDirectoryGitStatuses,
     releaseRetainedUnreadThread,
     manuallySelectedThreadKeysRef,
     setSelectedItemKey,
+    snoozeClockNow,
   ]);
 
   const markThreadsSeen = useCallback(
@@ -7354,13 +7352,6 @@ export function useThreadNavigation(
       const unreadThreads = [...unreadThreadsByKey.values()];
       if (unreadThreads.length === 0) {
         return;
-      }
-
-      for (const thread of unreadThreads) {
-        submittedSeenUpdatedAtByThreadKeyRef.current.set(
-          threadSummaryIdentityKey(thread),
-          thread.updatedAt,
-        );
       }
 
       const results = await Promise.allSettled(
@@ -7427,8 +7418,10 @@ export function useThreadNavigation(
         current && markedThreadKeys.has(current) ? undefined : current,
       );
     },
-    [markThreadSeen, snapshotReadSequences, snoozeClockNow, submittedSeenUpdatedAtByThreadKeyRef],
+    [markThreadSeen, snapshotReadSequences, snoozeClockNow],
   );
+
+  markThreadsSeenRef.current = markThreadsSeen;
 
   const markThreadUnread = useCallback(
     async (thread: NavigationThreadSummary): Promise<void> => {
@@ -7438,6 +7431,20 @@ export function useThreadNavigation(
 
       const threadKey = threadSummaryIdentityKey(thread);
       const seenUpdatedAt = Math.max(0, thread.updatedAt - 1);
+      // Stop holding the thread before the write: leaving it while this
+      // request is in flight must not send a read that lands after it.
+      manuallySelectedThreadKeysRef.current.delete(threadKey);
+      if (
+        retainedUnreadThreadRef.current
+        && threadSummaryIdentityKey(retainedUnreadThreadRef.current) === threadKey
+      ) {
+        retainedUnreadThreadRef.current = undefined;
+      }
+      setRetainedUnreadThread((current) =>
+        current && threadSummaryIdentityKey(current) === threadKey
+          ? undefined
+          : current,
+      );
       await markThreadSeen({
         backend: thread.source,
         ...(thread.federation?.ref.target
@@ -7450,15 +7457,8 @@ export function useThreadNavigation(
         return;
       }
 
-      manuallySelectedThreadKeysRef.current.delete(threadKey);
-      submittedSeenUpdatedAtByThreadKeyRef.current.delete(threadKey);
       setPendingSeenThreadKey((current) =>
         current === threadKey ? undefined : current,
-      );
-      setRetainedUnreadThread((current) =>
-        current && threadSummaryIdentityKey(current) === threadKey
-          ? undefined
-          : current,
       );
       optimisticOverlayRef.current?.recordEventPatch(
         threadKey,
@@ -7475,7 +7475,7 @@ export function useThreadNavigation(
         }),
       }));
     },
-    [markThreadSeen, manuallySelectedThreadKeysRef, snapshotReadSequences, submittedSeenUpdatedAtByThreadKeyRef],
+    [markThreadSeen, manuallySelectedThreadKeysRef, snapshotReadSequences],
   );
 
   const showThread = useCallback(
@@ -8198,6 +8198,7 @@ export function useThreadNavigation(
           reasoningEffort: parent.reasoningEffort,
           serviceTier: parent.serviceTier,
           fastMode: parent.fastMode,
+          cyberAccessProgram: parent.cyberAccessProgram,
           ...(pendingForkEnvironmentSetup
             ? {
                 codexEnvironmentSetupProgressKey:
@@ -8230,6 +8231,7 @@ export function useThreadNavigation(
           reasoningEffort: parent.reasoningEffort,
           serviceTier: parent.serviceTier,
           fastMode: parent.fastMode,
+          cyberAccessProgram: parent.cyberAccessProgram,
           gitBranch:
             response.gitBranch ??
             (response.workMode === "worktree"
@@ -10053,7 +10055,8 @@ export function useThreadNavigation(
       } finally {
         const landing = pendingLaunchpadCreationsRef.current.get(launchpadSelectionKey);
         if (materialized && landing?.threadKey) {
-          setLandingLaunchpadRows((current) => [...current, { ...landing, input: [], onCancel: undefined }]);
+          const landedAt = performance.now();
+          setLandingLaunchpadRows((current) => [...current, { ...landing, input: [], onCancel: undefined, landedAt }]);
         }
         pendingLaunchpadCreationsRef.current.delete(launchpadSelectionKey);
         setPendingLaunchpadCreations([...pendingLaunchpadCreationsRef.current.values()]);
@@ -12118,7 +12121,7 @@ export function useThreadNavigation(
       patch: Partial<
         Pick<
           NavigationThreadSummary,
-          "model" | "reasoningEffort" | "serviceTier" | "fastMode"
+          "model" | "reasoningEffort" | "serviceTier" | "fastMode" | "cyberAccessProgram"
         >
       >
     ): Promise<void> => {
@@ -12139,10 +12142,12 @@ export function useThreadNavigation(
         return;
       }
 
+      const resetCyberAccess = thread.source === "codex" && "cyberAccessProgram" in patch
+        && patch.cyberAccessProgram === undefined;
       const nextSettings = {
         ...("model" in patch
           ? { model: patch.model }
-          : thread.model
+          : thread.model && !resetCyberAccess
             ? { model: thread.model }
             : {}),
         ...("reasoningEffort" in patch
@@ -12151,6 +12156,9 @@ export function useThreadNavigation(
         ...("serviceTier" in patch ? { serviceTier: patch.serviceTier } : {}),
         ...(thread.source === "codex" && "fastMode" in patch
           ? { fastMode: patch.fastMode }
+          : {}),
+        ...(thread.source === "codex" && "cyberAccessProgram" in patch
+          ? { cyberAccessProgram: patch.cyberAccessProgram }
           : {}),
       };
 
@@ -12177,6 +12185,7 @@ export function useThreadNavigation(
             readRendererFederationTarget(),
           threadId: thread.id,
           ...nextSettings,
+          ...(resetCyberAccess ? { resetCyberAccess: true } : {}),
         });
       } catch (error) {
         if (displaySelectionKeyRef.current === selectionAtStart) {

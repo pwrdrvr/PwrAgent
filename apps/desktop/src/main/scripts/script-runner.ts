@@ -1,3 +1,4 @@
+import { decisionSpend } from "@pwragent/owner-core/automation-savings-ledger";
 import { randomUUID } from "node:crypto";
 import { Worker } from "node:worker_threads";
 import { scriptObject, type ScriptStorePort } from "@pwragent/owner-core/script-registry";
@@ -22,7 +23,7 @@ export async function runScript(
   script: ScriptDefinition,
   input: ScriptData,
   caller: ScriptCaller,
-  store?: ScriptStorePort,
+  store?: Pick<ScriptStorePort, "read" | "finish">,
   cancel?: AbortSignal,
 ): Promise<ScriptRunRecord> {
   const start = performance.now();
@@ -49,7 +50,14 @@ export async function runScript(
     }
     if (kind === "decision" && capabilities.decisions === true) {
       if (++record.decisionCallCount > 8) throw new Error("Decision limit");
-      return caller.decision(decisionArgs(name, args), signal);
+      const request = decisionArgs(name, args);
+      const answer = await caller.decision(request, signal);
+      const spend = decisionSpend(answer, 1000 * (Array.isArray(request.inputs) ? request.inputs.length : 1));
+      const total = record.decisionSpend ??= { measuredMicros: 0, estimatedMicros: 0, tokens: 0 };
+      total.measuredMicros += spend.measuredMicros;
+      total.estimatedMicros += spend.estimatedMicros;
+      total.tokens += spend.tokens;
+      return answer;
     }
     if (kind === "agent" && name === "prompt" && capabilities.agentPrompt === true) {
       if (record.agentPromptCount >= 1) throw new Error("Agent prompt limit");
@@ -137,6 +145,7 @@ export async function runScript(
   }
   record.durationMs = Math.round(performance.now() - start);
   if (!record.agentPromptCount) record.frontierCostMicros = 0;
+  if (caller.workflow) record.workflow = true;
   store?.finish(scope, record, cursor.changes);
   return record;
 }
