@@ -80,7 +80,21 @@ describe("AgentToolMcpServer", () => {
     });
     const ci = new ForgeCiClient({ fetch: fetcher, githubToken: async () => "fixture-token", gitlab: { readApi: vi.fn() }, enabled: () => true, takeToken: () => true });
     const service = new ForgeReadService({ ci, enabled: () => true, refresh: vi.fn() });
-    const catalogs = resolveAgentToolCatalogs({ forgeReadHandler: (operation, args) => service.execute(operation, args, { remotes: [repository], attached: [], observations: [] }) });
+    const prAutomation = {
+      backgroundPollingEnabled: true,
+      autoFixAllowed: true,
+      autoFixEnabled: true,
+      autoFixActive: false,
+      guidance: "An older eligible thread owns monitoring for this PR. Do not duplicate monitoring.",
+    };
+    const catalogs = resolveAgentToolCatalogs({
+      forgeReadHandler: async (operation, args, context) => {
+        const result = await service.execute(operation, args, {
+          remotes: [repository], attached: [], observations: [],
+        }) as Record<string, unknown>;
+        return { ...result, backend: args.backend ?? context.backend, threadId: args.threadId ?? context.threadId, prAutomation };
+      },
+    });
     const server = new AgentToolMcpServer({
       resolveCatalogs: () => catalogs,
       resolveCallContext: ({ backend }) => ({ backend, threadId: "thread", turnId: "turn" }),
@@ -93,7 +107,8 @@ describe("AgentToolMcpServer", () => {
     const callOpenCode = (toolName: string, args: Record<string, unknown>) => openCode.callTool({
       name: CALL_PWRAGENT_TOOL, arguments: { toolName, arguments: args },
     });
-    const args = { runId, perPage: 100 };
+    const target = { backend: "codex", threadId: "fixture-ci-thread" };
+    const args = { ...target, runId, perPage: 100 };
     try {
       const full = await fullClient.callTool({ name: "get_ci_run", arguments: args });
       const fullText = textOf(full);
@@ -119,45 +134,87 @@ describe("AgentToolMcpServer", () => {
       };
       const first = await readPage(args);
       expect(first).toMatchObject({
+        ...target, prAutomation,
         run: { id: runId, name: run.name, status: run.status, conclusion: run.conclusion, url: runUrl, headSha: run.head_sha },
         page: 1, perPage: 100, nextPage: 2,
         failedJobs: [{ id: failedJobId, url: failedJobUrl, failedSteps: [{ name: "Run test shard" }] }],
       });
-      const next = await readPage({ runId: first.run.id, page: first.nextPage, perPage: first.perPage });
+      const next = await readPage({ ...target, runId: first.run.id, page: first.nextPage, perPage: first.perPage });
       expect(next).toMatchObject({ page: 2, nextPage: null, failedJobs: [] });
       expect([...first.jobs, ...next.jobs].map((job) => job.id)).toEqual(jobs.map((job) => job.id));
 
-      const log = await callOpenCode("read_ci_job_log", { jobId: first.failedJobs[0].id });
+      const log = await callOpenCode("read_ci_job_log", { ...target, jobId: first.failedJobs[0].id });
       expect(JSON.parse(textOf(log))).toMatchObject({ log: { sourceUrl: failedJobUrl, text: "ERROR fixture test shard failed" } });
     } finally {
       await Promise.all([openCode.close(), fullClient.close()]);
     }
   });
 
-  it("fits a federated CI page of 100 failures with multibyte details into OpenCode text", () => {
+  it("preserves every GitLab failure's allowFailure flag on a bounded federated page", () => {
     const fixtureText = "失敗\n\"".repeat(200);
     const jobs = Array.from({ length: 100 }, (_, id) => ({
       id: id + 1,
       name: fixtureText,
       url: `https://gitlab.example.test/fixture/project/-/jobs/${id + 1}`,
       status: "failed",
+      allowFailure: id % 2 === 0,
       failureReason: fixtureText,
       failedSteps: [],
     }));
     const page = {
       ownerInstanceId: "fixture-owner",
-      result: { run: { id: 42, name: fixtureText, status: "failed" }, jobs, failedJobs: jobs, page: 1, perPage: 100, nextPage: 2 },
+      result: {
+        run: { id: 42, name: fixtureText, status: "failed" }, jobs, failedJobs: jobs, page: 1, perPage: 100, nextPage: 2,
+        backend: "codex", threadId: "fixture-remote-thread",
+        prAutomation: {
+          backgroundPollingEnabled: true, autoFixAllowed: true, autoFixEnabled: true, autoFixActive: true,
+          guidance: "The inspected thread owns monitoring. " + fixtureText.repeat(10),
+        },
+      },
     };
     expect(Buffer.byteLength(JSON.stringify(page))).toBeGreaterThan(50 * 1024);
     const text = formatOpenCodeCiRunText(page);
     expect(Buffer.byteLength(text)).toBeLessThanOrEqual(50 * 1024);
     const summary = JSON.parse(text) as {
-      result: { jobs: { id: number }[]; failedJobs: { url: string; failureReason?: string }[] };
+      result: { jobs: typeof jobs; failedJobs: typeof jobs; detail: string; prAutomation: typeof page.result.prAutomation };
     };
-    expect(summary).toMatchObject({ ownerInstanceId: "fixture-owner", result: { run: { id: 42, status: "failed" }, nextPage: 2, perPage: 100 } });
+    expect(summary).toMatchObject({
+      ownerInstanceId: "fixture-owner",
+      result: { run: { id: 42, status: "failed" }, nextPage: 2, perPage: 100 },
+    });
     expect(summary.result.jobs.map((job) => job.id)).toEqual(jobs.map((job) => job.id));
-    expect(summary.result.failedJobs.map((job) => job.url)).toEqual(jobs.map((job) => job.url));
-    expect(summary.result.failedJobs.every((job) => job.failureReason?.startsWith("失敗"))).toBe(true);
+    expect(summary.result.jobs.map((job) => job.url)).toEqual(jobs.map((job) => job.url));
+    expect(summary.result.failedJobs.map((job) => job.id)).toEqual(jobs.map((job) => job.id));
+    for (const list of [summary.result.jobs, summary.result.failedJobs]) {
+      expect(list.map((job) => job.allowFailure)).toEqual(jobs.map((job) => job.allowFailure));
+    }
+    expect(summary.result.failedJobs.filter((job) => job.failureReason?.startsWith("失敗"))).toHaveLength(jobs.length);
+    expect(summary.result).toMatchObject({
+      backend: "codex", threadId: "fixture-remote-thread",
+      prAutomation: { autoFixActive: true, guidance: expect.stringMatching(/^The inspected thread owns monitoring.*…$/s) },
+    });
+    expect(summary.result.detail).toContain("use get_thread_status");
+    expect(summary.result.detail).toContain("pass ownerInstanceId as instanceId");
+  });
+
+  it("preserves a failed step for every job on a dense GitHub matrix page", () => {
+    const jobs = Array.from({ length: 100 }, (_, index) => ({
+      id: 100 + index,
+      name: `Desktop test matrix / shard ${index} (${"x64 Linux release ".repeat(8)})`,
+      url: `https://github.example.test/${"fixture-organization".repeat(3)}/${"fixture-project".repeat(3)}/actions/jobs/${100 + index}`,
+      status: "completed",
+      conclusion: "failure",
+      failedSteps: [{ number: 2, name: `Run test shard ${index}`, conclusion: "failure" }],
+      steps: [{ number: 3, name: "Collect artifacts", conclusion: "success" }],
+    }));
+    const page = { run: { id: 42 }, page: 1, perPage: 100, nextPage: 2, jobs, failedJobs: jobs };
+    expect(Buffer.byteLength(JSON.stringify(page))).toBeGreaterThan(50 * 1024);
+    const text = formatOpenCodeCiRunText(page);
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(48 * 1024);
+    const summary = JSON.parse(text) as { jobs: typeof jobs; failedJobs: typeof jobs };
+    expect(summary.jobs.map(({ id, url }) => ({ id, url }))).toEqual(jobs.map(({ id, url }) => ({ id, url })));
+    expect(summary.failedJobs.map(({ id, failedSteps }) => ({ id, failedSteps })))
+      .toEqual(jobs.map(({ id, failedSteps }) => ({ id, failedSteps })));
   });
 
   it("keeps orientation in sync with changes to forge visibility", () => {
