@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import fc from "fast-check";
@@ -13,6 +13,7 @@ import {
   finalizeElectronFixtureTeardown,
   memoizeElectronClose,
   recordElectronShutdownCircuit,
+  resetElectronShutdownCircuit,
   SLOW_ELECTRON_CLOSE_THRESHOLD_MS,
   waitForBootstrapClose,
   type ElectronShutdownCircuitState,
@@ -23,6 +24,7 @@ const CLOSED_STATE: ElectronShutdownCircuitState = {
   schemaVersion: 1,
   consecutiveAbnormalCloses: 0,
   open: false,
+  forceKilledInStreak: false,
 };
 
 describe("Electron shutdown policy", () => {
@@ -79,6 +81,7 @@ describe("Electron shutdown policy", () => {
       schemaVersion: 1,
       consecutiveAbnormalCloses: 1,
       open: false,
+      forceKilledInStreak: false,
     });
     expect(advanceElectronShutdownCircuit(oneSlow, "healthy")).toEqual(
       CLOSED_STATE,
@@ -88,8 +91,45 @@ describe("Electron shutdown policy", () => {
       schemaVersion: 1,
       consecutiveAbnormalCloses: 2,
       open: true,
+      forceKilledInStreak: true,
     });
     expect(advanceElectronShutdownCircuit(open, "healthy")).toBe(open);
+  });
+
+  it("continues a seeded circuit after Playwright clears test-results", () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "shutdown-circuit-"));
+    const seedFile = path.join(root, "seed.json");
+    const stateFile = path.join(root, "test-results", "state.json");
+    try {
+      writeFileSync(seedFile, JSON.stringify(
+        advanceElectronShutdownCircuit(CLOSED_STATE, "slow"),
+      ));
+      resetElectronShutdownCircuit(stateFile, seedFile);
+      expect(recordElectronShutdownCircuit({
+        classification: "slow",
+        enabled: true,
+        stateFile,
+      }).tripped).toBe(true);
+
+      // Without a seed the run starts closed, as a local run always does.
+      resetElectronShutdownCircuit(stateFile);
+      expect(existsSync(stateFile)).toBe(false);
+
+      // A missing or open seed fails setup instead of starting over.
+      expect(() => resetElectronShutdownCircuit(
+        stateFile,
+        path.join(root, "missing.json"),
+      )).toThrow(/closed circuit state/);
+      writeFileSync(seedFile, JSON.stringify({
+        ...CLOSED_STATE,
+        consecutiveAbnormalCloses: 2,
+        open: true,
+      }));
+      expect(() => resetElectronShutdownCircuit(stateFile, seedFile))
+        .toThrow(/closed circuit state/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("persists the open circuit across Playwright worker replacement", () => {

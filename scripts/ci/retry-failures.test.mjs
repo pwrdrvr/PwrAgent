@@ -1,12 +1,30 @@
 import { describe, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { canRetryAfterShutdown, describeUnfinishedUnitRun, groupUnitRetries, isUnitRunComplete, planE2eRetry, planUnitRetry, verifyE2eRetry, verifyInitialE2eRun, verifyInitialUnitRun, verifyUnitRetry } from "./retry-failures.mjs";
+import { ABNORMAL_ELECTRON_CLOSE_LIMIT, advanceElectronShutdownCircuit, recordElectronShutdownCircuit, resetElectronShutdownCircuit } from "../../apps/desktop/e2e/fixtures/electron-shutdown-policy.ts";
+import { canRetryAfterShutdown, describeUnfinishedUnitRun, groupUnitRetries, isUnitRunComplete, planE2eRetry, planUnitRetry, shutdownRetryRefusal, verifyE2eRetry, verifyInitialE2eRun, verifyInitialUnitRun, verifyUnitRetry } from "./retry-failures.mjs";
 
 const test = (id, name, state = "failed") => ({ id, name, state });
+const CLOSES = ["healthy", "slow", "force-killed"];
+const histories = (maxLength) => {
+  const all = [[]];
+  for (let index = 0; all[index].length < maxLength; index++) {
+    for (const close of CLOSES) all.push([...all[index], close]);
+  }
+  return all;
+};
+const foldCircuit = (closes) => closes.reduce(
+  (state, close) => advanceElectronShutdownCircuit(state, close),
+  { schemaVersion: 1, consecutiveAbnormalCloses: 0, open: false, forceKilledInStreak: false },
+);
+// Oracle: the circuit trips once any LIMIT consecutive closes are all abnormal.
+const oracleTripped = (closes) => closes.some((_, end) => end + 1 >= ABNORMAL_ELECTRON_CLOSE_LIMIT
+  && closes.slice(end + 1 - ABNORMAL_ELECTRON_CLOSE_LIMIT, end + 1).every((close) => close !== "healthy"));
+const oracleRetryAllowed = (closes) => !oracleTripped(closes)
+  && !closes.slice(closes.lastIndexOf("healthy") + 1).includes("force-killed");
 const report = (tests, overrides = {}) => ({
   complete: true,
   shutdownComplete: true,
@@ -138,11 +156,73 @@ describe("E2E retry selection", () => {
     expect(verifyInitialE2eRun(intentional, ["a.spec.ts", "missing.spec.ts"])).toBe(false);
     expect(verifyInitialE2eRun({ ...intentional, complete: false }, ["a.spec.ts"])).toBe(false);
   });
-  it("does not reset a shutdown circuit after an abnormal close", () => {
+  it("retries after a tolerated slow close and continues the first attempt's circuit", () => {
+    // Every close history up to six closes, against the rule in words: the
+    // retry runs unless the circuit tripped or the current streak of abnormal
+    // closes includes a force-kill, and a retry seeded with the first
+    // attempt's state trips exactly where one uninterrupted run would.
+    const first = histories(6);
+    for (const closes of first) {
+      expect(canRetryAfterShutdown(foldCircuit(closes)), closes.join(",")).toBe(oracleRetryAllowed(closes));
+    }
+    const short = histories(4);
+    for (const closes of short.filter(oracleRetryAllowed)) {
+      // The seed travels through a JSON file between the two Playwright runs.
+      const seed = JSON.parse(JSON.stringify(foldCircuit(closes)));
+      for (const retry of short) {
+        let state = seed;
+        retry.forEach((close, index) => {
+          state = advanceElectronShutdownCircuit(state, close);
+          expect(state.open, [...closes, "|", ...retry.slice(0, index + 1)].join(","))
+            .toBe(oracleTripped([...closes, ...retry.slice(0, index + 1)]));
+        });
+      }
+    }
+  });
+
+  it("refuses unreadable states and states from a fixture that did not record force-kills", () => {
+    expect(canRetryAfterShutdown({})).toBe(false);
+    expect(canRetryAfterShutdown({ schemaVersion: 1, consecutiveAbnormalCloses: -1, open: false, forceKilledInStreak: false })).toBe(false);
     expect(canRetryAfterShutdown({ schemaVersion: 1, consecutiveAbnormalCloses: 0, open: false })).toBe(true);
     expect(canRetryAfterShutdown({ schemaVersion: 1, consecutiveAbnormalCloses: 1, open: false })).toBe(false);
-    expect(canRetryAfterShutdown({ schemaVersion: 1, consecutiveAbnormalCloses: 2, open: true })).toBe(false);
-    expect(canRetryAfterShutdown({})).toBe(false);
+    expect(shutdownRetryRefusal({ schemaVersion: 1, consecutiveAbnormalCloses: 1, open: false, forceKilledInStreak: true }))
+      .toContain("force-killed");
+    expect(shutdownRetryRefusal({ schemaVersion: 1, consecutiveAbnormalCloses: 2, open: true, forceKilledInStreak: false }))
+      .toContain("open");
+  });
+
+  it("seeds the retry from one slow close and refuses after a force-kill (run 49708662836)", () => {
+    const cwd = mkdtempSync(path.join(os.tmpdir(), "pwragent-e2e-retry-step-"));
+    try {
+      const retryDir = path.join(cwd, ".local", "ci", "retry");
+      const results = path.join(cwd, "apps", "desktop", "test-results");
+      mkdirSync(retryDir, { recursive: true });
+      mkdirSync(results, { recursive: true });
+      writeFileSync(path.join(retryDir, "e2e-first.json"), JSON.stringify({ status: "failed", complete: true, errors: 0, tests: [{ id: "a", name: "flaky", outcome: "unexpected" }] }));
+      writeFileSync(path.join(retryDir, "e2e-last.json"), JSON.stringify({ status: "failed", failedTests: ["a"] }));
+      const script = fileURLToPath(new URL("./run-retry-failures.mjs", import.meta.url));
+      const prepare = (state) => {
+        writeFileSync(path.join(results, "electron-shutdown-circuit.json"), JSON.stringify(state));
+        rmSync(path.join(retryDir, "e2e-shutdown-circuit-seed.json"), { force: true });
+        return spawnSync(process.execPath, [script, "e2e-prepare"], {
+          cwd, encoding: "utf8", env: { ...process.env, GITHUB_STEP_SUMMARY: "", E2E_TEST_LIST: "", PWRAGENT_E2E_SHUTDOWN_CIRCUIT_BREAKER: "1" },
+        });
+      };
+      const slow = prepare(advanceElectronShutdownCircuit(foldCircuit([]), "slow"));
+      expect(slow.status, slow.stdout).toBe(0);
+      expect(slow.stdout).toContain("continues the Electron shutdown circuit at 1 consecutive abnormal close");
+      const seed = path.join(retryDir, "e2e-shutdown-circuit-seed.json");
+      const retryState = path.join(cwd, "retry-circuit.json");
+      resetElectronShutdownCircuit(retryState, seed);
+      expect(recordElectronShutdownCircuit({ classification: "slow", enabled: true, stateFile: retryState }).tripped).toBe(true);
+
+      const forced = prepare(foldCircuit(["healthy", "force-killed"]));
+      expect(forced.status).toBe(1);
+      expect(forced.stdout).toContain("force-killed");
+      expect(existsSync(seed)).toBe(false);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
   });
   it("selects exactly the failed IDs, up to the slice budget", () => {
     for (let count = 1; count <= 20; count++) {
