@@ -46,6 +46,14 @@ it.each(["unset", "legacy", "force_legacy", "experimental_v3", "key failure", "r
     mocks.warn.mockClear();
     const store = new FederationStore(db);
     const keys = generateFederationIdentityKeyPair();
+    const offline = generateFederationIdentityKeyPair();
+    store.upsertPeer({
+      peer: {
+        id: "offline_one", label: "Offline", role: "client", status: "disconnected",
+        capabilities: [], protocolVersion: 1, pinnedPublicKeyPem: offline.publicKeyPem,
+      },
+      assignedRole: "contained", updatedAt: 1,
+    });
     const noise = generateFederationNoiseStaticKeyPair();
     const failure = scenario === "key failure" || scenario === "route failure";
     const mode = failure ? "dual" : "gateway";
@@ -68,7 +76,7 @@ it.each(["unset", "legacy", "force_legacy", "experimental_v3", "key failure", "r
     const runtime = new DesktopFederationRuntime() as unknown as {
       startAfterLeaseAcquired(mode: string, config: FederationRuntimeConfig): Promise<void>;
       listenUrl: string;
-      productionCarrier?: unknown;
+      productionCarrier?: { pins(): { id: string; scopes: bigint }[] };
       stop(): Promise<void>;
     };
     Object.assign(runtime, {
@@ -85,6 +93,11 @@ it.each(["unset", "legacy", "force_legacy", "experimental_v3", "key failure", "r
       expect(runtime.listenUrl).toMatch(/^ws:\/\/127\.0\.0\.1:\d+$/);
       if (scenario === "experimental_v3") {
         expect(runtime.productionCarrier).toBeDefined();
+        expect(runtime.productionCarrier!.pins()).toContainEqual(expect.objectContaining({
+          id: "offline_one", scopes: 1n,
+        }));
+        store.revokePeer("offline_one", 2);
+        expect(runtime.productionCarrier!.pins().some(pin => pin.id === "offline_one" && pin.scopes !== 0n)).toBe(false);
         // Preparation is opt-in, but no partial carrier may advertise itself.
       } else if (failure) {
         expect(clientStart).toHaveBeenCalledOnce();

@@ -192,6 +192,10 @@ export class FederationStore implements FederationStorage {
   }
 
   listPeers(options?: { includeRevoked?: boolean }): FederationPeerSummary[] {
+    return this.listPeerRecords(options);
+  }
+
+  listPeerRecords(options?: { includeRevoked?: boolean }) {
     const rows = options?.includeRevoked
       ? (this.stateDb.raw
           .prepare(

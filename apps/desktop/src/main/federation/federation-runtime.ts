@@ -6196,6 +6196,30 @@ export class DesktopFederationRuntime {
             if (peer?.revokedAt || peer?.status === "revoked") return { ...pin, revoked: true };
             return peer?.permissionRole === "contained" ? { ...pin, scopes: pin.scopes & 1n } : pin;
           },
+          () => {
+            // Reserve even revoked or invalid local identities against SAS shadowing.
+            const pins = new Map<string, ReturnType<typeof gatewayPin> | undefined>();
+            const permissions = this.receiverPermissions();
+            for (const peer of this.store().listPeerRecords({ includeRevoked: true })) {
+              if (!peer.pinnedPublicKeyPem && peer.revokedAt === undefined && peer.status !== "revoked") continue;
+              pins.set(peer.id, undefined);
+              if (!peer.pinnedPublicKeyPem || peer.revokedAt !== undefined || peer.status === "revoked"
+                || peer.status === "rejected" || peer.status === "disabled" || peer.id === localInstanceId) continue;
+              try {
+                const pin = gatewayPin(peer.id, peer.pinnedPublicKeyPem);
+                let scopes = 1n;
+                if (peer.permissionRole === "full") {
+                  if (permissions.remoteShells) scopes |= 64n;
+                  if (permissions.portForwarding) scopes |= 128n;
+                  if (permissions.filePush || permissions.filePull) scopes |= 512n;
+                }
+                pins.set(peer.id, { ...pin, scopes });
+              } catch {
+                // An unusable legacy key must never fall through to another pin.
+              }
+            }
+            return pins;
+          },
         );
       } catch {
         this.disableCarrierForStartup();

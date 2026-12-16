@@ -90,7 +90,8 @@ export class ProductionPolicy {
     }
   }
 
-  build(settings: Settings, id: string, directory: string, hosts: string[], restrict: (pin: Pin) => Pin) {
+  build(settings: Settings, id: string, directory: string, hosts: string[],
+    restrict: (pin: Pin) => Pin, trustedPeers?: () => Map<string, Pin | undefined>) {
     const state = settings.readSecretStorageState?.();
     if (!state?.available || !state.encrypted || (state.backend !== "safeStorage" && state.backend !== "file-key")) return;
     const root = join(directory, createHash("sha256").update(id).digest("hex"));
@@ -111,12 +112,16 @@ export class ProductionPolicy {
     const pins = () => {
       const cached = this.snapshots?.get(readPins);
       if (cached) return cached;
-      const current = readPins();
+      const trusted = trustedPeers?.();
+      const current = readPins().filter(pin => !trusted?.has(pin.id));
+      for (const pin of trusted?.values() ?? []) {
+        if (pin) current.push(pin);
+      }
       this.snapshots?.set(readPins, current);
       return current;
     };
     const enroll = async (peer: Enrollment) => {
-      if (peer.id === id || peer.key.length !== 32 || (peer.scopes & ~ceiling)) throw new Error("Invalid enrollment");
+      if (trustedPeers?.().has(peer.id) || peer.id === id || peer.key.length !== 32 || (peer.scopes & ~ceiling)) throw new Error("Invalid enrollment");
       mkdirSync(root, { recursive: true, mode: 0o700 });
       const tmp = join(root, randomUUID());
       writeFileSync(tmp, JSON.stringify({
