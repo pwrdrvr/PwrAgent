@@ -26055,9 +26055,25 @@ export class DesktopBackendRegistry {
       });
     }
 
+    // A Codex native worker's request belongs to the run of the visible
+    // thread that owns it: a worker an automation spawned is held to that
+    // automation's rules, or its request would wait on a thread nobody reads.
+    const workerOwnerThreadId = backend === "codex"
+      ? this.subAgentMonitorService.codexNativeSubAgentRequestOwner(request.params.threadId)
+      : undefined;
+    const automationRequest = workerOwnerThreadId
+      ? {
+          ...request,
+          params: {
+            ...request.params,
+            threadId: workerOwnerThreadId,
+            turnId: this.context.turnState.activeTurnIdForThread({ backend, threadId: workerOwnerThreadId }) ?? null,
+          },
+        } as AppServerPendingRequestNotification
+      : request;
     const headlessAutomation = this.headlessAutomation.findHeadlessAutomationTurnForRequest(
       backend,
-      request,
+      automationRequest,
     );
     if (backend === "codex" && headlessAutomation && isMcpToolApproval(request)) {
       const serverName = String(request.params.serverName ?? "");
@@ -26074,7 +26090,7 @@ export class DesktopBackendRegistry {
         : selected.providerServersEnabled;
       const consent = headlessAutomation.mcpAllowedServerNames?.includes(serverName)
         && stillSelected
-        && this.headlessAutomation.findHeadlessAutomationTurnForRequest(backend, request)?.automationRunId === headlessAutomation.automationRunId
+        && this.headlessAutomation.findHeadlessAutomationTurnForRequest(backend, automationRequest)?.automationRunId === headlessAutomation.automationRunId
         ? buildAutomationMcpConsent({ request, serverNames: [serverName, ...aliases], toolAllowlist: headlessAutomation.toolAllowlist })
         : undefined;
       return consent ?? { action: "cancel", content: null, _meta: null };
@@ -26141,9 +26157,7 @@ export class DesktopBackendRegistry {
     // takes no answers, so its request waits on the visible thread that owns
     // it. The answer still resolves the worker's own request. Handoff and
     // instance threads are ordinary threads and keep their own requests.
-    const subAgentOwnerThreadId = !managedReview && backend === "codex"
-      ? this.subAgentMonitorService.codexNativeSubAgentRequestOwner(request.params.threadId)
-      : undefined;
+    const subAgentOwnerThreadId = managedReview ? undefined : workerOwnerThreadId;
     const routedThread = managedReview
       ? { threadId: managedReview.parentThreadId, turnId: managedReview.turnId }
       : subAgentOwnerThreadId
@@ -26236,6 +26250,11 @@ export class DesktopBackendRegistry {
             .catch(() => subAgentOrigin);
           if (this.pendingServerRequests.get(key) !== pending) return;
           pending.notification = { ...routedRequest, params: { ...routedRequest.params, subAgent: origin } };
+          // A newer request on this thread may have published its card while
+          // this one was being named. Publishing now would cover it, and
+          // answering this one would never bring the newer card back. The
+          // answer path republishes this card, named, when it is uncovered.
+          if (this.pendingServerRequests.latestFor(routedBackend, routedRequest.params.threadId) !== pending) return;
         }
         await this.emit({
           backend: routedBackend,

@@ -1,11 +1,16 @@
 import fc from "fast-check";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
-import type { AppServerPendingRequestNotification } from "@pwragent/shared/contracts/normalized-app-server";
+import type {
+  AppServerPendingRequestNotification,
+  PendingRequestSubAgentOrigin,
+} from "@pwragent/shared/contracts/normalized-app-server";
 import { createDesktopBackendRegistry, registryModules } from "../app-server/backend-registry-wiring";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import {
+  createDeferred,
   createOverlayStoreMock,
+  flushAsync,
   MockBackendClient,
   waitForCondition,
 } from "./helpers/backend-registry-fixture";
@@ -321,5 +326,36 @@ describe("Codex native sub-agent approvals route to the visible parent thread", 
     await expect(answer).resolves.toEqual({ decision: "decline" });
     expect(pendingOn(root)).toEqual([]);
     expect(pendingOn(workers[0]!)).toEqual([]);
+  });
+
+  it("keeps a newer card on top while a worker's card is still being named", async () => {
+    const { root, workers } = seedTopology("order", [-1]);
+    const naming = createDeferred<PendingRequestSubAgentOrigin>();
+    vi.spyOn(registryModules(registry).subAgentMonitorService, "describeCodexNativeSubAgent")
+      .mockReturnValueOnce(naming.promise);
+    const workerAnswer = owner.handleServerRequest("codex", { method: APPROVAL, params: {
+      threadId: workers[0]!, turnId: "order-worker-turn", requestId: "order-worker", command: "ls",
+    } });
+    void workerAnswer.catch(() => {});
+    // The parent asks while the worker's card is still being named.
+    const parent = await ask({ worker: root, turnId: "order-root-turn", requestId: "order-parent", input: false });
+    naming.resolve({ kind: "codex-native", threadId: workers[0]!, label: "Ramanujan" });
+    await flushAsync();
+    const publishedOnRoot = () => events
+      .filter(({ notification }) => notification.method === APPROVAL && notification.params.threadId === root)
+      .map(({ notification }) => notification as AppServerPendingRequestNotification);
+    // The card on top is the newest request, as main records it.
+    expect(publishedOnRoot().at(-1)?.params.requestId).toBe("order-parent");
+    expect(registry.getPendingRequestForThread({ backend: "codex", threadId: root })?.params.requestId)
+      .toBe("order-parent");
+
+    await registry.submitServerRequest({
+      backend: "codex", threadId: root, turnId: undefined, requestId: "order-parent", response: { decision: "accept" },
+    });
+    await expect(parent.answer).resolves.toEqual({ decision: "accept" });
+    // Answering it brings the worker's card back, named.
+    expect(publishedOnRoot().at(-1)?.params).toMatchObject({
+      requestId: "order-worker", subAgent: { kind: "codex-native", threadId: workers[0], label: "Ramanujan" },
+    });
   });
 });
