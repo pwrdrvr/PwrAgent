@@ -193,6 +193,8 @@ describe("resolveMcpConnectionSetup", () => {
           }
         },
       ),
+      // 300: the Boat key that can no longer create sandboxes (pinned below)
+      // is about 1 input in 144, so 100 runs missed it half the time.
       { numRuns: 300 },
     );
   });
