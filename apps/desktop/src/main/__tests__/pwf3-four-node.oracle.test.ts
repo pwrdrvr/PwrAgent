@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { createConnection } from "node:net";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { FEDERATION_CAPABILITIES } from "@pwragent/shared/contracts/federation";
 import { Pwf3CollectionId, WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import type { DurableTurnReceipt, SubmitDurableTurnRequest } from "@pwragent/shared/contracts/durable-turn-requests";
 import { canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
@@ -441,6 +442,17 @@ file_push_directory = ${JSON.stringify(join(home, "downloads"))}
   }
   const directoryRead = () => call("B", "readCollection", { id: ids.D,
     request: { collection_id: Pwf3CollectionId.PEER_DIRECTORY, scope_params: null, page_limit: 25 } });
+  // Reverse the stored grant order. The owner should visit it once at
+  // admission and once after projection, independent of advertising order.
+  const advertised = FEDERATION_CAPABILITIES.slice(0, 32);
+  await call("D", "measureCapabilities", { source: ids.B, advertised, granted: [...advertised].reverse() });
+  try {
+    await expect(directoryRead()).resolves.toMatchObject({ ok: true });
+  } finally {
+    const reads = await call<number>("D", "capabilityReads");
+    expect(reads).toBeGreaterThan(0);
+    expect(reads).toBeLessThanOrEqual(2 * advertised.length);
+  }
   const beforeRead = await counters();
   await expect(directoryRead()).resolves.toMatchObject({ ok: true });
   await assertHops(beforeRead, ["2/relay.collection.read/plain"]);

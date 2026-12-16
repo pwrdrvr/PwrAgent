@@ -8,7 +8,7 @@ export interface Routing {
   local: string;
   next(target: string): string | undefined;
   revoked(peer: string): boolean;
-  source(peer: string, via: string): FederationCapability[] | undefined;
+  source(peer: string, via: string, required?: FederationCapability): FederationCapability[] | undefined;
 }
 
 export function remainingBudget(started: number, budget: number) {
@@ -60,7 +60,7 @@ export class StreamRelay {
     return routed ? base + id : id;
   }
 
-  private bind(leg: Leg, peer: string, kind: Kind, allowed: () => boolean, other?: Leg) {
+  private bind(leg: Leg, peer: string, kind: Kind, allowed: () => boolean, setup: AbortController, other?: Leg) {
     const legs = other ? [leg, other] : [leg];
     const signals = legs.map(({ session }) => session.streamSignal(scope(kind)));
     const abort = () => stop();
@@ -68,6 +68,9 @@ export class StreamRelay {
     const stop = (skip?: Session) => {
       if (stopped) return;
       stopped = true;
+      // Lane 4 reset can overtake the Lane 2 setup reply. Cancel the
+      // associated RPC before releasing either stream ID.
+      setup.abort();
       for (const signal of signals) signal.removeEventListener("abort", abort);
       for (const { session, id } of legs) {
         if (!this.routes.get(session)?.delete(id)) continue;
@@ -122,10 +125,11 @@ export class StreamRelay {
   async open(session: Session, id: number, peer: string, kind: Kind) {
     if (session.peer === peer) return id;
     const routing = this.host.routing!;
+    const setup = new AbortController();
     const stop = this.bind({ session, id }, peer, kind, () =>
-      this.host.full(peer) && this.host.full(session.peer!) && routing.next(peer) === session.peer);
+      this.host.full(peer) && this.host.full(session.peer!) && routing.next(peer) === session.peer, setup);
     try {
-      const remote = await this.request({ session, id }, kind, peer, [routing.local], 5000, session.signal);
+      const remote = await this.request({ session, id }, kind, peer, [routing.local], 5000, setup.signal);
       if (this.routes.get(session)?.get(id)?.stop !== stop) throw error(E.ERR_PEER_DISCONNECTED);
       return remote;
     } catch (cause) {
@@ -182,7 +186,7 @@ export class StreamRelay {
     const rpc = body(frame.payload);
     const kind = rpc.get(1);
     if (kind !== "relay.pty" && kind !== "relay.tcp") return false;
-    let stop: (() => void) | undefined;
+    let stop: Binding["stop"] | undefined;
     try {
       const routing = this.host.routing;
       const params = record(rpc.get(3));
@@ -199,19 +203,24 @@ export class StreamRelay {
       const next = hop && this.host.direct(hop);
       if (target !== routing.local && (!next || !supported(next))) throw error(E.ERR_UPGRADE_REQUIRED);
       if (hop && (path.includes(hop) || path.length >= 8)) throw error(E.ERR_SCOPE_DENIED);
+      const capability = kind === "relay.pty" ? "remote_pty" : "service_forward_v2";
       const allowed = () => this.host.direct(from) === session && this.host.full(from) && this.host.full(source)
-        && !!routing.source(source, from)?.includes(kind === "relay.pty" ? "remote_pty" : "service_forward_v2")
+        && !!routing.source(source, from, capability)?.includes(capability)
         && (!hop || (this.host.full(hop) && this.host.full(target) && routing.next(target) === hop));
       const other = next ? { session: next, id: this.allocate(next, true) } : undefined;
-      stop = this.bind({ session, id }, source, kind, allowed, other);
+      const setup = new AbortController();
+      stop = this.bind({ session, id }, source, kind, allowed, setup, other);
       const remaining = remainingBudget(started, uint(rpc.get(2)));
       if (!remaining) throw error(E.ERR_DEADLINE_EXCEEDED);
-      const remote = other ? await this.request(other, kind, target, [...path, routing.local], remaining, signal) : id;
+      const remote = other ? await this.request(other, kind, target, [...path, routing.local], remaining,
+        AbortSignal.any([signal, setup.signal])) : id;
       signal.throwIfAborted();
       if (!allowed() || this.routes.get(session)?.get(id)?.stop !== stop) throw error(E.ERR_SCOPE_DENIED);
       session.send({ lane: 2, frameType: 2, streamId, flags: 0, payload: fields(remote) });
     } catch (cause) {
-      stop?.();
+      // The incoming leg gets the typed RPC error. Sending a reset first
+      // would turn that failure into cancellation at the previous gateway.
+      stop?.(signal.aborted ? undefined : session);
       const code = cause instanceof Error && "code" in cause && typeof cause.code === "number"
         && Object.hasOwn(wireRetryable, cause.code) ? cause.code as E : E.ERR_SCOPE_DENIED;
       if (!signal.aborted) session.send({ lane: 2, frameType: 3, streamId, flags: 0,

@@ -57,7 +57,28 @@ async function run() {
   const target = instanceId => ({ scope: "remote", instanceId });
   let readAbort;
   let blocked = "idle";
+  const stored = runtime.safeGetStoredPeer.bind(runtime);
+  const navigation = runtime.navigationPeer.bind(runtime);
+  let reads = 0;
   const calls = {
+    measureCapabilities: ({ source, advertised, granted }) => {
+      reads = 0;
+      const peer = navigation(source);
+      const capabilities = new Proxy(granted, {
+        get(array, key) {
+          if (typeof key === "string" && /^\d+$/.test(key)) reads++;
+          return array[key];
+        },
+      });
+      runtime.navigationPeer = id => id !== source ? navigation(id) :
+        { ...peer, remembered: { ...peer.remembered, capabilities: advertised } };
+      runtime.safeGetStoredPeer = id => id !== source ? stored(id) : { ...peer.remembered, capabilities };
+    },
+    capabilityReads: () => {
+      runtime.safeGetStoredPeer = stored;
+      runtime.navigationPeer = navigation;
+      return reads;
+    },
     holdRead: source => {
       const pool = app.getDesktopNavigationQueryPool();
       const original = pool.readPwf3;

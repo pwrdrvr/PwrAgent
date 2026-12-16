@@ -6332,14 +6332,20 @@ export class DesktopFederationRuntime {
                 if (this.navigationPeer(id)?.status !== "connected") return;
                 return router.getConnection(id) ? id : this.nextHopPeerId(id);
               },
-              source: (id, via) => {
+              source: (id, via, required) => {
                 if (!router.getConnection(via)?.capabilities.includes("gateway_relay")) return;
                 if (id !== via && !this.authenticatesRelayedOrigin(id, via)) return;
                 const peer = this.navigationPeer(id);
                 if (peer?.status !== "connected") return;
                 const stored = this.safeGetStoredPeer(id);
                 if (stored?.status === "disabled" || stored?.status === "rejected") return;
-                return peer.remembered.capabilities.filter(cap => !stored || stored.capabilities.includes(cap));
+                const advertised = peer.remembered.capabilities;
+                if (required) {
+                  return advertised.includes(required) && (!stored || stored.capabilities.includes(required))
+                    ? [required] : undefined;
+                }
+                const granted = stored && new Set(stored.capabilities);
+                return advertised.filter(cap => !granted || granted.has(cap));
               },
             },
             originRoot: resolveActiveProfilePath("state/pwf3/thread-origins"),

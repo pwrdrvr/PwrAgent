@@ -85,11 +85,16 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     const authorize = () => host.full(from) && host.full(source) && routing.source(source, from);
     const capabilities = authorize();
     if (!capabilities || !capabilities.includes("thread_navigation")) return reject();
+    const stillAuthorized = () => {
+      const current = authorize();
+      if (!current) return false;
+      const granted = new Set(current);
+      return capabilities.every(cap => granted.has(cap));
+    };
     if (target === routing.local) {
       const owner = collections(source, capabilities, () => host.directory(source).map(entry), get(session).revisions);
       const result = await get(session).navigation.serve(source, owner)(request, signal, page);
-      const current = authorize();
-      return current && capabilities.every(cap => current.includes(cap)) ? result : reject();
+      return stillAuthorized() ? result : reject();
     }
     if (path.length >= 8) return reject();
     const hop = routing.next(target);
@@ -101,8 +106,7 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     const remaining = remainingBudget(started, budget);
     if (!remaining) return failure(WireErrorCode.ERR_DEADLINE_EXCEEDED);
     const result = await get(next).navigation.read(request, remaining, signal, { target, path: [...path, routing.local] });
-    const current = authorize();
-    return current && capabilities.every(cap => current.includes(cap)) && byPeer.get(hop) === next ? result : reject();
+    return stillAuthorized() && byPeer.get(hop) === next ? result : reject();
   };
 
   const realtime = new StreamRelay({
