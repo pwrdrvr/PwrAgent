@@ -174,7 +174,8 @@ export class OwnerConformanceCodexTransport implements JsonRpcTransport {
     } else if (request.method === "thread/turns/list") {
       const thread = threads.get(String(params.threadId));
       const turns = [...(thread?.turns ?? [])];
-      result = { data: params.sortDirection === "desc" ? turns.reverse() : turns, nextCursor: null };
+      if (params.sortDirection === "desc") turns.reverse();
+      result = { data: turns.map(turn => ({ ...turn, itemsView: "full" })), nextCursor: null };
     } else if (request.method === "thread/list") {
       result = { data: [...threads.values()].filter(thread => Boolean(thread.archived) === (params.archived === true)).map(wire), nextCursor: null, backwardsCursor: null };
     } else if (request.method === "thread/archive" || request.method === "thread/unarchive") {

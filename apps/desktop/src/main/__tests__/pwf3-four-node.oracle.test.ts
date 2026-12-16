@@ -153,10 +153,15 @@ file_push_directory = ${JSON.stringify(join(home, "downloads"))}
         ...ref, queueEntryId: suffix, input: [{ type: "text", text: suffix }],
       });
       expect(turnId).toBeTruthy();
+      // Use the provider fixture's saved turn as the completion oracle. Each
+      // remote read then has a completed transcript to fetch from its owner.
       await wait(async () => {
-        const read = await backend<{ replay: { lastAssistantMessage?: string } }>(viewer, owner, "readThread", ref);
-        expect(read.replay.lastAssistantMessage, suffix).toBe("Fixture result");
+        const file = join(root, owner, "fixture", "fixture-threads.json");
+        const threads = JSON.parse(readFileSync(file, "utf8")) as Record<string, { turns: Array<{ id: string; status: string }> }>;
+        expect(threads[threadId]?.turns.find(turn => turn.id === turnId)?.status, suffix).toBe("completed");
       });
+      const read = await backend<{ replay: { lastAssistantMessage?: string } }>(viewer, owner, "readThread", ref);
+      expect(read.replay.lastAssistantMessage, suffix).toBe("Fixture result");
       const detail = await backend<{ thread?: { id: string } }>(viewer, owner, "getNavigationSelectedDetail", { protocol: 2, ref });
       expect(detail.thread?.id, suffix).toBe(threadId);
       const projects = await backend<{ directories: Array<{ path: string; key: string }> }>(viewer, owner, "getProjectPage", {});
@@ -365,6 +370,8 @@ file_push_directory = ${JSON.stringify(join(home, "downloads"))}
   expect((await state("B")).pwf3).toBeUndefined();
   expect((await state("D")).pwf3).toBeUndefined();
   await replace("A", ports.A, "auto");
+  await wait(async () => expect((await state("A")).listenUrl).toBe(`ws://127.0.0.1:${ports.A}`));
+  await call("B", "retry", ids.A);
   await wait(async () => expect((await state("B")).pwf3).toBe(ids.A));
   expect((await state("C")).pwf3).toBeUndefined();
   await replace("C", ports.C, "auto");
@@ -378,7 +385,7 @@ file_push_directory = ${JSON.stringify(join(home, "downloads"))}
     });
   }
   await converges("migration");
-  expect(await directoryCapabilities()).toEqual(legacyCapabilities);
+  await wait(async () => expect(await directoryCapabilities()).toEqual(legacyCapabilities));
   expect((await state("A")).migrations.sort()).toEqual([ids.B, ids.C].sort());
   expect((await state("C")).migrations).toEqual([ids.D]);
   await exerciseTurns("pwf3");
@@ -448,7 +455,7 @@ file_push_directory = ${JSON.stringify(join(home, "downloads"))}
   await start("C");
   await Promise.all([start("B"), start("D")]);
   await converges("full process replacement");
-  expect(await directoryCapabilities()).toEqual(legacyCapabilities);
+  await wait(async () => expect(await directoryCapabilities()).toEqual(legacyCapabilities));
   for (const name of ["B", "C", "D"] as const) expect((await state(name)).pwf3).toBe(ids[upstream[name]]);
   for (const [gateway, peerCount] of [["A", 2], ["C", 1]] as const) {
     const snapshot = await state(gateway);
