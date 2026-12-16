@@ -28,6 +28,18 @@ function fixture() {
 }
 
 describe("federation config subscription", () => {
+  it("restarts once per protocol change from a patch or external edit", async () => {
+    const { configPath, store, runtime, onError } = fixture();
+    await store.write({ federation: { protocolMode: "experimental_v3" } }, ["federation"]);
+    expect(runtime.restart).toHaveBeenCalledOnce();
+    writeFileSync(configPath, '[federation]\nmode = "dual"\nlisten_port = 47830\nprotocol_mode = "force_legacy"\n');
+    store.reloadFromDisk("watch");
+    expect(runtime.restart).toHaveBeenCalledTimes(2);
+    await store.write({ federation: { protocolMode: "legacy" } }, ["federation"]);
+    expect(runtime.restart).toHaveBeenCalledTimes(3);
+    expect(onError).not.toHaveBeenCalled();
+  });
+
   it("keeps Federation sessions open when resource checkout availability changes", async () => {
     const { configPath, store, runtime } = fixture();
     await store.write({ federation: { resourceCheckoutsEnabled: false } }, ["federation"]);

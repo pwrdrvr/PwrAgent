@@ -3167,6 +3167,7 @@ function settingsSnapshot(): DesktopSettingsSnapshot {
   return {
     federation: {
       mode: { value: "gateway", source: "config" },
+      protocolMode: { value: "legacy", source: "default" },
       memberRole: { value: "full", source: "default" },
       instanceLabel: { value: "", source: "default" },
       instanceNotes: { value: "", source: "default" },

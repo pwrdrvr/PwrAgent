@@ -129,6 +129,7 @@ import type {
   DesktopTerminalDock,
   DesktopOpenAIDecisionsSettings,
   DesktopFederationMode,
+  DesktopFederationProtocolMode,
   DesktopGithubEnterpriseHostsSetting,
   GithubEnterpriseAccountPin,
   DesktopHotCpuProfileStartDelayMs,
@@ -174,6 +175,7 @@ import {
   DESKTOP_TERMINAL_DOCK_DEFAULT,
   DESKTOP_CODEX_PROFILE_MODEL_DEFAULT,
   DESKTOP_FEDERATION_MODE_DEFAULT,
+  DESKTOP_FEDERATION_PROTOCOL_MODE_DEFAULT,
   DESKTOP_INTEGRATED_TERMINAL_WINDOWS_SHELL_DEFAULT,
   isDesktopAppearanceDensity,
   isDesktopDarkTheme,
@@ -187,6 +189,7 @@ import {
   DESKTOP_FONT_WEIGHT_DEFAULT,
   isDesktopCodexProfileModel,
   isDesktopFederationMode,
+  isDesktopFederationProtocolMode,
   isDesktopHotCpuProfileStartDelayMs,
   isDesktopHotCpuProfileTriggerMode,
   isDesktopIntegratedTerminalWindowsShell,
@@ -373,6 +376,7 @@ export type DesktopSettingsConfig = {
   };
   federation?: {
     mode?: DesktopFederationMode;
+    protocolMode?: DesktopFederationProtocolMode;
     /**
      * This instance's own containment (member-containment.ts). Contained
      * refuses its own outbound federation requests and limits its models'
@@ -1864,6 +1868,14 @@ export function desktopSettingsPatchToEdits(
       set(["federation", "mode"], patch.federation.mode);
     }
   }
+  if (patch.federation?.protocolMode !== undefined) {
+    const { protocolMode } = patch.federation;
+    if (!isDesktopFederationProtocolMode(protocolMode) || protocolMode === DESKTOP_FEDERATION_PROTOCOL_MODE_DEFAULT) {
+      edits.push({ op: "delete", path: ["federation", "protocol_mode"] });
+    } else {
+      set(["federation", "protocol_mode"], protocolMode);
+    }
+  }
   if (patch.federation?.memberRole !== undefined) {
     // Full is the default, so a full member carries no key. Anything else
     // writes the one value this build reads as contained.
@@ -3200,6 +3212,7 @@ function normalizeDesktopConfig(
     },
     federation: {
       mode: readFederationMode(federation?.mode),
+      protocolMode: isDesktopFederationProtocolMode(federation?.protocol_mode) ? federation.protocol_mode : undefined,
       memberRole: readFederationMemberRole(federation?.member_role),
       instanceLabel: readString(federation?.instance_label),
       instanceNotes: readString(federation?.instance_notes),
