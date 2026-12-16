@@ -228,6 +228,8 @@ The light block is **not** uniformly AA-clean. These predate the accent retune a
 | `--text-subtle` `rgba(26,22,18,.43)` | 2.71:1 | 3 |
 | `--status-ok` `#2c7b3b` | 4.53:1 | 2 (marginal) |
 
+Tangerine `--text-muted` is floored against the flat surfaces only, not the accent tints: on `--accent-soft` it reads 4.47:1 over white (light) and 4.36:1 over an elevated panel (dark). Muted text on an `--accent-soft` surface reads `--text-secondary` instead, and an accent label there reads `--accent-bright`, not `--accent`. `renderer-layout/accent-tint-text.spec.ts` audits every surface that pairs them, in all eleven appearances; add a case there when a new tinted state holds muted text. The turn-failure card is audited in `renderer-layout/transcript-card-headers.spec.ts`.
+
 `apps/desktop/e2e/a11y.spec.ts` gates both themes across its audited surfaces (including `GetStarted`). **A green gate is not a claim about unaudited surfaces.**
 
 #### Semantic — danger / success / info

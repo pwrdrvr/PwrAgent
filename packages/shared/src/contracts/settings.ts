@@ -11,6 +11,7 @@ import type {
 } from "../helper-models";
 import type { DesktopDecisionModelSettings } from "../decision-models";
 import type { DesktopAutoCompactionRule } from "../auto-compaction";
+import type { ProviderEnvOverlays } from "../provider-env-overlays";
 import type { DesktopTurnRecoverySettings } from "../turn-recovery";
 import type { NetworkProxyKind, NetworkProxyMode } from "../network-proxy";
 import type {
@@ -2124,6 +2125,12 @@ export type DesktopSettingsSnapshot = {
      * Code with `CLAUDE_CODE_DISABLE_1M_CONTEXT`. Absent on older owners.
      */
     claudeContextWindow?: DesktopSettingsValue<ClaudeContextWindowSetting>;
+    /**
+     * Environment rows and custom model IDs per agent (`claude`, `acp:<id>`).
+     * Vault rows carry the key id only; no value ever reaches a window.
+     * Absent on older owners and when nothing is saved.
+     */
+    providerEnvOverlays?: ProviderEnvOverlays;
     /** Credential presence only. The API key stays in the owner process. */
     audioTranscriptionApiKey?: DesktopSettingsSecretState;
     /** Named API key id bound to audio transcription (`[models] audio_transcription_api_key_id`). */
@@ -2594,6 +2601,11 @@ export type DesktopSettingsConfigPatch = {
     /** Named API key id bound to audio transcription (`null` clears). */
     audioTranscriptionApiKeyId?: string | null;
     claudeContextWindow?: ClaudeContextWindowSetting;
+    /**
+     * Replaces each listed agent's environment rows and custom models. An
+     * agent left out keeps what it has; an empty overlay clears it.
+     */
+    providerEnvOverlays?: ProviderEnvOverlays;
     codex?: {
       path?: string;
       profile?: string;

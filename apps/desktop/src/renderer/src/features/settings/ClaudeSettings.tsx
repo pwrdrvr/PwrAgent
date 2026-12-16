@@ -15,12 +15,15 @@ export function ClaudeSettings(props: {
   backend?: BackendSummary;
   contextWindow?: ClaudeContextWindowSetting;
   onContextWindowChange?: (contextWindow: ClaudeContextWindowSetting) => Promise<unknown>;
+  /** Model IDs added in Environment and models; the catalog lists them, Claude Code did not report them. */
+  customModelIds?: readonly string[];
 }) {
   const installation = props.backend?.claude;
   const executable = installation?.executable;
   const signedIn = installation?.authStatus === "signed-in";
   const method = signedIn ? installation?.authMethod ?? "claude-account" : undefined;
-  const models = props.backend?.launchpadOptions?.models ?? [];
+  const customIds = new Set((props.customModelIds ?? []).map((id) => id.toLowerCase()));
+  const models = (props.backend?.launchpadOptions?.models ?? []).filter((model) => !customIds.has(model.id.toLowerCase()));
 
   if (!executable) return null;
   return (

@@ -9,6 +9,7 @@ import type {
 import { AcpAgentClient, type AcpJsonRpcTransport } from "./acp-client.js";
 import { AcpStdioJsonRpcTransport } from "./acp-stdio-transport.js";
 import type { OpenCodeRuntimeConfig } from "./opencode-provider-config.js";
+import type { ResolvedProviderEnvOverlay } from "../settings/provider-env-overlay-resolver.js";
 import type { AcpSessionMetadata, AcpSessionStorage } from "@pwragent/owner-core/acp-storage";
 import type { AcpInstalledAgentRecord } from "./acp-registry-types.js";
 
@@ -26,6 +27,7 @@ export async function discoverAcpRuntimeCapabilities(
     baseEnv?: NodeJS.ProcessEnv;
     resolveBaseEnv?: () => Promise<NodeJS.ProcessEnv | undefined> | NodeJS.ProcessEnv | undefined;
     resolveOpenCodeRuntimeConfig?: () => Promise<OpenCodeRuntimeConfig | undefined> | OpenCodeRuntimeConfig | undefined;
+    resolveProviderEnvOverlay?: () => Promise<ResolvedProviderEnvOverlay | undefined>;
     now?: () => number;
     requestTimeoutMs?: number;
     transportFactory?: (agent: AcpInstalledAgentRecord) => AcpJsonRpcTransport;
@@ -55,6 +57,9 @@ export async function discoverAcpRuntimeCapabilities(
       ...(options.resolveBaseEnv ? { resolveBaseEnv: options.resolveBaseEnv } : {}),
       ...(options.resolveOpenCodeRuntimeConfig
         ? { resolveOpenCodeRuntimeConfig: options.resolveOpenCodeRuntimeConfig }
+        : {}),
+      ...(options.resolveProviderEnvOverlay
+        ? { resolveProviderEnvOverlay: options.resolveProviderEnvOverlay }
         : {}),
       requestTimeoutMs:
         options.requestTimeoutMs ?? ACP_DISCOVERY_REQUEST_TIMEOUT_MS,

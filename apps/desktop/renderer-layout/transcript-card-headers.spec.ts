@@ -1,6 +1,8 @@
 import { randomInt } from "node:crypto";
 import fc from "fast-check";
 import { expect, test, type Page } from "@playwright/test";
+import { runAxeAudit } from "./axe-audit";
+import { appearanceName, THEME_APPEARANCES } from "./theme-appearances";
 import type {
   CardHeaderMeasurement,
   CardHeaderScenario,
@@ -232,4 +234,51 @@ test("keeps every transcript card's time on its header row and elides long label
     }), { seed, numRuns: Number(process.env.MBT_RUNS ?? 5) });
   });
   expect(pageErrors).toEqual([]);
+});
+
+// Every color theme repaints the tint and the text ladder, so each is
+// audited. The Tangerine pair also covers both time formats.
+const WARNING_CARD_APPEARANCES = THEME_APPEARANCES.map((appearance) => ({
+  ...appearance,
+  ages: (appearance.colorTheme ? ["older"] : ["today", "older"]) as Array<CardHeaderScenario["age"]>,
+}));
+
+test("a failed turn's card passes axe on its accent tint in every theme", async ({ page }) => {
+  // The card paints --accent-soft under its text, so a token floored only
+  // against the flat surfaces can miss here: light --text-muted read 4.47:1
+  // on the time.
+  await open(page);
+  const card = page.locator('[data-card-kind="warningActivity"]');
+  for (const appearance of WARNING_CARD_APPEARANCES) {
+    const { theme, colorTheme, ages } = appearance;
+    for (const age of ages) {
+      const at = `${appearanceName(appearance)} ${age}`;
+      await test.step(at, async () => {
+        await page.evaluate(async ({ scenario, colorTheme }) => {
+          window.transcriptCardHeaders.render(scenario);
+          if (colorTheme) document.documentElement.dataset.colorTheme = colorTheme;
+          else delete document.documentElement.dataset.colorTheme;
+          await document.fonts.ready;
+        }, { scenario: { ...base, theme, age, summary: "Turn failed" }, colorTheme });
+        await expect(card.locator(".transcript-activity__time")).toBeVisible();
+        // Collapsed, then open on the error the operator expands to read. The
+        // disclosure outlives a re-render, so set it rather than toggle it.
+        const toggle = card.locator("[aria-expanded]").first();
+        for (const state of ["collapsed", "expanded"] as const) {
+          const open = String(state === "expanded");
+          if (await toggle.getAttribute("aria-expanded") !== open) await toggle.click();
+          await expect(toggle).toHaveAttribute("aria-expanded", open);
+          if (state === "expanded") {
+            await expect(card.getByText("The model connection closed")).toBeVisible();
+          }
+          const audit = await runAxeAudit(page, '[data-card-kind="warningActivity"]');
+          expect.soft(audit.violations, `${at} ${state}`).toEqual([]);
+          expect.soft(
+            audit.incomplete.filter((result) => result.id === "color-contrast"),
+            `${at} ${state}: contrast axe could not decide`,
+          ).toEqual([]);
+        }
+      });
+    }
+  }
 });

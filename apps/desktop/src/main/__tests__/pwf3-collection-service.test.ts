@@ -5,7 +5,7 @@ import { projectThreadDetailHeader } from "@pwragent/owner-core/pwf3-domain-proj
 import type { CollectionSnapshot, CollectionSources } from "@pwragent/owner-core/pwf3-collection-service";
 import { Pwf3CollectionId as Id, WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import { collectionNames, type CollectionManifest } from "@pwragent/shared/contracts/pwf3-domain";
-import { bindOwnerCollections, type OwnerCollections, createCollectionService, projectCollection, projectWorkspaceBranches, projectWorkspaceDirs } from "../pwf3-collection-service";
+import { bindOwnerCollections, type OwnerCollections, createCollectionService, projectCollection, projectWorkspaceBranches, projectWorkspaceDirs } from "../app-server/pwf3-collection-service";
 
 function sources(snapshot: CollectionSnapshot) {
   const providers = {} as CollectionSources;

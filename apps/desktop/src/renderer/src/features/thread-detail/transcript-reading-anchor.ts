@@ -18,7 +18,10 @@ const IMAGE_LINES = [
 type ReadingAnchor = {
   element: Element;
   // Content coordinates let us distinguish layout movement from user scroll.
+  // `offset` is where the reader means the block to be, including sub-pixel
+  // remainders; `measured` is where the block was when last seen.
   offset: number;
+  measured: number;
   scrollTop: number;
 };
 
@@ -177,7 +180,7 @@ export function createTranscriptReadingAnchor() {
     }
   };
 
-  return {
+  const reading = {
     capture(scroller: HTMLElement, rowIds: readonly string[], positionChanged: boolean) {
       if (anchor && !positionChanged) return;
       const previous = anchor;
@@ -206,12 +209,16 @@ export function createTranscriptReadingAnchor() {
         const scrollTop = scroller.scrollTop;
         const offset = rect.top - top + scrollTop;
         // The scroll event of our own correction captures the same block
-        // again. Its offset is in content coordinates, so scrolling never
-        // changes it: keep the baseline that carries the correction's
-        // sub-pixel remainder.
-        anchor = previous?.element === element && Math.abs(offset - previous.offset) < 1
-          ? { element, offset: previous.offset, scrollTop }
-          : { element, offset, scrollTop };
+        // again, at the scrollTop the correction left. Its offset is in
+        // content coordinates, so keep the baseline that carries the
+        // correction's sub-pixel remainder. A scroll the reader made rebases:
+        // the baseline can sit up to a pixel from the block (shifts under a
+        // pixel wait for the next correction), and keeping that would let the
+        // next shift move the block up to two pixels from where they put it.
+        anchor = previous?.element === element && previous.scrollTop === scrollTop
+          && Math.abs(offset - previous.offset) < 1
+          ? { element, offset: previous.offset, measured: offset, scrollTop }
+          : { element, offset, measured: offset, scrollTop };
       }
     },
 
@@ -233,17 +240,24 @@ export function createTranscriptReadingAnchor() {
         return false;
       }
       const offset = rect.top - scroller.getBoundingClientRect().top + scrollTop;
+      // Layout may have clamped the scroll position before this callback.
+      // Keep genuine scroll movement when the reader lands inside the range.
+      // Restores run on every scroll event; read the range only when needed.
+      let clamped = false;
+      if (scrollTop < anchor.scrollTop) {
+        const maxScrollTop = scroller.scrollHeight - scroller.clientHeight;
+        clamped = scrollTop >= maxScrollTop - 1 && anchor.scrollTop > maxScrollTop;
+      }
+      // Any other move since the anchor last set scrollTop is the reader's,
+      // and its scroll event has not captured yet: TranscriptList restores
+      // before it captures, and a window commit can run in between. Measure
+      // the layout change from where the block was, dropping the remainder
+      // of the position the reader just left.
+      if (scrollTop !== anchor.scrollTop && !clamped) anchor.offset = anchor.measured;
+      anchor.measured = offset;
       const shift = offset - anchor.offset;
       if (Math.abs(shift) >= 1) {
-        let origin = scrollTop;
-        if (shift < 0 && scrollTop < anchor.scrollTop) {
-          // Layout may have clamped the scroll position before this callback.
-          // Keep genuine scroll movement when the reader lands inside the range.
-          const maxScrollTop = scroller.scrollHeight - scroller.clientHeight;
-          if (scrollTop >= maxScrollTop - 1 && anchor.scrollTop > maxScrollTop) {
-            origin = anchor.scrollTop;
-          }
-        }
+        const origin = shift < 0 && clamped ? anchor.scrollTop : scrollTop;
         const requested = origin + shift;
         scroller.scrollTop = requested;
         // The browser snaps scrollTop to whole device pixels. Carry that
@@ -270,8 +284,20 @@ export function createTranscriptReadingAnchor() {
       };
     },
 
+    // The list scrolled to a requested position, such as a remounted thread's
+    // saved row, and the browser snapped it by `remainder` (actual minus
+    // requested). Baseline the reader at the requested position, so a later
+    // correction (a lazy font or a measured row above) lands on it instead
+    // of snapping a second time from the first snap.
+    land(scroller: HTMLElement, rowIds: readonly string[], remainder: number) {
+      reading.clear();
+      reading.capture(scroller, rowIds, true);
+      if (anchor && Math.abs(remainder) < 1) anchor.offset += remainder;
+    },
+
     clear() {
       anchor = undefined;
     },
   };
+  return reading;
 }

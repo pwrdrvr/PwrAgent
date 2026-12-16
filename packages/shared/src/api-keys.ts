@@ -36,6 +36,7 @@ export const API_KEY_FEATURES = [
   "claude_turn",
   "research_harness_model",
   "outpost_model_proxy",
+  "agent_environment",
 ] as const;
 
 export type ApiKeyFeatureId = (typeof API_KEY_FEATURES)[number];
@@ -233,7 +234,26 @@ export const API_KEY_FEATURE_META: Readonly<Record<ApiKeyFeatureId, ApiKeyFeatur
     defaultProvider: "custom",
     singleton: false,
   },
+  agent_environment: {
+    id: "agent_environment",
+    label: "Agent environment",
+    shortLabel: "Agent env",
+    description: "Added to Claude Code or an ACP agent's environment when PwrAgent starts it",
+    defaultProvider: "custom",
+    singleton: false,
+  },
 };
+
+/**
+ * Features a new key gets only when the operator ticks them: each hands the
+ * key to a process outside PwrAgent's own request code.
+ */
+export const API_KEY_OPT_IN_FEATURES: readonly ApiKeyFeatureId[] = ["claude_turn", "agent_environment"];
+
+/** The features a new key starts with: every compatible one except the opt-in ones. */
+export function defaultAllowedFeaturesForProvider(provider: ApiKeyProvider): ApiKeyFeatureId[] {
+  return PROVIDER_COMPATIBLE_FEATURES[provider].filter((feature) => !API_KEY_OPT_IN_FEATURES.includes(feature));
+}
 
 const PROVIDER_COMPATIBLE_FEATURES: Readonly<Record<ApiKeyProvider, readonly ApiKeyFeatureId[]>> = {
   openai: [
@@ -242,6 +262,7 @@ const PROVIDER_COMPATIBLE_FEATURES: Readonly<Record<ApiKeyProvider, readonly Api
     "codex_model_provider",
     "research_harness_model",
     "outpost_model_proxy",
+    "agent_environment",
   ],
   typesafe: ["decision_jev"],
   mathos: [
@@ -249,16 +270,18 @@ const PROVIDER_COMPATIBLE_FEATURES: Readonly<Record<ApiKeyProvider, readonly Api
     "codex_model_provider",
     "research_harness_model",
     "outpost_model_proxy",
+    "agent_environment",
   ],
-  openrouter: ["codex_model_provider", "research_harness_model", "outpost_model_proxy"],
-  anthropic: ["claude_turn", "codex_model_provider", "research_harness_model", "outpost_model_proxy"],
-  xai: ["codex_model_provider", "research_harness_model", "outpost_model_proxy"],
-  google: ["codex_model_provider", "research_harness_model", "outpost_model_proxy"],
+  openrouter: ["codex_model_provider", "research_harness_model", "outpost_model_proxy", "agent_environment"],
+  anthropic: ["claude_turn", "codex_model_provider", "research_harness_model", "outpost_model_proxy", "agent_environment"],
+  xai: ["codex_model_provider", "research_harness_model", "outpost_model_proxy", "agent_environment"],
+  google: ["codex_model_provider", "research_harness_model", "outpost_model_proxy", "agent_environment"],
   custom: [
     "codex_model_provider",
     "decision_local",
     "research_harness_model",
     "outpost_model_proxy",
+    "agent_environment",
   ],
 };
 

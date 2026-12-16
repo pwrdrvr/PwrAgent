@@ -1859,6 +1859,13 @@
   box-shadow: inset 0 0 0 1px var(--accent-border);
 }
 
+/* Muted text on the accent tint reads --text-secondary: --text-muted is
+   floored only against flat surfaces (docs/UI-THEME.md). */
+.pr-rollup-popover__item.is-menu-target .pr-rollup-popover__status,
+.pr-rollup-popover__item:has(.pr-rollup-popover__row:focus-visible) .pr-rollup-popover__status {
+  color: var(--text-secondary);
+}
+
 /* The title and status take the row's full width; the chip sits beside. */
 .pr-rollup-popover__row {
   display: flex;
@@ -4693,6 +4700,12 @@ textarea,
 
 .log-window__segment[data-debug-collection="off"] {
   color: var(--text-muted);
+}
+
+/* Muted text on the accent tint reads --text-secondary: --text-muted is
+   floored only against flat surfaces (docs/UI-THEME.md). */
+.log-window__segment[aria-pressed="true"][data-debug-collection="off"] {
+  color: var(--text-secondary);
 }
 
 .log-window__segment-count {
@@ -8200,6 +8213,12 @@ a.button {
 
 .stack-display__layer[data-current] {
   background: var(--accent-soft);
+}
+
+/* Muted text on the accent tint reads --text-secondary: --text-muted is
+   floored only against flat surfaces (docs/UI-THEME.md). */
+.stack-display__layer[data-current] :is(.stack-display__status, .stack-display__position) {
+  color: var(--text-secondary);
 }
 
 /* Hover is a neutral wash, never the current PR's accent. The current
@@ -28965,6 +28984,12 @@ button.stack-display__thread,
   line-height: 1.45;
 }
 
+/* Muted text on the accent tint reads --text-secondary: --text-muted is
+   floored only against flat surfaces (docs/UI-THEME.md). */
+.settings-comp-opt.is-active .settings-comp-opt__sub {
+  color: var(--text-secondary);
+}
+
 /* About — 2-col mono kv grid. */
 .settings-aboutkv {
   display: grid;
@@ -30426,6 +30451,12 @@ button.stack-display__thread,
 .star-map__cluster-label[aria-pressed="true"] {
   background: var(--accent-soft);
   color: var(--text-primary);
+}
+
+/* Muted text on the accent tint reads --text-secondary: --text-muted is
+   floored only against flat surfaces (docs/UI-THEME.md). */
+.star-map__cluster-label[aria-pressed="true"] .star-map__cluster-count {
+  color: var(--text-secondary);
 }
 
 /* Overview: the label stops captioning a cloud and becomes the cloud.
@@ -46293,6 +46324,14 @@ div.composer-error-row__toggle {
   font-weight: 600;
 }
 
+/* The card's --accent-soft tint sits darker than any flat surface, and light
+   --text-muted is floored only on those (4.61:1 on --bg-panel-hover): it read
+   4.47:1 here. --text-secondary clears 6.4:1 even on the tint over a hovered
+   row. */
+.transcript-activity--warning .transcript-activity__time {
+  color: var(--text-secondary);
+}
+
 .transcript-browser-use:not([data-browser-standalone="true"]) {
   width: min(100%, 760px);
   padding: 8px 10px;
@@ -51591,6 +51630,17 @@ div.composer-error-row__toggle {
   background: var(--accent-soft);
 }
 
+/* Muted text on the accent tint reads --text-secondary: --text-muted is
+   floored only against flat surfaces (docs/UI-THEME.md). */
+.automation-preview__item.is-match :is(
+  .automation-preview__meta,
+  .automation-preview__sender-id,
+  .automation-preview__source,
+  .automation-preview__time
+) {
+  color: var(--text-secondary);
+}
+
 .automation-preview__sender {
   display: flex;
   flex-direction: column;
@@ -51649,8 +51699,10 @@ div.composer-error-row__toggle {
   white-space: nowrap;
 }
 
+/* Shown only on a matched row's --accent-soft tint, where --accent misses
+   AA; --accent-bright is floored against the tint. */
 .automation-preview__badge {
-  color: var(--accent);
+  color: var(--accent-bright);
   font-size: 11px;
   font-weight: 600;
 }
@@ -51671,6 +51723,12 @@ div.composer-error-row__toggle {
 
 .automation-preview__use-sender:hover {
   background: var(--bg-app);
+}
+
+/* Transparent over a matched row's --accent-soft tint, where --accent
+   misses AA; --accent-bright is floored against the tint. */
+.automation-preview__item.is-match .automation-preview__use-sender {
+  color: var(--accent-bright);
 }
 
 .automation-prompt-field__label-row {
@@ -66361,6 +66419,12 @@ select.composer__review-input {
 
 .review-pr-picker__row.is-checked {
   background: var(--accent-soft);
+}
+
+/* Muted text on the accent tint reads --text-secondary: --text-muted is
+   floored only against flat surfaces (docs/UI-THEME.md). */
+.review-pr-picker__row.is-checked :is(.review-pr-picker__status, .review-pr-picker__age) {
+  color: var(--text-secondary);
 }
 
 .review-pr-picker__input {

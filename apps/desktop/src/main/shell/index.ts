@@ -912,11 +912,13 @@ function focusPwrAgentWindows(): void {
   );
   if (windows.length === 0) {
     quitAppOnMainWindowClose(
-      createMainWindow(
-        startupCpuProfilerForNewWindows
+      createMainWindow({
+        // Any main window that shows stamps the profile runtime's readiness.
+        onShown: markMainWindowBooted,
+        ...(startupCpuProfilerForNewWindows
           ? { startupCpuProfiler: startupCpuProfilerForNewWindows }
-          : undefined,
-      ),
+          : {}),
+      }),
     );
     app.focus({ steal: true });
     return;
@@ -1545,6 +1547,7 @@ async function activateGraduatedBootstrapProfile(
         {
           bootMode: "active-profile",
           startedAt: mainProcessStartedAt,
+          recordsRendererReady: true,
           onStateInitialized: (state) => reportAutoVacuumConversion(state.autoVacuum),
           shutdown: ownerServiceShutdownOptions(),
         },
@@ -1759,6 +1762,7 @@ export function bootstrapApp(): void {
     const ownerServices = await startOwnerServices(createDesktopOwnerHostServices(), {
       bootMode,
       startedAt: mainProcessStartedAt,
+      recordsRendererReady: true,
       onStateInitialized: (state) => reportAutoVacuumConversion(state.autoVacuum),
       shutdown: ownerServiceShutdownOptions(),
     });
@@ -1871,7 +1875,11 @@ export function bootstrapApp(): void {
     // show Settings once its renderer is ready.
     registerSettingsWindowOpener((initialSettings) => {
       if (isWindowCreationBlocked()) return;
-      quitAppOnMainWindowClose(createMainWindow({ initialSettings, startupCpuProfiler }));
+      quitAppOnMainWindowClose(createMainWindow({
+        onShown: markMainWindowBooted,
+        initialSettings,
+        startupCpuProfiler,
+      }));
     });
     recordStartupProfileEvent({ type: "main-window-create:end" });
     recordStartupProfileEvent({ type: "startup-thread-list-prewarm:start" });
@@ -1890,6 +1898,7 @@ export function bootstrapApp(): void {
       if (BrowserWindow.getAllWindows().length === 0) {
         quitAppOnMainWindowClose(
           createMainWindow({
+            onShown: markMainWindowBooted,
             startupCpuProfiler,
           }),
         );

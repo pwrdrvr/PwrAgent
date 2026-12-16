@@ -22,6 +22,15 @@ import {
   type HotCpuCaptureRules,
 } from "@pwragent/shared/hot-cpu-rules";
 import type { DesktopCheckoutHibernationPolicy } from "@pwragent/shared/checkout-hibernation-policy";
+import {
+  assertValidProviderEnvOverlay,
+  parseProviderEnvOverlayTable,
+  providerEnvOverlayTablePath,
+  providerEnvOverlayTomlRows,
+  tidyProviderEnvOverlay,
+  type ProviderEnvOverlay,
+  type ProviderEnvOverlays,
+} from "@pwragent/shared/provider-env-overlays";
 import type { DesktopThreadArchiveConfig } from "@pwragent/shared/thread-archive-policy";
 import type { FederationPeerRole } from "@pwragent/shared/contracts/federation";
 import type { ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
@@ -501,6 +510,13 @@ export type DesktopSettingsConfig = {
     audioTranscriptionEnabled?: boolean;
     audioTranscriptionProvider?: DesktopAudioTranscriptionProvider;
     audioTranscriptionApiKeyId?: string;
+    /**
+     * Per-agent environment rows and custom model IDs, keyed by backend id
+     * (`claude`, `acp:<id>`). Read from `[[models.claude.env]]`,
+     * `[[models.claude.custom_models]]` and the same arrays under
+     * `[acp_agents.<id>]`. Vault rows carry only the key id.
+     */
+    providerEnvOverlays?: ProviderEnvOverlays;
     /** `[models.claude]`: how PwrAgent launches Claude Code. */
     claude?: {
       /** `context_window`: `1m` (Claude Code's default) or `standard`. */
@@ -2444,6 +2460,7 @@ export function desktopSettingsPatchToEdits(
     set(["models", "claude", "context_window"], patch.models.claudeContextWindow);
   }
   appendCodexSettingsEdits(patch.models?.codex, set, edits, currentTables["models.codex"]?.providers);
+  if (patch.models?.providerEnvOverlays) edits.push(...providerEnvOverlayEdits(patch.models.providerEnvOverlays));
   if (patch.models?.providerDefaults !== undefined) {
     const providerDefaults = normalizeProviderModelDefaults(
       patch.models.providerDefaults,
@@ -2958,6 +2975,8 @@ function normalizeDesktopConfig(
   const apiKeysTable = tables["api_keys"];
   const parsedApiKeys = parseApiKeyConfigRecords(apiKeysTable?.keys);
 
+  const providerEnvOverlays = readProviderEnvOverlays(tables);
+
   return pruneEmptyConfig({
     ...(parsedApiKeys ? { apiKeys: { keys: parsedApiKeys } } : {}),
     research: readResearchSettings(tables["research"], tables["research.harness"], tables["research.mathos"]),
@@ -3428,6 +3447,7 @@ function normalizeDesktopConfig(
         return keyId && isValidApiKeyId(keyId) ? keyId : undefined;
       })(),
       claude: readClaudeModelSettings(claudeModels),
+      ...(providerEnvOverlays ? { providerEnvOverlays } : {}),
       codex: {
         path: readString(codex?.path),
         profile: readString(codex?.profile),
@@ -4044,6 +4064,8 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
   const audioTranscriptionProvider = config.models?.audioTranscriptionProvider;
   const audioTranscriptionApiKeyId = config.models?.audioTranscriptionApiKeyId;
   const claudeModelSettings = config.models?.claude;
+  const providerEnvOverlays = config.models?.providerEnvOverlays;
+  const hasProviderEnvOverlays = Boolean(providerEnvOverlays && Object.keys(providerEnvOverlays).length > 0);
   const hasHelperModels = Boolean(
     helperModels
     && (
@@ -4072,6 +4094,7 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
     || audioTranscriptionProvider !== undefined
     || audioTranscriptionApiKeyId !== undefined
     || (claudeModelSettings && hasDefinedValue(claudeModelSettings))
+    || hasProviderEnvOverlays
   ) {
     pruned.models = {
       ...(usageAccountGroups && Object.keys(usageAccountGroups).length > 0 ? { usageAccountGroups } : {}),
@@ -4097,6 +4120,7 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
       ),
       ...(codex && hasDefinedValue(codex) ? { codex } : {}),
       ...(claudeModelSettings && hasDefinedValue(claudeModelSettings) ? { claude: claudeModelSettings } : {}),
+      ...(hasProviderEnvOverlays ? { providerEnvOverlays } : {}),
     };
   }
 
@@ -5142,6 +5166,46 @@ function readLogsViewerConfig(
     logs.levels = levels.filter(isDesktopLogsStoredLevel);
   }
   return hasDefinedValue(logs) ? logs : undefined;
+}
+
+const ACP_AGENT_TABLE = /^acp_agents\.([A-Za-z0-9_-]+)$/;
+
+/**
+ * `[[models.claude.env]]` / `custom_models` and the same arrays under each
+ * `[acp_agents.<id>]`. New keys with no legacy shape: a key of another shape
+ * is ignored, and each unreadable row is skipped on its own.
+ */
+export function readProviderEnvOverlays(tables: TomlTables): ProviderEnvOverlays | undefined {
+  const overlays: ProviderEnvOverlays = {};
+  const read = (backend: string, table: Record<string, TomlScalar> | undefined) => {
+    const overlay = parseProviderEnvOverlayTable(backend, table);
+    if (overlay) overlays[backend] = overlay;
+  };
+  read("claude", tables["models.claude"]);
+  for (const [name, table] of Object.entries(tables)) {
+    const match = ACP_AGENT_TABLE.exec(name);
+    if (match) read(`acp:${match[1]}`, table);
+  }
+  return Object.keys(overlays).length > 0 ? overlays : undefined;
+}
+
+/** Replace each listed backend's `env` and `custom_models` table arrays. */
+export function providerEnvOverlayEdits(overlays: ProviderEnvOverlays): TomlEdit[] {
+  const edits: TomlEdit[] = [];
+  for (const [backend, raw] of Object.entries(overlays)) {
+    const path = providerEnvOverlayTablePath(backend);
+    if (!path) throw new Error("This agent has no environment settings.");
+    const overlay: ProviderEnvOverlay = tidyProviderEnvOverlay(raw);
+    assertValidProviderEnvOverlay(backend, overlay);
+    const rows = providerEnvOverlayTomlRows(overlay);
+    edits.push(rows.env.length
+      ? { op: "setTableArray", path: [...path, "env"], value: rows.env }
+      : { op: "deleteTableArray", path: [...path, "env"] });
+    edits.push(rows.customModels.length
+      ? { op: "setTableArray", path: [...path, "custom_models"], value: rows.customModels }
+      : { op: "deleteTableArray", path: [...path, "custom_models"] });
+  }
+  return edits;
 }
 
 function readClaudeModelSettings(

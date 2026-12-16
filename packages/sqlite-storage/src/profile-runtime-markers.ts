@@ -32,6 +32,13 @@ export type ProfileRuntimeMarker = {
   heartbeatAt: number;
   /** Set once the instance's main window has shown / loaded its renderer. */
   rendererReadyAt?: number;
+  /**
+   * The writer will stamp `rendererReadyAt` once its renderer is shown. Hosts
+   * without a renderer (the headless Outpost) and builds that predate the
+   * stamp leave it unset, so a launcher waiting for readiness knows whether
+   * `rendererReadyAt` can still arrive.
+   */
+  recordsRendererReady?: boolean;
 };
 
 export type ProfileRuntimeIdentity = Pick<
@@ -60,6 +67,7 @@ export function startProfileRuntimeHeartbeat(
     now?: () => number;
     processId?: number;
     startedAt?: number;
+    recordsRendererReady?: boolean;
   },
 ): ProfileRuntimeHeartbeat {
   const normalizedProfileName = normalizeProfileName(profileName);
@@ -74,6 +82,7 @@ export function startProfileRuntimeHeartbeat(
     profileName: normalizedProfileName,
     startedAt: options?.startedAt ?? now(),
     heartbeatAt: now(),
+    ...(options.recordsRendererReady ? { recordsRendererReady: true } : {}),
   };
   const markerDir = options.markerDir;
   fs.mkdirSync(markerDir, { recursive: true });
@@ -222,6 +231,7 @@ function readProfileRuntimeMarker(markerPath: string): ProfileRuntimeMarker | un
       && typeof parsed.startedAt === "number"
       && typeof parsed.heartbeatAt === "number"
       && (parsed.rendererReadyAt === undefined || typeof parsed.rendererReadyAt === "number")
+      && (parsed.recordsRendererReady === undefined || typeof parsed.recordsRendererReady === "boolean")
     ) {
       return parsed as ProfileRuntimeMarker;
     }

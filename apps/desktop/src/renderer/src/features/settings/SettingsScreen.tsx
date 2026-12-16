@@ -2003,6 +2003,9 @@ function SettingsSectionBody(props: {
       onSaveAutoCompaction={async (autoCompaction) => {
         return await props.settings.writeConfig({ models: { autoCompaction } });
       }}
+      onSaveProviderEnvOverlay={async (backendId, overlay) => {
+        return await props.settings.writeConfig({ models: { providerEnvOverlays: { [backendId]: overlay } } });
+      }}
       onSaveProviderAutomationDefault={async (providerAutomationDefault) => {
         return await props.settings.writeConfig({
           models: { providerAutomationDefault },

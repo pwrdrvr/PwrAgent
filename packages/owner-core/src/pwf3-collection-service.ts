@@ -9,7 +9,7 @@ type Metadata = Omit<Extract<CollectionResponse, { kind: "Page" }>, "items" | "k
 
 export interface CollectionCodec {
   encode(value: DetCbor): Uint8Array;
-  fitsInsert(item: DetCbor): boolean;
+  fitsInsert(item: DetCbor, depth?: number): boolean;
   page(items: Iterable<DetCbor>, finalize: (count: number) => Metadata, limit: number):
     Pwf3IpcResult<{ bytes: Uint8Array; count: number }>;
 }
@@ -38,7 +38,8 @@ export class Pwf3CollectionService {
 
   constructor(private readonly codec: CollectionCodec, private readonly cache: NavigationBaselineLruCache) {}
 
-  read(peer: string, request: CollectionRead, sources: CollectionSources): Pwf3IpcResult<CollectionResponse> {
+  read(peer: string, request: CollectionRead, sources: CollectionSources, encodedPage?: (bytes: Uint8Array) => void,
+    rpcEnvelope = false): Pwf3IpcResult<CollectionResponse> {
     const { collection_id, scope_params, cursor, anchor_id, known_rev, known_baseline, page_limit = 50 } = request;
     if (!Object.values(Pwf3CollectionId).includes(collection_id)
       || !Number.isInteger(page_limit) || page_limit < 1 || page_limit > 200
@@ -101,10 +102,13 @@ export class Pwf3CollectionService {
 
     const items: DetCbor[] = [];
     const hashes: Uint8Array[] = [];
+    // RPC_OK nests CollectionResponse one level deeper than IPC. A wrapped
+    // Page row starts at the same depth as an unwrapped Delta insertion.
+    const fitsPage = (item: DetCbor) => !rpcEnvelope || this.codec.fitsInsert(item, 3);
     function* rows() {
       for (let i = start; i < snapshot.length; i++) {
         const row = snapshot.row(i);
-        if (row.oversized) return;
+        if (row.oversized || !fitsPage(row.item)) return;
         const { item, revision } = row;
         if (revision.length !== 32) throw new RangeError("Expected SHA-256 row revision");
         hashes.push(revision);
@@ -146,10 +150,11 @@ export class Pwf3CollectionService {
         return prior_idx === undefined ? { kind: "Insert", item } as const : { kind: "Keep", prior_idx } as const;
       });
       if (ops.some((op) => op.kind === "Keep")
-        && ops.every((op) => op.kind === "Keep" || this.codec.fitsInsert(op.item))) {
+        && ops.every((op) => op.kind === "Keep" || this.codec.fitsInsert(op.item, rpcEnvelope ? 4 : 3))) {
         return { ok: true, value: { kind: "Delta", ...meta, ops } };
       }
     }
+    encodedPage?.(encoded.value.bytes);
     return { ok: true, value: { kind: "Page", ...meta, items } };
   }
 }

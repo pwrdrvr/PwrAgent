@@ -793,4 +793,29 @@ describe("PwrAgent profiles", () => {
       heartbeat.stop();
     }
   });
+
+  it.each([
+    { recordsRendererReady: true, expected: true },
+    { recordsRendererReady: false, expected: undefined },
+    { recordsRendererReady: undefined, expected: undefined },
+  ])(
+    "round-trips recordsRendererReady=$recordsRendererReady through the runtime marker",
+    ({ recordsRendererReady, expected }) => {
+      const { env } = createRoot();
+      ensureNamedProfileExists("records-check", { env });
+      const heartbeat = startProfileRuntimeHeartbeat("records-check", {
+        env,
+        intervalMs: 60_000,
+        processId: process.pid,
+        recordsRendererReady,
+      });
+      try {
+        const markers = findLiveProfileRuntimeMarkers("records-check", { env });
+        expect(markers).toHaveLength(1);
+        expect(markers[0]?.recordsRendererReady).toBe(expected);
+      } finally {
+        heartbeat.stop();
+      }
+    },
+  );
 });

@@ -134,8 +134,8 @@ export class NavigationQueryPool {
       ?? ((message, fields) => navigationPoolLog.warn(message, fields));
   }
 
-  readCollection(request: CollectionRead, sources: CollectionSources, peerId?: string) {
-    return this.collections.read(peerId === undefined ? "local" : "federation:" + peerId, request, sources);
+  readCollection(request: CollectionRead, sources: CollectionSources, peerId?: string, encodedPage?: (bytes: Uint8Array) => void) {
+    return this.collections.read(peerId === undefined ? "local" : "federation:" + peerId, request, sources, encodedPage, peerId !== undefined);
   }
 
   async read(params: {

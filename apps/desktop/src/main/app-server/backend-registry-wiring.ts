@@ -84,6 +84,7 @@ import {
 import { getAppStateMode, isAppStateInitialized } from "../storage/desktop-runtime-storage";
 import { getMcpConnectionGatewayService } from "../mcp-connections/mcp-connection-gateway-service";
 import { buildThreadIdentityKey, isAcpBackendId } from "@pwragent/shared/contracts/navigation";
+import type { AcpBackendId } from "@pwragent/shared/contracts/normalized-app-server";
 import {
   DEFAULT_PR_AUTO_DISPATCH_ENABLED_FOR_NEW_THREADS,
   DESKTOP_SPEND_ALERT_POLICY_DEFAULT,
@@ -1545,6 +1546,13 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     resolveEnv: async () => (await resolveHostSpawnEnvFn?.()) ?? await resolveHostSpawnEnv(),
     // Claude Code loads the bundled skills from a local plugin, for PwrAgent's sessions only.
     ...(writesBundledSkills ? { resolveSkillPlugin: async () => (await materializeBundledSkillSet()).pluginRoot } : {}),
+    ...(settingsService
+      ? {
+          resolveProviderEnvOverlay: async () => await settingsService.resolveProviderEnvOverlay("claude"),
+          providerEnvRevision: () => settingsService.providerEnvOverlayRevision("claude"),
+          readCustomModels: () => settingsService.readProviderEnvOverlay("claude")?.customModels,
+        }
+      : {}),
     readContextWindow: () => options?.configStore?.read("models")?.claude?.contextWindow,
     openExternal: async (url) => { await getOwnerHostServices().links.openExternal(url); },
     // A chunk's __dirname is its own folder; this module is bundled into
@@ -1680,6 +1688,13 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     createAcpClient: options?.createAcpClient,
     createAcpTransport: options?.createAcpTransport,
     ...(resolveHostSpawnEnvFn ? { resolveBaseEnv: resolveHostSpawnEnvFn } : {}),
+    ...(settingsService
+      ? {
+          resolveProviderEnvOverlay: async (backend: AcpBackendId) => await settingsService.resolveProviderEnvOverlay(backend),
+          providerEnvRevision: (backend: AcpBackendId) => settingsService.providerEnvOverlayRevision(backend),
+          readCustomModels: (backend: AcpBackendId) => settingsService.readProviderEnvOverlay(backend)?.customModels,
+        }
+      : {}),
     resolveOpenCodeCatalogSummary: () => {
       const configuredProviders = ports.resolveCodexModelProvidersFn();
       return buildOpenCodeCatalogSummary({
@@ -1784,6 +1799,39 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     // Claude Code lists other model variants under the other window, so a
     // change re-reads its catalog. Running threads keep the window they have.
     let contextWindow = store.read("models")?.claude?.contextWindow;
+    // Saved environment rows change where an agent sends requests, so Claude
+    // re-reads its sign-in and catalog. Custom models only republish the
+    // catalog. Running sessions pick the environment up between turns.
+    let overlays = store.read("models")?.providerEnvOverlays ?? {};
+    ports.unsubscribers.push(store.subscribe(["models"], () => {
+      const nextOverlays = store.read("models")?.providerEnvOverlays ?? {};
+      if (nextOverlays === overlays) return;
+      const previousOverlays = overlays;
+      overlays = nextOverlays;
+      for (const backend of new Set([...Object.keys(previousOverlays), ...Object.keys(nextOverlays)])) {
+        const before = previousOverlays[backend];
+        const after = nextOverlays[backend];
+        const envChanged = JSON.stringify(before?.env ?? []) !== JSON.stringify(after?.env ?? []);
+        const modelsChanged = JSON.stringify(before?.customModels ?? []) !== JSON.stringify(after?.customModels ?? []);
+        if (!envChanged && !modelsChanged) continue;
+        if (backend === "claude") {
+          void claudeBackend.providerEnvironmentChanged({ env: envChanged }).catch((error: unknown) => {
+            backendRegistryLog.warn("Claude refresh after a Settings environment change failed", {
+              error: error instanceof Error ? error.message : String(error),
+            });
+          });
+        } else if (isAcpBackendId(backend)) {
+          void ports.emit({
+            backend,
+            notification: { method: "backend/providerStatus/updated", params: { backend } },
+          }).catch((error: unknown) => {
+            backendRegistryLog.warn("Could not republish an agent after a Settings environment change", {
+              backend, error: error instanceof Error ? error.message : String(error),
+            });
+          });
+        }
+      }
+    }));
     ports.unsubscribers.push(store.subscribe(["models"], () => {
       const next = store.read("models")?.claude?.contextWindow;
       if (next === contextWindow) return;

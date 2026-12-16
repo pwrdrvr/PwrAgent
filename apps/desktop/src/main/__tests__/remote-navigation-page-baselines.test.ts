@@ -36,3 +36,16 @@ it("bounds retention and refuses unowned unchanged or range acknowledgments", as
   read.mockResolvedValueOnce({ ...page, unchanged: true, countsRevision: "wrong" });
   await expect(cache.read(request, read)).rejects.toThrow("invalid owner baseline");
 });
+
+it("retains the later-issued acknowledgment of A after an overlapping replacement B", async () => {
+  const cache = new RemoteNavigationPageBaselines();
+  await cache.read(request, async () => page);
+  const replacement = cache.read(request, async () => ({ ...page, countsRevision: "B" }));
+  const acknowledgment = cache.read(request, async () => ({ ...page, unchanged: true }));
+  await replacement;
+  expect((await acknowledgment).countsRevision).toBe("r");
+  await cache.read(request, async query => {
+    expect(query.completeBaselineRevision).toBe("r");
+    return page;
+  });
+});
