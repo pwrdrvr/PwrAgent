@@ -28649,8 +28649,9 @@ describe("Composer", () => {
     await waitFor(() => expect(input).toHaveValue("Earlier"));
   });
 
-  it("cycles durable draft recovery candidates like shell history", async () => {
+  it("cycles durable draft recovery without rewriting the oldest draft on ArrowUp repeat", async () => {
     const draftStore = createComposerDraftStore();
+    const writeDraft = vi.spyOn(draftStore, "set");
     const recoveredImageAttachment = {
       id: "image-1",
       name: "diagram.png",
@@ -28730,6 +28731,11 @@ describe("Composer", () => {
       expect(input).toHaveValue("Recovered recently sent draft");
       expect((input as HTMLTextAreaElement).selectionStart).toBe(0);
     });
+
+    const writesAtOldest = writeDraft.mock.calls.length;
+    fireEvent.keyDown(input, { key: "ArrowUp", repeat: true });
+    await flushReactUpdates();
+    expect(writeDraft).toHaveBeenCalledTimes(writesAtOldest);
 
     fireEvent.keyDown(input, { key: "ArrowDown" });
 

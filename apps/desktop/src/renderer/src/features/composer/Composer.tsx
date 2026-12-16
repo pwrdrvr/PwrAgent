@@ -5129,9 +5129,8 @@ function useComposerController(props: ComposerProps) {
   const updateVisibleDraft = (
     nextDraft: string,
     nextSkillTokens?: ComposerSkillToken[],
-    options?: { preserveRecoveryCycle?: boolean },
   ): void => {
-    if (!recoveringDraftRef.current && !options?.preserveRecoveryCycle) {
+    if (!recoveringDraftRef.current) {
       recoveryCycleRef.current = undefined;
     }
     deletedSkillTokenHistoryRef.current = [];
@@ -5664,7 +5663,8 @@ function useComposerController(props: ComposerProps) {
     }
 
     const activeIndex = cycle.activeIndex ?? -1;
-    const nextIndex = Math.min(activeIndex + 1, cycle.candidates.length - 1);
+    const nextIndex = activeIndex + 1;
+    if (nextIndex >= cycle.candidates.length) return;
     const candidate = cycle.candidates[nextIndex];
     recoveryCycleRef.current = {
       ...cycle,
@@ -13655,21 +13655,7 @@ function useComposerController(props: ComposerProps) {
             })()
           : undefined;
       const storedSkillTokens = nextSkillTokens ?? skillTokens;
-      const preserveRecoveryCycle =
-        !recoveringDraftRef.current &&
-        recoveryCycleRef.current?.candidates.some(
-          (candidate) =>
-            getComposerDraftSnapshotSignature(candidate) ===
-            getComposerDraftSnapshotSignature({
-              draft: nextDraft,
-              editorDocument: metadata?.editorDocument,
-              imageAttachments,
-              fileAttachments,
-              skillTokens: storedSkillTokens,
-            }),
-        ) === true;
-
-      updateVisibleDraft(nextDraft, nextSkillTokens, { preserveRecoveryCycle });
+      updateVisibleDraft(nextDraft, nextSkillTokens);
       setEditorDocument(metadata?.editorDocument);
       saveComposerDraftSnapshot(composerScopeKey, {
         draft: nextDraft,

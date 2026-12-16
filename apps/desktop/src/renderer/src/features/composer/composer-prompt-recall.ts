@@ -6,6 +6,7 @@ import type {
 } from "@pwragent/shared/contracts/navigation";
 import { buildDirectoryReferenceMarkdown } from "../../lib/directory-references";
 import { isPendingEntryId } from "../../lib/pending-entry-id";
+import { transcriptPromptsNewestFirst } from "../../lib/segmented-transcript";
 import { rewoundPrompt } from "../thread-detail/thread-rewind";
 import { serializeDraftWithSkillTokens } from "./composer-mention-tokens";
 import type { ComposerDraftSnapshot } from "./useComposerDraftStore";
@@ -57,9 +58,8 @@ export function buildComposerPromptRecall(
 
   const transcript: SentPrompt[] = [];
   const seen = new Set<string>();
-  for (let index = entries.length - 1; index >= 0 && transcript.length < limit; index -= 1) {
-    const entry = entries[index];
-    if (entry.type !== "message" || entry.role !== "user" || entry.origin || isPendingEntryId(entry.id)) continue;
+  for (const entry of limit > 0 ? transcriptPromptsNewestFirst(entries) : []) {
+    if (entry.origin || isPendingEntryId(entry.id)) continue;
     const { text, imageAttachments } = rewoundPrompt(entry, allowLocalImages);
     if (!text.trim() && !imageAttachments.length) continue;
     const key = promptKey(text, imageAttachments);
@@ -71,6 +71,7 @@ export function buildComposerPromptRecall(
       snapshot: saved?.snapshot ?? { draft: text, imageAttachments, skillTokens: [] },
       timestamp: entry.createdAt ?? entry.startedAtMs,
     });
+    if (transcript.length >= limit) break;
   }
 
   // Transcript order is authoritative. Timestamps only place entries absent
