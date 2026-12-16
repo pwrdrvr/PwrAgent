@@ -1,6 +1,7 @@
 import { act, renderHook } from "@testing-library/react";
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
+import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type {
   AppServerPendingRequestNotification,
   AppServerReadThreadResponse,
@@ -175,4 +176,62 @@ it.each([false, true])("hides a resolved request’s error (rejected before reso
 
 it("only displays a submission error while its request owns the interaction", async () => {
   await fc.assert(fc.asyncProperty(fc.boolean(), fc.boolean(), checkRejectionOrdering), { numRuns: 25 });
+});
+
+it.each(["live event", "idle owner read", "settling owner read"] as const)("does not revive a stopped ACP turn from an approval delivered by %s", async (delivery) => {
+  const backend = "acp:antigravity";
+  const id = "stopped-approval";
+  const turnId = `pending:${id}:1`;
+  const focused: NavigationThreadSummary = { ...thread, source: backend, id, federation: undefined };
+  const request = {
+    method: "item/commandExecution/requestApproval" as const,
+    params: { threadId: id, turnId, requestId: "late", acpMethod: "session/request_permission" },
+  };
+  let listener: ((event: AgentEvent) => void) | undefined;
+  let pendingRequest: AppServerPendingRequestNotification | undefined;
+  const desktopApi: DesktopApi = {
+    readThread: async () => {
+      const settling = delivery === "settling owner read" && pendingRequest;
+      return {
+        backend, threadId: id, fetchedAt: Date.now(), threadStatus: settling ? "active" : "idle",
+        replay: {
+          entries: settling ? [{ type: "message", role: "user", id: "prompt", text: "List files",
+            turn: { id: turnId, status: "in_progress" } }] : [],
+          messages: [], pagination: { supportsPagination: false, hasPreviousPage: false },
+        },
+        pendingRequest,
+      };
+    },
+    onAgentEvent: (callback) => {
+      listener = callback;
+      return () => { listener = undefined; };
+    },
+  };
+  const view = renderHook(() => useThreadSessionState({ desktopApi, thread: focused }));
+  const emit = (notification: AgentEvent["notification"]) => listener!({ backend, notification });
+  try {
+    await act(async () => {});
+    act(() => emit({ method: "turn/started", params: { threadId: id, turn: { id: turnId, status: "in_progress" } } }));
+    expect(view.result.current.activeTurnId).toBe(turnId);
+    act(() => emit({ method: "turn/cancelled", params: {
+      threadId: id, turnId, acpPromptSettling: true, turn: { id: turnId, status: "cancelled" },
+    } }));
+    expect(view.result.current.activeTurnId).toBeUndefined();
+    if (delivery === "live event") {
+      act(() => emit(request));
+    } else {
+      pendingRequest = request;
+      await act(async () => { await view.result.current.reload(); });
+    }
+    const showedApproval = Boolean(view.result.current.pendingRequest);
+    act(() => emit({ method: "serverRequest/resolved", params: { threadId: id, turnId, requestId: "late" } }));
+    expect({
+      showedApproval,
+      activeTurnId: view.result.current.activeTurnId,
+      pendingStatus: view.result.current.pendingStatusText,
+      thinking: Boolean(view.result.current.thinkingThreadKeys[`${backend}:${id}`]),
+    }).toEqual({ showedApproval: false, activeTurnId: undefined, pendingStatus: undefined, thinking: false });
+  } finally {
+    view.unmount();
+  }
 });

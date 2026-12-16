@@ -12870,6 +12870,202 @@ command = "pnpm dev"
     await registry.close();
   });
 
+  type PermissionArrival = "waiting" | "during cancel" | "before terminal" | "after terminal";
+
+  async function replayAntigravityStop(orderedArrivals: readonly PermissionArrival[], options: {
+    startSuccessor?: boolean;
+    stopAtStart?: boolean;
+    holdImages?: boolean;
+    holdCancelWrite?: boolean;
+    permissionQuestion?: boolean;
+  } = {}) {
+    const backend = "acp:antigravity";
+    const providerSessionId = "agy-stop-permission";
+    let prompt = Promise.withResolvers<unknown>();
+    let prompting = Promise.withResolvers<void>();
+    const providerTerminal = Promise.withResolvers<void>();
+    const earlyStop = Promise.withResolvers<unknown>();
+    const cancelWriteStarted = Promise.withResolvers<void>();
+    const cancelWrite = Promise.withResolvers<void>();
+    const imageWork = Promise.withResolvers<AgentEvent>();
+    const wire: string[] = [];
+    let cardPublished = Promise.withResolvers<void>();
+    const transport = new FakeAcpAgentTransport({
+      initialize: { protocolVersion: 1, agentInfo: { version: "1.5.15" }, agentCapabilities: { loadSession: true } },
+      "session/new": { sessionId: providerSessionId },
+    });
+    const request = transport.request.bind(transport);
+    vi.spyOn(transport, "request").mockImplementation(async (method, params, timeout) => {
+      if (method !== "session/prompt") return await request(method, params, timeout);
+      wire.push(method);
+      prompting.resolve();
+      return await prompt.promise;
+    });
+    const permission = (id: number) => {
+      const response = transport.emitRequest("session/request_permission", {
+        ...(options.permissionQuestion ? { session_id: providerSessionId } : { sessionId: providerSessionId }),
+        toolCall: { toolCallId: options.permissionQuestion ? `interaction_${id}` : `command-${id}`, title: "List files", kind: "execute" },
+        options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+      }, id);
+      void response.catch(() => undefined);
+      return response;
+    };
+    const replies: Promise<unknown>[] = [];
+    const arrive = (at: PermissionArrival) => {
+      for (const [index, arrival] of orderedArrivals.entries()) {
+        if (arrival === at) replies.push(permission(index + 1));
+      }
+    };
+    const notify = transport.notify.bind(transport);
+    vi.spyOn(transport, "notify").mockImplementation(async (method, params) => {
+      if (method === "session/cancel") {
+        wire.push(method);
+        arrive("during cancel");
+        cancelWriteStarted.resolve();
+        if (options.holdCancelWrite) await cancelWrite.promise;
+      }
+      await notify(method, params);
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }),
+      overlayStore: createOverlayStoreMock(),
+      acpAgentStore: createAcpAgentStoreMock([{
+        ...createKimiAgentRecord(backend), registryId: "antigravity", name: "Antigravity", version: "1.5.15",
+      }]),
+      acpSessionStore: createAcpSessionStoreMock([]),
+      createAcpTransport: () => transport,
+      threadTitleGenerationService: null,
+    });
+    const events: AgentEvent[] = [];
+    registry.onEvent((event) => {
+      events.push(event);
+      const notice = event.notification;
+      if (options.stopAtStart && notice.method === "turn/started") {
+        const { threadId, turnId } = notice.params;
+        if (!turnId) throw new Error("Missing started turn identity");
+        earlyStop.resolve(registry.interruptTurn({ backend, threadId, turnId }));
+      }
+      if (notice.method === "item/commandExecution/requestApproval") cardPublished.resolve();
+      if (notice.method === "turn/cancelled" && !notice.params.acpPromptSettling) providerTerminal.resolve();
+    });
+    let finishImages: (() => void) | undefined;
+    const materialize = options.holdImages
+      ? vi.spyOn(transcriptImageProtocol, "materializeTranscriptImageEventForRenderer").mockReturnValueOnce(imageWork.promise)
+      : undefined;
+    try {
+      const { threadId } = await registry.startThread({ backend, cwd: "/repo", executionMode: "default" });
+      const identity = { backend, threadId } as const;
+      const { turnId } = await registry.startTurn({ ...identity, input: [{ type: "text", text: "List files" }] });
+      await prompting.promise;
+      if (materialize) {
+        desktopNotificationServiceMock.notifyApproval.mockClear();
+        const imageEvent: AgentEvent = { backend, notification: {
+          method: "item/completed", params: { threadId, turnId,
+            item: { type: "imageView", id: "held-image", path: "/tmp/screenshot.png" } },
+        } };
+        finishImages = () => imageWork.resolve(imageEvent);
+        const imagePublished = registry.publishLocalEvent(imageEvent);
+        void imagePublished.catch(() => undefined);
+        await waitForCondition(() => materialize.mock.calls.length === 1);
+      }
+      arrive("waiting");
+      if (options.holdImages) {
+        await waitForCondition(() => Boolean(registry.getPendingRequestForThread(identity)));
+      } else if (orderedArrivals.includes("waiting")) {
+        await cardPublished.promise;
+      }
+      if (options.stopAtStart) {
+        await earlyStop.promise;
+        expect(wire).toEqual(["session/prompt", "session/cancel"]);
+      } else {
+        const stopping = registry.interruptTurn({ ...identity, turnId });
+        void stopping.catch(() => undefined);
+        if (options.holdCancelWrite) {
+          await cancelWriteStarted.promise;
+          expect(await registry.readThread(identity)).toMatchObject({ threadStatus: "active" });
+          cancelWrite.resolve();
+        }
+        if (options.holdImages) {
+          await waitForCondition(() => events.some(({ notification }) => notification.method === "serverRequest/resolved"));
+          expect(registry.getPendingRequestForThread(identity)).toBeUndefined();
+          finishImages?.();
+        }
+        await stopping;
+      }
+      arrive("before terminal");
+      // Let the request publish or settle before sampling the owner. In the
+      // waiting cases, the prompt stays open until the permission is answered.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(registry.getPendingRequestForThread(identity)).toBeUndefined();
+      await expect(Promise.all(replies)).resolves.toEqual(replies.map(() => ({ outcome: { outcome: "cancelled" } })));
+      expect(await registry.readThread(identity)).toMatchObject({ threadStatus: "idle" });
+      prompt.resolve({ stopReason: "cancelled" });
+      await providerTerminal.promise;
+      arrive("after terminal");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(registry.getPendingRequestForThread(identity)).toBeUndefined();
+      expect(events.filter(({ notification }) => notification.method === "item/commandExecution/requestApproval"
+        || notification.method === "item/tool/requestUserInput"))
+        .toHaveLength(options.holdImages ? 0 : orderedArrivals.filter((arrival) => arrival === "waiting").length);
+      if (options.holdImages) expect(desktopNotificationServiceMock.notifyApproval).not.toHaveBeenCalled();
+      await expect(Promise.all(replies)).resolves.toEqual(replies.map(() => ({ outcome: { outcome: "cancelled" } })));
+      expect(registry.getActiveTurnForThread(identity)).toBeUndefined();
+
+      if (options.startSuccessor) {
+        prompt = Promise.withResolvers();
+        prompting = Promise.withResolvers();
+        cardPublished = Promise.withResolvers();
+        const successor = await registry.startTurn({ ...identity, input: [{ type: "text", text: "Try again" }] });
+        await prompting.promise;
+        await expect(registry.interruptTurn({ ...identity, turnId })).rejects.toThrow(/expected turn/);
+        expect(registry.getActiveTurnForThread(identity)?.turnId).toBe(successor.turnId);
+        const answer = permission(1);
+        await cardPublished.promise;
+        expect(registry.getPendingRequestForThread(identity)?.params.turnId).toBe(successor.turnId);
+        await registry.submitServerRequest({ ...identity, turnId: successor.turnId, requestId: "1", response: { decision: "accept" } });
+        await expect(answer).resolves.toEqual({ outcome: { outcome: "selected", optionId: "allow" } });
+      }
+    } finally {
+      finishImages?.();
+      cancelWrite.resolve();
+      prompt.resolve({ stopReason: "cancelled" });
+      await registry.close();
+      materialize?.mockRestore();
+    }
+  }
+
+  it.each(["waiting", "during cancel", "after terminal"] as const)("cancels Antigravity permission %s without leaving an approval card", async (when) => {
+    await replayAntigravityStop([when]);
+  });
+
+  it("keeps Antigravity idle while cancellation settles and accepts a fresh approval on the next turn", async () => {
+    await replayAntigravityStop(["before terminal"], { startSuccessor: true });
+  });
+
+  it("delivers Stop when the first Antigravity start notification is observed", async () => {
+    await replayAntigravityStop(["during cancel"], { stopAtStart: true });
+  });
+
+  it("suppresses withdrawn ACP approvals behind transcript image work", async () => {
+    await replayAntigravityStop(["waiting"], { holdImages: true });
+  });
+
+  it("cancels Antigravity questionnaires sent with the snake-case session ID", async () => {
+    await replayAntigravityStop(["during cancel"], { permissionQuestion: true });
+  });
+
+  it("keeps Antigravity active until the Stop write completes", async () => {
+    await replayAntigravityStop([], { holdCancelWrite: true });
+  });
+
+  it("models Antigravity permissions arriving before, during, and after Stop", async () => {
+    await fc.assert(fc.asyncProperty(
+      fc.array(fc.constantFrom<PermissionArrival>("waiting", "during cancel", "before terminal", "after terminal"), { maxLength: 6 }),
+      fc.boolean(),
+      (arrivals, startSuccessor) => replayAntigravityStop(arrivals, { startSuccessor }),
+    ), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
+  });
+
   it("steers an active Antigravity turn and passes prompt and parts for live user-message publication", async () => {
     const backend = "acp:antigravity" as AcpBackendId;
     const sessions: AcpSessionMetadata[] = [

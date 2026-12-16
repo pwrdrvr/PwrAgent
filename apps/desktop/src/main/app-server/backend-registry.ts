@@ -1457,6 +1457,7 @@ export class DesktopBackendRegistry {
   >();
   private readonly unsubscribers: Array<() => void> = [];
   private readonly pendingServerRequests = new PendingServerRequests();
+  private readonly pendingRequestNotificationKeys = new WeakMap<AppServerNotification, string>();
   /** Requests an answer is being applied to; a second answer is refused. */
   private readonly answeringServerRequests = new Set<string>();
   private readonly fileChangeApprovalContexts = new Map<
@@ -8554,16 +8555,17 @@ export class DesktopBackendRegistry {
       },
     });
 
-    // Grok can start its own turn while the operator prompt is being prepared.
-    // Publish the operator start at dispatch, when the client owns the turn.
-    const grok = params.backend === "acp:grok";
-    if (!grok) await publishStarted();
+    // Grok can start its own turn during preparation. Antigravity can receive
+    // Stop as soon as this event is visible. Publish at dispatch so both paths
+    // have a client-owned prompt to target.
+    const publishAtDispatch = params.backend === "acp:grok" || params.backend === "acp:antigravity";
+    if (!publishAtDispatch) await publishStarted();
     let result: Awaited<ReturnType<typeof client.startPrompt>>;
     const promptSentAt = Date.now();
     try {
       result = await client.startPrompt({
         sessionId: params.threadId,
-        ...(grok ? { publishStarted } : {}),
+        ...(publishAtDispatch ? { publishStarted } : {}),
         prompt: promptPayload.prompt,
         promptContent: promptPayload.promptContent,
         parts: promptPayload.parts,
@@ -8581,7 +8583,7 @@ export class DesktopBackendRegistry {
         }
         throw error;
       }
-      if (grok) await publishStarted();
+      if (publishAtDispatch) await publishStarted();
       await this.emit({
         backend: params.backend,
         notification: {
@@ -8604,7 +8606,7 @@ export class DesktopBackendRegistry {
       throw error;
     }
     // Runtime clients that acknowledge dispatch directly also need an owner start.
-    if (grok && !startPublication) await publishStarted();
+    if (publishAtDispatch && !startPublication) await publishStarted();
     this.invalidateThreadListCache(params.backend);
     // ACP agents report no user item for the prompt itself. Publish the copy
     // the owner just recorded, under the replay's id, so a window that holds
@@ -16894,9 +16896,10 @@ export class DesktopBackendRegistry {
     using lease = params.backend === "acp:antigravity"
       ? undefined
       : await this.acpBackend.acquireClientForSession(params.backend, params.threadId);
-    if (validateActiveTurn) {
+    if (validateActiveTurn || params.backend === "acp:antigravity") {
       const active = this.getActiveTurnForThread(params);
       if (!active) {
+        if (!validateActiveTurn) return params;
         throw new ActiveTurnControlPreconditionError(
           "no_active_turn",
           `Thread ${params.threadId} has no active turn.`,
@@ -20666,7 +20669,7 @@ export class DesktopBackendRegistry {
     // one interaction card. Restore the remaining request after removing the
     // answered card so it stays actionable without leaving the thread.
     if (remainingRequest && this.getPendingRequestForThread(params) === remainingRequest) {
-      await this.emit({ backend: params.backend, notification: remainingRequest });
+      await this.emitPendingServerRequest(params.backend, remainingRequest);
     }
     if (recordedQuestionnaire) {
       await this.emit({
@@ -25842,6 +25845,7 @@ export class DesktopBackendRegistry {
     request: AppServerPendingRequestNotification,
     signal?: AbortSignal,
   ): Promise<unknown> {
+    if (signal?.aborted) return buildHeadlessAutomationRequestCancelResponse(request);
     if (request.method === "item/tool/call") {
       const allowed = this.assignedAgents?.store.tools({ backend, threadId: request.params.threadId });
       if (allowed && (typeof request.params.tool !== "string" || !allowed.includes(request.params.tool)
@@ -26342,10 +26346,8 @@ export class DesktopBackendRegistry {
       requestId: routedRequest.params.requestId,
     });
 
-    const cancellation = { action: "cancel" as const, content: null, _meta: null };
-    if (signal?.aborted) return request.method === "mcpServer/elicitation/request"
-      ? cancellation : { decision: "cancel" };
-    let cancelElicitation: (() => void) | undefined;
+    if (signal?.aborted) return buildHeadlessAutomationRequestCancelResponse(request);
+    let cancelRequest: (() => void) | undefined;
     const response = await new Promise<SubmitServerRequestRequest["response"]>((resolve, reject) => {
       const pending: PendingServerRequest = {
         ...(subAgentRoute ? { owner: subAgentRoute.owner, subAgent: true as const } : {}),
@@ -26359,16 +26361,13 @@ export class DesktopBackendRegistry {
         reject,
       };
       this.pendingServerRequests.set(key, pending);
-      if (signal && request.method === "mcpServer/elicitation/request") {
-        cancelElicitation = () => {
+      if (signal) {
+        cancelRequest = () => {
           if (this.pendingServerRequests.get(key) !== pending) return;
-          void this.submitServerRequest({
-            backend: routedBackend, threadId: routedRequest.params.threadId,
-            turnId: routedRequest.params.turnId ?? undefined, requestId: routedRequest.params.requestId,
-            response: cancellation,
-          }).catch((error) => backendRegistryLog.warn("Could not withdraw elicitation", { error: String(error) }));
+          void this.settlePendingRequests(new Set([key]), buildHeadlessAutomationRequestCancelResponse(request))
+            .catch((error) => backendRegistryLog.warn("Could not publish server request withdrawal", { error: String(error) }));
         };
-        signal.addEventListener("abort", cancelElicitation, { once: true });
+        signal.addEventListener("abort", cancelRequest, { once: true });
       }
 
       void (async () => {
@@ -26378,10 +26377,7 @@ export class DesktopBackendRegistry {
           await this.publishCodexNativeSubAgentCard(key, pending, request.params.threadId, subAgentOwnerThreadId);
           return;
         }
-        await this.emit({
-          backend: routedBackend,
-          notification: pending.notification as AppServerNotification,
-        });
+        await this.emitPendingServerRequest(routedBackend, pending.notification);
       })().catch((error) => {
         backendRegistryLog.error(
           "failed to publish pending server request; keeping request pending",
@@ -26395,7 +26391,7 @@ export class DesktopBackendRegistry {
         );
       });
     }).finally(() => {
-      if (cancelElicitation) signal?.removeEventListener("abort", cancelElicitation);
+      if (cancelRequest) signal?.removeEventListener("abort", cancelRequest);
     });
     if (backend === "codex") {
       this.discardCodexCommandSlotIfRejected(request, response);
@@ -26453,7 +26449,7 @@ export class DesktopBackendRegistry {
       pending.notification = { ...pending.notification, params: { ...pending.notification.params, subAgent: origin } };
     }
     if (this.pendingServerRequests.latestFor(pending.backend, ownerThreadId) !== pending) return;
-    await this.emit({ backend: pending.backend, notification: pending.notification as AppServerNotification });
+    await this.emitPendingServerRequest(pending.backend, pending.notification);
   }
 
   /**
@@ -30199,9 +30195,15 @@ export class DesktopBackendRegistry {
     // A provider or listener may already have published a newer card.
     for (const pending of uncovered.values()) {
       if (this.pendingServerRequests.latestFor(pending.backend, pending.notification.params.threadId) === pending) {
-        await this.emit({ backend: pending.backend, notification: pending.notification });
+        await this.emitPendingServerRequest(pending.backend, pending.notification);
       }
     }
+  }
+
+  private async emitPendingServerRequest(backend: AppServerBackendKind, notification: AppServerPendingRequestNotification): Promise<void> {
+    const { threadId, requestId } = notification.params;
+    this.pendingRequestNotificationKeys.set(notification, buildPendingRequestKey({ backend, threadId, requestId }));
+    await this.emit({ backend, notification });
   }
 
   private async observeTurnRequestResolution(delivery: TurnEventDelivery): Promise<void | false> {
@@ -30262,6 +30264,8 @@ export class DesktopBackendRegistry {
 
   private async observeTurnNotifications(delivery: TurnEventDelivery): Promise<void> {
     const { event } = delivery;
+    const requestKey = this.pendingRequestNotificationKeys.get(event.notification);
+    if (requestKey !== undefined && this.pendingServerRequests.get(requestKey)?.notification !== event.notification) return;
     this.notifyForAttentionRequired(event);
     await this.notifyForTerminalOutcome(event);
   }
@@ -30292,7 +30296,12 @@ export class DesktopBackendRegistry {
    * semantics and likewise belong only at the listener boundary.
    */
   private async emitToListeners(event: AgentEvent): Promise<void> {
+    const { notification } = event;
+    const requestKey = this.pendingRequestNotificationKeys.get(notification);
     for (const listener of this.eventListeners) {
+      // Image work and earlier listeners can yield while an answer or Stop
+      // withdraws the card. Compare the object in case its ID was reused.
+      if (requestKey !== undefined && this.pendingServerRequests.get(requestKey)?.notification !== notification) return;
       try {
         await listener(event);
       } catch (error) {
