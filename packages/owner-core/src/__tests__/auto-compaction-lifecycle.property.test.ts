@@ -723,7 +723,7 @@ describe("prompt-cache-aware idle compaction", () => {
     // Reaching an accepted idle compaction takes five ops in order, which
     // random ops alone met only by chance: one full local run of 100 had none.
     // Every run opens with a warm idle episode that must compact (a completed
-    // turn above minTokens, then a scheduled tick inside [ttl - lead, ttl) and
+    // turn at or above minTokens, then a scheduled tick inside [ttl - lead, ttl) and
     // an accepted dispatch), so the guard below holds on every seed; the
     // random ops after it explore the rest.
     const warmEpisodeArb: fc.Arbitrary<IdleOp[]> = fc.tuple(
