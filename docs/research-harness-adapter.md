@@ -86,7 +86,8 @@ The form discloses the configured execution model and endpoint origin; the owner
 retains that selection before paid probing, separately from any source model name.
 Import never initializes or validates the model transport.
 The bridge receives a minimal OS environment and no credential. Production
-operator setup documentation belongs in `pwrdrvr/docs.pwragent.ai`.
+operator setup documentation belongs in
+[`pwrdrvr/pwragent.ai/docs`](https://github.com/pwrdrvr/pwragent.ai/tree/main/docs).
 
 ## Settings
 

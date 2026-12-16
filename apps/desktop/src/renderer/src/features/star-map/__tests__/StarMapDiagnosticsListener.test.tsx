@@ -10,7 +10,7 @@ const metadata: AppMetadata = {
   buildIdentity: { kind: "packaged" },
   copyright: "Copyright © 2026 PwrDrvr LLC.",
   homepage: "https://pwragent.ai",
-  documentationUrl: "https://docs.pwragent.ai",
+  documentationUrl: "https://pwragent.ai/docs/",
   electronVersion: "41.2.1",
   chromeVersion: "142.0.0.0",
   nodeVersion: "24.0.0",

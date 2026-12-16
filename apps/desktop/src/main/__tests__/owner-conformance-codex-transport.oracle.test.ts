@@ -10,6 +10,36 @@ vi.mock("node:fs", async (importOriginal) => ({
   watch: () => ({ close() {} }),
 }));
 
+it("returns full items when a fixture turn completes between metadata and history reads", async ({ onTestFinished }) => {
+  const transport = new OwnerConformanceCodexTransport();
+  OwnerConformanceCodexTransport.reset();
+  onTestFinished(async () => {
+    await transport.close();
+    OwnerConformanceCodexTransport.reset();
+  });
+  type Result = { thread?: { id: string; turns: unknown[] }; data?: unknown[] };
+  const replies = new Map<number, Result>();
+  transport.setMessageHandler(message => {
+    const reply = JSON.parse(message) as { id?: number; result: Result };
+    if (typeof reply.id === "number") replies.set(reply.id, reply.result);
+  });
+  const send = (id: number, method: string, params: object) => transport.send(JSON.stringify({ id, method, params }));
+
+  send(1, "thread/start", { cwd: "/fixture" });
+  const threadId = replies.get(1)!.thread!.id;
+  send(2, "thread/read", { threadId, includeTurns: false });
+  expect(replies.get(2)?.thread?.turns).toEqual([]);
+  send(3, "turn/start", { threadId, input: [{ type: "text", text: "slow" }] });
+  OwnerConformanceCodexTransport.completeHeldTurn(threadId);
+  send(4, "thread/turns/list", { threadId, sortDirection: "desc", itemsView: "full" });
+
+  expect(replies.get(4)?.data).toMatchObject([{
+    status: "completed",
+    itemsView: "full",
+    items: [{ type: "agentMessage", text: "Fixture result" }],
+  }]);
+});
+
 it("the fixture acknowledges a published steer release even without a file notification", async ({ onTestFinished }) => {
   const directory = await mkdtemp(path.join(os.tmpdir(), "pa-steer-ack-"));
   const transport = new OwnerConformanceCodexTransport();

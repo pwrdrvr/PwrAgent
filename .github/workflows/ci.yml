@@ -1613,7 +1613,7 @@ jobs:
           lookup-only: "true"
 
   test-macos:
-    name: macOS unit tests (lane ${{ matrix.lane }} of 4)
+    name: macOS unit tests (lane ${{ matrix.lane }} of 6)
     runs-on: macos-26
     permissions:
       actions: read
@@ -1628,13 +1628,13 @@ jobs:
       && (needs.changes.outputs.full_platforms == 'true' || needs.changes.outputs.macos_native == 'true')
       && (needs.macos-install-deps.result == 'success' || needs.macos-install-deps.result == 'skipped')
       && (needs.pr-test-impact-plan.result != 'success' || needs.pr-test-impact-plan.outputs.unit_macos_lanes != '[]') }}
-    # Two lanes exhausted this deadline while still running tests. Four keep
-    # native-module process isolation and the deadline with less work per VM.
+    # The four-lane matrix repeatedly hit this deadline during unit tests.
+    # Six give the full suite more headroom with the same worker isolation.
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        lane: ${{ fromJSON(needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.unit_macos_lanes || '[1, 2, 3, 4]') }}
+        lane: ${{ fromJSON(needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.unit_macos_lanes || '[1, 2, 3, 4, 5, 6]') }}
     steps:
       # Nothing on a CI runner searches the index, but a fresh VM runs 14-19
       # Spotlight workers at about 20% CPU for the whole lane, on 3 cores.
@@ -1674,6 +1674,14 @@ jobs:
           name: pr-test-impact-plan
           path: .local/ci/pr-test-impact
 
+      - name: Record macOS runner details
+        run: |
+          node --input-type=module -e '
+            import os from "node:os";
+            console.log("Runner", JSON.stringify({ model: os.cpus()[0]?.model ?? "unknown",
+              workers: os.availableParallelism(), release: os.release(), node: process.version }));
+          '
+
       - name: Restore the Rust MCP test fixture
         id: mcp-stdio
         if: github.event_name == 'pull_request'
@@ -1698,7 +1706,7 @@ jobs:
           if [[ "$UNIT_MODE" == "selected" ]]; then
             pnpm exec node scripts/ci/run-pr-test-impact.mjs unit macos ${{ matrix.lane }}
           else
-            pnpm exec vitest run --config vitest.macos-ci.mts --shard=${{ matrix.lane }}/4 --reporter=default --reporter=json --reporter=./scripts/ci/vitest-ci-reporter.mjs --outputFile=.local/ci/macos-unit-results.json
+            pnpm exec vitest run --config vitest.macos-ci.mts --shard=${{ matrix.lane }}/6 --reporter=default --reporter=json --reporter=./scripts/ci/vitest-ci-reporter.mjs --outputFile=.local/ci/macos-unit-results.json
           fi
 
       - name: Verify the unit slice completed

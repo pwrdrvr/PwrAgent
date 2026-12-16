@@ -174,12 +174,16 @@ export class OwnerConformanceCodexTransport implements JsonRpcTransport {
     } else if (request.method === "thread/turns/list") {
       const thread = threads.get(String(params.threadId));
       const turns = [...(thread?.turns ?? [])];
-      result = { data: params.sortDirection === "desc" ? turns.reverse() : turns, nextCursor: null };
+      if (params.sortDirection === "desc") turns.reverse();
+      result = { data: turns.map(turn => ({ ...turn, itemsView: "full" })), nextCursor: null };
     } else if (request.method === "thread/list") {
       result = { data: [...threads.values()].filter(thread => Boolean(thread.archived) === (params.archived === true)).map(wire), nextCursor: null, backwardsCursor: null };
     } else if (request.method === "thread/archive" || request.method === "thread/unarchive") {
       const thread = threads.get(String(params.threadId));
-      if (thread) thread.archived = request.method === "thread/archive";
+      if (thread) {
+        thread.archived = request.method === "thread/archive";
+        followUp = { method: thread.archived ? "thread/archived" : "thread/unarchived", params: { threadId: thread.id } };
+      }
     } else if (request.method === "thread/name/set") {
       const thread = threads.get(String(params.threadId));
       if (thread) {
@@ -222,7 +226,7 @@ export class OwnerConformanceCodexTransport implements JsonRpcTransport {
         followUp = { method: "turn/started", params: { threadId: thread.id, turn } };
         this.schedule(() => this.handler(JSON.stringify({ jsonrpc: "2.0", id: requestId, method: "item/commandExecution/requestApproval",
           params: { threadId: thread.id, turnId, itemId: `command-${turnId}`, command: "touch ../outside-workspace", cwd: thread.cwd } })), 10);
-      } else if (thread && prompt === "slow") {
+      } else if (thread && (prompt === "slow" || prompt === "pwf3-stream-hold")) {
         // Match the Outpost fixture's held turn, released by turn/interrupt.
         const turn: FixtureTurn = { id: turnId, status: "inProgress", items: [], error: null };
         this.activeTurns.set(thread.id, turn);
@@ -239,6 +243,13 @@ export class OwnerConformanceCodexTransport implements JsonRpcTransport {
         });
         thread.turns.push(turn);
         followUp = { method: "turn/started", params: { threadId: thread.id, turn } };
+        if (prompt === "pwf3-stream-hold") {
+          const item = { type: "agentMessage", id: `message-${turnId}`, text: "" };
+          this.schedule(() => {
+            this.notify("item/started", { threadId: thread.id, turnId, item });
+            this.notify("item/agentMessage/delta", { threadId: thread.id, turnId, itemId: item.id, delta: "Fixture streaming delta" });
+          }, 25);
+        }
       } else if (thread) {
         this.schedule(() => {
           // The same turn the Outpost fixture records: one agent message.

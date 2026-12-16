@@ -112,7 +112,7 @@ export const SUB_AGENT_ACTIVITY_TAIL_CHARS = 18;
 
 /**
  * Splits a line for middle truncation when it names a path: "Running cd
- * /Users/…/docs.pwragent.ai && grep -n foo" keeps the command's end and
+ * …/pwragent.ai && rg -n foo" keeps the command's end and
  * "Reading …/styles/app.css" keeps the file. Other lines end-truncate.
  * The cut falls between grapheme clusters, as `splitPrBranch` explains.
  */

@@ -481,7 +481,7 @@ export function listAffectedE2eFiles(root, base, config = "apps/desktop/playwrig
 // across two jobs; Linux runs every project in one.
 export const unitGroups = {
   linux: { config: "vitest.linux-ci.mts", lanes: 6, laneSize: 150 },
-  macos: { config: "vitest.workspace.mts", lanes: 4, laneSize: 150 },
+  macos: { config: "vitest.workspace.mts", lanes: 6, laneSize: 150 },
   "windows-main": { config: "vitest.windows-ci.mts", lanes: 4, laneSize: 25, projects: ["desktop-main"] },
   "windows-renderer": {
     config: "vitest.workspace.mts", lanes: 2, laneSize: 150,

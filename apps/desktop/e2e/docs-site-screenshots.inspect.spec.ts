@@ -27,16 +27,12 @@ import {
 
 // docs-site screenshot capture spec.
 //
-// Produces the native PNGs the docs.pwragent.ai site references.
-// The docs themselves live in a SEPARATE repo at
-// pwrdrvr/docs.pwragent.ai (split out from this repo on 2026-05-25);
-// the capture pipeline stays here because it depends on the desktop
-// app's Electron build + replay fixtures + sqlite seeders.
+// Captures native PNGs for the operator docs at pwragent.ai/docs/.
+// The docs live under docs/ in pwrdrvr/pwragent.ai. The capture pipeline
+// uses this repo's Electron build, replay fixtures, and SQLite seeders.
 //
-// PNGs land in the sibling docs.pwragent.ai checkout's
-// `assets/screenshots/` directory. Default location:
-// `~/github/docs.pwragent.ai/`. Override with PWRAGENT_DOCS_SITE_REPO
-// if your docs checkout lives elsewhere.
+// Set PWRAGENT_DOCS_SITE_REPO to the site checkout root. PNGs land in
+// its `assets/screenshots/` directory.
 //
 // Run with:
 //   pnpm --filter @pwragent/desktop screenshot:docs-site
@@ -49,8 +45,7 @@ import {
 
 const specDir = path.dirname(fileURLToPath(import.meta.url));
 const docsSiteRepo =
-  process.env.PWRAGENT_DOCS_SITE_REPO?.replace(/^~(?=$|\/)/, os.homedir()) ??
-  path.join(os.homedir(), "github", "docs.pwragent.ai");
+  process.env.PWRAGENT_DOCS_SITE_REPO?.replace(/^~(?=$|\/)/, os.homedir()) ?? "";
 const screenshotDir = path.join(docsSiteRepo, "assets", "screenshots");
 const captureScript = path.resolve(specDir, "../scripts/capture-window.swift");
 
@@ -230,11 +225,12 @@ test.skip(
 // Refuses to silently create PNGs in a random directory if the docs
 // repo isn't where we expect it.
 if (process.env.PWRAGENT_DOCS_SITE_SCREENSHOT_CAPTURE === "1") {
+  if (!docsSiteRepo) {
+    throw new Error("Set PWRAGENT_DOCS_SITE_REPO to the pwrdrvr/pwragent.ai checkout.");
+  }
   if (!existsSync(docsSiteRepo)) {
     throw new Error(
-      `docs.pwragent.ai checkout not found at ${docsSiteRepo}. ` +
-        `Clone pwrdrvr/docs.pwragent.ai there, or set ` +
-        `PWRAGENT_DOCS_SITE_REPO to point at your checkout.`,
+      `pwragent.ai checkout not found at ${docsSiteRepo}. Set PWRAGENT_DOCS_SITE_REPO to an existing checkout.`,
     );
   }
 }

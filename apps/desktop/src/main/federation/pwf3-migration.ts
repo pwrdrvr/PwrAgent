@@ -1,5 +1,6 @@
 import { verify } from "node:crypto";
 import type { Identity, Pin } from "@pwragent/federation/pwf3-crypto/index";
+import { isFederationCapability, type FederationCapability } from "@pwragent/shared/contracts/federation";
 
 export const migrationMethod = "federation.pwf3.prepareMigration";
 
@@ -26,4 +27,28 @@ export function verifyMigration(value: unknown, pin: Pin, pem: string, recipient
   const scopes = BigInt(proof.scopes) & pin.scopes;
   if (!(scopes & 1n)) throw new Error("Unexpected federation auth response (missing PWF3 navigation grant)");
   return { ...pin, scopes };
+}
+
+export type GatewayMigration = {
+  sessionId: string;
+  proof: unknown;
+  capabilities: FederationCapability[];
+  checkoutV2: boolean;
+};
+
+export function restoreGatewayMigration(value: string, pin: Pin, pem: string, recipient: string) {
+  try {
+    const saved = JSON.parse(value) as Partial<GatewayMigration>;
+    if (typeof saved.sessionId !== "string" || !Array.isArray(saved.capabilities)
+      || typeof saved.checkoutV2 !== "boolean") throw new Error("Invalid migration state");
+    // The signed proof selects the carrier. The next handshake negotiates
+    // grants with the gateway under its current receiver policy.
+    verifyMigration(saved.proof, pin, pem, recipient, saved.sessionId);
+    return {
+      capabilities: saved.capabilities.filter(isFederationCapability),
+      checkoutV2: saved.checkoutV2,
+    };
+  } catch {
+    throw new Error("Unexpected federation auth response (invalid saved PWF3 migration)");
+  }
 }

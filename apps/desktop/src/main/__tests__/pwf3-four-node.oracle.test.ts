@@ -1,0 +1,483 @@
+import { execFileSync, fork } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createConnection } from "node:net";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { Pwf3CollectionId } from "@pwragent/shared/contracts/pwf3";
+import type { DurableTurnReceipt, SubmitDurableTurnRequest } from "@pwragent/shared/contracts/durable-turn-requests";
+import { canonicalDurableTurnRequest } from "@pwragent/shared/durable-turn-request";
+import { expect, it, onTestFinished, vi } from "vitest";
+import { buildOwnerFixture } from "./helpers/built-owner-fixture";
+import { connectOwnerDriver } from "./helpers/owner-driver";
+
+const names = ["A", "B", "C", "D"] as const;
+type Name = typeof names[number];
+type Driver = Awaited<ReturnType<typeof connectOwnerDriver>>;
+type NodeState = {
+  instanceId: string;
+  listenUrl?: string;
+  upstream?: string;
+  pwf3?: string;
+  error?: string;
+  endpoint?: string;
+  direct: Record<string, { capabilities: string[]; checkout?: number; barrier?: boolean }>;
+  peers: Array<{ instanceId: string; status: string; capabilities: string[] }>;
+  paths: string[];
+  migrations: string[];
+  outbound: string[];
+  directoryFrames: number;
+  peerStatusListeners: number;
+};
+
+it.skipIf(process.platform === "win32")("keeps the paired four-node topology on PWF3 after reconnects and process replacement", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "pwf3-four-node-")));
+  const bundle = join(root, "bundle");
+  const owners = new Map<Name, Driver>();
+  onTestFinished(async () => {
+    try {
+      for (const result of await Promise.allSettled([...owners.values()].map(owner => owner.close()))) {
+        if (result.status === "rejected") throw result.reason;
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+  const guard = await buildOwnerFixture(bundle, "headless", 'export { getAppOverlayStore } from "../state/app-state";');
+  const work = (name: Name) => join(root, name, "workspace");
+  const pwrHome = (name: Name) => join(root, name, "pwragent");
+  const profileConfig = (name: Name) => join(pwrHome(name), "profiles/t/config.toml");
+  const initRepository = (cwd: string) => execFileSync("git", ["init", "--quiet"], { cwd });
+  for (const name of names) {
+    const home = join(root, name);
+    for (const dir of ["workspace", "fixture", "codex", "pwragent/profiles/t", "downloads"]) mkdirSync(join(home, dir), { recursive: true });
+    initRepository(work(name));
+    writeFileSync(join(home, "fixture-shell"), '#!/bin/sh\nif [ "$1" = "-ilc" ]; then exec /bin/sh -c "$2"; fi\nexec /bin/sh\n', { mode: 0o700 });
+    writeFileSync(profileConfig(name), `[onboarding]
+completed = false
+
+[outpost]
+federation_role = "full"
+
+[federation]
+mode = "${name === "A" ? "gateway" : name === "C" ? "dual" : "client"}"
+protocol_mode = "legacy"
+listen_host = "127.0.0.1"
+listen_port = 0
+instance_label = "${name}"
+cloudflare_gateway_enabled = false
+allow_remote_shells = true
+allow_port_forwarding = true
+allow_file_push = true
+allow_file_pull = true
+file_push_directory = ${JSON.stringify(join(home, "downloads"))}
+`);
+  }
+  async function start(name: Name) {
+    const home = join(root, name);
+    const child = fork(join(import.meta.dirname, "fixtures/pwf3-topology-driver.cjs"), [bundle], {
+      cwd: work(name),
+      env: { ...process.env, PWRAGENT_HOME: pwrHome(name), PWRAGENT_PROFILE: "t", PWRAGENT_CODEX_COMMAND: process.execPath,
+        PWRAGENT_TEST_DATA: join(home, "fixture"), PWRAGENT_CODEX_HOME: join(home, "codex"), CODEX_HOME: join(home, "codex"),
+        CLAUDE_CONFIG_DIR: join(home, "claude"), PWRAGENT_OUTPOST_FEDERATION_ROLE: "full",
+        XDG_CONFIG_HOME: join(home, "xdg/config"), XDG_STATE_HOME: join(home, "xdg/state"), SHELL: join(home, "fixture-shell") },
+      execArgv: ["--require", guard], stdio: ["ignore", "pipe", "pipe", "ipc"],
+    });
+    const owner = await connectOwnerDriver(child);
+    owners.set(name, owner);
+  }
+  const call = <T>(name: Name, method: string, params?: unknown) => owners.get(name)!.call<T>(method, params);
+  const state = (name: Name) => call<NodeState>(name, "state");
+  const wait = (assertion: () => Promise<void>) => vi.waitFor(assertion, { timeout: 6000, interval: 25 });
+  async function replace(name: Name, port?: string, protocol?: "auto" | "force_legacy") {
+    await owners.get(name)!.close();
+    const file = profileConfig(name);
+    let config = readFileSync(file, "utf8");
+    if (port) config = config.replace(/^listen_port = \d+$/m, `listen_port = ${port}`);
+    if (protocol) config = config.replace(/^protocol_mode = "[^"]+"$/m, `protocol_mode = "${protocol}"`);
+    writeFileSync(file, config);
+    await start(name);
+  }
+  await Promise.all(names.map(start));
+  const ids = Object.fromEntries(await Promise.all(names.map(async name => [name, (await state(name)).instanceId]))) as Record<Name, string>;
+  const upstream = { B: "A", C: "A", D: "C" } as const;
+  await wait(async () => {
+    for (const name of ["A", "C"] as const) expect((await state(name)).listenUrl).toMatch(/^ws:\/\/127\.0\.0\.1:\d+$/);
+  });
+  const { invite: clientInvite } = await call<{ invite: string }>("A", "invite");
+  await call("B", "pair", clientInvite);
+  const { invite: relayInvite } = await call<{ invite: string }>("A", "invite");
+  await call("C", "pair", relayInvite);
+  const { invite: edgeInvite } = await call<{ invite: string }>("C", "invite");
+  await call("D", "pair", edgeInvite);
+  const ports = {
+    A: new URL((await state("A")).listenUrl!).port,
+    C: new URL((await state("C")).listenUrl!).port,
+  };
+  async function converges(phase: string) {
+    await wait(async () => {
+      for (const name of names) {
+        const { peers, direct, outbound, upstream: currentUpstream } = await state(name);
+        expect(outbound).toEqual([]);
+        expect(peers.filter(peer => peer.status === "connected").map(peer => names.find(other => ids[other] === peer.instanceId)).sort(), `${phase}: ${name}`)
+          .toEqual(names.filter(other => other !== name));
+        const adjacent = { A: [ids.B, ids.C], B: [ids.A], C: [ids.A, ids.D], D: [ids.C] };
+        expect(Object.keys(direct).sort(), name).toEqual(adjacent[name].sort());
+        expect(currentUpstream, name).toBe(name === "A" ? undefined : ids[upstream[name]]);
+      }
+    });
+  }
+  await converges("legacy pairing");
+  // A loopback invite names the listener's root. Other legacy deployments
+  // advertise a custom WebSocket path. Later assertions allow only v3.
+  expect(new Set((await state("A")).paths)).toEqual(new Set(["/"]));
+  expect(new Set((await state("C")).paths)).toEqual(new Set(["/"]));
+  const directoryCapabilities = async () => Object.fromEntries(await Promise.all(names.map(async name => [name,
+    Object.fromEntries((await state(name)).peers.map(peer => [peer.instanceId,
+      peer.capabilities.filter(capability => capability !== "pwf3_ready_v1").sort()])),
+  ])));
+  const legacyCapabilities = await directoryCapabilities();
+  const backend = <T>(viewer: Name, owner: Name, method: string, params: unknown) =>
+    call<T>(viewer, "backend", { id: ids[owner], method, params });
+  const routes = [["B", "A"], ["A", "B"], ["C", "A"], ["A", "C"], ["D", "C"], ["C", "D"],
+    ["D", "A"], ["A", "D"], ["B", "D"], ["D", "B"]] as const;
+
+  async function exerciseTurns(phase: string) {
+    for (const [viewer, owner] of routes) {
+      const { threadId } = await backend<{ threadId: string }>(viewer, owner, "startThread", {
+        backend: "codex", cwd: work(owner), executionMode: "auto",
+      });
+      const ref = { threadId, backend: "codex" };
+      const suffix = `${phase}-${viewer}-${owner}`;
+      const { turnId } = await backend<{ turnId: string }>(viewer, owner, "startTurn", {
+        ...ref, queueEntryId: suffix, input: [{ type: "text", text: suffix }],
+      });
+      expect(turnId).toBeTruthy();
+      // Use the provider fixture's saved turn as the completion oracle. Each
+      // remote read then has a completed transcript to fetch from its owner.
+      await wait(async () => {
+        const file = join(root, owner, "fixture", "fixture-threads.json");
+        const threads = JSON.parse(readFileSync(file, "utf8")) as Record<string, { turns: Array<{ id: string; status: string }> }>;
+        expect(threads[threadId]?.turns.find(turn => turn.id === turnId)?.status, suffix).toBe("completed");
+      });
+      const read = await backend<{ replay: { lastAssistantMessage?: string } }>(viewer, owner, "readThread", ref);
+      expect(read.replay.lastAssistantMessage, suffix).toBe("Fixture result");
+      const detail = await backend<{ thread?: { id: string } }>(viewer, owner, "getNavigationSelectedDetail", { protocol: 2, ref });
+      expect(detail.thread?.id, suffix).toBe(threadId);
+      const projects = await backend<{ directories: Array<{ path: string; key: string }> }>(viewer, owner, "getProjectPage", {});
+      const directory = projects.directories.find(directory => directory.path === work(owner));
+      expect(directory, suffix).toBeDefined();
+      const page = await backend<{ entries: Array<{ row: { ref: { threadId: string } } }> }>(viewer, owner, "getNavigationQueryPage", {
+        protocol: 2, consumer: "remote-window", query: { kind: "directory", directoryKey: directory!.key },
+      });
+      expect(page.entries.map(entry => entry.row.ref.threadId), suffix).toContain(threadId);
+    }
+  }
+  await exerciseTurns("legacy");
+
+  async function exerciseThreadFeatures(viewer: Name, owner: Name) {
+    const remote = <T>(method: string, params: unknown) => backend<T>(viewer, owner, method, params);
+    const id = ids[owner];
+    const folder = join(work(owner), `workspace-${viewer}`);
+    mkdirSync(folder);
+    initRepository(folder);
+    const { threadId } = await remote<{ threadId: string }>("startThread", { backend: "codex", cwd: work(owner), executionMode: "auto" });
+    const ref = { threadId, backend: "codex" };
+    const nativeCollection = async (collection_id: Pwf3CollectionId, count: number) => {
+      const result = await call(viewer, "readCollection", { id, ref, request: { collection_id, page_limit: 25 } });
+      expect(result, `collection ${collection_id} on ${viewer} → ${owner}`).toMatchObject({ ok: true, count });
+    };
+    const native = Boolean((await state(viewer)).direct[id]);
+    await call(owner, "seedDetail", ref);
+    await expect(remote("attachDirectoryToThread", { ...ref, path: folder })).resolves.toMatchObject({ ok: true });
+    await wait(async () => {
+      const detail = await remote<{ workspaceDirectories?: Array<{ path: string }> }>("getNavigationSelectedDetail", {
+        protocol: 2, ref, includeWorkspaceConfiguration: true,
+      });
+      expect(detail.workspaceDirectories?.map(dir => dir.path)).toEqual(expect.arrayContaining([work(owner), folder]));
+    });
+    for (const [collection, item] of [["prs", { title: "Fixture pull request", number: 27 }],
+      ["subAgents", { monitorId: "fixture-monitor", status: "success" }],
+      ["permissionTransitionLog", { id: "fixture-transition", status: "applied" }]] as const) {
+      await expect(remote("getNavigationSelectedDetail", { protocol: 2, ref, collection: { name: collection } }))
+        .resolves.toMatchObject({ collectionPage: { complete: true, values: { [collection]: [expect.objectContaining(item)] } } });
+    }
+    const title = `PWF3 fixture ${viewer} ${owner}`;
+    await remote("renameThread", { ...ref, name: title });
+    await wait(async () => {
+      const search = await remote<{ threads: Array<{ id: string }> }>("searchFederatedThreads", { query: title, limit: 20 });
+      expect(search.threads.map(thread => thread.id)).toContain(threadId);
+    });
+
+    await call(viewer, "subscribe", { id, ref });
+    await wait(async () => expect(await call(viewer, "subscribed", id), `${viewer} → ${owner}`).toBe(true));
+    const { turnId } = await remote<{ turnId: string }>("startTurn", { ...ref, input: [{ type: "text", text: "pwf3-stream-hold" }] });
+    const seen: unknown[] = [];
+    await wait(async () => {
+      seen.push(...await call<unknown[]>(viewer, "events"));
+      expect(seen).toContainEqual(expect.objectContaining({ notification: expect.objectContaining({
+        method: "item/agentMessage/delta", params: expect.objectContaining({ threadId, delta: "Fixture streaming delta" }),
+      }) }));
+    });
+    await expect(remote("steerTurn", { ...ref, expectedTurnId: turnId, requestId: `steer-${threadId}`,
+      input: [{ type: "text", text: "fixture guidance" }] })).resolves.toMatchObject({ turnId });
+    const queueEntryId = `queue-${threadId}`;
+    await expect(remote("startTurn", { ...ref, queueEntryId, input: [{ type: "text", text: "queued fixture" }] }))
+      .resolves.toMatchObject({ queueStatus: "queued", queueEntryId });
+    await expect(remote("getNavigationQueueProjection", { protocol: 2, ref }))
+      .resolves.toMatchObject({ entries: [expect.objectContaining({ queueEntryId })] });
+    if (native) await nativeCollection(Pwf3CollectionId.THREAD_QUEUE, 1);
+    const attention = await remote<{ entries: Array<{ row: { ref: { threadId: string } } }> }>("getNavigationQueryPage", {
+      protocol: 2, consumer: "remote-window", query: { kind: "lens", lens: "attention" },
+    });
+    expect(attention.entries.map(entry => entry.row.ref.threadId)).toContain(threadId);
+    await expect(remote("interruptTurn", { ...ref, turnId })).resolves.toMatchObject({ turnId });
+    await wait(async () => {
+      seen.push(...await call<unknown[]>(viewer, "events"));
+      expect(seen).toContainEqual(expect.objectContaining({ notification: expect.objectContaining({
+        method: "turn/completed", params: expect.objectContaining({ threadId, turn: expect.objectContaining({ id: turnId, status: "interrupted" }) }),
+      }) }));
+      expect(seen).toContainEqual(expect.objectContaining({ notification: expect.objectContaining({
+        method: "turn/completed", params: expect.objectContaining({ threadId, turn: expect.objectContaining({ status: "completed" }) }),
+      }) }));
+    });
+    await call(viewer, "unsubscribe");
+
+    const action = await remote<{ action: { id: string } }>("createScheduledThreadAction", { ...ref, kind: "turn",
+      scheduledFor: Date.now() + 60 * 60_000, displayText: "Scheduled fixture", manualReleaseRequired: true,
+      turn: { input: [{ type: "text", text: "Scheduled fixture" }] } });
+    await expect(remote("listScheduledThreadActions", { ...ref, projectionProtocol: 2 })).resolves.toMatchObject({ actions: [action.action] });
+    if (native) await nativeCollection(Pwf3CollectionId.SCHEDULED_ACTIONS, 1);
+    await remote("cancelScheduledThreadAction", { id: action.action.id });
+
+    const todo = (operation: string, params: unknown) => call(viewer, "todo", { id, operation, params });
+    await todo("raisePlan", { ...ref, title: "Fixture to-do", items: ["Verify owner projection"] });
+    await expect(todo("listTodos", { ...ref, status: "all" })).resolves.toMatchObject({
+      todos: [expect.objectContaining({ title: "Plan: Fixture to-do" })],
+    });
+    const parent = await remote<{ threadId: string }>("startThread", { backend: "codex", cwd: work(owner) });
+    await expect(remote("setThreadParent", { ...ref, parentThreadId: parent.threadId, parentThreadBackend: "codex" }))
+      .resolves.toMatchObject({ parentThreadId: parent.threadId });
+    await remote("manageThreadDependencies", { ...ref, action: "create", conditions: [
+      { backend: "codex", threadId: parent.threadId, when: "marked_done" },
+    ], continuation: "Read the completed fixture prerequisite", deliver: "operator", mode: "all" });
+    await expect(remote("manageThreadDependencies", { ...ref, action: "list" })).resolves.toMatchObject({
+      dependencies: [expect.objectContaining({ mode: "all" })],
+    });
+    if (native) {
+      for (const [collection_id, count] of [[Pwf3CollectionId.WORKSPACE_DIRS, 2], [Pwf3CollectionId.THREAD_TODOS, 1],
+        [Pwf3CollectionId.THREAD_DEPENDENCIES, 1], [Pwf3CollectionId.THREAD_SUBAGENTS, 1], [Pwf3CollectionId.THREAD_PRS, 1],
+        [Pwf3CollectionId.THREAD_AUDIT_LOGS, 1]] as const) {
+        await nativeCollection(collection_id, count);
+      }
+    }
+    await remote("markThreadSeen", ref);
+    await wait(async () => expect((await remote<{ turnId?: string }>("resolveActiveTurn", ref)).turnId).toBeUndefined());
+    await remote("archiveThread", ref);
+    await wait(async () => {
+      await expect(remote("getNavigationSelectedDetail", { protocol: 2, ref })).resolves.toMatchObject({ identity: "archived" });
+    });
+    return ref;
+  }
+
+  async function exerciseBinary(viewer: Name, owner: Name) {
+    const id = ids[owner];
+    const { threadId } = await backend<{ threadId: string }>(viewer, owner, "startThread", {
+      backend: "codex", cwd: work(owner), executionMode: "auto",
+    });
+    const ref = { threadId, backend: "codex" };
+    const terminal = <T>(operation: string, params: unknown) => call<T>(viewer, "pty", { id, operation, params });
+    const { sessionId } = await terminal<{ sessionId: string }>("open", { ...ref, cols: 80, rows: 25 });
+    try {
+      await terminal("resize", { sessionId, cols: 71, rows: 19 });
+      await terminal("input", { sessionId, dataBase64: Buffer.from("printf 'fixture-%s\\n' '雪'; stty size\r").toString("base64") });
+      let output = "";
+      await wait(async () => {
+        for (const event of await call<Array<{ kind: string; params: { sessionId: string; dataBase64?: string } }>>(viewer, "terminalEvents")) {
+          if (event.kind === "output" && event.params.sessionId === sessionId && event.params.dataBase64) {
+            output += Buffer.from(event.params.dataBase64, "base64").toString("utf8");
+          }
+        }
+        expect(output).toContain("fixture-雪");
+        expect(output).toContain("19 71");
+      });
+    } finally {
+      await terminal("close", { sessionId });
+    }
+    const service = await call<{ serviceId: string; port: number }>(owner, "echo", ref);
+    if ((await state(viewer)).direct[id]) {
+      await expect(call(viewer, "rawTcp", { id, ref, service })).resolves.toBe("000180ff");
+    }
+    const view = { ...ref, instanceId: id, viewId: "fixture-view" };
+    await expect(call(viewer, "service", { ...view, action: "watch" })).resolves.toMatchObject({ services: [service] });
+    try {
+      const forwarded = await call<{ forwards: Array<{ localPort: number }> }>(viewer, "service", {
+        ...view, action: "connect", serviceId: service.serviceId,
+      });
+      const bytes = Buffer.from([0, 1, 0x80, 0xff]);
+      const socket = createConnection(forwarded.forwards[0].localPort, "127.0.0.1");
+      try {
+        await expect(new Promise<Buffer>((resolve, reject) => {
+          const data: Buffer[] = [];
+          socket.on("data", chunk => {
+            data.push(chunk);
+            const total = Buffer.concat(data);
+            if (total.length >= bytes.length) resolve(total);
+          });
+          socket.once("error", reject);
+          socket.setTimeout(4000, () => reject(new Error("Forwarded TCP echo timed out")));
+          socket.write(bytes);
+        })).resolves.toEqual(bytes);
+      } finally {
+        socket.destroy();
+      }
+    } finally {
+      await call(viewer, "service", { ...view, action: "leave" });
+    }
+
+    const markdown = join(work(owner), `read-${viewer}.md`);
+    writeFileSync(markdown, "# Fixture file from the owner\n");
+    await expect(call(viewer, "pull", { id, params: { path: markdown, thread: ref } })).resolves.toMatchObject({
+      content: "# Fixture file from the owner\n",
+    });
+    const name = `payload-${viewer}-${owner}.bin`;
+    const source = join(work(viewer), name);
+    const bytes = Buffer.alloc(2_300_000, 0xa5);
+    writeFileSync(source, bytes);
+    const disconnectAtCheckpoint = viewer === "B" && owner === "A";
+    const listenersBefore = (await state(viewer)).peerStatusListeners;
+    const transfer = await call<{ path: string; sha256: string; sizeBytes: number; dropped: boolean; resumedFromBytes?: number }>(viewer, "push", {
+      id, source, name, disconnectAtCheckpoint,
+    });
+    expect(transfer).toMatchObject({ sha256: createHash("sha256").update(bytes).digest("hex"), sizeBytes: bytes.length });
+    if (disconnectAtCheckpoint) expect(transfer).toMatchObject({ dropped: true, resumedFromBytes: 1024 * 1024 });
+    expect((await state(viewer)).peerStatusListeners).toBe(listenersBefore);
+    expect(readFileSync(transfer.path).equals(bytes)).toBe(true);
+    const { turnId } = await backend<{ turnId: string }>(viewer, owner, "startTurn", { ...ref,
+      input: [{ type: "text", text: "Fixture attachment" }, { type: "localFile", path: source, name }] });
+    expect(turnId).toBeTruthy();
+    const staged = readFileSync(join(pwrHome(owner), "profiles/t/state/federation-turn-inputs", ids[viewer], transfer.sha256, name));
+    expect(staged.equals(bytes)).toBe(true);
+    const audit = await call<{ events: unknown[] }>(owner, "audit");
+    expect(audit.events).toContainEqual(expect.objectContaining({ peerId: ids[viewer], sessionId }));
+    return ref;
+  }
+
+  // B and D are upgraded before their gateways. C remains a legacy client
+  // when A is upgraded, covering both mixed-mode directions.
+  await call("B", "upgrade");
+  await call("D", "upgrade");
+  expect((await state("B")).pwf3).toBeUndefined();
+  expect((await state("D")).pwf3).toBeUndefined();
+  await replace("A", ports.A, "auto");
+  await wait(async () => expect((await state("A")).listenUrl).toBe(`ws://127.0.0.1:${ports.A}`));
+  await call("B", "retry", ids.A);
+  await wait(async () => expect((await state("B")).pwf3).toBe(ids.A));
+  expect((await state("C")).pwf3).toBeUndefined();
+  await replace("C", ports.C, "auto");
+  await wait(async () => expect((await state("C")).listenUrl).toBe(`ws://127.0.0.1:${ports.C}`));
+  await call("D", "retry", ids.C);
+  for (const name of ["B", "C", "D"] as const) {
+    await wait(async () => {
+      const { pwf3, error, endpoint } = await state(name);
+      const gateway = await state(upstream[name]);
+      expect(pwf3, `${name} ${endpoint}: ${error ?? "no connection error"} (listener ${gateway.listenUrl}, ${gateway.paths.join(", ")}, ${gateway.migrations.length} migrations)`).toBe(ids[upstream[name]]);
+    });
+  }
+  await converges("migration");
+  await wait(async () => expect(await directoryCapabilities()).toEqual(legacyCapabilities));
+  expect((await state("A")).migrations.sort()).toEqual([ids.B, ids.C].sort());
+  expect((await state("C")).migrations).toEqual([ids.D]);
+  await exerciseTurns("pwf3");
+  for (const name of ["B", "C", "D"] as const) {
+    await expect(call(name, "readCollection", { id: ids[upstream[name]],
+      request: { collection_id: Pwf3CollectionId.PEER_DIRECTORY, scope_params: null, page_limit: 25 } }))
+      .resolves.toMatchObject({ ok: true });
+  }
+  for (const [viewer, owner] of routes) await exerciseThreadFeatures(viewer, owner);
+  const ptyRef = await exerciseBinary("B", "A");
+  for (const [viewer, owner] of routes.slice(1)) await exerciseBinary(viewer, owner);
+  const { threadId: durableThreadId } = await backend<{ threadId: string }>("D", "A", "startThread", {
+    backend: "codex", cwd: work("A"), executionMode: "auto",
+  });
+  const submission: SubmitDurableTurnRequest = {
+    clientRequest: { version: 1, id: "61d449db-b067-4e51-a408-a5a9763767db", createdAt: Date.now(), payloadHash: "" },
+    request: { backend: "codex", threadId: durableThreadId, input: [{ type: "text", text: "Durable fixture" }] },
+  };
+  submission.clientRequest.payloadHash = createHash("sha256").update(canonicalDurableTurnRequest(ids.A, submission)).digest("hex");
+  const receipt = await backend<DurableTurnReceipt>("D", "A", "submitTurnRequest", submission);
+  const receiptKey = { id: receipt.id, threadId: durableThreadId, backend: "codex" };
+  await wait(async () => {
+    await expect(backend("D", "A", "getTurnRequest", receiptKey)).resolves.toMatchObject({ state: "completed" });
+  });
+
+  const pty = <T>(operation: string, params: unknown) => call<T>("B", "pty", { id: ids.A, operation, params });
+  const geometry = { ...ptyRef, cols: 80, rows: 25 };
+  const { sessionId: graceSession } = await pty<{ sessionId: string }>("open", geometry);
+  const before = (await state("A")).paths.length;
+  await call("B", "disconnect");
+  await wait(async () => expect((await state("B")).pwf3).toBeUndefined());
+  await call("B", "retry", ids.A);
+  await wait(async () => expect((await state("A")).paths.slice(before)).toEqual(["/v3/fed/ws"]));
+  await converges("B reconnect");
+  await expect(pty("snapshot", { sessionId: graceSession })).resolves.toMatchObject({ sessionId: graceSession, status: "running" });
+  await pty("input", { sessionId: graceSession, dataBase64: Buffer.from("printf 'after-%s\\n' 'reconnect'\r").toString("base64") });
+  let graceOutput = "";
+  await wait(async () => {
+    for (const event of await call<Array<{ kind: string; params: { sessionId: string; dataBase64?: string } }>>("B", "terminalEvents")) {
+      if (event.kind === "output" && event.params.sessionId === graceSession && event.params.dataBase64) {
+        graceOutput += Buffer.from(event.params.dataBase64, "base64").toString("utf8");
+      }
+    }
+    expect(graceOutput).toContain("after-reconnect");
+  });
+  await pty("close", { sessionId: graceSession });
+  expect((await state("A")).migrations.sort()).toEqual([ids.B, ids.C].sort());
+
+  // Replace C while D stays online, then replace A while B and C stay online.
+  // This also exercises restoration of D's route across each failure boundary.
+  await replace("C", ports.C);
+  await wait(async () => expect((await state("C")).listenUrl).toBe(`ws://127.0.0.1:${ports.C}`));
+  await call("D", "retry", ids.C);
+  await converges("C replacement");
+  expect((await state("C")).paths).toEqual(["/v3/fed/ws"]);
+  const cBeforeA = (await state("C")).paths.length;
+  await replace("A", ports.A);
+  await wait(async () => expect((await state("A")).listenUrl).toBe(`ws://127.0.0.1:${ports.A}`));
+  await call("B", "retry", ids.A);
+  await call("C", "retry", ids.A);
+  await converges("A replacement");
+  expect((await state("A")).paths).toEqual(["/v3/fed/ws", "/v3/fed/ws"]);
+  expect((await state("C")).paths).toHaveLength(cBeforeA);
+
+  await Promise.all(names.map(name => owners.get(name)!.close()));
+  await start("A");
+  await start("C");
+  await Promise.all([start("B"), start("D")]);
+  await converges("full process replacement");
+  await wait(async () => expect(await directoryCapabilities()).toEqual(legacyCapabilities));
+  for (const name of ["B", "C", "D"] as const) expect((await state(name)).pwf3).toBe(ids[upstream[name]]);
+  for (const [gateway, peerCount] of [["A", 2], ["C", 1]] as const) {
+    const snapshot = await state(gateway);
+    expect(snapshot.paths).toEqual(Array.from({ length: peerCount }, () => "/v3/fed/ws"));
+    expect(snapshot.migrations).toEqual([]);
+    for (const direct of Object.values(snapshot.direct)) expect(direct).toMatchObject({ checkout: 2, barrier: true });
+  }
+  await expect(backend("D", "A", "submitTurnRequest", submission)).resolves.toMatchObject({
+    state: "completed", queueEntryId: receipt.queueEntryId, acceptedAt: receipt.acceptedAt,
+  });
+  const quiet = await Promise.all(names.map(async name => (await state(name)).directoryFrames));
+  await exerciseTurns("restarted");
+  expect(await Promise.all(names.map(async name => (await state(name)).directoryFrames))).toEqual(quiet);
+
+  const beforeRollback = (await state("C")).paths.length;
+  await replace("D", undefined, "force_legacy");
+  await converges("explicit rollback");
+  expect((await state("D")).pwf3).toBeUndefined();
+  expect((await state("C")).paths.slice(beforeRollback)).toEqual(["/"]);
+  await replace("D", undefined, "auto");
+  await converges("return to auto after rollback");
+  expect((await state("D")).pwf3).toBe(ids.C);
+  expect((await state("C")).paths.slice(beforeRollback)).toEqual(["/", "/v3/fed/ws"]);
+  expect((await state("C")).migrations).toEqual([]);
+}, 45_000);

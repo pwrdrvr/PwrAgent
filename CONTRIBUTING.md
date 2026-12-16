@@ -408,7 +408,7 @@ Screenshots" in [apps/desktop/docs/screenshots.md](apps/desktop/docs/screenshots
 
 | Doc | What it covers |
 |---|---|
-| [docs.pwragent.ai](https://docs.pwragent.ai) | Operator reference — per-platform setup, the streaming-responses tradeoff, the webhook security note, settings reference. |
+| [Operator docs](https://pwragent.ai/docs/) | Per-platform setup, the streaming-responses tradeoff, the webhook security note, and the settings reference. |
 | [pwragent.ai](https://pwragent.ai) | Product site. |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Process model, storage layers, messaging layer summary, dependency boundaries, workspace map. |
 | [AGENTS.md](AGENTS.md) | Load-bearing architecture, runtime, testing, and release guidance. |

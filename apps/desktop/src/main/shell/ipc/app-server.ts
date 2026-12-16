@@ -2,8 +2,9 @@ import { readRetainedTranscriptAudio } from "../../app-server/transcript-audio";
 import type { FactoryAdmission } from "@pwragent/owner-core/factory-admission";
 import { LiveCollections } from "../../app-server/pwf3-live-collections";
 import { localAttentionOrder } from "../../app-server/pwf3-attention-order";
+import { readPwf3DetailPage, readPwf3Queue, readPwf3Scheduled } from "../../app-server/pwf3-owner-projections";
 import { localThreadTodoOperations } from "../../thread-todos/thread-todo-operations";
-import { readCollectionIpc } from "../../app-server/pwf3-collection-ipc";
+import { readCollectionIpc, readRemoteCollectionIpc } from "../../app-server/pwf3-collection-ipc";
 import { NavigationWindowPageDeltas } from "../../app-server/navigation-window-page-deltas";
 import { isAppServerBackendKind, type NavigationQueryPage } from "@pwragent/shared/contracts/navigation";
 import type { SetTranscriptForgeReferencesRequest, TranscriptForgeReferenceStatuses } from "@pwragent/shared/contracts/forge-references";
@@ -1016,6 +1017,9 @@ export function registerAppServerIpcHandlers(
   });
   const collections = new LiveCollections({
     attentionOrder: localAttentionOrder,
+    detailPage: readPwf3DetailPage,
+    queue: readPwf3Queue,
+    scheduled: readPwf3Scheduled,
     index: () => loadLocalNavigationQueryIndex({ callerReason: "collection.read", reuseSettledLive: true }),
     todos: async thread => (await localThreadTodoOperations.listTodos({
       backend: thread.source, threadId: thread.id, status: "all",
@@ -1030,8 +1034,9 @@ export function registerAppServerIpcHandlers(
   });
   ipcMain.removeHandler("pwf3:collection.read");
   ipcMain.handle("pwf3:collection.read", async (event, bytes: Uint8Array) => {
-    if (federationWindowTargetForWebContents(event.sender)) {
-      return navigationIpcFailure({ code: WireErrorCode.ERR_SCOPE_DENIED });
+    const target = federationWindowTargetForWebContents(event.sender);
+    if (target) {
+      return readRemoteCollectionIpc(bytes, request => getDesktopFederationRuntime().readPwf3Collection(target, request));
     }
     return readCollectionIpc(collections, getDesktopNavigationQueryPool(), bytes);
   });

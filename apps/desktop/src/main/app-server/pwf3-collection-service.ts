@@ -7,6 +7,46 @@ import { NavigationBaselineLruCache, baselineByteLimit } from "@pwragent/owner-c
 import { Pwf3CollectionService, type CollectionSnapshot, type CollectionSources } from "@pwragent/owner-core/pwf3-collection-service";
 import { Pwf3CollectionId as Id, type DetCbor } from "@pwragent/shared/contracts/pwf3";
 
+export const MAX_PWF3_PROJECTION_BYTES = 8 * 1024 * 1024;
+export const MAX_RETAINED_PWF3_PROJECTION_BYTES = 16 * 1024 * 1024;
+const MAX_RETAINED_PWF3_PROJECTIONS = 256;
+
+export type Pwf3CollectionProjection = CollectionSnapshot & { backingBytes: number };
+
+// A single byte budget across every authorized viewer and owner observation.
+// The per-viewer keys carry no backing and never share a peer's snapshot.
+const retainedProjections = new Map<symbol, Pwf3CollectionProjection>();
+let retainedBytes = 0;
+
+export function retainedPwf3ProjectionBytes() { return retainedBytes; }
+
+export function readRetainedProjection(key: symbol) {
+  const projection = retainedProjections.get(key);
+  if (projection) {
+    retainedProjections.delete(key);
+    retainedProjections.set(key, projection);
+  }
+  return projection;
+}
+
+export function retainProjection(key: symbol, projection: Pwf3CollectionProjection) {
+  if (projection.backingBytes > MAX_PWF3_PROJECTION_BYTES) throw new RangeError("Invalid collection backing size");
+  const previous = retainedProjections.get(key);
+  if (previous && previous.seq > projection.seq) return;
+  if (previous) {
+    retainedProjections.delete(key);
+    retainedBytes -= previous.backingBytes;
+  }
+  while (retainedProjections.size >= MAX_RETAINED_PWF3_PROJECTIONS
+    || retainedBytes + projection.backingBytes > MAX_RETAINED_PWF3_PROJECTION_BYTES) {
+    const [oldest, snapshot] = retainedProjections.entries().next().value!;
+    retainedProjections.delete(oldest);
+    retainedBytes -= snapshot.backingBytes;
+  }
+  retainedProjections.set(key, projection);
+  retainedBytes += projection.backingBytes;
+}
+
 // Page items start at depth 2. Delta inserts are nested one level deeper
 // inside [2, item]. Check only the extra depth constraint without encoding twice.
 function fitsInsert(item: DetCbor, depth = 3): boolean {
@@ -26,23 +66,28 @@ export function createCollectionService() {
 
 function projectRow(item: DetCbor) {
   try {
-    return { item, revision: revision(encodeCbor(item)) };
+    const bytes = encodeCbor(item);
+    return { item, revision: revision(bytes), backingBytes: bytes.length + 32 };
   } catch (error) {
     if (!(error instanceof CborSizeError)) throw error;
     // Retain only the unservable slot. The CBOR break byte cannot be a
     // standalone row, so this marker never aliases a servable revision.
-    return { oversized: true as const, revision: revision(Uint8Array.of(0xff)) };
+    return { oversized: true as const, revision: revision(Uint8Array.of(0xff)), backingBytes: 32 };
   }
 }
 
 // Build once per owner projection change. Read requests only visit the admitted window.
-export function projectCollection(items: readonly DetCbor[], seq: bigint, anchors?: ReadonlyMap<string, number>): CollectionSnapshot {
+export function projectCollection(items: readonly DetCbor[], seq: bigint, anchors?: ReadonlyMap<string, number>): Pwf3CollectionProjection {
   const rows = items.map(projectRow);
   const digest = createHash("sha256");
-  for (const row of rows) digest.update(row.revision);
+  let backingBytes = 64;
+  for (const row of rows) {
+    digest.update(row.revision);
+    backingBytes += row.backingBytes;
+  }
   return {
     revision: digest.digest(),
-    seq, length: rows.length, row: (index) => rows[index], anchor: (id) => anchors?.get(id),
+    seq, backingBytes, length: rows.length, row: (index) => rows[index], anchor: (id) => anchors?.get(id),
   };
 }
 

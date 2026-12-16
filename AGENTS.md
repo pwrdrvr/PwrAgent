@@ -8,7 +8,7 @@ Read the task-specific references below before doing the work they cover. They c
 - Before desktop application work, read [apps/desktop/AGENTS.md](apps/desktop/AGENTS.md).
 - Before renderer UI work, read [docs/design/desktop-style-guide.md](docs/design/desktop-style-guide.md); before color or theme work, read [docs/UI-THEME.md](docs/UI-THEME.md).
 - The [PwrAgent v2 design bundle](docs/design/pwragent-v2/) contains HTML, CSS, and JSX prototypes. Use it as a reference, not an exact copy; read its [SOURCE.md](docs/design/pwragent-v2/SOURCE.md) for history and usage policy.
-- Operator documentation belongs in [pwrdrvr/docs.pwragent.ai](https://github.com/pwrdrvr/docs.pwragent.ai): platform setup, streaming, webhooks, and Settings references. Keep contributor messaging documentation in [docs/](docs/).
+- Operator documentation belongs in [the `docs/` directory of pwrdrvr/pwragent.ai](https://github.com/pwrdrvr/pwragent.ai/tree/main/docs) and publishes at [pwragent.ai/docs](https://pwragent.ai/docs/). Look up the local checkout by repository name. Keep contributor messaging documentation in [docs/](docs/).
 - Treat `docs/brainstorms/`, `docs/plans/`, and `docs/solutions/` as historical records. Do not delete or rewrite them without explicit user authorization. Read one only for a specific provenance question or explicit document reference.
 - Default `rg` searches exclude those records through [`.rgignore`](.rgignore). Use `rg --no-ignore` or `rg -u` only when you need them.
 - Exclude `apps/desktop/.local/protocol-captures/` from broad searches; search it only for captured E2E protocol work.

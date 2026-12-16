@@ -111,7 +111,7 @@ export function folderCountLabel(count: number, truncated: boolean | undefined):
 }
 
 /**
- * What follows the project's name on a chip's card: " + docs.pwragent.ai",
+ * What follows the project's name on a chip's card: " + pwragent.ai",
  * then ", 2 more", or ", 14+ more" when the owner cut the list.
  */
 export function folderAside(

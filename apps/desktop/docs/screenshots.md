@@ -139,12 +139,12 @@ pnpm --filter @pwragent/desktop screenshot:readme
 That script skips the two `webp` tests (`--grep-invert webp`), so it never
 rewrites the release WebPs from the current checkout.
 
-For the **docs-site** screenshots (the `docs.pwragent.ai` site —
-Settings → Applications / Worktrees / Models panels, Settings →
-Messaging panels for each of the six platforms, and a Recents lens
-hero), the docs themselves live in a separate repo at
-[pwrdrvr/docs.pwragent.ai](https://github.com/pwrdrvr/docs.pwragent.ai)
-but the capture pipeline still lives here. The command is:
+The **docs-site** capture uses the desktop build in this repo to produce
+screenshots for the [operator docs](https://pwragent.ai/docs/). The docs
+source and screenshot assets are in
+[pwrdrvr/pwragent.ai](https://github.com/pwrdrvr/pwragent.ai). Locate the
+existing checkout by repository name and export `PWRAGENT_DOCS_SITE_REPO`
+with its root directory. Then run:
 
 ```bash
 pnpm --filter @pwragent/desktop screenshot:docs-site
@@ -152,13 +152,10 @@ pnpm --filter @pwragent/desktop screenshot:docs-site
 
 It runs the same `capture-window.swift` pipeline as the README
 screenshots and uses `PWRAGENT_DOCS_SITE_SCREENSHOT_CAPTURE=1` as
-its gate. PNGs are written into the **sibling docs.pwragent.ai
-checkout**'s `assets/screenshots/` directory — by default
-`~/github/docs.pwragent.ai/assets/screenshots/`, overridable via
-the `PWRAGENT_DOCS_SITE_REPO` environment variable when your
-checkout lives somewhere else. After the run, `cd` into that
-checkout to review + commit the captured PNGs. See the docs repo
-for its own SHOT_LIST tracking.
+its gate. PNGs are written to `assets/screenshots/` in the checkout.
+See the site repo's
+[docs-screenshots skill](https://github.com/pwrdrvr/pwragent.ai/blob/main/.agents/skills/docs-screenshots/SKILL.md)
+for publishing captures.
 
 ### Capturing under a non-default theme or density
 
@@ -338,13 +335,13 @@ Pieces, all under `apps/desktop/`:
 | `e2e/portfolio-screenshots.inspect.spec.ts` | The print set described under "Portfolio captures". Gated behind `PWRAGENT_PORTFOLIO_CAPTURE=1`; run with `pnpm screenshot:portfolio`. |
 | `e2e/fixtures/portfolio-screenshots.ts` | Worktrees, task plan, diffs, code review, pull request state and usage data for the print set, on top of the showcase fixture. |
 | `e2e/fixtures/showcase-screenshots.ts` | Invented data for the `webp` tests: Git checkouts and shell profile under a fixed fake HOME, the local replay fixture and Codex catalog, the federated machine's threads, and a fake signed-in Claude Code CLI. |
-| `e2e/docs-site-screenshots.inspect.spec.ts` | Tests producing PNGs for `docs.pwragent.ai` (Settings panels + per-provider Messaging panels + Recents hero + composer features + first-run onboarding wizard + live work rail). Gated behind `PWRAGENT_DOCS_SITE_SCREENSHOT_CAPTURE=1`. Output lands in the **sibling docs repo's** `assets/screenshots/` (default `~/github/docs.pwragent.ai/`, override with `PWRAGENT_DOCS_SITE_REPO`). |
+| `e2e/docs-site-screenshots.inspect.spec.ts` | Produces PNGs for the operator docs (Settings, Messaging, Recents, composer, onboarding, and live work rail). Gated behind `PWRAGENT_DOCS_SITE_SCREENSHOT_CAPTURE=1`. Output goes to `assets/screenshots/` under `PWRAGENT_DOCS_SITE_REPO`. |
 | `e2e/fixtures/readme-recents-hero/replay.fixture.json` | Hand-crafted populated thread list for the hero shot. Edit by hand to retune. |
 | `e2e/fixtures/readme-state-seeding.ts` | Direct sqlite/config seeders for messaging bindings, activity log entries, pairing tokens, and Telegram-enabled config. |
 | `e2e/fixtures/capture-window-placement.ts` | Shared `bringToFront` for both capture specs. Resolves the target window once (optionally by title substring, case-insensitively, matching `capture-window.swift --title=`), centers it on a Retina display so `screencapture` renders at 2x, then raises it and makes it the active app (`app.focus({ steal: true })`), waiting until focus holds for 2s so an app that takes focus back does so before the capture, not during it. `captureWhileFocused` wraps each capture: when `capture-window.swift` refuses an inactive window (exit 7), or a 1x capture (exit 6) while the run has a Retina display, it raises the window and captures again, up to 3 tries. Displays are probed on the first `bringToFront` of a run only. Exports the pure selection rule (`pickCaptureDisplay`, `centeredIn`, `overflowsWorkArea`) and the focus waits (`waitForSteadyFocus`, `captureWhileFocused`) so they can be tested. |
 | `e2e/fixtures/docs-site-state-seeding.ts` | All-providers-enabled `config.toml` seeder so the per-platform Settings → Messaging captures can scroll directly to each platform's section without driving the Enabled toggle in the UI. It also saves a Slack agent name (`PwrAgent - riley`), so the Slack capture shows Connect past its Name step instead of the suggestion built from the OS username of whoever runs it. |
 | `scripts/capture-window.swift` | Resolves the Electron window's CGWindowID and runs `screencapture -l <wid>`. Stages to a temp file and refuses (exit 6) to overwrite the destination with a sub-Retina capture, or with one it cannot decode to verify. Replaces atomically via `replaceItemAt`. Also refuses (exit 7) when the window's app is not the active app before or after the capture, since an inactive window comes out with grey traffic lights and a smaller shadow. Optional `--title=<substring>` for multi-window apps, `--pid=<owner-pid>` to match only that process's windows, `--allow-low-dpi` to bypass the scale check, `--no-shadow` to capture the window alone (`screencapture -o`); an unrecognized argument is an error (exit 2), not a silent no-op. |
-| `scripts/filter-noise-screenshots.mjs` | Post-capture cleanup. Iterates modified PNGs in the current repo (default: under `docs/assets/screenshots/` only) or another repo (via `--root <path>`, used by `screenshot:docs-site` against the sibling docs repo). Decodes HEAD and working-tree to TIFF via `sips`, SHA-256 compares. Identical → `git restore --source=HEAD --worktree`. Visually different → kept for review. Net-new PNGs (untracked) are left alone. |
+| `scripts/filter-noise-screenshots.mjs` | Post-capture cleanup for modified PNGs under `docs/assets/screenshots/` here or `assets/screenshots/` in the site checkout (`--root <path>`). Decodes HEAD and working-tree files to TIFF via `sips` and compares SHA-256 hashes. Pixel-identical PNGs are restored from HEAD. Visible changes and untracked files are kept for review. |
 | `scripts/render-indicator-overlay.swift` | Paints a numbered step-indicator pill onto a single PNG via Core Graphics + Core Text. |
 | `scripts/stitch-demo-gif.ts` | Reusable GIF stitcher. Annotates each frame via the indicator-overlay Swift helper, then encodes via two-pass ffmpeg `palettegen`/`paletteuse`. CLI: `--output`, `--frame-duration-ms`, `--no-indicator`, `--indicator-position top|bottom`. |
 

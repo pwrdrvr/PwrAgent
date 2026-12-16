@@ -4,7 +4,10 @@ import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import type { FederationBlobChunkEnvelope, FederationCapability, FederationPeerSummary } from "@pwragent/shared/contracts/federation";
 import { getDesktopNavigationQueryPool } from "../app-server/navigation-query-pool";
 import { LiveCollections } from "../app-server/pwf3-live-collections";
+import { localAttentionOrder } from "../app-server/pwf3-attention-order";
 import { loadLocalNavigationQueryIndex } from "../app-server/navigation-query-source";
+import { readPwf3DetailPage, readPwf3Queue, readPwf3Scheduled, type AuthorizedInventory } from "../app-server/pwf3-owner-projections";
+import { WireErrorCode } from "@pwragent/shared/contracts/pwf3";
 import { federationEnvelopeCodec, type FederationGatewayConnection } from "./federation-transport";
 import type { FederationServices } from "./federation-services";
 import type { FederationPtyService, FederationPtyOpenRequest, FederationRemotePtyOperations } from "./federation-pty-service";
@@ -19,8 +22,10 @@ type Tunnel = Awaited<ReturnType<FederationServices["openRaw"]>>;
 
 interface Host {
   originRoot: string;
-  resourceCheckoutProtocol(peer: string): 2 | undefined;
+  resourceCheckoutProtocol(peer: string, upstream: boolean): 2 | undefined;
   capabilities(peer: string, upstream: boolean): FederationCapability[] | undefined;
+  todos: AuthorizedInventory["todos"];
+  dependencies: (peer: string, thread: Parameters<AuthorizedInventory["dependencies"]>[0]) => ReturnType<AuthorizedInventory["dependencies"]>;
   commit(peer: string, envelope: FederationBlobChunkEnvelope): Promise<void>;
   connected(connection: FederationGatewayConnection): void;
   disconnected(connection: FederationGatewayConnection): void;
@@ -162,19 +167,43 @@ export function bindApplication(policy: ProductionPolicy, carrier: CarrierConfig
     // it out of the router, including all implicit relay and mutation rights.
     if ((callbacks && !capabilities) || session.signal.aborted) throw new Error("No authenticated application grant");
     const link = new EnvelopeLink(session, capabilities ?? [], callbacks ?? host.callbacks(peer), streams.blobs,
-      capabilities && host.resourceCheckoutProtocol(peer));
+      capabilities && host.resourceCheckoutProtocol(peer, !!callbacks));
     const inventory = () => capabilities ? host.directory(peer).map(entry) : [];
     const directory = new PeerDirectoryPublisher(BigInt(Date.now()));
+    const requireCapability = (capability: FederationCapability) => {
+      if (!host.full(peer) || !capabilities?.includes(capability)) {
+        throw Object.assign(new Error("Collection access denied"), { code: WireErrorCode.ERR_SCOPE_DENIED });
+      }
+    };
     const owner = new LiveCollections({
+      attentionOrder: localAttentionOrder,
       index: async signal => {
         signal.throwIfAborted();
-        if (!host.full(peer) || !capabilities?.includes("thread_navigation")) throw new Error("Navigation denied");
+        requireCapability("thread_navigation");
         return loadLocalNavigationQueryIndex({ callerReason: "pwf3-navigation", reuseSettledLive: true });
       },
       origin: (backend, id) => origins.get(backend, id),
       peers: inventory,
-      todos: async () => { throw new Error("Unsupported profile"); },
-      dependencies: async () => { throw new Error("Unsupported profile"); },
+      todos: thread => {
+        requireCapability("thread_detail");
+        return host.todos(thread);
+      },
+      dependencies: thread => {
+        requireCapability("turn_control");
+        return host.dependencies(peer, thread);
+      },
+      detailPage: (thread, name, cursor, signal) => {
+        requireCapability("thread_detail");
+        return readPwf3DetailPage(thread, name, cursor, signal);
+      },
+      queue: thread => {
+        requireCapability("thread_detail");
+        return readPwf3Queue(thread);
+      },
+      scheduled: (thread, signal) => {
+        requireCapability("scheduled_actions");
+        return readPwf3Scheduled(thread, signal);
+      },
     });
     const navigation = new Pwf3NavigationBridge(session, getDesktopNavigationQueryPool(), owner,
       () => session.allocateRpcId(), directory);

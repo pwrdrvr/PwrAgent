@@ -2,7 +2,7 @@ import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized
 import type { MessagingChannelKind } from "@pwragent/shared/contracts/messaging";
 
 export const PWRAGENT_HOMEPAGE_URL = "https://pwragent.ai";
-export const PWRAGENT_DOCUMENTATION_URL = "https://docs.pwragent.ai";
+export const PWRAGENT_DOCUMENTATION_URL = "https://pwragent.ai/docs/";
 
 export type AppBuildIdentity =
   | { kind: "packaged" }
