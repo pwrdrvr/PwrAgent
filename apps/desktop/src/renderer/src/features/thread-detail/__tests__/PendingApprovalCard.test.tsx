@@ -632,3 +632,73 @@ describe("PendingApprovalCard", () => {
     expect(within(facts).getByText("allowed")).toBeInTheDocument();
   });
 });
+
+describe("PendingApprovalCard sub-agent attribution", () => {
+  function workerRequest(subAgent: unknown): AppServerPendingRequestNotification {
+    return {
+      method: "item/commandExecution/requestApproval",
+      params: {
+        threadId: "parent-thread",
+        requestId: "worker-req",
+        command: "cargo test -p indexer",
+        cwd: "/repo/indexer",
+        // Arrives over IPC or Federation: the card must survive any shape.
+        subAgent: subAgent as never,
+      },
+    };
+  }
+
+  it("names a Codex worker, opens its transcript, and answers on the parent's request", () => {
+    const request = workerRequest({
+      kind: "codex-native", threadId: "worker-thread-0042", label: "Ramanujan", role: "explorer",
+    });
+    const actions = buildPendingRequestActions(request);
+    const onRespond = vi.fn<(action: PendingRequestAction) => void>();
+    const openSubAgentTranscriptWindow = vi.fn(async () => ({ opened: true as const }));
+    render(
+      <PendingApprovalCard
+        actions={actions}
+        context={buildPendingRequestApprovalContext(request, {})}
+        desktopApi={{ openSubAgentTranscriptWindow }}
+        request={request}
+        onRespond={onRespond}
+      />,
+    );
+    const card = screen.getByRole("group", { name: "Pending approval" });
+    expect(within(card).getByText("Asked by sub-agent")).toBeInTheDocument();
+    expect(within(card).getByText("Ramanujan")).toBeInTheDocument();
+    expect(within(card).getByText("explorer")).toBeInTheDocument();
+
+    fireEvent.click(within(card).getByRole("button", { name: "Open sub-agent Ramanujan" }));
+    expect(openSubAgentTranscriptWindow).toHaveBeenCalledWith({
+      backend: "codex", threadId: "worker-thread-0042", title: "Ramanujan",
+    });
+    expect(onRespond).not.toHaveBeenCalled();
+
+    // Approve and Deny answer the request the card shows; routing back to the
+    // worker happens in main by request id.
+    for (const decision of ["accept", "decline"] as const) {
+      const action = actions.find((entry) => entry.decision === decision)!;
+      fireEvent.click(within(card).getByRole("button", { name: action.label }));
+      expect(onRespond).toHaveBeenLastCalledWith(action);
+    }
+  });
+
+  it("names a Claude sub-agent without a transcript button", () => {
+    renderApprovalCard(workerRequest({ kind: "claude", label: "Survey the API surface", role: "Explore" }));
+    const card = screen.getByRole("group", { name: "Pending approval" });
+    expect(within(card).getByText("Survey the API surface")).toBeInTheDocument();
+    expect(within(card).queryByRole("button", { name: /Open sub-agent/u })).not.toBeInTheDocument();
+  });
+
+  it("says a sub-agent asked even when nothing names it, and ignores a malformed origin", () => {
+    renderApprovalCard(workerRequest({ kind: "claude" }));
+    expect(screen.getByText("Asked by a sub-agent")).toBeInTheDocument();
+    cleanup();
+    renderApprovalCard(workerRequest({ kind: "handoff", label: "Not a sub-agent" }));
+    expect(screen.queryByText(/Asked by/u)).not.toBeInTheDocument();
+    cleanup();
+    renderApprovalCard(workerRequest(undefined));
+    expect(screen.queryByText(/Asked by/u)).not.toBeInTheDocument();
+  });
+});

@@ -1,4 +1,9 @@
-import type { AppServerPendingRequestNotification } from "@pwragent/shared/contracts/normalized-app-server";
+import type {
+  AppServerPendingRequestNotification,
+  PendingRequestSubAgentOrigin,
+} from "@pwragent/shared/contracts/normalized-app-server";
+import { readPendingRequestSubAgent } from "@pwragent/shared/pending-request-response";
+import { shortSubAgentThreadId } from "@pwragent/shared/subagent-kind";
 import {
   extractPendingRequestApprovalWarnings,
   formatApprovalPath,
@@ -42,6 +47,15 @@ export type PendingApprovalActionPresentation = {
   detail?: string;
 };
 
+/** Which sub-agent asked, for a request that waits on the thread that owns it. */
+export type PendingApprovalSubAgent = {
+  /** The worker's nickname or the sub-agent's task; absent when nothing names it. */
+  name?: string;
+  role?: string;
+  /** A readable worker transcript; Claude sub-agents have none. */
+  transcript?: { threadId: string; title: string };
+};
+
 export type PendingApprovalViewModel = {
   kind: PendingApprovalKind;
   title: string;
@@ -61,6 +75,7 @@ export type PendingApprovalViewModel = {
   inlineActions: PendingApprovalActionPresentation[];
   /** Secondary or detailed actions placed inside the compact overflow menu. */
   overflowActions: PendingApprovalActionPresentation[];
+  subAgent?: PendingApprovalSubAgent;
 };
 
 const MAX_HEADER_TITLE_LENGTH = 88;
@@ -155,6 +170,7 @@ export function buildPendingApprovalViewModel(params: {
   });
 
   const { inlineActions, overflowActions } = partitionApprovalActions(actions);
+  const subAgent = presentPendingRequestSubAgent(readPendingRequestSubAgent(rawParams.subAgent));
 
   return {
     kind,
@@ -167,6 +183,25 @@ export function buildPendingApprovalViewModel(params: {
     facts,
     inlineActions,
     overflowActions,
+    ...(subAgent ? { subAgent } : {}),
+  };
+}
+
+export function presentPendingRequestSubAgent(
+  origin: PendingRequestSubAgentOrigin | undefined,
+): PendingApprovalSubAgent | undefined {
+  if (!origin) return undefined;
+  // Only a Codex worker's thread is readable as a transcript.
+  const transcriptThreadId = origin.kind === "codex-native" ? origin.threadId : undefined;
+  return {
+    ...(origin.label ? { name: origin.label } : {}),
+    ...(origin.role ? { role: origin.role } : {}),
+    ...(transcriptThreadId
+      ? { transcript: {
+          threadId: transcriptThreadId,
+          title: origin.label ?? `Sub-agent ${shortSubAgentThreadId(transcriptThreadId)}`,
+        } }
+      : {}),
   };
 }
 

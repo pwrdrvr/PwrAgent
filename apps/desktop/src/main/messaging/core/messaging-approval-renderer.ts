@@ -3,6 +3,7 @@ import {
   buildPendingRequestActions,
   buildPendingRequestApprovalContext,
   extractPendingRequestApprovalWarnings,
+  readPendingRequestSubAgent,
   SANDBOX_BYPASS_APPROVAL_WARNING,
   splitPendingRequestWarnings,
   type PendingRequestAction,
@@ -84,6 +85,7 @@ export function buildApprovalIntent(params: {
   );
   const persistentPrefixContext = persistentPrefixMarkdown(decisions);
   const replyInstruction = approvalReplyInstruction(decisions, textResponseKey);
+  const subAgentLine = subAgentAttribution(params.request);
 
   const intent: MessagingApprovalIntent = {
     id: params.id,
@@ -93,6 +95,7 @@ export function buildApprovalIntent(params: {
     title: mcpToolName ? "MCP Tool Approval" : titleForRequest(params.request),
     ...(context ? { context } : {}),
     body: [
+      subAgentLine,
       mcpToolName
         ? markdownCodeBlock(mcpToolDetail ? `${mcpToolName}\n${mcpToolDetail}` : mcpToolName)
         : undefined,
@@ -122,7 +125,7 @@ export function buildApprovalIntent(params: {
     const refusal = approvalReplyInstruction(intent.decisions, textResponseKey);
     intent.body = [
       "The complete proposal exceeds this messaging surface's limit. Review and approve it in PwrAgent desktop. You can decline or cancel here.",
-      prompt, mcpContext, refusal.body,
+      subAgentLine, prompt, mcpContext, refusal.body,
     ].filter(Boolean).join("\n\n");
     intent.fallbackText = refusal.fallbackText;
   }
@@ -215,6 +218,30 @@ export function buildGuardianOverrideApprovalIntent(params: {
     intent.fallbackText = refusal.fallbackText;
   }
   return intent;
+}
+
+/** Longest sub-agent name a prompt repeats; a Claude task can be a paragraph. */
+const SUB_AGENT_NAME_MAX_LENGTH = 80;
+
+/**
+ * Says which sub-agent asked, when the request waits on the thread that owns
+ * it. The name comes from the agent, so it is one plain, bounded line.
+ */
+function subAgentAttribution(request: AppServerPendingRequestNotification): string | undefined {
+  const origin = readPendingRequestSubAgent(request.params.subAgent);
+  if (!origin) return undefined;
+  const plain = (value: string | undefined) => {
+    const line = value?.replace(/\s+/gu, " ").replace(/[`*_[\]<>]/gu, "").trim();
+    if (!line) return undefined;
+    const points = Array.from(line);
+    return points.length > SUB_AGENT_NAME_MAX_LENGTH
+      ? `${points.slice(0, SUB_AGENT_NAME_MAX_LENGTH - 1).join("")}…`
+      : line;
+  };
+  const name = plain(origin.label);
+  const role = plain(origin.role);
+  if (!name) return role ? `Asked by a sub-agent (${role}).` : "Asked by a sub-agent.";
+  return role ? `Asked by sub-agent ${name} (${role}).` : `Asked by sub-agent ${name}.`;
 }
 
 function titleForRequest(request: AppServerPendingRequestNotification): string {

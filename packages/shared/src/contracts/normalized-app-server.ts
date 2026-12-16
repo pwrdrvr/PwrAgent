@@ -2542,8 +2542,28 @@ export type AppServerPendingRequestNotification = {
     /** Redacted, bounded invocation detail (such as formatted arguments) for an MCP tool approval. */
     acpMcpToolDetail?: string;
     options?: string[];
+    /** The sub-agent that asked, when the request waits on the thread that owns it. */
+    subAgent?: PendingRequestSubAgentOrigin;
     [key: string]: unknown;
   };
+};
+
+/**
+ * Which sub-agent raised a request that waits on its owning thread. Display
+ * metadata only: the answer goes back through the request id, never through
+ * these fields.
+ */
+export type PendingRequestSubAgentOrigin = {
+  kind: "codex-native" | "claude";
+  /**
+   * A Codex worker's own thread id, readable with `thread/read`, so the
+   * card can open its transcript. Claude sub-agents have none.
+   */
+  threadId?: string;
+  /** The worker's nickname, or the task a Claude sub-agent was given. */
+  label?: string;
+  /** The worker's role, or a Claude sub-agent's type. */
+  role?: string;
 };
 
 export type AppServerToolRequestUserInputOption = {

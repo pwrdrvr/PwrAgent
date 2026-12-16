@@ -448,3 +448,35 @@ describe("PendingQuestionnaire", () => {
     expect(state.images).toHaveLength(9);
   });
 });
+
+describe("PendingQuestionnaire sub-agent attribution", () => {
+  it("names the Codex worker that asked and opens its transcript", () => {
+    const state = createQuestionnaireState({
+      method: "item/tool/requestUserInput",
+      params: {
+        threadId: "parent-thread",
+        requestId: "worker-input",
+        questions: [{ id: "q", header: "Pick", question: "Which schema?", isOther: true, isSecret: false, options: null }],
+        subAgent: { kind: "codex-native", threadId: "worker-thread", label: "Hopper", role: "worker" },
+      },
+    })!;
+    expect(state.subAgent).toEqual({ kind: "codex-native", threadId: "worker-thread", label: "Hopper", role: "worker" });
+    const openSubAgentTranscriptWindow = vi.fn(async () => ({ opened: true as const }));
+    render(
+      <PendingQuestionnaire
+        desktopApi={{ openSubAgentTranscriptWindow }}
+        state={state}
+        onChange={vi.fn()}
+        onSubmit={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("Hopper")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Open sub-agent Hopper" }));
+    expect(openSubAgentTranscriptWindow).toHaveBeenCalledWith({ backend: "codex", threadId: "worker-thread", title: "Hopper" });
+  });
+
+  it("shows no sub-agent line for the thread's own question", () => {
+    render(<PendingQuestionnaire state={buildState()} onChange={vi.fn()} onSubmit={vi.fn()} />);
+    expect(screen.queryByText(/Asked by/u)).not.toBeInTheDocument();
+  });
+});

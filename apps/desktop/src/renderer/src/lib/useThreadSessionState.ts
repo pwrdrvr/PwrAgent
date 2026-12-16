@@ -98,8 +98,10 @@ import {
 } from "./federated-thread-events";
 import {
   createQuestionnaireState,
+  refreshQuestionnaireOrigin,
   type PendingQuestionnaireState,
 } from "../features/thread-detail/questionnaire";
+import { pendingRequestWaitsOnCodexWorker } from "@pwragent/shared/pending-request-response";
 import { normalizeReviewDisplayText } from "../../../shared/review-command";
 import { reviewFieldsFromItem } from "@pwragent/shared/review-output";
 import {
@@ -7827,6 +7829,28 @@ function isRequestUserInputNotification(
   );
 }
 
+/**
+ * The cards a thread keeps when its turn ends. A Codex worker's request
+ * waits on the worker, which can outlive the turn of the thread its card is
+ * shown on; every other card belonged to that turn.
+ */
+function pendingCardsAfterTurnEnd(session: Pick<ThreadSessionEntry, "pendingRequest" | "pendingUserInput">): Pick<
+  ThreadSessionEntry,
+  "pendingRequest" | "pendingUserInput" | "pendingStatusText"
+> {
+  const pendingRequest = session.pendingRequest && pendingRequestWaitsOnCodexWorker(session.pendingRequest.params.subAgent)
+    ? session.pendingRequest
+    : undefined;
+  const pendingUserInput = session.pendingUserInput && pendingRequestWaitsOnCodexWorker(session.pendingUserInput.subAgent)
+    ? session.pendingUserInput
+    : undefined;
+  return {
+    pendingRequest,
+    pendingUserInput,
+    pendingStatusText: pendingRequest ? "Waiting for approval" : pendingUserInput ? "Waiting for input" : undefined,
+  };
+}
+
 function restoreQuestionnaireState(
   request: AppServerToolRequestUserInputNotification,
   current: PendingQuestionnaireState | undefined,
@@ -7834,7 +7858,7 @@ function restoreQuestionnaireState(
   // Request identity is scoped to the thread session. Redisplay must keep
   // the operator's answers, current question, and review phase.
   return current?.requestId === request.params.requestId
-    ? current
+    ? refreshQuestionnaireOrigin(current, request)
     : createQuestionnaireState(request);
 }
 
@@ -11034,7 +11058,6 @@ export function useThreadSessionState(params: {
             completionHydrationRetries: 0,
             pendingAssistantMessage: undefined,
             pendingMcpInteraction: undefined,
-            pendingRequest: undefined,
             ...(completedTurn ? {
               recentlyCompletedTurnUsage: {
                 accumulator: pendingUsage?.accumulator,
@@ -11042,8 +11065,7 @@ export function useThreadSessionState(params: {
                 turn: completedTurn,
               },
             } : {}),
-            pendingUserInput: undefined,
-            pendingStatusText: undefined,
+            ...pendingCardsAfterTurnEnd(current),
             transientMessage: undefined,
           } : {};
           persistFinalizedUsageEntry({
@@ -11419,11 +11441,9 @@ export function useThreadSessionState(params: {
             pendingAssistantMessage: undefined,
             browserCompletionDrafts,
             pendingMcpInteraction: undefined,
-            pendingRequest: undefined,
             pendingUsageByTurn,
             recentlyCompletedTurnUsage: undefined,
-            pendingUserInput: undefined,
-            pendingStatusText: undefined,
+            ...pendingCardsAfterTurnEnd(sessionWithRootTurn),
           };
         }
 

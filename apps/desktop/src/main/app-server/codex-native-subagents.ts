@@ -143,6 +143,28 @@ export function groupCodexNativeSubAgents(params: {
   });
 }
 
+/**
+ * The visible thread a native worker's request waits on. A worker has no
+ * navigation row and its transcript window takes no answers, so its request
+ * follows worker-to-parent links up to the first thread with no parent link.
+ * Undefined for a thread that is not a known worker, and for a cycle, which
+ * has no visible owner.
+ */
+export function resolveCodexNativeSubAgentRequestOwner(
+  threadId: string,
+  parents: ReadonlyMap<string, string>,
+): string | undefined {
+  const visited = new Set([threadId]);
+  let owner = parents.get(threadId);
+  if (!owner) return undefined;
+  for (let next = parents.get(owner); next; next = parents.get(owner)) {
+    if (visited.has(owner)) return undefined;
+    visited.add(owner);
+    owner = next;
+  }
+  return visited.has(owner) ? undefined : owner;
+}
+
 export function shortCodexNativeAgentId(threadId: string): string {
   return shortSubAgentThreadId(threadId);
 }

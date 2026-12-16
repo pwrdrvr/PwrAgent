@@ -28,6 +28,7 @@ import {
   type AppServerTurnInputItem,
   type AppServerBackendKind,
   type CodexNativeSubAgentSummary,
+  type PendingRequestSubAgentOrigin,
   type ThreadExecutionMode,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import {
@@ -199,6 +200,7 @@ import {
   readCodexNativeAgentState,
   readCodexNativeSubAgentCalls,
   reliableSubAgentCompletionBoundary,
+  resolveCodexNativeSubAgentRequestOwner,
   truncateSubAgentText,
 } from "./codex-native-subagents";
 import { CodexNativeSubAgentActivityTracker } from "./codex-native-subagent-activity";
@@ -893,10 +895,59 @@ export class SubAgentMonitorService {
     }
   }
 
+  /**
+   * The visible thread a request a native worker raised waits on, or
+   * undefined for a thread that is not a known worker. Synchronous, so the
+   * request is registered before any later event can end the worker's turn.
+   */
+  codexNativeSubAgentRequestOwner(threadId: string): string | undefined {
+    return resolveCodexNativeSubAgentRequestOwner(threadId, this.codexNativeSubAgentParents);
+  }
+
+  /** Who to name on a native worker's request card. Reads only; it writes nothing. */
+  async describeCodexNativeSubAgent(threadId: string, ownerThreadId: string): Promise<PendingRequestSubAgentOrigin> {
+    const monitorId = codexNativeSubAgentId(threadId);
+    const readCard = async (cardThreadId: string) => await this.context.stores.subAgents
+      .getThreadSubAgent({ backend: "codex", threadId: cardThreadId, monitorId })
+      .catch(() => undefined);
+    // A worker's card lives on the thread that spawned it, or on the visible
+    // owner when a listing grouped it there.
+    const directParentThreadId = this.codexNativeSubAgentParents.get(threadId);
+    const card = (directParentThreadId ? await readCard(directParentThreadId) : undefined)
+      ?? (directParentThreadId !== ownerThreadId ? await readCard(ownerThreadId) : undefined);
+    const task = card && !isCodexNativeSubAgentPlaceholderTask(card.task, threadId)
+      ? card.displayTitle ?? card.task
+      : undefined;
+    const label = card?.agentName ?? task;
+    return {
+      kind: "codex-native",
+      threadId,
+      ...(label ? { label } : {}),
+      ...(card?.agentRole ? { role: card.agentRole } : {}),
+    };
+  }
+
   /** Records the parent a thread listing grouped a native worker under. */
   setCodexNativeSubAgentParent(threadId: string, parentThreadId: string): void {
-    this.codexNativeSubAgentParents.set(threadId, parentThreadId);
+    this.linkCodexNativeSubAgent(threadId, parentThreadId);
   }
+
+  /**
+   * Hears each worker whose link to a parent is new or changed, so requests
+   * that worker raised before the link was known can move to its owner.
+   */
+  onCodexNativeSubAgentLinked(listener: (threadId: string) => void): () => void {
+    this.codexNativeSubAgentLinkListeners.add(listener);
+    return () => { this.codexNativeSubAgentLinkListeners.delete(listener); };
+  }
+
+  private linkCodexNativeSubAgent(threadId: string, parentThreadId: string): void {
+    if (this.codexNativeSubAgentParents.get(threadId) === parentThreadId) return;
+    this.codexNativeSubAgentParents.set(threadId, parentThreadId);
+    for (const listener of this.codexNativeSubAgentLinkListeners) listener(threadId);
+  }
+
+  private readonly codexNativeSubAgentLinkListeners = new Set<(threadId: string) => void>();
 
   isCodexInternalSubAgentThread(threadId: string): boolean {
     return this.codexInternalSubAgents.has(threadId);
@@ -1433,7 +1484,7 @@ export class SubAgentMonitorService {
           continue;
         }
         this.codexNativeSubAgentPersistedProbes.add(card.monitorThreadId);
-        this.codexNativeSubAgentParents.set(card.monitorThreadId, parent.id);
+        this.linkCodexNativeSubAgent(card.monitorThreadId, parent.id);
         this.scheduleCodexNativeSubAgentReconciliation({
           parentThreadId: parent.id,
           receiverThreadId: card.monitorThreadId,
@@ -1680,7 +1731,7 @@ export class SubAgentMonitorService {
         }
         // Both global and ancestor-scoped discovery flatten descendants under
         // this ordinary parent; usage must follow the same visible owner.
-        this.codexNativeSubAgentParents.set(nativeThread.id, parent.id);
+        this.linkCodexNativeSubAgent(nativeThread.id, parent.id);
         const monitorId = codexNativeSubAgentId(nativeThread.id);
         const existing = params.nativeCardsByThreadId[parent.id]?.find(
           (subAgent) => subAgent.monitorId === monitorId,
@@ -4322,7 +4373,7 @@ export class SubAgentMonitorService {
     }
 
     const now = params.observedAt ?? Date.now();
-    this.codexNativeSubAgentParents.set(params.receiverThreadId, params.parentThreadId);
+    this.linkCodexNativeSubAgent(params.receiverThreadId, params.parentThreadId);
     const monitorId = codexNativeSubAgentId(params.receiverThreadId);
     const existing = await this.context.stores.subAgents.getThreadSubAgent({
       backend: "codex",

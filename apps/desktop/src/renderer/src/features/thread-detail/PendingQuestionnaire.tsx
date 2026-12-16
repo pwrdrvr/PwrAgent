@@ -5,10 +5,12 @@ import {
   useEffect,
   useId,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
 import type { DesktopApi } from "../../lib/desktop-api";
+import type { ThreadLinkSource } from "../../lib/thread-links";
 import { normalizeImageFile } from "../../lib/image-normalization";
 import { CloseIcon } from "../../icons";
 import {
@@ -20,6 +22,8 @@ import {
   readFileAsImageDataUrl,
 } from "../composer/composer-image-files";
 import { isAnswerSubmitKey } from "./freeform-answer-keys";
+import { presentPendingRequestSubAgent } from "./pending-approval-model";
+import { PendingRequestSubAgentLine } from "./PendingRequestSubAgentLine";
 import {
   addQuestionnaireImages,
   answerQuestionnaireOption,
@@ -42,6 +46,9 @@ import {
 
 type PendingQuestionnaireProps = {
   busy?: boolean;
+  /** Opens a Codex worker's transcript from the line naming the sub-agent that asked. */
+  desktopApi?: Pick<DesktopApi, "openSubAgentTranscriptWindow">;
+  threadLinkSource?: ThreadLinkSource;
   state: PendingQuestionnaireState;
   onChange: (state: PendingQuestionnaireState) => void;
   onSubmit: (state: PendingQuestionnaireState) => Promise<void> | void;
@@ -130,6 +137,7 @@ export function resizeFreeformTextarea(element: HTMLTextAreaElement | null): voi
 }
 
 export function PendingQuestionnaire(props: PendingQuestionnaireProps) {
+  const subAgent = useMemo(() => presentPendingRequestSubAgent(props.state.subAgent), [props.state.subAgent]);
   const question = props.state.questions[props.state.currentIndex];
   const answer = props.state.answers[props.state.currentIndex];
   const promptRef = useRef<HTMLHeadingElement>(null);
@@ -288,6 +296,13 @@ export function PendingQuestionnaire(props: PendingQuestionnaireProps) {
           Question {props.state.currentIndex + 1} of {props.state.questions.length}
         </span>
       </div>
+      {subAgent ? (
+        <PendingRequestSubAgentLine
+          desktopApi={props.desktopApi}
+          subAgent={subAgent}
+          threadLinkSource={props.threadLinkSource}
+        />
+      ) : null}
 
       <div className="transcript-questionnaire__prompt">
         {question.header ? <p className="eyebrow">{question.header}</p> : null}

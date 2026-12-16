@@ -2316,6 +2316,17 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     threadMcpConnections,
     taskMonitorWakeStore: options?.taskMonitorWakeStore ?? (isAppStateInitialized() ? createTaskMonitorWakeStorage() : undefined),
   }, () => ports);
+  // A worker's link can arrive after it asked; move what it asked to its owner.
+  initialize.push(() => {
+    ports.unsubscribers.push(subAgentMonitorService.onCodexNativeSubAgentLinked((threadId) => {
+      void ports.rerouteCodexNativeSubAgentRequests(threadId).catch((error: unknown) => {
+        backendRegistryLog.warn("Codex sub-agent requests could not move to their visible thread", {
+          error: error instanceof Error ? error.message : String(error),
+          threadId,
+        });
+      });
+    }));
+  });
   const threadUsageLedger = new ThreadUsageLedger(context, {
     managedReviewService,
     subAgentMonitorService,
