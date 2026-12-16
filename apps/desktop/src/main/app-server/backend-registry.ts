@@ -11293,7 +11293,9 @@ export class DesktopBackendRegistry {
   }): Promise<Pick<StartThreadResponse, "pinnedRank" | "autoPinFailure">> {
     try {
       const parentThreadId = params.parentThreadId?.trim();
-      if (parentThreadId && !params.parentThreadInstanceId) {
+      // A parent named by this owner's own instance id is a local thread.
+      const parentInstanceId = this.ownerRelativeInstanceId(params.parentThreadInstanceId);
+      if (parentThreadId && !parentInstanceId) {
         await this.uncollapseCreatedThreadParentChain({
           backend: params.parentThreadBackend ?? params.backend,
           threadId: parentThreadId,
@@ -11314,14 +11316,14 @@ export class DesktopBackendRegistry {
       // pin while the parent renders, and a top-level row the operator never
       // pinned as soon as it does not. So walk to the top-level ancestor and
       // make *that* row show its tray.
-      if (parentThreadId && params.parentThreadInstanceId) {
+      if (parentThreadId && parentInstanceId) {
         // A peer's thread renders in this owner's list only as a remote pin.
         // While it does, the child is nested under it (and its group is the
         // peer's to reveal); otherwise the child is a top-level row here.
         if (await this.peerParentMayRenderHere({
           backend: params.parentThreadBackend ?? params.backend,
           threadId: parentThreadId,
-          instanceId: params.parentThreadInstanceId,
+          instanceId: parentInstanceId,
         })) return {};
       } else if (parentThreadId) {
         const parent = { backend: params.parentThreadBackend ?? params.backend, threadId: parentThreadId };

@@ -61,6 +61,8 @@ function lensRead(index: number, containsThread: boolean) {
   };
 }
 
+const DEFAULT_RUNS = 40;
+
 function dstRunCount(defaultRuns: number): number {
   const count = Math.trunc(Number(process.env.MBT_RUNS));
   return Number.isFinite(count) && count >= 1 ? count : defaultRuns;
@@ -137,6 +139,7 @@ const scenarioArbitrary: fc.Arbitrary<Scenario> = fc.record({
 
 describe("pending thread start collection under simulated delivery and time", () => {
   it("draws a working start once and never leaves an ended start starting", async () => {
+    const numRuns = dstRunCount(DEFAULT_RUNS);
     await fc.assert(fc.asyncProperty(
       fc.array(scenarioArbitrary, { minLength: 1, maxLength: 3 }),
       fc.array(fc.integer({ min: 0, max: 2 * GRACE }), { minLength: 1, maxLength: 6 }),
@@ -243,11 +246,14 @@ describe("pending thread start collection under simulated delivery and time", ()
         });
         expect(window.starts).toEqual([]);
       },
-    ), { numRuns: dstRunCount(40) });
-    // Each promise was exercised, not skipped by generation.
-    expect(witnesses.hiddenExpired).toBeGreaterThan(0);
-    expect(witnesses.shownCollected).toBeGreaterThan(0);
-    expect(witnesses.lateReportIgnored).toBeGreaterThan(0);
+    ), { numRuns });
+    // Each promise was exercised, not skipped by generation. A smaller
+    // MBT_RUNS override is a smoke run that need not reach every witness.
+    if (numRuns >= DEFAULT_RUNS) {
+      expect(witnesses.hiddenExpired).toBeGreaterThan(0);
+      expect(witnesses.shownCollected).toBeGreaterThan(0);
+      expect(witnesses.lateReportIgnored).toBeGreaterThan(0);
+    }
   });
 
   it("regression: a landed start filed in a collapsed section stops starting after the owner ends it", () => {

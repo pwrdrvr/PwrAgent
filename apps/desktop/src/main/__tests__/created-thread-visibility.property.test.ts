@@ -336,6 +336,42 @@ it("leaves a child of a peer's thread unpinned when this owner renders the paren
   await assertPeerParentPlacement(true);
 });
 
+it("treats a parent named by this owner's own instance id as local", async () => {
+  const temp = createTempStateDb("pwragent-own-instance-parent-visibility-");
+  const db = StateDb.open(temp.dbPath);
+  const store = new SqliteOverlayStore(db);
+  const directoryPath = expectedDir(path.join(os.tmpdir(), "example-own-instance-project"));
+  const directoryKey = `directory:${directoryPath}`;
+  const linkedDirectories = [{ id: directoryPath, kind: "local" as const, label: "project", path: directoryPath }];
+  const threads: AppServerThreadSummary[] = ["existing-root", "parent"].map((id) => ({
+    id, source: "codex", title: id, titleSource: "explicit", linkedDirectories,
+  }));
+  const registry = createDesktopBackendRegistry({
+    codexClient: new MockBackendClient({ threads }),
+    overlayStore: store,
+  });
+  registry.setLocalFederationInstanceId(() => "this-instance");
+  try {
+    await store.setThreadPin({ backend: "codex", threadId: "existing-root", pinnedRank: "1024" });
+    registry.rememberNavigationVisibilityIndex(store.readNavigationQueryIndex({ backend: "all", threads }));
+    await store.setDirectoryThreadsCollapsed({ directoryKey, collapsed: true });
+    const result = await registry.startThread({
+      backend: "codex", cwd: directoryPath,
+      parentThreadId: "parent", parentThreadBackend: "codex", parentThreadInstanceId: "this-instance",
+    });
+    const child = await store.getThreadOverlayState({ backend: "codex", threadId: result.threadId });
+    const parent = await store.getThreadOverlayState({ backend: "codex", threadId: "parent" });
+    // The parent renders here, so its group is revealed and the nested child
+    // never takes a pin it has no control to remove.
+    expect({ childPin: child?.pinnedRank, parentPinned: Boolean(parent?.pinnedRank) })
+      .toEqual({ childPin: undefined, parentPinned: true });
+  } finally {
+    await registry.close();
+    db.close();
+    removeTempStateDbDir(temp.tempDir);
+  }
+});
+
 async function checkCreationWithHiddenRoot(mode: "child-of-settled" | "wake-before-acceptance") {
   const temp = createTempStateDb("pwragent-hidden-root-creation-");
   const db = StateDb.open(temp.dbPath);
