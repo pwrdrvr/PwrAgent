@@ -25,7 +25,9 @@ type Props = {
   renderRow: (index: number) => ReactElement;
   mountedIds: RefObject<readonly string[]>;
   glued: RefObject<boolean>;
-  onWindowCommit: () => void;
+  // A restore that scrolled to a saved row passes how far the browser's
+  // whole-pixel snap moved it (actual minus requested scrollTop).
+  onWindowCommit: (landingRemainder?: number) => void;
   children: ReactNode;
 };
 
@@ -309,8 +311,10 @@ export function TranscriptVirtualRows({ contentRef, rows, pendingRowIndex, searc
           }
           if (changed) invalidateWindow();
           detachTranscriptBottomGlue(element);
-          scroller.scrollTop += element.getBoundingClientRect().top - scroller.getBoundingClientRect().top + position.within;
-          onWindowCommit();
+          const requested = scroller.scrollTop
+            + element.getBoundingClientRect().top - scroller.getBoundingClientRect().top + position.within;
+          scroller.scrollTop = requested;
+          onWindowCommit(scroller.scrollTop - requested);
           sync();
         });
         return true;

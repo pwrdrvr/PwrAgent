@@ -37,6 +37,11 @@ function fixture(snap: (top: number) => number = (top) => top) {
     recapture() {
       anchor.capture(scroller, rowIds, true);
     },
+    // A remount scrolls to the saved row's requested position.
+    land(requested: number) {
+      scroller.scrollTop = requested;
+      anchor.land(scroller, rowIds, scroller.scrollTop - requested);
+    },
     resize(height: number) {
       contentHeight = height;
       scroller.scrollTop = scrollTop;
@@ -169,6 +174,68 @@ describe("transcript reading anchor", () => {
       }),
       fc.boolean(),
       (snap, deltas, echo) => replaySnappedLayout(snap, deltas, echo),
+    ));
+  });
+
+  // A remounted thread scrolls to its saved row and Chromium rounds that
+  // scroll to a whole pixel. When a lazy font or a measured row above then
+  // moves the content, the correction must aim at the requested position:
+  // starting from the rounded one let two roundings add up to 0.84px. The
+  // anchor ignores shifts under a pixel, so between corrections the reader
+  // stays under a pixel from the request, and a correction lands within
+  // one rounding of it.
+  it("corrects toward a remount's requested position, not the pixel it rounded to", () => {
+    const view = fixture(Math.round);
+    const above = { top: 100, height: 300.4 };
+    const reading = { top: 400.4, height: 300 };
+    view.row(view.box("article", above));
+    view.row(view.box("article", reading));
+    view.land(380.4);
+    expect(view.scroller.scrollTop).toBe(380);
+
+    // Requested 381.7 rounds to 382. Starting from 380 aimed at 381.3,
+    // which rounds to 381 and left the reader 0.7px low.
+    above.height += 1.3;
+    reading.top += 1.3;
+    view.anchor.restore(view.scroller);
+    expect(view.scroller.scrollTop).toBe(382);
+  });
+
+  it("keeps a remount's requested reading position through later snapped corrections", () => {
+    fc.assert(fc.property(
+      fc.integer({ min: 38_000, max: 60_000 }).map((value) => value / 100),
+      fc.array(fc.integer({ min: -1_600, max: 1_600 }).map((value) => value / 100), {
+        minLength: 1,
+        maxLength: 20,
+      }),
+      fc.boolean(),
+      (requested, deltas, echo) => {
+        document.body.replaceChildren();
+        const view = fixture(Math.round);
+        const above = { top: 100, height: 300.4 };
+        const reading = { top: 400.4, height: 300 };
+        view.row(view.box("article", above));
+        view.row(view.box("article", reading));
+        view.land(requested);
+        const start = reading.top - requested;
+        let contentHeight = 1_100;
+        for (const [step, delta] of deltas.entries()) {
+          if (above.height + delta < 20) continue;
+          above.height += delta;
+          reading.top += delta;
+          contentHeight += delta;
+          view.resize(contentHeight);
+          const scrolled = view.scroller.scrollTop;
+          view.anchor.restore(view.scroller);
+          const corrected = view.scroller.scrollTop !== scrolled;
+          if (echo) view.recapture();
+          const drift = reading.top - view.scroller.scrollTop - start;
+          // A request on an exact half pixel rounds a full half away; the
+          // epsilon absorbs the float sums that land it a hair past.
+          const held = corrected ? Math.abs(drift) <= 0.5 + 1e-9 : Math.abs(drift) < 1;
+          expect({ step, corrected, drift: held ? "held" : drift }).toEqual({ step, corrected, drift: "held" });
+        }
+      },
     ));
   });
 });
