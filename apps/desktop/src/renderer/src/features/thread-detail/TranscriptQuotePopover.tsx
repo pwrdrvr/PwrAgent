@@ -43,6 +43,14 @@ function readQuotableSelection(
   return quotable ? { ...quotable, selected } : undefined;
 }
 
+/** Whether either end of the selection lies in `scroller`. */
+function selectionTouches(scroller: Element): boolean {
+  const selection = document.getSelection();
+  if (!selection || selection.rangeCount === 0) return false;
+  return (selection.anchorNode !== null && scroller.contains(selection.anchorNode))
+    || (selection.focusNode !== null && scroller.contains(selection.focusNode));
+}
+
 function toBox(rect: DOMRect | DOMRectReadOnly): QuoteBox {
   return { top: rect.top, bottom: rect.bottom, left: rect.left, right: rect.right };
 }
@@ -84,6 +92,8 @@ export function TranscriptQuotePopover(props: {
 }) {
   const surfaceRef = useRef<HTMLDivElement>(null);
   const [view, setView] = useState<{ placement?: QuotePopoverPlacement; open: boolean }>({ open: false });
+  const openRef = useRef(view.open);
+  openRef.current = view.open;
   const draggingRef = useRef(false);
   const frameRef = useRef<number | undefined>(undefined);
   const settleTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -160,6 +170,10 @@ export function TranscriptQuotePopover(props: {
     };
     const onSelectionChange = () => {
       if (draggingRef.current) return;
+      // Every caret move in any field fires this document-wide. Only the pane
+      // holding the selection, or a button already showing (which may need to
+      // close), has work to do, so N mounted transcripts cost one look, not N.
+      if (!openRef.current && !selectionTouches(scroller)) return;
       scheduleEvaluate();
     };
     const onScroll = () => {

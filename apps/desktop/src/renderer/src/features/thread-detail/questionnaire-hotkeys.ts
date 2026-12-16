@@ -69,8 +69,8 @@ const LAYER_SELECTOR = [
 /** The transcript pane a card sits in: focus anywhere in it can answer. */
 const QUESTIONNAIRE_SCOPE_SELECTOR = ".transcript-list__items";
 
-/** Every pending question card; the Star Map can show several at once. */
-const QUESTIONNAIRE_CARD_SELECTOR = ".transcript-questionnaire";
+/** Every pending question card's class; the Star Map can show several at once. */
+const QUESTIONNAIRE_CARD_CLASS = "transcript-questionnaire";
 
 /** True when focus is in a field, or in something that edits text. */
 export function isTypingTarget(element: Element | null): boolean {
@@ -92,20 +92,23 @@ export function questionnaireHotkeyFocusAllowed(active: Element | null, card: El
   if (!card.isConnected || card.closest("[inert]")) return false;
   if (isTypingTarget(active)) return false;
   const ownerDocument = card.ownerDocument;
-  for (const layer of Array.from(ownerDocument.querySelectorAll(LAYER_SELECTOR))) {
-    if (layer.contains(card)) continue;
-    const modal = layer.getAttribute("aria-modal") === "true";
-    if (modal || (active !== null && layer.contains(active))) return false;
-  }
+  // Every mounted card hears the key. The cheap checks that rule a card out
+  // come before the document-wide scan, so a digit costs one scan, not one
+  // per card. The live class collection counts cards without a new query.
   const scope = card.closest(QUESTIONNAIRE_SCOPE_SELECTOR);
   const nowhere = active === null
     || active === ownerDocument.body
     || active === ownerDocument.documentElement
     || !active.isConnected;
   if (nowhere) {
-    if (ownerDocument.querySelectorAll(QUESTIONNAIRE_CARD_SELECTOR).length > 1) return false;
+    if (ownerDocument.getElementsByClassName(QUESTIONNAIRE_CARD_CLASS).length > 1) return false;
   } else if (!(scope ?? card).contains(active)) {
     return false;
+  }
+  for (const layer of Array.from(ownerDocument.querySelectorAll(LAYER_SELECTOR))) {
+    if (layer.contains(card)) continue;
+    const modal = layer.getAttribute("aria-modal") === "true";
+    if (modal || (active !== null && layer.contains(active))) return false;
   }
   return isCardInView(card, scope);
 }
