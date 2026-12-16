@@ -497,6 +497,7 @@ type AcpActiveTurn = {
   sentWorkspaceContext?: boolean;
   cancelBeforePrompt?: () => void;
   cancelDelivery?: Promise<void>;
+  cancelDelivered?: true;
   onTerminalUpdate?: () => void;
   terminalResponseGraceStarted?: boolean;
   terminalResponseGraceTimer?: ReturnType<typeof setTimeout>;
@@ -3661,6 +3662,7 @@ export class AcpAgentClient {
       });
       if (turn) turn.cancelDelivery = delivery;
       await delivery;
+      if (turn) turn.cancelDelivered = true;
     } catch (error) {
       if (turn && this.activeTurns.get(sessionId) === turn) {
         turn.cancelDelivery = undefined;
@@ -4161,8 +4163,7 @@ export class AcpAgentClient {
     const replay = this.normalizerFor(sessionId).replay();
     // Stop ends the visible turn as soon as session/cancel is sent. Keep
     // tracking the wire prompt so its final tool updates and usage still land.
-    return this.activeTurns.get(sessionId)?.cancelDelivery
-      && this.promptPermissionScopes.get(sessionId)?.signal.aborted
+    return this.activeTurns.get(sessionId)?.cancelDelivered
       ? { ...replay, threadStatus: "idle" }
       : replay;
   }
@@ -4704,7 +4705,9 @@ export class AcpAgentClient {
       throw new Error(`Unsupported ACP request: ${method}`);
     }
 
-    const protocolSessionId = typeof params.sessionId === "string" ? params.sessionId : undefined;
+    const permissionQuestion = this.dialect.parsePermissionAsQuestion?.(params);
+    const protocolSessionId = permissionQuestion?.sessionId
+      ?? (typeof params.sessionId === "string" ? params.sessionId : undefined);
     const appSessionId = protocolSessionId ? this.appSessionIdFor(protocolSessionId) : undefined;
     const session = appSessionId
       ? this.options.store.getSession(this.options.backendId, appSessionId)
@@ -4718,14 +4721,12 @@ export class AcpAgentClient {
       : undefined;
     if (signal?.aborted) return cancelledPermissionOutcome();
 
-    const permissionQuestion = this.dialect.parsePermissionAsQuestion?.(params);
-    if (permissionQuestion && id != null && this.options.onRequest) {
-      const targetSessionId = this.appSessionIdFor(permissionQuestion.sessionId);
-      const turnId = this.activeTurns.get(targetSessionId)?.turnId;
-      const answers = userInputAnswers(await this.askOperator(targetSessionId, {
+    if (permissionQuestion && appSessionId && id != null && this.options.onRequest) {
+      const turnId = turn?.turnId;
+      const answers = userInputAnswers(await this.askOperator(appSessionId, {
         method: "item/tool/requestUserInput",
         params: {
-          threadId: targetSessionId,
+          threadId: appSessionId,
           ...(turnId ? { turnId } : {}),
           itemId: permissionQuestion.toolCallId,
           requestId: String(id),

@@ -1457,6 +1457,7 @@ export class DesktopBackendRegistry {
   >();
   private readonly unsubscribers: Array<() => void> = [];
   private readonly pendingServerRequests = new PendingServerRequests();
+  private readonly pendingRequestNotificationKeys = new WeakMap<AppServerNotification, string>();
   /** Requests an answer is being applied to; a second answer is refused. */
   private readonly answeringServerRequests = new Set<string>();
   private readonly fileChangeApprovalContexts = new Map<
@@ -20668,7 +20669,7 @@ export class DesktopBackendRegistry {
     // one interaction card. Restore the remaining request after removing the
     // answered card so it stays actionable without leaving the thread.
     if (remainingRequest && this.getPendingRequestForThread(params) === remainingRequest) {
-      await this.emit({ backend: params.backend, notification: remainingRequest });
+      await this.emitPendingServerRequest(params.backend, remainingRequest);
     }
     if (recordedQuestionnaire) {
       await this.emit({
@@ -26376,10 +26377,7 @@ export class DesktopBackendRegistry {
           await this.publishCodexNativeSubAgentCard(key, pending, request.params.threadId, subAgentOwnerThreadId);
           return;
         }
-        await this.emit({
-          backend: routedBackend,
-          notification: pending.notification as AppServerNotification,
-        });
+        await this.emitPendingServerRequest(routedBackend, pending.notification);
       })().catch((error) => {
         backendRegistryLog.error(
           "failed to publish pending server request; keeping request pending",
@@ -26451,7 +26449,7 @@ export class DesktopBackendRegistry {
       pending.notification = { ...pending.notification, params: { ...pending.notification.params, subAgent: origin } };
     }
     if (this.pendingServerRequests.latestFor(pending.backend, ownerThreadId) !== pending) return;
-    await this.emit({ backend: pending.backend, notification: pending.notification as AppServerNotification });
+    await this.emitPendingServerRequest(pending.backend, pending.notification);
   }
 
   /**
@@ -30197,9 +30195,15 @@ export class DesktopBackendRegistry {
     // A provider or listener may already have published a newer card.
     for (const pending of uncovered.values()) {
       if (this.pendingServerRequests.latestFor(pending.backend, pending.notification.params.threadId) === pending) {
-        await this.emit({ backend: pending.backend, notification: pending.notification });
+        await this.emitPendingServerRequest(pending.backend, pending.notification);
       }
     }
+  }
+
+  private async emitPendingServerRequest(backend: AppServerBackendKind, notification: AppServerPendingRequestNotification): Promise<void> {
+    const { threadId, requestId } = notification.params;
+    this.pendingRequestNotificationKeys.set(notification, buildPendingRequestKey({ backend, threadId, requestId }));
+    await this.emit({ backend, notification });
   }
 
   private async observeTurnRequestResolution(delivery: TurnEventDelivery): Promise<void | false> {
@@ -30260,6 +30264,8 @@ export class DesktopBackendRegistry {
 
   private async observeTurnNotifications(delivery: TurnEventDelivery): Promise<void> {
     const { event } = delivery;
+    const requestKey = this.pendingRequestNotificationKeys.get(event.notification);
+    if (requestKey !== undefined && this.pendingServerRequests.get(requestKey)?.notification !== event.notification) return;
     this.notifyForAttentionRequired(event);
     await this.notifyForTerminalOutcome(event);
   }
@@ -30290,7 +30296,12 @@ export class DesktopBackendRegistry {
    * semantics and likewise belong only at the listener boundary.
    */
   private async emitToListeners(event: AgentEvent): Promise<void> {
+    const { notification } = event;
+    const requestKey = this.pendingRequestNotificationKeys.get(notification);
     for (const listener of this.eventListeners) {
+      // Image work and earlier listeners can yield while an answer or Stop
+      // withdraws the card. Compare the object in case its ID was reused.
+      if (requestKey !== undefined && this.pendingServerRequests.get(requestKey)?.notification !== notification) return;
       try {
         await listener(event);
       } catch (error) {

@@ -12872,13 +12872,22 @@ command = "pnpm dev"
 
   type PermissionArrival = "waiting" | "during cancel" | "before terminal" | "after terminal";
 
-  async function replayAntigravityStop(orderedArrivals: readonly PermissionArrival[], startSuccessor = false, stopAtStart = false) {
+  async function replayAntigravityStop(orderedArrivals: readonly PermissionArrival[], options: {
+    startSuccessor?: boolean;
+    stopAtStart?: boolean;
+    holdImages?: boolean;
+    holdCancelWrite?: boolean;
+    permissionQuestion?: boolean;
+  } = {}) {
     const backend = "acp:antigravity";
     const providerSessionId = "agy-stop-permission";
     let prompt = Promise.withResolvers<unknown>();
     let prompting = Promise.withResolvers<void>();
     const providerTerminal = Promise.withResolvers<void>();
     const earlyStop = Promise.withResolvers<unknown>();
+    const cancelWriteStarted = Promise.withResolvers<void>();
+    const cancelWrite = Promise.withResolvers<void>();
+    const imageWork = Promise.withResolvers<AgentEvent>();
     const wire: string[] = [];
     let cardPublished = Promise.withResolvers<void>();
     const transport = new FakeAcpAgentTransport({
@@ -12894,8 +12903,8 @@ command = "pnpm dev"
     });
     const permission = (id: number) => {
       const response = transport.emitRequest("session/request_permission", {
-        sessionId: providerSessionId,
-        toolCall: { toolCallId: `command-${id}`, title: "List files", kind: "execute" },
+        ...(options.permissionQuestion ? { session_id: providerSessionId } : { sessionId: providerSessionId }),
+        toolCall: { toolCallId: options.permissionQuestion ? `interaction_${id}` : `command-${id}`, title: "List files", kind: "execute" },
         options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
       }, id);
       void response.catch(() => undefined);
@@ -12912,6 +12921,8 @@ command = "pnpm dev"
       if (method === "session/cancel") {
         wire.push(method);
         arrive("during cancel");
+        cancelWriteStarted.resolve();
+        if (options.holdCancelWrite) await cancelWrite.promise;
       }
       await notify(method, params);
     });
@@ -12929,7 +12940,7 @@ command = "pnpm dev"
     registry.onEvent((event) => {
       events.push(event);
       const notice = event.notification;
-      if (stopAtStart && notice.method === "turn/started") {
+      if (options.stopAtStart && notice.method === "turn/started") {
         const { threadId, turnId } = notice.params;
         if (!turnId) throw new Error("Missing started turn identity");
         earlyStop.resolve(registry.interruptTurn({ backend, threadId, turnId }));
@@ -12937,18 +12948,49 @@ command = "pnpm dev"
       if (notice.method === "item/commandExecution/requestApproval") cardPublished.resolve();
       if (notice.method === "turn/cancelled" && !notice.params.acpPromptSettling) providerTerminal.resolve();
     });
+    let finishImages: (() => void) | undefined;
+    const materialize = options.holdImages
+      ? vi.spyOn(transcriptImageProtocol, "materializeTranscriptImageEventForRenderer").mockReturnValueOnce(imageWork.promise)
+      : undefined;
     try {
       const { threadId } = await registry.startThread({ backend, cwd: "/repo", executionMode: "default" });
       const identity = { backend, threadId } as const;
       const { turnId } = await registry.startTurn({ ...identity, input: [{ type: "text", text: "List files" }] });
       await prompting.promise;
+      if (materialize) {
+        desktopNotificationServiceMock.notifyApproval.mockClear();
+        const imageEvent: AgentEvent = { backend, notification: {
+          method: "item/completed", params: { threadId, turnId,
+            item: { type: "imageView", id: "held-image", path: "/tmp/screenshot.png" } },
+        } };
+        finishImages = () => imageWork.resolve(imageEvent);
+        const imagePublished = registry.publishLocalEvent(imageEvent);
+        void imagePublished.catch(() => undefined);
+        await waitForCondition(() => materialize.mock.calls.length === 1);
+      }
       arrive("waiting");
-      if (orderedArrivals.includes("waiting")) await cardPublished.promise;
-      if (stopAtStart) {
+      if (options.holdImages) {
+        await waitForCondition(() => Boolean(registry.getPendingRequestForThread(identity)));
+      } else if (orderedArrivals.includes("waiting")) {
+        await cardPublished.promise;
+      }
+      if (options.stopAtStart) {
         await earlyStop.promise;
         expect(wire).toEqual(["session/prompt", "session/cancel"]);
       } else {
-        await registry.interruptTurn({ ...identity, turnId });
+        const stopping = registry.interruptTurn({ ...identity, turnId });
+        void stopping.catch(() => undefined);
+        if (options.holdCancelWrite) {
+          await cancelWriteStarted.promise;
+          expect(await registry.readThread(identity)).toMatchObject({ threadStatus: "active" });
+          cancelWrite.resolve();
+        }
+        if (options.holdImages) {
+          await waitForCondition(() => events.some(({ notification }) => notification.method === "serverRequest/resolved"));
+          expect(registry.getPendingRequestForThread(identity)).toBeUndefined();
+          finishImages?.();
+        }
+        await stopping;
       }
       arrive("before terminal");
       // Let the request publish or settle before sampling the owner. In the
@@ -12962,12 +13004,14 @@ command = "pnpm dev"
       arrive("after terminal");
       await new Promise<void>((resolve) => setImmediate(resolve));
       expect(registry.getPendingRequestForThread(identity)).toBeUndefined();
-      expect(events.filter(({ notification }) => notification.method === "item/commandExecution/requestApproval"))
-        .toHaveLength(orderedArrivals.filter((arrival) => arrival === "waiting").length);
+      expect(events.filter(({ notification }) => notification.method === "item/commandExecution/requestApproval"
+        || notification.method === "item/tool/requestUserInput"))
+        .toHaveLength(options.holdImages ? 0 : orderedArrivals.filter((arrival) => arrival === "waiting").length);
+      if (options.holdImages) expect(desktopNotificationServiceMock.notifyApproval).not.toHaveBeenCalled();
       await expect(Promise.all(replies)).resolves.toEqual(replies.map(() => ({ outcome: { outcome: "cancelled" } })));
       expect(registry.getActiveTurnForThread(identity)).toBeUndefined();
 
-      if (startSuccessor) {
+      if (options.startSuccessor) {
         prompt = Promise.withResolvers();
         prompting = Promise.withResolvers();
         cardPublished = Promise.withResolvers();
@@ -12982,8 +13026,11 @@ command = "pnpm dev"
         await expect(answer).resolves.toEqual({ outcome: { outcome: "selected", optionId: "allow" } });
       }
     } finally {
+      finishImages?.();
+      cancelWrite.resolve();
       prompt.resolve({ stopReason: "cancelled" });
       await registry.close();
+      materialize?.mockRestore();
     }
   }
 
@@ -12992,18 +13039,30 @@ command = "pnpm dev"
   });
 
   it("keeps Antigravity idle while cancellation settles and accepts a fresh approval on the next turn", async () => {
-    await replayAntigravityStop(["before terminal"], true);
+    await replayAntigravityStop(["before terminal"], { startSuccessor: true });
   });
 
   it("delivers Stop when the first Antigravity start notification is observed", async () => {
-    await replayAntigravityStop(["during cancel"], false, true);
+    await replayAntigravityStop(["during cancel"], { stopAtStart: true });
+  });
+
+  it("suppresses withdrawn ACP approvals behind transcript image work", async () => {
+    await replayAntigravityStop(["waiting"], { holdImages: true });
+  });
+
+  it("cancels Antigravity questionnaires sent with the snake-case session ID", async () => {
+    await replayAntigravityStop(["during cancel"], { permissionQuestion: true });
+  });
+
+  it("keeps Antigravity active until the Stop write completes", async () => {
+    await replayAntigravityStop([], { holdCancelWrite: true });
   });
 
   it("models Antigravity permissions arriving before, during, and after Stop", async () => {
     await fc.assert(fc.asyncProperty(
       fc.array(fc.constantFrom<PermissionArrival>("waiting", "during cancel", "before terminal", "after terminal"), { maxLength: 6 }),
       fc.boolean(),
-      (arrivals, startSuccessor) => replayAntigravityStop(arrivals, startSuccessor),
+      (arrivals, startSuccessor) => replayAntigravityStop(arrivals, { startSuccessor }),
     ), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
   });
 
