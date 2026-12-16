@@ -3,6 +3,7 @@ import { DESKTOP_CHAT_REPLY_COMPOSER_DEFAULT } from "@pwragent/shared/contracts/
 import type { ProviderCatalogRefreshState } from "@pwragent/shared/contracts/backend";
 import type { McpConnectionStatus } from "@pwragent/shared/contracts/mcp-connections";
 import { SettingsScreen, type SettingsSection } from "../src/renderer/src/features/settings/SettingsScreen";
+import { SettingsSheet } from "../src/renderer/src/features/settings/SettingsSheet";
 import type { DesktopSettingsState } from "../src/renderer/src/features/settings/useDesktopSettings";
 import type { DesktopApi } from "../src/renderer/src/lib/desktop-api";
 import { DEFAULT_APPEARANCE } from "../src/renderer/src/lib/appearance";
@@ -130,9 +131,10 @@ const desktopApi: DesktopApi = {
     return { fetchedAt: 1000, backends: [] };
   },
   ...(params.has("messaging") ? {
-    getMessagingPlatformStatuses: async () => platforms.map((platform) => ({
-      platform, health: "enabled", changedAt: 1000,
-    })),
+    getMessagingPlatformStatuses: async () => {
+      window.messagingStatusReads = (window.messagingStatusReads ?? 0) + 1;
+      return platforms.map((platform) => ({ platform, health: "enabled", changedAt: 1000 }));
+    },
     onMessagingPlatformStatusEvent: () => () => undefined,
   } : {}),
   // `delayed`: main reports the failure in a broadcast once the test calls
@@ -441,6 +443,8 @@ declare global {
     mcpGatewayInvariants?: { check: typeof checkMcpGatewayInvariants };
     networkProxyInvariants?: { check: typeof checkNetworkProxyInvariants };
     settingsNavFixture?: { selectSection: (section: SettingsSection) => void };
+    /** How many times Settings read the messaging platform statuses. */
+    messagingStatusReads?: number;
   }
 }
 window.mcpGatewayInvariants = { check: checkMcpGatewayInvariants };
@@ -469,7 +473,11 @@ const appearanceController: AppearanceController | undefined = params.get("appea
 // the nav's lane; without one the lane grows to its content and never scrolls.
 // `?shell=1` draws it inside the app shell's own frame and layer markup
 // instead, so every box between the window and the pane is the app's.
-const inShell = params.get("shell") === "1";
+// `?sheet=1` draws it as the app does today: the Settings sheet over the
+// shell, in the sheet presentation.
+const inSheet = params.get("sheet") === "1";
+const inShell = inSheet || params.get("shell") === "1";
+const sheetLayerRef = { current: null as HTMLDivElement | null };
 const root = document.getElementById("root")!;
 root.style.cssText = inShell ? "display: contents;" : "display: flex; height: 100vh;";
 document.body.style.margin = "0";
@@ -482,6 +490,7 @@ function renderSection(section: SettingsSection | null) {
       appearanceController={section ? appearanceController : undefined}
       desktopApi={section ? desktopApi : undefined}
       initialSection={section ?? undefined}
+      presentation={inSheet ? "sheet" : undefined}
       settings={settings}
       onShowNotice={(notice) => { window.noticeMessage = notice.message; }}
       onClose={() => undefined}
@@ -491,7 +500,11 @@ function renderSection(section: SettingsSection | null) {
     <div className="app-shell">
       <aside className="sidebar" />
       <main className="app-main" />
-      <div className="app-shell__settings-layer" tabIndex={-1}>{screen}</div>
+      {inSheet ? (
+        <SettingsSheet layerRef={sheetLayerRef} onClose={() => undefined}>{screen}</SettingsSheet>
+      ) : (
+        <div className="app-shell__settings-layer" tabIndex={-1}>{screen}</div>
+      )}
     </div>
   ) : screen);
 }

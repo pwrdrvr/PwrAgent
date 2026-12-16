@@ -272,8 +272,9 @@ export function SettingsScreen(props: {
    *  and kept current while the screen is up. */
   resume?: SettingsResumeMemory;
   /** `"sheet"`: drawn inside the window's Settings sheet, which carries the
-   *  brand behind it, so the nav drops its masthead and Exit row and the
-   *  title bar gets a close button. */
+   *  brand and messaging status behind it, so the nav drops its masthead
+   *  and Exit row, and the title bar drops the messaging status for a close
+   *  button. */
   presentation?: "layer" | "sheet";
   /** Fired from the title-bar messaging controller.
    *  The App-level handler closes the Settings overlay and opens the
@@ -1020,11 +1021,11 @@ export function SettingsScreen(props: {
         </div>
       </nav>
 
-      {/* Right pane — its own header (breadcrumb + MessagingStatusBar)
-          above the content. The header sits ONLY above the content
-          area, not full-width across the window — same vertical-split
-          pattern the main screen uses (Sidebar | ThreadView with
-          ThreadHeader). */}
+      {/* Right pane — its own header (breadcrumb, plus MessagingStatusBar
+          outside the sheet) above the content. The header sits ONLY
+          above the content area, not full-width across the window —
+          same vertical-split pattern the main screen uses (Sidebar |
+          ThreadView with ThreadHeader). */}
       <div className="settings-main">
         <header className="settings-titlebar">
           <div className="settings-titlebar__breadcrumb">
@@ -1064,11 +1065,15 @@ export function SettingsScreen(props: {
             )}
           </div>
           <div className="settings-titlebar__spacer" />
-          <MessagingStatusBar
-            desktopApi={props.desktopApi}
-            onOpenActivity={onOpenActivity}
-            onOpenSettings={() => openRoute("messaging")}
-          />
+          {/* The sheet opens over the app, whose title bar already carries
+              the messaging status; a second copy here only duplicates it. */}
+          {sheet ? null : (
+            <MessagingStatusBar
+              desktopApi={props.desktopApi}
+              onOpenActivity={onOpenActivity}
+              onOpenSettings={() => openRoute("messaging")}
+            />
+          )}
           {sheet && props.onClose ? (
             <SettingsCloseButton onClick={() => confirmLeave(() => props.onClose?.())} />
           ) : null}

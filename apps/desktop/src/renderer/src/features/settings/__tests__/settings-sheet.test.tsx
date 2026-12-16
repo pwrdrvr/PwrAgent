@@ -4,7 +4,7 @@
 // operator left, and the sheet's ways out to the one unsaved-edits prompt.
 import "@testing-library/jest-dom/vitest";
 import { createRef } from "react";
-import { act, cleanup, createEvent, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, createEvent, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SettingsScreen } from "../SettingsScreen";
 import { SettingsSheet } from "../SettingsSheet";
@@ -137,6 +137,40 @@ describe("the Settings sheet", () => {
     expect(within(nav()).queryByRole("button", { name: /Exit Settings/ })).not.toBeInTheDocument();
     expect(within(document.querySelector<HTMLElement>(".settings-titlebar")!)
       .getByRole("button", { name: "Exit Settings" })).toBeInTheDocument();
+  });
+
+  it("leaves the messaging status to the app's title bar behind it", async () => {
+    // The status bar belongs to the window's chrome. Settings carries its own
+    // only when it fills the window; over the app it would be a second copy.
+    const getMessagingPlatformStatuses = vi.fn(async () => [
+      { platform: "slack" as const, health: "enabled" as const, changedAt: 0 },
+    ]);
+    const desktopApi = { getMessagingPlatformStatuses } as unknown as Parameters<
+      typeof SettingsScreen
+    >[0]["desktopApi"];
+    for (const presentation of ["layer", "sheet"] as const) {
+      const view = render(
+        <SettingsScreen
+          desktopApi={desktopApi}
+          initialSection="general"
+          presentation={presentation}
+          settings={settingsState()}
+          onClose={() => undefined}
+        />,
+      );
+      const titlebar = view.container.querySelector<HTMLElement>(".settings-titlebar")!;
+      if (presentation === "sheet") {
+        // The sheet never mounts the bar, so nothing reads the statuses.
+        expect(titlebar.querySelector(".messaging-status-bar")).toBeNull();
+        expect(getMessagingPlatformStatuses).not.toHaveBeenCalled();
+      } else {
+        await waitFor(() => {
+          expect(titlebar.querySelector(".messaging-status-bar img")).not.toBeNull();
+        });
+        getMessagingPlatformStatuses.mockClear();
+      }
+      view.unmount();
+    }
   });
 
   it("closes on Escape, the close button, and a press on the dimmed app", () => {
