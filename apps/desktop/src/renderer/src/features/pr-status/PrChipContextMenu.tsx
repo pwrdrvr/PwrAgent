@@ -1,4 +1,6 @@
 import type { NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
+import { githubPullRequestArtifactsUrl } from "@pwragent/shared/contracts/pull-request-artifacts";
+import { openExternalUrl } from "../../lib/open-external-url";
 import {
   ChipContextMenu,
   type ChipContextMenuItem,
@@ -21,6 +23,7 @@ type PrChipContextMenuProps = {
 };
 
 export function PrChipContextMenu(props: PrChipContextMenuProps) {
+  const artifactsTabUrl = githubPullRequestArtifactsUrl(props.pr);
   const watchItems: ChipContextMenuItem[] = usePullRequestWatchMenuEntries(props.thread, props.pr)
     .map((entry, index) => ({
       label: entry.label,
@@ -32,6 +35,9 @@ export function PrChipContextMenu(props: PrChipContextMenuProps) {
     <ChipContextMenu
       items={[
         ...pullRequestCopyTargets(props.pr),
+        ...(artifactsTabUrl
+          ? [{ label: "Open Artifacts Tab", action: () => openExternalUrl(artifactsTabUrl), separated: true }]
+          : []),
         ...watchItems,
         ...(props.onDetach
           ? [{ label: "Detach Pull Request", action: props.onDetach, separated: true }]

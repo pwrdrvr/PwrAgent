@@ -48,6 +48,13 @@ import { detachOwnedThreadDirectory } from "../app-server/thread-directory-detac
 import { ForgeReadService, repositoryFromPr } from "../pr-status/forge-read-service";
 import { ForgeCiClient } from "../pr-status/forge-ci-client";
 import { GithubPrToolClient } from "../pr-status/github-pr-tool-client";
+import { PullRequestArtifactsService } from "../pr-status/pull-request-artifacts-service";
+import type {
+  ListPullRequestArtifactsRequest,
+  ListPullRequestArtifactsResponse,
+  PublishReviewArtifactRequest,
+  PublishReviewArtifactResponse,
+} from "@pwragent/shared/contracts/pull-request-artifacts";
 import { ForgePrToolService, type ForgePrToolScope } from "../pr-status/forge-pr-tool-service";
 import type { ForgePrToolPreflightResult } from "../agent-tools/pwragent-forge-pr-agent-tools";
 import { GitlabPrToolClient } from "../pr-status/gitlab-pr-tool-client";
@@ -4731,6 +4738,7 @@ class DesktopAppServerService {
   private forgeCiClient?: ForgeCiClient;
   private githubPrToolClient?: GithubPrToolClient;
   private gitlabPrToolClient?: GitlabPrToolClient;
+  private pullRequestArtifactsService?: PullRequestArtifactsService;
 
   getCachedPrStatus(prKey: string): Readonly<Pick<PrStatusRegistryEntry, "pr" | "fetchedAt">> | undefined {
     return this.prStatusRegistry.get(this.prRepositoryAliases.canonicalizeKey(prKey));
@@ -8888,6 +8896,31 @@ class DesktopAppServerService {
         observeActivity?.(key);
         return this.stackThreadActivity(key);
       }, observation, undefined, publishingPrs);
+  }
+
+  private getPullRequestArtifactsService(): PullRequestArtifactsService {
+    this.pullRequestArtifactsService ??= new PullRequestArtifactsService({
+      isGithubEnabled: () => getDesktopSettingsService().isForgeEnabled("github"),
+      isHostAllowed: (host) => getForgeHostRegistry().isTranscriptHostAllowed("github", host),
+      getGithubPrToolClient: () => {
+        this.githubPrToolClient ??= new GithubPrToolClient({ ci: this.getForgeCiClient() });
+        return this.githubPrToolClient;
+      },
+      defaultMergeMethod: () => getDesktopSettingsService().resolveDefaultMergeMethod(),
+    });
+    return this.pullRequestArtifactsService;
+  }
+
+  async listPullRequestArtifacts(
+    request: ListPullRequestArtifactsRequest,
+  ): Promise<ListPullRequestArtifactsResponse> {
+    return await this.getPullRequestArtifactsService().listPullRequestArtifacts(request);
+  }
+
+  async publishPullRequestReviewArtifact(
+    request: PublishReviewArtifactRequest,
+  ): Promise<PublishReviewArtifactResponse> {
+    return await this.getPullRequestArtifactsService().publishPullRequestReviewArtifact(request);
   }
 
   private forgePrToolService(context?: AgentToolCallContext): ForgePrToolService {

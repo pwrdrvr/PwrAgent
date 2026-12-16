@@ -65,7 +65,7 @@ export function ReviewProvenance(props: ReviewProvenanceProps) {
 
       {branchLabel ? (
         <CopyableThreadChip
-          aria-label={`Copy branch ${branch ?? branchLabel}`}
+          aria-label={`Copy branch ${branchLabel}`}
           className="review-chip path-copy-target"
           value={branch ?? branchLabel}
         >
@@ -78,7 +78,7 @@ export function ReviewProvenance(props: ReviewProvenanceProps) {
 
       {headCommit ? (
         <CopyableThreadChip
-          aria-label={`Copy reviewed commit ${headCommit}`}
+          aria-label={formatCommitAriaLabel(headCommit)}
           className="review-chip path-copy-target"
           tooltipText={formatCommitTooltip(context)}
           value={headCommit}
@@ -147,6 +147,13 @@ function formatBranchLabel(
   )
     ? `${branch} → ${base}`
     : branch;
+}
+
+function formatCommitAriaLabel(headCommit: string): string {
+  const shortSha = shortReviewSha(headCommit);
+  return shortSha === headCommit
+    ? `Copy reviewed commit ${shortSha}`
+    : `Copy reviewed commit ${shortSha} (${headCommit})`;
 }
 
 /**

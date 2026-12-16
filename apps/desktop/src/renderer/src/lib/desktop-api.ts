@@ -1586,6 +1586,14 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   manageThreadPrWatches?: (
     request: import("@pwragent/shared/contracts/thread-pr-watches").ThreadPrWatchesRequest,
   ) => Promise<import("@pwragent/shared/contracts/thread-pr-watches").ThreadPrWatchesResponse>;
+  /** On-demand metadata list of GitHub Pull Request Artifacts (never returns raw HTML bodies). */
+  listPullRequestArtifacts?: (
+    request: import("@pwragent/shared/contracts/pull-request-artifacts").ListPullRequestArtifactsRequest,
+  ) => Promise<import("@pwragent/shared/contracts/pull-request-artifacts").ListPullRequestArtifactsResponse>;
+  /** Publish a completed PwrAgent code-review Markdown summary to a GitHub PR's Artifacts tab. */
+  publishPullRequestReviewArtifact?: (
+    request: import("@pwragent/shared/contracts/pull-request-artifacts").PublishReviewArtifactRequest,
+  ) => Promise<import("@pwragent/shared/contracts/pull-request-artifacts").PublishReviewArtifactResponse>;
   /** List or stop what will wake a thread later, on the instance that owns it. */
   manageThreadPendingWakes?: (
     request: import("@pwragent/shared/contracts/thread-pending-wakes").ThreadPendingWakesRequest,
