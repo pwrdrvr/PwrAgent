@@ -24719,8 +24719,8 @@ describe("Composer", () => {
   // A checkout gone from disk used to raise "Branches unavailable" with Git's
   // `cannot change to …` line. The notice must name the folder and offer the
   // way forward instead, and never repeat the raw Git error.
-  // The window provides Move or Relink through context; a caller may pass it.
-  it.each(["prop", "window context"] as const)("raises a missing-folder notice with Move or Relink instead of Git's error (%s)", async (source) => {
+  // The window provides folder move/locate through context; a caller may pass it.
+  it.each(["prop", "window context"] as const)("raises a missing-folder notice with Locate Folder instead of Git's error (%s)", async (source) => {
     const onShowNotice = vi.fn();
     const onMoveProject = vi.fn();
     const directory: NavigationDirectorySummary = {
@@ -24774,7 +24774,7 @@ describe("Composer", () => {
       message: "PwrSuiteLab isn't at /repo/lab anymore.",
       tone: "warning",
     });
-    expect(notice?.actions?.map((action) => action.label)).toEqual(["Move or Relink…"]);
+    expect(notice?.actions?.map((action) => action.label)).toEqual(["Locate Folder…"]);
     notice?.actions?.[0]?.onClick();
     expect(onMoveProject).toHaveBeenCalledWith(expect.objectContaining({ key: directory.key, path: "/repo/lab" }));
   });

@@ -1,3 +1,4 @@
+import type { DesktopAssignedAgents } from "../assigned-agents/desktop-assigned-agents";
 import { readFactoryContinuationWorktreeHead } from "../factory/factory-continuation-worktree-head";
 import type { WorkflowHandler } from "../agent-tools/pwragent-workflow-graph-agent-tools";
 import { isDaybreak, isRetiredDaybreakAlias, modelCyberPrograms, threadCyberProgram } from "@pwragent/shared/codex-daybreak";
@@ -188,6 +189,7 @@ import {
   type OpenPrBaseHint,
 } from "../../shared/pull-request-publication";
 import {
+  acpModelRunsOnLocalProvider,
   attributeCodexProviderUsageLine,
   codexProviderIdOfModel,
   providerRunsOnHarness,
@@ -299,6 +301,7 @@ import {
   type AppServerPendingThreadStartPhase,
   type AppServerPendingThreadStartReport,
   type AppServerPendingRequestNotification,
+  type PendingRequestSubAgentOrigin,
   type AppServerReadThreadRequest,
   type AppServerReadThreadResponse,
   type AppServerThreadAutoCompactionStatus,
@@ -1655,6 +1658,7 @@ export class DesktopBackendRegistry {
   private starMapHandler?: PwrAgentStarMapHandler;
   private threadTodoHandler?: PwrAgentThreadTodoHandler;
   private terminalOutputHandler?: TerminalOutputToolHandler;
+  assignedAgents?: DesktopAssignedAgents;
   workflowHandler?: WorkflowHandler;
   scriptHandler?: ScriptHandler;
   private openAIDecisionsHandler?: PwrAgentOpenAIDecisionsHandler;
@@ -2735,6 +2739,7 @@ export class DesktopBackendRegistry {
         this.isJobMonitorCreationEnabled({ ...context, turnId: this.jobMonitorCreationTurnId(context) }, { forCatalog: true }),
       handleCodexAppServerUnexpectedExit: (...args: Parameters<typeof this.codexRuntimeSupervisor.handleCodexAppServerUnexpectedExit>) => this.codexRuntimeSupervisor.handleCodexAppServerUnexpectedExit(...args),
       handleServerRequest: (...args: Parameters<typeof this.handleServerRequest>) => this.handleServerRequest(...args),
+      rerouteCodexNativeSubAgentRequests: (threadId: string) => this.rerouteCodexNativeSubAgentRequests(threadId),
       handoffThreadWorkspace: (...args: Parameters<ThreadWorkspaceService["handoffThreadWorkspace"]>) => this.threadWorkspaceService.handoffThreadWorkspace(...args),
       hasActiveCodexWork: (...args: Parameters<typeof this.hasActiveCodexWork>) => this.hasActiveCodexWork(...args),
       holdBackendSelfStartedTurn: (...args: Parameters<typeof this.holdBackendSelfStartedTurn>) => this.holdBackendSelfStartedTurn(...args),
@@ -2942,6 +2947,7 @@ export class DesktopBackendRegistry {
       get threadTodoHandler() { return current().threadTodoHandler; },
       get fileOutlineTool() { return current().fileOutlineTool; },
       get terminalOutputHandler() { return current().terminalOutputHandler; },
+      get assignedAgentHandler() { return current().assignedAgents?.handle; },
       get workflowHandler() { return current().workflowHandler; },
       get scriptHandler() { return current().scriptHandler; },
       get openAIDecisionsHandler() { return current().openAIDecisionsHandler; },
@@ -5077,7 +5083,7 @@ export class DesktopBackendRegistry {
   async isThreadActiveForService({ backend, threadId }: {
     backend: AppServerBackendKind;
     threadId: string;
-  }): Promise<boolean> {
+  }, purpose?: "assigned"): Promise<boolean> {
     await this.subAgentStartupReconciliation;
     this.assertNotBootstrap("isThreadActiveForService");
     if (this.closed || (backend === "codex" && this.isCodexBootstrapDeferredFn())) {
@@ -5088,6 +5094,18 @@ export class DesktopBackendRegistry {
     if (isAcpBackendId(backend)) {
       const session = this.acpBackend.getSession(backend, threadId);
       return session !== undefined && session.archivedAt === undefined;
+    }
+    // Assigned workers are ordinary threads created by this owner. Check
+    // the exact binding on every reuse, without listing unrelated threads.
+    if (purpose === "assigned" && backend === "codex" && this.codexClient.readThreadSummary) {
+      try {
+        const summary = await this.codexClient.readThreadSummary(threadId);
+        return summary.archivedAt === undefined;
+      } catch (error) {
+        // Only an authoritative absence permits creating a replacement.
+        if (error instanceof Error && /thread not found:/i.test(error.message)) return false;
+        throw error;
+      }
     }
     const diagnostics = { callerReason: "federation-services" };
     const threads = await this.codexClient.listThreads({
@@ -11766,6 +11784,7 @@ export class DesktopBackendRegistry {
       appManagementHandler: this.appManagementHandler,
       currentTurnInputSource: this.currentTurnInputSource,
       automationInspectionHandler: this.automationInspectionHandler,
+      assignedAgentHandler: this.assignedAgents?.handle,
       workflowHandler: this.workflowHandler,
       scriptHandler: this.scriptHandler,
       federationHandler: this.federationHandler,
@@ -12298,6 +12317,21 @@ export class DesktopBackendRegistry {
     if (backend !== "codex" && backend !== "claude" && !isAcpBackendId(backend)) {
       throw new Error("Thread forking is supported by the Codex, Claude, and ACP backends.");
     }
+    // Refuse a turn boundary the backend cannot honour here, before a
+    // worktree or setup scripts run, rather than fork the whole thread. ACP
+    // `session/fork` takes none; a Codex App Server before 0.144 has no
+    // `lastTurnId` (the client still refuses it if this summary is stale).
+    if (request.lastTurnId?.trim() || request.beforeTurnId?.trim()) {
+      if (isAcpBackendId(backend)) {
+        throw new Error("This agent can fork only from its latest reply.");
+      }
+      if (
+        backend === "codex"
+        && this.codexBackendSummary?.capabilities.threadForkFromTurn?.scope === "latest-turn"
+      ) {
+        throw new Error("This Codex version cannot fork from an earlier turn. Update Codex to fork from here.");
+      }
+    }
 
     return await this.withPendingThreadStart(
       { ...request, backend, cwd: request.directoryPath },
@@ -12394,6 +12428,8 @@ export class DesktopBackendRegistry {
           cwd: cwd!,
           model: modelSettings.model,
           executionMode,
+          ...(request.lastTurnId?.trim() ? { lastTurnId: request.lastTurnId.trim() } : {}),
+          ...(request.beforeTurnId?.trim() ? { beforeTurnId: request.beforeTurnId.trim() } : {}),
           linkedDirectories: dedupeLinkedDirectoriesByNormalizedIdentity(
             linkedDirectories.map(normalizeLinkedDirectoryKind),
           ),
@@ -15187,6 +15223,15 @@ export class DesktopBackendRegistry {
         threadId: params.threadId ?? null,
       });
       return undefined;
+    }
+  }
+
+  async startAssignedTurn(params: Parameters<DesktopBackendRegistry["startTurn"]>[0], source: "agent" | "automation") {
+    try {
+      return await this.startTurn(params, source);
+    } catch (error) {
+      if (error instanceof ThreadAlreadyActiveError || error instanceof CodexThreadBusyBeforeStartError) return "busy" as const;
+      throw error;
     }
   }
 
@@ -21787,6 +21832,7 @@ export class DesktopBackendRegistry {
         appManagementAllowed: caller ? await this.canManagePwrAgent(caller, true) : false,
         appManagementHandler: this.appManagementHandler,
         automationInspectionHandler: this.automationInspectionHandler,
+        assignedAgentHandler: this.assignedAgents?.handle,
         workflowHandler: this.workflowHandler,
         scriptHandler: this.scriptHandler,
         federationHandler: this.federationHandler,
@@ -25584,9 +25630,9 @@ export class DesktopBackendRegistry {
     backend: AppServerBackendKind;
     threadId: string;
   }): Promise<{ model?: string; reasoningEffort?: string }> {
-    if (params.backend === "codex") {
-      // The same resolution the title turn makes, so the sub-agent record
-      // never names a model that did not run.
+    // The same resolution the title turn makes, so the sub-agent record
+    // never names a model that did not run.
+    const codexTitleRuntime = async () => {
       const selection = await this.codexClient.resolveHelperModelSelection?.({
         helper: "thread_titles",
       });
@@ -25596,6 +25642,9 @@ export class DesktopBackendRegistry {
           ? { reasoningEffort: selection.reasoningEffort }
           : {}),
       };
+    };
+    if (params.backend === "codex") {
+      return await codexTitleRuntime();
     }
     if (!isAcpBackendId(params.backend)) {
       return {};
@@ -25606,6 +25655,14 @@ export class DesktopBackendRegistry {
       (typeof session?.acpRuntime?.configValues?.model === "string"
         ? session.acpRuntime.configValues.model
         : undefined);
+    // A thread on a local model is named by the Codex title helper instead.
+    if (acpModelRunsOnLocalProvider({
+      backend: params.backend,
+      model,
+      providers: this.resolveCodexModelProvidersFn(),
+    })) {
+      return await codexTitleRuntime();
+    }
     const reasoningEffort =
       params.backend === "acp:grok"
         ? GROK_TITLE_HELPER_SESSION_POLICY.reasoningEffort
@@ -25790,6 +25847,13 @@ export class DesktopBackendRegistry {
     request: AppServerPendingRequestNotification,
     signal?: AbortSignal,
   ): Promise<unknown> {
+    if (request.method === "item/tool/call") {
+      const allowed = this.assignedAgents?.store.tools({ backend, threadId: request.params.threadId });
+      if (allowed && (typeof request.params.tool !== "string" || !allowed.includes(request.params.tool)
+        || (request.params.namespace != null && request.params.namespace !== "pwragent"))) {
+        return toDynamicToolResponse({ ok: false, code: "forbidden", message: "Tool outside assigned role" });
+      }
+    }
     // A host that restricts agent tools refuses every other tool here, before
     // any route, so a call the model makes up without an advertisement fails
     // the same way as one for a tool that was never wired.
@@ -25985,6 +26049,7 @@ export class DesktopBackendRegistry {
         appManagementHandler: this.appManagementHandler,
         currentTurnInputSource: this.currentTurnInputSource,
         automationInspectionHandler: this.automationInspectionHandler,
+        assignedAgentHandler: this.assignedAgents?.handle,
         workflowHandler: this.workflowHandler,
         scriptHandler: this.scriptHandler,
         federationHandler: this.federationHandler,
@@ -26132,9 +26197,25 @@ export class DesktopBackendRegistry {
       });
     }
 
+    // A Codex native worker's request belongs to the run of the visible
+    // thread that owns it: a worker an automation spawned is held to that
+    // automation's rules, or its request would wait on a thread nobody reads.
+    const workerOwnerThreadId = backend === "codex"
+      ? this.subAgentMonitorService.codexNativeSubAgentRequestOwner(request.params.threadId)
+      : undefined;
+    const automationRequest = workerOwnerThreadId
+      ? {
+          ...request,
+          params: {
+            ...request.params,
+            threadId: workerOwnerThreadId,
+            turnId: this.context.turnState.activeTurnIdForThread({ backend, threadId: workerOwnerThreadId }) ?? null,
+          },
+        } as AppServerPendingRequestNotification
+      : request;
     const headlessAutomation = this.headlessAutomation.findHeadlessAutomationTurnForRequest(
       backend,
-      request,
+      automationRequest,
     );
     if (backend === "codex" && headlessAutomation && isMcpToolApproval(request)) {
       const serverName = String(request.params.serverName ?? "");
@@ -26151,7 +26232,7 @@ export class DesktopBackendRegistry {
         : selected.providerServersEnabled;
       const consent = headlessAutomation.mcpAllowedServerNames?.includes(serverName)
         && stillSelected
-        && this.headlessAutomation.findHeadlessAutomationTurnForRequest(backend, request)?.automationRunId === headlessAutomation.automationRunId
+        && this.headlessAutomation.findHeadlessAutomationTurnForRequest(backend, automationRequest)?.automationRunId === headlessAutomation.automationRunId
         ? buildAutomationMcpConsent({ request, serverNames: [serverName, ...aliases], toolAllowlist: headlessAutomation.toolAllowlist })
         : undefined;
       return consent ?? { action: "cancel", content: null, _meta: null };
@@ -26214,16 +26295,26 @@ export class DesktopBackendRegistry {
       });
       return reviewDecline;
     }
-    const routedRequest = managedReview
-      ? {
-          ...request,
-          params: {
-            ...request.params,
-            threadId: managedReview.parentThreadId,
-            turnId: managedReview.turnId,
-          },
-        } as AppServerPendingRequestNotification
-      : request;
+    // A Codex native worker has no navigation row and its transcript window
+    // takes no answers, so its request waits on the visible thread that owns
+    // it. The answer still resolves the worker's own request. Handoff and
+    // instance threads are ordinary threads and keep their own requests.
+    const subAgentOwnerThreadId = managedReview ? undefined : workerOwnerThreadId;
+    const subAgentRoute = subAgentOwnerThreadId
+      ? this.routeCodexNativeSubAgentRequest(request, subAgentOwnerThreadId)
+      : undefined;
+    const routedRequest = subAgentRoute
+      ? subAgentRoute.notification
+      : managedReview
+        ? {
+            ...request,
+            params: {
+              ...request.params,
+              threadId: managedReview.parentThreadId,
+              turnId: managedReview.turnId,
+            },
+          } as AppServerPendingRequestNotification
+        : request;
     // Elicitation IDs belong to the child server. The parent card is resolved by request ID.
     if (managedReview && request.method === "mcpServer/elicitation/request" && request.params.mode === "url") {
       delete routedRequest.params.elicitationId;
@@ -26240,6 +26331,15 @@ export class DesktopBackendRegistry {
         turnId: managedReview.turnId,
       });
     }
+    if (subAgentOwnerThreadId) {
+      backendRegistryLog.info("Codex sub-agent request routed to its visible thread", {
+        method: request.method,
+        parentThreadId: subAgentOwnerThreadId,
+        requestId: request.params.requestId,
+        subAgentThreadId: request.params.threadId,
+        subAgentTurnId: request.params.turnId,
+      });
+    }
 
     const key = buildPendingRequestKey({
       backend: routedBackend,
@@ -26253,6 +26353,7 @@ export class DesktopBackendRegistry {
     let cancelElicitation: (() => void) | undefined;
     const response = await new Promise<SubmitServerRequestRequest["response"]>((resolve, reject) => {
       const pending: PendingServerRequest = {
+        ...(subAgentRoute ? { owner: subAgentRoute.owner, subAgent: true as const } : {}),
         ...(managedReview ? { owner: {
           backend, threadId: request.params.threadId, turnId: request.params.turnId ?? undefined,
           ...(typeof request.params.elicitationId === "string" ? { elicitationId: request.params.elicitationId } : {}),
@@ -26275,10 +26376,18 @@ export class DesktopBackendRegistry {
         signal.addEventListener("abort", cancelElicitation, { once: true });
       }
 
-      void this.emit({
-        backend: routedBackend,
-        notification: routedRequest as AppServerNotification,
-      }).catch((error) => {
+      void (async () => {
+        // The request is registered before its card is named, so a worker
+        // whose turn ends meanwhile still withdraws it.
+        if (subAgentOwnerThreadId) {
+          await this.publishCodexNativeSubAgentCard(key, pending, request.params.threadId, subAgentOwnerThreadId);
+          return;
+        }
+        await this.emit({
+          backend: routedBackend,
+          notification: pending.notification as AppServerNotification,
+        });
+      })().catch((error) => {
         backendRegistryLog.error(
           "failed to publish pending server request; keeping request pending",
           {
@@ -26298,6 +26407,138 @@ export class DesktopBackendRegistry {
     }
     if (request.method !== "mcpServer/elicitation/request") return response;
     return await this.threadMcpConnections.settleMcpProjectToolApprovalChoice(response, projectOffer);
+  }
+
+  /**
+   * A Codex native worker's request as it waits on the visible thread that
+   * owns the worker. The answer still resolves the worker's own request. It
+   * carries none of the owner's turns: the owner's turn can end while the
+   * worker waits, and the card must outlive it.
+   */
+  private routeCodexNativeSubAgentRequest(
+    request: AppServerPendingRequestNotification,
+    ownerThreadId: string,
+  ): { notification: AppServerPendingRequestNotification; owner: NonNullable<PendingServerRequest["owner"]> } {
+    const origin: PendingRequestSubAgentOrigin = { kind: "codex-native", threadId: request.params.threadId };
+    const notification = {
+      ...request,
+      params: { ...request.params, threadId: ownerThreadId, turnId: null, subAgent: origin },
+    } as AppServerPendingRequestNotification;
+    // Elicitation IDs belong to the worker's server; the card is resolved by request ID.
+    if (request.method === "mcpServer/elicitation/request" && request.params.mode === "url") {
+      delete notification.params.elicitationId;
+    }
+    return {
+      notification,
+      owner: {
+        backend: "codex",
+        threadId: request.params.threadId,
+        turnId: request.params.turnId ?? undefined,
+        ...(typeof request.params.elicitationId === "string" ? { elicitationId: request.params.elicitationId } : {}),
+      },
+    };
+  }
+
+  /**
+   * Names a routed worker card, then publishes it while it is still the
+   * owning thread's newest request. A newer card published while this one
+   * was being named stays on top; answering it republishes this one, named.
+   */
+  private async publishCodexNativeSubAgentCard(
+    key: string,
+    pending: PendingServerRequest,
+    workerThreadId: string,
+    ownerThreadId: string,
+  ): Promise<void> {
+    const origin = await this.subAgentMonitorService
+      .describeCodexNativeSubAgent(workerThreadId, ownerThreadId)
+      .catch(() => undefined);
+    if (this.pendingServerRequests.get(key) !== pending) return;
+    if (origin) {
+      pending.notification = { ...pending.notification, params: { ...pending.notification.params, subAgent: origin } };
+    }
+    if (this.pendingServerRequests.latestFor(pending.backend, ownerThreadId) !== pending) return;
+    await this.emit({ backend: pending.backend, notification: pending.notification as AppServerNotification });
+  }
+
+  /**
+   * A worker's link to its owner can be recorded after the worker asked:
+   * Codex can deliver the worker's request before PwrAgent has read the
+   * spawn, and after a restart before the thread list groups the workers.
+   * Its requests then wait on the worker's hidden thread id, or, for a
+   * nested worker whose parent worker was not linked yet, on that parent's.
+   * When `threadId` gains a link, move every request waiting on it to the
+   * visible owner. A request whose turn ended meanwhile, or that an
+   * automation owning that thread would cancel, is withdrawn instead.
+   */
+  private async rerouteCodexNativeSubAgentRequests(threadId: string): Promise<void> {
+    const moved: Array<{ key: string; pending: PendingServerRequest; workerThreadId: string; ownerThreadId: string }> = [];
+    const cancelled: PendingServerRequest[] = [];
+    // Only the cards on this thread, oldest first: a link per listed worker
+    // must not scan every pending request.
+    for (const key of this.pendingServerRequests.keysOnThread("codex", threadId).reverse()) {
+      const pending = this.pendingServerRequests.get(key);
+      if (!pending) continue;
+      const { notification, owner } = pending;
+      // A managed review's routed request belongs to that review.
+      if (owner && !pending.subAgent) continue;
+      // An answer in flight resolves where the request stands.
+      if (this.answeringServerRequests.has(key)) continue;
+      const workerThreadId = owner?.threadId ?? threadId;
+      const ownerThreadId = this.subAgentMonitorService.codexNativeSubAgentRequestOwner(workerThreadId);
+      if (!ownerThreadId || ownerThreadId === threadId) continue;
+      // The request as the worker raised it.
+      const request = owner
+        ? {
+            ...notification,
+            params: {
+              ...notification.params,
+              threadId: owner.threadId,
+              turnId: owner.turnId ?? null,
+              ...(owner.elicitationId ? { elicitationId: owner.elicitationId } : {}),
+            },
+          } as AppServerPendingRequestNotification
+        : notification;
+      this.pendingServerRequests.delete(key);
+      const automationRequest = {
+        ...request,
+        params: {
+          ...request.params,
+          threadId: ownerThreadId,
+          turnId: this.context.turnState.activeTurnIdForThread({ backend: "codex", threadId: ownerThreadId }) ?? null,
+        },
+      } as AppServerPendingRequestNotification;
+      // A request whose turn already ended, or that an automation owns, is
+      // withdrawn as it would have been had the link been known.
+      if (pending.raisedTurnEnded
+        || this.headlessAutomation.findHeadlessAutomationTurnForRequest("codex", automationRequest)) {
+        cancelled.push(pending);
+        continue;
+      }
+      const route = this.routeCodexNativeSubAgentRequest(request, ownerThreadId);
+      pending.owner = route.owner;
+      pending.subAgent = true;
+      pending.notification = route.notification;
+      const movedKey = buildPendingRequestKey({ backend: "codex", threadId: ownerThreadId, requestId: request.params.requestId });
+      this.pendingServerRequests.set(movedKey, pending);
+      moved.push({ key: movedKey, pending, workerThreadId, ownerThreadId });
+    }
+    if (moved.length === 0 && cancelled.length === 0) return;
+    backendRegistryLog.info("Codex sub-agent requests moved to their visible thread", {
+      cancelled: cancelled.length,
+      moved: moved.length,
+      threadId,
+    });
+    for (const pending of cancelled) pending.resolve(buildHeadlessAutomationRequestCancelResponse(pending.notification));
+    // Clear the cards where they waited before.
+    for (const pending of [...moved.map((entry) => entry.pending), ...cancelled]) {
+      await this.emit({ backend: "codex", notification: {
+        method: "serverRequest/resolved", params: { threadId, requestId: pending.notification.params.requestId },
+      } });
+    }
+    for (const { key, pending, workerThreadId, ownerThreadId } of moved) {
+      await this.publishCodexNativeSubAgentCard(key, pending, workerThreadId, ownerThreadId);
+    }
   }
 
   /**
@@ -26587,6 +26828,8 @@ export class DesktopBackendRegistry {
     arguments?: unknown;
   }): Promise<string | null> {
     if (this.isFactoryBuilderCall(params.backend, params)) return "Factory builders cannot call owner tools";
+    const allowed = this.assignedAgents?.store.tools(params);
+    if (allowed && !allowed.includes(params.tool)) return "Tool outside assigned role";
     const refusal = localAgentToolRefusal(params.tool);
     if (refusal) return refusal;
     if (params.tool === GET_CURRENT_TURN_INPUT_SOURCE) return null;
@@ -26769,7 +27012,7 @@ export class DesktopBackendRegistry {
     });
   }
 
-  private async buildAgentMessageOrigin(params: {
+  async buildAgentMessageOrigin(params: {
     backend: AppServerBackendKind;
     threadId: string;
     turnId?: string;
@@ -29513,6 +29756,8 @@ export class DesktopBackendRegistry {
       }
       // An MCP elicitation cannot keep its provider turn alive after that
       // turn ends. Retaining it lets a later read resurrect the ended turn.
+      // Nor can a request a sub-agent raised on another thread: its card
+      // would answer a turn that is gone.
       // A turn the operator did not stop ended on the agent's own word, so
       // they may still be looking for a card the agent pointed them at.
       const completedTurnStatus = readRecord(readRecord(event.notification.params)?.turn)?.status;
@@ -29528,7 +29773,11 @@ export class DesktopBackendRegistry {
             if (String(request.params.requestId).startsWith(FORGE_TOOL_REQUEST_ID_PREFIX)) withdrawnForgeApprovals.push(request);
           }
         }
-        await this.settleMcpRequests(withdrawn, { action: "cancel", content: null, _meta: null });
+        await this.settlePendingRequests(withdrawn, ({ notification }) => buildHeadlessAutomationRequestCancelResponse(notification));
+      }
+      for (const key of this.pendingServerRequests.forRaisedTurn(event.backend, event.notification.params.threadId, completedTurnId)) {
+        const pending = this.pendingServerRequests.get(key);
+        if (pending) pending.raisedTurnEnded = true;
       }
       delivery.withdrawnForgeApprovals = withdrawnForgeApprovals;
     }
@@ -29913,7 +30162,10 @@ export class DesktopBackendRegistry {
     });
   }
 
-  private async settleMcpRequests(keys: ReadonlySet<string>, response: SubmitServerRequestRequest["response"]): Promise<void> {
+  private async settlePendingRequests(
+    keys: ReadonlySet<string>,
+    response: SubmitServerRequestRequest["response"] | ((pending: PendingServerRequest) => SubmitServerRequestRequest["response"]),
+  ): Promise<void> {
     const resolved: PendingServerRequest[] = [];
     const uncovered = new Map<string, PendingServerRequest>();
     for (const key of keys) {
@@ -29930,7 +30182,7 @@ export class DesktopBackendRegistry {
       resolved.push(pending);
     }
     // Remove the whole batch before resolving any provider promises or notifying listeners.
-    for (const pending of resolved) pending.resolve(response);
+    for (const pending of resolved) pending.resolve(typeof response === "function" ? response(pending) : response);
     for (const { backend, notification } of resolved) {
       const { threadId, turnId, requestId } = notification.params;
       await this.emit({ backend, notification: { method: "serverRequest/resolved", params: {
@@ -29949,7 +30201,26 @@ export class DesktopBackendRegistry {
     const { event } = delivery;
     if (event.notification.method === "mcpServer/elicitation/complete") {
       const { params } = event.notification;
-      await this.settleMcpRequests(this.pendingServerRequests.completions(event.backend, params.threadId, params), { action: "accept" });
+      await this.settlePendingRequests(this.pendingServerRequests.completions(event.backend, params.threadId, params), { action: "accept" });
+      return;
+    }
+    const method: string = event.notification.method;
+    const params = readRecord(event.notification.params);
+    const unloadedThreadId = typeof params?.threadId === "string"
+      && (method === "thread/closed"
+        || (method === "thread/status/changed" && readStatusType(params.status) === "notLoaded"))
+      ? params.threadId
+      : undefined;
+    if (unloadedThreadId) {
+      // A Codex thread stays loaded while one of its requests waits, so a
+      // request raised on a thread that unloaded is stale; release it. The
+      // thread a routed request waits on unloading changes nothing: Codex
+      // 0.177 kept a worker waiting on its approval after its parent closed,
+      // and the worker went on once answered (protocol-captures.md).
+      const withdrawn = this.pendingServerRequests.forUnloadedThread(event.backend, unloadedThreadId);
+      if (withdrawn.size > 0) {
+        await this.settlePendingRequests(withdrawn, ({ notification }) => buildHeadlessAutomationRequestCancelResponse(notification));
+      }
       return;
     }
     if (event.notification.method === "serverRequest/resolved") {

@@ -23,13 +23,15 @@ test("research stays hidden until the experiment is enabled and hides again when
     await app.window.screenshot({ path: path.resolve(specDir, "../../../.local/research-experiment-off.png") });
     await toggle.click();
     await expect(toggle).toBeChecked();
-    await nav.getByRole("button", { name: /Exit Settings/i }).click();
+    await nav.page().getByRole("dialog", { name: "Settings", exact: true })
+      .getByRole("button", { name: "Exit Settings", exact: true }).click();
     await app.window.getByRole("tab", { name: "Research", exact: true }).click();
     await expect(app.window.getByRole("region", { name: "Research", exact: true }).getByText(RESEARCH_FIXTURE_OBJECTIVE, { exact: true }).first()).toBeVisible();
     await app.window.getByRole("button", { name: "Open settings" }).click();
     await nav.getByRole("button", { name: "Experimental", exact: true }).click();
     await app.window.getByRole("switch", { name: "Enable research runs", exact: true }).click();
-    await nav.getByRole("button", { name: /Exit Settings/i }).click();
+    await nav.page().getByRole("dialog", { name: "Settings", exact: true })
+      .getByRole("button", { name: "Exit Settings", exact: true }).click();
     await expect(app.window.getByRole("tab", { name: "Research", exact: true })).toHaveCount(0);
     await expect(app.window.getByRole("region", { name: "Research", exact: true })).toHaveCount(0);
   } finally { await app.close(); }

@@ -5,10 +5,12 @@ import {
   useEffect,
   useId,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
 import type { DesktopApi } from "../../lib/desktop-api";
+import type { ThreadLinkSource } from "../../lib/thread-links";
 import { normalizeImageFile } from "../../lib/image-normalization";
 import { CloseIcon } from "../../icons";
 import {
@@ -20,6 +22,13 @@ import {
   readFileAsImageDataUrl,
 } from "../composer/composer-image-files";
 import { isAnswerSubmitKey } from "./freeform-answer-keys";
+import { presentPendingRequestSubAgent } from "./pending-approval-model";
+import { PendingRequestSubAgentLine } from "./PendingRequestSubAgentLine";
+import {
+  questionnaireHotkey,
+  questionnaireHotkeyFocusAllowed,
+  questionnaireHotkeyIndex,
+} from "./questionnaire-hotkeys";
 import {
   addQuestionnaireImages,
   answerQuestionnaireOption,
@@ -42,6 +51,9 @@ import {
 
 type PendingQuestionnaireProps = {
   busy?: boolean;
+  /** Opens a Codex worker's transcript from the line naming the sub-agent that asked. */
+  desktopApi?: Pick<DesktopApi, "openSubAgentTranscriptWindow">;
+  threadLinkSource?: ThreadLinkSource;
   state: PendingQuestionnaireState;
   onChange: (state: PendingQuestionnaireState) => void;
   onSubmit: (state: PendingQuestionnaireState) => Promise<void> | void;
@@ -130,6 +142,7 @@ export function resizeFreeformTextarea(element: HTMLTextAreaElement | null): voi
 }
 
 export function PendingQuestionnaire(props: PendingQuestionnaireProps) {
+  const subAgent = useMemo(() => presentPendingRequestSubAgent(props.state.subAgent), [props.state.subAgent]);
   const question = props.state.questions[props.state.currentIndex];
   const answer = props.state.answers[props.state.currentIndex];
   const promptRef = useRef<HTMLHeadingElement>(null);
@@ -288,6 +301,13 @@ export function PendingQuestionnaire(props: PendingQuestionnaireProps) {
           Question {props.state.currentIndex + 1} of {props.state.questions.length}
         </span>
       </div>
+      {subAgent ? (
+        <PendingRequestSubAgentLine
+          desktopApi={props.desktopApi}
+          subAgent={subAgent}
+          threadLinkSource={props.threadLinkSource}
+        />
+      ) : null}
 
       <div className="transcript-questionnaire__prompt">
         {question.header ? <p className="eyebrow">{question.header}</p> : null}
@@ -465,6 +485,26 @@ function QuestionnaireOptions({
   const [focusedKey, setFocusedKey] = useState<string>();
   const [inPreview, setInPreview] = useState(false);
   const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const latestRef = useRef({ options, disabled, onChoose });
+  latestRef.current = { options, disabled, onChoose };
+  // 1 to 9 pick that option, as a click on it does, when focus is in this
+  // card's transcript pane or nowhere in particular and not in a field.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const container = containerRef.current;
+      const current = latestRef.current;
+      if (!container || current.disabled) return;
+      const index = questionnaireHotkeyIndex(event, current.options.length);
+      if (index === undefined) return;
+      const card = container.closest(".transcript-questionnaire") ?? container;
+      if (!questionnaireHotkeyFocusAllowed(document.activeElement, card)) return;
+      event.preventDefault();
+      current.onChoose(current.options[index].key);
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, []);
   const consideredKey = inPreview ? focusedKey : hoveredKey ?? focusedKey;
   const hasPreviews = options.some((option) => option.preview);
   const preview = options.find((option) => option.key === consideredKey)?.preview;
@@ -488,6 +528,7 @@ function QuestionnaireOptions({
   };
   return (
     <div
+      ref={containerRef}
       className="transcript-questionnaire__options"
       onMouseLeave={hasPreviews ? () => {
         cancelHoverSwitch();
@@ -505,7 +546,8 @@ function QuestionnaireOptions({
           Remove the screenshots to choose an option.
         </p>
       ) : null}
-      {options.map((option) => {
+      {options.map((option, index) => {
+        const hotkey = questionnaireHotkey(index);
         const selected = answer?.kind === "multi"
           ? answer.optionKeys.includes(option.key)
           : answer?.kind === "option" && answer.optionKey === option.key;
@@ -519,6 +561,7 @@ function QuestionnaireOptions({
               }${previewed ? " is-previewed" : ""}`}
               type="button"
               aria-pressed={selected}
+              aria-keyshortcuts={hotkey}
               aria-describedby={blockedByScreenshots ? screenshotChoiceHintId
                 : previewed ? previewId : undefined}
               onMouseEnter={hasPreviews ? () => hoverOption(option.key) : undefined}
@@ -535,8 +578,12 @@ function QuestionnaireOptions({
               onClick={() => onChoose(option.key)}
             >
               <span className="transcript-questionnaire__option-label">
-                <span className="transcript-questionnaire__option-key">
-                  {option.key}
+                <span
+                  className={`transcript-questionnaire__option-key${
+                    hotkey ? " transcript-questionnaire__option-key--hotkey" : ""
+                  }`}
+                >
+                  {index + 1}
                 </span>
                 <span>{option.recommended ? withoutRecommendedMarker(option.label) : option.label}</span>
                 {option.recommended ? (

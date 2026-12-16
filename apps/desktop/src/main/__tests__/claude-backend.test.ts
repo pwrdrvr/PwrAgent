@@ -1,4 +1,4 @@
-import { ChildProcess } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
@@ -6,6 +6,7 @@ import { createInterface } from "node:readline";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { HookEvent, HookInput, Options, Query, SDKMessage, SDKUserMessage, SessionMessage, query } from "@anthropic-ai/claude-agent-sdk";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
@@ -530,7 +531,10 @@ describe("Claude SDK backend", () => {
       query: f.run,
     } as unknown as Awaited<ReturnType<typeof claudeSdk.loadClaudeAgentSdk>>);
     const harness = vi.spyOn(claudeModels, "claudeHarnessOptions").mockImplementation((_command, env, owner) => {
-      owner?.spawned(new ChildProcess());
+      const child = Object.assign(new EventEmitter(), {
+        killed: false, exitCode: null, signalCode: null,
+      });
+      owner?.spawned(child as ChildProcess);
       return { env };
     });
     const backend = f.openBackend({
@@ -6079,6 +6083,141 @@ describe("Claude thread rewind", () => {
     await f.waitForTurn();
     expect(f.queries.at(-1)).toMatchObject({ resume: SDK_SESSION, resumeSessionAt: "assistant-1" });
     expect((await f.store.read(threadId)).resumeSessionAt).toBeUndefined();
+  });
+
+  it("forks from an earlier reply: keeps that turn, resumes Claude after it, and leaves the source alone", async () => {
+    const prompts: SDKUserMessage[] = [];
+    const f = await fixture(promptRecorder(prompts));
+    Object.assign(f.backendOptions, { getSessionMessages: sessionMessages(prompts) });
+    const { threadId: sourceId, turnIds } = await runTurns(f, ["First prompt", "Second prompt", "Third prompt"]);
+
+    const { threadId } = await f.backend.forkThread({
+      sourceThreadId: sourceId, cwd: f.root, executionMode: "default", lastTurnId: turnIds[0],
+    });
+
+    expect((await f.backend.readThread(threadId)).entries.map((entry) => entry.id))
+      .toEqual([`user:${turnIds[0]}`, "answer-1"]);
+    const stored = await f.store.read(threadId);
+    expect(stored).toMatchObject({ forkFromSdkSessionId: SDK_SESSION, resumeSessionAt: "assistant-1" });
+    expect((await f.backend.readThread(sourceId)).entries).toHaveLength(6);
+
+    await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Another way" }] });
+    await f.waitForTurn();
+    expect(f.queries.at(-1)).toMatchObject({ resume: SDK_SESSION, resumeSessionAt: "assistant-1", forkSession: true });
+  });
+
+  it("forks before a turn, and forks the whole thread from its last turn", async () => {
+    const prompts: SDKUserMessage[] = [];
+    const f = await fixture(promptRecorder(prompts));
+    Object.assign(f.backendOptions, { getSessionMessages: sessionMessages(prompts) });
+    const { threadId: sourceId, turnIds } = await runTurns(f, ["First prompt", "Second prompt"]);
+
+    const before = await f.backend.forkThread({
+      sourceThreadId: sourceId, cwd: f.root, executionMode: "default", beforeTurnId: turnIds[1],
+    });
+    expect((await f.store.read(before.threadId)).resumeSessionAt).toBe("assistant-1");
+
+    const whole = await f.backend.forkThread({
+      sourceThreadId: sourceId, cwd: f.root, executionMode: "default", lastTurnId: turnIds[1],
+    });
+    expect((await f.backend.readThread(whole.threadId)).entries).toHaveLength(4);
+    expect((await f.store.read(whole.threadId)).resumeSessionAt).toBeUndefined();
+
+    await expect(f.backend.forkThread({
+      sourceThreadId: sourceId, cwd: f.root, executionMode: "default", beforeTurnId: turnIds[0],
+    })).rejects.toThrow("Nothing comes before this turn");
+    await expect(f.backend.forkThread({
+      sourceThreadId: sourceId, cwd: f.root, executionMode: "default", lastTurnId: "turn-missing",
+    })).rejects.toThrow("does not have the turn");
+  });
+
+  /**
+   * Fork from here, chained: a fork of a fork that has sent nothing yet still
+   * continues the source's Claude session, at the point its own cut left. The
+   * promise: every fork keeps exactly the turns up to the one it ends at, and
+   * its first turn resumes Claude right after that turn's reply.
+   */
+  type ForkStep = { from: number; kind: "last" | "before"; turn: number };
+  type ForkScenario = { turns: number; forks: ForkStep[]; sendIn: number };
+
+  async function replayForkChain(scenario: ForkScenario) {
+    const prompts: SDKUserMessage[] = [];
+    const f = await fixture(promptRecorder(prompts));
+    Object.assign(f.backendOptions, { getSessionMessages: sessionMessages(prompts) });
+    const { threadId: sourceId, turnIds } = await runTurns(
+      f, Array.from({ length: scenario.turns }, (_, index) => `Prompt ${index + 1}`),
+    );
+    const turnEntries = (kept: number) => turnIds.slice(0, kept).flatMap((turnId, index) => [`user:${turnId}`, `answer-${index + 1}`]);
+    // Each thread that has sent nothing, with how many of the source's turns it keeps.
+    const threads = [{ id: sourceId, kept: scenario.turns }];
+    const forks: Array<{ id: string; kept: number }> = [];
+    for (const [step, fork] of scenario.forks.entries()) {
+      const from = threads[fork.from % threads.length]!;
+      const index = fork.turn % from.kept;
+      const kept = fork.kind === "last" ? index + 1 : index;
+      const request = {
+        sourceThreadId: from.id, cwd: f.root, executionMode: "default" as const,
+        ...(fork.kind === "last" ? { lastTurnId: turnIds[index] } : { beforeTurnId: turnIds[index] }),
+      };
+      if (kept === 0) {
+        await expect(f.backend.forkThread(request), `step ${step}`).rejects.toThrow("Nothing comes before this turn");
+        continue;
+      }
+      const { threadId } = await f.backend.forkThread(request);
+      const stored = await f.store.read(threadId);
+      expect({
+        step,
+        entries: (await f.backend.readThread(threadId)).entries.map((entry) => entry.id),
+        forkFrom: stored.forkFromSdkSessionId,
+        resumeAt: stored.resumeSessionAt,
+      }).toEqual({
+        step,
+        entries: turnEntries(kept),
+        forkFrom: SDK_SESSION,
+        resumeAt: kept === scenario.turns ? undefined : `assistant-${kept}`,
+      });
+      threads.push({ id: threadId, kept });
+      forks.push({ id: threadId, kept });
+    }
+    // The fork's first turn continues Claude's conversation where it was cut.
+    const sent = forks[scenario.sendIn % Math.max(forks.length, 1)];
+    if (!sent) return;
+    await f.backend.startTurn({ threadId: sent.id, input: [{ type: "text", text: "Another way" }] });
+    await f.waitForTurn();
+    const resumed = f.queries.at(-1)!;
+    expect({ resume: resumed.resume, resumeSessionAt: resumed.resumeSessionAt, forkSession: resumed.forkSession }).toEqual({
+      resume: SDK_SESSION,
+      resumeSessionAt: sent.kept === scenario.turns ? undefined : `assistant-${sent.kept}`,
+      forkSession: true,
+    });
+  }
+
+  it("keeps a fork of an unsent fork at its own cut", async () => {
+    // Fork through turn 2 of 3, then fork that fork before its turn 2.
+    await replayForkChain({ turns: 3, forks: [{ from: 0, kind: "last", turn: 1 }, { from: 1, kind: "before", turn: 1 }], sendIn: 1 });
+  });
+
+  it("forks chains of unsent forks at the turn each one names", async () => {
+    const scenario: fc.Arbitrary<ForkScenario> = fc.record({
+      turns: fc.integer({ min: 1, max: 4 }),
+      forks: fc.array(
+        fc.record({ from: fc.nat(), kind: fc.constantFrom("last" as const, "before" as const), turn: fc.nat() }),
+        { minLength: 1, maxLength: 4 },
+      ),
+      sendIn: fc.nat(),
+    });
+    await fc.assert(fc.asyncProperty(scenario, replayForkChain), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
+  });
+
+  it("refuses a fork from a reply whose next prompt Claude's conversation no longer has", async () => {
+    const prompts: SDKUserMessage[] = [];
+    const f = await fixture(promptRecorder(prompts));
+    Object.assign(f.backendOptions, { getSessionMessages: vi.fn(async () => []), getSessionInfo: vi.fn(async () => ({})) });
+    const { threadId: sourceId, turnIds } = await runTurns(f, ["First prompt", "Second prompt"]);
+
+    await expect(f.backend.forkThread({
+      sourceThreadId: sourceId, cwd: f.root, executionMode: "default", lastTurnId: turnIds[0],
+    })).rejects.toThrow("cannot fork from here");
   });
 
   it("keeps the last observed context across a rewind and an unavailable probe after resuming", async () => {

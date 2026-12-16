@@ -73,6 +73,11 @@ export type ComposerReferenceTrigger = {
 
 export type ComposerInputHandle = {
   appendPlainText: (text: string, options?: { focusEnd?: boolean }) => boolean;
+  /**
+   * Adds a Markdown quote (`> ` lines) after the draft with an empty line
+   * below it, and focuses that line. The existing draft is kept as written.
+   */
+  appendQuote: (quote: string) => boolean;
   deleteSelection: () => void;
   focus: (options?: { synchronous?: boolean }) => void;
   getEmojiTrigger: () => ComposerReferenceTrigger | undefined;

@@ -2,7 +2,7 @@ import { setImmediate as yieldToOwner } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import {
-  workflowCheck, workflowKey, workflowObject,
+  checkWorkflowTool, workflowCheck, workflowKey, workflowObject,
   type WorkflowAction, type WorkflowData, type WorkflowGraph, type WorkflowNode,
 } from "@pwragent/shared/workflow-graph";
 
@@ -60,10 +60,11 @@ export interface WorkflowStore {
 
 type Admission = (step: WorkflowStep, index: number) => void;
 type Gate = Extract<WorkflowNode, { type: "wait" | "approval" }>;
+type WorkflowOrigin = { runId: string; slug: string; nodeId: string };
 export type WorkflowPorts = {
   action: (
     node: WorkflowAction, args: WorkflowData, signal: AbortSignal,
-    accepted: (turn: WorkflowActor) => void, step: Pick<WorkflowStep, "slug" | "node">,
+    accepted: (turn: WorkflowActor) => void, step: Pick<WorkflowStep, "slug" | "node">, origin: WorkflowOrigin,
   ) => Promise<unknown>;
   gate: (node: Gate, signal: AbortSignal) => Promise<"ok" | "approved" | "rejected" | WorkflowData>;
   now: () => number;
@@ -107,8 +108,9 @@ function matches(node: Extract<WorkflowNode, { type: "match" }>, actual: unknown
 }
 
 type Result = { port: string; value: unknown };
-type Task = { action: WorkflowAction; args: WorkflowData; micros: number };
-function task(action: WorkflowAction, args: WorkflowData): Task {
+type Task = { action: WorkflowAction; args: WorkflowData; micros: number; origin: WorkflowOrigin };
+function task(action: WorkflowAction, args: WorkflowData, origin: WorkflowOrigin): Task {
+  if (action.type === "tool") checkWorkflowTool(action.name);
   let micros = 0;
   if (action.type === "agent_turn") micros = Math.ceil(action.costUsd * 1e6);
   if (action.type === "decision") {
@@ -118,11 +120,11 @@ function task(action: WorkflowAction, args: WorkflowData): Task {
       && args.inputs.length <= 256, "batch size");
     micros = 1000 * (Array.isArray(args.inputs) ? args.inputs.length : 1);
   }
-  return { action, args, micros };
+  return { action, args, micros, origin };
 }
 
 async function dispatch(
-  ports: WorkflowPorts, { action, args, micros }: Task, signal: AbortSignal, step: WorkflowStep, admitted: Admission,
+  ports: WorkflowPorts, { action, args, micros, origin }: Task, signal: AbortSignal, step: WorkflowStep, admitted: Admission,
 ): Promise<Result> {
   signal.throwIfAborted();
   const accounting = step.accounting ??= [];
@@ -131,7 +133,7 @@ async function dispatch(
     receipt.turn = turn;
     const index = accounting.push(receipt) - 1;
     admitted(step, index);
-  }, step);
+  }, step, origin);
   if (!receipt.turn) accounting.push(receipt);
   if (action.type !== "decision") {
     receipt.units = 1;
@@ -241,7 +243,7 @@ export class WorkflowEngine {
     return micros;
   }
 
-  private prepare(f: Frame, node: WorkflowNode) {
+  private prepare(f: Frame, node: WorkflowNode, run: WorkflowRun) {
     const cache = new Map<string, unknown>();
     const resolve = (path: string, item?: unknown) => {
       const [scope, ...rest] = path.split(".");
@@ -259,8 +261,9 @@ export class WorkflowEngine {
       }
       return value;
     }
+    const origin = { runId: run.id, slug: run.frames[0]!.slug, nodeId: node.id };
     const build = (action: WorkflowAction, item?: unknown) =>
-      task(action, workflowObject(bind((action.type === "agent_turn" ? action.vars : action.args) ?? {}, item)));
+      task(action, workflowObject(bind((action.type === "agent_turn" ? action.vars : action.args) ?? {}, item)), origin);
     const tasks: Task[] = [];
     switch (node.type) {
       case "foreach": {
@@ -347,7 +350,7 @@ export class WorkflowEngine {
         // any child step was charged, never replay a missing child frame.
         const beforeChild = node.type === "sub_workflow" && f.step?.seq === run.count;
         if (f.step && node.type !== "approval" && node.type !== "wait" && !beforeChild) throw new Error("interrupted");
-        const prepared = this.prepare(f, node);
+        const prepared = this.prepare(f, node, run);
         if (!f.step) {
           const start = f.trail.indexOf(node.id);
           if (start >= 0) {
@@ -388,6 +391,11 @@ export class WorkflowEngine {
           if (this.ports.now() >= f.step.deadline) throw new Error("timeout");
           run.status = "running";
           this.finish(run, result);
+        } catch (error) {
+          // A fan-out worker can observe expiry before the timer fires.
+          // Give its still-running siblings the same deadline reason.
+          if (error instanceof Error && error.message === "timeout") local.abort("timeout");
+          throw error;
         } finally {
           local.abort();
         }

@@ -1,7 +1,7 @@
 import { readRetainedTranscriptAudio } from "../../app-server/transcript-audio";
 import type { FactoryAdmission } from "@pwragent/owner-core/factory-admission";
 import { NavigationWindowPageDeltas } from "../../app-server/navigation-window-page-deltas";
-import type { NavigationQueryPage } from "@pwragent/shared/contracts/navigation";
+import { isAppServerBackendKind, type NavigationQueryPage } from "@pwragent/shared/contracts/navigation";
 import type { SetTranscriptForgeReferencesRequest, TranscriptForgeReferenceStatuses } from "@pwragent/shared/contracts/forge-references";
 import { NAVIGATION_PROJECT_PROOF_CHANNEL } from "../../../shared/ipc";
 import type { AgentMemoryRequest, AgentMemoryResult } from "@pwragent/shared/contracts/agent-memory";
@@ -744,7 +744,22 @@ export function registerAppServerIpcHandlers(
     if (typeof request?.backend !== "string" || typeof request?.threadId !== "string") {
       throw new Error("Thread family pricing needs a backend and thread id.");
     }
+    const { lineageFocus, lineageLimit } = request;
+    if (lineageFocus !== undefined && (!lineageFocus || !isAppServerBackendKind(lineageFocus.backend)
+      || typeof lineageFocus.threadId !== "string" || !lineageFocus.threadId
+      || (lineageFocus.turnId !== undefined && (typeof lineageFocus.turnId !== "string" || !lineageFocus.turnId)))) {
+      throw new Error("Invalid lineage focus.");
+    }
+    if (lineageLimit !== undefined && (!Number.isSafeInteger(lineageLimit) || lineageLimit < 1)) {
+      throw new Error("Invalid lineage limit.");
+    }
     return await appServerService.readThreadFamilyPricing({
+      lineageOnly: request.lineageOnly === true,
+      ...(!request.federationTarget && request.includeLineage === true ? { includeLineage: true } : {}),
+      ...(!request.federationTarget && lineageFocus ? {
+        lineageFocus: { backend: lineageFocus.backend, threadId: lineageFocus.threadId, turnId: lineageFocus.turnId },
+      } : {}),
+      ...(!request.federationTarget && lineageLimit ? { lineageLimit } : {}),
       backend: request.backend, threadId: request.threadId, federationTarget: request.federationTarget,
     });
   });

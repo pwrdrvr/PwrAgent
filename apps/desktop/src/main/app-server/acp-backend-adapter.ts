@@ -845,8 +845,9 @@ export function buildAcpCapabilities(
   return {
     listThreads: true,
     createThread: true,
+    // ACP `session/fork` takes no turn boundary, so a fork starts at the tip.
     ...(acpRuntimeSupportsSessionFork(runtimeCapabilities)
-      ? { forkThread: true }
+      ? { forkThread: true, threadForkFromTurn: { scope: "latest-turn" as const } }
       : {}),
     resumeThread: true,
     archiveThread: true,

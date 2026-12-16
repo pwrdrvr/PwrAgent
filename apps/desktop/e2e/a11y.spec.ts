@@ -1432,7 +1432,9 @@ for (const { colorTheme, darkTheme, lightTheme, theme } of AUDIT_APPEARANCES) {
           await runAxe(app.window, "settings overlay");
 
           await settingsNav
-            .getByRole("button", { name: /Exit Settings/i })
+            .page()
+            .getByRole("dialog", { name: "Settings", exact: true })
+            .getByRole("button", { name: "Exit Settings", exact: true })
             .click();
           await expect(settingsNav).toBeHidden();
           await expect(smokeThread).toBeVisible();
@@ -1449,7 +1451,14 @@ for (const { colorTheme, darkTheme, lightTheme, theme } of AUDIT_APPEARANCES) {
           });
           await expect(settingsNav).toBeVisible();
           const search = settingsNav.getByRole("combobox", { name: "Search settings" });
-          await search.fill("confirm quit");
+          // A match the pane can always scroll to its top, so the reveal
+          // lands at a defined offset: under its own section's pinned
+          // header, with only the previous row's bottom padding above it. A
+          // match near the end of General stops at the pane's scroll end
+          // instead, which moves with the window height and can leave a
+          // pinned header bisecting an unrelated switch (the same scroll
+          // leftover the Directories scan settles below).
+          await search.fill("low-contrast terminal");
           await search.press("ArrowDown");
           await expect(
             settingsNav.getByRole("listbox", { name: "Settings search results" }),
@@ -1460,14 +1469,16 @@ for (const { colorTheme, darkTheme, lightTheme, theme } of AUDIT_APPEARANCES) {
           await search.press("ArrowUp");
           await search.press("Enter");
           const control = app.window.getByRole("switch", {
-            name: "Confirm quit when threads or terminals are active",
+            name: "Raise low-contrast terminal text",
           });
           await expect(control).toBeFocused();
           await runAxe(app.window, "settings → search reveal");
 
           await search.fill("");
           await settingsNav
-            .getByRole("button", { name: /Exit Settings/i })
+            .page()
+            .getByRole("dialog", { name: "Settings", exact: true })
+            .getByRole("button", { name: "Exit Settings", exact: true })
             .click();
           await expect(settingsNav).toBeHidden();
           await expect(smokeThread).toBeVisible();
@@ -1500,7 +1511,9 @@ for (const { colorTheme, darkTheme, lightTheme, theme } of AUDIT_APPEARANCES) {
           await runAxe(app.window, "settings → updates");
 
           await settingsNav
-            .getByRole("button", { name: /Exit Settings/i })
+            .page()
+            .getByRole("dialog", { name: "Settings", exact: true })
+            .getByRole("button", { name: "Exit Settings", exact: true })
             .click();
           await expect(updateSettings).toBeHidden();
           await expect(settingsNav).toBeHidden();
@@ -1523,7 +1536,9 @@ for (const { colorTheme, darkTheme, lightTheme, theme } of AUDIT_APPEARANCES) {
           await runAxe(app.window, "settings → messaging");
 
           await settingsNav
-            .getByRole("button", { name: /Exit Settings/i })
+            .page()
+            .getByRole("dialog", { name: "Settings", exact: true })
+            .getByRole("button", { name: "Exit Settings", exact: true })
             .click();
           await expect(messagingSettings).toBeHidden();
           await expect(settingsNav).toBeHidden();
@@ -1552,7 +1567,9 @@ for (const { colorTheme, darkTheme, lightTheme, theme } of AUDIT_APPEARANCES) {
           await app.window.keyboard.press("Escape");
           await expect(guided).toBeHidden();
           await settingsNav
-            .getByRole("button", { name: /Exit Settings/i })
+            .page()
+            .getByRole("dialog", { name: "Settings", exact: true })
+            .getByRole("button", { name: "Exit Settings", exact: true })
             .click();
           await expect(settingsNav).toBeHidden();
           await expect(smokeThread).toBeVisible();
@@ -1583,7 +1600,9 @@ for (const { colorTheme, darkTheme, lightTheme, theme } of AUDIT_APPEARANCES) {
 
           await keyboardSettings.getByRole("button", { name: "Cancel" }).click();
           await settingsNav
-            .getByRole("button", { name: /Exit Settings/i })
+            .page()
+            .getByRole("dialog", { name: "Settings", exact: true })
+            .getByRole("button", { name: "Exit Settings", exact: true })
             .click();
           await expect(keyboardSettings).toBeHidden();
           await expect(settingsNav).toBeHidden();

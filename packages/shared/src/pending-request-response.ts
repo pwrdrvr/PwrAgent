@@ -4,8 +4,38 @@ import type {
   AppServerThreadActivityEntry,
   AppServerThreadEntry,
   AppServerThreadFileDiffRef,
+  PendingRequestSubAgentOrigin,
 } from "./contracts/normalized-app-server";
 import { formatPathRelativeToDirectories } from "./path-display";
+
+/**
+ * The sub-agent a pending request names, read defensively: the request
+ * reaches surfaces over IPC, Federation and messaging, so any shape is
+ * possible. Unknown kinds and blank fields are dropped.
+ */
+export function readPendingRequestSubAgent(value: unknown): PendingRequestSubAgentOrigin | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const record = value as Record<string, unknown>;
+  if (record.kind !== "codex-native" && record.kind !== "claude") return undefined;
+  const text = (field: unknown) => typeof field === "string" && field.trim() ? field.trim() : undefined;
+  const threadId = text(record.threadId);
+  const label = text(record.label);
+  const role = text(record.role);
+  return {
+    kind: record.kind,
+    ...(threadId ? { threadId } : {}),
+    ...(label ? { label } : {}),
+    ...(role ? { role } : {}),
+  };
+}
+
+/**
+ * A Codex worker's request waits on the worker, not on a turn of the thread
+ * it is shown on. Its card outlives that thread's turn ending.
+ */
+export function pendingRequestWaitsOnCodexWorker(subAgent: unknown): boolean {
+  return readPendingRequestSubAgent(subAgent)?.kind === "codex-native";
+}
 
 export type PendingRequestDecision = "approve" | "decline" | "cancel";
 export type PendingRequestActionDecision =

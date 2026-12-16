@@ -4,6 +4,7 @@ import type { CanUseTool, Options, PermissionMode } from "@anthropic-ai/claude-a
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
 import {
   type AppServerPendingRequestNotification,
+  type PendingRequestSubAgentOrigin,
   type ThreadExecutionMode,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import { PWRAGENT_AUTO_APPROVED_SELF_GOVERNED_TOOLS } from "../agent-tools/pwragent-host-approved-tools";
@@ -289,6 +290,8 @@ export function createClaudePermissionHandler(options: {
   resolveOriginalBashCommand?: (toolUseId: string, command: string) => string | undefined;
   /** Called when the operator declines or cancels a wrapped Bash command so its temporary capture slot is released immediately. */
   onToolDenied?: (toolUseId: string) => void;
+  /** The task and type of a running sub-agent, by the id Claude reports. */
+  describeSubAgent?: (agentId: string) => { label?: string; role?: string } | undefined;
   request: (request: AppServerPendingRequestNotification, signal: AbortSignal) => Promise<unknown>;
   cancelRequest: (requestId: string, turnId: string) => Promise<void>;
 }): CanUseTool {
@@ -344,6 +347,10 @@ export function createClaudePermissionHandler(options: {
     const blockedPath = typeof context.blockedPath === "string" && context.blockedPath.trim()
       ? context.blockedPath.trim()
       : undefined;
+    // A sub-agent's call asks on this session's thread already; name it on the card.
+    const subAgent: PendingRequestSubAgentOrigin | undefined = context.agentID
+      ? { kind: "claude", ...options.describeSubAgent?.(context.agentID) }
+      : undefined;
     const request: AppServerPendingRequestNotification = toolName === "AskUserQuestion"
       ? {
           method: "item/tool/requestUserInput",
@@ -351,6 +358,7 @@ export function createClaudePermissionHandler(options: {
             threadId: options.threadId,
             turnId,
             requestId,
+            ...(subAgent ? { subAgent } : {}),
             questions: Array.isArray(input.questions) ? input.questions.map((value, index) => {
               const question = value as Record<string, unknown>;
               return {
@@ -379,6 +387,7 @@ export function createClaudePermissionHandler(options: {
             threadId: options.threadId,
             turnId,
             requestId,
+            ...(subAgent ? { subAgent } : {}),
             itemId: context.toolUseID,
             toolName,
             arguments: redactedArguments,

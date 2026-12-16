@@ -44,6 +44,7 @@ import type {
 import type { LinearPasteLayout } from "@pwragent/shared/linear-paste";
 import type { StackNotice, ThreadCorrespondenceState } from "@pwragent/shared/contracts/thread-system-messages";
 import type { ThreadSubAgentSummary } from "@pwragent/shared/contracts/navigation";
+import { ForkIcon } from "../../icons/ForkIcon";
 import { HistoryIcon } from "../../icons/HistoryIcon";
 import { SavePromptButton } from "../saved-prompts/SavePrompt";
 import type { DesktopApi } from "../../lib/desktop-api";
@@ -75,6 +76,7 @@ import {
 } from "./placed-image-store";
 import { TranscriptActivity } from "./TranscriptActivity";
 import { TranscriptCopyButton } from "./TranscriptCopyButton";
+import { FORK_FROM_HERE_LABEL, FORK_FROM_HERE_TOOLTIP } from "./thread-fork-from-turn";
 import { TranscriptTime } from "./TranscriptTime";
 import { codexBrowserCompletionActivity } from "./codex-browser-completion";
 import { SubAgentDetailsModal } from "./context-panels/SubAgentDetailsModal";
@@ -121,6 +123,14 @@ type TranscriptMessageProps = {
   onRewind?: (message: AppServerThreadMessageEntry) => void;
   rewindDisabledReason?: string;
   rewindOpen?: boolean;
+  /**
+   * Fork from here, in a plain answer's row: set only on answers a fork can
+   * end at (or that say why not). `forkDisabledReason` dims it with that
+   * tooltip; `forkBusy` marks the answer a fork is being created from.
+   */
+  onForkFromHere?: (message: AppServerThreadMessageEntry) => void;
+  forkDisabledReason?: string;
+  forkBusy?: boolean;
   /** Internal flag set when rendering a section inside a combined delivery bubble. */
   insideCombinedDelivery?: boolean;
 };
@@ -130,6 +140,12 @@ export { TranscriptImageGrid, TranscriptImageTile };
 type MessageRewindControl = {
   disabledReason?: string;
   open: boolean;
+  onActivate: () => void;
+};
+
+type MessageForkControl = {
+  disabledReason?: string;
+  busy: boolean;
   onActivate: () => void;
 };
 
@@ -342,6 +358,14 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
         disabledReason: props.rewindDisabledReason,
         open: props.rewindOpen === true,
         onActivate: () => onRewind(props.message),
+      }
+    : undefined;
+  const onForkFromHere = props.onForkFromHere;
+  const fork: MessageForkControl | undefined = onForkFromHere
+    ? {
+        disabledReason: props.forkDisabledReason,
+        busy: props.forkBusy === true,
+        onActivate: () => onForkFromHere(props.message),
       }
     : undefined;
 
@@ -838,6 +862,7 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
         {plainAnswer
           ? renderAnswerActions({
               desktopApi: props.desktopApi,
+              fork,
               message: props.message,
               text: messageCopyText,
             })
@@ -894,6 +919,7 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
         {plainAnswer
           ? renderAnswerActions({
               desktopApi: props.desktopApi,
+              fork,
               message: props.message,
               text: messageCopyText,
             })
@@ -1097,6 +1123,7 @@ function TranscriptMessageContent(props: TranscriptMessageProps) {
             {index === lastIndex && plainAnswer
               ? renderAnswerActions({
                   desktopApi: props.desktopApi,
+                  fork,
                   message: props.message,
                   text: messageCopyText,
                 })
@@ -1777,14 +1804,16 @@ function renderMessageButtons(params: {
  */
 function renderAnswerActions(params: {
   desktopApi?: Pick<DesktopApi, "copyText" | "copyRichText">;
+  fork?: MessageForkControl;
   message: AppServerThreadMessageEntry;
   text: string;
 }): ReactNode {
-  if (!params.text && !params.message.createdAt) {
+  if (!params.fork && !params.text && !params.message.createdAt) {
     return null;
   }
   return (
     <div className="transcript-message__answer-actions">
+      {params.fork ? renderForkButton(params.fork) : null}
       {renderMessageButtons(params)}
       {params.message.createdAt ? (
         <TranscriptTime className="transcript-message__time" timestamp={params.message.createdAt} />
@@ -1876,6 +1905,9 @@ function renderCombinedDelivery(params: {
               onRewind={undefined}
               rewindDisabledReason={undefined}
               rewindOpen={false}
+              onForkFromHere={undefined}
+              forkDisabledReason={undefined}
+              forkBusy={false}
             />
           </div>
         ))}
@@ -1904,6 +1936,36 @@ function renderRewindButton(rewind: MessageRewindControl): ReactNode {
       }}
     >
       <HistoryIcon size={14} />
+    </button>
+  );
+}
+
+/**
+ * Fork from here leads an answer's row, as Rewind leads a prompt's. It keeps
+ * Copy's ghost chrome; a reason dims it and becomes its tooltip, so the
+ * pointer still finds it and learns why.
+ */
+function renderForkButton(fork: MessageForkControl): ReactNode {
+  const label = fork.busy
+    ? "Forking from this reply"
+    : fork.disabledReason ?? FORK_FROM_HERE_LABEL;
+  return (
+    <button
+      aria-busy={fork.busy ? true : undefined}
+      aria-disabled={fork.disabledReason || fork.busy ? true : undefined}
+      aria-label={label}
+      className={`transcript-copy-button transcript-copy-button--message transcript-fork-button tooltip-target${
+        fork.disabledReason ? " is-disabled" : ""
+      }`}
+      data-tooltip={fork.busy ? label : fork.disabledReason ?? FORK_FROM_HERE_TOOLTIP}
+      type="button"
+      onClick={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!fork.disabledReason && !fork.busy) fork.onActivate();
+      }}
+    >
+      <ForkIcon size={14} />
     </button>
   );
 }

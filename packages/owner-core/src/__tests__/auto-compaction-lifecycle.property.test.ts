@@ -720,7 +720,24 @@ describe("prompt-cache-aware idle compaction", () => {
   );
 
   it("compacts idle threads only inside the warm pre-expiry window and at most once per idle period", () => {
-    const idleOpsArb = fc.array(idleOpArb, { minLength: 15, maxLength: 60, size: "max" });
+    // Reaching an accepted idle compaction takes five ops in order, which
+    // random ops alone met only by chance: one full local run of 100 had none.
+    // Every run opens with a warm idle episode that must compact (a completed
+    // turn at or above minTokens, then a scheduled tick inside [ttl - lead, ttl) and
+    // an accepted dispatch), so the guard below holds on every seed; the
+    // random ops after it explore the rest.
+    const warmEpisodeArb: fc.Arbitrary<IdleOp[]> = fc.tuple(
+      fc.integer({ min: apiPolicy.minTokens, max: 140_000 }),
+      fc.constantFrom(0, 1_000, MINUTE, 2 * MINUTE - 1),
+    ).map(([used, offsetMs]) => [
+      { kind: "start-turn" },
+      { kind: "fill", used },
+      { kind: "end-turn", outcome: "completed" },
+      { kind: "scheduled-idle-tick", offsetMs },
+      { kind: "accept" },
+    ]);
+    const idleOpsArb = fc.tuple(warmEpisodeArb, fc.array(idleOpArb, { minLength: 15, maxLength: 60, size: "max" }))
+      .map(([episode, rest]) => [...episode, ...rest]);
     let totalAccepted = 0;
     fc.assert(fc.property(idleOpsArb, (ops) => {
       let state = INITIAL_AUTO_COMPACTION_STATE;
@@ -730,6 +747,7 @@ describe("prompt-cache-aware idle compaction", () => {
       let nextTurn = 1;
       let openCompact = false;
       let idleCompactionsSinceActivity = 0;
+      let acceptedThisRun = 0;
 
       const ctx = (): AutoCompactionContext => ({
         turnRunning,
@@ -820,6 +838,7 @@ describe("prompt-cache-aware idle compaction", () => {
             }).state;
             idleCompactionsSinceActivity += 1;
             totalAccepted += 1;
+            acceptedThisRun += 1;
             expect(idleCompactionsSinceActivity).toBeLessThanOrEqual(1);
             break;
           }
@@ -838,6 +857,8 @@ describe("prompt-cache-aware idle compaction", () => {
             break;
         }
       }
+      // The opening warm episode compacts on every run.
+      expect(acceptedThisRun, "the warm idle episode did not compact").toBeGreaterThan(0);
     }));
     expect(totalAccepted).toBeGreaterThan(0);
   });

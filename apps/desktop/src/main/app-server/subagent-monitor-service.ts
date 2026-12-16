@@ -28,6 +28,7 @@ import {
   type AppServerTurnInputItem,
   type AppServerBackendKind,
   type CodexNativeSubAgentSummary,
+  type PendingRequestSubAgentOrigin,
   type ThreadExecutionMode,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import {
@@ -79,6 +80,10 @@ import {
   type DesktopHelperModelSettings,
   type DesktopTaskMonitorModelChoice,
 } from "@pwragent/shared/helper-models";
+import {
+  acpModelMayRunOnLocalProvider,
+  type CodexModelProviderSettings,
+} from "@pwragent/shared/codex-model-providers";
 import { formatProviderAutomationRestrictionReason } from "@pwragent/shared/provider-automation-policy";
 import {
   assertDesktopProviderAutomationAllowed,
@@ -199,6 +204,7 @@ import {
   readCodexNativeAgentState,
   readCodexNativeSubAgentCalls,
   reliableSubAgentCompletionBoundary,
+  resolveCodexNativeSubAgentRequestOwner,
   truncateSubAgentText,
 } from "./codex-native-subagents";
 import { CodexNativeSubAgentActivityTracker } from "./codex-native-subagent-activity";
@@ -364,6 +370,7 @@ export interface SubAgentMonitorServiceHost extends Pick<RegistryHostPorts,
   readonly registrySessionStartedAt: number;
   readonly resolveHelperModelSettingsFn: () => DesktopHelperModelSettings;
   readonly resolveTaskMonitorModelsFn: () => Record<string, DesktopTaskMonitorModelChoice>;
+  readonly resolveCodexModelProvidersFn: () => CodexModelProviderSettings[];
   readonly runtimeInstanceId: string;
   readonly shutdownRequested: boolean;
   readonly stoppingRunningTurnsForShutdown: boolean;
@@ -893,10 +900,59 @@ export class SubAgentMonitorService {
     }
   }
 
+  /**
+   * The visible thread a request a native worker raised waits on, or
+   * undefined for a thread that is not a known worker. Synchronous, so the
+   * request is registered before any later event can end the worker's turn.
+   */
+  codexNativeSubAgentRequestOwner(threadId: string): string | undefined {
+    return resolveCodexNativeSubAgentRequestOwner(threadId, this.codexNativeSubAgentParents);
+  }
+
+  /** Who to name on a native worker's request card. Reads only; it writes nothing. */
+  async describeCodexNativeSubAgent(threadId: string, ownerThreadId: string): Promise<PendingRequestSubAgentOrigin> {
+    const monitorId = codexNativeSubAgentId(threadId);
+    const readCard = async (cardThreadId: string) => await this.context.stores.subAgents
+      .getThreadSubAgent({ backend: "codex", threadId: cardThreadId, monitorId })
+      .catch(() => undefined);
+    // A worker's card lives on the thread that spawned it, or on the visible
+    // owner when a listing grouped it there.
+    const directParentThreadId = this.codexNativeSubAgentParents.get(threadId);
+    const card = (directParentThreadId ? await readCard(directParentThreadId) : undefined)
+      ?? (directParentThreadId !== ownerThreadId ? await readCard(ownerThreadId) : undefined);
+    const task = card && !isCodexNativeSubAgentPlaceholderTask(card.task, threadId)
+      ? card.displayTitle ?? card.task
+      : undefined;
+    const label = card?.agentName ?? task;
+    return {
+      kind: "codex-native",
+      threadId,
+      ...(label ? { label } : {}),
+      ...(card?.agentRole ? { role: card.agentRole } : {}),
+    };
+  }
+
   /** Records the parent a thread listing grouped a native worker under. */
   setCodexNativeSubAgentParent(threadId: string, parentThreadId: string): void {
-    this.codexNativeSubAgentParents.set(threadId, parentThreadId);
+    this.linkCodexNativeSubAgent(threadId, parentThreadId);
   }
+
+  /**
+   * Hears each worker whose link to a parent is new or changed, so requests
+   * that worker raised before the link was known can move to its owner.
+   */
+  onCodexNativeSubAgentLinked(listener: (threadId: string) => void): () => void {
+    this.codexNativeSubAgentLinkListeners.add(listener);
+    return () => { this.codexNativeSubAgentLinkListeners.delete(listener); };
+  }
+
+  private linkCodexNativeSubAgent(threadId: string, parentThreadId: string): void {
+    if (this.codexNativeSubAgentParents.get(threadId) === parentThreadId) return;
+    this.codexNativeSubAgentParents.set(threadId, parentThreadId);
+    for (const listener of this.codexNativeSubAgentLinkListeners) listener(threadId);
+  }
+
+  private readonly codexNativeSubAgentLinkListeners = new Set<(threadId: string) => void>();
 
   isCodexInternalSubAgentThread(threadId: string): boolean {
     return this.codexInternalSubAgents.has(threadId);
@@ -1433,7 +1489,7 @@ export class SubAgentMonitorService {
           continue;
         }
         this.codexNativeSubAgentPersistedProbes.add(card.monitorThreadId);
-        this.codexNativeSubAgentParents.set(card.monitorThreadId, parent.id);
+        this.linkCodexNativeSubAgent(card.monitorThreadId, parent.id);
         this.scheduleCodexNativeSubAgentReconciliation({
           parentThreadId: parent.id,
           receiverThreadId: card.monitorThreadId,
@@ -1680,7 +1736,7 @@ export class SubAgentMonitorService {
         }
         // Both global and ancestor-scoped discovery flatten descendants under
         // this ordinary parent; usage must follow the same visible owner.
-        this.codexNativeSubAgentParents.set(nativeThread.id, parent.id);
+        this.linkCodexNativeSubAgent(nativeThread.id, parent.id);
         const monitorId = codexNativeSubAgentId(nativeThread.id);
         const existing = params.nativeCardsByThreadId[parent.id]?.find(
           (subAgent) => subAgent.monitorId === monitorId,
@@ -4322,7 +4378,7 @@ export class SubAgentMonitorService {
     }
 
     const now = params.observedAt ?? Date.now();
-    this.codexNativeSubAgentParents.set(params.receiverThreadId, params.parentThreadId);
+    this.linkCodexNativeSubAgent(params.receiverThreadId, params.parentThreadId);
     const monitorId = codexNativeSubAgentId(params.receiverThreadId);
     const existing = await this.context.stores.subAgents.getThreadSubAgent({
       backend: "codex",
@@ -5347,7 +5403,7 @@ export class SubAgentMonitorService {
    * Where a monitor runs and on which model. A Codex parent's monitor runs on
    * the Helper model. Another provider's runs on its own lightweight model
    * (Automatic), on a model the operator chose for that provider, or on the
-   * Helper model when the operator chose it.
+   * Helper model when the operator chose it or that model runs locally.
    */
   private async resolveTaskMonitorModelSettings(params: {
     backend: AppServerBackendKind;
@@ -5363,17 +5419,33 @@ export class SubAgentMonitorService {
     const choice = params.backend === "codex"
       ? undefined
       : this.host().resolveTaskMonitorModelsFn()[params.backend];
+    // Why the monitor left its provider for the Helper model, if it did.
+    let localModelReason: string | undefined;
     if (choice?.source !== "helper" && isAcpBackendId(params.backend)) {
-      return {
-        monitorBackend: params.backend,
-        ...this.resolveAcpTaskMonitorModelSettings({
-          ...params,
-          backend: params.backend,
-          // The operator's choice outranks the agent's request.
-          preferredModel: choice?.model ?? params.preferredModel,
-          preferredReasoningEffort: choice?.reasoningEffort ?? params.preferredReasoningEffort,
-        }),
-      };
+      const acpSettings = this.resolveAcpTaskMonitorModelSettings({
+        ...params,
+        backend: params.backend,
+        // The operator's choice outranks the agent's request.
+        preferredModel: choice?.model ?? params.preferredModel,
+        preferredReasoningEffort: choice?.reasoningEffort ?? params.preferredReasoningEffort,
+      });
+      // A local server answers one request at a time: a monitor there waits
+      // behind the parent's turn and evicts its prompt cache. It runs on the
+      // Helper model instead.
+      // Without a runtime model the monitor session starts on the agent's
+      // default; preferredModel is then only a placeholder label.
+      const acpModel = acpSettings.runtimeModel;
+      const runsLocally = acpModelMayRunOnLocalProvider({
+        backend: params.backend,
+        model: acpModel,
+        providers: this.host().resolveCodexModelProvidersFn(),
+      });
+      if (!runsLocally) {
+        return { monitorBackend: params.backend, ...acpSettings };
+      }
+      localModelReason = acpModel
+        ? `${acpModel} runs on a local server`
+        : "This thread's OpenCode model is not known yet and may run on a local server";
     }
     if (choice?.source !== "helper" && params.backend === "claude") {
       return {
@@ -5382,14 +5454,23 @@ export class SubAgentMonitorService {
       };
     }
 
-    const discoveredModels = await this.host().readCodexDefaultModelsOnce("task-monitor");
+    const discoveredModels = await this.host().readCodexDefaultModelsOnce("task-monitor")
+      .catch((error: unknown) => {
+        // The local-model refusal below explains more than a Codex read error.
+        if (localModelReason) return [];
+        throw error;
+      });
     const options = buildLaunchpadOptions("codex", discoveredModels, {
       allowFallbackModels: false,
     });
     const models = options?.models ?? [];
     if (models.length === 0) {
       throw new Error(
-        "No available Codex models were discovered for task monitor delegation.",
+        localModelReason
+          ? `${localModelReason}, so its monitor runs on the Helper model, `
+            + "and Codex offers no models. Enable Codex, or choose a remote model in this "
+            + "provider's Task monitors setting."
+          : "No available Codex models were discovered for task monitor delegation.",
       );
     }
     // An agent may steer a monitor only toward a cheaper setting: a

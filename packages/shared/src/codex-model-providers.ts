@@ -20,7 +20,7 @@ import { estimateTokenUsageCost } from "./token-usage-pricing";
 import { OPENROUTER_ASSUMED_PRICING_CATALOG_ID } from "./openrouter-assumed-pricing";
 import { isValidApiKeyId } from "./api-keys";
 import { findOfferedModelOption } from "./model-context-variant";
-import { formatOpenCodeProviderLabel } from "./opencode-providers";
+import { formatOpenCodeProviderLabel, openCodeProviderIdOfModel } from "./opencode-providers";
 
 // This package compiles without DOM or Node types. Every runtime it ships to
 // (Electron main, renderer, Node tests) has the WHATWG URL global.
@@ -1003,8 +1003,53 @@ function isValidProviderContextWindow(value: unknown): value is number {
 /** Local inference defaults to a bounded working set, independently of training capacity. */
 export const LOCAL_CODEX_PROVIDER_CONTEXT_WINDOW = 65_536;
 
+/**
+ * Whether a provider runs on hardware the operator owns: declared `local`, a
+ * Bonsai bridge, or a loopback URL. Such a server usually serves one request
+ * at a time from one prompt cache, so a second request evicts the thread's
+ * cache and waits behind its turn. Helper work never runs on it.
+ */
+export function isLocalCodexModelProvider(
+  provider: Pick<CodexModelProviderSettings, "local" | "compatibility" | "baseUrl">,
+): boolean {
+  return provider.local === true || provider.compatibility === "bonsai" || isLoopbackCodexBaseUrl(provider.baseUrl);
+}
+
+/**
+ * Whether an ACP thread's model is served by a local provider. Only OpenCode
+ * runs PwrAgent's configured providers, as `<providerId>/<modelId>`; every
+ * other ACP agent calls its own service.
+ */
+export function acpModelRunsOnLocalProvider(params: {
+  backend: string;
+  model: string | undefined;
+  providers: readonly Pick<CodexModelProviderSettings, "id" | "local" | "compatibility" | "baseUrl">[];
+}): boolean {
+  if (params.backend !== "acp:opencode") return false;
+  const providerId = openCodeProviderIdOfModel(params.model);
+  if (!providerId) return false;
+  const provider = params.providers.find((entry) => entry.id.trim() === providerId);
+  return provider !== undefined && isLocalCodexModelProvider(provider);
+}
+
+/**
+ * Whether helper work on an ACP model could land on a local server. A model
+ * PwrAgent cannot name yet (before the agent reports one) counts when
+ * OpenCode runs any local provider, since the agent then picks its default.
+ */
+export function acpModelMayRunOnLocalProvider(params: {
+  backend: string;
+  model: string | undefined;
+  providers: readonly Pick<CodexModelProviderSettings, "id" | "local" | "compatibility" | "baseUrl" | "harnesses">[];
+}): boolean {
+  if (params.backend !== "acp:opencode") return false;
+  if (params.model?.trim()) return acpModelRunsOnLocalProvider(params);
+  return params.providers.some((provider) =>
+    providerRunsOnHarness(provider, "opencode") && isLocalCodexModelProvider(provider));
+}
+
 export function codexProviderContextWindow(provider: CodexModelProviderSettings, model: CodexProviderCatalogModel): number {
-  const local = provider.local || provider.compatibility === "bonsai" || isLoopbackCodexBaseUrl(provider.baseUrl);
+  const local = isLocalCodexModelProvider(provider);
   const cap = provider.contextWindowCap ?? (local ? LOCAL_CODEX_PROVIDER_CONTEXT_WINDOW : undefined);
   // Remote endpoints without discovery retain the former unknown-model fallback.
   return Math.min(model.contextWindow ?? cap ?? 272_000, cap ?? Infinity);

@@ -572,7 +572,10 @@ describe("federation thread-services IPC cancellation", () => {
     let nextToken = 1;
     let currentView: ModelView | undefined;
     const tracked: TrackedCall[] = [];
-    const listCallers = new WeakMap<PendingList, TrackedCall[]>();
+    // The runtime shares one in-flight list RPC among every call that
+    // reaches it for the same owner and thread, so a list's outcome reaches
+    // every call that joined it, in join order.
+    const listOwners = new WeakMap<PendingList, TrackedCall[]>();
     const connectOwners = new WeakMap<PendingConnect, TrackedCall>();
     // Independently predicted forwards owned by the active view token (never mirrors harness.forwards).
     const ownedForwards = new Map<string, number>();
@@ -595,20 +598,6 @@ describe("federation thread-services IPC cancellation", () => {
           };
         },
       );
-    };
-
-    const trackList = (call: TrackedCall, remote: boolean, listsBefore: number): void => {
-      track(call);
-      const pending = harness.pendingLists[listsBefore];
-      if (pending) {
-        listCallers.set(pending, [call]);
-      } else if (remote && call.viewToken !== undefined) {
-        // One active view identifies the owner and thread. Pending RPCs
-        // from older view tokens may still be in the fake transport.
-        const shared = harness.pendingLists.find((entry) => listCallers.get(entry)?.[0]?.viewToken === call.viewToken);
-        expect(shared, "coalesced caller must have a pending inventory RPC").toBeDefined();
-        listCallers.get(shared!)!.push(call);
-      }
     };
 
     const assertStateMatches = (step: string): void => {
@@ -691,14 +680,29 @@ describe("federation thread-services IPC cancellation", () => {
       }
     };
 
+    /**
+     * Credits a call with the list RPC it waits on: a new one it issued, or
+     * the newest in-flight one for its owner and thread when it reached the
+     * list step without issuing one.
+     */
+    const attachList = (call: TrackedCall, listsBefore: number, reachesList: boolean, instanceId: string, threadId: string): void => {
+      if (harness.pendingLists.length > listsBefore) {
+        for (let i = listsBefore; i < harness.pendingLists.length; i++) {
+          listOwners.set(harness.pendingLists[i]!, [call]);
+        }
+        return;
+      }
+      if (!reachesList) return;
+      const joined = harness.pendingLists.findLast((pending) => pending.instanceId === instanceId && pending.thread.threadId === threadId);
+      expect(joined, `${call.action} reached the list step with no list in flight`).toBeDefined();
+      listOwners.get(joined!)!.push(call);
+    };
+
     const resolvePendingList = async (index: number, outcome: "service" | "empty" | "error"): Promise<void> => {
       const pending = harness.pendingLists[index]!;
-      const callers = listCallers.get(pending);
-      expect(callers, "pending list must have originating calls").toBeDefined();
-      for (const caller of callers!) {
-        caller.listOutcome = outcome;
-      }
-      const activeCallers = callers!.filter((caller) => caller.viewToken === currentView?.token);
+      const owners = listOwners.get(pending);
+      expect(owners, "pending list must have an originating call").toBeDefined();
+      for (const owner of owners!) owner.listOutcome = outcome;
       const connectsBefore = harness.pendingConnects.length;
 
       if (outcome === "error") {
@@ -710,15 +714,16 @@ describe("federation thread-services IPC cancellation", () => {
       }
 
       // Predict forward cleanup independently from model view ownership.
-      if (outcome === "empty" && activeCallers.length > 0) {
+      const viewing = (owner: TrackedCall) => owner.viewToken !== undefined && currentView?.token === owner.viewToken;
+      if (outcome === "empty" && owners!.some(viewing)) {
         ownedForwards.clear();
       }
+      // Each viewing connect that joined the list opens one lease, in join order.
+      const connecting = outcome === "service" ? owners!.filter((owner) => owner.action === "connect" && viewing(owner)) : [];
       await flushMicrotasks();
-      const connectCallers = activeCallers.filter((caller) => caller.action === "connect");
-      for (const [index, connect] of harness.pendingConnects.slice(connectsBefore).entries()) {
-        const caller = connectCallers[index];
-        expect(caller, "new pending connect must have an active caller").toBeDefined();
-        connectOwners.set(connect, caller!);
+      expect(harness.pendingConnects.length - connectsBefore, "one lease per viewing connect on the list").toBe(connecting.length);
+      for (let i = connectsBefore; i < harness.pendingConnects.length; i++) {
+        connectOwners.set(harness.pendingConnects[i]!, connecting[i - connectsBefore]!);
       }
     };
 
@@ -762,7 +767,8 @@ describe("federation thread-services IPC cancellation", () => {
               instanceId: op.remote ? REMOTE_OWNER : undefined,
             }),
           };
-          trackList(call, op.remote, listsBefore);
+          track(call);
+          attachList(call, listsBefore, op.remote, instanceId, op.threadId);
         } else if (op.kind === "leave") {
           if (currentView?.viewId === op.viewId) {
             currentView = undefined;
@@ -795,7 +801,9 @@ describe("federation thread-services IPC cancellation", () => {
               serviceId: op.kind === "connect" ? `svc-${op.threadId}` : undefined,
             }),
           };
-          trackList(call, op.remote, listsBefore);
+          track(call);
+          // Only a call on the current view gets past the viewing check.
+          attachList(call, listsBefore, op.remote && Boolean(matches), instanceId, op.threadId);
         } else if (op.kind === "stop") {
           currentView = undefined;
           ownedForwards.clear();
@@ -831,6 +839,30 @@ describe("federation thread-services IPC cancellation", () => {
       await harness.close();
     }
   }
+
+  // Shrunk counterexample (model fix): a second watch on the same view joins
+  // the first watch's in-flight list RPC, so that list's error reaches both
+  // watches. The model credited the error only to the watch that issued it.
+  it("surfaces a shared list error to every active watch that joined it", async () => {
+    await replayModel([
+      { kind: "watch", viewId: "v2", threadId: "t1", remote: true },
+      { kind: "watch", viewId: "v2", threadId: "t1", remote: true },
+      { kind: "resolveList", pick: 0, outcome: "error" },
+      { kind: "connect", viewId: "v1", threadId: "t1", remote: true },
+      { kind: "connect", viewId: "v1", threadId: "t1", remote: true },
+    ]);
+  });
+
+  // A connect on the current view joins a watch's in-flight list and opens
+  // its own lease from that list's inventory.
+  it("opens a lease for a connect that joined a watch's in-flight list", async () => {
+    await replayModel([
+      { kind: "watch", viewId: "v1", threadId: "t1", remote: true },
+      { kind: "connect", viewId: "v1", threadId: "t1", remote: true },
+      { kind: "resolveList", pick: 0, outcome: "service" },
+      { kind: "resolveConnect", pick: 0, outcome: "ok" },
+    ]);
+  });
 
   it.each(["watch", "list", "connect"] as const)("expects the shared inventory error for a concurrent %s", async (kind) => {
     await replayModel([

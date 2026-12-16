@@ -1135,4 +1135,68 @@ describe("ForgeToolBridge", () => {
       }
     });
   });
+
+  describe("pull request artifact policy gating", () => {
+    it("allows publish_pull_request_artifact in Auto mode without prompting but always asks before delete_pull_request_artifact", async () => {
+      const execute = vi.fn(async (op: string) => ({ ok: true, op }));
+      const { bridge, pendingServerRequests } = createBridge({
+        handlers: {
+          forgePrToolHandler: execute,
+          forgePrToolPreflight: async (_op, args) => ({ repository, args }),
+          forgeToolPolicyResolver: () => ({
+            ...DEFAULT_FORGE_AGENT_TOOL_POLICY,
+            access: { ...DEFAULT_FORGE_AGENT_TOOL_POLICY.access, pull_requests: "auto" },
+          }),
+        },
+        host: {
+          resolveCodexToolCallExecutionMode: async () => "auto",
+        },
+      });
+      const context = { backend: "codex" as const, threadId: "thread-1", turnId: "turn-1", transport: "mcp" as const };
+
+      // Publish runs without an approval card in Auto mode.
+      await expect(bridge.gatedForgePrToolHandler(
+        "publish_pull_request_artifact",
+        { number: 9, artifactName: "Walkthrough", body: "# Report", repository },
+        context,
+      )).resolves.toEqual({ ok: true, op: "publish_pull_request_artifact" });
+      expect(pendingServerRequests.size).toBe(0);
+
+      // Delete still raises a high-risk approval card in Auto mode.
+      const pendingDelete = bridge.gatedForgePrToolHandler(
+        "delete_pull_request_artifact",
+        { number: 9, artifactNumber: 3, repository },
+        context,
+      );
+      await vi.waitFor(() => expect(pendingServerRequests.size).toBe(1));
+      const [pending] = [...pendingServerRequests.values()];
+      expect(pending!.notification.method).toBe("mcpServer/elicitation/request");
+      const params = pending!.notification.params as unknown as { message: string; _meta?: { riskLevel?: string; subtitle?: string } };
+      expect(params.message).toContain("permanently delete artifact #3 on pull request #9 on GitHub");
+      expect(params._meta?.riskLevel).toBe("high");
+      expect(params._meta?.subtitle).toContain("permanently removes all its versions");
+      pending!.resolve({ action: "accept", content: {} });
+      await expect(pendingDelete).resolves.toEqual({ ok: true, op: "delete_pull_request_artifact" });
+    });
+
+    it("runs delete_pull_request_artifact without asking when pull_requests is explicitly allow", async () => {
+      const execute = vi.fn(async () => ({ deleted: true }));
+      const { bridge, pendingServerRequests } = createBridge({
+        handlers: {
+          forgePrToolHandler: execute,
+          forgePrToolPreflight: async (_op, args) => ({ repository, args }),
+          forgeToolPolicyResolver: () => ({
+            ...DEFAULT_FORGE_AGENT_TOOL_POLICY,
+            access: { ...DEFAULT_FORGE_AGENT_TOOL_POLICY.access, pull_requests: "allow" },
+          }),
+        },
+      });
+      await expect(bridge.gatedForgePrToolHandler(
+        "delete_pull_request_artifact",
+        { number: 9, artifactName: "Old Report", repository },
+        { backend: "codex", threadId: "thread-1", turnId: "turn-1", transport: "mcp" },
+      )).resolves.toEqual({ deleted: true });
+      expect(pendingServerRequests.size).toBe(0);
+    });
+  });
 });

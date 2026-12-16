@@ -41,6 +41,7 @@ import {
   type OpenCodeRuntimeConfig,
   type OpenCodeVaultProviderInput,
 } from "../acp/opencode-provider-config";
+import { probeLocalModelContextWindow } from "../acp/local-model-server-probe";
 import { verifyApiKey } from "./api-key-verifier";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import {
@@ -4686,9 +4687,12 @@ export class DesktopSettingsService {
   /**
    * Build the secret-free OpenCode provider config + companion env map from
    * PwrAgent's configured third-party providers and eligible vault entries.
+   * A local provider without a configured window is sized from its server.
    */
   async resolveOpenCodeRuntimeConfig(): Promise<OpenCodeRuntimeConfig | undefined> {
-    return await resolveOpenCodeRuntimeConfigFromSettings(this);
+    return await resolveOpenCodeRuntimeConfigFromSettings(this, {
+      probeLocalContextWindow: (baseUrl) => probeLocalModelContextWindow(baseUrl),
+    });
   }
 
   /** Save or, with no key, clear one provider's API key. */

@@ -609,6 +609,8 @@ export function forgeToolApprovalMessage(
     case "create_pull_request": return `Allow the agent to open a ${request} on ${forge}?`;
     case "create_pull_request_stack": return "Allow the agent to register these pull requests as a GitHub stack? Merging a layer on GitHub can also merge the open layers below it.";
     case "update_pull_request": return `Allow the agent to edit ${request}${pr} on ${forge}?`;
+    case "publish_pull_request_artifact": return `Allow the agent to publish artifact${args.artifactName ? ` "${args.artifactName}"` : ""} on ${request}${pr} on ${forge}?`;
+    case "delete_pull_request_artifact": return `Allow the agent to permanently delete artifact${args.artifactNumber ? ` #${args.artifactNumber}` : args.artifactName ? ` "${args.artifactName}"` : ""} on ${request}${pr} on ${forge}?`;
     case "merge_pull_request": if (mergeQueue) {
       const noun = mergeQueue.kind === "merge_train" ? "merge train" : "merge queue";
       return `Allow the agent to add ${request}${pr} to the ${noun}${mergeQueue.baseRef ? ` for ${mergeQueue.baseRef}` : ""} on ${forge}?`;
@@ -644,7 +646,7 @@ export function forgeToolParamsDisplay(args: ForgePrToolArgs): Array<{ name: str
     // The question and the card's merge button both name the method.
     if (value === undefined || name === "repository" || name === "method") continue;
     if (name === "body") {
-      rows.push({ name, value: String(value), format: "markdown" });
+      rows.push({ name, value: String(value), ...(args.artifactType === "embedded_html" ? {} : { format: "markdown" }) });
     } else if (name === "commitMessage") {
       rows.push({ name, value: String(value) });
     } else if (name === "attachments" && Array.isArray(value)) {

@@ -15,6 +15,7 @@ import {
   MESSAGING_PLATFORM_ICONS,
 } from "../../lib/messaging-platform-branding";
 import { PathWrappingText } from "../../lib/path-wrapping-text";
+import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import { useViewportTooltip } from "../../lib/useViewportTooltip";
 import { useHoverTransitionGrace } from "../../lib/useHoverTransitionGrace";
 import { readRendererFederationTarget } from "../../lib/federation-window";
@@ -252,18 +253,23 @@ export function MessagingStatusBar(props: {
       dismissImmediately();
       setPinned(false);
     };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      dismissImmediately();
-      setPinned(false);
-    };
     document.addEventListener("pointerdown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
     return () => {
       document.removeEventListener("pointerdown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
     };
   }, [dismissImmediately, open]);
+  // Escape closes the popover. A layer, so inside the Settings sheet it takes
+  // the key while it holds focus, and a hover-open popover still closes on an
+  // Escape that nothing else claims.
+  useDismissableLayer({
+    open,
+    surfaceRef: rootRef,
+    dismissOnExternalFocus: true,
+    onDismiss: () => {
+      dismissImmediately();
+      setPinned(false);
+    },
+  });
 
   const handleToggleMessaging = async (): Promise<void> => {
     if (!desktopApi?.setMessagingEnabled) {

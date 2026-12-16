@@ -11714,7 +11714,7 @@ describe("SettingsScreen", () => {
     fireEvent.click(row.querySelector<HTMLButtonElement>(".settings-mcp-row__toggle")!);
     expect(within(row).queryByRole("button", { name: /Authorize/ })).not.toBeInTheDocument();
     expect(within(row).queryByRole("button", { name: "Disconnect" })).not.toBeInTheDocument();
-    expect(within(row).getByRole("switch", { name: "Offer Project files to threads" })).toBeInTheDocument();
+    expect(within(row).getByRole("switch", { name: "Enable Project files" })).toBeInTheDocument();
 
     fireEvent.click(within(row).getByRole("button", { name: "Edit" }));
     const dialog = screen.getByRole("dialog", { name: "Edit connection" });
@@ -12603,7 +12603,7 @@ describe("SettingsScreen", () => {
     );
 
     fireEvent.click(
-      await screen.findByRole("switch", { name: "Offer Datadog to threads" }),
+      await screen.findByRole("switch", { name: "Enable Datadog" }),
     );
     await waitFor(() => {
       expect(setMcpConnectionEnabled).toHaveBeenCalledWith({

@@ -492,7 +492,7 @@ describe("AgentToolMcpServer", () => {
         "get_forge_status", "list_ci_runs", "get_ci_run", "get_ci_job",
         "read_ci_job_log", "get_commit_checks", "list_ci_artifacts", "download_ci_artifact",
         "get_pull_request", "list_stacks", "plan_stack_operation", "list_pull_requests", "list_pull_request_files", "get_pull_request_diff",
-        "list_pull_request_reviews", "list_pull_request_review_threads", "get_issue", "list_issue_comments", "search_issues",
+        "list_pull_request_reviews", "list_pull_request_review_threads", "list_pull_request_artifacts", "get_pull_request_artifact", "get_issue", "list_issue_comments", "search_issues",
         "get_current_messaging_surface", "list_messaging_surfaces", "list_messaging_attachments",
         "list_federation_instances", "list_instance_projects", "list_attention_threads", "search_federation_threads",
         "read_star_map_view", "read_operator_focus", "list_todos", "list_reviews",
@@ -574,6 +574,7 @@ describe("AgentToolMcpServer", () => {
         expect.objectContaining({ uri: "skill://tool-guide/SKILL.md" }),
         expect.objectContaining({ uri: "skill://outpost-security-research/SKILL.md" }),
         expect.objectContaining({ uri: "skill://factory-project-setup/SKILL.md" }),
+        expect.objectContaining({ uri: "skill://provider-tuning/SKILL.md" }),
       ]);
       const { resources } = await client.listResources();
       // Every file a skill names is listed, and nothing else.
@@ -599,7 +600,7 @@ describe("AgentToolMcpServer", () => {
         digests.set(resource.uri, `sha256:${createHash("sha256").update(content.text, "utf8").digest("hex")}`);
       }
       const skillFiles = resources.filter((resource) => resource.uri.endsWith("/SKILL.md"));
-      expect(skillFiles).toHaveLength(4);
+      expect(skillFiles).toHaveLength(5);
       for (const resource of skillFiles) {
         const result = await client.request({
           method: "skills/get", params: { uri: resource.uri },
@@ -628,8 +629,12 @@ describe("AgentToolMcpServer", () => {
         expect(listed.skills).toContainEqual(manifest);
         const body = content.text.split("\n---\n")[1].trim();
         // The compatibility facade uses the same authored workflow bodies,
-        // and never the operator setup skill.
-        if (resource.name === "outpost-security-research" || resource.name === "factory-project-setup") {
+        // and never the operator setup skills.
+        if (
+          resource.name === "outpost-security-research"
+          || resource.name === "factory-project-setup"
+          || resource.name === "provider-tuning"
+        ) {
           expect(PWRAGENT_TOOL_GUIDE).not.toContain(body);
         } else {
           expect(PWRAGENT_TOOL_GUIDE).toContain(body);

@@ -225,4 +225,196 @@ describe("ForgeCiClient conditional ETag and cooldown DST", () => {
       { numRuns: dstRunCount(25) },
     );
   });
+
+  it("bounds conditionalCache by total bytes under default 16 MiB budget while keeping active reads warm", async () => {
+    const sentEtags = new Map<string, (string | null)[]>();
+    const oneMiBPayload = "x".repeat(1024 * 1024);
+    const client = new ForgeCiClient({
+      githubToken: async () => "fixture-token",
+      gitlab: { readApi: vi.fn() },
+      enabled: () => true,
+      takeToken: () => true,
+      logger: { warn: vi.fn() },
+      fetch: async (input, init) => {
+        const url = String(input);
+        const pathKey = new URL(url).pathname;
+        const sent = new Headers(init?.headers).get("if-none-match");
+        sentEtags.set(pathKey, [...(sentEtags.get(pathKey) ?? []), sent]);
+        const etag = `W/"${pathKey}"`;
+        if (sent === etag) return new Response(null, { status: 304, headers: { etag } });
+        return new Response(JSON.stringify({ id: pathKey, body: oneMiBPayload }), {
+          status: 200,
+          headers: { "content-type": "application/json", etag },
+        });
+      },
+    });
+
+    // Fetch 20 distinct ~1 MiB responses (well under 256 entry cap, over 16 MiB byte cap).
+    for (let i = 1; i <= 20; i++) {
+      await client.requestGithub(REPO, { path: `repos/example/project/pulls/9/artifacts/${i}`, conditional: true });
+    }
+
+    // Oldest entries must have been evicted by the default byte budget.
+    for (let i = 1; i <= 5; i++) {
+      const p = `repos/example/project/pulls/9/artifacts/${i}`;
+      await client.requestGithub(REPO, { path: p, conditional: true });
+      const history = sentEtags.get(`/${p}`)!;
+      expect(history[1]).toBeNull();
+    }
+
+    // Active newest entry (fetched just before) must still be cached and hit 304.
+    const latestPath = "repos/example/project/pulls/9/artifacts/20";
+    await client.requestGithub(REPO, { path: latestPath, conditional: true });
+    expect(sentEtags.get(`/${latestPath}`)![1]).toBe(`W/"/${latestPath}"`);
+  });
+
+  it("matches a byte-bounded LRU oracle across arbitrary conditional GET sizes, 304 refreshes, and tombstones", async () => {
+    type Step = {
+      pathIdx: number;
+      kind: "ok_etag" | "ok_no_etag" | "not_modified";
+      sizeClass: "small" | "medium" | "large" | "oversized";
+    };
+    const stepArb: fc.Arbitrary<Step> = fc.record({
+      pathIdx: fc.integer({ min: 0, max: 7 }),
+      kind: fc.constantFrom("ok_etag" as const, "ok_no_etag" as const, "not_modified" as const),
+      sizeClass: fc.constantFrom("small" as const, "medium" as const, "large" as const, "oversized" as const),
+    });
+
+    await fc.assert(
+      fc.asyncProperty(
+        fc.constantFrom(256, 512, 1024),
+        fc.array(stepArb, { minLength: 5, maxLength: 30 }),
+        async (maxBytes, steps) => {
+          const maxEntries = 6;
+          type OracleEntry = { etag?: string; value?: unknown; bytes: number };
+          const oracle = new Map<string, OracleEntry>();
+          let oracleBytes = 0;
+          const serverLatestEtag = new Map<string, string>();
+          let etagSeq = 0;
+
+          const oracleWrite = (key: string, entry: OracleEntry) => {
+            const prev = oracle.get(key);
+            if (prev) {
+              oracleBytes -= prev.bytes;
+              oracle.delete(key);
+            }
+            const stored: OracleEntry = entry.bytes > maxBytes ? { bytes: 0 } : entry;
+            oracle.set(key, stored);
+            oracleBytes += stored.bytes;
+            while (oracle.size > maxEntries || oracleBytes > maxBytes) {
+              const oldest = oracle.entries().next().value;
+              if (!oldest) break;
+              oracle.delete(oldest[0]);
+              oracleBytes -= oldest[1].bytes;
+            }
+          };
+
+          const sizeFor = (sizeClass: Step["sizeClass"]) => {
+            if (sizeClass === "small") return 20;
+            if (sizeClass === "medium") return Math.floor(maxBytes / 3);
+            if (sizeClass === "large") return Math.floor(maxBytes * 0.7);
+            return maxBytes + 64;
+          };
+
+          let currentStep: Step | undefined;
+          let observedIfNoneMatch: string | null = null;
+          let expectedValue: unknown;
+
+          const client = new ForgeCiClient({
+            githubToken: async () => "fixture-token",
+            gitlab: { readApi: vi.fn() },
+            enabled: () => true,
+            takeToken: () => true,
+            logger: { warn: vi.fn() },
+            maxConditionalCacheEntries: maxEntries,
+            maxConditionalCacheBytes: maxBytes,
+            fetch: async (input, init) => {
+              const pathKey = new URL(String(input)).pathname;
+              observedIfNoneMatch = new Headers(init?.headers).get("if-none-match");
+              const step = currentStep!;
+              const latest = serverLatestEtag.get(pathKey);
+              if (step.kind === "not_modified" && observedIfNoneMatch && latest && observedIfNoneMatch === latest) {
+                const cached = oracle.get(pathKey)!;
+                oracleWrite(pathKey, cached);
+                expectedValue = cached.value;
+                return new Response(null, { status: 304, headers: { etag: latest } });
+              }
+              const payload = { id: ++etagSeq, pad: "a".repeat(sizeFor(step.sizeClass)) };
+              const raw = JSON.stringify(payload);
+              const rawBytes = Buffer.byteLength(raw, "utf8");
+              expectedValue = payload;
+              if (step.kind === "ok_no_etag") {
+                serverLatestEtag.delete(pathKey);
+                oracleWrite(pathKey, { bytes: 0 });
+                return new Response(raw, { status: 200, headers: { "content-type": "application/json" } });
+              }
+              const etag = `W/"e-${etagSeq}"`;
+              serverLatestEtag.set(pathKey, etag);
+              oracleWrite(pathKey, { etag, value: payload, bytes: rawBytes });
+              return new Response(raw, { status: 200, headers: { "content-type": "application/json", etag } });
+            },
+          });
+
+          for (const step of steps) {
+            currentStep = step;
+            const path = `repos/example/project/pulls/9/artifacts/${step.pathIdx}`;
+            const expectedEtag = oracle.get(`/${path}`)?.etag ?? null;
+            const value = await client.requestGithub(REPO, { path, conditional: true });
+            expect(observedIfNoneMatch).toBe(expectedEtag);
+            expect(value).toEqual(expectedValue);
+            expect(oracleBytes).toBeLessThanOrEqual(maxBytes);
+            expect(oracle.size).toBeLessThanOrEqual(maxEntries);
+          }
+        },
+      ),
+      { numRuns: dstRunCount(25) },
+    );
+  });
+
+  it("keeps monotonic seq dominance when an oversized 200 supersedes an earlier concurrent small 200", async () => {
+    const first = Promise.withResolvers<Response>();
+    const second = Promise.withResolvers<Response>();
+    const sentEtags: (string | null)[] = [];
+    let call = 0;
+
+    const client = new ForgeCiClient({
+      githubToken: async () => "fixture-token",
+      gitlab: { readApi: vi.fn() },
+      enabled: () => true,
+      takeToken: () => true,
+      logger: { warn: vi.fn() },
+      maxConditionalCacheBytes: 128,
+      fetch: async (_input, init) => {
+        sentEtags.push(new Headers(init?.headers).get("if-none-match"));
+        call += 1;
+        if (call === 1) return await first.promise;
+        if (call === 2) return await second.promise;
+        return new Response(JSON.stringify({ gen: 3 }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+
+    const r1 = client.requestGithub(REPO, { path: PATH, conditional: true });
+    const r2 = client.requestGithub(REPO, { path: PATH, conditional: true });
+
+    // R2 (newer seq) finishes first with an oversized payload (> 128 bytes) and ETag.
+    second.resolve(new Response(JSON.stringify({ gen: 2, pad: "z".repeat(256) }), {
+      status: 200,
+      headers: { "content-type": "application/json", etag: 'W/"gen-2"' },
+    }));
+    await r2;
+
+    // R1 (older seq) finishes later with a small payload that would fit in the cache.
+    first.resolve(new Response(JSON.stringify({ gen: 1 }), {
+      status: 200,
+      headers: { "content-type": "application/json", etag: 'W/"gen-1"' },
+    }));
+    await r1;
+
+    // R1 must NOT resurrect gen-1 over the newer oversized gen-2 tombstone.
+    await client.requestGithub(REPO, { path: PATH, conditional: true });
+    expect(sentEtags[2]).toBeNull();
+  });
 });

@@ -1,9 +1,11 @@
 import { usesManagedAcpConnectionGateway } from "../acp/acp-agent-capabilities";
 import { GrokTurnTargetChanged } from "../acp/grok-native-turn";
+import { probeLocalModelContextWindow } from "../acp/local-model-server-probe";
 import {
   buildOpenCodeCatalogSummary,
   buildOpenCodeProviderConfig,
   classifyOpenCodeVaultRecords,
+  probeLocalContextWindows,
   resolveOpenCodeStandaloneVaultTarget,
   type OpenCodeRuntimeConfig,
   type OpenCodeVaultProviderInput,
@@ -50,6 +52,7 @@ import { bonsaiNativeMcpOverrides } from "../codex-app-server/bonsai-runtime";
 import { createProviderRuntimeResourceController } from "../codex-app-server/portable-provider-runtime";
 import { verifyPortableProvider } from "../codex-app-server/portable-provider-probe";
 import {
+  acpModelMayRunOnLocalProvider,
   codexModelProviderApiKeyEnv,
   filterProvidersForHarness,
   providerRunsOnHarness,
@@ -146,7 +149,10 @@ import { userHomeWorktreesRoot } from "../settings/desktop-config";
 import { WORKTREE_FOLDER_MARKER } from "../settings/worktree-folder-check";
 import { WorktreeContainerService } from "./worktree-container-service";
 import { createCompositeJsonRpcObserver, createProtocolLogObserverFromEnv } from "./protocol-log-observer";
-import { ThreadTitleGenerationService } from "@pwragent/owner-core/thread-title-generation-service";
+import {
+  ThreadTitleGenerationService,
+  type ThreadTitleGenerator,
+} from "@pwragent/owner-core/thread-title-generation-service";
 import { AcpThreadTitleGenerator } from "./acp-thread-title-generator";
 import { ensureAcpHelperWorkspace } from "../acp/acp-capability-probe";
 import { getDesktopConfigStore, getDesktopSettingsService } from "../settings/desktop-settings-singleton";
@@ -1406,6 +1412,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
               appManagementHandler: ports.appManagementHandler,
               currentTurnInputSource: ports.currentTurnInputSource,
               automationInspectionHandler: ports.automationInspectionHandler,
+              assignedAgentHandler: ports.assignedAgentHandler,
               workflowHandler: ports.workflowHandler,
               scriptHandler: ports.scriptHandler,
               federationHandler: ports.federationHandler,
@@ -1669,6 +1676,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
         backend: "acp:opencode",
         notification: { method: "backend/providerStatus/updated", params: { backend: "acp:opencode" } },
       }),
+      probeLocalContextWindow: (baseUrl) => probeLocalModelContextWindow(baseUrl),
     }),
     ...(process.platform !== "win32" && tokenMiserHookBridge
       ? {
@@ -1822,6 +1830,13 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
   const createScratchProjectDirectory =
     options?.createScratchProjectDirectory ?? defaultCreateScratchProjectDirectory;
   createScheduledThreadActionFn = options?.createScheduledThreadAction;
+  const codexTitleGenerator: ThreadTitleGenerator | undefined =
+    openAiProviderEnabled && codexClient.generateTitle
+      ? {
+          generateTitle: (params) =>
+            ports.codexClient.generateTitle!(params),
+        }
+      : undefined;
   threadTitleGenerationService =
     options?.threadTitleGenerationService === null
       ? undefined
@@ -1830,12 +1845,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
           ? createReplayThreadTitleService()
           : new ThreadTitleGenerationService({
               generators: {
-                codex: openAiProviderEnabled && codexClient.generateTitle
-                  ? {
-                      generateTitle: (params) =>
-                        ports.codexClient.generateTitle!(params),
-                    }
-                  : undefined,
+                codex: codexTitleGenerator,
               },
               generatorResolver: (backend) => {
                 if (!isAcpBackendId(backend)) {
@@ -1871,6 +1881,12 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
                     ports.acpBackend.getClient(acpBackend),
                   getSession: (acpBackend, threadId) =>
                     ports.acpBackend.getSession(acpBackend, threadId),
+                  modelRunsLocally: (model) => acpModelMayRunOnLocalProvider({
+                    backend,
+                    model,
+                    providers: ports.resolveCodexModelProvidersFn(),
+                  }),
+                  localModelFallback: codexTitleGenerator,
                 });
               },
             }));
@@ -2320,6 +2336,17 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     threadMcpConnections,
     taskMonitorWakeStore: options?.taskMonitorWakeStore ?? (isAppStateInitialized() ? createTaskMonitorWakeStorage() : undefined),
   }, () => ports);
+  // A worker's link can arrive after it asked; move what it asked to its owner.
+  initialize.push(() => {
+    ports.unsubscribers.push(subAgentMonitorService.onCodexNativeSubAgentLinked((threadId) => {
+      void ports.rerouteCodexNativeSubAgentRequests(threadId).catch((error: unknown) => {
+        backendRegistryLog.warn("Codex sub-agent requests could not move to their visible thread", {
+          error: error instanceof Error ? error.message : String(error),
+          threadId,
+        });
+      });
+    }));
+  });
   const threadUsageLedger = new ThreadUsageLedger(context, {
     managedReviewService,
     subAgentMonitorService,
@@ -2590,14 +2617,17 @@ export async function resolveOpenCodeRuntimeConfigWithNotice(params: {
     "catalogStatesForProviders" | "resolveRuntimeProvider" | "standaloneCatalogState" | "discoverStandaloneEndpointModels"
   >;
   emitProviderStatusUpdated: () => Promise<unknown>;
+  /** Reads the context size a local server serves; undefined when it cannot say. */
+  probeLocalContextWindow?: (baseUrl: string) => Promise<number | undefined>;
 }): Promise<OpenCodeRuntimeConfig | undefined> {
   const configuredProviders = params.resolveCodexModelProviders();
   const openCodeProviders = filterProvidersForHarness(configuredProviders, "opencode");
   const codexOnlyProviders = configuredProviders.filter((provider) => !providerRunsOnHarness(provider, "opencode"));
   const coveredBaseUrls = openCodeProviders.map((provider) => provider.baseUrl);
-  const [providerKeys, rawVaultEntries] = await Promise.all([
+  const [providerKeys, rawVaultEntries, localContextWindows] = await Promise.all([
     params.resolveCodexModelProviderKeys().catch((): Record<string, string> => ({})),
     params.resolveEligibleOpenCodeVaultEntries?.(coveredBaseUrls).catch(() => []) ?? Promise.resolve([]),
+    probeLocalContextWindows(openCodeProviders, params.probeLocalContextWindow),
   ]);
   const beforeOpenCodeStates = params.catalog.catalogStatesForProviders(openCodeProviders);
   const resolvedOpenCodeProviders = await Promise.all(
@@ -2643,6 +2673,7 @@ export async function resolveOpenCodeRuntimeConfigWithNotice(params: {
     providers,
     providerKeys,
     vaultEntries,
+    localContextWindows,
   });
 }
 

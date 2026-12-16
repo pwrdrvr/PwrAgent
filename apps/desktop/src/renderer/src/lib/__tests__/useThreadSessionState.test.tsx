@@ -5,6 +5,7 @@ import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type {
   AppServerBackendKind,
   AppServerNotification,
+  AppServerPendingRequestNotification,
   AppServerReadThreadResponse,
   AppServerToolRequestUserInputNotification,
   AppServerThreadActivityEntry,
@@ -20741,5 +20742,91 @@ it("orders mid-response ACP reasoning ahead of an open final assistant bubble wi
     type: "message",
     role: "assistant",
     text: "AppImage or Snap, we'll look into it.",
+  });
+});
+
+describe("Codex worker cards on the thread that owns the worker", () => {
+  async function mountWithEvents() {
+    let emit: (event: AgentEvent) => void = () => undefined;
+    // What the owner reports pending on a read: the worker's request outlives
+    // the thread's turn there, and the thread's own request does not.
+    let ownerPending: AppServerPendingRequestNotification | undefined;
+    const desktopApi: DesktopApi = {
+      onAgentEvent: (listener) => { emit = listener; return () => undefined; },
+      readThread: vi.fn(async () => ({
+        ...readThreadResponse({ entries: [], hasPreviousPage: false }),
+        ...(ownerPending ? { pendingRequest: ownerPending } : {}),
+      })),
+    };
+    const hook = renderHook(() => useThreadSessionState({
+      desktopApi, thread: buildThread({ id: "thread-1", updatedAt: 1_000 }),
+    }));
+    await waitForThreadHydration(hook.result);
+    act(() => emit({ backend: "codex", notification: { method: "turn/started", params: {
+      threadId: "thread-1", turn: { id: "turn-1", status: "in_progress" },
+    } } }));
+    const endTurn = (method: "turn/completed" | "turn/failed") => act(() => emit({ backend: "codex", notification: {
+      method,
+      params: { threadId: "thread-1", turnId: "turn-1", turn: { id: "turn-1", status: method === "turn/failed" ? "failed" : "completed", output: [] } },
+    } as AgentEvent["notification"] }));
+    const raise = (event: AgentEvent) => {
+      const params = event.notification.params as { subAgent?: unknown };
+      ownerPending = params.subAgent ? event.notification as AppServerPendingRequestNotification : undefined;
+      act(() => emit(event));
+    };
+    return { ...hook, emit: raise, endTurn };
+  }
+
+  const workerApproval = {
+    method: "item/commandExecution/requestApproval",
+    params: {
+      threadId: "thread-1", turnId: null, requestId: "worker-approval", command: "cargo test",
+      subAgent: { kind: "codex-native", threadId: "worker-1", label: "Ramanujan" },
+    },
+  } as const;
+
+  it.each(["turn/completed", "turn/failed"] as const)("keeps a worker's approval when the thread's turn ends (%s)", async (method) => {
+    const { result, emit, endTurn } = await mountWithEvents();
+    emit({ backend: "codex", notification: workerApproval as unknown as AgentEvent["notification"] });
+    endTurn(method);
+    await flushReactUpdates();
+    expect(result.current.pendingRequest?.params.requestId).toBe("worker-approval");
+    expect(result.current.pendingStatusText).toBe("Waiting for approval");
+    expect(result.current.activeTurnId).toBeUndefined();
+  });
+
+  it("still clears the thread's own approval when its turn ends", async () => {
+    const { result, emit, endTurn } = await mountWithEvents();
+    emit({ backend: "codex", notification: {
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "thread-1", turnId: "turn-1", requestId: "own-approval", command: "ls" },
+    } });
+    endTurn("turn/completed");
+    await flushReactUpdates();
+    expect(result.current.pendingRequest).toBeUndefined();
+    expect(result.current.pendingStatusText).toBeUndefined();
+  });
+
+  it("keeps a worker's question, names it when republished, and keeps the answers", async () => {
+    const { result, emit, endTurn } = await mountWithEvents();
+    const question = (label?: string) => ({ backend: "codex" as const, notification: {
+      method: "item/tool/requestUserInput",
+      params: {
+        threadId: "thread-1", turnId: null, requestId: "worker-question",
+        questions: [{ id: "q", header: "Pick", question: "Which schema?", isOther: true, isSecret: false, options: null }],
+        subAgent: { kind: "codex-native", threadId: "worker-1", ...(label ? { label } : {}) },
+      },
+    } as unknown as AgentEvent["notification"] });
+    emit(question());
+    expect(result.current.pendingUserInput?.subAgent).toEqual({ kind: "codex-native", threadId: "worker-1" });
+    act(() => result.current.updatePendingUserInput("worker-question", (state) => ({ ...state, phase: "review" })));
+    emit(question("Hopper"));
+    expect(result.current.pendingUserInput?.subAgent).toEqual({ kind: "codex-native", threadId: "worker-1", label: "Hopper" });
+    // The operator's place in the form survives the republish.
+    expect(result.current.pendingUserInput?.phase).toBe("review");
+    endTurn("turn/completed");
+    await flushReactUpdates();
+    expect(result.current.pendingUserInput?.requestId).toBe("worker-question");
+    expect(result.current.pendingStatusText).toBe("Waiting for input");
   });
 });

@@ -27,6 +27,7 @@ import { ArchivePolicySettings } from "./ArchivePolicySettings";
 import { SearchIcon } from "../../icons";
 import { copyText } from "../../lib/copy-text";
 import type { DesktopApi } from "../../lib/desktop-api";
+import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import {
   SettingsPanelHead,
   SettingsSection,
@@ -146,6 +147,14 @@ export function ArchivedThreadsSettings(props: {
   const archivePolicy = normalizeThreadArchivePolicy(props.snapshot?.worktrees.archive);
   const filterQuery = filter.trim();
   const isFiltering = filterQuery.length > 0;
+  // Escape in the filter clears it. A layer, so the Settings sheet does not
+  // take the key and close around the field.
+  const filterRef = useRef<HTMLInputElement>(null);
+  useDismissableLayer({
+    open: isFiltering,
+    surfaceRef: filterRef,
+    onDismiss: () => setFilter(""),
+  });
   const queryTerms = useMemo(
     () => filterQuery.toLocaleLowerCase().split(/\s+/).filter(Boolean),
     [filterQuery],
@@ -345,13 +354,8 @@ export function ArchivedThreadsSettings(props: {
             spellCheck={false}
             type="search"
             value={filter}
+            ref={filterRef}
             onChange={(event) => setFilter(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Escape" && isFiltering) {
-                event.preventDefault();
-                setFilter("");
-              }
-            }}
           />
           {isFiltering ? (
             <button

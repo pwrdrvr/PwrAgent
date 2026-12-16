@@ -11340,7 +11340,7 @@ button.stack-display__thread,
 }
 
 /* A checkout gone from disk: the eyebrow names it, and this row says what
-   still works and offers Move or Relink…. Tone sits on the border and the
+   still works and offers Locate Folder…. Tone sits on the border and the
    eyebrow, never a full warning fill. */
 .project-card__eyebrow--missing {
   color: var(--status-warning-text);
@@ -11383,6 +11383,7 @@ button.stack-display__thread,
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  white-space: nowrap;
 }
 
 .project-card__section {
@@ -15846,6 +15847,70 @@ button.stack-display__thread,
   outline: none;
 }
 
+/* Settings as a sheet over the dimmed app (`SettingsSheet`): the thread and
+   sidebar stay in view behind it, so Settings reads as a layer stepped into,
+   not a different screen. A press on the dim closes it. The inset is the
+   operator's cue; it tightens at narrow windows so the pane keeps its room. */
+.app-shell__settings-layer.app-shell__settings-layer--sheet {
+  justify-content: center;
+  padding: 32px;
+  background: var(--scrim-strong);
+  -webkit-app-region: no-drag;
+}
+
+/* macOS draws the stoplights in the top band; the sheet starts below them
+   and the band stays a window drag region (`.settings-sheet__band`). */
+:root[data-platform="darwin"]:not([data-fullscreen="true"]) .app-shell__settings-layer--sheet {
+  padding-top: var(--chrome-band-h);
+}
+
+.settings-sheet__band {
+  display: none;
+}
+
+:root[data-platform="darwin"]:not([data-fullscreen="true"]) .settings-sheet__band {
+  display: block;
+  position: absolute;
+  top: 0;
+  right: 0;
+  left: 0;
+  height: var(--chrome-band-h);
+  -webkit-app-region: drag;
+}
+
+.settings-sheet {
+  display: flex;
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 1240px;
+  min-height: 0;
+  overflow: hidden;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--bg-app);
+  box-shadow: var(--shadow-popover);
+}
+
+.settings-sheet:focus {
+  outline: none;
+}
+
+/* Without the brand masthead the nav starts at the sheet's top edge. */
+.settings-sheet .settings-nav {
+  padding-top: 8px;
+}
+
+@media (max-width: 1199px) {
+  .app-shell__settings-layer.app-shell__settings-layer--sheet {
+    padding: 12px;
+  }
+
+  :root[data-platform="darwin"]:not([data-fullscreen="true"]) .app-shell__settings-layer--sheet {
+    padding-top: var(--chrome-band-h);
+  }
+}
+
 /* Focus rests here only between a ⌘K jump and the composer taking it
    (tabindex -1); a ring would trace the whole pane. */
 .app-main:focus {
@@ -17937,6 +18002,35 @@ button.stack-display__thread,
 .settings-titlebar .messaging-status-bar,
 .settings-titlebar .messaging-status-bar * {
   -webkit-app-region: no-drag;
+}
+
+/* The sheet's close button, right of the messaging status. Geometry and
+   states match the sidebar's toolbar buttons. */
+.settings-titlebar__close {
+  display: inline-flex;
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  align-items: center;
+  justify-content: center;
+  appearance: none;
+  cursor: pointer;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.settings-titlebar__close:hover {
+  background: var(--bg-panel-hover);
+  color: var(--text-primary);
+}
+
+.settings-titlebar__close:focus-visible {
+  background: var(--bg-panel-hover);
+  color: var(--text-primary);
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
 }
 
 .settings-titlebar__breadcrumb {
@@ -26123,15 +26217,23 @@ button.stack-display__thread,
   justify-content: flex-end;
 }
 
-/* Offer, the policy switch flipped most, stays on the row itself. */
+/* Enabled and In new threads, the switches that decide whether threads get
+   the connection, stay on the row itself. */
 .settings-mcp-row__offer {
   display: flex;
   flex: 0 0 auto;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px 14px;
   margin-left: 6px;
   padding-left: 12px;
   border-left: 1px solid var(--border-subtle);
+}
+
+.settings-mcp-row__offer-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .settings-mcp-row__offer-label {
@@ -38891,6 +38993,60 @@ a.transcript-message__messaging-origin:focus-visible {
   background: transparent;
 }
 
+/* Fork from here leads an answer's row with Copy's ghost chrome and draws
+   ForkIcon in place of the copy mask. Unavailable, it dims like Rewind and
+   keeps its tooltip, which says why. */
+.transcript-fork-button::before {
+  content: none;
+}
+
+.transcript-fork-button.is-disabled {
+  color: var(--text-subtle);
+  cursor: default;
+}
+
+.transcript-fork-button.is-disabled:hover,
+.transcript-fork-button.is-disabled:focus-visible {
+  border-color: var(--border-strong);
+  color: var(--text-muted);
+  background: transparent;
+}
+
+/* While the fork is created, its row stays shown and the button keeps the
+   accent frame, so the reply the new thread ends at stays marked. */
+.transcript-fork-button[aria-busy="true"] {
+  border-color: var(--accent-border);
+  color: var(--accent-bright);
+  background: var(--accent-soft);
+  opacity: 1;
+  cursor: progress;
+}
+
+.transcript-message__answer-actions:has(> .transcript-fork-button[aria-busy="true"]) {
+  position: sticky;
+  opacity: 1;
+}
+
+.transcript-fork-button[aria-busy="true"] > svg {
+  animation: transcript-fork-pulse 900ms ease-in-out infinite alternate;
+}
+
+@keyframes transcript-fork-pulse {
+  from {
+    opacity: 1;
+  }
+
+  to {
+    opacity: 0.35;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .transcript-fork-button[aria-busy="true"] > svg {
+    animation: none;
+  }
+}
+
 .transcript-message__text {
   margin: 4px 0 0;
   display: flex;
@@ -47205,6 +47361,48 @@ div.composer-error-row__toggle {
   white-space: nowrap;
 }
 
+/* Names the sub-agent that asked, on a request that waits on the thread that
+   owns it. Muted, at the context path's size, so it never competes with the
+   title or the actions; Open wraps to its own line when the card is narrow. */
+.transcript-request__origin {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  min-width: 0;
+  margin-top: -2px;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.35;
+}
+
+.transcript-request__origin-icon {
+  display: inline-flex;
+  flex: 0 0 auto;
+}
+
+.transcript-request__origin-name {
+  min-width: 0;
+  max-width: 24ch;
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-weight: var(--font-weight-medium);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.transcript-request__origin .transcript-request__origin-open {
+  min-height: 24px;
+  margin-left: auto;
+  padding: 0 8px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.transcript-request__origin .transcript-request__origin-open:hover:not([disabled]) {
+  color: var(--text-primary);
+}
+
 .transcript-request__prompt {
   margin: 0;
   color: var(--text-primary);
@@ -48280,6 +48478,98 @@ div.composer-error-row__toggle {
   color: var(--text-secondary);
   font-family: var(--font-mono);
   font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Options 1 to 9 answer to their digit key, so their number is drawn as a
+   key: a raised bottom edge on a neutral cap. The chosen or focused option
+   lifts the digit to primary text and leaves the accent to the option. */
+.transcript-questionnaire__option-key--hotkey {
+  border-color: var(--border-strong);
+  border-bottom-width: 2px;
+  border-radius: 5px;
+  background: var(--bg-panel-elevated);
+}
+
+.transcript-questionnaire__option.is-selected .transcript-questionnaire__option-key,
+.transcript-questionnaire__option:focus-visible .transcript-questionnaire__option-key {
+  color: var(--text-primary);
+}
+
+/* The Quote button beside a selection in an answer. It portals to body and
+   is placed in viewport pixels, inside the transcript pane and under any
+   sticky header stuck to its top. */
+.transcript-quote-popover {
+  position: fixed;
+  z-index: 110;
+  top: 0;
+  left: 0;
+  display: inline-flex;
+  padding: 3px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--bg-panel-elevated);
+  box-shadow: var(--shadow-popover);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transform: translateY(3px);
+  transition:
+    opacity 120ms ease-out,
+    transform 120ms ease-out,
+    visibility 0s linear 120ms;
+}
+
+.transcript-quote-popover[data-side="below"] {
+  transform: translateY(-3px);
+}
+
+.transcript-quote-popover[data-open="true"] {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: none;
+  transition-delay: 0s;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .transcript-quote-popover,
+  .transcript-quote-popover[data-side="below"] {
+    transform: none;
+  }
+}
+
+.transcript-quote-popover__button {
+  display: inline-flex;
+  height: calc(26px + var(--menu-row-offset));
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px 0 8px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: calc(12px + var(--menu-text-offset));
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.transcript-quote-popover__button svg {
+  flex: 0 0 auto;
+  color: var(--text-secondary);
+}
+
+.transcript-quote-popover__button:hover:not(:focus-visible) {
+  background: var(--surface-overlay-hover);
+}
+
+.transcript-quote-popover__button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+  background: var(--accent-soft);
 }
 
 .transcript-questionnaire__recommended {
@@ -67711,7 +68001,8 @@ select.composer__review-input {
      a stopped arc reads as stalled.
    A standalone spinner is the only sign its control is busy, so it keeps
    spinning, as it does under Reduce Motion. The scan line, the Star Map
-   intake pulse and the keyboard example rest as they start. */
+   intake pulse, the Fork from here pulse and the keyboard example rest as
+   they start. */
 @media (prefers-reduced-motion: no-preference) {
   :root[data-motion="calm"] .thinking-scanner__beam {
     animation-iteration-count: 2;
@@ -67740,6 +68031,7 @@ select.composer__review-input {
 
   :root[data-motion="calm"] .missing-worktree-card--busy::before,
   :root[data-motion="calm"] .star-map-intake__status.is-busy,
+  :root[data-motion="calm"] .transcript-fork-button[aria-busy="true"] > svg,
   :root[data-motion="calm"] .settings-keyboard__cap.is-example > span {
     animation-iteration-count: 2;
   }

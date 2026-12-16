@@ -9920,6 +9920,84 @@ describe("DesktopBackendRegistry", () => {
     await registry.close();
   });
 
+  it.each([
+    { boundary: { lastTurnId: "turn-2" } },
+    { boundary: { beforeTurnId: "turn-3" } },
+  ])("refuses an ACP fork with a turn boundary instead of forking the tip ($boundary)", async ({ boundary }) => {
+    const { registry, acpBackendId } = createKimiAcpRegistry({
+      overlayStore: createOverlayStoreMock(),
+      sessionId: "acp-parent",
+    });
+    const forkSession = vi.fn();
+    (registry as unknown as { acpBackend: { forkSession: typeof forkSession } }).acpBackend.forkSession = forkSession;
+
+    await expect(registry.forkThread({
+      backend: acpBackendId,
+      sourceThreadId: "acp-parent",
+      directoryKind: "directory",
+      directoryPath: expectedDir("/fixture/acp-primary"),
+      workMode: "local",
+      ...boundary,
+    })).rejects.toThrow("can fork only from its latest reply");
+    expect(forkSession).not.toHaveBeenCalled();
+    await registry.close();
+  });
+
+  it("refuses a turn boundary an older Codex cannot honour before preparing a workspace", async () => {
+    const codexClient = new MockBackendClient({ initializeResult: { methods: ["thread/fork"] } });
+    const prepareLaunchpadWorkspace = vi.fn(async () => ({ cwd: "/repo/.worktrees/fork", workMode: "worktree" as const }));
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      overlayStore: createOverlayStoreMock(),
+      gitDirectoryService: { prepareLaunchpadWorkspace } as never,
+    });
+    // The summary a Codex App Server before 0.144 is described by.
+    (registry as unknown as { codexBackendSummary: unknown }).codexBackendSummary = {
+      capabilities: { forkThread: true, threadForkFromTurn: { scope: "latest-turn" } },
+    };
+    try {
+      await expect(registry.forkThread({
+        backend: "codex", sourceThreadId: "thread-parent", directoryKind: "directory",
+        directoryPath: "/repo", workMode: "worktree", lastTurnId: "turn-2",
+      })).rejects.toThrow("cannot fork from an earlier turn");
+      expect(prepareLaunchpadWorkspace).not.toHaveBeenCalled();
+      expect(codexClient.lastForkThreadParams).toBeUndefined();
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it.each([
+    { boundary: { lastTurnId: "turn-2" }, expected: { lastTurnId: "turn-2" } },
+    { boundary: { beforeTurnId: " turn-3 " }, expected: { beforeTurnId: "turn-3" } },
+  ])("forwards a fork's turn boundary to Codex and Claude ($boundary)", async ({ boundary, expected }) => {
+    const codexClient = new MockBackendClient({ initializeResult: { methods: ["thread/fork"] } });
+    const registry = createDesktopBackendRegistry({
+      codexClient,
+      overlayStore: createOverlayStoreMock(),
+      agentToolMcpServer: null,
+      pdfToolMcpServer: null,
+      createScratchProjectDirectory: vi.fn(async () => "/tmp/fork-from-turn"),
+      claudeBackendOptions: {
+        inspectInstallation: async () => ({ executable: "/fixture/claude", authStatus: "signed-in" as const }),
+      },
+    });
+    const claudeFork = vi.fn(async () => ({ threadId: "claude-fork" }));
+    (registry as unknown as { claudeBackend: { forkThread: typeof claudeFork } }).claudeBackend.forkThread = claudeFork;
+    try {
+      await registry.forkThread({
+        backend: "codex", sourceThreadId: "thread-parent", directoryKind: "workspace", workMode: "local", ...boundary,
+      });
+      expect(codexClient.lastForkThreadParams).toMatchObject({ threadId: "thread-parent", ...expected });
+      await registry.forkThread({
+        backend: "claude", sourceThreadId: "claude-parent", directoryKind: "workspace", workMode: "local", ...boundary,
+      });
+      expect(claudeFork).toHaveBeenCalledWith(expect.objectContaining({ sourceThreadId: "claude-parent", ...expected }));
+    } finally {
+      await registry.close();
+    }
+  });
+
   it("forks a Claude thread through the shared workspace path", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-claude-fork-"));
     const sessions = new ClaudeSessionStore(path.join(root, "sessions"));
@@ -16327,7 +16405,7 @@ command = "pnpm dev"
       .map((tool) => tool.name)).toEqual([
         "inject_progress", "complete_monitoring", "search_mcp_tools", "call_mcp_tool",
         "get_forge_status", "list_ci_runs", "get_ci_run", "get_ci_job", "read_ci_job_log", "get_commit_checks", "list_ci_artifacts", "download_ci_artifact",
-        "list_stacks", "plan_stack_operation", "get_pull_request", "list_pull_requests", "list_pull_request_files", "get_pull_request_diff", "list_pull_request_reviews", "list_pull_request_review_threads", "get_issue", "list_issue_comments", "search_issues",
+        "list_stacks", "plan_stack_operation", "get_pull_request", "list_pull_requests", "list_pull_request_files", "get_pull_request_diff", "list_pull_request_reviews", "list_pull_request_review_threads", "list_pull_request_artifacts", "get_pull_request_artifact", "get_issue", "list_issue_comments", "search_issues",
       ]);
     expect(codexClient.startTurnCallCount).toBe(1);
     expect(codexClient.lastStartTurnParams).toMatchObject({

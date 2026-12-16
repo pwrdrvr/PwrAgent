@@ -1,8 +1,10 @@
 import type {
   AppServerToolRequestUserInputNotification,
   AppServerToolRequestUserInputResponse,
+  PendingRequestSubAgentOrigin,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import { questionnairePreview } from "@pwragent/shared/questionnaire-preview";
+import { readPendingRequestSubAgent } from "@pwragent/shared/pending-request-response";
 
 export type PendingQuestionnaireOption = {
   key: string;
@@ -71,6 +73,8 @@ export type PendingQuestionnaireState = {
   answers: Array<PendingQuestionnaireAnswer | null>;
   /** Screenshots across every question, in the order they were added. */
   images?: PendingQuestionnaireImage[];
+  /** The sub-agent that asked, when the question waits on the thread that owns it. */
+  subAgent?: PendingRequestSubAgentOrigin;
 };
 
 export function createQuestionnaireState(
@@ -124,6 +128,7 @@ export function createQuestionnaireState(
   if (questions.length === 0) {
     return undefined;
   }
+  const subAgent = readPendingRequestSubAgent(request.params.subAgent);
 
   return {
     method: request.method,
@@ -131,6 +136,7 @@ export function createQuestionnaireState(
     threadId: request.params.threadId,
     ...(request.params.turnId ? { turnId: request.params.turnId } : {}),
     ...(request.params.itemId ? { itemId: request.params.itemId } : {}),
+    ...(subAgent ? { subAgent } : {}),
     questions,
     currentIndex: 0,
     phase: "answering",
@@ -317,6 +323,20 @@ export function canSubmitQuestionnaire(state: PendingQuestionnaireState): boolea
 function isQuestionAnswered(state: PendingQuestionnaireState, index: number): boolean {
   return isAnswerComplete(state.answers[index])
     || questionnaireQuestionImages(state, index).length > 0;
+}
+
+/**
+ * The same question published again keeps the operator's answers and place,
+ * and takes the newer card's sub-agent origin: a worker's card can first be
+ * shown before its name is known.
+ */
+export function refreshQuestionnaireOrigin(
+  current: PendingQuestionnaireState,
+  request: AppServerToolRequestUserInputNotification,
+): PendingQuestionnaireState {
+  const subAgent = readPendingRequestSubAgent(request.params.subAgent);
+  if (!subAgent || JSON.stringify(subAgent) === JSON.stringify(current.subAgent)) return current;
+  return { ...current, subAgent };
 }
 
 export function buildQuestionnaireResponse(

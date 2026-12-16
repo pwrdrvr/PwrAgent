@@ -703,7 +703,7 @@ it("reads sub-thread totals from the owner in local, mounted, and remote viewer 
   const desktopApi = { readThreadFamilyPricing } as unknown as DesktopApi;
   const local = render(<PricingPanel desktopApi={desktopApi} thread={{ id: "parent", source: "codex" }} subThreadCount={1} />);
   await waitFor(() => expect(local.container.querySelector(".thread-family-pricing")).toHaveTextContent("$1.50"));
-  expect(readThreadFamilyPricing).toHaveBeenCalledWith({ backend: "codex", threadId: "parent" });
+  expect(readThreadFamilyPricing).toHaveBeenCalledWith({ backend: "codex", threadId: "parent", includeLineage: true });
   local.unmount();
 
   readThreadFamilyPricing.mockClear();

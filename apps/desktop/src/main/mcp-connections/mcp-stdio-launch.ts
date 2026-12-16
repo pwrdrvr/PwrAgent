@@ -41,7 +41,9 @@ const SECRET_MASK = "••••";
  * app process, so `npx`, `uvx` and `#!/usr/bin/env node` resolve the way they
  * do in a terminal.
  */
-const INHERITED_POSIX = ["HOME", "LOGNAME", "USER", "SHELL", "TERM", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR"];
+const INHERITED_POSIX = [
+  "HOME", "LOGNAME", "USER", "SHELL", "TERM", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "XDG_RUNTIME_DIR",
+];
 const INHERITED_WINDOWS = [
   "APPDATA", "COMSPEC", "HOMEDRIVE", "HOMEPATH", "LOCALAPPDATA", "PATHEXT",
   "PROCESSOR_ARCHITECTURE", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)",

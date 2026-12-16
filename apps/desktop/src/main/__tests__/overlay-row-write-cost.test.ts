@@ -118,6 +118,7 @@ describe("overlay row write cost", () => {
     db.pragma(`recursive_triggers = ${recursive ? "ON" : "OFF"}`);
     expect((db.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'threads' ORDER BY name").all() as Array<{ name: string }>).map((row) => row.name)).toEqual([
       "app_update_notice_remove_ineligible_agent",
+      "task_handoff_delete", "task_handoff_insert", "task_handoff_update",
       "thread_navigation_relationships_delete", "thread_navigation_relationships_insert", "thread_navigation_relationships_update",
       "thread_sub_agents_capture_insert", "thread_sub_agents_capture_update",
       "thread_usage_activities_capture_insert", "thread_usage_activities_capture_update",
@@ -148,13 +149,16 @@ describe("overlay row write cost", () => {
       expect(db.prepare("SELECT monitor_id FROM thread_sub_agents WHERE thread_id = ?").all(key)).toEqual([{ monitor_id: "monitor" }]);
       expect(db.prepare("SELECT activity_id FROM thread_usage_activities WHERE thread_id = ?").all(key)).toEqual([{ activity_id: "activity" }]);
       expect(db.prepare("SELECT grouped_subthread FROM thread_navigation_relationships WHERE thread_id = ?").get(key)).toEqual({ grouped_subthread: 1 });
+      expect(db.prepare("SELECT parent_thread FROM task_handoffs WHERE child = ?").get(key)).toEqual({ parent_thread: "parent" });
     }
     expect(generation()).toEqual(initialGeneration);
     await store.setThreadHandoffOrigin({ backend: "codex", threadId: "updated", handoffOrigin: null });
     expect(db.prepare("SELECT 1 FROM thread_navigation_relationships WHERE thread_id = ?").get("codex:updated")).toBeUndefined();
+    expect(db.prepare("SELECT 1 FROM task_handoffs WHERE child = ?").get("codex:updated")).toBeUndefined();
     expect(generation()).not.toEqual(initialGeneration);
     await store.forgetThreadArchiveStates([{ backend: "codex", threadId: "inserted" }]);
     expect(db.prepare("SELECT 1 FROM thread_navigation_relationships WHERE thread_id = ?").get("codex:inserted")).toBeUndefined();
+    expect(db.prepare("SELECT 1 FROM task_handoffs WHERE child = ?").get("codex:inserted")).toBeUndefined();
     expect(db.prepare("SELECT 1 FROM thread_sub_agents WHERE thread_id = ?").get("codex:inserted")).toBeUndefined();
     expect(db.prepare("SELECT 1 FROM thread_usage_activities WHERE thread_id = ?").get("codex:inserted")).toBeUndefined();
   });

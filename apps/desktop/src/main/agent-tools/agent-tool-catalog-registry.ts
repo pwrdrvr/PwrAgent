@@ -1,3 +1,4 @@
+import { assignedAgentTools, type AssignedAgentHandler } from "./pwragent-assigned-agent-tools";
 import { workflowTools, type WorkflowHandler } from "./pwragent-workflow-graph-agent-tools";
 import { scriptTools, type ScriptHandler } from "./pwragent-script-agent-tools";
 import { allowsForgeHint, forgeEntryPoints } from "./pwragent-capability-orientation";
@@ -119,6 +120,7 @@ export function resolveAgentToolCatalogs(params: {
   currentTurnInputSource?: CurrentTurnInputSourceHandler;
   appManagementAllowed?: boolean;
   automationInspectionHandler?: AutomationInspectionHandler;
+  assignedAgentHandler?: AssignedAgentHandler;
   workflowHandler?: WorkflowHandler;
   scriptHandler?: ScriptHandler;
   federationHandler?: PwrAgentFederationHandler;
@@ -155,6 +157,7 @@ export function resolveAgentToolCatalogs(params: {
 }): ResolvedAgentToolCatalog[] {
   const automationRouter = new AgentToolRouter([
     ...buildAutomationInspectionToolDefinitions(params.automationInspectionHandler),
+    ...assignedAgentTools(params.assignedAgentHandler),
     ...workflowTools(params.workflowHandler),
     ...scriptTools(params.scriptHandler),
   ], { unsupportedMessage: "Unsupported PwrAgent automation tool." });

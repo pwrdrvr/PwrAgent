@@ -84,9 +84,9 @@ it("shows a present project's path, repository, Copy Path and Show in Finder", a
   expect(within(group).getByText("pwrdrvr")).toBeInTheDocument();
   expect(group.querySelector(".directory-reference-card__path")).toHaveTextContent(present.path!);
   expect(within(group).getByText("github.com/pwrdrvr/PwrSuiteLab")).toBeInTheDocument();
-  // Present on disk: no warning and no Move or Relink in the card.
+  // Present on disk: no warning and no Locate Folder in the card.
   expect(group).not.toHaveAttribute("data-missing");
-  expect(within(group).queryByRole("button", { name: "Move or Relink…" })).toBeNull();
+  expect(within(group).queryByRole("button", { name: "Locate Folder…" })).toBeNull();
   // Opened from the keyboard: focus starts on the first action.
   expect(within(group).getByRole("button", { name: "Copy Path" })).toHaveFocus();
 
@@ -101,7 +101,7 @@ it("shows a present project's path, repository, Copy Path and Show in Finder", a
   expect(document.querySelector(".directory-reference-card")).toBeNull();
 });
 
-it("says a missing folder is missing and offers Move or Relink instead of Show in Finder", () => {
+it("says a missing folder is missing and offers Locate Folder instead of Show in Finder", () => {
   const onMoveProject = vi.fn();
   render(<Harness
     target={{ path: missing.path!, label: missing.label }}
@@ -117,7 +117,7 @@ it("says a missing folder is missing and offers Move or Relink instead of Show i
   expect(group.querySelector(".directory-reference-card__warning"))
     .toHaveTextContent("Threads on other machines can still start in it.");
   expect(within(group).queryByRole("button", { name: "Show in Finder" })).toBeNull();
-  const move = within(group).getByRole("button", { name: "Move or Relink…" });
+  const move = within(group).getByRole("button", { name: "Locate Folder…" });
   expect(move).toHaveFocus();
   fireEvent.click(move);
   expect(onMoveProject).toHaveBeenCalledWith(missing, pill);

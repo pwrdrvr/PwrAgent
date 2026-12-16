@@ -6333,7 +6333,7 @@ function SidebarContent(props: SidebarProps) {
                       );
                     }}>
                       {directoryContextMenu.directory.gitStatus?.directoryMissing
-                        ? "Move or Relink Project…"
+                        ? "Locate Project…"
                         : "Move Project…"}
                     </button>
                   ) : null}

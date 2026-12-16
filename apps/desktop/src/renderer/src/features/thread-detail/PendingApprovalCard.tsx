@@ -40,6 +40,7 @@ import {
   type PendingApprovalCodePreview,
   type PendingApprovalKind,
 } from "./pending-approval-model";
+import { PendingRequestSubAgentLine } from "./PendingRequestSubAgentLine";
 import { useSyntaxHighlight } from "./syntax-highlight";
 import { ThreadMarkdown } from "./ThreadMarkdown";
 import { HighlightedCodeLines } from "./TranscriptCodeBlock";
@@ -64,6 +65,7 @@ export type PendingApprovalCardProps = {
     | "openApplication"
     | "openMarkdownFileViewer"
     | "openPath"
+    | "openSubAgentTranscriptWindow"
     | "onHtmlPreviewNavigation"
     | "platform"
     | "readConfigBootstrap"
@@ -118,6 +120,14 @@ export const PendingApprovalCard = memo(function PendingApprovalCard(
           </span>
         ) : null}
       </div>
+
+      {model.subAgent ? (
+        <PendingRequestSubAgentLine
+          desktopApi={props.desktopApi}
+          subAgent={model.subAgent}
+          threadLinkSource={props.threadLinkSource}
+        />
+      ) : null}
 
       {model.prose ? (
         <ThreadMarkdown

@@ -775,6 +775,33 @@ PwrAgent's sub-agent activity line uses the worker's latest started step and
 clears it when the worker's turn ends or it goes idle. Raw capture (ignored):
 `apps/desktop/.local/protocol-captures/codex-subagent-activity/frames.jsonl`.
 
+### Codex worker approval across parent unload (December 15, 2026)
+
+Three captures of Codex CLI 0.177.4 used the `untrusted` approval policy and
+a `read-only` sandbox, and asked a non-ephemeral parent to spawn one worker
+that runs `touch`. The worker's `item/commandExecution/requestApproval`
+arrived on the same connection under the worker's thread id, with the worker
+`active` and flagged `waitingOnApproval`. The driver then sent
+`thread/unsubscribe` for the parent.
+
+- **Parent still waiting on the worker:** nothing unloaded. After the answer,
+  the worker finished, and the parent's turn completed.
+- **Parent idle, worker answered within 60 s:** Codex unloaded the parent 60 s
+  after the unsubscribe (`notLoaded`, then `thread/closed`). By then the
+  worker had already finished.
+- **Parent idle, approval held for 100 s:** the parent unloaded at 60 s while
+  the worker still waited. The worker stayed `waitingOnApproval` and took the
+  answer 40 s later. It then ran the command and completed its turn.
+
+Codex sent `serverRequest/resolved` for the worker's request right after the
+answer. The parent unloading did not cancel or resolve the worker's request.
+
+PwrAgent therefore withdraws a request it moved to the parent thread only
+when the worker's turn ends or the worker unloads, never when the parent
+unloads. Raw captures and the driver are in the ignored
+`.local/pwr286-capture/` directory (`frames*.jsonl`,
+`capture-parent-unload.mjs`).
+
 ### Compaction and history
 
 The December 2, 2026 macOS captures asked whether compaction changes the
@@ -856,3 +883,16 @@ The split-root tests additionally model a decision on the child answer.
 
 Raw captures
 and the loopback driver are in the ignored `.local/moderation/` directory.
+
+## Claude sub-agent permission ids (December 15, 2026)
+
+A Claude Code 2.1.332 session driven through Agent SDK 0.3.332, with no
+setting sources, asked an Agent-tool sub-agent (`general-purpose`) to run
+`touch`. The sub-agent's Bash call reached `canUseTool` with `agentID`
+`a3ff5a782a78f5cf3`. That is the same id as `task_id` in the
+`system/task_started` message for the sub-agent's `local_agent` task. The
+task's `tool_use_id` is the parent's Agent call, not the Bash call.
+`ClaudeTaskTracker.describeSubAgent` relies on this equality to name the
+sub-agent on its approval card. The driver
+(`.local/pwr286-capture/claude-agentid.mjs`) and its output are ignored.
+

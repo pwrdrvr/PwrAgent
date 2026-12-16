@@ -1,8 +1,13 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildForgePrToolDefinitions } from "../agent-tools/pwragent-forge-pr-agent-tools";
+import { resolveArtifactType, validateForgePrToolArgs } from "../pr-status/forge-pr-tool-contract";
+import { FORGE_ARTIFACT_BODY_FILE_MAX_BYTES, pageArtifactBody, readValidatedArtifactBodyFile } from "../pr-status/forge-pr-tool-shared";
 import { ForgePrToolService } from "../pr-status/forge-pr-tool-service";
-import { computeGithubStackExtensionDelta } from "../pr-status/github-pr-tool-client";
+import { computeGithubStackExtensionDelta, parseGhPrArtifactPublishOutput, type GhRunner } from "../pr-status/github-pr-tool-client";
 import { forgetGithubForgeStacks, recordGithubForgeStack } from "../stacks/github-forge-stacks";
 import { ctx, harness, json, pull, repo } from "./github-pr-tool-test-fixture";
 
@@ -443,5 +448,514 @@ describe("GitHub stack registration", () => {
         message: expect.stringContaining("Check the PR on GitHub for the native stack before retrying. https://github.com/fixture/project/pull/4658"),
       });
     expect(calls.map((call) => call.method)).toEqual(["POST"]);
+  });
+
+  describe("pull request artifacts properties", () => {
+    it("reconstructs any artifact body exactly across pageArtifactBody pages", () => {
+      fc.assert(fc.property(
+        fc.string({ minLength: 0, maxLength: 500 }),
+        fc.integer({ min: 1, max: 120 }),
+        (fullBody, maxChars) => {
+          let reconstructed = "";
+          let startChar = 0;
+          let steps = 0;
+          while (true) {
+            const page = pageArtifactBody(fullBody, { startChar, maxChars });
+            expect(page.trust).toBe("untrusted");
+            expect(page.totalChars).toBe(fullBody.length);
+            expect(page.startChar).toBe(startChar);
+            expect(page.endChar - page.startChar).toBeLessThanOrEqual(maxChars);
+            reconstructed += page.text;
+            steps++;
+            expect(steps).toBeLessThanOrEqual(Math.ceil(fullBody.length / maxChars) + 1);
+            if (!page.next) {
+              expect(page.endChar).toBe(fullBody.length);
+              break;
+            }
+            expect(page.next.startChar).toBe(page.endChar);
+            expect(page.next.startChar).toBeGreaterThan(startChar);
+            startChar = page.next.startChar;
+          }
+          expect(reconstructed).toBe(fullBody);
+        },
+      ), { numRuns: 60 });
+    });
+
+    it("parses non-TTY gh pr-artifact publish TSV rows cleanly including empty fields and trailing spaces", () => {
+      const tsvField = fc.string({ minLength: 0, maxLength: 40 }).filter((s) => !/[\r\n\t]/.test(s));
+      fc.assert(fc.property(
+        fc.constantFrom("created" as const, "updated" as const, "skipped" as const, "failed" as const),
+        fc.option(fc.integer({ min: 1, max: 999_999 }), { nil: undefined }),
+        tsvField,
+        tsvField,
+        fc.option(tsvField, { nil: undefined }),
+        fc.constantFrom("\n", "\r\n"),
+        (status, number, name, source, reason, eol) => {
+          const line = [status, number === undefined ? "" : String(number), name, source, reason ?? ""].join("\t");
+          const parsed = parseGhPrArtifactPublishOutput(`${eol}${line}${eol}`);
+          expect(parsed).toEqual({
+            status,
+            ...(number !== undefined ? { number } : {}),
+            name,
+            source,
+            ...(reason && reason.trim() ? { reason: reason.trim() } : {}),
+          });
+        },
+      ), { numRuns: 60 });
+    });
+
+    it("enforces artifact argument invariants and WHATWG URL path confinement for arbitrary artifact names", () => {
+      const safeName = fc.string({ minLength: 1, maxLength: 80 })
+        .filter((s) => {
+          const trimmed = s.trim();
+          return trimmed.length > 0
+            && trimmed !== "."
+            && trimmed !== ".."
+            && ![...s].some((c) => c.charCodeAt(0) < 0x20 || c.charCodeAt(0) === 0x7f);
+        });
+      fc.assert(fc.property(
+        safeName,
+        fc.constantFrom(undefined, "generic" as const, "embedded_html" as const),
+        fc.constantFrom("/tmp/report.md", "/tmp/report.html", "/tmp/report.HTM"),
+        fc.boolean(),
+        (artifactName, artifactType, bodyFile, withAttachments) => {
+          // URL-encoding artifactName never traverses out of /pulls/1/artifacts/<segment>.
+          const encoded = encodeURIComponent(artifactName);
+          expect(encoded).not.toMatch(/[/?#]/);
+          expect(decodeURIComponent(encoded)).toBe(artifactName);
+          const resolvedUrl = new URL(`https://api.github.com/repos/fixture/project/pulls/1/artifacts/${encoded}`);
+          expect(resolvedUrl.pathname).toBe(`/repos/fixture/project/pulls/1/artifacts/${encoded}`);
+
+          // Mutual exclusion of body and bodyFile always fails before network/CLI execution.
+          expect(() => validateForgePrToolArgs("publish_pull_request_artifact", {
+            number: 1, artifactName, body: "hi", bodyFile,
+          })).toThrow(/exactly one of body or bodyFile/);
+          expect(() => validateForgePrToolArgs("publish_pull_request_artifact", {
+            number: 1, artifactName,
+          })).toThrow(/exactly one of body or bodyFile/);
+
+          // embedded_html (explicit or inferred from .html/.htm) always refuses attachments.
+          const resolved = resolveArtifactType(artifactType, bodyFile);
+          const args = {
+            number: 1,
+            artifactName,
+            ...(artifactType ? { artifactType } : {}),
+            bodyFile,
+            ...(withAttachments ? { attachments: [{ path: "/tmp/shot.png" }] } : {}),
+          };
+          if (resolved === "embedded_html" && withAttachments) {
+            expect(() => validateForgePrToolArgs("publish_pull_request_artifact", args)).toThrow(/embedded_html/);
+          } else {
+            expect(() => validateForgePrToolArgs("publish_pull_request_artifact", args)).not.toThrow();
+          }
+
+          // delete_pull_request_artifact requires exactly one of artifactNumber or artifactName.
+          expect(() => validateForgePrToolArgs("delete_pull_request_artifact", {
+            number: 1, artifactNumber: 7, artifactName,
+          })).toThrow(/exactly one of artifactNumber or artifactName/);
+          expect(() => validateForgePrToolArgs("delete_pull_request_artifact", { number: 1 }))
+            .toThrow(/exactly one of artifactNumber or artifactName/);
+        },
+      ), { numRuns: 60 });
+    });
+
+    it("rejects dot-segment artifactName URL traversal and numeric delete artifactName counterexamples", () => {
+      for (const badName of [".", "..", " . ", " .. "]) {
+        expect(() => validateForgePrToolArgs("publish_pull_request_artifact", {
+          number: 1, artifactName: badName, body: "hi",
+        })).toThrow(/artifactName/);
+        expect(() => validateForgePrToolArgs("delete_pull_request_artifact", {
+          number: 1, artifactName: badName,
+        })).toThrow(/artifactName/);
+      }
+      for (const numericName of ["1", "42", " 99 "]) {
+        expect(() => validateForgePrToolArgs("delete_pull_request_artifact", {
+          number: 1, artifactName: numericName,
+        })).toThrow(/artifactNumber/);
+      }
+    });
+
+    it("preserves empty TSV columns and trailing spaces in parseGhPrArtifactPublishOutput", () => {
+      // Counterexample: trimEnd() previously stripped trailing tabs, dropping "failed\t\t\t\t"
+      // and trimming trailing spaces off artifact names when source/reason were empty.
+      expect(parseGhPrArtifactPublishOutput("failed\t\t\t\t\n")).toEqual({
+        status: "failed",
+        name: "",
+        source: "",
+      });
+      expect(parseGhPrArtifactPublishOutput("created\t7\treport \t\t\n")).toEqual({
+        status: "created",
+        number: 7,
+        name: "report ",
+        source: "",
+      });
+    });
+
+    it("fails fast without firing a second request or dropping commit_oid when PR head lookup fails", async () => {
+      const { calls, client } = harness(() => json({ message: "Not Found" }, 404));
+      await expect(client.execute(
+        "publish_pull_request_artifact",
+        { number: 9, artifactName: "report", body: "# Report" },
+        ctx(),
+      )).rejects.toMatchObject({ code: "not_found" });
+      expect(calls).toHaveLength(1);
+      expect(calls[0]!.method).toBe("GET");
+    });
+
+    it("normalizes uppercase commitOid SHAs on list_pull_request_artifacts", async () => {
+      const upperSha = "ABCDEF".repeat(6) + "1234";
+      const { calls, client } = harness(() => json([]));
+      await client.execute("list_pull_request_artifacts", { number: 9, commitOid: upperSha }, ctx());
+      expect(new URL(calls[0]!.url).searchParams.get("commit_oid")).toBe(upperSha.toLowerCase());
+    });
+
+    it("passes leading-dash artifactName safely, surfaces partial upload warnings, and avoids fabricating null commitOid on readback failure", async () => {
+      const root = mkdtempSync(path.join(os.tmpdir(), "pwragent-artifact-mbt-"));
+      try {
+        const png = path.join(root, "shot.png");
+        writeFileSync(png, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+        const runGh = vi.fn<GhRunner>(async () => ({
+          stdout: "created\t12\t-leading-dash\tbody.md\t\n",
+          stderr: "warning: second attachment failed\n",
+          exitCode: 1,
+        }));
+        const { client } = harness(() => json({ message: "Temporary error" }, 500), runGh);
+        const result = await client.execute(
+          "publish_pull_request_artifact",
+          { number: 9, artifactName: "-leading-dash", body: "Hello", attachments: [{ path: png }] },
+          ctx({ directories: [root] }),
+        ) as {
+          created: boolean;
+          warning?: string;
+          readbackWarning?: string;
+          artifact?: { number: number; commitOid?: string | null };
+        };
+        const ghArgs = runGh.mock.calls[0]![0];
+        expect(ghArgs).toContain("--name=-leading-dash");
+        expect(result.warning).toContain("second attachment failed");
+        expect(result.readbackWarning).toBeDefined();
+        // Omitting commitOid binds to PR head; a failed readback must not claim commitOid: null (unassociated).
+        expect(result.artifact?.commitOid).toBeUndefined();
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    it("enforces bounded file reads for artifact bodyFile at and above the 1 MiB limit", async () => {
+      const root = mkdtempSync(path.join(os.tmpdir(), "pwragent-artifact-size-"));
+      try {
+        const exactFile = path.join(root, "exact.md");
+        writeFileSync(exactFile, "a".repeat(FORGE_ARTIFACT_BODY_FILE_MAX_BYTES));
+        const exact = await readValidatedArtifactBodyFile(exactFile, { directories: [root], privateRoots: [] });
+        expect(exact.bytes).toBe(FORGE_ARTIFACT_BODY_FILE_MAX_BYTES);
+
+        const overFile = path.join(root, "over.md");
+        writeFileSync(overFile, "a".repeat(FORGE_ARTIFACT_BODY_FILE_MAX_BYTES + 1));
+        await expect(readValidatedArtifactBodyFile(overFile, { directories: [root], privateRoots: [] }))
+          .rejects.toMatchObject({ code: "invalid_arguments", message: expect.stringContaining("1 MiB") });
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    it("keeps multi-page artifact reads linear in body size via ETag 304 caching across n, 2n, and 4n workloads", async () => {
+      const sizes = [40_000, 80_000, 160_000];
+      const maxChars = 10_000;
+      const results: Array<{ size: number; pages: number; fullTransfers: number; wireBytes: number }> = [];
+
+      for (const size of sizes) {
+        const fullBody = Array.from({ length: size }, (_, i) => String.fromCharCode(97 + (i % 26))).join("");
+        const etag = `"v1-${size}"`;
+        let fullTransfers = 0;
+        let wireBytes = 0;
+        const { client } = harness((call) => {
+          if (call.ifNoneMatch === etag) {
+            return new Response(null, { status: 304, headers: { etag } });
+          }
+          const bodyJson = JSON.stringify({
+            artifact: {
+              number: 5,
+              name: "Scaling Report",
+              type: "generic",
+              commit_oid: "a".repeat(40),
+              body: fullBody,
+              creator: { login: "octocat" },
+              created_at: "2026-12-15T20:00:00Z",
+              updated_at: "2026-12-15T20:00:00Z",
+            },
+            versions: [],
+            has_next_page: false,
+          });
+          fullTransfers++;
+          wireBytes += Buffer.byteLength(bodyJson, "utf8");
+          return new Response(bodyJson, { status: 200, headers: { etag } });
+        });
+
+        let startChar = 0;
+        let reconstructed = "";
+        let pages = 0;
+        while (true) {
+          const res = await client.execute(
+            "get_pull_request_artifact",
+            { number: 9, artifactNumber: 5, startChar, maxChars },
+            ctx(),
+          ) as { body: { text: string; next: { startChar: number } | null } };
+          reconstructed += res.body.text;
+          pages++;
+          if (!res.body.next) break;
+          startChar = res.body.next.startChar;
+        }
+        expect(reconstructed).toBe(fullBody);
+        expect(pages).toBe(Math.ceil(size / maxChars));
+        expect(fullTransfers).toBe(1);
+        results.push({ size, pages, fullTransfers, wireBytes });
+      }
+
+      // Linear wire growth: 4x body size must transfer <= 4.1x bytes (not ~16x quadratic).
+      expect(results[2]!.wireBytes).toBeLessThanOrEqual(results[0]!.wireBytes * 4.1);
+    });
+
+    it("agrees with a stateful GitHub PR artifacts oracle across publish, list, multi-page get, push, and delete", async () => {
+      type ArtifactCmd =
+        | { kind: "publish"; name: string; body: string; commitMode: "default" | "unassociated" | "explicit_upper"; type: "generic" | "embedded_html" }
+        | { kind: "list"; filter: "default" | "current" | "all" | "head_upper"; includeBody: boolean }
+        | { kind: "get"; name: string; maxChars: number }
+        | { kind: "delete"; name: string; by: "number" | "name" }
+        | { kind: "push" };
+
+      const artifactNameArb = fc.constantFrom("Report", "Visual / Diff", "Bench #1");
+      const cmdArb: fc.Arbitrary<ArtifactCmd> = fc.oneof(
+        fc.record({
+          kind: fc.constant("publish" as const),
+          name: artifactNameArb,
+          body: fc.string({ minLength: 1, maxLength: 90 }).filter((s) => s.trim().length > 0),
+          commitMode: fc.constantFrom("default" as const, "unassociated" as const, "explicit_upper" as const),
+          type: fc.constantFrom("generic" as const, "embedded_html" as const),
+        }),
+        fc.record({
+          kind: fc.constant("list" as const),
+          filter: fc.constantFrom("default" as const, "current" as const, "all" as const, "head_upper" as const),
+          includeBody: fc.boolean(),
+        }),
+        fc.record({
+          kind: fc.constant("get" as const),
+          name: artifactNameArb,
+          maxChars: fc.integer({ min: 5, max: 35 }),
+        }),
+        fc.record({
+          kind: fc.constant("delete" as const),
+          name: artifactNameArb,
+          by: fc.constantFrom("number" as const, "name" as const),
+        }),
+        fc.constant({ kind: "push" as const }),
+      );
+
+      await fc.assert(fc.asyncProperty(
+        fc.array(cmdArb, { minLength: 1, maxLength: 18, size: "max" }),
+        async (commands) => {
+          type StoredArtifact = {
+            number: number;
+            name: string;
+            type: "generic" | "embedded_html";
+            body: string;
+            commitOid: string | null;
+            version: number;
+            etag: string;
+          };
+          let nextNumber = 1;
+          let etagSeq = 1;
+          let pushSeq = 1;
+          let prHeadSha = "1".repeat(40);
+          const byNumber = new Map<number, StoredArtifact>();
+          const byName = new Map<string, StoredArtifact>();
+          const listEtag = () => `"list-${etagSeq}-${prHeadSha}"`;
+
+          const { client } = harness((call) => {
+            const url = new URL(call.url);
+            expect(url.pathname.startsWith("/repos/fixture/project/pulls/9")).toBe(true);
+            if (call.method === "GET" && url.pathname === "/repos/fixture/project/pulls/9") {
+              return json(pull(9, { head: { ref: "feat", sha: prHeadSha } }));
+            }
+            if (call.method === "GET" && url.pathname === "/repos/fixture/project/pulls/9/artifacts") {
+              const commitFilter = url.searchParams.get("commit_oid");
+              if (commitFilter && commitFilter !== "current" && commitFilter !== "all") {
+                expect(commitFilter).toMatch(/^[0-9a-f]{40}$/);
+              }
+              const tag = `${listEtag()}-${commitFilter ?? ""}`;
+              if (call.ifNoneMatch === tag) return new Response(null, { status: 304, headers: { etag: tag } });
+              const rows = [...byNumber.values()]
+                .filter((a) => {
+                  if (commitFilter === "all") return true;
+                  const target = !commitFilter || commitFilter === "current" ? prHeadSha : commitFilter;
+                  return a.commitOid === target || a.commitOid === null;
+                })
+                .map((a) => ({
+                  number: a.number,
+                  name: a.name,
+                  type: a.type,
+                  commit_oid: a.commitOid,
+                  body: a.body,
+                  creator: { login: "octocat" },
+                  created_at: "2026-12-15T20:00:00Z",
+                  updated_at: "2026-12-15T20:00:00Z",
+                }));
+              return new Response(JSON.stringify(rows), { status: 200, headers: { etag: tag } });
+            }
+            const itemMatch = url.pathname.match(/^\/repos\/fixture\/project\/pulls\/9\/artifacts\/(.+)$/);
+            expect(itemMatch).not.toBeNull();
+            const rawSegment = itemMatch![1]!;
+            if (call.method === "GET") {
+              const found = byNumber.get(Number(rawSegment));
+              if (!found) return json({ message: "Not Found" }, 404);
+              if (call.ifNoneMatch === found.etag) return new Response(null, { status: 304, headers: { etag: found.etag } });
+              return new Response(JSON.stringify({
+                artifact: {
+                  number: found.number,
+                  name: found.name,
+                  type: found.type,
+                  commit_oid: found.commitOid,
+                  body: found.body,
+                  creator: { login: "octocat" },
+                  created_at: "2026-12-15T20:00:00Z",
+                  updated_at: "2026-12-15T20:00:00Z",
+                },
+                versions: [{ version: found.version, commit_oid: found.commitOid, actor: { login: "octocat" }, created_at: "2026-12-15T20:00:00Z" }],
+                has_next_page: false,
+              }), { status: 200, headers: { etag: found.etag } });
+            }
+            if (call.method === "PUT") {
+              const name = decodeURIComponent(rawSegment);
+              const body = call.body as { type: "generic" | "embedded_html"; body: string; commit_oid?: string };
+              if (body.commit_oid !== undefined) {
+                expect(body.commit_oid).toMatch(/^[0-9a-f]{40}$/);
+              }
+              const existing = byName.get(name);
+              if (existing && existing.type !== body.type) {
+                return json({ message: "Cannot change artifact type" }, 422);
+              }
+              etagSeq++;
+              if (existing) {
+                existing.body = body.body;
+                existing.commitOid = body.commit_oid ?? null;
+                existing.version++;
+                existing.etag = `"art-${existing.number}-v${etagSeq}"`;
+                return json({
+                  number: existing.number, name: existing.name, type: existing.type,
+                  commit_oid: existing.commitOid, body: existing.body, creator: { login: "octocat" },
+                  created_at: "2026-12-15T20:00:00Z", updated_at: "2026-12-15T20:01:00Z",
+                }, 200);
+              }
+              const created: StoredArtifact = {
+                number: nextNumber++,
+                name,
+                type: body.type,
+                body: body.body,
+                commitOid: body.commit_oid ?? null,
+                version: 1,
+                etag: `"art-${nextNumber}-v${etagSeq}"`,
+              };
+              byNumber.set(created.number, created);
+              byName.set(name, created);
+              return json({
+                number: created.number, name: created.name, type: created.type,
+                commit_oid: created.commitOid, body: created.body, creator: { login: "octocat" },
+                created_at: "2026-12-15T20:00:00Z", updated_at: "2026-12-15T20:00:00Z",
+              }, 201);
+            }
+            if (call.method === "DELETE") {
+              const target = /^\d+$/.test(rawSegment) ? byNumber.get(Number(rawSegment)) : byName.get(decodeURIComponent(rawSegment));
+              if (!target) return json({ message: "Not Found" }, 404);
+              etagSeq++;
+              byNumber.delete(target.number);
+              byName.delete(target.name);
+              return new Response(null, { status: 204 });
+            }
+            return json({ message: "Unexpected route" }, 500);
+          });
+
+          for (const cmd of commands) {
+            if (cmd.kind === "push") {
+              pushSeq++;
+              prHeadSha = pushSeq.toString(16).padStart(40, "0");
+              continue;
+            }
+            if (cmd.kind === "publish") {
+              const existing = byName.get(cmd.name);
+              const commitOid = cmd.commitMode === "default"
+                ? undefined
+                : cmd.commitMode === "unassociated"
+                  ? ""
+                  : prHeadSha.toUpperCase();
+              const args = {
+                number: 9,
+                artifactName: cmd.name,
+                artifactType: cmd.type,
+                body: cmd.body,
+                ...(commitOid !== undefined ? { commitOid } : {}),
+              };
+              if (existing && existing.type !== cmd.type) {
+                await expect(client.execute("publish_pull_request_artifact", args, ctx()))
+                  .rejects.toMatchObject({ code: "rejected" });
+              } else {
+                const res = await client.execute("publish_pull_request_artifact", args, ctx()) as {
+                  created: boolean;
+                  artifact: { number: number; commitOid: string | null };
+                };
+                expect(res.created).toBe(!existing);
+                expect(res.artifact.commitOid).toBe(cmd.commitMode === "unassociated" ? null : prHeadSha);
+              }
+              continue;
+            }
+            if (cmd.kind === "list") {
+              const commitOid = cmd.filter === "default"
+                ? undefined
+                : cmd.filter === "head_upper"
+                  ? prHeadSha.toUpperCase()
+                  : cmd.filter;
+              const res = await client.execute("list_pull_request_artifacts", {
+                number: 9,
+                ...(commitOid ? { commitOid } : {}),
+                ...(cmd.includeBody ? { includeBody: true } : {}),
+              }, ctx()) as { artifacts: Array<{ number: number; body?: { text: string } }> };
+              const expectedNumbers = [...byNumber.values()]
+                .filter((a) => cmd.filter === "all" || a.commitOid === prHeadSha || a.commitOid === null)
+                .map((a) => a.number);
+              expect(res.artifacts.map((a) => a.number)).toEqual(expectedNumbers);
+              for (const item of res.artifacts) {
+                if (cmd.includeBody) expect(item.body?.text).toBe(byNumber.get(item.number)!.body);
+                else expect(item.body).toBeUndefined();
+              }
+              continue;
+            }
+            if (cmd.kind === "get") {
+              const target = byName.get(cmd.name);
+              if (!target) continue;
+              let startChar = 0;
+              let text = "";
+              while (true) {
+                const res = await client.execute("get_pull_request_artifact", {
+                  number: 9, artifactNumber: target.number, startChar, maxChars: cmd.maxChars,
+                }, ctx()) as { body: { text: string; next: { startChar: number } | null } };
+                text += res.body.text;
+                if (!res.body.next) break;
+                startChar = res.body.next.startChar;
+              }
+              expect(text).toBe(target.body);
+              continue;
+            }
+            if (cmd.kind === "delete") {
+              const target = byName.get(cmd.name);
+              if (!target) continue;
+              const args = cmd.by === "number"
+                ? { number: 9, artifactNumber: target.number }
+                : { number: 9, artifactName: target.name };
+              await expect(client.execute("delete_pull_request_artifact", args, ctx()))
+                .resolves.toMatchObject({ deleted: true });
+              expect(byName.has(cmd.name)).toBe(false);
+            }
+          }
+        },
+      ), { numRuns: Number(process.env.MBT_RUNS ?? 12) });
+    });
   });
 });

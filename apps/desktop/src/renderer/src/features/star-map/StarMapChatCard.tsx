@@ -426,6 +426,8 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
     threadKey: threadSummaryIdentityKey(thread),
   });
   const composerScopeKey = buildThreadComposerScopeKey(thread.source, thread.id, federationTarget ?? { scope: "local" });
+  // A selection in this card's transcript quotes into this card's draft.
+  const quoteThreadKey = threadSummaryIdentityKey(thread);
   const ownedComposerDraftStore = useOwnedComposerDraftStore(
     props.composerDraftStore,
     composerScopeKey,
@@ -2306,6 +2308,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
             pendingRemoteWork={isThreadRemoteWorkHere(thread)}
             pendingUserInput={session.pendingUserInput}
             prependAnchorId={transcriptWindow.contiguousStartEntry?.id}
+            quoteThreadKey={quoteThreadKey}
             runningTurnUsageText={session.runningTurnUsageText}
             threadId={thread.id}
             threadLinkSource={threadLinkSource}
@@ -2464,6 +2467,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
 
         <MemoizedCompactComposer
           busy={session.threadBusy}
+          quoteThreadKey={quoteThreadKey}
           canAttachLocalFiles={
             !federationTarget || !isRemoteFederationTarget(federationTarget)
           }

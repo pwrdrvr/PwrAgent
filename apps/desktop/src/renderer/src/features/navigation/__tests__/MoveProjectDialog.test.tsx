@@ -76,14 +76,15 @@ function renderDialog(options: {
   return { preflight, move, onClose, onMoved };
 }
 
-const dialog = () => screen.getByRole("dialog", { name: "Move or Relink Project" });
-const destination = () => screen.getByRole("textbox", { name: "New location" });
+const dialog = () => screen.getByRole("dialog", { name: /^(Move|Locate) Project$/ });
+const destination = () => screen.getByRole("textbox", { name: /^(New location|Existing folder)$/ });
 const primary = (name: RegExp) => within(dialog()).getByRole("button", { name });
 
 it("defaults to Move for a folder on disk and shows what the move touches", async () => {
   const { preflight } = renderDialog();
   await waitFor(() => expect(preflight).toHaveBeenCalledWith({ sourcePath: SOURCE, mode: "move" }));
-  expect(screen.getByRole("radio", { name: /^Move/ })).toHaveAttribute("aria-checked", "true");
+  expect(screen.getByRole("dialog", { name: "Move Project" })).toBeInTheDocument();
+  expect(screen.getByRole("radio", { name: /^Move folder/ })).toHaveAttribute("aria-checked", "true");
   const impact = await screen.findByRole("region", { name: "What changes" });
   expect(impact).toHaveTextContent("3threads in the main checkout follow the project");
   expect(impact).toHaveTextContent("2linked worktrees are repaired");
@@ -95,14 +96,15 @@ it("defaults to Move for a folder on disk and shows what the move touches", asyn
   expect(destination()).toHaveFocus();
 });
 
-it("defaults to Relink when the folder is gone, even before the status poll says so", async () => {
+it("defaults to Already moved when the folder is gone, even before the status poll says so", async () => {
   const { preflight } = renderDialog({
     preflight: async (request) => preflightResponse(request, { sourceExists: false }),
   });
-  await waitFor(() => expect(screen.getByRole("radio", { name: /^Relink/ })).toHaveAttribute("aria-checked", "true"));
+  await waitFor(() => expect(screen.getByRole("radio", { name: /^Already moved/ })).toHaveAttribute("aria-checked", "true"));
   await waitFor(() => expect(preflight).toHaveBeenLastCalledWith({ sourcePath: SOURCE, mode: "relink" }));
+  expect(screen.getByRole("dialog", { name: "Locate Project" })).toBeInTheDocument();
   expect(screen.getByText("Not found")).toBeInTheDocument();
-  expect(primary(/^Relink Project$/)).toBeInTheDocument();
+  expect(primary(/^Update Location$/)).toBeInTheDocument();
 });
 
 it("starts in Relink for a project already known to be missing", async () => {
@@ -136,14 +138,14 @@ it("re-checks on every mode or destination change and keeps blocked moves off", 
   expect(within(dialog()).getByRole("list", { name: "Blocked" })).toHaveTextContent("“Fix lab lease” is running a turn.");
   expect(primary(/^Move Project$/)).toBeDisabled();
 
-  fireEvent.click(screen.getByRole("radio", { name: /^Relink/ }));
+  fireEvent.click(screen.getByRole("radio", { name: /^Already moved/ }));
   await act(async () => { await vi.advanceTimersByTimeAsync(MOVE_PROJECT_PREFLIGHT_DEBOUNCE_MS); });
   expect(preflight).toHaveBeenLastCalledWith({ sourcePath: SOURCE, mode: "relink", targetPath: "/elsewhere/PwrSuiteLab" });
 
   fireEvent.change(destination(), { target: { value: "/ok/PwrSuiteLab" } });
   await act(async () => { await vi.advanceTimersByTimeAsync(MOVE_PROJECT_PREFLIGHT_DEBOUNCE_MS); });
   expect(within(dialog()).queryByRole("list", { name: "Blocked" })).toBeNull();
-  expect(primary(/^Relink Project$/)).toBeEnabled();
+  expect(primary(/^Update Location$/)).toBeEnabled();
 });
 
 it("never sends a relative destination and says what it needs", async () => {
@@ -165,7 +167,7 @@ it("uses a suggested checkout as a relink destination", async () => {
   const suggestion = await screen.findByRole("button", { name: "Use /src/github/PwrSuiteLab" });
   expect(suggestion).toHaveTextContent("Same remote");
   fireEvent.click(suggestion);
-  expect(screen.getByRole("radio", { name: /^Relink/ })).toHaveAttribute("aria-checked", "true");
+  expect(screen.getByRole("radio", { name: /^Already moved/ })).toHaveAttribute("aria-checked", "true");
   expect(destination()).toHaveValue("/src/github/PwrSuiteLab");
   await waitFor(() => expect(preflight).toHaveBeenLastCalledWith({
     sourcePath: SOURCE, mode: "relink", targetPath: "/src/github/PwrSuiteLab",
@@ -178,7 +180,7 @@ it("Choose Folder places a moved project inside the picked folder, and a relink 
   renderDialog({ pickFolder });
   fireEvent.click(screen.getByRole("button", { name: "Choose Folder…" }));
   await waitFor(() => expect(destination()).toHaveValue("/picked/PwrSuiteLab"));
-  fireEvent.click(screen.getByRole("radio", { name: /^Relink/ }));
+  fireEvent.click(screen.getByRole("radio", { name: /^Already moved/ }));
   fireEvent.click(screen.getByRole("button", { name: "Choose Folder…" }));
   await waitFor(() => expect(destination()).toHaveValue("/picked"));
 });

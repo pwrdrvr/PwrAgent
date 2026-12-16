@@ -252,6 +252,20 @@ export class ClaudeTaskTracker {
   }
 
   /**
+   * The task and type of the sub-agent with this id, to name the requests
+   * it raises. Claude reports a sub-agent's id as its task id; anything else
+   * is unknown here.
+   */
+  describeSubAgent(agentId: string): { label?: string; role?: string } | undefined {
+    const task = this.tasks.get(agentId);
+    if (!task || !isClaudeSubAgentTask(task)) return undefined;
+    return {
+      ...(task.description ? { label: task.description } : {}),
+      ...(task.subagentType ? { role: task.subagentType } : {}),
+    };
+  }
+
+  /**
    * One card per sub-agent, in start order. A card runs until Claude settles
    * the task, or until the live set that named it drops it, which ends it the
    * way a foreground task ends with its call.

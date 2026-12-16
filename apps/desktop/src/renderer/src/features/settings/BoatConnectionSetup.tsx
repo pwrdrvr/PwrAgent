@@ -202,6 +202,12 @@ export function BoatSetupDetail(props: {
   disabled: boolean;
   onChanged: () => void;
   onNotice: (notice: Notice) => void;
+  /**
+   * Called as a key or sign-in starts: the row is about to move up. Returns
+   * the undo for a setup that failed, so the pane does not jump to Boat when
+   * it is set up some other way later.
+   */
+  onSetUpStarted?: () => () => void;
 }) {
   const [value, setValue] = useState("");
   const [invalid, setInvalid] = useState<string>();
@@ -215,6 +221,26 @@ export function BoatSetupDetail(props: {
   const connect = props.desktopApi?.connectBoat;
   const rejected = props.connection.state === "reauthorization_required";
   const needsKey = !props.connection.configured || rejected;
+  // Starting a browser sign-in only fetches the code; it ends on Boat's
+  // page. Once the code has shown, a sign-in that fails, expires or is
+  // cancelled lets the setup go as a rejected key does.
+  const signInFollowRef = useRef<{ abandon: () => void; sawCode: boolean }>(undefined);
+  const signInState = props.connection.boatSignIn?.state;
+  useEffect(() => {
+    const follow = signInFollowRef.current;
+    if (!follow) return;
+    if (!needsKey) {
+      signInFollowRef.current = undefined;
+      return;
+    }
+    if (signInState === "waiting") {
+      follow.sawCode = true;
+      return;
+    }
+    if (!follow.sawCode) return;
+    signInFollowRef.current = undefined;
+    follow.abandon();
+  }, [needsKey, signInState]);
   const links = (
     <div className="settings-connection-links">
       <BoatLink desktopApi={props.desktopApi} label="What is Boat?" target="home" onNotice={props.onNotice} />
@@ -236,15 +262,19 @@ export function BoatSetupDetail(props: {
     connectingRef.current = true;
     setConnecting(true);
     setInvalid(undefined);
+    const abandonSetUp = props.onSetUpStarted?.();
     try {
       await connect({ apiKey });
       setValue("");
       props.onNotice({
         kind: "success",
-        text: "Boat is connected. The key is stored encrypted on this computer.",
+        text: props.connection.enabled
+          ? "Boat is connected. The key is stored encrypted on this computer."
+          : "Boat is connected. The key is stored encrypted on this computer. Turn on Enabled to let threads use it.",
       });
       props.onChanged();
     } catch (error) {
+      abandonSetUp?.();
       setInvalid(errorText(error));
     } finally {
       connectingRef.current = false;
@@ -276,9 +306,17 @@ export function BoatSetupDetail(props: {
     if (!startSignIn || signingIn) return;
     setSigningIn(true);
     setSignInError(undefined);
+    const abandonSetUp = props.onSetUpStarted?.();
+    signInFollowRef.current = abandonSetUp
+      ? { abandon: abandonSetUp, sawCode: false }
+      : undefined;
     void startSignIn(method).then(
       () => props.onChanged(),
-      (error: unknown) => setSignInError(errorText(error)),
+      (error: unknown) => {
+        signInFollowRef.current = undefined;
+        abandonSetUp?.();
+        setSignInError(errorText(error));
+      },
     ).finally(() => setSigningIn(false));
   };
   const keyForm = (

@@ -76,6 +76,26 @@ an idle session reload. Existing registrations check policy on every call.
 - Attribute the existing invocation to its original connection and tool. Do not
   emit a duplicate tool event or add per-call persistence for discovery.
 
+## Assigned tasks and lineage
+
+`assigned_agent_dispatch` uses the same owner queue as a workflow step with
+`target: { agent: "lead" }`. Each successful call returns a backend, thread,
+turn and answer. Keep the turn ID when linking back to work on a singleton.
+Several unrelated dispatches can share a thread.
+
+`task_lineage_get` reads the calling thread. An optional `turnId` narrows the
+root to that turn. The owner never accepts a replacement thread or backend.
+The desktop can also show the caller path and recent turns on the local
+machine. Caller breadcrumbs contribute no tasks or spend to a focused view.
+
+The default display budget is 100 tasks. `limit` accepts integers from 1 to
+1,000. Failed and running tasks take priority, and connecting branches can
+exceed the display budget. `truncated` means the response omits rows.
+`partial` means the ledger lacks a price or cannot attribute a charge.
+Both flags are independent. Counts and integer microdollar totals cover
+the full selected scope. A run summary counts the tasks attributed to
+that run within this scope. Its costs already contribute to the tree total.
+
 ## Turn input source
 
 `get_current_turn_input_source` takes no arguments and returns one `source`
