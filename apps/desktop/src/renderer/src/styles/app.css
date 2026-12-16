@@ -54750,6 +54750,11 @@ div.composer-error-row__toggle {
   transition: none;
 }
 
+.pr-artifact-card__inner.is-dragging {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .pr-artifact-card__track,
   .pr-artifact-card__viewport {
@@ -54757,8 +54762,19 @@ div.composer-error-row__toggle {
   }
 }
 
+/* The page leaving the viewport stays painted until the track's 200ms slide
+   has carried it out, so it slides away instead of vanishing on the first
+   frame. A page coming in has no delay. Focus has already moved to the pager
+   dot (`goToPage`), so the delay never leaves focus on a hidden control. */
 .pr-artifact-card__page[aria-hidden="true"] {
   visibility: hidden;
+  transition: visibility 0s linear 200ms;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pr-artifact-card__page[aria-hidden="true"] {
+    transition: none;
+  }
 }
 
 .pr-artifact-card__inner.is-dragging .pr-artifact-card__page[aria-hidden="true"] {

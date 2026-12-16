@@ -98,6 +98,60 @@ test.describe("PR Artifact chips, 2-page hover card, and preview shelf", () => {
     });
   }
 
+  test("the outgoing page slides out painted, and a drag keeps the track where the pointer put it", async ({ page }) => {
+    // The suite defaults to Reduce Motion, where the page change is instant.
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    await page.setViewportSize({ width: 1180, height: 900 });
+    await openFixture(page);
+
+    const chip = page.locator('[data-pr-artifact-chip="item"]').first();
+    await chip.focus();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toBeVisible();
+
+    // Page 1 must still paint on the first frame of the slide to page 2; it
+    // hides only once the 200ms track transition has carried it out.
+    const firstFrame = await dialog.evaluate(async (card) => {
+      const pages = card.querySelectorAll<HTMLElement>(".pr-artifact-card__page");
+      card.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="false"]')!.click();
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      return getComputedStyle(pages[0]!).visibility;
+    });
+    expect(firstFrame).toBe("visible");
+    await expect(dialog.locator(".pr-artifact-card__page").first()).toHaveCSS("visibility", "hidden");
+    await expect(dialog.locator(".pr-artifact-card__inner")).toHaveAttribute("data-page", "1");
+
+    // Start a rightward drag on page 2. The track must sit at the dragged
+    // offset (page 2's -100% plus the pointer travel), never snap to page 1's
+    // 0 for a frame when the drag claims the gesture and re-renders.
+    const viewport = dialog.locator(".pr-artifact-card__viewport");
+    const box = (await viewport.boundingBox())!;
+    const startX = box.x + box.width / 2;
+    const startY = box.y + 30;
+    await page.mouse.move(startX, startY);
+    await page.mouse.down();
+    await page.mouse.move(startX + 12, startY);
+    const dragOffset = await dialog.evaluate(async (card) => {
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const track = card.querySelector<HTMLElement>(".pr-artifact-card__track")!;
+      const viewportWidth = card.querySelector<HTMLElement>(".pr-artifact-card__viewport")!.offsetWidth;
+      return { x: new DOMMatrixReadOnly(getComputedStyle(track).transform).m41, viewportWidth };
+    });
+    expect(dragOffset.x).toBeCloseTo(-dragOffset.viewportWidth + 12, 0);
+    await page.mouse.up();
+    // Synthetic moves are instant, so this may count as a flick; either way the
+    // card stays open (a press on its body must not close a focus-opened card)
+    // and the track comes to rest on whichever page the gesture chose.
+    const inner = dialog.locator(".pr-artifact-card__inner");
+    await expect(inner).not.toHaveClass(/is-dragging/);
+    await expect.poll(async () => inner.evaluate((el) => {
+      const track = el.querySelector<HTMLElement>(".pr-artifact-card__track")!;
+      const viewportWidth = el.querySelector<HTMLElement>(".pr-artifact-card__viewport")!.offsetWidth;
+      const restX = -viewportWidth * Number(el.getAttribute("data-page"));
+      return Math.abs(new DOMMatrixReadOnly(getComputedStyle(track).transform).m41 - restX);
+    })).toBeLessThan(1);
+  });
+
   test("Reduce Motion disables page-change transitions", async ({ page }) => {
     await page.emulateMedia({ reducedMotion: "reduce" });
     await page.setViewportSize({ width: 1180, height: 900 });

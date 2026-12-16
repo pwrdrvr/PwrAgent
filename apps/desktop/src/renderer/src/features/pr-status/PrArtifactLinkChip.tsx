@@ -68,8 +68,18 @@ export const PrArtifactLinkChip = memo(function PrArtifactLinkChip(props: {
   fallback: ReactNode;
   onOpen?: (url: string) => void;
 }) {
-  const { link, authoredLabel, fallback } = props;
+  const { authoredLabel, fallback } = props;
   const openUrl = props.onOpen ?? openExternalUrl;
+  // Markdown re-parses the href on every render, so `props.link` is a new
+  // object each time. Keep the first one for as long as it names the same
+  // link: a new identity would re-register this mention with the shelf (moving
+  // it to the end of first-mention order) and resubscribe the list store.
+  const linkIdentity = `${pullRequestArtifactKey(props.link)} ${props.link.url}`;
+  const stableLinkRef = useRef({ identity: linkIdentity, link: props.link });
+  if (stableLinkRef.current.identity !== linkIdentity) {
+    stableLinkRef.current = { identity: linkIdentity, link: props.link };
+  }
+  const link = stableLinkRef.current.link;
   const artifactKey = useMemo(() => pullRequestArtifactKey(link), [link]);
 
   // Register this mention with the enclosing message's shelf store.
@@ -181,15 +191,26 @@ export const PrArtifactLinkChip = memo(function PrArtifactLinkChip(props: {
     }
   }, [artifactKey, hideTooltip, shelfStore]);
 
+  // A press on the card's own text sends focus to <body>, not into the card.
+  // While the pointer is on the card it stays open for that drag or
+  // selection; the hover bridge closes it once the pointer leaves.
+  const pointerHoldsCard = useCallback(
+    (): boolean => tooltip.getElement()?.matches(":hover") ?? false,
+    [tooltip],
+  );
+
   const handleCardBlurOutside = useCallback((event: FocusEvent<HTMLDivElement>): void => {
     const nextFocus = event.relatedTarget as Node | null;
     const cardEl = tooltip.getElement();
     if (cardEl?.contains(nextFocus) || nextFocus === triggerRef.current) {
       return;
     }
+    if (nextFocus === null && pointerHoldsCard()) {
+      return;
+    }
     suppressFocusOpenRef.current = false;
     hideTooltip();
-  }, [hideTooltip, tooltip]);
+  }, [hideTooltip, pointerHoldsCard, tooltip]);
 
   const relayoutCard = useCallback((keep?: TooltipKeep): void => {
     updateTooltip(latestCardRef.current, keep ? { keep } : undefined);
@@ -348,7 +369,11 @@ export const PrArtifactLinkChip = memo(function PrArtifactLinkChip(props: {
         draggable={false}
         onBlur={(event) => {
           const cardEl = tooltip.getElement();
-          if (!cardEl || !cardEl.contains(event.relatedTarget as Node | null)) {
+          const nextFocus = event.relatedTarget as Node | null;
+          if (nextFocus === null && pointerHoldsCard()) {
+            return;
+          }
+          if (!cardEl || !cardEl.contains(nextFocus)) {
             suppressFocusOpenRef.current = false;
             hideTooltip();
             shelfStore?.setLinked(artifactKey, hoverSourceRef.current, false);

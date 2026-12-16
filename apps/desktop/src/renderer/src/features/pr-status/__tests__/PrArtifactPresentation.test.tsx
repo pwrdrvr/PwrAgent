@@ -17,6 +17,9 @@ import { ThreadMarkdown } from "../../thread-detail/ThreadMarkdown";
 import { TranscriptMessage } from "../../thread-detail/TranscriptMessage";
 import { buildSelectionClipboard } from "../../thread-detail/selection-clipboard";
 import { pendingMessagePosition } from "../../thread-detail/usePendingMarkdownPreview";
+import { parsePullRequestArtifactUrl } from "@pwragent/shared/contracts/pull-request-artifacts";
+import { PrArtifactLinkChip } from "../PrArtifactLinkChip";
+import { ArtifactShelfStoreContext, createArtifactShelfStore } from "../pr-artifact-shelf-context";
 
 const ARTIFACT_1: PullRequestArtifactListItem = {
   number: 1,
@@ -376,6 +379,35 @@ describe("PR Artifact inline chips, 2-page hover card, and message preview shelf
     expect(screen.getByRole("dialog").querySelector(".pr-artifact-card__inner")).toHaveAttribute("data-page", "0");
   });
 
+  it("keeps one shelf mention per chip when Markdown re-renders with a freshly parsed link", async () => {
+    const h = createHarness();
+    const href = "https://github.com/pwrdrvr/PwrAgent/pull/5517/artifacts/2";
+    const store = createArtifactShelfStore();
+    const registerMention = vi.spyOn(store, "registerMention");
+    const renderChip = () => (
+      <PullRequestLinkProvider threads={[]}>
+        <ArtifactShelfStoreContext.Provider value={store}>
+          <PrArtifactLinkChip
+            link={parsePullRequestArtifactUrl(href)!}
+            authoredLabel="Consolidation scaling report"
+            fallback={<a href={href}>Consolidation scaling report</a>}
+          />
+        </ArtifactShelfStoreContext.Provider>
+      </PullRequestLinkProvider>
+    );
+    const { rerender } = render(renderChip());
+    rerender(renderChip());
+    rerender(renderChip());
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    // A re-registration moves the mention to the end of first-mention order.
+    expect(registerMention).toHaveBeenCalledTimes(1);
+    expect(store.getMentions()).toHaveLength(1);
+    expect(h.listPullRequestArtifacts).toHaveBeenCalledTimes(1);
+  });
+
   it("caps shelf at 3 cards + Show N more, hides shelf for streaming/user/remote-viewer messages, and preserves selection clipboard", async () => {
     const h = createHarness();
     const fourLinks = [
@@ -407,6 +439,9 @@ describe("PR Artifact inline chips, 2-page hover card, and message preview shelf
     fireEvent.click(moreBtn);
     expect(within(shelf).queryByRole("button", { name: "Show 1 more" })).toBeNull();
     expect(within(shelf).getAllByRole("button")).toHaveLength(4);
+    // The activated button is gone: focus lands on the first card it revealed,
+    // not on <body>.
+    expect(document.activeElement).toBe(within(shelf).getAllByRole("button")[3]);
 
     // Selection clipboard: Rule 1 chip serializes as [label](url).
     const markdownRoot = container.querySelector(".thread-markdown")!;

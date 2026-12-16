@@ -229,6 +229,9 @@ export function PrArtifactCard(props: PrArtifactCardProps) {
         return;
       }
       drag.active = true;
+      // A mouse drag over the card's text began a selection before the drag
+      // claimed the gesture; the swipe should not leave text highlighted.
+      window.getSelection()?.removeAllRanges();
       try {
         viewportRef.current?.setPointerCapture?.(event.pointerId);
       } catch {
@@ -320,7 +323,11 @@ export function PrArtifactCard(props: PrArtifactCardProps) {
         <div
           ref={trackRef}
           className="pr-artifact-card__track"
-          style={dragging ? undefined : { transform: `translateX(${-50 * page}%)` }}
+          // Always the page's resting position. React writes the style only
+          // when this value changes, so the drag's own inline transform
+          // survives the `dragging` re-render; an `undefined` style here
+          // cleared it and flashed page 1 for a frame as a drag began.
+          style={{ transform: `translateX(${-50 * page}%)` }}
         >
           <section
             ref={page0Ref}

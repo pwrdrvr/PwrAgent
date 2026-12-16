@@ -7,6 +7,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { flushSync } from "react-dom";
 import { PopoutIcon } from "../../icons";
 import { useDesktopApi } from "../../lib/desktop-api";
 import { isFederationViewerWindow } from "../../lib/federation-window";
@@ -212,7 +213,13 @@ export function ArtifactPreviewShelf(props: {
             type="button"
             className="artifact-card artifact-card--more"
             aria-expanded="false"
-            onClick={() => setExpanded(true)}
+            onClick={() => {
+              // The button goes away as the shelf expands; hand focus to the
+              // first card it revealed rather than letting it fall to <body>.
+              flushSync(() => setExpanded(true));
+              const cards = shelfRef.current?.querySelectorAll<HTMLElement>(".artifact-card");
+              cards?.[SHELF_MAX_COLLAPSED]?.focus({ preventScroll: true });
+            }}
           >
             {`Show ${remaining} more`}
           </button>
