@@ -71,9 +71,11 @@ function replay(ops: Op[]) {
     } else if (!screen) {
       continue;
     } else if (cmd.kind === "navigate") {
-      // A different page starts at the top and drops the remembered scroll;
-      // a section of the same page keeps it.
-      if (pageKey(cmd.route) !== pageKey(screen.route)) {
+      // A different page starts at the top and drops the remembered scroll,
+      // and so does a bare route, which opens the head of its page. Only a
+      // section of the page already showing keeps it.
+      const moved = cmd.route.section !== screen.route.section || cmd.route.sub !== screen.route.sub;
+      if (pageKey(cmd.route) !== pageKey(screen.route) || (moved && cmd.route.sub === undefined)) {
         screen.top = 0;
         memory.scroll = undefined;
       }
