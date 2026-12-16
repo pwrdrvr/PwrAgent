@@ -41,6 +41,8 @@ export type KeybindingActionId =
   | "navigation.find"
   | "navigation.back"
   | "navigation.forward"
+  | "navigation.previous_turn"
+  | "navigation.next_turn"
   | "navigation.toggle_attention"
   | "navigation.lens_attention"
   | "navigation.lens_drafts"
@@ -285,6 +287,24 @@ export const KEYBINDING_ACTIONS: readonly KeybindingActionDefinition[] = [
     scope: "global",
     firesInTextFields: true,
     defaults: { mac: ["CmdOrCtrl+]", "Alt+Right"], other: ["CmdOrCtrl+]", "Alt+Right"] },
+  },
+  {
+    id: "navigation.previous_turn",
+    group: "navigation",
+    label: "Previous Turn",
+    scopeLabel: "In the open thread's transcript",
+    scope: "global",
+    firesInTextFields: true,
+    defaults: { mac: ["CmdOrCtrl+Alt+Up"], other: ["CmdOrCtrl+Alt+Up"] },
+  },
+  {
+    id: "navigation.next_turn",
+    group: "navigation",
+    label: "Next Turn",
+    scopeLabel: "In the open thread's transcript",
+    scope: "global",
+    firesInTextFields: true,
+    defaults: { mac: ["CmdOrCtrl+Alt+Down"], other: ["CmdOrCtrl+Alt+Down"] },
   },
   {
     id: "navigation.toggle_attention",

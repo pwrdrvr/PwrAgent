@@ -122,10 +122,17 @@ import type { AsyncQuestionDraft } from "./async-question-drafts";
 import type { TranscriptWindowRow } from "./transcript-window-navigation";
 import { TranscriptVirtualRows } from "./TranscriptVirtualRows";
 import { TranscriptTurnOutline } from "./TranscriptTurnOutline";
+import { TranscriptNewLinePill } from "./TranscriptNewLinePill";
+import { mountedRowOffset, readReadingPosition, TURN_LANDING_INSET_PX } from "./turn-outline-dom";
+import { isEditableTarget } from "../../lib/keyboard-accel";
+import { keydownMatchesAction } from "../../lib/keybindings-store";
+import { threadHotkeyFocusContext } from "../navigation/thread-action-hotkeys";
 import {
   finalizeTurnOutline,
   scanTurnOutline,
+  selectCurrentTurn,
   stabilizeTurnOutline,
+  stepTurnIndex,
   TURN_OUTLINE_MIN_TURNS,
   type TurnOutlineItem,
   type TurnOutlineScan,
@@ -347,8 +354,6 @@ const LEGACY_BOTTOM_THRESHOLD_PX = 24;
 const BOTTOM_ROUNDING_PX = 1;
 // Frames without a re-pin before an explicit jump stops holding the bottom.
 // A running smooth scroll delivers movement every frame until it ends.
-// Clears the 18px top fade with room to spare.
-const TURN_JUMP_TOP_INSET_PX = 24;
 // When a browser without `scrollend` checks a jump's landing.
 const TURN_JUMP_SETTLE_MS = 700;
 const HOLD_QUIET_FRAMES = 2;
@@ -1865,7 +1870,7 @@ export function TranscriptList(props: TranscriptListProps) {
   useLayoutEffect(() => () => {
     cancelTurnJumpSettleRef.current?.();
   }, [props.threadId]);
-  const jumpToTurn = useEventCallback((turn: TurnOutlineItem) => {
+  const jumpToRow = useEventCallback((rowId: string, flashEntryId?: string) => {
     const container = scrollContainerRef.current;
     if (!container) return;
     cancelTurnJumpSettleRef.current?.();
@@ -1876,7 +1881,7 @@ export function TranscriptList(props: TranscriptListProps) {
       const offset = () =>
         transcriptItemBox(row).getBoundingClientRect().top
         - container.getBoundingClientRect().top
-        - TURN_JUMP_TOP_INSET_PX;
+        - TURN_LANDING_INSET_PX;
       const inputs = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
       // `fallback` is read only when `cancel` runs, after it is assigned.
       const cancel = () => {
@@ -1901,15 +1906,57 @@ export function TranscriptList(props: TranscriptListProps) {
       } else {
         container.scrollTop = top;
       }
+      // The same brief ring a linked message gets, so the eye finds the
+      // prompt it landed on.
+      if (flashEntryId) setHighlightedMessageId(flashEntryId);
     };
     const navigation = transcriptWindowIn(container);
-    if (navigation?.rows.some(row => row.id === turn.rowId)) {
-      navigation.reveal(turn.rowId, landed);
+    if (navigation?.rows.some(row => row.id === rowId)) {
+      navigation.reveal(rowId, landed);
       return;
     }
-    const row = container.ownerDocument.getElementById(turn.rowId);
+    const row = container.ownerDocument.getElementById(rowId);
     if (row && container.contains(row)) landed(row);
   });
+  const jumpToTurn = useEventCallback((turn: TurnOutlineItem) => jumpToRow(turn.rowId, turn.entryId));
+  const jumpToNewLine = useEventCallback((rowId: string) => jumpToRow(rowId));
+
+  // Previous/next turn keys (Settings → Keyboard). Only the open thread's
+  // transcript answers them; a sub-agent or Star Map transcript does not.
+  const stepTurn = useEventCallback((direction: "previous" | "next") => {
+    const container = scrollContainerRef.current;
+    if (!container || turnOutline.length === 0) return false;
+    const position = readReadingPosition(container, committedReadingRowIds.current, rowIndexOf);
+    const current = selectCurrentTurn(turnOutline.map(turn => turn.rowIndex), position.reading, position.atBottom);
+    const promptTop = current === undefined ? undefined : mountedRowOffset(container, turnOutline[current]!.rowId);
+    const target = stepTurnIndex({
+      current,
+      count: turnOutline.length,
+      direction,
+      // An unmounted prompt of the turn in view is far above the pane.
+      promptAbove: promptTop === undefined || promptTop < TURN_LANDING_INSET_PX - 4,
+    });
+    if (target === undefined) return false;
+    jumpToTurn(turnOutline[target]!);
+    return true;
+  });
+  const turnKeysEnabled = props.prContextThread !== undefined;
+  useEffect(() => {
+    if (!turnKeysEnabled) return undefined;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
+      const inTextField = isEditableTarget(event);
+      const direction = keydownMatchesAction(event, "navigation.previous_turn", inTextField)
+        ? "previous"
+        : keydownMatchesAction(event, "navigation.next_turn", inTextField)
+          ? "next"
+          : undefined;
+      if (!direction || threadHotkeyFocusContext(event) === "blocked") return;
+      if (stepTurn(direction)) event.preventDefault();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [stepTurn, turnKeysEnabled]);
 
   useEffect(() => {
     if (!highlightedMessageId) {
@@ -2533,6 +2580,16 @@ export function TranscriptList(props: TranscriptListProps) {
           mountedRowIds={committedReadingRowIds}
           rowIndexOf={rowIndexOf}
           onJump={jumpToTurn}
+        />
+      ) : null}
+
+      {unreadBoundaryRowId ? (
+        <TranscriptNewLinePill
+          rowId={unreadBoundaryRowId}
+          scrollContainerRef={scrollContainerRef}
+          mountedRowIds={committedReadingRowIds}
+          rowIndexOf={rowIndexOf}
+          onJump={jumpToNewLine}
         />
       ) : null}
 

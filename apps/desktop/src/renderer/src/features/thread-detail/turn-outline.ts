@@ -3,7 +3,7 @@ import type { TranscriptRenderItem } from "./transcript-render-items";
 
 /**
  * The turn outline: one mark per operator prompt in the transcript, for the
- * rail on the transcript's right edge (`TranscriptTurnOutline`).
+ * rail on the transcript's left edge (`TranscriptTurnOutline`).
  *
  * Everything here is pure so the rules can be checked without a DOM: which
  * rows start a turn, what state each turn shows, which turn the reader is in,
@@ -20,6 +20,12 @@ export type TurnOutlineItem = {
   entryId: string;
   turnId?: string;
   preview: string;
+  /**
+   * The start of the turn's answer: its latest final assistant message, for
+   * the rail's preview card. Left out of a live turn, whose answer is still
+   * streaming and would rebuild the outline on every delta.
+   */
+  reply?: string;
   /** Epoch ms the prompt was sent, when the transcript knows it. */
   time?: number;
   status?: TurnOutlineStatus;
@@ -40,22 +46,33 @@ export const TURN_OUTLINE_MIN_TURNS = 2;
 /** The rail never draws more marks than this; more turns share a mark. */
 export const TURN_OUTLINE_MAX_TICKS = 80;
 export const TURN_OUTLINE_PREVIEW_CHARS = 140;
+export const TURN_OUTLINE_REPLY_CHARS = 280;
+/**
+ * Threads up to this many turns, each with its own mark, preview the mark
+ * under the pointer. Longer ones open the list, which filters past this many.
+ */
+export const TURN_OUTLINE_PREVIEW_MAX_TURNS = 20;
 
 /**
- * The narrowest pane whose gutter beside the chat column holds the rail:
+ * The narrowest pane whose left gutter beside the chat column holds the rail:
  * `--chat-column-max` (940px) plus the scroller's 16px/12px padding leaves
- * 48px on the right at this width, room for the rail's 16px scrollbar
- * clearance, its 24px button and a margin. Narrower panes (the 650px layout
- * included) render no outline. The rail never takes width from the
- * transcript: a narrower scroller reflows every row, and that moved a
- * restored reading position.
+ * 52px on the left at this width, room for the rail's 8px inset, its 24px
+ * button and a margin.
  */
 export const TURN_OUTLINE_MIN_PANE_PX = 1040;
+/**
+ * Below the gutter's width the rail still shows, and the scroller's left
+ * padding grows to make room for it (`data-placement="inset"`), so no row
+ * runs under it. Below this width nothing renders: a rail and its list would
+ * take too much of the transcript.
+ */
+export const TURN_OUTLINE_INSET_MIN_PX = 512;
 
-export type TurnOutlinePlacement = "gutter" | "hidden";
+export type TurnOutlinePlacement = "gutter" | "inset" | "hidden";
 
 export function turnOutlinePlacement(width: number): TurnOutlinePlacement {
-  return width >= TURN_OUTLINE_MIN_PANE_PX ? "gutter" : "hidden";
+  if (width >= TURN_OUTLINE_MIN_PANE_PX) return "gutter";
+  return width >= TURN_OUTLINE_INSET_MIN_PX ? "inset" : "hidden";
 }
 
 export function isOperatorPrompt(entry: AppServerThreadEntry): boolean {
@@ -75,6 +92,24 @@ export function turnPreviewText(entry: AppServerThreadEntry): string {
   const parts = entry.parts ?? [];
   if (parts.some(part => part.type === "image")) return "Image";
   return parts.length ? "Attachment" : "Empty message";
+}
+
+/** The start of an answer: whitespace collapsed, Markdown marks dropped, capped. */
+export function turnReplyText(text: string): string {
+  const flat = text
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/[#>*_`|[\]]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return flat.length > TURN_OUTLINE_REPLY_CHARS
+    ? `${flat.slice(0, TURN_OUTLINE_REPLY_CHARS - 1).trimEnd()}…`
+    : flat;
+}
+
+function finalAnswerText(entry: AppServerThreadEntry): string | undefined {
+  if (entry.type !== "message" || entry.role !== "assistant" || entry.phase !== "final") return undefined;
+  const reply = turnReplyText(entry.text);
+  return reply || undefined;
 }
 
 function entryTurnFailed(entry: AppServerThreadEntry): boolean {
@@ -141,8 +176,13 @@ export function scanTurnOutline(
     }
     if (turns.length === 0) continue;
     const last = turns.length - 1;
-    if (failed[last]) continue;
     const entries = item.type === "entry" ? [item.entry] : item.type === "workPhaseGroup" ? item.entries : [];
+    for (const entry of entries) {
+      const reply = finalAnswerText(entry);
+      // A new object: an earlier render's scan shares the old one.
+      if (reply !== undefined) turns[last] = { ...turns[last]!, reply };
+    }
+    if (failed[last]) continue;
     if (entries.some(entryTurnFailed) || (item.type === "turnArtifacts" && item.turn?.status === "failed")) {
       failed[last] = true;
     }
@@ -172,8 +212,44 @@ export function finalizeTurnOutline(scan: TurnOutlineScan, options: TurnOutlineO
           : failed
             ? "failed"
             : undefined;
+    if (index === live && turn.reply !== undefined) {
+      const settled: TurnOutlineItem = { ...turn };
+      delete settled.reply;
+      return status ? { ...settled, status } : settled;
+    }
     return status ? { ...turn, status } : turn;
   });
+}
+
+/**
+ * The turn a previous/next step lands on. Next is the turn after the one in
+ * view. Previous returns to the start of the turn in view when the reader is
+ * below its prompt, and to the turn before when already at that prompt.
+ */
+export function stepTurnIndex(params: {
+  current: number | undefined;
+  count: number;
+  direction: "previous" | "next";
+  /** The current turn's prompt sits above the landing inset. */
+  promptAbove: boolean;
+}): number | undefined {
+  const { current, count, direction, promptAbove } = params;
+  if (count === 0) return undefined;
+  if (current === undefined) return direction === "next" ? 0 : undefined;
+  if (direction === "next") return current + 1 < count ? current + 1 : undefined;
+  if (promptAbove) return current;
+  return current > 0 ? current - 1 : undefined;
+}
+
+/** Indices of the turns whose prompt or answer contains every word of `query`. */
+export function filterTurns(turns: readonly Pick<TurnOutlineItem, "preview" | "reply">[], query: string): number[] {
+  const words = query.toLocaleLowerCase().split(/\s+/).filter(Boolean);
+  const indices: number[] = [];
+  turns.forEach((turn, index) => {
+    const haystack = `${turn.preview} ${turn.reply ?? ""}`.toLocaleLowerCase();
+    if (words.every(word => haystack.includes(word))) indices.push(index);
+  });
+  return indices;
 }
 
 function sameTurn(left: TurnOutlineItem, right: TurnOutlineItem): boolean {
@@ -182,6 +258,7 @@ function sameTurn(left: TurnOutlineItem, right: TurnOutlineItem): boolean {
     && left.entryId === right.entryId
     && left.turnId === right.turnId
     && left.preview === right.preview
+    && left.reply === right.reply
     && left.time === right.time
     && left.status === right.status;
 }

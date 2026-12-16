@@ -5,7 +5,10 @@ import type { TranscriptRenderItem } from "../transcript-render-items";
 import {
   bucketTurnTicks,
   buildTurnOutline,
+  filterTurns,
   scanTurnOutline,
+  stepTurnIndex,
+  turnReplyText,
   rowAtReadingLine,
   selectCurrentTurn,
   stabilizeTurnOutline,
@@ -217,9 +220,69 @@ describe("bucketTurnTicks", () => {
 
 describe("turnOutlinePlacement", () => {
   it.each([
-    [0, "hidden"], [650, "hidden"], [860, "hidden"], [1039, "hidden"], [1040, "gutter"], [1600, "gutter"],
+    [0, "hidden"], [511, "hidden"], [512, "inset"], [650, "inset"], [1039, "inset"], [1040, "gutter"], [1600, "gutter"],
     [Number.NaN, "hidden"],
   ] as const)("places the rail for a %ipx pane: %s", (width, placement) => {
     expect(turnOutlinePlacement(width)).toBe(placement);
+  });
+});
+
+describe("answer previews", () => {
+  it("keep each turn's latest final answer, and leave the live turn's out", () => {
+    const items: TranscriptRenderItem[] = [
+      item("prompt", 0, 0),
+      { type: "entry", entry: { type: "message", role: "assistant", id: "c0", text: "Thinking aloud", phase: "commentary", turn: { id: "turn-0" } } },
+      { type: "entry", entry: { type: "message", role: "assistant", id: "f0", text: "First **answer**", phase: "final", turn: { id: "turn-0" } } },
+      { type: "entry", entry: { type: "message", role: "assistant", id: "f0b", text: "Final  answer\n\nwith   detail", phase: "final", turn: { id: "turn-0" } } },
+      item("prompt", 4, 1),
+      { type: "entry", entry: { type: "message", role: "assistant", id: "f1", text: "Streaming…", phase: "final", turn: { id: "turn-1" } } },
+    ];
+    const rows = items.map((_, index) => ({ id: `row-${index}` }));
+    const outline = buildTurnOutline(items, rows, { activeTurnId: "turn-1" });
+    expect(outline.map(turn => turn.reply)).toEqual(["Final answer with detail", undefined]);
+    expect(turnReplyText(`${"word ".repeat(100)}`).length).toBeLessThanOrEqual(280);
+  });
+});
+
+describe("stepTurnIndex", () => {
+  it("moves one turn, returning to the start of the turn in view first (oracle: rule table)", () => {
+    fc.assert(fc.property(
+      fc.nat(30),
+      fc.option(fc.nat(30), { nil: undefined }),
+      fc.constantFrom<"previous" | "next">("previous", "next"),
+      fc.boolean(),
+      (count, at, direction, promptAbove) => {
+        const current = at === undefined || count === 0 ? undefined : at % count;
+        const target = stepTurnIndex({ current, count, direction, promptAbove });
+        let expected: number | undefined;
+        if (count === 0) expected = undefined;
+        else if (current === undefined) expected = direction === "next" ? 0 : undefined;
+        else if (direction === "next") expected = current < count - 1 ? current + 1 : undefined;
+        else expected = promptAbove ? current : current === 0 ? undefined : current - 1;
+        expect(target).toBe(expected);
+        if (target !== undefined) {
+          expect(target).toBeGreaterThanOrEqual(0);
+          expect(target).toBeLessThan(count);
+        }
+      },
+    ));
+  });
+});
+
+describe("filterTurns", () => {
+  it("keeps a turn exactly when every word appears in its prompt or answer (oracle: per-word scan)", () => {
+    const wordArb = fc.constantFrom("lease", "retry", "sidebar", "ci", "Lint", "flaky");
+    const turnArb = fc.record({
+      preview: fc.array(wordArb, { maxLength: 4 }).map(words => words.join(" ")),
+      reply: fc.option(fc.array(wordArb, { maxLength: 4 }).map(words => words.join(" ")), { nil: undefined }),
+    });
+    fc.assert(fc.property(fc.array(turnArb, { maxLength: 12 }), fc.array(wordArb, { maxLength: 3 }), (turns, query) => {
+      const kept = filterTurns(turns, query.join("  "));
+      turns.forEach((turn, index) => {
+        const text = `${turn.preview} ${turn.reply ?? ""}`.toLowerCase();
+        const matches = query.every(word => text.includes(word.toLowerCase()));
+        expect(kept.includes(index)).toBe(matches);
+      });
+    }));
   });
 });

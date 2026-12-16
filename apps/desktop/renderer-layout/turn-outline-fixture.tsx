@@ -57,13 +57,13 @@ const turnFailures: ThreadTurnFailure[] = [{
   error: "The model connection closed before the response finished.",
   occurredAt: start + 9 * 4 * minute + minute,
 }];
-// Seen through turn ten's reply.
-const unreadWatermark = start + 10 * 4 * minute + 2 * minute;
+// Seen through turn ten's reply, unless a render says where unread work starts.
+const watermarkBefore = (turn: number) => start + (turn - 1) * 4 * minute + 2 * minute;
 
 const root = createRoot(document.getElementById("root")!);
 
 const turnOutline = {
-  render(options: { width?: number; height?: number; unread?: boolean; running?: boolean; approval?: boolean } = {}) {
+  render(options: { width?: number; height?: number; unread?: boolean; running?: boolean; approval?: boolean; unreadFromTurn?: number } = {}) {
     flushSync(() => root.render(
       <section className="transcript-panel" style={{ display: "flex", width: options.width ?? 1100, height: options.height ?? 720 }}>
         <TranscriptList
@@ -75,7 +75,7 @@ const turnOutline = {
           activeTurnId={options.running === false ? undefined : "turn-11"}
           pendingStatusText={options.running === false ? undefined : "Running the federation suite"}
           turnFailures={turnFailures}
-          unreadWatermark={options.unread === false ? undefined : unreadWatermark}
+          unreadWatermark={options.unread === false ? undefined : watermarkBefore(options.unreadFromTurn ?? 11)}
           pendingRequest={options.approval ? {
             method: "item/commandExecution/requestApproval",
             params: {
