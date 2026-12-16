@@ -176,7 +176,16 @@ import {
 } from "../acp/acp-stdio-transport";
 import type { ProviderEnvOverlayResolution } from "../settings/provider-env-overlay-resolver";
 import { mergeProviderCustomModels, type ProviderCustomModel } from "@pwragent/shared/provider-env-overlays";
-import type { OpenCodeRuntimeConfig } from "../acp/opencode-provider-config";
+import type { OpenCodeConfigDocument, OpenCodeRuntimeConfig } from "../acp/opencode-provider-config";
+import {
+  ACP_UNSENT_IMAGE_PLACEHOLDER,
+  acpImageInputUnviewable,
+  formatAcpLocalImageLine,
+  formatAcpUnviewableImageNotice,
+  resolveAcpImageInput,
+  withOpenCodeModelImageSupport,
+  type AcpImageInput,
+} from "../acp/acp-image-input";
 import {
   runAcpEphemeralPrompt,
   type AcpEphemeralPromptRequest,
@@ -225,6 +234,8 @@ export type { AcpSessionMetadata };
 export { ACP_LIVE_HANDOFF_UNSUPPORTED_ERROR, acpSessionHasConversationHistory };
 
 const acpBackendAdapterLog = getMainLogger("pwragent:acp-backend-adapter");
+/** How long a failed OpenCode config resolve waits before the model picker tries again. */
+const OPENCODE_CONFIG_RETRY_MS = 60_000;
 const ACP_PROVIDER_STATUS_CACHE_TTL_MS = 60_000;
 const ANTIGRAVITY_CATALOG_REPROBE_INTERVAL_MS = 5 * 60_000;
 const ANTIGRAVITY_CATALOG_REPROBE_TIMEOUT_MS = 2 * 60_000;
@@ -1467,8 +1478,17 @@ export async function inputToAcpPrompt(
      */
     owner?: ThreadAssetOwner;
     privateStorageRoots?: readonly string[];
+    /**
+     * Whether the turn's model can view images. A model that cannot is told
+     * so in place of the image's name line, which otherwise reads like a
+     * file to go and find. An agent that refuses image prompts also gets no
+     * image block; the recorded parts keep the image for the transcript.
+     */
+    imageInput?: AcpImageInput;
   },
 ): Promise<AcpPromptPayload | undefined> {
+  const unviewable = acpImageInputUnviewable(options?.imageInput);
+  const sendsImageBlocks = options?.imageInput !== "refused";
   const promptContent: AcpPromptContentBlock[] = [];
   const parts: AppServerThreadMessagePart[] = [];
   const hasPromptText = input.some(
@@ -1511,19 +1531,24 @@ export async function inputToAcpPrompt(
           stagedFileName = path.basename(staged.path);
         }
       }
-      const annotationName = explicitName || (!hasPromptText ? stagedFileName ?? "image.png" : undefined);
-      if (annotationName) {
+      const annotationName = explicitName
+        || (!hasPromptText || unviewable ? stagedFileName ?? "image.png" : undefined);
+      if (unviewable && annotationName) {
+        promptContent.push({ type: "text", text: formatAcpUnviewableImageNotice(annotationName) });
+      } else if (annotationName) {
         promptContent.push({ type: "text", text: `Attached image filename: ${annotationName}` });
       }
       parts.push({ type: "image", ...(annotationName ? { alt: annotationName } : {}), url: replayUrl });
       if (image) {
-        promptContent.push({
-          type: "image",
-          mimeType: image.mimeType,
-          data: image.data,
-        });
-      } else {
-        promptContent.push({ type: "text", text: "[Image attachment]" });
+        if (sendsImageBlocks) {
+          promptContent.push({
+            type: "image",
+            mimeType: image.mimeType,
+            data: image.data,
+          });
+        }
+      } else if (!unviewable) {
+        promptContent.push({ type: "text", text: ACP_UNSENT_IMAGE_PLACEHOLDER });
       }
       continue;
     }
@@ -1563,14 +1588,18 @@ export async function inputToAcpPrompt(
           privateStorageRoots: options.privateStorageRoots,
         })).path
       : item.path;
-    if (explicitName || !alreadyOwnedAsset || !hasPromptText) {
-      promptContent.push({ type: "text", text: `[Local image: ${fileName}]` });
+    const namesImage = explicitName || !alreadyOwnedAsset || !hasPromptText || unviewable;
+    if (namesImage) {
+      promptContent.push({
+        type: "text",
+        text: unviewable ? formatAcpUnviewableImageNotice(fileName) : formatAcpLocalImageLine(fileName),
+      });
     }
     // Record the image itself, as the inline-image branch does. A text
     // placeholder here was all a reopened thread could show.
     parts.push({
       type: "image",
-      ...(explicitName || !alreadyOwnedAsset || !hasPromptText ? { alt: fileName } : {}),
+      ...(namesImage ? { alt: fileName } : {}),
       url: toTranscriptImageProtocolUrl(pathToFileURL(imagePath).toString()),
     });
     const fileInfo = await stat(imagePath);
@@ -1587,11 +1616,13 @@ export async function inputToAcpPrompt(
     if (!mimeType) {
       throw new Error(`Unsupported local image attachment: ${fileName}`);
     }
-    promptContent.push({
-      type: "image",
-      mimeType,
-      data: data.toString("base64"),
-    });
+    if (sendsImageBlocks) {
+      promptContent.push({
+        type: "image",
+        mimeType,
+        data: data.toString("base64"),
+      });
+    }
   }
 
   if (promptContent.length === 0 && parts.length === 0) {
@@ -1831,6 +1862,27 @@ export class AcpBackendAdapter {
   private localAgentSnapshot: AcpInstalledAgentRecord[] = [];
   private readonly invalidatedProviderRegistryIds = new Set<string>();
   private openCodeConfigGeneration = 0;
+  /** The config last resolved for OpenCode, for the generation it was resolved in. */
+  private openCodeLaunchConfig?: { generation: number; config: OpenCodeConfigDocument | undefined };
+  /** The resolve in flight for the image decision, shared by every caller of its generation. */
+  private openCodeConfigResolve?: { generation: number; promise: Promise<void> };
+  /** When the last shared resolve failed, so a background refresh can retry after a pause. */
+  private openCodeConfigFailure?: { generation: number; at: number };
+  /** The config generation whose resolve will tell windows to read the model options again. */
+  private openCodeConfigRefreshGeneration?: number;
+
+  /**
+   * Resolves OpenCode's provider config for a launch and keeps the document,
+   * so a turn can read the modalities the running OpenCode was given.
+   */
+  private readonly recordOpenCodeRuntimeConfig = async (): Promise<OpenCodeRuntimeConfig | undefined> => {
+    const generation = this.openCodeConfigGeneration;
+    const resolved = await this.options.resolveOpenCodeRuntimeConfig?.();
+    if (generation === this.openCodeConfigGeneration) {
+      this.openCodeLaunchConfig = { generation, config: resolved?.config };
+    }
+    return resolved;
+  };
 
   constructor(private readonly options: AcpBackendAdapterOptions) {
     this.quotaHolds = new AcpQuotaHolds(({ backend, account, entered }) => {
@@ -1882,7 +1934,7 @@ export class AcpBackendAdapter {
                     ...(this.resolveBaseEnv ? { resolveBaseEnv: this.resolveBaseEnv } : {}),
                     ...this.providerEnvTransportOptions(agent.backendId, false),
                     ...(this.options.resolveOpenCodeRuntimeConfig
-                      ? { resolveOpenCodeRuntimeConfig: this.options.resolveOpenCodeRuntimeConfig }
+                      ? { resolveOpenCodeRuntimeConfig: this.recordOpenCodeRuntimeConfig }
                       : {}),
                   })
                 : agent;
@@ -1965,12 +2017,15 @@ export class AcpBackendAdapter {
       const openCodeCatalog = agent.registryId === "opencode"
         ? this.options.resolveOpenCodeCatalogSummary?.()
         : undefined;
-      const launchpadOptions = this.withCustomModels(agent.backendId, agent.registryId === "opencode"
+      const withCustomModels = this.withCustomModels(agent.backendId, agent.registryId === "opencode"
         ? filterOpenCodeLaunchpadOptions(
             withStatus.launchpadOptions,
             openCodeCatalog?.excludedProviderIds,
           )
         : withStatus.launchpadOptions);
+      const launchpadOptions = agent.registryId === "opencode"
+        ? this.withOpenCodeImageSupport(agent.backendId, withCustomModels)
+        : withCustomModels;
       summaries.push({
         ...withStatus,
         launchpadOptions,
@@ -2869,6 +2924,54 @@ export class AcpBackendAdapter {
       && this.findSessionOwner(session.backendId, session.sessionId)?.client.supportsJobMonitorControl?.(session.sessionId) === true;
   }
 
+  /**
+   * Whether the model a thread's next prompt runs on can view an attached
+   * image, from the agent's prompt capabilities, the model's picker option,
+   * and for OpenCode the `modalities` in the config PwrAgent stages for it.
+   */
+  async resolveImageInput(
+    backend: AcpBackendId,
+    threadId: string,
+    model?: string,
+    options?: {
+      /**
+       * Use the config last recorded and never wait for a resolve. A steer
+       * goes to the OpenCode process already running, which keeps the config
+       * it was launched with until it is replaced.
+       */
+      useRecordedConfig?: boolean;
+    },
+  ): Promise<AcpImageInput> {
+    const agent = this.getInstalledAgent(backend);
+    const session = this.getSession(backend, threadId);
+    // The same order `startAcpTurnLocked` reads the session's model in.
+    const modelOptionId = findAcpModelConfigOption(agent?.runtimeCapabilities)?.id;
+    const configuredModel = modelOptionId ? session?.acpRuntime?.configValues?.[modelOptionId] : undefined;
+    const targetModel = model?.trim()
+      || (typeof configuredModel === "string" ? configuredModel.trim() : "")
+      || (agent ? selectedAcpModel(agent, session) : undefined);
+    const modelOption = targetModel
+      ? this.getLaunchpadOptions(backend)?.models?.find((option) => option.id === targetModel)
+      : undefined;
+    let openCodeConfig: OpenCodeConfigDocument | undefined;
+    if (backend === "acp:opencode" && targetModel && this.options.resolveOpenCodeRuntimeConfig) {
+      if (options?.useRecordedConfig) {
+        openCodeConfig = this.openCodeLaunchConfig?.config;
+      } else {
+        await this.ensureOpenCodeLaunchConfig();
+        if (this.openCodeLaunchConfig?.generation === this.openCodeConfigGeneration) {
+          openCodeConfig = this.openCodeLaunchConfig.config;
+        }
+      }
+    }
+    return resolveAcpImageInput({
+      runtimeCapabilities: agent?.runtimeCapabilities,
+      model: targetModel,
+      modelOption,
+      openCodeConfig,
+    });
+  }
+
   getLaunchpadOptions(
     backend: AppServerBackendKind,
   ): BackendLaunchpadOptions | undefined {
@@ -2882,7 +2985,10 @@ export class AcpBackendAdapter {
     );
     if (agent?.registryId === "opencode") {
       const excluded = this.options.resolveOpenCodeCatalogSummary?.().excludedProviderIds;
-      return this.withCustomModels(backend, filterOpenCodeLaunchpadOptions(options, excluded));
+      return this.withOpenCodeImageSupport(
+        backend,
+        this.withCustomModels(backend, filterOpenCodeLaunchpadOptions(options, excluded)),
+      );
     }
     return this.withCustomModels(backend, options);
   }
@@ -2921,6 +3027,78 @@ export class AcpBackendAdapter {
         return overlay?.names.length ? overlay : undefined;
       },
     };
+  }
+
+  /**
+   * Marks OpenCode's model options with image support from the config it is
+   * given. While that config is unknown or stale, the options go out as they
+   * are, the config is resolved in the background, and a provider status
+   * update tells windows to read the options again.
+   */
+  private withOpenCodeImageSupport(
+    backend: AcpBackendId,
+    options: BackendLaunchpadOptions | undefined,
+  ): BackendLaunchpadOptions | undefined {
+    if (!options?.models?.length) return options;
+    const generation = this.openCodeConfigGeneration;
+    if (this.openCodeLaunchConfig?.generation !== generation) {
+      this.refreshOpenCodeLaunchConfigInBackground(backend, generation);
+      return options;
+    }
+    return { ...options, models: withOpenCodeModelImageSupport(options.models, this.openCodeLaunchConfig.config) };
+  }
+
+  private refreshOpenCodeLaunchConfigInBackground(backend: AcpBackendId, generation: number): void {
+    if (!this.options.resolveOpenCodeRuntimeConfig) return;
+    const failure = this.openCodeConfigFailure?.generation === generation ? this.openCodeConfigFailure : undefined;
+    // One refresh per generation, retried once a failed resolve is a
+    // minute old so a passing keychain or network error does not leave the
+    // options unmarked until Settings changes.
+    if (
+      this.openCodeConfigRefreshGeneration === generation
+      && (!failure || Date.now() - failure.at < OPENCODE_CONFIG_RETRY_MS)
+    ) {
+      return;
+    }
+    this.openCodeConfigRefreshGeneration = generation;
+    this.openCodeConfigFailure = undefined;
+    void this.ensureOpenCodeLaunchConfig()
+      .then(async () => {
+        if (this.closed || this.openCodeLaunchConfig?.generation !== generation) return;
+        await this.emit({
+          backend,
+          notification: { method: "backend/providerStatus/updated", params: { backend } },
+        });
+      })
+      .catch((error: unknown) => {
+        acpBackendAdapterLog.debug("opencode_image_support_refresh_unreported", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+  }
+
+  /**
+   * Records the current generation's OpenCode config. Concurrent callers of
+   * one generation share a single resolve, which reads the keychain, the
+   * provider catalogs and local servers. Never rejects.
+   */
+  private ensureOpenCodeLaunchConfig(): Promise<void> {
+    const generation = this.openCodeConfigGeneration;
+    if (this.openCodeLaunchConfig?.generation === generation) return Promise.resolve();
+    if (this.openCodeConfigResolve?.generation === generation) return this.openCodeConfigResolve.promise;
+    const promise = this.recordOpenCodeRuntimeConfig().then(
+      () => undefined,
+      (error: unknown) => {
+        this.openCodeConfigFailure = { generation, at: Date.now() };
+        acpBackendAdapterLog.warn("could not resolve OpenCode provider config for image support", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      },
+    ).finally(() => {
+      if (this.openCodeConfigResolve?.promise === promise) this.openCodeConfigResolve = undefined;
+    });
+    this.openCodeConfigResolve = { generation, promise };
+    return promise;
   }
 
   async readReplay(
@@ -4328,7 +4506,7 @@ export class AcpBackendAdapter {
           ...(this.resolveBaseEnv ? { resolveBaseEnv: this.resolveBaseEnv } : {}),
           ...this.providerEnvTransportOptions(backend, true),
           ...(backend === "acp:opencode" && this.options.resolveOpenCodeRuntimeConfig
-            ? { resolveOpenCodeRuntimeConfig: this.options.resolveOpenCodeRuntimeConfig }
+            ? { resolveOpenCodeRuntimeConfig: this.recordOpenCodeRuntimeConfig }
             : {}),
           observer: createProtocolLogObserverFromEnv({ backend }),
         });
@@ -5253,7 +5431,7 @@ export class AcpBackendAdapter {
           ...(this.resolveBaseEnv ? { resolveBaseEnv: this.resolveBaseEnv } : {}),
           ...this.providerEnvTransportOptions(agent.backendId, true),
           ...(agent.backendId === "acp:opencode" && this.options.resolveOpenCodeRuntimeConfig
-            ? { resolveOpenCodeRuntimeConfig: this.options.resolveOpenCodeRuntimeConfig }
+            ? { resolveOpenCodeRuntimeConfig: this.recordOpenCodeRuntimeConfig }
             : {}),
           ...(agent.backendId === "acp:opencode" && this.options.opencodeTokenMiserHook
             ? { opencodeTokenMiserHook: this.options.opencodeTokenMiserHook }
