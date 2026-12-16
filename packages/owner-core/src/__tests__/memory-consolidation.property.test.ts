@@ -1,5 +1,5 @@
 import fc from "fast-check";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { AGENT_MEMORY_INDEX_BYTES, AGENT_MEMORY_NOTE_BYTES } from "@pwragent/shared/contracts/agent-memory";
 import { consolidateMemory, memoryContext, sanitizeMemory } from "../memory-consolidation";
 
@@ -84,4 +84,43 @@ it("repairs note pointers in the index and removes references to expired notes",
 
 it("does not mistake the last two letters of task for a token prefix", () => {
   expect(sanitizeMemory("task-instructions")).toBe("task-instructions");
+});
+
+it("classifies each note once even when sorting interleaved protected entries", () => {
+  const notes = Array.from({ length: 16 }, (_, i) =>
+    note(String(i), " ".repeat(256) + (i % 2 ? "<!-- pinned -->" : "") + "entry " + i));
+  const contents = new Set(notes.map((entry) => entry.content));
+  const checks = vi.spyOn(RegExp.prototype, "test");
+  try {
+    const { snapshot } = consolidateMemory({ index: "", archive: "", notes }, now);
+    const scans = checks.mock.calls.filter(([value]) => contents.has(value));
+    expect(scans).toHaveLength(notes.length);
+    expect(new Set(scans.map(([value]) => value))).toEqual(contents);
+    expect(snapshot.notes.map((entry) => entry.id).sort()).toEqual(notes.map((entry) => entry.id).sort());
+  } finally {
+    checks.mockRestore();
+  }
+});
+
+it("preserves prose between consecutive private keys on a single line", () => {
+  const key = "-----BEGIN RSA PRIVATE KEY-----secret-----END RSA PRIVATE KEY-----";
+  expect(sanitizeMemory(key + "a")).toBe("[redacted]a");
+  expect(sanitizeMemory(key + " keep " + key)).toBe("[redacted] keep [redacted]");
+});
+
+it("resumes scanning after malformed key labels without exposing unterminated keys", () => {
+  const prefix = "-----BEGIN ".repeat(128) + "invalid\n";
+  const suffix = "-----END ".repeat(128) + "invalid\n";
+  const content = prefix + "-----BEGIN OPENSSH PRIVATE KEY-----\nsecret\n" + suffix;
+  expect(sanitizeMemory(content)).toBe(prefix + "[redacted]");
+  expect(sanitizeMemory(content + "-----END OPENSSH PRIVATE KEY-----\nkeep")).toBe(prefix + "[redacted]\nkeep");
+});
+
+it("ignores trailing punctuation while retaining long internal runs in note fingerprints", () => {
+  const run = "!?.".repeat(1024);
+  const keep = note("a", "intro" + run + "body");
+  const plain = note("b", "intro");
+  const { snapshot } = consolidateMemory({ index: "", archive: "",
+    notes: [keep, plain, note("c", "INTRO" + run), note("d", keep.content + run)] }, now);
+  expect(snapshot.notes).toEqual([keep, plain]);
 });

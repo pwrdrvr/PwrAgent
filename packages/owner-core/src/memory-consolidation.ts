@@ -13,10 +13,37 @@ export function protectedMemory(text: string): boolean {
   return protectedLine.test(text);
 }
 
-// Scan a complete document before taking any excerpts. An unfinished PEM must
-// suppress everything after the header, including line breaks.
+// Consume each possible label once. Retrying a whole label from every
+// "-----BEGIN " in a malformed line would scan overlapping suffixes.
+function redactPrivateKeys(text: string): string {
+  const begin = /-----BEGIN [A-Z0-9 -]*?(PRIVATE KEY-----|(?=[^A-Z0-9 -]|$))/gi;
+  const end = /-----END [A-Z0-9 -]*?(PRIVATE KEY-----|(?=[^A-Z0-9 -]|$))/gi;
+  const pieces: string[] = [];
+  let cursor = 0;
+  let fence = begin;
+  for (;;) {
+    const match = fence.exec(text);
+    if (!match) break;
+    // An empty match group consumed a malformed label up to the first
+    // invalid character. No prefix within it could complete a key marker.
+    if (!match[1]) continue;
+    if (fence === begin) {
+      pieces.push(text.slice(cursor, match.index), "[redacted]");
+      end.lastIndex = begin.lastIndex;
+      fence = end;
+    } else {
+      cursor = end.lastIndex;
+      begin.lastIndex = cursor;
+      fence = begin;
+    }
+  }
+  // An unfinished key suppresses everything after the header.
+  if (fence === begin) pieces.push(text.slice(cursor));
+  return pieces.join("");
+}
+
 export function sanitizeMemory(text: string): string {
-  return text.replace(/-----BEGIN [A-Z0-9 -]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 -]*PRIVATE KEY-----|$)/gi, "[redacted]")
+  return redactPrivateKeys(text)
     .replace(/(?:\b(?:authorization|proxy-authorization|x-api-key|api[_-]?key|access[_-]?token|auth[_-]?token|api[_-]?token|client[_-]?secret|password)["']?\s*[:=]\s*|\bbearer\s+)[^\r\n]*/gi, "[redacted]")
     .replace(/\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AIza|AKIA)[a-z0-9_+=./-]{8,}/gi, "[redacted]");
 }
@@ -30,7 +57,10 @@ function clip(text: string, limit: number): string {
 }
 
 function fingerprint(text: string): string {
-  return text.replace(protectedLine, "").trim().replace(/\s+/g, " ").replace(/[.!?]+$/, "").toLowerCase();
+  const normalized = text.replace(protectedLine, "").trim().replace(/\s+/g, " ");
+  let end = normalized.length;
+  while (end && ".!?".includes(normalized[end - 1]!)) end--;
+  return normalized.slice(0, end).toLowerCase();
 }
 
 function compactIndex(index: string, seen: Map<string, string | null>, pointers: Map<string, string | null>): string {
@@ -77,11 +107,12 @@ export function consolidateMemory(input: MemorySnapshot, now: number) {
   const pointers = new Map<string, string | null>();
   const summaries: string[] = [];
   // Stable tie break independent of filesystem enumeration or locale.
-  const sorted = input.notes.map((note) => ({ ...note, safe: sanitizeMemory(note.content) }))
-    .sort((a, b) => Number(protectedMemory(b.safe)) - Number(protectedMemory(a.safe))
-      || b.updatedAt - a.updatedAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  for (const { id, updatedAt, content, safe } of sorted) {
-    const pinned = protectedMemory(safe);
+  const sorted = input.notes.map((note) => {
+    const safe = sanitizeMemory(note.content);
+    return { ...note, safe, pinned: protectedMemory(safe) };
+  }).sort((a, b) => Number(b.pinned) - Number(a.pinned)
+    || b.updatedAt - a.updatedAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  for (const { id, updatedAt, content, safe, pinned } of sorted) {
     if (pinned && bytes(safe) > AGENT_MEMORY_NOTE_BYTES) throw Error("Protected note exceeds the byte limit.");
     const value = clip(safe, AGENT_MEMORY_NOTE_BYTES);
     const key = fingerprint(value);
