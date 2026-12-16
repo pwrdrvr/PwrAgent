@@ -123,6 +123,24 @@ async function reviewTodoRuntime(
   });
   return {
     overlay, loadOwners,
+    // Public placement writes always record a backend and reject cycles.
+    // Seed legacy and cyclic rows in the same storage the tools actually read.
+    seedLink(threadId: string, parentThreadId: string, backend: "claude" | "codex" = "claude", handoff = false) {
+      db.raw.prepare("INSERT OR REPLACE INTO threads(thread_id, payload) VALUES (?, ?)").run(
+        backend + ":" + threadId, JSON.stringify({
+          backend, threadId, parentThreadId, parentThreadBackend: backend === "codex" ? backend : undefined,
+          executionMode: "default", extraLinkedDirectories: [],
+          ...(handoff ? {
+            handoffOrigin: {
+              sourceBackend: backend, sourceThreadId: parentThreadId, groupingMode: "subthread", seedMode: "clean",
+              createdAt: 1, workspace: {
+                mode: "none", git: { kind: "none", worktreeCreationAvailable: false, unavailableReason: "none" },
+              },
+            },
+          } : {}),
+        }),
+      );
+    },
     handler: () => handler!,
     dispatchAdd: (args: Record<string, unknown>, context: AgentToolCallContext) => tool("add_todo", handler).dispatch(args, context),
     federation,
@@ -520,6 +538,42 @@ describe("thread to-do tool dispatch", () => {
     );
   });
 
+  it.each(["list_todos", "resolve_todo"] as const)("never joins parent links across a move in %s", async (name) => {
+    const { handler, overlay } = await reviewTodoRuntime(process.cwd());
+    const leaf = { backend: "codex" as const, threadId: "leaf" };
+    const middle = { backend: "codex" as const, threadId: "middle" };
+    const { todo } = await handler().add(leaf, { title: "Keep" });
+    await overlay.setThreadParent({ ...leaf, parentThreadId: middle.threadId });
+    const pending = tool(name, handler()).dispatch(name === "list_todos" ? leaf : { ...leaf, id: todo.id }, CONTEXT);
+    // Both writes run synchronously before the next microtask. Neither the
+    // original tree nor either subsequent tree puts leaf under the caller.
+    const moved = overlay.setThreadParent({ ...leaf, parentThreadId: "side" });
+    const attached = overlay.setThreadParent({ ...middle, parentThreadId: CONTEXT.threadId });
+    await Promise.all([moved, attached]);
+    expect(await pending).toMatchObject({ ok: false, code: "not_found" });
+    expect(await handler().list(leaf, "open")).toMatchObject([{ id: todo.id }]);
+  });
+
+  it("indexes owner rows once per concurrent legacy batch and refreshes on the next call", async () => {
+    const { handler, loadOwners, seedLink } = await reviewTodoRuntime(process.cwd());
+    const list = tool("list_todos", handler());
+    let visits = 0;
+    const owners = Array.from({ length: 8 }, (_, i) => ({
+      source: "codex" as const, title: "Owner",
+      get id() { visits++; return i ? String(i) : CONTEXT.threadId; },
+    }));
+    loadOwners.mockResolvedValue(owners);
+    const targets = ["first", "second", "third"].map((threadId) => {
+      seedLink(threadId, CONTEXT.threadId);
+      return { backend: "claude" as const, threadId };
+    });
+    const results = await Promise.all(targets.map((target) => list.dispatch(target, CONTEXT)));
+    expect(results.every((result) => result.ok)).toBe(true);
+    expect(visits).toBe(owners.length);
+    loadOwners.mockResolvedValue([]);
+    expect(await list.dispatch(targets[0]!, CONTEXT)).toMatchObject({ ok: false });
+  });
+
   it("revokes both tools when a persisted handoff is detached", async () => {
     const { overlay, handler } = await reviewTodoRuntime(process.cwd());
     const target = { backend: "codex" as const, threadId: "handoff" };
@@ -565,12 +619,9 @@ describe("thread to-do tool dispatch", () => {
     { sources: ["codex", "acp:other"], allowed: false },
     { sources: [], allowed: false },
   ] as const)("resolves legacy Claude parents against local owners $sources", async ({ sources, allowed }) => {
-    const { overlay, handler, loadOwners } = await reviewTodoRuntime(process.cwd());
+    const { seedLink, handler, loadOwners } = await reviewTodoRuntime(process.cwd());
     const target = { backend: "claude" as const, threadId: "legacy" };
-    vi.spyOn(overlay, "getThreadOverlayState").mockImplementation(async ({ threadId }) =>
-      threadId === target.threadId ? {
-        ...target, executionMode: "default", extraLinkedDirectories: [], parentThreadId: CONTEXT.threadId,
-      } : undefined);
+    seedLink(target.threadId, CONTEXT.threadId);
     loadOwners.mockResolvedValue([
       ...sources.map((source) => ({ source, id: CONTEXT.threadId, title: "Parent" })),
       { source: "claude", id: CONTEXT.threadId, title: "Peer", federation: {} },
@@ -589,23 +640,13 @@ describe("thread to-do tool dispatch", () => {
       ["child", "thread-a"], ["leaf", "child"], ["sibling", "root"], ["thread-a", "root"],
       ["cycle", "loop"], ["loop", "cycle"], ["remote", "thread-a"], ["unrelated", "other-root"],
     ]);
-    vi.spyOn(runtime.overlay, "getThreadOverlayState").mockImplementation(async ({ backend, threadId }) => {
-      const parent = parents.get(threadId);
-      if (!parent || backend !== "codex") return undefined;
-      return {
-        backend, threadId, executionMode: "default", extraLinkedDirectories: [],
-        parentThreadId: parent, parentThreadBackend: backend,
-        ...(threadId === "remote" ? { parentThreadInstanceId: "peer" } : {}),
-        ...(edge === "handoff" ? {
-          handoffOrigin: {
-            sourceBackend: backend, sourceThreadId: parent, groupingMode: "subthread", seedMode: "clean",
-            createdAt: 1, workspace: {
-              mode: "none", git: { kind: "none", worktreeCreationAvailable: false, unavailableReason: "none" },
-            },
-          },
-        } : {}),
-      };
-    });
+    for (const [id, parent] of parents) {
+      if (id === "remote") {
+        await runtime.overlay.setThreadParent({ ...ref(id), parentThreadId: parent, parentThreadInstanceId: "peer" });
+      } else {
+        runtime.seedLink(id, parent, "codex", edge === "handoff");
+      }
+    }
     const list = tool("list_todos", handler);
     const resolve = tool("resolve_todo", handler);
     for (const [id, status] of [["child", "dismissed"], ["leaf", "done"]] as const) {
@@ -636,7 +677,7 @@ describe("thread to-do tool dispatch", () => {
     expect(await resolve.dispatch({ ...leaf, id: todo.id }, CONTEXT)).toMatchObject({ ok: false });
     expect(await resolve.dispatch({ ...leaf, id: card.todo.id, resolution: "sent_here" }, CONTEXT))
       .toMatchObject({ ok: false, code: "invalid_arguments" });
-    parents.set("root", "leaf");
+    runtime.seedLink("root", "leaf", "codex");
     expect(await list.dispatch(leaf, CONTEXT)).toMatchObject({ ok: false, code: "not_found" });
     expect(await resolve.dispatch({ ...leaf, id: card.todo.id }, CONTEXT))
       .toMatchObject({ ok: false, code: "not_found" });

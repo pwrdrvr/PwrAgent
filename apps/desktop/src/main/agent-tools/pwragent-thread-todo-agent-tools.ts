@@ -88,7 +88,7 @@ type ThreadTodoToolContext = {
 
 type TodoOwner = Pick<ThreadTodoToolContext, "backend" | "threadId">;
 
-type LegacyParentResolver = (child: TodoOwner, parentId: string) => AppServerBackendKind | undefined;
+export type LegacyParentResolver = (child: TodoOwner, parentId: string) => AppServerBackendKind | undefined;
 
 const OWNER_PROPERTIES = {
   backend: { type: "string", description: "Local descendant's provider. Supply with threadId." },
@@ -99,7 +99,10 @@ const OWNER_GUIDANCE =
 
 export type PwrAgentThreadTodoHandler = {
   loadLegacyParentResolver?: () => Promise<LegacyParentResolver>;
-  readOverlay?: (owner: TodoOwner) => Promise<ThreadOverlayState | undefined>;
+  readParentSnapshot?: <T>(inspect: (lookup: (owner: TodoOwner) => Pick<
+    ThreadOverlayState, "backend" | "threadId" | "parentThreadId" | "parentThreadBackend"
+      | "parentThreadInstanceId" | "archiveTombstonedAt"
+  > | undefined) => T) => T;
   reviews?: PwrAgentThreadReviewHandler;
   /** Returns IDs whose import failed and may be retried with a later read. */
   importReviews?: (context: ThreadTodoToolContext, entries: AppServerThreadReviewEntry[]) => readonly string[] | void;
@@ -178,15 +181,16 @@ export function buildPwrAgentThreadTodoToolDefinitions(
   }));
 }
 
-async function todoOwner(
+async function withTodoOwner<T>(
   args: Record<string, unknown>,
   caller: TodoOwner,
   handler: PwrAgentThreadTodoHandler,
-): Promise<TodoOwner> {
+  use: (owner: TodoOwner) => T | Promise<T>,
+): Promise<T> {
   if ("instanceId" in args) {
     throw new ThreadTodoError("invalid_arguments", "To-do targets must be local. Remote instances are unsupported.");
   }
-  if (!("backend" in args) && !("threadId" in args)) return caller;
+  if (!("backend" in args) && !("threadId" in args)) return use(caller);
   const { backend, threadId } = args;
   if (typeof backend !== "string" || !isAppServerBackendKind(backend)
     || typeof threadId !== "string" || !threadId.trim()) {
@@ -194,46 +198,40 @@ async function todoOwner(
   }
   const target = { backend, threadId };
   const isCaller = (owner: TodoOwner) => owner.backend === caller.backend && owner.threadId === caller.threadId;
-  if (isCaller(target)) return caller;
+  if (isCaller(target)) return use(caller);
   if (args.resolution === "sent_here") {
     throw new ThreadTodoError("invalid_arguments", "sent_here applies only to the calling thread.");
   }
 
-  // Continue above the caller so a cycle through it cannot confer access.
-  const visited = new Set<string>();
-  let resolveLegacy: LegacyParentResolver | undefined;
-  let owner: TodoOwner = target;
-  let found = false;
-  while (visited.size < 128) {
-    const key = JSON.stringify([owner.backend, owner.threadId]);
-    if (visited.has(key)) break;
-    visited.add(key);
-    found ||= isCaller(owner);
-    const row = await handler.readOverlay?.(owner);
-    if (row && (row.backend !== owner.backend || row.threadId !== owner.threadId
-      || row.archiveTombstonedAt !== undefined)) break;
-    // Detachment clears the current link but retains handoff provenance.
-    // A remote edge ends the local chain and cannot establish ancestry.
-    if (!row?.parentThreadId || row.parentThreadInstanceId) {
-      if (found) return target;
-      break;
+  // Never stitch together links from different placements. If a legacy
+  // lookup must await providers, restart from the target on a fresh snapshot.
+  const check = (resolveLegacy?: LegacyParentResolver) => handler.readParentSnapshot?.((lookup) => {
+    const visited = new Set<string>();
+    let owner: TodoOwner = target;
+    let found = false;
+    while (visited.size < 128) {
+      const key = JSON.stringify([owner.backend, owner.threadId]);
+      if (visited.has(key)) break;
+      visited.add(key);
+      // Continue above the caller so a cycle through it cannot confer access.
+      found ||= isCaller(owner);
+      const row = lookup(owner);
+      if (row && (row.backend !== owner.backend || row.threadId !== owner.threadId
+        || row.archiveTombstonedAt !== undefined)) break;
+      // Detachment retains handoff provenance. Only current local links count.
+      if (!row?.parentThreadId || row.parentThreadInstanceId) return found;
+      if (!row.parentThreadBackend && !resolveLegacy) return "legacy";
+      const parentBackend = row.parentThreadBackend ?? resolveLegacy?.(owner, row.parentThreadId);
+      if (!parentBackend) break;
+      owner = { backend: parentBackend, threadId: row.parentThreadId };
     }
-    let backend = row.parentThreadBackend;
-    if (!backend) {
-      if (!resolveLegacy) {
-        if (!handler.loadLegacyParentResolver) break;
-        resolveLegacy = await handler.loadLegacyParentResolver();
-        // Inventory may await providers. Recheck placement from the target.
-        visited.clear();
-        owner = target;
-        found = false;
-        continue;
-      }
-      backend = resolveLegacy(owner, row.parentThreadId);
-      if (!backend) break;
-    }
-    owner = { backend, threadId: row.parentThreadId };
+    return false;
+  });
+  let allowed = check();
+  if (allowed === "legacy" && handler.loadLegacyParentResolver) {
+    allowed = check(await handler.loadLegacyParentResolver());
   }
+  if (allowed === true) return use(target);
   throw new ThreadTodoError("not_found", "Target must be this thread or a verified local descendant.");
 }
 
@@ -277,7 +275,7 @@ async function dispatchOperation(
           message: "list_todos status must be open, done, dismissed or all.",
         });
       }
-      const todos = await handler.list(await todoOwner(args, context, handler), status);
+      const todos = await withTodoOwner(args, context, handler, (owner) => handler.list(owner, status));
       return agentToolSuccess({ todos: todos.map(summarizeTodo) });
     }
     case "resolve_todo": {
@@ -314,13 +312,13 @@ async function dispatchOperation(
           message: "resolve_todo resolution applies only to done.",
         });
       }
-      const todo = await handler.resolve(await todoOwner(args, context, handler), {
+      const todo = await withTodoOwner(args, context, handler, (owner) => handler.resolve(owner, {
         ...(id ? { id } : {}),
         ...(key ? { key } : {}),
         status,
         ...(args.resolution === "sent_here" ? { resolution: "sent_here" as const } : {}),
         ...(args.allowOpenItems === true ? { allowOpenItems: true } : {}),
-      });
+      }));
       return agentToolSuccess({ todo: summarizeTodo(todo) });
     }
   }
