@@ -6206,7 +6206,8 @@ export class DesktopFederationRuntime {
       if (startupAborted()) return;
       const carrier = this.activeCarrier();
       let pwf3: Awaited<ReturnType<typeof prepareCarrier>> | undefined;
-      if (carrier) {
+      // A partial production carrier must look unavailable to upgrading peers.
+      if (carrier && (carrier === this.pwf3Config || this.pwf3Policy.gatewayReady)) {
         try {
           const create = await prepareCarrier(carrier);
           if (startupAborted()) return;
@@ -6273,7 +6274,7 @@ export class DesktopFederationRuntime {
           return;
         }
         this.listenUrl = started.url;
-        if (this.productionCarrier) {
+        if (pwf3 && this.productionCarrier) {
           const advertised = buildFederationAdvertisedEndpoints({
             listenHost: config.listenHost, listenPort: started.port,
             hostname: hostname(), platform: process.platform,

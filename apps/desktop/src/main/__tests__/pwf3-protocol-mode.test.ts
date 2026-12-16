@@ -85,10 +85,8 @@ it.each(["unset", "legacy", "force_legacy", "experimental_v3", "key failure", "r
       expect(runtime.listenUrl).toMatch(/^ws:\/\/127\.0\.0\.1:\d+$/);
       if (scenario === "experimental_v3") {
         expect(runtime.productionCarrier).toBeDefined();
-        expect(await status(runtime.listenUrl, "/v3/fed/pair/info")).toBe(200);
-        return;
-      }
-      if (failure) {
+        // Preparation is opt-in, but no partial carrier may advertise itself.
+      } else if (failure) {
         expect(clientStart).toHaveBeenCalledOnce();
         expect(mocks.warn.mock.calls.some(([message]) => /PWF3/.test(message))).toBe(true);
         expect(JSON.stringify(mocks.warn.mock.calls)).not.toContain("private-error-marker");
@@ -96,7 +94,7 @@ it.each(["unset", "legacy", "force_legacy", "experimental_v3", "key failure", "r
         expect(loadOrCreate).not.toHaveBeenCalled();
         expect(storage).not.toHaveBeenCalled();
       }
-      expect(runtime.productionCarrier).toBeUndefined();
+      if (scenario !== "experimental_v3") expect(runtime.productionCarrier).toBeUndefined();
       for (const path of ["ws", "pair/info", "pair/cpace", "pair/sas"]) {
         expect(await status(runtime.listenUrl, "/v3/fed/" + path)).toBe(404);
       }

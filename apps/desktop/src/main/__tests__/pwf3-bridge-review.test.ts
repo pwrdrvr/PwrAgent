@@ -1,12 +1,12 @@
 import { expect, it, vi } from "vitest";
-import { blobFrame, blobFrames } from "@pwragent/federation/pwf3-streams/bulk-blob";
+import { SCOPE_BLOB, blobFrame, blobFrames } from "@pwragent/federation/pwf3-streams/bulk-blob";
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import { BlobBridge } from "../federation/pwf3-blob-bridge";
 import { pairingAuthorities } from "../federation/pwf3-production-policy";
 
 function fixture() {
   const send = vi.fn();
-  const session = { send, features: 0n } as unknown as Session;
+  const session = { send, features: 0n, scopes: SCOPE_BLOB } as unknown as Session;
   const open = vi.fn(() => { throw new Error("Unexpected staging"); });
   const bridge = new BlobBridge(open);
   const controller = new AbortController();
@@ -60,7 +60,7 @@ it.each(["open", "append", "commit"])("revocation during %s leaves other lanes a
   const controller = new AbortController();
   const events: string[] = [];
   const send = vi.fn();
-  const session = { send, features: 0n } as unknown as Session;
+  const session = { send, features: 0n, scopes: SCOPE_BLOB } as unknown as Session;
   async function step(name: string) {
     if (name !== phase) return;
     controller.abort();

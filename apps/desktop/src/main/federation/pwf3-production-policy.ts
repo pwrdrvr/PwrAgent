@@ -42,6 +42,10 @@ export class ProductionPolicy {
   private readonly listeners = new Set<() => void>();
   approval?: Pick<PairingPolicy, "approve" | "consumeCode">;
 
+  get gatewayReady() {
+    return !!this.approval && [2, 3, 4, 5].every(lane => this.handlers.has(lane));
+  }
+
   attachStreams(deliver: Parameters<typeof realtimeBridge>[0], open: ConstructorParameters<typeof BlobBridge>[0]) {
     if (this.handlers.has(4) || this.handlers.has(5)) throw new Error("Streams already attached");
     const blobs = new BlobBridge(open);

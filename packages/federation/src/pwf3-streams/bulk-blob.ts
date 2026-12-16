@@ -37,6 +37,16 @@ export interface BlobStage {
 
 export type OpenStage = (size: number, digest: string, start: number, signal: AbortSignal) => Promise<BlobStage>;
 
+export class BlobStageError extends Error {}
+
+async function stageOperation<T>(operation: () => Promise<T>) {
+  try {
+    return await operation();
+  } catch (cause) {
+    throw new BlobStageError("Blob staging failed", { cause });
+  }
+}
+
 // One instance per ordered Session delivery stream. Only commit publishes staged bytes.
 export class BlobReceiver {
   private stage?: BlobStage;
@@ -52,7 +62,7 @@ export class BlobReceiver {
     this.done = true;
     const stage = this.stage;
     this.stage = undefined;
-    await stage?.discard();
+    if (stage) await stageOperation(() => stage.discard());
   }
 
   async receive(frame: Pwf3Frame, signal: AbortSignal) {
@@ -62,32 +72,34 @@ export class BlobReceiver {
       if (this.done || lane !== 5 || payload.length > limit) throw protocol;
       const data = Buffer.from(payload.buffer, payload.byteOffset, payload.length);
       if (frameType === 5) return await this.abort();
-      if (!this.stage) {
+      const stage = this.stage;
+      if (!stage) {
         if (frameType !== 1 || data.length !== 48) throw protocol;
         this.size = Number(data.readBigUInt64BE());
         this.offset = Number(data.readBigUInt64BE(8));
         if (!Number.isSafeInteger(this.size) || this.offset > this.size) throw protocol;
         this.digest = data.subarray(16).toString("hex");
-        this.stage = await this.open(this.size, this.digest, this.offset, signal);
+        this.stage = await stageOperation(() => this.open(this.size, this.digest, this.offset, signal));
         if (this.done || this.stage.prefix.length !== this.offset) throw protocol;
         this.hash.update(this.stage.prefix);
       } else if (frameType === 2) {
         if (data.length <= 8 || data.readBigUInt64BE() !== BigInt(this.offset)
           || this.offset + data.length - 8 > this.size) throw protocol;
         this.hash.update(data.subarray(8));
-        await this.stage.append(data.subarray(8), signal);
+        await stageOperation(() => stage.append(data.subarray(8), signal));
         this.offset += data.length - 8;
       } else {
         if (frameType !== 4 || data.length || this.offset !== this.size
           || this.hash.digest("hex") !== this.digest) throw protocol;
         this.done = true;
-        await this.stage.commit(signal);
+        await stageOperation(() => stage.commit(signal));
         this.stage = undefined;
       }
       signal.throwIfAborted();
       return blobFrame(streamId, 3, offsetBytes(this.offset));
     } catch (error) {
-      await this.abort();
+      // A cleanup failure must not turn a malformed frame into a storage error.
+      await this.abort().catch(() => {});
       throw error;
     }
   }
