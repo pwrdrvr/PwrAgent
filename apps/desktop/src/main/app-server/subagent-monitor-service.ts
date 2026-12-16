@@ -80,6 +80,10 @@ import {
   type DesktopHelperModelSettings,
   type DesktopTaskMonitorModelChoice,
 } from "@pwragent/shared/helper-models";
+import {
+  acpModelMayRunOnLocalProvider,
+  type CodexModelProviderSettings,
+} from "@pwragent/shared/codex-model-providers";
 import { formatProviderAutomationRestrictionReason } from "@pwragent/shared/provider-automation-policy";
 import {
   assertDesktopProviderAutomationAllowed,
@@ -366,6 +370,7 @@ export interface SubAgentMonitorServiceHost extends Pick<RegistryHostPorts,
   readonly registrySessionStartedAt: number;
   readonly resolveHelperModelSettingsFn: () => DesktopHelperModelSettings;
   readonly resolveTaskMonitorModelsFn: () => Record<string, DesktopTaskMonitorModelChoice>;
+  readonly resolveCodexModelProvidersFn: () => CodexModelProviderSettings[];
   readonly runtimeInstanceId: string;
   readonly shutdownRequested: boolean;
   readonly stoppingRunningTurnsForShutdown: boolean;
@@ -5398,7 +5403,7 @@ export class SubAgentMonitorService {
    * Where a monitor runs and on which model. A Codex parent's monitor runs on
    * the Helper model. Another provider's runs on its own lightweight model
    * (Automatic), on a model the operator chose for that provider, or on the
-   * Helper model when the operator chose it.
+   * Helper model when the operator chose it or that model runs locally.
    */
   private async resolveTaskMonitorModelSettings(params: {
     backend: AppServerBackendKind;
@@ -5414,17 +5419,33 @@ export class SubAgentMonitorService {
     const choice = params.backend === "codex"
       ? undefined
       : this.host().resolveTaskMonitorModelsFn()[params.backend];
+    // Why the monitor left its provider for the Helper model, if it did.
+    let localModelReason: string | undefined;
     if (choice?.source !== "helper" && isAcpBackendId(params.backend)) {
-      return {
-        monitorBackend: params.backend,
-        ...this.resolveAcpTaskMonitorModelSettings({
-          ...params,
-          backend: params.backend,
-          // The operator's choice outranks the agent's request.
-          preferredModel: choice?.model ?? params.preferredModel,
-          preferredReasoningEffort: choice?.reasoningEffort ?? params.preferredReasoningEffort,
-        }),
-      };
+      const acpSettings = this.resolveAcpTaskMonitorModelSettings({
+        ...params,
+        backend: params.backend,
+        // The operator's choice outranks the agent's request.
+        preferredModel: choice?.model ?? params.preferredModel,
+        preferredReasoningEffort: choice?.reasoningEffort ?? params.preferredReasoningEffort,
+      });
+      // A local server answers one request at a time: a monitor there waits
+      // behind the parent's turn and evicts its prompt cache. It runs on the
+      // Helper model instead.
+      // Without a runtime model the monitor session starts on the agent's
+      // default; preferredModel is then only a placeholder label.
+      const acpModel = acpSettings.runtimeModel;
+      const runsLocally = acpModelMayRunOnLocalProvider({
+        backend: params.backend,
+        model: acpModel,
+        providers: this.host().resolveCodexModelProvidersFn(),
+      });
+      if (!runsLocally) {
+        return { monitorBackend: params.backend, ...acpSettings };
+      }
+      localModelReason = acpModel
+        ? `${acpModel} runs on a local server`
+        : "This thread's OpenCode model is not known yet and may run on a local server";
     }
     if (choice?.source !== "helper" && params.backend === "claude") {
       return {
@@ -5433,14 +5454,23 @@ export class SubAgentMonitorService {
       };
     }
 
-    const discoveredModels = await this.host().readCodexDefaultModelsOnce("task-monitor");
+    const discoveredModels = await this.host().readCodexDefaultModelsOnce("task-monitor")
+      .catch((error: unknown) => {
+        // The local-model refusal below explains more than a Codex read error.
+        if (localModelReason) return [];
+        throw error;
+      });
     const options = buildLaunchpadOptions("codex", discoveredModels, {
       allowFallbackModels: false,
     });
     const models = options?.models ?? [];
     if (models.length === 0) {
       throw new Error(
-        "No available Codex models were discovered for task monitor delegation.",
+        localModelReason
+          ? `${localModelReason}, so its monitor runs on the Helper model, `
+            + "and Codex offers no models. Enable Codex, or choose a remote model in this "
+            + "provider's Task monitors setting."
+          : "No available Codex models were discovered for task monitor delegation.",
       );
     }
     // An agent may steer a monitor only toward a cheaper setting: a

@@ -188,6 +188,7 @@ import {
   type OpenPrBaseHint,
 } from "../../shared/pull-request-publication";
 import {
+  acpModelRunsOnLocalProvider,
   attributeCodexProviderUsageLine,
   codexProviderIdOfModel,
   providerRunsOnHarness,
@@ -25556,9 +25557,9 @@ export class DesktopBackendRegistry {
     backend: AppServerBackendKind;
     threadId: string;
   }): Promise<{ model?: string; reasoningEffort?: string }> {
-    if (params.backend === "codex") {
-      // The same resolution the title turn makes, so the sub-agent record
-      // never names a model that did not run.
+    // The same resolution the title turn makes, so the sub-agent record
+    // never names a model that did not run.
+    const codexTitleRuntime = async () => {
       const selection = await this.codexClient.resolveHelperModelSelection?.({
         helper: "thread_titles",
       });
@@ -25568,6 +25569,9 @@ export class DesktopBackendRegistry {
           ? { reasoningEffort: selection.reasoningEffort }
           : {}),
       };
+    };
+    if (params.backend === "codex") {
+      return await codexTitleRuntime();
     }
     if (!isAcpBackendId(params.backend)) {
       return {};
@@ -25578,6 +25582,14 @@ export class DesktopBackendRegistry {
       (typeof session?.acpRuntime?.configValues?.model === "string"
         ? session.acpRuntime.configValues.model
         : undefined);
+    // A thread on a local model is named by the Codex title helper instead.
+    if (acpModelRunsOnLocalProvider({
+      backend: params.backend,
+      model,
+      providers: this.resolveCodexModelProvidersFn(),
+    })) {
+      return await codexTitleRuntime();
+    }
     const reasoningEffort =
       params.backend === "acp:grok"
         ? GROK_TITLE_HELPER_SESSION_POLICY.reasoningEffort

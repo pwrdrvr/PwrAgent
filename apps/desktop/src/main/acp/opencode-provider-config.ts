@@ -27,7 +27,9 @@ import {
 } from "@pwragent/shared/api-keys";
 import {
   filterProvidersForHarness,
+  isLocalCodexModelProvider,
   isValidCodexModelProviderId,
+  LOCAL_CODEX_PROVIDER_CONTEXT_WINDOW,
   providerRunsOnHarness,
   validateCodexBaseUrl,
   type CodexModelProviderSettings,
@@ -182,9 +184,18 @@ export type OpenCodeProviderEntryConfig = {
   models: Record<string, OpenCodeModelConfig>;
 };
 
+/**
+ * OpenCode's built-in agents, configured by name. Its hidden `title` agent
+ * names each new session on the session's own model unless told otherwise.
+ */
+export type OpenCodeAgentsConfig = {
+  title?: { disable: true };
+};
+
 export type OpenCodeConfigDocument = {
   $schema: typeof OPENCODE_CONFIG_SCHEMA_URL;
   plugin?: string[];
+  agent?: OpenCodeAgentsConfig;
   provider: Record<string, OpenCodeProviderEntryConfig>;
 };
 
@@ -223,6 +234,11 @@ export type BuildOpenCodeProviderConfigInput = {
   vaultEntries?: readonly OpenCodeVaultProviderInput[];
   /** Optional `file://` plugin URLs appended to OpenCode's `plugin` array (e.g. Token Miser). */
   plugins?: readonly string[];
+  /**
+   * Context size a local provider's server reported, by provider id. It
+   * stands in for a configured window when the operator set none.
+   */
+  localContextWindows?: Readonly<Record<string, number>>;
 };
 
 /**
@@ -240,6 +256,15 @@ function setOwnProperty<T>(target: Record<string, T>, key: string, value: T): vo
     writable: true,
     configurable: true,
   });
+}
+
+function readOwnNumber(
+  source: Readonly<Record<string, number>> | undefined,
+  key: string,
+): number | undefined {
+  if (!source || !Object.hasOwn(source, key)) return undefined;
+  const value = source[key];
+  return typeof value === "number" ? value : undefined;
 }
 
 function readOwnString(
@@ -375,9 +400,25 @@ function buildModelEntry(
   };
 }
 
+/**
+ * The window OpenCode budgets a provider's models against: the operator's
+ * cap, else for a local server the size it reported, else the local default.
+ * Without one OpenCode never compacts early and runs into the server's limit.
+ */
+function providerContextWindowCap(
+  provider: CodexModelProviderSettings,
+  reportedContextWindow: number | undefined,
+): number | undefined {
+  if (provider.contextWindowCap !== undefined) return provider.contextWindowCap;
+  if (!isLocalCodexModelProvider(provider)) return undefined;
+  return reportedContextWindow ?? LOCAL_CODEX_PROVIDER_CONTEXT_WINDOW;
+}
+
 function buildProviderModels(
   provider: CodexModelProviderSettings,
+  reportedContextWindow?: number,
 ): Record<string, OpenCodeModelConfig> {
+  const contextWindowCap = providerContextWindowCap(provider, reportedContextWindow);
   const metaById = new Map<string, CodexProviderCatalogModel>();
   for (const meta of provider.modelMetadata ?? []) {
     if (meta.id && !metaById.has(meta.id)) {
@@ -401,7 +442,7 @@ function buildProviderModels(
   }
   const models: Record<string, OpenCodeModelConfig> = {};
   for (const modelId of orderedIds) {
-    setOwnProperty(models, modelId, buildModelEntry(modelId, metaById.get(modelId), provider.contextWindowCap));
+    setOwnProperty(models, modelId, buildModelEntry(modelId, metaById.get(modelId), contextWindowCap));
   }
   return models;
 }
@@ -496,6 +537,7 @@ export function buildOpenCodeProviderConfig(
   }
 
   const emittedProviderIds = new Set<string>();
+  let servesLocalProvider = false;
   for (const provider of input.providers) {
     if (!providerRunsOnHarness(provider, "opencode")) continue;
     const baseUrl = normalizeBaseUrl(provider.baseUrl);
@@ -505,6 +547,7 @@ export function buildOpenCodeProviderConfig(
 
     emittedProviderIds.add(id);
     coveredEndpoints.add(endpointKey(baseUrl));
+    if (isLocalCodexModelProvider(provider)) servesLocalProvider = true;
 
     const secret = readOwnString(input.providerKeys, id)?.trim();
     let apiKeyPlaceholder: string | undefined;
@@ -521,7 +564,7 @@ export function buildOpenCodeProviderConfig(
         baseURL: baseUrl,
         ...(apiKeyPlaceholder ? { apiKey: apiKeyPlaceholder } : {}),
       },
-      models: buildProviderModels(provider),
+      models: buildProviderModels(provider, readOwnNumber(input.localContextWindows, id)),
     });
   }
 
@@ -571,6 +614,11 @@ export function buildOpenCodeProviderConfig(
     config: {
       $schema: OPENCODE_CONFIG_SCHEMA_URL,
       ...(plugins.length > 0 ? { plugin: plugins } : {}),
+      // OpenCode titles a session on that session's model. On a local server
+      // that request queues behind the turn and evicts its prompt cache.
+      // PwrAgent names threads itself, so the title agent is off for every
+      // session this process runs.
+      ...(servesLocalProvider ? { agent: { title: { disable: true } } } : {}),
       provider: providerMap,
     },
     env,
@@ -618,6 +666,7 @@ export async function stageOpenCodeRuntimeConfig(
     const configDocument: OpenCodeConfigDocument = {
       $schema: runtimeConfig?.config.$schema ?? OPENCODE_CONFIG_SCHEMA_URL,
       ...(plugins.length > 0 ? { plugin: plugins } : {}),
+      ...(runtimeConfig?.config.agent ? { agent: runtimeConfig.config.agent } : {}),
       provider: runtimeConfig?.config.provider ?? {},
     };
     await writeFile(
@@ -659,19 +708,46 @@ export type OpenCodeSettingsProviderSource = {
  */
 export async function resolveOpenCodeRuntimeConfigFromSettings(
   source: OpenCodeSettingsProviderSource,
+  options?: {
+    /** Reads the context size a local server serves; undefined when it cannot say. */
+    probeLocalContextWindow?: (baseUrl: string) => Promise<number | undefined>;
+  },
 ): Promise<OpenCodeRuntimeConfig | undefined> {
   const providers = source.resolveCodexModelProviders();
-  const coveredBaseUrls = filterProvidersForHarness(providers, "opencode")
-    .map((provider) => provider.baseUrl);
-  const [providerKeys, vaultEntries] = await Promise.all([
+  const openCodeProviders = filterProvidersForHarness(providers, "opencode");
+  const coveredBaseUrls = openCodeProviders.map((provider) => provider.baseUrl);
+  const [providerKeys, vaultEntries, localContextWindows] = await Promise.all([
     source.resolveCodexModelProviderKeys().catch(() => ({})),
     source.resolveEligibleOpenCodeVaultEntries?.(coveredBaseUrls).catch(() => []) ?? Promise.resolve([]),
+    probeLocalContextWindows(openCodeProviders, options?.probeLocalContextWindow),
   ]);
   return buildOpenCodeProviderConfig({
     providers,
     providerKeys,
     vaultEntries,
+    localContextWindows,
   });
+}
+
+/**
+ * The context size each unsized local provider's server reports, by provider
+ * id, for `buildOpenCodeProviderConfig`'s `localContextWindows`. Every
+ * resolver that builds OpenCode's config goes through this, so Settings and
+ * the threads OpenCode runs size a local model the same way.
+ */
+export async function probeLocalContextWindows(
+  providers: readonly CodexModelProviderSettings[],
+  probe: ((baseUrl: string) => Promise<number | undefined>) | undefined,
+): Promise<Record<string, number>> {
+  const windows: Record<string, number> = {};
+  if (!probe) return windows;
+  const unsized = providers.filter((provider) =>
+    provider.contextWindowCap === undefined && isLocalCodexModelProvider(provider));
+  await Promise.all(unsized.map(async (provider) => {
+    const contextWindow = await probe(provider.baseUrl).catch(() => undefined);
+    if (contextWindow !== undefined) setOwnProperty(windows, provider.id.trim(), contextWindow);
+  }));
+  return windows;
 }
 
 export type OpenCodeClassifiedVaultEntry = {

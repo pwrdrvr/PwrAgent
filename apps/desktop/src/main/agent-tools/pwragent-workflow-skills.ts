@@ -3,6 +3,7 @@ import factoryProjectSetup from "./skills/factory-project-setup/SKILL.md?raw";
 import waitingOnWork from "./skills/waiting-on-work/SKILL.md?raw";
 import toolGuide from "./skills/tool-guide/SKILL.md?raw";
 import outpostSecurityResearch from "./skills/outpost-security-research/SKILL.md?raw";
+import providerTuning from "./skills/provider-tuning/SKILL.md?raw";
 import outpostDockerfile from "./skills/outpost-security-research/Dockerfile?raw";
 import outpostCompose from "./skills/outpost-security-research/compose.yaml?raw";
 import outpostComposeEnv from "./skills/outpost-security-research/compose.env.example?raw";
@@ -86,6 +87,7 @@ function bundledSkill(source: string, supportingFiles: readonly BundledSkillFile
 }
 
 const FACTORY_PROJECT_SETUP_SKILL = bundledSkill(factoryProjectSetup);
+const PROVIDER_TUNING_SKILL = bundledSkill(providerTuning);
 
 const WORKFLOW_SKILLS = [
   bundledSkill(waitingOnWork),
@@ -108,6 +110,7 @@ export const PWRAGENT_WORKFLOW_SKILLS = [
   ...WORKFLOW_SKILLS,
   OUTPOST_SECURITY_RESEARCH_SKILL,
   FACTORY_PROJECT_SETUP_SKILL,
+  PROVIDER_TUNING_SKILL,
 ];
 
 /**
@@ -115,7 +118,11 @@ export const PWRAGENT_WORKFLOW_SKILLS = [
  * not this MCP server, so it gets these as files under an extra skill root.
  * The workflow skills already reach it through `read_tool_guide`.
  */
-export const PWRAGENT_CODEX_SKILLS = [OUTPOST_SECURITY_RESEARCH_SKILL, FACTORY_PROJECT_SETUP_SKILL];
+export const PWRAGENT_CODEX_SKILLS = [
+  OUTPOST_SECURITY_RESEARCH_SKILL,
+  FACTORY_PROJECT_SETUP_SKILL,
+  PROVIDER_TUNING_SKILL,
+];
 
 // Tools-only clients can still load the same authored guidance. Keep the
 // read_tool_guide response envelope and both its text and structured surfaces.
