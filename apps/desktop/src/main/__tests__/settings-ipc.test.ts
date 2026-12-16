@@ -2116,6 +2116,86 @@ describe("settings ipc", () => {
     },
   );
 
+  // The cached model list must describe the rows the agent runs with now.
+  it("re-probes an agent's capabilities after its environment rows change, and only then", async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pwragent-settings-ipc-"));
+    tempRoots.push(tempRoot);
+    vi.stubEnv("PWRAGENT_HOME", tempRoot);
+    localAcpDiscoveryMock.discoverLocalAcpAgentRecords.mockResolvedValue([
+      {
+        backendId: "acp:gemini",
+        registryId: "gemini",
+        name: "Gemini CLI",
+        version: "0.42.0",
+        distributionKind: "local",
+        distributionSource: "gemini --acp --skip-trust",
+        installStatus: "installed",
+        authStatus: "not-required",
+        verificationStatus: "not-applicable",
+        allowlistRuleId: "local-gemini-cli",
+        installedAt: 1234,
+        updatedAt: 1234,
+        launchDescriptor: {
+          backendId: "acp:gemini",
+          registryId: "gemini",
+          distributionKind: "local",
+          command: "gemini",
+          args: ["--acp", "--skip-trust"],
+          env: {},
+        },
+      },
+    ]);
+    acpRuntimeDiscoveryMock.discoverAcpRuntimeCapabilities.mockResolvedValue({
+      runtimeCapabilities: { schemaVersion: 1, status: "discovered", discoveredAt: Date.now(), checkedAt: Date.now(), source: "session-new" },
+    });
+    const { initializeAppState, disposeAppState } = await import("../state/app-state");
+    const { registerSettingsIpcHandlers } = await import("../shell/ipc/settings");
+    const { ACP_AGENTS_LIST_CHANNEL } = await import("../../shared/ipc");
+    const { applyDesktopSettingsPatch } = await import("../settings/desktop-config");
+    const service = new DesktopSettingsService({
+      configPath: path.join(tempRoot, "config.toml"),
+      env: {},
+      secretStore: new MemoryDesktopSecretStore(),
+    });
+    const saveRegion = async (region: string) => {
+      await service.writeConfigPatchTargeted({
+        models: {
+          providerEnvOverlays: {
+            "acp:gemini": {
+              env: [{ name: "GOOGLE_CLOUD_LOCATION", value: { kind: "literal", value: region } }],
+              customModels: [],
+            },
+          },
+        },
+      });
+    };
+    const refresh = async (force: boolean) => {
+      await handlers.get(ACP_AGENTS_LIST_CHANNEL)?.(
+        {},
+        { refresh: true, discoveryIntent: "settings-user-action", registryIds: ["gemini"], ...(force ? { force: true } : {}) },
+      );
+      return acpRuntimeDiscoveryMock.discoverAcpRuntimeCapabilities.mock.calls.length;
+    };
+
+    initializeAppState("bootstrap");
+    try {
+      await saveRegion("us-central1");
+      registerSettingsIpcHandlers(service);
+      applyDesktopSettingsPatch(
+        path.join(tempRoot, ".bootstrap", "config.toml"),
+        { acpAgents: { gemini: { enabled: true } } },
+      );
+      expect(await refresh(true)).toBe(1);
+      // Nothing changed: the cache is fresh.
+      expect(await refresh(false)).toBe(1);
+      await saveRegion("europe-west4");
+      expect(await refresh(false)).toBe(2);
+      expect(await refresh(false)).toBe(2);
+    } finally {
+      disposeAppState();
+    }
+  });
+
   it.each(["signed-in", "sign-in-required"] as const)(
     "uses the Claude profile environment during bootstrap when auth status is %s",
     async (authStatus) => {

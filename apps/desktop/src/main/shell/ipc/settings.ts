@@ -362,7 +362,18 @@ type InFlightAcpRefresh = {
   antigravityRevision: number;
   grokRevision: number;
   opencodeRevision: number;
+  /** The agents' Settings environment rows when the pass started; see `acpEnvironmentKey`. */
+  environmentKey: string;
 };
+
+/**
+ * Every agent's environment row revision (no values). A refresh that started
+ * under other rows probed other endpoints, so it is neither joined nor reused.
+ */
+function acpEnvironmentKey(service: DesktopSettingsService | undefined): string {
+  if (!service) return "";
+  return JSON.stringify(LOCAL_ACP_REGISTRY_IDS.map((registryId) => service.providerEnvOverlayRevision(`acp:${registryId}`) ?? null));
+}
 
 // One per key of the settings contract's `acpAgents`, which Settings and
 // guided setup also key by: an agent added there, or only here, fails
@@ -456,6 +467,7 @@ async function refreshAntigravitySetup(
     permit: issueProviderDiscoveryPermit("settings-user-action"),
     readProviders: () => settingsService.readProvidersConfig(),
     resolveProviderEnvOverlay: (backend) => settingsService.resolveCheckProviderEnvOverlay(backend),
+    readProviderEnvRevision: (backend) => settingsService.providerEnvOverlayRevision(backend),
     refreshLocal: true,
     registryIds,
     probeCapabilities,
@@ -488,6 +500,7 @@ async function refreshGrokSetup(
     permit: issueProviderDiscoveryPermit("settings-user-action"),
     readProviders: () => settingsService.readProvidersConfig(),
     resolveProviderEnvOverlay: (backend) => settingsService.resolveCheckProviderEnvOverlay(backend),
+    readProviderEnvRevision: (backend) => settingsService.providerEnvOverlayRevision(backend),
     refreshLocal: true,
     registryIds,
     probeCapabilities,
@@ -512,6 +525,7 @@ async function refreshOpenCodeSetup(
     permit: issueProviderDiscoveryPermit("settings-user-action"),
     readProviders: () => settingsService.readProvidersConfig(),
     resolveProviderEnvOverlay: (backend) => settingsService.resolveCheckProviderEnvOverlay(backend),
+    readProviderEnvRevision: (backend) => settingsService.providerEnvOverlayRevision(backend),
     resolveOpenCodeRuntimeConfig: () => settingsService.resolveOpenCodeRuntimeConfig(),
     refreshLocal: true,
     registryIds,
@@ -554,8 +568,10 @@ async function listAcpAgentSettings(
   const antigravityRevision = antigravityDiscoveryRevision;
   const grokRevision = grokDiscoveryRevision;
   const opencodeRevision = opencodeDiscoveryRevision;
+  const environmentKey = acpEnvironmentKey(getService(service));
   const compatible = [...inFlightAcpRefreshes].filter(
     (active) => active.probeCapabilities === probeCapabilities
+      && active.environmentKey === environmentKey
       && (!active.registryIds.has("antigravity") || active.antigravityRevision === antigravityRevision)
       && (!active.registryIds.has("grok") || active.grokRevision === grokRevision)
       && (!active.registryIds.has("opencode") || active.opencodeRevision === opencodeRevision),
@@ -581,6 +597,7 @@ async function listAcpAgentSettings(
     const recentMatch = [...recentAcpRefreshes].find(
       (recent) =>
         recent.probeCapabilities === probeCapabilities
+        && recent.environmentKey === environmentKey
         && setContainsAll(recent.registryIds, registryIds)
         && setContainsAll(registryIds, recent.registryIds),
     );
@@ -625,6 +642,7 @@ async function listAcpAgentSettings(
     antigravityRevision,
     grokRevision,
     opencodeRevision,
+    environmentKey,
   };
   inFlightAcpRefreshes.add(active);
   // A cancelled pass skips the probes it has not finished. Nothing may join
@@ -705,6 +723,7 @@ async function listAcpAgentSettingsImpl(
     ...(permit ? { permit } : {}),
     readProviders: () => settingsService.readProvidersConfig(),
     resolveProviderEnvOverlay: (backend) => settingsService.resolveCheckProviderEnvOverlay(backend),
+    readProviderEnvRevision: (backend) => settingsService.providerEnvOverlayRevision(backend),
     resolveOpenCodeRuntimeConfig: () => settingsService.resolveOpenCodeRuntimeConfig(),
     refreshLocal: request.refresh === true,
     ...(request.force === true ? { force: true } : {}),
@@ -843,6 +862,7 @@ async function probeInstalledAcpAgent(
     baseEnv?: NodeJS.ProcessEnv;
     resolveOpenCodeRuntimeConfig?: () => Promise<OpenCodeRuntimeConfig | undefined> | OpenCodeRuntimeConfig | undefined;
     resolveProviderEnvOverlay?: (backend: string) => Promise<ResolvedProviderEnvOverlay | undefined>;
+    readProviderEnvRevision?: (backend: string) => string | undefined;
     cwd: string;
     probeTimeoutMs?: number;
     report: (
@@ -876,6 +896,7 @@ async function probeInstalledAcpAgent(
         ...(options.resolveProviderEnvOverlay
           ? { resolveProviderEnvOverlay: () => options.resolveProviderEnvOverlay!(record.backendId) }
           : {}),
+        providerEnvRevision: options.readProviderEnvRevision?.(record.backendId),
         ...(options.signal ? { signal: options.signal } : {}),
         onStage: (stage) =>
           options.report(registryId, { status: "running", detail: stage }),
@@ -903,6 +924,8 @@ async function listInstalledAndLocalAcpAgents(
     readProviders?: DesktopSettingsService["readProvidersConfig"];
     resolveOpenCodeRuntimeConfig?: () => Promise<OpenCodeRuntimeConfig | undefined> | OpenCodeRuntimeConfig | undefined;
     resolveProviderEnvOverlay?: (backend: string) => Promise<ResolvedProviderEnvOverlay | undefined>;
+    /** Revision of an agent's environment rows; a change makes its cached capabilities stale. */
+    readProviderEnvRevision?: (backend: string) => string | undefined;
     refreshLocal?: boolean;
     force?: boolean;
     probeCapabilities?: boolean;
@@ -1049,6 +1072,9 @@ async function listInstalledAndLocalAcpAgents(
           lastDiscoveredAt: runtimeChanged
             ? undefined
             : current?.lastDiscoveredAt,
+          providerEnvRevision: runtimeChanged
+            ? undefined
+            : current?.providerEnvRevision,
           lastDiscoveryError: runtimeChanged
             ? undefined
             : current?.lastDiscoveryError,
@@ -1071,6 +1097,7 @@ async function listInstalledAndLocalAcpAgents(
         if (
           shouldReprobeAcpCapabilities(runtimeChanged ? undefined : current, record.version, now, {
             ...(options?.force === true ? { force: true } : {}),
+            providerEnvRevision: options.readProviderEnvRevision?.(record.backendId),
           })
         ) {
           toProbe.push(nextRecord);
@@ -1098,6 +1125,9 @@ async function listInstalledAndLocalAcpAgents(
                 : {}),
               ...(options.resolveProviderEnvOverlay
                 ? { resolveProviderEnvOverlay: options.resolveProviderEnvOverlay }
+                : {}),
+              ...(options.readProviderEnvRevision
+                ? { readProviderEnvRevision: options.readProviderEnvRevision }
                 : {}),
               cwd: discoveryCwd,
               report,

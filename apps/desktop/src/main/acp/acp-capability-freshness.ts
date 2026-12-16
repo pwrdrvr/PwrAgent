@@ -36,9 +36,14 @@ export function shouldReprobeAcpCapabilities(
   cached: AcpInstalledAgentRecord | undefined,
   discoveredVersion: string | undefined,
   now: number,
-  options?: { force?: boolean; maxAgeMs?: number },
+  options?: { force?: boolean; maxAgeMs?: number; providerEnvRevision?: string },
 ): boolean {
   if (options?.force === true) {
+    return true;
+  }
+  // Saved environment rows changed since the probe: the catalog may describe
+  // another endpoint or account.
+  if (cached && cached.providerEnvRevision !== options?.providerEnvRevision) {
     return true;
   }
   // Never probed, or a probe that completed but yielded no capabilities. The

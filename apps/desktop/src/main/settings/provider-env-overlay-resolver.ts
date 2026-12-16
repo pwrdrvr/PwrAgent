@@ -3,6 +3,7 @@ import type { ApiKeyRecord } from "@pwragent/shared/api-keys";
 import {
   evaluateProviderEnvKeyEligibility,
   mergeProviderEnv,
+  providerEnvSecretNameProblem,
   redactProviderEnvSecrets,
   type ProviderEnvOverlay,
 } from "@pwragent/shared/provider-env-overlays";
@@ -154,7 +155,10 @@ export async function resolveProviderEnvOverlay(
       continue;
     }
     const record = byId.get(entry.value.apiKeyId);
-    const problem = keyProblem(entry.name, record, overlay, now);
+    // A row saved before this rule, or written by hand, is refused here so
+    // the value never reaches a launch.
+    const exposed = providerEnvSecretNameProblem(backend, entry.name);
+    const problem = exposed ? `${entry.name}: ${exposed}` : keyProblem(entry.name, record, overlay, now);
     if (problem) {
       problems.push(problem);
       continue;

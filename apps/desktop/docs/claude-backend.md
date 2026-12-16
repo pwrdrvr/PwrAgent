@@ -65,15 +65,20 @@ resolution in
 - Rows are applied after `claudeEnvironment()`, so they may set
   `ANTHROPIC_AUTH_TOKEN` or `ANTHROPIC_API_KEY`, which it drops from the
   inherited environment. With a vault value present, the launch also sets
-  `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`. That scrub (checked on Claude Code
-  2.1.332) drops names it reads as credentials (`…TOKEN`, `…KEY`, `…PASS…`,
-  `…AUTH…`) but keeps `GITHUB_TOKEN` and other names such as `ROUTER_BEARER`,
-  so the turn's `CLAUDE_ENV_FILE` also unsets every vault row before the
-  operator's own env file and the thread's environment run. A turn refuses
-  to start when that file cannot be staged. Only Bash tool commands source
-  it: hooks and stdio MCP servers (in turns and in helper launches) still
-  inherit a vault row the scrub keeps. Windows launches stage no
-  `CLAUDE_ENV_FILE`, so there only the scrub applies.
+  `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`, which removes credentials from the
+  Bash commands, hooks and stdio MCP servers Claude Code starts, on every
+  platform. The scrub recognizes a credential by its name and keeps GitHub
+  tokens (`GITHUB_TOKEN`, `GH_TOKEN`, `GH_ENTERPRISE_TOKEN`,
+  `GITHUB_ENTERPRISE_TOKEN`) and names that don't look like one
+  (`ROUTER_BEARER`), so a Claude vault row must use a name it removes
+  (`providerEnvSecretNameProblem`): a credential word such as `…_TOKEN`,
+  `…_API_KEY`, `…SECRET…` or `…PASSWORD…`, or `ANTHROPIC_CUSTOM_HEADERS`.
+  Save refuses any other name. A row written by hand under one is refused by
+  the resolver, so a turn will not start and helpers get no rows. The
+  captured table is in the shared property test. On macOS and Linux the
+  turn's `CLAUDE_ENV_FILE` also unsets every vault row before the operator's
+  own env file and the thread's environment run, in case a Claude Code
+  version keeps one; a turn refuses to start when that file cannot be staged.
 - A turn refuses to start when a row's vault key cannot be used. Every other
   launch applies all rows or none: helper launches (discovery, titles, the
   slash-command probe), ACP capability probes, and the agent checks Settings
@@ -85,6 +90,10 @@ resolution in
   environment before its next turn, and a session holding background work
   keeps the old one until it relaunches. ACP folds the revision into the
   pooled process identity, so the next idle lookup replaces the process.
+  An ACP agent's cached capabilities record the revision they were probed
+  with (`providerEnvRevision`); a refresh under another revision probes
+  again, and Settings neither joins nor reuses a refresh that started under
+  other rows.
 - Values reach only the child's environment, never an ACP launch descriptor
   (stored with the agent record). Stderr tails and turn errors pass through
   `redactProviderEnvSecrets` before they are logged or shown.

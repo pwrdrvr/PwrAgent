@@ -140,3 +140,56 @@ it("recovers Gemini CLI after the consumer account is replaced", async () => {
   expect(recovery.record.backendId).toBe("acp:gemini");
   expect(recovery.record.lastDiscoveryError).toBeUndefined();
 });
+
+// Model of an ACP agent's cached capabilities across Settings saves of its
+// environment rows. Promise: whenever a non-forced refresh treats the cache
+// as fresh, the cache was probed with the rows saved now; a failed probe
+// never marks old capabilities as probed with new rows.
+it("re-probes capabilities after the agent's environment rows change", async () => {
+  const discover = vi.mocked(discoverAcpRuntimeCapabilities);
+  const now = 2_000_000_000_000;
+  type Op = { kind: "save"; revision: string | undefined } | { kind: "refresh"; succeeds: boolean };
+  const op: fc.Arbitrary<Op> = fc.oneof(
+    fc.record({ kind: fc.constant("save" as const), revision: fc.constantFrom(undefined, "rev-a", "rev-b") }),
+    fc.record({ kind: fc.constant("refresh" as const), succeeds: fc.boolean() }),
+  );
+  await fc.assert(fc.asyncProperty(fc.array(op, { minLength: 1, maxLength: 12, size: "max" }), async (ops) => {
+    let saved: string | undefined;
+    let record: AcpInstalledAgentRecord = {
+      ...managedAntigravity, backendId: "acp:gemini", registryId: "gemini", launchDescriptor: undefined,
+      runtimeCapabilities: { discoveredAt: now } as never, lastDiscoveredAt: now,
+    };
+    let probedWith: string | undefined;
+    for (const step of ops) {
+      if (step.kind === "save") {
+        saved = step.revision;
+        continue;
+      }
+      if (!shouldReprobeAcpCapabilities(record, record.version, now, { providerEnvRevision: saved })) {
+        expect({ ops, cached: probedWith }).toEqual({ ops, cached: saved });
+        continue;
+      }
+      discover.mockReset();
+      if (step.succeeds) discover.mockResolvedValueOnce({ runtimeCapabilities: { discoveredAt: now } as never });
+      else discover.mockRejectedValueOnce(new Error("ACP request timed out"));
+      record = (await probeAcpRuntimeCapabilities(record, os.tmpdir(), undefined, { providerEnvRevision: saved })).record;
+      if (step.succeeds) probedWith = saved;
+    }
+  }));
+});
+
+it("gives a managed Antigravity probe with other environment rows its own process", async () => {
+  const discover = vi.mocked(discoverAcpRuntimeCapabilities);
+  discover.mockReset();
+  const pending = Promise.withResolvers<Awaited<ReturnType<typeof discoverAcpRuntimeCapabilities>>>();
+  discover.mockReturnValue(pending.promise);
+  const before = refreshAcpRuntimeCapabilities(managedAntigravity, os.tmpdir(), undefined, { providerEnvRevision: "rev-a" });
+  const after = refreshAcpRuntimeCapabilities(managedAntigravity, os.tmpdir(), undefined, { providerEnvRevision: "rev-b" });
+  await Promise.resolve();
+  try {
+    expect(discover).toHaveBeenCalledTimes(2);
+  } finally {
+    pending.resolve({});
+    await Promise.all([before, after]);
+  }
+});

@@ -111,6 +111,11 @@ export type AcpInstalledAgentRecord = {
   capabilities?: AcpAgentCapabilities;
   runtimeCapabilities?: BackendAcpRuntimeCapabilities;
   lastDiscoveredAt?: number;
+  /**
+   * Revision of the agent's Settings environment rows that `runtimeCapabilities`
+   * were probed with (no values). A different revision makes them stale.
+   */
+  providerEnvRevision?: string;
   lastDiscoveryError?: string;
   lastError?: string;
   registryAgent?: AcpRegistryAgent;

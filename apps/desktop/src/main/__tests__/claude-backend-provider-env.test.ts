@@ -120,16 +120,15 @@ describe("Claude Settings environment", () => {
     }
   });
 
-  // Claude Code's own scrub (CLAUDE_CODE_SUBPROCESS_ENV_SCRUB, 2.1.332) keeps
-  // GITHUB_TOKEN and names it does not read as credentials, such as
-  // ROUTER_BEARER, in its commands' environment. The turn's CLAUDE_ENV_FILE,
-  // sourced before every command, unsets every vault row.
+  // Claude Code's scrub removes these from commands, hooks and MCP servers;
+  // the turn's CLAUDE_ENV_FILE, sourced before every Bash command, unsets
+  // them again in case a Claude Code version keeps one.
   it.skipIf(process.platform === "win32")("unsets every vault row for the commands Claude Code runs", async () => {
     const overlay: ProviderEnvOverlay = {
       env: [
         { name: "ANTHROPIC_BASE_URL", value: { kind: "literal", value: "https://llm.corp.example" } },
-        { name: "ROUTER_BEARER", value: { kind: "secretRef", apiKeyId: KEY.id } },
-        { name: "GITHUB_TOKEN", value: { kind: "secretRef", apiKeyId: KEY.id } },
+        { name: "ANTHROPIC_AUTH_TOKEN", value: { kind: "secretRef", apiKeyId: KEY.id } },
+        { name: "MY_GATEWAY_TOKEN", value: { kind: "secretRef", apiKeyId: KEY.id } },
       ],
       customModels: [],
     };
@@ -139,17 +138,43 @@ describe("Claude Settings environment", () => {
       await backend.startTurn({ threadId, input: [{ type: "text", text: "Go" }] });
       await settled.current.promise;
       const env = launches[0]!.env!;
-      expect({ router: env.ROUTER_BEARER, github: env.GITHUB_TOKEN }).toEqual({ router: SECRET, github: SECRET });
+      expect({ auth: env.ANTHROPIC_AUTH_TOKEN, gateway: env.MY_GATEWAY_TOKEN }).toEqual({ auth: SECRET, gateway: SECRET });
       const envFile = env.CLAUDE_ENV_FILE;
       expect(envFile).toBeTypeOf("string");
       // A command's shell inherits Claude Code's environment, then sources the file.
       const output = execFileSync("/bin/sh", ["-c", `. "$1"; env`, "sh", envFile!], {
         encoding: "utf8",
-        env: { PATH: "/usr/bin:/bin", ROUTER_BEARER: SECRET, GITHUB_TOKEN: SECRET, ANTHROPIC_BASE_URL: "https://llm.corp.example" },
+        env: { PATH: "/usr/bin:/bin", ANTHROPIC_AUTH_TOKEN: SECRET, MY_GATEWAY_TOKEN: SECRET, ANTHROPIC_BASE_URL: "https://llm.corp.example" },
       });
       expect(output).not.toContain(SECRET);
       expect(output).toContain("ANTHROPIC_BASE_URL=https://llm.corp.example");
       expect(readFileSync(envFile!, "utf8")).not.toContain(SECRET);
+    } finally {
+      await backend.close();
+    }
+  });
+
+  // Claude Code's scrub keeps GitHub tokens and names that don't read as
+  // credentials (ROUTER_BEARER) for its hooks and MCP servers, which never
+  // source CLAUDE_ENV_FILE. A row saved by hand under such a name refuses the
+  // turn and gives helpers no rows, on every platform.
+  it.each(["ROUTER_BEARER", "GITHUB_TOKEN"])("refuses a turn whose vault row %s Claude Code would pass on", async (name) => {
+    const overlay: ProviderEnvOverlay = {
+      env: [
+        { name: "ANTHROPIC_BASE_URL", value: { kind: "literal", value: "https://llm.corp.example" } },
+        { name, value: { kind: "secretRef", apiKeyId: KEY.id } },
+      ],
+      customModels: [],
+    };
+    const inspected: NodeJS.ProcessEnv[] = [];
+    const { backend, launches } = harness({ overlay: () => overlay, inspected });
+    try {
+      const { threadId } = await backend.startThread({ cwd: root, executionMode: "default" });
+      await expect(backend.startTurn({ threadId, input: [{ type: "text", text: "Go" }] }))
+        .rejects.toThrow(new RegExp(`Claude environment in Settings: ${name}: Claude Code passes`));
+      expect(launches).toHaveLength(0);
+      expect(inspected.length).toBeGreaterThan(0);
+      for (const env of inspected) expect({ base: env.ANTHROPIC_BASE_URL, value: env[name] }).toEqual({ base: undefined, value: undefined });
     } finally {
       await backend.close();
     }

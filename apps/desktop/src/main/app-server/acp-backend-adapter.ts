@@ -1933,6 +1933,7 @@ export class AcpBackendAdapter {
                     signal,
                     ...(this.resolveBaseEnv ? { resolveBaseEnv: this.resolveBaseEnv } : {}),
                     ...this.providerEnvTransportOptions(agent.backendId, false),
+                    providerEnvRevision: this.options.providerEnvRevision?.(agent.backendId),
                     ...(this.options.resolveOpenCodeRuntimeConfig
                       ? { resolveOpenCodeRuntimeConfig: this.recordOpenCodeRuntimeConfig }
                       : {}),
@@ -4775,6 +4776,7 @@ export class AcpBackendAdapter {
         runtimeCapabilities: capabilities,
         lastDiscoveredAt: probed.lastDiscoveredAt,
         lastDiscoveryError: probed.lastDiscoveryError,
+        providerEnvRevision: useCurrentCapabilities ? current.providerEnvRevision : probed.providerEnvRevision,
         updatedAt: Math.max(current.updatedAt, probed.updatedAt),
       });
       acpBackendAdapterLog.info("background_acp_capability_probe_completed", {
@@ -4917,6 +4919,9 @@ export class AcpBackendAdapter {
           : {}),
         ...(sameRuntime && cached?.lastDiscoveryError !== undefined
           ? { lastDiscoveryError: cached.lastDiscoveryError }
+          : {}),
+        ...(sameRuntime && cached?.providerEnvRevision !== undefined
+          ? { providerEnvRevision: cached.providerEnvRevision }
           : {}),
         // A PwrAgent-supplied Grok build follows the verified GitHub release
         // feed, so a cached vendor-updater result must not ride along with it.
