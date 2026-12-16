@@ -98,7 +98,8 @@ export class Session {
   private writing = false;
   private pending = 0;
   private paused = false;
-  private closed = false;
+  private closed?: E;
+  get closeCode() { return this.closed; }
   private ping?: number;
   private running = new Map<number, { task: AbortController; required: bigint }>();
   private dataTasks = new Map<bigint, AbortController>();
@@ -178,7 +179,7 @@ export class Session {
 
   close(code: E = E.ERR_PEER_DISCONNECTED) {
     if (this.closed) return;
-    this.closed = true;
+    this.closed = code;
     clearInterval(this.timer);
     this.client?.cancel();
     this.server?.cancel();

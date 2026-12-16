@@ -6,9 +6,10 @@ import { peerRow, readDelta, readPeer, type PeerDirectoryPublisher } from "@pwra
 import type { Session } from "@pwragent/federation/pwf3-transport/session";
 import type { Pwf3Frame } from "@pwragent/federation/pwf3/codec";
 import { applyPeerDirDelta, type DirectorySnapshot } from "@pwragent/owner-core/pwf3-peer-dir-delta";
-import { Pwf3CollectionId as Id, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
+import { Pwf3CollectionId as Id, WireErrorCode, type CollectionRead } from "@pwragent/shared/contracts/pwf3";
 import type { LiveCollections } from "../app-server/pwf3-live-collections";
 import type { NavigationQueryPool } from "../app-server/navigation-query-pool";
+import { NavigationQueryError } from "../app-server/navigation-query-store";
 
 // A publisher represents one visibility cohort. Share its immutable projection
 // across subscribers without altering any other bridge's owner providers.
@@ -30,12 +31,15 @@ export class Pwf3NavigationBridge {
   private unsubscribe?: () => void;
   directory?: DirectorySnapshot;
 
-  constructor(private readonly session: Session, private readonly pool: Pick<NavigationQueryPool, "readCollection">,
+  constructor(private readonly session: Session, private readonly pool: Pick<NavigationQueryPool, "readCollection" | "readPwf3">,
     private readonly owner: LiveCollections, nextId: () => number, private readonly publisher?: PeerDirectoryPublisher) {
     this.rpc = new CollectionRpc(nextId);
     this.events = new EventStream(session, async (request, signal) => {
-      const sources = await this.sources(request, signal);
-      return sources[request.collection_id](request.scope_params).seq;
+      if (!session.peer) throw new Error("Unauthenticated navigation");
+      return pool.readPwf3(session.peer, request, signal, async ({ signal: admitted }) => {
+        const sources = await this.sources(request, admitted);
+        return sources[request.collection_id](request.scope_params).seq;
+      });
     });
     if (publisher) {
       this.unsubscribe = publisher.subscribe(payload => {
@@ -54,6 +58,7 @@ export class Pwf3NavigationBridge {
   }
 
   dispose() {
+    this.rpc.close(this.session.closeCode);
     this.unsubscribe?.();
   }
 
@@ -93,10 +98,24 @@ export class Pwf3NavigationBridge {
       return true;
     }
     return this.rpc.handle(this.session, frame, signal, async (request, abort, page) => {
-      const sources = await this.sources(request, abort);
-      abort.throwIfAborted();
-      if (!this.session.peer) throw new Error("Unauthenticated navigation");
-      return this.pool.readCollection(request, sources, this.session.peer, page);
+      const peer = this.session.peer;
+      if (!peer) throw new Error("Unauthenticated navigation");
+      try {
+        const { result, encodedPage } = await this.pool.readPwf3(peer, request, abort, async ({ signal: admitted }) => {
+          const sources = await this.sources(request, admitted);
+          admitted.throwIfAborted();
+          let encodedPage: Uint8Array | undefined;
+          const result = this.pool.readCollection(request, sources, peer, bytes => { encodedPage = bytes; });
+          return { result, encodedPage };
+        });
+        if (encodedPage) page(encodedPage);
+        return result;
+      } catch (error) {
+        if (error instanceof NavigationQueryError && error.code === "navigation_busy") {
+          return { ok: false, error: { code: WireErrorCode.ERR_OVERLOADED_BUSY, retryable: true, retry_after_ms: 100 } };
+        }
+        throw error;
+      }
     });
   }
 

@@ -10,7 +10,7 @@ import { BlobBridge } from "./pwf3-blob-bridge";
 import type { CarrierConfig } from "./pwf3-carrier-host";
 import { Pwf3IdentityKeyStore } from "./pwf3-identity-key-store";
 
-const ceiling = 1n | 2n | 64n | 128n | 512n;
+const ceiling = 1n | 2n | 16n | 64n | 128n | 512n;
 type Settings = Pick<DesktopSettingsService, "readSecretStorageState" | "getOrCreateFederationIdentityKeyPair">;
 type Handler = Options["handle"];
 
@@ -153,7 +153,8 @@ export class ProductionPolicy {
           return Pwf3IdentityKeyStore.fromPem(id, pair.privateKeyPem);
         },
       },
-      features: 40n, profiles: new Map([[1, 1]]), scopes: ceiling, now: () => performance.now(),
+      features: 40n, profiles: new Map([[1, 1], [2, 1], [3, 1], [4, 1], [5, 1], [6, 1]]), scopes: ceiling,
+      now: () => performance.now(),
       pins,
       subscribePins: listener => {
         this.listeners.add(listener);

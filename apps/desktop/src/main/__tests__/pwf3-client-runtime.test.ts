@@ -2,6 +2,7 @@ import { generateKeyPairSync } from "node:crypto";
 import { expect, it, vi } from "vitest";
 import { generateFederationNoiseStaticKeyPair } from "../federation/federation-noise";
 import { DesktopFederationRuntime } from "../federation/federation-runtime";
+import type { ResumableBlobTransport } from "@pwragent/federation/federation-blob-sender";
 
 const mocks = vi.hoisted(() => ({
   meta: new Map<string, string>(),
@@ -103,4 +104,29 @@ it.each(["legacy", "force_legacy", "auto", "experimental_v3"])("checks %s before
   } finally {
     mocks.protocolMode = undefined;
   }
+});
+
+it.each([true, false])("binds a blob to its actual next hop (direct route: %s)", direct => {
+  const upstream = "gateway";
+  const target = "downstream";
+  const rpc = {};
+  const controller = new AbortController();
+  const runtime = new DesktopFederationRuntime() as unknown as {
+    resumableBlobTransport(target: { scope: "remote"; instanceId: string }): ResumableBlobTransport;
+  };
+  Object.assign(runtime, {
+    gatewayInstanceId: upstream, pwf3Session: { signal: controller.signal },
+    ensureLocalInstanceId: () => "dual",
+    router: { getConnection: (id: string) => direct && id === target ? {} : undefined },
+    nextHopPeerId: () => upstream,
+    rpcFor: () => rpc,
+    rpcByPeer: new Map([[target, rpc]]),
+    supportsResumableBlobs: () => true,
+    visiblePeers: () => [{ id: target, status: "connected" }],
+  });
+  const transport = runtime.resumableBlobTransport({ scope: "remote", instanceId: target });
+  const connection = transport.connection();
+  controller.abort();
+  expect(connection.didDisconnect()).toBe(!direct);
+  expect(transport.isConnected?.()).toBe(direct);
 });

@@ -1,5 +1,5 @@
 import {
-  Pwf3CoreFeature, WireErrorCode as E, type CollectionRead, type CollectionResponse, type Pwf3IpcResult,
+  Pwf3CoreFeature, WireErrorCode as E, wireRetryable, type CollectionRead, type CollectionResponse, type Pwf3IpcResult,
 } from "@pwragent/shared/contracts/pwf3";
 import { decodeCollectionResponse } from "../pwf3/budget-encoder";
 import { failure } from "../pwf3/cbor";
@@ -19,10 +19,18 @@ export type Read = (request: CollectionRead, signal: AbortSignal, page: (bytes: 
 // One client per session. The composition root shares the ID allocator with other RPC clients.
 export class CollectionRpc {
   private readonly pending = new Map<number, (result: Result) => void>();
+  private closed?: E;
 
   constructor(private readonly nextId: () => number) {}
 
+  close(code: E = E.ERR_PEER_DISCONNECTED) {
+    if (this.closed !== undefined) return;
+    this.closed = code;
+    for (const finish of this.pending.values()) finish(failure(code));
+  }
+
   read(session: Session, request: CollectionRead, budget: number, signal: AbortSignal): Promise<Result> {
+    if (this.closed !== undefined) return Promise.resolve(failure(this.closed));
     if (signal.aborted) return Promise.resolve(failure(E.ERR_CANCELLED));
     if (budget <= 0) return Promise.resolve(failure(E.ERR_DEADLINE_EXCEEDED));
     const id = this.nextId();
@@ -90,8 +98,9 @@ export class CollectionRpc {
       const revoked = denied(session, request.collection_id);
       if (revoked) result = failure(revoked);
     } catch (error) {
-      result = failure(error instanceof Error && "code" in error && error.code === E.ERR_SCOPE_DENIED
-        ? E.ERR_SCOPE_DENIED : request ? E.ERR_INTERNAL : E.ERR_INVALID_REQUEST);
+      const code = error instanceof Error && "code" in error && typeof error.code === "number"
+        && Object.hasOwn(wireRetryable, error.code) ? error.code as E : undefined;
+      result = failure(code ?? (request ? E.ERR_INTERNAL : E.ERR_INVALID_REQUEST));
     }
     if (!signal.aborted) {
       session.send({ lane: 2, streamId, flags: 0, frameType: result.ok ? 2 : 3,
