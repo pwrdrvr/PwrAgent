@@ -301,6 +301,155 @@ describe("OpenCode model options", () => {
   });
 });
 
+describe("OpenCode config resolution for image support", () => {
+  function openCodeAdapter(resolveOpenCodeRuntimeConfig: () => Promise<{ config: ReturnType<typeof openCodeConfig>; env: Record<string, string>; providerCount: number }>) {
+    const agent = {
+      backendId: "acp:opencode",
+      registryId: "opencode",
+      name: "OpenCode",
+      distributionKind: "local",
+      installStatus: "installed",
+      runtimeCapabilities: {
+        schemaVersion: 1,
+        status: "discovered",
+        checkedAt: 1,
+        models: { currentModelId: "flint/flint", availableModels: [{ id: "flint/flint", label: "Flint/Flint" }] },
+      },
+    } as unknown as AcpInstalledAgentRecord;
+    const session = {
+      backendId: "acp:opencode",
+      sessionId: "thread-flint",
+      title: "Flint",
+      createdAt: 1,
+      updatedAt: 1,
+      status: "idle",
+      acpRuntime: { currentModelId: "flint/flint" },
+    } as unknown as AcpSessionMetadata;
+    return new AcpBackendAdapter({
+      captureStores: [],
+      discoverLocalAcpAgents: async () => [],
+      acpAgentStore: { getInstalledAgent: () => agent, listInstalledAgents: () => [agent], upsertInstalledAgent: () => {} },
+      acpSessionStore: { getSession: () => session, listSessions: () => [session] },
+      emit: async () => {},
+      handleServerRequest: async () => ({}),
+      resolveOpenCodeRuntimeConfig,
+    });
+  }
+
+  it("resolves the config once when a turn, a steer and the model picker all need it", async () => {
+    const resolveOpenCodeRuntimeConfig = vi.fn(async () => ({ config: openCodeConfig(undefined), env: {}, providerCount: 1 }));
+    const adapter = openCodeAdapter(resolveOpenCodeRuntimeConfig);
+    try {
+      const [first, second] = await Promise.all([
+        adapter.resolveImageInput("acp:opencode", "thread-flint"),
+        adapter.resolveImageInput("acp:opencode", "thread-flint"),
+      ]);
+      expect([first, second]).toEqual(["unviewable", "unviewable"]);
+      expect(resolveOpenCodeRuntimeConfig).toHaveBeenCalledTimes(1);
+    } finally {
+      await adapter.close();
+    }
+  });
+
+  it("answers a steer from the config already recorded, without resolving it again", async () => {
+    let release: () => void = () => {};
+    const resolveOpenCodeRuntimeConfig = vi.fn(() => new Promise<{ config: ReturnType<typeof openCodeConfig>; env: Record<string, string>; providerCount: number }>((resolve) => {
+      release = () => resolve({ config: openCodeConfig(undefined), env: {}, providerCount: 1 });
+    }));
+    const adapter = openCodeAdapter(resolveOpenCodeRuntimeConfig);
+    try {
+      // Nothing recorded yet: a steer does not wait on a resolve.
+      await expect(adapter.resolveImageInput("acp:opencode", "thread-flint", undefined, { useRecordedConfig: true }))
+        .resolves.toBe("unknown");
+      const turn = adapter.resolveImageInput("acp:opencode", "thread-flint");
+      release();
+      await expect(turn).resolves.toBe("unviewable");
+      adapter.invalidateOpenCodeRuntimeConfig();
+      // The running OpenCode still has the recorded config until it is replaced.
+      await expect(adapter.resolveImageInput("acp:opencode", "thread-flint", undefined, { useRecordedConfig: true }))
+        .resolves.toBe("unviewable");
+      expect(resolveOpenCodeRuntimeConfig.mock.calls.length).toBeLessThanOrEqual(2);
+    } finally {
+      await adapter.close();
+    }
+  });
+
+  it("retries a failed background resolve after a minute instead of leaving the picker unmarked", async () => {
+    let now = 1_800_000_000_000;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    let fail = true;
+    const resolveOpenCodeRuntimeConfig = vi.fn(async () => {
+      if (fail) throw new Error("keychain locked");
+      return { config: openCodeConfig(undefined), env: {}, providerCount: 1 };
+    });
+    const adapter = openCodeAdapter(resolveOpenCodeRuntimeConfig);
+    const flintImage = () => adapter.getLaunchpadOptions("acp:opencode")?.models?.[0]?.supportsImage;
+    try {
+      expect(flintImage()).toBeUndefined();
+      await vi.waitFor(() => expect(resolveOpenCodeRuntimeConfig).toHaveBeenCalledTimes(1));
+      // Let the failed resolve settle before the clock moves.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(flintImage()).toBeUndefined();
+      expect(resolveOpenCodeRuntimeConfig).toHaveBeenCalledTimes(1);
+
+      fail = false;
+      now += 61_000;
+      expect(flintImage()).toBeUndefined();
+      await vi.waitFor(() => expect(flintImage()).toBe(false));
+      expect(resolveOpenCodeRuntimeConfig).toHaveBeenCalledTimes(2);
+    } finally {
+      clock.mockRestore();
+      await adapter.close();
+    }
+  });
+});
+
+describe("AcpBackendAdapter.resolveImageInput model choice", () => {
+  it("reads the model from the agent's model config option first, as the turn does", async () => {
+    const agent = {
+      backendId: "acp:opencode",
+      registryId: "opencode",
+      name: "OpenCode",
+      distributionKind: "local",
+      installStatus: "installed",
+      runtimeCapabilities: {
+        schemaVersion: 1,
+        status: "discovered",
+        checkedAt: 1,
+        configOptions: [{
+          id: "model_choice",
+          category: "model",
+          currentValue: "opencode/big-pickle",
+          values: [{ value: "flint/flint", label: "Flint" }, { value: "opencode/big-pickle", label: "Big Pickle" }],
+        }],
+      },
+    } as unknown as AcpInstalledAgentRecord;
+    const session = {
+      backendId: "acp:opencode",
+      sessionId: "thread-flint",
+      title: "Flint",
+      createdAt: 1,
+      updatedAt: 1,
+      status: "idle",
+      acpRuntime: { currentModelId: "opencode/big-pickle", configValues: { model_choice: "flint/flint" } },
+    } as unknown as AcpSessionMetadata;
+    const adapter = new AcpBackendAdapter({
+      captureStores: [],
+      discoverLocalAcpAgents: async () => [],
+      acpAgentStore: { getInstalledAgent: () => agent, listInstalledAgents: () => [agent], upsertInstalledAgent: () => {} },
+      acpSessionStore: { getSession: () => session, listSessions: () => [session] },
+      emit: async () => {},
+      handleServerRequest: async () => ({}),
+      resolveOpenCodeRuntimeConfig: async () => ({ config: openCodeConfig(undefined), env: {}, providerCount: 1 }),
+    });
+    try {
+      await expect(adapter.resolveImageInput("acp:opencode", "thread-flint")).resolves.toBe("unviewable");
+    } finally {
+      await adapter.close();
+    }
+  });
+});
+
 describe("parseAcpImageLine", () => {
   it.each([
     ["[Local image: shot.png]", "shot.png"],

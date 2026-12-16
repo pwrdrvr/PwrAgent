@@ -78,12 +78,20 @@ const DENY_CANCELLED = process.argv.includes("--deny-cancelled");
 // given (the note stands in for PwrAgent's attachment placeholder).
 const IMAGE_PATH = flag("image");
 const IMAGE_NOTE = flag("image-note");
+const IMAGE_MIME_TYPES = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp" };
+const IMAGE_MIME_TYPE = IMAGE_PATH
+  ? IMAGE_MIME_TYPES[IMAGE_PATH.split(".").pop()?.toLowerCase() ?? ""]
+  : undefined;
+if (IMAGE_PATH && !IMAGE_MIME_TYPE) {
+  process.stderr.write("--image needs a .png, .jpg, .jpeg, .gif or .webp file\n");
+  process.exit(2);
+}
 const IMAGE_BLOCKS = IMAGE_PATH
   ? [
       ...(IMAGE_NOTE ? [{ type: "text", text: IMAGE_NOTE }] : []),
       {
         type: "image",
-        mimeType: /\.jpe?g$/iu.test(IMAGE_PATH) ? "image/jpeg" : "image/png",
+        mimeType: IMAGE_MIME_TYPE,
         data: readFileSync(IMAGE_PATH).toString("base64"),
       },
     ]

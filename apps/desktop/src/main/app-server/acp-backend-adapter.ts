@@ -232,6 +232,8 @@ export type { AcpSessionMetadata };
 export { ACP_LIVE_HANDOFF_UNSUPPORTED_ERROR, acpSessionHasConversationHistory };
 
 const acpBackendAdapterLog = getMainLogger("pwragent:acp-backend-adapter");
+/** How long a failed OpenCode config resolve waits before the model picker tries again. */
+const OPENCODE_CONFIG_RETRY_MS = 60_000;
 const ACP_PROVIDER_STATUS_CACHE_TTL_MS = 60_000;
 const ANTIGRAVITY_CATALOG_REPROBE_INTERVAL_MS = 5 * 60_000;
 const ANTIGRAVITY_CATALOG_REPROBE_TIMEOUT_MS = 2 * 60_000;
@@ -1854,7 +1856,11 @@ export class AcpBackendAdapter {
   private openCodeConfigGeneration = 0;
   /** The config last resolved for OpenCode, for the generation it was resolved in. */
   private openCodeLaunchConfig?: { generation: number; config: OpenCodeConfigDocument | undefined };
-  /** The config generation a background resolve last started for. */
+  /** The resolve in flight for the image decision, shared by every caller of its generation. */
+  private openCodeConfigResolve?: { generation: number; promise: Promise<void> };
+  /** When the last shared resolve failed, so a background refresh can retry after a pause. */
+  private openCodeConfigFailure?: { generation: number; at: number };
+  /** The config generation whose resolve will tell windows to read the model options again. */
   private openCodeConfigRefreshGeneration?: number;
 
   /**
@@ -2919,25 +2925,35 @@ export class AcpBackendAdapter {
     backend: AcpBackendId,
     threadId: string,
     model?: string,
+    options?: {
+      /**
+       * Use the config last recorded and never wait for a resolve. A steer
+       * goes to the OpenCode process already running, which keeps the config
+       * it was launched with until it is replaced.
+       */
+      useRecordedConfig?: boolean;
+    },
   ): Promise<AcpImageInput> {
     const agent = this.getInstalledAgent(backend);
+    const session = this.getSession(backend, threadId);
+    // The same order `startAcpTurnLocked` reads the session's model in.
+    const modelOptionId = findAcpModelConfigOption(agent?.runtimeCapabilities)?.id;
+    const configuredModel = modelOptionId ? session?.acpRuntime?.configValues?.[modelOptionId] : undefined;
     const targetModel = model?.trim()
-      || (agent ? selectedAcpModel(agent, this.getSession(backend, threadId)) : undefined);
+      || (typeof configuredModel === "string" ? configuredModel.trim() : "")
+      || (agent ? selectedAcpModel(agent, session) : undefined);
     const modelOption = targetModel
       ? this.getLaunchpadOptions(backend)?.models?.find((option) => option.id === targetModel)
       : undefined;
     let openCodeConfig: OpenCodeConfigDocument | undefined;
     if (backend === "acp:opencode" && targetModel && this.options.resolveOpenCodeRuntimeConfig) {
-      if (this.openCodeLaunchConfig?.generation !== this.openCodeConfigGeneration) {
-        await this.recordOpenCodeRuntimeConfig().catch((error: unknown) => {
-          acpBackendAdapterLog.warn("could not resolve OpenCode provider config for image input", {
-            error: error instanceof Error ? error.message : String(error),
-          });
-          return undefined;
-        });
-      }
-      if (this.openCodeLaunchConfig?.generation === this.openCodeConfigGeneration) {
-        openCodeConfig = this.openCodeLaunchConfig.config;
+      if (options?.useRecordedConfig) {
+        openCodeConfig = this.openCodeLaunchConfig?.config;
+      } else {
+        await this.ensureOpenCodeLaunchConfig();
+        if (this.openCodeLaunchConfig?.generation === this.openCodeConfigGeneration) {
+          openCodeConfig = this.openCodeLaunchConfig.config;
+        }
       }
     }
     return resolveAcpImageInput({
@@ -3025,11 +3041,20 @@ export class AcpBackendAdapter {
   }
 
   private refreshOpenCodeLaunchConfigInBackground(backend: AcpBackendId, generation: number): void {
-    // One attempt per config generation: a failed resolve is not retried
-    // until Settings changes the config again.
-    if (!this.options.resolveOpenCodeRuntimeConfig || this.openCodeConfigRefreshGeneration === generation) return;
+    if (!this.options.resolveOpenCodeRuntimeConfig) return;
+    const failure = this.openCodeConfigFailure?.generation === generation ? this.openCodeConfigFailure : undefined;
+    // One refresh per generation, retried once a failed resolve is a
+    // minute old so a passing keychain or network error does not leave the
+    // options unmarked until Settings changes.
+    if (
+      this.openCodeConfigRefreshGeneration === generation
+      && (!failure || Date.now() - failure.at < OPENCODE_CONFIG_RETRY_MS)
+    ) {
+      return;
+    }
     this.openCodeConfigRefreshGeneration = generation;
-    void this.recordOpenCodeRuntimeConfig()
+    this.openCodeConfigFailure = undefined;
+    void this.ensureOpenCodeLaunchConfig()
       .then(async () => {
         if (this.closed || this.openCodeLaunchConfig?.generation !== generation) return;
         await this.emit({
@@ -3038,10 +3063,34 @@ export class AcpBackendAdapter {
         });
       })
       .catch((error: unknown) => {
-        acpBackendAdapterLog.warn("could not resolve OpenCode provider config for model image support", {
+        acpBackendAdapterLog.debug("opencode_image_support_refresh_unreported", {
           error: error instanceof Error ? error.message : String(error),
         });
       });
+  }
+
+  /**
+   * Records the current generation's OpenCode config. Concurrent callers of
+   * one generation share a single resolve, which reads the keychain, the
+   * provider catalogs and local servers. Never rejects.
+   */
+  private ensureOpenCodeLaunchConfig(): Promise<void> {
+    const generation = this.openCodeConfigGeneration;
+    if (this.openCodeLaunchConfig?.generation === generation) return Promise.resolve();
+    if (this.openCodeConfigResolve?.generation === generation) return this.openCodeConfigResolve.promise;
+    const promise = this.recordOpenCodeRuntimeConfig().then(
+      () => undefined,
+      (error: unknown) => {
+        this.openCodeConfigFailure = { generation, at: Date.now() };
+        acpBackendAdapterLog.warn("could not resolve OpenCode provider config for image support", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      },
+    ).finally(() => {
+      if (this.openCodeConfigResolve?.promise === promise) this.openCodeConfigResolve = undefined;
+    });
+    this.openCodeConfigResolve = { generation, promise };
+    return promise;
   }
 
   async readReplay(

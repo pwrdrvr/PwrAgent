@@ -8359,11 +8359,12 @@ export class DesktopBackendRegistry {
     threadId: string,
     input: readonly AppServerTurnInputItem[],
     model?: string,
+    options?: { useRecordedConfig?: boolean },
   ): Promise<AcpImageInput | undefined> {
     if (!input.some((item) => item.type === "image" || item.type === "localImage")) {
       return undefined;
     }
-    return await this.acpBackend.resolveImageInput(backend, threadId, model);
+    return await this.acpBackend.resolveImageInput(backend, threadId, model, options);
   }
 
   private async startAcpTurnLocked(
@@ -18079,7 +18080,7 @@ export class DesktopBackendRegistry {
     const promptPayload = await inputToAcpPrompt(input, {
       owner: { backend: acpBackend, threadId: params.threadId },
       privateStorageRoots: this.localFilePrivateStorageRoots,
-      imageInput: await this.resolveAcpImageInput(acpBackend, params.threadId, input),
+      imageInput: await this.resolveAcpImageInput(acpBackend, params.threadId, input, undefined, { useRecordedConfig: true }),
     });
     if (!promptPayload) {
       throw new Error("ACP steering requires text or image input");
