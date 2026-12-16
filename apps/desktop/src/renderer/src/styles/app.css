@@ -78523,6 +78523,70 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   border-color: var(--accent);
 }
 
+/* Near duplicates consolidation keeps for the operator to merge by hand.
+   File names wrap rather than truncate: the operator compares them. */
+.agent-memory-plan__similar {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.agent-memory-plan__subheading {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.agent-memory-plan__similar-file {
+  min-width: 0;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.4;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+.agent-memory-plan__open {
+  display: inline;
+  padding: 0;
+  border: 0;
+  border-radius: 2px;
+  background: none;
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-color: var(--accent-underline);
+  text-underline-offset: 2px;
+}
+
+.agent-memory-plan__open:hover:not(:disabled) {
+  text-decoration-color: var(--accent);
+}
+
+.agent-memory-plan__open:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.agent-memory-plan__open:disabled {
+  color: var(--text-secondary);
+  cursor: default;
+  text-decoration-color: var(--border-strong);
+}
+
+/* Undo replaces what consolidation committed, so it asks first. */
+.agent-memory-editor__confirm {
+  display: grid;
+  gap: 4px;
+  padding-left: 10px;
+  border-left: 2px solid var(--danger-border);
+}
+
+.agent-memory-editor__confirm .agent-memory-editor__stale-title {
+  color: var(--text-primary);
+}
+
 .agent-memory-editor__notice {
   color: var(--success-text);
 }

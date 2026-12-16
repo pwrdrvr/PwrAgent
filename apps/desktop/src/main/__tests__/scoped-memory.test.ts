@@ -1,4 +1,5 @@
-import { mkdtemp, mkdir, readFile, readdir, rm, symlink } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
+import fc from "fast-check";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -40,7 +41,7 @@ it("rejects forged identifiers, parent escapes and linked files on both reads an
 });
 
 it("rejects secret writes, keeps scopes separate, previews without writes and rejects stale apply", async () => {
-  const write = { action: "write_index", content: "One\none." };
+  const write = { action: "write_index", content: "One\nOne" };
   const preview = { action: "consolidate", dryRun: true };
   const read = { action: "read_index" };
   await expect(store.access(role, { ...write, content: "Bearer never-save-this" }, authorize)).rejects.toThrow();
@@ -158,4 +159,117 @@ it("keeps delimiter-like note content inside one note", async () => {
   await store.access(role, { action: "write_note", noteId: "one", content }, authorize);
   expect(await store.access(role, { action: "list" }, authorize)).toEqual({ noteIds: ["one"] });
   expect(await store.access(role, { action: "read_note", noteId: "one" }, authorize)).toMatchObject({ content });
+});
+
+const memoryFile = () => path.join(root, "roles", "lead", "memory", "index.md");
+const previewArgs = { action: "consolidate", dryRun: true };
+const applyArgs = { ...previewArgs, dryRun: false };
+async function run(input: unknown) {
+  const result = await store.access(role, input, authorize);
+  if (!("revision" in result)) throw Error("Missing document");
+  return result;
+}
+
+it("requires a preview even for direct agent writes and refuses escaped snapshot parents", async () => {
+  await run({ action: "write_index", content: "A\nA" });
+  await expect(run(applyArgs)).rejects.toThrow(/revision/);
+  const { revision } = await run(previewArgs);
+  await symlink(root, path.join(path.dirname(memoryFile()), "snapshots"), "dir");
+  await expect(run({ ...applyArgs, revision })).rejects.toThrow();
+  expect((await run({ action: "read_index" })).content).toBe("A\nA");
+});
+
+it("coalesces hits across reads, persists on drain and counts only actual scope matches", async () => {
+  await run({ action: "write_note", noteId: "target", content: "Deploy Neptune" });
+  const before = await readFile(memoryFile());
+  const read = { action: "read_note", noteId: "target" };
+  for (let i = 0; i < 10; i++) await run(read);
+  expect((await run({ action: "recall", query: "Neptune" })).content).toContain("Deploy Neptune");
+  expect((await run({ action: "recall", query: "unrelated" })).content).toBe("");
+  expect(await readFile(memoryFile())).toEqual(before);
+  await store.drainMutations();
+  store = new ScopedMemoryStore(root);
+  expect((await run(read)).usage).toMatchObject({ readCount: 11, recallCount: 1 });
+  await store.drainMutations();
+});
+
+it("restores exact preimages with usage, delimiters and Unicode, and rejects stale undo", async () => {
+  await fc.assert(fc.asyncProperty(fc.constantFrom("α", "🪶", "<!-- archive 0 4 -->", "one\r\ntwo"), async (content) => {
+    await run({ action: "write_index", content: "A\nA" });
+    await run({ action: "write_note", noteId: "a", content });
+    await run({ action: "write_note", noteId: "b", content });
+    await run({ action: "read_note", noteId: "a" });
+    await store.drainMutations();
+    const before = await readFile(memoryFile());
+    const { revision } = await run(previewArgs);
+    const applied = await run({ ...applyArgs, revision });
+    expect(applied.undoRevision).toBeTruthy();
+    expect((await run({ action: "read_index" })).undoRevision).toBe(applied.undoRevision);
+    const undo = { action: "rollback", revision: applied.undoRevision };
+    await run(undo);
+    expect(await readFile(memoryFile())).toEqual(before);
+    await expect(run(undo)).rejects.toThrow(/changed/);
+  }), { numRuns: 4 });
+});
+
+it("binds undo to the scope and post-image, validates every backup and caps the ring", async () => {
+  const dir = path.join(path.dirname(memoryFile()), "snapshots");
+  for (let i = 0; i < 5; i++) {
+    await run({ action: "write_index", content: i + "\n" + i });
+    const { revision } = await run(previewArgs);
+    const { undoRevision } = await run({ ...applyArgs, revision });
+    const restore = { action: "rollback", revision: undoRevision };
+    await expect(store.access({ ...role, scope: "project" }, restore, authorize)).rejects.toThrow(/changed/);
+    await expect(run({ ...restore, revision: "f".repeat(64) })).rejects.toMatchObject({ code: "conflict" });
+    await run({ action: "write_note", noteId: "edited", content: String(i) });
+    await expect(run(restore)).rejects.toThrow(/changed/);
+  }
+  expect((await readdir(dir)).sort()).toEqual(["0.md", "1.md", "2.md"]);
+  await run({ action: "write_index", content: "last\nlast" });
+  const { undoRevision } = await run({ ...applyArgs, revision: (await run(previewArgs)).revision });
+  const rollback = { action: "rollback", revision: undoRevision };
+  await rename(dir, dir + "-saved");
+  await expect(run(rollback)).rejects.toThrow("Missing memory snapshot.");
+  expect(await readdir(path.dirname(dir))).not.toContain("snapshots");
+  await rename(dir + "-saved", dir);
+  const file = path.join(dir, "2.md");
+  const current = await readFile(memoryFile());
+  await rm(file);
+  await symlink(memoryFile(), file);
+  await expect(run(rollback)).rejects.toThrow();
+  await rm(file);
+  await writeFile(file, "tampered");
+  await expect(run(rollback)).rejects.toThrow(/snapshot/);
+  expect(await readFile(memoryFile())).toEqual(current);
+});
+
+it("rejects untrusted scope, paths and provider grants for recall or restore", async () => {
+  for (const op of [{ action: "recall", query: "deploy" }, { action: "rollback", revision: "0".repeat(64) }]) {
+    for (const field of ["allowExternal", "path", "key", "scope", "projectKey", "snapshot"]) {
+      await expect(run({ ...op, [field]: true })).rejects.toThrow(/query|revision/);
+    }
+  }
+  await expect(run({ action: "recall", query: "🦊".repeat(1025) })).rejects.toThrow(/query/);
+});
+
+it("protects recently consulted decisions from a pending archival plan and never backs up secrets", async () => {
+  const clock = vi.spyOn(Date, "now").mockReturnValue(1);
+  try {
+    await run({ action: "write_note", noteId: "old", content: "decision" });
+    clock.mockReturnValue(100 * 86400000);
+    const old = await run(previewArgs);
+    expect(old.plan?.changes[0]?.reason).toBe("archived");
+    await run({ action: "read_note", noteId: "old" });
+    await expect(run({ ...applyArgs, revision: old.revision })).rejects.toThrow(/changed/);
+    expect((await run(previewArgs)).plan?.changes).toHaveLength(0);
+    await store.drainMutations();
+    const value = "Bearer forbidden";
+    await writeFile(memoryFile(), "<!-- index 0 " + value.length + " -->\n" + value + "\n<!-- archive 0 0 -->\n\n");
+    const redacted = await run(previewArgs);
+    expect(redacted.content).toBe("[redacted]");
+    await expect(run({ ...applyArgs, revision: redacted.revision })).rejects.toThrow(/secrets/);
+    expect(await readdir(path.dirname(memoryFile()))).toEqual(["index.md"]);
+  } finally {
+    clock.mockRestore();
+  }
 });

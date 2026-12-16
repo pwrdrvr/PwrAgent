@@ -82,6 +82,9 @@ const STATES: readonly State[] = [
       const plan = agent(page).getByRole("region", { name: "Consolidation" });
       await plan.getByRole("button", { name: "Preview", exact: true }).click();
       await expect(plan.getByText("4 files would change")).toBeVisible();
+      // Near duplicates stay; the operator opens them to merge by hand.
+      await expect(plan.getByRole("list", { name: "Similar notes kept" }).getByRole("listitem")).toHaveCount(2);
+      await expect(plan.getByRole("button", { name: "Open note-release-steps.md", exact: true })).toBeEnabled();
       await plan.getByRole("button", { name: "Show new index", exact: true }).click();
       await expect(plan.getByLabel("Index after consolidation")).toBeVisible();
     },
@@ -91,6 +94,24 @@ const STATES: readonly State[] = [
     enter: async (page) => {
       await agent(page).getByRole("region", { name: "Consolidation" }).getByRole("button", { name: "Apply", exact: true }).click();
       await expect(agent(page).getByText("Consolidated 4 files.")).toBeVisible();
+      await expect(agent(page).getByRole("button", { name: "Undo last consolidation", exact: true })).toBeEnabled();
+    },
+  },
+  {
+    name: "08-project-undo-confirm",
+    enter: async (page) => {
+      await agent(page).getByRole("button", { name: "Undo last consolidation", exact: true }).click();
+      await expect(agent(page).getByRole("group", { name: "Undo the last consolidation?" })).toBeVisible();
+    },
+  },
+  {
+    name: "09-project-restored",
+    enter: async (page) => {
+      await agent(page).getByRole("group", { name: "Undo the last consolidation?" })
+        .getByRole("button", { name: "Restore", exact: true }).click();
+      await expect(agent(page).getByText("Restored memory from before the last consolidation.")).toBeVisible();
+      await expect(agent(page).getByRole("textbox", { name: "Index", exact: true })).toHaveValue(/release-steps/);
+      await expect(agent(page).getByRole("button", { name: "Undo last consolidation", exact: true })).toHaveCount(0);
     },
   },
 ];

@@ -334,24 +334,47 @@ a digest of the definition ID to separate same-named project overrides on
 case-insensitive disks. The first section holds the index. Length-delimited
 note and archive sections follow it so a rename can apply a plan atomically.
 Edit through **Thread info → Agent → Memory** to preserve the section lengths.
-The prompt reads only the first section. When shared memory is present,
-the complete encoded block fits in 8 KiB, reserving half the payload for
-thread memory and a quarter each for role and project memory. Read the
-full indexes with `agent_memory` on demand.
+At dispatch, each backend includes task-specific excerpts from the current
+role and project alongside the private index. The complete encoded block
+fits in 8 KiB, reserving half the payload for thread memory and a quarter
+each for role and project memory. Threads without shared content retain the
+original private envelope.
+
+Use `agent_memory` with `{"scope":"project","action":"recall","query":"release staging"}`
+to search one authorized scope. The owner ranks index lines and notes with
+BM25, exact identifiers, recency, consultation frequency and pinned status.
+Read the full note with `read_note`. Dispatch and default search run offline.
+Only explicit search accepts an owner-injected local embedding service.
+The owner pins one space ID for the query and its bounded candidate batch,
+discards vectors after ranking and keeps lexical matches on failure.
+
+The optional usage section stores counts and last timestamps for note reads
+and selected excerpts. It contains no query text. Listing and previewing
+never count as use. The owner batches hits for up to 30 seconds, folds them
+into the next edit and flushes pending batches on shutdown. A crash can
+lose recent hits. Replacing a note resets its counters.
 
 An assigned tool allowlist must include `agent_memory`. Agent writes to
 shared memory require Full Access. The operator can protect a note by putting
 `<!-- pinned -->` or `<!-- locked -->` on its first line. The same markers
 protect individual index lines. Writes containing recognized credentials
-are rejected. Consolidation redacts recognized credentials before compaction,
-including in protected text.
+are rejected. The owner redacts credentials from reads and previews. If a
+file edited outside the app contains a credential, remove it before applying
+a plan. The owner refuses to preserve a secret in an undo snapshot.
 
 The built-in `memory-consolidate` script defaults to
-`{"scope":"project","dryRun":true}`. A preview returns a revision and file
-changes. Pass that revision and `"dryRun":false` to apply exactly the
-previewed plan. Unattended runs can apply the current plan without a revision.
-The owner merges case, spacing and trailing punctuation variants, preferring
-protected notes and then newer notes. Unprotected notes expire 90 days after
-the last edit. Their first lines become summaries in a rolling 16 KiB archive.
+`{"scope":"project","dryRun":true}`. A preview returns a revision, proposed
+changes and similar entries for review. Applying a plan always requires
+its revision and `"dryRun":false`. Only identical content after line-ending
+normalization merges automatically. Case, spacing and punctuation variants
+remain available for review. Unprotected notes with fewer than three
+consultations expire 90 days after the latest edit, read or retrieval.
+Their first lines become summaries in a rolling 16 KiB archive.
+
+Before replacing the current file, the owner writes the full previous state
+to one of three private slots under `memory/snapshots/`. Use **Undo last
+consolidation** or send `rollback` with the returned `undoRevision` as
+`revision` to restore the index, notes, archive and usage. Later edits
+invalidate undo. An expired or altered backup cannot be restored.
 The script calls no model and creates no thread. It skips the script history
 journal so the plan stays out of SQLite.

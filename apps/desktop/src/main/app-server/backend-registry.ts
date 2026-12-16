@@ -6231,7 +6231,7 @@ export class DesktopBackendRegistry {
     };
   }
 
-  private async readAgentMemoryContext(owner: { backend: AppServerBackendKind; threadId: string }): Promise<string | undefined> {
+  private async readAgentMemoryContext(owner: { backend: AppServerBackendKind; threadId: string }, task?: string): Promise<string | undefined> {
     try {
       const result = await this.accessAgentMemory(owner, { action: "read_index" });
       if (!("content" in result)) return;
@@ -6242,8 +6242,9 @@ export class DesktopBackendRegistry {
       const index = async (scope: SharedMemoryScope) => {
         const key = scopes?.[scope];
         if (!key) return;
-        const doc = await this.scopedMemory.access({ scope, key }, { action: "read_index" },
-          () => this.requireMemoryAgent(owner)).catch(() => undefined);
+        const operation = task?.trim() ? { action: "recall", query: task.slice(0, 1024) } : { action: "read_index" };
+        const doc = await this.scopedMemory.access({ scope, key }, operation,
+          () => this.requireMemoryAgent(owner), false, true).catch(() => undefined);
         return doc && "content" in doc ? doc.content : undefined;
       };
       const [role, project] = await Promise.all([index("role"), index("project")]);
@@ -8778,7 +8779,7 @@ export class DesktopBackendRegistry {
         // ACP has no instruction field. The client sends these ahead of the
         // prompt when the agent session has not been sent this text.
         agentInstructions: providerDeliveredAgentInstructions(overlay?.agent) ?? "",
-        ...(overlay?.agent ? { readAgentMemory: () => this.readAgentMemoryContext(params) } : {}),
+        ...(overlay?.agent ? { readAgentMemory: () => this.readAgentMemoryContext(params, extractFirstMeaningfulTextInput(params.input)) } : {}),
         ...(params.isCompactCommand ? { isCompactCommand: true } : {}),
       });
     } catch (error) {
@@ -16239,7 +16240,7 @@ export class DesktopBackendRegistry {
             tokenMiserConfig,
             supplement ? buildCodexAgentToolsMcpConfig(supplement) : undefined,
           );
-          const agentMemoryContext = await this.readAgentMemoryContext(params);
+          const agentMemoryContext = await this.readAgentMemoryContext(params, extractFirstMeaningfulTextInput(params.input));
           const generalOrientation = await this.codexCapabilityOrientation(params, overlay, dynamicTools, client);
           if (!overlay?.codexAgentToolsMcp) {
             const declared = dynamicTools ? checkoutDeclarations(dynamicTools) : frozenCheckoutDeclarations(overlay);

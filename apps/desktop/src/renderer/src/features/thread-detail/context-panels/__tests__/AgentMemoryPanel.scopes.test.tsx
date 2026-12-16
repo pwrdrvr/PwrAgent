@@ -32,6 +32,10 @@ function createStore(override?: Handler) {
         store.index = operation.content;
         store.revision = `${scope}-${Number(store.revision.split("-")[1]) + 1}`;
         return { content: store.index, revision: store.revision, exists: true };
+      case "delete_note":
+        delete store.notes[operation.noteId];
+        store.revision = `${scope}-${Number(store.revision.split("-")[1]) + 1}`;
+        return { content: "", revision: store.revision, exists: false };
       default:
         throw new Error(`Unexpected ${operation.action}`);
     }
@@ -309,4 +313,180 @@ it("reads a pinned or locked marker only where the owner's consolidation honours
   expect(readAgentMemoryNoteMarker("\n<!-- locked -->\nbody")).toBe("locked");
   expect(readAgentMemoryNoteMarker("body\n<!-- pinned -->")).toBeUndefined();
   expect(readAgentMemoryNoteMarker("<!-- pinned: release -->\nbody")).toBeUndefined();
+});
+
+const SUGGESTIONS: AgentMemoryResult = {
+  content: "Role index",
+  revision: "role-1",
+  exists: true,
+  plan: {
+    applied: false,
+    changes: [],
+    suggestions: [
+      { file: "note-deploy-steps.md", similarTo: "note-release-steps.md" },
+      { file: "index.md:3", similarTo: "index.md:5" },
+    ],
+  },
+};
+
+it("lists similar notes kept by consolidation for review even when nothing would change", async () => {
+  const store = createStore((operation) => operation.action === "consolidate" ? SUGGESTIONS : undefined);
+  await openMemory(store);
+  await switchScope("Role");
+  await screen.findByDisplayValue("Role index");
+  const plan = screen.getByRole("region", { name: "Consolidation" });
+  fireEvent.click(within(plan).getByRole("button", { name: "Preview" }));
+
+  const similar = await within(plan).findByRole("list", { name: "Similar notes kept" });
+  expect(within(plan).getByText("Nothing would change automatically.")).toBeTruthy();
+  expect(within(similar).getAllByRole("listitem").map((item) => item.textContent)).toEqual([
+    "note-deploy-steps.md is similar to note-release-steps.md",
+    "index.md:3 is similar to index.md:5",
+  ]);
+  expect(within(plan).queryByRole("list", { name: "Planned changes" })).toBeNull();
+  expect((within(plan).getByRole("button", { name: "Apply" }) as HTMLButtonElement).disabled).toBe(true);
+
+  // A suggestion opens the note it names, keeping the preview up for the next comparison.
+  fireEvent.click(within(similar).getByRole("button", { name: "Open note-deploy-steps.md" }));
+  await waitFor(() => expect((screen.getByRole("textbox", { name: "deploy-steps" }) as HTMLTextAreaElement).value)
+    .toBe("<!-- pinned -->\nTag, then publish."));
+  expect(within(plan).getByRole("list", { name: "Similar notes kept" })).toBeTruthy();
+  // The index entry reopens the index; a note the store does not list has no button.
+  expect(within(similar).queryByRole("button", { name: "Open note-release-steps.md" })).toBeNull();
+  fireEvent.click(within(similar).getByRole("button", { name: "Open index.md:3" }));
+  await screen.findByRole("textbox", { name: "Index" });
+  expect(store.access.mock.calls.some(([operation]) => operation.action === "consolidate" && !operation.dryRun)).toBe(false);
+});
+
+function undoStore(options: { conflict?: boolean } = {}) {
+  // A hoisted function sees PLAN's declared union, not the document it was initialized with.
+  const planned = PLAN as Extract<AgentMemoryResult, { revision: string }>;
+  let undo: string | undefined;
+  const store = createStore((operation, scope) => {
+    if (scope !== "role") return undefined;
+    // Any saved edit or delete leaves nothing to undo; the store answers without an undo revision.
+    if (operation.action === "write_index" || operation.action === "delete_note") undo = undefined;
+    if (operation.action === "read_index" && undo) {
+      return { content: store.files.role.index, revision: store.files.role.revision, exists: true, undoRevision: undo };
+    }
+    if (operation.action === "consolidate") {
+      if (operation.dryRun) return PLAN;
+      undo = "undo-role-7";
+      store.files.role.index = "Consolidated role index";
+      store.files.role.revision = "role-snapshot-8";
+      delete store.files.role.notes["deploy-steps"];
+      store.files.role.notes.handoff = "Hand off to the next captain.";
+      return { content: store.files.role.index, revision: "role-snapshot-8", exists: true, undoRevision: undo,
+        plan: { ...planned.plan!, applied: true } };
+    }
+    if (operation.action === "rollback") {
+      if (options.conflict) {
+        undo = undefined;
+        throw new Error(CONFLICT);
+      }
+      undo = undefined;
+      store.files.role.index = "Role index";
+      store.files.role.revision = "role-9";
+      store.files.role.notes["deploy-steps"] = "<!-- pinned -->\nTag, then publish.";
+      return { content: "Role index", revision: "role-9", exists: true };
+    }
+    return undefined;
+  });
+  return store;
+}
+
+async function applyRolePlan(store: ReturnType<typeof createStore>) {
+  await openMemory(store);
+  await switchScope("Role");
+  await screen.findByDisplayValue("Role index");
+  const plan = screen.getByRole("region", { name: "Consolidation" });
+  fireEvent.click(within(plan).getByRole("button", { name: "Preview" }));
+  fireEvent.click(await within(plan).findByRole("button", { name: "Apply" }));
+  await screen.findByText("Consolidated 2 files.");
+  return plan;
+}
+
+it("undoes the last consolidation only after confirmation and refreshes the note list", async () => {
+  const store = undoStore();
+  const plan = await applyRolePlan(store);
+  const rollbacks = () => store.access.mock.calls.filter(([operation]) => operation.action === "rollback");
+
+  const undo = within(plan).getByRole("button", { name: "Undo last consolidation" }) as HTMLButtonElement;
+  fireEvent.change(screen.getByRole("textbox", { name: "Index" }), { target: { value: "Unsaved" } });
+  expect(undo.disabled).toBe(true);
+  fireEvent.click(screen.getByRole("button", { name: "Discard edits" }));
+  expect(undo.disabled).toBe(false);
+
+  fireEvent.click(undo);
+  const confirm = within(plan).getByRole("group", { name: "Undo the last consolidation?" });
+  expect(rollbacks()).toHaveLength(0);
+  fireEvent.click(within(confirm).getByRole("button", { name: "Cancel" }));
+  expect(within(plan).queryByRole("group", { name: "Undo the last consolidation?" })).toBeNull();
+  expect(rollbacks()).toHaveLength(0);
+
+  fireEvent.click(within(plan).getByRole("button", { name: "Undo last consolidation" }));
+  fireEvent.click(within(plan).getByRole("button", { name: "Restore" }));
+  expect(await screen.findByText("Restored memory from before the last consolidation.")).toBeTruthy();
+  expect(rollbacks().map(([operation, scope]) => [operation, scope])).toEqual([[{ action: "rollback", revision: "undo-role-7" }, "role"]]);
+  expect((screen.getByRole("textbox", { name: "Index" }) as HTMLTextAreaElement).value).toBe("Role index");
+  // The restore names no earlier consolidation, so there is nothing left to undo.
+  expect(within(plan).queryByRole("button", { name: "Undo last consolidation" })).toBeNull();
+  // The restored note is back in the picker from a fresh listing.
+  fireEvent.keyDown(screen.getByRole("combobox", { name: "File" }), { key: "ArrowDown" });
+  expect(screen.getByRole("option", { name: "deploy-steps" })).toBeTruthy();
+});
+
+it("offers undo from the index's undo revision but never to a view-only operator", async () => {
+  const store = undoStore();
+  await applyRolePlan(store);
+  cleanup();
+  render(<AgentMemoryPanel access={store.access} canEdit projectLabel="PwrAgnt" />);
+  fireEvent.click(screen.getByRole("button", { name: "Memory" }));
+  await switchScope("Role");
+  await screen.findByDisplayValue("Consolidated role index");
+  expect(await screen.findByRole("button", { name: "Undo last consolidation" })).toBeTruthy();
+
+  cleanup();
+  render(<AgentMemoryPanel access={store.access} canEdit={false} projectLabel="PwrAgnt" />);
+  fireEvent.click(screen.getByRole("button", { name: "Memory" }));
+  await switchScope("Role");
+  await screen.findByDisplayValue("Consolidated role index");
+  expect(screen.queryByRole("button", { name: "Undo last consolidation" })).toBeNull();
+});
+
+it("reports an undo that meets newer memory and reloads without the stale undo", async () => {
+  const store = undoStore({ conflict: true });
+  const plan = await applyRolePlan(store);
+  fireEvent.click(within(plan).getByRole("button", { name: "Undo last consolidation" }));
+  fireEvent.click(within(plan).getByRole("button", { name: "Restore" }));
+  const alert = await within(plan).findByRole("alert");
+  expect(alert.textContent).toContain("Memory changed after the last consolidation.");
+  expect(within(plan).queryByRole("button", { name: "Undo last consolidation" })).toBeNull();
+  fireEvent.click(within(alert).getByRole("button", { name: "Reload" }));
+  await waitFor(() => expect(within(plan).queryByRole("alert")).toBeNull());
+  expect((screen.getByRole("textbox", { name: "Index" }) as HTMLTextAreaElement).value).toBe("Consolidated role index");
+  expect(within(plan).queryByRole("button", { name: "Undo last consolidation" })).toBeNull();
+});
+
+it.each(["save", "delete"] as const)("stops offering undo once a %s changes memory after consolidation", async (kind) => {
+  const store = undoStore();
+  const plan = await applyRolePlan(store);
+  expect(within(plan).getByRole("button", { name: "Undo last consolidation" })).toBeTruthy();
+  if (kind === "save") {
+    fireEvent.change(screen.getByRole("textbox", { name: "Index" }), { target: { value: "Edited after consolidation" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(store.files.role.index).toBe("Edited after consolidation"));
+  } else {
+    const picker = screen.getByRole("combobox", { name: "File" }) as HTMLButtonElement;
+    await waitFor(() => expect(picker.disabled).toBe(false));
+    fireEvent.keyDown(picker, { key: "ArrowDown" });
+    fireEvent.click(screen.getByRole("option", { name: "handoff" }));
+    await screen.findByDisplayValue("Hand off to the next captain.");
+    fireEvent.click(screen.getByRole("button", { name: "Delete note" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm delete" }));
+    await waitFor(() => expect(store.files.role.notes.handoff).toBeUndefined());
+  }
+  await waitFor(() => expect((screen.getByRole("button", { name: "Preview" }) as HTMLButtonElement).disabled).toBe(false));
+  expect(within(plan).queryByRole("button", { name: "Undo last consolidation" })).toBeNull();
+  expect(store.access.mock.calls.some(([operation]) => operation.action === "rollback")).toBe(false);
 });

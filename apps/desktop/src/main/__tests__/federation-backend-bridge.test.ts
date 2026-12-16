@@ -863,6 +863,11 @@ describe("federation backend bridge", () => {
     for (const scope of ["role", "project"] as const) {
       const preview = { ...identity, scope, operation: { action: "consolidate", dryRun: true } } as const;
       const apply = { ...identity, scope, operation: { action: "consolidate", dryRun: false, revision: "revision" } } as const;
+      const undo = { ...identity, scope, operation: { action: "rollback", revision: "undo" } } as const;
+      await client.accessAgentMemory({ ...identity, scope, operation: { action: "recall", query: "build" } });
+      await expect(rpc.request({ method: FEDERATION_BACKEND_METHODS.readScopedMemory, params: undo })).rejects.toThrow();
+      if (canWrite) await client.accessAgentMemory(undo);
+      else await expect(client.accessAgentMemory(undo)).rejects.toThrow();
       await client.accessAgentMemory(preview);
       expect(accessAgentMemory).toHaveBeenLastCalledWith(preview);
       await expect(rpc.request({ method: FEDERATION_BACKEND_METHODS.readAgentMemory, params: preview })).rejects.toThrow();

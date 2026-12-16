@@ -37,7 +37,13 @@ declare global {
 const CONFLICT = "Agent memory changed. Reload this file before saving.";
 const LONG_NOTE_ID = "macos-visual-baselines-refresh-from-the-lane-artifact-after-styling";
 
-type Store = { index: string; notes: Record<string, string>; revision: number };
+type Store = {
+  index: string;
+  notes: Record<string, string>;
+  revision: number;
+  /** What the last applied consolidation replaced, while it can still be undone. */
+  undo?: { revision: string; index: string; notes: Record<string, string> };
+};
 
 function seedStores(): Record<"thread" | "project", Store> {
   const flaky = "# Flaky desktop E2E\n- a11y.spec pins lane 1; rerun once before investigating.";
@@ -53,9 +59,13 @@ function seedStores(): Record<"thread" | "project", Store> {
         "- release-checklist: steps before tagging a desktop release",
         "- flaky-e2e: known flaky desktop specs and their workarounds",
         "- flaky-e2e: known flaky desktop specs and their workarounds",
+        "- release-steps: steps before tagging a release",
       ].join("\n"),
       notes: {
         "release-checklist": "<!-- pinned -->\n# Release checklist\n1. Run pnpm typecheck and pnpm lint.\n2. Tag only from main.",
+        // release-checklist apart from its marker, case and closing punctuation:
+        // consolidation keeps both and suggests a merge.
+        "release-steps": "# RELEASE CHECKLIST\n1. Run pnpm typecheck and pnpm lint.\n2. Tag only from main!",
         "flaky-e2e": flaky,
         "flaky-e2e-old": flaky,
         [LONG_NOTE_ID]: "Refresh darwin baselines from the lane's -actual artifact.",
@@ -77,7 +87,12 @@ function waitTwoFrames(): Promise<void> {
 async function accessAgentMemory(request: AgentMemoryRequest): Promise<AgentMemoryResult> {
   if (request.scope === "role") throw new Error("This thread has no assigned role with memory access.");
   const store = stores[request.scope ?? "thread"];
-  const document = (content: string, exists = true) => ({ content, revision: `r${store.revision}`, exists });
+  const document = (content: string, exists = true) => ({
+    content,
+    revision: `r${store.revision}`,
+    exists,
+    ...(store.undo ? { undoRevision: store.undo.revision } : {}),
+  });
   const operation = request.operation;
   switch (operation.action) {
     case "list":
@@ -95,6 +110,7 @@ async function accessAgentMemory(request: AgentMemoryRequest): Promise<AgentMemo
         throw new Error(CONFLICT);
       }
       store.revision += 1;
+      store.undo = undefined;
       if (operation.action === "write_index") store.index = operation.content;
       else if (operation.action === "write_note") store.notes[operation.noteId] = operation.content;
       else delete store.notes[operation.noteId];
@@ -107,8 +123,13 @@ async function accessAgentMemory(request: AgentMemoryRequest): Promise<AgentMemo
         { file: "archive.md", reason: "summarized", beforeBytes: 0, afterBytes: 92 },
       ];
       const index = store.index.split("\n").slice(0, 3).join("\n");
+      const suggestions = [
+        { file: "note-release-steps.md", similarTo: "note-release-checklist.md" },
+        { file: "index.md:2", similarTo: "index.md:5" },
+      ];
       if (!operation.dryRun) {
         if (operation.revision !== `p${store.revision}`) throw new Error(CONFLICT);
+        store.undo = { revision: `u${store.revision}`, index: store.index, notes: { ...store.notes } };
         store.index = index;
         delete store.notes["flaky-e2e"];
         delete store.notes[LONG_NOTE_ID];
@@ -118,9 +139,20 @@ async function accessAgentMemory(request: AgentMemoryRequest): Promise<AgentMemo
         content: index,
         revision: `p${store.revision}`,
         exists: true,
-        plan: { changes, applied: !operation.dryRun },
+        plan: { changes, applied: !operation.dryRun, suggestions },
+        ...(store.undo ? { undoRevision: store.undo.revision } : {}),
       };
     }
+    case "rollback": {
+      if (!store.undo || operation.revision !== store.undo.revision) throw new Error(CONFLICT);
+      store.index = store.undo.index;
+      store.notes = store.undo.notes;
+      store.undo = undefined;
+      store.revision += 1;
+      return document(store.index);
+    }
+    case "recall":
+      throw new Error("Recall is not part of this fixture.");
   }
 }
 

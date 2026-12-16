@@ -60,6 +60,17 @@ function formatChangeReason(reason: string): string {
   return CHANGE_REASONS[reason] ?? reason;
 }
 
+/**
+ * The note or index a plan entry names, as the File picker selects it: "" for
+ * the index (with or without a line number), or the note's id. A note the
+ * scope does not list has no target.
+ */
+function planFileTarget(file: string, notes: readonly string[]): string | undefined {
+  if (/^index\.md\b/u.test(file)) return "";
+  const note = /^note-(.+)\.md$/u.exec(file)?.[1];
+  return note && notes.includes(note) ? note : undefined;
+}
+
 function formatBytes(bytes: number): string {
   return `${bytes.toLocaleString()} B`;
 }
@@ -133,14 +144,19 @@ function MemoryEditor({ access, scope, canEdit, open }: {
   const [error, setError] = useState("");
   const [unavailable, setUnavailable] = useState("");
   const [attempt, setAttempt] = useState(0);
-  const [stale, setStale] = useState<"file" | "plan">();
+  const [stale, setStale] = useState<"file" | "plan" | "undo">();
   const [preview, setPreview] = useState<MemoryPreview>();
   const [showPreviewIndex, setShowPreviewIndex] = useState(false);
   const [notice, setNotice] = useState("");
   const [confirmDelete, setConfirmDelete] = useState(false);
+  /** The revision that undoes the last applied consolidation, while the owner still offers it. */
+  const [undoRevision, setUndoRevision] = useState<string>();
+  const [confirmUndo, setConfirmUndo] = useState(false);
   const noteNameHintId = useId();
   const planHeadingId = useId();
   const previewIndexId = useId();
+  const similarHeadingId = useId();
+  const undoHeadingId = useId();
   const scoped = useCallback((operation: AgentMemoryArgs) => access(operation, scope), [access, scope]);
   const shared = scope !== "thread";
   const scopeName = SCOPE_NAMES[scope];
@@ -160,6 +176,7 @@ function MemoryEditor({ access, scope, canEdit, open }: {
       if ("content" in index) {
         setFile(index);
         setDraft(index.content);
+        setUndoRevision(index.undoRevision);
       }
     }).catch((failure: unknown) => {
       if (dispose) return;
@@ -185,12 +202,13 @@ function MemoryEditor({ access, scope, canEdit, open }: {
     return () => { dispose = true; };
   }, [scoped, open, unavailable]);
 
-  async function run(operation: () => Promise<void>, staleKind: "file" | "plan" = "file") {
+  async function run(operation: () => Promise<void>, staleKind: "file" | "plan" | "undo" = "file") {
     setBusy(true);
     setError("");
     setNotice("");
     setStale(undefined);
     setConfirmDelete(false);
+    setConfirmUndo(false);
     try {
       await operation();
     } catch (failure) {
@@ -209,6 +227,7 @@ function MemoryEditor({ access, scope, canEdit, open }: {
       ]);
       if (list && "noteIds" in list) setNotes(list.noteIds);
       if (!("content" in result)) return;
+      if (!noteId) setUndoRevision(result.undoRevision);
       setFile(result);
       setSelected(noteId);
       setDraft(result.content);
@@ -220,7 +239,9 @@ function MemoryEditor({ access, scope, canEdit, open }: {
   async function reloadKeepingDraft() {
     await run(async () => {
       const result = await scoped(selected ? { action: "read_note", noteId: selected } : { action: "read_index" });
-      if ("content" in result) setFile(result);
+      if (!("content" in result)) return;
+      setFile(result);
+      if (!selected) setUndoRevision(result.undoRevision);
     });
   }
 
@@ -235,6 +256,8 @@ function MemoryEditor({ access, scope, canEdit, open }: {
       setFile(result);
       setDraft(result.content);
       setPreview(undefined);
+      // Any saved edit ends what the last consolidation could undo; the owner says what remains.
+      setUndoRevision(result.undoRevision);
       if (selected) setNotes((current) => current.includes(selected) ? current : [...current, selected].sort());
     });
   }
@@ -248,6 +271,7 @@ function MemoryEditor({ access, scope, canEdit, open }: {
       setFile(result);
       setDraft("");
       setPreview(undefined);
+      setUndoRevision(result.undoRevision);
     });
   }
 
@@ -260,26 +284,47 @@ function MemoryEditor({ access, scope, canEdit, open }: {
     }, "plan");
   }
 
+  /** Shows the index a consolidation or an undo committed, then lists the notes it left. */
+  async function showCommittedIndex(result: MemoryDocument, notice: string) {
+    setPreview(undefined);
+    setSelected("");
+    setNewNote(undefined);
+    setFile(result);
+    setDraft(result.content);
+    setUndoRevision(result.undoRevision);
+    setNotice(notice);
+    setNotes([]);
+    try {
+      const list = await scoped({ action: "list" });
+      if ("noteIds" in list) setNotes(list.noteIds);
+    } catch {
+      setError("Could not refresh the note list. Reload to try again.");
+    }
+  }
+
   async function applyConsolidation() {
     if (!preview || dirty) return;
     await run(async () => {
       const result = await scoped({ action: "consolidate", dryRun: false, revision: preview.revision });
       if (!("content" in result)) return;
       const changed = result.plan?.changes.length ?? preview.plan.changes.length;
-      setPreview(undefined);
-      setSelected("");
-      setNewNote(undefined);
-      setFile(result);
-      setDraft(result.content);
-      setNotice(`Consolidated ${changed.toLocaleString()} ${changed === 1 ? "file" : "files"}.`);
-      setNotes([]);
-      try {
-        const list = await scoped({ action: "list" });
-        if ("noteIds" in list) setNotes(list.noteIds);
-      } catch {
-        setError("Could not refresh the note list. Reload to try again.");
-      }
+      await showCommittedIndex(result, `Consolidated ${changed.toLocaleString()} ${changed === 1 ? "file" : "files"}.`);
     }, "plan");
+  }
+
+  async function undoConsolidation() {
+    if (!undoRevision || dirty) return;
+    await run(async () => {
+      try {
+        const result = await scoped({ action: "rollback", revision: undoRevision });
+        if (!("content" in result)) return;
+        await showCommittedIndex(result, "Restored memory from before the last consolidation.");
+      } catch (failure) {
+        // The owner keeps no undo past a later change, so the stale one stays hidden until a reload.
+        if (isStaleRevision(failure)) setUndoRevision(undefined);
+        throw failure;
+      }
+    }, "undo");
   }
 
   if (unavailable) {
@@ -296,6 +341,8 @@ function MemoryEditor({ access, scope, canEdit, open }: {
   }
 
   const changes = preview?.plan.changes ?? [];
+  const suggestions = preview?.plan.suggestions ?? [];
+  const canUndo = canEdit && undoRevision !== undefined;
   const savedBytes = changes.reduce((total, change) => total + change.beforeBytes - change.afterBytes, 0);
 
   return (
@@ -398,11 +445,41 @@ function MemoryEditor({ access, scope, canEdit, open }: {
           {preview ? null : (
             <p className="context-list__meta">
               {dirty
-                ? "Save or discard your edits to preview consolidation."
+                ? `Save or discard your edits to preview${canUndo ? " or undo" : ""} consolidation.`
                 : `Review how ${scopeName} memory would be merged and trimmed${
                   canEdit ? " before anything changes" : ""}. Pinned and locked notes stay as written.`}
             </p>
           )}
+          {canUndo && !preview && !confirmUndo ? (
+            <div className="agent-memory-editor__actions">
+              <button className="context-list__action" type="button" disabled={busy || dirty}
+                onClick={() => setConfirmUndo(true)}>Undo last consolidation</button>
+            </div>
+          ) : null}
+          {canUndo && !preview && confirmUndo ? (
+            <div className="agent-memory-editor__confirm" role="group" aria-labelledby={undoHeadingId}>
+              <p id={undoHeadingId} className="agent-memory-editor__stale-title">Undo the last consolidation?</p>
+              <p className="context-list__meta">
+                The index and notes go back to how they were before it ran, and notes it removed return.
+              </p>
+              <div className="agent-memory-editor__actions">
+                <button className="context-list__action context-list__action--danger" type="button"
+                  disabled={busy || dirty} onClick={() => void undoConsolidation()}>Restore</button>
+                <button className="context-list__action" type="button" disabled={busy}
+                  onClick={() => setConfirmUndo(false)}>Cancel</button>
+              </div>
+            </div>
+          ) : null}
+          {stale === "undo" ? (
+            <div className="agent-memory-editor__stale" role="alert">
+              <p className="agent-memory-editor__stale-title">Memory changed after the last consolidation.</p>
+              <p className="context-list__meta">It can no longer be undone without losing those changes. Reload to see the current files.</p>
+              <div className="agent-memory-editor__actions">
+                <button className="context-list__action" type="button" disabled={busy || dirty}
+                  onClick={() => void select("", true)}>Reload</button>
+              </div>
+            </div>
+          ) : null}
           {stale === "plan" ? (
             <div className="agent-memory-editor__stale" role="alert">
               <p className="agent-memory-editor__stale-title">Memory changed after this preview.</p>
@@ -419,7 +496,7 @@ function MemoryEditor({ access, scope, canEdit, open }: {
                 {changes.length
                   ? `${changes.length.toLocaleString()} ${changes.length === 1 ? "file" : "files"} would change${
                     savedBytes > 0 ? ` · ${formatBytes(savedBytes)} smaller` : ""}`
-                  : "Already consolidated. Nothing would change."}
+                  : suggestions.length ? "Nothing would change automatically." : "Already consolidated. Nothing would change."}
               </p>
               {changes.length ? (
                 <ul className="agent-memory-plan__changes" aria-label="Planned changes">
@@ -440,6 +517,28 @@ function MemoryEditor({ access, scope, canEdit, open }: {
                     </li>
                   ))}
                 </ul>
+              ) : null}
+              {suggestions.length ? (
+                <div className="agent-memory-plan__similar">
+                  <p id={similarHeadingId} className="agent-memory-plan__subheading">Similar notes kept</p>
+                  <p className="context-list__meta">
+                    Consolidation does not merge these. Compare them, then edit or delete one by hand.
+                  </p>
+                  <ul className="agent-memory-plan__changes" aria-labelledby={similarHeadingId}>
+                    {suggestions.map((suggestion) => (
+                      <li key={`${suggestion.file}\n${suggestion.similarTo}`} className="agent-memory-plan__change">
+                        {/* One sentence, so each file is an inline target in running text. */}
+                        <p className="agent-memory-plan__reason">
+                          <PlanFile file={suggestion.file} target={planFileTarget(suggestion.file, notes)}
+                            disabled={busy || dirty} onOpen={(noteId) => void select(noteId)} />
+                          {" is similar to "}
+                          <PlanFile file={suggestion.similarTo} target={planFileTarget(suggestion.similarTo, notes)}
+                            disabled={busy || dirty} onOpen={(noteId) => void select(noteId)} />
+                        </p>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
               ) : null}
               <button className="context-list__action agent-memory-plan__disclosure" type="button"
                 aria-expanded={showPreviewIndex} aria-controls={previewIndexId}
@@ -465,5 +564,19 @@ function MemoryEditor({ access, scope, canEdit, open }: {
       {busy && !file ? <p className="context-list__meta" role="status">Loading memory…</p> : null}
       {error ? <p className="context-empty context-empty--error" role="alert">{error}</p> : null}
     </div>
+  );
+}
+
+/** A file a plan names: a button that opens it when the scope has it, plain text otherwise. */
+function PlanFile({ file, target, disabled, onOpen }: {
+  file: string;
+  target: string | undefined;
+  disabled: boolean;
+  onOpen: (noteId: string) => void;
+}) {
+  if (target === undefined) return <span className="agent-memory-plan__similar-file">{file}</span>;
+  return (
+    <button className="agent-memory-plan__similar-file agent-memory-plan__open" type="button" disabled={disabled}
+      aria-label={`Open ${file}`} onClick={() => onOpen(target)}>{file}</button>
   );
 }

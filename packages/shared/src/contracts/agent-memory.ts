@@ -5,7 +5,11 @@ export const AGENT_MEMORY_NOTE_ID_PATTERN = "^[a-z0-9][a-z0-9-]{0,63}$";
 
 export type SharedMemoryScope = "role" | "project";
 export type MemoryChange = { file: string; reason: string; beforeBytes: number; afterBytes: number };
+export type MemorySuggestion = { file: string; similarTo: string };
+export type MemoryUsage = { readCount: number; lastReadAt: number; recallCount: number; lastRecalledAt: number };
 export type AgentMemoryArgs =
+  | { action: "rollback"; revision: string }
+  | { action: "recall"; query: string }
   | { action: "consolidate"; dryRun: boolean; revision?: string }
   | { action: "list" | "read_index" }
   | { action: "write_index"; content: string; revision?: string }
@@ -23,7 +27,8 @@ export type AgentMemoryRequest = {
 
 export type AgentMemoryResult =
   | { noteIds: string[] }
-  | { content: string; revision: string; exists: boolean; plan?: { changes: MemoryChange[]; applied: boolean } };
+  | { content: string; revision: string; exists: boolean; undoRevision?: string; usage?: MemoryUsage;
+      plan?: { changes: MemoryChange[]; applied: boolean; suggestions?: MemorySuggestion[] } };
 
 const memoryOpen = [
   "<pwragent-agent-memory>",
@@ -69,5 +74,5 @@ export function stripAgentMemoryChunk(
 /** The owner checks the action again before dispatching either grant. */
 export function isAgentMemoryRead(operation: AgentMemoryArgs): boolean {
   return (operation?.action === "consolidate" && operation.dryRun === true)
-    || operation?.action === "list" || operation?.action === "read_index" || operation?.action === "read_note";
+    || operation?.action === "recall" || operation?.action === "list" || operation?.action === "read_index" || operation?.action === "read_note";
 }

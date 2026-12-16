@@ -119,6 +119,9 @@ it("applies both access ceilings to script mutations of shared memory", () => {
   for (const mode of ["default", "auto", "full-access"] as const) {
     for (const executionMode of ["default", "auto", "full-access"] as const) {
       for (const scope of ["role", "project"]) {
+        expect(scriptRequestAllowed(mode, "agent_memory", { scope, action: "recall" }, { executionMode })).toBe(true);
+        expect(scriptRequestAllowed(mode, "agent_memory", { scope, action: "rollback" }, { executionMode }))
+          .toBe(mode === "full-access" && executionMode === "full-access");
         for (const dryRun of [true, false]) {
           expect(scriptRequestAllowed(mode, "agent_memory", { scope, action: "consolidate", dryRun }, { executionMode }))
             .toBe(dryRun || (mode === "full-access" && executionMode === "full-access"));
