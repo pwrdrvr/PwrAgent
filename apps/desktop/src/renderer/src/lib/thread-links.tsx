@@ -1,4 +1,4 @@
-import { buildThreadIdentityKey, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { buildThreadIdentityKey, parseThreadIdentityKey, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { federatedThreadIdentityKey, type FederationInstanceId } from "@pwragent/shared/contracts/federation";
 import { isThreadLinkId, parseThreadUrl, type ThreadLinkRef } from "@pwragent/shared/contracts/thread-link";
 import {
@@ -1034,28 +1034,27 @@ export function resolveThreadHref(
 }
 
 /**
- * Resolve a bare thread id that an agent wrote as inline code rather than as a
- * link. Transcripts written before the link protocol existed — and any model
- * that ignores the convention — put the raw id in a code span; recognizing it
- * makes those threads reachable without asking anyone to re-run anything.
- *
- * Gated on the id resolving to a real thread, so an unrelated uuid in a code
- * span stays plain code.
+ * Resolve a thread reference written as inline code. A backend-qualified key
+ * names the same target as an explicit thread URL. A bare id needs a match in
+ * the thread inventory or mounted chips.
  */
 export function resolveThreadIdText(
   text: string,
   links: ThreadLinkContextValue | undefined,
+  source?: ThreadLinkSource,
 ): ResolvedThreadLink | undefined {
   if (!links) {
     return undefined;
   }
 
   const trimmed = text.trim();
-  if (!isThreadLinkId(trimmed)) {
+  const identity = parseThreadIdentityKey(trimmed);
+  const ref = identity ?? { threadId: trimmed };
+  if (!isThreadLinkId(ref.threadId)) {
     return undefined;
   }
 
-  return links.resolve({ threadId: trimmed });
+  return links.resolve(identity ? qualifyThreadLinkRef(identity, source) : ref);
 }
 
 function qualifyThreadLinkRef(

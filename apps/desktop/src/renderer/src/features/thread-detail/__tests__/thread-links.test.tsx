@@ -1,6 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
-import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { buildThreadIdentityKey, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { act, fireEvent, render, renderHook, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ReactNode } from "react";
@@ -581,15 +582,65 @@ describe("thread links in transcript markdown", () => {
     ).toBeInTheDocument();
   });
 
+  it.each(["codex", "claude", "acp:antigravity"] as const)(
+    "opens an inline %s thread key at the same target as its thread URL",
+    (backend) => {
+      const target = { backend, threadId: CHILD_THREAD_ID };
+      const key = buildThreadIdentityKey(backend, CHILD_THREAD_ID);
+      const title = "Optimize Quinn fork";
+      const onShowThread = vi.fn();
+      renderWithLinks(`See \`${key}\` or [handoff](${buildThreadUrl(target)})`, {
+        onShowThread,
+        threads: [
+          threadSummary({ source: backend === "codex" ? "claude" : "codex" }),
+          threadSummary({ source: backend, title }),
+        ],
+      });
+
+      const chips = screen.getAllByRole("button", { name: `Open thread ${title}` });
+      expect(chips).toHaveLength(2);
+      for (const chip of chips) fireEvent.click(chip);
+      expect(onShowThread.mock.calls).toEqual([[target], [target]]);
+    },
+  );
+
+  it.each(["acp:antigravity", "acp%3Aantigravity"])(
+    "opens an off-page %s thread key on the transcript's owner",
+    (prefix) => {
+      const threadId = "session:native-id";
+      const onShowThread = vi.fn();
+      renderWithLinks(`See \`${prefix}:${threadId}\``, {
+        onShowThread,
+        threads: [],
+        localInstanceId: "pwr_viewer",
+        threadLinkSource: { backend: "codex", instanceId: "pwr_remote" },
+      });
+
+      fireEvent.click(screen.getByRole("button", { name: `Open thread ${threadId}` }));
+      expect(onShowThread).toHaveBeenCalledWith({
+        backend: "acp:antigravity",
+        instanceId: "pwr_remote",
+        threadId,
+      });
+    },
+  );
+
   it("leaves inline code alone when it is not a known thread id", () => {
-    renderWithLinks("Run `pnpm lint:eslint` and check `019f0000-not-a-thread`");
+    const tokens = [
+      "pnpm lint:eslint",
+      "019f0000-not-a-thread",
+      "codex:",
+      "claude:invalid/id",
+      `other:${CHILD_THREAD_ID}`,
+    ];
+    renderWithLinks(tokens.map((token) => `\`${token}\``).join(" "));
 
     expect(screen.queryByRole("button", { name: /Open thread/ })).not.toBeInTheDocument();
-    expect(screen.getByText("pnpm lint:eslint")).toBeInTheDocument();
+    for (const token of tokens) expect(screen.getByText(token)).toBeInTheDocument();
   });
 
   it("does not linkify a thread id inside a fenced code block", () => {
-    renderWithLinks(["```", CHILD_THREAD_ID, "```"].join("\n"));
+    renderWithLinks(["```", CHILD_THREAD_ID, `codex:${CHILD_THREAD_ID}`, "```"].join("\n"));
 
     expect(screen.queryByRole("button", { name: /Open thread/ })).not.toBeInTheDocument();
   });
@@ -611,12 +662,13 @@ describe("thread links in transcript markdown", () => {
     // Activity / Changelog / markdown-file windows mount ThreadMarkdown with
     // no ThreadLinkProvider above it.
     const { container } = render(
-      <ThreadMarkdown text={`See [handoff](pwragent://thread/${CHILD_THREAD_ID})`} />,
+      <ThreadMarkdown text={`See [handoff](pwragent://thread/${CHILD_THREAD_ID}) or \`codex:${CHILD_THREAD_ID}\``} />,
     );
 
     expect(screen.queryByRole("button", { name: /Open thread/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("link")).not.toBeInTheDocument();
     expect(container.textContent).toContain("See handoff");
+    expect(screen.getByText(`codex:${CHILD_THREAD_ID}`)).toBeInTheDocument();
   });
 
   it("prefers the backend named in the link when two backends share a thread id", () => {

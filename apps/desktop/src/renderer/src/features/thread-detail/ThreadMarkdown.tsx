@@ -345,6 +345,7 @@ function TranscriptCode(props: {
   const inlineText = !isBlockCode && !insideLink ? extractTextContent(props.children) : "";
   const renderState = useContext(MarkdownRenderContext);
   const threadLinkSource = renderState?.threadLinkSource;
+  const threadLink = inlineText ? resolveThreadIdText(inlineText, threadLinks, threadLinkSource) : undefined;
   const candidateUrl = inlineText ? inlineCodeLinkUrl(inlineText) : undefined;
   // A thread URL opens only when it names a thread this surface can show.
   // Otherwise the span stays copyable code rather than an inert link.
@@ -352,7 +353,7 @@ function TranscriptCode(props: {
     && !(threadLinks && resolveThreadHref(candidateUrl, threadLinks, threadLinkSource))
     ? undefined
     : candidateUrl;
-  const canReferenceFile = !isBlockCode && !insideLink && !props.skill && !candidateUrl;
+  const canReferenceFile = !isBlockCode && !insideLink && !props.skill && !candidateUrl && !threadLink;
   const relativeLinkBase = renderState?.relativeLinkBase;
   const quotedLink = useMemo(
     () => (canReferenceFile ? markdownLinkFileReference(inlineText, relativeLinkBase) : undefined),
@@ -362,22 +363,8 @@ function TranscriptCode(props: {
   const quotedLinkFile = quotedLink ? renderState?.inlineFiles.get(quotedLink.reference) : undefined;
   const quotedLinkHref = quotedLinkFile ? quotedLink?.href || resolvedFileHref(quotedLinkFile) : "";
 
-  // Only inline code on a navigation-capable surface can become a chip; skip
-  // the text extraction entirely on block code and on the Activity/Changelog/
-  // file-viewer surfaces (no `threadLinks` context there).
-  if (!isBlockCode && !insideLink && threadLinks) {
-    // Transcripts written before the link protocol existed — and any model
-    // that ignores the `threadLink` convention — put the bare thread id in a
-    // code span. Recognizing it makes those threads reachable without asking
-    // anyone to re-run anything. Gated on the id resolving to a real thread,
-    // so an unrelated uuid stays plain code.
-    const threadLink = resolveThreadIdText(
-      inlineText,
-      threadLinks,
-    );
-    if (threadLink) {
-      return <ThreadChip link={threadLink} onOpen={threadLinks.show} />;
-    }
+  if (threadLink && threadLinks) {
+    return <ThreadChip link={threadLink} onOpen={threadLinks.show} />;
   }
 
   if (isBlockCode) {
