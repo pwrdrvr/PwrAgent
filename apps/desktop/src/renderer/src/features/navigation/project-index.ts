@@ -153,13 +153,20 @@ export function jumpScrollPlan(input: {
   tailHeight: number;
   /** Where the headers stick, below the list's top edge, in px. */
   topInset?: number;
+  /**
+   * The list's content, the tail included, in px. A list shorter than its
+   * viewport reports a `scrollHeight` of the viewport, so the free space
+   * below its content would go uncounted and the tail fall short.
+   */
+  contentHeight?: number;
 }): { scrollTop: number; tailHeight: number } {
   const target = Math.max(
     0,
     Math.round(input.scrollTop + input.blockTop - (input.topInset ?? 0)),
   );
-  const maxScroll = Math.max(0, input.scrollHeight - input.clientHeight);
-  const missing = target - maxScroll;
+  // Below zero for a list shorter than its viewport.
+  const maxScroll = (input.contentHeight ?? input.scrollHeight) - input.clientHeight;
+  const missing = target > Math.max(0, maxScroll) ? target - maxScroll : 0;
   return {
     scrollTop: target,
     tailHeight: missing > 0 ? input.tailHeight + missing : input.tailHeight,

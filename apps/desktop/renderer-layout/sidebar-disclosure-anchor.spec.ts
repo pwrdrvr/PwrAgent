@@ -16,8 +16,10 @@ import type {
  * opening a section from where its divider sticks to the bottom of the list
  * scrolls to the section's start, so its rows show; a control stuck to the
  * top or bottom moves by the dock's reserve when the press hides or shows
- * the selected row; a control the dock comes to cover moves just clear of
- * it; and a lane already at its top or bottom cannot scroll any further.
+ * the selected row and the dock stays or stays away (a dock that arrives
+ * and leaves again moves nothing); a control the dock comes to cover moves
+ * just clear of it, and of the header stuck under it at the top; and a lane
+ * already at its top or bottom cannot scroll any further.
  */
 
 const project = (overrides: Partial<DisclosureModelProject> = {}): DisclosureModelProject => ({
@@ -72,6 +74,8 @@ async function press(page: Page, id: string, x: number, y: number, options: Pres
     before: window.disclosureProbe.controls().find((candidate) => candidate.id === control),
     hit: window.disclosureProbe.hits(control, px, py),
     pressed: window.disclosureProbe.describeAt(px, py),
+    edges: window.disclosureProbe.dockEdges(),
+    stacks: { top: window.disclosureProbe.topStackEdge(control), bottom: window.disclosureProbe.bottomStackEdge(control) },
   }), [id, x, y] as const);
   const before = snapshot.before;
   if (!before?.visible || !snapshot.hit) return undefined;
@@ -82,6 +86,10 @@ async function press(page: Page, id: string, x: number, y: number, options: Pres
   // owner, so no fold lands in the middle of a later step.
   let skipped = false;
   let baseline = before;
+  // The dock's edges where the press is judged from: at the press, or where
+  // the operator's scroll left the control.
+  let edgesBefore = snapshot.edges;
+  let stacksBefore = snapshot.stacks;
   try {
     if (via === "keyboard") {
       if (!await page.evaluate((control) => window.disclosureProbe.focusControl(control), id)) return undefined;
@@ -94,10 +102,18 @@ async function press(page: Page, id: string, x: number, y: number, options: Pres
     if (owner === "late" && options.wheel) {
       await page.mouse.wheel(0, options.wheel);
       await settle(page);
-      const moved = await page.evaluate((control) => window.disclosureProbe.controls()
-        .find((candidate) => candidate.id === control), id);
+      const scrolled = await page.evaluate((control) => ({
+        control: window.disclosureProbe.controls().find((candidate) => candidate.id === control),
+        edges: window.disclosureProbe.dockEdges(),
+        stacks: { top: window.disclosureProbe.topStackEdge(control), bottom: window.disclosureProbe.bottomStackEdge(control) },
+      }), id);
+      const moved = scrolled.control;
       if (!moved?.visible || moved.expanded !== before.expanded) skipped = true;
-      else baseline = moved;
+      else {
+        baseline = moved;
+        edgesBefore = scrolled.edges;
+        stacksBefore = scrolled.stacks;
+      }
     }
     const flipped = (): Promise<boolean> => page.evaluate(([control, expanded]) => window.disclosureProbe.controls()
       .find((candidate) => candidate.id === control)?.expanded !== expanded, [id, before.expanded] as const);
@@ -116,6 +132,7 @@ async function press(page: Page, id: string, x: number, y: number, options: Pres
     limits: window.disclosureProbe.laneLimits(),
     dock: window.disclosureProbe.dockReserve(),
     edges: window.disclosureProbe.dockEdges(),
+    stackEdge: window.disclosureProbe.topStackEdge(control),
   }), id);
   if (via === "pointer" && !after.landed) return undefined;
   return {
@@ -130,12 +147,15 @@ async function press(page: Page, id: string, x: number, y: number, options: Pres
     toggles: !(owner === "never" && before.kind !== "project"),
     limits: after.limits,
     dock: after.dock,
+    edgesBefore,
+    stacksBefore,
     edges: after.edges,
+    stackEdge: after.stackEdge,
   };
 }
 
 function violations(result: NonNullable<Awaited<ReturnType<typeof press>>>): string[] {
-  const { before, baseline, after, inPlace, toggles, limits, pressed, dock, edges } = result;
+  const { before, baseline, after, inPlace, toggles, limits, pressed, dock, edgesBefore, stacksBefore, edges, stackEdge } = result;
   const found: string[] = [];
   if (!after) return [`${before.id} is gone after the press`];
   if ((after.expanded !== before.expanded) !== toggles) {
@@ -156,18 +176,17 @@ function violations(result: NonNullable<Awaited<ReturnType<typeof press>>>): str
   // only has to stay on screen.
   const clamped = (moved < 0 && limits.atTop) || (moved > 0 && limits.atBottom);
   // A control pressed where it stuck to the top keeps its place in that
-  // band, which the selected-thread dock lowers by its reserve. A fold that
-  // hides the selected row brings the dock; the band lowers, the selected
-  // row shows again under it, and the dock leaves with the control one
-  // reserve lower than it was pressed.
-  // The dock can also arrive over a control the press leaves in its strip,
-  // and leave again once the control has moved clear (it judges the
-  // selected row by positions the hold changes). The control then ends
-  // exactly one reserve from where it was pressed, still in view.
-  // At the top of the list the band can only be followed as far as the
-  // list scrolls.
-  const inBand = dock > 0 && (Math.abs(Math.abs(moved) - dock) <= 1
-    || (before.stuckToTop && limits.atTop && moved > 0 && moved < dock));
+  // band, which the selected-thread dock lowers by its reserve: one reserve
+  // lower when the press brings the dock to the top and it stays, one
+  // higher when the press sends it away. A dock that arrives and leaves
+  // again moves nothing. At the top of the list the band can only be
+  // followed as far as the list scrolls.
+  const dockCame = edgesBefore.top === null && edges.top !== null;
+  const dockLeft = edgesBefore.top !== null && edges.top === null;
+  const inBand = dock > 0 && before.stuckToTop && (
+    (dockCame && Math.abs(moved - dock) <= 1)
+    || (dockLeft && Math.abs(moved + dock) <= 1)
+    || (dockCame && limits.atTop && moved > 0 && moved < dock));
   // A control pressed while partly hidden at its top (scrolled off, or
   // under its project's stuck header) may move down by up to its own height
   // to show all of itself: a header or divider the press gives rows to stick
@@ -177,18 +196,43 @@ function violations(result: NonNullable<Awaited<ReturnType<typeof press>>>): str
   const showsWhole = cutOff && moved > 0
     && moved <= baseline.box.bottom - baseline.box.top
     && after.visible !== null && Math.abs(after.visible.top - after.box.top) <= 1;
+  // The mirror at the bottom: a divider pressed where only a sliver of it
+  // shows above the list's bottom edge, its section's start holding it below
+  // where it would stick, sticks whole above that edge once the fold frees
+  // it, up by at most its own height. No scroll draws a stuck divider lower.
+  const cutOffBelow = baseline.visible !== null && baseline.box.bottom - baseline.visible.bottom > 1;
+  const showsWholeAbove = cutOffBelow && moved < 0
+    && -moved <= baseline.box.bottom - baseline.box.top + 1
+    && after.visible !== null && Math.abs(after.visible.bottom - after.box.bottom) <= 1;
   // A press that brings the selected row's dock over the control moves it
-  // just clear of the dock.
+  // just clear of the dock. At the top that is clear of what sticks under
+  // the dock too: the control's project header, and any divider stuck with
+  // it, which would otherwise cover it.
   const clearOfDock = after.visible !== null && (
     (edges.bottom !== null && moved < 0 && Math.abs(after.box.bottom - edges.bottom) <= 1)
-    || (edges.top !== null && moved > 0 && Math.abs(after.box.top - edges.top) <= 1));
-  if (!movesByDesign && !clamped && !inBand && !showsWhole && !clearOfDock && !inPlace) {
+    || (edges.top !== null && moved > 0 && (Math.abs(after.box.top - edges.top) <= 1
+      || (stackEdge !== null && Math.abs(after.box.top - stackEdge) <= 1))));
+  // A control whose disclosure was partly under what sticks to an edge of
+  // the list (a stuck header, the dock, a divider stuck to the bottom)
+  // settles just clear of that stack once the press lets it stick, or the
+  // stack shifts: no scroll draws a stuck control inside the stack. It moves
+  // by at most the part that was under the stack, and ends in full view.
+  const underTop = stacksBefore.top === null ? 0 : stacksBefore.top - baseline.box.top;
+  const underBottom = stacksBefore.bottom === null ? 0 : baseline.box.bottom - stacksBefore.bottom;
+  const inFullView = after.visible !== null && Math.abs(after.visible.top - after.box.top) <= 1
+    && Math.abs(after.visible.bottom - after.box.bottom) <= 1;
+  const clearOfStack = inFullView && (
+    (underTop > 0.5 && moved > 0 && moved <= underTop + 1)
+    || (underBottom > 0.5 && moved < 0 && -moved <= underBottom + 1));
+  if (!movesByDesign && !clamped && !inBand && !showsWhole && !showsWholeAbove && !clearOfDock && !clearOfStack && !inPlace) {
     found.push(`${before.id} moved from where it was pressed`);
   }
   return found.map((message) => `${message} (${before.expanded ? "folding" : "opening"}${
     before.stuckToBottom ? " from the bottom" : before.stuckToTop ? " from the top" : ""}; drawn at ${baseline.box.top.toFixed(1)} -> ${
     after.box.top.toFixed(1)}${after.visible ? "" : " (hidden)"}; dock ${
-    edges.top !== null ? `top edge ${edges.top.toFixed(1)}` : edges.bottom !== null ? `bottom edge ${edges.bottom.toFixed(1)}` : "none"}; ${pressed})`);
+    edges.top !== null ? `top edge ${edges.top.toFixed(1)}, top stack to ${stackEdge?.toFixed(1)}`
+      : edges.bottom !== null ? `bottom edge ${edges.bottom.toFixed(1)}` : "none"}; stacks at the press ${
+    stacksBefore.top?.toFixed(1)} / ${stacksBefore.bottom?.toFixed(1)}; ${pressed})`);
 }
 
 test("folding a project whose header is stuck over its scrolled-off rows keeps the header under the pointer", async ({ page }) => {
@@ -227,11 +271,11 @@ const projectArbitrary = fc.record<DisclosureModelProject>({
 
 const actionArbitrary: fc.Arbitrary<DisclosureAction> = fc.oneof(
   // Integer percent: sampled 0..1 doubles pile onto subnormals near zero.
-  fc.record({
+  { weight: 2, arbitrary: fc.record({
     kind: fc.constant("scroll" as const),
     fraction: fc.integer({ min: 0, max: 100 }).map((percent) => percent / 100),
-  }),
-  fc.record({
+  }) },
+  { weight: 2, arbitrary: fc.record({
     kind: fc.constant("press" as const),
     pick: fc.nat(),
     x: fc.integer({ min: 0, max: 100 }),
@@ -239,14 +283,15 @@ const actionArbitrary: fc.Arbitrary<DisclosureAction> = fc.oneof(
     owner: fc.constantFrom("now", "now", "late", "never"),
     via: fc.constantFrom("pointer", "pointer", "keyboard"),
     wheel: fc.option(fc.integer({ min: -120, max: 120 }).filter((dy) => Math.abs(dy) >= 20), { nil: undefined }),
-  }),
+  }) },
+  { weight: 1, arbitrary: fc.record({ kind: fc.constant("jump" as const), pick: fc.nat() }) },
 );
 
 /**
  * A step by control name: a scroll to a fraction of the lane, or a press at
  * a point given in percent across and down the control's visible part.
  */
-type Step = { scroll: number } | ({ press: string; x: number; y: number } & PressOptions);
+type Step = { scroll: number } | { jump: string } | ({ press: string; x: number; y: number } & PressOptions);
 
 async function openCase(page: Page, spec: DisclosureModelCase, openProjects: readonly number[]) {
   await open(page, spec);
@@ -260,12 +305,64 @@ async function openCase(page: Page, spec: DisclosureModelCase, openProjects: rea
  * made (the control is gone or covered) returns undefined; a named example
  * treats that as a failure, the generated model as nothing to check.
  */
+/**
+ * A Project Index jump lands the project at the top of the list: its section
+ * starts at the top band (under the dock when the dock is there), its header
+ * in full view, and the project's first row or divider shows below the
+ * header, not under it. Returns what broke, or undefined when the index
+ * offers no jump.
+ */
+async function jump(page: Page, key: string): Promise<string[] | undefined> {
+  const label = `Project ${key.split("-").pop()}`;
+  const button = page.getByRole("button", { name: new RegExp(`^Jump to ${label}(,|$)`) });
+  if (await button.count() !== 1) return undefined;
+  await button.click();
+  await settle(page);
+  // The dock can arrive once the list rests, and the list lands again.
+  await page.waitForTimeout(150);
+  await settle(page);
+  const landed = await page.evaluate((directoryKey) => {
+    const section = document.querySelector(`.directory-row[data-directory-key="${CSS.escape(directoryKey)}"]`);
+    const lane = section?.closest<HTMLElement>(".directory-list");
+    const header = section?.querySelector<HTMLElement>(".directory-row__summary");
+    if (!section || !lane || !header) return null;
+    const bounds = lane.getBoundingClientRect();
+    const reach = (element: Element): number => {
+      const box = element.getBoundingClientRect();
+      const x = (Math.max(box.left, bounds.left) + Math.min(box.right, bounds.right)) / 2;
+      let hits = 0;
+      for (let y = box.top + 0.5; y < box.bottom; y += 1) {
+        const hit = y >= bounds.top && y < bounds.bottom ? document.elementFromPoint(x, y) : null;
+        if (hit && element.contains(hit)) hits++;
+      }
+      return hits / Math.max(1, Math.round(box.height));
+    };
+    const first = section.querySelector(".thread-row-shell, .directory-row__thread-divider");
+    const dockTop = window.disclosureProbe.dockEdges().top;
+    return {
+      sectionTop: section.getBoundingClientRect().top,
+      bandTop: dockTop ?? bounds.top,
+      headerReach: reach(header),
+      firstReach: first ? reach(first) : null,
+    };
+  }, key);
+  if (!landed) return [`${label} is gone after the jump`];
+  const found: string[] = [];
+  if (landed.headerReach < 1) found.push(`${label}'s header is not in full view after the jump (${landed.headerReach.toFixed(2)})`);
+  if (Math.abs(landed.sectionTop - landed.bandTop) > 1) {
+    found.push(`the jump left ${label} at ${landed.sectionTop.toFixed(1)}, not at the top band ${landed.bandTop.toFixed(1)}`);
+  }
+  if (landed.firstReach === 0) found.push(`${label}'s first row is covered after the jump`);
+  return found;
+}
+
 async function runStep(page: Page, step: Step): Promise<string[] | undefined> {
   if ("scroll" in step) {
     await page.evaluate((fraction) => window.disclosureProbe.scrollLane(fraction), step.scroll);
     await settle(page);
     return [];
   }
+  if ("jump" in step) return jump(page, step.jump);
   const control = (await page.evaluate(() => window.disclosureProbe.controls()))
     .find((candidate) => candidate.id === step.press && candidate.visible !== null);
   if (!control) return undefined;
@@ -300,7 +397,12 @@ const EXAMPLES: Array<{ name: string; spec: DisclosureModelCase; open: number[];
   },
   {
     // The kept selected row moves the Unpinned divider into a new element,
-    // so the press is held by what it pressed, not by its node.
+    // so the press is held by what it pressed, not by its node. The kept
+    // row lands under the stuck project header, so the dock arrives and the
+    // divider follows the band down. Judged as if the dock were not there,
+    // the row then looked uncovered and the dock left again, leaving the
+    // divider a reserve from where it was pressed: the dock now stays while
+    // the list rests where the press held it.
     name: "folding Unpinned above the kept selected row keeps its divider under the pointer",
     spec: {
       projects: [
@@ -333,6 +435,104 @@ const EXAMPLES: Array<{ name: string; spec: DisclosureModelCase; open: number[];
     },
     open: [2, 1, 0],
     steps: [{ press: "section directory:/fixture/project-1 unpinned", x: 77, y: 52 }],
+  },
+  {
+    // Folding the project that holds the selected thread, from where its
+    // header sticks over the project's rows near the top of the list. The
+    // fold drops the header to where it rests, above the list's top, and
+    // the dock judged that layout before the list held the header: it
+    // arrived, the header followed it down as far as the list could
+    // scroll, and the dock left again once the closed header (which stands
+    // for the thread) showed.
+    name: "folding the project that holds the selected row keeps its stuck header where it was pressed",
+    spec: {
+      projects: [
+        project({ unpinned: 9 }),
+        project({ pins: 3, unpinned: 13, children: 4, childrenOpen: true, settled: 4 }),
+      ],
+      selected: "p1-t6",
+    },
+    open: [1],
+    steps: [{ scroll: 0.04 }, { press: "project directory:/fixture/project-1", x: 28, y: 66 }],
+  },
+  {
+    // Folding Unpinned keeps the selected row above the folded section,
+    // where the stuck project header covers it, so the dock arrives. The
+    // divider then sticks under that header, below the dock, and the next
+    // section's divider sticks at the same place and draws over it: clear of
+    // the dock alone is not on screen. It rests under the stuck header.
+    name: "folding Unpinned under the arriving dock leaves its divider clear of the header stuck below it",
+    spec: {
+      projects: [
+        project({ pins: 3, unpinned: 8, settled: 3, snoozed: 2, settledOpen: true, snoozedOpen: true }),
+        project({ pins: 2, unpinned: 5, settled: 5, snoozed: 2, settledOpen: true, snoozedOpen: true }),
+        project({ pins: 3, children: 1, childrenOpen: true, unpinned: 0, snoozed: 1, unpinnedOpen: false, settledOpen: true, snoozedOpen: true }),
+        project({ pins: 3, unpinned: 5, children: 4, childrenOpen: true, settled: 3, snoozed: 1, unpinnedOpen: false, snoozedOpen: true }),
+        project({ pins: 3, unpinned: 1, children: 1, childrenOpen: true, settled: 6, settledOpen: true, snoozedOpen: true }),
+      ],
+      selected: "p1-t5",
+    },
+    open: [0, 1, 3, 4],
+    steps: [{ scroll: 0.05 }, { press: "section directory:/fixture/project-1 unpinned", x: 97, y: 2 }],
+  },
+  {
+    // The operator scrolls on while the owner has not answered a fold of a
+    // divider stuck to the bottom. The scroll brings the bottom dock a frame
+    // later, which raises the stuck divider without another scroll; the
+    // fold then landed where the divider was before the dock came, and the
+    // dock left with it one reserve lower than the operator's scroll left it.
+    name: "a late fold keeps a bottom-stuck divider where the operator's scroll and the dock left it",
+    spec: {
+      projects: [
+        project({ pins: 2, unpinned: 6, children: 3, snoozed: 2, snoozedOpen: true }),
+        project({ pins: 1, unpinned: 11, children: 3, childrenOpen: true, snoozed: 3, unpinnedOpen: false, settledOpen: true, snoozedOpen: true }),
+        project({ pins: 1, unpinned: 13, children: 1, snoozed: 2, unpinnedOpen: false, settledOpen: true }),
+        project({ pins: 3, unpinned: 12, children: 1, childrenOpen: true, settled: 1, snoozed: 3, snoozedOpen: true }),
+        project({ unpinned: 3, childrenOpen: true, settled: 2, unpinnedOpen: false }),
+      ],
+      selected: "p4-t3",
+    },
+    open: [2, 1, 3, 4, 0],
+    steps: [
+      { scroll: 0.35 },
+      { press: "project directory:/fixture/project-3", x: 85, y: 50, via: "keyboard" },
+      { press: "section directory:/fixture/project-4 snoozed", x: 97, y: 26, owner: "late", wheel: -41 },
+    ],
+  },
+  {
+    // A divider stuck to the bottom, pressed where only a sliver of it
+    // shows: its section's start holds it below where it would stick. The
+    // fold frees it, and it sticks whole just above the edge.
+    name: "folding a divider pressed as a sliver at the bottom shows all of it",
+    spec: {
+      projects: [
+        project({ pins: 1, children: 4, childrenOpen: true, settled: 4, snoozed: 1, settledOpen: true, snoozedOpen: true }),
+        project({ pins: 2, children: 1, childrenOpen: true, settledOpen: true }),
+      ],
+      selected: "p1-t9",
+    },
+    open: [1],
+    steps: [{ press: "section directory:/fixture/project-2 unpinned", x: 54, y: 90 }],
+  },
+  {
+    // Pressed where it stuck under the top dock; the operator's scroll then
+    // sent the dock away and left the divider resting, no longer stuck. The
+    // late fold brings the dock back, and the divider moves clear of it and
+    // the header under it, not down with a band it is no longer in.
+    name: "a late fold clears a divider the operator's scroll unstuck of the dock that returns",
+    spec: {
+      projects: [
+        project({ pins: 1, unpinned: 2, children: 3, childrenOpen: true }),
+        project({ pins: 2, unpinned: 9, children: 3, childrenOpen: true, snoozed: 1, snoozedOpen: true }),
+        project({ pins: 2, children: 4, childrenOpen: true, snoozed: 3, settledOpen: true, snoozedOpen: true }),
+      ],
+      selected: "p1-t2",
+    },
+    open: [0, 1],
+    steps: [
+      { scroll: 0.17 },
+      { press: "section directory:/fixture/project-1 unpinned", x: 75, y: 91, owner: "late", wheel: -37 },
+    ],
   },
   {
     // Opening from the bottom scrolls to the section's start. The selected
@@ -399,6 +599,105 @@ for (const example of EXAMPLES) {
   });
 }
 
+/**
+ * A generated run's recorded steps, replayed as the model ran them: a press
+ * the model could not make (its control gone or covered, or the press landing
+ * on something else) is passed over there, and so here. Every press that was
+ * made answers to the same oracle.
+ */
+async function replaySteps(page: Page, spec: DisclosureModelCase, openProjects: readonly number[], steps: readonly Step[]) {
+  await openCase(page, spec, openProjects);
+  for (const [index, step] of steps.entries()) {
+    expect(await runStep(page, step) ?? [], `step ${index + 1}`).toEqual([]);
+  }
+}
+
+/**
+ * Generated runs that failed, pinned by their recorded steps. Each failed
+ * before its fix. The jumps' were product fixes; the last two were fixes to
+ * the oracle: no scroll draws either control where it was, so each documents
+ * the move the stack forces.
+ */
+const MODEL_REPLAYS: Array<{ name: string; spec: DisclosureModelCase; open: number[]; steps: Step[] }> = [
+  // Opening Project 3 left its header press held; the jump's scroll did not
+  // move the list (Project 1 was already at the top), and the press then
+  // followed the bottom dock the jump brought, scrolling Project 1 away.
+  { name: "a Project Index jump ends a press still held from before it", spec: {"projects":[{"pins":2,"unpinned":9,"children":3,"childrenOpen":false,"settled":1,"snoozed":1,"unpinnedOpen":true,"settledOpen":false,"snoozedOpen":false},{"pins":2,"unpinned":4,"children":2,"childrenOpen":true,"settled":0,"snoozed":0,"unpinnedOpen":true,"settledOpen":false,"snoozedOpen":true},{"pins":3,"unpinned":13,"children":0,"childrenOpen":true,"settled":0,"snoozed":0,"unpinnedOpen":false,"settledOpen":false,"snoozedOpen":false},{"pins":1,"unpinned":7,"children":4,"childrenOpen":false,"settled":2,"snoozed":2,"unpinnedOpen":false,"settledOpen":false,"snoozedOpen":false}],"projectIndex":true,"selected":"p2-t5"}, open: [2], steps: [{"jump":"directory:/fixture/project-1"}] },
+  // Landing under the dock that arrived brought the open thread's row out
+  // from under the stuck headers by the dock's own measure: the dock left,
+  // the jump landed again above, the dock came back, until the jump stopped
+  // one reserve low with no dock. The dock is now held where it landed.
+  { name: "a Project Index jump settles under the dock it brings", spec: {"projects":[{"pins":1,"unpinned":13,"children":0,"childrenOpen":false,"settled":5,"snoozed":0,"unpinnedOpen":false,"settledOpen":true,"snoozedOpen":false},{"pins":1,"unpinned":1,"children":0,"childrenOpen":false,"settled":4,"snoozed":2,"unpinnedOpen":true,"settledOpen":false,"snoozedOpen":false},{"pins":0,"unpinned":5,"children":1,"childrenOpen":true,"settled":0,"snoozed":0,"unpinnedOpen":true,"settledOpen":false,"snoozedOpen":true},{"pins":0,"unpinned":0,"children":3,"childrenOpen":false,"settled":1,"snoozed":1,"unpinnedOpen":true,"settledOpen":false,"snoozedOpen":true},{"pins":1,"unpinned":1,"children":1,"childrenOpen":true,"settled":6,"snoozed":1,"unpinnedOpen":false,"settledOpen":true,"snoozedOpen":false}],"projectIndex":true,"selected":"p3-t4"}, open: [3], steps: [{"press":"subthreads sub-threads for Thread 3.1","x":95,"y":87,"via":"keyboard"},{"press":"project directory:/fixture/project-4","x":67,"y":47},{"press":"subthreads sub-threads for Thread 3.1","x":74,"y":60,"owner":"never","via":"keyboard"},{"press":"project directory:/fixture/project-3","x":8,"y":28,"owner":"late","wheel":87},{"scroll":0.47},{"scroll":0.94},{"press":"project directory:/fixture/project-2","x":11,"y":0,"owner":"late","wheel":28},{"scroll":0.44},{"jump":"directory:/fixture/project-4"}] },
+  // The list fits its viewport, so scrollHeight reports the viewport and the
+  // jump's tail fell short of the free space below the content: nothing moved.
+  { name: "a Project Index jump lands its project at the top of a list shorter than the viewport", spec: {"projects":[{"pins":3,"unpinned":12,"children":1,"childrenOpen":true,"settled":5,"snoozed":2,"unpinnedOpen":false,"settledOpen":true,"snoozedOpen":false},{"pins":0,"unpinned":6,"children":1,"childrenOpen":true,"settled":1,"snoozed":0,"unpinnedOpen":false,"settledOpen":false,"snoozedOpen":false}],"projectIndex":true,"selected":"p2-t7"}, open: [2,4,3,1], steps: [{"jump":"directory:/fixture/project-2"}] },
+  // Pressed where it stuck to the bottom with the Settled divider stuck below
+  // it drawn over 14.8px of it: the fold frees the stack, and it sticks just
+  // above Settled, in full view.
+  { name: "folding a divider partly under the divider stuck below it settles it above that divider", spec: {"projects":[{"pins":2,"unpinned":6,"children":0,"childrenOpen":true,"settled":0,"snoozed":3,"unpinnedOpen":true,"settledOpen":true,"snoozedOpen":false},{"pins":1,"unpinned":7,"children":4,"childrenOpen":false,"settled":2,"snoozed":2,"unpinnedOpen":false,"settledOpen":true,"snoozedOpen":true}]}, open: [3,2,4], steps: [{"press":"project directory:/fixture/project-1","x":99,"y":1,"via":"keyboard"},{"press":"section directory:/fixture/project-1 snoozed","x":6,"y":88,"owner":"never"},{"scroll":0.94},{"scroll":0},{"press":"section directory:/fixture/project-1 snoozed","x":11,"y":3},{"scroll":0.15},{"press":"section directory:/fixture/project-1 snoozed","x":5,"y":65,"owner":"late","via":"keyboard","wheel":42},{"press":"section directory:/fixture/project-1 snoozed","x":48,"y":40},{"scroll":0.21},{"press":"project directory:/fixture/project-2","x":64,"y":6},{"press":"section directory:/fixture/project-2 snoozed","x":46,"y":99}] },
+  // The operator's scroll left the divider resting 1.7px under its project's
+  // stuck header; opening it gives it rows to stick over, so it sticks just
+  // below the header.
+  { name: "opening a divider resting just under its stuck header lets it stick below the header", spec: {"projects":[{"pins":2,"unpinned":14,"children":4,"childrenOpen":false,"settled":6,"snoozed":2,"unpinnedOpen":false,"settledOpen":false,"snoozedOpen":false},{"pins":1,"unpinned":13,"children":2,"childrenOpen":true,"settled":5,"snoozed":2,"unpinnedOpen":true,"settledOpen":true,"snoozedOpen":false},{"pins":1,"unpinned":1,"children":1,"childrenOpen":false,"settled":3,"snoozed":1,"unpinnedOpen":false,"settledOpen":false,"snoozedOpen":false},{"pins":3,"unpinned":7,"children":2,"childrenOpen":false,"settled":6,"snoozed":2,"unpinnedOpen":true,"settledOpen":true,"snoozedOpen":true}]}, open: [3,1,4,2], steps: [{"scroll":0.44},{"press":"section directory:/fixture/project-2 settled","x":6,"y":40,"via":"keyboard"},{"press":"project directory:/fixture/project-2","x":10,"y":3,"owner":"late","wheel":70},{"scroll":0.32},{"press":"section directory:/fixture/project-3 settled","x":54,"y":34,"owner":"late","wheel":24}] },
+];
+
+for (const example of MODEL_REPLAYS) {
+  test(example.name, ({ page }) => replaySteps(page, example.spec, example.open, example.steps));
+}
+
+/**
+ * How much of the element a press could reach, as a fraction of its height:
+ * each pixel row of it inside the lane that hit-tests to it, not to the
+ * selected-thread dock or a stuck header drawn over it.
+ */
+async function reachable(page: Page, selector: string): Promise<number> {
+  return page.evaluate((query) => {
+    const element = document.querySelector<HTMLElement>(query);
+    const lane = element?.closest<HTMLElement>(".directory-list");
+    if (!element || !lane) return 0;
+    const box = element.getBoundingClientRect();
+    const bounds = lane.getBoundingClientRect();
+    const x = (Math.max(box.left, bounds.left) + Math.min(box.right, bounds.right)) / 2;
+    let hits = 0;
+    for (let y = box.top + 0.5; y < box.bottom; y += 1) {
+      const hit = y >= bounds.top && y < bounds.bottom ? document.elementFromPoint(x, y) : null;
+      if (hit && element.contains(hit)) hits++;
+    }
+    return hits / Math.max(1, Math.round(box.height));
+  }, selector);
+}
+
+// A Project Index jump lands the project at the top of the list. Leaving
+// the selected row above scrolls it out, and its dock arrives at the top
+// after the jump: the list lands the project again, below the dock, or the
+// stuck header slides down over the project's first rows. The list first
+// renders empty, as while the directory index loads, so the dock's
+// listeners must reach the list element that arrives later.
+test("a Project Index jump re-lands below the dock that arrives after the list first rendered empty", async ({ page }) => {
+  const spec: DisclosureModelCase = {
+    projects: [project({ unpinned: 3 }), project({ unpinned: 6 }), project({ unpinned: 8 }), project({ unpinned: 8 })],
+    selected: "p1-t1",
+    startEmpty: true,
+    projectIndex: true,
+  };
+  await openCase(page, spec, [0, 1]);
+  await page.evaluate(() => window.disclosureProbe.scrollLane(0));
+  await settle(page);
+  const selectedRow = '.directory-list .thread-row-shell[data-thread-key="codex:p1-t1"]';
+  expect(await reachable(page, selectedRow), "the selected row starts on screen").toBe(1);
+  expect(await page.evaluate(() => window.disclosureProbe.dockEdges().top), "no dock before the jump").toBeNull();
+
+  await page.getByRole("button", { name: "Jump to Project 3", exact: true }).click();
+  await expect.poll(() => page.evaluate(() => window.disclosureProbe.dockEdges().top), {
+    message: "the selected row's dock arrives at the top",
+  }).not.toBeNull();
+  await settle(page);
+
+  const projectRow = '.directory-row[data-directory-key="directory:/fixture/project-3"]';
+  expect(await reachable(page, `${projectRow} .directory-row__summary`), "Project 3's header").toBe(1);
+  expect(await reachable(page, `${projectRow} .thread-row-shell[data-thread-key="codex:p3-t1"]`), "Project 3's first row").toBe(1);
+});
+
 async function replay(page: Page, spec: DisclosureModelCase, openProjects: number[], actions: DisclosureAction[]) {
   await openCase(page, spec, openProjects);
   // The steps by name, so a failure can be committed as a named example.
@@ -407,6 +706,9 @@ async function replay(page: Page, spec: DisclosureModelCase, openProjects: numbe
     let step: Step;
     if (action.kind === "scroll") {
       step = { scroll: action.fraction };
+    } else if (action.kind === "jump") {
+      if (!spec.projectIndex || spec.projects.length < 2) continue;
+      step = { jump: `directory:/fixture/project-${(action.pick % spec.projects.length) + 1}` };
     } else {
       const pressable = (await page.evaluate(() => window.disclosureProbe.controls()))
         .filter((control) => control.visible !== null);
@@ -429,11 +731,16 @@ async function replay(page: Page, spec: DisclosureModelCase, openProjects: numbe
   }
 }
 
-function caseOf(projects: DisclosureModelProject[], selected: [number, number] | undefined): DisclosureModelCase {
+function caseOf(
+  projects: DisclosureModelProject[],
+  selected: [number, number] | undefined,
+  projectIndex: boolean,
+): DisclosureModelCase {
   const owner = selected ? projects[selected[0] % projects.length]! : undefined;
   const size = owner ? owner.pins + owner.unpinned + owner.children + owner.settled + owner.snoozed : 0;
   return {
     projects,
+    ...(projectIndex ? { projectIndex: true } : {}),
     ...(selected && size > 0
       ? { selected: `p${(selected[0] % projects.length) + 1}-t${(selected[1] % size) + 1}` }
       : {}),
@@ -452,8 +759,9 @@ if (modelRuns > 0) {
       fc.option(fc.tuple(fc.nat(), fc.nat()), { nil: undefined }),
       fc.uniqueArray(fc.nat({ max: 4 }), { maxLength: 5 }),
       fc.array(actionArbitrary, { minLength: 1, maxLength: 12, size: "max" }),
-      async (projects, selected, openProjects, actions) =>
-        replay(page, caseOf(projects, selected), openProjects, actions),
+      fc.boolean(),
+      async (projects, selected, openProjects, actions, projectIndex) =>
+        replay(page, caseOf(projects, selected, projectIndex), openProjects, actions),
     ), {
       numRuns: modelRuns,
       seed: process.env.PWRAGENT_LAYOUT_SEED === undefined ? undefined : Number(process.env.PWRAGENT_LAYOUT_SEED),

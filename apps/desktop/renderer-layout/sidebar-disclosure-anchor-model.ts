@@ -21,6 +21,8 @@ export type DisclosureModelCase = {
   selected?: string;
   /** Render the list empty first, as while the directory index loads. */
   startEmpty?: boolean;
+  /** Show the Project Index beside the list, in a sidebar wide enough for it. */
+  projectIndex?: boolean;
 };
 
 /**
@@ -52,7 +54,9 @@ export type DisclosureAction =
     via: "pointer" | "keyboard";
     /** A wheel scroll made while a late fold is pending. */
     wheel: number | undefined;
-  };
+  }
+  /** A Project Index jump, when the case shows the index. */
+  | { kind: "jump"; pick: number };
 
 /** How the owner answers a section or sub-thread fold. */
 export type DisclosureOwnerAnswer = { kind: "now" } | { kind: "late"; delayMs: number } | { kind: "never" };
@@ -77,6 +81,15 @@ export type DisclosureProbe = {
   laneLimits(): { atTop: boolean; atBottom: boolean };
   /** Scroll the lane so the project's top is `past` px above the lane's top. */
   scrollProjectPast(key: string, past: number): void;
+  /**
+   * Where the control's top is when its disclosure (the divider, header or
+   * toggle around it) rests just under the stack stuck to the top of the
+   * list: the dock, then each header or divider stuck under it, read down
+   * the control's middle. Null when the control is gone.
+   */
+  topStackEdge(id: string): number | null;
+  /** The mirror at the bottom: where the control's bottom is when its disclosure rests just above that stack. */
+  bottomStackEdge(id: string): number | null;
 };
 
 declare global {
