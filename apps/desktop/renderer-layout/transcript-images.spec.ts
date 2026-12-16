@@ -117,52 +117,62 @@ test("dragging the pane narrower keeps the reading line on its image while galle
   await openGallery(page, "dark");
   await page.setViewportSize({ width: 1000, height: 900 });
   await page.evaluate(() => window.transcriptImages.render({ width: 860, height: 700 }));
-  const worst = await page.evaluate(async () => {
-    const frame = () => new Promise<void>((resolve) => requestAnimationFrame(() => {
-      const channel = new MessageChannel();
-      channel.port1.onmessage = () => {
-        channel.port1.close();
-        channel.port2.close();
-        resolve();
-      };
-      channel.port2.postMessage(null);
-    }));
+  const tolerance = 1;
+  const report = await page.evaluate(async (tolerance) => {
+    const frame = async (update?: () => void) => {
+      await new Promise<number>((resolve) => requestAnimationFrame(resolve));
+      update?.();
+      // Sample in a task after the frame's resize observers have run.
+      await new Promise<void>((resolve) => {
+        const channel = new MessageChannel();
+        channel.port1.onmessage = () => {
+          channel.port1.close();
+          channel.port2.close();
+          resolve();
+        };
+        channel.port2.postMessage(null);
+      });
+    };
     // Let the list finish its own resize pass before the reader scrolls.
+    await document.fonts.ready;
     await frame();
     await frame();
     const scroller = document.querySelector<HTMLElement>(".transcript-list__items")!;
     const image = scroller.querySelector<HTMLElement>('img[alt="Handoff iPhone portrait"]')!.closest("button")!;
     const top = () => image.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
-    const settledTop = async () => {
-      let previousTop: number | undefined;
-      let previousScroll: number | undefined;
-      for (;;) {
-        await frame();
-        const currentTop = top();
-        const scroll = scroller.scrollTop;
-        if (currentTop === previousTop && scroll === previousScroll) return currentTop;
-        previousTop = currentTop;
-        previousScroll = scroll;
-      }
-    };
     scroller.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -1 }));
     // Put the reading line (32px down) inside the handoff capture, below
     // the single images that rescale with the column.
     scroller.scrollTop += top() - 12;
     scroller.dispatchEvent(new Event("scroll"));
-    const start = await settledTop();
-    let worst = { width: 860, drift: 0 };
-    // Visit every width so fractional changes above the image accumulate
-    // across whole-pixel scroll corrections. A narrower layout can arrive
-    // one frame before its scroll correction, so sample once both settle.
+    await frame();
+    await frame();
+    const start = top();
+    const startScroll = scroller.scrollTop;
+    const sample = (width: number) => ({ width, drift: Math.abs(top() - start) });
+    let previous = sample(860);
+    const consecutiveDrifts = [];
+    // Apply a new width on every frame. Chromium can expose the new layout
+    // one frame before its scroll correction. The next resize still happens
+    // on schedule, so a correction that keeps getting superseded fails here.
     for (let width = 852; width >= 380; width -= 8) {
-      window.transcriptImages.render({ width, height: 700 });
-      const drift = Math.abs(await settledTop() - start);
-      if (drift > worst.drift) worst = { width, drift };
+      await frame(() => window.transcriptImages.render({ width, height: 700 }));
+      const current = sample(width);
+      if (previous.drift >= tolerance && current.drift >= tolerance) {
+        consecutiveDrifts.push({ previous, current });
+      }
+      previous = current;
     }
-    return worst;
-  });
-  expect(worst.drift, `Image drift after resizing the pane to ${worst.width}px`).toBeLessThan(1);
+    await frame();
+    return {
+      consecutiveDrifts,
+      finalDrift: sample(380).drift,
+      scrollChange: Math.abs(scroller.scrollTop - startScroll),
+    };
+  }, tolerance);
+  expect(report.scrollChange, "The resize should require a scroll correction").toBeGreaterThan(tolerance);
+  expect(report.consecutiveDrifts, "Image drift across consecutive resize frames").toEqual([]);
+  expect(report.finalDrift, "Image drift after the drag ends").toBeLessThan(tolerance);
 });
 
 test("a failed or unavailable image keeps its mosaic tile and stays inside the gallery", async ({ page }) => {
