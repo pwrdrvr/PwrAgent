@@ -213,6 +213,7 @@ import {
   pickSubthreadWorktreeBase,
   type SubthreadMachine,
   type SubthreadWorktreeBase,
+  type ThreadForkTurnTarget,
   type ThreadWorkspaceMode,
 } from "./subthread-launchpads";
 
@@ -3473,6 +3474,7 @@ export function useThreadNavigation(
   forkThread: (
     parent: NavigationThreadSummary,
     mode: ThreadWorkspaceMode,
+    target?: ThreadForkTurnTarget,
   ) => Promise<boolean>;
   creatingThread?: CreatingThreadState;
   directories: NavigationDirectorySummary[];
@@ -8143,6 +8145,7 @@ export function useThreadNavigation(
     async (
       parent: NavigationThreadSummary,
       mode: ThreadWorkspaceMode,
+      target?: ThreadForkTurnTarget,
     ): Promise<boolean> => {
       if (!forkThreadRequest) {
         setCreateThreadError("Desktop bridge is missing forkThread().");
@@ -8199,6 +8202,7 @@ export function useThreadNavigation(
           serviceTier: parent.serviceTier,
           fastMode: parent.fastMode,
           cyberAccessProgram: parent.cyberAccessProgram,
+          ...(target?.lastTurnId ? { lastTurnId: target.lastTurnId } : {}),
           ...(pendingForkEnvironmentSetup
             ? {
                 codexEnvironmentSetupProgressKey:

@@ -458,7 +458,7 @@ import {
   backendDrawsCommandChips,
   describeLeadingCommand,
 } from "./composer-command-chip";
-import type { ThreadWorkspaceMode, ThreadWorktreeAvailability } from "../../lib/subthread-launchpads";
+import type { ThreadForkTurnTarget, ThreadWorkspaceMode, ThreadWorktreeAvailability } from "../../lib/subthread-launchpads";
 import { ComposerTiptapInput } from "./ComposerTiptapInput";
 import { ComposerPeekBar } from "./ComposerPeekBar";
 import { ProjectDestinationCombobox } from "./ProjectDestinationCombobox";
@@ -796,6 +796,7 @@ export type ComposerProps = {
   onForkThread?: (
     thread: NavigationThreadSummary,
     mode: ThreadWorkspaceMode,
+    target?: ThreadForkTurnTarget,
   ) => Promise<boolean>;
   onCreateSubthread?: (
     thread: NavigationThreadSummary,

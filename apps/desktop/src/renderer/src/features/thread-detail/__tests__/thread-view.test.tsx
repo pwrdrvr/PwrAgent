@@ -565,6 +565,123 @@ describe("ThreadView", () => {
     inbox: { inInbox: true },
   });
 
+  function forkBackend(
+    kind: "codex" | "acp:grok" | "claude",
+    label: string,
+    scope: "any-turn" | "latest-turn" | null,
+  ): BackendSummary {
+    const backend = rewindBackend(kind, label, null);
+    return {
+      ...backend,
+      capabilities: {
+        ...backend.capabilities,
+        forkThread: true,
+        ...(scope ? { threadForkFromTurn: { scope } } : {}),
+      },
+    };
+  }
+
+  const forkTranscript: AppServerThreadEntry[] = [
+    { type: "message", id: "prompt-1", role: "user", text: "Add a retry budget.", turn: { id: "turn-1" } },
+    { type: "message", id: "reply-1", role: "assistant", text: "Added RetryBudget.", turn: { id: "turn-1" } },
+    { type: "message", id: "prompt-2", role: "user", text: "Persist it.", turn: { id: "turn-2" } },
+    { type: "message", id: "reply-2", role: "assistant", text: "Persisted the budget.", turn: { id: "turn-2" } },
+  ];
+
+  function renderForkView(
+    backend: BackendSummary,
+    onForkThread: NonNullable<ThreadViewProps["onForkThread"]>,
+    overrides: Partial<ThreadViewProps> = {},
+  ) {
+    return render(
+      <ThreadView
+        addOptimisticUserMessage={(_text) => "optimistic-1"}
+        backends={[backend]}
+        clearPendingRequest={() => undefined}
+        composerDisabled={false}
+        loading={false}
+        loadingMore={false}
+        messageCount={4}
+        onForkThread={onForkThread}
+        onLoadOlder={async () => undefined}
+        removeOptimisticMessage={(_id) => undefined}
+        selectedThread={rewindThread(backend.kind as "codex" | "acp:grok" | "claude")}
+        skills={[]}
+        transcriptEntries={forkTranscript}
+        {...overrides}
+      />,
+    );
+  }
+
+  function forkButtonOf(replyText: string): HTMLElement {
+    const reply = screen.getByText(replyText).closest(".transcript-message")!;
+    return within(reply as HTMLElement).getByRole("button", { name: /fork|forking|latest reply|wait for/i });
+  }
+
+  it("forks a Codex thread from an earlier reply at exactly that turn, then from the latest at the tip", async () => {
+    let finish!: (forked: boolean) => void;
+    const onForkThread = vi.fn(() => new Promise<boolean>((resolve) => { finish = resolve; }));
+    renderForkView(forkBackend("codex", "Codex", "any-turn"), onForkThread);
+
+    const earlier = forkButtonOf("Added RetryBudget.");
+    expect(earlier).toHaveAccessibleName("Fork from here");
+    expect(earlier).toHaveAttribute("data-tooltip", expect.stringContaining("keeps this reply and everything before it"));
+    fireEvent.click(earlier);
+    expect(onForkThread).toHaveBeenCalledTimes(1);
+    expect(onForkThread).toHaveBeenLastCalledWith(
+      expect.objectContaining({ id: "codex-thread" }),
+      "local",
+      { lastTurnId: "turn-1" },
+    );
+    // While the owner creates the fork, the reply stays marked and the others wait and say so.
+    expect(forkButtonOf("Added RetryBudget.")).toHaveAttribute("aria-busy", "true");
+    expect(forkButtonOf("Persisted the budget.")).toHaveAccessibleName("Wait for the current fork to finish");
+    expect(forkButtonOf("Persisted the budget.")).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(forkButtonOf("Persisted the budget."));
+    expect(onForkThread).toHaveBeenCalledTimes(1);
+    await act(async () => { finish(true); });
+    expect(forkButtonOf("Added RetryBudget.")).not.toHaveAttribute("aria-busy");
+
+    onForkThread.mockImplementationOnce(async () => true);
+    await act(async () => { fireEvent.click(forkButtonOf("Persisted the budget.")); });
+    expect(onForkThread).toHaveBeenLastCalledWith(expect.objectContaining({ id: "codex-thread" }), "local", undefined);
+  });
+
+  it("forks into the source's worktree, as /fork does", async () => {
+    const onForkThread = vi.fn(async () => true);
+    renderForkView(forkBackend("claude", "Claude", "any-turn"), onForkThread, {
+      selectedThread: {
+        ...rewindThread("claude"),
+        linkedDirectories: [{ id: "wt", kind: "worktree", label: "app", path: "/repo/.worktrees/app" }],
+      },
+    });
+    await act(async () => { fireEvent.click(forkButtonOf("Added RetryBudget.")); });
+    expect(onForkThread).toHaveBeenCalledWith(expect.anything(), "same-worktree", { lastTurnId: "turn-1" });
+  });
+
+  it("dims earlier replies where the agent forks only at its tip, and every reply while a turn runs", async () => {
+    const onForkThread = vi.fn(async () => true);
+    const view = renderForkView(forkBackend("acp:grok", "Grok", "latest-turn"), onForkThread);
+    const earlier = forkButtonOf("Added RetryBudget.");
+    expect(earlier).toHaveAccessibleName("Grok can fork only from its latest reply");
+    expect(earlier).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(earlier);
+    expect(onForkThread).not.toHaveBeenCalled();
+    await act(async () => { fireEvent.click(forkButtonOf("Persisted the budget.")); });
+    expect(onForkThread).toHaveBeenCalledWith(expect.anything(), "local", undefined);
+
+    view.unmount();
+    renderForkView(forkBackend("codex", "Codex", "any-turn"), onForkThread, { threadBusy: true });
+    for (const text of ["Added RetryBudget.", "Persisted the budget."]) {
+      expect(forkButtonOf(text)).toHaveAccessibleName("Wait for the active turn to finish before forking");
+    }
+  });
+
+  it("shows no Fork from here where the backend cannot fork", () => {
+    renderForkView(rewindBackend("codex", "Codex", null), vi.fn(async () => true));
+    expect(screen.queryByRole("button", { name: "Fork from here" })).not.toBeInTheDocument();
+  });
+
   it("rewinds a Codex thread from the prompt itself and restores its text", async () => {
     const rewindThreadApi = vi.fn(async () => ({
       backend: "codex" as const,

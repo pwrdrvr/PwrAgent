@@ -8063,6 +8063,14 @@ function buildThreadForkPayload(params: {
   if (lastTurnId && beforeTurnId) {
     throw new Error("thread/fork cannot specify both lastTurnId and beforeTurnId.");
   }
+  // An App Server that does not know the field would drop it and fork the
+  // whole thread, which is not what was asked for.
+  if (lastTurnId && !compatibility.supportsThreadForkLastTurn) {
+    throw new Error("This Codex version cannot fork from an earlier turn. Update Codex to fork from here.");
+  }
+  if (beforeTurnId && !compatibility.supportsThreadForkBeforeTurn) {
+    throw new Error("This Codex version cannot fork before a turn. Update Codex to fork from here.");
+  }
 
   const base: CodexThreadForkPayload = {
     threadId: params.threadId,

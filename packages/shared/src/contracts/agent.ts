@@ -147,9 +147,17 @@ export type ForkThreadRequest = {
   reasoningEffort?: string;
   fastMode?: boolean;
   cyberAccessProgram?: CyberAccessProgram;
-  /** Inclusive turn id for mid-thread fork (turns after `lastTurnId` are omitted). */
+  /**
+   * Inclusive turn id for mid-thread fork (turns after `lastTurnId` are
+   * omitted). Only for an owner whose backend advertises
+   * `threadForkFromTurn.scope: "any-turn"`; others refuse it rather than fork
+   * at the tip.
+   */
   lastTurnId?: string;
-  /** Exclusive turn id for mid-thread fork (this turn and later turns are omitted). */
+  /**
+   * Exclusive turn id for mid-thread fork (this turn and later turns are
+   * omitted). Same capability rule as `lastTurnId`; never both.
+   */
   beforeTurnId?: string;
   /** Carry the source thread's goal into the fork without auto-continuing immediately. */
   deferGoalContinuation?: boolean;

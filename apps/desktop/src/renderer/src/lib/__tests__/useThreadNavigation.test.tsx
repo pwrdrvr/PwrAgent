@@ -4623,6 +4623,19 @@ describe("useThreadNavigation", () => {
       parentThreadId: "thread-a",
       insertAfter: { threadId: "thread-fork", sourceThreadId: "thread-a" },
     });
+    // A fork from the tip names no turn; Fork from here names the reply's.
+    expect(forkThread.mock.calls[0]![0]).not.toHaveProperty("lastTurnId");
+    expect(result.current.selectedItemKey).toContain("thread-fork");
+
+    await act(async () => {
+      await result.current.forkThread(sourceChild, "same-worktree", { lastTurnId: "turn-7" });
+    });
+    expect(forkThread).toHaveBeenCalledTimes(2);
+    expect(forkThread.mock.calls[1]![0]).toMatchObject({
+      sourceThreadId: "thread-a",
+      lastTurnId: "turn-7",
+    });
+    expect(forkThread.mock.calls[1]![0]).not.toHaveProperty("beforeTurnId");
   });
 
   it("parents a locally created child to its local card, not the remote root", async () => {

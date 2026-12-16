@@ -38891,6 +38891,60 @@ a.transcript-message__messaging-origin:focus-visible {
   background: transparent;
 }
 
+/* Fork from here leads an answer's row with Copy's ghost chrome and draws
+   ForkIcon in place of the copy mask. Unavailable, it dims like Rewind and
+   keeps its tooltip, which says why. */
+.transcript-fork-button::before {
+  content: none;
+}
+
+.transcript-fork-button.is-disabled {
+  color: var(--text-subtle);
+  cursor: default;
+}
+
+.transcript-fork-button.is-disabled:hover,
+.transcript-fork-button.is-disabled:focus-visible {
+  border-color: var(--border-strong);
+  color: var(--text-muted);
+  background: transparent;
+}
+
+/* While the fork is created, its row stays shown and the button keeps the
+   accent frame, so the reply the new thread ends at stays marked. */
+.transcript-fork-button[aria-busy="true"] {
+  border-color: var(--accent-border);
+  color: var(--accent-bright);
+  background: var(--accent-soft);
+  opacity: 1;
+  cursor: progress;
+}
+
+.transcript-message__answer-actions:has(> .transcript-fork-button[aria-busy="true"]) {
+  position: sticky;
+  opacity: 1;
+}
+
+.transcript-fork-button[aria-busy="true"] > svg {
+  animation: transcript-fork-pulse 900ms ease-in-out infinite alternate;
+}
+
+@keyframes transcript-fork-pulse {
+  from {
+    opacity: 1;
+  }
+
+  to {
+    opacity: 0.35;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .transcript-fork-button[aria-busy="true"] > svg {
+    animation: none;
+  }
+}
+
 .transcript-message__text {
   margin: 4px 0 0;
   display: flex;
@@ -67753,7 +67807,8 @@ select.composer__review-input {
      a stopped arc reads as stalled.
    A standalone spinner is the only sign its control is busy, so it keeps
    spinning, as it does under Reduce Motion. The scan line, the Star Map
-   intake pulse and the keyboard example rest as they start. */
+   intake pulse, the Fork from here pulse and the keyboard example rest as
+   they start. */
 @media (prefers-reduced-motion: no-preference) {
   :root[data-motion="calm"] .thinking-scanner__beam {
     animation-iteration-count: 2;
@@ -67782,6 +67837,7 @@ select.composer__review-input {
 
   :root[data-motion="calm"] .missing-worktree-card--busy::before,
   :root[data-motion="calm"] .star-map-intake__status.is-busy,
+  :root[data-motion="calm"] .transcript-fork-button[aria-busy="true"] > svg,
   :root[data-motion="calm"] .settings-keyboard__cap.is-example > span {
     animation-iteration-count: 2;
   }

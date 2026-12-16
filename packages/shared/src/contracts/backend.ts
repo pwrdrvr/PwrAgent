@@ -235,6 +235,25 @@ export type BackendCapabilities = {
    * so a viewer never offers a rewind the owner would refuse.
    */
   threadRewind?: ThreadRewindSupport;
+  /**
+   * Which replies a fork can start from (`ForkThreadRequest.lastTurnId` /
+   * `beforeTurnId`). Absent on backends that cannot fork, and on federation
+   * owners that predate mid-thread fork, which still fork at the tip when
+   * `forkThread` is set. A viewer never sends a turn boundary the owner would
+   * refuse.
+   */
+  threadForkFromTurn?: ThreadForkFromTurnSupport;
+};
+
+/** Where in a thread's history a fork can start. */
+export type ThreadForkFromTurnSupport = {
+  /**
+   * `any-turn`: the fork can end at any completed turn. `latest-turn`: only
+   * at the thread's tip, so a fork from an earlier reply is refused (ACP
+   * `session/fork` takes no turn boundary; Codex App Servers before 0.144
+   * have no `lastTurnId`).
+   */
+  scope: "any-turn" | "latest-turn";
 };
 
 /** What a provider can put back when it rewinds a thread. */

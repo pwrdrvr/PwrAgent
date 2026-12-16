@@ -409,6 +409,17 @@ export function buildCapabilities(
       && resolveCodexProtocolCompatibility(serverVersion).supportsThreadRevert
       ? { threadRewind: { files: false, undo: false } }
       : {}),
+    // `thread/fork` ends a fork at a turn once it takes `lastTurnId`; before
+    // that, Codex forks only at the tip.
+    ...(backend === "codex" && (supported.has("thread/fork") || assumeCodexAppServerSurface)
+      ? {
+          threadForkFromTurn: {
+            scope: resolveCodexProtocolCompatibility(serverVersion).supportsThreadForkLastTurn
+              ? "any-turn" as const
+              : "latest-turn" as const,
+          },
+        }
+      : {}),
   };
 }
 
