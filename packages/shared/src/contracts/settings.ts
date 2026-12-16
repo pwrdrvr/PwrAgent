@@ -766,7 +766,7 @@ export const DESKTOP_HOT_CPU_PROFILE_TRIGGER_MODE_DEFAULT: DesktopHotCpuProfileT
   "sustained";
 export const DESKTOP_HOT_CPU_PROFILE_SLOWBURN_THRESHOLD_DEFAULT_PERCENT = 15;
 
-export const DESKTOP_FEDERATION_PROTOCOL_MODES = ["legacy", "experimental_v3", "force_legacy"] as const;
+export const DESKTOP_FEDERATION_PROTOCOL_MODES = ["legacy", "experimental_v3", "auto", "force_legacy"] as const;
 export type DesktopFederationProtocolMode = (typeof DESKTOP_FEDERATION_PROTOCOL_MODES)[number];
 export const DESKTOP_FEDERATION_PROTOCOL_MODE_DEFAULT: DesktopFederationProtocolMode = "legacy";
 

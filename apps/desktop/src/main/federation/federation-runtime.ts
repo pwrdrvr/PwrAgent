@@ -1966,7 +1966,7 @@ export class DesktopFederationRuntime {
     const mode = this.protocolMode();
     if (mode === "force_legacy" || this.carrierStartupFailed) return;
     // Explicit test carriers can exercise the transport with default settings.
-    return this.pwf3Config ?? (mode === "experimental_v3" ? this.productionCarrier : undefined);
+    return this.pwf3Config ?? (mode === "experimental_v3" || mode === "auto" ? this.productionCarrier : undefined);
   }
 
   private disableCarrierForStartup() {
@@ -6185,7 +6185,8 @@ export class DesktopFederationRuntime {
     const pairingHosts: string[] = [];
     this.productionCarrier = undefined;
     this.carrierStartupFailed = false;
-    if (!this.pwf3Config && this.protocolMode() === "experimental_v3") {
+    const protocolMode = this.protocolMode();
+    if (!this.pwf3Config && (protocolMode === "experimental_v3" || protocolMode === "auto")) {
       try {
         this.productionCarrier = this.pwf3Policy.build(
           getDesktopSettingsService(), localInstanceId, resolveActiveProfilePath("state/pwf3"),

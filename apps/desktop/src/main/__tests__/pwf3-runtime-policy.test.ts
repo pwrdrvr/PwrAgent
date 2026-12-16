@@ -16,13 +16,13 @@ function pair() {
   };
 }
 
-it("requires OS storage, persists approved pins and tears down a revoked session", async () => {
+it.each(["safeStorage", "file-key"] as const)("requires encrypted %s storage, persists approved pins and tears down a revoked session", async backend => {
   const directory = mkdtempSync(join(tmpdir(), "pwf3-policy-"));
   const policy = new ProductionPolicy();
   const keys = pair();
   let available = false;
   const build = () => policy.build({
-    readSecretStorageState: () => ({ available, encrypted: true, backend: "safeStorage" }),
+    readSecretStorageState: () => ({ available, encrypted: true, backend }),
     getOrCreateFederationIdentityKeyPair: async () => keys,
   }, "host", directory, [], pin => pin);
   try {

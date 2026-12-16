@@ -92,7 +92,7 @@ export class ProductionPolicy {
 
   build(settings: Settings, id: string, directory: string, hosts: string[], restrict: (pin: Pin) => Pin) {
     const state = settings.readSecretStorageState?.();
-    if (!state?.available || !state.encrypted || state.backend !== "safeStorage") return;
+    if (!state?.available || !state.encrypted || (state.backend !== "safeStorage" && state.backend !== "file-key")) return;
     const root = join(directory, createHash("sha256").update(id).digest("hex"));
     const path = (peer: string) => join(root, createHash("sha256").update(peer).digest("hex") + ".pin");
     const readPins = (): Pin[] => {
