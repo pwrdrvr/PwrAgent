@@ -2187,6 +2187,7 @@ describe("bootstrapApp", async () => {
 
     expect(createMainWindowMock).toHaveBeenCalledTimes(2);
     expect(createMainWindowMock).toHaveBeenNthCalledWith(2, {
+      onShown: expect.any(Function),
       startupCpuProfiler: startupProfilerInstance,
     });
     expect(appFocusMock).toHaveBeenCalledWith({ steal: true });
@@ -3138,6 +3139,7 @@ describe("bootstrapApp", async () => {
       startupCpuProfiler: startupProfilerInstance,
     });
     expect(createMainWindowMock).toHaveBeenNthCalledWith(2, {
+      onShown: expect.any(Function),
       startupCpuProfiler: startupProfilerInstance,
     });
   });

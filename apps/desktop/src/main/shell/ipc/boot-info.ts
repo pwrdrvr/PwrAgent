@@ -85,7 +85,7 @@ export function registerBootInfoIpcHandlers(options?: {
         },
       );
       if (!response.alive) {
-        bootInfoLog.warn("waitForProfileAlive timeout", {
+        bootInfoLog.warn("waitForProfileAlive found no live runtime", {
           profile,
           timeoutMs: request.timeoutMs ?? DEFAULT_PROFILE_ALIVE_TIMEOUT_MS,
         });

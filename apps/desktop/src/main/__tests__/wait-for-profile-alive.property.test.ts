@@ -11,6 +11,8 @@ import {
 type ScriptedMarker = {
   appearsAt: number;
   readyAt?: number;
+  /** The writer exits and its marker stops being live. */
+  exitsAt?: number;
   recordsRendererReady: boolean;
 };
 
@@ -27,7 +29,10 @@ async function runWait(
   const readMarkers = (): ProfileAliveMarker[] => {
     const elapsed = now - startedAt;
     return markers
-      .filter((marker) => marker.appearsAt <= elapsed)
+      .filter((marker) => (
+        marker.appearsAt <= elapsed
+        && (marker.exitsAt === undefined || elapsed < marker.exitsAt)
+      ))
       .map((marker) => ({
         ...(marker.recordsRendererReady ? { recordsRendererReady: true } : {}),
         ...(marker.readyAt !== undefined && marker.readyAt <= elapsed
@@ -62,6 +67,23 @@ describe("waitForProfileAlive", () => {
     expect(response).toMatchObject({ alive: true, rendererReady: true });
     expect(response.waitedMs).toBeGreaterThanOrEqual(2_500);
     expect(response.waitedMs).toBeLessThan(2_500 + POLL);
+  });
+
+  it("returns rendererReady for the shrunk counterexample: stamp 2001 ms in, 6438 ms timeout", async () => {
+    const response = await runWait(
+      [{ appearsAt: 0, readyAt: 2_001, recordsRendererReady: true }],
+      { timeoutMs: 6_438, waitForRendererReady: true },
+    );
+    expect(response).toMatchObject({ alive: true, rendererReady: true });
+  });
+
+  it("does not report a replacement alive after it exits without stamping readiness", async () => {
+    const response = await runWait(
+      [{ appearsAt: 300, exitsAt: 3_000, recordsRendererReady: true }],
+      { timeoutMs: 10_000, waitForRendererReady: true },
+    );
+    expect(response).toMatchObject({ alive: false, rendererReady: false });
+    expect(response.waitedMs).toBeGreaterThanOrEqual(10_000);
   });
 
   it("waits for a stamp until the caller's timeout when the marker records readiness", async () => {
@@ -131,8 +153,12 @@ describe("waitForProfileAlive", () => {
     const markerArb = fc.record({
       appearsAt: fc.integer({ min: 0, max: 20_000 }),
       readyAt: fc.option(fc.integer({ min: 0, max: 25_000 }), { nil: undefined }),
+      exitsAt: fc.option(fc.integer({ min: 0, max: 25_000 }), { nil: undefined }),
       recordsRendererReady: fc.boolean(),
     });
+    const liveAt = (marker: ScriptedMarker, at: number) => (
+      marker.appearsAt <= at && (marker.exitsAt === undefined || at < marker.exitsAt)
+    );
     await fc.assert(
       fc.asyncProperty(
         fc.array(markerArb, { maxLength: 3 }),
@@ -140,19 +166,32 @@ describe("waitForProfileAlive", () => {
         fc.boolean(),
         async (markers, timeoutMs, waitForRendererReady) => {
           const response = await runWait(markers, { timeoutMs, waitForRendererReady });
-          const seen = markers.filter((marker) => marker.appearsAt <= response.waitedMs);
-          if (response.alive) expect(seen.length).toBeGreaterThan(0);
+          // A timeout returns one poll after the last read of the markers.
+          const lastRead = response.waitedMs >= timeoutMs
+            ? response.waitedMs - POLL
+            : response.waitedMs;
+          const live = markers.filter((marker) => liveAt(marker, lastRead));
+          // Alive means a marker was live when the wait last looked, not
+          // merely that one appeared at some point.
+          expect(response.alive).toBe(live.length > 0);
           if (response.rendererReady) {
-            expect(seen.some((marker) => (
-              marker.readyAt !== undefined && marker.readyAt <= response.waitedMs
+            expect(live.some((marker) => (
+              marker.readyAt !== undefined && marker.readyAt <= lastRead
             ))).toBe(true);
           }
           if (!response.alive) {
             expect(response.waitedMs).toBeGreaterThanOrEqual(timeoutMs);
           }
-          if (!waitForRendererReady && response.alive) {
-            const first = Math.min(...markers.map((marker) => marker.appearsAt));
-            expect(response.waitedMs).toBeLessThan(first + POLL);
+          // Without a readiness wait, the first poll that sees a marker that
+          // stays live ends the wait.
+          const staying = markers.filter((marker) => marker.exitsAt === undefined);
+          if (!waitForRendererReady && staying.length > 0) {
+            const first = Math.min(...staying.map((marker) => marker.appearsAt));
+            const lastPoll = Math.ceil(timeoutMs / POLL) * POLL - POLL;
+            if (first <= lastPoll) {
+              expect(response.alive).toBe(true);
+              expect(response.waitedMs).toBeLessThan(first + POLL);
+            }
           }
         },
       ),

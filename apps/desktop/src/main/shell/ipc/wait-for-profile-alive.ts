@@ -29,13 +29,15 @@ export async function waitForProfileAlive(
   const timeoutMs = request.timeoutMs ?? DEFAULT_PROFILE_ALIVE_TIMEOUT_MS;
   const waitForRendererReady = request.waitForRendererReady === true;
   const startedAt = deps.now();
-  let sawMarker = false;
+  // Whether the last read found a live marker. A replacement that exits
+  // mid-wait drops its marker, so an earlier sighting does not make it alive.
+  let liveAtLastRead = false;
   // When only markers that never stamp readiness have been live.
   let legacyOnlySince: number | undefined;
   while (deps.now() - startedAt < timeoutMs) {
     const markers = deps.readMarkers();
+    liveAtLastRead = markers.length > 0;
     if (markers.length > 0) {
-      sawMarker = true;
       const rendererReady = markers.some(
         (marker) => marker.rendererReadyAt !== undefined,
       );
@@ -67,7 +69,7 @@ export async function waitForProfileAlive(
   }
   return {
     profile,
-    alive: sawMarker,
+    alive: liveAtLastRead,
     rendererReady: false,
     waitedMs: deps.now() - startedAt,
   };
