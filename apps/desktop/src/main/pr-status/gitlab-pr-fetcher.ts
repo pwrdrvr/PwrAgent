@@ -11,7 +11,8 @@ import { describeMergeQueueState, isMergeQueueActive } from "@pwragent/shared/pr
 import { buildPwrAgentChildProcessEnv } from "../child-process-env";
 import { discoverGlabCommands } from "../settings/glab-discovery";
 import { getDesktopSettingsService } from "../settings/desktop-settings-singleton";
-import { assertStackMergeAllowed } from "../stacks/stack-merge-guard";
+import { assertGitLabStackMergeAllowed } from "../stacks/gitlab-stack-merge";
+import type { GhStackCatalog } from "@pwragent/shared/stacks/catalog";
 import { resolveGitLabReposForDirectory } from "./git-remote";
 import { ForgeReadError } from "./forge-tool-contract";
 import { FORGE_JSON_MAX_BYTES, FORGE_LOG_MAX_BYTES } from "./forge-read-limits";
@@ -901,6 +902,7 @@ export class GitLabPrFetcher {
     thread?: ThreadPullRequestMergeTarget;
     assertCanMerge?: (url: string) => void;
     checkStackOrder?: boolean;
+    stackCatalogs?: readonly GhStackCatalog[];
     expectedHeadSha?: string;
     commitTitle?: string;
     commitMessage?: string;
@@ -954,31 +956,8 @@ export class GitLabPrFetcher {
         throw new Error(`You do not have permission to merge ${label}.`);
       }
       if (params.checkStackOrder) {
-        const base = mr.target_branch?.trim();
-        if (!base) throw new ForgeReadError("unavailable", `Could not confirm the base of merge request ${label}.`);
-        await assertStackMergeAllowed({
-          repository: { provider: "gitlab", host: canonicalRef.host, owner: canonicalRef.owner, repo: canonicalRef.repo },
-          catalogs: [],
-          candidate: { number: canonicalRef.number, base },
-          readMerged: async () => false,
-          findParent: async (branch) => {
-            const query = new URLSearchParams({
-              source_branch: branch, state: "all", order_by: "updated_at", sort: "desc", per_page: "100",
-            });
-            const rows = await this.readApi<Array<GitLabMrPayload & { source_project_id?: number }>>(
-              canonicalRef.host, `${prefix}/merge_requests?${query}`, signal,
-            );
-            const childCreated = Date.parse(mr.created_at ?? "");
-            const parent = Array.isArray(rows)
-              ? rows.find((row) => (row.state === "opened"
-                || (row.state === "merged" && Date.parse(row.merged_at ?? "") >= childCreated))
-                && row.source_branch === branch
-                && row.source_project_id !== undefined
-                && row.source_project_id === mr.target_project_id)
-              : undefined;
-            return parent?.iid;
-          },
-        });
+        await assertGitLabStackMergeAllowed({ provider: "gitlab", host: canonicalRef.host, owner: canonicalRef.owner, repo: canonicalRef.repo },
+          canonicalRef.number, mr, params.stackCatalogs ?? [], (route) => this.readApi(canonicalRef.host, `${prefix}${route}`, signal));
         assertWithinDeadline();
       }
       params.assertCanMerge?.(mrUrl);

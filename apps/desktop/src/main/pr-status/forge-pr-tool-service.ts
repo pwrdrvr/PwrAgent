@@ -123,7 +123,7 @@ export class ForgePrToolService {
       const r = repositoryFromPr(pr.url);
       return r && repositoryKey(r) === repositoryKey(repository) && Number.isSafeInteger(pr.number) ? [{ number: pr.number, headRefName: pr.headRefName }] : [];
     });
-    const stackEvidence = operation === "merge_pull_request" && repository.provider === "github"
+    const stackEvidence = operation === "merge_pull_request"
       ? await readLiveStackCatalogs(scope.directories, { signal }, "merge-preflight")
       : undefined;
     if (stackEvidence?.some(({ status }) => status === "unavailable")) {

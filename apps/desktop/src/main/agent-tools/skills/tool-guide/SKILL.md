@@ -74,6 +74,15 @@ changing `base`) automatically creates or extends a native GitHub stack whenever
 stack from existing open PRs explicitly, use `create_pull_request_stack` with
 the PR numbers in bottom-first order. A chain detected from PR bases is
 registered when GitHub returns a stack number.
+
+On GitLab, call `publish_stack_layer` from the upper MR's owning worktree
+thread. Pass the upper MR as `number`, the open lower MR as `parentNumber`, and
+its approved upper head as `expectedHeadSha`. PwrAgent tracks the relationship,
+replays the upper branch, updates its MR target, and pushes with an exact lease.
+For a new MR from an already pushed branch, `create_pull_request` takes the
+lower MR's source branch as `base`. `create_pull_request_stack` registers GitHub
+stacks. GitLab detects stacks from MR target branches.
+
 Merge a stacked PR only after its lower layers have merged and
 its base is trunk. Follow the thread's `prAutomation.guidance` for its position
 and merge prerequisites.

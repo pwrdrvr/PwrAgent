@@ -61,7 +61,7 @@ const SEARCH_ALIASES: Record<string, string> = {
   list_issue_comments: "github gitlab issue pr pull request conversation comments",
   search_issues: "github gitlab search issues pull requests prs find",
   create_pull_request: "github gitlab mr merge request pr open create new pull request draft attach screenshot image video",
-  update_pull_request: "github gitlab mr merge request pr edit update pull request title body description ready draft close reopen labels reviewers attach screenshot",
+  update_pull_request: "github gitlab mr merge request pr edit update pull request retarget base target branch title body description ready draft close reopen labels reviewers attach screenshot",
   publish_pull_request_artifact: "github pr pull request artifact publish upload create update attach html report visual diff walkthrough evidence pr-artifact",
   delete_pull_request_artifact: "github pr pull request artifact delete remove pr-artifact",
   add_issue_comment: "github gitlab pr pull request issue comment post reply attach screenshot",
@@ -76,7 +76,7 @@ const SEARCH_ALIASES: Record<string, string> = {
   list_stacks: "stack restack gh stack rebase stack stacked PR stacked pull requests layer order catalog",
   plan_stack_operation: "stack restack gh stack rebase stack stacked PR adopt remove layer forecast",
   apply_stack_operation: "stack restack sync add branch adopt remove layer",
-  publish_stack_layer: "stack publish leased atomic push restack sync retarget merge parent layer",
+  publish_stack_layer: "github gitlab mr stack publish leased atomic push restack sync retarget merge parent layer",
   create_pull_request_stack: "github native register registration link associate existing open branch chain stacked PR pull requests gh stack forge",
   manage_stack_operation: "stack undo abort status local stack operation",
   handoff_task: "delegate delegation child subagent worker workers spawn split parallel tasks worktree",
@@ -249,13 +249,14 @@ function preferredPrTool(query: string): string | undefined {
 // A stack name alone asks for the catalog. Restrict the vocabulary so a
 // restack, merge, operation status or unrelated stack trace keeps its intent.
 const stackReadWords = new Set(words(
-  "stack stacks stacked gh github pr prs pull request requests get read view show list inspect find this current order layer layers status health branches catalog",
+  "stack stacks stacked gh github glab gitlab pr prs mr mrs pull request requests get read view show list inspect find this current order layer layers status health branches catalog",
 ));
 
 function preferredStackTool(terms: string[]): string | undefined {
   if (!terms.some(term => term === "stack" || term === "stacks" || term === "stacked")) return undefined;
-  if (terms.every(term => stackReadWords.has(term) || /^\d+$/.test(term))) return "list_stacks";
-  const action = terms.join(" ");
+  const action = terms.join(" ").replace(/\bmerge requests?\b/g, "mr");
+  if (/^(?:(?:how do|gitlab|glab) )?stack (?:gitlab |glab )?mrs?(?: |$)/.test(action)) return "publish_stack_layer";
+  if (action.split(" ").every(term => stackReadWords.has(term) || /^\d+$/.test(term))) return "list_stacks";
   if (/^(?:create|register) (?:github )?(?:pr |pull request )?stack$/.test(action)) return "create_pull_request_stack";
   if (action === "gh stack create") return "create_pull_request_stack";
   if (action === "publish stack layer") return "publish_stack_layer";

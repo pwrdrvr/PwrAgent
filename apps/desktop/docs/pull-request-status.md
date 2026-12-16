@@ -376,6 +376,14 @@ decline applies to that PR head. Failures before approval delivery can retry
 after a short cooldown. A local sync forecast reads the remote trunk tip and
 requires that commit to be available locally. The publisher fetches it.
 
+For GitLab, publishing an existing MR above an explicit parent verifies the
+two source branches are in the same project and the upper thread owns its
+worktree. The local catalog and replay receipt are written before the forge
+mutation. If retargeting succeeds and the leased push fails, a retry can reuse
+the journalled pre-replay tip. GitLab publication reads the MR back to verify
+the pushed head and target. This path uses the existing stack-notice watermark
+and preserves the stack's lead assignment.
+
 Sync proves trunk contains the parent's merge commit and excludes the parent's
 branch commits from the replay. If the child was already replayed on an earlier
 integrated trunk, Git ancestry verifies that boundary. When the child still

@@ -248,6 +248,17 @@ and does not start a provider cooldown.
 
 ### GitLab
 
+- To stack two open MRs in one project, run `publish_stack_layer` from the
+  upper layer's owning thread and pass the upper MR as `number` and the lower
+  MR as `parentNumber`. Supply `expectedHeadSha` from `get_pull_request` to
+  bind the call to that upper revision. PwrAgent tracks the stack, replays the
+  upper branch, retargets its MR, pushes with an exact lease, and verifies the
+  published head and target. For an existing tracked layer, omit `parentNumber`
+  to advance it after the lower layers settle. For a new MR from an already
+  pushed branch, pass the lower MR's source branch as `base` to
+  `create_pull_request`. GitLab detects [stacked merge requests](https://docs.gitlab.com/user/project/merge_requests/reviews/stacked_merge_requests/)
+  from these branch relationships. GitHub uses `create_pull_request_stack` for
+  native registration.
 - Reads and writes go through `glab api` with the existing GitLab transport's
   concurrency limit and request budget. A write's JSON body travels in a 0600
   temp file passed with `--input`, never in process arguments. Writes are not

@@ -35,6 +35,27 @@ function syntheticCatalog(sizes: number[]): DynamicToolSpec[] {
 }
 
 describe("PwrAgent tool search relevance and delivery properties", () => {
+  it("finds stack publishing for GitLab MR stacking and the catalog for stack reads", () => {
+    fc.assert(fc.property(
+      fc.constantFrom("MR", "MRs", "merge request", "merge requests"),
+      fc.constantFrom("", "GitLab "),
+      fc.constantFrom("stack", "stack the", "how do I stack"),
+      fc.integer({ min: 2, max: 1_000_000 }),
+      (subject, provider, action, number) => {
+        expect(searchPwrAgentTools(catalog, `${action} ${provider}${subject} !${number} on top of !1`, 1)[0]?.name)
+          .toBe("publish_stack_layer");
+        expect(searchPwrAgentTools(catalog, `list ${provider}${subject} stacks`, 1)[0]?.name).toBe("list_stacks");
+      },
+    ));
+  });
+
+  it.each(["stack MR !2 on top of !1", "stack GitLab MR !3 on top of !2"])(
+    "finds the stack publisher for %s",
+    (query) => {
+      expect(searchPwrAgentTools(catalog, query, 1)[0]?.name).toBe("publish_stack_layer");
+    },
+  );
+
   it.each([MONITOR_JOB_SUGGESTION, TIGHT_POLLING_SUGGESTION, CLAUDE_MONITOR_JOB_SUGGESTION])(
     "presents built-in waits before offering a Job Monitor in polling guidance %#",
     (suggestion) => {

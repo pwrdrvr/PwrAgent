@@ -5,6 +5,22 @@ import { StackEngine, type GitRunner } from "../index";
 import { StackCoordinator } from "../../stack-coordinator";
 import { commit, git, memoryStore, repository, runner, withRepo, withStack } from "./fixture.test-support";
 
+test("appending an existing upper branch replays only its commits and preserves the tracked layers", () => withStack(async ({ cwd, engine, initial, base, bottom, top }) => {
+  await git(cwd, "switch", "-qc", "upper", "main");
+  const oldUpper = await commit(cwd, "upper.txt", "upper\n");
+  const stack = structuredClone(initial.stacks[0]!);
+  stack.branches.push({ branch: "upper", head: oldUpper, base, pullRequest: { number: 3 } });
+  const operation = { kind: "adopt", repository, stack, extend: "bottom", from: "upper" } as const;
+  const stale = structuredClone(stack);
+  stale.branches[0]!.head = top;
+  await expect(engine.plan({ ...operation, stack: stale })).rejects.toThrow("tracked stack changed");
+  const plan = await engine.plan(operation);
+  expect(plan.moves.map(({ branch }) => branch)).toEqual(["upper"]);
+  await engine.apply(plan, "append-upper", 1);
+  expect(await git(cwd, "rev-parse", "bottom", "top")).toBe(`${bottom}\n${top}`);
+  expect(await git(cwd, "log", "--format=%s", "top..upper")).toBe("upper.txt");
+}));
+
 test("a routed conflict records the verified rewritten parent and replays only descendant commits", () => withRepo(async (cwd, base) => {
   await git(cwd, "switch", "-qc", "parent");
   const oldParent = await commit(cwd, "base.txt", "old parent\n");
