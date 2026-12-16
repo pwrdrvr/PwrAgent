@@ -25,6 +25,7 @@ import { GithubPrFetcher } from "../pr-status/github-pr-fetcher";
 import { PullRequestRepositoryAliases } from "../pr-status/pr-repository-aliases";
 import * as appState from "../state/app-state";
 import { SqliteOverlayStore } from "../storage/overlay-store-sqlite";
+import type { ThreadTodoFeedOwner } from "../thread-todos/thread-todo-feed";
 import { ThreadTodoError, ThreadTodoService } from "../thread-todos/thread-todo-service";
 import {
   installThreadTodoRuntime,
@@ -113,14 +114,15 @@ async function reviewTodoRuntime(
     },
   }));
   setThreadTodoMergeOfferGate(mergeOfferGate);
+  const loadOwners = vi.fn<() => Promise<ThreadTodoFeedOwner[]>>(async () => []);
   installThreadTodoRuntime({
     registry: registry as unknown as DesktopBackendRegistry,
     ...(director ? { federation } : {}),
     broadcast: () => {}, listProjects: async () => [], readDefaultMergeMethod: () => "squash",
-    feed: { loadOwners: async () => [], managedThreadKeys: () => new Set(), onDelta: () => {} },
+    feed: { loadOwners, managedThreadKeys: () => new Set(), onDelta: () => {} },
   });
   return {
-    overlay,
+    overlay, loadOwners,
     handler: () => handler!,
     dispatchAdd: (args: Record<string, unknown>, context: AgentToolCallContext) => tool("add_todo", handler).dispatch(args, context),
     federation,
@@ -518,6 +520,67 @@ describe("thread to-do tool dispatch", () => {
     );
   });
 
+  it("revokes both tools when a persisted handoff is detached", async () => {
+    const { overlay, handler } = await reviewTodoRuntime(process.cwd());
+    const target = { backend: "codex" as const, threadId: "handoff" };
+    await overlay.setThreadParent({ ...target, parentThreadId: CONTEXT.threadId });
+    await overlay.setThreadHandoffOrigin({
+      ...target,
+      handoffOrigin: {
+        sourceBackend: CONTEXT.backend, sourceThreadId: CONTEXT.threadId, groupingMode: "subthread",
+        seedMode: "clean", createdAt: 1, workspace: {
+          mode: "none", git: { kind: "none", worktreeCreationAvailable: false, unavailableReason: "none" },
+        },
+      },
+    });
+    const { todo } = await handler().add(target, { title: "Keep" });
+    const list = tool("list_todos", handler());
+    expect(await list.dispatch(target, CONTEXT)).toMatchObject({ ok: true });
+    await overlay.setThreadParent({ ...target, parentThreadId: null });
+    expect((await overlay.getThreadOverlayState(target))?.handoffOrigin).toBeDefined();
+    expect(await list.dispatch(target, CONTEXT)).toMatchObject({ ok: false, code: "not_found" });
+    expect(await tool("resolve_todo", handler()).dispatch({ ...target, id: todo.id }, CONTEXT))
+      .toMatchObject({ ok: false, code: "not_found" });
+    expect(await handler().list(target, "open")).toMatchObject([{ id: todo.id }]);
+  });
+
+  it.each([true, false])("allows a remote edge above the caller (immediate=%s)", async (immediate) => {
+    const { overlay, handler } = await reviewTodoRuntime(process.cwd());
+    const target = { backend: "codex" as const, threadId: "local" };
+    await overlay.setThreadParent({ ...target, parentThreadId: CONTEXT.threadId });
+    if (!immediate) await overlay.setThreadParent({ ...CONTEXT, parentThreadId: "root" });
+    await overlay.setThreadParent({
+      backend: CONTEXT.backend, threadId: immediate ? CONTEXT.threadId : "root",
+      parentThreadId: "remote", parentThreadInstanceId: "peer",
+    });
+    const { todo } = await handler().add(target, { title: "Local" });
+    expect(await tool("list_todos", handler()).dispatch(target, CONTEXT)).toMatchObject({ ok: true });
+    expect(await tool("resolve_todo", handler()).dispatch({ ...target, id: todo.id }, CONTEXT))
+      .toMatchObject({ ok: true });
+  });
+
+  it.each([
+    { sources: ["codex"], allowed: true },
+    { sources: ["codex", "claude"], allowed: false },
+    { sources: ["codex", "acp:other"], allowed: false },
+    { sources: [], allowed: false },
+  ] as const)("resolves legacy Claude parents against local owners $sources", async ({ sources, allowed }) => {
+    const { overlay, handler, loadOwners } = await reviewTodoRuntime(process.cwd());
+    const target = { backend: "claude" as const, threadId: "legacy" };
+    vi.spyOn(overlay, "getThreadOverlayState").mockImplementation(async ({ threadId }) =>
+      threadId === target.threadId ? {
+        ...target, executionMode: "default", extraLinkedDirectories: [], parentThreadId: CONTEXT.threadId,
+      } : undefined);
+    loadOwners.mockResolvedValue([
+      ...sources.map((source) => ({ source, id: CONTEXT.threadId, title: "Parent" })),
+      { source: "claude", id: CONTEXT.threadId, title: "Peer", federation: {} },
+    ]);
+    const { todo } = await handler().add(target, { title: "Legacy" });
+    expect(await tool("list_todos", handler()).dispatch(target, CONTEXT)).toMatchObject({ ok: allowed });
+    expect(await tool("resolve_todo", handler()).dispatch({ ...target, id: todo.id }, CONTEXT))
+      .toMatchObject({ ok: allowed });
+  });
+
   it.each(["parent", "handoff"] as const)("scopes both tools to the current subtree via %s", async (edge) => {
     const runtime = await reviewTodoRuntime(process.cwd());
     const handler = runtime.handler();
@@ -531,14 +594,16 @@ describe("thread to-do tool dispatch", () => {
       if (!parent || backend !== "codex") return undefined;
       return {
         backend, threadId, executionMode: "default", extraLinkedDirectories: [],
-        ...(edge === "parent" || threadId === "remote"
-          ? { parentThreadId: parent, ...(threadId === "remote" ? { parentThreadInstanceId: "peer" } : {}) }
-          : { handoffOrigin: {
-              sourceBackend: backend, sourceThreadId: parent, groupingMode: "subthread", seedMode: "clean",
-              createdAt: 1, workspace: {
-                mode: "none", git: { kind: "none", worktreeCreationAvailable: false, unavailableReason: "none" },
-              },
-            } }),
+        parentThreadId: parent, parentThreadBackend: backend,
+        ...(threadId === "remote" ? { parentThreadInstanceId: "peer" } : {}),
+        ...(edge === "handoff" ? {
+          handoffOrigin: {
+            sourceBackend: backend, sourceThreadId: parent, groupingMode: "subthread", seedMode: "clean",
+            createdAt: 1, workspace: {
+              mode: "none", git: { kind: "none", worktreeCreationAvailable: false, unavailableReason: "none" },
+            },
+          },
+        } : {}),
       };
     });
     const list = tool("list_todos", handler);

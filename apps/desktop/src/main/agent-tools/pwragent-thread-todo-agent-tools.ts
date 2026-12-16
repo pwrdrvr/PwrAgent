@@ -88,6 +88,8 @@ type ThreadTodoToolContext = {
 
 type TodoOwner = Pick<ThreadTodoToolContext, "backend" | "threadId">;
 
+type LegacyParentResolver = (child: TodoOwner, parentId: string) => AppServerBackendKind | undefined;
+
 const OWNER_PROPERTIES = {
   backend: { type: "string", description: "Local descendant's provider. Supply with threadId." },
   threadId: { type: "string", description: "Local descendant's thread ID. Supply with backend." },
@@ -96,6 +98,7 @@ const OWNER_GUIDANCE =
   "Defaults to this thread. Coordinators can pass backend and threadId together for one local child or deeper descendant without waking it.";
 
 export type PwrAgentThreadTodoHandler = {
+  loadLegacyParentResolver?: () => Promise<LegacyParentResolver>;
   readOverlay?: (owner: TodoOwner) => Promise<ThreadOverlayState | undefined>;
   reviews?: PwrAgentThreadReviewHandler;
   /** Returns IDs whose import failed and may be retried with a later read. */
@@ -198,6 +201,7 @@ async function todoOwner(
 
   // Continue above the caller so a cycle through it cannot confer access.
   const visited = new Set<string>();
+  let resolveLegacy: LegacyParentResolver | undefined;
   let owner: TodoOwner = target;
   let found = false;
   while (visited.size < 128) {
@@ -207,15 +211,28 @@ async function todoOwner(
     found ||= isCaller(owner);
     const row = await handler.readOverlay?.(owner);
     if (row && (row.backend !== owner.backend || row.threadId !== owner.threadId
-      || row.parentThreadInstanceId || row.archiveTombstonedAt !== undefined)) break;
-    if (row?.parentThreadId) {
-      owner = { backend: row.parentThreadBackend ?? owner.backend, threadId: row.parentThreadId };
-    } else if (row?.handoffOrigin?.groupingMode === "subthread") {
-      owner = { backend: row.handoffOrigin.sourceBackend, threadId: row.handoffOrigin.sourceThreadId };
-    } else {
+      || row.archiveTombstonedAt !== undefined)) break;
+    // Detachment clears the current link but retains handoff provenance.
+    // A remote edge ends the local chain and cannot establish ancestry.
+    if (!row?.parentThreadId || row.parentThreadInstanceId) {
       if (found) return target;
       break;
     }
+    let backend = row.parentThreadBackend;
+    if (!backend) {
+      if (!resolveLegacy) {
+        if (!handler.loadLegacyParentResolver) break;
+        resolveLegacy = await handler.loadLegacyParentResolver();
+        // Inventory may await providers. Recheck placement from the target.
+        visited.clear();
+        owner = target;
+        found = false;
+        continue;
+      }
+      backend = resolveLegacy(owner, row.parentThreadId);
+      if (!backend) break;
+    }
+    owner = { backend, threadId: row.parentThreadId };
   }
   throw new ThreadTodoError("not_found", "Target must be this thread or a verified local descendant.");
 }

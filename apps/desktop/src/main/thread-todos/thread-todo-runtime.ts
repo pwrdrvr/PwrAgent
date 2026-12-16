@@ -37,7 +37,8 @@ import {
   threadTodoPlacementParent,
   threadTodoProjectIsChoosable,
 } from "@pwragent/shared/contracts/thread-todos";
-import { NAVIGATION_QUERY_MAX_PAGE_ROWS } from "@pwragent/shared/contracts/navigation";
+import { resolveThreadParentKey } from "@pwragent/shared/subthreads";
+import { buildThreadIdentityKey, NAVIGATION_QUERY_MAX_PAGE_ROWS } from "@pwragent/shared/contracts/navigation";
 import { defaultModelOption } from "@pwragent/shared/model-defaults";
 import { normalizePullRequestUrl } from "@pwragent/shared/pull-request-review";
 import { resolveThreadTodoStartAccess } from "@pwragent/shared/thread-todo-access";
@@ -696,6 +697,25 @@ export function installThreadTodoRuntime(params: {
     };
   };
   registry.setPwrAgentThreadTodoHandler({
+    loadLegacyParentResolver: async () => {
+      // Index the complete local inventory once, only for pre-backend links.
+      type Candidate = { id: string; source: AppServerBackendKind; parentThreadId?: string };
+      const byId = new Map<string, Map<string, Candidate>>();
+      for (const { id, source, federation, archivedAt } of await params.feed.loadOwners()) {
+        if (federation || archivedAt !== undefined) continue;
+        const candidates = byId.get(id) ?? new Map<string, Candidate>();
+        candidates.set(buildThreadIdentityKey(source, id), { id, source });
+        byId.set(id, candidates);
+      }
+      return (child, parentThreadId) => {
+        const candidates = byId.get(parentThreadId);
+        if (!candidates) return undefined;
+        const key = resolveThreadParentKey<Candidate>({
+          id: child.threadId, source: child.backend, parentThreadId,
+        }, candidates);
+        return key ? candidates.get(key)?.source : undefined;
+      };
+    },
     readOverlay: (owner) => getDesktopOverlayStore().getThreadOverlayState(owner),
     reviews: {
       record: async (identity, input) => {
