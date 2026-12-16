@@ -4,9 +4,11 @@ import { validateCodexModelProviders, type CodexModelProviderSettings } from "@p
 import {
   codexProviderHeaderEnvValue,
   findCodexProviderAuthorizationHeader,
+  isValidCodexProviderHeaderName,
   type CodexProviderHeader,
   type CodexProviderQueryParam,
 } from "@pwragent/shared/codex-provider-gateway";
+import { providerRequestHeaders } from "../codex-app-server/local-responses-bridge.mjs";
 import { gatewaySettingsFromConfig } from "../settings/codex-model-provider-import";
 import { desktopSettingsPatchToEdits, parseDesktopSettingsToml } from "../settings/desktop-config";
 import { applyTomlEdits, parseTomlTables } from "../settings/toml-editor";
@@ -46,7 +48,7 @@ describe("gateway header import", () => {
 
   it("keeps a credential header's auth scheme, so choosing its key reproduces the header", () => {
     fc.assert(fc.property(
-      fc.constantFrom("Authorization", "X-Api-Key", "Proxy-Authorization", "X-Custom"),
+      fc.constantFrom("Authorization", "X-Api-Key", "X-Auth-Token", "X-Custom"),
       fc.constantFrom(...SCHEMES),
       secret,
       (name, scheme, credential) => {
@@ -187,7 +189,7 @@ describe("a provider's own API key and an Authorization gateway header", () => {
   // `env_http_headers`, while PwrAgent's own requests let the key win, so
   // the two paths authenticated differently.
   it("never combine: settings with both are refused without naming the value", () => {
-    const named = fc.constantFrom("Authorization", "authorization", "AUTHORIZATION", "X-Team", "Proxy-Authorization");
+    const named = fc.constantFrom("Authorization", "authorization", "AUTHORIZATION", "X-Team", "X-Authorization");
     const headerOf = fc.record({ name: named, value: secret }).map(({ name, value }): CodexProviderHeader =>
       ({ name, source: "value", value }));
     fc.assert(fc.property(
@@ -229,5 +231,23 @@ describe("a provider's own API key and an Authorization gateway header", () => {
       apiKeyId: KEYS[0],
       headers: [{ name: "X-Team", source: "value", value: "one" }],
     }]);
+  });
+});
+
+describe("gateway header names", () => {
+  // Counterexample: Settings saved Proxy-Authorization, and the portable
+  // bridge stripped it from every request, so the gateway never saw it.
+  it("are accepted only when the portable-discovery bridge forwards them", () => {
+    const reachesProvider = (header: string) => {
+      if (!isValidCodexProviderHeaderName(header)) return;
+      expect(providerRequestHeaders({ [header.toLowerCase()]: "v" }), header)
+        .toHaveProperty(header.toLowerCase(), "v");
+    };
+    for (const header of [
+      "Proxy-Authorization", "TE", "Upgrade", "Expect", "Keep-Alive", "Trailer", "Accept-Encoding",
+      "Content-Encoding", "Proxy-Authenticate", "Connection", "Host", "X-Org-Id", "Authorization", "api-key",
+    ]) reachesProvider(header);
+    fc.assert(fc.property(fc.stringMatching(/^[A-Za-z][A-Za-z0-9-]{0,20}$/u), reachesProvider), { numRuns: RUNS });
+    expect(isValidCodexProviderHeaderName("X-Org-Id")).toBe(true);
   });
 });

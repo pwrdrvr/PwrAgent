@@ -1,4 +1,6 @@
 import {
+  codexProviderHeaderAuthScheme,
+  looksLikeCredential,
   withCodexProviderQueryParams,
   type CodexProviderGatewayRequest,
 } from "@pwragent/shared/codex-provider-gateway";
@@ -779,12 +781,6 @@ function describeErrorBody(text: string): string {
 /** A word of error text, masking characters and ellipses included. */
 const ERROR_TEXT_TOKEN = /[\p{L}\p{N}_*.\u2026-]+/gu;
 
-/**
- * An endpoint's error text can quote the key it was sent: whole, cut short,
- * or masked (`abcd****wxyz`, `...wxyz9`). Before the text reaches a window,
- * a peer or a log, every word that holds any 4-character run of the key
- * becomes `[key]`, as does any word shaped like an API key.
- */
 /** Names only: a header value never enters the cache key or a log. */
 function gatewayFingerprint(gateway: CodexProviderGatewayRequest | undefined): string {
   if (!gateway) return "";
@@ -794,27 +790,44 @@ function gatewayFingerprint(gateway: CodexProviderGatewayRequest | undefined): s
   ].join("\u0001");
 }
 
+/**
+ * A gateway can echo a request header into its error body. Every header
+ * value is removed whole; a credential header's credential, without its auth
+ * scheme, is also removed in every form `redactSecret` catches for a key.
+ */
 function redactGatewayValues(error: unknown, gateway: CodexProviderGatewayRequest | undefined): unknown {
   if (!gateway || !(error instanceof Error)) return error;
   let message = error.message;
-  for (const value of Object.values(gateway.headers)) {
+  for (const [name, value] of Object.entries(gateway.headers)) {
     if (value.length >= 4) message = message.split(value).join("[redacted]");
+    if (looksLikeCredential(name, value)) {
+      const credential = value.slice(codexProviderHeaderAuthScheme(value)?.length ?? 0).trim();
+      message = redactKeyRuns(message, credential, "[redacted]");
+    }
   }
   return message === error.message ? error : new Error(message);
 }
 
+/** Every word of `text` that holds any 4-character run of `key` becomes `mark`. */
+function redactKeyRuns(text: string, key: string, mark: string): string {
+  if (key.length < 4) return text;
+  const runs = new Set(Array.from({ length: key.length - 3 }, (_, index) => key.slice(index, index + 4)));
+  return text.split(key).join(mark).replace(ERROR_TEXT_TOKEN, (word) => {
+    for (let index = 0; index + 4 <= word.length; index += 1) {
+      if (runs.has(word.slice(index, index + 4))) return mark;
+    }
+    return word;
+  });
+}
+
+/**
+ * An endpoint's error text can quote the key it was sent: whole, cut short,
+ * or masked (`abcd****wxyz`, `...wxyz9`). Before the text reaches a window,
+ * a peer or a log, every word that holds any 4-character run of the key
+ * becomes `[key]`, as does any word shaped like an API key.
+ */
 function redactSecret(text: string, apiKey: string | undefined): string {
-  let redacted = text;
-  if (apiKey && apiKey.length >= 4) {
-    redacted = redacted.split(apiKey).join("[key]");
-    const runs = new Set(Array.from({ length: apiKey.length - 3 }, (_, index) => apiKey.slice(index, index + 4)));
-    redacted = redacted.replace(ERROR_TEXT_TOKEN, (word) => {
-      for (let index = 0; index + 4 <= word.length; index += 1) {
-        if (runs.has(word.slice(index, index + 4))) return "[key]";
-      }
-      return word;
-    });
-  }
+  let redacted = apiKey ? redactKeyRuns(text, apiKey, "[key]") : text;
   redacted = redacted.replace(/\b(?:sk|pk|rk|key)-[A-Za-z0-9_*.-]{6,}/gu, "[key]");
   return redacted.slice(0, MAX_ERROR_LENGTH);
 }

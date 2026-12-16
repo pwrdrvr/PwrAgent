@@ -47,8 +47,10 @@ const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/u;
 const SINGLE_LINE = /^[^\0\r\n]*$/u;
 
 /**
- * Headers Codex or the HTTP stack set themselves. A gateway header with one
- * of these names would be sent twice or break the request framing.
+ * Headers Codex or the HTTP stack set themselves, and hop-by-hop headers the
+ * portable-discovery bridge never forwards (`providerRequestHeaders`). A
+ * gateway header with one of these names would be sent twice, break the
+ * request framing, or silently never reach the provider.
  */
 const RESERVED_HEADER_NAMES: ReadonlySet<string> = new Set([
   "content-length",
@@ -56,6 +58,15 @@ const RESERVED_HEADER_NAMES: ReadonlySet<string> = new Set([
   "host",
   "transfer-encoding",
   "connection",
+  "keep-alive",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "te",
+  "trailer",
+  "upgrade",
+  "content-encoding",
+  "accept-encoding",
+  "expect",
 ]);
 
 export function isValidCodexProviderHeaderName(name: string): boolean {

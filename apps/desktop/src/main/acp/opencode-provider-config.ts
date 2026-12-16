@@ -343,9 +343,25 @@ function allocateUniqueEnvVar(
   }
 }
 
-/** A variable for one gateway header's value, unique across this config. */
-function allocateHeaderEnvVar(providerId: string, index: number, usedEnvVars: Set<string>): string {
-  const base = `PWRAGENT_OPENCODE_PROVIDER_${providerId.toUpperCase().replace(/[^A-Z0-9]/g, "_")}_HEADER_${index}`;
+/**
+ * The text an `{env:NAME}` placeholder's variable must hold. OpenCode
+ * substitutes it into the raw config text before parsing the JSON, then
+ * expands any `{file:...}` the result contains, so the value goes in as the
+ * body of a JSON string with every `{` escaped: it parses back to itself and
+ * can never open another placeholder.
+ */
+function openCodeEnvText(value: string): string {
+  return JSON.stringify(value).slice(1, -1).replace(/\{/gu, "\\u007b");
+}
+
+/** A variable for one gateway header or query value, unique across this config. */
+function allocateGatewayEnvVar(
+  providerId: string,
+  kind: "HEADER" | "QUERY",
+  index: number,
+  usedEnvVars: Set<string>,
+): string {
+  const base = `PWRAGENT_OPENCODE_PROVIDER_${providerId.toUpperCase().replace(/[^A-Z0-9]/g, "_")}_${kind}_${index}`;
   let candidate = base;
   for (let suffix = 2; usedEnvVars.has(candidate); suffix += 1) candidate = `${base}_${suffix}`;
   usedEnvVars.add(candidate);
@@ -366,12 +382,22 @@ function openCodeGatewayOptions(
   const headers: Record<string, string> = {};
   Object.entries(gateway.headers).forEach(([name, value], index) => {
     if (!value) return;
-    const envVar = allocateHeaderEnvVar(providerId, index, usedEnvVars);
-    setOwnProperty(env, envVar, value);
+    const envVar = allocateGatewayEnvVar(providerId, "HEADER", index, usedEnvVars);
+    setOwnProperty(env, envVar, openCodeEnvText(value));
     setOwnProperty(headers, name, `{env:${envVar}}`);
   });
   const queryParams: Record<string, string> = {};
-  for (const [name, value] of gateway.query) setOwnProperty(queryParams, name, value);
+  gateway.query.forEach(([name, value], index) => {
+    // A literal `{env:...}` or `{file:...}` here would be expanded by
+    // OpenCode, so such a value travels by variable too.
+    if (!value.includes("{")) {
+      setOwnProperty(queryParams, name, value);
+      return;
+    }
+    const envVar = allocateGatewayEnvVar(providerId, "QUERY", index, usedEnvVars);
+    setOwnProperty(env, envVar, openCodeEnvText(value));
+    setOwnProperty(queryParams, name, `{env:${envVar}}`);
+  });
   return {
     ...(Object.keys(headers).length > 0 ? { headers } : {}),
     ...(Object.keys(queryParams).length > 0 ? { queryParams } : {}),
@@ -639,7 +665,7 @@ export function buildOpenCodeProviderConfig(
     let apiKeyPlaceholder: string | undefined;
     if (secret) {
       const envVar = allocateUniqueEnvVar(id, usedEnvVars, nextEnvSuffixByBase);
-      setOwnProperty(env, envVar, secret);
+      setOwnProperty(env, envVar, openCodeEnvText(secret));
       apiKeyPlaceholder = `{env:${envVar}}`;
     }
 
@@ -686,7 +712,7 @@ export function buildOpenCodeProviderConfig(
     if (local) servesLocalProvider = true;
 
     const envVar = allocateUniqueEnvVar(id, usedEnvVars, nextEnvSuffixByBase);
-    setOwnProperty(env, envVar, secret);
+    setOwnProperty(env, envVar, openCodeEnvText(secret));
 
     setOwnProperty(providerMap, id, {
       name: entry.record.name.trim() || target.defaultName,

@@ -60,7 +60,7 @@ export function headersFromDrafts(rows: readonly GatewayHeaderDraft[]): CodexPro
     const blank = !name && !row.value.trim() && !row.env.trim() && !row.apiKeyId && !row.prefix;
     if (blank) return;
     if (!isValidCodexProviderHeaderName(name)) {
-      throw new Error(`Header ${index + 1} needs an HTTP header name, such as X-Org-Id. Codex sets Host and Content-Type itself.`);
+      throw new Error(`Header ${index + 1} needs an HTTP header name, such as X-Org-Id. Codex sets Host, Content-Type and connection headers itself.`);
     }
     if (seen.has(name.toLowerCase())) throw new Error(`The ${name} header is listed twice.`);
     seen.add(name.toLowerCase());

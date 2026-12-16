@@ -39,6 +39,27 @@ export function buildPortableProviderProbeArgs(
   ].flatMap((value) => ["-c", value]);
 }
 
+/**
+ * The probe Codex's whole environment. Header variables go first: an
+ * Environment header may name `HOME` or `CODEX_HOME`, and the probe must
+ * still run in its own throwaway home.
+ */
+export function portableProviderProbeEnv(
+  provider: Pick<CodexModelProviderSettings, "id">,
+  apiKey: string | undefined,
+  home: string,
+  headerEnv: Readonly<Record<string, string>> = {},
+): Record<string, string | undefined> {
+  return {
+    ...headerEnv,
+    HOME: process.env.HOME,
+    PATH: process.env.PATH,
+    TMPDIR: process.env.TMPDIR,
+    CODEX_HOME: home,
+    ...(apiKey ? { [codexModelProviderApiKeyEnv(provider.id)]: apiKey } : {}),
+  };
+}
+
 /** A fresh Codex home; credentials stay in the owning process and transport. */
 export async function verifyPortableProvider(
   provider: CodexModelProviderSettings,
@@ -74,9 +95,7 @@ export async function verifyPortableProvider(
     client = new CodexAppServerClient({
       command, portableDiscovery: true, authenticationRecovery: false,
       args: buildPortableProviderProbeArgs(provider, apiKey, runtime.overrides, headerEnv),
-      env: { HOME: process.env.HOME, PATH: process.env.PATH, TMPDIR: process.env.TMPDIR, CODEX_HOME: home,
-        ...headerEnv,
-        ...(apiKey ? { [codexModelProviderApiKeyEnv(provider.id)]: apiKey } : {}) },
+      env: portableProviderProbeEnv(provider, apiKey, home, headerEnv),
       resolveModelProviderIds: () => new Set([provider.id]),
     });
     let complete!: () => void;

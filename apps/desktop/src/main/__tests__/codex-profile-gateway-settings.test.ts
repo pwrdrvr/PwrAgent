@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { codexProviderHeaderEnv } from "@pwragent/shared/codex-provider-gateway";
+import { portableProviderProbeEnv } from "../codex-app-server/portable-provider-probe";
 import { DesktopSettingsService } from "../settings/desktop-settings-service";
 import { MemoryDesktopSecretStore } from "../settings/desktop-secret-store";
 import { nodeCodexHomeOverlayFs, type CodexHomeOverlayFs } from "../settings/codex-home-overlay";
@@ -210,5 +211,18 @@ describe("DesktopSettingsService gateway headers", () => {
     // a Codex-only provider uses.
     expect(reads.mock.calls.filter(([name]) => name.includes(keyId))).toHaveLength(1);
     expect(reads.mock.calls.filter(([name]) => name.includes(codexOnlyKeyId))).toHaveLength(0);
+  });
+});
+
+describe("portable discovery probe environment", () => {
+  // Counterexample: an Environment header reading CODEX_HOME replaced the
+  // probe's throwaway home with the operator's real one.
+  it("keeps its own home when a header variable shares a name with one it sets", () => {
+    const env = portableProviderProbeEnv({ id: "acme" }, undefined, "/probe/home", {
+      CODEX_HOME: "/operator/codex",
+      HOME: "/operator",
+      ACME_TOKEN: "header-value",
+    });
+    expect(env).toMatchObject({ CODEX_HOME: "/probe/home", HOME: process.env.HOME, ACME_TOKEN: "header-value" });
   });
 });

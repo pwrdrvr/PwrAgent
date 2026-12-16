@@ -10,11 +10,18 @@ const RUNS = Number(process.env.MBT_RUNS ?? 50);
 // must still come out distinct.
 const ID = fc.constantFrom("acme", "acme-gw", "acme_gw", "beta");
 const HARNESSES = fc.constantFrom<ModelProviderHarness[]>(["codex"], ["opencode"], ["codex", "opencode"]);
-// Every value is distinctive, so finding one in the staged file means it leaked.
-const VALUE = fc.stringMatching(/^[A-Za-z0-9]{6,20}$/u).map((value) => `secret-${value}`);
+// Every value opens with a distinctive core, so finding the core in the
+// staged file means the value leaked. The tails are text OpenCode's loader
+// treats specially: JSON syntax, and its own `{env:}` and `{file:}` forms.
+const SPECIAL = fc.constantFrom("", "\"", "\\", "\\\"", " {file:/etc/hosts}", "{env:HOME}", "}{", "\\u007b");
+const VALUE = fc.tuple(fc.stringMatching(/^[A-Za-z0-9]{6,20}$/u), SPECIAL)
+  .map(([core, tail]) => `secret-${core}${tail}`);
 const HEADERS = fc.dictionary(fc.constantFrom("Authorization", "X-Team", "X-Org", "api-key"), VALUE, { maxKeys: 4 });
 const QUERY = fc.uniqueArray(
-  fc.tuple(fc.constantFrom("api-version", "team", "region"), fc.constantFrom("2025-04-01", "x y", "")),
+  fc.tuple(
+    fc.constantFrom("api-version", "team", "region"),
+    fc.constantFrom("2025-04-01", "x y", "", "a\"b", "{env:HOME}", "{file:/etc/hosts}"),
+  ),
   { maxLength: 3, selector: ([name]) => name },
 );
 
@@ -35,15 +42,16 @@ const CASE: fc.Arbitrary<Case> = fc.record({
   ...(gateway ? { gateway } : {}),
 }));
 
-/** What OpenCode sends: each `{env:NAME}` placeholder read from the launch environment. */
-function sentHeaders(runtime: OpenCodeRuntimeConfig, id: string): Record<string, string> | undefined {
-  const headers = runtime.config.provider[id]?.options.headers;
-  if (!headers) return undefined;
-  return Object.fromEntries(Object.entries(headers).map(([name, placeholder]) => {
-    const match = /^\{env:([A-Za-z0-9_]+)\}$/u.exec(placeholder);
-    expect(match, `${id} ${name} is not an env placeholder`).not.toBeNull();
-    return [name, runtime.env[match![1]]];
-  }));
+/**
+ * The config OpenCode 1.19 reads: it replaces each `{env:NAME}` in the raw
+ * file text (falling back to its own environment, which here holds nothing
+ * of ours), then each `{file:...}` with that file's text, then parses.
+ */
+function openCodeLoads(runtime: OpenCodeRuntimeConfig): OpenCodeRuntimeConfig["config"] {
+  const text = JSON.stringify(runtime.config, null, 2)
+    .replace(/\{env:([^}]+)\}/gu, (_, name: string) => runtime.env[name] ?? "")
+    .replace(/\{file:[^}]+\}/gu, "FILE CONTENTS");
+  return JSON.parse(text) as OpenCodeRuntimeConfig["config"];
 }
 
 describe("OpenCode gateway headers", () => {
@@ -55,23 +63,26 @@ describe("OpenCode gateway headers", () => {
         gateways: Object.fromEntries(cases.flatMap((entry) => entry.gateway ? [[entry.provider.id, entry.gateway]] : [])),
       });
       const staged = JSON.stringify(runtime?.config ?? {});
+      const loaded = runtime ? openCodeLoads(runtime) : undefined;
       for (const entry of cases) {
         for (const value of [entry.key, ...Object.values(entry.gateway?.headers ?? {})]) {
-          if (value) expect(staged).not.toContain(value);
+          if (value) expect(staged).not.toContain(/^secret-[A-Za-z0-9]+/u.exec(value)![0]);
         }
         const runsOnOpenCode = entry.provider.harnesses!.includes("opencode");
         if (!runsOnOpenCode) {
           expect(runtime?.config.provider[entry.provider.id]).toBeUndefined();
           continue;
         }
+        for (const placeholder of Object.values(runtime!.config.provider[entry.provider.id].options.headers ?? {})) {
+          expect(placeholder).toMatch(/^\{env:[A-Z0-9_]+\}$/u);
+        }
+        const options = loaded!.provider[entry.provider.id].options;
         const headers = entry.gateway?.headers ?? {};
-        expect(sentHeaders(runtime!, entry.provider.id)).toEqual(Object.keys(headers).length ? headers : undefined);
+        expect(options.headers).toEqual(Object.keys(headers).length ? headers : undefined);
         const query = Object.fromEntries(entry.gateway?.query ?? []);
-        expect(runtime!.config.provider[entry.provider.id].options.queryParams)
-          .toEqual(Object.keys(query).length ? query : undefined);
+        expect(options.queryParams).toEqual(Object.keys(query).length ? query : undefined);
         // The provider's own key still reaches OpenCode unchanged.
-        const apiKey = runtime!.config.provider[entry.provider.id].options.apiKey;
-        expect(apiKey ? runtime!.env[/^\{env:([A-Z0-9_]+)\}$/u.exec(apiKey)![1]] : undefined).toBe(entry.key);
+        expect(options.apiKey).toBe(entry.key);
       }
     }), { numRuns: RUNS });
   });
