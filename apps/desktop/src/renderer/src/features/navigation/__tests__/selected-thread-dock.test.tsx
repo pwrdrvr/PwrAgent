@@ -3,6 +3,7 @@ import { createRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { SelectedThreadDock } from "../SelectedThreadDock";
+import { DOCK_HOLD_ATTRIBUTE, holdThreadDock } from "../selected-thread-dock-reserve";
 
 const originalScrollIntoView = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollIntoView");
 let scrollIntoView: ReturnType<typeof vi.fn>;
@@ -187,6 +188,43 @@ describe("SelectedThreadDock", () => {
     view.unmount();
     expect(region.classList.contains("has-selected-thread-dock-top")).toBe(false);
     expect(region.style.getPropertyValue("--selected-thread-dock-reserve")).toBe("");
+  });
+
+  // A pressed disclosure that followed the dock's arrival holds the list
+  // there. The dock judges the row as if it were not there, so by that
+  // measure the follow can uncover the row; leaving then would drop the
+  // band the control followed, a reserve from where it was pressed.
+  describe("held by a press", () => {
+    it("stays at its edge while the list rests where the press held it", () => {
+      const region = mountList(-300);
+      const view = renderDock(region);
+      expect(dock()?.dataset.edge).toBe("top");
+      holdThreadDock(region, 0);
+      place(region.querySelector("[data-row='open']")!, 300, 60);
+      view.rerender(dockElement(region, "open", {}));
+      expect(dock()?.dataset.edge).toBe("top");
+      expect(region.classList.contains("has-selected-thread-dock-top")).toBe(true);
+    });
+
+    it("leaves, and ends the hold, once the list has moved from there", () => {
+      const region = mountList(-300);
+      const view = renderDock(region);
+      holdThreadDock(region, 40);
+      place(region.querySelector("[data-row='open']")!, 300, 60);
+      view.rerender(dockElement(region, "open", {}));
+      expect(dock()).toBeNull();
+      expect(region.hasAttribute(DOCK_HOLD_ATTRIBUTE)).toBe(false);
+      expect(region.classList.contains("has-selected-thread-dock-top")).toBe(false);
+    });
+
+    it("keeps only the thread it was placed for", () => {
+      const region = mountList(-300);
+      const view = renderDock(region);
+      holdThreadDock(region, 0);
+      // The batch row at 300 is in view: the next thread needs no dock.
+      view.rerender(dockElement(region, "other", {}));
+      expect(dock()).toBeNull();
+    });
   });
 
   // A project-index jump lands its project under the dock, and the jump can
@@ -450,6 +488,7 @@ describe("SelectedThreadDock", () => {
       place(region.querySelector("[data-header='pwragent']")!, 100, 30);
       place(region.querySelector("[data-directory-key='pwragent']")!, 100, 30);
       closeProject(region, "pwragent");
+      place(region.querySelector("[data-header='pwragent'] .directory-row__summary")!, 100, 30);
       renderDock(region, "open", { directoryKeys: ["pwragent"] });
       expect(dock()).toBeNull();
     });
@@ -469,7 +508,20 @@ describe("SelectedThreadDock", () => {
       const region = mountList(900, { hidden: true });
       place(region.querySelector("[data-directory-key='pwrgit']")!, 100, 30);
       closeProject(region, "pwrgit");
+      place(region.querySelector("[data-header='pwrgit'] .directory-row__summary")!, 100, 30);
       renderDock(region, "open", { directoryKeys: ["pwragent", "pwrgit"] });
+      expect(dock()).toBeNull();
+    });
+
+    it("judges a closed project by its header, not the section's few pixels above it", () => {
+      // A pressed header held where it was pressed, at the list's top edge:
+      // the section's box starts just above the edge, the header inside it.
+      const region = mountList(900, { hidden: true });
+      place(region.querySelector("[data-header='pwrgit']")!, -200, 30);
+      place(region.querySelector("[data-directory-key='pwragent']")!, 98, 28);
+      closeProject(region, "pwragent");
+      place(region.querySelector("[data-header='pwragent'] .directory-row__summary")!, 100, 26);
+      renderDock(region, "open", { directoryKeys: ["pwragent"] });
       expect(dock()).toBeNull();
     });
 

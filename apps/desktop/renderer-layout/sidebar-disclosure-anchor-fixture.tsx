@@ -287,6 +287,35 @@ window.disclosureProbe = {
       scroller.scrollTop += row.getBoundingClientRect().top - scroller.getBoundingClientRect().top + past;
     }
   },
+  topStackEdge: (id) => {
+    const control = controlElements().find((candidate) => candidate.id === id)?.element;
+    const scroller = lane();
+    if (!control || !scroller) return null;
+    const box = control.getBoundingClientRect();
+    const x = (box.left + box.right) / 2;
+    let edge = scroller.getBoundingClientRect().top;
+    for (let guard = 0; guard < 12; guard++) {
+      const hit = elementAt(x, edge + 0.5);
+      if (!hit || control.contains(hit)) break;
+      const dock = hit.closest(".selected-thread-dock, .selected-thread-dock-band");
+      const sticky = dock ? null : hit.closest<HTMLElement>(".directory-row__header, .directory-row__thread-divider");
+      let stuck = false;
+      if (sticky && getComputedStyle(sticky).position === "sticky") {
+        const drawn = sticky.getBoundingClientRect().top;
+        const position = sticky.style.position;
+        sticky.style.position = "static";
+        stuck = drawn > sticky.getBoundingClientRect().top + 1;
+        sticky.style.position = position;
+      }
+      const member = dock ?? (stuck ? sticky : null);
+      if (!member) break;
+      const bottom = member.getBoundingClientRect().bottom;
+      if (bottom <= edge) break;
+      edge = bottom;
+    }
+    const disclosure = control.closest(".directory-row__thread-divider, .directory-row__summary") ?? control;
+    return edge + box.top - disclosure.getBoundingClientRect().top;
+  },
 };
 
 // Which control each pointer press landed on. Layout can still change between

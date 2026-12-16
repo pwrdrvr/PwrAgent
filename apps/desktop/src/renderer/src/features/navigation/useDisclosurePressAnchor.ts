@@ -8,6 +8,8 @@ import {
 } from "./directory-section-dom";
 import {
   bottomDockReserve,
+  holdThreadDock,
+  releaseThreadDockHold,
   topDockRegionOf,
   topDockReserve,
 } from "./selected-thread-dock-reserve";
@@ -36,7 +38,9 @@ type DisclosurePress = {
   top: number;
   /** Stuck to the top of the list, under the dock's reserve. */
   stuckToTop: boolean;
+  /** The dock's reserve at each edge when the control was pressed. */
   reserve: number;
+  bottomReserve: number;
   at: number;
 };
 
@@ -47,32 +51,64 @@ function disclosureExpanded(control: HTMLElement): string | null {
 }
 
 /**
- * Scroll the list so the pressed control is where it was pressed. A control
- * pressed where it stuck to the top keeps its place in that band, which the
- * dock lowers while it is at the top.
+ * Scroll the list so the pressed control is where it was pressed.
  *
- * Once the selected-thread dock has arrived after the press (`dockArrived`),
- * a control it covers moves just clear of it. The render that applies the
- * press still shows the dock from before (it settles a frame later, and may
- * be on its way out), so that hold leaves a dock already over the control
- * alone.
+ * `"pressed"` places it as the dock stood at the press, for a dock that has
+ * not changed since: a dock already over the control is left alone.
+ *
+ * `"dock"` follows the dock as it is now: a control pressed where it stuck
+ * to the top keeps its place in that band, which the dock lowers while it
+ * is at the top, and a control the dock covers moves just clear of it.
  */
-function holdPress(list: HTMLElement, press: DisclosurePress, dockArrived = false): boolean {
+function holdPress(list: HTMLElement, press: DisclosurePress, follow: "pressed" | "dock"): boolean {
   const control = press.find();
   if (!control) return false;
-  const target = press.top + (press.stuckToTop ? topDockReserve(list) - press.reserve : 0);
+  const topReserve = follow === "dock" ? topDockReserve(list) : press.reserve;
+  const target = press.top + (press.stuckToTop ? topReserve - press.reserve : 0);
   const delta = restingTop(control, list) - target;
   if (Math.abs(delta) >= 0.5) list.scrollTop += delta;
+  if (follow === "pressed") return true;
   const bottomReserve = bottomDockReserve(list);
-  const topReserve = topDockReserve(list);
-  if (!dockArrived || (bottomReserve === 0 && topReserve === 0)) return true;
+  if (bottomReserve === 0 && topReserve === 0) return true;
   const box = control.getBoundingClientRect();
   const bounds = list.getBoundingClientRect();
   const bottomEdge = bounds.bottom - bottomReserve;
   const topEdge = bounds.top + topReserve;
   if (bottomReserve > 0 && box.bottom > bottomEdge) list.scrollTop += box.bottom - bottomEdge;
-  else if (topReserve > 0 && !press.stuckToTop && box.top < topEdge) list.scrollTop -= topEdge - box.top;
+  else if (topReserve > 0 && !press.stuckToTop) {
+    if (box.top < topEdge) list.scrollTop -= topEdge - box.top;
+    clearOfTopStack(list, control);
+  }
   return true;
+}
+
+/** What sticks to the top of the list, under the dock while it is there. */
+const TOP_STACK = ".directory-row__header, .directory-row__thread-divider";
+
+/**
+ * Clear of the dock, a control can still be under what sticks below it: its
+ * project's header, and the section dividers stuck with it. A control that
+ * sticks itself then sits in that stack, where the next stuck divider draws
+ * over it; one that does not sits under the header. Let it rest where it is
+ * drawn, below whatever stuck box is still over its top edge. Each scroll
+ * can change the stack, so this looks again a few times at most.
+ */
+function clearOfTopStack(list: HTMLElement, control: HTMLElement): void {
+  const doc = control.ownerDocument;
+  for (let step = 0; step < 3; step++) {
+    const box = control.getBoundingClientRect();
+    let lift = box.top - restingTop(control, list);
+    if (lift <= 0.5 && typeof doc.elementsFromPoint === "function") {
+      // Read through what floats over the list (a tooltip's hover bridge,
+      // say) to the control itself or the stuck box drawn over it.
+      const cover = doc.elementsFromPoint((box.left + box.right) / 2, box.top + 1)
+        .map((element) => control.contains(element) ? control : element.closest(TOP_STACK))
+        .find((element) => element !== null);
+      lift = cover && cover !== control && !cover.contains(control) ? cover.getBoundingClientRect().bottom - box.top : 0;
+    }
+    if (lift <= 0.5) return;
+    list.scrollTop -= lift;
+  }
 }
 
 /**
@@ -101,11 +137,22 @@ export function useDisclosurePressAnchor(options: {
 
   const hold = (press: DisclosurePress): void => {
     const list = listRef.current;
-    if (!list || !holdPress(list, press)) return;
+    if (!list) return;
+    // Only a dock that differs from the one at the press is followed: one
+    // already there when the control was pressed stays as it was.
+    const dockChanged = topDockReserve(list) !== press.reserve || bottomDockReserve(list) !== press.bottomReserve;
+    if (!holdPress(list, press, dockChanged ? "dock" : "pressed")) return;
+    const region = topDockRegionOf(list);
+    const again = heldRef.current?.press === press;
+    // A new press starts from the dock as it is; an earlier one's hold ends.
+    if (region && !again) releaseThreadDockHold(region);
+    if (region && dockChanged && (topDockReserve(list) > 0 || bottomDockReserve(list) > 0)) {
+      holdThreadDock(region, list.scrollTop);
+    }
     heldRef.current = {
       press,
       scrollTop: list.scrollTop,
-      reholds: heldRef.current?.press === press ? heldRef.current.reholds : 0,
+      reholds: again ? heldRef.current?.reholds ?? 0 : 0,
     };
   };
 
@@ -156,10 +203,15 @@ export function useDisclosurePressAnchor(options: {
     if (!list || !region) return;
     const release = (): void => {
       heldRef.current = undefined;
+      releaseThreadDockHold(region);
     };
     // Only a dock arriving, or growing, is followed. One leaving needs
     // nothing: a control still stuck rises with its band, and an uncovered
     // one is already clear. Following it back would bring the dock again.
+    // Following it can also scroll the selected row out from under the
+    // stuck headers by the dock's own measure, which would send the dock
+    // away again with the control a reserve from where it was pressed. So
+    // the dock is held where it was followed, while the list rests there.
     let reserves = { top: topDockReserve(list), bottom: bottomDockReserve(list) };
     const rehold = (): void => {
       const previous = reserves;
@@ -171,24 +223,37 @@ export function useDisclosurePressAnchor(options: {
         return;
       }
       held.reholds += 1;
-      if (holdPress(list, held.press, true)) held.scrollTop = list.scrollTop;
+      if (holdPress(list, held.press, "dock")) held.scrollTop = list.scrollTop;
+      holdThreadDock(region, held.scrollTop);
     };
     // A fold the owner has not rendered yet keeps the control where it is
     // drawn when it lands. The operator may scroll on in the meantime, and
-    // holding it where it was clicked would scroll the list back.
+    // holding it where it was clicked would scroll the list back. The dock
+    // can arrive or leave with that scroll, a frame after it, and move a
+    // stuck control without another scroll: it is followed too, and the
+    // control is then drawn under the dock as it is now, stuck to the top
+    // or not as the scroll left it.
     const follow = (): void => {
       const press = pendingRef.current;
       const control = press?.find();
-      if (press && control) press.top = control.getBoundingClientRect().top;
+      if (!press || !control) return;
+      press.top = control.getBoundingClientRect().top;
+      press.stuckToTop = press.top > restingTop(control, list) + 1;
+      press.reserve = topDockReserve(list);
+      press.bottomReserve = bottomDockReserve(list);
     };
     const intents = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
-    const dock = new MutationObserver(rehold);
+    const dock = new MutationObserver(() => {
+      follow();
+      rehold();
+    });
     dock.observe(region, { attributes: true, attributeFilter: ["class", "style"] });
     for (const type of intents) list.addEventListener(type, release, { passive: true });
     list.addEventListener("scroll", follow, { passive: true });
     attachedRef.current = {
       list,
       detach: () => {
+        release();
         dock.disconnect();
         for (const type of intents) list.removeEventListener(type, release);
         list.removeEventListener("scroll", follow);
@@ -244,6 +309,7 @@ export function useDisclosurePressAnchor(options: {
       top,
       stuckToTop: top > restingTop(control, list) + 1,
       reserve: topDockReserve(list),
+      bottomReserve: bottomDockReserve(list),
       at: Date.now(),
     };
   };

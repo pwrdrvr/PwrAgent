@@ -22,6 +22,7 @@ import {
 } from "./selected-thread-dock";
 import {
   BOTTOM_DOCK_CLASS,
+  DOCK_HOLD_ATTRIBUTE,
   THREAD_DOCK_DRAG_LIFT_EVENT,
   TOP_DOCK_CLASS,
   TOP_DOCK_RESERVE_CHANGE_EVENT,
@@ -29,6 +30,8 @@ import {
   TOP_DOCK_RESERVE_SAMPLE_EVENT,
   bottomDockReserve,
   clearTopDockReserve,
+  releaseThreadDockHold,
+  threadDockHeld,
   topDockReserve,
 } from "./selected-thread-dock-reserve";
 import { formatRelativeTime } from "./thread-time";
@@ -177,12 +180,22 @@ function isProjectSection(element: Element): boolean {
   return element.classList.contains("directory-row");
 }
 
+const CLOSED_PROJECT_HEADER = ".directory-row__summary[aria-expanded='false']";
+
 // A closed project that holds the open thread draws its header selected. An
 // open one shows nothing for a thread it has not drawn a row for: one past
 // the loaded page, or under a collapsed Unpinned divider.
 function speaksForThread(holder: Element): boolean {
-  return !isProjectSection(holder)
-    || holder.querySelector(".directory-row__summary[aria-expanded='false']") !== null;
+  return !isProjectSection(holder) || holder.querySelector(CLOSED_PROJECT_HEADER) !== null;
+}
+
+// What of a holder stands where the thread would be. A closed project does
+// so by its header, not by the section's box around it: a header held just
+// inside the list's top edge would otherwise count as cut off by the
+// section's own few pixels above it, and bring the dock for a thread whose
+// project is in plain view.
+function holderFace(holder: Element): Element {
+  return isProjectSection(holder) ? holder.querySelector(CLOSED_PROJECT_HEADER) ?? holder : holder;
 }
 
 type DockElements = {
@@ -241,7 +254,7 @@ function measure(
   }
   const held = rows.length === 0 ? elements.holders ??= holdersOf(lane, holders) : [];
   for (const holder of held) {
-    extents.push(extentOf(holder));
+    extents.push(extentOf(holderFace(holder)));
   }
   const listTop = view.top;
   let bandTop = listTop;
@@ -363,7 +376,10 @@ function observeDockLayout(
           }
           changed = true;
         }
-      } else if (record.target !== region) {
+      } else if (record.target === region) {
+        // A press's hold on the dock ending (or starting) changes whether it may leave.
+        if (record.attributeName === DOCK_HOLD_ATTRIBUTE) changed = true;
+      } else {
         if (record.attributeName === "data-thread-key" || record.attributeName === "data-starting-thread-key"
           || record.attributeName === "data-directory-key") {
           forgetTargets();
@@ -499,7 +515,10 @@ function observeDockLayout(
     subtree: true,
     characterData: true,
     attributes: true,
-    attributeFilter: ["aria-expanded", "class", "data-directory-key", "data-thread-key", "data-starting-thread-key", "style"],
+    attributeFilter: [
+      "aria-expanded", "class", "data-directory-key", "data-thread-key", "data-starting-thread-key", "style",
+      DOCK_HOLD_ATTRIBUTE,
+    ],
   });
   mutation?.observe(document.documentElement, { attributes: true, attributeFilter: ["data-density"] });
   document.fonts?.addEventListener("loadingdone", schedule);
@@ -568,6 +587,8 @@ export const SelectedThreadDock = memo(function SelectedThreadDock(props: Select
   const directoriesKey = props.directoryKeys.join("\n");
   const [dock, setDock] = useState<DockState>();
   const dockRef = useRef<DockState | undefined>(undefined);
+  // The thread the dock was placed for, so a press's hold keeps only that.
+  const dockThreadRef = useRef<string | undefined>(undefined);
   const rowRef = useRef<HTMLElement | undefined>(undefined);
   const cardRef = useRef<HTMLButtonElement>(null);
   const measuredCardHeightRef = useRef<number | undefined>(undefined);
@@ -624,8 +645,22 @@ export const SelectedThreadDock = memo(function SelectedThreadDock(props: Select
         directoryKeys: directoriesKey ? directoriesKey.split("\n") : [],
       }, elements, topDockReserve(region), bottomDockReserve(region), revealPending)
       : undefined;
-    const next = measured?.state;
-    rowRef.current = next ? measured?.row : undefined;
+    let next = measured?.state;
+    // A pressed disclosure that followed this dock's arrival holds it while
+    // the list rests where the press put it (`holdThreadDock`). Judged as if
+    // the dock were not there, the row it stands for can seem uncovered at
+    // that rest; leaving would drop the band the control followed.
+    const held = !next && dockRef.current !== undefined && dockThreadRef.current === threadKey
+      && region !== null && lane !== undefined && elements !== undefined && !elements.dragging
+      && threadDockHeld(region, lane.scrollTop);
+    if (held) next = dockRef.current;
+    else {
+      if (region && lane && region.hasAttribute(DOCK_HOLD_ATTRIBUTE) && !threadDockHeld(region, lane.scrollTop)) {
+        releaseThreadDockHold(region);
+      }
+      rowRef.current = next ? measured?.row : undefined;
+    }
+    dockThreadRef.current = next ? threadKey : undefined;
     updateReserve(next?.edge);
     if (focusOnArrivalRef.current !== undefined) {
       const arrived = revealPending && !next ? measured?.row : undefined;

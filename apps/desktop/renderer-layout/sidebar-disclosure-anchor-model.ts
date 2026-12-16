@@ -79,6 +79,13 @@ export type DisclosureProbe = {
   laneLimits(): { atTop: boolean; atBottom: boolean };
   /** Scroll the lane so the project's top is `past` px above the lane's top. */
   scrollProjectPast(key: string, past: number): void;
+  /**
+   * Where the control's top is when its disclosure (the divider, header or
+   * toggle around it) rests just under the stack stuck to the top of the
+   * list: the dock, then each header or divider stuck under it, read down
+   * the control's middle. Null when the control is gone.
+   */
+  topStackEdge(id: string): number | null;
 };
 
 declare global {

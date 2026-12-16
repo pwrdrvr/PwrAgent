@@ -16,8 +16,10 @@ import type {
  * opening a section from where its divider sticks to the bottom of the list
  * scrolls to the section's start, so its rows show; a control stuck to the
  * top or bottom moves by the dock's reserve when the press hides or shows
- * the selected row; a control the dock comes to cover moves just clear of
- * it; and a lane already at its top or bottom cannot scroll any further.
+ * the selected row and the dock stays or stays away (a dock that arrives
+ * and leaves again moves nothing); a control the dock comes to cover moves
+ * just clear of it, and of the header stuck under it at the top; and a lane
+ * already at its top or bottom cannot scroll any further.
  */
 
 const project = (overrides: Partial<DisclosureModelProject> = {}): DisclosureModelProject => ({
@@ -72,6 +74,7 @@ async function press(page: Page, id: string, x: number, y: number, options: Pres
     before: window.disclosureProbe.controls().find((candidate) => candidate.id === control),
     hit: window.disclosureProbe.hits(control, px, py),
     pressed: window.disclosureProbe.describeAt(px, py),
+    edges: window.disclosureProbe.dockEdges(),
   }), [id, x, y] as const);
   const before = snapshot.before;
   if (!before?.visible || !snapshot.hit) return undefined;
@@ -116,6 +119,7 @@ async function press(page: Page, id: string, x: number, y: number, options: Pres
     limits: window.disclosureProbe.laneLimits(),
     dock: window.disclosureProbe.dockReserve(),
     edges: window.disclosureProbe.dockEdges(),
+    stackEdge: window.disclosureProbe.topStackEdge(control),
   }), id);
   if (via === "pointer" && !after.landed) return undefined;
   return {
@@ -130,12 +134,14 @@ async function press(page: Page, id: string, x: number, y: number, options: Pres
     toggles: !(owner === "never" && before.kind !== "project"),
     limits: after.limits,
     dock: after.dock,
+    edgesBefore: snapshot.edges,
     edges: after.edges,
+    stackEdge: after.stackEdge,
   };
 }
 
 function violations(result: NonNullable<Awaited<ReturnType<typeof press>>>): string[] {
-  const { before, baseline, after, inPlace, toggles, limits, pressed, dock, edges } = result;
+  const { before, baseline, after, inPlace, toggles, limits, pressed, dock, edgesBefore, edges, stackEdge } = result;
   const found: string[] = [];
   if (!after) return [`${before.id} is gone after the press`];
   if ((after.expanded !== before.expanded) !== toggles) {
@@ -156,18 +162,17 @@ function violations(result: NonNullable<Awaited<ReturnType<typeof press>>>): str
   // only has to stay on screen.
   const clamped = (moved < 0 && limits.atTop) || (moved > 0 && limits.atBottom);
   // A control pressed where it stuck to the top keeps its place in that
-  // band, which the selected-thread dock lowers by its reserve. A fold that
-  // hides the selected row brings the dock; the band lowers, the selected
-  // row shows again under it, and the dock leaves with the control one
-  // reserve lower than it was pressed.
-  // The dock can also arrive over a control the press leaves in its strip,
-  // and leave again once the control has moved clear (it judges the
-  // selected row by positions the hold changes). The control then ends
-  // exactly one reserve from where it was pressed, still in view.
-  // At the top of the list the band can only be followed as far as the
-  // list scrolls.
-  const inBand = dock > 0 && (Math.abs(Math.abs(moved) - dock) <= 1
-    || (before.stuckToTop && limits.atTop && moved > 0 && moved < dock));
+  // band, which the selected-thread dock lowers by its reserve: one reserve
+  // lower when the press brings the dock to the top and it stays, one
+  // higher when the press sends it away. A dock that arrives and leaves
+  // again moves nothing. At the top of the list the band can only be
+  // followed as far as the list scrolls.
+  const dockCame = edgesBefore.top === null && edges.top !== null;
+  const dockLeft = edgesBefore.top !== null && edges.top === null;
+  const inBand = dock > 0 && before.stuckToTop && (
+    (dockCame && Math.abs(moved - dock) <= 1)
+    || (dockLeft && Math.abs(moved + dock) <= 1)
+    || (dockCame && limits.atTop && moved > 0 && moved < dock));
   // A control pressed while partly hidden at its top (scrolled off, or
   // under its project's stuck header) may move down by up to its own height
   // to show all of itself: a header or divider the press gives rows to stick
@@ -177,18 +182,30 @@ function violations(result: NonNullable<Awaited<ReturnType<typeof press>>>): str
   const showsWhole = cutOff && moved > 0
     && moved <= baseline.box.bottom - baseline.box.top
     && after.visible !== null && Math.abs(after.visible.top - after.box.top) <= 1;
+  // The mirror at the bottom: a divider pressed where only a sliver of it
+  // shows above the list's bottom edge, its section's start holding it below
+  // where it would stick, sticks whole above that edge once the fold frees
+  // it, up by at most its own height. No scroll draws a stuck divider lower.
+  const cutOffBelow = baseline.visible !== null && baseline.box.bottom - baseline.visible.bottom > 1;
+  const showsWholeAbove = cutOffBelow && moved < 0
+    && -moved <= baseline.box.bottom - baseline.box.top + 1
+    && after.visible !== null && Math.abs(after.visible.bottom - after.box.bottom) <= 1;
   // A press that brings the selected row's dock over the control moves it
-  // just clear of the dock.
+  // just clear of the dock. At the top that is clear of what sticks under
+  // the dock too: the control's project header, and any divider stuck with
+  // it, which would otherwise cover it.
   const clearOfDock = after.visible !== null && (
     (edges.bottom !== null && moved < 0 && Math.abs(after.box.bottom - edges.bottom) <= 1)
-    || (edges.top !== null && moved > 0 && Math.abs(after.box.top - edges.top) <= 1));
-  if (!movesByDesign && !clamped && !inBand && !showsWhole && !clearOfDock && !inPlace) {
+    || (edges.top !== null && moved > 0 && (Math.abs(after.box.top - edges.top) <= 1
+      || (stackEdge !== null && Math.abs(after.box.top - stackEdge) <= 1))));
+  if (!movesByDesign && !clamped && !inBand && !showsWhole && !showsWholeAbove && !clearOfDock && !inPlace) {
     found.push(`${before.id} moved from where it was pressed`);
   }
   return found.map((message) => `${message} (${before.expanded ? "folding" : "opening"}${
     before.stuckToBottom ? " from the bottom" : before.stuckToTop ? " from the top" : ""}; drawn at ${baseline.box.top.toFixed(1)} -> ${
     after.box.top.toFixed(1)}${after.visible ? "" : " (hidden)"}; dock ${
-    edges.top !== null ? `top edge ${edges.top.toFixed(1)}` : edges.bottom !== null ? `bottom edge ${edges.bottom.toFixed(1)}` : "none"}; ${pressed})`);
+    edges.top !== null ? `top edge ${edges.top.toFixed(1)}, top stack to ${stackEdge?.toFixed(1)}`
+      : edges.bottom !== null ? `bottom edge ${edges.bottom.toFixed(1)}` : "none"}; ${pressed})`);
 }
 
 test("folding a project whose header is stuck over its scrolled-off rows keeps the header under the pointer", async ({ page }) => {
@@ -300,7 +317,12 @@ const EXAMPLES: Array<{ name: string; spec: DisclosureModelCase; open: number[];
   },
   {
     // The kept selected row moves the Unpinned divider into a new element,
-    // so the press is held by what it pressed, not by its node.
+    // so the press is held by what it pressed, not by its node. The kept
+    // row lands under the stuck project header, so the dock arrives and the
+    // divider follows the band down. Judged as if the dock were not there,
+    // the row then looked uncovered and the dock left again, leaving the
+    // divider a reserve from where it was pressed: the dock now stays while
+    // the list rests where the press held it.
     name: "folding Unpinned above the kept selected row keeps its divider under the pointer",
     spec: {
       projects: [
@@ -333,6 +355,104 @@ const EXAMPLES: Array<{ name: string; spec: DisclosureModelCase; open: number[];
     },
     open: [2, 1, 0],
     steps: [{ press: "section directory:/fixture/project-1 unpinned", x: 77, y: 52 }],
+  },
+  {
+    // Folding the project that holds the selected thread, from where its
+    // header sticks over the project's rows near the top of the list. The
+    // fold drops the header to where it rests, above the list's top, and
+    // the dock judged that layout before the list held the header: it
+    // arrived, the header followed it down as far as the list could
+    // scroll, and the dock left again once the closed header (which stands
+    // for the thread) showed.
+    name: "folding the project that holds the selected row keeps its stuck header where it was pressed",
+    spec: {
+      projects: [
+        project({ unpinned: 9 }),
+        project({ pins: 3, unpinned: 13, children: 4, childrenOpen: true, settled: 4 }),
+      ],
+      selected: "p1-t6",
+    },
+    open: [1],
+    steps: [{ scroll: 0.04 }, { press: "project directory:/fixture/project-1", x: 28, y: 66 }],
+  },
+  {
+    // Folding Unpinned keeps the selected row above the folded section,
+    // where the stuck project header covers it, so the dock arrives. The
+    // divider then sticks under that header, below the dock, and the next
+    // section's divider sticks at the same place and draws over it: clear of
+    // the dock alone is not on screen. It rests under the stuck header.
+    name: "folding Unpinned under the arriving dock leaves its divider clear of the header stuck below it",
+    spec: {
+      projects: [
+        project({ pins: 3, unpinned: 8, settled: 3, snoozed: 2, settledOpen: true, snoozedOpen: true }),
+        project({ pins: 2, unpinned: 5, settled: 5, snoozed: 2, settledOpen: true, snoozedOpen: true }),
+        project({ pins: 3, children: 1, childrenOpen: true, unpinned: 0, snoozed: 1, unpinnedOpen: false, settledOpen: true, snoozedOpen: true }),
+        project({ pins: 3, unpinned: 5, children: 4, childrenOpen: true, settled: 3, snoozed: 1, unpinnedOpen: false, snoozedOpen: true }),
+        project({ pins: 3, unpinned: 1, children: 1, childrenOpen: true, settled: 6, settledOpen: true, snoozedOpen: true }),
+      ],
+      selected: "p1-t5",
+    },
+    open: [0, 1, 3, 4],
+    steps: [{ scroll: 0.05 }, { press: "section directory:/fixture/project-1 unpinned", x: 97, y: 2 }],
+  },
+  {
+    // The operator scrolls on while the owner has not answered a fold of a
+    // divider stuck to the bottom. The scroll brings the bottom dock a frame
+    // later, which raises the stuck divider without another scroll; the
+    // fold then landed where the divider was before the dock came, and the
+    // dock left with it one reserve lower than the operator's scroll left it.
+    name: "a late fold keeps a bottom-stuck divider where the operator's scroll and the dock left it",
+    spec: {
+      projects: [
+        project({ pins: 2, unpinned: 6, children: 3, snoozed: 2, snoozedOpen: true }),
+        project({ pins: 1, unpinned: 11, children: 3, childrenOpen: true, snoozed: 3, unpinnedOpen: false, settledOpen: true, snoozedOpen: true }),
+        project({ pins: 1, unpinned: 13, children: 1, snoozed: 2, unpinnedOpen: false, settledOpen: true }),
+        project({ pins: 3, unpinned: 12, children: 1, childrenOpen: true, settled: 1, snoozed: 3, snoozedOpen: true }),
+        project({ unpinned: 3, childrenOpen: true, settled: 2, unpinnedOpen: false }),
+      ],
+      selected: "p4-t3",
+    },
+    open: [2, 1, 3, 4, 0],
+    steps: [
+      { scroll: 0.35 },
+      { press: "project directory:/fixture/project-3", x: 85, y: 50, via: "keyboard" },
+      { press: "section directory:/fixture/project-4 snoozed", x: 97, y: 26, owner: "late", wheel: -41 },
+    ],
+  },
+  {
+    // A divider stuck to the bottom, pressed where only a sliver of it
+    // shows: its section's start holds it below where it would stick. The
+    // fold frees it, and it sticks whole just above the edge.
+    name: "folding a divider pressed as a sliver at the bottom shows all of it",
+    spec: {
+      projects: [
+        project({ pins: 1, children: 4, childrenOpen: true, settled: 4, snoozed: 1, settledOpen: true, snoozedOpen: true }),
+        project({ pins: 2, children: 1, childrenOpen: true, settledOpen: true }),
+      ],
+      selected: "p1-t9",
+    },
+    open: [1],
+    steps: [{ press: "section directory:/fixture/project-2 unpinned", x: 54, y: 90 }],
+  },
+  {
+    // Pressed where it stuck under the top dock; the operator's scroll then
+    // sent the dock away and left the divider resting, no longer stuck. The
+    // late fold brings the dock back, and the divider moves clear of it and
+    // the header under it, not down with a band it is no longer in.
+    name: "a late fold clears a divider the operator's scroll unstuck of the dock that returns",
+    spec: {
+      projects: [
+        project({ pins: 1, unpinned: 2, children: 3, childrenOpen: true }),
+        project({ pins: 2, unpinned: 9, children: 3, childrenOpen: true, snoozed: 1, snoozedOpen: true }),
+        project({ pins: 2, children: 4, childrenOpen: true, snoozed: 3, settledOpen: true, snoozedOpen: true }),
+      ],
+      selected: "p1-t2",
+    },
+    open: [0, 1],
+    steps: [
+      { scroll: 0.17 },
+      { press: "section directory:/fixture/project-1 unpinned", x: 75, y: 91, owner: "late", wheel: -37 },
+    ],
   },
   {
     // Opening from the bottom scrolls to the section's start. The selected
