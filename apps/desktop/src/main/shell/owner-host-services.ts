@@ -41,6 +41,14 @@ export function createDesktopOwnerHostServices(): OwnerHostServices {
       typeof integratedTerminalOutputSource === "function"
         ? integratedTerminalOutputSource(ownerInstanceId)
         : undefined,
+    async confirmFederationPairing(code, words) {
+      const result = await dialog.showMessageBox({
+        type: "question", buttons: ["Cancel", "Pair"], defaultId: 0, cancelId: 0,
+        message: "Do both devices show the same pairing code and words?",
+        detail: [code, words.join(" ")].join("\n"),
+      });
+      return result.response === 1;
+    },
     application: {
       getVersion: () => app.getVersion(),
       get isPackaged() { return app.isPackaged; },

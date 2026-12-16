@@ -153,7 +153,7 @@ export class ProductionPolicy {
           return Pwf3IdentityKeyStore.fromPem(id, pair.privateKeyPem);
         },
       },
-      features: 96n, profiles: new Map([[1, 1]]), scopes: ceiling, now: () => performance.now(),
+      features: 40n, profiles: new Map([[1, 1]]), scopes: ceiling, now: () => performance.now(),
       pins,
       subscribePins: listener => {
         this.listeners.add(listener);
@@ -168,7 +168,7 @@ export class ProductionPolicy {
         approve: (...args) => this.approval?.approve(...args) ?? Promise.resolve(false),
       },
       handle: async (frame, signal, session) => {
-        const handler = this.handlers.get(frame.lane);
+        const handler = this.handlers.get(frame.lane === 1 && frame.frameType === 8 ? 3 : frame.lane);
         if (!handler) throw new Error("Unsupported federation lane");
         signal.throwIfAborted();
         await handler(frame, signal, session);

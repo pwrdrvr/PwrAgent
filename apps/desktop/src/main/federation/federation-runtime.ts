@@ -1,5 +1,6 @@
 import { dial as dialPwf3 } from "@pwragent/federation/pwf3-transport/client-dialer";
 import type { Session as Pwf3Session } from "@pwragent/federation/pwf3-transport/session";
+import { bindApplication } from "./pwf3-application";
 import { migrationMethod, migrationProof, verifyMigration } from "./pwf3-migration";
 import { gatewayPin, pairingAuthorities, ProductionPolicy } from "./pwf3-production-policy";
 import { resolveActiveProfilePath } from "../profile";
@@ -82,7 +83,7 @@ import {
   type OutpostModelProxyProvisioningReason,
   type OutpostModelProxyRuntimeSnapshot,
 } from "@pwragent/shared/outpost-model-proxy";
-import { applicationHost as app, getOwnerHostServices, type RendererEventSink } from "../owner-host";
+import { applicationHost as app, getOptionalOwnerHostServices, getOwnerHostServices, type RendererEventSink } from "../owner-host";
 import type { TerminalOutputSource } from "../terminal/terminal-output-reader";
 import { installOwnerEgressPolicy } from "./owner-egress-policy";
 import {
@@ -1958,6 +1959,8 @@ export class DesktopFederationRuntime {
   }
 
   private productionCarrier?: CarrierConfig;
+  private application?: ReturnType<typeof bindApplication>;
+  private gatewayCapabilities?: FederationCapability[];
   private readonly legacyLinks = new Map<string, FederationGatewayConnection>();
   private migratedGateway?: ReturnType<typeof gatewayPin>;
   private migrationFailed = false;
@@ -1975,6 +1978,9 @@ export class DesktopFederationRuntime {
   }
 
   private disableCarrierForStartup() {
+    this.application?.dispose();
+    this.application = undefined;
+    this.gatewayCapabilities = undefined;
     this.productionCarrier = undefined;
     this.carrierStartupFailed = true;
     // Key-store errors can include sensitive material. Never log their text.
@@ -2762,6 +2768,9 @@ export class DesktopFederationRuntime {
     this.legacyLinks.clear();
     this.migratedGateway = undefined;
     this.migrationFailed = false;
+    this.application?.dispose();
+    this.application = undefined;
+    this.gatewayCapabilities = undefined;
     this.productionCarrier = undefined;
     this.connectionGeneration += 1;
     this.walkEpoch += 1;
@@ -6215,6 +6224,9 @@ export class DesktopFederationRuntime {
     );
 
     const pairingHosts: string[] = [];
+    this.application?.dispose();
+    this.application = undefined;
+    this.gatewayCapabilities = undefined;
     this.productionCarrier = undefined;
     this.carrierStartupFailed = false;
     const protocolMode = this.protocolMode();
@@ -6253,6 +6265,53 @@ export class DesktopFederationRuntime {
             return pins;
           },
         );
+        const carrier = this.productionCarrier;
+        if (carrier) {
+          const consume = (id: string) => {
+            const pairing = this.pairingSessions;
+            const open = pairing?.getSnapshot().session;
+            if (!pairing || !open || open.state !== "open" || open.id !== id) throw new Error("Pairing closed");
+            const result = pairing.cancel();
+            if (!result.cancelled) throw new Error("Pairing cancelled");
+            if (result.cancelledEnrollmentId) this.store().revokePendingEnrollment(result.cancelledEnrollmentId);
+            return open.code;
+          };
+          this.pwf3Policy.approval = {
+            consumeCode: () => consume(this.pairingSessions?.getSnapshot().session?.id ?? ""),
+            approve: async (_viewer, display, signal) => {
+              const open = this.pairingSessions?.getSnapshot().session;
+              if (!open || open.state !== "open" || signal.aborted) return false;
+              if (!await getOptionalOwnerHostServices()?.confirmFederationPairing?.(display.code, display.words)) return false;
+              signal.throwIfAborted();
+              consume(open.id);
+              return true;
+            },
+          };
+          this.application = bindApplication(this.pwf3Policy, carrier, {
+            capabilities: (id, upstream) => {
+              if (upstream) return this.gatewayCapabilities;
+              const peer = this.store().getPeer(id);
+              if (peer?.pinnedPublicKeyPem && peer.revokedAt === undefined && peer.status !== "revoked") {
+                return peer.capabilities;
+              }
+              return undefined;
+            },
+            connected: connection => this.registerGatewayConnection(connection),
+            disconnected: connection => this.unregisterGatewayConnection(connection),
+            callbacks: peerId => ({
+              onEnvelope: envelope => { void this.receiveEnvelope(envelope, peerId); },
+              onEnvelopeTransfer: info => {
+                this.transferLedger.record({ ...info, peerId });
+                this.activityLedger.record({ ...info, peerId, localInstanceId });
+              },
+            }),
+            directory: peer => this.buildPeerDirectory(peer),
+            full: peer => this.peerRole(peer) === "full",
+            permissions: () => this.receiverPermissions(),
+            pty: () => this.ptyService,
+            services: () => this.threadServices(),
+          });
+        }
       } catch {
         this.disableCarrierForStartup();
       }
@@ -6894,6 +6953,7 @@ export class DesktopFederationRuntime {
         });
         if (!current()) return;
         this.migratedGateway = verifyMigration(result, gateway, gatewayPublicKeyPem, identity.id, client.sessionId);
+        this.gatewayCapabilities = [...client.capabilities];
       } catch {
         if (!current()) return;
         this.migrationFailed = true;
@@ -8293,9 +8353,9 @@ export class DesktopFederationRuntime {
             targetInstanceId: connection.peerId, createdAt: Date.now() });
           continue;
         }
-        const payloads = replacementPages(
-          this.buildPeerDirectory(connection.peerId, broadcastCache),
-        );
+        const peers = this.buildPeerDirectory(connection.peerId, broadcastCache);
+        this.application?.update(connection.peerId, peers);
+        const payloads = replacementPages(peers);
         for (const params of payloads) connection.sendEnvelope({
           id: `federation-peers:${randomUUID()}`,
           kind: "notification",

@@ -78,6 +78,7 @@ export interface FilePickerOptions {
 }
 
 export interface OwnerHostServices {
+  confirmFederationPairing?(code: string, words: string[]): Promise<boolean>;
   runtimePolicy?: OwnerRuntimePolicy;
   /** Development desktop hosts can share an operator's provider inventory. */
   disableAutomaticCheckoutHibernation?: boolean;

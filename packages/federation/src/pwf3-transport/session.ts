@@ -42,6 +42,8 @@ function uint(value: DetCbor | undefined) {
 
 const methods = new Map<string, readonly [bigint, number, number]>([
   ["collection.read", [1n, 1, 1]],
+  ["federation.envelope", [1n, 1, 1]],
+  ["backend.readThread", [1n, 1, 1]],
   ["navigation.read", [1n, 1, 1]],
   ["collection.subscribe", [1n, 1, 1]],
   ["thread.interrupt", [4n, 2, 1]],
@@ -115,6 +117,7 @@ export class Session {
     if (this.client) port.write(crypto.encodeClientInit(this.client.init), () => {});
   }
 
+  get signal() { return this.lifetime.signal; }
   get peer() { return this.keys?.peer.id; }
   get sessionBindingId() { return this.keys?.sessionBindingId; }
   get features() { return this.selected; }
