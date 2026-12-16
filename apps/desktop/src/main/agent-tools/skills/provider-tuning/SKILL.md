@@ -74,7 +74,10 @@ server on another machine on the LAN needs `local = true`.
    waiting on a shell tool, not on the model. OpenCode stops a shell command
    at its timeout and the turn continues.
 4. Configure the smaller of the server's `n_ctx` and the window the model
-   handles well. llama.cpp splits its `-c` context across `--parallel`
+   handles well. Only llama.cpp reports its window at `/props`; for Ollama,
+   LM Studio and vLLM, set `context_window_cap` to the window the server
+   actually serves (for example Ollama's `num_ctx`), or OpenCode budgets
+   against 65536 and the server truncates or refuses the prompt. llama.cpp splits its `-c` context across `--parallel`
    slots; `/props` reports the per-slot size, which is what one request gets.
 5. Images: set `supports_image = false` for a text-only model so OpenCode
    does not send it image input it cannot read.

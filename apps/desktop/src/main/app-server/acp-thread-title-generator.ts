@@ -82,12 +82,7 @@ export class AcpThreadTitleGenerator implements ThreadTitleGenerator {
     const parentSession = this.getSession(this.backend, threadId);
     const parentModel = resolveAcpTitleModel(parentSession?.acpRuntime);
     if (parentModel && this.modelRunsLocally?.(parentModel)) {
-      return this.localModelFallback
-        ? await this.localModelFallback.generateTitle(params)
-        : {
-            status: "unavailable",
-            reason: `${this.backend}_title_generator_local_model`,
-          };
+      return await this.generateWithoutLocalModel(params);
     }
 
     try {
@@ -125,6 +120,12 @@ export class AcpThreadTitleGenerator implements ThreadTitleGenerator {
           ? { sessionMeta: this.helperSession.sessionMeta }
           : {}),
       });
+      // Without a parent model the session starts on the agent's default,
+      // which may be the local one. Nothing has been sent to it yet.
+      const startedModel = resolveAcpTitleModel(helperSession.acpRuntime);
+      if (!parentModel && startedModel && this.modelRunsLocally?.(startedModel)) {
+        return await this.generateWithoutLocalModel(params);
+      }
       await this.configureHelperSession?.({
         client,
         parentSession,
@@ -156,6 +157,17 @@ export class AcpThreadTitleGenerator implements ThreadTitleGenerator {
         reason: `${this.backend}_title_generator_failed`,
       };
     }
+  }
+
+  private async generateWithoutLocalModel(
+    params: ThreadTitleAdapterParams,
+  ): Promise<ThreadTitleAdapterResult> {
+    return this.localModelFallback
+      ? await this.localModelFallback.generateTitle(params)
+      : {
+          status: "unavailable",
+          reason: `${this.backend}_title_generator_local_model`,
+        };
   }
 }
 

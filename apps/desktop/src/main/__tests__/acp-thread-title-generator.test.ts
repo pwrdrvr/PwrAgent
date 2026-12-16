@@ -210,6 +210,39 @@ describe("AcpThreadTitleGenerator", () => {
       expect(getClient).not.toHaveBeenCalled();
     });
 
+    it("sends nothing to a helper session that started on a local default model", async () => {
+      const sendControlPrompt = vi.fn();
+      const startSession = vi.fn(async () => ({
+        ...parentSession(),
+        sessionId: "ses_title_helper",
+        hidden: true,
+      }));
+      const fallback = { generateTitle: vi.fn(async () => ({ status: "ok" as const, object: { title: "Flint check" } })) };
+      const generator = new AcpThreadTitleGenerator({
+        backend,
+        getClient: async () => ({
+          cancelSession: vi.fn(),
+          dispose: vi.fn(),
+          ensureSession: vi.fn(),
+          initialize: vi.fn(),
+          loadSession: vi.fn(),
+          readReplay: vi.fn(),
+          refreshSession: vi.fn(),
+          sendControlPrompt,
+          startPrompt: vi.fn(),
+          startSession,
+        }),
+        // The parent's runtime state names no model yet.
+        getSession: () => ({ ...parentSession(), acpRuntime: undefined }),
+        modelRunsLocally: (model) => model === "flint/flint",
+        localModelFallback: fallback,
+      });
+      await expect(generator.generateTitle(params)).resolves.toMatchObject({ status: "ok" });
+      expect(startSession).toHaveBeenCalledTimes(1);
+      expect(sendControlPrompt).not.toHaveBeenCalled();
+      expect(fallback.generateTitle).toHaveBeenCalledWith(params);
+    });
+
     it("keeps the prompt-derived title when no remote helper is available", async () => {
       const getClient = vi.fn();
       const generator = new AcpThreadTitleGenerator({

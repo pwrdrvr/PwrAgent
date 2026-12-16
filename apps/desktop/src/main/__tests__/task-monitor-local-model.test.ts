@@ -25,16 +25,20 @@ type ResolveMonitorModel = (params: {
   preferredModel?: string;
 }) => Promise<{ monitorBackend: string; preferredModel: string; runtimeModel?: string }>;
 
-function resolverFor(parentModel: string, models: string[]): ResolveMonitorModel {
+function resolverFor(
+  parentModel: string,
+  models: string[],
+  readCodexModels: () => Promise<unknown[]> = async () => [
+    { id: "gpt-6-luna", label: "GPT-6-Luna", supportsReasoning: true },
+  ],
+): ResolveMonitorModel {
   const service = Object.create(SubAgentMonitorService.prototype) as Record<string, unknown>;
   Object.assign(service, {
     host: () => ({
       resolveTaskMonitorModelsFn: () => ({}),
       resolveCodexModelProvidersFn: () => [flint, refuseless],
       resolveHelperModelSettingsFn: () => ({ helpers: {} }),
-      readCodexDefaultModelsOnce: async () => [
-        { id: "gpt-6-luna", label: "GPT-6-Luna", supportsReasoning: true },
-      ],
+      readCodexDefaultModelsOnce: readCodexModels,
     }),
     context: {
       providers: {
@@ -57,6 +61,15 @@ describe("task monitor model for an OpenCode parent", () => {
       monitorBackend: "codex",
       preferredModel: "gpt-6-luna",
     });
+  });
+
+  it("names the local model when Codex cannot run its monitor", async () => {
+    const resolve = resolverFor("flint/flint", ["flint/flint"], async () => {
+      throw new Error("Codex is not signed in");
+    });
+    await expect(resolve({ backend: "acp:opencode", parentThreadId: "ses_flint" })).rejects.toThrow(
+      /flint\/flint runs on a local server.*Codex offers no models/u,
+    );
   });
 
   it("stays on OpenCode when the parent's model is remote", async () => {
