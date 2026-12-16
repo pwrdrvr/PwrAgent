@@ -1,4 +1,4 @@
-import { buildThreadIdentityKey, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { buildThreadIdentityKey, parseThreadIdentityKey, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { federatedThreadIdentityKey, type FederationInstanceId } from "@pwragent/shared/contracts/federation";
 import { isThreadLinkId, parseThreadUrl, type ThreadLinkRef } from "@pwragent/shared/contracts/thread-link";
 import {
@@ -44,12 +44,8 @@ export type ThreadLinkSource = {
   instanceLabel?: string;
   backend: AppServerBackendKind;
   instanceId: FederationInstanceId;
-  /**
-   * The operator wrote this text on this machine. Its bare links name
-   * `instanceId` but keep their own backend, or none, rather than taking
-   * the transcript's.
-   */
-  authoredHere?: true;
+  /** Pending text uses its author's instance for URLs the bridge will stamp. */
+  authoredHere?: { instanceId?: FederationInstanceId };
 };
 
 /**
@@ -63,9 +59,7 @@ export function pendingEntryLinkSource(
   source: ThreadLinkSource | undefined,
   localInstanceId: FederationInstanceId | undefined,
 ): ThreadLinkSource | undefined {
-  return source && localInstanceId
-    ? { backend: source.backend, instanceId: localInstanceId, authoredHere: true }
-    : undefined;
+  return source ? { ...source, authoredHere: { instanceId: localInstanceId } } : undefined;
 }
 
 /** The frame one transcript entry's links are read in. */
@@ -1033,29 +1027,27 @@ export function resolveThreadHref(
   return links.resolve(qualifyThreadLinkRef(ref, source));
 }
 
-/**
- * Resolve a bare thread id that an agent wrote as inline code rather than as a
- * link. Transcripts written before the link protocol existed — and any model
- * that ignores the convention — put the raw id in a code span; recognizing it
- * makes those threads reachable without asking anyone to re-run anything.
- *
- * Gated on the id resolving to a real thread, so an unrelated uuid in a code
- * span stays plain code.
- */
+/** A standalone id needs a match in the thread inventory or mounted chips. */
 export function resolveThreadIdText(
   text: string,
   links: ThreadLinkContextValue | undefined,
 ): ResolvedThreadLink | undefined {
-  if (!links) {
-    return undefined;
-  }
+  const threadId = text.trim();
+  return links && isThreadLinkId(threadId) ? links.resolve({ threadId }) : undefined;
+}
 
-  const trimmed = text.trim();
-  if (!isThreadLinkId(trimmed)) {
-    return undefined;
-  }
-
-  return links.resolve({ threadId: trimmed });
+/** The bridge preserves inline shorthand verbatim, so both copies use the transcript's owner. */
+export function resolveTranscriptThreadIdText(
+  text: string,
+  links: ThreadLinkContextValue | undefined,
+  source?: ThreadLinkSource,
+): ResolvedThreadLink | undefined {
+  if (!links) return undefined;
+  const identity = parseThreadIdentityKey(text.trim());
+  if (!identity) return resolveThreadIdText(text, links);
+  return isThreadLinkId(identity.threadId)
+    ? links.resolve({ ...identity, instanceId: source?.instanceId })
+    : undefined;
 }
 
 function qualifyThreadLinkRef(
@@ -1066,10 +1058,10 @@ function qualifyThreadLinkRef(
     return ref;
   }
 
-  const backend = ref.backend ?? (source.authoredHere ? undefined : source.backend);
-  return {
-    ...ref,
-    ...(backend ? { backend } : {}),
-    instanceId: source.instanceId,
-  };
+  if (source.authoredHere) {
+    const { instanceId } = source.authoredHere;
+    return instanceId ? { ...ref, instanceId } : ref;
+  }
+
+  return { ...ref, backend: ref.backend ?? source.backend, instanceId: source.instanceId };
 }
