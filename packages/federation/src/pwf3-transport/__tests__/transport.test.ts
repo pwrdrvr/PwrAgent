@@ -334,3 +334,37 @@ it("delivers a terminal RPC reply only after earlier stream items settle", async
   await p.drain();
   expect(completed).toEqual([1, 5, 2]);
 });
+
+it("serial producers advance only on credit and stop on disconnect", async () => {
+  const p = pair();
+  await p.drain();
+  try {
+    for (let i = 0; i < 3; i++) await p.client.sendStream(bulk(1));
+    const sent = vi.fn();
+    const pending = p.client.sendStream(bulk(1)).then(sent);
+    await Promise.resolve();
+    expect(sent).not.toHaveBeenCalled();
+    await p.drain();
+    await pending;
+    for (let i = 0; i < 3; i++) await p.client.sendStream(bulk(1));
+    const blocked = p.client.sendStream(bulk(1));
+    p.client.close();
+    await expect(blocked).rejects.toBeDefined();
+  } finally {
+    p.client.close();
+    p.server.close();
+  }
+});
+
+it("allocates increasing RPC IDs even across explicit callers", async () => {
+  const p = pair();
+  await p.drain();
+  try {
+    expect(p.client.allocateRpcId()).toBe(1);
+    p.client.request(8, "collection.read", 1000, new Map(), new AbortController().signal);
+    expect(p.client.allocateRpcId()).toBe(9);
+  } finally {
+    p.client.close();
+    p.server.close();
+  }
+});

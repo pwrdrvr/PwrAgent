@@ -83,6 +83,14 @@ export class Session {
   private readonly codec = { zstd: false };
   private mux = new Mux(this.codec);
   private lastRequestId = 0;
+  private allocatedId = 0;
+
+  allocateRpcId() {
+    const next = Math.max(this.lastRequestId, this.allocatedId) + 1;
+    if (this.closed || next > 0x7fffffff) throw protocol;
+    this.allocatedId = next;
+    return next;
+  }
   private deliveries = new Map<string, Promise<void>>();
   private inbound = new Credit();
   private writing = false;
@@ -262,7 +270,28 @@ export class Session {
       && (frame.lane !== 1 || !!(this.features & Pwf3CoreFeature.CORE_PEER_DIR_DELTA));
   }
 
+  // Await each write before pulling the next chunk. The mux owns the credit
+  // decision, so competing producers cannot race on a stale readiness check.
+  sendStream(frame: Pwf3Frame): Promise<void> {
+    return new Promise((resolve, reject) => {
+      if (this.closed || !this.tx || !(frame.lane === 4 || frame.lane === 5
+        || (frame.lane === 2 && frame.frameType === 5))) throw new Error("Invalid stream send");
+      const closed = () => complete(false);
+      const complete = (sent: boolean) => {
+        this.lifetime.signal.removeEventListener("abort", closed);
+        if (sent) resolve();
+        else reject(new Error("PWF3 stream interrupted"));
+      };
+      this.lifetime.signal.addEventListener("abort", closed, { once: true });
+      this.enqueue(frame, undefined, complete);
+    });
+  }
+
   send(frame: Pwf3Frame, eventCollection?: number) {
+    this.enqueue(frame, eventCollection);
+  }
+
+  private enqueue(frame: Pwf3Frame, eventCollection?: number, complete?: (sent: boolean) => void) {
     if (this.closed || !this.tx) return;
     try {
       let required = dataScope(frame);
@@ -276,11 +305,11 @@ export class Session {
         if (frame.frameType === 1) required = this.pendingRpc.get(frame.streamId)?.required ?? 0n;
         if (frame.frameType === 2 || frame.frameType === 5) {
           const rpc = this.running.get(frame.streamId);
-          if (rpc?.task.signal.aborted) return;
+          if (rpc?.task.signal.aborted) return complete?.(false);
           required = rpc?.required ?? 0n;
         }
       }
-      this.mux.push(frame, this.options.now(), required);
+      this.mux.push(frame, this.options.now(), required, complete);
       this.flush();
     } catch (error) {
       this.close(error === flow ? flow : protocol);
@@ -330,6 +359,7 @@ export class Session {
       if (record) this.port.write(record, write);
       else {
         this.writing = false;
+        item.complete?.(true);
         this.scheduleFlush();
       }
     };
